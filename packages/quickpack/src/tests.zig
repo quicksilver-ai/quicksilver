@@ -5,6 +5,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const scanner = @import("scanner.zig");
@@ -2723,7 +2724,7 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     const qd_path = try std.fmt.allocPrint(alloc, "{s}/quickdevice.yaml", .{root});
     defer alloc.free(qd_path);
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, qd_path, null);
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, qd_path, .{});
     defer probe.deinit(alloc);
     try std.testing.expectEqualStrings("metal", probe.endpoint);
     try std.testing.expectEqualStrings("apple-m5-ultra-80c-512gb", probe.device_id.?);
@@ -2899,11 +2900,7 @@ test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_
     try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
     defer _ = std.c.chdir(orig_cwd.ptr);
 
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("HOME", root);
-
-    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, &env);
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{});
     defer probe.deinit(alloc);
     for (probe.features.items) |f| {
         try std.testing.expect(!std.ascii.eqlIgnoreCase(f, "nax"));
@@ -2921,7 +2918,7 @@ test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_
     try std.testing.expect(!recipe.targetMatches(&r_nax.target, probe.asProbe()));
 
     // A profile passed explicitly via --device must not carry overlay-only elevation keys.
-    try std.testing.expectError(error.InvalidDeviceProfile, recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, "quickdevice.yaml", &env));
+    try std.testing.expectError(error.InvalidDeviceProfile, recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, "quickdevice.yaml", .{}));
 }
 
 test "quickpack.recipe: ordered overrides mutate in-memory manifest without touching quickpack.yaml" {
@@ -3771,6 +3768,78 @@ test "quickpack.activation: reader lease shares project, pins store across relea
     try std.testing.expectEqual(@as(usize, 1), state.recovered);
 }
 
+test "quickpack.activation: hasPendingRecovery handles missing, regular, symlink, FIFO, and non-dir history" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    const missing_hist = try std.fmt.allocPrint(alloc, "{s}/does-not-exist", .{root});
+    defer alloc.free(missing_hist);
+    try std.testing.expect(!activation.hasPendingRecovery(io, missing_hist));
+
+    // Non-directory history_dir -> false (NotDir).
+    const file_hist = try std.fmt.allocPrint(alloc, "{s}/not-a-dir", .{root});
+    defer alloc.free(file_hist);
+    try cwd.writeFile(io, .{ .sub_path = file_hist, .data = "x" });
+    try std.testing.expect(!activation.hasPendingRecovery(io, file_hist));
+
+    // Empty history dir -> false.
+    const hist = try std.fmt.allocPrint(alloc, "{s}/.qpk-history", .{root});
+    defer alloc.free(hist);
+    try cwd.createDirPath(io, hist);
+    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+
+    // Symlinked history_dir -> true (fail closed so exclusive recovery refuses symlink).
+    const sym_hist = try std.fmt.allocPrint(alloc, "{s}/sym-history", .{root});
+    defer alloc.free(sym_hist);
+    try cwd.symLink(io, ".qpk-history", sym_hist, .{});
+    try std.testing.expect(activation.hasPendingRecovery(io, sym_hist));
+
+    // Regular pending file -> true, then removed -> false.
+    const pending = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
+    defer alloc.free(pending);
+    try cwd.writeFile(io, .{ .sub_path = pending, .data = "p" });
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, pending);
+    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+
+    // Regular journal file -> true, then removed -> false.
+    const journal = try std.fmt.allocPrint(alloc, "{s}/journal", .{hist});
+    defer alloc.free(journal);
+    try cwd.writeFile(io, .{ .sub_path = journal, .data = "j" });
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, journal);
+    try std.testing.expect(!activation.hasPendingRecovery(io, hist));
+
+    // Dangling symlink pending -> true (no-follow stat sees the symlink itself).
+    try cwd.symLink(io, "nonexistent-target", pending, .{});
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, pending);
+
+    // FIFO pending -> true without blocking.
+    const pending_z = try alloc.dupeSentinel(u8, pending, 0);
+    defer alloc.free(pending_z);
+    const c_fifo = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c_fifo.mkfifo(pending_z.ptr, 0o600));
+    try std.testing.expect(activation.hasPendingRecovery(io, hist));
+    try cwd.deleteFile(io, pending);
+
+    // Absolute history_dir path -> false when empty, true when journal exists (even dangling symlink).
+    const abs_hist = try cwd.realPathFileAlloc(io, hist, alloc);
+    defer alloc.free(abs_hist);
+    try std.testing.expect(!activation.hasPendingRecovery(io, abs_hist));
+    try cwd.symLink(io, "missing-journal-target", journal, .{});
+    try std.testing.expect(activation.hasPendingRecovery(io, abs_hist));
+    try cwd.deleteFile(io, journal);
+    try std.testing.expect(!activation.hasPendingRecovery(io, abs_hist));
+}
+
 test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned locks, and floating defaults" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -4345,16 +4414,17 @@ test "quickpack.approval: R26 runtimeDigest binds commit SHA, repo, and version"
     try std.testing.expect(!manifest.isFullCommitSha("111111111111111111111111111111111111111"));
     try std.testing.expect(!manifest.isFullCommitSha("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
 
-    try std.testing.expectError(error.InvalidCommitPin, approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", "main"));
-    try std.testing.expectError(error.InvalidCommitPin, approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", "1234abcd"));
+    const test_path = "/usr/bin:/bin";
+    try std.testing.expectError(error.InvalidCommitPin, approval.runtimeDigest(test_path, "https://github.com/fixture/quicksilver.git", "main", "main"));
+    try std.testing.expectError(error.InvalidCommitPin, approval.runtimeDigest(test_path, "https://github.com/fixture/quicksilver.git", "main", "1234abcd"));
 
-    const tok_a = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_a);
-    const tok_a2 = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_a_upper);
-    const tok_b = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_b);
-    const tok_repo = try approval.runtimeDigest("https://github.com/other/quicksilver.git", "main", commit_a);
-    const tok_ver = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "latest", commit_a);
-    const tok_lo = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_hex_lo);
-    const tok_hi = try approval.runtimeDigest("https://github.com/fixture/quicksilver.git", "main", commit_hex_hi);
+    const tok_a = try approval.runtimeDigest(test_path, "https://github.com/fixture/quicksilver.git", "main", commit_a);
+    const tok_a2 = try approval.runtimeDigest(test_path, "https://github.com/fixture/quicksilver.git", "main", commit_a_upper);
+    const tok_b = try approval.runtimeDigest(test_path, "https://github.com/fixture/quicksilver.git", "main", commit_b);
+    const tok_repo = try approval.runtimeDigest(test_path, "https://github.com/other/quicksilver.git", "main", commit_a);
+    const tok_ver = try approval.runtimeDigest(test_path, "https://github.com/fixture/quicksilver.git", "latest", commit_a);
+    const tok_lo = try approval.runtimeDigest(test_path, "https://github.com/fixture/quicksilver.git", "main", commit_hex_lo);
+    const tok_hi = try approval.runtimeDigest(test_path, "https://github.com/fixture/quicksilver.git", "main", commit_hex_hi);
 
     try std.testing.expectEqualStrings(&tok_a, &tok_a2);
     try std.testing.expectEqualStrings(&tok_lo, &tok_hi);
@@ -4366,7 +4436,7 @@ test "quickpack.approval: R26 runtimeDigest binds commit SHA, repo, and version"
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     for ([_][]const u8{
         "qpk-runtime-v1",
-        approval.buildPath(),
+        test_path,
         "https://github.com/fixture/quicksilver.git",
         "main",
         commit_hex_lo,
@@ -4640,7 +4710,7 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
     try env.put("HOME", root);
 
     // Run `qpk run --endpoint cpu dump`: only deps matching `cpu` may be exported.
-    const rc = try runner.runScriptWithOverrides(alloc, io, &env, &m, "dump", &.{}, "cpu", null, null, null);
+    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .home = root } }, &m, "dump", &.{}, "cpu", null, null, null);
     try std.testing.expectEqual(@as(u8, 0), rc);
 
     const dump_path = try std.fmt.allocPrint(alloc, "{s}/dump.env", .{project_dir});
@@ -4678,14 +4748,18 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
     try cuda_env.put("HOME", root);
     try cuda_env.put("QPK_DEVICE_FILE", cuda_profile_path);
 
-    const cuda_rc = try runner.runScript(alloc, io, &cuda_env, &m, "dump", &.{});
+    const cuda_rc = try runner.runScript(alloc, io, &cuda_env, .{ .target = .{ .device_file = cuda_profile_path }, .home = .{ .home = root } }, &m, "dump", &.{});
     try std.testing.expectEqual(@as(u8, 0), cuda_rc);
 
     const cuda_dump = try std.Io.Dir.cwd().readFileAlloc(io, dump_path, alloc, .limited(256 * 1024));
     defer alloc.free(cuda_dump);
 
     try std.testing.expect(envHasLine(cuda_dump, "QPK_ENDPOINT=cuda"));
-    try std.testing.expect(envHasLine(cuda_dump, "QPK_DEVICE=test-cuda-gpu"));
+    try std.testing.expect(envHasLine(cuda_dump, "QPK_DEVICE_ID=test-cuda-gpu"));
+    try std.testing.expect(!envHasKey(cuda_dump, "QPK_DEVICE"));
+    const expected_df_line = try std.fmt.allocPrint(alloc, "QPK_DEVICE_FILE={s}", .{cuda_profile_path});
+    defer alloc.free(expected_df_line);
+    try std.testing.expect(envHasLine(cuda_dump, expected_df_line));
     try std.testing.expect(envHasKey(cuda_dump, "QPK_LIB_CUDALIB"));
     try std.testing.expect(envHasKey(cuda_dump, "QPK_ENTRY_CUDALIB_LIB"));
     try std.testing.expect(envHasKey(cuda_dump, "QPK_ENTRY_CUDALIB_SYMBOL"));
@@ -5552,68 +5626,32 @@ test "license (#463): unparseable or oversized quickpack.yaml/.quickpack-adapted
 
 test "quickpack.env (ENV-D3 V8): QUICKSILVER_ENDPOINT wins over inherited QPK_ENDPOINT and deleted env knobs are no-ops" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    defer alloc.free(root);
 
     // V8: parent `qpk run` exports QPK_ENDPOINT, user sets QUICKSILVER_ENDPOINT;
     // the user's QUICKSILVER_ENDPOINT must win (QPK_ENDPOINT is output-only, never an input).
     {
-        var env = std.process.Environ.Map.init(alloc);
-        defer env.deinit();
-        try env.put("QPK_ENDPOINT", "metal");
-        try env.put("QUICKSILVER_ENDPOINT", "cuda");
-        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, &env);
+        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, .{ .endpoint = "cuda" });
         defer probe.deinit(alloc);
         try std.testing.expectEqualStrings("cuda", probe.endpoint);
     }
 
-    // Deleted endpoint alias QUICKSILVER_BACKEND is ignored by manifest.detectActiveEndpointAlloc
-    // and recipe.detectHostProbeAlloc.
+    // Deleted endpoint alias QUICKSILVER_BACKEND and QPK_ENDPOINT are ignored by declaration.classify
+    // and recipe.detectHostProbeAlloc (EnvInput only carries kept fields).
     {
-        var env = std.process.Environ.Map.init(alloc);
-        defer env.deinit();
-        try env.put("QUICKSILVER_BACKEND", "rdna4");
-        try env.put("QPK_ENDPOINT", "cuda");
-        const ep = try manifest.detectActiveEndpointAlloc(alloc, null, &env);
-        defer alloc.free(ep);
-        try std.testing.expectEqualStrings(manifest.defaultHostEndpoint(), ep);
+        var decl = try declaration.classify(alloc, .{}, .{}, "");
+        defer decl.deinit(alloc);
+        try std.testing.expect(decl.endpoint == null);
+        try std.testing.expectEqualStrings(manifest.defaultHostEndpoint(), decl.activeEndpoint());
 
-        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, &env);
+        var probe = try recipe.detectHostProbeAlloc(alloc, null, null, .{});
         defer probe.deinit(alloc);
         try std.testing.expectEqualStrings(manifest.defaultHostEndpoint(), probe.endpoint);
     }
 
     // Deleted device alias QUICKSILVER_DEVICE, qpk's second QUICKDEVICE_FILE read, and all
-    // 9 probe-override variables are silent no-ops.
-    const profile_path = try std.fmt.allocPrint(alloc, "{s}/ignored-quickdevice.yaml", .{root});
-    defer alloc.free(profile_path);
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "ignored-quickdevice.yaml",
-        .data =
-            \\schema_version: 1
-            \\device_id: should-not-load
-            \\endpoints: [cuda]
-            \\
-        ,
-    });
+    // 9 probe-override variables are silent no-ops (EnvInput only carries kept fields).
     {
-        var env = std.process.Environ.Map.init(alloc);
-        defer env.deinit();
-        try env.put("QUICKSILVER_DEVICE", "stale-device");
-        try env.put("QUICKDEVICE_FILE", profile_path);
-        try env.put("QPK_MEMORY_GIB", "512");
-        try env.put("QPK_VRAM_GB", "256");
-        try env.put("QPK_GPU_CORES", "80");
-        try env.put("QPK_GPU_FAMILY", "apple10");
-        try env.put("QPK_VENDOR", "apple");
-        try env.put("QPK_DRIVER_VERSION", "99.0");
-        try env.put("QPK_RUNTIME_ABI", "qs-99");
-        try env.put("QPK_FEATURES", "tuned,nax");
-        try env.put("QPK_TAGS", "lab:fast");
-
-        var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, &env);
+        var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{});
         defer probe.deinit(alloc);
         try std.testing.expect(probe.device == null);
         try std.testing.expect(probe.profile_path == null);
@@ -6042,7 +6080,19 @@ test "quickpack.recipe (#561): reserved qpk run output keys QPK_ENDPOINT and QPK
         \\
     , "bad-dev.yaml"));
 
-    // 5. Look-alike keys (prefix-sharing and lowercase) are allowed: exact-name match only.
+    // 5. QPK_DEVICE_FILE in profile overrides is refused (#695), while look-alike keys
+    // (prefix-sharing and lowercase) are allowed: exact-name match only.
+    {
+        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
+        defer probe.deinit(alloc);
+        try std.testing.expectError(error.ReservedOutputKey, recipe.parseDeviceProfileYaml(alloc,
+            \\schema_version: 1
+            \\endpoints: [metal]
+            \\overrides:
+            \\  QPK_DEVICE_FILE: /tmp/custom.yaml
+            \\
+        , &probe, true));
+    }
     {
         var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
         defer probe.deinit(alloc);
@@ -6050,11 +6100,11 @@ test "quickpack.recipe (#561): reserved qpk run output keys QPK_ENDPOINT and QPK
             \\schema_version: 1
             \\endpoints: [metal]
             \\overrides:
-            \\  QPK_DEVICE_FILE: /tmp/custom.yaml
+            \\  QPK_DEVICE_EXTRA: /tmp/custom.yaml
             \\  qpk_endpoint: custom
             \\
         , &probe, true);
-        try std.testing.expectEqualStrings("/tmp/custom.yaml", probe.overrides.get("QPK_DEVICE_FILE").?);
+        try std.testing.expectEqualStrings("/tmp/custom.yaml", probe.overrides.get("QPK_DEVICE_EXTRA").?);
         try std.testing.expectEqualStrings("custom", probe.overrides.get("qpk_endpoint").?);
     }
     {
@@ -6546,10 +6596,23 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
 
-    // Canonical prepareWithRecipeDigests() is order-independent across recipe orderings.
+    // Canonical prepareWithRecipeDigests() is order-independent across recipe orderings and CLI/env splits.
     const d_ab = try resolution.prepareWithRecipeDigests(&m, &.{ la.sha256, lb.sha256 }, &.{});
     const d_ba = try resolution.prepareWithRecipeDigests(&m, &.{ lb.sha256, la.sha256 }, &.{});
     try std.testing.expectEqualSlices(u8, &d_ab, &d_ba);
+    const env_ba = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ path_b, path_a });
+    defer alloc.free(env_ba);
+    var env_decl = try declaration.classify(alloc, .{}, .{ .recipes = env_ba }, "");
+    defer env_decl.deinit(alloc);
+    var env_digests: std.ArrayListUnmanaged([64]u8) = .empty;
+    defer env_digests.deinit(alloc);
+    for (env_decl.recipes.items) |rp| {
+        var loaded = try recipe.Recipe.loadFromFileWithDigest(alloc, io, rp);
+        defer loaded.recipe.deinit();
+        try env_digests.append(alloc, loaded.sha256);
+    }
+    const d_env = try resolution.prepareWithRecipeDigests(&m, env_digests.items, &.{});
+    try std.testing.expectEqualSlices(u8, &d_ab, &d_env);
 
     // Canonical lock matches any recipe order via checkFingerprintWithRecipeDigests, and rejects drift.
     lf.resolution = try lf.fingerprint(&m, "cpu", "dev-a", false, d_ab);
@@ -6576,14 +6639,22 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     const hit_legacy = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", "dev-a", false, &non_canonical_order, &.{}, "qpk");
     try std.testing.expect(!hit_legacy.sort_recipes);
 
-    // Env target/recipe detection for verify (#412).
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try std.testing.expect(!resolution.hasEnvTargetOrRecipes(&env));
-    try env.put("QPK_RECIPES", " : , ");
-    try std.testing.expect(!resolution.hasEnvTargetOrRecipes(&env));
-    try env.put("QPK_RECIPES", "recipes/a.yaml");
-    try std.testing.expect(resolution.hasEnvTargetOrRecipes(&env));
+    // Env target/recipe detection for verify (#412/#695: single reader declaration.classify).
+    {
+        var d0 = try declaration.classify(alloc, .{}, .{}, "");
+        defer d0.deinit(alloc);
+        try std.testing.expect(!d0.hasAny());
+    }
+    {
+        var d1 = try declaration.classify(alloc, .{}, .{ .recipes = " : , " }, "");
+        defer d1.deinit(alloc);
+        try std.testing.expect(!d1.hasAny());
+    }
+    {
+        var d2 = try declaration.classify(alloc, .{}, .{ .recipes = "recipes/a.yaml" }, "");
+        defer d2.deinit(alloc);
+        try std.testing.expect(d2.hasAny());
+    }
 }
 
 test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field-by-field" {
@@ -6873,13 +6944,10 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     }
 }
 
-test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from env map" {
+test "#496 (M11): recipe.detectHostProbeWithIoAlloc reads QPK_DEVICE from typed target env" {
     const alloc = std.testing.allocator;
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("QPK_DEVICE", "my-gpu");
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, &env);
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{ .device = "my-gpu" });
     defer probe.deinit(alloc);
     try std.testing.expectEqualStrings("my-gpu", probe.device.?);
     try std.testing.expectEqualStrings("my-gpu", probe.device_id.?);
@@ -7332,6 +7400,26 @@ test "qpk-tag-verify: HEAD is exact-only and never falls back to refs/tags/HEAD 
         try std.testing.expectEqualStrings("HEAD", r.ref);
         try std.testing.expectEqualStrings(head_sha, r.expected.slice());
     }
+
+    // 4. Case/prefix lookalikes ("head", "HEADS") are ordinary shorthand refs, not exact "HEAD".
+    const lower_head_sha = "5555555555555555555555555555555555555555";
+    const heads_branch_sha = "6666666666666666666666666666666666666666";
+    const with_lookalikes =
+        head_sha ++ "\tHEAD\n" ++
+        lower_head_sha ++ "\trefs/heads/head\n" ++
+        heads_branch_sha ++ "\trefs/heads/HEADS\n";
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, with_lookalikes, "head", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/head", r.ref);
+        try std.testing.expectEqualStrings(lower_head_sha, r.expected.slice());
+    }
+    {
+        var r = try fetcher.resolveGitRefFromListing(alloc, with_lookalikes, "HEADS", "pkg", "https://example.invalid/r.git");
+        defer r.deinit(alloc);
+        try std.testing.expectEqualStrings("refs/heads/HEADS", r.ref);
+        try std.testing.expectEqualStrings(heads_branch_sha, r.expected.slice());
+    }
 }
 
 test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with RevNotCommit" {
@@ -7392,7 +7480,12 @@ test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with R
 
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
-    const host_path: []const u8 = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    const qsenv = @import("qsenv");
+    const host_path: []const u8 = blk_p: {
+        var diag: qsenv.ParseDiagnostic = .{};
+        const cfg = qsenv.Config.initForImageFromEnv(.qpk, &diag) catch break :blk_p "/usr/bin:/bin";
+        break :blk_p cfg.get(.path);
+    };
     try env_map.put(alloc, "PATH", host_path);
     try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
     try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_key);
@@ -7445,15 +7538,7 @@ test "#340: declared-only resolution ignores spoofed env vars and runtime NAX ga
 
     // 1. Declared-only builder ignores spoofed env vars (`QPK_VENDOR`, `QPK_GPU_FAMILY`,
     //    `QPK_FEATURES`, `QPK_SETTING_NAX`) and never populates `device` / `device_id`.
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("QPK_VENDOR", "apple");
-    try env.put("QPK_GPU_FAMILY", "apple10");
-    try env.put("QPK_ENDPOINT", "metal");
-    try env.put("QPK_FEATURES", "metal4,nax_int8,nax_bf16,simdgroup_matrix");
-    try env.put("QPK_SETTING_NAX", "1");
-
-    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, io, null, null, &env);
+    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, io, null, null, .{});
     defer probe.deinit(alloc);
     try std.testing.expectEqual(@as(?[]const u8, null), probe.device);
     try std.testing.expectEqual(@as(?[]const u8, null), probe.device_id);
@@ -7556,6 +7641,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
             alloc,
             io,
             &base_env,
+            .{ .home = .{ .home = root } },
             &m,
             "dump",
             &.{},
@@ -7580,6 +7666,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
             alloc,
             io,
             &base_env,
+            .{ .home = .{ .home = root } },
             &m,
             "dump",
             &.{},
@@ -7608,6 +7695,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
                 alloc,
                 io,
                 &base_env,
+                .{ .home = .{ .home = root } },
                 &m,
                 "dump",
                 &.{},
@@ -7625,6 +7713,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
             alloc,
             io,
             &base_env,
+            .{ .home = .{ .home = root } },
             &m,
             "dump",
             &.{},
@@ -7652,6 +7741,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
                 alloc,
                 io,
                 &base_env,
+                .{ .home = .{ .home = root } },
                 &m,
                 "dump",
                 &.{},
@@ -7668,6 +7758,7 @@ test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer
             alloc,
             io,
             &base_env,
+            .{ .home = .{ .home = root } },
             &m,
             "dump",
             &.{},
@@ -8441,6 +8532,125 @@ test "manifest: isValidHostMetalBackendRev single owner accepts main and full SH
     try std.testing.expect(manifest.isValidHostMetalBackendRev(manifest.defaultMetalBackendRev()));
 }
 
+test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lock" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const runner = @import("runner.zig");
+    const resolution = @import("resolution.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+
+    const prev_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(prev_cwd);
+    const prev_cwd_z = try alloc.dupeSentinel(u8, prev_cwd, 0);
+    defer alloc.free(prev_cwd_z);
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(prev_cwd_z.ptr);
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: empty-legacy-lock-test
+        \\  version: 0.1.0
+        \\scripts:
+        \\  touch_out: 'printf ran > ran.txt'
+        \\
+    );
+    defer m.deinit();
+
+    var base_env = std.process.Environ.Map.init(alloc);
+    defer base_env.deinit();
+    try base_env.put("HOME", root);
+    const run_env: runner.RunEnv = .{ .home = .{ .home = root } };
+
+    var decl = try declaration.classify(alloc, .{ .endpoint = "cpu" }, .{}, root);
+    defer decl.deinit(alloc);
+    var target = try recipe.resolveDeclarationWithIoAlloc(alloc, io, &decl);
+    defer target.deinit(alloc);
+
+    // 1. Empty legacy v1 lockfile -> fails closed with LegacyLockfile without running script.
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = manifest.LOCK_FILE,
+        .data = "version: 1\npackages: {}\n",
+    });
+    try std.testing.expectError(
+        error.LegacyLockfile,
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null),
+    );
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
+
+    // 2. Empty legacy v2 lockfile with resolution: null -> fails closed with LegacyLockfile without running script.
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = manifest.LOCK_FILE,
+        .data = "version: 2\nresolution: null\npackages: {}\n",
+    });
+    try std.testing.expectError(
+        error.LegacyLockfile,
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null),
+    );
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
+
+    // 3. Green control: valid empty v3 lockfile with matching resolution fingerprint runs cleanly.
+    var empty_v3 = manifest.Lockfile.init(alloc);
+    defer empty_v3.deinit();
+    const inputs = try resolution.prepareWithRecipeDigests(&m, &.{}, &.{});
+    empty_v3.resolution = try empty_v3.fingerprint(&m, "cpu", null, false, inputs);
+    const v3_yaml = try empty_v3.serialize(alloc);
+    defer alloc.free(v3_yaml);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.LOCK_FILE, .data = v3_yaml });
+    {
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null);
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("ran", out);
+    }
+
+    // 4. Green control: valid empty v3 lockfile with resolution: null runs cleanly.
+    std.Io.Dir.cwd().deleteFile(io, "ran.txt") catch {};
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = manifest.LOCK_FILE,
+        .data = "version: 3\nresolution: null\npackages: {}\n",
+    });
+    {
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null);
+        try std.testing.expectEqual(@as(u8, 0), rc);
+        const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("ran", out);
+    }
+}
+
+test "#390: subdir SemVer resolution accepts only package-scoped tags and ignores root tags" {
+    const alloc = std.testing.allocator;
+    const ls_mixed =
+        "1111111111111111111111111111111111111111\trefs/tags/quickbatch@0.1.0\n" ++
+        "2222222222222222222222222222222222222222\trefs/tags/v0.1.3\n";
+
+    // Subdir dependency (`allow_unscoped = false`): scoped tag `quickbatch@0.1.0` wins over higher root tag `v0.1.3`.
+    var sub_m = (try semver.selectSharedTagScoped(alloc, ls_mixed, &.{"^0.1.0"}, &.{"quickbatch"}, &.{}, false)).?;
+    defer sub_m.deinit(alloc);
+    try std.testing.expectEqualStrings("quickbatch@0.1.0", sub_m.tag);
+    try std.testing.expectEqualStrings("0.1.0", sub_m.version);
+    try std.testing.expectEqualStrings("1111111111111111111111111111111111111111", sub_m.commit_sha);
+
+    // Subdir dependency with only an unscoped root tag returns null (never falls back to root tag).
+    const ls_root_only = "2222222222222222222222222222222222222222\trefs/tags/v0.1.3\n";
+    const sub_none = try semver.selectSharedTagScoped(alloc, ls_root_only, &.{"^0.1.0"}, &.{"quickbatch"}, &.{}, false);
+    try std.testing.expect(sub_none == null);
+
+    // Repo-root dependency (`allow_unscoped = true`) still matches unscoped root tag `v0.1.3`.
+    var root_m = (try semver.selectSharedTagScoped(alloc, ls_root_only, &.{"^0.1.0"}, &.{"quickbatch"}, &.{}, true)).?;
+    defer root_m.deinit(alloc);
+    try std.testing.expectEqualStrings("v0.1.3", root_m.tag);
+    try std.testing.expectEqualStrings("0.1.3", root_m.version);
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
@@ -8457,6 +8667,8 @@ test {
     std.testing.refAllDecls(store_tests);
     std.testing.refAllDecls(@import("runtime.zig"));
     std.testing.refAllDecls(@import("tools.zig"));
+    std.testing.refAllDecls(@import("cli_args.zig"));
+    std.testing.refAllDecls(declaration);
 }
 
 comptime {

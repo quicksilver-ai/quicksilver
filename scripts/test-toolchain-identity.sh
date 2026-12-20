@@ -19,11 +19,16 @@ FAIL=0
 pass() { echo "PASS $1"; PASS=$((PASS + 1)); }
 fail() { echo "FAIL $1: $2" >&2; FAIL=$((FAIL + 1)); }
 
-# Build host qs-aot binary once for direct Step 1/2 unit cases (K4, K6, K8).
-(cd "$ROOT" && "$ZIG_BIN" build qs-aot-build -Dprecompile-metal=false)
+# Build host qs-aot and single-owner qs-kg-validate binaries once for direct Step 1/2/K9 checks.
+(cd "$ROOT" && "$ZIG_BIN" build qs-aot-build qs-kg-validate -Dprecompile-metal=false)
 QS_AOT="$ROOT/zig-out/bin/qs-aot"
+KG_VALIDATE="$ROOT/zig-out/bin/qs-kg-validate"
 if [ ! -x "$QS_AOT" ]; then
   echo "FAIL build: $QS_AOT missing" >&2
+  exit 1
+fi
+if [ ! -x "$KG_VALIDATE" ]; then
+  echo "FAIL build: $KG_VALIDATE missing" >&2
   exit 1
 fi
 
@@ -453,16 +458,50 @@ k9_dir="$TMP/k9"
 k9_cache="$k9_dir/zig-cache"
 mkdir -p "$k9_dir"
 k9_err=""
-k9_tsv="$("$FETCH_PINNED" --verify-only metal-toolchain 2>"$k9_dir/fetch.err" || true)"
 k9_metal_bin=""
 k9_metallib_bin=""
 k9_dev=""
-if [ -n "$k9_tsv" ]; then
-  IFS=$'\t' read -r k9_metal_bin k9_metallib_bin _ _ _ k9_dev <<< "$k9_tsv"
+
+k9_parse_verify_file() {
+  local raw_file="$1" err_file="$2" parsed_out="" kv_line=""
+  k9_metal_bin=""
+  k9_metallib_bin=""
+  k9_dev=""
+  if ! parsed_out="$("$KG_VALIDATE" parse-verify < "$raw_file" 2>"$err_file")"; then
+    return 1
+  fi
+  while IFS= read -r kv_line; do
+    case "$kv_line" in
+      metal_bin=*) k9_metal_bin="${kv_line#metal_bin=}" ;;
+      metallib_bin=*) k9_metallib_bin="${kv_line#metallib_bin=}" ;;
+      developer_dir=*) k9_dev="${kv_line#developer_dir=}" ;;
+      admitted_ver=*|full_ver=*|installed_dir=*) ;;
+      *)
+        printf 'unexpected parse-verify line: %s\n' "$kv_line" >"$err_file"
+        return 1
+        ;;
+    esac
+  done <<< "$parsed_out"
+  [ -n "$k9_metal_bin" ] && [ -n "$k9_metallib_bin" ] && [ -n "$k9_dev" ]
+}
+
+# Verify K9's reader rejects malformed records (empty installed_dir, 7th field) via qs-kg-validate parse-verify.
+printf '/tc/bin/metal\t/tc/bin/metallib\t32023.922\t32023.922.4\t\t/dev/dir\n' > "$k9_dir/bad_empty_inst.raw"
+printf '/tc/bin/metal\t/tc/bin/metallib\t32023.922\t32023.922.4\t/tc/bin\t/dev/dir\textra\n' > "$k9_dir/bad_7fields.raw"
+if k9_parse_verify_file "$k9_dir/bad_empty_inst.raw" "$k9_dir/bad1.err" \
+   || ! grep -Fq "EmptyField" "$k9_dir/bad1.err"; then
+  k9_err="K9 reader failed to refuse empty installed_dir via parse-verify ($(cat "$k9_dir/bad1.err" 2>/dev/null))"
+elif k9_parse_verify_file "$k9_dir/bad_7fields.raw" "$k9_dir/bad2.err" \
+     || ! grep -Fq "WrongFieldCount" "$k9_dir/bad2.err"; then
+  k9_err="K9 reader failed to refuse 7-field record via parse-verify ($(cat "$k9_dir/bad2.err" 2>/dev/null))"
+elif ! "$FETCH_PINNED" --verify-only metal-toolchain >"$k9_dir/verify.raw" 2>"$k9_dir/fetch.err"; then
+  k9_err="fetch-pinned --verify-only failed (err=$(cat "$k9_dir/fetch.err" 2>/dev/null))"
+elif ! k9_parse_verify_file "$k9_dir/verify.raw" "$k9_dir/parse.err"; then
+  k9_err="qs-kg-validate parse-verify rejected fetch-pinned output ($(cat "$k9_dir/parse.err" 2>/dev/null))"
+elif [ ! -x "$k9_metal_bin" ] || [ ! -x "$k9_metallib_bin" ]; then
+  k9_err="verified metal or metallib is not executable (metal='$k9_metal_bin' metallib='$k9_metallib_bin')"
 fi
-if [ -z "$k9_dev" ] || [ ! -x "$k9_metal_bin" ] || [ ! -x "$k9_metallib_bin" ]; then
-  k9_err="fetch-pinned --verify-only failed (tsv='$k9_tsv' err=$(cat "$k9_dir/fetch.err" 2>/dev/null))"
-else
+if [ -z "$k9_err" ]; then
   k9_readobj="$(dirname "$k9_metal_bin")/metal-readobj"
   if [ ! -x "$k9_readobj" ]; then
     k9_err="missing sibling metal-readobj next to '$k9_metal_bin'"

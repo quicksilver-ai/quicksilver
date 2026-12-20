@@ -576,7 +576,7 @@ rm -f ran.marker
 "$qpk" run --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/child.yaml --recipe recipes/base.yaml probe
 test -f ran.marker
 rm -f ran.marker
-"$qpk" probe --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/child.yaml --recipe recipes/base.yaml
+QUICKSILVER_ENDPOINT="cpu" QPK_DEVICE_FILE="profiles/dev-a.yaml" QPK_RECIPES="recipes/child.yaml:recipes/base.yaml" "$qpk" probe
 test -f ran.marker
 
 # #412: env-only QPK_RECIPES / QPK_DEVICE_FILE / QPK_DEVICE (no CLI flags) must be enforced by verify.

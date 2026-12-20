@@ -168,6 +168,7 @@ pub const LiteralArg = struct {
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
     names_only_in_owners: NamesOnlyInOwners,
+    strings_only_in_owners: []const []const u8,
     no_binop_on_field: NoBinopOnField,
     fn_requires: FnRequires,
     forbid_names_in_decls: ForbidNamesInDecls,
@@ -185,7 +186,7 @@ pub const Row = struct {
     scope: []const []const u8,
     owners: []const Site = &.{},
     allow: []const Allow = &.{},
-    /// `test` decls and `*_test.zig` files are skipped by default.
+    /// `test` blocks are skipped by default; filenames (such as `*_test.zig`) are never exempted.
     include_tests: bool = false,
     /// Advisory lint marker when the primary guarantee is a compile-time form.
     lint: bool = false,

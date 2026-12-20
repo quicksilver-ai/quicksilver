@@ -6,7 +6,8 @@
 //!    `smoke_rope_empty`) with the row's own `MathOrder` -> `MathMode` flags:
 //!    - Always on (macOS + Linux CI): freestanding NVPTX LLVM IR via `zig c++`.
 //!    - On macOS: pinned Apple `metal` resolved strictly via
-//!      `scripts/ci/fetch-pinned.sh --verify metal-toolchain` (5-field TSV; field 0 = `metal`).
+//!      `scripts/ci/fetch-pinned.sh --verify metal-toolchain` (6-field TSV parsed by
+//!      `quickgroup_common.metal_verify_record.parse`; field 0 = `metal`).
 //!      Under `CI`, any non-zero `--verify` exit fails closed (never skips). Outside `CI`,
 //!      absence prints an explicit `SKIP` line.
 //! 2. Zero-overhead proofs (both NVPTX LLVM IR and Apple Metal AIR via `metal -S -emit-llvm`):
@@ -21,6 +22,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fusion = @import("quickgroup_fusion");
 const kg_common = @import("quickgroup_common");
+const nax_bf16_air_proofs = @import("nax_bf16_air_proofs");
+const nax_int8_air_proofs = @import("nax_int8_air_proofs");
 
 fn runCmd(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) !void {
     const res = try std.process.run(allocator, io, .{ .argv = argv });
@@ -277,21 +280,12 @@ const MetalVerifyResult = union(enum) {
     absent: struct { rc: u8, stderr: []u8 },
 };
 
-/// Parses exact 6-field single-line TSV stdout from `fetch-pinned.sh --verify metal-toolchain`:
-/// `metal_bin \t metallib_bin \t admitted_ver \t full_ver \t installed_dir \t developer_dir`.
+/// Parses exact 6-field single-line TSV stdout from `fetch-pinned.sh --verify metal-toolchain`
+/// via the single-owner `quickgroup_common.metal_verify_record.parse` parser.
 fn parseMetalVerifyStdout(stdout: []const u8) ![]const u8 {
-    const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
-    if (std.mem.indexOfAny(u8, trimmed, "\r\n") != null) return error.MalformedMetalVerifyOutput;
-    var fields = std.mem.splitScalar(u8, trimmed, '\t');
-    const metal_bin = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    _ = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    const dev_dir = fields.next() orelse return error.MalformedMetalVerifyOutput;
-    if (fields.next() != null) return error.MalformedMetalVerifyOutput;
-    if (metal_bin.len == 0 or dev_dir.len == 0) return error.MalformedMetalVerifyOutput;
-    return metal_bin;
+    const rec = kg_common.metal_verify_record.parse(stdout) catch
+        return error.MalformedMetalVerifyOutput;
+    return rec.metal_bin;
 }
 
 fn verifyPinnedMetalToolchain(
@@ -460,9 +454,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(allocator);
     defer allocator.free(args);
 
-    if (args.len != 9) {
+    if (args.len != 5) {
         std.debug.print(
-            "usage: zero_overhead_check <zig_exe> <fetch_pinned_sh> <smoke_map_identity.metal> <smoke_map_scaled.metal> <smoke_rope_empty.metal> <nax_gemm_i8_b256f_bf16.metal> <nax_bf16_gemm_nt_bf16.metal> <out_ok_path>\n",
+            "usage: zero_overhead_check <zig_exe> <fetch_pinned_sh> <gen_dev_dir> <out_ok_path>\n",
             .{},
         );
         std.process.exit(2);
@@ -470,12 +464,15 @@ pub fn main(init: std.process.Init) !void {
 
     const zig_exe = args[1];
     const fetch_pinned_sh = args[2];
-    const map_id_path = args[3];
-    const map_sc_path = args[4];
-    const rope_empty_path = args[5];
-    const nax_matmul_path = args[6];
-    const nax_bf16_path = args[7];
-    const out_ok_path = args[8];
+    const dev_dir_path = args[3];
+    const out_ok_path = args[4];
+
+    const map_id_path = try std.fs.path.join(allocator, &.{ dev_dir_path, "smoke_map_identity_metal.metal" });
+    defer allocator.free(map_id_path);
+    const map_sc_path = try std.fs.path.join(allocator, &.{ dev_dir_path, "smoke_map_scaled_metal.metal" });
+    defer allocator.free(map_sc_path);
+    const rope_empty_path = try std.fs.path.join(allocator, &.{ dev_dir_path, "smoke_rope_empty_metal.metal" });
+    defer allocator.free(rope_empty_path);
 
     const cwd = std.Io.Dir.cwd();
     const work_dir = std.fs.path.dirname(out_ok_path) orelse ".";
@@ -484,8 +481,6 @@ pub fn main(init: std.process.Init) !void {
     const map_id_mode = try mathModeForGraphId("smoke_map_identity");
     const map_sc_mode = try mathModeForGraphId("smoke_map_scaled");
     const rope_empty_mode = try mathModeForGraphId("smoke_rope_empty");
-    const nax_matmul_mode = try mathModeForGraphId("nax_gemm_i8_b256f_bf16");
-    const nax_bf16_mode = try mathModeForGraphId("nax_bf16_gemm_nt_bf16");
 
     const map_id_src = try cwd.readFileAlloc(io, map_id_path, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(map_id_src);
@@ -661,114 +656,20 @@ pub fn main(init: std.process.Init) !void {
                 // Compiled Metal AIR proof for `.mlx_safe` (FMA + strict IEEE fdiv) vs `.precise` (separate fmul+fadd).
                 try checkMetalFpContractPolicy(allocator, io, cwd, work_dir, metal_bin);
 
-                // Proofs 3+: Metal 4.0 NAX MatmulCore zero-overhead proofs.
+                // Proofs 3+: Metal 4.0 NAX MatmulCore zero-overhead proofs registered per kernel group
+                // (`packages/groups/nax_int8/air_proofs.zig` and `packages/groups/nax_bf16/air_proofs.zig`).
                 // Each entry compares generated `qs_fus__*` (full `InstBinding`/`Binding` template
                 // dispatch) against a minimal hand-written direct binding calling `::run` directly,
                 // plus a `+1.0f` mutant. Kept in one shared loop so all proofs share the same file-I/O
                 // call sites in `main`.
-                const Metal4AirProof = struct {
-                    label: []const u8,
-                    src_path: []const u8,
-                    mode: fusion.contract.MathMode,
-                    k_marker: []const u8,
-                    gen_fn: []const u8,
-                    dir_fn: []const u8,
-                    direct_tail: []const u8,
-                    mut_needle: []const u8,
-                    mut_replacement: []const u8,
-                    file_gen: []const u8,
-                    file_dir: []const u8,
-                    file_mut: []const u8,
-                    ll_gen: []const u8,
-                    ll_dir: []const u8,
-                    ll_mut: []const u8,
-                };
-                const metal4_proofs = [_]Metal4AirProof{
-                    .{
-                        .label = "metal4-air-nax-matmul-b256f",
-                        .src_path = nax_matmul_path,
-                        .mode = nax_matmul_mode,
-                        .k_marker = "QS_KERNEL qs_fus__nax_gemm_i8_b256f_bf16(",
-                        .gen_fn = "qs_fus__nax_gemm_i8_b256f_bf16",
-                        .dir_fn = "qs_direct__nax_gemm_i8_b256f_bf16",
-                        .direct_tail =
-                        \\struct QsDirectNaxBinding {
-                        \\    typedef ::qs_gen__nax_gemm_i8_b256f_bf16__metal::Binding::Tile Tile;
-                        \\    typedef ::qs_hooks::Int8DenseActLoader act_t;
-                        \\    typedef ::qs_hooks::Int8TileWeightLoader weight_t;
-                        \\    typedef ::qs_hooks::B256fScaleFold k_fold_t;
-                        \\    typedef ::qs_hooks::NaxStoreBf16 store_t;
-                        \\};
-                        \\QS_KERNEL qs_direct__nax_gemm_i8_b256f_bf16(
-                        \\    QS_BUF_IN(qs_i8, qs__op_x_q, 0),
-                        \\    QS_BUF_IN(qs_i8, qs__op_w_q, 1),
-                        \\    QS_BUF_IN(float, qs__op_x_s, 2),
-                        \\    QS_BUF_IN(float, qs__op_w_s, 3),
-                        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 4),
-                        \\    QS_PARAM(::qs_gen__nax_gemm_i8_b256f_bf16__metal::Params, p, 5)
-                        \\    QS_METAL_MIN_ATTRS
-                        \\) {
-                        \\    ::qs_gen__nax_gemm_i8_b256f_bf16__metal::Bindings b;
-                        \\    b.qs__op_x_q = qs__op_x_q;
-                        \\    b.qs__op_w_q = qs__op_w_q;
-                        \\    b.qs__op_x_s = qs__op_x_s;
-                        \\    b.qs__op_w_s = qs__op_w_s;
-                        \\    b.qs__op_y_out = qs__op_y_out;
-                        \\    threadgroup qs_u8 qs__tg_smem[qs_cores::NaxMatmulCore::smem_bytes<QsDirectNaxBinding>()] __attribute__((aligned(16)));
-                        \\    ::qs_cores::NaxMatmulCore::run<QsDirectNaxBinding>(b, p, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
-                        \\}
-                        \\
-                        ,
-                        .mut_needle = "return metal::fma(c_val, sxb[r] * swb[n], acc);",
-                        .mut_replacement = "return metal::fma(c_val, sxb[r] * swb[n], acc) + 1.0f;",
-                        .file_gen = "zo_nax_gen.metal",
-                        .file_dir = "zo_nax_dir.metal",
-                        .file_mut = "zo_nax_mut.metal",
-                        .ll_gen = "zo_nax_gen_air.ll",
-                        .ll_dir = "zo_nax_dir_air.ll",
-                        .ll_mut = "zo_nax_mut_air.ll",
-                    },
-                    .{
-                        .label = "metal4-air-nax-bf16-nt",
-                        .src_path = nax_bf16_path,
-                        .mode = nax_bf16_mode,
-                        .k_marker = "QS_KERNEL qs_fus__nax_bf16_gemm_nt_bf16(",
-                        .gen_fn = "qs_fus__nax_bf16_gemm_nt_bf16",
-                        .dir_fn = "qs_direct__nax_bf16_gemm_nt_bf16",
-                        .direct_tail =
-                        \\struct QsDirectNaxBf16Binding {
-                        \\    typedef ::qs_gen__nax_bf16_gemm_nt_bf16__metal::Binding::Tile Tile;
-                        \\    typedef ::qs_hooks::NaxBf16ActLoader act_t;
-                        \\    typedef ::qs_hooks::Bf16DenseWeightLoader weight_t;
-                        \\    typedef ::QsIdentityHook k_fold_t;
-                        \\    typedef ::qs_hooks::NaxBf16StoreBf16 store_t;
-                        \\};
-                        \\QS_KERNEL qs_direct__nax_bf16_gemm_nt_bf16(
-                        \\    QS_BUF_IN(qs_bf16, qs__op_x_in, 0),
-                        \\    QS_BUF_IN(qs_bf16, qs__op_w_in, 1),
-                        \\    QS_BUF_OUT(qs_bf16, qs__op_y_out, 2),
-                        \\    QS_PARAM(::qs_gen__nax_bf16_gemm_nt_bf16__metal::Params, qs__params, 3)
-                        \\    QS_METAL_MIN_ATTRS
-                        \\) {
-                        \\    ::qs_gen__nax_bf16_gemm_nt_bf16__metal::Bindings qs__b = { qs__op_x_in, qs__op_w_in, qs__op_y_out };
-                        \\    QS_SHARED(qs_u8, qs__tg_smem, ::qs_cores::NaxBf16MatmulCore::template smem_bytes<QsDirectNaxBf16Binding>()) __attribute__((aligned(16)));
-                        \\    ::qs_cores::NaxBf16MatmulCore::template run<QsDirectNaxBf16Binding>(qs__b, qs__params, qs__tg_smem QS_METAL_MIN_PASS_ATTRS);
-                        \\}
-                        \\
-                        ,
-                        .mut_needle = "dT[i] = bfloat(cT[i]);",
-                        .mut_replacement = "dT[i] = bfloat(cT[i] + 1.0f);",
-                        .file_gen = "zo_nax_bf16_gen.metal",
-                        .file_dir = "zo_nax_bf16_dir.metal",
-                        .file_mut = "zo_nax_bf16_mut.metal",
-                        .ll_gen = "zo_nax_bf16_gen_air.ll",
-                        .ll_dir = "zo_nax_bf16_dir_air.ll",
-                        .ll_mut = "zo_nax_bf16_mut_air.ll",
-                    },
-                };
+                const metal4_proofs = nax_int8_air_proofs.AIR_PROOFS ++ nax_bf16_air_proofs.AIR_PROOFS;
 
                 for (metal4_proofs) |proof| {
-                    const src = try cwd.readFileAlloc(io, proof.src_path, allocator, .limited(4 * 1024 * 1024));
+                    const src_path = try std.fs.path.join(allocator, &.{ dev_dir_path, proof.generated_filename });
+                    defer allocator.free(src_path);
+                    const mode = try mathModeForGraphId(proof.graph_id);
+
+                    const src = try cwd.readFileAlloc(io, src_path, allocator, .limited(4 * 1024 * 1024));
                     defer allocator.free(src);
                     const k_pos = std.mem.indexOf(u8, src, proof.k_marker) orelse return error.MissingGeneratedKernelMarker;
                     const dir_src = try std.mem.concat(allocator, u8, &.{ src[0..k_pos], proof.direct_tail });
@@ -794,9 +695,9 @@ pub fn main(init: std.process.Init) !void {
                     defer allocator.free(ll_dir);
                     const ll_mut = try std.fs.path.join(allocator, &.{ work_dir, proof.ll_mut });
                     defer allocator.free(ll_mut);
-                    try compileMetalAir(allocator, io, metal_bin, "metal4.0", proof.mode, true, p_gen, ll_gen);
-                    try compileMetalAir(allocator, io, metal_bin, "metal4.0", proof.mode, true, p_dir, ll_dir);
-                    try compileMetalAir(allocator, io, metal_bin, "metal4.0", proof.mode, true, p_mut, ll_mut);
+                    try compileMetalAir(allocator, io, metal_bin, "metal4.0", mode, true, p_gen, ll_gen);
+                    try compileMetalAir(allocator, io, metal_bin, "metal4.0", mode, true, p_dir, ll_dir);
+                    try compileMetalAir(allocator, io, metal_bin, "metal4.0", mode, true, p_mut, ll_mut);
 
                     const ir_g = try cwd.readFileAlloc(io, ll_gen, allocator, .limited(8 * 1024 * 1024));
                     defer allocator.free(ir_g);
@@ -849,35 +750,17 @@ test "zero-overhead: mutant detector catches identical IR and passes on differin
     try std.testing.expectError(error.EmptyHookOverheadDetected, checkPairAndMutant("unit-overhead", base_ir, diff_ir, diff_ir));
 }
 
-test "zero-overhead: verifyPinnedMetalToolchain refuses 6-field and multi-line verify stdout" {
+test "zero-overhead: verifyPinnedMetalToolchain conforms to metal_verify_record single-owner rules" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    // Direct parser checks: valid 6 fields pass; 5 fields, 7 fields, empty field 0, and multi-line fail.
-    try std.testing.expectEqualStrings(
-        "/usr/bin/true",
-        try parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\n"),
-    );
-    try std.testing.expectError(
-        error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\n"),
-    );
-    try std.testing.expectError(
-        error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\tEXTRA\n"),
-    );
-    try std.testing.expectError(
-        error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\n"),
-    );
-    try std.testing.expectError(
-        error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\nsecond-line\n"),
-    );
-    try std.testing.expectError(
-        error.MalformedMetalVerifyOutput,
-        parseMetalVerifyStdout("/usr/bin/true\t/usr/bin/true\t32023.921\t32023.921.5\t/tmp/metal\t/dev/dir\r\nsecond-line\r\n"),
-    );
+    for (kg_common.metal_verify_record.conformance_cases) |tc| {
+        if (tc.expected_error != null) {
+            try std.testing.expectError(error.MalformedMetalVerifyOutput, parseMetalVerifyStdout(tc.input));
+        } else {
+            try std.testing.expectEqualStrings("/tc/bin/metal", try parseMetalVerifyStdout(tc.input));
+        }
+    }
 
     // End-to-end verifyPinnedMetalToolchain with fake --verify scripts printing a real executable
     // path in field 0: 7 fields and multi-line must both fail directly with MalformedMetalVerifyOutput.

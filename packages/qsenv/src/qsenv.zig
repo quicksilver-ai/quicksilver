@@ -2,17 +2,15 @@
 //! Single-owner runtime environment reader and comptime lookup table (`qsenv`).
 //!
 //! Pure std + libc; zero dependencies on other Quicksilver packages.
-//! Architecture (single-owner env class):
-//! - ONE reader (`Config.initFromEnv`), called once at library init into an immutable `Config`.
-//! - ONE comptime lookup table (`TABLE`) keyed by `VarId`: name, kind, and default.
-//!   Defaults live ONLY in `TABLE`, never at call sites.
+//! Architecture (#494):
+//! - ONE reader (`Config.initFromEnv` / `initForImageFromEnv` / `initForImageFromMap`),
+//!   called once per OS image into an immutable `Config`.
+//! - ONE comptime lookup table (`TABLE`) keyed by `VarId`: name, image ownership, kind/grammar,
+//!   default, consumer, and doc line. Defaults live ONLY in `TABLE`, never at call sites.
 //! - Empty value (`""`) is treated as unset (`${X:-}` shell convention).
 //! - Fail-closed parsing: unrecognized non-empty values return `Error.InvalidEnvValue`
-//!   and populate `ParseDiagnostic.var_name` with the offending variable name.
-//! - Zero lazy globals; tests construct overrides via `Config.withOverride`.
-//!
-//! P0a scope: owns `QS_EAGER_V2` only (with removal expiry tracked in #464).
-//! Additional KEEP variables and `VarKind` variants land as rows in #494.
+//!   and populate `ParseDiagnostic` with the offending variable name, raw value, and expected grammar.
+//! - Zero heap allocations and zero mutable globals; tests construct overrides via `Config.withOverride`.
 
 const std = @import("std");
 
@@ -20,40 +18,278 @@ pub const Error = error{
     InvalidEnvValue,
 };
 
+/// Shipped OS image / binary that owns reading a subset of `TABLE`.
+pub const Image = enum {
+    libquicksilver,
+    quickdevice,
+    qpk,
+    python_binding,
+};
+
+pub const ImageMask = struct {
+    libquicksilver: bool = false,
+    quickdevice: bool = false,
+    qpk: bool = false,
+    python_binding: bool = false,
+
+    pub fn contains(self: ImageMask, img: Image) bool {
+        return switch (img) {
+            .libquicksilver => self.libquicksilver,
+            .quickdevice => self.quickdevice,
+            .qpk => self.qpk,
+            .python_binding => self.python_binding,
+        };
+    }
+};
+
+/// Single-owner reduction-order enum for `QUICKSILVER_MATH_ORDER`.
+pub const MathOrder = enum(u8) {
+    fast_lossless = 0,
+    mlx = 1,
+
+    pub fn name(self: MathOrder) []const u8 {
+        return switch (self) {
+            .fast_lossless => "fast_lossless",
+            .mlx => "mlx",
+        };
+    }
+};
+
 pub const VarKind = enum {
-    /// Strict boolean toggle: unset or "" -> table default, "0" -> false, "1" -> true,
-    /// any other non-empty string -> `Error.InvalidEnvValue`.
+    /// Strict boolean toggle: unset or "" -> default, "0" -> false, "1" -> true.
     bool_01,
+    /// Decimal unsigned integer strictly inside `[min_uint, max_uint]` (no trim, no clamp).
+    uint,
+    /// Exact lowercase enum value (`MathOrder`: `"fast_lossless"` | `"mlx"`).
+    math_order,
+    /// Any non-empty string (paths, path lists, tokens, or formulas). Empty `""` -> default.
+    path,
 };
 
 pub const VarId = enum(usize) {
-    eager_v2 = 0,
+    // ── libquicksilver ───────────────────────────────────────────────────────
+    math_order = 0,
+    warm_pool_mb = 1,
+    backend_path = 2,
+    cuda_rms_threads = 3,
+    trace_cuda = 4,
+    eager_v2 = 5,
+    unretained_cb = 6,
+
+    // ── libquickdevice / quickdevice CLI / qpk CLI ───────────────────────────
+    home = 7,
+    quickdevice_file = 8,
+    qpk_device = 9,
+    qpk_device_file = 10,
+    qpk_recipes = 11,
+    endpoint = 12,
+    quickpack_home = 13,
+    hf_token = 14,
+    path = 15,
+
+    // ── Host Python binding (documented in TABLE; read by host binding only) ─
+    quicksilver_lib = 16,
 };
 
 pub const VarSpec = struct {
     id: VarId,
     name: [:0]const u8,
     kind: VarKind,
+    images: ImageMask,
     default_bool: bool = false,
+    default_uint: u64 = 0,
+    min_uint: u64 = 0,
+    max_uint: u64 = std.math.maxInt(u64),
+    default_math_order: MathOrder = .fast_lossless,
+    default_path: ?[]const u8 = null,
+    grammar_hint: []const u8 = "",
     consumer: []const u8,
     doc: []const u8,
 };
 
-/// Diagnostic populated when `Config.initFromEnv` / `initFromLookup` fails closed.
+/// Diagnostic populated when `Config.init*` fails closed.
 pub const ParseDiagnostic = struct {
     var_name: []const u8 = "",
     raw_value: []const u8 = "",
+    expected: []const u8 = "",
 };
 
-/// Single source of truth for all `qsenv`-owned environment variables.
+/// Maximum valid MiB value for `QUICKSILVER_WARM_POOL_MB` (`u32` MiB; `max_uint * 1 MiB` fits in `u64`/`usize` on 64-bit).
+pub const MAX_WARM_POOL_MB: u64 = std.math.maxInt(u32);
+
+/// Single source of truth for all `qsenv`-owned runtime environment variables.
 pub const TABLE = [_]VarSpec{
+    .{
+        .id = .math_order,
+        .name = "QUICKSILVER_MATH_ORDER",
+        .kind = .math_order,
+        .images = .{ .libquicksilver = true },
+        .default_math_order = .fast_lossless,
+        .grammar_hint = "`fast_lossless` \\| `mlx`",
+        .consumer = "src/config.zig (types.getMathOrder)",
+        .doc = "Default floating-point reduction order policy for deterministic kernels.",
+    },
+    .{
+        .id = .warm_pool_mb,
+        .name = "QUICKSILVER_WARM_POOL_MB",
+        .kind = .uint,
+        .images = .{ .libquicksilver = true },
+        .default_uint = 64,
+        .min_uint = 0,
+        .max_uint = MAX_WARM_POOL_MB,
+        .grammar_hint = "u32 MiB (`0`..`4294967295`)",
+        .consumer = "src/config.zig (Device.env.warm_pool_bytes)",
+        .doc = "Startup warmbuffer pool pre-allocation budget in MiB (`0` disables prewarm).",
+    },
+    .{
+        .id = .backend_path,
+        .name = "QUICKSILVER_BACKEND_PATH",
+        .kind = .path,
+        .images = .{ .libquicksilver = true },
+        .default_path = null,
+        .grammar_hint = "colon-separated path list",
+        .consumer = "src/config.zig (backend.registry discovery)",
+        .doc = "Additional colon-separated directories scanned before `.quickpack/backends` for backend plugins (unset adds none).",
+    },
+    .{
+        .id = .cuda_rms_threads,
+        .name = "QPK_SETTING_CUDA_RMS_THREADS",
+        .kind = .path,
+        .images = .{ .libquicksilver = true },
+        .default_path = "max:256",
+        .grammar_hint = "`<limit>:<threads>,...,max:<threads>`",
+        .consumer = "src/config.zig (cuda/tuning.zig + ops.rmsNorm)",
+        .doc = "RTX 3090 CUDA RMSNorm thread-count formula validated once at library init.",
+    },
+    .{
+        .id = .trace_cuda,
+        .name = "QS_TRACE_CUDA",
+        .kind = .bool_01,
+        .images = .{ .libquicksilver = true },
+        .default_bool = false,
+        .grammar_hint = "`0` \\| `1`",
+        .consumer = "src/config.zig (ops.rmsNorm CUDA trace)",
+        .doc = "Log CUDA RMSNorm kernel width and thread selection once enabled.",
+    },
     .{
         .id = .eager_v2,
         .name = "QS_EAGER_V2",
         .kind = .bool_01,
+        .images = .{ .libquicksilver = true },
         .default_bool = false,
+        .grammar_hint = "`0` \\| `1`",
         .consumer = "src/config.zig (Encoder + Metal hot path)",
-        .doc = "Enable eager runtime v2 hot-path optimizations (lock-free encoder resolve, PSO dedup, cached IMP dispatch). Temporary rollout toggle tracked for removal in #464.",
+        .doc = "Enable eager runtime v2 hot-path optimizations (temporary rollout toggle tracked for removal in #464).",
+    },
+    .{
+        .id = .unretained_cb,
+        .name = "QUICKSILVER_UNRETAINED_CB",
+        .kind = .bool_01,
+        .images = .{ .libquicksilver = true },
+        .default_bool = false,
+        .grammar_hint = "`0` \\| `1`",
+        .consumer = "src/config.zig (mlx_compat ActiveStream CBs)",
+        .doc = "Use unretained Metal command buffers for Hold-tracked streams (temporary toggle tracked for removal in #464 P2).",
+    },
+    .{
+        .id = .home,
+        .name = "HOME",
+        .kind = .path,
+        .images = .{ .quickdevice = true, .qpk = true },
+        .default_path = null,
+        .grammar_hint = "non-empty path",
+        .consumer = "quickdevice (c_abi/CLI) + qpk CLI",
+        .doc = "User home directory for `~/.quickdevice/device.yaml`, `~/.quickpack`, and `~/.agents/skills/quickpack`.",
+    },
+    .{
+        .id = .quickdevice_file,
+        .name = "QUICKDEVICE_FILE",
+        .kind = .path,
+        .images = .{ .quickdevice = true },
+        .default_path = null,
+        .grammar_hint = "non-empty path",
+        .consumer = "quickdevice (c_abi + CLI)",
+        .doc = "Optional declared YAML device overlay file loaded by `quickdevice` after `./quickdevice.yaml`.",
+    },
+    .{
+        .id = .qpk_device,
+        .name = "QPK_DEVICE",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "device id or YAML path",
+        .consumer = "packages/quickpack/src/main.zig",
+        .doc = "Default target device identifier or device profile YAML path for `qpk`.",
+    },
+    .{
+        .id = .qpk_device_file,
+        .name = "QPK_DEVICE_FILE",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "non-empty path",
+        .consumer = "packages/quickpack/src/main.zig",
+        .doc = "Explicit device profile YAML file path for `qpk` target resolution.",
+    },
+    .{
+        .id = .qpk_recipes,
+        .name = "QPK_RECIPES",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "colon/comma-separated paths",
+        .consumer = "packages/quickpack/src/main.zig",
+        .doc = "Default recipe YAML file paths applied by `qpk`.",
+    },
+    .{
+        .id = .endpoint,
+        .name = "QUICKSILVER_ENDPOINT",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "endpoint name",
+        .consumer = "packages/quickpack/src/main.zig",
+        .doc = "Default backend endpoint (`metal`, `cuda`, `rdna4`, `hip`, `cpu`) for `qpk`.",
+    },
+    .{
+        .id = .quickpack_home,
+        .name = "QUICKPACK_HOME",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "non-empty path",
+        .consumer = "packages/quickpack/src/main.zig (runtime store)",
+        .doc = "Override root directory for managed Quicksilver runtimes (unset resolves to `$HOME/.quickpack`).",
+    },
+    .{
+        .id = .hf_token,
+        .name = "HF_TOKEN",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = null,
+        .grammar_hint = "non-empty token",
+        .consumer = "packages/quickpack/src/main.zig (HF curl stdin)",
+        .doc = "Hugging Face bearer token passed to curl strictly via `-K -` stdin (never argv or child env).",
+    },
+    .{
+        .id = .path,
+        .name = "PATH",
+        .kind = .path,
+        .images = .{ .qpk = true },
+        .default_path = "/usr/bin:/bin",
+        .grammar_hint = "colon-separated path list",
+        .consumer = "packages/quickpack/src/main.zig (tools + approval)",
+        .doc = "Host executable search path for `qpk` child tools and build-permit digesting.",
+    },
+    .{
+        .id = .quicksilver_lib,
+        .name = "QUICKSILVER_LIB",
+        .kind = .path,
+        .images = .{ .python_binding = true },
+        .default_path = null,
+        .grammar_hint = "non-empty path",
+        .consumer = "bindings/python (host binding loader)",
+        .doc = "Explicit path to `libquicksilver.{dylib,so}` loaded by the Python ctypes binding.",
     },
 };
 
@@ -72,6 +308,12 @@ comptime {
         if (row.doc.len == 0) {
             @compileError("qsenv.TABLE rows must declare a non-empty doc description");
         }
+        if (!row.images.libquicksilver and !row.images.quickdevice and !row.images.qpk and !row.images.python_binding) {
+            @compileError("qsenv.TABLE rows must name at least one owning image");
+        }
+        if (row.kind == .uint and (row.default_uint < row.min_uint or row.default_uint > row.max_uint)) {
+            @compileError("qsenv.TABLE uint default must lie within [min_uint, max_uint]");
+        }
         for (TABLE[0..i]) |prev| {
             if (std.mem.eql(u8, row.name, prev.name)) {
                 @compileError("duplicate variable name in qsenv.TABLE");
@@ -85,8 +327,12 @@ pub fn specFor(comptime id: VarId) VarSpec {
 }
 
 pub fn ValueType(comptime id: VarId) type {
-    return switch (specFor(id).kind) {
+    const row = comptime specFor(id);
+    return switch (row.kind) {
         .bool_01 => bool,
+        .uint => u64,
+        .math_order => MathOrder,
+        .path => if (row.default_path != null) []const u8 else ?[]const u8,
     };
 }
 
@@ -94,6 +340,9 @@ pub fn defaultValue(comptime id: VarId) ValueType(id) {
     const row = comptime specFor(id);
     return switch (row.kind) {
         .bool_01 => row.default_bool,
+        .uint => row.default_uint,
+        .math_order => row.default_math_order,
+        .path => if (row.default_path) |dp| dp else null,
     };
 }
 
@@ -105,28 +354,104 @@ pub fn parseBool01(raw: []const u8) Error!bool {
     return Error.InvalidEnvValue;
 }
 
-/// Immutable runtime configuration resolved once at init from `TABLE`.
+/// Strict fail-closed decimal unsigned integer parser inside `[min, max]`.
+/// Accepts ASCII digits `'0'..'9'` only (no whitespace, no signs, no underscores, no suffixes, no clamp).
+pub fn parseUintRange(raw: []const u8, min: u64, max: u64) Error!u64 {
+    if (raw.len == 0) return Error.InvalidEnvValue;
+    for (raw) |c| {
+        if (c < '0' or c > '9') return Error.InvalidEnvValue;
+    }
+    const val = std.fmt.parseInt(u64, raw, 10) catch return Error.InvalidEnvValue;
+    if (val < min or val > max) return Error.InvalidEnvValue;
+    return val;
+}
+
+/// Strict fail-closed lowercase parser for `QUICKSILVER_MATH_ORDER`.
+/// Accepts exact `"fast_lossless"` or `"mlx"` only (no `"fast"` alias, no case folding, no trim).
+pub fn parseMathOrder(raw: []const u8) Error!MathOrder {
+    if (std.mem.eql(u8, raw, "fast_lossless")) return .fast_lossless;
+    if (std.mem.eql(u8, raw, "mlx")) return .mlx;
+    return Error.InvalidEnvValue;
+}
+
+fn expectedSummary(comptime row: VarSpec) []const u8 {
+    return switch (row.kind) {
+        .bool_01 => "\"0\" or \"1\"",
+        .math_order => "\"fast_lossless\" or \"mlx\"",
+        .uint => "decimal integer within range",
+        .path => "non-empty string",
+    };
+}
+
+/// Immutable runtime configuration resolved once per image from `TABLE`.
 pub const Config = struct {
+    math_order: MathOrder = defaultValue(.math_order),
+    warm_pool_mb: u64 = defaultValue(.warm_pool_mb),
+    backend_path: ?[]const u8 = defaultValue(.backend_path),
+    cuda_rms_threads: []const u8 = defaultValue(.cuda_rms_threads),
+    trace_cuda: bool = defaultValue(.trace_cuda),
     eager_v2: bool = defaultValue(.eager_v2),
+    unretained_cb: bool = defaultValue(.unretained_cb),
+    home: ?[]const u8 = defaultValue(.home),
+    quickdevice_file: ?[]const u8 = defaultValue(.quickdevice_file),
+    qpk_device: ?[]const u8 = defaultValue(.qpk_device),
+    qpk_device_file: ?[]const u8 = defaultValue(.qpk_device_file),
+    qpk_recipes: ?[]const u8 = defaultValue(.qpk_recipes),
+    endpoint: ?[]const u8 = defaultValue(.endpoint),
+    quickpack_home: ?[]const u8 = defaultValue(.quickpack_home),
+    hf_token: ?[]const u8 = defaultValue(.hf_token),
+    path: []const u8 = defaultValue(.path),
+    quicksilver_lib: ?[]const u8 = defaultValue(.quicksilver_lib),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
 
-    /// Parse all rows in `TABLE` once from the current process environment.
+    /// Parse all `libquicksilver` rows in `TABLE` once from the current process environment.
     /// Empty values (`""`) are treated as unset (`${X:-}` convention).
     /// Fails closed with `Error.InvalidEnvValue` and fills `diag` on any malformed value.
     pub fn initFromEnv(diag: ?*ParseDiagnostic) Error!Config {
-        const ProcessEnv = struct {
-            fn lookup(_: @This(), name: [:0]const u8) ?[]const u8 {
-                const ptr = std.c.getenv(name.ptr) orelse return null;
-                return std.mem.span(ptr);
-            }
-        };
-        return initFromLookup(ProcessEnv{}, ProcessEnv.lookup, diag);
+        return initForImageFromEnv(.libquicksilver, diag);
     }
 
-    /// Pure deterministic parser over a caller-provided lookup function.
+    /// Process-environment lookup callback backed by libc `getenv` (single owner inside `qsenv`).
+    pub fn lookupProcessEnv(_: void, name: [:0]const u8) ?[]const u8 {
+        const ptr = std.c.getenv(name.ptr) orelse return null;
+        return std.mem.span(ptr);
+    }
+
+    /// Parse only the rows owned by `img` once from the current process environment.
+    pub fn initForImageFromEnv(comptime img: Image, diag: ?*ParseDiagnostic) Error!Config {
+        return initForImageFromLookup(img, {}, lookupProcessEnv, diag);
+    }
+
+    /// Parse only the rows owned by `img` once from a `std.process.Environ.Map` (CLI entry points).
+    pub fn initForImageFromMap(
+        comptime img: Image,
+        env_map: *const std.process.Environ.Map,
+        diag: ?*ParseDiagnostic,
+    ) Error!Config {
+        const MapEnv = struct {
+            m: *const std.process.Environ.Map,
+            fn lookup(self: @This(), name: [:0]const u8) ?[]const u8 {
+                return self.m.get(name);
+            }
+        };
+        return initForImageFromLookup(img, MapEnv{ .m = env_map }, MapEnv.lookup, diag);
+    }
+
+    /// Pure deterministic parser over a caller-provided lookup function (reads `libquicksilver` rows).
     pub fn initFromLookup(
+        ctx: anytype,
+        comptime lookupFn: fn (@TypeOf(ctx), [:0]const u8) ?[]const u8,
+        diag: ?*ParseDiagnostic,
+    ) Error!Config {
+        return initForImageFromLookup(.libquicksilver, ctx, lookupFn, diag);
+    }
+
+    /// Pure deterministic parser over a caller-provided lookup function scoped to `img`.
+    /// Looks up ONLY rows owned by `img`, each at most once.
+    pub fn initForImageFromLookup(
+        comptime img: Image,
         ctx: anytype,
         comptime lookupFn: fn (@TypeOf(ctx), [:0]const u8) ?[]const u8,
         diag: ?*ParseDiagnostic,
@@ -134,16 +459,11 @@ pub const Config = struct {
         if (diag) |d| d.* = .{};
         var cfg: Config = defaults;
         inline for (TABLE) |row| {
-            if (lookupFn(ctx, row.name)) |raw| {
-                // Empty string is equivalent to unset (`${X:-}` convention).
-                if (raw.len != 0) {
-                    switch (row.id) {
-                        .eager_v2 => cfg.eager_v2 = parseBool01(raw) catch |err| {
-                            if (diag) |d| {
-                                d.* = .{ .var_name = row.name, .raw_value = raw };
-                            }
-                            return err;
-                        },
+            if (comptime row.images.contains(img)) {
+                if (lookupFn(ctx, row.name)) |raw| {
+                    // Empty string is equivalent to unset (`${X:-}` convention).
+                    if (raw.len != 0) {
+                        try parseRowInto(&cfg, row, raw, diag);
                     }
                 }
             }
@@ -151,10 +471,63 @@ pub const Config = struct {
         return cfg;
     }
 
+    fn parseRowInto(cfg: *Config, comptime row: VarSpec, raw: []const u8, diag: ?*ParseDiagnostic) Error!void {
+        const parsed = switch (row.kind) {
+            .bool_01 => parseBool01(raw) catch |err| {
+                if (diag) |d| d.* = .{ .var_name = row.name, .raw_value = raw, .expected = expectedSummary(row) };
+                return err;
+            },
+            .uint => parseUintRange(raw, row.min_uint, row.max_uint) catch |err| {
+                if (diag) |d| d.* = .{ .var_name = row.name, .raw_value = raw, .expected = expectedSummary(row) };
+                return err;
+            },
+            .math_order => parseMathOrder(raw) catch |err| {
+                if (diag) |d| d.* = .{ .var_name = row.name, .raw_value = raw, .expected = expectedSummary(row) };
+                return err;
+            },
+            .path => raw,
+        };
+        switch (row.id) {
+            .math_order => cfg.math_order = parsed,
+            .warm_pool_mb => cfg.warm_pool_mb = parsed,
+            .backend_path => cfg.backend_path = parsed,
+            .cuda_rms_threads => cfg.cuda_rms_threads = parsed,
+            .trace_cuda => cfg.trace_cuda = parsed,
+            .eager_v2 => cfg.eager_v2 = parsed,
+            .unretained_cb => cfg.unretained_cb = parsed,
+            .home => cfg.home = parsed,
+            .quickdevice_file => cfg.quickdevice_file = parsed,
+            .qpk_device => cfg.qpk_device = parsed,
+            .qpk_device_file => cfg.qpk_device_file = parsed,
+            .qpk_recipes => cfg.qpk_recipes = parsed,
+            .endpoint => cfg.endpoint = parsed,
+            .quickpack_home => cfg.quickpack_home = parsed,
+            .hf_token => cfg.hf_token = parsed,
+            .path => cfg.path = parsed,
+            .quicksilver_lib => cfg.quicksilver_lib = parsed,
+        }
+    }
+
     /// Type-safe table getter. Callers never pass variable names or fallback defaults.
     pub fn get(self: Config, comptime id: VarId) ValueType(id) {
         return switch (id) {
+            .math_order => self.math_order,
+            .warm_pool_mb => self.warm_pool_mb,
+            .backend_path => self.backend_path,
+            .cuda_rms_threads => self.cuda_rms_threads,
+            .trace_cuda => self.trace_cuda,
             .eager_v2 => self.eager_v2,
+            .unretained_cb => self.unretained_cb,
+            .home => self.home,
+            .quickdevice_file => self.quickdevice_file,
+            .qpk_device => self.qpk_device,
+            .qpk_device_file => self.qpk_device_file,
+            .qpk_recipes => self.qpk_recipes,
+            .endpoint => self.endpoint,
+            .quickpack_home => self.quickpack_home,
+            .hf_token => self.hf_token,
+            .path => self.path,
+            .quicksilver_lib => self.quicksilver_lib,
         };
     }
 
@@ -162,30 +535,202 @@ pub const Config = struct {
     pub fn withOverride(self: Config, comptime id: VarId, val: ValueType(id)) Config {
         var next = self;
         switch (id) {
+            .math_order => next.math_order = val,
+            .warm_pool_mb => next.warm_pool_mb = val,
+            .backend_path => next.backend_path = val,
+            .cuda_rms_threads => next.cuda_rms_threads = val,
+            .trace_cuda => next.trace_cuda = val,
             .eager_v2 => next.eager_v2 = val,
+            .unretained_cb => next.unretained_cb = val,
+            .home => next.home = val,
+            .quickdevice_file => next.quickdevice_file = val,
+            .qpk_device => next.qpk_device = val,
+            .qpk_device_file => next.qpk_device_file = val,
+            .qpk_recipes => next.qpk_recipes = val,
+            .endpoint => next.endpoint = val,
+            .quickpack_home => next.quickpack_home = val,
+            .hf_token => next.hf_token = val,
+            .path => next.path = val,
+            .quicksilver_lib => next.quicksilver_lib = val,
         }
         return next;
     }
 };
 
-/// Render the `TABLE` into a deterministic Markdown reference table for `docs/ENVIRONMENT.md`.
+fn formatImageMask(comptime mask: ImageMask) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        if (mask.libquicksilver) out = if (out.len == 0) "`libquicksilver`" else out ++ ", `libquicksilver`";
+        if (mask.quickdevice) out = if (out.len == 0) "`quickdevice`" else out ++ ", `quickdevice`";
+        if (mask.qpk) out = if (out.len == 0) "`qpk`" else out ++ ", `qpk`";
+        if (mask.python_binding) out = if (out.len == 0) "`bindings/python`" else out ++ ", `bindings/python`";
+        return out;
+    }
+}
+
+/// Render the full `docs/ENVIRONMENT.md` reference document deterministically from `TABLE`.
 pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "| Variable | Grammar | Default | Consumer | Description |\n");
-    try out.appendSlice(allocator, "|---|---|---|---|---|\n");
+    try out.appendSlice(allocator,
+        \\<!-- AUTO-GENERATED from packages/qsenv/src/qsenv.zig (`zig build update-env-docs`). Do not edit by hand. -->
+        \\
+        \\# Quicksilver Environment Variables
+        \\
+        \\Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Every variable below is read once per OS image into an immutable `qsenv.Config`.
+        \\
+        \\## Grammar
+        \\
+        \\- **Unset or empty (`""`)**: uses the table default (`${X:-}` shell convention).
+        \\- **Boolean (`0` | `1`)**: exact `"0"` or `"1"` only (no whitespace trimming, no `"true"` / `"false"` / `"on"` / `"off"`).
+        \\- **Unsigned integer (`u32` MiB)**: ASCII decimal digits only within the documented `[min, max]` bounds (no trimming, no clamping, no overflow).
+        \\- **Enum**: exact lowercase token from the documented set.
+        \\- **Path / string / formula**: any non-empty string (`QPK_SETTING_CUDA_RMS_THREADS` is additionally validated as a chip-independent RMS thread formula at library init).
+        \\- **Malformed non-empty values**: fail closed with `Error.InvalidEnvValue` naming the offending variable (never silently fall back to defaults).
+        \\
+        \\## Runtime Variables
+        \\
+        \\| Variable | Image(s) | Grammar | Default | Consumer | Description |
+        \\|---|---|---|---|---|---|
+        \\
+    );
     inline for (TABLE) |row| {
-        const grammar_str = switch (row.kind) {
+        const imgs = comptime formatImageMask(row.images);
+        const grammar_str = if (row.grammar_hint.len > 0) row.grammar_hint else switch (row.kind) {
             .bool_01 => "`0` \\| `1`",
+            .uint => "decimal integer",
+            .math_order => "`fast_lossless` \\| `mlx`",
+            .path => "non-empty string",
         };
-        const default_str = switch (row.kind) {
-            .bool_01 => if (row.default_bool) "`1`" else "`0`",
-        };
-        try out.print(
-            allocator,
-            "| `{s}` | {s} | {s} | `{s}` | {s} |\n",
-            .{ row.name, grammar_str, default_str, row.consumer, row.doc },
-        );
+        switch (row.kind) {
+            .bool_01 => {
+                const def_str = if (row.default_bool) "`1`" else "`0`";
+                try out.print(
+                    allocator,
+                    "| `{s}` | {s} | {s} | {s} | `{s}` | {s} |\n",
+                    .{ row.name, imgs, grammar_str, def_str, row.consumer, row.doc },
+                );
+            },
+            .uint => {
+                try out.print(
+                    allocator,
+                    "| `{s}` | {s} | {s} | `{d}` | `{s}` | {s} |\n",
+                    .{ row.name, imgs, grammar_str, row.default_uint, row.consumer, row.doc },
+                );
+            },
+            .math_order => {
+                try out.print(
+                    allocator,
+                    "| `{s}` | {s} | {s} | `{s}` | `{s}` | {s} |\n",
+                    .{ row.name, imgs, grammar_str, row.default_math_order.name(), row.consumer, row.doc },
+                );
+            },
+            .path => {
+                if (row.default_path) |dp| {
+                    try out.print(
+                        allocator,
+                        "| `{s}` | {s} | {s} | `{s}` | `{s}` | {s} |\n",
+                        .{ row.name, imgs, grammar_str, dp, row.consumer, row.doc },
+                    );
+                } else {
+                    try out.print(
+                        allocator,
+                        "| `{s}` | {s} | {s} | unset | `{s}` | {s} |\n",
+                        .{ row.name, imgs, grammar_str, row.consumer, row.doc },
+                    );
+                }
+            },
+        }
     }
     return out.toOwnedSlice(allocator);
+}
+
+/// Single-owner load-once environment state machine shared across OS images
+/// (`libquicksilver` and `libquickdevice`).
+///
+/// Caller-serialized (plain struct, zero atomics, zero locks): transitions once from
+/// `.uninit` to `.ok` (immutable `Config`) or sticky `.err` (diagnostic naming the
+/// offending variable and expected grammar).
+pub fn Memo(comptime img: Image) type {
+    return struct {
+        const Self = @This();
+
+        pub const State = enum(u8) {
+            uninit = 0,
+            ok = 1,
+            err = 2,
+        };
+
+        state: State = .uninit,
+        cfg: Config = Config.defaults,
+        err_buf: [256]u8 = @splat(0),
+        err_len: usize = 0,
+
+        pub fn loadFromLookup(
+            self: *Self,
+            ctx: anytype,
+            comptime lookupFn: fn (@TypeOf(ctx), [:0]const u8) ?[]const u8,
+        ) Error!Config {
+            switch (self.state) {
+                .ok => return self.cfg,
+                .err => return Error.InvalidEnvValue,
+                .uninit => {},
+            }
+            var diag: ParseDiagnostic = .{};
+            if (Config.initForImageFromLookup(img, ctx, lookupFn, &diag)) |cfg| {
+                self.cfg = cfg;
+                self.err_len = 0;
+                self.state = .ok;
+                return self.cfg;
+            } else |_| {
+                self.fail(diag);
+                return Error.InvalidEnvValue;
+            }
+        }
+
+        pub fn loadFromEnv(self: *Self) Error!Config {
+            return self.loadFromLookup({}, Config.lookupProcessEnv);
+        }
+
+        pub fn loaded(self: *const Self) Error!Config {
+            return switch (self.state) {
+                .ok => self.cfg,
+                .err, .uninit => Error.InvalidEnvValue,
+            };
+        }
+
+        pub fn fail(self: *Self, diag: ParseDiagnostic) void {
+            const max_raw: usize = 96;
+            const truncated = diag.raw_value.len > max_raw;
+            const shown = diag.raw_value[0..@min(diag.raw_value.len, max_raw)];
+            const suffix = if (truncated) "..." else "";
+            const exp = if (diag.expected.len > 0) diag.expected else "valid value";
+            const msg = std.fmt.bufPrint(
+                &self.err_buf,
+                "invalid environment variable {s}=\"{s}{s}\" (expected {s})",
+                .{ diag.var_name, shown, suffix, exp },
+            ) catch "invalid environment variable (InvalidEnvValue)";
+            self.err_len = msg.len;
+            self.state = .err;
+        }
+
+        pub fn lastError(self: *const Self) []const u8 {
+            if (self.state != .err) return "";
+            return self.err_buf[0..self.err_len];
+        }
+
+        pub fn setForTest(self: *Self, cfg: Config) void {
+            if (comptime !@import("builtin").is_test) @compileError("qsenv.Memo.setForTest is test-only");
+            self.cfg = cfg;
+            self.err_len = 0;
+            self.state = .ok;
+        }
+
+        pub fn resetForTest(self: *Self) void {
+            if (comptime !@import("builtin").is_test) @compileError("qsenv.Memo.resetForTest is test-only");
+            self.cfg = Config.defaults;
+            self.err_len = 0;
+            self.state = .uninit;
+        }
+    };
 }

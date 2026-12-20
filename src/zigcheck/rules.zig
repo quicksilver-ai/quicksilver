@@ -206,11 +206,6 @@ pub const RunState = struct {
     }
 };
 
-fn isTestFilePath(rel_path: []const u8) bool {
-    const base = if (std.mem.lastIndexOfScalar(u8, rel_path, '/')) |idx| rel_path[idx + 1 ..] else rel_path;
-    return base.len >= 9 and std.ascii.eqlIgnoreCase(base[base.len - 9 ..], "_test.zig");
-}
-
 fn pathInScope(rel_path: []const u8, scope: []const []const u8) bool {
     for (scope) |prefix| {
         if (prefix.len == 0) return true;
@@ -331,7 +326,6 @@ const Walker = struct {
     allocator: std.mem.Allocator,
     scratch: std.mem.Allocator,
     rel_path: []const u8,
-    is_test_file: bool,
     tree: *const Ast,
     rows: []const root.Row,
     computed_allow: []const root.Allow,
@@ -339,6 +333,7 @@ const Walker = struct {
     report: *root.Report,
     has_builtin_rule: bool = false,
     has_name_rule: bool = false,
+    has_string_rule: bool = false,
     has_position_rule: bool = false,
     has_fn_requires_rule: bool = false,
     has_no_self_after_rmw_rule: bool = false,
@@ -472,7 +467,7 @@ const Walker = struct {
     fn rowActiveHere(self: *const Walker, row_i: usize, in_test: bool) bool {
         const row = self.rows[row_i];
         if (!pathInScope(self.rel_path, row.scope)) return false;
-        if (!row.include_tests and (self.is_test_file or in_test)) return false;
+        if (!row.include_tests and in_test) return false;
         return true;
     }
 
@@ -717,7 +712,7 @@ const Walker = struct {
                                     try self.emitRowHit(ri, main_tok, bname, msg);
                                 }
                             },
-                            .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
+                            .names_only_in_owners, .strings_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                         }
                     }
                 }
@@ -762,6 +757,26 @@ const Walker = struct {
                             }
                         }
                     },
+                }
+            },
+            .string_literal, .multiline_string_literal => {
+                if (self.has_string_rule) {
+                    if (try ast.decodeStringNode(self.allocator, tree, node)) |decoded| {
+                        defer self.allocator.free(decoded);
+                        for (self.rows, 0..) |row, ri| {
+                            if (!self.rowActiveHere(ri, self.in_test)) continue;
+                            switch (row.rule) {
+                                .strings_only_in_owners => |list| {
+                                    if (listContains(list, decoded)) {
+                                        const msg = try std.fmt.allocPrint(self.allocator, "forbidden string literal '{s}' outside owner", .{decoded});
+                                        defer self.allocator.free(msg);
+                                        try self.emitRowHit(ri, main_tok, decoded, msg);
+                                    }
+                                },
+                                .no_builtin, .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
+                            }
+                        }
+                    }
                 }
             },
             else => {},
@@ -828,7 +843,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
+                    .no_builtin, .strings_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                 }
             }
         }
@@ -843,7 +858,6 @@ const Walker = struct {
                 else => continue,
             };
             if (!pathInScope(self.rel_path, row.scope)) continue;
-            if (!row.include_tests and self.is_test_file) continue;
 
             for (self.all_fns.items) |f| {
                 if (!row.include_tests and f.in_test) continue;
@@ -980,7 +994,6 @@ const Walker = struct {
                 else => continue,
             };
             if (!pathInScope(self.rel_path, row.scope)) continue;
-            if (!row.include_tests and self.is_test_file) continue;
 
             const mod_aliases = try analyzeImportAliases(
                 self.scratch,
@@ -1249,7 +1262,6 @@ const Walker = struct {
                 else => continue,
             };
             if (!pathInScope(self.rel_path, row.scope)) continue;
-            if (!row.include_tests and self.is_test_file) continue;
 
             const mod_aliases = try analyzeImportAliases(
                 self.scratch,
@@ -1542,7 +1554,6 @@ const Walker = struct {
                 else => continue,
             };
             if (!pathInScope(self.rel_path, row.scope)) continue;
-            if (!row.include_tests and self.is_test_file) continue;
 
             // Fixed-point same-file alias closure starting from `spec.param_type`.
             var known_names: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -3242,12 +3253,9 @@ pub fn checkBytes(
     }
 
     // Record scope hits and file-level owners for this path before parsing.
-    const is_test_file = isTestFilePath(rel_path);
     for (rows, 0..) |row, ri| {
         if (pathInScope(rel_path, row.scope)) {
-            if (row.include_tests or !is_test_file) {
-                state.row_file_hits[ri] += 1;
-            }
+            state.row_file_hits[ri] += 1;
         }
         for (row.owners, 0..) |owner, oi| {
             if (owner.decl == null and sitePathMatches(rel_path, owner.path)) {
@@ -3344,6 +3352,7 @@ pub fn checkBytes(
 
     var has_builtin_rule = false;
     var has_name_rule = false;
+    var has_string_rule = false;
     var has_position_rule = false;
     var has_fn_requires_rule = false;
     var has_no_self_after_rmw_rule = false;
@@ -3360,7 +3369,6 @@ pub fn checkBytes(
             if (owner.decl != null and sitePathMatches(rel_path, owner.path)) has_decl_owners = true;
         }
         if (!pathInScope(rel_path, row.scope)) continue;
-        if (!row.include_tests and is_test_file) continue;
         switch (row.rule) {
             .no_builtin => has_builtin_rule = true,
             .names_only_in_owners => has_name_rule = true,
@@ -3368,6 +3376,7 @@ pub fn checkBytes(
                 has_name_rule = true;
                 has_decl_owners = true;
             },
+            .strings_only_in_owners => has_string_rule = true,
             .no_binop_on_field => {
                 has_name_rule = true;
                 has_position_rule = true;
@@ -3385,7 +3394,6 @@ pub fn checkBytes(
         .allocator = allocator,
         .scratch = scratch,
         .rel_path = rel_path,
-        .is_test_file = is_test_file,
         .tree = &tree,
         .rows = rows,
         .computed_allow = computed_allow,
@@ -3393,6 +3401,7 @@ pub fn checkBytes(
         .report = report,
         .has_builtin_rule = has_builtin_rule,
         .has_name_rule = has_name_rule,
+        .has_string_rule = has_string_rule,
         .has_position_rule = has_position_rule,
         .has_fn_requires_rule = has_fn_requires_rule,
         .has_no_self_after_rmw_rule = has_no_self_after_rmw_rule,

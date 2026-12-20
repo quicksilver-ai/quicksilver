@@ -6,6 +6,7 @@ const std = @import("std");
 const common_header = @import("quickgroup_common_header");
 const smoke_msl = @import("quickgroup_common_smoke_msl");
 
+pub const metal_verify_record = @import("metal_verify_record");
 pub const validators = @import("validators.zig");
 
 pub const QS_KERNEL_HEADER = common_header.QS_KERNEL_HEADER;

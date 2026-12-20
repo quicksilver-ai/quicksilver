@@ -253,13 +253,24 @@ pub fn statusToExitCode(status: Status) u8 {
     };
 }
 
-/// Parent-environment lookup used solely inside `tools.zig`. Defaults to process
-/// `getenv` in production; tests inject an explicit map without mutating process env.
+/// Parent-environment lookup used solely inside `tools.zig` when constructing child
+/// environments. Zero mutable globals and zero `std.c.getenv` calls: production callers
+/// pass `fromEnvironMap(init.environ_map)` plus `path_override` / `hf_token_override`
+/// resolved once by `qsenv`; tests inject an explicit map without mutating process env.
 pub const EnvLookup = struct {
     ctx: ?*const anyopaque = null,
-    getFn: *const fn (ctx: ?*const anyopaque, key: [:0]const u8) ?[]const u8 = defaultGetEnv,
+    getFn: *const fn (ctx: ?*const anyopaque, key: [:0]const u8) ?[]const u8 = emptyGetEnv,
+    /// `PATH` resolved once by `qsenv` (overrides parent map lookup when set).
+    path_override: ?[]const u8 = null,
+    /// `HF_TOKEN` resolved once by `qsenv` (overrides parent map lookup when set).
+    hf_token_override: ?[]const u8 = null,
 
     pub fn get(self: EnvLookup, key: [:0]const u8) ?[]const u8 {
+        if (std.mem.eql(u8, key, "PATH")) {
+            if (self.path_override) |p| return p;
+        } else if (std.mem.eql(u8, key, "HF_TOKEN")) {
+            if (self.hf_token_override) |t| return t;
+        }
         return self.getFn(self.ctx, key);
     }
 
@@ -277,10 +288,21 @@ pub const EnvLookup = struct {
         };
     }
 
-    // TODO(ENV-O): route parent environment reads through packages/qsenv Config once ENV-O lands (#518).
-    fn defaultGetEnv(_: ?*const anyopaque, key: [:0]const u8) ?[]const u8 {
-        const ptr = std.c.getenv(key.ptr) orelse return null;
-        return std.mem.span(ptr);
+    pub fn fromEnvironMapWithConfig(
+        map: *const std.process.Environ.Map,
+        build_path: []const u8,
+        hf_token: ?[]const u8,
+    ) EnvLookup {
+        return .{
+            .ctx = @ptrCast(map),
+            .getFn = environMapGetEnv,
+            .path_override = build_path,
+            .hf_token_override = hf_token,
+        };
+    }
+
+    fn emptyGetEnv(_: ?*const anyopaque, _: [:0]const u8) ?[]const u8 {
+        return null;
     }
 
     fn mapGetEnv(ctx: ?*const anyopaque, key: [:0]const u8) ?[]const u8 {
@@ -591,6 +613,8 @@ fn buildChildEnv(
             }
         },
         .git_publish => {
+            // Production callers always supply `PATH` via `EnvLookup.fromEnvironMapWithConfig(env_cfg.get(.path))`;
+            // the `"/usr/bin:/bin"` fallback is unreachable in production and exists only for synthetic unit tests.
             const path_val = args.env_lookup.get("PATH") orelse "/usr/bin:/bin";
             try env.put("PATH", if (path_val.len > 0) path_val else "/usr/bin:/bin");
             try env.put("GIT_TERMINAL_PROMPT", "0");
@@ -603,6 +627,7 @@ fn buildChildEnv(
             try env.put("XDG_CONFIG_HOME", "");
         },
         .build => {
+            // Unreachable fallback in production (`main.zig` always binds `path_override = env_cfg.get(.path)`).
             const path_val = args.env_lookup.get("PATH") orelse "/usr/bin:/bin";
             try env.put("PATH", path_val);
             if (args.env_lookup.get("GIT_ALLOW_PROTOCOL")) |proto| {
@@ -648,7 +673,8 @@ fn buildChildEnv(
         .script => unreachable,
     }
 
-    // Ensure PATH always exists when not explicitly stripped to empty in tests.
+    // Ensure PATH always exists when not explicitly stripped to empty in tests
+    // (unreachable in production where `main.zig` supplies `env_cfg.get(.path)`).
     if (env.get("PATH") == null) {
         try env.put("PATH", "/usr/bin:/bin");
     }

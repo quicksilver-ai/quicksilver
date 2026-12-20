@@ -343,6 +343,53 @@ grep -Fq "commit: $other_150" quickpack.lock
 if grep -Fq "$root_120" quickpack.lock; then echo "root tag selected over scoped tag" >&2; exit 1; fi
 "$qpk" verify
 
+# #390: monorepo subdir SemVer range resolves only scoped tags; higher root tag v0.1.3 must not override alpha@0.1.0,
+# and a subdir without any scoped tag must fail VersionResolutionFailed rather than matching root v0.1.3.
+git -C "$tmp/mono" tag alpha@0.1.0
+alpha_scoped_sha=$(git -C "$tmp/mono" rev-parse 'alpha@0.1.0^{commit}')
+echo alpha-root-bump > "$tmp/mono/packages/alpha/data.txt"
+git -C "$tmp/mono" -c commit.gpgsign=false -c user.email=test@example.invalid -c user.name=fixture commit -qam "root release bump"
+git -C "$tmp/mono" tag v0.1.3
+root_013_sha=$(git -C "$tmp/mono" rev-parse 'v0.1.3^{commit}')
+mkdir "$tmp/subdir-scoped"
+cd "$tmp/subdir-scoped"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: subdir-scoped
+kernels:
+  alpha:
+    source: github
+    repo: fixture/mono
+    subdir: packages/alpha
+    version: "^0.1.0"
+YAML
+"$qpk" lock
+grep -Fq "resolved: git+https://github.com/fixture/mono.git" quickpack.lock
+grep -Fq "subdir: packages/alpha" quickpack.lock
+grep -Fq "tag: alpha@0.1.0" quickpack.lock
+grep -Fq "commit: $alpha_scoped_sha" quickpack.lock
+if grep -Fq "$root_013_sha" quickpack.lock; then echo "subdir resolved to root tag v0.1.3" >&2; exit 1; fi
+test "$(cat .quickpack/kernels/alpha/data.txt)" = alpha-v3
+"$qpk" verify
+
+mkdir "$tmp/subdir-unscoped-refuse"
+cd "$tmp/subdir-unscoped-refuse"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: subdir-unscoped-refuse
+kernels:
+  beta:
+    source: github
+    repo: fixture/mono
+    subdir: packages/beta
+    version: "^0.1.0"
+YAML
+if "$qpk" lock >subdir_unscoped.log 2>&1; then
+  echo "subdir dep with no scoped tag matched unscoped root tag" >&2
+  exit 1
+fi
+grep -q "VersionResolutionFailed" subdir_unscoped.log
+
 # backend:metal and backend:cuda shorthands require approval before a build,
 # and an approved build runs the declared command once into the store.
 mkdir -p "$tmp/fakebin"
@@ -421,12 +468,18 @@ git -C m13-repo add .
 git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qm v1
 m13_v1_sha=$(git -C m13-repo rev-parse HEAD)
 git -C m13-repo tag v1.0.0
+git -C m13-repo tag sub@1.0.0
+git -C m13-repo tag sub2@1.0.0
 echo v1.3 > m13-repo/data.txt
 echo v1.3 > m13-repo/sub/data.txt
 echo v1.3 > m13-repo/sub2/data.txt
 git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qam v1.3
 git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture tag -a v1.3.0 -m "release v1.3.0"
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture tag -a sub@1.3.0 -m "release sub@1.3.0"
+git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture tag -a sub2@1.3.0 -m "release sub2@1.3.0"
 git -C m13-repo tag v1.3.1
+git -C m13-repo tag sub@1.3.1
+git -C m13-repo tag sub2@1.3.1
 m13_v130_sha=$(git -C m13-repo rev-parse 'v1.3.0^{commit}')
 m13_v130_tag_oid=$(git -C m13-repo rev-parse refs/tags/v1.3.0)
 test "$m13_v130_tag_oid" != "$m13_v130_sha"
@@ -486,7 +539,11 @@ if [ "\$is_ls_remote" -eq 1 ]; then
   if [ -f "$tmp/m13-arm" ]; then
     rm -f "$tmp/m13-arm"
     "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "moved v1.3.0" "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub@1.3.0 -m "moved sub@1.3.0" "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub2@1.3.0 -m "moved sub2@1.3.0" "$m13_moved_sha"
     "$real_git" -C "$tmp/m13-repo" tag -f v1.3.1 "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" tag -f sub@1.3.1 "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" tag -f sub2@1.3.1 "$m13_moved_sha"
   fi
   if [ -f "$tmp/m13-arm-branch" ]; then
     rm -f "$tmp/m13-arm-branch"
@@ -504,7 +561,11 @@ if [ "\$is_fetch" -eq 1 ] && [ -f "$tmp/m13-arm-second-fetch" ]; then
   if [ "\$rc" -eq 0 ]; then
     rm -f "$tmp/m13-arm-second-fetch"
     "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "moved v1.3.0" "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub@1.3.0 -m "moved sub@1.3.0" "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub2@1.3.0 -m "moved sub2@1.3.0" "$m13_moved_sha"
     "$real_git" -C "$tmp/m13-repo" tag -f v1.3.1 "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" tag -f sub@1.3.1 "$m13_moved_sha"
+    "$real_git" -C "$tmp/m13-repo" tag -f sub2@1.3.1 "$m13_moved_sha"
   fi
   exit "\$rc"
 fi
@@ -514,7 +575,11 @@ chmod +x "$tmp/m13-bin/git"
 
 m13_reset() {
   git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "release v1.3.0" "$m13_v130_sha"
+  git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub@1.3.0 -m "release sub@1.3.0" "$m13_v130_sha"
+  git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub2@1.3.0 -m "release sub2@1.3.0" "$m13_v130_sha"
   git -C "$tmp/m13-repo" tag -f v1.3.1 "$m13_v130_sha"
+  git -C "$tmp/m13-repo" tag -f sub@1.3.1 "$m13_v130_sha"
+  git -C "$tmp/m13-repo" tag -f sub2@1.3.1 "$m13_v130_sha"
   git -C "$tmp/m13-repo" update-ref refs/heads/main "$m13_v130_sha"
   rm -f \
     "$tmp/m13-arm" \
@@ -682,6 +747,8 @@ YAML
   rm -rf .quickpack
   m13_reset
   git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "moved after lock" "$m13_moved_sha"
+  git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub@1.3.0 -m "moved after lock" "$m13_moved_sha"
+  git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a sub2@1.3.0 -m "moved after lock" "$m13_moved_sha"
   [ "$shape" = "subdir-nonsparse" ] && touch "$tmp/m13-fail-sparse-clone"
   PATH="$tmp/m13-bin:$PATH" "$qpk" install --frozen
   test "$(wc -l < "$tmp/m13-ls.count" | tr -d ' ')" -eq 0

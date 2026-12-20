@@ -326,3 +326,23 @@ test "quickquant.json: std.json.Stringify.encodeJsonString matches legacy escape
     try std.json.Stringify.encodeJsonString("a\"b\\c", .{}, &mixed_aw.writer);
     try std.testing.expectEqualStrings("\"a\\\"b\\\\c\"", mixed_aw.written());
 }
+
+test "quickquant.converter: InspectSummary.estimateBytes delegates to recipes.estimateTensorBytes" {
+    const samples = [_]struct { kept: u64, q2d: u64 }{
+        .{ .kept = 0, .q2d = 0 },
+        .{ .kept = 1024, .q2d = 1 },
+        .{ .kept = 4096, .q2d = 257 },
+        .{ .kept = 128, .q2d = 4096 * 4096 },
+        .{ .kept = std.math.maxInt(u64) - 8, .q2d = 4096 },
+    };
+    for (samples) |s| {
+        const sum: qq.converter.InspectSummary = .{
+            .kept_non2d_bytes = s.kept,
+            .quantizable_2d_params = s.q2d,
+        };
+        for (std.meta.tags(qq.formats.QuantFormat)) |fmt| {
+            const expected = s.kept +| qq.recipes.estimateTensorBytes(fmt, s.q2d);
+            try std.testing.expectEqual(expected, sum.estimateBytes(fmt));
+        }
+    }
+}

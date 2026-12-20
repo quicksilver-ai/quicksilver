@@ -170,10 +170,13 @@ pub const Unit = struct {
     jit_reason: ?[]const u8 = null,
 };
 
-fn kgLlmMathMode(m: kg_llm.UnitMathMode) MathMode {
-    return switch (m) {
+/// Single-owner mapping from `quickgroup_llm.UnitMathMode` to `MathMode`.
+/// `mlx_safe` is Metal-only (`MTLMathModeSafe` + `QS_FP_CONTRACT_ON=1`); non-Metal backends
+/// resolve `.mlx_safe` to `.precise`.
+pub fn llmUnitMathMode(is_metal: bool, declared: kg_llm.UnitMathMode) MathMode {
+    return switch (declared) {
         .precise => .precise,
-        .mlx_safe => .mlx_safe,
+        .mlx_safe => if (is_metal) .mlx_safe else .precise,
     };
 }
 
@@ -291,14 +294,14 @@ pub const units = [_]Unit{
         .id = .kg_llm_core,
         .name = "qs_llm_core.qk.hpp",
         .source = kg_llm.CORE_MSL,
-        .modes = &.{kgLlmMathMode(kg_llm.CORE_MATH_MODE)},
+        .modes = &.{llmUnitMathMode(true, kg_llm.CORE_MATH_MODE)},
         .metal_std = .metal3_2,
     },
     .{
         .id = .kg_llm_transcendental,
         .name = "qs_llm_transcendental.qk.hpp",
         .source = kg_llm.TRANSCENDENTAL_MSL,
-        .modes = &.{kgLlmMathMode(kg_llm.TRANSCENDENTAL_MATH_MODE)},
+        .modes = &.{llmUnitMathMode(true, kg_llm.TRANSCENDENTAL_MATH_MODE)},
         .metal_std = .metal3_2,
     },
     .{

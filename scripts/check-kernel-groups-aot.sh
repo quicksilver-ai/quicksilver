@@ -19,6 +19,7 @@ source "${ROOT_DIR}/scripts/ci/test-lib.sh"
 
 MODE="clang"
 FUSION_DIR=""
+VALIDATOR_BIN=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --zig-cuda|--metal)
@@ -37,6 +38,22 @@ while [ "$#" -gt 0 ]; do
             FUSION_DIR="${1#--fusion-dir=}"
             if [ -z "$FUSION_DIR" ]; then
                 echo "ERROR: --fusion-dir requires a directory argument" >&2
+                exit 2
+            fi
+            shift
+            ;;
+        --validator)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "ERROR: --validator requires a binary path argument" >&2
+                exit 2
+            fi
+            VALIDATOR_BIN="$2"
+            shift 2
+            ;;
+        --validator=*)
+            VALIDATOR_BIN="${1#--validator=}"
+            if [ -z "$VALIDATOR_BIN" ]; then
+                echo "ERROR: --validator requires a binary path argument" >&2
                 exit 2
             fi
             shift
@@ -721,10 +738,31 @@ EOF
 
 if [ "$MODE" = "metal" ]; then
     FETCH_PINNED="${ROOT_DIR}/scripts/ci/fetch-pinned.sh"
-    VERIFY_OUT="$(bash "$FETCH_PINNED" --verify metal-toolchain)"
-    IFS=$'\t' read -r METAL_BIN METALLIB_BIN _ METAL_FULL_VER _ _ <<< "$VERIFY_OUT"
+    VALIDATOR_BIN="${VALIDATOR_BIN:-${ROOT_DIR}/zig-out/bin/qs-kg-validate}"
+    if [ ! -f "$VALIDATOR_BIN" ] || [ ! -x "$VALIDATOR_BIN" ]; then
+        echo "[kg-aot] ERROR: single-owner record parser '${VALIDATOR_BIN}' is missing (run 'zig build qs-kg-validate' or pass --validator)" >&2
+        exit 1
+    fi
+    VERIFY_RAW_FILE="${TMP_DIR}/fetch_pinned_verify.out"
+    bash "$FETCH_PINNED" --verify metal-toolchain > "$VERIFY_RAW_FILE"
+    PARSED_VERIFY="$("$VALIDATOR_BIN" parse-verify < "$VERIFY_RAW_FILE")"
+    METAL_BIN=""
+    METALLIB_BIN=""
+    METAL_FULL_VER=""
+    while IFS= read -r kv_line; do
+        case "$kv_line" in
+            metal_bin=*) METAL_BIN="${kv_line#metal_bin=}" ;;
+            metallib_bin=*) METALLIB_BIN="${kv_line#metallib_bin=}" ;;
+            full_ver=*) METAL_FULL_VER="${kv_line#full_ver=}" ;;
+            admitted_ver=*|installed_dir=*|developer_dir=*) ;;
+            *)
+                echo "[kg-aot] ERROR: unexpected output from qs-kg-validate parse-verify: ${kv_line}" >&2
+                exit 1
+                ;;
+        esac
+    done <<< "$PARSED_VERIFY"
     if [ -z "$METAL_BIN" ] || [ -z "$METALLIB_BIN" ] || [ -z "$METAL_FULL_VER" ]; then
-        echo "[kg-aot] ERROR: fetch-pinned.sh --verify metal-toolchain returned incomplete output" >&2
+        echo "[kg-aot] ERROR: qs-kg-validate parse-verify returned incomplete named fields" >&2
         exit 1
     fi
     echo "[kg-aot] Metal toolchain verified: ${METAL_FULL_VER} (${METAL_BIN})"

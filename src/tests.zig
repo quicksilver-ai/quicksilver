@@ -127,7 +127,7 @@ test "types: Arena.init and allocBytes refuse align-up overflow without panickin
     };
     var vt = qs.backend.hip.vtable;
     vt.bufferAlloc = Mock.bufAlloc;
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
 
     const max = std.math.maxInt(usize);
     try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max));
@@ -765,10 +765,10 @@ test "weights: Safetensors __metadata__ validation and F8_E4M3/F8_E5M2/F64 dtype
 
 test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration" {
     const reg = qs.BackendRegistry;
-    const metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "quickmetal", "0.1.0");
-    const cuda_c = reg.exportZigVTable(&qs.backend.cuda.vtable, "quickcuda", "0.1.0");
-    const rdna4_c = reg.exportZigVTable(&qs.backend.rdna4_hsa.vtable, "quickrdna4", "0.1.0");
-    const hip_c = reg.exportZigVTable(&qs.backend.hip.vtable, "quickhip", "0.1.0");
+    const metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
+    const cuda_c = reg.exportZigVTable(&qs.backend.cuda.vtable, "0.1.0");
+    const rdna4_c = reg.exportZigVTable(&qs.backend.rdna4_hsa.vtable, "0.1.0");
+    const hip_c = reg.exportZigVTable(&qs.backend.hip.vtable, "0.1.0");
 
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), metal_c.struct_size);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.metal)), metal_c.kind);
@@ -910,7 +910,7 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .lastError = lastError,
         };
     };
-    const mock_c = reg.exportZigVTable(&Mock.vtable, "mockcuda", "0.1.0");
+    const mock_c = reg.exportZigVTable(&Mock.vtable, "0.1.0");
     const dev: *anyopaque = @ptrFromInt(0x100);
     var ck: reg.QsBackendCompiledKernel = .{};
     // Unknown math mode value (99) must be rejected, not silently decoded as `.fast`.
@@ -1051,7 +1051,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .lastError = lastError,
         };
     };
-    const make_c = reg.exportZigVTable(&Mock.vtable, "mockhip", "0.1.0");
+    const make_c = reg.exportZigVTable(&Mock.vtable, "0.1.0");
     reg.registerCBridgeForTest(.hip, &make_c);
     defer reg.registerCBridgeForTest(.hip, null);
     var info: qs.DeviceInfo = .{};
@@ -1162,14 +1162,14 @@ test "backend.registry (#427): successful load supersedes earlier per-kind failu
     try std.testing.expectEqual(@as(usize, 2), reg.discoveryFailureCount());
 
     // Step 2: load a valid .metal backend -> supersedes only .metal's failure record.
-    const c_vt = reg.exportZigVTable(&qs.backend.metal.vtable, "quickmetal-427", "0.1.0");
+    const c_vt = reg.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
     reg.registerCBridgeForTest(.metal, &c_vt);
 
     try std.testing.expect(!reg.hasLoadFailure(.metal));
     try std.testing.expectEqual(@as(?qs.Error, null), reg.loadFailureError(.metal));
     try std.testing.expect(reg.isDynamicallyLoaded(.metal));
     const resolved = try reg.resolveVTable(.metal);
-    try std.testing.expectEqual(reg.lookupRegistered(.metal).?, resolved);
+    try std.testing.expectEqual((try reg.lookupRegistered(.metal)).?, resolved);
     try std.testing.expectEqual(resolved, try qs.backend.getVTable(.metal));
     try std.testing.expectEqual(resolved, try qs.backend.getVTableChecked(.metal));
     // Unrelated .hip failure stays recorded.
@@ -1359,7 +1359,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     };
     Rec.reset();
 
-    var rec_c = reg.exportZigVTable(&hal.metal.vtable, "rec_metal_t3", "0.2.0");
+    var rec_c = reg.exportZigVTable(&hal.metal.vtable, "0.2.0");
     rec_c.device_init_default = Rec.devInit;
     rec_c.device_arch_name = Rec.archName;
     rec_c.residency_add = Rec.resAdd;
@@ -1389,7 +1389,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     // Exported C wrappers guard NULL buffer/replay pointers and cap == 0 cleanly.
     if (comptime @import("builtin").os.tag == .macos) {
-        const exp_metal = reg.exportZigVTable(&hal.metal.vtable, "exp_metal_bounds", "0.2.0");
+        const exp_metal = reg.exportZigVTable(&hal.metal.vtable, "0.2.0");
         const dummy_h: *anyopaque = @ptrFromInt(0x1010);
         var small_buf: [4]u8 = undefined;
         try std.testing.expectEqual(@as(c_int, -1), exp_metal.device_arch_name.?(dummy_h, null, 16));
@@ -1496,7 +1496,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     // 3. Round-trip through `exportZigVTable` preserves null vs non-null optional slots and
     //    rejects NULL `QsBackendConfig*` with `QS_BACKEND_INIT_ERR_CONFIG`.
-    const cuda_c = reg.exportZigVTable(&hal.cuda.vtable, "cuda_opt_check", "0.1.0");
+    const cuda_c = reg.exportZigVTable(&hal.cuda.vtable, "0.1.0");
     try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&cuda_c, .cuda, null));
     try std.testing.expectEqual(@as(?*const anyopaque, null), @as(?*const anyopaque, @ptrCast(cuda_c.residency_add)));
     try std.testing.expectEqual(@as(?*const anyopaque, null), @as(?*const anyopaque, @ptrCast(cuda_c.cmd_begin_compute_concurrent)));
@@ -1728,6 +1728,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         .vt = &Rec.vt,
         .raw = DEV_RAW,
         .info = .{ .backend = .cuda, .has_unified_memory = true },
+        .env = try qs.config.snapshot(),
     };
     const queue: qs.Stream = .{ .vt = &Rec.vt, .raw = STREAM_RAW };
     try std.testing.expect(dev.supportsBufferPurge());
@@ -1831,6 +1832,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         .vt = &Rec.null_vt,
         .raw = DEV_RAW,
         .info = .{ .backend = .metal, .has_unified_memory = true },
+        .env = try qs.config.snapshot(),
     };
     const null_queue: qs.Stream = .{ .vt = &Rec.null_vt, .raw = STREAM_RAW };
     try std.testing.expect(!null_dev.supportsBufferPurge());
@@ -1884,6 +1886,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .vt = pvt,
             .raw = DEV_RAW,
             .info = .{ .backend = .cuda, .has_unified_memory = true },
+            .env = try qs.config.snapshot(),
         };
         const p_queue: qs.Stream = .{ .vt = pvt, .raw = STREAM_RAW };
         try std.testing.expect(!p_queue.supportsResidency());
@@ -2088,6 +2091,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .vt = &Rec.cuda_res_vt,
             .raw = DEV_RAW,
             .info = .{ .backend = .cuda, .has_unified_memory = true },
+            .env = try qs.config.snapshot(),
         };
         const queue: qs.Stream = .{ .vt = &Rec.cuda_res_vt, .raw = STREAM_RAW };
         var ctx: qs.Context = .{
@@ -2116,6 +2120,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .vt = &Rec.metal_res_vt,
             .raw = DEV_RAW,
             .info = .{ .backend = .metal, .has_unified_memory = true },
+            .env = try qs.config.snapshot(),
         };
         const queue: qs.Stream = .{ .vt = &Rec.metal_res_vt, .raw = STREAM_RAW };
         var ctx: qs.Context = .{
@@ -2140,6 +2145,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .vt = vt,
             .raw = DEV_RAW,
             .info = .{ .backend = vt.kind, .has_unified_memory = true },
+            .env = try qs.config.snapshot(),
         };
         const queue: qs.Stream = .{ .vt = vt, .raw = STREAM_RAW };
         var ctx: qs.Context = .{
@@ -2164,6 +2170,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .vt = vt,
             .raw = DEV_RAW,
             .info = .{ .backend = vt.kind, .has_unified_memory = true },
+            .env = try qs.config.snapshot(),
         };
         const queue: qs.Stream = .{ .vt = vt, .raw = STREAM_RAW };
         const hc_rt = try qs.HoldContext.createForQueue(queue.raw, vt.residencyAdd, vt.residencyRemove, vt.residencyCommit);
@@ -2285,7 +2292,7 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
     };
 
     // 1. Metal: every slot in SLOT_MAP is mandatory; nulling any one must fail naming that slot.
-    const full_metal = reg.exportZigVTable(&Full.metal_vt, "metal_slot_sweep", "0.2.0");
+    const full_metal = reg.exportZigVTable(&Full.metal_vt, "0.2.0");
     try std.testing.expectEqual(qs.BackendKind.metal, try reg.validatePluginVTable(&full_metal, .metal, null));
     inline for (reg.SLOT_MAP) |row| {
         var bad = full_metal;
@@ -2298,7 +2305,7 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
 
     // 2. Non-Metal (CUDA): every non-optional hal.VTable slot is mandatory (must fail naming
     //    that slot), while every optional slot may be NULL without failing validation.
-    const full_cuda = reg.exportZigVTable(&hal.cuda.vtable, "cuda_slot_sweep", "0.2.0");
+    const full_cuda = reg.exportZigVTable(&hal.cuda.vtable, "0.2.0");
     try std.testing.expectEqual(qs.BackendKind.cuda, try reg.validatePluginVTable(&full_cuda, .cuda, null));
     inline for (reg.SLOT_MAP) |row| {
         var mod = full_cuda;
@@ -2487,39 +2494,145 @@ test "Tensor.tryReshapeView zero-copy strided views and copy fallbacks" {
     try std.testing.expectEqualSlices(i32, &.{ 0, 2, 2 }, e2.shapeSlice());
 }
 
-test "pool: parseWarmPoolEnv handles null, zero, valid MB, whitespace, invalid, and overflow" {
-    const def = qs.pool.DEFAULT_WARM_POOL_BYTES;
-    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), def);
+test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, strict grammar, chip-independent CUDA formula, sticky error" {
+    try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), @as(usize, @intCast(qs.qsenv.defaultValue(.warm_pool_mb))) * 1024 * 1024);
     try std.testing.expectEqual(@as(usize, 16 * 1024), qs.pool.WARM_PAGE_STRIDE);
     try std.testing.expectEqual(qs.pool.WarmSpec, qs.SlabPool.WarmSpec);
     try std.testing.expectEqual(qs.pool.WarmSpec, qs.WarmSpec);
 
-    // Default fallback on null or blank
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv(null));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv(""));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("   \t\r\n "));
+    const CountingEnv = struct {
+        counts: [qs.qsenv.TABLE.len]usize = @splat(0),
+        values: [qs.qsenv.TABLE.len]?[]const u8 = @splat(null),
 
-    // Explicit disable via "0"
-    try std.testing.expectEqual(@as(usize, 0), qs.pool.parseWarmPoolEnv("0"));
-    try std.testing.expectEqual(@as(usize, 0), qs.pool.parseWarmPoolEnv("  0\t\n"));
+        fn set(self: *@This(), comptime id: qs.qsenv.VarId, v: ?[]const u8) void {
+            self.values[@backingInt(id)] = v;
+        }
 
-    // Valid MiB values (with and without surrounding whitespace)
-    try std.testing.expectEqual(@as(usize, 1024 * 1024), qs.pool.parseWarmPoolEnv("1"));
-    try std.testing.expectEqual(@as(usize, 128 * 1024 * 1024), qs.pool.parseWarmPoolEnv("128"));
-    try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024), qs.pool.parseWarmPoolEnv(" \t256\r\n "));
+        fn lookup(self: *@This(), name: [:0]const u8) ?[]const u8 {
+            inline for (qs.qsenv.TABLE, 0..) |row, i| {
+                if (std.mem.eql(u8, name, row.name)) {
+                    self.counts[i] += 1;
+                    return self.values[i];
+                }
+            }
+            return null;
+        }
+    };
 
-    // Invalid strings fall back to default 64 MiB
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("-1"));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("-64"));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("abc"));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("128mb"));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("12.5"));
-    try std.testing.expectEqual(def, qs.pool.parseWarmPoolEnv("999999999999999999999999999999abc"));
+    // V4: counting lookup over library Memo called twice — each libquicksilver row looked up
+    // exactly once on the first call, zero lookups on the second call, non-library rows untouched.
+    {
+        // B1: unloaded memo fails closed on loaded() / loadedRmsFormula() without reading env or falling back.
+        var memo: qs.config.Memo = .{};
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
+        var env: CountingEnv = .{};
+        env.set(.math_order, "mlx");
+        env.set(.warm_pool_mb, "128");
+        env.set(.trace_cuda, "1");
+        env.set(.cuda_rms_threads, "128:64,max:256");
 
-    // Saturating overflow on MiB multiply and > maxInt(usize) digit strings
-    try std.testing.expectEqual(std.math.maxInt(usize), qs.pool.parseWarmPoolEnv("17592186044416"));
-    try std.testing.expectEqual(std.math.maxInt(usize), qs.pool.parseWarmPoolEnv("18446744073709551615"));
-    try std.testing.expectEqual(std.math.maxInt(usize), qs.pool.parseWarmPoolEnv("999999999999999999999999999999"));
+        const cfg1 = try memo.loadFromLookup(&env, CountingEnv.lookup);
+        try std.testing.expectEqual(qs.qsenv.MathOrder.mlx, cfg1.get(.math_order));
+        try std.testing.expectEqual(@as(u64, 128), cfg1.get(.warm_pool_mb));
+        try std.testing.expectEqual(true, cfg1.get(.trace_cuda));
+        try std.testing.expectEqual(@as(u32, 64), memo.rms_formula.select("NVIDIA GeForce RTX 3090", 100));
+        try std.testing.expectEqual(@as(u32, 256), memo.rms_formula.select("Apple M5 Max", 100));
+
+        const cfg2 = try memo.loadFromLookup(&env, CountingEnv.lookup);
+        try std.testing.expectEqual(cfg1.get(.math_order), cfg2.get(.math_order));
+        try std.testing.expectEqual(cfg1.get(.warm_pool_mb), cfg2.get(.warm_pool_mb));
+
+        inline for (qs.qsenv.TABLE, 0..) |row, i| {
+            const expected: usize = if (row.images.libquicksilver) 1 else 0;
+            try std.testing.expectEqual(expected, env.counts[i]);
+        }
+    }
+
+    // V1 + V5: QUICKSILVER_MATH_ORDER=precise fails closed naming the variable, and stays sticky without retry.
+    {
+        // B1: unloaded memo fails closed on loaded() / loadedRmsFormula() without reading env or falling back.
+        var memo: qs.config.Memo = .{};
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
+        var env: CountingEnv = .{};
+        env.set(.math_order, "precise");
+
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QUICKSILVER_MATH_ORDER") != null);
+        const total_after_first = env.counts[@backingInt(qs.qsenv.VarId.math_order)];
+        try std.testing.expectEqual(@as(usize, 1), total_after_first);
+
+        // V5: second entry point gets the same sticky error and performs zero retries;
+        // loaded() / loadedRmsFormula() fail closed without falling back to defaults.
+        env.set(.math_order, "mlx");
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
+        try std.testing.expectEqual(total_after_first, env.counts[@backingInt(qs.qsenv.VarId.math_order)]);
+    }
+
+    // V1: bad QPK_SETTING_CUDA_RMS_THREADS fails at Memo load on every chip (including Apple Silicon).
+    {
+        // B1: unloaded memo fails closed on loaded() / loadedRmsFormula() without reading env or falling back.
+        var memo: qs.config.Memo = .{};
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
+        var env: CountingEnv = .{};
+        env.set(.cuda_rms_threads, "max:33");
+
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QPK_SETTING_CUDA_RMS_THREADS") != null);
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
+    }
+
+    // V2: strict QUICKSILVER_WARM_POOL_MB rejects whitespace, suffixes, negative, and overflow (no clamp/fallback).
+    for ([_][]const u8{ " 64", "250ms", "-1", "12.5", "4294967296", "99999999999999999999" }) |bad| {
+        // B1: unloaded memo fails closed on loaded() / loadedRmsFormula() without reading env or falling back.
+        var memo: qs.config.Memo = .{};
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
+        var env: CountingEnv = .{};
+        env.set(.warm_pool_mb, bad);
+        try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QUICKSILVER_WARM_POOL_MB") != null);
+    }
+
+    // §5.3: committed docs/ENVIRONMENT.md must match qsenv.formatDocs() byte for byte.
+    const generated_docs = try qs.qsenv.formatDocs(std.testing.allocator);
+    defer std.testing.allocator.free(generated_docs);
+    try std.testing.expectEqualStrings(generated_docs, @embedFile("env_docs.md"));
+}
+
+test "ENV-O (#740): registry reads QUICKSILVER_BACKEND_PATH directly from config.zig" {
+    const reg = qs.BackendRegistry;
+    reg.resetDiscoveryForTest();
+    reg.clearDiscoveryFailuresForTest();
+    defer {
+        qs.config.resetForTest();
+        reg.resetDiscoveryForTest();
+        reg.clearDiscoveryFailuresForTest();
+    }
+
+    // 1. Clean config with no backend search path: discovery succeeds with zero failures.
+    try qs.config.setForTest(.{});
+    _ = try reg.discoverBackendsChecked();
+    try std.testing.expectEqual(@as(usize, 0), reg.discoveryFailureCount());
+
+    // 2. Configured search path via config.setForTest: Device.initBackend(.cuda) reads the path
+    //    directly from config.backendSearchPath() and surfaces the plugin load failure.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const lib_name = if (@import("builtin").os.tag == .macos) "libquickcuda.dylib" else "libquickcuda.so";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = lib_name, .data = "not a real shared library" });
+    const dir_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer std.testing.allocator.free(dir_path);
+
+    reg.resetDiscoveryForTest();
+    reg.clearDiscoveryFailuresForTest();
+    try qs.config.setForTest((qs.EnvConfig{}).withOverride(.backend_path, dir_path));
+    try std.testing.expectError(qs.Error.PluginLoadFailed, qs.Device.initBackend(.cuda));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), dir_path) != null);
 }
 
 test "pool: half-step sizeClassFor (4 KiB..1 GiB) & unpooled >1 GiB exactness" {
@@ -2841,7 +2954,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     Mock.fail_wait = false;
     Mock.event_counter = 0;
 
-    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{} };
+    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{}, .env = try qs.config.snapshot() };
     const alloc = std.testing.allocator;
 
     // 1. Corrected L3 vertical slice: acquire -> double-acquire rejected -> abort -> acquire ->
@@ -2877,8 +2990,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         try std.testing.expectEqual(@as(u64, 0), t1.wait_value);
         try std.testing.expectEqual(@as(u64, 1), t1.signal_value);
 
-        _ = try qs.device.latchEagerV2FromEnv();
-        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
+            const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
 
         // Stale aborted ticket t0 MUST be rejected.
         var cb_stale = try qs.CommandBuffer.begin(mock_stream, false);
@@ -2953,8 +3065,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         sched.trace_sink = &sink;
         defer sched.trace_sink = null;
 
-        _ = try qs.device.latchEagerV2FromEnv();
-        const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
+            const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
         const old_ev_raw = sched.event.raw;
         const t0 = try sched.beginRound();
         var cb0 = try qs.CommandBuffer.begin(mock_stream, false);
@@ -4371,6 +4482,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
         .vt = &cuda_vt,
         .raw = @ptrFromInt(0x1000),
         .info = .{},
+        .env = try qs.config.snapshot(),
     };
 
     Mock.compile_calls = 0;
@@ -4693,7 +4805,6 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         };
     };
 
-    _ = try qs.device.latchEagerV2FromEnv();
     const stream: qs.Stream = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x200) };
     const ev: qs.Event = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x500), .owned = false };
     const pso: qs.Pipeline = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x400), .max_tg_threads = 1024, .simd_width = 32, .math_mode = .fast };
@@ -5006,7 +5117,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         defer step_hc.destroy();
         var ctx = qs.Context{
             .allocator = std.testing.allocator,
-            .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
+            .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
             .queue = stream,
             .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
             .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Counting.vt, step_hc),
@@ -5179,7 +5290,6 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
         };
     };
 
-    _ = try qs.device.latchEagerV2FromEnv();
     const stream: qs.Stream = .{ .vt = &OldApiMock.vt, .raw = @ptrFromInt(0x200) };
 
     // K01: wait before commit returns CommandBufferExecutionFailed with 0 backend calls.
@@ -5340,8 +5450,7 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         try cmd_b.bindBuffer(0, @ptrCast(&fake_buf_val), 0);
         try cmd_b.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, false, false);
 
-        _ = try qs.device.latchEagerV2FromEnv();
-        const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_val) };
+            const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&fake_stream_val) };
         var cb = try qs.CommandBuffer.begin(stream, false);
         defer cb.release();
         var live_enc = try cb.beginCompute();
@@ -5424,7 +5533,18 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     vt.encLaunchThreads = Hooks.encDispatchT;
     vt.encEnd = Hooks.encEnd;
 
-    const eager_v2 = try qs.device.latchEagerV2FromEnv();
+    const DevMock = struct {
+        var fake_dev: u8 = 0;
+        fn devInit(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return @ptrCast(&fake_dev);
+        }
+        fn devRel(_: *anyopaque) void {}
+    };
+    vt.deviceInitDefault = DevMock.devInit;
+    vt.deviceRelease = DevMock.devRel;
+    var init_dev = try qs.Device.initWithVTable(&vt);
+    defer init_dev.deinit();
+    const eager_v2 = init_dev.env.eager_v2;
     var pso_a_raw: u8 = 0;
     var pso_b_raw: u8 = 0;
     var stream_raw: u8 = 0;
@@ -6506,7 +6626,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     defer fus_hc.destroy();
     var ctx = qs.Context{
         .allocator = std.testing.allocator,
-        .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
+        .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
         .queue = fus_queue,
         .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
         .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Mock.vt_metal, fus_hc),
@@ -6679,7 +6799,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         defer fresh_hc.destroy();
         var fresh_ctx = qs.Context{
             .allocator = std.testing.allocator,
-            .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal } },
+            .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
             .queue = fresh_q,
             .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
             .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Mock.vt_metal, fresh_hc),
@@ -7260,6 +7380,7 @@ test "llm preflight: exhaustive 19,968-tuple comparison against legacy preflight
 test "llm preflight: every capability_only built-in is a subset of its launcher OpContract (or named unmigrated ops.* exception)" {
     const llm = qs.llm;
     const ext_llm = qs.ext.llm;
+    const ops_mod = qs.ops;
     const DTypeSet = qs.op_contract.DTypeSet;
 
     const Check = struct {
@@ -7272,20 +7393,24 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
             switch (spec.backend) {
                 .metal => switch (spec.op) {
                     .gather => {
-                        // Named unmigrated launcher exception: Step.gather dispatches `ops.embedTake`
-                        // (unmigrated in src/ops.zig; supports bfloat16 and float32).
-                        try expectSubset(caps.dtypes, DTypeSet.fromSlice(&.{ .bfloat16, .float32 }));
+                        // Migrated launcher: Step.gather -> `ops.embedTake` (`embed_take_tile_contract`).
+                        try std.testing.expect(ops_mod.embed_take_tile_contract.kernels.get(.vec16_bf16).len > 0);
+                        try std.testing.expect(ops_mod.embed_take_tile_contract.kernels.get(.scalar_bf16).len > 0);
+                        try std.testing.expect(ops_mod.embed_take_tile_contract.kernels.get(.scalar_f32).len > 0);
+                        try expectSubset(caps.dtypes, ops_mod.embed_take_tile_contract.args.get(.table).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .rms_norm => {
-                        // Two launchers on Metal:
-                        // 1. Migrated fused launcher `ext.llm.rmsNormResidual` (`rms_norm_residual_contract`: bfloat16).
-                        // 2. Named unmigrated launcher exception: `ops.rmsNorm` (unmigrated in src/ops.zig: bfloat16 + float32).
+                        // Two migrated launchers on Metal:
+                        // 1. `ext.llm.rmsNormResidual` (`rms_norm_residual_contract`: bfloat16).
+                        // 2. `ops.rmsNorm` (`rms_norm_contract`: bfloat16 + float32).
                         const fused_dt = ext_llm.rms_norm_residual_contract.args.get(.x).dtypes;
                         try expectSubset(fused_dt, caps.dtypes);
                         try std.testing.expect(ext_llm.rms_norm_residual_contract.kernels.get(.metal).len > 0);
-                        const unmigrated_ops_rms_norm_dt = DTypeSet.fromSlice(&.{ .bfloat16, .float32 });
-                        try expectSubset(caps.dtypes, .{ .mask = fused_dt.mask | unmigrated_ops_rms_norm_dt.mask });
+                        try std.testing.expect(ops_mod.rms_norm_contract.kernels.get(.metal_fast).len > 0);
+                        try std.testing.expect(ops_mod.rms_norm_contract.kernels.get(.metal_mlx).len > 0);
+                        const ops_rms_dt = ops_mod.rms_norm_contract.args.get(.x).dtypes;
+                        try expectSubset(caps.dtypes, .{ .mask = fused_dt.mask | ops_rms_dt.mask });
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .linear => {
@@ -7307,18 +7432,23 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .add => {
-                        // Named unmigrated launcher exception: Step.add / Step.elemwiseBinary -> `ops.elemwiseBf16`
-                        // (unmigrated in src/ops.zig; bfloat16 only).
-                        try expectSubset(caps.dtypes, DTypeSet.only(.bfloat16));
+                        // Migrated launcher: Step.add / Step.elemwiseBinary -> `ops.elemwiseBf16` (`elemwise_bf16_contract`).
+                        try std.testing.expect(ops_mod.elemwise_bf16_contract.kernels.get(.metal_v8).len > 0);
+                        try std.testing.expect(ops_mod.elemwise_bf16_contract.kernels.get(.metal_scalar).len > 0);
+                        try expectSubset(caps.dtypes, ops_mod.elemwise_bf16_contract.args.get(.a).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .rope => {
-                        // Two launchers on Metal:
-                        // 1. Migrated launcher `ext.llm.ropePositions` (`rope_positions_contract`: bfloat16 + float32).
-                        // 2. Named unmigrated launcher exception: `ops.rope` (unmigrated in src/ops.zig: bfloat16 + float32).
+                        // Two migrated launchers on Metal:
+                        // 1. `ext.llm.ropePositions` (`rope_positions_contract`: bfloat16 + float32).
+                        // 2. `ops.rope` (`rope_contract`: bfloat16 + float32).
                         try std.testing.expect(ext_llm.rope_positions_contract.kernels.get(.metal_bf16).len > 0);
                         try std.testing.expect(ext_llm.rope_positions_contract.kernels.get(.metal_f32).len > 0);
+                        try std.testing.expect(ops_mod.rope_contract.kernels.get(.metal_fast_bf16).len > 0);
+                        try std.testing.expect(ops_mod.rope_contract.kernels.get(.metal_mlx_bf16).len > 0);
+                        try std.testing.expect(ops_mod.rope_contract.kernels.get(.metal_f32).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.rope_positions_contract.args.get(.x).dtypes);
+                        try expectSubset(caps.dtypes, ops_mod.rope_contract.args.get(.x).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .attention => {
@@ -7335,11 +7465,14 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .append_kv => {
-                        // Two launchers on Metal:
-                        // 1. Migrated paged KV launcher `ext.llm.ropePagedKv` (`rope_paged_kv_contract`).
-                        // 2. Named unmigrated launcher exception: `ops.kvAppendPairBf16` (unmigrated in src/ops.zig; bfloat16).
+                        // Two migrated launchers on Metal:
+                        // 1. Paged KV launcher `ext.llm.ropePagedKv` (`rope_paged_kv_contract`).
+                        // 2. Contiguous KV launcher `ops.kvAppendPairBf16` (`kv_append_pair_contract`).
                         try std.testing.expect(ext_llm.rope_paged_kv_contract.kernels.get(.metal).len > 0);
+                        try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.fused).len > 0);
+                        try std.testing.expect(ops_mod.kv_append_pair_contract.kernels.get(.split).len > 0);
                         try expectSubset(caps.dtypes, ext_llm.rope_paged_kv_contract.args.get(.qkv).dtypes);
+                        try expectSubset(caps.dtypes, ops_mod.kv_append_pair_contract.args.get(.k_src).dtypes);
                         const allowed_sm = llm.stateModeBit(.none) | llm.stateModeBit(.contiguous_kv) | llm.stateModeBit(.paged_kv);
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
@@ -7377,17 +7510,18 @@ test "llm preflight: every capability_only built-in is a subset of its launcher 
                         try std.testing.expectEqual(@as(u8, 0), caps.state_modes_mask & ~allowed_sm);
                     },
                     .cast => {
-                        // Named unmigrated launcher exception: Step.cast -> `ops.cast`
-                        // (unmigrated in src/ops.zig; bfloat16 and float32).
-                        try expectSubset(caps.dtypes, DTypeSet.fromSlice(&.{ .bfloat16, .float32 }));
+                        // Migrated launcher: Step.cast -> `ops.cast` (`cast_contract`).
+                        try std.testing.expect(ops_mod.cast_contract.kernels.get(.bf16_to_f32).len > 0);
+                        try std.testing.expect(ops_mod.cast_contract.kernels.get(.f32_to_bf16).len > 0);
+                        try expectSubset(caps.dtypes, ops_mod.cast_contract.args.get(.src).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                 },
                 .cuda => switch (spec.op) {
                     .rms_norm => {
-                        // Named unmigrated launcher exception: Step.rmsNorm -> `ops.rmsNorm` CUDA route
-                        // (unmigrated in src/ops.zig; bfloat16 and float32).
-                        try expectSubset(caps.dtypes, DTypeSet.fromSlice(&.{ .bfloat16, .float32 }));
+                        // Migrated launcher: Step.rmsNorm -> `ops.rmsNorm` (`rms_norm_contract`, CUDA route).
+                        try std.testing.expect(ops_mod.rms_norm_contract.kernels.get(.cuda).len > 0);
+                        try expectSubset(caps.dtypes, ops_mod.rms_norm_contract.args.get(.x).dtypes);
                         try std.testing.expectEqual(llm.stateModeBit(.none), caps.state_modes_mask);
                     },
                     .gated => {
@@ -8130,6 +8264,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
             .has_unified_memory = false,
             .matrix_accel = .none,
         },
+        .env = try qs.config.snapshot(),
     };
     try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Readback(f32).initWithHoldContext(discrete_dev, hc, 4));
 
@@ -8142,6 +8277,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
             .has_unified_memory = true,
             .matrix_accel = .none,
         },
+        .env = try qs.config.snapshot(),
     };
     FakeRb.buf_released = 0;
     var rb = try qs.Readback(u32).initWithHoldContext(uma_dev, hc, 4);

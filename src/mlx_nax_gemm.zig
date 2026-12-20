@@ -88,6 +88,16 @@ pub const SplitkTileInfo = struct {
     wn: u32,
 };
 
+/// Single-owner comptime tile geometry for every `SplitkTileCfg`.
+pub fn splitkTileInfo(cfg: SplitkTileCfg) SplitkTileInfo {
+    return switch (cfg) {
+        .bm64_bn64_bk256 => .{ .cfg = .bm64_bn64_bk256, .bm = 64, .bn = 64, .bk = 256, .wm = 2, .wn = 2 },
+        .bm128_bn64_bk512 => .{ .cfg = .bm128_bn64_bk512, .bm = 128, .bn = 64, .bk = 512, .wm = 4, .wn = 2 },
+        .bm64_bn128_bk512 => .{ .cfg = .bm64_bn128_bk512, .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4 },
+        .bm128_bn128_bk512 => .{ .cfg = .bm128_bn128_bk512, .bm = 128, .bn = 128, .bk = 512, .wm = 4, .wn = 4 },
+    };
+}
+
 pub const FusedTileCfg = enum {
     bm128_bn128_bk512,
     bm128_bn64_bk512,
@@ -105,19 +115,40 @@ pub const FusedTileInfo = struct {
     wn: u32,
 };
 
+/// Single-owner comptime tile geometry for every `FusedTileCfg`.
+pub fn fusedTileInfo(cfg: FusedTileCfg) FusedTileInfo {
+    return switch (cfg) {
+        .bm128_bn128_bk512 => .{ .cfg = .bm128_bn128_bk512, .bm = 128, .bn = 128, .bk = 512, .wm = 4, .wn = 4 },
+        .bm128_bn64_bk512 => .{ .cfg = .bm128_bn64_bk512, .bm = 128, .bn = 64, .bk = 512, .wm = 4, .wn = 2 },
+        .bm64_bn128_bk512 => .{ .cfg = .bm64_bn128_bk512, .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4 },
+        .bm64_bn128_bk256 => .{ .cfg = .bm64_bn128_bk256, .bm = 64, .bn = 128, .bk = 256, .wm = 2, .wn = 4 },
+        .bm64_bn128_bk64 => .{ .cfg = .bm64_bn128_bk64, .bm = 64, .bn = 128, .bk = 64, .wm = 2, .wn = 4 },
+    };
+}
+
+const SPLITK_CFG_TAGS: [std.enums.values(SplitkTileCfg).len][]const u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var out: [std.enums.values(SplitkTileCfg).len][]const u8 = undefined;
+    for (std.enums.values(SplitkTileCfg), 0..) |c, i| {
+        const info = splitkTileInfo(c);
+        out[i] = std.fmt.comptimePrint("bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", .{ info.bm, info.bn, info.bk, info.wm, info.wn });
+    }
+    break :blk out;
+};
+
+const SPLITK_CFG_ARGS: [std.enums.values(SplitkTileCfg).len][]const u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var out: [std.enums.values(SplitkTileCfg).len][]const u8 = undefined;
+    for (std.enums.values(SplitkTileCfg), 0..) |c, i| {
+        const info = splitkTileInfo(c);
+        out[i] = std.fmt.comptimePrint("{d}, {d}, {d}, {d}, {d}", .{ info.bm, info.bn, info.bk, info.wm, info.wn });
+    }
+    break :blk out;
+};
+
 fn comptimeSplitkSpec(comptime cfg: SplitkTileCfg, comptime tb: bool, comptime am: bool, comptime an: bool) SpecBundle {
-    const cfg_tag = switch (cfg) {
-        .bm64_bn64_bk256 => "bm64_bn64_bk256_wm2_wn2",
-        .bm128_bn64_bk512 => "bm128_bn64_bk512_wm4_wn2",
-        .bm64_bn128_bk512 => "bm64_bn128_bk512_wm2_wn4",
-        .bm128_bn128_bk512 => "bm128_bn128_bk512_wm4_wn4",
-    };
-    const cfg_args = switch (cfg) {
-        .bm64_bn64_bk256 => "64, 64, 256, 2, 2",
-        .bm128_bn64_bk512 => "128, 64, 512, 4, 2",
-        .bm64_bn128_bk512 => "64, 128, 512, 2, 4",
-        .bm128_bn128_bk512 => "128, 128, 512, 4, 4",
-    };
+    const cfg_tag = SPLITK_CFG_TAGS[@intFromEnum(cfg)];
+    const cfg_args = SPLITK_CFG_ARGS[@intFromEnum(cfg)];
     const fn_name_raw = "qs_mlx_gemm_splitk_nax_" ++
         (if (tb) "nt" else "nn") ++ "_" ++ cfg_tag ++ "_" ++
         (if (am) "am1" else "am0") ++ "_" ++
@@ -146,28 +177,33 @@ fn selectSplitkSpecForCfg(comptime cfg: SplitkTileCfg, tb: bool, am: bool, an: b
 
 fn selectSplitkSpec(cfg: SplitkTileCfg, tb: bool, am: bool, an: bool) SpecBundle {
     return switch (cfg) {
-        .bm64_bn64_bk256 => selectSplitkSpecForCfg(.bm64_bn64_bk256, tb, am, an),
-        .bm128_bn64_bk512 => selectSplitkSpecForCfg(.bm128_bn64_bk512, tb, am, an),
-        .bm64_bn128_bk512 => selectSplitkSpecForCfg(.bm64_bn128_bk512, tb, am, an),
-        .bm128_bn128_bk512 => selectSplitkSpecForCfg(.bm128_bn128_bk512, tb, am, an),
+        inline else => |c| selectSplitkSpecForCfg(c, tb, am, an),
     };
 }
 
+const FUSED_CFG_TAGS: [std.enums.values(FusedTileCfg).len][]const u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var out: [std.enums.values(FusedTileCfg).len][]const u8 = undefined;
+    for (std.enums.values(FusedTileCfg), 0..) |c, i| {
+        const info = fusedTileInfo(c);
+        out[i] = std.fmt.comptimePrint("bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", .{ info.bm, info.bn, info.bk, info.wm, info.wn });
+    }
+    break :blk out;
+};
+
+const FUSED_CFG_ARGS: [std.enums.values(FusedTileCfg).len][]const u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var out: [std.enums.values(FusedTileCfg).len][]const u8 = undefined;
+    for (std.enums.values(FusedTileCfg), 0..) |c, i| {
+        const info = fusedTileInfo(c);
+        out[i] = std.fmt.comptimePrint("{d}, {d}, {d}, {d}, {d}", .{ info.bm, info.bn, info.bk, info.wm, info.wn });
+    }
+    break :blk out;
+};
+
 fn comptimeFusedSpec(comptime cfg: FusedTileCfg, comptime tb: bool, comptime am: bool, comptime an: bool) SpecBundle {
-    const cfg_tag = switch (cfg) {
-        .bm128_bn128_bk512 => "bm128_bn128_bk512_wm4_wn4",
-        .bm128_bn64_bk512 => "bm128_bn64_bk512_wm4_wn2",
-        .bm64_bn128_bk512 => "bm64_bn128_bk512_wm2_wn4",
-        .bm64_bn128_bk256 => "bm64_bn128_bk256_wm2_wn4",
-        .bm64_bn128_bk64 => "bm64_bn128_bk64_wm2_wn4",
-    };
-    const cfg_args = switch (cfg) {
-        .bm128_bn128_bk512 => "128, 128, 512, 4, 4",
-        .bm128_bn64_bk512 => "128, 64, 512, 4, 2",
-        .bm64_bn128_bk512 => "64, 128, 512, 2, 4",
-        .bm64_bn128_bk256 => "64, 128, 256, 2, 4",
-        .bm64_bn128_bk64 => "64, 128, 64, 2, 4",
-    };
+    const cfg_tag = FUSED_CFG_TAGS[@intFromEnum(cfg)];
+    const cfg_args = FUSED_CFG_ARGS[@intFromEnum(cfg)];
     const fn_name_raw = "qs_mlx_gemm_fused_nax_" ++
         (if (tb) "nt" else "nn") ++ "_" ++ cfg_tag ++ "_" ++
         (if (am) "am1" else "am0") ++ "_" ++
@@ -196,11 +232,7 @@ fn selectFusedSpecForCfg(comptime cfg: FusedTileCfg, tb: bool, am: bool, an: boo
 
 fn selectFusedSpec(cfg: FusedTileCfg, tb: bool, am: bool, an: bool) SpecBundle {
     return switch (cfg) {
-        .bm128_bn128_bk512 => selectFusedSpecForCfg(.bm128_bn128_bk512, tb, am, an),
-        .bm128_bn64_bk512 => selectFusedSpecForCfg(.bm128_bn64_bk512, tb, am, an),
-        .bm64_bn128_bk512 => selectFusedSpecForCfg(.bm64_bn128_bk512, tb, am, an),
-        .bm64_bn128_bk256 => selectFusedSpecForCfg(.bm64_bn128_bk256, tb, am, an),
-        .bm64_bn128_bk64 => selectFusedSpecForCfg(.bm64_bn128_bk64, tb, am, an),
+        inline else => |c| selectFusedSpecForCfg(c, tb, am, an),
     };
 }
 
@@ -279,72 +311,37 @@ const ceilDiv = types.ceilDiv;
 
 /// Exact MLX `steel_gemm_splitk_axpby_nax` (`matmul.cpp:697-732`) tile selection.
 pub fn selectSplitkTile(dev_class: DeviceClass, M: u32, N: u32, K: u32) SplitkTileInfo {
-    var info: SplitkTileInfo = .{
-        .cfg = .bm128_bn128_bk512,
-        .bm = 128,
-        .bn = 128,
-        .bk = 512,
-        .wm = 4,
-        .wn = 4,
-    };
+    var cfg: SplitkTileCfg = .bm128_bn128_bk512;
     if (dev_class == .ultra) {
         if (M <= 2048 and N <= 2048) {
-            info = .{ .cfg = .bm64_bn64_bk256, .bm = 64, .bn = 64, .bk = 256, .wm = 2, .wn = 2 };
+            cfg = .bm64_bn64_bk256;
         } else if (N > M) {
-            info = .{ .cfg = .bm128_bn64_bk512, .bm = 128, .bn = 64, .bk = 512, .wm = 4, .wn = 2 };
+            cfg = .bm128_bn64_bk512;
         } else {
-            info = .{ .cfg = .bm64_bn128_bk512, .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4 };
+            cfg = .bm64_bn128_bk512;
         }
     }
     const avg_mn: u64 = (@as(u64, M) + @as(u64, N)) / 2;
     if (avg_mn < 512 or K <= 4096) {
-        info = .{ .cfg = .bm64_bn64_bk256, .bm = 64, .bn = 64, .bk = 256, .wm = 2, .wn = 2 };
+        cfg = .bm64_bn64_bk256;
     }
-    return info;
+    return splitkTileInfo(cfg);
 }
 
 /// Exact MLX `steel_matmul_regular_axpby_nax` (`matmul.cpp:207-231`) tile selection.
 pub fn selectFusedTile(dev_class: DeviceClass, M: u32, N: u32, K: u32) FusedTileInfo {
-    return switch (dev_class) {
-        .base => .{
-            .cfg = .bm128_bn128_bk512,
-            .bm = 128,
-            .bn = 128,
-            .bk = 512,
-            .wm = 4,
-            .wn = 4,
-        },
-        .max_or_pro => if (K >= 8192 and @as(u64, K) > @as(u64, M) + @as(u64, N)) .{
-            .cfg = .bm64_bn128_bk64,
-            .bm = 64,
-            .bn = 128,
-            .bk = 64,
-            .wm = 2,
-            .wn = 4,
-        } else .{
-            .cfg = .bm64_bn128_bk256,
-            .bm = 64,
-            .bn = 128,
-            .bk = 256,
-            .wm = 2,
-            .wn = 4,
-        },
-        .ultra => if (N > M) .{
-            .cfg = .bm128_bn64_bk512,
-            .bm = 128,
-            .bn = 64,
-            .bk = 512,
-            .wm = 4,
-            .wn = 2,
-        } else .{
-            .cfg = .bm64_bn128_bk512,
-            .bm = 64,
-            .bn = 128,
-            .bk = 512,
-            .wm = 2,
-            .wn = 4,
-        },
+    const cfg: FusedTileCfg = switch (dev_class) {
+        .base => .bm128_bn128_bk512,
+        .max_or_pro => if (K >= 8192 and @as(u64, K) > @as(u64, M) + @as(u64, N))
+            .bm64_bn128_bk64
+        else
+            .bm64_bn128_bk256,
+        .ultra => if (N > M)
+            .bm128_bn64_bk512
+        else
+            .bm64_bn128_bk512,
     };
+    return fusedTileInfo(cfg);
 }
 
 /// Classify Apple Silicon SKU matching MLX `d.get_architecture().back()` (`'d'` vs `'s'/'c'` vs `'g'`).
@@ -419,7 +416,7 @@ fn getPsoFrom(dev: Device, cache: *PipelineCache, src: []const u8, fn_name_z: [:
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = src,
-        .math_mode = if (types.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -1261,4 +1258,46 @@ test "selectSplitkTile and selectFusedTile match MLX matmul.cpp across SKUs" {
     try std.testing.expectEqual(FusedTileCfg.bm64_bn128_bk64, f_mp64.cfg);
     const f_mp256 = selectFusedTile(.max_or_pro, 4096, 4096, 8192);
     try std.testing.expectEqual(FusedTileCfg.bm64_bn128_bk256, f_mp256.cfg);
+}
+
+test "mlx_nax_gemm: single-owner tile tables derive exact kernel names and template args" {
+    inline for (std.meta.tags(SplitkTileCfg)) |cfg| {
+        const info = splitkTileInfo(cfg);
+        try std.testing.expectEqual(cfg, info.cfg);
+        const spec = selectSplitkSpec(cfg, true, true, false);
+        var name_buf: [128]u8 = undefined;
+        const expected_name = try std.fmt.bufPrint(
+            &name_buf,
+            "qs_mlx_gemm_splitk_nax_nt_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}_am1_an0_bf16",
+            .{ info.bm, info.bn, info.bk, info.wm, info.wn },
+        );
+        try std.testing.expectEqualStrings(expected_name, spec.fn_name_z);
+        var args_buf: [160]u8 = undefined;
+        const expected_args = try std.fmt.bufPrint(
+            &args_buf,
+            "qs_mlx_gemm_splitk_nax_impl, bfloat, {d}, {d}, {d}, {d}, {d}, false, true, true, false, float)",
+            .{ info.bm, info.bn, info.bk, info.wm, info.wn },
+        );
+        try std.testing.expect(std.mem.indexOf(u8, spec.source, expected_args) != null);
+    }
+
+    inline for (std.meta.tags(FusedTileCfg)) |cfg| {
+        const info = fusedTileInfo(cfg);
+        try std.testing.expectEqual(cfg, info.cfg);
+        const spec = selectFusedSpec(cfg, false, false, true);
+        var name_buf: [128]u8 = undefined;
+        const expected_name = try std.fmt.bufPrint(
+            &name_buf,
+            "qs_mlx_gemm_fused_nax_nn_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}_am0_an1_bf16",
+            .{ info.bm, info.bn, info.bk, info.wm, info.wn },
+        );
+        try std.testing.expectEqualStrings(expected_name, spec.fn_name_z);
+        var args_buf: [160]u8 = undefined;
+        const expected_args = try std.fmt.bufPrint(
+            &args_buf,
+            "qs_mlx_gemm_fused_nax_impl, bfloat, {d}, {d}, {d}, {d}, {d}, false, false, false, true, float)",
+            .{ info.bm, info.bn, info.bk, info.wm, info.wn },
+        );
+        try std.testing.expect(std.mem.indexOf(u8, spec.source, expected_args) != null);
+    }
 }

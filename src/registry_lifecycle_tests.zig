@@ -1022,7 +1022,7 @@ test "registry_lifecycle (#427): real dlopen loadBackendPluginRecorded supersede
     try std.testing.expect(!reg.hasLoadFailure(.cuda));
     const vt = try reg.resolveVTable(.cuda);
     try std.testing.expectEqual(vt, try qs.backend.getVTable(.cuda));
-    try std.testing.expectEqual(reg.lookupRegistered(.cuda).?, vt);
+    try std.testing.expectEqual((try reg.lookupRegistered(.cuda)).?, vt);
     try std.testing.expectEqualStrings("", reg.lastDiscoveryError());
 }
 
@@ -1606,7 +1606,7 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
     // T2a: Metal-kind vtable missing `residency_add` (or any of the 8 Metal-required slots)
     // is refused by `validatePluginVTable` with `PluginAbiMismatch` naming the exact slot.
     if (comptime builtin.os.tag == .macos) {
-        var metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "quickmetal_t2", "0.2.0");
+        var metal_c = reg.exportZigVTable(&qs.backend.metal.vtable, "0.2.0");
         try std.testing.expectEqual(qs.BackendKind.metal, try reg.validatePluginVTable(&metal_c, .metal, null));
 
         metal_c.residency_add = null;
@@ -1614,7 +1614,7 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&metal_c, .metal, &diag_buf));
         const diag = std.mem.sliceTo(&diag_buf, 0);
         try std.testing.expect(std.mem.indexOf(u8, diag, "residency_add") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "quickmetal_t2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "quickmetal") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "0.2.0") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "metal") != null);
     }
@@ -1868,9 +1868,19 @@ test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while si
     vt.encLaunchThreads = FakeVTable.encDispatchT;
     vt.encEnd = FakeVTable.encEnd;
 
-    // Latch the single process-wide QS_EAGER_V2 toggle on the main thread BEFORE spawning
-    // worker threads (single-process rule: workers only read `device.isEagerV2Enabled()`).
-    _ = try qs.device.latchEagerV2FromEnv();
+    // Latch the single process-wide QS_EAGER_V2 toggle on the main thread via Device.initWithVTable
+    // BEFORE spawning worker threads (single-process rule: workers only read `device.isEagerV2Enabled()`).
+    const DevMock = struct {
+        var fake_dev: u8 = 0;
+        fn devInit(_: qs.backend.BackendConfig, _: *qs.DeviceInfo) qs.Error!*anyopaque {
+            return @ptrCast(&fake_dev);
+        }
+        fn devRel(_: *anyopaque) void {}
+    };
+    vt.deviceInitDefault = DevMock.devInit;
+    vt.deviceRelease = DevMock.devRel;
+    var init_dev = try qs.Device.initWithVTable(&vt);
+    defer init_dev.deinit();
     var pso_raw: u8 = 0;
     var buf_raw: u8 = 0;
     var stream_raw: u8 = 0;
@@ -2456,7 +2466,7 @@ test "#776: dynamic C bridge handles NULL last_error, 1024B error buffer, and NU
             return null;
         }
     };
-    var c_vt_null_err = reg.exportZigVTable(&hal.cuda.vtable, "null_err_probe", "0.1.0");
+    var c_vt_null_err = reg.exportZigVTable(&hal.cuda.vtable, "0.1.0");
     c_vt_null_err.last_error = &NullErrBridge.lastErrNull;
     reg.registerCBridgeForTest(.cuda, &c_vt_null_err);
     defer reg.registerCBridgeForTest(.cuda, null);
@@ -2479,7 +2489,7 @@ test "#776: dynamic C bridge handles NULL last_error, 1024B error buffer, and NU
             break :blk v;
         };
     };
-    const exp_vt = reg.exportZigVTable(&LongErrStub.vt, "long_err_probe", "0.1.0");
+    const exp_vt = reg.exportZigVTable(&LongErrStub.vt, "0.1.0");
     const got_err_z = exp_vt.last_error.?() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 600), std.mem.span(got_err_z).len);
     var dummy_h: u8 = 0;

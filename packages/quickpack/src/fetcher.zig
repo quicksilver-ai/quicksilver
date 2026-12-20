@@ -18,7 +18,9 @@ const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 const approval = @import("approval.zig");
+const runtime_mod = @import("runtime.zig");
 const patcher = @import("patcher.zig");
+const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const tools = @import("tools.zig");
@@ -55,6 +57,7 @@ pub const FetchError = error{
     DependencyVersionConflict,
     InvalidTransitiveManifest,
     InvalidAdapter,
+    ReservedOutputKey,
     LicenseCheckFailed,
     PatchFailed,
     CommandFailed,
@@ -366,9 +369,12 @@ pub const InstallOptions = struct {
     /// Optional extra environment variables from active external device recipes (`--recipe`).
     recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
     /// Normalized absolute recipe directories for lexical containment of absolute patch source paths.
-    recipe_dirs: []const []const u8 = &.{},
-    /// Parent-environment lookup forwarded to `tools.zig` (defaults to process env; tests inject maps).
+    recipe_dirs: []const patchsrc.RecipeDirEntry = &.{},
+    /// Parent-environment lookup forwarded to `tools.zig` (tests inject maps).
     tool_env: tools.EnvLookup = .{},
+    /// Typed home/path settings resolved once at CLI startup via `qsenv` (for build permits).
+    home_env: runtime_mod.HomeEnv = .{},
+    build_path: []const u8 = "",
     /// Optional per-run in-memory `git ls-remote` listing cache shared across deps in one run.
     git_listings: ?*GitListingCache = null,
     /// Optional per-run in-memory HF revision cache shared across restarts.
@@ -424,15 +430,6 @@ fn hashMapErr(err: store.OpenError) FetchError {
         error.PathEscape => FetchError.PathEscape,
         error.IoFailed => FetchError.IoFailed,
     };
-}
-
-fn readlinkAllocZ(allocator: Allocator, path_z: [*:0]const u8) FetchError![]u8 {
-    var buf: [4096]u8 = undefined;
-    const n = std.c.readlink(path_z, &buf, buf.len);
-    if (n < 0) return FetchError.IoFailed;
-    const len: usize = @intCast(n);
-    if (len >= buf.len) return FetchError.PathEscape;
-    return try allocator.dupe(u8, buf[0..len]);
 }
 
 pub var test_fail_readdir: bool = false;
@@ -1309,7 +1306,7 @@ pub fn findMatchingRecord(
                 if (!rec.isRange()) continue;
                 if (dep.source == .github or dep.source == .git) {
                     const tag = rec.tag orelse continue;
-                    const parsed = semver.parseTagVersion(tag, scope_names) orelse continue;
+                    const parsed = semver.parseTagVersion(tag, scope_names, dep.subdir == null) orelse continue;
                     var parsed_range = semver.Range.parse(allocator, ver_range) catch continue;
                     defer parsed_range.deinit(allocator);
                     if (!parsed_range.matches(parsed.version)) continue;
@@ -1536,10 +1533,11 @@ pub fn bindEdge(
     const git_url = try depCloneUrlAlloc(allocator, dep);
     defer allocator.free(git_url);
     const ls_out = try git_listings.getOrFetch(allocator, io, git_url, tool_env);
+    const allow_unscoped = dep.subdir == null;
 
     // Tier (a): pinned commits of the group (snapshot rev/HEAD + restart-computed commits).
     if (tiers.tier_a.len > 0) {
-        var match_a = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_a, &.{}) catch |err| switch (err) {
+        var match_a = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_a, &.{}, allow_unscoped) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             else => return FetchError.InvalidVersion,
         };
@@ -1577,7 +1575,7 @@ pub fn bindEdge(
 
     // Tier (b): commits of the group's snapshot slots (including v2 migration candidates).
     if (tiers.tier_b.len > 0) {
-        var match_b = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_b, &.{}) catch |err| switch (err) {
+        var match_b = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_b, &.{}, allow_unscoped) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             else => return FetchError.InvalidVersion,
         };
@@ -1599,7 +1597,7 @@ pub fn bindEdge(
 
     // Tier (c): bindings made in this run only, without a matching record.
     if (tiers.tier_c.len > 0) {
-        var match_c = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_c, &.{}) catch |err| switch (err) {
+        var match_c = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, tiers.tier_c, &.{}, allow_unscoped) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             else => return FetchError.InvalidVersion,
         };
@@ -1620,7 +1618,7 @@ pub fn bindEdge(
     }
 
     // Fallback: peers (pending range edges of the group without a matching record), then highest version.
-    var match_fb = semver.selectTagForCommits(allocator, ls_out, &.{ver_range}, scope_names, null, tiers.peers) catch |err| switch (err) {
+    var match_fb = semver.selectTagForCommitsScoped(allocator, ls_out, &.{ver_range}, scope_names, null, tiers.peers, allow_unscoped) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
         else => return FetchError.InvalidVersion,
     };
@@ -2537,6 +2535,7 @@ pub fn installDepWithOptions(
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.GitMetadataPath => return FetchError.GitMetadataPath,
                 error.PathEscape => return FetchError.PathEscape,
+                error.ReservedOutputKey => return FetchError.ReservedOutputKey,
                 else => return FetchError.InvalidAdapter,
             };
             break :blk_rec &loaded_recipe_overlay.?;
@@ -2552,12 +2551,14 @@ pub fn installDepWithOptions(
         overlay_ptr,
     ) catch |err| switch (err) {
         error.OutOfMemory => return FetchError.OutOfMemory,
+        error.PathEscape => return FetchError.PathEscape,
         else => return FetchError.InvalidAdapter,
     };
     defer adapted.deinit(allocator);
 
-    // If the overlay specifies a local ABI shim file, open no-follow at every segment via
-    // `fsopen`, refuse git metadata segments, paranoid-scan, and write the opened bytes.
+    // If the overlay specifies a local ABI shim file, read it from the project dir through
+    // `patchsrc` (`.field`, no-follow at every segment), refuse git metadata segments,
+    // paranoid-scan, and write the opened bytes.
     var wrote_adapter_files = false;
     if (adapted.shim) |shim_src| {
         if (!manifest.isSafeRelPath(shim_src)) return FetchError.InvalidAdapter;
@@ -2565,21 +2566,13 @@ pub fn installDepWithOptions(
             std.debug.print("qpk: refusing adapter shim '{s}' for '{s}': git metadata path is not allowed\n", .{ shim_src, dep.name });
             return FetchError.GitMetadataPath;
         }
-        var shim_file = fsopen.openFile(allocator, fsopen.CWD, shim_src, .{
-            .source = .field,
-            .max_bytes = 4 * 1024 * 1024,
-        }) catch |err| return switch (err) {
-            fsopen.Error.OutOfMemory => FetchError.OutOfMemory,
-            fsopen.Error.NotFound => FetchError.InvalidAdapter,
-            fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape, fsopen.Error.NotRegular, fsopen.Error.Changed => FetchError.PathEscape,
+        var shim_res = patchsrc.readWithMax(allocator, fsopen.CWD, shim_src, &.{}, 4 * 1024 * 1024) catch |err| return switch (err) {
+            patchsrc.Error.OutOfMemory => FetchError.OutOfMemory,
+            patchsrc.Error.NotFound, patchsrc.Error.InvalidPatchPath => FetchError.InvalidAdapter,
+            patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => FetchError.PathEscape,
             else => FetchError.IoFailed,
         };
-        defer shim_file.close();
-        const shim_bytes = fsopen.readFdAlloc(allocator, shim_file.fd, 4 * 1024 * 1024) catch |err| return switch (err) {
-            fsopen.Error.OutOfMemory => FetchError.OutOfMemory,
-            else => FetchError.IoFailed,
-        };
-        defer allocator.free(shim_bytes);
+        defer shim_res.deinit(allocator);
         try runParanoidScan(allocator, shim_src, dep.name);
 
         const shim_base = if (std.mem.lastIndexOfScalar(u8, shim_src, '/')) |i| shim_src[i + 1 ..] else shim_src;
@@ -2589,7 +2582,7 @@ pub fn installDepWithOptions(
         cwd.createDirPath(io, shim_dir) catch return FetchError.IoFailed;
         var shim_dir_h = fsopen.openDir(allocator, fsopen.CWD, shim_dir, .{ .source = .typed, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
         defer shim_dir_h.close();
-        fsopen.replaceFile(allocator, shim_dir_h.fd, shim_base, shim_bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
+        fsopen.replaceFile(allocator, shim_dir_h.fd, shim_base, shim_res.bytes, .{ .source = .project, .max_bytes = 0 }) catch |err| return hashMapFsErr(err);
         wrote_adapter_files = true;
     }
 
@@ -2659,14 +2652,14 @@ pub fn installDepWithOptions(
             const project = try realpathAlloc(allocator, ".");
             defer allocator.free(project);
             const id = try manifest.baseIdentityDigest(allocator, dep);
-            const token = approval.digest(project, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, options.device, &options.recipe_digest, overlay_ptr, options.recipe_env, applied_patches.items);
+            const token = approval.digest(options.build_path, project, slot_name, bcmd, &pre_digest, &prepared, &id, active_endpoint, options.device, &options.recipe_digest, overlay_ptr, options.recipe_env, applied_patches.items);
             if (options.request) |request| {
                 if (std.mem.eql(u8, request.name, slot_name)) {
                     request.digest = token;
                     std.debug.print("qpk: {s} build {s} ({s})\n", .{ slot_name, bcmd, &token });
                 }
             } else {
-                approval.check(allocator, io, token, false) catch {
+                approval.check(allocator, io, options.home_env, token, false) catch {
                     std.debug.print("qpk: unapproved build for {s}. Review inputs and run qpk approve {s} with the same target and recipes.\n", .{ slot_name, slot_name });
                     return FetchError.BuildApprovalRequired;
                 };
@@ -2711,7 +2704,7 @@ pub fn installDepWithOptions(
             const entry = dep.resolveEntrypoint(active_endpoint) orelse
                 if (effective_pkg_manifest) |pm| pm.resolveEntrypoint(active_endpoint) else null;
             if (entry) |ep| {
-                const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+                const suffix = builtin.target.dynamicLibSuffix();
                 if (manifest.isSafeRelPath(ep.library) and std.mem.endsWith(u8, ep.library, suffix)) {
                     built_library = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ install_rel, ep.library });
                 }
@@ -3781,6 +3774,8 @@ const GraphResolver = struct {
                     .recipe_env = self.options.recipe_env,
                     .recipe_dirs = self.options.recipe_dirs,
                     .tool_env = self.options.tool_env,
+                    .home_env = self.options.home_env,
+                    .build_path = self.options.build_path,
                     .git_listings = self.gitListings(),
                     .hf_revisions = self.hfRevisions(),
                 });
@@ -3826,6 +3821,8 @@ const GraphResolver = struct {
                 .recipe_env = self.options.recipe_env,
                 .recipe_dirs = self.options.recipe_dirs,
                 .tool_env = self.options.tool_env,
+                .home_env = self.options.home_env,
+                .build_path = self.options.build_path,
                 .git_listings = self.gitListings(),
                 .hf_revisions = self.hfRevisions(),
             });
@@ -3985,7 +3982,7 @@ const GraphResolver = struct {
                 const ls_out = try self.gitListings().getOrFetch(a, self.io, url, self.options.tool_env);
                 var scope_buf: [2][]const u8 = undefined;
                 const scope_names = depScopeNames(le.dep_name, le.subdir, &scope_buf);
-                var m = semver.selectTagForCommits(a, ls_out, &.{ver_range}, scope_names, &.{commit}, &.{}) catch return false;
+                var m = semver.selectTagForCommitsScoped(a, ls_out, &.{ver_range}, scope_names, &.{commit}, &.{}, le.subdir == null) catch return false;
                 if (m) |*tm| {
                     tm.deinit(a);
                 } else {
@@ -4035,7 +4032,7 @@ const GraphResolver = struct {
         const scope_names = depScopeNames(dn, subdir, &scope_buf);
         const allowed: ?[]const []const u8 = if (pinned_commit) |pc| &.{pc} else null;
 
-        var m_opt = semver.selectTagForCommits(a, ls_out, ranges.items, scope_names, allowed, &.{}) catch |err| switch (err) {
+        var m_opt = semver.selectTagForCommitsScoped(a, ls_out, ranges.items, scope_names, allowed, &.{}, subdir == null) catch |err| switch (err) {
             error.OutOfMemory => return FetchError.OutOfMemory,
             else => return null,
         };
@@ -4437,7 +4434,7 @@ fn wireSharedLibsIn(
     install_rel: []const u8,
     target_subdir: []const u8,
 ) FetchError!void {
-    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const suffix = builtin.target.dynamicLibSuffix();
     var pkg = store.Dir.openPath(allocator, install_rel) catch |err| return hashMapErr(err);
     defer pkg.close();
     var files = try collectFilesInDir(allocator, &pkg);
@@ -5139,7 +5136,7 @@ fn runtimeLibrariesImpl(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const suffix = builtin.target.dynamicLibSuffix();
     var st_opt: ?store.Store = store.Store.openRoot(a, root) catch |err| switch (err) {
         error.NotInstalled => null,
         error.PathEscape => return error.PathEscape,
@@ -5448,7 +5445,7 @@ pub fn installTransactional(
     try verifyGeneration(allocator, stage, lf);
 
     if (options.request) |request| {
-        try approval.check(allocator, io, request.digest orelse return error.NoMatchingBuild, true);
+        try approval.check(allocator, io, options.home_env, request.digest orelse return error.NoMatchingBuild, true);
         return count;
     }
 

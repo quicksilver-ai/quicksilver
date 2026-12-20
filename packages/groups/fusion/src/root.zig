@@ -1205,6 +1205,11 @@ test "fusion: MatmulCore tile_config validation, X7 TwoStage validation, and NAX
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowM16Bn32Bf16Params));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowM16Bn64XsbmBf16Params));
     try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowM16Bn32XsbmBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmHint4lG16Bf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmHint8PackedBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmQ80Bf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmHint4lG16ResidualBf16Params));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmB256fBiasBf16Params));
 }
 
 test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across BOTH matrices (no name heuristic)" {
@@ -1250,8 +1255,9 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     }
     try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 17), dev_smoke);
-    try std.testing.expectEqual(@as(usize, 2), dev_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 0), dev_nax_int8);
+    try std.testing.expect(dev_nax_bf16 > 0);
+    try std.testing.expect(dev_nax_int8 > 0);
+    try std.testing.expectEqual(graphs.DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
 
     var aot_qwen4: usize = 0;
     var aot_smoke: usize = 0;
@@ -1273,8 +1279,9 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
     }
     try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
-    try std.testing.expectEqual(@as(usize, 2), aot_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 0), aot_nax_int8);
+    try std.testing.expect(aot_nax_bf16 > 0);
+    try std.testing.expect(aot_nax_int8 > 0);
+    try std.testing.expectEqual(graphs.PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
 }
 
 test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizontal validation" {

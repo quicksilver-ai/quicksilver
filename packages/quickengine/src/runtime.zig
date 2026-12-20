@@ -521,6 +521,16 @@ pub const EngineRuntime = struct {
     worker_tid: std.Thread.Id = undefined,
     worker: std.Thread = undefined,
 
+    pub fn validateOpenJsonFields(o: *const abi.Open) abi.Verdict {
+        if (o.settings_json.len > 0) {
+            return abi.Verdict.refuse(.unsupported, "qs_engine_v1: Open.settings_json is reserved and must be empty");
+        }
+        if (o.options_json.len > 0) {
+            return abi.Verdict.refuse(.unsupported, "qs_engine_v1: no Open.options_json keys are supported");
+        }
+        return abi.Verdict.ok;
+    }
+
     pub fn openWithVtable(
         gpa: Allocator,
         vtable: *const mv.QsModelVtable,
@@ -528,6 +538,11 @@ pub const EngineRuntime = struct {
         out_info: *abi.Info,
         out_verdict: *abi.Verdict,
     ) ?*EngineRuntime {
+        const json_v = validateOpenJsonFields(o);
+        if (!json_v.isOk()) {
+            out_verdict.* = json_v;
+            return null;
+        }
         if (!vtable.validate()) {
             out_verdict.* = abi.Verdict.refuse(.failed, "invalid QsModelVtable");
             return null;
@@ -1424,12 +1439,16 @@ fn cProbe(model_dir: abi.Str, config_json: abi.Str, out: *abi.Verdict) callconv(
 }
 
 fn cLoadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+    const json_v = EngineRuntime.validateOpenJsonFields(o);
+    if (!json_v.isOk()) return json_v;
     var v: abi.Verdict = .{};
     const vt = mv.global_registry.findForProbe(o.model_dir, o.config_json, &v) orelse return v;
     return vt.load_bytes(o, bytes);
 }
 
 fn cContextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
+    const json_v = EngineRuntime.validateOpenJsonFields(o);
+    if (!json_v.isOk()) return json_v;
     var v: abi.Verdict = .{};
     const vt = mv.global_registry.findForProbe(o.model_dir, o.config_json, &v) orelse {
         out.* = if (o.context > 0) o.context else default_context_window;

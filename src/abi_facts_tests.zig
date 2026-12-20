@@ -122,6 +122,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .version_module = .{ .label = "quickquant", .version = quickquant_version.VERSION } },
     },
     .{
+        .manifest_rel = "packages/quickserve/quickpack.yaml",
+        .source = .{ .exempt = "no package semver constant in code" },
+    },
+    .{
         .manifest_rel = "packages/quickstream/quickpack.yaml",
         .source = .{ .exempt = "no package semver constant in code" },
     },
@@ -520,4 +524,81 @@ test "qpk run scripts in root and quickpack manifests match zig build steps" {
         .{ .key = "quickdevice", .cmd = "zig build quickdevice -Doptimize=ReleaseFast" },
         .{ .key = "test", .cmd = "zig build test" },
     });
+}
+
+test "backend_catalog (#787): single-owner backend names match manifests, plugins, and registry" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const catalog = qs.backend.catalog;
+    const reg = qs.BackendRegistry;
+
+    try testing.expectEqual(@as(usize, 4), catalog.ENTRIES.len);
+    for (catalog.ENTRIES) |entry| {
+        // 1. BackendKind enum values, endpointName(), and fromEndpointName() round-trip 1:1 with catalog.Kind.
+        const bk = qs.BackendKind.fromCatalogKind(entry.kind);
+        try testing.expectEqual(@intFromEnum(entry.kind), @intFromEnum(bk));
+        try testing.expectEqualStrings(entry.shorthand, bk.endpointName());
+        try testing.expectEqual(@as(?qs.BackendKind, bk), qs.BackendKind.fromEndpointName(bk.endpointName()));
+        try testing.expectEqualStrings(entry.lib_name, catalog.byShorthand(entry.shorthand).?.lib_name);
+
+        // 2. Registry filename stem resolution agrees for canonical, bare, and legacy stems.
+        for ([_][]const u8{ ".dylib", ".so" }) |ext| {
+            for ([_][]const u8{ entry.lib_stem, entry.lib_name, entry.legacy_stem }) |stem| {
+                const fname = try std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, ext });
+                defer allocator.free(fname);
+                try testing.expectEqual(bk, reg.backendKindForLibFilename(fname, ext).?);
+            }
+        }
+
+        // 3. `packages/backends/<lib_name>/quickpack.yaml` matches package.name, library stem,
+        //    and build step name from the single-owner catalog.
+        const yaml_bytes = try cwd.readFileAlloc(io, entry.manifest_rel, allocator, .limited(1024 * 1024));
+        defer allocator.free(yaml_bytes);
+        var doc = try qsyaml.parse(allocator, yaml_bytes, .{});
+        defer doc.deinit();
+        const root_map = try doc.asMap(null);
+        const pkg_map = (try root_map.getOptionalMap("package", null)) orelse return error.MissingPackageSection;
+        const pkg_name = (try pkg_map.getOptionalString("name", null)) orelse return error.MissingPackageName;
+        try testing.expectEqualStrings(entry.lib_name, pkg_name);
+
+        const expected_build = try std.fmt.allocPrint(allocator, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
+        defer allocator.free(expected_build);
+        const expected_dylib = try std.fmt.allocPrint(allocator, "zig-out/lib/{s}.dylib", .{entry.lib_stem});
+        defer allocator.free(expected_dylib);
+        const expected_so = try std.fmt.allocPrint(allocator, "zig-out/lib/{s}.so", .{entry.lib_stem});
+        defer allocator.free(expected_so);
+
+        const eps_map = (try root_map.getOptionalMap("entrypoints", null)) orelse return error.MissingEntrypointsSection;
+        var ep_count: usize = 0;
+        var it = eps_map.entries.iterator();
+        while (it.next()) |kv| {
+            ep_count += 1;
+            const ep_tbl = try kv.value_ptr.asMap(kv.key_ptr.*, null);
+            const lib_path = (try ep_tbl.getOptionalString("library", null)) orelse return error.MissingLibrary;
+            try testing.expect(std.mem.eql(u8, lib_path, expected_dylib) or std.mem.eql(u8, lib_path, expected_so));
+            if (try ep_tbl.getOptionalString("build", null)) |bcmd| {
+                try testing.expectEqualStrings(expected_build, bcmd);
+            }
+        }
+        try testing.expect(ep_count >= 1);
+
+        // 4. `plugin.zig` exists at the catalog-derived path (exported vtable name is derived
+        //    from `vt.kind` inside `exportZigVTable` by construction).
+        try cwd.access(io, entry.plugin_src, .{});
+    }
+
+    // `exportZigVTable` derives the exact canonical catalog name for every backend kind.
+    inline for ([_]struct { vt: *const qs.backend.VTable, kind: catalog.Kind }{
+        .{ .vt = &qs.backend.metal.vtable, .kind = .metal },
+        .{ .vt = &qs.backend.cuda.vtable, .kind = .cuda },
+        .{ .vt = &qs.backend.hip.vtable, .kind = .hip },
+        .{ .vt = &qs.backend.rdna4_hsa.vtable, .kind = .rdna4_hsa },
+    }) |pair| {
+        const exp = reg.exportZigVTable(pair.vt, "0.0.0");
+        try testing.expectEqualStrings(catalog.byKind(pair.kind).lib_name, std.mem.span(exp.name.?));
+    }
+
+    // Generic `libquickrdna.so` remains explicitly rejected.
+    try testing.expectEqual(@as(?qs.BackendKind, null), reg.backendKindForLibFilename("libquickrdna.so", ".so"));
 }

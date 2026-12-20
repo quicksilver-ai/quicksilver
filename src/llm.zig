@@ -282,7 +282,7 @@ pub const Step = struct {
     fn check(self: *Step, op: Op, x: Tensor) Error!void {
         if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
         try dense(x);
-        if (firstUnsupported(self.ctx.dev.vt.kind, qs.getMathOrder(), &.{.{ .op = op, .dtype = x.dtype }}) != null) return error.UnsupportedOperation;
+        if (firstUnsupported(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), &.{.{ .op = op, .dtype = x.dtype }}) != null) return error.UnsupportedOperation;
     }
 
     /// Zero-copy strided view of a tensor recorded in this step (no device work).
@@ -312,7 +312,7 @@ pub const Step = struct {
         try self.check(.rms_norm, x);
         const sum_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
         const normed_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
-        switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, qs.getMathOrder(), x, residual, weight, sum_out, normed_out, eps, .map_chain)) {
+        switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), x, residual, weight, sum_out, normed_out, eps, .map_chain)) {
             .matched => |m| {
                 errdefer self.abortRecording();
                 try fused.rmsNormResidual(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, residual, weight, sum_out, normed_out, eps);
@@ -347,7 +347,7 @@ pub const Step = struct {
         // bit-exact with unfused `add` + `rmsNorm`.
         if (self.fusion_enabled and self.pending == .add and fusion.isSameView(self.pending.add.out, x)) {
             const p = self.pending.add;
-            switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, qs.getMathOrder(), p.a, p.b, weight, p.out, y, eps, .step_peephole)) {
+            switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), p.a, p.b, weight, p.out, y, eps, .step_peephole)) {
                 .matched => |m| {
                     self.pending = .none;
                     errdefer self.abortRecording();
@@ -436,7 +436,7 @@ pub const Step = struct {
         try self.check(.add, a);
         try same(a, b);
         const y = try self.scratch.allocTensor(a.shapeSlice(), a.dtype);
-        if (self.fusion_enabled and fusion.canDeferAdd(self.ctx.dev.vt.kind, qs.getMathOrder(), a, b)) {
+        if (self.fusion_enabled and fusion.canDeferAdd(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), a, b)) {
             self.pending = .{ .add = .{ .a = a, .b = b, .out = y } };
             return y;
         }

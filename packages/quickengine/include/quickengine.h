@@ -174,6 +174,18 @@ typedef struct MlxServeHost {
     void (*progress)(void* ctx, uint8_t what, int64_t n);
 } MlxServeHost;
 
+/*
+ * Pinned 112-byte (on 64-bit targets) `mlx_serve_engine_v1` open parameters.
+ * There is only ONE active open-time JSON option channel (`options_json`); `settings_json`
+ * stays in the struct solely for `mlx_serve_engine_v1` C-ABI binary layout compatibility:
+ *   - `settings_json` (offset 72): RESERVED. Hosts (including `qsr`) pass empty `Str{}`;
+ *     `qs_engine_v1` refuses any non-empty value with MLX_SERVE_VERDICT_UNSUPPORTED.
+ *   - `options_json` (offset 88): canonical engine-owned open-time tuning options JSON
+ *     (targeted by `qsr` serving recipes' `serve.engine_options` and `--engine-options`).
+ *     Each engine owns its schema and must fail closed on unknown keys; `qs_engine_v1`
+ *     currently supports zero open-time keys and refuses non-empty values until a reader lands.
+ * Distinct from `MlxServeRequest.options_json`, which carries per-request options on submit.
+ */
 typedef struct MlxServeOpen {
     uint32_t size;
     MlxServeStr model_dir;
@@ -182,8 +194,8 @@ typedef struct MlxServeOpen {
     uint32_t context;
     uint32_t max_concurrent;
     uint64_t memory_budget;
-    MlxServeStr settings_json;
-    MlxServeStr options_json;
+    MlxServeStr settings_json; /* offset 72: reserved for ABI layout parity; must be empty */
+    MlxServeStr options_json;  /* offset 88: canonical engine-owned open-time options JSON */
     const MlxServeHost* host;
 } MlxServeOpen;
 
@@ -398,6 +410,9 @@ typedef struct MlxServeEngine {
     size_t (*tokenize)(void* e, MlxServeStr text, bool specials, uint32_t* out, size_t cap);
     MlxServeStr (*token_bytes)(void* e, uint32_t token);
     MlxServeStr (*chat_template)(void* e);
+    /* Render normalized chat input JSON {"messages":[...],"add_generation_prompt":true,
+       "tools"?:[...],"chat_template_kwargs"?:{...}} into prompt token IDs (text-part
+       arrays flattened to strings, omitted content defaulted to ""). */
     size_t (*render)(void* e, MlxServeStr chat_json, uint32_t* out, size_t cap);
 
     /* host_gpu_thread admission (NULL for own_thread engines) */

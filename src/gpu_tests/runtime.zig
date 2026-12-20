@@ -1073,8 +1073,8 @@ test "gpu: T-P0-DEBUG-IMP (#481 T-TOGGLE-3) primary stream obeys QS_EAGER_V2" {
         \\}
     ;
 
-    const process_cfg = try qs.envConfig();
-    const eager_v2 = process_cfg.get(.eager_v2);
+    const process_snap = try qs.config.snapshot();
+    const eager_v2 = process_snap.eager_v2;
 
     var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
     defer ctx.deinit();

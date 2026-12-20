@@ -154,12 +154,6 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
             }
             return cur[0];
         }
-        fn f32ToBf16Exact(v: f32) u16 {
-            const bits: u32 = @bitCast(v);
-            if ((bits & 0x7fff_ffff) > 0x7f80_0000) return @truncate((bits >> 16) | 0x0040);
-            const bias: u32 = 0x7fff + ((bits >> 16) & 1);
-            return @truncate((bits + bias) >> 16);
-        }
     };
 
     // 1. Exact BF16 subnormal & NaN-payload preservation via identity kernel (zero relaxation).
@@ -355,7 +349,7 @@ test "gpu: quickgroup-common portable qs_kernel.h smoke kernel bit-exact sum/max
                     while (c < width) : (c += tg_x) {
                         const idx = r * width + c;
                         const scaled = qs.bf16ToF32(xs[idx]) * scale;
-                        try std.testing.expectEqual(ButterflyRef.f32ToBf16Exact(scaled), ys[idx]);
+                        try std.testing.expectEqual(qs.f32ToBf16(scaled), ys[idx]);
                         lane_max[l] = @max(lane_max[l], @abs(scaled));
                         lane_sum[l] = lane_sum[l] + scaled;
                     }

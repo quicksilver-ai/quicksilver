@@ -1,0 +1,266 @@
+//! Non-blocking bridge between `quickengine.Sink.event` (engine worker thread) and
+//! an HTTP response writer thread, built on `quickstream.SpscTokenRing`.
+//!
+//! Threading & lifetime invariants:
+//! 1. `Sink.event` runs on the engine's GPU worker thread and MUST NEVER perform socket I/O,
+//!    heap allocation, or wait on consumer progress.
+//! 2. Generated tokens are pushed into a bounded lock-free `SpscTokenRing`. If a slow client
+//!    fills the ring, `Sink.event` records `overflowed = true`, wakes the consumer, and returns
+//!    `Action.stop` so only the stalled request terminates without blocking the batch.
+//! 3. `Sink.ctx` (`*RequestBridge`) stays alive until `finished` is observed by the consumer
+//!    (via `waitFinished()`), guaranteeing zero use-after-free even on mid-stream disconnects.
+
+const std = @import("std");
+const qe = @import("quickengine");
+const qst = @import("quickstream");
+
+pub const RING_CAPACITY: usize = 1024;
+pub const MAX_TOP_LOGPROBS: usize = 20;
+
+pub const TopLogprobSlot = struct {
+    token: u32 = 0,
+    logprob: f32 = 0.0,
+};
+
+pub const LogprobSnapshot = struct {
+    token: u32 = 0,
+    logprob: f32 = 0.0,
+    top_count: u8 = 0,
+    top: [MAX_TOP_LOGPROBS]TopLogprobSlot = @splat(.{}),
+};
+
+/// Bounded lock-free SPSC ring for optional per-token logprob snapshots (mirrors `SpscTokenRing`).
+pub fn SpscLogprobRing(comptime capacity: usize) type {
+    comptime {
+        if (capacity == 0 or !std.math.isPowerOfTwo(capacity)) {
+            @compileError("SpscLogprobRing capacity must be a non-zero power of two");
+        }
+    }
+    return struct {
+        const Self = @This();
+        const mask: usize = capacity - 1;
+
+        head: std.atomic.Value(usize) = .init(0),
+        tail: std.atomic.Value(usize) = .init(0),
+        buf: [capacity]LogprobSnapshot = undefined,
+
+        pub fn tryPush(self: *Self, item: LogprobSnapshot) bool {
+            const t = self.tail.load(.monotonic);
+            const h = self.head.load(.acquire);
+            if ((t -% h) >= capacity) return false;
+            self.buf[t & mask] = item;
+            self.tail.store(t +% 1, .release);
+            return true;
+        }
+
+        pub fn tryPop(self: *Self) ?LogprobSnapshot {
+            const h = self.head.load(.monotonic);
+            const t = self.tail.load(.acquire);
+            if (h == t) return null;
+            const item = self.buf[h & mask];
+            self.head.store(h +% 1, .release);
+            return item;
+        }
+    };
+}
+
+pub const PopResult = union(enum) {
+    token: struct {
+        ev: qst.TokenEvent,
+        logprob: ?LogprobSnapshot,
+    },
+    finished: TerminalState,
+};
+
+pub const TerminalState = struct {
+    reason: qe.Reason = .stop,
+    verdict: qe.Verdict = .{},
+    prompt_tokens: u32 = 0,
+    cached_tokens: u32 = 0,
+    overflowed: bool = false,
+};
+
+pub const RequestBridge = struct {
+    io: std.Io,
+    ring: qst.SpscTokenRing(RING_CAPACITY) = .init(),
+    logprob_ring: ?*SpscLogprobRing(RING_CAPACITY) = null,
+    want_logprobs: bool = false,
+
+    cancel_requested: std.atomic.Value(bool) = .init(false),
+    overflowed: std.atomic.Value(bool) = .init(false),
+    finished_atomic: std.atomic.Value(bool) = .init(false),
+
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    has_update: bool = false,
+    prompt_tokens: u32 = 0,
+    cached_tokens: u32 = 0,
+    finish_reason: qe.Reason = .stop,
+    finish_verdict: qe.Verdict = .{},
+
+    pub fn init(io: std.Io, logprob_ring: ?*SpscLogprobRing(RING_CAPACITY)) RequestBridge {
+        return .{
+            .io = io,
+            .logprob_ring = logprob_ring,
+            .want_logprobs = logprob_ring != null,
+        };
+    }
+
+    pub fn sink(self: *RequestBridge) qe.Sink {
+        return .{
+            .ctx = @ptrCast(self),
+            .event = sinkEventCallback,
+        };
+    }
+
+    /// Signal the engine callback to stop emitting further rounds for this request.
+    /// Safe to call from any thread (HTTP writer, shutdown controller).
+    pub fn requestCancel(self: *RequestBridge) void {
+        self.cancel_requested.store(true, .release);
+    }
+
+    fn wakeConsumer(self: *RequestBridge) void {
+        self.mu.lockUncancelable(self.io);
+        self.has_update = true;
+        self.cond.signal(self.io);
+        self.mu.unlock(self.io);
+    }
+
+    fn sinkEventCallback(ctx: *anyopaque, _: u64, ev: *const qe.Event) callconv(.c) qe.Action {
+        const self: *RequestBridge = @ptrCast(@alignCast(ctx));
+        return self.onEvent(ev);
+    }
+
+    fn onEvent(self: *RequestBridge, ev: *const qe.Event) qe.Action {
+        switch (ev.kind) {
+            .prefilled => {
+                self.mu.lockUncancelable(self.io);
+                self.cached_tokens = ev.cached;
+                if (ev.prompt_tokens > 0) self.prompt_tokens = ev.prompt_tokens;
+                self.has_update = true;
+                self.cond.signal(self.io);
+                self.mu.unlock(self.io);
+                return if (self.cancel_requested.load(.acquire)) .stop else .go;
+            },
+            .tokens => {
+                if (self.cancel_requested.load(.acquire)) {
+                    return .stop;
+                }
+                const toks = qe.items(u32, ev.tokens);
+                const lps = qe.items(qe.Logprob, ev.logprobs);
+                for (toks, 0..) |tok_id, i| {
+                    var lp_val: f32 = 0.0;
+                    if (self.logprob_ring) |lpr| {
+                        var snap: LogprobSnapshot = .{ .token = tok_id };
+                        if (i < lps.len) {
+                            lp_val = lps[i].logprob;
+                            snap.logprob = lps[i].logprob;
+                            const top_slice = qe.items(qe.Bias, lps[i].top);
+                            const n_top = @min(top_slice.len, MAX_TOP_LOGPROBS);
+                            snap.top_count = @intCast(n_top);
+                            for (0..n_top) |j| {
+                                snap.top[j] = .{
+                                    .token = top_slice[j].token,
+                                    .logprob = top_slice[j].bias,
+                                };
+                            }
+                        }
+                        if (!lpr.tryPush(snap)) {
+                            self.overflowed.store(true, .release);
+                            self.wakeConsumer();
+                            return .stop;
+                        }
+                    } else if (i < lps.len) {
+                        lp_val = lps[i].logprob;
+                    }
+
+                    const pushed = self.ring.tryPush(.{
+                        .token_id = tok_id,
+                        .logprob = lp_val,
+                        .finish_reason = .none,
+                        .timestamp_ns = 0,
+                    });
+                    if (!pushed) {
+                        self.overflowed.store(true, .release);
+                        self.wakeConsumer();
+                        return .stop;
+                    }
+                }
+                if (toks.len > 0) {
+                    self.wakeConsumer();
+                }
+                return if (self.cancel_requested.load(.acquire)) .stop else .go;
+            },
+            .finished => {
+                self.mu.lockUncancelable(self.io);
+                if (ev.prompt_tokens > 0) self.prompt_tokens = ev.prompt_tokens;
+                if (ev.cached > 0 and self.cached_tokens == 0) self.cached_tokens = ev.cached;
+                self.finish_reason = ev.reason;
+                self.finish_verdict = ev.verdict;
+                self.finished_atomic.store(true, .release);
+                self.has_update = true;
+                self.cond.broadcast(self.io);
+                self.mu.unlock(self.io);
+                return .go;
+            },
+            .audio => {
+                return if (self.cancel_requested.load(.acquire)) .stop else .go;
+            },
+        }
+    }
+
+    /// Consumer-only: block until the next token is available or the request has finished
+    /// and all queued tokens have been drained.
+    pub fn next(self: *RequestBridge) PopResult {
+        while (true) {
+            if (self.ring.tryPop()) |ev| {
+                const lp = if (self.logprob_ring) |lpr| lpr.tryPop() else null;
+                return .{ .token = .{ .ev = ev, .logprob = lp } };
+            }
+
+            if (self.finished_atomic.load(.acquire)) {
+                // Re-check ring once after observing `finished` with acquire ordering so no
+                // token pushed before `finished` can be missed.
+                if (self.ring.tryPop()) |ev| {
+                    const lp = if (self.logprob_ring) |lpr| lpr.tryPop() else null;
+                    return .{ .token = .{ .ev = ev, .logprob = lp } };
+                }
+                self.mu.lockUncancelable(self.io);
+                const term: TerminalState = .{
+                    .reason = self.finish_reason,
+                    .verdict = self.finish_verdict,
+                    .prompt_tokens = self.prompt_tokens,
+                    .cached_tokens = self.cached_tokens,
+                    .overflowed = self.overflowed.load(.acquire),
+                };
+                self.mu.unlock(self.io);
+                return .{ .finished = term };
+            }
+
+            self.mu.lockUncancelable(self.io);
+            while (!self.has_update and !self.finished_atomic.load(.acquire) and self.ring.isEmpty()) {
+                self.cond.waitUncancelable(self.io, &self.mu);
+            }
+            self.has_update = false;
+            self.mu.unlock(self.io);
+        }
+    }
+
+    /// Block until the engine has delivered `finished` so `*RequestBridge` (`Sink.ctx`)
+    /// can be safely destroyed.
+    pub fn waitFinished(self: *RequestBridge) TerminalState {
+        self.mu.lockUncancelable(self.io);
+        while (!self.finished_atomic.load(.acquire)) {
+            self.cond.waitUncancelable(self.io, &self.mu);
+        }
+        const term: TerminalState = .{
+            .reason = self.finish_reason,
+            .verdict = self.finish_verdict,
+            .prompt_tokens = self.prompt_tokens,
+            .cached_tokens = self.cached_tokens,
+            .overflowed = self.overflowed.load(.acquire),
+        };
+        self.mu.unlock(self.io);
+        return term;
+    }
+};

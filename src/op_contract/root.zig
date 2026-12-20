@@ -424,12 +424,6 @@ pub fn mintReplayTicket() DispatchTicket {
     return .{ .dispatch_ticket_kernels = null };
 }
 
-/// Exempt dispatch ticket for unmigrated ops (confined by `zigcheck` row `OA-V1-TU`;
-/// transitional; removed by op-args family PRs 3, 4, 5).
-pub fn mintUnmigratedOpTicket() DispatchTicket {
-    return .{ .dispatch_ticket_kernels = null };
-}
-
 /// Exempt dispatch ticket for unit and integration tests only (compile error outside `zig test`;
 /// confined by `zigcheck` row `OA-V1-W` in non-test code).
 pub fn mintTestTicket() DispatchTicket {
@@ -1310,8 +1304,6 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     try checkBind(mintTestTicket(), 0);
     try checkBind(mintMlxCompatTicket(), kernelId("mlx_k"));
     try checkBind(mintReplayTicket(), kernelId("replay_k"));
-    try checkBind(mintUnmigratedOpTicket(), kernelId("unmigrated_k"));
-    try checkBind(mintUnmigratedOpTicket(), 0);
 
     // Family-level pipelineKernelId maps runtime-generated `qs_ck_*` names to CUSTOM_KERNEL_FAMILY_NAME,
     // leaving static names, bare `qs_ck_`, and empty names distinct.

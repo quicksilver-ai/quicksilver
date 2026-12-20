@@ -467,8 +467,8 @@ test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) Mat
 
             for (orders) |ord| {
                 qs.types.setMathOrder(ord);
-                try std.testing.expectEqual(ord, qs.types.getMathOrder());
-                try std.testing.expectEqual(ord == .mlx, qs.types.isMlxMathOrder());
+                try std.testing.expectEqual(ord, try qs.types.getMathOrder());
+                try std.testing.expectEqual(ord == .mlx, try qs.types.isMlxMathOrder());
 
                 inline for (.{ y1, y2 }) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
@@ -541,7 +541,7 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
 
         for (orders) |ord| {
             qs.types.setMathOrder(ord);
-            try std.testing.expectEqual(ord, qs.types.getMathOrder());
+            try std.testing.expectEqual(ord, try qs.types.getMathOrder());
 
             inline for (.{ y1, y2 }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
@@ -613,7 +613,7 @@ test "gpu: Wave 6 bf16GemmNn small-N MoE router shapes (M=4,8 x N=256,512 x K=20
 
             for (orders) |ord| {
                 qs.types.setMathOrder(ord);
-                try std.testing.expectEqual(ord, qs.types.getMathOrder());
+                try std.testing.expectEqual(ord, try qs.types.getMathOrder());
 
                 inline for (.{ y1, y2 }) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
@@ -816,7 +816,7 @@ test "gpu: #773 qs_bf16_mlx_gemv_nt_m1_bf16 split-K fallback bit-exact vs row-by
     };
     defer ctx.deinit();
 
-    const prev_order = qs.types.getMathOrder();
+    const prev_order = try qs.types.getMathOrder();
     qs.types.setMathOrder(.mlx);
     defer qs.types.setMathOrder(prev_order);
 

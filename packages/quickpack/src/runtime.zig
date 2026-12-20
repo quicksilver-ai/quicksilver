@@ -22,30 +22,29 @@ pub const BIN_SUBDIR = "bin";
 pub const LIB_SUBDIR = "lib";
 pub const STATE_MARKER = ".qpk-runtime";
 
-pub fn quickpackHomeWithLookup(allocator: Allocator, lookup: tools.EnvLookup) ![]u8 {
-    if (lookup.get("QUICKPACK_HOME")) |h| {
-        return allocator.dupe(u8, h);
+/// Typed home/path environment resolved once at CLI startup via `qsenv`.
+pub const HomeEnv = struct {
+    quickpack_home: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+};
+
+pub fn quickpackHome(allocator: Allocator, env: HomeEnv) ![]u8 {
+    if (env.quickpack_home) |h| {
+        if (h.len > 0) return allocator.dupe(u8, h);
     }
-    const home = lookup.get("HOME") orelse return error.HomeNotSet;
+    const home = env.home orelse return error.HomeNotSet;
+    if (home.len == 0) return error.HomeNotSet;
     return std.fmt.allocPrint(allocator, "{s}/.quickpack", .{home});
 }
 
-pub fn quickpackHome(allocator: Allocator) ![]u8 {
-    return quickpackHomeWithLookup(allocator, .{});
-}
-
-pub fn toolchainsRootWithLookup(allocator: Allocator, lookup: tools.EnvLookup) ![]u8 {
-    const h = try quickpackHomeWithLookup(allocator, lookup);
+pub fn toolchainsRoot(allocator: Allocator, env: HomeEnv) ![]u8 {
+    const h = try quickpackHome(allocator, env);
     defer allocator.free(h);
     return std.fmt.allocPrint(allocator, "{s}/toolchains/quicksilver", .{h});
 }
 
-pub fn toolchainsRoot(allocator: Allocator) ![]u8 {
-    return toolchainsRootWithLookup(allocator, .{});
-}
-
-pub fn activeRuntimeDir(allocator: Allocator) ![]u8 {
-    const h = try quickpackHome(allocator);
+pub fn activeRuntimeDir(allocator: Allocator, env: HomeEnv) ![]u8 {
+    const h = try quickpackHome(allocator, env);
     defer allocator.free(h);
     return std.fmt.allocPrint(allocator, "{s}/current", .{h});
 }
@@ -96,6 +95,8 @@ fn copyBuiltRuntimeLibs(
 pub fn approveVersion(
     allocator: Allocator,
     io: std.Io,
+    home_env: HomeEnv,
+    build_path: []const u8,
     version: []const u8,
     repo_url: []const u8,
     commit_sha: []const u8,
@@ -107,8 +108,8 @@ pub fn approveVersion(
         std.debug.print("qpk runtime approve: --commit must be a 40-character hexadecimal SHA (got '{s}')\n", .{commit_sha});
         return error.InvalidCommitPin;
     }
-    const token = try approval.runtimeDigest(repo_url, version, commit_sha);
-    try approval.check(allocator, io, token, true);
+    const token = try approval.runtimeDigest(build_path, repo_url, version, commit_sha);
+    try approval.check(allocator, io, home_env, token, true);
     std.debug.print("qpk: approved runtime '{s}' from {s} at commit {s}\n", .{ version, repo_url, commit_sha });
 }
 
@@ -201,16 +202,8 @@ fn hookRuntimeRollbackExchanged() anyerror!void {
 pub fn installVersion(
     allocator: Allocator,
     io: std.Io,
-    version: []const u8,
-    repo_url: []const u8,
-    expected_commit: ?[]const u8,
-) ![]u8 {
-    return installVersionWithToolEnv(allocator, io, version, repo_url, expected_commit, .{});
-}
-
-pub fn installVersionWithToolEnv(
-    allocator: Allocator,
-    io: std.Io,
+    home_env: HomeEnv,
+    build_path: []const u8,
     version: []const u8,
     repo_url: []const u8,
     expected_commit: ?[]const u8,
@@ -223,7 +216,7 @@ pub fn installVersionWithToolEnv(
             return error.InvalidCommitPin;
         }
     }
-    const qp_home = try quickpackHomeWithLookup(allocator, tool_env);
+    const qp_home = try quickpackHome(allocator, home_env);
     defer allocator.free(qp_home);
     const root = try std.fmt.allocPrint(allocator, "{s}/toolchains/quicksilver", .{qp_home});
     defer allocator.free(root);
@@ -304,8 +297,8 @@ pub fn installVersionWithToolEnv(
             return error.CommitMismatch;
         }
     } else {
-        const token = try approval.runtimeDigest(repo_url, version, actual_commit);
-        approval.check(allocator, io, token, false) catch {
+        const token = try approval.runtimeDigest(build_path, repo_url, version, actual_commit);
+        approval.check(allocator, io, home_env, token, false) catch {
             std.debug.print("qpk: runtime '{s}' resolved to unapproved commit {s}; pass `--commit {s}` or run `qpk runtime approve {s} --commit {s}` after review\n", .{ version, actual_commit, actual_commit, version, actual_commit });
             return error.BuildApprovalRequired;
         };
@@ -417,18 +410,18 @@ pub fn installVersionWithToolEnv(
 }
 
 /// Switches `~/.quickpack/current` (and `.quickpack/runtime` if inside a project) to `version`.
-pub fn useVersion(allocator: Allocator, io: std.Io, version: []const u8) !void {
+pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: []const u8) !void {
     if (!manifest.isSafeName(version) or version[0] == '.') return error.InvalidArgs;
-    const root = try toolchainsRoot(allocator);
+    const root = try toolchainsRoot(allocator, home_env);
     defer allocator.free(root);
     const target = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, version });
     defer allocator.free(target);
-    const current_link = try activeRuntimeDir(allocator);
+    const current_link = try activeRuntimeDir(allocator, home_env);
     defer allocator.free(current_link);
 
     const cwd = std.Io.Dir.cwd();
     _ = cwd.statFile(io, target, .{}) catch return error.VersionNotInstalled;
-    const home = try quickpackHome(allocator);
+    const home = try quickpackHome(allocator, home_env);
     defer allocator.free(home);
     try activation.link(allocator, io, home, target, current_link);
 
@@ -442,8 +435,8 @@ pub fn useVersion(allocator: Allocator, io: std.Io, version: []const u8) !void {
 }
 
 /// Lists installed Quicksilver runtime versions under `~/.quickpack/toolchains/quicksilver/`.
-pub fn listVersions(allocator: Allocator) !void {
-    const root = try toolchainsRoot(allocator);
+pub fn listVersions(allocator: Allocator, home_env: HomeEnv) !void {
+    const root = try toolchainsRoot(allocator, home_env);
     defer allocator.free(root);
     var dir = fsopen.openDir(allocator, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 }) catch {
         std.debug.print("qpk: no Quicksilver runtimes installed yet (run `qpk runtime install main`)\n", .{});
@@ -466,13 +459,13 @@ pub fn listVersions(allocator: Allocator) !void {
 }
 
 /// Revert a same-version update without fetching, building or changing selection.
-pub fn rollbackVersion(allocator: Allocator, io: std.Io, version: []const u8) !void {
+pub fn rollbackVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: []const u8) !void {
     if (!manifest.isSafeName(version) or version[0] == '.') return error.InvalidArgs;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
     const cwd = std.Io.Dir.cwd();
-    const root = try toolchainsRoot(a);
+    const root = try toolchainsRoot(a, home_env);
     try cwd.createDirPath(io, root);
     const fd = try activation.acquire(try a.dupeSentinel(u8, root, 0));
     defer _ = std.c.close(fd);

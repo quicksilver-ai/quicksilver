@@ -1,0 +1,1590 @@
+//! OpenAI-compatible HTTP request/response handling for `quickserve`.
+//!
+//! Single owner of:
+//! - OpenAI error envelopes, JSON response helpers, and `/v1/models` formatters
+//! - Shared OpenAI parameter validation (`model`, `n`, `stream`/`stream_options`,
+//!   `max_tokens`, sampling parameters, `stop`, `logit_bias`, context-window bounds)
+//! - Single-owner `ActiveGeneration` submit/cancel/drain lifecycle and non-streaming / SSE
+//!   token drain loops (using `tokenizer.Tokenizer` for token byte decoding)
+//! - `POST /v1/completions` handler
+
+const std = @import("std");
+const fsopen = @import("fsopen");
+const qe = @import("quickengine");
+const qst = @import("quickstream");
+const engine_host = @import("engine_host.zig");
+const stream_bridge = @import("stream_bridge.zig");
+const tokenizer = @import("tokenizer.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const MAX_STOP_SEQUENCES: usize = 4;
+pub const MAX_COMPLETION_LOGPROBS: u8 = 5;
+pub const MAX_UNBOUNDED_TOKENS: u32 = 1_048_576;
+pub const MAX_TOP_K_FALLBACK: u32 = 1_000_000;
+pub const MAX_REPETITION_PENALTY: f32 = 100.0;
+pub const MAX_GEN_CONFIG_BYTES: usize = 256 * 1024;
+
+pub const ErrorResponse = struct {
+    status: std.http.Status,
+    message: []const u8,
+    err_type: []const u8,
+    param: ?[]const u8 = null,
+    code: ?[]const u8 = null,
+};
+
+pub const StreamOptions = struct {
+    stream: bool = false,
+    include_usage: bool = false,
+};
+
+pub const SamplingDefaults = struct {
+    temperature: f32 = 1.0,
+    top_p: f32 = 1.0,
+    top_k: u32 = 0,
+    min_p: f32 = 0.0,
+    presence_penalty: f32 = 0.0,
+    frequency_penalty: f32 = 0.0,
+    repetition_penalty: f32 = 1.0,
+};
+
+pub const GenConfigError = error{
+    InvalidJson,
+    InvalidValue,
+};
+
+pub const SamplingParams = struct {
+    defaults: SamplingDefaults = .{},
+    seed: ?u64 = null,
+    stops: []const []const u8 = &.{},
+    logit_bias: []const qe.Bias = &.{},
+};
+
+pub const CompletionRequest = struct {
+    model: []const u8,
+    prompt: []const u8,
+    stream: bool = false,
+    include_usage: bool = false,
+    echo: bool = false,
+    max_tokens: ?u32 = null,
+    logprobs: u8 = 0,
+    sampling: SamplingParams = .{},
+};
+
+pub const InflightTracker = struct {
+    ctx: *anyopaque,
+    register_fn: *const fn (ctx: *anyopaque, req_id: u64, bridge: *stream_bridge.RequestBridge) Allocator.Error!void,
+    unregister_fn: *const fn (ctx: *anyopaque, req_id: u64) void,
+
+    pub fn register(self: InflightTracker, req_id: u64, bridge: *stream_bridge.RequestBridge) Allocator.Error!void {
+        return self.register_fn(self.ctx, req_id, bridge);
+    }
+
+    pub fn unregister(self: InflightTracker, req_id: u64) void {
+        self.unregister_fn(self.ctx, req_id);
+    }
+};
+
+pub fn writeErrorJson(allocator: Allocator, err: ErrorResponse) Allocator.Error![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+
+    w.writeAll("{\"error\":{\"message\":") catch return error.OutOfMemory;
+    std.json.Stringify.encodeJsonString(err.message, .{}, w) catch return error.OutOfMemory;
+    w.writeAll(",\"type\":") catch return error.OutOfMemory;
+    std.json.Stringify.encodeJsonString(err.err_type, .{}, w) catch return error.OutOfMemory;
+    w.writeAll(",\"param\":") catch return error.OutOfMemory;
+    if (err.param) |p| {
+        std.json.Stringify.encodeJsonString(p, .{}, w) catch return error.OutOfMemory;
+    } else {
+        w.writeAll("null") catch return error.OutOfMemory;
+    }
+    w.writeAll(",\"code\":") catch return error.OutOfMemory;
+    if (err.code) |c| {
+        std.json.Stringify.encodeJsonString(c, .{}, w) catch return error.OutOfMemory;
+    } else {
+        w.writeAll("null") catch return error.OutOfMemory;
+    }
+    w.writeAll("}}\n") catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
+pub fn respondError(req: *std.http.Server.Request, allocator: Allocator, err: ErrorResponse) void {
+    const body = writeErrorJson(allocator, err) catch "{\"error\":{\"message\":\"out of memory\",\"type\":\"server_error\",\"param\":null,\"code\":null}}\n";
+    // Close the connection on error responses so `std.http.Server.discardBody` never drains
+    // arbitrary unauthenticated or oversized request bodies off the wire.
+    req.head.keep_alive = false;
+    req.respond(body, .{
+        .status = err.status,
+        .keep_alive = false,
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "application/json" },
+        },
+    }) catch {};
+}
+
+pub fn respondJson(req: *std.http.Server.Request, status: std.http.Status, body: []const u8) !void {
+    try req.respond(body, .{
+        .status = status,
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "application/json" },
+        },
+    });
+}
+
+pub fn formatModelsListJson(allocator: Allocator, model_id: []const u8, created: i64) Allocator.Error![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+
+    w.writeAll("{\"object\":\"list\",\"data\":[{\"id\":") catch return error.OutOfMemory;
+    std.json.Stringify.encodeJsonString(model_id, .{}, w) catch return error.OutOfMemory;
+    w.print(",\"object\":\"model\",\"created\":{d},\"owned_by\":\"quicksilver\"}}]}}\n", .{created}) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
+pub fn formatSingleModelJson(allocator: Allocator, model_id: []const u8, created: i64) Allocator.Error![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+
+    w.writeAll("{\"id\":") catch return error.OutOfMemory;
+    std.json.Stringify.encodeJsonString(model_id, .{}, w) catch return error.OutOfMemory;
+    w.print(",\"object\":\"model\",\"created\":{d},\"owned_by\":\"quicksilver\"}}\n", .{created}) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
+// ── Shared JSON Primitive & OpenAI Parameter Parsers (Single Owner) ─────────
+
+pub fn parseF32(val: std.json.Value) ?f32 {
+    const f: f64 = switch (val) {
+        .float => |v| v,
+        .integer => |v| @floatFromInt(v),
+        else => return null,
+    };
+    if (!std.math.isFinite(f)) return null;
+    const out: f32 = @floatCast(f);
+    if (!std.math.isFinite(out)) return null;
+    return out;
+}
+
+pub fn parseU32(val: std.json.Value) ?u32 {
+    return switch (val) {
+        .integer => |v| if (v >= 0 and v <= std.math.maxInt(u32)) @intCast(v) else null,
+        else => null,
+    };
+}
+
+pub fn parseSeedU64(val: std.json.Value) ?u64 {
+    return switch (val) {
+        .integer => |v| if (v >= 0) @intCast(v) else null,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch null,
+        else => null,
+    };
+}
+
+pub const ParseRootResult = union(enum) {
+    ok: std.json.ObjectMap,
+    err: ErrorResponse,
+};
+
+pub fn parseJsonObject(arena: Allocator, body: []const u8) ParseRootResult {
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch {
+        return .{ .err = .{
+            .status = .bad_request,
+            .message = "malformed JSON request body",
+            .err_type = "invalid_request_error",
+        } };
+    };
+    return switch (parsed.value) {
+        .object => |obj| .{ .ok = obj },
+        else => .{ .err = .{
+            .status = .bad_request,
+            .message = "request body must be a JSON object",
+            .err_type = "invalid_request_error",
+        } },
+    };
+}
+
+pub const ParseModelResult = union(enum) {
+    ok: []const u8,
+    err: ErrorResponse,
+};
+
+pub fn parseModel(root: std.json.ObjectMap, served_model: []const u8) ParseModelResult {
+    const model_val = root.get("model") orelse return .{ .err = .{
+        .status = .bad_request,
+        .message = "missing required parameter 'model'",
+        .err_type = "invalid_request_error",
+        .param = "model",
+    } };
+    return switch (model_val) {
+        .string => |s| blk: {
+            if (s.len == 0) break :blk .{ .err = .{
+                .status = .bad_request,
+                .message = "'model' must be a non-empty string",
+                .err_type = "invalid_request_error",
+                .param = "model",
+            } };
+            if (!std.mem.eql(u8, s, served_model)) break :blk .{ .err = .{
+                .status = .not_found,
+                .message = "requested model is not loaded",
+                .err_type = "invalid_request_error",
+                .param = "model",
+                .code = "model_not_found",
+            } };
+            break :blk .{ .ok = s };
+        },
+        else => .{ .err = .{
+            .status = .bad_request,
+            .message = "'model' must be a string",
+            .err_type = "invalid_request_error",
+            .param = "model",
+        } },
+    };
+}
+
+pub fn parseNOne(root: std.json.ObjectMap) ?ErrorResponse {
+    const v = root.get("n") orelse return null;
+    if (v == .null) return null;
+    const n = parseU32(v) orelse return .{
+        .status = .bad_request,
+        .message = "'n' must be an integer equal to 1",
+        .err_type = "invalid_request_error",
+        .param = "n",
+    };
+    if (n != 1) return .{
+        .status = .bad_request,
+        .message = "only n=1 is supported in v1",
+        .err_type = "invalid_request_error",
+        .param = "n",
+    };
+    return null;
+}
+
+pub const ParseStreamOptionsResult = union(enum) {
+    ok: StreamOptions,
+    err: ErrorResponse,
+};
+
+pub fn parseStreamOptions(root: std.json.ObjectMap) ParseStreamOptionsResult {
+    var out: StreamOptions = .{};
+    if (root.get("stream")) |v| {
+        switch (v) {
+            .bool => |b| out.stream = b,
+            .null => {},
+            else => return .{ .err = .{
+                .status = .bad_request,
+                .message = "'stream' must be a boolean",
+                .err_type = "invalid_request_error",
+                .param = "stream",
+            } },
+        }
+    }
+    if (root.get("stream_options")) |v| {
+        switch (v) {
+            .null => {},
+            .object => |obj| {
+                if (!out.stream) {
+                    return .{ .err = .{
+                        .status = .bad_request,
+                        .message = "'stream_options' is only allowed when 'stream' is true",
+                        .err_type = "invalid_request_error",
+                        .param = "stream_options",
+                    } };
+                }
+                if (obj.get("include_usage")) |iu| {
+                    switch (iu) {
+                        .bool => |b| out.include_usage = b,
+                        .null => {},
+                        else => return .{ .err = .{
+                            .status = .bad_request,
+                            .message = "'stream_options.include_usage' must be a boolean",
+                            .err_type = "invalid_request_error",
+                            .param = "stream_options",
+                        } },
+                    }
+                }
+            },
+            else => return .{ .err = .{
+                .status = .bad_request,
+                .message = "'stream_options' must be an object",
+                .err_type = "invalid_request_error",
+                .param = "stream_options",
+            } },
+        }
+    }
+    return .{ .ok = out };
+}
+
+pub const ParseOptionalU32Result = union(enum) {
+    ok: ?u32,
+    err: ErrorResponse,
+};
+
+pub fn parsePositiveMaxTokens(root: std.json.ObjectMap, comptime field_name: []const u8) ParseOptionalU32Result {
+    const v = root.get(field_name) orelse return .{ .ok = null };
+    if (v == .null) return .{ .ok = null };
+    const mt = parseU32(v) orelse return .{ .err = .{
+        .status = .bad_request,
+        .message = "'" ++ field_name ++ "' must be a positive integer",
+        .err_type = "invalid_request_error",
+        .param = field_name,
+    } };
+    if (mt == 0) return .{ .err = .{
+        .status = .bad_request,
+        .message = "'" ++ field_name ++ "' must be >= 1",
+        .err_type = "invalid_request_error",
+        .param = field_name,
+    } };
+    return .{ .ok = mt };
+}
+
+/// Single-owner validation for the 7 defaultable sampling fields shared by both HTTP
+/// request parsing (`parseSamplingParams`) and `<model_dir>/generation_config.json`.
+pub fn parseSamplingDefaultsFields(
+    root: std.json.ObjectMap,
+    vocab_size: u32,
+    out: *SamplingDefaults,
+) ?ErrorResponse {
+    // temperature
+    if (root.get("temperature")) |v| {
+        if (v != .null) {
+            const t = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'temperature' must be a finite number >= 0",
+                .err_type = "invalid_request_error",
+                .param = "temperature",
+            };
+            if (t < 0.0) return .{
+                .status = .bad_request,
+                .message = "'temperature' must be >= 0",
+                .err_type = "invalid_request_error",
+                .param = "temperature",
+            };
+            out.temperature = t;
+        }
+    }
+
+    // top_p
+    if (root.get("top_p")) |v| {
+        if (v != .null) {
+            const tp = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'top_p' must be a finite number in (0, 1]",
+                .err_type = "invalid_request_error",
+                .param = "top_p",
+            };
+            if (tp <= 0.0 or tp > 1.0) return .{
+                .status = .bad_request,
+                .message = "'top_p' must be in (0, 1]",
+                .err_type = "invalid_request_error",
+                .param = "top_p",
+            };
+            out.top_p = tp;
+        }
+    }
+
+    // top_k
+    if (root.get("top_k")) |v| {
+        if (v != .null) {
+            const tk = parseU32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'top_k' must be a non-negative integer",
+                .err_type = "invalid_request_error",
+                .param = "top_k",
+            };
+            const max_tk: u32 = if (vocab_size > 0) vocab_size else MAX_TOP_K_FALLBACK;
+            if (tk > max_tk) return .{
+                .status = .bad_request,
+                .message = "'top_k' exceeds maximum allowed value",
+                .err_type = "invalid_request_error",
+                .param = "top_k",
+            };
+            out.top_k = tk;
+        }
+    }
+
+    // min_p
+    if (root.get("min_p")) |v| {
+        if (v != .null) {
+            const mp = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'min_p' must be a finite number in [0, 1]",
+                .err_type = "invalid_request_error",
+                .param = "min_p",
+            };
+            if (mp < 0.0 or mp > 1.0) return .{
+                .status = .bad_request,
+                .message = "'min_p' must be in [0, 1]",
+                .err_type = "invalid_request_error",
+                .param = "min_p",
+            };
+            out.min_p = mp;
+        }
+    }
+
+    // penalties
+    if (root.get("presence_penalty")) |v| {
+        if (v != .null) {
+            const p = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'presence_penalty' must be a number in [-2, 2]",
+                .err_type = "invalid_request_error",
+                .param = "presence_penalty",
+            };
+            if (p < -2.0 or p > 2.0) return .{
+                .status = .bad_request,
+                .message = "'presence_penalty' must be in [-2, 2]",
+                .err_type = "invalid_request_error",
+                .param = "presence_penalty",
+            };
+            out.presence_penalty = p;
+        }
+    }
+    if (root.get("frequency_penalty")) |v| {
+        if (v != .null) {
+            const p = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'frequency_penalty' must be a number in [-2, 2]",
+                .err_type = "invalid_request_error",
+                .param = "frequency_penalty",
+            };
+            if (p < -2.0 or p > 2.0) return .{
+                .status = .bad_request,
+                .message = "'frequency_penalty' must be in [-2, 2]",
+                .err_type = "invalid_request_error",
+                .param = "frequency_penalty",
+            };
+            out.frequency_penalty = p;
+        }
+    }
+    if (root.get("repetition_penalty")) |v| {
+        if (v != .null) {
+            const p = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'repetition_penalty' must be a positive number",
+                .err_type = "invalid_request_error",
+                .param = "repetition_penalty",
+            };
+            if (p <= 0.0 or p > MAX_REPETITION_PENALTY) return .{
+                .status = .bad_request,
+                .message = "'repetition_penalty' must be in (0, 100]",
+                .err_type = "invalid_request_error",
+                .param = "repetition_penalty",
+            };
+            out.repetition_penalty = p;
+        }
+    }
+    return null;
+}
+
+/// Check whether startup `SamplingDefaults` require a capability not declared by `caps`
+/// (e.g. non-neutral penalties on an engine without `Caps.penalties`).
+pub fn checkDefaultsAgainstCaps(caps: qe.Caps, defaults: SamplingDefaults) ?qe.Verdict {
+    const probe_req: qe.Request = .{
+        .prompt = .{},
+        .max_tokens = 1,
+        .sampling = .{
+            .temperature = defaults.temperature,
+            .top_p = defaults.top_p,
+            .top_k = defaults.top_k,
+            .min_p = defaults.min_p,
+            .repeat_penalty = defaults.repetition_penalty,
+            .frequency_penalty = defaults.frequency_penalty,
+            .presence_penalty = defaults.presence_penalty,
+        },
+    };
+    return qe.refusal(caps, qe.needs(&probe_req));
+}
+
+/// Parse HuggingFace `generation_config.json` bytes into validated `SamplingDefaults`.
+/// Applies the exact same bounds as HTTP request validation, maps `do_sample: false`
+/// to `temperature = 0.0`, and fails closed on malformed JSON or invalid sampling values.
+/// When `bad_param_out` is non-null and `error.InvalidValue` is returned, it receives the
+/// offending field name (e.g. `"temperature"`, `"do_sample"`).
+pub fn parseGenerationConfigJson(
+    arena: Allocator,
+    json_bytes: []const u8,
+    vocab_size: u32,
+    bad_param_out: ?*?[]const u8,
+) (GenConfigError || Allocator.Error)!SamplingDefaults {
+    if (bad_param_out) |p| p.* = null;
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, json_bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return error.InvalidJson,
+    };
+
+    var out: SamplingDefaults = .{};
+    if (parseSamplingDefaultsFields(root, vocab_size, &out)) |err_resp| {
+        if (bad_param_out) |p| p.* = err_resp.param;
+        return error.InvalidValue;
+    }
+
+    if (root.get("do_sample")) |v| {
+        switch (v) {
+            .bool => |b| if (!b) {
+                out.temperature = 0.0;
+            },
+            .null => {},
+            else => {
+                if (bad_param_out) |p| p.* = "do_sample";
+                return error.InvalidValue;
+            },
+        }
+    }
+    return out;
+}
+
+/// Load and validate `<model_dir>/generation_config.json` via `fsopen` (`--use-generation-config`).
+/// Follows a single-component symlink inside `model_dir` (for HuggingFace Hub snapshot caches)
+/// and fails closed on a missing file, a dangling symlink, a file exceeding `MAX_GEN_CONFIG_BYTES`,
+/// malformed JSON, or invalid sampling values.
+pub fn loadGenerationConfig(
+    allocator: Allocator,
+    model_dir: []const u8,
+    vocab_size: u32,
+    bad_param_out: ?*?[]const u8,
+) !SamplingDefaults {
+    if (bad_param_out) |p| p.* = null;
+    var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
+        .source = .typed,
+        .max_bytes = 0,
+    });
+    defer dir.close();
+
+    const raw = try fsopen.readAlloc(allocator, dir.fd, "generation_config.json", .{
+        .source = .entry,
+        .max_bytes = MAX_GEN_CONFIG_BYTES,
+    });
+    defer allocator.free(raw);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    return parseGenerationConfigJson(arena_state.allocator(), raw, vocab_size, bad_param_out);
+}
+
+pub const ParseSamplingResult = union(enum) {
+    ok: SamplingParams,
+    err: ErrorResponse,
+};
+
+pub fn parseSamplingParams(
+    arena: Allocator,
+    root: std.json.ObjectMap,
+    vocab_size: u32,
+    defaults: SamplingDefaults,
+) Allocator.Error!ParseSamplingResult {
+    var out: SamplingParams = .{ .defaults = defaults };
+    if (parseSamplingDefaultsFields(root, vocab_size, &out.defaults)) |err| {
+        return .{ .err = err };
+    }
+
+    // seed
+    if (root.get("seed")) |v| {
+        if (v != .null) {
+            out.seed = parseSeedU64(v) orelse return .{ .err = .{
+                .status = .bad_request,
+                .message = "'seed' must be a non-negative 64-bit integer",
+                .err_type = "invalid_request_error",
+                .param = "seed",
+            } };
+        }
+    }
+
+    // stop (string or array of up to 4 non-empty strings)
+    if (root.get("stop")) |v| {
+        switch (v) {
+            .null => {},
+            .string => |s| {
+                if (s.len == 0) return .{ .err = .{
+                    .status = .bad_request,
+                    .message = "'stop' sequence must not be empty",
+                    .err_type = "invalid_request_error",
+                    .param = "stop",
+                } };
+                const arr = try arena.alloc([]const u8, 1);
+                arr[0] = s;
+                out.stops = arr;
+            },
+            .array => |arr| {
+                if (arr.items.len > MAX_STOP_SEQUENCES) return .{ .err = .{
+                    .status = .bad_request,
+                    .message = "'stop' supports at most 4 sequences",
+                    .err_type = "invalid_request_error",
+                    .param = "stop",
+                } };
+                const stops = try arena.alloc([]const u8, arr.items.len);
+                for (arr.items, 0..) |item, i| {
+                    switch (item) {
+                        .string => |s| {
+                            if (s.len == 0) return .{ .err = .{
+                                .status = .bad_request,
+                                .message = "'stop' sequence must not be empty",
+                                .err_type = "invalid_request_error",
+                                .param = "stop",
+                            } };
+                            stops[i] = s;
+                        },
+                        else => return .{ .err = .{
+                            .status = .bad_request,
+                            .message = "'stop' array elements must be strings",
+                            .err_type = "invalid_request_error",
+                            .param = "stop",
+                        } },
+                    }
+                }
+                out.stops = stops;
+            },
+            else => return .{ .err = .{
+                .status = .bad_request,
+                .message = "'stop' must be a string or array of strings",
+                .err_type = "invalid_request_error",
+                .param = "stop",
+            } },
+        }
+    }
+
+    // logit_bias (object mapping token-id string -> bias in [-100, 100])
+    if (root.get("logit_bias")) |v| {
+        switch (v) {
+            .null => {},
+            .object => |obj| {
+                if (obj.count() > 0 and vocab_size == 0) {
+                    return .{ .err = .{
+                        .status = .bad_request,
+                        .message = "'logit_bias' cannot be validated when model vocab_size is 0",
+                        .err_type = "invalid_request_error",
+                        .param = "logit_bias",
+                    } };
+                }
+                var biases: std.ArrayList(qe.Bias) = .empty;
+                var it = obj.iterator();
+                while (it.next()) |entry| {
+                    const tok_id = std.fmt.parseInt(u32, entry.key_ptr.*, 10) catch return .{ .err = .{
+                        .status = .bad_request,
+                        .message = "'logit_bias' keys must be non-negative integer token IDs",
+                        .err_type = "invalid_request_error",
+                        .param = "logit_bias",
+                    } };
+                    if (tok_id >= vocab_size) return .{ .err = .{
+                        .status = .bad_request,
+                        .message = "'logit_bias' token ID exceeds model vocab_size",
+                        .err_type = "invalid_request_error",
+                        .param = "logit_bias",
+                    } };
+                    const bias = parseF32(entry.value_ptr.*) orelse return .{ .err = .{
+                        .status = .bad_request,
+                        .message = "'logit_bias' values must be finite numbers in [-100, 100]",
+                        .err_type = "invalid_request_error",
+                        .param = "logit_bias",
+                    } };
+                    if (bias < -100.0 or bias > 100.0) return .{ .err = .{
+                        .status = .bad_request,
+                        .message = "'logit_bias' values must be in [-100, 100]",
+                        .err_type = "invalid_request_error",
+                        .param = "logit_bias",
+                    } };
+                    try biases.append(arena, .{ .token = tok_id, .bias = bias });
+                }
+                out.logit_bias = biases.items;
+            },
+            else => return .{ .err = .{
+                .status = .bad_request,
+                .message = "'logit_bias' must be an object",
+                .err_type = "invalid_request_error",
+                .param = "logit_bias",
+            } },
+        }
+    }
+
+    return .{ .ok = out };
+}
+
+pub const ResolveMaxTokensResult = union(enum) {
+    ok: u32,
+    err: ErrorResponse,
+};
+
+pub fn resolveMaxTokens(
+    ctx_win: u32,
+    prompt_len: u32,
+    requested: ?u32,
+    prompt_param: []const u8,
+) ResolveMaxTokensResult {
+    if (ctx_win > 0) {
+        if (prompt_len >= ctx_win) {
+            return .{ .err = .{
+                .status = .bad_request,
+                .message = "prompt exceeds model context window",
+                .err_type = "invalid_request_error",
+                .param = prompt_param,
+                .code = "context_length_exceeded",
+            } };
+        }
+        const remaining = ctx_win - prompt_len;
+        if (requested) |mt| {
+            if (mt > remaining) {
+                return .{ .err = .{
+                    .status = .bad_request,
+                    .message = "prompt_tokens + max_tokens exceeds model context window",
+                    .err_type = "invalid_request_error",
+                    .param = "max_tokens",
+                    .code = "context_length_exceeded",
+                } };
+            }
+            return .{ .ok = mt };
+        }
+        return .{ .ok = remaining };
+    }
+    const mt = requested orelse 256;
+    if (mt > MAX_UNBOUNDED_TOKENS) {
+        return .{ .err = .{
+            .status = .bad_request,
+            .message = "'max_tokens' exceeds server maximum when context window is unreported",
+            .err_type = "invalid_request_error",
+            .param = "max_tokens",
+            .code = "context_length_exceeded",
+        } };
+    }
+    return .{ .ok = mt };
+}
+
+pub const ParseCompletionResult = union(enum) {
+    ok: CompletionRequest,
+    err: ErrorResponse,
+};
+
+/// Parse and strictly validate a `POST /v1/completions` JSON payload using `arena`.
+pub fn parseCompletionRequest(
+    arena: Allocator,
+    body: []const u8,
+    served_model: []const u8,
+    vocab_size: u32,
+    defaults: SamplingDefaults,
+) Allocator.Error!ParseCompletionResult {
+    const root = switch (parseJsonObject(arena, body)) {
+        .ok => |obj| obj,
+        .err => |e| return .{ .err = e },
+    };
+
+    const model = switch (parseModel(root, served_model)) {
+        .ok => |m| m,
+        .err => |e| return .{ .err = e },
+    };
+
+    // prompt (required: non-empty string or 1-element string array)
+    const prompt_val = root.get("prompt") orelse return .{ .err = .{
+        .status = .bad_request,
+        .message = "missing required parameter 'prompt'",
+        .err_type = "invalid_request_error",
+        .param = "prompt",
+    } };
+    const prompt = switch (prompt_val) {
+        .string => |s| blk: {
+            if (s.len == 0) return .{ .err = .{
+                .status = .bad_request,
+                .message = "'prompt' must not be empty",
+                .err_type = "invalid_request_error",
+                .param = "prompt",
+            } };
+            break :blk s;
+        },
+        .array => |arr| blk: {
+            if (arr.items.len != 1) return .{ .err = .{
+                .status = .bad_request,
+                .message = "'prompt' array must contain exactly 1 string in v1",
+                .err_type = "invalid_request_error",
+                .param = "prompt",
+            } };
+            switch (arr.items[0]) {
+                .string => |s| {
+                    if (s.len == 0) return .{ .err = .{
+                        .status = .bad_request,
+                        .message = "'prompt' must not be empty",
+                        .err_type = "invalid_request_error",
+                        .param = "prompt",
+                    } };
+                    break :blk s;
+                },
+                else => return .{ .err = .{
+                    .status = .bad_request,
+                    .message = "'prompt' array element must be a string",
+                    .err_type = "invalid_request_error",
+                    .param = "prompt",
+                } },
+            }
+        },
+        else => return .{ .err = .{
+            .status = .bad_request,
+            .message = "'prompt' must be a string or single-element string array",
+            .err_type = "invalid_request_error",
+            .param = "prompt",
+        } },
+    };
+
+    if (parseNOne(root)) |e| return .{ .err = e };
+
+    // best_of (must be 1 if set)
+    if (root.get("best_of")) |v| {
+        if (v != .null) {
+            const bo = parseU32(v) orelse return .{ .err = .{
+                .status = .bad_request,
+                .message = "'best_of' must be an integer equal to 1",
+                .err_type = "invalid_request_error",
+                .param = "best_of",
+            } };
+            if (bo != 1) return .{ .err = .{
+                .status = .bad_request,
+                .message = "best_of > 1 is not supported in v1",
+                .err_type = "invalid_request_error",
+                .param = "best_of",
+            } };
+        }
+    }
+
+    // suffix (unsupported in v1)
+    if (root.get("suffix")) |v| {
+        if (v != .null) return .{ .err = .{
+            .status = .bad_request,
+            .message = "'suffix' is not supported in v1",
+            .err_type = "invalid_request_error",
+            .param = "suffix",
+        } };
+    }
+
+    const stream_opts = switch (parseStreamOptions(root)) {
+        .ok => |s| s,
+        .err => |e| return .{ .err = e },
+    };
+
+    var out: CompletionRequest = .{
+        .model = model,
+        .prompt = prompt,
+        .stream = stream_opts.stream,
+        .include_usage = stream_opts.include_usage,
+    };
+
+    // echo
+    if (root.get("echo")) |v| {
+        switch (v) {
+            .bool => |b| out.echo = b,
+            .null => {},
+            else => return .{ .err = .{
+                .status = .bad_request,
+                .message = "'echo' must be a boolean",
+                .err_type = "invalid_request_error",
+                .param = "echo",
+            } },
+        }
+    }
+
+    out.max_tokens = switch (parsePositiveMaxTokens(root, "max_tokens")) {
+        .ok => |mt| mt,
+        .err => |e| return .{ .err = e },
+    };
+
+    out.sampling = switch (try parseSamplingParams(arena, root, vocab_size, defaults)) {
+        .ok => |sp| sp,
+        .err => |e| return .{ .err = e },
+    };
+
+    // logprobs (0..5)
+    if (root.get("logprobs")) |v| {
+        if (v != .null) {
+            const lp = parseU32(v) orelse return .{ .err = .{
+                .status = .bad_request,
+                .message = "'logprobs' must be an integer in [0, 5]",
+                .err_type = "invalid_request_error",
+                .param = "logprobs",
+            } };
+            if (lp > MAX_COMPLETION_LOGPROBS) return .{ .err = .{
+                .status = .bad_request,
+                .message = "'logprobs' must be <= 5",
+                .err_type = "invalid_request_error",
+                .param = "logprobs",
+            } };
+            out.logprobs = @intCast(lp);
+        }
+    }
+
+    return .{ .ok = out };
+}
+
+pub fn mapVerdictError(verdict: qe.Verdict) ErrorResponse {
+    const why = qe.items(u8, verdict.why);
+    const msg = if (why.len > 0) why else switch (verdict.code) {
+        .ok => "ok",
+        .unsupported => "unsupported capability or option",
+        .too_large => "request exceeds model context window",
+        .busy => "engine queue is full; retry later",
+        .failed => "engine execution failed",
+    };
+    return switch (verdict.code) {
+        .ok => .{ .status = .ok, .message = msg, .err_type = "ok" },
+        .unsupported => .{ .status = .bad_request, .message = msg, .err_type = "invalid_request_error", .code = "unsupported_capability" },
+        .too_large => .{ .status = .bad_request, .message = msg, .err_type = "invalid_request_error", .code = "context_length_exceeded" },
+        .busy => .{ .status = .too_many_requests, .message = msg, .err_type = "rate_limit_error", .code = "engine_busy" },
+        .failed => .{ .status = .internal_server_error, .message = msg, .err_type = "server_error", .code = "engine_failed" },
+    };
+}
+
+pub fn finishReasonToString(reason: qe.Reason, stopped_by_sequence: bool, overflowed: bool) []const u8 {
+    if (stopped_by_sequence) return qst.FinishReason.stop.toOpenAiString().?;
+    if (overflowed) return qst.FinishReason.error_.toOpenAiString().?;
+    const mapped: qst.FinishReason = switch (reason) {
+        .stop => .stop,
+        .length => .length,
+        .cancelled => .cancelled,
+        .failed => .error_,
+    };
+    return mapped.toOpenAiString().?;
+}
+
+// ── Shared Generation Lifecycle & Drain Helpers (Single Owner) ──────────────
+
+/// Owns one submitted `quickengine` request's `RequestBridge`, optional logprob ring,
+/// and `InflightTracker` registration. `deinit()` always cancels, drains `waitFinished()`,
+/// unregisters, and frees in strict order so the engine never touches freed `Sink.ctx`.
+pub const ActiveGeneration = struct {
+    gpa: Allocator,
+    host: *engine_host.EngineHost,
+    tracker: ?InflightTracker,
+    req_id: u64,
+    bridge: *stream_bridge.RequestBridge,
+    lp_ring: ?*stream_bridge.SpscLogprobRing(stream_bridge.RING_CAPACITY),
+    prompt_len: u32,
+
+    pub const StartResult = union(enum) {
+        ok: ActiveGeneration,
+        err: ErrorResponse,
+    };
+
+    pub fn start(
+        io: std.Io,
+        gpa: Allocator,
+        host: *engine_host.EngineHost,
+        tracker: ?InflightTracker,
+        prompt_tokens: []const u32,
+        max_tokens: u32,
+        sampling: SamplingParams,
+        req_logprobs: u8,
+    ) StartResult {
+        const prompt_len: u32 = std.math.cast(u32, prompt_tokens.len) orelse return .{ .err = .{
+            .status = .bad_request,
+            .message = "prompt exceeds maximum token length",
+            .err_type = "invalid_request_error",
+            .code = "context_length_exceeded",
+        } };
+
+        const qe_req: qe.Request = .{
+            .prompt = qe.span(u32, prompt_tokens),
+            .max_tokens = max_tokens,
+            .sampling = .{
+                .temperature = sampling.defaults.temperature,
+                .top_p = sampling.defaults.top_p,
+                .top_k = sampling.defaults.top_k,
+                .min_p = sampling.defaults.min_p,
+                .seed = sampling.seed orelse 0,
+                .seeded = sampling.seed != null,
+                .repeat_penalty = sampling.defaults.repetition_penalty,
+                .frequency_penalty = sampling.defaults.frequency_penalty,
+                .presence_penalty = sampling.defaults.presence_penalty,
+                .logit_bias = qe.span(qe.Bias, sampling.logit_bias),
+            },
+            .eos = host.info.eos,
+            .logprobs = req_logprobs,
+        };
+
+        if (qe.refusal(host.info.caps, qe.needs(&qe_req))) |cap_verdict| {
+            return .{ .err = mapVerdictError(cap_verdict) };
+        }
+
+        var lp_ring_opt: ?*stream_bridge.SpscLogprobRing(stream_bridge.RING_CAPACITY) = null;
+        if (req_logprobs > 0) {
+            lp_ring_opt = gpa.create(stream_bridge.SpscLogprobRing(stream_bridge.RING_CAPACITY)) catch {
+                return .{ .err = .{
+                    .status = .internal_server_error,
+                    .message = "out of memory allocating logprob ring",
+                    .err_type = "server_error",
+                } };
+            };
+            lp_ring_opt.?.* = .{};
+        }
+
+        const bridge = gpa.create(stream_bridge.RequestBridge) catch {
+            if (lp_ring_opt) |r| gpa.destroy(r);
+            return .{ .err = .{
+                .status = .internal_server_error,
+                .message = "out of memory allocating request bridge",
+                .err_type = "server_error",
+            } };
+        };
+        bridge.* = stream_bridge.RequestBridge.init(io, lp_ring_opt);
+
+        const req_id = host.allocRequestId();
+        if (tracker) |t| {
+            t.register(req_id, bridge) catch {
+                gpa.destroy(bridge);
+                if (lp_ring_opt) |r| gpa.destroy(r);
+                return .{ .err = .{
+                    .status = .internal_server_error,
+                    .message = "out of memory registering request",
+                    .err_type = "server_error",
+                } };
+            };
+        }
+
+        const submit_verdict = host.submit(req_id, &qe_req, bridge.sink());
+        if (!submit_verdict.isOk()) {
+            if (tracker) |t| t.unregister(req_id);
+            gpa.destroy(bridge);
+            if (lp_ring_opt) |r| gpa.destroy(r);
+            return .{ .err = mapVerdictError(submit_verdict) };
+        }
+
+        return .{ .ok = .{
+            .gpa = gpa,
+            .host = host,
+            .tracker = tracker,
+            .req_id = req_id,
+            .bridge = bridge,
+            .lp_ring = lp_ring_opt,
+            .prompt_len = prompt_len,
+        } };
+    }
+
+    pub fn cancelAndDrain(self: *ActiveGeneration) stream_bridge.TerminalState {
+        self.bridge.requestCancel();
+        self.host.cancel(self.req_id);
+        return self.bridge.waitFinished();
+    }
+
+    pub fn deinit(self: *ActiveGeneration) void {
+        self.bridge.requestCancel();
+        self.host.cancel(self.req_id);
+        _ = self.bridge.waitFinished();
+        if (self.tracker) |t| t.unregister(self.req_id);
+        self.gpa.destroy(self.bridge);
+        if (self.lp_ring) |r| self.gpa.destroy(r);
+    }
+};
+
+pub const CollectedGeneration = struct {
+    text: []const u8,
+    logprobs: []const stream_bridge.LogprobSnapshot,
+    offsets: []const usize,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    finish_reason: []const u8,
+};
+
+pub const CollectResult = union(enum) {
+    ok: CollectedGeneration,
+    err: ErrorResponse,
+};
+
+/// Single-owner non-streaming drain loop: decodes tokens via `tok.tokenBytes`, buffers split
+/// UTF-8, enforces stop sequences (with engine cancel+drain), and fails closed on ring overflow
+/// or engine failure.
+pub fn collectNonStreaming(
+    arena: Allocator,
+    gen: *ActiveGeneration,
+    tok: *const tokenizer.Tokenizer,
+    stops: []const []const u8,
+    prefix_text: []const u8,
+) CollectResult {
+    const oom_err: ErrorResponse = .{
+        .status = .internal_server_error,
+        .message = "out of memory",
+        .err_type = "server_error",
+    };
+
+    var utf8_buf = qst.Utf8StreamBuffer.init(arena);
+    var stop_matcher = qst.StopSequenceMatcher.init(arena, stops) catch return .{ .err = oom_err };
+
+    var out_text: std.ArrayList(u8) = .empty;
+    if (prefix_text.len > 0) {
+        out_text.appendSlice(arena, prefix_text) catch return .{ .err = oom_err };
+    }
+
+    var lp_snaps: std.ArrayList(stream_bridge.LogprobSnapshot) = .empty;
+    var lp_offsets: std.ArrayList(usize) = .empty;
+    var completion_tokens: u32 = 0;
+    var stopped_by_seq = false;
+    var terminal: stream_bridge.TerminalState = .{};
+
+    while (true) {
+        switch (gen.bridge.next()) {
+            .token => |tok_ev| {
+                completion_tokens += 1;
+                if (tok_ev.logprob) |lp| {
+                    lp_offsets.append(arena, out_text.items.len) catch return .{ .err = oom_err };
+                    lp_snaps.append(arena, lp) catch return .{ .err = oom_err };
+                }
+                const raw = tok.tokenBytes(tok_ev.ev.token_id) orelse "";
+                if (raw.len == 0) continue;
+
+                const valid_utf8 = utf8_buf.push(raw) catch return .{ .err = oom_err };
+                if (valid_utf8.len == 0) continue;
+
+                var chk = stop_matcher.checkAndHold(valid_utf8) catch return .{ .err = oom_err };
+                defer chk.deinit();
+
+                if (chk.emit.len > 0) {
+                    out_text.appendSlice(arena, chk.emit) catch return .{ .err = oom_err };
+                }
+                if (chk.matched_stop != null) {
+                    stopped_by_seq = true;
+                    terminal = gen.cancelAndDrain();
+                    break;
+                }
+            },
+            .finished => |term| {
+                terminal = term;
+                break;
+            },
+        }
+    }
+
+    if (terminal.overflowed and !stopped_by_seq) {
+        return .{ .err = .{
+            .status = .internal_server_error,
+            .message = "output stream buffer overflowed",
+            .err_type = "server_error",
+            .code = "stream_overflow",
+        } };
+    }
+
+    if (terminal.reason == .failed and !stopped_by_seq) {
+        return .{ .err = mapVerdictError(terminal.verdict) };
+    }
+
+    if (!stopped_by_seq) {
+        const rem_utf8 = utf8_buf.flushRemainder() catch return .{ .err = oom_err };
+        if (rem_utf8.len > 0) {
+            var chk = stop_matcher.checkAndHold(rem_utf8) catch return .{ .err = oom_err };
+            defer chk.deinit();
+            if (chk.emit.len > 0) {
+                out_text.appendSlice(arena, chk.emit) catch return .{ .err = oom_err };
+            }
+            if (chk.matched_stop != null) stopped_by_seq = true;
+        }
+        if (!stopped_by_seq) {
+            const rem_stop = stop_matcher.flush() catch return .{ .err = oom_err };
+            if (rem_stop.len > 0) {
+                out_text.appendSlice(arena, rem_stop) catch return .{ .err = oom_err };
+            }
+        }
+    }
+
+    const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else gen.prompt_len;
+    const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
+    return .{ .ok = .{
+        .text = out_text.items,
+        .logprobs = lp_snaps.items,
+        .offsets = lp_offsets.items,
+        .prompt_tokens = pt,
+        .completion_tokens = completion_tokens,
+        .finish_reason = fr,
+    } };
+}
+
+pub const StreamSummary = struct {
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    emitted_bytes: usize,
+    finish_reason: []const u8,
+};
+
+/// Single-owner SSE streaming drain loop. `emitter` must expose
+/// `emit(self, text: []const u8, logprob: ?stream_bridge.LogprobSnapshot, text_offset: usize) !void`.
+pub fn drainStream(
+    arena: Allocator,
+    gen: *ActiveGeneration,
+    tok: *const tokenizer.Tokenizer,
+    stops: []const []const u8,
+    initial_emitted_bytes: usize,
+    emitter: anytype,
+) !StreamSummary {
+    var utf8_buf = qst.Utf8StreamBuffer.init(arena);
+    var stop_matcher = try qst.StopSequenceMatcher.init(arena, stops);
+
+    var emitted_bytes = initial_emitted_bytes;
+    var completion_tokens: u32 = 0;
+    var stopped_by_seq = false;
+    var terminal: stream_bridge.TerminalState = .{};
+
+    while (true) {
+        switch (gen.bridge.next()) {
+            .token => |tok_ev| {
+                completion_tokens += 1;
+                const raw = tok.tokenBytes(tok_ev.ev.token_id) orelse "";
+                if (raw.len == 0) {
+                    if (tok_ev.logprob) |lp| {
+                        try emitter.emit("", lp, emitted_bytes);
+                    }
+                    continue;
+                }
+
+                const valid_utf8 = try utf8_buf.push(raw);
+                if (valid_utf8.len == 0) {
+                    if (tok_ev.logprob) |lp| {
+                        try emitter.emit("", lp, emitted_bytes);
+                    }
+                    continue;
+                }
+
+                var chk = try stop_matcher.checkAndHold(valid_utf8);
+                defer chk.deinit();
+
+                if (chk.emit.len > 0 or tok_ev.logprob != null) {
+                    try emitter.emit(chk.emit, tok_ev.logprob, emitted_bytes);
+                    emitted_bytes += chk.emit.len;
+                }
+                if (chk.matched_stop != null) {
+                    stopped_by_seq = true;
+                    terminal = gen.cancelAndDrain();
+                    break;
+                }
+            },
+            .finished => |term| {
+                terminal = term;
+                break;
+            },
+        }
+    }
+
+    if (!stopped_by_seq and !terminal.overflowed) {
+        const rem_utf8 = try utf8_buf.flushRemainder();
+        if (rem_utf8.len > 0) {
+            var chk = try stop_matcher.checkAndHold(rem_utf8);
+            defer chk.deinit();
+            if (chk.emit.len > 0) {
+                try emitter.emit(chk.emit, null, emitted_bytes);
+                emitted_bytes += chk.emit.len;
+            }
+            if (chk.matched_stop != null) stopped_by_seq = true;
+        }
+        if (!stopped_by_seq) {
+            const rem_stop = try stop_matcher.flush();
+            if (rem_stop.len > 0) {
+                try emitter.emit(rem_stop, null, emitted_bytes);
+                emitted_bytes += rem_stop.len;
+            }
+        }
+    }
+
+    const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else gen.prompt_len;
+    const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
+    return .{
+        .prompt_tokens = pt,
+        .completion_tokens = completion_tokens,
+        .emitted_bytes = emitted_bytes,
+        .finish_reason = fr,
+    };
+}
+
+// ── POST /v1/completions Formatting & Handler ───────────────────────────────
+
+fn writeCompletionLogprobsJson(
+    w: *std.Io.Writer,
+    tok: *const tokenizer.Tokenizer,
+    snaps: []const stream_bridge.LogprobSnapshot,
+    offsets: []const usize,
+) !void {
+    try w.writeAll("{\"tokens\":[");
+    for (snaps, 0..) |s, i| {
+        if (i > 0) try w.writeByte(',');
+        const piece = tok.tokenBytes(s.token) orelse "";
+        try std.json.Stringify.encodeJsonString(piece, .{}, w);
+    }
+    try w.writeAll("],\"token_logprobs\":[");
+    for (snaps, 0..) |s, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{d}", .{s.logprob});
+    }
+    try w.writeAll("],\"top_logprobs\":[");
+    for (snaps, 0..) |s, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeByte('{');
+        for (0..s.top_count) |j| {
+            if (j > 0) try w.writeByte(',');
+            const piece = tok.tokenBytes(s.top[j].token) orelse "";
+            try std.json.Stringify.encodeJsonString(piece, .{}, w);
+            try w.print(":{d}", .{s.top[j].logprob});
+        }
+        try w.writeByte('}');
+    }
+    try w.writeAll("],\"text_offset\":[");
+    for (offsets, 0..) |off, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{d}", .{off});
+    }
+    try w.writeAll("]}");
+}
+
+fn writeCompletionSseChunk(
+    bw: *std.http.BodyWriter,
+    tok: *const tokenizer.Tokenizer,
+    id: []const u8,
+    created: i64,
+    model: []const u8,
+    text: []const u8,
+    logprob: ?stream_bridge.LogprobSnapshot,
+    text_offset: usize,
+    finish_reason: ?[]const u8,
+) !void {
+    const w = &bw.writer;
+    try w.writeAll("data: {\"id\":");
+    try std.json.Stringify.encodeJsonString(id, .{}, w);
+    try w.print(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created});
+    try std.json.Stringify.encodeJsonString(model, .{}, w);
+    try w.writeAll(",\"choices\":[{\"text\":");
+    try std.json.Stringify.encodeJsonString(text, .{}, w);
+    try w.writeAll(",\"index\":0,\"logprobs\":");
+    if (logprob) |lp| {
+        const snaps = [_]stream_bridge.LogprobSnapshot{lp};
+        const offs = [_]usize{text_offset};
+        try writeCompletionLogprobsJson(w, tok, &snaps, &offs);
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\"finish_reason\":");
+    if (finish_reason) |fr| {
+        try std.json.Stringify.encodeJsonString(fr, .{}, w);
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll("}]}\n\n");
+    try bw.writer.flush();
+    try bw.flush();
+}
+
+fn writeCompletionUsageSseChunk(
+    bw: *std.http.BodyWriter,
+    id: []const u8,
+    created: i64,
+    model: []const u8,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+) !void {
+    const w = &bw.writer;
+    try w.writeAll("data: {\"id\":");
+    try std.json.Stringify.encodeJsonString(id, .{}, w);
+    try w.print(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created});
+    try std.json.Stringify.encodeJsonString(model, .{}, w);
+    try w.print(
+        ",\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\n",
+        .{ prompt_tokens, completion_tokens, @as(u64, prompt_tokens) + completion_tokens },
+    );
+    try bw.writer.flush();
+    try bw.flush();
+}
+
+const CompletionSseEmitter = struct {
+    bw: *std.http.BodyWriter,
+    tok: *const tokenizer.Tokenizer,
+    id: []const u8,
+    created: i64,
+    model: []const u8,
+
+    pub fn emit(
+        self: @This(),
+        text: []const u8,
+        logprob: ?stream_bridge.LogprobSnapshot,
+        text_offset: usize,
+    ) !void {
+        try writeCompletionSseChunk(self.bw, self.tok, self.id, self.created, self.model, text, logprob, text_offset, null);
+    }
+};
+
+/// Handle `POST /v1/completions` end-to-end for one HTTP request.
+pub fn handleCompletions(
+    req: *std.http.Server.Request,
+    io: std.Io,
+    arena: Allocator,
+    gpa: Allocator,
+    host: *engine_host.EngineHost,
+    tok: *const tokenizer.Tokenizer,
+    body: []const u8,
+    defaults: SamplingDefaults,
+    tracker: ?InflightTracker,
+) void {
+    const parsed_res = parseCompletionRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
+        respondError(req, arena, .{
+            .status = .internal_server_error,
+            .message = "out of memory parsing request",
+            .err_type = "server_error",
+        });
+        return;
+    };
+    const comp_req = switch (parsed_res) {
+        .ok => |r| r,
+        .err => |e| {
+            respondError(req, arena, e);
+            return;
+        },
+    };
+
+    // Tokenize raw completion prompt without special-token parsing (specials=false).
+    const prompt_tokens = tok.encodeAlloc(arena, comp_req.prompt, false) catch |err| {
+        switch (err) {
+            error.TokenizerOverflow => respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "prompt exceeds maximum token length",
+                .err_type = "invalid_request_error",
+                .param = "prompt",
+                .code = "context_length_exceeded",
+            }),
+            error.TokenizerUnavailable => respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "failed to tokenize prompt with active tokenizer",
+                .err_type = "invalid_request_error",
+                .code = "tokenizer_error",
+            }),
+            else => respondError(req, arena, .{
+                .status = .internal_server_error,
+                .message = "tokenization failed",
+                .err_type = "server_error",
+            }),
+        }
+        return;
+    };
+
+    if (prompt_tokens.len == 0) {
+        respondError(req, arena, .{
+            .status = .bad_request,
+            .message = "prompt tokenized to zero tokens",
+            .err_type = "invalid_request_error",
+            .param = "prompt",
+        });
+        return;
+    }
+
+    const prompt_len_u32: u32 = std.math.cast(u32, prompt_tokens.len) orelse {
+        respondError(req, arena, .{
+            .status = .bad_request,
+            .message = "prompt exceeds maximum token length",
+            .err_type = "invalid_request_error",
+            .param = "prompt",
+            .code = "context_length_exceeded",
+        });
+        return;
+    };
+
+    const max_tokens = switch (resolveMaxTokens(host.info.context_window, prompt_len_u32, comp_req.max_tokens, "prompt")) {
+        .ok => |mt| mt,
+        .err => |e| {
+            respondError(req, arena, e);
+            return;
+        },
+    };
+
+    var gen = switch (ActiveGeneration.start(
+        io,
+        gpa,
+        host,
+        tracker,
+        prompt_tokens,
+        max_tokens,
+        comp_req.sampling,
+        comp_req.logprobs,
+    )) {
+        .ok => |g| g,
+        .err => |e| {
+            respondError(req, arena, e);
+            return;
+        },
+    };
+    defer gen.deinit();
+
+    var id_buf: [32]u8 = undefined;
+    const cmpl_id = std.fmt.bufPrint(&id_buf, "cmpl-{d}", .{gen.req_id}) catch "cmpl-0";
+    const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+
+    if (comp_req.stream) {
+        var stream_buf: [4096]u8 = undefined;
+        var bw = req.respondStreaming(&stream_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
+                    .{ .name = "cache-control", .value = "no-cache" },
+                    .{ .name = "x-accel-buffering", .value = "no" },
+                },
+            },
+        }) catch return;
+
+        var initial_emitted: usize = 0;
+        if (comp_req.echo) {
+            writeCompletionSseChunk(&bw, tok, cmpl_id, created, comp_req.model, comp_req.prompt, null, 0, null) catch return;
+            initial_emitted += comp_req.prompt.len;
+        }
+
+        const emitter: CompletionSseEmitter = .{
+            .bw = &bw,
+            .tok = tok,
+            .id = cmpl_id,
+            .created = created,
+            .model = comp_req.model,
+        };
+        const summary = drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, emitter) catch return;
+
+        writeCompletionSseChunk(&bw, tok, cmpl_id, created, comp_req.model, "", null, summary.emitted_bytes, summary.finish_reason) catch return;
+        if (comp_req.include_usage) {
+            writeCompletionUsageSseChunk(&bw, cmpl_id, created, comp_req.model, summary.prompt_tokens, summary.completion_tokens) catch return;
+        }
+        bw.writer.writeAll("data: [DONE]\n\n") catch return;
+        bw.end() catch return;
+        return;
+    }
+
+    const prefix = if (comp_req.echo) comp_req.prompt else "";
+    const collected = switch (collectNonStreaming(arena, &gen, tok, comp_req.sampling.stops, prefix)) {
+        .ok => |c| c,
+        .err => |e| {
+            respondError(req, arena, e);
+            return;
+        },
+    };
+
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    const json_ok = blk: {
+        w.writeAll("{\"id\":") catch break :blk false;
+        std.json.Stringify.encodeJsonString(cmpl_id, .{}, w) catch break :blk false;
+        w.print(",\"object\":\"text_completion\",\"created\":{d},\"model\":", .{created}) catch break :blk false;
+        std.json.Stringify.encodeJsonString(comp_req.model, .{}, w) catch break :blk false;
+        w.writeAll(",\"choices\":[{\"text\":") catch break :blk false;
+        std.json.Stringify.encodeJsonString(collected.text, .{}, w) catch break :blk false;
+        w.writeAll(",\"index\":0,\"logprobs\":") catch break :blk false;
+        if (comp_req.logprobs > 0) {
+            writeCompletionLogprobsJson(w, tok, collected.logprobs, collected.offsets) catch break :blk false;
+        } else {
+            w.writeAll("null") catch break :blk false;
+        }
+        w.writeAll(",\"finish_reason\":") catch break :blk false;
+        std.json.Stringify.encodeJsonString(collected.finish_reason, .{}, w) catch break :blk false;
+        w.print(
+            "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n",
+            .{ collected.prompt_tokens, collected.completion_tokens, @as(u64, collected.prompt_tokens) + collected.completion_tokens },
+        ) catch break :blk false;
+        break :blk true;
+    };
+    if (!json_ok) {
+        respondError(req, arena, .{ .status = .internal_server_error, .message = "out of memory formatting response", .err_type = "server_error" });
+        return;
+    }
+
+    const payload = aw.toOwnedSlice() catch {
+        respondError(req, arena, .{ .status = .internal_server_error, .message = "out of memory formatting response", .err_type = "server_error" });
+        return;
+    };
+    respondJson(req, .ok, payload) catch {};
+}

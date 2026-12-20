@@ -103,6 +103,20 @@ pub const Host = extern struct {
     progress: ?*const fn (ctx: *anyopaque, what: Progress, n: i64) callconv(.c) void = null,
 };
 
+/// Engine open parameters (pinned 112-byte `mlx_serve_engine_v1` C-ABI layout on 64-bit targets).
+///
+/// There is only ONE active open-time JSON option channel (`options_json`); `settings_json`
+/// stays in the struct solely to preserve binary layout compatibility with `mlx_serve_engine_v1`:
+/// - `settings_json` (offset 72): **reserved**. Hosts (including `qsr`) pass empty `Str{}` and
+///   never expose a separate `engine_settings` channel. `qs_engine_v1` refuses any non-empty
+///   `settings_json` with `Verdict.code = .unsupported`.
+/// - `options_json` (offset 88): **single canonical channel** for engine-owned open-time tuning
+///   options (targeted by `qsr` serving recipes' `serve.engine_options` and `--engine-options`).
+///   Each engine owns its `options_json` schema and must fail closed (`Verdict.code = .unsupported`)
+///   on any unknown key when non-empty. `qs_engine_v1` currently supports zero open-time option
+///   keys and refuses any non-empty `options_json` with `.unsupported` until a real reader lands.
+///
+/// Distinct from `Request.options_json`, which carries per-request engine options on `submit`.
 pub const Open = extern struct {
     size: u32 = @sizeOf(Open),
     model_dir: Str,
@@ -111,7 +125,9 @@ pub const Open = extern struct {
     context: u32,
     max_concurrent: u32,
     memory_budget: u64,
+    /// Reserved for `mlx_serve_engine_v1` ABI layout parity (offset 72); must be empty.
     settings_json: Str,
+    /// Canonical engine-owned open-time options JSON (offset 88; fail closed on unknown keys).
     options_json: Str,
     host: *const Host,
 };
@@ -207,6 +223,7 @@ pub const Request = extern struct {
     tool_gate: ?*const ToolGate = null,
     cache: CacheHint = .{},
     background: bool = false,
+    /// Per-request engine-owned options JSON (distinct from open-time `Open.options_json`).
     options_json: Str = .{},
     no_drafts: bool = false,
     prompt_logprobs: bool = false,
@@ -341,6 +358,11 @@ pub const Engine = extern struct {
     tokenize: ?*const fn (e: *anyopaque, text: Str, specials: bool, out: [*]u32, cap: usize) callconv(.c) usize,
     token_bytes: ?*const fn (e: *anyopaque, token: u32) callconv(.c) Str,
     chat_template: ?*const fn (e: *anyopaque) callconv(.c) Str,
+    /// Render a normalized chat-template input JSON object into prompt token IDs.
+    /// `chat_json` is a JSON object:
+    ///   {"messages":[{"role":"...","content":"..."|null,...},...],"add_generation_prompt":true,"tools":[...],"chat_template_kwargs":{...}}
+    /// `messages` has text-part arrays flattened to a single string and omitted `content`
+    /// defaulted to `""`; `tools` and `chat_template_kwargs` are omitted when not supplied.
     render: ?*const fn (e: *anyopaque, chat_json: Str, out: [*]u32, cap: usize) callconv(.c) usize,
 
     // host_gpu_thread admission (null for own_thread engines)

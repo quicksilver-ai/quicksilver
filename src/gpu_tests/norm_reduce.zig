@@ -724,3 +724,641 @@ test "gpu: #667 ops_norm_reduce softmaxAxis fast_lossless small/tree (bf16/f32)"
         }
     }
 }
+
+test "gpu: op_contract rmsNorm refuses strided views on contiguous-only routes" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    defer qs.types.setMathOrder(null);
+
+    // ops.rmsNorm: strided x (stride[0]=2*H), strided weight (stride[0]=2), and strided out
+    // must be refused with InvalidShape on both Metal fast_lossless and Metal mlx routes,
+    // while contiguous controls succeed and match CPU reference.
+    const M: usize = 2;
+    const H: usize = 8;
+    const eps: f32 = 1e-5;
+
+    for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+        qs.types.setMathOrder(ord);
+        try arena.reset();
+
+        // BF16 cases
+        {
+            const x_backing = try arena.allocTensor(&.{ @intCast(M), @intCast(2 * H) }, .bfloat16);
+            const w_backing = try arena.allocTensor(&.{@intCast(2 * H)}, .bfloat16);
+            const x_contig = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+            const w_contig = try arena.allocTensor(&.{@intCast(H)}, .bfloat16);
+            const out_backing = try arena.allocTensor(&.{ @intCast(M), @intCast(2 * H) }, .bfloat16);
+            const out_contig = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
+
+            const xb = x_backing.hostSlice(u16).?;
+            const xc = x_contig.hostSlice(u16).?;
+            for (0..M) |r| {
+                for (0..H) |c| {
+                    const v = qs.f32ToBf16(@as(f32, @floatFromInt(r * H + c + 1)) * 0.25);
+                    xb[r * (2 * H) + c] = v;
+                    xb[r * (2 * H) + H + c] = qs.f32ToBf16(-99.0);
+                    xc[r * H + c] = v;
+                }
+            }
+            const wb = w_backing.hostSlice(u16).?;
+            const wc = w_contig.hostSlice(u16).?;
+            for (0..H) |c| {
+                const v = qs.f32ToBf16(1.0 + @as(f32, @floatFromInt(c)) * 0.125);
+                wb[2 * c] = v;
+                wb[2 * c + 1] = qs.f32ToBf16(-77.0);
+                wc[c] = v;
+            }
+
+            var x_strided = x_backing;
+            x_strided.shape[1] = @intCast(H);
+
+            var w_strided = w_backing;
+            w_strided.shape[0] = @intCast(H);
+            w_strided.strides[0] = 2;
+
+            var out_strided = out_backing;
+            out_strided.shape[1] = @intCast(H);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided, w_contig, out_contig, eps));
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig, w_strided, out_contig, eps));
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig, w_contig, out_strided, eps));
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig, w_contig, out_contig, eps);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const got = out_contig.hostSlice(u16).?;
+            for (0..M) |r| {
+                var sum_sq: f32 = 0.0;
+                for (0..H) |c| {
+                    const xf = qs.bf16ToF32(xc[r * H + c]);
+                    sum_sq += xf * xf;
+                }
+                const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(H)) + eps);
+                for (0..H) |c| {
+                    const want = qs.bf16ToF32(xc[r * H + c]) * inv_rms * qs.bf16ToF32(wc[c]);
+                    try std.testing.expectApproxEqAbs(want, qs.bf16ToF32(got[r * H + c]), 0.05);
+                }
+            }
+        }
+
+        // F32 cases
+        {
+            const x_backing = try arena.allocTensor(&.{ @intCast(M), @intCast(2 * H) }, .float32);
+            const w_backing = try arena.allocTensor(&.{@intCast(2 * H)}, .float32);
+            const x_contig = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .float32);
+            const w_contig = try arena.allocTensor(&.{@intCast(H)}, .float32);
+            const out_contig = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .float32);
+
+            const xb = x_backing.hostSlice(f32).?;
+            const xc = x_contig.hostSlice(f32).?;
+            for (0..M) |r| {
+                for (0..H) |c| {
+                    const v: f32 = @as(f32, @floatFromInt(r * H + c + 1)) * 0.25;
+                    xb[r * (2 * H) + c] = v;
+                    xb[r * (2 * H) + H + c] = -99.0;
+                    xc[r * H + c] = v;
+                }
+            }
+            const wb = w_backing.hostSlice(f32).?;
+            const wc = w_contig.hostSlice(f32).?;
+            for (0..H) |c| {
+                const v: f32 = 1.0 + @as(f32, @floatFromInt(c)) * 0.125;
+                wb[2 * c] = v;
+                wb[2 * c + 1] = -77.0;
+                wc[c] = v;
+            }
+
+            var x_strided = x_backing;
+            x_strided.shape[1] = @intCast(H);
+            var w_strided = w_backing;
+            w_strided.shape[0] = @intCast(H);
+            w_strided.strides[0] = 2;
+
+            var cb = try ctx.beginCommandBuffer(true);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_strided, w_contig, out_contig, eps));
+            try std.testing.expectError(qs.Error.InvalidShape, qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig, w_strided, out_contig, eps));
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_contig, w_contig, out_contig, eps);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const got = out_contig.hostSlice(f32).?;
+            for (0..M) |r| {
+                var sum_sq: f32 = 0.0;
+                for (0..H) |c| sum_sq += xc[r * H + c] * xc[r * H + c];
+                const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(H)) + eps);
+                for (0..H) |c| {
+                    const want = xc[r * H + c] * inv_rms * wc[c];
+                    try std.testing.expectApproxEqAbs(want, got[r * H + c], 1e-4);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// #667 quickgroup-elem Slice 3a (#653): 7 previously untested reduction/scan
+// kernels (qs_reduce_axis_{u32,i64,u64}, qs_argmax_axis_{bf16,i32},
+// qs_cum_axis_{bf16,i32})
+// ============================================================================
+
+fn elemSlice3EvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
+    const m = qs.mlx;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
+    try std.testing.expectEqual(n, m.mlx_array_size(arr));
+    const ptr: ?[*]const T = switch (T) {
+        u16 => m.mlx_array_data_bfloat16(arr),
+        i32 => m.mlx_array_data_int32(arr),
+        u32 => m.mlx_array_data_uint32(arr),
+        i64 => m.mlx_array_data_int64(arr),
+        u64 => m.mlx_array_data_uint64(arr),
+        else => @compileError("unsupported elemSlice3EvalAndRead type"),
+    };
+    try std.testing.expect(ptr != null);
+    return ptr.?[0..n];
+}
+
+fn elemSlice3ExpectShape(arr: qs.mlx.mlx_array, expected: []const c_int) !void {
+    const m = qs.mlx;
+    try std.testing.expectEqual(expected.len, m.mlx_array_ndim(arr));
+    for (expected, 0..) |dim, d| {
+        try std.testing.expectEqual(dim, m.mlx_array_dim(arr, @intCast(d)));
+    }
+}
+
+test "gpu: #667 qs_elem_slice3 reduce_axis (u32, i64, u64) multi-pass sum/max/min exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const O: usize = 2;
+    const R: usize = 307; // > 256 so k += 256u second pass and all 8 simdgroups / tree levels run
+    const I: usize = 3;
+    const sh = [_]c_int{ O, R, I };
+    const n_lanes = O * I;
+
+    // 1. qs_reduce_axis_u32: >2^31 values (kills signed max/min), wrapping sum, extreme at k=R-1 and k=257.
+    {
+        var host: [O * R * I]u32 = undefined;
+        for (0..O) |o| for (0..R) |r| for (0..I) |inn| {
+            const lane = o * I + inn;
+            const base: u32 = switch (lane) {
+                0 => 0x8000_0100 +% @as(u32, @intCast(r * 13 + 7)),
+                1 => 0x0001_0000 +% @as(u32, @intCast((r * 37 + 11) % 997)),
+                2 => 0x9000_0000 +% @as(u32, @intCast((r * 23 + 5) % 4093)),
+                3 => 0x7FFF_0000 +% @as(u32, @intCast(r * 29 + 3)),
+                4 => 0xA000_1000 +% @as(u32, @intCast((r * 41 + 19) % 1021)),
+                else => 0x1234_5000 +% @as(u32, @intCast(r * 17 + 1)),
+            };
+            host[(o * R + r) * I + inn] = base;
+        };
+        // Place unique max and min both in second pass (k >= 256, incl. R-1) and in tid >= 224
+        // (simdgroup 7 / upper tree half 128..255) so neither merge-loop nor tree truncation survives.
+        // Lane 0 puts small (<2^31) 5 at k=290 (tid=34, sg 1) in the same simdgroup as 0xFFFF_FFFE
+        // (k=306, tid=50, sg 1), and lane 1 has all other values <2^31 with max 0xFFFF_FFFC at tid=240
+        // (sg 7), so a signed max inside each simdgroup fails even when the cross-sg merge is unsigned.
+        host[(0 * R + (R - 1)) * I + 0] = 0xFFFF_FFFE;
+        host[(0 * R + 290) * I + 0] = 0x0000_0005; // tid=34 (sg 1), same sg as k=306 (tid=50)
+        host[(0 * R + 240) * I + 1] = 0xFFFF_FFFC; // tid=240 max (all other lane-1 values < 2^31)
+        host[(0 * R + 229) * I + 2] = 0x0000_0001; // tid=229 min
+        host[(1 * R + 248) * I + 0] = 0x0000_0003; // tid=248 min
+        host[(1 * R + 231) * I + 1] = 0xFFFF_FFF0; // tid=231 max
+        host[(1 * R + (R - 1)) * I + 2] = 0x0000_0002;
+        host[(1 * R + 250) * I + 2] = 0xFFFF_FFE0; // tid=250 max
+
+        const arr = m.mlx_array_new_data(@ptrCast(&host), &sh, 3, .uint32);
+        defer _ = m.mlx_array_free(arr);
+
+        for ([_]u32{ 0, 2, 3 }) |rop| {
+            const keepdims = (rop == 2);
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const rc = switch (rop) {
+                0 => m.mlx_sum_axis(&out, arr, 1, keepdims, s),
+                2 => m.mlx_max_axis(&out, arr, 1, keepdims, s),
+                3 => m.mlx_min_axis(&out, arr, 1, keepdims, s),
+                else => unreachable,
+            };
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+            try elemSlice3ExpectShape(out, if (keepdims) &.{ O, 1, I } else &.{ O, I });
+            const got = try elemSlice3EvalAndRead(u32, out, n_lanes);
+            for (0..O) |o| for (0..I) |inn| {
+                var sum_v: u32 = 0;
+                var max_v: u32 = 0;
+                var min_v: u32 = std.math.maxInt(u32);
+                for (0..R) |r| {
+                    const v = host[(o * R + r) * I + inn];
+                    sum_v +%= v;
+                    if (v > max_v) max_v = v;
+                    if (v < min_v) min_v = v;
+                }
+                const expected: u32 = switch (rop) {
+                    0 => sum_v,
+                    2 => max_v,
+                    3 => min_v,
+                    else => unreachable,
+                };
+                try std.testing.expectEqual(expected, got[o * I + inn]);
+            };
+        }
+    }
+
+    // 2. qs_reduce_axis_i64: >2^35 signed magnitudes (kills 32-bit truncation & unsigned max/min).
+    {
+        var host: [O * R * I]i64 = undefined;
+        for (0..O) |o| for (0..R) |r| for (0..I) |inn| {
+            const lane = o * I + inn;
+            const step: i64 = @as(i64, @intCast(r)) * 0x1_0001_0003 + @as(i64, @intCast(lane * 97 + 11));
+            host[(o * R + r) * I + inn] = switch (lane) {
+                0 => -0x500_0000_0000 + step, // all-negative lane
+                1 => 0x400_0000_0000 - step, // all-positive lane
+                2 => if ((r & 1) == 0) step else -step, // mixed sign
+                3 => -0x200_0000_0000 - @as(i64, @intCast((r * 53 + 7) % 1009)) * 0x1_0000_0001,
+                4 => 0x100_0000_0000 + @as(i64, @intCast((r * 61 + 3) % 797)) * 0x2_0000_0005,
+                else => @as(i64, @intCast(r)) * -0x3_0000_0007 + 0x150_0000_0000,
+            };
+        };
+        // Extreme values in second pass (k = R - 1, 257) and in tid >= 224 (upper tree half 128..255).
+        host[(0 * R + (R - 1)) * I + 0] = -0x001_0000_0001; // highest (least negative) in all-negative lane
+        host[(0 * R + 257) * I + 0] = -0x900_0000_0009; // lowest in all-negative lane
+        host[(0 * R + 240) * I + 1] = 0x900_0000_000B; // tid=240 max
+        host[(0 * R + 229) * I + 2] = -0x850_0000_0005; // tid=229 min
+        host[(1 * R + 248) * I + 0] = -0x880_0000_0007; // tid=248 min
+        host[(1 * R + 231) * I + 1] = 0x890_0000_0003; // tid=231 max
+        host[(1 * R + (R - 1)) * I + 2] = 0x900_0000_0007;
+        host[(1 * R + 250) * I + 2] = -0x810_0000_0003; // tid=250 min
+
+        const arr = m.mlx_array_new_data(@ptrCast(&host), &sh, 3, .int64);
+        defer _ = m.mlx_array_free(arr);
+
+        for ([_]u32{ 0, 2, 3 }) |rop| {
+            const keepdims = (rop == 3);
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const rc = switch (rop) {
+                0 => m.mlx_sum_axis(&out, arr, 1, keepdims, s),
+                2 => m.mlx_max_axis(&out, arr, 1, keepdims, s),
+                3 => m.mlx_min_axis(&out, arr, 1, keepdims, s),
+                else => unreachable,
+            };
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+            try elemSlice3ExpectShape(out, if (keepdims) &.{ O, 1, I } else &.{ O, I });
+            const got = try elemSlice3EvalAndRead(i64, out, n_lanes);
+            for (0..O) |o| for (0..I) |inn| {
+                var sum_v: i64 = 0;
+                var max_v: i64 = std.math.minInt(i64);
+                var min_v: i64 = std.math.maxInt(i64);
+                for (0..R) |r| {
+                    const v = host[(o * R + r) * I + inn];
+                    sum_v +%= v;
+                    if (v > max_v) max_v = v;
+                    if (v < min_v) min_v = v;
+                }
+                const expected: i64 = switch (rop) {
+                    0 => sum_v,
+                    2 => max_v,
+                    3 => min_v,
+                    else => unreachable,
+                };
+                try std.testing.expectEqual(expected, got[o * I + inn]);
+            };
+        }
+    }
+
+    // 3. qs_reduce_axis_u64: >2^63 values (kills signed i64 comparison and 32-bit truncation).
+    {
+        var host: [O * R * I]u64 = undefined;
+        for (0..O) |o| for (0..R) |r| for (0..I) |inn| {
+            const lane = o * I + inn;
+            const hi: u64 = (if ((lane & 1) == 0) @as(u64, 0x8000_0100) else @as(u64, 0x1000_0200)) +% @as(u64, @intCast(r * 19 + lane * 7));
+            const lo: u64 = 0x2000_0000 +% @as(u64, @intCast(r * 131 + lane * 43));
+            host[(o * R + r) * I + inn] = (hi << 32) | (lo & 0xFFFF_FFFF);
+        };
+        // Extreme values in second pass (k = R - 1, 257) and in tid >= 224 (upper tree half 128..255).
+        host[(0 * R + (R - 1)) * I + 0] = 0xFFFF_FFFF_FFFF_FFFA;
+        host[(0 * R + 257) * I + 0] = 0x0000_0000_0000_0009;
+        host[(0 * R + 240) * I + 1] = 0xFFFF_FFFF_FFFF_FFF0; // tid=240 max
+        host[(0 * R + 229) * I + 2] = 0x0000_0000_0000_0001; // tid=229 min
+        host[(1 * R + 248) * I + 0] = 0x0000_0000_0000_0004; // tid=248 min
+        host[(1 * R + (R - 1)) * I + 1] = 0x0000_0000_0000_0003;
+        host[(1 * R + 231) * I + 1] = 0xFFFF_FFFE_ABCD_EF01; // tid=231 max
+        host[(1 * R + 250) * I + 2] = 0xFFFF_FFFE_1234_5678; // tid=250 max
+
+        const arr = m.mlx_array_new_data(@ptrCast(&host), &sh, 3, .uint64);
+        defer _ = m.mlx_array_free(arr);
+
+        for ([_]u32{ 0, 2, 3 }) |rop| {
+            const keepdims = (rop == 0);
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const rc = switch (rop) {
+                0 => m.mlx_sum_axis(&out, arr, 1, keepdims, s),
+                2 => m.mlx_max_axis(&out, arr, 1, keepdims, s),
+                3 => m.mlx_min_axis(&out, arr, 1, keepdims, s),
+                else => unreachable,
+            };
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+            try elemSlice3ExpectShape(out, if (keepdims) &.{ O, 1, I } else &.{ O, I });
+            const got = try elemSlice3EvalAndRead(u64, out, n_lanes);
+            for (0..O) |o| for (0..I) |inn| {
+                var sum_v: u64 = 0;
+                var max_v: u64 = 0;
+                var min_v: u64 = std.math.maxInt(u64);
+                for (0..R) |r| {
+                    const v = host[(o * R + r) * I + inn];
+                    sum_v +%= v;
+                    if (v > max_v) max_v = v;
+                    if (v < min_v) min_v = v;
+                }
+                const expected: u64 = switch (rop) {
+                    0 => sum_v,
+                    2 => max_v,
+                    3 => min_v,
+                    else => unreachable,
+                };
+                try std.testing.expectEqual(expected, got[o * I + inn]);
+            };
+        }
+    }
+}
+
+test "gpu: #667 qs_elem_slice3 argmax_axis (bf16, i32) multi-pass + tie-break + negative exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const O: usize = 2;
+    const R: usize = 307; // > 256 so k += 256u second pass runs
+    const I: usize = 3;
+    const sh = [_]c_int{ O, R, I };
+    // Expected winning indices per lane (o*I + inn):
+    //   lane 0: unique max at R-1 (306, second pass off-by-one)
+    //   lane 1: all-negative lane, unique max at 257 (signed negative ordering + minInt(i32))
+    //   lane 2: same-thread tie across passes at 17 and 273 (17+256) -> lowest index 17 wins
+    //   lane 3: cross-thread tie with lower index on higher tid (200 on tid 200 vs 256 on tid 0)
+    //           -> lowest index 200 wins (kills tree tie-break deletion)
+    //   lane 4: unique max at 0
+    //   lane 5: unique max at 255 (last thread of first pass)
+    const expected_idx = [O * I]u32{ 306, 257, 17, 200, 0, 255 };
+
+    // 1. qs_argmax_axis_bf16
+    {
+        var host: [O * R * I]u16 = undefined;
+        for (0..O) |o| for (0..R) |r| for (0..I) |inn| {
+            const lane = o * I + inn;
+            const v: f32 = if (lane == 1)
+                -20.0 - @as(f32, @floatFromInt((r * 11 + 3) % 37)) * 0.25
+            else
+                -4.0 + @as(f32, @floatFromInt((r * 13 + lane * 5) % 29)) * 0.25;
+            host[(o * R + r) * I + inn] = qs.f32ToBf16(v);
+        };
+        host[(0 * R + 306) * I + 0] = qs.f32ToBf16(9.5);
+        host[(0 * R + 257) * I + 1] = qs.f32ToBf16(-1.25); // still negative, highest in lane 1
+        host[(0 * R + 17) * I + 2] = qs.f32ToBf16(12.25);
+        host[(0 * R + 273) * I + 2] = qs.f32ToBf16(12.25); // same-thread tie with 17 (17+256)
+        host[(1 * R + 200) * I + 0] = qs.f32ToBf16(14.5); // lower index on higher tid (200)
+        host[(1 * R + 256) * I + 0] = qs.f32ToBf16(14.5); // higher index on lower tid (0)
+        host[(1 * R + 0) * I + 1] = qs.f32ToBf16(11.0);
+        host[(1 * R + 255) * I + 2] = qs.f32ToBf16(10.75);
+
+        const arr = m.mlx_array_new_data(@ptrCast(&host), &sh, 3, .bfloat16);
+        defer _ = m.mlx_array_free(arr);
+
+        for ([_]bool{ false, true }) |keepdims| {
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_argmax_axis(&out, arr, 1, keepdims, s));
+            try elemSlice3ExpectShape(out, if (keepdims) &.{ O, 1, I } else &.{ O, I });
+            const got = try elemSlice3EvalAndRead(u32, out, O * I);
+            try std.testing.expectEqualSlices(u32, &expected_idx, got);
+        }
+
+        // Short-axis (R=7 < 256) check exercises idle-thread sentinel (0xFFFFFFFFu) handling.
+        const short_sh = [_]c_int{ 2, 7 };
+        const short_bf = [_]u16{
+            qs.f32ToBf16(-8.0), qs.f32ToBf16(-3.5), qs.f32ToBf16(-2.0), qs.f32ToBf16(-5.0), qs.f32ToBf16(-2.0), qs.f32ToBf16(-9.0), qs.f32ToBf16(-4.0),
+            qs.f32ToBf16(1.0),  qs.f32ToBf16(4.5),  qs.f32ToBf16(3.0),  qs.f32ToBf16(2.5),  qs.f32ToBf16(0.5),  qs.f32ToBf16(4.0),  qs.f32ToBf16(7.5),
+        };
+        const short_arr = m.mlx_array_new_data(@ptrCast(&short_bf), &short_sh, 2, .bfloat16);
+        defer _ = m.mlx_array_free(short_arr);
+        var short_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(short_out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argmax_axis(&short_out, short_arr, 1, false, s));
+        try elemSlice3ExpectShape(short_out, &.{2});
+        try std.testing.expectEqualSlices(u32, &.{ 2, 6 }, try elemSlice3EvalAndRead(u32, short_out, 2));
+    }
+
+    // 2. qs_argmax_axis_i32
+    {
+        var host: [O * R * I]i32 = undefined;
+        for (0..O) |o| for (0..R) |r| for (0..I) |inn| {
+            const lane = o * I + inn;
+            host[(o * R + r) * I + inn] = if (lane == 1)
+                -500_000 - @as(i32, @intCast((r * 19 + 7) % 1000))
+            else
+                -1000 + @as(i32, @intCast((r * 23 + lane * 11) % 700));
+        };
+        host[(0 * R + 306) * I + 0] = 50_000;
+        host[(0 * R + 0) * I + 1] = std.math.minInt(i32);
+        host[(0 * R + 257) * I + 1] = -42; // still negative, highest in lane 1
+        host[(0 * R + 17) * I + 2] = 77_777;
+        host[(0 * R + 273) * I + 2] = 77_777;
+        host[(1 * R + 200) * I + 0] = 88_888; // lower index on higher tid (200)
+        host[(1 * R + 256) * I + 0] = 88_888; // higher index on lower tid (0)
+        host[(1 * R + 0) * I + 1] = 66_666;
+        host[(1 * R + 255) * I + 2] = 55_555;
+
+        const arr = m.mlx_array_new_data(@ptrCast(&host), &sh, 3, .int32);
+        defer _ = m.mlx_array_free(arr);
+
+        for ([_]bool{ false, true }) |keepdims| {
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_argmax_axis(&out, arr, 1, keepdims, s));
+            try elemSlice3ExpectShape(out, if (keepdims) &.{ O, 1, I } else &.{ O, I });
+            const got = try elemSlice3EvalAndRead(u32, out, O * I);
+            try std.testing.expectEqualSlices(u32, &expected_idx, got);
+        }
+
+        // Short-axis (R=7 < 256) check exercises idle-thread sentinel (0xFFFFFFFFu) handling.
+        const short_sh = [_]c_int{ 2, 7 };
+        const short_i32 = [_]i32{
+            -900, -300, -100, -400, -100, -800, -500,
+            10,   45,   30,   25,   5,    40,   75,
+        };
+        const short_arr = m.mlx_array_new_data(@ptrCast(&short_i32), &short_sh, 2, .int32);
+        defer _ = m.mlx_array_free(short_arr);
+        var short_out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(short_out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_argmax_axis(&short_out, short_arr, 1, false, s));
+        try elemSlice3ExpectShape(short_out, &.{2});
+        try std.testing.expectEqualSlices(u32, &.{ 2, 6 }, try elemSlice3EvalAndRead(u32, short_out, 2));
+    }
+}
+
+test "gpu: #667 qs_elem_slice3 cum_axis (bf16, i32) multi-block cumsum + cummax exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const O: usize = 2;
+    const R: usize = 525; // > 512 (3 blocks: 0, 256, 512) so cross-block carry combining is exercised
+    const I: usize = 3;
+    const total = O * R * I;
+    const sh = [_]c_int{ O, R, I };
+
+    // 1. qs_cum_axis_bf16 (cumsum + cummax across all 4 reverse/inclusive combinations).
+    //    Quarter-integer inputs keep every f32 partial sum exact regardless of tree order,
+    //    while cumulative sums cross 256.0 where bf16 ULP=2.0 (killing truncating bf16 casts).
+    {
+        var host_sum: [total]u16 = undefined;
+        var host_max: [total]u16 = undefined;
+        const deltas = [_]f32{ 1.5, 0.25, 1.25, -0.5, 2.0, 0.75, 1.0 };
+        for (0..O) |o| for (0..R) |r| for (0..I) |inn| {
+            const lane = o * I + inn;
+            const d = deltas[(r * 3 + lane) % deltas.len];
+            host_sum[(o * R + r) * I + inn] = qs.f32ToBf16(d);
+            // Lane 1 is all-negative so exclusive cummax identity (-inf vs 0) is tested.
+            const mv: f32 = if (lane == 1)
+                -30.0 + @as(f32, @floatFromInt((r * 17 + 5) % 41)) * 0.5
+            else
+                -10.0 + @as(f32, @floatFromInt((r * 23 + lane * 13) % 53)) * 0.5;
+            host_max[(o * R + r) * I + inn] = qs.f32ToBf16(mv);
+        };
+        host_max[(0 * R + 0) * I + 0] = qs.f32ToBf16(20.5);
+        host_max[(0 * R + (R - 1)) * I + 0] = qs.f32ToBf16(24.0);
+        host_max[(1 * R + 270) * I + 2] = qs.f32ToBf16(31.25);
+
+        const arr_sum = m.mlx_array_new_data(@ptrCast(&host_sum), &sh, 3, .bfloat16);
+        defer _ = m.mlx_array_free(arr_sum);
+        const arr_max = m.mlx_array_new_data(@ptrCast(&host_max), &sh, 3, .bfloat16);
+        defer _ = m.mlx_array_free(arr_max);
+
+        for ([_]bool{ false, true }) |rev| for ([_]bool{ true, false }) |incl| {
+            // cumsum
+            {
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_cumsum_axis(&out, arr_sum, 1, rev, incl, m.mlx_optional_dtype.none(), s));
+                const got = try elemSlice3EvalAndRead(u16, out, total);
+                for (0..O) |o| for (0..I) |inn| {
+                    var acc: f32 = 0.0;
+                    for (0..R) |step| {
+                        const k = if (rev) (R - 1 - step) else step;
+                        const idx = (o * R + k) * I + inn;
+                        const x = qs.bf16ToF32(host_sum[idx]);
+                        const ref_f: f32 = if (incl) blk: {
+                            acc += x;
+                            break :blk acc;
+                        } else blk: {
+                            const prev = acc;
+                            acc += x;
+                            break :blk prev;
+                        };
+                        try std.testing.expectEqual(qs.f32ToBf16(ref_f), got[idx]);
+                    }
+                };
+            }
+            // cummax
+            {
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&out, arr_max, 1, rev, incl, s));
+                const got = try elemSlice3EvalAndRead(u16, out, total);
+                for (0..O) |o| for (0..I) |inn| {
+                    var acc: f32 = -std.math.inf(f32);
+                    for (0..R) |step| {
+                        const k = if (rev) (R - 1 - step) else step;
+                        const idx = (o * R + k) * I + inn;
+                        const x = qs.bf16ToF32(host_max[idx]);
+                        const ref_f: f32 = if (incl) blk: {
+                            acc = @max(acc, x);
+                            break :blk acc;
+                        } else blk: {
+                            const prev = acc;
+                            acc = @max(acc, x);
+                            break :blk prev;
+                        };
+                        try std.testing.expectEqual(qs.f32ToBf16(ref_f), got[idx]);
+                    }
+                };
+            }
+        };
+    }
+
+    // 2. qs_cum_axis_i32 (cumsum + cummax across all 4 reverse/inclusive combinations).
+    {
+        var host: [total]i32 = undefined;
+        for (0..O) |o| for (0..R) |r| for (0..I) |inn| {
+            const lane = o * I + inn;
+            host[(o * R + r) * I + inn] = if (lane == 1)
+                -9000 + @as(i32, @intCast((r * 31 + 11) % 500)) // all-negative lane (kills ident=0 on exclusive cummax)
+            else
+                -25 + @as(i32, @intCast((r * 19 + lane * 7) % 61));
+        };
+        host[(0 * R + 0) * I + 0] = 500;
+        host[(0 * R + (R - 1)) * I + 0] = 900;
+        host[(1 * R + 275) * I + 2] = 1200;
+
+        const arr = m.mlx_array_new_data(@ptrCast(&host), &sh, 3, .int32);
+        defer _ = m.mlx_array_free(arr);
+
+        for ([_]bool{ false, true }) |rev| for ([_]bool{ true, false }) |incl| {
+            // cumsum
+            {
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_cumsum_axis(&out, arr, 1, rev, incl, m.mlx_optional_dtype.none(), s));
+                const got = try elemSlice3EvalAndRead(i32, out, total);
+                for (0..O) |o| for (0..I) |inn| {
+                    var acc: i32 = 0;
+                    for (0..R) |step| {
+                        const k = if (rev) (R - 1 - step) else step;
+                        const idx = (o * R + k) * I + inn;
+                        const x = host[idx];
+                        const ref_v: i32 = if (incl) blk: {
+                            acc +%= x;
+                            break :blk acc;
+                        } else blk: {
+                            const prev = acc;
+                            acc +%= x;
+                            break :blk prev;
+                        };
+                        try std.testing.expectEqual(ref_v, got[idx]);
+                    }
+                };
+            }
+            // cummax
+            {
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&out, arr, 1, rev, incl, s));
+                const got = try elemSlice3EvalAndRead(i32, out, total);
+                for (0..O) |o| for (0..I) |inn| {
+                    var acc: i32 = std.math.minInt(i32);
+                    for (0..R) |step| {
+                        const k = if (rev) (R - 1 - step) else step;
+                        const idx = (o * R + k) * I + inn;
+                        const x = host[idx];
+                        const ref_v: i32 = if (incl) blk: {
+                            acc = @max(acc, x);
+                            break :blk acc;
+                        } else blk: {
+                            const prev = acc;
+                            acc = @max(acc, x);
+                            break :blk prev;
+                        };
+                        try std.testing.expectEqual(ref_v, got[idx]);
+                    }
+                };
+            }
+        };
+    }
+}

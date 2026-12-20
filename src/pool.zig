@@ -42,7 +42,6 @@ pub const DEFAULT_MAX_POOL_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB (pr
 pub const UNPOOLED_TRIM_FLOOR_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4 GiB hot transient floor preserved when trimming for >1 GiB allocs
 pub const BACKPRESSURE_MIN_ALLOC_BYTES: usize = 16 * 1024 * 1024; // Only apply GPU backpressure on >=16 MiB misses
 pub const MAX_BACKPRESSURE_WAITS: usize = 8; // Upper bound on backpressure waits per miss
-pub const DEFAULT_WARM_POOL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB default startup warmbuffer budget
 pub const WARM_PAGE_STRIDE: usize = 16 * 1024; // 16 KiB Apple Silicon VM page stride
 pub const UNPOOLED_CLASS: u8 = 0xFF;
 
@@ -145,44 +144,6 @@ const BucketEntry = struct {
     lru_seq: u64,
 };
 
-/// The pool cap from `QUICKSILVER_POOL_MAX_MB`, if set and valid.
-pub fn maxPoolBytesOverride() ?usize {
-    const env_p = std.c.getenv("QUICKSILVER_POOL_MAX_MB") orelse return null;
-    const span = std.mem.trim(u8, std.mem.span(env_p), " \t\r\n");
-    const mb = std.fmt.parseInt(usize, span, 10) catch return null;
-    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
-}
-
-fn resolveDefaultMaxPoolBytes() usize {
-    return maxPoolBytesOverride() orelse DEFAULT_MAX_POOL_BYTES;
-}
-
-/// Pure testable parser for `QUICKSILVER_WARM_POOL_MB`.
-/// - `null`, empty, or invalid string -> `DEFAULT_WARM_POOL_BYTES` (64 MiB).
-/// - `"0"` -> `0` (disables automatic startup warmbuffer).
-/// - Valid non-negative integer MiB -> saturating `mb * 1 MiB`.
-pub fn parseWarmPoolEnv(raw_opt: ?[]const u8) usize {
-    const raw = raw_opt orelse return DEFAULT_WARM_POOL_BYTES;
-    const span = std.mem.trim(u8, raw, " \t\r\n");
-    if (span.len == 0) return DEFAULT_WARM_POOL_BYTES;
-    const mb = std.fmt.parseInt(usize, span, 10) catch |err| switch (err) {
-        error.Overflow => {
-            for (span) |c| {
-                if (c < '0' or c > '9') return DEFAULT_WARM_POOL_BYTES;
-            }
-            return std.math.maxInt(usize);
-        },
-        else => return DEFAULT_WARM_POOL_BYTES,
-    };
-    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
-}
-
-/// Read `QUICKSILVER_WARM_POOL_MB` from the environment and return the warmbuffer byte budget.
-pub fn resolveDefaultWarmPoolBytes() usize {
-    const env_p = std.c.getenv("QUICKSILVER_WARM_POOL_MB") orelse return DEFAULT_WARM_POOL_BYTES;
-    return parseWarmPoolEnv(std.mem.span(env_p));
-}
-
 /// Fault every 16 KiB VM page of a host-visible unified-memory buffer so request #1 hits zero
 /// macOS zero-fill page faults.
 fn touchBufferPages(buf: buffer.Buffer) void {
@@ -253,7 +214,7 @@ pub const SlabPool = struct {
             .event = ev,
             .alloc_hold_ctx = alloc_hc,
             .is_heap_core = true,
-            .max_pool_bytes = resolveDefaultMaxPoolBytes(),
+            .max_pool_bytes = DEFAULT_MAX_POOL_BYTES,
         };
         return core;
     }
@@ -279,7 +240,7 @@ pub const SlabPool = struct {
             .queue = queue,
             .event = ev,
             .alloc_hold_ctx = alloc_hc,
-            .max_pool_bytes = resolveDefaultMaxPoolBytes(),
+            .max_pool_bytes = DEFAULT_MAX_POOL_BYTES,
         };
     }
 

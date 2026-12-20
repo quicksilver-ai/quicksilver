@@ -9,6 +9,7 @@
 //!   - Direct AMD RDNA 4 (GFX12: `gfx1200`/`gfx1201`, `/dev/kfd` HSA-AQL + HSACO, Wave32 WMMA v2)
 
 const std = @import("std");
+pub const catalog = @import("backend_catalog");
 const types = @import("../types.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
@@ -19,22 +20,33 @@ pub const BackendKind = enum(u8) {
     hip = 2,
     rdna4_hsa = 3, // Direct AMD RDNA 4 (GFX12: gfx1200/gfx1201) over /dev/kfd HSA AQL queues + HSACO
 
-    pub fn endpointName(self: BackendKind) []const u8 {
+    pub fn toCatalogKind(self: BackendKind) catalog.Kind {
         return switch (self) {
-            .metal => "metal",
-            .cuda => "cuda",
-            .hip => "hip",
-            .rdna4_hsa => "rdna4",
+            .metal => .metal,
+            .cuda => .cuda,
+            .hip => .hip,
+            .rdna4_hsa => .rdna4_hsa,
         };
+    }
+
+    pub fn fromCatalogKind(k: catalog.Kind) BackendKind {
+        return switch (k) {
+            .metal => .metal,
+            .cuda => .cuda,
+            .hip => .hip,
+            .rdna4_hsa => .rdna4_hsa,
+        };
+    }
+
+    pub fn endpointName(self: BackendKind) []const u8 {
+        return catalog.byKind(self.toCatalogKind()).shorthand;
     }
 
     /// Parse a canonical backend endpoint name (`"metal"`, `"cuda"`, `"hip"`, `"rdna4"`, `"rdna4_hsa"`).
     /// Explicitly rejects generic `"rdna"` and older `"rdna3"`.
     pub fn fromEndpointName(name: []const u8) ?BackendKind {
-        if (std.mem.eql(u8, name, "metal")) return .metal;
-        if (std.mem.eql(u8, name, "cuda")) return .cuda;
-        if (std.mem.eql(u8, name, "hip")) return .hip;
-        if (std.mem.eql(u8, name, "rdna4") or std.mem.eql(u8, name, "rdna4_hsa")) return .rdna4_hsa;
+        if (catalog.byShorthand(name)) |entry| return fromCatalogKind(entry.kind);
+        if (std.mem.eql(u8, name, "rdna4_hsa")) return .rdna4_hsa;
         return null;
     }
 };
@@ -335,7 +347,7 @@ pub fn defaultVTableChecked() Error!*const VTable {
         return getVTableChecked(.metal);
     }
     inline for (.{ .cuda, .rdna4_hsa, .hip }) |kind| {
-        if (registry.lookupRegistered(kind)) |vt| return vt;
+        if (try registry.lookupRegistered(kind)) |vt| return vt;
         if (registry.loadFailureError(kind)) |err| return err;
     }
     return &cuda.vtable;
