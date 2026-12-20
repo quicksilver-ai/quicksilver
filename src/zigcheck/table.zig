@@ -2184,6 +2184,20 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfig" },
+                .name = "typed",
+                .count = 1,
+                .reason = "CLI --model directory anchor for --use-generation-config",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfig" },
+                .name = "entry",
+                .count = 1,
+                .reason = "single-component generation_config.json inside CLI --model directory (supports HF Hub snapshot blob symlinks)",
+                .remover = "none: audited entry source",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/patch_probe.zig", .decl = "main" },
                 .name = "typed",
                 .count = 2,

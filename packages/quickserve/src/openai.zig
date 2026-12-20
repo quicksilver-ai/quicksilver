@@ -9,6 +9,7 @@
 //! - `POST /v1/completions` handler
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qe = @import("quickengine");
 const qst = @import("quickstream");
 const engine_host = @import("engine_host.zig");
@@ -22,6 +23,7 @@ pub const MAX_COMPLETION_LOGPROBS: u8 = 5;
 pub const MAX_UNBOUNDED_TOKENS: u32 = 1_048_576;
 pub const MAX_TOP_K_FALLBACK: u32 = 1_000_000;
 pub const MAX_REPETITION_PENALTY: f32 = 100.0;
+pub const MAX_GEN_CONFIG_BYTES: usize = 256 * 1024;
 
 pub const ErrorResponse = struct {
     status: std.http.Status,
@@ -36,15 +38,24 @@ pub const StreamOptions = struct {
     include_usage: bool = false,
 };
 
-pub const SamplingParams = struct {
+pub const SamplingDefaults = struct {
     temperature: f32 = 1.0,
     top_p: f32 = 1.0,
     top_k: u32 = 0,
     min_p: f32 = 0.0,
-    seed: ?u64 = null,
     presence_penalty: f32 = 0.0,
     frequency_penalty: f32 = 0.0,
     repetition_penalty: f32 = 1.0,
+};
+
+pub const GenConfigError = error{
+    InvalidJson,
+    InvalidValue,
+};
+
+pub const SamplingParams = struct {
+    defaults: SamplingDefaults = .{},
+    seed: ?u64 = null,
     stops: []const []const u8 = &.{},
     logit_bias: []const qe.Bias = &.{},
 };
@@ -312,22 +323,250 @@ pub const ParseOptionalU32Result = union(enum) {
     err: ErrorResponse,
 };
 
-pub fn parsePositiveMaxTokens(root: std.json.ObjectMap, field_name: []const u8) ParseOptionalU32Result {
+pub fn parsePositiveMaxTokens(root: std.json.ObjectMap, comptime field_name: []const u8) ParseOptionalU32Result {
     const v = root.get(field_name) orelse return .{ .ok = null };
     if (v == .null) return .{ .ok = null };
     const mt = parseU32(v) orelse return .{ .err = .{
         .status = .bad_request,
-        .message = "token limit must be a positive integer",
+        .message = "'" ++ field_name ++ "' must be a positive integer",
         .err_type = "invalid_request_error",
         .param = field_name,
     } };
     if (mt == 0) return .{ .err = .{
         .status = .bad_request,
-        .message = "token limit must be >= 1",
+        .message = "'" ++ field_name ++ "' must be >= 1",
         .err_type = "invalid_request_error",
         .param = field_name,
     } };
     return .{ .ok = mt };
+}
+
+/// Single-owner validation for the 7 defaultable sampling fields shared by both HTTP
+/// request parsing (`parseSamplingParams`) and `<model_dir>/generation_config.json`.
+pub fn parseSamplingDefaultsFields(
+    root: std.json.ObjectMap,
+    vocab_size: u32,
+    out: *SamplingDefaults,
+) ?ErrorResponse {
+    // temperature
+    if (root.get("temperature")) |v| {
+        if (v != .null) {
+            const t = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'temperature' must be a finite number >= 0",
+                .err_type = "invalid_request_error",
+                .param = "temperature",
+            };
+            if (t < 0.0) return .{
+                .status = .bad_request,
+                .message = "'temperature' must be >= 0",
+                .err_type = "invalid_request_error",
+                .param = "temperature",
+            };
+            out.temperature = t;
+        }
+    }
+
+    // top_p
+    if (root.get("top_p")) |v| {
+        if (v != .null) {
+            const tp = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'top_p' must be a finite number in (0, 1]",
+                .err_type = "invalid_request_error",
+                .param = "top_p",
+            };
+            if (tp <= 0.0 or tp > 1.0) return .{
+                .status = .bad_request,
+                .message = "'top_p' must be in (0, 1]",
+                .err_type = "invalid_request_error",
+                .param = "top_p",
+            };
+            out.top_p = tp;
+        }
+    }
+
+    // top_k
+    if (root.get("top_k")) |v| {
+        if (v != .null) {
+            const tk = parseU32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'top_k' must be a non-negative integer",
+                .err_type = "invalid_request_error",
+                .param = "top_k",
+            };
+            const max_tk: u32 = if (vocab_size > 0) vocab_size else MAX_TOP_K_FALLBACK;
+            if (tk > max_tk) return .{
+                .status = .bad_request,
+                .message = "'top_k' exceeds maximum allowed value",
+                .err_type = "invalid_request_error",
+                .param = "top_k",
+            };
+            out.top_k = tk;
+        }
+    }
+
+    // min_p
+    if (root.get("min_p")) |v| {
+        if (v != .null) {
+            const mp = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'min_p' must be a finite number in [0, 1]",
+                .err_type = "invalid_request_error",
+                .param = "min_p",
+            };
+            if (mp < 0.0 or mp > 1.0) return .{
+                .status = .bad_request,
+                .message = "'min_p' must be in [0, 1]",
+                .err_type = "invalid_request_error",
+                .param = "min_p",
+            };
+            out.min_p = mp;
+        }
+    }
+
+    // penalties
+    if (root.get("presence_penalty")) |v| {
+        if (v != .null) {
+            const p = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'presence_penalty' must be a number in [-2, 2]",
+                .err_type = "invalid_request_error",
+                .param = "presence_penalty",
+            };
+            if (p < -2.0 or p > 2.0) return .{
+                .status = .bad_request,
+                .message = "'presence_penalty' must be in [-2, 2]",
+                .err_type = "invalid_request_error",
+                .param = "presence_penalty",
+            };
+            out.presence_penalty = p;
+        }
+    }
+    if (root.get("frequency_penalty")) |v| {
+        if (v != .null) {
+            const p = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'frequency_penalty' must be a number in [-2, 2]",
+                .err_type = "invalid_request_error",
+                .param = "frequency_penalty",
+            };
+            if (p < -2.0 or p > 2.0) return .{
+                .status = .bad_request,
+                .message = "'frequency_penalty' must be in [-2, 2]",
+                .err_type = "invalid_request_error",
+                .param = "frequency_penalty",
+            };
+            out.frequency_penalty = p;
+        }
+    }
+    if (root.get("repetition_penalty")) |v| {
+        if (v != .null) {
+            const p = parseF32(v) orelse return .{
+                .status = .bad_request,
+                .message = "'repetition_penalty' must be a positive number",
+                .err_type = "invalid_request_error",
+                .param = "repetition_penalty",
+            };
+            if (p <= 0.0 or p > MAX_REPETITION_PENALTY) return .{
+                .status = .bad_request,
+                .message = "'repetition_penalty' must be in (0, 100]",
+                .err_type = "invalid_request_error",
+                .param = "repetition_penalty",
+            };
+            out.repetition_penalty = p;
+        }
+    }
+    return null;
+}
+
+/// Check whether startup `SamplingDefaults` require a capability not declared by `caps`
+/// (e.g. non-neutral penalties on an engine without `Caps.penalties`).
+pub fn checkDefaultsAgainstCaps(caps: qe.Caps, defaults: SamplingDefaults) ?qe.Verdict {
+    const probe_req: qe.Request = .{
+        .prompt = .{},
+        .max_tokens = 1,
+        .sampling = .{
+            .temperature = defaults.temperature,
+            .top_p = defaults.top_p,
+            .top_k = defaults.top_k,
+            .min_p = defaults.min_p,
+            .repeat_penalty = defaults.repetition_penalty,
+            .frequency_penalty = defaults.frequency_penalty,
+            .presence_penalty = defaults.presence_penalty,
+        },
+    };
+    return qe.refusal(caps, qe.needs(&probe_req));
+}
+
+/// Parse HuggingFace `generation_config.json` bytes into validated `SamplingDefaults`.
+/// Applies the exact same bounds as HTTP request validation, maps `do_sample: false`
+/// to `temperature = 0.0`, and fails closed on malformed JSON or invalid sampling values.
+/// When `bad_param_out` is non-null and `error.InvalidValue` is returned, it receives the
+/// offending field name (e.g. `"temperature"`, `"do_sample"`).
+pub fn parseGenerationConfigJson(
+    arena: Allocator,
+    json_bytes: []const u8,
+    vocab_size: u32,
+    bad_param_out: ?*?[]const u8,
+) (GenConfigError || Allocator.Error)!SamplingDefaults {
+    if (bad_param_out) |p| p.* = null;
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, json_bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return error.InvalidJson,
+    };
+
+    var out: SamplingDefaults = .{};
+    if (parseSamplingDefaultsFields(root, vocab_size, &out)) |err_resp| {
+        if (bad_param_out) |p| p.* = err_resp.param;
+        return error.InvalidValue;
+    }
+
+    if (root.get("do_sample")) |v| {
+        switch (v) {
+            .bool => |b| if (!b) {
+                out.temperature = 0.0;
+            },
+            .null => {},
+            else => {
+                if (bad_param_out) |p| p.* = "do_sample";
+                return error.InvalidValue;
+            },
+        }
+    }
+    return out;
+}
+
+/// Load and validate `<model_dir>/generation_config.json` via `fsopen` (`--use-generation-config`).
+/// Follows a single-component symlink inside `model_dir` (for HuggingFace Hub snapshot caches)
+/// and fails closed on a missing file, a dangling symlink, a file exceeding `MAX_GEN_CONFIG_BYTES`,
+/// malformed JSON, or invalid sampling values.
+pub fn loadGenerationConfig(
+    allocator: Allocator,
+    model_dir: []const u8,
+    vocab_size: u32,
+    bad_param_out: ?*?[]const u8,
+) !SamplingDefaults {
+    if (bad_param_out) |p| p.* = null;
+    var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
+        .source = .typed,
+        .max_bytes = 0,
+    });
+    defer dir.close();
+
+    const raw = try fsopen.readAlloc(allocator, dir.fd, "generation_config.json", .{
+        .source = .entry,
+        .max_bytes = MAX_GEN_CONFIG_BYTES,
+    });
+    defer allocator.free(raw);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    return parseGenerationConfigJson(arena_state.allocator(), raw, vocab_size, bad_param_out);
 }
 
 pub const ParseSamplingResult = union(enum) {
@@ -339,84 +578,11 @@ pub fn parseSamplingParams(
     arena: Allocator,
     root: std.json.ObjectMap,
     vocab_size: u32,
+    defaults: SamplingDefaults,
 ) Allocator.Error!ParseSamplingResult {
-    var out: SamplingParams = .{};
-
-    // temperature
-    if (root.get("temperature")) |v| {
-        if (v != .null) {
-            const t = parseF32(v) orelse return .{ .err = .{
-                .status = .bad_request,
-                .message = "'temperature' must be a finite number >= 0",
-                .err_type = "invalid_request_error",
-                .param = "temperature",
-            } };
-            if (t < 0.0) return .{ .err = .{
-                .status = .bad_request,
-                .message = "'temperature' must be >= 0",
-                .err_type = "invalid_request_error",
-                .param = "temperature",
-            } };
-            out.temperature = t;
-        }
-    }
-
-    // top_p
-    if (root.get("top_p")) |v| {
-        if (v != .null) {
-            const tp = parseF32(v) orelse return .{ .err = .{
-                .status = .bad_request,
-                .message = "'top_p' must be a finite number in (0, 1]",
-                .err_type = "invalid_request_error",
-                .param = "top_p",
-            } };
-            if (tp <= 0.0 or tp > 1.0) return .{ .err = .{
-                .status = .bad_request,
-                .message = "'top_p' must be in (0, 1]",
-                .err_type = "invalid_request_error",
-                .param = "top_p",
-            } };
-            out.top_p = tp;
-        }
-    }
-
-    // top_k
-    if (root.get("top_k")) |v| {
-        if (v != .null) {
-            const tk = parseU32(v) orelse return .{ .err = .{
-                .status = .bad_request,
-                .message = "'top_k' must be a non-negative integer",
-                .err_type = "invalid_request_error",
-                .param = "top_k",
-            } };
-            const max_tk: u32 = if (vocab_size > 0) vocab_size else MAX_TOP_K_FALLBACK;
-            if (tk > max_tk) return .{ .err = .{
-                .status = .bad_request,
-                .message = "'top_k' exceeds maximum allowed value",
-                .err_type = "invalid_request_error",
-                .param = "top_k",
-            } };
-            out.top_k = tk;
-        }
-    }
-
-    // min_p
-    if (root.get("min_p")) |v| {
-        if (v != .null) {
-            const mp = parseF32(v) orelse return .{ .err = .{
-                .status = .bad_request,
-                .message = "'min_p' must be a finite number in [0, 1]",
-                .err_type = "invalid_request_error",
-                .param = "min_p",
-            } };
-            if (mp < 0.0 or mp > 1.0) return .{ .err = .{
-                .status = .bad_request,
-                .message = "'min_p' must be in [0, 1]",
-                .err_type = "invalid_request_error",
-                .param = "min_p",
-            } };
-            out.min_p = mp;
-        }
+    var out: SamplingParams = .{ .defaults = defaults };
+    if (parseSamplingDefaultsFields(root, vocab_size, &out.defaults)) |err| {
+        return .{ .err = err };
     }
 
     // seed
@@ -428,59 +594,6 @@ pub fn parseSamplingParams(
                 .err_type = "invalid_request_error",
                 .param = "seed",
             } };
-        }
-    }
-
-    // penalties
-    if (root.get("presence_penalty")) |v| {
-        if (v != .null) {
-            const p = parseF32(v) orelse return .{ .err = .{
-                .status = .bad_request,
-                .message = "'presence_penalty' must be a number in [-2, 2]",
-                .err_type = "invalid_request_error",
-                .param = "presence_penalty",
-            } };
-            if (p < -2.0 or p > 2.0) return .{ .err = .{
-                .status = .bad_request,
-                .message = "'presence_penalty' must be in [-2, 2]",
-                .err_type = "invalid_request_error",
-                .param = "presence_penalty",
-            } };
-            out.presence_penalty = p;
-        }
-    }
-    if (root.get("frequency_penalty")) |v| {
-        if (v != .null) {
-            const p = parseF32(v) orelse return .{ .err = .{
-                .status = .bad_request,
-                .message = "'frequency_penalty' must be a number in [-2, 2]",
-                .err_type = "invalid_request_error",
-                .param = "frequency_penalty",
-            } };
-            if (p < -2.0 or p > 2.0) return .{ .err = .{
-                .status = .bad_request,
-                .message = "'frequency_penalty' must be in [-2, 2]",
-                .err_type = "invalid_request_error",
-                .param = "frequency_penalty",
-            } };
-            out.frequency_penalty = p;
-        }
-    }
-    if (root.get("repetition_penalty")) |v| {
-        if (v != .null) {
-            const p = parseF32(v) orelse return .{ .err = .{
-                .status = .bad_request,
-                .message = "'repetition_penalty' must be a positive number",
-                .err_type = "invalid_request_error",
-                .param = "repetition_penalty",
-            } };
-            if (p <= 0.0 or p > MAX_REPETITION_PENALTY) return .{ .err = .{
-                .status = .bad_request,
-                .message = "'repetition_penalty' must be in (0, 100]",
-                .err_type = "invalid_request_error",
-                .param = "repetition_penalty",
-            } };
-            out.repetition_penalty = p;
         }
     }
 
@@ -653,6 +766,7 @@ pub fn parseCompletionRequest(
     body: []const u8,
     served_model: []const u8,
     vocab_size: u32,
+    defaults: SamplingDefaults,
 ) Allocator.Error!ParseCompletionResult {
     const root = switch (parseJsonObject(arena, body)) {
         .ok => |obj| obj,
@@ -775,7 +889,7 @@ pub fn parseCompletionRequest(
         .err => |e| return .{ .err = e },
     };
 
-    out.sampling = switch (try parseSamplingParams(arena, root, vocab_size)) {
+    out.sampling = switch (try parseSamplingParams(arena, root, vocab_size, defaults)) {
         .ok => |sp| sp,
         .err => |e| return .{ .err = e },
     };
@@ -872,15 +986,15 @@ pub const ActiveGeneration = struct {
             .prompt = qe.span(u32, prompt_tokens),
             .max_tokens = max_tokens,
             .sampling = .{
-                .temperature = sampling.temperature,
-                .top_p = sampling.top_p,
-                .top_k = sampling.top_k,
-                .min_p = sampling.min_p,
+                .temperature = sampling.defaults.temperature,
+                .top_p = sampling.defaults.top_p,
+                .top_k = sampling.defaults.top_k,
+                .min_p = sampling.defaults.min_p,
                 .seed = sampling.seed orelse 0,
                 .seeded = sampling.seed != null,
-                .repeat_penalty = sampling.repetition_penalty,
-                .frequency_penalty = sampling.frequency_penalty,
-                .presence_penalty = sampling.presence_penalty,
+                .repeat_penalty = sampling.defaults.repetition_penalty,
+                .frequency_penalty = sampling.defaults.frequency_penalty,
+                .presence_penalty = sampling.defaults.presence_penalty,
                 .logit_bias = qe.span(qe.Bias, sampling.logit_bias),
             },
             .eos = host.info.eos,
@@ -1299,9 +1413,10 @@ pub fn handleCompletions(
     host: *engine_host.EngineHost,
     tok: *const tokenizer.Tokenizer,
     body: []const u8,
+    defaults: SamplingDefaults,
     tracker: ?InflightTracker,
 ) void {
-    const parsed_res = parseCompletionRequest(arena, body, host.servedModelName(), host.info.vocab_size) catch {
+    const parsed_res = parseCompletionRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
         respondError(req, arena, .{
             .status = .internal_server_error,
             .message = "out of memory parsing request",

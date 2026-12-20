@@ -20,6 +20,7 @@ pub const USAGE =
     \\  --max-connections <u32>     Max concurrent HTTP connections (default: 32)
     \\  --max-body-bytes <usize>    Max HTTP request body bytes (default: 4194304)
     \\  --chat-template <path>      Optional Jinja chat template file override
+    \\  --use-generation-config     Load default sampling params from <model>/generation_config.json
     \\  --api-key <secret>          Optional Bearer API key required on /v1/* routes
     \\  -h, --help                  Show this help and exit 0
     \\
@@ -36,6 +37,7 @@ pub const CliArgs = struct {
     max_connections: u32 = http_server.DEFAULT_MAX_CONNECTIONS,
     max_body_bytes: usize = http_server.DEFAULT_MAX_BODY_BYTES,
     chat_template_path: ?[]const u8 = null,
+    use_generation_config: bool = false,
     api_key: ?[]const u8 = null,
     help: bool = false,
 };
@@ -61,6 +63,7 @@ pub fn parseArgs(args: []const []const u8) ParseError!CliArgs {
     var seen_max_conn = false;
     var seen_max_body = false;
     var seen_template = false;
+    var seen_gen_config = false;
     var seen_api_key = false;
 
     var i: usize = 0;
@@ -69,6 +72,12 @@ pub fn parseArgs(args: []const []const u8) ParseError!CliArgs {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             out.help = true;
             return out;
+        }
+        if (std.mem.eql(u8, arg, "--use-generation-config")) {
+            if (seen_gen_config) return error.DuplicateFlag;
+            seen_gen_config = true;
+            out.use_generation_config = true;
+            continue;
         }
         if (!std.mem.startsWith(u8, arg, "--")) {
             return error.UnexpectedPositional;

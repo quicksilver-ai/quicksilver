@@ -28,6 +28,7 @@ pub const ServerConfig = struct {
     max_connections: u32 = DEFAULT_MAX_CONNECTIONS,
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
     api_key: ?[]const u8 = null,
+    sampling_defaults: openai.SamplingDefaults = .{},
 };
 
 const InflightEntry = struct {
@@ -377,7 +378,7 @@ pub const HttpServer = struct {
                 return;
             }
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
-            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.tracker());
+            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker());
             return;
         }
 
@@ -401,7 +402,7 @@ pub const HttpServer = struct {
                 return;
             }
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
-            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.tracker());
+            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker());
             return;
         }
 
