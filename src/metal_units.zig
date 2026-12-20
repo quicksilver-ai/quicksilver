@@ -179,8 +179,8 @@ fn kgLlmMathMode(m: kg_llm.UnitMathMode) MathMode {
 
 /// Single authoritative table of all static Metal compilation units.
 /// Slice 2 adds `.fast` precompilation for all 5 dual-mode units and registers all 5
-/// `quickgroup_elem` units (24 entries total across 19 units), routing all static production
-/// call sites through this table.
+/// `quickgroup_elem` units (28 entries total across 23 units including `quickgroup_attn`),
+/// routing all static production call sites through this table.
 pub const units = [_]Unit{
     .{
         .id = .qs_nax_ops,

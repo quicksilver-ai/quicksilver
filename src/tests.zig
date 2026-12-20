@@ -7723,9 +7723,11 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         if (@intFromEnum(mu.MathMode.mlx_safe) != @intFromEnum(qs.types.MathMode.mlx_safe)) @compileError("mlx_safe mode mismatch");
     }
 
+    // Single-owner table entry count holds regardless of -Dprecompile-metal.
+    try std.testing.expectEqual(@as(usize, 28), mu.expectedPrecompiledEntryCount());
+
     // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
     if (qs.backend.metal.precompiledMetallibBytes(mu.units[0].name) != null) {
-        try std.testing.expectEqual(@as(usize, 24), mu.expectedPrecompiledEntryCount());
         for (mu.units) |u| {
             if (u.aot != .precompiled) continue;
             const bytes = qs.backend.metal.precompiledMetallibBytes(u.name) orelse {
