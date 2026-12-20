@@ -17,6 +17,8 @@ const CoreModulesOpts = struct {
     optimize: std.builtin.OptimizeMode,
     sanitize_thread: ?bool = null,
     test_probes: bool = false,
+    build_test_root: bool = false,
+    build_qs_aot: bool = false,
     precompile: bool = false,
     /// When true, registers public named modules (`quicksilver`, `op_contract`, `qsenv`,
     /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`, `metal_units`) via `b.addModule` for R0 and dependency consumers.
@@ -25,6 +27,7 @@ const CoreModulesOpts = struct {
 
 const CoreModules = struct {
     root: *std.Build.Module,
+    test_root: *std.Build.Module,
     fsopen: *std.Build.Module,
     qsenv: *std.Build.Module,
     quickformats: *std.Build.Module,
@@ -45,84 +48,8 @@ const CoreModules = struct {
     precompile_step: ?*std.Build.Step,
     qs_metal_c: *std.Build.Module,
     precompiled_metallibs: *std.Build.Module,
+    qs_metal_objc_flags: []const []const u8,
 };
-
-fn createMetalUnitsModule(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    kg_elem_mod: *std.Build.Module,
-    kg_llm_mod: *std.Build.Module,
-    kg_ops_mod: *std.Build.Module,
-    kg_common_smoke_msl: *std.Build.Module,
-    kg_formats_msl: *std.Build.Module,
-    export_module: bool,
-) *std.Build.Module {
-    const create_opts: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("src/metal_units.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
-            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
-            .{ .name = "quickgroup_ops", .module = kg_ops_mod },
-            .{ .name = "quickgroup_common_smoke_msl", .module = kg_common_smoke_msl },
-            .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl },
-        },
-    };
-    return if (export_module)
-        b.addModule("metal_units", create_opts)
-    else
-        b.createModule(create_opts);
-}
-
-fn createQsAotExe(b: *std.Build) *std.Build.Step.Compile {
-    const host = b.graph.host;
-    const kg_hdr_host = b.createModule(.{
-        .root_source_file = b.path("packages/groups/common/header.zig"),
-        .target = host,
-        .optimize = .ReleaseFast,
-    });
-    const kg_smoke_host = b.createModule(.{
-        .root_source_file = b.path("packages/groups/common/smoke_msl.zig"),
-        .target = host,
-        .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
-    });
-    const kg_formats_host = b.createModule(.{
-        .root_source_file = b.path("packages/groups/formats/msl.zig"),
-        .target = host,
-        .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
-    });
-    const kg_elem_host = b.createModule(.{
-        .root_source_file = b.path("packages/groups/elem/root.zig"),
-        .target = host,
-        .optimize = .ReleaseFast,
-    });
-    const kg_llm_host = b.createModule(.{
-        .root_source_file = b.path("packages/groups/llm/root.zig"),
-        .target = host,
-        .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
-    });
-    const kg_ops_host = b.createModule(.{
-        .root_source_file = b.path("packages/groups/ops/root.zig"),
-        .target = host,
-        .optimize = .ReleaseFast,
-    });
-    const metal_units_host = createMetalUnitsModule(b, host, .ReleaseFast, kg_elem_host, kg_llm_host, kg_ops_host, kg_smoke_host, kg_formats_host, false);
-    const aot_mod = b.createModule(.{
-        .root_source_file = b.path("scripts/qs_aot.zig"),
-        .target = host,
-        .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "metal_units", .module = metal_units_host }},
-    });
-    return b.addExecutable(.{
-        .name = "qs-aot",
-        .root_module = aot_mod,
-    });
-}
 
 /// Single authoritative owner of the Quicksilver module graph.
 /// Every core target (R0, TSan, host fusion, negative compile checks) and every external
@@ -159,16 +86,14 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         b.createModule(op_contract_create);
 
-    const qsenv_create: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("packages/qsenv/src/qsenv.zig"),
+    const qsenv_dep = b.dependency("qsenv", .{
         .target = opts.target,
         .optimize = opts.optimize,
-        .link_libc = true,
-    };
-    const qsenv_mod = if (opts.export_modules)
-        b.addModule("qsenv", qsenv_create)
-    else
-        b.createModule(qsenv_create);
+    });
+    const qsenv_mod = qsenv_dep.module("qsenv");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("qsenv"), qsenv_mod) catch @panic("OOM");
+    }
 
     const qf_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
@@ -182,17 +107,12 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         b.createModule(qf_create);
 
-    const kg_common_hdr_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/common/header.zig"),
+    const kg_common_dep = b.dependency("quickgroup_common", .{
         .target = opts.target,
         .optimize = opts.optimize,
     });
-    const kg_common_smoke_msl_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/common/smoke_msl.zig"),
-        .target = opts.target,
-        .optimize = opts.optimize,
-        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
-    });
+    const kg_common_hdr_mod = kg_common_dep.module("quickgroup_common_header");
+    const kg_common_smoke_msl_mod = kg_common_dep.module("quickgroup_common_smoke_msl");
     const kg_formats_msl_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/formats/msl.zig"),
         .target = opts.target,
@@ -231,17 +151,22 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         b.createModule(kg_ops_create);
 
-    const metal_units_mod = createMetalUnitsModule(
-        b,
-        opts.target,
-        opts.optimize,
-        kg_elem_mod,
-        kg_llm_mod,
-        kg_ops_mod,
-        kg_common_smoke_msl_mod,
-        kg_formats_msl_mod,
-        opts.export_modules,
-    );
+    const metal_units_create: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("src/metal_units.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
+            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "quickgroup_ops", .module = kg_ops_mod },
+            .{ .name = "quickgroup_common_smoke_msl", .module = kg_common_smoke_msl_mod },
+            .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl_mod },
+        },
+    };
+    const metal_units_mod = if (opts.export_modules)
+        b.addModule("metal_units", metal_units_create)
+    else
+        b.createModule(metal_units_create);
 
     const tc = b.addTranslateC(.{
         .root_source_file = b.path("src/c/qs_metal.h"),
@@ -253,11 +178,64 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     }
     const qs_metal_c_mod = tc.createModule();
 
-    var qs_aot_exe_opt: ?*std.Build.Step.Compile = null;
+    const want_precompile = opts.precompile and opts.target.result.os.tag == .macos;
+    const qs_aot_exe_opt: ?*std.Build.Step.Compile = if (want_precompile or opts.build_qs_aot) blk: {
+        const host = b.graph.host;
+        const kg_common_host_dep = b.dependency("quickgroup_common", .{
+            .target = host,
+            .optimize = .ReleaseFast,
+        });
+        const kg_hdr_host = kg_common_host_dep.module("quickgroup_common_header");
+        const kg_smoke_host = kg_common_host_dep.module("quickgroup_common_smoke_msl");
+        const kg_formats_host = b.createModule(.{
+            .root_source_file = b.path("packages/groups/formats/msl.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+        });
+        const kg_elem_host = b.createModule(.{
+            .root_source_file = b.path("packages/groups/elem/root.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+        });
+        const kg_llm_host = b.createModule(.{
+            .root_source_file = b.path("packages/groups/llm/root.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+        });
+        const kg_ops_host = b.createModule(.{
+            .root_source_file = b.path("packages/groups/ops/root.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+        });
+        const metal_units_host = b.createModule(.{
+            .root_source_file = b.path("src/metal_units.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "quickgroup_elem", .module = kg_elem_host },
+                .{ .name = "quickgroup_llm", .module = kg_llm_host },
+                .{ .name = "quickgroup_ops", .module = kg_ops_host },
+                .{ .name = "quickgroup_common_smoke_msl", .module = kg_smoke_host },
+                .{ .name = "quickgroup_formats_msl", .module = kg_formats_host },
+            },
+        });
+        const aot_mod = b.createModule(.{
+            .root_source_file = b.path("scripts/qs_aot.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "metal_units", .module = metal_units_host }},
+        });
+        break :blk b.addExecutable(.{
+            .name = "qs-aot",
+            .root_module = aot_mod,
+        });
+    } else null;
+
     var precompile_step_opt: ?*std.Build.Step = null;
-    const precompiled_mod = if (opts.precompile and opts.target.result.os.tag == .macos) blk: {
-        const qs_aot_exe = createQsAotExe(b);
-        qs_aot_exe_opt = qs_aot_exe;
+    const precompiled_mod = if (want_precompile) blk: {
+        const qs_aot_exe = qs_aot_exe_opt.?;
 
         // Step 1: always-run fail-closed toolchain identity (verifies even on cache hits;
         // writes deterministic base_record.txt using separate (dev,ino,size,ctime) hash cache).
@@ -343,22 +321,65 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
 
     root_mod.addIncludePath(b.path("src/c"));
     root_mod.addIncludePath(b.path("packages/quickdevice/src/c"));
+    const qs_metal_objc_flags: []const []const u8 = if (opts.target.result.os.tag == .macos)
+        quickdevice_build.objcFlagsForDep(b, qdev_dep, opts.test_probes)
+    else
+        &.{};
     if (opts.target.result.os.tag == .macos) {
         root_mod.addCSourceFile(.{
             .file = b.path("src/c/qs_metal.m"),
-            .flags = quickdevice_build.objcFlags(
-                b,
-                b.root,
-                "packages/quickdevice/src/c/qs_no_env.h",
-                opts.test_probes,
-            ),
+            .flags = qs_metal_objc_flags,
         });
         root_mod.linkFramework("Metal", .{});
         root_mod.linkFramework("Foundation", .{});
     }
 
+    const test_root_mod: *std.Build.Module = if (opts.build_test_root) blk: {
+        const tc_test = b.addTranslateC(.{
+            .root_source_file = b.path("src/c/qs_metal.h"),
+            .target = opts.target,
+            .optimize = opts.optimize,
+        });
+        tc_test.defineCMacro("QS_ENABLE_TEST_PROBES", "1");
+        const qs_metal_c_test = tc_test.createModule();
+
+        const mod = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = opts.target,
+            .optimize = opts.optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = fsopen_mod },
+                .{ .name = "qsenv", .module = qsenv_mod },
+                .{ .name = "quickformats", .module = qf_mod },
+                .{ .name = "cabi_error", .module = cabi_error_mod },
+                .{ .name = "op_contract", .module = op_contract_mod },
+                .{ .name = "devmatch", .module = devmatch_mod },
+                .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+                .{ .name = "quickgroup_elem", .module = kg_elem_mod },
+                .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+                .{ .name = "quickgroup_ops", .module = kg_ops_mod },
+                .{ .name = "metal_units", .module = metal_units_mod },
+                .{ .name = "qs_metal_c", .module = qs_metal_c_test },
+                .{ .name = "precompiled_metallibs", .module = precompiled_mod },
+            },
+        });
+        mod.addIncludePath(b.path("src/c"));
+        mod.addIncludePath(b.path("packages/quickdevice/src/c"));
+        if (opts.target.result.os.tag == .macos) {
+            mod.addCSourceFile(.{
+                .file = b.path("src/c/qs_metal.m"),
+                .flags = quickdevice_build.objcFlagsForDep(b, qdev_dep, true),
+            });
+            mod.linkFramework("Metal", .{});
+            mod.linkFramework("Foundation", .{});
+        }
+        break :blk mod;
+    } else root_mod;
+
     return .{
         .root = root_mod,
+        .test_root = test_root_mod,
         .fsopen = fsopen_mod,
         .qsenv = qsenv_mod,
         .quickformats = qf_mod,
@@ -379,63 +400,8 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .precompile_step = precompile_step_opt,
         .qs_metal_c = qs_metal_c_mod,
         .precompiled_metallibs = precompiled_mod,
+        .qs_metal_objc_flags = qs_metal_objc_flags,
     };
-}
-
-/// Derives the test-probe-enabled `quicksilver` root module from `core`, reusing every
-/// leaf module (including `quickformats`, `quickgroup_*`, `metal_units`, and `precompiled_metallibs`)
-/// so there is only one module instance per file across the entire build graph and AOT runs once.
-fn createTestRootModule(
-    b: *std.Build,
-    core: CoreModules,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-) *std.Build.Module {
-    const tc = b.addTranslateC(.{
-        .root_source_file = b.path("src/c/qs_metal.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    tc.defineCMacro("QS_ENABLE_TEST_PROBES", "1");
-    const qs_metal_c_test = tc.createModule();
-
-    const root_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = core.fsopen },
-            .{ .name = "qsenv", .module = core.qsenv },
-            .{ .name = "quickformats", .module = core.quickformats },
-            .{ .name = "cabi_error", .module = core.cabi_error },
-            .{ .name = "op_contract", .module = core.op_contract },
-            .{ .name = "devmatch", .module = core.devmatch },
-            .{ .name = "quickgroup_common_header", .module = core.quickgroup_common_header },
-            .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
-            .{ .name = "quickgroup_llm", .module = core.quickgroup_llm },
-            .{ .name = "quickgroup_ops", .module = core.quickgroup_ops },
-            .{ .name = "metal_units", .module = core.metal_units },
-            .{ .name = "qs_metal_c", .module = qs_metal_c_test },
-            .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
-        },
-    });
-    root_mod.addIncludePath(b.path("src/c"));
-    root_mod.addIncludePath(b.path("packages/quickdevice/src/c"));
-    if (target.result.os.tag == .macos) {
-        root_mod.addCSourceFile(.{
-            .file = b.path("src/c/qs_metal.m"),
-            .flags = quickdevice_build.objcFlags(
-                b,
-                b.root,
-                "packages/quickdevice/src/c/qs_no_env.h",
-                true,
-            ),
-        });
-        root_mod.linkFramework("Metal", .{});
-        root_mod.linkFramework("Foundation", .{});
-    }
-    return root_mod;
 }
 
 /// Native Zig compile-failure & positive-control checks for `op_contract` and `DispatchTicket`,
@@ -905,10 +871,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .test_probes = false,
+        .build_test_root = true,
+        .build_qs_aot = true,
         .precompile = precompile_metal,
         .export_modules = true,
     });
-    const qs_test_mod = createTestRootModule(b, core, target, optimize);
+    const qs_test_mod = core.test_root;
     const core_host = quicksilverModules(b, .{
         .target = b.graph.host,
         .optimize = optimize,
@@ -1104,12 +1072,12 @@ pub fn build(b: *std.Build) void {
         run_objc_no_env.addDirectoryArg(b.path("packages/quickdevice/src/c"));
         _ = run_objc_no_env.addOutputFileArg("objc_no_env_neg.ok");
         run_objc_no_env.addArg("--");
-        run_objc_no_env.addArgs(quickdevice_build.objcFlags(
-            b,
-            b.root,
-            "packages/quickdevice/src/c/qs_no_env.h",
-            false,
-        ));
+        // Compile negative Objective-C fixtures with the exact flags returned by `quicksilverModules`
+        // so dropping `-include qs_no_env.h` from the owner fails this gate immediately.
+        run_objc_no_env.addArgs(if (target.result.os.tag == .macos)
+            core.qs_metal_objc_flags
+        else
+            core_host.qs_metal_objc_flags);
         test_step.dependOn(&run_objc_no_env.step);
         objc_no_env_step.dependOn(&run_objc_no_env.step);
     }
@@ -1877,6 +1845,40 @@ pub fn build(b: *std.Build) void {
         .contains = "tee_store (X3) must declare out_arity == 2",
     };
 
+    const kg_fusion_rq_w64_precise_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libcpp = true,
+    });
+    kg_fusion_rq_w64_precise_mod.addIncludePath(b.path("packages/groups/common/include"));
+    kg_fusion_rq_w64_precise_mod.addIncludePath(b.path("packages/groups/common/test"));
+    kg_fusion_rq_w64_precise_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
+    kg_fusion_rq_w64_precise_mod.addCSourceFile(.{
+        .file = b.path("packages/groups/fusion/test/row_quant_wave64_harness.cpp"),
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", "-DQS_REQUIRE_PRECISE=1" },
+    });
+    const run_kg_fusion_rq_w64_precise = b.addRunArtifact(b.addExecutable(.{
+        .name = "qs-fusion-row-quant-wave64-precise",
+        .root_module = kg_fusion_rq_w64_precise_mod,
+    }));
+
+    const kg_fusion_rq_w64_fast_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libcpp = true,
+    });
+    kg_fusion_rq_w64_fast_mod.addIncludePath(b.path("packages/groups/common/include"));
+    kg_fusion_rq_w64_fast_mod.addIncludePath(b.path("packages/groups/common/test"));
+    kg_fusion_rq_w64_fast_mod.addIncludePath(b.path("packages/groups/fusion/kernels"));
+    kg_fusion_rq_w64_fast_mod.addCSourceFile(.{
+        .file = b.path("packages/groups/fusion/test/row_quant_wave64_harness.cpp"),
+        .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror", "-DQS_FAST_MATH=1" },
+    });
+    const run_kg_fusion_rq_w64_fast = b.addRunArtifact(b.addExecutable(.{
+        .name = "qs-fusion-row-quant-wave64-fast",
+        .root_module = kg_fusion_rq_w64_fast_mod,
+    }));
+
     // Host C++14 negative checks (CheckSig, QS_HOST_ABI_CHECK, verify_row_abi; builds no Zig graph).
     const kg_fusion_neg_exe = b.addExecutable(.{
         .name = "qs-fusion-neg-check",
@@ -1906,6 +1908,8 @@ pub fn build(b: *std.Build) void {
     kg_fusion_step.dependOn(&kg_fusion_bad_graph_obj.step);
     kg_fusion_step.dependOn(&kg_fusion_neg_inline_obj.step);
     kg_fusion_step.dependOn(&kg_fusion_neg_tee_obj.step);
+    kg_fusion_step.dependOn(&run_kg_fusion_rq_w64_precise.step);
+    kg_fusion_step.dependOn(&run_kg_fusion_rq_w64_fast.step);
     kg_fusion_step.dependOn(&run_kg_fusion_neg.step);
     kg_fusion_step.dependOn(&run_kg_fusion_zo.step);
     test_step.dependOn(kg_fusion_step);
@@ -1972,7 +1976,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_formats_step);
 
     // Host AOT Metal precompiler CLI (`zig-out/bin/qs-aot`), also exercised by scripts/test-vl-d-c-gates.sh.
-    const qs_aot_exe_shared = core.qs_aot_exe orelse createQsAotExe(b);
+    const qs_aot_exe_shared = core.qs_aot_exe.?;
     const qs_aot_install = b.addInstallArtifact(qs_aot_exe_shared, .{});
     b.step("qs-aot-build", "Build the host AOT Metal precompiler CLI (qs-aot)").dependOn(&qs_aot_install.step);
 

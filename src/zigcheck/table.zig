@@ -1702,6 +1702,25 @@ pub const rows = [_]Row{
         } },
     },
     .{
+        .id = "MG-1",
+        .added_by = "plugin-modgraph",
+        .scope = &.{ "build.zig", "packages/" },
+        .owners = &.{
+            .{ .path = "build.zig", .decl = "quicksilverModules" },
+            .{ .path = "packages/quickdevice/build.zig", .decl = "objcFlagsForDep" },
+            .{ .path = "packages/quickdevice/build.zig", .decl = "attachMetal" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .strings_only_in_owners = .{
+                .derive_suffixes = &.{ ".zig", ".m", ".h" },
+                .derive_dep_modules = true,
+                .forbid_alias_roots_from = "src/root.zig",
+            },
+        },
+    },
+    .{
         .id = "MU-1",
         .added_by = "kg-precompile-b2",
         .scope = &.{"src/"},
@@ -3099,6 +3118,72 @@ pub const rows = [_]Row{
                     "getNaxOpPso",
                 },
                 .forbid_vt_kind_after = true,
+            },
+        },
+    },
+    .{
+        .id = "QPK-1",
+        .added_by = "qpk-tag-verify",
+        .scope = &.{"packages/quickpack/src/"},
+        .include_tests = false,
+        .rule = .{
+            .untrusted_git_subcommands = .{
+                .tool_rows = &.{ "git_untrusted_meta", "git_untrusted_fetch" },
+                .allowed_subcommands = &.{
+                    "clone",
+                    "init",
+                    "fetch",
+                    "checkout",
+                    "sparse-checkout",
+                    "update-ref",
+                    "ls-tree",
+                },
+                .verify_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyCheckout" },
+                },
+                .verify_subcommands = &.{"rev-parse"},
+                .listing_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GitListingCache" },
+                },
+                .listing_subcommands = &.{"ls-remote"},
+                .clone_owners = &.{
+                    .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "fetchCheckout" },
+                },
+                .clone_target_ident = "stage_dir",
+                .excluded_sites = &.{
+                    .{ .path = "packages/quickpack/src/tools.zig" },
+                    .{ .path = "packages/quickpack/src/runtime.zig" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "QPK-2",
+        .added_by = "qpk-observed-vs-declared",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "probeHost" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "QPK-3",
+        .added_by = "qpk-observed-vs-declared",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/runner.zig", .decl = "defaultNaxObserver" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "observeHostNax" },
+                },
             },
         },
     },

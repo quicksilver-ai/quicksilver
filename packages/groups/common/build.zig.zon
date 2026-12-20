@@ -1,0 +1,16 @@
+.{
+    .name = .quickgroup_common,
+    .version = "0.1.0",
+    .fingerprint = 0xefb769ef38b926f9,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "header.zig",
+        "smoke_msl.zig",
+        "include",
+        "src",
+        "test",
+    },
+    .dependencies = .{},
+}
