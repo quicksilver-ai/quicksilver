@@ -15,7 +15,7 @@ pub const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 pub const INDEX_FILENAME: []const u8 = "model.safetensors.index.json";
 pub const SINGLE_MODEL_FILENAME: []const u8 = "model.safetensors";
 
-/// Raw Safetensors dtype tag, including FP8 and F64 storage types that core
+/// Raw Safetensors dtype tag, including FP8, E8M0 and F64 storage types that core
 /// tensor dtypes may not represent directly.
 pub const DTypeTag = enum {
     bool_,
@@ -27,6 +27,9 @@ pub const DTypeTag = enum {
     bfloat16,
     f8_e4m3,
     f8_e5m2,
+    /// OCP MX shared-scale format (8 exponent bits, no mantissa). Not an FP8 value
+    /// format: `isFp8` is false and no FP8 codec decodes it.
+    f8_e8m0,
     uint32,
     int32,
     float32,
@@ -52,6 +55,7 @@ pub const DTypeTag = enum {
             .bfloat16 => "BF16",
             .f8_e4m3 => "F8_E4M3",
             .f8_e5m2 => "F8_E5M2",
+            .f8_e8m0 => "F8_E8M0",
             .uint32 => "U32",
             .int32 => "I32",
             .float32 => "F32",
@@ -63,7 +67,7 @@ pub const DTypeTag = enum {
 
     pub fn byteSize(self: DTypeTag) usize {
         return switch (self) {
-            .bool_, .uint8, .int8, .f8_e4m3, .f8_e5m2 => 1,
+            .bool_, .uint8, .int8, .f8_e4m3, .f8_e5m2, .f8_e8m0 => 1,
             .uint16, .int16, .float16, .bfloat16 => 2,
             .uint32, .int32, .float32 => 4,
             .uint64, .int64, .float64 => 8,
@@ -76,7 +80,7 @@ pub const DTypeTag = enum {
 
     pub fn isFloat(self: DTypeTag) bool {
         return switch (self) {
-            .float16, .bfloat16, .float32, .float64, .f8_e4m3, .f8_e5m2 => true,
+            .float16, .bfloat16, .float32, .float64, .f8_e4m3, .f8_e5m2, .f8_e8m0 => true,
             else => false,
         };
     }
@@ -172,6 +176,8 @@ pub fn parseHeaderJson(
     while (it.next()) |kv| {
         const key = kv.key_ptr.*;
         if (std.mem.eql(u8, key, "__metadata__")) {
+            // Stock MLX writes null for empty metadata and reads it back as none.
+            if (kv.value_ptr.* == .null) continue;
             if (kv.value_ptr.* != .object) return Error.InvalidHeader;
             metadata = try parseMetadataObject(a, &kv.value_ptr.object);
             continue;
@@ -230,9 +236,15 @@ pub fn parseHeaderJson(
 /// Parses a complete Safetensors file buffer (8-byte little-endian header length,
 /// header JSON, payload).
 pub fn parseHeader(allocator: Allocator, bytes: []const u8) Error!Header {
+    return parseHeaderMax(allocator, bytes, MAX_HEADER_BYTES);
+}
+
+/// `parseHeader` with a caller-chosen bound on the header length: lengths of 0 or
+/// above `max_header_bytes` are refused. Every other check is `parseHeader`'s.
+pub fn parseHeaderMax(allocator: Allocator, bytes: []const u8, max_header_bytes: u64) Error!Header {
     if (bytes.len < 8) return Error.InvalidHeader;
     const header_len = std.mem.readInt(u64, bytes[0..8], .little);
-    if (header_len == 0 or header_len > MAX_HEADER_BYTES) return Error.InvalidHeader;
+    if (header_len == 0 or header_len > max_header_bytes) return Error.InvalidHeader;
     const header_len_usize: usize = std.math.cast(usize, header_len) orelse return Error.InvalidHeader;
     const data_base = std.math.add(usize, 8, header_len_usize) catch return Error.InvalidHeader;
     if (data_base > bytes.len) return Error.InvalidHeader;
