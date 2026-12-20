@@ -14430,3 +14430,65 @@ test "gpu: #667 qs_ops_layout copyStrided bf16x4/nd_vec16/transpose_tiled/2d_u16
     };
     try u3d_dst.expectGuardIntact();
 }
+
+test "gpu: #773 qs_bf16_mlx_gemv_nt_m1_bf16 split-K fallback bit-exact vs row-by-row bf16GemvMlx" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| {
+        if (err == error.NoGpuAvailable) return error.SkipZigTest;
+        return err;
+    };
+    defer ctx.deinit();
+
+    const prev_order = qs.types.getMathOrder();
+    qs.types.setMathOrder(.mlx);
+    defer qs.types.setMathOrder(prev_order);
+
+    // M=65, N=65, K=133: M>64 & N>64 (not thin NAX), K>2*max(M,N) (split-K needed),
+    // so zero-scratch `ops.bf16GemmNt` under MathOrder.mlx dispatches `qs_bf16_mlx_gemv_nt_m1_bf16`
+    // even on NAX GPUs, exercising both n_iter=1 (128), leftover=5, and out_row>=N tail (65%4=1).
+    const M: u32 = 65;
+    const N: u32 = 65;
+    const K: u32 = 133;
+    try std.testing.expect(qs.mlx_nax_gemm.splitKScratchElemsFor(M, N, K, true) > 0);
+
+    var arena = qs.Arena.init(ctx.dev, 8 * 1024 * 1024) catch return error.SkipZigTest;
+    defer arena.deinit();
+
+    var x = try arena.allocTensor(&.{ M, K }, .bfloat16);
+    var w = try arena.allocTensor(&.{ N, K }, .bfloat16);
+    var y_g = try GuardedOutTensor.init(&ctx, &.{ M, N }, .bfloat16);
+    defer y_g.deinit();
+    var y_ref = try arena.allocTensor(&.{ M, N }, .bfloat16);
+
+    var rng: u64 = 0x7730_0001;
+    for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+    for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+    @memset(y_g.tensor.hostSlice(u16).?, 0x2222);
+    @memset(y_ref.hostSlice(u16).?, 0x3333);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x, w, y_g.tensor);
+    try qs.ops.bf16GemvMlx(ctx.dev, &ctx.pipelines, &enc, w, x, y_ref, M, K, N, K, @as(i64, K), 0, @as(i64, N), false);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // 0-ULP bit-exact against row-by-row `bf16GemvMlx` (which matches Stock MLX 0.33.0 bit-for-bit).
+    try std.testing.expectEqualSlices(u16, y_ref.hostSlice(u16).?, y_g.tensor.hostSlice(u16).?);
+    try y_g.expectGuardIntact();
+
+    // Also sanity-check against host f64 matmul so both GPU paths cannot share a zero/constant bug.
+    const xs = x.hostSlice(u16).?;
+    const ws = w.hostSlice(u16).?;
+    const ys = y_g.tensor.hostSlice(u16).?;
+    for (0..M) |m| {
+        for (0..N) |n| {
+            var acc: f64 = 0.0;
+            for (0..K) |k| {
+                acc += @as(f64, qs.bf16ToF32(xs[m * K + k])) * @as(f64, qs.bf16ToF32(ws[n * K + k]));
+            }
+            const got = qs.bf16ToF32(ys[m * N + n]);
+            const exp: f32 = @floatCast(acc);
+            try std.testing.expect(@abs(got - exp) <= @max(@as(f32, 0.0625), 0.02 * @abs(exp)));
+        }
+    }
+}
