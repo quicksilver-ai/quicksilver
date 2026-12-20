@@ -20,12 +20,6 @@ pub const DECODE_ENTRIES = [_][]const u8{
     "qs_fmt_decode_gguf_q4_k_bf16",
 };
 
-pub const DECODE_ENTRIES_CSV =
-    "qs_fmt_decode_fp8_e5m2_bf16," ++
-    "qs_fmt_decode_gguf_q4_0_bf16," ++
-    "qs_fmt_decode_gguf_q8_0_bf16," ++
-    "qs_fmt_decode_gguf_q4_k_bf16";
-
 /// Minimal ABI parameter block for `qs_fmt_decode_fp8_e5m2_bf16` (zero dead fields).
 pub const Fp8E5M2DecodeParams = extern struct {
     num_elems: u32,
