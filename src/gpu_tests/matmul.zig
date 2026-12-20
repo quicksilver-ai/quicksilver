@@ -1470,35 +1470,22 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
 
     // A stored transposed [B, K, M] then swapaxes(-1, -2) -> [B, M, K] with non-unit a_sk=M.
     // B stored transposed [B, N, K] then swapaxes(-1, -2) -> [B, K, N] with non-unit b_sn=K.
+    // Non-dyadic randUniform inputs ensure lane-reduction order (xor 4, 2, 1) and FMA/mul-add rounding are observable.
+    var rng: u64 = 0x51a7_cafe_1234_9876;
     var a_f32_raw: [B * K * M]f32 = undefined;
     var b_f32_raw: [B * N * K]f32 = undefined;
     var c_f32: [B * M * N]f32 = undefined;
-    for (0..B) |bi| {
-        for (0..K) |k| {
-            for (0..M) |mi| {
-                const v_i: i32 = @as(i32, @intCast((bi * 17 + mi * 7 + k * 5) % 19)) - 9;
-                a_f32_raw[(bi * K + k) * M + mi] = @as(f32, @floatFromInt(v_i)) * 0.125 + 0.03125;
-            }
-        }
-        for (0..N) |ni| {
-            for (0..K) |k| {
-                const v_i: i32 = @as(i32, @intCast((bi * 13 + ni * 11 + k * 3) % 17)) - 8;
-                b_f32_raw[(bi * N + ni) * K + k] = @as(f32, @floatFromInt(v_i)) * 0.125 - 0.015625;
-            }
-        }
-        for (0..M) |mi| {
-            for (0..N) |ni| {
-                const v_i: i32 = @as(i32, @intCast((bi * 23 + mi * 9 + ni * 5) % 21)) - 10;
-                c_f32[(bi * M + mi) * N + ni] = @as(f32, @floatFromInt(v_i)) * 0.25 + 0.0625;
-            }
-        }
-    }
+    for (&a_f32_raw) |*v| v.* = randUniform(&rng, -1.7, 1.7);
+    for (&b_f32_raw) |*v| v.* = randUniform(&rng, -1.7, 1.7);
+    for (&c_f32) |*v| v.* = randUniform(&rng, -1.7, 1.7);
 
     const sh_a_raw = [_]c_int{ @intCast(B), @intCast(K), @intCast(M) };
     const sh_b_raw = [_]c_int{ @intCast(B), @intCast(N), @intCast(K) };
     const sh_c = [_]c_int{ @intCast(B), @intCast(M), @intCast(N) };
+    const empty_c = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty_c);
 
-    // 1) qs_matmul_gen_f32: both mlx_matmul (has_c=0) and mlx_addmm (has_c=1)
+    // 1) qs_matmul_gen_f32: mlx_matmul, mlx_addmm with empty c + non-zero beta (has_c=0 guard), and mlx_addmm (has_c=1)
     {
         const a_raw = m.mlx_array_new_data(@ptrCast(&a_f32_raw), &sh_a_raw, 3, .float32);
         defer _ = m.mlx_array_free(a_raw);
@@ -1516,16 +1503,23 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
 
         var out_mm = m.mlx_array_new();
         defer _ = m.mlx_array_free(out_mm);
+        var out_noc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_noc);
         var out_add = m.mlx_array_new();
         defer _ = m.mlx_array_free(out_add);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&out_mm, a_view, b_view, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 1.375, -0.625, s));
+        // empty c + beta != 0 guards `if (p.has_c != 0u)` against adding `beta * a[o_idx]`.
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_noc, empty_c, a_view, b_view, 1.37, -1.25, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 1.37, -0.63, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_mm));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_noc));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_add));
         try elemSlice5ExpectShape(out_mm, &sh_c);
+        try elemSlice5ExpectShape(out_noc, &sh_c);
         try elemSlice5ExpectShape(out_add, &sh_c);
 
         const mm_ptr = m.mlx_array_data_float32(out_mm).?;
+        const noc_ptr = m.mlx_array_data_float32(out_noc).?;
         const add_ptr = m.mlx_array_data_float32(out_add).?;
         for (0..B) |bi| {
             for (0..M) |mi| {
@@ -1534,18 +1528,19 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
                     for (0..K) |k| {
                         const av = a_f32_raw[(bi * K + k) * M + mi];
                         const bv = b_f32_raw[(bi * N + ni) * K + k];
-                        lanes[k & 7] = av * bv + lanes[k & 7];
+                        lanes[k & 7] = @mulAdd(f32, av, bv, lanes[k & 7]);
                     }
                     const acc = ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]));
                     const idx = (bi * M + mi) * N + ni;
                     try elemSlice5ExpectF32Bits(acc, mm_ptr[idx]);
-                    try elemSlice5ExpectF32Bits(acc * 1.375 + (-0.625) * c_f32[idx], add_ptr[idx]);
+                    try elemSlice5ExpectF32Bits(acc * @as(f32, 1.37), noc_ptr[idx]);
+                    try elemSlice5ExpectF32Bits(@mulAdd(f32, @as(f32, -0.63), c_f32[idx], acc * @as(f32, 1.37)), add_ptr[idx]);
                 }
             }
         }
     }
 
-    // 2) qs_matmul_gen_bf16: mlx_addmm with empty c + alpha != 1 (has_c=0) AND with c + alpha/beta (has_c=1)
+    // 2) qs_matmul_gen_bf16: mlx_addmm with empty c + alpha != 1 + beta != 0 (has_c=0 guard) AND with c (has_c=1)
     // Both bypass the NAX/MLX fast path (which requires c==null && alpha==1 && beta==0).
     {
         var a_bf16_raw: [B * K * M]u16 = undefined;
@@ -1561,8 +1556,6 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
         defer _ = m.mlx_array_free(b_raw);
         const c_arr = m.mlx_array_new_data(@ptrCast(&c_bf16), &sh_c, 3, .bfloat16);
         defer _ = m.mlx_array_free(c_arr);
-        const empty_c = m.mlx_array_new();
-        defer _ = m.mlx_array_free(empty_c);
 
         var a_view = m.mlx_array_new();
         defer _ = m.mlx_array_free(a_view);
@@ -1575,8 +1568,8 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
         defer _ = m.mlx_array_free(out_noc);
         var out_add = m.mlx_array_new();
         defer _ = m.mlx_array_free(out_add);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_noc, empty_c, a_view, b_view, 1.1875, 0.0, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 0.75, -1.25, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_noc, empty_c, a_view, b_view, 1.19, -1.25, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 0.73, -1.27, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_noc));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_add));
         try elemSlice5ExpectShape(out_noc, &sh_c);
@@ -1591,19 +1584,19 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
                     for (0..K) |k| {
                         const av = qs.bf16ToF32(a_bf16_raw[(bi * K + k) * M + mi]);
                         const bv = qs.bf16ToF32(b_bf16_raw[(bi * N + ni) * K + k]);
-                        lanes[k & 7] = av * bv + lanes[k & 7];
+                        lanes[k & 7] = @mulAdd(f32, av, bv, lanes[k & 7]);
                     }
                     const acc = ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]));
                     const idx = (bi * M + mi) * N + ni;
-                    try std.testing.expectEqual(qs.f32ToBf16(acc * 1.1875), noc_ptr[idx]);
-                    const exp_add = acc * 0.75 + (-1.25) * qs.bf16ToF32(c_bf16[idx]);
+                    try std.testing.expectEqual(qs.f32ToBf16(acc * @as(f32, 1.19)), noc_ptr[idx]);
+                    const exp_add = @mulAdd(f32, @as(f32, -1.27), qs.bf16ToF32(c_bf16[idx]), acc * @as(f32, 0.73));
                     try std.testing.expectEqual(qs.f32ToBf16(exp_add), add_ptr[idx]);
                 }
             }
         }
     }
 
-    // 3) qs_matmul_gen_f16: both mlx_matmul (has_c=0) and mlx_addmm (has_c=1)
+    // 3) qs_matmul_gen_f16: mlx_matmul, mlx_addmm with empty c + non-zero beta (has_c=0 guard), and mlx_addmm (has_c=1)
     {
         var a_f16_raw: [B * K * M]f16 = undefined;
         var b_f16_raw: [B * N * K]f16 = undefined;
@@ -1628,16 +1621,22 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
 
         var out_mm = m.mlx_array_new();
         defer _ = m.mlx_array_free(out_mm);
+        var out_noc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_noc);
         var out_add = m.mlx_array_new();
         defer _ = m.mlx_array_free(out_add);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&out_mm, a_view, b_view, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 0.6875, -1.3125, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_noc, empty_c, a_view, b_view, 0.69, -1.25, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 0.69, -1.31, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_mm));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_noc));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_add));
         try elemSlice5ExpectShape(out_mm, &sh_c);
+        try elemSlice5ExpectShape(out_noc, &sh_c);
         try elemSlice5ExpectShape(out_add, &sh_c);
 
         const mm_ptr = m.mlx_array_data_float16(out_mm).?;
+        const noc_ptr = m.mlx_array_data_float16(out_noc).?;
         const add_ptr = m.mlx_array_data_float16(out_add).?;
         for (0..B) |bi| {
             for (0..M) |mi| {
@@ -1646,13 +1645,15 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
                     for (0..K) |k| {
                         const av: f32 = @floatCast(a_f16_raw[(bi * K + k) * M + mi]);
                         const bv: f32 = @floatCast(b_f16_raw[(bi * N + ni) * K + k]);
-                        lanes[k & 7] = av * bv + lanes[k & 7];
+                        lanes[k & 7] = @mulAdd(f32, av, bv, lanes[k & 7]);
                     }
                     const acc = ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]));
                     const idx = (bi * M + mi) * N + ni;
                     const exp_mm: f16 = @floatCast(acc);
-                    const exp_add: f16 = @floatCast(acc * 0.6875 + (-1.3125) * @as(f32, @floatCast(c_f16[idx])));
+                    const exp_noc: f16 = @floatCast(acc * @as(f32, 0.69));
+                    const exp_add: f16 = @floatCast(@mulAdd(f32, @as(f32, -1.31), @as(f32, @floatCast(c_f16[idx])), acc * @as(f32, 0.69)));
                     try std.testing.expectEqual(@as(u16, @bitCast(exp_mm)), @as(u16, @bitCast(mm_ptr[idx])));
+                    try std.testing.expectEqual(@as(u16, @bitCast(exp_noc)), @as(u16, @bitCast(noc_ptr[idx])));
                     try std.testing.expectEqual(@as(u16, @bitCast(exp_add)), @as(u16, @bitCast(add_ptr[idx])));
                 }
             }
@@ -1666,22 +1667,16 @@ test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
     defer _ = m.mlx_stream_free(s);
 
     // Case 1: f32 A[5,11], B[11,7], segments[2,2,2] covering prefix, interior, clamped end>K, empty.
+    // Non-dyadic randUniform inputs ensure forward K summation order is observable.
     {
         const M: usize = 5;
         const K: usize = 11;
         const N: usize = 7;
+        var rng: u64 = 0x2026_beef_0011_2233;
         var a_data: [M * K]f32 = undefined;
         var b_data: [K * N]f32 = undefined;
-        for (0..M) |r| {
-            for (0..K) |j| {
-                a_data[r * K + j] = @as(f32, @floatFromInt(@as(i32, @intCast((r * 13 + j * 7) % 19)) - 9)) * 0.25 + 0.0625;
-            }
-        }
-        for (0..K) |j| {
-            for (0..N) |c| {
-                b_data[j * N + c] = @as(f32, @floatFromInt(@as(i32, @intCast((j * 11 + c * 5) % 17)) - 8)) * 0.25 - 0.03125;
-            }
-        }
+        for (&a_data) |*v| v.* = randUniform(&rng, -1.7, 1.7);
+        for (&b_data) |*v| v.* = randUniform(&rng, -1.7, 1.7);
         const seg_data = [_]u32{ 0, 4, 3, 9, 7, 15, 6, 6 };
         const sh_a = [_]c_int{ M, K };
         const sh_b = [_]c_int{ K, N };
@@ -1710,7 +1705,7 @@ test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
                     var acc: f32 = 0.0;
                     var j = start;
                     while (j < end) : (j += 1) {
-                        acc += a_data[r * K + j] * b_data[j * N + c];
+                        acc = @mulAdd(f32, a_data[r * K + j], b_data[j * N + c], acc);
                     }
                     try elemSlice5ExpectF32Bits(acc, out_ptr[(g * M + r) * N + c]);
                 }
@@ -1723,10 +1718,11 @@ test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
         const M: usize = 3;
         const K: usize = 9;
         const N: usize = 5;
+        var rng: u64 = 0x2026_beef_4455_6677;
         var a_bf16: [M * K]u16 = undefined;
         var b_bf16: [K * N]u16 = undefined;
-        for (0..M * K) |i| a_bf16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 15)) - 7)) * 0.375);
-        for (0..K * N) |i| b_bf16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 5 + 1) % 13)) - 6)) * 0.25 + 0.125);
+        for (&a_bf16) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.7, 1.7));
+        for (&b_bf16) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.7, 1.7));
         const seg_i32 = [_]i32{ 1, 6, 4, 12 };
         const sh_a = [_]c_int{ M, K };
         const sh_b = [_]c_int{ K, N };
@@ -1755,7 +1751,7 @@ test "gpu: #667 qs_elem_matmul qs_interval_mm segmented matmul 0-ULP" {
                     var acc: f32 = 0.0;
                     var j = start;
                     while (j < end) : (j += 1) {
-                        acc += qs.bf16ToF32(a_bf16[r * K + j]) * qs.bf16ToF32(b_bf16[j * N + c]);
+                        acc = @mulAdd(f32, qs.bf16ToF32(a_bf16[r * K + j]), qs.bf16ToF32(b_bf16[j * N + c]), acc);
                     }
                     try std.testing.expectEqual(qs.f32ToBf16(acc), out_ptr[(g * M + r) * N + c]);
                 }
@@ -1770,7 +1766,8 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
     defer _ = m.mlx_stream_free(s);
 
     // Case 1: bs=32, batch=2, M=35, N=37, K=36 (2x2x2 non-multiple blocks), all 3 masks active
-    // with non-unit float weights and NaN planted in every zero-masked block to prove zero-skip.
+    // with non-dyadic float weights and NaN planted in every zero-masked block to prove zero-skip
+    // and `(a*l)*(b*r)` product grouping + forward K summation order.
     {
         const B: usize = 2;
         const M: usize = 35;
@@ -1786,38 +1783,30 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
         const b_data = try std.testing.allocator.alloc(f32, B * K * N);
         defer std.testing.allocator.free(b_data);
 
-        for (0..B) |g| {
-            for (0..M) |r| {
-                for (0..K) |j| {
-                    a_data[(g * M + r) * K + j] = @as(f32, @floatFromInt(@as(i32, @intCast((g * 31 + r * 7 + j * 5) % 17)) - 8)) * 0.125;
-                }
-            }
-            for (0..K) |j| {
-                for (0..N) |c| {
-                    b_data[(g * K + j) * N + c] = @as(f32, @floatFromInt(@as(i32, @intCast((g * 29 + j * 3 + c * 11) % 19)) - 9)) * 0.125;
-                }
-            }
-        }
+        var rng: u64 = 0x9988_7766_5544_3321;
+        for (a_data) |*v| v.* = randUniform(&rng, -1.7, 1.7);
+        for (b_data) |*v| v.* = randUniform(&rng, -1.7, 1.7);
 
+        // Non-dyadic mask scales so `(a*l)*(b*r)` vs `(a*b)*(l*r)` differs in IEEE f32 rounding.
         // Batch 0: outmask has (rb=0,cb=1)=0; left has (rb=1,kb=0)=0; right has (kb=1,cb=0)=0.
         // Batch 1: outmask has entire row-block rb=1 zeroed ((1,0)=0 and (1,1)=0) while left/right are non-zero.
         const om_data = [_]f32{
-            0.5,  0.0,
-            -1.5, 2.0,
-            0.75, -0.5,
+            0.3,  0.0,
+            -1.7, 1.9,
+            0.7,  -0.3,
             0.0,  0.0,
         };
         const lm_data = [_]f32{
-            1.25, -0.5,
-            0.0,  0.75,
-            -0.25, 1.5,
-            2.0,  -1.0,
+            1.3,  -0.7,
+            0.0,  0.9,
+            -0.3, 1.7,
+            1.9,  -1.1,
         };
         const rm_data = [_]f32{
-            -0.75, 1.5,
-            0.0,   -1.25,
-            0.5,   2.0,
-            -1.5,  0.25,
+            -0.9, 1.3,
+            0.0,  -1.7,
+            0.7,  1.9,
+            -1.3, 0.3,
         };
 
         // Plant NaNs in masked-out blocks:
@@ -1864,7 +1853,7 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
                             const l = lm_data[rm * BK + j / BS];
                             const rf = rm_data[(g * BK + j / BS) * BN + c / BS];
                             if (l != 0.0 and rf != 0.0) {
-                                acc += (a_data[(g * M + r) * K + j] * l) * (b_data[(g * K + j) * N + c] * rf);
+                                acc = @mulAdd(f32, a_data[(g * M + r) * K + j] * l, b_data[(g * K + j) * N + c] * rf, acc);
                             }
                         }
                     }
@@ -1880,11 +1869,12 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
         const N: usize = 7;
         const K: usize = 68;
         const BS: usize = 64;
+        var rng: u64 = 0x1122_3344_5566_7789;
         var a_bf16: [M * K]u16 = undefined;
         var b_bf16: [K * N]u16 = undefined;
-        for (0..M * K) |i| a_bf16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 5) % 15)) - 7)) * 0.125);
-        for (0..K * N) |i| b_bf16[i] = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 13)) - 6)) * 0.125);
-        const lm_data = [_]f32{ 0.75, -1.5 };
+        for (&a_bf16) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.7, 1.7));
+        for (&b_bf16) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.7, 1.7));
+        const lm_data = [_]f32{ 0.7, -1.3 };
         const sh_a = [_]c_int{ M, K };
         const sh_b = [_]c_int{ K, N };
         const sh_lm = [_]c_int{ 1, 2 };
@@ -1911,7 +1901,7 @@ test "gpu: #667 qs_elem_matmul qs_mask_mm block-masked matmul bs=32/64 0-ULP" {
                 var acc: f32 = 0.0;
                 for (0..K) |j| {
                     const l = lm_data[j / BS];
-                    acc += (qs.bf16ToF32(a_bf16[r * K + j]) * l) * qs.bf16ToF32(b_bf16[j * N + c]);
+                    acc = @mulAdd(f32, qs.bf16ToF32(a_bf16[r * K + j]) * l, qs.bf16ToF32(b_bf16[j * N + c]), acc);
                 }
                 try std.testing.expectEqual(qs.f32ToBf16(acc), out_ptr[r * N + c]);
             }
@@ -1926,22 +1916,20 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
     const empty = m.mlx_array_new();
     defer _ = m.mlx_array_free(empty);
 
-    // Case A: nvfp4 mlx_qqmm (bf16, pre-quantized RHS + global scales gx/gw, zero LHS group + FP4 tie midpoints)
+    // Case A: nvfp4 mlx_qqmm (bf16, pre-quantized RHS + non-dyadic global scales gx/gw, zero LHS group)
     {
         const M: usize = 3;
         const N: usize = 5;
         const K: usize = 32;
+        var rng: u64 = 0xaaaa_bbbb_cccc_0001;
         var a_bf16: [M * K]u16 = undefined;
         var a_f32: [M * K]f32 = undefined;
         for (0..M) |mi| {
             for (0..K) |j| {
                 const v: f32 = if (mi == 1 and j < 16)
-                    0.0 // all-zero group exercises scale == 0.0 branch
-                else if (mi == 0 and j < 16) blk: {
-                    // Explicit FP4 ties-to-even midpoints when max == 6.0 (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
-                    const vals = [_]f32{ 6.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.25, -0.75, -1.25, -1.75, -2.5, -3.5, -5.0, 4.25 };
-                    break :blk vals[j];
-                } else @as(f32, @floatFromInt(@as(i32, @intCast((mi * 19 + j * 7 + 3) % 23)) - 11)) * 0.375;
+                    0.0
+                else
+                    randUniform(&rng, -3.7, 3.7);
                 a_bf16[mi * K + j] = qs.f32ToBf16(v);
                 a_f32[mi * K + j] = qs.bf16ToF32(a_bf16[mi * K + j]);
             }
@@ -1959,12 +1947,11 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
                 w_u32[ni * (K / 8) + wi] = word;
             }
             for (0..(K / 16)) |gi| {
-                // Valid E4M3FN positive scales (codes 0x20..0x58)
                 sc_u8[ni * (K / 16) + gi] = @intCast(0x28 + ((ni * 5 + gi * 3) % 24));
             }
         }
-        const gx_val = [_]f32{12.5};
-        const gw_val = [_]f32{8.25};
+        const gx_val = [_]f32{12.3};
+        const gw_val = [_]f32{8.7};
         const sh_a = [_]c_int{ M, K };
         const sh_w = [_]c_int{ N, K / 8 };
         const sh_sc = [_]c_int{ N, K / 16 };
@@ -2000,28 +1987,34 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
         for (0..M) |mi| {
             for (0..N) |ni| {
                 var acc: f32 = 0.0;
-                for (0..K) |j| acc += left_ref[mi * K + j] * right_ref[ni * K + j];
+                for (0..K) |j| acc = @mulAdd(f32, left_ref[mi * K + j], right_ref[ni * K + j], acc);
                 try std.testing.expectEqual(qs.f32ToBf16(acc), out_ptr[mi * N + ni]);
             }
         }
     }
 
     // Case B: mxfp4 mlx_qqmm (f16, float LHS + float RHS, size=32, bits=4, no global scales)
+    // Group (mi=0, j=0..31) has max=6.0 -> raw=1.0 -> scale=1.0, so exact FP4 ties-to-even midpoints are hit.
     {
         const M: usize = 2;
         const N: usize = 4;
         const K: usize = 64;
+        var rng: u64 = 0xaaaa_bbbb_cccc_0002;
         var a_f16: [M * K]f16 = undefined;
         var w_f16: [N * K]f16 = undefined;
         var a_f32: [M * K]f32 = undefined;
         var w_f32: [N * K]f32 = undefined;
-        for (0..M * K) |i| {
-            const v: f16 = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 5) % 21)) - 10)) * 0.375);
-            a_f16[i] = v;
-            a_f32[i] = @floatCast(v);
+        const fp4_ties = [_]f32{ 6.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.25, -0.75, -1.25, -1.75, -2.5, -3.5, -5.0, 4.25 };
+        for (0..M) |mi| {
+            for (0..K) |j| {
+                const raw_v: f32 = if (mi == 0 and j < fp4_ties.len) fp4_ties[j] else randUniform(&rng, -3.5, 3.5);
+                const v: f16 = @floatCast(raw_v);
+                a_f16[mi * K + j] = v;
+                a_f32[mi * K + j] = @floatCast(v);
+            }
         }
         for (0..N * K) |i| {
-            const v: f16 = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + 7) % 19)) - 9)) * 0.25);
+            const v: f16 = @floatCast(randUniform(&rng, -2.7, 2.7));
             w_f16[i] = v;
             w_f32[i] = @floatCast(v);
         }
@@ -2052,21 +2045,35 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
         for (0..M) |mi| {
             for (0..N) |ni| {
                 var acc: f32 = 0.0;
-                for (0..K) |j| acc += left_ref[mi * K + j] * right_ref[ni * K + j];
+                for (0..K) |j| acc = @mulAdd(f32, left_ref[mi * K + j], right_ref[ni * K + j], acc);
                 const exp: f16 = @floatCast(acc);
                 try std.testing.expectEqual(@as(u16, @bitCast(exp)), @as(u16, @bitCast(out_ptr[mi * N + ni])));
             }
         }
     }
 
-    // Case C: mxfp8 mlx_qqmm (f32, float LHS + pre-quantized RHS including E8M0 scale==255 -> NaN)
+    // Case C: mxfp8 mlx_qqmm (f32, float LHS + pre-quantized RHS):
+    // - Non-dyadic randUniform LHS exposes qs_qq_dot forward K summation order.
+    // - Row 1 group 0 (j=0..31) is all zeros, directly guarding `scale == 0.f ? 0.f :` for bits==8.
+    // - Group 1 (j=32..63) has strictly positive LHS and strictly positive E4M3 RHS codes on ni==2
+    //   where sc_u8[2,1]==255, so dropping `scales[id]==255?NAN` yields +inf instead of NaN.
     {
         const M: usize = 2;
         const N: usize = 3;
         const K: usize = 64;
+        var rng: u64 = 0xaaaa_bbbb_cccc_0003;
         var a_f32: [M * K]f32 = undefined;
-        for (0..M * K) |i| {
-            a_f32[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 3) % 25)) - 12)) * 0.375;
+        for (0..M) |mi| {
+            for (0..K) |j| {
+                a_f32[mi * K + j] = if (mi == 1 and j < 32)
+                    0.0
+                else if (mi == 0 and j == 0)
+                    1.0
+                else if (j >= 32)
+                    randUniform(&rng, 0.5, 1.5)
+                else
+                    randUniform(&rng, -1.0, 1.0);
+            }
         }
         var w_u32: [N * (K / 4)]u32 = undefined;
         var sc_u8: [N * (K / 32)]u8 = undefined;
@@ -2074,15 +2081,33 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
             for (0..(K / 4)) |wi| {
                 var word: u32 = 0;
                 for (0..4) |bi| {
-                    // Mix positive/negative normal and subnormal E4M3FN byte codes (avoid 0x7f/0xff NaN)
-                    const mag: u32 = @intCast((ni * 13 + wi * 7 + bi * 19 + 3) % 90);
-                    const sgn: u32 = if (((ni + wi + bi) & 1) != 0) 0x80 else 0;
+                    const is_255_grp = (ni == 2 and wi >= (32 / 4));
+                    const is_order_g0 = (ni == 0 and wi < (32 / 4));
+                    const is_order_g1 = (ni == 0 and wi >= (32 / 4));
+                    const mag: u32 = if (is_255_grp)
+                        @intCast(16 + ((wi * 7 + bi * 11) % 64))
+                    else if (is_order_g0)
+                        (if (wi == 0 and bi == 0) @as(u32, 0x38) else @as(u32, 0)) // +1.0 at j=0 only -> 2^24
+                    else if (is_order_g1)
+                        @as(u32, 0x38) // +1.0 in E4M3FN -> 32 coherent terms in [0.25, 0.75]
+                    else
+                        @intCast(1 + ((ni * 13 + wi * 7 + bi * 19 + 3) % 89));
+                    const sgn: u32 = if (!is_255_grp and !is_order_g0 and !is_order_g1 and ((ni + wi + bi) & 1) != 0) 0x80 else 0;
                     word |= (sgn | mag) << @intCast(bi * 8);
                 }
                 w_u32[ni * (K / 4) + wi] = word;
             }
             for (0..(K / 32)) |gi| {
-                sc_u8[ni * (K / 32) + gi] = if (ni == 2 and gi == 1) 255 else @intCast(125 + ni + gi);
+                // ni==0 sets j=0 to 2^24 (1 ULP = 2.0) and j=32..63 to 32 positive terms in [0.25, 0.75]
+                // (each < half-ULP of 2^24, total ~16.0): forward K yields 2^24, reversed K yields 2^24+16.
+                sc_u8[ni * (K / 32) + gi] = if (ni == 2 and gi == 1)
+                    255
+                else if (ni == 0 and gi == 0)
+                    151
+                else if (ni == 0 and gi == 1)
+                    126
+                else
+                    @intCast(124 + ni * 2 + gi);
             }
         }
         const sh_a = [_]c_int{ M, K };
@@ -2115,7 +2140,7 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
         for (0..M) |mi| {
             for (0..N) |ni| {
                 var acc: f32 = 0.0;
-                for (0..K) |j| acc += left_ref[mi * K + j] * right_ref[ni * K + j];
+                for (0..K) |j| acc = @mulAdd(f32, left_ref[mi * K + j], right_ref[ni * K + j], acc);
                 try elemSlice5ExpectF32Bits(acc, out_ptr[mi * N + ni]);
             }
         }
@@ -2129,10 +2154,11 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
         const M: usize = 2;
         const N: usize = 4;
         const K: usize = 16;
+        var rng: u64 = 0xaaaa_bbbb_cccc_0004;
         var a_f32: [LB * M * K]f32 = undefined;
         var w_f32: [RB * N * K]f32 = undefined;
-        for (0..a_f32.len) |i| a_f32[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 5) % 19)) - 9)) * 0.25;
-        for (0..w_f32.len) |i| w_f32[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 1) % 17)) - 8)) * 0.25;
+        for (&a_f32) |*v| v.* = randUniform(&rng, -2.3, 2.3);
+        for (&w_f32) |*v| v.* = randUniform(&rng, -2.3, 2.3);
         const li_data = [_]u32{ 1, 0, 1, 2, 0 }; // group 3: l=2 >= LB=2 -> NaN
         const ri_data = [_]u32{ 2, 1, 0, 1, 3 }; // group 4: r=3 >= RB=3 -> NaN
 
@@ -2175,7 +2201,7 @@ test "gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + ga
                         try std.testing.expect(std.math.isNan(out_ptr[oidx]));
                     } else {
                         var acc: f32 = 0.0;
-                        for (0..K) |j| acc += left_ref[(l * M + mi) * K + j] * right_ref[(r * N + ni) * K + j];
+                        for (0..K) |j| acc = @mulAdd(f32, left_ref[(l * M + mi) * K + j], right_ref[(r * N + ni) * K + j], acc);
                         try elemSlice5ExpectF32Bits(acc, out_ptr[oidx]);
                     }
                 }
