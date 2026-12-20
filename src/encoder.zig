@@ -14,10 +14,10 @@
 //! `g_enc_states.resolve()` under the strict invariant: **only the caller thread retires
 //! `g_enc_states`** (never background completion handlers or timers).
 //!
-//! Supports optional zero-boilerplate `ReplayGraph` capture (`attachRecorder`) so any
-//! sequence of `ops.*` and `custom_kernel.dispatch` calls both executes AND records into
-//! a replayable graph. Recorder-only encoders (`raw == null`, `recorder != null`) carry
-//! no `CmdState`/`EncState` handle and keep direct recording behavior.
+//! Enforces the `live XOR recording` invariant: an `Encoder` is EITHER a live GPU compute
+//! encoder (`raw != null`, `recorder == null`) OR a record-only `ReplayGraph` capture encoder
+//! (`raw == null`, `recorder != null`), never both simultaneously. Calling `attachRecorder` on
+//! a live encoder returns `Error.UnsupportedOperation`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -747,6 +747,11 @@ pub const Encoder = struct {
     }
 
     fn verifyLive(self: *const Encoder, require_pipeline: bool) Error!void {
+        // Enforce `live XOR recording`: an encoder may never carry both a live backend handle
+        // and an attached ReplayGraph recorder.
+        if (self.raw != null and self.recorder != null) {
+            return Error.UnsupportedOperation;
+        }
         // Recorder-only encoders (`raw == null`, `recorder != null`) carry no CmdState.
         if (self.raw == null) {
             if (self.recorder != null) return;
@@ -815,7 +820,13 @@ pub const Encoder = struct {
         self.dispatch_tgmem_mask = 0;
     }
 
-    pub fn attachRecorder(self: *Encoder, graph: ?*ReplayGraph) void {
+    /// Attach (or detach with `null`) a `ReplayGraph` recorder to a recorder-only `Encoder`
+    /// (`raw == null`). Refuses live encoders (`raw != null`) with `Error.UnsupportedOperation`
+    /// to preserve the `live XOR recording` invariant.
+    pub fn attachRecorder(self: *Encoder, graph: ?*ReplayGraph) Error!void {
+        if (graph != null and self.raw != null) {
+            return Error.UnsupportedOperation;
+        }
         if (graph) |g| g.baked_valid = false;
         self.recorder = graph;
         self.staged_barrier = false;

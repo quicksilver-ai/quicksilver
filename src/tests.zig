@@ -4860,7 +4860,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         defer graph.deinit();
         const tt = qs.op_contract.mintTestTicket();
         var rec_enc: qs.Encoder = .{ .vt = &Counting.vt, .raw = null };
-        rec_enc.attachRecorder(&graph);
+        try rec_enc.attachRecorder(&graph);
         try rec_enc.bindPipeline(tt, pso);
         try rec_enc.setBuffer(dummy_buf, 0, 0);
         try rec_enc.launchThreadgroups(tt, .{ 2, 1, 1 }, .{ 32, 1, 1 });
@@ -7689,4 +7689,335 @@ test "mlx_compat: qs_mlx_set_stream_cb_dispatches pre-init returns default 48 wi
     const prev2 = qs.mlx.qs_mlx_set_stream_cb_dispatches(256);
     try std.testing.expectEqual(@as(u32, 48), prev1);
     try std.testing.expectEqual(@as(u32, 48), prev2);
+}
+
+test "WaveEngine: independent ops overlap with zero barriers; RAW/WAR/WAW emit barriers" {
+    var w: qs.wave_engine.WaveEngine = .{ .enabled = true };
+
+    // Op 1: read A, write B -> no barrier.
+    try std.testing.expect(!w.prepareOp(&.{
+        .{ .buf_raw = 0x1000, .is_write = false },
+        .{ .buf_raw = 0x2000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
+
+    // Op 2: independent (read A, write C) -> zero barrier (RAR is safe).
+    try std.testing.expect(!w.prepareOp(&.{
+        .{ .buf_raw = 0x1000, .is_write = false },
+        .{ .buf_raw = 0x3000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
+
+    // Op 3: RAW on B (read B, write D) -> barrier!
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0x2000, .is_write = false },
+        .{ .buf_raw = 0x4000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
+
+    // Op 4: WAR on B (write B) -> barrier!
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0x2000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
+
+    // Op 5: WAW on B (write B again) -> barrier!
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0x2000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 3), w.barrierCount());
+}
+
+test "WaveEngine: inline-bytes skipped; non-inline buf_raw==0 forces conservative barrier" {
+    var w: qs.wave_engine.WaveEngine = .{ .enabled = true };
+
+    try std.testing.expect(!w.prepareOp(&.{
+        .{ .buf_raw = 0x1000, .is_write = true },
+    }, false));
+
+    // Inline setBytes tensor (buf_raw == 0, is_inline == true) does NOT trigger a barrier.
+    try std.testing.expect(!w.prepareOp(&.{
+        .{ .buf_raw = 0, .is_inline = true, .is_write = false },
+        .{ .buf_raw = 0x2000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
+
+    // Unexpected non-inline null buffer (buf_raw == 0, is_inline == false) forces conservative barrier.
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0, .is_inline = false, .is_write = false },
+        .{ .buf_raw = 0x3000, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
+}
+
+test "WaveEngine: immutable managed weight reads do not consume recent_reads slots or overflow" {
+    var w: qs.wave_engine.WaveEngine = .{ .enabled = true };
+
+    // Read > 300 distinct immutable `.managed_payload` weights with zero barriers and zero overflow!
+    for (0..320) |i| {
+        const weight_ptr: usize = 0x10000 + i * 64;
+        try std.testing.expect(!w.prepareOp(&.{
+            .{ .buf_raw = weight_ptr, .is_managed = true, .is_write = false },
+        }, false));
+    }
+    try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
+    try std.testing.expectEqual(@as(u16, 0), w.reads_len);
+    try std.testing.expect(w.read_any_managed);
+
+    // Writing to a managed buffer after any managed read triggers a WAR barrier.
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0x10000, .is_managed = true, .is_write = true },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
+
+    // Subsequent managed read of the written managed buffer triggers a RAW barrier.
+    try std.testing.expect(w.prepareOp(&.{
+        .{ .buf_raw = 0x10000, .is_managed = true, .is_write = false },
+    }, false));
+    try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
+}
+
+test "WaveEngine: graph replay entry/exit and back-to-back exec_arena barrier" {
+    var w: qs.wave_engine.WaveEngine = .{ .enabled = true };
+    const arena_ptr: usize = 0x90000;
+
+    // Eager op writes X.
+    try std.testing.expect(!w.prepareOp(&.{
+        .{ .buf_raw = 0x5000, .is_write = true },
+    }, false));
+
+    // Graph replay reading X requires an entry barrier.
+    try std.testing.expect(w.prepareGraphReplay(&.{
+        .{ .buf_raw = 0x5000, .is_write = false },
+    }, &.{}, &.{}, arena_ptr, false, false));
+    try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
+
+    // Finish graph replay with 2 internal barriers -> adds to barrierCount and tracks exec_arena.
+    try std.testing.expect(!w.finishGraphReplay(2, &.{
+        .{ .buf_raw = 0x6000, .is_write = true },
+    }, &.{}, &.{}, arena_ptr, false, false));
+    try std.testing.expectEqual(@as(u32, 3), w.barrierCount());
+
+    // Second back-to-back replay of the same graph hits exec_arena -> entry barrier!
+    try std.testing.expect(w.prepareGraphReplay(&.{
+        .{ .buf_raw = 0x7000, .is_write = false },
+    }, &.{}, &.{}, arena_ptr, false, false));
+    try std.testing.expectEqual(@as(u32, 4), w.barrierCount());
+}
+
+test "encoder: live XOR recording refuses attachRecorder on live encoder and verifyLive dual state" {
+    var graph = qs.ReplayGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    const Dummy = struct {
+        var fake_raw: u8 = 0;
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = undefined,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = undefined,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    var live_enc: qs.Encoder = .{
+        .vt = &Dummy.vt,
+        .raw = @ptrCast(&Dummy.fake_raw),
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, live_enc.attachRecorder(&graph));
+    try std.testing.expect(live_enc.recorder == null);
+
+    // Detaching null on a live encoder is a harmless no-op.
+    try live_enc.attachRecorder(null);
+
+    // Even if mutated directly into dual state, checkLive/verifyLive fails closed.
+    live_enc.recorder = &graph;
+    try std.testing.expectError(qs.Error.UnsupportedOperation, live_enc.checkLive());
+}
+
+test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariants (Rev 2.8 §3.6)" {
+    const oc = qs.op_contract;
+    try std.testing.expectEqual(oc.MAX_METAL_BUFFERS, @as(usize, qs.types.MAX_METAL_BUFFERS));
+
+    for (0..40) |slot| {
+        try std.testing.expect(!oc.isWriteInputSlot(0, slot));
+        try std.testing.expect(oc.isWriteInputSlot(0xFFFF_FFFF, slot));
+    }
+    const mask: u32 = (1 << 0) | (1 << 3) | (1 << 30);
+    try std.testing.expect(oc.isWriteInputSlot(mask, 0));
+    try std.testing.expect(!oc.isWriteInputSlot(mask, 1));
+    try std.testing.expect(!oc.isWriteInputSlot(mask, 2));
+    try std.testing.expect(oc.isWriteInputSlot(mask, 3));
+    try std.testing.expect(oc.isWriteInputSlot(mask, 30));
+    try std.testing.expect(!oc.isWriteInputSlot(mask, 31));
+    try std.testing.expect(!oc.isWriteInputSlot(mask, 35));
+}
+
+test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propagation, and late deinit (Rev 2.8 §3.3)" {
+    const FakeRb = struct {
+        var backing: [256]u8 align(16) = @splat(0);
+        var buf_released: usize = 0;
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            return .{
+                .raw = @ptrCast(&backing[0]),
+                .host_ptr = if (domain == .unified_shared) @ptrCast(&backing[0]) else null,
+                .len = len,
+                .domain = domain,
+            };
+        }
+        fn bufRelease(_: *anyopaque) void {
+            buf_released += 1;
+        }
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    const hc = try qs.HoldContext.create();
+    defer hc.destroy();
+    var fake_dev_raw: u8 = 0;
+
+    // 1. Discrete VRAM device (`has_unified_memory = false`) fails closed.
+    const discrete_dev: qs.Device = .{
+        .vt = &FakeRb.vt,
+        .raw = @ptrCast(&fake_dev_raw),
+        .info = .{
+            .backend = .cuda,
+            .has_unified_memory = false,
+            .matrix_accel = .none,
+        },
+    };
+    try std.testing.expectError(qs.Error.UnsupportedOperation, qs.Readback(f32).initWithHoldContext(discrete_dev, hc, 4));
+
+    // 2. UMA device succeeds, refuses unbound read(), honors stream_epoch fault & success.
+    const uma_dev: qs.Device = .{
+        .vt = &FakeRb.vt,
+        .raw = @ptrCast(&fake_dev_raw),
+        .info = .{
+            .backend = .metal,
+            .has_unified_memory = true,
+            .matrix_accel = .none,
+        },
+    };
+    FakeRb.buf_released = 0;
+    var rb = try qs.Readback(u32).initWithHoldContext(uma_dev, hc, 4);
+    try std.testing.expectError(qs.Error.UnsupportedOperation, rb.read());
+
+    const words: [*]u32 = @ptrCast(@alignCast(&FakeRb.backing[0]));
+    words[0] = 11;
+    words[1] = 22;
+    words[2] = 33;
+    words[3] = 44;
+
+    const EpochChecker = struct {
+        var fail: bool = false;
+        fn check(_: *anyopaque, _: u64) qs.Error!void {
+            if (fail) return qs.Error.CommandBufferExecutionFailed;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    rb.attachProducer(.{ .stream_epoch = .{
+        .ctx = @ptrCast(&dummy_ctx),
+        .epoch = 7,
+        .check_fn = EpochChecker.check,
+    } });
+
+    // Producer fault propagates; never returns stale bytes.
+    EpochChecker.fail = true;
+    try std.testing.expectError(qs.Error.CommandBufferExecutionFailed, rb.read());
+
+    // Healthy producer returns exact slice.
+    EpochChecker.fail = false;
+    const out = try rb.read();
+    try std.testing.expectEqualSlices(u32, &.{ 11, 22, 33, 44 }, out);
+
+    // 3. Dropping Readback while a GPU hold is in flight defers buffer release until hold drop.
+    const h = rb.buf.ownerHold().?;
+    h.acquireOpen();
+    h.promoteOpenToGpu();
+    rb.deinit();
+    try std.testing.expectEqual(@as(usize, 0), FakeRb.buf_released);
+    _ = h.releaseGpu();
+    try std.testing.expectEqual(@as(usize, 1), FakeRb.buf_released);
 }

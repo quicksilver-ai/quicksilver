@@ -137,7 +137,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     defer graph.deinit();
     {
         var rec_enc: qs.Encoder = .{ .vt = &PluginProbe.counted_vt, .raw = null };
-        rec_enc.attachRecorder(&graph);
+        try rec_enc.attachRecorder(&graph);
         try rec_enc.bindPipeline(test_ticket, pso);
         try rec_enc.setBuffer(out_buf.raw, 0, 0);
         const replay_seed: u32 = 0x2000;

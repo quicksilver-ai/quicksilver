@@ -1468,16 +1468,13 @@ fn dispatchPsoRwMetal(
         for (outputs) |out_t| {
             try ops_mod.fillAny(dev, cache, enc, out_t, iv);
         }
-        // During ReplayGraph capture (`enc.recorder != null`), `replay.zig` tracks WAW edges
-        // between `fillAny` (writing each `out_t`) and this dispatch (writing each `out_t`),
-        // inserting only the local fill -> kernel edge instead of a full-graph fence.
-        if (enc.recorder == null) enc.memoryBarrierBuffers();
+        // Under `live XOR recording`, `enc.raw != null` iff `enc.recorder == null`.
+        if (enc.raw != null) enc.memoryBarrierBuffers();
     }
     try enc.bindPipeline(ticket, pso);
     var slot: u32 = 0;
     for (inputs, 0..) |in_t, i| {
-        const is_in_write = (i >= 31) or (((write_in_mask >> @as(u5, @intCast(i))) & 1) != 0);
-        if (is_in_write) {
+        if (op_contract.isWriteInputSlot(write_in_mask, i)) {
             try enc.setTensor(in_t, slot);
         } else {
             try enc.setTensorReadOnly(in_t, slot);
