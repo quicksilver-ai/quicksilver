@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -13,6 +15,7 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUNNER = REPO_ROOT / "scripts" / "ci" / "run-gpu-tests.py"
+FIXTURE_ZIG = REPO_ROOT / "scripts" / "ci" / "gpu-test-runner-fixture.zig"
 
 MOCK_SERVER_TEMPLATE = """#!/usr/bin/env python3
 import os, struct, sys, time
@@ -21,6 +24,7 @@ TESTS = {tests!r}
 OUTCOMES = {outcomes!r}
 STDERR_MSGS = {stderr_msgs!r}
 EXIT_CODE = {exit_code!r}
+ZIG_VERSION = {zig_version!r}
 
 def send(tag, body=b""):
     sys.stdout.buffer.write(struct.pack("<II", tag, len(body)) + body)
@@ -35,7 +39,7 @@ def recv():
     return tag, body
 
 assert sys.argv[1:] == ["--listen=-"], f"bad args: {{sys.argv}}"
-send(0, b"0.17.1")
+send(0, ZIG_VERSION.encode("utf-8"))
 
 while True:
     tag, body = recv()
@@ -78,6 +82,7 @@ def write_mock_binary(
     outcomes: list,
     stderr_msgs: dict[int, str] | None = None,
     exit_code: int = 0,
+    zig_version: str = "0.17.1",
 ) -> pathlib.Path:
     p = td / name
     p.write_text(
@@ -86,11 +91,46 @@ def write_mock_binary(
             outcomes=outcomes,
             stderr_msgs=stderr_msgs or {},
             exit_code=exit_code,
+            zig_version=zig_version,
         ),
         encoding="utf-8",
     )
     p.chmod(p.stat().st_mode | stat.S_IXUSR)
     return p
+
+
+def parse_summary(text: str) -> dict[str, object]:
+    lines = text.splitlines()
+    counts_match = re.match(
+        r"^total: (\d+), executed: (\d+), passed: (\d+), skipped_allowed: (\d+), skipped_disallowed: (\d+), failed: (\d+)$",
+        lines[3] if len(lines) > 3 else "",
+    )
+    assert counts_match is not None, f"malformed summary counts line:\n{text}"
+    failed_entries: dict[str, str] = {}
+    skipped_allowed: list[str] = []
+    skipped_disallowed: list[str] = []
+    for line in lines[4:]:
+        if line.startswith("  FAIL: "):
+            rest = line[len("  FAIL: "):]
+            name, _, reason = rest.rpartition(" [")
+            failed_entries[name] = reason.rstrip("]")
+        elif line.startswith("  SKIP (allowed): "):
+            skipped_allowed.append(line[len("  SKIP (allowed): "):])
+        elif line.startswith("  SKIP (DISALLOWED): "):
+            skipped_disallowed.append(line[len("  SKIP (DISALLOWED): "):])
+    return {
+        "header": lines[0],
+        "zig_version": lines[1].removeprefix("zig_version: "),
+        "total": int(counts_match.group(1)),
+        "executed": int(counts_match.group(2)),
+        "passed": int(counts_match.group(3)),
+        "skipped_allowed_count": int(counts_match.group(4)),
+        "skipped_disallowed_count": int(counts_match.group(5)),
+        "failed_count": int(counts_match.group(6)),
+        "skipped_allowed": skipped_allowed,
+        "skipped_disallowed": skipped_disallowed,
+        "failed": failed_entries,
+    }
 
 
 class RunGpuTestsUnit(unittest.TestCase):
@@ -213,6 +253,91 @@ class RunGpuTestsUnit(unittest.TestCase):
         sym_allow.symlink_to(real_allow)
         mock = write_mock_binary(self.td, "mock-sym", ["t_ok"], [(0, 0, 0)])
         self.assertEqual(self._run("--binary", str(mock), "--allowlist", str(sym_allow)).returncode, 2)
+
+    def test_zig_version_mismatch_refused(self) -> None:
+        mock = write_mock_binary(self.td, "mock-old-zig", ["t_ok"], [(0, 0, 0)], zig_version="0.99.0")
+        allow = self.td / "allow.txt"
+        allow.write_text("", encoding="utf-8")
+        res = self._run("--binary", str(mock), "--allowlist", str(allow))
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("zig_version mismatch", res.stderr)
+
+    def test_relative_dot_binary_path_works(self) -> None:
+        write_mock_binary(self.td, "rel-bin", ["t_ok"], [(0, 0, 0)])
+        allow = self.td / "allow.txt"
+        allow.write_text("", encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, "-I", str(RUNNER), "--binary", "./rel-bin", "--allowlist", str(allow)],
+            cwd=self.td,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertTrue(res.stdout.startswith("pass 1, skip 0 (allowed), fail 0\n"))
+
+    def test_real_zig_fixture_binary_protocol_fidelity(self) -> None:
+        fixture_bin_env = os.environ.get("QS_GPU_RUNNER_FIXTURE_BIN", "")
+        if fixture_bin_env:
+            fixture_bin = pathlib.Path(fixture_bin_env)
+        else:
+            zig = os.environ.get("ZIG") or shutil.which("zig")
+            self.assertIsNotNone(zig, "zig must be on PATH or QS_GPU_RUNNER_FIXTURE_BIN must be set")
+            fixture_bin = self.td / "gpu-runner-fixture"
+            build = subprocess.run(
+                [zig, "test", str(FIXTURE_ZIG), "--test-no-exec", f"-femit-bin={fixture_bin}"],
+                cwd=self.td,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(build.returncode, 0, f"zig test build failed: {build.stderr}")
+
+        allow = self.td / "fixture-allow.txt"
+        allow.write_text("gpu-test-runner-fixture.test.skip\n", encoding="utf-8")
+        summary_path = self.td / "fixture-summary.txt"
+        res = self._run(
+            "--binary", str(fixture_bin),
+            "--allowlist", str(allow),
+            "--summary-out", str(summary_path),
+        )
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        parsed = parse_summary(summary_path.read_text(encoding="utf-8"))
+        self.assertTrue(
+            str(parsed["header"]).startswith("pass 1, skip 1 (allowed), skip_disallowed 0, fail 3"),
+            parsed["header"],
+        )
+        self.assertEqual(parsed["total"], 5)
+        self.assertEqual(parsed["executed"], 5)
+        self.assertEqual(parsed["passed"], 1)
+        self.assertEqual(parsed["skipped_allowed_count"], 1)
+        self.assertEqual(parsed["skipped_disallowed_count"], 0)
+        self.assertEqual(parsed["failed_count"], 3)
+        self.assertEqual(parsed["skipped_allowed"], ["gpu-test-runner-fixture.test.skip"])
+        failed = parsed["failed"]
+        assert isinstance(failed, dict)
+        self.assertIn("gpu-test-runner-fixture.test.fail", failed)
+        self.assertIn("test failed", failed["gpu-test-runner-fixture.test.fail"])
+        self.assertIn("gpu-test-runner-fixture.test.leak", failed)
+        self.assertIn("memory leaks=1", failed["gpu-test-runner-fixture.test.leak"])
+        self.assertIn("gpu-test-runner-fixture.test.log_err", failed)
+        self.assertIn("log errors=1", failed["gpu-test-runner-fixture.test.log_err"])
+
+        # Same real Zig binary with empty allow-list must flag skip as disallowed.
+        empty_allow = self.td / "empty-allow.txt"
+        empty_allow.write_text("", encoding="utf-8")
+        summary_empty = self.td / "fixture-summary-empty.txt"
+        res_empty = self._run(
+            "--binary", str(fixture_bin),
+            "--allowlist", str(empty_allow),
+            "--summary-out", str(summary_empty),
+        )
+        self.assertEqual(res_empty.returncode, 1)
+        parsed_empty = parse_summary(summary_empty.read_text(encoding="utf-8"))
+        self.assertEqual(parsed_empty["skipped_allowed_count"], 0)
+        self.assertEqual(parsed_empty["skipped_disallowed_count"], 1)
+        self.assertEqual(parsed_empty["skipped_disallowed"], ["gpu-test-runner-fixture.test.skip"])
+        self.assertEqual(parsed_empty["failed_count"], 3)
 
     def test_checked_in_allowlist_valid_and_matches_gpu_tests_zig(self) -> None:
         allow_path = REPO_ROOT / "src" / "gpu_tests_skip_allowlist.txt"

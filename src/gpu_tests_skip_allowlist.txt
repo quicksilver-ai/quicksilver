@@ -1,4 +1,7 @@
-# Single owner of allowed skipped tests in `quicksilver-gpu-test` (shared by Lane A and Lane B).
+# Single owner of allowed skipped tests in `quicksilver-gpu-test` for Lane A
+# (Darkbloom paravirtual macOS runner). Lane B (NAX hardware) uses its own allow-list
+# because paravirtual-only skips (NAX and MTLResidencySet) must not be accepted on NAX hardware.
+#
 # Seeded from Darkbloom macOS runner run 50575895130 (job 156058150187, main 16f2c3e1):
 # Apple Paravirtual device | backend=metal | API 4.1 | unified=true | NAX=false | max_buf=8 GiB
 # (pass 79, skip 6, fail 0).
@@ -6,8 +9,7 @@
 # Rules:
 # - Exact Zig test names only (one per line; no wildcards or regexes).
 # - Every entry must correspond to a real `test "..."` in `src/gpu_tests.zig`.
-# - Any skipped test NOT listed here fails the run.
-# - Under `QS_REQUIRE_NAX=1` (Lane B on NAX hardware), NAX tests fail instead of skipping.
+# - Any skipped test NOT listed here fails the Lane A run.
 
 # Metal 4.0 NAX tests (unsupported on paravirtual / pre-M5 GPUs where supportsNax() == false):
 gpu_tests.test.gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)

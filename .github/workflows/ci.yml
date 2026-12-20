@@ -134,7 +134,8 @@ jobs:
 
       - name: Run Metal GPU test binary with skip allow-list (Lane A)
         run: |
-          python3 -I scripts/ci/test-run-gpu-tests.py -v
+          zig test scripts/ci/gpu-test-runner-fixture.zig --test-no-exec -femit-bin="$RUNNER_TEMP/gpu-runner-fixture"
+          QS_GPU_RUNNER_FIXTURE_BIN="$RUNNER_TEMP/gpu-runner-fixture" python3 -I scripts/ci/test-run-gpu-tests.py -v
           python3 -I scripts/ci/run-gpu-tests.py \
             --binary ./zig-out/bin/quicksilver-gpu-test \
             --allowlist src/gpu_tests_skip_allowlist.txt \

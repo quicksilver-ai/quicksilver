@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import re
 import select
 import signal
 import struct
@@ -19,6 +20,10 @@ import subprocess
 import sys
 import threading
 import time
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+DEFAULT_ZIG_ZON = REPO_ROOT / "build.zig.zon"
+MIN_ZIG_VER_RE = re.compile(r'\.minimum_zig_version\s*=\s*"([^"]+)"')
 
 # std.zig.Client.Message.Tag
 CLIENT_EXIT = 0
@@ -45,6 +50,20 @@ class ProtocolError(RuntimeError):
 
 class RunTimeoutError(RuntimeError):
     pass
+
+
+class VersionMismatchError(ValueError):
+    pass
+
+
+def load_pinned_zig_version(zon_path: pathlib.Path) -> str:
+    if zon_path.is_symlink() or not zon_path.is_file():
+        raise ValueError(f"build.zig.zon missing or not a regular file: {zon_path}")
+    text = zon_path.read_text(encoding="utf-8")
+    matches = MIN_ZIG_VER_RE.findall(text)
+    if len(matches) != 1 or not matches[0].strip():
+        raise ValueError(f"cannot read unique .minimum_zig_version from {zon_path}")
+    return matches[0].strip()
 
 
 def load_allowlist(path: pathlib.Path) -> set[str]:
@@ -154,6 +173,7 @@ def _kill_proc_group(proc: subprocess.Popen) -> None:
 def run_suite(
     binary: pathlib.Path,
     allowlist: set[str],
+    expected_zig_version: str,
     timeout_secs: float,
     probe_mode: bool,
     log_out: pathlib.Path | None,
@@ -165,7 +185,7 @@ def run_suite(
     log_fp = log_out.open("wb") if log_out else None
 
     proc = subprocess.Popen(
-        [str(binary), "--listen=-"],
+        [str(binary.resolve()), "--listen=-"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -207,6 +227,11 @@ def run_suite(
         if tag != SERVER_ZIG_VERSION:
             raise ProtocolError(f"expected zig_version (0), got tag {tag}")
         zig_version = body.decode("utf-8", errors="replace")
+        if zig_version != expected_zig_version:
+            raise VersionMismatchError(
+                f"zig_version mismatch: test binary reported {zig_version!r}, "
+                f"expected {expected_zig_version!r} from build.zig.zon"
+            )
 
         _send_message(proc.stdin, CLIENT_QUERY_TEST_METADATA)
         tag, body = _recv_message(out_fd, deadline)
@@ -260,15 +285,14 @@ def run_suite(
         rc = proc.wait(timeout=wait_left)
         if rc != 0:
             protocol_failure = f"test binary exited with status {rc} after shutdown"
-    except RunTimeoutError as exc:
-        _kill_proc_group(proc)
+    except VersionMismatchError:
+        raise
+    except (RunTimeoutError, subprocess.TimeoutExpired) as exc:
         failed.append((current_test, f"timeout after {timeout_secs:.0f}s: {exc}"))
     except EOFError:
-        _kill_proc_group(proc)
         rc = proc.poll()
         failed.append((current_test, f"crashed/exited early (rc={rc})"))
     except (ProtocolError, BrokenPipeError, OSError) as exc:
-        _kill_proc_group(proc)
         protocol_failure = f"protocol error during {current_test}: {exc}"
     finally:
         _kill_proc_group(proc)
@@ -331,6 +355,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Zig GPU test binary and enforce skip allow-list.")
     parser.add_argument("--binary", required=True, type=pathlib.Path, help="Path to compiled Zig test binary")
     parser.add_argument("--allowlist", type=pathlib.Path, help="Path to skip allow-list file")
+    parser.add_argument(
+        "--zig-version-zon",
+        type=pathlib.Path,
+        default=DEFAULT_ZIG_ZON,
+        help="Path to build.zig.zon owning .minimum_zig_version",
+    )
     parser.add_argument("--summary-out", type=pathlib.Path, help="Path to write pass/skip/fail summary")
     parser.add_argument("--log-out", type=pathlib.Path, help="Optional path to capture test stderr log")
     parser.add_argument("--timeout-secs", type=float, default=600.0, help="Overall run timeout in seconds")
@@ -350,10 +380,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
+        expected_zig_version = load_pinned_zig_version(args.zig_version_zon)
         allowlist = load_allowlist(args.allowlist) if args.allowlist is not None else set()
         exit_code, summary = run_suite(
             binary=args.binary,
             allowlist=allowlist,
+            expected_zig_version=expected_zig_version,
             timeout_secs=args.timeout_secs,
             probe_mode=args.probe_mode,
             log_out=args.log_out,
