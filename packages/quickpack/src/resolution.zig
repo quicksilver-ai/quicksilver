@@ -2,6 +2,7 @@
 const std = @import("std");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
+const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const Allocator = std.mem.Allocator;
 
@@ -54,21 +55,54 @@ pub fn loadReader(
     };
 }
 
+pub fn hasEnvTargetOrRecipes(env_map: *const std.process.Environ.Map) bool {
+    if (env_map.get(recipe.RECIPES_ENV_VAR)) |raw| {
+        if (std.mem.trim(u8, raw, " \t\r\n:,").len > 0) return true;
+    }
+    for (recipe.TARGET_ENV_VARS) |key| {
+        if (env_map.get(key)) |raw| {
+            if (std.mem.trim(u8, raw, " \t\r\n").len > 0) return true;
+        }
+    }
+    return false;
+}
+
 pub fn prepare(m: *manifest.Manifest, env: []const u8, cli: []const []const u8) ![32]u8 {
+    return prepareOrder(m, env, cli, true);
+}
+
+pub fn prepareOrder(
+    m: *manifest.Manifest,
+    env: []const u8,
+    cli: []const []const u8,
+    sort_recipes: bool,
+) ![32]u8 {
     std.mem.sort(manifest.DepSpec, m.deps.items, {}, struct {
         fn less(_: void, lhs: manifest.DepSpec, rhs: manifest.DepSpec) bool {
             return std.mem.lessThan(u8, lhs.name, rhs.name);
         }
     }.less);
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var recipe_digests: std.ArrayListUnmanaged([64]u8) = .empty;
+    defer recipe_digests.deinit(m.allocator);
+
     var paths = std.mem.tokenizeAny(u8, env, ":,");
     while (paths.next()) |raw| {
         const path = std.mem.trim(u8, raw, " \t\r\n");
-        if (path.len != 0) hash.update(&(try fetcher.sha256File(m.allocator, path)));
+        if (path.len != 0) try recipe_digests.append(m.allocator, try fetcher.sha256File(m.allocator, path));
     }
     for (cli) |path| {
-        if (path.len != 0) hash.update(&(try fetcher.sha256File(m.allocator, path)));
+        if (path.len != 0) try recipe_digests.append(m.allocator, try fetcher.sha256File(m.allocator, path));
     }
+    if (sort_recipes) {
+        std.mem.sort([64]u8, recipe_digests.items, {}, struct {
+            fn less(_: void, lhs: [64]u8, rhs: [64]u8) bool {
+                return std.mem.lessThan(u8, &lhs, &rhs);
+            }
+        }.less);
+    }
+
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for (recipe_digests.items) |*rd| hash.update(rd);
     for (m.deps.items, 0..) |d, i| {
         if (i > 0 and std.mem.eql(u8, d.name, m.deps.items[i - 1].name)) return error.DuplicateDependency;
         if (d.adapter_recipe) |path| hash.update(&(try fetcher.sha256File(m.allocator, path)));
@@ -76,6 +110,86 @@ pub fn prepare(m: *manifest.Manifest, env: []const u8, cli: []const []const u8) 
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     return digest;
+}
+
+pub const FingerprintMatch = struct {
+    expected: [64]u8,
+    inputs: [32]u8,
+    sort_lists: bool,
+    sort_recipes: bool,
+};
+
+fn matchFingerprintWithInputs(
+    lf: *const manifest.Lockfile,
+    locked: *const [64]u8,
+    m: *const manifest.Manifest,
+    endpoint: []const u8,
+    device: ?[]const u8,
+    fixed_builds: ?bool,
+    inputs: [32]u8,
+    sort_recipes: bool,
+) !?FingerprintMatch {
+    const build_modes: []const bool = if (fixed_builds) |b|
+        (if (b) &.{true} else &.{false})
+    else
+        &.{ false, true };
+    for ([_]bool{ true, false }) |sort_lists| {
+        for (build_modes) |builds| {
+            const candidate = try lf.fingerprintOrder(m, endpoint, device, builds, inputs, sort_lists);
+            if (std.mem.eql(u8, locked, &candidate)) {
+                return .{
+                    .expected = candidate,
+                    .inputs = inputs,
+                    .sort_lists = sort_lists,
+                    .sort_recipes = sort_recipes,
+                };
+            }
+        }
+    }
+    return null;
+}
+
+/// Shared resolution-fingerprint owner called by `install --frozen`, `verify`, and `run`.
+/// - `fixed_builds`: non-null for `install --frozen` (enforces exact build mode); null for `verify` / `run`.
+/// Checks canonical sorted recipe + list order first, then legacy orderings so unchanged lockfiles
+/// written before canonical sorting still verify cleanly.
+pub fn checkFingerprint(
+    lf: *const manifest.Lockfile,
+    m: *manifest.Manifest,
+    endpoint: []const u8,
+    device: ?[]const u8,
+    fixed_builds: ?bool,
+    env_recipes: []const u8,
+    cli_recipes: []const []const u8,
+    command: []const u8,
+) !FingerprintMatch {
+    const locked = lf.resolution orelse {
+        if (lf.legacy_v1) {
+            std.debug.print("{s}: run qpk lock to migrate the v1 lock\n", .{command});
+            return error.LegacyLockfile;
+        }
+        std.debug.print("{s}: lock has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{command});
+        return error.IncompleteResolution;
+    };
+
+    const canonical_inputs = try prepareOrder(m, env_recipes, cli_recipes, true);
+    if (try matchFingerprintWithInputs(lf, &locked, m, endpoint, device, fixed_builds, canonical_inputs, true)) |hit| {
+        return hit;
+    }
+
+    const legacy_inputs = try prepareOrder(m, env_recipes, cli_recipes, false);
+    if (!std.mem.eql(u8, &legacy_inputs, &canonical_inputs)) {
+        if (try matchFingerprintWithInputs(lf, &locked, m, endpoint, device, fixed_builds, legacy_inputs, false)) |hit| {
+            return hit;
+        }
+    }
+
+    std.debug.print("{s}: FAIL resolution drift for endpoint={s}, device={s}\n", .{
+        command,
+        endpoint,
+        device orelse "<none>",
+    });
+    return error.ResolutionDrift;
 }
 
 // Walk reverse edges breadth-first. The first route to the project is

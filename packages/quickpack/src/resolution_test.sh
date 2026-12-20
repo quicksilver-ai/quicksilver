@@ -515,3 +515,94 @@ reject "$qpk" add github:fixture/moving@main --allow-builds
 reject "$qpk" install github:fixture/moving@main --endpoint cpu --device dev-a
 grep -q UnpinnedDependency log
 "$qpk" verify --endpoint cpu --device dev-a
+
+# #412, #413, #439: shared resolution-fingerprint owner across verify, run, and install --frozen,
+# env-only QPK_RECIPES/QPK_DEVICE_FILE/QPK_DEVICE enforcement in verify, and order-independent recipe hashing.
+mkdir "$work/fp_owner"
+cd "$work/fp_owner"
+mkdir -p upstream profiles recipes
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
+echo payload > upstream/data
+cat > profiles/dev-a.yaml <<'YAML'
+schema_version: 1
+device_id: dev-a
+vendor: apple
+endpoints: [cpu]
+features: [feat_a]
+YAML
+cat > profiles/dev-b.yaml <<'YAML'
+schema_version: 1
+device_id: dev-b
+vendor: apple
+endpoints: [cpu]
+features: [feat_a]
+YAML
+cat > recipes/base.yaml <<'YAML'
+schema: 1
+recipe:
+  name: base
+  version: 1
+target:
+  endpoint: cpu
+env:
+  BASE_FLAG: "1"
+YAML
+cat > recipes/child.yaml <<'YAML'
+schema: 1
+recipe:
+  name: child
+  version: 1
+  fallback: base
+target:
+  endpoint: cpu
+  features: [feat_a]
+env:
+  CHILD_FLAG: "1"
+YAML
+cat > quickpack.yaml <<'YAML'
+package:
+  name: fpowner
+  version: 0.1.0
+scripts:
+  probe: 'echo RAN > ran.marker'
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+
+"$qpk" install --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/base.yaml --recipe recipes/child.yaml
+
+# #439: reordered CLI / env recipes for the same sealed chain must match in verify, install --frozen, and run.
+"$qpk" verify --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/child.yaml --recipe recipes/base.yaml
+"$qpk" install --frozen --no-build --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/child.yaml --recipe recipes/base.yaml
+QPK_RECIPES="recipes/child.yaml:recipes/base.yaml" "$qpk" verify --endpoint cpu --device profiles/dev-a.yaml
+rm -f ran.marker
+"$qpk" run --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/child.yaml --recipe recipes/base.yaml probe
+test -f ran.marker
+rm -f ran.marker
+"$qpk" probe --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/child.yaml --recipe recipes/base.yaml
+test -f ran.marker
+
+# #412: env-only QPK_RECIPES / QPK_DEVICE_FILE / QPK_DEVICE (no CLI flags) must be enforced by verify.
+QPK_DEVICE_FILE="profiles/dev-a.yaml" QPK_RECIPES="recipes/child.yaml:recipes/base.yaml" "$qpk" verify
+reject env QPK_RECIPES="recipes/base.yaml" "$qpk" verify
+grep -q ResolutionDrift log
+reject env QPK_DEVICE_FILE="profiles/dev-b.yaml" QPK_RECIPES="recipes/base.yaml:recipes/child.yaml" "$qpk" verify
+grep -q ResolutionDrift log
+reject env QPK_DEVICE="dev-b" "$qpk" verify
+grep -q ResolutionDrift log
+reject env QUICKSILVER_ENDPOINT="metal" "$qpk" verify
+grep -q ResolutionDrift log
+
+# #413: qpk run and qpk <script> must refuse resolution drift before running any script.
+rm -f ran.marker
+reject "$qpk" run --endpoint cpu --device profiles/dev-b.yaml --recipe recipes/base.yaml --recipe recipes/child.yaml probe
+grep -q ResolutionDrift log
+test ! -e ran.marker
+reject "$qpk" run --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/base.yaml probe
+grep -q ResolutionDrift log
+test ! -e ran.marker
+reject "$qpk" probe
+grep -q ResolutionDrift log
+test ! -e ran.marker

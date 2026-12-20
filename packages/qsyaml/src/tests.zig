@@ -609,3 +609,98 @@ test "qsyaml (#496 M9): oracle_runner uses the pinned fixed seed list only and n
     try testing.expect(std.mem.indexOf(u8, src, "0x5153_5941_4D4C_0001") != null);
     try testing.expect(std.mem.indexOf(u8, src, "0x86c5_3954_2b7f_ea05") != null);
 }
+
+test "qsyaml (#701): inline ' #' comments terminate plain map keys and block colon search (Psych parity)" {
+    // 1. Block map key with ` #` before colon: `#BAR: "1"` is a comment, so `overrides`
+    //    receives plain scalar `"FOO"` (not a map with key `"FOO #BAR"`), matching Psych.
+    {
+        var d = try qsyaml.parse(alloc, "overrides:\n  FOO #BAR: \"1\"\n", .{});
+        defer d.deinit();
+        const root = try d.asMap(null);
+        try testing.expectError(qsyaml.Error.TypeMismatch, root.getMap("overrides", null));
+        try testing.expectEqualStrings("FOO", try root.getString("overrides", null));
+    }
+    // Sibling block map entries where one line has ` #` before `:` must be refused (matches Psych).
+    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "overrides:\n  A: \"0\"\n  FOO #BAR: \"1\"\n", .{}));
+    try testing.expectError(qsyaml.Error.InvalidIndentation, qsyaml.parse(alloc, "overrides:\n  FOO #BAR: \"1\"\n  A: \"0\"\n", .{}));
+    // Compact sequence item with ` #` before `:` is a plain scalar `"FOO"`, not a map.
+    {
+        var d = try qsyaml.parse(alloc, "- FOO #BAR: \"1\"\n", .{});
+        defer d.deinit();
+        const items = try d.root.asList(null, null);
+        try testing.expectEqual(@as(usize, 1), items.len);
+        try testing.expectEqualStrings("FOO", try items[0].asString(null, null));
+    }
+
+    // 2. Flow map keys with ` #` before `:` are refused (comment eats the rest of the line,
+    //    so `:` / `}` is unreachable, matching Psych SyntaxError).
+    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "overrides: {FOO #X: \"1\"}\n", .{}));
+    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "x: {a #b: c}\n", .{}));
+    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "k: {a: 1, b # c: 2}\n", .{}));
+    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "k: {a: 1 # c}\n", .{}));
+    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "k: {a: 1 # c\n}\n", .{}));
+    // Tabs inside the comment tail after a plain key or flow key remain TabForbidden.
+    try testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "FOO #BAR\t: \"1\"\n", .{}));
+    try testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "overrides: {FOO #X\t: \"1\"}\n", .{}));
+
+    // 3. Root plain scalar whose trailing comment contains `: ` parses as a root scalar,
+    //    NOT a root mapping (matches Psych).
+    {
+        var d = try qsyaml.parse(alloc, "just a comment text # with: colon\n", .{});
+        defer d.deinit();
+        try testing.expectEqualStrings("just a comment text", try d.root.asString(null, null));
+    }
+    {
+        var d = try qsyaml.parse(alloc, "a:b # comment: 1\n", .{});
+        defer d.deinit();
+        try testing.expectEqualStrings("a:b", try d.root.asString(null, null));
+    }
+
+    // 4. Positive controls: quoted keys with ` #`, plain keys with non-whitespace `#`,
+    //    values with ` #` comments, quoted values with tabs, and flow maps with quoted keys
+    //    or trailing comments after `}`.
+    {
+        const ok_yaml =
+            \\overrides:
+            \\  "FOO #BAR": "1"
+            \\  'BAZ #QUX': "2"
+            \\  FOO#BAR: "3"
+            \\  https://a#b: "4"
+            \\  a:#b: "5"
+            \\  FOO: bar # baz
+            \\  HASHVAL: b#c # tail
+            \\flow_dq: {"FOO #X": "1"} # c
+            \\flow_sq: {'FOO #X': "2"} # c
+            \\flow_plain_hash: {FOO#X: "3"} # c
+            \\flow_comment_after: {a: 1} # c
+            \\
+        ;
+        var d = try qsyaml.parse(alloc, ok_yaml, .{});
+        defer d.deinit();
+        const root = try d.asMap(null);
+        const ov = try root.getMap("overrides", null);
+        try testing.expectEqualStrings("1", try ov.getString("FOO #BAR", null));
+        try testing.expectEqualStrings("2", try ov.getString("BAZ #QUX", null));
+        try testing.expectEqualStrings("3", try ov.getString("FOO#BAR", null));
+        try testing.expectEqualStrings("4", try ov.getString("https://a#b", null));
+        try testing.expectEqualStrings("5", try ov.getString("a:#b", null));
+        try testing.expectEqualStrings("bar", try ov.getString("FOO", null));
+        try testing.expectEqualStrings("b#c", try ov.getString("HASHVAL", null));
+
+        const fdq = try root.getMap("flow_dq", null);
+        try testing.expectEqualStrings("1", try fdq.getString("FOO #X", null));
+        const fsq = try root.getMap("flow_sq", null);
+        try testing.expectEqualStrings("2", try fsq.getString("FOO #X", null));
+        const fph = try root.getMap("flow_plain_hash", null);
+        try testing.expectEqualStrings("3", try fph.getString("FOO#X", null));
+        const fca = try root.getMap("flow_comment_after", null);
+        try testing.expectEqual(@as(u32, 1), try fca.getInt(u32, "a", null));
+    }
+    // Quoted value containing a literal tab after a plain key still parses cleanly.
+    {
+        var d = try qsyaml.parse(alloc, "TABVAL: \"x\ty\" # comment\n", .{});
+        defer d.deinit();
+        const root = try d.asMap(null);
+        try testing.expectEqualStrings("x\ty", try root.getString("TABVAL", null));
+    }
+}

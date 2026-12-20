@@ -155,64 +155,6 @@ struct QsStridedCopyParams {
     int64_t strides[8];
 };
 
-struct QsBcastElemParams {
-    uint total;
-    uint ndim;
-    uint op; // 0=add, 1=mul, 2=silu_mul, 3=sub, 4=div
-    uint _pad;
-    int shape[8];
-    int64_t a_strides[8];
-    int64_t b_strides[8];
-};
-
-inline float qs_apply_elem(float fa, float fb, uint op) {
-    if (op == 0u) return fa + fb;
-    if (op == 1u) return fa * fb;
-    if (op == 2u) return ((fa < -80.0f) ? 0.0f : (fa * qs_ops_safe_sigmoid(fa))) * fb;
-    if (op == 3u) return fa - fb;
-    return fa / fb;
-}
-
-kernel void qs_elemwise_bcast_bf16(
-    const device bfloat16_t* a       [[buffer(0)]],
-    const device bfloat16_t* b       [[buffer(1)]],
-    device bfloat16_t* out           [[buffer(2)]],
-    constant QsBcastElemParams& p    [[buffer(3)]],
-    uint tid                         [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    uint rem = tid;
-    int64_t oa = 0;
-    int64_t ob = 0;
-    for (int d = int(p.ndim) - 1; d >= 0; --d) {
-        const uint dim = uint(p.shape[d]);
-        const uint idx = rem % dim;
-        rem /= dim;
-        oa += int64_t(idx) * p.a_strides[d];
-        ob += int64_t(idx) * p.b_strides[d];
-    }
-    out[tid] = bfloat16_t(qs_apply_elem(float(a[oa]), float(b[ob]), p.op));
-}
-
-kernel void qs_elemwise_bcast_f32(
-    const device float* a            [[buffer(0)]],
-    const device float* b            [[buffer(1)]],
-    device float* out                [[buffer(2)]],
-    constant QsBcastElemParams& p    [[buffer(3)]],
-    uint tid                         [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    uint rem = tid;
-    int64_t oa = 0;
-    int64_t ob = 0;
-    for (int d = int(p.ndim) - 1; d >= 0; --d) {
-        const uint dim = uint(p.shape[d]);
-        const uint idx = rem % dim;
-        rem /= dim;
-        oa += int64_t(idx) * p.a_strides[d];
-        ob += int64_t(idx) * p.b_strides[d];
-    }
-    out[tid] = qs_apply_elem(a[oa], b[ob], p.op);
-}
-
 // ---------------------------------------------------------------------------
 // 12. In-Place Slice Update (`qs_slice_update_*`) & KV Append (`qs_kv_append_bf16`)
 //     Vectorized 128-bit `uint4` fast path when inner bytes and row strides are 16B-aligned.
