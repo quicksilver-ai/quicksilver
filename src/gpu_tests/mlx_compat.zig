@@ -803,21 +803,25 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
     const K = 32;
     const N = 4;
     const eps: f64 = 1.0 / 1024.0;
-    // Row r is (1 + p*eps), -1, (1 + q*eps), -1, then zeros. With p, q < 4 the eps terms vanish
-    // when x is rounded to bf16, so a bf16 answer is 0 where the true one is a multiple of eps,
-    // far more than 1 bf16 ULP away. Weights are 0 or 1, so every partial sum is exact in f16.
-    const pq = [R][2]f64{ .{ 1, 3 }, .{ 3, 1 } };
-    var x64: [R * K]f64 = @splat(0);
+    // Fill all K=32 elements across all 8 4-element chunks (covering both lanes lk=0..3 and
+    // lk=4..7 plus all 4 K-passes) with exact f16/f32 dyadic pairs (1 + m*eps, -1). Every
+    // 4-element pattern cancels +1/-1 to leave m*eps (exact in f16 and f32, vanishes to 0 in bf16).
+    var x64: [R * K]f64 = undefined;
     for (0..R) |r| {
-        x64[r * K + 0] = 1 + pq[r][0] * eps;
-        x64[r * K + 1] = -1;
-        x64[r * K + 2] = 1 + pq[r][1] * eps;
-        x64[r * K + 3] = -1;
+        for (0..K / 4) |c| {
+            const a: f64 = @floatFromInt((r + c) % 3 + 1);
+            const b: f64 = @floatFromInt((r + 2 * c + 1) % 3 + 1);
+            x64[r * K + c * 4 + 0] = 1.0 + a * eps;
+            x64[r * K + c * 4 + 1] = -1.0;
+            x64[r * K + c * 4 + 2] = 1.0 + b * eps;
+            x64[r * K + c * 4 + 3] = -1.0;
+        }
     }
-    const patterns = [4][4]u32{ .{ 1, 0, 0, 1 }, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 }, .{ 1, 0, 1, 0 } };
+    const patterns = [4][4]u32{ .{ 1, 1, 0, 0 }, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 }, .{ 1, 0, 0, 1 } };
     var w64: [E * K * N]f64 = undefined; // [e][k][n]
-    for (0..E) |e| for (0..K) |k| for (0..N) |n| {
-        w64[(e * K + k) * N + n] = if (k < 4) @floatFromInt(patterns[(n + e) % 4][k]) else 1;
+    for (0..E) |e| for (0..K / 4) |c| for (0..4) |j| for (0..N) |n| {
+        const k = c * 4 + j;
+        w64[(e * K + k) * N + n] = @floatFromInt(patterns[(n + e + c) % 4][j]);
     };
     // -1 wraps to expert E - 1, as the bf16 kernel's qs_read_idx wraps it.
     const rhs_host = [_]i32{ -1, 0 };
