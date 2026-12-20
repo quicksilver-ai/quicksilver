@@ -1920,6 +1920,65 @@ pub fn build(b: *std.Build) void {
     });
     b.step("quickserve-tsan-test", "Run quickserve concurrency tests under ThreadSanitizer").dependOn(&b.addRunArtifact(qs_serve_tsan_tests).step);
 
+    const quicktok_lib_opt = b.option([]const u8, "quicktok-lib", "Path to built libquicktok.{dylib,so} for quicktok FFI tests");
+    const quicktok_test_opts = b.addOptions();
+    quicktok_test_opts.addOption(?[]const u8, "quicktok_lib_path", quicktok_lib_opt);
+
+    const quicktok_mod = b.addModule("quicktok", .{
+        .root_source_file = b.path("packages/quicktok/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
+    });
+    const quicktok_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quicktok/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicktok", .module = quicktok_mod },
+            .{ .name = "quicktok_test_opts", .module = quicktok_test_opts.createModule() },
+        },
+    });
+    const quicktok_tests = b.addTest(.{
+        .name = "quicktok-test",
+        .root_module = quicktok_test_mod,
+    });
+    const run_quicktok_tests = b.addRunArtifact(quicktok_tests);
+    const quicktok_test_step = b.step("quicktok-test", "Run headless CPU unit and C-ABI dylib tests for quicktok");
+    quicktok_test_step.dependOn(&run_quicktok_tests.step);
+    test_step.dependOn(quicktok_test_step);
+
+    const quicktok_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quicktok/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = core_tsan.fsopen },
+        },
+    });
+    const quicktok_tsan_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quicktok/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "quicktok", .module = quicktok_tsan_mod },
+            .{ .name = "quicktok_test_opts", .module = quicktok_test_opts.createModule() },
+        },
+    });
+    const quicktok_tsan_tests = b.addTest(.{
+        .name = "quicktok-tsan-test",
+        .root_module = quicktok_tsan_test_mod,
+    });
+    b.step("quicktok-tsan-test", "Run quicktok concurrency tests under ThreadSanitizer").dependOn(&b.addRunArtifact(quicktok_tsan_tests).step);
+
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
     qdev_test_step.dependOn(&b.addRunArtifact(cabi_error_unit_tests).step);
     {
