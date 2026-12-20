@@ -99,7 +99,8 @@ QMM_N = (1, 32, 64, 256, 512, 640, 2048, 4096, 8192, 12352, 248320)
 FORMS.update({f'qmm_{layout}': (2, (2, 2), QMM_N) for layout in ('b8g64', 'b8g128', 'b6g64', 'b3g128')})
 FORMS.update({f'dequantize_{layout}': (1, (2, 2), None) for layout in ('b8g64', 'b4g32', 'b6g64')})
 FORMS.update({
-    'quantize_b3g128': (1, (2, 2), (0, 1, 2)),
+    'quantize_b3g128': (1, (2, 2), (0, 1, 2)), 'qmm_b4g64': (2, (2, 2), QMM_N),
+    'qlinear_b8g64': (3, (2, 2), (8,)), 'linear_bias': (3, (2, 2), (8,)),
     'gather_qmm_canary': (2, (3, 3), (128,)), 'gather_qmm_routes': (2, (3, 3), (1024, 2048)),
     'sdpa_gqa8_causal': (3, (4, 4), (1, 2051)), 'conv1d_dw_k4': (2, (3, 3), (1, 3)),
     'argpartition_last': (1, ANY, (8, 512)), 'put_along_axis_perm': (1, (1, 1), None),

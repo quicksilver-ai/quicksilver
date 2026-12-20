@@ -345,3 +345,6 @@ omlx.where.ple_int64	mlx_where	ple_i64	8	int64	1x8194	-
 omlx.cummax.ple_eos	mlx_cummax_axis	ple_i64	9	int64	1x8194	-
 omlx.take_along_axis.ple_shift	mlx_take_along_axis	ple_i64	10	int64	1x8194	-
 omlx.argsort.routes	mlx_argsort_axis	argsort_ties	-	uint32	65536	23
+omlx.smoke.qmm_f16	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b4g64	32	float16	4x64	4,3
+omlx.smoke.linear_f32	mlx_transpose+mlx_addmm	linear_bias	8	float32	2x64	14,12,13
+omlx.smoke.qlinear_f32	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul+mlx_add	qlinear_b8g64	8	float32	2x64	12,14,13
