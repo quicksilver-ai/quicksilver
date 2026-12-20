@@ -1154,10 +1154,8 @@ pub fn inferBackendKindFromPath(path: []const u8) ?BackendKind {
         ".dylib"
     else if (std.mem.endsWith(u8, basename, ".so"))
         ".so"
-    else if (builtin.os.tag == .macos)
-        ".dylib"
     else
-        ".so";
+        builtin.target.dynamicLibSuffix();
     return backendKindForLibFilename(basename, suffix);
 }
 
@@ -1333,11 +1331,8 @@ pub fn loadFailureError(kind: BackendKind) ?Error {
 pub fn backendKindForLibFilename(name: []const u8, suffix: []const u8) ?BackendKind {
     if (!std.mem.endsWith(u8, name, suffix)) return null;
     const stem = name[0 .. name.len - suffix.len];
-    if (std.mem.eql(u8, stem, "libquickmetal") or std.mem.eql(u8, stem, "quickmetal") or std.mem.eql(u8, stem, "libquicksilver_backend_metal")) return .metal;
-    if (std.mem.eql(u8, stem, "libquickcuda") or std.mem.eql(u8, stem, "quickcuda") or std.mem.eql(u8, stem, "libquicksilver_backend_cuda")) return .cuda;
-    if (std.mem.eql(u8, stem, "libquickrdna4") or std.mem.eql(u8, stem, "quickrdna4") or std.mem.eql(u8, stem, "libquicksilver_backend_rdna4")) return .rdna4_hsa;
-    if (std.mem.eql(u8, stem, "libquickhip") or std.mem.eql(u8, stem, "quickhip") or std.mem.eql(u8, stem, "libquicksilver_backend_hip")) return .hip;
-    return null;
+    const entry = hal.catalog.byLibStem(stem) orelse return null;
+    return BackendKind.fromCatalogKind(entry.kind);
 }
 
 /// Returns `true` if `name` matches one of the recognized modular backend extension library filenames
@@ -1353,7 +1348,7 @@ fn lessThanBackendName(_: void, a: []u8, b: []u8) bool {
 }
 
 fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
-    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const suffix = builtin.target.dynamicLibSuffix();
     const allocator = std.heap.c_allocator;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (dir_path.len >= path_buf.len) return 0;

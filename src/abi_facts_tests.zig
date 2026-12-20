@@ -517,3 +517,71 @@ test "qpk run scripts in root and quickpack manifests match zig build steps" {
         .{ .key = "test", .cmd = "zig build test" },
     });
 }
+
+test "backend_catalog (#787): single-owner backend names match manifests, plugins, and registry" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const catalog = qs.backend.catalog;
+    const reg = qs.BackendRegistry;
+
+    try testing.expectEqual(@as(usize, 4), catalog.ENTRIES.len);
+    for (catalog.ENTRIES) |entry| {
+        // 1. BackendKind enum values and endpointName() agree 1:1 with catalog.Kind.
+        const bk = qs.BackendKind.fromCatalogKind(entry.kind);
+        try testing.expectEqual(@intFromEnum(entry.kind), @intFromEnum(bk));
+        try testing.expectEqualStrings(entry.shorthand, bk.endpointName());
+        try testing.expectEqualStrings(entry.lib_name, catalog.byShorthand(entry.shorthand).?.lib_name);
+
+        // 2. Registry filename stem resolution agrees for canonical, bare, and legacy stems.
+        for ([_][]const u8{ ".dylib", ".so" }) |ext| {
+            for ([_][]const u8{ entry.lib_stem, entry.lib_name, entry.legacy_stem }) |stem| {
+                const fname = try std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, ext });
+                defer allocator.free(fname);
+                try testing.expectEqual(bk, reg.backendKindForLibFilename(fname, ext).?);
+            }
+        }
+
+        // 3. `packages/backends/<lib_name>/quickpack.yaml` matches package.name, library stem,
+        //    and build step name from the single-owner catalog.
+        const yaml_bytes = try cwd.readFileAlloc(io, entry.manifest_rel, allocator, .limited(1024 * 1024));
+        defer allocator.free(yaml_bytes);
+        var doc = try qsyaml.parse(allocator, yaml_bytes, .{});
+        defer doc.deinit();
+        const root_map = try doc.asMap(null);
+        const pkg_map = (try root_map.getOptionalMap("package", null)) orelse return error.MissingPackageSection;
+        const pkg_name = (try pkg_map.getOptionalString("name", null)) orelse return error.MissingPackageName;
+        try testing.expectEqualStrings(entry.lib_name, pkg_name);
+
+        const expected_build = try std.fmt.allocPrint(allocator, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
+        defer allocator.free(expected_build);
+        const expected_dylib = try std.fmt.allocPrint(allocator, "zig-out/lib/{s}.dylib", .{entry.lib_stem});
+        defer allocator.free(expected_dylib);
+        const expected_so = try std.fmt.allocPrint(allocator, "zig-out/lib/{s}.so", .{entry.lib_stem});
+        defer allocator.free(expected_so);
+
+        const eps_map = (try root_map.getOptionalMap("entrypoints", null)) orelse return error.MissingEntrypointsSection;
+        var ep_count: usize = 0;
+        var it = eps_map.entries.iterator();
+        while (it.next()) |kv| {
+            ep_count += 1;
+            const ep_tbl = try kv.value_ptr.asMap(kv.key_ptr.*, null);
+            const lib_path = (try ep_tbl.getOptionalString("library", null)) orelse return error.MissingLibrary;
+            try testing.expect(std.mem.eql(u8, lib_path, expected_dylib) or std.mem.eql(u8, lib_path, expected_so));
+            if (try ep_tbl.getOptionalString("build", null)) |bcmd| {
+                try testing.expectEqualStrings(expected_build, bcmd);
+            }
+        }
+        try testing.expect(ep_count >= 1);
+
+        // 4. `plugin.zig` exists and derives its vtable name from `qs.backend.catalog.byKind`.
+        const plugin_bytes = try cwd.readFileAlloc(io, entry.plugin_src, allocator, .limited(1024 * 1024));
+        defer allocator.free(plugin_bytes);
+        const expected_call = try std.fmt.allocPrint(allocator, "qs.backend.catalog.byKind(.{s}).lib_name", .{@tagName(entry.kind)});
+        defer allocator.free(expected_call);
+        try testing.expect(std.mem.indexOf(u8, plugin_bytes, expected_call) != null);
+    }
+
+    // Generic `libquickrdna.so` remains explicitly rejected.
+    try testing.expectEqual(@as(?qs.BackendKind, null), reg.backendKindForLibFilename("libquickrdna.so", ".so"));
+}

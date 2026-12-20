@@ -11,6 +11,7 @@ pub const probe = @import("probe.zig");
 pub const devmatch = @import("devmatch.zig");
 pub const matcher = @import("matcher.zig");
 pub const c_abi = @import("c_abi.zig");
+pub const backend_catalog = @import("backend_catalog");
 
 // Top-level convenience re-exports
 pub const CURRENT_SCHEMA_VERSION = profile.CURRENT_SCHEMA_VERSION;

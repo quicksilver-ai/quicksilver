@@ -33,6 +33,7 @@ const CoreModules = struct {
     qsenv: *std.Build.Module,
     quickformats: *std.Build.Module,
     cabi_error: *std.Build.Module,
+    backend_catalog: *std.Build.Module,
     op_contract: *std.Build.Module,
     lifecycle_handle: *std.Build.Module,
     qsyaml: *std.Build.Module,
@@ -71,6 +72,7 @@ const CoreModules = struct {
             self.qsenv,
             self.quickformats,
             self.cabi_error,
+            self.backend_catalog,
             self.op_contract,
             self.lifecycle_handle,
             self.qsyaml,
@@ -117,6 +119,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .optimize = opts.optimize,
     });
     const cabi_error_mod = qdev_dep.module("cabi_error");
+    const backend_catalog_mod = qdev_dep.module("backend_catalog");
     const devmatch_mod = qdev_dep.module("devmatch");
     const qdev_mod = qdev_dep.module("quickdevice");
 
@@ -377,6 +380,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "qsenv", .module = qsenv_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "backend_catalog", .module = backend_catalog_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
             .{ .name = "devmatch", .module = devmatch_mod },
@@ -433,6 +437,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "qsenv", .module = qsenv_mod },
                 .{ .name = "quickformats", .module = qf_mod },
                 .{ .name = "cabi_error", .module = cabi_error_mod },
+                .{ .name = "backend_catalog", .module = backend_catalog_mod },
                 .{ .name = "op_contract", .module = op_contract_mod },
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
                 .{ .name = "devmatch", .module = devmatch_mod },
@@ -466,6 +471,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .qsenv = qsenv_mod,
         .quickformats = qf_mod,
         .cabi_error = cabi_error_mod,
+        .backend_catalog = backend_catalog_mod,
         .op_contract = op_contract_mod,
         .lifecycle_handle = lifecycle_handle_mod,
         .qsyaml = qsyaml_mod,
@@ -2667,7 +2673,7 @@ pub fn build(b: *std.Build) void {
         const qd_bin_name = b.fmt("quickdevice{s}", .{target.result.exeFileExt()});
         qdev_cli_step.dependOn(&b.addInstallBinFile(qdev_dep.namedLazyPath("quickdevice-cli"), qd_bin_name).step);
 
-        const qd_lib_name = if (target.result.os.tag == .macos) "libquickdevice.dylib" else "libquickdevice.so";
+        const qd_lib_name = b.fmt("libquickdevice{s}", .{target.result.dynamicLibSuffix()});
         qdev_lib_step.dependOn(&b.addInstallLibFile(qdev_dep.namedLazyPath("quickdevice-shared"), qd_lib_name).step);
         qdev_lib_step.dependOn(&b.addInstallFile(qdev_dep.namedLazyPath("quickdevice-header"), "include/quickdevice.h").step);
 
@@ -2684,45 +2690,13 @@ pub fn build(b: *std.Build) void {
     }
 
     // Modular Dynamic GPU Backend Extensions (`zig build backends` or `zig build quick<metal|cuda|rdna4|hip>`).
-    // Each builds a standalone shared library (`libquick<name>.{dylib,so}`) installed by `qpk`
-    // into `.quickpack/backends/` and dynamically discovered via `QUICKSILVER_BACKEND_PATH`.
+    // Single-owner table: `quickdevice_build.backend_catalog.ENTRIES` (#787).
     const backends_step = b.step("backends", "Build all 4 modular GPU backend extensions (quickmetal, quickcuda, quickrdna4, quickhip)");
-    const backend_specs = [_]struct {
-        cli: []const u8,
-        lib_name: []const u8,
-        src: []const u8,
-        desc: []const u8,
-    }{
-        .{
-            .cli = "quickmetal",
-            .lib_name = "quickmetal",
-            .src = "packages/backends/quickmetal/src/plugin.zig",
-            .desc = "Build the standalone Apple Metal + NAX backend extension (libquickmetal)",
-        },
-        .{
-            .cli = "quickcuda",
-            .lib_name = "quickcuda",
-            .src = "packages/backends/quickcuda/src/plugin.zig",
-            .desc = "Build the standalone NVIDIA CUDA backend extension (libquickcuda)",
-        },
-        .{
-            .cli = "quickrdna4",
-            .lib_name = "quickrdna4",
-            .src = "packages/backends/quickrdna4/src/plugin.zig",
-            .desc = "Build the standalone Direct AMD RDNA 4 (GFX12) HSA-AQL backend extension (libquickrdna4)",
-        },
-        .{
-            .cli = "quickhip",
-            .lib_name = "quickhip",
-            .src = "packages/backends/quickhip/src/plugin.zig",
-            .desc = "Build the standalone AMD ROCm/HIP backend extension (libquickhip)",
-        },
-    };
     var quickmetal_install_step: ?*std.Build.Step = null;
     var quickmetal_lib: ?*std.Build.Step.Compile = null;
-    for (backend_specs) |spec| {
+    for (quickdevice_build.backend_catalog.ENTRIES) |spec| {
         const bmod = b.createModule(.{
-            .root_source_file = b.path(spec.src),
+            .root_source_file = b.path(spec.plugin_src),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -2734,10 +2708,10 @@ pub fn build(b: *std.Build) void {
             .root_module = bmod,
         });
         const binstall = b.addInstallArtifact(blib, .{});
-        const bstep = b.step(spec.cli, spec.desc);
+        const bstep = b.step(spec.lib_name, spec.desc);
         bstep.dependOn(&binstall.step);
         backends_step.dependOn(&binstall.step);
-        if (std.mem.eql(u8, spec.cli, "quickmetal")) {
+        if (spec.kind == .metal) {
             quickmetal_install_step = &binstall.step;
             quickmetal_lib = blib;
         }
