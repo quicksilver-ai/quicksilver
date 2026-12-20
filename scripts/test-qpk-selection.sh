@@ -421,19 +421,23 @@ grep -Fq "build quickcuda -Doptimize=ReleaseFast" "$tmp/fakebin/invoked"
 # (a) A tag moved between ls-remote and fetch must fail closed with TagMoved, leaving quickpack.lock unchanged.
 # (b) Two SemVer deps on the same git URL invoke ls-remote at most once during `qpk lock` and 0 times during `qpk install --frozen`.
 cd "$tmp"
-mkdir -p m13-repo
+mkdir -p m13-repo/sub
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > m13-repo/LICENSE
+cp m13-repo/LICENSE m13-repo/sub/LICENSE
 echo v1 > m13-repo/data.txt
+echo v1 > m13-repo/sub/data.txt
 git init -q m13-repo
 git -C m13-repo symbolic-ref HEAD refs/heads/main
 git -C m13-repo add .
 git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qm v1
 git -C m13-repo tag v1.0.0
 echo v1.3 > m13-repo/data.txt
+echo v1.3 > m13-repo/sub/data.txt
 git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qam v1.3
 git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture tag -a v1.3.0 -m "release v1.3.0"
 m13_v130_sha=$(git -C m13-repo rev-parse 'v1.3.0^{commit}')
 echo moved-payload > m13-repo/data.txt
+echo moved-payload > m13-repo/sub/data.txt
 git -C m13-repo -c user.email=test@example.invalid -c user.name=fixture commit -qam moved
 m13_moved_sha=$(git -C m13-repo rev-parse HEAD)
 
@@ -446,12 +450,30 @@ cat > "$tmp/m13-bin/git" <<EOF
 #!/bin/sh
 set -eu
 is_ls_remote=0
+is_fetch=0
+is_clone=0
+has_depth=0
+has_filter=0
+has_unshallow=0
 for arg in "\$@"; do
-  if [ "\$arg" = "ls-remote" ]; then
-    is_ls_remote=1
-    break
-  fi
+  case "\$arg" in
+    ls-remote) is_ls_remote=1 ;;
+    fetch) is_fetch=1 ;;
+    clone) is_clone=1 ;;
+    --depth) has_depth=1 ;;
+    --filter=blob:none) has_filter=1 ;;
+    --unshallow) has_unshallow=1 ;;
+  esac
 done
+if [ "\$is_clone" -eq 1 ] && [ "\$has_filter" -eq 1 ] && [ -f "$tmp/m13-fail-sparse-clone" ]; then
+  exit 1
+fi
+if [ "\$is_fetch" -eq 1 ] && [ "\$has_depth" -eq 1 ] && [ -f "$tmp/m13-fail-depth1-fetch" ]; then
+  exit 1
+fi
+if [ "\$is_fetch" -eq 1 ] && [ "\$has_unshallow" -eq 1 ]; then
+  printf 'unshallow\n' >> "$tmp/m13-unshallow.count"
+fi
 if [ "\$is_ls_remote" -eq 1 ]; then
   printf 'ls-remote\n' >> "$tmp/m13-ls.count"
   rc=0
@@ -551,6 +573,134 @@ git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture t
 PATH="$tmp/m13-bin:$PATH" "$qpk" lock
 test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
 grep -Fq "git+https://github.com/fixture/m13.git@$m13_v130_sha" quickpack.lock
+"$qpk" verify
+
+# M13 unshallow fallback routes (kills expected_commit-drop mutants at all 3 unshallow verify sites):
+# (1) Full checkout unshallow fallback (fetcher.zig full-checkout branch).
+mkdir "$tmp/m13-unshallow-full"
+cd "$tmp/m13-unshallow-full"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: m13-unshallow-full
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    version: "=1.0.0"
+YAML
+"$qpk" lock
+cp quickpack.lock lock.before
+cat > quickpack.yaml <<'YAML'
+package:
+  name: m13-unshallow-full
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    version: "^1.3.0"
+YAML
+git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "release v1.3.0" "$m13_v130_sha"
+: > "$tmp/m13-unshallow.count"
+touch "$tmp/m13-arm" "$tmp/m13-fail-depth1-fetch"
+if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > m13-unshallow-full.log 2>&1; then
+  rm -f "$tmp/m13-fail-depth1-fetch"
+  echo "M13 (full unshallow): qpk lock silently installed a moved tag via unshallow fallback" >&2
+  exit 1
+fi
+rm -f "$tmp/m13-fail-depth1-fetch"
+grep -Fq "TagMoved" m13-unshallow-full.log
+test "$(wc -l < "$tmp/m13-unshallow.count" | tr -d ' ')" -ge 1
+cmp lock.before quickpack.lock
+test "$(cat .quickpack/libs/m13/data.txt)" = v1
+
+# Positive control (full checkout unshallow): unmoved annotated tag v1.3.0 locks to peeled commit SHA.
+git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "release v1.3.0" "$m13_v130_sha"
+: > "$tmp/m13-unshallow.count"
+touch "$tmp/m13-fail-depth1-fetch"
+PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+rm -f "$tmp/m13-fail-depth1-fetch"
+test "$(wc -l < "$tmp/m13-unshallow.count" | tr -d ' ')" -ge 1
+test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
+grep -Fq "git+https://github.com/fixture/m13.git@$m13_v130_sha" quickpack.lock
+"$qpk" verify
+
+# (2) `subdir:` sparse-checkout unshallow fallback.
+mkdir "$tmp/m13-unshallow-subdir"
+cd "$tmp/m13-unshallow-subdir"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: m13-unshallow-subdir
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    subdir: sub
+    version: "=1.0.0"
+YAML
+"$qpk" lock
+cp quickpack.lock lock.before
+cat > quickpack.yaml <<'YAML'
+package:
+  name: m13-unshallow-subdir
+  version: 0.1.0
+libs:
+  m13:
+    source: github
+    repo: fixture/m13
+    subdir: sub
+    version: "^1.3.0"
+YAML
+git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "release v1.3.0" "$m13_v130_sha"
+: > "$tmp/m13-unshallow.count"
+touch "$tmp/m13-arm" "$tmp/m13-fail-depth1-fetch"
+if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > m13-unshallow-sparse.log 2>&1; then
+  rm -f "$tmp/m13-fail-depth1-fetch"
+  echo "M13 (subdir sparse unshallow): qpk lock silently installed a moved tag via sparse unshallow fallback" >&2
+  exit 1
+fi
+rm -f "$tmp/m13-fail-depth1-fetch"
+grep -Fq "TagMoved" m13-unshallow-sparse.log
+test "$(wc -l < "$tmp/m13-unshallow.count" | tr -d ' ')" -eq 1
+cmp lock.before quickpack.lock
+test "$(cat .quickpack/libs/m13/data.txt)" = v1
+
+# (3) `subdir:` non-sparse fallback unshallow branch (sparse clone fails -> standard shallow clone -> unshallow).
+git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "release v1.3.0" "$m13_v130_sha"
+: > "$tmp/m13-unshallow.count"
+touch "$tmp/m13-arm" "$tmp/m13-fail-sparse-clone" "$tmp/m13-fail-depth1-fetch"
+if PATH="$tmp/m13-bin:$PATH" "$qpk" lock > m13-unshallow-nonsparse.log 2>&1; then
+  rm -f "$tmp/m13-fail-sparse-clone" "$tmp/m13-fail-depth1-fetch"
+  echo "M13 (subdir non-sparse unshallow): qpk lock silently installed a moved tag via non-sparse unshallow fallback" >&2
+  exit 1
+fi
+rm -f "$tmp/m13-fail-sparse-clone" "$tmp/m13-fail-depth1-fetch"
+grep -Fq "TagMoved" m13-unshallow-nonsparse.log
+test "$(wc -l < "$tmp/m13-unshallow.count" | tr -d ' ')" -eq 1
+cmp lock.before quickpack.lock
+test "$(cat .quickpack/libs/m13/data.txt)" = v1
+
+# Positive controls (`subdir:` sparse and non-sparse unshallow): unmoved annotated tag v1.3.0 locks to peeled commit SHA.
+git -C "$tmp/m13-repo" -c user.email=test@example.invalid -c user.name=fixture tag -f -a v1.3.0 -m "release v1.3.0" "$m13_v130_sha"
+: > "$tmp/m13-unshallow.count"
+touch "$tmp/m13-fail-depth1-fetch"
+PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+rm -f "$tmp/m13-fail-depth1-fetch"
+test "$(wc -l < "$tmp/m13-unshallow.count" | tr -d ' ')" -eq 1
+test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
+grep -Fq "git+https://github.com/fixture/m13.git//sub@$m13_v130_sha" quickpack.lock
+"$qpk" verify
+
+rm -rf .quickpack quickpack.lock
+: > "$tmp/m13-unshallow.count"
+touch "$tmp/m13-fail-sparse-clone" "$tmp/m13-fail-depth1-fetch"
+PATH="$tmp/m13-bin:$PATH" "$qpk" lock
+rm -f "$tmp/m13-fail-sparse-clone" "$tmp/m13-fail-depth1-fetch"
+test "$(wc -l < "$tmp/m13-unshallow.count" | tr -d ' ')" -eq 1
+test "$(cat .quickpack/libs/m13/data.txt)" = v1.3
+grep -Fq "git+https://github.com/fixture/m13.git//sub@$m13_v130_sha" quickpack.lock
 "$qpk" verify
 
 # (b) Two SemVer deps referencing the same git URL invoke ls-remote at most once on lock, and 0 times on frozen install.
