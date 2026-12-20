@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Python-exact formatting shims for `minijinja` matching HuggingFace `transformers`'
-//! Jinja2 environment byte-for-byte:
+//! Python-compatible formatting shims for `minijinja` targeting HuggingFace `transformers`'
+//! Jinja2 environment (parity verified by PR 3's golden suite against `transformers`):
 //! - Python `repr(float)` / `str(float)` (e.g. `1.0`, `1e+16`, `1e-05`, `nan`, `inf`, `-inf`)
 //! - Python `str()` / `repr()` for `None`, `True`/`False`, single-quoted dicts/lists
-//! - Byte-exact Python `json.dumps` for the `tojson` filter (`ensure_ascii`, `indent`,
-//!   `separators`, `sort_keys`, key-order preservation)
+//! - Python-compatible `json.dumps` for the `tojson` filter (`ensure_ascii`, `indent`,
+//!   `separators`, `sort_keys`, key-order preservation, refusing `Undefined`)
 
 use std::fmt::Write as _;
 
@@ -74,9 +74,11 @@ fn write_py_single_quoted_str(out: &mut String, s: &str) {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+            c if (c as u32) < 0x20 || ((c as u32) >= 0x7f && (c as u32) <= 0xa0) => {
                 let _ = write!(out, "\\x{:02x}", c as u32);
             }
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             c => out.push(c),
         }
     }
@@ -202,7 +204,7 @@ fn write_json_escaped_str(out: &mut String, s: &str, ensure_ascii: bool) {
             c if (c as u32) < 0x20 => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
-            c if ensure_ascii && (c as u32) > 0x7f => {
+            c if ensure_ascii && (c as u32) >= 0x7f => {
                 let code = c as u32;
                 if code <= 0xffff {
                     let _ = write!(out, "\\u{code:04x}");
@@ -294,7 +296,17 @@ fn write_py_json_value(
                 .try_iter()
                 .map_err(|e| Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
             for k in iter {
-                let key_str = format_py_str(&k);
+                let key_str = match k.kind() {
+                    ValueKind::Bool => {
+                        if k.is_true() {
+                            "true".to_string()
+                        } else {
+                            "false".to_string()
+                        }
+                    }
+                    ValueKind::None => "null".to_string(),
+                    _ => format_py_str(&k),
+                };
                 let v = val.get_item(&k).unwrap_or(Value::UNDEFINED);
                 entries.push((key_str, v));
             }
@@ -457,13 +469,31 @@ mod tests {
         );
         let ascii = render_expr(
             "{{ obj | tojson(ensure_ascii=true) }}",
-            r#"{"obj": {"a": "😀"}}"#,
+            r#"{"obj": {"a": "😀\u007f"}}"#,
         );
-        assert_eq!(ascii, r#"{"a": "\ud83d\ude00"}"#);
+        assert_eq!(ascii, r#"{"a": "\ud83d\ude00\u007f"}"#);
 
         let mut env = Environment::new();
+        env.set_formatter(py_env_formatter);
         env.add_filter("tojson", py_tojson_filter);
         env.add_template("u", "{{ missing_var | tojson }}").unwrap();
         assert!(env.get_template("u").unwrap().render(Value::UNDEFINED).is_err());
+
+        // Non-printable repr escapes (C1 controls, NBSP, line/paragraph separators).
+        let mut repr_out = String::new();
+        write_py_single_quoted_str(&mut repr_out, "\u{007f}\u{0085}\u{00a0}\u{2028}");
+        assert_eq!(repr_out, r"'\x7f\x85\xa0\u2028'");
+
+        // Boolean map keys serialize as lowercase JSON "true"/"false" in tojson.
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(Value::from(true), Value::from(1));
+        env.add_template("bk", "{{ m | tojson }}").unwrap();
+        assert_eq!(
+            env.get_template("bk")
+                .unwrap()
+                .render(minijinja::context!(m => Value::from(m)))
+                .unwrap(),
+            r#"{"true": 1}"#
+        );
     }
 }

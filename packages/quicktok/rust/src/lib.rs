@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! C-ABI runtime dylib (`libquicktok`) binding pinned HuggingFace `tokenizers` (`=0.22.1`,
-//! `onig` regex backend, stateful `DecodeStream`), pinned `minijinja` (`=2.24.0`, Python-exact
-//! shims + D4 SHA-256 allowlist), and D10 single-owner OpenAI chat request normalizer.
+//! `onig` regex backend, stateful `DecodeStream`), pinned `minijinja` (`=2.24.0`, Python-compatible
+//! shims + D4 SHA-256 candidate allowlist), and D10 single-owner OpenAI chat request normalizer.
 
 #[cfg(not(feature = "onig"))]
 compile_error!("quicktok must be built with the `onig` regex backend enabled");
@@ -23,7 +23,7 @@ use std::sync::Arc;
 use tokenizers::{DecodeStream, Tokenizer};
 
 use crate::normalize::NormalizeError;
-use crate::template::{QtTemplate, TemplateOpenError};
+use crate::template::{QtTemplate, RenderError, TemplateOpenError};
 
 pub const QT_ABI_VERSION: u32 = 2;
 static TOKENIZERS_VERSION_CSTR: &[u8] = concat!(env!("QT_TOKENIZERS_VERSION"), "\0").as_bytes();
@@ -62,7 +62,10 @@ pub struct QtInfo {
 /// Holding two `Tokenizer` instances doubles vocabulary memory in exchange for
 /// lock-free concurrent encoding across both modes.
 pub struct QtTokenizer {
+    /// `encode_special_tokens = false` (matches special tokens in input; e.g. rendered chat prompts).
+    /// Wrapped in `Arc` so active `QtDecodeStream` instances pin its address safely across FFI.
     tok_match_special: Arc<Tokenizer>,
+    /// `encode_special_tokens = true` (encodes special-token text as ordinary text; e.g. raw `/v1/completions`).
     tok_encode_special: Tokenizer,
 }
 
@@ -73,7 +76,8 @@ const _: () = {
 };
 
 /// Per-request stateful decode stream wrapping `tokenizers::DecodeStream`.
-/// Field order is load-bearing: `inner` borrows `_owner` and MUST be declared first.
+/// Field order is load-bearing: `inner` borrows `_owner` and MUST be declared first
+/// so Rust drops `inner` before dropping `_owner`.
 pub struct QtDecodeStream {
     inner: DecodeStream<
         'static,
@@ -281,6 +285,10 @@ pub unsafe extern "C" fn qt_tok_vocab_size(
 
 /// Encode valid UTF-8 `text` into an owned buffer of token IDs freed with `qt_u32_free`.
 ///
+/// - `add_special_tokens`: apply the tokenizer's post-processor (e.g. BOS/EOS).
+/// - `encode_special_tokens`: when `false`, special tokens in `text` match as special IDs;
+///   when `true`, special-token text is encoded as ordinary text (no control-token injection).
+///
 /// # Safety
 /// `handle` must be a valid `QtTokenizer`; `text` must be readable for `text_len` bytes when
 /// `text_len > 0`; `out_ids` and `out_len` must be valid writable pointers.
@@ -454,10 +462,12 @@ pub unsafe extern "C" fn qt_tok_id_to_token(
     })
 }
 
-/// Create an `Arc`-pinned stateful `DecodeStream` for incremental token-by-token decoding.
+/// Create a stateful `DecodeStream` for incremental token-by-token decoding.
+/// Holds an `Arc` reference to the underlying tokenizer so it stays memory-safe even if
+/// `qt_tok_free` is called before `qt_decode_stream_free`.
 ///
 /// # Safety
-/// `handle` must be a valid `QtTokenizer` and `out_stream` must be writable.
+/// `handle` must be a valid `QtTokenizer` and `out_stream` must be a valid writable pointer.
 #[no_mangle]
 pub unsafe extern "C" fn qt_decode_stream_new(
     handle: *const QtTokenizer,
@@ -474,6 +484,8 @@ pub unsafe extern "C" fn qt_decode_stream_new(
         }
         let qt = unsafe { &*handle };
         let owner = Arc::clone(&qt.tok_match_special);
+        // SAFETY: `owner` keeps the heap-allocated `Tokenizer` alive at a stable address,
+        // and `inner` is declared before `_owner` so `inner` is dropped first.
         let tok_ref: &'static Tokenizer = unsafe { &*(Arc::as_ptr(&owner)) };
         let inner = tok_ref.decode_stream(skip_special_tokens);
         let stream = Box::new(QtDecodeStream {
@@ -749,7 +761,19 @@ pub unsafe extern "C" fn qt_tpl_render(
                 write_owned_bytes(rendered, out_bytes, out_len);
                 QtStatus::Ok
             }
-            Err(m) => {
+            Err(RenderError::Normalize(NormalizeError::InvalidArg(m))) => {
+                set_last_error(m);
+                QtStatus::InvalidArg
+            }
+            Err(RenderError::Normalize(NormalizeError::UnsupportedFeature(m))) => {
+                set_last_error(m);
+                QtStatus::UnsupportedFeature
+            }
+            Err(RenderError::Normalize(NormalizeError::UnsupportedContentPart(m))) => {
+                set_last_error(m);
+                QtStatus::UnsupportedContentPart
+            }
+            Err(RenderError::Template(m)) => {
                 set_last_error(m);
                 QtStatus::TemplateError
             }

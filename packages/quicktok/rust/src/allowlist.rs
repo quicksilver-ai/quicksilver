@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Compiled-in SHA-256 allowlist for proven chat templates (D4).
+//! Compiled-in SHA-256 candidate allowlist for chat templates (D4).
 //!
-//! Only templates whose raw UTF-8 SHA-256 digest appears here — verified byte-for-byte
-//! against pinned HuggingFace `transformers.apply_chat_template` with 100% branch coverage —
-//! are accepted by `qt_tpl_open`.
+//! Only templates whose raw UTF-8 SHA-256 digest appears here are accepted by `qt_tpl_open`.
+//! Entries in this table are allowlist candidates whose byte-for-byte parity against pinned
+//! HuggingFace `transformers.apply_chat_template` and 100% reachable branch coverage are
+//! proven by the golden verification suite (PR 3). Production callers (`quickserve`) must
+//! not enable this allowlist until PR 3 lands.
 
 use sha2::{Digest, Sha256};
 

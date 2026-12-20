@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Compiled `minijinja` chat template renderer with D4 SHA-256 allowlist enforcement,
-//! Python-exact formatting shims, special-token globals, and injectable clock for `strftime_now`.
+//! Compiled `minijinja` chat template renderer with D4 SHA-256 candidate allowlist enforcement,
+//! Python-compatible formatting shims, special-token globals, mandatory D10 normalization, and
+//! injectable clock for `strftime_now`.
 
 use std::cell::Cell;
 
@@ -11,6 +12,7 @@ use minijinja::{Environment, Error, ErrorKind};
 use serde_json::{Map, Value as JsonValue};
 
 use crate::allowlist;
+use crate::normalize::{self, NormalizeError};
 use crate::pycompat;
 
 thread_local! {
@@ -25,6 +27,12 @@ pub enum TemplateOpenError {
     UnsupportedConstruct(String),
     InvalidConfig(String),
     CompileFailed(String),
+}
+
+#[derive(Debug)]
+pub enum RenderError {
+    Normalize(NormalizeError),
+    Template(String),
 }
 
 pub struct QtTemplate {
@@ -78,6 +86,8 @@ fn fn_strftime_now(fmt: String) -> Result<String, Error> {
 
 /// Extract HF special-token strings (`bos_token`, `eos_token`, `pad_token`, `unk_token`, etc.)
 /// from a JSON object (supporting both plain strings and HF AddedToken objects `{"content": ...}`).
+/// Null and empty string entries are omitted (matching HF `transformers`' `special_tokens_map`,
+/// so templates observe `Undefined` rather than `None`).
 fn parse_special_tokens(special_json: Option<&str>) -> Result<Map<String, JsonValue>, TemplateOpenError> {
     let Some(raw) = special_json else {
         return Ok(Map::new());
@@ -93,16 +103,18 @@ fn parse_special_tokens(special_json: Option<&str>) -> Result<Map<String, JsonVa
     let mut out = Map::new();
     for (k, v) in obj {
         match v {
-            JsonValue::String(_) | JsonValue::Null => {
-                out.insert(k.clone(), v.clone());
+            JsonValue::String(s) if !s.is_empty() => {
+                out.insert(k.clone(), JsonValue::String(s.clone()));
             }
             JsonValue::Object(inner) => {
                 if let Some(JsonValue::String(content)) = inner.get("content") {
-                    out.insert(k.clone(), JsonValue::String(content.clone()));
+                    if !content.is_empty() {
+                        out.insert(k.clone(), JsonValue::String(content.clone()));
+                    }
                 }
             }
-            JsonValue::Array(_) => {
-                out.insert(k.clone(), v.clone());
+            JsonValue::Array(arr) if !arr.is_empty() => {
+                out.insert(k.clone(), JsonValue::Array(arr.clone()));
             }
             _ => {}
         }
@@ -150,19 +162,29 @@ impl QtTemplate {
         })
     }
 
-    pub fn render(&self, normalized_req_json: &str, now_unix: Option<i64>) -> Result<String, String> {
-        let req_val: JsonValue = serde_json::from_str(normalized_req_json)
-            .map_err(|e| format!("invalid render input JSON: {e}"))?;
-        let req_obj = req_val
-            .as_object()
-            .ok_or_else(|| "render input must be a JSON object".to_string())?;
+    pub fn render(&self, raw_or_normalized_json: &str, now_unix: Option<i64>) -> Result<String, RenderError> {
+        // Always enforce D10 normalization before rendering so callers cannot bypass
+        // request-layer refusals (`continue_final_message`, `documents`, non-text parts,
+        // malformed JSON). `normalize_chat_request_json` is idempotent on its own output.
+        let normalized_json = normalize::normalize_chat_request_json(raw_or_normalized_json)
+            .map_err(RenderError::Normalize)?;
+        let req_val: JsonValue = serde_json::from_str(&normalized_json)
+            .map_err(|e| RenderError::Normalize(NormalizeError::InvalidArg(format!("invalid render input JSON: {e}"))))?;
+        let req_obj = req_val.as_object().ok_or_else(|| {
+            RenderError::Normalize(NormalizeError::InvalidArg(
+                "render input must be a JSON object".to_string(),
+            ))
+        })?;
 
-        // Build template context: special token globals -> chat_template_kwargs -> top-level fields
-        // (`messages`, `add_generation_prompt`, `tools`).
+        // Build template context: special token globals -> HF defaults (`tools=None`,
+        // `documents=None`) -> chat_template_kwargs -> top-level fields (`messages`,
+        // `add_generation_prompt`, `tools`).
         let mut ctx = Map::new();
         for (k, v) in &self.special_tokens {
             ctx.insert(k.clone(), v.clone());
         }
+        ctx.insert("tools".to_string(), JsonValue::Null);
+        ctx.insert("documents".to_string(), JsonValue::Null);
         if let Some(JsonValue::Object(kwargs)) = req_obj.get("chat_template_kwargs") {
             for (k, v) in kwargs {
                 ctx.insert(k.clone(), v.clone());
@@ -178,7 +200,7 @@ impl QtTemplate {
         let tpl = self
             .env
             .get_template("chat")
-            .map_err(|e| format!("template lookup error: {e}"))?;
+            .map_err(|e| RenderError::Template(format!("template lookup error: {e}")))?;
 
         struct ClockGuard;
         impl Drop for ClockGuard {
@@ -189,7 +211,7 @@ impl QtTemplate {
         RENDER_NOW_UNIX.with(|cell| cell.set(now_unix));
         let _guard = ClockGuard;
 
-        tpl.render(mj_ctx).map_err(|e| format!("{e}"))
+        tpl.render(mj_ctx).map_err(|e| RenderError::Template(format!("{e}")))
     }
 }
 
@@ -218,5 +240,17 @@ mod tests {
     #[test]
     fn raise_exception_returns_template_error() {
         assert!(fn_raise_exception("bad roles".into()).is_err());
+    }
+
+    #[test]
+    fn null_and_empty_special_tokens_are_omitted() {
+        let map = parse_special_tokens(Some(
+            r#"{"pad_token": null, "eos_token": "", "unk_token": {"content": ""}, "bos_token": "<s>"}"#,
+        ))
+        .unwrap();
+        assert!(!map.contains_key("pad_token"));
+        assert!(!map.contains_key("eos_token"));
+        assert!(!map.contains_key("unk_token"));
+        assert_eq!(map.get("bos_token").and_then(|v| v.as_str()), Some("<s>"));
     }
 }

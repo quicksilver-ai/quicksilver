@@ -466,6 +466,40 @@ fn readOptionalEntry(
     };
 }
 
+fn openOptionalSubdir(
+    allocator: Allocator,
+    dir_fd: std.posix.fd_t,
+    name: []const u8,
+) !?fsopen.Dir {
+    return fsopen.openDir(allocator, dir_fd, name, .{
+        .source = .entry,
+        .max_bytes = 0,
+    }) catch |err| switch (err) {
+        error.NotFound, error.NotDir => null,
+        else => return err,
+    };
+}
+
+fn isSafeVariantName(name: []const u8) bool {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |c| {
+        if (c == '/' or c == '\\' or c == 0) return false;
+    }
+    return true;
+}
+
+fn isNonEmptySpecialToken(val: std.json.Value) bool {
+    return switch (val) {
+        .string => |s| s.len > 0,
+        .object => |obj| blk: {
+            const content = obj.get("content") orelse break :blk false;
+            break :blk content == .string and content.string.len > 0;
+        },
+        .array => |arr| arr.items.len > 0,
+        else => false,
+    };
+}
+
 fn copySpecialTokensFromObject(
     allocator: Allocator,
     dst: *std.json.ObjectMap,
@@ -473,7 +507,9 @@ fn copySpecialTokensFromObject(
 ) Allocator.Error!void {
     for (SPECIAL_TOKEN_KEYS) |key| {
         if (src.get(key)) |val| {
-            try dst.put(allocator, key, val);
+            if (isNonEmptySpecialToken(val)) {
+                try dst.put(allocator, key, val);
+            }
         }
     }
 }
@@ -483,9 +519,10 @@ fn extractTemplateFromConfig(
     variant_name: ?[]const u8,
 ) error{ TemplateNotFound, InvalidTokenizerConfig }![]const u8 {
     const field = cfg_obj.get("chat_template") orelse return error.TemplateNotFound;
+    const is_default = variant_name == null or std.mem.eql(u8, variant_name.?, "default");
     return switch (field) {
         .null => error.TemplateNotFound,
-        .string => |s| s,
+        .string => |s| if (is_default) s else error.TemplateNotFound,
         .array => |arr| {
             const want = variant_name orelse "default";
             for (arr.items) |item| {
@@ -542,23 +579,45 @@ pub const Template = struct {
     }
 
     /// Discover and open a model directory's chat template via `fsopen` (`.typed` dir anchor
-    /// + `.entry` single-component reads). Checks `chat_template.jinja` first, then
-    /// `tokenizer_config.json`'s `chat_template` field (string or named variant list), and
-    /// populates special-token globals from `special_tokens_map.json` + `tokenizer_config.json`.
+    /// + `.entry` single-component reads).
+    /// - When `variant_name` is `null` or `"default"`, checks `chat_template.jinja` first,
+    ///   then `tokenizer_config.json` (`chat_template` string or `"default"` list entry).
+    /// - When a non-default `variant_name` is requested, checks `additional_chat_templates/<name>.jinja`
+    ///   first, then `tokenizer_config.json`'s `chat_template` variant list, failing closed with
+    ///   `error.TemplateNotFound` rather than silently falling back to `chat_template.jinja`.
+    /// - Populates special-token globals from `special_tokens_map.json` overlaid by
+    ///   `tokenizer_config.json` (modern `transformers` 4.x precedence), omitting null/empty entries.
     pub fn openModelDir(
         allocator: Allocator,
         lib: *const Library,
         model_dir: []const u8,
         variant_name: ?[]const u8,
     ) !Template {
+        const is_default = variant_name == null or std.mem.eql(u8, variant_name.?, "default");
+        if (variant_name) |v| {
+            if (!isSafeVariantName(v)) return error.InvalidArg;
+        }
+
         var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
             .source = .typed,
             .max_bytes = 0,
         });
         defer dir.close();
 
-        const jinja_file = try readOptionalEntry(allocator, dir.fd, "chat_template.jinja", MAX_TEMPLATE_BYTES);
-        defer if (jinja_file) |b| allocator.free(b);
+        var file_tpl: ?[]u8 = null;
+        defer if (file_tpl) |b| allocator.free(b);
+
+        if (is_default) {
+            file_tpl = try readOptionalEntry(allocator, dir.fd, "chat_template.jinja", MAX_TEMPLATE_BYTES);
+        } else if (variant_name) |v| {
+            if (try openOptionalSubdir(allocator, dir.fd, "additional_chat_templates")) |sub_const| {
+                var sub = sub_const;
+                defer sub.close();
+                const fname = try std.fmt.allocPrint(allocator, "{s}.jinja", .{v});
+                defer allocator.free(fname);
+                file_tpl = try readOptionalEntry(allocator, sub.fd, fname, MAX_TEMPLATE_BYTES);
+            }
+        }
 
         const cfg_bytes = try readOptionalEntry(allocator, dir.fd, "tokenizer_config.json", MAX_CONFIG_JSON_BYTES);
         defer if (cfg_bytes) |b| allocator.free(b);
@@ -588,8 +647,8 @@ pub const Template = struct {
             cfg_obj = parsed.object;
         }
 
-        const tpl_bytes: []const u8 = if (jinja_file) |jf|
-            jf
+        const tpl_bytes: []const u8 = if (file_tpl) |ft|
+            ft
         else if (cfg_obj) |obj|
             try extractTemplateFromConfig(obj, variant_name)
         else

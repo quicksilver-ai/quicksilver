@@ -186,6 +186,7 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         defer tok.deinit();
         try testing.expectEqual(@as(u32, 22), tok.vocabSize(true));
 
+        // Long input (>2 tokens, <16 tokens) must NOT be truncated to 2 or padded to 16.
         const ids_plain = try tok.encodeAlloc(gpa, "abcabc", .{
             .add_special_tokens = false,
             .encode_special_tokens = true,
@@ -193,7 +194,9 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         defer gpa.free(ids_plain);
         try testing.expectEqualSlices(u32, &.{ 15, 16, 17, 15, 16, 17 }, ids_plain);
 
+        // D5/D6 mode matrix on input containing special-token text `<|end|>`:
         const input = "a<|end|>b";
+        // (a) add_special=true, encode_special=false: BOS (1) + 'a' (15) + special <|end|> (2) + 'b' (16)
         const ids_tf = try tok.encodeAlloc(gpa, input, .{
             .add_special_tokens = true,
             .encode_special_tokens = false,
@@ -201,6 +204,7 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         defer gpa.free(ids_tf);
         try testing.expectEqualSlices(u32, &.{ 1, 15, 2, 16 }, ids_tf);
 
+        // (b) add_special=false, encode_special=false (chat mode): 'a' (15) + special <|end|> (2) + 'b' (16)
         const ids_ff = try tok.encodeAlloc(gpa, input, .{
             .add_special_tokens = false,
             .encode_special_tokens = false,
@@ -208,6 +212,7 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         defer gpa.free(ids_ff);
         try testing.expectEqualSlices(u32, &.{ 15, 2, 16 }, ids_ff);
 
+        // (c) add_special=true, encode_special=true (D5/D6 /v1/completions mode): BOS (1) + ordinary chars, NEVER ID 2!
         const ids_tt = try tok.encodeAlloc(gpa, input, .{
             .add_special_tokens = true,
             .encode_special_tokens = true,
@@ -215,6 +220,7 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         defer gpa.free(ids_tt);
         try testing.expectEqualSlices(u32, &.{ 1, 15, 8, 9, 4, 10, 11, 9, 12, 16 }, ids_tt);
 
+        // (d) add_special=false, encode_special=true: NO BOS and NEVER ID 2!
         const ids_ft = try tok.encodeAlloc(gpa, input, .{
             .add_special_tokens = false,
             .encode_special_tokens = true,
@@ -458,7 +464,9 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
         try testing.expectEqualStrings(TINYLLAMA_SHA256, &hex);
     }
 
-    // 3. Direct rendering of SmolLM2 and TinyLlama (with eos_token global).
+    // 3. Direct rendering of SmolLM2 and TinyLlama (with eos_token global) +
+    //    mandatory D10 enforcement inside renderAlloc (cannot be bypassed by passing raw JSON) +
+    //    null special token omitted (Undefined -> "", never "None").
     {
         var smol = try qt.Template.open(&lib, SMOLLM2_TEMPLATE, null);
         defer smol.deinit();
@@ -475,6 +483,27 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
             "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n",
             rendered,
         );
+
+        // Passing raw un-normalized JSON straight to renderAlloc still enforces D10 refusals & schema errors:
+        try testing.expectError(
+            error.UnsupportedFeature,
+            smol.renderAlloc(
+                gpa,
+                \\{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"continue_final_message":true}}
+                ,
+                null,
+            ),
+        );
+        try testing.expectError(
+            error.UnsupportedContentPart,
+            smol.renderAlloc(
+                gpa,
+                \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}
+                ,
+                null,
+            ),
+        );
+        try testing.expectError(error.InvalidArg, smol.renderAlloc(gpa, "{not json", null));
     }
 
     {
@@ -493,12 +522,19 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
             "<|system|>\nBe brief.</s>\n<|user|>\nHi</s>\n<|assistant|>\n",
             rendered,
         );
+
+        // Null special token is omitted (Undefined, not None): `'...' + eos_token` raises
+        // TemplateError just like Jinja2 (`UndefinedError`), rather than concatenating "None".
+        var tiny_null = try qt.Template.open(&lib, TINYLLAMA_TEMPLATE, "{\"eos_token\":null}");
+        defer tiny_null.deinit();
+        try testing.expectError(error.TemplateError, tiny_null.renderAlloc(gpa, norm, null));
     }
 
     // 4. Template.openModelDir & Template.openFile via fsopen:
-    //    - tokenizer_config.json string + HF AddedToken special_tokens_map.json
-    //    - chat_template.jinja precedence over tokenizer_config.json (via HF Hub symlink)
-    //    - named variant list selection
+    //    - tokenizer_config.json named variant list selection
+    //    - chat_template.jinja takes precedence ONLY for default/null variant, NEVER hijacking named variants
+    //    - additional_chat_templates/<variant>.jinja lookup
+    //    - fail closed on missing or unsafe named variants
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -507,12 +543,12 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
 
         try testing.expectError(error.TemplateNotFound, qt.Template.openModelDir(gpa, &lib, dir_path, null));
 
-        // Write tokenizer_config.json with named variants + special_tokens_map.json.
+        // Write tokenizer_config.json with named variants (`default` = SmolLM2, `alt` = TinyLlama).
         const cfg_json = try std.json.Stringify.valueAlloc(gpa, .{
             .eos_token = "</s>",
             .chat_template = &.{
-                .{ .name = "default", .template = TINYLLAMA_TEMPLATE },
-                .{ .name = "alt", .template = SMOLLM2_TEMPLATE },
+                .{ .name = "default", .template = SMOLLM2_TEMPLATE },
+                .{ .name = "alt", .template = TINYLLAMA_TEMPLATE },
             },
         }, .{});
         defer gpa.free(cfg_json);
@@ -524,36 +560,42 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
         );
         defer gpa.free(norm);
 
-        // Default variant -> TinyLlama with eos_token from tokenizer_config.json.
+        // chat_template.jinja symlink present alongside tokenizer_config.json:
+        try tmp.dir.writeFile(io, .{ .sub_path = "blob_tpl.jinja", .data = SMOLLM2_TEMPLATE });
+        try tmp.dir.symLink(io, "blob_tpl.jinja", "chat_template.jinja", .{});
+
+        // Default (null / "default") uses chat_template.jinja (SmolLM2).
         {
             var t_def = try qt.Template.openModelDir(gpa, &lib, dir_path, null);
             defer t_def.deinit();
             const out = try t_def.renderAlloc(gpa, norm, null);
             defer gpa.free(out);
-            try testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
+            try testing.expect(std.mem.indexOf(u8, out, "SmolLM") != null);
         }
 
-        // Named variant "alt" -> SmolLM2.
+        // Named variant "alt" MUST select TinyLlama from tokenizer_config.json (NEVER chat_template.jinja!).
         {
             var t_alt = try qt.Template.openModelDir(gpa, &lib, dir_path, "alt");
             defer t_alt.deinit();
             const out = try t_alt.renderAlloc(gpa, norm, null);
             defer gpa.free(out);
-            try testing.expect(std.mem.indexOf(u8, out, "SmolLM") != null);
+            try testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
         }
 
-        // Missing named variant -> TemplateNotFound.
+        // Missing named variant MUST fail closed with TemplateNotFound (even when chat_template.jinja exists!).
         try testing.expectError(error.TemplateNotFound, qt.Template.openModelDir(gpa, &lib, dir_path, "nonexistent"));
+        // Path-traversal variant name rejected.
+        try testing.expectError(error.InvalidArg, qt.Template.openModelDir(gpa, &lib, dir_path, "../escape"));
 
-        // chat_template.jinja symlink takes precedence over tokenizer_config.json.
-        try tmp.dir.writeFile(io, .{ .sub_path = "blob_tpl.jinja", .data = SMOLLM2_TEMPLATE });
-        try tmp.dir.symLink(io, "blob_tpl.jinja", "chat_template.jinja", .{});
+        // additional_chat_templates/<name>.jinja takes precedence for named variants.
+        try tmp.dir.createDir(io, "additional_chat_templates", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "additional_chat_templates/custom.jinja", .data = TINYLLAMA_TEMPLATE });
         {
-            var t_jinja = try qt.Template.openModelDir(gpa, &lib, dir_path, null);
-            defer t_jinja.deinit();
-            const out = try t_jinja.renderAlloc(gpa, norm, null);
+            var t_custom = try qt.Template.openModelDir(gpa, &lib, dir_path, "custom");
+            defer t_custom.deinit();
+            const out = try t_custom.renderAlloc(gpa, norm, null);
             defer gpa.free(out);
-            try testing.expect(std.mem.indexOf(u8, out, "SmolLM") != null);
+            try testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
         }
 
         // Template.openFile (--chat-template path).

@@ -2569,6 +2569,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "openOptionalSubdir" },
+                .name = "entry",
+                .count = 1,
+                .reason = "single-component additional_chat_templates subdirectory inside model directory",
+                .remover = "none: audited entry source",
+            },
+            .{
                 .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "readOptionalEntry" },
                 .name = "entry",
                 .count = 1,
