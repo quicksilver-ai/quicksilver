@@ -317,6 +317,37 @@ def memory_controls(mx, np):
     return kinds
 
 
+@case("memory")
+def memory_frees(mx, np):
+    # Deleting arrays returns active memory to its baseline, and a copy of a view
+    # (mx.array(x[1:2]), as oMLX's scheduler detaches a finished row) owns its buffer, so the
+    # source frees when it is deleted.
+    import gc
+    MB = 1 << 20
+
+    def active():
+        mx.synchronize()
+        gc.collect()
+        return mx.get_active_memory()
+
+    base = active()
+    a = mx.ones((64, 1024, 1024))
+    b = a * 2 + 1
+    mx.eval(b)
+    del a, b
+    after_plain = active() - base
+    big = mx.ones((64, 1024, 1024))
+    row = mx.array(big[1:2])
+    mx.eval(row)
+    del big
+    after_view = active() - base
+    view_ok = after_view <= row.nbytes + MB
+    del row
+    return {"plain_returns_to_baseline": after_plain <= MB,
+            "view_copy_frees_source": view_ok,
+            "all_returns_to_baseline": active() - base <= MB}
+
+
 # --- safetensors ------------------------------------------------------------
 
 def write_safetensors(path, tensors, metadata):

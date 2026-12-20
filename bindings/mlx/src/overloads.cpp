@@ -12,12 +12,15 @@
 
 namespace mlx::core {
 
-// Declared by python/src/convert.cpp. mlx-c's astype never forces a copy; a forced copy of
-// the same dtype is mlx_copy, and a cast to another dtype always makes a new array.
+// Declared by python/src/convert.cpp (mx.array(x), __dlpack__(copy=True)). MLX makes an AsType
+// node, which writes a new buffer. mlx-c has no forced copy: its astype returns a same-dtype
+// input unchanged, and mlx_copy shares the input's buffer (Copy::eval), so a "copy" of a view
+// kept the whole source buffer alive and aliased it. where(true, a, a) writes a new buffer
+// with the same bits, as AsType does.
 array astype(array a, Dtype dtype, bool force_copy, StreamOrDevice s = {});
 array astype(array a, Dtype dtype, bool force_copy, StreamOrDevice s) {
   if (force_copy && dtype == a.dtype()) {
-    return copy(std::move(a), s);
+    return where(array(true), a, a, s);
   }
   return astype(std::move(a), dtype, s);
 }
