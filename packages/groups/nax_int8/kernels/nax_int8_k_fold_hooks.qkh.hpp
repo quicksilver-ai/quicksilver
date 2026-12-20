@@ -157,6 +157,30 @@ struct Int8TileWeightLoader {
             metal::array<int, 2>{1, K_stride}
         );
     }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uint4 load_gemv_16(
+        QS_CONST_REF(Bindings) b,
+        int n_safe,
+        int blk_idx,
+        int lk,
+        int /*N*/,
+        int K
+    ) {
+        const device int8_t* w_row = data_ptr(b) + (size_t)n_safe * (size_t)K;
+        return *reinterpret_cast<const device uint4*>(w_row + (size_t)blk_idx * 256u + (size_t)lk * 16u);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE float load_gemv_scale(
+        QS_CONST_REF(Bindings) b,
+        int n_safe,
+        int blk_idx,
+        int N,
+        int /*nb*/
+    ) {
+        return b.qs__op_w_s[(size_t)blk_idx * (size_t)N + (size_t)n_safe];
+    }
 #endif
 };
 
@@ -226,6 +250,10 @@ struct W8a16B256fScaleFold {
         int N
     ) {
         return metal::fma(c_val, load_w_scale(b, g, col, N), acc);
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float fold_gemv(float acc, float d, float ws) {
+        return metal::fma(d, ws, acc);
     }
 #endif
 };
@@ -329,6 +357,45 @@ struct B256fScaleFold {
             const int cc = metal::min(n0 + (int)col, N - 1);
             sw[idx] = b.qs__op_w_s[(kb0 + (size_t)(g0 + (int)blk)) * (size_t)N + (size_t)cc];
         }
+    }
+
+    template <qs_u32 BM, qs_u32 BN, qs_u32 SG_B, qs_u32 NT, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void stage_moe_scales(
+        QS_CONST_REF(Bindings) b,
+        int num_tokens,
+        int N,
+        size_t nb_total,
+        int expert,
+        int row_start,
+        int m_tile_off,
+        int tile_m_len,
+        int n0_local,
+        threadgroup float* sx,
+        threadgroup float* sw,
+        int tid,
+        int g0,
+        int cnt
+    ) {
+        const qs_u32 total_m = (qs_u32)cnt * BM;
+        for (qs_u32 idx = (qs_u32)tid; idx < total_m; idx += NT) {
+            const qs_u32 blk = idx / BM;
+            const qs_u32 r = idx % BM;
+            const int r_safe = ((int)r < tile_m_len) ? (int)r : (tile_m_len - 1);
+            const qs_u32 src_tok = b.qs__op_token_indices[row_start + m_tile_off + r_safe];
+            sx[idx] = b.qs__op_x_s[(size_t)(g0 + (int)blk) * (size_t)num_tokens + (size_t)src_tok];
+        }
+        const size_t expert_ws_base = (size_t)expert * nb_total * (size_t)N;
+        const qs_u32 total_n = (qs_u32)cnt * BN;
+        for (qs_u32 idx = (qs_u32)tid; idx < total_n; idx += NT) {
+            const qs_u32 blk = idx / BN;
+            const qs_u32 col = idx % BN;
+            const int cc = metal::min(n0_local + (int)col, N - 1);
+            sw[idx] = b.qs__op_w_s[expert_ws_base + (size_t)(g0 + (int)blk) * (size_t)N + (size_t)cc];
+        }
+    }
+
+    static QS_DEVICE QS_FORCEINLINE float fold_gemv(float acc, float d, float ws) {
+        return metal::fma(d, ws, acc);
     }
 
     static QS_DEVICE QS_FORCEINLINE float fold_elem(
