@@ -205,15 +205,19 @@ DeviceInfo read_device_info(const Device& d) {
   MLXC_CALL(mlx_device_info_get, &guard.i, bridge::DV(d).get());
   std::vector<std::string> keys;
   if (bridge::exported("mlx_device_info_get_keys")) {
-    mlx_vector_string ks = MLXC_FN(mlx_vector_string_new)();
-    MLXC_CALL(mlx_device_info_get_keys, &ks, guard.i);
-    size_t n = MLXC_FN(mlx_vector_string_size)(ks);
+    struct FreeKeys {
+      mlx_vector_string v = MLXC_FN(mlx_vector_string_new)();
+      ~FreeKeys() {
+        MLXC_FN(mlx_vector_string_free)(v);
+      }
+    } ks;
+    MLXC_CALL(mlx_device_info_get_keys, &ks.v, guard.i);
+    size_t n = MLXC_FN(mlx_vector_string_size)(ks.v);
     for (size_t i = 0; i < n; ++i) {
       char* s = nullptr;
-      MLXC_CALL(mlx_vector_string_get, &s, ks, i);
+      MLXC_CALL(mlx_vector_string_get, &s, ks.v, i);
       keys.emplace_back(s);
     }
-    MLXC_FN(mlx_vector_string_free)(ks);
   } else {
     keys.assign(std::begin(kKnownInfoKeys), std::end(kKnownInfoKeys));
   }
@@ -256,7 +260,11 @@ Stream default_stream(Device d) {
     return it->second;
   }
   mlx_stream h = MLXC_FN(mlx_stream_new)();
-  MLXC_CALL(mlx_get_default_stream, &h, bridge::DV(d).get());
+  int rc = MLXC_FN(mlx_get_default_stream)(&h, bridge::DV(d).get());
+  if (rc != 0) {
+    MLXC_FN(mlx_stream_free)(h);
+    bridge::raise("mlx_get_default_stream");
+  }
   auto s = registry().add(h);
   tls_default_streams.insert_or_assign(key(d), s);
   return s;
@@ -288,8 +296,13 @@ ThreadLocalStream new_thread_local_stream(Device d) {
 }
 
 Stream stream_from_thread_local_stream(ThreadLocalStream tls) {
+  mlx_stream_thread_local t = registry().find_tls(tls);
   mlx_stream h = MLXC_FN(mlx_stream_new)();
-  MLXC_CALL(mlx_stream_from_thread_local, &h, registry().find_tls(tls));
+  int rc = MLXC_FN(mlx_stream_from_thread_local)(&h, t);
+  if (rc != 0) {
+    MLXC_FN(mlx_stream_free)(h);
+    bridge::raise("mlx_stream_from_thread_local");
+  }
   return registry().add(h);
 }
 
