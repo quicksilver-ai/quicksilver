@@ -9186,13 +9186,12 @@ pub fn mlx_quantized_matmul(
     if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
     if (xb_raw.tensor.ndim < 2 or wb_raw.tensor.ndim != 2) return -1;
 
-    // Avoid silent precision-loss downcast of f32/f16 inputs to bf16: only use BF16 QMM fast paths
-    // when x, scales, and biases are all BF16; otherwise dequantize in x's dtype and matmul.
-    const all_bf16 = (xb_raw.tensor.dtype == .bfloat16 and sb_raw.tensor.dtype == .bfloat16 and bb_raw.tensor.dtype == .bfloat16);
-    if (!all_bf16) {
+    const out_dt = affineQmmDType(xb_raw.tensor.dtype, sb_raw.tensor.dtype, bb_raw.tensor.dtype);
+    if (!isFloatDType(out_dt)) return failErr("mlx_quantized_matmul: the result dtype must be a real floating type");
+    if (!bf16KernelAdmits(out_dt)) {
         var wd = mlx_array_new();
         defer _ = mlx_array_free(wd);
-        const target_dt_opt = mlx_optional_dtype.some(fromQsDType(xb_raw.tensor.dtype));
+        const target_dt_opt = mlx_optional_dtype.some(fromQsDType(out_dt));
         if (mlx_dequantize(&wd, w, scales, biases, group_size, bits, mode, .{ .ctx = null }, target_dt_opt, s) != 0) return -1;
         var wd_t = mlx_array_new();
         defer _ = mlx_array_free(wd_t);
@@ -9315,11 +9314,6 @@ pub fn mlx_quantized_matmul(
     };
     defer out.release();
 
-    if (xb_raw.tensor.dtype != .bfloat16) {
-        const casted = castBox(out, xb_raw.tensor.dtype) catch return -1;
-        assignResult(res, casted);
-        return 0;
-    }
     assignRetained(res, out);
     return 0;
 }
@@ -9875,6 +9869,30 @@ pub fn mlx_addmm(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, alph
     return runMatmulImpl(res, a, b, c, alpha, beta);
 }
 
+/// Result dtype of an affine quantized matmul, as stock computes it (ops.cpp
+/// validate_mode_with_type, then promote_types with x).
+fn affineQmmDType(x: ext.DType, scales: ext.DType, biases: ext.DType) ext.DType {
+    return promoteDType(x, promoteDType(scales, biases));
+}
+
+/// The one admission rule for the bf16 matmul kernels (quantized_matmul's fast paths and
+/// gather_mm). Stock casts every input to the op's result dtype and computes in
+/// it, and the bf16 kernels match that only when the result dtype is bf16. Any other result
+/// dtype runs in that dtype, so f32 and f16 inputs are never rounded to bf16.
+fn bf16KernelAdmits(out_dt: ext.DType) bool {
+    return out_dt == .bfloat16;
+}
+
+/// Gather matmul in the dtype of its inputs, for result dtypes the bf16 kernels refuse.
+/// `a_rows` is [rows, 1, K] and `b_sel` is gi.shape + [K, N], already taken by gi.rhs.
+/// gi.lhs carries gi.shape, so the result is gi.shape + [1, N] with no reshape.
+fn gatherMatmulRows(res: *mlx_array, a_rows: mlx_array, b_sel: mlx_array, gi: GatherIndices, s: mlx_stream) c_int {
+    var a_sel = mlx_array_new();
+    defer _ = mlx_array_free(a_sel);
+    if (mlx_take_axis(&a_sel, a_rows, arrFromBox(gi.lhs), 0, s) != 0) return -1;
+    return mlx_matmul(res, a_sel, b_sel, s);
+}
+
 /// Batch indices for gather_mm and gather_qmm, built as stock builds them (ops.cpp
 /// indices_or_default and the broadcast after it). `lhs` and `rhs` are contiguous arrays of
 /// `count` elements in the row-major order of `shape`: int32 for signed input indices, so the
@@ -9972,21 +9990,22 @@ pub fn mlx_gather_mm(
     sorted_indices: bool,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    _ = s;
     _ = sorted_indices;
     // Stock gathers only when an index array is given; otherwise it returns matmul(a, b).
     if (optionalBox(lhs_indices) == null and optionalBox(rhs_indices) == null) return runMatmulImpl(res, a, b, null, 1.0, 0.0);
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty or bb_raw.tensor.ndim != 3) return -1;
+    const out_dt = promoteDType(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
+    if (!isFloatDType(out_dt)) return failErr("mlx_gather_mm: the result dtype must be a real floating type");
 
     const ab_c = ensureContiguousBox(ab_raw) catch return -1;
     defer ab_c.release();
     const bb_c = ensureContiguousBox(bb_raw) catch return -1;
     defer bb_c.release();
-    const ab = castBox(ab_c, .bfloat16) catch return -1;
+    const ab = castBox(ab_c, out_dt) catch return -1;
     defer ab.release();
-    const bb = castBox(bb_c, .bfloat16) catch return -1;
+    const bb = castBox(bb_c, out_dt) catch return -1;
     defer bb.release();
 
     const E: u32 = @intCast(bb.tensor.shape[0]);
@@ -10001,6 +10020,18 @@ pub fn mlx_gather_mm(
     };
     defer gi.release();
     const out_dims = gatherOutDims(gi, N) orelse return failErr("mlx_gather_mm: output ndim exceeds MAX_DIMS");
+
+    if (!bf16KernelAdmits(out_dt) and gi.count > 0 and N > 0) {
+        if (lhs_rows == 0) return -1;
+        const rows_sh = [_]c_int{ @intCast(lhs_rows), 1, @intCast(K) };
+        var a_rows = mlx_array_new();
+        defer _ = mlx_array_free(a_rows);
+        if (mlx_reshape(&a_rows, arrFromBox(ab), &rows_sh, rows_sh.len, s) != 0) return -1;
+        var b_sel = mlx_array_new();
+        defer _ = mlx_array_free(b_sel);
+        if (mlx_take_axis(&b_sel, arrFromBox(bb), arrFromBox(gi.rhs), 0, s) != 0) return -1;
+        return gatherMatmulRows(res, a_rows, b_sel, gi, s);
+    }
 
     const out: *ArrayBox = if (gi.count > 0 and N > 0) blk: {
         if (lhs_rows == 0) return -1;
@@ -10031,15 +10062,10 @@ pub fn mlx_gather_mm(
                 try enc.dispatchThreadgroups(.{ p.M, ceilDiv(p.N, 8), 1 }, .{ 64, 1, 1 });
             }
         };
-        break :blk encodeOpAlloc1(&.{ ab, bb, gi.lhs, gi.rhs }, .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = .bfloat16 }, Runner.run, .{ ab.tensor, bb.tensor, gi.lhs.tensor, gi.rhs.tensor, params }) catch return -1;
-    } else allocOutputBox(out_dims[0 .. gi.ndim + 2], .bfloat16) catch return -1;
+        break :blk encodeOpAlloc1(&.{ ab, bb, gi.lhs, gi.rhs }, .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = out_dt }, Runner.run, .{ ab.tensor, bb.tensor, gi.lhs.tensor, gi.rhs.tensor, params }) catch return -1;
+    } else allocOutputBox(out_dims[0 .. gi.ndim + 2], out_dt) catch return -1;
     defer out.release();
 
-    if (ab_raw.tensor.dtype != .bfloat16) {
-        const casted = castBox(out, ab_raw.tensor.dtype) catch return -1;
-        assignResult(res, casted);
-        return 0;
-    }
     assignRetained(res, out);
     return 0;
 }

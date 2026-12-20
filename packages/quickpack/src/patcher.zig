@@ -830,12 +830,14 @@ pub fn applyHunksDiag(allocator: Allocator, old_bytes: []const u8, hunks: []cons
     defer out.deinit(allocator);
 
     var src_idx: usize = 0;
-    var line_delta: i64 = 0;
+    var line_delta: i128 = 0;
 
     for (hunks) |h| {
         // R2a: `new_start` must agree with `old_start` plus the earlier hunks' line changes.
-        const o: i64 = if (h.old_count == 0) @as(i64, @intCast(h.old_start)) + 1 else @intCast(h.old_start);
-        const n: i64 = if (h.new_count == 0) @as(i64, @intCast(h.new_start)) + 1 else @intCast(h.new_start);
+        // Widen to i128 so any usize start/count (including > maxInt(i64) or maxInt(usize) + 1)
+        // never traps in Debug/ReleaseSafe or wraps in ReleaseFast.
+        const o: i128 = if (h.old_count == 0) @as(i128, h.old_start) + 1 else @as(i128, h.old_start);
+        const n: i128 = if (h.new_count == 0) @as(i128, h.new_start) + 1 else @as(i128, h.new_start);
         if (n != o + line_delta) {
             return walkFail(PatchError.InvalidPatchFormat, diag, "R2a", h.header_line, "hunk new_start {d} disagrees with old_start {d}; regenerate the patch with git diff", .{ h.new_start, h.old_start });
         }
@@ -849,7 +851,7 @@ pub fn applyHunksDiag(allocator: Allocator, old_bytes: []const u8, hunks: []cons
         if (start_pos < src_idx or start_pos > old_lines.len) {
             return walkFail(PatchError.PatchContextMismatch, diag, "R2", h.header_line, "hunk does not apply at old_start {d} in order with no overlap or offset", .{h.old_start});
         }
-        if (start_pos + h.old_count > old_lines.len) {
+        if (h.old_count > old_lines.len - start_pos) {
             return walkFail(PatchError.PatchContextMismatch, diag, "R2", h.header_line, "hunk extends past end of file", .{});
         }
 
@@ -860,7 +862,7 @@ pub fn applyHunksDiag(allocator: Allocator, old_bytes: []const u8, hunks: []cons
             }
         } else {
             const trailing_ctx = h.lines[h.lines.len - 1].kind == .ctx;
-            if (!trailing_ctx and start_pos + h.old_count != old_lines.len) {
+            if (!trailing_ctx and h.old_count != old_lines.len - start_pos) {
                 return walkFail(PatchError.PatchContextMismatch, diag, "R3", h.header_line, "hunk with no trailing context must end at end of file; add context with -U3", .{});
             }
         }
@@ -889,7 +891,7 @@ pub fn applyHunksDiag(allocator: Allocator, old_bytes: []const u8, hunks: []cons
                 },
             }
         }
-        line_delta += @as(i64, @intCast(h.new_count)) - @as(i64, @intCast(h.old_count));
+        line_delta += @as(i128, h.new_count) - @as(i128, h.old_count);
     }
 
     while (src_idx < old_lines.len) : (src_idx += 1) {
