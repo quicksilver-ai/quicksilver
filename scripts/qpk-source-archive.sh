@@ -3,12 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Single owner of the Quickpack (qpk) release source-archive path list.
-# Called by both .github/workflows/release-qpk.yml and scripts/test-qpk-installer.sh
-# so the native staging rehearsal tests the exact source tarball that releases ship.
+# Called by .github/workflows/release-qpk.yml, scripts/test-qpk-installer.sh,
+# and scripts/test-qpk-source-build.sh (--print-packages) so every release and
+# isolation check uses the exact same package closure.
 set -euo pipefail
 
-out=${1:?usage: scripts/qpk-source-archive.sh <out.tar.gz> [rev]}
-rev=${2:-HEAD}
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 
 paths=(
@@ -22,4 +21,14 @@ paths=(
   scripts/install-qpk.sh
 )
 
-git -C "$repo_root" archive --format=tar.gz "$rev" -- "${paths[@]}" > "$out"
+arg=${1:?usage: scripts/qpk-source-archive.sh <out.tar.gz> | --print-packages}
+if [[ "$arg" == "--print-packages" ]]; then
+  for p in "${paths[@]}"; do
+    if [[ "$p" == packages/* ]]; then
+      printf '%s\n' "${p#packages/}"
+    fi
+  done
+  exit 0
+fi
+
+git -C "$repo_root" archive --format=tar.gz HEAD -- "${paths[@]}" > "$arg"
