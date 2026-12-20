@@ -275,16 +275,6 @@ pub fn check(ret: c_int) !void {
 
 // ── Auto-Pipelined Single-Queue Stream + 16-Entry Epoch Ring + TinyConstRing ─
 
-const DEFAULT_CB_DISPATCHES: u32 = 48;
-const DEFAULT_GRAPH_CB_DISPATCHES: u32 = 2048;
-const DEFAULT_PREFILL_EARLY_KICK_DISPATCHES: u32 = 64;
-const DEFAULT_PREFILL_CB_DISPATCHES: u32 = 4096;
-// True prefill threshold (>= 4M elems, e.g. 2048 tokens * 2048 hidden) so eager decode/commit/draft
-// tensors (GDN state_out 524K elems, DFlash2 attn split partials 704K elems) keep 48-dispatch CBs,
-// while precompiled NativeGraph decode CBs coalesce up to DEFAULT_GRAPH_CB_DISPATCHES.
-const HEAVY_OP_ELEM_THRESHOLD: usize = 4 * 1024 * 1024;
-const DEFAULT_ASYNC_EVAL_MIN_DISPATCHES: u32 = 4096;
-const DEFAULT_DIRECT_EARLY_KICK: u32 = 64;
 const BARRIER_TRACK_CAP: usize = 512;
 const INFLIGHT_RING_LEN: usize = 128;
 const INFLIGHT_RING_MASK: usize = INFLIGHT_RING_LEN - 1;
@@ -510,10 +500,6 @@ inline fn isWriteInputSlot(write_in_mask: u32, idx: usize) bool {
     if (idx >= ext.types.MAX_METAL_BUFFERS) return write_in_mask == 0xFFFF_FFFF;
     return ((write_in_mask >> @as(u5, @intCast(idx))) & 1) != 0;
 }
-
-/// Dynamic primary-stream CB dispatch override (`0` = use `DEFAULT_CB_DISPATCHES`).
-/// Persisted across lazy `getRuntime()` init so pre-init `setStreamCbDispatches()` calls take effect.
-var g_cb_dispatch_override: std.atomic.Value(u32) = .init(0);
 
 /// Zero-allocation O(1) RAW/WAW/WAR hazard barrier tracker for `MTLDispatchTypeConcurrent` encoders.
 /// Tracks base `mtl_buf` handles read and written since the last `memoryBarrierBuffers()` so
@@ -929,11 +915,7 @@ const ActiveStream = struct {
     cb_has_heavy_op: bool = false,
     cb_has_graph_replay: bool = false,
     prefill_early_kicked: bool = false,
-    max_dispatches_per_cb: u32 = DEFAULT_CB_DISPATCHES,
-    graph_dispatches_per_cb: u32 = DEFAULT_GRAPH_CB_DISPATCHES,
-    prefill_early_kick_dispatches: u32 = DEFAULT_PREFILL_EARLY_KICK_DISPATCHES,
-    prefill_dispatches_per_cb: u32 = DEFAULT_PREFILL_CB_DISPATCHES,
-    async_eval_min_dispatches: u32 = DEFAULT_ASYNC_EVAL_MIN_DISPATCHES,
+    flush_policy: root.FlushPolicy = root.FlushPolicy.defaults,
     barrier_tracker: ConcurrentBarrierTracker = .{},
     inflight: [INFLIGHT_RING_LEN]InflightCb = @splat(.{}),
     completed_epoch: std.atomic.Value(u64) = .init(EPOCH_NONE),
@@ -979,12 +961,7 @@ const ActiveStream = struct {
         self.cb_has_heavy_op = false;
         self.cb_has_graph_replay = false;
         self.prefill_early_kicked = false;
-        const cb_ovr = g_cb_dispatch_override.load(.acquire);
-        self.max_dispatches_per_cb = if (cb_ovr != 0) cb_ovr else DEFAULT_CB_DISPATCHES;
-        self.graph_dispatches_per_cb = DEFAULT_GRAPH_CB_DISPATCHES;
-        self.prefill_dispatches_per_cb = DEFAULT_PREFILL_CB_DISPATCHES;
-        self.prefill_early_kick_dispatches = @min(DEFAULT_PREFILL_EARLY_KICK_DISPATCHES, self.prefill_dispatches_per_cb);
-        self.async_eval_min_dispatches = DEFAULT_ASYNC_EVAL_MIN_DISPATCHES;
+        self.flush_policy = root.FlushPolicy.defaults;
         self.barrier_tracker.enabled = false;
         self.barrier_tracker.dirty_len = 0;
         self.barrier_tracker.reads_len = 0;
@@ -1403,18 +1380,18 @@ const ActiveStream = struct {
         self: *ActiveStream,
         kind: ExternalKind,
         use_concurrent: bool,
-        early_kick_dispatches: u32,
+        early_kick_override: ?u32,
     ) ext.Error!u64 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        return self.openExternalLocked(kind, use_concurrent, early_kick_dispatches);
+        return self.openExternalLocked(kind, use_concurrent, early_kick_override);
     }
 
     fn openExternalLocked(
         self: *ActiveStream,
         kind: ExternalKind,
         use_concurrent: bool,
-        early_kick_dispatches: u32,
+        early_kick_override: ?u32,
     ) ext.Error!u64 {
         const me = std.Thread.getCurrentId();
         while (true) {
@@ -1459,7 +1436,8 @@ const ActiveStream = struct {
             .kind = kind,
             .token = token,
         } });
-        self.session_early_kick_dispatches = early_kick_dispatches;
+        self.session_early_kick_dispatches = early_kick_override orelse
+            if (kind == .session) self.flush_policy.direct_early_kick_dispatches else 0;
         self.session_early_kicked = false;
         self.session_total_dispatches = 0;
         self.barrier_tracker.enabled = barrierTrackingEnabled(use_concurrent);
@@ -1646,20 +1624,20 @@ const ActiveStream = struct {
     }
 
     inline fn currentCbLimit(self: *const ActiveStream) u32 {
-        if (self.cb_has_heavy_op) {
-            if (!self.prefill_early_kicked and self.prefill_early_kick_dispatches > 0) {
-                return self.prefill_early_kick_dispatches;
-            }
-            return self.prefill_dispatches_per_cb;
-        }
-        if (self.cb_has_graph_replay) {
-            return self.graph_dispatches_per_cb;
-        }
-        return self.max_dispatches_per_cb;
+        return self.flush_policy.limitFor(
+            self.cb_has_heavy_op,
+            self.prefill_early_kicked,
+            self.cb_has_graph_replay,
+        );
     }
 
     inline fn shouldFlushEagerLocked(self: *const ActiveStream) bool {
-        return self.pending_dispatches >= self.currentCbLimit();
+        return self.flush_policy.shouldFlush(
+            self.pending_dispatches,
+            self.cb_has_heavy_op,
+            self.prefill_early_kicked,
+            self.cb_has_graph_replay,
+        );
     }
 
     /// Wait for an occupied ring slot `old_ep` to become BOTH terminal and handled before reusing
@@ -1804,16 +1782,6 @@ const ActiveStream = struct {
                 }
             },
             .none, .external => {},
-        }
-    }
-
-    fn flushAsyncIfAtLeast(self: *ActiveStream, min_dispatches: u32) ext.Error!void {
-        if (self.currentOpenEpochFast() == EPOCH_NONE) return;
-        _ = std.c.pthread_mutex_lock(&self.mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        if (self.open != .eager) return;
-        if (self.pending_dispatches >= min_dispatches) {
-            try self.flushEagerLocked();
         }
     }
 
@@ -2815,12 +2783,12 @@ fn encodeOpImpl(
     for (inputs) |ib| ib.markUsed(ep);
     for (eff_outputs) |ob| {
         ob.markWritten(ep);
-        if (work_elems_override == null and ob.tensor.elemCount() >= HEAVY_OP_ELEM_THRESHOLD) {
+        if (work_elems_override == null and root.flush_policy.isHeavyOp(ob.tensor.elemCount())) {
             st.cb_has_heavy_op = true;
         }
     }
     if (work_elems_override) |we| {
-        if (we >= HEAVY_OP_ELEM_THRESHOLD) {
+        if (root.flush_policy.isHeavyOp(we)) {
             st.cb_has_heavy_op = true;
         }
     }
@@ -2926,7 +2894,7 @@ fn encodeCustomOp(
     }
     for (eff_outputs) |ob| {
         ob.markWritten(ep);
-        if (ob.tensor.elemCount() >= HEAVY_OP_ELEM_THRESHOLD) {
+        if (root.flush_policy.isHeavyOp(ob.tensor.elemCount())) {
             st.cb_has_heavy_op = true;
         }
     }
@@ -2977,7 +2945,7 @@ pub const NativeDirectSession = struct {
         if (self.token != 0) return ext.Error.UnsupportedOperation;
         const rt = try getRuntime();
         const st = &rt.streams[0];
-        const token = try st.openExternal(.session, enable_concurrent, DEFAULT_DIRECT_EARLY_KICK);
+        const token = try st.openExternal(.session, enable_concurrent, null);
 
         // Populate `st.external_session` via the owner and push onto TLS stack.
         const ext_sess = blk: {
@@ -3836,7 +3804,7 @@ pub const NativeGraph = struct {
                 if (opt_fb) |fb| {
                     fb.markWritten(ep);
                     if (fb.tensor.owner) |oh| try enc.addHoldForBuf(oh, fb.tensor.mtl_buf);
-                    if (fb.tensor.elemCount() >= HEAVY_OP_ELEM_THRESHOLD) {
+                    if (root.flush_policy.isHeavyOp(fb.tensor.elemCount())) {
                         rt.streams[0].cb_has_heavy_op = true;
                     }
                 }
@@ -4579,21 +4547,19 @@ pub export fn qs_mlx_commit_residency() callconv(.c) void {
     commitResidency();
 }
 
-/// Adjust the primary GPU stream's eager CB dispatch threshold (`max_dispatches_per_cb`) at
-/// runtime (e.g. lifting from `48` to `512` during `B >= 2` eager warmup/drain rounds so
+/// Adjust the primary GPU stream's eager CB dispatch threshold (`flush_policy.decode_dispatches`)
+/// at runtime (e.g. lifting from `48` to `512` during `B >= 2` eager warmup/drain rounds so
 /// 600-dispatch batched rounds are not fragmented into ~15 tiny command buffers).
-/// Passing `0` restores the default (`DEFAULT_CB_DISPATCHES`).
-/// Returns the previous threshold.
+/// Passing `0` restores the default (`48`).
+/// Returns the previous threshold (or `48` without persisting if called before runtime init).
 pub fn setStreamCbDispatches(max_dispatches: u32) u32 {
-    const clamped: u32 = if (max_dispatches == 0) 0 else std.math.clamp(max_dispatches, 1, 8192);
-    const prev_ovr = g_cb_dispatch_override.swap(clamped, .acq_rel);
-    const next_eff: u32 = if (clamped == 0) DEFAULT_CB_DISPATCHES else clamped;
-    const rt = g_rt orelse return if (prev_ovr != 0) prev_ovr else DEFAULT_CB_DISPATCHES;
+    const rt = g_rt orelse return root.FlushPolicy.defaults.decode_dispatches;
     const st = &rt.streams[0];
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
-    const prev = st.max_dispatches_per_cb;
-    st.max_dispatches_per_cb = next_eff;
+    const prev = st.flush_policy.decode_dispatches;
+    const next = st.flush_policy.withDecodeOverride(max_dispatches) catch unreachable;
+    st.flush_policy = next;
     return prev;
 }
 
@@ -9187,13 +9153,12 @@ pub fn mlx_quantized_matmul(
     if (xb_raw.storage == .empty or wb_raw.storage == .empty or sb_raw.storage == .empty or bb_raw.storage == .empty) return -1;
     if (xb_raw.tensor.ndim < 2 or wb_raw.tensor.ndim != 2) return -1;
 
-    // Avoid silent precision-loss downcast of f32/f16 inputs to bf16: only use BF16 QMM fast paths
-    // when x, scales, and biases are all BF16; otherwise dequantize in x's dtype and matmul.
-    const all_bf16 = (xb_raw.tensor.dtype == .bfloat16 and sb_raw.tensor.dtype == .bfloat16 and bb_raw.tensor.dtype == .bfloat16);
-    if (!all_bf16) {
+    const out_dt = affineQmmDType(xb_raw.tensor.dtype, sb_raw.tensor.dtype, bb_raw.tensor.dtype);
+    if (!isFloatDType(out_dt)) return failErr("mlx_quantized_matmul: the result dtype must be a real floating type");
+    if (!bf16KernelAdmits(out_dt)) {
         var wd = mlx_array_new();
         defer _ = mlx_array_free(wd);
-        const target_dt_opt = mlx_optional_dtype.some(fromQsDType(xb_raw.tensor.dtype));
+        const target_dt_opt = mlx_optional_dtype.some(fromQsDType(out_dt));
         if (mlx_dequantize(&wd, w, scales, biases, group_size, bits, mode, .{ .ctx = null }, target_dt_opt, s) != 0) return -1;
         var wd_t = mlx_array_new();
         defer _ = mlx_array_free(wd_t);
@@ -9316,11 +9281,6 @@ pub fn mlx_quantized_matmul(
     };
     defer out.release();
 
-    if (xb_raw.tensor.dtype != .bfloat16) {
-        const casted = castBox(out, xb_raw.tensor.dtype) catch return -1;
-        assignResult(res, casted);
-        return 0;
-    }
     assignRetained(res, out);
     return 0;
 }
@@ -9876,6 +9836,30 @@ pub fn mlx_addmm(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, alph
     return runMatmulImpl(res, a, b, c, alpha, beta);
 }
 
+/// Result dtype of an affine quantized matmul, as stock computes it (ops.cpp
+/// validate_mode_with_type, then promote_types with x).
+fn affineQmmDType(x: ext.DType, scales: ext.DType, biases: ext.DType) ext.DType {
+    return promoteDType(x, promoteDType(scales, biases));
+}
+
+/// The one admission rule for the bf16 matmul kernels (quantized_matmul's fast paths and
+/// gather_mm). Stock casts every input to the op's result dtype and computes in
+/// it, and the bf16 kernels match that only when the result dtype is bf16. Any other result
+/// dtype runs in that dtype, so f32 and f16 inputs are never rounded to bf16.
+fn bf16KernelAdmits(out_dt: ext.DType) bool {
+    return out_dt == .bfloat16;
+}
+
+/// Gather matmul in the dtype of its inputs, for result dtypes the bf16 kernels refuse.
+/// `a_rows` is [rows, 1, K] and `b_sel` is gi.shape + [K, N], already taken by gi.rhs.
+/// gi.lhs carries gi.shape, so the result is gi.shape + [1, N] with no reshape.
+fn gatherMatmulRows(res: *mlx_array, a_rows: mlx_array, b_sel: mlx_array, gi: GatherIndices, s: mlx_stream) c_int {
+    var a_sel = mlx_array_new();
+    defer _ = mlx_array_free(a_sel);
+    if (mlx_take_axis(&a_sel, a_rows, arrFromBox(gi.lhs), 0, s) != 0) return -1;
+    return mlx_matmul(res, a_sel, b_sel, s);
+}
+
 /// Batch indices for gather_mm and gather_qmm, built as stock builds them (ops.cpp
 /// indices_or_default and the broadcast after it). `lhs` and `rhs` are contiguous arrays of
 /// `count` elements in the row-major order of `shape`: int32 for signed input indices, so the
@@ -9973,21 +9957,22 @@ pub fn mlx_gather_mm(
     sorted_indices: bool,
     s: mlx_stream,
 ) callconv(.c) c_int {
-    _ = s;
     _ = sorted_indices;
     // Stock gathers only when an index array is given; otherwise it returns matmul(a, b).
     if (optionalBox(lhs_indices) == null and optionalBox(rhs_indices) == null) return runMatmulImpl(res, a, b, null, 1.0, 0.0);
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty or bb_raw.tensor.ndim != 3) return -1;
+    const out_dt = promoteDType(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
+    if (!isFloatDType(out_dt)) return failErr("mlx_gather_mm: the result dtype must be a real floating type");
 
     const ab_c = ensureContiguousBox(ab_raw) catch return -1;
     defer ab_c.release();
     const bb_c = ensureContiguousBox(bb_raw) catch return -1;
     defer bb_c.release();
-    const ab = castBox(ab_c, .bfloat16) catch return -1;
+    const ab = castBox(ab_c, out_dt) catch return -1;
     defer ab.release();
-    const bb = castBox(bb_c, .bfloat16) catch return -1;
+    const bb = castBox(bb_c, out_dt) catch return -1;
     defer bb.release();
 
     const E: u32 = @intCast(bb.tensor.shape[0]);
@@ -10002,6 +9987,18 @@ pub fn mlx_gather_mm(
     };
     defer gi.release();
     const out_dims = gatherOutDims(gi, N) orelse return failErr("mlx_gather_mm: output ndim exceeds MAX_DIMS");
+
+    if (!bf16KernelAdmits(out_dt) and gi.count > 0 and N > 0) {
+        if (lhs_rows == 0) return -1;
+        const rows_sh = [_]c_int{ @intCast(lhs_rows), 1, @intCast(K) };
+        var a_rows = mlx_array_new();
+        defer _ = mlx_array_free(a_rows);
+        if (mlx_reshape(&a_rows, arrFromBox(ab), &rows_sh, rows_sh.len, s) != 0) return -1;
+        var b_sel = mlx_array_new();
+        defer _ = mlx_array_free(b_sel);
+        if (mlx_take_axis(&b_sel, arrFromBox(bb), arrFromBox(gi.rhs), 0, s) != 0) return -1;
+        return gatherMatmulRows(res, a_rows, b_sel, gi, s);
+    }
 
     const out: *ArrayBox = if (gi.count > 0 and N > 0) blk: {
         if (lhs_rows == 0) return -1;
@@ -10032,15 +10029,10 @@ pub fn mlx_gather_mm(
                 try enc.dispatchThreadgroups(.{ p.M, ceilDiv(p.N, 8), 1 }, .{ 64, 1, 1 });
             }
         };
-        break :blk encodeOpAlloc1(&.{ ab, bb, gi.lhs, gi.rhs }, .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = .bfloat16 }, Runner.run, .{ ab.tensor, bb.tensor, gi.lhs.tensor, gi.rhs.tensor, params }) catch return -1;
-    } else allocOutputBox(out_dims[0 .. gi.ndim + 2], .bfloat16) catch return -1;
+        break :blk encodeOpAlloc1(&.{ ab, bb, gi.lhs, gi.rhs }, .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = out_dt }, Runner.run, .{ ab.tensor, bb.tensor, gi.lhs.tensor, gi.rhs.tensor, params }) catch return -1;
+    } else allocOutputBox(out_dims[0 .. gi.ndim + 2], out_dt) catch return -1;
     defer out.release();
 
-    if (ab_raw.tensor.dtype != .bfloat16) {
-        const casted = castBox(out, ab_raw.tensor.dtype) catch return -1;
-        assignResult(res, casted);
-        return 0;
-    }
     assignRetained(res, out);
     return 0;
 }

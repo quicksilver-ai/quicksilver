@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-recipe="$PWD/recipes/rtx-3090.yaml"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/ci/test-lib.sh
+source "$root/scripts/ci/test-lib.sh"
+recipe="$root/recipes/rtx-3090.yaml"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"

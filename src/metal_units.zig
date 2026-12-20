@@ -9,6 +9,7 @@ const std = @import("std");
 const kg_elem = @import("quickgroup_elem");
 const kg_llm = @import("quickgroup_llm");
 const kg_ops = @import("quickgroup_ops");
+const kg_nax = @import("quickgroup_nax");
 const kg_formats_msl = @import("quickgroup_formats_msl");
 const kg_common_smoke_msl = @import("quickgroup_common_smoke_msl");
 
@@ -183,7 +184,7 @@ pub const units = [_]Unit{
     .{
         .id = .qs_nax_ops,
         .name = "qs_nax_ops.metal",
-        .source = @embedFile("metal/qs_nax_ops.metal"),
+        .source = kg_nax.NAX_OPS_MSL,
         .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
     },
@@ -204,7 +205,7 @@ pub const units = [_]Unit{
     .{
         .id = .qs_mlx_nax_gemm_thin,
         .name = "qs_mlx_nax_gemm_thin.metal",
-        .source = @embedFile("metal/qs_mlx_nax_gemm_thin.metal"),
+        .source = kg_nax.GEMM_THIN_MSL,
         .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
     },

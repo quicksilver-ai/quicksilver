@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Static registry lifecycle audit (#263/#264, Rev 4 + Option B).
+cd "$(dirname "$0")/.."
+# shellcheck source=scripts/ci/test-lib.sh
+source "$PWD/scripts/ci/test-lib.sh"
 
 python3 - <<'PY'
 import re

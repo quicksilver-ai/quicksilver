@@ -982,6 +982,44 @@ QS_FUNC QS_FORCEINLINE qs_i8 quant_i8_elem(float x) {
 
 } // namespace qs_fwht
 
+// Single-owner 256-thread shared-memory greedy argmax halving tree (lowest-index tie-breaking,
+// exact NaN semantics). Shared by `qs_llm_greedy_argmax_{bf16,f32}` and fusion `RowArgmaxMapCore`.
+// Expands inline in the caller CFG so Metal AIR stays 100% byte-identical to pre-extraction baseline.
+#define QS_GREEDY_ARGMAX_REDUCE_TG256(have_, best_v_, best_i_, tid_, tg_val_, tg_idx_) \
+    do { \
+        (tg_val_)[(tid_)] = (best_v_); \
+        (tg_idx_)[(tid_)] = (have_) ? (best_i_) : 0xffffffffu; \
+        QS_BARRIER_TG(); \
+        for (qs_u32 qs__stride = 128u; qs__stride > 0u; qs__stride >>= 1u) { \
+            if ((tid_) < qs__stride) { \
+                const qs_u32 qs__i_other = (tg_idx_)[(tid_) + qs__stride]; \
+                if (qs__i_other != 0xffffffffu) { \
+                    const qs_u32 qs__i_me = (tg_idx_)[(tid_)]; \
+                    const float qs__v_other = (tg_val_)[(tid_) + qs__stride]; \
+                    const float qs__v_me = (tg_val_)[(tid_)]; \
+                    if (qs__i_me == 0xffffffffu || qs__v_other > qs__v_me || (qs__v_other == qs__v_me && qs__i_other < qs__i_me)) { \
+                        (tg_val_)[(tid_)] = qs__v_other; \
+                        (tg_idx_)[(tid_)] = qs__i_other; \
+                    } \
+                } \
+            } \
+            QS_BARRIER_TG(); \
+        } \
+    } while (0)
+
+// Single-owner IEEE-754 order-preserving f32 <-> u32 key bijection.
+// Shared by `pr2_sampling_cores.qkh.hpp` (SMP-05) and fusion `RowBoundedTopKMapCore`.
+QS_FUNC QS_FORCEINLINE qs_u32 qs_f32_to_ord(float x) {
+    if (x == 0.0f) x = 0.0f;
+    const qs_u32 u = qs_f32_to_bits(x);
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u ^ 0x80000000u);
+}
+
+QS_FUNC QS_FORCEINLINE float qs_ord_to_f32(qs_u32 o) {
+    const qs_u32 u = ((o & 0x80000000u) != 0u) ? (o ^ 0x80000000u) : (~o);
+    return qs_bits_to_f32(u);
+}
+
 // Single-owner ring destination slot mapping shared by RingCopyCore (mode 3) and KvRingStore:
 // wraps once by `cap` and sets `valid = true` iff the wrapped slot lies in `[0, cap)` (false for `cap <= 0`).
 struct QsRingDstPos {

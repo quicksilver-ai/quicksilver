@@ -57,7 +57,7 @@ trap 'forward_signal 130' INT
 trap 'forward_signal 143' TERM
 trap 'forward_signal 129' HUP
 
-unset qs_run_test_shell
+unset qs_run_test_shell qs_test_lib_loaded
 
 # shellcheck disable=SC2016
 runner_cmd='set -euo pipefail; qs_run_test_shell=1; qs_body=$(cat -- "$0"); eval "$qs_body"

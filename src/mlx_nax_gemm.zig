@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const op_contract = @import("op_contract");
+const kg_nax = @import("quickgroup_nax");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -24,11 +25,11 @@ const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
 
-const COMMON_RAW = @embedFile("metal/qs_mlx_nax_gemm.metal");
+const COMMON_RAW = kg_nax.GEMM_COMMON_MSL;
 pub const SOURCE: []const u8 = COMMON_RAW;
 pub const THIN_SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_gemm_thin).source;
-const SPLITK_BODY = @embedFile("metal/qs_mlx_nax_gemm_splitk.metal");
-const FUSED_BODY = @embedFile("metal/qs_mlx_nax_gemm_fused.metal");
+const SPLITK_BODY = kg_nax.GEMM_SPLITK_MSL;
+const FUSED_BODY = kg_nax.GEMM_FUSED_MSL;
 
 /// Standalone minimal MSL source for `qs_mlx_gemm_splitk_accum_bf16_f32` (zero NAX headers).
 const SPLITK_ACCUM_SOURCE: []const u8 =
