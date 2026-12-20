@@ -1008,14 +1008,14 @@ test "VL-E1 R12: backend discovery records failed plugin loads and refuses silen
     try std.testing.expect(reg.lastDiscoveryError().len > 0);
     try std.testing.expect(std.mem.indexOf(u8, reg.lastDiscoveryError(), "libquickmetal") != null);
     try std.testing.expect(reg.hasLoadFailure(.metal));
-    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginRefused), reg.loadFailureError(.metal));
-    // The refused Metal plugin must fail loudly on both `getVTable` and `getVTableChecked` (never silent fallback).
-    try std.testing.expectError(error.PluginRefused, reg.resolveVTable(.metal));
-    try std.testing.expectError(error.PluginRefused, qs.backend.getVTable(.metal));
-    try std.testing.expectError(error.PluginRefused, qs.backend.getVTableChecked(.metal));
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginLoadFailed), reg.loadFailureError(.metal));
+    // A failed Metal plugin load must fail loudly on both `getVTable` and `getVTableChecked` (never silent fallback).
+    try std.testing.expectError(error.PluginLoadFailed, reg.resolveVTable(.metal));
+    try std.testing.expectError(error.PluginLoadFailed, qs.backend.getVTable(.metal));
+    try std.testing.expectError(error.PluginLoadFailed, qs.backend.getVTableChecked(.metal));
     if (@import("builtin").os.tag == .macos) {
-        try std.testing.expectError(error.PluginRefused, qs.backend.defaultVTable());
-        try std.testing.expectError(error.PluginRefused, qs.Event.fromExternal(0x1234));
+        try std.testing.expectError(error.PluginLoadFailed, qs.backend.defaultVTable());
+        try std.testing.expectError(error.PluginLoadFailed, qs.Event.fromExternal(0x1234));
     }
     reg.clearDiscoveryFailuresForTest();
     try std.testing.expect(!reg.hasLoadFailure(.metal));
@@ -5768,7 +5768,12 @@ test "kernel_groups: devmatch.seal failures at freeze() keep registry .building"
         // freeze() must fail closed via devmatch.seal and leave registry .building.
         try std.testing.expectError(qs.Error.InvalidShape, reg.freeze());
         try std.testing.expectEqual(qs.ext.RegistryPhase.building, reg.phase());
-        try std.testing.expect(qs.ext.lastRegistryError().len > 0);
+        const err_msg = qs.ext.lastRegistryError();
+        try std.testing.expect(err_msg.len > 0);
+        if (std.mem.eql(u8, tc.label, "missing_fallback")) {
+            try std.testing.expect(std.mem.indexOf(u8, err_msg, "'m5-child' requires fallback 'nonexistent-parent', which is missing from the recipe set") != null);
+            try std.testing.expect(std.mem.indexOf(u8, err_msg, "between") == null);
+        }
         try reg.shutdown();
     }
 }

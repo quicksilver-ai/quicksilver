@@ -39,7 +39,7 @@ pub const pool = @import("pool.zig");
 pub const arena = @import("arena.zig");
 pub const encoder = @import("encoder.zig");
 pub const lifecycle = struct {
-    pub const handle = @import("lifecycle/handle.zig");
+    pub const handle = @import("lifecycle_handle");
     pub const hold = @import("lifecycle/hold.zig");
 };
 pub const Hold = lifecycle.hold.Hold;

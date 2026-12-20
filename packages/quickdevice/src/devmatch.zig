@@ -613,6 +613,31 @@ pub const SealConflict = struct {
     field: ?[:0]const u8 = null,
 };
 
+/// Single owner for formatting human-readable `SealConflict` details across `quickdevice`,
+/// `c_abi`, and `quickpack`. Callers prepend only their own command/API prefix.
+pub fn describeSealConflict(allocator: Allocator, conflict: SealConflict) Allocator.Error![]u8 {
+    if (conflict.kind == .missing_fallback and conflict.second_name.len > 0) {
+        return std.fmt.allocPrint(allocator, "'{s}' requires fallback '{s}', which is missing from the recipe set", .{
+            conflict.first_name,
+            conflict.second_name,
+        });
+    }
+    if (conflict.second_name.len > 0) {
+        if (conflict.field) |f| {
+            return std.fmt.allocPrint(allocator, "{s} conflicts with {s} on field {s}", .{
+                conflict.first_name,
+                conflict.second_name,
+                f,
+            });
+        }
+        return std.fmt.allocPrint(allocator, "{s} conflicts with {s}", .{
+            conflict.first_name,
+            conflict.second_name,
+        });
+    }
+    return allocator.dupe(u8, conflict.first_name);
+}
+
 pub const SealedSet = struct {
     entries: []const Entry,
 

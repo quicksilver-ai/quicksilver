@@ -55,7 +55,10 @@ reject() {
     exit 1
   fi
 }
+# `qpk recipe inspect` evaluates a single file's target predicates without sealing a set;
+# when the recipe declares a fallback, inspect notes that `--recipe` sets require the full chain.
 inspect YES "$qd/recipes/apple-nax.yaml" --device "$fixtures/apple10.yaml"
+grep -Fq "Fallback: apple-metal (pass every fallback in the chain to --recipe / QPK_RECIPES" inspect.log || { cat inspect.log >&2; exit 1; }
 inspect NO "$qd/recipes/apple-nax.yaml" --device "$fixtures/apple9.yaml"
 inspect YES "$qd/recipes/apple-metal.yaml" --device "$fixtures/apple9.yaml"
 inspect NO "$qd/recipes/apple-metal.yaml" --device "$fixtures/apple10.yaml" --endpoint cpu
@@ -64,6 +67,41 @@ inspect NO "$repo/recipes/rdna4-gfx1201.yaml" --device "$fixtures/gfx1201.yaml" 
 inspect YES "$repo/recipes/m5-ultra-512.yaml" --device "$fixtures/apple-m5-ultra-512.yaml"
 inspect NO "$repo/recipes/m5-ultra-512.yaml" --device "$fixtures/apple10.yaml"
 reject recipe inspect "$qd/recipes/apple-nax.yaml" --device "$fixtures/apple10.yaml" --endpoint cuda
+
+# #442: Passing a lone inheriting recipe to `quickdevice check` or `qpk` refuses with a clear
+# missing-fallback diagnostic (not "conflicts with"), and passing the full chain succeeds.
+if env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" check --file "$fixtures/apple10.yaml" --recipe "$qd/recipes/apple-nax.yaml" >qd-mf.log 2>&1; then
+  echo "Unexpected success for quickdevice check with missing fallback" >&2
+  exit 1
+fi
+grep -Fq "MissingFallback: 'apple-nax' requires fallback 'apple-metal', which is missing from the recipe set" qd-mf.log || { cat qd-mf.log >&2; exit 1; }
+if grep -Fq "conflicts with" qd-mf.log; then
+  echo "quickdevice MissingFallback still says 'conflicts with'" >&2
+  cat qd-mf.log >&2
+  exit 1
+fi
+env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" check --file "$fixtures/apple10.yaml" --recipe "$qd/recipes/apple-metal.yaml" --recipe "$qd/recipes/apple-nax.yaml" >qd-chain.log 2>&1 || { cat qd-chain.log >&2; exit 1; }
+grep -Fq "SELECTED MATCH" qd-chain.log || { cat qd-chain.log >&2; exit 1; }
+grep -Fq "name=apple-nax" qd-chain.log || { cat qd-chain.log >&2; exit 1; }
+
+mkdir -p "$work/mf-proj"
+cat > "$work/mf-proj/quickpack.yaml" <<'YAML'
+package:
+  name: mf-proj
+  version: 0.1.0
+YAML
+if (cd "$work/mf-proj" && run_qpk list --device "$fixtures/apple10.yaml" --recipe "$qd/recipes/apple-nax.yaml") >qpk-mf.log 2>&1; then
+  echo "Unexpected success for qpk list with missing fallback" >&2
+  exit 1
+fi
+grep -Fq "qpk: recipe set refused (MissingFallback): 'apple-nax' requires fallback 'apple-metal', which is missing from the recipe set" qpk-mf.log || { cat qpk-mf.log >&2; exit 1; }
+if grep -Fq "conflicts with" qpk-mf.log; then
+  echo "qpk MissingFallback still says 'conflicts with'" >&2
+  cat qpk-mf.log >&2
+  exit 1
+fi
+(cd "$work/mf-proj" && run_qpk list --device "$fixtures/apple10.yaml" --recipe "$qd/recipes/apple-metal.yaml" --recipe "$qd/recipes/apple-nax.yaml") >qpk-chain.log 2>&1 || { cat qpk-chain.log >&2; exit 1; }
+grep -Fq "applied recipe 'apple-nax'" qpk-chain.log || { cat qpk-chain.log >&2; exit 1; }
 
 cat > target.yaml <<'YAML'
 recipe:

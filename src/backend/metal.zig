@@ -32,6 +32,7 @@ const c_impl = struct {
         pub extern "c" fn qs_metal_set_residency_refresh_ms_override(ms: c_long) void;
         pub extern "c" fn qs_metal_reset_eager_imp_hits() void;
         pub extern "c" fn qs_metal_eager_imp_hits() u64;
+        pub extern "c" fn qs_device_supports_residency_sets(dev: ?*anyopaque) c_int;
         pub extern "c" fn qs_queue_residency_stats(
             queue: ?*anyopaque,
             out_refs: ?*u32,
@@ -336,6 +337,17 @@ pub fn setResidencyRefreshMsOverrideForTest(ms: ?u32) void {
     }
 }
 
+pub fn supportsResidencySetsForTest(dev_raw: *anyopaque) bool {
+    comptime {
+        if (!builtin.is_test) @compileError("supportsResidencySetsForTest is test-only");
+    }
+    if (hal.registry.isDynamicallyLoaded(.metal)) return false;
+    if (comptime is_macos and c_impl.has_test_probes) {
+        return c_impl.test_probes.qs_device_supports_residency_sets(dev_raw) > 0;
+    }
+    return false;
+}
+
 pub fn residencyStatsForTest(stream_raw: *anyopaque) ?ResidencyStats {
     comptime {
         if (!builtin.is_test) @compileError("residencyStatsForTest is test-only");
@@ -629,6 +641,11 @@ comptime {
         qs_metal_c.QS_METAL_RC_BAD_SHAPE != qs_metal_c.QS_BACKEND_RC_BAD_SHAPE)
     {
         @compileError("QsMetalReplayRc mismatch with QsBackendReplayRc");
+    }
+    if (types.MAX_METAL_BUFFERS != qs_metal_c.QS_METAL_MAX_BUFFERS or
+        types.MIN_METAL_BUFFER_LEN != qs_metal_c.QS_METAL_MIN_BUFFER_LEN)
+    {
+        @compileError("types.MAX_METAL_BUFFERS / MIN_METAL_BUFFER_LEN mismatch with qs_metal.h");
     }
     if (qs_metal_c.QS_METAL_BARRIER_SCHEDULED != qs_metal_c.QS_BACKEND_BARRIER_SCHEDULED or
         qs_metal_c.QS_METAL_BARRIER_NONE != qs_metal_c.QS_BACKEND_BARRIER_NONE or
@@ -943,9 +960,9 @@ const stub_vtable: hal.VTable = .{
     .lastError = stubLastError,
 };
 
-// Shrink-only comptime enforcement of the `pub` surface of `backend.metal`.
-// Adding any new `pub` declaration fails compilation immediately; removing a temporary
-// migration function requires shrinking `TEMP_MIGRATION_PUB_DECLS` in the same PR.
+// Exact comptime enforcement of the `pub` surface of `backend.metal`.
+// Adding any new `pub` declaration fails compilation immediately; new backend ops
+// must be added to `hal.VTable` instead.
 const PERMANENT_PUB_DECLS = [_][]const u8{
     "vtable",
     "comptimeAssertSameLayout",
@@ -954,6 +971,7 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "latchEagerV2ForTest",
     "ResidencyStats",
     "setResidencyRefreshMsOverrideForTest",
+    "supportsResidencySetsForTest",
     "residencyStatsForTest",
     "residencyContainsForTest",
     "bufferTrackingInfoForTest",
@@ -961,11 +979,9 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "eagerImpHitsForTest",
 };
 
-const TEMP_MIGRATION_PUB_DECLS = [_][]const u8{};
-
 comptime {
     @setEvalBranchQuota(10_000);
-    const allowed = PERMANENT_PUB_DECLS ++ TEMP_MIGRATION_PUB_DECLS;
+    const allowed = PERMANENT_PUB_DECLS;
     const decl_names = @typeInfo(@This()).@"struct".decl_names;
 
     for (decl_names) |dname| {

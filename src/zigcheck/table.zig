@@ -173,6 +173,41 @@ pub const computed_allow = [_]Allow{
         .remover = "quickengine refactor",
     },
     .{
+        .site = .{ .path = "packages/quickformats/src/containers/manifest.zig", .decl = "TensorOverride.declared" },
+        .name = "@field",
+        .count = 2,
+        .reason = "reflective 1-to-1 copy from TensorOverride into layout.Declared driven by TENSOR_KEYS",
+        .remover = "none: quickformats single-owner manifest key mapping (#710)",
+    },
+    .{
+        .site = .{ .path = "packages/quickformats/src/layout.zig", .decl = "Declared" },
+        .name = "@Struct",
+        .count = 1,
+        .reason = "comptime optional-field Declared synthesis directly from descriptor.Encoding",
+        .remover = "none: quickformats single-owner layout synthesis (#710)",
+    },
+    .{
+        .site = .{ .path = "packages/quickformats/src/layout.zig", .decl = "Rule" },
+        .name = "@Struct",
+        .count = 1,
+        .reason = "comptime FieldRule struct synthesis directly from descriptor.Encoding",
+        .remover = "none: quickformats single-owner layout synthesis (#710)",
+    },
+    .{
+        .site = .{ .path = "packages/quickformats/src/layout.zig", .decl = "admit" },
+        .name = "@field",
+        .count = 5,
+        .reason = "reflective field-by-field Encoding validation and construction in single layout owner",
+        .remover = "none: quickformats single-owner layout admission (#710)",
+    },
+    .{
+        .site = .{ .path = "packages/quickformats/src/layout.zig", .decl = "matchesRuleFixed" },
+        .name = "@field",
+        .count = 2,
+        .reason = "reflective fixed-field verification for Encoding.canDecodeCpu",
+        .remover = "none: quickformats single-owner layout verification (#710)",
+    },
+    .{
         .site = .{ .path = "packages/quickpack/src/recipe.zig", .decl = "AppliedRecipes.deinit" },
         .name = "@field",
         .count = 1,
@@ -1693,25 +1728,6 @@ pub const rows = [_]Row{
                 .{ .exact = "walkNode" },
             },
         } },
-    },
-    .{
-        .id = "MG-1",
-        .added_by = "plugin-modgraph",
-        .scope = &.{ "build.zig", "packages/" },
-        .owners = &.{
-            .{ .path = "build.zig", .decl = "quicksilverModules" },
-            .{ .path = "packages/quickdevice/build.zig", .decl = "objcFlagsForDep" },
-            .{ .path = "packages/quickdevice/build.zig", .decl = "attachMetal" },
-        },
-        .allow = &.{},
-        .include_tests = false,
-        .rule = .{
-            .strings_only_in_owners = .{
-                .derive_suffixes = &.{ ".zig", ".m", ".h" },
-                .derive_dep_modules = true,
-                .forbid_alias_roots_from = "src/root.zig",
-            },
-        },
     },
     .{
         .id = "MP-1",
@@ -3354,6 +3370,71 @@ pub const rows = [_]Row{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "observeHostNax" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "PLG-DLOPEN",
+        .added_by = "PG-V3",
+        .scope = &.{""},
+        .owners = &.{
+            .{ .path = "src/backend/cuda_api.zig" },
+            .{ .path = "src/backend/registry.zig" },
+            .{ .path = "src/ext/plugin_registry.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "dlopen" },
+                .name = "dlopen",
+                .count = 1,
+                .reason = "test-only extern dlopen for foreign-image RTLD_NOLOAD pin verification",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "dlsym" },
+                .name = "dlsym",
+                .count = 1,
+                .reason = "test-only extern dlsym for foreign-image RTLD_NOLOAD pin verification",
+                .remover = "none: test file top-level extern decl",
+            },
+            .{
+                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "dlclose" },
+                .name = "dlclose",
+                .count = 1,
+                .reason = "test-only extern dlclose for foreign-image RTLD_NOLOAD pin verification",
+                .remover = "none: test file top-level extern decl",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "dlopen" },
+                    .{ .exact = "dlsym" },
+                    .{ .exact = "dlvsym" },
+                    .{ .exact = "dlclose" },
+                    .{ .exact = "DynLib" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "PLG-METAL-C",
+        .added_by = "PG-V3",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/backends/quickmetal/src/plugin.zig" },
+            .{ .path = "src/backend/backend.zig" },
+            .{ .path = "src/backend/metal.zig" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "qs_metal_c" },
+                    .{ .suffix = "metal.zig" },
                 },
             },
         },

@@ -18,5 +18,6 @@ gpu_tests.test.gpu: NAX int8->int32 Q4-G64 accumulator boundary
 gpu_tests.test.gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy
 gpu_tests.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE-11 SwiGLU/FWHT256/Quant)
 
-# Metal 3 MTLResidencySet test (unsupported on Apple Paravirtual Apple5 GPU):
+# Metal 3 MTLResidencySet tests (unsupported on Apple Paravirtual Apple5 GPU):
 gpu_tests.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits
+gpu_tests.test.gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evicts exec_arena from Metal residency set
