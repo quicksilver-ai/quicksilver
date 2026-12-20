@@ -6,7 +6,7 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const qsenv = @import("qsenv");
-const approval = @import("approval.zig");
+const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runner = @import("runner.zig");
@@ -22,73 +22,51 @@ const dep_manifest = @import("dep_manifest.zig");
 const activation = @import("activation.zig");
 const publish_odb = @import("publish_odb.zig");
 const tools = @import("tools.zig");
+const cli_args = @import("cli_args.zig");
+const graph = @import("graph.zig");
+const patch_command = @import("patch_command.zig");
+const gc_mod = @import("gc.zig");
 
 const version = @import("version.zig");
 const SKILL_MD = @embedFile("quickpack_skill");
 
-const USAGE =
-    \\qpk (Quickpack) — Package manager, script runner & runtime updater for Quicksilver
-    \\
-    \\Usage:
-    \\  qpk tree                                 Show locked dependency edges and local paths
-    \\  qpk why <name>                           Show all parents back to the project
-    \\  qpk path <name> [--from <parent>]        Print the selected local installation path
-    \\  qpk patch edit <dep> <file>              Copy installed file into patches/<dep>/ for editing
-    \\  qpk patch add <dep> <diff>               Register a project-relative unified diff
-    \\  qpk patch list <dep>                     Show patches in application order
-    \\  qpk patch remove <dep> <path>            Unregister patch, keep file. Reinstall to apply changes
-    \\  qpk init [name] [--force]                Create quickpack.yaml + .quickpack/
-    \\  qpk add <spec> [--name <n>] [--kind <k>] [--subdir <p>] [--version <range>] [--sha256 <hex>] [--build <cmd>] [--endpoint <ep>] [--no-install]
-    \\                                           Add backend/weight/kernel/model/lib/asset & install
-    \\    Specs (support monorepo `//<subdir>` and npm SemVer `@^0.2.0`, `@~1.2.3`, `@1.2.x`, `@*`):
-    \\      backend:<metal|cuda>[@ref|^range]
-    \\                                           Quicksilver GPU backend plugin (quickmetal, quickcuda)
-    \\      hf://org/model[//subdir][@rev]       Hugging Face repo (weights)
-    \\      github:owner/repo[//subdir][@ref|^range]
-    \\                                           GitHub repo, monorepo subdir & SemVer range/tag (kernels/libs/backends)
-    \\      git:https://host/repo.git[//subdir][@ref|^range]
-    \\      git+https://host/repo.git[//subdir][@ref|^range]
-    \\                                           Custom Git server (HTTPS or SSH)
-    \\      https://host/file.tar.gz[//subdir][#sha256=...]
-    \\                                           Direct URL asset or archive subdir
-    \\      ../local-pkg | /absolute/path | file:///path | path:../local-pkg[//subdir]          Local directory or monorepo subdir package
-    \\  qpk remove <name> [--endpoint <ep>] [--device <dev>] [--recipe <file>...]
-    \\                                           Remove dependency from quickpack.yaml
-    \\  qpk approve <name> [--endpoint <ep>] [--recipe <path>]   Grant a local permit for these exact build inputs
-    \\  qpk lock [--endpoint <ep>] [--device <dev>] [--recipe <file>...]
-    \\                                           Resolve manifest branches, tags & SemVer ranges once into immutable commit SHAs + digests in quickpack.lock
-    \\  qpk install | i [name|spec...] [--frozen] [--offline] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--allow-builds | --no-build]
-    \\                                           Install dependencies into .quickpack/ (honoring quickpack.lock & recipes) & write quickpack.lock
-    \\  qpk update [name...] [--endpoint <ep>] [--device <dev>] [--recipe <file>...] [--no-build]
-    \\                                           Re-resolve highest satisfying SemVer tags (or `qpk update quicksilver`) & refresh quickpack.lock
-    \\  qpk recipe inspect <file> [--endpoint <ep>] [--device <dev>]
-    \\                                           Inspect an external device recipe, its target predicates, overrides, patches & host match
-    \\  qpk recipe apply <file> [--endpoint <ep>] [--device <dev>] [--allow-builds | --no-build]
-    \\                                           Install dependencies with an external device recipe applied from quickpack.lock (alias for `qpk install --recipe <file>`)
-    \\  qpk adapt <dir> [--name <n>] [--kind <k>] [--overlay <file>] [--write]
-    \\                                           Inspect a non-Quicksilver repo (Cargo/CMake/Zig/Make/HF) & print/write its synthesized quickpack.yaml
-    \\  qpk resolve [dep] [--endpoint <metal|cuda|cpu>] [--device <dev>] [--recipe <file>...]
-    \\                                           Resolve per-endpoint module entrypoint (library, symbol, build)
-    \\  qpk verify [--recipe <file>...] [--device <dev>]
-    \\                                           Verify every installed file & locked patch in .quickpack/ against quickpack.lock
-    \\  qpk scan [path...]                       Paranoid static supply-chain security + license scan (default: .quickpack)
-    \\  qpk licenses [--write-notices [path]]    Audit SPDX licenses & attribution across all installed packages
-    \\  qpk notices [--write [path]]             Generate deterministic THIRD_PARTY_NOTICES.md attribution bundle
-    \\  qpk publish --check | --apply            ODB-validate (or locally tag) all publishable packages at current worktree HEAD (never pushes)
-    \\  qpk skill [print|install [--global|--local]]
-    \\                                           Print or install the bundled paranoid `quickpack` agent skill
-    \\  qpk list | ls | status [--endpoint <ep>] [--device <dev>] [--recipe <file>...]
-    \\                                           List configured entrypoints, dependencies (subdir + SemVer + recipe + locked state), and scripts
-    \\  qpk run [--recipe <file>...] [--device <dev>] [--endpoint <ep>] <script> [-- args...]
-    \\                                           Run a `scripts:` entry with .quickpack, endpoint & recipe env/settings injected
-    \\  qpk runtime <install|use|update|list|which|rollback> [ver] [--repo <url>] [--allow-builds]
-    \\                                           Manage Quicksilver runtime versions (like nvm/volta)
-    \\  qpk rollback                             Restore the previous project installation offline
-    \\  qpk gc [--dry-run]                       Collect unreachable unpinned history
-    \\  qpk clean                                Remove .quickpack/ local store
-    \\  qpk <script> [-- args...]                Shorthand for `qpk run <script>`
-    \\
-;
+const CliEnv = struct {
+    cfg: qsenv.Config,
+    raw_map: *const std.process.Environ.Map,
+
+    fn targetEnv(self: CliEnv) declaration.EnvInput {
+        return .{
+            .endpoint = self.cfg.get(.endpoint),
+            .device = self.cfg.get(.qpk_device),
+            .device_file = self.cfg.get(.qpk_device_file),
+            .recipes = self.cfg.get(.qpk_recipes),
+        };
+    }
+
+    fn homeEnv(self: CliEnv) runtime_mod.HomeEnv {
+        return .{
+            .quickpack_home = self.cfg.get(.quickpack_home),
+            .home = self.cfg.get(.home),
+        };
+    }
+
+    fn buildPath(self: CliEnv) []const u8 {
+        return self.cfg.get(.path);
+    }
+
+    fn toolEnv(self: CliEnv) tools.EnvLookup {
+        return tools.EnvLookup.fromEnvironMapWithConfig(self.raw_map, self.cfg.get(.path), self.cfg.get(.hf_token));
+    }
+};
+
+const Ctx = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    cli_env: CliEnv,
+};
+
+const Handler = *const fn (*Ctx, *const cli_args.Parsed) anyerror!void;
 
 const INIT_ENTRYPOINTS_COMMENT =
     \\
@@ -142,88 +120,46 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
     };
 }
 
-const RecipeContext = struct {
+const AppliedTarget = struct {
     probe: recipe.OwnedHostProbe,
     applied: recipe.AppliedRecipes,
     recipe_digests: [][64]u8,
 
-    pub fn deinit(self: *RecipeContext, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *AppliedTarget, allocator: std.mem.Allocator) void {
         self.probe.deinit(allocator);
         self.applied.deinit();
         allocator.free(self.recipe_digests);
     }
 };
 
-const CliEnv = struct {
-    cfg: qsenv.Config,
-    raw_map: *const std.process.Environ.Map,
+const RecipeContext = struct {
+    decl: declaration.Declaration,
+    probe: recipe.OwnedHostProbe,
+    applied: recipe.AppliedRecipes,
+    recipe_digests: [][64]u8,
 
-    fn targetEnv(self: CliEnv) recipe.TargetEnv {
-        return .{
-            .endpoint = self.cfg.get(.endpoint),
-            .device = self.cfg.get(.qpk_device),
-            .device_file = self.cfg.get(.qpk_device_file),
-            .recipes = self.cfg.get(.qpk_recipes),
-        };
-    }
-
-    fn homeEnv(self: CliEnv) runtime_mod.HomeEnv {
-        return .{
-            .quickpack_home = self.cfg.get(.quickpack_home),
-            .home = self.cfg.get(.home),
-        };
-    }
-
-    fn buildPath(self: CliEnv) []const u8 {
-        return self.cfg.get(.path);
-    }
-
-    fn toolEnv(self: CliEnv) tools.EnvLookup {
-        return tools.EnvLookup.fromEnvironMapWithConfig(self.raw_map, self.cfg.get(.path), self.cfg.get(.hf_token));
-    }
-
-    fn runEnv(self: CliEnv) runner.RunEnv {
-        return .{
-            .target = self.targetEnv(),
-            .home = self.homeEnv(),
-            .build_path = self.buildPath(),
-        };
+    pub fn deinit(self: *RecipeContext, allocator: std.mem.Allocator) void {
+        self.decl.deinit(allocator);
+        self.probe.deinit(allocator);
+        self.applied.deinit();
+        allocator.free(self.recipe_digests);
     }
 };
 
-fn collectAndApplyRecipes(
+fn applyClassifiedDeclaration(
     allocator: std.mem.Allocator,
     io: std.Io,
-    target_env: recipe.TargetEnv,
+    decl: *const declaration.Declaration,
     m: *manifest.Manifest,
-    cli_recipes: []const []const u8,
-    explicit_ep: ?[]const u8,
-    explicit_device: ?[]const u8,
-) !RecipeContext {
-    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_device, target_env);
+) !AppliedTarget {
+    var probe = try recipe.resolveDeclarationWithIoAlloc(allocator, io, decl);
     errdefer probe.deinit(allocator);
 
     var applied = recipe.AppliedRecipes.init(allocator);
     errdefer applied.deinit();
     try applied.applyProfile(probe.asProbe());
 
-    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer paths.deinit(allocator);
-
-    // 1. Environment variable `QPK_RECIPES` (colon or comma separated) resolved once via `qsenv`.
-    if (target_env.recipes) |env_val| {
-        var it = std.mem.tokenizeAny(u8, env_val, ":,");
-        while (it.next()) |raw| {
-            const p = std.mem.trim(u8, raw, " \t\r\n");
-            if (p.len > 0) try paths.append(allocator, p);
-        }
-    }
-    // 2. Explicit `--recipe <path>` CLI flags. Input order is ignored: the sealed fallback
-    //    chain decides application order (root to winner).
-    for (cli_recipes) |rp| {
-        if (rp.len > 0) try paths.append(allocator, rp);
-    }
-
+    const paths = decl.recipes.items;
     var loaded: std.ArrayListUnmanaged(recipe.Recipe) = .empty;
     defer {
         for (loaded.items) |*r| r.deinit();
@@ -231,7 +167,7 @@ fn collectAndApplyRecipes(
     }
     var recipe_digests: std.ArrayListUnmanaged([64]u8) = .empty;
     errdefer recipe_digests.deinit(allocator);
-    for (paths.items) |rp| {
+    for (paths) |rp| {
         const res = recipe.Recipe.loadFromFileWithDigest(allocator, io, rp) catch |err| {
             if (err == error.MissingTarget) {
                 std.debug.print("qpk: failed to load recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{rp});
@@ -263,7 +199,7 @@ fn collectAndApplyRecipes(
             const r = refs.items[ri];
             std.debug.print("qpk: applied recipe '{s}' ({s}) for endpoint={s}", .{
                 r.name,
-                paths.items[ri],
+                paths[ri],
                 probe.endpoint,
             });
             if (probe.device) |d| std.debug.print(", device={s}", .{d});
@@ -279,6 +215,33 @@ fn collectAndApplyRecipes(
     };
 }
 
+fn collectAndApplyRecipes(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    target_env: declaration.EnvInput,
+    m: *manifest.Manifest,
+    cli_recipes: []const []const u8,
+    explicit_ep: ?[]const u8,
+    explicit_device: ?[]const u8,
+) !RecipeContext {
+    const cwd_path = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd_path);
+    var decl = try declaration.classifyFromEnv(allocator, .{
+        .endpoint = explicit_ep,
+        .device = explicit_device,
+        .recipes = cli_recipes,
+    }, target_env, cwd_path);
+    errdefer decl.deinit(allocator);
+
+    const res = try applyClassifiedDeclaration(allocator, io, &decl, m);
+    return .{
+        .decl = decl,
+        .probe = res.probe,
+        .applied = res.applied,
+        .recipe_digests = res.recipe_digests,
+    };
+}
+
 fn writeManifest(allocator: std.mem.Allocator, io: std.Io, m: *const manifest.Manifest) !void {
     _ = io;
     const out = try m.serialize(allocator);
@@ -289,22 +252,11 @@ fn writeManifest(allocator: std.mem.Allocator, io: std.Io, m: *const manifest.Ma
     });
 }
 
-fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    var pkg_name_opt: ?[]const u8 = null;
-    var force = false;
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--force") or std.mem.eql(u8, arg, "-f")) {
-            force = true;
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            std.debug.print("qpk init: unknown option '{s}'\n", .{arg});
-            return error.InvalidArgs;
-        } else if (pkg_name_opt == null) {
-            pkg_name_opt = arg;
-        } else {
-            std.debug.print("qpk init: unexpected extra argument '{s}'\n", .{arg});
-            return error.InvalidArgs;
-        }
-    }
+fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const pkg_name_opt = parsed.positional(0);
+    const force = parsed.has("--force");
     if (!force) {
         if (fsopen.statNoFollow(allocator, fsopen.CWD, manifest.MANIFEST_FILE)) |_| {
             std.debug.print("qpk init: '{s}' already exists (remove it or pass --force to overwrite)\n", .{manifest.MANIFEST_FILE});
@@ -353,67 +305,21 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     std.debug.print("qpk: initialized '{s}' and '{s}/'\n", .{ manifest.MANIFEST_FILE, manifest.STORE_DIR });
 }
 
-fn cmdAdd(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    cli_env: CliEnv,
-    args: []const []const u8,
-) !void {
-    if (args.len == 0) {
-        std.debug.print("qpk add: missing package spec (e.g. backend:metal, backend:cuda, hf://org/model@main, or github:owner/repo@v1)\n", .{});
-        return error.InvalidArgs;
-    }
-    const spec_str = args[0];
-    var explicit_name: ?[]const u8 = null;
-    var explicit_kind: ?manifest.DepKind = null;
-    var explicit_subdir: ?[]const u8 = null;
-    var explicit_version: ?[]const u8 = null;
-    var explicit_sha: ?[]const u8 = null;
-    var explicit_build: ?[]const u8 = null;
-    var explicit_ep: ?[]const u8 = null;
-    var no_install = false;
-
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--name") and i + 1 < args.len) {
-            i += 1;
-            explicit_name = args[i];
-        } else if (std.mem.startsWith(u8, args[i], "--name=")) {
-            explicit_name = args[i]["--name=".len..];
-        } else if (std.mem.eql(u8, args[i], "--kind") and i + 1 < args.len) {
-            i += 1;
-            explicit_kind = manifest.DepKind.fromString(args[i]) orelse return error.InvalidKind;
-        } else if (std.mem.startsWith(u8, args[i], "--kind=")) {
-            explicit_kind = manifest.DepKind.fromString(args[i]["--kind=".len..]) orelse return error.InvalidKind;
-        } else if (std.mem.eql(u8, args[i], "--subdir") and i + 1 < args.len) {
-            i += 1;
-            explicit_subdir = args[i];
-        } else if (std.mem.startsWith(u8, args[i], "--subdir=")) {
-            explicit_subdir = args[i]["--subdir=".len..];
-        } else if (std.mem.eql(u8, args[i], "--version") and i + 1 < args.len) {
-            i += 1;
-            explicit_version = args[i];
-        } else if (std.mem.startsWith(u8, args[i], "--version=")) {
-            explicit_version = args[i]["--version=".len..];
-        } else if (std.mem.eql(u8, args[i], "--sha256") and i + 1 < args.len) {
-            i += 1;
-            explicit_sha = args[i];
-        } else if (std.mem.startsWith(u8, args[i], "--sha256=")) {
-            explicit_sha = args[i]["--sha256=".len..];
-        } else if (std.mem.eql(u8, args[i], "--build") and i + 1 < args.len) {
-            i += 1;
-            explicit_build = args[i];
-        } else if (std.mem.startsWith(u8, args[i], "--build=")) {
-            explicit_build = args[i]["--build=".len..];
-        } else if (std.mem.eql(u8, args[i], "--endpoint") and i + 1 < args.len) {
-            i += 1;
-            explicit_ep = args[i];
-        } else if (std.mem.startsWith(u8, args[i], "--endpoint=")) {
-            explicit_ep = args[i]["--endpoint=".len..];
-        } else if (std.mem.eql(u8, args[i], "--no-install")) {
-            no_install = true;
-        } else return error.InvalidArgs;
-    }
+fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const spec_str = parsed.positional(0).?;
+    const explicit_name = parsed.get("--name");
+    const explicit_kind: ?manifest.DepKind = if (parsed.get("--kind")) |k|
+        manifest.DepKind.fromString(k) orelse return error.InvalidKind
+    else
+        null;
+    const explicit_subdir = parsed.get("--subdir");
+    const explicit_version = parsed.get("--version");
+    const explicit_sha = parsed.get("--sha256");
+    const explicit_build = parsed.get("--build");
+    const explicit_ep = parsed.get("--endpoint");
+    const no_install = parsed.has("--no-install");
 
     var m = try readManifest(allocator, io);
     defer m.deinit();
@@ -479,20 +385,23 @@ fn cmdAdd(
     _ = m.removeDep(dep.name);
     try m.deps.append(allocator, dep);
     dep_owned = false;
-    const install_args: []const []const u8 = if (explicit_ep) |ep| &.{ "--endpoint", ep, dep_name } else &.{dep_name};
-    try saveAndInstall(allocator, io, cli_env, &m, if (no_install) null else install_args, .resolve_add);
+    const names = [_][]const u8{dep_name};
+    const install_opts: ?InstallOptions = if (no_install) null else .{
+        .mode = .resolve_add,
+        .explicit_ep = explicit_ep,
+        .positionals = &names,
+        .inline_already_expanded = true,
+    };
+    try saveAndInstall(ctx, &m, install_opts);
     std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
-
 }
 
 fn saveAndInstall(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    cli_env: CliEnv,
+    ctx: *Ctx,
     m: *const manifest.Manifest,
-    args: ?[]const []const u8,
-    mode: InstallMode,
-) !void {
+    opts: ?InstallOptions,
+) anyerror!void {
+    const allocator = ctx.gpa;
     const before = try fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
         .source = .project,
         .max_bytes = 4 * 1024 * 1024,
@@ -520,48 +429,17 @@ fn saveAndInstall(
             }
         } else |_| {}
     }
-    if (args) |install_args| try cmdInstallWithMode(allocator, io, cli_env, install_args, mode);
+    if (opts) |install_opts| try runInstall(ctx, install_opts);
 }
 
-fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, cli_env: CliEnv, args: []const []const u8) !void {
-    var target_name: ?[]const u8 = null;
-    var explicit_ep: ?[]const u8 = null;
-    var explicit_dev: ?[]const u8 = null;
-    var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer cli_recipes.deinit(allocator);
-
-    var ai: usize = 0;
-    while (ai < args.len) : (ai += 1) {
-        const arg = args[ai];
-        if (std.mem.eql(u8, arg, "--recipe")) {
-            if (ai + 1 >= args.len) return error.InvalidArgs;
-            ai += 1;
-            try cli_recipes.append(allocator, args[ai]);
-        } else if (std.mem.startsWith(u8, arg, "--recipe=")) {
-            try cli_recipes.append(allocator, arg["--recipe=".len..]);
-        } else if (std.mem.eql(u8, arg, "--device")) {
-            if (ai + 1 >= args.len) return error.InvalidArgs;
-            ai += 1;
-            explicit_dev = args[ai];
-        } else if (std.mem.startsWith(u8, arg, "--device=")) {
-            explicit_dev = arg["--device=".len..];
-        } else if (std.mem.eql(u8, arg, "--endpoint")) {
-            if (ai + 1 >= args.len) return error.InvalidArgs;
-            ai += 1;
-            explicit_ep = args[ai];
-        } else if (std.mem.startsWith(u8, arg, "--endpoint=")) {
-            explicit_ep = arg["--endpoint=".len..];
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            std.debug.print("qpk remove: unknown option '{s}'\n", .{arg});
-            return error.InvalidArgs;
-        } else if (target_name == null) {
-            target_name = arg;
-        } else {
-            std.debug.print("qpk remove: unexpected extra argument '{s}'\n", .{arg});
-            return error.InvalidArgs;
-        }
-    }
-    const dep_name = target_name orelse return error.InvalidArgs;
+fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const dep_name = parsed.positional(0).?;
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
+    const cli_recipes = try parsed.getAllAlloc(allocator, "--recipe");
+    defer allocator.free(cli_recipes);
 
     var m = try readManifest(allocator, io);
     defer m.deinit();
@@ -588,11 +466,9 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, cli_env: CliEnv, args: []
         .max_bytes = 0,
     }) catch {};
     if (lock.findEntry(dep_name) != null) {
-        const tenv = cli_env.targetEnv();
-        var rc = try collectAndApplyRecipes(allocator, io, tenv, &m, cli_recipes.items, explicit_ep, explicit_dev);
+        var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const env_recipes = cli_env.targetEnv().recipes orelse "";
-        const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+        const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", rc.decl.recipes.items);
         defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
         const inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
         _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
@@ -601,9 +477,9 @@ fn cmdRemove(allocator: std.mem.Allocator, io: std.Io, cli_env: CliEnv, args: []
             .expected_epoch = observed_epoch,
             .recipe_digest = inputs,
             .recipe_dirs = recipe_dirs,
-            .tool_env = cli_env.toolEnv(),
-            .home_env = cli_env.homeEnv(),
-            .build_path = cli_env.buildPath(),
+            .tool_env = ctx.cli_env.toolEnv(),
+            .home_env = ctx.cli_env.homeEnv(),
+            .build_path = ctx.cli_env.buildPath(),
         });
     }
     std.debug.print("qpk: removed '{s}' from {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
@@ -616,76 +492,104 @@ const InstallMode = enum {
     resolve_add,
 };
 
-fn cmdInstall(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    cli_env: CliEnv,
-    raw_args: []const []const u8,
-) !void {
-    return cmdInstallWithMode(allocator, io, cli_env, raw_args, .install);
+const InstallOptions = struct {
+    mode: InstallMode,
+    explicit_ep: ?[]const u8 = null,
+    explicit_dev: ?[]const u8 = null,
+    cli_recipes: []const []const u8 = &.{},
+    frozen: bool = false,
+    offline: bool = false,
+    no_build: bool = false,
+    allow_builds: bool = false,
+    request: ?@import("approval.zig").Request = null,
+    positionals: []const []const u8 = &.{},
+    inline_already_expanded: bool = false,
+};
+
+fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const cli_recipes = try parsed.getAllAlloc(ctx.gpa, "--recipe");
+    defer ctx.gpa.free(cli_recipes);
+    return runInstall(ctx, .{
+        .mode = .install,
+        .explicit_ep = parsed.get("--endpoint"),
+        .explicit_dev = parsed.get("--device"),
+        .cli_recipes = cli_recipes,
+        .frozen = parsed.has("--frozen"),
+        .offline = parsed.has("--offline"),
+        .no_build = parsed.has("--no-build"),
+        .allow_builds = parsed.has("--allow-builds"),
+        .positionals = parsed.positionals.items,
+    });
 }
 
-fn cmdInstallWithMode(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    cli_env: CliEnv,
-    raw_args: []const []const u8,
-    mode: InstallMode,
-) anyerror!void {
+fn cmdLock(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const cli_recipes = try parsed.getAllAlloc(ctx.gpa, "--recipe");
+    defer ctx.gpa.free(cli_recipes);
+    return runInstall(ctx, .{
+        .mode = .lock,
+        .explicit_ep = parsed.get("--endpoint"),
+        .explicit_dev = parsed.get("--device"),
+        .cli_recipes = cli_recipes,
+        .positionals = parsed.positionals.items,
+    });
+}
+
+fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const cli_recipes = try parsed.getAllAlloc(ctx.gpa, "--recipe");
+    defer ctx.gpa.free(cli_recipes);
+    return runInstall(ctx, .{
+        .mode = .update,
+        .explicit_ep = parsed.get("--endpoint"),
+        .explicit_dev = parsed.get("--device"),
+        .cli_recipes = cli_recipes,
+        .no_build = parsed.has("--no-build"),
+        .positionals = parsed.positionals.items,
+    });
+}
+
+fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const name = parsed.positional(0).?;
+    if (!manifest.isSafeName(name)) {
+        std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{name});
+        return error.InvalidArgs;
+    }
+    const cli_recipes = try parsed.getAllAlloc(ctx.gpa, "--recipe");
+    defer ctx.gpa.free(cli_recipes);
+    return runInstall(ctx, .{
+        .mode = .install,
+        .explicit_ep = parsed.get("--endpoint"),
+        .explicit_dev = parsed.get("--device"),
+        .cli_recipes = cli_recipes,
+        .request = .{ .name = name },
+    });
+}
+
+fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const mode = opts.mode;
     const allow_update = mode == .update;
     const allow_resolution = mode != .install;
-    var explicit_ep: ?[]const u8 = null;
-    var explicit_dev: ?[]const u8 = null;
+    const explicit_ep = opts.explicit_ep;
+    const explicit_dev = opts.explicit_dev;
     const resolution = @import("resolution.zig");
-    var frozen = false;
-    var offline = false;
-    var no_build = false;
-    var allow_builds = false;
-    var request: ?@import("approval.zig").Request = null;
-    var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer cli_recipes.deinit(allocator);
+    const frozen = opts.frozen;
+    const offline = opts.offline;
+    const no_build = opts.no_build;
+    const allow_builds = opts.allow_builds;
+    var request = opts.request;
+    const cli_recipes = opts.cli_recipes;
+
     var filter_names: std.ArrayListUnmanaged([]const u8) = .empty;
     defer filter_names.deinit(allocator);
     var inline_specs: std.ArrayListUnmanaged([]const u8) = .empty;
     defer inline_specs.deinit(allocator);
 
-    var ai: usize = 0;
-    while (ai < raw_args.len) : (ai += 1) {
-        const arg = raw_args[ai];
-        if (std.mem.eql(u8, arg, "--endpoint")) {
-            if (ai + 1 >= raw_args.len) return error.InvalidArgs;
-            ai += 1;
-            explicit_ep = raw_args[ai];
-        } else if (std.mem.startsWith(u8, arg, "--endpoint=")) {
-            explicit_ep = arg["--endpoint=".len..];
-        } else if (std.mem.eql(u8, arg, "--device")) {
-            if (ai + 1 >= raw_args.len) return error.InvalidArgs;
-            ai += 1;
-            explicit_dev = raw_args[ai];
-        } else if (std.mem.startsWith(u8, arg, "--device=")) {
-            explicit_dev = arg["--device=".len..];
-        } else if (std.mem.eql(u8, arg, "--recipe")) {
-            if (ai + 1 >= raw_args.len) return error.InvalidArgs;
-            ai += 1;
-            try cli_recipes.append(allocator, raw_args[ai]);
-        } else if (std.mem.startsWith(u8, arg, "--recipe=")) {
-            try cli_recipes.append(allocator, arg["--recipe=".len..]);
-        } else if (std.mem.eql(u8, arg, "--no-build")) {
-            no_build = true;
-        } else if (std.mem.eql(u8, arg, "--approve-build")) {
-            ai += 1;
-            if (request != null or ai >= raw_args.len or !manifest.isSafeName(raw_args[ai])) return error.InvalidArgs;
-            request = .{ .name = raw_args[ai] };
-        } else if (std.mem.eql(u8, arg, "--allow-builds")) {
-            allow_builds = true;
-        } else if (std.mem.eql(u8, arg, "--frozen")) {
-            frozen = true;
-        } else if (std.mem.eql(u8, arg, "--offline")) {
-            offline = true;
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            return error.InvalidArgs;
-        } else if (!allow_update and manifest.looksLikeShorthandSpec(arg)) {
+    for (opts.positionals) |arg| {
+        if (!opts.inline_already_expanded and !allow_update and mode != .lock and manifest.looksLikeShorthandSpec(arg)) {
             try inline_specs.append(allocator, arg);
+        } else if (mode == .lock and manifest.looksLikeShorthandSpec(arg)) {
+            return error.InvalidArgs;
         } else {
             try filter_names.append(allocator, arg);
         }
@@ -733,16 +637,19 @@ fn cmdInstallWithMode(
             _ = m.removeDep(dep.name);
             try m.deps.append(allocator, dep);
         }
-        if (explicit_ep) |ep| try filter_names.appendSlice(allocator, &.{ "--endpoint", ep });
-        if (explicit_dev) |dev| try filter_names.appendSlice(allocator, &.{ "--device", dev });
-        for (cli_recipes.items) |recipe_path| try filter_names.appendSlice(allocator, &.{ "--recipe", recipe_path });
-        if (allow_builds) try filter_names.append(allocator, "--allow-builds");
-        if (no_build) try filter_names.append(allocator, "--no-build");
-        return saveAndInstall(allocator, io, cli_env, &m, filter_names.items, mode);
+        return saveAndInstall(ctx, &m, .{
+            .mode = mode,
+            .explicit_ep = explicit_ep,
+            .explicit_dev = explicit_dev,
+            .cli_recipes = cli_recipes,
+            .allow_builds = allow_builds,
+            .no_build = no_build,
+            .positionals = filter_names.items,
+            .inline_already_expanded = true,
+        });
     }
 
-    const tenv = cli_env.targetEnv();
-    var rc = try collectAndApplyRecipes(allocator, io, tenv, &m, cli_recipes.items, explicit_ep, explicit_dev);
+    var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
     // A direct approval should resolve just that root and its dependencies.
@@ -761,8 +668,7 @@ fn cmdInstallWithMode(
             return error.UnsupportedEndpoint;
         }
     }
-    const env_recipes = cli_env.targetEnv().recipes orelse "";
-    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", rc.decl.recipes.items);
     defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
     var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
@@ -819,9 +725,9 @@ fn cmdInstallWithMode(
             .sort_lists = sort_lists,
             .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
             .recipe_dirs = recipe_dirs,
-            .tool_env = cli_env.toolEnv(),
-            .home_env = cli_env.homeEnv(),
-            .build_path = cli_env.buildPath(),
+            .tool_env = ctx.cli_env.toolEnv(),
+            .home_env = ctx.cli_env.homeEnv(),
+            .build_path = ctx.cli_env.buildPath(),
         },
     );
 
@@ -844,47 +750,17 @@ fn cmdInstallWithMode(
     });
 }
 
-fn cmdAdapt(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    args: []const []const u8,
-) !void {
-    var target_dir: ?[]const u8 = null;
-    var explicit_name: ?[]const u8 = null;
-    var explicit_kind: manifest.DepKind = .lib;
-    var overlay_path: ?[]const u8 = null;
-    var write_manifest = false;
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "--write")) {
-            write_manifest = true;
-        } else if (std.mem.eql(u8, arg, "--name") and i + 1 < args.len) {
-            i += 1;
-            explicit_name = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--name=")) {
-            explicit_name = arg["--name=".len..];
-        } else if (std.mem.eql(u8, arg, "--kind") and i + 1 < args.len) {
-            i += 1;
-            explicit_kind = manifest.DepKind.fromString(args[i]) orelse return error.InvalidKind;
-        } else if (std.mem.startsWith(u8, arg, "--kind=")) {
-            explicit_kind = manifest.DepKind.fromString(arg["--kind=".len..]) orelse return error.InvalidKind;
-        } else if (std.mem.eql(u8, arg, "--overlay") and i + 1 < args.len) {
-            i += 1;
-            overlay_path = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--overlay=")) {
-            overlay_path = arg["--overlay=".len..];
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            std.debug.print("qpk adapt: unknown option '{s}'\n", .{arg});
-            std.process.exit(1);
-        } else if (target_dir == null) {
-            target_dir = arg;
-        } else {
-            std.debug.print("qpk adapt: unexpected argument '{s}'\n", .{arg});
-            std.process.exit(1);
-        }
-    }
+fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const target_dir = parsed.positional(0);
+    const explicit_name = parsed.get("--name");
+    const explicit_kind: manifest.DepKind = if (parsed.get("--kind")) |k|
+        manifest.DepKind.fromString(k) orelse return error.InvalidKind
+    else
+        .lib;
+    const overlay_path = parsed.get("--overlay");
+    const write_manifest = parsed.has("--write");
 
     const dir = target_dir orelse ".";
     var loaded_ov: ?adapter.AdapterOverlay = null;
@@ -942,67 +818,28 @@ fn cmdAdapt(
     }
 }
 
-fn cmdResolve(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    cli_env: CliEnv,
-    args: []const []const u8,
-) !void {
-    var dep_opt: ?[]const u8 = null;
-    var explicit_ep: ?[]const u8 = null;
-    var explicit_dev: ?[]const u8 = null;
-    var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer cli_recipes.deinit(allocator);
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "--endpoint")) {
-            if (i + 1 >= args.len) {
-                std.debug.print("qpk resolve: --endpoint requires a value\n", .{});
-                std.process.exit(1);
-            }
-            i += 1;
-            explicit_ep = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--endpoint=")) {
-            explicit_ep = arg["--endpoint=".len..];
-        } else if (std.mem.eql(u8, arg, "--device")) {
-            if (i + 1 >= args.len) {
-                std.debug.print("qpk resolve: --device requires a value\n", .{});
-                std.process.exit(1);
-            }
-            i += 1;
-            explicit_dev = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--device=")) {
-            explicit_dev = arg["--device=".len..];
-        } else if (std.mem.eql(u8, arg, "--recipe")) {
-            if (i + 1 >= args.len) {
-                std.debug.print("qpk resolve: --recipe requires a path\n", .{});
-                std.process.exit(1);
-            }
-            i += 1;
-            try cli_recipes.append(allocator, args[i]);
-        } else if (std.mem.startsWith(u8, arg, "--recipe=")) {
-            try cli_recipes.append(allocator, arg["--recipe=".len..]);
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            std.debug.print("qpk resolve: unknown option '{s}'\n", .{arg});
-            std.process.exit(1);
-        } else if (dep_opt == null) {
-            dep_opt = arg;
-        } else {
-            std.debug.print("qpk resolve: unexpected argument '{s}'\n", .{arg});
-            std.process.exit(1);
-        }
-    }
+fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const dep_opt = parsed.positional(0);
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
+    const cli_recipes = try parsed.getAllAlloc(allocator, "--recipe");
+    defer allocator.free(cli_recipes);
 
     var lease = try fetcher.openReaderLease(allocator, io);
     defer lease.deinit();
 
-    const tenv = cli_env.targetEnv();
-    var probe = recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, tenv) catch {
-        std.debug.print("qpk resolve: invalid endpoint or device profile\n", .{});
-        std.process.exit(1);
-    };
+    const cwd_path = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd_path);
+    var decl = try declaration.classifyFromEnv(allocator, .{
+        .endpoint = explicit_ep,
+        .device = explicit_dev,
+        .recipes = cli_recipes,
+    }, ctx.cli_env.targetEnv(), cwd_path);
+    defer decl.deinit(allocator);
+
+    var probe = try recipe.resolveDeclarationWithIoAlloc(allocator, io, &decl);
     defer probe.deinit(allocator);
     const active_endpoint = probe.endpoint;
 
@@ -1028,7 +865,7 @@ fn cmdResolve(
             defer allocator.free(root_txt);
             var root_m = try manifest.Manifest.parseFromYaml(allocator, root_txt);
             defer root_m.deinit();
-            var rc = try collectAndApplyRecipes(allocator, io, tenv, &root_m, cli_recipes.items, explicit_ep, explicit_dev);
+            var rc = try applyClassifiedDeclaration(allocator, io, &decl, &root_m);
             defer rc.deinit(allocator);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
@@ -1079,7 +916,7 @@ fn cmdResolve(
             break :blk_rm try readManifest(allocator, io);
         };
         defer m.deinit();
-        var rc = try collectAndApplyRecipes(allocator, io, tenv, &m, cli_recipes.items, explicit_ep, explicit_dev);
+        var rc = try applyClassifiedDeclaration(allocator, io, &decl, &m);
         defer rc.deinit(allocator);
         if (m.resolveEntrypoint(rc.probe.endpoint)) |root_ep| {
             resolved_opt = try root_ep.clone(allocator);
@@ -1123,43 +960,13 @@ fn cmdResolve(
     try std.Io.File.stdout().writeStreamingAll(io, out);
 }
 
-fn cmdVerify(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    cli_env: CliEnv,
-    args: []const []const u8,
-) !void {
-    var explicit_ep: ?[]const u8 = null;
-    var explicit_dev: ?[]const u8 = null;
-    var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer cli_recipes.deinit(allocator);
-
-    var ai: usize = 0;
-    while (ai < args.len) : (ai += 1) {
-        const arg = args[ai];
-        if (std.mem.eql(u8, arg, "--recipe")) {
-            if (ai + 1 >= args.len) return error.InvalidArgs;
-            ai += 1;
-            try cli_recipes.append(allocator, args[ai]);
-        } else if (std.mem.startsWith(u8, arg, "--recipe=")) {
-            try cli_recipes.append(allocator, arg["--recipe=".len..]);
-        } else if (std.mem.eql(u8, arg, "--device")) {
-            if (ai + 1 >= args.len) return error.InvalidArgs;
-            ai += 1;
-            explicit_dev = args[ai];
-        } else if (std.mem.startsWith(u8, arg, "--device=")) {
-            explicit_dev = arg["--device=".len..];
-        } else if (std.mem.eql(u8, arg, "--endpoint")) {
-            if (ai + 1 >= args.len) return error.InvalidArgs;
-            ai += 1;
-            explicit_ep = args[ai];
-        } else if (std.mem.startsWith(u8, arg, "--endpoint=")) {
-            explicit_ep = arg["--endpoint=".len..];
-        } else {
-            std.debug.print("qpk verify: unknown option or argument '{s}'\n", .{arg});
-            return error.InvalidArgs;
-        }
-    }
+fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
+    const cli_recipes = try parsed.getAllAlloc(allocator, "--recipe");
+    defer allocator.free(cli_recipes);
 
     var lease = try fetcher.openReaderLease(allocator, io);
     defer lease.deinit();
@@ -1177,15 +984,22 @@ fn cmdVerify(
         return error.EmptyLockfile;
     }
 
-    const tenv = cli_env.targetEnv();
-    const env_recipes = tenv.recipes orelse "";
-    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, env_recipes, cli_recipes.items);
+    const cwd_path = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd_path);
+    var decl = try declaration.classifyFromEnv(allocator, .{
+        .endpoint = explicit_ep,
+        .device = explicit_dev,
+        .recipes = cli_recipes,
+    }, ctx.cli_env.targetEnv(), cwd_path);
+    defer decl.deinit(allocator);
+
+    const recipe_dirs = try patchsrc.collectRecipeDirs(allocator, io, "", decl.recipes.items);
     defer patchsrc.freeRecipeDirs(allocator, recipe_dirs);
 
-    if (explicit_ep != null or explicit_dev != null or cli_recipes.items.len > 0 or resolution.hasEnvTargetOrRecipes(tenv)) {
+    if (decl.hasAny()) {
         var m = try readManifest(allocator, io);
         defer m.deinit();
-        var rc = try collectAndApplyRecipes(allocator, io, tenv, &m, cli_recipes.items, explicit_ep, explicit_dev);
+        var rc = try applyClassifiedDeclaration(allocator, io, &decl, &m);
         defer rc.deinit(allocator);
         _ = try resolution.checkFingerprintWithRecipeDigests(
             &lf,
@@ -1292,60 +1106,34 @@ fn printMutStrSlice(label: []const u8, items: []const []u8) void {
     std.debug.print("]\n", .{});
 }
 
-fn cmdRecipe(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    cli_env: CliEnv,
-    args: []const []const u8,
-) !void {
-    if (args.len < 2) {
-        std.debug.print("qpk recipe: expected `qpk recipe inspect <file> [--endpoint <ep>] [--device <dev|quickdevice.yaml>]` or `qpk recipe apply <file> [...]`\n", .{});
-        return error.InvalidArgs;
-    }
-    const sub = args[0];
-    if (std.mem.eql(u8, sub, "apply")) {
-        const recipe_file = args[1];
-        var fwd: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer fwd.deinit(allocator);
-        try fwd.append(allocator, "--recipe");
-        try fwd.append(allocator, recipe_file);
-        for (args[2..]) |a| try fwd.append(allocator, a);
-        try cmdInstallWithMode(allocator, io, cli_env, fwd.items, .install);
-        return;
-    }
-    if (!std.mem.eql(u8, sub, "inspect")) {
-        std.debug.print("qpk recipe: unknown subcommand '{s}' (expected inspect|apply)\n", .{sub});
-        return error.InvalidArgs;
-    }
+fn cmdRecipeApply(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const recipe_file = parsed.positional(0).?;
+    const extra_recipes = try parsed.getAllAlloc(ctx.gpa, "--recipe");
+    defer ctx.gpa.free(extra_recipes);
+    var all_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer all_recipes.deinit(ctx.gpa);
+    try all_recipes.append(ctx.gpa, recipe_file);
+    try all_recipes.appendSlice(ctx.gpa, extra_recipes);
+    return runInstall(ctx, .{
+        .mode = .install,
+        .explicit_ep = parsed.get("--endpoint"),
+        .explicit_dev = parsed.get("--device"),
+        .cli_recipes = all_recipes.items,
+        .frozen = parsed.has("--frozen"),
+        .offline = parsed.has("--offline"),
+        .no_build = parsed.has("--no-build"),
+        .allow_builds = parsed.has("--allow-builds"),
+        .positionals = parsed.positionals.items[1..],
+    });
+}
 
-    var file_opt: ?[]const u8 = null;
-    var explicit_ep: ?[]const u8 = null;
-    var explicit_dev: ?[]const u8 = null;
-
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "--endpoint") and i + 1 < args.len) {
-            i += 1;
-            explicit_ep = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--endpoint=")) {
-            explicit_ep = arg["--endpoint=".len..];
-        } else if (std.mem.eql(u8, arg, "--device") and i + 1 < args.len) {
-            i += 1;
-            explicit_dev = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--device=")) {
-            explicit_dev = arg["--device=".len..];
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            std.debug.print("qpk recipe inspect: unknown option '{s}'\n", .{arg});
-            return error.InvalidArgs;
-        } else if (file_opt == null) {
-            file_opt = arg;
-        } else {
-            return error.InvalidArgs;
-        }
-    }
-
-    const recipe_path = file_opt orelse return error.InvalidArgs;
+fn cmdRecipeInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const env_map = ctx.env;
+    const recipe_path = parsed.positional(0).?;
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
     var r = recipe.Recipe.loadFromFile(allocator, io, recipe_path) catch |err| {
         if (err == error.MissingTarget) {
             std.debug.print("qpk recipe inspect: failed to load recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{recipe_path});
@@ -1354,7 +1142,7 @@ fn cmdRecipe(
     };
     defer r.deinit();
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, cli_env.targetEnv());
+    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, env_map);
     defer probe.deinit(allocator);
     const match_res = recipe.matchTargetSpec(&r.target, probe.asProbe());
     if (match_res.mismatch_predicate) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
@@ -1479,24 +1267,11 @@ fn printTransitiveTree(
     }
 }
 
-fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    var write_notices = false;
-    var notices_path: []const u8 = "THIRD_PARTY_NOTICES.md";
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "--write-notices")) {
-            write_notices = true;
-            if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
-                i += 1;
-                notices_path = args[i];
-            }
-        } else if (std.mem.startsWith(u8, arg, "--write-notices=")) {
-            write_notices = true;
-            notices_path = arg["--write-notices=".len..];
-        }
-    }
+fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const write_notices = parsed.has("--write-notices");
+    const notices_path = parsed.get("--write-notices") orelse "THIRD_PARTY_NOTICES.md";
 
     var lease = try fetcher.openReaderLease(allocator, io);
     defer lease.deinit();
@@ -1589,24 +1364,11 @@ fn cmdLicenses(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
     }
 }
 
-fn cmdNotices(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    var write_file = false;
-    var out_path: []const u8 = "THIRD_PARTY_NOTICES.md";
-
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "--write")) {
-            write_file = true;
-            if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
-                i += 1;
-                out_path = args[i];
-            }
-        } else if (std.mem.startsWith(u8, arg, "--write=")) {
-            write_file = true;
-            out_path = arg["--write=".len..];
-        }
-    }
+fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const write_file = parsed.has("--write");
+    const out_path = parsed.get("--write") orelse "THIRD_PARTY_NOTICES.md";
 
     var lease = try fetcher.openReaderLease(allocator, io);
     defer lease.deinit();
@@ -2150,24 +1912,18 @@ fn resolvePublishWorktree(
     return .{ .top = top, .head = head };
 }
 
-fn cmdPublish(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    env_map: *const std.process.Environ.Map,
-    args: []const []const u8,
-) !void {
-    if (args.len != 1) {
+fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const env_map = ctx.env;
+    const has_check = parsed.has("--check");
+    const has_apply = parsed.has("--apply");
+    if (!has_check and !has_apply) {
         std.debug.print("qpk publish: expected exactly one mode flag (--check or --apply)\n", .{});
+        cli_args.printUsage(allocator, parsed.parent, parsed.spec);
         return error.InvalidArgs;
     }
-    const check_only = if (std.mem.eql(u8, args[0], "--check"))
-        true
-    else if (std.mem.eql(u8, args[0], "--apply"))
-        false
-    else {
-        std.debug.print("qpk publish: unknown option '{s}' (expected --check or --apply)\n", .{args[0]});
-        return error.InvalidArgs;
-    };
+    const check_only = has_check;
 
     var wt = try resolvePublishWorktree(allocator, io, env_map);
     defer wt.deinit(allocator);
@@ -2375,37 +2131,13 @@ fn cmdPublish(
     }
 }
 
-fn cmdList(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    cli_env: CliEnv,
-    args: []const []const u8,
-) !void {
-    var explicit_ep: ?[]const u8 = null;
-    var explicit_dev: ?[]const u8 = null;
-    var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer cli_recipes.deinit(allocator);
-
-    var ai: usize = 0;
-    while (ai < args.len) : (ai += 1) {
-        const arg = args[ai];
-        if (std.mem.eql(u8, arg, "--endpoint") and ai + 1 < args.len) {
-            ai += 1;
-            explicit_ep = args[ai];
-        } else if (std.mem.startsWith(u8, arg, "--endpoint=")) {
-            explicit_ep = arg["--endpoint=".len..];
-        } else if (std.mem.eql(u8, arg, "--device") and ai + 1 < args.len) {
-            ai += 1;
-            explicit_dev = args[ai];
-        } else if (std.mem.startsWith(u8, arg, "--device=")) {
-            explicit_dev = arg["--device=".len..];
-        } else if (std.mem.eql(u8, arg, "--recipe") and ai + 1 < args.len) {
-            ai += 1;
-            try cli_recipes.append(allocator, args[ai]);
-        } else if (std.mem.startsWith(u8, arg, "--recipe=")) {
-            try cli_recipes.append(allocator, arg["--recipe=".len..]);
-        }
-    }
+fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
+    const cli_recipes = try parsed.getAllAlloc(allocator, "--recipe");
+    defer allocator.free(cli_recipes);
 
     var lease = try fetcher.openReaderLease(allocator, io);
     defer lease.deinit();
@@ -2413,7 +2145,7 @@ fn cmdList(
     var m = try readManifest(allocator, io);
     defer m.deinit();
 
-    var rc = try collectAndApplyRecipes(allocator, io, cli_env.targetEnv(), &m, cli_recipes.items, explicit_ep, explicit_dev);
+    var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
     const resolution = @import("resolution.zig");
@@ -2505,114 +2237,71 @@ fn cmdList(
     }
 }
 
-fn cmdRuntime(allocator: std.mem.Allocator, io: std.Io, cli_env: CliEnv, args: []const []const u8) !void {
-    const home_env = cli_env.homeEnv();
-    const build_path = cli_env.buildPath();
-    if (args.len == 0 or std.mem.eql(u8, args[0], "list") or std.mem.eql(u8, args[0], "ls")) {
-        try runtime_mod.listVersions(allocator, home_env);
-        return;
-    }
-    const sub = args[0];
-    if (std.mem.eql(u8, sub, "rollback")) {
-        if (args.len != 2) return error.InvalidArgs;
-        return runtime_mod.rollbackVersion(allocator, io, home_env, args[1]);
-    }
-    if (std.mem.eql(u8, sub, "which")) {
-        const cur = try runtime_mod.activeRuntimeDir(allocator, home_env);
-        defer allocator.free(cur);
-        std.debug.print("{s}\n", .{cur});
-        return;
-    }
-    if (std.mem.eql(u8, sub, "use")) {
-        if (args.len < 2) return error.InvalidArgs;
-        try runtime_mod.useVersion(allocator, io, home_env, args[1]);
-        return;
-    }
-    if (std.mem.eql(u8, sub, "approve")) {
-        var ver: []const u8 = "main";
-        var repo: []const u8 = manifest.DEFAULT_QS_REPO;
-        var commit_sha: ?[]const u8 = null;
-        var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
-        defer if (m_opt) |*m| m.deinit();
-        if (m_opt) |m| {
-            if (m.toolchain) |tc| {
-                ver = tc.quicksilver;
-                repo = tc.repo;
-            }
+fn cmdRuntimeList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    try runtime_mod.listVersions(ctx.gpa, ctx.cli_env.homeEnv());
+}
+
+fn cmdRuntimeWhich(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    const cur = try runtime_mod.activeRuntimeDir(ctx.gpa, ctx.cli_env.homeEnv());
+    defer ctx.gpa.free(cur);
+    std.debug.print("{s}\n", .{cur});
+}
+
+fn cmdRuntimeUse(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    try runtime_mod.useVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), parsed.positional(0).?);
+}
+
+fn cmdRuntimeRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return runtime_mod.rollbackVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), parsed.positional(0).?);
+}
+
+fn cmdRuntimeApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    var ver: []const u8 = "main";
+    var repo: []const u8 = manifest.DEFAULT_QS_REPO;
+    var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
+    defer if (m_opt) |*m| m.deinit();
+    if (m_opt) |m| {
+        if (m.toolchain) |tc| {
+            ver = tc.quicksilver;
+            repo = tc.repo;
         }
-        var i: usize = 1;
-        while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--repo")) {
-                if (i + 1 >= args.len) return error.InvalidArgs;
-                i += 1;
-                repo = args[i];
-            } else if (std.mem.startsWith(u8, args[i], "--repo=")) {
-                repo = args[i]["--repo=".len..];
-            } else if (std.mem.eql(u8, args[i], "--commit")) {
-                if (i + 1 >= args.len) return error.InvalidArgs;
-                i += 1;
-                commit_sha = args[i];
-            } else if (std.mem.startsWith(u8, args[i], "--commit=")) {
-                commit_sha = args[i]["--commit=".len..];
-            } else if (args[i].len > 0 and args[i][0] == '-') {
-                return error.InvalidArgs;
-            } else {
-                ver = args[i];
-            }
-        }
-        const sha = commit_sha orelse {
-            std.debug.print("qpk runtime approve: --commit <40-char-sha> is required\n", .{});
-            return error.InvalidCommitPin;
-        };
-        try runtime_mod.approveVersion(allocator, io, home_env, build_path, ver, repo, sha);
-        return;
     }
-    if (std.mem.eql(u8, sub, "install") or std.mem.eql(u8, sub, "update")) {
-        var approved = false;
-        var ver: []const u8 = "main";
-        var repo: []const u8 = manifest.DEFAULT_QS_REPO;
-        var expected_commit: ?[]const u8 = null;
-        var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
-        defer if (m_opt) |*m| m.deinit();
-        if (m_opt) |m| {
-            if (m.toolchain) |tc| {
-                ver = tc.quicksilver;
-                repo = tc.repo;
-            }
+    if (parsed.get("--repo")) |r| repo = r;
+    if (parsed.positional(0)) |v| ver = v;
+    const sha = parsed.get("--commit") orelse {
+        std.debug.print("qpk runtime approve: --commit <40-char-sha> is required\n", .{});
+        return error.InvalidCommitPin;
+    };
+    try runtime_mod.approveVersion(allocator, io, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath(), ver, repo, sha);
+}
+
+fn cmdRuntimeInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const allocator = ctx.gpa;
+    const io = ctx.io;
+    var ver: []const u8 = "main";
+    var repo: []const u8 = manifest.DEFAULT_QS_REPO;
+    var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
+    defer if (m_opt) |*m| m.deinit();
+    if (m_opt) |m| {
+        if (m.toolchain) |tc| {
+            ver = tc.quicksilver;
+            repo = tc.repo;
         }
-        var i: usize = 1;
-        while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--repo")) {
-                if (i + 1 >= args.len) return error.InvalidArgs;
-                i += 1;
-                repo = args[i];
-            } else if (std.mem.startsWith(u8, args[i], "--repo=")) {
-                repo = args[i]["--repo=".len..];
-            } else if (std.mem.eql(u8, args[i], "--commit")) {
-                if (i + 1 >= args.len) return error.InvalidArgs;
-                i += 1;
-                expected_commit = args[i];
-            } else if (std.mem.startsWith(u8, args[i], "--commit=")) {
-                expected_commit = args[i]["--commit=".len..];
-            } else if (std.mem.eql(u8, args[i], "--allow-builds")) {
-                approved = true;
-            } else if (args[i].len > 0 and args[i][0] == '-') {
-                return error.InvalidArgs;
-            } else {
-                ver = args[i];
-            }
-        }
-        if (!approved) {
-            std.debug.print("Runtime compilation requires --allow-builds and a commit-bound approval (--commit <sha> or `qpk runtime approve <version> --commit <sha>`).\n", .{});
-            return error.BuildApprovalRequired;
-        }
-        const installed_dir = try runtime_mod.installVersion(allocator, io, home_env, build_path, ver, repo, expected_commit, cli_env.toolEnv());
-        allocator.free(installed_dir);
-        try runtime_mod.useVersion(allocator, io, home_env, ver);
-        return;
     }
-    std.debug.print("qpk runtime: unknown subcommand '{s}' (expected approve|install|use|update|list|which|rollback)\n", .{sub});
-    return error.InvalidArgs;
+    if (parsed.get("--repo")) |r| repo = r;
+    if (parsed.positional(0)) |v| ver = v;
+    const expected_commit = parsed.get("--commit");
+    if (!parsed.has("--allow-builds")) {
+        std.debug.print("Runtime compilation requires --allow-builds and a commit-bound approval (--commit <sha> or `qpk runtime approve <version> --commit <sha>`).\n", .{});
+        return error.BuildApprovalRequired;
+    }
+    const installed_dir = try runtime_mod.installVersion(allocator, io, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath(), ver, repo, expected_commit, ctx.cli_env.toolEnv());
+    allocator.free(installed_dir);
+    try runtime_mod.useVersion(allocator, io, ctx.cli_env.homeEnv(), ver);
 }
 
 fn trimTrailingSlashes(path: []const u8) []const u8 {
@@ -2803,7 +2492,10 @@ fn buildScanTrust(
     return out;
 }
 
-fn cmdScan(gpa: std.mem.Allocator, io: std.Io, rest: []const []const u8) !void {
+fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const gpa = ctx.gpa;
+    const io = ctx.io;
+    const targets = parsed.positionals.items;
     const cwd_real = try fetcher.realpathAlloc(gpa, ".");
     defer gpa.free(cwd_real);
 
@@ -2818,10 +2510,10 @@ fn cmdScan(gpa: std.mem.Allocator, io: std.Io, rest: []const []const u8) !void {
         for (resolved_targets.items) |rt| gpa.free(rt.path);
         resolved_targets.deinit(gpa);
     }
-    if (rest.len == 0) {
+    if (targets.len == 0) {
         try resolved_targets.append(gpa, try resolveScanTarget(gpa, cwd_real, store_root_path));
     } else {
-        for (rest) |arg| {
+        for (targets) |arg| {
             try resolved_targets.append(gpa, try resolveScanTarget(gpa, cwd_real, arg));
         }
     }
@@ -2971,6 +2663,187 @@ fn cmdScan(gpa: std.mem.Allocator, io: std.Io, rest: []const []const u8) !void {
     if (had_error) std.process.exit(1);
 }
 
+fn cmdHelp(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    cli_args.printGlobalUsage(ctx.gpa);
+}
+
+fn cmdVersion(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = ctx;
+    _ = parsed;
+    std.debug.print("qpk {s} (quickpack for Quicksilver)\n", .{version.VERSION});
+}
+
+fn cmdGc(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const dry = parsed.has("--dry-run");
+    const report = try gc_mod.collect(ctx.gpa, ctx.io, dry);
+    std.debug.print("qpk gc: eligible={d} removed={d} kept={d}\n", .{ report.eligible, report.removed, report.kept });
+}
+
+fn cmdRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    return fetcher.rollback(ctx.gpa, ctx.io);
+}
+
+fn cmdTree(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    return graph.run(ctx.gpa, ctx.io, .tree, null, null);
+}
+
+fn cmdWhy(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return graph.run(ctx.gpa, ctx.io, .why, parsed.positional(0).?, null);
+}
+
+fn cmdPath(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return graph.run(ctx.gpa, ctx.io, .path, parsed.positional(0).?, parsed.get("--from"));
+}
+
+fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) anyerror!void {
+    const dep = parsed.positional(0).?;
+    const target_or_path = parsed.positional(1);
+    if (!manifest.isSafeName(dep)) return error.InvalidArgs;
+    var project = try readManifest(ctx.gpa, ctx.io);
+    defer project.deinit();
+    if (try patch_command.run(ctx.gpa, ctx.io, &project, op, dep, target_or_path)) {
+        try writeManifest(ctx.gpa, ctx.io, &project);
+        std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{dep});
+    }
+}
+
+fn cmdPatchEdit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return runPatchOp(ctx, .edit, parsed);
+}
+
+fn cmdPatchAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return runPatchOp(ctx, .add, parsed);
+}
+
+fn cmdPatchList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return runPatchOp(ctx, .list, parsed);
+}
+
+fn cmdPatchRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    return runPatchOp(ctx, .remove, parsed);
+}
+
+fn cmdSkillPrint(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    try std.Io.File.stdout().writeStreamingAll(ctx.io, SKILL_MD);
+}
+
+fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const gpa = ctx.gpa;
+    const local = parsed.has("--local");
+    const dst_dir = if (local)
+        try gpa.dupe(u8, ".agents/skills/quickpack")
+    else blk_h: {
+        const home = ctx.cli_env.homeEnv().home orelse return error.MissingHome;
+        if (home.len == 0) return error.MissingHome;
+        break :blk_h try std.fmt.allocPrint(gpa, "{s}/.agents/skills/quickpack", .{home});
+    };
+    defer gpa.free(dst_dir);
+    const dst_file = try std.fmt.allocPrint(gpa, "{s}/SKILL.md", .{dst_dir});
+    defer gpa.free(dst_file);
+    if (local) {
+        try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, SKILL_MD, .{
+            .source = .project,
+            .max_bytes = 0,
+        });
+    } else {
+        try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, SKILL_MD, .{
+            .source = .typed,
+            .max_bytes = 0,
+        });
+    }
+    std.debug.print("qpk: installed agent skill to {s}\n", .{dst_file});
+}
+
+fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    _ = parsed;
+    const fd = try activation.acquire(".");
+    defer _ = std.c.close(fd);
+    try fetcher.recover(ctx.gpa, ctx.io);
+    try std.Io.Dir.cwd().deleteTree(ctx.io, manifest.STORE_DIR);
+    std.debug.print("qpk: removed '{s}/'\n", .{manifest.STORE_DIR});
+}
+
+fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
+    const gpa = ctx.gpa;
+    const io = ctx.io;
+    const script_name = parsed.positional(0).?;
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
+    const cli_recipes = try parsed.getAllAlloc(gpa, "--recipe");
+    defer gpa.free(cli_recipes);
+
+    var m = try readManifest(gpa, io);
+    defer m.deinit();
+    var rc = try collectAndApplyRecipes(gpa, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
+    defer rc.deinit(gpa);
+    const exit_code = try runner.runScriptWithDeclaration(
+        gpa,
+        io,
+        ctx.env,
+        ctx.cli_env.homeEnv(),
+        &m,
+        script_name,
+        parsed.passthrough.items,
+        &rc.decl,
+        &rc.probe,
+        rc.recipe_digests,
+        if (rc.applied.env.count() > 0) &rc.applied.env else null,
+        if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
+    );
+    if (exit_code != 0) std.process.exit(exit_code);
+}
+
+fn handlerFor(id: cli_args.CommandId) Handler {
+    return switch (id) {
+        .help => cmdHelp,
+        .version => cmdVersion,
+        .tree => cmdTree,
+        .why => cmdWhy,
+        .path => cmdPath,
+        .patch_edit => cmdPatchEdit,
+        .patch_add => cmdPatchAdd,
+        .patch_list => cmdPatchList,
+        .patch_remove => cmdPatchRemove,
+        .init => cmdInit,
+        .add => cmdAdd,
+        .remove => cmdRemove,
+        .approve => cmdApprove,
+        .lock => cmdLock,
+        .install => cmdInstall,
+        .update => cmdUpdate,
+        .update_quicksilver => cmdRuntimeInstall,
+        .recipe_inspect => cmdRecipeInspect,
+        .recipe_apply => cmdRecipeApply,
+        .adapt => cmdAdapt,
+        .resolve => cmdResolve,
+        .verify => cmdVerify,
+        .scan => cmdScan,
+        .licenses => cmdLicenses,
+        .notices => cmdNotices,
+        .publish => cmdPublish,
+        .skill_print => cmdSkillPrint,
+        .skill_install => cmdSkillInstall,
+        .list => cmdList,
+        .run => cmdRun,
+        .runtime_list => cmdRuntimeList,
+        .runtime_which => cmdRuntimeWhich,
+        .runtime_use => cmdRuntimeUse,
+        .runtime_rollback => cmdRuntimeRollback,
+        .runtime_approve => cmdRuntimeApprove,
+        .runtime_install => cmdRuntimeInstall,
+        .runtime_update => cmdRuntimeInstall,
+        .rollback => cmdRollback,
+        .gc => cmdGc,
+        .clean => cmdClean,
+        .script_shorthand => cmdRun,
+        .patch_group, .recipe_group, .skill_group, .runtime_group => unreachable,
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -2996,331 +2869,53 @@ pub fn main(init: std.process.Init) !void {
         try arg_list.append(gpa, a);
     }
 
-    const args = arg_list.items;
-    if (args.len < 2) {
-        std.debug.print("{s}", .{USAGE});
+    const raw_args = arg_list.items;
+    if (raw_args.len < 2) {
+        cli_args.printGlobalUsage(gpa);
         return;
     }
-    const cmd = args[1];
-    const rest = args[2..];
 
-    if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
-        std.debug.print("{s}", .{USAGE});
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
-        std.debug.print("qpk {s} (quickpack for Quicksilver)\n", .{version.VERSION});
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "init")) {
-        try cmdInit(gpa, io, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "add")) {
-        try cmdAdd(gpa, io, cli_env, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "gc")) {
-        const dry = rest.len == 1 and std.mem.eql(u8, rest[0], "--dry-run");
-        if (!dry and rest.len != 0) return error.InvalidArgs;
-        const report = try @import("gc.zig").collect(gpa, io, dry);
-        std.debug.print("qpk gc: eligible={d} removed={d} kept={d}\n", .{ report.eligible, report.removed, report.kept });
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "rollback")) {
-        if (rest.len != 0) return error.InvalidArgs;
-        return fetcher.rollback(gpa, io);
-    }
-    if (std.mem.eql(u8, cmd, "tree") or std.mem.eql(u8, cmd, "why") or std.mem.eql(u8, cmd, "path")) {
-        return @import("graph.zig").run(gpa, io, cmd, rest);
-    }
-    if (std.mem.eql(u8, cmd, "patch")) {
-        var project = try readManifest(gpa, io);
-        defer project.deinit();
-        if (try @import("patch_command.zig").run(gpa, io, &project, rest)) {
-            try writeManifest(gpa, io, &project);
-            std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{rest[1]});
-        }
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "rm")) {
-        try cmdRemove(gpa, io, cli_env, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "approve")) {
-        if (rest.len == 0) return error.InvalidArgs;
-        const forwarded = try gpa.alloc([]const u8, rest.len + 1);
-        defer gpa.free(forwarded);
-        forwarded[0] = "--approve-build";
-        @memcpy(forwarded[1..], rest);
-        return cmdInstallWithMode(gpa, io, cli_env, forwarded, .install);
-    }
-    if (std.mem.eql(u8, cmd, "lock")) {
-        try cmdInstallWithMode(gpa, io, cli_env, rest, .lock);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "i")) {
-        try cmdInstall(gpa, io, cli_env, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "update")) {
-        if (rest.len > 0 and std.mem.eql(u8, rest[0], "quicksilver")) {
-            const forwarded = try gpa.alloc([]const u8, rest.len);
-            defer gpa.free(forwarded);
-            forwarded[0] = "update";
-            @memcpy(forwarded[1..], rest[1..]);
-            try cmdRuntime(gpa, io, cli_env, forwarded);
-            return;
-        }
-        try cmdInstallWithMode(gpa, io, cli_env, rest, .update);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "recipe")) {
-        try cmdRecipe(gpa, io, cli_env, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "adapt")) {
-        try cmdAdapt(gpa, io, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "resolve")) {
-        try cmdResolve(gpa, io, cli_env, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "verify")) {
-        try cmdVerify(gpa, io, cli_env, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "licenses")) {
-        try cmdLicenses(gpa, io, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "notices")) {
-        try cmdNotices(gpa, io, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "publish")) {
-        try cmdPublish(gpa, io, init.environ_map, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "scan")) {
-        try cmdScan(gpa, io, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "skill")) {
-        if (rest.len == 0 or std.mem.eql(u8, rest[0], "print")) {
-            if (rest.len > 1) {
-                std.debug.print("qpk skill print: unexpected argument '{s}'\n", .{rest[1]});
-                std.process.exit(1);
+    const cmd = raw_args[1];
+    const rest = raw_args[2..];
+    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = init.environ_map, .cli_env = cli_env };
+    var diag: cli_args.Diagnostic = .{};
+
+    if (cli_args.lookupCommand(cmd)) |top_spec| {
+        var parsed = cli_args.parseDispatch(gpa, top_spec, rest, &diag) catch |err| {
+            if (err == error.InvalidArgs) {
+                cli_args.printDiagnostic(gpa, diag);
             }
-            try std.Io.File.stdout().writeStreamingAll(io, SKILL_MD);
+            return err;
+        };
+        defer parsed.deinit(gpa);
+        if (parsed.help) {
+            cli_args.printUsage(gpa, parsed.parent, parsed.spec);
             return;
         }
-        if (std.mem.eql(u8, rest[0], "install")) {
-            var local = false;
-            for (rest[1..]) |a| {
-                if (std.mem.eql(u8, a, "--local")) {
-                    local = true;
-                } else if (std.mem.eql(u8, a, "--global")) {
-                    local = false;
-                } else {
-                    std.debug.print("qpk skill install: unknown option '{s}' (expected --global|--local)\n", .{a});
-                    std.process.exit(1);
+        const handler: Handler = handlerFor(parsed.spec.id);
+        return handler(&ctx, &parsed);
+    }
+
+    // npm-style shorthand: if `cmd` is not a flag and matches a `scripts:` entry in `quickpack.yaml`, run it.
+    if (cmd.len > 0 and cmd[0] != '-') {
+        const is_script = blk_s: {
+            var m = readManifest(gpa, io) catch break :blk_s false;
+            defer m.deinit();
+            break :blk_s m.findScript(cmd) != null;
+        };
+        if (is_script) {
+            var parsed = cli_args.parseScriptShorthand(gpa, cmd, rest, &diag) catch |err| {
+                if (err == error.InvalidArgs) {
+                    cli_args.printDiagnostic(gpa, diag);
                 }
-            }
-            const dst_dir = if (local)
-                try gpa.dupe(u8, ".agents/skills/quickpack")
-            else blk_h: {
-                const home = env_cfg.get(.home) orelse return error.MissingHome;
-                break :blk_h try std.fmt.allocPrint(gpa, "{s}/.agents/skills/quickpack", .{home});
+                return err;
             };
-            defer gpa.free(dst_dir);
-            const dst_file = try std.fmt.allocPrint(gpa, "{s}/SKILL.md", .{dst_dir});
-            defer gpa.free(dst_file);
-            if (local) {
-                try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, SKILL_MD, .{
-                    .source = .project,
-                    .max_bytes = 0,
-                });
-            } else {
-                try fsopen.replaceFile(gpa, fsopen.CWD, dst_file, SKILL_MD, .{
-                    .source = .typed,
-                    .max_bytes = 0,
-                });
-            }
-            std.debug.print("qpk: installed agent skill to {s}\n", .{dst_file});
-            return;
+            defer parsed.deinit(gpa);
+            const handler: Handler = handlerFor(parsed.spec.id);
+            return handler(&ctx, &parsed);
         }
-        std.debug.print("qpk skill: unknown subcommand '{s}' (expected print|install)\n", .{rest[0]});
-        std.process.exit(1);
     }
-    if (std.mem.eql(u8, cmd, "list") or std.mem.eql(u8, cmd, "ls") or std.mem.eql(u8, cmd, "status")) {
-        try cmdList(gpa, io, cli_env, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "clean")) {
-        const fd = try @import("activation.zig").acquire(".");
-        defer _ = std.c.close(fd);
-        try fetcher.recover(gpa, io);
-        try std.Io.Dir.cwd().deleteTree(io, manifest.STORE_DIR);
-        std.debug.print("qpk: removed '{s}/'\n", .{manifest.STORE_DIR});
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "runtime")) {
-        try cmdRuntime(gpa, io, cli_env, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "run")) {
-        if (rest.len == 0) return error.InvalidArgs;
-        var explicit_ep: ?[]const u8 = null;
-        var explicit_dev: ?[]const u8 = null;
-        var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer cli_recipes.deinit(gpa);
-        var script_opt: ?[]const u8 = null;
-        var extra_args: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer extra_args.deinit(gpa);
-
-        var ri: usize = 0;
-        var passthrough = false;
-        while (ri < rest.len) : (ri += 1) {
-            const a = rest[ri];
-            if (!passthrough and std.mem.eql(u8, a, "--")) {
-                passthrough = true;
-                continue;
-            }
-            if (!passthrough and script_opt == null) {
-                if (std.mem.eql(u8, a, "--recipe") and ri + 1 < rest.len) {
-                    ri += 1;
-                    try cli_recipes.append(gpa, rest[ri]);
-                    continue;
-                } else if (std.mem.startsWith(u8, a, "--recipe=")) {
-                    try cli_recipes.append(gpa, a["--recipe=".len..]);
-                    continue;
-                } else if (std.mem.eql(u8, a, "--device") and ri + 1 < rest.len) {
-                    ri += 1;
-                    explicit_dev = rest[ri];
-                    continue;
-                } else if (std.mem.startsWith(u8, a, "--device=")) {
-                    explicit_dev = a["--device=".len..];
-                    continue;
-                } else if (std.mem.eql(u8, a, "--endpoint") and ri + 1 < rest.len) {
-                    ri += 1;
-                    explicit_ep = rest[ri];
-                    continue;
-                } else if (std.mem.startsWith(u8, a, "--endpoint=")) {
-                    explicit_ep = a["--endpoint=".len..];
-                    continue;
-                }
-                script_opt = a;
-            } else if (!passthrough and (std.mem.eql(u8, a, "--recipe") or std.mem.startsWith(u8, a, "--recipe=") or
-                std.mem.eql(u8, a, "--device") or std.mem.startsWith(u8, a, "--device=") or
-                std.mem.eql(u8, a, "--endpoint") or std.mem.startsWith(u8, a, "--endpoint=")))
-            {
-                if (std.mem.eql(u8, a, "--recipe") and ri + 1 < rest.len) {
-                    ri += 1;
-                    try cli_recipes.append(gpa, rest[ri]);
-                } else if (std.mem.startsWith(u8, a, "--recipe=")) {
-                    try cli_recipes.append(gpa, a["--recipe=".len..]);
-                } else if (std.mem.eql(u8, a, "--device") and ri + 1 < rest.len) {
-                    ri += 1;
-                    explicit_dev = rest[ri];
-                } else if (std.mem.startsWith(u8, a, "--device=")) {
-                    explicit_dev = a["--device=".len..];
-                } else if (std.mem.eql(u8, a, "--endpoint") and ri + 1 < rest.len) {
-                    ri += 1;
-                    explicit_ep = rest[ri];
-                } else if (std.mem.startsWith(u8, a, "--endpoint=")) {
-                    explicit_ep = a["--endpoint=".len..];
-                }
-            } else {
-                try extra_args.append(gpa, a);
-            }
-        }
-        const script_name = script_opt orelse return error.InvalidArgs;
-        var m = try readManifest(gpa, io);
-        defer m.deinit();
-        var rc = try collectAndApplyRecipes(gpa, io, cli_env.targetEnv(), &m, cli_recipes.items, explicit_ep, explicit_dev);
-        defer rc.deinit(gpa);
-        const exit_code = try runner.runScriptWithRecipes(
-            gpa,
-            io,
-            init.environ_map,
-            cli_env.runEnv(),
-            &m,
-            script_name,
-            extra_args.items,
-            explicit_ep,
-            explicit_dev,
-            rc.recipe_digests,
-            cli_recipes.items,
-            if (rc.applied.env.count() > 0) &rc.applied.env else null,
-            if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
-        );
-        if (exit_code != 0) std.process.exit(exit_code);
-        return;
-    }
-
-    // npm-style shorthand: if `cmd` matches a `scripts:` entry in `quickpack.yaml`, run it!
-    if (readManifest(gpa, io)) |m_val| {
-        var m = m_val;
-        defer m.deinit();
-        if (m.findScript(cmd) != null) {
-            var explicit_ep: ?[]const u8 = null;
-            var explicit_dev: ?[]const u8 = null;
-            var cli_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
-            defer cli_recipes.deinit(gpa);
-            var extra_args: std.ArrayListUnmanaged([]const u8) = .empty;
-            defer extra_args.deinit(gpa);
-
-            var ri: usize = 0;
-            var passthrough = false;
-            while (ri < rest.len) : (ri += 1) {
-                const a = rest[ri];
-                if (!passthrough and std.mem.eql(u8, a, "--")) {
-                    passthrough = true;
-                    continue;
-                }
-                if (!passthrough and std.mem.eql(u8, a, "--recipe") and ri + 1 < rest.len) {
-                    ri += 1;
-                    try cli_recipes.append(gpa, rest[ri]);
-                } else if (!passthrough and std.mem.startsWith(u8, a, "--recipe=")) {
-                    try cli_recipes.append(gpa, a["--recipe=".len..]);
-                } else if (!passthrough and std.mem.eql(u8, a, "--device") and ri + 1 < rest.len) {
-                    ri += 1;
-                    explicit_dev = rest[ri];
-                } else if (!passthrough and std.mem.startsWith(u8, a, "--device=")) {
-                    explicit_dev = a["--device=".len..];
-                } else if (!passthrough and std.mem.eql(u8, a, "--endpoint") and ri + 1 < rest.len) {
-                    ri += 1;
-                    explicit_ep = rest[ri];
-                } else if (!passthrough and std.mem.startsWith(u8, a, "--endpoint=")) {
-                    explicit_ep = a["--endpoint=".len..];
-                } else {
-                    try extra_args.append(gpa, a);
-                }
-            }
-            var rc = try collectAndApplyRecipes(gpa, io, cli_env.targetEnv(), &m, cli_recipes.items, explicit_ep, explicit_dev);
-            defer rc.deinit(gpa);
-            const exit_code = try runner.runScriptWithRecipes(
-                gpa,
-                io,
-                init.environ_map,
-                cli_env.runEnv(),
-                &m,
-                cmd,
-                extra_args.items,
-                explicit_ep,
-                explicit_dev,
-                rc.recipe_digests,
-                cli_recipes.items,
-                if (rc.applied.env.count() > 0) &rc.applied.env else null,
-                if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
-            );
-            if (exit_code != 0) std.process.exit(exit_code);
-            return;
-        }
-    } else |_| {}
 
     std.debug.print("qpk: unknown command or script '{s}' (run `qpk help`)\n", .{cmd});
-    std.process.exit(1);
+    return error.InvalidArgs;
 }

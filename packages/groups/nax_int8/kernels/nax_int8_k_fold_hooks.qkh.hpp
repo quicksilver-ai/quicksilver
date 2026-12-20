@@ -43,6 +43,37 @@ struct Int8DenseActLoader {
             metal::array<int32_t, 2>({1, (int32_t)K_stride})
         );
     }
+
+    template <qs_u32 BM, qs_u32 BK, qs_u32 BK_PAD, qs_u32 NT, typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void stage_tgp(
+        QS_CONST_REF(Bindings) b,
+        threadgroup int8_t* a_tg,
+        int tid,
+        int m0,
+        size_t k_offset,
+        int M,
+        int K_stride
+    ) {
+        constexpr qs_u32 CHUNKS_PER_ROW = BK / 16u;
+        constexpr qs_u32 TOTAL_CHUNKS = BM * CHUNKS_PER_ROW;
+        const device int8_t* x_ptr = data_ptr(b);
+        for (qs_u32 c = (qs_u32)tid; c < TOTAL_CHUNKS; c += NT) {
+            const qs_u32 row = c / CHUNKS_PER_ROW;
+            const qs_u32 k_ch = c % CHUNKS_PER_ROW;
+            const int m_global = m0 + (int)row;
+            threadgroup uint4* dst = reinterpret_cast<threadgroup uint4*>(
+                a_tg + (size_t)row * (size_t)BK_PAD + (size_t)k_ch * 16u
+            );
+            if (m_global < M) {
+                const device uint4* src = reinterpret_cast<const device uint4*>(
+                    x_ptr + (size_t)m_global * (size_t)K_stride + k_offset + (size_t)k_ch * 16u
+                );
+                *dst = *src;
+            } else {
+                *dst = uint4(0u);
+            }
+        }
+    }
 #endif
 };
 
@@ -82,7 +113,9 @@ struct Bf16DenseActLoader {
 struct Int8TileWeightLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool has_inline_w_scales = false;
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
+    QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 0u;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
@@ -130,7 +163,9 @@ struct Int8TileWeightLoader {
 struct W8a16Int8WeightLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool has_inline_w_scales = false;
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
+    QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 0u;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {
@@ -198,7 +233,9 @@ struct W8a16B256fScaleFold {
 struct Int8PairedGateUpLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
+    QS_STATIC_CONSTEXPR bool has_inline_w_scales = false;
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
+    QS_STATIC_CONSTEXPR qs_u32 tgp_bk = 0u;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {

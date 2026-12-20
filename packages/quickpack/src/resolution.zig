@@ -3,7 +3,6 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
-const recipe = @import("recipe.zig");
 const adapter = @import("adapter.zig");
 const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
@@ -96,18 +95,6 @@ pub fn loadReader(
         return loadReaderInDir(a, pdir.fd, leaf, path, command, allow_missing, missing_hint);
     }
     return loadReaderInDir(a, fsopen.CWD, path, path, command, allow_missing, missing_hint);
-}
-
-pub fn hasEnvTargetOrRecipes(target_env: recipe.TargetEnv) bool {
-    if (target_env.recipes) |raw| {
-        if (std.mem.trim(u8, raw, " \t\r\n:,").len > 0) return true;
-    }
-    for ([_]?[]const u8{ target_env.endpoint, target_env.device, target_env.device_file }) |opt| {
-        if (opt) |raw| {
-            if (std.mem.trim(u8, raw, " \t\r\n").len > 0) return true;
-        }
-    }
-    return false;
 }
 
 /// Computes the resolution input digest from pre-computed recipe SHA-256 hex digests

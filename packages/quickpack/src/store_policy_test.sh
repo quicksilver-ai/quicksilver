@@ -89,9 +89,9 @@ cp -Rp .quickpack/libs/fixture "$work/saved-fixture"
 rm -rf .quickpack/libs
 ln -s "$work/outside/libs" .quickpack/libs
 fail_escape_reader "FAIL fixture: package folder is a symlink or wrong type" "package folder for 'fixture' is not accessible (symlink or wrong type)" "package folder for 'fixture' is a symlink or wrong type"
-reject "$qpk" notices --write "$work/notices-a.md"
+reject "$qpk" notices --write="$work/notices-a.md"
 test ! -e "$work/notices-a.md"
-reject "$qpk" licenses --write-notices "$work/notices-b.md"
+reject "$qpk" licenses --write-notices="$work/notices-b.md"
 test ! -e "$work/notices-b.md"
 reject_code 2 "$qpk" scan .quickpack
 grep -Fq "path-escape" log
@@ -262,12 +262,12 @@ reject "$qpk" path fixture
 grep -Fq "qpk path: package 'fixture' is not installed" log
 reject_code 2 "$qpk" licenses
 grep -Fq "NOT INSTALLED" log
-reject_code 1 "$qpk" licenses --write-notices "$work/notices-c.md"
+reject_code 1 "$qpk" licenses --write-notices="$work/notices-c.md"
 grep -Fq "packages not installed: fixture" log
 test ! -e "$work/notices-c.md"
 reject "$qpk" notices
 grep -Fq "packages not installed: fixture" log
-reject "$qpk" notices --write "$work/notices-d.md"
+reject "$qpk" notices --write="$work/notices-d.md"
 test ! -e "$work/notices-d.md"
 reject_code 2 "$qpk" scan .quickpack
 grep -Fq "package-missing" log
@@ -430,7 +430,7 @@ libs:
     path: upstream
 YAML
 "$qpk" install --endpoint cpu --device dev-a
-"$qpk" run show_entry --endpoint cpu --device dev-a >log 2>&1
+"$qpk" run --endpoint cpu --device dev-a show_entry >log 2>&1
 grep -Fq ".quickpack/libs/fixture/lib/libfrompkg.dylib:pkg_entry_sym" log
 
 # Oversize (> 4 MiB) installed dep manifest fails `qpk run` closed instead of
@@ -439,7 +439,7 @@ grep -Fq ".quickpack/libs/fixture/lib/libfrompkg.dylib:pkg_entry_sym" log
     printf 'package:\n  name: fixture\n  version: 0.1.0\n  license: MIT\n# '
     dd if=/dev/zero bs=1048576 count=4 2>/dev/null | tr '\0' 'x'
 } > .quickpack/libs/fixture/quickpack.yaml
-reject "$qpk" run show_entry --endpoint cpu --device dev-a
+reject "$qpk" run --endpoint cpu --device dev-a show_entry
 grep -q FileTooBig log
 if grep -Fq "pkg_entry_sym" log; then
     echo "qpk run executed script despite oversize dep manifest" >&2

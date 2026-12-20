@@ -1,0 +1,1323 @@
+//! Single owner of `qpk` command-line parsing, subcommand specs, and generated usage.
+//!
+//! Every `qpk` subcommand is declared once in `COMMANDS`. `main()` parses raw argv through
+//! `parseCommand()` before dispatching to any handler. Handlers receive only `*const Parsed`
+//! and never inspect raw argv directly.
+
+const std = @import("std");
+
+pub const ParseError = error{
+    InvalidArgs,
+    OutOfMemory,
+};
+
+pub const ValueKind = enum {
+    /// Boolean switch; takes no value (`--flag=x` is refused).
+    none,
+    /// Requires a value as `--flag value` or `--flag=value`.
+    /// A value starting with `-` must use `--flag=-value`.
+    required,
+    /// Bare `--flag` means enabled with default value (`null`).
+    /// An explicit value is accepted ONLY as `--flag=value` (D5); space form is refused with a hint.
+    optional_eq_only,
+};
+
+pub const Flag = struct {
+    name: []const u8,
+    short: ?[]const u8 = null,
+    value: ValueKind = .none,
+    value_hint: []const u8 = "",
+    repeatable: bool = false,
+};
+
+pub const Positionals = struct {
+    names: []const []const u8 = &.{},
+    min: usize = 0,
+    /// `null` means unbounded.
+    max: ?usize = 0,
+};
+
+pub const Passthrough = enum {
+    /// `--` is refused.
+    none,
+    /// `qpk run [qpk flags] <script> [args]` and shorthand `qpk <script> [args]`.
+    /// After `<script>`, tokens pass through to the script, except qpk run-flag names
+    /// before `--` are refused with a hint (Invariant 5 / D2).
+    after_script,
+    /// `--` ends flag parsing; remaining tokens become positionals (e.g. `qpk scan -- -path`).
+    double_dash_positionals,
+};
+
+pub const CommandId = enum {
+    help,
+    version,
+    tree,
+    why,
+    path,
+    patch_group,
+    patch_edit,
+    patch_add,
+    patch_list,
+    patch_remove,
+    init,
+    add,
+    remove,
+    approve,
+    lock,
+    install,
+    update,
+    update_quicksilver,
+    recipe_group,
+    recipe_inspect,
+    recipe_apply,
+    adapt,
+    resolve,
+    verify,
+    scan,
+    licenses,
+    notices,
+    publish,
+    skill_group,
+    skill_print,
+    skill_install,
+    list,
+    run,
+    runtime_group,
+    runtime_list,
+    runtime_which,
+    runtime_use,
+    runtime_rollback,
+    runtime_approve,
+    runtime_install,
+    runtime_update,
+    rollback,
+    gc,
+    clean,
+    script_shorthand,
+};
+
+pub const Spec = struct {
+    id: CommandId,
+    name: []const u8,
+    aliases: []const []const u8 = &.{},
+    flags: []const Flag = &.{},
+    conflicts: []const [2][]const u8 = &.{},
+    positionals: Positionals = .{},
+    passthrough: Passthrough = .none,
+    summary: []const u8,
+    extra_help: []const u8 = "",
+    sub: []const Spec = &.{},
+    /// When `sub` is non-empty and 0 tokens follow, dispatch to this child spec by name.
+    default_sub: ?[]const u8 = null,
+    /// When `sub` is non-empty and `tokens[0]` does not match a child, parse against this spec.
+    sub_is_optional: bool = false,
+    /// Whether to include this spec in the global usage listing.
+    show_in_global_help: bool = true,
+};
+
+/// Shared `--endpoint` / `--device` / `--recipe` flags declared once and reused across commands.
+pub const RECIPE_FLAGS = [_]Flag{
+    .{ .name = "--endpoint", .value = .required, .value_hint = "<ep>" },
+    .{ .name = "--device", .value = .required, .value_hint = "<dev>" },
+    .{ .name = "--recipe", .value = .required, .value_hint = "<file>", .repeatable = true },
+};
+
+const ENDPOINT_DEVICE_FLAGS = RECIPE_FLAGS[0..2];
+
+const INSTALL_FLAGS = RECIPE_FLAGS ++ [_]Flag{
+    .{ .name = "--frozen", .value = .none },
+    .{ .name = "--offline", .value = .none },
+    .{ .name = "--allow-builds", .value = .none },
+    .{ .name = "--no-build", .value = .none },
+};
+
+const UPDATE_FLAGS = RECIPE_FLAGS ++ [_]Flag{
+    .{ .name = "--no-build", .value = .none },
+};
+
+const RUNTIME_INSTALL_FLAGS = [_]Flag{
+    .{ .name = "--repo", .value = .required, .value_hint = "<url>" },
+    .{ .name = "--commit", .value = .required, .value_hint = "<sha>" },
+    .{ .name = "--allow-builds", .value = .none },
+};
+
+const RUNTIME_APPROVE_FLAGS = [_]Flag{
+    .{ .name = "--repo", .value = .required, .value_hint = "<url>" },
+    .{ .name = "--commit", .value = .required, .value_hint = "<sha>" },
+};
+
+const ADD_SPECS_HELP =
+    \\    Specs (support monorepo `//<subdir>` and npm SemVer `@^0.2.0`, `@~1.2.3`, `@1.2.x`, `@*`):
+    \\      backend:<metal|cuda>[@ref|^range]      Quicksilver GPU backend plugin (quickmetal, quickcuda)
+    \\      hf://org/model[//subdir][@rev]         Hugging Face repo (weights)
+    \\      github:owner/repo[//subdir][@ref|^range]
+    \\      git:https://host/repo.git[//subdir][@ref|^range]
+    \\      git+https://host/repo.git[//subdir][@ref|^range]
+    \\      https://host/file.tar.gz[//subdir][#sha256=...]
+    \\      ../local-pkg | /absolute/path | file:///path | path:../local-pkg[//subdir]
+;
+
+const PATCH_SUBS = [_]Spec{
+    .{
+        .id = .patch_edit,
+        .name = "edit",
+        .positionals = .{ .names = &.{ "<dep>", "<file>" }, .min = 2, .max = 2 },
+        .summary = "Copy installed file into patches/<dep>/ for editing",
+    },
+    .{
+        .id = .patch_add,
+        .name = "add",
+        .positionals = .{ .names = &.{ "<dep>", "<diff>" }, .min = 2, .max = 2 },
+        .summary = "Register a project-relative unified diff",
+    },
+    .{
+        .id = .patch_list,
+        .name = "list",
+        .positionals = .{ .names = &.{"<dep>"}, .min = 1, .max = 1 },
+        .summary = "Show patches in application order",
+    },
+    .{
+        .id = .patch_remove,
+        .name = "remove",
+        .positionals = .{ .names = &.{ "<dep>", "<path>" }, .min = 2, .max = 2 },
+        .summary = "Unregister patch, keep file. Reinstall to apply changes",
+    },
+};
+
+const UPDATE_SUBS = [_]Spec{
+    .{
+        .id = .update_quicksilver,
+        .name = "quicksilver",
+        .flags = &RUNTIME_INSTALL_FLAGS,
+        .positionals = .{ .names = &.{"[ver]"}, .min = 0, .max = 1 },
+        .summary = "Update the Quicksilver runtime (alias for `qpk runtime update`)",
+    },
+};
+
+const RECIPE_SUBS = [_]Spec{
+    .{
+        .id = .recipe_inspect,
+        .name = "inspect",
+        .flags = ENDPOINT_DEVICE_FLAGS,
+        .positionals = .{ .names = &.{"<file>"}, .min = 1, .max = 1 },
+        .summary = "Inspect an external device recipe, predicates, overrides, patches & host match",
+    },
+    .{
+        .id = .recipe_apply,
+        .name = "apply",
+        .flags = &INSTALL_FLAGS,
+        .conflicts = &.{.{ "--allow-builds", "--no-build" }},
+        .positionals = .{ .names = &.{ "<file>", "[name...]" }, .min = 1, .max = null },
+        .summary = "Install dependencies with an external device recipe applied",
+    },
+};
+
+const SKILL_SUBS = [_]Spec{
+    .{
+        .id = .skill_print,
+        .name = "print",
+        .summary = "Print the bundled paranoid `quickpack` agent skill",
+    },
+    .{
+        .id = .skill_install,
+        .name = "install",
+        .flags = &.{
+            .{ .name = "--global", .value = .none },
+            .{ .name = "--local", .value = .none },
+        },
+        .conflicts = &.{.{ "--local", "--global" }},
+        .summary = "Install the bundled paranoid `quickpack` agent skill",
+    },
+};
+
+const RUNTIME_SUBS = [_]Spec{
+    .{
+        .id = .runtime_list,
+        .name = "list",
+        .aliases = &.{"ls"},
+        .summary = "List installed Quicksilver runtimes",
+    },
+    .{
+        .id = .runtime_which,
+        .name = "which",
+        .summary = "Print the active Quicksilver runtime path",
+    },
+    .{
+        .id = .runtime_use,
+        .name = "use",
+        .positionals = .{ .names = &.{"<ver>"}, .min = 1, .max = 1 },
+        .summary = "Switch the active Quicksilver runtime version",
+    },
+    .{
+        .id = .runtime_rollback,
+        .name = "rollback",
+        .positionals = .{ .names = &.{"<ver>"}, .min = 1, .max = 1 },
+        .summary = "Roll back a Quicksilver runtime version",
+    },
+    .{
+        .id = .runtime_approve,
+        .name = "approve",
+        .flags = &RUNTIME_APPROVE_FLAGS,
+        .positionals = .{ .names = &.{"[ver]"}, .min = 0, .max = 1 },
+        .summary = "Grant a commit-bound build permit for a runtime version",
+    },
+    .{
+        .id = .runtime_install,
+        .name = "install",
+        .flags = &RUNTIME_INSTALL_FLAGS,
+        .positionals = .{ .names = &.{"[ver]"}, .min = 0, .max = 1 },
+        .summary = "Install a Quicksilver runtime version",
+    },
+    .{
+        .id = .runtime_update,
+        .name = "update",
+        .flags = &RUNTIME_INSTALL_FLAGS,
+        .positionals = .{ .names = &.{"[ver]"}, .min = 0, .max = 1 },
+        .summary = "Update a Quicksilver runtime version",
+    },
+};
+
+/// Shorthand spec used when `qpk <script> [args...]` matches a `scripts:` entry.
+pub const SHORTHAND_SPEC: Spec = .{
+    .id = .script_shorthand,
+    .name = "<script>",
+    .passthrough = .after_script,
+    .positionals = .{ .names = &.{"<script>"}, .min = 1, .max = 1 },
+    .summary = "Shorthand for `qpk run <script>`",
+    .show_in_global_help = false,
+};
+
+/// Single authoritative table of every `qpk` subcommand.
+pub const COMMANDS = [_]Spec{
+    .{
+        .id = .help,
+        .name = "help",
+        .aliases = &.{ "--help", "-h" },
+        .summary = "Show this usage information",
+        .show_in_global_help = false,
+    },
+    .{
+        .id = .version,
+        .name = "--version",
+        .aliases = &.{"-V"},
+        .summary = "Print qpk version",
+        .show_in_global_help = false,
+    },
+    .{
+        .id = .tree,
+        .name = "tree",
+        .summary = "Show locked dependency edges and local paths",
+    },
+    .{
+        .id = .why,
+        .name = "why",
+        .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
+        .summary = "Show all parents back to the project",
+    },
+    .{
+        .id = .path,
+        .name = "path",
+        .flags = &.{
+            .{ .name = "--from", .value = .required, .value_hint = "<parent>" },
+        },
+        .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
+        .summary = "Print the selected local installation path",
+    },
+    .{
+        .id = .patch_group,
+        .name = "patch",
+        .summary = "Manage dependency patches (edit|add|list|remove)",
+        .sub = &PATCH_SUBS,
+    },
+    .{
+        .id = .init,
+        .name = "init",
+        .flags = &.{
+            .{ .name = "--force", .short = "-f", .value = .none },
+        },
+        .positionals = .{ .names = &.{"[name]"}, .min = 0, .max = 1 },
+        .summary = "Create quickpack.yaml + .quickpack/",
+    },
+    .{
+        .id = .add,
+        .name = "add",
+        .flags = &.{
+            .{ .name = "--name", .value = .required, .value_hint = "<n>" },
+            .{ .name = "--kind", .value = .required, .value_hint = "<k>" },
+            .{ .name = "--subdir", .value = .required, .value_hint = "<p>" },
+            .{ .name = "--version", .value = .required, .value_hint = "<range>" },
+            .{ .name = "--sha256", .value = .required, .value_hint = "<hex>" },
+            .{ .name = "--build", .value = .required, .value_hint = "<cmd>" },
+            .{ .name = "--endpoint", .value = .required, .value_hint = "<ep>" },
+            .{ .name = "--no-install", .value = .none },
+        },
+        .positionals = .{ .names = &.{"<spec>"}, .min = 1, .max = 1 },
+        .summary = "Add backend/weight/kernel/model/lib/asset & install",
+        .extra_help = ADD_SPECS_HELP,
+    },
+    .{
+        .id = .remove,
+        .name = "remove",
+        .aliases = &.{"rm"},
+        .flags = &RECIPE_FLAGS,
+        .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
+        .summary = "Remove dependency from quickpack.yaml",
+    },
+    .{
+        .id = .approve,
+        .name = "approve",
+        .flags = &RECIPE_FLAGS,
+        .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
+        .summary = "Grant a local permit for these exact build inputs",
+    },
+    .{
+        .id = .lock,
+        .name = "lock",
+        .flags = &RECIPE_FLAGS,
+        .positionals = .{ .names = &.{"[name...]"}, .min = 0, .max = null },
+        .summary = "Resolve manifest refs & SemVer ranges into immutable pins in quickpack.lock",
+    },
+    .{
+        .id = .install,
+        .name = "install",
+        .aliases = &.{"i"},
+        .flags = &INSTALL_FLAGS,
+        .conflicts = &.{.{ "--allow-builds", "--no-build" }},
+        .positionals = .{ .names = &.{"[name|spec...]"}, .min = 0, .max = null },
+        .summary = "Install dependencies into .quickpack/ & write quickpack.lock",
+    },
+    .{
+        .id = .update,
+        .name = "update",
+        .flags = &UPDATE_FLAGS,
+        .positionals = .{ .names = &.{"[name...]"}, .min = 0, .max = null },
+        .summary = "Re-resolve highest satisfying SemVer tags (or `qpk update quicksilver`)",
+        .sub = &UPDATE_SUBS,
+        .sub_is_optional = true,
+    },
+    .{
+        .id = .recipe_group,
+        .name = "recipe",
+        .summary = "Inspect or apply an external device recipe (inspect|apply)",
+        .sub = &RECIPE_SUBS,
+    },
+    .{
+        .id = .adapt,
+        .name = "adapt",
+        .flags = &.{
+            .{ .name = "--name", .value = .required, .value_hint = "<n>" },
+            .{ .name = "--kind", .value = .required, .value_hint = "<k>" },
+            .{ .name = "--overlay", .value = .required, .value_hint = "<file>" },
+            .{ .name = "--write", .value = .none },
+        },
+        .positionals = .{ .names = &.{"[dir]"}, .min = 0, .max = 1 },
+        .summary = "Inspect a non-Quicksilver repo & print/write its synthesized quickpack.yaml",
+    },
+    .{
+        .id = .resolve,
+        .name = "resolve",
+        .flags = &RECIPE_FLAGS,
+        .positionals = .{ .names = &.{"[dep]"}, .min = 0, .max = 1 },
+        .summary = "Resolve per-endpoint module entrypoint (library, symbol, build)",
+    },
+    .{
+        .id = .verify,
+        .name = "verify",
+        .flags = &RECIPE_FLAGS,
+        .summary = "Verify every installed file & locked patch in .quickpack/ against quickpack.lock",
+    },
+    .{
+        .id = .scan,
+        .name = "scan",
+        .positionals = .{ .names = &.{"[path...]"}, .min = 0, .max = null },
+        .passthrough = .double_dash_positionals,
+        .summary = "Paranoid static supply-chain security + license scan (default: .quickpack)",
+    },
+    .{
+        .id = .licenses,
+        .name = "licenses",
+        .flags = &.{
+            .{ .name = "--write-notices", .value = .optional_eq_only, .value_hint = "path" },
+        },
+        .summary = "Audit SPDX licenses & attribution across all installed packages",
+    },
+    .{
+        .id = .notices,
+        .name = "notices",
+        .flags = &.{
+            .{ .name = "--write", .value = .optional_eq_only, .value_hint = "path" },
+        },
+        .summary = "Generate deterministic THIRD_PARTY_NOTICES.md attribution bundle",
+    },
+    .{
+        .id = .publish,
+        .name = "publish",
+        .flags = &.{
+            .{ .name = "--check", .value = .none },
+            .{ .name = "--apply", .value = .none },
+        },
+        .conflicts = &.{.{ "--check", "--apply" }},
+        .summary = "ODB-validate (or locally tag) all publishable packages at worktree HEAD",
+    },
+    .{
+        .id = .skill_group,
+        .name = "skill",
+        .summary = "Print or install the bundled paranoid `quickpack` agent skill",
+        .sub = &SKILL_SUBS,
+        .default_sub = "print",
+    },
+    .{
+        .id = .list,
+        .name = "list",
+        .aliases = &.{ "ls", "status" },
+        .flags = &RECIPE_FLAGS,
+        .summary = "List configured entrypoints, dependencies, and scripts",
+    },
+    .{
+        .id = .run,
+        .name = "run",
+        .flags = &RECIPE_FLAGS,
+        .positionals = .{ .names = &.{"<script>"}, .min = 1, .max = 1 },
+        .passthrough = .after_script,
+        .summary = "Run a `scripts:` entry with .quickpack, endpoint & recipe env injected",
+    },
+    .{
+        .id = .runtime_group,
+        .name = "runtime",
+        .summary = "Manage Quicksilver runtime versions",
+        .sub = &RUNTIME_SUBS,
+        .default_sub = "list",
+    },
+    .{
+        .id = .rollback,
+        .name = "rollback",
+        .summary = "Restore the previous project installation offline",
+    },
+    .{
+        .id = .gc,
+        .name = "gc",
+        .flags = &.{
+            .{ .name = "--dry-run", .value = .none },
+        },
+        .summary = "Collect unreachable unpinned history",
+    },
+    .{
+        .id = .clean,
+        .name = "clean",
+        .summary = "Remove .quickpack/ local store",
+    },
+};
+
+pub const FlagEntry = struct {
+    name: []const u8,
+    value: ?[]const u8,
+};
+
+pub const Parsed = struct {
+    spec: *const Spec,
+    parent: ?*const Spec = null,
+    help: bool = false,
+    flags: std.ArrayListUnmanaged(FlagEntry) = .empty,
+    positionals: std.ArrayListUnmanaged([]const u8) = .empty,
+    passthrough: std.ArrayListUnmanaged([]const u8) = .empty,
+
+    pub fn deinit(self: *Parsed, allocator: std.mem.Allocator) void {
+        self.flags.deinit(allocator);
+        self.positionals.deinit(allocator);
+        self.passthrough.deinit(allocator);
+    }
+
+    pub fn has(self: *const Parsed, flag_name: []const u8) bool {
+        for (self.flags.items) |f| {
+            if (std.mem.eql(u8, f.name, flag_name)) return true;
+        }
+        return false;
+    }
+
+    pub fn get(self: *const Parsed, flag_name: []const u8) ?[]const u8 {
+        for (self.flags.items) |f| {
+            if (std.mem.eql(u8, f.name, flag_name)) return f.value;
+        }
+        return null;
+    }
+
+    pub fn getAllAlloc(self: *const Parsed, allocator: std.mem.Allocator, flag_name: []const u8) ![]const []const u8 {
+        var out: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (self.flags.items) |f| {
+            if (std.mem.eql(u8, f.name, flag_name)) {
+                if (f.value) |v| try out.append(allocator, v);
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn positional(self: *const Parsed, idx: usize) ?[]const u8 {
+        if (idx >= self.positionals.items.len) return null;
+        return self.positionals.items[idx];
+    }
+};
+
+pub const DiagKind = enum {
+    none,
+    unknown_flag,
+    missing_value,
+    empty_value,
+    unexpected_value,
+    repeated_flag,
+    conflicting_flags,
+    too_few_positionals,
+    too_many_positionals,
+    unexpected_double_dash,
+    misplaced_run_flag,
+    missing_subcommand,
+    unknown_subcommand,
+};
+
+pub const Diagnostic = struct {
+    kind: DiagKind = .none,
+    spec: ?*const Spec = null,
+    parent: ?*const Spec = null,
+    token: []const u8 = "",
+    other_token: []const u8 = "",
+    optional_eq_hint_flag: ?[]const u8 = null,
+};
+
+fn setDiag(diag_opt: ?*Diagnostic, value: Diagnostic) void {
+    if (diag_opt) |d| d.* = value;
+}
+
+fn specMatchesName(spec: *const Spec, token: []const u8) bool {
+    if (std.mem.eql(u8, spec.name, token)) return true;
+    for (spec.aliases) |a| {
+        if (std.mem.eql(u8, a, token)) return true;
+    }
+    return false;
+}
+
+pub fn lookupCommand(token: []const u8) ?*const Spec {
+    for (&COMMANDS) |*spec| {
+        if (specMatchesName(spec, token)) return spec;
+    }
+    return null;
+}
+
+fn lookupSub(parent: *const Spec, token: []const u8) ?*const Spec {
+    for (parent.sub) |*child| {
+        if (specMatchesName(child, token)) return child;
+    }
+    return null;
+}
+
+fn lookupFlagIndex(spec: *const Spec, name: []const u8) ?usize {
+    for (spec.flags, 0..) |f, i| {
+        if (std.mem.eql(u8, f.name, name)) return i;
+        if (f.short) |sh| {
+            if (std.mem.eql(u8, sh, name)) return i;
+        }
+    }
+    return null;
+}
+
+fn isHelpToken(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "--help") or std.mem.eql(u8, tok, "-h");
+}
+
+/// Returns true when `tok` matches one of qpk's run flags (`--endpoint`, `--device`, `--recipe`)
+/// either verbatim or in `--flag=...` form.
+pub fn isRunFlagToken(tok: []const u8) bool {
+    const eq_idx = std.mem.indexOfScalar(u8, tok, '=');
+    const head = if (eq_idx) |idx| tok[0..idx] else tok;
+    for (&RECIPE_FLAGS) |f| {
+        if (std.mem.eql(u8, head, f.name)) return true;
+    }
+    return false;
+}
+
+fn hasHelpBeforePassthrough(spec: *const Spec, tokens: []const []const u8) bool {
+    var i: usize = 0;
+    while (i < tokens.len) : (i += 1) {
+        const tok = tokens[i];
+        if (std.mem.eql(u8, tok, "--")) break;
+        if (isHelpToken(tok)) return true;
+        if (tok.len > 1 and tok[0] == '-') {
+            if (std.mem.indexOfScalar(u8, tok, '=') == null) {
+                if (lookupFlagIndex(spec, tok)) |fi| {
+                    if (spec.flags[fi].value == .required and i + 1 < tokens.len) {
+                        const next = tokens[i + 1];
+                        if (next.len == 0 or next[0] != '-') {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        } else if (spec.passthrough == .after_script) {
+            break;
+        }
+    }
+    return false;
+}
+
+/// Resolves any nested subcommand from `top_spec` and parses `tokens`.
+pub fn parseDispatch(
+    allocator: std.mem.Allocator,
+    top_spec: *const Spec,
+    tokens: []const []const u8,
+    diag_opt: ?*Diagnostic,
+) ParseError!Parsed {
+    if (top_spec.sub.len > 0) {
+        if (tokens.len == 0) {
+            if (top_spec.default_sub) |def_name| {
+                const sub_spec = lookupSub(top_spec, def_name).?;
+                return parseWithParent(allocator, sub_spec, top_spec, &.{}, diag_opt);
+            }
+            if (top_spec.sub_is_optional) {
+                return parseWithParent(allocator, top_spec, null, &.{}, diag_opt);
+            }
+            setDiag(diag_opt, .{ .kind = .missing_subcommand, .spec = top_spec });
+            return error.InvalidArgs;
+        }
+        if (isHelpToken(tokens[0])) {
+            return .{ .spec = top_spec, .help = true };
+        }
+        if (lookupSub(top_spec, tokens[0])) |sub_spec| {
+            return parseWithParent(allocator, sub_spec, top_spec, tokens[1..], diag_opt);
+        }
+        if (top_spec.sub_is_optional) {
+            return parseWithParent(allocator, top_spec, null, tokens, diag_opt);
+        }
+        setDiag(diag_opt, .{ .kind = .unknown_subcommand, .spec = top_spec, .token = tokens[0] });
+        return error.InvalidArgs;
+    }
+    return parseWithParent(allocator, top_spec, null, tokens, diag_opt);
+}
+
+/// Parses `tokens` directly against a leaf `spec`.
+pub fn parse(
+    allocator: std.mem.Allocator,
+    spec: *const Spec,
+    tokens: []const []const u8,
+    diag_opt: ?*Diagnostic,
+) ParseError!Parsed {
+    return parseWithParent(allocator, spec, null, tokens, diag_opt);
+}
+
+fn parseWithParent(
+    allocator: std.mem.Allocator,
+    spec: *const Spec,
+    parent: ?*const Spec,
+    tokens: []const []const u8,
+    diag_opt: ?*Diagnostic,
+) ParseError!Parsed {
+    // Top-level `help` takes no extra arguments (D4 / G03).
+    if (spec.id != .help and hasHelpBeforePassthrough(spec, tokens)) {
+        return .{ .spec = spec, .parent = parent, .help = true };
+    }
+
+    var parsed: Parsed = .{ .spec = spec, .parent = parent };
+    errdefer parsed.deinit(allocator);
+
+    var seen_buf: [32]bool = @splat(false);
+    std.debug.assert(spec.flags.len <= seen_buf.len);
+
+    var after_script = false;
+    var after_double_dash = false;
+    var prev_optional_eq_flag: ?[]const u8 = null;
+
+    var i: usize = 0;
+    while (i < tokens.len) : (i += 1) {
+        const tok = tokens[i];
+
+        if (after_double_dash) {
+            switch (spec.passthrough) {
+                .after_script => try parsed.passthrough.append(allocator, tok),
+                .double_dash_positionals => {
+                    if (spec.positionals.max) |max_pos| {
+                        if (parsed.positionals.items.len >= max_pos) {
+                            setDiag(diag_opt, .{ .kind = .too_many_positionals, .spec = spec, .parent = parent, .token = tok });
+                            return error.InvalidArgs;
+                        }
+                    }
+                    try parsed.positionals.append(allocator, tok);
+                },
+                .none => unreachable,
+            }
+            continue;
+        }
+
+        if (after_script) {
+            if (std.mem.eql(u8, tok, "--")) {
+                after_double_dash = true;
+                continue;
+            }
+            if (isRunFlagToken(tok)) {
+                setDiag(diag_opt, .{ .kind = .misplaced_run_flag, .spec = spec, .parent = parent, .token = tok });
+                return error.InvalidArgs;
+            }
+            try parsed.passthrough.append(allocator, tok);
+            continue;
+        }
+
+        if (std.mem.eql(u8, tok, "--")) {
+            prev_optional_eq_flag = null;
+            switch (spec.passthrough) {
+                .none => {
+                    setDiag(diag_opt, .{ .kind = .unexpected_double_dash, .spec = spec, .parent = parent, .token = tok });
+                    return error.InvalidArgs;
+                },
+                .after_script => {
+                    // `--` before the script name leaves no script positional (Ru14).
+                    setDiag(diag_opt, .{ .kind = .too_few_positionals, .spec = spec, .parent = parent, .token = "<script>" });
+                    return error.InvalidArgs;
+                },
+                .double_dash_positionals => {
+                    after_double_dash = true;
+                    continue;
+                },
+            }
+        }
+
+        if (tok.len > 1 and tok[0] == '-') {
+            prev_optional_eq_flag = null;
+            const eq_idx = std.mem.indexOfScalar(u8, tok, '=');
+            const flag_name = if (eq_idx) |idx| tok[0..idx] else tok;
+            const eq_val: ?[]const u8 = if (eq_idx) |idx| tok[idx + 1 ..] else null;
+
+            const fi = lookupFlagIndex(spec, flag_name) orelse {
+                setDiag(diag_opt, .{ .kind = .unknown_flag, .spec = spec, .parent = parent, .token = tok });
+                return error.InvalidArgs;
+            };
+            const flag = spec.flags[fi];
+            if (seen_buf[fi] and !flag.repeatable) {
+                setDiag(diag_opt, .{ .kind = .repeated_flag, .spec = spec, .parent = parent, .token = flag.name });
+                return error.InvalidArgs;
+            }
+
+            switch (flag.value) {
+                .none => {
+                    if (eq_val != null) {
+                        setDiag(diag_opt, .{ .kind = .unexpected_value, .spec = spec, .parent = parent, .token = flag.name });
+                        return error.InvalidArgs;
+                    }
+                    try parsed.flags.append(allocator, .{ .name = flag.name, .value = null });
+                },
+                .required => {
+                    if (eq_val) |val| {
+                        if (val.len == 0) {
+                            setDiag(diag_opt, .{ .kind = .empty_value, .spec = spec, .parent = parent, .token = flag.name });
+                            return error.InvalidArgs;
+                        }
+                        try parsed.flags.append(allocator, .{ .name = flag.name, .value = val });
+                    } else {
+                        if (i + 1 >= tokens.len or (tokens[i + 1].len > 0 and tokens[i + 1][0] == '-')) {
+                            setDiag(diag_opt, .{ .kind = .missing_value, .spec = spec, .parent = parent, .token = flag.name });
+                            return error.InvalidArgs;
+                        }
+                        i += 1;
+                        try parsed.flags.append(allocator, .{ .name = flag.name, .value = tokens[i] });
+                    }
+                },
+                .optional_eq_only => {
+                    if (eq_val) |val| {
+                        if (val.len == 0) {
+                            setDiag(diag_opt, .{ .kind = .empty_value, .spec = spec, .parent = parent, .token = flag.name });
+                            return error.InvalidArgs;
+                        }
+                        try parsed.flags.append(allocator, .{ .name = flag.name, .value = val });
+                    } else {
+                        try parsed.flags.append(allocator, .{ .name = flag.name, .value = null });
+                        prev_optional_eq_flag = flag.name;
+                    }
+                },
+            }
+            seen_buf[fi] = true;
+            continue;
+        }
+
+        // Positional token.
+        if (spec.passthrough == .after_script) {
+            try parsed.positionals.append(allocator, tok);
+            after_script = true;
+            prev_optional_eq_flag = null;
+            continue;
+        }
+
+        if (spec.positionals.max) |max_pos| {
+            if (parsed.positionals.items.len >= max_pos) {
+                setDiag(diag_opt, .{
+                    .kind = .too_many_positionals,
+                    .spec = spec,
+                    .parent = parent,
+                    .token = tok,
+                    .optional_eq_hint_flag = prev_optional_eq_flag,
+                });
+                return error.InvalidArgs;
+            }
+        }
+        try parsed.positionals.append(allocator, tok);
+        prev_optional_eq_flag = null;
+    }
+
+    for (spec.conflicts) |pair| {
+        const idx_a = lookupFlagIndex(spec, pair[0]);
+        const idx_b = lookupFlagIndex(spec, pair[1]);
+        if (idx_a != null and idx_b != null and seen_buf[idx_a.?] and seen_buf[idx_b.?]) {
+            setDiag(diag_opt, .{
+                .kind = .conflicting_flags,
+                .spec = spec,
+                .parent = parent,
+                .token = pair[0],
+                .other_token = pair[1],
+            });
+            return error.InvalidArgs;
+        }
+    }
+
+    if (parsed.positionals.items.len < spec.positionals.min) {
+        const expected = if (parsed.positionals.items.len < spec.positionals.names.len)
+            spec.positionals.names[parsed.positionals.items.len]
+        else
+            "<arg>";
+        setDiag(diag_opt, .{ .kind = .too_few_positionals, .spec = spec, .parent = parent, .token = expected });
+        return error.InvalidArgs;
+    }
+
+    return parsed;
+}
+
+/// Parses shorthand `qpk <script> [args...]` under Invariant 5 (D2 / B1).
+pub fn parseScriptShorthand(
+    allocator: std.mem.Allocator,
+    script_name: []const u8,
+    rest: []const []const u8,
+    diag_opt: ?*Diagnostic,
+) ParseError!Parsed {
+    var parsed: Parsed = .{ .spec = &SHORTHAND_SPEC };
+    errdefer parsed.deinit(allocator);
+    try parsed.positionals.append(allocator, script_name);
+
+    var after_double_dash = false;
+    for (rest) |tok| {
+        if (after_double_dash) {
+            try parsed.passthrough.append(allocator, tok);
+            continue;
+        }
+        if (std.mem.eql(u8, tok, "--")) {
+            after_double_dash = true;
+            continue;
+        }
+        if (isRunFlagToken(tok)) {
+            setDiag(diag_opt, .{ .kind = .misplaced_run_flag, .spec = &SHORTHAND_SPEC, .token = tok });
+            return error.InvalidArgs;
+        }
+        try parsed.passthrough.append(allocator, tok);
+    }
+    return parsed;
+}
+
+fn writeFlagSynopsis(w: anytype, f: Flag) !void {
+    try w.writeAll(" [");
+    try w.writeAll(f.name);
+    if (f.short) |sh| {
+        try w.writeAll("|");
+        try w.writeAll(sh);
+    }
+    switch (f.value) {
+        .none => {},
+        .required => {
+            try w.writeByte(' ');
+            try w.writeAll(if (f.value_hint.len > 0) f.value_hint else "<val>");
+            if (f.repeatable) try w.writeAll("...");
+        },
+        .optional_eq_only => {
+            try w.writeAll("[=");
+            try w.writeAll(if (f.value_hint.len > 0) f.value_hint else "val");
+            try w.writeByte(']');
+        },
+    }
+    try w.writeByte(']');
+}
+
+fn writeSpecLine(w: anytype, parent: ?*const Spec, spec: *const Spec) !void {
+    try w.writeAll("  qpk ");
+    if (parent) |p| {
+        try w.writeAll(p.name);
+        try w.writeByte(' ');
+    }
+    try w.writeAll(spec.name);
+    for (spec.aliases) |a| {
+        try w.writeAll(" | ");
+        try w.writeAll(a);
+    }
+    if (spec.passthrough == .after_script) {
+        for (spec.flags) |f| try writeFlagSynopsis(w, f);
+        for (spec.positionals.names) |pn| {
+            try w.writeByte(' ');
+            try w.writeAll(pn);
+        }
+        try w.writeAll(" [-- args...]");
+    } else {
+        for (spec.positionals.names) |pn| {
+            try w.writeByte(' ');
+            try w.writeAll(pn);
+        }
+        for (spec.flags) |f| try writeFlagSynopsis(w, f);
+    }
+    try w.writeAll("\n    ");
+    try w.writeAll(spec.summary);
+    try w.writeByte('\n');
+    if (spec.extra_help.len > 0) {
+        try w.writeAll(spec.extra_help);
+        try w.writeByte('\n');
+    }
+}
+
+pub fn formatCommandUsageAlloc(allocator: std.mem.Allocator, parent: ?*const Spec, spec: *const Spec) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("Usage:\n");
+    if (spec.sub.len > 0 and !spec.sub_is_optional) {
+        for (spec.sub) |*child| {
+            try writeSpecLine(w, spec, child);
+        }
+    } else {
+        try writeSpecLine(w, parent, spec);
+        for (spec.sub) |*child| {
+            try writeSpecLine(w, spec, child);
+        }
+    }
+    try w.writeAll("Note: a value that starts with `-` must use `--flag=-value`\n");
+    return aw.toOwnedSlice();
+}
+
+pub fn formatGlobalUsageAlloc(allocator: std.mem.Allocator) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("qpk (Quickpack) — Package manager, script runner & runtime updater for Quicksilver\n\nUsage:\n");
+    for (&COMMANDS) |*spec| {
+        if (!spec.show_in_global_help) continue;
+        if (spec.sub.len > 0 and !spec.sub_is_optional) {
+            for (spec.sub) |*child| {
+                try writeSpecLine(w, spec, child);
+            }
+        } else {
+            try writeSpecLine(w, null, spec);
+            for (spec.sub) |*child| {
+                try writeSpecLine(w, spec, child);
+            }
+        }
+    }
+    try writeSpecLine(w, null, &SHORTHAND_SPEC);
+    try w.writeAll("\nNote: a value that starts with `-` must use `--flag=-value`\n");
+    return aw.toOwnedSlice();
+}
+
+pub fn printUsage(allocator: std.mem.Allocator, parent: ?*const Spec, spec: *const Spec) void {
+    const txt = formatCommandUsageAlloc(allocator, parent, spec) catch return;
+    defer allocator.free(txt);
+    std.debug.print("{s}", .{txt});
+}
+
+pub fn printGlobalUsage(allocator: std.mem.Allocator) void {
+    const txt = formatGlobalUsageAlloc(allocator) catch return;
+    defer allocator.free(txt);
+    std.debug.print("{s}", .{txt});
+}
+
+fn formatCmdPrefix(buf: []u8, diag: Diagnostic) []const u8 {
+    if (diag.parent) |p| {
+        if (diag.spec) |s| {
+            return std.fmt.bufPrint(buf, "qpk {s} {s}", .{ p.name, s.name }) catch "qpk";
+        }
+    }
+    if (diag.spec) |s| {
+        if (s.id == .script_shorthand) return "qpk";
+        return std.fmt.bufPrint(buf, "qpk {s}", .{s.name}) catch "qpk";
+    }
+    return "qpk";
+}
+
+pub fn printDiagnostic(allocator: std.mem.Allocator, diag: Diagnostic) void {
+    var pbuf: [128]u8 = undefined;
+    const prefix = formatCmdPrefix(&pbuf, diag);
+    switch (diag.kind) {
+        .none => {},
+        .unknown_flag => std.debug.print("{s}: unknown option '{s}'\n", .{ prefix, diag.token }),
+        .missing_value => std.debug.print("{s}: option '{s}' requires a value (a value starting with '-' must use {s}=-value)\n", .{ prefix, diag.token, diag.token }),
+        .empty_value => std.debug.print("{s}: option '{s}=' requires a non-empty value\n", .{ prefix, diag.token }),
+        .unexpected_value => std.debug.print("{s}: option '{s}' does not take a value\n", .{ prefix, diag.token }),
+        .repeated_flag => std.debug.print("{s}: option '{s}' may not be repeated\n", .{ prefix, diag.token }),
+        .conflicting_flags => std.debug.print("{s}: options '{s}' and '{s}' cannot be used together\n", .{ prefix, diag.token, diag.other_token }),
+        .too_few_positionals => std.debug.print("{s}: missing required argument {s}\n", .{ prefix, diag.token }),
+        .too_many_positionals => {
+            if (diag.optional_eq_hint_flag) |opt_flag| {
+                std.debug.print("{s}: unexpected extra argument '{s}' (use {s}={s})\n", .{ prefix, diag.token, opt_flag, diag.token });
+            } else {
+                std.debug.print("{s}: unexpected extra argument '{s}'\n", .{ prefix, diag.token });
+            }
+        },
+        .unexpected_double_dash => std.debug.print("{s}: unexpected '--' (command takes no pass-through arguments)\n", .{prefix}),
+        .misplaced_run_flag => std.debug.print("{s}: '{s}' is a qpk flag; put qpk flags before the script name, or put `--` before arguments meant for the script\n", .{ prefix, diag.token }),
+        .missing_subcommand => std.debug.print("{s}: missing subcommand\n", .{prefix}),
+        .unknown_subcommand => std.debug.print("{s}: unknown subcommand '{s}'\n", .{ prefix, diag.token }),
+    }
+    if (diag.spec) |s| {
+        printUsage(allocator, diag.parent, s);
+    }
+}
+
+// ============================================================================
+// Table-driven parser guard tests (design.md Proof 1)
+// ============================================================================
+
+fn testLeafSpec(allocator: std.mem.Allocator, spec: *const Spec) !void {
+    // 1. Unknown flag `--bogus` is refused on every spec.
+    {
+        var diag: Diagnostic = .{};
+        try std.testing.expectError(error.InvalidArgs, parse(allocator, spec, &.{"--bogus"}, &diag));
+        try std.testing.expectEqual(DiagKind.unknown_flag, diag.kind);
+    }
+
+    // 2. `--help` gives `help = true` on every spec (except `help` itself which has 0 args).
+    if (spec.id != .help) {
+        var p = try parse(allocator, spec, &.{"--help"}, null);
+        defer p.deinit(allocator);
+        try std.testing.expect(p.help);
+
+        var p_short = try parse(allocator, spec, &.{"-h"}, null);
+        defer p_short.deinit(allocator);
+        try std.testing.expect(p_short.help);
+    }
+
+    // Build minimum required positionals so flag/repeat tests isolate the flag rule.
+    var min_pos: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer min_pos.deinit(allocator);
+    for (0..spec.positionals.min) |_| {
+        try min_pos.append(allocator, "arg");
+    }
+
+    // 3. Every value flag: missing value at end, followed by `--x`, and `--flag=-x` accepted.
+    for (spec.flags) |f| {
+        if (f.value == .required) {
+            // Missing at end.
+            {
+                var toks: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer toks.deinit(allocator);
+                if (spec.passthrough != .after_script) try toks.appendSlice(allocator, min_pos.items);
+                try toks.append(allocator, f.name);
+                var diag: Diagnostic = .{};
+                try std.testing.expectError(error.InvalidArgs, parse(allocator, spec, toks.items, &diag));
+                try std.testing.expectEqual(DiagKind.missing_value, diag.kind);
+            }
+            // Followed by `--x`.
+            {
+                var toks: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer toks.deinit(allocator);
+                try toks.appendSlice(allocator, &.{ f.name, "--x" });
+                try toks.appendSlice(allocator, min_pos.items);
+                var diag: Diagnostic = .{};
+                try std.testing.expectError(error.InvalidArgs, parse(allocator, spec, toks.items, &diag));
+                try std.testing.expectEqual(DiagKind.missing_value, diag.kind);
+            }
+            // `--flag=-x` accepted with value `-x`.
+            {
+                var toks: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer toks.deinit(allocator);
+                const eq_tok = try std.fmt.allocPrint(allocator, "{s}=-x", .{f.name});
+                defer allocator.free(eq_tok);
+                try toks.append(allocator, eq_tok);
+                try toks.appendSlice(allocator, min_pos.items);
+                var p = try parse(allocator, spec, toks.items, null);
+                defer p.deinit(allocator);
+                try std.testing.expectEqualStrings("-x", p.get(f.name).?);
+            }
+            // `--flag -x` refused as missing value.
+            {
+                var toks: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer toks.deinit(allocator);
+                try toks.appendSlice(allocator, &.{ f.name, "-x" });
+                try toks.appendSlice(allocator, min_pos.items);
+                var diag: Diagnostic = .{};
+                try std.testing.expectError(error.InvalidArgs, parse(allocator, spec, toks.items, &diag));
+                try std.testing.expectEqual(DiagKind.missing_value, diag.kind);
+            }
+        }
+
+        // 4. Every non-repeatable flag twice is refused.
+        if (!f.repeatable) {
+            var toks: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer toks.deinit(allocator);
+            switch (f.value) {
+                .none => try toks.appendSlice(allocator, &.{ f.name, f.name }),
+                .required => try toks.appendSlice(allocator, &.{ f.name, "a", f.name, "b" }),
+                .optional_eq_only => {
+                    const a = try std.fmt.allocPrint(allocator, "{s}=a", .{f.name});
+                    defer allocator.free(a);
+                    const b = try std.fmt.allocPrint(allocator, "{s}=b", .{f.name});
+                    defer allocator.free(b);
+                    try toks.appendSlice(allocator, &.{ a, b });
+                    try toks.appendSlice(allocator, min_pos.items);
+                    var diag: Diagnostic = .{};
+                    try std.testing.expectError(error.InvalidArgs, parse(allocator, spec, toks.items, &diag));
+                    try std.testing.expectEqual(DiagKind.repeated_flag, diag.kind);
+                    continue;
+                },
+            }
+            try toks.appendSlice(allocator, min_pos.items);
+            var diag: Diagnostic = .{};
+            try std.testing.expectError(error.InvalidArgs, parse(allocator, spec, toks.items, &diag));
+            try std.testing.expectEqual(DiagKind.repeated_flag, diag.kind);
+        }
+
+        // 5. `optional_eq_only` accepts bare form (`null`) and `=val` form (`"val"`), refuses space form if max==0.
+        if (f.value == .optional_eq_only) {
+            {
+                var p = try parse(allocator, spec, &.{f.name}, null);
+                defer p.deinit(allocator);
+                try std.testing.expect(p.has(f.name));
+                try std.testing.expect(p.get(f.name) == null);
+            }
+            {
+                const eq_tok = try std.fmt.allocPrint(allocator, "{s}=out.md", .{f.name});
+                defer allocator.free(eq_tok);
+                var p = try parse(allocator, spec, &.{eq_tok}, null);
+                defer p.deinit(allocator);
+                try std.testing.expect(p.has(f.name));
+                try std.testing.expectEqualStrings("out.md", p.get(f.name).?);
+            }
+            if (spec.positionals.max != null and spec.positionals.max.? == 0) {
+                var diag: Diagnostic = .{};
+                try std.testing.expectError(error.InvalidArgs, parse(allocator, spec, &.{ f.name, "out.md" }, &diag));
+                try std.testing.expectEqual(DiagKind.too_many_positionals, diag.kind);
+                try std.testing.expectEqualStrings(f.name, diag.optional_eq_hint_flag.?);
+            }
+        }
+    }
+
+    // 6. Conflicting flag pairs are refused.
+    for (spec.conflicts) |pair| {
+        var toks: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer toks.deinit(allocator);
+        try toks.appendSlice(allocator, &.{ pair[0], pair[1] });
+        try toks.appendSlice(allocator, min_pos.items);
+        var diag: Diagnostic = .{};
+        try std.testing.expectError(error.InvalidArgs, parse(allocator, spec, toks.items, &diag));
+        try std.testing.expectEqual(DiagKind.conflicting_flags, diag.kind);
+    }
+
+    // 7. max + 1 positionals is refused when max is bounded and not `after_script`.
+    if (spec.passthrough != .after_script) {
+        if (spec.positionals.max) |max_pos| {
+            var toks: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer toks.deinit(allocator);
+            for (0..max_pos + 1) |_| {
+                try toks.append(allocator, "pos");
+            }
+            var diag: Diagnostic = .{};
+            try std.testing.expectError(error.InvalidArgs, parse(allocator, spec, toks.items, &diag));
+            try std.testing.expectEqual(DiagKind.too_many_positionals, diag.kind);
+        }
+    }
+
+    // 8. `--` is refused where passthrough is `.none`.
+    if (spec.passthrough == .none) {
+        var diag: Diagnostic = .{};
+        try std.testing.expectError(error.InvalidArgs, parse(allocator, spec, &.{"--"}, &diag));
+        try std.testing.expectEqual(DiagKind.unexpected_double_dash, diag.kind);
+    }
+}
+
+test "cli_args: table-driven guard over every spec in COMMANDS (including nested)" {
+    const alloc = std.testing.allocator;
+    for (&COMMANDS) |*spec| {
+        if (spec.sub.len > 0) {
+            for (spec.sub) |*child| {
+                try testLeafSpec(alloc, child);
+            }
+            if (spec.sub_is_optional) {
+                try testLeafSpec(alloc, spec);
+            }
+        } else {
+            try testLeafSpec(alloc, spec);
+        }
+    }
+}
+
+test "cli_args: D2 pass-through rule on run and script shorthand" {
+    const alloc = std.testing.allocator;
+    const run_spec = lookupCommand("run").?;
+
+    // Valid: qpk flags before script, arbitrary flags after script, qpk flag after `--`.
+    {
+        var p = try parse(alloc, run_spec, &.{ "--endpoint", "cuda", "--recipe", "a.yaml", "--recipe", "b.yaml", "serve", "--port", "8080", "--", "--device", "0" }, null);
+        defer p.deinit(alloc);
+        try std.testing.expectEqualStrings("cuda", p.get("--endpoint").?);
+        const recs = try p.getAllAlloc(alloc, "--recipe");
+        defer alloc.free(recs);
+        try std.testing.expectEqual(@as(usize, 2), recs.len);
+        try std.testing.expectEqualStrings("serve", p.positional(0).?);
+        try std.testing.expectEqual(@as(usize, 4), p.passthrough.items.len);
+        try std.testing.expectEqualStrings("--port", p.passthrough.items[0]);
+        try std.testing.expectEqualStrings("8080", p.passthrough.items[1]);
+        try std.testing.expectEqualStrings("--device", p.passthrough.items[2]);
+        try std.testing.expectEqualStrings("0", p.passthrough.items[3]);
+    }
+
+    // Refused: qpk run flag after script without `--`.
+    for ([_][]const u8{ "--endpoint", "--device", "--recipe", "--endpoint=cuda", "--device=0", "--recipe=r.yaml" }) |bad_tok| {
+        var diag: Diagnostic = .{};
+        try std.testing.expectError(error.InvalidArgs, parse(alloc, run_spec, &.{ "serve", bad_tok }, &diag));
+        try std.testing.expectEqual(DiagKind.misplaced_run_flag, diag.kind);
+
+        var sdiag: Diagnostic = .{};
+        try std.testing.expectError(error.InvalidArgs, parseScriptShorthand(alloc, "serve", &.{bad_tok}, &sdiag));
+        try std.testing.expectEqual(DiagKind.misplaced_run_flag, sdiag.kind);
+    }
+
+    // Shorthand with `--` forwards qpk flag names to script verbatim.
+    {
+        var p = try parseScriptShorthand(alloc, "serve", &.{ "--", "--device", "0" }, null);
+        defer p.deinit(alloc);
+        try std.testing.expectEqualStrings("serve", p.positional(0).?);
+        try std.testing.expectEqual(@as(usize, 2), p.passthrough.items.len);
+        try std.testing.expectEqualStrings("--device", p.passthrough.items[0]);
+        try std.testing.expectEqualStrings("0", p.passthrough.items[1]);
+    }
+
+    // `--help` after script goes to script; `--help` before script triggers help.
+    {
+        var p1 = try parse(alloc, run_spec, &.{ "serve", "--help" }, null);
+        defer p1.deinit(alloc);
+        try std.testing.expect(!p1.help);
+        try std.testing.expectEqual(@as(usize, 1), p1.passthrough.items.len);
+        try std.testing.expectEqualStrings("--help", p1.passthrough.items[0]);
+
+        var p2 = try parse(alloc, run_spec, &.{ "--endpoint", "cpu", "--help" }, null);
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.help);
+    }
+}
+
+test "cli_args: scan -- allows paths starting with dash" {
+    const alloc = std.testing.allocator;
+    const scan_spec = lookupCommand("scan").?;
+    var p = try parse(alloc, scan_spec, &.{ "--", "-weird", "--help" }, null);
+    defer p.deinit(alloc);
+    try std.testing.expect(!p.help);
+    try std.testing.expectEqual(@as(usize, 2), p.positionals.items.len);
+    try std.testing.expectEqualStrings("-weird", p.positionals.items[0]);
+    try std.testing.expectEqualStrings("--help", p.positionals.items[1]);
+}
+
+test "cli_args: generated global usage contains every command and --flag=-value note" {
+    const alloc = std.testing.allocator;
+    const txt = try formatGlobalUsageAlloc(alloc);
+    defer alloc.free(txt);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "--flag=-value") != null);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "qpk clean") != null);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "qpk scan") != null);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "qpk licenses") != null);
+    try std.testing.expect(std.mem.indexOf(u8, txt, "qpk <script>") != null);
+}

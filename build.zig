@@ -1179,6 +1179,42 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    const qst_serve_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickstream/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
+    });
+    const quickserve_mod = b.addModule("quickserve", .{
+        .root_source_file = b.path("packages/quickserve/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "quickstream", .module = qst_serve_mod },
+        },
+    });
+    const quickserve_exe_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickserve/src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickserve", .module = quickserve_mod },
+            .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "quickstream", .module = qst_serve_mod },
+        },
+    });
+    const quickserve_exe = b.addExecutable(.{
+        .name = "quickserve",
+        .root_module = quickserve_exe_mod,
+    });
+    const install_quickserve = b.addInstallArtifact(quickserve_exe, .{});
+    b.step("quickserve", "Build and install the quickserve OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
     const qdev_mod = core.quickdevice;
 
     // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickformats + quickquant + quickpack + quickstream + quickengine + quickdevice.
@@ -1801,6 +1837,69 @@ pub fn build(b: *std.Build) void {
     const qe_tsan_step = b.step("quickengine-tsan-test", "Run quickengine ModelRegistry lifecycle tests under ThreadSanitizer");
     qe_tsan_step.dependOn(&b.addRunArtifact(qe_tsan_tests).step);
 
+    const qs_serve_unit_tests = b.addTest(.{
+        .name = "quickserve-unit-test",
+        .root_module = quickserve_mod,
+    });
+    const qs_serve_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickserve/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickserve", .module = quickserve_mod },
+            .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "quickstream", .module = qst_serve_mod },
+        },
+    });
+    const qs_serve_tests = b.addTest(.{
+        .name = "quickserve-test",
+        .root_module = qs_serve_test_mod,
+    });
+    const qs_serve_test_step = b.step("quickserve-test", "Run headless CPU unit and loopback HTTP tests for quickserve");
+    qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_unit_tests).step);
+    qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_tests).step);
+    test_step.dependOn(qs_serve_test_step);
+
+    const qs_serve_tsan_qst_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickstream/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = core_tsan.fsopen },
+        },
+    });
+    const qs_serve_tsan_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickserve/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "quickengine", .module = qe_tsan_mod },
+            .{ .name = "quickstream", .module = qs_serve_tsan_qst_mod },
+        },
+    });
+    const qs_serve_tsan_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickserve/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "quickserve", .module = qs_serve_tsan_mod },
+            .{ .name = "quickengine", .module = qe_tsan_mod },
+            .{ .name = "quickstream", .module = qs_serve_tsan_qst_mod },
+        },
+    });
+    const qs_serve_tsan_tests = b.addTest(.{
+        .name = "quickserve-tsan-test",
+        .root_module = qs_serve_tsan_test_mod,
+    });
+    b.step("quickserve-tsan-test", "Run quickserve concurrency tests under ThreadSanitizer").dependOn(&b.addRunArtifact(qs_serve_tsan_tests).step);
+
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
     qdev_test_step.dependOn(&b.addRunArtifact(cabi_error_unit_tests).step);
     {
@@ -2000,6 +2099,7 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/rope_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf04_hooks.qkh.hpp"));
@@ -2019,6 +2119,8 @@ pub fn build(b: *std.Build) void {
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x1_x5_extensions.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x8_x17_extensions.qkh.hpp"));
     run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp"));
+    run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/nax_bf16_epilogues.qkh.hpp"));
 
     const kg_fusion_generated_test_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
@@ -2071,6 +2173,9 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "smoke_rope_empty_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_gemm_i8_b256f_bf16_metal.metal"));
     run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_nt_bf16_metal.metal"));
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_q4_g64_bf16_metal.metal"));
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_int8_gemm_hint4l_g16_bf16_metal.metal"));
+    run_kg_fusion_zo.addFileArg(gen_dev_dir.path(b, "nax_bf16_gemm_q4_g64_residual_bf16_metal.metal"));
     _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
     const kg_fusion_cpp_mod = b.createModule(.{
@@ -2349,6 +2454,9 @@ pub fn build(b: *std.Build) void {
     kg_nax_int8_mod.addAnonymousImport("nax_int8_k_fold_hooks.qkh.hpp", .{
         .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"),
     });
+    kg_nax_int8_mod.addAnonymousImport("nax_int8_hint_loaders.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_hint_loaders.qkh.hpp"),
+    });
     kg_nax_int8_mod.addAnonymousImport("nax_int8_epilogues.qkh.hpp", .{
         .root_source_file = b.path("packages/groups/nax_int8/kernels/nax_int8_epilogues.qkh.hpp"),
     });
@@ -2377,6 +2485,12 @@ pub fn build(b: *std.Build) void {
     });
     kg_nax_bf16_mod.addAnonymousImport("nax_bf16_matmul_core.qkh.hpp", .{
         .root_source_file = b.path("packages/groups/nax_bf16/kernels/nax_bf16_matmul_core.qkh.hpp"),
+    });
+    kg_nax_bf16_mod.addAnonymousImport("nax_bf16_mlx_affine_loaders.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_bf16/kernels/nax_bf16_mlx_affine_loaders.qkh.hpp"),
+    });
+    kg_nax_bf16_mod.addAnonymousImport("nax_bf16_epilogues.qkh.hpp", .{
+        .root_source_file = b.path("packages/groups/nax_bf16/kernels/nax_bf16_epilogues.qkh.hpp"),
     });
     kg_nax_bf16_mod.addAnonymousImport("backends.tsv", .{
         .root_source_file = b.path("packages/groups/nax_bf16/backends.tsv"),

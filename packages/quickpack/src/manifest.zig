@@ -428,24 +428,6 @@ pub fn normalizeEndpointAlloc(allocator: Allocator, raw: []const u8) ![]u8 {
     return lower;
 }
 
-/// Determines active endpoint from:
-/// 1. `explicit` (CLI `--endpoint`)
-/// 2. `env_endpoint` (`QUICKSILVER_ENDPOINT` resolved once at CLI startup via `qsenv`)
-/// 3. Host default (`metal` on macOS, `cpu` otherwise).
-pub fn detectActiveEndpointAlloc(
-    allocator: Allocator,
-    explicit: ?[]const u8,
-    env_endpoint: ?[]const u8,
-) ![]u8 {
-    if (explicit) |ep| {
-        if (ep.len > 0) return normalizeEndpointAlloc(allocator, ep);
-    }
-    if (env_endpoint) |ep| {
-        if (ep.len > 0) return normalizeEndpointAlloc(allocator, ep);
-    }
-    return allocator.dupe(u8, defaultHostEndpoint());
-}
-
 pub fn parseEntrypointsMap(a: Allocator, src_map: *const qsyaml.Map, dst: *EntrypointMap) !void {
     var it = src_map.entries.iterator();
     while (it.next()) |kv| {

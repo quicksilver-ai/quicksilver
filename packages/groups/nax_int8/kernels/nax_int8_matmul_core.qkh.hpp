@@ -53,10 +53,22 @@ struct NaxMatmulDispatch<false, false> {
     }
 
     template <typename Binding>
-    static constexpr qs_u32 smem_bytes() {
+    static constexpr qs_u32 scale_smem_bytes() {
         return Binding::k_fold_t::uses_smem
             ? ((eff_sg_b<Binding>() * (Binding::Tile::BM + (Binding::k_fold_t::uses_w_scales ? Binding::Tile::BN : 0u)) * 4u + 15u) & ~15u)
             : 16u;
+    }
+
+    template <typename Binding>
+    static constexpr qs_u32 tgp_staging_smem_bytes() {
+        return Binding::weight_t::uses_tgp_staging
+            ? ((2u * (Binding::Tile::BM + Binding::Tile::BN) * (Binding::weight_t::tgp_bk + 16u) + 15u) & ~15u)
+            : 0u;
+    }
+
+    template <typename Binding>
+    static constexpr qs_u32 smem_bytes() {
+        return scale_smem_bytes<Binding>() + tgp_staging_smem_bytes<Binding>();
     }
 
     template <typename Binding, typename Bindings, typename Params>
@@ -76,8 +88,8 @@ struct NaxMatmulDispatch<false, false> {
 
         QS_STATIC_ASSERT(ActLoader::is_direct_tensor && !ActLoader::uses_tgp_staging,
                          "NaxMatmulDispatch<false, false> requires direct ActLoader");
-        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum == T::FG),
-                         "NaxMatmulDispatch<false, false> requires direct WeightLoader with k_quantum == FG");
+        QS_STATIC_ASSERT((WeightLoader::is_direct_tensor != WeightLoader::uses_tgp_staging) && (WeightLoader::k_quantum == T::FG),
+                         "NaxMatmulDispatch<false, false> requires direct or TGP-staged WeightLoader with k_quantum == FG");
 
         constexpr qs_u32 BM = T::BM;
         constexpr qs_u32 BN = T::BN;
@@ -157,6 +169,151 @@ struct NaxMatmulDispatch<false, false> {
         const size_t kb0 = (SPLIT == 1u) ? 0ul : ((size_t)ks * (size_t)NB);
         const size_t k_slice_off = (size_t)ks * (size_t)KL;
 
+        if constexpr (WeightLoader::uses_tgp_staging) {
+            constexpr qs_u32 BK = WeightLoader::tgp_bk;
+            constexpr qs_u32 BK_PAD = BK + 16u;
+            constexpr qs_u32 STEPS = FG / BK;
+            QS_STATIC_ASSERT(BK >= 32u && (BK % 16u) == 0u && (FG % BK) == 0u,
+                             "TGP-staged WeightLoader requires tgp_bk >= 32, multiple of 16, dividing FG");
+            QS_STATIC_ASSERT(smem_bytes<Binding>() <= 16384u,
+                             "TGP-staged NAX matmul must keep static threadgroup memory <= 16 KiB");
+
+            threadgroup float* sx = reinterpret_cast<threadgroup float*>(smem);
+            threadgroup float* sw = KFold::uses_w_scales ? (sx + SG_B * BM) : sx;
+            threadgroup int8_t* a_tg0 = reinterpret_cast<threadgroup int8_t*>(smem + scale_smem_bytes<Binding>());
+            threadgroup int8_t* a_tg1 = a_tg0 + (BM * BK_PAD);
+            threadgroup int8_t* w_tg0 = a_tg1 + (BM * BK_PAD);
+            threadgroup int8_t* w_tg1 = w_tg0 + (BN * BK_PAD);
+
+            using a_tgp_tensor = metal::tensor<threadgroup int8_t, metal::extents<int, (int)BK, (int)BM>, metal::tensor_inline>;
+            using b_tgp_tensor = metal::tensor<threadgroup int8_t, metal::extents<int, (int)BK, (int)BN>, metal::tensor_inline>;
+            constexpr auto desc_m = matmul2d_descriptor((int)BM, (int)BN, (int)BK, false, true, false, matmul2d_descriptor::mode::multiply);
+            constexpr auto desc_a = matmul2d_descriptor((int)BM, (int)BN, (int)BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc_m, execution_simdgroups<(int)NSG>> op_m;
+            matmul2d<desc_a, execution_simdgroups<(int)NSG>> op_a;
+
+            a_tgp_tensor a0(a_tg0, metal::extents<int, (int)BK, (int)BM>(), metal::array<int, 2>({1, (int)BK_PAD}));
+            b_tgp_tensor b0(w_tg0, metal::extents<int, (int)BK, (int)BN>(), metal::array<int, 2>({1, (int)BK_PAD}));
+            auto c0 = op_m.template get_destination_cooperative_tensor<a_tgp_tensor, b_tgp_tensor, int32_t>();
+
+            bool over = false;
+            const ulong hm = qs_mpp_held_mask<(int)CAP>(c0, over);
+            const ulong full_mask = (CAP == 64u) ? ~0ul : ((1ul << CAP) - 1ul);
+            const bool all_held = (hm == full_mask);
+
+            float acc[CAP];
+#pragma clang loop unroll(full)
+            for (qs_u32 i = 0u; i < CAP; ++i) acc[i] = 0.0f;
+
+            ushort rn_pack[CAP];
+#pragma clang loop unroll(full)
+            for (qs_u32 i = 0u; i < CAP; ++i) rn_pack[i] = 0u;
+            if (all_held) {
+#pragma clang loop unroll(full)
+                for (short i = 0; i < (short)CAP; ++i) {
+                    const auto ids = c0.get_multidimensional_index(i);
+                    rn_pack[i] = ushort((((int)ids[1]) << 8) | ((int)ids[0]));
+                }
+            } else {
+#pragma clang loop unroll(full)
+                for (short i = 0; i < (short)CAP; ++i) {
+                    if (((hm >> i) & 1ul) != 0ul) {
+                        const auto ids = c0.get_multidimensional_index(i);
+                        rn_pack[i] = ushort((((int)ids[1]) << 8) | ((int)ids[0]));
+                    }
+                }
+            }
+
+            const size_t nb_total = (CK > 0u) ? (size_t)(CK / FG) : (size_t)((qs_u32)K / FG);
+            const int nsl_total = NB * (int)STEPS;
+            if (nsl_total > 0) {
+                if constexpr (KFold::uses_smem) {
+                    const int cnt0 = (NB < (int)SG_B) ? NB : (int)SG_B;
+                    if constexpr (WeightLoader::has_inline_w_scales) {
+                        KFold::template stage_scales_inline<BM, BN, SG_B, NT>(b, M, N, nb_total, sx, sw, tid, kb0, 0, cnt0, m0, n0);
+                    } else {
+                        KFold::template stage_scales<BM, BN, SG_B, NT>(b, M, N, sx, sw, tid, kb0, 0, cnt0, m0, n0);
+                    }
+                }
+                ActLoader::template stage_tgp<BM, BK, BK_PAD, NT>(b, a_tg0, tid, m0, k_slice_off, M, K);
+                WeightLoader::template stage_tgp<BN, BK, BK_PAD, NT>(b, p, w_tg0, tid, n0, k_slice_off, N, K);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (int g0 = 0; g0 < NB; g0 += (int)SG_B) {
+                    const int rem = NB - g0;
+                    const int cnt = (rem < (int)SG_B) ? rem : (int)SG_B;
+                    if (g0 > 0) {
+                        if constexpr (KFold::uses_smem) {
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if constexpr (WeightLoader::has_inline_w_scales) {
+                                KFold::template stage_scales_inline<BM, BN, SG_B, NT>(b, M, N, nb_total, sx, sw, tid, kb0, g0, cnt, m0, n0);
+                            } else {
+                                KFold::template stage_scales<BM, BN, SG_B, NT>(b, M, N, sx, sw, tid, kb0, g0, cnt, m0, n0);
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                        }
+                    }
+                    for (int blk = 0; blk < cnt; ++blk) {
+                        const int g = g0 + blk;
+                        for (int st = 0; st < (int)STEPS; ++st) {
+                            const int sl = g * (int)STEPS + st;
+                            threadgroup int8_t* a_cur = ((sl & 1) == 0) ? a_tg0 : a_tg1;
+                            threadgroup int8_t* a_nxt = ((sl & 1) == 0) ? a_tg1 : a_tg0;
+                            threadgroup int8_t* w_cur = ((sl & 1) == 0) ? w_tg0 : w_tg1;
+                            threadgroup int8_t* w_nxt = ((sl & 1) == 0) ? w_tg1 : w_tg0;
+                            a_tgp_tensor sA(a_cur, metal::extents<int, (int)BK, (int)BM>(), metal::array<int, 2>({1, (int)BK_PAD}));
+                            b_tgp_tensor sB(w_cur, metal::extents<int, (int)BK, (int)BN>(), metal::array<int, 2>({1, (int)BK_PAD}));
+                            if (st == 0) {
+                                op_m.run(sA, sB, c0);
+                            } else {
+                                op_a.run(sA, sB, c0);
+                            }
+                            if (sl + 1 < nsl_total) {
+                                const size_t k_nxt = k_slice_off + (size_t)(sl + 1) * (size_t)BK;
+                                ActLoader::template stage_tgp<BM, BK, BK_PAD, NT>(b, a_nxt, tid, m0, k_nxt, M, K);
+                                WeightLoader::template stage_tgp<BN, BK, BK_PAD, NT>(b, p, w_nxt, tid, n0, k_nxt, N, K);
+                                threadgroup_barrier(mem_flags::mem_threadgroup);
+                            }
+                        }
+                        if constexpr (KFold::uses_smem) {
+                            const threadgroup float* sxb = sx + blk * (int)BM;
+                            const threadgroup float* swb = KFold::uses_w_scales ? (sw + blk * (int)BN) : sxb;
+                            if (all_held) {
+#pragma clang loop unroll(full)
+                                for (short i = 0; i < (short)CAP; ++i) {
+                                    acc[i] = KFold::fold_elem(acc[i], float(c0[i]), sxb, swb, (int)(rn_pack[i] >> 8), (int)(rn_pack[i] & 0xffu));
+                                }
+                            } else {
+#pragma clang loop unroll(full)
+                                for (short i = 0; i < (short)CAP; ++i) {
+                                    if (((hm >> i) & 1ul) != 0ul) {
+                                        acc[i] = KFold::fold_elem(acc[i], float(c0[i]), sxb, swb, (int)(rn_pack[i] >> 8), (int)(rn_pack[i] & 0xffu));
+                                    }
+                                }
+                            }
+                        } else {
+                            if (all_held) {
+#pragma clang loop unroll(full)
+                                for (short i = 0; i < (short)CAP; ++i) {
+                                    const float sv = KFold::load_scale_prod(b, p, m0 + (int)(rn_pack[i] >> 8), n0 + (int)(rn_pack[i] & 0xffu), kb0 + (size_t)g, nb_total);
+                                    acc[i] = metal::fma(float(c0[i]), sv, acc[i]);
+                                }
+                            } else {
+#pragma clang loop unroll(full)
+                                for (short i = 0; i < (short)CAP; ++i) {
+                                    if (((hm >> i) & 1ul) != 0ul) {
+                                        const float sv = KFold::load_scale_prod(b, p, m0 + (int)(rn_pack[i] >> 8), n0 + (int)(rn_pack[i] & 0xffu), kb0 + (size_t)g, nb_total);
+                                        acc[i] = metal::fma(float(c0[i]), sv, acc[i]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Store::template store_tile<BM, BN, CAP>(op_m, a0, b0, acc, rn_pack, hm, all_held, over, b, M, N, m0, n0, rows, cols, ks);
+        } else {
         auto tA = ActLoader::make_tensor(b, m0, k_slice_off, rows, KL, K);
         auto tB = WeightLoader::make_tensor(b, n0, k_slice_off, cols, KL, K);
 
@@ -342,6 +499,7 @@ struct NaxMatmulDispatch<false, false> {
         }
 
         Store::template store_tile<BM, BN, CAP>(op, a0, b0, acc, rn_pack, hm, all_held, over, b, M, N, m0, n0, rows, cols, ks);
+        }
 #else
         (void)b;
         (void)p;

@@ -11,16 +11,19 @@ const fusion = @import("quickgroup_fusion");
 
 pub const NAX_INT8_MATMUL_CORE_HEADER: []const u8 = "nax_int8/nax_int8_matmul_core.qkh.hpp";
 pub const NAX_INT8_K_FOLD_HOOKS_HEADER: []const u8 = "nax_int8/nax_int8_k_fold_hooks.qkh.hpp";
+pub const NAX_INT8_HINT_LOADERS_HEADER: []const u8 = "nax_int8/nax_int8_hint_loaders.qkh.hpp";
 pub const NAX_INT8_EPILOGUES_HEADER: []const u8 = "nax_int8/nax_int8_epilogues.qkh.hpp";
 
 pub const KERNEL_HEADERS = [_][]const u8{
     NAX_INT8_MATMUL_CORE_HEADER,
     NAX_INT8_K_FOLD_HOOKS_HEADER,
+    NAX_INT8_HINT_LOADERS_HEADER,
     NAX_INT8_EPILOGUES_HEADER,
 };
 
 pub const NAX_INT8_MATMUL_CORE_SOURCE: []const u8 = @embedFile("nax_int8_matmul_core.qkh.hpp");
 pub const NAX_INT8_K_FOLD_HOOKS_SOURCE: []const u8 = @embedFile("nax_int8_k_fold_hooks.qkh.hpp");
+pub const NAX_INT8_HINT_LOADERS_SOURCE: []const u8 = @embedFile("nax_int8_hint_loaders.qkh.hpp");
 pub const NAX_INT8_EPILOGUES_SOURCE: []const u8 = @embedFile("nax_int8_epilogues.qkh.hpp");
 pub const BACKENDS_TSV_SOURCE: []const u8 = @embedFile("backends.tsv");
 
@@ -30,6 +33,9 @@ pub const node_bf16_dense_act_loader = fusion.graphs.node_bf16_dense_act_loader;
 pub const node_int8_tile_weight_loader = fusion.graphs.node_int8_tile_weight_loader;
 pub const node_w8a16_int8_weight_loader = fusion.graphs.node_w8a16_int8_weight_loader;
 pub const node_int8_paired_gate_up_loader = fusion.graphs.node_int8_paired_gate_up_loader;
+pub const node_hint4l_g16_tgp_weight_loader = fusion.graphs.node_hint4l_g16_tgp_weight_loader;
+pub const node_hint8_packed_tgp_weight_loader = fusion.graphs.node_hint8_packed_tgp_weight_loader;
+pub const node_hint8_inline_scale_fold = fusion.graphs.node_hint8_inline_scale_fold;
 pub const node_b256f_scale_fold = fusion.graphs.node_b256f_scale_fold;
 pub const node_row_scale_fold = fusion.graphs.node_row_scale_fold;
 pub const node_b256f_paired_scale_fold = fusion.graphs.node_b256f_paired_scale_fold;
@@ -60,12 +66,15 @@ pub const NAX_INT8_SINGLE_GRAPHS = [_]fusion.tree.Graph{
     fusion.graphs.graph_nax_gemm_i8_narrow_m16_bn32_xsbm_bf16,
     fusion.graphs.graph_nax_w8a16_b256f_bf16,
     fusion.graphs.graph_nax_w8a16_b256f_bn32_ks4_bf16,
+    fusion.graphs.graph_nax_int8_gemm_hint4l_g16_bf16,
+    fusion.graphs.graph_nax_int8_gemm_hint8_packed_bf16,
 };
 
 test "quickgroup-nax-int8: kernel headers have SPDX, zero hardcoded operand pointers, and real slot policy traits" {
     const sources = [_][]const u8{
         NAX_INT8_MATMUL_CORE_SOURCE,
         NAX_INT8_K_FOLD_HOOKS_SOURCE,
+        NAX_INT8_HINT_LOADERS_SOURCE,
         NAX_INT8_EPILOGUES_SOURCE,
     };
     for (sources) |src| {
@@ -96,9 +105,18 @@ test "quickgroup-nax-int8: kernel headers have SPDX, zero hardcoded operand poin
     try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_K_FOLD_HOOKS_SOURCE, "QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;") != null);
     try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_K_FOLD_HOOKS_SOURCE, "QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;") != null);
 
-    // backends.tsv declares all three kernel headers.
+    // Swappable in-TGP quant weight loaders expose uses_tgp_staging=true and reuse single-owner LUT.
+    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "struct Hint4lG16TgpWeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "struct Hint8PackedTgpWeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "struct Hint8InlineScaleFold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "QS_STATIC_CONSTEXPR bool is_direct_tensor = false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "qs_hint4_lut_g16") != null);
+
+    // backends.tsv declares all four kernel headers.
     try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_matmul_core.qkh.hpp\tmetal\tprecise\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_k_fold_hooks.qkh.hpp\tmetal\tprecise\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_hint_loaders.qkh.hpp\tmetal\tprecise\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_epilogues.qkh.hpp\tmetal,cuda,hip,rdna4_hsa\tprecise\n") != null);
 }
 
@@ -134,8 +152,12 @@ test "quickgroup-nax-int8: all NAX INT8 graphs bind .act source_loader, use nax_
         const first_buf = abi.buffers[0].name;
         try std.testing.expect(std.mem.eql(u8, first_buf, "x_q") or std.mem.eql(u8, first_buf, "x_rot"));
         const second_buf = abi.buffers[1].name;
-        try std.testing.expect(std.mem.eql(u8, second_buf, "w_q") or std.mem.eql(u8, second_buf, "w_gu"));
+        try std.testing.expect(std.mem.eql(u8, second_buf, "w_q") or std.mem.eql(u8, second_buf, "w_gu") or std.mem.eql(u8, second_buf, "w_packed"));
     }
+
+    // Swappable in-TGP HINT4L_G16 and HINT8_H256 graphs belong to KernelGroup.nax_int8.
+    try std.testing.expectEqual(fusion.contract.KernelGroup.nax_int8, fusion.graphs.graphGroup("nax_int8_gemm_hint4l_g16_bf16"));
+    try std.testing.expectEqual(fusion.contract.KernelGroup.nax_int8, fusion.graphs.graphGroup("nax_int8_gemm_hint8_packed_bf16"));
 
     // Two-stage Split-K graph stage 1 also binds .act and uses nax_int8/ headers.
     const s1 = fusion.graphs.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage1;

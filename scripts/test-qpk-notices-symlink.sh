@@ -67,12 +67,12 @@ expect_unchanged "$work/outside/outside3.md" 'EXTERNAL-SECRET-3'
 
 # 3. licenses --write-notices through a symlink at the target path.
 ln -s "$work/outside/outside2.md" notices_link.md
-expect_refused "licenses --write-notices (symlink target)" "$qpk" licenses --write-notices notices_link.md
+expect_refused "licenses --write-notices (symlink target)" "$qpk" licenses --write-notices=notices_link.md
 expect_unchanged "$work/outside/outside2.md" 'EXTERNAL-SECRET-2'
 
 # 4. Symlinked parent directory component.
 ln -s "$work/outside_dir" outlink
-expect_refused "notices --write (symlinked parent dir)" "$qpk" notices --write outlink/new_notices.md
+expect_refused "notices --write (symlinked parent dir)" "$qpk" notices --write=outlink/new_notices.md
 if [ -e "$work/outside_dir/new_notices.md" ]; then
     echo "FAIL: wrote through symlinked parent directory" >&2
     exit 1
@@ -118,7 +118,7 @@ grep -q '^# Third-Party Software Notices' THIRD_PARTY_NOTICES.md
 # 7. Dangling symlink at the target path is refused and its outside target is not created.
 printf 'EXTERNAL-SECRET-5\n' > "$work/outside/outside5.md"
 ln -s "$work/outside/dangling_target.md" dangling_link.md
-expect_refused "notices --write (dangling symlink target)" "$qpk" notices --write dangling_link.md
+expect_refused "notices --write (dangling symlink target)" "$qpk" notices --write=dangling_link.md
 if [ -e "$work/outside/dangling_target.md" ]; then
     echo "FAIL: dangling symlink target was created outside" >&2
     exit 1
@@ -126,16 +126,16 @@ fi
 
 # 8. FIFO at the target path is refused without hanging.
 if mkfifo trap.fifo; then
-    expect_refused "notices --write (FIFO target)" "$qpk" notices --write trap.fifo
+    expect_refused "notices --write (FIFO target)" "$qpk" notices --write=trap.fifo
     rm -f trap.fifo
 fi
 
 # 9. Absolute paths under $work (on macOS $TMPDIR is /var/folders/..., where /var is an OS
 #    symlink): a regular output succeeds while a symlink target is refused.
-"$qpk" notices --write "$work/abs_regular.md" >/dev/null 2>&1
+"$qpk" notices --write="$work/abs_regular.md" >/dev/null 2>&1
 grep -q '^# Third-Party Software Notices' "$work/abs_regular.md"
 ln -s "$work/outside/outside5.md" "$work/abs_symlink.md"
-expect_refused "notices --write (absolute symlink target)" "$qpk" notices --write "$work/abs_symlink.md"
+expect_refused "notices --write (absolute symlink target)" "$qpk" notices --write="$work/abs_symlink.md"
 expect_unchanged "$work/outside/outside5.md" 'EXTERNAL-SECRET-5'
 
 # 10. publish --apply refuses a committed symlinked `.quickpack` store without creating any tag
@@ -178,7 +178,7 @@ ln -s "$work/outside" "$work/pubsym/.quickpack"
 #     must still be refused, leaving the symlink and its in-project target untouched.
 printf 'INSIDE-SECRET\n' > inside_target.md
 ln -s inside_target.md inside_link.md
-expect_refused "notices --write (in-project symlink target)" "$qpk" notices --write inside_link.md
+expect_refused "notices --write (in-project symlink target)" "$qpk" notices --write=inside_link.md
 if [ ! -L inside_link.md ]; then
     echo "FAIL: in-project symlink was replaced or removed" >&2
     exit 1
