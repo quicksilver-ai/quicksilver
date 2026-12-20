@@ -94,6 +94,20 @@ test "qsenv.Config.initFromLookup treats unset and empty as default and fails cl
     }
 }
 
+test "qsenv MLX_ENABLE_TF32 defaults on as stock MLX does and reads 0 as off" {
+    var diag: qsenv.ParseDiagnostic = .{};
+    const unset_cfg = try qsenv.Config.initFromLookup(SingleVarLookup{ .key = "MLX_ENABLE_TF32", .val = null }, SingleVarLookup.lookup, &diag);
+    try std.testing.expectEqual(true, unset_cfg.get(.mlx_enable_tf32));
+    const off_cfg = try qsenv.Config.initFromLookup(SingleVarLookup{ .key = "MLX_ENABLE_TF32", .val = "0" }, SingleVarLookup.lookup, &diag);
+    try std.testing.expectEqual(false, off_cfg.get(.mlx_enable_tf32));
+    try std.testing.expectEqual(false, off_cfg.get(.eager_v2));
+    try std.testing.expectError(
+        qsenv.Error.InvalidEnvValue,
+        qsenv.Config.initFromLookup(SingleVarLookup{ .key = "MLX_ENABLE_TF32", .val = "2" }, SingleVarLookup.lookup, &diag),
+    );
+    try std.testing.expectEqualStrings("MLX_ENABLE_TF32", diag.var_name);
+}
+
 test "qsenv.Config.withOverride returns an immutable copy without global mutable state" {
     const base = qsenv.Config.defaults;
     try std.testing.expectEqual(false, base.get(.eager_v2));

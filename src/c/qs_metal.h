@@ -104,6 +104,16 @@ QS_HIDDEN int qs_library_is_precompiled(
     const char* source,
     size_t source_len,
     int math_mode);
+/* Indices of the function constants `fn_name` declares in the cached library for `source`
+ * (count, at most `cap`), or -1 when the library or the function is absent. */
+QS_HIDDEN int qs_library_fn_constant_indices(
+    void* dev,
+    const char* source,
+    size_t source_len,
+    int math_mode,
+    const char* fn_name,
+    uint32_t* out_indices,
+    int cap);
 #endif
 QS_HIDDEN int qs_precompiled_lang_ver_matches(uint32_t entry_lang_ver, uint32_t runtime_lang_ver);
 

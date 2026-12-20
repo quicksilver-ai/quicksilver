@@ -4,11 +4,19 @@
 //! mlx-metal 0.33.0 wheel parity runs against. `mm:` cites the tag's
 //! mlx/backend/metal/matmul.cpp, `q:` its quantized.cpp.
 //!
-//! Everything here is pure: routes, layouts, tiles and kernel names from shapes, strides and
-//! device facts. Dims arrive already narrowed to stock's `int`. Only the M == 1 routes are
-//! ported; stock's M > 1 and transpose=false routes stay refused (D6).
+//! The host rules (routes, layouts, tiles and kernel names) are pure functions of shapes, strides
+//! and device facts, with dims already narrowed to stock's `int`. The dispatcher below them is the
+//! only code that requests a gather pipeline or encodes a gather kernel. Only the M == 1 routes
+//! are ported; stock's M > 1 and transpose=false routes stay refused (D6).
 
 const std = @import("std");
+const builtin = @import("builtin");
+const metal_units = @import("metal_units");
+const ext = @import("../ext/root.zig");
+const root = @import("../root.zig");
+const mlx = @import("mlx.zig");
+
+const ArrayBox = mlx.ArrayBox;
 
 /// Float dtypes the gather kernels are instantiated for.
 pub const Float = enum {
@@ -64,6 +72,14 @@ pub fn batchContiguous(shape: []const i32, strides: []const i64, row_contiguous:
     if (sty == 1 and (N != 1 or stx == N)) return .{ .transposed = false, .ld = stx };
     if (stx == 1 and (N != 1 or sty == K)) return .{ .transposed = true, .ld = sty };
     return null;
+}
+
+/// `ensure_row_contiguous_matrix` (q:66-87): false when stock copies the operand.
+pub fn rowContiguousMatrix(shape: []const i32, strides: []const i64, row_contiguous: bool) bool {
+    if (row_contiguous) return true;
+    const n = shape.len;
+    if (n < 2) return strides[0] == 1;
+    return strides[n - 2] == shape[n - 1] and strides[n - 1] == 1;
 }
 
 fn ceilDiv(a: i32, b: i32) i32 {
@@ -189,7 +205,10 @@ pub const KernelName = struct {
     }
 };
 
-pub const offsets_kernel = "gather_mm_offsets";
+/// mm:2344.
+pub fn offsetsName() KernelName {
+    return .print("gather_mm_offsets", .{});
+}
 
 /// mm:2404-2411 and mm:2539-2546.
 pub fn rhsName(nax: bool, transpose_b: bool, a_dt: Float, out_dt: Float, t: SteelTiles) KernelName {
@@ -250,6 +269,494 @@ pub fn qmmRhsName(nax: bool, x_dt: Float, group_size: i32, bits: i32, transpose:
     });
 }
 
+// ── Dispatcher ──────────────────────────────────────────────────────────────
+
+pub fn floatOf(dt: ext.DType) ?Float {
+    return switch (dt) {
+        .float16 => .float16,
+        .bfloat16 => .bfloat16,
+        .float32 => .float32,
+        else => null,
+    };
+}
+
+/// The function constants a gather kernel declares and reads, with stock's values: the rhs
+/// kernels read align_N (201) and align_K (202) (mm:2413-2416, q:2195-2198); the others read none.
+pub fn rhsConstants(align_n: bool, align_k: bool) root.FnConstants {
+    var fc: root.FnConstants = .{};
+    fc.putBool(201, align_n) catch unreachable;
+    fc.putBool(202, align_k) catch unreachable;
+    return fc;
+}
+
+/// Test builds can compile every gather unit from its source plus one newline. No precompiled
+/// library matches those bytes, so the runtime compiler builds them: the precompiled-vs-runtime
+/// byte row runs the same calls both ways.
+pub var test_runtime_compile = false;
+
+/// The bytes a gather unit is compiled from.
+pub fn unitSource(unit: metal_units.UnitId) []const u8 {
+    if (builtin.is_test and test_runtime_compile) {
+        return switch (unit) {
+            inline else => |u| comptime metal_units.get(u).source ++ "\n",
+        };
+    }
+    return metal_units.get(unit).source;
+}
+
+/// The one function that asks for a gather pipeline. `fc` is the kernel's full constant set.
+pub fn pipeline(ctx: *root.Context, unit: metal_units.UnitId, name: KernelName, fc: *const root.FnConstants) ext.Error!ext.Pipeline {
+    var buf: [97]u8 = undefined;
+    const n = name.slice();
+    @memcpy(buf[0..n.len], n);
+    buf[n.len] = 0;
+    const name_z: [:0]const u8 = buf[0..n.len :0];
+    return ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unitSource(unit), name_z, .precise, fc);
+}
+
+/// Refuses an index outside [0, limit) (G5). Stock casts indices to uint32 (ops.cpp:99) and reads
+/// out of bounds; this owner refuses with a message instead.
+fn indicesInRange(idx: *ArrayBox, limit: u64) ext.Error!bool {
+    const n = idx.tensor.elemCount();
+    if (n == 0) return true;
+    try mlx.ensureHostReadable(idx);
+    const p = idx.tensor.host_ptr orelse return ext.Error.InvalidShape;
+    const vals: []const u32 = @as([*]const u32, @ptrCast(@alignCast(p)))[0..n];
+    for (vals) |v| {
+        if (v >= limit) return false;
+    }
+    return true;
+}
+
+fn rowMajorStrides(shape: []const i32, out: []i64) void {
+    var s: i64 = 1;
+    var i = shape.len;
+    while (i > 0) {
+        i -= 1;
+        out[i] = s;
+        s *= shape[i];
+    }
+}
+
+fn product(dims: []const i32) u64 {
+    var n: u64 = 1;
+    for (dims) |d| n *= @intCast(d);
+    return n;
+}
+
+const GEMMParams = extern struct {
+    M: i32,
+    N: i32,
+    K: i32,
+    lda: i32,
+    ldb: i32,
+    ldd: i32,
+    tiles_n: i32,
+    tiles_m: i32,
+    batch_stride_a: i64,
+    batch_stride_b: i64,
+    batch_stride_d: i64,
+    swizzle_log: i32,
+    gemm_k_iterations_aligned: i32,
+    batch_ndim: i32,
+};
+
+/// gather_mm after admission: `a` and `b` are in the result dtype (f16 or f32) in their own
+/// layouts, `gi` the broadcast indices, `out_dims` gi.shape + [M, N].
+pub const MmCall = struct {
+    a: *ArrayBox,
+    b: *ArrayBox,
+    gi: mlx.GatherIndices,
+    right_sorted: bool,
+    out_dims: []const i32,
+};
+
+/// `GatherMM::eval_gpu` (mm:3002-3046) for M == 1.
+pub fn gatherMm(res: *mlx.mlx_array, call: MmCall) c_int {
+    const at = call.a.tensor;
+    const bt = call.b.tensor;
+    const dt = floatOf(at.dtype) orelse return mlx.failErr("mlx_gather_mm: the gather kernels take float16 or float32");
+    const M = at.shape[at.ndim - 2];
+    const K = at.shape[at.ndim - 1];
+    const N = bt.shape[bt.ndim - 1];
+    const rt = mlx.getRuntime() catch return -1;
+    const env = root.envConfig() catch return mlx.failErr(root.config.lastEnvError());
+    const route = gatherMmRoute(M, call.right_sorted, rt.ctx.dev.info.supportsNax(), env.get(.mlx_enable_tf32), dt) orelse
+        return mlx.failErr("mlx_gather_mm: a.shape[-2] > 1 is unsupported (stock routes it to gemv_t_gather, gemv_wide_gather or gather_mm)");
+
+    const a_rows = product(at.shapeSlice()[0 .. at.ndim - 2]);
+    const experts = product(bt.shapeSlice()[0 .. bt.ndim - 2]);
+    const lhs_ok = indicesInRange(call.gi.lhs, a_rows) catch return -1;
+    const rhs_ok = indicesInRange(call.gi.rhs, experts) catch return -1;
+    if (!lhs_ok or !rhs_ok) return mlx.failErr("mlx_gather_mm: an index is out of range (stock reads out of bounds)");
+
+    const out = switch (route) {
+        .rhs, .rhs_nax => gatherMmRhs(call, route == .rhs_nax, dt, K, N),
+        .gemv => gatherMv(call, dt, K, N),
+    } catch return -1;
+    defer out.release();
+    mlx.assignRetained(res, out);
+    return 0;
+}
+
+/// `gather_mm_rhs` / `gather_mm_rhs_nax` (mm:2357-2615): a broadcast to the indices, b read in
+/// place when its batch collapses, offsets from the sorted indices, one steel launch.
+fn gatherMmRhs(call: MmCall, nax: bool, dt: Float, K: i32, N: i32) ext.Error!*ArrayBox {
+    const gi = call.gi;
+    const count: i32 = @intCast(gi.count);
+    const at = call.a.tensor;
+    const a_rows = product(at.shapeSlice()[0 .. at.ndim - 2]);
+    // mm:2371-2383: a whose batch already matches the indices is made row-contiguous; otherwise
+    // a broadcast view of it over the indices is, which copies one row per index.
+    const a = if (a_rows == gi.count) try mlx.ensureContiguousBox(call.a) else blk: {
+        var dims = gi.shape;
+        dims[gi.ndim] = at.shape[at.ndim - 2];
+        dims[gi.ndim + 1] = K;
+        const view = try mlx.broadcastView(call.a, dims[0 .. gi.ndim + 2]);
+        defer view.release();
+        break :blk try mlx.ensureContiguousBox(view);
+    };
+    defer a.release();
+
+    var bt = call.b.tensor;
+    const b_layout = batchContiguous(bt.shapeSlice(), bt.stridesSlice(), bt.isRowContiguous());
+    const b = if (b_layout == null) try mlx.ensureContiguousBox(call.b) else blk: {
+        call.b.retain();
+        break :blk call.b;
+    };
+    defer b.release();
+    bt = b.tensor;
+    const layout = b_layout orelse Layout{ .transposed = false, .ld = N };
+    const num_groups: i32 = @intCast(product(bt.shapeSlice()[0 .. bt.ndim - 2]));
+
+    const t = rhsTiles(nax, count, num_groups);
+    const params: GEMMParams = .{
+        .M = count,
+        .N = N,
+        .K = K,
+        .lda = K,
+        .ldb = @intCast(layout.ld),
+        .ldd = N,
+        .tiles_n = ceilDiv(N, t.bn),
+        .tiles_m = rhsTilesM(count, t.bm, num_groups),
+        .batch_stride_a = 0,
+        .batch_stride_b = if (bt.ndim > 2) bt.strides[bt.ndim - 3] else @intCast(bt.elemCount()),
+        .batch_stride_d = 0,
+        .swizzle_log = 0,
+        .gemm_k_iterations_aligned = @divTrunc(K, t.bk),
+        .batch_ndim = 0,
+    };
+    const unit: metal_units.UnitId = if (nax) .kg_gather_steel_nax else .kg_gather_steel;
+    const name = rhsName(nax, layout.transposed, dt, dt, t);
+    const fc = rhsConstants(@rem(N, t.bn) == 0, @rem(K, t.bk) == 0);
+
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, at_: ext.Tensor, bt_: ext.Tensor, idx: ext.Tensor, p: GEMMParams, groups: i32, u: metal_units.UnitId, nm: KernelName, fcs: root.FnConstants, tiles: SteelTiles) ext.Error!void {
+            try encodeOffsets(ctx, enc, idx, outs[0].tensor, groups, p.M);
+            enc.memoryBarrierBuffers();
+            const pso = try pipeline(ctx, u, nm, &fcs);
+            enc.setPipeline(pso);
+            try enc.setTensorReadOnly(at_, 0);
+            try enc.setTensorReadOnly(bt_, 1);
+            try enc.setTensorReadOnly(outs[0].tensor, 2);
+            try enc.setTensor(outs[1].tensor, 3);
+            try enc.setValue(GEMMParams, &p, 4);
+            try enc.setValue(i32, &groups, 5);
+            try enc.dispatchThreadgroups(.{ @intCast(p.tiles_n), @intCast(p.tiles_m), 1 }, .{ 32, @intCast(tiles.wn), @intCast(tiles.wm) });
+        }
+    };
+    const offset_dims = [_]i32{num_groups};
+    const outs = try mlx.encodeOpAllocN(2, &.{ a, b, gi.rhs }, .{
+        .{ .dims = &offset_dims, .dt = .int32 },
+        .{ .dims = call.out_dims, .dt = at.dtype },
+    }, Runner.run, .{ a.tensor, bt, gi.rhs.tensor, params, num_groups, unit, name, fc, t });
+    outs[0].release();
+    return outs[1];
+}
+
+/// `gather_mm_offsets` (mm:2335-2355): one int32 per group, the first row whose index reaches it.
+fn encodeOffsets(ctx: *root.Context, enc: *ext.Encoder, indices: ext.Tensor, offsets: ext.Tensor, groups: i32, M: i32) ext.Error!void {
+    const pso = try pipeline(ctx, .kg_gather_offsets, offsetsName(), &.none);
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(indices, 0);
+    try enc.setTensor(offsets, 1);
+    try enc.setValue(i32, &M, 2);
+    const g: u32 = @intCast(groups);
+    try enc.dispatchThreads(.{ g, 1, 1 }, .{ @min(g, pso.max_tg_threads), 1, 1 });
+}
+
+/// `gather_mv(b, a, rhs_indices, lhs_indices, out, N, K, is_mv = false)` (mm:2617-2739, called at
+/// mm:3045): each operand read in place unless check_transpose copies it.
+fn gatherMv(call: MmCall, dt: Float, K: i32, N: i32) ext.Error!*ArrayBox {
+    const gi = call.gi;
+    var bt = call.b.tensor;
+    const mat_layout = checkTranspose(bt.shapeSlice(), bt.stridesSlice(), N == 1);
+    const mat = if (mat_layout == null) try mlx.ensureContiguousBox(call.b) else blk: {
+        call.b.retain();
+        break :blk call.b;
+    };
+    defer mat.release();
+    bt = mat.tensor;
+    var at = call.a.tensor;
+    const vec = if (checkTranspose(at.shapeSlice(), at.stridesSlice(), true) == null) try mlx.ensureContiguousBox(call.a) else blk: {
+        call.a.retain();
+        break :blk call.a;
+    };
+    defer vec.release();
+    at = vec.tensor;
+
+    const layout = mat_layout orelse Layout{ .transposed = false, .ld = N };
+    const transpose_mat = gemvTransposeMat(layout.transposed);
+    const tiles = gemvGatherTiles(transpose_mat, K, N);
+    const name = gemvGatherName(transpose_mat, dt, tiles);
+
+    // mm:2651-2655: the index strides are the vector's then the matrix's; both are row-major
+    // over gi.shape here. A scalar batch still gets one (zero) stride each, read as stride * 0.
+    var index_strides: [2 * ext.types.MAX_DIMS]i64 = @splat(0);
+    rowMajorStrides(gi.shape[0..gi.ndim], index_strides[0..gi.ndim]);
+    rowMajorStrides(gi.shape[0..gi.ndim], index_strides[gi.ndim .. 2 * gi.ndim]);
+    const n_index_strides = @max(2 * gi.ndim, 2);
+    const params: MvParams = .{
+        .in_len = K,
+        .out_len = N,
+        .mat_ld = @intCast(layout.ld),
+        .batch_ndim = @intCast(gi.ndim),
+        .n_tgp = @intCast(ceilDiv(N, tiles.n_out_per_tgp)),
+        .batch = gi.count,
+    };
+
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, mt: ext.Tensor, vt: ext.Tensor, vi: ext.Tensor, mi: ext.Tensor, p: MvParams, strides: [2 * ext.types.MAX_DIMS]i64, n_strides: usize, nm: KernelName, t: MvTiles) ext.Error!void {
+            const pso = try pipeline(ctx, .kg_gather_gemv, nm, &.none);
+            enc.setPipeline(pso);
+            const ot = outs[0].tensor;
+            try enc.setTensorReadOnly(mt, 0);
+            try enc.setTensorReadOnly(vt, 1);
+            try enc.setTensor(ot, 3);
+            try enc.setValue(i32, &p.in_len, 4);
+            try enc.setValue(i32, &p.out_len, 5);
+            try enc.setValue(i32, &p.mat_ld, 6);
+            try enc.setValue(i32, &p.batch_ndim, 9);
+            try enc.setBytes(&ot.shape, @sizeOf(i32) * @max(ot.ndim, 1), 10);
+            try enc.setBytes(&strides, @sizeOf(i64) * n_strides, 11);
+            const vec_bnd: i32 = @as(i32, vt.ndim) - 2;
+            try enc.setValue(i32, &vec_bnd, 12);
+            try enc.setBytes(&vt.shape, @sizeOf(i32) * vt.ndim, 13);
+            try enc.setBytes(&vt.strides, @sizeOf(i64) * vt.ndim, 14);
+            const mat_bnd: i32 = @as(i32, mt.ndim) - 2;
+            try enc.setValue(i32, &mat_bnd, 15);
+            try enc.setBytes(&mt.shape, @sizeOf(i32) * mt.ndim, 16);
+            try enc.setBytes(&mt.strides, @sizeOf(i64) * mt.ndim, 17);
+            try enc.setTensorReadOnly(vi, 18);
+            try enc.setTensorReadOnly(mi, 19);
+            try enc.dispatchThreadgroups(.{ p.n_tgp, 1, p.batch }, .{ 32, @intCast(t.bn), @intCast(t.bm) });
+        }
+    };
+    const outs = try mlx.encodeOpAllocN(1, &.{ mat, vec, gi.lhs, gi.rhs }, .{
+        .{ .dims = call.out_dims, .dt = call.a.tensor.dtype },
+    }, Runner.run, .{ bt, at, gi.lhs.tensor, gi.rhs.tensor, params, index_strides, n_index_strides, name, tiles });
+    return outs[0];
+}
+
+const MvParams = struct {
+    in_len: i32,
+    out_len: i32,
+    mat_ld: i32,
+    batch_ndim: i32,
+    n_tgp: u32,
+    batch: u32,
+};
+
+/// gather_qmm after quantAdmit: `x`, `scales` and `biases` in the result dtype (f16 or f32) in
+/// their own layouts, `w` the packed weights, `gi` the broadcast indices.
+pub const QmmCall = struct {
+    x: *ArrayBox,
+    w: *ArrayBox,
+    scales: *ArrayBox,
+    biases: *ArrayBox,
+    gi: mlx.GatherIndices,
+    right_sorted: bool,
+    transpose: bool,
+    group_size: i32,
+    bits: i32,
+    K: i32,
+    N: i32,
+    E: i32,
+    out_dims: []const i32,
+};
+
+/// The operand as `ensure_row_contiguous_matrix` (q:66-87) leaves it: in place, or a row-contiguous copy.
+fn rowContiguousMatrixBox(box: *ArrayBox) ext.Error!*ArrayBox {
+    const t = box.tensor;
+    if (rowContiguousMatrix(t.shapeSlice(), t.stridesSlice(), t.isRowContiguous())) {
+        box.retain();
+        return box;
+    }
+    return mlx.ensureContiguousBox(box);
+}
+
+/// `GatherQMM::eval_gpu` (q:2711-2836) for M == 1 and transpose = true.
+pub fn gatherQmm(res: *mlx.mlx_array, call: QmmCall) c_int {
+    const xt = call.x.tensor;
+    const dt = floatOf(xt.dtype) orelse return mlx.failErr("mlx_gather_qmm: the gather kernels take float16 or float32");
+    const M = xt.shape[xt.ndim - 2];
+    const rt = mlx.getRuntime() catch return -1;
+    const env = root.envConfig() catch return mlx.failErr(root.config.lastEnvError());
+    const B: i32 = @intCast(call.gi.count);
+    const route = gatherQmmRoute(M, B, call.E, call.right_sorted, call.transpose, rt.ctx.dev.info.supportsNax(), env.get(.mlx_enable_tf32), dt) orelse
+        return mlx.failErr("mlx_gather_qmm: only x.shape[-2] == 1 with transpose=true is supported (stock takes gather_qmm or gather_qvm here)");
+
+    const x_rows = product(xt.shapeSlice()[0 .. xt.ndim - 2]);
+    const lhs_ok = indicesInRange(call.gi.lhs, x_rows) catch return -1;
+    const rhs_ok = indicesInRange(call.gi.rhs, @intCast(call.E)) catch return -1;
+    if (!lhs_ok or !rhs_ok) return mlx.failErr("mlx_gather_qmm: an index is out of range (stock reads out of bounds)");
+
+    const out = switch (route) {
+        .rhs, .rhs_nax => gatherQmmRhs(call, route == .rhs_nax, dt),
+        .qmv => gatherQmv(call, dt),
+    } catch return -1;
+    defer out.release();
+    mlx.assignRetained(res, out);
+    return 0;
+}
+
+/// `gather_qmv` (q:1977-2046) on the operands `ensure_row_contiguous_matrix` leaves (q:2728-2735).
+fn gatherQmv(call: QmmCall, dt: Float) ext.Error!*ArrayBox {
+    const gi = call.gi;
+    const x = try rowContiguousMatrixBox(call.x);
+    defer x.release();
+    const w = try rowContiguousMatrixBox(call.w);
+    defer w.release();
+    const sc = try rowContiguousMatrixBox(call.scales);
+    defer sc.release();
+    const bi = try rowContiguousMatrixBox(call.biases);
+    defer bi.release();
+
+    const fast = qmvFast(call.N, call.K, call.bits);
+    const name = qmvName(fast, dt, call.group_size, call.bits);
+    // q:185-200: the index batch collapses to one dim; gi's indices are row-major copies, so it
+    // is one dim of `count` entries with stride 1 for both.
+    const params: QmvParams = .{ .K = call.K, .N = call.N, .count = @intCast(gi.count) };
+
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, xt: ext.Tensor, lt: ext.Tensor, rt_: ext.Tensor, p: QmvParams, nm: KernelName) ext.Error!void {
+            const pso = try pipeline(ctx, .kg_gather_quantized, nm, &.none);
+            enc.setPipeline(pso);
+            try enc.setTensorReadOnly(wt, 0);
+            try enc.setTensorReadOnly(st, 1);
+            try enc.setTensorReadOnly(bt, 2);
+            try enc.setTensorReadOnly(xt, 3);
+            try enc.setTensorReadOnly(lt, 4);
+            try enc.setTensorReadOnly(rt_, 5);
+            try enc.setTensor(outs[0].tensor, 6);
+            try enc.setValue(i32, &p.K, 7);
+            try enc.setValue(i32, &p.N, 8);
+            // q:155-183 add_strides_and_shapes.
+            const x_bnd: i32 = @as(i32, xt.ndim) - 2;
+            try enc.setValue(i32, &x_bnd, 9);
+            try enc.setBytes(&xt.shape, @sizeOf(i32) * xt.ndim, 10);
+            try enc.setBytes(&xt.strides, @sizeOf(i64) * xt.ndim, 11);
+            const w_bnd: i32 = @as(i32, wt.ndim) - 2;
+            try enc.setValue(i32, &w_bnd, 12);
+            try enc.setBytes(&wt.shape, @sizeOf(i32) * wt.ndim, 13);
+            try enc.setBytes(&wt.strides, @sizeOf(i64) * wt.ndim, 14);
+            try enc.setBytes(&st.strides, @sizeOf(i64) * st.ndim, 15);
+            try enc.setBytes(&bt.strides, @sizeOf(i64) * bt.ndim, 16);
+            // q:185-200 add_gather_strides_and_shapes.
+            const one: i32 = 1;
+            const unit_stride: i64 = 1;
+            try enc.setValue(i32, &one, 17);
+            try enc.setValue(i32, &p.count, 18);
+            try enc.setValue(i64, &unit_stride, 19);
+            try enc.setValue(i64, &unit_stride, 20);
+            try enc.dispatchThreadgroups(.{ 1, @intCast(ceilDiv(p.N, 8)), @intCast(p.count) }, .{ 32, 2, 1 });
+        }
+    };
+    const outs = try mlx.encodeOpAllocN(1, &.{ w, sc, bi, x, gi.lhs, gi.rhs }, .{
+        .{ .dims = call.out_dims, .dt = call.x.tensor.dtype },
+    }, Runner.run, .{ w.tensor, sc.tensor, bi.tensor, x.tensor, gi.lhs.tensor, gi.rhs.tensor, params, name });
+    return outs[0];
+}
+
+const QmvParams = struct {
+    K: i32,
+    N: i32,
+    count: i32,
+};
+
+/// `gather_qmm_rhs` / `gather_qmm_rhs_nax` (q:2117-2409): x broadcast to the indices, w, scales
+/// and biases row-contiguous, offsets from the sorted indices, one launch.
+fn gatherQmmRhs(call: QmmCall, nax: bool, dt: Float) ext.Error!*ArrayBox {
+    const gi = call.gi;
+    const count: i32 = @intCast(gi.count);
+    const xt0 = call.x.tensor;
+    const x_rows = product(xt0.shapeSlice()[0 .. xt0.ndim - 2]);
+    const x = if (x_rows == gi.count) try mlx.ensureContiguousBox(call.x) else blk: {
+        var dims = gi.shape;
+        dims[gi.ndim] = xt0.shape[xt0.ndim - 2];
+        dims[gi.ndim + 1] = call.K;
+        const view = try mlx.broadcastView(call.x, dims[0 .. gi.ndim + 2]);
+        defer view.release();
+        break :blk try mlx.ensureContiguousBox(view);
+    };
+    defer x.release();
+    const w = try mlx.ensureContiguousBox(call.w);
+    defer w.release();
+    const sc = try mlx.ensureContiguousBox(call.scales);
+    defer sc.release();
+    const bi = try mlx.ensureContiguousBox(call.biases);
+    defer bi.release();
+
+    const t = qmmRhsTiles(nax, count, call.E);
+    const unit: metal_units.UnitId = if (nax) .kg_gather_quantized_nax else .kg_gather_quantized;
+    const name = qmmRhsName(nax, dt, call.group_size, call.bits, call.transpose, t);
+    const fc = rhsConstants(@rem(call.N, t.bn) == 0, @rem(call.K, t.bk) == 0);
+    const params: QmmRhsParams = .{
+        .M = count,
+        .N = call.N,
+        .K = call.K,
+        .E = call.E,
+        .grid_x = @intCast(ceilDiv(call.N, t.bn)),
+        .grid_y = @intCast(rhsTilesM(count, t.bm, call.E)),
+    };
+
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, xt: ext.Tensor, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, idx: ext.Tensor, p: QmmRhsParams, u: metal_units.UnitId, nm: KernelName, fcs: root.FnConstants, tiles: SteelTiles) ext.Error!void {
+            try encodeOffsets(ctx, enc, idx, outs[0].tensor, p.E, p.M);
+            enc.memoryBarrierBuffers();
+            const pso = try pipeline(ctx, u, nm, &fcs);
+            enc.setPipeline(pso);
+            try enc.setTensorReadOnly(xt, 0);
+            try enc.setTensorReadOnly(wt, 1);
+            try enc.setTensorReadOnly(st, 2);
+            try enc.setTensorReadOnly(bt, 3);
+            try enc.setTensorReadOnly(outs[0].tensor, 4);
+            try enc.setTensor(outs[1].tensor, 5);
+            try enc.setValue(i32, &p.M, 6);
+            try enc.setValue(i32, &p.N, 7);
+            try enc.setValue(i32, &p.K, 8);
+            try enc.setValue(i32, &p.E, 9);
+            try enc.dispatchThreadgroups(.{ p.grid_x, p.grid_y, 1 }, .{ 32, @intCast(tiles.wn), @intCast(tiles.wm) });
+        }
+    };
+    const offset_dims = [_]i32{call.E};
+    const outs = try mlx.encodeOpAllocN(2, &.{ x, w, sc, bi, gi.rhs }, .{
+        .{ .dims = &offset_dims, .dt = .int32 },
+        .{ .dims = call.out_dims, .dt = call.x.tensor.dtype },
+    }, Runner.run, .{ x.tensor, w.tensor, sc.tensor, bi.tensor, gi.rhs.tensor, params, unit, name, fc, t });
+    outs[0].release();
+    return outs[1];
+}
+
+const QmmRhsParams = struct {
+    M: i32,
+    N: i32,
+    K: i32,
+    E: i32,
+    grid_x: u32,
+    grid_y: u32,
+};
+
 const testing = std.testing;
 
 test "gather host rules: check_transpose and ensure_batch_contiguous" {
@@ -271,6 +778,13 @@ test "gather host rules: check_transpose and ensure_batch_contiguous" {
     // N == 1 needs the other stride to match too.
     try testing.expect(batchContiguous(&.{ 2, 3, 1 }, &.{ 6, 2, 1 }, false) == null);
     try testing.expectEqual(Layout{ .transposed = false, .ld = 1 }, batchContiguous(&.{ 2, 3, 1 }, &.{ 3, 1, 1 }, false).?);
+
+    // Only the last two dims must be row-major; a strided batch is read in place.
+    try testing.expect(rowContiguousMatrix(&.{ 2, 3, 4 }, &.{ 24, 4, 1 }, false));
+    try testing.expect(!rowContiguousMatrix(&.{ 2, 3, 4 }, &.{ 12, 1, 3 }, false));
+    try testing.expect(!rowContiguousMatrix(&.{ 2, 3, 4 }, &.{ 24, 8, 1 }, false));
+    try testing.expect(rowContiguousMatrix(&.{4}, &.{1}, false));
+    try testing.expect(!rowContiguousMatrix(&.{4}, &.{2}, false));
 }
 
 test "gather host rules: GatherMM and GatherQMM route order" {

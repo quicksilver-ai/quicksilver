@@ -11,7 +11,7 @@
 //!   and populate `ParseDiagnostic.var_name` with the offending variable name.
 //! - Zero lazy globals; tests construct overrides via `Config.withOverride`.
 //!
-//! P0a scope: owns `QS_EAGER_V2` only (with removal expiry tracked in #464).
+//! Owns `QS_EAGER_V2` (removal expiry tracked in #464) and stock MLX's `MLX_ENABLE_TF32`.
 //! Additional KEEP variables and `VarKind` variants land as rows in #494.
 
 const std = @import("std");
@@ -28,6 +28,7 @@ pub const VarKind = enum {
 
 pub const VarId = enum(usize) {
     eager_v2 = 0,
+    mlx_enable_tf32 = 1,
 };
 
 pub const VarSpec = struct {
@@ -54,6 +55,14 @@ pub const TABLE = [_]VarSpec{
         .default_bool = false,
         .consumer = "src/config.zig (Encoder + Metal hot path)",
         .doc = "Enable eager runtime v2 hot-path optimizations (lock-free encoder resolve, PSO dedup, cached IMP dispatch). Temporary rollout toggle tracked for removal in #464.",
+    },
+    .{
+        .id = .mlx_enable_tf32,
+        .name = "MLX_ENABLE_TF32",
+        .kind = .bool_01,
+        .default_bool = true,
+        .consumer = "src/mlx_compat/gather.zig (gather_mm and gather_qmm rhs NAX choice)",
+        .doc = "Stock MLX's tf32 switch (MLX 0.33.0 `env::enable_tf32`, default on): `0` keeps float32 gather matmuls off the NAX rhs kernels, as stock does.",
     },
 };
 
@@ -108,6 +117,7 @@ pub fn parseBool01(raw: []const u8) Error!bool {
 /// Immutable runtime configuration resolved once at init from `TABLE`.
 pub const Config = struct {
     eager_v2: bool = defaultValue(.eager_v2),
+    mlx_enable_tf32: bool = defaultValue(.mlx_enable_tf32),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -137,13 +147,15 @@ pub const Config = struct {
             if (lookupFn(ctx, row.name)) |raw| {
                 // Empty string is equivalent to unset (`${X:-}` convention).
                 if (raw.len != 0) {
+                    const val = parseBool01(raw) catch |err| {
+                        if (diag) |d| {
+                            d.* = .{ .var_name = row.name, .raw_value = raw };
+                        }
+                        return err;
+                    };
                     switch (row.id) {
-                        .eager_v2 => cfg.eager_v2 = parseBool01(raw) catch |err| {
-                            if (diag) |d| {
-                                d.* = .{ .var_name = row.name, .raw_value = raw };
-                            }
-                            return err;
-                        },
+                        .eager_v2 => cfg.eager_v2 = val,
+                        .mlx_enable_tf32 => cfg.mlx_enable_tf32 = val,
                     }
                 }
             }
@@ -155,6 +167,7 @@ pub const Config = struct {
     pub fn get(self: Config, comptime id: VarId) ValueType(id) {
         return switch (id) {
             .eager_v2 => self.eager_v2,
+            .mlx_enable_tf32 => self.mlx_enable_tf32,
         };
     }
 
@@ -163,6 +176,7 @@ pub const Config = struct {
         var next = self;
         switch (id) {
             .eager_v2 => next.eager_v2 = val,
+            .mlx_enable_tf32 => next.mlx_enable_tf32 = val,
         }
         return next;
     }

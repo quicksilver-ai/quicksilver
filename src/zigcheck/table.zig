@@ -5431,6 +5431,48 @@ pub const rows = [_]Row{
         },
     },
     .{
+        // Gather owner (gather-materialize design rev 2): one function asks for a specialized
+        // pipeline, so no second path builds function-constant pipelines.
+        .id = "GA-1",
+        .added_by = "gather owner step 1a",
+        .scope = &.{"src/"},
+        .owners = &.{
+            .{ .path = "src/mlx_compat/gather.zig", .decl = "pipeline" },
+            .{ .path = "src/device.zig", .decl = "PipelineCache" },
+        },
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .exact = "getOrCompileStaticFc" }} } },
+    },
+    .{
+        // Only the gather owner names a gather kernel unit, so no other code dispatches a gather kernel.
+        .id = "GA-2",
+        .added_by = "gather owner step 1a",
+        .scope = &.{"src/"},
+        .owners = &.{
+            .{ .path = "src/mlx_compat/gather.zig" },
+            .{ .path = "src/metal_units.zig" },
+        },
+        .include_tests = false,
+        .rule = .{ .names_only_in_owners = .{ .names = &.{.{ .prefix = "kg_gather_" }} } },
+    },
+    .{
+        // The gather entry points hand the operands to the owner: no take-then-matmul and no
+        // dequantized weight bank on these paths.
+        .id = "GA-3",
+        .added_by = "gather owner step 1a",
+        .scope = &.{"src/mlx_compat/mlx.zig"},
+        .include_tests = false,
+        .rule = .{ .forbid_names_in_decls = .{
+            .decls = &.{ "mlx_gather_mm", "mlx_gather_qmm" },
+            .names = &.{
+                .{ .exact = "mlx_take_axis" },
+                .{ .exact = "mlx_matmul" },
+                .{ .exact = "mlx_dequantize" },
+                .{ .exact = "dequantizeAdmitted" },
+            },
+        } },
+    },
+    .{
         .id = "VER-1",
         .added_by = "ZC1b",
         .scope = &.{"packages/"},

@@ -12332,6 +12332,137 @@ test "gpu: #667 qs_ops_copy takeAxisVec16Bf16 negative wrap and int32/uint32 OOB
     try u32_out.expectGuardIntact();
 }
 
+/// The five gather-owner calls the library rows below compare: gather_mm by gemv (unsorted) and
+/// by rhs (sorted), gather_qmm by qmv (K = 64), qmv_fast (K = 512, f16) and rhs (sorted).
+fn gatherOwnerOutputs(s: qs.mlx.mlx_stream, out_bytes: *[5][2048]u8) !void {
+    const m = qs.mlx;
+    const R = 16;
+    const E = 4;
+    const K = 64;
+    const N = 32;
+    const Nq = 16;
+    const unsorted = [_]u32{ 3, 0, 2, 1, 1, 3, 0, 2, 2, 0, 3, 1, 0, 2, 1, 3 };
+    const sorted = [_]u32{ 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3 };
+    var a: [R * 512]f32 = undefined;
+    for (&a, 0..) |*v, i| v.* = @floatCast(@sin(@as(f64, @floatFromInt(i)) * 0.37) * 1.3);
+    var a16: [R * 512]f16 = undefined;
+    for (&a16, a) |*d, v| d.* = @floatCast(v);
+    var b: [E * K * N]f32 = undefined;
+    for (&b, 0..) |*v, i| v.* = @floatCast(@cos(@as(f64, @floatFromInt(i)) * 0.11) * 0.7);
+    var wq: [E * Nq * 512 / 8]u32 = undefined;
+    for (&wq, 0..) |*v, i| v.* = @truncate(@as(u64, i) *% 0x9E3779B97F4A7C15 >> 17);
+    var scb: [E * Nq * (512 / 64)]f32 = undefined;
+    for (&scb, 0..) |*v, i| v.* = @floatCast(0.01 + @as(f64, @floatFromInt(i % 7)) * 0.003);
+    var sc16: [E * Nq * (512 / 64)]f16 = undefined;
+    for (&sc16, scb) |*d, v| d.* = @floatCast(v);
+
+    const idx_sh = [_]c_int{R};
+    const iu = m.mlx_array_new_data(@ptrCast(&unsorted), &idx_sh, 1, .uint32);
+    defer _ = m.mlx_array_free(iu);
+    const is = m.mlx_array_new_data(@ptrCast(&sorted), &idx_sh, 1, .uint32);
+    defer _ = m.mlx_array_free(is);
+    const none = m.mlx_array_new();
+    defer _ = m.mlx_array_free(none);
+    const a_sh = [_]c_int{ R, 1, K };
+    const aa = m.mlx_array_new_data(@ptrCast(&a), &a_sh, 3, .float32);
+    defer _ = m.mlx_array_free(aa);
+    const b_sh = [_]c_int{ E, K, N };
+    const ba = m.mlx_array_new_data(@ptrCast(&b), &b_sh, 3, .float32);
+    defer _ = m.mlx_array_free(ba);
+    const w64_sh = [_]c_int{ E, Nq, K / 8 };
+    const w64 = m.mlx_array_new_data(@ptrCast(&wq), &w64_sh, 3, .uint32);
+    defer _ = m.mlx_array_free(w64);
+    const s64_sh = [_]c_int{ E, Nq, K / 64 };
+    const sc64 = m.mlx_array_new_data(@ptrCast(&scb), &s64_sh, 3, .float32);
+    defer _ = m.mlx_array_free(sc64);
+    const w512_sh = [_]c_int{ E, Nq, 512 / 8 };
+    const w512 = m.mlx_array_new_data(@ptrCast(&wq), &w512_sh, 3, .uint32);
+    defer _ = m.mlx_array_free(w512);
+    const s512_sh = [_]c_int{ E, Nq, 512 / 64 };
+    const sc512 = m.mlx_array_new_data(@ptrCast(&sc16), &s512_sh, 3, .float16);
+    defer _ = m.mlx_array_free(sc512);
+    const a512_sh = [_]c_int{ R, 1, 512 };
+    const a512 = m.mlx_array_new_data(@ptrCast(&a16), &a512_sh, 3, .float16);
+    defer _ = m.mlx_array_free(a512);
+
+    const gs = m.mlx_optional_int.some(64);
+    const bits = m.mlx_optional_int.some(4);
+    var outs: [5]m.mlx_array = .{ m.mlx_array_new(), m.mlx_array_new(), m.mlx_array_new(), m.mlx_array_new(), m.mlx_array_new() };
+    defer for (outs) |o| {
+        _ = m.mlx_array_free(o);
+    };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_mm(&outs[0], aa, ba, none, iu, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_mm(&outs[1], aa, ba, none, is, true, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_qmm(&outs[2], aa, w64, sc64, sc64, none, iu, true, gs, bits, "affine", none, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_qmm(&outs[3], a512, w512, sc512, sc512, none, iu, true, gs, bits, "affine", none, false, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_qmm(&outs[4], aa, w64, sc64, sc64, none, is, true, gs, bits, "affine", none, true, s));
+    for (outs, out_bytes) |o, *dst| {
+        const n = m.mlx_array_size(o) * @as(usize, if (m.mlx_array_dtype(o) == .float16) 2 else 4);
+        const src: [*]const u8 = if (m.mlx_array_dtype(o) == .float16) @ptrCast(m.mlx_array_data_float16(o).?) else @ptrCast(m.mlx_array_data_float32(o).?);
+        @memset(dst, 0);
+        @memcpy(dst[0..n], src[0..n]);
+    }
+}
+
+test "gpu: gather owner kernels give the same bytes from the precompiled and runtime-compiled libraries, and declare exactly the constants the owner passes" {
+    const m = qs.mlx;
+    const go = m.gather_owner;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    var pre: [5][2048]u8 = undefined;
+    var rt_bytes: [5][2048]u8 = undefined;
+    go.test_runtime_compile = false;
+    try gatherOwnerOutputs(s, &pre);
+    go.test_runtime_compile = true;
+    defer go.test_runtime_compile = false;
+    try gatherOwnerOutputs(s, &rt_bytes);
+    for (pre, rt_bytes, 0..) |p, r, i| {
+        if (!std.mem.eql(u8, &p, &r)) {
+            std.debug.print("[quicksilver] gather owner call {d}: precompiled and runtime-compiled outputs differ\n", .{i});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    const rt = try m.getRuntime();
+    const nax = rt.ctx.dev.info.supportsNax();
+    const steel: qs.metal_units.UnitId = if (nax) .kg_gather_steel_nax else .kg_gather_steel;
+    const quant_rhs: qs.metal_units.UnitId = if (nax) .kg_gather_quantized_nax else .kg_gather_quantized;
+    const Kernel = struct { unit: qs.metal_units.UnitId, name: go.KernelName, fc: []const u32 };
+    const rhs_set = go.rhsConstants(false, false);
+    var rhs_fc: [qs.FnConstants.capacity]u32 = undefined;
+    for (rhs_set.slice(), 0..) |c, i| rhs_fc[i] = c.index;
+    const rhs_n = rhs_set.slice().len;
+    const kernels = [_]Kernel{
+        .{ .unit = .kg_gather_offsets, .name = go.offsetsName(), .fc = &.{} },
+        .{ .unit = .kg_gather_gemv, .name = go.gemvGatherName(true, .float32, go.gemvGatherTiles(true, 64, 32)), .fc = &.{} },
+        .{ .unit = steel, .name = go.rhsName(nax, false, .float32, .float32, go.rhsTiles(nax, 16, 4)), .fc = rhs_fc[0..rhs_n] },
+        .{ .unit = .kg_gather_quantized, .name = go.qmvName(false, .float32, 64, 4), .fc = &.{} },
+        .{ .unit = .kg_gather_quantized, .name = go.qmvName(true, .float16, 64, 4), .fc = &.{} },
+        .{ .unit = quant_rhs, .name = go.qmmRhsName(nax, .float32, 64, 4, true, go.qmmRhsTiles(nax, 16, 4)), .fc = rhs_fc[0..rhs_n] },
+    };
+    for (kernels) |k| {
+        var name_z: [97:0]u8 = @splat(0);
+        @memcpy(name_z[0..k.name.slice().len], k.name.slice());
+        for ([_]bool{ false, true }) |runtime| {
+            go.test_runtime_compile = runtime;
+            const src = go.unitSource(k.unit);
+            try std.testing.expectEqual(@as(c_int, @intFromBool(!runtime)), qs.backend.metal.c.test_probes.qs_library_is_precompiled(rt.ctx.dev.raw, src.ptr, src.len, @intFromEnum(qs.metal_units.MathMode.precise)));
+            var got: [8]u32 = undefined;
+            const n = qs.backend.metal.c.test_probes.qs_library_fn_constant_indices(rt.ctx.dev.raw, src.ptr, src.len, @intFromEnum(qs.metal_units.MathMode.precise), &name_z, &got, got.len);
+            if (n < 0) {
+                std.debug.print("[quicksilver] {s} (runtime={}): not found in the cached library\n", .{ k.name.slice(), runtime });
+                return error.TestUnexpectedResult;
+            }
+            std.mem.sort(u32, got[0..@intCast(n)], {}, std.sort.asc(u32));
+            if (!std.mem.eql(u32, got[0..@intCast(n)], k.fc)) {
+                std.debug.print("[quicksilver] {s} (runtime={}): declares {any}, the owner passes {any}\n", .{ k.name.slice(), runtime, got[0..@intCast(n)], k.fc });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
 test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, not bf16" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -12358,8 +12489,7 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
     for (0..E) |e| for (0..K) |k| for (0..N) |n| {
         w64[(e * K + k) * N + n] = if (k < 4) @floatFromInt(patterns[(n + e) % 4][k]) else 1;
     };
-    // -1 wraps to expert E - 1, as the bf16 kernel's qs_read_idx wraps it.
-    const rhs_host = [_]i32{ -1, 0 };
+    const rhs_host = [_]i32{ E - 1, 0 };
 
     var x_f32: [R * K]f32 = undefined;
     var x_f16: [R * K]f16 = undefined;
@@ -12455,7 +12585,7 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
             continue;
         }
         for (0..R) |r| for (0..N) |n| {
-            const e: usize = if (c.op == .quantized_matmul) 0 else @intCast(@mod(rhs_host[r], E));
+            const e: usize = if (c.op == .quantized_matmul) 0 else @intCast(rhs_host[r]);
             var want: f64 = 0;
             for (0..K) |k| want += c.x_vals[r * K + k] * w64[(e * K + k) * N + n];
             const got: f64 = switch (c.want_dt) {
@@ -12486,7 +12616,7 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
             b2_host[(e * K + k) * N + n] = @floatCast(1 + @as(f64, @floatFromInt((e * 7 + k * 3 + n) % 4)) * eps);
         };
         const lhs2_host = [_]i32{ 2, 0, 3, 1 };
-        const rhs2_host = [_]i32{ 1, 2, 0, 1, 2, 2, -1, 0 };
+        const rhs2_host = [_]i32{ 1, 2, 0, 1, 2, 2, 2, 0 };
         const a2_sh = [_]c_int{ B, 1, K };
         const lhs2_sh = [_]c_int{ B, 1 };
         const rhs2_sh = [_]c_int{ B, 2 };
@@ -12516,7 +12646,7 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
             const got = m.mlx_array_data_float32(out).?;
             check: for (0..B) |i| for (0..2) |j| for (0..N) |n| {
                 const row: usize = @intCast(lhs2_host[i]);
-                const e: usize = @intCast(@mod(rhs2_host[i * 2 + j], E));
+                const e: usize = @intCast(rhs2_host[i * 2 + j]);
                 var want: f64 = 0;
                 for (0..K) |k| want += a2_64[row * K + k] * b2_host[(e * K + k) * N + n];
                 if (got[(i * 2 + j) * N + n] != want) {
@@ -12525,6 +12655,174 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
                     break :check;
                 }
             };
+        }
+    }
+
+    // Sorted rhs indices with no lhs take stock's gather_mm_rhs route (matmul.cpp:3034-3041), for
+    // a row-major and a transposed-view b, an a that matches the indices and one broadcast to
+    // them, and N, K off the 64/16 tile so align_N and align_K are false.
+    {
+        const E3 = 3;
+        const K3 = 40;
+        const N3 = 70;
+        const C = 6;
+        const sorted_host = [_]u32{ 0, 0, 1, 2, 2, 2 };
+        var a3_64: [C * K3]f64 = undefined;
+        for (&a3_64, 0..) |*v, i| v.* = @floatFromInt(@as(i64, @intCast(i % 5)) - 2);
+        var b3_64: [E3 * K3 * N3]f64 = undefined; // [e][k][n]
+        for (&b3_64, 0..) |*v, i| v.* = @floatFromInt(@as(i64, @intCast((i * 7) % 3)) - 1);
+        var bt3_64: [E3 * N3 * K3]f64 = undefined; // [e][n][k]
+        for (0..E3) |e| for (0..K3) |k| for (0..N3) |n| {
+            bt3_64[(e * N3 + n) * K3 + k] = b3_64[(e * K3 + k) * N3 + n];
+        };
+        const idx3_sh = [_]c_int{C};
+        const idx3 = m.mlx_array_new_data(@ptrCast(&sorted_host), &idx3_sh, 1, .uint32);
+        defer _ = m.mlx_array_free(idx3);
+
+        inline for (.{ f32, f16 }) |T| {
+            const dt: m.mlx_dtype = if (T == f32) .float32 else .float16;
+            var a3: [C * K3]T = undefined;
+            for (&a3, a3_64) |*d, v| d.* = @floatCast(v);
+            var b3: [E3 * K3 * N3]T = undefined;
+            for (&b3, b3_64) |*d, v| d.* = @floatCast(v);
+            var bt3: [E3 * N3 * K3]T = undefined;
+            for (&bt3, bt3_64) |*d, v| d.* = @floatCast(v);
+            const a_full_sh = [_]c_int{ C, 1, K3 };
+            const a_one_sh = [_]c_int{ 1, 1, K3 };
+            const b_sh3 = [_]c_int{ E3, K3, N3 };
+            const bt_sh3 = [_]c_int{ E3, N3, K3 };
+            const a_full = m.mlx_array_new_data(@ptrCast(&a3), &a_full_sh, 3, dt);
+            defer _ = m.mlx_array_free(a_full);
+            const a_one = m.mlx_array_new_data(@ptrCast(&a3), &a_one_sh, 3, dt);
+            defer _ = m.mlx_array_free(a_one);
+            const b_rm = m.mlx_array_new_data(@ptrCast(&b3), &b_sh3, 3, dt);
+            defer _ = m.mlx_array_free(b_rm);
+            const bt_store = m.mlx_array_new_data(@ptrCast(&bt3), &bt_sh3, 3, dt);
+            defer _ = m.mlx_array_free(bt_store);
+            var b_tv = m.mlx_array_new();
+            defer _ = m.mlx_array_free(b_tv);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&b_tv, bt_store, 1, 2, s));
+
+            for ([_]m.mlx_array{ a_full, a_one }, [_]bool{ false, true }) |av, one_row| {
+                for ([_]m.mlx_array{ b_rm, b_tv }) |bv| {
+                    var out = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(out);
+                    if (m.mlx_gather_mm(&out, av, bv, none, idx3, true, s) != 0) {
+                        std.debug.print("[quicksilver] gather_mm rhs {s}: rc != 0\n", .{@typeName(T)});
+                        failed += 1;
+                        continue;
+                    }
+                    const got = if (T == f32) m.mlx_array_data_float32(out).? else m.mlx_array_data_float16(out).?;
+                    rows: for (0..C) |i| for (0..N3) |n| {
+                        const row = if (one_row) 0 else i;
+                        var want: f64 = 0;
+                        for (0..K3) |k| want += a3_64[row * K3 + k] * b3_64[(sorted_host[i] * K3 + k) * N3 + n];
+                        if (got[i * N3 + n] != want) {
+                            std.debug.print("[quicksilver] gather_mm rhs {s}: [{d},{d}] got {d}, want {d}\n", .{ @typeName(T), i, n, @as(f64, got[i * N3 + n]), want });
+                            failed += 1;
+                            break :rows;
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    // gather_qmm in f16 and f32 through the gather owner: qmv_fast (K a multiple of 512 at 4
+    // bits), qmv (K = 64), and the rhs route (sorted, B = 16, B / E = 4; quantized.cpp:2754).
+    // Codes, scales 0.5/1 and biases -4/-8 dequantize exactly, x is small integers, so every
+    // product is exact and the f32 sum is too; f16 rounds that sum once.
+    {
+        const Eq = 4;
+        const Nq = 16;
+        const GSq = 64;
+        const Bq = 16;
+        const unsorted_host = [_]u32{ 3, 0, 2, 1, 1, 3, 0, 2, 2, 0, 3, 1, 0, 2, 1, 3 };
+        const sorted_q_host = [_]u32{ 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3 };
+        const iq_sh = [_]c_int{Bq};
+        const unsorted_q = m.mlx_array_new_data(@ptrCast(&unsorted_host), &iq_sh, 1, .uint32);
+        defer _ = m.mlx_array_free(unsorted_q);
+        const sorted_q = m.mlx_array_new_data(@ptrCast(&sorted_q_host), &iq_sh, 1, .uint32);
+        defer _ = m.mlx_array_free(sorted_q);
+
+        inline for (.{ 512, 64 }) |Kq| {
+            const NGq = Kq / GSq;
+            var wq_q: [Eq * Nq * Kq / 8]u32 = @splat(0);
+            var sc_q: [Eq * Nq * NGq]f32 = undefined;
+            var bi_q: [Eq * Nq * NGq]f32 = undefined;
+            var deq_q: [Eq * Nq * Kq]f64 = undefined;
+            for (0..Eq) |e| for (0..Nq) |n| {
+                for (0..NGq) |g| {
+                    const half = (e + n + g) % 2 == 0;
+                    sc_q[(e * Nq + n) * NGq + g] = if (half) 0.5 else 1.0;
+                    bi_q[(e * Nq + n) * NGq + g] = if (half) -4.0 else -8.0;
+                }
+                for (0..Kq) |k| {
+                    const i = (e * Nq + n) * Kq + k;
+                    const code: u32 = @intCast((e * 5 + n * 3 + k * 7) % 16);
+                    wq_q[i / 8] |= code << @intCast((k % 8) * 4);
+                    const sg = (e * Nq + n) * NGq + k / GSq;
+                    deq_q[i] = @as(f64, @floatFromInt(code)) * sc_q[sg] + bi_q[sg];
+                }
+            };
+            var xq_64: [Bq * Kq]f64 = undefined;
+            for (&xq_64, 0..) |*v, i| v.* = @floatFromInt(@as(i64, @intCast((i * 3) % 5)) - 2);
+            const wq_sh_q = [_]c_int{ Eq, Nq, Kq / 8 };
+            const sb_sh_q = [_]c_int{ Eq, Nq, NGq };
+            const wqa = m.mlx_array_new_data(@ptrCast(&wq_q), &wq_sh_q, 3, .uint32);
+            defer _ = m.mlx_array_free(wqa);
+
+            inline for (.{ f32, f16 }) |T| {
+                const dt: m.mlx_dtype = if (T == f32) .float32 else .float16;
+                var xq: [Bq * Kq]T = undefined;
+                for (&xq, xq_64) |*d, v| d.* = @floatCast(v);
+                var scT: [Eq * Nq * NGq]T = undefined;
+                for (&scT, sc_q) |*d, v| d.* = @floatCast(v);
+                var biT: [Eq * Nq * NGq]T = undefined;
+                for (&biT, bi_q) |*d, v| d.* = @floatCast(v);
+                const xq_sh = [_]c_int{ Bq, 1, Kq };
+                const xqa = m.mlx_array_new_data(@ptrCast(&xq), &xq_sh, 3, dt);
+                defer _ = m.mlx_array_free(xqa);
+                const sca = m.mlx_array_new_data(@ptrCast(&scT), &sb_sh_q, 3, dt);
+                defer _ = m.mlx_array_free(sca);
+                const bia = m.mlx_array_new_data(@ptrCast(&biT), &sb_sh_q, 3, dt);
+                defer _ = m.mlx_array_free(bia);
+
+                for ([_]m.mlx_array{ unsorted_q, sorted_q }, [_]bool{ false, true }, [_][]const u32{ &unsorted_host, &sorted_q_host }) |idx, sorted, idx_host| {
+                    var out = m.mlx_array_new();
+                    defer _ = m.mlx_array_free(out);
+                    if (m.mlx_gather_qmm(&out, xqa, wqa, sca, bia, none, idx, true, m.mlx_optional_int.some(GSq), m.mlx_optional_int.some(4), "affine", none, sorted, s) != 0) {
+                        std.debug.print("[quicksilver] gather_qmm {s} K={d} sorted={}: rc != 0\n", .{ @typeName(T), Kq, sorted });
+                        failed += 1;
+                        continue;
+                    }
+                    const got = if (T == f32) m.mlx_array_data_float32(out).? else m.mlx_array_data_float16(out).?;
+                    rows: for (0..Bq) |b| for (0..Nq) |n| {
+                        const e = idx_host[b];
+                        var want: f64 = 0;
+                        for (0..Kq) |k| want += xq_64[b * Kq + k] * deq_q[(e * Nq + n) * Kq + k];
+                        const want_t: f64 = @as(T, @floatCast(want));
+                        if (got[b * Nq + n] != want_t) {
+                            std.debug.print("[quicksilver] gather_qmm {s} K={d} sorted={}: [{d},{d}] got {d}, want {d}\n", .{ @typeName(T), Kq, sorted, b, n, @as(f64, got[b * Nq + n]), want_t });
+                            failed += 1;
+                            break :rows;
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    // G5: the gather owner refuses an index outside the experts; stock reads out of bounds.
+    for ([_]i32{ -1, E }) |bad| {
+        const bad_host = [_]i32{ bad, 0 };
+        const bad_rhs = m.mlx_array_new_data(@ptrCast(&bad_host), &rhs_sh, 1, .int32);
+        defer _ = m.mlx_array_free(bad_rhs);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        if (m.mlx_gather_mm(&out, xa_f32, ba_f32, none, bad_rhs, false, s) != -1) {
+            std.debug.print("[quicksilver] gather_mm f32 with rhs index {d}: not refused\n", .{bad});
+            failed += 1;
         }
     }
     try std.testing.expectEqual(@as(usize, 0), failed);

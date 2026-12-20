@@ -1,5 +1,8 @@
 // Copyright © 2023-2024 Apple Inc.
-// Instantiations from MLX 0.33.0 (MIT); kernel bodies from the vendored wheel headers.
+// Instantiation macros from MLX v0.33.0 kernels/gemv.metal (MIT), verbatim; kernel bodies from the
+// vendored wheel headers. gather_mm at M == 1 reaches gemv_gather (transposed-view b) and
+// gemv_t_gather (row-major b) through gather_mv (matmul.cpp:3045, :2640, :2658-2697); every tile
+// below is reachable there. gemv_wide_gather is an M > 1 route, refused in gather step 1a.
 
 #include <metal_simdgroup>
 #include <metal_stdlib>
@@ -7,39 +10,6 @@
 #include "mlx/backend/metal/kernels/gemv.h"
 
 using namespace metal;
-
-#define instantiate_gemv_helper(                                      \
-    name, itype, bm, bn, sm, sn, tm, tn, nc, axpby)                   \
-  instantiate_kernel(                                                 \
-      "gemv_" #name "_bm" #bm "_bn" #bn "_sm" #sm "_sn" #sn "_tm" #tm \
-      "_tn" #tn "_nc" #nc "_axpby" #axpby,                            \
-      gemv,                                                           \
-      itype,                                                          \
-      bm,                                                             \
-      bn,                                                             \
-      sm,                                                             \
-      sn,                                                             \
-      tm,                                                             \
-      tn,                                                             \
-      nc,                                                             \
-      axpby)
-
-// clang-format off
-#define instantiate_gemv(name, itype, bm, bn, sm, sn, tm, tn)        \
-  instantiate_gemv_helper(name, itype, bm, bn, sm, sn, tm, tn, 0, 0) \
-  instantiate_gemv_helper(name, itype, bm, bn, sm, sn, tm, tn, 0, 1) \
-  instantiate_gemv_helper(name, itype, bm, bn, sm, sn, tm, tn, 1, 0) \
-  instantiate_gemv_helper(name, itype, bm, bn, sm, sn, tm, tn, 1, 1) // clang-format on
-
-// clang-format off
-#define instantiate_gemv_blocks(name, itype) \
-  instantiate_gemv(name, itype, 1,  8, 1, 32, 4, 4) \
-  instantiate_gemv(name, itype, 1,  8, 1, 32, 1, 4) \
-  instantiate_gemv(name, itype, 1,  1, 8,  4, 4, 4) \
-  instantiate_gemv(name, itype, 1,  1, 8,  4, 1, 4) \
-  instantiate_gemv(name, itype, 4,  1, 1, 32, 1, 4) \
-  instantiate_gemv(name, itype, 4,  1, 1, 32, 4, 4) \
-  instantiate_gemv(name, itype, 8,  1, 1, 32, 4, 4) // clang-format on
 
 // clang-format off
 #define instantiate_gemv_bs_helper(nm, itype, bm, bn, sm, sn, tm, tn) \
@@ -55,30 +25,6 @@ using namespace metal;
 
 instantiate_gemv_bs_blocks(float32, float);
 instantiate_gemv_bs_blocks(float16, half);
-
-// clang-format off
-#define instantiate_gemv_t_helper(                          \
-    name, itype, bm, bn, sm, sn, tm, tn, nc, axpby)         \
-  instantiate_kernel(                                       \
-    "gemv_t_" #name "_bm" #bm "_bn" #bn "_sm" #sm "_sn" #sn \
-       "_tm" #tm "_tn" #tn "_nc" #nc "_axpby" #axpby,       \
-  gemv_t, itype, bm, bn, sm, sn, tm, tn, nc, axpby)
-
-#define instantiate_gemv_t(name, itype, bm, bn, sm, sn, tm, tn)        \
-  instantiate_gemv_t_helper(name, itype, bm, bn, sm, sn, tm, tn, 0, 0) \
-  instantiate_gemv_t_helper(name, itype, bm, bn, sm, sn, tm, tn, 0, 1) \
-  instantiate_gemv_t_helper(name, itype, bm, bn, sm, sn, tm, tn, 1, 0) \
-  instantiate_gemv_t_helper(name, itype, bm, bn, sm, sn, tm, tn, 1, 1) // clang-format on
-
-// clang-format off
-#define instantiate_gemv_t_blocks(name, itype) \
-  instantiate_gemv_t(name, itype, 1, 2,  8, 4, 4, 1) \
-  instantiate_gemv_t(name, itype, 1, 2,  8, 4, 4, 4) \
-  instantiate_gemv_t(name, itype, 1, 4,  8, 4, 4, 4) \
-  instantiate_gemv_t(name, itype, 1, 16, 8, 4, 4, 4) \
-  instantiate_gemv_t(name, itype, 1, 16, 4, 8, 4, 4) \
-  instantiate_gemv_t(name, itype, 1, 8,  8, 4, 4, 4) \
-  instantiate_gemv_t(name, itype, 4, 2,  8, 4, 4, 4) // clang-format on
 
 // clang-format off
 #define instantiate_gemv_t_bs_helper(                  \
@@ -98,29 +44,3 @@ instantiate_gemv_bs_blocks(float16, half);
 // clang-format off
 instantiate_gemv_t_bs_blocks(float32, float);
 instantiate_gemv_t_bs_blocks(float16, half); // clang-format on
-
-// Batch addressing and axpby are function constants. M == 1 stays with
-// gemv, so tiles start at two vectors.
-// clang-format off
-#define instantiate_gemv_wide_helper(name, itype, nv, kl) \
-  instantiate_kernel(                                    \
-      "gemv_wide_" #name "_nv" #nv "_kl" #kl,             \
-      gemv_wide, itype, nv, kl)
-
-#define instantiate_gemv_wide(name, itype, kl) \
-  instantiate_gemv_wide_helper(name, itype, 2, kl)  \
-  instantiate_gemv_wide_helper(name, itype, 3, kl)  \
-  instantiate_gemv_wide_helper(name, itype, 4, kl)  \
-  instantiate_gemv_wide_helper(name, itype, 5, kl) // clang-format on
-
-// clang-format off
-#define instantiate_gemv_wide_gather_helper(name, itype, nv, kl) \
-  instantiate_kernel(                                            \
-      "gemv_wide_gather_" #name "_nv" #nv "_kl" #kl,             \
-      gemv_wide_gather, itype, nv, kl)
-
-#define instantiate_gemv_wide_gather(name, itype, kl) \
-  instantiate_gemv_wide_gather_helper(name, itype, 2, kl)  \
-  instantiate_gemv_wide_gather_helper(name, itype, 3, kl)  \
-  instantiate_gemv_wide_gather_helper(name, itype, 4, kl)  \
-  instantiate_gemv_wide_gather_helper(name, itype, 5, kl) // clang-format on

@@ -52,6 +52,15 @@ const c_impl = struct {
             source_len: usize,
             math_mode: c_int,
         ) c_int;
+        pub extern "c" fn qs_library_fn_constant_indices(
+            dev: ?*anyopaque,
+            source: [*]const u8,
+            source_len: usize,
+            math_mode: c_int,
+            fn_name: [*:0]const u8,
+            out_indices: [*]u32,
+            cap: c_int,
+        ) c_int;
     } else struct {};
 
     pub extern "c" fn qs_device_default() ?*anyopaque;

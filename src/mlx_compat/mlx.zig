@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const kg_elem = @import("quickgroup_elem");
+pub const gather_owner = @import("gather.zig");
 
 pub const ELEM_OPS_MSL = @embedFile("../metal/qs_elem_ops.metal");
 
@@ -193,7 +194,7 @@ fn recordError(msg: []const u8) void {
     }
 }
 
-fn failErr(msg: []const u8) c_int {
+pub fn failErr(msg: []const u8) c_int {
     recordError(msg);
     return -1;
 }
@@ -2216,7 +2217,7 @@ pub fn arrayWriteEpoch(arr: mlx_array) u64 {
     return box.rootBox().write_epochs[0].load(.acquire);
 }
 
-fn getRuntime() ext.Error!*Runtime {
+pub fn getRuntime() ext.Error!*Runtime {
     if (comptime @import("builtin").mode == .debug) {
         std.debug.assert(tls_in_plugin_deinit == 0);
     }
@@ -2410,11 +2411,11 @@ pub const ArrayBox = struct {
         }
     }
 
-    fn retain(self: *ArrayBox) void {
+    pub fn retain(self: *ArrayBox) void {
         self.hold.retain();
     }
 
-    fn release(self: *ArrayBox) void {
+    pub fn release(self: *ArrayBox) void {
         self.hold.release();
     }
 
@@ -2455,7 +2456,7 @@ fn arrFromBox(box: *ArrayBox) mlx_array {
     return .{ .ctx = @ptrCast(box) };
 }
 
-fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
+pub fn ensureHostReadable(box: *ArrayBox) ext.Error!void {
     const rb = box.rootBox();
     if (tls_session) |sess| {
         if (sess.record_only) {
@@ -2684,13 +2685,13 @@ fn assignResult(res: *mlx_array, out_box: *ArrayBox) void {
     res.* = arrFromBox(out_box);
 }
 
-fn assignRetained(res: *mlx_array, out_box: *ArrayBox) void {
+pub fn assignRetained(res: *mlx_array, out_box: *ArrayBox) void {
     out_box.retain();
     if (boxFromArr(res.*)) |old| old.release();
     res.* = arrFromBox(out_box);
 }
 
-const OutputSpec = struct {
+pub const OutputSpec = struct {
     dims: []const i32,
     dt: ext.DType,
 };
@@ -2721,7 +2722,7 @@ fn encodeOpAlloc1(
 
 /// Allocates `N` output boxes (using `.timeline` when encoding into stream 0's timeline CB, or
 /// `.idle`/arena in sessions) and encodes the op in the same call.
-fn encodeOpAllocN(
+pub fn encodeOpAllocN(
     comptime N: usize,
     inputs: []const *ArrayBox,
     specs: [N]OutputSpec,
@@ -5615,7 +5616,7 @@ fn copyBoxContiguous(src: *ArrayBox) ext.Error!*ArrayBox {
     return encodeOpAlloc1(&.{src}, .{ .dims = src.tensor.shapeSlice(), .dt = src.tensor.dtype }, Runner.run, .{src.tensor});
 }
 
-fn ensureContiguousBox(src: *ArrayBox) ext.Error!*ArrayBox {
+pub fn ensureContiguousBox(src: *ArrayBox) ext.Error!*ArrayBox {
     if (src.tensor.isRowContiguous()) {
         src.retain();
         return src;
@@ -9029,25 +9030,12 @@ const QuantDims = struct {
     compute_dtype: ext.DType,
     /// The result dtype. A route computes in compute_dtype and casts only its result to this.
     out_dtype: ext.DType,
-
-    /// The dims of `experts` gather_qmm experts taken out of w: experts * N rows to dequantize.
-    /// experts < E, so the product stays within w_rows.
-    fn expertRows(qd: QuantDims, experts: u32) QuantDims {
-        var d = qd;
-        d.e_len = experts;
-        d.w_rows = experts * qd.n_len;
-        return d;
-    }
 };
 
 /// A derived quantized dim, admitted only when it fits the i32 that shapes and kernel offsets use.
 fn quantDim(v: u64) ?i32 {
     return std.math.cast(i32, v);
 }
-
-/// Rows QuantKernel.dequantize has dequantized in this process. Tests read it to see how many
-/// experts gather_qmm's non-bf16 path dequantized.
-pub var quant_dequantized_rows: std.atomic.Value(u64) = .init(0);
 
 fn quantRefuse(op: QuantOp, msg: []const u8) ?QuantDims {
     var buf: [256]u8 = undefined;
@@ -9228,7 +9216,6 @@ const QuantKernel = struct {
 
     fn dequantize(qd: QuantDims, wb: *ArrayBox, sb: *ArrayBox, bb: *ArrayBox, spec: OutputSpec) ext.Error!*ArrayBox {
         if (qd.w_rows == 0) return allocOutputBox(spec.dims, spec.dt);
-        _ = quant_dequantized_rows.fetchAdd(qd.w_rows, .monotonic);
         const fn_name: [:0]const u8 = switch (spec.dt) {
             .bfloat16 => "qs_dequantize_affine_bf16",
             .float16 => "qs_dequantize_affine_f16",
@@ -9311,31 +9298,6 @@ fn dequantizeAdmitted(qd: QuantDims, w: mlx_array, scales: mlx_array, biases: ml
     const out = try QuantKernel.dequantize(qd, wb, sb, bb, .{ .dims = out_dims[0..wb.tensor.ndim], .dt = work_dt });
     defer out.release();
     return castBox(out, qd.out_dtype);
-}
-
-/// The experts gather_qmm's non-bf16 path dequantizes: the selected ones when fewer than E are
-/// selected (decode), every expert once otherwise (prefill), so the peak is min(count, E) * N * K.
-/// `b_sel` gets the selected experts' weights, gi.shape + [K, N], in qd.out_dtype.
-fn gatherDequantizeSelected(qd: QuantDims, gi: GatherIndices, w: mlx_array, scales: mlx_array, biases: mlx_array, b_sel: *mlx_array, s: mlx_stream) c_int {
-    const rhs = arrFromBox(gi.rhs);
-    var wd_t = mlx_array_new();
-    defer _ = mlx_array_free(wd_t);
-    if (gi.count < qd.e_len) {
-        var parts = [3]mlx_array{ mlx_array_new(), mlx_array_new(), mlx_array_new() };
-        defer for (parts) |p| {
-            _ = mlx_array_free(p);
-        };
-        for ([3]mlx_array{ w, scales, biases }, &parts) |src, *dst| {
-            if (mlx_take_axis(dst, src, rhs, 0, s) != 0) return -1;
-        }
-        const wd = dequantizeAdmitted(qd.expertRows(gi.count), parts[0], parts[1], parts[2]) catch return -1;
-        defer wd.release();
-        return mlx_swapaxes(b_sel, arrFromBox(wd), -1, -2, s);
-    }
-    const wd = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
-    defer wd.release();
-    if (mlx_swapaxes(&wd_t, arrFromBox(wd), -1, -2, s) != 0) return -1;
-    return mlx_take_axis(b_sel, wd_t, rhs, 0, s);
 }
 
 pub fn mlx_quantize(
@@ -10079,21 +10041,11 @@ fn bf16KernelAdmits(out_dt: ext.DType) bool {
     return out_dt == .bfloat16;
 }
 
-/// Gather matmul in the dtype of its inputs, for result dtypes the bf16 kernels refuse.
-/// `a_rows` is [rows, 1, K] and `b_sel` is gi.shape + [K, N], already taken by gi.rhs.
-/// gi.lhs carries gi.shape, so the result is gi.shape + [1, N] with no reshape.
-fn gatherMatmulRows(res: *mlx_array, a_rows: mlx_array, b_sel: mlx_array, gi: GatherIndices, s: mlx_stream) c_int {
-    var a_sel = mlx_array_new();
-    defer _ = mlx_array_free(a_sel);
-    if (mlx_take_axis(&a_sel, a_rows, arrFromBox(gi.lhs), 0, s) != 0) return -1;
-    return mlx_matmul(res, a_sel, b_sel, s);
-}
-
 /// Batch indices for gather_mm and gather_qmm, built as stock builds them (ops.cpp
 /// indices_or_default and the broadcast after it). `lhs` and `rhs` are contiguous arrays of
 /// `count` elements in the row-major order of `shape`: int32 for signed input indices, so the
 /// kernel's qs_read_idx wraps negatives, and uint32 otherwise.
-const GatherIndices = struct {
+pub const GatherIndices = struct {
     lhs: *ArrayBox,
     rhs: *ArrayBox,
     shape: [ext.types.MAX_DIMS]i32,
@@ -10168,6 +10120,18 @@ fn gatherBroadcastIndices(lhs: ?*ArrayBox, rhs: ?*ArrayBox, a_batch: []const i32
     };
 }
 
+/// A broadcast view of `src` with shape `dims`, as stock's `broadcast` makes one: no copy.
+pub fn broadcastView(src: *ArrayBox, dims: []const i32) ext.Error!*ArrayBox {
+    var cdims: [ext.types.MAX_DIMS]c_int = undefined;
+    for (dims, 0..) |d, i| cdims[i] = d;
+    var r = mlx_array_new();
+    defer _ = mlx_array_free(r);
+    if (mlx_broadcast_to(&r, arrFromBox(src), &cdims, dims.len, .{}) != 0) return ext.Error.InvalidShape;
+    const view = boxFromArr(r) orelse return ext.Error.InvalidShape;
+    view.retain();
+    return view;
+}
+
 /// Output dims of a gather matmul with one row per batch entry: gi.shape + [1, N].
 fn gatherOutDims(gi: GatherIndices, n_dim: i32) ?[ext.types.MAX_DIMS]i32 {
     if (gi.ndim + 2 > ext.types.MAX_DIMS) return null;
@@ -10184,9 +10148,8 @@ pub fn mlx_gather_mm(
     lhs_indices: mlx_array,
     rhs_indices: mlx_array,
     sorted_indices: bool,
-    s: mlx_stream,
+    _: mlx_stream,
 ) callconv(.c) c_int {
-    _ = sorted_indices;
     // Stock gathers only when an index array is given; otherwise it returns matmul(a, b).
     if (optionalBox(lhs_indices) == null and optionalBox(rhs_indices) == null) return runMatmulImpl(res, a, b, null, 1.0, 0.0);
     const ab_raw = boxFromArr(a) orelse return -1;
@@ -10194,10 +10157,17 @@ pub fn mlx_gather_mm(
     if (ab_raw.storage == .empty or bb_raw.storage == .empty or bb_raw.tensor.ndim != 3) return -1;
     const out_dt = promoteDType(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
     if (!isFloatDType(out_dt)) return failErr("mlx_gather_mm: the result dtype must be a real floating type");
+    // f16 and f32 go to the gather owner, which reads a and b in their own layouts as stock does;
+    // bf16 keeps the bf16 kernel until gather step 3.
+    const owner = !bf16KernelAdmits(out_dt);
 
-    const ab_c = ensureContiguousBox(ab_raw) catch return -1;
+    if (owner) {
+        ab_raw.retain();
+        bb_raw.retain();
+    }
+    const ab_c = if (owner) ab_raw else ensureContiguousBox(ab_raw) catch return -1;
     defer ab_c.release();
-    const bb_c = ensureContiguousBox(bb_raw) catch return -1;
+    const bb_c = if (owner) bb_raw else ensureContiguousBox(bb_raw) catch return -1;
     defer bb_c.release();
     const ab = castBox(ab_c, out_dt) catch return -1;
     defer ab.release();
@@ -10208,7 +10178,7 @@ pub fn mlx_gather_mm(
     const K: u32 = @intCast(bb.tensor.shape[1]);
     const N: u32 = @intCast(bb.tensor.shape[2]);
     if (K == 0 or E == 0 or ab.tensor.ndim < 2 or ab.tensor.shape[ab.tensor.ndim - 1] != @as(i32, @intCast(K))) return -1;
-    if (ab.tensor.shape[ab.tensor.ndim - 2] != 1) return failErr("mlx_gather_mm: indexed gather_mm requires a.shape[-2] == 1");
+    if (!owner and ab.tensor.shape[ab.tensor.ndim - 2] != 1) return failErr("mlx_gather_mm: indexed gather_mm requires a.shape[-2] == 1");
     const lhs_rows: u32 = @intCast(ab.tensor.elemCount() / K);
 
     const gi = gatherBroadcastIndices(optionalBox(lhs_indices), optionalBox(rhs_indices), ab.tensor.shape[0 .. ab.tensor.ndim - 2], bb.tensor.shape[0..1]) catch {
@@ -10217,16 +10187,14 @@ pub fn mlx_gather_mm(
     defer gi.release();
     const out_dims = gatherOutDims(gi, bb.tensor.shape[2]) orelse return failErr("mlx_gather_mm: output ndim exceeds MAX_DIMS");
 
-    if (!bf16KernelAdmits(out_dt) and gi.count > 0 and N > 0) {
-        if (lhs_rows == 0) return -1;
-        const rows_sh = [_]c_int{ @intCast(lhs_rows), 1, @intCast(K) };
-        var a_rows = mlx_array_new();
-        defer _ = mlx_array_free(a_rows);
-        if (mlx_reshape(&a_rows, arrFromBox(ab), &rows_sh, rows_sh.len, s) != 0) return -1;
-        var b_sel = mlx_array_new();
-        defer _ = mlx_array_free(b_sel);
-        if (mlx_take_axis(&b_sel, arrFromBox(bb), arrFromBox(gi.rhs), 0, s) != 0) return -1;
-        return gatherMatmulRows(res, a_rows, b_sel, gi, s);
+    if (owner and gi.count > 0 and N > 0) {
+        return gather_owner.gatherMm(res, .{
+            .a = ab,
+            .b = bb,
+            .gi = gi,
+            .right_sorted = sorted_indices and optionalBox(lhs_indices) == null,
+            .out_dims = out_dims[0 .. gi.ndim + 2],
+        });
     }
 
     const out: *ArrayBox = if (gi.count > 0 and N > 0) blk: {
@@ -10281,12 +10249,12 @@ pub fn mlx_gather_qmm(
     mode: ?[*:0]const u8,
     global_scale: mlx_array,
     sorted_indices: bool,
-    s: mlx_stream,
+    _: mlx_stream,
 ) callconv(.c) c_int {
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_gather_qmm: global_scale is unsupported");
     }
-    _ = sorted_indices;
+    const has_indices = optionalBox(lhs_indices) != null or optionalBox(rhs_indices) != null;
     const qd = quantAdmit(.{
         .op = .gather_qmm,
         .x = x,
@@ -10297,10 +10265,16 @@ pub fn mlx_gather_qmm(
         .bits = bits,
         .mode = mode,
         .transpose = transpose_w,
-        .has_indices = optionalBox(lhs_indices) != null or optionalBox(rhs_indices) != null,
+        .has_indices = has_indices,
     }) orelse return -1;
+    // f16 and f32 go to the gather owner, which reads x in its own layout as stock does; bf16
+    // keeps the bf16 kernel until gather step 3.
+    const owner = !bf16KernelAdmits(qd.out_dtype);
+    if (owner and !has_indices) return failErr("mlx_gather_qmm: without indices stock calls quantized_matmul with a batched w, which is unsupported");
 
-    const xb_c = ensureContiguousBox(boxFromArr(x).?) catch return -1;
+    const x_raw = boxFromArr(x).?;
+    if (owner) x_raw.retain();
+    const xb_c = if (owner) x_raw else ensureContiguousBox(x_raw) catch return -1;
     defer xb_c.release();
     const xb = castBox(xb_c, qd.out_dtype) catch return -1;
     defer xb.release();
@@ -10313,15 +10287,26 @@ pub fn mlx_gather_qmm(
     const out_dims = gatherOutDims(gi, qd.n_dim) orelse return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
     if (gi.count > 0 and qd.n_len > 0 and qd.x_rows == 0) return failErr("mlx_gather_qmm: indices select rows of an empty x");
 
-    if (!bf16KernelAdmits(qd.out_dtype) and gi.count > 0 and qd.n_len > 0) {
-        var b_sel = mlx_array_new();
-        defer _ = mlx_array_free(b_sel);
-        if (gatherDequantizeSelected(qd, gi, w, scales, biases, &b_sel, s) != 0) return -1;
-        const rows_sh = [_]c_int{ qd.x_rows_dim, 1, qd.k_dim };
-        var a_rows = mlx_array_new();
-        defer _ = mlx_array_free(a_rows);
-        if (mlx_reshape(&a_rows, arrFromBox(xb), &rows_sh, rows_sh.len, s) != 0) return -1;
-        return gatherMatmulRows(res, a_rows, b_sel, gi, s);
+    if (owner and gi.count > 0 and qd.n_len > 0) {
+        const sc = castBox(boxFromArr(scales).?, qd.out_dtype) catch return -1;
+        defer sc.release();
+        const bi = castBox(boxFromArr(biases).?, qd.out_dtype) catch return -1;
+        defer bi.release();
+        return gather_owner.gatherQmm(res, .{
+            .x = xb,
+            .w = boxFromArr(w).?,
+            .scales = sc,
+            .biases = bi,
+            .gi = gi,
+            .right_sorted = sorted_indices and optionalBox(lhs_indices) == null,
+            .transpose = transpose_w,
+            .group_size = @intCast(qd.group_size),
+            .bits = @intCast(qd.bits),
+            .K = qd.k_dim,
+            .N = qd.n_dim,
+            .E = wt.shape[0],
+            .out_dims = out_dims[0 .. gi.ndim + 2],
+        });
     }
 
     const wb = ensureContiguousBox(boxFromArr(w).?) catch return -1;
