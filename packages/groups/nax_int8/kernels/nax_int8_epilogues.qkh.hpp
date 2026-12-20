@@ -191,57 +191,6 @@ struct NaxRowScaleStoreBf16 {
         }
         (void)all_held;
     }
-
-    template <qs_u32 CAP, typename C0, typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE void store_tile(
-        thread C0& ct_c,
-        const thread float (&acc)[CAP],
-        ulong hm,
-        bool all_held,
-        bool over,
-        QS_CONST_REF(Bindings) b,
-        int M,
-        int N,
-        int m0,
-        int n0
-    ) {
-        const bfloat qnan = bfloat(as_type<float>(0x7fc00000u));
-        device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
-        if (over) {
-            for (ushort i = 0, cap = ushort(ct_c.get_capacity()); i < cap; ++i) {
-                if (ct_c.is_valid_element(i)) {
-                    const auto ids = ct_c.get_multidimensional_index(i);
-                    const int m = m0 + (int)ids[1];
-                    const int n = n0 + (int)ids[0];
-                    if (m < M && n < N) {
-                        y_out[(size_t)m * (size_t)N + (size_t)n] = qnan;
-                    }
-                }
-            }
-        } else if (all_held) {
-#pragma clang loop unroll(full)
-            for (short i = 0; i < (short)CAP; ++i) {
-                const auto ids = ct_c.get_multidimensional_index(i);
-                const int m = m0 + (int)ids[1];
-                const int n = n0 + (int)ids[0];
-                if (m < M && n < N) {
-                    y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(acc[i] * b.qs__op_w_s[n]);
-                }
-            }
-        } else {
-#pragma clang loop unroll(full)
-            for (short i = 0; i < (short)CAP; ++i) {
-                if (((hm >> i) & 1ul) != 0ul) {
-                    const auto ids = ct_c.get_multidimensional_index(i);
-                    const int m = m0 + (int)ids[1];
-                    const int n = n0 + (int)ids[0];
-                    if (m < M && n < N) {
-                        y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(acc[i] * b.qs__op_w_s[n]);
-                    }
-                }
-            }
-        }
-    }
 #endif
 };
 

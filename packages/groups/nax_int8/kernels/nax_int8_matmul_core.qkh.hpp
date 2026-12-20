@@ -76,8 +76,8 @@ struct NaxMatmulDispatch<false, false> {
 
         QS_STATIC_ASSERT(ActLoader::is_direct_tensor && !ActLoader::uses_tgp_staging,
                          "NaxMatmulDispatch<false, false> requires direct ActLoader");
-        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum >= 32u),
-                         "NaxMatmulDispatch<false, false> requires direct WeightLoader");
+        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum == T::FG),
+                         "NaxMatmulDispatch<false, false> requires direct WeightLoader with k_quantum == FG");
 
         constexpr qs_u32 BM = T::BM;
         constexpr qs_u32 BN = T::BN;
@@ -386,8 +386,8 @@ struct NaxMatmulDispatch<true, false> {
 
         QS_STATIC_ASSERT(ActLoader::is_direct_tensor && !ActLoader::uses_tgp_staging,
                          "NaxMatmulDispatch<true, false> requires direct ActLoader");
-        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum >= 32u),
-                         "NaxMatmulDispatch<true, false> requires direct WeightLoader");
+        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum == T::FG),
+                         "NaxMatmulDispatch<true, false> requires direct WeightLoader with k_quantum == FG");
 
         constexpr qs_u32 BM = T::BM;
         constexpr qs_u32 BN = T::BN;
@@ -532,8 +532,8 @@ struct NaxMatmulDispatch<false, true> {
 
         QS_STATIC_ASSERT(ActLoader::is_direct_tensor && !ActLoader::uses_tgp_staging,
                          "NaxMatmulDispatch<false, true> requires direct ActLoader");
-        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum >= 32u),
-                         "NaxMatmulDispatch<false, true> requires direct WeightLoader");
+        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum == T::FG),
+                         "NaxMatmulDispatch<false, true> requires direct WeightLoader with k_quantum == FG");
 
         constexpr qs_u32 BN = T::BN;
         constexpr qs_u32 FG = T::FG;
@@ -541,8 +541,8 @@ struct NaxMatmulDispatch<false, true> {
         constexpr qs_u32 NSG = T::NSG;
         constexpr qs_u32 CAP = (16u * BN) / 32u;
         constexpr qs_u32 TILE_ELEMS = 16u * BN;
-        QS_STATIC_ASSERT(T::BM == 16u && FG >= 32u && (FG % 32u) == 0u,
-                         "NaxMatmulDispatch<false, true> requires BM == 16 and FG a positive multiple of 32");
+        QS_STATIC_ASSERT(T::BM == 16u && FG == 256u,
+                         "NaxMatmulDispatch<false, true> requires BM == 16 and FG == 256");
 
         const int M = (int)p.qs__op_m_dim;
         const int N = (int)p.qs__op_n_dim;
@@ -713,8 +713,8 @@ struct NaxW8a16Core {
 
         QS_STATIC_ASSERT(ActLoader::is_direct_tensor && !ActLoader::uses_tgp_staging,
                          "NaxW8a16Core requires direct ActLoader");
-        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum >= 32u),
-                         "NaxW8a16Core requires direct WeightLoader");
+        QS_STATIC_ASSERT(WeightLoader::is_direct_tensor && !WeightLoader::uses_tgp_staging && (WeightLoader::k_quantum == T::FG),
+                         "NaxW8a16Core requires direct WeightLoader with k_quantum == FG");
 
         constexpr qs_u32 BM_TILE = T::BM;
         constexpr qs_u32 CB_PER_TG = T::BN / 32u;

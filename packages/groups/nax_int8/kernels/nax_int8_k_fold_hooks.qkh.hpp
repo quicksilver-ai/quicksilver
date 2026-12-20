@@ -199,7 +199,6 @@ struct Int8PairedGateUpLoader {
     QS_STATIC_CONSTEXPR bool is_direct_tensor = true;
     QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;
     QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;
-    QS_STATIC_CONSTEXPR bool is_paired = true;
 
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_i8 apply(QS_CONST_REF(CtxT) ctx) {

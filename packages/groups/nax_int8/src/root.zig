@@ -84,9 +84,9 @@ test "quickgroup-nax-int8: kernel headers have SPDX, zero hardcoded operand poin
     try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "typedef typename Binding::weight_t WeightLoader;") != null);
     try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "Store::template store_tile<CAP>(") != null);
 
-    // Narrow dispatch must derive STEPS and nb from FG (no hardcoded FG == 256 or K >> 8).
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "FG == 256u") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "(qs_u32)K >> 8u") == null);
+    // Narrow dispatch enforces FG == 256u and all cores enforce WeightLoader::k_quantum == T::FG.
+    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "T::BM == 16u && FG == 256u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "WeightLoader::k_quantum == T::FG") != null);
     try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "constexpr qs_u32 STEPS = FG / 32u;") != null);
 
     // Loader hooks expose real compile-time policy traits and tensor/ptr builders.
@@ -144,15 +144,4 @@ test "quickgroup-nax-int8: all NAX INT8 graphs bind .act source_loader, use nax_
     const s1_abi = comptime fusion.params.deriveRootAbiLayout(s1, .metal);
     try std.testing.expectEqualStrings("x_q", s1_abi.buffers[0].name);
     try std.testing.expectEqualStrings("w_q", s1_abi.buffers[1].name);
-}
-
-test "quickgroup-nax-int8: narrow matmul validates generalized FG in {32, 64, 128, 256}" {
-    for ([_]u16{ 32, 64, 128, 256 }) |fg| {
-        var g = fusion.graphs.graph_nax_gemm_i8_narrow_m16_bn64_bf16;
-        g.single.matmul.tile_config.fg = fg;
-        switch (fusion.tree.validateGraph(g, .fast_lossless, .metal)) {
-            .ok => {},
-            .err => return error.UnexpectedNarrowFgValidationFailure,
-        }
-    }
 }
