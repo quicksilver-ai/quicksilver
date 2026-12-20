@@ -7876,6 +7876,15 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
                 \\
             ),
         );
+
+        // Explicit hf://@<ref> (even SemVer-shaped like @1.0.0) stays a literal HF revision,
+        // never reclassified as a SemVer range, and empty @ is refused with InvalidSpec.
+        var dep_hf_lit = try manifest.parseShorthandSpec(alloc, "hf://org/model@1.0.0", "model", .weight);
+        defer dep_hf_lit.deinit(alloc);
+        try std.testing.expectEqualStrings("1.0.0", dep_hf_lit.rev.?);
+        try std.testing.expect(dep_hf_lit.version == null);
+        try std.testing.expect(!dep_hf_lit.ref_from_default);
+        try std.testing.expectError(error.InvalidSpec, manifest.parseShorthandSpec(alloc, "hf://org/model@", "model", .weight));
     }
 
     // Decision 11 helper: isShortCommitSha accepts 4..39 and 41..63 hex, rejects full 40/64 and non-hex.

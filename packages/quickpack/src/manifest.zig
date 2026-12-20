@@ -1453,7 +1453,8 @@ pub fn parseShorthandSpec(
         const rest = spec["hf://".len..];
         const at = std.mem.lastIndexOfScalar(u8, rest, '@');
         const before_ref = if (at) |i| rest[0..i] else rest;
-        const ref_opt: ?[]const u8 = if (at) |i| rest[i + 1 ..] else null;
+        const rev = if (at) |i| rest[i + 1 ..] else "main";
+        if (rev.len == 0) return error.InvalidSpec;
         const split = try splitSubdir(before_ref, 0);
         if (!isSafeRelPath(split.base)) return error.InvalidSpec;
         const nm = if (explicit_name) |en| try a.dupe(u8, en) else try sanitizeName(a, split.subdir orelse split.base);
@@ -1461,7 +1462,8 @@ pub fn parseShorthandSpec(
         errdefer dep.deinit(a);
         dep.repo = try a.dupe(u8, split.base);
         dep.subdir = if (split.subdir) |sd| try a.dupe(u8, sd) else null;
-        try applyShorthandRef(a, &dep, ref_opt, "main");
+        dep.rev = try a.dupe(u8, rev);
+        dep.ref_from_default = (at == null);
         dep.sha256 = if (sha_opt) |h| try a.dupe(u8, h) else null;
         return dep;
     }
