@@ -4516,49 +4516,135 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
     );
 }
 
-test "D09 (#302): Metal NAX eligibility matches MLX rule (macOS 26.2+ and arch gen >= 17)" {
-    if (@import("builtin").os.tag != .macos) return;
-    const metal_c = struct {
-        extern "c" fn qs_metal_nax_eligible(is_macos_26_2_plus: u8, arch_name: ?[*:0]const u8) u8;
-    };
+test "D09 (#302 / #858): single-owner capability.naxEligible matches MLX rule (macOS 26.2+ and arch gen >= 17)" {
+    const mk = struct {
+        fn obs(os_major: u32, os_minor: u32, arch_name: []const u8) qs.qd_observe.QdObservation {
+            var o: qs.qd_observe.QdObservation = .{
+                .os_major = os_major,
+                .os_minor = os_minor,
+                .os_patch = 0,
+                .has_unified_memory = 1,
+                .supports_apple10 = 1,
+            };
+            o.setName("Apple M5");
+            o.setArchName(arch_name);
+            return o;
+        }
+    }.obs;
 
     // Apple9 (M3/M4: g15/g16) MUST NOT enable NAX even on macOS 26.2+ (fixes #296 D09).
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g15g"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g15s"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g15d"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g16g"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g16s"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g16d"));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_g15g")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_g15s")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_g15d")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_g16g")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_g16s")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_g16d")));
 
     // Apple7 (M1) and Apple8 (M2) MUST NOT enable NAX.
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g13g"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g14g"));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_g13g")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_g14g")));
 
     // Apple10 (M5: g17) requires macOS 26.2+ (macOS 26.0/26.1 MUST NOT enable NAX).
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(0, "applegpu_g17g"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(0, "applegpu_g17s"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(0, "applegpu_g17d"));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 0, "applegpu_g17g")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 1, "applegpu_g17g")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 1, "applegpu_g17s")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 1, "applegpu_g17d")));
 
     // Apple10+ (M5 base/Pro/Max/Ultra and future gen 18) on macOS 26.2+ enable NAX.
-    try std.testing.expectEqual(@as(u8, 1), metal_c.qs_metal_nax_eligible(1, "applegpu_g17g"));
-    try std.testing.expectEqual(@as(u8, 1), metal_c.qs_metal_nax_eligible(1, "applegpu_g17s"));
-    try std.testing.expectEqual(@as(u8, 1), metal_c.qs_metal_nax_eligible(1, "applegpu_g17d"));
-    try std.testing.expectEqual(@as(u8, 1), metal_c.qs_metal_nax_eligible(1, "applegpu_g18g"));
+    try std.testing.expect(qs.capability.naxEligible(mk(26, 2, "applegpu_g17g")));
+    try std.testing.expect(qs.capability.naxEligible(mk(26, 2, "applegpu_g17s")));
+    try std.testing.expect(qs.capability.naxEligible(mk(26, 2, "applegpu_g17d")));
+    try std.testing.expect(qs.capability.naxEligible(mk(27, 0, "applegpu_g17d")));
+    try std.testing.expect(qs.capability.naxEligible(mk(26, 2, "applegpu_g18g")));
 
     // Phone suffix 'p' requires gen >= 18 (matches MLX device.cpp).
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g17p"));
-    try std.testing.expectEqual(@as(u8, 1), metal_c.qs_metal_nax_eligible(1, "applegpu_g18p"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(0, "applegpu_g18p"));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_g17p")));
+    try std.testing.expect(qs.capability.naxEligible(mk(26, 2, "applegpu_g18p")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 1, "applegpu_g18p")));
 
     // Missing or malformed architecture names fail closed.
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, null));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, ""));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "ab"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_unknown"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "paravirtual"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "999"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g2?s"));
-    try std.testing.expectEqual(@as(u8, 0), metal_c.qs_metal_nax_eligible(1, "applegpu_g17"));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "ab")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_unknown")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "paravirtual")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "999")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_g2?s")));
+    try std.testing.expect(!qs.capability.naxEligible(mk(26, 2, "applegpu_g17")));
+}
+
+test "#858 single observer: metal.zig derives DeviceInfo from qd_observe.QdObservation via capability.zig" {
+    const Row = struct {
+        os_major: u32,
+        os_minor: u32,
+        name: []const u8,
+        arch_name: []const u8,
+        apple10: u8,
+        apple9: u8,
+        expected_nax: bool,
+        expected_api: u32,
+    };
+    const rows = [_]Row{
+        // M5 on macOS 26.1: Metal 4.0, NO NAX (kills legacy Metal 4 && Apple10 split).
+        .{
+            .os_major = 26,
+            .os_minor = 1,
+            .name = "Apple M5 Max",
+            .arch_name = "applegpu_g17s",
+            .apple10 = 1,
+            .apple9 = 1,
+            .expected_nax = false,
+            .expected_api = 4 << 16,
+        },
+        // M5 on macOS 26.2: Metal 4.0, NAX enabled.
+        .{
+            .os_major = 26,
+            .os_minor = 2,
+            .name = "Apple M5 Max",
+            .arch_name = "applegpu_g17s",
+            .apple10 = 1,
+            .apple9 = 1,
+            .expected_nax = true,
+            .expected_api = 4 << 16,
+        },
+        // M4 on macOS 26.2: Metal 4.0, NO NAX.
+        .{
+            .os_major = 26,
+            .os_minor = 2,
+            .name = "Apple M4 Max",
+            .arch_name = "applegpu_g16s",
+            .apple10 = 0,
+            .apple9 = 1,
+            .expected_nax = false,
+            .expected_api = 4 << 16,
+        },
+    };
+
+    for (rows) |row| {
+        var obs: qs.qd_observe.QdObservation = .{
+            .max_buffer_length = 64 * 1024 * 1024 * 1024,
+            .recommended_working_set_size = 96 * 1024 * 1024 * 1024,
+            .max_threadgroup_memory_length = 32 * 1024,
+            .max_threads_per_threadgroup = 1024,
+            .os_major = row.os_major,
+            .os_minor = row.os_minor,
+            .os_patch = 0,
+            .has_unified_memory = 1,
+            .supports_apple7 = 1,
+            .supports_apple8 = 1,
+            .supports_apple9 = row.apple9,
+            .supports_apple10 = row.apple10,
+            .supports_metal3 = 1,
+        };
+        obs.setName(row.name);
+        obs.setArchName(row.arch_name);
+
+        const rt_info = qs.backend.metal.deviceInfoFromObservationForTest(obs);
+        try std.testing.expectEqual(row.expected_nax, rt_info.supportsNax());
+        try std.testing.expectEqual(qs.capability.naxEligible(obs), rt_info.supportsNax());
+        try std.testing.expectEqual(row.expected_api, rt_info.api_version);
+        try std.testing.expectEqual(qs.capability.metalLanguageVersion(obs), rt_info.api_version);
+        try std.testing.expectEqualStrings(row.name, rt_info.name());
+    }
 }
 
 test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero backend calls on refusal" {

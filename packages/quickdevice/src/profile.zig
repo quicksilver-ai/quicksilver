@@ -471,27 +471,22 @@ pub const DeviceProfile = struct {
         return false;
     }
 
+    /// Returns the recorded `Origin` for `feature`, or `null` if the feature is absent.
+    pub fn featureOrigin(self: *const DeviceProfile, feature: []const u8) ?Origin {
+        if (feature.len == 0) return null;
+        for (self.features, 0..) |feat, idx| {
+            if (!std.ascii.eqlIgnoreCase(feat, feature)) continue;
+            if (idx >= self.features_origins.items.len) return null;
+            return self.features_origins.items[idx];
+        }
+        return null;
+    }
+
     /// Returns true iff `feature` is present AND was directly observed from hardware
     /// (`.metal` or `.host`), never solely from catalog, derived, declared, or overlay sources.
     pub fn hasObservedFeature(self: *const DeviceProfile, feature: []const u8) bool {
-        if (feature.len == 0) return false;
-        for (self.features, 0..) |feat, idx| {
-            if (!std.ascii.eqlIgnoreCase(feat, feature)) continue;
-            if (idx >= self.features_origins.items.len) return false;
-            const origin = self.features_origins.items[idx];
-            return origin == .metal or origin == .host;
-        }
-        return false;
-    }
-
-    /// Returns true iff this profile carries live hardware-observed Apple10 + Metal 4 + NAX
-    /// provenance from `probeHost` (never from declared YAML or environment variables).
-    pub fn hasObservedNaxProvenance(self: *const DeviceProfile) bool {
-        return self.provenance.gpu_family == .metal and
-            std.ascii.eqlIgnoreCase(self.gpu_family, "apple10") and
-            self.hasObservedFeature("metal4") and
-            self.hasObservedFeature("nax_int8") and
-            self.hasObservedFeature("nax_bf16");
+        const origin = self.featureOrigin(feature) orelse return false;
+        return origin == .metal or origin == .host;
     }
 
     pub fn hasTag(self: *const DeviceProfile, tag: []const u8) bool {
@@ -591,21 +586,29 @@ pub const DeviceProfile = struct {
     }
 
     pub fn addEndpoint(self: *DeviceProfile, allocator: Allocator, endpoint: []const u8) !void {
+        try self.addEndpointWithOrigin(allocator, endpoint, self.source);
+    }
+
+    pub fn addEndpointWithOrigin(self: *DeviceProfile, allocator: Allocator, endpoint: []const u8, origin: Origin) !void {
         const trimmed = std.mem.trim(u8, endpoint, " \t\r\n");
         if (trimmed.len == 0 or self.hasEndpoint(trimmed)) return;
         try self.endpoints_origins.ensureTotalCapacity(allocator, self.endpoints.len + 1);
         while (self.endpoints_origins.items.len < self.endpoints.len) self.endpoints_origins.appendAssumeCapacity(.missing);
         self.endpoints = try appendStrItem(allocator, self.endpoints, trimmed);
-        self.endpoints_origins.appendAssumeCapacity(self.source);
+        self.endpoints_origins.appendAssumeCapacity(origin);
     }
 
     pub fn addFeature(self: *DeviceProfile, allocator: Allocator, feature: []const u8) !void {
+        try self.addFeatureWithOrigin(allocator, feature, self.source);
+    }
+
+    pub fn addFeatureWithOrigin(self: *DeviceProfile, allocator: Allocator, feature: []const u8, origin: Origin) !void {
         const trimmed = std.mem.trim(u8, feature, " \t\r\n");
         if (trimmed.len == 0 or self.hasFeature(trimmed)) return;
         try self.features_origins.ensureTotalCapacity(allocator, self.features.len + 1);
         while (self.features_origins.items.len < self.features.len) self.features_origins.appendAssumeCapacity(.missing);
         self.features = try appendStrItem(allocator, self.features, trimmed);
-        self.features_origins.appendAssumeCapacity(self.source);
+        self.features_origins.appendAssumeCapacity(origin);
     }
 
     pub fn addTag(self: *DeviceProfile, allocator: Allocator, tag: []const u8) !void {

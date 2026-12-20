@@ -652,20 +652,24 @@ test "gpu: D09 (#302) Apple M1-M4 never report supportsNax()" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    const name = ctx.dev.info.name();
-    // Match "Apple M1".."Apple M4" at end-of-string or followed by space (so "M10" never matches "M1").
-    const pre_nax_prefixes = [_][]const u8{ "Apple M1", "Apple M2", "Apple M3", "Apple M4" };
-    var is_pre_nax = false;
-    for (pre_nax_prefixes) |prefix| {
-        if (std.mem.indexOf(u8, name, prefix)) |pos| {
-            const after = pos + prefix.len;
-            if (after == name.len or name[after] == ' ') {
-                is_pre_nax = true;
-                break;
-            }
-        }
-    }
-    if (is_pre_nax) {
+    // Single observer & rule parity (#858 / N1 / N20):
+    // 1. Live device observation matches default observation (runtime and quickdevice share qd_observe).
+    // 2. kern.osproductversion triple >= 26.2 agrees with @available(macOS 26.2, *) on this host (N1).
+    // 3. ctx.dev.info.supportsNax() and api_version equal capability.zig over the live observation.
+    const obs_dev = qs.qd_observe.observeDevice(ctx.dev.raw) orelse return error.MissingObservation;
+    const obs_def = qs.qd_observe.observeDefault() orelse return error.MissingObservation;
+    try std.testing.expectEqualStrings(obs_dev.nameSlice(), obs_def.nameSlice());
+    try std.testing.expectEqualStrings(obs_dev.archNameSlice(), obs_def.archNameSlice());
+    try std.testing.expectEqual(obs_dev.os_major, obs_def.os_major);
+    try std.testing.expectEqual(obs_dev.os_minor, obs_def.os_minor);
+    try std.testing.expectEqual(obs_dev.supports_apple10, obs_def.supports_apple10);
+    try std.testing.expectEqual(qs.qd_observe.availableMacos262ForTest(), qs.capability.isMacos262Plus(obs_dev));
+
+    const expected_nax = qs.capability.naxEligible(obs_dev);
+    try std.testing.expectEqual(expected_nax, ctx.dev.info.supportsNax());
+    try std.testing.expectEqual(qs.capability.metalLanguageVersion(obs_dev), ctx.dev.info.api_version);
+
+    if (qs.capability.appleFamily(obs_dev) < 10) {
         try std.testing.expect(!ctx.dev.info.supportsNax());
     }
     if (ctx.dev.info.supportsNax()) {

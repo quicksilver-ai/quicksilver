@@ -11,6 +11,8 @@
 const std = @import("std");
 
 pub const backend = @import("backend/backend.zig");
+pub const qd_observe = @import("qd_observe");
+pub const capability = @import("capability");
 pub const qsenv = @import("qsenv");
 pub const config = @import("config.zig");
 pub const ext = @import("ext/root.zig");

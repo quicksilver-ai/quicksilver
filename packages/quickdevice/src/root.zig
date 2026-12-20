@@ -12,6 +12,9 @@ pub const devmatch = @import("devmatch.zig");
 pub const matcher = @import("matcher.zig");
 pub const c_abi = @import("c_abi.zig");
 pub const backend_catalog = @import("backend_catalog");
+pub const observe = @import("qd_observe");
+pub const capability = @import("capability");
+pub const QdObservation = observe.QdObservation;
 
 // Top-level convenience re-exports
 pub const CURRENT_SCHEMA_VERSION = profile.CURRENT_SCHEMA_VERSION;
@@ -50,6 +53,7 @@ pub const CatalogEntry = probe.CatalogEntry;
 pub const CATALOG = &probe.CATALOG;
 pub const probeHost = probe.probeHost;
 pub const observeHostNax = probe.observeHostNax;
+pub const observeNaxFromObservation = probe.observeNaxFromObservation;
 
 pub const TargetSpec = matcher.TargetSpec;
 pub const Entry = matcher.Entry;

@@ -1067,23 +1067,32 @@ test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
 
     var metal: qd.DeviceProfile = .{};
     defer metal.deinit(a);
-    var minfo: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
-    const metal_name = "Apple M5 Ultra";
-    @memcpy(minfo.name[0..metal_name.len], metal_name);
-    minfo.has_unified_memory = 1;
-    minfo.max_threadgroup_memory_length = 32 * 1024;
-    minfo.max_threads_per_threadgroup = 1024;
-    minfo.language_version = (4 << 16) | 1;
-    minfo.apple_family = 10;
-    minfo.supports_metal4 = 1;
-    minfo.supports_nax = 1;
-    minfo.supports_bfloat = 1;
-    try qd.probe.applyMetalProbe(a, &metal, minfo);
+    var obs: qd.QdObservation = .{
+        .has_unified_memory = 1,
+        .max_threadgroup_memory_length = 32 * 1024,
+        .max_threads_per_threadgroup = 1024,
+        .os_major = 27,
+        .os_minor = 0,
+        .os_patch = 0,
+        .supports_apple7 = 1,
+        .supports_apple8 = 1,
+        .supports_apple9 = 1,
+        .supports_apple10 = 1,
+        .supports_metal3 = 1,
+    };
+    obs.setName("Apple M5 Ultra");
+    obs.setArchName("applegpu_g17d");
+    try qd.probe.applyMetalProbe(a, &metal, obs);
     try testing.expect(metal.provenance.chip == .metal);
     try testing.expect(metal.provenance.shared_mem_kb == .metal);
     try testing.expect(metal.provenance.max_threads_per_group == .metal);
     try testing.expect(metal.provenance.unified_memory == .metal);
+    try testing.expect(metal.provenance.gpu_family == .metal);
     try testing.expect(metal.provenance.driver_version == .derived);
+    try testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("metal4").?);
+    try testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("nax_int8").?);
+    try testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("nax_bf16").?);
+    try testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("bf16").?);
 
     var user_ov = try qd.parseOverlayYaml(a, "name: user\nvendor: amd\n");
     defer user_ov.deinit(a);
@@ -3374,45 +3383,82 @@ test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/l
     try testing.expectEqualStrings("k1", dup_flow_diag.key());
 }
 
-test "quickdevice #340: hasObservedFeature and hasObservedNaxProvenance require live Metal observation" {
+test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capability.zig (.derived) and observeHostNax uses capability.naxEligible" {
     const a = testing.allocator;
 
-    // 1. Declared-only apple10 YAML fixture has features, but NOT observed hardware provenance.
+    // 1. Declared-only apple10 YAML fixture has declared features, NOT hardware provenance.
     var declared = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
     defer declared.deinit(a);
     try testing.expect(declared.hasFeature("metal4"));
     try testing.expect(declared.hasFeature("nax_int8"));
     try testing.expect(declared.hasFeature("nax_bf16"));
+    try testing.expectEqual(qd.profile.Origin.declared, declared.featureOrigin("metal4").?);
+    try testing.expectEqual(qd.profile.Origin.declared, declared.featureOrigin("nax_int8").?);
     try testing.expect(!declared.hasObservedFeature("metal4"));
     try testing.expect(!declared.hasObservedFeature("nax_int8"));
-    try testing.expect(!declared.hasObservedNaxProvenance());
 
-    // 2. Live Metal observation of Apple10 + Metal 4 + NAX satisfies observed provenance.
+    // 2. M5 (gen 17, Apple10) on macOS 26.2+ derives metal4, nax_int8, nax_bf16, bf16 with .derived origin.
+    var obs_m5_262: qd.QdObservation = .{
+        .has_unified_memory = 1,
+        .os_major = 26,
+        .os_minor = 2,
+        .os_patch = 0,
+        .supports_apple7 = 1,
+        .supports_apple8 = 1,
+        .supports_apple9 = 1,
+        .supports_apple10 = 1,
+        .supports_metal3 = 1,
+    };
+    obs_m5_262.setName("Apple M5");
+    obs_m5_262.setArchName("applegpu_g17g");
     var observed: qd.DeviceProfile = .{};
     defer observed.deinit(a);
-    var minfo: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
-    @memcpy(minfo.name[0..8], "Apple M5");
-    minfo.apple_family = 10;
-    minfo.has_unified_memory = 1;
-    minfo.supports_metal4 = 1;
-    minfo.supports_nax = 1;
-    try qd.probe.applyMetalProbe(a, &observed, minfo);
-    try testing.expect(observed.hasObservedFeature("metal4"));
-    try testing.expect(observed.hasObservedFeature("nax_int8"));
-    try testing.expect(observed.hasObservedFeature("nax_bf16"));
-    try testing.expect(observed.hasObservedNaxProvenance());
+    try qd.probe.applyMetalProbe(a, &observed, obs_m5_262);
+    try testing.expect(observed.provenance.gpu_family == .metal);
+    try testing.expectEqualStrings("apple10", observed.gpu_family);
+    try testing.expectEqualStrings("Metal 4.0", observed.driver_version);
+    try testing.expect(observed.provenance.driver_version == .derived);
+    try testing.expect(observed.hasFeature("metal4"));
+    try testing.expect(observed.hasFeature("nax_int8"));
+    try testing.expect(observed.hasFeature("nax_bf16"));
+    try testing.expect(observed.hasFeature("bf16"));
+    try testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("metal4").?);
+    try testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("nax_int8").?);
+    try testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("nax_bf16").?);
+    try testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("bf16").?);
+    try testing.expect(qd.observeNaxFromObservation(obs_m5_262));
 
-    // 3. Non-Apple10 Metal host + declared overlay claiming apple10/metal4/nax_* stays false.
+    // 3. M5 (gen 17, Apple10) on macOS 26.1 has metal4 + bf16, but NO NAX (kills legacy Metal 4 && Apple10 rule).
+    var obs_m5_261 = obs_m5_262;
+    obs_m5_261.os_minor = 1;
+    var observed_261: qd.DeviceProfile = .{};
+    defer observed_261.deinit(a);
+    try qd.probe.applyMetalProbe(a, &observed_261, obs_m5_261);
+    try testing.expect(observed_261.hasFeature("metal4"));
+    try testing.expect(observed_261.hasFeature("bf16"));
+    try testing.expect(!observed_261.hasFeature("nax_int8"));
+    try testing.expect(!observed_261.hasFeature("nax_bf16"));
+    try testing.expect(!qd.observeNaxFromObservation(obs_m5_261));
+
+    // 4. M4 (Apple9) on macOS 26.2+ has metal4 + bf16, NO NAX; spoofed overlay stays .user, not .derived/.metal.
+    var obs_m4: qd.QdObservation = .{
+        .has_unified_memory = 1,
+        .os_major = 26,
+        .os_minor = 2,
+        .os_patch = 0,
+        .supports_apple7 = 1,
+        .supports_apple8 = 1,
+        .supports_apple9 = 1,
+        .supports_apple10 = 0,
+        .supports_metal3 = 1,
+    };
+    obs_m4.setName("Apple M4");
+    obs_m4.setArchName("applegpu_g16g");
     var non_nax: qd.DeviceProfile = .{};
     defer non_nax.deinit(a);
-    var m9: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
-    @memcpy(m9.name[0..8], "Apple M4");
-    m9.apple_family = 9;
-    m9.has_unified_memory = 1;
-    m9.supports_metal4 = 0;
-    m9.supports_nax = 0;
-    try qd.probe.applyMetalProbe(a, &non_nax, m9);
-    try testing.expect(!non_nax.hasObservedNaxProvenance());
+    try qd.probe.applyMetalProbe(a, &non_nax, obs_m4);
+    try testing.expect(!non_nax.hasFeature("nax_int8"));
+    try testing.expect(!qd.observeNaxFromObservation(obs_m4));
     var spoof_ov = try qd.parseOverlayYaml(a,
         \\gpu_family: apple10
         \\add_features: [metal4, nax_int8, nax_bf16]
@@ -3422,11 +3468,10 @@ test "quickdevice #340: hasObservedFeature and hasObservedNaxProvenance require 
     var merged = try qd.yaml.mergeFrom(a, &non_nax, &spoof_ov, .user);
     defer merged.deinit(a);
     try testing.expect(merged.hasFeature("nax_int8"));
+    try testing.expectEqual(qd.profile.Origin.user, merged.featureOrigin("nax_int8").?);
     try testing.expect(!merged.hasObservedFeature("nax_int8"));
-    try testing.expect(!merged.hasObservedNaxProvenance());
 
-    // 4. `qd.observeHostNax` is exported with the bool-only gate signature (comptime check keeps
-    //    `quickdevice-test` headless without invoking Metal).
+    // 5. `qd.observeHostNax` keeps the bool-only gate signature (headless comptime check).
     const observer_fn: *const fn (std.mem.Allocator) anyerror!bool = qd.observeHostNax;
     _ = observer_fn;
 }
@@ -3581,12 +3626,12 @@ test "#415 (Test 3): applyMetalProbe stamps vendor provenance as .metal" {
     const a = testing.allocator;
     var metal: qd.DeviceProfile = .{};
     defer metal.deinit(a);
-    var minfo: qd.probe.QdMetalInfo = std.mem.zeroes(qd.probe.QdMetalInfo);
-    const metal_name = "Apple M5 Max";
-    @memcpy(minfo.name[0..metal_name.len], metal_name);
-    minfo.apple_family = 10;
-    minfo.has_unified_memory = 1;
-    try qd.probe.applyMetalProbe(a, &metal, minfo);
+    var obs: qd.QdObservation = .{
+        .supports_apple10 = 1,
+        .has_unified_memory = 1,
+    };
+    obs.setName("Apple M5 Max");
+    try qd.probe.applyMetalProbe(a, &metal, obs);
     try testing.expectEqual(qd.Vendor.apple, metal.vendor);
     try testing.expectEqual(qd.profile.Origin.metal, metal.provenance.vendor);
 }

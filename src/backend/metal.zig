@@ -4,6 +4,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs_metal_c = @import("qs_metal_c");
+const qd_observe = @import("qd_observe");
+const capability = @import("capability");
 const metal_units = @import("metal_units");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
@@ -14,17 +16,6 @@ const MathMode = types.MathMode;
 const is_macos = builtin.os.tag == .macos;
 
 const c_impl = struct {
-    pub const QsDeviceInfo = extern struct {
-        name: [128]u8,
-        max_buffer_length: u64,
-        max_recommended_working_set_size: u64,
-        max_threadgroup_memory_length: u32,
-        max_threads_per_threadgroup: u32,
-        language_version: u32,
-        has_unified_memory: u8,
-        supports_nax: u8,
-    };
-
     pub extern "c" fn qs_metal_last_error() ?[*:0]const u8;
     pub extern "c" fn qs_metal_latch_eager_v2(enabled: c_int) c_int;
     // Detect a C function declared exclusively under `#ifdef QS_ENABLE_TEST_PROBES` in
@@ -35,7 +26,6 @@ const c_impl = struct {
         pub extern "c" fn qs_metal_set_residency_refresh_ms_override(ms: c_long) void;
         pub extern "c" fn qs_metal_reset_eager_imp_hits() void;
         pub extern "c" fn qs_metal_eager_imp_hits() u64;
-        pub extern "c" fn qs_device_supports_residency_sets(dev: ?*anyopaque) c_int;
         pub extern "c" fn qs_queue_residency_stats(
             queue: ?*anyopaque,
             out_refs: ?*u32,
@@ -53,13 +43,13 @@ const c_impl = struct {
             dev: ?*anyopaque,
             source: [*]const u8,
             source_len: usize,
+            lang_ver: u32,
             math_mode: c_int,
         ) c_int;
     } else struct {};
 
     pub extern "c" fn qs_device_default() ?*anyopaque;
     pub extern "c" fn qs_device_release(dev: ?*anyopaque) void;
-    pub extern "c" fn qs_device_info(dev: ?*anyopaque, out_info: *QsDeviceInfo) c_int;
     pub extern "c" fn qs_device_arch_name(dev: ?*anyopaque, out_buf: [*]u8, cap: usize) c_int;
 
     pub extern "c" fn qs_queue_create(dev: ?*anyopaque) ?*anyopaque;
@@ -91,6 +81,7 @@ const c_impl = struct {
         source: [*]const u8,
         source_len: usize,
         fn_name: [*:0]const u8,
+        lang_ver: u32,
         math_mode: c_int,
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
@@ -172,6 +163,7 @@ else
 
 var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
 var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_metal_lang_ver: std.atomic.Value(u32) = .init(0);
 
 // ── Temporary #528 Legacy `pub` Allow-List ─────────────────────────────────────────────────────
 // No new `pub` free functions may be added here; new backend operations MUST be `hal.VTable` slots.
@@ -217,37 +209,60 @@ pub fn precompiledMetallibBytes(name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Pure derivation of Metal `DeviceInfo` from a single `qd_observe.QdObservation` via `capability.zig`.
+fn deviceInfoFromObservation(obs: qd_observe.QdObservation) hal.DeviceInfo {
+    var info: hal.DeviceInfo = .{
+        .backend = .metal,
+        .max_buffer_bytes = obs.max_buffer_length,
+        .recommended_working_set_bytes = obs.recommended_working_set_size,
+        .shared_mem_per_block_bytes = obs.max_threadgroup_memory_length,
+        .max_threads_per_block = obs.max_threads_per_threadgroup,
+        .warp_size = 32,
+        .api_version = capability.metalLanguageVersion(obs),
+        .has_unified_memory = obs.has_unified_memory != 0,
+        .matrix_accel = if (capability.naxEligible(obs)) .apple_nax else .apple_simdgroup,
+    };
+    const span = obs.nameSlice();
+    const n = @min(span.len, info.name_buf.len);
+    @memcpy(info.name_buf[0..n], span[0..n]);
+    info.name_len = n;
+    return info;
+}
+
+fn resolveMetalLangVer(dev: *anyopaque) Error!u32 {
+    const cached = g_metal_lang_ver.load(.acquire);
+    if (cached != 0) return cached;
+    const obs = qd_observe.observeDevice(dev) orelse return Error.DeviceInfoFailed;
+    const lang_ver = capability.metalLanguageVersion(obs);
+    g_metal_lang_ver.store(lang_ver, .release);
+    return lang_ver;
+}
+
+/// Test-only access to pure Metal `DeviceInfo` derivation from `QdObservation` (single-observer parity test).
+pub fn deviceInfoFromObservationForTest(obs: qd_observe.QdObservation) hal.DeviceInfo {
+    comptime {
+        if (!builtin.is_test) @compileError("deviceInfoFromObservationForTest is test-only");
+    }
+    return deviceInfoFromObservation(obs);
+}
+
 fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
     const eager_v2 = try hal.backendConfigEagerV2(cfg);
 
     const raw = c_impl.qs_device_default() orelse return Error.NoMetalDevice;
-    var raw_info: c_impl.QsDeviceInfo = undefined;
-    if (c_impl.qs_device_info(raw, &raw_info) != 0) {
+    const obs = qd_observe.observeDevice(raw) orelse {
         c_impl.qs_device_release(raw);
         return Error.DeviceInfoFailed;
-    }
+    };
     // Latch C mirror strictly AFTER device creation and info succeed (F5 / rev 3 invariant 3:
     // a failing deviceInitDefault never latches).
     if (!latchEagerV2(eager_v2)) {
         c_impl.qs_device_release(raw);
         return Error.InvalidEnvValue;
     }
-    out_info.* = .{
-        .backend = .metal,
-        .max_buffer_bytes = raw_info.max_buffer_length,
-        .recommended_working_set_bytes = raw_info.max_recommended_working_set_size,
-        .shared_mem_per_block_bytes = raw_info.max_threadgroup_memory_length,
-        .max_threads_per_block = raw_info.max_threads_per_threadgroup,
-        .warp_size = 32,
-        .api_version = raw_info.language_version,
-        .has_unified_memory = raw_info.has_unified_memory != 0,
-        .matrix_accel = if (raw_info.supports_nax != 0) .apple_nax else .apple_simdgroup,
-    };
-    const c_name: [*:0]const u8 = @ptrCast(&raw_info.name);
-    const span = std.mem.span(c_name);
-    const n = @min(span.len, out_info.name_buf.len);
-    @memcpy(out_info.name_buf[0..n], span[0..n]);
-    out_info.name_len = n;
+    const info = deviceInfoFromObservation(obs);
+    g_metal_lang_ver.store(info.api_version, .release);
+    out_info.* = info;
     return raw;
 }
 
@@ -335,7 +350,8 @@ pub fn supportsResidencySetsForTest(dev_raw: *anyopaque) bool {
     }
     if (hal.registry.isDynamicallyLoaded(.metal)) return false;
     if (comptime is_macos and c_impl.has_test_probes) {
-        return c_impl.test_probes.qs_device_supports_residency_sets(dev_raw) > 0;
+        const obs = qd_observe.observeDevice(dev_raw) orelse return false;
+        return obs.supports_residency_sets != 0;
     }
     return false;
 }
@@ -472,11 +488,13 @@ fn kernelCompile(
     const pso = switch (lang) {
         .msl => blk: {
             registerPrecompiledLibraries();
+            const lang_ver = try resolveMetalLangVer(dev);
             break :blk c_impl.qs_pipeline_compile(
                 dev,
                 source.ptr,
                 source.len,
                 fn_name_z.ptr,
+                lang_ver,
                 @intFromEnum(math_mode),
                 &max_tg,
                 &simd_w,
@@ -582,7 +600,6 @@ pub fn comptimeAssertSameLayout(comptime ZigT: type, comptime CT: type) void {
 
 comptime {
     @setEvalBranchQuota(100_000);
-    comptimeAssertSameLayout(c_impl.QsDeviceInfo, qs_metal_c.QsDeviceInfo);
     comptimeAssertSameLayout(hal.ReplayCmd, qs_metal_c.QsMetalReplayCmd);
     comptimeAssertSameLayout(hal.ReplayBind, qs_metal_c.QsMetalReplayBind);
     comptimeAssertSameLayout(hal.ReplayPatchTensor, qs_metal_c.QsMetalPatchTensor);
@@ -896,6 +913,7 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "comptimeAssertSameLayout",
     "c",
     "precompiledMetallibBytes",
+    "deviceInfoFromObservationForTest",
     "latchEagerV2ForTest",
     "ResidencyStats",
     "setResidencyRefreshMsOverrideForTest",
@@ -939,4 +957,46 @@ comptime {
     if (decl_names.len != allowed.len) {
         @compileError("backend.metal pub decl count mismatch against shrink-only allow-list");
     }
+}
+
+test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig rules with quickdevice" {
+    var obs_m5_261: qd_observe.QdObservation = .{
+        .max_buffer_length = 64 * 1024 * 1024 * 1024,
+        .recommended_working_set_size = 96 * 1024 * 1024 * 1024,
+        .max_threadgroup_memory_length = 32768,
+        .max_threads_per_threadgroup = 1024,
+        .os_major = 26,
+        .os_minor = 1,
+        .os_patch = 0,
+        .has_unified_memory = 1,
+        .supports_apple7 = 1,
+        .supports_apple8 = 1,
+        .supports_apple9 = 1,
+        .supports_apple10 = 1,
+        .supports_metal3 = 1,
+    };
+    obs_m5_261.setName("Apple M5 Max");
+    obs_m5_261.setArchName("applegpu_g17s");
+
+    const info_261 = deviceInfoFromObservation(obs_m5_261);
+    try std.testing.expectEqual(hal.BackendKind.metal, info_261.backend);
+    try std.testing.expectEqualStrings("Apple M5 Max", info_261.name());
+    try std.testing.expectEqual(@as(u32, 4 << 16), info_261.api_version);
+    try std.testing.expectEqual(hal.MatrixAccel.apple_simdgroup, info_261.matrix_accel);
+    try std.testing.expect(!info_261.supportsNax());
+
+    var obs_m5_262 = obs_m5_261;
+    obs_m5_262.os_minor = 2;
+    const info_262 = deviceInfoFromObservation(obs_m5_262);
+    try std.testing.expectEqual(@as(u32, 4 << 16), info_262.api_version);
+    try std.testing.expectEqual(hal.MatrixAccel.apple_nax, info_262.matrix_accel);
+    try std.testing.expect(info_262.supportsNax());
+
+    var obs_m4_262 = obs_m5_262;
+    obs_m4_262.supports_apple10 = 0;
+    obs_m4_262.setName("Apple M4 Max");
+    obs_m4_262.setArchName("applegpu_g16s");
+    const info_m4 = deviceInfoFromObservation(obs_m4_262);
+    try std.testing.expectEqual(hal.MatrixAccel.apple_simdgroup, info_m4.matrix_accel);
+    try std.testing.expect(!info_m4.supportsNax());
 }

@@ -4934,4 +4934,55 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        .id = "CAP-1",
+        .added_by = "nax-eligibility-pr1",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickdevice/src/capability.zig" },
+            .{ .path = "packages/quickdevice/src/probe.zig" },
+            .{ .path = "src/backend/metal.zig" },
+            .{ .path = "src/backend/registry.zig" },
+            .{ .path = "src/mlx_nax_qmm.zig" },
+            .{ .path = "src/mlx_nax_gemm.zig" },
+            .{ .path = "src/mlx_nax_sdpa.zig" },
+            .{ .path = "src/mlx_compat/mlx.zig" },
+            .{ .path = "packages/groups/qwen4/src/controls.zig" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "naxEligible" },
+                    .{ .exact = "metalLanguageVersion" },
+                    .{ .exact = "skuTier" },
+                    .{ .exact = "mlxArchString" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "CAP-2",
+        .added_by = "nax-eligibility-pr1",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickdevice/src/observe.zig" },
+            .{ .path = "packages/quickdevice/src/capability.zig" },
+            .{ .path = "packages/quickdevice/src/probe.zig" },
+            .{ .path = "packages/quickdevice/src/root.zig" },
+            .{ .path = "src/backend/metal.zig" },
+            .{ .path = "src/root.zig" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "qd_observe" },
+                    .{ .exact = "qd_observe_device" },
+                    .{ .exact = "observeDefault" },
+                    .{ .exact = "observeDevice" },
+                },
+            },
+        },
+    },
 };
