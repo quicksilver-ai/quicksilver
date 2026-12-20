@@ -24,8 +24,6 @@ const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const kg_elem = @import("quickgroup_elem");
 
-pub const ELEM_OPS_MSL = @embedFile("../metal/qs_elem_ops.metal");
-
 // ── Exact `mlx-c` ABI Types (matching `include/mlx/c/*.h`) ───────────────────
 
 pub const mlx_array = extern struct { ctx: ?*anyopaque = null };
@@ -3943,9 +3941,10 @@ inline fn ceilDiv(a: u32, b: u32) u32 {
 }
 
 fn getElemPso(dev: ext.Device, cache: *ext.PipelineCache, fn_name_z: [:0]const u8) ext.Error!ext.Pipeline {
+    const msl_source = kg_elem.sourceFor(fn_name_z) orelse return error.FunctionNotFound;
     const bundle: ext.KernelBundle = .{
         .fn_name_z = fn_name_z,
-        .msl_source = kg_elem.sourceFor(fn_name_z) orelse ELEM_OPS_MSL,
+        .msl_source = msl_source,
         .math_mode = .precise,
     };
     return cache.getOrCompileBundle(dev, bundle);

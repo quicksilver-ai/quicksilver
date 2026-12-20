@@ -2102,6 +2102,25 @@ pub fn build(b: *std.Build) void {
     const kg_ops_step = b.step("quickgroup-ops-test", "Run quickgroup-ops single-owner manifest and entry conformance tests");
     kg_ops_step.dependOn(&run_kg_ops.step);
     test_step.dependOn(kg_ops_step);
+    // Single-owner elementwise kernel group conformance tests.
+    const kg_elem_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/elem/test/conformance_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
+        },
+    });
+    const kg_elem_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-elem-test",
+        .root_module = kg_elem_test_mod,
+    });
+    const run_kg_elem = b.addRunArtifact(kg_elem_tests);
+    const kg_elem_step = b.step("quickgroup-elem-test", "Run quickgroup-elem single-owner manifest and entry conformance tests");
+    kg_elem_step.dependOn(&run_kg_elem.step);
+    test_step.dependOn(kg_elem_step);
+
     // Single-owner Metal 4.0 NAX kernel group conformance tests.
     const kg_nax_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/nax/test/conformance_tests.zig"),

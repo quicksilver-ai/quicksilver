@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Headless conformance tests for `quickgroup-elem`:
+//! - Every declared entry is unique across all 5 units, matches `kernel void <name>(` in its
+//!   own `.qk.hpp` unit, and routes back to that exact unit via `sourceFor`.
+//! - Every `.qk.hpp` unit's `kernel void` count matches its entry list length (bijection).
+//! - `backends.tsv` declares all 5 units as Metal-only `.precise`.
+//! - Deleted dead kernels (`qs_elem_softmax_axis_{f32,bf16}`) are absent.
+
+const std = @import("std");
+const kg_elem = @import("quickgroup_elem");
+
+const UnitSpec = struct {
+    rel_path: []const u8,
+    msl: []const u8,
+    entries: []const [:0]const u8,
+};
+
+const ALL_UNITS = [_]UnitSpec{
+    .{
+        .rel_path = "kernels/qs_elem_unary_binary.qk.hpp",
+        .msl = kg_elem.UNARY_BINARY_MSL,
+        .entries = &kg_elem.UNARY_BINARY_ENTRIES,
+    },
+    .{
+        .rel_path = "kernels/qs_elem_movement.qk.hpp",
+        .msl = kg_elem.MOVEMENT_MSL,
+        .entries = &kg_elem.MOVEMENT_ENTRIES,
+    },
+    .{
+        .rel_path = "kernels/qs_elem_reduce_tile.qk.hpp",
+        .msl = kg_elem.REDUCE_TILE_MSL,
+        .entries = &kg_elem.REDUCE_TILE_ENTRIES,
+    },
+    .{
+        .rel_path = "kernels/qs_elem_index_sort_quant.qk.hpp",
+        .msl = kg_elem.INDEX_SORT_QUANT_MSL,
+        .entries = &kg_elem.INDEX_SORT_QUANT_ENTRIES,
+    },
+    .{
+        .rel_path = "kernels/qs_elem_nn_sdpa.qk.hpp",
+        .msl = kg_elem.NN_SDPA_MSL,
+        .entries = &kg_elem.NN_SDPA_ENTRIES,
+    },
+};
+
+fn countKernelDecls(src: []const u8) usize {
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "kernel void ") and !std.mem.startsWith(u8, line, "kernel void NAME(")) {
+            count += 1;
+        } else if (std.mem.startsWith(u8, line, "QS_LN(")) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn hasKernelDecl(src: []const u8, entry: []const u8, sig_buf: *[128]u8) !bool {
+    const direct = try std.fmt.bufPrint(sig_buf, "kernel void {s}(", .{entry});
+    if (std.mem.indexOf(u8, src, direct) != null) return true;
+    const macro_inst = try std.fmt.bufPrint(sig_buf, "QS_LN({s},", .{entry});
+    return std.mem.indexOf(u8, src, macro_inst) != null;
+}
+
+test "quickgroup-elem: manifests, bijection, uniqueness, sourceFor routing, and dead-kernel absence" {
+    try std.testing.expect(std.mem.indexOf(u8, kg_elem.PACKAGE_MANIFEST, "name: quickgroup-elem") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_elem.PACKAGE_MANIFEST, "test: zig build quickgroup-elem-test") != null);
+
+    var row_buf: [160]u8 = undefined;
+    var sig_buf: [128]u8 = undefined;
+    var total_entries: usize = 0;
+
+    for (ALL_UNITS, 0..) |unit, ui| {
+        const row = try std.fmt.bufPrint(&row_buf, "{s}\tmetal\tprecise", .{unit.rel_path});
+        try std.testing.expect(std.mem.indexOf(u8, kg_elem.BACKENDS_MANIFEST, row) != null);
+
+        // Exact bijection: number of kernel definitions (direct + macro-instantiated) equals entry list length.
+        try std.testing.expectEqual(unit.entries.len, countKernelDecls(unit.msl));
+        total_entries += unit.entries.len;
+
+        for (unit.entries, 0..) |entry, ei| {
+            // Unique within unit and across all subsequent units.
+            for (unit.entries[ei + 1 ..]) |other| {
+                try std.testing.expect(!std.mem.eql(u8, entry, other));
+            }
+            for (ALL_UNITS[ui + 1 ..]) |other_unit| {
+                for (other_unit.entries) |other| {
+                    try std.testing.expect(!std.mem.eql(u8, entry, other));
+                }
+            }
+
+            // Defined in its unit MSL and routed back to this exact unit by sourceFor.
+            try std.testing.expect(try hasKernelDecl(unit.msl, entry, &sig_buf));
+            const routed = kg_elem.sourceFor(entry) orelse return error.MissingSourceForEntry;
+            try std.testing.expectEqual(unit.msl.ptr, routed.ptr);
+            try std.testing.expectEqual(unit.msl.len, routed.len);
+        }
+    }
+
+    // 124 live kernels moved (5 dead/unreachable kernels deleted from legacy qs_elem_ops.metal).
+    try std.testing.expectEqual(@as(usize, 124), total_entries);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_softmax_axis_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_f32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_bf16") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_elem_reduce_axis_i32") == null);
+    try std.testing.expect(kg_elem.sourceFor("qs_nonexistent_elem_kernel") == null);
+}
