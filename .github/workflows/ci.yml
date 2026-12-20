@@ -172,7 +172,7 @@ jobs:
           printf '%s\n' "$skill_out" | sed -n '1,5p'
           ./zig-out/bin/qpk scan src/
           ./zig-out/bin/qpk scan packages/quickformats
-          (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4)
+          (cd packages/backends/quickrdna4 && ../../../zig-out/bin/qpk resolve --endpoint rdna4 --device ../../quickdevice/src/fixtures/gfx1201.yaml)
           (cd packages/backends/quickmetal && ../../../zig-out/bin/qpk resolve --endpoint metal)
           zig build qquant -Doptimize=ReleaseFast
           ./zig-out/bin/qquant --version
