@@ -1641,3 +1641,63 @@ test "fusion Class-B extensions X8, X9, X11-X16: fail-closed contract refusals" 
         try std.testing.expect(std.mem.indexOf(u8, min_body, "QS_METAL_ATTRS") == null);
     }
 }
+
+test "fusion: MatmulCore weight_value_type governs mixed-precision weight compatibility" {
+    const i8_vt: contract.ValueType = .{ .dtype = .int8 };
+    const bf16_vt: contract.ValueType = .{ .dtype = .bfloat16 };
+    const f32_vt: contract.ValueType = .{ .dtype = .float32 };
+
+    // 1. W8A16 MatmulCore explicitly declares `.weight_value_type = int8` and validates cleanly.
+    try std.testing.expect(graphs.graph_nax_w8a16_b256f_bf16.single.matmul.weight_value_type != null);
+    try std.testing.expect(graphs.graph_nax_w8a16_b256f_bf16.single.matmul.weight_value_type.?.eql(i8_vt));
+    switch (tree.validateGraph(graphs.graph_nax_w8a16_b256f_bf16, .fast_lossless, .metal)) {
+        .ok => {},
+        .err => return error.UnexpectedValidationFailure,
+    }
+
+    // 2. Non-W8A16 bf16 -> f32 MatmulCore (`.weight_value_type = null`) refuses an int8 weight loader.
+    {
+        var g = graphs.graph_nax_w8a16_b256f_bf16;
+        g.single.matmul.weight_value_type = null;
+        switch (tree.validateGraph(g, .fast_lossless, .metal)) {
+            .err => |f| {
+                try std.testing.expectEqual(tree.RuleId.rule3_type_pair_width_transform, f.rule);
+                try std.testing.expectEqual(contract.SlotKind.weight, f.slot);
+            },
+            .ok => return error.ExpectedFailure,
+        }
+    }
+
+    // 3. W8A16 MatmulCore (`.weight_value_type = int8`) refuses a non-int8 (bf16 -> f32) weight loader.
+    {
+        var w_bf16 = graphs.node_w8a16_int8_weight_loader;
+        w_bf16.contract.type_pairs = &.{.{ .in = bf16_vt, .out = f32_vt }};
+        var g = graphs.graph_nax_w8a16_b256f_bf16;
+        g.single.matmul.slot_contracts.weight.accepted_type_pairs = &.{.{ .in = bf16_vt, .out = f32_vt }};
+        g.single.matmul.slots.weight = &w_bf16;
+        switch (tree.validateGraph(g, .fast_lossless, .metal)) {
+            .err => |f| {
+                try std.testing.expectEqual(tree.RuleId.rule3_type_pair_width_transform, f.rule);
+                try std.testing.expectEqual(contract.SlotKind.weight, f.slot);
+            },
+            .ok => return error.ExpectedFailure,
+        }
+    }
+
+    // 4. GemvCore (`bf16 -> f32`) refuses an int8 weight loader even if its slot contract allows `i8 -> i8`.
+    {
+        var w_i8 = graphs.node_bf16_weight_loader;
+        w_i8.contract.type_pairs = &.{.{ .in = i8_vt, .out = i8_vt }};
+        var g = graphs.graph_linear_rms_scale;
+        g.single.gemv.slots.act = null;
+        g.single.gemv.slot_contracts.weight.accepted_type_pairs = &.{.{ .in = i8_vt, .out = i8_vt }};
+        g.single.gemv.slots.weight = &w_i8;
+        switch (tree.validateGraph(g, .fast_lossless, .metal)) {
+            .err => |f| {
+                try std.testing.expectEqual(tree.RuleId.rule3_type_pair_width_transform, f.rule);
+                try std.testing.expectEqual(contract.SlotKind.weight, f.slot);
+            },
+            .ok => return error.ExpectedFailure,
+        }
+    }
+}

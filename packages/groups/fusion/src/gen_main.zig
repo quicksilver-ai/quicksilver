@@ -328,6 +328,7 @@ fn emitFusionKernelsModule(
 /// Derive the `<pkg>/<basename>` include name from a disk path such as
 /// `packages/groups/<pkg>/kernels/<file>.qkh.hpp`, falling back to `fusion/<basename>`
 /// when no `packages/groups/<pkg>/` prefix is present.
+/// In AOT `manifest.tsv`, `<pkg>/<basename>` resolves under `packages/groups/<pkg>/kernels/`.
 pub fn unitIncludeName(allocator: std.mem.Allocator, full_path: []const u8) ![]u8 {
     const base = std.fs.path.basename(full_path);
     const marker = "packages/groups/";
@@ -803,7 +804,7 @@ test "gen_main: emitManifestTsv derives backends and metal_std from declared gra
         hdrs.deinit(a);
     }
     try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "smoke_map_identity", smoke_mask, false);
-    try recordHeaderManifest(a, &hdrs, "fusion/nax_matmul_core.qkh.hpp", "nax_gemm_i8_b256f_bf16", nax_mask, true);
+    try recordHeaderManifest(a, &hdrs, "nax_int8/nax_int8_matmul_core.qkh.hpp", "nax_gemm_i8_b256f_bf16", nax_mask, true);
 
     const units = [_]ManifestUnitEntry{
         .{ .path = "smoke_map_identity_metal.metal", .rid = "smoke_map_identity", .backends = smoke_mask, .metal_std = "metal3.2" },
@@ -816,7 +817,7 @@ test "gen_main: emitManifestTsv derives backends and metal_std from declared gra
     try std.testing.expect(std.mem.indexOf(u8, tsv, "unit\tsmoke_map_identity_metal.metal\tsmoke_map_identity\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, tsv, "unit\tnax_gemm_i8_b256f_bf16_metal.metal\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tmap_core.qkh.hpp\tsmoke_map_identity\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tnax_matmul_core.qkh.hpp\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tsv, "header\tnax_int8/nax_int8_matmul_core.qkh.hpp\tnax_gemm_i8_b256f_bf16\tmetal\tmetal4.0\n") != null);
 }
 
 test "gen_main: unitIncludeName resolves multi-package kernel group prefixes cleanly" {
