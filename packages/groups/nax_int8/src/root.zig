@@ -8,36 +8,24 @@
 
 const std = @import("std");
 const fusion = @import("quickgroup_fusion");
+const units = @import("units");
 
-pub const NAX_INT8_MATMUL_CORE_HEADER: []const u8 = "nax_int8/nax_int8_matmul_core.qkh.hpp";
-pub const NAX_INT8_MOE_CORE_HEADER: []const u8 = "nax_int8/nax_int8_moe_core.qkh.hpp";
-pub const NAX_INT8_GEMV_CORE_HEADER: []const u8 = "nax_int8/nax_int8_gemv_core.qkh.hpp";
-pub const NAX_INT8_K_FOLD_HOOKS_HEADER: []const u8 = "nax_int8/nax_int8_k_fold_hooks.qkh.hpp";
-pub const NAX_INT8_HINT_LOADERS_HEADER: []const u8 = "nax_int8/nax_int8_hint_loaders.qkh.hpp";
-pub const NAX_INT8_MXFP4_LOADER_HEADER: []const u8 = "nax_int8/nax_int8_mxfp4_loader.qkh.hpp";
-pub const NAX_INT8_Q80_LOADER_HEADER: []const u8 = "nax_int8/nax_int8_q80_loader.qkh.hpp";
-pub const NAX_INT8_EPILOGUES_HEADER: []const u8 = "nax_int8/nax_int8_epilogues.qkh.hpp";
+pub const KERNEL_UNITS = units.KERNEL_UNITS;
 
-pub const KERNEL_HEADERS = [_][]const u8{
-    NAX_INT8_MATMUL_CORE_HEADER,
-    NAX_INT8_MOE_CORE_HEADER,
-    NAX_INT8_GEMV_CORE_HEADER,
-    NAX_INT8_K_FOLD_HOOKS_HEADER,
-    NAX_INT8_HINT_LOADERS_HEADER,
-    NAX_INT8_MXFP4_LOADER_HEADER,
-    NAX_INT8_Q80_LOADER_HEADER,
-    NAX_INT8_EPILOGUES_HEADER,
+pub const KERNEL_SOURCES: [KERNEL_UNITS.len][]const u8 = blk: {
+    var out: [KERNEL_UNITS.len][]const u8 = undefined;
+    for (KERNEL_UNITS, 0..) |name, i| {
+        out[i] = @embedFile(name);
+    }
+    break :blk out;
 };
 
-pub const NAX_INT8_MATMUL_CORE_SOURCE: []const u8 = @embedFile("nax_int8_matmul_core.qkh.hpp");
-pub const NAX_INT8_MOE_CORE_SOURCE: []const u8 = @embedFile("nax_int8_moe_core.qkh.hpp");
-pub const NAX_INT8_GEMV_CORE_SOURCE: []const u8 = @embedFile("nax_int8_gemv_core.qkh.hpp");
-pub const NAX_INT8_K_FOLD_HOOKS_SOURCE: []const u8 = @embedFile("nax_int8_k_fold_hooks.qkh.hpp");
-pub const NAX_INT8_HINT_LOADERS_SOURCE: []const u8 = @embedFile("nax_int8_hint_loaders.qkh.hpp");
-pub const NAX_INT8_MXFP4_LOADER_SOURCE: []const u8 = @embedFile("nax_int8_mxfp4_loader.qkh.hpp");
-pub const NAX_INT8_Q80_LOADER_SOURCE: []const u8 = @embedFile("nax_int8_q80_loader.qkh.hpp");
-pub const NAX_INT8_EPILOGUES_SOURCE: []const u8 = @embedFile("nax_int8_epilogues.qkh.hpp");
-pub const BACKENDS_TSV_SOURCE: []const u8 = @embedFile("backends.tsv");
+pub fn source(comptime name: []const u8) []const u8 {
+    inline for (KERNEL_UNITS, 0..) |u, i| {
+        if (comptime std.mem.eql(u8, u, name)) return KERNEL_SOURCES[i];
+    }
+    @compileError("kernel unit not in KERNEL_UNITS: " ++ name);
+}
 
 pub const EXPECTED_DEV_GRAPH_COUNT: usize = 22;
 pub const EXPECTED_AOT_GRAPH_COUNT: usize = 22;
@@ -119,83 +107,72 @@ pub const NAX_INT8_SINGLE_GRAPHS = [_]fusion.tree.Graph{
 };
 
 test "quickgroup-nax-int8: kernel headers have SPDX, zero hardcoded operand pointers, and real slot policy traits" {
-    const sources = [_][]const u8{
-        NAX_INT8_MATMUL_CORE_SOURCE,
-        NAX_INT8_MOE_CORE_SOURCE,
-        NAX_INT8_GEMV_CORE_SOURCE,
-        NAX_INT8_K_FOLD_HOOKS_SOURCE,
-        NAX_INT8_HINT_LOADERS_SOURCE,
-        NAX_INT8_MXFP4_LOADER_SOURCE,
-        NAX_INT8_Q80_LOADER_SOURCE,
-        NAX_INT8_EPILOGUES_SOURCE,
-    };
-    for (sources) |src| {
+    for (KERNEL_SOURCES) |src| {
         try std.testing.expect(std.mem.startsWith(u8, src, "// SPDX-License-Identifier: Apache-2.0\n"));
         try std.testing.expect(std.mem.indexOf(u8, src, "#define QS_FP_CONTRACT_ON") == null);
     }
 
-    // Core dispatches must route activation, weight, and output stores through Binding slot traits.
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "b.qs__op_x_q") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "b.qs__op_x_rot") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "b.qs__op_w_q") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "b.qs__op_w_gu") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "b.qs__op_y_out") == null);
+    const matmul_core = source("nax_int8_matmul_core.qkh.hpp");
+    const k_fold_hooks = source("nax_int8_k_fold_hooks.qkh.hpp");
+    const hint_loaders = source("nax_int8_hint_loaders.qkh.hpp");
+    const mxfp4_loader = source("nax_int8_mxfp4_loader.qkh.hpp");
+    const moe_core = source("nax_int8_moe_core.qkh.hpp");
+    const gemv_core = source("nax_int8_gemv_core.qkh.hpp");
+    const q80_loader = source("nax_int8_q80_loader.qkh.hpp");
+    const epilogues = source("nax_int8_epilogues.qkh.hpp");
 
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "typedef typename Binding::act_t ActLoader;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "typedef typename Binding::weight_t WeightLoader;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "Store::template store_tile<CAP>(") != null);
+    // Core dispatches must route activation, weight, and output stores through Binding slot traits.
+    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "b.qs__op_x_q") == null);
+    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "b.qs__op_x_rot") == null);
+    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "b.qs__op_w_q") == null);
+    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "b.qs__op_w_gu") == null);
+    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "b.qs__op_y_out") == null);
+
+    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "typedef typename Binding::act_t ActLoader;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "typedef typename Binding::weight_t WeightLoader;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "Store::template store_tile<CAP>(") != null);
 
     // Narrow dispatch enforces FG == 256u and all cores enforce WeightLoader::k_quantum == T::FG.
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "T::BM == 16u && FG == 256u") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "WeightLoader::k_quantum == T::FG") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MATMUL_CORE_SOURCE, "constexpr qs_u32 STEPS = FG / 32u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "T::BM == 16u && FG == 256u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "WeightLoader::k_quantum == T::FG") != null);
+    try std.testing.expect(std.mem.indexOf(u8, matmul_core, "constexpr qs_u32 STEPS = FG / 32u;") != null);
 
     // Loader hooks expose real compile-time policy traits and tensor/ptr builders.
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_K_FOLD_HOOKS_SOURCE, "struct Int8DenseActLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_K_FOLD_HOOKS_SOURCE, "struct Bf16DenseActLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_K_FOLD_HOOKS_SOURCE, "QS_STATIC_CONSTEXPR bool is_direct_tensor = true;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_K_FOLD_HOOKS_SOURCE, "QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_K_FOLD_HOOKS_SOURCE, "QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "struct Int8DenseActLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "struct Bf16DenseActLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "QS_STATIC_CONSTEXPR bool is_direct_tensor = true;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "QS_STATIC_CONSTEXPR bool uses_tgp_staging = false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "QS_STATIC_CONSTEXPR qs_u32 k_quantum = 256u;") != null);
 
     // Swappable in-TGP quant weight loaders expose uses_tgp_staging=true and reuse single-owner LUTs.
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "struct Hint4lG16TgpWeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "struct Hint4mG32TgpWeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "struct Hint8PackedTgpWeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "struct Hint8InlineScaleFold") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "struct Hint8GemvScaleFold") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "QS_STATIC_CONSTEXPR bool is_direct_tensor = false;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "qs_hint4_lut_g16") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_HINT_LOADERS_SOURCE, "qs_hint4_lut_g32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "struct Hint4lG16TgpWeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "struct Hint4mG32TgpWeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "struct Hint8PackedTgpWeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "struct Hint8InlineScaleFold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "struct Hint8GemvScaleFold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "QS_STATIC_CONSTEXPR bool is_direct_tensor = false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "QS_STATIC_CONSTEXPR bool uses_tgp_staging = true;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "qs_hint4_lut_g16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "qs_hint4_lut_g32") != null);
 
     // Vectorized 17B OCP MXFP4 -> INT8 loader, MoE grouped-GEMM core, and Wave-31B GEMV core.
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MXFP4_LOADER_SOURCE, "struct Mxfp4Int8TgpWeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MXFP4_LOADER_SOURCE, "struct Mxfp4Int8InlineScaleFold") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MXFP4_LOADER_SOURCE, "struct Mxfp4GemvScaleFold") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MXFP4_LOADER_SOURCE, "qs_mxfp4_byte_to_i8x2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MXFP4_LOADER_SOURCE, "qs_mxfp4_load_u64") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MXFP4_LOADER_SOURCE, "qs_mxfp4_e8m0_to_sw_x4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MOE_CORE_SOURCE, "struct NaxInt8MoeCore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_MOE_CORE_SOURCE, "struct NaxInt8MoeWeightedScatterStore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_GEMV_CORE_SOURCE, "struct NaxInt8GemvCore") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4Int8TgpWeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4Int8InlineScaleFold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4GemvScaleFold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_mxfp4_byte_to_i8x2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_mxfp4_load_u64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_mxfp4_e8m0_to_sw_x4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, moe_core, "struct NaxInt8MoeCore") != null);
+    try std.testing.expect(std.mem.indexOf(u8, moe_core, "struct NaxInt8MoeWeightedScatterStore") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gemv_core, "struct NaxInt8GemvCore") != null);
 
     // Native INT8 GGUF Q8_0 (FG=32) loader and inline f16 scale fold + swappable epilogues.
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_Q80_LOADER_SOURCE, "struct GgufQ80Int8TgpWeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_Q80_LOADER_SOURCE, "QS_STATIC_CONSTEXPR qs_u32 k_quantum = 32u;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_K_FOLD_HOOKS_SOURCE, "struct GgufQ80InlineScaleFold") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_K_FOLD_HOOKS_SOURCE, "qs_f16_to_f32") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_EPILOGUES_SOURCE, "struct NaxResidualAddStoreBf16") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_INT8_EPILOGUES_SOURCE, "struct NaxBiasAddStoreBf16") != null);
-
-    // backends.tsv declares all eight kernel headers.
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_matmul_core.qkh.hpp\tmetal\tprecise\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_k_fold_hooks.qkh.hpp\tmetal\tprecise\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_hint_loaders.qkh.hpp\tmetal\tprecise\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_mxfp4_loader.qkh.hpp\tmetal\tprecise\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_moe_core.qkh.hpp\tmetal\tprecise\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_gemv_core.qkh.hpp\tmetal\tprecise\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_q80_loader.qkh.hpp\tmetal\tprecise\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV_SOURCE, "kernels/nax_int8_epilogues.qkh.hpp\tmetal,cuda,hip,rdna4_hsa\tprecise\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q80_loader, "struct GgufQ80Int8TgpWeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q80_loader, "QS_STATIC_CONSTEXPR qs_u32 k_quantum = 32u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "struct GgufQ80InlineScaleFold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, k_fold_hooks, "qs_f16_to_f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, epilogues, "struct NaxResidualAddStoreBf16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, epilogues, "struct NaxBiasAddStoreBf16") != null);
 }
 
 test "quickgroup-nax-int8: all NAX INT8 graphs bind .act source_loader, use nax_int8/ headers, and preserve ABI slots" {

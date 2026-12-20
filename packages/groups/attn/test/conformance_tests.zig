@@ -9,6 +9,7 @@
 //!     `validateQkvPackedMeta`.
 
 const std = @import("std");
+const kg_common = @import("quickgroup_common");
 const attn = @import("quickgroup_attn");
 const bf16 = attn.bf16;
 const shared = attn.shared;
@@ -490,16 +491,15 @@ test "quickgroup-attn: manifests, NOTICE attributions, and exact entry bijection
     try std.testing.expect(std.mem.indexOf(u8, attn.NOTICE_TEXT, "Inco Splash") != null);
     try std.testing.expect(std.mem.indexOf(u8, attn.NOTICE_TEXT, "mlx-serve") != null);
 
-    // Every backends.tsv row must be listed in KERNEL_REL_PATHS (exact bijection).
+    // Every backends.tsv row must be listed in KERNEL_REL_PATHS (exact bijection),
+    // parsed via the single-owner `quickgroup_common.backends_tsv` parser.
     var tsv_count: usize = 0;
-    var lines = std.mem.splitScalar(u8, attn.BACKENDS_MANIFEST, '\n');
-    while (lines.next()) |line| {
-        const t = trimWs(line);
-        if (t.len == 0 or t[0] == '#') continue;
+    var rows = kg_common.backends_tsv.Iterator.init(attn.BACKENDS_MANIFEST);
+    while (try rows.next()) |row| {
         tsv_count += 1;
         var found = false;
         for (attn.KERNEL_REL_PATHS) |rel| {
-            if (std.mem.startsWith(u8, t, rel) and t.len > rel.len and t[rel.len] == '\t') {
+            if (std.mem.eql(u8, row.rel_path, rel)) {
                 found = true;
                 break;
             }

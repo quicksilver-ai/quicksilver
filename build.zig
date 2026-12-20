@@ -30,6 +30,28 @@ const KERNEL_GROUPS = [_]KernelGroupUnits{
     .{ .name = "nax_bf16", .units = &nax_bf16_units.KERNEL_UNITS },
 };
 
+fn addKernelGroupUnitImports(
+    b: *std.Build,
+    comptime group_name: []const u8,
+    mod: *std.Build.Module,
+) void {
+    inline for (KERNEL_GROUPS) |kg| {
+        if (comptime std.mem.eql(u8, kg.name, group_name)) {
+            const units_mod = b.createModule(.{
+                .root_source_file = b.path("packages/groups/" ++ kg.name ++ "/units.zig"),
+            });
+            mod.addImport("units", units_mod);
+            inline for (kg.units) |unit| {
+                mod.addAnonymousImport(unit, .{
+                    .root_source_file = b.path("packages/groups/" ++ kg.name ++ "/kernels/" ++ unit),
+                });
+            }
+            return;
+        }
+    }
+    @compileError("unknown kernel group: " ++ group_name);
+}
+
 const CoreModulesOpts = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
@@ -2352,30 +2374,10 @@ pub fn build(b: *std.Build) void {
     const run_gen_dev = b.addRunArtifact(kg_fusion_gen);
     run_gen_dev.addArg("--device-msl");
     const gen_dev_dir = run_gen_dev.addOutputDirectoryArg("fusion_device");
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/map_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/rope_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp"));
-    inline for (nax_int8_units.KERNEL_UNITS) |unit| {
-        run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/" ++ unit));
-    }
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf04_hooks.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/fwht256_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/row_quant_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/head_norm_rope_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf07_hooks.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_kv_append_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_hint4l_unpack_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_block_quant_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_sampling_cores.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3a_hint8_gemv_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3a_moe_stage1_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3a_hint4l_moe_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3b_moe_router_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3b_qsa_tail_commit_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x1_x5_extensions.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x8_x17_extensions.qkh.hpp"));
-    inline for (nax_bf16_units.KERNEL_UNITS) |unit| {
-        run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/" ++ unit));
+    inline for (KERNEL_GROUPS) |kg| {
+        inline for (kg.units) |unit| {
+            run_gen_dev.addFileArg(b.path("packages/groups/" ++ kg.name ++ "/kernels/" ++ unit));
+        }
     }
 
     const kg_fusion_generated_pkg_mod = b.createModule(.{
@@ -2406,6 +2408,7 @@ pub fn build(b: *std.Build) void {
             .root_module = kg_check_mod,
         });
         const run_kg_check = b.addRunArtifact(kg_check_exe);
+        run_kg_check.setCwd(b.path("."));
         run_kg_check.has_side_effects = true;
         run_kg_check.addArg("--repo");
         run_kg_check.addDirectoryArg(b.path("."));
@@ -2504,6 +2507,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_zo.addDirectoryArg(gen_dev_dir);
     _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
+    const kg_umbrellas_wf = b.addWriteFiles();
     const kg_fusion_cpp_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -2511,6 +2515,15 @@ pub fn build(b: *std.Build) void {
     });
     kg_fusion_cpp_mod.addIncludePath(b.path("packages/groups/common/include"));
     kg_fusion_cpp_mod.addIncludePath(gen_hdr_dir);
+    inline for (KERNEL_GROUPS) |kg| {
+        comptime var umbrella_src: []const u8 = "// SPDX-License-Identifier: Apache-2.0\n// AUTO-GENERATED umbrella header for " ++ kg.name ++ ".\n#pragma once\n";
+        inline for (kg.units) |unit| {
+            umbrella_src = umbrella_src ++ "#include \"" ++ unit ++ "\"\n";
+        }
+        _ = kg_umbrellas_wf.add(kg.name ++ "_all_units.h", umbrella_src);
+        kg_fusion_cpp_mod.addIncludePath(b.path("packages/groups/" ++ kg.name ++ "/kernels"));
+    }
+    kg_fusion_cpp_mod.addIncludePath(kg_umbrellas_wf.getDirectory());
     kg_fusion_cpp_mod.addCSourceFile(.{
         .file = b.path("packages/groups/fusion/test/gen_verify.cpp"),
         .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror" },
@@ -2795,14 +2808,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     for ([_]*std.Build.Module{ kg_nax_int8_mod, kg_nax_int8_test_mod }) |m| {
-        inline for (nax_int8_units.KERNEL_UNITS) |unit| {
-            m.addAnonymousImport(unit, .{
-                .root_source_file = b.path("packages/groups/nax_int8/kernels/" ++ unit),
-            });
-        }
-        m.addAnonymousImport("backends.tsv", .{
-            .root_source_file = b.path("packages/groups/nax_int8/backends.tsv"),
-        });
+        addKernelGroupUnitImports(b, "nax_int8", m);
     }
     const kg_nax_int8_tests = b.addTest(.{
         .filters = filters,
@@ -2824,14 +2830,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
         },
     });
-    inline for (nax_bf16_units.KERNEL_UNITS) |unit| {
-        kg_nax_bf16_mod.addAnonymousImport(unit, .{
-            .root_source_file = b.path("packages/groups/nax_bf16/kernels/" ++ unit),
-        });
-    }
-    kg_nax_bf16_mod.addAnonymousImport("backends.tsv", .{
-        .root_source_file = b.path("packages/groups/nax_bf16/backends.tsv"),
-    });
+    addKernelGroupUnitImports(b, "nax_bf16", kg_nax_bf16_mod);
     const kg_nax_bf16_tests = b.addTest(.{
         .filters = filters,
         .name = "quickgroup-nax-bf16-test",
@@ -2870,6 +2869,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quickgroup_attn", .module = kg_attn_mod },
+                .{ .name = "quickgroup_common", .module = kg_common_mod },
             },
         }),
     });

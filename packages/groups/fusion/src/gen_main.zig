@@ -236,13 +236,13 @@ const MathModeMask = struct {
     }
 };
 
-fn rootBackendMask(comptime root: tree.Root) c.BackendMask {
-    @setEvalBranchQuota(20_000);
+fn graphBackendMask(comptime graph: tree.Graph) c.BackendMask {
+    @setEvalBranchQuota(40_000);
     return .{
-        .metal = tree.checkBackendAvailability(.{ .single = root }, .metal) == .ok,
-        .cuda = tree.checkBackendAvailability(.{ .single = root }, .cuda) == .ok,
-        .hip = tree.checkBackendAvailability(.{ .single = root }, .hip) == .ok,
-        .rdna4_hsa = tree.checkBackendAvailability(.{ .single = root }, .rdna4_hsa) == .ok,
+        .metal = tree.checkBackendAvailability(graph, .metal) == .ok,
+        .cuda = tree.checkBackendAvailability(graph, .cuda) == .ok,
+        .hip = tree.checkBackendAvailability(graph, .hip) == .ok,
+        .rdna4_hsa = tree.checkBackendAvailability(graph, .rdna4_hsa) == .ok,
     };
 }
 
@@ -437,6 +437,7 @@ fn emitDeviceRootMsl(
     manifest_units: *std.ArrayList(ManifestUnitEntry),
     manifest_headers: *std.ArrayList(ManifestHeaderEntry),
     comptime root: tree.Root,
+    comptime avail_backends: c.BackendMask,
     comptime order: c.MathOrder,
     comptime backend: c.BackendKind,
     comptime group: c.KernelGroup,
@@ -444,7 +445,6 @@ fn emitDeviceRootMsl(
     const rid = root.id();
     const be_name = backend.endpointName();
     const abi = comptime params.deriveRootAbiLayout(root, backend);
-    const avail_backends = comptime rootBackendMask(root);
     const is_metal4 = comptime (root == .matmul);
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
     const math_modes = MathModeMask.fromMode(comptime c.pipelineMathMode(order, group));
@@ -541,11 +541,12 @@ fn emitDeviceMslBundle(
     }
 
     inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+        const avail_backends = comptime graphBackendMask(entry.graph);
         switch (entry.graph) {
-            .single => |root| try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, root, entry.math_order, entry.backend, entry.group),
+            .single => |root| try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, root, avail_backends, entry.math_order, entry.backend, entry.group),
             .two_stage => |ts| {
-                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage1, entry.math_order, entry.backend, entry.group);
-                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage2, entry.math_order, entry.backend, entry.group);
+                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage1, avail_backends, entry.math_order, entry.backend, entry.group);
+                try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage2, avail_backends, entry.math_order, entry.backend, entry.group);
             },
             .horizontal => |h| {
                 const hid = h.id;
@@ -577,11 +578,6 @@ fn emitDeviceMslBundle(
                 try owned_bufs.append(allocator, h_hdr_body);
                 try units.append(allocator, .{ .name = h_hdr_name, .source = h_hdr_body });
 
-                const avail_backends: c.BackendMask = comptime blk: {
-                    var m: c.BackendMask = .{ .metal = true, .cuda = true, .hip = true, .rdna4_hsa = true };
-                    for (h.branches) |br| m = m.intersect(rootBackendMask(br.root));
-                    break :blk m;
-                };
                 const is_metal4: bool = comptime blk: {
                     for (h.branches) |br| {
                         if (br.root == .matmul) break :blk true;
@@ -847,10 +843,10 @@ test "gen_main: emitDeviceMslBundle leaves no output dir on missing kernel, dupl
 
 test "gen_main: emitManifestTsv derives backends, metal_std, and runtime math_modes from declared graph contracts" {
     const a = std.testing.allocator;
-    const smoke_mask = comptime rootBackendMask(graphs.graph_smoke_map_identity.single);
+    const smoke_mask = comptime graphBackendMask(graphs.graph_smoke_map_identity);
     try std.testing.expect(smoke_mask.metal and smoke_mask.cuda and smoke_mask.hip and smoke_mask.rdna4_hsa);
 
-    const nax_mask = comptime rootBackendMask(graphs.graph_nax_gemm_i8_b256f_bf16.single);
+    const nax_mask = comptime graphBackendMask(graphs.graph_nax_gemm_i8_b256f_bf16);
     try std.testing.expect(nax_mask.metal and !nax_mask.cuda and !nax_mask.hip and !nax_mask.rdna4_hsa);
 
     const smoke_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.fast_lossless, .smoke));

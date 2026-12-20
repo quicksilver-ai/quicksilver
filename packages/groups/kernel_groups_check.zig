@@ -1759,9 +1759,9 @@ pub fn main(init: std.process.Init) !void {
     const rpath = repo_path orelse usage();
     const gpath = gen_dev_path orelse usage();
 
-    var repo_dir = try fsopen.openDir(a, fsopen.CWD, rpath, .{ .source = .typed, .max_bytes = 0 });
+    var repo_dir = try fsopen.openDir(a, fsopen.CWD, rpath, .{ .source = .project, .max_bytes = 0 });
     defer repo_dir.close();
-    var gen_dir = try fsopen.openDir(a, fsopen.CWD, gpath, .{ .source = .typed, .max_bytes = 0 });
+    var gen_dir = try fsopen.openDir(a, fsopen.CWD, gpath, .{ .source = .project, .max_bytes = 0 });
     defer gen_dir.close();
 
     const mu_specs = try buildRuntimeMetalUnitSpecs(a);
@@ -1780,16 +1780,17 @@ pub fn main(init: std.process.Init) !void {
 // Unit tests (synthetic temp trees covering EVERY rule break in R1, R2, R2b, R3, R4)
 // ============================================================================
 
-fn writeTmpFile(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, data: []const u8) !void {
+fn writeTmpFile(a: std.mem.Allocator, root_fd: fsopen.Fd, sub_path: []const u8, data: []const u8) !void {
     if (std.mem.lastIndexOfScalar(u8, sub_path, '/')) |slash| {
-        try dir.createDirPath(io, sub_path[0..slash]);
+        var dir = try fsopen.makeDirBeneath(a, root_fd, sub_path[0..slash], .{ .source = .project, .max_bytes = 0 });
+        dir.close();
     }
-    try dir.writeFile(io, .{ .sub_path = sub_path, .data = data });
+    try fsopen.replaceFile(a, root_fd, sub_path, data, .{ .source = .project, .max_bytes = 0 });
 }
 
-fn seedValidFixtureTree(io: std.Io, dir: std.Io.Dir) !void {
+fn seedValidFixtureTree(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
     // Unitless group `common` (skipped by R3) with `include/qs_smoke_kernel.qk.hpp`.
-    try writeTmpFile(io, dir, "repo/packages/groups/common/quickpack.yaml",
+    try writeTmpFile(a, root_fd, "repo/packages/groups/common/quickpack.yaml",
         \\package:
         \\  name: quickgroup-common
         \\endpoints:
@@ -1799,10 +1800,10 @@ fn seedValidFixtureTree(io: std.Io, dir: std.Io.Dir) !void {
         \\  - hip
         \\
     );
-    try writeTmpFile(io, dir, "repo/packages/groups/common/include/qs_smoke_kernel.qk.hpp", "// smoke\n");
+    try writeTmpFile(a, root_fd, "repo/packages/groups/common/include/qs_smoke_kernel.qk.hpp", "// smoke\n");
 
     // Composable group `fusion`.
-    try writeTmpFile(io, dir, "repo/packages/groups/fusion/quickpack.yaml",
+    try writeTmpFile(a, root_fd, "repo/packages/groups/fusion/quickpack.yaml",
         \\package:
         \\  name: quickgroup-fusion
         \\endpoints:
@@ -1812,20 +1813,20 @@ fn seedValidFixtureTree(io: std.Io, dir: std.Io.Dir) !void {
         \\  - hip
         \\
     );
-    try writeTmpFile(io, dir, "repo/packages/groups/fusion/kernels/map_core.qkh.hpp", "// map\n");
+    try writeTmpFile(a, root_fd, "repo/packages/groups/fusion/kernels/map_core.qkh.hpp", "// map\n");
 
     // Composable group `nax_int8` (metal-only).
-    try writeTmpFile(io, dir, "repo/packages/groups/nax_int8/quickpack.yaml",
+    try writeTmpFile(a, root_fd, "repo/packages/groups/nax_int8/quickpack.yaml",
         \\package:
         \\  name: quickgroup-nax-int8
         \\endpoints:
         \\  - metal
         \\
     );
-    try writeTmpFile(io, dir, "repo/packages/groups/nax_int8/kernels/nax_int8_core.qkh.hpp", "// nax_int8\n");
+    try writeTmpFile(a, root_fd, "repo/packages/groups/nax_int8/kernels/nax_int8_core.qkh.hpp", "// nax_int8\n");
 
     // Standalone group `llm` with backends.tsv (metal,cuda,hip,rdna4_hsa precise + metal mlx_safe) and a `.h` include file.
-    try writeTmpFile(io, dir, "repo/packages/groups/llm/quickpack.yaml",
+    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/quickpack.yaml",
         \\package:
         \\  name: quickgroup-llm
         \\endpoints:
@@ -1836,18 +1837,18 @@ fn seedValidFixtureTree(io: std.Io, dir: std.Io.Dir) !void {
         \\
     );
     try writeTmpFile(
-        io,
-        dir,
+        a,
+        root_fd,
         "repo/packages/groups/llm/backends.tsv",
         "kernels/qs_llm_core.qk.hpp\tmetal,cuda,hip,rdna4_hsa\tprecise\n" ++
             "kernels/qs_llm_trans.qk.hpp\tmetal\tmlx_safe\n",
     );
-    try writeTmpFile(io, dir, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", "// core\n");
-    try writeTmpFile(io, dir, "repo/packages/groups/llm/kernels/qs_llm_trans.qk.hpp", "// trans\n");
-    try writeTmpFile(io, dir, "repo/packages/groups/llm/kernels/helper.h", "// helper include (not a standalone unit)\n");
+    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", "// core\n");
+    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/kernels/qs_llm_trans.qk.hpp", "// trans\n");
+    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/kernels/helper.h", "// helper include (not a standalone unit)\n");
 
     // Standalone group `formats` with NO backends.tsv (defaults to all 4 backends + precise).
-    try writeTmpFile(io, dir, "repo/packages/groups/formats/quickpack.yaml",
+    try writeTmpFile(a, root_fd, "repo/packages/groups/formats/quickpack.yaml",
         \\package:
         \\  name: quickgroup-formats
         \\endpoints:
@@ -1857,15 +1858,15 @@ fn seedValidFixtureTree(io: std.Io, dir: std.Io.Dir) !void {
         \\  - hip
         \\
     );
-    try writeTmpFile(io, dir, "repo/packages/groups/formats/kernels/qs_formats_decode.qk.hpp", "// fmt\n");
+    try writeTmpFile(a, root_fd, "repo/packages/groups/formats/kernels/qs_formats_decode.qk.hpp", "// fmt\n");
 
     // Non-package group `qwen4` (skipped by R3 and R4).
-    try writeTmpFile(io, dir, "repo/packages/groups/qwen4/harness.zig", "const x = 1;\n");
+    try writeTmpFile(a, root_fd, "repo/packages/groups/qwen4/harness.zig", "const x = 1;\n");
 
     // Generated manifest.tsv.
     try writeTmpFile(
-        io,
-        dir,
+        a,
+        root_fd,
         "gen_dev/manifest.tsv",
         "kind\tpath\tgraphs\tbackends\tmetal_std\tmath_modes\n" ++
             "unit\tsmoke_metal.metal\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
@@ -1876,22 +1877,14 @@ fn seedValidFixtureTree(io: std.Io, dir: std.Io.Dir) !void {
 
 fn runFixtureCheck(
     a: std.mem.Allocator,
-    io: std.Io,
-    tmp: *std.testing.TmpDir,
+    root_fd: fsopen.Fd,
     groups: []const GroupUnitList,
     metal_units: []const MetalUnitSpec,
     allowlist: AllowlistConfig,
 ) !void {
-    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(tmp_abs);
-    const repo_abs = try std.fs.path.join(a, &.{ tmp_abs, "repo" });
-    defer a.free(repo_abs);
-    const gen_abs = try std.fs.path.join(a, &.{ tmp_abs, "gen_dev" });
-    defer a.free(gen_abs);
-
-    var repo_dir = try fsopen.openDir(a, fsopen.CWD, repo_abs, .{ .source = .typed, .max_bytes = 0 });
+    var repo_dir = try fsopen.openDirBeneath(a, root_fd, "repo");
     defer repo_dir.close();
-    var gen_dir = try fsopen.openDir(a, fsopen.CWD, gen_abs, .{ .source = .typed, .max_bytes = 0 });
+    var gen_dir = try fsopen.openDirBeneath(a, root_fd, "gen_dev");
     defer gen_dir.close();
 
     try checkTree(a, repo_dir.fd, gen_dir.fd, groups, metal_units, &.{}, allowlist);
@@ -1916,26 +1909,24 @@ const FIXTURE_ALLOWLIST = AllowlistConfig{
 
 test "kernel-groups-check: baseline synthetic tree passes all rules (R1, R2, R2b, R3, R4)" {
     const a = std.testing.allocator;
-    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try seedValidFixtureTree(io, tmp.dir);
-    try runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
+    try seedValidFixtureTree(a, tmp.dir.handle);
+    try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
 }
 
 test "kernel-groups-check: R1 rejects unlisted header, missing listed header, subfolder header, duplicate basename, and untabled group" {
     const a = std.testing.allocator;
-    const io = std.testing.io;
 
     // 1. Header on disk not in KERNEL_UNITS.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
-        try writeTmpFile(io, tmp.dir, "repo/packages/groups/fusion/kernels/stray.qkh.hpp", "// stray\n");
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/fusion/kernels/stray.qkh.hpp", "// stray\n");
         try std.testing.expectError(
             error.UnlistedComposableHeader,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
     }
 
@@ -1943,14 +1934,14 @@ test "kernel-groups-check: R1 rejects unlisted header, missing listed header, su
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
+        try seedValidFixtureTree(a, tmp.dir.handle);
         const bad_groups = [_]GroupUnitList{
             .{ .group = "fusion", .units = &.{ "map_core.qkh.hpp", "ghost.qkh.hpp" } },
             .{ .group = "nax_int8", .units = &.{"nax_int8_core.qkh.hpp"} },
         };
         try std.testing.expectError(
             error.MissingComposableHeader,
-            runFixtureCheck(a, io, &tmp, &bad_groups, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            runFixtureCheck(a, tmp.dir.handle, &bad_groups, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
     }
 
@@ -1958,11 +1949,11 @@ test "kernel-groups-check: R1 rejects unlisted header, missing listed header, su
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
-        try writeTmpFile(io, tmp.dir, "repo/packages/groups/fusion/kernels/sub/nested.qkh.hpp", "// nested\n");
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/fusion/kernels/sub/nested.qkh.hpp", "// nested\n");
         try std.testing.expectError(
             error.MisplacedComposableHeader,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
     }
 
@@ -1970,15 +1961,15 @@ test "kernel-groups-check: R1 rejects unlisted header, missing listed header, su
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
-        try writeTmpFile(io, tmp.dir, "repo/packages/groups/nax_int8/kernels/map_core.qkh.hpp", "// dup\n");
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/nax_int8/kernels/map_core.qkh.hpp", "// dup\n");
         const dup_groups = [_]GroupUnitList{
             .{ .group = "fusion", .units = &.{"map_core.qkh.hpp"} },
             .{ .group = "nax_int8", .units = &.{ "nax_int8_core.qkh.hpp", "map_core.qkh.hpp" } },
         };
         try std.testing.expectError(
             error.DuplicateComposableHeaderBasename,
-            runFixtureCheck(a, io, &tmp, &dup_groups, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            runFixtureCheck(a, tmp.dir.handle, &dup_groups, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
     }
 
@@ -1986,33 +1977,32 @@ test "kernel-groups-check: R1 rejects unlisted header, missing listed header, su
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
-        try writeTmpFile(io, tmp.dir, "repo/packages/groups/llm/kernels/rogue.qkh.hpp", "// rogue\n");
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/rogue.qkh.hpp", "// rogue\n");
         try std.testing.expectError(
             error.UntabledComposableGroup,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
     }
 }
 
 test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalone row, and extra row" {
     const a = std.testing.allocator;
-    const io = std.testing.io;
 
     // 1. `.qkh.hpp` row in `backends.tsv`.
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
+        try seedValidFixtureTree(a, tmp.dir.handle);
         try writeTmpFile(
-            io,
-            tmp.dir,
+            a,
+            tmp.dir.handle,
             "repo/packages/groups/nax_int8/backends.tsv",
             "kernels/nax_int8_core.qkh.hpp\tmetal\tprecise\n",
         );
         try std.testing.expectError(
             error.ComposableHeaderInBackendsTsv,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
     }
 
@@ -2020,11 +2010,11 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
-        try writeTmpFile(io, tmp.dir, "repo/packages/groups/llm/kernels/unlisted.metal", "// unlisted\n");
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/unlisted.metal", "// unlisted\n");
         try std.testing.expectError(
             error.MissingBackendsTsvRow,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
     }
 
@@ -2032,10 +2022,10 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
+        try seedValidFixtureTree(a, tmp.dir.handle);
         try writeTmpFile(
-            io,
-            tmp.dir,
+            a,
+            tmp.dir.handle,
             "repo/packages/groups/llm/backends.tsv",
             "kernels/qs_llm_core.qk.hpp\tmetal,cuda,hip,rdna4_hsa\tprecise\n" ++
                 "kernels/qs_llm_trans.qk.hpp\tmetal\tmlx_safe\n" ++
@@ -2043,20 +2033,19 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         );
         try std.testing.expectError(
             error.ExtraBackendsTsvRow,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
     }
 }
 
 test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 rejects quickpack.yaml endpoint drift" {
     const a = std.testing.allocator;
-    const io = std.testing.io;
 
     // 1. R2b: metal_units mode differs from `backends.tsv` row (`mlx_safe` vs `precise`).
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
+        try seedValidFixtureTree(a, tmp.dir.handle);
         const bad_mu = [_]MetalUnitSpec{
             .{ .name = "qs_llm_core.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"precise"} },
@@ -2065,7 +2054,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         };
         try std.testing.expectError(
             error.MetalUnitMathModeMismatch,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &bad_mu, FIXTURE_ALLOWLIST),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &bad_mu, FIXTURE_ALLOWLIST),
         );
     }
 
@@ -2073,13 +2062,13 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
+        try seedValidFixtureTree(a, tmp.dir.handle);
         const bad_mu = [_]MetalUnitSpec{
             .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"mlx_safe"} },
         };
         try std.testing.expectError(
             error.MetalUnitMathModeMismatch,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &bad_mu, FIXTURE_ALLOWLIST),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &bad_mu, FIXTURE_ALLOWLIST),
         );
     }
 
@@ -2087,10 +2076,10 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
+        try seedValidFixtureTree(a, tmp.dir.handle);
         try writeTmpFile(
-            io,
-            tmp.dir,
+            a,
+            tmp.dir.handle,
             "gen_dev/manifest.tsv",
             "kind\tpath\tgraphs\tbackends\tmetal_std\tmath_modes\n" ++
                 "header\tmap_core.qkh.hpp\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
@@ -2098,14 +2087,13 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         );
         try std.testing.expectError(
             error.EndpointMismatch,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
     }
 }
 
 test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_generated ownership, tightened fmt skipping, cycles, waivers, and stale allowlists" {
     const a = std.testing.allocator;
-    const io = std.testing.io;
     const cfg = AllowlistConfig{ .check_stale = false, .quiet = true };
 
     // 1. Missing declared `@import` dependency fails closed, including `@import("qs_fusion_generated")` (M5).
@@ -2262,7 +2250,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try seedValidFixtureTree(io, tmp.dir);
+        try seedValidFixtureTree(a, tmp.dir.handle);
         const stale_np = AllowlistConfig{
             .non_package_dirs = &.{ "qwen4", "ghost_dir" },
             .owned_aux_modules = &.{},
@@ -2273,7 +2261,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
         };
         try std.testing.expectError(
             error.StaleAllowlistEntry,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_np),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_np),
         );
 
         const stale_aux = AllowlistConfig{
@@ -2286,7 +2274,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
         };
         try std.testing.expectError(
             error.StaleAllowlistEntry,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_aux),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_aux),
         );
 
         const stale_bo = AllowlistConfig{
@@ -2299,7 +2287,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
         };
         try std.testing.expectError(
             error.StaleAllowlistEntry,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_bo),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_bo),
         );
 
         const stale_gl = AllowlistConfig{
@@ -2312,7 +2300,7 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
         };
         try std.testing.expectError(
             error.StaleAllowlistEntry,
-            runFixtureCheck(a, io, &tmp, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_gl),
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_gl),
         );
     }
 }
