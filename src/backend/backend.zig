@@ -351,8 +351,8 @@ pub const VTable = struct {
     bufferRetain: *const fn (buf: *anyopaque) ?*anyopaque,
     bufferPurge: ?*const fn (buf: *anyopaque) void,
     bufferRelease: *const fn (buf: *anyopaque) void,
-    copyH2D: *const fn (stream: *anyopaque, dst_buf: *anyopaque, dst_off: usize, src: []const u8) Error!void,
-    copyD2H: *const fn (stream: *anyopaque, dst: []u8, src_buf: *anyopaque, src_off: usize) Error!void,
+    copyH2D: *const fn (stream: *anyopaque, dst_buf: *anyopaque, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usize, src: []const u8) Error!void,
+    copyD2H: *const fn (stream: *anyopaque, dst: []u8, src_buf: *anyopaque, src_host_ptr: ?[*]const u8, src_len: usize, src_off: usize) Error!void,
 
     // Kernel compilation (MSL / NVRTC-PTX / hipRTC-HSACO)
     kernelCompile: *const fn (
@@ -731,10 +731,10 @@ pub fn stubVTable(kind: BackendKind) VTable {
             return null;
         }
         fn bufferRelease(_: *anyopaque) void {}
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {
             return Error.UnsupportedOperation;
         }
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {
             return Error.UnsupportedOperation;
         }
         fn kernelCompile(_: *anyopaque, _: KernelLanguage, _: []const u8, _: [:0]const u8, _: MathMode) Error!CompiledKernel {

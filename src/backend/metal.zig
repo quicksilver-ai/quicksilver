@@ -460,19 +460,23 @@ fn bufferRelease(buf: *anyopaque) void {
     c_impl.qs_buffer_release(buf);
 }
 
-fn copyH2D(_: *anyopaque, dst_buf: *anyopaque, dst_off: usize, src: []const u8) Error!void {
-    const contents = c_impl.qs_buffer_contents(dst_buf) orelse return Error.BufferAllocFailed;
-    const total_len = c_impl.qs_buffer_length(dst_buf);
-    if (dst_off > total_len or src.len > total_len - dst_off) return Error.InvalidShape;
-    const dst_ptr: [*]u8 = @ptrCast(contents);
+fn copyH2D(_: *anyopaque, _: *anyopaque, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usize, src: []const u8) Error!void {
+    if (src.len == 0) {
+        if (dst_off > dst_len) return Error.InvalidShape;
+        return;
+    }
+    const dst_ptr = dst_host_ptr orelse return Error.BufferAllocFailed;
+    if (dst_off > dst_len or src.len > dst_len - dst_off) return Error.InvalidShape;
     @memcpy(dst_ptr[dst_off .. dst_off + src.len], src);
 }
 
-fn copyD2H(_: *anyopaque, dst: []u8, src_buf: *anyopaque, src_off: usize) Error!void {
-    const contents = c_impl.qs_buffer_contents(src_buf) orelse return Error.BufferAllocFailed;
-    const total_len = c_impl.qs_buffer_length(src_buf);
-    if (src_off > total_len or dst.len > total_len - src_off) return Error.InvalidShape;
-    const src_ptr: [*]const u8 = @ptrCast(contents);
+fn copyD2H(_: *anyopaque, dst: []u8, _: *anyopaque, src_host_ptr: ?[*]const u8, src_len: usize, src_off: usize) Error!void {
+    if (dst.len == 0) {
+        if (src_off > src_len) return Error.InvalidShape;
+        return;
+    }
+    const src_ptr = src_host_ptr orelse return Error.BufferAllocFailed;
+    if (src_off > src_len or dst.len > src_len - src_off) return Error.InvalidShape;
     @memcpy(dst, src_ptr[src_off .. src_off + dst.len]);
 }
 
@@ -940,10 +944,10 @@ fn stubWrap(_: *anyopaque, _: *anyopaque, _: usize) Error!*anyopaque {
 fn stubRetain(_: *anyopaque) ?*anyopaque {
     return null;
 }
-fn stubCopyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {
+fn stubCopyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {
     return Error.UnsupportedOperation;
 }
-fn stubCopyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {
+fn stubCopyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {
     return Error.UnsupportedOperation;
 }
 fn stubCompile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: MathMode) Error!hal.CompiledKernel {
@@ -1204,4 +1208,26 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
         &simd_w,
     );
     try std.testing.expectEqual(@as(u32, (3 << 16) | 2), Spy.captured_lang_ver);
+}
+
+test "metal.copyH2D and copyD2H: reuse host_ptr and dst_len with zero qs_buffer_contents calls" {
+    var backing: [64]u8 align(16) = @splat(0);
+    // Sentinel non-Metal pointers prove `copyH2D`/`copyD2H` never invoke `qs_buffer_contents`
+    // or `qs_buffer_length` on the buffer handle (which would immediately fault on 0xdead2000).
+    const fake_stream: *anyopaque = @ptrFromInt(0xdead_1000);
+    const fake_buf: *anyopaque = @ptrFromInt(0xdead_2000);
+    const payload = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+
+    try copyH2D(fake_stream, fake_buf, &backing, backing.len, 8, &payload);
+    try std.testing.expectEqualSlices(u8, &payload, backing[8..16]);
+
+    var readback: [8]u8 = @splat(0);
+    try copyD2H(fake_stream, &readback, fake_buf, &backing, backing.len, 8);
+    try std.testing.expectEqualSlices(u8, &payload, &readback);
+
+    // Out-of-bounds offset/length and null host_ptr fail closed.
+    try std.testing.expectError(Error.InvalidShape, copyH2D(fake_stream, fake_buf, &backing, backing.len, 60, &payload));
+    try std.testing.expectError(Error.InvalidShape, copyD2H(fake_stream, &readback, fake_buf, &backing, backing.len, 60));
+    try std.testing.expectError(Error.BufferAllocFailed, copyH2D(fake_stream, fake_buf, null, backing.len, 0, &payload));
+    try std.testing.expectError(Error.BufferAllocFailed, copyD2H(fake_stream, &readback, fake_buf, null, backing.len, 0));
 }

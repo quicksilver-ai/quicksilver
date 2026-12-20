@@ -229,9 +229,8 @@ test "zigcheck (#861): src/x_test.zig with extern \"c\" fn dlopen gives PLG-DLOP
     defer st.deinit(a);
     var rep: zc.Report = .{};
     defer rep.deinit(a);
+    try zc.rules.checkBytes(a, "src/plugin_boundary.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
     try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
-    try zc.rules.checkBytes(a, "src/backend/registry.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
-    try zc.rules.checkBytes(a, "src/ext/plugin_registry.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
     try zc.rules.checkBytes(a, "src/x_test.zig", bad_test_file, &single, NO_ALLOW, &st, &rep);
     try st.finalize(a, &single, NO_ALLOW, &rep);
     try std.testing.expect(hasFindingId(&rep, "PLG-DLOPEN"));
@@ -250,9 +249,8 @@ test "zigcheck (#861): src/x_test.zig with extern \"c\" fn dlopen gives PLG-DLOP
     defer st2.deinit(a);
     var rep2: zc.Report = .{};
     defer rep2.deinit(a);
+    try zc.rules.checkBytes(a, "src/plugin_boundary.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
     try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
-    try zc.rules.checkBytes(a, "src/backend/registry.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
-    try zc.rules.checkBytes(a, "src/ext/plugin_registry.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
     try zc.rules.checkBytes(a, "src/x_test.zig", inside_test_only, &single, NO_ALLOW, &st2, &rep2);
     try st2.finalize(a, &single, NO_ALLOW, &rep2);
     try std.testing.expectEqual(@as(usize, 0), rep2.findings.items.len);
@@ -3131,10 +3129,9 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
     // Pin exact scope and owners so widening either is caught red-first.
     try std.testing.expectEqual(@as(usize, 1), dl_row.scope.len);
     try std.testing.expectEqualStrings("", dl_row.scope[0]);
-    try std.testing.expectEqual(@as(usize, 3), dl_row.owners.len);
-    try std.testing.expectEqualStrings("src/backend/cuda_api.zig", dl_row.owners[0].path);
-    try std.testing.expectEqualStrings("src/backend/registry.zig", dl_row.owners[1].path);
-    try std.testing.expectEqualStrings("src/ext/plugin_registry.zig", dl_row.owners[2].path);
+    try std.testing.expectEqual(@as(usize, 2), dl_row.owners.len);
+    try std.testing.expectEqualStrings("src/plugin_boundary.zig", dl_row.owners[0].path);
+    try std.testing.expectEqualStrings("src/backend/cuda_api.zig", dl_row.owners[1].path);
 
     try std.testing.expectEqual(@as(usize, 3), mc_row.scope.len);
     try std.testing.expectEqualStrings("src/", mc_row.scope[0]);
@@ -3155,9 +3152,8 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
         defer st1.deinit(a);
         var r1: zc.Report = .{};
         defer r1.deinit(a);
+        try zc.rules.checkBytes(a, "src/plugin_boundary.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
         try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
-        try zc.rules.checkBytes(a, "src/backend/registry.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
-        try zc.rules.checkBytes(a, "src/ext/plugin_registry.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
         try zc.rules.checkBytes(a, "src/device.zig", bad_dlopen, &single, NO_ALLOW, &st1, &r1);
         try st1.finalize(a, &single, NO_ALLOW, &r1);
         try expectSingleFinding(&r1, "PLG-DLOPEN", 2, 42, "load");
@@ -3171,6 +3167,12 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
             .{ .path = "packages/quickpack/src/runner.zig", .src = "extern \"c\" fn dlsym(?*anyopaque, [*:0]const u8) ?*anyopaque;\npub fn f() ?*anyopaque { return dlsym(null, \"x\"); }\n" },
             .{ .path = "src/device.zig", .src = "extern \"c\" fn dlvsym(?*anyopaque, [*:0]const u8, [*:0]const u8) ?*anyopaque;\npub fn f() ?*anyopaque { return dlvsym(null, \"x\", \"v\"); }\n" },
             .{ .path = "src/device.zig", .src = "extern \"c\" fn dlclose(?*anyopaque) c_int;\npub fn f() c_int { return dlclose(null); }\n" },
+            .{ .path = "src/backend/registry.zig", .src = "extern \"c\" fn dladdr(?*const anyopaque, *anyopaque) c_int;\npub fn f(p: *anyopaque) c_int { return dladdr(p, p); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn dlinfo(?*anyopaque, c_int, *anyopaque) c_int;\npub fn f(p: *anyopaque) c_int { return dlinfo(null, 2, p); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn dl_iterate_phdr(?*anyopaque, ?*anyopaque) c_int;\npub fn f() c_int { return dl_iterate_phdr(null, null); }\n" },
+            .{ .path = "src/ext/plugin_registry.zig", .src = "extern \"c\" fn _dyld_get_image_header(u32) ?*const anyopaque;\npub fn f() ?*const anyopaque { return _dyld_get_image_header(0); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn _dyld_image_count() u32;\npub fn f() u32 { return _dyld_image_count(); }\n" },
+            .{ .path = "src/device.zig", .src = "extern \"c\" fn _dyld_get_image_name(u32) ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return _dyld_get_image_name(0); }\n" },
             .{ .path = "src/pool.zig", .src = "const std = @import(\"std\");\npub fn f() !std.DynLib { return std.DynLib.open(\"x\"); }\n" },
             .{ .path = "src/device.zig", .src = "extern \"c\" fn NSAddImage([*:0]const u8, u32) ?*anyopaque;\npub fn f() ?*anyopaque { return NSAddImage(\"x\", 0); }\n" },
             .{ .path = "src/device.zig", .src = "extern \"c\" fn NSLinkModule(?*anyopaque, [*:0]const u8, u32) ?*anyopaque;\npub fn f() ?*anyopaque { return NSLinkModule(null, \"x\", 0); }\n" },
@@ -3185,8 +3187,8 @@ test "PG-V3 T7 (#531/#776): PLG-DLOPEN and PLG-METAL-C refuse non-owner loader a
             try std.testing.expect(hasFindingId(&rep, "PLG-DLOPEN"));
         }
 
-        // Owner file produces zero PLG-DLOPEN findings (all 3 owners already verified together above).
-        var r_ok = try zc.checkSource(a, "src/backend/registry.zig", bad_dlopen, &single, NO_ALLOW);
+        // Owner file produces zero PLG-DLOPEN findings (both owners already verified together above).
+        var r_ok = try zc.checkSource(a, "src/plugin_boundary.zig", bad_dlopen, &single, NO_ALLOW);
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "PLG-DLOPEN"));
     }

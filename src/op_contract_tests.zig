@@ -84,8 +84,8 @@ const CountingMock = struct {
         return buf;
     }
     fn bufferRelease(_: *anyopaque) void {}
-    fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {}
-    fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {}
+    fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {}
+    fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {}
 
     fn kernelCompile(
         _: *anyopaque,

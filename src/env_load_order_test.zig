@@ -86,7 +86,7 @@ test "ENV-O L6: Device.initDefault twice with QS_EAGER_V2=1 succeeds with eager-
             if (out_dev) |dp| dp.* = @ptrCast(&fake_dev);
             return reg.QS_BACKEND_INIT_OK;
         }
-        fn devRel(_: *anyopaque) callconv(.c) void {}
+        fn devRel(_: ?*anyopaque) callconv(.c) void {}
     };
     const base_vt = if (comptime builtin.os.tag == .macos) &qs.backend.metal.vtable else &qs.backend.cuda.vtable;
     var c_vt = reg.exportZigVTable(base_vt, "0.1.0");

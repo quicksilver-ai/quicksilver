@@ -607,7 +607,7 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
 
     const metal_src =
         \\#include "quicksilver_backend.h"
-        \\static const char* dummy_err(void) { return ""; }
+        \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
         \\static const QsBackendVTable g_vt = {
         \\    .struct_size = sizeof(QsBackendVTable),
         \\    .kind = QS_BACKEND_METAL,
@@ -615,8 +615,10 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
         \\    .version = "0.1.0",
         \\    .last_error = dummy_err,
         \\};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = &g_vt;
+        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+        \\    *out_vt = g_vt;
+        \\    *out_written = sizeof(QsBackendVTable);
         \\    *out_abi = QS_BACKEND_ABI_VERSION;
         \\    return 0;
         \\}
@@ -630,8 +632,8 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
         \\static int s_buf_alloc(void* d, size_t l, uint8_t dom, QsBackendRawBuffer* o) { (void)d; (void)l; (void)dom; (void)o; return -1; }
         \\static int s_buf_wrap(void* d, void* p, size_t l, void** o) { (void)d; (void)p; (void)l; (void)o; return -1; }
         \\static void* s_buf_ret(void* b) { return b; }
-        \\static int s_h2d(void* s, void* b, size_t o, const uint8_t* p, size_t l) { (void)s; (void)b; (void)o; (void)p; (void)l; return -1; }
-        \\static int s_d2h(void* s, uint8_t* p, size_t l, void* b, size_t o) { (void)s; (void)p; (void)l; (void)b; (void)o; return -1; }
+        \\static int s_h2d(void* s, void* b, uint8_t* hp, size_t bl, size_t o, const uint8_t* p, size_t l) { (void)s; (void)b; (void)hp; (void)bl; (void)o; (void)p; (void)l; return -1; }
+        \\static int s_d2h(void* s, uint8_t* p, size_t l, void* b, const uint8_t* hp, size_t bl, size_t o) { (void)s; (void)p; (void)l; (void)b; (void)hp; (void)bl; (void)o; return -1; }
         \\static int s_kcomp(void* d, uint8_t lg, const char* sr, size_t sl, const char* fn, int32_t mm, QsBackendCompiledKernel* o) { (void)d; (void)lg; (void)sr; (void)sl; (void)fn; (void)mm; (void)o; return -1; }
         \\static uint64_t s_ev_val(void* e) { (void)e; return 0; }
         \\static void s_ev_sig(void* e, uint64_t v) { (void)e; (void)v; }
@@ -645,7 +647,7 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
         \\static int s_cmd_add_handler(void* c, QsBackendCmdCompletedFn f, void* ctx) { (void)c; (void)f; (void)ctx; return -1; }
         \\static int s_cmd_commit(void* c) { (void)c; return -1; }
         \\static int s_cmd_wait(void* c, QsBackendTiming* t) { (void)c; (void)t; return -1; }
-        \\static const char* dummy_err(void) { return ""; }
+        \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
         \\static const QsBackendVTable g_vt = {
         \\    .struct_size = sizeof(QsBackendVTable),
         \\    .kind = QS_BACKEND_CUDA,
@@ -686,8 +688,10 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
         \\    .cmd_release = s_rel,
         \\    .last_error = dummy_err,
         \\};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = &g_vt;
+        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+        \\    *out_vt = g_vt;
+        \\    *out_written = sizeof(QsBackendVTable);
         \\    *out_abi = QS_BACKEND_ABI_VERSION;
         \\    return 0;
         \\}

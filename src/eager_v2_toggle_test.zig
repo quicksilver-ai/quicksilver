@@ -383,7 +383,7 @@ test "PG-V1 T4: host latches eager_v2 ON and fake C plugin receives bit 0 throug
             out_dev.* = @ptrCast(&fake_dev);
             return reg.QS_BACKEND_INIT_OK;
         }
-        fn devRel(_: *anyopaque) callconv(.c) void {}
+        fn devRel(_: ?*anyopaque) callconv(.c) void {}
     };
     var c_vt = reg.exportZigVTable(&qs.backend.cuda.vtable, "0.1.0");
     c_vt.device_init_default = FakeC.devInit;

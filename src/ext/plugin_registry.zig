@@ -32,6 +32,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cabi_error = @import("cabi_error");
 const types = @import("../types.zig");
+const plugin_boundary = @import("../plugin_boundary.zig");
 const backend = @import("../backend/backend.zig");
 const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
@@ -649,31 +650,6 @@ const OpEntry = struct {
     deinit_image_base: usize = 0,
 };
 
-const DlInfo = extern struct {
-    dli_fname: ?[*:0]const u8 = null,
-    dli_fbase: ?*anyopaque = null,
-    dli_sname: ?[*:0]const u8 = null,
-    dli_saddr: ?*anyopaque = null,
-};
-
-extern "c" fn dlopen(path: ?[*:0]const u8, mode: c_int) ?*anyopaque;
-extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
-extern "c" fn dladdr(addr: ?*const anyopaque, info: *DlInfo) c_int;
-const dyld_get_image_header = if (builtin.os.tag == .macos)
-    struct {
-        extern "c" fn _dyld_get_image_header(image_index: u32) ?*const anyopaque;
-    }._dyld_get_image_header
-else
-    struct {
-        fn stub(_: u32) ?*const anyopaque {
-            return null;
-        }
-    }.stub;
-
-const RTLD_NOW: c_int = 0x2;
-const RTLD_LOCAL: c_int = if (builtin.os.tag == .macos) 0x4 else 0x0;
-const RTLD_NOLOAD: c_int = if (builtin.os.tag == .macos) 0x10 else 0x4;
-
 // ── Thread-Local Registry Error Detail (Shared `cabi_error.Slot`) ────────────
 
 /// Opaque tag identifying the `ext` C-ABI last-error slot (shared with `src/mlx_compat/c_abi.zig`).
@@ -723,35 +699,12 @@ var g_exempt_init_done: bool = false;
 var g_self_image_base: usize = 0;
 var g_main_image_base: usize = 0;
 
-fn selfImageAnchor() void {}
-
 fn ensureExemptImagesLocked() void {
     if (g_exempt_init_done) return;
     g_exempt_init_done = true;
-
-    var self_info: DlInfo = .{};
-    if (dladdr(@ptrCast(&selfImageAnchor), &self_info) != 0) {
-        if (self_info.dli_fbase) |fb| {
-            g_self_image_base = @intFromPtr(fb);
-        }
-    }
-
-    if (builtin.os.tag == .macos) {
-        if (dyld_get_image_header(0)) |hdr| {
-            g_main_image_base = @intFromPtr(hdr);
-        }
-    } else {
-        if (dlopen(null, RTLD_NOW)) |main_h| {
-            if (dlsym(main_h, "main")) |main_sym| {
-                var main_info: DlInfo = .{};
-                if (dladdr(main_sym, &main_info) != 0) {
-                    if (main_info.dli_fbase) |fb| {
-                        g_main_image_base = @intFromPtr(fb);
-                    }
-                }
-            }
-        }
-    }
+    const si = plugin_boundary.selfImage();
+    g_self_image_base = si.self_base;
+    g_main_image_base = si.main_base;
 }
 
 fn isExemptImageLocked(image_base: usize) bool {
@@ -760,12 +713,10 @@ fn isExemptImageLocked(image_base: usize) bool {
 }
 
 fn resolveCodeImage(code_ptr: *const anyopaque) ResolvedCodeImage {
-    var dl_info: DlInfo = .{};
-    if (dladdr(code_ptr, &dl_info) == 0) return .{};
-    const fb = dl_info.dli_fbase orelse return .{};
+    const img = plugin_boundary.imageOf(@intFromPtr(code_ptr)) catch return .{};
     return .{
-        .image_base = @intFromPtr(fb),
-        .fname = dl_info.dli_fname,
+        .image_base = img.base,
+        .fname = img.fname,
     };
 }
 
@@ -854,16 +805,16 @@ fn acquireOpClaimsAndUserdata(
 
     // Pin outside `g_lib_mu` before committing any claims or userdata holds (P03).
     if (need_pin_inv) |fname| {
-        if (dlopen(fname, RTLD_NOLOAD | RTLD_LOCAL) == null) {
+        plugin_boundary.pinImage(.{ .base = invoke_img.image_base, .fname = fname }) catch {
             setLastRegistryErrorFmt("failed to pin foreign invoke image '{s}' via RTLD_NOLOAD", .{std.mem.span(fname)});
             return Error.PluginLoadFailed;
-        }
+        };
     }
     if (need_pin_dei) |fname| {
-        if (dlopen(fname, RTLD_NOLOAD | RTLD_LOCAL) == null) {
+        plugin_boundary.pinImage(.{ .base = deinit_img.image_base, .fname = fname }) catch {
             setLastRegistryErrorFmt("failed to pin foreign deinit image '{s}' via RTLD_NOLOAD", .{std.mem.span(fname)});
             return Error.PluginLoadFailed;
-        }
+        };
     }
 
     // Pass 2: validate ownership + userdata consistency and commit everything under one lock hold.

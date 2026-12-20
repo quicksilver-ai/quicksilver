@@ -5,8 +5,13 @@
 // by `quickpack` (`qpk`) into `.quickpack/backends/` and discovered via `QUICKSILVER_BACKEND_PATH`.
 //
 // A backend extension exports a single C symbol:
-//   int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi_version);
-// Returning 0 registers the backend's VTable into Quicksilver's BackendRegistry.
+//   int qs_backend_plugin_init(
+//       QsBackendVTable* out_vt,
+//       uint32_t out_cap,
+//       uint32_t* out_written,
+//       uint32_t* out_abi_version);
+// Returning 0 copies the backend's VTable into the host-owned buffer and registers it into
+// Quicksilver's BackendRegistry. The host never reads a vtable pointer into plugin memory.
 //
 // All backend kinds (Metal, CUDA, RDNA4, HIP) load under QS_BACKEND_ABI_VERSION
 // when struct_size matches and every mandatory vtable slot for that kind is non-null.
@@ -211,8 +216,8 @@ typedef void (*QsBackendCmdCompletedFn)(void* ctx, int status);
 typedef struct QsBackendVTable {
     uint32_t struct_size;
     uint8_t kind;          // QsBackendKind
-    const char* name;      // e.g. "quickmetal", "quickcuda", "quickrdna4", "quickhip"
-    const char* version;   // e.g. "0.1.0"
+    char name[64];         // NUL-terminated inline name, e.g. "quickmetal", "quickcuda"
+    char version[32];      // NUL-terminated inline version, e.g. "0.1.0"
 
     // Device & Stream lifecycle (returns QsBackendInitRc / 0 on success, non-zero on error).
     // `device_init_default` validates `cfg->flags` (refusing unknown bits with
@@ -240,8 +245,22 @@ typedef struct QsBackendVTable {
     // Optional (mandatory for QS_BACKEND_METAL, NULL if unused): mark buffer purgeable/empty.
     void (*buffer_purge)(void* buf);
     void (*buffer_release)(void* buf);
-    int (*copy_h2d)(void* stream, void* dst_buf, size_t dst_off, const uint8_t* src, size_t len);
-    int (*copy_d2h)(void* stream, uint8_t* dst, size_t len, void* src_buf, size_t src_off);
+    int (*copy_h2d)(
+        void* stream,
+        void* dst_buf,
+        uint8_t* dst_host_ptr,
+        size_t dst_len,
+        size_t dst_off,
+        const uint8_t* src,
+        size_t len);
+    int (*copy_d2h)(
+        void* stream,
+        uint8_t* dst,
+        size_t len,
+        void* src_buf,
+        const uint8_t* src_host_ptr,
+        size_t src_len,
+        size_t src_off);
 
     // Kernels
     int (*kernel_compile)(
@@ -316,17 +335,21 @@ typedef struct QsBackendVTable {
     int (*cmd_commit_and_wait)(void* cmd, QsBackendTiming* out_timing);
     void (*cmd_release)(void* cmd);
 
-    const char* (*last_error)(void);
+    // Copy-out last error string into host-owned `buf` of capacity `cap`.
+    // Always NUL-terminates `buf` when `cap > 0` and returns the message length excluding NUL.
+    size_t (*last_error)(char* buf, size_t cap);
 } QsBackendVTable;
 
-// Backend plugins are trusted native code loaded via `dlopen`/`dlsym`.
-// The exported symbol `"qs_backend_plugin_init"` MUST be a function matching
-// `QsBackendPluginInitFn` (never a data symbol, because POSIX `dlsym` cannot
-// portably distinguish data symbols from function symbols).
-// On return 0 with `*out_abi_version == QS_BACKEND_ABI_VERSION`, `*out_vt`
-// must be a valid, naturally aligned (`alignof(QsBackendVTable)`) pointer to
-// a `QsBackendVTable` that remains valid for the lifetime of the process.
-typedef int (*QsBackendPluginInitFn)(const QsBackendVTable** out_vt, uint32_t* out_abi_version);
+// Exported symbol `"qs_backend_plugin_init"` MUST be a code symbol inside the plugin image
+// (verified via `acceptCode` before calling) matching `QsBackendPluginInitFn`.
+// The host passes a zeroed host buffer (`out_vt`, `out_cap = sizeof(QsBackendVTable)`).
+// On return 0, the plugin writes `*out_written = sizeof(QsBackendVTable)`,
+// `*out_abi_version = QS_BACKEND_ABI_VERSION`, and copies its `QsBackendVTable` into `*out_vt`.
+typedef int (*QsBackendPluginInitFn)(
+    QsBackendVTable* out_vt,
+    uint32_t out_cap,
+    uint32_t* out_written,
+    uint32_t* out_abi_version);
 
 // Core runtime C ABI for loading & querying backend extensions.
 int qs_backend_load(const char* path_z);

@@ -152,7 +152,8 @@ fn bufferAlloc(p: H,len: usize,domain: hal.MemoryDomain) Error!hal.RawBuffer {
 }
 fn bufferRetain(p: H) ?H { retain(as(Buffer,p)); return p; }
 fn bufferRelease(p: H) void { release(as(Buffer,p)); }
-fn copyH2D(p: H, dst: H, off: usize, src: []const u8) Error!void {
+fn copyH2D(p: H, dst: H, _: ?[*]u8, dst_len: usize, off: usize, src: []const u8) Error!void {
+    if (off > dst_len or src.len > dst_len - off) return Error.InvalidShape;
     const s = as(Stream,p);
     const addr = try as(Buffer,dst).range(s,off,src.len);
     if (src.len == 0) return;
@@ -161,7 +162,8 @@ fn copyH2D(p: H, dst: H, off: usize, src: []const u8) Error!void {
     try check(s.d.cu.cuMemcpyHtoDAsync_v2(addr,src.ptr,src.len,s.raw),"cuMemcpyHtoDAsync",error.CommandBufferExecutionFailed);
     try s.sync();
 }
-fn copyD2H(p: H, dst: []u8, src: H, off: usize) Error!void {
+fn copyD2H(p: H, dst: []u8, src: H, _: ?[*]const u8, src_len: usize, off: usize) Error!void {
+    if (off > src_len or dst.len > src_len - off) return Error.InvalidShape;
     const s = as(Stream,p);
     const addr = try as(Buffer,src).range(s,off,dst.len);
     if (dst.len == 0) return;

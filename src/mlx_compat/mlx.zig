@@ -4653,7 +4653,7 @@ pub fn mlx_array_new_data(
                 box.release();
                 return .{ .ctx = null };
             };
-            ctx.dev.vt.copyH2D(ctx.queue.raw, box.tensor.mtl_buf.?, box.tensor.byte_offset, src_bytes[0..nb]) catch {
+            ctx.dev.vt.copyH2D(ctx.queue.raw, box.tensor.mtl_buf.?, null, box.tensor.byte_offset + nb, box.tensor.byte_offset, src_bytes[0..nb]) catch {
                 box.release();
                 return .{ .ctx = null };
             };
