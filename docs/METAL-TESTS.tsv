@@ -4,7 +4,7 @@ mlx_add	stock comparison	mlx_add,transpose.add
 mlx_addmm	stock comparison	addmm.f32,addmm.bf16
 mlx_all	stock comparison	mlx_all
 mlx_any_axes	stock comparison	mlx_any_axes
-mlx_arange	stock comparison	mlx_arange,arange.int64,arange.p0.float32,arange.p0.float16,arange.p0.bfloat16,arange.p0.int8,arange.p0.int16,arange.p0.int32,arange.p0.int64,arange.p1.uint8,arange.p1.uint16,arange.p1.uint32,arange.p1.uint64,arange.p1.int32,arange.p1.int64,arange.p2.float32,arange.p2.float16,arange.p2.bfloat16,arange.p2.int32,arange.p2.int64,arange.p3.float32,arange.p3.int64,arange.p3.uint64,arange.p4.float32
+mlx_arange	stock comparison	mlx_arange,arange.int64,arange.p0.float32,arange.p0.float16,arange.p0.bfloat16,arange.p0.int8,arange.p0.int16,arange.p0.int32,arange.p0.int64,arange.p1.uint8,arange.p1.uint16,arange.p1.uint32,arange.p1.uint64,arange.p1.int32,arange.p1.int64,arange.p2.float32,arange.p2.float16,arange.p2.bfloat16,arange.p2.int32,arange.p2.int64,arange.p3.float32,arange.p3.int64,arange.p3.uint64,arange.p4.float32,arange.p5.bfloat16,arange.p5.float16,arange.p6.float32,arange.p6.float16,arange.p6.bfloat16,arange.p7.float32,arange.p7.float16,arange.p7.bfloat16
 mlx_argmax_axis	stock comparison	mlx_argmax_axis
 mlx_argpartition_axis	stock comparison	mlx_argpartition_axis
 mlx_argsort_axis	stock comparison	mlx_argsort_axis

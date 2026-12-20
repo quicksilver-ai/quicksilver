@@ -2366,6 +2366,44 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
     }
 }
 
+test "gpu: arange refuses a length above INT_MAX and takes an infinite step as stock does" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const inf = std.math.inf(f64);
+
+    // Stock's arange (ops.cpp) refuses ceil((stop - start) / step) > INT_MAX.
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_arange(&out, 0, 3e9, 1, .float32, s) != 0);
+    }
+    // An infinite step toward stop gives one element, start in the output dtype.
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&out, 2.75, 10, inf, .int32, s));
+        const got = try elemSlice2EvalAndRead(i32, out, 1);
+        try std.testing.expectEqual(@as(i32, 2), got[0]);
+    }
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&out, 2.75, -10, -inf, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expectEqual(@as(usize, 1), m.mlx_array_size(out));
+        try std.testing.expectEqual(@as(f32, 2.75), m.mlx_array_data_float32(out).?[0]);
+    }
+    // Away from stop, it gives none.
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&out, 2.75, 10, -inf, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_size(out));
+    }
+}
+
 test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exact" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -2373,7 +2411,9 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
 
     // 1. qs_arange_bf16: non-bf16-exact start/step so RNE differs from truncation on 3/14
     //    elements, with exact quotient 14.0 so mlx_array_size == n kills floor+1 count bugs.
-    //    Stock steps by bf16(start + step) - bf16(start), not by bf16(step).
+    //    Stock steps by bf16(start + step) - bf16(start), not by bf16(step). The reference rounds
+    //    once from f32; on these inputs that equals stock's in-dtype kernel, and the arange.p6/p7
+    //    parity rows pin the kernel arithmetic itself.
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
@@ -2393,7 +2433,8 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
     }
 
     // 2. qs_arange_f16: descending non-f16-exact step (10/13 differ from f16-via-bf16, 4/13 round up).
-    //    Stock steps by f16(start + step) - f16(start), not by f16(step).
+    //    Stock steps by f16(start + step) - f16(start), not by f16(step). As in case 1, the
+    //    reference rounds once from f32, which equals stock's kernel on these inputs.
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
