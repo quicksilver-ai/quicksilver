@@ -2147,6 +2147,12 @@ pub const ActiveSession = struct {
 
 threadlocal var tls_session: ?*ActiveSession = null;
 
+/// True while a capture records without running: a host read would see unwritten GPU results.
+pub fn recordingSession() bool {
+    const sess = tls_session orelse return false;
+    return sess.record_only;
+}
+
 /// Pushes `sess` onto the thread's LIFO session stack (`S09`).
 fn pushSession(sess: *ActiveSession) void {
     sess.prev = tls_session;
@@ -9173,20 +9179,25 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
 
     qd.n_dim = wt.shape[wt.ndim - 2];
     qd.n_len = @intCast(qd.n_dim);
-    if (a.op == .gather_qmm) {
-        if (wt.shape[0] == 0) return quantRefuse(a.op, "w.shape[0] must be positive");
-        qd.e_len = @intCast(wt.shape[0]);
-    }
     const xb = optionalBox(a.x) orelse return quantRefuse(a.op, "x is missing");
     const xt = xb.tensor;
     if (xt.ndim < 2) return quantRefuse(a.op, "x must have at least 2 dims");
+    qd.out_dtype = affineQmmDType(xt.dtype, sb.tensor.dtype, bb.tensor.dtype);
+    qd.compute_dtype = if (qd.out_dtype == .bfloat16) .bfloat16 else .float32;
+    // The bf16 gather kernel's own limits. f16 and f32 gather_qmm take stock's routes and empty
+    // exits in the gather owner, which refuses what it does not port with its own message.
+    const bf16_gather = a.op == .gather_qmm and bf16KernelAdmits(qd.out_dtype);
+    if (a.op == .gather_qmm) {
+        if (bf16_gather and wt.shape[0] == 0) return quantRefuse(a.op, "w.shape[0] must be positive");
+        qd.e_len = @intCast(wt.shape[0]);
+    }
     if (a.transpose) {
         if (xt.shape[xt.ndim - 1] != qd.k_dim) return quantRefuse(a.op, "x.shape[-1] must equal w.shape[-1] * 32 / bits");
     } else {
-        if (a.op == .gather_qmm) return quantRefuse(a.op, "transpose=false is unsupported");
+        if (bf16_gather) return quantRefuse(a.op, "transpose=false is unsupported");
         if (xt.shape[xt.ndim - 1] != qd.n_dim) return quantRefuse(a.op, "x.shape[-1] must equal w.shape[-2]");
     }
-    if (a.op == .gather_qmm and xt.shape[xt.ndim - 2] != 1) {
+    if (bf16_gather and xt.shape[xt.ndim - 2] != 1) {
         return quantRefuse(a.op, if (a.has_indices) "indexed gather_qmm requires x.shape[-2] == 1" else "gather_qmm without indices requires x.shape[-2] == 1 (batched w is unsupported)");
     }
     var x_rows: u64 = 1;
@@ -9195,8 +9206,6 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
     }
     qd.x_rows_dim = quantDim(x_rows) orelse return quantRefuse(a.op, "x.size / x.shape[-1] must fit i32");
     qd.x_rows = @intCast(qd.x_rows_dim);
-    qd.out_dtype = affineQmmDType(xt.dtype, sb.tensor.dtype, bb.tensor.dtype);
-    qd.compute_dtype = if (qd.out_dtype == .bfloat16) .bfloat16 else .float32;
     return qd;
 }
 
@@ -10185,6 +10194,18 @@ fn gatherOutDims(gi: GatherIndices, n_dim: i32) ?[ext.types.MAX_DIMS]i32 {
     return dims;
 }
 
+/// The gathered row count and each operand's leading dimensions (its last two strides) fit the
+/// `int` stock's gather kernels take, so the owner's narrowing casts are exact.
+fn gatherDimsFitInt(gi: GatherIndices, operands: []const ext.Tensor) bool {
+    if (std.math.cast(i32, gi.count) == null) return false;
+    for (operands) |t| {
+        for (t.stridesSlice()[t.ndim -| 2..]) |s| {
+            if (std.math.cast(i32, s) == null) return false;
+        }
+    }
+    return true;
+}
+
 /// f16/f32 gather_mm as stock's ops.cpp builds it before eval (astype of a and b to the result
 /// dtype, the index broadcast, output gi.shape + [M, N]), then the gather owner.
 fn gatherMmViaOwner(res: *mlx_array, a_raw: *ArrayBox, b_raw: *ArrayBox, out_dt: ext.DType, lhs: ?*ArrayBox, rhs: ?*ArrayBox, sorted_indices: bool) c_int {
@@ -10200,6 +10221,7 @@ fn gatherMmViaOwner(res: *mlx_array, a_raw: *ArrayBox, b_raw: *ArrayBox, out_dt:
     };
     defer gi.release();
     if (gi.ndim + 2 > ext.types.MAX_DIMS) return failErr("mlx_gather_mm: output ndim exceeds MAX_DIMS");
+    if (!gatherDimsFitInt(gi, &.{ at, bt })) return failErr("mlx_gather_mm: the gathered row count or a leading dimension exceeds the int32 that stock's kernels take");
     var out_dims = gi.shape;
     out_dims[gi.ndim] = at.shape[at.ndim - 2];
     out_dims[gi.ndim + 1] = bt.shape[2];
@@ -10305,7 +10327,13 @@ fn gatherQmmViaOwner(res: *mlx_array, qd: QuantDims, x: mlx_array, w: mlx_array,
         return failErr("mlx_gather_qmm: indices must be integer and broadcast together");
     };
     defer gi.release();
-    const out_dims = gatherOutDims(gi, qd.n_dim) orelse return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
+    if (gi.ndim + 2 > ext.types.MAX_DIMS) return failErr("mlx_gather_qmm: output ndim exceeds MAX_DIMS");
+    if (!gatherDimsFitInt(gi, &.{ xb.tensor, wt })) return failErr("mlx_gather_qmm: the gathered row count or a leading dimension exceeds the int32 that stock's kernels take");
+    // ops.cpp:5935-5937: the indices' shape, then x.shape[-2], then w_outer_dims, which is
+    // w.shape[-2] with transpose and w.shape[-1] * 32 / bits without (extract_quantized_matmul_dims).
+    var out_dims = gi.shape;
+    out_dims[gi.ndim] = xb.tensor.shape[xb.tensor.ndim - 2];
+    out_dims[gi.ndim + 1] = if (transpose) qd.n_dim else qd.k_dim;
     return gather_owner.gatherQmm(res, .{
         .x = xb,
         .w = boxFromArr(w).?,

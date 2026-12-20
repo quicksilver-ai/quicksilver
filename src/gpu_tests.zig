@@ -12499,41 +12499,91 @@ test "gpu: gather owner keeps stock's astype layout, takes its empty exits, and 
     const idx_sh = [_]c_int{2};
     const idx = m.mlx_array_new_data(@ptrCast(&idx_host), &idx_sh, 1, .uint32);
     defer _ = m.mlx_array_free(idx);
-    {
+    // Unsorted takes gemv_gather, sorted takes rhs with b.T (rhs_nt), as stock: both read the view.
+    const sorted_host = [_]u32{ 0, 2 };
+    const sorted_idx = m.mlx_array_new_data(@ptrCast(&sorted_host), &idx_sh, 1, .uint32);
+    defer _ = m.mlx_array_free(sorted_idx);
+    for ([_]bool{ false, true }) |sorted| {
+        const ids = if (sorted) sorted_host else idx_host;
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_mm(&out, a_arr, b_view, none, idx, false, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather_mm(&out, a_arr, b_view, none, if (sorted) sorted_idx else idx, sorted, s));
         const got = m.mlx_array_data_float32(out).?;
         for (0..2) |r| for (0..N) |n| {
             var want: f64 = 0;
-            for (0..K) |k| want += a32[r * K + k] * @as(f64, bt16[(idx_host[r] * N + n) * K + k]);
+            for (0..K) |k| want += a32[r * K + k] * @as(f64, bt16[(ids[r] * N + n) * K + k]);
             try std.testing.expectEqual(want, @as(f64, got[r * N + n]));
         };
     }
 
-    // Empty exits (matmul.cpp:3012-3023): an empty output keeps stock's shape, M included; an
-    // empty operand gives zeros.
-    const Empty = struct { a: []const c_int, b: []const c_int, want: []const c_int, zeros: bool };
+    // Empty exits (matmul.cpp:3012-3023, quantized.cpp:2716-2726): an empty output keeps stock's
+    // shape (ops.cpp: the indices' shape, x.shape[-2], N); an empty operand gives zeros. Stock's
+    // qmm reads w out of bounds when E == 0, which the owner refuses with G5's message; a qmm
+    // with K == 0 is refused by quant admission (D6).
+    const zero_store: [256]f32 = @splat(0);
+    const no_idx = m.mlx_array_new_data(@ptrCast(&idx_host), &[_]c_int{0}, 1, .uint32);
+    defer _ = m.mlx_array_free(no_idx);
+    const KQ = 32;
+    const Empty = struct { q: bool, a: []const c_int, b: []const c_int, count0: bool = false, want: ?[]const c_int, zeros: bool = false, refusal: []const u8 = "" };
     const empties = [_]Empty{
-        .{ .a = &.{ 2, 3, K }, .b = &.{ E, K, 0 }, .want = &.{ 2, 3, 0 }, .zeros = false },
-        .{ .a = &.{ 2, 0, K }, .b = &.{ E, K, N }, .want = &.{ 2, 0, N }, .zeros = false },
-        .{ .a = &.{ 2, 1, 0 }, .b = &.{ E, 0, N }, .want = &.{ 2, 1, N }, .zeros = true },
+        .{ .q = false, .a = &.{ 2, 3, K }, .b = &.{ E, K, 0 }, .want = &.{ 2, 3, 0 } }, // N == 0
+        .{ .q = false, .a = &.{ 2, 0, K }, .b = &.{ E, K, N }, .want = &.{ 2, 0, N } }, // shape[-2] == 0
+        .{ .q = false, .a = &.{ 2, 1, 0 }, .b = &.{ E, 0, N }, .want = &.{ 2, 1, N }, .zeros = true }, // K == 0
+        .{ .q = false, .a = &.{ 1, 1, K }, .b = &.{ E, K, N }, .count0 = true, .want = &.{ 0, 1, N } }, // count == 0
+        .{ .q = false, .a = &.{ 2, 1, K }, .b = &.{ 0, K, N }, .want = &.{ 2, 1, N }, .zeros = true }, // E == 0
+        .{ .q = true, .a = &.{ 2, 1, KQ }, .b = &.{ E, 0, KQ / 8 }, .want = &.{ 2, 1, 0 } }, // N == 0
+        .{ .q = true, .a = &.{ 2, 0, KQ }, .b = &.{ E, N, KQ / 8 }, .want = &.{ 2, 0, N } }, // shape[-2] == 0
+        .{ .q = true, .a = &.{ 1, 1, KQ }, .b = &.{ E, N, KQ / 8 }, .count0 = true, .want = &.{ 0, 1, N } }, // count == 0
+        .{ .q = true, .a = &.{ 2, 1, KQ }, .b = &.{ 0, N, KQ / 8 }, .want = null, .refusal = "out of range" }, // E == 0
+        .{ .q = true, .a = &.{ 2, 1, 0 }, .b = &.{ E, N, 0 }, .want = null, .refusal = "w.shape[-1] must be positive" }, // K == 0
     };
-    const zero_store: [64]f32 = @splat(0);
     for (empties) |c| {
         const ea = m.mlx_array_new_data(@ptrCast(&zero_store), c.a.ptr, @intCast(c.a.len), .float32);
         defer _ = m.mlx_array_free(ea);
-        const eb = m.mlx_array_new_data(@ptrCast(&zero_store), c.b.ptr, @intCast(c.b.len), .float32);
+        const eb = m.mlx_array_new_data(@ptrCast(&zero_store), c.b.ptr, @intCast(c.b.len), if (c.q) .uint32 else .float32);
         defer _ = m.mlx_array_free(eb);
+        const sc_dims = [_]c_int{ c.b[0], c.b[1], 1 };
+        const esc = m.mlx_array_new_data(@ptrCast(&zero_store), &sc_dims, 3, .float32);
+        defer _ = m.mlx_array_free(esc);
+        const ids = if (c.count0) no_idx else idx;
+        _ = m.takeError(&err_buf);
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        const rc = m.mlx_gather_mm(&out, ea, eb, none, idx, false, s);
+        const rc = if (c.q)
+            m.mlx_gather_qmm(&out, ea, eb, esc, esc, none, ids, true, m.mlx_optional_int.some(32), m.mlx_optional_int.some(4), "affine", none, false, s)
+        else
+            m.mlx_gather_mm(&out, ea, eb, none, ids, false, s);
+        const want = c.want orelse {
+            try std.testing.expectEqual(@as(c_int, -1), rc);
+            const msg = m.takeError(&err_buf) orelse return error.TestUnexpectedResult;
+            if (std.mem.indexOf(u8, msg, c.refusal) == null) {
+                std.debug.print("[quicksilver] gather (q={}) a {any} b {any}: want \"{s}\", got \"{s}\"\n", .{ c.q, c.a, c.b, c.refusal, msg });
+                return error.TestUnexpectedResult;
+            }
+            continue;
+        };
         if (rc != 0) {
-            std.debug.print("[quicksilver] gather_mm a {any} b {any}: rc {d}: {s}\n", .{ c.a, c.b, rc, m.takeError(&err_buf) orelse "" });
+            std.debug.print("[quicksilver] gather (q={}) a {any} b {any}: rc {d}: {s}\n", .{ c.q, c.a, c.b, rc, m.takeError(&err_buf) orelse "" });
             return error.TestUnexpectedResult;
         }
-        try std.testing.expectEqualSlices(c_int, c.want, m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)]);
+        try std.testing.expectEqualSlices(c_int, want, m.mlx_array_shape(out)[0..m.mlx_array_ndim(out)]);
         if (c.zeros) for (m.mlx_array_data_float32(out).?[0..m.mlx_array_size(out)]) |v| try std.testing.expectEqual(@as(f32, 0), v);
+    }
+    // f32 transpose=false passes admission (x.shape[-1] == w.shape[-2]) and the owner refuses
+    // stock's gather_qvm route (D6).
+    {
+        const xt_ = m.mlx_array_new_data(@ptrCast(&zero_store), &[_]c_int{ 2, 1, N }, 3, .float32);
+        defer _ = m.mlx_array_free(xt_);
+        const wt_ = m.mlx_array_new_data(@ptrCast(&zero_store), &[_]c_int{ E, N, KQ / 8 }, 3, .uint32);
+        defer _ = m.mlx_array_free(wt_);
+        const st_ = m.mlx_array_new_data(@ptrCast(&zero_store), &[_]c_int{ E, N, 1 }, 3, .float32);
+        defer _ = m.mlx_array_free(st_);
+        _ = m.takeError(&err_buf);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, -1), m.mlx_gather_qmm(&out, xt_, wt_, st_, st_, none, idx, false, m.mlx_optional_int.some(32), m.mlx_optional_int.some(4), "affine", none, false, s));
+        const msg = m.takeError(&err_buf) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, msg, "transpose=true") != null);
     }
 
     // G5: an index outside the experts is refused with a message, by both entry points.
@@ -12544,7 +12594,6 @@ test "gpu: gather owner keeps stock's astype layout, takes its empty exits, and 
     const b_sh = [_]c_int{ E, K, N };
     const b_arr = m.mlx_array_new_data(@ptrCast(&b32), &b_sh, 3, .float32);
     defer _ = m.mlx_array_free(b_arr);
-    const KQ = 32;
     const wq32: [E * N * KQ / 8]u32 = @splat(0x11111111);
     const wq32_sh = [_]c_int{ E, N, KQ / 8 };
     const wq_arr = m.mlx_array_new_data(@ptrCast(&wq32), &wq32_sh, 3, .uint32);
@@ -12568,6 +12617,37 @@ test "gpu: gather owner keeps stock's astype layout, takes its empty exits, and 
         try std.testing.expectEqual(@as(c_int, -1), rc);
         const msg = m.takeError(&err_buf) orelse return error.TestUnexpectedResult;
         try std.testing.expect(std.mem.indexOf(u8, msg, "out of range") != null);
+    }
+
+    // G5 interim: while a capture records, the indices may be GPU results not yet written, so
+    // f16/f32 gather refuses with a message instead of reading them on the host.
+    {
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        const half_host = [_]i32{ 1, 0 };
+        const half = m.mlx_array_new_data(@ptrCast(&half_host), &idx_sh, 1, .int32);
+        defer _ = m.mlx_array_free(half);
+        try ng.beginCapture(4 * 1024 * 1024, 64 * 1024);
+        const dyn_half = try ng.bindDynamic(half);
+        defer _ = m.mlx_array_free(dyn_half);
+        var gpu_idx = m.mlx_array_new();
+        defer _ = m.mlx_array_free(gpu_idx);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&gpu_idx, dyn_half, dyn_half, s));
+        for ([_]bool{ false, true }) |quantized| {
+            _ = m.takeError(&err_buf);
+            var out = m.mlx_array_new();
+            defer _ = m.mlx_array_free(out);
+            const rc = if (quantized)
+                m.mlx_gather_qmm(&out, xq_arr, wq_arr, sc_arr, sc_arr, none, gpu_idx, true, m.mlx_optional_int.some(32), m.mlx_optional_int.some(4), "affine", none, false, s)
+            else
+                m.mlx_gather_mm(&out, a_arr, b_arr, none, gpu_idx, false, s);
+            try std.testing.expectEqual(@as(c_int, -1), rc);
+            const msg = m.takeError(&err_buf) orelse return error.TestUnexpectedResult;
+            if (std.mem.indexOf(u8, msg, "capture records") == null) {
+                std.debug.print("[quicksilver] gather (q={}) in a capture: {s}\n", .{ quantized, msg });
+                return error.TestUnexpectedResult;
+            }
+        }
     }
 }
 

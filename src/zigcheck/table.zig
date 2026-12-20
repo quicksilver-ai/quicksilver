@@ -5479,6 +5479,31 @@ pub const rows = [_]Row{
         } },
     },
     .{
+        // Between admission and the owner, f16/f32 gather changes no operand's layout: the only
+        // cast is the cast owner's stride-keeping one (stock's astype rule), and every copy,
+        // gather or dequantize is the owner's, made as stock's eval_gpu makes it.
+        .id = "GA-5",
+        .added_by = "gather owner step 1a",
+        .scope = &.{"src/mlx_compat/mlx.zig"},
+        .include_tests = false,
+        .rule = .{ .forbid_names_in_decls = .{
+            .decls = &.{ "gatherMmViaOwner", "gatherQmmViaOwner" },
+            .names = &.{
+                .{ .exact = "castBox" },
+                .{ .exact = "ensureContiguousBox" },
+                .{ .exact = "copyBoxContiguous" },
+                .{ .exact = "mlx_astype" },
+                .{ .exact = "mlx_contiguous" },
+                .{ .exact = "mlx_take_axis" },
+                .{ .exact = "mlx_take" },
+                .{ .exact = "mlx_matmul" },
+                .{ .exact = "mlx_dequantize" },
+                .{ .exact = "dequantizeAdmitted" },
+                .{ .exact = "runMatmulImpl" },
+            },
+        } },
+    },
+    .{
         // The copying gather helpers stay deleted (gather owner step 1a).
         .id = "GA-4",
         .added_by = "gather owner step 1a",

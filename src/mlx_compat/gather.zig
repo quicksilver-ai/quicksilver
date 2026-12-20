@@ -5,9 +5,11 @@
 //! mlx/backend/metal/matmul.cpp, `q:` its quantized.cpp.
 //!
 //! The host rules (routes, layouts, tiles and kernel names) are pure functions of shapes, strides
-//! and device facts, with dims already narrowed to stock's `int`. The dispatcher below them is the
-//! only code that requests a gather pipeline or encodes a gather kernel. Only the M == 1 routes
-//! are ported; stock's M > 1 and transpose=false routes stay refused (D6).
+//! and device facts, with dims already narrowed to stock's `int` by admission. The dispatcher below
+//! them is the only code that requests a gather pipeline or encodes a gather kernel. Every f16/f32
+//! gather call enters here, empty exits included. Only the M == 1 routes are ported; stock's M > 1
+//! and transpose=false routes stay refused (D6). The out-of-range index check (G5) reads the
+//! indices on the host, so a recording capture is refused until the G5 mechanism is ruled.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -314,6 +316,10 @@ pub fn pipeline(ctx: *root.Context, unit: metal_units.UnitId, name: KernelName, 
     return ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, unitSource(unit), name_z, .precise, fc);
 }
 
+/// Refused while a capture records: the index check below reads the indices on the host, which
+/// may not be written yet. A GPU-side check replaces this interim rule (G5 mechanism, pending).
+const recording_refusal = ": f16/f32 gather is refused while a capture records, because its out-of-range index check reads the indices on the host";
+
 /// Refuses an index outside [0, limit) (G5). Stock casts indices to uint32 (ops.cpp:99) and reads
 /// out of bounds; this owner refuses with a message instead.
 fn indicesInRange(idx: *ArrayBox, limit: u64) ext.Error!bool {
@@ -371,14 +377,6 @@ pub const MmCall = struct {
     out_dims: []const i32,
 };
 
-/// A dispatch failure: an encode or allocation error, or a count or leading dimension past the
-/// `int` stock passes to its kernels.
-const DispatchError = ext.Error || error{IntRange};
-
-fn narrow(v: anytype) error{IntRange}!i32 {
-    return std.math.cast(i32, v) orelse error.IntRange;
-}
-
 /// Stock's empty exits (mm:3012-3023, q:2716-2726): an empty output is returned as is, and an empty
 /// operand gives zeros. Null when the call has work.
 fn emptyExit(out_dims: []const i32, dt: ext.DType, operand_empty: bool) ext.Error!?*ArrayBox {
@@ -387,8 +385,8 @@ fn emptyExit(out_dims: []const i32, dt: ext.DType, operand_empty: bool) ext.Erro
     return null;
 }
 
-fn finish(res: *mlx.mlx_array, out: DispatchError!*ArrayBox, comptime op: []const u8) c_int {
-    const box = out catch |e| return if (e == error.IntRange) mlx.failErr(op ++ ": a gathered row count or leading dimension exceeds int32, which stock's kernels take") else -1;
+fn finish(res: *mlx.mlx_array, out: ext.Error!*ArrayBox) c_int {
+    const box = out catch return -1;
     defer box.release();
     mlx.assignRetained(res, box);
     return 0;
@@ -412,6 +410,7 @@ pub fn gatherMm(res: *mlx.mlx_array, call: MmCall) c_int {
     const route = gatherMmRoute(M, call.right_sorted, rt.ctx.dev.info.supportsNax(), env.get(.mlx_enable_tf32), dt) orelse
         return mlx.failErr("mlx_gather_mm: a.shape[-2] > 1 is unsupported (stock routes it to gemv_t_gather, gemv_wide_gather or gather_mm)");
 
+    if (mlx.recordingSession()) return mlx.failErr("mlx_gather_mm" ++ recording_refusal);
     const a_rows = product(at.shapeSlice()[0 .. at.ndim - 2]);
     const experts = product(bt.shapeSlice()[0 .. bt.ndim - 2]);
     const lhs_ok = indicesInRange(call.gi.lhs, a_rows) catch return -1;
@@ -421,14 +420,14 @@ pub fn gatherMm(res: *mlx.mlx_array, call: MmCall) c_int {
     return finish(res, switch (route) {
         .rhs, .rhs_nax => gatherMmRhs(call, route == .rhs_nax, dt, K, N),
         .gemv => gatherMv(call, dt, K, N),
-    }, "mlx_gather_mm");
+    });
 }
 
 /// `gather_mm_rhs` / `gather_mm_rhs_nax` (mm:2357-2615): a broadcast to the indices, b read in
 /// place when its batch collapses, offsets from the sorted indices, one steel launch.
-fn gatherMmRhs(call: MmCall, nax: bool, dt: Float, K: i32, N: i32) DispatchError!*ArrayBox {
+fn gatherMmRhs(call: MmCall, nax: bool, dt: Float, K: i32, N: i32) ext.Error!*ArrayBox {
     const gi = call.gi;
-    const count = try narrow(gi.count);
+    const count: i32 = @intCast(gi.count);
     const at = call.a.tensor;
     const a_rows = product(at.shapeSlice()[0 .. at.ndim - 2]);
     // mm:2371-2383: a whose batch already matches the indices is made row-contiguous; otherwise
@@ -452,7 +451,7 @@ fn gatherMmRhs(call: MmCall, nax: bool, dt: Float, K: i32, N: i32) DispatchError
     defer b.release();
     bt = b.tensor;
     const layout = b_layout orelse Layout{ .transposed = false, .ld = N };
-    const num_groups = try narrow(product(bt.shapeSlice()[0 .. bt.ndim - 2]));
+    const num_groups: i32 = @intCast(product(bt.shapeSlice()[0 .. bt.ndim - 2]));
 
     const t = rhsTiles(nax, count, num_groups);
     const params: GEMMParams = .{
@@ -460,7 +459,7 @@ fn gatherMmRhs(call: MmCall, nax: bool, dt: Float, K: i32, N: i32) DispatchError
         .N = N,
         .K = K,
         .lda = K,
-        .ldb = try narrow(layout.ld),
+        .ldb = @intCast(layout.ld),
         .ldd = N,
         .tiles_n = ceilDiv(N, t.bn),
         .tiles_m = rhsTilesM(count, t.bm, num_groups),
@@ -512,7 +511,7 @@ fn encodeOffsets(ctx: *root.Context, enc: *ext.Encoder, indices: ext.Tensor, off
 
 /// `gather_mv(b, a, rhs_indices, lhs_indices, out, N, K, is_mv = false)` (mm:2617-2739, called at
 /// mm:3045): each operand read in place unless check_transpose copies it.
-fn gatherMv(call: MmCall, dt: Float, K: i32, N: i32) DispatchError!*ArrayBox {
+fn gatherMv(call: MmCall, dt: Float, K: i32, N: i32) ext.Error!*ArrayBox {
     const gi = call.gi;
     var bt = call.b.tensor;
     const mat_layout = checkTranspose(bt.shapeSlice(), bt.stridesSlice(), N == 1);
@@ -544,10 +543,10 @@ fn gatherMv(call: MmCall, dt: Float, K: i32, N: i32) DispatchError!*ArrayBox {
     const params: MvParams = .{
         .in_len = K,
         .out_len = N,
-        .mat_ld = try narrow(layout.ld),
+        .mat_ld = @intCast(layout.ld),
         .batch_ndim = @intCast(gi.ndim),
         .n_tgp = @intCast(ceilDiv(N, tiles.n_out_per_tgp)),
-        .batch = @intCast(try narrow(gi.count)),
+        .batch = @intCast(gi.count),
     };
 
     const Runner = struct {
@@ -632,10 +631,11 @@ pub fn gatherQmm(res: *mlx.mlx_array, call: QmmCall) c_int {
     const M = xt.shape[xt.ndim - 2];
     const rt = mlx.getRuntime() catch return -1;
     const env = root.envConfig() catch return mlx.failErr(root.config.lastEnvError());
-    const B = narrow(call.gi.count) catch return finish(res, error.IntRange, "mlx_gather_qmm");
+    const B: i32 = @intCast(call.gi.count);
     const route = gatherQmmRoute(M, B, call.E, call.right_sorted, call.transpose, rt.ctx.dev.info.supportsNax(), env.get(.mlx_enable_tf32), dt) orelse
         return mlx.failErr("mlx_gather_qmm: only x.shape[-2] == 1 with transpose=true is supported (stock takes gather_qmm or gather_qvm here)");
 
+    if (mlx.recordingSession()) return mlx.failErr("mlx_gather_qmm" ++ recording_refusal);
     const x_rows = product(xt.shapeSlice()[0 .. xt.ndim - 2]);
     const lhs_ok = indicesInRange(call.gi.lhs, x_rows) catch return -1;
     const rhs_ok = indicesInRange(call.gi.rhs, @intCast(call.E)) catch return -1;
@@ -644,11 +644,11 @@ pub fn gatherQmm(res: *mlx.mlx_array, call: QmmCall) c_int {
     return finish(res, switch (route) {
         .rhs, .rhs_nax => gatherQmmRhs(call, route == .rhs_nax, dt),
         .qmv => gatherQmv(call, dt),
-    }, "mlx_gather_qmm");
+    });
 }
 
 /// `gather_qmv` (q:1977-2046) on the operands `ensure_row_contiguous_matrix` leaves (q:2728-2735).
-fn gatherQmv(call: QmmCall, dt: Float) DispatchError!*ArrayBox {
+fn gatherQmv(call: QmmCall, dt: Float) ext.Error!*ArrayBox {
     const gi = call.gi;
     const x = try rowContiguousMatrixBox(call.x);
     defer x.release();
@@ -663,7 +663,7 @@ fn gatherQmv(call: QmmCall, dt: Float) DispatchError!*ArrayBox {
     const name = qmvName(fast, dt, call.group_size, call.bits);
     // q:185-200: the index batch collapses to one dim; gi's indices are row-major copies, so it
     // is one dim of `count` entries with stride 1 for both.
-    const params: QmvParams = .{ .K = call.K, .N = call.N, .count = try narrow(gi.count) };
+    const params: QmvParams = .{ .K = call.K, .N = call.N, .count = @intCast(gi.count) };
 
     const Runner = struct {
         fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, wt: ext.Tensor, st: ext.Tensor, bt: ext.Tensor, xt: ext.Tensor, lt: ext.Tensor, rt_: ext.Tensor, p: QmvParams, nm: KernelName) ext.Error!void {
@@ -713,9 +713,9 @@ const QmvParams = struct {
 
 /// `gather_qmm_rhs` / `gather_qmm_rhs_nax` (q:2117-2409): x broadcast to the indices, w, scales
 /// and biases row-contiguous, offsets from the sorted indices, one launch.
-fn gatherQmmRhs(call: QmmCall, nax: bool, dt: Float) DispatchError!*ArrayBox {
+fn gatherQmmRhs(call: QmmCall, nax: bool, dt: Float) ext.Error!*ArrayBox {
     const gi = call.gi;
-    const count = try narrow(gi.count);
+    const count: i32 = @intCast(gi.count);
     const xt0 = call.x.tensor;
     const x_rows = product(xt0.shapeSlice()[0 .. xt0.ndim - 2]);
     const x = if (x_rows == gi.count) try mlx.ensureContiguousBox(call.x) else blk: {
