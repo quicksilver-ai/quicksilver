@@ -876,3 +876,97 @@ if [ "$ls_cold_count" -ne 0 ]; then
   exit 1
 fi
 "$qpk" verify
+
+# 9. Exact-HEAD rule (qpk-tag-verify D1): unborn/missing remote HEAD MUST be refused at lock
+#    even if refs/tags/HEAD exists, for both omitted rev: and explicit rev: HEAD, leaving no
+#    lock or staging dirt. Explicit rev: refs/tags/HEAD still resolves as an explicit ref.
+cd "$tmp"
+mkdir -p unborn-head-repo
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > unborn-head-repo/LICENSE
+echo unborn-c1 > unborn-head-repo/data.txt
+git init -q unborn-head-repo
+git -C unborn-head-repo symbolic-ref HEAD refs/heads/main
+git -C unborn-head-repo add .
+git -C unborn-head-repo -c user.email=test@example.invalid -c user.name=fixture commit -qm c1
+unborn_c1=$(git -C unborn-head-repo rev-parse HEAD)
+git -C unborn-head-repo update-ref refs/tags/HEAD "$unborn_c1"
+git -C unborn-head-repo update-ref -d refs/heads/main
+# Confirm fixture precondition: ls-remote lists refs/tags/HEAD and has no HEAD line.
+ls_unborn=$(git ls-remote "file://$tmp/unborn-head-repo")
+grep -Fq "refs/tags/HEAD" <<< "$ls_unborn"
+if grep -Eq $'\tHEAD$' <<< "$ls_unborn"; then
+  echo "fixture error: unborn-head-repo unexpectedly advertised HEAD" >&2
+  exit 1
+fi
+
+export GIT_CONFIG_COUNT=6
+export GIT_CONFIG_KEY_5="url.file://$tmp/unborn-head-repo.insteadOf"
+export GIT_CONFIG_VALUE_5=https://github.com/fixture/unborn-head.git
+
+mkdir "$tmp/rt-unborn-omitted"
+cd "$tmp/rt-unborn-omitted"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: rt-unborn-omitted
+  version: 0.1.0
+libs:
+  unborn:
+    source: github
+    repo: fixture/unborn-head
+YAML
+if "$qpk" lock > unborn-omitted.log 2>&1; then
+  echo "D1: qpk lock with omitted rev: fell back to refs/tags/HEAD when remote HEAD was unborn" >&2
+  cat unborn-omitted.log >&2
+  exit 1
+fi
+grep -Fq "not found in HEAD" unborn-omitted.log
+test ! -e quickpack.lock
+test ! -e .quickpack/libs/unborn
+if [ -d .quickpack ] && [ -n "$(find .quickpack -name '*staging*' -o -name '*.tmp*' 2>/dev/null)" ]; then
+  echo "D1: unborn HEAD failure (omitted rev:) left staging dirt under .quickpack" >&2
+  find .quickpack >&2
+  exit 1
+fi
+
+mkdir "$tmp/rt-unborn-explicit-head"
+cd "$tmp/rt-unborn-explicit-head"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: rt-unborn-explicit-head
+  version: 0.1.0
+libs:
+  unborn:
+    source: github
+    repo: fixture/unborn-head
+    rev: HEAD
+YAML
+if "$qpk" lock > unborn-head.log 2>&1; then
+  echo "D1: qpk lock with rev: HEAD fell back to refs/tags/HEAD when remote HEAD was unborn" >&2
+  cat unborn-head.log >&2
+  exit 1
+fi
+grep -Fq "not found in HEAD" unborn-head.log
+test ! -e quickpack.lock
+test ! -e .quickpack/libs/unborn
+if [ -d .quickpack ] && [ -n "$(find .quickpack -name '*staging*' -o -name '*.tmp*' 2>/dev/null)" ]; then
+  echo "D1: unborn HEAD failure (rev: HEAD) left staging dirt under .quickpack" >&2
+  find .quickpack >&2
+  exit 1
+fi
+
+mkdir "$tmp/rt-unborn-explicit-tag"
+cd "$tmp/rt-unborn-explicit-tag"
+cat > quickpack.yaml <<'YAML'
+package:
+  name: rt-unborn-explicit-tag
+  version: 0.1.0
+libs:
+  unborn:
+    source: github
+    repo: fixture/unborn-head
+    rev: refs/tags/HEAD
+YAML
+"$qpk" lock
+test "$(cat .quickpack/libs/unborn/data.txt)" = unborn-c1
+grep -Fq "git+https://github.com/fixture/unborn-head.git@$unborn_c1" quickpack.lock
+"$qpk" verify
