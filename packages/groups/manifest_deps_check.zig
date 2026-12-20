@@ -1,41 +1,102 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Host-independent kernel-group `quickpack.yaml` dependency-coverage and acyclicity check (#905).
 //!
-//! Verifies for every `packages/groups/*/quickpack.yaml` package that:
-//!   1. Every cross-package Zig `@import("...")` resolves to a declared `dependencies:` entry.
-//!   2. Every `.cpp_header = "<prefix>/..."` (and non-test `"<prefix>/*.qk[h].hpp"` helper arg)
-//!      resolves to a declared `dependencies:` entry (or the package itself).
-//!   3. Every C/C++/MSL `#include "qs_kernel.h"` or `#include "../../<group>/..."` resolves to a
-//!      declared `dependencies:` entry (or the package itself).
-//!   4. The `dependencies:` graph across all kernel-group manifests has no cycles.
-//!   5. Every tracked exception row is still actively needed (stale exceptions fail closed).
+//! Verifies for every `packages/groups/<dir>/` directory that:
+//!   1. Every group directory has a `quickpack.yaml` unless explicitly listed in
+//!      `NON_PACKAGE_GROUP_DIRS` (currently `qwen4`, which is a harness/benchmark directory).
+//!   2. Every cross-package Zig `@import("...")` resolves to a declared `dependencies:` entry;
+//!      unknown non-local imports fail closed (`error.UnknownZigImport`).
+//!   3. Every `.cpp_header = "<prefix>/..."` and non-test `"<prefix>/*.qk[h].hpp"` helper
+//!      argument resolves to a declared `dependencies:` entry (or self); unknown prefixes fail
+//!      closed (`error.UnknownCppHeaderPrefix`).
+//!   4. Every C/C++/MSL `#include "..."` and `#include <...>` referencing `qs_kernel.h`,
+//!      a relative `../` cross-group path, or another group's header by bare filename resolves
+//!      to a declared `dependencies:` entry; unknown quoted includes fail closed
+//!      (`error.UnknownCppInclude`).
+//!   5. The `dependencies:` graph across all kernel-group manifests has no cycles.
+//!   6. Every waived `(package, dep, kind, detail)` in `TRACKED_EXCEPTIONS` is still actively
+//!      exercised (stale waivers fail closed with `error.StaleTrackedException`).
 
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 
-pub const TrackedException = struct {
-    package: []const u8,
-    missing_deps: []const []const u8,
-    issue: []const u8,
-    reason: []const u8,
+/// Directories under `packages/groups/` that intentionally do not ship a `quickpack.yaml`.
+/// Any other directory under `packages/groups/` missing `quickpack.yaml` fails closed.
+pub const NON_PACKAGE_GROUP_DIRS = [_][]const u8{
+    "qwen4",
 };
 
-/// Single tracked exception for the existing `quickgroup-fusion` <-> `quickgroup-nax-*` cycle.
-/// Deleted in #905 Step 2 once NAX graph definitions and tests move out of `packages/groups/fusion`.
-pub const TRACKED_EXCEPTIONS = [_]TrackedException{
-    .{
-        .package = "quickgroup-fusion",
-        .missing_deps = &.{ "quickgroup-nax-bf16", "quickgroup-nax-int8" },
-        .issue = "#905",
-        .reason = "fusion/src/graphs.zig still hosts NAX BF16/INT8 graphs while nax_* @import(quickgroup_fusion); removed by #905 Step 2 plain move",
-    },
+/// Non-package Zig modules owned by a specific kernel-group package (not matching `quickgroup_<dir>`).
+const OwnedAuxModule = struct {
+    mod: []const u8,
+    pkg: []const u8,
+};
+
+const OWNED_AUX_MODULES = [_]OwnedAuxModule{
+    .{ .mod = "metal_verify_record", .pkg = "quickgroup-common" },
+    .{ .mod = "nax_bf16_air_proofs", .pkg = "quickgroup-nax-bf16" },
+    .{ .mod = "nax_int8_air_proofs", .pkg = "quickgroup-nax-int8" },
+};
+
+/// Explicit allowlist of synthetic `build.zig` option / generated modules that are not packages.
+const BUILD_OPTION_MODULES = [_][]const u8{
+    "kg_cli_test_opts",
+    "kg_val_opts",
+    "qwen4_build_opts",
+    "qs_fusion_generated",
+    "microbench_core",
+};
+
+/// Build-time generated C++ headers included by name inside a package's own host-verify tests.
+const GeneratedLocalHeader = struct {
+    pkg: []const u8,
+    header: []const u8,
+};
+
+const GENERATED_LOCAL_HEADERS = [_]GeneratedLocalHeader{
+    .{ .pkg = "quickgroup-fusion", .header = "all_matrix_headers.hpp" },
+    .{ .pkg = "quickgroup-fusion", .header = "linear_rms_scale_metal.hpp" },
 };
 
 pub const RefKind = enum {
     zig_import,
     cpp_header,
     c_include,
+};
+
+pub const WaivedRef = struct {
+    dep: []const u8,
+    kind: RefKind,
+    /// When non-null, only references with this exact `detail` are waived.
+    detail: ?[]const u8 = null,
+};
+
+pub const TrackedException = struct {
+    package: []const u8,
+    waived: []const WaivedRef,
+    issue: []const u8,
+    reason: []const u8,
+};
+
+/// Single tracked exception for the existing `quickgroup-fusion` <-> `quickgroup-nax-*` cycle.
+/// Scoped to the exact reference kinds (and exact air-proofs test imports) present today so any
+/// new undeclared `@import("quickgroup_nax_int8")` or `@import("quickgroup_nax_bf16")` still fails.
+/// Deleted in #905 Step 2 once NAX graph definitions and tests move out of `packages/groups/fusion`.
+pub const TRACKED_EXCEPTIONS = [_]TrackedException{
+    .{
+        .package = "quickgroup-fusion",
+        .waived = &.{
+            .{ .dep = "quickgroup-nax-bf16", .kind = .cpp_header },
+            .{ .dep = "quickgroup-nax-int8", .kind = .cpp_header },
+            .{ .dep = "quickgroup-nax-bf16", .kind = .c_include },
+            .{ .dep = "quickgroup-nax-int8", .kind = .c_include },
+            .{ .dep = "quickgroup-nax-bf16", .kind = .zig_import, .detail = "nax_bf16_air_proofs" },
+            .{ .dep = "quickgroup-nax-int8", .kind = .zig_import, .detail = "nax_int8_air_proofs" },
+        },
+        .issue = "#905",
+        .reason = "fusion/src/graphs.zig still hosts NAX BF16/INT8 graphs and host tests while nax_* @import(quickgroup_fusion); removed by #905 Step 2 plain move",
+    },
 };
 
 pub const DepRef = struct {
@@ -49,6 +110,7 @@ pub const PackageInfo = struct {
     dir_name: []const u8,
     pkg_name: []const u8,
     declared_deps: std.ArrayListUnmanaged([]const u8) = .empty,
+    owned_headers: std.ArrayListUnmanaged([]const u8) = .empty,
     refs: std.ArrayListUnmanaged(DepRef) = .empty,
 
     pub fn deinit(self: *PackageInfo, a: std.mem.Allocator) void {
@@ -56,6 +118,8 @@ pub const PackageInfo = struct {
         a.free(self.pkg_name);
         for (self.declared_deps.items) |d| a.free(d);
         self.declared_deps.deinit(a);
+        for (self.owned_headers.items) |h| a.free(h);
+        self.owned_headers.deinit(a);
         for (self.refs.items) |r| {
             a.free(r.target_pkg);
             a.free(r.file);
@@ -71,10 +135,34 @@ pub const PackageInfo = struct {
         return false;
     }
 
-    pub fn addRef(self: *PackageInfo, a: std.mem.Allocator, target_pkg: []const u8, kind: RefKind, file: []const u8, detail: []const u8) !void {
+    pub fn addOwnedHeader(self: *PackageInfo, a: std.mem.Allocator, basename: []const u8) !void {
+        if (self.ownsHeader(basename)) return;
+        try self.owned_headers.append(a, try a.dupe(u8, basename));
+    }
+
+    pub fn ownsHeader(self: *const PackageInfo, basename: []const u8) bool {
+        for (self.owned_headers.items) |h| {
+            if (std.mem.eql(u8, h, basename)) return true;
+        }
+        return false;
+    }
+
+    pub fn addRef(
+        self: *PackageInfo,
+        a: std.mem.Allocator,
+        target_pkg: []const u8,
+        kind: RefKind,
+        file: []const u8,
+        detail: []const u8,
+    ) !void {
         if (std.mem.eql(u8, target_pkg, self.pkg_name)) return;
         for (self.refs.items) |existing| {
-            if (existing.kind == kind and std.mem.eql(u8, existing.target_pkg, target_pkg)) return;
+            if (existing.kind == kind and
+                std.mem.eql(u8, existing.target_pkg, target_pkg) and
+                std.mem.eql(u8, existing.detail, detail))
+            {
+                return;
+            }
         }
         try self.refs.append(a, .{
             .target_pkg = try a.dupe(u8, target_pkg),
@@ -87,12 +175,21 @@ pub const PackageInfo = struct {
 
 pub const CheckError = error{
     InvalidManifest,
+    MissingGroupManifest,
     InvalidZigSource,
+    UnknownZigImport,
     UnknownCppHeaderPrefix,
+    UnknownCppInclude,
     MissingManifestDependency,
     CyclicManifestDependency,
     StaleTrackedException,
     OutOfMemory,
+};
+
+pub const ImportResolution = union(enum) {
+    ignore,
+    package: []const u8,
+    unknown,
 };
 
 /// Parse `package.name` and top-level `dependencies:` keys from a `quickpack.yaml` document
@@ -139,22 +236,27 @@ pub fn parseManifestSummary(
     return info;
 }
 
-/// Resolve a Zig `@import("...")` target to its owning quickpack package name, or `null` for
-/// stdlib / local `.zig` / toolchain (`quicksilver`) / synthetic build-option modules.
+/// Resolve a Zig `@import("...")` target to its owning quickpack package name, `.ignore` for
+/// stdlib / local `.zig` / toolchain (`quicksilver`) / explicit `BUILD_OPTION_MODULES`, or
+/// `.unknown` (fail closed).
 pub fn resolveZigImportPackage(
     packages: []const PackageInfo,
     mod_name: []const u8,
-) ?[]const u8 {
+) ImportResolution {
     if (std.mem.eql(u8, mod_name, "std") or
         std.mem.eql(u8, mod_name, "builtin") or
         std.mem.eql(u8, mod_name, "quicksilver") or
         std.mem.endsWith(u8, mod_name, ".zig"))
     {
-        return null;
+        return .ignore;
     }
-    if (std.mem.eql(u8, mod_name, "quickformats")) return "quickformats";
-    if (std.mem.eql(u8, mod_name, "nax_bf16_air_proofs")) return "quickgroup-nax-bf16";
-    if (std.mem.eql(u8, mod_name, "nax_int8_air_proofs")) return "quickgroup-nax-int8";
+    for (BUILD_OPTION_MODULES) |opt_mod| {
+        if (std.mem.eql(u8, mod_name, opt_mod)) return .ignore;
+    }
+    if (std.mem.eql(u8, mod_name, "quickformats")) return .{ .package = "quickformats" };
+    for (OWNED_AUX_MODULES) |aux| {
+        if (std.mem.eql(u8, mod_name, aux.mod)) return .{ .package = aux.pkg };
+    }
 
     // Match discovered kernel groups dynamically: `quickgroup_<dir>` or `quickgroup_<dir>_*`.
     // Prefer the longest matching `dir_name` so `nax_bf16` / `nax_int8` beat `nax`.
@@ -172,10 +274,11 @@ pub fn resolveZigImportPackage(
             }
         }
     }
-    return best_pkg;
+    if (best_pkg) |pkg_name| return .{ .package = pkg_name };
+    return .unknown;
 }
 
-/// Resolve a `.cpp_header = "<prefix>/..."` prefix to its owning quickpack package name.
+/// Single owner mapping a `.cpp_header = "<prefix>/..."` prefix to its owning quickpack package.
 pub fn resolveHeaderPrefixPackage(
     packages: []const PackageInfo,
     prefix: []const u8,
@@ -261,8 +364,16 @@ pub fn scanZigSource(
             const raw = tree.tokenSlice(tok + 2);
             const mod_name = std.zig.string_literal.parseAlloc(a, raw) catch return error.InvalidZigSource;
             defer a.free(mod_name);
-            if (resolveZigImportPackage(packages, mod_name)) |target_pkg| {
-                try pkg.addRef(a, target_pkg, .zig_import, rel_file, mod_name);
+            switch (resolveZigImportPackage(packages, mod_name)) {
+                .ignore => {},
+                .package => |target_pkg| try pkg.addRef(a, target_pkg, .zig_import, rel_file, mod_name),
+                .unknown => {
+                    std.debug.print(
+                        "[kernel-group-manifest-check] FAIL {s}: unknown @import(\"{s}\") (not a known group, package, or build-option module)\n",
+                        .{ rel_file, mod_name },
+                    );
+                    return error.UnknownZigImport;
+                },
             }
             ti += 3;
             continue;
@@ -294,18 +405,101 @@ pub fn scanZigSource(
             const lit = std.zig.string_literal.parseAlloc(a, raw) catch continue;
             defer a.free(lit);
             if (!isKernelHeaderLiteral(lit)) continue;
-            const slash = std.mem.indexOfScalar(u8, lit, '/') orelse continue;
-            const prefix = lit[0..slash];
+            if (std.mem.indexOfScalar(u8, lit, '{') != null) continue;
+            const prefix = blk: {
+                if (std.mem.startsWith(u8, lit, "packages/groups/")) {
+                    const rest = lit["packages/groups/".len..];
+                    const next_slash = std.mem.indexOfScalar(u8, rest, '/') orelse continue;
+                    break :blk rest[0..next_slash];
+                }
+                const slash = std.mem.indexOfScalar(u8, lit, '/') orelse continue;
+                break :blk lit[0..slash];
+            };
             if (std.mem.eql(u8, prefix, "kernels") or std.mem.eql(u8, prefix, "include")) continue;
-            if (resolveHeaderPrefixPackage(packages, prefix)) |target_pkg| {
-                try pkg.addRef(a, target_pkg, .cpp_header, rel_file, lit);
-            }
+            const target_pkg = resolveHeaderPrefixPackage(packages, prefix) orelse {
+                std.debug.print(
+                    "[kernel-group-manifest-check] FAIL {s}: unknown kernel header prefix '{s}' in '{s}'\n",
+                    .{ rel_file, prefix, lit },
+                );
+                return error.UnknownCppHeaderPrefix;
+            };
+            try pkg.addRef(a, target_pkg, .cpp_header, rel_file, lit);
         }
     }
 }
 
-/// Scan C/C++/MSL source files for `#include "qs_kernel.h"` and `#include "../../<group>/..."`
-/// outside `//` and `/* ... */` comments.
+fn isGeneratedLocalHeader(pkg_name: []const u8, basename: []const u8) bool {
+    for (GENERATED_LOCAL_HEADERS) |gh| {
+        if (std.mem.eql(u8, gh.pkg, pkg_name) and std.mem.eql(u8, gh.header, basename)) return true;
+    }
+    return false;
+}
+
+fn findHeaderOwnerPackage(packages: []const PackageInfo, basename: []const u8) ?[]const u8 {
+    for (packages) |other| {
+        if (other.ownsHeader(basename)) return other.pkg_name;
+    }
+    return null;
+}
+
+/// Normalize a relative `#include "../..."` against `rel_file` (which sits under
+/// `packages/groups/<dir>/...`) and return the owning package if it crosses into another
+/// group, `pkg.pkg_name` if it stays within the same group, or `null` if it escapes to an
+/// unknown location.
+fn resolveRelativeInclude(
+    a: std.mem.Allocator,
+    packages: []const PackageInfo,
+    pkg: *const PackageInfo,
+    rel_file: []const u8,
+    inc: []const u8,
+) !?[]const u8 {
+    var segs: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer segs.deinit(a);
+
+    // Seed with directory of `rel_file`.
+    if (std.mem.lastIndexOfScalar(u8, rel_file, '/')) |last_slash| {
+        var it = std.mem.splitScalar(u8, rel_file[0..last_slash], '/');
+        while (it.next()) |s| {
+            if (s.len > 0 and !std.mem.eql(u8, s, ".")) try segs.append(a, s);
+        }
+    }
+
+    var it = std.mem.splitScalar(u8, inc, '/');
+    while (it.next()) |s| {
+        if (s.len == 0 or std.mem.eql(u8, s, ".")) continue;
+        if (std.mem.eql(u8, s, "..")) {
+            if (segs.items.len == 0) return null;
+            _ = segs.pop();
+        } else {
+            try segs.append(a, s);
+        }
+    }
+
+    // Match `packages/groups/<group>/...` (live repo) or `<group>/...` (unit-test fixture paths).
+    var group_dir: ?[]const u8 = null;
+    if (segs.items.len >= 3 and
+        std.mem.eql(u8, segs.items[0], "packages") and
+        std.mem.eql(u8, segs.items[1], "groups"))
+    {
+        group_dir = segs.items[2];
+    } else if (segs.items.len >= 2 and
+        !std.mem.eql(u8, segs.items[0], "packages") and
+        resolveHeaderPrefixPackage(packages, segs.items[0]) != null)
+    {
+        group_dir = segs.items[0];
+    }
+
+    const gd = group_dir orelse return null;
+    if (std.mem.eql(u8, gd, pkg.dir_name)) return pkg.pkg_name;
+    return resolveHeaderPrefixPackage(packages, gd);
+}
+
+/// Scan C/C++/MSL source files for `#include "..."` and `#include <...>` outside `//` and
+/// `/* ... */` comments:
+/// - `qs_kernel.h` (quoted or angle-bracketed) requires `quickgroup-common`.
+/// - Relative `../` includes are normalized against `rel_file` and resolved to their target group.
+/// - Bare-name / local includes are checked against `pkg.owned_headers` and `GENERATED_LOCAL_HEADERS`,
+///   then against other groups' `owned_headers`; unknown quoted includes fail closed.
 pub fn scanCppIncludes(
     a: std.mem.Allocator,
     packages: []const PackageInfo,
@@ -344,21 +538,54 @@ pub fn scanCppIncludes(
         if (!std.mem.startsWith(u8, raw_line[i..], "include")) continue;
         i += "include".len;
         while (i < raw_line.len and (raw_line[i] == ' ' or raw_line[i] == '\t')) : (i += 1) {}
-        if (i >= raw_line.len or raw_line[i] != '"') continue;
+        if (i >= raw_line.len) continue;
+
+        const open_delim = raw_line[i];
+        const close_delim: u8 = if (open_delim == '"') '"' else if (open_delim == '<') '>' else continue;
         const start = i + 1;
-        const end = std.mem.indexOfScalarPos(u8, raw_line, start, '"') orelse continue;
+        const end = std.mem.indexOfScalarPos(u8, raw_line, start, close_delim) orelse continue;
         const inc = raw_line[start..end];
+        const base = if (std.mem.lastIndexOfScalar(u8, inc, '/')) |s| inc[s + 1 ..] else inc;
+
         if (std.mem.eql(u8, inc, "qs_kernel.h")) {
             try pkg.addRef(a, "quickgroup-common", .c_include, rel_file, inc);
-        } else if (std.mem.startsWith(u8, inc, "../../")) {
-            const after = inc["../../".len..];
-            if (std.mem.indexOfScalar(u8, after, '/')) |slash| {
-                const group_dir = after[0..slash];
-                if (resolveHeaderPrefixPackage(packages, group_dir)) |target_pkg| {
-                    try pkg.addRef(a, target_pkg, .c_include, rel_file, inc);
-                }
-            }
+            continue;
         }
+
+        if (open_delim == '<') {
+            // Angle-bracket includes: check if any kernel group owns this header (e.g.
+            // `<nax_int8_epilogues.qkh.hpp>`). Otherwise treat as a system/SDK header.
+            if (findHeaderOwnerPackage(packages, base)) |owner_pkg| {
+                try pkg.addRef(a, owner_pkg, .c_include, rel_file, inc);
+            }
+            continue;
+        }
+
+        // Quoted `#include "..."`:
+        if (std.mem.startsWith(u8, inc, "../")) {
+            const target_pkg = (try resolveRelativeInclude(a, packages, pkg, rel_file, inc)) orelse {
+                std.debug.print(
+                    "[kernel-group-manifest-check] FAIL {s}: relative #include \"{s}\" resolves outside known kernel groups\n",
+                    .{ rel_file, inc },
+                );
+                return error.UnknownCppInclude;
+            };
+            try pkg.addRef(a, target_pkg, .c_include, rel_file, inc);
+            continue;
+        }
+
+        if (pkg.ownsHeader(base) or isGeneratedLocalHeader(pkg.pkg_name, base)) continue;
+
+        if (findHeaderOwnerPackage(packages, base)) |owner_pkg| {
+            try pkg.addRef(a, owner_pkg, .c_include, rel_file, inc);
+            continue;
+        }
+
+        std.debug.print(
+            "[kernel-group-manifest-check] FAIL {s}: unknown quoted #include \"{s}\" (not owned by any kernel group or generated header list)\n",
+            .{ rel_file, inc },
+        );
+        return error.UnknownCppInclude;
     }
 }
 
@@ -391,10 +618,18 @@ fn detectCycles(packages: []const PackageInfo, a: std.mem.Allocator) CheckError!
             for (pkgs[u].declared_deps.items) |dep| {
                 const v = findPackageIndex(pkgs, dep) orelse continue;
                 if (cols[v] == .visiting) {
-                    std.debug.print(
-                        "[kernel-group-manifest-check] FAIL cyclic manifest dependency: {s} -> {s}\n",
-                        .{ pkgs[u].pkg_name, pkgs[v].pkg_name },
-                    );
+                    std.debug.print("[kernel-group-manifest-check] FAIL cyclic manifest dependency: ", .{});
+                    var start_pos: usize = 0;
+                    for (stk.items, 0..) |node_idx, pos| {
+                        if (node_idx == v) {
+                            start_pos = pos;
+                            break;
+                        }
+                    }
+                    for (stk.items[start_pos..]) |node_idx| {
+                        std.debug.print("{s} -> ", .{pkgs[node_idx].pkg_name});
+                    }
+                    std.debug.print("{s}\n", .{pkgs[v].pkg_name});
                     return error.CyclicManifestDependency;
                 }
                 if (cols[v] == .unvisited) {
@@ -414,7 +649,7 @@ fn detectCycles(packages: []const PackageInfo, a: std.mem.Allocator) CheckError!
 }
 
 /// Validate all packages against their declared manifest dependencies, cycle freedom, and
-/// tracked exceptions (failing closed on any uncovered ref, cycle, or stale exception).
+/// kind/detail-scoped tracked exceptions (failing closed on any uncovered ref, cycle, or stale waiver).
 pub fn validatePackages(
     a: std.mem.Allocator,
     packages: []const PackageInfo,
@@ -422,12 +657,12 @@ pub fn validatePackages(
 ) CheckError!void {
     try detectCycles(packages, a);
 
-    // Track whether each (exception_idx, dep_idx) was actually exercised.
+    // Track whether each individual `WaivedRef` was exercised.
     var used_counts: std.ArrayListUnmanaged(usize) = .empty;
     defer used_counts.deinit(a);
-    var total_ex_deps: usize = 0;
-    for (exceptions) |ex| total_ex_deps += ex.missing_deps.len;
-    try used_counts.appendNTimes(a, 0, total_ex_deps);
+    var total_waivers: usize = 0;
+    for (exceptions) |ex| total_waivers += ex.waived.len;
+    try used_counts.appendNTimes(a, 0, total_waivers);
 
     for (packages) |pkg| {
         for (pkg.refs.items) |ref| {
@@ -436,9 +671,12 @@ pub fn validatePackages(
             var waived = false;
             var flat_idx: usize = 0;
             for (exceptions) |ex| {
-                for (ex.missing_deps) |ex_dep| {
+                for (ex.waived) |w| {
+                    const detail_ok = if (w.detail) |d| std.mem.eql(u8, d, ref.detail) else true;
                     if (std.mem.eql(u8, ex.package, pkg.pkg_name) and
-                        std.mem.eql(u8, ex_dep, ref.target_pkg))
+                        std.mem.eql(u8, w.dep, ref.target_pkg) and
+                        w.kind == ref.kind and
+                        detail_ok)
                     {
                         used_counts.items[flat_idx] += 1;
                         waived = true;
@@ -456,14 +694,14 @@ pub fn validatePackages(
         }
     }
 
-    // Fail closed if any tracked exception entry is stale (already declared or no longer referenced).
+    // Fail closed if any individual tracked waiver is stale (already declared or no longer referenced).
     var flat_idx: usize = 0;
     for (exceptions) |ex| {
-        for (ex.missing_deps) |ex_dep| {
+        for (ex.waived) |w| {
             if (used_counts.items[flat_idx] == 0) {
                 std.debug.print(
-                    "[kernel-group-manifest-check] FAIL stale tracked exception ({s}): {s} no longer misses '{s}' — delete the exception row\n",
-                    .{ ex.issue, ex.package, ex_dep },
+                    "[kernel-group-manifest-check] FAIL stale tracked exception ({s}): {s} no longer misses '{s}' ({s}) — delete the exception row\n",
+                    .{ ex.issue, ex.package, w.dep, @tagName(w.kind) },
                 );
                 return error.StaleTrackedException;
             }
@@ -477,6 +715,43 @@ fn isCppLike(name: []const u8) bool {
         std.mem.endsWith(u8, name, ".hpp") or
         std.mem.endsWith(u8, name, ".metal") or
         std.mem.endsWith(u8, name, ".cpp");
+}
+
+fn isHeaderLike(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".h") or
+        std.mem.endsWith(u8, name, ".hpp") or
+        std.mem.endsWith(u8, name, ".metal");
+}
+
+fn isAllowedNonPackageDir(name: []const u8) bool {
+    for (NON_PACKAGE_GROUP_DIRS) |d| {
+        if (std.mem.eql(u8, d, name)) return true;
+    }
+    return false;
+}
+
+fn collectPackageHeaders(
+    a: std.mem.Allocator,
+    pkg: *PackageInfo,
+    dir_fd: fsopen.Fd,
+) !void {
+    var it = try fsopen.iterate(a, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (std.mem.eql(u8, ent.name, ".zig-cache") or
+            std.mem.eql(u8, ent.name, "zig-out") or
+            std.mem.eql(u8, ent.name, ".git"))
+        {
+            continue;
+        }
+        if (ent.kind == .directory) {
+            var sub = try fsopen.openDirBeneath(a, dir_fd, ent.name);
+            defer sub.close();
+            try collectPackageHeaders(a, pkg, sub.fd);
+        } else if (ent.kind == .file and isHeaderLike(ent.name)) {
+            try pkg.addOwnedHeader(a, ent.name);
+        }
+    }
 }
 
 fn scanPackageDir(
@@ -530,7 +805,7 @@ fn loadRepoKernelGroups(a: std.mem.Allocator) !std.ArrayListUnmanaged(PackageInf
         packages.deinit(a);
     }
 
-    // Pass 1: discover every `packages/groups/<dir>/quickpack.yaml`.
+    // Pass 1: discover every `packages/groups/<dir>/quickpack.yaml` and each group's own headers.
     {
         var it = try fsopen.iterate(a, groups_dir.fd);
         defer it.deinit();
@@ -542,11 +817,21 @@ fn loadRepoKernelGroups(a: std.mem.Allocator) !std.ArrayListUnmanaged(PackageInf
                 .source = .project,
                 .max_bytes = 1024 * 1024,
             }) catch |err| switch (err) {
-                error.NotFound => continue,
+                error.NotFound => {
+                    if (isAllowedNonPackageDir(ent.name)) continue;
+                    std.debug.print(
+                        "[kernel-group-manifest-check] FAIL packages/groups/{s}: missing quickpack.yaml (not in NON_PACKAGE_GROUP_DIRS)\n",
+                        .{ent.name},
+                    );
+                    return error.MissingGroupManifest;
+                },
                 else => return err,
             };
             defer a.free(yaml_bytes);
-            try packages.append(a, try parseManifestSummary(a, ent.name, yaml_bytes));
+            var pkg = try parseManifestSummary(a, ent.name, yaml_bytes);
+            errdefer pkg.deinit(a);
+            try collectPackageHeaders(a, &pkg, gdir.fd);
+            try packages.append(a, pkg);
         }
     }
 
@@ -582,10 +867,10 @@ test "kernel-group-manifest-check: live packages/groups manifests cover @import,
     );
 }
 
-test "kernel-group-manifest-check: refuses missing @import, .cpp_header, #include, cycles, unknown prefixes, and stale exceptions" {
+test "kernel-group-manifest-check: refuses unknown imports, unwaived fusion->nax import, angle/bare/relative includes, cycles, and stale waivers" {
     const a = std.testing.allocator;
 
-    // 1. Missing @import dependency fails closed.
+    // 1. Missing declared @import dependency fails closed.
     {
         var pkgs = [_]PackageInfo{
             try parseManifestSummary(a, "common", "package:\n  name: quickgroup-common\n"),
@@ -599,7 +884,28 @@ test "kernel-group-manifest-check: refuses missing @import, .cpp_header, #includ
         try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &.{}));
     }
 
-    // 2. Missing .cpp_header dependency fails closed (direct field and helper arg).
+    // 2. Unknown non-local @import (e.g. "quickdevice" or typo "quickgroup_typo") fails closed (F1 / M1).
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "formats", "package:\n  name: quickgroup-formats\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        try std.testing.expectError(
+            error.UnknownZigImport,
+            scanZigSource(a, &pkgs, &pkgs[0], "formats/src/root.zig",
+                \\const qd = @import("quickdevice");
+            ),
+        );
+        try std.testing.expectError(
+            error.UnknownZigImport,
+            scanZigSource(a, &pkgs, &pkgs[0], "formats/src/root.zig",
+                \\const typo = @import("quickgroup_typo");
+            ),
+        );
+    }
+
+    // 3. Missing .cpp_header dependency fails closed (direct field and helper arg), and unknown
+    //    prefix fails closed on both direct field and helper arg.
     {
         var pkgs = [_]PackageInfo{
             try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
@@ -622,8 +928,6 @@ test "kernel-group-manifest-check: refuses missing @import, .cpp_header, #includ
         );
         try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &.{}));
     }
-
-    // 3. Unknown .cpp_header prefix fails closed.
     {
         var pkgs = [_]PackageInfo{
             try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
@@ -635,27 +939,93 @@ test "kernel-group-manifest-check: refuses missing @import, .cpp_header, #includ
                 \\const x = .{ .cpp_header = "ghost_group/foo.qkh.hpp" };
             ),
         );
+        try std.testing.expectError(
+            error.UnknownCppHeaderPrefix,
+            scanZigSource(a, &pkgs, &pkgs[0], "fusion/src/graphs.zig",
+                \\const x = makeGraph("ghost_group/foo.qkh.hpp");
+            ),
+        );
     }
 
-    // 4. Missing #include "qs_kernel.h" fails closed, while commented #include is ignored.
+    // 4. Tracked #905 exception does NOT waive `@import("quickgroup_nax_int8")` in fusion (M2).
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "nax_bf16", "package:\n  name: quickgroup-nax-bf16\n"),
+            try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
+            try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        try scanZigSource(a, &pkgs, &pkgs[2], "fusion/src/root.zig",
+            \\const mutant_ni8 = @import("quickgroup_nax_int8");
+        );
+        try std.testing.expectError(
+            error.MissingManifestDependency,
+            validatePackages(a, &pkgs, &TRACKED_EXCEPTIONS),
+        );
+    }
+
+    // 5. #include checks: quoted and angle-bracketed <qs_kernel.h>, bare-name cross-group header,
+    //    single-level ../ cross-group path, unknown quoted header, while commented includes are ignored (M4).
     {
         var pkgs = [_]PackageInfo{
             try parseManifestSummary(a, "common", "package:\n  name: quickgroup-common\n"),
-            try parseManifestSummary(a, "formats", "package:\n  name: quickgroup-formats\n"),
+            try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
+            try parseManifestSummary(a, "ops", "package:\n  name: quickgroup-ops\n"),
         };
         defer for (&pkgs) |*p| p.deinit(a);
-        try scanCppIncludes(a, &pkgs, &pkgs[1], "formats/kernels/a.qk.hpp",
+        try pkgs[1].addOwnedHeader(a, "nax_int8_epilogues.qkh.hpp");
+
+        // Commented includes + system headers pass.
+        try scanCppIncludes(a, &pkgs, &pkgs[2], "packages/groups/ops/kernels/a.qk.hpp",
             \\/* #include "qs_kernel.h" */
-            \\// #include "qs_kernel.h"
+            \\// #include <qs_kernel.h>
+            \\#include <metal_stdlib>
         );
         try validatePackages(a, &pkgs, &.{});
-        try scanCppIncludes(a, &pkgs, &pkgs[1], "formats/kernels/b.qk.hpp",
-            \\#include "qs_kernel.h"
+
+        // Angle-bracketed <qs_kernel.h> fails closed.
+        try scanCppIncludes(a, &pkgs, &pkgs[2], "packages/groups/ops/kernels/b.qk.hpp",
+            \\#include <qs_kernel.h>
         );
         try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &.{}));
     }
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
+            try parseManifestSummary(a, "ops", "package:\n  name: quickgroup-ops\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        try pkgs[0].addOwnedHeader(a, "nax_int8_epilogues.qkh.hpp");
 
-    // 5. 2-node and 3-node cycles fail closed.
+        // Bare-name include owned by another group fails closed.
+        try scanCppIncludes(a, &pkgs, &pkgs[1], "packages/groups/ops/kernels/qs_ops_copy.qk.hpp",
+            \\#include "nax_int8_epilogues.qkh.hpp"
+        );
+        try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &.{}));
+    }
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
+            try parseManifestSummary(a, "ops", "package:\n  name: quickgroup-ops\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+
+        // Single-level `../nax_int8/...` relative include fails closed.
+        try scanCppIncludes(a, &pkgs, &pkgs[1], "packages/groups/ops/top.cpp",
+            \\#include "../nax_int8/kernels/nax_int8_epilogues.qkh.hpp"
+        );
+        try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &.{}));
+
+        // Unknown quoted include fails closed.
+        try std.testing.expectError(
+            error.UnknownCppInclude,
+            scanCppIncludes(a, &pkgs, &pkgs[1], "packages/groups/ops/top.cpp",
+                \\#include "mystery_unowned_header.hpp"
+            ),
+        );
+    }
+
+    // 6. 2-node and 3-node cycles fail closed.
     {
         var pkgs = [_]PackageInfo{
             try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\ndependencies:\n  quickgroup-nax-int8:\n    version: \"^0.1.0\"\n"),
@@ -674,19 +1044,25 @@ test "kernel-group-manifest-check: refuses missing @import, .cpp_header, #includ
         try std.testing.expectError(error.CyclicManifestDependency, validatePackages(a, &pkgs, &.{}));
     }
 
-    // 6. Stale tracked exception fails closed once the missing dep is resolved.
+    // 7. Stale individual waiver kind fails closed independently.
     {
         var pkgs = [_]PackageInfo{
             try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
             try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
         };
         defer for (&pkgs) |*p| p.deinit(a);
-        const stale = [_]TrackedException{.{
+        try scanZigSource(a, &pkgs, &pkgs[1], "fusion/src/graphs.zig",
+            \\const x = .{ .cpp_header = "nax_int8/core.qkh.hpp" };
+        );
+        const partial_stale = [_]TrackedException{.{
             .package = "quickgroup-fusion",
-            .missing_deps = &.{"quickgroup-nax-int8"},
+            .waived = &.{
+                .{ .dep = "quickgroup-nax-int8", .kind = .cpp_header },
+                .{ .dep = "quickgroup-nax-int8", .kind = .c_include },
+            },
             .issue = "#905",
-            .reason = "stale",
+            .reason = "stale c_include waiver",
         }};
-        try std.testing.expectError(error.StaleTrackedException, validatePackages(a, &pkgs, &stale));
+        try std.testing.expectError(error.StaleTrackedException, validatePackages(a, &pkgs, &partial_stale));
     }
 }
