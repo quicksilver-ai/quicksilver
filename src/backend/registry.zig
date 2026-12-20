@@ -1057,16 +1057,16 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
 
 /// Build a C ABI `QsBackendVTable` exporter from any Zig `hal.VTable` (used by all 4
 /// standalone backend extension `.dylib`/`.so` packages: `quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`).
-/// Derived solely from `SLOT_MAP`.
+/// Derived solely from `SLOT_MAP`, with `out.name` derived directly from `vt.kind` via
+/// `hal.catalog` so exported plugin names cannot drift from the single-owner catalog (#787).
 pub fn exportZigVTable(
     comptime vt: *const VTable,
-    comptime pkg_name: [:0]const u8,
     comptime pkg_version: [:0]const u8,
 ) QsBackendVTable {
     var out: QsBackendVTable = undefined;
     out.struct_size = @sizeOf(QsBackendVTable);
     out.kind = @backingInt(vt.kind);
-    out.name = pkg_name.ptr;
+    out.name = hal.catalog.byKind(vt.kind.toCatalogKind()).lib_name.ptr;
     out.version = pkg_version.ptr;
     inline for (SLOT_MAP) |row| {
         @field(out, row.c_name) = expSlotAdapter(vt, row);
@@ -1134,7 +1134,7 @@ comptime {
     // 3. Both `makeDynamicVTable` and `exportZigVTable` must forward every slot in SLOT_MAP.
     //    Dropping or nulling any forwarded slot in either trampoline is a compile error (T1).
     const full_dyn = g_dyn_vtable_templates[@backingInt(BackendKind.metal)];
-    const full_c = exportZigVTable(&g_dyn_vtable_templates[@backingInt(BackendKind.metal)], "comptime-check", "0.0.0");
+    const full_c = exportZigVTable(&g_dyn_vtable_templates[@backingInt(BackendKind.metal)], "0.0.0");
     for (SLOT_MAP) |row| {
         if (isOptionalHalSlot(row)) {
             if (@field(full_dyn, row.hal_name) == null) {
@@ -1154,10 +1154,8 @@ pub fn inferBackendKindFromPath(path: []const u8) ?BackendKind {
         ".dylib"
     else if (std.mem.endsWith(u8, basename, ".so"))
         ".so"
-    else if (builtin.os.tag == .macos)
-        ".dylib"
     else
-        ".so";
+        builtin.target.dynamicLibSuffix();
     return backendKindForLibFilename(basename, suffix);
 }
 
@@ -1360,11 +1358,8 @@ pub fn loadFailureError(kind: BackendKind) ?Error {
 pub fn backendKindForLibFilename(name: []const u8, suffix: []const u8) ?BackendKind {
     if (!std.mem.endsWith(u8, name, suffix)) return null;
     const stem = name[0 .. name.len - suffix.len];
-    if (std.mem.eql(u8, stem, "libquickmetal") or std.mem.eql(u8, stem, "quickmetal") or std.mem.eql(u8, stem, "libquicksilver_backend_metal")) return .metal;
-    if (std.mem.eql(u8, stem, "libquickcuda") or std.mem.eql(u8, stem, "quickcuda") or std.mem.eql(u8, stem, "libquicksilver_backend_cuda")) return .cuda;
-    if (std.mem.eql(u8, stem, "libquickrdna4") or std.mem.eql(u8, stem, "quickrdna4") or std.mem.eql(u8, stem, "libquicksilver_backend_rdna4")) return .rdna4_hsa;
-    if (std.mem.eql(u8, stem, "libquickhip") or std.mem.eql(u8, stem, "quickhip") or std.mem.eql(u8, stem, "libquicksilver_backend_hip")) return .hip;
-    return null;
+    const entry = hal.catalog.byLibStem(stem) orelse return null;
+    return BackendKind.fromCatalogKind(entry.kind);
 }
 
 /// Returns `true` if `name` matches one of the recognized modular backend extension library filenames
@@ -1380,7 +1375,7 @@ fn lessThanBackendName(_: void, a: []u8, b: []u8) bool {
 }
 
 fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
-    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const suffix = builtin.target.dynamicLibSuffix();
     const allocator = std.heap.c_allocator;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (dir_path.len >= path_buf.len) return 0;
