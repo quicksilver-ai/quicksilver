@@ -271,7 +271,10 @@ done
 echo "PASS T5: partial root without packages/quickpack builds lib and fails qpk/qpk-patch-probe/quickpack-test clearly"
 
 # T6: release-qpk.yml on.pull_request.paths covers every packages/* entry from
-#     scripts/qpk-source-archive.sh --print-packages (and fails closed if one is dropped).
+#     scripts/qpk-source-archive.sh --print-packages (and fails closed if one is dropped),
+#     and scripts/qpk-source-archive.sh works without --prefix under /bin/bash (Bash 3.2 set -u).
+/bin/bash scripts/qpk-source-archive.sh "$work/t6-noprefix.tar.gz"
+tar -tzf "$work/t6-noprefix.tar.gz" | grep -Fxq "packages/qsenv/src/qsenv.zig"
 scripts/qpk-source-archive.sh --check-workflow
 grep -Fv "packages/qsenv/**" .github/workflows/release-qpk.yml > "$work/release-qpk-missing.yml"
 if scripts/qpk-source-archive.sh --check-workflow "$work/release-qpk-missing.yml" >"$work/t6-fail.log" 2>&1; then

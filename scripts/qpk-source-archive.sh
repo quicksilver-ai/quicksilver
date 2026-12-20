@@ -74,19 +74,22 @@ if [[ "$1" == "--check-workflow" ]]; then
   exit "$missing"
 fi
 
-prefix_args=()
+prefix_val=""
 if [[ "$1" == --prefix=* ]]; then
   prefix_val="${1#--prefix=}"
-  [[ -n "$prefix_val" ]] || usage
-  prefix_args=(--prefix="$prefix_val")
+  [[ -n "$prefix_val" && "$prefix_val" == */ ]] || usage
   shift
 elif [[ "$1" == "--prefix" ]]; then
-  [[ $# -ge 3 && -n "$2" ]] || usage
-  prefix_args=(--prefix="$2")
+  [[ $# -ge 3 && -n "$2" && "$2" == */ ]] || usage
+  prefix_val="$2"
   shift 2
 fi
 
 [[ $# -eq 1 && -n "$1" && "$1" != --* ]] || usage
 out="$1"
 
-git -C "$repo_root" archive --format=tar.gz "${prefix_args[@]}" HEAD -- "${paths[@]}" > "$out"
+if [[ -n "$prefix_val" ]]; then
+  git -C "$repo_root" archive --format=tar.gz --prefix="$prefix_val" HEAD -- "${paths[@]}" > "$out"
+else
+  git -C "$repo_root" archive --format=tar.gz HEAD -- "${paths[@]}" > "$out"
+fi
