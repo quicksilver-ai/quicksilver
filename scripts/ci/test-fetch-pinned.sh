@@ -958,7 +958,7 @@ SH
 
   rc7p2=0
   out7p2="$("$FETCH" --probe-rejects metal-toolchain 2>&1)" || rc7p2=$?
-  if [ "$rc7p2" -eq 2 ] && printf '%s' "$out7p2" | grep -Fq "only supported for metal-probe-rejects"; then
+  if [ "$rc7p2" -eq 2 ] && grep -Fq "only supported for metal-probe-rejects" <<<"$out7p2"; then
     pass "F07p2 --probe-rejects refuses non-metal-probe-rejects pin (rc=2)"
   else
     fail "F07p2 --probe-rejects wrong kind" "rc=$rc7p2 out=$out7p2"
