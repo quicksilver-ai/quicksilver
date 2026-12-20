@@ -211,11 +211,23 @@ pub fn syncParent(a: Allocator, path: []const u8) !void {
 }
 
 pub fn writeFileDurable(a: Allocator, io: std.Io, path: []const u8, data: []const u8) !void {
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
-    const path_z = try a.dupeSentinel(u8, path, 0);
-    defer a.free(path_z);
-    try syncFile(path_z);
-    try syncParent(a, path);
+    _ = io;
+    if (path.len == 0) return error.InvalidPath;
+    if (path[0] == '/') {
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.InvalidPath;
+        const parent = if (slash == 0) "/" else path[0..slash];
+        const leaf = path[slash + 1 ..];
+        var pdir = try fsopen.openDir(a, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 });
+        defer pdir.close();
+        try fsopen.replaceFile(a, pdir.fd, leaf, data, .{ .source = .project, .max_bytes = 0 });
+    } else {
+        try fsopen.replaceFile(a, fsopen.CWD, path, data, .{ .source = .project, .max_bytes = 0 });
+    }
+    if (sync_observer) |obs| {
+        const method: SyncMethod = if (builtin.os.tag == .macos) .fullfsync else .fsync;
+        obs(.file, method, path);
+        obs(.dir, method, parentDir(path));
+    }
 }
 
 pub fn moveDurable(a: Allocator, from: [:0]const u8, to: [:0]const u8) !void {
@@ -265,11 +277,38 @@ fn joinPathZ(a: Allocator, dir: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0);
 }
 
+fn readControlledFile(a: Allocator, path: []const u8, max_bytes: usize) fsopen.Error![]u8 {
+    if (path.len == 0) return fsopen.Error.PathEscape;
+    if (path[0] == '/') {
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return fsopen.Error.PathEscape;
+        const parent = if (slash == 0) "/" else path[0..slash];
+        const leaf = path[slash + 1 ..];
+        var pdir = try fsopen.openDir(a, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 });
+        defer pdir.close();
+        return fsopen.readAlloc(a, pdir.fd, leaf, .{ .source = .project, .max_bytes = max_bytes });
+    }
+    return fsopen.readAlloc(a, fsopen.CWD, path, .{ .source = .project, .max_bytes = max_bytes });
+}
+
+fn isContainedUnderDir(dir: []const u8, candidate: []const u8) bool {
+    const clean_dir = std.mem.trimEnd(u8, dir, "/");
+    if (clean_dir.len == 0 or candidate.len <= clean_dir.len + 1) return false;
+    if (!std.mem.startsWith(u8, candidate, clean_dir)) return false;
+    if (candidate[clean_dir.len] != '/') return false;
+    const rel = candidate[clean_dir.len + 1 ..];
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 pub fn readEpoch(a: Allocator, io: std.Io, history_dir: []const u8) !u64 {
+    _ = io;
     const path = try joinPathZ(a, history_dir, "epoch");
     defer a.free(path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64)) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return 0,
+    const bytes = readControlledFile(a, path, 64) catch |err| switch (err) {
+        fsopen.Error.NotFound => return 0,
         else => return err,
     };
     defer a.free(bytes);
@@ -281,14 +320,11 @@ pub fn readEpoch(a: Allocator, io: std.Io, history_dir: []const u8) !u64 {
 pub fn writeEpochDurable(a: Allocator, io: std.Io, history_dir: []const u8, epoch: u64) !void {
     const current = try readEpoch(a, io, history_dir);
     if (current >= epoch) return;
-    const tmp = try joinPathZ(a, history_dir, "epoch.tmp");
-    defer a.free(tmp);
     const dst = try joinPathZ(a, history_dir, "epoch");
     defer a.free(dst);
     const text = try std.fmt.allocPrint(a, "{d}\n", .{epoch});
     defer a.free(text);
-    try writeFileDurable(a, io, tmp, text);
-    try moveDurable(a, tmp, dst);
+    try writeFileDurable(a, io, dst, text);
 }
 
 // ── Unified Journaled Generation Publication & Recovery ──────────────────────
@@ -363,14 +399,18 @@ fn parseJournalMeta(bytes: []const u8) !JournalMeta {
     };
 }
 
-fn readOptionalFile(a: Allocator, io: std.Io, path: []const u8) ?[]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 * 1024 * 1024)) catch null;
+fn readOptionalFile(a: Allocator, io: std.Io, path: []const u8) !?[]u8 {
+    _ = io;
+    return readControlledFile(a, path, 4 * 1024 * 1024) catch |err| switch (err) {
+        fsopen.Error.NotFound => null,
+        else => return err,
+    };
 }
 
-fn dirInodeNoFollow(io: std.Io, path: []const u8) ?u64 {
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return null;
-    if (stat.kind != .directory) return null;
-    return @intCast(stat.inode);
+fn dirInodeNoFollow(a: Allocator, path: []const u8) ?u64 {
+    const st = fsopen.statNoFollow(a, fsopen.CWD, path) catch return null;
+    if (st.kind != .directory) return null;
+    return st.ino;
 }
 
 fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_target: ?[]const u8) !void {
@@ -418,10 +458,10 @@ pub fn publishTransaction(
     try writeFileDurable(a, io, draft, payload);
     if (hooks.on_crash_draft) |f| try f();
 
-    const stage_inode = dirInodeNoFollow(io, stage_dir) orelse return error.StagingFailed;
+    const stage_inode = dirInodeNoFollow(a, stage_dir) orelse return error.StagingFailed;
     const meta_bytes = try formatJournalMeta(a, stage_dir, stage_inode, target_epoch, prior_payload_path);
-    try writeFileDurable(a, io, journal_tmp, meta_bytes);
-    try moveDurable(a, journal_tmp, journal);
+    try writeFileDurable(a, io, journal, meta_bytes);
+    _ = journal_tmp;
 
     try moveDurable(a, draft, pending);
     if (hooks.on_crash_pending) |f| try f();
@@ -471,14 +511,16 @@ pub fn recoverTransaction(
     const journal = try joinPathZ(a, cfg.history_dir, "journal");
     const live_z = try a.dupeSentinel(u8, cfg.live_dir, 0);
 
-    const pending_bytes = std.Io.Dir.cwd().readFileAlloc(io, pending, a, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => {
+    const pending_bytes = readControlledFile(a, pending, 4 * 1024 * 1024) catch |err| switch (err) {
+        fsopen.Error.NotFound => {
             // `pending` already committed or absent; finalize epoch only if the exchange happened.
-            if (readOptionalFile(a, io, journal)) |jbytes| {
+            if (try readOptionalFile(a, io, journal)) |jbytes| {
                 if (parseJournalMeta(jbytes)) |meta| {
-                    if (dirInodeNoFollow(io, cfg.live_dir)) |live_ino| {
-                        if (live_ino == meta.stage_inode) {
-                            try writeEpochDurable(a, io, cfg.history_dir, meta.target_epoch);
+                    if (isContainedUnderDir(cfg.history_dir, meta.stage_dir)) {
+                        if (dirInodeNoFollow(a, cfg.live_dir)) |live_ino| {
+                            if (live_ino == meta.stage_inode) {
+                                try writeEpochDurable(a, io, cfg.history_dir, meta.target_epoch);
+                            }
                         }
                     }
                 } else |_| {}
@@ -491,18 +533,22 @@ pub fn recoverTransaction(
         else => return err,
     };
 
-    const meta_opt: ?JournalMeta = if (readOptionalFile(a, io, journal)) |jbytes|
+    const meta_opt: ?JournalMeta = if (try readOptionalFile(a, io, journal)) |jbytes|
         parseJournalMeta(jbytes) catch null
     else
         null;
 
     const live_marker_path = try joinPathZ(a, cfg.live_dir, cfg.marker_name);
-    const live_marker = readOptionalFile(a, io, live_marker_path);
+    const live_marker = try readOptionalFile(a, io, live_marker_path);
 
     if (meta_opt) |meta| {
+        if (!isContainedUnderDir(cfg.history_dir, meta.stage_dir)) return error.InvalidJournal;
+        if (meta.prior_payload_path.len > 0 and !isContainedUnderDir(cfg.history_dir, meta.prior_payload_path)) {
+            return error.InvalidJournal;
+        }
         const stage_z = try a.dupeSentinel(u8, meta.stage_dir, 0);
-        const live_ino = dirInodeNoFollow(io, cfg.live_dir);
-        const stage_ino = dirInodeNoFollow(io, meta.stage_dir);
+        const live_ino = dirInodeNoFollow(a, cfg.live_dir);
+        const stage_ino = dirInodeNoFollow(a, meta.stage_dir);
 
         // Exchange did not occur (crash:pending): stage still owns the staged inode.
         if (stage_ino != null and stage_ino.? == meta.stage_inode and (live_ino == null or live_ino.? != meta.stage_inode)) {
@@ -532,18 +578,15 @@ pub fn recoverTransaction(
         if (exchanged) {
             if (stage_ino == null) return error.RecoveryRequired;
             const prior_bytes: ?[]u8 = if (meta.prior_payload_path.len > 0)
-                readOptionalFile(a, io, meta.prior_payload_path)
+                try readOptionalFile(a, io, meta.prior_payload_path)
             else
                 null;
             try exchangeDurable(a, stage_z, live_z);
             if (cfg.external_target) |ext| {
                 if (prior_bytes) |pb| {
-                    const cur_ext = readOptionalFile(a, io, ext);
+                    const cur_ext = try readOptionalFile(a, io, ext);
                     if (cur_ext == null or !std.mem.eql(u8, cur_ext.?, pb)) {
-                        const restore_tmp = try joinPathZ(a, cfg.history_dir, "restore.tmp");
-                        const ext_z = try a.dupeSentinel(u8, ext, 0);
-                        try writeFileDurable(a, io, restore_tmp, pb);
-                        try moveDurable(a, restore_tmp, ext_z);
+                        try writeFileDurable(a, io, ext, pb);
                     }
                 }
             }
