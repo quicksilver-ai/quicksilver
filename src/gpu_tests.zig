@@ -11952,19 +11952,6 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
     const reg_count = qs.backend.metal.c.qs_library_precompiled_count();
     try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
 
-    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-        .fn_name_z = "qs_elem_rope_bf16",
-        .msl_source = qs.mlx.ELEM_OPS_MSL,
-        .math_mode = .precise,
-    });
-    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
-        ctx.dev.raw,
-        qs.mlx.ELEM_OPS_MSL.ptr,
-        qs.mlx.ELEM_OPS_MSL.len,
-        @intFromEnum(qs.metal_units.MathMode.precise),
-    ));
-    checks_run += 1;
-
     // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe).
     const core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, core_b);
@@ -12018,7 +12005,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
     checks_run += 1;
 
     // 4. Metal 4 NAX units (L03/L04, L08, L09, L10, B-T6: metal4.0 hits on >= 4.0 runtimes).
-    var expected_checks: usize = ops_checks.len + 5 + 1;
+    var expected_checks: usize = ops_checks.len + 4 + 1;
     if (try checkOptionalNaxSection(ctx.dev.info, "metal_units precompiled Metal 4 NAX metallibs")) {
         const nax_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
             .{ .src = qs.ops.NAX_OPS_MSL, .fn_z = "qs_bf16_gemm_nt_nax" },

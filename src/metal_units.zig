@@ -113,7 +113,6 @@ pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
 }
 
 pub const UnitId = enum {
-    qs_elem_ops,
     qs_nax_ops,
     qs_mlx_nax_qmm,
     qs_mlx_nax_sdpa,
@@ -148,16 +147,9 @@ fn kgLlmMathMode(m: kg_llm.UnitMathMode) MathMode {
 }
 
 /// Single authoritative table of all static Metal compilation units.
-/// Slice 1 covers all 15 static units on main (5 remaining legacy `src/metal` units +
+/// Covers all 14 static units (4 remaining legacy `src/metal` units +
 /// 6 `quickgroup-ops` units + 2 `quickgroup-llm` units + `quickgroup-formats` + `quickgroup-common` smoke).
 pub const units = [_]Unit{
-    .{
-        .id = .qs_elem_ops,
-        .name = "qs_elem_ops.metal",
-        .source = @embedFile("metal/qs_elem_ops.metal"),
-        .modes = &.{.precise},
-        .metal_std = .metal3_2,
-    },
     .{
         .id = .qs_nax_ops,
         .name = "qs_nax_ops.metal",

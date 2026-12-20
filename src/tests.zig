@@ -7556,7 +7556,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     const mu = qs.metal_units;
 
     // Every unit must have a unique non-empty name, non-empty bytes, and non-empty modes.
-    try std.testing.expect(mu.units.len >= 15);
+    try std.testing.expect(mu.units.len >= 14);
     for (mu.units, 0..) |u, i| {
         try std.testing.expect(u.name.len > 0);
         try std.testing.expect(u.source.len > 0);

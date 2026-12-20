@@ -12,3 +12,6 @@ toolchain:
 
 endpoints:
   - metal
+
+scripts:
+  test: zig build quickgroup-elem-test
