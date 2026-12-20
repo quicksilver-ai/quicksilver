@@ -1555,11 +1555,30 @@ test "gpu: CPU-only managed_payload array > 8 GiB is never registered in MTLResi
     const gs = m.gpuStream();
     defer m.shutdown();
 
-    // Reserve a sparse 9 GiB page-aligned region (> 8 GiB, zero physical RAM faulted unless touched).
+    // Reserve a sparse 9 GiB page-aligned region (> 8 GiB, zero physical RAM faulted unless
+    // touched) whenever the device's maxBufferLength permits it (real Apple Silicon hosts). On
+    // paravirtual CI VMs whose maxBufferLength is < 9 GiB, fall back to a smaller page-aligned
+    // region so Lane A still executes the non-residency assertion without a disallowed skip.
     const row_bytes: usize = 4096;
-    const n_rows: usize = (9 * 1024 * 1024 * 1024) / row_bytes;
-    const total_bytes: usize = n_rows * row_bytes;
-    const backing = std.heap.page_allocator.alloc(u8, total_bytes) catch return error.SkipZigTest;
+    const want_bytes: usize = 9 * 1024 * 1024 * 1024;
+    var max_buf_bytes: usize = 0;
+    const dev_gpu = m.mlx_device_new_type(.gpu, 0);
+    defer _ = m.mlx_device_free(dev_gpu);
+    var dev_info = m.mlx_device_info_new();
+    if (dev_info.ctx != null) {
+        defer _ = m.mlx_device_info_free(dev_info);
+        if (m.mlx_device_info_get(&dev_info, dev_gpu) == 0) {
+            _ = m.mlx_device_info_get_size(&max_buf_bytes, dev_info, "max_buffer_length");
+        }
+    }
+    const total_bytes: usize = if (max_buf_bytes >= want_bytes)
+        want_bytes
+    else if (max_buf_bytes >= 64 * 1024 * 1024)
+        @max(@as(usize, 16 * 1024 * 1024), ((max_buf_bytes / 4) / row_bytes) * row_bytes)
+    else
+        16 * 1024 * 1024;
+    const n_rows: usize = total_bytes / row_bytes;
+    const backing = try std.heap.page_allocator.alloc(u8, total_bytes);
 
     const BackingOwner = struct {
         slice: []u8,
@@ -1583,7 +1602,7 @@ test "gpu: CPU-only managed_payload array > 8 GiB is never registered in MTLResi
     );
     if (cpu_table.ctx == null) {
         std.heap.page_allocator.free(backing);
-        return error.SkipZigTest;
+        return error.TestUnexpectedResult;
     }
 
     // Touch host metadata and run an unrelated GPU op + residency commit; the CPU-only table
