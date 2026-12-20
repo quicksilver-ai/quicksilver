@@ -3,12 +3,16 @@
 scripts/abi/parity-cases.tsv is the one case table. Each row is one compared output. This script
 renders the table into cases.inc for parity.c, compiles parity.c once per provider against that
 provider's headers, runs each in its own process and compares every row's bytes.
+scripts/abi/parity-known-red.tsv lists the rows known red on main, each with its owning issue and
+quicksilver's output digest: the run fails if any other row differs, or if a listed row passes or
+changes bytes.
 
   parity.py <mlx-c checkout> <oracle stage>  run both providers (scripts/abi/oracle.sh) and compare
   parity.py --compile <mlx-c checkout>       syntax-check parity.c with the rendered table
   parity.py --check                          check the table and the test map (no GPU)
   parity.py --write                          rewrite docs/METAL-TESTS.tsv
 """
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -194,8 +198,59 @@ def inventory(rows):
     return '\n'.join(lines)+'\n'
 
 
+LEDGER = here/'parity-known-red.tsv'
+LEDGER_COLUMNS = ['id', 'issue', 'quicksilver_sha256']
+
+
+def load_ledger(ids):
+    """The rows known red on main: id -> (owning issue, the quicksilver output digests it may have).
+    A row gets more than one digest only when its quicksilver bytes differ by host."""
+    lines = LEDGER.read_text().splitlines()
+    if not lines or lines[0].split('\t') != LEDGER_COLUMNS:
+        sys.exit(f'{LEDGER.name}: the header must be: ' + '\t'.join(LEDGER_COLUMNS))
+    ledger = {}
+    for line in lines[1:]:
+        cols = line.split('\t')
+        digests = cols[2].split(',') if len(cols) == 3 else []
+        if (len(cols) != 3 or cols[0] in ledger or not re.fullmatch(r'#[1-9][0-9]*', cols[1])
+                or not all(re.fullmatch(r'[0-9a-f]{64}', d) for d in digests)):
+            sys.exit(f'{LEDGER.name}: expected a new id, an issue #N and sha256 digests: {line!r}')
+        ledger[cols[0]] = (cols[1], set(digests))
+    if set(ledger) - set(ids):
+        sys.exit(f'{LEDGER.name}: ids not in the table: {sorted(set(ledger) - set(ids))}')
+    return ledger
+
+
+def digest(output):
+    """A provider's output for one row, metadata included, as a sha256 hex digest."""
+    meta, data = output
+    return hashlib.sha256(meta.encode() + b'\0' + data).hexdigest()
+
+
+def apply_ledger(failed, actual, ledger):
+    """The run's verdict after the ledger: (known red rows, problems). A ledger row must fail with
+    one of its recorded quicksilver digests; it may not pass or change bytes, and no other row may
+    fail. The fix that turns a row green deletes its entry in the same PR."""
+    known, problems = [], []
+    failing = dict(failed)
+    for name, message in failed:
+        got = digest(actual[name])
+        if name not in ledger:
+            problems.append((name, f'{message} (quicksilver sha256 {got})'))
+        elif got not in ledger[name][1]:
+            problems.append((name, f'known red ({ledger[name][0]}) but its bytes changed: {message} '
+                                   f'(quicksilver sha256 {got})'))
+        else:
+            known.append((name, ledger[name][0]))
+    for name, (issue, _) in ledger.items():
+        if name not in failing:
+            problems.append((name, f'known red ({issue}) but identical now: delete its ledger entry'))
+    return known, problems
+
+
 rows = load_table()
 ids = [r['id'] for r in rows]
+ledger = load_ledger(ids)
 test_map = root/'docs/METAL-TESTS.tsv'
 if sys.argv[1:] == ['--write']:
     test_map.write_text(inventory(rows))
@@ -359,8 +414,29 @@ def selftest():
         print(f'selftest {name}: ' + (f'caught: {result}' if message else 'pass'))
 
 
+def ledger_selftest():
+    """Each ledger failure mode on fabricated results, without a GPU."""
+    a, b = ids[0], ids[1]
+    actual = {a: ('10,2', b'\x01\x02'), b: ('10,2', b'\x03\x04')}
+    red, other_host = digest(actual[a]), digest(('10,2', b'\x09\x09'))
+    entry = {a: ('#1', {red})}
+    for name, failed, book, known, message in [
+        ('a known red row as recorded', [(a, 'differs')], entry, 1, ''),
+        ('a known red row with a second host digest', [(a, 'differs')], {a: ('#1', {other_host, red})}, 1, ''),
+        ('a known red row turned green', [], entry, 0, 'identical now: delete its ledger entry'),
+        ('a known red row whose bytes changed', [(a, 'differs')], {a: ('#1', {other_host})}, 0, 'its bytes changed'),
+        ('a new red row', [(a, 'differs'), (b, 'differs')], entry, 1, f'quicksilver sha256 {digest(actual[b])}'),
+    ]:
+        got_known, problems = apply_ledger(failed, actual, book)
+        result = ' '.join(message for _, message in problems)
+        if len(got_known) != known or message not in result or not message and result:
+            sys.exit(f'selftest {name}: expected {message!r} and {known} known, got {result!r} and {len(got_known)}')
+        print(f'selftest {name}: ' + (f'caught: {result}' if message else 'pass'))
+
+
 if sys.argv[1:] == ['--selftest']:
     selftest()
+    ledger_selftest()
     sys.exit(0)
 
 with tempfile.TemporaryDirectory() as path:
@@ -399,7 +475,10 @@ with tempfile.TemporaryDirectory() as path:
               if 'stock comparison' in line.split('\t')[1]} & native
     if mapped != both:
         sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    for name, message in failed:
+    known, problems = apply_ledger(failed, actual, ledger)
+    for name, issue in known:
+        print(name, f'known red ({issue}), bytes as recorded')
+    for name, message in problems:
         print(name, message)
-    print(len(ids)-len(failed),'of',len(ids),'identical cases')
-    sys.exit(bool(failed))
+    print(len(ids)-len(failed),'of',len(ids),'identical cases;',len(known),'known red;',len(problems),'problems')
+    sys.exit(bool(problems))
