@@ -21,10 +21,11 @@ esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# T1: Tag-style git archive built offline into an empty prefix installs ONLY bin/qpk and bin/quickdevice,
+# T1: Release source archive (from single-owner scripts/qpk-source-archive.sh --prefix)
+#     built offline into an empty prefix installs ONLY bin/qpk and bin/quickdevice,
 #     passes smoke checks, and installs cleanly through install-qpk.sh --from-source.
 archive="$work/qpk-$version-source.tar.gz"
-git archive --format=tar.gz --prefix="quicksilver-qpk-v$version/" HEAD > "$archive"
+scripts/qpk-source-archive.sh --prefix="quicksilver-qpk-v$version/" "$archive"
 
 mkdir -p "$work/t1-src" "$work/t1-prefix" "$work/t1-cache"
 tar -xzf "$archive" -C "$work/t1-src"
@@ -77,10 +78,11 @@ echo "PASS T1b: install-qpk.sh --from-source succeeds on tag-style archive ($tar
 # T2: Package-graph isolation — building ONLY the qpk package closure (from single-owner
 #     scripts/qpk-source-archive.sh --print-packages) succeeds with zero root files, and adding
 #     a `b.path("../../src/x")` reference inside packages/quickpack/build.zig fails the build.
+qpk_pkg_raw=$(scripts/qpk-source-archive.sh --print-packages)
 qpk_packages=()
 while IFS= read -r pkg; do
   [[ -n "$pkg" ]] && qpk_packages+=("$pkg")
-done < <(scripts/qpk-source-archive.sh --print-packages)
+done <<<"$qpk_pkg_raw"
 [[ ${#qpk_packages[@]} -gt 0 ]] || { echo "FAIL T2: empty package list from scripts/qpk-source-archive.sh" >&2; exit 1; }
 
 mkdir -p "$work/t2/packages" "$work/t2-prefix" "$work/t2-cache"
@@ -250,7 +252,9 @@ echo "PASS T4b: install-qpk.sh --from-source refuses extra prefix output outside
 # T5: Partial root checkout without packages/quickpack still configures and builds `zig build lib` (lazy dep),
 #     while `zig build qpk`, `qpk-patch-probe`, and `quickpack-test` fail with a clear message (N2).
 mkdir -p "$work/t5-src" "$work/t5-prefix" "$work/t5-cache"
-tar -xzf "$archive" -C "$work/t5-src"
+t5_full_archive="$work/t5-full-repo.tar.gz"
+git archive --format=tar.gz --prefix="quicksilver-qpk-v$version/" HEAD > "$t5_full_archive"
+tar -xzf "$t5_full_archive" -C "$work/t5-src"
 t5_top="$work/t5-src/quicksilver-qpk-v$version"
 rm -rf "$t5_top/packages/quickpack"
 (
@@ -265,3 +269,14 @@ for missing_step in qpk qpk-patch-probe quickpack-test; do
   grep -Fq "packages/quickpack is not in this tree" "$work/t5-$missing_step.log"
 done
 echo "PASS T5: partial root without packages/quickpack builds lib and fails qpk/qpk-patch-probe/quickpack-test clearly"
+
+# T6: release-qpk.yml on.pull_request.paths covers every packages/* entry from
+#     scripts/qpk-source-archive.sh --print-packages (and fails closed if one is dropped).
+scripts/qpk-source-archive.sh --check-workflow
+grep -Fv "packages/qsenv/**" .github/workflows/release-qpk.yml > "$work/release-qpk-missing.yml"
+if scripts/qpk-source-archive.sh --check-workflow "$work/release-qpk-missing.yml" >"$work/t6-fail.log" 2>&1; then
+  echo "FAIL T6: --check-workflow unexpectedly passed with packages/qsenv/** removed" >&2
+  exit 1
+fi
+grep -Fq "packages/qsenv/**" "$work/t6-fail.log"
+echo "PASS T6: release-qpk.yml on.pull_request.paths matches qpk-source-archive.sh package closure"
