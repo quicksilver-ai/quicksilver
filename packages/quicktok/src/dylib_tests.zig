@@ -147,6 +147,18 @@ const SYNTHETIC_METASPACE_BYTEFALLBACK_JSON =
     \\}
 ;
 
+/// Exact allowlisted chat template from HuggingFaceTB/SmolLM2-135M-Instruct (Apache-2.0,
+/// rev 12fd25f77366fa6b3b4b768ec3050bf629380bac, sha256 872be49dbb638044...).
+const SMOLLM2_TEMPLATE =
+    "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}";
+const SMOLLM2_SHA256 = "872be49dbb638044ad01b60388f48d469ff2980e5f0dccdc22ec907db54d0788";
+
+/// Exact allowlisted chat template from TinyLlama/TinyLlama-1.1B-Chat-v1.0 (Apache-2.0,
+/// rev fe8a4ea1ffedaf415f4da2f062534de366a451e6, sha256 66291cf0045c2425...).
+const TINYLLAMA_TEMPLATE =
+    "{% for message in messages %}\n{% if message['role'] == 'user' %}\n{{ '<|user|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'system' %}\n{{ '<|system|>\n' + message['content'] + eos_token }}\n{% elif message['role'] == 'assistant' %}\n{{ '<|assistant|>\n'  + message['content'] + eos_token }}\n{% endif %}\n{% if loop.last and add_generation_prompt %}\n{{ '<|assistant|>' }}\n{% endif %}\n{% endfor %}";
+const TINYLLAMA_SHA256 = "66291cf0045c2425a3a667cf3cbb7af2b11f09e025c02f97245323ab79119362";
+
 test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_padding, UTF-8 check, fsopen, DecodeStream (P6), Zig-side TSAN concurrency" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -154,6 +166,7 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
     var lib = try qt.Library.open(test_opts.quicktok_lib_path);
     defer lib.close();
     try testing.expectEqualStrings(qt.PINNED_TOKENIZERS_CRATE, lib.tokenizers_version);
+    try testing.expectEqualStrings(qt.PINNED_MINIJINJA_CRATE, lib.minijinja_version);
     try testing.expectEqualStrings(qt.PINNED_REGEX_BACKEND, lib.regex_backend);
 
     // 1. Empty & malformed tokenizer.json fail closed and update thread-local last_error.
@@ -215,7 +228,6 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         defer gpa.free(ids_ft);
         try testing.expectEqualSlices(u32, ids_tt[1..], ids_ft);
 
-        // Invalid UTF-8 rejected with typed error.InvalidUtf8 + diagnostic.
         try testing.expectError(error.InvalidUtf8, tok.encodeAlloc(gpa, &.{ 0xFF, 0xFE }, .{
             .add_special_tokens = false,
             .encode_special_tokens = true,
@@ -224,14 +236,13 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         defer gpa.free(utf8_diag);
         try testing.expect(utf8_diag.len > 0);
 
-        // idToTokenAlloc returns exact vocab string or null if out of range.
         const t2 = (try tok.idToTokenAlloc(gpa, 2)) orelse return error.TestUnexpectedResult;
         defer gpa.free(t2);
         try testing.expectEqualStrings("<|end|>", t2);
         try testing.expect((try tok.idToTokenAlloc(gpa, 999_999)) == null);
     }
 
-    // 3. Stateful DecodeStream (Metaspace + ByteFallback + Fuse + Strip): fixes P6 leading space & buffers 4-byte emoji.
+    // 3. Stateful DecodeStream (Metaspace + ByteFallback + Fuse + Strip).
     {
         var tok = try qt.Tokenizer.openJsonBytes(&lib, SYNTHETIC_METASPACE_BYTEFALLBACK_JSON);
         const ids = try tok.encodeAlloc(gpa, "Hello world!😀", .{
@@ -239,7 +250,6 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
             .encode_special_tokens = false,
         });
         defer gpa.free(ids);
-        // Expected: [1 (<s>), 15 (▁Hello), 20 (▁world), 10 (!), 21 (<0xF0>), 22 (<0x9F>), 23 (<0x98>), 24 (<0x80>)]
         try testing.expectEqualSlices(u32, &.{ 1, 15, 20, 10, 21, 22, 23, 24 }, ids);
 
         const batch_decoded = try tok.decodeAlloc(gpa, ids, true);
@@ -247,7 +257,6 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         try testing.expectEqualStrings("Hello world!😀", batch_decoded);
 
         var stream = try tok.newDecodeStream(true);
-        // Deliberately free `tok` BEFORE stepping/freeing `stream` to prove Arc<Tokenizer> pinning.
         tok.deinit();
         defer stream.deinit();
 
@@ -274,7 +283,7 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         try testing.expectEqualStrings("Hello world!😀", assembled.items);
     }
 
-    // 4. fsopen openModelDir (missing, HF Hub symlink, dangling symlink, regular file).
+    // 4. fsopen openModelDir for tokenizer.json.
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -355,6 +364,293 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         for (&threads, 0..) |*t, i| {
             t.* = try std.Thread.spawn(.{}, runWorker, .{ &ctx, i });
         }
+        for (&threads) |*t| t.join();
+        try testing.expect(!ctx.failed.load(.acquire));
+    }
+}
+
+test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation %} refusal, fsopen discovery, and concurrent template render" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var lib = try qt.Library.open(test_opts.quicktok_lib_path);
+    defer lib.close();
+
+    // 1. D10 normalizer: preserves content:null, flattens text parts, parses tool_calls arguments
+    // preserving key order, strips non-template OpenAI fields, refuses multimodal / unsupported features.
+    {
+        const raw_req =
+            \\{
+            \\  "model": "smol",
+            \\  "temperature": 0.7,
+            \\  "stream": true,
+            \\  "messages": [
+            \\    {"role": "user", "content": [{"type": "text", "text": "Hi "}, {"type": "text", "text": "there"}]},
+            \\    {"role": "assistant", "content": null, "tool_calls": [
+            \\      {"id": "call_1", "type": "function", "function": {"name": "calc", "arguments": "{\"z\": 1, \"a\": 2}"}}
+            \\    ]}
+            \\  ]
+            \\}
+        ;
+        const norm = try lib.normalizeChatRequestAlloc(gpa, raw_req);
+        defer gpa.free(norm);
+
+        // Non-template fields stripped.
+        try testing.expect(std.mem.indexOf(u8, norm, "\"temperature\"") == null);
+        try testing.expect(std.mem.indexOf(u8, norm, "\"stream\"") == null);
+        // Text parts flattened.
+        try testing.expect(std.mem.indexOf(u8, norm, "\"content\":\"Hi there\"") != null);
+        // content:null preserved.
+        try testing.expect(std.mem.indexOf(u8, norm, "\"content\":null") != null);
+        // tool_calls[].function.arguments parsed into object preserving key order ("z" before "a").
+        const z_pos = std.mem.indexOf(u8, norm, "\"z\":1") orelse return error.TestUnexpectedResult;
+        const a_pos = std.mem.indexOf(u8, norm, "\"a\":2") orelse return error.TestUnexpectedResult;
+        try testing.expect(z_pos < a_pos);
+
+        // Multimodal content part rejected with UnsupportedContentPart.
+        try testing.expectError(
+            error.UnsupportedContentPart,
+            lib.normalizeChatRequestAlloc(
+                gpa,
+                \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/x.png"}}]}]}
+            ),
+        );
+        // continue_final_message: true rejected (both top-level and chat_template_kwargs).
+        try testing.expectError(
+            error.UnsupportedFeature,
+            lib.normalizeChatRequestAlloc(
+                gpa,
+                \\{"messages":[{"role":"user","content":"hi"}],"continue_final_message":true}
+            ),
+        );
+        try testing.expectError(
+            error.UnsupportedFeature,
+            lib.normalizeChatRequestAlloc(
+                gpa,
+                \\{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"continue_final_message":true}}
+            ),
+        );
+        // documents rejected.
+        try testing.expectError(
+            error.UnsupportedFeature,
+            lib.normalizeChatRequestAlloc(
+                gpa,
+                \\{"messages":[{"role":"user","content":"hi"}],"documents":[{"title":"a"}]}
+            ),
+        );
+        // Malformed tool_calls arguments JSON rejected.
+        try testing.expectError(
+            error.InvalidArg,
+            lib.normalizeChatRequestAlloc(
+                gpa,
+                \\{"messages":[{"role":"assistant","content":null,"tool_calls":[{"function":{"name":"f","arguments":"{bad"}}]}]}
+            ),
+        );
+    }
+
+    // 2. D4 allowlist enforcement & {% generation %} refusal.
+    {
+        var hex: [64]u8 = undefined;
+        try testing.expect(!lib.isTemplateAllowlisted("{{ messages[0].content }}", &hex));
+        try testing.expectError(error.TemplateNotAllowlisted, qt.Template.open(&lib, "{{ messages[0].content }}", null));
+        try testing.expectError(
+            error.TemplateUnsupported,
+            qt.Template.open(&lib, "{% generation %}{{ messages[0].content }}{% endgeneration %}", null),
+        );
+
+        try testing.expect(lib.isTemplateAllowlisted(SMOLLM2_TEMPLATE, &hex));
+        try testing.expectEqualStrings(SMOLLM2_SHA256, &hex);
+        try testing.expect(lib.isTemplateAllowlisted(TINYLLAMA_TEMPLATE, &hex));
+        try testing.expectEqualStrings(TINYLLAMA_SHA256, &hex);
+    }
+
+    // 3. Direct rendering of SmolLM2 and TinyLlama (with eos_token global) +
+    //    mandatory D10 enforcement inside renderAlloc (cannot be bypassed by passing raw JSON) +
+    //    null special token omitted (Undefined -> "", never "None").
+    {
+        var smol = try qt.Template.open(&lib, SMOLLM2_TEMPLATE, null);
+        defer smol.deinit();
+
+        const norm = try lib.normalizeChatRequestAlloc(
+            gpa,
+            \\{"messages":[{"role":"user","content":"Hello!"}]}
+        );
+        defer gpa.free(norm);
+
+        const rendered = try smol.renderAlloc(gpa, norm, 1700000000);
+        defer gpa.free(rendered);
+        try testing.expectEqualStrings(
+            "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n",
+            rendered,
+        );
+
+        // Passing raw un-normalized JSON straight to renderAlloc still enforces D10 refusals & schema errors:
+        try testing.expectError(
+            error.UnsupportedFeature,
+            smol.renderAlloc(
+                gpa,
+                \\{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"continue_final_message":true}}
+                ,
+                null,
+            ),
+        );
+        try testing.expectError(
+            error.UnsupportedContentPart,
+            smol.renderAlloc(
+                gpa,
+                \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}
+                ,
+                null,
+            ),
+        );
+        try testing.expectError(error.InvalidArg, smol.renderAlloc(gpa, "{not json", null));
+    }
+
+    {
+        var tiny = try qt.Template.open(&lib, TINYLLAMA_TEMPLATE, "{\"eos_token\":{\"content\":\"</s>\"}}");
+        defer tiny.deinit();
+
+        const norm = try lib.normalizeChatRequestAlloc(
+            gpa,
+            \\{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"}]}
+        );
+        defer gpa.free(norm);
+
+        const rendered = try tiny.renderAlloc(gpa, norm, null);
+        defer gpa.free(rendered);
+        try testing.expectEqualStrings(
+            "<|system|>\nBe brief.</s>\n<|user|>\nHi</s>\n<|assistant|>\n",
+            rendered,
+        );
+
+        // Null special token is omitted (Undefined, not None): `'...' + eos_token` raises
+        // TemplateError just like Jinja2 (`UndefinedError`), rather than concatenating "None".
+        var tiny_null = try qt.Template.open(&lib, TINYLLAMA_TEMPLATE, "{\"eos_token\":null}");
+        defer tiny_null.deinit();
+        try testing.expectError(error.TemplateError, tiny_null.renderAlloc(gpa, norm, null));
+    }
+
+    // 4. Template.openModelDir & Template.openFile via fsopen:
+    //    - tokenizer_config.json named variant list selection
+    //    - chat_template.jinja takes precedence ONLY for default/null variant, NEVER hijacking named variants
+    //    - additional_chat_templates/<variant>.jinja lookup
+    //    - fail closed on missing or unsafe named variants
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        defer gpa.free(dir_path);
+
+        try testing.expectError(error.TemplateNotFound, qt.Template.openModelDir(gpa, &lib, dir_path, null));
+
+        // Write tokenizer_config.json with named variants (`default` = SmolLM2, `alt` = TinyLlama).
+        const cfg_json = try std.json.Stringify.valueAlloc(gpa, .{
+            .eos_token = "</s>",
+            .chat_template = &.{
+                .{ .name = "default", .template = SMOLLM2_TEMPLATE },
+                .{ .name = "alt", .template = TINYLLAMA_TEMPLATE },
+            },
+        }, .{});
+        defer gpa.free(cfg_json);
+        try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = cfg_json });
+
+        const norm = try lib.normalizeChatRequestAlloc(
+            gpa,
+            \\{"messages":[{"role":"user","content":"Ping"}]}
+        );
+        defer gpa.free(norm);
+
+        // chat_template.jinja symlink present alongside tokenizer_config.json:
+        try tmp.dir.writeFile(io, .{ .sub_path = "blob_tpl.jinja", .data = SMOLLM2_TEMPLATE });
+        try tmp.dir.symLink(io, "blob_tpl.jinja", "chat_template.jinja", .{});
+
+        // Default (null / "default") uses chat_template.jinja (SmolLM2).
+        {
+            var t_def = try qt.Template.openModelDir(gpa, &lib, dir_path, null);
+            defer t_def.deinit();
+            const out = try t_def.renderAlloc(gpa, norm, null);
+            defer gpa.free(out);
+            try testing.expect(std.mem.indexOf(u8, out, "SmolLM") != null);
+        }
+
+        // Named variant "alt" MUST select TinyLlama from tokenizer_config.json (NEVER chat_template.jinja!).
+        {
+            var t_alt = try qt.Template.openModelDir(gpa, &lib, dir_path, "alt");
+            defer t_alt.deinit();
+            const out = try t_alt.renderAlloc(gpa, norm, null);
+            defer gpa.free(out);
+            try testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
+        }
+
+        // Missing named variant MUST fail closed with TemplateNotFound (even when chat_template.jinja exists!).
+        try testing.expectError(error.TemplateNotFound, qt.Template.openModelDir(gpa, &lib, dir_path, "nonexistent"));
+        // Path-traversal variant name rejected.
+        try testing.expectError(error.InvalidArg, qt.Template.openModelDir(gpa, &lib, dir_path, "../escape"));
+
+        // additional_chat_templates/<name>.jinja takes precedence for named variants.
+        try tmp.dir.createDir(io, "additional_chat_templates", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "additional_chat_templates/custom.jinja", .data = TINYLLAMA_TEMPLATE });
+        {
+            var t_custom = try qt.Template.openModelDir(gpa, &lib, dir_path, "custom");
+            defer t_custom.deinit();
+            const out = try t_custom.renderAlloc(gpa, norm, null);
+            defer gpa.free(out);
+            try testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
+        }
+
+        // Template.openFile (--chat-template path).
+        const file_path = try std.fmt.allocPrint(gpa, "{s}/blob_tpl.jinja", .{dir_path});
+        defer gpa.free(file_path);
+        {
+            var t_file = try qt.Template.openFile(gpa, &lib, file_path, null);
+            defer t_file.deinit();
+            const out = try t_file.renderAlloc(gpa, norm, null);
+            defer gpa.free(out);
+            try testing.expect(std.mem.indexOf(u8, out, "SmolLM") != null);
+        }
+    }
+
+    // 5. 4-thread Zig-side TSAN concurrency calling normalizeChatRequestAlloc + Template.renderAlloc.
+    {
+        var tiny = try qt.Template.open(&lib, TINYLLAMA_TEMPLATE, "{\"eos_token\":\"</s>\"}");
+        defer tiny.deinit();
+
+        const Ctx = struct {
+            lib: *const qt.Library,
+            tpl: *const qt.Template,
+            gpa: Allocator,
+            failed: std.atomic.Value(bool) = .init(false),
+        };
+        var ctx: Ctx = .{ .lib = &lib, .tpl = &tiny, .gpa = gpa };
+
+        const worker = struct {
+            fn f(c: *Ctx) void {
+                for (0..32) |_| {
+                    const norm = c.lib.normalizeChatRequestAlloc(
+                        c.gpa,
+                        \\{"messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}]}
+                    ) catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    defer c.gpa.free(norm);
+
+                    const out = c.tpl.renderAlloc(c.gpa, norm, 1700000000) catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    defer c.gpa.free(out);
+
+                    if (!std.mem.eql(u8, out, "<|user|>\nHi</s>\n<|assistant|>\n")) {
+                        c.failed.store(true, .release);
+                        return;
+                    }
+                }
+            }
+        }.f;
+
+        var threads: [4]std.Thread = undefined;
+        for (&threads) |*t| t.* = try std.Thread.spawn(.{}, worker, .{&ctx});
         for (&threads) |*t| t.join();
         try testing.expect(!ctx.failed.load(.acquire));
     }
