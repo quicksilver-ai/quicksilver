@@ -1165,8 +1165,14 @@ pub fn inferBackendKindFromPath(path: []const u8) ?BackendKind {
 /// Dynamically load a backend extension shared library (`.dylib` / `.so`) exporting
 /// `qs_backend_plugin_init` and register its `QsBackendVTable` into the active registry.
 ///
-/// Validates ABI version, `struct_size`, backend kind, and every mandatory `SLOT_MAP` entry
-/// for the plugin's kind (including all-or-none residency slots) before registering.
+/// Trust & symbol contract (#816): backend plugins are trusted native code loaded via
+/// `dlopen`/`dlsym`. The exported `qs_backend_plugin_init` symbol MUST be a function
+/// matching `QsBackendPluginInitFn` (never a data symbol, because POSIX `dlsym` cannot
+/// portably distinguish data symbols from code symbols).
+///
+/// Validates ABI version, `*out_vt` non-null/alignment/non-page-zero, `struct_size`,
+/// backend kind, and every mandatory `SLOT_MAP` entry for the plugin's kind (including
+/// all-or-none residency slots) before registering.
 pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     clearLastLoadDiag();
     fsopen.checkLoadable(std.heap.c_allocator, path_z, .{
@@ -1181,19 +1187,26 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         _ = std.c.dlclose(handle);
         return Error.PluginLoadFailed;
     };
-    const init_fn: QsBackendPluginInitFn = @ptrCast(@alignCast(sym));
-    var c_vt_opt: ?*const QsBackendVTable = null;
+    // Receive `*out_vt` as an untyped pointer so a malformed plugin writing an unaligned
+    // or page-zero address cannot trip `@alignCast` UB before we validate it (#816).
+    comptime {
+        std.debug.assert(@sizeOf(?*const anyopaque) == @sizeOf(?*const QsBackendVTable));
+        std.debug.assert(@alignOf(?*const anyopaque) == @alignOf(?*const QsBackendVTable));
+    }
+    const RawPluginInitFn = *const fn (out_vt: *?*const anyopaque, out_abi_version: *u32) callconv(.c) c_int;
+    const init_fn: RawPluginInitFn = @ptrCast(@alignCast(sym));
+    var c_vt_raw: ?*const anyopaque = null;
     var abi_ver: u32 = 0;
-    const init_rc = init_fn(&c_vt_opt, &abi_ver);
+    const init_rc = init_fn(&c_vt_raw, &abi_ver);
     const host_size: u32 = @sizeOf(QsBackendVTable);
     const expected_kind = tl_expected_kind;
     const inferred_kind = inferBackendKindFromPath(path_z);
 
     // Never `dlclose` after `qs_backend_plugin_init` has run (process-lifetime residency invariant).
-    // Never dereference `c_vt_opt` before verifying `init_rc == 0` and
-    // `abi_ver == QS_BACKEND_ABI_VERSION`: an older/newer ABI or failed init may not share
-    // our `QsBackendVTable` header layout, and reading `c_vt.kind` before ABI verification
-    // could misclassify the failure onto the wrong backend kind (#776).
+    // Never dereference `c_vt_raw` before verifying `init_rc == 0`,
+    // `abi_ver == QS_BACKEND_ABI_VERSION`, and non-null/aligned/non-page-zero pointer:
+    // an older/newer ABI or failed init may not share our `QsBackendVTable` header layout,
+    // and reading `c_vt.kind` before ABI verification could misclassify the failure (#776, #816).
     const pre_abi_kind = expected_kind orelse inferred_kind;
 
     if (init_rc != 0) {
@@ -1216,7 +1229,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
     }
-    const c_vt = c_vt_opt orelse {
+    const vt_raw = c_vt_raw orelse {
         var pbuf: [320]u8 = undefined;
         const prefix = std.fmt.bufPrint(
             &pbuf,
@@ -1226,6 +1239,20 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
     };
+    const vt_addr = @intFromPtr(vt_raw);
+    const vt_align: usize = @alignOf(QsBackendVTable);
+    const min_valid_addr: usize = 4096; // POSIX page zero is always unmapped.
+    if (vt_addr < min_valid_addr or (vt_addr & (vt_align - 1)) != 0) {
+        var pbuf: [320]u8 = undefined;
+        const prefix = std.fmt.bufPrint(
+            &pbuf,
+            "backend plugin returned invalid/misaligned vtable pointer (PluginAbiMismatch, addr=0x{x} required_align={d} host_abi={d}; rebuild plugin or remove it): ",
+            .{ vt_addr, vt_align, QS_BACKEND_ABI_VERSION },
+        ) catch "backend plugin returned invalid/misaligned vtable pointer (PluginAbiMismatch): ";
+        _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
+        return Error.PluginAbiMismatch;
+    }
+    const c_vt: *const QsBackendVTable = @ptrCast(@alignCast(vt_raw));
     const kind_header_min_size: u32 = @offsetOf(QsBackendVTable, "kind") + @sizeOf(u8);
     const reported_kind: ?BackendKind = if (c_vt.struct_size >= kind_header_min_size)
         std.enums.fromInt(BackendKind, c_vt.kind)

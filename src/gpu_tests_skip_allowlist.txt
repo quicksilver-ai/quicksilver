@@ -18,6 +18,9 @@ gpu_tests.device_nax.test.gpu: NAX bf16->fp32 accumulator boundary exactness (+-
 gpu_tests.device_nax.test.gpu: NAX int8->int32 Q4-G64 accumulator boundary
 gpu_tests.device_nax.test.gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy
 gpu_tests.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE-11 SwiGLU/FWHT256/Quant)
+gpu_tests.attn.test.gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL
+gpu_tests.attn.test.gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance
+gpu_tests.attn.test.gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + planted control
 
 # Metal 3 MTLResidencySet tests (unsupported on Apple Paravirtual Apple5 GPU):
 gpu_tests.runtime.test.gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue release and concurrent commits

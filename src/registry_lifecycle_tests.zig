@@ -2582,3 +2582,59 @@ test "#776: loadBackendPlugin never derefs c_vt before abi_ver check, scanBacken
     try std.testing.expect(reg.hasLoadFailure(.metal));
     try std.testing.expect(!reg.hasLoadFailure(.cuda));
 }
+
+test "#816: loadBackendPlugin rejects misaligned and page-zero *out_vt pointers with PluginAbiMismatch" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "misalign_dir");
+    try tmp.dir.createDirPath(std.testing.io, "pagezero_dir");
+
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    // 1. Readable but unaligned pointer ((const char*)&g_vt + 1) must be rejected before deref.
+    const misalign_src =
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\static _Alignas(QsBackendVTable) const unsigned char g_buf[sizeof(QsBackendVTable) + 16] = {0};
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = (const QsBackendVTable*)(const void*)(g_buf + 1);
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const misalign_out = try std.fmt.allocPrint(allocator, "misalign_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(misalign_out);
+    const misalign_path = try compileSharedCWithFilename(allocator, &tmp, root, "misalign_vt.c", misalign_out, misalign_src);
+    defer allocator.free(misalign_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(misalign_path));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "misaligned") != null);
+
+    // 2. Page-zero aligned pointer (0x10) must be rejected before deref (no SIGSEGV).
+    reg.clearDiscoveryFailuresForTest();
+    const pagezero_src =
+        \\#include <stdint.h>
+        \\#include "quicksilver_backend.h"
+        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = (const QsBackendVTable*)(uintptr_t)0x10u;
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const pagezero_out = try std.fmt.allocPrint(allocator, "pagezero_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(pagezero_out);
+    const pagezero_path = try compileSharedCWithFilename(allocator, &tmp, root, "pagezero_vt.c", pagezero_out, pagezero_src);
+    defer allocator.free(pagezero_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(pagezero_path));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "0x10") != null);
+}
