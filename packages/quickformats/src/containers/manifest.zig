@@ -9,6 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ObjectMap = std.json.ObjectMap;
 const config_json = @import("config_json.zig");
+const layout = @import("../layout.zig");
 
 pub const Error = error{
     UnknownField,
@@ -121,25 +122,188 @@ pub const PackOrder = enum {
 pub const TensorOverride = struct {
     name: []const u8,
     format: []const u8,
-    group_size: u32 = 0,
-    block_size: u32 = 1,
-    scale_dtype: ScaleDType = .none,
-    orientation: Orientation = .row_major_nt,
+    group_size: ?u32 = null,
+    block_size: ?u32 = null,
+    scale_dtype: ?ScaleDType = null,
+    orientation: ?Orientation = null,
     storage: ?StorageLayout = null,
     transform: ?TransformKind = null,
     zero_point: ?ZeroPointKind = null,
     pack_order: ?PackOrder = null,
-    rate_x8: u8 = 0,
-    precision_sensitive: bool = false,
-    precision_sensitive_set: bool = false,
-    version: u32 = 0,
-    source_version: u32 = 0,
+    rate_x8: ?u8 = null,
+    precision_sensitive: ?bool = null,
+    version: ?u32 = null,
+    source_version: ?u32 = null,
     scales: ?[]const u8 = null,
     biases_or_zeros: ?[]const u8 = null,
     super_scales: ?[]const u8 = null,
     g_idx: ?[]const u8 = null,
     quant_map: ?[]const u8 = null,
+
+    /// Map manifest override fields 1-to-1 into `layout.Declared` independent of the detect arm.
+    /// Absent fields remain `null` so the layout rule supplies fixed values or defaults.
+    pub fn declared(self: TensorOverride) layout.Declared {
+        return .{
+            .orientation = self.orientation,
+            .group_size = self.group_size,
+            .block_m = self.block_size,
+            .scale_dtype = self.scale_dtype,
+            .zero_point = self.zero_point,
+            .transform = self.transform,
+            .pack_order = self.pack_order,
+            .precision_sensitive = self.precision_sensitive,
+        };
+    }
 };
+
+pub const TensorKeyClass = union(enum) {
+    /// Tensor identity (the map key).
+    identity,
+    /// Input key to `layout.rule(format, storage)`.
+    rule_key,
+    /// Maps 1-to-1 to the named `layout.Declared` field (e.g. `"block_size"` -> `"block_m"`).
+    declared: []const u8,
+    /// Policy field mapped to `layout.Declared` (not a layout constraint).
+    policy: []const u8,
+    /// Companion tensor slot checked by `refuseUnexpectedCompanions` and the claim pass.
+    companion,
+    /// Refused in `detect` when non-zero until a codec-defined rate rule is established (D5).
+    refused_nonzero,
+    /// Non-layout metadata key documented as ignored by `detect` (D9).
+    ignored_metadata,
+};
+
+pub const TensorKeyEntry = struct {
+    key: []const u8,
+    class: TensorKeyClass,
+};
+
+/// Single-owner classification of every `TensorOverride` field. Adding a field to
+/// `TensorOverride` without classifying it here fails compilation at comptime.
+pub const TENSOR_KEYS = [_]TensorKeyEntry{
+    .{ .key = "name", .class = .identity },
+    .{ .key = "format", .class = .rule_key },
+    .{ .key = "storage", .class = .rule_key },
+    .{ .key = "group_size", .class = .{ .declared = "group_size" } },
+    .{ .key = "block_size", .class = .{ .declared = "block_m" } },
+    .{ .key = "scale_dtype", .class = .{ .declared = "scale_dtype" } },
+    .{ .key = "orientation", .class = .{ .declared = "orientation" } },
+    .{ .key = "transform", .class = .{ .declared = "transform" } },
+    .{ .key = "zero_point", .class = .{ .declared = "zero_point" } },
+    .{ .key = "pack_order", .class = .{ .declared = "pack_order" } },
+    .{ .key = "precision_sensitive", .class = .{ .policy = "precision_sensitive" } },
+    .{ .key = "rate_x8", .class = .refused_nonzero },
+    .{ .key = "version", .class = .ignored_metadata },
+    .{ .key = "source_version", .class = .ignored_metadata },
+    .{ .key = "scales", .class = .companion },
+    .{ .key = "biases_or_zeros", .class = .companion },
+    .{ .key = "super_scales", .class = .companion },
+    .{ .key = "g_idx", .class = .companion },
+    .{ .key = "quant_map", .class = .companion },
+};
+
+/// Map an `Encoding` / `layout.Declared` field name back to its manifest JSON key name
+/// (e.g. `"block_m"` -> `"block_size"`).
+pub fn diagnosticFieldName(encoding_field: []const u8) []const u8 {
+    for (TENSOR_KEYS) |entry| {
+        switch (entry.class) {
+            .declared => |target| if (std.mem.eql(u8, target, encoding_field)) return entry.key,
+            .policy => |target| if (std.mem.eql(u8, target, encoding_field)) return entry.key,
+            else => {},
+        }
+    }
+    return encoding_field;
+}
+
+pub const TopLevelKeyClass = enum {
+    /// Validated envelope schema version (`== 1`).
+    schema_version,
+    /// Parsed and stored on `OverrideManifest.version`; ignored by `detect` (D9).
+    ignored_metadata_u32,
+    /// Parsed as string and ignored by `detect` (D9).
+    ignored_metadata_string,
+};
+
+pub const TopLevelKeyEntry = struct {
+    key: []const u8,
+    class: TopLevelKeyClass,
+};
+
+/// Single-owner classification of reserved top-level keys in override manifests (D9).
+pub const TOP_LEVEL_KEYS = [_]TopLevelKeyEntry{
+    .{ .key = "schema", .class = .schema_version },
+    .{ .key = "version", .class = .ignored_metadata_u32 },
+    .{ .key = "format", .class = .ignored_metadata_string },
+    .{ .key = "pack_name", .class = .ignored_metadata_string },
+};
+
+pub fn topLevelKeyClass(key: []const u8) ?TopLevelKeyClass {
+    for (TOP_LEVEL_KEYS) |entry| {
+        if (std.mem.eql(u8, entry.key, key)) return entry.class;
+    }
+    return null;
+}
+
+comptime {
+    @setEvalBranchQuota(10_000);
+    const ov_names = @typeInfo(TensorOverride).@"struct".field_names;
+    const decl_names = @typeInfo(layout.Declared).@"struct".field_names;
+    if (TENSOR_KEYS.len != ov_names.len) {
+        @compileError("TENSOR_KEYS length must match TensorOverride field count");
+    }
+    for (ov_names) |fname| {
+        var found = false;
+        for (TENSOR_KEYS) |entry| {
+            if (std.mem.eql(u8, entry.key, fname)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            @compileError("TensorOverride field '" ++ fname ++ "' missing from manifest.TENSOR_KEYS");
+        }
+    }
+    var mapped_declared_count: usize = 0;
+    for (TENSOR_KEYS, 0..) |entry, i| {
+        for (TENSOR_KEYS[i + 1 ..]) |other| {
+            if (std.mem.eql(u8, entry.key, other.key)) {
+                @compileError("duplicate key in manifest.TENSOR_KEYS: " ++ entry.key);
+            }
+        }
+        switch (entry.class) {
+            .declared => |target| {
+                mapped_declared_count += 1;
+                var target_ok = false;
+                for (decl_names) |dfname| {
+                    if (std.mem.eql(u8, dfname, target)) {
+                        target_ok = true;
+                        break;
+                    }
+                }
+                if (!target_ok) {
+                    @compileError("manifest.TENSOR_KEYS target '" ++ target ++ "' is not a layout.Declared field");
+                }
+            },
+            .policy => |target| {
+                mapped_declared_count += 1;
+                var target_ok = false;
+                for (decl_names) |dfname| {
+                    if (std.mem.eql(u8, dfname, target)) {
+                        target_ok = true;
+                        break;
+                    }
+                }
+                if (!target_ok) {
+                    @compileError("manifest.TENSOR_KEYS policy target '" ++ target ++ "' is not a layout.Declared field");
+                }
+            },
+            else => {},
+        }
+    }
+    if (mapped_declared_count != 8) {
+        @compileError("manifest.TENSOR_KEYS declared/policy count changed; update TensorOverride.declared()");
+    }
+}
 
 pub const OverrideManifest = struct {
     arena: std.heap.ArenaAllocator,
@@ -193,8 +357,9 @@ fn parseOverride(a: Allocator, name: []const u8, value: *const std.json.Value) E
         if (std.mem.eql(u8, key, "group_size")) {
             entry.group_size = try parseU32Field(v, Error.InvalidGroupSize);
         } else if (std.mem.eql(u8, key, "block_size")) {
-            entry.block_size = try parseU32Field(v, Error.InvalidGroupSize);
-            if (entry.block_size == 0) return Error.InvalidGroupSize;
+            const bs = try parseU32Field(v, Error.InvalidGroupSize);
+            if (bs == 0) return Error.InvalidGroupSize;
+            entry.block_size = bs;
         } else if (std.mem.eql(u8, key, "scale_dtype")) {
             const s = try parseStringField(a, v, Error.InvalidScaleDType);
             entry.scale_dtype = ScaleDType.parse(s) orelse return Error.InvalidScaleDType;
@@ -220,7 +385,6 @@ fn parseOverride(a: Allocator, name: []const u8, value: *const std.json.Value) E
         } else if (std.mem.eql(u8, key, "precision_sensitive")) {
             if (v.* != .bool) return Error.InvalidManifest;
             entry.precision_sensitive = v.bool;
-            entry.precision_sensitive_set = true;
         } else if (std.mem.eql(u8, key, "version")) {
             entry.version = try parseU32Field(v, Error.InvalidVersion);
         } else if (std.mem.eql(u8, key, "source_version")) {
@@ -242,9 +406,23 @@ fn parseOverride(a: Allocator, name: []const u8, value: *const std.json.Value) E
     return entry;
 }
 
-fn isReservedTopLevel(key: []const u8) bool {
-    return std.mem.eql(u8, key, "version") or std.mem.eql(u8, key, "schema") or
-        std.mem.eql(u8, key, "format") or std.mem.eql(u8, key, "pack_name");
+fn parseTopLevelKey(
+    a: Allocator,
+    manifest: *OverrideManifest,
+    class: TopLevelKeyClass,
+    val: *const std.json.Value,
+) Error!void {
+    switch (class) {
+        .schema_version => {
+            if (try parseU32Field(val, Error.InvalidVersion) != 1) return Error.InvalidVersion;
+        },
+        .ignored_metadata_u32 => {
+            manifest.version = try parseU32Field(val, Error.InvalidVersion);
+        },
+        .ignored_metadata_string => {
+            _ = try parseStringField(a, val, Error.InvalidManifest);
+        },
+    }
 }
 
 fn parseTensorMap(
@@ -283,27 +461,16 @@ pub fn parseOverrides(allocator: Allocator, json: []const u8) Error!OverrideMani
         while (it.next()) |kv| {
             const key = kv.key_ptr.*;
             if (std.mem.eql(u8, key, "tensors")) continue;
-            if (std.mem.eql(u8, key, "version")) {
-                manifest.version = try parseU32Field(kv.value_ptr, Error.InvalidVersion);
-            } else if (std.mem.eql(u8, key, "schema")) {
-                if (try parseU32Field(kv.value_ptr, Error.InvalidVersion) != 1) return Error.InvalidVersion;
-            } else if (isReservedTopLevel(key)) {
-                _ = try parseStringField(a, kv.value_ptr, Error.InvalidManifest);
-            } else return Error.UnknownField;
+            const class = topLevelKeyClass(key) orelse return Error.UnknownField;
+            try parseTopLevelKey(a, &manifest, class, kv.value_ptr);
         }
         try parseTensorMap(a, &tensors_val.object, &tensors);
     } else {
         var it = root.iterator();
         while (it.next()) |kv| {
             const key = kv.key_ptr.*;
-            if (isReservedTopLevel(key)) {
-                if (std.mem.eql(u8, key, "version")) {
-                    manifest.version = try parseU32Field(kv.value_ptr, Error.InvalidVersion);
-                } else if (std.mem.eql(u8, key, "schema")) {
-                    if (try parseU32Field(kv.value_ptr, Error.InvalidVersion) != 1) return Error.InvalidVersion;
-                } else {
-                    _ = try parseStringField(a, kv.value_ptr, Error.InvalidManifest);
-                }
+            if (topLevelKeyClass(key)) |class| {
+                try parseTopLevelKey(a, &manifest, class, kv.value_ptr);
                 continue;
             }
             if (kv.value_ptr.* != .object) return Error.InvalidManifest;

@@ -30,6 +30,15 @@ pub const FP8_LAYOUT: common.CodecLayout = .{
     .transform = .none,
 };
 
+pub const SPLIT_RULE: common.SplitLayoutSpec = .{
+    .group_size = .{ .declared_confirmed = .{ .min = 0, .default = 0 } },
+    .block_m = .{ .declared_confirmed = .{ .min = 1, .default = 1 } },
+    .scale_layout = .derived,
+    .scale_dtype = .{ .observed = &.{ .f32, .bf16, .f16, .e8m0 } },
+    .zero_point = .none,
+    .transform = .none,
+};
+
 /// Single-owner FP8 Safetensors `DTypeTag -> QuantFormat` mapping.
 pub fn fp8QuantFormatFromDType(tag: safetensors_meta.DTypeTag) ?registry.QuantFormat {
     return switch (tag) {
