@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - 'packages/quicktok/**'
+      - 'packages/fsopen/**'
       - 'scripts/quicktok/**'
       - 'scripts/ci/pins.tsv'
       - 'scripts/ci/fetch-pinned.sh'
@@ -13,7 +14,9 @@ on:
     branches: [main]
     paths:
       - 'packages/quicktok/**'
+      - 'packages/fsopen/**'
       - 'scripts/quicktok/**'
+      # Keep root build files on push-to-main only (intentionally omitted from PR triggers per #941).
       - 'build.zig'
       - 'build.zig.zon'
       - 'scripts/ci/pins.tsv'
