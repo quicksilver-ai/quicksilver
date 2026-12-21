@@ -159,7 +159,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           zig build test
-          QS_EAGER_V2=1 zig build qsenv-test test
+          QS_EAGER_V2=1 zig build qsenv-test qs-test registry-test eager-v2-toggle-test
           zig build registry-tsan-test
           QS_EAGER_V2=1 zig build registry-tsan-test
           zig build slice-a-tsan-test
@@ -170,9 +170,13 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           scripts/ci/run-test scripts/test-consumer-fixture.sh
+          zig build mg1-graph-audit -Dprecompile-metal=false
+
+      - name: MG-1 checker self-test suites (main push only)
+        if: github.event_name == 'push'
+        run: |
           scripts/ci/run-test scripts/test-mg1-core-graph.sh
           scripts/ci/run-test scripts/test-mg1-resolved-graph.sh
-          zig build mg1-graph-audit -Dprecompile-metal=false
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
         if: github.event_name != 'pull_request'
@@ -207,19 +211,15 @@ jobs:
           clang -x c -c -o "$RUNNER_TEMP/mlx-consumer.o" - <<< 'extern int mlx_add(int); int use(int x) { return mlx_add(x); }'
           python3 scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
 
-      - name: Quickdevice tests and native package smoke
+      - name: Native Quickpack package smoke (`test-package-qpk.sh --native`)
         if: github.event_name != 'pull_request'
-        run: |
-          zig build quickdevice-test
-          scripts/ci/run-test scripts/test-package-qpk.sh --native
+        run: scripts/ci/run-test scripts/test-package-qpk.sh --native
 
       - name: Build Quickpack (`qpk`) & Quickquant (`qquant`) CLIs
         if: github.event_name != 'pull_request'
         run: |
           zig build qpk -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/test-qpk-projects.sh
-          zig build qpk-patch-probe
-          python3 scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
           scripts/ci/run-test scripts/check-qpk-recovery.sh
           (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
           skill_out=$(./zig-out/bin/qpk skill print)
@@ -234,6 +234,12 @@ jobs:
           ./zig-out/bin/qquant formats
           ./zig-out/bin/qquant recipes
           ./zig-out/bin/qquant bench
+
+      - name: Quickpack patcher differential suite (main push only)
+        if: github.event_name == 'push'
+        run: |
+          zig build qpk-patch-probe
+          python3 scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
 
       - name: Build all 4 modular GPU backend extensions (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`)
         if: github.event_name != 'pull_request'
@@ -253,6 +259,15 @@ jobs:
       - name: Standalone quickgroup-common unit tests
         if: github.event_name != 'pull_request'
         run: (cd packages/groups/common && zig build test)
+
+      - name: Compile kernel groups to Metal metallibs (`check-kernel-groups-aot.sh --metal`)
+        if: github.event_name != 'pull_request'
+        run: |
+          zig build qs-fusion-gen qs-kg-validate
+          FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
+          rm -rf "${FUSION_OUT}"
+          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/fusion/kernels/*.qkh.hpp packages/groups/nax_int8/kernels/*.qkh.hpp packages/groups/nax_bf16/kernels/*.qkh.hpp
+          scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal --fusion-dir "${FUSION_OUT}"
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
         if: github.event_name != 'pull_request'
