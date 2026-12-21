@@ -2161,6 +2161,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "loadWorkloads" },
+                .name = "typed",
+                .count = 1,
+                .reason = "CLI --workloads directory anchor for qsrv bench",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.openModelDir" },
                 .name = "typed",
                 .count = 1,
