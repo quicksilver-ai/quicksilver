@@ -478,7 +478,20 @@ fn commitExternal(a: Allocator, io: std.Io, pending_z: [:0]const u8, external_ta
     if (external_target_path) |ext| {
         const ext_z = try a.dupeSentinel(u8, ext, 0);
         defer a.free(ext_z);
-        try moveDurable(a, pending_z, ext_z);
+        moveDurable(a, pending_z, ext_z) catch |err| {
+            if (err == error.PublishFailed) {
+                const is_dir = if (fsopen.statNoFollow(a, fsopen.CWD, ext)) |st|
+                    st.kind == .directory
+                else |_|
+                    false;
+                if (is_dir) {
+                    std.debug.print("qpk: pending publish cannot complete: {s} is a directory\n", .{ext});
+                } else {
+                    std.debug.print("qpk: pending publish cannot complete: cannot replace {s}\n", .{ext});
+                }
+            }
+            return err;
+        };
     } else {
         try deleteFileDurable(a, io, pending_z);
     }

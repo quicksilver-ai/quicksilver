@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const quickdevice = @import("quickdevice");
+const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
@@ -386,6 +387,8 @@ pub const InstallOptions = struct {
     hf_revisions: ?*HfRevisionCache = null,
     /// Optional caller-owned Generation (when null, `installTransactional` opens one).
     gen: ?*activation.Generation = null,
+    /// Calling command's legacy v1/v2 lockfile policy for `installTransactional`'s read.
+    legacy_v1: lock_reader.LegacyPolicy = .refuse,
 };
 
 fn parentDirOf(path: []const u8) []const u8 {
@@ -2160,10 +2163,7 @@ pub fn validatePublishLock(
     m: *const manifest.Manifest,
     lf: *const manifest.Lockfile,
 ) FetchError!void {
-    if (lf.isLegacy()) {
-        std.debug.print("qpk publish: legacy v{d} lockfile; run `qpk lock` to migrate\n", .{lf.legacy_version.?});
-        return FetchError.LegacyLockfile;
-    }
+    lock_reader.requireCurrentVersion(lf, "qpk publish", manifest.LOCK_FILE) catch return FetchError.LegacyLockfile;
     const root_from = try manifest.formatRootFromAlloc(allocator, m.name);
     defer allocator.free(root_from);
 
@@ -5117,7 +5117,7 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
     const text = try lf.serialize(a);
     defer a.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "        limits:\n          entries: 2000000\n          bytes: 34359738368\n") != null);
-    var parsed = try manifest.Lockfile.parseFromYaml(a, text);
+    var parsed = try manifest.Lockfile.decodeForReader(a, text);
     defer parsed.deinit();
     const entry = parsed.findEntry("big").?;
     try std.testing.expectEqual(@as(?u64, 2_000_000), entry.limits.?.entries);
@@ -5136,7 +5136,7 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
     }) |extra| {
         const full = try std.fmt.allocPrint(a, "{s}{s}", .{ base, extra });
         defer a.free(full);
-        try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(a, full));
+        try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.decodeForReader(a, full));
     }
 }
 
@@ -5160,16 +5160,12 @@ fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, name }, 0);
 }
 
-fn readSmall(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
-    _ = io;
-    return fsopen.readAlloc(a, fsopen.CWD, path, .{
-        .source = .project,
-        .max_bytes = 4 * 1024 * 1024,
-    });
-}
-
 fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: []const u8) anyerror!void {
-    var lf = try manifest.Lockfile.parseFromYaml(a, payload);
+    var lf = try lock_reader.parseBytes(a, payload, .{
+        .command = "",
+        .missing = .empty,
+        .legacy_v1 = .allow,
+    });
     defer lf.deinit();
     if (lf.sections.items.len > 1) {
         for (lf.sections.items) |*sec| {
@@ -5671,7 +5667,13 @@ pub fn installTransactional(
         else => return err,
     };
     ldir.close();
-    const old = try gen.lock();
+    var old_read = try lock_reader.readFromGenerationWithBytes(a, gen, .{
+        .command = "qpk install",
+        .missing = .empty,
+        .legacy_v1 = options.legacy_v1,
+    });
+    defer old_read.deinit();
+    const old = old_read.bytes;
     try checkpoint("enospc:stage");
     const slot = try activation.temporary(a, history);
     const stage = try childPath(a, slot, "store");
@@ -5973,7 +5975,7 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     defer gen.deinit();
     const id = (try fsopen.readOptional(a, fsopen.CWD, live ++ "/.qpk-previous", .{
         .source = .project,
-        .max_bytes = 4 * 1024 * 1024,
+        .max_bytes = manifest.lock_max_bytes,
     })) orelse return error.NoPreviousInstallation;
     if (!manifest.isSafeName(id) or !std.mem.startsWith(u8, id, "qpk-")) return error.PathEscape;
     const slot = try childPath(a, history, id);
@@ -5990,21 +5992,21 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
         else => return err,
     };
     if (stage_st == null) return error.PathEscape;
-    const bytes = (try fsopen.readOptional(a, slot_dir.fd, "lock", .{
-        .source = .walk,
-        .max_bytes = 4 * 1024 * 1024,
-    })) orelse return error.NoPreviousInstallation;
+    const slot_lock_display = try childPath(a, slot, "lock");
+    var slot_lock = try lock_reader.read(a, slot_dir.fd, "lock", slot_lock_display, lock_reader.policyFor(.rollback));
+    defer slot_lock.deinit(a);
+    if (!slot_lock.wasPresent()) return error.NoPreviousInstallation;
+    const bytes = slot_lock.bytes;
     const digest = try fsopen.readAlloc(a, slot_dir.fd, "digest", .{
         .source = .walk,
-        .max_bytes = 4 * 1024 * 1024,
+        .max_bytes = manifest.lock_max_bytes,
     });
     const expected_hex = try manifest.requireTreeDigestV2(std.mem.trim(u8, digest, " \t\r\n"), id);
     const actual = try sha256Path(allocator, stage);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
-    const lf = try manifest.Lockfile.parseFromYaml(a, bytes);
-    if (lf.sections.items.len > 1) {
+    if (slot_lock.lock.sections.items.len > 1) {
         var matched = false;
-        for (lf.sections.items) |*sec| {
+        for (slot_lock.lock.sections.items) |*sec| {
             verifyGenerationEntries(allocator, stage, sec.entries.items, null) catch continue;
             runtimeLibrariesEntries(allocator, stage, sec.entries.items, null, null) catch continue;
             matched = true;
@@ -6012,8 +6014,8 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
         }
         if (!matched) return error.HashMismatch;
     } else {
-        try verifyGeneration(allocator, stage, &lf);
-        try runtimeLibraries(allocator, stage, &lf, null);
+        try verifyGeneration(allocator, stage, &slot_lock.lock);
+        try runtimeLibraries(allocator, stage, &slot_lock.lock, null);
     }
     const pub_res = gen.publishWithHooks(
         stage,

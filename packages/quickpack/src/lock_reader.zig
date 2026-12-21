@@ -1,0 +1,302 @@
+//! Single owner for reading and parsing `quickpack.lock` across every `qpk` command.
+//!
+//! Enforces one error set, one diagnostic format per error, per-command missing-lock
+//! policy (D2), and one legacy v1/v2/v3 lockfile policy table (D1).
+const std = @import("std");
+const fsopen = @import("fsopen");
+const manifest = @import("manifest.zig");
+const Allocator = std.mem.Allocator;
+
+pub const Error = error{
+    OutOfMemory,
+    LockfileNotFound,
+    LockfileIsDirectory,
+    LockfileUnreadable,
+    LockfileMalformed,
+    LegacyLockfile,
+};
+
+pub const MissingPolicy = enum { empty, refuse };
+pub const LegacyPolicy = enum { allow, refuse };
+
+pub const Policy = struct {
+    command: []const u8,
+    missing: MissingPolicy,
+    missing_hint: []const u8 = "",
+    /// Policy for legacy v1/v2/v3 lockfiles (`lf.isLegacy()`).
+    legacy_v1: LegacyPolicy,
+};
+
+pub const Read = struct {
+    lock: manifest.Lockfile,
+    bytes: []u8,
+
+    pub fn deinit(self: *Read, a: Allocator) void {
+        self.lock.deinit();
+        if (self.bytes.len > 0) a.free(self.bytes);
+    }
+
+    pub fn wasPresent(self: *const Read) bool {
+        return self.bytes.len > 0;
+    }
+};
+
+pub const GenerationRead = struct {
+    lock: manifest.Lockfile,
+    bytes: ?[]const u8,
+
+    pub fn deinit(self: *GenerationRead) void {
+        self.lock.deinit();
+    }
+};
+
+pub const Command = enum {
+    install,
+    install_locked,
+    approve,
+    lock,
+    update,
+    add,
+    remove,
+    verify,
+    scan,
+    publish,
+    run,
+    tree,
+    why,
+    path,
+    list,
+    licenses,
+    notices,
+    patch_edit,
+    rollback,
+};
+
+/// Single policy table declaring each command's missing-lock policy (D2) and
+/// legacy v1/v2/v3 lockfile policy (D1).
+pub fn policyFor(cmd: Command) Policy {
+    return switch (cmd) {
+        .install => .{ .command = "qpk install", .missing = .empty, .legacy_v1 = .refuse },
+        .install_locked => .{ .command = "qpk install", .missing = .refuse, .legacy_v1 = .refuse },
+        .approve => .{ .command = "qpk approve", .missing = .empty, .legacy_v1 = .refuse },
+        .lock => .{ .command = "qpk lock", .missing = .empty, .legacy_v1 = .allow },
+        .update => .{ .command = "qpk update", .missing = .refuse, .legacy_v1 = .allow },
+        .add => .{ .command = "qpk add", .missing = .empty, .legacy_v1 = .refuse },
+        .remove => .{ .command = "qpk remove", .missing = .empty, .legacy_v1 = .refuse },
+        .verify => .{ .command = "qpk verify", .missing = .refuse, .missing_hint = " (run `qpk install` first)", .legacy_v1 = .refuse },
+        .scan => .{ .command = "qpk scan", .missing = .empty, .legacy_v1 = .refuse },
+        .publish => .{ .command = "qpk publish", .missing = .empty, .legacy_v1 = .refuse },
+        .run => .{ .command = "qpk run", .missing = .empty, .legacy_v1 = .refuse },
+        .tree => .{ .command = "qpk tree", .missing = .empty, .legacy_v1 = .allow },
+        .why => .{ .command = "qpk why", .missing = .empty, .legacy_v1 = .allow },
+        .path => .{ .command = "qpk path", .missing = .empty, .legacy_v1 = .allow },
+        .list => .{ .command = "qpk list", .missing = .empty, .legacy_v1 = .allow },
+        .licenses => .{ .command = "qpk licenses", .missing = .empty, .legacy_v1 = .allow },
+        .notices => .{ .command = "qpk notices", .missing = .empty, .legacy_v1 = .allow },
+        .patch_edit => .{ .command = "qpk patch edit", .missing = .refuse, .missing_hint = " (install the dependency first)", .legacy_v1 = .refuse },
+        .rollback => .{ .command = "qpk rollback", .missing = .empty, .legacy_v1 = .allow },
+    };
+}
+
+/// Refuses a legacy v1/v2/v3 `Lockfile` with `error.LegacyLockfile` and the single
+/// canonical diagnostic (silent when `command` is empty).
+pub fn requireCurrentVersion(lf: *const manifest.Lockfile, command: []const u8, display: []const u8) error{LegacyLockfile}!void {
+    const ver = lf.legacy_version orelse return;
+    if (command.len > 0) {
+        std.debug.print("{s}: {s}: legacy v{d} lockfile; run `qpk lock` to migrate the v{d} lock\n", .{
+            command,
+            display,
+            ver,
+            ver,
+        });
+    }
+    return error.LegacyLockfile;
+}
+
+fn mapReadError(
+    a: Allocator,
+    dir_fd: fsopen.Fd,
+    rel_path: []const u8,
+    display_path: []const u8,
+    command: []const u8,
+    err: fsopen.Error,
+) Error {
+    return switch (err) {
+        fsopen.Error.OutOfMemory => error.OutOfMemory,
+        fsopen.Error.NotRegular => {
+            const is_dir = (fsopen.statOptional(a, dir_fd, rel_path, .{
+                .source = .project,
+                .max_bytes = 0,
+            }, .directory) catch null) != null;
+            if (is_dir) {
+                if (command.len > 0) {
+                    std.debug.print("{s}: cannot read {s} (is a directory, expected a lockfile)\n", .{ command, display_path });
+                }
+                return error.LockfileIsDirectory;
+            }
+            if (command.len > 0) {
+                std.debug.print("{s}: cannot read {s} (unreadable: unexpected file type)\n", .{ command, display_path });
+            }
+            return error.LockfileUnreadable;
+        },
+        else => {
+            if (command.len > 0) {
+                std.debug.print("{s}: cannot read {s} (unreadable: {s})\n", .{ command, display_path, @errorName(err) });
+            }
+            return error.LockfileUnreadable;
+        },
+    };
+}
+
+fn parseBytesWithDisplay(a: Allocator, bytes: []const u8, display: []const u8, p: Policy) Error!manifest.Lockfile {
+    var lf = manifest.Lockfile.decodeForReader(a, bytes) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.LegacyLockfile) {
+            if (p.command.len > 0) {
+                std.debug.print("{s}: {s}: legacy lockfile encoding; run `qpk lock` to migrate\n", .{ p.command, display });
+            }
+            return error.LegacyLockfile;
+        }
+        if (p.command.len > 0) {
+            std.debug.print("{s}: malformed {s} ({s})\n", .{ p.command, display, @errorName(err) });
+        }
+        return error.LockfileMalformed;
+    };
+    errdefer lf.deinit();
+    if (p.legacy_v1 == .refuse) {
+        try requireCurrentVersion(&lf, p.command, display);
+    }
+    return lf;
+}
+
+/// Parses lockfile bytes (e.g. recovery or history payloads). Prints no diagnostic
+/// when `p.command` is empty.
+pub fn parseBytes(a: Allocator, bytes: []const u8, p: Policy) Error!manifest.Lockfile {
+    return parseBytesWithDisplay(a, bytes, manifest.LOCK_FILE, p);
+}
+
+/// Reads and parses a lockfile relative to `dir_fd` via `fsopen.readOptional`
+/// (`.project`, no symlinks below `dir_fd`, non-blocking, regular file only,
+/// bounded by `manifest.lock_max_bytes`).
+pub fn read(a: Allocator, dir_fd: fsopen.Fd, rel_path: []const u8, display: []const u8, p: Policy) Error!Read {
+    const bytes_opt = fsopen.readOptional(a, dir_fd, rel_path, .{
+        .source = .project,
+        .max_bytes = manifest.lock_max_bytes,
+    }) catch |err| {
+        return mapReadError(a, dir_fd, rel_path, display, p.command, err);
+    };
+    const bytes = bytes_opt orelse {
+        if (p.missing == .empty) {
+            return .{ .lock = manifest.Lockfile.init(a), .bytes = &.{} };
+        }
+        if (p.command.len > 0) {
+            std.debug.print("{s}: '{s}' not found{s}\n", .{ p.command, display, p.missing_hint });
+        }
+        return error.LockfileNotFound;
+    };
+    errdefer a.free(bytes);
+    const lock = try parseBytesWithDisplay(a, bytes, display, p);
+    return .{ .lock = lock, .bytes = bytes };
+}
+
+/// Maps an error from opening a lockfile's parent directory (used by `resolution.loadReader`).
+pub fn handleParentOpenError(a: Allocator, path: []const u8, p: Policy, err: fsopen.Error) Error!manifest.Lockfile {
+    return switch (err) {
+        fsopen.Error.OutOfMemory => error.OutOfMemory,
+        fsopen.Error.NotFound => {
+            if (p.missing == .empty) return manifest.Lockfile.init(a);
+            if (p.command.len > 0) {
+                std.debug.print("{s}: '{s}' not found{s}\n", .{ p.command, path, p.missing_hint });
+            }
+            return error.LockfileNotFound;
+        },
+        else => {
+            if (p.command.len > 0) {
+                std.debug.print("{s}: cannot read {s} (unreadable: {s})\n", .{ p.command, path, @errorName(err) });
+            }
+            return error.LockfileUnreadable;
+        },
+    };
+}
+
+/// Parses the project lock bytes already recovered and read by `Generation.open`
+/// or `Generation.openScanView`, returning both the parsed `Lockfile` and the
+/// borrowed raw bytes slice (`null` when the lockfile was absent).
+pub fn readFromGenerationWithBytes(a: Allocator, source: anytype, p: Policy) Error!GenerationRead {
+    const path = source.cfg.external_target orelse manifest.LOCK_FILE;
+    const bytes_opt = source.lock() catch |err| {
+        return mapReadError(a, source.cfg.anchor_fd, path, path, p.command, err);
+    };
+    const bytes = bytes_opt orelse {
+        if (p.missing == .empty) {
+            return .{ .lock = manifest.Lockfile.init(a), .bytes = null };
+        }
+        if (p.command.len > 0) {
+            std.debug.print("{s}: '{s}' not found{s}\n", .{ p.command, path, p.missing_hint });
+        }
+        return error.LockfileNotFound;
+    };
+    const lock = try parseBytesWithDisplay(a, bytes, path, p);
+    return .{ .lock = lock, .bytes = bytes };
+}
+
+/// Parses the project lock bytes already recovered and read by `Generation.open`
+/// or `Generation.openScanView`.
+pub fn readFromGeneration(a: Allocator, source: anytype, p: Policy) Error!manifest.Lockfile {
+    const res = try readFromGenerationWithBytes(a, source, p);
+    return res.lock;
+}
+
+test "lock_reader: parseBytes respects legacy_v1 policy and silent command" {
+    const a = std.testing.allocator;
+    const v1 = "version: 1\npackages: {}\n";
+    const v2 = "version: 2\nresolution: null\npackages: {}\n";
+    const v3 = "version: 3\nresolution: null\npackages: {}\n";
+    const v4 = "version: 4\nsections: {}\n";
+
+    try std.testing.expectError(error.LegacyLockfile, parseBytes(a, v1, .{
+        .command = "",
+        .missing = .empty,
+        .legacy_v1 = .refuse,
+    }));
+    try std.testing.expectError(error.LegacyLockfile, parseBytes(a, v2, .{
+        .command = "",
+        .missing = .empty,
+        .legacy_v1 = .refuse,
+    }));
+    try std.testing.expectError(error.LegacyLockfile, parseBytes(a, v3, .{
+        .command = "",
+        .missing = .empty,
+        .legacy_v1 = .refuse,
+    }));
+
+    var lf_v1 = try parseBytes(a, v1, .{
+        .command = "",
+        .missing = .empty,
+        .legacy_v1 = .allow,
+    });
+    defer lf_v1.deinit();
+    try std.testing.expectEqual(@as(?u8, 1), lf_v1.legacy_version);
+
+    var lf_v3 = try parseBytes(a, v3, .{
+        .command = "",
+        .missing = .empty,
+        .legacy_v1 = .allow,
+    });
+    defer lf_v3.deinit();
+    try std.testing.expectEqual(@as(?u8, 3), lf_v3.legacy_version);
+
+    var lf_v4 = try parseBytes(a, v4, .{
+        .command = "",
+        .missing = .empty,
+        .legacy_v1 = .refuse,
+    });
+    defer lf_v4.deinit();
+    try std.testing.expect(!lf_v4.isLegacy());
+
+    try std.testing.expectError(error.LockfileMalformed, parseBytes(a, "version: 99\npackages: {}\n", .{
+        .command = "",
+        .missing = .empty,
+        .legacy_v1 = .allow,
+    }));
+}

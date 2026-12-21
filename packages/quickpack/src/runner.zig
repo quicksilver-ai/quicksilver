@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const declaration = @import("declaration.zig");
+const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runtime_mod = @import("runtime.zig");
@@ -268,12 +269,8 @@ fn runScriptImpl(
     try output_keys.writeTo(allocator, &env);
 
     if (lock_check) |lc| {
-        var lf = try resolution.parseFromGeneration(allocator, &gen, "qpk run", true, "");
+        var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.run));
         defer lf.deinit();
-        if (lf.isLegacy()) {
-            std.debug.print("qpk run: legacy v{d} lockfile cannot be used; run `qpk lock` to migrate\n", .{lf.legacy_version.?});
-            return error.LegacyLockfile;
-        }
         if (lf.sections.items.len > 0 or lf.entries.items.len > 0 or lf.resolution != null) {
             const fm = try resolution.checkFingerprint(
                 &lf,

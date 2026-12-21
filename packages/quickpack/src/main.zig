@@ -7,6 +7,7 @@ const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 const qsenv = @import("qsenv");
 const declaration = @import("declaration.zig");
+const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runner = @import("runner.zig");
@@ -289,13 +290,8 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     // Fail closed on legacy v1/v2 lockfiles before editing quickpack.yaml.
     {
-        const resolution = @import("resolution.zig");
-        var existing_lock = try resolution.parseFromGeneration(allocator, &gen, "qpk add", true, "");
-        defer existing_lock.deinit();
-        if (existing_lock.isLegacy()) {
-            std.debug.print("qpk add: legacy v{d} lockfile cannot be used; run `qpk lock` to migrate\n", .{existing_lock.legacy_version.?});
-            return error.LegacyLockfile;
-        }
+        var existing_lock = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.add));
+        existing_lock.deinit();
     }
 
     const dep_name = try allocator.dupe(u8, dep.name);
@@ -338,12 +334,8 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const proposed = try m.serialize(allocator);
     defer allocator.free(proposed);
     const resolution = @import("resolution.zig");
-    var lock = try resolution.parseFromGeneration(allocator, &gen, "qpk", true, "");
+    var lock = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.remove));
     defer lock.deinit();
-    if (lock.isLegacy()) {
-        std.debug.print("qpk remove: legacy v{d} lockfile cannot be used; run `qpk lock` to migrate\n", .{lock.legacy_version.?});
-        return error.LegacyLockfile;
-    }
     var has_dep_in_lock = lock.findEntry(dep_name) != null;
     if (!has_dep_in_lock) {
         for (lock.sections.items) |*sec| {
@@ -499,15 +491,15 @@ fn runInstallWithGen(
     if (request != null and (allow_builds or frozen or offline or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
     const locked_mode = frozen or offline;
     if (locked_mode and (allow_update or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
-    var lf = try resolution.parseFromGeneration(allocator, gen, "qpk", !(locked_mode or allow_update), "");
+    const reader_cmd: lock_reader.Command = switch (mode) {
+        .install => if (request != null) .approve else if (locked_mode) .install_locked else .install,
+        .lock => .lock,
+        .update => .update,
+        .resolve_add => .add,
+    };
+    const lock_policy = lock_reader.policyFor(reader_cmd);
+    var lf = try lock_reader.readFromGeneration(allocator, gen, lock_policy);
     defer lf.deinit();
-    if (lf.isLegacy() and (mode == .install or mode == .resolve_add)) {
-        std.debug.print("qpk: legacy v{d} lockfile cannot be used with {s}; run `qpk lock` to migrate\n", .{
-            lf.legacy_version.?,
-            if (mode == .resolve_add) "add" else "install",
-        });
-        return error.LegacyLockfile;
-    }
 
     var owned_m: ?manifest.Manifest = if (preloaded_m == null) try parseManifestFromGen(allocator, gen) else null;
     defer if (owned_m) |*om| om.deinit();
@@ -614,6 +606,7 @@ fn runInstallWithGen(
             .tool_env = ctx.cli_env.toolEnv(),
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = ctx.cli_env.buildPath(),
+            .legacy_v1 = lock_policy.legacy_v1,
         },
     );
 
@@ -886,12 +879,8 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer gen.deinit();
 
     const resolution = @import("resolution.zig");
-    var lf = try resolution.parseFromGeneration(allocator, &gen, "qpk verify", false, " (run `qpk install` first)");
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.verify));
     defer lf.deinit();
-    if (lf.isLegacy()) {
-        std.debug.print("qpk verify: legacy v{d} lockfile; run `qpk lock` to migrate\n", .{lf.legacy_version.?});
-        return error.LegacyLockfile;
-    }
 
     if (lf.sections.items.len == 0) {
         std.debug.print("qpk verify: FAIL '{s}' has no locked packages\n", .{manifest.LOCK_FILE});
@@ -1121,8 +1110,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     else
         null;
 
-    const resolution = @import("resolution.zig");
-    var lf = try resolution.parseFromGeneration(allocator, &gen, "qpk licenses", true, "");
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.licenses));
     defer lf.deinit();
 
     const entries = activeLockEntries(allocator, io, &lf, if (m_opt) |*m| m else null);
@@ -1214,8 +1202,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
-    const resolution = @import("resolution.zig");
-    var lf = try resolution.parseFromGeneration(allocator, &gen, "qpk notices", true, "");
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.notices));
     defer lf.deinit();
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
@@ -1587,7 +1574,7 @@ fn validatePublishPackage(
     const lock_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ validate_dir, manifest.LOCK_FILE });
     defer allocator.free(lock_path);
     const resolution = @import("resolution.zig");
-    var lf = try resolution.loadReader(allocator, io, lock_path, "qpk publish", true, "");
+    var lf = try resolution.loadReader(allocator, io, lock_path, lock_reader.policyFor(.publish));
     defer lf.deinit();
     try fetcher.validatePublishLock(allocator, &m, &lf);
 
@@ -1987,8 +1974,7 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var rc = try resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
-    const resolution = @import("resolution.zig");
-    var lf = try resolution.parseFromGeneration(allocator, &gen, "qpk list", true, "");
+    var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.list));
     defer lf.deinit();
 
     std.debug.print("Package: {s}@{s}\n", .{ m.name, m.version });
@@ -2293,8 +2279,6 @@ fn buildScanTrust(
     store_root_path: []const u8,
     shared_view: ?*const activation.ScanView,
 ) !ScanStoreTrust {
-    const resolution = @import("resolution.zig");
-
     var out: ScanStoreTrust = .{};
     errdefer out.deinit(gpa);
 
@@ -2314,16 +2298,13 @@ fn buildScanTrust(
         store_accessible = false;
     };
 
-    const lock_opt = active_view.lock() catch |err| {
-        // Delegate to `parseFromGeneration` so exact lock diagnostics and errors are emitted.
-        _ = try resolution.parseFromGeneration(gpa, active_view, "qpk scan", false, "");
-        return err;
-    };
-    if (lock_opt == null) {
+    var lock_read = try lock_reader.readFromGenerationWithBytes(gpa, active_view, lock_reader.policyFor(.scan));
+    if (lock_read.bytes == null) {
+        lock_read.deinit();
         std.debug.print("qpk scan: store verification skipped (no lockfile); trusting no store binaries\n", .{});
         return out;
     }
-    out.lockfile = try resolution.parseFromGeneration(gpa, active_view, "qpk scan", false, "");
+    out.lockfile = lock_read.lock;
     if (!store_accessible) return out;
 
     const lf = &out.lockfile.?;
@@ -2565,10 +2546,7 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
     const dep = parsed.positional(0).?;
     const target_or_path = parsed.positional(1);
     if (!manifest.isSafeName(dep)) return error.InvalidArgs;
-    var gen = fetcher.openGeneration(ctx.gpa, ctx.io) catch |err| switch (err) {
-        error.PathEscape => return error.InvalidPath,
-        else => return err,
-    };
+    var gen = try fetcher.openGeneration(ctx.gpa, ctx.io);
     defer gen.deinit();
     var project = try parseManifestFromGen(ctx.gpa, &gen);
     defer project.deinit();
