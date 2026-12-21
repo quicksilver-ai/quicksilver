@@ -39,23 +39,13 @@ pub const StreamOptions = struct {
     include_usage: bool = false,
 };
 
-pub const SamplingDefaults = struct {
-    temperature: f32 = 1.0,
-    top_p: f32 = 1.0,
-    top_k: u32 = 0,
-    min_p: f32 = 0.0,
-    presence_penalty: f32 = 0.0,
-    frequency_penalty: f32 = 0.0,
-    repetition_penalty: f32 = 1.0,
-};
-
 pub const GenConfigError = error{
     InvalidJson,
     InvalidValue,
 };
 
 pub const SamplingParams = struct {
-    defaults: SamplingDefaults = .{},
+    defaults: qe.Sampling = .{},
     seed: ?u64 = null,
     stops: []const []const u8 = &.{},
     logit_bias: []const qe.Bias = &.{},
@@ -347,7 +337,7 @@ pub fn parsePositiveMaxTokens(root: std.json.ObjectMap, comptime field_name: []c
 pub fn parseSamplingDefaultsFields(
     root: std.json.ObjectMap,
     vocab_size: u32,
-    out: *SamplingDefaults,
+    out: *qe.Sampling,
 ) ?ErrorResponse {
     // temperature
     if (root.get("temperature")) |v| {
@@ -475,27 +465,19 @@ pub fn parseSamplingDefaultsFields(
                 .err_type = "invalid_request_error",
                 .param = "repetition_penalty",
             };
-            out.repetition_penalty = p;
+            out.repeat_penalty = p;
         }
     }
     return null;
 }
 
-/// Check whether startup `SamplingDefaults` require a capability not declared by `caps`
-/// (e.g. non-neutral penalties on an engine without `Caps.penalties`).
-pub fn checkDefaultsAgainstCaps(caps: qe.Caps, defaults: SamplingDefaults) ?qe.Verdict {
+/// Check whether startup sampling defaults (`qe.Sampling`) require a capability not
+/// declared by `caps` (e.g. non-neutral penalties on an engine without `Caps.penalties`).
+pub fn checkDefaultsAgainstCaps(caps: qe.Caps, defaults: qe.Sampling) ?qe.Verdict {
     const probe_req: qe.Request = .{
         .prompt = .{},
         .max_tokens = 1,
-        .sampling = .{
-            .temperature = defaults.temperature,
-            .top_p = defaults.top_p,
-            .top_k = defaults.top_k,
-            .min_p = defaults.min_p,
-            .repeat_penalty = defaults.repetition_penalty,
-            .frequency_penalty = defaults.frequency_penalty,
-            .presence_penalty = defaults.presence_penalty,
-        },
+        .sampling = defaults,
     };
     return qe.refusal(caps, qe.needs(&probe_req));
 }
@@ -509,14 +491,14 @@ pub const PartialSamplingDefaults = struct {
     frequency_penalty: ?f32 = null,
     repetition_penalty: ?f32 = null,
 
-    pub fn applyTo(self: PartialSamplingDefaults, out: *SamplingDefaults) void {
+    pub fn applyTo(self: PartialSamplingDefaults, out: *qe.Sampling) void {
         if (self.temperature) |v| out.temperature = v;
         if (self.top_p) |v| out.top_p = v;
         if (self.top_k) |v| out.top_k = v;
         if (self.min_p) |v| out.min_p = v;
         if (self.presence_penalty) |v| out.presence_penalty = v;
         if (self.frequency_penalty) |v| out.frequency_penalty = v;
-        if (self.repetition_penalty) |v| out.repetition_penalty = v;
+        if (self.repetition_penalty) |v| out.repeat_penalty = v;
     }
 };
 
@@ -539,7 +521,7 @@ pub fn parseGenerationConfigPartialJson(
         else => return error.InvalidJson,
     };
 
-    var validated: SamplingDefaults = .{};
+    var validated: qe.Sampling = .{};
     if (parseSamplingDefaultsFields(root, vocab_size, &validated)) |err_resp| {
         if (bad_param_out) |p| p.* = err_resp.param;
         return error.InvalidValue;
@@ -565,7 +547,7 @@ pub fn parseGenerationConfigPartialJson(
         out.frequency_penalty = validated.frequency_penalty;
     };
     if (root.get("repetition_penalty")) |v| if (v != .null) {
-        out.repetition_penalty = validated.repetition_penalty;
+        out.repetition_penalty = validated.repeat_penalty;
     };
 
     if (root.get("do_sample")) |v| {
@@ -583,15 +565,15 @@ pub fn parseGenerationConfigPartialJson(
     return out;
 }
 
-/// Parse HuggingFace `generation_config.json` bytes into validated `SamplingDefaults`.
+/// Parse HuggingFace `generation_config.json` bytes into validated `qe.Sampling`.
 pub fn parseGenerationConfigJson(
     arena: Allocator,
     json_bytes: []const u8,
     vocab_size: u32,
     bad_param_out: ?*?[]const u8,
-) (GenConfigError || Allocator.Error)!SamplingDefaults {
+) (GenConfigError || Allocator.Error)!qe.Sampling {
     const partial = try parseGenerationConfigPartialJson(arena, json_bytes, vocab_size, bad_param_out);
-    var out: SamplingDefaults = .{};
+    var out: qe.Sampling = .{};
     partial.applyTo(&out);
     return out;
 }
@@ -631,9 +613,9 @@ pub fn loadGenerationConfig(
     model_dir: []const u8,
     vocab_size: u32,
     bad_param_out: ?*?[]const u8,
-) !SamplingDefaults {
+) !qe.Sampling {
     const partial = try loadGenerationConfigPartial(allocator, model_dir, vocab_size, bad_param_out);
-    var out: SamplingDefaults = .{};
+    var out: qe.Sampling = .{};
     partial.applyTo(&out);
     return out;
 }
@@ -647,7 +629,7 @@ pub fn parseSamplingParams(
     arena: Allocator,
     root: std.json.ObjectMap,
     vocab_size: u32,
-    defaults: SamplingDefaults,
+    defaults: qe.Sampling,
 ) Allocator.Error!ParseSamplingResult {
     var out: SamplingParams = .{ .defaults = defaults };
     if (parseSamplingDefaultsFields(root, vocab_size, &out.defaults)) |err| {
@@ -835,7 +817,7 @@ pub fn parseCompletionRequest(
     body: []const u8,
     served_model: []const u8,
     vocab_size: u32,
-    defaults: SamplingDefaults,
+    defaults: qe.Sampling,
 ) Allocator.Error!ParseCompletionResult {
     const root = switch (parseJsonObject(arena, body)) {
         .ok => |obj| obj,
@@ -1095,21 +1077,15 @@ pub const ActiveGeneration = struct {
             .code = "context_length_exceeded",
         } };
 
+        var qe_sampling = sampling.defaults;
+        qe_sampling.seed = sampling.seed orelse 0;
+        qe_sampling.seeded = sampling.seed != null;
+        qe_sampling.logit_bias = qe.span(qe.Bias, sampling.logit_bias);
+
         const qe_req: qe.Request = .{
             .prompt = qe.span(u32, prompt_tokens),
             .max_tokens = max_tokens,
-            .sampling = .{
-                .temperature = sampling.defaults.temperature,
-                .top_p = sampling.defaults.top_p,
-                .top_k = sampling.defaults.top_k,
-                .min_p = sampling.defaults.min_p,
-                .seed = sampling.seed orelse 0,
-                .seeded = sampling.seed != null,
-                .repeat_penalty = sampling.defaults.repetition_penalty,
-                .frequency_penalty = sampling.defaults.frequency_penalty,
-                .presence_penalty = sampling.defaults.presence_penalty,
-                .logit_bias = qe.span(qe.Bias, sampling.logit_bias),
-            },
+            .sampling = qe_sampling,
             .eos = host.info.eos,
             .logprobs = req_logprobs,
             .cache = cache,
@@ -1626,7 +1602,7 @@ pub fn handleCompletions(
     host: *engine_host.EngineHost,
     tok: *const tokenizer.Tokenizer,
     body: []const u8,
-    defaults: SamplingDefaults,
+    defaults: qe.Sampling,
     tracker: ?InflightTracker,
     diag_ctx: DiagContext,
 ) void {
