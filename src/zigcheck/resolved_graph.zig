@@ -65,8 +65,10 @@ const ImportWalker = struct {
                             defer self.allocator.free(imp_str);
                             if (std.mem.endsWith(u8, imp_str, ".zig")) {
                                 const resolved = try resolveImportTarget(self.allocator, self.io, self.file_dir, imp_str);
-                                errdefer self.allocator.free(resolved);
-                                try self.edges.all.append(self.allocator, resolved);
+                                self.edges.all.append(self.allocator, resolved) catch |e| {
+                                    self.allocator.free(resolved);
+                                    return e;
+                                };
                                 if (!self.in_test) {
                                     const copy = try self.allocator.dupe(u8, resolved);
                                     errdefer self.allocator.free(copy);
