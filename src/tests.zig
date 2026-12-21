@@ -8504,43 +8504,129 @@ test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariant
     try std.testing.expect(!oc.isWriteInputSlot(mask, 35));
 }
 
-test "custom_kernel: WriteSet.resolve and checkDeclared invariants (#875)" {
+test "custom_kernel: CbC reflection encoder invariants (written_slots OR, null refusal, inline refusal) (#875)" {
     const ck = qs.custom_kernel;
+    const oc = qs.op_contract;
     var dummy_a: u8 = 0;
     var dummy_b: u8 = 0;
+    var dummy_out: u8 = 0;
     var inline_val: u32 = 42;
-    const inputs = [_]qs.Tensor{
-        .{ .mtl_buf = @ptrCast(&dummy_a), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
-        .{ .mtl_buf = null, .inline_ptr = @ptrCast(&inline_val), .dtype = .uint32, .ndim = 1, .shape = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
-        .{ .mtl_buf = @ptrCast(&dummy_b), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
-    };
+    const t_a: qs.Tensor = .{ .mtl_buf = @ptrCast(&dummy_a), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
+    const t_b: qs.Tensor = .{ .mtl_buf = @ptrCast(&dummy_b), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
+    const t_inline: qs.Tensor = .{ .mtl_buf = null, .inline_ptr = @ptrCast(&inline_val), .dtype = .uint32, .ndim = 1, .shape = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
+    const t_out: qs.Tensor = .{ .mtl_buf = @ptrCast(&dummy_out), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
 
-    // Undeclared marks every mutable buffer-bound input, skipping inline (slot 1) and immutable (slot 2).
-    const ws_undef = ck.WriteSet.resolve(null, &inputs, 1 << 2);
-    try std.testing.expectEqual(ck.WriteSet.Basis.undeclared, ws_undef.basis);
-    try std.testing.expectEqual(@as(u32, 1 << 0), ws_undef.may_write);
-    try std.testing.expect(ws_undef.isWritten(0));
-    try std.testing.expect(!ws_undef.isWritten(1));
-    try std.testing.expect(!ws_undef.isWritten(2));
-    try std.testing.expect((ws_undef.may_write & 0x8000_0000) == 0);
+    // checkDeclaredWriteInputs refuses out-of-range bits and bit 31.
+    try ck.checkDeclaredWriteInputs(0, 3);
+    try ck.checkDeclaredWriteInputs((1 << 0) | (1 << 2), 3);
+    try std.testing.expectError(qs.Error.InvalidShape, ck.checkDeclaredWriteInputs(1 << 3, 3));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.checkDeclaredWriteInputs(0x8000_0000, 3));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.checkDeclaredWriteInputs(0xFFFF_FFFF, 3));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.checkDeclaredWriteInputs(1, 0));
 
-    // Undeclared with immutable == 0 marks both buffer-bound slots (0 and 2), still skipping inline slot 1.
-    const ws_undef_all = ck.WriteSet.resolve(null, &inputs, 0);
-    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 2)), ws_undef_all.may_write);
+    const vt = qs.backend.stubVTable(.metal);
+    const ck_kid = oc.kernelId(oc.CUSTOM_KERNEL_FAMILY_NAME);
 
-    // Declared passes through exact bitmask within input count and never sets bit 31.
-    try ck.WriteSet.checkDeclared(0, inputs.len);
-    try ck.WriteSet.checkDeclared((1 << 0) | (1 << 2), inputs.len);
-    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(1 << 3, inputs.len));
-    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(0x8000_0000, inputs.len));
-    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(0xFFFF_FFFF, inputs.len));
-    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(1, 0));
+    // 1. Custom-kernel pipeline without reflection (`written_slots == null`) is refused on record.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var rec: qs.Encoder = .{ .vt = &vt, .raw = null };
+        try rec.attachRecorder(&graph);
+        const pso_no_refl: qs.Pipeline = .{
+            .vt = &vt,
+            .raw = @ptrFromInt(0x101),
+            .max_tg_threads = 256,
+            .simd_width = 32,
+            .static_tg_memory_bytes = 0,
+            .written_slots = null,
+            .math_mode = .fast,
+            .kernel_id = ck_kid,
+        };
+        rec.setPipeline(pso_no_refl);
+        try rec.setTensorReadOnly(t_a, 0);
+        try rec.setTensor(t_out, 1);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.dispatchThreads(.{ 4, 1, 1 }, .{ 4, 1, 1 }));
+        try std.testing.expectEqual(@as(usize, 0), graph.cmds.items.len);
+    }
 
-    const ws_decl = ck.WriteSet.resolve(1 << 2, &inputs, 1 << 2);
-    try std.testing.expectEqual(ck.WriteSet.Basis.declared, ws_decl.basis);
-    try std.testing.expectEqual(@as(u32, 1 << 2), ws_decl.may_write);
-    try std.testing.expect(!ws_decl.isWritten(0));
-    try std.testing.expect(ws_decl.isWritten(2));
+    // 2. Inline bind (`setBytes` or `inline_ptr`) of a reflected written slot is refused at bind time.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var rec: qs.Encoder = .{ .vt = &vt, .raw = null };
+        try rec.attachRecorder(&graph);
+        const pso_w0: qs.Pipeline = .{
+            .vt = &vt,
+            .raw = @ptrFromInt(0x102),
+            .max_tg_threads = 256,
+            .simd_width = 32,
+            .static_tg_memory_bytes = 0,
+            .written_slots = (1 << 0) | (1 << 2),
+            .math_mode = .fast,
+            .kernel_id = ck_kid,
+        };
+        rec.setPipeline(pso_w0);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.setBytes(&inline_val, @sizeOf(u32), 0));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.setTensorReadOnly(t_inline, 0));
+        // Slot 1 is NOT in `written_slots`, so inline bind at slot 1 succeeds.
+        try rec.setBytes(&inline_val, @sizeOf(u32), 1);
+    }
+
+    // 3. Recorded `is_write = caller_flag OR written_slots bit`: a caller that binds slot 0
+    //    read-only still gets `is_write = true` when reflection reports slot 0 writable, and a
+    //    caller that binds slot 1 writable keeps `is_write = true` (OR never lowers).
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var rec: qs.Encoder = .{ .vt = &vt, .raw = null };
+        try rec.attachRecorder(&graph);
+        const pso_refl: qs.Pipeline = .{
+            .vt = &vt,
+            .raw = @ptrFromInt(0x103),
+            .max_tg_threads = 256,
+            .simd_width = 32,
+            .static_tg_memory_bytes = 0,
+            .written_slots = (1 << 0) | (1 << 3),
+            .math_mode = .fast,
+            .kernel_id = ck_kid,
+        };
+        rec.setPipeline(pso_refl);
+        try rec.setTensorReadOnly(t_a, 0); // reflected writable -> upgraded to true
+        try rec.setTensor(t_b, 1); // caller writable, reflected ro -> stays true
+        try rec.setTensorReadOnly(t_b, 2); // both ro -> false
+        try rec.setTensor(t_out, 3); // both writable -> true
+        try rec.dispatchThreads(.{ 4, 1, 1 }, .{ 4, 1, 1 });
+        try std.testing.expectEqual(@as(usize, 4), graph.bindings.items.len);
+        try std.testing.expect(graph.bindings.items[0].is_write);
+        try std.testing.expect(graph.bindings.items[1].is_write);
+        try std.testing.expect(!graph.bindings.items[2].is_write);
+        try std.testing.expect(graph.bindings.items[3].is_write);
+    }
+
+    // 4. Dispatch-time guard isolation (`checkCustomKernelDispatchAllowed`): binding inline bytes
+    //    at slot 0 BEFORE switching to a `qs_ck_*` pipeline whose reflected `written_slots`
+    //    includes slot 0 passes the bind-time check and MUST be refused at dispatch time.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var rec: qs.Encoder = .{ .vt = &vt, .raw = null };
+        try rec.attachRecorder(&graph);
+        try rec.setBytes(&inline_val, @sizeOf(u32), 0);
+        const pso_w0: qs.Pipeline = .{
+            .vt = &vt,
+            .raw = @ptrFromInt(0x104),
+            .max_tg_threads = 256,
+            .simd_width = 32,
+            .static_tg_memory_bytes = 0,
+            .written_slots = (1 << 0),
+            .math_mode = .fast,
+            .kernel_id = ck_kid,
+        };
+        rec.setPipeline(pso_w0);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.dispatchThreads(.{ 4, 1, 1 }, .{ 4, 1, 1 }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 4, 1, 1 }));
+    }
 }
 
 test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propagation, and late deinit (Rev 2.8 §3.3)" {

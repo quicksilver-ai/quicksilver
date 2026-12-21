@@ -5,17 +5,22 @@
 //! directly onto an active `Encoder` with zero heap allocations.
 
 const std = @import("std");
+const qs_image_opts = @import("qs_image_opts");
 const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const hal = @import("backend/backend.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
+const custom_kernel = @import("custom_kernel.zig");
 const arena_mod = @import("arena.zig");
 const Error = types.Error;
 const Pipeline = device.Pipeline;
 const Tensor = types.Tensor;
 const Encoder = encoder.Encoder;
 const Arena = arena_mod.Arena;
+
+const VERIFY_READONLY_INPUTS: bool = qs_image_opts.verify_readonly_inputs;
+const CUSTOM_KERNEL_ID: u64 = op_contract.kernelId(op_contract.CUSTOM_KERNEL_FAMILY_NAME);
 
 pub const ArenaAlloc = struct {
     old_off: usize,
@@ -75,6 +80,9 @@ pub const SlotBinding = struct {
     /// that alias overlapping slices of the same host allocation (`#1022`).
     host_lo: usize = 0,
     host_hi: usize = 0,
+    verify_span_bytes: usize = 0,
+    verify_name_off: u32 = 0,
+    verify_name_len: u16 = 0,
 };
 
 /// Single-owner alias record saved by `scheduleConcurrentGraphWithPatchBufs` so
@@ -508,48 +516,50 @@ pub const ReplayGraph = struct {
                 }
             }
         }
-        if (self.baked_valid and
-            enc.raw != null and
-            enc.recorder == null and
-            enc.vt.encReplayBatch != null and
-            self.baked_vt == enc.vt and
-            self.baked_cmds.items.len == self.cmds.items.len and
-            self.baked_binds.items.len == self.bindings.items.len and
-            patch_tensors.len <= 512)
-        {
-            var c_patches: [512]hal.ReplayPatchTensor = undefined;
-            var all_buf_patches = true;
-            for (patch_tensors, 0..) |pt, i| {
-                if (pt.mtl_buf == null) {
-                    all_buf_patches = false;
-                    break;
+        if (comptime !VERIFY_READONLY_INPUTS) {
+            if (self.baked_valid and
+                enc.raw != null and
+                enc.recorder == null and
+                enc.vt.encReplayBatch != null and
+                self.baked_vt == enc.vt and
+                self.baked_cmds.items.len == self.cmds.items.len and
+                self.baked_binds.items.len == self.bindings.items.len and
+                patch_tensors.len <= 512)
+            {
+                var c_patches: [512]hal.ReplayPatchTensor = undefined;
+                var all_buf_patches = true;
+                for (patch_tensors, 0..) |pt, i| {
+                    if (pt.mtl_buf == null) {
+                        all_buf_patches = false;
+                        break;
+                    }
+                    c_patches[i] = .{ .mtl_buf = pt.mtl_buf, .byte_offset = pt.byte_offset };
                 }
-                c_patches[i] = .{ .mtl_buf = pt.mtl_buf, .byte_offset = pt.byte_offset };
-            }
-            if (all_buf_patches) {
-                enc.prepareDirectRawEncode();
-                defer enc.invalidateCachedState();
-                const replay_batch_fn = enc.vt.encReplayBatch.?;
-                const mode_u8: u8 = switch (barrier_mode) {
-                    .scheduled => 0,
-                    .none => 1,
-                    .every_cmd => 2,
-                };
-                try replay_batch_fn(
-                    enc.raw.?,
-                    self.baked_cmds.items.ptr,
-                    @intCast(self.baked_cmds.items.len),
-                    self.baked_binds.items.ptr,
-                    @intCast(self.baked_binds.items.len),
-                    if (self.bytes_pool.items.len > 0) self.bytes_pool.items.ptr else null,
-                    self.bytes_pool.items.len,
-                    if (patch_tensors.len > 0) &c_patches else null,
-                    @intCast(patch_tensors.len),
-                    mode_u8,
-                );
-                enc.current_max_tg = self.baked_last_max_tg;
-                enc.dispatch_count += @intCast(self.baked_cmds.items.len);
-                return;
+                if (all_buf_patches) {
+                    enc.prepareDirectRawEncode();
+                    defer enc.invalidateCachedState();
+                    const replay_batch_fn = enc.vt.encReplayBatch.?;
+                    const mode_u8: u8 = switch (barrier_mode) {
+                        .scheduled => 0,
+                        .none => 1,
+                        .every_cmd => 2,
+                    };
+                    try replay_batch_fn(
+                        enc.raw.?,
+                        self.baked_cmds.items.ptr,
+                        @intCast(self.baked_cmds.items.len),
+                        self.baked_binds.items.ptr,
+                        @intCast(self.baked_binds.items.len),
+                        if (self.bytes_pool.items.len > 0) self.bytes_pool.items.ptr else null,
+                        self.bytes_pool.items.len,
+                        if (patch_tensors.len > 0) &c_patches else null,
+                        @intCast(patch_tensors.len),
+                        mode_u8,
+                    );
+                    enc.current_max_tg = self.baked_last_max_tg;
+                    enc.dispatch_count += @intCast(self.baked_cmds.items.len);
+                    return;
+                }
             }
         }
 
@@ -557,6 +567,13 @@ pub const ReplayGraph = struct {
         var last_pso_raw: ?*anyopaque = null;
         for (self.cmds.items, 0..) |cmd, ci| {
             if (cmd.pso.vt != enc.vt) return Error.UnsupportedOperation;
+            if (comptime VERIFY_READONLY_INPUTS) {
+                if (enc.raw != null and enc.recorder == null and cmd.pso.kernel_id == CUSTOM_KERNEL_ID) {
+                    try self.replayVerifiedCustomCmd(enc, cmd, patch_tensors);
+                    last_pso_raw = null;
+                    continue;
+                }
+            }
             const do_barrier = switch (barrier_mode) {
                 .scheduled => cmd.barrier_before,
                 .none => false,
@@ -1045,6 +1062,129 @@ pub const ReplayGraph = struct {
             };
         }
     };
+
+    fn replayVerifiedCustomCmd(
+        self: *const ReplayGraph,
+        enc: *Encoder,
+        cmd: DispatchCmd,
+        patch_tensors: []const Tensor,
+    ) Error!void {
+        const ws = cmd.pso.written_slots orelse return Error.UnsupportedOperation;
+        const start = cmd.binding_start;
+        const end = start + cmd.binding_count;
+
+        var vbinds: [types.MAX_METAL_BUFFERS]custom_kernel.VerifyBinding = undefined;
+        var n_vbinds: usize = 0;
+
+        for (self.bindings.items[start..end]) |b| {
+            if (b.slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
+            const reflected_write = (ws & (@as(u32, 1) << @as(u5, @intCast(b.slot)))) != 0;
+            const eff_write = b.is_write or reflected_write;
+            const nm: []const u8 = if (b.verify_name_len > 0)
+                self.bytes_pool.items[b.verify_name_off .. b.verify_name_off + b.verify_name_len]
+            else
+                "";
+
+            switch (b.kind) {
+                .inline_bytes => {
+                    if (reflected_write) return Error.UnsupportedOperation;
+                },
+                .buffer => {
+                    const mb = b.mtl_buf.?;
+                    const span_len: usize = if (b.verify_span_bytes > 0)
+                        b.verify_span_bytes
+                    else if (eff_write)
+                        custom_kernel.metalBufferLenForVerify(mb) -| b.offset_or_len
+                    else
+                        0;
+                    vbinds[n_vbinds] = .{
+                        .mtl_buf = mb,
+                        .span_start = b.offset_or_len,
+                        .span_end = b.offset_or_len +| span_len,
+                        .is_write = eff_write,
+                        .slot = b.slot,
+                        .name = nm,
+                    };
+                    n_vbinds += 1;
+                },
+                .patch_tensor => {
+                    if (b.patch_id >= patch_tensors.len) return Error.InvalidShape;
+                    const pt = patch_tensors[b.patch_id];
+                    if (pt.mtl_buf) |mb| {
+                        const off = pt.byte_offset + b.offset_or_len;
+                        const span_len = if (b.verify_span_bytes > 0) b.verify_span_bytes else pt.nbytes();
+                        vbinds[n_vbinds] = .{
+                            .mtl_buf = mb,
+                            .span_start = off,
+                            .span_end = off +| span_len,
+                            .is_write = eff_write,
+                            .slot = b.slot,
+                            .name = nm,
+                        };
+                        n_vbinds += 1;
+                    } else if (reflected_write) {
+                        return Error.UnsupportedOperation;
+                    }
+                },
+            }
+        }
+
+        const vctx = try enc.verifyFlushQueueForCustom();
+        var reopened = false;
+        errdefer if (!reopened) enc.verifyReopenAfterCustom(vctx.queue_raw) catch {};
+
+        var before_hashes: [types.MAX_METAL_BUFFERS]u64 = undefined;
+        try custom_kernel.snapshotReadOnlyHashes(vctx.queue_raw, vbinds[0..n_vbinds], &before_hashes);
+
+        device.Stream.flushResidencyForVerify(enc.vt, vctx.queue_raw);
+        var iso_cb = try encoder.CommandBuffer.beginIsolatedForVerify(enc.vt, vctx.queue_raw, vctx.hold_ctx);
+        defer iso_cb.release();
+        var iso_enc = try iso_cb.beginCompute();
+        const replay_ticket = op_contract.mintReplayTicket();
+        try iso_enc.bindPipeline(replay_ticket, cmd.pso);
+        if (cmd.tgmem_len > 0) {
+            try iso_enc.setThreadgroupMemory(cmd.tgmem_len, cmd.tgmem_idx);
+        }
+        for (self.bindings.items[start..end]) |b| {
+            switch (b.kind) {
+                .buffer => try iso_enc.setBufferFromReplay(b.mtl_buf.?, b.offset_or_len, b.slot),
+                .inline_bytes => {
+                    const slice = self.bytes_pool.items[b.bytes_pool_off .. b.bytes_pool_off + b.offset_or_len];
+                    try iso_enc.setBytes(slice.ptr, slice.len, b.slot);
+                },
+                .patch_tensor => {
+                    var pt = patch_tensors[b.patch_id];
+                    if (b.offset_or_len > 0) {
+                        if (pt.mtl_buf != null) {
+                            pt.byte_offset += b.offset_or_len;
+                        } else if (pt.inline_ptr) |ip| {
+                            const p: [*]const u8 = @ptrCast(ip);
+                            pt.inline_ptr = @ptrCast(p + b.offset_or_len);
+                        }
+                    }
+                    if (pt.mtl_buf) |mb| {
+                        try iso_enc.setBufferFromReplay(mb, pt.byte_offset, b.slot);
+                    } else if (pt.inline_ptr) |ip| {
+                        try iso_enc.setBytes(ip, pt.nbytes(), b.slot);
+                    } else {
+                        return Error.InvalidShape;
+                    }
+                },
+            }
+        }
+        if (cmd.use_threadgroups) {
+            try iso_enc.launchThreadgroups(replay_ticket, cmd.grid, cmd.tg);
+        } else {
+            try iso_enc.launchThreads(replay_ticket, cmd.grid, cmd.tg);
+        }
+        iso_enc.end();
+        _ = try iso_cb.commitAndWait();
+        enc.dispatch_count += 1;
+
+        try custom_kernel.checkReadOnlyHashes(vctx.queue_raw, cmd.pso.verify_name, vbinds[0..n_vbinds], &before_hashes);
+        try enc.verifyReopenAfterCustom(vctx.queue_raw);
+        reopened = true;
+    }
 
     /// Optimal deterministic BFS level-order concurrent scheduler with exact RAW/WAW/WAR barriers.
     /// - `cap_raw` arena allocations use recorded read (`!b.is_write`) vs write (`b.is_write`) edges.

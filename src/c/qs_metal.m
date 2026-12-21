@@ -125,14 +125,17 @@ static void* qs_make_pipeline(
     id<MTLFunction> fn,
     NSString* label,
     uint32_t* out_max_tg_threads,
-    uint32_t* out_simd_width) {
+    uint32_t* out_simd_width,
+    uint32_t* out_written_slots,
+    uint8_t* out_has_written_slots) {
     NSError* err = nil;
     MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
     pdesc.label = label;
     pdesc.computeFunction = fn;
+    MTLAutoreleasedComputePipelineReflection refl = nil;
     id<MTLComputePipelineState> pso = [d newComputePipelineStateWithDescriptor:pdesc
-                                                                       options:MTLPipelineOptionNone
-                                                                    reflection:nil
+                                                                       options:MTLPipelineOptionBindingInfo
+                                                                    reflection:&refl
                                                                          error:&err];
     if (pso == nil) {
         set_err_ns("newComputePipelineStateWithDescriptor failed", err);
@@ -143,6 +146,22 @@ static void* qs_make_pipeline(
     }
     if (out_simd_width != NULL) {
         *out_simd_width = (uint32_t)pso.threadExecutionWidth;
+    }
+    if (out_written_slots != NULL || out_has_written_slots != NULL) {
+        uint32_t written_mask = 0u;
+        uint8_t has_refl = 0u;
+        if (refl != nil) {
+            has_refl = 1u;
+            for (id<MTLBinding> b in refl.bindings) {
+                if (b.type == MTLBindingTypeBuffer && b.index < 31u) {
+                    if (b.access == MTLBindingAccessReadWrite || b.access == MTLBindingAccessWriteOnly) {
+                        written_mask |= (1u << (uint32_t)b.index);
+                    }
+                }
+            }
+        }
+        if (out_written_slots != NULL) *out_written_slots = written_mask;
+        if (out_has_written_slots != NULL) *out_has_written_slots = has_refl;
     }
     return (void*)CFBridgingRetain(pso);
 }
@@ -660,6 +679,38 @@ QS_HIDDEN size_t qs_buffer_length(void* buf) {
     return (size_t)[b length];
 }
 
+QS_HIDDEN int qs_buffer_copy_to_host(void* queue, void* buf, void* dst, size_t len) {
+    if (queue == NULL || buf == NULL || (len > 0 && dst == NULL)) return -1;
+    if (len == 0) return 0;
+    @autoreleasepool {
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
+        id<MTLBuffer> src = (__bridge id<MTLBuffer>)buf;
+        if ((size_t)[src length] < len) return -1;
+        void* direct = [src contents];
+        if (direct != NULL) {
+            memcpy(dst, direct, len);
+            return 0;
+        }
+        id<MTLDevice> dev = [q device];
+        if (!dev) return -1;
+        id<MTLBuffer> staging = [dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+        if (!staging) return -1;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        if (!cb) return -1;
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return -1;
+        [blit copyFromBuffer:src sourceOffset:0 toBuffer:staging destinationOffset:0 size:len];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) return -1;
+        void* stg_ptr = [staging contents];
+        if (stg_ptr == NULL) return -1;
+        memcpy(dst, stg_ptr, len);
+        return 0;
+    }
+}
+
 typedef struct QsPrecompiledLibEntry {
     uint8_t sha[CC_SHA256_DIGEST_LENGTH];
     uint32_t lang_ver; // 0 = language-version agnostic (Metal 3.2), else minimum MTLLanguageVersion (e.g. 0x00040000)
@@ -875,7 +926,9 @@ QS_HIDDEN void* qs_pipeline_compile(
     const QsBackendFnConstant* constants,
     uint32_t n_constants,
     uint32_t* out_max_tg_threads,
-    uint32_t* out_simd_width) {
+    uint32_t* out_simd_width,
+    uint32_t* out_written_slots,
+    uint8_t* out_has_written_slots) {
     if (dev == NULL || source == NULL || source_len == 0 || fn_name == NULL || lang_ver_u32 == 0 ||
         (constants == NULL && n_constants != 0)) {
         set_err("qs_pipeline_compile: invalid argument");
@@ -986,7 +1039,7 @@ QS_HIDDEN void* qs_pipeline_compile(
             return NULL;
         }
 
-        return qs_make_pipeline(d, fn, ns_fn, out_max_tg_threads, out_simd_width);
+        return qs_make_pipeline(d, fn, ns_fn, out_max_tg_threads, out_simd_width, out_written_slots, out_has_written_slots);
     }
 }
 
@@ -998,7 +1051,9 @@ QS_HIDDEN void* qs_pipeline_compile_metallib(
     const QsBackendFnConstant* constants,
     uint32_t n_constants,
     uint32_t* out_max_tg_threads,
-    uint32_t* out_simd_width) {
+    uint32_t* out_simd_width,
+    uint32_t* out_written_slots,
+    uint8_t* out_has_written_slots) {
     if (dev == NULL || metallib_bytes == NULL || metallib_len == 0 || fn_name == NULL ||
         (constants == NULL && n_constants != 0)) {
         set_err("qs_pipeline_compile_metallib: invalid argument");
@@ -1035,7 +1090,7 @@ QS_HIDDEN void* qs_pipeline_compile_metallib(
             }
             return NULL;
         }
-        return qs_make_pipeline(d, fn, ns_fn, out_max_tg_threads, out_simd_width);
+        return qs_make_pipeline(d, fn, ns_fn, out_max_tg_threads, out_simd_width, out_written_slots, out_has_written_slots);
     }
 }
 

@@ -116,7 +116,6 @@ const CachedDispatch = struct {
     dev_raw: *anyopaque,
     cache_ptr: usize,
     pso: qs.Pipeline,
-    write_set: ck.WriteSet,
     shape_infos_len: usize,
     shape_infos: [MAX_CACHED_INPUTS]ck.ShapeInfo,
 };
@@ -182,8 +181,7 @@ fn hashDispatchKey(
         desc.header.len,
         @intCast(@intFromEnum(desc.math_mode)),
         @intFromBool(desc.atomic_outputs),
-        @intFromBool(desc.write_inputs != null),
-        @as(usize, desc.write_inputs orelse 0),
+        @as(usize, desc.write_inputs),
         desc.input_names.len,
         desc.output_names.len,
         inputs.len,
@@ -192,10 +190,11 @@ fn hashDispatchKey(
     };
     h.update(std.mem.asBytes(&meta));
     // Single source of truth: stream `custom_kernel.writeVariantName` into the hash so every
-    // variant rule (kernel name, template args, input/output dtypes, ndim==0 scalar "s", and
-    // elemCount() < MAX_CONSTANT_ARRAY_SIZE constant "c") matches `ck.generateSource`.
+    // variant rule (kernel name, template args, input/output dtypes, ndim==0 scalar "s",
+    // non-written elemCount() < MAX_CONSTANT_ARRAY_SIZE constant "c", and write_inputs "_w<mask>")
+    // matches `ck.generateSource`.
     var hw = WyhashWriter.init(&h);
-    ck.writeVariantName(&hw.writer, desc.name, inputs, outputs, template_args) catch unreachable;
+    ck.writeVariantName(&hw.writer, desc.name, inputs, outputs, template_args, desc.write_inputs) catch unreachable;
     hw.writer.flush() catch unreachable;
     h.update(&.{0x1C});
     for (desc.input_names) |n| {
@@ -263,7 +262,7 @@ fn dispatchCached(
     const h1 = hashDispatchKey(0x5153_4354_4C31, dev_raw, cache_ptr, desc, inputs, outputs, template_args);
     const h2 = hashDispatchKey(0x9E37_79B9_7F4A, dev_raw, cache_ptr, desc, inputs, outputs, template_args);
     if (lookupDispatchCache(h1, h2, dev.raw, cache_ptr, inputs.len)) |entry| {
-        return ck.dispatchPsoRw(
+        return ck.dispatchPsoRwNamed(
             dev,
             cache,
             enc,
@@ -274,14 +273,11 @@ fn dispatchCached(
             grid_threads,
             tg_threads,
             null,
-            entry.write_set,
+            desc.input_names,
         );
     }
 
-    if (desc.write_inputs) |declared| {
-        try ck.WriteSet.checkDeclared(declared, desc.input_names.len);
-    }
-    const write_set = ck.WriteSet.resolve(desc.write_inputs, inputs, 0);
+    try ck.checkDeclaredWriteInputs(desc.write_inputs, desc.input_names.len);
 
     var gen = try ck.generateSource(allocator, desc, inputs, outputs, template_args);
     defer gen.deinit(allocator);
@@ -294,13 +290,12 @@ fn dispatchCached(
         entry.dev_raw = dev.raw;
         entry.cache_ptr = cache_ptr;
         entry.pso = pso;
-        entry.write_set = write_set;
         entry.shape_infos_len = gen.shape_infos.len;
         @memcpy(entry.shape_infos[0..gen.shape_infos.len], gen.shape_infos);
         dispatch_cache_len += 1;
     }
 
-    return ck.dispatchPsoRw(
+    return ck.dispatchPsoRwNamed(
         dev,
         cache,
         enc,
@@ -311,7 +306,7 @@ fn dispatchCached(
         grid_threads,
         tg_threads,
         null,
-        write_set,
+        desc.input_names,
     );
 }
 
@@ -2436,17 +2431,17 @@ test "qwen4_fus_unit: dispatchCached key distinguishes constant (<8) vs device (
     // 1. Verify single-owner `ck.writeVariantName` matches `ck.generateSource` and emits `"s"`, `"c"`, and `""` suffixes cleanly.
     var aw_s: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw_s.deinit();
-    try ck.writeVariantName(&aw_s.writer, desc.name, &.{in_scalar}, &.{out}, &.{});
+    try ck.writeVariantName(&aw_s.writer, desc.name, &.{in_scalar}, &.{out}, &.{}, 0);
     try std.testing.expectEqualStrings("qs_ck_probe_pos_variant_int32_ts_bfloat16_t", aw_s.written());
 
     var aw_1: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw_1.deinit();
-    try ck.writeVariantName(&aw_1.writer, desc.name, &.{in_1}, &.{out}, &.{});
+    try ck.writeVariantName(&aw_1.writer, desc.name, &.{in_1}, &.{out}, &.{}, 0);
     try std.testing.expectEqualStrings("qs_ck_probe_pos_variant_int32_tc_bfloat16_t", aw_1.written());
 
     var aw_8: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw_8.deinit();
-    try ck.writeVariantName(&aw_8.writer, desc.name, &.{in_8}, &.{out}, &.{});
+    try ck.writeVariantName(&aw_8.writer, desc.name, &.{in_8}, &.{out}, &.{}, 0);
     try std.testing.expectEqualStrings("qs_ck_probe_pos_variant_int32_t_bfloat16_t", aw_8.written());
 
     var gen_1 = try ck.generateSource(std.testing.allocator, desc, &.{in_1}, &.{out}, &.{});
@@ -2496,7 +2491,6 @@ test "qwen4_fus_unit: clearDispatchCache forces lookup miss after prior cached e
         .dev_raw = dev_ptr,
         .cache_ptr = cache_ptr,
         .pso = undefined,
-        .write_set = ck.WriteSet.resolve(0, &.{x}, 0),
         .shape_infos_len = 1,
         .shape_infos = @splat(.{}),
     };

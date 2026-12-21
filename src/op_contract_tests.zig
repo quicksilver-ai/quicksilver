@@ -104,6 +104,7 @@ const CountingMock = struct {
             .max_threads_per_block = 1024,
             .warp_size = 32,
             .static_tg_memory_bytes = null,
+            .written_slots = 0,
         };
     }
 
@@ -1230,8 +1231,6 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
-    const ro_ws = qs.custom_kernel.WriteSet.resolve(0, &.{in0}, 0);
-
     // Non-custom-kernel pipelines (built-in, arbitrary, synthetic kernel_id=0)
     // must be refused by custom_kernel.dispatchPsoRw with 0 vtable calls,
     // even when init_value != null.
@@ -1239,7 +1238,21 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         CountingMock.resetCounts();
         try std.testing.expectError(
             Error.UnvalidatedDispatch,
-            qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, bad_pso, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0, ro_ws),
+            qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, bad_pso, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0),
+        );
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    }
+
+    // Custom-kernel pipeline without reflection metadata (`written_slots == null`) must be
+    // refused fail-closed with `Error.UnsupportedOperation` and 0 vtable calls (#875).
+    {
+        var pso_no_refl = pso_ck;
+        pso_no_refl.written_slots = null;
+        CountingMock.resetCounts();
+        try std.testing.expectError(
+            Error.UnsupportedOperation,
+            qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_no_refl, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0),
         );
         try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
         try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -1249,28 +1262,38 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     CountingMock.resetCounts();
     try std.testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &.{}, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &.{}, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 0, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 0, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectError(
         Error.UnsupportedOperation,
-        qs.custom_kernel.dispatchPsoRw(cuda_dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
+        qs.custom_kernel.dispatchPsoRw(cuda_dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
-    // Valid custom_kernel pipeline succeeds via dispatchPsoRw and dispatch.
-    CountingMock.resetCounts();
-    try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws);
-    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    // Valid custom_kernel pipeline succeeds via dispatchPsoRw and dispatch (or refuses live
+    // caller-owned encoders under `-Dverify-readonly-inputs`, where recorder-only encoders work).
+    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        CountingMock.resetCounts();
+        try std.testing.expectError(
+            Error.UnsupportedOperation,
+            qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
+        );
+        try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    } else {
+        CountingMock.resetCounts();
+        try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
 
     // 64-bit lookup-table input (> u32::max elements, e.g. 56.85 GB uint8 [13_880_000, 4096])
     // succeeds for custom Metal kernels that use 64-bit `ulong` byte indexing, while malformed
@@ -1282,18 +1305,20 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     try std.testing.expectEqual(@as(u64, 13_880_000 * 4096), big_span.byte_hi);
     try std.testing.expectError(Error.InvalidShape, op_contract.computeSpan(big_in.facts()));
 
-    CountingMock.resetCounts();
-    try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws);
-    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        CountingMock.resetCounts();
+        try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
-    // Per-dimension boundary: maxInt(i32) (2^31 - 1) x 3 exceeds u32::max total elements but
-    // every dimension fits in signed 32-bit `const constant int* <name>_shape`, so it succeeds.
-    const max_i32_dim_in = makeBufTensor(0x30000, 0, &.{ std.math.maxInt(i32), 3 }, .uint8);
-    CountingMock.resetCounts();
-    try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{max_i32_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws);
-    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+        // Per-dimension boundary: maxInt(i32) (2^31 - 1) x 3 exceeds u32::max total elements but
+        // every dimension fits in signed 32-bit `const constant int* <name>_shape`, so it succeeds.
+        const max_i32_dim_in = makeBufTensor(0x30000, 0, &.{ std.math.maxInt(i32), 3 }, .uint8);
+        CountingMock.resetCounts();
+        try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{max_i32_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
 
     // Negative dimension (e.g. a 2^31 value wrapped into signed 32-bit `i32` shape storage)
     // must be refused with InvalidShape and zero dispatches.
@@ -1306,7 +1331,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     CountingMock.resetCounts();
     try std.testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -1316,31 +1341,33 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     CountingMock.resetCounts();
     try std.testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null),
     );
     try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
-    CountingMock.resetCounts();
-    try qs.custom_kernel.dispatch(
-        std.testing.allocator,
-        dev,
-        &cache,
-        &enc,
-        .{
-            .name = "demo_add",
-            .input_names = &.{"x"},
-            .output_names = &.{"y"},
-            .source = "y[0] = x[0];",
-        },
-        &.{in0},
-        &.{out0},
-        &.{},
-        .{ 16, 1, 1 },
-        .{ 16, 1, 1 },
-    );
-    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    if (comptime !qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        CountingMock.resetCounts();
+        try qs.custom_kernel.dispatch(
+            std.testing.allocator,
+            dev,
+            &cache,
+            &enc,
+            .{
+                .name = "demo_add",
+                .input_names = &.{"x"},
+                .output_names = &.{"y"},
+                .source = "y[0] = x[0];",
+            },
+            &.{in0},
+            &.{out0},
+            &.{},
+            .{ 16, 1, 1 },
+            .{ 16, 1, 1 },
+        );
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+        try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    }
 }
 
 test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads via mintReplayTicket" {

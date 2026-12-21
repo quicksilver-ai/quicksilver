@@ -200,7 +200,7 @@ while IFS= read -r btsv; do
         mm="$math_mode"
         full_qk="${bdir}/${rel_path}"
         if [ ! -f "$full_qk" ]; then
-            echo "ERROR: ${btsv} declares missing .qk.hpp file: ${full_qk}" >&2
+            echo "ERROR: ${btsv} declares missing kernel unit file: ${full_qk}" >&2
             exit 1
         fi
         for prev in "${DECL_QK_PATHS[@]+"${DECL_QK_PATHS[@]}"}"; do
@@ -1129,7 +1129,7 @@ else
         KTAG="${AMDGPU_TAGS[$i]}"
         KMMS="${AMDGPU_MODES[$i]}"
 
-        for ARCH_SPEC in "gfx1201:w32:" "gfx1201:w64:-mwavefrontsize64" "gfx942:w64:"; do
+        for ARCH_SPEC in "gfx1151:w32:" "gfx1201:w32:" "gfx1201:w64:-mwavefrontsize64" "gfx942:w64:"; do
             IFS=":" read -r ARCH TAG EXTRA_FLAG <<< "$ARCH_SPEC"
             EXTRA_ARGS=()
             if [ -n "$EXTRA_FLAG" ]; then EXTRA_ARGS+=("$EXTRA_FLAG"); fi
@@ -1159,10 +1159,310 @@ else
         done
     done
 
+    # ── Native AMDGPU `.s` assembly gate (always proven on a self-written fixture, plus every checked-in `.s`) (#207, #443) ──
+    RESOLVED_CLANG="$(command -v "$CLANG_BIN" || true)"
+    if [ -z "$RESOLVED_CLANG" ] || [ ! -x "$RESOLVED_CLANG" ]; then
+        echo "[kg-aot] ERROR: CLANG_BIN '${CLANG_BIN}' not found or not executable" >&2
+        exit 1
+    fi
+    LLVM_TOOL_DIR="$(dirname "$RESOLVED_CLANG")"
+    CLANG_C_BIN="${CLANG_C_BIN:-${LLVM_TOOL_DIR}/clang}"
+    LLD_BIN="${LLD_BIN:-${LLVM_TOOL_DIR}/ld.lld}"
+    LLVM_READOBJ_BIN="${LLVM_READOBJ_BIN:-${LLVM_TOOL_DIR}/llvm-readobj}"
+    for tool in "$CLANG_C_BIN" "$LLD_BIN" "$LLVM_READOBJ_BIN"; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "[kg-aot] ERROR: required AMDGPU tool missing beside ${RESOLVED_CLANG}: ${tool}" >&2
+            exit 1
+        fi
+    done
+    VALIDATOR_BIN="${VALIDATOR_BIN:-${ROOT_DIR}/zig-out/bin/qs-kg-validate}"
+    if [ ! -f "$VALIDATOR_BIN" ] || [ ! -x "$VALIDATOR_BIN" ]; then
+        echo "[kg-aot] ERROR: single-owner HSACO validator '${VALIDATOR_BIN}' is missing (run 'zig build qs-kg-validate' or pass --validator)" >&2
+        exit 1
+    fi
+
+    expect_validator_error() {
+        local label="$1"
+        local expected_re="$2"
+        local json_file="$3"
+        shift 3
+        local err_file="${TMP_DIR}/val_neg_err.log"
+        local rc=0
+        "$@" < "$json_file" >/dev/null 2>"$err_file" || rc=$?
+        if [ "$rc" -ne 1 ]; then
+            echo "[kg-aot] ERROR: ${label} exited rc=${rc} (expected exact rc=1):" >&2
+            cat "$err_file" >&2
+            exit 1
+        fi
+        if ! grep -Eq "$expected_re" "$err_file"; then
+            echo "[kg-aot] ERROR: ${label} failed with unexpected diagnostic (expected /${expected_re}/):" >&2
+            cat "$err_file" >&2
+            exit 1
+        fi
+    }
+
+    # Negative fixture 1: broken AMDGPU assembly fails clang -c with exact invalid-instruction diagnostic.
+    BAD_ASM="${TMP_DIR}/bad_insn.s"
+    cat > "$BAD_ASM" <<'EOF'
+.amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
+.text
+.globl bad_k
+bad_k:
+    v_not_a_real_instruction v0, v1
+    s_endpgm
+EOF
+    expect_compile_error "AMDGPU invalid instruction" "error: invalid instruction" \
+        "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -mcode-object-version=6 -c -o "${TMP_DIR}/bad_insn.o" -- "$BAD_ASM"
+    echo "[kg-aot] negative fixture PASS: invalid AMDGPU assembly rejected"
+
+    # Negative fixture 2: `clang++ -x hip -c` emits ET_DYN (SharedObject), not ET_REL — must be rejected by relobj guard.
+    SMOKE_DYN="${TMP_DIR}/smoke_et_dyn_gfx1151.o"
+    SMOKE_DYN_JSON="${TMP_DIR}/smoke_et_dyn_gfx1151.json"
+    "$CLANG_BIN" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
+        --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -I"$INC_DIR" -c "${INC_DIR}/qs_smoke_kernel.qk.hpp" -o "$SMOKE_DYN"
+    "$LLVM_READOBJ_BIN" --elf-output-style=JSON --file-headers - < "$SMOKE_DYN" > "$SMOKE_DYN_JSON"
+    expect_validator_error "relobj rejects ET_DYN SharedObject" "NotRelocatableObject" "$SMOKE_DYN_JSON" \
+        "$VALIDATOR_BIN" relobj gfx1151
+    echo "[kg-aot] negative fixture PASS: ET_DYN link input rejected by relobj guard"
+
+    # Positive + negative gate self-test using a self-written gfx1151 `.s` fixture (proves gate green & red without third-party kernels).
+    FIX_ASM="${TMP_DIR}/qs_asm_fixture.s"
+    cat > "$FIX_ASM" <<'EOF'
+.amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
+.text
+.globl qs_asm_fixture_noop
+.p2align 8
+.type qs_asm_fixture_noop,@function
+qs_asm_fixture_noop:
+    s_endpgm
+.Lqs_asm_fixture_noop_end:
+.size qs_asm_fixture_noop, .Lqs_asm_fixture_noop_end-qs_asm_fixture_noop
+
+.rodata
+.p2align 6
+.amdhsa_kernel qs_asm_fixture_noop
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_kernarg_size 32
+    .amdhsa_group_segment_fixed_size 4096
+    .amdhsa_wavefront_size32 1
+    .amdhsa_ieee_mode 0
+    .amdhsa_dx10_clamp 0
+    .amdhsa_float_denorm_mode_32 3
+    .amdhsa_float_denorm_mode_16_64 3
+    .amdhsa_next_free_vgpr 16
+    .amdhsa_next_free_sgpr 16
+.end_amdhsa_kernel
+EOF
+    FIX_OBJ="${TMP_DIR}/qs_asm_fixture.o"
+    FIX_HSACO="${TMP_DIR}/qs_asm_fixture.hsaco"
+    FIX_HSACO_JSON="${TMP_DIR}/qs_asm_fixture.json"
+    FIX_CPP_ASM="${TMP_DIR}/smoke_rel_gfx1151.s"
+    FIX_CPP_OBJ="${TMP_DIR}/smoke_rel_gfx1151.o"
+    FIX_COMB="${TMP_DIR}/qs_asm_fixture_comb.hsaco"
+    SMOKE_ENTRIES="qs_common_smoke_bf16,qs_common_smoke_identity_bf16,qs_common_smoke_sync_u32"
+
+    "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -mcode-object-version=6 -c -o "$FIX_OBJ" -- "$FIX_ASM"
+    "$LLVM_READOBJ_BIN" --elf-output-style=JSON --file-headers - < "$FIX_OBJ" | "$VALIDATOR_BIN" relobj gfx1151
+    "$LLD_BIN" -shared "$FIX_OBJ" -o "$FIX_HSACO"
+    "$LLVM_READOBJ_BIN" --elf-output-style=JSON --file-headers --symbols --sections --section-data --notes - < "$FIX_HSACO" > "$FIX_HSACO_JSON"
+    "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 < "$FIX_HSACO_JSON"
+
+    "$CLANG_BIN" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
+        --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+        -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+        -I"$INC_DIR" -S "${INC_DIR}/qs_smoke_kernel.qk.hpp" -o "$FIX_CPP_ASM"
+    "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -mcode-object-version=6 -c -o "$FIX_CPP_OBJ" -- "$FIX_CPP_ASM"
+    "$LLVM_READOBJ_BIN" --elf-output-style=JSON --file-headers - < "$FIX_CPP_OBJ" | "$VALIDATOR_BIN" relobj gfx1151
+    "$LLD_BIN" -shared "$FIX_OBJ" "$FIX_CPP_OBJ" -o "$FIX_COMB"
+    "$LLVM_READOBJ_BIN" --elf-output-style=JSON --file-headers --symbols --sections --section-data --notes - < "$FIX_COMB" | \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 "$SMOKE_ENTRIES"
+
+    # Negative fixture 3: unverified chip, non-precise FP mode (contract + real assembled denorm-flush binary),
+    # mutated FP bit, malformed asm_contracts.tsv, and dropped C++ symbols must fail closed with exact diagnostics.
+    expect_validator_error "hsaco rejects unadmitted chip gfx1201" "UnknownChip" "$FIX_HSACO_JSON" \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1201 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0
+    expect_validator_error "hsaco rejects non-precise denorm flush under precise" "NonPreciseFpMode" "$FIX_HSACO_JSON" \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=0,d16=3,ieee=0,dx10=0
+    expect_validator_error "hsaco rejects mutated FP ieee=1" "FpModeMismatch" "$FIX_HSACO_JSON" \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=1,dx10=0
+
+    FIX_FTZ_ASM="${TMP_DIR}/qs_asm_fixture_ftz.s"
+    sed 's/\.amdhsa_float_denorm_mode_32 3/.amdhsa_float_denorm_mode_32 0/' "$FIX_ASM" > "$FIX_FTZ_ASM"
+    FIX_FTZ_OBJ="${TMP_DIR}/qs_asm_fixture_ftz.o"
+    FIX_FTZ_HSACO="${TMP_DIR}/qs_asm_fixture_ftz.hsaco"
+    FIX_FTZ_JSON="${TMP_DIR}/qs_asm_fixture_ftz.json"
+    "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -mcode-object-version=6 -c -o "$FIX_FTZ_OBJ" -- "$FIX_FTZ_ASM"
+    "$LLD_BIN" -shared "$FIX_FTZ_OBJ" -o "$FIX_FTZ_HSACO"
+    "$LLVM_READOBJ_BIN" --elf-output-style=JSON --file-headers --symbols --sections --section-data --notes - < "$FIX_FTZ_HSACO" > "$FIX_FTZ_JSON"
+    expect_validator_error "hsaco rejects real FTZ binary under precise (contract d32=0)" "NonPreciseFpMode" "$FIX_FTZ_JSON" \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=0,d16=3,ieee=0,dx10=0
+    expect_validator_error "hsaco rejects real FTZ binary vs precise contract d32=3" "FpModeMismatch" "$FIX_FTZ_JSON" \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0
+
+    BAD_CONTRACT_CHIP="${TMP_DIR}/bad_contract_chip.tsv"
+    printf 'rel_path\tchip\tentry\tlds_bytes\tkernarg_bytes\tvgpr_count\twave_size\tfp_mode\n' > "$BAD_CONTRACT_CHIP"
+    printf 'kernels/gfx1201/a.s\tgfx1201\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n' >> "$BAD_CONTRACT_CHIP"
+    expect_validator_error "list-contracts rejects unadmitted chip gfx1201" "UnknownChip" "$BAD_CONTRACT_CHIP" \
+        "$VALIDATOR_BIN" list-contracts
+
+    BAD_CONTRACT_WAVE="${TMP_DIR}/bad_contract_wave.tsv"
+    printf 'rel_path\tchip\tentry\tlds_bytes\tkernarg_bytes\tvgpr_count\twave_size\tfp_mode\n' > "$BAD_CONTRACT_WAVE"
+    printf 'kernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t16\t48\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n' >> "$BAD_CONTRACT_WAVE"
+    expect_validator_error "list-contracts rejects invalid wave size 48" "UnsupportedWaveSize" "$BAD_CONTRACT_WAVE" \
+        "$VALIDATOR_BIN" list-contracts
+
+    FIX_BAD_COMB="${TMP_DIR}/qs_asm_fixture_bad_comb.hsaco"
+    FIX_BAD_COMB_JSON="${TMP_DIR}/qs_asm_fixture_bad_comb.json"
+    "$LLD_BIN" -shared "$FIX_OBJ" "$SMOKE_DYN" -o "$FIX_BAD_COMB"
+    "$LLVM_READOBJ_BIN" --elf-output-style=JSON --file-headers --symbols --sections --section-data --notes - < "$FIX_BAD_COMB" > "$FIX_BAD_COMB_JSON"
+    expect_validator_error "hsaco rejects ET_DYN dropped C++ symbols" "MissingExtraEntrySymbol" "$FIX_BAD_COMB_JSON" \
+        "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 "$SMOKE_ENTRIES"
+    echo "[kg-aot] negative fixture PASS: unadmitted-chip, non-precise/FTZ binary, FP-mode mutant, bad-contract, and ET_DYN dropped-symbol link rejected"
+
+    ASM_SRCS=()
+    while IFS= read -r -d '' afile; do
+        [ -n "$afile" ] && ASM_SRCS+=("$afile")
+    done < <(find "${ROOT_DIR}/packages/groups" \( -name '.zig-cache' -o -name 'zig-out' -o -name '.git' \) -prune -o -type f \( -name '*.s' -o -name '*.S' \) -print0 | sort -z)
+
+    # Single-owner `asm_contracts.tsv` validation via `qs-kg-validate list-contracts` (zero bash TSV parsing):
+    # validates every contract file strictly and refuses stale rows pointing to missing `.s` files.
+    while IFS= read -r -d '' cfile; do
+        [ -n "$cfile" ] || continue
+        cdir="$(dirname "$cfile")"
+        listed_rels="$("$VALIDATOR_BIN" list-contracts < "$cfile")"
+        while IFS= read -r c_rel; do
+            [ -n "$c_rel" ] || continue
+            if [ ! -f "${cdir}/${c_rel}" ]; then
+                echo "[kg-aot] ERROR: asm_contracts.tsv declares missing .s file: ${cdir}/${c_rel}" >&2
+                exit 1
+            fi
+        done <<< "$listed_rels"
+    done < <(find "${ROOT_DIR}/packages/groups" \( -name '.zig-cache' -o -name 'zig-out' -o -name '.git' \) -prune -o -type f -name 'asm_contracts.tsv' -print0 | sort -z)
+
+    ASM_COUNT=0
+    if [ "${#ASM_SRCS[@]}" -gt 0 ]; then
+        for ASRC in "${ASM_SRCS[@]}"; do
+            if [[ "$ASRC" == *.S ]]; then
+                echo "[kg-aot] ERROR: uppercase .S assembly files are forbidden (use lowercase .s): ${ASRC}" >&2
+                exit 1
+            fi
+            # Require explicit backends.tsv declaration (fail closed if unlisted) and hip-only backend for gfx1151.
+            found_btsv=0
+            ASM_BE=""
+            ASM_MM=""
+            for bi in "${!DECL_QK_PATHS[@]}"; do
+                if [ "${DECL_QK_PATHS[$bi]}" = "$ASRC" ]; then
+                    found_btsv=1
+                    ASM_BE="${DECL_QK_BACKENDS[$bi]}"
+                    ASM_MM="${DECL_QK_MATH_MODES[$bi]}"
+                    break
+                fi
+            done
+            if [ "$found_btsv" -eq 0 ]; then
+                echo "[kg-aot] ERROR: assembly file missing from backends.tsv: ${ASRC}" >&2
+                exit 1
+            fi
+            if [ "$ASM_BE" != "hip" ]; then
+                echo "[kg-aot] ERROR: gfx1151 assembly file '${ASRC}' must declare backend 'hip' only (got '${ASM_BE}')" >&2
+                exit 1
+            fi
+
+            # Extract `<group>`, `<chip>`, and group-relative path `kernels/<chip>/<name>.s`.
+            ASM_REL_ALL="${ASRC#"${ROOT_DIR}/packages/groups/"}"
+            ASM_GROUP="${ASM_REL_ALL%%/*}"
+            ASM_REL="${ASM_REL_ALL#*/}"
+            ASM_CHIP="$(basename "$(dirname "$ASRC")")"
+            ASM_BASE="$(basename "$ASRC" .s)"
+            if [ "$ASM_REL" != "kernels/${ASM_CHIP}/${ASM_BASE}.s" ]; then
+                echo "[kg-aot] ERROR: assembly file '${ASRC}' must live at packages/groups/<group>/kernels/<chip>/<name>.s" >&2
+                exit 1
+            fi
+
+            # Look up contract strictly through single-owner `qs-kg-validate parse-contract`.
+            CONTRACTS_FILE="${ROOT_DIR}/packages/groups/${ASM_GROUP}/asm_contracts.tsv"
+            if [ ! -r "$CONTRACTS_FILE" ]; then
+                echo "[kg-aot] ERROR: missing asm_contracts.tsv for group '${ASM_GROUP}': ${CONTRACTS_FILE}" >&2
+                exit 1
+            fi
+            PARSED_CONTRACT="$("$VALIDATOR_BIN" parse-contract "$ASM_REL" < "$CONTRACTS_FILE")"
+            C_CHIP="" C_ENTRY="" C_LDS="" C_KA="" C_VGPR="" C_WAVE="" C_FP=""
+            while IFS= read -r kv_line; do
+                case "$kv_line" in
+                    chip=*) C_CHIP="${kv_line#chip=}" ;;
+                    entry=*) C_ENTRY="${kv_line#entry=}" ;;
+                    lds_bytes=*) C_LDS="${kv_line#lds_bytes=}" ;;
+                    kernarg_bytes=*) C_KA="${kv_line#kernarg_bytes=}" ;;
+                    vgpr_count=*) C_VGPR="${kv_line#vgpr_count=}" ;;
+                    wave_size=*) C_WAVE="${kv_line#wave_size=}" ;;
+                    fp_mode=*) C_FP="${kv_line#fp_mode=}" ;;
+                    *)
+                        echo "[kg-aot] ERROR: unexpected output from qs-kg-validate parse-contract: ${kv_line}" >&2
+                        exit 1
+                        ;;
+                esac
+            done <<< "$PARSED_CONTRACT"
+            if [ -z "$C_CHIP" ] || [ -z "$C_ENTRY" ] || [ -z "$C_LDS" ] || [ -z "$C_KA" ] || [ -z "$C_VGPR" ] || [ -z "$C_WAVE" ] || [ -z "$C_FP" ]; then
+                echo "[kg-aot] ERROR: qs-kg-validate parse-contract returned incomplete fields for '${ASM_REL}'" >&2
+                exit 1
+            fi
+            if [ "$C_CHIP" != "$ASM_CHIP" ]; then
+                echo "[kg-aot] ERROR: chip mismatch for '${ASM_REL}': dir='${ASM_CHIP}' vs contract='${C_CHIP}'" >&2
+                exit 1
+            fi
+
+            ASM_OBJ="${TMP_DIR}/asm_${ASM_GROUP}_${ASM_CHIP}_${ASM_BASE}.o"
+            ASM_HSACO="${TMP_DIR}/asm_${ASM_GROUP}_${ASM_CHIP}_${ASM_BASE}.hsaco"
+            "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu="$C_CHIP" -mcode-object-version=6 -c -o "$ASM_OBJ" -- "$ASRC"
+            test -s "$ASM_OBJ"
+
+            # Guard: verify assembly link input is ET_REL.
+            "$LLVM_READOBJ_BIN" --elf-output-style=JSON --file-headers - < "$ASM_OBJ" | \
+                "$VALIDATOR_BIN" relobj "$C_CHIP"
+
+            # Standalone HSACO link + full .kd / FP-mode / precise / symbol validation via pinned llvm-readobj stdin.
+            "$LLD_BIN" -shared "$ASM_OBJ" -o "$ASM_HSACO"
+            test -s "$ASM_HSACO"
+            ASM_HSACO_JSON="${TMP_DIR}/asm_${ASM_GROUP}_${ASM_CHIP}_${ASM_BASE}.json"
+            "$LLVM_READOBJ_BIN" --elf-output-style=JSON --file-headers --symbols --sections --section-data --notes - < "$ASM_HSACO" > "$ASM_HSACO_JSON"
+            "$VALIDATOR_BIN" hsaco "$C_ENTRY" "$C_CHIP" "$C_LDS" "$C_KA" "$C_VGPR" "$C_WAVE" "$ASM_MM" "$C_FP" < "$ASM_HSACO_JSON"
+
+            # Compile C++ qs_smoke_kernel.qk.hpp to true ET_REL (.s -> .o) for this chip, verify ET_REL,
+            # link asm + C++ into one combined HSACO, and verify ALL expected kernel + .kd symbols survive.
+            CPP_ASM="${TMP_DIR}/smoke_rel_${C_CHIP}.s"
+            CPP_OBJ="${TMP_DIR}/smoke_rel_${C_CHIP}.o"
+            if [ ! -f "$CPP_OBJ" ]; then
+                "$CLANG_BIN" -x hip --offload-arch="$C_CHIP" -mcode-object-version=6 \
+                    --cuda-device-only --no-gpu-bundle-output -nogpulib -nogpuinc \
+                    -std=c++14 -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee -DQS_REQUIRE_PRECISE=1 \
+                    -I"$INC_DIR" -S "${INC_DIR}/qs_smoke_kernel.qk.hpp" -o "$CPP_ASM"
+                "$CLANG_C_BIN" --target=amdgcn-amd-amdhsa -mcpu="$C_CHIP" -mcode-object-version=6 -c -o "$CPP_OBJ" -- "$CPP_ASM"
+                "$LLVM_READOBJ_BIN" --elf-output-style=JSON --file-headers - < "$CPP_OBJ" | \
+                    "$VALIDATOR_BIN" relobj "$C_CHIP"
+            fi
+
+            COMB_HSACO="${TMP_DIR}/comb_${ASM_GROUP}_${ASM_CHIP}_${ASM_BASE}.hsaco"
+            "$LLD_BIN" -shared "$ASM_OBJ" "$CPP_OBJ" -o "$COMB_HSACO"
+            test -s "$COMB_HSACO"
+            SMOKE_ENTRIES="qs_common_smoke_bf16,qs_common_smoke_identity_bf16,qs_common_smoke_sync_u32"
+            "$LLVM_READOBJ_BIN" --elf-output-style=JSON --file-headers --symbols --sections --section-data --notes - < "$COMB_HSACO" | \
+                "$VALIDATOR_BIN" hsaco "$C_ENTRY" "$C_CHIP" "$C_LDS" "$C_KA" "$C_VGPR" "$C_WAVE" "$ASM_MM" "$C_FP" "$SMOKE_ENTRIES"
+
+            # Negative check: standalone HSACO must fail when co-linked C++ symbols are required.
+            expect_validator_error "standalone HSACO rejects missing co-linked C++ entries" "MissingExtraEntrySymbol" "$ASM_HSACO_JSON" \
+                "$VALIDATOR_BIN" hsaco "$C_ENTRY" "$C_CHIP" "$C_LDS" "$C_KA" "$C_VGPR" "$C_WAVE" "$ASM_MM" "$C_FP" "$SMOKE_ENTRIES"
+
+            ASM_COUNT=$((ASM_COUNT + 1))
+            echo "[kg-aot] validated target=amdgpu_asm chip=${C_CHIP} entry=${C_ENTRY} math_mode=${ASM_MM} standalone+combined=ok (compile/link/kd-only; no GPU execution claim)"
+        done
+    fi
+
     if [ "$NVRTC_UNVERIFIED" -ne 0 ]; then
         echo "[kg-aot] status=unverified component=nvrtc reason=NVRTC_LIB_unset_or_unreadable" >&2
         echo "[kg-aot] INCOMPLETE: NVRTC verification was unverified (never treated as pass)" >&2
         exit 3
     fi
-    echo "[kg-aot] AOT compile finished (${PORTABLE_QK_COUNT} portable .qk.hpp, ${PORTABLE_QKH_COUNT} portable .qkh.hpp, ${PORTABLE_FUSION_COUNT} portable fusion kernel(s); compile-only, no precision claim)"
+    echo "[kg-aot] AOT compile finished (${PORTABLE_QK_COUNT} portable .qk.hpp, ${PORTABLE_QKH_COUNT} portable .qkh.hpp, ${PORTABLE_FUSION_COUNT} portable fusion kernel(s), ${ASM_COUNT} native AMDGPU .s kernel(s); compile-only, no precision claim)"
 fi
