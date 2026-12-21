@@ -196,6 +196,7 @@ SH
 done
 
 zcache="$TMP/real-zig-cache"
+k1_prefix="$TMP/k1-prefix"
 reset_hits() {
   rm -f "$state/compile_hits.log" "$state/compile_argv.log" "$state/compile_env.log"
 }
@@ -216,7 +217,7 @@ reset_hits
   SDKROOT="/tmp/poison-sdkroot" \
   CCC_OVERRIDE_OPTIONS="+-O0" \
   TMPDIR="$TMP/caller-tmp" \
-  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --summary all) \
+  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --prefix "$k1_prefix" --summary all) \
   >"$TMP/k1_r1.out" 2>"$TMP/k1_r1.err"
 r1_hits="$(hit_count)"
 
@@ -242,7 +243,7 @@ env -u CI -u QS_REQUIRE_METAL_AOT \
 reset_hits
 (cd "$ROOT" && env -u CI -u QS_REQUIRE_METAL_AOT \
   DEVELOPER_DIR="$fake_dev" \
-  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --summary all) \
+  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --prefix "$k1_prefix" --summary all) \
   >"$TMP/k1_r2.out" 2>"$TMP/k1_r2.err"
 r2_hits="$(hit_count)"
 
@@ -251,7 +252,7 @@ reset_hits
 printf '26B999\n' > "$state/sdk_build"
 (cd "$ROOT" && env -u CI -u QS_REQUIRE_METAL_AOT \
   DEVELOPER_DIR="$fake_dev" \
-  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --summary all) \
+  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --prefix "$k1_prefix" --summary all) \
   >"$TMP/k1_r3.out" 2>"$TMP/k1_r3.err"
 r3_hits="$(hit_count)"
 
@@ -261,7 +262,7 @@ printf '32023.922\n' > "$state/admitted_ver"
 printf '1\n' > "$state/patch_ver"
 (cd "$ROOT" && env -u CI -u QS_REQUIRE_METAL_AOT \
   DEVELOPER_DIR="$fake_dev" \
-  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --summary all) \
+  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --prefix "$k1_prefix" --summary all) \
   >"$TMP/k1_r4.out" 2>"$TMP/k1_r4.err"
 r4_hits="$(hit_count)"
 
@@ -301,7 +302,7 @@ SH
 chmod 755 "$fake_inst_dir/air-opt"
 (cd "$ROOT" && env -u CI -u QS_REQUIRE_METAL_AOT \
   DEVELOPER_DIR="$fake_dev" \
-  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --summary all) \
+  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --prefix "$k1_prefix" --summary all) \
   >"$TMP/k2a.out" 2>"$TMP/k2a.err"
 k2a_hits="$(hit_count)"
 
@@ -309,7 +310,7 @@ reset_hits
 printf '// metal_stdlib v2 (changed header bytes)\n' > "$fake_inc_dir/metal/metal_stdlib"
 (cd "$ROOT" && env -u CI -u QS_REQUIRE_METAL_AOT \
   DEVELOPER_DIR="$fake_dev" \
-  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --summary all) \
+  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --prefix "$k1_prefix" --summary all) \
   >"$TMP/k2b.out" 2>"$TMP/k2b.err"
 k2b_hits="$(hit_count)"
 
@@ -318,7 +319,7 @@ mv "$fake_inc_dir/metal/metal_stdlib" "$TMP/metal_stdlib.bak"
 k2c_rc=0
 (cd "$ROOT" && env -u CI -u QS_REQUIRE_METAL_AOT \
   DEVELOPER_DIR="$fake_dev" \
-  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache") \
+  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --prefix "$k1_prefix") \
   >"$TMP/k2c.out" 2>"$TMP/k2c.err" || k2c_rc=$?
 mv "$TMP/metal_stdlib.bak" "$fake_inc_dir/metal/metal_stdlib"
 
@@ -336,12 +337,12 @@ fi
 # Re-warm after K2c's intentional Step-1 failure, then confirm steady-state hit (0 compiles).
 (cd "$ROOT" && env -u CI -u QS_REQUIRE_METAL_AOT \
   DEVELOPER_DIR="$fake_dev" \
-  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --summary all) \
+  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --prefix "$k1_prefix" --summary all) \
   >"$TMP/k3_prime.out" 2>"$TMP/k3_prime.err"
 reset_hits
 (cd "$ROOT" && env -u CI -u QS_REQUIRE_METAL_AOT \
   DEVELOPER_DIR="$fake_dev" \
-  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --summary all) \
+  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --prefix "$k1_prefix" --summary all) \
   >"$TMP/k3_warm.out" 2>"$TMP/k3_warm.err"
 k3_warm_hits="$(hit_count)"
 
@@ -350,7 +351,7 @@ printf '32023.1\n' > "$state/admitted_ver"
 k3_rc=0
 (cd "$ROOT" && env -u CI -u QS_REQUIRE_METAL_AOT \
   DEVELOPER_DIR="$fake_dev" \
-  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache") \
+  "$ZIG_BIN" build precompile-metallibs --cache-dir "$zcache" --prefix "$k1_prefix") \
   >"$TMP/k3.out" 2>"$TMP/k3.err" || k3_rc=$?
 if [ "$k3_warm_hits" -eq 0 ] && [ "$k3_rc" -ne 0 ] && grep -Fq "not in admitted pins.tsv list" "$TMP/k3.err"; then
   pass "K3 real build.zig warm cache + unadmitted version fails closed (step 1 verifies every build)"
@@ -541,14 +542,17 @@ if [ -z "$k9_err" ]; then
     done
 
     if [ -z "$k9_err" ]; then
-      if ! (cd "$ROOT" && "$ZIG_BIN" build precompile-metallibs --cache-dir "$k9_cache") >"$k9_dir/build.out" 2>"$k9_dir/build.err"; then
+      k9_prefix="$k9_dir/prefix"
+      if ! (cd "$ROOT" && "$ZIG_BIN" build precompile-metallibs --cache-dir "$k9_cache" --prefix "$k9_prefix") >"$k9_dir/build.out" 2>"$k9_dir/build.err"; then
         k9_err="zig build precompile-metallibs failed: $(cat "$k9_dir/build.err")"
       else
-        k9_manifest="$(find "$k9_cache/o" -maxdepth 3 -name precompiled_metallibs.zig | head -n 1)"
-        if [ -z "$k9_manifest" ] || [ ! -f "$k9_manifest" ]; then
-          k9_err="precompiled_metallibs.zig not found in $k9_cache"
+        k9_out_dir="$k9_prefix/precompiled_metallibs"
+        k9_manifest="$k9_out_dir/precompiled_metallibs.zig"
+        if [ ! -f "$k9_manifest" ]; then
+          k9_err="precompiled_metallibs.zig not found at $k9_manifest"
+        elif ! grep -Fq "pub const precompile_enabled: bool = true;" "$k9_manifest"; then
+          k9_err="precompiled_metallibs.zig at $k9_manifest has precompile_enabled != true (stub manifest)"
         else
-          k9_out_dir="$(dirname "$k9_manifest")"
           k9_checked=0
           k9_cur_name=""
           k9_cur_lang=""
