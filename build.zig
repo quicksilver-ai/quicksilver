@@ -3183,8 +3183,8 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "export_mlx_abi", export_mlx_abi);
 
     // Delegate shared-library export-list linking to the single owner in `packages/quickdevice/build.zig`
-    // (#863, Part of #562; handles native macOS `-exported_symbols_list` + deployment target minos,
-    // Linux `--version-script`, and documents the plain-Zig fallback for non-macOS cross-builds).
+    // (#863, Part of #562; handles native macOS `-exported_symbols_list` + deployment target minos
+    // + module-derived frameworks, Linux `--version-script`, and plain-Zig fallback off macOS).
     const lib_builder = struct {
         const prefixes_ext = [_][]const u8{"qs_"};
         const prefixes_mlx = [_][]const u8{ "qs_", "mlx_" };
@@ -3205,7 +3205,6 @@ pub fn build(b: *std.Build) void {
                 tgt,
                 opt,
                 if (with_mlx_abi) &prefixes_mlx else &prefixes_ext,
-                quickdevice_build.observer_macos_link_args,
             );
         }
     };
@@ -3430,7 +3429,6 @@ pub fn build(b: *std.Build) void {
             minos15_target,
             optimize,
             &.{"qs_"},
-            &.{},
         );
         const otool_cmd = b.addSystemCommand(&.{ "/usr/bin/otool", "-l" });
         otool_cmd.addFileArg(minos15_lib);
@@ -3448,6 +3446,101 @@ pub fn build(b: *std.Build) void {
         );
         cabi_audit_step.dependOn(&otool_id_cmd.step);
         test_step.dependOn(&otool_id_cmd.step);
+
+        // Transitive framework, `-L` library-path, and `.needed = true` regression probe:
+        // root module imports a child module declaring:
+        //   - `linkFramework("IOKit", .{ .needed = true })` (requires `-Wl,-needed_framework,IOKit`,
+        //     not clang-rejected `-needed_framework`)
+        //   - `linkFramework("CoreFoundation", .{})`
+        //   - `addLibraryPath(...)` + `linkSystemLibrary("qs_lp_probe", .{ .needed = true })`
+        //     (requires `-L<dir>` forwarding and `-Wl,-needed-lqs_lp_probe`)
+        // Fails at link time if `buildExportControlledSharedLib` drops transitive module
+        // declarations, emits invalid clang driver flags, or omits `-L` search paths.
+        const fw_probe_wf = b.addWriteFiles();
+        const lp_probe_src = fw_probe_wf.add(
+            "lp_probe.zig",
+            \\pub export fn qs_lp_probe_sym() callconv(.c) usize {
+            \\    return 7;
+            \\}
+            \\
+            ,
+        );
+        const lp_probe_mod = b.createModule(.{
+            .root_source_file = lp_probe_src,
+            .target = target,
+            .optimize = optimize,
+        });
+        const lp_probe_lib = b.addLibrary(.{
+            .name = "qs_lp_probe",
+            .linkage = .dynamic,
+            .root_module = lp_probe_mod,
+        });
+        const lp_probe_dir = b.addWriteFiles();
+        _ = lp_probe_dir.addCopyFile(lp_probe_lib.getEmittedBin(), "libqs_lp_probe.dylib");
+
+        const fw_child_src = fw_probe_wf.add(
+            "fw_child.zig",
+            \\extern "c" fn IOObjectRelease(object: u32) callconv(.c) i32;
+            \\extern "c" const kCFAllocatorDefault: ?*const anyopaque;
+            \\extern "c" fn qs_lp_probe_sym() callconv(.c) usize;
+            \\pub fn touch() usize {
+            \\    const p: usize = @intFromPtr(&IOObjectRelease);
+            \\    const a: usize = @intFromPtr(&kCFAllocatorDefault);
+            \\    return p ^ a ^ qs_lp_probe_sym();
+            \\}
+            \\
+            ,
+        );
+        const fw_root_src = fw_probe_wf.add(
+            "fw_root.zig",
+            \\const child = @import("fw_child");
+            \\pub export fn qs_fw_derive_probe() callconv(.c) usize {
+            \\    return child.touch();
+            \\}
+            \\
+            ,
+        );
+        const fw_child_mod = b.createModule(.{
+            .root_source_file = fw_child_src,
+            .target = target,
+            .optimize = optimize,
+        });
+        fw_child_mod.linkFramework("IOKit", .{ .needed = true });
+        fw_child_mod.linkFramework("CoreFoundation", .{});
+        fw_child_mod.addLibraryPath(lp_probe_dir.getDirectory());
+        fw_child_mod.linkSystemLibrary("qs_lp_probe", .{ .needed = true });
+        const fw_root_mod = b.createModule(.{
+            .root_source_file = fw_root_src,
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "fw_child", .module = fw_child_mod }},
+        });
+        const fw_probe_lib = quickdevice_build.buildExportControlledSharedLib(
+            b,
+            "quicksilver_fw_probe",
+            "quicksilver_fw_probe_obj",
+            fw_root_mod,
+            target,
+            optimize,
+            &.{"qs_"},
+        );
+        const otool_fw_iokit = b.addSystemCommand(&.{ "/usr/bin/otool", "-L" });
+        otool_fw_iokit.addFileArg(fw_probe_lib);
+        otool_fw_iokit.expectStdOutMatch("IOKit.framework");
+        cabi_audit_step.dependOn(&otool_fw_iokit.step);
+        test_step.dependOn(&otool_fw_iokit.step);
+
+        const otool_fw_cf = b.addSystemCommand(&.{ "/usr/bin/otool", "-L" });
+        otool_fw_cf.addFileArg(fw_probe_lib);
+        otool_fw_cf.expectStdOutMatch("CoreFoundation.framework");
+        cabi_audit_step.dependOn(&otool_fw_cf.step);
+        test_step.dependOn(&otool_fw_cf.step);
+
+        const otool_fw_lp = b.addSystemCommand(&.{ "/usr/bin/otool", "-L" });
+        otool_fw_lp.addFileArg(fw_probe_lib);
+        otool_fw_lp.expectStdOutMatch("libqs_lp_probe.dylib");
+        cabi_audit_step.dependOn(&otool_fw_lp.step);
+        test_step.dependOn(&otool_fw_lp.step);
     }
 
     // C++ shared-library link + runtime test (#863, Part of #562):
