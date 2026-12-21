@@ -2823,6 +2823,11 @@ test "live row QD-PROBE-1 (#826 R9): only quickdevice probes (replaces QPK-2 and
         defer r_c.deinit(a);
         try expectSingleFinding(&r_c, "QD-PROBE-1", 1, 28, "detect");
 
+        const bad_cabi = "pub fn detect() void { _ = quickdevice.c_abi.qs_device_probe(0); }\n";
+        var r_cabi = try Helper.runOne(a, row_no_allow, "src/backend/backend.zig", bad_cabi);
+        defer r_cabi.deinit(a);
+        try expectSingleFinding(&r_cabi, "QD-PROBE-1", 1, 46, "detect");
+
         // Comments and string literals mentioning probeHost are ignored.
         const clean =
             \\// quickdevice.probeHost is mentioned in a comment only
@@ -3756,7 +3761,7 @@ test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, an
 
 // ── Test 19: `literal_arg` (`FS-D`) red/green fixtures, bypasses, and audited tag counts ──
 
-test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field, audits typed/entry/home_config with ZC-STALE" {
+test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field, audits typed/entry/home_config/output with ZC-STALE" {
     const a = std.testing.allocator;
     const fsd_live = findLiveRow("FS-D") orelse return error.MissingFsDRow;
 
@@ -4307,7 +4312,7 @@ test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to decl
     const cap1 = findLiveRow("CAP-1") orelse return error.MissingCap1Row;
     const cap2 = findLiveRow("CAP-2") orelse return error.MissingCap2Row;
 
-    // CAP-1: packages/quickpack/src/runner.zig is NOT an owner (avoids clash with QPK-2/QPK-3).
+    // CAP-1: packages/quickpack/src/runner.zig is NOT an owner (avoids clash with QD-PROBE-1).
     {
         const single = [_]zc.Row{cap1};
         var r_bad = try zc.checkSource(

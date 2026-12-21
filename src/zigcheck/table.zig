@@ -4719,6 +4719,7 @@ pub const rows = [_]Row{
                     .{ .exact = "observeHostNax" },
                     .{ .exact = "qd_observe_all" },
                     .{ .exact = "observeAll" },
+                    .{ .exact = "qs_device_probe" },
                 },
             },
         },
