@@ -1274,22 +1274,22 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     // fail closed with zero dispatches.
     const big_in = makeBufTensor(0x30000, 0, &.{ 13_880_000, 4096 }, .uint8);
     const big_span = try op_contract.computeSpanWithLimit(big_in.facts(), std.math.maxInt(u64));
-    try testing.expectEqual(@as(u64, 13_880_000 * 4096), big_span.elems);
-    try testing.expectEqual(@as(u64, 13_880_000 * 4096), big_span.byte_hi);
-    try testing.expectError(Error.InvalidShape, op_contract.computeSpan(big_in.facts()));
+    try std.testing.expectEqual(@as(u64, 13_880_000 * 4096), big_span.elems);
+    try std.testing.expectEqual(@as(u64, 13_880_000 * 4096), big_span.byte_hi);
+    try std.testing.expectError(Error.InvalidShape, op_contract.computeSpan(big_in.facts()));
 
     CountingMock.resetCounts();
     try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws);
-    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
     // Per-dimension boundary: maxInt(i32) (2^31 - 1) x 3 exceeds u32::max total elements but
     // every dimension fits in signed 32-bit `const constant int* <name>_shape`, so it succeeds.
     const max_i32_dim_in = makeBufTensor(0x30000, 0, &.{ std.math.maxInt(i32), 3 }, .uint8);
     CountingMock.resetCounts();
     try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{max_i32_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws);
-    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 
     // Negative dimension (e.g. a 2^31 value wrapped into signed 32-bit `i32` shape storage)
     // must be refused with InvalidShape and zero dispatches.
@@ -1300,22 +1300,22 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     bad_dim_in.strides[0] = 1;
     bad_dim_in.strides[1] = 1;
     CountingMock.resetCounts();
-    try testing.expectError(
+    try std.testing.expectError(
         Error.InvalidShape,
         qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
-    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     var bad_big_in = big_in;
     bad_big_in.byte_offset = std.math.maxInt(u64) - 16;
     CountingMock.resetCounts();
-    try testing.expectError(
+    try std.testing.expectError(
         Error.InvalidShape,
         qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
-    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
-    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try std.testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     CountingMock.resetCounts();
     try qs.custom_kernel.dispatch(
