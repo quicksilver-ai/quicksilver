@@ -10,6 +10,10 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 
+test {
+    _ = @import("objc_autoreleasepool_check.zig");
+}
+
 const ALLOWED_OBSERVER_PATH = "packages/quickdevice/src/c/qd_observe.m";
 
 const DYNAMIC_DISPATCH_API = [_][]const u8{
