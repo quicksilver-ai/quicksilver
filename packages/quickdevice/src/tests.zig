@@ -4949,3 +4949,209 @@ test "quickdevice: slc_exclusive_bytes optional u64 parsing, 0-omission, round-t
     defer proj_ov.deinit(a);
     try std.testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &base, &proj_ov, .project));
 }
+
+test "quickdevice (#962): devmatch resolveBackend checkAllAllocationFailures has no leak" {
+    const a = std.testing.allocator;
+    const gpus = [_]qd.devmatch.ProbeDeviceView{
+        .{
+            .id = "gpu0",
+            .chip = "Test GPU 0",
+            .endpoints = &.{ "rdna4", "hip", "cuda", "metal" },
+        },
+        .{
+            .id = "gpu1",
+            .chip = "Test GPU 1",
+            .endpoints = &.{ "rdna4", "hip" },
+        },
+    };
+    const host: qd.devmatch.HostProbeView = .{
+        .host_chip = "Test Host",
+        .gpus = &gpus,
+    };
+    const provided = [_][]const u8{ "rdna4", "hip", "cuda", "metal" };
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, h: qd.devmatch.HostProbeView, prov: []const []const u8) !void {
+            var prompt: qd.devmatch.BackendChoicePrompt = .{};
+            defer prompt.deinit(alloc);
+            _ = qd.devmatch.resolveBackend(alloc, h, null, null, .{
+                .provided = prov,
+            }, &prompt) catch |err| switch (err) {
+                error.BackendChoiceNeeded => return,
+                else => return err,
+            };
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ host, &provided });
+}
+
+test "quickdevice (#962): probe builders checkAllAllocationFailures have no leaks" {
+    const a = std.testing.allocator;
+
+    // 1. gpuEndpointsFromProfile
+    {
+        var p: qd.DeviceProfile = .{ .schema_version = qd.CURRENT_SCHEMA_VERSION, .source = .host };
+        defer p.deinit(a);
+        try p.addEndpoint(a, "rdna4");
+        try p.addEndpoint(a, "hip");
+        try p.addEndpoint(a, "cuda");
+        try p.addEndpoint(a, "metal");
+        const Scenario = struct {
+            fn run(alloc: std.mem.Allocator, prof_ptr: *const qd.DeviceProfile) !void {
+                const eps = try qd.probe.gpuEndpointsFromProfile(alloc, prof_ptr);
+                qd.profile.freeStrList(alloc, eps);
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, Scenario.run, .{&p});
+    }
+
+    // 2. buildLinuxHostProbe (gpus.len > 0 -> clone + toOwnedSlice)
+    {
+        const cards = [_]qd.probe.LinuxDrmCard{
+            .{
+                .card_index = 0,
+                .pci_slot = "0000:01:00.0",
+                .pci_vendor = 0x10de,
+                .pci_device = 0x2900,
+                .vram_gb = 192,
+            },
+        };
+        const cpu_info: qd.probe.CpuInfoParsed = .{
+            .model_name = "Test CPU",
+            .cpu_cores = 16,
+        };
+        const Scenario = struct {
+            fn run(alloc: std.mem.Allocator, ci: qd.probe.CpuInfoParsed, c: []const qd.probe.LinuxDrmCard) !void {
+                var hp = try qd.probe.buildLinuxHostProbe(alloc, ci, "6.8", "560.0", .x86_64, c);
+                hp.deinit(alloc);
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ cpu_info, &cards });
+    }
+
+    // 3. buildMacOsHostProbe (metal_devs empty -> fallback clone + allocPrint + append + toOwnedSlice)
+    {
+        const Scenario = struct {
+            fn run(alloc: std.mem.Allocator) !void {
+                var hp = try qd.probe.buildMacOsHostProbe(alloc, "Apple M4 Max", 16, 128 * 1024 * 1024 * 1024, "15.0", .arm64, &.{});
+                hp.deinit(alloc);
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, Scenario.run, .{});
+    }
+}
+
+test "quickdevice (#962): recipes loadRecipes and selectChain checkAllAllocationFailures" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "rdir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "rdir/apple.yaml",
+        .data =
+            \\recipe:
+            \\  name: apple-base
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\serve:
+            \\  context: 4096
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "nvidia.yaml",
+        .data =
+            \\recipe:
+            \\  name: nvidia-base
+            \\  schema: 2
+            \\target:
+            \\  vendor: nvidia
+            \\serve:
+            \\  context: 4096
+            \\
+        ,
+    });
+    const rdir_path = try std.fmt.allocPrint(a, "{s}/rdir", .{root});
+    defer a.free(rdir_path);
+    const nv_path = try std.fmt.allocPrint(a, "{s}/nvidia.yaml", .{root});
+    defer a.free(nv_path);
+    const paths = [_][]const u8{ rdir_path, nv_path };
+
+    // 1. loadRecipes with both directory and file paths
+    {
+        const Scenario = struct {
+            fn run(alloc: std.mem.Allocator, io_arg: std.Io, ps: []const []const u8) !void {
+                var set = try qd.loadRecipes(alloc, io_arg, ps, "serve", null);
+                set.deinit(alloc);
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ io, &paths });
+    }
+
+    // 2. selectChain with 1 matched recipe and 1 mismatched recipe
+    {
+        var set = try qd.loadRecipes(a, io, &paths, "serve", null);
+        defer set.deinit(a);
+        var dev = try qd.parseProfileYaml(a, M5_ULTRA_YAML);
+        defer dev.deinit(a);
+
+        const Scenario = struct {
+            fn run(alloc: std.mem.Allocator, s: *const qd.recipes.RecipeSet, d: *const qd.DeviceProfile) !void {
+                var sel = try qd.selectChain(alloc, s, d, "metal", null, null, null);
+                sel.deinit(alloc);
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ &set, &dev });
+    }
+}
+
+test "probeLinux (#962): failing allocator across fake sysfs DRM card has no slot_allocs leak" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "proc");
+    try tmp.dir.createDirPath(io, "sys/class/drm/card0/device");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card0/device/vendor", .data = "0x10de\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card0/device/device", .data = "0x2684\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card0/device/uevent", .data = "PCI_SLOT_NAME=0000:01:00.0\n" });
+
+    const proc_root = try std.fmt.allocPrint(a, "{s}/proc", .{root});
+    defer a.free(proc_root);
+    const sys_root = try std.fmt.allocPrint(a, "{s}/sys", .{root});
+    defer a.free(sys_root);
+
+    const roots: qd.probe.LinuxProbeRoots = .{
+        .proc_root = proc_root,
+        .sys_root = sys_root,
+        .allow_non_linux_for_test = true,
+    };
+
+    var fail_index: usize = 0;
+    var saw_oom = false;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        const res = qd.probe.probeLinux(failing.allocator(), roots);
+        if (res) |hp_val| {
+            var hp = hp_val;
+            const gpus_len = hp.gpus.len;
+            hp.deinit(failing.allocator());
+            if (!failing.has_induced_failure) {
+                try std.testing.expectEqual(@as(usize, 1), gpus_len);
+                break;
+            }
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+}

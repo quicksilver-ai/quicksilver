@@ -4,6 +4,9 @@ name	host	kind	source	pin
 zig	Darwin-arm64	archive	https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz	75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
 zig	Linux-x86_64	archive	https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz	3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 zig	Linux-aarch64	archive	https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz	a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+rust	Darwin-arm64	archive	https://static.rust-lang.org/dist/rust-1.94.0-aarch64-apple-darwin.tar.xz	9e55893e014e6aa76924b4cc244a289ad56de4d89d3721fbd5c7f497b31ea33c
+rust	Linux-x86_64	archive	https://static.rust-lang.org/dist/rust-1.94.0-x86_64-unknown-linux-gnu.tar.xz	e8fa4185f3ef6ae32725ff638b1ecdbff28f5d651dc0b3111e2539350d03b15a
+rust	Linux-aarch64	archive	https://static.rust-lang.org/dist/rust-1.94.0-aarch64-unknown-linux-gnu.tar.xz	c6fd6d1c925ed986df3b2c0b89bbc90ce15afb62e4d522a054e7d50c856b3c1a
 mlx-metal	Darwin-arm64	archive	https://files.pythonhosted.org/packages/ca/61/cf1053951a27d0026b634f4ad46b860ff082404c44836e24a6af7ea80d0e/mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl	a9d7fdb8586e99280ab25e3d9b978a00951f8147e8f23e2cec54c85bbd299fb7
 shellcheck	Darwin-arm64	archive	https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.darwin.aarch64.tar.xz	4ea9ce683eb2a3350fb87940161b0c2c15e5d98dff3f410860401c9c9664c11a
 shellcheck	Linux-x86_64	archive	https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz	28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754

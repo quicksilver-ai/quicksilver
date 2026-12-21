@@ -1170,7 +1170,8 @@ pub fn removeStaleTemps(allocator: Allocator, parent_fd: Fd, name: []const u8) E
     defer it.deinit();
     while (try it.next()) |ent| {
         if (ent.kind == .file and std.mem.startsWith(u8, ent.name, prefix)) {
-            try to_unlink.append(allocator, try allocator.dupe(u8, ent.name));
+            try to_unlink.ensureUnusedCapacity(allocator, 1);
+            to_unlink.appendAssumeCapacity(try allocator.dupe(u8, ent.name));
         }
     }
 

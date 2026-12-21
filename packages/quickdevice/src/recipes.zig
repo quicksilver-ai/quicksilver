@@ -192,7 +192,7 @@ fn parseOneRecipeBytes(
     std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
     const sha_hex = std.fmt.bytesToHex(digest, .lower);
 
-    var doc = qsyaml.parse(allocator, raw, .{}) catch return error.InvalidYaml;
+    var doc = qsyaml.parse(allocator, raw, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidYaml;
     defer doc.deinit();
 
     const root_map = doc.asMap(null) catch return error.InvalidYaml;
@@ -329,9 +329,11 @@ pub fn loadRecipes(
             else => return err,
         };
         if (st.kind == .directory) {
-            try dir_queue.append(allocator, try allocator.dupe(u8, p));
+            try dir_queue.ensureUnusedCapacity(allocator, 1);
+            dir_queue.appendAssumeCapacity(try allocator.dupe(u8, p));
         } else {
-            try file_paths.append(allocator, try allocator.dupe(u8, p));
+            try file_paths.ensureUnusedCapacity(allocator, 1);
+            file_paths.appendAssumeCapacity(try allocator.dupe(u8, p));
         }
     }
 
@@ -379,8 +381,9 @@ pub fn loadRecipes(
             .max_bytes = MAX_RECIPE_FILE_BYTES,
         });
         defer allocator.free(raw);
+        try loaded.ensureUnusedCapacity(allocator, 1);
         const rec = try parseOneRecipeBytes(allocator, fpath, raw, payload_key);
-        try loaded.append(allocator, rec);
+        loaded.appendAssumeCapacity(rec);
     }
 
     const recipes = try loaded.toOwnedSlice(allocator);
@@ -531,9 +534,12 @@ pub fn selectChain(
     }
     std.mem.sort(RecipeMismatch, mismatches.items, {}, mismatchLess);
 
+    const chain = try chain_list.toOwnedSlice(allocator);
+    errdefer allocator.free(chain);
+    const mismatches_slice = try mismatches.toOwnedSlice(allocator);
     return .{
-        .chain = try chain_list.toOwnedSlice(allocator),
+        .chain = chain,
         .rule = rule,
-        .mismatches = try mismatches.toOwnedSlice(allocator),
+        .mismatches = mismatches_slice,
     };
 }

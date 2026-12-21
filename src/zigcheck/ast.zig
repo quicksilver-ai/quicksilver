@@ -658,7 +658,10 @@ fn collectAggregateStrings(
         for (si.ast.fields) |val_node| {
             const inner_val = unwrapNameExpr(tree, val_node);
             if (try decodeStringNode(allocator, tree, inner_val)) |decoded| {
-                try out.append(allocator, .{ .name = decoded, .tok = tree.nodeMainToken(inner_val) });
+                out.append(allocator, .{ .name = decoded, .tok = tree.nodeMainToken(inner_val) }) catch |e| {
+                    allocator.free(decoded);
+                    return e;
+                };
             }
         }
         return;
@@ -668,7 +671,10 @@ fn collectAggregateStrings(
         for (ai.ast.elements) |elem| {
             const inner_elem = unwrapNameExpr(tree, elem);
             if (try decodeStringNode(allocator, tree, inner_elem)) |decoded| {
-                try out.append(allocator, .{ .name = decoded, .tok = tree.nodeMainToken(inner_elem) });
+                out.append(allocator, .{ .name = decoded, .tok = tree.nodeMainToken(inner_elem) }) catch |e| {
+                    allocator.free(decoded);
+                    return e;
+                };
             }
         }
     }
@@ -690,7 +696,10 @@ pub fn collectNameTokens(allocator: std.mem.Allocator, tree: *const Ast) !std.Ar
         const ti: Ast.TokenIndex = @intCast(ti_usize);
         if (tree.tokenTag(ti) == .identifier) {
             const decoded = try decodeIdent(allocator, tree.tokenSlice(ti));
-            try out.append(allocator, .{ .name = decoded, .tok = ti });
+            out.append(allocator, .{ .name = decoded, .tok = ti }) catch |e| {
+                allocator.free(decoded);
+                return e;
+            };
         }
     }
 
@@ -711,7 +720,10 @@ pub fn collectNameTokens(allocator: std.mem.Allocator, tree: *const Ast) !std.Ar
                         if (isNonNameBuiltinArg(bname, arg_i)) continue;
                         const unwrapped = unwrapNameExpr(ctx.tree, param);
                         if (try decodeStringNode(ctx.allocator, ctx.tree, unwrapped)) |decoded| {
-                            try ctx.out.append(ctx.allocator, .{ .name = decoded, .tok = ctx.tree.nodeMainToken(unwrapped) });
+                            ctx.out.append(ctx.allocator, .{ .name = decoded, .tok = ctx.tree.nodeMainToken(unwrapped) }) catch |e| {
+                                ctx.allocator.free(decoded);
+                                return e;
+                            };
                         } else {
                             try collectAggregateStrings(ctx.allocator, ctx.tree, unwrapped, ctx.out);
                         }

@@ -436,7 +436,8 @@ fn filterBackendsForGpu(
             if (!strListContains(defs, canon)) continue;
         }
         if (!strListContains(out.items, canon)) {
-            try out.append(allocator, try allocator.dupe(u8, canon));
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try allocator.dupe(u8, canon));
         }
     }
     return out.toOwnedSlice(allocator);

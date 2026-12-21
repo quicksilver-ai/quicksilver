@@ -545,6 +545,30 @@ test "fsopen: computeMadviseRange and inward MADV_DONTNEED / outward MADV_WILLNE
     try std.testing.expectEqual(@as(u8, 0x5A), buf[os_page * 3 - 1]);
 }
 
+test "fsopen (#962): removeStaleTemps checkAllAllocationFailures has no leak" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "stale_dir");
+    const dir_path = try std.fmt.allocPrint(a, "{s}/stale_dir", .{root});
+    defer a.free(dir_path);
+    var dir = try fsopen.openDir(a, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 });
+    defer dir.close();
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, io_arg: std.Io, tmp_dir: std.Io.Dir, fd: fsopen.Fd) !void {
+            try tmp_dir.writeFile(io_arg, .{ .sub_path = "stale_dir/.target.txt.fsopen-aaa", .data = "1" });
+            try tmp_dir.writeFile(io_arg, .{ .sub_path = "stale_dir/.target.txt.fsopen-bbb", .data = "2" });
+            _ = try fsopen.removeStaleTemps(alloc, fd, "target.txt");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ io, tmp.dir, dir.fd });
+}
+
 test "fsopen: readOptional and statOptional return null only on NotFound and refuse symlinks, wrong kinds, ENOTDIR, and unreadable" {
     const a = std.testing.allocator;
     const io = std.testing.io;

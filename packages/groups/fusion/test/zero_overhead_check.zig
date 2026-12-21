@@ -306,10 +306,11 @@ fn verifyPinnedMetalToolchain(
     if (rc != 0) {
         return .{ .absent = .{ .rc = rc, .stderr = res.stderr } };
     }
-    allocator.free(res.stderr);
 
     const metal_bin = try parseMetalVerifyStdout(res.stdout);
-    return .{ .ok = try allocator.dupe(u8, metal_bin) };
+    const owned = try allocator.dupe(u8, metal_bin);
+    allocator.free(res.stderr);
+    return .{ .ok = owned };
 }
 
 fn compileNvptxIr(
@@ -808,4 +809,25 @@ test "zero-overhead: verifyPinnedMetalToolchain conforms to metal_verify_record 
             return error.TestUnexpectedResult;
         },
     }
+}
+
+test "zero-overhead (#962): verifyPinnedMetalToolchain malformed stdout with non-empty stderr has no double free" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake_malformed_with_stderr.sh",
+        .data = "#!/usr/bin/env bash\nprintf 'diagnostic warning on stderr\\n' >&2\nprintf '/usr/bin/true\\t/usr/bin/true\\t32023.921\\t32023.921.5\\t/tmp\\t/dev\\tEXTRA\\n'\n",
+    });
+    const fake_script = try std.fs.path.join(a, &.{ tmp_abs, "fake_malformed_with_stderr.sh" });
+    defer a.free(fake_script);
+    try std.testing.expectError(
+        error.MalformedMetalVerifyOutput,
+        verifyPinnedMetalToolchain(a, io, fake_script),
+    );
 }
