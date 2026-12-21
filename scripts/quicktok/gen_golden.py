@@ -441,6 +441,7 @@ def verify_d10_request_refusals(qt: QtDriver) -> list[dict]:
         ("continue_final_message", {"messages": [{"role": "user", "content": "hi"}], "continue_final_message": True}, "UnsupportedFeature"),
         ("continue_final_message_kwargs", {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"continue_final_message": True}}, "UnsupportedFeature"),
         ("documents", {"messages": [{"role": "user", "content": "hi"}], "documents": [{"title": "d"}]}, "UnsupportedFeature"),
+        ("documents_kwargs", {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"documents": [{"title": "d"}]}}, "UnsupportedFeature"),
         ("empty_messages", {"messages": []}, "InvalidArg"),
         ("int_content", {"messages": [{"role": "user", "content": 123}]}, "InvalidArg"),
         ("malformed_tool_args", {"messages": [{"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "f", "arguments": "{bad"}}]}]}, "InvalidArg"),

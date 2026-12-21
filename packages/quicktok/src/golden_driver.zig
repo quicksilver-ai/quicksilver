@@ -318,7 +318,7 @@ pub fn main(init: std.process.Init) !void {
     var rbuf: [64 * 1024]u8 = undefined;
     var stdin_reader = std.Io.File.stdin().reader(io, &rbuf);
     var wbuf: [64 * 1024]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(io, &wbuf);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &wbuf);
 
     var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(gpa);

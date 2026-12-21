@@ -134,8 +134,15 @@ pub fn allowlistShasAlloc(allocator: Allocator) AllowlistError![][64]u8 {
 const DecoderKind = enum {
     byte_level,
     sentencepiece,
-    wordpiece,
 };
+
+/// Exact golden-covered Qwen2 / Qwen3-0.6B Split pre-tokenizer regex (`\p{L}+`, no `\p{M}`).
+const QWEN2_SPLIT_REGEX =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+/// Exact golden-covered Qwen3.5-0.8B Split pre-tokenizer regex (`[\p{L}\p{M}]+`).
+const QWEN35_SPLIT_REGEX =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 const TokenizerMeta = struct {
     base_vocab_size: u32 = 0,
@@ -147,8 +154,8 @@ const TokenizerMeta = struct {
     pretok_digits_individual: bool = false,
     pretok_classic_byte_level: bool = false,
     pretok_add_prefix_space: bool = false,
-    /// True when the Split regex uses `\p{L}+` without `\p{M}` (Qwen2/Qwen3-0.6B),
-    /// as distinct from `[\p{L}\p{M}]+` (Qwen3.5).
+    /// True when the Split regex is `QWEN2_SPLIT_REGEX` (Qwen2/Qwen3-0.6B),
+    /// as distinct from `QWEN35_SPLIT_REGEX` (Qwen3.5).
     pretok_qwen_no_marks: bool = false,
     decoder_kind: DecoderKind = .sentencepiece,
     decoder_replace_metaspace: bool = false,
@@ -162,173 +169,424 @@ const TokenizerMeta = struct {
     }
 };
 
-fn inspectNormalizer(n: std.json.Value, meta: *TokenizerMeta) void {
-    if (n != .object) return;
-    const t = n.object.get("type") orelse return;
-    if (t != .string) return;
+fn expectOptionalBoolField(obj: std.json.ObjectMap, key: []const u8, default_val: bool) Error!bool {
+    const val = obj.get(key) orelse return default_val;
+    if (val != .bool) {
+        diag.setFmt("tokenizer.json field '{s}' must be a boolean", .{key});
+        return error.LoadFailed;
+    }
+    return val.bool;
+}
+
+fn expectStringPatternReplace(obj: std.json.ObjectMap, want_pattern: []const u8, want_content: []const u8, stage: []const u8) Error!void {
+    const pat = obj.get("pattern") orelse {
+        diag.setFmt("unsupported {s} Replace: missing 'pattern'", .{stage});
+        return error.UnsupportedFeature;
+    };
+    const content = obj.get("content") orelse {
+        diag.setFmt("unsupported {s} Replace: missing 'content'", .{stage});
+        return error.UnsupportedFeature;
+    };
+    if (pat != .object or content != .string or !std.mem.eql(u8, content.string, want_content)) {
+        diag.setFmt("unsupported {s} Replace content or pattern", .{stage});
+        return error.UnsupportedFeature;
+    }
+    const pat_str = pat.object.get("String") orelse {
+        diag.setFmt("unsupported {s} Replace pattern (only exact String is supported)", .{stage});
+        return error.UnsupportedFeature;
+    };
+    if (pat_str != .string or !std.mem.eql(u8, pat_str.string, want_pattern)) {
+        diag.setFmt("unsupported {s} Replace pattern string", .{stage});
+        return error.UnsupportedFeature;
+    }
+}
+
+/// Fail-closed validation of `tokenizer.json`'s `normalizer` against the golden-covered table:
+/// - `null` (SmolLM2 / synthetic ByteLevel BPE)
+/// - `{"type": "NFC"}` (Qwen3-0.6B, Qwen3.5-0.8B)
+/// - `{"type": "Sequence", "normalizers": [Prepend("▁"), Replace(String(" ") -> "▁")]}` (TinyLlama-1.1B)
+fn validateNormalizer(n: std.json.Value, meta: *TokenizerMeta) Error!void {
+    if (n == .null) return;
+    if (n != .object) {
+        diag.set("tokenizer.json 'normalizer' must be null or an object");
+        return error.LoadFailed;
+    }
+    const t = n.object.get("type") orelse {
+        diag.set("tokenizer.json 'normalizer' missing 'type'");
+        return error.LoadFailed;
+    };
+    if (t != .string) {
+        diag.set("tokenizer.json 'normalizer.type' must be a string");
+        return error.LoadFailed;
+    }
     if (std.mem.eql(u8, t.string, "NFC")) {
         meta.normalizer_nfc = true;
-    } else if (std.mem.eql(u8, t.string, "Sequence")) {
-        if (n.object.get("normalizers")) |subs| {
-            if (subs == .array) {
-                for (subs.array.items) |sub| inspectNormalizer(sub, meta);
-            }
-        }
-    } else if (std.mem.eql(u8, t.string, "Prepend")) {
-        if (n.object.get("prepend")) |p| {
-            if (p == .string and std.mem.eql(u8, p.string, METASPACE_UTF8)) {
-                meta.normalizer_prepend_always = true;
-            }
-        }
-    } else if (std.mem.eql(u8, t.string, "Replace")) {
-        const pat = n.object.get("pattern") orelse return;
-        const content = n.object.get("content") orelse return;
-        if (pat == .object and content == .string and std.mem.eql(u8, content.string, METASPACE_UTF8)) {
-            if (pat.object.get("String")) |s| {
-                if (s == .string and std.mem.eql(u8, s.string, " ")) {
-                    meta.normalizer_replace_space = true;
-                }
-            }
-        }
-    }
-}
-
-fn inspectPreTokenizer(pt: std.json.Value, meta: *TokenizerMeta, has_split: *bool) void {
-    if (pt != .object) return;
-    const t = pt.object.get("type") orelse return;
-    if (t != .string) return;
-    if (std.mem.eql(u8, t.string, "Sequence")) {
-        if (pt.object.get("pretokenizers")) |subs| {
-            if (subs == .array) {
-                for (subs.array.items) |sub| inspectPreTokenizer(sub, meta, has_split);
-            }
-        }
-    } else if (std.mem.eql(u8, t.string, "Split")) {
-        has_split.* = true;
-        if (pt.object.get("pattern")) |pat| {
-            if (pat == .object) {
-                if (pat.object.get("Regex")) |rx| {
-                    if (rx == .string and
-                        std.mem.indexOf(u8, rx.string, "\\p{L}+") != null and
-                        std.mem.indexOf(u8, rx.string, "\\p{M}") == null and
-                        std.mem.indexOf(u8, rx.string, "\\p{Lu}") == null)
-                    {
-                        meta.pretok_qwen_no_marks = true;
-                    }
-                }
-            }
-        }
-    } else if (std.mem.eql(u8, t.string, "Digits")) {
-        if (pt.object.get("individual_digits")) |ind| {
-            if (ind == .bool and ind.bool) {
-                meta.pretok_digits_individual = true;
-            }
-        }
-    } else if (std.mem.eql(u8, t.string, "ByteLevel")) {
-        const use_regex = if (pt.object.get("use_regex")) |ur| (ur == .bool and ur.bool) else true;
-        const add_prefix_space = if (pt.object.get("add_prefix_space")) |aps| (aps == .bool and aps.bool) else false;
-        if (add_prefix_space) meta.pretok_add_prefix_space = true;
-        if (use_regex and !has_split.*) {
-            meta.pretok_classic_byte_level = true;
-        }
-    }
-}
-
-fn inspectDecoder(dec: std.json.Value, meta: *TokenizerMeta, replace_ord: *?usize, bf_ord: *?usize, step_idx: *usize) void {
-    if (dec != .object) return;
-    const t = dec.object.get("type") orelse return;
-    if (t != .string) return;
-    if (std.mem.eql(u8, t.string, "Sequence")) {
-        if (dec.object.get("decoders")) |subs| {
-            if (subs == .array) {
-                for (subs.array.items) |sub| inspectDecoder(sub, meta, replace_ord, bf_ord, step_idx);
-            }
-        }
         return;
     }
-    const idx = step_idx.*;
-    step_idx.* += 1;
-    if (std.mem.eql(u8, t.string, "ByteLevel")) {
-        meta.decoder_kind = .byte_level;
-    } else if (std.mem.eql(u8, t.string, "WordPiece")) {
-        meta.decoder_kind = .wordpiece;
-    } else if (std.mem.eql(u8, t.string, "Metaspace")) {
-        meta.decoder_kind = .sentencepiece;
-        meta.decoder_replace_metaspace = true;
-        if (replace_ord.* == null) replace_ord.* = idx;
-        const ps = dec.object.get("prepend_scheme");
-        if (ps == null or (ps.? == .string and !std.mem.eql(u8, ps.?.string, "never"))) {
-            meta.decoder_strip_leading_space = true;
+    if (std.mem.eql(u8, t.string, "Sequence")) {
+        const subs = n.object.get("normalizers") orelse {
+            diag.set("tokenizer.json Sequence normalizer missing 'normalizers'");
+            return error.LoadFailed;
+        };
+        if (subs != .array) {
+            diag.set("tokenizer.json Sequence normalizer 'normalizers' must be an array");
+            return error.LoadFailed;
         }
-    } else if (std.mem.eql(u8, t.string, "Replace")) {
-        const pat = dec.object.get("pattern") orelse return;
-        const content = dec.object.get("content") orelse return;
-        if (pat == .object and content == .string and std.mem.eql(u8, content.string, " ")) {
-            if (pat.object.get("String")) |s| {
-                if (s == .string and std.mem.eql(u8, s.string, METASPACE_UTF8)) {
-                    meta.decoder_replace_metaspace = true;
-                    if (replace_ord.* == null) replace_ord.* = idx;
-                }
-            }
+        if (subs.array.items.len != 2) {
+            diag.set("unsupported tokenizer normalizer Sequence (only [Prepend('▁'), Replace(' ' -> '▁')] is supported)");
+            return error.UnsupportedFeature;
         }
-    } else if (std.mem.eql(u8, t.string, "ByteFallback")) {
-        meta.decoder_byte_fallback = true;
-        if (bf_ord.* == null) bf_ord.* = idx;
-    } else if (std.mem.eql(u8, t.string, "Strip")) {
-        const content = dec.object.get("content") orelse return;
-        const start = dec.object.get("start") orelse return;
-        if (content == .string and std.mem.eql(u8, content.string, " ") and start == .integer and start.integer >= 1) {
-            meta.decoder_strip_leading_space = true;
+        const n0 = subs.array.items[0];
+        const n1 = subs.array.items[1];
+        if (n0 != .object or n1 != .object) {
+            diag.set("tokenizer.json Sequence normalizer elements must be objects");
+            return error.LoadFailed;
         }
+        const t0 = n0.object.get("type") orelse return error.LoadFailed;
+        const t1 = n1.object.get("type") orelse return error.LoadFailed;
+        if (t0 != .string or t1 != .string) return error.LoadFailed;
+        if (!std.mem.eql(u8, t0.string, "Prepend") or !std.mem.eql(u8, t1.string, "Replace")) {
+            diag.set("unsupported tokenizer normalizer Sequence (only [Prepend('▁'), Replace(' ' -> '▁')] is supported)");
+            return error.UnsupportedFeature;
+        }
+        const p = n0.object.get("prepend") orelse {
+            diag.set("unsupported Prepend normalizer: missing 'prepend'");
+            return error.UnsupportedFeature;
+        };
+        if (p != .string or !std.mem.eql(u8, p.string, METASPACE_UTF8)) {
+            diag.set("unsupported Prepend normalizer (only prepend='▁' is supported)");
+            return error.UnsupportedFeature;
+        }
+        try expectStringPatternReplace(n1.object, " ", METASPACE_UTF8, "normalizer");
+        meta.normalizer_prepend_always = true;
+        meta.normalizer_replace_space = true;
+        return;
+    }
+    diag.setFmt("unsupported tokenizer normalizer type '{s}'", .{t.string});
+    return error.UnsupportedFeature;
+}
+
+fn validateByteLevelPreTokenizer(obj: std.json.ObjectMap, want_use_regex: bool) Error!void {
+    const add_prefix_space = try expectOptionalBoolField(obj, "add_prefix_space", false);
+    if (add_prefix_space) {
+        diag.set("unsupported ByteLevel pre_tokenizer with add_prefix_space=true");
+        return error.UnsupportedFeature;
+    }
+    const use_regex = try expectOptionalBoolField(obj, "use_regex", true);
+    if (use_regex != want_use_regex) {
+        diag.setFmt("unsupported ByteLevel pre_tokenizer use_regex={} (expected {})", .{ use_regex, want_use_regex });
+        return error.UnsupportedFeature;
     }
 }
 
-fn parsePostProcessor(
+/// Fail-closed validation of `tokenizer.json`'s `pre_tokenizer` against the golden-covered table:
+/// - `null` (TinyLlama-1.1B / SentencePiece)
+/// - `ByteLevel(add_prefix_space=false, use_regex=true)` (GPT-2 classic ByteLevel)
+/// - `Sequence([Split(QWEN2_SPLIT_REGEX | QWEN35_SPLIT_REGEX, Isolated, invert=false), ByteLevel(add_prefix_space=false, use_regex=false)])` (Qwen3-0.6B, Qwen3.5-0.8B)
+/// - `Sequence([Digits(individual_digits=true), ByteLevel(add_prefix_space=false, use_regex=true)])` (SmolLM2-135M)
+fn validatePreTokenizer(pt: std.json.Value, meta: *TokenizerMeta, has_pretokenizer: *bool) Error!void {
+    if (pt == .null) return;
+    if (pt != .object) {
+        diag.set("tokenizer.json 'pre_tokenizer' must be null or an object");
+        return error.LoadFailed;
+    }
+    const t = pt.object.get("type") orelse {
+        diag.set("tokenizer.json 'pre_tokenizer' missing 'type'");
+        return error.LoadFailed;
+    };
+    if (t != .string) {
+        diag.set("tokenizer.json 'pre_tokenizer.type' must be a string");
+        return error.LoadFailed;
+    }
+    has_pretokenizer.* = true;
+
+    if (std.mem.eql(u8, t.string, "ByteLevel")) {
+        try validateByteLevelPreTokenizer(pt.object, true);
+        meta.pretok_classic_byte_level = true;
+        return;
+    }
+
+    if (std.mem.eql(u8, t.string, "Sequence")) {
+        const subs = pt.object.get("pretokenizers") orelse {
+            diag.set("tokenizer.json Sequence pre_tokenizer missing 'pretokenizers'");
+            return error.LoadFailed;
+        };
+        if (subs != .array) {
+            diag.set("tokenizer.json Sequence pre_tokenizer 'pretokenizers' must be an array");
+            return error.LoadFailed;
+        }
+        if (subs.array.items.len != 2) {
+            diag.set("unsupported tokenizer pre_tokenizer Sequence length (only [Split, ByteLevel] and [Digits, ByteLevel] are supported)");
+            return error.UnsupportedFeature;
+        }
+        const p0 = subs.array.items[0];
+        const p1 = subs.array.items[1];
+        if (p0 != .object or p1 != .object) {
+            diag.set("tokenizer.json Sequence pre_tokenizer elements must be objects");
+            return error.LoadFailed;
+        }
+        const t0 = p0.object.get("type") orelse return error.LoadFailed;
+        const t1 = p1.object.get("type") orelse return error.LoadFailed;
+        if (t0 != .string or t1 != .string) return error.LoadFailed;
+
+        if (!std.mem.eql(u8, t1.string, "ByteLevel")) {
+            diag.setFmt("unsupported tokenizer pre_tokenizer Sequence trailing type '{s}'", .{t1.string});
+            return error.UnsupportedFeature;
+        }
+
+        if (std.mem.eql(u8, t0.string, "Split")) {
+            const pat = p0.object.get("pattern") orelse {
+                diag.set("unsupported Split pre_tokenizer: missing 'pattern'");
+                return error.UnsupportedFeature;
+            };
+            if (pat != .object) {
+                diag.set("unsupported Split pre_tokenizer: 'pattern' must be an object");
+                return error.UnsupportedFeature;
+            }
+            const rx = pat.object.get("Regex") orelse {
+                diag.set("unsupported Split pre_tokenizer: only exact Regex patterns are supported");
+                return error.UnsupportedFeature;
+            };
+            if (rx != .string) {
+                diag.set("unsupported Split pre_tokenizer: 'pattern.Regex' must be a string");
+                return error.UnsupportedFeature;
+            }
+            const behavior = p0.object.get("behavior") orelse {
+                diag.set("unsupported Split pre_tokenizer: missing 'behavior'");
+                return error.UnsupportedFeature;
+            };
+            if (behavior != .string or !std.mem.eql(u8, behavior.string, "Isolated")) {
+                diag.set("unsupported Split pre_tokenizer behavior (only 'Isolated' is supported)");
+                return error.UnsupportedFeature;
+            }
+            const invert = try expectOptionalBoolField(p0.object, "invert", false);
+            if (invert) {
+                diag.set("unsupported Split pre_tokenizer with invert=true");
+                return error.UnsupportedFeature;
+            }
+            if (std.mem.eql(u8, rx.string, QWEN2_SPLIT_REGEX)) {
+                meta.pretok_qwen_no_marks = true;
+            } else if (std.mem.eql(u8, rx.string, QWEN35_SPLIT_REGEX)) {
+                meta.pretok_qwen_no_marks = false;
+            } else {
+                diag.set("unsupported Split pre_tokenizer regex (outside golden-covered Qwen2/Qwen3.5 table)");
+                return error.UnsupportedFeature;
+            }
+            try validateByteLevelPreTokenizer(p1.object, false);
+            return;
+        }
+
+        if (std.mem.eql(u8, t0.string, "Digits")) {
+            const ind = try expectOptionalBoolField(p0.object, "individual_digits", false);
+            if (!ind) {
+                diag.set("unsupported Digits pre_tokenizer (only individual_digits=true is supported)");
+                return error.UnsupportedFeature;
+            }
+            try validateByteLevelPreTokenizer(p1.object, true);
+            meta.pretok_digits_individual = true;
+            meta.pretok_classic_byte_level = true;
+            return;
+        }
+
+        diag.setFmt("unsupported tokenizer pre_tokenizer Sequence leading type '{s}'", .{t0.string});
+        return error.UnsupportedFeature;
+    }
+
+    diag.setFmt("unsupported tokenizer pre_tokenizer type '{s}'", .{t.string});
+    return error.UnsupportedFeature;
+}
+
+/// Fail-closed validation of `tokenizer.json`'s `decoder` against the golden-covered table:
+/// - `ByteLevel` (Qwen3-0.6B, Qwen3.5-0.8B, SmolLM2-135M)
+/// - `Sequence([Replace(String("▁") -> " "), ByteFallback, Fuse, Strip(content=" ", start=1, stop=0)])` (TinyLlama-1.1B)
+fn validateDecoder(dec: std.json.Value, meta: *TokenizerMeta) Error!void {
+    if (dec != .object) {
+        diag.set("unsupported tokenizer decoder (must be ByteLevel or golden-covered SentencePiece Sequence)");
+        return error.UnsupportedFeature;
+    }
+    const t = dec.object.get("type") orelse {
+        diag.set("tokenizer.json 'decoder' missing 'type'");
+        return error.LoadFailed;
+    };
+    if (t != .string) {
+        diag.set("tokenizer.json 'decoder.type' must be a string");
+        return error.LoadFailed;
+    }
+    if (std.mem.eql(u8, t.string, "ByteLevel")) {
+        meta.decoder_kind = .byte_level;
+        return;
+    }
+    if (std.mem.eql(u8, t.string, "Sequence")) {
+        const subs = dec.object.get("decoders") orelse {
+            diag.set("tokenizer.json Sequence decoder missing 'decoders'");
+            return error.LoadFailed;
+        };
+        if (subs != .array) {
+            diag.set("tokenizer.json Sequence decoder 'decoders' must be an array");
+            return error.LoadFailed;
+        }
+        if (subs.array.items.len != 4) {
+            diag.set("unsupported tokenizer decoder Sequence (only [Replace('▁' -> ' '), ByteFallback, Fuse, Strip(' ', 1, 0)] is supported)");
+            return error.UnsupportedFeature;
+        }
+        const d0 = subs.array.items[0];
+        const d1 = subs.array.items[1];
+        const d2 = subs.array.items[2];
+        const d3 = subs.array.items[3];
+        if (d0 != .object or d1 != .object or d2 != .object or d3 != .object) {
+            diag.set("tokenizer.json Sequence decoder elements must be objects");
+            return error.LoadFailed;
+        }
+        const t0 = d0.object.get("type") orelse return error.LoadFailed;
+        const t1 = d1.object.get("type") orelse return error.LoadFailed;
+        const t2 = d2.object.get("type") orelse return error.LoadFailed;
+        const t3 = d3.object.get("type") orelse return error.LoadFailed;
+        if (t0 != .string or t1 != .string or t2 != .string or t3 != .string) return error.LoadFailed;
+        if (!std.mem.eql(u8, t0.string, "Replace") or
+            !std.mem.eql(u8, t1.string, "ByteFallback") or
+            !std.mem.eql(u8, t2.string, "Fuse") or
+            !std.mem.eql(u8, t3.string, "Strip"))
+        {
+            diag.set("unsupported tokenizer decoder Sequence (only [Replace('▁' -> ' '), ByteFallback, Fuse, Strip(' ', 1, 0)] is supported)");
+            return error.UnsupportedFeature;
+        }
+        try expectStringPatternReplace(d0.object, METASPACE_UTF8, " ", "decoder");
+        const content = d3.object.get("content") orelse {
+            diag.set("unsupported Strip decoder: missing 'content'");
+            return error.UnsupportedFeature;
+        };
+        const start = d3.object.get("start") orelse {
+            diag.set("unsupported Strip decoder: missing 'start'");
+            return error.UnsupportedFeature;
+        };
+        const stop = d3.object.get("stop") orelse {
+            diag.set("unsupported Strip decoder: missing 'stop'");
+            return error.UnsupportedFeature;
+        };
+        if (content != .string or !std.mem.eql(u8, content.string, " ") or
+            start != .integer or start.integer != 1 or
+            stop != .integer or stop.integer != 0)
+        {
+            diag.set("unsupported Strip decoder (only content=' ', start=1, stop=0 is supported)");
+            return error.UnsupportedFeature;
+        }
+        meta.decoder_kind = .sentencepiece;
+        meta.decoder_replace_metaspace = true;
+        meta.decoder_byte_fallback = true;
+        meta.decoder_strip_leading_space = true;
+        meta.decoder_replace_before_byte_fallback = true;
+        return;
+    }
+    diag.setFmt("unsupported tokenizer decoder type '{s}'", .{t.string});
+    return error.UnsupportedFeature;
+}
+
+/// Fail-closed validation of `tokenizer.json`'s `post_processor` against the golden-covered table:
+/// - `null` (SmolLM2-135M)
+/// - `ByteLevel` (Qwen3-0.6B, Qwen3.5-0.8B)
+/// - `TemplateProcessing` with a single `Sequence` (`A`) plus `SpecialToken` entries resolved in `special_tokens` (TinyLlama-1.1B)
+fn validatePostProcessor(
     allocator: Allocator,
     pp: std.json.Value,
     bos_out: *std.ArrayList(u32),
     eos_out: *std.ArrayList(u32),
-) Allocator.Error!void {
-    if (pp != .object) return;
-    const t = pp.object.get("type") orelse return;
-    if (t != .string) return;
-    if (std.mem.eql(u8, t.string, "Sequence")) {
-        if (pp.object.get("processors")) |subs| {
-            if (subs == .array) {
-                for (subs.array.items) |sub| {
-                    try parsePostProcessor(allocator, sub, bos_out, eos_out);
+) (Error || Allocator.Error)!void {
+    if (pp == .null) return;
+    if (pp != .object) {
+        diag.set("tokenizer.json 'post_processor' must be null or an object");
+        return error.LoadFailed;
+    }
+    const t = pp.object.get("type") orelse {
+        diag.set("tokenizer.json 'post_processor' missing 'type'");
+        return error.LoadFailed;
+    };
+    if (t != .string) {
+        diag.set("tokenizer.json 'post_processor.type' must be a string");
+        return error.LoadFailed;
+    }
+    if (std.mem.eql(u8, t.string, "ByteLevel")) return;
+    if (!std.mem.eql(u8, t.string, "TemplateProcessing")) {
+        diag.setFmt("unsupported tokenizer post_processor type '{s}'", .{t.string});
+        return error.UnsupportedFeature;
+    }
+    const single = pp.object.get("single") orelse {
+        diag.set("tokenizer.json TemplateProcessing missing 'single'");
+        return error.LoadFailed;
+    };
+    const specials = pp.object.get("special_tokens") orelse {
+        diag.set("tokenizer.json TemplateProcessing missing 'special_tokens'");
+        return error.LoadFailed;
+    };
+    if (single != .array or specials != .object) {
+        diag.set("tokenizer.json TemplateProcessing has invalid 'single' or 'special_tokens'");
+        return error.LoadFailed;
+    }
+
+    var seq_count: usize = 0;
+    for (single.array.items) |item| {
+        if (item != .object or item.object.count() != 1) {
+            diag.set("unsupported TemplateProcessing 'single' item");
+            return error.UnsupportedFeature;
+        }
+        if (item.object.get("Sequence")) |seq_v| {
+            if (seq_v != .object) {
+                diag.set("unsupported TemplateProcessing Sequence entry");
+                return error.UnsupportedFeature;
+            }
+            if (seq_v.object.get("id")) |sid| {
+                if (sid != .string or !std.mem.eql(u8, sid.string, "A")) {
+                    diag.set("unsupported TemplateProcessing Sequence id (expected 'A')");
+                    return error.UnsupportedFeature;
                 }
             }
-        }
-        return;
-    }
-    if (!std.mem.eql(u8, t.string, "TemplateProcessing")) return;
-    const single = pp.object.get("single") orelse return;
-    const specials = pp.object.get("special_tokens") orelse return;
-    if (single != .array or specials != .object) return;
-
-    var seen_seq = false;
-    for (single.array.items) |item| {
-        if (item != .object) continue;
-        if (item.object.get("Sequence") != null) {
-            seen_seq = true;
+            seq_count += 1;
             continue;
         }
         if (item.object.get("SpecialToken")) |st| {
-            if (st != .object) continue;
-            const name_val = st.object.get("id") orelse continue;
-            if (name_val != .string) continue;
-            const spec_entry = specials.object.get(name_val.string) orelse continue;
-            if (spec_entry != .object) continue;
-            const ids_val = spec_entry.object.get("ids") orelse continue;
-            if (ids_val != .array) continue;
-            const target = if (!seen_seq) bos_out else eos_out;
-            for (ids_val.array.items) |id_val| {
-                if (id_val == .integer and id_val.integer >= 0 and id_val.integer <= std.math.maxInt(u32)) {
-                    try target.append(allocator, @intCast(id_val.integer));
-                }
+            if (st != .object) {
+                diag.set("unsupported TemplateProcessing SpecialToken entry");
+                return error.UnsupportedFeature;
             }
+            const name_val = st.object.get("id") orelse {
+                diag.set("TemplateProcessing SpecialToken missing 'id'");
+                return error.LoadFailed;
+            };
+            if (name_val != .string) {
+                diag.set("TemplateProcessing SpecialToken 'id' must be a string");
+                return error.LoadFailed;
+            }
+            const spec_entry = specials.object.get(name_val.string) orelse {
+                diag.setFmt("TemplateProcessing SpecialToken '{s}' missing from 'special_tokens'", .{name_val.string});
+                return error.UnsupportedFeature;
+            };
+            if (spec_entry != .object) {
+                diag.set("TemplateProcessing special_tokens entry must be an object");
+                return error.LoadFailed;
+            }
+            const ids_val = spec_entry.object.get("ids") orelse {
+                diag.set("TemplateProcessing special_tokens entry missing 'ids'");
+                return error.LoadFailed;
+            };
+            if (ids_val != .array) {
+                diag.set("TemplateProcessing special_tokens 'ids' must be an array");
+                return error.LoadFailed;
+            }
+            const target = if (seq_count == 0) bos_out else eos_out;
+            for (ids_val.array.items) |id_val| {
+                if (id_val != .integer or id_val.integer < 0 or id_val.integer > std.math.maxInt(u32)) {
+                    diag.set("TemplateProcessing special_tokens 'ids' contains non-u32 token ID");
+                    return error.LoadFailed;
+                }
+                try target.append(allocator, @intCast(id_val.integer));
+            }
+            continue;
         }
+        diag.set("unsupported TemplateProcessing 'single' item kind");
+        return error.UnsupportedFeature;
+    }
+    if (seq_count != 1) {
+        diag.set("unsupported TemplateProcessing 'single' template (must contain exactly one Sequence)");
+        return error.UnsupportedFeature;
     }
 }
 
@@ -367,6 +625,46 @@ fn parseAndValidateMeta(
         diag.set("tokenizer.json 'model' must be a JSON object");
         return error.LoadFailed;
     }
+    const model_type_val = model_val.object.get("type") orelse {
+        diag.set("tokenizer.json missing required 'model.type'");
+        return error.LoadFailed;
+    };
+    if (model_type_val != .string) {
+        diag.set("tokenizer.json 'model.type' must be a string");
+        return error.LoadFailed;
+    }
+    if (!std.mem.eql(u8, model_type_val.string, "BPE")) {
+        diag.setFmt("unsupported tokenizer model type '{s}' (only 'BPE' is supported)", .{model_type_val.string});
+        return error.UnsupportedFeature;
+    }
+    if (model_val.object.get("dropout")) |dv| {
+        if (dv != .null) {
+            diag.set("unsupported tokenizer model.dropout (must be null)");
+            return error.UnsupportedFeature;
+        }
+    }
+    if (model_val.object.get("continuing_subword_prefix")) |csp| {
+        if (csp != .null and !(csp == .string and csp.string.len == 0)) {
+            diag.set("unsupported tokenizer model.continuing_subword_prefix");
+            return error.UnsupportedFeature;
+        }
+    }
+    if (model_val.object.get("end_of_word_suffix")) |eow| {
+        if (eow != .null and !(eow == .string and eow.string.len == 0)) {
+            diag.set("unsupported tokenizer model.end_of_word_suffix");
+            return error.UnsupportedFeature;
+        }
+    }
+    if (model_val.object.get("unk_token")) |ut| {
+        if (ut != .null and ut != .string) {
+            diag.set("tokenizer.json 'model.unk_token' must be null or a string");
+            return error.LoadFailed;
+        }
+    }
+    _ = try expectOptionalBoolField(model_val.object, "fuse_unk", false);
+    _ = try expectOptionalBoolField(model_val.object, "byte_fallback", false);
+    _ = try expectOptionalBoolField(model_val.object, "ignore_merges", false);
+
     const vocab_val = model_val.object.get("vocab") orelse {
         diag.set("tokenizer.json missing required 'model.vocab' object");
         return error.LoadFailed;
@@ -424,6 +722,12 @@ fn parseAndValidateMeta(
                     }
                 }
             }
+            if (item.object.get("normalized")) |nv| {
+                if (nv == .bool and nv.bool) {
+                    diag.set("tokenizer.json uses unsupported added_tokens flag: normalized");
+                    return error.UnsupportedFeature;
+                }
+            }
         }
     }
 
@@ -433,22 +737,34 @@ fn parseAndValidateMeta(
     errdefer meta.deinit(allocator);
 
     if (root.get("normalizer")) |norm_val| {
-        inspectNormalizer(norm_val, &meta);
+        try validateNormalizer(norm_val, &meta);
     }
 
-    var has_split = false;
+    var has_pretokenizer = false;
     if (root.get("pre_tokenizer")) |pt_val| {
-        inspectPreTokenizer(pt_val, &meta, &has_split);
+        try validatePreTokenizer(pt_val, &meta, &has_pretokenizer);
     }
 
-    var replace_ord: ?usize = null;
-    var bf_ord: ?usize = null;
-    var dec_step: usize = 0;
-    if (root.get("decoder")) |dec_val| {
-        inspectDecoder(dec_val, &meta, &replace_ord, &bf_ord, &dec_step);
-    }
-    if (replace_ord != null and bf_ord != null and replace_ord.? < bf_ord.?) {
-        meta.decoder_replace_before_byte_fallback = true;
+    const dec_val = root.get("decoder") orelse {
+        diag.set("unsupported tokenizer without explicit decoder");
+        return error.UnsupportedFeature;
+    };
+    try validateDecoder(dec_val, &meta);
+
+    // Cross-stage family consistency check: only the two golden-covered pipelines are accepted.
+    switch (meta.decoder_kind) {
+        .byte_level => {
+            if (!has_pretokenizer or meta.normalizer_prepend_always or meta.normalizer_replace_space) {
+                diag.set("unsupported tokenizer stage combination for ByteLevel decoder");
+                return error.UnsupportedFeature;
+            }
+        },
+        .sentencepiece => {
+            if (has_pretokenizer or !meta.normalizer_prepend_always or !meta.normalizer_replace_space or meta.normalizer_nfc) {
+                diag.set("unsupported tokenizer stage combination for SentencePiece decoder");
+                return error.UnsupportedFeature;
+            }
+        },
     }
 
     var bos_list: std.ArrayList(u32) = .empty;
@@ -456,7 +772,7 @@ fn parseAndValidateMeta(
     var eos_list: std.ArrayList(u32) = .empty;
     defer eos_list.deinit(allocator);
     if (root.get("post_processor")) |pp_val| {
-        try parsePostProcessor(allocator, pp_val, &bos_list, &eos_list);
+        try validatePostProcessor(allocator, pp_val, &bos_list, &eos_list);
     }
     if (bos_list.items.len > 0) meta.post_bos_ids = try bos_list.toOwnedSlice(allocator);
     if (eos_list.items.len > 0) meta.post_eos_ids = try eos_list.toOwnedSlice(allocator);
@@ -1171,11 +1487,14 @@ pub const Tokenizer = struct {
             inner.nfc = false;
         }
 
-        // Infer default decoder kind if `decoder` was omitted in tokenizer.json.
-        if (meta.decoder_kind == .sentencepiece and inner.tok_type == .byte_level_bpe) {
-            meta.decoder_kind = .byte_level;
-        } else if (inner.tok_type == .wordpiece) {
-            meta.decoder_kind = .wordpiece;
+        // Cross-check upstream parsed model family against our validated golden-covered decoder kind.
+        const expected_tok_type: @TypeOf(inner.tok_type) = switch (meta.decoder_kind) {
+            .byte_level => .byte_level_bpe,
+            .sentencepiece => .sentencepiece_bpe,
+        };
+        if (inner.tok_type != expected_tok_type) {
+            diag.set("upstream tokenizer type disagrees with validated golden-covered pipeline");
+            return error.UnsupportedFeature;
         }
 
         var flagged_special_ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -1481,17 +1800,6 @@ pub const Tokenizer = struct {
                 const start: usize = if (self.meta.decoder_strip_leading_space and fused.items.len > 0 and fused.items[0] == ' ') 1 else 0;
                 return utf8LossyAlloc(allocator, fused.items[start..]);
             },
-            .wordpiece => {
-                var filtered: std.ArrayList(u32) = .empty;
-                defer filtered.deinit(allocator);
-                for (ids) |id| {
-                    if (skip_special_tokens and self.flagged_special_ids.contains(id)) continue;
-                    try filtered.append(allocator, id);
-                }
-                const raw = try self.inner.decode(allocator, filtered.items, false);
-                defer allocator.free(raw);
-                return utf8LossyAlloc(allocator, raw);
-            },
         }
     }
 
@@ -1533,6 +1841,7 @@ fn flushByteFallbackRun(
     pending.clearRetainingCapacity();
 }
 
+pub const DecodeStreamImpl = decode_stream.DecodeStreamImpl;
 pub const DecodeStream = decode_stream.DecodeStreamImpl(Tokenizer, Error);
 
 fn readOptionalEntry(

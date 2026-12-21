@@ -459,6 +459,13 @@ test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation
             ),
         );
         try std.testing.expectError(
+            error.UnsupportedFeature,
+            qt.normalizeChatRequestAlloc(
+                gpa,
+                \\{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"documents":[{"title":"a"}]}}
+            ),
+        );
+        try std.testing.expectError(
             error.InvalidArg,
             qt.normalizeChatRequestAlloc(
                 gpa,
@@ -484,13 +491,20 @@ test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation
 
         const compiled_shas = try qt.allowlistShasAlloc(gpa);
         defer gpa.free(compiled_shas);
-        var saw_smol = false;
-        var saw_tiny = false;
-        for (compiled_shas) |entry| {
-            if (std.mem.eql(u8, &entry, SMOLLM2_SHA256)) saw_smol = true;
-            if (std.mem.eql(u8, &entry, TINYLLAMA_SHA256)) saw_tiny = true;
+        const expected_shas = [_][]const u8{
+            "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
+            "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80",
+            SMOLLM2_SHA256,
+            TINYLLAMA_SHA256,
+        };
+        try std.testing.expectEqual(expected_shas.len, compiled_shas.len);
+        for (expected_shas) |want| {
+            var found = false;
+            for (compiled_shas) |entry| {
+                if (std.mem.eql(u8, &entry, want)) found = true;
+            }
+            try std.testing.expect(found);
         }
-        try std.testing.expect(saw_smol and saw_tiny);
     }
 
     // 3. Direct rendering of SmolLM2 and TinyLlama + mandatory D10 enforcement inside renderAlloc.
@@ -694,4 +708,296 @@ test "quicktok: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation
         for (&threads) |*t| t.join();
         try std.testing.expect(!ctx.failed.load(.acquire));
     }
+}
+
+fn expectUnsupportedTokenizer(io: std.Io, gpa: Allocator, json_bytes: []const u8) !void {
+    if (qt.Tokenizer.openJsonBytes(io, gpa, json_bytes)) |tok_val| {
+        var tok = tok_val;
+        tok.deinit();
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(error.UnsupportedFeature, err);
+    }
+    const msg = try qt.lastErrorAlloc(gpa);
+    defer gpa.free(msg);
+    try std.testing.expect(msg.len > 0);
+}
+
+test "quicktok: loader refuses unsupported model, normalizer, pre_tokenizer, decoder, and post_processor" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Unsupported normalizer (Lowercase) must fail closed.
+    {
+        const bad = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, "\"normalizer\": null,", "\"normalizer\": {\"type\": \"Lowercase\"},");
+        defer gpa.free(bad);
+        try expectUnsupportedTokenizer(io, gpa, bad);
+    }
+
+    // 2. Unsupported model types (Unigram, WordPiece) must fail closed.
+    {
+        const bad_u = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, "\"type\": \"BPE\",", "\"type\": \"Unigram\",");
+        defer gpa.free(bad_u);
+        try expectUnsupportedTokenizer(io, gpa, bad_u);
+
+        const bad_w = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, "\"type\": \"BPE\",", "\"type\": \"WordPiece\",");
+        defer gpa.free(bad_w);
+        try expectUnsupportedTokenizer(io, gpa, bad_w);
+    }
+
+    // 3. Unsupported model modifiers (dropout, continuing_subword_prefix, end_of_word_suffix).
+    {
+        const bad_drop = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, "\"dropout\": null,", "\"dropout\": 0.1,");
+        defer gpa.free(bad_drop);
+        try expectUnsupportedTokenizer(io, gpa, bad_drop);
+
+        const bad_csp = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, "\"continuing_subword_prefix\": null,", "\"continuing_subword_prefix\": \"##\",");
+        defer gpa.free(bad_csp);
+        try expectUnsupportedTokenizer(io, gpa, bad_csp);
+
+        const bad_eow = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, "\"end_of_word_suffix\": null,", "\"end_of_word_suffix\": \"</w>\",");
+        defer gpa.free(bad_eow);
+        try expectUnsupportedTokenizer(io, gpa, bad_eow);
+    }
+
+    // 4. Unsupported post_processor (RobertaProcessing) must fail closed.
+    {
+        const bad = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, "\"type\": \"TemplateProcessing\",", "\"type\": \"RobertaProcessing\",");
+        defer gpa.free(bad);
+        try expectUnsupportedTokenizer(io, gpa, bad);
+    }
+
+    // 5. Unknown Split regex containing `\p{L}+` (defeats substring matching) + Split modifiers + 2 Splits.
+    {
+        const orig_pt =
+            \\  "pre_tokenizer": {
+            \\    "type": "ByteLevel",
+            \\    "add_prefix_space": false,
+            \\    "trim_offsets": true,
+            \\    "use_regex": true
+            \\  },
+        ;
+        const bad_regex_pt =
+            \\  "pre_tokenizer": {
+            \\    "type": "Sequence",
+            \\    "pretokenizers": [
+            \\      { "type": "Split", "pattern": { "Regex": "\\p{L}+" }, "behavior": "Isolated", "invert": false },
+            \\      { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false }
+            \\    ]
+            \\  },
+        ;
+        const bad_rx = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, orig_pt, bad_regex_pt);
+        defer gpa.free(bad_rx);
+        try expectUnsupportedTokenizer(io, gpa, bad_rx);
+
+        const qwen2_pt =
+            \\  "pre_tokenizer": {
+            \\    "type": "Sequence",
+            \\    "pretokenizers": [
+            \\      { "type": "Split", "pattern": { "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, "behavior": "Isolated", "invert": false },
+            \\      { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false }
+            \\    ]
+            \\  },
+        ;
+        const bad_behavior_pt = try std.mem.replaceOwned(u8, gpa, qwen2_pt, "\"Isolated\"", "\"Removed\"");
+        defer gpa.free(bad_behavior_pt);
+        const bad_beh = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, orig_pt, bad_behavior_pt);
+        defer gpa.free(bad_beh);
+        try expectUnsupportedTokenizer(io, gpa, bad_beh);
+
+        const bad_invert_pt = try std.mem.replaceOwned(u8, gpa, qwen2_pt, "\"invert\": false", "\"invert\": true");
+        defer gpa.free(bad_invert_pt);
+        const bad_inv = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, orig_pt, bad_invert_pt);
+        defer gpa.free(bad_inv);
+        try expectUnsupportedTokenizer(io, gpa, bad_inv);
+
+        const bad_aps_pt = try std.mem.replaceOwned(u8, gpa, orig_pt, "\"add_prefix_space\": false", "\"add_prefix_space\": true");
+        defer gpa.free(bad_aps_pt);
+        const bad_aps = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, orig_pt, bad_aps_pt);
+        defer gpa.free(bad_aps);
+        try expectUnsupportedTokenizer(io, gpa, bad_aps);
+
+        const two_splits_pt =
+            \\  "pre_tokenizer": {
+            \\    "type": "Sequence",
+            \\    "pretokenizers": [
+            \\      { "type": "Split", "pattern": { "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, "behavior": "Isolated", "invert": false },
+            \\      { "type": "Split", "pattern": { "String": " " }, "behavior": "Isolated", "invert": false },
+            \\      { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false }
+            \\    ]
+            \\  },
+        ;
+        const bad_two_splits = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, orig_pt, two_splits_pt);
+        defer gpa.free(bad_two_splits);
+        try expectUnsupportedTokenizer(io, gpa, bad_two_splits);
+
+        // Positive controls: exact Qwen3-0.6B, Qwen3.5-0.8B, and SmolLM2-135M pre-tokenizer configs open cleanly.
+        const qwen2_ok = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, orig_pt, qwen2_pt);
+        defer gpa.free(qwen2_ok);
+        {
+            var tok = try qt.Tokenizer.openJsonBytes(io, gpa, qwen2_ok);
+            defer tok.deinit();
+        }
+
+        const qwen35_pt =
+            \\  "pre_tokenizer": {
+            \\    "type": "Sequence",
+            \\    "pretokenizers": [
+            \\      { "type": "Split", "pattern": { "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, "behavior": "Isolated", "invert": false },
+            \\      { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false }
+            \\    ]
+            \\  },
+        ;
+        const qwen35_ok = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, orig_pt, qwen35_pt);
+        defer gpa.free(qwen35_ok);
+        {
+            var tok = try qt.Tokenizer.openJsonBytes(io, gpa, qwen35_ok);
+            defer tok.deinit();
+        }
+
+        const smol_pt =
+            \\  "pre_tokenizer": {
+            \\    "type": "Sequence",
+            \\    "pretokenizers": [
+            \\      { "type": "Digits", "individual_digits": true },
+            \\      { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true }
+            \\    ]
+            \\  },
+        ;
+        const smol_ok = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, orig_pt, smol_pt);
+        defer gpa.free(smol_ok);
+        {
+            var tok = try qt.Tokenizer.openJsonBytes(io, gpa, smol_ok);
+            defer tok.deinit();
+        }
+    }
+
+    // 6. Unsupported decoder (`Metaspace`, `null`, missing) & Strip bounds must fail closed.
+    {
+        const bad_dec = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, "\"decoder\": {\n    \"type\": \"ByteLevel\",", "\"decoder\": {\n    \"type\": \"Metaspace\",");
+        defer gpa.free(bad_dec);
+        try expectUnsupportedTokenizer(io, gpa, bad_dec);
+
+        const orig_dec =
+            \\  "decoder": {
+            \\    "type": "ByteLevel",
+            \\    "add_prefix_space": true,
+            \\    "trim_offsets": true,
+            \\    "use_regex": true
+            \\  },
+        ;
+        const null_dec = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, orig_dec, "  \"decoder\": null,");
+        defer gpa.free(null_dec);
+        try expectUnsupportedTokenizer(io, gpa, null_dec);
+
+        const missing_dec = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, orig_dec, "");
+        defer gpa.free(missing_dec);
+        try expectUnsupportedTokenizer(io, gpa, missing_dec);
+
+        const bad_strip = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_METASPACE_BYTEFALLBACK_JSON, "\"stop\": 0", "\"stop\": 1");
+        defer gpa.free(bad_strip);
+        try expectUnsupportedTokenizer(io, gpa, bad_strip);
+    }
+
+    // 7. Unsupported SentencePiece normalizer variants (non-metaspace Prepend, reversed order) & normalized added_token.
+    {
+        const bad_prep = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_METASPACE_BYTEFALLBACK_JSON, "\"prepend\": \"▁\"", "\"prepend\": \"!\"");
+        defer gpa.free(bad_prep);
+        try expectUnsupportedTokenizer(io, gpa, bad_prep);
+
+        const bad_norm_at = try std.mem.replaceOwned(u8, gpa, SYNTHETIC_BPE_SPECIAL_JSON, "\"normalized\": false, \"special\": true", "\"normalized\": true, \"special\": true");
+        defer gpa.free(bad_norm_at);
+        try expectUnsupportedTokenizer(io, gpa, bad_norm_at);
+    }
+
+    // 8. Positive unit pins: TemplateProcessing EOS append and >16-token DecodeStream window slide.
+    {
+        const eos_json = try std.mem.replaceOwned(
+            u8,
+            gpa,
+            SYNTHETIC_BPE_SPECIAL_JSON,
+            \\    "single": [
+            \\      { "SpecialToken": { "id": "<bos>", "type_id": 0 } },
+            \\      { "Sequence": { "id": "A", "type_id": 0 } }
+            \\    ],
+            ,
+            \\    "single": [
+            \\      { "SpecialToken": { "id": "<bos>", "type_id": 0 } },
+            \\      { "Sequence": { "id": "A", "type_id": 0 } },
+            \\      { "SpecialToken": { "id": "<|end|>", "type_id": 0 } }
+            \\    ],
+            ,
+        );
+        defer gpa.free(eos_json);
+        const eos_json2 = try std.mem.replaceOwned(
+            u8,
+            gpa,
+            eos_json,
+            \\      "<bos>": { "id": "<bos>", "ids": [1], "tokens": ["<bos>"] }
+            ,
+            \\      "<bos>": { "id": "<bos>", "ids": [1], "tokens": ["<bos>"] },
+            \\      "<|end|>": { "id": "<|end|>", "ids": [2], "tokens": ["<|end|>"] }
+            ,
+        );
+        defer gpa.free(eos_json2);
+        var tok = try qt.Tokenizer.openJsonBytes(io, gpa, eos_json2);
+        defer tok.deinit();
+        const ids = try tok.encodeAlloc(gpa, "Hello", .{
+            .add_special_tokens = true,
+            .encode_special_tokens = false,
+        });
+        defer gpa.free(ids);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 21, 2 }, ids);
+    }
+    {
+        var tok = try qt.Tokenizer.openJsonBytes(io, gpa, SYNTHETIC_METASPACE_BYTEFALLBACK_JSON);
+        defer tok.deinit();
+        var stream = try tok.newDecodeStream(true);
+        defer stream.deinit();
+        try std.testing.expect((try stream.step(1)) == null);
+        try std.testing.expectEqualStrings("Hello", (try stream.step(15)) orelse return error.TestUnexpectedResult);
+        for (0..22) |_| {
+            try std.testing.expectEqualStrings(" world", (try stream.step(20)) orelse return error.TestUnexpectedResult);
+        }
+    }
+}
+
+test "quicktok: DecodeStream returns DecodeFailed on prefix mismatch (InvalidPrefix)" {
+    const gpa = std.testing.allocator;
+
+    const MismatchTok = struct {
+        pub fn decodeAlloc(_: *const @This(), allocator: Allocator, ids: []const u32, _: bool) (qt.Error || Allocator.Error)![]u8 {
+            if (ids.len == 0) return allocator.dupe(u8, "");
+            if (ids.len == 1 and ids[0] == 1) return allocator.dupe(u8, "hello");
+            if (ids.len == 2 and ids[0] == 1 and ids[1] == 2) return allocator.dupe(u8, "world!");
+            return allocator.dupe(u8, "world!!");
+        }
+    };
+    const tok: MismatchTok = .{};
+    var stream = qt.DecodeStreamImpl(MismatchTok, qt.Error).init(gpa, &tok, true);
+    defer stream.deinit();
+
+    const first = (try stream.step(1)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("hello", first);
+    try std.testing.expectError(error.DecodeFailed, stream.step(2));
+    const msg = try qt.lastErrorAlloc(gpa);
+    defer gpa.free(msg);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "InvalidPrefix") != null);
+
+    // Positive control: incomplete UTF-8 ending in U+FFFD still buffers (`null`) until completed.
+    const BufferingTok = struct {
+        pub fn decodeAlloc(_: *const @This(), allocator: Allocator, ids: []const u32, _: bool) (qt.Error || Allocator.Error)![]u8 {
+            if (ids.len == 0) return allocator.dupe(u8, "");
+            if (ids.len == 1) return allocator.dupe(u8, "a");
+            if (ids.len == 2) return allocator.dupe(u8, "a\u{FFFD}");
+            return allocator.dupe(u8, "a😀");
+        }
+    };
+    const btok: BufferingTok = .{};
+    var bstream = qt.DecodeStreamImpl(BufferingTok, qt.Error).init(gpa, &btok, true);
+    defer bstream.deinit();
+
+    try std.testing.expectEqualStrings("a", (try bstream.step(1)) orelse return error.TestUnexpectedResult);
+    try std.testing.expect((try bstream.step(2)) == null);
+    try std.testing.expectEqualStrings("😀", (try bstream.step(3)) orelse return error.TestUnexpectedResult);
 }

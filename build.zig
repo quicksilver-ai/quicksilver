@@ -2498,6 +2498,7 @@ pub fn build(b: *std.Build) void {
         quickserve_quicktok_step.dependOn(&fail.step);
         quickserve_quicktok_tsan_step.dependOn(&fail.step);
         quicktok_golden_step.dependOn(&fail.step);
+        test_step.dependOn(&fail.step);
     }
 
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");

@@ -8,6 +8,7 @@
 //! while preserving exact leading-space `Strip` semantics at index 0.
 
 const std = @import("std");
+const diag = @import("diag.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -66,13 +67,23 @@ pub fn DecodeStreamImpl(comptime TokenizerType: type, comptime DecodeError: type
             );
             defer self.allocator.free(new_text);
 
-            // Match `tokenizers-0.22.1/src/tokenizer/decode_stream.rs`:
-            // Only emit once `new_text` extends `prefix_text` and does not end in U+FFFD
-            // (which signals an incomplete multi-byte UTF-8 sequence or ByteFallback run).
-            if (new_text.len > prefix_text.len and
-                std.mem.startsWith(u8, new_text, prefix_text) and
-                !std.mem.endsWith(u8, new_text, REPLACEMENT_CHAR))
-            {
+            // Match `tokenizers-0.22.1/src/tokenizer/mod.rs:1109-1116` (`step_decode_stream`):
+            // - Wait (`null`) while `new_text` is not longer than `prefix_text` (e.g. skipped
+            //   special token) or ends in U+FFFD (incomplete multi-byte UTF-8 / ByteFallback run).
+            // - If `new_text` is longer than `prefix_text` and does not end in U+FFFD, it MUST
+            //   start with `prefix_text`; otherwise fail closed with `error.DecodeFailed`
+            //   (`DecodeStreamError::InvalidPrefix`) instead of stalling on a stale prefix.
+            if (new_text.len > prefix_text.len) {
+                if (std.mem.endsWith(u8, new_text, REPLACEMENT_CHAR)) {
+                    return null;
+                }
+                if (!std.mem.startsWith(u8, new_text, prefix_text)) {
+                    diag.setFmt(
+                        "decode stream prefix mismatch (InvalidPrefix): expected prefix '{s}', got '{s}'",
+                        .{ prefix_text, new_text },
+                    );
+                    return error.DecodeFailed;
+                }
                 const delta = new_text[prefix_text.len..];
                 const out = try self.allocator.dupe(u8, delta);
                 self.last_delta = out;
