@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const declaration = @import("declaration.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -268,7 +269,7 @@ pub const EnvLookup = struct {
     pub fn get(self: EnvLookup, key: [:0]const u8) ?[]const u8 {
         if (std.mem.eql(u8, key, "PATH")) {
             if (self.path_override) |p| return p;
-        } else if (std.mem.eql(u8, key, "HF_TOKEN")) {
+        } else if (std.mem.eql(u8, key, declaration.HF_TOKEN_VAR)) {
             if (self.hf_token_override) |t| return t;
         }
         return self.getFn(self.ctx, key);
@@ -644,7 +645,7 @@ fn buildChildEnv(
             try appendParentGitConfig(allocator, args.env_lookup, &git_cfg);
 
             for (args.extra_env) |pair| {
-                if (std.mem.eql(u8, pair.key, "HF_TOKEN")) continue;
+                if (std.mem.eql(u8, pair.key, declaration.HF_TOKEN_VAR)) continue;
                 if (std.mem.eql(u8, pair.key, "GIT_CEILING_DIRECTORIES")) continue;
                 if (isReservedGitConfigEnvKey(pair.key)) {
                     std.debug.print("qpk: build environment refuses reserved git config key '{s}'\n", .{pair.key});
@@ -1262,7 +1263,7 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
         allocator.free(cfg);
     };
     if (spec.uses_hf_secret) {
-        if (args.env_lookup.get("HF_TOKEN")) |tok| {
+        if (args.env_lookup.get(declaration.HF_TOKEN_VAR)) |tok| {
             auth_cfg = try buildCurlAuthConfig(allocator, tok);
         }
     }

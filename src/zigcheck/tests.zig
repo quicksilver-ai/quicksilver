@@ -4220,22 +4220,48 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
     }
 }
 
-test "live row QPK-BOUNDARY-1: strings_only_in_owners confines RESERVED_KEYS literals to declaration.zig" {
+test "live row ENV-3 (D2): comptime qsenv.TABLE names confine non-POSIX env literals to qsenv while os_standard HOME passes" {
     const a = std.testing.allocator;
-    var row_opt: ?zc.Row = null;
-    for (zc.table.rows) |row| {
-        if (std.mem.eql(u8, row.id, "QPK-BOUNDARY-1")) row_opt = row;
-    }
-    try std.testing.expect(row_opt != null);
-    const single = [_]zc.Row{row_opt.?};
+    // QPK-BOUNDARY-1 is deleted and subsumed by ENV-3.
+    try std.testing.expect(findLiveRow("QPK-BOUNDARY-1") == null);
 
-    const owner_src = "pub const ENDPOINT_VAR = \"QUICKSILVER_ENDPOINT\";\n";
-    // Owner passes; non-owner string literal (including hex-escaped) is caught.
+    var env3 = findLiveRow("ENV-3") orelse return error.MissingEnv3Row;
+    env3.allow = &.{};
+    const single = [_]zc.Row{env3};
+
+    // Owner (`packages/qsenv/src/qsenv.zig`) passes; non-owner literal `"QPK_DEVICE"` (including
+    // hex-escaped) fails ENV-3; `os_standard` `"HOME"` passes outside qsenv.
     var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
     defer st.deinit(a);
     var r: zc.Report = .{};
     defer r.deinit(a);
-    try zc.rules.checkBytes(a, "packages/quickpack/src/declaration.zig", owner_src, &single, NO_ALLOW, &st, &r);
+    try zc.rules.checkBytes(
+        a,
+        "packages/qsenv/src/qsenv.zig",
+        "pub const X = \"\\x51PK_DEVICE\";\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try zc.rules.checkBytes(
+        a,
+        "packages/qsenv/src/tests.zig",
+        "pub const Y = \"\\x51PK_ENDPOINT\";\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try zc.rules.checkBytes(
+        a,
+        "packages/quickpack/src/runner.zig",
+        "pub fn okHome() []const u8 { return \"HOME\"; }\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
     try zc.rules.checkBytes(
         a,
         "packages/quickpack/src/runner.zig",
@@ -4246,7 +4272,7 @@ test "live row QPK-BOUNDARY-1: strings_only_in_owners confines RESERVED_KEYS lit
         &r,
     );
     try st.finalize(a, &single, NO_ALLOW, &r);
-    try expectSingleFinding(&r, "QPK-BOUNDARY-1", 1, 34, "bad");
+    try expectSingleFinding(&r, "ENV-3", 1, 34, "bad");
 }
 
 test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to declared owners (runner.zig excluded)" {

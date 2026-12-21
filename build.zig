@@ -968,14 +968,16 @@ pub fn addZigCheck(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    qsenv_mod: *std.Build.Module,
 ) *std.Build.Step {
-    return addZigCheckHandles(b, test_step, optimize).step;
+    return addZigCheckHandles(b, test_step, optimize, qsenv_mod).step;
 }
 
 fn addZigCheckHandles(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    qsenv_mod: *std.Build.Module,
 ) ZigCheckHandles {
     const host = b.graph.host;
     // Detect repo root, active Zig std dir, and any unpacked CI toolchain directory under repo root.
@@ -1024,6 +1026,7 @@ fn addZigCheckHandles(
         .target = host,
         .optimize = optimize,
     });
+    test_mod.addImport("qsenv", qsenv_mod);
     test_mod.addOptions("zc_test_opts", zc_test_opts);
     const unit_tests = b.addTest(.{
         .name = "zigcheck-unit-test",
@@ -1037,6 +1040,7 @@ fn addZigCheckHandles(
         .target = host,
         .optimize = .ReleaseSafe,
     });
+    exe_mod.addImport("qsenv", qsenv_mod);
     const exe = b.addExecutable(.{
         .name = "zigcheck",
         .root_module = exe_mod,
@@ -1405,7 +1409,7 @@ pub fn build(b: *std.Build) void {
         b.step("kernel-group-manifest-check", "Verify packages/groups/*/quickpack.yaml deps cover @import/.cpp_header/#include and are acyclic").dependOn(&run_kg_manifest.step);
     }
 
-    const zc_handles = addZigCheckHandles(b, test_step, optimize);
+    const zc_handles = addZigCheckHandles(b, test_step, optimize, core_host.qsenv);
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{
@@ -1784,11 +1788,19 @@ pub fn build(b: *std.Build) void {
     const update_env_docs_step = b.step("update-env-docs", "Regenerate docs/ENVIRONMENT.md from packages/qsenv/src/qsenv.zig");
     update_env_docs_step.dependOn(&run_gen_env_docs.step);
 
-    // Compile and execute `qsenv-gen-docs` into a scratch build output during `qsenv-test` (and
-    // `zig build test`) so `update-env-docs` cannot silently rot without mutating the source tree.
+    // Compile and run `qsenv-gen-docs` to a scratch output plus the cross-language name check
+    // on every `qsenv-test` (and `zig build test`) so neither can silently rot.
     const run_gen_env_docs_smoke = b.addRunArtifact(qsenv_gen_docs_exe);
     _ = run_gen_env_docs_smoke.addOutputFileArg("ENVIRONMENT.md");
     qsenv_test_step.dependOn(&run_gen_env_docs_smoke.step);
+
+    const check_env_names_cmd = b.addSystemCommand(&.{ "python3", "scripts/check-env-names.py", "--self-test", "--names-exe" });
+    check_env_names_cmd.setCwd(b.path("."));
+    check_env_names_cmd.addFileArg(qsenv_gen_docs_exe.getEmittedBin());
+    check_env_names_cmd.addArg("--repo-root");
+    check_env_names_cmd.addDirectoryArg(b.path("."));
+    check_env_names_cmd.has_side_effects = true;
+    qsenv_test_step.dependOn(&check_env_names_cmd.step);
 
     const qsyaml_unit_tests = b.addTest(.{
         .name = "qsyaml-unit-test",
@@ -2081,6 +2093,37 @@ pub fn build(b: *std.Build) void {
     } else {
         quicktok_dylib_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-test").step);
         quicktok_dylib_tsan_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-tsan-test").step);
+    }
+
+    const quicktok_golden_manifest_opt = b.option([]const u8, "quicktok-golden-manifest", "Path to golden_manifest.json produced by scripts/quicktok/gen_golden.py (required for quicktok-golden-test)");
+    const quicktok_golden_step = b.step("quicktok-golden-test", "Replay real-model golden_manifest.json through Zig quicktok wrapper (requires -Dquicktok-lib and -Dquicktok-golden-manifest)");
+    if (quicktok_lib_opt != null and quicktok_golden_manifest_opt != null) {
+        const quicktok_golden_opts = b.addOptions();
+        quicktok_golden_opts.addOption([]const u8, "quicktok_lib_path", quicktok_lib_opt.?);
+        quicktok_golden_opts.addOption([]const u8, "golden_manifest_path", quicktok_golden_manifest_opt.?);
+        const quicktok_golden_test_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quicktok/src/golden_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core.fsopen },
+                .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quicktok_golden_opts", .module = quicktok_golden_opts.createModule() },
+            },
+        });
+        quicktok_golden_test_mod.addAnonymousImport("allowlist_rs", .{
+            .root_source_file = b.path("packages/quicktok/rust/src/allowlist.rs"),
+        });
+        const quicktok_golden_tests = b.addTest(.{
+            .name = "quicktok-golden-test",
+            .root_module = quicktok_golden_test_mod,
+        });
+        const run_quicktok_golden = b.addRunArtifact(quicktok_golden_tests);
+        run_quicktok_golden.has_side_effects = true;
+        quicktok_golden_step.dependOn(&run_quicktok_golden.step);
+    } else {
+        quicktok_golden_step.dependOn(&b.addFail("-Dquicktok-lib=<path> and -Dquicktok-golden-manifest=<path> are required for quicktok-golden-test").step);
     }
 
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");

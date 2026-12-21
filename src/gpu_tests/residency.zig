@@ -1596,3 +1596,187 @@ test "gpu: #875 WriteSet M03: undeclared and declared in-place custom-kernel inp
         }
     }
 }
+
+test "gpu: qs_buffer_contents drains ARC autorelease on non-Cocoa worker threads (zero retain leak)" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.info.backend != .metal) return error.SkipZigTest;
+
+    const Worker = struct {
+        dev: qs.Device,
+        queue: qs.Stream,
+        after_alloc: usize = 0,
+        after_copies: usize = 0,
+        has_probe: bool = false,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            // Buffer.alloc invokes qs_buffer_contents once; each copyFromHost/copyToHost invokes
+            // qs_buffer_contents again. On a bare std.Thread (no enclosing NSAutoreleasePool),
+            // missing @autoreleasepool around NS_RETURNS_INNER_POINTER `[b contents]` accumulates
+            // one leaked ARC retain per call until thread exit.
+            var buf = qs.Buffer.alloc(self.dev, 4096) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer buf.deinit();
+            const info0 = qs.backend.metal.bufferTrackingInfoForTest(buf.raw) orelse return;
+            self.has_probe = true;
+            self.after_alloc = info0.retain_count;
+            var payload: [64]u8 = @splat(0x5A);
+            var i: usize = 0;
+            while (i < 8) : (i += 1) {
+                buf.copyFromHost(self.queue, 0, &payload) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                buf.copyToHost(self.queue, &payload, 0) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+            const info1 = qs.backend.metal.bufferTrackingInfoForTest(buf.raw) orelse return;
+            self.after_copies = info1.retain_count;
+        }
+    };
+
+    var w: Worker = .{ .dev = ctx.dev, .queue = ctx.queue };
+    const th = try std.Thread.spawn(.{}, Worker.run, .{&w});
+    th.join();
+    if (w.err) |e| return e;
+    if (!w.has_probe) return error.SkipZigTest;
+    // Sole owner retain count must stay at 1 after Buffer.alloc and 16 copyH2D/copyD2H calls.
+    try std.testing.expectEqual(@as(usize, 1), w.after_alloc);
+    try std.testing.expectEqual(@as(usize, 1), w.after_copies);
+}
+
+test "gpu: SlabPool registers > 768 MiB buffer in MTLResidencySet" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, ctx.dev, ctx.queue, ctx.holdContext());
+    defer pool.deinit();
+
+    // Fails on main if the old 768 MiB `RESIDENCY_MAX_BYTES` cap is restored: a 1 GiB pool slab
+    // must be registered in the queue's MTLResidencySet immediately on acquire. On paravirtual
+    // CI VMs without residency-set support or with max_buffer_bytes < 1 GiB, the > 768 MiB cap
+    // itself is not exercised; fall back to a small slab so Lane A runs with zero skips.
+    const one_gib: usize = 1024 * 1024 * 1024;
+    if (ctx.queue.supportsResidency() and ctx.dev.info.max_buffer_bytes >= one_gib) {
+        const pb = try pool.acquire(one_gib);
+        defer pool.release(pb);
+        ctx.queue.commitResidency();
+        try std.testing.expect(pb.buf.isResident());
+        if (qs.backend.metal.residencyContainsForTest(ctx.queue.raw, pb.buf.raw)) |is_res| {
+            try std.testing.expect(is_res);
+        }
+    } else {
+        const pb = try pool.acquire(64 * 1024);
+        defer pool.release(pb);
+        try std.testing.expectEqual(ctx.queue.supportsResidency(), pb.buf.isResident());
+    }
+}
+
+test "gpu: managed_payload residency is lazy on CPU use and registers > 8 GiB on makeArrayResident" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    // Allocate an 8 GiB + 16 KiB page-aligned region (> 8 GiB) whenever the device's
+    // max_buffer_length permits it (real Apple Silicon hosts). Note:
+    // `mlx_array_new_data_managed_payload` wraps the backing region via `newBufferWithBytesNoCopy`,
+    // which faults the pages in (~8 GB RSS while this test runs). On constrained paravirtual CI
+    // VMs where max_buffer_length < 8 GiB + 16 KiB, fall back to 16 MiB so Lane A executes with
+    // zero skips (the > 8 GiB cap itself is exercised on Apple Silicon hosts where
+    // max_buffer_length >= 8 GiB + 16 KiB).
+    const row_bytes: usize = 16384;
+    const want_bytes: usize = 8 * 1024 * 1024 * 1024 + row_bytes;
+    var max_buf_bytes: usize = 0;
+    const dev_gpu = m.mlx_device_new_type(.gpu, 0);
+    defer _ = m.mlx_device_free(dev_gpu);
+    var dev_info = m.mlx_device_info_new();
+    if (dev_info.ctx != null) {
+        defer _ = m.mlx_device_info_free(dev_info);
+        if (m.mlx_device_info_get(&dev_info, dev_gpu) == 0) {
+            _ = m.mlx_device_info_get_size(&max_buf_bytes, dev_info, "max_buffer_length");
+        }
+    }
+    const total_bytes: usize = if (max_buf_bytes >= want_bytes)
+        want_bytes
+    else
+        16 * 1024 * 1024;
+    const n_rows: usize = total_bytes / row_bytes;
+    const backing = try std.heap.page_allocator.alloc(u8, total_bytes);
+
+    const BackingOwner = struct {
+        slice: []u8,
+        freed: std.atomic.Value(u32) = .init(0),
+
+        fn dtor(ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
+            std.heap.page_allocator.free(self.slice);
+            _ = self.freed.fetchAdd(1, .acq_rel);
+        }
+    };
+    var owner: BackingOwner = .{ .slice = backing };
+    const sh = [_]c_int{ @intCast(n_rows), @intCast(row_bytes) };
+    const cpu_table = m.mlx_array_new_data_managed_payload(
+        backing.ptr,
+        &sh,
+        2,
+        .uint8,
+        &owner,
+        BackingOwner.dtor,
+    );
+    if (cpu_table.ctx == null) {
+        std.heap.page_allocator.free(backing);
+        return error.TestUnexpectedResult;
+    }
+
+    // 1. CPU-only laziness: touching host metadata and running an unrelated GPU op + commit must
+    // leave the table unregistered in MTLResidencySet.
+    try std.testing.expect(m.mlx_array_data_uint8(cpu_table) != null);
+    const a = m.mlx_array_new_float(2.0);
+    defer _ = m.mlx_array_free(a);
+    const b = m.mlx_array_new_float(3.0);
+    defer _ = m.mlx_array_free(b);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, a, b, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    m.commitResidency();
+
+    try std.testing.expect(!m.arrayIsResidentForTest(cpu_table));
+    if (m.runtimeQueueForTest()) |q_stream| {
+        if (m.arrayTensorForTest(cpu_table)) |wt| {
+            if (wt.mtl_buf) |raw| {
+                if (qs.backend.metal.residencyContainsForTest(q_stream.raw, raw)) |is_res| {
+                    try std.testing.expect(!is_res);
+                }
+            }
+        }
+    }
+
+    // 2. Explicit GPU-use residency (fails on main when the old 8 GiB `WEIGHT_RESIDENCY_MAX_BYTES`
+    // cap is restored on hosts with max_buffer_length >= 8 GiB + 16 KiB): calling
+    // `makeArrayResident` must register the 8 GiB + 16 KiB buffer in MTLResidencySet.
+    m.makeArrayResident(cpu_table);
+    m.commitResidency();
+    if (m.runtimeQueueForTest()) |q_stream| {
+        if (q_stream.supportsResidency()) {
+            try std.testing.expect(m.arrayIsResidentForTest(cpu_table));
+            if (m.arrayTensorForTest(cpu_table)) |wt| {
+                if (wt.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q_stream.raw, raw)) |is_res| {
+                        try std.testing.expect(is_res);
+                    }
+                }
+            }
+        }
+    }
+
+    _ = m.mlx_array_free(cpu_table);
+    try std.testing.expectEqual(@as(u32, 1), owner.freed.load(.acquire));
+}
