@@ -45,7 +45,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
         if (recipe.detectHostProbeForManifestAlloc(a, io, if (m_opt) |*m| m else null, null, null, target_env)) |probe_val| {
             var probe = probe_val;
             defer probe.deinit(a);
-            if (try lf.resolveActiveSection(a, if (m_opt) |*m| m else null, probe.endpoint, &probe.device_profile)) |sec| {
+            var sec_st_opt: ?store.Store = store.Store.openOptional(a, ".", .live) catch null;
+            defer if (sec_st_opt) |*s| s.close();
+            const sec_st_ptr: ?*const store.Store = if (sec_st_opt) |*s| s else null;
+            if (try lf.resolveActiveSection(a, if (m_opt) |*m| m else null, sec_st_ptr, probe.endpoint, &probe.device_profile)) |sec| {
                 break :blk_ent sec.entries.items;
             }
         } else |_| {}

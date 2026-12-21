@@ -958,9 +958,23 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         });
     defer if (m_opt) |*m| m.deinit();
 
+    // A symlinked store always fails PathEscape. A missing store is fine only
+    // when the lock has no packages (checked before the loop); with entries it
+    // fails as NotInstalled.
+    var st_opt = store.Store.openOptional(allocator, ".", .live) catch |err| switch (err) {
+        error.PathEscape => {
+            std.debug.print("qpk verify: FAIL {s}: store path is a symlink or wrong type\n", .{manifest.STORE_DIR});
+            return error.PathEscape;
+        },
+        error.IoFailed => return error.IoFailed,
+        error.NotInstalled => null,
+    };
+    defer if (st_opt) |*s| s.close();
+    const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
+
     const active_sec: *const manifest.LockSection = blk_sec: {
         if (m_opt) |*m| {
-            // DeepSeek F12: plain `qpk verify` ALWAYS resolves the current lock section
+            // #822: plain `qpk verify` ALWAYS resolves the current lock section
             // and validates its resolution fingerprint unconditionally whenever `quickpack.yaml`
             // exists (not gated on `--endpoint`/`--device` flags or env vars).
             probe_opt = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), m);
@@ -986,7 +1000,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         };
         if (probe_opt) |*sp| recipe.printDeviceSummaryLine(allocator, null, sp);
         if (probe_opt) |*probe| {
-            if (try lf.resolveActiveSection(allocator, null, probe.endpoint, &probe.device_profile)) |sec| {
+            if (try lf.resolveActiveSection(allocator, null, st_ptr, probe.endpoint, &probe.device_profile)) |sec| {
                 break :blk_sec sec;
             }
         }
@@ -1002,19 +1016,6 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             return error.EmptyLockfile;
         }
     }
-
-    // A symlinked store always fails PathEscape. A missing store is fine only
-    // when the lock has no packages (checked before the loop); with entries it
-    // fails as NotInstalled.
-    var st_opt = store.Store.openOptional(allocator, ".", .live) catch |err| switch (err) {
-        error.PathEscape => {
-            std.debug.print("qpk verify: FAIL {s}: store path is a symlink or wrong type\n", .{manifest.STORE_DIR});
-            return error.PathEscape;
-        },
-        error.IoFailed => return error.IoFailed,
-        error.NotInstalled => null,
-    };
-    defer if (st_opt) |*s| s.close();
 
     var ok: usize = 0;
     for (active_sec.entries.items) |*e| {
@@ -1087,7 +1088,10 @@ fn activeLockEntries(
     if (recipe.detectHostProbeForManifestAlloc(allocator, io, m_opt, null, null, .{})) |probe_val| {
         var probe = probe_val;
         defer probe.deinit(allocator);
-        if (lf.resolveActiveSection(allocator, m_opt, probe.endpoint, &probe.device_profile) catch null) |sec| {
+        var st_opt: ?store.Store = store.Store.openOptional(allocator, ".", .live) catch null;
+        defer if (st_opt) |*s| s.close();
+        const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
+        if (lf.resolveActiveSection(allocator, m_opt, st_ptr, probe.endpoint, &probe.device_profile) catch null) |sec| {
             return sec.entries.items;
         }
     } else |_| {}
@@ -2045,7 +2049,10 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     const list_entries: []const manifest.LockEntry = blk_le: {
         if (!lf.isLegacy()) {
-            if (try lf.resolveActiveSection(allocator, &m, rc.probe.endpoint, &rc.probe.device_profile)) |sec| {
+            var st_opt: ?store.Store = store.Store.openOptional(allocator, ".", .live) catch null;
+            defer if (st_opt) |*s| s.close();
+            const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
+            if (try lf.resolveActiveSection(allocator, &m, st_ptr, rc.probe.endpoint, &rc.probe.device_profile)) |sec| {
                 break :blk_le sec.entries.items;
             }
         }

@@ -471,7 +471,7 @@ echo "PASS T7: changing device_id/hostname does not alter Lock v4 section finger
 )
 echo "PASS T8: fresh checkout in qpk run fails closed directing to qpk install --frozen"
 
-# ── Test 9 (DeepSeek F12): Plain `qpk verify` (zero flags/env) catches edited target: predicate ──
+# ── Test 9 (#822): Plain `qpk verify` (zero flags/env) catches edited target: predicate ──
 mkdir -p "$work/t9-plain-verify"
 cat > "$work/t9-plain-verify/quickpack.yaml" <<YAML
 package:
@@ -527,5 +527,87 @@ PY
   grep -Fq "LockfileMalformed" "$work/cmd.log"
 )
 echo "PASS T10: Lock v4 omits license: and refuses license: in v4"
+
+# ── Test 11 (#822): Single decider for transitive target: deps in qpk verify / run / install ──
+make_pkg "$work/pkgs/leaf_apple10" "leaf_apple10" ""
+make_pkg "$work/pkgs/parent_t11" "parent_t11" "$(cat <<YAML
+kernels:
+  leaf_apple10:
+    source: path
+    path: $work/pkgs/leaf_apple10
+    endpoints: [metal]
+    target:
+      vendor: apple
+      gpu_family: apple10
+YAML
+)"
+
+cat > "$work/profiles/apple9.yaml" <<'YAML'
+schema_version: 1
+device_id: apple-m4-fixture
+chip: Apple M4 Max
+vendor: apple
+os: macos
+arch: arm64
+gpu_family: apple9
+vram_gb: 64
+endpoints: [metal]
+features: [simdgroup_matrix]
+YAML
+
+cat > "$work/profiles/apple10.yaml" <<'YAML'
+schema_version: 1
+device_id: apple-m5-fixture
+chip: Apple M5 Max
+vendor: apple
+os: macos
+arch: arm64
+gpu_family: apple10
+vram_gb: 64
+endpoints: [metal]
+features: [simdgroup_matrix]
+YAML
+
+mkdir -p "$work/t11-trans-parity"
+cat > "$work/t11-trans-parity/quickpack.yaml" <<YAML
+package:
+  name: trans-parity-app
+  version: 0.1.0
+libs:
+  parent_t11:
+    source: path
+    path: $work/pkgs/parent_t11
+scripts:
+  ok: "echo ok"
+YAML
+(
+  cd "$work/t11-trans-parity"
+  # 11a. Lock + install on apple10 (single section containing transitive leaf_apple10).
+  "$qpk" lock --device "$work/profiles/apple10.yaml" >/dev/null 2>&1
+  test -d .quickpack/libs/parent_t11
+  test -d .quickpack/kernels/leaf_apple10
+  "$qpk" verify --device "$work/profiles/apple10.yaml" >/dev/null 2>&1
+  # On apple9, the apple10 section MUST be refused by both verify and run (not selected!).
+  expect_fail "$qpk" verify --device "$work/profiles/apple9.yaml"
+  grep -Fq "ResolutionDrift" "$work/cmd.log"
+  expect_fail "$qpk" run --device "$work/profiles/apple9.yaml" ok
+  grep -Fq "ResolutionDrift" "$work/cmd.log"
+
+  # 11b. Lock apple9 alongside apple10 (R8 preserves both sections).
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  grep -Eq '^[[:space:]]+"?metal/macos/arm64"?:' quickpack.lock
+  grep -Fq 'metal/macos/arm64+kernels:leaf_apple10@' quickpack.lock
+  # Frozen install + verify + run on apple9 selects ONLY the apple9 section (no leaf_apple10).
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  test -d .quickpack/libs/parent_t11
+  test ! -d .quickpack/kernels/leaf_apple10
+  "$qpk" verify --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" run --device "$work/profiles/apple9.yaml" ok >/dev/null 2>&1
+  # On apple10 with only apple9 installed, verify selects apple10's section and reports NotInstalled
+  # for leaf_apple10 (never silently falls back to apple9's section!).
+  expect_fail "$qpk" verify --device "$work/profiles/apple10.yaml"
+  grep -Fq "NotInstalled" "$work/cmd.log"
+)
+echo "PASS T11: qpk verify/run/install enforce transitive target: deps through single resolveActiveSection owner"
 
 echo "ALL S2a TARGET + LOCK V4 ACCEPTANCE TESTS PASSED"

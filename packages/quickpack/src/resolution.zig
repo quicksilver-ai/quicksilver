@@ -126,7 +126,34 @@ pub fn checkFingerprint(
         std.debug.print("{s}: legacy v{d} lockfile cannot be used; run `qpk lock` to migrate\n", .{ command, lf.legacy_version.? });
         return error.LegacyLockfile;
     }
-    const sec = (try lf.resolveActiveSection(a, m, endpoint, profile)) orelse {
+    var st_opt = store.Store.openOptional(a, ".", .live) catch |err| {
+        if (err == error.PathEscape) {
+            std.debug.print("{s}: FAIL {s}: store path is a symlink or wrong type\n", .{ command, manifest.STORE_DIR });
+        }
+        return err;
+    };
+    defer if (st_opt) |*s| s.close();
+    const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
+
+    const sec = (lf.resolveActiveSection(a, m, st_ptr, endpoint, profile) catch |err| {
+        if (err == error.PathEscape) {
+            if (st_ptr) |st| {
+                outer: for (lf.sections.items) |*s| {
+                    for (s.entries.items) |*e| {
+                        var pkg = st.openPackage(e.kind, e.name) catch |perr| {
+                            if (perr == error.PathEscape) {
+                                std.debug.print("{s}: FAIL {s}: package folder is a symlink or wrong type\n", .{ command, e.name });
+                                break :outer;
+                            }
+                            continue;
+                        };
+                        pkg.close();
+                    }
+                }
+            }
+        }
+        return err;
+    }) orelse {
         std.debug.print("{s}: FAIL resolution drift (no lockfile section for endpoint={s}, os={s}, arch={s})\n", .{
             command,
             endpoint,

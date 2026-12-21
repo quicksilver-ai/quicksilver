@@ -4514,6 +4514,14 @@ pub fn installManifestDeps(
     const os_str = manifest.profileOsName(profile);
     const arch_str = manifest.profileArchName(profile);
 
+    var st_opt: ?store.Store = store.Store.openRoot(allocator, eff_opts.store_root) catch |err| switch (err) {
+        error.NotInstalled => null,
+        error.PathEscape => return error.PathEscape,
+        error.IoFailed => return error.IoFailed,
+    };
+    defer if (st_opt) |*s| s.close();
+    const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
+
     // Seed working single-section lockfile from existing matching section or legacy entries.
     var working_lock = manifest.Lockfile.init(allocator);
     defer working_lock.deinit();
@@ -4523,7 +4531,12 @@ pub fn installManifestDeps(
         for (lockfile.entries.items) |*e| {
             try working_lock.entries.append(allocator, try e.clone(allocator));
         }
-    } else if (try lockfile.resolveActiveSection(allocator, root_manifest, active_endpoint, profile)) |ps| {
+    } else if (lockfile.resolveActiveSection(allocator, root_manifest, st_ptr, active_endpoint, profile) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathEscape => return error.PathEscape,
+        error.IoFailed => return error.IoFailed,
+        error.FileTooBig, error.ManifestMalformed => return error.InvalidTransitiveManifest,
+    }) |ps| {
         working_lock.resolution = ps.resolution;
         for (ps.entries.items) |*e| {
             try working_lock.entries.append(allocator, try e.clone(allocator));
@@ -4573,44 +4586,41 @@ pub fn installManifestDeps(
         arch_str,
         final_res.matched_targets.items,
     );
-    errdefer allocator.free(sec_key);
+    defer allocator.free(sec_key);
 
-    var new_sec: manifest.LockSection = .{
-        .key = sec_key,
-        .backend = try allocator.dupe(u8, active_endpoint),
-        .os = try allocator.dupe(u8, os_str),
-        .arch = try allocator.dupe(u8, arch_str),
-    };
-    errdefer new_sec.deinit(allocator);
-    if (quickdevice.devmatch.isKnown(profile.gpu_family)) {
-        new_sec.gpu_family = try allocator.dupe(u8, profile.gpu_family);
-    }
-    if (quickdevice.devmatch.isKnown(profile.chip)) {
-        new_sec.chip = try allocator.dupe(u8, profile.chip);
-    }
-    new_sec.matched_targets = final_res.matched_targets;
-    final_res.matched_targets = .empty;
-    new_sec.attested_features = final_res.attested_features;
-    final_res.attested_features = .empty;
-    const prov = try root_manifest.providedBackendsAlloc(allocator);
-    defer {
-        for (prov) |pb| allocator.free(pb);
-        if (prov.len > 0) allocator.free(prov);
-    }
-    for (prov) |pb| {
-        try manifest.appendUniqueOwnedStr(allocator, &new_sec.provided_backends, pb);
-    }
-    manifest.sortOwnedStrings(new_sec.provided_backends.items);
-    new_sec.entries = working_lock.entries;
-    working_lock.entries = .empty;
+    {
+        var new_sec = try manifest.LockSection.initCopy(allocator, sec_key, active_endpoint, os_str, arch_str);
+        errdefer new_sec.deinit(allocator);
+        if (quickdevice.devmatch.isKnown(profile.gpu_family)) {
+            new_sec.gpu_family = try allocator.dupe(u8, profile.gpu_family);
+        }
+        if (quickdevice.devmatch.isKnown(profile.chip)) {
+            new_sec.chip = try allocator.dupe(u8, profile.chip);
+        }
+        new_sec.matched_targets = final_res.matched_targets;
+        final_res.matched_targets = .empty;
+        new_sec.attested_features = final_res.attested_features;
+        final_res.attested_features = .empty;
+        const prov = try root_manifest.providedBackendsAlloc(allocator);
+        defer {
+            for (prov) |pb| allocator.free(pb);
+            if (prov.len > 0) allocator.free(prov);
+        }
+        for (prov) |pb| {
+            try manifest.appendUniqueOwnedStr(allocator, &new_sec.provided_backends, pb);
+        }
+        manifest.sortOwnedStrings(new_sec.provided_backends.items);
+        new_sec.entries = working_lock.entries;
+        working_lock.entries = .empty;
 
-    if (lockfile.isLegacy() or lockfile.entries.items.len > 0) {
-        lockfile.legacy_version = null;
-        lockfile.resolution = null;
-        for (lockfile.entries.items) |*e| e.deinit(lockfile.allocator);
-        lockfile.entries.clearRetainingCapacity();
+        if (lockfile.isLegacy() or lockfile.entries.items.len > 0) {
+            lockfile.legacy_version = null;
+            lockfile.resolution = null;
+            for (lockfile.entries.items) |*e| e.deinit(lockfile.allocator);
+            lockfile.entries.clearRetainingCapacity();
+        }
+        try lockfile.upsertSection(new_sec);
     }
-    try lockfile.upsertSection(new_sec);
     return final_res.installed_count;
 }
 
@@ -5084,25 +5094,22 @@ test "Q3 lock records per-dependency limits and rejects malformed ones" {
         .from = try a.dupe(u8, "root:app"),
         .want = try a.dupe(u8, "head"),
     });
-    var big_sec: manifest.LockSection = .{
-        .key = try a.dupe(u8, "metal/macos/arm64"),
-        .backend = try a.dupe(u8, "metal"),
-        .os = try a.dupe(u8, "macos"),
-        .arch = try a.dupe(u8, "arm64"),
-    };
-    errdefer big_sec.deinit(a);
-    try big_sec.entries.append(a, .{
-        .name = try a.dupe(u8, "big"),
-        .kind = .lib,
-        .source = .url,
-        .resolved = try a.dupe(u8, "https://example.org/big.tar.gz"),
-        .subdir = try a.dupe(u8, "pkg"),
-        .base_identity_sha256 = try a.dupe(u8, base_id),
-        .limits = .{ .entries = 2_000_000, .bytes = 32 * 1024 * 1024 * 1024 },
-        .sha256 = try a.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ digest),
-        .edges = edges,
-    });
-    try lf.upsertSection(big_sec);
+    {
+        var big_sec = try manifest.LockSection.initCopy(a, "metal/macos/arm64", "metal", "macos", "arm64");
+        errdefer big_sec.deinit(a);
+        try big_sec.entries.append(a, .{
+            .name = try a.dupe(u8, "big"),
+            .kind = .lib,
+            .source = .url,
+            .resolved = try a.dupe(u8, "https://example.org/big.tar.gz"),
+            .subdir = try a.dupe(u8, "pkg"),
+            .base_identity_sha256 = try a.dupe(u8, base_id),
+            .limits = .{ .entries = 2_000_000, .bytes = 32 * 1024 * 1024 * 1024 },
+            .sha256 = try a.dupe(u8, manifest.TREE_DIGEST_PREFIX ++ digest),
+            .edges = edges,
+        });
+        try lf.upsertSection(big_sec);
+    }
     const text = try lf.serialize(a);
     defer a.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "        limits:\n          entries: 2000000\n          bytes: 34359738368\n") != null);
@@ -5677,8 +5684,12 @@ pub fn installTransactional(
     var direct_targets = try manifest.collectDirectMatchedTargetsAlloc(a, m, endpoint, profile);
     defer direct_targets.deinit(a);
 
+    var live_st_opt = try store.Store.openOptional(a, ".", .live);
+    defer if (live_st_opt) |*s| s.close();
+    const live_st_ptr: ?*const store.Store = if (live_st_opt) |*s| s else null;
+
     const prior_sec_opt: ?*const manifest.LockSection = if (!lf.isLegacy())
-        try lf.resolveActiveSection(a, m, endpoint, profile)
+        try lf.resolveActiveSection(a, m, live_st_ptr, endpoint, profile)
     else
         null;
     const prior_sec_key_copy: ?[]u8 = if (prior_sec_opt) |ps| try a.dupe(u8, ps.key) else null;
@@ -5822,7 +5833,7 @@ pub fn installTransactional(
         arch_str,
         final_matched_targets.items,
     );
-    errdefer allocator.free(final_section_key);
+    defer allocator.free(final_section_key);
 
     // A filtered operation can still cover the entire active project.
     const root_from = try manifest.formatRootFromAlloc(a, m.name);
@@ -5858,77 +5869,73 @@ pub fn installTransactional(
         break :blk false;
     };
 
-    var new_section: manifest.LockSection = .{
-        .key = final_section_key,
-        .backend = try allocator.dupe(u8, endpoint),
-        .os = try allocator.dupe(u8, os_str),
-        .arch = try allocator.dupe(u8, arch_str),
-        .resolution = null,
-    };
-    errdefer new_section.deinit(allocator);
-    if (quickdevice.devmatch.isKnown(profile.gpu_family)) {
-        new_section.gpu_family = try allocator.dupe(u8, profile.gpu_family);
-    }
-    if (quickdevice.devmatch.isKnown(profile.chip)) {
-        new_section.chip = try allocator.dupe(u8, profile.chip);
-    }
-    new_section.attested_features = final_attested_features;
-    final_attested_features = .empty;
-    new_section.matched_targets = final_matched_targets;
-    final_matched_targets = .empty;
-    if (options.provided_backends.len > 0) {
-        for (options.provided_backends) |pb| {
-            try manifest.appendUniqueOwnedStr(allocator, &new_section.provided_backends, pb);
+    {
+        var new_section = try manifest.LockSection.initCopy(allocator, final_section_key, endpoint, os_str, arch_str);
+        errdefer new_section.deinit(allocator);
+        if (quickdevice.devmatch.isKnown(profile.gpu_family)) {
+            new_section.gpu_family = try allocator.dupe(u8, profile.gpu_family);
         }
-    } else {
-        const prov = try m.providedBackendsAlloc(allocator);
-        defer {
-            for (prov) |pb| allocator.free(pb);
-            if (prov.len > 0) allocator.free(prov);
+        if (quickdevice.devmatch.isKnown(profile.chip)) {
+            new_section.chip = try allocator.dupe(u8, profile.chip);
         }
-        for (prov) |pb| {
-            try manifest.appendUniqueOwnedStr(allocator, &new_section.provided_backends, pb);
+        new_section.attested_features = final_attested_features;
+        final_attested_features = .empty;
+        new_section.matched_targets = final_matched_targets;
+        final_matched_targets = .empty;
+        if (options.provided_backends.len > 0) {
+            for (options.provided_backends) |pb| {
+                try manifest.appendUniqueOwnedStr(allocator, &new_section.provided_backends, pb);
+            }
+        } else {
+            const prov = try m.providedBackendsAlloc(allocator);
+            defer {
+                for (prov) |pb| allocator.free(pb);
+                if (prov.len > 0) allocator.free(prov);
+            }
+            for (prov) |pb| {
+                try manifest.appendUniqueOwnedStr(allocator, &new_section.provided_backends, pb);
+            }
         }
-    }
-    manifest.sortOwnedStrings(new_section.provided_backends.items);
-    new_section.entries = working_lock.entries;
-    working_lock.entries = .empty;
+        manifest.sortOwnedStrings(new_section.provided_backends.items);
+        new_section.entries = working_lock.entries;
+        working_lock.entries = .empty;
 
-    new_section.resolution = if (complete)
-        try new_section.fingerprintOrder(allocator, m, resolved_builds, options.inputs_digest, options.sort_lists)
-    else
-        null;
-    if (options.expected_fingerprint) |expected| {
-        if (new_section.resolution == null or !std.mem.eql(u8, &expected, &new_section.resolution.?))
-            return error.FrozenResolutionMismatch;
-    }
-    if (options.expected_section_key) |expected_key| {
-        if (!std.mem.eql(u8, expected_key, new_section.key))
-            return error.FrozenResolutionMismatch;
-    }
+        new_section.resolution = if (complete)
+            try new_section.fingerprintOrder(allocator, m, resolved_builds, options.inputs_digest, options.sort_lists)
+        else
+            null;
+        if (options.expected_fingerprint) |expected| {
+            if (new_section.resolution == null or !std.mem.eql(u8, &expected, &new_section.resolution.?))
+                return error.FrozenResolutionMismatch;
+        }
+        if (options.expected_section_key) |expected_key| {
+            if (!std.mem.eql(u8, expected_key, new_section.key))
+                return error.FrozenResolutionMismatch;
+        }
 
-    // Migrate legacy lock cleanly; for v4 locks, preserve all other machines' sections verbatim (R8).
-    if (lf.isLegacy()) {
-        lf.legacy_version = null;
-        lf.resolution = null;
-        for (lf.entries.items) |*e| e.deinit(lf.allocator);
-        lf.entries.clearRetainingCapacity();
-        for (lf.sections.items) |*s| s.deinit(lf.allocator);
-        lf.sections.clearRetainingCapacity();
-    } else if (options.remove_root != null) {
-        if (prior_sec_key_copy) |old_key| {
-            if (!std.mem.eql(u8, old_key, new_section.key)) {
-                for (lf.sections.items, 0..) |*s, idx| {
-                    if (std.mem.eql(u8, s.key, old_key)) {
-                        s.deinit(lf.allocator);
-                        _ = lf.sections.orderedRemove(idx);
-                        break;
+        // Migrate legacy lock cleanly; for v4 locks, preserve all other machines' sections verbatim (R8).
+        if (lf.isLegacy()) {
+            lf.legacy_version = null;
+            lf.resolution = null;
+            for (lf.entries.items) |*e| e.deinit(lf.allocator);
+            lf.entries.clearRetainingCapacity();
+            for (lf.sections.items) |*s| s.deinit(lf.allocator);
+            lf.sections.clearRetainingCapacity();
+        } else if (options.remove_root != null) {
+            if (prior_sec_key_copy) |old_key| {
+                if (!std.mem.eql(u8, old_key, new_section.key)) {
+                    for (lf.sections.items, 0..) |*s, idx| {
+                        if (std.mem.eql(u8, s.key, old_key)) {
+                            s.deinit(lf.allocator);
+                            _ = lf.sections.orderedRemove(idx);
+                            break;
+                        }
                     }
                 }
             }
         }
+        try lf.upsertSection(new_section);
     }
-    try lf.upsertSection(new_section);
 
     const lock = try lf.serialize(a);
     try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-lock"), lock);

@@ -202,60 +202,6 @@ fn validateLibraryRelPath(rel: []const u8) LookupError!void {
     }
 }
 
-fn sectionMatchesInstalledTransitiveTargets(
-    a: Allocator,
-    io: std.Io,
-    st_opt: ?*const store.Store,
-    sec: *const manifest.LockSection,
-    backend: []const u8,
-    profile: *const quickdevice.DeviceProfile,
-) LookupError!bool {
-    const st = st_opt orelse return true;
-    for (sec.entries.items) |*ent| {
-        var pkg_dir = st.openPackage(ent.kind, ent.name) catch |err| switch (err) {
-            error.NotInstalled => continue,
-            error.PathEscape => return error.PathEscape,
-            error.IoFailed => return error.IoFailed,
-        };
-        defer pkg_dir.close();
-
-        var dep_m_opt = dep_manifest.loadDepManifest(a, io, &pkg_dir) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.FileTooBig => return error.FileTooBig,
-            error.PathEscape => return error.PathEscape,
-            error.NotInstalled => continue,
-            error.IoFailed => return error.IoFailed,
-            else => return error.ManifestMalformed,
-        };
-        defer if (dep_m_opt) |*dm| dm.deinit();
-        const dep_m = if (dep_m_opt) |*dm| dm else continue;
-
-        for (dep_m.deps.items) |*td| {
-            if (td.target == null) continue;
-            const base_id = try manifest.baseIdentitySha256(a, td);
-            defer a.free(base_id);
-            const matches = td.matchesDevice(backend, profile);
-            if (matches) {
-                var found_mt = false;
-                for (sec.matched_targets.items) |*mt| {
-                    if (mt.kind == td.kind and std.mem.eql(u8, mt.name, td.name) and std.mem.eql(u8, mt.slot, base_id)) {
-                        found_mt = true;
-                        break;
-                    }
-                }
-                if (!found_mt) return false;
-            } else {
-                for (sec.entries.items) |*cand| {
-                    if (cand.kind != td.kind) continue;
-                    if (!std.mem.eql(u8, manifest.packageBaseName(cand.name), td.name)) continue;
-                    if (cand.hasRequester(ent.name)) return false;
-                }
-            }
-        }
-    }
-    return true;
-}
-
 /// Returns `<project_dir>/.quickpack/backends` through `store.kindPath` (single path owner).
 pub fn backendSearchDir(a: Allocator, project_dir: []const u8) Allocator.Error![]u8 {
     const store_root = try normalizedStoreRoot(a, project_dir);
@@ -395,9 +341,8 @@ pub fn lockProvidedBackends(
 /// `backend`, and `profile` without mutating disk or consulting process CWD:
 /// - Refuses missing (`LockfileMissing`), legacy v1/v2/v3 (`LegacyLockfile`), and malformed
 ///   (`LockfileMalformed`) lockfiles.
-/// - Selects the active section via `manifest.Lockfile.resolveActiveSection` (direct `target:`
-///   deps + attested features) and validates installed transitive `target:` deps via `store.Store`
-///   + `dep_manifest.loadDepManifest`.
+/// - Selects the active section via the single owner `manifest.Lockfile.resolveActiveSection`
+///   (direct + installed transitive `target:` deps and attested features).
 /// - Verifies the per-section `"qpk-resolution-v4"` fingerprint via `LockSection.checkFingerprintInDir`
 ///   anchored on `proj_dir.fd`.
 pub fn checkLock(
@@ -407,6 +352,7 @@ pub fn checkLock(
     backend: []const u8,
     profile: *const quickdevice.DeviceProfile,
 ) LookupError!LockCheckResult {
+    _ = io;
     if (!manifest.isSafeEndpointName(backend)) return error.InvalidName;
 
     var proj_dir = try openProjectDir(a, project_dir, error.LockfileMissing);
@@ -422,31 +368,7 @@ pub fn checkLock(
     defer if (st_opt) |*s| s.close();
     const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
 
-    // Fast path: delegate directly to S2a's single owner `Lockfile.resolveActiveSection`.
-    var filtered_lf: ?manifest.Lockfile = null;
-    defer if (filtered_lf) |*flf| flf.deinit();
-
-    var sec_opt = try lf.resolveActiveSection(a, &m, backend, profile);
-    if (sec_opt) |sec| {
-        if (!try sectionMatchesInstalledTransitiveTargets(a, io, st_ptr, sec, backend, profile)) {
-            if (lf.sections.items.len <= 1) {
-                return error.LockSectionMissing;
-            }
-            // Multi-section lockfile with non-attested transitive `target:` distinction: filter
-            // to sections whose installed transitive `target:` deps match `profile`, then
-            // delegate selection back to `resolveActiveSection` (single decider).
-            var cand = manifest.Lockfile.init(a);
-            errdefer cand.deinit();
-            for (lf.sections.items) |*s| {
-                if (try sectionMatchesInstalledTransitiveTargets(a, io, st_ptr, s, backend, profile)) {
-                    try cand.sections.append(a, try s.clone(a));
-                }
-            }
-            filtered_lf = cand;
-            sec_opt = try filtered_lf.?.resolveActiveSection(a, &m, backend, profile);
-        }
-    }
-    const sec = sec_opt orelse return error.LockSectionMissing;
+    const sec = (try lf.resolveActiveSection(a, &m, st_ptr, backend, profile)) orelse return error.LockSectionMissing;
 
     if (sec.resolution == null) return error.ResolutionDrift;
     for (sec.entries.items) |*e| {
@@ -503,12 +425,7 @@ fn testMakeSection(
     entries: []const manifest.LockEntry,
     set_resolution: bool,
 ) !manifest.LockSection {
-    var sec: manifest.LockSection = .{
-        .key = try a.dupe(u8, ""),
-        .backend = try a.dupe(u8, backend),
-        .os = try a.dupe(u8, os_str),
-        .arch = try a.dupe(u8, arch_str),
-    };
+    var sec = try manifest.LockSection.initCopy(a, "", backend, os_str, arch_str);
     errdefer sec.deinit(a);
     for (provided) |p| try sec.provided_backends.append(a, try a.dupe(u8, p));
     for (attested) |f| try sec.attested_features.append(a, try a.dupe(u8, f));

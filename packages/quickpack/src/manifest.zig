@@ -13,6 +13,7 @@ const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
 const store = @import("store.zig");
+const dep_manifest = @import("dep_manifest.zig");
 const patchsrc = @import("patchsrc.zig");
 
 const Allocator = std.mem.Allocator;
@@ -3178,14 +3179,31 @@ pub const LockSection = struct {
         self.entries.deinit(a);
     }
 
-    pub fn clone(self: *const LockSection, a: Allocator) Allocator.Error!LockSection {
-        var out: LockSection = .{
-            .key = try a.dupe(u8, self.key),
-            .backend = try a.dupe(u8, self.backend),
-            .os = try a.dupe(u8, self.os),
-            .arch = try a.dupe(u8, self.arch),
-            .resolution = self.resolution,
+    pub fn initCopy(
+        a: Allocator,
+        key: []const u8,
+        backend: []const u8,
+        os: []const u8,
+        arch: []const u8,
+    ) Allocator.Error!LockSection {
+        const key_d = try a.dupe(u8, key);
+        errdefer a.free(key_d);
+        const backend_d = try a.dupe(u8, backend);
+        errdefer a.free(backend_d);
+        const os_d = try a.dupe(u8, os);
+        errdefer a.free(os_d);
+        const arch_d = try a.dupe(u8, arch);
+        return .{
+            .key = key_d,
+            .backend = backend_d,
+            .os = os_d,
+            .arch = arch_d,
         };
+    }
+
+    pub fn clone(self: *const LockSection, a: Allocator) Allocator.Error!LockSection {
+        var out = try initCopy(a, self.key, self.backend, self.os, self.arch);
+        out.resolution = self.resolution;
         errdefer out.deinit(a);
         if (self.gpu_family) |gf| out.gpu_family = try a.dupe(u8, gf);
         if (self.chip) |c| out.chip = try a.dupe(u8, c);
@@ -3441,17 +3459,80 @@ pub const Lockfile = struct {
         return list.toOwnedSlice(a);
     }
 
-    /// Selects the active Lock v4 section matching `(backend, profile)` for `m` (when provided).
+    pub const ResolveSectionError = error{
+        OutOfMemory,
+        FileTooBig,
+        PathEscape,
+        IoFailed,
+        ManifestMalformed,
+    };
+
+    fn sectionMatchesInstalledTransitiveTargets(
+        a: Allocator,
+        st_opt: ?*const store.Store,
+        sec: *const LockSection,
+        backend: []const u8,
+        profile: *const quickdevice.DeviceProfile,
+    ) ResolveSectionError!bool {
+        const st = st_opt orelse return true;
+        for (sec.entries.items) |*ent| {
+            var pkg_dir = st.openPackage(ent.kind, ent.name) catch |err| switch (err) {
+                error.NotInstalled => continue,
+                error.PathEscape => return error.PathEscape,
+                error.IoFailed => return error.IoFailed,
+            };
+            defer pkg_dir.close();
+
+            var dep_m_opt = dep_manifest.loadDepManifestNoIo(a, &pkg_dir) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.FileTooBig => return error.FileTooBig,
+                error.PathEscape => return error.PathEscape,
+                error.NotInstalled => continue,
+                error.IoFailed => return error.IoFailed,
+                else => return error.ManifestMalformed,
+            };
+            defer if (dep_m_opt) |*dm| dm.deinit();
+            const dep_m = if (dep_m_opt) |*dm| dm else continue;
+
+            for (dep_m.deps.items) |*td| {
+                if (td.target == null) continue;
+                const base_id = try baseIdentitySha256(a, td);
+                defer a.free(base_id);
+                const matches = td.matchesDevice(backend, profile);
+                if (matches) {
+                    var found_mt = false;
+                    for (sec.matched_targets.items) |*mt| {
+                        if (mt.kind == td.kind and std.mem.eql(u8, mt.name, td.name) and std.mem.eql(u8, mt.slot, base_id)) {
+                            found_mt = true;
+                            break;
+                        }
+                    }
+                    if (!found_mt) return false;
+                } else {
+                    for (sec.entries.items) |*cand| {
+                        if (cand.kind != td.kind) continue;
+                        if (!std.mem.eql(u8, packageBaseName(cand.name), td.name)) continue;
+                        if (cand.hasRequester(ent.name)) return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Single owner for selecting the active Lock v4 section matching `(backend, profile)` for
+    /// `m_opt` (when provided) and `st_opt` (when an installed store is available).
     /// Enforces that all direct matched `target:` deps are present, no unmatched direct `target:`
-    /// dep is present as a root entry, and every `attested_features` token in the section is
-    /// attested on `profile`.
+    /// dep is present as a root entry, every `attested_features` token in the section is attested
+    /// on `profile`, and every installed transitive `target:` dep agrees with `profile`.
     pub fn resolveActiveSection(
         self: *const Lockfile,
         a: Allocator,
         m_opt: ?*const Manifest,
+        st_opt: ?*const store.Store,
         backend: []const u8,
         profile: *const quickdevice.DeviceProfile,
-    ) Allocator.Error!?*const LockSection {
+    ) ResolveSectionError!?*const LockSection {
         const os_str = profileOsName(profile);
         const arch_str = profileArchName(profile);
 
@@ -3514,8 +3595,10 @@ pub const Lockfile = struct {
                 if (has_forbidden_root) continue;
             }
 
-            // Exact direct key match wins immediately when no candidate has more matched targets;
-            // otherwise prefer the candidate with the most matched targets (covering transitive `target:` deps).
+            // Every installed transitive `target:` dep must match `profile` consistently with `sec`.
+            if (!try sectionMatchesInstalledTransitiveTargets(a, st_opt, sec, backend, profile)) continue;
+
+            // Prefer the candidate with the most matched targets (covering transitive `target:` deps).
             if (best == null or sec.matched_targets.items.len > best_matched_count) {
                 best = sec;
                 best_matched_count = sec.matched_targets.items.len;
@@ -3602,12 +3685,7 @@ pub const Lockfile = struct {
                 const os_s = stbl.getString("os", null) catch return error.InvalidLockfile;
                 const arch_s = stbl.getString("arch", null) catch return error.InvalidLockfile;
 
-                var sec: LockSection = .{
-                    .key = try allocator.dupe(u8, sec_key),
-                    .backend = try allocator.dupe(u8, backend_s),
-                    .os = try allocator.dupe(u8, os_s),
-                    .arch = try allocator.dupe(u8, arch_s),
-                };
+                var sec = try LockSection.initCopy(allocator, sec_key, backend_s, os_s, arch_s);
                 errdefer sec.deinit(allocator);
 
                 if (stbl.getOptionalString("gpu_family", null) catch return error.InvalidLockfile) |gf| {
