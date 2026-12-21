@@ -98,25 +98,36 @@ fn makeMockVTable() qs.backend.VTable {
     return vt;
 }
 
+fn makeTestFacts() !*qs.DeviceFacts {
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    return qs.device_facts.initForTest(&prof);
+}
+
 test "T-TOGGLE-1 latch-off" {
     MockHooks.reset();
     var vt = makeMockVTable();
+    const facts = try makeTestFacts();
+    defer qs.device_facts.deinitForTest(facts);
 
     // 1. First Device init reads process env (QS_EAGER_V2=0) and latches `false`.
-    var dev1 = try qs.Device.initWithVTable(&vt);
+    var dev1 = try qs.Device.initForTest(&vt, facts);
     defer dev1.deinit();
     try std.testing.expectEqual(@as(usize, 1), MockHooks.dev_init_calls);
     try std.testing.expectEqual(@as(u32, 0), MockHooks.last_cfg_flags);
     try std.testing.expect(!qs.device.isEagerV2Enabled());
 
     // 2. Matching repeat succeeds (idempotent).
-    var dev2 = try qs.Device.initWithVTable(&vt);
+    var dev2 = try qs.Device.initForTest(&vt, facts);
     defer dev2.deinit();
     try std.testing.expectEqual(@as(usize, 2), MockHooks.dev_init_calls);
 
-    // 3. Opposite value is refused by `Device.initWithVTable` (via `config.setForTest`) as a returned error only (no second stored error slot).
+    // 3. Opposite value is refused by `Device.initForTest` (via `config.setForTest`) as a returned error only (no second stored error slot).
     try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, true));
-    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initWithVTable(&vt));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initForTest(&vt, facts));
     try std.testing.expect(!qs.device.isEagerV2Enabled());
     try std.testing.expectEqualStrings("", qs.lastEnvError());
 
@@ -161,22 +172,24 @@ test "T-TOGGLE-1 latch-off" {
 test "T-TOGGLE-1 latch-on" {
     MockHooks.reset();
     var vt = makeMockVTable();
+    const facts = try makeTestFacts();
+    defer qs.device_facts.deinitForTest(facts);
 
     // 1. First Device init reads process env (QS_EAGER_V2=1) and latches `true`.
-    var dev1 = try qs.Device.initWithVTable(&vt);
+    var dev1 = try qs.Device.initForTest(&vt, facts);
     defer dev1.deinit();
     try std.testing.expectEqual(@as(usize, 1), MockHooks.dev_init_calls);
     try std.testing.expectEqual(qs.backend.BACKEND_CONFIG_FLAG_EAGER_V2, MockHooks.last_cfg_flags);
     try std.testing.expect(qs.device.isEagerV2Enabled());
 
     // 2. Matching repeat succeeds.
-    var dev2 = try qs.Device.initWithVTable(&vt);
+    var dev2 = try qs.Device.initForTest(&vt, facts);
     defer dev2.deinit();
     try std.testing.expectEqual(@as(usize, 2), MockHooks.dev_init_calls);
 
     // 3. Opposite value refused as a returned error only (no second stored error slot).
     try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, false));
-    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initWithVTable(&vt));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initForTest(&vt, facts));
     try std.testing.expect(qs.device.isEagerV2Enabled());
     try std.testing.expectEqualStrings("", qs.lastEnvError());
 
@@ -244,10 +257,12 @@ test "T-TOGGLE-1 latch-on" {
 test "T-TOGGLE-1 failed-init-no-latch" {
     MockHooks.reset();
     var vt = makeMockVTable();
+    const facts = try makeTestFacts();
+    defer qs.device_facts.deinitForTest(facts);
 
     // Failing `deviceInitDefault` under process env `QS_EAGER_V2=1` MUST NOT latch the toggle.
     MockHooks.fail_dev_init = true;
-    try std.testing.expectError(qs.Error.NoMetalDevice, qs.Device.initWithVTable(&vt));
+    try std.testing.expectError(qs.Error.NoMetalDevice, qs.Device.initForTest(&vt, facts));
     try std.testing.expectEqual(@as(usize, 1), MockHooks.dev_init_calls);
     try std.testing.expectEqual(qs.backend.BACKEND_CONFIG_FLAG_EAGER_V2, MockHooks.last_cfg_flags);
     try std.testing.expect(!qs.device.isEagerV2Enabled());
@@ -255,16 +270,16 @@ test "T-TOGGLE-1 failed-init-no-latch" {
     // Because failed init did not latch, latching the opposite value (`false`) via a clean init succeeds.
     MockHooks.fail_dev_init = false;
     try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, false));
-    var dev_off = try qs.Device.initWithVTable(&vt);
+    var dev_off = try qs.Device.initForTest(&vt, facts);
     defer dev_off.deinit();
     try std.testing.expect(!qs.device.isEagerV2Enabled());
     try std.testing.expectEqual(@as(usize, 2), MockHooks.dev_init_calls);
 
-    // Now latched to `false`, so a subsequent `Device.initWithVTable` with `eager_v2 = true`
+    // Now latched to `false`, so a subsequent `Device.initForTest` with `eager_v2 = true`
     // is refused with `InvalidEnvValue` WITHOUT calling `vt.deviceInitDefault`, and stores no
     // stale conflict message in `lastEnvError()`.
     try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, true));
-    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initWithVTable(&vt));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initForTest(&vt, facts));
     try std.testing.expectEqual(@as(usize, 2), MockHooks.dev_init_calls);
     try std.testing.expectEqualStrings("", qs.lastEnvError());
 }
@@ -302,15 +317,17 @@ test "T-TOGGLE-2 c-latch-off" {
 
     // Headless vtable whose deviceInitDefault latches the Metal C mirror (under QS_EAGER_V2=1)
     // must fail closed with `InvalidEnvValue` WITHOUT latching host state.
+    const facts = try makeTestFacts();
+    defer qs.device_facts.deinitForTest(facts);
     var init_calls: usize = 0;
     const vt = makeHeadlessCLatchVTable(&init_calls);
-    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initWithVTable(&vt));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initForTest(&vt, facts));
     try std.testing.expectEqual(@as(usize, 1), init_calls);
     try std.testing.expectEqualStrings("", qs.lastEnvError());
     try std.testing.expect(!qs.device.isEagerV2Enabled());
-    // Host remained unlatched, so latching matching `false` via Device.initWithVTable succeeds cleanly.
+    // Host remained unlatched, so latching matching `false` via Device.initForTest succeeds cleanly.
     try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, false));
-    var ok_dev = try qs.Device.initWithVTable(&vt);
+    var ok_dev = try qs.Device.initForTest(&vt, facts);
     defer ok_dev.deinit();
     try std.testing.expect(!qs.device.isEagerV2Enabled());
 }
@@ -329,15 +346,17 @@ test "T-TOGGLE-2 c-latch-on" {
 
     // Headless vtable whose deviceInitDefault latches the Metal C mirror (under QS_EAGER_V2=0)
     // must fail closed with `InvalidEnvValue` WITHOUT latching host state.
+    const facts = try makeTestFacts();
+    defer qs.device_facts.deinitForTest(facts);
     var init_calls: usize = 0;
     const vt = makeHeadlessCLatchVTable(&init_calls);
-    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initWithVTable(&vt));
+    try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Device.initForTest(&vt, facts));
     try std.testing.expectEqual(@as(usize, 1), init_calls);
     try std.testing.expectEqualStrings("", qs.lastEnvError());
     try std.testing.expect(!qs.device.isEagerV2Enabled());
-    // Host remained unlatched, so latching matching `true` via Device.initWithVTable succeeds cleanly.
+    // Host remained unlatched, so latching matching `true` via Device.initForTest succeeds cleanly.
     try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, true));
-    var ok_dev = try qs.Device.initWithVTable(&vt);
+    var ok_dev = try qs.Device.initForTest(&vt, facts);
     defer ok_dev.deinit();
     try std.testing.expect(qs.device.isEagerV2Enabled());
 }
@@ -356,7 +375,9 @@ test "PG-V2a: host latchEagerV2 does not touch Metal C mirror" {
     // metal.latchEagerV2 call, so the C mirror must still be unlatched and accept `false`.
     MockHooks.reset();
     var vt = makeMockVTable();
-    var dev = try qs.Device.initWithVTable(&vt);
+    const facts = try makeTestFacts();
+    defer qs.device_facts.deinitForTest(facts);
+    var dev = try qs.Device.initForTest(&vt, facts);
     defer dev.deinit();
     try std.testing.expect(qs.device.isEagerV2Enabled());
 
@@ -391,7 +412,10 @@ test "PG-V1 T4: host latches eager_v2 ON and fake C plugin receives bit 0 throug
     reg.registerCBridgeForTest(.cuda, &c_vt);
     defer reg.registerCBridgeForTest(.cuda, null);
 
-    var dev = try qs.Device.initBackend(.cuda);
+    const facts = try makeTestFacts();
+    defer qs.device_facts.deinitForTest(facts);
+    const vt = try qs.backend.getVTable(.cuda);
+    var dev = try qs.Device.initForTest(vt, facts);
     defer dev.deinit();
     try std.testing.expectEqual(@as(usize, 1), FakeC.seen_calls);
     try std.testing.expectEqual(reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2, FakeC.seen_flags);
@@ -399,7 +423,6 @@ test "PG-V1 T4: host latches eager_v2 ON and fake C plugin receives bit 0 throug
 
     // Unknown config bit is refused with `Error.InvalidEnvValue` via `QS_BACKEND_INIT_ERR_CONFIG`.
     var bad_info: qs.DeviceInfo = .{};
-    const vt = try qs.backend.getVTable(.cuda);
     try std.testing.expectError(qs.Error.InvalidEnvValue, vt.deviceInitDefault(.{ .flags = 1 << 7 }, &bad_info));
 }
 
@@ -428,8 +451,10 @@ test "PG-V1 T4: fake C plugin config conflict returns InvalidEnvValue without la
     try std.testing.expect(!qs.device.isEagerV2Enabled());
     MockHooks.reset();
     var ok_vt = makeMockVTable();
+    const facts = try makeTestFacts();
+    defer qs.device_facts.deinitForTest(facts);
     try qs.config.setForTest((qs.EnvConfig{}).withOverride(.eager_v2, false));
-    var ok_dev = try qs.Device.initWithVTable(&ok_vt);
+    var ok_dev = try qs.Device.initForTest(&ok_vt, facts);
     defer ok_dev.deinit();
     try std.testing.expect(!qs.device.isEagerV2Enabled());
 }

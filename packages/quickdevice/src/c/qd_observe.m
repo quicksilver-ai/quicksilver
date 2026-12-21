@@ -209,17 +209,23 @@ QD_OBSERVE_HIDDEN int qd_observe(QdObservation* out_obs) {
     }
 }
 
-QD_OBSERVE_HIDDEN int qd_observe_all(QdObservation* out_obs, size_t max_obs, size_t* out_count) {
+QD_OBSERVE_HIDDEN int qd_observe_all(
+    QdObservation* out_obs,
+    size_t max_obs,
+    size_t* out_count,
+    size_t* out_total_count) {
     if (out_count == NULL || (max_obs > 0 && out_obs == NULL)) {
         return -1;
     }
     *out_count = 0;
+    if (out_total_count != NULL) *out_total_count = 0;
     @autoreleasepool {
         NSArray<id<MTLDevice>>* devices = MTLCopyAllDevices();
         if (devices == nil || devices.count == 0) {
             id<MTLDevice> def = MTLCreateSystemDefaultDevice();
-            if (def != nil && max_obs > 0) {
-                if (qd_observe_device((__bridge void*)def, &out_obs[0]) == 0) {
+            if (def != nil) {
+                if (out_total_count != NULL) *out_total_count = 1;
+                if (max_obs > 0 && qd_observe_device((__bridge void*)def, &out_obs[0]) == 0) {
                     *out_count = 1;
                 }
             }
@@ -254,6 +260,7 @@ QD_OBSERVE_HIDDEN int qd_observe_all(QdObservation* out_obs, size_t max_obs, siz
             }
         }
         *out_count = n;
+        if (out_total_count != NULL) *out_total_count = (size_t)devices.count;
         return 0;
     }
 }

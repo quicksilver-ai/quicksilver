@@ -68,8 +68,13 @@ QD_OBSERVE_HIDDEN int qd_observe(QdObservation* out_obs);
 QD_OBSERVE_HIDDEN int qd_observe_device(void* dev, QdObservation* out_obs);
 
 /* Enumerates all Metal GPUs on macOS via MTLCopyAllDevices() into out_obs[0..max_obs].
- * Writes the number of populated entries to *out_count and returns 0 on success, -1 on invalid args. */
-QD_OBSERVE_HIDDEN int qd_observe_all(QdObservation* out_obs, size_t max_obs, size_t* out_count);
+ * Writes the number of populated entries (<= max_obs) to *out_count and, when non-NULL,
+ * the raw MTLCopyAllDevices().count total to *out_total_count. Returns 0 on success, -1 on invalid args. */
+QD_OBSERVE_HIDDEN int qd_observe_all(
+    QdObservation* out_obs,
+    size_t max_obs,
+    size_t* out_count,
+    size_t* out_total_count);
 
 /* Parses a dotted OS product version string ("26.2.1", "26.2", "15") into (major, minor, patch). */
 QD_OBSERVE_HIDDEN void qd_observe_parse_os_version(

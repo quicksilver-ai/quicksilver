@@ -318,6 +318,8 @@ uint32_t qb_slot_decoding_ids(const QbSlotPool* handle, uint16_t* out_ids, uint3
 int32_t  qb_slot_pool_stats(const QbSlotPool* handle, QbSlotPoolStats* out_stats);
 
 // ── Scheduler API (`qb_scheduler_*`) ─────────────────────────────────────────
+// `qb_scheduler_config_default` leaves `bytes_per_page = 0`; callers must populate it
+// before `qb_scheduler_create` (passing `NULL` or `bytes_per_page == 0` returns `NULL`).
 
 void         qb_scheduler_config_default(QbSchedulerConfig* out_cfg);
 QbScheduler* qb_scheduler_create(const QbSchedulerConfig* cfg);

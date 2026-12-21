@@ -48,6 +48,15 @@ pub const KvPool = struct {
         const elems_per_layer = std.math.mul(usize, @intCast(total_slots_u64), std.math.mul(usize, cfg.num_kv_heads, cfg.head_dim) catch return Error.InvalidShape) catch return Error.InvalidShape;
         const bytes_per_layer = std.math.mul(usize, elems_per_layer, cfg.dtype.byteSize()) catch return Error.InvalidShape;
 
+        const host_page = try dev.pageSize();
+        const covered_per_buf = types.alignUpChecked(bytes_per_layer, host_page) orelse return Error.InvalidShape;
+        const total_bufs = std.math.mul(u64, cfg.num_layers, 2) catch return Error.InvalidShape;
+        const total_covered = std.math.mul(u64, total_bufs, @as(u64, covered_per_buf)) catch return Error.InvalidShape;
+
+        const led = try dev.ledger();
+        var reservation = try led.admit(total_covered);
+        errdefer reservation.release();
+
         const k_bufs = allocator.alloc(Buffer, cfg.num_layers) catch return Error.OutOfMemory;
         errdefer allocator.free(k_bufs);
         const v_bufs = allocator.alloc(Buffer, cfg.num_layers) catch return Error.OutOfMemory;
@@ -59,13 +68,14 @@ pub const KvPool = struct {
             v_bufs[i].deinit();
         };
         for (0..cfg.num_layers) |i| {
-            k_bufs[i] = try Buffer.alloc(dev, bytes_per_layer);
-            v_bufs[i] = Buffer.alloc(dev, bytes_per_layer) catch |err| {
+            k_bufs[i] = try Buffer.allocCovered(dev, bytes_per_layer, &reservation);
+            v_bufs[i] = Buffer.allocCovered(dev, bytes_per_layer, &reservation) catch |err| {
                 k_bufs[i].deinit();
                 return err;
             };
             allocated = i + 1;
         }
+        reservation.release();
 
         const free_stack = allocator.alloc(u32, cfg.num_pages) catch return Error.OutOfMemory;
         errdefer allocator.free(free_stack);

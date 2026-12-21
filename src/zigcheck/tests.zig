@@ -6117,3 +6117,92 @@ test "CAP-3 (#858 PR 3): Apple Silicon SKU substring literal 'Ultra' is confined
     defer r_ok.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
 }
+
+test "PS-1..PS-6 (#306 Slice B): page-size, align-only page_size_min, wrap/alloc owners, and join-key prefix guards" {
+    const a = std.testing.allocator;
+
+    // PS-1 via FS-N: std.heap.pageSize() forbidden outside quickdevice/fsopen.
+    {
+        var fsn = findLiveRow("FS-N") orelse return error.MissingFsNRow;
+        fsn.allow = &.{};
+        var ps1 = findLiveRow("PS-1") orelse return error.MissingPs1Row;
+        ps1.owners = &.{.{ .path = "packages/quickdevice/src/probe.zig" }};
+        const pair = [_]zc.Row{ fsn, ps1 };
+        const bad = "const std = @import(\"std\");\npub fn f() usize { return std.heap.pageSize(); }\n";
+        try expectCleanParse(a, bad);
+        var r_bad = try zc.checkSource(a, "src/bad_ps.zig", bad, &pair, NO_ALLOW);
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "PS-1"));
+
+        var r_ok = try zc.checkSource(a, "packages/quickdevice/src/probe.zig", bad, &pair, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "PS-1"));
+    }
+
+    // PS-2: page_size_min allowed only inside align(...) or .fromByteUnits(...).
+    {
+        const ps2 = findLiveRow("PS-2") orelse return error.MissingPs2Row;
+        const single = [_]zc.Row{ps2};
+        const ok_src =
+            \\const std = @import("std");
+            \\pub const S = struct { data: []align(std.heap.page_size_min) const u8 };
+            \\pub fn allocBuf(al: std.mem.Allocator) ![]align(std.heap.page_size_min) u8 {
+            \\    var local: [16]u8 align(std.heap.page_size_min) = undefined;
+            \\    _ = &local;
+            \\    return al.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 16);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, ok_src);
+        var r_ok = try zc.checkSource(a, "src/ok_align.zig", ok_src, &single, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+
+        const bad_cases = [_][]const u8{
+            "const std = @import(\"std\");\npub fn f() bool { return std.heap.page_size_min < 16384; }\n",
+            "const std = @import(\"std\");\npub fn f() usize { return std.heap.page_size_min; }\n",
+            "const std = @import(\"std\");\npub fn f(x: usize) usize { return x + std.heap.page_size_min; }\n",
+        };
+        for (bad_cases) |src| {
+            try expectCleanParse(a, src);
+            var r_bad = try zc.checkSource(a, "src/bad_align.zig", src, &single, NO_ALLOW);
+            defer r_bad.deinit(a);
+            try std.testing.expect(hasFindingId(&r_bad, "PS-2"));
+        }
+    }
+
+    // PS-3: APPLE_PAGE_SIZE forbidden outside types.zig (and legacy computePageBounds allow).
+    {
+        var ps3 = findLiveRow("PS-3") orelse return error.MissingPs3Row;
+        ps3.owners = &.{};
+        ps3.allow = &.{};
+        const single = [_]zc.Row{ps3};
+        const bad = "pub fn f(t: anytype) usize { return t.APPLE_PAGE_SIZE; }\n";
+        try expectCleanParse(a, bad);
+        var r_bad = try zc.checkSource(a, "src/bad_apple_page.zig", bad, &single, NO_ALLOW);
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "PS-3"));
+    }
+
+    // PS-6: join-key prefix literals forbidden outside packages/quickdevice/src/probe.zig.
+    {
+        var ps6 = findLiveRow("PS-6") orelse return error.MissingPs6Row;
+        ps6.owners = &.{.{ .path = "packages/quickdevice/src/probe.zig" }};
+        ps6.allow = &.{};
+        const single = [_]zc.Row{ps6};
+        const bad_cases = [_][]const u8{
+            "pub fn k() []const u8 { return \"metal:0x1234\"; }\n",
+            "pub fn k() []const u8 { return \"pci:0000:01:00.0\"; }\n",
+        };
+        for (bad_cases) |src| {
+            try expectCleanParse(a, src);
+            var r_bad = try zc.checkSource(a, "src/bad_join.zig", src, &single, NO_ALLOW);
+            defer r_bad.deinit(a);
+            try std.testing.expect(hasFindingId(&r_bad, "PS-6"));
+
+            var r_ok = try zc.checkSource(a, "packages/quickdevice/src/probe.zig", src, &single, NO_ALLOW);
+            defer r_ok.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+        }
+    }
+}

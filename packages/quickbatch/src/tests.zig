@@ -659,6 +659,9 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, and scheduler call
     cfg.max_batch_size = 8;
     cfg.total_kv_pages = 64;
     cfg.page_size = 4;
+    // bytes_per_page defaults to 0 and must be explicitly supplied (#306 P60).
+    try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create(&cfg));
+    cfg.bytes_per_page = 4096;
     const sched = c_abi.qb_scheduler_create(&cfg) orelse return error.TestUnexpectedResult;
     defer c_abi.qb_scheduler_destroy(sched);
 
@@ -694,4 +697,40 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, and scheduler call
     // Null-argument safety checks.
     try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_scheduler_plan_step(null, &plan));
     try std.testing.expect(!c_abi.qb_scheduler_cancel(null, 500));
+}
+
+test "quickbatch (#306 P60, M37): real bytes_per_page binds bills and effective budget never exceeds pool size" {
+    const a = std.testing.allocator;
+
+    // bytes_per_page == 0 is rejected by SlotPool, RadixPrefixCache, and Scheduler.
+    try std.testing.expectError(qb.slot_pool.Error.InvalidConfig, qb.SlotPool.init(a, .{
+        .max_slots = 4,
+        .total_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 0,
+    }));
+    try std.testing.expectError(qb.radix_cache.Error.InvalidConfig, qb.RadixPrefixCache.init(a, 4, 0));
+    try std.testing.expectError(qb.scheduler.Error.InvalidConfig, qb.Scheduler.init(a, .{
+        .max_batch_size = 4,
+        .total_kv_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 0,
+    }));
+
+    // Real bytes_per_page (16384) binds admission bills and pool-derived budget; an inflated
+    // memory_budget_bytes above total_kv_pages * bytes_per_page is clamped to pool size.
+    var sched = try qb.Scheduler.init(a, .{
+        .max_batch_size = 4,
+        .total_kv_pages = 8,
+        .page_size = 4,
+        .bytes_per_page = 16384,
+        .memory_budget_bytes = 1024 * 1024 * 1024, // inflated above pool (8 * 16384 = 131072)
+    });
+    defer sched.deinit();
+    try std.testing.expectEqual(@as(u64, 8 * 16384), sched.effectiveMemoryBudget());
+
+    const prompt = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 }; // 2 pages
+    const bill = sched.computeBill(&prompt, 4, false, 0); // 3 pages * 16384 = 49152
+    try std.testing.expectEqual(@as(u64, 3 * 16384), bill.needed);
+    try std.testing.expect(bill.fits());
 }

@@ -143,6 +143,7 @@ pub const Origin = enum {
     missing,
     host,
     metal,
+    plugin,
     catalog,
     derived,
     declared,
@@ -153,8 +154,8 @@ pub const Origin = enum {
 
     /// True iff this origin represents a live hardware/OS probe observation (`.host`, `.metal`)
     /// or a capability derived directly from live hardware observation via `capability.zig`
-    /// (`.derived`). Never true for `.catalog`, `.declared`, `.user`, `.project`, `.environment`,
-    /// or `.explicit`.
+    /// (`.derived`). Never true for `.plugin`, `.catalog`, `.declared`, `.user`, `.project`,
+    /// `.environment`, or `.explicit`.
     pub fn isProbed(self: Origin) bool {
         return self == .host or self == .metal or self == .derived;
     }
@@ -229,6 +230,46 @@ pub fn bytesToMemoryGb(bytes: u64) u32 {
     const one_gib: u64 = 1024 * 1024 * 1024;
     const gib = (bytes +| half_gib) / one_gib;
     return @intCast(@min(gib, std.math.maxInt(u32)));
+}
+
+/// Capacity facts reported by a backend (e.g., CUDA `cuDeviceTotalMem` or a dynamic plugin)
+/// to fill ONLY missing fields on a host-probed `DeviceProfile` (#306 Slice B, P1-1/R2).
+pub const ProbeReport = struct {
+    total_memory_bytes: u64 = 0,
+    max_buffer_bytes: u64 = 0,
+    recommended_working_set_bytes: u64 = 0,
+};
+
+/// Fills ONLY `.missing` capacity fields on `profile` from `report` with provenance `origin`
+/// (e.g. `.plugin` or `.host`). Never clobbers an already-present probed or narrowed field.
+/// When `total_memory_bytes` is newly filled, also derives missing `vram_gb`, `max_buffer_bytes`,
+/// and `recommended_working_set_bytes` (via `derivedWorkingSet`). Derived capacity fields keep
+/// `.derived` only when `origin.isProbed()`, otherwise they retain `origin` (e.g. `.plugin`)
+/// so plugin-reported capacity is never misclassified as a live hardware probe.
+pub fn applyProbeReport(
+    allocator: Allocator,
+    profile: *DeviceProfile,
+    report: ProbeReport,
+    origin: Origin,
+) Allocator.Error!void {
+    const derived_origin: Origin = if (origin.isProbed()) .derived else origin;
+    if (report.total_memory_bytes > 0 and !profile.present(.total_memory_bytes)) {
+        try profile.setField(allocator, .total_memory_bytes, report.total_memory_bytes, origin);
+        if (!profile.present(.vram_gb)) {
+            const vram = bytesToMemoryGb(report.total_memory_bytes);
+            if (vram > 0) try profile.setField(allocator, .vram_gb, vram, derived_origin);
+        }
+    }
+    if (report.max_buffer_bytes > 0 and !profile.present(.max_buffer_bytes)) {
+        try profile.setField(allocator, .max_buffer_bytes, report.max_buffer_bytes, origin);
+    } else if (!profile.present(.max_buffer_bytes) and profile.present(.total_memory_bytes)) {
+        try profile.setField(allocator, .max_buffer_bytes, profile.total_memory_bytes, derived_origin);
+    }
+    if (report.recommended_working_set_bytes > 0 and !profile.present(.recommended_working_set_bytes)) {
+        try profile.setField(allocator, .recommended_working_set_bytes, report.recommended_working_set_bytes, origin);
+    } else if (!profile.present(.recommended_working_set_bytes) and profile.present(.total_memory_bytes)) {
+        try profile.setField(allocator, .recommended_working_set_bytes, derivedWorkingSet(profile.total_memory_bytes), derived_origin);
+    }
 }
 
 /// Records which overlay origin narrowed a probed capacity field while `Provenance` retains

@@ -925,6 +925,23 @@ pub fn globMatch(pattern: []const u8, text: []const u8) bool {
     return pi == pattern.len;
 }
 
+/// Maps an already-open regular `File` read-only (`MAP_PRIVATE`) for `len` bytes.
+/// Refuses `len == 0` before calling `mmap`. Callers that open, stat, admit, and map the
+/// same fd (without reopening by path) call this directly so file-swap races cannot widen
+/// the mapped length beyond what was admitted.
+pub fn mapFileReadOnly(file: *const File, len: usize) Error!MappedFile {
+    if (len == 0) return Error.NotRegular;
+    const mapped = std.posix.mmap(
+        null,
+        len,
+        .{ .READ = true },
+        .{ .TYPE = .PRIVATE },
+        file.fd,
+        0,
+    ) catch return Error.Io;
+    return .{ .data = mapped };
+}
+
 /// Opens a regular file via `openFile`, refuses size 0 before mapping, and returns
 /// a read-only `MAP_PRIVATE` mapping.
 pub fn mapReadOnly(allocator: Allocator, anchor_fd: Fd, path: []const u8, policy: Policy) Error!MappedFile {
@@ -932,15 +949,7 @@ pub fn mapReadOnly(allocator: Allocator, anchor_fd: Fd, path: []const u8, policy
     defer f.close();
     if (f.size == 0) return Error.NotRegular;
     const len: usize = std.math.cast(usize, f.size) orelse return Error.TooLarge;
-    const mapped = std.posix.mmap(
-        null,
-        len,
-        .{ .READ = true },
-        .{ .TYPE = .PRIVATE },
-        f.fd,
-        0,
-    ) catch return Error.Io;
-    return .{ .data = mapped };
+    return mapFileReadOnly(&f, len);
 }
 
 /// Validates a path before passing it to `dlopen(path)`: refuses bare names (no `/`) and

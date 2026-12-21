@@ -69,8 +69,7 @@ fn init(cfg: hal.BackendConfig, info: *hal.DeviceInfo) Error!H {
     info.* = .{
         .backend = .cuda,
         .api_version = @intCast(@divTrunc(version,1000)*65536 + @divTrunc(@mod(version,1000),10)),
-        .max_buffer_bytes = mem,
-        .recommended_working_set_bytes = mem - mem/8,
+        .memory_size_bytes = mem,
         .max_threads_per_block = try attribute(&cu,ordinal,1),
         .shared_mem_per_block_bytes = try attribute(&cu,ordinal,8),
         .warp_size = try attribute(&cu,ordinal,10),
@@ -80,6 +79,8 @@ fn init(cfg: hal.BackendConfig, info: *hal.DeviceInfo) Error!H {
     };
     try check(cu.cuDeviceGetName(&info.name_buf,info.name_buf.len,ordinal),"cuDeviceGetName",error.DeviceInfoFailed);
     info.name_len = std.mem.sliceTo(&info.name_buf,0).len;
+    try check(cu.cuDeviceGetPCIBusId(&info.pci_bus_id_buf,info.pci_bus_id_buf.len,ordinal),"cuDeviceGetPCIBusId",error.DeviceInfoFailed);
+    info.pci_bus_id_len = std.mem.sliceTo(&info.pci_bus_id_buf,0).len;
     const d = try alloc.create(Device);
     errdefer alloc.destroy(d);
     var ctx: H = undefined;

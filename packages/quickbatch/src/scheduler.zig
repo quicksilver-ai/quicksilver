@@ -115,8 +115,10 @@ pub const SchedulerConfig = extern struct {
     boundary_max_tail: u32 = 1024,
     /// High-priority boundary admission threshold (tokens).
     priority_max_tail: u32 = 8192,
-    bytes_per_page: u64 = slot_mod.DEFAULT_BYTES_PER_PAGE,
-    /// Total KV + transient memory budget (0 = derive from `total_kv_pages * bytes_per_page`).
+    /// Physical bytes per KV page (required; 0 is rejected by `Scheduler.init`, #306 P60).
+    bytes_per_page: u64,
+    /// Optional narrowing cap on KV + transient memory budget (0 = derive from `total_kv_pages * bytes_per_page`;
+    /// values above `total_kv_pages * bytes_per_page` are clamped to the pool size, #306 M37).
     memory_budget_bytes: u64 = 0,
     /// Optional soft cap on radix prefix cache residency (0 = share `memory_budget_bytes`).
     radix_max_bytes: u64 = 0,
@@ -264,8 +266,9 @@ pub const Scheduler = struct {
     // ── Memory Budget & Admission Controller ─────────────────────────────────
 
     pub fn effectiveMemoryBudget(self: *const Scheduler) u64 {
-        if (self.cfg.memory_budget_bytes > 0) return self.cfg.memory_budget_bytes;
-        return @as(u64, self.cfg.total_kv_pages) *| self.cfg.bytes_per_page;
+        const pool_bytes = @as(u64, self.cfg.total_kv_pages) *| self.cfg.bytes_per_page;
+        if (self.cfg.memory_budget_bytes > 0) return @min(self.cfg.memory_budget_bytes, pool_bytes);
+        return pool_bytes;
     }
 
     pub fn availableMemoryBytes(self: *const Scheduler) u64 {

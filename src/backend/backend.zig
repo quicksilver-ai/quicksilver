@@ -127,6 +127,8 @@ pub const DeviceInfo = struct {
     name_len: usize = 0,
     arch_name_buf: [64]u8 = @splat(0),
     arch_name_len: usize = 0,
+    pci_bus_id_buf: [32]u8 = @splat(0),
+    pci_bus_id_len: usize = 0,
     max_buffer_bytes: u64 = 0,
     recommended_working_set_bytes: u64 = 0,
     memory_size_bytes: u64 = 0,
@@ -146,11 +148,11 @@ pub const DeviceInfo = struct {
 
     /// Single-owner pure derivation of Metal `DeviceInfo` from a `QdObservation` via `capability.zig`.
     /// Shared by both the built-in Metal backend (`metal.zig`) and host-side Metal plugin derivation (`registry.zig`).
+    /// Note (#306 P1-2): capacity fields (`max_buffer_bytes`, `recommended_working_set_bytes`) remain 0 here
+    /// and are populated from the joined `quickdevice.DeviceProfile` during `Device.initWithVTable`.
     pub fn fromMetalObservation(obs: capability.QdObservation) DeviceInfo {
         var info: DeviceInfo = .{
             .backend = .metal,
-            .max_buffer_bytes = obs.max_buffer_length,
-            .recommended_working_set_bytes = obs.recommended_working_set_size,
             .memory_size_bytes = obs.memory_size_bytes,
             .shared_mem_per_block_bytes = obs.max_threadgroup_memory_length,
             .max_threads_per_block = obs.max_threads_per_threadgroup,
@@ -179,6 +181,10 @@ pub const DeviceInfo = struct {
 
     pub fn archName(self: *const DeviceInfo) []const u8 {
         return self.arch_name_buf[0..self.arch_name_len];
+    }
+
+    pub fn pciBusId(self: *const DeviceInfo) []const u8 {
+        return self.pci_bus_id_buf[0..self.pci_bus_id_len];
     }
 
     pub fn apiMajor(self: DeviceInfo) u16 {

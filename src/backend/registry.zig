@@ -867,7 +867,7 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
             } else {
                 const hp = rb.host_ptr orelse return Error.PluginAbiMismatch;
                 const hp_addr = @intFromPtr(hp);
-                if (hp_addr < std.heap.pageSize() or !std.mem.isAligned(hp_addr, @alignOf(u64))) {
+                if (hp_addr < hal.quickdevice.hostPageSize() or !std.mem.isAligned(hp_addr, @alignOf(u64))) {
                     return Error.PluginAbiMismatch;
                 }
             }
@@ -1078,6 +1078,15 @@ const g_dyn_vtable_templates = [NUM_KINDS]VTable{
 
 var g_dyn_vtables: [NUM_KINDS]VTable = g_dyn_vtable_templates;
 
+/// Reports whether `vt` is one of the registry's dynamically loaded plugin VTables.
+pub fn isDynamicVTable(vt: *const VTable) bool {
+    const addr = @intFromPtr(vt);
+    for (&g_dyn_vtables) |*slot| {
+        if (addr == @intFromPtr(slot)) return true;
+    }
+    return false;
+}
+
 /// Generates the single C ABI exporter function for `row`, bound exclusively to
 /// `hal.VTable.<row.hal_name>` so cross-wiring same-signature slots is impossible.
 fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldType(QsBackendVTable, row.c_name) {
@@ -1105,8 +1114,8 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
                 .backend = @backingInt(vt.kind),
                 .name = safe_name,
                 .arch_name = safe_arch,
-                .max_buffer_bytes = di.max_buffer_bytes,
-                .recommended_working_set_bytes = di.recommended_working_set_bytes,
+                .max_buffer_bytes = if (vt.kind == .metal) obs.max_buffer_length else di.max_buffer_bytes,
+                .recommended_working_set_bytes = if (vt.kind == .metal) obs.recommended_working_set_size else di.recommended_working_set_bytes,
                 .memory_size_bytes = di.memory_size_bytes,
                 .shared_mem_per_block_bytes = di.shared_mem_per_block_bytes,
                 .max_threads_per_block = di.max_threads_per_block,
