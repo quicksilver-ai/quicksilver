@@ -7356,6 +7356,146 @@ pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s:
     return mlx_concatenate_axis(res, expanded, axis, s);
 }
 
+/// Stock's flatten (ops.cpp): axes from the end are counted back, then clamped to the array; one
+/// axis gives the input and a 0-d array gives shape [1].
+pub fn mlx_flatten(res: *mlx_array, a: mlx_array, start_axis: c_int, end_axis: c_int, s: mlx_stream) callconv(.c) c_int {
+    const src = boxFromArr(a) orelse return -1;
+    if (src.storage == .empty) return failErr("[flatten] the array handle is empty");
+    const nd: c_int = @intCast(src.tensor.ndim);
+    if (nd == 0) return mlx_reshape(res, a, &[_]c_int{1}, 1, s);
+    const start = @max(0, start_axis + (if (start_axis < 0) nd else 0));
+    const end = @min(nd - 1, end_axis + (if (end_axis < 0) nd else 0));
+    if (end < start) return failErr("[flatten] start_axis must be less than or equal to end_axis");
+    if (start >= nd) return failErr("[flatten] Invalid start_axis for the array's dimensions.");
+    if (end < 0) return failErr("[flatten] Invalid end_axis for the array's dimensions.");
+    if (start == end) return mlx_array_set(res, a);
+    var dims: [ext.types.MAX_DIMS]c_int = undefined;
+    var n: usize = 0;
+    var d: c_int = 0;
+    while (d < nd) : (d += 1) {
+        const v: c_int = @intCast(src.tensor.shape[@intCast(d)]);
+        if (d > start and d <= end) {
+            dims[n - 1] *= v;
+        } else {
+            dims[n] = v;
+            n += 1;
+        }
+    }
+    return mlx_reshape(res, a, &dims, n, s);
+}
+
+/// Stock's median (ops.cpp): the median axes move to the end and flatten, the last axis is
+/// sorted, and the midpoint (the mean of the two middle values, as (lo + hi) * 0.5 in
+/// at_least_float, for an even count) is taken; a NaN anywhere in a float row gives NaN.
+pub fn mlx_median_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
+    const src = boxFromArr(a) orelse return -1;
+    if (src.storage == .empty) return failErr("[median] the array handle is empty");
+    const nd: usize = src.tensor.ndim;
+    // No axes: stock's flatten(transpose(a), ndim, ndim) refuses start after end.
+    if (axes_num == 0 and nd > 0) return failErr("[flatten] start_axis must be less than or equal to end_axis");
+    const ap: [*]const c_int = if (axes_num > 0) (axes orelse return failErr("[median] the axes pointer is null")) else undefined;
+    var is_axis: [ext.types.MAX_DIMS]bool = @splat(false);
+    for (0..axes_num) |i| {
+        const ax = normAxis(ap[i], nd) orelse return failErr("[median] axis is out of bounds for the array's dimensions.");
+        if (is_axis[ax]) return failErr("[median] Received duplicate axis.");
+        is_axis[ax] = true;
+    }
+    const dt: ext.DType = if (isFloatDType(src.tensor.dtype)) src.tensor.dtype else .float32;
+    var perm: [ext.types.MAX_DIMS]c_int = undefined;
+    var flat_dims: [ext.types.MAX_DIMS]c_int = undefined;
+    var keep_dims: [ext.types.MAX_DIMS]c_int = undefined;
+    var n_kept: usize = 0;
+    for (0..nd) |d| if (!is_axis[d]) {
+        perm[n_kept] = @intCast(d);
+        flat_dims[n_kept] = @intCast(src.tensor.shape[d]);
+        n_kept += 1;
+    };
+    var flat_size: c_int = 1;
+    var p = n_kept;
+    for (0..nd) |d| if (is_axis[d]) {
+        perm[p] = @intCast(d);
+        p += 1;
+        flat_size *= @intCast(src.tensor.shape[d]);
+    };
+    if (flat_size == 0) return failErr("[median] Cannot take median along empty axis.");
+    flat_dims[n_kept] = flat_size;
+    for (0..nd) |d| keep_dims[d] = if (is_axis[d]) 1 else @intCast(src.tensor.shape[d]);
+
+    var moved = mlx_array_new();
+    defer _ = mlx_array_free(moved);
+    if (mlx_transpose_axes(&moved, a, &perm, nd, s) != 0) return -1;
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_reshape(&flat, moved, &flat_dims, n_kept + 1, s) != 0) return -1;
+    var sorted = mlx_array_new();
+    defer _ = mlx_array_free(sorted);
+    if (mlx_sort_axis(&sorted, flat, -1, s) != 0) return -1;
+    var starts: [ext.types.MAX_DIMS]c_int = @splat(0);
+    var stops: [ext.types.MAX_DIMS]c_int = undefined;
+    const steps: [ext.types.MAX_DIMS]c_int = @splat(1);
+    for (0..n_kept + 1) |d| stops[d] = flat_dims[d];
+    const mp = @divTrunc(flat_size, 2);
+    starts[n_kept] = mp;
+    stops[n_kept] = mp + 1;
+    var hi = mlx_array_new();
+    defer _ = mlx_array_free(hi);
+    if (mlx_slice(&hi, sorted, &starts, n_kept + 1, &stops, n_kept + 1, &steps, n_kept + 1, s) != 0) return -1;
+    var med = mlx_array_new();
+    defer _ = mlx_array_free(med);
+    if (mlx_astype(&med, hi, fromQsDType(dt), s) != 0) return -1;
+    if (@rem(flat_size, 2) == 0) {
+        starts[n_kept] = mp - 1;
+        stops[n_kept] = mp;
+        var lo = mlx_array_new();
+        defer _ = mlx_array_free(lo);
+        if (mlx_slice(&lo, sorted, &starts, n_kept + 1, &stops, n_kept + 1, &steps, n_kept + 1, s) != 0) return -1;
+        var lo_c = mlx_array_new();
+        defer _ = mlx_array_free(lo_c);
+        if (mlx_astype(&lo_c, lo, fromQsDType(dt), s) != 0) return -1;
+        var both = mlx_array_new();
+        defer _ = mlx_array_free(both);
+        if (mlx_add(&both, med, lo_c, s) != 0) return -1;
+        const half_a = floatScalar(0.5, dt);
+        if (half_a.ctx == null) return -1;
+        defer _ = mlx_array_free(half_a);
+        var halved = mlx_array_new();
+        defer _ = mlx_array_free(halved);
+        if (mlx_multiply(&halved, both, half_a, s) != 0) return -1;
+        if (mlx_array_set(&med, halved) != 0) return -1;
+    }
+    if (isFloatDType(src.tensor.dtype)) {
+        var nan_mask = mlx_array_new();
+        defer _ = mlx_array_free(nan_mask);
+        if (mlx_isnan(&nan_mask, flat, s) != 0) return -1;
+        var any_nan = mlx_array_new();
+        defer _ = mlx_array_free(any_nan);
+        if (mlx_any_axes(&any_nan, nan_mask, &[_]c_int{-1}, 1, true, s) != 0) return -1;
+        const nan_a = floatScalar(std.math.nan(f64), dt);
+        if (nan_a.ctx == null) return -1;
+        defer _ = mlx_array_free(nan_a);
+        var with_nan = mlx_array_new();
+        defer _ = mlx_array_free(with_nan);
+        if (mlx_where(&with_nan, any_nan, nan_a, med, s) != 0) return -1;
+        if (mlx_array_set(&med, with_nan) != 0) return -1;
+    }
+    if (keepdims) return mlx_reshape(res, med, &keep_dims, nd, s);
+    return mlx_reshape(res, med, &flat_dims, n_kept, s);
+}
+
+/// Stock's split(key, num) (random.cpp): bits of shape (num, 2), 4 bytes wide, from key.
+pub fn mlx_random_split_num(res: *mlx_array, key: mlx_array, num: c_int, s: mlx_stream) callconv(.c) c_int {
+    if (num < 0) return failErr("[random.split] num must not be negative");
+    return mlx_random_bits(res, &[_]c_int{ num, 2 }, 2, 4, key, s);
+}
+
+/// Stock's clear_streams drops the compile cache and this thread's command encoders. QS compiles
+/// nothing (mlx_compile is the identity) and keeps one stream per device for the life of the
+/// process, so there is nothing to reset: queued work is kept and the next op runs on the same
+/// stream.
+pub fn mlx_clear_streams() callconv(.c) c_int {
+    return 0;
+}
+
 /// Stock's split at indices (ops.cpp): part i runs from the previous index to indices[i] along
 /// the axis, the last to the end, each a slice (so indices are normalized as slices are); no
 /// indices give the input alone.
@@ -8195,6 +8335,8 @@ pub fn mlx_ceil(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int
 pub fn mlx_log2(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 16, 0, 0, true, s); }
 pub fn mlx_erf(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 18, 0, 0, true, s); }
 pub fn mlx_expm1(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 19, 0, 0, true, s); }
+/// Stock's erfinv: computed in float for every float dtype (unary_ops.h:170); integers give float32.
+pub fn mlx_erfinv(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 21, 0, 0, true, s); }
 
 /// Stock's bitwise_invert: integers are inverted in their own dtype, bool is logical_not, and
 /// floats are refused.
@@ -9436,6 +9578,159 @@ pub fn mlx_embed_take_tile(
     const out = encodeOpAlloc1(&.{ t_raw, id_c }, .{ .dims = dims[0..out_ndim], .dt = t_raw.tensor.dtype }, Runner.run, .{ t_raw.tensor, id_c.tensor, tc_u32 }) catch return -1;
     assignResult(res, out);
     return 0;
+}
+
+/// Stock's gather (ops.cpp): the index arrays broadcast to a shape B, and
+/// out[b, t] = a[start + t] with start[axes[k]] = indices[k][b] (negative counts from the end) and
+/// 0 elsewhere, for t over slice_sizes; out's shape is B followed by slice_sizes. Pure data
+/// movement, so the bits are a's. One index array on axis 0 with whole rows is take_axis; every
+/// other case takes the linear indices sum_k norm(indices[k]) * stride(axes[k]) + offset(t) from
+/// the flattened input.
+pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes: ?[*]const c_int, axes_num: usize, slice_sizes: ?[*]const c_int, slice_sizes_num: usize, s: mlx_stream) callconv(.c) c_int {
+    const src = boxFromArr(a) orelse return -1;
+    if (src.storage == .empty) return failErr("[gather] the array handle is empty");
+    const nd: usize = src.tensor.ndim;
+    const n_idx = mlx_vector_array_size(indices);
+    if (n_idx > nd) return failErr("[gather] Too many index arrays.");
+    const ap: [*]const c_int = if (axes_num > 0) (axes orelse return failErr("[gather] the axes pointer is null")) else undefined;
+    var seen: [ext.types.MAX_DIMS]bool = @splat(false);
+    for (0..axes_num) |i| {
+        if (ap[i] < 0 or ap[i] >= nd) return failErr("[gather] Axes don't match array dimensions.");
+        if (seen[@intCast(ap[i])]) return failErr("[gather] Repeat axes not allowed in gather.");
+        seen[@intCast(ap[i])] = true;
+    }
+    if (n_idx != axes_num) return failErr("[gather] Number of index arrays does not match number of axes.");
+    var idx: [ext.types.MAX_DIMS]mlx_array = undefined;
+    var n_got: usize = 0;
+    defer {
+        for (idx[0..n_got]) |x| _ = mlx_array_free(x);
+    }
+    for (0..n_idx) |k| {
+        idx[k] = mlx_array_new();
+        n_got += 1;
+        if (mlx_vector_array_get(&idx[k], indices, k) != 0) return -1;
+        const ib = boxFromArr(idx[k]) orelse return -1;
+        if (ib.tensor.dtype == .bool_) return failErr("[Gather] Boolean indices not supported.");
+        if (isFloatDType(ib.tensor.dtype)) return failErr("[gather] Got indices with invalid dtype. Indices must be integral.");
+    }
+    if (slice_sizes_num != nd) return failErr("[gather] Got slice_sizes with the wrong size for the array.");
+    const sp: [*]const c_int = if (nd > 0) (slice_sizes orelse return failErr("[gather] the slice_sizes pointer is null")) else undefined;
+    const a_size = src.tensor.elemCount();
+    var slice_total: usize = 1;
+    for (0..nd) |d| {
+        if (a_size != 0 and (sp[d] < 0 or sp[d] > src.tensor.shape[d])) return failErr("[gather] Slice sizes must be in [0, a.shape(i)].");
+        if (sp[d] < 0) return failErr("[gather] Slice sizes must be in [0, a.shape(i)].");
+        slice_total *= @intCast(sp[d]);
+    }
+
+    var b_dims: [ext.types.MAX_DIMS]c_int = @splat(1);
+    var b_nd: usize = 0;
+    for (idx[0..n_idx]) |x| {
+        const ib = boxFromArr(x).?;
+        const in_nd: usize = ib.tensor.ndim;
+        if (in_nd > b_nd) {
+            const shift = in_nd - b_nd;
+            var d = b_nd;
+            while (d > 0) : (d -= 1) b_dims[d - 1 + shift] = b_dims[d - 1];
+            for (0..shift) |j| b_dims[j] = 1;
+            b_nd = in_nd;
+        }
+        for (0..in_nd) |j| {
+            const bd = &b_dims[b_nd - in_nd + j];
+            const v: c_int = @intCast(ib.tensor.shape[j]);
+            if (v == bd.* or v == 1) continue;
+            if (bd.* != 1) return failErr("[gather] the index arrays do not broadcast together");
+            bd.* = v;
+        }
+    }
+    if (b_nd + nd > ext.types.MAX_DIMS) return failErr("[gather] the output has too many dimensions");
+    var out_dims: [ext.types.MAX_DIMS]c_int = undefined;
+    var b_size: usize = 1;
+    for (0..b_nd) |d| {
+        out_dims[d] = b_dims[d];
+        b_size *= @intCast(b_dims[d]);
+    }
+    for (0..nd) |d| out_dims[b_nd + d] = sp[d];
+    const out_nd = b_nd + nd;
+    if (a_size == 0 and b_size != 0 and slice_total != 0)
+        return failErr("[gather] If the input is empty, either the indices must be empty or the total slice size must be 0.");
+    if (b_size == 0 or slice_total == 0) return mlx_zeros(res, &out_dims, out_nd, fromQsDType(src.tensor.dtype), s);
+
+    // One index array on axis 0 taking whole rows: take_axis, then the slice's axis of size 1.
+    if (nd == 0) return mlx_copy(res, a, s); // no index arrays and an empty slice shape
+    var whole_rows = n_idx == 1 and ap[0] == 0 and sp[0] == 1;
+    if (whole_rows) {
+        for (1..nd) |d| {
+            if (sp[d] != src.tensor.shape[d]) whole_rows = false;
+        }
+    }
+    if (whole_rows) {
+        var taken = mlx_array_new();
+        defer _ = mlx_array_free(taken);
+        if (mlx_take_axis(&taken, a, idx[0], 0, s) != 0) return -1;
+        return mlx_reshape(res, taken, &out_dims, out_nd, s);
+    }
+
+    if (a_size > std.math.maxInt(i32)) return failErr("[gather] inputs of 2^31 or more elements are not supported");
+    var strides: [ext.types.MAX_DIMS]i64 = undefined;
+    var st: i64 = 1;
+    var d_r = nd;
+    while (d_r > 0) : (d_r -= 1) {
+        strides[d_r - 1] = st;
+        st *= src.tensor.shape[d_r - 1];
+    }
+    // base[b] = sum_k norm(indices[k][b]) * stride(axes[k]), reshaped to B followed by nd ones.
+    var base = mlx_array_new_int(0);
+    defer _ = mlx_array_free(base);
+    for (0..n_idx) |k| {
+        const ax: usize = @intCast(ap[k]);
+        var as_i32 = mlx_array_new();
+        defer _ = mlx_array_free(as_i32);
+        if (mlx_astype(&as_i32, idx[k], .int32, s) != 0) return -1;
+        const n_ax = mlx_array_new_int(@intCast(src.tensor.shape[ax]));
+        defer _ = mlx_array_free(n_ax);
+        var normed = mlx_array_new();
+        defer _ = mlx_array_free(normed);
+        if (mlx_remainder(&normed, as_i32, n_ax, s) != 0) return -1;
+        const stride_a = mlx_array_new_int(@intCast(strides[ax]));
+        defer _ = mlx_array_free(stride_a);
+        var scaled = mlx_array_new();
+        defer _ = mlx_array_free(scaled);
+        if (mlx_multiply(&scaled, normed, stride_a, s) != 0) return -1;
+        var sum = mlx_array_new();
+        defer _ = mlx_array_free(sum);
+        if (mlx_add(&sum, base, scaled, s) != 0) return -1;
+        if (mlx_array_set(&base, sum) != 0) return -1;
+    }
+    var base_dims: [ext.types.MAX_DIMS]c_int = @splat(1);
+    for (0..b_nd) |d| base_dims[d] = b_dims[d];
+    var base_r = mlx_array_new();
+    defer _ = mlx_array_free(base_r);
+    if (mlx_broadcast_to(&base_r, base, &base_dims, b_nd, s) != 0) return -1;
+    var base_x = mlx_array_new();
+    defer _ = mlx_array_free(base_x);
+    if (mlx_reshape(&base_x, base_r, &base_dims, out_nd, s) != 0) return -1;
+    // offset[t] = sum_d t_d * stride_d over the slice grid, built on the host.
+    const offs = std.heap.c_allocator.alloc(i32, slice_total) catch return -1;
+    defer std.heap.c_allocator.free(offs);
+    for (offs, 0..) |*o, flat| {
+        var rem = flat;
+        var off: i64 = 0;
+        var d = nd;
+        while (d > 0) : (d -= 1) {
+            const size: usize = @intCast(sp[d - 1]);
+            off += @as(i64, @intCast(rem % size)) * strides[d - 1];
+            rem /= size;
+        }
+        o.* = @intCast(off);
+    }
+    const off_a = mlx_array_new_data(@ptrCast(offs.ptr), sp, @intCast(nd), .int32);
+    if (off_a.ctx == null) return -1;
+    defer _ = mlx_array_free(off_a);
+    var linear = mlx_array_new();
+    defer _ = mlx_array_free(linear);
+    if (mlx_add(&linear, base_x, off_a, s) != 0) return -1;
+    return mlx_take(res, a, linear, s);
 }
 
 pub fn mlx_take(res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream) callconv(.c) c_int {
@@ -12301,29 +12596,15 @@ pub fn mlx_random_uniform(
 }
 
 /// Stock normal's float32 samples: erfinv(uniform(nextafter(-1, 0), 1, shape, float32, key)).
-fn normalSamplesF32(res: *mlx_array, dims: []const i32, key: mlx_array) c_int {
-    const kb = resolveRandomKey(key) catch return -1;
-    defer kb.release();
-    const out_tmp = ext.Tensor.initContiguous(null, 0, null, dims, .float32) catch return -1;
-    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
-    const out: *ArrayBox = if (total > 0) blk: {
-        const params: QsRandomParams = .{ .total = total, .mode = 2, .dt = @intFromEnum(ext.DType.float32), .flags = 0, .loc = 0.0, .scale = 1.0 };
-        const Runner = struct {
-            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, p: QsRandomParams) ext.Error!void {
-                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_threefry_gen");
-                enc.setPipeline(pso);
-                try enc.setTensorReadOnly(kt, 0);
-                try enc.setTensorReadOnly(kt, 1);
-                try enc.setTensorReadOnly(kt, 2);
-                try enc.setTensor(outs[0].tensor, 3);
-                try enc.setValue(QsRandomParams, &p, 4);
-                try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
-            }
-        };
-        break :blk encodeOpAlloc1(&.{kb}, .{ .dims = dims, .dt = .float32 }, Runner.run, .{ kb.tensor, params }) catch return -1;
-    } else allocOutputBox(dims, .float32) catch return -1;
-    assignResult(res, out);
-    return 0;
+fn normalSamplesF32(res: *mlx_array, dims: []const i32, key: mlx_array, s: mlx_stream) c_int {
+    const low = mlx_array_new_float(-0x1.fffffep-1); // std::nextafter(-1.0f, 0.0f)
+    defer _ = mlx_array_free(low);
+    const high = mlx_array_new_float(1.0);
+    defer _ = mlx_array_free(high);
+    var u = mlx_array_new();
+    defer _ = mlx_array_free(u);
+    if (mlx_random_uniform(&u, low, high, dims.ptr, dims.len, .float32, key, s) != 0) return -1;
+    return mlx_erfinv(res, u, s);
 }
 
 /// A 0-d array of v in a float dtype, rounded as stock's array(v, dtype) rounds (bfloat16 through
@@ -12390,7 +12671,7 @@ pub fn mlx_random_normal_broadcast(
 
     var raw = mlx_array_new();
     defer _ = mlx_array_free(raw);
-    if (normalSamplesF32(&raw, dims[0..shape_num], key) != 0) return -1;
+    if (normalSamplesF32(&raw, dims[0..shape_num], key, s) != 0) return -1;
     var samples = mlx_array_new();
     defer _ = mlx_array_free(samples);
     if (mlx_astype(&samples, raw, dtype, s) != 0) return -1;

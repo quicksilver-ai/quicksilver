@@ -218,6 +218,39 @@ inline float qs_erf(float a) {
   return r;
 }
 
+// MLX erf.h erfinv (stock 0.33.0 kernels/erf.h:42), covered by the license above. Stock's ErfInv
+// (unary_ops.h:170) computes it in float for every float dtype and casts back. Stock builds with
+// -fno-fast-math (kernels/CMakeLists.txt:18), where erf.h's metal::log is the precise log; in this
+// unit metal::log is not, so the log is written as metal::precise::log (parity row erfinv.grid).
+inline float qs_erfinv(float a) {
+  auto t = metal::fma(a, 0.0f - a, 1.0f);
+  t = metal::precise::log(t);
+  float p;
+  if (metal::abs(t) > 6.125f) { // maximum ulp error = 2.35793
+    p = 3.03697567e-10f; //  0x1.4deb44p-32
+    p = metal::fma(p, t, 2.93243101e-8f); //  0x1.f7c9aep-26
+    p = metal::fma(p, t, 1.22150334e-6f); //  0x1.47e512p-20
+    p = metal::fma(p, t, 2.84108955e-5f); //  0x1.dca7dep-16
+    p = metal::fma(p, t, 3.93552968e-4f); //  0x1.9cab92p-12
+    p = metal::fma(p, t, 3.02698812e-3f); //  0x1.8cc0dep-9
+    p = metal::fma(p, t, 4.83185798e-3f); //  0x1.3ca920p-8
+    p = metal::fma(p, t, -2.64646143e-1f); // -0x1.0eff66p-2
+    p = metal::fma(p, t, 8.40016484e-1f); //  0x1.ae16a4p-1
+  } else { // maximum ulp error = 2.35002
+    p = 5.43877832e-9f; //  0x1.75c000p-28
+    p = metal::fma(p, t, 1.43285448e-7f); //  0x1.33b402p-23
+    p = metal::fma(p, t, 1.22774793e-6f); //  0x1.499232p-20
+    p = metal::fma(p, t, 1.12963626e-7f); //  0x1.e52cd2p-24
+    p = metal::fma(p, t, -5.61530760e-5f); // -0x1.d70bd0p-15
+    p = metal::fma(p, t, -1.47697632e-4f); // -0x1.35be90p-13
+    p = metal::fma(p, t, 2.31468678e-3f); //  0x1.2f6400p-9
+    p = metal::fma(p, t, 1.15392581e-2f); //  0x1.7a1e50p-7
+    p = metal::fma(p, t, -2.32015476e-1f); // -0x1.db2aeep-3
+    p = metal::fma(p, t, 8.86226892e-1f); //  0x1.c5bf88p-1
+  }
+  return a * p;
+}
+
 inline float qs_apply_unary_f(float x, uint op, float aux_f, int aux_i) {
     switch (op) {
         case 0u: return metal::precise::exp(x);
@@ -242,6 +275,7 @@ inline float qs_apply_unary_f(float x, uint op, float aux_f, int aux_i) {
         case 17u: return qs_safe_sigmoid(x);
         case 18u: return qs_erf(x);
         case 19u: return qs_expm1f(x);
+        case 21u: return qs_erfinv(x);
         default: return x;
     }
 }
