@@ -179,3 +179,18 @@ pub const PerExpertSpec = collections.PerExpertSpec;
 pub const CollectionSpec = collections.CollectionSpec;
 pub const GroupCollectionsResult = collections.GroupCollectionsResult;
 pub const groupExpertCollections = collections.groupExpertCollections;
+
+test {
+    _ = registry;
+    _ = hadamard;
+    _ = gguf;
+    _ = safetensors_meta;
+    _ = config_json;
+    _ = manifest;
+    _ = codecs;
+    _ = decode_cpu;
+    _ = descriptor;
+    _ = layout;
+    _ = detect;
+    _ = collections;
+}
