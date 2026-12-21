@@ -25,7 +25,6 @@ const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
 
-pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_gemm_splitk).source;
 pub const THIN_SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_gemm_thin).source;
 pub const SPLITK_SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_gemm_splitk).source;
 pub const FUSED_SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_gemm_fused).source;
@@ -54,11 +53,6 @@ pub const SplitkTileInfo = struct {
 
 /// Single-owner comptime tile geometry for every `SplitkTileCfg` (sourced from `metal_units`).
 pub fn splitkTileInfo(cfg: SplitkTileCfg) SplitkTileInfo {
-    comptime {
-        if (std.enums.values(SplitkTileCfg).len != metal_units.nax_splitk_tiles.len) {
-            @compileError("SplitkTileCfg must match metal_units.nax_splitk_tiles 1-to-1");
-        }
-    }
     const t = metal_units.nax_splitk_tiles[@intFromEnum(cfg)];
     return .{ .cfg = cfg, .bm = t.bm, .bn = t.bn, .bk = t.bk, .wm = t.wm, .wn = t.wn };
 }
@@ -82,13 +76,33 @@ pub const FusedTileInfo = struct {
 
 /// Single-owner comptime tile geometry for every `FusedTileCfg` (sourced from `metal_units`).
 pub fn fusedTileInfo(cfg: FusedTileCfg) FusedTileInfo {
-    comptime {
-        if (std.enums.values(FusedTileCfg).len != metal_units.nax_fused_tiles.len) {
-            @compileError("FusedTileCfg must match metal_units.nax_fused_tiles 1-to-1");
-        }
-    }
     const t = metal_units.nax_fused_tiles[@intFromEnum(cfg)];
     return .{ .cfg = cfg, .bm = t.bm, .bn = t.bn, .bk = t.bk, .wm = t.wm, .wn = t.wn };
+}
+
+comptime {
+    @setEvalBranchQuota(50_000);
+    const splitk_vals = std.enums.values(SplitkTileCfg);
+    if (splitk_vals.len != metal_units.nax_splitk_tiles.len) {
+        @compileError("SplitkTileCfg must match metal_units.nax_splitk_tiles 1-to-1");
+    }
+    for (splitk_vals, metal_units.nax_splitk_tiles) |c, t| {
+        const expected = std.fmt.comptimePrint("bm{d}_bn{d}_bk{d}", .{ t.bm, t.bn, t.bk });
+        if (!std.mem.eql(u8, @tagName(c), expected)) {
+            @compileError("SplitkTileCfg." ++ @tagName(c) ++ " does not match metal_units.nax_splitk_tiles entry " ++ expected);
+        }
+    }
+
+    const fused_vals = std.enums.values(FusedTileCfg);
+    if (fused_vals.len != metal_units.nax_fused_tiles.len) {
+        @compileError("FusedTileCfg must match metal_units.nax_fused_tiles 1-to-1");
+    }
+    for (fused_vals, metal_units.nax_fused_tiles) |c, t| {
+        const expected = std.fmt.comptimePrint("bm{d}_bn{d}_bk{d}", .{ t.bm, t.bn, t.bk });
+        if (!std.mem.eql(u8, @tagName(c), expected)) {
+            @compileError("FusedTileCfg." ++ @tagName(c) ++ " does not match metal_units.nax_fused_tiles entry " ++ expected);
+        }
+    }
 }
 
 fn comptimeSplitkSpec(comptime cfg: SplitkTileCfg, comptime tb: bool, comptime am: bool, comptime an: bool) SpecBundle {

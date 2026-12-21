@@ -309,8 +309,8 @@ const nax_splitk_accum_msl: []const u8 =
 
 /// Single authoritative table of all static Metal compilation units.
 /// Slice 3 (Tier 2) collapses all 32 NAX split-K and 40 NAX fused specializations into
-/// 2 precompiled units plus `qs_mlx_nax_splitk_accum` (34 entries total across 26 units;
-/// zero mid-stream NAX JIT compile stalls).
+/// 2 precompiled units plus `qs_mlx_nax_splitk_accum` (34 entries total across 26 units),
+/// eliminating mid-stream NAX JIT compile stalls when precompilation is enabled.
 pub const units = [_]Unit{
     .{
         .id = .qs_nax_ops,
