@@ -17,7 +17,6 @@ packages/quickpack/**
 # Non-GPU GitHub workflows (excludes ci.yml, kernel-groups-aot.yml, gpu-nax-trigger.yml):
 .github/workflows/darkbloom-route.yml
 .github/workflows/quickcuda.yml
-.github/workflows/quickdevice.yml
 .github/workflows/release-qpk.yml
 
 # Non-GPU scripts/ci helpers (excludes pins.tsv, fetch-pinned.sh, run-gpu-tests.py,

@@ -1468,6 +1468,348 @@ test "gpu: #667 qs_elem_slice4a scatter_add_axis (f32, bf16, i32) colliding + sc
     }
 }
 
+test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 stack (small + >=1 MiB exact)" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    // 1. Wide reserve: arm 2x 2 MiB slabs, survive mlx_clear_cache, observe hits, unified active
+    // bytes across arm / free while armed / disarm / live-across-disarm-and-rearm, and in-flight
+    // GPU reuse safety.
+    var act_pre_arm: usize = 0;
+    _ = m.mlx_get_active_memory(&act_pre_arm);
+
+    const sizes = [_]usize{ 2 * 1024 * 1024, 2 * 1024 * 1024 };
+    try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(1024 * 1024, &sizes, sizes.len));
+    defer _ = m.qsWideReserve(0, null, 0);
+
+    _ = m.mlx_clear_cache();
+    var stats: [7]usize = @splat(0);
+    m.qsWideReserveStats(&stats, stats.len);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), stats[0]);
+    try std.testing.expectEqual(@as(usize, 2), stats[1]);
+    try std.testing.expect(stats[2] >= 4 * 1024 * 1024);
+    try std.testing.expectEqual(stats[2], stats[3]);
+
+    const big_sh = [_]c_int{ 512 * 1024 }; // 2 MiB f32
+    var act_armed: usize = 0;
+    _ = m.mlx_get_active_memory(&act_armed);
+    try std.testing.expectEqual(act_pre_arm + stats[2], act_armed);
+    var u_arr = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&u_arr, &big_sh, 1, .float32, gs));
+    var act_during: usize = 0;
+    _ = m.mlx_get_active_memory(&act_during);
+    try std.testing.expectEqual(act_armed, act_during);
+    m.qsWideReserveStats(&stats, stats.len);
+    try std.testing.expectEqual(@as(usize, 1), stats[4]); // hits == 1
+    _ = m.mlx_array_free(u_arr);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    m.qsWideReserveStats(&stats, stats.len);
+    try std.testing.expectEqual(stats[2], stats[3]);
+    // M1: freeing a wide array while armed must keep active memory unchanged (not double-free).
+    var act_after_free: usize = 0;
+    _ = m.mlx_get_active_memory(&act_after_free);
+    try std.testing.expectEqual(act_armed, act_after_free);
+
+    // M3: disarming releases all idle wide slabs from active memory back to pre-arm value.
+    try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(0, null, 0));
+    var act_after_disarm: usize = 0;
+    _ = m.mlx_get_active_memory(&act_after_disarm);
+    try std.testing.expectEqual(act_pre_arm, act_after_disarm);
+
+    // M2: wide array kept live across disarm and re-arm must still free its bytes when dropped.
+    try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(1024 * 1024, &sizes, sizes.len));
+    var u_live = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&u_live, &big_sh, 1, .float32, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(0, null, 0));
+    var act_disarm_live: usize = 0;
+    _ = m.mlx_get_active_memory(&act_disarm_live);
+    try std.testing.expectEqual(act_pre_arm + 2 * 1024 * 1024, act_disarm_live);
+    try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(1024 * 1024, &sizes, sizes.len));
+    m.qsWideReserveStats(&stats, stats.len);
+    _ = m.mlx_array_free(u_live);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    var act_after_stale_free: usize = 0;
+    _ = m.mlx_get_active_memory(&act_after_stale_free);
+    try std.testing.expectEqual(act_pre_arm + stats[2], act_after_stale_free);
+    try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(0, null, 0));
+
+    // M8: wide slab with an in-flight GPU write must NOT be reused by a host-idle acquisition.
+    const small_wide = [_]usize{32 * 1024};
+    try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(16 * 1024, &small_wide, small_wide.len));
+    const sw_sh = [_]c_int{8192}; // 32 KiB f32
+    var w_busy = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&w_busy, &sw_sh, 1, .float32, gs));
+    const busy_ptr = m.arrayTensorForTest(w_busy).?.mtl_buf.?;
+    // Free while GPU zero-fill is still open/in-flight (no synchronize yet).
+    _ = m.mlx_array_free(w_busy);
+    const host_fill = try std.testing.allocator.alloc(f32, 8192);
+    defer std.testing.allocator.free(host_fill);
+    @memset(host_fill, 42.0);
+    // 32 KiB < 64 KiB routes through allocHostBox -> acquireIdle -> tryAcquireWideLocked(.idle).
+    const w_host = m.mlx_array_new_data(host_fill.ptr, &sw_sh, 1, .float32);
+    defer _ = m.mlx_array_free(w_host);
+    try std.testing.expect(busy_ptr != m.arrayTensorForTest(w_host).?.mtl_buf.?);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    const wh_ptr = m.mlx_array_data_float32(w_host).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 42.0), wh_ptr[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 42.0), wh_ptr[8191], 1e-5);
+    try std.testing.expectEqual(@as(c_int, 0), m.qsWideReserve(0, null, 0));
+
+    // 2. qsSliceUpdateDonate: sole-owner donates in place; aliased clone or aliased update falls back to COW.
+    const N: usize = 2048;
+    const sh = [_]c_int{@intCast(N)};
+    const init_vals: [N]f32 = @splat(1.0);
+    const dst = m.mlx_array_new_data(&init_vals, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(dst);
+    const patch_vals = [_]f32{ 9.0, 9.0, 9.0, 9.0 };
+    const patch_sh = [_]c_int{4};
+    const patch = m.mlx_array_new_data(&patch_vals, &patch_sh, 1, .float32);
+    defer _ = m.mlx_array_free(patch);
+    const st0 = [_]c_int{0};
+    const sp4 = [_]c_int{4};
+    const str1 = [_]c_int{1};
+
+    const orig_ptr = m.arrayTensorForTest(dst).?.mtl_buf.?;
+    var donated = m.mlx_array_new();
+    defer _ = m.mlx_array_free(donated);
+    try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&donated, dst, patch, &st0, 1, &sp4, 1, &str1, 1, gs));
+    try std.testing.expectEqual(orig_ptr, m.arrayTensorForTest(donated).?.mtl_buf.?);
+
+    const patch2_vals = [_]f32{ 7.0, 7.0, 7.0, 7.0 };
+    const patch2 = m.mlx_array_new_data(&patch2_vals, &patch_sh, 1, .float32);
+    defer _ = m.mlx_array_free(patch2);
+    var cow_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(cow_out);
+    try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&cow_out, dst, patch2, &st0, 1, &sp4, 1, &str1, 1, gs));
+    try std.testing.expect(orig_ptr != m.arrayTensorForTest(cow_out).?.mtl_buf.?);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    try std.testing.expectApproxEqAbs(@as(f32, 9.0), m.mlx_array_data_float32(donated).?[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 7.0), m.mlx_array_data_float32(cow_out).?[0], 1e-5);
+
+    // M6: alias check in qsSliceUpdateDonate on a PROVEN `.pooled_buf` source (2048 f32 = 8 KiB,
+    // above tiny_const and below 64 KiB exact-alloc). First verify a non-aliasing sole-owner donate
+    // reuses `alias_orig_ptr` in place (proving the source reaches the donate path), drop that
+    // handle to restore `refCount == 1`, then verify both self-alias (`update == src`) and
+    // slice-view alias (`update = mlx_slice(src, ...)`) COW to a fresh buffer matching `mlx_slice_update`.
+    var alias_vals: [N]f32 = undefined;
+    for (&alias_vals, 0..) |*v, i| v.* = @floatFromInt(i);
+    const alias_src = m.mlx_array_new_data(&alias_vals, &sh, 1, .float32);
+    defer _ = m.mlx_array_free(alias_src);
+    const alias_orig_ptr = m.arrayTensorForTest(alias_src).?.mtl_buf.?;
+    {
+        var probe_donated = m.mlx_array_new();
+        defer _ = m.mlx_array_free(probe_donated);
+        try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&probe_donated, alias_src, patch, &st0, 1, &sp4, 1, &str1, 1, gs));
+        // Proves `alias_src` is `.pooled_buf` and passes every donate gate when not aliased.
+        try std.testing.expectEqual(alias_orig_ptr, m.arrayTensorForTest(probe_donated).?.mtl_buf.?);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    }
+    const st_all = [_]c_int{0};
+    const sp_all = [_]c_int{@intCast(N)};
+    var self_alias_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(self_alias_out);
+    try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&self_alias_out, alias_src, alias_src, &st_all, 1, &sp_all, 1, &str1, 1, gs));
+    try std.testing.expect(alias_orig_ptr != m.arrayTensorForTest(self_alias_out).?.mtl_buf.?);
+    var ref_self_alias = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ref_self_alias);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&ref_self_alias, alias_src, alias_src, &st_all, 1, &sp_all, 1, &str1, 1, gs));
+
+    const sp8 = [_]c_int{8};
+    const st4 = [_]c_int{4};
+    const sp12 = [_]c_int{12};
+    var alias_view = m.mlx_array_new();
+    defer _ = m.mlx_array_free(alias_view);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&alias_view, alias_src, &st0, 1, &sp8, 1, &str1, 1, gs));
+    var view_alias_out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(view_alias_out);
+    try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&view_alias_out, alias_src, alias_view, &st4, 1, &sp12, 1, &str1, 1, gs));
+    try std.testing.expect(alias_orig_ptr != m.arrayTensorForTest(view_alias_out).?.mtl_buf.?);
+    var ref_view_alias = m.mlx_array_new();
+    defer _ = m.mlx_array_free(ref_view_alias);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&ref_view_alias, alias_src, alias_view, &st4, 1, &sp12, 1, &str1, 1, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    try std.testing.expectEqualSlices(f32, m.mlx_array_data_float32(ref_self_alias).?[0..N], m.mlx_array_data_float32(self_alias_out).?[0..N]);
+    try std.testing.expectEqualSlices(f32, m.mlx_array_data_float32(ref_view_alias).?[0..N], m.mlx_array_data_float32(view_alias_out).?[0..N]);
+
+    // 3a. Small `qsArrayFromHostMmap` + `mlx_stack_axis(axis=0)`.
+    var h0 = [_]f32{ 1, 2, 3, 4 };
+    var h1 = [_]f32{ 5, 6, 7, 8 };
+    const hsh = [_]c_int{4};
+    const hm0 = m.qsArrayFromHostMmap(&h0, &hsh, 1, .float32, null, null);
+    defer _ = m.mlx_array_free(hm0);
+    const hm1 = m.qsArrayFromHostMmap(&h1, &hsh, 1, .float32, null, null);
+    defer _ = m.mlx_array_free(hm1);
+    const hv = m.mlx_vector_array_new_data(&[_]m.mlx_array{ hm0, hm1 }, 2);
+    defer _ = m.mlx_vector_array_free(hv);
+    var stacked = m.mlx_array_new();
+    defer _ = m.mlx_array_free(stacked);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&stacked, hv, 0, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(stacked));
+    const sp = m.mlx_array_data_float32(stacked).?;
+    for ([_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }, 0..) |want, i| {
+        try std.testing.expectEqual(want, sp[i]);
+    }
+
+    // 3b. Large (>= 2 MiB) `qsArrayFromHostMmap` + `mlx_stack_axis(axis=0)` exercises `allocExactHostBox`.
+    const part_n: usize = 256 * 1024; // 1 MiB per part -> 2 MiB total
+    const big0 = try std.testing.allocator.alloc(f32, part_n);
+    defer std.testing.allocator.free(big0);
+    const big1 = try std.testing.allocator.alloc(f32, part_n);
+    defer std.testing.allocator.free(big1);
+    for (big0, 0..) |*v, i| v.* = @floatFromInt(i & 1023);
+    for (big1, 0..) |*v, i| v.* = @floatFromInt((i & 1023) + 2000);
+    const bsh = [_]c_int{@intCast(part_n)};
+    const bhm0 = m.qsArrayFromHostMmap(big0.ptr, &bsh, 1, .float32, null, null);
+    defer _ = m.mlx_array_free(bhm0);
+    const bhm1 = m.qsArrayFromHostMmap(big1.ptr, &bsh, 1, .float32, null, null);
+    defer _ = m.mlx_array_free(bhm1);
+    const bhv = m.mlx_vector_array_new_data(&[_]m.mlx_array{ bhm0, bhm1 }, 2);
+    defer _ = m.mlx_vector_array_free(bhv);
+    var bstacked = m.mlx_array_new();
+    defer _ = m.mlx_array_free(bstacked);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&bstacked, bhv, 0, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(bstacked));
+    const bsp = m.mlx_array_data_float32(bstacked).?;
+    try std.testing.expectEqual(big0[0], bsp[0]);
+    try std.testing.expectEqual(big0[part_n - 1], bsp[part_n - 1]);
+    try std.testing.expectEqual(big1[0], bsp[part_n]);
+    try std.testing.expectEqual(big1[part_n - 1], bsp[2 * part_n - 1]);
+
+    // 3c. Static weight fusion via `mlx_concatenate_axis`: two 135 KiB exact/unpooled arrays
+    // concatenate into an exact 270 KiB buffer (not rounded up to the 384 KiB SlabPool class).
+    const w_part_bytes: usize = 135 * 1024;
+    const w0_host = try std.testing.allocator.alloc(u8, w_part_bytes);
+    defer std.testing.allocator.free(w0_host);
+    const w1_host = try std.testing.allocator.alloc(u8, w_part_bytes);
+    defer std.testing.allocator.free(w1_host);
+    @memset(w0_host, 0x11);
+    @memset(w1_host, 0x22);
+    const wsh = [_]c_int{ 135, 1024 };
+    const w0 = m.mlx_array_new_data(w0_host.ptr, &wsh, 2, .uint8);
+    defer _ = m.mlx_array_free(w0);
+    const w1 = m.mlx_array_new_data(w1_host.ptr, &wsh, 2, .uint8);
+    defer _ = m.mlx_array_free(w1);
+    var active_before: usize = 0;
+    _ = m.mlx_get_active_memory(&active_before);
+    const wvec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ w0, w1 }, 2);
+    defer _ = m.mlx_vector_array_free(wvec);
+    var wcat = m.mlx_array_new();
+    defer _ = m.mlx_array_free(wcat);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&wcat, wvec, 0, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(wcat));
+    var active_after: usize = 0;
+    _ = m.mlx_get_active_memory(&active_after);
+    // Exact unpooled allocation adds 270 KiB (276,480 B), strictly below the 384 KiB SlabPool class.
+    try std.testing.expectEqual(@as(usize, 2 * w_part_bytes), active_after - active_before);
+    const cp = m.mlx_array_data_uint8(wcat).?;
+    try std.testing.expectEqual(@as(u8, 0x11), cp[0]);
+    try std.testing.expectEqual(@as(u8, 0x11), cp[w_part_bytes - 1]);
+    try std.testing.expectEqual(@as(u8, 0x22), cp[w_part_bytes]);
+    try std.testing.expectEqual(@as(u8, 0x22), cp[2 * w_part_bytes - 1]);
+
+    // 3c-guards: verify all guards on exact-alloc routing:
+    // (i) Inside an arena-backed session (`tls_session != null`), BOTH `mlx_array_new_data >= 64 KiB`
+    // and `mlx_concatenate_axis` on exact inputs must allocate from the session arena, not exact buffers.
+    {
+        const ctx = try m.getContext();
+        var arena = try ctx.createArena(1024 * 1024);
+        defer arena.deinit();
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var rec_enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try rec_enc.attachRecorder(&graph);
+        var sess: m.ActiveSession = .{ .ctx = ctx, .arena = &arena, .enc = &rec_enc, .record_only = true };
+        const prev = m.beginSession(&sess);
+        var wcat_sess = m.mlx_array_new();
+        defer _ = m.mlx_array_free(wcat_sess);
+        {
+            defer m.endSession(prev);
+            const w_in_sess = m.mlx_array_new_data(w0_host.ptr, &wsh, 2, .uint8);
+            defer _ = m.mlx_array_free(w_in_sess);
+            try std.testing.expectEqual(arena.buf.raw, m.arrayTensorForTest(w_in_sess).?.mtl_buf.?);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&wcat_sess, wvec, 0, gs));
+            try std.testing.expectEqual(arena.buf.raw, m.arrayTensorForTest(wcat_sess).?.mtl_buf.?);
+        }
+        rec_enc.end();
+    }
+    // (ii) Pooled GPU-op inputs (2x 50 KiB -> 100 KiB >= 64 KiB) must NOT take the exact path;
+    // their concat output must allocate from the 128 KiB SlabPool class, not exact 100 KiB.
+    {
+        const psh = [_]c_int{ 50, 1024 }; // 50 KiB uint8 -> 64 KiB pooled class
+        var p0 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(p0);
+        var p1 = m.mlx_array_new();
+        defer _ = m.mlx_array_free(p1);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&p0, &psh, 2, .uint8, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&p1, &psh, 2, .uint8, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        var p_act_before: usize = 0;
+        _ = m.mlx_get_active_memory(&p_act_before);
+        const pvec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ p0, p1 }, 2);
+        defer _ = m.mlx_vector_array_free(pvec);
+        var pcat = m.mlx_array_new();
+        defer _ = m.mlx_array_free(pcat);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&pcat, pvec, 0, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(pcat));
+        var p_act_after: usize = 0;
+        _ = m.mlx_get_active_memory(&p_act_after);
+        // 100 KiB rounds up to the 128 KiB SlabPool class (strictly != exact 100 KiB).
+        try std.testing.expectEqual(@as(usize, 128 * 1024), p_act_after - p_act_before);
+    }
+    // (iii) Mixed exact + `.tiny_const` input (135 KiB + 16 B -> 138,256 B) must NOT take the
+    // exact path (kills `else => true` on non-exact storage kinds); allocates from 192 KiB class.
+    {
+        const w1d_sh = [_]c_int{@intCast(w_part_bytes)};
+        const w0_1d = m.mlx_array_new_data(w0_host.ptr, &w1d_sh, 1, .uint8);
+        defer _ = m.mlx_array_free(w0_1d);
+        const tiny_bytes: [16]u8 = @splat(0x33);
+        const tiny_sh = [_]c_int{16};
+        const tiny_1d = m.mlx_array_new_data(&tiny_bytes, &tiny_sh, 1, .uint8);
+        defer _ = m.mlx_array_free(tiny_1d);
+        var t_act_before: usize = 0;
+        _ = m.mlx_get_active_memory(&t_act_before);
+        const tvec = m.mlx_vector_array_new_data(&[_]m.mlx_array{ w0_1d, tiny_1d }, 2);
+        defer _ = m.mlx_vector_array_free(tvec);
+        var tcat = m.mlx_array_new();
+        defer _ = m.mlx_array_free(tcat);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&tcat, tvec, 0, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(tcat));
+        var t_act_after: usize = 0;
+        _ = m.mlx_get_active_memory(&t_act_after);
+        try std.testing.expectEqual(@as(usize, 192 * 1024), t_act_after - t_act_before);
+    }
+
+    // 3d. M7: `mlx_stack_axis` fast-path guard must NOT trigger for GPU-resident arrays written by
+    // an unflushed GPU op, nor for mixed host-mmap + GPU inputs (host-mmap fails cleanly on GPU path).
+    const g_a = m.mlx_array_new_data(&[_]f32{ 1, 2, 3, 4 }, &hsh, 1, .float32);
+    defer _ = m.mlx_array_free(g_a);
+    const g_b = m.mlx_array_new_data(&[_]f32{ 10, 20, 30, 40 }, &hsh, 1, .float32);
+    defer _ = m.mlx_array_free(g_b);
+    var g_sum0 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(g_sum0);
+    var g_sum1 = m.mlx_array_new();
+    defer _ = m.mlx_array_free(g_sum1);
+    // Encode GPU adds without synchronizing before stacking: CPU fast-path memcpy would read stale bytes.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&g_sum0, g_a, g_b, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&g_sum1, g_sum0, g_a, gs));
+    const gv = m.mlx_vector_array_new_data(&[_]m.mlx_array{ g_sum0, g_sum1 }, 2);
+    defer _ = m.mlx_vector_array_free(gv);
+    var g_stacked = m.mlx_array_new();
+    defer _ = m.mlx_array_free(g_stacked);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_stack_axis(&g_stacked, gv, 0, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(g_stacked));
+    try std.testing.expectEqualSlices(f32, &[_]f32{ 11, 22, 33, 44, 12, 24, 36, 48 }, m.mlx_array_data_float32(g_stacked).?[0..8]);
+
+    // Mixed host-mmap + GPU-resident input must bypass the fast path and reject host-mmap on the GPU path.
+    const mix_v = m.mlx_vector_array_new_data(&[_]m.mlx_array{ hm0, g_sum0 }, 2);
+    defer _ = m.mlx_vector_array_free(mix_v);
+    var mix_stacked = m.mlx_array_new();
+    defer _ = m.mlx_array_free(mix_stacked);
+    try std.testing.expect(m.mlx_stack_axis(&mix_stacked, mix_v, 0, gs) != 0);
+}
+
 test "gpu: Option 0 host-writable staging (mlx_empty + mlx_array_data_raw parallel scatter, warm reuse, R1 active memory)" {
     const m = qs.mlx;
     const gs = m.gpuStream();

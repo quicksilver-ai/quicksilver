@@ -552,13 +552,22 @@ typedef struct QsPrecompiledLibEntry {
     size_t len;
 } QsPrecompiledLibEntry;
 
-#define QS_PRECOMPILED_LIB_CAP 128
 static pthread_mutex_t g_precompiled_mu = PTHREAD_MUTEX_INITIALIZER;
-static QsPrecompiledLibEntry g_precompiled_libs[QS_PRECOMPILED_LIB_CAP];
+static QsPrecompiledLibEntry* g_precompiled_libs = NULL;
 static int g_precompiled_lib_count = 0;
+static int g_precompiled_lib_cap = 0;
+static _Atomic uint64_t g_precompiled_miss_count = 0;
 
 QS_HIDDEN int qs_precompiled_lang_ver_matches(uint32_t entry_lang_ver, uint32_t runtime_lang_ver) {
     return (entry_lang_ver == 0u || entry_lang_ver <= runtime_lang_ver) ? 1 : 0;
+}
+
+QS_HIDDEN uint64_t qs_library_record_precompiled_miss(void) {
+    return atomic_fetch_add_explicit(&g_precompiled_miss_count, 1ULL, memory_order_relaxed) + 1ULL;
+}
+
+QS_HIDDEN uint64_t qs_library_precompiled_miss_count(void) {
+    return atomic_load_explicit(&g_precompiled_miss_count, memory_order_relaxed);
 }
 
 QS_HIDDEN int qs_library_register_precompiled(
@@ -582,10 +591,17 @@ QS_HIDDEN int qs_library_register_precompiled(
             return 0;
         }
     }
-    if (g_precompiled_lib_count >= QS_PRECOMPILED_LIB_CAP) {
-        pthread_mutex_unlock(&g_precompiled_mu);
-        set_err("qs_library_register_precompiled: registry full");
-        return -1;
+    if (g_precompiled_lib_count >= g_precompiled_lib_cap) {
+        int new_cap = (g_precompiled_lib_cap == 0) ? 64 : (g_precompiled_lib_cap * 2);
+        QsPrecompiledLibEntry* grown = (QsPrecompiledLibEntry*)realloc(
+            g_precompiled_libs, (size_t)new_cap * sizeof(QsPrecompiledLibEntry));
+        if (grown == NULL) {
+            pthread_mutex_unlock(&g_precompiled_mu);
+            set_err("qs_library_register_precompiled: out of memory");
+            return -1;
+        }
+        g_precompiled_libs = grown;
+        g_precompiled_lib_cap = new_cap;
     }
     QsPrecompiledLibEntry* e = &g_precompiled_libs[g_precompiled_lib_count++];
     memcpy(e->sha, source_sha256, CC_SHA256_DIGEST_LENGTH);
@@ -621,7 +637,8 @@ static int g_lib_cache_count = 0;
 static id<MTLLibrary> compile_library_from_source(
     id<MTLDevice> d,
     MTLLanguageVersion lang_ver,
-    int math_mode,
+    uint32_t jit_math_mode,
+    uint32_t macro_mask,
     const char* source,
     size_t source_len,
     NSError** out_err) {
@@ -633,30 +650,25 @@ static id<MTLLibrary> compile_library_from_source(
     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
     opts.languageVersion = lang_ver;
     if (@available(macOS 15, *)) {
-        if (math_mode == QS_MATH_PRECISE) {
+        if (jit_math_mode == QS_JIT_MATH_SAFE) {
             opts.mathMode = MTLMathModeSafe;
-            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1 };
-        } else if (math_mode == QS_MATH_MLX_SAFE) {
-            opts.mathMode = MTLMathModeSafe;
-            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1, @"QS_FP_CONTRACT_ON": @1 };
-        } else if (math_mode == QS_MATH_RELAXED) {
+        } else if (jit_math_mode == QS_JIT_MATH_RELAXED) {
             opts.mathMode = MTLMathModeRelaxed;
         } else {
             opts.mathMode = MTLMathModeFast;
-            opts.preprocessorMacros = @{ @"QS_FAST_MATH": @1 };
         }
     } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opts.fastMathEnabled = (math_mode == QS_MATH_FAST) ? YES : NO;
+        opts.fastMathEnabled = (jit_math_mode == QS_JIT_MATH_FAST) ? YES : NO;
 #pragma clang diagnostic pop
-        if (math_mode == QS_MATH_PRECISE) {
-            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1 };
-        } else if (math_mode == QS_MATH_MLX_SAFE) {
-            opts.preprocessorMacros = @{ @"QS_REQUIRE_PRECISE": @1, @"QS_FP_CONTRACT_ON": @1 };
-        } else if (math_mode == QS_MATH_FAST) {
-            opts.preprocessorMacros = @{ @"QS_FAST_MATH": @1 };
-        }
+    }
+    if (macro_mask != 0u) {
+        NSMutableDictionary<NSString*, NSObject*>* macros = [NSMutableDictionary dictionaryWithCapacity:3];
+        if ((macro_mask & QS_MACRO_REQUIRE_PRECISE) != 0u) macros[@"QS_REQUIRE_PRECISE"] = @1;
+        if ((macro_mask & QS_MACRO_FP_CONTRACT_ON) != 0u) macros[@"QS_FP_CONTRACT_ON"] = @1;
+        if ((macro_mask & QS_MACRO_FAST_MATH) != 0u) macros[@"QS_FAST_MATH"] = @1;
+        opts.preprocessorMacros = macros;
     }
     return [d newLibraryWithSource:src options:opts error:out_err];
 }
@@ -711,7 +723,6 @@ static void compute_source_sha256(const char* source, size_t source_len, uint8_t
     CC_SHA256_Final(out_digest, &ctx);
 }
 
-#ifdef QS_ENABLE_TEST_PROBES
 QS_HIDDEN int qs_library_is_precompiled(
     void* dev,
     const char* source,
@@ -735,7 +746,6 @@ QS_HIDDEN int qs_library_is_precompiled(
     pthread_mutex_unlock(&g_lib_cache_mu);
     return res;
 }
-#endif
 
 QS_HIDDEN void* qs_pipeline_compile(
     void* dev,
@@ -744,6 +754,8 @@ QS_HIDDEN void* qs_pipeline_compile(
     const char* fn_name,
     uint32_t lang_ver_u32,
     int math_mode,
+    uint32_t jit_math_mode,
+    uint32_t macro_mask,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width) {
     if (dev == NULL || source == NULL || source_len == 0 || fn_name == NULL || lang_ver_u32 == 0) {
@@ -803,7 +815,7 @@ QS_HIDDEN void* qs_pipeline_compile(
 
             if (lib == nil) {
                 set_err(NULL);
-                lib = compile_library_from_source(d, lang_ver, math_mode, source, source_len, &err);
+                lib = compile_library_from_source(d, lang_ver, jit_math_mode, macro_mask, source, source_len, &err);
                 if (lib == nil) {
                     if (g_qs_err[0] == '\0' || err != nil) {
                         set_err_ns("MSL compile failed", err);
@@ -825,7 +837,7 @@ QS_HIDDEN void* qs_pipeline_compile(
             // Metal version: recompile from source and replace the cache entry.
             err = nil;
             set_err(NULL);
-            id<MTLLibrary> src_lib = compile_library_from_source(d, lang_ver, math_mode, source, source_len, &err);
+            id<MTLLibrary> src_lib = compile_library_from_source(d, lang_ver, jit_math_mode, macro_mask, source, source_len, &err);
             if (src_lib != nil) {
                 lib = src_lib;
                 loaded_from_precompiled = 0;

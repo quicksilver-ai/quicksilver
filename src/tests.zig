@@ -7926,16 +7926,20 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         }
     }
 
-    // B-T8: compileOptions is the single owner of AOT/JIT math flags and macros.
+    // B-T8: compileOptions is the single owner of AOT/JIT math flags and macros across all 4 modes.
     const opt_prec = mu.compileOptions(.precise, .metal3_2);
     try std.testing.expectEqualStrings("-std=metal3.2", opt_prec.std_flag);
     try std.testing.expectEqualStrings("-fmetal-math-mode=safe", opt_prec.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.safe, opt_prec.jit_math_mode);
+    try std.testing.expectEqual(mu.MACRO_REQUIRE_PRECISE, opt_prec.macro_mask);
     try std.testing.expectEqual(@as(u32, 0), opt_prec.lang_ver);
     try std.testing.expectEqual(@as(usize, 1), opt_prec.macros.len);
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_prec.macros[0]);
 
     const opt_mlx = mu.compileOptions(.mlx_safe, .metal3_2);
     try std.testing.expectEqualStrings("-fmetal-math-mode=safe", opt_mlx.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.safe, opt_mlx.jit_math_mode);
+    try std.testing.expectEqual(mu.MACRO_REQUIRE_PRECISE | mu.MACRO_FP_CONTRACT_ON, opt_mlx.macro_mask);
     try std.testing.expectEqual(@as(usize, 2), opt_mlx.macros.len);
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_mlx.macros[0]);
     try std.testing.expectEqualStrings("-DQS_FP_CONTRACT_ON=1", opt_mlx.macros[1]);
@@ -7943,9 +7947,18 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     const opt_fast = mu.compileOptions(.fast, .metal4_0);
     try std.testing.expectEqualStrings("-std=metal4.0", opt_fast.std_flag);
     try std.testing.expectEqualStrings("-fmetal-math-mode=fast", opt_fast.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.fast, opt_fast.jit_math_mode);
+    try std.testing.expectEqual(mu.MACRO_FAST_MATH, opt_fast.macro_mask);
     try std.testing.expectEqual(@as(u32, 0x00040000), opt_fast.lang_ver);
     try std.testing.expectEqual(@as(usize, 1), opt_fast.macros.len);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", opt_fast.macros[0]);
+
+    const opt_rel = mu.compileOptions(.relaxed, .metal3_2);
+    try std.testing.expectEqualStrings("-std=metal3.2", opt_rel.std_flag);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=relaxed", opt_rel.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.relaxed, opt_rel.jit_math_mode);
+    try std.testing.expectEqual(@as(u32, 0), opt_rel.macro_mask);
+    try std.testing.expectEqual(@as(usize, 0), opt_rel.macros.len);
 
     // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02).
     const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
@@ -7961,17 +7974,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         if (@intFromEnum(mu.MathMode.mlx_safe) != @intFromEnum(qs.types.MathMode.mlx_safe)) @compileError("mlx_safe mode mismatch");
     }
 
-    // B-T6 (X04): Metal 4 lang_ver matching accepts >= declared std (4.0 hits on 4.0 and 4.1, refuses 3.2).
-    if (comptime @import("builtin").os.tag == .macos) {
-        const mc = qs.backend.metal.c;
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00030002));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040000));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040001));
-        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00030002));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040000));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040001));
-        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040001, 0x00040000));
-    }
+    // Single-owner table entry count holds regardless of -Dprecompile-metal.
+    try std.testing.expectEqual(@as(usize, 28), mu.expectedPrecompiledEntryCount());
 
     // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
     if (qs.backend.metal.precompiledMetallibBytes(mu.units[0].name) != null) {
@@ -7983,6 +7987,56 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
             };
             try std.testing.expect(std.mem.startsWith(u8, bytes, "MTLB"));
         }
+    }
+
+    // expectsPrecompiled recognizes static .rodata slices for declared modes and rejects undeclared modes / inline MSL.
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .precise));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .relaxed));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_reduce_tile).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .fast));
+    try std.testing.expect(!mu.expectsPrecompiled("kernel void inline_only() {}", .precise));
+
+    // B-T6 (X04), positive loud-miss telemetry, and B-T7 dynamic registry growth.
+    // (C/Zig parity for QS_JIT_MATH_* and QS_MACRO_* is pinned at comptime in src/backend/metal.zig.)
+    if (comptime @import("builtin").os.tag == .macos) {
+        const mc = qs.backend.metal.c;
+
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040001, 0x00040000));
+
+        // Positive loud-miss test: a cataloged precompiled (source, mode) with hit=false increments
+        // miss_count by exactly 1; hit=true, uncataloged source, or undeclared mode must not fire.
+        const before_misses = mc.qs_library_precompiled_miss_count();
+        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, true, "qs_hit", false));
+        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, "kernel void inline_only() {}", .precise, false, "qs_inline", false));
+        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .relaxed, false, "qs_undeclared_mode", false));
+        try std.testing.expectEqual(before_misses, mc.qs_library_precompiled_miss_count());
+        try std.testing.expect(mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, false, "qs_miss_positive", false));
+        try std.testing.expectEqual(before_misses + 1, mc.qs_library_precompiled_miss_count());
+
+        // B-T7 (X05): dynamic registry grows cleanly beyond the old 128-entry cap.
+        // Note: dummy entries remain in the process-wide registry (no subsequent test in this binary counts entries).
+        const dummy_lib = "MTLBdummy";
+        var i: u32 = 0;
+        while (i < 140) : (i += 1) {
+            var sha: [32]u8 = @splat(0xEE);
+            std.mem.writeInt(u32, sha[0..4], i, .little);
+            const rc = mc.qs_library_register_precompiled(&sha, 0, 1, dummy_lib.ptr, dummy_lib.len);
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+        }
+        try std.testing.expect(mc.qs_library_precompiled_count() >= 140);
     }
 }
 

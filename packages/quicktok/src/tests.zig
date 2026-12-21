@@ -6,7 +6,6 @@
 const std = @import("std");
 const qt = @import("quicktok");
 
-const testing = std.testing;
 
 const FakeConfig = struct {
     abi_fn_ver: u32 = qt.ABI_REV,
@@ -191,86 +190,86 @@ const fake_vtable: qt.VTable = .{
 };
 
 test "quicktok: Library.openFromVTable enforces ABI v2, pinned tokenizers & minijinja versions, onig backend, and status mapping" {
-    const gpa = testing.allocator;
+    const gpa = std.testing.allocator;
 
     // 1. Valid vtable succeeds.
     g_fake_cfg = .{};
     var lib = try qt.Library.openFromVTable(fake_vtable);
     defer lib.close();
-    try testing.expectEqualStrings(qt.PINNED_TOKENIZERS_CRATE, lib.tokenizers_version);
-    try testing.expectEqualStrings(qt.PINNED_MINIJINJA_CRATE, lib.minijinja_version);
-    try testing.expectEqualStrings(qt.PINNED_REGEX_BACKEND, lib.regex_backend);
+    try std.testing.expectEqualStrings(qt.PINNED_TOKENIZERS_CRATE, lib.tokenizers_version);
+    try std.testing.expectEqualStrings(qt.PINNED_MINIJINJA_CRATE, lib.minijinja_version);
+    try std.testing.expectEqualStrings(qt.PINNED_REGEX_BACKEND, lib.regex_backend);
 
     // 2. ABI version mismatch (function & struct).
     g_fake_cfg = .{ .abi_fn_ver = 99 };
-    try testing.expectError(error.AbiVersionMismatch, qt.Library.openFromVTable(fake_vtable));
+    try std.testing.expectError(error.AbiVersionMismatch, qt.Library.openFromVTable(fake_vtable));
     g_fake_cfg = .{ .info_abi_ver = 1 };
-    try testing.expectError(error.AbiVersionMismatch, qt.Library.openFromVTable(fake_vtable));
+    try std.testing.expectError(error.AbiVersionMismatch, qt.Library.openFromVTable(fake_vtable));
 
     // 3. Crate version mismatches refused (both tokenizers and minijinja).
     g_fake_cfg = .{ .tok_ver = "0.21.0" };
-    try testing.expectError(error.VersionMismatch, qt.Library.openFromVTable(fake_vtable));
+    try std.testing.expectError(error.VersionMismatch, qt.Library.openFromVTable(fake_vtable));
     g_fake_cfg = .{ .mj_ver = "2.23.0" };
-    try testing.expectError(error.VersionMismatch, qt.Library.openFromVTable(fake_vtable));
+    try std.testing.expectError(error.VersionMismatch, qt.Library.openFromVTable(fake_vtable));
     g_fake_cfg = .{ .mj_ver = null };
-    try testing.expectError(error.InvalidInfo, qt.Library.openFromVTable(fake_vtable));
+    try std.testing.expectError(error.InvalidInfo, qt.Library.openFromVTable(fake_vtable));
 
     // 4. Non-onig regex backend (`fancy-regex`) refused.
     g_fake_cfg = .{ .regex_backend = "fancy-regex" };
-    try testing.expectError(error.UnsupportedRegexBackend, qt.Library.openFromVTable(fake_vtable));
+    try std.testing.expectError(error.UnsupportedRegexBackend, qt.Library.openFromVTable(fake_vtable));
 
     // 5. Panic status during qt_info refused.
     g_fake_cfg = .{ .info_status = .panic };
-    try testing.expectError(error.DylibPanic, qt.Library.openFromVTable(fake_vtable));
+    try std.testing.expectError(error.DylibPanic, qt.Library.openFromVTable(fake_vtable));
 
     // 6. Non-existent dylib fails closed with LibraryLoadFailed.
-    try testing.expectError(error.LibraryLoadFailed, qt.Library.open("/nonexistent/libquicktok_missing.dylib"));
+    try std.testing.expectError(error.LibraryLoadFailed, qt.Library.open("/nonexistent/libquicktok_missing.dylib"));
 
     // 7. Empty JSON forwards to dylib so last_error is refreshed cleanly.
     g_fake_cfg = .{ .last_err = "stale error" };
-    try testing.expectError(error.InvalidArg, qt.Tokenizer.openJsonBytes(&lib, ""));
+    try std.testing.expectError(error.InvalidArg, qt.Tokenizer.openJsonBytes(&lib, ""));
     const empty_diag = try lib.lastErrorAlloc(gpa);
     defer gpa.free(empty_diag);
-    try testing.expectEqualStrings("empty json", empty_diag);
+    try std.testing.expectEqualStrings("empty json", empty_diag);
 
     // 8. Tokenizer status mapping + lastErrorAlloc through valid fake vtable.
     g_fake_cfg = .{ .encode_status = .invalid_utf8, .last_err = "invalid utf8 test" };
     var tok = try qt.Tokenizer.openJsonBytes(&lib, "{}");
     defer tok.deinit();
-    try testing.expectEqual(@as(u32, 42), tok.vocabSize(true));
-    try testing.expectError(error.InvalidUtf8, tok.encodeAlloc(gpa, "x", .{
+    try std.testing.expectEqual(@as(u32, 42), tok.vocabSize(true));
+    try std.testing.expectError(error.InvalidUtf8, tok.encodeAlloc(gpa, "x", .{
         .add_special_tokens = false,
         .encode_special_tokens = false,
     }));
     const diag = try lib.lastErrorAlloc(gpa);
     defer gpa.free(diag);
-    try testing.expectEqualStrings("invalid utf8 test", diag);
+    try std.testing.expectEqualStrings("invalid utf8 test", diag);
 
     g_fake_cfg.encode_status = .panic;
-    try testing.expectError(error.DylibPanic, tok.encodeAlloc(gpa, "x", .{
+    try std.testing.expectError(error.DylibPanic, tok.encodeAlloc(gpa, "x", .{
         .add_special_tokens = true,
         .encode_special_tokens = true,
     }));
 
-    try testing.expect((try tok.idToTokenAlloc(gpa, 123)) == null);
+    try std.testing.expect((try tok.idToTokenAlloc(gpa, 123)) == null);
 
     // 9. Normalizer & Template status mappings (D4/D10).
     g_fake_cfg = .{ .normalize_status = .unsupported_feature };
-    try testing.expectError(error.UnsupportedFeature, lib.normalizeChatRequestAlloc(gpa, "{}"));
+    try std.testing.expectError(error.UnsupportedFeature, lib.normalizeChatRequestAlloc(gpa, "{}"));
     g_fake_cfg.normalize_status = .unsupported_content_part;
-    try testing.expectError(error.UnsupportedContentPart, lib.normalizeChatRequestAlloc(gpa, "{}"));
+    try std.testing.expectError(error.UnsupportedContentPart, lib.normalizeChatRequestAlloc(gpa, "{}"));
 
     var hex: [64]u8 = undefined;
-    try testing.expect(!lib.isTemplateAllowlisted("hello", &hex));
-    try testing.expectEqual(@as(u8, '0'), hex[0]);
+    try std.testing.expect(!lib.isTemplateAllowlisted("hello", &hex));
+    try std.testing.expectEqual(@as(u8, '0'), hex[0]);
 
     g_fake_cfg = .{ .tpl_open_status = .template_not_allowlisted };
-    try testing.expectError(error.TemplateNotAllowlisted, qt.Template.open(&lib, "x", null));
+    try std.testing.expectError(error.TemplateNotAllowlisted, qt.Template.open(&lib, "x", null));
     g_fake_cfg.tpl_open_status = .template_unsupported;
-    try testing.expectError(error.TemplateUnsupported, qt.Template.open(&lib, "x", null));
+    try std.testing.expectError(error.TemplateUnsupported, qt.Template.open(&lib, "x", null));
 
     g_fake_cfg = .{ .tpl_open_status = .ok, .tpl_render_status = .template_error };
     var tpl = try qt.Template.open(&lib, "x", null);
     defer tpl.deinit();
-    try testing.expectError(error.TemplateError, tpl.renderAlloc(gpa, "{}", null));
+    try std.testing.expectError(error.TemplateError, tpl.renderAlloc(gpa, "{}", null));
 }

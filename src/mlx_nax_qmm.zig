@@ -9,11 +9,11 @@
 //!   - `qmv_wide_vec`: vectorized `uint32_t` / `uint16_t` + `uint4` exact MLX `affine_qmv_wide`
 //!   - `qmv_fast`: exact MLX `affine_qmv_fast` for `Q2-G64 M=1`
 //!
-//! All pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`).
+//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
+//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`.
 
 const std = @import("std");
 const op_contract = @import("op_contract");
-const kg_nax = @import("quickgroup_nax");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -25,9 +25,10 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
-pub const SOURCE: []const u8 = kg_nax.QMM_MSL;
-const NAX_OPS_SOURCE: []const u8 = kg_nax.NAX_OPS_MSL;
+pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_qmm).source;
+const NAX_OPS_SOURCE: []const u8 = metal_units.get(.qs_nax_ops).source;
 
 pub const DeviceClass = enum {
     ultra,
@@ -493,6 +494,11 @@ fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pip
     return cache.getOrCompileBundle(dev, bundle);
 }
 
+pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getPsoForTest is test-only");
+    return getPso(dev, cache, fn_name_z);
+}
+
 fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
@@ -500,6 +506,11 @@ fn getNaxOpsPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Err
         .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
+}
+
+pub fn getNaxOpsPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getNaxOpsPsoForTest is test-only");
+    return getNaxOpsPso(dev, cache, fn_name_z);
 }
 
 pub const Q4_QMV_QUAD_KERNELS = [_][:0]const u8{

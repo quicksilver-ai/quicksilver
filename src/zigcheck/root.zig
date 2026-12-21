@@ -26,6 +26,8 @@ pub const Allow = struct {
     site: Site,
     name: ?[]const u8 = null,
     count: u32 = 1,
+    /// For `std_path_gate` (`FS-N`) denied paths: when true, permits type positions instead of callee-only.
+    allow_type: bool = false,
     reason: []const u8,
     remover: []const u8,
 };
@@ -109,9 +111,8 @@ pub const UntrustedGitSubcommands = struct {
 };
 
 
-/// Receiver-aware call and qualified-member rule for colliding names that cannot be matched
-/// by bare identifier without colliding with safe APIs (e.g. `fsopen.openFile`, `GgufFile.open`,
-/// `ent.stat.mode`, `ast.walk`, `store_dir.iterate`).
+/// Receiver-aware call and extern-symbol rule for colliding names that cannot be matched
+/// by bare identifier without colliding with safe APIs (e.g. `fsopen.openFile`, `fsopen.openDir`).
 pub const ReceiverAwareCalls = struct {
     /// Module name whose `@import("<module>")` aliases are allowed as direct receivers of
     /// `owner_module_methods` (e.g. `"fsopen"`).
@@ -120,19 +121,52 @@ pub const ReceiverAwareCalls = struct {
     /// `@import(allowed_import_module)` alias (or direct `@import(allowed_import_module)`).
     /// Any other `.name`, bare `name`, or `@field(recv, "name")` outside owners is a hit.
     owner_module_methods: []const []const u8 = &.{},
-    /// Qualified two-segment dotted suffixes `"A.B"` (e.g. `"posix.open"`, `"c.stat"`, `"Io.Dir"`,
-    /// `"fs.cwd"`). Matches `<any>.A.B` or `A.B` (and same-file `std` namespace aliases) in
-    /// `.field_access` or `@field(..., "B")` form.
-    qualified_names: []const []const u8 = &.{},
-    /// Syscall wrapper callee names (e.g. `"syscall"`, `"syscall1"`..`"syscall6"`).
-    syscall_callees: []const []const u8 = &.{},
-    /// Forbidden syscall number names in arg 0 of any `syscall_callees` call.
-    /// Non-literal / dynamic arg 0 fails closed as a hit.
-    syscall_arg0_names: []const []const u8 = &.{},
     /// Extern C/ABI symbol names forbidden in `extern fn <name>(...)` / `extern var/const <name>`
     /// declarations (top-level or container-nested) and `@extern(..., .{ .name = "<name>" })`
     /// outside owners. When non-empty, non-literal or malformed `@extern` `.name` fails closed.
     extern_symbols: []const []const u8 = &.{},
+};
+
+/// Classification of an entry in `ALLOWED_STD_PATHS` for `StdPathGate` (`FS-N`).
+pub const StdPathKind = enum {
+    /// Path and everything below it are free in any position (binding included).
+    subtree,
+    /// Exact path only, only as a direct callee or in a type position; cannot be bound.
+    member,
+    /// Exact parent + last-segment prefix, with `member` position rules.
+    member_prefix,
+    /// Exact path only, only in a type position (parameter, field, return, or annotation).
+    type,
+    /// Type or constant namespace that is free at this path and everything below it.
+    constant,
+    /// Governed by another zigcheck row (`owner_row_id`): free at that row's owners and
+    /// allow-row sites (matched by `allow_name` or last segment), and a finding of that row
+    /// everywhere else.
+    owned,
+};
+
+pub const StdPathEntry = struct {
+    /// Dotted path after `std.` (e.g. `"mem"`, `"Io"`, `"c.pthread_"`, `"c.getenv"`).
+    path: []const u8,
+    kind: StdPathKind,
+    /// For `.owned` only: target zigcheck row ID (e.g. `"ENV-1a"`, `"ENV-1b"`, `"PLG-DLOPEN"`).
+    owner_row_id: ?[]const u8 = null,
+    /// For `.owned` only: optional allow-row / owner-name override when the owning row keys on
+    /// an ancestor segment rather than the last segment of `path` (e.g. `"DynLib"` for
+    /// `DynLib.open`, `"Environ"` for `process.Environ.Map` / `Map.init` / `createMap`).
+    /// Defaults to the last dot-separated segment of `path`.
+    allow_name: ?[]const u8 = null,
+    /// For `.owned` only: when true, only type positions are permitted.
+    type_only: bool = false,
+    /// For `.owned` only: when true, value positions are permitted. Needed solely for global
+    /// environment variables (`std.c.environ`, `std.os.environ`, `std.testing.environ`) that are
+    /// read as values rather than called or referenced as types.
+    allow_value: bool = false,
+};
+
+/// Deny-by-default gate over all `std.*` references outside `packages/fsopen` (`FS-N`, #755).
+pub const StdPathGate = struct {
+    allowed_paths: []const StdPathEntry,
 };
 
 /// One callee checked by `LiteralArg` (0-based argument index of the required struct literal).
@@ -167,6 +201,7 @@ pub const LiteralArg = struct {
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
+    no_embed_suffixes: []const []const u8,
     names_only_in_owners: NamesOnlyInOwners,
     strings_only_in_owners: []const []const u8,
     no_binop_on_field: NoBinopOnField,
@@ -176,6 +211,7 @@ pub const Rule = union(enum) {
     untrusted_git_subcommands: UntrustedGitSubcommands,
     receiver_aware_calls: ReceiverAwareCalls,
     literal_arg: LiteralArg,
+    std_path_gate: StdPathGate,
 };
 
 /// One owner-rule row in `table.zig`.

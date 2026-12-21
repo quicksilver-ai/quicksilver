@@ -3334,11 +3334,12 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     const a = std.testing.allocator;
 
     // 1. Live table row-id uniqueness across all rows, FS-* placement between C1 and FUS-1,
-    //    and FS-1 / FS-2 / FS-D owner/scope/allowlist hygiene invariants.
+    //    and FS-1 / FS-2 / FS-D / FS-N owner/scope/allowlist hygiene invariants.
     var idx_c1: ?usize = null;
     var idx_fs1: ?usize = null;
     var idx_fs2: ?usize = null;
     var idx_fsd: ?usize = null;
+    var idx_fsn: ?usize = null;
     var idx_fus1: ?usize = null;
     for (zc.table.rows, 0..) |row, i| {
         for (zc.table.rows[i + 1 ..]) |other| {
@@ -3348,19 +3349,22 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         if (std.mem.eql(u8, row.id, "FS-1")) idx_fs1 = i;
         if (std.mem.eql(u8, row.id, "FS-2")) idx_fs2 = i;
         if (std.mem.eql(u8, row.id, "FS-D")) idx_fsd = i;
+        if (std.mem.eql(u8, row.id, "FS-N")) idx_fsn = i;
         if (std.mem.eql(u8, row.id, "FUS-1")) idx_fus1 = i;
     }
     try std.testing.expect(idx_c1.? < idx_fs1.?);
     try std.testing.expect(idx_fs1.? < idx_fs2.?);
     try std.testing.expect(idx_fs2.? < idx_fsd.?);
-    try std.testing.expect(idx_fsd.? < idx_fus1.?);
+    try std.testing.expect(idx_fsd.? < idx_fsn.?);
+    try std.testing.expect(idx_fsn.? < idx_fus1.?);
 
     const fs1_live = findLiveRow("FS-1") orelse return error.MissingFs1Row;
     const fs2_live = findLiveRow("FS-2") orelse return error.MissingFs2Row;
     const fsd_live = findLiveRow("FS-D") orelse return error.MissingFsDRow;
+    const fsn_live = findLiveRow("FS-N") orelse return error.MissingFsNRow;
 
     var temp_follow_up_count: usize = 0;
-    for ([_]zc.Row{ fs1_live, fs2_live, fsd_live }) |row| {
+    for ([_]zc.Row{ fs1_live, fs2_live, fsd_live, fsn_live }) |row| {
         try std.testing.expectEqual(@as(usize, 1), row.owners.len);
         try std.testing.expectEqualStrings("packages/fsopen/src/fsopen.zig", row.owners[0].path);
         try std.testing.expect(row.owners[0].decl == null);
@@ -3386,12 +3390,12 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
             }
         }
     }
-    // Shrink-only exact pin on temporary `"routed in a follow-up"` entries across FS-1/FS-2/FS-D:
-    // 6 OUT-W writer entries (#369).
-    try std.testing.expectEqual(@as(usize, 6), temp_follow_up_count);
+    // Shrink-only exact pin on temporary `"routed in a follow-up"` entries across FS-1/FS-2/FS-D/FS-N:
+    // 6 OUT-W writer entries (#369) + 8 production raw path-op FS-N entries (#909).
+    try std.testing.expectEqual(@as(usize, 14), temp_follow_up_count);
 
-    // store.zig and license.zig must carry zero raw FS-1 / FS-2 allow entries.
-    for ([_]zc.Row{ fs1_live, fs2_live }) |row| {
+    // store.zig and license.zig must carry zero raw FS-1 / FS-2 / FS-N allow entries.
+    for ([_]zc.Row{ fs1_live, fs2_live, fsn_live }) |row| {
         for (row.allow) |al| {
             try std.testing.expect(!std.mem.eql(u8, al.site.path, "packages/quickpack/src/store.zig"));
             try std.testing.expect(!std.mem.eql(u8, al.site.path, "packages/quickpack/src/license.zig"));
@@ -3492,7 +3496,7 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
 
 // ── Test 18: `receiver_aware_calls` (`FS-2`) red/green fixtures ──
 
-test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, and syscalls; allows safe APIs" {
+test "FS-2 receiver_aware_calls: catches colliding raw openFile/openDir and extern symbols; allows safe APIs" {
     const a = std.testing.allocator;
     var fs2 = findLiveRow("FS-2") orelse return error.MissingFs2Row;
     fs2.allow = &.{};
@@ -3526,74 +3530,7 @@ test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, an
             .col = 16,
             .decl = "f",
         },
-        // Qualified raw FS references
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.open;\n}\n", .line = 3, .col = 19, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.c.open;\n}\n", .line = 3, .col = 15, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.open;\n}\n", .line = 3, .col = 22, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.system.open(\"a\", .{}, 0);\n}\n", .line = 3, .col = 26, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.stat;\n}\n", .line = 3, .col = 19, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.c.stat;\n}\n", .line = 3, .col = 15, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.stat;\n}\n", .line = 3, .col = 22, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.system.stat(\"a\", null);\n}\n", .line = 3, .col = 26, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.posix.system.creat(\"a\", 0);\n}\n", .line = 3, .col = 26, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.Io.Dir;\n}\n", .line = 3, .col = 16, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.fs.cwd;\n}\n", .line = 3, .col = 16, .decl = "f" },
-        // Same-file std namespace alias bypasses (single-hop and multi-hop)
-        .{
-            .src =
-            \\const std = @import("std");
-            \\const p = std.posix;
-            \\pub fn f() void {
-            \\    _ = p.open;
-            \\}
-            \\
-            ,
-            .line = 4,
-            .col = 11,
-            .decl = "f",
-        },
-        .{
-            .src =
-            \\const std = @import("std");
-            \\const sys = std.posix.system;
-            \\pub fn f() void {
-            \\    _ = sys.stat("a", null);
-            \\}
-            \\
-            ,
-            .line = 4,
-            .col = 13,
-            .decl = "f",
-        },
-        .{
-            .src =
-            \\const std = @import("std");
-            \\const sys = std.posix.system;
-            \\pub fn f() void {
-            \\    _ = sys.open("a", .{}, 0);
-            \\}
-            \\
-            ,
-            .line = 4,
-            .col = 13,
-            .decl = "f",
-        },
-        .{
-            .src =
-            \\const std = @import("std");
-            \\const os = std.os;
-            \\const l = os.linux;
-            \\pub fn f() void {
-            \\    _ = l.stat;
-            \\}
-            \\
-            ,
-            .line = 5,
-            .col = 11,
-            .decl = "f",
-        },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = @field(std.posix, \"open\");\n}\n", .line = 3, .col = 27, .decl = "f" },
-        // Local extern fn / extern var declarations and literal @extern bypasses
+        // Local extern fn / extern var declarations and literal @extern bypasses (moved to N5 in PR C)
         .{
             .src =
             \\extern "c" fn open(p: [*:0]const u8, flags: c_int) c_int;
@@ -3656,17 +3593,6 @@ test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, an
             .col = 88,
             .decl = "f",
         },
-        // Syscall* with forbidden FS syscall names (enum literal, SYS.name, @intFromEnum, non-literal fail-closed, @call)
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall3(.openat, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall2(.creat, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall3(.getdents, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall3(.getdents64, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall5(.renameat2, 0, 0, 0, 0, 0);\n}\n", .line = 3, .col = 32, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall2(std.os.linux.SYS.stat, 0, 0);\n}\n", .line = 3, .col = 48, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.c.syscall(@intFromEnum(std.os.linux.SYS.mmap), 0);\n}\n", .line = 3, .col = 53, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = std.os.linux.syscall3(257, 0, 0, 0);\n}\n", .line = 3, .col = 31, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f(nr: usize) void {\n    _ = std.os.linux.syscall3(nr, 0, 0, 0);\n}\n", .line = 3, .col = 31, .decl = "f" },
-        .{ .src = "const std = @import(\"std\");\npub fn f() void {\n    _ = @call(.auto, std.os.linux.syscall3, .{ .openat, 0, 0, 0 });\n}\n", .line = 3, .col = 9, .decl = "f" },
     };
 
     for (bad_cases) |c| {
@@ -3754,6 +3680,470 @@ test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, an
     // Sole owner packages/fsopen/src/fsopen.zig passes even with raw calls.
     for (bad_cases) |c| {
         var r_own = try runFsRowFixture(a, fs2, "packages/fsopen/src/fsopen.zig", c.src);
+        defer r_own.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_own.findings.items.len);
+    }
+}
+
+// ── Test 18b: `std_path_gate` (`FS-N`, #755) N1-N3, B1/B2, O2, and rev 2.3 owned env/loader ──
+
+test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2.3 owned env/loader" {
+    const a = std.testing.allocator;
+    const fsn_live = findLiveRow("FS-N") orelse return error.MissingFsNRow;
+    const env1a_live = findLiveRow("ENV-1a") orelse return error.MissingEnv1aRow;
+    const env1b_live = findLiveRow("ENV-1b") orelse return error.MissingEnv1bRow;
+    const plg_dlopen_live = findLiveRow("PLG-DLOPEN") orelse return error.MissingPlgDlopenRow;
+
+    var fsn = fsn_live;
+    fsn.allow = &.{};
+
+    // 1. Red fixtures: every previously MISSED alias/root/unlisted form (#755 map §3a/§4) + B1.
+    const bad_fsn_cases = [_][]const u8{
+        // Direct denied paths (map 3a#1, syscalls, 16c unlisted libc path ops)
+        "const std = @import(\"std\");\npub fn f() void { _ = std.posix.open(\"a\", .{}, 0); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.c.open(\"a\", 0); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.os.linux.open(\"a\", .{}, 0); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.posix.system.open(\"a\", .{}, 0); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.posix.stat(\"a\", null); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.c.stat(\"a\", null); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.posix.system.creat(\"a\", 0); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.Io.Dir.cwd(); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.fs.cwd(); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.os.linux.syscall3(.openat, 0, 0, 0); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.os.linux.syscall5(.renameat2, 0, 0, 0, 0, 0); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.c.chmod(\"a\", 0o700); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.c.chdir(\"a\"); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.c.mkdir(\"a\", 0o700); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.c.unlink(\"a\"); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.c.rmdir(\"a\"); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.c.symlink(\"a\", \"b\"); }\n",
+        // N1: root alias (3), pub/var/shadowed root alias (3b), inline @import("std") (13), local std, bare std value
+        "const s = @import(\"std\");\npub fn f() void { _ = s.posix.open(\"a\", .{}, 0); }\n",
+        "pub const std = @import(\"std\");\npub fn f() void { _ = std.mem.eql(u8, \"a\", \"b\"); }\n",
+        "var std = @import(\"std\");\npub fn f() void { _ = std.mem.eql(u8, \"a\", \"b\"); }\n",
+        "const std = @import(\"std\");\npub fn f(std: anytype) void { _ = std; }\n",
+        "pub fn f(std: anytype) void { _ = std; }\n",
+        "pub fn f(std: anytype) void { _ = std.mem.eql(u8, \"a\", \"b\"); }\n",
+        "const std = @import(\"std\");\npub fn f(opt: ?u8) void { if (opt) |std| { _ = std; } }\n",
+        "pub fn f(opt: ?u8) void { if (opt) |std| { _ = std; } }\n",
+        "pub fn f(opt: ?u8) void { if (opt) |std| { _ = std.mem.eql(u8, \"a\", \"b\"); } }\n",
+        "const std = @import(\"other.zig\");\npub fn f() void { _ = std.mem.eql(u8, \"a\", \"b\"); }\n",
+        "pub fn f() void { const std = @import(\"std\"); _ = std.mem.eql(u8, \"a\", \"b\"); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = @import(\"std\").posix.open(\"a\", .{}, 0); }\n",
+        "const std = @import(\"std\");\npub fn f() void { const s = std; _ = s; }\n",
+        "const std = @import(\"std\");\npub fn f(g: anytype) void { g(std); }\n",
+        // N2/N3: local alias (2), multi-hop (4), alias-of-alias (4b), ambiguous (5), struct-const (6)
+        "const std = @import(\"std\");\nconst p = std.posix;\npub fn f() void { _ = p.open; }\n",
+        "const std = @import(\"std\");\nconst os = std.os;\nconst l = os.linux;\npub fn f() void { _ = l.stat; }\n",
+        "const std = @import(\"std\");\nconst a = std.posix;\nconst b = a;\npub fn f() void { _ = b.open; }\n",
+        "const std = @import(\"std\");\npub fn f1() void { const p = std.posix; _ = p.open; }\npub fn f2() void { const p = std.posix; _ = p.open; }\n",
+        "const std = @import(\"std\");\nconst NS = struct { const p = std.posix; };\npub fn f() void { _ = NS.p.open; }\n",
+        // @field literal on std (9)
+        "const std = @import(\"std\");\npub fn f() void { _ = @field(std, \"posix\").open(\"a\", .{}, 0); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = @field(std.posix, \"open\")(\"a\", .{}, 0); }\n",
+        // Function returning namespace (10), cross-file pub alias/re-export (11, 11c, 12)
+        "const std = @import(\"std\");\nfn ns() type { return std.posix; }\npub fn f() void { _ = ns().open(\"a\", .{}, 0); }\n",
+        "const std = @import(\"std\");\npub const p = std.posix;\n",
+        "const std = @import(\"std\");\npub const sys = std.posix.system;\n",
+        // switch / if gated alias (14, 14b), comptime var alias (21)
+        "const std = @import(\"std\");\npub fn f(tag: u8) void { const sys = switch (tag) { 0 => std.os.linux, else => std.c }; _ = sys; }\n",
+        "const std = @import(\"std\");\npub fn f(cond: bool) void { const sys = if (cond) std.posix else std.c; _ = sys; }\n",
+        "const std = @import(\"std\");\npub fn f() void { comptime var p = std.posix; _ = p.open; }\n",
+        // B1: deny-by-default std root & mixed-root members
+        "const std = @import(\"std\");\nconst Io = std.Io;\npub fn f() void { _ = Io.Dir.cwd(); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.process.setCurrentPath(\"a\"); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.Io.Threaded.global_single_threaded.io(); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = @typeInfo(std.Io); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = @FieldType(std.Io, \"vtable\"); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = @TypeOf(std.posix); }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.newRoot.x(); }\n",
+        "const std = @import(\"std\");\npub fn f(b: *std.crypto.Certificate.Bundle) void { _ = b; }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.crypto.Certificate.Bundle.addCertsFromFilePathAbsolute; }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.testing.tmpDir(.{}); }\n",
+        "const std = @import(\"std\");\npub fn f(t: *std.testing.TmpDir) void { _ = t; }\n",
+        // @hasDecl on denied std member
+        "const std = @import(\"std\");\npub const has_open = @hasDecl(std.posix, \"open\");\n",
+        // N2: every value position rejected for member, member_prefix, and type entries
+        "const std = @import(\"std\");\nconst c_close = std.c.close;\npub fn f() void { _ = c_close; }\n",
+        "const std = @import(\"std\");\npub fn f() @TypeOf(std.c.close) { return std.c.close; }\n",
+        "const std = @import(\"std\");\npub fn f(g: anytype) void { g(std.c.close); }\n",
+        "const std = @import(\"std\");\npub fn f(cond: bool) void { _ = if (cond) std.c.close else std.c.read; }\n",
+        "const std = @import(\"std\");\npub fn f(k: u8) void { _ = switch (k) { 0 => std.c.close, else => std.c.read }; }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = @TypeOf(std.c.close); }\n",
+        "const std = @import(\"std\");\nconst lock = std.c.pthread_mutex_lock;\npub fn f() void { _ = lock; }\n",
+        "const std = @import(\"std\");\nconst IoPtr = *std.Io;\npub fn f() void { _ = IoPtr; }\n",
+        "const std = @import(\"std\");\nconst IoErr = anyerror!std.Io;\npub fn f() void { _ = IoErr; }\n",
+        // Denied path as struct-init field value and array-init element value
+        "const std = @import(\"std\");\npub fn f() void { _ = .{ .f = std.c.mkdir }; }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = .{ std.c.mkdir }; }\n",
+        // Denied type in annotation and struct-init without an allow_type row
+        "const std = @import(\"std\");\npub fn f(d: std.Io.Dir) void { _ = d; }\n",
+        "const std = @import(\"std\");\npub fn f() void { const x: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 80 } }; _ = x; }\n",
+        "const std = @import(\"std\");\npub fn f() void { _ = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 80 } }; }\n",
+    };
+
+    for (bad_fsn_cases) |src| {
+        try expectCleanParse(a, src);
+        var r = try runFsRowFixture(a, fsn, "src/bad_fsn.zig", src);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "FS-N"));
+    }
+
+    // 2. O2: `usingnamespace std.posix;` fails closed through ZC-PARSE on Zig 0.17.1.
+    {
+        const using_src = "const std = @import(\"std\");\nusingnamespace std.posix;\n";
+        var r = try runFsRowFixture(a, fsn, "src/bad_using.zig", using_src);
+        defer r.deinit(a);
+        try std.testing.expect(hasFindingId(&r, "ZC-PARSE"));
+    }
+
+    // 3. Non-literal `@field(std.posix, dyn)` fails closed under FS-N even with ZC-COMPUTED allowlisted.
+    {
+        const dyn_field_src =
+            \\const std = @import("std");
+            \\pub fn f(comptime nm: []const u8) void {
+            \\    _ = @field(std.posix, nm)("a", .{}, 0);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, dyn_field_src);
+        const comp_allow = [_]zc.Allow{.{
+            .site = .{ .path = "src/bad_fsn.zig", .decl = "f" },
+            .name = "@field",
+            .count = 1,
+            .reason = "test computed allow",
+            .remover = "none: test",
+        }};
+        const single = [_]zc.Row{fsn};
+        var st = try zc.rules.RunState.init(a, &single, &comp_allow);
+        defer st.deinit(a);
+        var r: zc.Report = .{};
+        defer r.deinit(a);
+        try zc.rules.checkBytes(a, "packages/fsopen/src/fsopen.zig", "pub const CWD = 0;\n", &single, &comp_allow, &st, &r);
+        try zc.rules.checkBytes(a, "src/bad_fsn.zig", dyn_field_src, &single, &comp_allow, &st, &r);
+        try st.finalize(a, &single, &comp_allow, &r);
+        try std.testing.expect(hasFindingId(&r, "FS-N"));
+    }
+
+    // 4. B2: rowed denied paths cannot escape as values; callee-only vs allow_type=true; struct-init + annotation.
+    {
+        const b2_allows = [_]zc.Allow{
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "mk" },
+                .name = "std.c.mkdir",
+                .count = 1,
+                .reason = "test callee row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "passArg" },
+                .name = "std.c.mkdir",
+                .count = 1,
+                .reason = "test callee row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "atCall" },
+                .name = "std.c.mkdir",
+                .count = 1,
+                .reason = "test callee row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "retRowed" },
+                .name = "std.c.mkdir",
+                .count = 1,
+                .reason = "test callee row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "structFieldVal" },
+                .name = "std.c.mkdir",
+                .count = 1,
+                .reason = "test callee row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "arrayElemVal" },
+                .name = "std.c.mkdir",
+                .count = 1,
+                .reason = "test callee row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "dirParamNoType" },
+                .name = "std.Io.Dir",
+                .count = 1,
+                .allow_type = false,
+                .reason = "test callee-only row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "ipBind" },
+                .name = "std.Io.net.IpAddress",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test type row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "typedStructFieldVal" },
+                .name = "std.Io.net.IpAddress",
+                .count = 2,
+                .allow_type = true,
+                .reason = "test typed struct-init field value must stay value, not type_pos",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "typedArrayElemVal" },
+                .name = "std.c.mkdir",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test typed array-init element value must stay value, not type_pos",
+                .remover = "none: test",
+            },
+        };
+        var fsn_b2 = fsn_live;
+        fsn_b2.allow = &b2_allows;
+
+        const b2_bad_cases = [_][]const u8{
+            "const std = @import(\"std\");\npub const mk = std.c.mkdir;\n",
+            "const std = @import(\"std\");\npub fn passArg(g: anytype) void { g(std.c.mkdir); }\n",
+            "const std = @import(\"std\");\npub fn atCall() void { _ = @call(.auto, std.c.mkdir, .{ \"a\", 0o700 }); }\n",
+            "const std = @import(\"std\");\npub fn retRowed() @TypeOf(std.c.mkdir) { return std.c.mkdir; }\n",
+            "const std = @import(\"std\");\npub fn structFieldVal() void { _ = .{ .f = std.c.mkdir }; }\n",
+            "const std = @import(\"std\");\npub fn arrayElemVal() void { _ = .{ std.c.mkdir }; }\n",
+            "const std = @import(\"std\");\npub fn dirParamNoType(d: std.Io.Dir) void { _ = d; }\n",
+            "const std = @import(\"std\");\npub const ipBind = std.Io.net.IpAddress;\n",
+            "const std = @import(\"std\");\npub fn typedStructFieldVal() void { _ = std.Io.net.IpAddress{ .ip4 = std.Io.net.IpAddress }; }\n",
+            "const std = @import(\"std\");\npub fn typedArrayElemVal() void { _ = [_]u32{ std.c.mkdir }; }\n",
+        };
+        for (b2_bad_cases) |src| {
+            try expectCleanParse(a, src);
+            var r = try runFsRowFixture(a, fsn_b2, "src/b2_test.zig", src);
+            defer r.deinit(a);
+            try std.testing.expect(hasFindingId(&r, "FS-N"));
+        }
+
+        // Nameless FS-N allow rows must never absorb N1, N2, or N3 findings (and fail ZC-STALE).
+        {
+            const nameless = [_]zc.Allow{.{
+                .site = .{ .path = "src/nameless.zig", .decl = "bad" },
+                .name = null,
+                .count = 1,
+                .reason = "synthetic nameless row",
+                .remover = "none: test",
+            }};
+            var fsn_nl = fsn_live;
+            fsn_nl.allow = &nameless;
+            for ([_][]const u8{
+                "const std = @import(\"std\");\npub fn bad() void { const s = std; _ = s; }\n",
+                "const std = @import(\"std\");\npub fn bad() void { const f = std.c.close; _ = f; }\n",
+                "const std = @import(\"std\");\npub fn bad() void { _ = std.c.chmod(\"a\", 0o700); }\n",
+            }) |src| {
+                try expectCleanParse(a, src);
+                var r = try runFsRowFixture(a, fsn_nl, "src/nameless.zig", src);
+                defer r.deinit(a);
+                try std.testing.expect(hasFindingId(&r, "FS-N"));
+                try std.testing.expect(hasFindingId(&r, "ZC-STALE"));
+            }
+        }
+
+        // Green with matching callee row + matching allow_type=true rows (both annotation and struct-init).
+        const b2_ok_allows = [_]zc.Allow{
+            .{
+                .site = .{ .path = "src/b2_ok.zig", .decl = "okCall" },
+                .name = "std.c.chmod",
+                .count = 1,
+                .reason = "test callee row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_ok.zig", .decl = "okTypeAnnot" },
+                .name = "std.Io.net.IpAddress",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test type row",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_ok.zig", .decl = "okStructInit" },
+                .name = "std.Io.net.IpAddress",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test struct-init type row",
+                .remover = "none: test",
+            },
+        };
+        var fsn_ok = fsn_live;
+        fsn_ok.allow = &b2_ok_allows;
+        const b2_ok_src =
+            \\const std = @import("std");
+            \\pub fn okCall() void { _ = std.c.chmod("a", 0o700); }
+            \\pub fn okTypeAnnot() void {
+            \\    const addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 80 } };
+            \\    _ = addr;
+            \\}
+            \\pub fn okStructInit() void {
+            \\    const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 80 } };
+            \\    _ = addr;
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, b2_ok_src);
+        var r_ok = try runFsRowFixture(a, fsn_ok, "src/b2_ok.zig", b2_ok_src);
+        defer r_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+    }
+
+    // 5. Rev 2.3 owned env & PLG-DLOPEN fixtures (red + green, no double-count, no ZC-STALE).
+    {
+        var env1a_clean = env1a_live;
+        env1a_clean.allow = &.{};
+        var env1b_clean = env1b_live;
+        env1b_clean.allow = &.{};
+        var plg_clean = plg_dlopen_live;
+        plg_clean.allow = &.{};
+        const combo = [_]zc.Row{ env1a_clean, env1b_clean, fsn, plg_clean };
+
+        const runCombo = struct {
+            fn call(alloc: std.mem.Allocator, rows: []const zc.Row, target_path: []const u8, src: []const u8) !zc.Report {
+                var st = try zc.rules.RunState.init(alloc, rows, NO_ALLOW);
+                defer st.deinit(alloc);
+                var r: zc.Report = .{};
+                errdefer r.deinit(alloc);
+                var seen: std.StringHashMapUnmanaged(void) = .empty;
+                defer seen.deinit(alloc);
+                try seen.put(alloc, target_path, {});
+                for (rows) |row| {
+                    for (row.owners) |own| {
+                        if (seen.contains(own.path)) continue;
+                        try seen.put(alloc, own.path, {});
+                        try zc.rules.checkBytes(alloc, own.path, "pub const STUB = 0;\n", rows, NO_ALLOW, &st, &r);
+                    }
+                }
+                try zc.rules.checkBytes(alloc, target_path, src, rows, NO_ALLOW, &st, &r);
+                try st.finalize(alloc, rows, NO_ALLOW, &r);
+                return r;
+            }
+        }.call;
+
+        // Unknown std.process env member -> FS-N
+        {
+            const src = "const std = @import(\"std\");\npub fn f() void { _ = std.process.getEnvFoo(); }\n";
+            try expectCleanParse(a, src);
+            var r = try runCombo(a, &combo, "src/rogue.zig", src);
+            defer r.deinit(a);
+            try expectSingleFinding(&r, "FS-N", 2, 35, "f");
+        }
+        // std.c.getenv outside ENV-1a owners -> single ENV-1a finding (no double-count)
+        {
+            const src = "const std = @import(\"std\");\npub fn f() void { _ = std.c." ++ "get" ++ "env" ++ "(\"X\"); }\n";
+            try expectCleanParse(a, src);
+            var r = try runCombo(a, &combo, "src/rogue.zig", src);
+            defer r.deinit(a);
+            try expectSingleFinding(&r, "ENV-1a", 2, 29, "f");
+        }
+        // const E = std.process.Environ; (binding rejected even inside ENV-1b owner) -> FS-N
+        {
+            const src = "const std = @import(\"std\");\nconst E = std.process.Environ;\npub fn f() void { _ = E; }\n";
+            try expectCleanParse(a, src);
+            var r = try runCombo(a, &combo, "packages/quickpack/src/main.zig", src);
+            defer r.deinit(a);
+            try expectSingleFinding(&r, "FS-N", 2, 23, "E");
+        }
+        // std.testing.environ in a *tests.zig helper outside a test block -> ENV-1a
+        {
+            const src = "const std = @import(\"std\");\nfn helper() void { _ = std.testing." ++ "env" ++ "iron" ++ "; }\n";
+            try expectCleanParse(a, src);
+            var r = try runCombo(a, &combo, "src/foo_tests.zig", src);
+            defer r.deinit(a);
+            try expectSingleFinding(&r, "ENV-1a", 2, 36, "helper");
+        }
+        // std.DynLib.open outside PLG-DLOPEN owners -> PLG-DLOPEN
+        {
+            const src = "const std = @import(\"std\");\npub fn f() void { _ = std.DynLib.open(\"x\"); }\n";
+            try expectCleanParse(a, src);
+            var r = try runCombo(a, &combo, "src/rogue.zig", src);
+            defer r.deinit(a);
+            try expectSingleFinding(&r, "PLG-DLOPEN", 2, 27, "f");
+        }
+        // Green: std.process.getEnvVarOwned at a site with an ENV-1a allow row named getEnvVarOwned -> 0 findings & 0 ZC-STALE
+        {
+            const env_allow = [_]zc.Allow{.{
+                .site = .{ .path = "src/allow_env.zig", .decl = "f" },
+                .name = "getEnvVarOwned",
+                .count = 1,
+                .reason = "test rev 2.3 owned allow row",
+                .remover = "none: test",
+            }};
+            var env1a_with_allow = env1a_live;
+            env1a_with_allow.allow = &env_allow;
+            const combo_allow = [_]zc.Row{ env1a_with_allow, env1b_clean, fsn, plg_clean };
+            const src = "const std = @import(\"std\");\npub fn f(alloc: std.mem.Allocator) ![]u8 { return std.process.getEnvVarOwned(alloc, \"X\"); }\n";
+            try expectCleanParse(a, src);
+            var r = try runCombo(a, &combo_allow, "src/allow_env.zig", src);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+        }
+        // Green: ENV-1a / ENV-1b / PLG-DLOPEN owners pass with 0 findings.
+        {
+            var r1 = try runCombo(a, &combo, "packages/qsenv/src/qsenv.zig", "const std = @import(\"std\");\npub fn f() void { _ = std.c." ++ "get" ++ "env" ++ "(\"X\"); }\n");
+            defer r1.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r1.findings.items.len);
+
+            var r2 = try runCombo(a, &combo, "packages/quickpack/src/main.zig", "const std = @import(\"std\");\npub fn f(m: *std.process.Environ.Map, alloc: std.mem.Allocator) void { _ = m; _ = std.process.Environ.Map.init(alloc); }\n");
+            defer r2.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r2.findings.items.len);
+
+            var r3 = try runCombo(a, &combo, "src/backend/registry.zig", "const std = @import(\"std\");\npub fn f() void { _ = std.c.dlopen(\"a\", .{}); }\n");
+            defer r3.deinit(a);
+            try std.testing.expectEqual(@as(usize, 0), r3.findings.items.len);
+        }
+    }
+
+    // 6. Green fixtures for every ALLOWED_STD_PATHS kind + @hasDecl + owner + test block.
+    {
+        const green_src =
+            \\const std = @import("std");
+            \\const mem = std.mem;
+            \\pub const has_sigaction = @hasDecl(std.posix, "sigaction");
+            \\pub fn ok(io: std.Io, opt_io: ?*const std.Io, fd: std.posix.fd_t, m: anytype) !std.Io {
+            \\    _ = opt_io;
+            \\    _ = mem.eql(u8, "a", "b");
+            \\    _ = std.testing.expectEqual(@as(u8, 1), 1);
+            \\    _ = std.fs.path.basename("a/b");
+            \\    _ = std.posix.O{};
+            \\    var t: std.process.Child.Term = undefined;
+            \\    _ = t;
+            \\    _ = std.c.close(fd);
+            \\    _ = std.c.pthread_mutex_lock(m);
+            \\    return io;
+            \\}
+            \\test "in test block skipped" {
+            \\    const p = std.posix;
+            \\    _ = p.open;
+            \\    _ = std.Io.Dir.cwd();
+            \\    _ = std.testing.tmpDir(.{});
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, green_src);
+        var r_green = try runFsRowFixture(a, fsn, "src/green_fsn.zig", green_src);
+        defer r_green.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_green.findings.items.len);
+
+        // Sole owner packages/fsopen/src/fsopen.zig passes raw std paths.
+        const owner_src =
+            \\const std = @import("std");
+            \\const p = std.posix;
+            \\pub fn raw() void {
+            \\    _ = p.open("a", .{}, 0);
+            \\    _ = std.Io.Dir.cwd();
+            \\}
+            \\
+        ;
+        var r_own = try runFsRowFixture(a, fsn, "packages/fsopen/src/fsopen.zig", owner_src);
         defer r_own.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), r_own.findings.items.len);
     }
@@ -4385,4 +4775,58 @@ test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to decl
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "CAP-2"));
     }
+}
+
+test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing non-Metal .tsv/.cu embeds" {
+    const a = std.testing.allocator;
+    var mu1 = findLiveRow("MU-1") orelse return error.MissingMu1Row;
+    mu1.allow = &.{};
+    const single = [_]zc.Row{mu1};
+
+    var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st.deinit(a);
+    var r: zc.Report = .{};
+    defer r.deinit(a);
+
+    // Owner (`src/metal_units.zig`) passes for `.metal`.
+    try zc.rules.checkBytes(
+        a,
+        "src/metal_units.zig",
+        "pub const OK = @" ++ "embedFile(\"unit.metal\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    // Non-Metal data (`.tsv`) and CUDA (`.cu`) pass outside `metal_units.zig`.
+    try zc.rules.checkBytes(
+        a,
+        "src/mlx_compat/dtype_rules.zig",
+        "const table = @" ++ "embedFile(\"dtype_rules.tsv\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try zc.rules.checkBytes(
+        a,
+        "src/ops.zig",
+        "pub const CUDA_SRC = @" ++ "embedFile(\"cuda/rmsnorm.cu\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    // Metal source (`.metal`) outside `metal_units.zig` fails `MU-1`.
+    try zc.rules.checkBytes(
+        a,
+        "src/ops.zig",
+        "pub const BAD = @" ++ "embedFile(\"rogue.metal\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try st.finalize(a, &single, NO_ALLOW, &r);
+    try expectSingleFinding(&r, "MU-1", 1, 17, "BAD");
 }

@@ -184,7 +184,7 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     cl.set(.warm_pool_mb, "128");
     cl.set(.trace_cuda, "1");
     cl.set(.eager_v2, "1");
-    cl.set(.unretained_cb, "0");
+    cl.set(.unretained_cb, "1");
     cl.set(.backend_path, "/tmp/b1:/tmp/b2");
     cl.set(.cuda_rms_threads, "128:64,max:256");
 
@@ -193,7 +193,7 @@ test "qsenv image scoping: each image looks up only its owned rows, once per row
     try std.testing.expectEqual(@as(u64, 128), cfg.get(.warm_pool_mb));
     try std.testing.expectEqual(true, cfg.get(.trace_cuda));
     try std.testing.expectEqual(true, cfg.get(.eager_v2));
-    try std.testing.expectEqual(false, cfg.get(.unretained_cb));
+    try std.testing.expectEqual(true, cfg.get(.unretained_cb));
     try std.testing.expectEqualStrings("/tmp/b1:/tmp/b2", cfg.get(.backend_path).?);
     // Non-qpk / deleted names (such as QPK_ENDPOINT or QUICKSILVER_BACKEND) are never read by `.qpk`.
     const QpkOnlyLookup = struct {

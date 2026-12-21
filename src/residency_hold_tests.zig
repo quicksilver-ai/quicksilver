@@ -4557,8 +4557,11 @@ test "B18: completion trampoline fired twice panics in every build mode (includi
 
         const hfn = raw_cb.handler_fn orelse posix._exit(6);
         const hctx = raw_cb.handler_ctx;
-        // 1st fire: valid completion.
+        // 1st fire: valid completion. Write marker after it returns so parent distinguishes
+        // an early first-fire panic from the required second-fire panic (#918).
         hfn(hctx, 0);
+        const marker = "B18_FIRST_FIRE_OK\n";
+        _ = std.c.write(2, marker.ptr, marker.len);
         // 2nd fire: MUST hard-panic in every build mode (including ReleaseFast).
         hfn(hctx, 0);
         posix._exit(0);
@@ -4580,5 +4583,7 @@ test "B18: completion trampoline fired twice panics in every build mode (includi
     const exited_zero = std.c.W.IFEXITED(ustatus) and std.c.W.EXITSTATUS(ustatus) == 0;
     try std.testing.expect(!exited_zero);
     const stderr_text = err_buf[0..total];
-    try std.testing.expect(std.mem.indexOf(u8, stderr_text, "completion trampoline") != null);
+    const marker_pos = std.mem.indexOf(u8, stderr_text, "B18_FIRST_FIRE_OK") orelse return error.TestUnexpectedResult;
+    const panic_pos = std.mem.indexOf(u8, stderr_text, "completion trampoline") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(marker_pos < panic_pos);
 }
