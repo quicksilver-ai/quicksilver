@@ -124,10 +124,6 @@ pub const ReceiverAwareCalls = struct {
     /// `@import(allowed_import_module)` alias (or direct `@import(allowed_import_module)`).
     /// Any other `.name`, bare `name`, or `@field(recv, "name")` outside owners is a hit.
     owner_module_methods: []const []const u8 = &.{},
-    /// Extern C/ABI symbol names forbidden in `extern fn <name>(...)` / `extern var/const <name>`
-    /// declarations (top-level or container-nested) and `@extern(..., .{ .name = "<name>" })`
-    /// outside owners. When non-empty, non-literal or malformed `@extern` `.name` fails closed.
-    extern_symbols: []const []const u8 = &.{},
 };
 
 /// Classification of an entry in `ALLOWED_STD_PATHS` for `StdPathGate` (`FS-N`).
@@ -170,6 +166,24 @@ pub const StdPathEntry = struct {
 /// Deny-by-default gate over all `std.*` references outside `packages/fsopen` (`FS-N`, #755).
 pub const StdPathGate = struct {
     allowed_paths: []const StdPathEntry,
+};
+
+/// D5 owner row for `ExternGate` (`FS-N5`): allows extern declarations in `path` whose
+/// symbol name matches the `names_only_in_owners` list of `plg_row_id` (and nothing else).
+/// An owner row with 0 hits fails with `ZC-STALE`.
+pub const ExternOwnerRow = struct {
+    path: []const u8,
+    plg_row_id: []const u8,
+    /// When true, `pub extern` declarations matching `plg_row_id` are permitted (e.g. `metal.zig`).
+    allow_pub: bool = false,
+};
+
+/// Whole-repository deny-by-default gate over every `extern` symbol declaration (`extern "..." fn|var|const`,
+/// bare `extern fn|var|const`) and `@extern(...)` (`FS-N5`, #755 rev 2.2).
+/// `extern struct`, `extern union`, and `extern enum` are layout types and not sites.
+pub const ExternGate = struct {
+    exempt_prefixes: []const []const u8 = &.{},
+    owner_rows: []const ExternOwnerRow = &.{},
 };
 
 /// One callee checked by `LiteralArg` (0-based argument index of the required struct literal).
@@ -215,6 +229,8 @@ pub const Rule = union(enum) {
     receiver_aware_calls: ReceiverAwareCalls,
     literal_arg: LiteralArg,
     std_path_gate: StdPathGate,
+    extern_gate: ExternGate,
+    no_inline_asm: void,
 };
 
 /// One owner-rule row in `table.zig`.
