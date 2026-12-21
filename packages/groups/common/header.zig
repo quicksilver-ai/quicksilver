@@ -4,6 +4,8 @@
 
 const std = @import("std");
 
+pub const backends_tsv = @import("backends_tsv.zig");
+
 pub const QS_KERNEL_HEADER: []const u8 = @embedFile("include/qs_kernel.h");
 
 pub const INCLUDE_MARKER: []const u8 = "#include \"qs_kernel.h\"";

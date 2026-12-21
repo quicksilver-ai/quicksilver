@@ -70,29 +70,12 @@ struct AppendKvEpilogue {
 
 } // namespace qs_hooks
 
-// Include the real shipped portable C++14 cores and hooks (zero copies): `CheckSig` and
-// `VerifyHooks` verify the exact shipped definitions across every matrix row in this TU.
-#include "../kernels/map_core.qkh.hpp"
-#include "../kernels/rope_core.qkh.hpp"
-#include "../kernels/smoke_bf16_hooks.qkh.hpp"
-#include "../../nax_int8/kernels/all_units.h"
-#include "../kernels/drf04_hooks.qkh.hpp"
-#include "../kernels/fwht256_core.qkh.hpp"
-#include "../kernels/row_quant_core.qkh.hpp"
-#include "../kernels/head_norm_rope_core.qkh.hpp"
-#include "../kernels/drf07_hooks.qkh.hpp"
-#include "../kernels/pr2_kv_append_core.qkh.hpp"
-#include "../kernels/pr2_hint4l_unpack_core.qkh.hpp"
-#include "../kernels/pr2_block_quant_core.qkh.hpp"
-#include "../kernels/pr2_sampling_cores.qkh.hpp"
-#include "../kernels/pr3a_hint8_gemv_core.qkh.hpp"
-#include "../kernels/pr3a_moe_stage1_core.qkh.hpp"
-#include "../kernels/pr3a_hint4l_moe_core.qkh.hpp"
-#include "../kernels/pr3b_moe_router_core.qkh.hpp"
-#include "../kernels/pr3b_qsa_tail_commit_core.qkh.hpp"
-#include "../kernels/x1_x5_extensions.qkh.hpp"
-#include "../kernels/x8_x17_extensions.qkh.hpp"
-#include "../../nax_bf16/kernels/all_units.h"
+// Include the build-generated per-group umbrella headers derived from each group's `units.zig`
+// `KERNEL_UNITS` (zero hand-copied lists): `CheckSig` and `VerifyHooks` verify the exact shipped
+// definitions across every matrix row in this TU.
+#include "fusion_all_units.h"
+#include "nax_int8_all_units.h"
+#include "nax_bf16_all_units.h"
 
 static const bool kAllMatrixRowsOk = QS_FUSION_VERIFY_ALL_MATRIX_ROWS();
 

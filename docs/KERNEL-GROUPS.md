@@ -122,8 +122,7 @@ flowchart BT
 <summary>Files that each NAX group owns</summary>
 
 - `kernels/*.qkh.hpp`: the group's cores and hooks.
-- `units.zig`: the list of the group's `.qkh.hpp` files. `build.zig` passes it to the generator.
-- `kernels/all_units.h`: one header that includes all the group's units, for the host C++ checks.
+- `units.zig`: the single list of the group's `.qkh.hpp` files (`KERNEL_UNITS`). `build.zig` passes it to the generator and generates the `<group>_all_units.h` umbrella header from it for host C++ checks.
 - `air_proofs.zig`: the group's zero-overhead proofs.
 - `src/root.zig`: re-exports of the group's graphs (and, for `nax_int8`, nodes) from `fusion/src/graphs.zig`, and the expected numbers of `DEVICE_SMOKE_GRAPHS` and `PHASE1_AOT_MATRIX` entries that carry the group's math-mode tag.
 - GPU tests in `src/gpu_tests/fusion_nax_bf16.zig` and `src/gpu_tests/fusion_nax_int8.zig`.
@@ -241,7 +240,7 @@ At run time, the GPU tests and the Qwen4 suites give the generated Metal source 
 - Each host header holds `struct Params` with `sizeof`, `alignof` and offset assertions, the buffer bindings, a narrowed context struct for each hook, and the inline `eval_<slot>` calls.
 - `--device-msl` writes one `.metal` file per row, or one per stage for a two-stage graph. Each file is `qs_kernel.h`, the generated header body, the `.qkh.hpp` files that the graph uses, and a `qs_fus__<id>` kernel entry point.
 - `--device-msl` also writes `manifest.tsv`, which the cross-backend CI script reads.
-- `build.zig` passes the generator the `.qkh.hpp` files it may read: the `fusion` files listed in `build.zig`, and the files in each NAX group's `units.zig`. Each Metal source includes only the files that its graph's core and nodes name in `cpp_header`. If a named file is missing from the inputs, the generator fails.
+- `build.zig` passes the generator the `.qkh.hpp` files it may read from `KERNEL_GROUPS` (each composable group's `units.zig`, including `fusion/units.zig`, `nax_int8/units.zig`, and `nax_bf16/units.zig`). Each Metal source includes only the files that its graph's core and nodes name in `cpp_header`. If a named file is missing from the inputs, the generator fails.
 
 </details>
 
@@ -287,7 +286,7 @@ A `nax_int8` core that takes INT8 activations reads activations that an earlier 
 
 The `weight` slot makes the weight loader swappable, and the core does not change. A new weight format needs these changes:
 
-1. A C++ loader hook in the group's `kernels/`. If it is a new file, list it in `units.zig` and `kernels/all_units.h`, and add a `backends.tsv` row. The cross-backend CI script compiles a file without a row on every backend.
+1. A C++ loader hook in the group's `kernels/`. If it is a new file, list it in `units.zig` (`build.zig` generates `<group>_all_units.h` and passes `KERNEL_UNITS` to `qs-fusion-gen`). Composable-only groups do not have a `backends.tsv`; `qs-fusion-gen` emits backend and math-mode rows in `manifest.tsv` from the graphs, and `kernel-groups-check` enforces R1–R4.
 2. A Zig `KernelNode` for it in `fusion/src/graphs.zig`.
 3. A graph that puts the node in the `weight` slot, added to `PHASE1_AOT_MATRIX` and `DEVICE_SMOKE_GRAPHS`.
 4. If the graph carries the group's tag, both expected counts raised in the group's `src/root.zig`.
@@ -392,7 +391,6 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | Only the Qwen4 benchmark suite times fused kernels, against their Qwen4 controls. No CI job runs it, and nothing times the graphs tagged `nax_bf16` or `nax_int8`. | The paired A/B in #223 for the NAX graphs. |
 | Rule 6 refuses every graph that requests the `mlx` math order. | Unfused output types in the operation contracts, and parity evidence (#223). |
 | The rules do not check cross-thread register reads or tail safety (correct results when a shape is not a multiple of the tile). | The maintainers plan to add these rules when an analysis of compiled AIR can compute those facts, as `fusion/src/tree.zig` says (#221 "Proofs"). |
-| Two sources set NAX math modes. The `backends.tsv` files of both NAX groups declare `precise`, and the cross-backend CI script reads them. Generated kernels use the mode from `pipelineMathMode` instead ([Build matrices and math mode](#build-matrices-and-math-mode)). | A decision on NAX math modes under #223. |
 | The `fast_lossless` to `fast` mapping is marked temporary in `contract.zig`. | The math-mode owner work in [#520](https://github.com/quicksilver-ai/quicksilver/issues/520). |
 | No CI job runs `qwen4-fus-parity`, and the suite skips rows that need an MLX reference. | Add the suite to CI, and wire the MLX reference from #525 into it. |
 | All nodes and graphs live in `fusion/src/graphs.zig`. | Move each group's nodes and graphs into the group, as a follow-up to #835 under #221. |

@@ -41,45 +41,26 @@ test "quickgroup-llm: static MSL units match assemblePortableMsl, export all por
         try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_MSL, entry) != null);
     }
 
-    // Verify `backends.tsv` declares both units with explicit math modes and its backend union matches `quickpack.yaml` endpoints.
+    // Verify `backends.tsv` declares both units with explicit math modes via the single-owner parser.
+    // Endpoint union vs `quickpack.yaml` is enforced across all groups by `kernel-groups-check` R3.
     var seen_core = false;
     var seen_trans = false;
-    var u_metal = false;
-    var u_cuda = false;
-    var u_hip = false;
-    var u_rdna4 = false;
-    var lines = std.mem.splitScalar(u8, kg_llm.BACKENDS_MANIFEST, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        const tab1 = std.mem.indexOfScalar(u8, line, '\t') orelse return error.MalformedBackendsManifest;
-        const rel = line[0..tab1];
-        const rest = line[tab1 + 1 ..];
-        const tab2 = std.mem.indexOfScalar(u8, rest, '\t') orelse return error.MalformedBackendsManifest;
-        const bes = rest[0..tab2];
-        const mm = rest[tab2 + 1 ..];
-        if (std.mem.eql(u8, rel, "kernels/qs_llm_core.qk.hpp")) {
+    var rows = kg_common.backends_tsv.Iterator.init(kg_llm.BACKENDS_MANIFEST);
+    while (try rows.next()) |row| {
+        if (std.mem.eql(u8, row.rel_path, "kernels/qs_llm_core.qk.hpp")) {
             seen_core = true;
-            try std.testing.expectEqualStrings("precise", mm);
+            try std.testing.expectEqual(kg_llm.UnitMathMode.precise, row.math_mode);
         }
-        if (std.mem.eql(u8, rel, "kernels/qs_llm_transcendental.qk.hpp")) {
+        if (std.mem.eql(u8, row.rel_path, "kernels/qs_llm_transcendental.qk.hpp")) {
             seen_trans = true;
-            try std.testing.expectEqualStrings("metal", bes);
-            try std.testing.expectEqualStrings("mlx_safe", mm);
-        }
-        var toks = std.mem.splitScalar(u8, bes, ',');
-        while (toks.next()) |tok| {
-            if (std.mem.eql(u8, tok, "metal")) u_metal = true else if (std.mem.eql(u8, tok, "cuda")) u_cuda = true else if (std.mem.eql(u8, tok, "hip")) u_hip = true else if (std.mem.eql(u8, tok, "rdna4_hsa")) u_rdna4 = true else return error.UnknownBackendToken;
+            try std.testing.expectEqualStrings("metal", row.backends_raw);
+            try std.testing.expectEqual(kg_llm.UnitMathMode.mlx_safe, row.math_mode);
         }
     }
     try std.testing.expect(seen_core);
     try std.testing.expect(seen_trans);
     try std.testing.expectEqual(kg_llm.UnitMathMode.precise, kg_llm.CORE_MATH_MODE);
     try std.testing.expectEqual(kg_llm.UnitMathMode.mlx_safe, kg_llm.TRANSCENDENTAL_MATH_MODE);
-    try std.testing.expectEqual(u_metal, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - metal\n") != null);
-    try std.testing.expectEqual(u_cuda, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - cuda\n") != null);
-    try std.testing.expectEqual(u_hip, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - hip\n") != null);
-    try std.testing.expectEqual(u_rdna4, std.mem.indexOf(u8, kg_llm.PACKAGE_MANIFEST, "  - rdna4\n") != null);
 
     // Negative manifest checks: parser fails closed on malformed, unknown, duplicate, missing, or non-Metal mlx_safe rows.
     try std.testing.expectError(error.MalformedManifest, kg_llm.lookupManifestMathMode("kernels/a.qk.hpp\tmetal\n", "kernels/a.qk.hpp"));
