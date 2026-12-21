@@ -5366,9 +5366,12 @@ pub const rows = [_]Row{
         },
     },
     .{
+        // #875: WriteSet witness token and deleted MSL write-mask scanner names belong solely
+        // to src/custom_kernel.zig so no other file can forge a struct literal or re-introduce
+        // heuristic MSL scanning.
         .id = "WS-1",
         .added_by = "write-set-875",
-        .scope = &.{ "src/", "packages/" },
+        .scope = &.{""},
         .owners = &.{
             .{ .path = "src/custom_kernel.zig" },
         },
@@ -5380,6 +5383,92 @@ pub const rows = [_]Row{
                     .{ .exact = "WriteSetWitness" },
                     .{ .exact = "computeWriteInMaskDesc" },
                     .{ .exact = "effectiveWriteInMask" },
+                },
+            },
+        },
+    },
+    .{
+        // #875: WriteSet fields (`may_write`, `basis`) are read-only outside src/custom_kernel.zig.
+        // Refuses field assign, compound assign, unary `&` (pointer mutation), destructure assign,
+        // struct-init field construction, and builtin reflection (`@field` / `@offsetOf`).
+        .id = "WS-2",
+        .added_by = "write-set-875",
+        .scope = &.{""},
+        .owners = &.{
+            .{ .path = "src/custom_kernel.zig" },
+        },
+        .include_tests = true,
+        .rule = .{
+            .no_binop_on_field = .{
+                .fields = &.{ "may_write", "basis" },
+                .passing_positions = &.{
+                    .assign_rhs,         .assign_compound_rhs, .call_callee,            .call_arg,
+                    .field_access_base,  .index_base,          .index_key,              .slice_base,
+                    .slice_bound,        .compare,             .binop_arith,            .binop_bitwise,
+                    .binop_bool,         .binop_other,         .unary_deref,            .unary_try,
+                    .unary_other,        .catch_lhs,           .catch_rhs,              .return_val,
+                    .break_or_continue_val, .defer_or_errdefer, .if_cond,               .if_branch,
+                    .while_part,         .for_part,            .switch_cond,            .switch_case,
+                    .var_init,           .struct_init_field_value, .array_init_elem,
+                },
+            },
+        },
+    },
+    .{
+        // #875: Outside src/custom_kernel.zig, `WriteSet` may only appear as a field-access base
+        // (`WriteSet.resolve`, `WriteSet.checkDeclared`, `WriteSet.Basis`) plus the audited
+        // pass-through parameter/cache declarations below. This fails closed on `std.mem.zeroes`,
+        // `std.mem.zeroInit`, `undefined`, `?WriteSet`, `[N]WriteSet`, `*WriteSet`, wrapper
+        // structs, type aliases, struct literals, and `@as`/`@bitCast` construction.
+        .id = "WS-3",
+        .added_by = "write-set-875",
+        .scope = &.{""},
+        .owners = &.{
+            .{ .path = "src/custom_kernel.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/groups/qwen4/src/controls.zig", .decl = "CachedDispatch" },
+                .name = "WriteSet",
+                .count = 1,
+                .reason = "caches WriteSet produced by ck.WriteSet.resolve alongside cached PSO",
+                .remover = "none: pass-through WriteSet cache field (#875)",
+            },
+            .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "encodeCustomOp" },
+                .name = "WriteSet",
+                .count = 1,
+                .reason = "pass-through WriteSet parameter from WriteSet.resolve into custom-kernel encoder",
+                .remover = "none: pass-through WriteSet parameter (#875)",
+            },
+            .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_fast_metal_kernel_apply.Runner.run" },
+                .name = "WriteSet",
+                .count = 1,
+                .reason = "pass-through WriteSet parameter from WriteSet.resolve into Runner.run",
+                .remover = "none: pass-through WriteSet parameter (#875)",
+            },
+            .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "recordCapturedExternalBoxes" },
+                .name = "WriteSet",
+                .count = 1,
+                .reason = "pass-through optional WriteSet parameter into capture-box recorder",
+                .remover = "none: pass-through WriteSet parameter (#875)",
+            },
+            .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "wavePrepareOp" },
+                .name = "WriteSet",
+                .count = 1,
+                .reason = "pass-through optional WriteSet parameter into wave barrier scheduler",
+                .remover = "none: pass-through WriteSet parameter (#875)",
+            },
+        },
+        .include_tests = true,
+        .rule = .{
+            .no_binop_on_field = .{
+                .fields = &.{"WriteSet"},
+                .passing_positions = &.{
+                    .field_access_base,
                 },
             },
         },

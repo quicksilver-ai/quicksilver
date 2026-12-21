@@ -4303,40 +4303,132 @@ test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to decl
     }
 }
 
-test "live row WS-1 (#875): confines WriteSetWitness/_ws_witness and deleted scanner names to src/custom_kernel.zig" {
+test "live rows WS-1/WS-2/WS-3 (#875): confine WriteSet creation, mutation, and deleted scanner names to src/custom_kernel.zig" {
     const a = std.testing.allocator;
     const ws1 = findLiveRow("WS-1") orelse return error.MissingWs1Row;
-    const single = [_]zc.Row{ws1};
+    const ws2 = findLiveRow("WS-2") orelse return error.MissingWs2Row;
+    const ws3 = findLiveRow("WS-3") orelse return error.MissingWs3Row;
+    const single1 = [_]zc.Row{ws1};
+    const single2 = [_]zc.Row{ws2};
+    const single3 = [_]zc.Row{ws3};
 
-    // Owner (`src/custom_kernel.zig`) may construct WriteSet with `_ws_witness`.
-    const owner_src =
-        \\pub const WriteSetWitness = struct {};
-        \\pub fn resolve() struct { _ws_witness: WriteSetWitness } { return .{ ._ws_witness = .{} }; }
-        \\
-    ;
-    var r_ok = try zc.checkSource(a, "src/custom_kernel.zig", owner_src, &single, NO_ALLOW);
-    defer r_ok.deinit(a);
-    try std.testing.expect(!hasFindingId(&r_ok, "WS-1"));
+    // WS-1: owner (`src/custom_kernel.zig`) may construct WriteSet with `_ws_witness`.
+    {
+        const owner_src =
+            \\pub const WriteSetWitness = struct {};
+            \\pub fn resolve() struct { _ws_witness: WriteSetWitness } { return .{ ._ws_witness = .{} }; }
+            \\
+        ;
+        var r_ok = try zc.checkSource(a, "src/custom_kernel.zig", owner_src, &single1, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "WS-1"));
+    }
 
-    // Non-owner attempting to forge `_ws_witness` is refused.
-    var r_forge = try zc.checkSource(
-        a,
-        "src/mlx_compat/mlx.zig",
-        "pub fn forge() void { const x = .{ ._ws_witness = .{} }; _ = x; }\n",
-        &single,
-        NO_ALLOW,
-    );
-    defer r_forge.deinit(a);
-    try std.testing.expect(hasFindingId(&r_forge, "WS-1"));
+    // WS-1: non-owners (including `tests/` and root `*.zig`) are refused for all four names.
+    {
+        const cases = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "src/mlx_compat/mlx.zig", .src = "pub fn forge() void { const x = .{ ._ws_witness = .{} }; _ = x; }\n" },
+            .{ .path = "tests/forge.zig", .src = "pub fn forge() type { return WriteSetWitness; }\n" },
+            .{ .path = "src/wave_engine.zig", .src = "pub fn bad() u32 { return computeWriteInMaskDesc(); }\n" },
+            .{ .path = "packages/groups/qwen4/src/controls.zig", .src = "pub fn bad() u32 { return effectiveWriteInMask(); }\n" },
+        };
+        for (cases) |c| {
+            var r = try zc.checkSource(a, c.path, c.src, &single1, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expect(hasFindingId(&r, "WS-1"));
+        }
+    }
 
-    // Non-owner referencing deleted scanner name is refused.
-    var r_scan = try zc.checkSource(
-        a,
-        "src/wave_engine.zig",
-        "pub fn bad() u32 { return computeWriteInMaskDesc(); }\n",
-        &single,
-        NO_ALLOW,
-    );
-    defer r_scan.deinit(a);
-    try std.testing.expect(hasFindingId(&r_scan, "WS-1"));
+    // WS-2: owner may write `may_write` and `basis`; non-owners may read them.
+    {
+        const owner_src =
+            \\pub fn init(ws: anytype) void { ws.may_write = 0; ws.basis = .declared; }
+            \\
+        ;
+        var r_own = try zc.checkSource(a, "src/custom_kernel.zig", owner_src, &single2, NO_ALLOW);
+        defer r_own.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_own, "WS-2"));
+
+        const read_src =
+            \\pub fn check(ws: anytype) bool {
+            \\    const m = ws.may_write;
+            \\    return (m & 1) == 0 and ws.basis == .declared;
+            \\}
+            \\
+        ;
+        var r_read = try zc.checkSource(a, "packages/groups/qwen4/src/controls.zig", read_src, &single2, NO_ALLOW);
+        defer r_read.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_read, "WS-2"));
+    }
+
+    // WS-2: non-owner field assign, compound assign, `&field`, destructure, struct-init, and `@field` are refused.
+    {
+        const bad_cases = [_][]const u8{
+            "pub fn f(ws: anytype) void { ws.may_write = 0; }\n",
+            "pub fn f(ws: anytype) void { ws.basis = .declared; }\n",
+            "pub fn f(ws: anytype) void { ws.may_write |= 1; }\n",
+            "pub fn f(ws: anytype) void { ws.may_write &= 0; }\n",
+            "pub fn f(ws: anytype) *u32 { return &ws.may_write; }\n",
+            "pub fn f(ws: anytype) void { const p = &ws.basis; _ = p; }\n",
+            "pub fn f(ws: anytype) void { ws.may_write, ws.basis = .{ 0, .declared }; }\n",
+            "pub fn f() void { const x = .{ .may_write = 0, .basis = .declared }; _ = x; }\n",
+            "pub fn f(ws: anytype) void { @field(ws, \"may_write\") = 0; }\n",
+        };
+        for (bad_cases) |src| {
+            var r = try zc.checkSource(a, "packages/groups/qwen4/src/controls.zig", src, &single2, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expect(!hasFindingId(&r, "ZC-PARSE"));
+            try std.testing.expect(hasFindingId(&r, "WS-2"));
+        }
+    }
+
+    // WS-3: non-owner `WriteSet.resolve` / `checkDeclared` / `Basis` reads pass; owner passes freely.
+    {
+        const ok_src =
+            \\pub fn f(ck: anytype, inputs: anytype) void {
+            \\    const ws = ck.WriteSet.resolve(0, inputs, 0);
+            \\    _ = ck.WriteSet.Basis.declared;
+            \\    _ = ws;
+            \\}
+            \\
+        ;
+        var r_ok = try zc.checkSource(a, "packages/groups/qwen4/src/controls.zig", ok_src, &single3, NO_ALLOW);
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "ZC-PARSE"));
+        try std.testing.expect(!hasFindingId(&r_ok, "WS-3"));
+
+        var r_own = try zc.checkSource(
+            a,
+            "src/custom_kernel.zig",
+            "pub fn f() WriteSet { return std.mem.zeroes(WriteSet); }\n",
+            &single3,
+            NO_ALLOW,
+        );
+        defer r_own.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_own, "ZC-PARSE"));
+        try std.testing.expect(!hasFindingId(&r_own, "WS-3"));
+    }
+
+    // WS-3: non-owner construction bypassing `resolve` (`zeroes`, `zeroInit`, `undefined`, `?WriteSet`,
+    // `[1]WriteSet`, wrapper struct, type alias, `@as`/`@bitCast`, typed struct literal) is refused.
+    {
+        const bad_cases = [_][]const u8{
+            "pub fn f(ck: anytype) void { const ws = std.mem.zeroes(ck.WriteSet); _ = ws; }\n",
+            "pub fn f(ck: anytype) void { const ws = std.mem.zeroInit(ck.WriteSet, .{}); _ = ws; }\n",
+            "pub fn f(ck: anytype) void { var ws: ck.WriteSet = undefined; _ = ws; }\n",
+            "pub fn f(ck: anytype) void { const ws = std.mem.zeroes(?ck.WriteSet); _ = ws; }\n",
+            "pub fn f(ck: anytype) void { var ws: ?ck.WriteSet = undefined; _ = ws; }\n",
+            "pub fn f(ck: anytype) void { var arr: [1]ck.WriteSet = undefined; _ = arr; }\n",
+            "pub fn f(ck: anytype) type { return struct { ws: ck.WriteSet }; }\n",
+            "pub fn f(ck: anytype) type { const W = ck.WriteSet; return W; }\n",
+            "pub fn f(ck: anytype) void { const ws = @as(ck.WriteSet, @bitCast(@as(u64, 0))); _ = ws; }\n",
+            "pub fn f(ck: anytype) void { const ws = ck.WriteSet{ .may_write = 0, .basis = .declared }; _ = ws; }\n",
+        };
+        for (bad_cases) |src| {
+            var r = try zc.checkSource(a, "packages/groups/qwen4/src/controls.zig", src, &single3, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expect(!hasFindingId(&r, "ZC-PARSE"));
+            try std.testing.expect(hasFindingId(&r, "WS-3"));
+        }
+    }
 }
