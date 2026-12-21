@@ -395,9 +395,7 @@ pub fn loadDeviceProfileFile(
     var diag: quickdevice.ProfileDiagnostic = .{};
     var dp = quickdevice.readCompleteProfileFile(allocator, file_path, &diag) catch |err| switch (err) {
         error.ProjectOverlayNotCompleteProfile => {
-            const msg = quickdevice.probe.projectOverlayNotCompleteProfileMsg(allocator) catch "project overlay is not a complete profile";
-            defer if (!std.mem.eql(u8, msg, "project overlay is not a complete profile")) allocator.free(msg);
-            std.debug.print("qpk: {s}\n", .{msg});
+            std.debug.print("qpk: {s}\n", .{quickdevice.probe.project_overlay_not_complete_profile_msg});
             return error.InvalidDeviceProfile;
         },
         fsopen.Error.NotFound => return error.DeviceProfileNotFound,
@@ -571,6 +569,55 @@ pub fn formatQpkStatusLineAlloc(
     return aw.toOwnedSlice();
 }
 
+/// Resolves the active device/backend through `quickdevice.resolveDevice`, showing the shared
+/// `quickterm` interactive numbered picker on `error.BackendChoiceNeeded` when `is_tty` is true
+/// and `reader`/`writer` are provided. Preserves the exact picked `(device_id, backend)` for the
+/// current run via `ResolveOptions.selected_choice` even if persisting under `HOME` fails, and
+/// writes a warning to `writer` when saving fails (#826 S1d).
+pub fn resolveDeviceInteractiveAlloc(
+    allocator: Allocator,
+    io_opt: ?std.Io,
+    base_opts: quickdevice.ResolveOptions,
+    reader_opt: ?*std.Io.Reader,
+    writer_opt: ?*std.Io.Writer,
+    is_tty: bool,
+    choice_out: *quickdevice.BackendChoicePrompt,
+) !quickdevice.DeviceResolution {
+    return quickdevice.resolveDevice(allocator, io_opt, base_opts, choice_out) catch |err| {
+        if (err == error.BackendChoiceNeeded and is_tty and choice_out.choices.len > 0) {
+            if (reader_opt) |r| {
+                if (writer_opt) |w| {
+                    if (promptBackendChoice(allocator, r, w, choice_out.choices, true)) |pick| {
+                        const proj_dir = base_opts.project_dir orelse ".";
+                        if (base_opts.home_dir) |h| {
+                            if (h.len > 0 and h[0] == '/') {
+                                quickdevice.saveBackendChoice(allocator, io_opt, h, proj_dir, pick.device_id, pick.backend) catch |save_err| {
+                                    w.print("qpk: warning: could not save backend choice ({s})\n", .{@errorName(save_err)}) catch {};
+                                    w.flush() catch {};
+                                };
+                            } else {
+                                w.writeAll("qpk: warning: could not save backend choice (HOME must be an absolute path)\n") catch {};
+                                w.flush() catch {};
+                            }
+                        } else {
+                            w.writeAll("qpk: warning: could not save backend choice (HOME is not set)\n") catch {};
+                            w.flush() catch {};
+                        }
+                        var picked_opts = base_opts;
+                        picked_opts.selected_choice = .{
+                            .project_dir = proj_dir,
+                            .device_id = pick.device_id,
+                            .backend = pick.backend,
+                        };
+                        return quickdevice.resolveDevice(allocator, io_opt, picked_opts, null);
+                    } else |_| {}
+                }
+            }
+        }
+        return err;
+    };
+}
+
 pub fn resolveDeclarationWithEnvAlloc(
     allocator: Allocator,
     io_opt: ?std.Io,
@@ -601,7 +648,7 @@ pub fn resolveDeclarationWithEnvAlloc(
         .load_overlays = (catalog_id == null),
         .home = home_dir,
     };
-    var res = quickdevice.resolveDevice(allocator, io_opt, .{
+    const base_opts: quickdevice.ResolveOptions = .{
         .explicit_endpoint = decl.endpoint,
         .declared_profile = null,
         .declared_device_id = catalog_id,
@@ -610,32 +657,21 @@ pub fn resolveDeclarationWithEnvAlloc(
         .provided = provided,
         .warn_malformed_choice = true,
         .probe_options = probe_opts,
-    }, &choice) catch |err| blk_err: {
-        if (err == error.BackendChoiceNeeded and quickterm.stdinIsTty() and choice.choices.len > 0) {
-            if (io_opt) |io| {
-                var in_buf: [256]u8 = undefined;
-                var out_buf: [1024]u8 = undefined;
-                var stdin_r = std.Io.File.stdin().reader(io, &in_buf);
-                var stderr_w = std.Io.File.stderr().writer(io, &out_buf);
-                if (promptBackendChoice(allocator, &stdin_r.interface, &stderr_w.interface, choice.choices, true)) |pick| {
-                    if (home_dir) |h| {
-                        if (h.len > 0 and h[0] == '/') {
-                            quickdevice.saveBackendChoice(allocator, io, h, ".", pick.device_id, pick.backend) catch {};
-                        }
-                    }
-                    break :blk_err try quickdevice.resolveDevice(allocator, io_opt, .{
-                        .explicit_endpoint = pick.backend,
-                        .declared_profile = null,
-                        .declared_device_id = catalog_id,
-                        .project_dir = if (catalog_id == null) "." else null,
-                        .home_dir = home_dir,
-                        .provided = provided,
-                        .warn_malformed_choice = true,
-                        .probe_options = probe_opts,
-                    }, null);
-                } else |_| {}
-            }
-        }
+    };
+    const is_tty = quickterm.stdinIsTty();
+    var in_buf: [256]u8 = undefined;
+    var out_buf: [1024]u8 = undefined;
+    var stdin_r_opt: ?std.Io.File.Reader = if (is_tty) (if (io_opt) |io| std.Io.File.stdin().reader(io, &in_buf) else null) else null;
+    var stderr_w_opt: ?std.Io.File.Writer = if (is_tty) (if (io_opt) |io| std.Io.File.stderr().writer(io, &out_buf) else null) else null;
+    var res = resolveDeviceInteractiveAlloc(
+        allocator,
+        io_opt,
+        base_opts,
+        if (stdin_r_opt) |*sr| &sr.interface else null,
+        if (stderr_w_opt) |*sw| &sw.interface else null,
+        is_tty,
+        &choice,
+    ) catch |err| {
         switch (err) {
             error.BackendChoiceNeeded, error.UnsupportedEndpoint, error.InvalidEndpoint, error.NoUsableBackend, error.UnknownDeviceId => {
                 if (choice.formatRefusal(allocator)) |msg| {

@@ -4696,7 +4696,6 @@ test "#858 single observer: metal.zig derives DeviceInfo from qd_observe.QdObser
 
         const nax_recipe_doc =
             \\recipe:
-            \\  name: apple-nax
             \\  schema: 2
             \\target:
             \\  vendor: apple

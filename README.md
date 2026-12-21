@@ -45,7 +45,7 @@ Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Buil
 ## Companion Packages (`packages/`)
 
 - **`quickpack` (`qpk` CLI)**: YAML package manager (`quickpack.yaml`, `quickpack.lock`) supporting monorepo `subdir:` paths, SemVer git tags (`<pkg>@X.Y.Z`), and per-endpoint `entrypoints:`. Includes the Package Adapter Layer (for repos like `ddalcu/mlx-serve` or `ROCm/plasm`), root `licenses:` checks with `THIRD_PARTY_NOTICES.md` generation (`qpk notices --write`), external device `recipes/*.yaml`, dependency patching, `qpk scan`, and `qpk skill install`.
-- **`quickdevice` (`quickdevice` CLI and `libquickdevice`)**: Probes native GPU and host hardware, writes `quickdevice.yaml`, matches device recipes deterministically, and exposes a pinned C11 ABI (`packages/quickdevice/include/quickdevice.h`).
+- **`quickdevice` (`quickdevice` CLI and `libquickdevice`)**: Probes native GPU and host hardware, writes `~/.quickdevice/device.yaml` (or a narrowing `./quickdevice.yaml` project overlay), matches schema-2 device recipes deterministically (identity is derived from path as `<backend>/<stem>[@variant]`, or `<endpoint>/<stem>` / bare `<stem>` outside a backend folder), and exposes a pinned C11 ABI (`packages/quickdevice/include/quickdevice.h`).
 - **`quickengine`**: Standalone `mlx_serve_engine_v1` / `qs_engine_v1` C-ABI engine (`Threading.own_thread`, zero `libmlx` dependency) with pluggable `QsModelVtable` and deterministic sampling.
 - **`quickdraft`**: Speculative and tree drafting (`SpecTree`, up to 512 nodes via `[8]u64` ancestor bitsets, RoPE/attention masks, greedy and speculative verify).
 - **`quickbatch`**: Continuous `BatchScheduler` (chunked prefill and decode) and pinned Least Recently Used (LRU) `RadixPrefixCache`.
@@ -55,7 +55,7 @@ Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Buil
 ## Quickstart (`qpk` and `quickdevice`)
 
 ```sh
-quickdevice init                           # Probe this machine -> ~/.quickdevice/device.yaml
+quickdevice init                           # Probe this machine -> ~/.quickdevice/device.yaml (re-run with --force after OS/driver upgrades)
 qpk init my-llm-app
 qpk add backend:metal                      # Stage quickmetal at the revision qpk was built from (no build)
 qpk add github:davidtai/turbonax@9392872688c4f6f79f021165c8f8227e6983b8bc

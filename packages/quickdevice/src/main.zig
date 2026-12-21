@@ -68,12 +68,7 @@ fn printProbeErrorAndExit(allocator: std.mem.Allocator, subcmd: []const u8, err:
         std.process.exit(1);
     }
     if (err == error.ProjectOverlayNotCompleteProfile) {
-        if (qd.probe.projectOverlayNotCompleteProfileMsg(allocator)) |msg| {
-            defer allocator.free(msg);
-            std.debug.print("quickdevice {s}: {s}\n", .{ subcmd, msg });
-        } else |_| {
-            std.debug.print("quickdevice {s}: ProjectOverlayNotCompleteProfile\n", .{subcmd});
-        }
+        std.debug.print("quickdevice {s}: {s}\n", .{ subcmd, qd.probe.project_overlay_not_complete_profile_msg });
         std.process.exit(1);
     }
     std.debug.print("quickdevice {s}: {s}\n", .{ subcmd, @errorName(err) });
@@ -85,9 +80,7 @@ fn loadProfileFromFile(allocator: std.mem.Allocator, io: std.Io, path: []const u
     var diag: qd.ProfileDiagnostic = .{};
     return qd.readCompleteProfileFile(allocator, path, &diag) catch |err| {
         if (err == error.ProjectOverlayNotCompleteProfile) {
-            const msg = qd.probe.projectOverlayNotCompleteProfileMsg(allocator) catch "project overlay is not a complete profile";
-            defer if (!std.mem.eql(u8, msg, "project overlay is not a complete profile")) allocator.free(msg);
-            std.debug.print("quickdevice: {s}\n", .{msg});
+            std.debug.print("quickdevice: {s}\n", .{qd.probe.project_overlay_not_complete_profile_msg});
             return err;
         }
         if (diag.hasMessage()) {
@@ -168,8 +161,15 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args
             std.process.exit(1);
         }
     } else |err| switch (err) {
-        fsopen.Error.NotFound => {},
-        else => {},
+        fsopen.Error.NotFound, fsopen.Error.PathEscape => {},
+        fsopen.Error.IsSymlink => {
+            std.debug.print("quickdevice init: refusing to write through symlink '{s}'\n", .{out_path});
+            std.process.exit(1);
+        },
+        else => {
+            std.debug.print("quickdevice init: cannot inspect '{s}': {s}\n", .{ out_path, @errorName(err) });
+            std.process.exit(1);
+        },
     }
 
     var prof = try qd.probeHost(allocator, .{
@@ -237,25 +237,6 @@ fn cmdShow(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args
     try emitProfile(allocator, io, &prof, fmt);
 }
 
-fn formatSealConflict(allocator: std.mem.Allocator, err: anyerror, conflict: qd.devmatch.SealConflict) ![]u8 {
-    const detail = try qd.devmatch.describeSealConflict(allocator, conflict);
-    defer allocator.free(detail);
-    return std.fmt.allocPrint(allocator, "{s}: {s}", .{ @errorName(err), detail });
-}
-
-const Mismatch = struct {
-    idx: usize,
-    path: []const u8,
-    name: []const u8,
-    res: qd.devmatch.MatchOutcome,
-};
-
-fn mismatchLess(_: void, a: Mismatch, b: Mismatch) bool {
-    const c = std.mem.order(u8, a.path, b.path);
-    if (c != .eq) return c == .lt;
-    return std.mem.lessThan(u8, a.name, b.name);
-}
-
 fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args: []const []const u8) !void {
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     defer paths.deinit(allocator);
@@ -297,42 +278,56 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
         declared_opt = try loadProfileFromFile(allocator, io, df);
     }
 
-    var parsed = try allocator.alloc(qd.ParsedTarget, paths.items.len);
-    defer allocator.free(parsed);
-    var filled: usize = 0;
-    defer for (parsed[0..filled]) |*p| p.deinit(allocator);
-    var entry_names = try allocator.alloc([]u8, paths.items.len);
-    defer {
-        for (entry_names[0..filled]) |n| allocator.free(n);
-        allocator.free(entry_names);
-    }
+    var seal_detail: ?[]u8 = null;
+    defer if (seal_detail) |d| allocator.free(d);
+    var failed_path: ?[]u8 = null;
+    defer if (failed_path) |fp| allocator.free(fp);
+
+    var recipe_set = qd.recipes.loadRecipesWithDetail(
+        allocator,
+        io,
+        paths.items,
+        "serve",
+        null,
+        &seal_detail,
+        &failed_path,
+    ) catch |err| switch (err) {
+        error.EmptyEntryName,
+        error.DuplicateEntry,
+        error.MissingFallback,
+        error.FallbackCycle,
+        error.ChildViolatesParent,
+        error.InvalidVariantExtends,
+        error.AmbiguousOffChain,
+        => {
+            std.debug.print(
+                "quickdevice check: sealed recipe set refused: {s}: {s}\n",
+                .{ @errorName(err), seal_detail orelse "" },
+            );
+            std.process.exit(1);
+        },
+        error.MissingTargetSection, error.MissingTarget => {
+            std.debug.print(
+                "quickdevice check: failed to parse recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n",
+                .{failed_path orelse "<recipe>"},
+            );
+            std.process.exit(1);
+        },
+        else => {
+            std.debug.print(
+                "quickdevice check: failed to parse recipe '{s}': {s}\n",
+                .{ failed_path orelse "<recipe>", @errorName(err) },
+            );
+            std.process.exit(1);
+        },
+    };
+    defer recipe_set.deinit(allocator);
+
     var recipe_backends: std.ArrayListUnmanaged([]const u8) = .empty;
     defer recipe_backends.deinit(allocator);
     var any_unconstrained_endpoint = false;
-
-    for (paths.items, 0..) |rpath, idx| {
-        const recipe_text = fsopen.readAlloc(allocator, fsopen.CWD, rpath, .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 }) catch |err| {
-            std.debug.print("quickdevice check: failed to read recipe '{s}': {s}\n", .{ rpath, @errorName(err) });
-            std.process.exit(1);
-        };
-        defer allocator.free(recipe_text);
-
-        parsed[idx] = qd.parseTargetSpecFromYaml(allocator, recipe_text) catch |err| {
-            if (err == error.MissingTarget) {
-                std.debug.print("quickdevice check: failed to parse recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{rpath});
-            } else {
-                std.debug.print("quickdevice check: failed to parse recipe '{s}': {s}\n", .{ rpath, @errorName(err) });
-            }
-            std.process.exit(1);
-        };
-        const name = qd.devmatch.resolveEntryName(allocator, &parsed[idx], recipe_text) catch {
-            std.debug.print("quickdevice check: out of memory resolving recipe name\n", .{});
-            std.process.exit(1);
-        };
-        entry_names[idx] = name;
-        filled += 1;
-
-        if (parsed[idx].target.endpoint) |ep| {
+    for (recipe_set.recipes) |r| {
+        if (r.target.endpoint) |ep| {
             if (qd.canonicalBackendName(ep)) |canon| {
                 var dup = false;
                 for (recipe_backends.items) |existing| {
@@ -422,53 +417,24 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
         break :blk_ae if (r.backend.len == 0 or std.mem.eql(u8, r.backend, "default")) null else r.backend;
     } else null;
 
-    var entries = try allocator.alloc(qd.devmatch.Entry, paths.items.len);
-    defer allocator.free(entries);
-    for (parsed, 0..) |p, idx| {
-        entries[idx] = .{
-            .name = entry_names[idx],
-            .fallback = p.fallback,
-            .target = p.target,
-        };
-    }
-    var conflict: qd.devmatch.SealConflict = undefined;
-    const sealed = qd.devmatch.seal(entries, &conflict) catch |err| {
-        const msg = try formatSealConflict(allocator, err, conflict);
-        defer allocator.free(msg);
-        std.debug.print("quickdevice check: sealed recipe set refused: {s}\n", .{msg});
-        std.process.exit(1);
-    };
-
     const view = qd.MatchProfile.fromDeviceProfile(prof);
-    const active_chain = try qd.devmatch.chainWithEndpoint(allocator, sealed, &view, active_endpoint);
-    defer allocator.free(active_chain);
-    const winner: ?usize = if (active_chain.len > 0) active_chain[active_chain.len - 1] else null;
+    var sel = try qd.recipes.selectChain(allocator, &recipe_set, prof, active_endpoint, null, null, null);
+    defer sel.deinit(allocator);
+    const winner: ?usize = if (sel.chain.len > 0) sel.chain[sel.chain.len - 1] else null;
 
-    var mismatches: std.ArrayListUnmanaged(Mismatch) = .empty;
-    defer mismatches.deinit(allocator);
-    for (entries, 0..) |e, idx| {
-        var in_chain = false;
-        for (active_chain) |ci| {
-            if (ci == idx) in_chain = true;
-        }
-        if (in_chain) continue;
-        const res = qd.devmatch.acceptsWithEndpoint(&view, active_endpoint, &e.target);
-        try mismatches.append(allocator, .{ .idx = idx, .path = paths.items[idx], .name = entries[idx].name, .res = res });
-    }
-    std.mem.sort(Mismatch, mismatches.items, {}, mismatchLess);
-
-    const multiple = paths.items.len > 1;
+    const multiple = recipe_set.recipes.len > 1;
     if (multiple and as_json) try writeStdout(io, "[\n");
     var emitted: usize = 0;
-    for (active_chain) |idx| {
+    for (sel.chain) |idx| {
         const selected = winner != null and winner.? == idx;
         if (multiple and as_json and emitted != 0) try writeStdout(io, ",\n");
-        try emitDecision(allocator, io, prof, paths.items[idx], entries[idx].name, .{ .matched = true }, selected, as_json);
+        const rec = recipe_set.recipes[idx];
+        try emitDecision(allocator, io, prof, rec.path, rec.name, .{ .matched = true }, selected, as_json);
         emitted += 1;
     }
-    for (mismatches.items) |m| {
+    for (sel.mismatches) |m| {
         if (multiple and as_json and emitted != 0) try writeStdout(io, ",\n");
-        try emitDecision(allocator, io, prof, m.path, m.name, m.res, false, as_json);
+        try emitDecision(allocator, io, prof, m.path, m.name, m.outcome, false, as_json);
         emitted += 1;
     }
     if (multiple and as_json) try writeStdout(io, "]\n");

@@ -546,29 +546,27 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
         qd.c_abi.qs_device_match_yaml(handle, glob_recipe.ptr, glob_recipe.len, &mres),
     );
 
-    // Additive select API: chain of three recipes, winner is the deepest matching entry.
-    const sel_root =
+    // Additive select API (schema 2, path-less buffers get identity `buffer/<n>`):
+    // disjoint single-recipe targets select the matching buffer for every input permutation.
+    const sel_amd =
         \\recipe:
-        \\  name: root
+        \\  schema: 2
         \\target:
-        \\  vendor: apple
-        \\  endpoint: metal
+        \\  vendor: amd
+        \\  endpoint: rdna4
         \\
     ;
-    const sel_child =
+    const sel_nvidia =
         \\recipe:
-        \\  name: child
-        \\  fallback: root
+        \\  schema: 2
         \\target:
-        \\  vendor: apple
-        \\  endpoint: metal
-        \\  gpu_family: apple10
+        \\  vendor: nvidia
+        \\  endpoint: cuda
         \\
     ;
-    const sel_leaf =
+    const sel_apple =
         \\recipe:
-        \\  name: leaf
-        \\  fallback: child
+        \\  schema: 2
         \\target:
         \\  vendor: apple
         \\  endpoint: metal
@@ -578,9 +576,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
         \\  gpu_cores: 80
         \\
     ;
-    // M17: the deepest winner is selected for every input permutation, including when it is
-    // not first (kills first-match selectors).
-    const sel_src = [_][]const u8{ sel_root, sel_child, sel_leaf };
+    const sel_src = [_][]const u8{ sel_amd, sel_nvidia, sel_apple };
     const sel_perms = [_][3]usize{
         .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 },
         .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 },
@@ -595,12 +591,14 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
             qd.c_abi.qs_device_select_yaml(handle, &sel_docs, &sel_lens, sel_docs.len, &sel_idx, &sel_reason),
         );
         try std.testing.expect(sel_reason == null);
-        const leaf_pos: usize = if (perm[0] == 2) 0 else if (perm[1] == 2) 1 else 2;
-        try std.testing.expectEqual(leaf_pos, sel_idx);
+        const apple_pos: usize = if (perm[0] == 2) 0 else if (perm[1] == 2) 1 else 2;
+        try std.testing.expectEqual(apple_pos, sel_idx);
     }
 
     // No match: index is SIZE_MAX and the reason names the detected profile.
     const nomatch_doc =
+        \\recipe:
+        \\  schema: 2
         \\target:
         \\  vendor: nvidia
         \\
@@ -619,10 +617,10 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     try std.testing.expect(std.mem.indexOf(u8, nm_text, "no recipe matches detected profile") != null);
     try std.testing.expect(std.mem.indexOf(u8, nm_text, "chip=\"Apple M5 Ultra\"") != null);
 
-    // Seal conflict (two off-chain entries agreeing on everything pinned) names both.
+    // Seal conflict (two off-chain buffers agreeing on everything pinned) names `buffer/0` and `buffer/1`.
     const conflict_a =
         \\recipe:
-        \\  name: a
+        \\  schema: 2
         \\target:
         \\  vendor: apple
         \\  os: macos
@@ -630,7 +628,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     ;
     const conflict_b =
         \\recipe:
-        \\  name: b
+        \\  schema: 2
         \\target:
         \\  vendor: apple
         \\  arch: arm64
@@ -647,83 +645,75 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     const cf_text = std.mem.span(cf_reason.?);
     defer qd.c_abi.qs_device_free_string(cf_reason);
     try std.testing.expect(std.mem.indexOf(u8, cf_text, "AmbiguousOffChain") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cf_text, "seal AmbiguousOffChain: a conflicts with b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cf_text, "seal AmbiguousOffChain: buffer/0 conflicts with buffer/1") != null);
 
-    // #442: MissingFallback reports a missing fallback requirement rather than a value conflict.
-    const lone_child =
+    // #826 S1c B1: path-less buffers refuse `extends:` with ExtendsRequiresPath and
+    // refuse `recipe.name` with UnexpectedRecipeName (plus top-level `name:` and `fallback:`).
+    const ext_buf =
         \\recipe:
-        \\  name: apple-nax
-        \\  fallback: apple-metal
+        \\  schema: 2
+        \\  extends: apple-metal
         \\target:
         \\  vendor: apple
         \\  arch: arm64
         \\
     ;
-    const mf_docs = [_][*]const u8{lone_child.ptr};
-    const mf_lens = [_]usize{lone_child.len};
-    var mf_idx: usize = 0;
-    var mf_reason: ?[*:0]u8 = null;
+    const ext_docs = [_][*]const u8{ext_buf.ptr};
+    const ext_lens = [_]usize{ext_buf.len};
+    var ext_idx: usize = 0;
+    var ext_reason: ?[*:0]u8 = null;
     try std.testing.expectEqual(
-        @as(c_int, @intFromEnum(qd.c_abi.Status.invalid_arg)),
-        qd.c_abi.qs_device_select_yaml(handle, &mf_docs, &mf_lens, 1, &mf_idx, &mf_reason),
+        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        qd.c_abi.qs_device_select_yaml(handle, &ext_docs, &ext_lens, 1, &ext_idx, &ext_reason),
     );
-    const mf_text = std.mem.span(mf_reason.?);
-    defer qd.c_abi.qs_device_free_string(mf_reason);
-    try std.testing.expectEqualStrings(
-        "seal MissingFallback: 'apple-nax' requires fallback 'apple-metal', which is missing from the recipe set",
-        mf_text,
-    );
+    try std.testing.expect(ext_reason == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "extends needs a recipe path; use file-based loading") != null);
 
-    // Unnamed recipes get the same content-derived `unnamed-<8 hex>` name as the other tools.
-    const unnamed_apple =
+    const named_buf =
+        \\recipe:
+        \\  name: apple-metal
+        \\  schema: 2
         \\target:
         \\  vendor: apple
         \\  endpoint: metal
         \\
     ;
-    const unnamed_amd =
-        \\target:
-        \\  vendor: amd
-        \\  endpoint: metal
-        \\
-    ;
-    const un_docs = [_][*]const u8{ unnamed_amd.ptr, unnamed_apple.ptr };
-    const un_lens = [_]usize{ unnamed_amd.len, unnamed_apple.len };
-    var un_idx: usize = 0;
-    var un_reason: ?[*:0]u8 = null;
+    const nb_docs = [_][*]const u8{named_buf.ptr};
+    const nb_lens = [_]usize{named_buf.len};
+    var nb_idx: usize = 0;
+    var nb_reason: ?[*:0]u8 = null;
     try std.testing.expectEqual(
-        @as(c_int, 0),
-        qd.c_abi.qs_device_select_yaml(handle, &un_docs, &un_lens, un_docs.len, &un_idx, &un_reason),
+        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        qd.c_abi.qs_device_select_yaml(handle, &nb_docs, &nb_lens, 1, &nb_idx, &nb_reason),
     );
-    try std.testing.expectEqual(@as(usize, 1), un_idx);
-    try std.testing.expect(un_reason == null);
-    var p_apple = try qd.devmatch.parseTargetYaml(std.testing.allocator, unnamed_apple);
-    defer p_apple.deinit(std.testing.allocator);
-    const expected_apple_name = try qd.devmatch.resolveEntryName(std.testing.allocator, &p_apple, unnamed_apple);
-    defer std.testing.allocator.free(expected_apple_name);
-    try std.testing.expect(std.mem.startsWith(u8, expected_apple_name, "unnamed-"));
-    try std.testing.expect(expected_apple_name.len == "unnamed-".len + 8);
+    try std.testing.expect(nb_reason == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "UnexpectedRecipeName") != null);
 
-    // n03: the ABI names unnamed entries with the same derived `unnamed-<8 hex>`, so a second
-    // document declaring that exact name is refused as DuplicateEntry carrying the derived name.
-    const same_name_doc = try std.fmt.allocPrint(std.testing.allocator, "recipe:\n  name: {s}\ntarget:\n  vendor: apple\n", .{expected_apple_name});
-    defer std.testing.allocator.free(same_name_doc);
-    const dn_docs = [_][*]const u8{ unnamed_apple.ptr, same_name_doc.ptr };
-    const dn_lens = [_]usize{ unnamed_apple.len, same_name_doc.len };
-    var dn_idx: usize = 0;
-    var dn_reason: ?[*:0]u8 = null;
+    const top_name_buf = "name: root\nrecipe:\n  schema: 2\ntarget:\n  vendor: apple\n";
+    const tn_docs = [_][*]const u8{top_name_buf.ptr};
+    const tn_lens = [_]usize{top_name_buf.len};
+    var tn_idx: usize = 0;
+    var tn_reason: ?[*:0]u8 = null;
     try std.testing.expectEqual(
-        @as(c_int, @intFromEnum(qd.c_abi.Status.invalid_arg)),
-        qd.c_abi.qs_device_select_yaml(handle, &dn_docs, &dn_lens, dn_docs.len, &dn_idx, &dn_reason),
+        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        qd.c_abi.qs_device_select_yaml(handle, &tn_docs, &tn_lens, 1, &tn_idx, &tn_reason),
     );
-    const dn_text = std.mem.span(dn_reason.?);
-    defer qd.c_abi.qs_device_free_string(dn_reason);
-    try std.testing.expect(std.mem.indexOf(u8, dn_text, "DuplicateEntry") != null);
-    try std.testing.expect(std.mem.indexOf(u8, dn_text, expected_apple_name) != null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "UnknownRootKey") != null);
+
+    const fb_buf = "recipe:\n  schema: 2\n  fallback: root\ntarget:\n  vendor: apple\n";
+    const fb_docs = [_][*]const u8{fb_buf.ptr};
+    const fb_lens = [_]usize{fb_buf.len};
+    var fb_idx: usize = 0;
+    var fb_reason: ?[*:0]u8 = null;
+    try std.testing.expectEqual(
+        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        qd.c_abi.qs_device_select_yaml(handle, &fb_docs, &fb_lens, 1, &fb_idx, &fb_reason),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "UnknownRecipeKey") != null);
 
     // YAML-class R03/R04: inline `recipe:` flow maps and scalars are refused with parse error;
     // a comment after `recipe:` stays accepted.
-    const flow_recipe = "recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n  endpoint: metal\n";
+    const flow_recipe = "recipe: {schema: 2}\ntarget:\n  vendor: apple\n  endpoint: metal\n";
     const fr_docs = [_][*]const u8{flow_recipe.ptr};
     const fr_lens = [_]usize{flow_recipe.len};
     var fr_idx: usize = 0;
@@ -743,7 +733,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
         qd.c_abi.qs_device_select_yaml(handle, &sr_docs, &sr_lens, 1, &sr_idx, &sr_reason),
     );
     try std.testing.expect(sr_reason == null);
-    const comment_recipe = "recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n";
+    const comment_recipe = "recipe: # comment\n  schema: 2\ntarget:\n  vendor: apple\n  endpoint: metal\n";
     const cr_docs = [_][*]const u8{comment_recipe.ptr};
     const cr_lens = [_]usize{comment_recipe.len};
     var cr_idx: usize = 0;
@@ -2697,7 +2687,7 @@ test "c_abi last_error: qs_device_select_yaml clears on success and sets error o
     };
     defer qd.c_abi.qs_device_free(h);
 
-    const match_doc = "recipe:\n  name: a\ntarget:\n  vendor: apple\n";
+    const match_doc = "recipe:\n  schema: 2\ntarget:\n  vendor: apple\n";
     const docs = [_][*]const u8{match_doc.ptr};
     const lens = [_]usize{match_doc.len};
     var idx: usize = 0;
@@ -2716,8 +2706,8 @@ test "c_abi last_error: qs_device_select_yaml clears on success and sets error o
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_select_yaml") != null);
 
-    const conflict_a = "recipe:\n  name: a\ntarget:\n  vendor: apple\n  os: macos\n";
-    const conflict_b = "recipe:\n  name: b\ntarget:\n  vendor: apple\n  arch: arm64\n";
+    const conflict_a = "recipe:\n  schema: 2\ntarget:\n  vendor: apple\n  os: macos\n";
+    const conflict_b = "recipe:\n  schema: 2\ntarget:\n  vendor: apple\n  arch: arm64\n";
     const cf_docs = [_][*]const u8{ conflict_a.ptr, conflict_b.ptr };
     const cf_lens = [_]usize{ conflict_a.len, conflict_b.len };
     seedStaleError();
@@ -2736,7 +2726,7 @@ test "c_abi last_error: qs_device_select_yaml clears on success and sets error o
     try std.testing.expectEqualStrings("", lastErrSlice());
 
     // R08: an inline `target: {...}` map is refused with parse_err and the inline-target message.
-    const flow_target = "recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n";
+    const flow_target = "recipe:\n  schema: 2\ntarget: {vendor: apple, gpu_family: apple10}\n";
     const ft_docs = [_][*]const u8{flow_target.ptr};
     const ft_lens = [_]usize{flow_target.len};
     seedStaleError();
@@ -5242,31 +5232,22 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         try testing.expectEqual(@as(u32, 80), ultra_host.host_profile.gpu_cores);
         try testing.expectEqual(qd.Origin.host, ultra_host.host_profile.getOrigin(.gpu_cores));
 
-        const shipped_m5_ultra_target =
-            \\recipe:
-            \\  name: m5-ultra-512
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\  os: macos
-            \\  arch: arm64
-            \\  gpu_family: apple10
-            \\  endpoint: metal
-            \\  memory_gb: 512
-            \\  gpu_cores: 80
-            \\  unified_memory: true
-            \\  required_features: [metal4, nax_int8, nax_bf16]
-            \\
-        ;
-        var set = try qd.recipes.loadRecipesFromBuffers(a, &.{shipped_m5_ultra_target}, null);
+        // Load the actual schema-2 fixture chain (including `chip: "Apple M5 Ultra"`, `gpu_cores: 80`,
+        // `memory_gb: 512`, `simdgroup_matrix`, and NAX features) from disk so changes to the target
+        // file are exercised directly against a probe-shaped profile (#826 S1c F1).
+        const v2_dir = if (std.Io.Dir.cwd().statFile(testing.io, "packages/quickdevice/src/fixtures/recipes/metal/m5-ultra-512.yaml", .{})) |_|
+            "packages/quickdevice/src/fixtures/recipes/metal"
+        else |_|
+            "src/fixtures/recipes/metal";
+        var set = try qd.loadRecipes(a, testing.io, &.{v2_dir}, "serve", null);
         defer set.deinit(a);
         var sel = try qd.selectChain(a, &set, &ultra_host.host_profile, "metal", null, null, null);
         defer sel.deinit(a);
         try testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
-        try testing.expectEqual(@as(usize, 1), sel.chain.len);
-        try testing.expectEqualStrings("m5-ultra-512", set.recipes[sel.chain[0]].name);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("metal/m5-ultra-512", set.recipes[sel.chain[sel.chain.len - 1]].name);
 
-        // With 40 GPU cores (M5 Max), the 80-core M5 Ultra target does NOT match.
+        // With 40 GPU cores (M5 Max), the 80-core M5 Ultra target does NOT match (falls back to apple-nax).
         ultra_obs.gpu_cores = 40;
         var max_host = try qd.probe.buildMacOsHostProbe(
             a,
@@ -5281,11 +5262,14 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         try testing.expectEqual(@as(u32, 40), max_host.host_profile.gpu_cores);
         var sel_max = try qd.selectChain(a, &set, &max_host.host_profile, "metal", null, null, null);
         defer sel_max.deinit(a);
-        try testing.expectEqual(qd.recipes.ChainRule.none, sel_max.rule);
+        try testing.expectEqual(qd.recipes.ChainRule.matched, sel_max.rule);
+        try testing.expectEqual(@as(usize, 2), sel_max.chain.len);
+        try testing.expectEqualStrings("metal/apple-nax", set.recipes[sel_max.chain[sel_max.chain.len - 1]].name);
     }
 
-    // 2. F4: C ABI `qs_device_select_yaml` routes through `loadRecipesFromBuffers` + `selectChain`,
-    //    supporting schema-2 `extends:` chains and refusing unattested NAX features on declared profiles.
+    // 2. F4 + B1: C ABI `qs_device_select_yaml` routes through `loadRecipesFromBuffers` + `selectChain`
+    //    using the single schema-2 grammar (`buffer/<n>` identity, refusing `recipe.name` and `extends:`,
+    //    and refusing unattested NAX features on declared profiles).
     {
         const declared_m5 =
             \\schema_version: 1
@@ -5301,32 +5285,10 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         const h = qd.c_abi.qs_device_load_yaml(declared_m5.ptr, declared_m5.len).?;
         defer qd.c_abi.qs_device_free(h);
 
-        const base_v2 =
-            \\recipe:
-            \\  name: apple-metal
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\  endpoint: metal
-            \\
-        ;
-        const child_v2 =
-            \\recipe:
-            \\  name: apple-simd
-            \\  schema: 2
-            \\  extends: apple-metal
-            \\target:
-            \\  vendor: apple
-            \\  endpoint: metal
-            \\  gpu_family: apple10
-            \\  required_features: [simdgroup_matrix]
-            \\
-        ;
+        // Single-recipe selection: unattested NAX recipe does not match a declared profile.
         const nax_v2 =
             \\recipe:
-            \\  name: apple-nax
             \\  schema: 2
-            \\  extends: apple-simd
             \\target:
             \\  vendor: apple
             \\  endpoint: metal
@@ -5334,14 +5296,40 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
             \\  required_features: [simdgroup_matrix, metal4, nax_int8]
             \\
         ;
-        const docs = [_][*]const u8{ base_v2.ptr, child_v2.ptr, nax_v2.ptr };
-        const lens = [_]usize{ base_v2.len, child_v2.len, nax_v2.len };
+        const nax_docs = [_][*]const u8{nax_v2.ptr};
+        const nax_lens = [_]usize{nax_v2.len};
+        var nax_idx: usize = 0;
+        var nax_reason: ?[*:0]u8 = null;
+        try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_select_yaml(h, &nax_docs, &nax_lens, 1, &nax_idx, &nax_reason));
+        defer if (nax_reason != null) qd.c_abi.qs_device_free_string(nax_reason);
+        try testing.expectEqual(std.math.maxInt(usize), nax_idx);
+        try testing.expect(nax_reason != null);
+
+        // Disjoint single-recipe buffers select the matching non-NAX Apple recipe (`buffer/1`).
+        const amd_v2 =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: amd
+            \\  endpoint: rdna4
+            \\
+        ;
+        const apple_v2 =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\  endpoint: metal
+            \\  gpu_family: apple10
+            \\  required_features: [simdgroup_matrix]
+            \\
+        ;
+        const docs = [_][*]const u8{ amd_v2.ptr, apple_v2.ptr };
+        const lens = [_]usize{ amd_v2.len, apple_v2.len };
         var idx: usize = 0;
         var reason: ?[*:0]u8 = null;
         try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_select_yaml(h, &docs, &lens, docs.len, &idx, &reason));
         defer if (reason != null) qd.c_abi.qs_device_free_string(reason);
-        // `apple-nax` (index 2) is rejected because `nax_int8`/`metal4` are declared, not probed;
-        // `apple-simd` (index 1) wins via `extends:` chain.
         try testing.expectEqual(@as(usize, 1), idx);
         try testing.expect(reason == null);
     }

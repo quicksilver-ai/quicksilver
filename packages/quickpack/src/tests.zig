@@ -2844,6 +2844,113 @@ test "VL-E1 R21 + #366/#826 S1c/S1d: elevating ./quickdevice.yaml refused, narro
         try std.testing.expectEqualStrings("rdna4", pick.backend);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "[1] cuda (default)") != null);
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), "[2] rdna4") != null);
+
+        // 5. #955 B2: two GPUs sharing one backend ("cuda") — picking the second GPU must
+        //    resolve THIS run to the second GPU both when HOME is unset (with a save warning)
+        //    and when HOME is set (persisting for subsequent non-TTY runs).
+        const ep_cuda = [_][]const u8{"cuda"};
+        const prov_cuda = [_][]const u8{"cuda"};
+        var g0 = qd.DeviceProfile{
+            .device_id = "0000:01:00.0",
+            .chip = "NVIDIA GeForce RTX 3090",
+            .vendor = .nvidia,
+            .gpu_family = "sm86",
+            .endpoints = &ep_cuda,
+        };
+        g0.provenance.device_id = .host;
+        g0.provenance.chip = .host;
+        g0.provenance.vendor = .host;
+        g0.provenance.gpu_family = .host;
+        var g1 = qd.DeviceProfile{
+            .device_id = "0000:02:00.0",
+            .chip = "NVIDIA GeForce RTX 5090",
+            .vendor = .nvidia,
+            .gpu_family = "sm120",
+            .endpoints = &ep_cuda,
+        };
+        g1.provenance.device_id = .host;
+        g1.provenance.chip = .host;
+        g1.provenance.vendor = .host;
+        g1.provenance.gpu_family = .host;
+        var gpus = [_]qd.probe.ProbedGpu{
+            .{ .id = "0000:01:00.0", .profile = g0, .endpoints = &ep_cuda },
+            .{ .id = "0000:02:00.0", .profile = g1, .endpoints = &ep_cuda },
+        };
+        const synth_host: qd.probe.HostProbe = .{ .gpus = &gpus };
+
+        // 5a. HOME unset: warns about save failure, still resolves to the 2nd GPU.
+        {
+            var r_pick = std.Io.Reader.fixed("2\n");
+            var w_pick: std.Io.Writer.Allocating = .init(alloc);
+            defer w_pick.deinit();
+            var ch: qd.BackendChoicePrompt = .{};
+            defer ch.deinit(alloc);
+            var res = try recipe.resolveDeviceInteractiveAlloc(alloc, std.testing.io, .{
+                .project_dir = ".",
+                .home_dir = null,
+                .provided = &prov_cuda,
+                .synthetic_host = &synth_host,
+            }, &r_pick, &w_pick.writer, true, &ch);
+            defer res.deinit(alloc);
+            try std.testing.expectEqualStrings("0000:02:00.0", res.device_id);
+            try std.testing.expectEqualStrings("NVIDIA GeForce RTX 5090", res.profile.chip);
+            try std.testing.expectEqualStrings("cuda", res.backend);
+            try std.testing.expect(std.mem.indexOf(u8, w_pick.written(), "warning: could not save backend choice") != null);
+        }
+
+        // 5b. HOME set: saves choice without warning, resolves THIS run AND next non-TTY run to 2nd GPU.
+        {
+            var home_tmp = std.testing.tmpDir(.{});
+            defer home_tmp.cleanup();
+            const home_abs = try home_tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+            defer alloc.free(home_abs);
+
+            var r_pick = std.Io.Reader.fixed("2\n");
+            var w_pick: std.Io.Writer.Allocating = .init(alloc);
+            defer w_pick.deinit();
+            var ch: qd.BackendChoicePrompt = .{};
+            defer ch.deinit(alloc);
+            var res = try recipe.resolveDeviceInteractiveAlloc(alloc, std.testing.io, .{
+                .project_dir = ".",
+                .home_dir = home_abs,
+                .provided = &prov_cuda,
+                .synthetic_host = &synth_host,
+            }, &r_pick, &w_pick.writer, true, &ch);
+            defer res.deinit(alloc);
+            try std.testing.expectEqualStrings("0000:02:00.0", res.device_id);
+            try std.testing.expectEqualStrings("NVIDIA GeForce RTX 5090", res.profile.chip);
+            try std.testing.expectEqualStrings("cuda", res.backend);
+            try std.testing.expect(std.mem.indexOf(u8, w_pick.written(), "warning: could not save backend choice") == null);
+
+            // Subsequent non-TTY run uses the persisted choice for the 2nd GPU.
+            var ch2: qd.BackendChoicePrompt = .{};
+            defer ch2.deinit(alloc);
+            var res2 = try recipe.resolveDeviceInteractiveAlloc(alloc, std.testing.io, .{
+                .project_dir = ".",
+                .home_dir = home_abs,
+                .provided = &prov_cuda,
+                .synthetic_host = &synth_host,
+            }, null, null, false, &ch2);
+            defer res2.deinit(alloc);
+            try std.testing.expectEqualStrings("0000:02:00.0", res2.device_id);
+            try std.testing.expectEqualStrings("NVIDIA GeForce RTX 5090", res2.profile.chip);
+            try std.testing.expectEqualStrings("cuda", res2.backend);
+        }
+
+        // 5c. EOF on TTY must refuse with BackendChoiceNeeded (never silently pick).
+        {
+            var r_eof = std.Io.Reader.fixed("");
+            var w_eof: std.Io.Writer.Allocating = .init(alloc);
+            defer w_eof.deinit();
+            var ch: qd.BackendChoicePrompt = .{};
+            defer ch.deinit(alloc);
+            try std.testing.expectError(error.BackendChoiceNeeded, recipe.resolveDeviceInteractiveAlloc(alloc, std.testing.io, .{
+                .project_dir = ".",
+                .home_dir = null,
+                .provided = &prov_cuda,
+                .synthetic_host = &synth_host,
+            }, &r_eof, &w_eof.writer, true, &ch));
+        }
     }
 }
 

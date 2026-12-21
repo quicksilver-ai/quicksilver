@@ -2015,13 +2015,6 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdCheck" },
-                .name = "typed",
-                .count = 1,
-                .reason = "CLI --file / positional profile path",
-                .remover = "none: audited typed source",
-            },
-            .{
                 .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdDeclare" },
                 .name = "output",
                 .count = 1,
@@ -2085,7 +2078,7 @@ pub const rows = [_]Row{
                 .remover = "none: audited home_config choice read",
             },
             .{
-                .site = .{ .path = "packages/quickdevice/src/recipes.zig", .decl = "loadRecipes" },
+                .site = .{ .path = "packages/quickdevice/src/recipes.zig", .decl = "loadRecipesWithDetail" },
                 .name = "typed",
                 .count = 2,
                 .reason = "caller-supplied recipe directories and YAML files (#826)",

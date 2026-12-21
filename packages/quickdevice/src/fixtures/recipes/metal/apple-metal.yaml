@@ -1,0 +1,9 @@
+recipe:
+  schema: 2
+  description: "Apple Silicon Metal baseline recipe (schema 2 fixture)"
+
+target:
+  vendor: apple
+  os: macos
+  arch: arm64
+  required_features: [simdgroup_matrix]

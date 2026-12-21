@@ -1,7 +1,11 @@
 import itertools, json, os, subprocess, tempfile
 cli = os.path.abspath('./zig-out/bin/quickdevice')
-recipes = ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml',
-           '../../recipes/rdna4-gfx1201.yaml', '../../recipes/m5-ultra-512.yaml']
+recipes = [
+    'src/fixtures/recipes/metal/apple-metal.yaml',
+    'src/fixtures/recipes/metal/apple-nax.yaml',
+    'src/fixtures/recipes/rdna4/rdna4-gfx1201.yaml',
+    'src/fixtures/recipes/metal/m5-ultra-512.yaml',
+]
 
 live_prof = json.loads(subprocess.check_output([cli, 'probe', '--no-overlay', '--json']))
 live_prov = live_prof.get('provenance', {})
@@ -21,10 +25,10 @@ live_has_nax = (
 )
 
 expected_chain = {
-    'apple10': ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml'] if live_has_nax else ['recipes/apple-metal.yaml'],
-    'apple9': ['recipes/apple-metal.yaml'],
-    'apple-m5-ultra-512': ['recipes/apple-metal.yaml', 'recipes/apple-nax.yaml', '../../recipes/m5-ultra-512.yaml'] if live_has_nax else ['recipes/apple-metal.yaml'],
-    'gfx1201': ['../../recipes/rdna4-gfx1201.yaml'],
+    'apple10': ['src/fixtures/recipes/metal/apple-metal.yaml', 'src/fixtures/recipes/metal/apple-nax.yaml'] if live_has_nax else ['src/fixtures/recipes/metal/apple-metal.yaml'],
+    'apple9': ['src/fixtures/recipes/metal/apple-metal.yaml'],
+    'apple-m5-ultra-512': ['src/fixtures/recipes/metal/apple-metal.yaml', 'src/fixtures/recipes/metal/apple-nax.yaml', 'src/fixtures/recipes/metal/m5-ultra-512.yaml'] if live_has_nax else ['src/fixtures/recipes/metal/apple-metal.yaml'],
+    'gfx1201': ['src/fixtures/recipes/rdna4/rdna4-gfx1201.yaml'],
     'unknown': [],
 }
 ref_output = {}
@@ -56,7 +60,7 @@ with tempfile.TemporaryDirectory() as work:
         return os.path.join(work, name)
 
     with open(path('floor.yaml'), 'w') as f:
-        f.write('target:\n  memory_gb: 32\n')
+        f.write('recipe:\n  schema: 2\ntarget:\n  memory_gb: 32\n')
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/gfx1201.yaml', '--json',
                              '--recipe', path('floor.yaml')], stdout=subprocess.PIPE)
     assert result.returncode == 0, result
@@ -67,14 +71,44 @@ with tempfile.TemporaryDirectory() as work:
 
     # #826 Acceptance: with --no-metal, declared apple10.yaml never matches attested apple-nax.
     nomtl = subprocess.run([cli, 'check', '--no-metal', '--file', 'src/fixtures/apple10.yaml', '--json',
-                            '--recipe', 'recipes/apple-metal.yaml', '--recipe', 'recipes/apple-nax.yaml'],
+                            '--recipe', 'src/fixtures/recipes/metal/apple-metal.yaml',
+                            '--recipe', 'src/fixtures/recipes/metal/apple-nax.yaml'],
                            stdout=subprocess.PIPE)
     assert nomtl.returncode == 0, nomtl
     nomtl_dec = json.loads(nomtl.stdout)
-    assert [d['recipe'] for d in nomtl_dec if d['matched']] == ['recipes/apple-metal.yaml'], nomtl_dec
+    assert [d['recipe'] for d in nomtl_dec if d['matched']] == ['src/fixtures/recipes/metal/apple-metal.yaml'], nomtl_dec
+
+    # #826 S1c B1: name-free recipes/metal/{default,apple10,apple10-m5-ultra-512}.yaml layout
+    # resolves path-derived identity and extends:, while recipe.name is refused with UnexpectedRecipeName.
+    metal_dir = path('recipes/metal')
+    os.makedirs(metal_dir, exist_ok=True)
+    with open(os.path.join(metal_dir, 'default.yaml'), 'w') as f:
+        f.write('recipe:\n  schema: 2\ntarget:\n  vendor: apple\n  os: macos\n  arch: arm64\n')
+    with open(os.path.join(metal_dir, 'apple10.yaml'), 'w') as f:
+        f.write('recipe:\n  schema: 2\n  extends: default\ntarget:\n  vendor: apple\n  os: macos\n  arch: arm64\n  gpu_family: apple10\n')
+    with open(os.path.join(metal_dir, 'apple10-m5-ultra-512.yaml'), 'w') as f:
+        f.write('recipe:\n  schema: 2\n  extends: apple10\ntarget:\n  vendor: apple\n  os: macos\n  arch: arm64\n  gpu_family: apple10\n  memory_gb: 512\n')
+    s5_res = subprocess.run([
+        cli, 'check', '--no-metal', '--file', 'src/fixtures/apple-m5-ultra-512.yaml', '--json',
+        '--recipe', os.path.join(metal_dir, 'apple10-m5-ultra-512.yaml'),
+        '--recipe', os.path.join(metal_dir, 'default.yaml'),
+        '--recipe', os.path.join(metal_dir, 'apple10.yaml'),
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert s5_res.returncode == 0, (s5_res.returncode, s5_res.stdout, s5_res.stderr)
+    s5_dec = json.loads(s5_res.stdout)
+    assert [d['name'] for d in s5_dec if d['matched']] == [
+        'metal/default', 'metal/apple10', 'metal/apple10-m5-ultra-512'
+    ], s5_dec
+
+    with open(path('has-name.yaml'), 'w') as f:
+        f.write('recipe:\n  name: bad\n  schema: 2\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+    bad_name_res = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
+                                   '--recipe', path('has-name.yaml')],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert bad_name_res.returncode == 1 and b'UnexpectedRecipeName' in bad_name_res.stderr, bad_name_res.stderr
 
     with open(path('glob.yaml'), 'w') as f:
-        f.write('target:\n  gpu_family: "gfx120*"\n')
+        f.write('recipe:\n  schema: 2\ntarget:\n  gpu_family: "gfx120*"\n')
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/gfx1201.yaml',
                              '--recipe', path('glob.yaml')], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert result.returncode == 1, result
@@ -82,9 +116,9 @@ with tempfile.TemporaryDirectory() as work:
     # M15: two off-chain recipes that can accept the same device are refused with exit 1
     # naming both (kills a check that ignores seal errors).
     with open(path('agree-a.yaml'), 'w') as f:
-        f.write('recipe:\n  name: agree-a\ntarget:\n  vendor: apple\n  os: macos\n')
+        f.write('recipe:\n  schema: 2\ntarget:\n  vendor: apple\n  os: macos\n')
     with open(path('agree-b.yaml'), 'w') as f:
-        f.write('recipe:\n  name: agree-b\ntarget:\n  vendor: apple\n  arch: arm64\n')
+        f.write('recipe:\n  schema: 2\ntarget:\n  vendor: apple\n  arch: arm64\n')
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
                              '--recipe', path('agree-a.yaml'), '--recipe', path('agree-b.yaml')],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -95,7 +129,7 @@ with tempfile.TemporaryDirectory() as work:
     # M16: `check --endpoint cpu` on apple10 (endpoints [metal, metal4, cpu]) is a no match
     # (kills a check that ignores --endpoint).
     with open(path('metal-only.yaml'), 'w') as f:
-        f.write('recipe:\n  name: metal-only\ntarget:\n  endpoint: metal\n')
+        f.write('recipe:\n  schema: 2\ntarget:\n  endpoint: metal\n')
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
                              '--endpoint', 'cpu', '--recipe', path('metal-only.yaml')],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -111,7 +145,7 @@ with tempfile.TemporaryDirectory() as work:
 
     # A target-less recipe is refused with exit 1.
     with open(path('targetless.yaml'), 'w') as f:
-        f.write('recipe:\n  name: targetless\nenv:\n  TILE: "16"\n')
+        f.write('recipe:\n  schema: 2\n')
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
                              '--recipe', path('targetless.yaml')],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -119,7 +153,7 @@ with tempfile.TemporaryDirectory() as work:
 
     # Inline `recipe:` flow maps/scalars are refused; a comment after `recipe:` stays accepted.
     with open(path('recipe-flow.yaml'), 'w') as f:
-        f.write('recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+        f.write('recipe: {schema: 2}\ntarget:\n  vendor: apple\n  endpoint: metal\n')
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
                              '--recipe', path('recipe-flow.yaml')],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -131,16 +165,16 @@ with tempfile.TemporaryDirectory() as work:
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert result.returncode == 1 and b'InvalidYaml' in result.stderr, result.stderr
     with open(path('recipe-comment.yaml'), 'w') as f:
-        f.write('recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+        f.write('recipe: # comment\n  schema: 2\ntarget:\n  vendor: apple\n  endpoint: metal\n')
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
                              '--json', '--recipe', path('recipe-comment.yaml')],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert result.returncode == 0, result.stderr
     decision = json.loads(result.stdout)
-    assert decision['name'] == 'kid' and decision['matched'] is True and decision['selected'] is True, decision
+    assert decision['name'] == 'metal/recipe-comment' and decision['matched'] is True and decision['selected'] is True, decision
     # R08: an inline `target: {...}` map is refused with the inline-target message.
     with open(path('target-flow.yaml'), 'w') as f:
-        f.write('recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n')
+        f.write('recipe:\n  schema: 2\ntarget: {vendor: apple, gpu_family: apple10}\n')
     result = subprocess.run([cli, 'check', '--file', 'src/fixtures/apple10.yaml',
                              '--recipe', path('target-flow.yaml')],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)

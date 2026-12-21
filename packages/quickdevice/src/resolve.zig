@@ -58,6 +58,10 @@ pub const ResolveOptions = struct {
     probe_options: probe.ProbeOptions = .{},
     /// Optional pre-built multi-device probe for deterministic headless tests.
     synthetic_host: ?*const probe.HostProbe = null,
+    /// Optional in-memory device/backend selection (e.g. just picked by an interactive CLI prompt)
+    /// applied directly as the saved choice for this resolution even when `HOME` is unset or
+    /// persisting to disk fails (#826 S1d).
+    selected_choice: ?SavedChoice = null,
 };
 
 pub const DeviceResolution = struct {
@@ -273,13 +277,21 @@ pub fn resolveDevice(
 
     var saved_opt: ?SavedChoice = null;
     defer if (saved_opt) |*s| s.deinit(allocator);
-    if (opts.project_dir) |proj| {
-        if (opts.home_dir) |home| {
-            if (home.len > 0) {
-                saved_opt = try loadBackendChoice(allocator, io_opt, home, proj, opts.warn_malformed_choice);
+    if (opts.selected_choice == null) {
+        if (opts.project_dir) |proj| {
+            if (opts.home_dir) |home| {
+                if (home.len > 0) {
+                    saved_opt = try loadBackendChoice(allocator, io_opt, home, proj, opts.warn_malformed_choice);
+                }
             }
         }
     }
+    const effective_saved: ?*const SavedChoice = if (opts.selected_choice) |*sc|
+        sc
+    else if (saved_opt) |*s|
+        s
+    else
+        null;
 
     // Build zero-I/O `HostProbeView` for `devmatch.resolveBackend`.
     const gpu_views = try allocator.alloc(devmatch.ProbeDeviceView, host.gpus.len);
@@ -299,7 +311,7 @@ pub fn resolveDevice(
     const pure = try devmatch.resolveBackend(
         allocator,
         host_view,
-        if (saved_opt) |*s| s else null,
+        effective_saved,
         declared_prof,
         .{
             .explicit_endpoint = opts.explicit_endpoint,

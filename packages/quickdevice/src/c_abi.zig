@@ -205,9 +205,7 @@ fn implLoadFile(path_z: ?[*:0]const u8) AbiError!*QsDeviceHandle {
     var diag: yaml.ProfileDiagnostic = .{};
     const p = probe.readCompleteProfileFile(alloc, path, &diag) catch |err| switch (err) {
         error.ProjectOverlayNotCompleteProfile => {
-            const msg = probe.projectOverlayNotCompleteProfileMsg(alloc) catch "project overlay is not a complete profile";
-            defer if (!std.mem.eql(u8, msg, "project overlay is not a complete profile")) alloc.free(msg);
-            Err.setFmt("qs_device_load_file: {s}", .{msg});
+            Err.setFmt("qs_device_load_file: {s}", .{probe.project_overlay_not_complete_profile_msg});
             return error.ParseErr;
         },
         error.OutOfMemory => {
@@ -526,20 +524,43 @@ fn implSelectYaml(
             Err.setFmt("qs_device_select_yaml: {s}", .{text});
             return error.InvalidArg;
         },
+        error.ExtendsRequiresPath => {
+            Err.set("qs_device_select_yaml: ExtendsRequiresPath (extends needs a recipe path; use file-based loading)");
+            return error.ParseErr;
+        },
+        error.UnexpectedRecipeName => {
+            Err.set("qs_device_select_yaml: UnexpectedRecipeName (recipe.name is forbidden in schema 2; identity is buffer/<n>)");
+            return error.ParseErr;
+        },
+        error.MissingTargetSection, error.MissingTarget => {
+            Err.set("qs_device_select_yaml: MissingTarget (no target: section; inline target maps are not supported)");
+            return error.ParseErr;
+        },
         else => {
-            if (err == error.MissingTarget) {
-                Err.set("qs_device_select_yaml: MissingTarget (no target: section; inline target maps are not supported)");
-            } else {
-                Err.setFmt("qs_device_select_yaml: {s}", .{@errorName(err)});
-            }
+            Err.setFmt("qs_device_select_yaml: {s}", .{@errorName(err)});
             return error.ParseErr;
         },
     };
     defer set.deinit(alloc);
 
-    var sel = recipes_mod.selectChain(alloc, &set, &h.profile, null, null, null, null) catch {
-        Err.set("qs_device_select_yaml: out of memory");
-        return error.OutOfMemory;
+    var sel_diag: recipes_mod.SelectDiagnostic = .{};
+    var sel = recipes_mod.selectChain(alloc, &set, &h.profile, null, null, null, &sel_diag) catch |err| switch (err) {
+        error.OutOfMemory => {
+            Err.set("qs_device_select_yaml: out of memory");
+            return error.OutOfMemory;
+        },
+        error.RecipeNotFound,
+        error.AmbiguousRecipeName,
+        error.VariantNotFound,
+        error.AttestedFeatureNotObserved,
+        => {
+            if (sel_diag.message().len > 0) {
+                Err.setFmt("qs_device_select_yaml: {s}", .{sel_diag.message()});
+            } else {
+                Err.setFmt("qs_device_select_yaml: {s}", .{@errorName(err)});
+            }
+            return error.InvalidArg;
+        },
     };
     defer sel.deinit(alloc);
 

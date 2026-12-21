@@ -1233,13 +1233,9 @@ pub fn readCompleteProfileFile(
     return yaml.parseCompleteProfile(allocator, raw, diag);
 }
 
-pub fn projectOverlayNotCompleteProfileMsg(allocator: Allocator) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(
-        allocator,
-        "{s} is a narrowing project overlay, not a complete device profile; pass a profile under another name (for example device.yaml)",
-        .{project_overlay_name},
-    );
-}
+pub const project_overlay_not_complete_profile_msg: []const u8 =
+    project_overlay_name ++
+    " is a narrowing project overlay, not a complete device profile; pass a profile under another name (for example device.yaml)";
 
 pub fn projectOverlayRepairHint(allocator: Allocator) Allocator.Error![]u8 {
     return std.fmt.allocPrint(

@@ -45,11 +45,8 @@ static uint32_t read_gpu_core_count_matching(CFMutableDictionaryRef match) {
 }
 
 static uint32_t read_gpu_core_count(uint64_t registry_id) {
-    if (registry_id != 0u) {
-        uint32_t c = read_gpu_core_count_matching(IORegistryEntryIDMatching(registry_id));
-        if (c > 0) return c;
-    }
-    return read_gpu_core_count_matching(IOServiceMatching("IOAccelerator"));
+    if (registry_id == 0u) return 0u;
+    return read_gpu_core_count_matching(IORegistryEntryIDMatching(registry_id));
 }
 
 static int parse_u32_component(const char** p, uint32_t* out_val) {

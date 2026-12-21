@@ -170,6 +170,10 @@ pub fn readChoice(
 
         const raw_line = reader.takeDelimiter('\n') catch |err| switch (err) {
             error.StreamTooLong => {
+                _ = reader.discardDelimiterInclusive('\n') catch |derr| switch (derr) {
+                    error.EndOfStream => return error.EndOfStream,
+                    else => return error.ReadFailed,
+                };
                 writer.writeAll("Input too long; enter a choice number.\n") catch return error.WriteFailed;
                 continue;
             },
