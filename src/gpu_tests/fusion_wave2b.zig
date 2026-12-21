@@ -1216,3 +1216,166 @@ test "gpu: wave2 family7 TableLookupGateCore HINT4XL lookup+gate parity (1 KGDAG
     ref.ds41EngramHint4xlLookupGate(rec_sl, rids_sl, b_x.sliceAs(u16, l_rows * hc * d_dim).?, qkw_sl, lut_sl, want, l_rows, hc, d_dim, n_slots, table_rows, width, eps);
     try expectBf16UlpLe(want, out_t.buf.sliceAs(u16, l_rows * hc * d_dim).?, 1);
 }
+
+test "gpu: wave2b families 4-7 fail-closed InvalidShape probes (PROBE-A, PROBE-B, all kernel family limits)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    try requireNax(ctx.dev.info, "wave2b families 4-7 fail-closed InvalidShape probes");
+
+    // ── PROBE-A turned around (MoeRouterScatterCore router limits) ───────
+    {
+        const m_rows: usize = 4;
+        const n_exp_over: usize = 520; // > MOE_MAX_EXPERTS (512)
+        const top_k: usize = 8;
+        const tot_assign = m_rows * top_k;
+
+        var b_probs = try ctx.allocBuffer(m_rows * n_exp_over * 2);
+        defer b_probs.deinit();
+        var b_bias = try ctx.allocBuffer(n_exp_over * 4);
+        defer b_bias.deinit();
+        var b_eo = try ctx.allocBuffer((n_exp_over + 1) * 4);
+        defer b_eo.deinit();
+        var b_u32 = try ctx.allocBuffer(tot_assign * 4);
+        defer b_u32.deinit();
+        var b_f32 = try ctx.allocBuffer(tot_assign * 4);
+        defer b_f32.deinit();
+
+        const t_probs = try b_probs.asTensor(&.{ @intCast(m_rows), @intCast(n_exp_over) }, .bfloat16);
+        const t_bias = try b_bias.asTensor(&.{@intCast(n_exp_over)}, .float32);
+        const t_eo = try b_eo.asTensor(&.{@intCast(n_exp_over + 1)}, .uint32);
+        const t_u32 = try b_u32.asTensor(&.{@intCast(tot_assign)}, .uint32);
+        const t_f32 = try b_f32.asTensor(&.{@intCast(tot_assign)}, .float32);
+
+        var out_tss = try GuardedOutTensor.init(&ctx, &.{ @intCast(m_rows), @intCast(top_k) }, .uint32);
+        defer out_tss.deinit();
+        @memset(out_tss.buf.sliceAs(u32, tot_assign).?, 0xDEADBEEF);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        // E=520 > 512 (PROBE-A), top_k=17 > 16, top_k > E, m_rows * top_k u32 overflow
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeQ4MoeTopkCsrPack(&ctx, &enc, t_probs, t_eo, t_u32, t_u32, t_u32, t_f32, out_tss.tensor, t_f32, @intCast(m_rows), @intCast(n_exp_over), @intCast(top_k)));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeQ4MoeTopkCsrPack(&ctx, &enc, t_probs, t_eo, t_u32, t_u32, t_u32, t_f32, out_tss.tensor, t_f32, 1, 64, 17));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeQ4MoeTopkCsrPack(&ctx, &enc, t_probs, t_eo, t_u32, t_u32, t_u32, t_f32, out_tss.tensor, t_f32, 1, 4, 8));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeQ4MoeTopkCsrPack(&ctx, &enc, t_probs, t_eo, t_u32, t_u32, t_u32, t_f32, out_tss.tensor, t_f32, 0x40000000, 64, 4));
+        // DS41 router: E=520, n_group=65 (> 64), E % n_group != 0, topk_group == 0, topk_group > n_group
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41MoeRouterCsr(&ctx, &enc, t_probs, t_bias, t_eo, t_u32, t_u32, t_u32, t_f32, out_tss.tensor, t_f32, @intCast(m_rows), @intCast(n_exp_over), @intCast(top_k), 8, 4, 0, true, true, 1.0));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41MoeRouterCsr(&ctx, &enc, t_probs, t_bias, t_eo, t_u32, t_u32, t_u32, t_f32, out_tss.tensor, t_f32, 4, 64, 4, 65, 4, 0, true, true, 1.0));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41MoeRouterCsr(&ctx, &enc, t_probs, t_bias, t_eo, t_u32, t_u32, t_u32, t_f32, out_tss.tensor, t_f32, 4, 64, 4, 6, 2, 0, true, true, 1.0));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41MoeRouterCsr(&ctx, &enc, t_probs, t_bias, t_eo, t_u32, t_u32, t_u32, t_f32, out_tss.tensor, t_f32, 4, 64, 4, 8, 0, 0, true, true, 1.0));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41MoeRouterCsr(&ctx, &enc, t_probs, t_bias, t_eo, t_u32, t_u32, t_u32, t_f32, out_tss.tensor, t_f32, 4, 64, 4, 8, 9, 0, true, true, 1.0));
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_tss.expectGuardIntact();
+        for (out_tss.buf.sliceAs(u32, tot_assign).?) |v| try std.testing.expectEqual(@as(u32, 0xDEADBEEF), v);
+    }
+
+    // ── PROBE-B turned around (MoeWeightedGatherReduce undersized out / inputs / dtype) ──
+    {
+        const m_rows: usize = 4;
+        const d_dim: usize = 64;
+        const top_k: usize = 4;
+        const tot_assign = m_rows * top_k;
+
+        var b_down = try ctx.allocBuffer(tot_assign * d_dim * 2);
+        defer b_down.deinit();
+        var b_down_small = try ctx.allocBuffer(4 * d_dim * 2);
+        defer b_down_small.deinit();
+        var b_slots = try ctx.allocBuffer(tot_assign * 4);
+        defer b_slots.deinit();
+        var b_slots_small = try ctx.allocBuffer(4 * 4);
+        defer b_slots_small.deinit();
+        var b_wts = try ctx.allocBuffer(tot_assign * 4);
+        defer b_wts.deinit();
+        var b_wts_small = try ctx.allocBuffer(4 * 4);
+        defer b_wts_small.deinit();
+        var b_out_f32 = try ctx.allocBuffer(m_rows * d_dim * 4);
+        defer b_out_f32.deinit();
+
+        const t_down = try b_down.asTensor(&.{ @intCast(tot_assign), @intCast(d_dim) }, .bfloat16);
+        const t_down_small = try b_down_small.asTensor(&.{ 4, @intCast(d_dim) }, .bfloat16);
+        const t_slots = try b_slots.asTensor(&.{ @intCast(m_rows), @intCast(top_k) }, .uint32);
+        const t_slots_small = try b_slots_small.asTensor(&.{4}, .uint32);
+        const t_wts = try b_wts.asTensor(&.{ @intCast(m_rows), @intCast(top_k) }, .float32);
+        const t_wts_small = try b_wts_small.asTensor(&.{4}, .float32);
+        const t_out_f32 = try b_out_f32.asTensor(&.{ @intCast(m_rows), @intCast(d_dim) }, .float32);
+
+        // Exact PROBE-B: m_rows=4, d_dim=64, output declared [1, 64]
+        var out_probe_b = try GuardedOutTensor.init(&ctx, &.{ 1, @intCast(d_dim) }, .bfloat16);
+        defer out_probe_b.deinit();
+        @memset(out_probe_b.buf.sliceAs(u16, d_dim).?, 0x5A5A);
+
+        var out_ok = try GuardedOutTensor.init(&ctx, &.{ @intCast(m_rows), @intCast(d_dim) }, .bfloat16);
+        defer out_ok.deinit();
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeMoeWeightedGatherReduce(&ctx, &enc, t_down, t_slots, t_wts, out_probe_b.tensor, @intCast(m_rows), @intCast(d_dim), @intCast(top_k), @intCast(tot_assign)));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeMoeWeightedGatherReduce(&ctx, &enc, t_down_small, t_slots, t_wts, out_ok.tensor, @intCast(m_rows), @intCast(d_dim), @intCast(top_k), @intCast(tot_assign)));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeMoeWeightedGatherReduce(&ctx, &enc, t_down, t_slots_small, t_wts, out_ok.tensor, @intCast(m_rows), @intCast(d_dim), @intCast(top_k), @intCast(tot_assign)));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeMoeWeightedGatherReduce(&ctx, &enc, t_down, t_slots, t_wts_small, out_ok.tensor, @intCast(m_rows), @intCast(d_dim), @intCast(top_k), @intCast(tot_assign)));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeMoeWeightedGatherReduce(&ctx, &enc, t_down, t_slots, t_wts, t_out_f32, @intCast(m_rows), @intCast(d_dim), @intCast(top_k), @intCast(tot_assign)));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeMoeWeightedGatherReduce(&ctx, &enc, t_down, t_slots, t_wts, out_ok.tensor, 0x40000000, @intCast(d_dim), 4, @intCast(tot_assign)));
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_probe_b.expectGuardIntact();
+        try out_ok.expectGuardIntact();
+        for (out_probe_b.buf.sliceAs(u16, d_dim).?) |v| try std.testing.expectEqual(@as(u16, 0x5A5A), v);
+    }
+
+    // ── Family 4 (RopeSplitCore), Family 6 (SeqPoolConvAttnCore), Family 7 (TableLookupGateCore) ──
+    {
+        var b_bf = try ctx.allocBuffer(65536 * 2);
+        defer b_bf.deinit();
+        var b_u32 = try ctx.allocBuffer(256 * 4);
+        defer b_u32.deinit();
+        var b_i32 = try ctx.allocBuffer(64 * 4);
+        defer b_i32.deinit();
+        var b_f32 = try ctx.allocBuffer(4096 * 4);
+        defer b_f32.deinit();
+        var b_u8 = try ctx.allocBuffer(17 * 148);
+        defer b_u8.deinit();
+        var b_u8_small = try ctx.allocBuffer(16 * 148);
+        defer b_u8_small.deinit();
+        var b_i8 = try ctx.allocBuffer(4096);
+        defer b_i8.deinit();
+        var b_i8_small = try ctx.allocBuffer(2048);
+        defer b_i8_small.deinit();
+
+        const t_bf = try b_bf.asTensor(&.{65536}, .bfloat16);
+        const t_u32 = try b_u32.asTensor(&.{256}, .uint32);
+        const t_i32 = try b_i32.asTensor(&.{64}, .int32);
+        const t_f32 = try b_f32.asTensor(&.{4096}, .float32);
+        const t_u8 = try b_u8.asTensor(&.{ 17 * 148 }, .uint8);
+        const t_u8_small = try b_u8_small.asTensor(&.{ 16 * 148 }, .uint8);
+        const t_i8 = try b_i8.asTensor(&.{4096}, .int8);
+        const t_i8_small = try b_i8_small.asTensor(&.{2048}, .int8);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+
+        // Family 4 (RopeSplitCore): odd dr=63, wrong pos_ids dtype, dst_stride < dn
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41YarnRope1h(&ctx, &enc, t_bf, t_u32, t_f32, t_bf, 4, 63));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41YarnRope1h(&ctx, &enc, t_bf, t_f32, t_f32, t_bf, 4, 64));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41SplitQYarnRope(&ctx, &enc, t_bf, t_u32, t_f32, t_bf, t_bf, 2, 2, 64, 32, 32));
+
+        // Family 6 (SeqPoolConvAttnCore): conv k_conv=9, sdpa head_dim=288 & hq%hkv!=0, mla kvr=544 & dr=160, mean_pool blk_size=0
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeGdnCausalConv1dSilu(&ctx, &enc, t_bf, t_bf, t_bf, t_bf, t_bf, 4, 64, 9, true));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeGdnCausalConv1dSilu(&ctx, &enc, t_bf, t_bf, t_bf, t_bf, t_bf, 4, 64, 1, true));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeQ4MaskedSdpaBf16(&ctx, &enc, t_bf, t_bf, t_bf, t_u8, t_bf, 4, 2, 4, 8, 288, 0.125));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeQ4MaskedSdpaBf16(&ctx, &enc, t_bf, t_bf, t_bf, t_u8, t_bf, 5, 2, 4, 8, 64, 0.125));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41ChunkedMlaAttn(&ctx, &enc, t_bf, t_bf, t_bf, t_bf, t_bf, t_bf, t_i32, t_bf, 2, 4, 0, 0, 8, 544, 64, 4, true, 2, 0.125));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41ChunkedMlaAttn(&ctx, &enc, t_bf, t_bf, t_bf, t_bf, t_bf, t_bf, t_i32, t_bf, 2, 4, 0, 0, 8, 256, 160, 4, true, 2, 0.125));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeQsaMeanPool(&ctx, &enc, t_bf, t_bf, 16, 0, 32, 0, 4));
+
+        // Family 7 (TableLookupGateCore): width=257 (> 256), undersized records, undersized lut, wrong qk_w dtype
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41EngramHint4xlLookupGate(&ctx, &enc, t_u8, t_u32, t_bf, t_f32, t_i8, t_bf, 4, 4, 256, 4, 17, 257, 1e-6));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41EngramHint4xlLookupGate(&ctx, &enc, t_u8_small, t_u32, t_bf, t_f32, t_i8, t_bf, 4, 4, 256, 4, 17, 256, 1e-6));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41EngramHint4xlLookupGate(&ctx, &enc, t_u8, t_u32, t_bf, t_f32, t_i8_small, t_bf, 4, 4, 256, 4, 17, 256, 1e-6));
+        try std.testing.expectError(error.InvalidShape, wave2b.encodeDs41EngramHint4xlLookupGate(&ctx, &enc, t_u8, t_u32, t_bf, t_bf, t_i8, t_bf, 4, 4, 256, 4, 17, 256, 1e-6));
+
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+}

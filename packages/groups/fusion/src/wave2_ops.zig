@@ -16,9 +16,404 @@ const tree = @import("tree.zig");
 
 const w2 = graphs.wave2;
 
-fn ceilDiv(a: u32, b: u32) u32 {
-    return (a + b - 1) / b;
+fn ceilDivPos(a: u32, b: u32) u32 {
+    return ((a - 1) / b) + 1;
 }
+
+pub fn checkedMulU32(a: u32, b: u32) qs.Error!u32 {
+    return std.math.mul(u32, a, b) catch return qs.Error.InvalidShape;
+}
+
+pub fn checkedMul3U32(a: u32, b: u32, c: u32) qs.Error!u32 {
+    return checkedMulU32(try checkedMulU32(a, b), c);
+}
+
+pub fn checkedAddU32(a: u32, b: u32) qs.Error!u32 {
+    return std.math.add(u32, a, b) catch return qs.Error.InvalidShape;
+}
+
+pub fn checkedMulU64(a: u64, b: u64) qs.Error!u64 {
+    return std.math.mul(u64, a, b) catch return qs.Error.InvalidShape;
+}
+
+pub fn checkedMul3U64(a: u64, b: u64, c: u64) qs.Error!u64 {
+    return checkedMulU64(try checkedMulU64(a, b), c);
+}
+
+pub fn checkedAddU64(a: u64, b: u64) qs.Error!u64 {
+    return std.math.add(u64, a, b) catch return qs.Error.InvalidShape;
+}
+
+/// Fail-closed tensor validation for Wave 2 dispatchers: verifies exact `dtype`,
+/// row-contiguous layout, non-null backing storage (when `min_elems > 0`), and
+/// overflow-safe element count `>= min_elems`. Returns `error.InvalidShape` on any mismatch.
+pub fn checkTensor(t: qs.Tensor, expected_dtype: qs.DType, min_elems: u64) qs.Error!void {
+    if (t.dtype != expected_dtype) return qs.Error.InvalidShape;
+    const f = t.facts();
+    const layout = qs.op_contract.layoutOf(f) catch return qs.Error.InvalidShape;
+    if (layout != .row_contiguous) return qs.Error.InvalidShape;
+    const elems = qs.op_contract.checkedElemCount(f) catch return qs.Error.InvalidShape;
+    if (elems < min_elems) return qs.Error.InvalidShape;
+    if (min_elems > 0 and t.mtl_buf == null and t.inline_ptr == null) return qs.Error.InvalidShape;
+}
+
+/// Fail-closed pre-dispatch validators for all 27 Wave 2A KGDAG model-op dispatchers.
+pub const validate = struct {
+    pub fn siluBf16(src: qs.Tensor, dst: qs.Tensor, count: u32, scale: f32) qs.Error!void {
+        if (count == 0 or !std.math.isFinite(scale)) return qs.Error.InvalidShape;
+        try checkTensor(src, .bfloat16, count);
+        try checkTensor(dst, .bfloat16, count);
+    }
+
+    pub fn hcInjActBf16(raw_inj: qs.Tensor, inj_out: qs.Tensor, count: u32, scale: f32) qs.Error!void {
+        if (count == 0 or !std.math.isFinite(scale)) return qs.Error.InvalidShape;
+        try checkTensor(raw_inj, .bfloat16, count);
+        try checkTensor(inj_out, .bfloat16, count);
+    }
+
+    pub fn swigluSplitBf16(gate_up: qs.Tensor, act_out: qs.Tensor, m_rows: u32, inter: u32) qs.Error!u32 {
+        if (m_rows == 0 or inter == 0) return qs.Error.InvalidShape;
+        const total = try checkedMulU32(m_rows, inter);
+        const two_inter = try checkedMulU32(inter, 2);
+        const gu_elems = try checkedMulU64(m_rows, two_inter);
+        try checkTensor(gate_up, .bfloat16, gu_elems);
+        try checkTensor(act_out, .bfloat16, total);
+        return total;
+    }
+
+    pub fn clampedSwigluBf16(gate: qs.Tensor, up: qs.Tensor, out: qs.Tensor, count: u32, limit: f32) qs.Error!void {
+        if (count == 0 or !std.math.isFinite(limit)) return qs.Error.InvalidShape;
+        try checkTensor(gate, .bfloat16, count);
+        try checkTensor(up, .bfloat16, count);
+        try checkTensor(out, .bfloat16, count);
+    }
+
+    pub fn sharedExpertGateAddBf16(
+        routed: qs.Tensor,
+        shared_down: qs.Tensor,
+        sg_logit: qs.Tensor,
+        out: qs.Tensor,
+        s_len: u32,
+        hidden: u32,
+    ) qs.Error!u32 {
+        if (s_len == 0 or hidden == 0) return qs.Error.InvalidShape;
+        const total = try checkedMulU32(s_len, hidden);
+        try checkTensor(routed, .bfloat16, total);
+        try checkTensor(shared_down, .bfloat16, total);
+        try checkTensor(sg_logit, .bfloat16, s_len);
+        try checkTensor(out, .bfloat16, total);
+        return total;
+    }
+
+    pub fn broadcastRowScaleF32(s_row: qs.Tensor, s_blk: qs.Tensor, m_rows: u32, nb: u32) qs.Error!u32 {
+        if (m_rows == 0 or nb == 0) return qs.Error.InvalidShape;
+        const total = try checkedMulU32(m_rows, nb);
+        try checkTensor(s_row, .float32, m_rows);
+        try checkTensor(s_blk, .float32, total);
+        return total;
+    }
+
+    pub fn broadcastRowBf16(src_row: qs.Tensor, dst: qs.Tensor, rows: u32, cols: u32) qs.Error!u32 {
+        if (rows == 0 or cols == 0) return qs.Error.InvalidShape;
+        const total = try checkedMulU32(rows, cols);
+        try checkTensor(src_row, .bfloat16, cols);
+        try checkTensor(dst, .bfloat16, total);
+        return total;
+    }
+
+    pub fn gdnGatesCompact(a_raw: qs.Tensor, b_raw: qs.Tensor, g_out: qs.Tensor, beta_out: qs.Tensor, count: u32) qs.Error!void {
+        if (count == 0) return qs.Error.InvalidShape;
+        try checkTensor(a_raw, .bfloat16, count);
+        try checkTensor(b_raw, .bfloat16, count);
+        try checkTensor(g_out, .float32, count);
+        try checkTensor(beta_out, .float32, count);
+    }
+
+    pub fn gdnHfGates(
+        a_or_ba: qs.Tensor,
+        b_sep: qs.Tensor,
+        a_log: qs.Tensor,
+        dt_bias: qs.Tensor,
+        g_out: qs.Tensor,
+        beta_out: qs.Tensor,
+        s_len: u32,
+        hv: u32,
+        packed_ba: bool,
+    ) qs.Error!u32 {
+        if (s_len == 0 or hv == 0) return qs.Error.InvalidShape;
+        const total = try checkedMulU32(s_len, hv);
+        if (packed_ba) {
+            const two_hv = try checkedMulU32(hv, 2);
+            const ba_elems = try checkedMulU64(s_len, two_hv);
+            try checkTensor(a_or_ba, .bfloat16, ba_elems);
+        } else {
+            try checkTensor(a_or_ba, .bfloat16, total);
+            try checkTensor(b_sep, .bfloat16, total);
+        }
+        try checkTensor(a_log, .float32, hv);
+        try checkTensor(dt_bias, .bfloat16, hv);
+        try checkTensor(g_out, .float32, total);
+        try checkTensor(beta_out, .float32, total);
+        return total;
+    }
+
+    pub fn transpose3dBf16(src: qs.Tensor, dst: qs.Tensor, s_len: u32, n_heads: u32, d_head: u32) qs.Error!u32 {
+        if (s_len == 0 or n_heads == 0 or d_head == 0) return qs.Error.InvalidShape;
+        const total = try checkedMul3U32(s_len, n_heads, d_head);
+        try checkTensor(src, .bfloat16, total);
+        try checkTensor(dst, .bfloat16, total);
+        return total;
+    }
+
+    pub fn attnGateMulBhsdToBshd(
+        attn_bhsd: qs.Tensor,
+        gate_bshd: qs.Tensor,
+        out_bshd: qs.Tensor,
+        s_len: u32,
+        n_heads: u32,
+        d_head: u32,
+    ) qs.Error!u32 {
+        if (s_len == 0 or n_heads == 0 or d_head == 0) return qs.Error.InvalidShape;
+        const total = try checkedMul3U32(s_len, n_heads, d_head);
+        try checkTensor(attn_bhsd, .bfloat16, total);
+        try checkTensor(gate_bshd, .bfloat16, total);
+        try checkTensor(out_bshd, .bfloat16, total);
+        return total;
+    }
+
+    pub fn extractStream0Bf16(h_streams: qs.Tensor, dst: qs.Tensor, s_len: u32, hc: u32, hidden: u32) qs.Error!u32 {
+        if (s_len == 0 or hc == 0 or hidden == 0) return qs.Error.InvalidShape;
+        const flat = try checkedMulU32(s_len, hidden);
+        const full = try checkedMul3U64(s_len, hc, hidden);
+        try checkTensor(h_streams, .bfloat16, full);
+        try checkTensor(dst, .bfloat16, flat);
+        return flat;
+    }
+
+    pub fn writeStream0Bf16(src: qs.Tensor, h_streams: qs.Tensor, s_len: u32, hc: u32, hidden: u32) qs.Error!u32 {
+        if (s_len == 0 or hc == 0 or hidden == 0) return qs.Error.InvalidShape;
+        const flat = try checkedMulU32(s_len, hidden);
+        const full = try checkedMul3U64(s_len, hc, hidden);
+        try checkTensor(src, .bfloat16, flat);
+        try checkTensor(h_streams, .bfloat16, full);
+        return flat;
+    }
+
+    pub fn hc4ExpandBf16(src: qs.Tensor, dst: qs.Tensor, m_rows: u32, hc: u32, d_dim: u32) qs.Error!u32 {
+        if (m_rows == 0 or hc == 0 or d_dim == 0) return qs.Error.InvalidShape;
+        const total = try checkedMul3U32(m_rows, hc, d_dim);
+        const src_elems = try checkedMulU64(m_rows, d_dim);
+        try checkTensor(src, .bfloat16, src_elems);
+        try checkTensor(dst, .bfloat16, total);
+        return total;
+    }
+
+    pub fn copyTapRowsBf16(
+        src: qs.Tensor,
+        dst: qs.Tensor,
+        s_len: u32,
+        pos_offset: u32,
+        tap_idx: u32,
+        n_taps: u32,
+        hidden: u32,
+    ) qs.Error!u32 {
+        if (s_len == 0 or n_taps == 0 or hidden == 0 or tap_idx >= n_taps) return qs.Error.InvalidShape;
+        const src_elems = try checkedMulU32(s_len, hidden);
+        const end_pos = try checkedAddU64(pos_offset, s_len);
+        const dst_elems = try checkedMul3U64(end_pos, n_taps, hidden);
+        try checkTensor(src, .bfloat16, src_elems);
+        try checkTensor(dst, .bfloat16, dst_elems);
+        return src_elems;
+    }
+
+    pub fn df2KvRingWriteBf16(
+        src_k: qs.Tensor,
+        src_v: qs.Tensor,
+        dst_k: qs.Tensor,
+        dst_v: qs.Tensor,
+        hkv: u32,
+        delta: u32,
+        cap: u32,
+        d_head: u32,
+        sync_from: u32,
+    ) qs.Error!u32 {
+        if (hkv == 0 or delta == 0 or cap == 0 or d_head == 0 or delta > cap) return qs.Error.InvalidShape;
+        _ = try checkedAddU32(sync_from, delta - 1);
+        const src_elems = try checkedMul3U32(hkv, delta, d_head);
+        const dst_elems = try checkedMul3U64(hkv, cap, d_head);
+        try checkTensor(src_k, .bfloat16, src_elems);
+        try checkTensor(src_v, .bfloat16, src_elems);
+        try checkTensor(dst_k, .bfloat16, dst_elems);
+        try checkTensor(dst_v, .bfloat16, dst_elems);
+        return src_elems;
+    }
+
+    pub fn kvGatherContiguousBf16(
+        src_cache: qs.Tensor,
+        dst_contig: qs.Tensor,
+        hkv: u32,
+        kv_len: u32,
+        cap: u32,
+        d_head: u32,
+    ) qs.Error!u32 {
+        if (hkv == 0 or kv_len == 0 or cap == 0 or d_head == 0 or kv_len > cap) return qs.Error.InvalidShape;
+        const dst_elems = try checkedMul3U32(hkv, kv_len, d_head);
+        const src_elems = try checkedMul3U64(hkv, cap, d_head);
+        try checkTensor(src_cache, .bfloat16, src_elems);
+        try checkTensor(dst_contig, .bfloat16, dst_elems);
+        return dst_elems;
+    }
+
+    pub fn writeCacheRowsBf16(
+        src: qs.Tensor,
+        dst: qs.Tensor,
+        l_b: u32,
+        src_row_off: u32,
+        dst_pos_off: u32,
+        dim: u32,
+    ) qs.Error!u32 {
+        if (l_b == 0 or dim == 0) return qs.Error.InvalidShape;
+        const total = try checkedMulU32(l_b, dim);
+        const src_end = try checkedAddU64(src_row_off, l_b);
+        const dst_end = try checkedAddU64(dst_pos_off, l_b);
+        const src_need = try checkedMulU64(src_end, dim);
+        const dst_need = try checkedMulU64(dst_end, dim);
+        try checkTensor(src, .bfloat16, src_need);
+        try checkTensor(dst, .bfloat16, dst_need);
+        return total;
+    }
+
+    pub fn hcWriteBf16(
+        h_cur: qs.Tensor,
+        branch_out: qs.Tensor,
+        inj: qs.Tensor,
+        h_next: qs.Tensor,
+        s_len: u32,
+        hc: u32,
+        hidden: u32,
+    ) qs.Error!u32 {
+        if (s_len == 0 or hc == 0 or hidden == 0) return qs.Error.InvalidShape;
+        const total = try checkedMul3U32(s_len, hc, hidden);
+        const branch_elems = try checkedMulU64(s_len, hidden);
+        const inj_elems = try checkedMulU64(s_len, hc);
+        try checkTensor(h_cur, .bfloat16, total);
+        try checkTensor(branch_out, .bfloat16, branch_elems);
+        try checkTensor(inj, .bfloat16, inj_elems);
+        try checkTensor(h_next, .bfloat16, total);
+        return total;
+    }
+
+    pub fn headRmsNormBhsd(
+        src: qs.Tensor,
+        norm_w: qs.Tensor,
+        dst: qs.Tensor,
+        s_len: u32,
+        n_heads: u32,
+        d_head: u32,
+        eps: f32,
+    ) qs.Error!void {
+        if (s_len == 0 or n_heads == 0 or d_head == 0 or !std.math.isFinite(eps) or eps < 0.0) {
+            return qs.Error.InvalidShape;
+        }
+        const total = try checkedMul3U64(n_heads, s_len, d_head);
+        try checkTensor(src, .bfloat16, total);
+        try checkTensor(norm_w, .bfloat16, d_head);
+        try checkTensor(dst, .bfloat16, total);
+    }
+
+    pub fn h256RotateBf16(x_in: qs.Tensor, x_rot_out: qs.Tensor, m_rows: u32, k_dim: u32) qs.Error!u32 {
+        if (m_rows == 0 or k_dim == 0 or (k_dim % 256) != 0) return qs.Error.InvalidShape;
+        const total = try checkedMulU64(m_rows, k_dim);
+        try checkTensor(x_in, .bfloat16, total);
+        try checkTensor(x_rot_out, .bfloat16, total);
+        return k_dim / 256;
+    }
+
+    pub fn quantActFg32(
+        x_in: qs.Tensor,
+        x_q: qs.Tensor,
+        x_s: qs.Tensor,
+        m_rows: u32,
+        k_dim: u32,
+        floor_s: f32,
+    ) qs.Error!u32 {
+        if (m_rows == 0 or k_dim == 0 or (k_dim % 32) != 0 or !std.math.isFinite(floor_s) or floor_s < 0.0) {
+            return qs.Error.InvalidShape;
+        }
+        const nb32 = k_dim / 32;
+        const total = try checkedMulU64(m_rows, k_dim);
+        const s_elems = try checkedMulU64(m_rows, nb32);
+        try checkTensor(x_in, .bfloat16, total);
+        try checkTensor(x_q, .int8, total);
+        try checkTensor(x_s, .float32, s_elems);
+        return nb32;
+    }
+
+    pub fn quantActB256f(
+        x_in: qs.Tensor,
+        x_q: qs.Tensor,
+        x_s: qs.Tensor,
+        m_rows: u32,
+        k_dim: u32,
+        floor_s: f32,
+    ) qs.Error!u32 {
+        if (m_rows == 0 or k_dim == 0 or (k_dim % 256) != 0 or !std.math.isFinite(floor_s) or floor_s < 0.0) {
+            return qs.Error.InvalidShape;
+        }
+        const nb256 = k_dim / 256;
+        const total = try checkedMulU64(m_rows, k_dim);
+        const s_elems = try checkedMulU64(nb256, m_rows);
+        try checkTensor(x_in, .bfloat16, total);
+        try checkTensor(x_q, .int8, total);
+        try checkTensor(x_s, .float32, s_elems);
+        return nb256;
+    }
+
+    pub fn hc4CollapseBf16(h_in: qs.Tensor, dst: qs.Tensor, s_len: u32, hc: u32, hidden: u32) qs.Error!u32 {
+        if (s_len == 0 or hc == 0 or hidden == 0) return qs.Error.InvalidShape;
+        const flat = try checkedMulU32(s_len, hidden);
+        const full = try checkedMul3U64(s_len, hc, hidden);
+        try checkTensor(h_in, .bfloat16, full);
+        try checkTensor(dst, .bfloat16, flat);
+        return flat;
+    }
+
+    pub fn hcGroupNormBf16(
+        h_in: qs.Tensor,
+        norm_w: qs.Tensor,
+        n4_out: qs.Tensor,
+        s_len: u32,
+        hc: u32,
+        hidden: u32,
+        eps: f32,
+    ) qs.Error!void {
+        if (s_len == 0 or hc == 0 or hidden == 0 or !std.math.isFinite(eps) or eps < 0.0) {
+            return qs.Error.InvalidShape;
+        }
+        const full = try checkedMul3U64(s_len, hc, hidden);
+        const nw_elems = try checkedMulU64(hc, hidden);
+        try checkTensor(h_in, .bfloat16, full);
+        try checkTensor(norm_w, .bfloat16, nw_elems);
+        try checkTensor(n4_out, .bfloat16, full);
+    }
+
+    pub fn hcDynamicMixBf16(
+        up_in: qs.Tensor,
+        n4_in: qs.Tensor,
+        mixed_out: qs.Tensor,
+        s_len: u32,
+        hc: u32,
+        hidden: u32,
+    ) qs.Error!u32 {
+        if (s_len == 0 or hc == 0 or hidden == 0) return qs.Error.InvalidShape;
+        const flat = try checkedMulU32(s_len, hidden);
+        const full = try checkedMul3U64(s_len, hc, hidden);
+        try checkTensor(up_in, .bfloat16, full);
+        try checkTensor(n4_in, .bfloat16, full);
+        try checkTensor(mixed_out, .bfloat16, flat);
+        return flat;
+    }
+};
 
 /// Exact CPU reference oracles for every Wave 2A composable KGDAG graph.
 pub const cpu_ref = struct {
@@ -603,7 +998,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
         // ── Family 1: Elementwise / Gating (`MapCore`) ───────────────────────
 
         pub fn encodeSiluBf16(ctx: *qs.Context, enc: *qs.Encoder, src: qs.Tensor, dst: qs.Tensor, count: u32, scale: f32) qs.Error!void {
-            if (count == 0) return;
+            try validate.siluBf16(src, dst, count, scale);
             const root = w2.graph_wave2_silu_bf16.single;
             const pso = try compileGraph(ctx, .silu_bf16);
             const p: w2.Wave2SiluBf16Params = .{ .total_elems = count, .scale = scale };
@@ -611,11 +1006,11 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(src, bufSlot(root, "x_in"));
             try enc.setTensor(dst, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2SiluBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(count, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeHcInjActBf16(ctx: *qs.Context, enc: *qs.Encoder, raw_inj: qs.Tensor, inj_out: qs.Tensor, count: u32, scale: f32) qs.Error!void {
-            if (count == 0) return;
+            try validate.hcInjActBf16(raw_inj, inj_out, count, scale);
             const root = w2.graph_wave2_hc_inj_act_bf16.single;
             const pso = try compileGraph(ctx, .hc_inj_act_bf16);
             const p: w2.Wave2HcInjActBf16Params = .{ .total_elems = count, .scale = scale };
@@ -623,12 +1018,11 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(raw_inj, bufSlot(root, "x_in"));
             try enc.setTensor(inj_out, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2HcInjActBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(count, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeSwigluSplitBf16(ctx: *qs.Context, enc: *qs.Encoder, gate_up: qs.Tensor, act_out: qs.Tensor, m_rows: u32, inter: u32) qs.Error!void {
-            const total = m_rows * inter;
-            if (total == 0) return;
+            const total = try validate.swigluSplitBf16(gate_up, act_out, m_rows, inter);
             const root = w2.graph_wave2_swiglu_split_bf16.single;
             const pso = try compileGraph(ctx, .swiglu_split_bf16);
             const p: w2.Wave2SwigluSplitBf16Params = .{ .total_elems = total, .inter = inter };
@@ -636,11 +1030,11 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(gate_up, bufSlot(root, "gate_up"));
             try enc.setTensor(act_out, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2SwigluSplitBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeClampedSwigluBf16(ctx: *qs.Context, enc: *qs.Encoder, gate: qs.Tensor, up: qs.Tensor, out: qs.Tensor, count: u32, limit: f32) qs.Error!void {
-            if (count == 0) return;
+            try validate.clampedSwigluBf16(gate, up, out, count, limit);
             const root = w2.graph_wave2_clamped_swiglu_bf16.single;
             const pso = try compileGraph(ctx, .clamped_swiglu_bf16);
             const p: w2.Wave2ClampedSwigluBf16Params = .{ .total_elems = count, .limit = limit };
@@ -649,7 +1043,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(up, bufSlot(root, "up"));
             try enc.setTensor(out, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2ClampedSwigluBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(count, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeSharedExpertGateAddBf16(
@@ -662,8 +1056,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             s_len: u32,
             hidden: u32,
         ) qs.Error!void {
-            const total = s_len * hidden;
-            if (total == 0) return;
+            const total = try validate.sharedExpertGateAddBf16(routed, shared_down, sg_logit, out, s_len, hidden);
             const root = w2.graph_wave2_shared_expert_gate_add_bf16.single;
             const pso = try compileGraph(ctx, .shared_expert_gate_add_bf16);
             const p: w2.Wave2SharedExpertGateAddBf16Params = .{ .total_elems = total, .hidden = hidden };
@@ -673,12 +1066,11 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(sg_logit, bufSlot(root, "sg_logit"));
             try enc.setTensor(out, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2SharedExpertGateAddBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeBroadcastRowScaleF32(ctx: *qs.Context, enc: *qs.Encoder, s_row: qs.Tensor, s_blk: qs.Tensor, m_rows: u32, nb: u32) qs.Error!void {
-            const total = m_rows * nb;
-            if (total == 0) return;
+            const total = try validate.broadcastRowScaleF32(s_row, s_blk, m_rows, nb);
             const root = w2.graph_wave2_broadcast_row_scale_f32.single;
             const pso = try compileGraph(ctx, .broadcast_row_scale_f32);
             const p: w2.Wave2BroadcastRowScaleF32Params = .{ .total_elems = total, .m_rows = m_rows };
@@ -686,7 +1078,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(s_row, bufSlot(root, "s_row"));
             try enc.setTensor(s_blk, bufSlot(root, "s_blk"));
             try enc.setValue(w2.Wave2BroadcastRowScaleF32Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         /// Alias for `q4_broadcast_f32` (`dst[gid] = src[gid % cols]`).
@@ -695,8 +1087,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
         }
 
         pub fn encodeBroadcastRowBf16(ctx: *qs.Context, enc: *qs.Encoder, src_row: qs.Tensor, dst: qs.Tensor, rows: u32, cols: u32) qs.Error!void {
-            const total = rows * cols;
-            if (total == 0) return;
+            const total = try validate.broadcastRowBf16(src_row, dst, rows, cols);
             const root = w2.graph_wave2_broadcast_row_bf16.single;
             const pso = try compileGraph(ctx, .broadcast_row_bf16);
             const p: w2.Wave2BroadcastRowBf16Params = .{ .total_elems = total, .cols = cols };
@@ -704,7 +1095,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(src_row, bufSlot(root, "src_row"));
             try enc.setTensor(dst, bufSlot(root, "out_buf"));
             try enc.setValue(w2.Wave2BroadcastRowBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeGdnGatesCompact(
@@ -716,7 +1107,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             beta_out: qs.Tensor,
             count: u32,
         ) qs.Error!void {
-            if (count == 0) return;
+            try validate.gdnGatesCompact(a_raw, b_raw, g_out, beta_out, count);
             const root = w2.graph_wave2_gdn_gates_compact.single;
             const pso = try compileGraph(ctx, .gdn_gates_compact);
             const p: w2.Wave2GdnGatesCompactParams = .{ .total_elems = count };
@@ -726,7 +1117,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensor(g_out, bufSlot(root, "g_out"));
             try enc.setTensor(beta_out, bufSlot(root, "beta_out"));
             try enc.setValue(w2.Wave2GdnGatesCompactParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(count, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(count, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeGdnHfGates(
@@ -742,8 +1133,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             hv: u32,
             packed_ba: bool,
         ) qs.Error!void {
-            const total = s_len * hv;
-            if (total == 0) return;
+            const total = try validate.gdnHfGates(a_or_ba, b_sep, a_log, dt_bias, g_out, beta_out, s_len, hv, packed_ba);
             const root = w2.graph_wave2_gdn_hf_gates.single;
             const pso = try compileGraph(ctx, .gdn_hf_gates);
             const p: w2.Wave2GdnHfGatesParams = .{
@@ -761,14 +1151,13 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensor(g_out, bufSlot(root, "g_out"));
             try enc.setTensor(beta_out, bufSlot(root, "beta_out"));
             try enc.setValue(w2.Wave2GdnHfGatesParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         // ── Family 2: ND Strided Layout / Transpose / Ring-Write (`StridedLayoutCore`) ──
 
         pub fn encodeTransposeBshdToBhsd(ctx: *qs.Context, enc: *qs.Encoder, src: qs.Tensor, dst: qs.Tensor, s_len: u32, n_heads: u32, d_head: u32) qs.Error!void {
-            const total = s_len * n_heads * d_head;
-            if (total == 0) return;
+            const total = try validate.transpose3dBf16(src, dst, s_len, n_heads, d_head);
             const root = w2.graph_wave2_transpose_bshd_to_bhsd.single;
             const pso = try compileGraph(ctx, .transpose_bshd_to_bhsd);
             const p: w2.Wave2TransposeBshdToBhsdParams = .{ .dim0 = s_len, .dim1 = n_heads, .dim2 = d_head };
@@ -776,12 +1165,11 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2TransposeBshdToBhsdParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeTransposeBhsdToBshd(ctx: *qs.Context, enc: *qs.Encoder, src: qs.Tensor, dst: qs.Tensor, s_len: u32, n_heads: u32, d_head: u32) qs.Error!void {
-            const total = s_len * n_heads * d_head;
-            if (total == 0) return;
+            const total = try validate.transpose3dBf16(src, dst, s_len, n_heads, d_head);
             const root = w2.graph_wave2_transpose_bhsd_to_bshd.single;
             const pso = try compileGraph(ctx, .transpose_bhsd_to_bshd);
             const p: w2.Wave2TransposeBhsdToBshdParams = .{ .dim0 = s_len, .dim1 = n_heads, .dim2 = d_head };
@@ -789,7 +1177,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2TransposeBhsdToBshdParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeAttnGateMulBhsdToBshd(
@@ -802,8 +1190,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             n_heads: u32,
             d_head: u32,
         ) qs.Error!void {
-            const total = s_len * n_heads * d_head;
-            if (total == 0) return;
+            const total = try validate.attnGateMulBhsdToBshd(attn_bhsd, gate_bshd, out_bshd, s_len, n_heads, d_head);
             const root = w2.graph_wave2_attn_gate_mul_bhsd_to_bshd.single;
             const pso = try compileGraph(ctx, .attn_gate_mul_bhsd_to_bshd);
             const p: w2.Wave2AttnGateMulBhsdToBshdParams = .{ .dim0 = s_len, .dim1 = n_heads, .dim2 = d_head };
@@ -812,12 +1199,11 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(gate_bshd, bufSlot(root, "gate_bshd"));
             try enc.setTensor(out_bshd, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2AttnGateMulBhsdToBshdParams, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeExtractStream0Bf16(ctx: *qs.Context, enc: *qs.Encoder, h_streams: qs.Tensor, dst: qs.Tensor, s_len: u32, hc: u32, hidden: u32) qs.Error!void {
-            const total = s_len * hidden;
-            if (total == 0) return;
+            const total = try validate.extractStream0Bf16(h_streams, dst, s_len, hc, hidden);
             const root = w2.graph_wave2_extract_stream0_bf16.single;
             const pso = try compileGraph(ctx, .extract_stream0_bf16);
             const p: w2.Wave2ExtractStream0Bf16Params = .{ .dim0 = s_len, .dim1 = 1, .dim2 = hidden, .hc = hc };
@@ -825,12 +1211,11 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(h_streams, bufSlot(root, "h_streams"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2ExtractStream0Bf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeWriteStream0Bf16(ctx: *qs.Context, enc: *qs.Encoder, src: qs.Tensor, h_streams: qs.Tensor, s_len: u32, hc: u32, hidden: u32) qs.Error!void {
-            const total = s_len * hidden;
-            if (total == 0) return;
+            const total = try validate.writeStream0Bf16(src, h_streams, s_len, hc, hidden);
             const root = w2.graph_wave2_write_stream0_bf16.single;
             const pso = try compileGraph(ctx, .write_stream0_bf16);
             const p: w2.Wave2WriteStream0Bf16Params = .{ .dim0 = s_len, .dim1 = 1, .dim2 = hidden, .hc = hc };
@@ -838,12 +1223,11 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(h_streams, bufSlot(root, "h_streams"));
             try enc.setValue(w2.Wave2WriteStream0Bf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeHc4ExpandBf16(ctx: *qs.Context, enc: *qs.Encoder, src: qs.Tensor, dst: qs.Tensor, m_rows: u32, hc: u32, d_dim: u32) qs.Error!void {
-            const total = m_rows * hc * d_dim;
-            if (total == 0) return;
+            const total = try validate.hc4ExpandBf16(src, dst, m_rows, hc, d_dim);
             const root = w2.graph_wave2_hc4_expand_bf16.single;
             const pso = try compileGraph(ctx, .hc4_expand_bf16);
             const p: w2.Wave2Hc4ExpandBf16Params = .{ .dim0 = m_rows, .dim1 = hc, .dim2 = d_dim };
@@ -851,7 +1235,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2Hc4ExpandBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeCopyTapRowsBf16(
@@ -865,8 +1249,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             n_taps: u32,
             hidden: u32,
         ) qs.Error!void {
-            const total = s_len * hidden;
-            if (total == 0) return;
+            const total = try validate.copyTapRowsBf16(src, dst, s_len, pos_offset, tap_idx, n_taps, hidden);
             const root = w2.graph_wave2_copy_tap_rows_bf16.single;
             const pso = try compileGraph(ctx, .copy_tap_rows_bf16);
             const p: w2.Wave2CopyTapRowsBf16Params = .{
@@ -881,7 +1264,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2CopyTapRowsBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeDf2KvRingWriteBf16(
@@ -897,8 +1280,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             d_head: u32,
             sync_from: u32,
         ) qs.Error!void {
-            const total = hkv * delta * d_head;
-            if (total == 0) return;
+            const total = try validate.df2KvRingWriteBf16(src_k, src_v, dst_k, dst_v, hkv, delta, cap, d_head, sync_from);
             const root = w2.graph_wave2_df2_kv_ring_write_bf16.single;
             const pso = try compileGraph(ctx, .df2_kv_ring_write_bf16);
             const p: w2.Wave2Df2KvRingWriteBf16Params = .{
@@ -914,7 +1296,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensor(dst_k, bufSlot(root, "dst_k"));
             try enc.setTensor(dst_v, bufSlot(root, "dst_v"));
             try enc.setValue(w2.Wave2Df2KvRingWriteBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeKvGatherContiguousBf16(
@@ -927,8 +1309,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             cap: u32,
             d_head: u32,
         ) qs.Error!void {
-            const total = hkv * kv_len * d_head;
-            if (total == 0) return;
+            const total = try validate.kvGatherContiguousBf16(src_cache, dst_contig, hkv, kv_len, cap, d_head);
             const root = w2.graph_wave2_kv_gather_contiguous_bf16.single;
             const pso = try compileGraph(ctx, .kv_gather_contiguous_bf16);
             const p: w2.Wave2KvGatherContiguousBf16Params = .{
@@ -941,7 +1322,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(src_cache, bufSlot(root, "src_cache"));
             try enc.setTensor(dst_contig, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2KvGatherContiguousBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeWriteCacheRowsBf16(
@@ -954,8 +1335,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             dst_pos_off: u32,
             dim: u32,
         ) qs.Error!void {
-            const total = l_b * dim;
-            if (total == 0) return;
+            const total = try validate.writeCacheRowsBf16(src, dst, l_b, src_row_off, dst_pos_off, dim);
             const root = w2.graph_wave2_write_cache_rows_bf16.single;
             const pso = try compileGraph(ctx, .write_cache_rows_bf16);
             const p: w2.Wave2WriteCacheRowsBf16Params = .{
@@ -969,7 +1349,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(src, bufSlot(root, "src_buf"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2WriteCacheRowsBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         /// Alias for `ds41_capture_row` (`dst[0..d_dim] = src[src_row * d_dim ..]`).
@@ -993,8 +1373,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             hc: u32,
             hidden: u32,
         ) qs.Error!void {
-            const total = s_len * hc * hidden;
-            if (total == 0) return;
+            const total = try validate.hcWriteBf16(h_cur, branch_out, inj, h_next, s_len, hc, hidden);
             const root = w2.graph_wave2_hc_write_bf16.single;
             const pso = try compileGraph(ctx, .hc_write_bf16);
             const p: w2.Wave2HcWriteBf16Params = .{ .dim0 = s_len, .dim1 = hc, .dim2 = hidden };
@@ -1004,7 +1383,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(inj, bufSlot(root, "inj"));
             try enc.setTensor(h_next, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2HcWriteBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         // ── Family 3: Row-Reduction / Norm / FWHT / Activation-Quant (`RowNormQuantCore`) ──
@@ -1020,7 +1399,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             d_head: u32,
             eps: f32,
         ) qs.Error!void {
-            if (s_len == 0 or n_heads == 0 or d_head == 0) return;
+            try validate.headRmsNormBhsd(src, norm_w, dst, s_len, n_heads, d_head, eps);
             const root = w2.graph_wave2_head_rmsnorm_bhsd.single;
             const pso = try compileGraph(ctx, .head_rmsnorm_bhsd);
             const p: w2.Wave2HeadRmsNormBhsdParams = .{ .dim0 = n_heads, .dim1 = s_len, .dim2 = d_head, .eps = eps };
@@ -1040,8 +1419,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             m_rows: u32,
             k_dim: u32,
         ) qs.Error!void {
-            if (m_rows == 0 or k_dim == 0 or (k_dim % 256) != 0) return qs.Error.InvalidShape;
-            const nb = k_dim / 256;
+            const nb = try validate.h256RotateBf16(x_in, x_rot_out, m_rows, k_dim);
             const root = w2.graph_wave2_h256_rotate_bf16.single;
             const pso = try compileGraph(ctx, .h256_rotate_bf16);
             const p: w2.Wave2H256RotateBf16Params = .{ .dim0 = m_rows, .dim1 = nb, .dim2 = k_dim, .eps = 0.0 };
@@ -1062,8 +1440,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             k_dim: u32,
             floor_s: f32,
         ) qs.Error!void {
-            if (m_rows == 0 or k_dim == 0 or (k_dim % 32) != 0) return qs.Error.InvalidShape;
-            const nb32 = k_dim / 32;
+            const nb32 = try validate.quantActFg32(x_in, x_q, x_s, m_rows, k_dim, floor_s);
             const root = w2.graph_wave2_quant_act_fg32.single;
             const pso = try compileGraph(ctx, .quant_act_fg32);
             const p: w2.Wave2QuantActFg32Params = .{ .dim0 = m_rows, .dim1 = nb32, .dim2 = k_dim, .eps = floor_s };
@@ -1085,8 +1462,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             k_dim: u32,
             floor_s: f32,
         ) qs.Error!void {
-            if (m_rows == 0 or k_dim == 0 or (k_dim % 256) != 0) return qs.Error.InvalidShape;
-            const nb256 = k_dim / 256;
+            const nb256 = try validate.quantActB256f(x_in, x_q, x_s, m_rows, k_dim, floor_s);
             const root = w2.graph_wave2_quant_act_b256f.single;
             const pso = try compileGraph(ctx, .quant_act_b256f);
             const p: w2.Wave2QuantActB256fParams = .{ .dim0 = m_rows, .dim1 = nb256, .dim2 = k_dim, .eps = floor_s };
@@ -1107,8 +1483,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             hc: u32,
             hidden: u32,
         ) qs.Error!void {
-            const total = s_len * hidden;
-            if (total == 0 or hc == 0) return;
+            const total = try validate.hc4CollapseBf16(h_in, dst, s_len, hc, hidden);
             const root = w2.graph_wave2_hc4_collapse_bf16.single;
             const pso = try compileGraph(ctx, .hc4_collapse_bf16);
             const p: w2.Wave2Hc4CollapseBf16Params = .{ .dim0 = hc, .dim1 = s_len, .dim2 = hidden, .eps = 0.0 };
@@ -1116,7 +1491,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(h_in, bufSlot(root, "h_in"));
             try enc.setTensor(dst, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2Hc4CollapseBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
 
         pub fn encodeHcGroupNormBf16(
@@ -1130,7 +1505,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             hidden: u32,
             eps: f32,
         ) qs.Error!void {
-            if (s_len == 0 or hc == 0 or hidden == 0) return;
+            try validate.hcGroupNormBf16(h_in, norm_w, n4_out, s_len, hc, hidden, eps);
             const root = w2.graph_wave2_hc_group_norm_bf16.single;
             const pso = try compileGraph(ctx, .hc_group_norm_bf16);
             const p: w2.Wave2HcGroupNormBf16Params = .{ .dim0 = hc, .dim1 = s_len, .dim2 = hidden, .eps = eps };
@@ -1152,8 +1527,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             hc: u32,
             hidden: u32,
         ) qs.Error!void {
-            const total = s_len * hidden;
-            if (total == 0 or hc == 0) return;
+            const total = try validate.hcDynamicMixBf16(up_in, n4_in, mixed_out, s_len, hc, hidden);
             const root = w2.graph_wave2_hc_dynamic_mix_bf16.single;
             const pso = try compileGraph(ctx, .hc_dynamic_mix_bf16);
             const p: w2.Wave2HcDynamicMixBf16Params = .{ .dim0 = hc, .dim1 = s_len, .dim2 = hidden, .eps = 0.0 };
@@ -1162,7 +1536,147 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensorReadOnly(n4_in, bufSlot(root, "n4_in"));
             try enc.setTensor(mixed_out, bufSlot(root, "dst_buf"));
             try enc.setValue(w2.Wave2HcDynamicMixBf16Params, &p, paramsSlot(root));
-            try enc.dispatchThreadgroups(.{ ceilDiv(total, 256), 1, 1 }, .{ 256, 1, 1 });
+            try enc.dispatchThreadgroups(.{ ceilDivPos(total, 256), 1, 1 }, .{ 256, 1, 1 });
         }
     };
+}
+
+test "wave2_ops: fail-closed InvalidShape validation across Families 1-3 (MapCore, StridedLayoutCore, RowNormQuantCore)" {
+    const mk = struct {
+        fn t(addr: usize, dims: []const i32, dt: qs.DType) qs.Tensor {
+            return qs.Tensor.initContiguous(@ptrFromInt(addr), 0, null, dims, dt) catch unreachable;
+        }
+    }.t;
+
+    // ── Family 1 (MapCore) ───────────────────────────────────────────────
+    {
+        const bf64 = mk(0x1000, &.{64}, .bfloat16);
+        const bf32 = mk(0x2000, &.{32}, .bfloat16);
+        const f32_64 = mk(0x3000, &.{64}, .float32);
+        const f32_8 = mk(0x4000, &.{8}, .float32);
+        const bf128 = mk(0x5000, &.{128}, .bfloat16);
+        const bf8 = mk(0x6000, &.{8}, .bfloat16);
+
+        try validate.siluBf16(bf64, bf64, 64, 1.0);
+        try std.testing.expectError(error.InvalidShape, validate.siluBf16(bf64, bf32, 64, 1.0));
+        try std.testing.expectError(error.InvalidShape, validate.siluBf16(f32_64, bf64, 64, 1.0));
+        try std.testing.expectError(error.InvalidShape, validate.siluBf16(bf64, bf64, 0, 1.0));
+        try std.testing.expectError(error.InvalidShape, validate.siluBf16(bf64, bf64, 64, std.math.nan(f32)));
+
+        // Non-contiguous tensor rejected
+        var strided = bf64;
+        strided.ndim = 2;
+        strided.shape = .{ 8, 8, 0, 0, 0, 0, 0, 0 };
+        strided.strides = .{ 16, 1, 0, 0, 0, 0, 0, 0 };
+        try std.testing.expectError(error.InvalidShape, validate.siluBf16(strided, bf64, 64, 1.0));
+
+        try validate.hcInjActBf16(bf64, bf64, 64, 1.0);
+        try std.testing.expectError(error.InvalidShape, validate.hcInjActBf16(bf64, bf32, 64, 1.0));
+
+        _ = try validate.swigluSplitBf16(bf128, bf64, 4, 16);
+        try std.testing.expectError(error.InvalidShape, validate.swigluSplitBf16(bf64, bf64, 4, 16));
+        try std.testing.expectError(error.InvalidShape, validate.swigluSplitBf16(bf128, bf64, 0x10000, 0x10000)); // u32 overflow
+        try std.testing.expectError(error.InvalidShape, validate.swigluSplitBf16(bf128, bf64, 1, 0x80000000)); // 2*inter u32 overflow
+
+        try validate.clampedSwigluBf16(bf64, bf64, bf64, 64, 3.0);
+        try std.testing.expectError(error.InvalidShape, validate.clampedSwigluBf16(bf64, bf32, bf64, 64, 3.0));
+
+        _ = try validate.sharedExpertGateAddBf16(bf64, bf64, bf8, bf64, 4, 16);
+        try std.testing.expectError(error.InvalidShape, validate.sharedExpertGateAddBf16(bf64, bf64, bf8, bf32, 4, 16));
+        try std.testing.expectError(error.InvalidShape, validate.sharedExpertGateAddBf16(bf64, bf64, bf8, bf64, 16, 4)); // sg_logit needs 16
+
+        _ = try validate.broadcastRowScaleF32(f32_8, f32_64, 8, 8);
+        try std.testing.expectError(error.InvalidShape, validate.broadcastRowScaleF32(bf8, f32_64, 8, 8));
+        try std.testing.expectError(error.InvalidShape, validate.broadcastRowScaleF32(f32_8, f32_8, 8, 8));
+
+        _ = try validate.broadcastRowBf16(bf8, bf64, 8, 8);
+        try std.testing.expectError(error.InvalidShape, validate.broadcastRowBf16(bf8, bf32, 8, 8));
+
+        try validate.gdnGatesCompact(bf64, bf64, f32_64, f32_64, 64);
+        try std.testing.expectError(error.InvalidShape, validate.gdnGatesCompact(bf64, bf64, bf64, f32_64, 64));
+
+        _ = try validate.gdnHfGates(bf64, bf64, f32_8, bf8, f32_64, f32_64, 8, 8, false);
+        _ = try validate.gdnHfGates(bf128, bf8, f32_8, bf8, f32_64, f32_64, 8, 8, true);
+        try std.testing.expectError(error.InvalidShape, validate.gdnHfGates(bf64, bf8, f32_8, bf8, f32_64, f32_64, 8, 8, true)); // packed needs 2*s*hv=128
+        try std.testing.expectError(error.InvalidShape, validate.gdnHfGates(bf64, bf32, f32_8, bf8, f32_64, f32_64, 8, 8, false));
+    }
+
+    // ── Family 2 (StridedLayoutCore) ─────────────────────────────────────
+    {
+        const bf256 = mk(0x10000, &.{256}, .bfloat16);
+        const bf64 = mk(0x11000, &.{64}, .bfloat16);
+        const bf16 = mk(0x12000, &.{16}, .bfloat16);
+        const f32_256 = mk(0x13000, &.{256}, .float32);
+
+        _ = try validate.transpose3dBf16(bf256, bf256, 4, 8, 8);
+        try std.testing.expectError(error.InvalidShape, validate.transpose3dBf16(bf256, bf64, 4, 8, 8));
+        try std.testing.expectError(error.InvalidShape, validate.transpose3dBf16(f32_256, bf256, 4, 8, 8));
+        try std.testing.expectError(error.InvalidShape, validate.transpose3dBf16(bf256, bf256, 4096, 4096, 4096)); // u32 overflow
+
+        _ = try validate.attnGateMulBhsdToBshd(bf256, bf256, bf256, 4, 8, 8);
+        try std.testing.expectError(error.InvalidShape, validate.attnGateMulBhsdToBshd(bf256, bf64, bf256, 4, 8, 8));
+
+        _ = try validate.extractStream0Bf16(bf256, bf64, 4, 4, 16);
+        try std.testing.expectError(error.InvalidShape, validate.extractStream0Bf16(bf64, bf64, 4, 4, 16));
+        _ = try validate.writeStream0Bf16(bf64, bf256, 4, 4, 16);
+        try std.testing.expectError(error.InvalidShape, validate.writeStream0Bf16(bf64, bf64, 4, 4, 16));
+        _ = try validate.hc4ExpandBf16(bf64, bf256, 4, 4, 16);
+        try std.testing.expectError(error.InvalidShape, validate.hc4ExpandBf16(bf64, bf64, 4, 4, 16));
+
+        _ = try validate.copyTapRowsBf16(bf64, bf256, 4, 0, 1, 4, 16);
+        try std.testing.expectError(error.InvalidShape, validate.copyTapRowsBf16(bf64, bf256, 4, 0, 4, 4, 16)); // tap_idx >= n_taps
+        try std.testing.expectError(error.InvalidShape, validate.copyTapRowsBf16(bf64, bf256, 4, 1, 0, 4, 16)); // dst needs 5*4*16=320
+
+        _ = try validate.df2KvRingWriteBf16(bf64, bf64, bf256, bf256, 2, 4, 8, 8, 6);
+        try std.testing.expectError(error.InvalidShape, validate.df2KvRingWriteBf16(bf64, bf64, bf256, bf256, 2, 4, 0, 8, 0)); // cap == 0
+        try std.testing.expectError(error.InvalidShape, validate.df2KvRingWriteBf16(bf64, bf64, bf256, bf256, 2, 9, 8, 8, 0)); // delta > cap
+        try std.testing.expectError(error.InvalidShape, validate.df2KvRingWriteBf16(bf64, bf64, bf256, bf256, 2, 4, 8, 8, std.math.maxInt(u32))); // sync_from + delta overflow
+
+        _ = try validate.kvGatherContiguousBf16(bf256, bf64, 2, 4, 8, 8);
+        try std.testing.expectError(error.InvalidShape, validate.kvGatherContiguousBf16(bf256, bf64, 2, 9, 8, 8)); // kv_len > cap
+
+        _ = try validate.writeCacheRowsBf16(bf64, bf64, 2, 1, 2, 16);
+        try std.testing.expectError(error.InvalidShape, validate.writeCacheRowsBf16(bf64, bf64, 2, 3, 0, 16)); // src_off + l_b = 5 > 4 rows
+        try std.testing.expectError(error.InvalidShape, validate.writeCacheRowsBf16(bf64, bf64, 2, 0, 3, 16)); // dst_off + l_b = 5 > 4 rows
+
+        _ = try validate.hcWriteBf16(bf256, bf64, bf16, bf256, 4, 4, 16);
+        try std.testing.expectError(error.InvalidShape, validate.hcWriteBf16(bf256, bf64, bf16, bf64, 4, 4, 16));
+    }
+
+    // ── Family 3 (RowNormQuantCore) ──────────────────────────────────────
+    {
+        const bf512 = mk(0x20000, &.{ 2, 256 }, .bfloat16);
+        const bf256 = mk(0x21000, &.{256}, .bfloat16);
+        const bf64 = mk(0x22000, &.{64}, .bfloat16);
+        const i8_512 = mk(0x23000, &.{ 2, 256 }, .int8);
+        const f32_16 = mk(0x24000, &.{16}, .float32);
+        const f32_2 = mk(0x25000, &.{2}, .float32);
+
+        try validate.headRmsNormBhsd(bf512, bf64, bf512, 4, 2, 64, 1e-6);
+        try std.testing.expectError(error.InvalidShape, validate.headRmsNormBhsd(bf512, bf64, bf512, 4, 2, 64, -1.0));
+        try std.testing.expectError(error.InvalidShape, validate.headRmsNormBhsd(bf512, bf64, bf256, 4, 2, 64, 1e-6));
+
+        // H256 capacity / divisibility check
+        _ = try validate.h256RotateBf16(bf512, bf512, 2, 256);
+        try std.testing.expectError(error.InvalidShape, validate.h256RotateBf16(bf512, bf512, 1, 260)); // k_dim % 256 != 0
+        try std.testing.expectError(error.InvalidShape, validate.h256RotateBf16(bf512, bf256, 2, 256)); // undersized out
+
+        // QuantActFg32 & QuantActB256f divisibility + dtype checks
+        _ = try validate.quantActFg32(bf512, i8_512, f32_16, 2, 256, 1e-6);
+        try std.testing.expectError(error.InvalidShape, validate.quantActFg32(bf512, i8_512, f32_16, 2, 240, 1e-6)); // k_dim % 32 != 0
+        try std.testing.expectError(error.InvalidShape, validate.quantActFg32(bf512, bf512, f32_16, 2, 256, 1e-6)); // wrong dtype for x_q
+
+        _ = try validate.quantActB256f(bf512, i8_512, f32_2, 2, 256, 1e-6);
+        try std.testing.expectError(error.InvalidShape, validate.quantActB256f(bf512, i8_512, f32_2, 1, 128, 1e-6)); // k_dim % 256 != 0
+        try std.testing.expectError(error.InvalidShape, validate.quantActB256f(bf512, i8_512, f32_2, 4, 256, 1e-6)); // undersized x_s/x_in
+
+        _ = try validate.hc4CollapseBf16(bf512, bf256, 2, 4, 64);
+        try std.testing.expectError(error.InvalidShape, validate.hc4CollapseBf16(bf512, bf64, 2, 4, 64));
+
+        try validate.hcGroupNormBf16(bf512, bf256, bf512, 2, 4, 64, 1e-6);
+        try std.testing.expectError(error.InvalidShape, validate.hcGroupNormBf16(bf512, bf64, bf512, 2, 4, 64, 1e-6));
+
+        _ = try validate.hcDynamicMixBf16(bf512, bf512, bf256, 2, 4, 64);
+        try std.testing.expectError(error.InvalidShape, validate.hcDynamicMixBf16(bf512, bf256, bf256, 2, 4, 64));
+    }
 }

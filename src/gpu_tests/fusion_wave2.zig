@@ -729,3 +729,62 @@ test "gpu: wave2 family3 RowNormQuantCore norm/FWHT/quant/HC parity (7 KGDAG gra
         try expectBf16UlpLe(want_mix, out_mix.buf.sliceAs(u16, flat).?, 1);
     }
 }
+
+test "gpu: wave2 families 1-3 fail-closed InvalidShape probes (MapCore, StridedLayoutCore, RowNormQuantCore)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    try requireNax(ctx.dev.info, "wave2 families 1-3 fail-closed InvalidShape probes");
+
+    var b_bf64 = try ctx.allocBuffer(64 * 2);
+    defer b_bf64.deinit();
+    var b_bf256 = try ctx.allocBuffer(256 * 2);
+    defer b_bf256.deinit();
+    var b_bf512 = try ctx.allocBuffer(512 * 2);
+    defer b_bf512.deinit();
+    var b_f32_64 = try ctx.allocBuffer(64 * 4);
+    defer b_f32_64.deinit();
+    var b_i8_512 = try ctx.allocBuffer(512);
+    defer b_i8_512.deinit();
+    var b_f32_16 = try ctx.allocBuffer(16 * 4);
+    defer b_f32_16.deinit();
+
+    const t_bf64 = try b_bf64.asTensor(&.{64}, .bfloat16);
+    const t_bf256 = try b_bf256.asTensor(&.{256}, .bfloat16);
+    const t_bf512 = try b_bf512.asTensor(&.{ 2, 256 }, .bfloat16);
+    const t_f32_64 = try b_f32_64.asTensor(&.{64}, .float32);
+    const t_i8_512 = try b_i8_512.asTensor(&.{ 2, 256 }, .int8);
+    const t_f32_16 = try b_f32_16.asTensor(&.{16}, .float32);
+
+    var out_small = try GuardedOutTensor.init(&ctx, &.{32}, .bfloat16);
+    defer out_small.deinit();
+    @memset(out_small.buf.sliceAs(u16, 32).?, 0xA5A5);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+
+    // Family 1 (MapCore): undersized out, wrong dtype, u32 overflow
+    try std.testing.expectError(error.InvalidShape, wave2.encodeSiluBf16(&ctx, &enc, t_bf64, out_small.tensor, 64, 1.0));
+    try std.testing.expectError(error.InvalidShape, wave2.encodeSiluBf16(&ctx, &enc, t_f32_64, out_small.tensor, 32, 1.0));
+    try std.testing.expectError(error.InvalidShape, wave2.encodeSwigluSplitBf16(&ctx, &enc, t_bf256, out_small.tensor, 0x10000, 0x10000));
+    try std.testing.expectError(error.InvalidShape, wave2.encodeSwigluSplitBf16(&ctx, &enc, t_bf256, out_small.tensor, 1, 0x80000000));
+
+    // Family 2 (StridedLayoutCore): undersized out, wrong dtype, ring cap==0 / delta>cap, kv_len>cap, copy OOB
+    try std.testing.expectError(error.InvalidShape, wave2.encodeTransposeBshdToBhsd(&ctx, &enc, t_bf256, out_small.tensor, 4, 8, 8));
+    try std.testing.expectError(error.InvalidShape, wave2.encodeTransposeBshdToBhsd(&ctx, &enc, t_f32_64, out_small.tensor, 2, 4, 4));
+    try std.testing.expectError(error.InvalidShape, wave2.encodeDf2KvRingWriteBf16(&ctx, &enc, t_bf64, t_bf64, t_bf256, t_bf256, 2, 4, 0, 8, 0));
+    try std.testing.expectError(error.InvalidShape, wave2.encodeDf2KvRingWriteBf16(&ctx, &enc, t_bf64, t_bf64, t_bf256, t_bf256, 2, 9, 8, 8, 0));
+    try std.testing.expectError(error.InvalidShape, wave2.encodeKvGatherContiguousBf16(&ctx, &enc, t_bf256, out_small.tensor, 2, 9, 8, 8));
+    try std.testing.expectError(error.InvalidShape, wave2.encodeCopyBf16(&ctx, &enc, t_bf64, 0, out_small.tensor, 16, 32));
+
+    // Family 3 (RowNormQuantCore): H256 non-multiple-of-256, QuantActFg32 non-multiple-of-32 + wrong dtype
+    try std.testing.expectError(error.InvalidShape, wave2.encodeH256RotateBf16(&ctx, &enc, t_bf512, t_bf512, 1, 300));
+    try std.testing.expectError(error.InvalidShape, wave2.encodeH256RotateBf16(&ctx, &enc, t_bf512, out_small.tensor, 2, 256));
+    try std.testing.expectError(error.InvalidShape, wave2.encodeQuantActFg32(&ctx, &enc, t_bf512, t_i8_512, t_f32_16, 2, 48, 1e-6));
+    try std.testing.expectError(error.InvalidShape, wave2.encodeQuantActFg32(&ctx, &enc, t_bf512, t_bf512, t_f32_16, 2, 256, 1e-6));
+
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    try out_small.expectGuardIntact();
+    for (out_small.buf.sliceAs(u16, 32).?) |v| try std.testing.expectEqual(@as(u16, 0xA5A5), v);
+}
