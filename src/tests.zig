@@ -3455,6 +3455,7 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3469,7 +3470,7 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(0, .ok));
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(lid + 1, .ok));
     {
-        var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4 });
+        var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4, .bytes_per_page = 4096 });
         defer exh.deinit();
         const hx = try exh.open();
         try exh.setNextLeaseIdForTest(std.math.maxInt(kv.LeaseId));
@@ -3509,6 +3510,7 @@ test "kv ledger P11/B08: SeqHandle generation rejects stale reuse and retires at
         .max_slots = 2,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3562,6 +3564,7 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3638,6 +3641,7 @@ test "kv ledger S05: rewind is shrink-only, releases tail pages, refuses open le
         .max_slots = 2,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3670,6 +3674,7 @@ test "kv ledger S09: lease owns independent table memory across interleaved step
         .max_slots = 4,
         .num_pages = 16,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3705,6 +3710,7 @@ test "kv ledger C01: contiguous_mode caps sequences to one page and pins until c
         .max_slots = 2,
         .num_pages = 2,
         .page_size = 8,
+        .bytes_per_page = 4096,
         .contiguous_mode = true,
     });
     defer ledger.deinit();
@@ -3743,6 +3749,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3908,6 +3915,7 @@ test "kv ledger E07/B03: end(keep_len) donates only full committed pages under m
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3951,6 +3959,7 @@ test "kv ledger B02/B07/B10/B11: bind allocates pre-execute, cancel mid-step dra
         .max_slots = 2,
         .num_pages = 4,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4007,6 +4016,7 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4097,6 +4107,7 @@ test "kv ledger T01: owner-thread check enforced on all mutations and owner-gate
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4185,6 +4196,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4225,6 +4237,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
         .max_slots = 2,
         .num_pages = 2,
         .page_size = 4,
+        .bytes_per_page = 4096,
         .contiguous_mode = true,
     });
     defer contig.deinit();
@@ -4239,6 +4252,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
         .max_slots = 4,
         .num_pages = 3,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4284,7 +4298,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     var fail_idx: usize = 0;
     while (fail_idx < 48) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
-        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096 });
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
@@ -4337,7 +4351,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     fail_idx = 0;
     while (fail_idx < 32) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
-        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096 });
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
@@ -9900,4 +9914,8 @@ test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_s
         try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx.shouldUseMlxSdpa2Pass(info_nm, 8, 8, 1024));
         try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx.mlxSdpa2PassBlocks(info_nm, 8, 1, 16384));
     }
+}
+
+test {
+    _ = @import("pagesize_slice_b_tests.zig");
 }

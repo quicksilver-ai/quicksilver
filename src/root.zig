@@ -273,5 +273,4 @@ test {
     _ = mlx_nax_gemm;
     _ = ops;
     _ = ext.llm;
-    _ = @import("pagesize_slice_b_tests.zig");
 }

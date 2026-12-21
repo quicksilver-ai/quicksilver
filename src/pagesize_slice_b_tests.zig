@@ -6,7 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
-const qs = @import("root.zig");
+const qs = @import("quicksilver");
 const qd = qs.quickdevice;
 const hal = qs.backend;
 const Error = qs.Error;
@@ -678,5 +678,97 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         const fds_after = try countOpenFds();
         try std.testing.expectEqual(@as(usize, 0), MapCounter.calls);
         try std.testing.expectEqual(fds_before, fds_after);
+    }
+}
+
+test "Slice B (P1-1): synthetic cuda:plugin-0 join never inherits another vendor's GPU capacity" {
+    const alloc = std.testing.allocator;
+    const gib: u64 = 1024 * 1024 * 1024;
+    const nvidia_total: u64 = 24 * gib;
+
+    // Case 1: Host has a discrete 8 GiB AMD card in DRM (so host_profile = gpus[0] with 8 GiB)
+    // plus an NVIDIA GPU visible only via CUDA (cuda_count_override = 1, 24 GiB report).
+    {
+        var amd: qd.DeviceProfile = .{};
+        defer amd.deinit(alloc);
+        try amd.setField(alloc, .os, .linux, .host);
+        try amd.setField(alloc, .arch, .x86_64, .host);
+        try amd.setField(alloc, .cpu_cores, 16, .host);
+        try amd.setField(alloc, .page_size, 4096, .host);
+        try amd.setField(alloc, .vendor, .amd, .host);
+        try amd.setField(alloc, .unified_memory, false, .host);
+        try amd.setField(alloc, .total_memory_bytes, 8 * gib, .host);
+        try amd.setField(alloc, .max_buffer_bytes, 8 * gib, .host);
+        try amd.setField(alloc, .recommended_working_set_bytes, 7 * gib, .host);
+        try amd.setField(alloc, .vram_gb, 8, .derived);
+
+        var gpu_list = [_]qd.ProbedGpu{.{
+            .id = "pci:0000:03:00.0",
+            .profile = amd,
+        }};
+        const host: qd.HostProbe = .{
+            .host_profile = amd,
+            .gpus = &gpu_list,
+            .vendor_gpu_counts = .{ .amd = 1, .nvidia = 0 },
+        };
+
+        var joined = try qs.device_facts.matchPluginProfile(
+            alloc,
+            &host,
+            .cuda,
+            .{ .total_memory_bytes = nvidia_total },
+            1,
+        );
+        defer joined.profile.deinit(alloc);
+
+        try std.testing.expectEqualStrings("cuda:plugin-0", joined.join_key_buf[0..joined.join_key_len]);
+        try std.testing.expectEqual(qd.Vendor.nvidia, joined.profile.vendor);
+        try std.testing.expectEqual(@as(u64, 4096), joined.profile.page_size);
+        try std.testing.expectEqual(nvidia_total, joined.profile.total_memory_bytes);
+        try std.testing.expectEqual(qd.Origin.plugin, joined.profile.provenance.total_memory_bytes);
+        try std.testing.expectEqual(nvidia_total, joined.profile.max_buffer_bytes);
+        try std.testing.expectEqual(qd.profile.derivedWorkingSet(nvidia_total), joined.profile.recommended_working_set_bytes);
+        try std.testing.expect(!joined.profile.provenance.max_buffer_bytes.isProbed());
+        try std.testing.expect(!joined.profile.provenance.recommended_working_set_bytes.isProbed());
+        try std.testing.expect(!joined.profile.unified_memory);
+    }
+
+    // Case 2: Host has a 128 GiB unified-memory AMD APU in DRM plus an NVIDIA 24 GiB plugin.
+    // Must NEVER adopt the APU's host RAM or unified_memory=true.
+    {
+        var apu: qd.DeviceProfile = .{};
+        defer apu.deinit(alloc);
+        try apu.setField(alloc, .os, .linux, .host);
+        try apu.setField(alloc, .arch, .x86_64, .host);
+        try apu.setField(alloc, .page_size, 4096, .host);
+        try apu.setField(alloc, .vendor, .amd, .host);
+        try apu.setField(alloc, .unified_memory, true, .host);
+        try apu.setField(alloc, .total_memory_bytes, 128 * gib, .host);
+        try apu.setField(alloc, .max_buffer_bytes, 128 * gib, .host);
+        try apu.setField(alloc, .recommended_working_set_bytes, 112 * gib, .host);
+
+        var gpu_list = [_]qd.ProbedGpu{.{
+            .id = "pci:0000:c5:00.0",
+            .profile = apu,
+        }};
+        const host: qd.HostProbe = .{
+            .host_profile = apu,
+            .gpus = &gpu_list,
+            .vendor_gpu_counts = .{ .amd = 1, .nvidia = 0 },
+        };
+
+        var joined = try qs.device_facts.matchPluginProfile(
+            alloc,
+            &host,
+            .cuda,
+            .{ .total_memory_bytes = nvidia_total },
+            1,
+        );
+        defer joined.profile.deinit(alloc);
+
+        try std.testing.expectEqual(nvidia_total, joined.profile.total_memory_bytes);
+        try std.testing.expectEqual(qd.Origin.plugin, joined.profile.provenance.total_memory_bytes);
+        try std.testing.expectEqual(qd.profile.derivedWorkingSet(nvidia_total), joined.profile.recommended_working_set_bytes);
+        try std.testing.expect(!joined.profile.unified_memory);
     }
 }

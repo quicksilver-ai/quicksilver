@@ -408,15 +408,32 @@ pub fn matchPluginProfile(
         @memcpy(key_buf[0..key_len], gpu.id[0..key_len]);
     } else if (kind == .cuda and cuda_count_override != null and cuda_count_override.? == 1) {
         // Headless Linux CUDA container without /sys/class/drm entries where cuDeviceGetCount == 1.
+        // Build from a GPU-free host base so we never inherit another vendor's GPU capacity
+        // (e.g., an AMD discrete card or unified-memory APU sitting in host.host_profile).
         if (host.host_profile.standalone) {
             setJoinDiag("standalone profile cannot back plugin backend 'cuda'", .{});
             return Error.DeviceProfileMismatch;
         }
-        cloned = host.host_profile.clone(allocator) catch return Error.OutOfMemory;
-        cloned.setField(allocator, .vendor, .nvidia, .plugin) catch {
-            cloned.deinit(allocator);
-            return Error.OutOfMemory;
-        };
+        cloned = .{};
+        errdefer cloned.deinit(allocator);
+        cloned.source = .plugin;
+        if (host.host_profile.present(.arch)) {
+            cloned.setField(allocator, .arch, host.host_profile.arch, host.host_profile.provenance.arch) catch return Error.OutOfMemory;
+        }
+        if (host.host_profile.present(.os)) {
+            cloned.setField(allocator, .os, host.host_profile.os, host.host_profile.provenance.os) catch return Error.OutOfMemory;
+        }
+        if (host.host_profile.present(.os_version)) {
+            cloned.setField(allocator, .os_version, host.host_profile.os_version, host.host_profile.provenance.os_version) catch return Error.OutOfMemory;
+        }
+        if (host.host_profile.present(.cpu_cores)) {
+            cloned.setField(allocator, .cpu_cores, host.host_profile.cpu_cores, host.host_profile.provenance.cpu_cores) catch return Error.OutOfMemory;
+        }
+        if (host.host_profile.present(.page_size)) {
+            cloned.setField(allocator, .page_size, host.host_profile.page_size, host.host_profile.provenance.page_size) catch return Error.OutOfMemory;
+        }
+        cloned.setField(allocator, .vendor, .nvidia, .plugin) catch return Error.OutOfMemory;
+        cloned.setField(allocator, .unified_memory, false, .plugin) catch return Error.OutOfMemory;
         const synth = "cuda:plugin-0";
         key_len = synth.len;
         @memcpy(key_buf[0..key_len], synth);

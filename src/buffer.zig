@@ -53,14 +53,12 @@ pub fn wrapHostRange(
     nbytes: usize,
     mode: WrapMode,
 ) Error!WrappedView {
+    const page = try dev.pageSize();
     const max_buf = try dev.maxBufferBytes();
     const ptr_addr = @intFromPtr(data_ptr);
     const eff_len = @max(nbytes, 1);
     const bounds: PageBounds = switch (mode) {
-        .round_out => blk: {
-            const page = try dev.pageSize();
-            break :blk computePageBoundsWithPage(ptr_addr, eff_len, page) orelse return Error.InvalidShape;
-        },
+        .round_out => computePageBoundsWithPage(ptr_addr, eff_len, page) orelse return Error.InvalidShape,
         .exact => .{ .base = ptr_addr, .off = 0, .len = eff_len },
     };
     if (bounds.len > max_buf) return Error.BufferWrapFailed;
