@@ -85,6 +85,23 @@ def dtype_facts(mx, np):
             "arange_promote": mx.arange(0, 5, 1.5), "broadcast": mx.broadcast_shapes((2, 1), (3,))}
 
 
+DTYPES = ("bool_", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64",
+          "float16", "float32", "float64", "bfloat16", "complex64")
+
+
+@case("arrays")
+def dtype_pairs(mx, np):
+    # Every cell of the promotion table (src/dtype_bridge.cpp promote_types, from Quicksilver's
+    # dtype_rules table), through mx.result_type and mx.can_cast on each ordered dtype pair.
+    out = {}
+    for a in DTYPES:
+        for b in DTYPES:
+            ta, tb = getattr(mx, a), getattr(mx, b)
+            out[f"result_type({a},{b})"] = str(mx.result_type(ta, tb))
+            out[f"can_cast({a},{b})"] = mx.can_cast(ta, tb)
+    return out
+
+
 @case("arrays")
 def astype_and_weak_scalars(mx, np):
     a = mx.array([1, 2, 3], dtype=mx.int8)
@@ -221,6 +238,26 @@ def fast_metal_kernel(mx, np):
     out = kernel(inputs=[a], template=[("T", mx.float32), ("OFFSET", 2)], grid=(16, 1, 1),
                  threadgroup=(16, 1, 1), output_shapes=[a.shape], output_dtypes=[a.dtype])
     return {"out": out[0]}
+
+
+@case("fast")
+def fast_metal_kernel_cpu_stream(mx, np):
+    # MLX 0.33.0 runs a metal_kernel call that names no stream on the GPU's default stream, also
+    # inside `with mx.stream(mx.cpu)` (src/kernels.cpp resolves the stream); the op after it
+    # runs on the CPU.
+    source = """
+        uint elem = thread_position_in_grid.x;
+        out[elem] = inp[elem] * T(3) - T(1);
+    """
+    kernel = mx.fast.metal_kernel(name="smoke_cpu_stream", input_names=["inp"],
+                                  output_names=["out"], source=source)
+    a = mx.arange(16, dtype=mx.float32) / 4
+    with mx.stream(mx.cpu):
+        out = kernel(inputs=[a], template=[("T", mx.float32)], grid=(16, 1, 1),
+                     threadgroup=(16, 1, 1), output_shapes=[a.shape], output_dtypes=[a.dtype])
+        after = out[0] + 1
+        device = str(mx.default_device())
+    return {"out": out[0], "after": after, "device": device}
 
 
 # --- random -----------------------------------------------------------------
