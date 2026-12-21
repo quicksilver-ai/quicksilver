@@ -113,7 +113,6 @@ pub const UntrustedGitSubcommands = struct {
     excluded_sites: []const Site = &.{},
 };
 
-
 /// Receiver-aware call and extern-symbol rule for colliding names that cannot be matched
 /// by bare identifier without colliding with safe APIs (e.g. `fsopen.openFile`, `fsopen.openDir`).
 pub const ReceiverAwareCalls = struct {
@@ -215,6 +214,15 @@ pub const LiteralArg = struct {
     audited_callees: []const []const u8 = &.{},
 };
 
+/// Forbids error-handling forms (`catch`, error-union `if`/`while` `else |err|` branches, and
+/// switch arms inside them) that can complete without returning an error (QP-OR-2).
+///
+/// Exempts `catch {}` on direct calls whose callee name is in `cleanup_callees` (best-effort
+/// deletes and closes where an error cannot change a decision).
+pub const NoErrorDroppingHandlers = struct {
+    cleanup_callees: []const []const u8 = &.{},
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
@@ -231,6 +239,7 @@ pub const Rule = union(enum) {
     std_path_gate: StdPathGate,
     extern_gate: ExternGate,
     no_inline_asm: void,
+    no_error_dropping_handlers: NoErrorDroppingHandlers,
 };
 
 /// One owner-rule row in `table.zig`.
