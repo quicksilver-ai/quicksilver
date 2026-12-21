@@ -1951,6 +1951,15 @@ test "gpu: expand_dims_axes and squeeze_axes refuse what stock refuses and give 
     try std.testing.expect(m.mlx_squeeze_axis(&out, scalar, 0, s) != 0);
 }
 
+// A refusal that reports its reason: rc nonzero and a message for the error handler. The latch is
+// cleared first, so a bare -1 leaves no message and fails this check.
+fn expectReported(call: anytype, args: anytype) !void {
+    var buf: [512]u8 = undefined;
+    _ = qs.mlx.takeError(&buf);
+    try std.testing.expect(@call(.auto, call, args) != 0);
+    try std.testing.expect(qs.mlx.takeError(&buf) != null);
+}
+
 test "gpu: broadcast_arrays refuses shapes that do not broadcast and gives stock's view strides" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -1992,8 +2001,18 @@ test "gpu: broadcast_arrays refuses shapes that do not broadcast and gives stock
     // (2,3) and (4) do not broadcast; neither does (4) into (2,3).
     const bad = m.mlx_vector_array_new_data(&[_]m.mlx_array{ wide, row, four }, 3);
     defer _ = m.mlx_vector_array_free(bad);
-    try std.testing.expect(m.mlx_broadcast_arrays(&outs, bad, s) != 0);
-    try std.testing.expect(m.mlx_broadcast_to(&view, four, &[_]c_int{ 2, 3 }, 2, s) != 0);
+    try expectReported(m.mlx_broadcast_arrays, .{ &outs, bad, s });
+    try expectReported(m.mlx_broadcast_to, .{ &view, four, &[_]c_int{ 2, 3 }, 2, s });
+    // A negative dimension, fewer dimensions than the input, an empty input, an empty vector handle.
+    try expectReported(m.mlx_broadcast_to, .{ &view, row, &[_]c_int{ -1, 3 }, 2, s });
+    try expectReported(m.mlx_broadcast_to, .{ &view, wide, &[_]c_int{3}, 1, s });
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+    try expectReported(m.mlx_broadcast_to, .{ &view, empty, &[_]c_int{ 2, 3 }, 2, s });
+    const with_empty = m.mlx_vector_array_new_data(&[_]m.mlx_array{ col, empty }, 2);
+    defer _ = m.mlx_vector_array_free(with_empty);
+    try expectReported(m.mlx_broadcast_arrays, .{ &outs, with_empty, s });
+    try expectReported(m.mlx_broadcast_arrays, .{ &outs, m.mlx_vector_array{ .ctx = null }, s });
 
     // No inputs give no outputs; one input is returned as it is.
     const none = m.mlx_vector_array_new();
