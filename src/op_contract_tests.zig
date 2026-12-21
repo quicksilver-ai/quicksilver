@@ -103,6 +103,7 @@ const CountingMock = struct {
             .raw = @ptrFromInt(KERNEL_TAG_BASE + idx),
             .max_threads_per_block = 1024,
             .warp_size = 32,
+            .static_tg_memory_bytes = null,
         };
     }
 
@@ -674,6 +675,7 @@ test "op_contract DispatchTicket: bindPipeline enforces route kernel IDs with ze
         .raw = @ptrFromInt(0x109999),
         .max_tg_threads = 1024,
         .simd_width = 32,
+        .static_tg_memory_bytes = null,
         .math_mode = .precise,
     };
 
@@ -1203,6 +1205,7 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         .raw = @ptrFromInt(0x109999),
         .max_tg_threads = 1024,
         .simd_width = 32,
+        .static_tg_memory_bytes = null,
         .math_mode = .precise,
     };
 
@@ -1351,6 +1354,7 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
         .raw = @ptrFromInt(0x108888),
         .max_tg_threads = 1024,
         .simd_width = 32,
+        .static_tg_memory_bytes = null,
         .math_mode = .precise,
     };
 
@@ -1416,6 +1420,7 @@ test "op_contract T1K: mlx_nax_sdpa route ticket enforces its kernel list and re
         .raw = @ptrFromInt(0x109999),
         .max_tg_threads = 1024,
         .simd_width = 32,
+        .static_tg_memory_bytes = null,
         .math_mode = .precise,
     };
 
