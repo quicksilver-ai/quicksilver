@@ -1,8 +1,12 @@
 name: Darkbloom Route
 
-# Chooses a runner for each lane of a run: a Darkbloom Sandbox when the plane
-# grants one, otherwise the lane's fallback label. Callers run each job on
-# `fromJSON(needs.route.outputs.routes)['<lane>']`. Routing is off unless the
+# Chooses a runner for each lane of a run (including `push`, same-repo
+# `pull_request`, and `merge_group` events): a Darkbloom Sandbox when the plane
+# grants one, otherwise the lane's fallback label — except that when routing is
+# `on` and the run is not from a fork, a `macos_arm64` lane that cannot be
+# placed by the plane (fallback or transient error) emits the self-hosted
+# Darkbloom label set (`$expected`) so GitHub queues it for a self-hosted runner
+# instead of falling back to GitHub-hosted `xcode-27`. Routing is off unless the
 # repository variable DARKBLOOM_ROUTING is exactly `on`; the plane can never
 # fail this job unless `require-darkbloom` is `true`, and otherwise only a
 # malformed input does.
@@ -350,7 +354,15 @@ jobs:
                     | .detail = ($decision.detail | if type == "string" then clean else "" end)
                   else .target = "fallback" | .reason = "plane decision is missing or invalid"
                   end
-                | .runs_on = (if .target == "darkbloom" then $decision.runs_on else .fallback end) ]')
+                | .runs_on = (
+                    if .target == "darkbloom" then $decision.runs_on
+                    elif .profile == "macos_arm64" and .count > 0
+                         and $fallback_reason != "routing is off"
+                         and $fallback_reason != "pull request from a fork"
+                    then $expected
+                    else .fallback
+                    end
+                  ) ]')
           echo "$note"
           # The plane's detail of a fallback (which job failed, until when)
           # on a line of its own: a line that names the lane and its runner
