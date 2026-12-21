@@ -25,25 +25,84 @@ const ext_h_c = @import("quicksilver_ext_c");
 
 /// Comptime ABI signature check between a `translate-c` type from `include/quicksilver_ext.h`
 /// and the corresponding Zig `callconv(.c)` export parameter or return type.
+/// Compares extern structs field by field (count, name, effective alignment, and field ABI types,
+/// including `callconv(.c)` function pointers) with cycle detection for self-referential structs.
 fn abiTypesMatch(comptime CType: type, comptime ZType: type) bool {
+    return abiTypesMatchImpl(CType, ZType, &.{});
+}
+
+fn abiTypesMatchImpl(comptime CType: type, comptime ZType: type, comptime seen: []const [2]type) bool {
     if (CType == ZType) return true;
+    inline for (seen) |pair| {
+        if (pair[0] == CType and pair[1] == ZType) return true;
+    }
+
     const ci = @typeInfo(CType);
     const zi = @typeInfo(ZType);
 
     // Unwrap optional pointer on either side (`?*T` / `?[*:0]T` vs `[*c]T` / `?*anyopaque`).
     if (ci == .optional and zi == .optional) {
-        return abiTypesMatch(ci.optional.child, zi.optional.child);
+        return abiTypesMatchImpl(ci.optional.child, zi.optional.child, seen);
     }
     if (ci == .optional and @typeInfo(ci.optional.child) == .pointer and zi == .pointer) {
-        return abiTypesMatch(ci.optional.child, ZType);
+        return abiTypesMatchImpl(ci.optional.child, ZType, seen);
     }
     if (zi == .optional and @typeInfo(zi.optional.child) == .pointer and ci == .pointer) {
-        return abiTypesMatch(CType, zi.optional.child);
+        return abiTypesMatchImpl(CType, zi.optional.child, seen);
     }
 
     // Integers must match exact signedness and bit width (`size_t` != `uint32_t`, `int` != `uint32_t`).
     if (ci == .int and zi == .int) {
         return ci.int.signedness == zi.int.signedness and ci.int.bits == zi.int.bits;
+    }
+
+    // Fixed-size C arrays (`int32_t shape[8]`, `uint8_t _pad[6]`).
+    if (ci == .array and zi == .array) {
+        return ci.array.len == zi.array.len and
+            abiTypesMatchImpl(ci.array.child, zi.array.child, seen);
+    }
+
+    // Function types (`callconv(.c)` callback pointers such as `QsOpInvokeFn` / `QsOpDeinitFn`).
+    if (ci == .@"fn" and zi == .@"fn") {
+        if (!std.meta.eql(ci.@"fn".attrs.@"callconv", zi.@"fn".attrs.@"callconv")) return false;
+        if (ci.@"fn".attrs.varargs != zi.@"fn".attrs.varargs) return false;
+        const c_ret = ci.@"fn".return_type orelse void;
+        const z_ret = zi.@"fn".return_type orelse void;
+        if (!abiTypesMatchImpl(c_ret, z_ret, seen)) return false;
+        if (ci.@"fn".param_types.len != zi.@"fn".param_types.len) return false;
+        inline for (ci.@"fn".param_types, zi.@"fn".param_types) |cp, zp| {
+            if (!abiTypesMatchImpl(cp.?, zp.?, seen)) return false;
+        }
+        return true;
+    }
+
+    // Extern structs from separate translation units (`ext_h_c.QsOpDesc` vs `qs.ext.QsOpDesc`):
+    // compare layout, size, alignment, field count, field names, effective field alignment, and
+    // every field type. Because C `extern struct` field offsets are a deterministic function of
+    // declaration order and each field's size and alignment, matching all of these guarantees
+    // identical byte layout without computed `@offsetOf`.
+    if (ci == .@"struct" and zi == .@"struct") {
+        const cs = ci.@"struct";
+        const zs = zi.@"struct";
+        if (cs.layout != .@"extern" or zs.layout != .@"extern") return false;
+        if (@sizeOf(CType) != @sizeOf(ZType) or @alignOf(CType) != @alignOf(ZType)) return false;
+        if (cs.field_names.len != zs.field_names.len) return false;
+        const next_seen = seen ++ &[_][2]type{.{ CType, ZType }};
+        inline for (
+            cs.field_names,
+            cs.field_types,
+            cs.field_attrs,
+            zs.field_names,
+            zs.field_types,
+            zs.field_attrs,
+        ) |cn, ct, ca, zn, zt, za| {
+            if (!std.mem.eql(u8, cn, zn)) return false;
+            const c_align = ca.@"align" orelse @alignOf(ct);
+            const z_align = za.@"align" orelse @alignOf(zt);
+            if (c_align != z_align) return false;
+            if (!abiTypesMatchImpl(ct, zt, next_seen)) return false;
+        }
+        return true;
     }
 
     // Pointers must match constness and pointee ABI type.
@@ -56,16 +115,7 @@ fn abiTypesMatch(comptime CType: type, comptime ZType: type) bool {
         }
         // C `char*` translates to `[*c]u8` (or `[*c]i8` on signed-char targets).
         if ((cc == u8 or cc == i8) and (zc == u8 or zc == i8)) return true;
-        // Extern structs from separate translation units (`ext_h_c.QsOpDesc` vs `qs.ext.QsOpDesc`).
-        const cci = @typeInfo(cc);
-        const zci = @typeInfo(zc);
-        if (cci == .@"struct" and zci == .@"struct") {
-            return cci.@"struct".layout == .@"extern" and
-                zci.@"struct".layout == .@"extern" and
-                @sizeOf(cc) == @sizeOf(zc) and
-                @alignOf(cc) == @alignOf(zc);
-        }
-        return abiTypesMatch(cc, zc);
+        return abiTypesMatchImpl(cc, zc, seen);
     }
 
     return false;
@@ -91,7 +141,7 @@ fn checkSig(comptime name: []const u8, comptime c_fn: anytype, comptime z_fn: an
 }
 
 comptime {
-    @setEvalBranchQuota(50_000);
+    @setEvalBranchQuota(100_000);
     // Enforce exact C-header vs Zig-export signature parity for every prototype in
     // `include/quicksilver_ext.h` (all 19 `qs_ext_*` and 4 `qs_mlx_*` entries, no computed @field).
     const checked_names = [_][]const u8{
@@ -297,4 +347,59 @@ pub fn main(init: std.process.Init) !void {
         });
         std.process.exit(1);
     };
+}
+
+test "cabi_audit_tool: abiTypesMatch rejects width, signedness, const, field-order, field-type, and fn-ptr mismatches" {
+    // Scalar width & signedness mismatches
+    try std.testing.expect(!comptime abiTypesMatch(usize, u32));
+    try std.testing.expect(!comptime abiTypesMatch(i32, u32));
+    try std.testing.expect(comptime abiTypesMatch(c_int, i32));
+    try std.testing.expect(comptime abiTypesMatch(usize, usize));
+
+    // Pointer constness mismatch
+    try std.testing.expect(!comptime abiTypesMatch(*const u8, *u8));
+    try std.testing.expect(!comptime abiTypesMatch(*const anyopaque, *anyopaque));
+    try std.testing.expect(comptime abiTypesMatch(?[*:0]const u8, [*c]const u8));
+
+    // Extern struct field-order & field-type mismatches (same size & alignment)
+    const A = extern struct {
+        min_inputs: u32,
+        max_inputs: u32,
+        name: ?[*:0]const u8,
+        userdata: ?*anyopaque,
+    };
+    const A_same = extern struct {
+        min_inputs: u32,
+        max_inputs: u32,
+        name: [*c]const u8,
+        userdata: ?*anyopaque,
+    };
+    const A_swapped = extern struct {
+        max_inputs: u32,
+        min_inputs: u32,
+        userdata: ?*anyopaque,
+        name: ?[*:0]const u8,
+    };
+    const A_signed_mismatch = extern struct {
+        min_inputs: i32,
+        max_inputs: u32,
+        name: ?[*:0]const u8,
+        userdata: ?*anyopaque,
+    };
+    try std.testing.expect(comptime abiTypesMatch(*const A, *const A_same));
+    try std.testing.expect(!comptime abiTypesMatch(*const A, *const A_swapped));
+    try std.testing.expect(!comptime abiTypesMatch(*const A, *const A_signed_mismatch));
+
+    // Self-referential extern struct + fn-pointer field mismatch
+    const NodeA = extern struct {
+        cb: ?*const fn (*@This(), i32) callconv(.c) c_int,
+    };
+    const NodeB_ok = extern struct {
+        cb: ?*const fn ([*c]@This(), c_int) callconv(.c) i32,
+    };
+    const NodeB_bad_arg = extern struct {
+        cb: ?*const fn (*@This(), u32) callconv(.c) c_int,
+    };
+    try std.testing.expect(comptime abiTypesMatch(*NodeA, *NodeB_ok));
+    try std.testing.expect(!comptime abiTypesMatch(*NodeA, *NodeB_bad_arg));
 }

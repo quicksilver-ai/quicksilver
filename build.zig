@@ -3547,6 +3547,12 @@ pub fn build(b: *std.Build) void {
         .name = "ext-cabi-audit",
         .root_module = ext_cabi_audit_tool_mod,
     });
+    const ext_cabi_audit_unit_tests = b.addTest(.{
+        .name = "ext-cabi-audit-test",
+        .root_module = ext_cabi_audit_tool_mod,
+    });
+    const run_ext_cabi_audit_unit_tests = b.addRunArtifact(ext_cabi_audit_unit_tests);
+    test_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     const run_ext_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
     run_ext_cabi_audit.addFileArg(ext_audit_lib_path);
     run_ext_cabi_audit.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
@@ -3568,6 +3574,7 @@ pub fn build(b: *std.Build) void {
     run_mlx_cabi_audit.addArg("--mlx-abi");
     test_step.dependOn(&run_mlx_cabi_audit.step);
     const cabi_audit_step = b.step("cabi-audit", "Audit libquicksilver (default and -Dexport-mlx-abi=true) exported symbols");
+    cabi_audit_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     cabi_audit_step.dependOn(&run_ext_cabi_audit.step);
     cabi_audit_step.dependOn(&run_mlx_cabi_audit.step);
 
