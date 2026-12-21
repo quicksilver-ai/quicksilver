@@ -314,7 +314,7 @@ def apply_ledger(failed, actual, ledger):
     return known, problems
 
 
-def verdict(failed, host_known, actual, ledger):
+def run_verdict(failed, host_known, actual, ledger):
     """The run's report lines and exit status. compare() already set the host-dependent rows apart
     (`host_known`); the ledger judges every row that still fails. Identical, known red and
     host-dependent rows are counted apart, and only a problem fails the run."""
@@ -560,6 +560,26 @@ def selftest():
         sys.exit(f'selftest mixed known + failed: expected fail, got failed={f_list!r}, known={k_list!r}')
     print('selftest mixed known + failed: caught')
 
+    # A host-dependent row and a known-red ledger row in one paravirtual run, through compare()
+    # and run_verdict(): counted apart and passing; one more differing row fails the run.
+    third, line2 = rows[2]['id'], good[0][2]
+    meta2 = line2.split()[1]
+    r, _, rdev = parse('mlxc', records(pv[0]), '\n'.join(pv[1]))
+    for label, run_lines, fail, tail in [
+        ('a host-dependent row and a ledger row', both_diff, False, '1 known red; 0 problems; 1 known host-dependent'),
+        ('both, plus a new red row', swap(both_diff, line2, f'{third} {meta2} 00 02'), True,
+         '1 known red; 1 problems; 1 known host-dependent'),
+    ]:
+        g, _, gdev = parse('quicksilver', records(run_lines), '\n'.join(pv[1]))
+        book = {second: ('#1', digest(g[second]))}
+        f_list, k_list = compare(r, g, rdev, gdev, allowed=syn_allowed)
+        lines_out, got_fail = run_verdict(f_list, k_list, g, book)
+        identical = len(ids) - (3 if fail else 2)
+        expect = f'{identical} of {len(ids)} identical cases; {tail}'
+        if got_fail != fail or lines_out[-1] != expect:
+            sys.exit(f'selftest {label}: expected fail={fail} and {expect!r}, got fail={got_fail} and {lines_out[-1]!r}')
+        print(f'selftest {label}: ' + ('caught: ' if fail else 'pass: ') + lines_out[-1])
+
     # Metadata/length mismatch on an allow-listed row -> MUST still fail (only byte diffs allowed).
     for label, mutated in [
         ('allow-listed row metadata mismatch', swap(pv[0], line0, f'{first} {meta0},9 00 01')),
@@ -707,20 +727,24 @@ def ledger_selftest():
             if 'no \\r and no blank line' not in str(exit):
                 sys.exit(f'selftest {name}: expected the line-rule refusal, got {exit}')
             print(f'selftest {name}: caught: {exit}')
-    # A ledger row and a host-dependent row in one run: counted apart, and only a new red row fails.
-    c = ids[2]
-    actual[c] = ('10,2', b'\x05\x06')
-    host = [(b, 'known host-dependent (#919)')]
-    for name, failed, fail, tail in [
-        ('a ledger row and a host-dependent row', [(a, 'differs')], False,
-         f'{len(ids) - 2} of {len(ids)} identical cases; 1 known red; 0 problems; 1 known host-dependent'),
-        ('both, plus a new red row', [(a, 'differs'), (c, 'differs')], True,
-         f'{len(ids) - 3} of {len(ids)} identical cases; 1 known red; 1 problems; 1 known host-dependent'),
-    ]:
-        lines, got_fail = verdict(failed, host, actual, entry)
-        if got_fail != fail or lines[-1] != tail:
-            sys.exit(f'selftest {name}: expected fail={fail} and {tail!r}, got fail={got_fail} and {lines[-1]!r}')
-        print(f'selftest {name}: ' + ('caught: ' if fail else 'pass: ') + lines[-1])
+    # The file rules of load_ledger(): a symlink and a missing final newline are refused.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        td = Path(tmpdir)
+        good_p, no_nl, link = td/'good.tsv', td/'no_newline.tsv', td/'link.tsv'
+        good_p.write_text(header + '\n')
+        no_nl.write_text(header)
+        link.symlink_to(good_p)
+        if load_ledger(ids, good_p) != {}:
+            sys.exit('selftest an empty ledger file: expected no rows')
+        for name, path, message in [('a ledger symlink', link, 'not a symlink'),
+                                    ('a ledger without a final newline', no_nl, 'lines end in \\n')]:
+            try:
+                load_ledger(ids, path)
+                sys.exit(f'selftest {name}: accepted')
+            except SystemExit as exit:
+                if message not in str(exit):
+                    sys.exit(f'selftest {name}: expected {message!r}, got {exit}')
+                print(f'selftest {name}: caught: {exit}')
 
 
 if sys.argv[1:] == ['--selftest']:
@@ -764,7 +788,7 @@ with tempfile.TemporaryDirectory() as path:
               if 'stock comparison' in line.split('\t')[1]} & native
     if mapped != both:
         sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    lines_out, fail = verdict(failed, known, actual, ledger)
+    lines_out, fail = run_verdict(failed, known, actual, ledger)
     for line in lines_out:
         print(line)
     sys.exit(fail)
