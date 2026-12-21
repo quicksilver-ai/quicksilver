@@ -3186,7 +3186,6 @@ pub fn build(b: *std.Build) void {
     // (#863, Part of #562; handles native macOS `-exported_symbols_list` + deployment target minos,
     // Linux `--version-script`, and documents the plain-Zig fallback for non-macOS cross-builds).
     const lib_builder = struct {
-        const macos_frameworks = [_][]const u8{ "-framework", "Metal", "-framework", "Foundation", "-lobjc" };
         const prefixes_ext = [_][]const u8{"qs_"};
         const prefixes_mlx = [_][]const u8{ "qs_", "mlx_" };
 
@@ -3206,7 +3205,7 @@ pub fn build(b: *std.Build) void {
                 tgt,
                 opt,
                 if (with_mlx_abi) &prefixes_mlx else &prefixes_ext,
-                &macos_frameworks,
+                quickdevice_build.observer_macos_link_args,
             );
         }
     };

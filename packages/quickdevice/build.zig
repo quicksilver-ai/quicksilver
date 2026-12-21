@@ -168,6 +168,28 @@ pub fn buildExportControlledSharedLib(
     return dyn.getEmittedBin();
 }
 
+/// Single owner of the macOS frameworks required by `qd_observe.m` (and every shared library
+/// linking `qd_observe` via `buildExportControlledSharedLib`). Derived into both Zig
+/// `mod.linkFramework(...)` calls and `/usr/bin/clang -dynamiclib` flags at comptime so the
+/// static module and export-controlled dylib link lists can never drift (#863, #826).
+pub const observer_macos_frameworks = [_][]const u8{
+    "Metal",
+    "Foundation",
+    "IOKit",
+    "CoreFoundation",
+};
+
+pub const observer_macos_link_args: []const []const u8 = blk: {
+    var args: [observer_macos_frameworks.len * 2 + 1][]const u8 = undefined;
+    for (observer_macos_frameworks, 0..) |fw, i| {
+        args[i * 2] = "-framework";
+        args[i * 2 + 1] = fw;
+    }
+    args[observer_macos_frameworks.len * 2] = "-lobjc";
+    const final = args;
+    break :blk &final;
+};
+
 fn attachObserverMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {
@@ -176,10 +198,7 @@ fn attachObserverMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.
             .file = b.path("src/c/qd_observe.m"),
             .flags = objcObserverFlags(b, b.root),
         });
-        mod.linkFramework("Metal", .{});
-        mod.linkFramework("Foundation", .{});
-        mod.linkFramework("IOKit", .{});
-        mod.linkFramework("CoreFoundation", .{});
+        for (observer_macos_frameworks) |fw| mod.linkFramework(fw, .{});
     }
 }
 
@@ -302,7 +321,7 @@ pub fn build(b: *std.Build) void {
         target,
         optimize,
         &.{"qs_device_"},
-        &.{ "-framework", "Metal", "-framework", "Foundation", "-lobjc" },
+        observer_macos_link_args,
     );
 
     const cli_mod = b.createModule(.{
