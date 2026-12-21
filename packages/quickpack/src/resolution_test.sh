@@ -578,3 +578,332 @@ test ! -e ran.marker
 reject env QUICKSILVER_ENDPOINT="metal" QPK_DEVICE="profiles/dev-a.yaml" "$qpk" probe
 grep -q ResolutionDrift log
 test ! -e ran.marker
+
+# ── lockreader-class matrix: all 14 lock-reading commands x all 9 inputs + R18 recovery ──
+reject_fast() {
+    rc=0
+    perl -e 'alarm 5; exec @ARGV' "$@" >log 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 142 ]; then
+        echo "expected fast refusal (got rc=$rc): $*" >&2
+        cat log >&2
+        exit 1
+    fi
+}
+
+check_lock_err() {
+    case_label=$1
+    want_err=$2
+    want_prefix=$3
+    want_frag=$4
+    shift 4
+    reject_fast "$@"
+    if grep -Fq "$want_err" log; then
+        :
+    else
+        echo "FAIL [$case_label]: missing error $want_err" >&2
+        cat log >&2
+        exit 1
+    fi
+    if grep -Fq "$want_prefix" log; then
+        :
+    else
+        echo "FAIL [$case_label]: missing command prefix '$want_prefix'" >&2
+        cat log >&2
+        exit 1
+    fi
+    if grep -Fq "$want_frag" log; then
+        :
+    else
+        echo "FAIL [$case_label]: missing diagnostic '$want_frag'" >&2
+        cat log >&2
+        exit 1
+    fi
+}
+
+mkdir -p "$work/lrmatrix/upstream" "$work/lrmatrix/pub"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/lrmatrix/upstream/LICENSE"
+printf 'payload\n' > "$work/lrmatrix/upstream/data"
+cat > "$work/lrmatrix/quickpack.yaml" <<'YAML'
+package:
+  name: lrmatrix
+  version: 0.1.0
+  license: MIT
+scripts:
+  probe: "echo RAN-PROBE"
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+cd "$work/lrmatrix"
+"$qpk" install --endpoint cpu --device apple-m4
+cp quickpack.yaml good.yaml
+cp quickpack.lock good.lock
+
+# Build a genuine version-1 lock carrying a v2-format digest (sha256-tree-v2:...) so
+# refusal MUST come from the reader's legacy version gate, not LegacyDigest.
+python3 - <<'PY'
+import pathlib, re
+text = pathlib.Path("good.lock").read_text("ascii")
+m = re.search(r"^    packages:\n((?:      .*\n)+)", text, flags=re.M)
+assert m, text
+pkgs = "\n".join(line[4:] for line in m.group(1).splitlines()) + "\n"
+pkgs = re.sub(r"^    (?:base_identity_sha256|source_sha256|prepared_sha256): .*\n", "", pkgs, flags=re.M)
+pkgs = re.sub(r"^    edges:\n(?:      .*\n)+", "    required_by:\n      - lrmatrix\n", pkgs, flags=re.M)
+pathlib.Path("v1_v2entries.lock").write_text("version: 1\npackages:\n" + pkgs, "ascii")
+PY
+
+# Separate git worktree for `qpk publish --check` matrix rows.
+printf 'Apache License\nVersion 2.0, January 2004\n' > "$work/lrmatrix/pub/LICENSE"
+cat > "$work/lrmatrix/pub/quickpack.yaml" <<'YAML'
+package:
+  name: lrpub
+  version: 0.1.0
+  license: Apache-2.0
+YAML
+git -C "$work/lrmatrix/pub" init -q -b main
+git -C "$work/lrmatrix/pub" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
+git -C "$work/lrmatrix/pub" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
+lrmatrix_pub_base=$(git -C "$work/lrmatrix/pub" rev-parse HEAD)
+
+run_publish_matrix_case() {
+    case_kind=$1
+    want_err=$2
+    want_frag=$3
+    git -C "$work/lrmatrix/pub" reset -q --hard "$lrmatrix_pub_base"
+    rm -rf "$work/lrmatrix/pub/quickpack.lock"
+    case "$case_kind" in
+        missing)
+            (cd "$work/lrmatrix/pub" && "$qpk" publish --check >log 2>&1)
+            return
+            ;;
+        directory)
+            mkdir "$work/lrmatrix/pub/quickpack.lock"
+            printf 'dir-entry\n' > "$work/lrmatrix/pub/quickpack.lock/entry"
+            ;;
+        dangling_symlink|chmod_000)
+            ln -s /nonexistent/lock "$work/lrmatrix/pub/quickpack.lock"
+            ;;
+        oversize)
+            cp "$work/lrmatrix/oversize.lock" "$work/lrmatrix/pub/quickpack.lock"
+            ;;
+        version_99)
+            printf 'version: 99\npackages: {}\n' > "$work/lrmatrix/pub/quickpack.lock"
+            ;;
+        unterminated)
+            printf 'version: 2\nresolution: "truncated\n' > "$work/lrmatrix/pub/quickpack.lock"
+            ;;
+        v1_v2entries)
+            cp "$work/lrmatrix/v1_v2entries.lock" "$work/lrmatrix/pub/quickpack.lock"
+            ;;
+    esac
+    git -C "$work/lrmatrix/pub" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
+    git -C "$work/lrmatrix/pub" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm "case-$case_kind"
+    (cd "$work/lrmatrix/pub" && reject_fast "$qpk" publish --check)
+    mv "$work/lrmatrix/pub/log" log
+    if [ "$case_kind" = dangling_symlink ] || [ "$case_kind" = chmod_000 ]; then
+        if grep -Eiq 'symlink|unreadable|cannot read' log; then
+            :
+        else
+            echo "FAIL [publish:$case_kind]: missing symlink/unreadable diagnostic" >&2
+            cat log >&2
+            exit 1
+        fi
+    else
+        frag_pre=${want_frag%%quickpack.lock*}
+        frag_post=${want_frag#*quickpack.lock}
+        if grep -Fq "$want_err" log && grep -Fq "qpk publish: $frag_pre" log && grep -Fq "quickpack.lock$frag_post" log; then
+            :
+        else
+            echo "FAIL [publish:$case_kind]: expected $want_err + qpk publish: $frag_pre ... quickpack.lock$frag_post" >&2
+            cat log >&2
+            exit 1
+        fi
+        if [ "$case_kind" = v1_v2entries ]; then
+            if grep -Fq "migrate the v1 lock" log && grep -Fq "qpk lock" log; then
+                :
+            else
+                echo "FAIL [publish:v1_v2entries]: missing migration hint" >&2
+                cat log >&2
+                exit 1
+            fi
+        fi
+    fi
+    git -C "$work/lrmatrix/pub" reset -q --hard "$lrmatrix_pub_base"
+}
+
+# Pre-build a 4 MiB + 1 byte file (valid UTF-8 text so publish paranoid scan does not fail on NULs).
+python3 - <<'PY'
+import pathlib
+pathlib.Path("oversize.lock").write_bytes(b"# " + b"a" * (4 * 1024 * 1024 - 1))
+assert pathlib.Path("oversize.lock").stat().st_size == 4 * 1024 * 1024 + 1
+PY
+
+# 1. Input: missing lock (each command's declared missing-lock policy).
+rm -f quickpack.lock
+"$qpk" list >log 2>&1
+grep -Fq ", unlocked" log
+"$qpk" licenses >log 2>&1
+grep -Fq "0 locked package(s)" log
+"$qpk" notices >log 2>&1
+"$qpk" tree >log 2>&1
+test ! -s log
+reject_fast "$qpk" why fixture
+grep -Fq "UnknownDependency" log
+reject_fast "$qpk" path fixture
+grep -Fq "UnknownDependency" log
+"$qpk" scan .quickpack >log 2>&1
+grep -Fq "no lockfile" log
+"$qpk" run --endpoint cpu --device apple-m4 probe >log 2>&1
+grep -Fq "RAN-PROBE" log
+check_lock_err "verify:missing" "LockfileNotFound" "qpk verify: " "'quickpack.lock' not found (run" "$qpk" verify
+check_lock_err "patch-edit:missing" "LockfileNotFound" "qpk patch edit: " "(install the dependency first)" "$qpk" patch edit fixture data
+check_lock_err "install-frozen:missing" "LockfileNotFound" "qpk install: " "'quickpack.lock' not found" "$qpk" install --frozen --endpoint cpu --device apple-m4
+run_publish_matrix_case missing "" ""
+"$qpk" remove fixture >log 2>&1
+cp good.yaml quickpack.yaml
+"$qpk" install --endpoint cpu --device apple-m4 >log 2>&1
+cp good.lock quickpack.lock
+
+# Helper: run all 13 local commands + publish against one non-missing bad lock input.
+run_bad_input_matrix() {
+    kind=$1
+    want_err=$2
+    want_frag=$3
+    for spec in \
+        "list|qpk list: |list" \
+        "licenses|qpk licenses: |licenses" \
+        "notices|qpk notices: |notices" \
+        "verify|qpk verify: |verify" \
+        "scan|qpk scan: |scan .quickpack" \
+        "run|qpk run: |run --endpoint cpu --device apple-m4 probe" \
+        "remove|qpk remove: |remove fixture" \
+        "tree|qpk tree: |tree" \
+        "why|qpk why: |why fixture" \
+        "path|qpk path: |path fixture" \
+        "patch-edit|qpk patch edit: |patch edit fixture data" \
+        "install|qpk install: |install --endpoint cpu --device apple-m4" \
+        "install-frozen|qpk install: |install --frozen --endpoint cpu --device apple-m4"; do
+        IFS='|' read -r label prefix args_str <<< "$spec"
+        # shellcheck disable=SC2086
+        check_lock_err "$label:$kind" "$want_err" "$prefix" "$want_frag" "$qpk" $args_str
+    done
+    if [ "$kind" != fifo ]; then
+        run_publish_matrix_case "$kind" "$want_err" "$want_frag"
+    fi
+}
+
+# 2. Input: directory
+rm -rf quickpack.lock
+mkdir quickpack.lock
+run_bad_input_matrix directory LockfileIsDirectory "cannot read quickpack.lock (is a directory, expected a lockfile)"
+rmdir quickpack.lock
+
+# 3. Input: FIFO
+mkfifo quickpack.lock
+run_bad_input_matrix fifo LockfileUnreadable "cannot read quickpack.lock (unreadable: unexpected file type)"
+rm -f quickpack.lock
+
+# 4. Input: dangling symlink
+ln -s /nonexistent/lock quickpack.lock
+run_bad_input_matrix dangling_symlink LockfileUnreadable "cannot read quickpack.lock (unreadable: IsSymlink)"
+rm -f quickpack.lock
+
+# 5. Input: chmod 000
+if [ "$(id -u)" != 0 ]; then
+    cp good.lock quickpack.lock
+    chmod 000 quickpack.lock
+    run_bad_input_matrix chmod_000 LockfileUnreadable "cannot read quickpack.lock (unreadable: AccessDenied)"
+    chmod 644 quickpack.lock
+    rm -f quickpack.lock
+fi
+
+# 6. Input: 4 MiB + 1 byte
+cp oversize.lock quickpack.lock
+run_bad_input_matrix oversize LockfileUnreadable "cannot read quickpack.lock (unreadable: TooLarge)"
+rm -f quickpack.lock
+
+# 7. Input: version: 99
+printf 'version: 99\npackages: {}\n' > quickpack.lock
+run_bad_input_matrix version_99 LockfileMalformed "malformed quickpack.lock (InvalidLockfile)"
+
+# 8. Input: unterminated string
+printf 'version: 2\nresolution: "truncated\n' > quickpack.lock
+run_bad_input_matrix unterminated LockfileMalformed "malformed quickpack.lock (UnterminatedString)"
+
+# 9. Input: version: 1 with v2 entries
+cp v1_v2entries.lock quickpack.lock
+for spec in \
+    "verify|qpk verify: |verify" \
+    "scan|qpk scan: |scan .quickpack" \
+    "run|qpk run: |run --endpoint cpu --device apple-m4 probe" \
+    "remove|qpk remove: |remove fixture" \
+    "patch-edit|qpk patch edit: |patch edit fixture data" \
+    "install|qpk install: |install --endpoint cpu --device apple-m4" \
+    "install-frozen|qpk install: |install --frozen --endpoint cpu --device apple-m4"; do
+    IFS='|' read -r label prefix args_str <<< "$spec"
+    # shellcheck disable=SC2086
+    check_lock_err "$label:v1_v2entries" LegacyLockfile "$prefix" "quickpack.lock" "$qpk" $args_str
+    if grep -Fq "migrate the v1 lock" log && grep -Fq "qpk lock" log; then
+        :
+    else
+        echo "FAIL [$label:v1_v2entries]: missing v1 migration hint" >&2
+        cat log >&2
+        exit 1
+    fi
+done
+run_publish_matrix_case v1_v2entries LegacyLockfile "quickpack.lock"
+# Read-only inspection commands still allow version: 1 locks.
+"$qpk" list >log 2>&1
+"$qpk" licenses >log 2>&1
+"$qpk" notices >log 2>&1
+"$qpk" tree >log 2>&1
+grep -Fq "lrmatrix -> fixture" log
+"$qpk" why fixture >log 2>&1
+grep -Fq "lrmatrix -> fixture" log
+"$qpk" path fixture >log 2>&1
+grep -Fq ".quickpack/libs/fixture" log
+# Migration pin: `qpk update` and `qpk lock` still read and migrate a v1 lock.
+cp v1_v2entries.lock quickpack.lock
+"$qpk" update --endpoint cpu --device apple-m4 >log 2>&1
+grep -q '^version: 4$' quickpack.lock
+cp v1_v2entries.lock quickpack.lock
+"$qpk" lock --endpoint cpu --device apple-m4 >log 2>&1
+grep -q '^version: 4$' quickpack.lock
+
+# R18: interrupted publish + quickpack.lock replaced by a directory -> every command prints
+# the SAME recovery error and leaves quickpack.lock/ and .qpk-history/pending untouched.
+mkdir -p "$work/lrrec/upstream"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/lrrec/upstream/LICENSE"
+printf 'rec-data\n' > "$work/lrrec/upstream/data"
+cat > "$work/lrrec/quickpack.yaml" <<'YAML'
+package:
+  name: lrrec
+  version: 0.1.0
+  license: MIT
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+cd "$work/lrrec"
+"$qpk" install --endpoint cpu --device apple-m4
+mkdir -p .qpk-history/qpk-stage0/store
+cp .quickpack/.qpk-lock .qpk-history/pending
+live_ino=$(python3 -c 'import os; print(os.lstat(".quickpack").st_ino)')
+printf 'v1\nstage=.qpk-history/qpk-stage0/store\ninode=%s\nprior=\n' "$live_ino" > .qpk-history/journal
+rm -f quickpack.lock
+mkdir quickpack.lock
+for cmd_args in "list" "verify" "tree" "install --frozen --endpoint cpu --device apple-m4" "install --endpoint cpu --device apple-m4" "remove fixture" "patch edit fixture data"; do
+    # shellcheck disable=SC2086
+    reject_fast "$qpk" $cmd_args
+    if grep -Fq "PublishFailed" log && grep -Fq "pending publish cannot complete: quickpack.lock is a directory" log; then
+        :
+    else
+        echo "FAIL [R18:$cmd_args]: expected consistent recovery error" >&2
+        cat log >&2
+        exit 1
+    fi
+    test -d quickpack.lock
+    test -f .qpk-history/pending
+done

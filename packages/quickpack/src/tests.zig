@@ -9230,6 +9230,124 @@ test "#822: declared profile without endpoints: settles to cpu when provided and
     try std.testing.expect(std.mem.indexOf(u8, choice.message, "endpoints:") != null);
 }
 
+test "lockreader-class DRIFT: installTransactional refuses malformed quickpack.lock with LockfileMalformed" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+
+    const prev_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(prev_cwd);
+    const prev_cwd_z = try alloc.dupeSentinel(u8, prev_cwd, 0);
+    defer alloc.free(prev_cwd_z);
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(prev_cwd_z.ptr);
+
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, "upstream");
+    try cwd.writeFile(io, .{
+        .sub_path = "upstream/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try cwd.writeFile(io, .{ .sub_path = "upstream/data", .data = "v1\n" });
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: drift-install
+        \\  version: 0.1.0
+        \\libs:
+        \\  fixture:
+        \\    source: path
+        \\    path: upstream
+        \\
+    );
+    defer m.deinit();
+
+    // Plant a malformed quickpack.lock on disk before calling installTransactional directly.
+    try cwd.writeFile(io, .{
+        .sub_path = manifest.LOCK_FILE,
+        .data = "version: 99\npackages: {}\n",
+    });
+
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+    try std.testing.expectError(
+        error.LockfileMalformed,
+        fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{}),
+    );
+}
+
+test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with LockfileMalformed" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+
+    const prev_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(prev_cwd);
+    const prev_cwd_z = try alloc.dupeSentinel(u8, prev_cwd, 0);
+    defer alloc.free(prev_cwd_z);
+
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(prev_cwd_z.ptr);
+
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, "upstream");
+    try cwd.writeFile(io, .{
+        .sub_path = "upstream/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try cwd.writeFile(io, .{ .sub_path = "upstream/data", .data = "v1\n" });
+
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: drift-rollback
+        \\  version: 0.1.0
+        \\libs:
+        \\  fixture:
+        \\    source: path
+        \\    path: upstream
+        \\
+    );
+    defer m.deinit();
+
+    // Two installs create a valid rollback history slot.
+    {
+        var lf = manifest.Lockfile.init(alloc);
+        defer lf.deinit();
+        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{});
+    }
+    try cwd.writeFile(io, .{ .sub_path = "upstream/data", .data = "v2\n" });
+    {
+        var lf = manifest.Lockfile.init(alloc);
+        defer lf.deinit();
+        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{});
+    }
+
+    // Corrupt the history slot's lockfile so rollback must fail closed with LockfileMalformed.
+    const slot_id = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
+    defer alloc.free(slot_id);
+    const slot_lock_path = try std.fmt.allocPrint(alloc, ".qpk-history/{s}/lock", .{slot_id});
+    defer alloc.free(slot_lock_path);
+    try cwd.writeFile(io, .{
+        .sub_path = slot_lock_path,
+        .data = "version: 99\npackages: {}\n",
+    });
+
+    try std.testing.expectError(error.LockfileMalformed, fetcher.rollback(alloc, io));
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
