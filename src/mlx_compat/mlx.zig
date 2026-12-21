@@ -8846,7 +8846,7 @@ fn quantRefuse(op: QuantOp, msg: []const u8) ?QuantDims {
 /// The one admission rule for affine quantized calls (quantize, dequantize, quantized_matmul,
 /// gather_qmm). It checks every argument before any cast or dispatch. Stricter than stock in
 /// three places: scales and biases must have the exact shape w.shape[:-1] + [K / group_size],
-/// the group axis must be nonzero, and quantize packs only 2, 4 and 8 bits.
+/// the group axis must be nonzero, and 1-bit affine is refused.
 fn quantAdmit(a: QuantArgs) ?QuantDims {
     if (a.mode) |m| {
         if (!std.mem.eql(u8, std.mem.span(m), "affine")) return quantRefuse(a.op, "only mode \"affine\" is supported");
@@ -8854,9 +8854,7 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
     const gs_c: c_int = if (a.group_size.has_value) a.group_size.value else 64;
     const bits_c: c_int = if (a.bits.has_value) a.bits.value else 4;
     if (gs_c != 32 and gs_c != 64 and gs_c != 128) return quantRefuse(a.op, "group_size must be 32, 64 or 128");
-    if (a.op == .quantize) {
-        if (bits_c != 2 and bits_c != 4 and bits_c != 8) return quantRefuse(a.op, "bits must be 2, 4 or 8");
-    } else switch (bits_c) {
+    switch (bits_c) {
         2, 3, 4, 5, 6, 8 => {},
         else => return quantRefuse(a.op, "bits must be 2, 3, 4, 5, 6 or 8"),
     }
