@@ -9,6 +9,7 @@
 //!   - AMD ROCm / HIP (hipRTC / MFMA / HIP Graphs) — portable VTable contract
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const backend = @import("backend/backend.zig");
 pub const qd_observe = @import("qd_observe");
@@ -37,6 +38,7 @@ pub const metal_units = @import("metal_units");
 pub const op_contract = @import("op_contract");
 pub const plugin_boundary = @import("plugin_boundary.zig");
 pub const types = @import("types.zig");
+pub const device_facts = @import("device_facts.zig");
 pub const device = @import("device.zig");
 pub const buffer = @import("buffer.zig");
 pub const pool = @import("pool.zig");
@@ -90,6 +92,11 @@ pub const getMathOrder = types.getMathOrder;
 pub const setMathOrder = types.setMathOrder;
 pub const isMlxMathOrder = types.isMlxMathOrder;
 pub const Tensor = types.Tensor;
+pub const DeviceFacts = device_facts.DeviceFacts;
+pub const MemoryLedger = device_facts.MemoryLedger;
+pub const Reservation = device_facts.Reservation;
+pub const BufferCharge = device_facts.BufferCharge;
+pub const LedgerSnapshot = device_facts.LedgerSnapshot;
 pub const Device = device.Device;
 pub const DeviceInfo = device.DeviceInfo;
 pub const Stream = device.Stream;
@@ -139,6 +146,25 @@ pub const Context = struct {
     /// `PipelineCache`, and `WrapCache` that tear down in `#528` S1/T01 order in `deinit()`.
     pub fn initWithVTable(allocator: std.mem.Allocator, vt: *const backend.VTable) Error!Context {
         var dev = try Device.initWithVTable(vt);
+        errdefer dev.deinit();
+        var stream = try dev.createStream();
+        errdefer stream.deinit();
+        return initFromDeviceAndStream(allocator, dev, stream);
+    }
+
+    /// Test-only `Context` initializer attaching a caller-owned test `DeviceFacts` without
+    /// touching the process registry or host probe (compile error outside `builtin.is_test`).
+    pub fn initForTest(
+        allocator: std.mem.Allocator,
+        vt: *const backend.VTable,
+        facts: *DeviceFacts,
+    ) Error!Context {
+        comptime {
+            if (!builtin.is_test) {
+                @compileError("Context.initForTest may only be called in test builds");
+            }
+        }
+        var dev = try Device.initForTest(vt, facts);
         errdefer dev.deinit();
         var stream = try dev.createStream();
         errdefer stream.deinit();
@@ -247,4 +273,5 @@ test {
     _ = mlx_nax_gemm;
     _ = ops;
     _ = ext.llm;
+    _ = @import("pagesize_slice_b_tests.zig");
 }

@@ -1219,7 +1219,10 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
         } else |_| {}
     } else |_| {}
 
-    return buildLinuxHostProbeWithMem(allocator, cpu_info, os_ver, nv_drv, Arch.fromBuiltin(), host_mem_bytes, cards.items);
+    var hp = try buildLinuxHostProbeWithMem(allocator, cpu_info, os_ver, nv_drv, Arch.fromBuiltin(), host_mem_bytes, cards.items);
+    const kfd_count: u32 = @intCast(@min(kfd_nodes.items.len, std.math.maxInt(u32)));
+    if (kfd_count > hp.vendor_gpu_counts.amd) hp.vendor_gpu_counts.amd = kfd_count;
+    return hp;
 }
 
 // ── Overlay Slot Naming, Classification & Complete-Profile Reader (#366/#687) ─
@@ -1503,12 +1506,158 @@ pub const ProbedGpu = struct {
     }
 };
 
+/// Canonical parsed PCI bus address (`dddd:bb:dd.f`, lowercase hex, #306 P1-3).
+pub const PciBusId = struct {
+    domain: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+
+    pub fn eql(self: PciBusId, other: PciBusId) bool {
+        return self.domain == other.domain and
+            self.bus == other.bus and
+            self.device == other.device and
+            self.function == other.function;
+    }
+};
+
+/// Single-owner device join key connecting a runtime backend handle to its probed
+/// `quickdevice` GPU record (#306 Slice B, P1-3).
+pub const JoinKey = union(enum) {
+    metal_registry: u64,
+    pci_bus_id: PciBusId,
+    drm_card: u32,
+
+    pub fn eql(self: JoinKey, other: JoinKey) bool {
+        return switch (self) {
+            .metal_registry => |a| switch (other) {
+                .metal_registry => |b| a == b,
+                else => false,
+            },
+            .pci_bus_id => |a| switch (other) {
+                .pci_bus_id => |b| a.eql(b),
+                else => false,
+            },
+            .drm_card => |a| switch (other) {
+                .drm_card => |b| a == b,
+                else => false,
+            },
+        };
+    }
+
+    pub fn formatBuf(self: JoinKey, buf: []u8) error{NoSpaceLeft}![]const u8 {
+        return switch (self) {
+            .metal_registry => |reg| std.fmt.bufPrint(buf, "metal:0x{x}", .{reg}),
+            .pci_bus_id => |p| std.fmt.bufPrint(buf, "{x:0>4}:{x:0>2}:{x:0>2}.{x:0>1}", .{ p.domain, p.bus, p.device, p.function }),
+            .drm_card => |idx| std.fmt.bufPrint(buf, "drm:card{d}", .{idx}),
+        };
+    }
+};
+
+/// Formats a Metal `registryID` as the canonical join key `"metal:0x<hex>"`.
+/// Returns `error.InvalidJoinKey` when `registry_id == 0`.
+pub fn formatMetalJoinKey(buf: []u8, registry_id: u64) error{ InvalidJoinKey, NoSpaceLeft }![]const u8 {
+    if (registry_id == 0) return error.InvalidJoinKey;
+    return (JoinKey{ .metal_registry = registry_id }).formatBuf(buf);
+}
+
+/// Parses and canonicalizes a PCI bus ID (`[dddd:]bb:dd.f`, case-insensitive, optional `"pci:"` prefix)
+/// into canonical lowercase `"dddd:bb:dd.f"`.
+pub fn formatPciJoinKey(buf: []u8, raw_pci: []const u8) error{ InvalidJoinKey, NoSpaceLeft }![]const u8 {
+    const parsed = parsePciBusId(raw_pci) orelse return error.InvalidJoinKey;
+    return (JoinKey{ .pci_bus_id = parsed }).formatBuf(buf);
+}
+
+fn parsePciBusId(raw_in: []const u8) ?PciBusId {
+    var s = std.mem.trim(u8, raw_in, " \t\r\n");
+    if (s.len == 0) return null;
+    if (std.ascii.startsWithIgnoreCase(s, "pci:")) s = s[4..];
+    const dot = std.mem.lastIndexOfScalar(u8, s, '.') orelse return null;
+    const func_str = s[dot + 1 ..];
+    const head = s[0..dot];
+    if (func_str.len == 0 or func_str.len > 2) return null;
+    const func = std.fmt.parseInt(u8, func_str, 16) catch return null;
+    if (func > 7) return null;
+
+    var parts = std.mem.splitScalar(u8, head, ':');
+    const p0 = parts.next() orelse return null;
+    const p1 = parts.next() orelse return null;
+    const p2_opt = parts.next();
+    if (parts.next() != null) return null;
+
+    var domain: u16 = 0;
+    var bus_str: []const u8 = p0;
+    var dev_str: []const u8 = p1;
+    if (p2_opt) |p2| {
+        if (p0.len == 0 or p0.len > 4) return null;
+        domain = std.fmt.parseInt(u16, p0, 16) catch return null;
+        bus_str = p1;
+        dev_str = p2;
+    }
+    if (bus_str.len == 0 or bus_str.len > 2 or dev_str.len == 0 or dev_str.len > 2) return null;
+    const bus = std.fmt.parseInt(u8, bus_str, 16) catch return null;
+    const dev = std.fmt.parseInt(u8, dev_str, 16) catch return null;
+    if (dev > 31) return null;
+    return .{ .domain = domain, .bus = bus, .device = dev, .function = func };
+}
+
+/// Parses a canonical device join key (`metal:0x<hex>`, `[pci:]<dddd:bb:dd.f>`, or `drm:card<N>`).
+/// Returns `null` on unknown or malformed syntax.
+pub fn parseJoinKey(raw_in: []const u8) ?JoinKey {
+    const s = std.mem.trim(u8, raw_in, " \t\r\n");
+    if (s.len == 0) return null;
+    if (std.ascii.startsWithIgnoreCase(s, "metal:0x")) {
+        const hex = s["metal:0x".len..];
+        if (hex.len == 0) return null;
+        const reg = std.fmt.parseInt(u64, hex, 16) catch return null;
+        if (reg == 0) return null;
+        return .{ .metal_registry = reg };
+    }
+    if (std.ascii.startsWithIgnoreCase(s, "drm:card")) {
+        const digits = s["drm:card".len..];
+        if (digits.len == 0) return null;
+        const idx = std.fmt.parseInt(u32, digits, 10) catch return null;
+        return .{ .drm_card = idx };
+    }
+    if (parsePciBusId(s)) |pci| {
+        return .{ .pci_bus_id = pci };
+    }
+    return null;
+}
+
+/// Returns true iff `a` and `b` both parse as valid `JoinKey`s representing the same hardware device.
+pub fn joinKeysEqual(a: []const u8, b: []const u8) bool {
+    const ka = parseJoinKey(a) orelse return false;
+    const kb = parseJoinKey(b) orelse return false;
+    return ka.eql(kb);
+}
+
+/// Raw per-vendor GPU counts observed during host probing (B-1: `MTLCopyAllDevices().count`
+/// for Apple, raw KFD candidate list length before `pickKfdNode` / DRM cards for AMD, and
+/// NVIDIA DRM card count / `cuDeviceGetCount` for NVIDIA).
+pub const VendorGpuCounts = struct {
+    apple: u32 = 0,
+    amd: u32 = 0,
+    nvidia: u32 = 0,
+
+    pub fn forVendor(self: VendorGpuCounts, vendor: Vendor) u32 {
+        return switch (vendor) {
+            .apple => self.apple,
+            .amd => self.amd,
+            .nvidia => self.nvidia,
+            else => 0,
+        };
+    }
+};
+
 /// Result of multi-device host probing: CPU/OS baseline profile plus every discovered GPU.
 pub const HostProbe = struct {
     /// Host baseline profile (CPU/OS facts; when 1+ GPU exists, matches `gpus[0].profile`).
     host_profile: DeviceProfile = .{},
     /// Every discovered GPU in deterministic preference order.
     gpus: []ProbedGpu = &.{},
+    /// Raw per-vendor GPU counts observed on the host (B-1 plugin-join gate).
+    vendor_gpu_counts: VendorGpuCounts = .{},
     /// Non-empty summary when a loaded overlay modified the probed device record (#826 S1c).
     overlay_note: []const u8 = "",
 
@@ -1522,7 +1671,7 @@ pub const HostProbe = struct {
 
     pub fn findGpuById(self: *const HostProbe, id: []const u8) ?*const ProbedGpu {
         for (self.gpus) |*g| {
-            if (std.ascii.eqlIgnoreCase(g.id, id)) return g;
+            if (joinKeysEqual(g.id, id) or std.ascii.eqlIgnoreCase(g.id, id)) return g;
         }
         return null;
     }
@@ -1642,6 +1791,12 @@ pub fn buildLinuxHostProbeWithMem(
         gpus.deinit(allocator);
     }
 
+    var amd_count: u32 = 0;
+    var nvidia_count: u32 = 0;
+    for (cards) |card| {
+        if (card.pci_vendor == 0x1002) amd_count += 1 else if (card.pci_vendor == 0x10de) nvidia_count += 1;
+    }
+
     for (cards) |card| {
         if (card.pci_vendor == 0) continue;
         var p = try base.clone(allocator);
@@ -1727,10 +1882,14 @@ pub fn buildLinuxHostProbeWithMem(
             p.deinit(allocator);
             continue;
         }
-        const id = if (card.pci_slot.len > 0)
-            try allocator.dupe(u8, card.pci_slot)
-        else
-            try std.fmt.allocPrint(allocator, "drm:card{d}", .{card.card_index});
+        var id_buf: [64]u8 = undefined;
+        const id = if (card.pci_slot.len > 0) blk_id: {
+            const canon = formatPciJoinKey(&id_buf, card.pci_slot) catch card.pci_slot;
+            break :blk_id try allocator.dupe(u8, canon);
+        } else blk_id: {
+            const drm_id = (JoinKey{ .drm_card = card.card_index }).formatBuf(&id_buf) catch unreachable;
+            break :blk_id try allocator.dupe(u8, drm_id);
+        };
         errdefer allocator.free(id);
 
         try gpus.append(allocator, .{
@@ -1760,6 +1919,10 @@ pub fn buildLinuxHostProbeWithMem(
     return .{
         .host_profile = host_profile,
         .gpus = gpus_owned,
+        .vendor_gpu_counts = .{
+            .amd = amd_count,
+            .nvidia = nvidia_count,
+        },
     };
 }
 
@@ -1773,6 +1936,21 @@ pub fn buildMacOsHostProbe(
     os_ver: []const u8,
     arch: Arch,
     metal_devs: []const QdObservation,
+) !HostProbe {
+    return buildMacOsHostProbeWithTotal(allocator, brand, ncpu, mem_bytes, os_ver, arch, metal_devs, metal_devs.len);
+}
+
+/// Same as `buildMacOsHostProbe`, recording the raw `MTLCopyAllDevices().count` in
+/// `vendor_gpu_counts.apple` even when truncated to `MAX_PROBED_GPUS` (B-1).
+pub fn buildMacOsHostProbeWithTotal(
+    allocator: Allocator,
+    brand: []const u8,
+    ncpu: u32,
+    mem_bytes: u64,
+    os_ver: []const u8,
+    arch: Arch,
+    metal_devs: []const QdObservation,
+    total_apple_gpus: usize,
 ) !HostProbe {
     var base: DeviceProfile = .{
         .schema_version = prof.CURRENT_SCHEMA_VERSION,
@@ -1819,10 +1997,11 @@ pub fn buildMacOsHostProbe(
 
         const eps = try gpuEndpointsFromProfile(allocator, &p);
         errdefer prof.freeStrList(allocator, eps);
-        const id = if (minfo.registry_id != 0)
-            try std.fmt.allocPrint(allocator, "metal:0x{x}", .{minfo.registry_id})
-        else
-            try std.fmt.allocPrint(allocator, "metal:idx-{d}", .{idx});
+        var id_buf: [64]u8 = undefined;
+        const id = if (minfo.registry_id != 0) blk_id: {
+            const k = formatMetalJoinKey(&id_buf, minfo.registry_id) catch unreachable;
+            break :blk_id try allocator.dupe(u8, k);
+        } else try std.fmt.allocPrint(allocator, "metal:idx-{d}", .{idx});
         errdefer allocator.free(id);
 
         try gpus.append(allocator, .{
@@ -1875,6 +2054,9 @@ pub fn buildMacOsHostProbe(
     return .{
         .host_profile = host_profile,
         .gpus = gpus_owned,
+        .vendor_gpu_counts = .{
+            .apple = @intCast(@min(@max(total_apple_gpus, metal_devs.len), std.math.maxInt(u32))),
+        },
     };
 }
 
@@ -1926,18 +2108,19 @@ pub fn probeHostDevices(allocator: Allocator, options: ProbeOptions) !HostProbe 
             defer if (os_ver) |o| allocator.free(o);
 
             var obs_buf: [MAX_PROBED_GPUS]QdObservation = undefined;
-            const obs_slice: []const QdObservation = if (options.query_metal)
-                qd_observe.observeAll(&obs_buf)
+            const obs_res: qd_observe.ObserveAllResult = if (options.query_metal)
+                qd_observe.observeAllWithTotal(&obs_buf)
             else
-                &.{};
-            break :blk try buildMacOsHostProbe(
+                .{ .slice = &.{}, .total_count = 0 };
+            break :blk try buildMacOsHostProbeWithTotal(
                 allocator,
                 brand orelse "",
                 ncpu,
                 mem_bytes,
                 os_ver orelse "",
                 Arch.fromBuiltin(),
-                obs_slice,
+                obs_res.slice,
+                obs_res.total_count,
             );
         },
         .linux => try probeLinux(allocator, .{}),

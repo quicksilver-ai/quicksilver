@@ -127,7 +127,14 @@ test "types: Arena.init and allocBytes refuse align-up overflow without panickin
     };
     var vt = qs.backend.hip.vtable;
     vt.bufferAlloc = Mock.bufAlloc;
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot(), .facts = facts };
 
     const max = std.math.maxInt(usize);
     try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max));
@@ -1754,11 +1761,19 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
 
     // Note: backend kind is `.cuda` (NOT `.metal`), proving every gate checks vtable slots
     // rather than `info.backend == .metal`.
+    var prof_t5: qs.quickdevice.DeviceProfile = .{};
+    defer prof_t5.deinit(std.testing.allocator);
+    try prof_t5.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_t5.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_t5.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_t5 = try qs.device_facts.initForTest(&prof_t5);
+    defer qs.device_facts.deinitForTest(facts_t5);
     const dev: qs.Device = .{
         .vt = &Rec.vt,
         .raw = DEV_RAW,
         .info = .{ .backend = .cuda, .has_unified_memory = true },
         .env = try qs.config.snapshot(),
+        .facts = facts_t5,
     };
     const queue: qs.Stream = .{ .vt = &Rec.vt, .raw = STREAM_RAW };
     try std.testing.expect(dev.supportsBufferPurge());
@@ -1863,6 +1878,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         .raw = DEV_RAW,
         .info = .{ .backend = .metal, .has_unified_memory = true },
         .env = try qs.config.snapshot(),
+        .facts = facts_t5,
     };
     const null_queue: qs.Stream = .{ .vt = &Rec.null_vt, .raw = STREAM_RAW };
     try std.testing.expect(!null_dev.supportsBufferPurge());
@@ -1917,6 +1933,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .raw = DEV_RAW,
             .info = .{ .backend = .cuda, .has_unified_memory = true },
             .env = try qs.config.snapshot(),
+            .facts = facts_t5,
         };
         const p_queue: qs.Stream = .{ .vt = pvt, .raw = STREAM_RAW };
         try std.testing.expect(!p_queue.supportsResidency());
@@ -2996,7 +3013,14 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     Mock.fail_wait = false;
     Mock.event_counter = 0;
 
-    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{}, .env = try qs.config.snapshot() };
+    var prof_sched: qs.quickdevice.DeviceProfile = .{};
+    defer prof_sched.deinit(std.testing.allocator);
+    try prof_sched.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_sched.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_sched.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_sched = try qs.device_facts.initForTest(&prof_sched);
+    defer qs.device_facts.deinitForTest(facts_sched);
+    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_sched };
     const alloc = std.testing.allocator;
 
     // 1. Corrected L3 vertical slice: acquire -> double-acquire rejected -> abort -> acquire ->
@@ -5301,9 +5325,16 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         Counting.reset();
         const step_hc = try qs.HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit);
         defer step_hc.destroy();
+        var prof_k: qs.quickdevice.DeviceProfile = .{};
+        defer prof_k.deinit(std.testing.allocator);
+        try prof_k.setField(std.testing.allocator, .page_size, 16384, .host);
+        try prof_k.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+        try prof_k.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+        const facts_k = try qs.device_facts.initForTest(&prof_k);
+        defer qs.device_facts.deinitForTest(facts_k);
         var ctx = qs.Context{
             .allocator = std.testing.allocator,
-            .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
+            .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = facts_k },
             .queue = stream,
             .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
             .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Counting.vt, step_hc),
@@ -5729,7 +5760,14 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     };
     vt.deviceInitDefault = DevMock.devInit;
     vt.deviceRelease = DevMock.devRel;
-    var init_dev = try qs.Device.initWithVTable(&vt);
+    var prof_p0a: qs.quickdevice.DeviceProfile = .{};
+    defer prof_p0a.deinit(std.testing.allocator);
+    try prof_p0a.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_p0a.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_p0a.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_p0a = try qs.device_facts.initForTest(&prof_p0a);
+    defer qs.device_facts.deinitForTest(facts_p0a);
+    var init_dev = try qs.Device.initForTest(&vt, facts_p0a);
     defer init_dev.deinit();
     const eager_v2 = init_dev.env.eager_v2;
     var pso_a_raw: u8 = 0;
@@ -6812,9 +6850,16 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     const fus_queue: qs.Stream = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) };
     const fus_hc = try qs.HoldContext.createForQueue(fus_queue.raw, fus_queue.vt.residencyAdd, fus_queue.vt.residencyRemove, fus_queue.vt.residencyCommit);
     defer fus_hc.destroy();
+    var prof_fus: qs.quickdevice.DeviceProfile = .{};
+    defer prof_fus.deinit(std.testing.allocator);
+    try prof_fus.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_fus.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_fus.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_fus = try qs.device_facts.initForTest(&prof_fus);
+    defer qs.device_facts.deinitForTest(facts_fus);
     var ctx = qs.Context{
         .allocator = std.testing.allocator,
-        .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
+        .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = facts_fus },
         .queue = fus_queue,
         .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
         .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Mock.vt_metal, fus_hc),

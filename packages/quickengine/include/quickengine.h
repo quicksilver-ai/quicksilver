@@ -193,7 +193,7 @@ typedef struct MlxServeOpen {
     MlxServeStr config_json;
     uint32_t context;
     uint32_t max_concurrent;
-    uint64_t memory_budget;
+    uint64_t memory_budget;    /* advisory remaining memory budget in bytes (0 = none); hard admission lives in the engine */
     MlxServeStr settings_json; /* offset 72: reserved for ABI layout parity; must be empty */
     MlxServeStr options_json;  /* offset 88: canonical engine-owned open-time options JSON */
     const MlxServeHost* host;

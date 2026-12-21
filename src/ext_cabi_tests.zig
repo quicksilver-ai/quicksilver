@@ -185,11 +185,19 @@ test "ext_cabi: 14b qs_ext_arena_reset reports execution failure after context f
     vt.bufferRelease = FakeVt.bufRelease;
     const hc = try ext.HoldContext.create();
     defer hc.destroy();
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
     const dev: qs.Device = .{
         .vt = &vt,
         .raw = @ptrFromInt(0x1000),
         .info = .{ .backend = .metal, .has_unified_memory = true },
         .env = try qs.config.snapshot(),
+        .facts = facts,
     };
     var arena = try ext.Arena.initWithHoldContext(dev, 4096, hc);
     defer arena.deinit();

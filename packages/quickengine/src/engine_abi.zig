@@ -126,6 +126,8 @@ pub const Open = extern struct {
     config_json: Str,
     context: u32,
     max_concurrent: u32,
+    /// Advisory remaining memory budget in bytes (`0 = none`; #306 R7).
+    /// Hard memory admission is owned solely by the engine's `Device.ledger()` / `KvPool.init`.
     memory_budget: u64,
     /// Reserved for `mlx_serve_engine_v1` ABI layout parity (offset 72); must be empty.
     settings_json: Str,

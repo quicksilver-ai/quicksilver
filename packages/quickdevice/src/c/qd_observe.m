@@ -253,7 +253,7 @@ QD_OBSERVE_HIDDEN int qd_observe_all(QdObservation* out_obs, size_t max_obs, siz
                 }
             }
         }
-        *out_count = n;
+        *out_count = ((size_t)devices.count > max_obs) ? (size_t)devices.count : n;
         return 0;
     }
 }

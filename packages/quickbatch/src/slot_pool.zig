@@ -17,7 +17,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const INVALID_POS: u16 = std.math.maxInt(u16);
-pub const DEFAULT_BYTES_PER_PAGE: u64 = 4096;
 
 pub const Error = error{
     InvalidConfig,
@@ -158,7 +157,8 @@ pub const SlotPoolConfig = struct {
     max_slots: u16 = 64,
     total_pages: u32 = 4096,
     page_size: u32 = 16,
-    bytes_per_page: u64 = DEFAULT_BYTES_PER_PAGE,
+    /// Physical bytes per KV page (required; no hardcoded default, #306 P60).
+    bytes_per_page: u64,
 };
 
 pub const SlotPool = struct {
