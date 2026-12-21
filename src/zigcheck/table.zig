@@ -2782,7 +2782,7 @@ pub const rows = [_]Row{
                 },
                 .tag_field = "source",
                 .struct_type_name = "Policy",
-                .audited_tags = &.{ "typed", "entry", "home_config" },
+                .audited_tags = &.{ "typed", "entry", "home_config", "output" },
                 .allowed_tags = &.{ "project", "field", "walk" },
                 .audited_callees = &.{"statFollow"},
             },
@@ -4690,31 +4690,35 @@ pub const rows = [_]Row{
         },
     },
     .{
-        .id = "QPK-2",
-        .added_by = "qpk-observed-vs-declared",
-        .scope = &.{"packages/quickpack/src/"},
-        .owners = &.{},
+        .id = "QD-PROBE-1",
+        .added_by = "recipes-s1b",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickdevice/src/probe.zig" },
+            .{ .path = "packages/quickdevice/src/observe.zig" },
+            .{ .path = "packages/quickdevice/src/resolve.zig" },
+            .{ .path = "packages/quickdevice/src/main.zig" },
+            .{ .path = "packages/quickdevice/src/c_abi.zig" },
+            .{ .path = "packages/quickdevice/src/root.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "defaultNaxObserver" },
+                .name = "observeHostNax",
+                .count = 1,
+                .reason = "legacy qpk QPK_SETTING_NAX host NAX check until S3 removes recipe handling from qpk (#823)",
+                .remover = "S3 (#823): remove recipe handling from qpk",
+            },
+        },
         .include_tests = false,
         .rule = .{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "probeHost" },
-                },
-            },
-        },
-    },
-    .{
-        .id = "QPK-3",
-        .added_by = "qpk-observed-vs-declared",
-        .scope = &.{"packages/quickpack/src/"},
-        .owners = &.{
-            .{ .path = "packages/quickpack/src/runner.zig", .decl = "defaultNaxObserver" },
-        },
-        .include_tests = false,
-        .rule = .{
-            .names_only_in_owners = .{
-                .names = &.{
+                    .{ .exact = "probeHostDevices" },
                     .{ .exact = "observeHostNax" },
+                    .{ .exact = "qd_observe_all" },
+                    .{ .exact = "observeAll" },
                 },
             },
         },
