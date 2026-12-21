@@ -22,6 +22,17 @@ gpu_tests.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R,
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 lane D=256 split-KV strided chain + verify tree + W=16 vs W=1 row invariance
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 QKV packed-page affine 4/8-bit KV f64 parity + planted control
+# Wave 2 KGDAG model-op GPU parity & fail-closed InvalidShape probe suites (#1009; require native
+# Apple Silicon bfloat/NAX via requireNax; Lane B NAX hardware executes all 9 unconditionally):
+gpu_tests.fusion_wave2.test.gpu: wave2 family1 elementwise/gating MapCore parity (9 KGDAG graphs, 10 legacy helpers)
+gpu_tests.fusion_wave2.test.gpu: wave2 family2 StridedLayoutCore ND layout/transpose/ring-write parity (11 KGDAG graphs, 13 legacy helpers)
+gpu_tests.fusion_wave2.test.gpu: wave2 family3 RowNormQuantCore norm/FWHT/quant/HC parity (7 KGDAG graphs, 7 legacy helpers)
+gpu_tests.fusion_wave2.test.gpu: wave2 families 1-3 fail-closed InvalidShape probes (MapCore, StridedLayoutCore, RowNormQuantCore)
+gpu_tests.fusion_wave2b.test.gpu: wave2 family4 Split/Norm/RoPE/MLA-Pack parity (11 KGDAG graphs)
+gpu_tests.fusion_wave2b.test.gpu: wave2 family5 MoeRouterScatterCore parity (5 KGDAG graphs + 20/20 zero-atomic determinism)
+gpu_tests.fusion_wave2b.test.gpu: wave2 family6 SeqPoolConvAttnCore parity (6 KGDAG graphs)
+gpu_tests.fusion_wave2b.test.gpu: wave2 family7 TableLookupGateCore HINT4XL lookup+gate parity (1 KGDAG graph)
+gpu_tests.fusion_wave2b.test.gpu: wave2b families 4-7 fail-closed InvalidShape probes (PROBE-A, PROBE-B, all kernel family limits)
 # #922 red-first codec/activation tests pinning native Apple Silicon bfloat/FTZ/exp bits
 # (paravirtual GPUs without native BF16/NAX diverge on bfloat NaN payload, e8m0=1 FTZ, and exp ULP;
 # Lane B NAX hardware executes all four unconditionally):
