@@ -1,6 +1,6 @@
 # CUDA client compatibility
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #113](https://github.com/quicksilver-ai/quicksilver/issues/113).
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #113](https://github.com/quicksilver-ai/quicksilver/issues/113). Deferred: the 2026-12-21 [scope](EPIC.md#scope) defers CUDA.
 
 This track scopes a future compatibility frontend. The frontend would be a library that exports the CUDA API symbols that existing CUDA programs import, so that those programs could run on Quicksilver without source changes. An engine that calls the CUDA API directly can use neither of today's two entrypoints ([engine workflows](ENGINE-WORKFLOWS.md)). Nothing of this frontend exists on main. No source file exports a symbol of the CUDA runtime API (`libcudart`) or of cuBLAS, NVIDIA's linear algebra library. Quicksilver's own [CUDA execution backend](CUDA-BACKEND-EPIC.md) calls only the CUDA driver API (`libcuda`) and NVRTC, and this track does not block it.
 

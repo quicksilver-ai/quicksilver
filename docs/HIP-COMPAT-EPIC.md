@@ -1,6 +1,6 @@
 # HIP client compatibility
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #114](https://github.com/quicksilver-ai/quicksilver/issues/114).
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #114](https://github.com/quicksilver-ai/quicksilver/issues/114). Deferred: the 2026-12-21 [scope](EPIC.md#scope) moves AMD work to a later backend based on pl.asm.
 
 This track plans a HIP client frontend. HIP is AMD's C++ GPU runtime API, and a HIP host program is a program compiled against that API. Quicksilver would run an explicit subset of HIP host programs on its shared operations and [`backend.VTable`](EPIC.md#shared-boundary). Nothing of the frontend exists on main, and no HIP headers are pinned. The `hip` backend (`src/backend/hip.zig`, package `packages/backends/quickhip`) is a stub: every device, stream, buffer and kernel call returns `UnsupportedOperation`.
 

@@ -11,6 +11,17 @@ Each track ships on its own schedule. Each track page describes proposed behavio
 
 Both release decisions are open. Each track epic lists the gates that would answer its question.
 
+## Scope
+
+The maintainers set the project scope on 2026-12-21:
+
+- Active: Apple Silicon Metal.
+- Deferred: CUDA. The CUDA pages and issues stay open as a record, and no new CUDA work starts.
+- Later: AMD, on a new backend based on pl.asm. The AMD pages and issues stay open.
+- Closed: the Lean proof work.
+
+The track pages in [engine workflows](ENGINE-WORKFLOWS.md#delivery-tracks) keep their criteria. A deferred track's page says so in its status line.
+
 The [Qwen4 port page](QWEN4-PORT.md) and its architecture diagram map the Metal port to the serving plugin and its three execution paths.
 
 ## Shared boundary
