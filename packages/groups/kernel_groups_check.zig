@@ -87,6 +87,7 @@ pub const GroupUnitList = struct {
 pub const MetalUnitSpec = struct {
     name: []const u8,
     modes: []const []const u8,
+    metal_std: ?[]const u8 = null,
 };
 
 pub const AllowlistConfig = struct {
@@ -242,7 +243,9 @@ pub const CheckError = error{
     // R2b
     UnknownMetalUnit,
     AmbiguousMetalUnit,
+    MissingGeneratedMetalUnit,
     MetalUnitMathModeMismatch,
+    MetalUnitStdMismatch,
     // R3
     InvalidGeneratedManifest,
     EndpointMismatch,
@@ -1167,16 +1170,87 @@ const ManifestGroupMask = struct {
     backends: btsv.BackendMask,
 };
 
-fn parseGeneratedManifestHeaderBackends(
+const ManifestMetalUnit = struct {
+    name: []u8,
+    metal_std: []u8,
+    modes: [][]u8,
+    matched: bool = false,
+
+    fn deinit(self: *ManifestMetalUnit, a: std.mem.Allocator) void {
+        a.free(self.name);
+        a.free(self.metal_std);
+        for (self.modes) |m| a.free(m);
+        a.free(self.modes);
+    }
+};
+
+const ParsedGeneratedManifest = struct {
+    header_masks: []ManifestGroupMask,
+    metal_units: []ManifestMetalUnit,
+
+    fn deinit(self: *ParsedGeneratedManifest, a: std.mem.Allocator) void {
+        a.free(self.header_masks);
+        for (self.metal_units) |*u| u.deinit(a);
+        a.free(self.metal_units);
+    }
+};
+
+fn parseMathModesCsv(a: std.mem.Allocator, csv: []const u8) ![][]u8 {
+    if (csv.len == 0) return error.InvalidGeneratedManifest;
+    var list: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (list.items) |m| a.free(m);
+        list.deinit(a);
+    }
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |tok| {
+        if (!std.mem.eql(u8, tok, "fast") and
+            !std.mem.eql(u8, tok, "precise") and
+            !std.mem.eql(u8, tok, "relaxed") and
+            !std.mem.eql(u8, tok, "mlx_safe"))
+        {
+            return error.InvalidGeneratedManifest;
+        }
+        for (list.items) |prev| {
+            if (std.mem.eql(u8, prev, tok)) return error.InvalidGeneratedManifest;
+        }
+        try list.append(a, try a.dupe(u8, tok));
+    }
+    if (list.items.len == 0) return error.InvalidGeneratedManifest;
+    return list.toOwnedSlice(a);
+}
+
+fn modeSlicesEqualUnordered(actual: []const []const u8, expected: []const []u8) bool {
+    if (actual.len != expected.len) return false;
+    for (expected) |exp| {
+        var found = false;
+        for (actual) |act| {
+            if (std.mem.eql(u8, act, exp)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+fn parseGeneratedManifest(
     a: std.mem.Allocator,
     manifest_bytes: []const u8,
     kernel_groups: []const GroupUnitList,
     quiet: bool,
-) ![]ManifestGroupMask {
+) !ParsedGeneratedManifest {
     const out = try a.alloc(ManifestGroupMask, kernel_groups.len);
     errdefer a.free(out);
     for (kernel_groups, 0..) |kg, i| {
         out[i] = .{ .group = kg.group, .backends = .{} };
+    }
+
+    var gen_units: std.ArrayListUnmanaged(ManifestMetalUnit) = .empty;
+    errdefer {
+        for (gen_units.items) |*u| u.deinit(a);
+        gen_units.deinit(a);
     }
 
     var lines = std.mem.splitScalar(u8, manifest_bytes, '\n');
@@ -1194,18 +1268,48 @@ fn parseGeneratedManifestHeaderBackends(
         const path = cols.next() orelse return error.InvalidGeneratedManifest;
         _ = cols.next() orelse return error.InvalidGeneratedManifest; // graphs
         const backends_col = cols.next() orelse return error.InvalidGeneratedManifest;
-        _ = cols.next() orelse return error.InvalidGeneratedManifest; // metal_std
-        _ = cols.next() orelse return error.InvalidGeneratedManifest; // math_modes
+        const metal_std_col = cols.next() orelse return error.InvalidGeneratedManifest;
+        const math_modes_col = cols.next() orelse return error.InvalidGeneratedManifest;
         if (cols.next() != null) return error.InvalidGeneratedManifest;
 
-        if (!std.mem.eql(u8, kind, "header")) continue;
+        const mask = btsv.parseBackendList(backends_col) catch return error.InvalidGeneratedManifest;
+
+        if (std.mem.eql(u8, kind, "unit")) {
+            if (!std.mem.eql(u8, metal_std_col, "metal3.2") and !std.mem.eql(u8, metal_std_col, "metal4.0")) {
+                return error.InvalidGeneratedManifest;
+            }
+            const modes = try parseMathModesCsv(a, math_modes_col);
+            errdefer {
+                for (modes) |m| a.free(m);
+                a.free(modes);
+            }
+            if (mask.metal) {
+                const base = pathBasename(path);
+                for (gen_units.items) |prev| {
+                    if (std.mem.eql(u8, prev.name, base)) return error.InvalidGeneratedManifest;
+                }
+                const name_dup = try a.dupe(u8, base);
+                errdefer a.free(name_dup);
+                const std_dup = try a.dupe(u8, metal_std_col);
+                try gen_units.append(a, .{
+                    .name = name_dup,
+                    .metal_std = std_dup,
+                    .modes = modes,
+                });
+            } else {
+                for (modes) |m| a.free(m);
+                a.free(modes);
+            }
+            continue;
+        }
+
+        if (!std.mem.eql(u8, kind, "header")) return error.InvalidGeneratedManifest;
 
         const base = pathBasename(path);
         const owner = findComposableOwnerGroup(kernel_groups, base) orelse {
             logFail(quiet, "[kernel-groups-check] R3 FAIL manifest.tsv: header '{s}' not found in KERNEL_UNITS\n", .{path});
             return error.InvalidGeneratedManifest;
         };
-        const mask = btsv.parseBackendList(backends_col) catch return error.InvalidGeneratedManifest;
         for (out) |*entry| {
             if (std.mem.eql(u8, entry.group, owner)) {
                 entry.backends = entry.backends.merge(mask);
@@ -1213,7 +1317,10 @@ fn parseGeneratedManifestHeaderBackends(
             }
         }
     }
-    return out;
+    return .{
+        .header_masks = out,
+        .metal_units = try gen_units.toOwnedSlice(a),
+    };
 }
 
 /// Run R1, R2, R2b, R3, and R4 against `repo_root_fd` and `gen_dev_fd`.
@@ -1534,11 +1641,31 @@ pub fn checkTree(
         }
     }
 
-    // ── R2b: verify `src/metal_units.zig` math modes match `backends.tsv` (or `precise`) ──
+    // Parse `gen_dev/manifest.tsv` once for both R2b (generated fusion Metal units) and R3 (endpoints).
+    var parsed_manifest: ?ParsedGeneratedManifest = null;
+    defer if (parsed_manifest) |*pm| pm.deinit(a);
+    {
+        const manifest_bytes = fsopen.readAlloc(a, gen_dev_fd, "manifest.tsv", .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        }) catch |err| {
+            logFail(q, "[kernel-groups-check] R3 FAIL manifest.tsv: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        defer a.free(manifest_bytes);
+
+        parsed_manifest = parseGeneratedManifest(a, manifest_bytes, kernel_groups, q) catch |err| blk: {
+            recordErr(&first_err, err);
+            break :blk null;
+        };
+    }
+
+    // ── R2b: verify `src/metal_units.zig` matches `backends.tsv`, `common/include`, and `manifest.tsv` generated units ──
     for (metal_units) |mu| {
         var match_count: usize = 0;
         var expected_mode: btsv.UnitMathMode = .precise;
         var matched_src: []const u8 = "";
+        var matched_gen: ?*ManifestMetalUnit = null;
 
         for (packages.items) |pkg| {
             for (pkg.standalone_units.items) |su| {
@@ -1556,11 +1683,20 @@ pub fn checkTree(
                 matched_src = "common/include";
             }
         }
+        if (parsed_manifest) |*pm| {
+            for (pm.metal_units) |*gu| {
+                if (std.mem.eql(u8, gu.name, mu.name)) {
+                    match_count += 1;
+                    matched_src = "fusion/generated";
+                    matched_gen = gu;
+                }
+            }
+        }
 
         if (match_count == 0) {
             logFail(
                 q,
-                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' not found in any kernel group\n",
+                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' not found in any kernel group or generated manifest\n",
                 .{mu.name},
             );
             recordErr(&first_err, error.UnknownMetalUnit);
@@ -1573,6 +1709,29 @@ pub fn checkTree(
                 .{ mu.name, match_count },
             );
             recordErr(&first_err, error.AmbiguousMetalUnit);
+            continue;
+        }
+        if (matched_gen) |gu| {
+            gu.matched = true;
+            if (!modeSlicesEqualUnordered(mu.modes, gu.modes)) {
+                const actual = if (mu.modes.len > 0) mu.modes[0] else "<empty>";
+                logFail(
+                    q,
+                    "[kernel-groups-check] R2b FAIL src/metal_units.zig: generated unit '{s}' has mode '{s}' (count={d}), expected manifest modes (count={d})\n",
+                    .{ mu.name, actual, mu.modes.len, gu.modes.len },
+                );
+                recordErr(&first_err, error.MetalUnitMathModeMismatch);
+            }
+            if (mu.metal_std) |ms| {
+                if (!std.mem.eql(u8, ms, gu.metal_std)) {
+                    logFail(
+                        q,
+                        "[kernel-groups-check] R2b FAIL src/metal_units.zig: generated unit '{s}' has metal_std '{s}', expected '{s}'\n",
+                        .{ mu.name, ms, gu.metal_std },
+                    );
+                    recordErr(&first_err, error.MetalUnitStdMismatch);
+                }
+            }
             continue;
         }
         const primary_ok = mu.modes.len >= 1 and std.mem.eql(u8, mu.modes[0], expected_mode.name());
@@ -1588,70 +1747,67 @@ pub fn checkTree(
         }
     }
 
+    if (parsed_manifest) |pm| {
+        for (pm.metal_units) |gu| {
+            if (!gu.matched) {
+                logFail(
+                    q,
+                    "[kernel-groups-check] R2b FAIL src/metal_units.zig: generated fusion unit '{s}' ({s}) missing from single metal_units list (#851)\n",
+                    .{ gu.name, gu.metal_std },
+                );
+                recordErr(&first_err, error.MissingGeneratedMetalUnit);
+            }
+        }
+    }
+
     // ── R3: `quickpack.yaml` `endpoints:` equals union of group's unit backends ──
-    {
-        const manifest_bytes = fsopen.readAlloc(a, gen_dev_fd, "manifest.tsv", .{
-            .source = .project,
-            .max_bytes = 4 * 1024 * 1024,
-        }) catch |err| {
-            logFail(q, "[kernel-groups-check] R3 FAIL manifest.tsv: {s}\n", .{@errorName(err)});
-            return err;
-        };
-        defer a.free(manifest_bytes);
-
-        const manifest_masks = parseGeneratedManifestHeaderBackends(a, manifest_bytes, kernel_groups, q) catch |err| blk: {
-            recordErr(&first_err, err);
-            break :blk null;
-        };
-        defer if (manifest_masks) |mm| a.free(mm);
-
-        if (manifest_masks) |mm| {
-            for (mm) |gm| {
-                var found_pkg = false;
-                for (packages.items) |pkg| {
-                    if (std.mem.eql(u8, pkg.dir_name, gm.group)) {
-                        found_pkg = true;
-                        break;
-                    }
-                }
-                if (!found_pkg) {
-                    logFail(
-                        q,
-                        "[kernel-groups-check] R3 FAIL packages/groups/{s}: KERNEL_GROUPS entry has no quickpack.yaml package\n",
-                        .{gm.group},
-                    );
-                    recordErr(&first_err, error.MissingGroupManifest);
+    if (parsed_manifest) |pm| {
+        const mm = pm.header_masks;
+        for (mm) |gm| {
+            var found_pkg = false;
+            for (packages.items) |pkg| {
+                if (std.mem.eql(u8, pkg.dir_name, gm.group)) {
+                    found_pkg = true;
+                    break;
                 }
             }
-            for (packages.items) |pkg| {
-                var has_units = pkg.standalone_units.items.len > 0;
-                var expected: btsv.BackendMask = .{};
-                for (pkg.standalone_units.items) |su| {
-                    expected = expected.merge(su.backends);
+            if (!found_pkg) {
+                logFail(
+                    q,
+                    "[kernel-groups-check] R3 FAIL packages/groups/{s}: KERNEL_GROUPS entry has no quickpack.yaml package\n",
+                    .{gm.group},
+                );
+                recordErr(&first_err, error.MissingGroupManifest);
+            }
+        }
+        for (packages.items) |pkg| {
+            var has_units = pkg.standalone_units.items.len > 0;
+            var expected: btsv.BackendMask = .{};
+            for (pkg.standalone_units.items) |su| {
+                expected = expected.merge(su.backends);
+            }
+            for (mm) |gm| {
+                if (std.mem.eql(u8, gm.group, pkg.dir_name)) {
+                    has_units = true;
+                    expected = expected.merge(gm.backends);
+                    break;
                 }
-                for (mm) |gm| {
-                    if (std.mem.eql(u8, gm.group, pkg.dir_name)) {
-                        has_units = true;
-                        expected = expected.merge(gm.backends);
-                        break;
-                    }
-                }
-                if (!has_units) continue;
+            }
+            if (!has_units) continue;
 
-                if (!pkg.has_endpoints or !expected.eql(pkg.endpoints)) {
-                    var exp_buf: [64]u8 = undefined;
-                    var got_buf: [64]u8 = undefined;
-                    logFail(
-                        q,
-                        "[kernel-groups-check] R3 FAIL packages/groups/{s}/quickpack.yaml: endpoints=[{s}] != unit backend union [{s}]\n",
-                        .{
-                            pkg.dir_name,
-                            formatBackendMask(pkg.endpoints, &got_buf),
-                            formatBackendMask(expected, &exp_buf),
-                        },
-                    );
-                    recordErr(&first_err, error.EndpointMismatch);
-                }
+            if (!pkg.has_endpoints or !expected.eql(pkg.endpoints)) {
+                var exp_buf: [64]u8 = undefined;
+                var got_buf: [64]u8 = undefined;
+                logFail(
+                    q,
+                    "[kernel-groups-check] R3 FAIL packages/groups/{s}/quickpack.yaml: endpoints=[{s}] != unit backend union [{s}]\n",
+                    .{
+                        pkg.dir_name,
+                        formatBackendMask(pkg.endpoints, &got_buf),
+                        formatBackendMask(expected, &exp_buf),
+                    },
+                );
+                recordErr(&first_err, error.EndpointMismatch);
             }
         }
     }
@@ -1697,7 +1853,11 @@ fn buildRuntimeMetalUnitSpecs(a: std.mem.Allocator) ![]MetalUnitSpec {
         for (u.modes, 0..) |m, i| {
             modes[i] = m.name();
         }
-        try list.append(a, .{ .name = u.name, .modes = modes });
+        const mstd: []const u8 = switch (u.metal_std) {
+            .metal3_2 => "metal3.2",
+            .metal4_0 => "metal4.0",
+        };
+        try list.append(a, .{ .name = u.name, .modes = modes, .metal_std = mstd });
     }
     return list.toOwnedSlice(a);
 }
@@ -1899,6 +2059,7 @@ const FIXTURE_METAL_UNITS = [_]MetalUnitSpec{
     .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"mlx_safe"} },
     .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
     .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
+    .{ .name = "smoke_metal.metal", .modes = &.{"fast"}, .metal_std = "metal3.2" },
 };
 
 const FIXTURE_ALLOWLIST = AllowlistConfig{
@@ -2082,6 +2243,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
             .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{ "mlx_safe", "fast" } },
             .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
             .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "smoke_metal.metal", .modes = &.{"fast"}, .metal_std = "metal3.2" },
         };
         try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &ok_dual_mu, FIXTURE_ALLOWLIST);
 
@@ -2093,12 +2255,58 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         for (bad_secondary_modes) |modes| {
             const bad_mu = [_]MetalUnitSpec{
                 .{ .name = "qs_llm_core.qk.hpp", .modes = modes },
+                .{ .name = "smoke_metal.metal", .modes = &.{"fast"}, .metal_std = "metal3.2" },
             };
             try std.testing.expectError(
                 error.MetalUnitMathModeMismatch,
                 runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &bad_mu, FIXTURE_ALLOWLIST),
             );
         }
+    }
+
+    // 2c. R2b generated fusion units (#851): missing generated unit, mode drift, and metal_std drift fail closed.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+
+        // Missing generated fusion unit `smoke_metal.metal`.
+        const missing_gen_mu = [_]MetalUnitSpec{
+            .{ .name = "qs_llm_core.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"mlx_safe"} },
+            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
+        };
+        try std.testing.expectError(
+            error.MissingGeneratedMetalUnit,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &missing_gen_mu, FIXTURE_ALLOWLIST),
+        );
+
+        // Mode drift on generated fusion unit (`precise` vs `fast`).
+        const bad_gen_mode_mu = [_]MetalUnitSpec{
+            .{ .name = "qs_llm_core.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"mlx_safe"} },
+            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "smoke_metal.metal", .modes = &.{"precise"}, .metal_std = "metal3.2" },
+        };
+        try std.testing.expectError(
+            error.MetalUnitMathModeMismatch,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &bad_gen_mode_mu, FIXTURE_ALLOWLIST),
+        );
+
+        // Metal std drift on generated fusion unit (`metal4.0` vs `metal3.2`).
+        const bad_gen_std_mu = [_]MetalUnitSpec{
+            .{ .name = "qs_llm_core.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"mlx_safe"} },
+            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "smoke_metal.metal", .modes = &.{"fast"}, .metal_std = "metal4.0" },
+        };
+        try std.testing.expectError(
+            error.MetalUnitStdMismatch,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &bad_gen_std_mu, FIXTURE_ALLOWLIST),
+        );
     }
 
     // 3. R3: `quickpack.yaml` endpoints differ from union of unit backends (e.g. manifest has all 4, yaml has metal only).
@@ -2111,6 +2319,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
             tmp.dir.handle,
             "gen_dev/manifest.tsv",
             "kind\tpath\tgraphs\tbackends\tmetal_std\tmath_modes\n" ++
+                "unit\tsmoke_metal.metal\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
                 "header\tmap_core.qkh.hpp\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
                 "header\tnax_int8/nax_int8_core.qkh.hpp\tnax_g\tmetal,cuda,hip,rdna4_hsa\tmetal4.0\tfast\n",
         );
@@ -2132,6 +2341,7 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
             tmp.dir.handle,
             "gen_dev/manifest.tsv",
             "kind\tpath\tgraphs\tbackends\tmetal_std\tmath_modes\n" ++
+                "unit\tsmoke_metal.metal\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
                 "header\tmap_core.qkh.hpp\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
                 "header\tnax_int8/nax_int8_core.qkh.hpp\tnax_g\tmetal\tmetal4.0\tfast\n" ++
                 "header\tqwen4/qwen4_core.qkh.hpp\tqwen4_g\tmetal\tmetal3.2\tmlx_safe\n",

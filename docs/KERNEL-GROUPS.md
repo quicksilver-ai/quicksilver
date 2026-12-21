@@ -58,7 +58,7 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | Group | Package name | What it holds | `endpoints` | Status on main |
 |---|---|---|---|---|
 | `common` | `quickgroup-common` | The portable C++14 kernel header `include/qs_kernel.h`, smoke kernels, source assembly and kernel validators. | metal, cuda, rdna4, hip | Imported by the runtime; smoke kernel precompiled |
-| `fusion` | `quickgroup-fusion` | The graph model, the generator, every node, graph and build matrix (`src/graphs.zig`), and the smoke, extension and Qwen4 candidate cores and hooks in `kernels/` (listed in `units.zig`). | metal, cuda, rdna4, hip | GPU tests and Qwen4 suites only |
+| `fusion` | `quickgroup-fusion` | The graph model, the generator, every node, graph and build matrix (`src/graphs.zig`), and the smoke, extension and Qwen4 candidate cores and hooks in `kernels/` (listed in `units.zig`). | metal, cuda, rdna4, hip | Precompiled; GPU tests and Qwen4 suites only |
 | `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders, store hooks, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests only |
 | `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds, store hooks, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests and Qwen4 suites only |
 | `attn` | `quickgroup-attn` | Attention kernels in `shared` and `bf16` parts. The `int8` part has contract types only (`src/int8.zig`). | metal | Precompiled; GPU tests only |
@@ -101,6 +101,7 @@ flowchart BT
   mu --> formats
   mu --> attn
   mu --> common
+  mu --> fusion
   fusion --> core
   fusion --> common
   fusion --> qf
@@ -231,11 +232,11 @@ flowchart TD
 1. Run the rules. `qs-fusion-gen` (`fusion/src/gen_main.zig`) imports `graphs.zig`. The Zig compiler runs the six rules on every matrix graph while it builds the generator. An invalid graph means no generator binary.
 2. Derive the parameters. `params.HostParamsType` builds the host `Params` struct from the graph, and `params.deriveRootAbiLayout` computes its layout and buffer bindings. The C++ side never declares its own copy.
 3. Write host headers. `qs-fusion-gen --all` writes a C++14 header for each `PHASE1_AOT_MATRIX` row. `fusion/test/gen_verify.cpp` compiles all headers with `-Werror`. Negative tests show that a wrong hook signature does not compile.
-4. Write Metal sources. `qs-fusion-gen --device-msl` writes a Metal source for each `DEVICE_SMOKE_GRAPHS` row. It also writes `fusion_kernels.zig`, which embeds those sources.
+4. Write Metal sources and precompile. `qs-fusion-gen --device-msl` writes a Metal source for each `DEVICE_SMOKE_GRAPHS` row, `fusion_metal_units.zig`, and `fusion_kernels.zig` (imported as `qs_fusion_generated`). `src/metal_units.zig` ingests `fusion_metal_units.zig` into the same single `units` table as the static units, and `qs-aot` precompiles every generated unit for its declared math mode(s) into the embedded `.metallib` table.
 5. Run the zero-overhead check. `fusion/test/zero_overhead_check.zig` compares generated and hand-written kernels. The next section explains it.
 6. Check Zig source rules. `zig build zigcheck` parses the repository's Zig files with `std.zig.Ast` and applies the rules in `src/zigcheck/table.zig`, which include rows for the fusion sources.
 
-At run time, the GPU tests and the Qwen4 suites give the generated Metal source to the Metal backend, which compiles it. Every kernel must be precompiled at build, from one list ([#851](https://github.com/quicksilver-ai/quicksilver/issues/851) states the rule for generated units). The Metal precompiler does not include these sources yet (see [Gaps](#gaps)).
+At run time, the Metal backend loads every generated fusion unit from the precompiled `.metallib` build output with no runtime MSL compilation on the served path. `kernel-groups-check` (R2b) and the `metal_units` tests fail closed if any generated unit is missing from `src/metal_units.zig` or from the precompiled build output.
 
 <details>
 <summary>Generator output details</summary>
@@ -388,7 +389,6 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | No runtime path selects or calls a fused kernel. Both NAX groups have a dispatch API, but only GPU tests call it. No code registers fused kernels, and no load path resolves a `DispatchTable`. | Registration and load-time selection in #221 ("Registration"), and a runtime caller of the dispatch APIs. |
 | Nothing picks the tier for a model. The `qpk` dependency `target:` filter exists, but no package uses it to choose a tier, and no ruling says which mechanism will. | A ruling under #791, then a package that uses the `target:` filter or a kernel pin to choose the tier. |
 | The Fast 8-bit tier has no attention kernels. The `int8` part of `attn` has types only. | INT8 attention kernels in `packages/groups/attn` (#221). |
-| The Metal precompiler does not include the generated sources, so they compile from Metal source at run time. | [#851](https://github.com/quicksilver-ai/quicksilver/issues/851): precompile every generated unit at build, from the same single list as the static units. It builds on [#723](https://github.com/quicksilver-ai/quicksilver/pull/723), which precompiles static units only. |
 
 <details>
 <summary>Smaller gaps</summary>

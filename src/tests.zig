@@ -8045,18 +8045,68 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         if (@intFromEnum(mu.MathMode.mlx_safe) != @intFromEnum(qs.types.MathMode.mlx_safe)) @compileError("mlx_safe mode mismatch");
     }
 
-    // Single-owner table entry count holds regardless of -Dprecompile-metal.
-    try std.testing.expectEqual(@as(usize, 36), mu.expectedPrecompiledEntryCount());
+    // Single-owner table entry counts hold regardless of -Dprecompile-metal (#723 + #851).
+    const kg_fusion_msl = @import("quickgroup_fusion_msl");
+    const precompiled_metallibs = @import("precompiled_metallibs");
+    try std.testing.expectEqual(@as(usize, 36), mu.expectedStaticPrecompiledEntryCount());
+    try std.testing.expect(mu.generated_fusion_unit_count > 0);
+    try std.testing.expectEqual(kg_fusion_msl.units.len, mu.generated_fusion_unit_count);
+    try std.testing.expectEqual(
+        mu.expectedStaticPrecompiledEntryCount() + mu.expectedGeneratedPrecompiledEntryCount(),
+        mu.expectedPrecompiledEntryCount(),
+    );
 
-    // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
-    if (qs.backend.metal.precompiledMetallibBytes(mu.units[0].name) != null) {
+    // Every generated fusion unit emitted by qs-fusion-gen must be in the single `metal_units.units`
+    // table with matching source bytes and declared math modes (#851).
+    for (kg_fusion_msl.units) |fu| {
+        var found = false;
+        for (mu.units) |u| {
+            if (u.is_generated and std.mem.eql(u8, u.name, fu.name)) {
+                found = true;
+                try std.testing.expectEqualStrings(fu.source, u.source);
+                for (fu.modes) |fm| {
+                    const m: mu.MathMode = switch (fm) {
+                        .fast => .fast,
+                        .precise => .precise,
+                        .relaxed => .relaxed,
+                        .mlx_safe => .mlx_safe,
+                    };
+                    try std.testing.expect(mu.expectsPrecompiled(fu.source, m));
+                }
+                break;
+            }
+        }
+        if (!found) {
+            std.debug.print("generated fusion unit '{s}' missing from metal_units.units\n", .{fu.name});
+            return error.MissingGeneratedMetalUnit;
+        }
+    }
+
+    // When precompilation is active (macOS default build), every static AND generated fusion
+    // `(unit, mode)` entry must exist in `precompiled_metallibs` with valid MTLB bytes.
+    if (precompiled_metallibs.precompile_enabled) {
+        try std.testing.expectEqual(mu.expectedPrecompiledEntryCount(), precompiled_metallibs.entries.len);
         for (mu.units) |u| {
             if (u.aot != .precompiled) continue;
-            const bytes = qs.backend.metal.precompiledMetallibBytes(u.name) orelse {
-                std.debug.print("missing precompiled metallib for unit '{s}'\n", .{u.name});
-                return error.MissingPrecompiledMetallib;
-            };
-            try std.testing.expect(std.mem.startsWith(u8, bytes, "MTLB"));
+            const expected_sha = mu.sourceSha256(u.source);
+            const expected_lv = u.metal_std.langVer();
+            for (u.modes) |mode| {
+                var matched_entry: ?precompiled_metallibs.Entry = null;
+                for (precompiled_metallibs.entries) |e| {
+                    if (e.math_mode == @intFromEnum(mode) and
+                        e.lang_ver == expected_lv and
+                        std.mem.eql(u8, &e.source_sha256, &expected_sha))
+                    {
+                        matched_entry = e;
+                        break;
+                    }
+                }
+                const entry = matched_entry orelse {
+                    std.debug.print("missing precompiled metallib for unit '{s}' mode={s}\n", .{ u.name, mode.name() });
+                    return error.MissingPrecompiledMetallib;
+                };
+                try std.testing.expect(std.mem.startsWith(u8, entry.metallib, "MTLB"));
+            }
         }
     }
 
