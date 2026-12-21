@@ -183,6 +183,9 @@ pub const Step = struct {
     mark: ?qs.ArenaMark,
     cmd: qs.CommandBuffer,
     enc: qs.Encoder,
+    /// The process default order (`QUICKSILVER_MATH_ORDER` / `qs_ext_set_math_order`), read once
+    /// here; every op of the step uses it.
+    order: qs.MathOrder,
     fusion_enabled: bool,
     pending: PendingOp,
     stats: FusionStats,
@@ -200,6 +203,7 @@ pub const Step = struct {
             .mark = scratch.mark(),
             .cmd = cmd,
             .enc = try cmd.beginCompute(),
+            .order = ctx.dev.defaultOrder(),
             .fusion_enabled = false,
             .pending = .none,
             .stats = FusionStats.empty,
@@ -282,7 +286,7 @@ pub const Step = struct {
     fn check(self: *Step, op: Op, x: Tensor) Error!void {
         if (self.cmd.phase() != .encoding) return error.EncoderBeginFailed;
         try dense(x);
-        if (firstUnsupported(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), &.{.{ .op = op, .dtype = x.dtype }}) != null) return error.UnsupportedOperation;
+        if (firstUnsupported(self.ctx.dev.vt.kind, self.order, &.{.{ .op = op, .dtype = x.dtype }}) != null) return error.UnsupportedOperation;
     }
 
     /// Zero-copy strided view of a tensor recorded in this step (no device work).
@@ -312,7 +316,7 @@ pub const Step = struct {
         try self.check(.rms_norm, x);
         const sum_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
         const normed_out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
-        switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), x, residual, weight, sum_out, normed_out, eps, .map_chain)) {
+        switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.order, x, residual, weight, sum_out, normed_out, eps, .map_chain)) {
             .matched => |m| {
                 errdefer self.abortRecording();
                 try fused.rmsNormResidual(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, residual, weight, sum_out, normed_out, eps);
@@ -347,7 +351,7 @@ pub const Step = struct {
         // bit-exact with unfused `add` + `rmsNorm`.
         if (self.fusion_enabled and self.pending == .add and fusion.isSameView(self.pending.add.out, x)) {
             const p = self.pending.add;
-            switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), p.a, p.b, weight, p.out, y, eps, .step_peephole)) {
+            switch (fusion.matchAddRmsNormResidual(self.ctx.dev.vt.kind, self.order, p.a, p.b, weight, p.out, y, eps, .step_peephole)) {
                 .matched => |m| {
                     self.pending = .none;
                     errdefer self.abortRecording();
@@ -362,7 +366,7 @@ pub const Step = struct {
         }
         try self.flushPending();
         errdefer self.abortRecording();
-        try ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, weight, y, eps);
+        try ops.rmsNorm(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, weight, y, eps, self.order);
         self.stats.recordUnfused(1);
         return y;
     }
@@ -374,7 +378,7 @@ pub const Step = struct {
         const input = if (x.ndim == 1) try x.reshape(&.{ 1, x.shape[0] }) else x;
         const y = try self.resized(x, width);
         errdefer self.abortRecording();
-        try fused.quantLinear(self.ctx.dev, &self.ctx.pipelines, &self.enc, input, w, y);
+        try fused.quantLinear(self.ctx.dev, &self.ctx.pipelines, &self.enc, input, w, y, self.order);
         self.stats.recordUnfused(1);
         return y;
     }
@@ -436,7 +440,7 @@ pub const Step = struct {
         try self.check(.add, a);
         try same(a, b);
         const y = try self.scratch.allocTensor(a.shapeSlice(), a.dtype);
-        if (self.fusion_enabled and fusion.canDeferAdd(self.ctx.dev.vt.kind, self.ctx.dev.mathOrder(), a, b)) {
+        if (self.fusion_enabled and fusion.canDeferAdd(self.ctx.dev.vt.kind, self.order, a, b)) {
             self.pending = .{ .add = .{ .a = a, .b = b, .out = y } };
             return y;
         }
@@ -479,7 +483,7 @@ pub const Step = struct {
         if (!std.math.isFinite(config.base) or config.base <= 0 or !std.math.isFinite(config.scale)) return error.InvalidShape;
         const out = try self.scratch.allocTensor(x.shapeSlice(), x.dtype);
         errdefer self.abortRecording();
-        try ops.rope(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, out, config.dims, config.traditional, config.base, config.scale, config.offset);
+        try ops.rope(self.ctx.dev, &self.ctx.pipelines, &self.enc, x, out, config.dims, config.traditional, config.base, config.scale, config.offset, self.order);
         self.stats.recordUnfused(1);
         return out;
     }
@@ -525,7 +529,7 @@ pub const Step = struct {
         const out = try self.scratch.allocTensor(q.shapeSlice(), q.dtype);
         errdefer self.abortRecording();
         if (config.window_size == 0 and config.softcap == 0.0) {
-            try ops.sdpa(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, config.scale, config.causal, offset);
+            try ops.sdpa(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, config.scale, config.causal, offset, self.order);
         } else {
             try fused.denseGqaAttention(self.ctx.dev, &self.ctx.pipelines, &self.enc, q, k, v, out, .{
                 .scale = config.scale,

@@ -19,6 +19,7 @@ const encoder = @import("encoder.zig");
 const Error = types.Error;
 const Tensor = types.Tensor;
 const Device = device.Device;
+const MathOrder = types.MathOrder;
 const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
@@ -344,18 +345,18 @@ pub fn splitKScratchElemsFor(M: u32, N: u32, K: u32, transpose_b: bool) usize {
     return splitKScratchElems(M, N, K);
 }
 
-fn getPsoFrom(dev: Device, cache: *PipelineCache, src: []const u8, fn_name_z: [:0]const u8) Error!Pipeline {
+fn getPsoFrom(dev: Device, cache: *PipelineCache, src: []const u8, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = src,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (order == .mlx) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
 
-pub fn getThinPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+pub fn getThinPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8, order: MathOrder) Error!Pipeline {
     if (comptime !@import("builtin").is_test) @compileError("getThinPsoForTest is test-only");
-    return getPsoFrom(dev, cache, THIN_SOURCE, fn_name_z);
+    return getPsoFrom(dev, cache, THIN_SOURCE, fn_name_z, order);
 }
 
 /// Port of MLX `get_block_dims_common(dim0, dim1, 1, 10)` clamped to `max_threads`.
@@ -612,6 +613,7 @@ fn dispatchBf16GemmMlxNaxThin(
     y: Tensor,
     transpose_b: bool,
     v: op_contract.Validated(Bf16GemmMlxNaxRoute, Bf16GemmMlxNaxDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -631,7 +633,7 @@ fn dispatchBf16GemmMlxNaxThin(
     else
         (if (transpose_b) "qs_mlx_gemm_thin_nax_nt_sn2_bf16" else "qs_mlx_gemm_thin_nax_nn_sn2_bf16");
 
-    const pso = try getPsoFrom(dev, cache, THIN_SOURCE, fn_name);
+    const pso = try getPsoFrom(dev, cache, THIN_SOURCE, fn_name, order);
     const tm = ceilDiv(M, 32);
     const tn = ceilDiv(N, 32 * sn);
     const k_iters = ceilDiv(ceilDiv(K, 64), ks);
@@ -669,6 +671,7 @@ fn dispatchBf16GemmMlxNaxSplitK(
     scratch: Tensor,
     transpose_b: bool,
     v: op_contract.Validated(Bf16GemmMlxNaxRoute, Bf16GemmMlxNaxDims),
+    order: MathOrder,
 ) Error!void {
     const M = v.dims.M;
     const N = v.dims.N;
@@ -717,7 +720,7 @@ fn dispatchBf16GemmMlxNaxSplitK(
     };
 
     const split_spec = selectSplitkSpec(tile_info.cfg, transpose_b, (M % bm) == 0, (N % bn) == 0);
-    const split_pso = try getPsoFrom(dev, cache, split_spec.source, split_spec.fn_name_z);
+    const split_pso = try getPsoFrom(dev, cache, split_spec.source, split_spec.fn_name_z, order);
     const t = v.ticket();
 
     try enc.bindPipeline(t, split_pso);
@@ -732,7 +735,7 @@ fn dispatchBf16GemmMlxNaxSplitK(
     // (pass 1 writes `scratch`, pass 2 reads `scratch`) without injecting a global fence.
     if (enc.recorder == null) enc.memoryBarrierBuffers();
 
-    const accum_pso = try getPsoFrom(dev, cache, SPLITK_ACCUM_SOURCE, "qs_mlx_gemm_splitk_accum_bf16_f32");
+    const accum_pso = try getPsoFrom(dev, cache, SPLITK_ACCUM_SOURCE, "qs_mlx_gemm_splitk_accum_bf16_f32", order);
     const accum_params: QsMlxSplitKAccumParams = .{
         .k_partitions = @intCast(partitions),
         .partition_stride = @intCast(expected_y),
@@ -757,6 +760,7 @@ fn dispatchBf16GemmMlxNaxFused(
     y: Tensor,
     transpose_b: bool,
     v: op_contract.Validated(Bf16GemmMlxNaxRoute, Bf16GemmMlxNaxDims),
+    order: MathOrder,
 ) Error!void {
     if (v.dims.M == 0 or v.dims.N == 0) return;
     try dispatchFusedCore(
@@ -780,6 +784,7 @@ fn dispatchBf16GemmMlxNaxFused(
         0,
         transpose_b,
         v,
+        order,
     );
 }
 
@@ -798,6 +803,7 @@ pub fn bf16GemmMlxNax(
     y: Tensor,
     scratch_opt: ?Tensor,
     transpose_b: bool,
+    order: MathOrder,
 ) Error!void {
     const r = try bf16GemmMlxNaxRoute(dev, x, w, transpose_b);
     const facts: op_contract.Facts(Bf16GemmMlxNaxArg) = .init(.{
@@ -813,9 +819,9 @@ pub fn bf16GemmMlxNax(
     };
     const v = try op_contract.validate(&bf16_gemm_mlx_nax_contract, r, &facts, scalars);
     switch (v.route) {
-        .thin => try dispatchBf16GemmMlxNaxThin(dev, cache, enc, x, w, y, transpose_b, v),
-        .splitk => try dispatchBf16GemmMlxNaxSplitK(dev, cache, enc, x, w, y, scratch_opt.?, transpose_b, v),
-        .fused => try dispatchBf16GemmMlxNaxFused(dev, cache, enc, x, w, y, transpose_b, v),
+        .thin => try dispatchBf16GemmMlxNaxThin(dev, cache, enc, x, w, y, transpose_b, v, order),
+        .splitk => try dispatchBf16GemmMlxNaxSplitK(dev, cache, enc, x, w, y, scratch_opt.?, transpose_b, v, order),
+        .fused => try dispatchBf16GemmMlxNaxFused(dev, cache, enc, x, w, y, transpose_b, v, order),
     }
 }
 
@@ -840,6 +846,7 @@ fn dispatchFusedCore(
     d_batch_stride: i64,
     transpose_b: bool,
     v: op_contract.Validated(Route, Dims),
+    order: MathOrder,
 ) Error!void {
     const dev_class = detectDeviceClass(dev);
     const tile_info = selectFusedTile(dev_class, M, N, K);
@@ -880,7 +887,7 @@ fn dispatchFusedCore(
     };
 
     const spec = selectFusedSpec(cfg, transpose_b, (M % bm) == 0, (N % bn) == 0);
-    const pso = try getPsoFrom(dev, cache, spec.source, spec.fn_name_z);
+    const pso = try getPsoFrom(dev, cache, spec.source, spec.fn_name_z, order);
     const t = v.ticket();
     try enc.bindPipeline(t, pso);
     try enc.setTensorReadOnly(a, 0);
@@ -1036,6 +1043,7 @@ fn dispatchMatmulFusedBatched(
     d_batch_stride: i64,
     transpose_b: bool,
     v: op_contract.Validated(MatmulFusedBatchedRoute, MatmulFusedBatchedDims),
+    order: MathOrder,
 ) Error!void {
     if (v.dims.batch == 0 or v.dims.M == 0 or v.dims.N == 0) return;
     try dispatchFusedCore(
@@ -1059,6 +1067,7 @@ fn dispatchMatmulFusedBatched(
         d_batch_stride,
         transpose_b,
         v,
+        order,
     );
 }
 
@@ -1083,6 +1092,7 @@ pub fn matmulFusedBatched(
     b_batch_stride: i64,
     d_batch_stride: i64,
     transpose_b: bool,
+    order: MathOrder,
 ) Error!void {
     const r = try matmulFusedBatchedRoute(dev);
     const facts: op_contract.Facts(MatmulFusedBatchedArg) = .init(.{
@@ -1117,6 +1127,7 @@ pub fn matmulFusedBatched(
             d_batch_stride,
             transpose_b,
             v,
+            order,
         ),
     }
 }

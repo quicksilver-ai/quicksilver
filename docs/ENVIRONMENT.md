@@ -21,7 +21,7 @@ Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped im
 
 | Variable | Direction | Image(s) | Grammar | Default | Consumer | Description |
 |---|---|---|---|---|---|---|
-| `QUICKSILVER_MATH_ORDER` | read | `libquicksilver` | `fast_lossless` \| `mlx` | `fast_lossless` | `src/types.zig (getMathOrder)` | Default floating-point reduction order policy for deterministic kernels. |
+| `QUICKSILVER_MATH_ORDER` | read | `libquicksilver` | `fast_lossless` \| `mlx` | `fast_lossless` | `src/types.zig (defaultOrder)` | Default floating-point reduction order of the native API (`qs_*`, `llm.Step`). The `mlx_*` ABI ignores it and always runs MLX's order. |
 | `QUICKSILVER_WARM_POOL_MB` | read | `libquicksilver` | u32 MiB (`0`..=`4294967295`) | `64` | `src/mlx_compat/mlx.zig (Runtime.initInPlace, warmBufferPool)` | Warmbuffer pool pre-allocation budget in MiB at MLX runtime startup; `0` disables it. |
 | `QUICKSILVER_BACKEND_PATH` | read+export | `libquicksilver`, `qpk` | colon-separated path list | unset | `src/backend/registry.zig (backendSearchPath) + qpk run` | Additional colon-separated directories scanned before `.quickpack/backends` for backend plugins (unset adds none). |
 | `QPK_SETTING_CUDA_RMS_THREADS` | read | `libquicksilver` | `<limit>:<threads>,...,max:<threads>` (limits increase; threads `32`..=`256`, multiple of `32`) | `max:256` | `src/cuda/tuning.zig + src/ops.zig (rmsNorm)` | RTX 3090 CUDA RMSNorm thread-count formula (1 to 32 rules; other GPUs use 256), validated once on the first library configuration load. |
