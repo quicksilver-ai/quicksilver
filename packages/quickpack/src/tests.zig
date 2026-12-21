@@ -4078,6 +4078,33 @@ test "quickpack.activation: journalPathBelowHistory normalizes project, absolute
         error.InvalidJournal,
         activation.journalPathBelowHistory(rt_cfg, "/tmp/other/.history/v1/qpk-xyz789"),
     );
+
+    // Relative QUICKPACK_HOME runtime anchor (`rel-home/toolchains/quicksilver`).
+    const rel_rt_cfg: activation.JournalConfig = .{
+        .anchor_fd = fsopen.CWD,
+        .anchor_path = "rel-home/toolchains/quicksilver",
+        .anchor_realpath = "/private/tmp/work/rel-home/toolchains/quicksilver",
+        .history_rel = ".history/v1",
+        .live_rel = "v1",
+        .marker_name = ".qpk-runtime",
+        .verify_fn = Dummy.verify,
+    };
+    try std.testing.expectEqualStrings(
+        "qpk-rel123",
+        try activation.journalPathBelowHistory(rel_rt_cfg, "rel-home/toolchains/quicksilver/.history/v1/qpk-rel123"),
+    );
+    try std.testing.expectEqualStrings(
+        "qpk-rel123",
+        try activation.journalPathBelowHistory(rel_rt_cfg, "/private/tmp/work/rel-home/toolchains/quicksilver/.history/v1/qpk-rel123"),
+    );
+    try std.testing.expectError(
+        error.InvalidJournal,
+        activation.journalPathBelowHistory(rel_rt_cfg, "other-home/toolchains/quicksilver/.history/v1/qpk-rel123"),
+    );
+    try std.testing.expectError(
+        error.InvalidJournal,
+        activation.journalPathBelowHistory(rel_rt_cfg, "rel-home/toolchains/quicksilver/.history/v1/../escape"),
+    );
 }
 
 test "quickpack.activation: ScanView preserves refused live store while Generation.open fails and pending+refused returns RecoveryRequired (T3b/T3c)" {

@@ -280,6 +280,36 @@ export GIT_ALLOW_PROTOCOL=
 check prior
 echo 'PASS P06 runtime retains previous slot after post-swap and post-commit failures'
 
+# Relative QUICKPACK_HOME: install, upgrade, rollback, and crash:runtime-exchanged recovery.
+(
+  export QUICKPACK_HOME="rel-qpk-home"
+  export GIT_ALLOW_PROTOCOL=file
+  rel_inst="$QUICKPACK_HOME/toolchains/quicksilver/latest"
+  rel_hist="$QUICKPACK_HOME/toolchains/quicksilver/.history/latest"
+  "$qpk" runtime install latest --repo "$url" --commit "$replacement_sha" --allow-builds
+  test "$(cat "$rel_inst/bin/qpk")" = "replacement"
+  commit rel_upgrade
+  rel_upgrade_sha=$(git -C upstream rev-parse HEAD)
+  rel_update=(runtime update latest --repo "$url" --commit "$rel_upgrade_sha" --allow-builds)
+  "$qpk" "${rel_update[@]}"
+  test "$(cat "$rel_inst/bin/qpk")" = "rel_upgrade"
+  export GIT_ALLOW_PROTOCOL=
+  "$qpk" runtime rollback latest
+  test "$(cat "$rel_inst/bin/qpk")" = "replacement"
+  export GIT_ALLOW_PROTOCOL=file
+  fault crash:runtime-exchanged "${rel_update[@]}"
+  test -f "$rel_hist/pending"
+  test -f "$rel_hist/journal"
+  "$qpk" runtime use latest
+  test "$(cat "$rel_inst/bin/qpk")" = "rel_upgrade"
+  test ! -e "$rel_hist/pending"
+  test ! -e "$rel_hist/journal"
+  export GIT_ALLOW_PROTOCOL=
+  "$qpk" runtime rollback latest
+  test "$(cat "$rel_inst/bin/qpk")" = "replacement"
+)
+echo 'PASS relative QUICKPACK_HOME runtime install, upgrade, rollback, and crash:runtime-exchanged recovery'
+
 # #614: `qpk runtime install` from a local file:// mirror of THIS repo at HEAD must succeed
 # (commit pin + approval is the trust decision), while a third-party path dep containing the
 # same scanner rule source is still refused with SecurityScanFailed.

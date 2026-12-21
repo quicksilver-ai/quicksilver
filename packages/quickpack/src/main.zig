@@ -2445,10 +2445,10 @@ fn buildScanTrust(
         store_accessible = false;
     };
 
-    const lock_opt = active_view.lock() catch {
+    const lock_opt = active_view.lock() catch |err| {
         // Delegate to `parseFromGeneration` so exact lock diagnostics and errors are emitted.
         _ = try resolution.parseFromGeneration(gpa, active_view, "qpk scan", false, "");
-        unreachable;
+        return err;
     };
     if (lock_opt == null) {
         std.debug.print("qpk scan: store verification skipped (no lockfile); trusting no store binaries\n", .{});

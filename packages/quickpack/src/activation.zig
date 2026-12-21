@@ -366,9 +366,10 @@ fn parseJournalMeta(bytes: []const u8) !JournalMeta {
     };
 }
 
-fn stripAbsAnchorHistoryPrefix(value: []const u8, anchor: []const u8, hist: []const u8) ?[]const u8 {
+fn stripAnchorHistoryPrefix(value: []const u8, anchor: []const u8, hist: []const u8) ?[]const u8 {
     const clean_anchor = std.mem.trimEnd(u8, anchor, "/");
-    if (clean_anchor.len == 0 or clean_anchor[0] != '/') return null;
+    if (clean_anchor.len == 0 or std.mem.eql(u8, clean_anchor, ".")) return null;
+    if ((clean_anchor[0] == '/') != (value[0] == '/')) return null;
     if (!std.mem.startsWith(u8, value, clean_anchor)) return null;
     var pos = clean_anchor.len;
     if (!std.mem.eql(u8, clean_anchor, "/")) {
@@ -385,9 +386,9 @@ fn stripAbsAnchorHistoryPrefix(value: []const u8, anchor: []const u8, hist: []co
 /// generation's history directory fd.
 /// Accepts:
 /// - `<history_rel>/<rest>` (project form), or
-/// - `<anchor_path>/<history_rel>/<rest>` or `<anchor_realpath>/<history_rel>/<rest>`
-///   (runtime / absolute form, including across symlinked HOME ancestors).
-/// Rejects empty, absolute-outside-history, trailing `/`, empty segments, `.`, `..`, `\`, or NUL.
+/// - `<anchor_path>/<history_rel>/<rest>` (runtime form, absolute or relative QUICKPACK_HOME)
+/// - `<anchor_realpath>/<history_rel>/<rest>` (runtime form across symlinked HOME ancestors).
+/// Rejects empty, paths outside history, trailing `/`, empty segments, `.`, `..`, `\`, or NUL.
 pub fn journalPathBelowHistory(cfg: JournalConfig, value: []const u8) ![]const u8 {
     const hist = std.mem.trimEnd(u8, cfg.history_rel, "/");
     if (hist.len == 0 or value.len == 0) return error.InvalidJournal;
@@ -397,11 +398,12 @@ pub fn journalPathBelowHistory(cfg: JournalConfig, value: []const u8) ![]const u
             if (value.len > hist.len and std.mem.startsWith(u8, value, hist) and value[hist.len] == '/') {
                 break :blk value[hist.len + 1 ..];
             }
+            if (stripAnchorHistoryPrefix(value, cfg.anchor_path, hist)) |r| break :blk r;
             break :blk null;
         }
-        if (stripAbsAnchorHistoryPrefix(value, cfg.anchor_path, hist)) |r| break :blk r;
+        if (stripAnchorHistoryPrefix(value, cfg.anchor_path, hist)) |r| break :blk r;
         if (cfg.anchor_realpath) |rp| {
-            if (stripAbsAnchorHistoryPrefix(value, rp, hist)) |r| break :blk r;
+            if (stripAnchorHistoryPrefix(value, rp, hist)) |r| break :blk r;
         }
         break :blk null;
     };
