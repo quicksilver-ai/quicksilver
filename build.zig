@@ -2352,14 +2352,41 @@ pub fn build(b: *std.Build) void {
     });
     kg_common_host_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
 
-    const kg_fusion_gen_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/fusion/src/gen_main.zig"),
+    const kg_fusion_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/fusion/src/root.zig"),
         .target = b.graph.host,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_host_types_mod },
             .{ .name = "quickformats", .module = qf_host_mod },
+        },
+    });
+    const kg_nax_int8_graphs_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_int8/src/graphs.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
+    const kg_nax_bf16_graphs_host_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_bf16/src/graphs.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+        },
+    });
+
+    const kg_fusion_gen_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/fusion_gen_main.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{
             .{ .name = "quickgroup_common", .module = kg_common_host_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
+            .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
+            .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
         },
     });
     const kg_fusion_gen = b.addExecutable(.{
@@ -2456,16 +2483,6 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const kg_fusion_host_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/fusion/src/root.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "quicksilver", .module = qs_host_types_mod },
-            .{ .name = "quickformats", .module = qf_host_mod },
-        },
-    });
-
     const kg_nax_bf16_air_proofs_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/nax_bf16/air_proofs.zig"),
         .target = b.graph.host,
@@ -2484,12 +2501,14 @@ pub fn build(b: *std.Build) void {
     });
 
     const kg_fusion_zo_mod = b.createModule(.{
-        .root_source_file = b.path("packages/groups/fusion/test/zero_overhead_check.zig"),
+        .root_source_file = b.path("packages/groups/fusion_zero_overhead_check.zig"),
         .target = b.graph.host,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
             .{ .name = "quickgroup_common", .module = kg_common_host_mod },
+            .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
+            .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
             .{ .name = "nax_bf16_air_proofs", .module = kg_nax_bf16_air_proofs_mod },
             .{ .name = "nax_int8_air_proofs", .module = kg_nax_int8_air_proofs_mod },
         },
@@ -2533,7 +2552,7 @@ pub fn build(b: *std.Build) void {
     }
     kg_fusion_cpp_mod.addIncludePath(kg_umbrellas_wf.getDirectory());
     kg_fusion_cpp_mod.addCSourceFile(.{
-        .file = b.path("packages/groups/fusion/test/gen_verify.cpp"),
+        .file = b.path("packages/groups/fusion_gen_verify.cpp"),
         .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror" },
     });
     const run_kg_fusion_cpp = b.addRunArtifact(b.addExecutable(.{
@@ -2659,7 +2678,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_neg.addDirectoryArg(b.path("packages/groups/common/include"));
     run_kg_fusion_neg.addDirectoryArg(gen_hdr_dir);
     run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_sig_mismatch.cpp"));
-    run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion/test/neg_matrix_hook_mismatch.cpp"));
+    run_kg_fusion_neg.addFileArg(b.path("packages/groups/fusion_neg_matrix_hook_mismatch.cpp"));
     _ = run_kg_fusion_neg.addOutputFileArg("neg_check.ok");
 
     const kg_fusion_step = b.step("quickgroup-fusion-test", "Run quickgroup-fusion comptime tree, generated C++14 ABI, and zero-overhead IR tests");
@@ -3006,6 +3025,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
     });
@@ -3081,6 +3101,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "quicksilver", .module = qs_test_mod },
                     .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
                     .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+                    .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
                     .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
                     .{ .name = "microbench_core", .module = mb_core_mod },
                 },

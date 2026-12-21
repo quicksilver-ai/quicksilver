@@ -732,7 +732,7 @@ pub fn validateNaxBlock256Inter(inter: u32) error{InvalidNaxNDim}!void {
 
 /// Zero-default Metal 4.0 AIR zero-overhead proof specification registered by each NAX kernel
 /// group (`packages/groups/<group>/air_proofs.zig`) and executed by
-/// `packages/groups/fusion/test/zero_overhead_check.zig`.
+/// `packages/groups/fusion_zero_overhead_check.zig`.
 pub const Metal4AirProofSpec = struct {
     label: []const u8,
     graph_id: []const u8,

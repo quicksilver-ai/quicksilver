@@ -147,8 +147,7 @@ fn fwht256CpuRef(v: *[256]f32) void {
 }
 
 test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE-11 SwiGLU/FWHT256/Quant)" {
-    const kg_fusion = @import("quickgroup_fusion");
-    const g = kg_fusion.graphs;
+    const g = @import("quickgroup_nax_int8").graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
     var ctx = try qs.Context.init(std.testing.allocator);

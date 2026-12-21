@@ -20,7 +20,7 @@ const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("qs_fusion_generated");
 
 const op_contract = qs.op_contract;
-const graphs = fusion.graphs;
+const graphs = @import("graphs.zig");
 
 pub const NaxBf16GemmParams = graphs.NaxBf16GemmParams;
 pub const NaxBf16MoeParams = graphs.NaxBf16MoeParams;
@@ -362,7 +362,7 @@ comptime {
         if (g.group == .nax_bf16) fusion_nax_bf16_count += 1;
     }
     if (fusion_nax_bf16_count != SUPPORTED_COMPOSITIONS.len) {
-        @compileError("SUPPORTED_COMPOSITIONS drifted from fusion.graphs.DEVICE_SMOKE_GRAPHS nax_bf16 count");
+        @compileError("SUPPORTED_COMPOSITIONS drifted from nax_bf16/src/graphs.zig DEVICE_SMOKE_GRAPHS nax_bf16 count");
     }
 }
 

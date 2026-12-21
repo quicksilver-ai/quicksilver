@@ -34,14 +34,14 @@ struct AppendKvEpilogue {
 };
 } // namespace qs_hooks
 
-#include "../kernels/smoke_bf16_hooks.qkh.hpp"
-#include "../../nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"
-#include "../../nax_int8/kernels/nax_int8_epilogues.qkh.hpp"
-#include "../../nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"
-#include "../kernels/drf04_hooks.qkh.hpp"
-#include "../kernels/fwht256_core.qkh.hpp"
-#include "../kernels/row_quant_core.qkh.hpp"
-#include "../kernels/head_norm_rope_core.qkh.hpp"
-#include "../kernels/drf07_hooks.qkh.hpp"
+#include "fusion/kernels/smoke_bf16_hooks.qkh.hpp"
+#include "nax_int8/kernels/nax_int8_k_fold_hooks.qkh.hpp"
+#include "nax_int8/kernels/nax_int8_epilogues.qkh.hpp"
+#include "nax_int8/kernels/nax_int8_matmul_core.qkh.hpp"
+#include "fusion/kernels/drf04_hooks.qkh.hpp"
+#include "fusion/kernels/fwht256_core.qkh.hpp"
+#include "fusion/kernels/row_quant_core.qkh.hpp"
+#include "fusion/kernels/head_norm_rope_core.qkh.hpp"
+#include "fusion/kernels/drf07_hooks.qkh.hpp"
 
 bool check_matrix_hooks() { return QS_FUSION_VERIFY_ALL_MATRIX_ROWS(); }
