@@ -5899,3 +5899,131 @@ test "QP-OR-2: catches every error-dropping handler form at exact line:col and a
         try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ &single, oom_src });
     }
 }
+
+test "QPK-4: Lockfile.decodeForReader is restricted to lock_reader.zig and its manifest.zig definition" {
+    const a = std.testing.allocator;
+    var qpk4_row: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "QPK-4")) {
+            qpk4_row = row;
+            break;
+        }
+    }
+    const row = qpk4_row orelse return error.MissingQpk4Row;
+    const single = [_]zc.Row{row};
+
+    const clean_reader =
+        \\pub fn parseBytes(a: anytype, bytes: []const u8) !void {
+        \\    _ = try manifest.Lockfile.decodeForReader(a, bytes);
+        \\}
+        \\
+    ;
+    const clean_manifest =
+        \\pub const Lockfile = struct {
+        \\    pub fn decodeForReader(a: anytype, bytes: []const u8) !void {
+        \\        _ = a;
+        \\        _ = bytes;
+        \\    }
+        \\};
+        \\
+    ;
+
+    const runWithOwners = struct {
+        fn check(
+            alloc: std.mem.Allocator,
+            manifest_src: []const u8,
+            extra_path: ?[]const u8,
+            extra_src: ?[]const u8,
+            row_slice: []const zc.Row,
+        ) !zc.Report {
+            var st = try zc.rules.RunState.init(alloc, row_slice, NO_ALLOW);
+            defer st.deinit(alloc);
+            var rep: zc.Report = .{};
+            errdefer rep.deinit(alloc);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/lock_reader.zig", clean_reader, row_slice, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(alloc, "packages/quickpack/src/manifest.zig", manifest_src, row_slice, NO_ALLOW, &st, &rep);
+            if (extra_path) |ep| {
+                try zc.rules.checkBytes(alloc, ep, extra_src.?, row_slice, NO_ALLOW, &st, &rep);
+            }
+            try st.finalize(alloc, row_slice, NO_ALLOW, &rep);
+            return rep;
+        }
+    }.check;
+
+    // 1. Green baseline: owner lock_reader.zig, Lockfile.decodeForReader definition in manifest.zig, and test blocks pass.
+    {
+        try expectCleanParse(a, clean_reader);
+        try expectCleanParse(a, clean_manifest);
+        const good_test =
+            \\test "unit tests may call decodeForReader directly" {
+            \\    _ = try manifest.Lockfile.decodeForReader(a, bytes);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, good_test);
+        var r = try runWithOwners(a, clean_manifest, "packages/quickpack/src/tests.zig", good_test, &single);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // 2. Red: caller in another quickpack source file is refused.
+    {
+        const bad_caller =
+            \\pub fn bypass(a: anytype, bytes: []const u8) !void {
+            \\    _ = try manifest.Lockfile.decodeForReader(a, bytes);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, bad_caller);
+        var r = try runWithOwners(a, clean_manifest, "packages/quickpack/src/graph.zig", bad_caller, &single);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "QPK-4", 2, 31, "bypass");
+    }
+
+    // 3. Red: caller in another decl inside manifest.zig (outside Lockfile.decodeForReader) is refused.
+    {
+        const bad_manifest_decl =
+            \\pub const Lockfile = struct {
+            \\    pub fn decodeForReader(a: anytype, bytes: []const u8) !void {
+            \\        _ = a;
+            \\        _ = bytes;
+            \\    }
+            \\    pub fn sneaky(a: anytype, bytes: []const u8) !void {
+            \\        _ = try Lockfile.decodeForReader(a, bytes);
+            \\    }
+            \\};
+            \\
+        ;
+        try expectCleanParse(a, bad_manifest_decl);
+        var r = try runWithOwners(a, bad_manifest_decl, null, null, &single);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "QPK-4", 7, 26, "Lockfile.sneaky");
+    }
+
+    // 4. Red: caller under src/ is also refused.
+    {
+        const bad_src =
+            \\pub fn bypassCore(a: anytype, bytes: []const u8) !void {
+            \\    _ = try Lockfile.decodeForReader(a, bytes);
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, bad_src);
+        var r = try runWithOwners(a, clean_manifest, "src/core_lock_probe.zig", bad_src, &single);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "QPK-4", 2, 22, "bypassCore");
+    }
+
+    // 5. Mutation bite check: without QPK-4, planted caller passes; with QPK-4, it fails.
+    {
+        const planted = "pub fn mutant(a: anytype, b: []const u8) !void { _ = try manifest.Lockfile.decodeForReader(a, b); }\n";
+        const no_rows: []const zc.Row = &.{};
+        var r_off = try runWithOwners(a, clean_manifest, "packages/quickpack/src/graph.zig", planted, no_rows);
+        defer r_off.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_off.findings.items.len);
+
+        var r_on = try runWithOwners(a, clean_manifest, "packages/quickpack/src/graph.zig", planted, &single);
+        defer r_on.deinit(a);
+        try expectSingleFinding(&r_on, "QPK-4", 1, 76, "mutant");
+    }
+}
