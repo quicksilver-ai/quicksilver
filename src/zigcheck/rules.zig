@@ -383,6 +383,7 @@ const Walker = struct {
     has_std_path_gate_rule: bool = false,
     has_extern_gate_rule: bool = false,
     has_no_inline_asm_rule: bool = false,
+    has_no_error_dropping_handlers_rule: bool = false,
     has_decl_owners: bool = false,
     decl_stack: std.ArrayListUnmanaged([]const u8) = .empty,
     frame_stack: std.ArrayListUnmanaged(FrameAction) = .empty,
@@ -398,7 +399,7 @@ const Walker = struct {
     all_fns: std.ArrayListUnmanaged(PubFnDecl) = .empty,
 
     fn needsTokenTables(self: *const Walker) bool {
-        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_no_inline_asm_rule;
+        return self.has_name_rule or self.has_untrusted_git_rule or self.has_receiver_calls_rule or self.has_literal_arg_rule or self.has_std_path_gate_rule or self.has_extern_gate_rule or self.has_no_inline_asm_rule or self.has_no_error_dropping_handlers_rule;
     }
 
     fn tokInTest(self: *const Walker, tok: Ast.TokenIndex) bool {
@@ -830,7 +831,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .strings_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm => {},
+                            .names_only_in_owners, .strings_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
                         }
                     }
                 }
@@ -891,7 +892,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm => {},
+                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
                             }
                         }
                     }
@@ -964,7 +965,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm => {},
+                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
                 }
             }
         }
@@ -1738,6 +1739,131 @@ const Walker = struct {
                 .walker = self,
                 .row_i = ri,
                 .include_tests = row.include_tests,
+            };
+            try ast.walk(self.scratch, self.tree, &cctx, Hooks);
+        }
+    }
+
+    fn evalNoErrorDroppingHandlersRules(self: *Walker, pm: *const ast.ParentMap) !void {
+        if (!self.has_no_error_dropping_handlers_rule) return;
+
+        const err_info = try collectFileErrorInfo(self.scratch, self.tree);
+
+        for (self.rows, 0..) |row, ri| {
+            const spec = switch (row.rule) {
+                .no_error_dropping_handlers => |s| s,
+                else => continue,
+            };
+            if (!pathInScope(self.rel_path, row.scope)) continue;
+
+            const Ctx = struct {
+                walker: *Walker,
+                pm: *const ast.ParentMap,
+                row_i: usize,
+                include_tests: bool,
+                spec: root.NoErrorDroppingHandlers,
+                err_info: *const FileErrorInfo,
+            };
+            const Hooks = struct {
+                pub fn enter(ctx: *Ctx, node: Ast.Node.Index) !bool {
+                    const tree = ctx.walker.tree;
+                    const main_tok = tree.nodeMainToken(node);
+                    if (!ctx.include_tests and ctx.walker.tokInTest(main_tok)) return true;
+
+                    switch (tree.nodeTag(node)) {
+                        .@"catch" => {
+                            if (try isExemptCleanupCatch(ctx.walker.scratch, tree, node, ctx.spec.cleanup_callees)) {
+                                return true;
+                            }
+                            const pair = tree.nodeData(node).node_and_node;
+                            const rhs = pair[1];
+                            const err_ident = try extractCatchErrorIdent(ctx.walker.scratch, tree, main_tok);
+                            const in_ret = isDirectReturnOperand(tree, ctx.pm, node);
+                            var hc: HandlerChecker = .{
+                                .walker = ctx.walker,
+                                .row_i = ctx.row_i,
+                                .err_ident = err_ident,
+                                .err_info = ctx.err_info,
+                            };
+                            const outcome = try hc.checkOutcome(rhs, in_ret, null, false, 0, "catch");
+                            if (outcome == .completes_dropping) {
+                                const cur_decl = ctx.walker.tokDecl(main_tok);
+                                try ctx.walker.emitRowHitAtDecl(
+                                    ctx.row_i,
+                                    main_tok,
+                                    cur_decl,
+                                    "catch",
+                                    "catch: error-dropping catch handler completes without returning an error",
+                                );
+                            }
+                        },
+                        .if_simple, .@"if" => {
+                            const fi = tree.fullIf(node).?;
+                            if (fi.error_token) |etok| {
+                                if (fi.ast.else_expr.unwrap()) |else_node| {
+                                    const err_ident = try extractCaptureIdent(ctx.walker.scratch, tree, etok);
+                                    const in_ret = isDirectReturnOperand(tree, ctx.pm, node);
+                                    const else_tok = fi.else_token;
+                                    var hc: HandlerChecker = .{
+                                        .walker = ctx.walker,
+                                        .row_i = ctx.row_i,
+                                        .err_ident = err_ident,
+                                        .err_info = ctx.err_info,
+                                    };
+                                    const outcome = try hc.checkOutcome(else_node, in_ret, null, false, 0, "else_err");
+                                    if (outcome == .completes_dropping) {
+                                        const cur_decl = ctx.walker.tokDecl(else_tok);
+                                        try ctx.walker.emitRowHitAtDecl(
+                                            ctx.row_i,
+                                            else_tok,
+                                            cur_decl,
+                                            "else_err",
+                                            "else_err: error-union if else |err| branch completes without returning an error",
+                                        );
+                                    }
+                                }
+                            }
+                        },
+                        .while_simple, .while_cont, .@"while" => {
+                            const w = tree.fullWhile(node).?;
+                            if (w.error_token) |etok| {
+                                if (w.ast.else_expr.unwrap()) |else_node| {
+                                    const err_ident = try extractCaptureIdent(ctx.walker.scratch, tree, etok);
+                                    const in_ret = isDirectReturnOperand(tree, ctx.pm, node);
+                                    const else_tok = w.else_token;
+                                    var hc: HandlerChecker = .{
+                                        .walker = ctx.walker,
+                                        .row_i = ctx.row_i,
+                                        .err_ident = err_ident,
+                                        .err_info = ctx.err_info,
+                                    };
+                                    const outcome = try hc.checkOutcome(else_node, in_ret, null, false, 0, "else_err");
+                                    if (outcome == .completes_dropping) {
+                                        const cur_decl = ctx.walker.tokDecl(else_tok);
+                                        try ctx.walker.emitRowHitAtDecl(
+                                            ctx.row_i,
+                                            else_tok,
+                                            cur_decl,
+                                            "else_err",
+                                            "else_err: error-union while else |err| branch completes without returning an error",
+                                        );
+                                    }
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                    return true;
+                }
+            };
+
+            var cctx: Ctx = .{
+                .walker = self,
+                .pm = pm,
+                .row_i = ri,
+                .include_tests = row.include_tests,
+                .spec = spec,
+                .err_info = &err_info,
             };
             try ast.walk(self.scratch, self.tree, &cctx, Hooks);
         }
@@ -2662,7 +2788,7 @@ fn extractDynamicArrayListInitialSlice(
     // Walk up to the enclosing fn_decl body.
     var cur = call_node;
     var fn_body: ?Ast.Node.Index = null;
-    while (pm.parents[@intFromEnum(cur)].unwrap()) |p| {
+    while (pm.parents[@backingInt(cur)].unwrap()) |p| {
         if (tree.nodeTag(p) == .fn_decl) {
             fn_body = tree.nodeData(p).node_and_node[1];
             break;
@@ -2767,12 +2893,12 @@ fn checkUntrustedGitEnumLiteral(
 ) !?[]const u8 {
     // Climb past grouped_expression to find direct enclosing call.
     var arg_node = lit_node;
-    while (pm.parents[@intFromEnum(arg_node)].unwrap()) |p| {
+    while (pm.parents[@backingInt(arg_node)].unwrap()) |p| {
         if (tree.nodeTag(p) == .grouped_expression) {
             arg_node = p;
         } else break;
     }
-    const call_node = pm.parents[@intFromEnum(arg_node)].unwrap() orelse
+    const call_node = pm.parents[@backingInt(arg_node)].unwrap() orelse
         return "untrusted git tool row must be passed directly to tools.run/runVoid with a literal options struct";
 
     var cbuf: [1]Ast.Node.Index = undefined;
@@ -3895,6 +4021,7 @@ pub fn checkBytes(
     var has_std_path_gate_rule = false;
     var has_extern_gate_rule = false;
     var has_no_inline_asm_rule = false;
+    var has_no_error_dropping_handlers_rule = false;
     var has_decl_owners = false;
     for (rows) |row| {
         for (row.owners) |owner| {
@@ -3925,6 +4052,7 @@ pub fn checkBytes(
             .std_path_gate => has_std_path_gate_rule = true,
             .extern_gate => has_extern_gate_rule = true,
             .no_inline_asm => has_no_inline_asm_rule = true,
+            .no_error_dropping_handlers => has_no_error_dropping_handlers_rule = true,
         }
     }
 
@@ -3950,6 +4078,7 @@ pub fn checkBytes(
         .has_std_path_gate_rule = has_std_path_gate_rule,
         .has_extern_gate_rule = has_extern_gate_rule,
         .has_no_inline_asm_rule = has_no_inline_asm_rule,
+        .has_no_error_dropping_handlers_rule = has_no_error_dropping_handlers_rule,
         .has_decl_owners = has_decl_owners,
     };
     defer walker.deinit();
@@ -3957,7 +4086,7 @@ pub fn checkBytes(
     try walker.initTokenTables();
     try ast.walk(scratch, &tree, &walker, Walker);
 
-    var pm_opt: ?ast.ParentMap = if (has_position_rule or has_receiver_calls_rule or has_literal_arg_rule or has_std_path_gate_rule or has_extern_gate_rule)
+    var pm_opt: ?ast.ParentMap = if (has_position_rule or has_receiver_calls_rule or has_literal_arg_rule or has_std_path_gate_rule or has_extern_gate_rule or has_no_error_dropping_handlers_rule)
         try ast.buildParents(scratch, &tree)
     else
         null;
@@ -3969,6 +4098,7 @@ pub fn checkBytes(
         try walker.evalLiteralArgRules(pm);
         try walker.evalStdPathGateRules(pm);
         try walker.evalExternGateRules(pm);
+        try walker.evalNoErrorDroppingHandlersRules(pm);
     }
     try walker.evalNoInlineAsmRules();
     try walker.evalFnRequiresRules();
@@ -4019,3 +4149,726 @@ fn isDropGuardCondition(tree: *const Ast, cond: Ast.Node.Index, var_name: []cons
     const lhs_one = tree.nodeTag(lhs) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "1");
     return rhs_var and lhs_one;
 }
+
+const FileErrorInfo = struct {
+    /// Same-file `const` error-set type names (`true` = pure error set, `false` = poisoned by non-error decl).
+    error_types: std.StringHashMapUnmanaged(bool) = .empty,
+    /// Same-file functions whose return type is a pure error set (`true` = pure error return, `false` = poisoned).
+    error_fns: std.StringHashMapUnmanaged(bool) = .empty,
+};
+
+fn isErrorSetSuffix(name: []const u8) bool {
+    return std.mem.eql(u8, name, "Error") or std.mem.endsWith(u8, name, "Error");
+}
+
+fn isPureErrorTypeNode(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    error_types: *const std.StringHashMapUnmanaged(bool),
+) !bool {
+    const cur = ast.unwrapParens(tree, node);
+    return switch (tree.nodeTag(cur)) {
+        .error_set_decl, .merge_error_sets => true,
+        .identifier => blk: {
+            const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(cur)));
+            if (std.mem.eql(u8, nm, "anyerror")) break :blk true;
+            break :blk error_types.get(nm) == true;
+        },
+        .field_access => blk: {
+            const ftok = tree.nodeData(cur).node_and_token[1];
+            const fnm = try ast.decodeIdent(scratch, tree.tokenSlice(ftok));
+            break :blk isErrorSetSuffix(fnm);
+        },
+        else => false,
+    };
+}
+
+fn collectFileErrorInfo(scratch: std.mem.Allocator, tree: *const Ast) !FileErrorInfo {
+    var info: FileErrorInfo = .{};
+
+    const ConstEntry = struct {
+        name: []const u8,
+        init_node: Ast.Node.Index,
+    };
+    const FnEntry = struct {
+        name: []const u8,
+        ret_node: Ast.Node.Index,
+    };
+
+    var consts: std.ArrayListUnmanaged(ConstEntry) = .empty;
+    var fns: std.ArrayListUnmanaged(FnEntry) = .empty;
+
+    const CollectCtx = struct {
+        scratch: std.mem.Allocator,
+        tree: *const Ast,
+        consts: *std.ArrayListUnmanaged(ConstEntry),
+        fns: *std.ArrayListUnmanaged(FnEntry),
+    };
+    const CollectHooks = struct {
+        pub fn enter(ctx: *CollectCtx, node: Ast.Node.Index) !bool {
+            switch (ctx.tree.nodeTag(node)) {
+                .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                    const vd = ctx.tree.fullVarDecl(node).?;
+                    if (ctx.tree.tokenTag(vd.ast.mut_token) == .keyword_const) {
+                        if (vd.ast.init_node.unwrap()) |init_n| {
+                            const name_tok = vd.ast.mut_token + 1;
+                            const nm = try ast.decodeIdent(ctx.scratch, ctx.tree.tokenSlice(name_tok));
+                            try ctx.consts.append(ctx.scratch, .{ .name = nm, .init_node = init_n });
+                        }
+                    }
+                },
+                .fn_decl => {
+                    const pair = ctx.tree.nodeData(node).node_and_node;
+                    var pbuf: [1]Ast.Node.Index = undefined;
+                    const fp = ctx.tree.fullFnProto(&pbuf, pair[0]).?;
+                    if (fp.name_token) |ntok| {
+                        if (fp.ast.return_type.unwrap()) |ret_n| {
+                            const nm = try ast.decodeIdent(ctx.scratch, ctx.tree.tokenSlice(ntok));
+                            try ctx.fns.append(ctx.scratch, .{ .name = nm, .ret_node = ret_n });
+                        }
+                    }
+                },
+                else => {},
+            }
+            return true;
+        }
+    };
+    var cctx: CollectCtx = .{
+        .scratch = scratch,
+        .tree = tree,
+        .consts = &consts,
+        .fns = &fns,
+    };
+    try ast.walk(scratch, tree, &cctx, CollectHooks);
+
+    // Fixpoint over same-file `const` error-set aliases (e.g. `const A = error{X}; const B = A || C;`).
+    var changed = true;
+    var rounds: usize = 0;
+    while (changed and rounds < 8) : (rounds += 1) {
+        changed = false;
+        for (consts.items) |ce| {
+            if (try isPureErrorTypeNode(scratch, tree, ce.init_node, &info.error_types)) {
+                if (info.error_types.get(ce.name) == null) {
+                    try info.error_types.put(scratch, ce.name, true);
+                    changed = true;
+                }
+            }
+        }
+    }
+    // Poison any name that also has a non-error-set const binding in the same file.
+    for (consts.items) |ce| {
+        if (!try isPureErrorTypeNode(scratch, tree, ce.init_node, &info.error_types)) {
+            try info.error_types.put(scratch, ce.name, false);
+        }
+    }
+
+    for (fns.items) |fe| {
+        const is_err_ret = try isPureErrorTypeNode(scratch, tree, fe.ret_node, &info.error_types);
+        if (is_err_ret) {
+            if (info.error_fns.get(fe.name) == null) {
+                try info.error_fns.put(scratch, fe.name, true);
+            }
+        } else {
+            try info.error_fns.put(scratch, fe.name, false);
+        }
+    }
+
+    return info;
+}
+
+fn blockLabelToken(tree: *const Ast, node: Ast.Node.Index) ?Ast.TokenIndex {
+    const main_tok = tree.nodeMainToken(node);
+    if (main_tok >= 2 and tree.tokenTag(main_tok - 1) == .colon and tree.tokenTag(main_tok - 2) == .identifier) {
+        return main_tok - 2;
+    }
+    return null;
+}
+
+fn extractCaptureIdent(scratch: std.mem.Allocator, tree: *const Ast, start_tok: Ast.TokenIndex) !?[]const u8 {
+    var ti: usize = @intCast(start_tok);
+    if (ti < tree.tokens.len and tree.tokenTag(@intCast(ti)) == .pipe) ti += 1;
+    if (ti >= tree.tokens.len) return null;
+    const tok: Ast.TokenIndex = @intCast(ti);
+    if (tree.tokenTag(tok) != .identifier) return null;
+    const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tok));
+    if (std.mem.eql(u8, nm, "_")) return null;
+    return nm;
+}
+
+fn extractCatchErrorIdent(scratch: std.mem.Allocator, tree: *const Ast, catch_tok: Ast.TokenIndex) !?[]const u8 {
+    const next_idx: usize = @as(usize, @intCast(catch_tok)) + 1;
+    if (next_idx < tree.tokens.len and tree.tokenTag(@intCast(next_idx)) == .pipe) {
+        return extractCaptureIdent(scratch, tree, @intCast(next_idx));
+    }
+    return null;
+}
+
+fn isDirectReturnOperand(tree: *const Ast, pm: *const ast.ParentMap, node: Ast.Node.Index) bool {
+    var cur = node;
+    while (true) {
+        const parent = pm.parents[@backingInt(cur)].unwrap() orelse return false;
+        switch (tree.nodeTag(parent)) {
+            .grouped_expression, .@"comptime", .@"nosuspend" => cur = parent,
+            .@"return" => return tree.nodeData(parent).opt_node.unwrap() == cur,
+            else => return false,
+        }
+    }
+}
+
+fn isEmptyUnlabeledBlock(tree: *const Ast, node: Ast.Node.Index) bool {
+    switch (tree.nodeTag(node)) {
+        .block_two, .block_two_semicolon, .block, .block_semicolon => {
+            if (blockLabelToken(tree, node) != null) return false;
+            var bbuf: [2]Ast.Node.Index = undefined;
+            const stmts = tree.blockStatements(&bbuf, node) orelse return false;
+            return stmts.len == 0;
+        },
+        else => return false,
+    }
+}
+
+fn isExemptCleanupCatch(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    catch_node: Ast.Node.Index,
+    cleanup_callees: []const []const u8,
+) !bool {
+    if (cleanup_callees.len == 0) return false;
+    const main_tok = tree.nodeMainToken(catch_node);
+    const next_idx: usize = @as(usize, @intCast(main_tok)) + 1;
+    if (next_idx < tree.tokens.len and tree.tokenTag(@intCast(next_idx)) == .pipe) {
+        return false;
+    }
+    const pair = tree.nodeData(catch_node).node_and_node;
+    if (!isEmptyUnlabeledBlock(tree, pair[1])) return false;
+
+    const lhs = ast.unwrapParens(tree, pair[0]);
+    var cbuf: [1]Ast.Node.Index = undefined;
+    const call = tree.fullCall(&cbuf, lhs) orelse return false;
+    const callee = ast.unwrapParens(tree, call.ast.fn_expr);
+    const callee_name = switch (tree.nodeTag(callee)) {
+        .identifier => try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(callee))),
+        .field_access => try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeData(callee).node_and_token[1])),
+        else => return false,
+    };
+    return listContains(cleanup_callees, callee_name);
+}
+
+fn isErrorExpr(
+    scratch: std.mem.Allocator,
+    tree: *const Ast,
+    node: Ast.Node.Index,
+    err_ident: ?[]const u8,
+    err_info: *const FileErrorInfo,
+) !bool {
+    const cur = ast.unwrapNameExpr(tree, node);
+    return switch (tree.nodeTag(cur)) {
+        .error_value => true,
+        .identifier => blk: {
+            const want = err_ident orelse break :blk false;
+            const nm = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(cur)));
+            break :blk std.mem.eql(u8, nm, want);
+        },
+        .field_access => blk: {
+            const pair = tree.nodeData(cur).node_and_token;
+            const base = ast.unwrapParens(tree, pair[0]);
+            switch (tree.nodeTag(base)) {
+                .identifier => {
+                    const bname = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(base)));
+                    if (err_info.error_types.get(bname)) |is_err| break :blk is_err;
+                    break :blk isErrorSetSuffix(bname);
+                },
+                .field_access => {
+                    const bfield_tok = tree.nodeData(base).node_and_token[1];
+                    const bfield = try ast.decodeIdent(scratch, tree.tokenSlice(bfield_tok));
+                    break :blk isErrorSetSuffix(bfield);
+                },
+                else => break :blk false,
+            }
+        },
+        .call_one, .call_one_comma, .call, .call_comma => blk: {
+            var cbuf: [1]Ast.Node.Index = undefined;
+            const call = tree.fullCall(&cbuf, cur).?;
+            const callee = ast.unwrapParens(tree, call.ast.fn_expr);
+            if (tree.nodeTag(callee) != .identifier) break :blk false;
+            const cname = try ast.decodeIdent(scratch, tree.tokenSlice(tree.nodeMainToken(callee)));
+            break :blk err_info.error_fns.get(cname) == true;
+        },
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => blk: {
+            const bname = tree.tokenSlice(tree.nodeMainToken(cur));
+            break :blk std.mem.eql(u8, bname, "@errorCast");
+        },
+        else => false,
+    };
+}
+
+const HandlerOutcome = enum {
+    terminates_error,
+    completes_dropping,
+    already_reported,
+};
+
+const StmtFlow = enum {
+    falls_through,
+    terminates_error,
+    already_reported,
+};
+
+const HandlerChecker = struct {
+    walker: *Walker,
+    row_i: usize,
+    err_ident: ?[]const u8,
+    err_info: *const FileErrorInfo,
+    inner_labels: std.ArrayListUnmanaged([]const u8) = .empty,
+
+    fn hasInnerLabel(self: *const HandlerChecker, label: []const u8) bool {
+        for (self.inner_labels.items) |l| {
+            if (std.mem.eql(u8, l, label)) return true;
+        }
+        return false;
+    }
+
+    fn emitHit(self: *HandlerChecker, tok: Ast.TokenIndex, hit_kind: []const u8, msg: []const u8) !void {
+        const cur_decl = self.walker.tokDecl(tok);
+        try self.walker.emitRowHitAtDecl(self.row_i, tok, cur_decl, hit_kind, msg);
+    }
+
+    fn checkOutcome(
+        self: *HandlerChecker,
+        node: Ast.Node.Index,
+        expr_in_return: bool,
+        active_block_label: ?[]const u8,
+        active_block_in_return: bool,
+        inner_loop_depth: u32,
+        hit_kind: []const u8,
+    ) anyerror!HandlerOutcome {
+        const tree = self.walker.tree;
+        const scratch = self.walker.scratch;
+        const cur = ast.unwrapNameExpr(tree, node);
+
+        if (expr_in_return and try isErrorExpr(scratch, tree, cur, self.err_ident, self.err_info)) {
+            return .terminates_error;
+        }
+
+        switch (tree.nodeTag(cur)) {
+            .@"return" => {
+                const ret_tok = tree.nodeMainToken(cur);
+                const opt_val = tree.nodeData(cur).opt_node.unwrap();
+                if (opt_val == null) {
+                    const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: return without error drops handled error", .{hit_kind});
+                    defer self.walker.allocator.free(msg);
+                    try self.emitHit(ret_tok, hit_kind, msg);
+                    return .already_reported;
+                }
+                const res = try self.checkOutcome(opt_val.?, true, null, false, inner_loop_depth, hit_kind);
+                if (res == .completes_dropping) {
+                    const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: return with non-error value drops handled error", .{hit_kind});
+                    defer self.walker.allocator.free(msg);
+                    try self.emitHit(ret_tok, hit_kind, msg);
+                    return .already_reported;
+                }
+                return res;
+            },
+            .@"continue" => {
+                const tok = tree.nodeMainToken(cur);
+                const opt_label = tree.nodeData(cur).opt_token_and_opt_node[0].unwrap();
+                if (opt_label) |ltok| {
+                    const lnm = try ast.decodeIdent(scratch, tree.tokenSlice(ltok));
+                    if (self.hasInnerLabel(lnm)) return .completes_dropping;
+                } else if (inner_loop_depth > 0) {
+                    return .completes_dropping;
+                }
+                const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: continue drops handled error", .{hit_kind});
+                defer self.walker.allocator.free(msg);
+                try self.emitHit(tok, hit_kind, msg);
+                return .already_reported;
+            },
+            .@"break" => {
+                const tok = tree.nodeMainToken(cur);
+                const pair = tree.nodeData(cur).opt_token_and_opt_node;
+                const opt_label = pair[0].unwrap();
+                const opt_val = pair[1].unwrap();
+                if (opt_label) |ltok| {
+                    const lnm = try ast.decodeIdent(scratch, tree.tokenSlice(ltok));
+                    if (active_block_label) |abl| {
+                        if (std.mem.eql(u8, lnm, abl)) {
+                            if (active_block_in_return and opt_val != null) {
+                                const res = try self.checkOutcome(opt_val.?, true, null, false, inner_loop_depth, hit_kind);
+                                if (res == .completes_dropping) {
+                                    const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: break from handler block with non-error value drops handled error", .{hit_kind});
+                                    defer self.walker.allocator.free(msg);
+                                    try self.emitHit(tok, hit_kind, msg);
+                                    return .already_reported;
+                                }
+                                return res;
+                            }
+                            const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: break from handler block drops handled error", .{hit_kind});
+                            defer self.walker.allocator.free(msg);
+                            try self.emitHit(tok, hit_kind, msg);
+                            return .already_reported;
+                        }
+                    }
+                    if (self.hasInnerLabel(lnm)) {
+                        if (opt_val) |v| {
+                            _ = try self.scanExprEscapes(v, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                        }
+                        return .completes_dropping;
+                    }
+                } else if (inner_loop_depth > 0) {
+                    if (opt_val) |v| {
+                        _ = try self.scanExprEscapes(v, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                    }
+                    return .completes_dropping;
+                }
+                const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: break drops handled error", .{hit_kind});
+                defer self.walker.allocator.free(msg);
+                try self.emitHit(tok, hit_kind, msg);
+                return .already_reported;
+            },
+            .@"switch", .switch_comma => {
+                const sw = tree.fullSwitch(cur).?;
+                _ = try self.scanExprEscapes(sw.ast.condition, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                var all_term = true;
+                for (sw.ast.cases) |case_node| {
+                    const sc = tree.fullSwitchCase(case_node).?;
+                    const target = sc.ast.target_expr;
+                    const arm_res = try self.checkOutcome(
+                        target,
+                        expr_in_return,
+                        active_block_label,
+                        active_block_in_return,
+                        inner_loop_depth,
+                        "switch_arm",
+                    );
+                    switch (arm_res) {
+                        .terminates_error => {},
+                        .completes_dropping => {
+                            try self.emitHit(
+                                tree.firstToken(target),
+                                "switch_arm",
+                                "switch_arm: switch arm in error handler completes without returning an error",
+                            );
+                            all_term = false;
+                        },
+                        .already_reported => {
+                            all_term = false;
+                        },
+                    }
+                }
+                return if (all_term) .terminates_error else .already_reported;
+            },
+            .block_two, .block_two_semicolon, .block, .block_semicolon => {
+                var bbuf: [2]Ast.Node.Index = undefined;
+                const stmts = tree.blockStatements(&bbuf, cur) orelse &.{};
+                if (stmts.len == 0) return .completes_dropping;
+
+                var blk_label = active_block_label;
+                var blk_in_return = active_block_in_return;
+                var pushed_inner = false;
+                if (blockLabelToken(tree, cur)) |ltok| {
+                    const lnm = try ast.decodeIdent(scratch, tree.tokenSlice(ltok));
+                    if (active_block_label == null) {
+                        blk_label = lnm;
+                        blk_in_return = expr_in_return;
+                    } else {
+                        try self.inner_labels.append(scratch, lnm);
+                        pushed_inner = true;
+                    }
+                }
+                defer if (pushed_inner) {
+                    _ = self.inner_labels.pop();
+                };
+
+                for (stmts[0 .. stmts.len - 1]) |stmt| {
+                    const flow = try self.scanStmtEscapes(stmt, blk_label, blk_in_return, inner_loop_depth, hit_kind);
+                    switch (flow) {
+                        .falls_through => {},
+                        .terminates_error => return .terminates_error,
+                        .already_reported => return .already_reported,
+                    }
+                }
+                return self.checkOutcome(stmts[stmts.len - 1], false, blk_label, blk_in_return, inner_loop_depth, hit_kind);
+            },
+            .if_simple, .@"if" => {
+                const fi = tree.fullIf(cur).?;
+                _ = try self.scanExprEscapes(fi.ast.cond_expr, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                const then_res = try self.checkOutcome(fi.ast.then_expr, expr_in_return, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                if (fi.ast.else_expr.unwrap()) |else_node| {
+                    if (fi.error_token != null) {
+                        // Error-union `if`: its `else |err|` is checked independently by the main walk.
+                        return then_res;
+                    }
+                    const else_res = try self.checkOutcome(else_node, expr_in_return, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                    if (then_res == .terminates_error and else_res == .terminates_error) return .terminates_error;
+                    if (then_res != .completes_dropping and else_res != .completes_dropping) return .already_reported;
+                    if (then_res == .completes_dropping and else_res == .already_reported) {
+                        const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: branch in error handler completes without returning an error", .{hit_kind});
+                        defer self.walker.allocator.free(msg);
+                        try self.emitHit(tree.firstToken(fi.ast.then_expr), hit_kind, msg);
+                        return .already_reported;
+                    }
+                    if (else_res == .completes_dropping and then_res == .already_reported) {
+                        const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: else branch in error handler completes without returning an error", .{hit_kind});
+                        defer self.walker.allocator.free(msg);
+                        try self.emitHit(tree.firstToken(else_node), hit_kind, msg);
+                        return .already_reported;
+                    }
+                    return .completes_dropping;
+                }
+                if (then_res == .already_reported) return .already_reported;
+                // `if` without `else` can always fall through when the condition is false.
+                return .completes_dropping;
+            },
+            else => {
+                _ = try self.scanExprEscapes(cur, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                return .completes_dropping;
+            },
+        }
+    }
+
+    fn scanStmtEscapes(
+        self: *HandlerChecker,
+        node: Ast.Node.Index,
+        active_block_label: ?[]const u8,
+        active_block_in_return: bool,
+        inner_loop_depth: u32,
+        hit_kind: []const u8,
+    ) anyerror!StmtFlow {
+        const tree = self.walker.tree;
+        const scratch = self.walker.scratch;
+        const cur = ast.unwrapNameExpr(tree, node);
+
+        switch (tree.nodeTag(cur)) {
+            .@"return" => {
+                const res = try self.checkOutcome(cur, false, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                return switch (res) {
+                    .terminates_error => .terminates_error,
+                    .already_reported => .already_reported,
+                    .completes_dropping => unreachable,
+                };
+            },
+            .@"continue" => {
+                const tok = tree.nodeMainToken(cur);
+                const opt_label = tree.nodeData(cur).opt_token_and_opt_node[0].unwrap();
+                if (opt_label) |ltok| {
+                    const lnm = try ast.decodeIdent(scratch, tree.tokenSlice(ltok));
+                    if (self.hasInnerLabel(lnm)) return .falls_through;
+                } else if (inner_loop_depth > 0) {
+                    return .falls_through;
+                }
+                const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: continue drops handled error", .{hit_kind});
+                defer self.walker.allocator.free(msg);
+                try self.emitHit(tok, hit_kind, msg);
+                return .already_reported;
+            },
+            .@"break" => {
+                const tok = tree.nodeMainToken(cur);
+                const pair = tree.nodeData(cur).opt_token_and_opt_node;
+                const opt_label = pair[0].unwrap();
+                const opt_val = pair[1].unwrap();
+                if (opt_label) |ltok| {
+                    const lnm = try ast.decodeIdent(scratch, tree.tokenSlice(ltok));
+                    if (active_block_label) |abl| {
+                        if (std.mem.eql(u8, lnm, abl)) {
+                            if (active_block_in_return and opt_val != null) {
+                                const res = try self.checkOutcome(opt_val.?, true, null, false, inner_loop_depth, hit_kind);
+                                if (res == .completes_dropping) {
+                                    const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: break from handler block with non-error value drops handled error", .{hit_kind});
+                                    defer self.walker.allocator.free(msg);
+                                    try self.emitHit(tok, hit_kind, msg);
+                                    return .already_reported;
+                                }
+                                return if (res == .terminates_error) .terminates_error else .already_reported;
+                            }
+                            const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: break from handler block drops handled error", .{hit_kind});
+                            defer self.walker.allocator.free(msg);
+                            try self.emitHit(tok, hit_kind, msg);
+                            return .already_reported;
+                        }
+                    }
+                    if (self.hasInnerLabel(lnm)) {
+                        if (opt_val) |v| {
+                            _ = try self.scanExprEscapes(v, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                        }
+                        return .falls_through;
+                    }
+                } else if (inner_loop_depth > 0) {
+                    if (opt_val) |v| {
+                        _ = try self.scanExprEscapes(v, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                    }
+                    return .falls_through;
+                }
+                const msg = try std.fmt.allocPrint(self.walker.allocator, "{s}: break drops handled error", .{hit_kind});
+                defer self.walker.allocator.free(msg);
+                try self.emitHit(tok, hit_kind, msg);
+                return .already_reported;
+            },
+            .block_two, .block_two_semicolon, .block, .block_semicolon => {
+                var bbuf: [2]Ast.Node.Index = undefined;
+                const stmts = tree.blockStatements(&bbuf, cur) orelse &.{};
+                var pushed = false;
+                if (blockLabelToken(tree, cur)) |ltok| {
+                    const lnm = try ast.decodeIdent(scratch, tree.tokenSlice(ltok));
+                    try self.inner_labels.append(scratch, lnm);
+                    pushed = true;
+                }
+                defer if (pushed) {
+                    _ = self.inner_labels.pop();
+                };
+                for (stmts) |s| {
+                    const f = try self.scanStmtEscapes(s, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                    if (f != .falls_through) return f;
+                }
+                return .falls_through;
+            },
+            .if_simple, .@"if" => {
+                const fi = tree.fullIf(cur).?;
+                _ = try self.scanExprEscapes(fi.ast.cond_expr, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                const tf = try self.scanStmtEscapes(fi.ast.then_expr, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                if (fi.ast.else_expr.unwrap()) |else_node| {
+                    if (fi.error_token != null) return .falls_through;
+                    const ef = try self.scanStmtEscapes(else_node, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                    if (tf != .falls_through and ef != .falls_through) {
+                        return if (tf == .terminates_error and ef == .terminates_error) .terminates_error else .already_reported;
+                    }
+                }
+                return .falls_through;
+            },
+            .@"switch", .switch_comma => {
+                const sw = tree.fullSwitch(cur).?;
+                _ = try self.scanExprEscapes(sw.ast.condition, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                var all_term = sw.ast.cases.len > 0;
+                var all_err = sw.ast.cases.len > 0;
+                for (sw.ast.cases) |case_node| {
+                    const sc = tree.fullSwitchCase(case_node).?;
+                    const af = try self.scanStmtEscapes(sc.ast.target_expr, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                    if (af == .falls_through) {
+                        all_term = false;
+                        all_err = false;
+                    } else if (af != .terminates_error) {
+                        all_err = false;
+                    }
+                }
+                if (all_err) return .terminates_error;
+                if (all_term) return .already_reported;
+                return .falls_through;
+            },
+            .while_simple, .while_cont, .@"while" => {
+                const w = tree.fullWhile(cur).?;
+                var pushed = false;
+                if (w.label_token) |ltok| {
+                    const lnm = try ast.decodeIdent(scratch, tree.tokenSlice(ltok));
+                    try self.inner_labels.append(scratch, lnm);
+                    pushed = true;
+                }
+                defer if (pushed) {
+                    _ = self.inner_labels.pop();
+                };
+                _ = try self.scanExprEscapes(w.ast.cond_expr, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                if (w.ast.cont_expr.unwrap()) |c| {
+                    _ = try self.scanExprEscapes(c, active_block_label, active_block_in_return, inner_loop_depth + 1, hit_kind);
+                }
+                _ = try self.scanStmtEscapes(w.ast.then_expr, active_block_label, active_block_in_return, inner_loop_depth + 1, hit_kind);
+                if (w.ast.else_expr.unwrap()) |e| {
+                    if (w.error_token == null) {
+                        _ = try self.scanStmtEscapes(e, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                    }
+                }
+                return .falls_through;
+            },
+            .for_simple, .@"for" => {
+                const f = tree.fullFor(cur).?;
+                var pushed = false;
+                if (f.label_token) |ltok| {
+                    const lnm = try ast.decodeIdent(scratch, tree.tokenSlice(ltok));
+                    try self.inner_labels.append(scratch, lnm);
+                    pushed = true;
+                }
+                defer if (pushed) {
+                    _ = self.inner_labels.pop();
+                };
+                for (f.ast.inputs) |inp| {
+                    _ = try self.scanExprEscapes(inp, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                }
+                _ = try self.scanStmtEscapes(f.ast.then_expr, active_block_label, active_block_in_return, inner_loop_depth + 1, hit_kind);
+                if (f.ast.else_expr.unwrap()) |e| {
+                    _ = try self.scanStmtEscapes(e, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                }
+                return .falls_through;
+            },
+            else => {
+                _ = try self.scanExprEscapes(cur, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                return .falls_through;
+            },
+        }
+    }
+
+    fn scanExprEscapes(
+        self: *HandlerChecker,
+        node: Ast.Node.Index,
+        active_block_label: ?[]const u8,
+        active_block_in_return: bool,
+        inner_loop_depth: u32,
+        hit_kind: []const u8,
+    ) anyerror!void {
+        const tree = self.walker.tree;
+        const scratch = self.walker.scratch;
+
+        switch (tree.nodeTag(node)) {
+            // Do not cross into nested function or container declarations.
+            .fn_decl,
+            .fn_proto_simple,
+            .fn_proto_multi,
+            .fn_proto_one,
+            .fn_proto,
+            .container_decl,
+            .container_decl_trailing,
+            .container_decl_two,
+            .container_decl_two_trailing,
+            .container_decl_arg,
+            .container_decl_arg_trailing,
+            .tagged_union,
+            .tagged_union_trailing,
+            .tagged_union_two,
+            .tagged_union_two_trailing,
+            .tagged_union_enum_tag,
+            .tagged_union_enum_tag_trailing,
+            => return,
+            // Nested `catch` RHS is checked independently by the main walk; scan only LHS.
+            .@"catch" => {
+                const pair = tree.nodeData(node).node_and_node;
+                try self.scanExprEscapes(pair[0], active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                return;
+            },
+            .@"return",
+            .@"break",
+            .@"continue",
+            .block_two,
+            .block_two_semicolon,
+            .block,
+            .block_semicolon,
+            .if_simple,
+            .@"if",
+            .@"switch",
+            .switch_comma,
+            .while_simple,
+            .while_cont,
+            .@"while",
+            .for_simple,
+            .@"for",
+            => {
+                _ = try self.scanStmtEscapes(node, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                return;
+            },
+            else => {},
+        }
+
+        var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+        defer child_buf.deinit(scratch);
+        const kids = try ast.children(tree, node, &child_buf, scratch);
+        for (kids) |kid| {
+            try self.scanExprEscapes(kid, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+        }
+    }
+};

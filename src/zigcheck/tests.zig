@@ -5386,3 +5386,469 @@ test "live rows QD-RECIPE-1 and QD-RECIPE-2 (#826): single recipe YAML parser ow
         try std.testing.expect(!hasFindingId(&r_own, "QD-RECIPE-2"));
     }
 }
+
+// ── Test 19: QP-OR-1 and QP-OR-2 (qpk optional-read enforcement) ──
+
+test "QP-OR-1: catches every errno-level and domain absent marker in packages/quickpack/src/ and passes fsopen optional reads" {
+    const a = std.testing.allocator;
+    var qpor1 = findLiveRow("QP-OR-1") orelse return error.MissingQpOr1Row;
+    try std.testing.expectEqual(@as(usize, 1), qpor1.scope.len);
+    try std.testing.expectEqualStrings("packages/quickpack/src/", qpor1.scope[0]);
+    try std.testing.expect(!qpor1.include_tests);
+    qpor1.allow = &.{};
+    const single = [_]zc.Row{qpor1};
+
+    const markers = [_][]const u8{
+        "FileNotFound",
+        "NotFound",
+        "NotDir",
+        "NotInstalled",
+        "ManifestNotFound",
+        "LockfileNotFound",
+        "RecipeNotFound",
+        "DeviceProfileNotFound",
+        "VersionNotInstalled",
+        "NoPreviousInstallation",
+        "PackageNotInstalled",
+        "MissingActiveGeneration",
+    };
+
+    // Every single required absent marker triggers QP-OR-1 at exact line:col + decl.
+    for (markers) |marker| {
+        const src = try std.fmt.allocPrint(
+            a,
+            "pub fn probe(e: anyerror) bool {{\n    return e == error.{s};\n}}\n",
+            .{marker},
+        );
+        defer a.free(src);
+        try expectCleanParse(a, src);
+        var r = try zc.checkSource(a, "packages/quickpack/src/probe_fixture.zig", src, &single, NO_ALLOW);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "QP-OR-1", 2, 23, "probe");
+    }
+
+    // Quoted identifier and literal @field bypasses are caught.
+    {
+        const quoted = "pub fn probe(e: anyerror) bool {\n    return e == error.@\"NotFound\";\n}\n";
+        try expectCleanParse(a, quoted);
+        var r = try zc.checkSource(a, "packages/quickpack/src/probe_fixture.zig", quoted, &single, NO_ALLOW);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "QP-OR-1", 2, 23, "probe");
+    }
+    {
+        const at_field = "pub fn probe(E: type) anyerror {\n    return @field(E, \"FileNotFound\");\n}\n";
+        try expectCleanParse(a, at_field);
+        var r = try zc.checkSource(a, "packages/quickpack/src/probe_fixture.zig", at_field, &single, NO_ALLOW);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "QP-OR-1", 2, 22, "probe");
+    }
+
+    // Green fixture: legitimate fsopen.readOptional / statOptional callers produce 0 findings.
+    {
+        const green =
+            \\const fsopen = @import("fsopen");
+            \\pub fn loadManifest(a: anytype, fd: anytype) !?[]u8 {
+            \\    if (try fsopen.statOptional(a, fd, "quickpack.yaml", .{ .source = .project, .max_bytes = 0 }, .file) == null) {
+            \\        return null;
+            \\    }
+            \\    return try fsopen.readOptional(a, fd, "quickpack.yaml", .{ .source = .project, .max_bytes = 4096 });
+            \\}
+            \\test "test block skipped" {
+            \\    const e = error.FileNotFound;
+            \\    _ = e;
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, green);
+        var r = try zc.checkSource(a, "packages/quickpack/src/probe_fixture.zig", green, &single, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // Violation AFTER a test block is still caught.
+    {
+        const after_test =
+            \\test "ok in test" {
+            \\    _ = error.NotFound;
+            \\}
+            \\pub fn leaked() anyerror {
+            \\    return error.ManifestNotFound;
+            \\}
+            \\
+        ;
+        try expectCleanParse(a, after_test);
+        var r = try zc.checkSource(a, "packages/quickpack/src/probe_fixture.zig", after_test, &single, NO_ALLOW);
+        defer r.deinit(a);
+        try expectSingleFinding(&r, "QP-OR-1", 5, 18, "leaked");
+    }
+
+    // Mutation bite check: with QP-OR-1 disabled (empty rows), planted violation is missed;
+    // with QP-OR-1 active, it is killed.
+    {
+        const planted = "pub fn mutant() anyerror { return error.LockfileNotFound; }\n";
+        const no_rows: []const zc.Row = &.{};
+        var r_off = try zc.checkSource(a, "packages/quickpack/src/probe_fixture.zig", planted, no_rows, NO_ALLOW);
+        defer r_off.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_off.findings.items.len);
+
+        var r_on = try zc.checkSource(a, "packages/quickpack/src/probe_fixture.zig", planted, &single, NO_ALLOW);
+        defer r_on.deinit(a);
+        try expectSingleFinding(&r_on, "QP-OR-1", 1, 41, "mutant");
+    }
+}
+
+test "QP-OR-2: catches every error-dropping handler form at exact line:col and accepts error-returning handlers and cleanup catch {}" {
+    const a = std.testing.allocator;
+    var qpor2 = findLiveRow("QP-OR-2") orelse return error.MissingQpOr2Row;
+    try std.testing.expectEqual(@as(usize, 1), qpor2.scope.len);
+    try std.testing.expectEqualStrings("packages/quickpack/src/", qpor2.scope[0]);
+    try std.testing.expect(!qpor2.include_tests);
+    switch (qpor2.rule) {
+        .no_error_dropping_handlers => |spec| {
+            try std.testing.expectEqual(@as(usize, 5), spec.cleanup_callees.len);
+            try std.testing.expectEqualStrings("deleteFile", spec.cleanup_callees[0]);
+            try std.testing.expectEqualStrings("deleteFileDurable", spec.cleanup_callees[1]);
+            try std.testing.expectEqualStrings("deleteTree", spec.cleanup_callees[2]);
+            try std.testing.expectEqualStrings("close", spec.cleanup_callees[3]);
+            try std.testing.expectEqualStrings("closedir", spec.cleanup_callees[4]);
+        },
+        else => return error.UnexpectedRuleKind,
+    }
+    qpor2.allow = &.{};
+    const single = [_]zc.Row{qpor2};
+
+    const RedCase = struct {
+        src: []const u8,
+        line: u32,
+        col: u32,
+        decl: []const u8,
+        want_count: usize = 1,
+    };
+
+    const red_cases = [_]RedCase{
+        // Value defaults: null, false, numeric literal, enum literal
+        .{
+            .src = "pub fn f(g: anytype) ?u8 {\n    return g() catch null;\n}\n",
+            .line = 2,
+            .col = 16,
+            .decl = "f",
+        },
+        .{
+            .src = "pub fn f(g: anytype) bool {\n    return g() catch false;\n}\n",
+            .line = 2,
+            .col = 16,
+            .decl = "f",
+        },
+        .{
+            .src = "pub fn f(g: anytype) u32 {\n    const x = g() catch 0;\n    return x;\n}\n",
+            .line = 2,
+            .col = 19,
+            .decl = "f",
+        },
+        // Empty block `{}` and `|_| {}`
+        .{
+            .src = "pub fn f(g: anytype) void {\n    g() catch {};\n}\n",
+            .line = 2,
+            .col = 9,
+            .decl = "f",
+        },
+        .{
+            .src = "pub fn f(g: anytype) void {\n    g() catch |_| {};\n}\n",
+            .line = 2,
+            .col = 9,
+            .decl = "f",
+        },
+        // `catch return;` (explicitly required by design §8)
+        .{
+            .src = "pub fn f(g: anytype) void {\n    _ = g() catch return;\n}\n",
+            .line = 2,
+            .col = 19,
+            .decl = "f",
+        },
+        // `catch return null;` and `catch return false;`
+        .{
+            .src = "pub fn f(g: anytype) ?u8 {\n    const x = g() catch return null;\n    return x;\n}\n",
+            .line = 2,
+            .col = 25,
+            .decl = "f",
+        },
+        .{
+            .src = "pub fn f(g: anytype) bool {\n    const x = g() catch return false;\n    return x;\n}\n",
+            .line = 2,
+            .col = 25,
+            .decl = "f",
+        },
+        // `catch continue` and `catch break`
+        .{
+            .src = "pub fn f(g: anytype) void {\n    while (true) {\n        _ = g() catch continue;\n    }\n}\n",
+            .line = 3,
+            .col = 23,
+            .decl = "f",
+        },
+        .{
+            .src = "pub fn f(g: anytype) void {\n    while (true) {\n        _ = g() catch break;\n    }\n}\n",
+            .line = 3,
+            .col = 23,
+            .decl = "f",
+        },
+        // `catch |e| switch (e) { else => {} }` (explicitly required by design §8)
+        .{
+            .src = "pub fn f(g: anytype) void {\n    g() catch |e| switch (e) {\n        else => {},\n    };\n}\n",
+            .line = 3,
+            .col = 17,
+            .decl = "f",
+        },
+        // Multiple dropping switch arms each emit a finding (count = 2)
+        .{
+            .src = "pub fn f(g: anytype) !?u8 {\n    return g() catch |e| switch (e) {\n        error.A => null,\n        error.B => return null,\n        else => return e,\n    };\n}\n",
+            .line = 3,
+            .col = 20,
+            .decl = "f",
+            .want_count = 2,
+        },
+        // Early non-error `return null;` inside a block that otherwise ends with `return e;`
+        .{
+            .src = "pub fn f(g: anytype) !?u8 {\n    return g() catch |e| {\n        if (e == error.A) return null;\n        return e;\n    };\n}\n",
+            .line = 3,
+            .col = 27,
+            .decl = "f",
+        },
+        // Early `return;` inside a block
+        .{
+            .src = "pub fn f(g: anytype) !void {\n    g() catch |e| {\n        if (e == error.A) return;\n        return e;\n    };\n}\n",
+            .line = 3,
+            .col = 27,
+            .decl = "f",
+        },
+        // Early `continue` and `break` inside a block
+        .{
+            .src = "pub fn f(g: anytype) !void {\n    while (true) {\n        g() catch |e| {\n            if (e == error.A) continue;\n            return e;\n        };\n    }\n}\n",
+            .line = 4,
+            .col = 31,
+            .decl = "f",
+        },
+        .{
+            .src = "pub fn f(g: anytype) !void {\n    while (true) {\n        g() catch |e| {\n            if (e == error.A) break;\n            return e;\n        };\n    }\n}\n",
+            .line = 4,
+            .col = 31,
+            .decl = "f",
+        },
+        // `if` without `else` falling through inside `catch`
+        .{
+            .src = "pub fn f(g: anytype) !void {\n    g() catch |e| if (e != error.A) return e;\n}\n",
+            .line = 2,
+            .col = 9,
+            .decl = "f",
+        },
+        // Labeled handler block breaking with value
+        .{
+            .src = "pub fn f(g: anytype) ?u8 {\n    const x = g() catch |e| blk: {\n        _ = e;\n        break :blk null;\n    };\n    return x;\n}\n",
+            .line = 4,
+            .col = 9,
+            .decl = "f",
+        },
+        // `if (f()) |v| ... else |_| {}` (explicitly required by design §8)
+        .{
+            .src = "pub fn f(g: anytype) void {\n    if (g()) |v| {\n        _ = v;\n    } else |_| {}\n}\n",
+            .line = 4,
+            .col = 7,
+            .decl = "f",
+        },
+        // `if (f()) |v| ... else |e| switch (e) { error.A => {}, else => return e }`
+        .{
+            .src = "pub fn f(g: anytype) !void {\n    if (g()) |v| {\n        _ = v;\n    } else |e| switch (e) {\n        error.A => {},\n        else => return e,\n    }\n}\n",
+            .line = 5,
+            .col = 20,
+            .decl = "f",
+        },
+        // `while (it.next()) |v| ... else |_| {}`
+        .{
+            .src = "pub fn f(it: anytype) void {\n    while (it.next()) |v| {\n        _ = v;\n    } else |_| {}\n}\n",
+            .line = 4,
+            .col = 7,
+            .decl = "f",
+        },
+        // Non-error-returning helper called inside `catch |e| return sneaky(e)` fails closed
+        .{
+            .src = "fn sneaky(e: anyerror) ?u8 { _ = e; return null; }\npub fn f(g: anytype) ?u8 {\n    return g() catch |e| return sneaky(e);\n}\n",
+            .line = 3,
+            .col = 26,
+            .decl = "f",
+        },
+        // Cleanup exemption non-bypass: wrong rhs (`catch return;`), captured `catch |_| {}`, non-empty block, unlisted callee
+        .{
+            .src = "pub fn f(d: anytype) void {\n    d.deleteFile(\"x\") catch return;\n}\n",
+            .line = 2,
+            .col = 29,
+            .decl = "f",
+        },
+        .{
+            .src = "pub fn f(d: anytype) void {\n    d.deleteFile(\"x\") catch |_| {};\n}\n",
+            .line = 2,
+            .col = 23,
+            .decl = "f",
+        },
+        .{
+            .src = "pub fn f(d: anytype, log: anytype) void {\n    d.deleteFile(\"x\") catch {\n        log();\n    };\n}\n",
+            .line = 2,
+            .col = 23,
+            .decl = "f",
+        },
+        .{
+            .src = "pub fn f(d: anytype) void {\n    d.myCustomDelete(\"x\") catch {};\n}\n",
+            .line = 2,
+            .col = 27,
+            .decl = "f",
+        },
+        // Nested dropping catch inside an error-returning outer catch is still caught (exact count = 1)
+        .{
+            .src = "pub fn f(g: anytype, h: anytype) !void {\n    g() catch |e| {\n        h() catch {};\n        return e;\n    };\n}\n",
+            .line = 3,
+            .col = 13,
+            .decl = "f",
+        },
+    };
+
+    for (red_cases) |c| {
+        try expectCleanParse(a, c.src);
+        var r = try zc.checkSource(a, "packages/quickpack/src/qpor2_fixture.zig", c.src, &single, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(c.want_count, r.findings.items.len);
+        const f = r.findings.items[0];
+        try std.testing.expectEqualStrings("QP-OR-2", f.row_id);
+        try std.testing.expectEqual(c.line, f.line);
+        try std.testing.expectEqual(c.col, f.col);
+        try std.testing.expectEqualStrings(c.decl, f.decl);
+    }
+
+    // Green fixtures: error-returning handlers, non-error if/while, inner loop control flow,
+    // non-tail switches, cleanup `catch {}` calls, and `test` blocks all pass with 0 findings.
+    const green =
+        \\const fsopen = @import("fsopen");
+        \\const OpenError = error{ PathEscape, IoFailed };
+        \\fn mapFsErr(e: anyerror) OpenError {
+        \\    _ = e;
+        \\    return OpenError.IoFailed;
+        \\}
+        \\pub fn good(g: anytype, d: anytype, f: anytype, opt: ?u8, xs: []const u8, mode: enum { a, b }) !u8 {
+        \\    defer d.deleteFile("tmp") catch {};
+        \\    defer deleteFileDurable("tmp") catch {};
+        \\    errdefer d.deleteTree("stage") catch {};
+        \\    defer f.close() catch {};
+        \\    defer closedir(d) catch {};
+        \\    d.deleteFile("inline") catch {};
+        \\
+        \\    // Optional and boolean `if`/`while` are not error handlers.
+        \\    if (opt) |v| {
+        \\        _ = v;
+        \\    } else {}
+        \\    if (xs.len > 0) {} else {}
+        \\    while (opt) |_| {
+        \\        break;
+        \\    } else {}
+        \\
+        \\    // Error-returning catch forms.
+        \\    _ = g() catch |e| return e;
+        \\    _ = g() catch return error.IoFailed;
+        \\    _ = g() catch return OpenError.PathEscape;
+        \\    _ = g() catch return fsopen.Error.PathEscape;
+        \\    _ = g() catch |e| return mapFsErr(e);
+        \\    _ = g() catch |e| {
+        \\        if (e == error.OutOfMemory) return error.OutOfMemory;
+        \\        return OpenError.IoFailed;
+        \\    };
+        \\    _ = g() catch |e| switch (e) {
+        \\        error.A => return error.B,
+        \\        else => return e,
+        \\    };
+        \\    // Inner loop `continue`/`break` and non-tail value `switch` before `return e`.
+        \\    _ = g() catch |e| {
+        \\        const tag = switch (mode) {
+        \\            .a => 1,
+        \\            .b => 2,
+        \\        };
+        \\        _ = tag;
+        \\        for (xs) |x| {
+        \\            if (x == 0) continue;
+        \\            if (x == 1) break;
+        \\        }
+        \\        return e;
+        \\    };
+        \\
+        \\    // Error-union `if`/`while` returning errors.
+        \\    if (g()) |v| {
+        \\        _ = v;
+        \\    } else |e| return e;
+        \\    if (g()) |v| {
+        \\        _ = v;
+        \\    } else |e| return switch (e) {
+        \\        error.A => error.B,
+        \\        else => e,
+        \\    };
+        \\    while (g()) |v| {
+        \\        if (v == 0) break;
+        \\    } else |e| return e;
+        \\
+        \\    // Direct return-operand catch returning errors.
+        \\    if (xs.len == 1) return g() catch error.IoFailed;
+        \\    if (xs.len == 2) return g() catch OpenError.IoFailed;
+        \\    if (xs.len == 3) return g() catch |e| switch (e) {
+        \\        error.A => error.B,
+        \\        else => e,
+        \\    };
+        \\    return g() catch |e| blk: {
+        \\        _ = e;
+        \\        break :blk error.IoFailed;
+        \\    };
+        \\}
+        \\test "test block skipped" {
+        \\    const h = struct {
+        \\        fn run() !void {}
+        \\    }.run;
+        \\    h() catch {};
+        \\}
+        \\
+    ;
+    try expectCleanParse(a, green);
+    {
+        var r = try zc.checkSource(a, "packages/quickpack/src/qpor2_fixture.zig", green, &single, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r.findings.items.len);
+    }
+
+    // Mutation bite check: with QP-OR-2 disabled, planted violation passes; with QP-OR-2 enabled, it fails.
+    {
+        const planted = "pub fn mutant(g: anytype) ?u8 { return g() catch null; }\n";
+        const no_rows: []const zc.Row = &.{};
+        var r_off = try zc.checkSource(a, "packages/quickpack/src/qpor2_fixture.zig", planted, no_rows, NO_ALLOW);
+        defer r_off.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_off.findings.items.len);
+
+        var r_on = try zc.checkSource(a, "packages/quickpack/src/qpor2_fixture.zig", planted, &single, NO_ALLOW);
+        defer r_on.deinit(a);
+        try expectSingleFinding(&r_on, "QP-OR-2", 1, 44, "mutant");
+    }
+
+    // Allocation-failure leak check over `no_error_dropping_handlers`.
+    {
+        const Scenario = struct {
+            fn run(alloc: std.mem.Allocator, rows_arg: []const zc.Row, src_arg: []const u8) !void {
+                var rep = try zc.checkSource(alloc, "packages/quickpack/src/qpor2_oom.zig", src_arg, rows_arg, NO_ALLOW);
+                defer rep.deinit(alloc);
+            }
+        };
+        const oom_src =
+            \\const Err = error{ A, B };
+            \\fn mapE(e: anyerror) Err { _ = e; return Err.A; }
+            \\pub fn f(g: anytype) !void {
+            \\    g() catch |e| switch (e) {
+            \\        error.A => {},
+            \\        else => return mapE(e),
+            \\    };
+            \\    if (g()) |_| {} else |_| {}
+            \\}
+            \\
+        ;
+        try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ &single, oom_src });
+    }
+}
