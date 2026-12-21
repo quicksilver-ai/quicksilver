@@ -849,6 +849,20 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.info.api_version,
         @intFromEnum(fusion_gen.smoke_map_identity_metal_math_mode),
     ));
+    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        ctx.dev.raw,
+        fusion_gen.wave2_silu_bf16_metal_msl.ptr,
+        fusion_gen.wave2_silu_bf16_metal_msl.len,
+        ctx.dev.info.api_version,
+        @intFromEnum(fusion_gen.wave2_silu_bf16_metal_math_mode),
+    ));
+    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        ctx.dev.raw,
+        fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.ptr,
+        fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl.len,
+        ctx.dev.info.api_version,
+        @intFromEnum(fusion_gen.wave2_moe_weighted_gather_reduce_metal_math_mode),
+    ));
     if (has_nax) {
         try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
             ctx.dev.raw,

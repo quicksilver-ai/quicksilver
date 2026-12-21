@@ -86,7 +86,7 @@ fn emitByIdAndBackend(
     graph_id: []const u8,
     backend: c.BackendKind,
 ) ![]u8 {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(3_000_000);
     inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
         if (entry.backend == backend) {
             switch (entry.graph) {
@@ -129,7 +129,7 @@ fn emitAllMatrixHeaders(
     io: std.Io,
     out_dir_path: []const u8,
 ) !void {
-    @setEvalBranchQuota(400_000);
+    @setEvalBranchQuota(6_000_000);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, out_dir_path);
 
@@ -679,7 +679,7 @@ fn emitDeviceMslBundle(
     out_dir_path: []const u8,
     kernel_paths: []const []const u8,
 ) !void {
-    @setEvalBranchQuota(400_000);
+    @setEvalBranchQuota(6_000_000);
     const cwd = std.Io.Dir.cwd();
 
     // Load and validate all inputs and assemble all device units in memory BEFORE creating
@@ -1148,7 +1148,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .nax_int8 => dev_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 116), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 17), dev_smoke);
     try std.testing.expectEqual(@as(usize, 31), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 26), dev_nax_int8);
@@ -1166,7 +1166,7 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
             .nax_int8 => aot_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 116), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
     try std.testing.expectEqual(@as(usize, 31), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 26), aot_nax_int8);

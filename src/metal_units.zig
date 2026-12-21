@@ -506,7 +506,7 @@ pub const generated_fusion_unit_count: usize = kg_fusion_msl.units.len;
 /// generated fusion units (`qs-fusion-gen --device-msl`, #851). No second list exists:
 /// both `scripts/qs_aot.zig` (AOT precompile) and runtime `expectsPrecompiled` consume this table.
 pub const units: [static_units.len + kg_fusion_msl.units.len]Unit = blk: {
-    @setEvalBranchQuota(500_000);
+    @setEvalBranchQuota(2_000_000);
     var all: [static_units.len + kg_fusion_msl.units.len]Unit = undefined;
     for (static_units, 0..) |u, i| {
         all[i] = u;
@@ -537,7 +537,7 @@ pub const METAL_SOURCE_SUFFIXES = [_][]const u8{
 };
 
 comptime {
-    @setEvalBranchQuota(500_000);
+    @setEvalBranchQuota(2_000_000);
     for (units, 0..) |u, idx| {
         if (u.modes.len == 0) @compileError("metal_units: unit '" ++ u.name ++ "' has empty modes list");
         var matched = false;
