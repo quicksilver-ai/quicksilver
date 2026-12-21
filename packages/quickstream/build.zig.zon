@@ -1,0 +1,15 @@
+.{
+    .name = .quickstream,
+    .version = "0.1.0",
+    .fingerprint = 0x2275e504e0ffc881,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "quickpack.yaml",
+    },
+    .dependencies = .{
+        .fsopen = .{ .path = "../fsopen" },
+    },
+}

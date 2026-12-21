@@ -12,11 +12,20 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const fsopen_dep = b.dependency("fsopen", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const fsopen_mod = fsopen_dep.module("fsopen");
+
     const qst_mod = b.addModule("quickstream", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
     });
 
     const shared_lib = b.addLibrary(.{
