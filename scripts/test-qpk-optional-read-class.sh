@@ -406,10 +406,37 @@ run_expect_fail "L02-scan-dangling-lock" "$proj_lock" "quickpack.lock" "$qpk" sc
 # ── Group 7: Stat (RT02, A01) ────────────────────────────────────────────────
 # RT02: .quickpack chmod 000 and symlink on `qpk runtime use`
 rt_home="$work/rt-home"
-mkdir -p "$rt_home/toolchains/quicksilver/v1/bin" "$rt_home/toolchains/quicksilver/v1/lib"
-printf '#!/bin/sh\necho v1\n' > "$rt_home/toolchains/quicksilver/v1/bin/qpk"
-chmod +x "$rt_home/toolchains/quicksilver/v1/bin/qpk"
-printf 'lib\n' > "$rt_home/toolchains/quicksilver/v1/lib/libquicksilver.dylib"
+mkdir -p "$rt_home"
+rt_repo="$work/rt-upstream"
+rt_tools="$work/rt-tools"
+mkdir -p "$rt_repo" "$rt_tools"
+cat > "$rt_tools/zig" <<'SH'
+#!/bin/sh
+set -eu
+mkdir -p zig-out/bin zig-out/lib
+cp generation zig-out/bin/qpk
+chmod +x zig-out/bin/qpk
+cp generation zig-out/lib/libquicksilver.dylib
+cp generation zig-out/lib/libquicksilver.so
+SH
+chmod +x "$rt_tools/zig"
+
+git -C "$rt_repo" init -q -b main
+printf 'gen-v1\n' > "$rt_repo/generation"
+git -C "$rt_repo" -c commit.gpgsign=false -c user.name=test -c user.email=test@example.invalid add generation
+git -C "$rt_repo" -c commit.gpgsign=false -c user.name=test -c user.email=test@example.invalid commit -qm v1
+git -C "$rt_repo" tag v1
+rt_sha1=$(git -C "$rt_repo" rev-parse HEAD)
+rt_url="https://github.com/fixture/quicksilver-symhome.git"
+
+# Install a real verified `v1` runtime slot into `$rt_home` (with `.qpk-runtime` marker).
+(
+    cd "$work"
+    env QUICKPACK_HOME="$rt_home" PATH="$rt_tools:$PATH" \
+        GIT_CONFIG_COUNT=1 GIT_ALLOW_PROTOCOL=file \
+        GIT_CONFIG_KEY_0="url.file://$rt_repo.insteadOf" GIT_CONFIG_VALUE_0="$rt_url" \
+        "$qpk" runtime install v1 --repo "$rt_url" --commit "$rt_sha1" --allow-builds >/dev/null
+)
 
 proj_rt02="$work/proj-rt02"
 mkdir -p "$proj_rt02/.quickpack"
@@ -560,32 +587,11 @@ sym_home="$work/sym-home"
 mkdir -p "$real_home"
 ln -s "$real_home" "$sym_home"
 
-rt_repo="$work/rt-upstream"
-rt_tools="$work/rt-tools"
-mkdir -p "$rt_repo" "$rt_tools"
-cat > "$rt_tools/zig" <<'SH'
-#!/bin/sh
-set -eu
-mkdir -p zig-out/bin zig-out/lib
-cp generation zig-out/bin/qpk
-chmod +x zig-out/bin/qpk
-cp generation zig-out/lib/libquicksilver.dylib
-cp generation zig-out/lib/libquicksilver.so
-SH
-chmod +x "$rt_tools/zig"
-
-git -C "$rt_repo" init -q -b main
-printf 'gen-v1\n' > "$rt_repo/generation"
-git -C "$rt_repo" -c commit.gpgsign=false -c user.name=test -c user.email=test@example.invalid add generation
-git -C "$rt_repo" -c commit.gpgsign=false -c user.name=test -c user.email=test@example.invalid commit -qm v1
-rt_sha1=$(git -C "$rt_repo" rev-parse HEAD)
-
 printf 'gen-v2\n' > "$rt_repo/generation"
 git -C "$rt_repo" -c commit.gpgsign=false -c user.name=test -c user.email=test@example.invalid add generation
 git -C "$rt_repo" -c commit.gpgsign=false -c user.name=test -c user.email=test@example.invalid commit -qm v2
 rt_sha2=$(git -C "$rt_repo" rev-parse HEAD)
 
-rt_url="https://github.com/fixture/quicksilver-symhome.git"
 proj_rt_sym="$work/proj-rt-sym"
 mkdir -p "$proj_rt_sym"
 
