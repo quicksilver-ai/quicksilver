@@ -634,11 +634,13 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var env_diag: qsenv.ParseDiagnostic = .{};
     const env_cfg = qsenv.Config.initForImageFromMap(.quickdevice, init.environ_map, &env_diag) catch {
-        std.debug.print("quickdevice: invalid environment variable {s}=\"{s}\" (expected {s})\n", .{
-            env_diag.var_name,
-            env_diag.raw_value,
-            env_diag.expected,
-        });
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        qsenv.formatEnvError(&aw.writer, env_diag, null) catch {
+            std.debug.print("quickdevice: invalid environment variable (InvalidEnvValue)\n", .{});
+            std.process.exit(2);
+        };
+        std.debug.print("quickdevice: {s}\n", .{aw.written()});
         std.process.exit(2);
     };
 

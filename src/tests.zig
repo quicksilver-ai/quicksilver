@@ -2560,7 +2560,7 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         env.set(.math_order, "precise");
 
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
-        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QUICKSILVER_MATH_ORDER") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.math_order)) != null);
         const total_after_first = env.counts[@backingInt(qs.qsenv.VarId.math_order)];
         try std.testing.expectEqual(@as(usize, 1), total_after_first);
 
@@ -2573,17 +2573,21 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         try std.testing.expectEqual(total_after_first, env.counts[@backingInt(qs.qsenv.VarId.math_order)]);
     }
 
-    // V1: bad QPK_SETTING_CUDA_RMS_THREADS fails at Memo load on every chip (including Apple Silicon).
-    {
+    // V1 + D3 bounds: bad QPK_SETTING_CUDA_RMS_THREADS (including out-of-bounds 16 and 512,
+    // and non-multiple-of-32) fails at Memo load on every chip and reports the TABLE bounds
+    // matching docs/ENVIRONMENT.md.
+    for ([_][]const u8{ "max:33", "max:16", "max:512" }) |bad_formula| {
         // B1: unloaded memo fails closed on loaded() / loadedRmsFormula() without reading env or falling back.
         var memo: qs.config.Memo = .{};
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
         var env: CountingEnv = .{};
-        env.set(.cuda_rms_threads, "max:33");
+        env.set(.cuda_rms_threads, bad_formula);
 
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
-        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QPK_SETTING_CUDA_RMS_THREADS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.cuda_rms_threads)) != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "32..=256") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "multiple of 32") != null);
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
     }
 
@@ -2596,13 +2600,15 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         var env: CountingEnv = .{};
         env.set(.warm_pool_mb, bad);
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
-        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QUICKSILVER_WARM_POOL_MB") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.warm_pool_mb)) != null);
     }
 
-    // §5.3: committed docs/ENVIRONMENT.md must match qsenv.formatDocs() byte for byte.
+    // §5.3 + D3: committed docs/ENVIRONMENT.md must match qsenv.formatDocs() byte for byte
+    // and include the comptime-generated QPK_SETTING_CUDA_RMS_THREADS bounds.
     const generated_docs = try qs.qsenv.formatDocs(std.testing.allocator);
     defer std.testing.allocator.free(generated_docs);
     try std.testing.expectEqualStrings(generated_docs, @embedFile("env_docs.md"));
+    try std.testing.expect(std.mem.indexOf(u8, generated_docs, "`32`..=`256`, multiple of `32`") != null);
 }
 
 test "ENV-O (#740): registry reads QUICKSILVER_BACKEND_PATH directly from config.zig" {
@@ -5717,7 +5723,7 @@ test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EA
         calls: usize = 0,
 
         fn lookup(self: *@This(), name: [:0]const u8) ?[]const u8 {
-            if (std.mem.eql(u8, name, "QS_EAGER_V2")) {
+            if (std.mem.eql(u8, name, qs.config.envName(.eager_v2))) {
                 self.calls += 1;
                 return self.val;
             }
@@ -5743,7 +5749,7 @@ test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EA
     try std.testing.expectError(qs.Error.InvalidEnvValue, bad_memo.loadFromLookup(&bad_lookup, CountingLookup.lookup));
     try std.testing.expectEqual(@as(usize, 1), bad_lookup.calls);
     const diag = bad_memo.lastError();
-    try std.testing.expect(std.mem.indexOf(u8, diag, "QS_EAGER_V2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, qs.config.envName(.eager_v2)) != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "ture") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"0\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"1\"") != null);
