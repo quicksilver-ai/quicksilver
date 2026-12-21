@@ -22,8 +22,27 @@ fn copyVerdictWhyToHost(v: *qe.Verdict) void {
         return;
     }
     const n = @min(src.len, g_last_open_why_buf.len);
+    const buf_start = @intFromPtr(&g_last_open_why_buf);
+    const buf_end = buf_start + g_last_open_why_buf.len;
+    const src_start = @intFromPtr(src.ptr);
+    const src_end = src_start + n;
+    if (src_start < buf_end and src_end > buf_start) {
+        // Source already lives in our thread-local buffer (or overlaps it): keep the
+        // host-owned slice as-is without calling `@memcpy` on aliased ranges (#918).
+        v.why = qe.Str.of(src[0..n]);
+        return;
+    }
     @memcpy(g_last_open_why_buf[0..n], src[0..n]);
     v.why = qe.Str.of(g_last_open_why_buf[0..n]);
+}
+
+test "copyVerdictWhyToHost is idempotent on aliased thread-local slice (#918)" {
+    var v = qe.Verdict.refuse(.invalid_request, "plugin-reason");
+    copyVerdictWhyToHost(&v);
+    try std.testing.expectEqualStrings("plugin-reason", qe.items(u8, v.why));
+    // Second call where `v.why` already points into `g_last_open_why_buf` must not alias-panic.
+    copyVerdictWhyToHost(&v);
+    try std.testing.expectEqualStrings("plugin-reason", qe.items(u8, v.why));
 }
 
 pub const OpenError = error{
@@ -163,6 +182,11 @@ pub const EngineHost = struct {
         created_unix: i64,
         out_verdict: ?*qe.Verdict,
     ) OpenError!EngineHost {
+        // Clear any caller-reused verdict up front so pre-`table.open` failures
+        // (EngineLoadFailed, EngineSymbolNotFound, InvalidEngineAbi) never leak
+        // stale `code`/`why` from an earlier call on the same thread (#918).
+        if (out_verdict) |ov| ov.* = .{};
+
         fsopen.checkLoadable(allocator, lib_path, .{
             .source = .typed,
             .max_bytes = std.math.maxInt(usize),
@@ -179,9 +203,11 @@ pub const EngineHost = struct {
 
         // Never `dlclose` once plugin code (`table.open`) has been invoked: loaded plugins may
         // register static state, threads, or async callbacks (process-lifetime residency invariant).
-        // Copy any refusal `verdict.why` into host-owned storage before returning (Q05).
+        // Copy any refusal `verdict.why` into host-owned storage only when the engine wrote it (Q05).
         var host = open(allocator, table_ptr, cfg, created_unix, out_verdict) catch |err| {
-            if (out_verdict) |ov| copyVerdictWhyToHost(ov);
+            if (err == error.EngineOpenFailed) {
+                if (out_verdict) |ov| copyVerdictWhyToHost(ov);
+            }
             return err;
         };
         host.dynlib = lib;
