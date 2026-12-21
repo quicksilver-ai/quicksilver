@@ -2239,6 +2239,66 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
     // Verify openDynamic did not unload the plugin after running its code.
     try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "fail_dir/unloaded", .{}));
 
+    // 1b. #918: second openDynamic on the same thread reusing the same `verdict` against an engine
+    //     that fails before `table.open` (bad table version -> InvalidEngineAbi, or EngineLoadFailed /
+    //     EngineSymbolNotFound) must clear `verdict` and NEVER panic on an aliased `@memcpy`.
+    const bad_abi_src = try std.fmt.allocPrint(gpa,
+        \\#include <stdint.h>
+        \\typedef struct {{
+        \\    uint32_t size;
+        \\    uint32_t version;
+        \\    void* slots[24];
+        \\}} FakeEngine;
+        \\const FakeEngine qs_engine_v1 = {{
+        \\    .size = {d}u,
+        \\    .version = {d}u,
+        \\    .slots = {{0}},
+        \\}};
+    , .{ @sizeOf(qe.Engine), qe.version + 99 });
+    defer gpa.free(bad_abi_src);
+    const bad_abi_out = try std.fmt.allocPrint(gpa, "libfake_bad_abi_engine{s}", .{suffix});
+    defer gpa.free(bad_abi_out);
+    const bad_abi_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_bad_abi_engine.c", bad_abi_out, bad_abi_src);
+    defer gpa.free(bad_abi_path);
+
+    // Reusing `verdict` (whose `why` points into thread-local `g_last_open_why_buf` from step 1):
+    try testing.expectError(
+        error.InvalidEngineAbi,
+        qs.EngineHost.openDynamic(gpa, bad_abi_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try testing.expectEqual(qe.Verdict.ok.code, verdict.code);
+    try testing.expectEqual(@as(usize, 0), qe.items(u8, verdict.why).len);
+
+    // Re-populate verdict from fail_path, then fail pre-dlopen (EngineLoadFailed) and missing symbol
+    // (EngineSymbolNotFound): verdict must clear in both cases.
+    try testing.expectError(
+        error.EngineOpenFailed,
+        qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try testing.expectEqualStrings("fake-engine-refused", qe.items(u8, verdict.why));
+    try testing.expectError(
+        error.EngineLoadFailed,
+        qs.EngineHost.openDynamic(gpa, "@rpath/libfake.dylib", .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try testing.expectEqual(qe.Verdict.ok.code, verdict.code);
+    try testing.expectEqual(@as(usize, 0), qe.items(u8, verdict.why).len);
+
+    const nosym_out = try std.fmt.allocPrint(gpa, "libfake_nosym_engine{s}", .{suffix});
+    defer gpa.free(nosym_out);
+    const nosym_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_nosym_engine.c", nosym_out, "int unrelated_sym(void) { return 0; }\n");
+    defer gpa.free(nosym_path);
+    try testing.expectError(
+        error.EngineOpenFailed,
+        qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try testing.expectEqualStrings("fake-engine-refused", qe.items(u8, verdict.why));
+    try testing.expectError(
+        error.EngineSymbolNotFound,
+        qs.EngineHost.openDynamic(gpa, nosym_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try testing.expectEqual(qe.Verdict.ok.code, verdict.code);
+    try testing.expectEqual(@as(usize, 0), qe.items(u8, verdict.why).len);
+
     // 2. Successful openDynamic + close() must NOT dlclose the plugin (process-lifetime residency)
     //    and openDynamic must refuse symlinks / @rpath via fsopen.checkLoadable.
     const ok_src = try std.fmt.allocPrint(gpa,
