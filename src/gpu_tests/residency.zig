@@ -1494,3 +1494,105 @@ test "gpu: teardown r3.1: mlx_split(x, 40000) creates 40,000 live views without 
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), m.mlx_array_data_float32(first).?[0], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(N - 1)), m.mlx_array_data_float32(last).?[0], 1e-5);
 }
+
+test "gpu: #875 WriteSet M03: undeclared and declared in-place custom-kernel input writes synchronize before host read" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    const N: usize = 16384;
+    const zeros = try std.testing.allocator.alloc(u32, N);
+    defer std.testing.allocator.free(zeros);
+    @memset(zeros, 0);
+    const sh = [_]c_int{@intCast(N)};
+
+    const in_names = m.mlx_vector_string_new_data(&.{"x"}, 1);
+    defer _ = m.mlx_vector_string_free(in_names);
+    const out_names = m.mlx_vector_string_new_data(&.{"y"}, 1);
+    defer _ = m.mlx_vector_string_free(out_names);
+
+    // Mutate `x` strictly through a header helper (no `x[...]` or `const_cast` in body).
+    // Undeclared custom kernels must treat mutable buffer-bound `x` as written so host read
+    // via `mlx_array_data_uint32(x)` flushes and waits for the GPU without an explicit eval.
+    const header =
+        \\inline void ws_m03_write(device const uint* p, uint i, uint v) {
+        \\    ((device uint*)p)[i] = v;
+        \\}
+    ;
+
+    const cfg = m.mlx_fast_metal_kernel_config_new();
+    defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .uint32));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(N), 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+
+    // 1. Undeclared path: conservative WriteSet marks `x` written.
+    {
+        const k_undef = m.mlx_fast_metal_kernel_new(
+            "ws_m03_undeclared_helper_write",
+            in_names,
+            out_names,
+            \\uint i = thread_position_in_grid.x;
+            \\if (i < 16384u) {
+            \\    uint acc = i;
+            \\    for (uint r = 0u; r < 2048u; ++r) { acc = acc * 1664525u + 1013904223u; }
+            \\    ws_m03_write(x, i, (0x5A000000u + i) ^ (acc ^ acc));
+            \\    y[i] = i;
+            \\}
+        ,
+            header,
+            true,
+            false,
+        );
+        defer _ = m.mlx_fast_metal_kernel_free(k_undef);
+
+        const x = m.mlx_array_new_data(zeros.ptr, &sh, 1, .uint32);
+        defer _ = m.mlx_array_free(x);
+        const in_v = m.mlx_vector_array_new_value(x);
+        defer _ = m.mlx_vector_array_free(in_v);
+        var outs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs);
+
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs, k_undef, in_v, cfg, gs));
+        // Direct host read of `x` (NO `mlx_eval` / `mlx_synchronize`): must flush & wait on `x`'s write epoch.
+        const got = m.mlx_array_data_uint32(x) orelse return error.NullHostData;
+        for (0..N) |i| {
+            try std.testing.expectEqual(@as(u32, 0x5A000000 +% @as(u32, @intCast(i))), got[i]);
+        }
+    }
+
+    // 2. Explicitly declared path (`write_mask = 1 << 0`): records write epoch on `x` and synchronizes host read.
+    {
+        const k_decl = m.mlx_fast_metal_kernel_new(
+            "ws_m03_declared_helper_write",
+            in_names,
+            out_names,
+            \\uint i = thread_position_in_grid.x;
+            \\if (i < 16384u) {
+            \\    uint acc = i;
+            \\    for (uint r = 0u; r < 2048u; ++r) { acc = acc * 1664525u + 1013904223u; }
+            \\    ws_m03_write(x, i, (0xA5000000u + i) ^ (acc ^ acc));
+            \\    y[i] = i;
+            \\}
+        ,
+            header,
+            true,
+            false,
+        );
+        defer _ = m.mlx_fast_metal_kernel_free(k_decl);
+        try m.setFastMetalKernelWriteMask(k_decl.ctx, 1 << 0);
+
+        const x = m.mlx_array_new_data(zeros.ptr, &sh, 1, .uint32);
+        defer _ = m.mlx_array_free(x);
+        const in_v = m.mlx_vector_array_new_value(x);
+        defer _ = m.mlx_vector_array_free(in_v);
+        var outs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outs);
+
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs, k_decl, in_v, cfg, gs));
+        const got = m.mlx_array_data_uint32(x) orelse return error.NullHostData;
+        for (0..N) |i| {
+            try std.testing.expectEqual(@as(u32, 0xA5000000 +% @as(u32, @intCast(i))), got[i]);
+        }
+    }
+}

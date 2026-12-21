@@ -1227,14 +1227,16 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
-    // Fails on main: non-custom-kernel pipelines (built-in, arbitrary, synthetic kernel_id=0)
-    // must be refused by custom_kernel.dispatchPsoRw / dispatchPso with 0 vtable calls,
+    const ro_ws = qs.custom_kernel.WriteSet.resolve(0, &.{in0}, 0);
+
+    // Non-custom-kernel pipelines (built-in, arbitrary, synthetic kernel_id=0)
+    // must be refused by custom_kernel.dispatchPsoRw with 0 vtable calls,
     // even when init_value != null.
     for ([_]qs.Pipeline{ pso_builtin, pso_other, pso_zero }) |bad_pso| {
         CountingMock.resetCounts();
         try testing.expectError(
             Error.UnvalidatedDispatch,
-            qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, bad_pso, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0, 0),
+            qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, bad_pso, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0, ro_ws),
         );
         try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -1244,26 +1246,26 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     CountingMock.resetCounts();
     try testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0),
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
     try testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &.{}, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0),
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &.{}, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
     try testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 0, 1, 1 }, .{ 16, 1, 1 }, null, 0),
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 0, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
     try testing.expectError(
         Error.UnsupportedOperation,
-        qs.custom_kernel.dispatchPsoRw(cuda_dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0),
+        qs.custom_kernel.dispatchPsoRw(cuda_dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
     try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     // Valid custom_kernel pipeline succeeds via dispatchPsoRw and dispatch.
     CountingMock.resetCounts();
-    try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0);
+    try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws);
     try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
     try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
 

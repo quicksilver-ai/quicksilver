@@ -85,6 +85,69 @@ pub const KernelDesc = struct {
     /// kernels compile with IEEE-safe math by default; `mlx_fast_metal_kernel_apply` overrides
     /// to `.fast` under `MathOrder.fast_lossless` and `.precise` under `MathOrder.mlx`.
     math_mode: MathMode = .precise,
+    /// Explicit caller declaration of input slots mutated in place (bit `i` = input `i`,
+    /// `0 <= i < input_names.len`, `i < MAX_METAL_BUFFERS`). `null` means undeclared:
+    /// `WriteSet.resolve` treats every mutable buffer-bound input as potentially written.
+    write_inputs: ?u32 = null,
+};
+
+/// Witness token constructed only by `WriteSet.resolve`.
+pub const WriteSetWitness = struct {};
+
+/// Single owner of custom-kernel written-input resolution (#875).
+/// Never reads kernel source text and never sets bit 31 (no `0xFFFF_FFFF` sentinel).
+pub const WriteSet = struct {
+    /// Bit `i` (`0 <= i < op_contract.MAX_METAL_BUFFERS`): input `i` may be written.
+    /// Bit 31 is always 0.
+    may_write: u32,
+    basis: Basis,
+    _ws_witness: WriteSetWitness,
+
+    pub const Basis = enum {
+        declared,
+        undeclared,
+    };
+
+    /// Validate a caller-supplied declaration against `num_inputs` (refusing bit 31 and any
+    /// bit at or above `num_inputs`).
+    pub fn checkDeclared(declared: u32, num_inputs: usize) Error!void {
+        const cap = @min(num_inputs, op_contract.MAX_METAL_BUFFERS);
+        const valid_mask: u32 = if (cap == 0) 0 else (@as(u32, 1) << @as(u5, @intCast(cap))) - 1;
+        if ((declared & ~valid_mask) != 0) return Error.InvalidShape;
+    }
+
+    /// Resolve which inputs a custom-kernel dispatch may write.
+    /// - `declared != null`: `may_write = declared & valid_mask`, `basis = .declared`.
+    /// - `declared == null`: `may_write` sets bit `i` for every mutable buffer-bound input
+    ///   (`inputs[i].mtl_buf != null` and `(immutable & (1 << i)) == 0`), keeping inline inputs
+    ///   (`mtl_buf == null`) and `immutable` inputs clear; `basis = .undeclared`.
+    pub fn resolve(declared: ?u32, inputs: []const Tensor, immutable: u32) WriteSet {
+        const n = @min(inputs.len, op_contract.MAX_METAL_BUFFERS);
+        const valid_mask: u32 = if (n == 0) 0 else (@as(u32, 1) << @as(u5, @intCast(n))) - 1;
+        if (declared) |d| {
+            return .{
+                .may_write = d & valid_mask,
+                .basis = .declared,
+                ._ws_witness = .{},
+            };
+        }
+        var mask: u32 = 0;
+        for (inputs[0..n], 0..) |t, i| {
+            const bit: u32 = @as(u32, 1) << @as(u5, @intCast(i));
+            if (t.mtl_buf != null and (immutable & bit) == 0) {
+                mask |= bit;
+            }
+        }
+        return .{
+            .may_write = mask,
+            .basis = .undeclared,
+            ._ws_witness = .{},
+        };
+    }
+
+    pub inline fn isWritten(self: WriteSet, slot: usize) bool {
+        return op_contract.isWriteInputSlot(self.may_write, slot);
+    }
 };
 
 pub const GeneratedKernel = struct {
@@ -364,9 +427,9 @@ pub fn computeShapeInfosWithHeader(
     if (header.len > 0) {
         // Header runs at file scope: collect macros and scan active `#define` RHS (which may expand
         // inside the kernel body), but do NOT match file-scope helper locals/params like `Q_strides`.
-        _ = scanSourceActive(header, input_names[0..n], &macros, true, false, out[0..n], false);
+        scanShapeInfosActive(header, input_names[0..n], &macros, true, out[0..n], false);
     }
-    _ = scanSourceActive(source, input_names[0..n], &macros, true, false, out[0..n], true);
+    scanShapeInfosActive(source, input_names[0..n], &macros, true, out[0..n], true);
 }
 
 /// Precompute `_shape`/`_strides`/`_ndim` usage flags once per kernel definition (no separate header).
@@ -374,9 +437,6 @@ pub fn computeShapeInfos(source: []const u8, input_names: []const []const u8, ou
     computeShapeInfosWithHeader("", source, input_names, out);
 }
 
-/// Infer which input tensor slots may be mutated in place by a custom Metal kernel.
-/// Bit `i` is 1 if input `i` must be bound read-write (`setTensor`), or 0 if strictly
-/// read-only (`setTensorReadOnly`) for concurrent `ReplayGraph` overlap.
 fn isIdentByte(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
 }
@@ -755,81 +815,6 @@ const PpFrame = struct {
     uncertain: bool = false,
 };
 
-const ScanResult = struct {
-    mask: u32 = 0,
-    saw_inplace_state: bool = false,
-    saw_inplace_ident: bool = false,
-};
-
-/// Returns true if `slice` contains a plain assignment `=` (not `==`, `!=`, `<=`, `>=`) outside comments.
-fn sliceHasAssignment(slice: []const u8) bool {
-    var i: usize = 0;
-    var in_blk = false;
-    while (i < slice.len) {
-        if (in_blk) {
-            if (i + 1 < slice.len and slice[i] == '*' and slice[i + 1] == '/') {
-                in_blk = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if (i + 1 < slice.len and slice[i] == '/' and slice[i + 1] == '/') {
-            while (i < slice.len and slice[i] != '\n') : (i += 1) {}
-            continue;
-        }
-        if (i + 1 < slice.len and slice[i] == '/' and slice[i + 1] == '*') {
-            in_blk = true;
-            i += 2;
-            continue;
-        }
-        if (slice[i] == '=') {
-            const prev = if (i > 0) slice[i - 1] else 0;
-            const next = if (i + 1 < slice.len) slice[i + 1] else 0;
-            if (next != '=' and prev != '=' and prev != '!' and prev != '<' and prev != '>') {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    return false;
-}
-
-/// Checks if `haystack` contains `needle` outside comments, optionally requiring a non-ident char before it.
-fn sliceContainsCodeToken(haystack: []const u8, needle: []const u8, require_leading_boundary: bool) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    var i: usize = 0;
-    var in_blk = false;
-    while (i + needle.len <= haystack.len) {
-        if (in_blk) {
-            if (i + 1 < haystack.len and haystack[i] == '*' and haystack[i + 1] == '/') {
-                in_blk = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if (i + 1 < haystack.len and haystack[i] == '/' and haystack[i + 1] == '/') {
-            while (i < haystack.len and haystack[i] != '\n') : (i += 1) {}
-            continue;
-        }
-        if (i + 1 < haystack.len and haystack[i] == '/' and haystack[i + 1] == '*') {
-            in_blk = true;
-            i += 2;
-            continue;
-        }
-        if (std.mem.eql(u8, haystack[i .. i + needle.len], needle)) {
-            if (!require_leading_boundary or i == 0 or !isIdentByte(haystack[i - 1])) {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    return false;
-}
-
 fn skipQuotedLiteral(s: []const u8, start: usize) usize {
     const quote = s[start];
     var i = start + 1;
@@ -844,20 +829,16 @@ fn skipQuotedLiteral(s: []const u8, start: usize) usize {
     return s.len;
 }
 
-/// Scan `src` for non-const `(device T*)<ident>` pointer casts in active, non-comment code outside
-/// Metal 4 `tensor<...>` / typedef'd tensor view constructors and `decltype(...)`, setting bit `i`
-/// ONLY for matching `input_names[i]`. Respects `#if`/`#elif`/`#else`/`#endif` directives using
-/// `macros` populated from `header` + `src`, while falling back conservatively on unknown macros.
-fn scanSourceActive(
+/// Scan active, non-comment code (and active `#define` RHS) for `<input>_shape` / `_strides` /
+/// `_ndim` references so `generateSource` emits the matching metadata parameters (matching MLX).
+fn scanShapeInfosActive(
     src: []const u8,
     input_names: []const []const u8,
     macros: *MacroTable,
     unknown_is_zero: bool,
-    do_cast_scan: bool,
-    shape_infos: ?[]ShapeInfo,
+    shape_infos: []ShapeInfo,
     shape_scan_code: bool,
-) ScanResult {
-    var out: ScanResult = .{};
+) void {
     var stack: [64]PpFrame = @splat(.{});
     var depth: usize = 0;
     var in_blk = false;
@@ -987,7 +968,7 @@ fn scanSourceActive(
                     const is_func_macro = (ne < rest.len and rest[ne] == '(');
                     // Scan active `#define` RHS for `<iname>_shape`/`_strides`/`_ndim` references
                     // (e.g. `#define TNX_M2_ROW_LIM (int(ORDER_shape[0]) / TOPK)`).
-                    if (shape_infos) |sis| {
+                    {
                         var di: usize = ne;
                         var d_blk = false;
                         while (di < rest.len) {
@@ -1015,17 +996,17 @@ fn scanSourceActive(
                                 if (std.mem.endsWith(u8, dtok, "_shape")) {
                                     const base = dtok[0 .. dtok.len - "_shape".len];
                                     for (input_names, 0..) |in_nm, ii| {
-                                        if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_shape = true;
+                                        if (ii < shape_infos.len and std.mem.eql(u8, base, in_nm)) shape_infos[ii].has_shape = true;
                                     }
                                 } else if (std.mem.endsWith(u8, dtok, "_strides")) {
                                     const base = dtok[0 .. dtok.len - "_strides".len];
                                     for (input_names, 0..) |in_nm, ii| {
-                                        if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_strides = true;
+                                        if (ii < shape_infos.len and std.mem.eql(u8, base, in_nm)) shape_infos[ii].has_strides = true;
                                     }
                                 } else if (std.mem.endsWith(u8, dtok, "_ndim")) {
                                     const base = dtok[0 .. dtok.len - "_ndim".len];
                                     for (input_names, 0..) |in_nm, ii| {
-                                        if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_ndim = true;
+                                        if (ii < shape_infos.len and std.mem.eql(u8, base, in_nm)) shape_infos[ii].has_ndim = true;
                                     }
                                 }
                                 continue;
@@ -1066,7 +1047,7 @@ fn scanSourceActive(
         }
 
         if (!is_directive) {
-            if (!cur_active or (!do_cast_scan and (!shape_scan_code or shape_infos == null))) {
+            if (!cur_active or !shape_scan_code) {
                 // Only maintain block-comment state across skipped lines.
                 var ci: usize = 0;
                 while (ci < line.len) {
@@ -1087,7 +1068,7 @@ fn scanSourceActive(
                     }
                 }
             } else {
-                // Scan active, non-comment code on this line.
+                // Scan active, non-comment code on this line for `_shape`/`_strides`/`_ndim`.
                 var ci: usize = 0;
                 while (ci < line.len) {
                     if (in_blk) {
@@ -1113,185 +1094,23 @@ fn scanSourceActive(
                         const is_s = ci;
                         while (ci < line.len and isIdentByte(line[ci])) : (ci += 1) {}
                         const tok = line[is_s..ci];
-                        if (shape_scan_code) if (shape_infos) |sis| {
-                            if (std.mem.endsWith(u8, tok, "_shape")) {
-                                const base = tok[0 .. tok.len - "_shape".len];
-                                for (input_names, 0..) |in_nm, ii| {
-                                    if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_shape = true;
-                                }
-                            } else if (std.mem.endsWith(u8, tok, "_strides")) {
-                                const base = tok[0 .. tok.len - "_strides".len];
-                                for (input_names, 0..) |in_nm, ii| {
-                                    if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_strides = true;
-                                }
-                            } else if (std.mem.endsWith(u8, tok, "_ndim")) {
-                                const base = tok[0 .. tok.len - "_ndim".len];
-                                for (input_names, 0..) |in_nm, ii| {
-                                    if (ii < sis.len and std.mem.eql(u8, base, in_nm)) sis[ii].has_ndim = true;
-                                }
+                        if (std.mem.endsWith(u8, tok, "_shape")) {
+                            const base = tok[0 .. tok.len - "_shape".len];
+                            for (input_names, 0..) |in_nm, ii| {
+                                if (ii < shape_infos.len and std.mem.eql(u8, base, in_nm)) shape_infos[ii].has_shape = true;
                             }
-                        };
-                        if (!do_cast_scan) continue;
-                        if (std.mem.eql(u8, tok, "const_cast")) {
-                            out.mask = 0xFFFF_FFFF;
-                            return out;
-                        }
-                        if (std.mem.eql(u8, tok, "reinterpret_cast")) {
-                            var rp = line_start + ci;
-                            while (rp < src.len and (src[rp] == ' ' or src[rp] == '\t' or src[rp] == '\r' or src[rp] == '\n')) : (rp += 1) {}
-                            if (rp < src.len and src[rp] == '<') {
-                                var angle_depth: usize = 1;
-                                var rq = rp + 1;
-                                const rlim = @min(src.len, rp + 256);
-                                while (rq < rlim and angle_depth > 0) : (rq += 1) {
-                                    if (src[rq] == '<') {
-                                        angle_depth += 1;
-                                    } else if (src[rq] == '>') {
-                                        angle_depth -= 1;
-                                    }
-                                }
-                                if (angle_depth == 0) {
-                                    const rinner = src[rp + 1 .. rq - 1];
-                                    if (containsIdentifier(rinner, "device") and !containsIdentifier(rinner, "const")) {
-                                        out.mask = 0xFFFF_FFFF;
-                                        return out;
-                                    }
-                                } else {
-                                    out.mask = 0xFFFF_FFFF;
-                                    return out;
-                                }
+                        } else if (std.mem.endsWith(u8, tok, "_strides")) {
+                            const base = tok[0 .. tok.len - "_strides".len];
+                            for (input_names, 0..) |in_nm, ii| {
+                                if (ii < shape_infos.len and std.mem.eql(u8, base, in_nm)) shape_infos[ii].has_strides = true;
                             }
-                        }
-                        if (std.mem.eql(u8, tok, "INPLACE_STATE")) {
-                            out.saw_inplace_state = true;
-                        } else if (std.mem.indexOf(u8, tok, "inplace") != null or std.mem.indexOf(u8, tok, "InPlace") != null) {
-                            out.saw_inplace_ident = true;
+                        } else if (std.mem.endsWith(u8, tok, "_ndim")) {
+                            const base = tok[0 .. tok.len - "_ndim".len];
+                            for (input_names, 0..) |in_nm, ii| {
+                                if (ii < shape_infos.len and std.mem.eql(u8, base, in_nm)) shape_infos[ii].has_ndim = true;
+                            }
                         }
                         continue;
-                    }
-
-                    if (do_cast_scan and ch == '(') {
-                        // Match `(\s*device\s+<type>*)` pointer cast (including multi-line casts).
-                        const abs_pos = line_start + ci;
-                        var p = abs_pos + 1;
-                        while (p < src.len and (src[p] == ' ' or src[p] == '\t' or src[p] == '\r' or src[p] == '\n')) : (p += 1) {}
-                        if (p + 7 <= src.len and std.mem.eql(u8, src[p .. p + 6], "device") and
-                            (src[p + 6] == ' ' or src[p + 6] == '\t' or src[p + 6] == '\r' or src[p + 6] == '\n'))
-                        {
-                            const type_start = p + 7;
-                            const close_limit = @min(src.len, type_start + 256);
-                            if (std.mem.indexOfScalarPos(u8, src[0..close_limit], type_start, ')')) |abs_close| {
-                                const inner = src[type_start..abs_close];
-                                // Ensure inner has no statement delimiters and ends with `*` (pointer cast, not fn param).
-                                const bad_delim = (std.mem.indexOfAny(u8, inner, ";{}") != null);
-                                var trim_end = inner.len;
-                                while (trim_end > 0 and (inner[trim_end - 1] == ' ' or inner[trim_end - 1] == '\t' or inner[trim_end - 1] == '\r' or inner[trim_end - 1] == '\n')) : (trim_end -= 1) {}
-                                const is_ptr_cast = !bad_delim and trim_end > 0 and inner[trim_end - 1] == '*';
-                                const is_const_cast_type = containsIdentifier(inner, "const");
-                                if (is_ptr_cast and !is_const_cast_type) {
-                                    // Bound statement backward/forward to distinguish Metal 4 tensor view ctors
-                                    // and `decltype(...)` from real device writes (`((device T*)in)[...] = ...`).
-                                    const back_limit: usize = if (abs_pos > 512) abs_pos - 512 else 0;
-                                    var stmt_start: usize = back_limit;
-                                    var back = abs_pos;
-                                    while (back > back_limit) {
-                                        back -= 1;
-                                        const bc = src[back];
-                                        if (bc == ';' or bc == '{' or bc == '}') {
-                                            stmt_start = back + 1;
-                                            break;
-                                        }
-                                    }
-                                    const fwd_limit: usize = @min(src.len, abs_close + 1 + 1024);
-                                    var stmt_end: usize = fwd_limit;
-                                    var fwd = abs_close + 1;
-                                    while (fwd < fwd_limit) : (fwd += 1) {
-                                        const fc = src[fwd];
-                                        if (fc == ';' or fc == '{' or fc == '}') {
-                                            stmt_end = fwd;
-                                            break;
-                                        }
-                                    }
-                                    const prefix = src[stmt_start..abs_pos];
-                                    const suffix = src[abs_close + 1 .. stmt_end];
-                                    const has_assign = sliceHasAssignment(suffix);
-                                    const in_tensor_or_decltype = !has_assign and (sliceContainsCodeToken(prefix, "tensor<", true) or
-                                        sliceContainsCodeToken(prefix, "tensor(", true) or
-                                        sliceContainsCodeToken(prefix, "decltype(", true) or
-                                        sliceContainsCodeToken(suffix, "dextents<", true) or
-                                        sliceContainsCodeToken(suffix, "extents<", true) or
-                                        sliceContainsCodeToken(suffix, "extents_t(", true) or
-                                        sliceContainsCodeToken(suffix, "b_extents(", true) or
-                                        sliceContainsCodeToken(suffix, "ext(", true) or
-                                        sliceContainsCodeToken(suffix, "ext2(", true));
-                                    if (!in_tensor_or_decltype) {
-                                        // Scan all identifiers in the cast operand expression (skipping leading `&`/`(`,
-                                        // stopping at enclosing `)` or top-level `=`/`,`/`;`).
-                                        var j = abs_close + 1;
-                                        var paren_depth: usize = 0;
-                                        var bracket_depth: usize = 0;
-                                        while (j < stmt_end) {
-                                            const oc = src[j];
-                                            if (oc == '/' and j + 1 < stmt_end and src[j + 1] == '/') {
-                                                while (j < stmt_end and src[j] != '\n') : (j += 1) {}
-                                                continue;
-                                            }
-                                            if (oc == '/' and j + 1 < stmt_end and src[j + 1] == '*') {
-                                                j += 2;
-                                                while (j + 1 < stmt_end and !(src[j] == '*' and src[j + 1] == '/')) : (j += 1) {}
-                                                if (j + 1 < stmt_end) j += 2;
-                                                continue;
-                                            }
-                                            if (oc == '(') {
-                                                paren_depth += 1;
-                                                j += 1;
-                                                continue;
-                                            }
-                                            if (oc == ')') {
-                                                if (paren_depth == 0) break;
-                                                paren_depth -= 1;
-                                                j += 1;
-                                                continue;
-                                            }
-                                            if (oc == '[') {
-                                                bracket_depth += 1;
-                                                j += 1;
-                                                continue;
-                                            }
-                                            if (oc == ']') {
-                                                if (bracket_depth == 0) break;
-                                                bracket_depth -= 1;
-                                                j += 1;
-                                                continue;
-                                            }
-                                            if (paren_depth == 0 and bracket_depth == 0 and (oc == '=' or oc == ',' or oc == ';')) {
-                                                break;
-                                            }
-                                            if (isIdentStart(oc)) {
-                                                const ks = j;
-                                                while (j < stmt_end and isIdentByte(src[j])) : (j += 1) {}
-                                                if (bracket_depth == 0) {
-                                                    const ident = src[ks..j];
-                                                    for (input_names, 0..) |in_nm, ii| {
-                                                        if (ii < 31 and std.mem.eql(u8, ident, in_nm)) {
-                                                            out.mask |= (@as(u32, 1) << @as(u5, @intCast(ii)));
-                                                        }
-                                                    }
-                                                }
-                                                continue;
-                                            }
-                                            j += 1;
-                                        }
-                                    }
-                                    if (abs_close < line_end) {
-                                        ci = (abs_close - line_start) + 1;
-                                    } else {
-                                        ci = line.len;
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
                     }
                     ci += 1;
                 }
@@ -1299,53 +1118,6 @@ fn scanSourceActive(
         }
         line_start = line_end;
     }
-    return out;
-}
-
-fn stateInOrAllMask(input_names: []const []const u8) u32 {
-    var ip_mask: u32 = 0;
-    for (input_names, 0..) |in_nm, ii| {
-        if (ii < 31 and std.mem.eql(u8, in_nm, "state_in")) {
-            ip_mask |= (@as(u32, 1) << @as(u5, @intCast(ii)));
-        }
-    }
-    return if (ip_mask == 0) 0xFFFF_FFFF else ip_mask;
-}
-
-pub fn computeWriteInMask(source: []const u8, input_names: []const []const u8) u32 {
-    var macros: MacroTable = .{};
-    seedPreludeMacros(&macros);
-    const res = scanSourceActive(source, input_names, &macros, false, true, null, false);
-    var mask = res.mask;
-    if (mask == 0xFFFF_FFFF) return mask;
-    const inplace_zero = if (macros.lookup("INPLACE_STATE")) |e| (e.int_val != null and e.int_val.? == 0) else false;
-    if ((res.saw_inplace_state and !inplace_zero) or res.saw_inplace_ident) {
-        mask |= stateInOrAllMask(input_names);
-    }
-    return mask;
-}
-
-/// Full `KernelDesc` variant checking `desc.header` + `desc.source` (with `#if` / `#elif` / `#else`
-/// evaluation from `desc.header` macros) and `desc.name`.
-pub fn computeWriteInMaskDesc(desc: KernelDesc) u32 {
-    var macros: MacroTable = .{};
-    seedPreludeMacros(&macros);
-    const hdr_res = scanSourceActive(desc.header, desc.input_names, &macros, true, true, null, false);
-    if (hdr_res.mask == 0xFFFF_FFFF) return 0xFFFF_FFFF;
-    const src_res = scanSourceActive(desc.source, desc.input_names, &macros, true, true, null, false);
-    if (src_res.mask == 0xFFFF_FFFF) return 0xFFFF_FFFF;
-
-    var mask = hdr_res.mask | src_res.mask;
-    const inplace_zero = if (macros.lookup("INPLACE_STATE")) |e| (e.int_val != null and e.int_val.? == 0) else false;
-    const inplace_macro_on = if (macros.lookup("INPLACE_STATE")) |e| (e.int_val == null or e.int_val.? != 0) else false;
-    const name_inplace = (std.mem.indexOf(u8, desc.name, "inplace") != null) or
-        (std.mem.indexOf(u8, desc.name, "InPlace") != null);
-    if (inplace_macro_on or ((hdr_res.saw_inplace_state or src_res.saw_inplace_state) and !inplace_zero) or
-        hdr_res.saw_inplace_ident or src_res.saw_inplace_ident or name_inplace)
-    {
-        mask |= stateInOrAllMask(desc.input_names);
-    }
-    return mask;
 }
 
 pub const CustomKernelArg = enum(u8) {
@@ -1456,7 +1228,7 @@ fn dispatchPsoRwMetal(
     grid_threads: [3]u32,
     tg_threads: [3]u32,
     init_value: ?f32,
-    write_in_mask: u32,
+    write_set: WriteSet,
     v: op_contract.Validated(CustomKernelRoute, CustomKernelDims),
 ) Error!void {
     if (v.dims.slot_count > types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
@@ -1474,7 +1246,7 @@ fn dispatchPsoRwMetal(
     try enc.bindPipeline(ticket, pso);
     var slot: u32 = 0;
     for (inputs, 0..) |in_t, i| {
-        if (op_contract.isWriteInputSlot(write_in_mask, i)) {
+        if (write_set.isWritten(i)) {
             try enc.setTensor(in_t, slot);
         } else {
             try enc.setTensorReadOnly(in_t, slot);
@@ -1504,7 +1276,7 @@ fn dispatchPsoRwMetal(
 }
 
 /// Fast-path dispatch for a pre-cached `Pipeline` and precomputed `shape_infos` (zero allocations),
-/// binding inputs read-only (`setTensorReadOnly`) unless their bit is set in `write_in_mask`.
+/// binding inputs read-only (`setTensorReadOnly`) unless their bit is set in `write_set`.
 pub fn dispatchPsoRw(
     dev: Device,
     cache: *PipelineCache,
@@ -1516,7 +1288,7 @@ pub fn dispatchPsoRw(
     grid_threads: [3]u32,
     tg_threads: [3]u32,
     init_value: ?f32,
-    write_in_mask: u32,
+    write_set: WriteSet,
 ) Error!void {
     const r = try customKernelRoute(dev);
     const facts: op_contract.Facts(CustomKernelArg) = .init(.{
@@ -1543,40 +1315,10 @@ pub fn dispatchPsoRw(
             grid_threads,
             tg_threads,
             init_value,
-            write_in_mask,
+            write_set,
             v,
         ),
     }
-}
-
-/// Fast-path dispatch for a pre-cached `Pipeline` and precomputed `shape_infos` (zero allocations).
-/// Conservatively binds all inputs read-write (`write_in_mask = 0xFFFF_FFFF`); use `dispatchPsoRw`
-/// with `computeWriteInMask` / `computeWriteInMaskDesc` for concurrent `ReplayGraph` scheduling.
-pub fn dispatchPso(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    pso: Pipeline,
-    shape_infos: []const ShapeInfo,
-    inputs: []const Tensor,
-    outputs: []const Tensor,
-    grid_threads: [3]u32,
-    tg_threads: [3]u32,
-    init_value: ?f32,
-) Error!void {
-    return dispatchPsoRw(
-        dev,
-        cache,
-        enc,
-        pso,
-        shape_infos,
-        inputs,
-        outputs,
-        grid_threads,
-        tg_threads,
-        init_value,
-        0xFFFF_FFFF,
-    );
 }
 
 fn dispatchWithInitMetal(
@@ -1593,11 +1335,15 @@ fn dispatchWithInitMetal(
     init_value: ?f32,
     v: op_contract.Validated(CustomKernelRoute, CustomKernelDims),
 ) Error!void {
+    if (desc.write_inputs) |decl| {
+        try WriteSet.checkDeclared(decl, inputs.len);
+    }
     var gen = try generateSource(allocator, desc, inputs, outputs, template_args);
     defer gen.deinit(allocator);
 
+    const write_set = WriteSet.resolve(desc.write_inputs, inputs, 0);
+
     const pso: Pipeline = try cache.getOrCompile(dev, gen.source, gen.fn_name_z, desc.math_mode);
-    const write_in_mask = computeWriteInMaskDesc(desc);
     return dispatchPsoRwMetal(
         dev,
         cache,
@@ -1609,7 +1355,7 @@ fn dispatchWithInitMetal(
         grid_threads,
         tg_threads,
         init_value,
-        write_in_mask,
+        write_set,
         v,
     );
 }
@@ -1675,109 +1421,43 @@ pub fn dispatch(
     return dispatchWithInit(allocator, dev, cache, enc, desc, inputs, outputs, template_args, grid_threads, tg_threads, null);
 }
 
-test "computeWriteInMaskDesc eliminates false positives while catching real in-place writes" {
-    // 1. Typedef'd Metal 4 tensor view ctors (`b_tensor`, `w_tensor`, `mat_i8_t`, `w_ab_tensor`) are read-only.
-    const tensor_src =
-        \\using w_tensor = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
-        \\w_tensor tW((device int8_t*)down_q + off, dextents<int32_t, 2>(K, BN), array<int32_t, 2>({1, K}));
-        \\b_tensor tB((device int8_t*)wq + off, b_extents(), array<int, 2>{1, K});
-        \\auto c0 = decltype(mat_i8_t((device int8_t*)up_q, dextents<int32_t, 2>(K, BN)));
-        \\const device bfloat* p = (device const bfloat*)x_rot;
-    ;
-    try std.testing.expectEqual(@as(u32, 0), computeWriteInMaskDesc(.{
-        .name = "test_tensor_views",
-        .input_names = &.{ "down_q", "wq", "up_q", "x_rot" },
-        .output_names = &.{"out"},
-        .source = tensor_src,
-    }));
+test "WriteSet.resolve: declared, undeclared, immutable, inline, and no-sentinel invariants (#875)" {
+    const buf0 = try Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{16}, .float32);
+    const buf1 = try Tensor.initContiguous(@ptrFromInt(0x20000), 0, null, &.{16}, .float32);
+    const small_buf = try Tensor.initContiguous(@ptrFromInt(0x30000), 0, null, &.{4}, .float32); // constant space, buffer-bound (X05)
+    var inline_val: f32 = 1.0;
+    const inline_t = try Tensor.initContiguous(null, 0, @ptrCast(&inline_val), &.{1}, .float32);
 
-    // 2. Inactive `#if` / `#elif` branches writing outputs that are inputs in the active mode must NOT mark inputs writable.
-    const multimode_src =
-        \\#if HC_MODE == 1
-        \\*(device vec<bfloat, 4>*)(n4 + off) = out0;
-        \\*(device float4*)(inv_rms + m) = v;
-        \\*(device vec<bfloat, 4>*)(h_next + off) = w0;
-        \\#elif HC_MODE == 2
-        \\const float xv = float(n4[idx]) * inv_rms[m];
-        \\#elif HC_MODE == 6
-        \\a_tensor tX0((device int8_t*)act_q, dextents<int32_t, 2>(256, 32), array<int32_t, 2>({1, 256}));
-        \\#endif
-    ;
-    try std.testing.expectEqual(@as(u32, 0), computeWriteInMaskDesc(.{
-        .name = "hc_mode2",
-        .input_names = &.{ "n4", "inv_rms", "h_next", "act_q" },
-        .output_names = &.{"inj"},
-        .source = multimode_src,
-        .header = "#define HC_MODE 2\n",
-    }));
-    try std.testing.expectEqual(@as(u32, 0), computeWriteInMaskDesc(.{
-        .name = "hc_mode6",
-        .input_names = &.{ "n4", "inv_rms", "h_next", "act_q" },
-        .output_names = &.{"mixed"},
-        .source = multimode_src,
-        .header = "#define HC_MODE 6\n",
-    }));
-    // When HC_MODE == 1 IS active, writes to `n4`, `inv_rms`, `h_next` ARE detected (bits 0, 1, 2 = 0b0111).
-    try std.testing.expectEqual(@as(u32, 0b0111), computeWriteInMaskDesc(.{
-        .name = "hc_mode1",
-        .input_names = &.{ "n4", "inv_rms", "h_next", "act_q" },
-        .output_names = &.{"out"},
-        .source = multimode_src,
-        .header = "#define HC_MODE 1\n",
-    }));
+    // Undeclared: marks every mutable buffer-bound input (device and constant space), clears inline and immutable.
+    const u_all = WriteSet.resolve(null, &.{ buf0, buf1, small_buf, inline_t }, 0);
+    try std.testing.expectEqual(WriteSet.Basis.undeclared, u_all.basis);
+    try std.testing.expectEqual(@as(u32, 0b0111), u_all.may_write);
+    try std.testing.expect((u_all.may_write & 0x8000_0000) == 0);
+    try std.testing.expect(u_all.isWritten(0));
+    try std.testing.expect(u_all.isWritten(1));
+    try std.testing.expect(u_all.isWritten(2)); // X05: constant-space buffer-bound input IS marked writable when undeclared
+    try std.testing.expect(!u_all.isWritten(3)); // inline input stays clear
+    try std.testing.expect(!u_all.isWritten(31));
 
-    // 3. Real in-place writes (`kv_pool`, `dst_pool`, `const_cast`, `INPLACE_STATE`) are strictly caught.
-    try std.testing.expectEqual(@as(u32, 0b0001), computeWriteInMaskDesc(.{
-        .name = "kv_scatter",
-        .input_names = &.{ "kv_pool", "src_k" },
-        .output_names = &.{"dummy"},
-        .source = "((device T*)kv_pool)[dst_idx] = src_k[src_off];",
-    }));
-    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), computeWriteInMaskDesc(.{
-        .name = "const_cast_write",
-        .input_names = &.{"x"},
-        .output_names = &.{"y"},
-        .source = "const_cast<device float*>(x)[0] = 1.0f;",
-    }));
-    // Comments mentioning `(device T*)x`, `const_cast`, or `InPlace` must NOT cause false positives.
-    try std.testing.expectEqual(@as(u32, 0), computeWriteInMaskDesc(.{
-        .name = "comment_only",
-        .input_names = &.{"x"},
-        .output_names = &.{"y"},
-        .source = "// tileInPlace: ((device T*)x)[0] = 1; const_cast\n/* (device T*)x = 0; */\n",
-    }));
+    // Undeclared with immutable mask (bit 0 = managed weight, bit 2 = tiny_const): Decision 3(a) keeps immutable clear.
+    const u_imm = WriteSet.resolve(null, &.{ buf0, buf1, small_buf, inline_t }, 0b0101);
+    try std.testing.expectEqual(WriteSet.Basis.undeclared, u_imm.basis);
+    try std.testing.expectEqual(@as(u32, 0b0010), u_imm.may_write);
 
-    // 4. Hardened cast parser catches `&buf[idx]`, multi-line `(device\n T*)`, `reinterpret_cast<device T*>`, and `inplace` ident.
-    try std.testing.expectEqual(@as(u32, 0b0001), computeWriteInMaskDesc(.{
-        .name = "addr_cast",
-        .input_names = &.{ "kv_pool", "src_k" },
-        .output_names = &.{"dummy"},
-        .source = "*(device float*)(&kv_pool[dst_idx]) = src_k[0];",
-    }));
-    try std.testing.expectEqual(@as(u32, 0b0010), computeWriteInMaskDesc(.{
-        .name = "multiline_cast",
-        .input_names = &.{ "a", "b" },
-        .output_names = &.{"out"},
-        .source = "((device\n  float*)(off + b))[0] = a[0];",
-    }));
-    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), computeWriteInMaskDesc(.{
-        .name = "reinterpret_device_write",
-        .input_names = &.{"x"},
-        .output_names = &.{"y"},
-        .source = "reinterpret_cast<device float*>(x)[0] = 1.0f;",
-    }));
-    try std.testing.expectEqual(@as(u32, 0), computeWriteInMaskDesc(.{
-        .name = "reinterpret_const_device_read",
-        .input_names = &.{"x"},
-        .output_names = &.{"y"},
-        .source = "y[0] = reinterpret_cast<const device float*>(x)[0];",
-    }));
-    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), computeWriteInMaskDesc(.{
-        .name = "inplace_ident_fallback",
-        .input_names = &.{"buf"},
-        .output_names = &.{"out"},
-        .source = "const int do_inplace = 1; out[0] = buf[0];",
-    }));
+    // Declared: exact declared bits (never clears immutable; guard enforces immutable separately).
+    const d_ro = WriteSet.resolve(0, &.{ buf0, buf1 }, 0);
+    try std.testing.expectEqual(WriteSet.Basis.declared, d_ro.basis);
+    try std.testing.expectEqual(@as(u32, 0), d_ro.may_write);
+
+    const d_w0 = WriteSet.resolve(0b0001, &.{ buf0, buf1 }, 0b0001);
+    try std.testing.expectEqual(WriteSet.Basis.declared, d_w0.basis);
+    try std.testing.expectEqual(@as(u32, 0b0001), d_w0.may_write);
+
+    // checkDeclared refuses out-of-range bits and bit 31.
+    try WriteSet.checkDeclared(0b0011, 2);
+    try std.testing.expectError(Error.InvalidShape, WriteSet.checkDeclared(0b0100, 2));
+    try std.testing.expectError(Error.InvalidShape, WriteSet.checkDeclared(0x8000_0000, 31));
+    try std.testing.expectError(Error.InvalidShape, WriteSet.checkDeclared(0xFFFF_FFFF, 31));
 }
 
 test "isConstantInput boundary agrees between generated variant name and MSL address space" {

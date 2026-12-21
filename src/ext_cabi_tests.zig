@@ -744,7 +744,7 @@ test "ext_cabi: 26 qs_mlx_fast_metal_kernel_set_write_mask validates handle/mask
     const out_vec = m.mlx_vector_string_new_data(&out_names, out_names.len);
     defer _ = m.mlx_vector_string_free(out_vec);
 
-    // Heuristic sees conservative all-writable mask on raw const_cast; explicit setter overrides it.
+    // Newly constructed custom kernels start undeclared (no source scanning).
     const k = m.mlx_fast_metal_kernel_new(
         "cabi_mask_test",
         in_vec,
@@ -756,22 +756,40 @@ test "ext_cabi: 26 qs_mlx_fast_metal_kernel_set_write_mask validates handle/mask
     );
     defer _ = m.mlx_fast_metal_kernel_free(k);
     try std.testing.expect(k.ctx != null);
-    const initial_mask = try m.getFastMetalKernelWriteMask(k.ctx);
-    try std.testing.expect(initial_mask != 0);
+    try std.testing.expectEqual(@as(?u32, null), try m.getFastMetalKernelDeclaredWriteInputs(k.ctx));
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), try m.getFastMetalKernelWriteMask(k.ctx));
 
-    // Bit 31 without 0xFFFF_FFFF sentinel is refused with a fresh error and leaves mask untouched.
-    seedStale();
-    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, 0x8000_0001));
-    try expectFreshError();
-    try std.testing.expectEqual(initial_mask, try m.getFastMetalKernelWriteMask(k.ctx));
+    // Bit 31 (other than 0xFFFF_FFFF) and bits at or above input_names.len (2) are refused.
+    for ([_]u32{ 0x8000_0001, 0x8000_0000, 0b0100, 0b1001 }) |bad_mask| {
+        seedStale();
+        try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, bad_mask));
+        try expectFreshError();
+        try std.testing.expectEqual(@as(?u32, null), try m.getFastMetalKernelDeclaredWriteInputs(k.ctx));
+    }
 
-    // Explicit read-only (0), specific bitmask (0b10), and conservative 0xFFFF_FFFF succeed and clear error.
-    for ([_]u32{ 0, 0b0010, 0xFFFF_FFFF }) |mask| {
+    // Explicit read-only (0) and specific bitmasks within input_names.len succeed and clear error.
+    for ([_]u32{ 0, 0b0010, 0b0011 }) |mask| {
         seedStale();
         try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, mask));
         try expectCleared();
+        try std.testing.expectEqual(@as(?u32, mask), try m.getFastMetalKernelDeclaredWriteInputs(k.ctx));
         try std.testing.expectEqual(mask, try m.getFastMetalKernelWriteMask(k.ctx));
     }
+
+    // 0xFFFF_FFFF maps back to undeclared (null).
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, 0xFFFF_FFFF));
+    try expectCleared();
+    try std.testing.expectEqual(@as(?u32, null), try m.getFastMetalKernelDeclaredWriteInputs(k.ctx));
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), try m.getFastMetalKernelWriteMask(k.ctx));
+
+    // After first apply, further set_write_mask calls are refused.
+    try std.testing.expectEqual(@as(c_int, 0), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, 0b0001));
+    try m.markFastMetalKernelAppliedForTest(k.ctx);
+    seedStale();
+    try std.testing.expectEqual(@as(c_int, -1), c_abi.qs_mlx_fast_metal_kernel_set_write_mask(k.ctx, 0));
+    try expectFreshError();
+    try std.testing.expectEqual(@as(?u32, 0b0001), try m.getFastMetalKernelDeclaredWriteInputs(k.ctx));
 }
 
 test "ext_cabi: 27 qs_ext_register_op and qs_ext_invoke_op enforce MAX_OP_INPUTS / MAX_OP_OUTPUTS (#785)" {
