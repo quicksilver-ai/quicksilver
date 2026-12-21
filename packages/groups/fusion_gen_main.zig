@@ -661,6 +661,18 @@ fn emitDeviceHorizontalMsl(
     });
 }
 
+fn appendMetalUnitsOutput(
+    allocator: std.mem.Allocator,
+    outputs: *std.ArrayList(GeneratedFile),
+    mod_entries: []const KernelModuleEntry,
+) !void {
+    const metal_units_src = try emitFusionMetalUnitsModule(allocator, mod_entries);
+    errdefer allocator.free(metal_units_src);
+    const metal_units_fname = try allocator.dupe(u8, "fusion_metal_units.zig");
+    errdefer allocator.free(metal_units_fname);
+    try outputs.append(allocator, .{ .fname = metal_units_fname, .data = metal_units_src });
+}
+
 fn emitDeviceMslBundle(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -714,11 +726,7 @@ fn emitDeviceMslBundle(
         }
     }
 
-    const metal_units_src = try emitFusionMetalUnitsModule(allocator, mod_entries.items);
-    errdefer allocator.free(metal_units_src);
-    const metal_units_fname = try allocator.dupe(u8, "fusion_metal_units.zig");
-    errdefer allocator.free(metal_units_fname);
-    try outputs.append(allocator, .{ .fname = metal_units_fname, .data = metal_units_src });
+    try appendMetalUnitsOutput(allocator, &outputs, mod_entries.items);
 
     const zig_mod_src = try emitFusionKernelsModule(allocator, mod_entries.items);
     defer allocator.free(zig_mod_src);
@@ -1366,4 +1374,41 @@ test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-f
         error.NotDir,
         emitDeviceMslBundle(a, io, bad_out_dir, stub_paths.items),
     );
+}
+
+test "gen_main (#962): appendMetalUnitsOutput failing allocator has no double-free or leak" {
+    const a = std.testing.allocator;
+    const mod_entries = [_]KernelModuleEntry{
+        .{
+            .rid = "synthetic",
+            .be_name = "metal",
+            .flat_fname = "synthetic_metal.metal",
+            .math_order = .fast_lossless,
+            .group = .smoke,
+            .has_params = false,
+            .is_metal4 = false,
+        },
+    };
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, mods: []const KernelModuleEntry) !void {
+            var outputs: std.ArrayList(GeneratedFile) = .empty;
+            defer {
+                for (outputs.items) |f| {
+                    alloc.free(f.fname);
+                    alloc.free(f.data);
+                }
+                outputs.deinit(alloc);
+            }
+            appendMetalUnitsOutput(alloc, &outputs, mods) catch |err| switch (err) {
+                // std.Io.Writer.Allocating maps allocator OOM to error.WriteFailed.
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            };
+            try std.testing.expectEqual(@as(usize, 1), outputs.items.len);
+            try std.testing.expectEqualStrings("fusion_metal_units.zig", outputs.items[0].fname);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{&mod_entries});
 }
