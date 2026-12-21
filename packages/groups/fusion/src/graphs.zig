@@ -2940,6 +2940,7 @@ fn refX1SplitmixSign(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("x1_splitmix_block_sign");
     const row_stride: usize = if (ctx.cols > 0) ctx.cols else ctx.values.len;
     if (row_stride == 0) return;
+    if ((row_stride % 256) != 0) return error.InvalidShape;
     const blocks_per_row: u32 = @intCast(row_stride / 256);
     applyX1SplitmixBlockSign(ctx.values, blocks_per_row);
 }

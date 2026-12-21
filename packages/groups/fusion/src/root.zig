@@ -1351,6 +1351,19 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
         graphs.applyX1SplitmixBlockSign(&zero_bpr, 0);
         try std.testing.expectEqualSlices(f32, multi[0..256], zero_bpr[0..256]);
         try std.testing.expectEqualSlices(f32, multi[0..256], zero_bpr[256..512]);
+        // Non-multiple-of-256 width fails closed in `refX1SplitmixSign`.
+        var odd_vals: [300]f32 = @splat(1.0);
+        var odd_ctx: tree.CpuRefContext = .{
+            .trace = null,
+            .allocator = null,
+            .values = &odd_vals,
+            .aux = &.{},
+            .weights = &.{},
+            .rows = 1,
+            .cols = 300,
+            .math_order = .fast_lossless,
+        };
+        try std.testing.expectError(error.InvalidShape, tree.runComposedCpuRef(graphs.graph_x1_fwht256_quant_i8, &odd_ctx));
     }
 
     // Verify all new X1/X2/X5 cores emit minimal Metal attributes (zero 6-arg QS_METAL_ATTRS).

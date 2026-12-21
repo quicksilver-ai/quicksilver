@@ -923,7 +923,7 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
             }
         }
         try sc_op.expectEqual(f32, want_sc);
-        try q_op.expectI8Tol(want_q, 1);
+        try q_op.expectEqual(i8, want_q);
         try case.finish();
     }
 
