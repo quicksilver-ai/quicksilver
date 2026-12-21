@@ -17,6 +17,8 @@ const FakeConfig = struct {
     open_status: qt.Status = .ok,
     encode_status: qt.Status = .ok,
     normalize_status: qt.Status = .ok,
+    allowlist_shas: []const [64]u8 = &.{},
+    allowlist_sha_status: qt.Status = .ok,
     tpl_open_status: qt.Status = .ok,
     tpl_render_status: qt.Status = .ok,
     last_err: []const u8 = "",
@@ -129,6 +131,18 @@ fn fakeNormalize(
     return g_fake_cfg.normalize_status;
 }
 
+fn fakeTplAllowlistCount() callconv(.c) usize {
+    return g_fake_cfg.allowlist_shas.len;
+}
+
+fn fakeTplAllowlistSha256(index: usize, out_hex: ?[*]u8) callconv(.c) qt.Status {
+    if (g_fake_cfg.allowlist_sha_status != .ok) return g_fake_cfg.allowlist_sha_status;
+    const dst = out_hex orelse return .invalid_arg;
+    if (index >= g_fake_cfg.allowlist_shas.len) return .not_found;
+    @memcpy(dst[0..64], &g_fake_cfg.allowlist_shas[index]);
+    return .ok;
+}
+
 fn fakeTplIsAllowlisted(_: ?[*]const u8, _: usize, out_hex: ?[*]u8) callconv(.c) bool {
     if (out_hex) |p| {
         @memset(p[0..64], '0');
@@ -183,13 +197,15 @@ const fake_vtable: qt.VTable = .{
     .decode_stream_step = fakeStreamStep,
     .decode_stream_free = fakeStreamFree,
     .normalize_chat_request = fakeNormalize,
+    .tpl_allowlist_count = fakeTplAllowlistCount,
+    .tpl_allowlist_sha256 = fakeTplAllowlistSha256,
     .tpl_is_allowlisted = fakeTplIsAllowlisted,
     .tpl_open = fakeTplOpen,
     .tpl_render = fakeTplRender,
     .tpl_free = fakeTplFree,
 };
 
-test "quicktok: Library.openFromVTable enforces ABI v2, pinned tokenizers & minijinja versions, onig backend, and status mapping" {
+test "quicktok: Library.openFromVTable enforces ABI v3, pinned tokenizers & minijinja versions, onig backend, allowlist reader, and status mapping" {
     const gpa = std.testing.allocator;
 
     // 1. Valid vtable succeeds.
@@ -272,4 +288,31 @@ test "quicktok: Library.openFromVTable enforces ABI v2, pinned tokenizers & mini
     var tpl = try qt.Template.open(&lib, "x", null);
     defer tpl.deinit();
     try std.testing.expectError(error.TemplateError, tpl.renderAlloc(gpa, "{}", null));
+
+    // 10. Compiled allowlist C-ABI reader (`allowlistShasAlloc`) fails closed on empty, invalid hex, duplicates, or error status.
+    g_fake_cfg = .{ .allowlist_shas = &.{} };
+    try std.testing.expectError(error.EmptyAllowlist, lib.allowlistShasAlloc(gpa));
+
+    const sha_a: [64]u8 = @splat('a');
+    const sha_b: [64]u8 = @splat('b');
+    const sha_bad: [64]u8 = @splat('Z');
+
+    const valid_list = [_][64]u8{ sha_a, sha_b };
+    g_fake_cfg = .{ .allowlist_shas = &valid_list };
+    const got_shas = try lib.allowlistShasAlloc(gpa);
+    defer gpa.free(got_shas);
+    try std.testing.expectEqual(@as(usize, 2), got_shas.len);
+    try std.testing.expectEqualStrings(&sha_a, &got_shas[0]);
+    try std.testing.expectEqualStrings(&sha_b, &got_shas[1]);
+
+    const bad_list = [_][64]u8{ sha_a, sha_bad };
+    g_fake_cfg = .{ .allowlist_shas = &bad_list };
+    try std.testing.expectError(error.InvalidAllowlistSha, lib.allowlistShasAlloc(gpa));
+
+    const dup_list = [_][64]u8{ sha_a, sha_a };
+    g_fake_cfg = .{ .allowlist_shas = &dup_list };
+    try std.testing.expectError(error.DuplicateAllowlistSha, lib.allowlistShasAlloc(gpa));
+
+    g_fake_cfg = .{ .allowlist_shas = &valid_list, .allowlist_sha_status = .load_failed };
+    try std.testing.expectError(error.LoadFailed, lib.allowlistShasAlloc(gpa));
 }
