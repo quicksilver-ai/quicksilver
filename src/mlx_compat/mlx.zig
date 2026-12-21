@@ -450,8 +450,6 @@ const InflightCb = struct {
     cb: ?ext.CommandBuffer = null,
 };
 
-const WEIGHT_RESIDENCY_MAX_BYTES: usize = 8 * 1024 * 1024 * 1024; // 8 GiB cap (wires GPU weights/shards, never 38 GiB CPU tables)
-
 inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.BufferRef {
     const is_inline = (b.tensor.mtl_buf == null and (b.tensor.inline_ptr != null or b.tensor.elemCount() == 0));
     const is_managed = (b.rootBoxConst().storage == .managed_payload);
@@ -2127,7 +2125,7 @@ pub const ArrayBox = struct {
         switch (self.storage) {
             .managed_payload => |m| {
                 const raw = m.wrapped_raw orelse return;
-                if (self.tensor.nbytes() == 0 or self.tensor.nbytes() > WEIGHT_RESIDENCY_MAX_BYTES) return;
+                if (self.tensor.nbytes() == 0) return;
                 if (!self.hold.ctx.hasOwnerResidency()) return;
                 if (self.resident.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
                     if (!self.hold.ctx.addResident(raw)) {
@@ -4307,8 +4305,8 @@ pub export fn qs_mlx_prewarm_pool(budget_bytes: usize) callconv(.c) usize {
 }
 
 /// Eagerly register an array's underlying `.managed_payload` GPU buffer into Metal's
-/// `MTLResidencySet` (respecting `WEIGHT_RESIDENCY_MAX_BYTES`), without waiting for first GPU
-/// dispatch. Follow with `commitResidency()` once after registering model weights.
+/// `MTLResidencySet`, without waiting for first GPU dispatch. Follow with `commitResidency()`
+/// once after registering model weights.
 pub fn makeArrayResident(arr: mlx_array) void {
     const box = boxFromArr(arr) orelse return;
     if (box.storage == .empty) return;
