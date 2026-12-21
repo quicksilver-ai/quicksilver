@@ -10,6 +10,7 @@ pub const diag = @import("diag.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const openai = @import("openai.zig");
 pub const chat_completions = @import("chat_completions.zig");
+pub const bench = @import("bench.zig");
 pub const http_server = @import("http_server.zig");
 pub const recipes = @import("recipes.zig");
 pub const cli = @import("cli.zig");
