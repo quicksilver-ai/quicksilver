@@ -145,6 +145,12 @@ pub fn backendSearchPath() types.Error!?[]const u8 {
     return memo.inner.cfg.get(.backend_path);
 }
 
+/// Pre-object getter for `QUICKSILVER_ENDPOINT`, loading the memo on first use.
+pub fn endpoint() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.endpoint);
+}
+
 /// Pre-object getter for `QUICKSILVER_MATH_ORDER`, loading the memo on first use.
 pub fn mathOrder() types.Error!types.MathOrder {
     const memo = try loadProcessEnv();

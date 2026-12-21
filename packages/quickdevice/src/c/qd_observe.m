@@ -92,6 +92,7 @@ QD_OBSERVE_HIDDEN int qd_observe_device(void* dev, QdObservation* out_obs) {
                 snprintf(out_obs->arch_name, sizeof(out_obs->arch_name), "%s", d.architecture.name.UTF8String);
             }
         }
+        out_obs->registry_id = (uint64_t)d.registryID;
         out_obs->max_buffer_length = (uint64_t)d.maxBufferLength;
         out_obs->recommended_working_set_size = (uint64_t)d.recommendedMaxWorkingSetSize;
         out_obs->max_threadgroup_memory_length = (uint32_t)d.maxThreadgroupMemoryLength;
@@ -145,5 +146,54 @@ QD_OBSERVE_HIDDEN int qd_observe(QdObservation* out_obs) {
             return -1;
         }
         return qd_observe_device((__bridge void*)dev, out_obs);
+    }
+}
+
+QD_OBSERVE_HIDDEN int qd_observe_all(QdObservation* out_obs, size_t max_obs, size_t* out_count) {
+    if (out_count == NULL || (max_obs > 0 && out_obs == NULL)) {
+        return -1;
+    }
+    *out_count = 0;
+    @autoreleasepool {
+        NSArray<id<MTLDevice>>* devices = MTLCopyAllDevices();
+        if (devices == nil || devices.count == 0) {
+            id<MTLDevice> def = MTLCreateSystemDefaultDevice();
+            if (def != nil && max_obs > 0) {
+                if (qd_observe_device((__bridge void*)def, &out_obs[0]) == 0) {
+                    *out_count = 1;
+                }
+            }
+            return 0;
+        }
+        id<MTLDevice> def_dev = MTLCreateSystemDefaultDevice();
+        uint64_t def_id = (def_dev != nil) ? (uint64_t)def_dev.registryID : 0u;
+
+        size_t n = 0;
+        for (id<MTLDevice> dev in devices) {
+            if (n >= max_obs) break;
+            if (qd_observe_device((__bridge void*)dev, &out_obs[n]) == 0) {
+                n += 1;
+            }
+        }
+        /* Deterministic ordering: default device first (if present), then ascending registry_id. */
+        for (size_t i = 0; i < n; i++) {
+            for (size_t j = i + 1; j < n; j++) {
+                int i_is_def = (def_id != 0u && out_obs[i].registry_id == def_id) ? 1 : 0;
+                int j_is_def = (def_id != 0u && out_obs[j].registry_id == def_id) ? 1 : 0;
+                int swap = 0;
+                if (j_is_def && !i_is_def) {
+                    swap = 1;
+                } else if (i_is_def == j_is_def && out_obs[j].registry_id < out_obs[i].registry_id) {
+                    swap = 1;
+                }
+                if (swap) {
+                    QdObservation tmp = out_obs[i];
+                    out_obs[i] = out_obs[j];
+                    out_obs[j] = tmp;
+                }
+            }
+        }
+        *out_count = n;
+        return 0;
     }
 }

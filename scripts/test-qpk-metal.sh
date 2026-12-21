@@ -43,23 +43,23 @@ mkdir "$tmp/consumer"
 cd "$tmp/consumer"
 "$qpk" init consumer
 # Reject non-backend --kind up front for backend:* shorthands.
-if "$qpk" add backend:metal --kind lib --endpoint metal >/dev/null 2>&1; then
+if QPK_DEVICE=apple-m4 "$qpk" add backend:metal --kind lib --endpoint metal >/dev/null 2>&1; then
   echo "qpk add backend:metal --kind lib unexpectedly succeeded" >&2
   exit 1
 fi
-"$qpk" add backend:metal --endpoint metal
+QPK_DEVICE=apple-m4 "$qpk" add backend:metal --endpoint metal
 grep -Fq "rev: $host_head" quickpack.yaml
 grep -Fq "commit: $host_head" quickpack.lock
 
-"$qpk" resolve quickmetal --endpoint metal > plan 2>&1
+"$qpk" resolve quickmetal --endpoint metal --device apple-m4 > plan 2>&1
 grep -Fq "libquickmetal.dylib" plan
 
 active_lib=".quickpack/backends/libquickmetal.dylib"
 if [ "$os_name" = "Darwin" ]; then
   if bash "$root/scripts/ci/fetch-pinned.sh" --verify metal-toolchain >/dev/null 2>&1; then
     # 2. Approve and build `libquickmetal.dylib` with AOT precompilation from the filtered `dep.files` subset.
-    "$qpk" approve quickmetal --endpoint metal
-    "$qpk" install --endpoint metal --allow-builds
+    "$qpk" approve quickmetal --endpoint metal --device apple-m4
+    "$qpk" install --endpoint metal --device apple-m4 --allow-builds
     "$qpk" verify
 
     built_lib=".quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib"

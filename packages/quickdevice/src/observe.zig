@@ -17,6 +17,7 @@ const is_macos = builtin.os.tag == .macos;
 pub const QdObservation = extern struct {
     name: [128]u8 = @splat(0),
     arch_name: [64]u8 = @splat(0),
+    registry_id: u64 = 0,
     max_buffer_length: u64 = 0,
     recommended_working_set_size: u64 = 0,
     max_threadgroup_memory_length: u32 = 0,
@@ -61,6 +62,7 @@ pub const QdObservation = extern struct {
 const c_ffi = if (is_macos) struct {
     extern "c" fn qd_observe(out_obs: *QdObservation) c_int;
     extern "c" fn qd_observe_device(dev: ?*anyopaque, out_obs: *QdObservation) c_int;
+    extern "c" fn qd_observe_all(out_obs: [*]QdObservation, max_obs: usize, out_count: *usize) c_int;
     extern "c" fn qd_observe_parse_os_version(
         version_str: ?[*:0]const u8,
         out_major: *u32,
@@ -85,6 +87,16 @@ pub fn observeDevice(dev_raw: *anyopaque) ?QdObservation {
     var obs: QdObservation = .{};
     if (c_ffi.qd_observe_device(dev_raw, &obs) != 0) return null;
     return obs;
+}
+
+/// Enumerates all Metal GPUs on macOS into `buf` and returns the populated slice.
+/// Returns an empty slice on non-macOS or when no Metal devices are available.
+pub fn observeAll(buf: []QdObservation) []QdObservation {
+    if (comptime !is_macos) return buf[0..0];
+    if (buf.len == 0) return buf[0..0];
+    var count: usize = 0;
+    if (c_ffi.qd_observe_all(buf.ptr, buf.len, &count) != 0) return buf[0..0];
+    return buf[0..@min(count, buf.len)];
 }
 
 pub const OsVersionTriple = struct {
@@ -130,6 +142,7 @@ comptime {
     }
     if (@offsetOf(ZigT, "name") != @offsetOf(CT, "name") or
         @offsetOf(ZigT, "arch_name") != @offsetOf(CT, "arch_name") or
+        @offsetOf(ZigT, "registry_id") != @offsetOf(CT, "registry_id") or
         @offsetOf(ZigT, "max_buffer_length") != @offsetOf(CT, "max_buffer_length") or
         @offsetOf(ZigT, "recommended_working_set_size") != @offsetOf(CT, "recommended_working_set_size") or
         @offsetOf(ZigT, "max_threadgroup_memory_length") != @offsetOf(CT, "max_threadgroup_memory_length") or

@@ -201,8 +201,9 @@ test "replay: command recording, inline bytes pool, and patch slot bounds" {
     var g = qs.ReplayGraph.init(std.testing.allocator);
     defer g.deinit();
 
+    const stub_vt = qs.backend.stubVTable(.metal);
     const dummy_pso: qs.Pipeline = .{
-        .vt = try qs.backend.defaultVTable(),
+        .vt = &stub_vt,
         .raw = @ptrFromInt(0x1234),
         .max_tg_threads = 1024,
         .simd_width = 32,

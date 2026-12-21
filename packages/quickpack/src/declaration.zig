@@ -144,11 +144,6 @@ pub const Declaration = struct {
         return self.endpoint != null or self.device != .none or self.recipes.items.len > 0;
     }
 
-    /// Returns the declared endpoint or the build host default (`metal` on macOS, `cpu` elsewhere).
-    pub fn activeEndpoint(self: *const Declaration) []const u8 {
-        return self.endpoint orelse manifest.defaultHostEndpoint();
-    }
-
     pub fn eql(self: *const Declaration, other: *const Declaration) bool {
         const ep_eq = if (self.endpoint) |a|
             (if (other.endpoint) |b| std.mem.eql(u8, a, b) else false)
@@ -229,6 +224,7 @@ pub const EnvInput = struct {
     device: ?[]const u8 = null,
     device_file: ?[]const u8 = null,
     recipes: ?[]const u8 = null,
+    home: ?[]const u8 = null,
 };
 
 fn nonEmptyOpt(val: ?[]const u8) ?[]const u8 {
@@ -485,10 +481,10 @@ test "declaration: round-trip property across endpoint x device x recipes with s
                 if (dev_case != .none) parent_env.device_file = "/nonexistent/stale.yaml";
 
                 var flags: Flags = .{};
-                if (ep_case == .explicit) flags.endpoint = "cuda";
+                if (ep_case == .explicit) flags.endpoint = "cpu";
                 switch (dev_case) {
                     .none => {},
-                    .id => flags.device = "bare-gpu-1",
+                    .id => flags.device = "apple-m4",
                     .file_plain => flags.device = plain_rel,
                     .file_split => flags.device = split_rel,
                     .file_slash => flags.device = slash_rel,
@@ -547,7 +543,7 @@ test "declaration: round-trip property across endpoint x device x recipes with s
                 if (ep_case == .none) {
                     try std.testing.expect(child_env.get(ENDPOINT_VAR) == null);
                 } else {
-                    try std.testing.expectEqualStrings("cuda", child_env.get(ENDPOINT_VAR).?);
+                    try std.testing.expectEqualStrings("cpu", child_env.get(ENDPOINT_VAR).?);
                 }
                 switch (dev_case) {
                     .none => {
@@ -556,9 +552,9 @@ test "declaration: round-trip property across endpoint x device x recipes with s
                         try std.testing.expect(child_env.get(DEVICE_ID_VAR) == null);
                     },
                     .id => {
-                        try std.testing.expectEqualStrings("bare-gpu-1", child_env.get(DEVICE_VAR).?);
+                        try std.testing.expectEqualStrings("apple-m4", child_env.get(DEVICE_VAR).?);
                         try std.testing.expect(child_env.get(DEVICE_FILE_VAR) == null);
-                        try std.testing.expectEqualStrings("bare-gpu-1", child_env.get(DEVICE_ID_VAR).?);
+                        try std.testing.expectEqualStrings("apple-m4", child_env.get(DEVICE_ID_VAR).?);
                     },
                     .file_plain, .file_split, .file_slash => {
                         try std.testing.expect(child_env.get(DEVICE_VAR) == null);
