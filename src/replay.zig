@@ -885,7 +885,19 @@ pub const ReplayGraph = struct {
                         .patch_tensor => {
                             if (b.patch_id >= patch_tensors.len) return Error.InvalidShape;
                             const pt = patch_tensors[b.patch_id];
-                            if (pt.mtl_buf != null) {
+                            if (pt.patch_id != null) {
+                                var outer_pt = pt;
+                                if (b.offset_or_len > 0) {
+                                    outer_pt.byte_offset += b.offset_or_len;
+                                    if (outer_pt.host_ptr) |hp| {
+                                        outer_pt.host_ptr = @ptrCast(@as([*]u8, @ptrCast(hp)) + b.offset_or_len);
+                                    }
+                                }
+                                if (b.is_write)
+                                    try enc.setTensor(outer_pt, b.slot)
+                                else
+                                    try enc.setTensorReadOnly(outer_pt, b.slot);
+                            } else if (pt.mtl_buf != null) {
                                 var resolved = b;
                                 try resolved.resolvePatch(pt);
                                 try enc.stageSlotBindingFromReplay(resolved);
@@ -897,7 +909,10 @@ pub const ReplayGraph = struct {
                                         inline_pt.inline_ptr = @ptrCast(p + b.offset_or_len);
                                     }
                                 }
-                                try enc.setTensor(inline_pt, b.slot);
+                                if (b.is_write)
+                                    try enc.setTensor(inline_pt, b.slot)
+                                else
+                                    try enc.setTensorReadOnly(inline_pt, b.slot);
                             }
                         },
                     }

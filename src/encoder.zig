@@ -1165,15 +1165,19 @@ pub const Encoder = struct {
     }
 
     /// Replay-internal staging helper used ONLY by `ReplayGraph.replayWithMode` when replaying a
-    /// recorded graph into another recording `Encoder`, preserving all location metadata intact.
+    /// recorded graph into another recording `Encoder`, preserving all location metadata intact
+    /// while clearing source-graph `bytes_pool` verify-name offsets.
     pub fn stageSlotBindingFromReplay(self: *Encoder, binding: replay_mod.SlotBinding) Error!void {
         try self.verifyLive(false);
         if (self.recorder == null) return Error.UnsupportedOperation;
         if (binding.slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(binding.slot)));
+        var clean = binding;
+        clean.verify_name_off = 0;
+        clean.verify_name_len = 0;
         self.staged_slots[binding.slot] = .{
             .active = true,
-            .binding = binding,
+            .binding = clean,
         };
     }
 

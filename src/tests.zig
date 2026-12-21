@@ -10983,13 +10983,19 @@ test "replay: binding-metadata P-W1a/P-W1b resolvePatch, Moves exact span parity
         var enc: qs.Encoder = .{ .vt = &StubVt.metal_vt, .raw = null };
         try enc.attachRecorder(&graph);
 
-        // Bind an enclosing weight slice at [0..2048) AND many disjoint 64B weight slices at [2048..3584).
+        // Bind an enclosing weight slice at [0..2048), a short slice at [128..192) on another
+        // handle (sorts after `t_enclosing` with `host_hi < 1024`, so `prefix_max_hi[1] == 2048`
+        // is strictly required for the backward walk on query `[1024..1088)` to reach index 0),
+        // AND many disjoint 64B weight slices at [2048..3584).
         const h_big: *anyopaque = @ptrFromInt(0x8500_0000);
         const t_enclosing = try qs.Tensor.initContiguous(h_big, 0, &big_arena, &.{512}, .float32);
+        const h_short: *anyopaque = @ptrFromInt(0x8580_0000);
+        const t_short = try qs.Tensor.initContiguous(h_short, 0, big_arena[128..].ptr, &.{16}, .float32);
         const cap_out = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{16}, .float32);
         enc.setPipeline(pso_metal);
         try enc.setTensorReadOnly(t_enclosing, 0);
-        try enc.setTensor(cap_out, 1);
+        try enc.setTensorReadOnly(t_short, 1);
+        try enc.setTensor(cap_out, 2);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
         for (0..12) |wi| {
