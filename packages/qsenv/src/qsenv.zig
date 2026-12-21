@@ -159,7 +159,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_math_order = .fast_lossless,
         .grammar_hint = "`fast_lossless` \\| `mlx`",
-        .consumer = "src/config.zig (types.getMathOrder)",
+        .consumer = "src/types.zig (getMathOrder)",
         .doc = "Default floating-point reduction order policy for deterministic kernels.",
     },
     .{
@@ -170,8 +170,8 @@ pub const TABLE = [_]VarSpec{
         .default_uint = 64,
         .min_uint = 0,
         .max_uint = MAX_WARM_POOL_MB,
-        .consumer = "src/config.zig (Device.env.warm_pool_bytes)",
-        .doc = "Startup warmbuffer pool pre-allocation budget in MiB (`0` disables prewarm).",
+        .consumer = "src/mlx_compat/mlx.zig (Runtime.init, warmBufferPool)",
+        .doc = "Warmbuffer pool pre-allocation budget in MiB at MLX runtime startup; `0` disables it.",
     },
     .{
         .id = .backend_path,
@@ -181,7 +181,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true, .qpk = true },
         .default_path = null,
         .grammar_hint = "colon-separated path list",
-        .consumer = "src/config.zig (backend.registry discovery) + qpk run",
+        .consumer = "src/backend/registry.zig (backendSearchPath) + qpk run",
         .doc = "Additional colon-separated directories scanned before `.quickpack/backends` for backend plugins (unset adds none).",
     },
     .{
@@ -194,8 +194,8 @@ pub const TABLE = [_]VarSpec{
         .step_uint = 32,
         .default_path = "max:256",
         .grammar_hint = "<limit>:<threads>,...,max:<threads>",
-        .consumer = "src/config.zig (cuda/tuning.zig + ops.rmsNorm)",
-        .doc = "RTX 3090 CUDA RMSNorm thread-count formula validated once at library init.",
+        .consumer = "src/cuda/tuning.zig + src/ops.zig (rmsNorm)",
+        .doc = "RTX 3090 CUDA RMSNorm thread-count formula (1 to 32 rules; other GPUs use 256), validated once on the first library configuration load.",
     },
     .{
         .id = .trace_cuda,
@@ -204,7 +204,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/config.zig (ops.rmsNorm CUDA trace)",
+        .consumer = "src/ops.zig (rmsNorm CUDA trace)",
         .doc = "Log CUDA RMSNorm kernel width and thread selection once enabled.",
     },
     .{
@@ -214,7 +214,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/config.zig (Encoder + Metal hot path)",
+        .consumer = "src/encoder.zig + src/c/qs_metal.m (qs_eager_v2_enabled)",
         .doc = "Enable eager runtime v2 hot-path optimizations (temporary rollout toggle tracked for removal in #464).",
     },
     .{
@@ -224,7 +224,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_bool = false,
         .grammar_hint = "`0` \\| `1`",
-        .consumer = "src/config.zig (mlx_compat ActiveStream CBs)",
+        .consumer = "src/mlx_compat/mlx.zig (ActiveStream CBs)",
         .doc = "Use unretained Metal command buffers for Hold-tracked streams (temporary toggle tracked for removal in #464 P2).",
     },
     .{
@@ -236,7 +236,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "non-empty path",
         .consumer = "quickdevice (c_abi/CLI) + qpk CLI",
-        .doc = "User home directory for `~/.quickdevice/device.yaml`, `~/.quickpack`, and `~/.agents/skills/quickpack`.",
+        .doc = "User home directory for `~/.quickdevice/device.yaml`, `~/.quickpack`, and `~/.agents/skills/quickpack`. The Python binding (`bindings/python`) also reads `HOME` directly for `~/.quickpack/current`.",
     },
     .{
         .id = .quickdevice_file,
@@ -255,9 +255,9 @@ pub const TABLE = [_]VarSpec{
         .direction = .read_export,
         .images = .{ .qpk = true },
         .default_path = null,
-        .grammar_hint = "device id or YAML path",
+        .grammar_hint = "device id or YAML path (ends in `.yaml`/`.yml` or contains `/`)",
         .consumer = "packages/quickpack/src/main.zig + declaration.zig",
-        .doc = "Default target device identifier or device profile YAML path for `qpk`.",
+        .doc = "Default target device identifier or device profile YAML path for `qpk`. Refused when `QPK_DEVICE_FILE` is also set.",
     },
     .{
         .id = .qpk_device_file,
@@ -268,7 +268,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "non-empty path",
         .consumer = "packages/quickpack/src/main.zig + declaration.zig",
-        .doc = "Explicit device profile YAML file path for `qpk` target resolution.",
+        .doc = "Explicit device profile YAML file path for `qpk` target resolution. Refused when `QPK_DEVICE` is also set.",
     },
     .{
         .id = .qpk_recipes,
@@ -290,7 +290,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "endpoint name",
         .consumer = "src/backend/backend.zig, packages/quickdevice/src/main.zig, packages/quickpack/src/declaration.zig",
-        .doc = "Default backend endpoint (`metal`, `cuda`, `rdna4`, `hip`, `cpu`) for the runtime, `quickdevice`, and `qpk`.",
+        .doc = "Default backend endpoint for `libquicksilver`, `quickdevice`, and `qpk`. Common values: `metal`, `metal4`, `cuda`, `rdna4`, `rdna4-gfx1201`, `hip`, `cpu`. `qpk` trims and lowercases the name; an unsafe name fails with `InvalidEndpoint`.",
     },
     .{
         .id = .quickpack_home,
@@ -301,7 +301,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "non-empty path",
         .consumer = "packages/quickpack/src/main.zig (runtime store) + declaration.zig",
-        .doc = "Override root directory for managed Quicksilver runtimes (unset resolves to `$HOME/.quickpack`).",
+        .doc = "Override the `qpk` home directory (toolchains, active runtime, and build permits); unset resolves to `$HOME/.quickpack`. Also read directly by the Python binding (`bindings/python`).",
     },
     .{
         .id = .hf_token,
@@ -321,7 +321,7 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .qpk = true },
         .default_path = "/usr/bin:/bin",
         .grammar_hint = "colon-separated path list",
-        .consumer = "packages/quickpack/src/main.zig (tools + approval)",
+        .consumer = "packages/quickpack/src/tools.zig + approval.zig",
         .doc = "Host executable search path for `qpk` child tools and build-permit digesting.",
     },
     .{
@@ -332,7 +332,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "non-empty path",
         .consumer = "bindings/python (host binding loader)",
-        .doc = "Explicit path to `libquicksilver.{dylib,so}` loaded by the Python ctypes binding.",
+        .doc = "Explicit path to `libquicksilver.{dylib,so}` loaded by the Python binding (`bindings/python`).",
     },
     .{
         .id = .qpk_device_id,
@@ -376,7 +376,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "managed toolchain directory path",
         .consumer = "child processes of qpk run",
-        .doc = "Active managed Quicksilver toolchain directory exported to child processes by `qpk run`.",
+        .doc = "Active managed Quicksilver toolchain directory exported to child processes by `qpk run` (also read directly by the Python binding (`bindings/python`)).",
     },
     .{
         .id = .qpk_output_keys,
@@ -461,7 +461,7 @@ pub fn grammarExpected(comptime id: VarId) []const u8 {
 pub fn grammarDoc(comptime id: VarId) []const u8 {
     const row = comptime specFor(id);
     if (comptime row.step_uint > 1) {
-        return std.fmt.comptimePrint("`{s}` (`{d}`..=`{d}`, multiple of `{d}`)", .{
+        return std.fmt.comptimePrint("`{s}` (limits increase; threads `{d}`..=`{d}`, multiple of `{d}`)", .{
             row.grammar_hint,
             row.min_uint,
             row.max_uint,
@@ -735,7 +735,7 @@ fn formatImageMask(comptime mask: ImageMask) []const u8 {
         if (mask.libquicksilver) out = if (out.len == 0) "`libquicksilver`" else out ++ ", `libquicksilver`";
         if (mask.quickdevice) out = if (out.len == 0) "`quickdevice`" else out ++ ", `quickdevice`";
         if (mask.qpk) out = if (out.len == 0) "`qpk`" else out ++ ", `qpk`";
-        if (mask.python_binding) out = if (out.len == 0) "`bindings/python`" else out ++ ", `bindings/python`";
+        if (mask.python_binding) out = if (out.len == 0) "Python binding (`bindings/python`)" else out ++ ", Python binding (`bindings/python`)";
         return out;
     }
 }
@@ -756,20 +756,24 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator,
-        \\<!-- AUTO-GENERATED from packages/qsenv/src/qsenv.zig (`zig build update-env-docs`). Do not edit by hand. -->
+        \\<!-- reference page; AUTO-GENERATED from packages/qsenv/src/qsenv.zig (`zig build update-env-docs`). Do not edit by hand. -->
         \\
-        \\# Quicksilver Environment Variables
+        \\# Quicksilver Environment Variables (qsenv-owned)
         \\
-        \\Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Every readable variable below is read once per OS image into an immutable `qsenv.Config`; exported variables are written to child processes by `qpk run`.
+        \\Reference page. This page lists each environment variable that `qsenv` owns, with its grammar, default and reader. `zig build update-env-docs` generates it from the table in `packages/qsenv/src/qsenv.zig`; do not edit it by hand.
+        \\
+        \\An image is a shipped binary that reads its own subset of this table: `libquicksilver`, `qpk`, `quickdevice`, or the Python binding (`bindings/python`).
+        \\
+        \\Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped image reads the readable variables it owns at most once into an immutable `qsenv.Config`: `libquicksilver` on first configuration use, `qpk` and `quickdevice` at process start, and `quickdevice` C ABI on first probe. The Python binding (`bindings/python`) reads `QUICKSILVER_LIB`, `QUICKPACK_HOME`, `QUICKSILVER_HOME`, and `HOME` from the process environment directly. Rows with direction `export` are written to child processes by `qpk run` (outputs, not settings).
         \\
         \\## Grammar
         \\
-        \\- **Unset or empty (`""`)**: uses the table default (`${X:-}` shell convention).
+        \\- An unset variable or an empty string (`""`) gives the table default (`${X:-}` shell convention).
         \\- **Boolean (`0` | `1`)**: exact `"0"` or `"1"` only (no whitespace trimming, no `"true"` / `"false"` / `"on"` / `"off"`).
-        \\- **Unsigned integer (`u32` MiB)**: ASCII decimal digits only within the documented `[min, max]` bounds (no trimming, no clamping, no overflow).
+        \\- **Unsigned integer**: ASCII decimal digits only, within `[min, max]` (no trimming, no clamping, no overflow). Used only by `QUICKSILVER_WARM_POOL_MB` (MiB, `0`..`4294967295`).
         \\- **Enum**: exact lowercase token from the documented set.
-        \\- **Path / string / formula**: any non-empty string (`QPK_SETTING_CUDA_RMS_THREADS` is additionally validated as a chip-independent RMS thread formula at library init).
-        \\- **Malformed non-empty values**: fail closed with `Error.InvalidEnvValue` naming the offending variable (never silently fall back to defaults).
+        \\- **Path / string / formula**: any non-empty string. `libquicksilver` also validates `QPK_SETTING_CUDA_RMS_THREADS` as a chip-independent RMS thread formula on the first configuration load.
+        \\- Malformed non-empty values fail closed. `libquicksilver` returns `Error.InvalidEnvValue` with a diagnostic naming the variable; `qpk` and `quickdevice` print the variable name and expected grammar, then exit with status 2. Path values that pass `qsenv` parsing can still fail at use (for example `ConflictingDeviceProfile` or `InvalidEndpoint`).
         \\
         \\## Runtime Variables
         \\
