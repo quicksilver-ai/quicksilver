@@ -202,20 +202,22 @@ LEDGER = here/'parity-known-red.tsv'
 LEDGER_COLUMNS = ['id', 'issue', 'quicksilver_sha256']
 
 
-def load_ledger(ids):
-    """The rows known red on main: id -> (owning issue, the quicksilver output digests it may have).
-    A row gets more than one digest only when its quicksilver bytes differ by host."""
-    lines = LEDGER.read_text().splitlines()
+def parse_ledger(lines, ids):
+    """The rows known red on main: id -> (owning issue, quicksilver's output digest). Exactly one
+    digest per row: a row whose quicksilver bytes differ by host is not deterministic, so it stays
+    a real failure and cannot be listed. Lines starting with '#' are comments."""
+    lines = [line for line in lines if not line.startswith('#')]
     if not lines or lines[0].split('\t') != LEDGER_COLUMNS:
         sys.exit(f'{LEDGER.name}: the header must be: ' + '\t'.join(LEDGER_COLUMNS))
     ledger = {}
     for line in lines[1:]:
         cols = line.split('\t')
-        digests = cols[2].split(',') if len(cols) == 3 else []
+        if len(cols) == 3 and ',' in cols[2]:
+            sys.exit(f'{LEDGER.name}: one digest per row; a host-dependent row cannot be listed: {line!r}')
         if (len(cols) != 3 or cols[0] in ledger or not re.fullmatch(r'#[1-9][0-9]*', cols[1])
-                or not all(re.fullmatch(r'[0-9a-f]{64}', d) for d in digests)):
-            sys.exit(f'{LEDGER.name}: expected a new id, an issue #N and sha256 digests: {line!r}')
-        ledger[cols[0]] = (cols[1], set(digests))
+                or not re.fullmatch(r'[0-9a-f]{64}', cols[2])):
+            sys.exit(f'{LEDGER.name}: expected a new id, an issue #N and one sha256 digest: {line!r}')
+        ledger[cols[0]] = (cols[1], cols[2])
     if set(ledger) - set(ids):
         sys.exit(f'{LEDGER.name}: ids not in the table: {sorted(set(ledger) - set(ids))}')
     return ledger
@@ -229,15 +231,15 @@ def digest(output):
 
 def apply_ledger(failed, actual, ledger):
     """The run's verdict after the ledger: (known red rows, problems). A ledger row must fail with
-    one of its recorded quicksilver digests; it may not pass or change bytes, and no other row may
-    fail. The fix that turns a row green deletes its entry in the same PR."""
+    its recorded quicksilver digest; it may not pass or change bytes, and no other row may fail.
+    The fix that turns a row green deletes its entry in the same PR."""
     known, problems = [], []
     failing = dict(failed)
     for name, message in failed:
         got = digest(actual[name])
         if name not in ledger:
             problems.append((name, f'{message} (quicksilver sha256 {got})'))
-        elif got not in ledger[name][1]:
+        elif got != ledger[name][1]:
             problems.append((name, f'known red ({ledger[name][0]}) but its bytes changed: {message} '
                                    f'(quicksilver sha256 {got})'))
         else:
@@ -250,7 +252,7 @@ def apply_ledger(failed, actual, ledger):
 
 rows = load_table()
 ids = [r['id'] for r in rows]
-ledger = load_ledger(ids)
+ledger = parse_ledger(LEDGER.read_text().splitlines(), ids)
 test_map = root/'docs/METAL-TESTS.tsv'
 if sys.argv[1:] == ['--write']:
     test_map.write_text(inventory(rows))
@@ -418,13 +420,12 @@ def ledger_selftest():
     """Each ledger failure mode on fabricated results, without a GPU."""
     a, b = ids[0], ids[1]
     actual = {a: ('10,2', b'\x01\x02'), b: ('10,2', b'\x03\x04')}
-    red, other_host = digest(actual[a]), digest(('10,2', b'\x09\x09'))
-    entry = {a: ('#1', {red})}
+    red, other = digest(actual[a]), digest(('10,2', b'\x09\x09'))
+    entry = {a: ('#1', red)}
     for name, failed, book, known, message in [
         ('a known red row as recorded', [(a, 'differs')], entry, 1, ''),
-        ('a known red row with a second host digest', [(a, 'differs')], {a: ('#1', {other_host, red})}, 1, ''),
         ('a known red row turned green', [], entry, 0, 'identical now: delete its ledger entry'),
-        ('a known red row whose bytes changed', [(a, 'differs')], {a: ('#1', {other_host})}, 0, 'its bytes changed'),
+        ('a known red row whose bytes changed', [(a, 'differs')], {a: ('#1', other)}, 0, 'its bytes changed'),
         ('a new red row', [(a, 'differs'), (b, 'differs')], entry, 1, f'quicksilver sha256 {digest(actual[b])}'),
     ]:
         got_known, problems = apply_ledger(failed, actual, book)
@@ -432,6 +433,14 @@ def ledger_selftest():
         if len(got_known) != known or message not in result or not message and result:
             sys.exit(f'selftest {name}: expected {message!r} and {known} known, got {result!r} and {len(got_known)}')
         print(f'selftest {name}: ' + (f'caught: {result}' if message else 'pass'))
+    header = '\t'.join(LEDGER_COLUMNS)
+    try:
+        parse_ledger([header, f'{a}\t#1\t{red},{other}'], ids)
+        sys.exit('selftest a host-dependent row: two digests were accepted')
+    except SystemExit as exit:
+        if 'one digest per row' not in str(exit):
+            sys.exit(f'selftest a host-dependent row: expected the one-digest refusal, got {exit}')
+        print(f'selftest a host-dependent row: caught: {exit}')
 
 
 if sys.argv[1:] == ['--selftest']:
