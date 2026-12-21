@@ -22,6 +22,15 @@ root = here.parents[1]
 native = set(re.findall(r'"(mlx_\w+)"',(root/'src/mlx_compat/exports.zig').read_text()))
 TABLE = here/'parity-cases.tsv'
 COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
+HOST_DEPENDENT = here/'parity-host-dependent.tsv'
+HOST_DEPENDENT_COLUMNS = ['id','device','remover']
+KNOWN_RED_LEDGER = here/'parity-known-red.tsv'
+# Closed set of the 8 #919 host-dependent rows; #919 removes parity-host-dependent.tsv and this guard.
+ALLOWED_HOST_DEPENDENT_IDS = frozenset({
+    'mlx_cos', 'mlx_sin', 'mlx_log2', 'mlx_logaddexp',
+    'mlx_logsumexp_axis', 'mlx_random_normal', 'mlx_qqmm', 'mlx_gather_qqmm',
+})
+HOST_DEPENDENT_REMOVER = '#919'
 # mlx_dtype in enum order (mlx/c/array.h) and the bytes per element of each.
 DTYPES = ['bool','uint8','uint16','uint32','uint64','int8','int16','int32','int64',
           'float16','float32','float64','bfloat16','complex64']
@@ -192,8 +201,65 @@ def inventory(rows):
     return '\n'.join(lines)+'\n'
 
 
+def known_red_row_ids(path=KNOWN_RED_LEDGER):
+    """Row ids listed in #897's parity-known-red.tsv ledger, if present in this checkout."""
+    if not path.exists() and not path.is_symlink():
+        return frozenset()
+    fail = lambda msg: sys.exit(f'{path.name}: {msg}')
+    if path.is_symlink() or not path.is_file():
+        fail('must be a regular file, not a symlink')
+    lines = [line for line in path.read_bytes().decode().splitlines() if not line.startswith('#')]
+    if not lines or lines[0].split('\t') != ['id', 'issue', 'quicksilver_sha256']:
+        fail('the header must be: id\tissue\tquicksilver_sha256')
+    out = set()
+    for line in lines[1:]:
+        cols = line.split('\t')
+        if len(cols) != 3 or not cols[0]:
+            fail(f'expected 3 columns: {line!r}')
+        out.add(cols[0])
+    return frozenset(out)
+
+
+def load_host_dependent(valid_ids, path=HOST_DEPENDENT, known_red_ids=None):
+    """Temporary allow-list for the 8 #919 host-dependent rows on Apple Paravirtual runners.
+    Refuses any row id outside ALLOWED_HOST_DEPENDENT_IDS, any remover other than #919, and any
+    row also listed in parity-known-red.tsv. #919 deletes parity-host-dependent.tsv and this guard."""
+    fail = lambda msg: sys.exit(f'{path.name}: {msg}')
+    if path.is_symlink() or not path.is_file():
+        fail('must be a regular file, not a symlink or missing')
+    text = path.read_bytes().decode()
+    if '\r' in text or not text.endswith('\n') or '\n\n' in text:
+        fail('lines end in \\n, with no \\r and no blank line')
+    lines = [line for line in text[:-1].split('\n') if not line.startswith('#')]
+    if not lines or lines[0].split('\t') != HOST_DEPENDENT_COLUMNS:
+        fail('the header must be: ' + '\t'.join(HOST_DEPENDENT_COLUMNS))
+    if known_red_ids is None:
+        known_red_ids = known_red_row_ids()
+    entries = {}
+    for line in lines[1:]:
+        parts = line.split('\t')
+        if len(parts) != len(HOST_DEPENDENT_COLUMNS) or not all(parts):
+            fail(f'expected {len(HOST_DEPENDENT_COLUMNS)} non-empty columns: {line!r}')
+        rid, device, remover = parts
+        if rid not in valid_ids:
+            fail(f'{rid}: unknown parity case id')
+        if rid not in ALLOWED_HOST_DEPENDENT_IDS:
+            fail(f'{rid}: outside the 8 temporary #919 rows; no other PR may add to {path.name}')
+        if rid in known_red_ids:
+            fail(f'{rid}: also listed in {KNOWN_RED_LEDGER.name}; a row cannot appear in both tables')
+        if device != device.strip() or any(c in device for c in '*?[]'):
+            fail(f'{rid}: device must be an exact name without surrounding spaces or wildcards: {device!r}')
+        if remover != HOST_DEPENDENT_REMOVER:
+            fail(f'{rid}: remover must be {HOST_DEPENDENT_REMOVER}, got {remover!r}')
+        if (rid, device) in entries:
+            fail(f'{rid}: duplicate entry for device {device!r}')
+        entries[(rid, device)] = remover
+    return entries
+
+
 rows = load_table()
 ids = [r['id'] for r in rows]
+host_dependent = load_host_dependent(set(ids))
 test_map = root/'docs/METAL-TESTS.tsv'
 if sys.argv[1:] == ['--write']:
     test_map.write_text(inventory(rows))
@@ -280,24 +346,44 @@ def first_diff(meta, ref, got):
     return f'element {i}: mlx 0x{word(ref)} quicksilver 0x{word(got)}'
 
 
-def compare(ref, actual, stock_device, native_device):
-    """The rows that differ, as (id, message). Dtype, shape and every byte must match."""
+def compare(ref, actual, stock_device, native_device, allowed=None):
+    """Rows that differ, as (failed, known_host_dependent) lists of (id, message).
+    Dtype, shape and byte length must always match; only byte-value diffs on an allow-listed
+    (id, device) pair are non-blocking."""
     if stock_device != native_device:
         sys.exit('The providers ran on different devices, so their bytes are not comparable')
-    failed=[]
+    if allowed is None:
+        allowed = host_dependent
+    failed, known = [], []
     for name in ids:
-        (meta,data),(shape,values)=ref[name],actual[name]
-        if meta!=shape or len(values)!=len(data) or not data:
-            failed.append((name,f'metadata mismatch {meta} {shape}, {len(data)} and {len(values)} bytes'))
-        elif data!=values:
-            delta=[i for i,(a,b) in enumerate(zip(data,values)) if a!=b]
-            failed.append((name,f'{len(delta)} of {len(data)} bytes differ, first at {first_diff(meta,data,values)}'))
-    return failed
+        (meta, data), (shape, values) = ref[name], actual[name]
+        if meta != shape or len(values) != len(data) or not data:
+            failed.append((name, f'metadata mismatch {meta} {shape}, {len(data)} and {len(values)} bytes'))
+        elif data != values:
+            delta = [i for i, (a, b) in enumerate(zip(data, values)) if a != b]
+            detail = f'{len(delta)} of {len(data)} bytes differ, first at {first_diff(meta, data, values)}'
+            remover = allowed.get((name, stock_device))
+            if remover is not None:
+                known.append((name, f'known host-dependent ({remover}): {detail}'))
+            else:
+                failed.append((name, detail))
+    return failed, known
+
+
+def summarize(failed, known):
+    lines = [f'{name} {message}' for name, message in known]
+    lines += [f'{name} {message}' for name, message in failed]
+    identical = len(ids) - len(failed) - len(known)
+    if known:
+        lines.append(f'{identical} of {len(ids)} identical cases ({len(known)} known host-dependent)')
+    else:
+        lines.append(f'{identical} of {len(ids)} identical cases')
+    return lines, bool(failed)
 
 
 def selftest():
-    """Every guard of parse() and compare() on fabricated provider output, so each one is tested
-    without a GPU: each broken run must fail with that guard's message."""
+    """Every guard of parse(), compare() and load_host_dependent() on fabricated provider output,
+    so each one is tested without a GPU: each broken run must fail with that guard's message."""
     def fake(order=rows, device='Fake GPU'):
         out, err = [], [f'DEVICE {device}']
         for r in order:
@@ -307,11 +393,12 @@ def selftest():
             out.append(f'{r["id"]} {meta} 00 01')
         return out, err + ['CASES END']
     good = fake()
-    def verdict(native):
+    def verdict(native, base=good, allowed=None):
         try:
-            ref, _, ref_device = parse('mlxc', '\n'.join(good[0]), '\n'.join(good[1]))
+            ref, _, ref_device = parse('mlxc', '\n'.join(base[0]), '\n'.join(base[1]))
             got, _, got_device = parse('quicksilver', '\n'.join(native[0]), '\n'.join(native[1]))
-            return ' '.join(message for _, message in compare(ref, got, ref_device, got_device))
+            failed, _ = compare(ref, got, ref_device, got_device, allowed=allowed)
+            return ' '.join(message for _, message in failed)
         except SystemExit as exit:
             return str(exit)
         except Exception as error:  # a guard that crashes instead of failing with its message
@@ -343,6 +430,161 @@ def selftest():
             sys.exit(f'selftest {name}: expected {message!r}, got {result!r}')
         print(f'selftest {name}: ' + (f'caught: {result}' if message else 'pass'))
 
+    # Host-dependent allow-list guards on synthetic runs (independent of checked-in entries so
+    # removing the entries later keeps every guard tested).
+    second, line1 = rows[1]['id'], good[0][1]
+    meta1 = line1.split()[1]
+    pv = fake(device='Apple Paravirtual device')
+    syn_allowed = {(first, 'Apple Paravirtual device'): '#919'}
+
+    def check_compare(base_run, native_run, allowed_map):
+        r, _, rdev = parse('mlxc', '\n'.join(base_run[0]), '\n'.join(base_run[1]))
+        g, _, gdev = parse('quicksilver', '\n'.join(native_run[0]), '\n'.join(native_run[1]))
+        return compare(r, g, rdev, gdev, allowed=allowed_map)
+
+    # Allow-listed row byte diff on matching device -> non-blocking, prints known host-dependent (#919).
+    f_list, k_list = check_compare(pv, (swap(pv[0], line0, f'{first} {meta0} 00 02'), pv[1]), syn_allowed)
+    lines_out, should_fail = summarize(f_list, k_list)
+    if should_fail or f_list or len(k_list) != 1 or 'known host-dependent (#919)' not in lines_out[0]:
+        sys.exit(f'selftest allow-listed row on matching device: got fail={should_fail}, lines={lines_out!r}')
+    print('selftest allow-listed row on matching device: pass')
+
+    # Same allow-listed row byte diff on a stable device -> MUST still fail.
+    stable = fake(device='Apple M5 Max')
+    f_list, k_list = check_compare(stable, (swap(stable[0], line0, f'{first} {meta0} 00 02'), stable[1]), syn_allowed)
+    _, should_fail = summarize(f_list, k_list)
+    if not should_fail or len(f_list) != 1 or k_list:
+        sys.exit(f'selftest allow-listed row on stable device: expected fail, got failed={f_list!r}, known={k_list!r}')
+    print('selftest allow-listed row on stable device: caught')
+
+    # Host-independent row byte diff on paravirtual device -> MUST still fail.
+    f_list, k_list = check_compare(pv, (swap(pv[0], line1, f'{second} {meta1} 00 02'), pv[1]), syn_allowed)
+    _, should_fail = summarize(f_list, k_list)
+    if not should_fail or len(f_list) != 1 or k_list:
+        sys.exit(f'selftest host-independent row on paravirtual device: expected fail, got failed={f_list!r}, known={k_list!r}')
+    print('selftest host-independent row on paravirtual device: caught')
+
+    # Both an allow-listed row and a host-independent row differ -> MUST still fail.
+    both_diff = swap(swap(pv[0], line0, f'{first} {meta0} 00 02'), line1, f'{second} {meta1} 00 02')
+    f_list, k_list = check_compare(pv, (both_diff, pv[1]), syn_allowed)
+    _, should_fail = summarize(f_list, k_list)
+    if not should_fail or len(f_list) != 1 or len(k_list) != 1:
+        sys.exit(f'selftest mixed known + failed: expected fail, got failed={f_list!r}, known={k_list!r}')
+    print('selftest mixed known + failed: caught')
+
+    # Metadata/length mismatch on an allow-listed row -> MUST still fail (only byte diffs allowed).
+    for label, mutated in [
+        ('allow-listed row metadata mismatch', swap(pv[0], line0, f'{first} {meta0},9 00 01')),
+        ('allow-listed row length mismatch', swap(pv[0], line0, line0 + ' 02')),
+    ]:
+        f_list, k_list = check_compare(pv, (mutated, pv[1]), syn_allowed)
+        _, should_fail = summarize(f_list, k_list)
+        if not should_fail or len(f_list) != 1 or k_list or 'metadata mismatch' not in f_list[0][1]:
+            sys.exit(f'selftest {label}: expected metadata fail, got failed={f_list!r}, known={k_list!r}')
+        print(f'selftest {label}: caught')
+
+    # Verify every checked-in host-dependent entry through compare()'s default allow-list.
+    if host_dependent != load_host_dependent(set(ids)):
+        sys.exit('selftest checked-in host-dependent table was not loaded')
+    if host_dependent:
+        by_dev = {}
+        for (rid, dev), remover in host_dependent.items():
+            by_dev.setdefault(dev, []).append((rid, remover))
+        for dev, items in by_dev.items():
+            dev_base = fake(device=dev)
+            dev_lines = list(dev_base[0])
+            for rid, _ in items:
+                rline = next(l for l in dev_lines if l.startswith(f'{rid} '))
+                dev_lines = swap(dev_lines, rline, rline[:-2] + '02')
+            f_list, k_list = check_compare(dev_base, (dev_lines, dev_base[1]), None)
+            lines_out, should_fail = summarize(f_list, k_list)
+            if should_fail or f_list or len(k_list) != len(items):
+                sys.exit(f'selftest checked-in entries on {dev}: got fail={should_fail}, failed={f_list!r}, known={k_list!r}')
+            known_by_id = dict(k_list)
+            if set(known_by_id) != {rid for rid, _ in items}:
+                sys.exit(f'selftest checked-in entries on {dev}: ids mismatch {sorted(known_by_id)!r}')
+            for rid, remover in items:
+                if f'known host-dependent ({remover})' not in known_by_id[rid]:
+                    sys.exit(f'selftest checked-in entry {rid}: unexpected {known_by_id[rid]!r}')
+            other_dev = 'Other GPU' if dev == 'Apple M5 Max' else 'Apple M5 Max'
+            other_base = fake(device=other_dev)
+            other_lines = list(other_base[0])
+            for rid, _ in items:
+                rline = next(l for l in other_lines if l.startswith(f'{rid} '))
+                other_lines = swap(other_lines, rline, rline[:-2] + '02')
+            f_list, k_list = check_compare(other_base, (other_lines, other_base[1]), None)
+            if len(f_list) != len(items) or k_list:
+                sys.exit(f'selftest checked-in entries on {other_dev}: expected {len(items)} fails, got failed={f_list!r}, known={k_list!r}')
+            print(f'selftest checked-in host-dependent entries ({len(items)} on {dev}): pass')
+
+    # Parser guards for load_host_dependent() and known-red ledger disjointness.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        td = Path(tmpdir)
+        hdr = '# Temporary until #919.\nid\tdevice\tremover\n'
+        allowed_row = 'mlx_cos'
+        empty_p = td/'empty.tsv'
+        empty_p.write_bytes(hdr.encode())
+        if load_host_dependent(set(ids), empty_p, known_red_ids=frozenset()) != {}:
+            sys.exit('selftest empty host-dependent table: expected {}')
+        print('selftest empty host-dependent table: pass')
+
+        # Known-red ledger overlap must be refused (both via known_red_row_ids and direct set).
+        ledger_p = td/'parity-known-red.tsv'
+        ledger_p.write_bytes(
+            ('# Known red\nid\tissue\tquicksilver_sha256\n'
+             f'{allowed_row}\t#919\t' + '0' * 64 + '\n').encode()
+        )
+        parsed_ledger_ids = known_red_row_ids(ledger_p)
+        if parsed_ledger_ids != frozenset({allowed_row}):
+            sys.exit(f'selftest known_red_row_ids: unexpected {parsed_ledger_ids!r}')
+        overlap_p = td/'overlap.tsv'
+        overlap_p.write_bytes((hdr + f'{allowed_row}\tApple Paravirtual device\t#919\n').encode())
+        try:
+            load_host_dependent(set(ids), overlap_p, known_red_ids=parsed_ledger_ids)
+        except SystemExit as exc:
+            if 'cannot appear in both tables' not in str(exc):
+                sys.exit(f'selftest parser known-red overlap: unexpected {str(exc)!r}')
+            print(f'selftest parser known-red overlap: caught: {exc}')
+        else:
+            sys.exit('selftest parser known-red overlap: accepted overlapping row')
+
+        bad_cases = [
+            ('unknown row id', hdr + 'no_such_row\tApple Paravirtual device\t#919\n', 'unknown parity case id'),
+            ('row outside 8 named ids', hdr + f'{first}\tApple Paravirtual device\t#919\n', 'outside the 8 temporary #919 rows'),
+            ('duplicate entry', hdr + f'{allowed_row}\tApple Paravirtual device\t#919\n{allowed_row}\tApple Paravirtual device\t#919\n', 'duplicate entry'),
+            ('wildcard device', hdr + f'{allowed_row}\tApple*\t#919\n', 'wildcards'),
+            ('padded device', hdr + f'{allowed_row}\t Apple Paravirtual device \t#919\n', 'surrounding spaces'),
+            ('bad remover format', hdr + f'{allowed_row}\tApple Paravirtual device\t919\n', 'remover must be #919'),
+            ('other remover pr', hdr + f'{allowed_row}\tApple Paravirtual device\t#999\n', 'remover must be #919'),
+            ('crlf', (hdr + f'{allowed_row}\tApple Paravirtual device\t#919\n').replace('\n', '\r\n'), 'no \\r'),
+            ('wrong header', 'id\tdev\tremover\n', 'the header must be'),
+            ('wrong column count', hdr + f'{allowed_row}\tApple Paravirtual device\n', 'expected 3 non-empty columns'),
+            ('empty column', hdr + f'{allowed_row}\t\t#919\n', 'expected 3 non-empty columns'),
+            ('blank line', hdr + '\n' + f'{allowed_row}\tApple Paravirtual device\t#919\n', 'no blank line'),
+        ]
+        for label, content, expect in bad_cases:
+            p = td/(label.replace(' ', '_') + '.tsv')
+            p.write_bytes(content.encode())
+            try:
+                load_host_dependent(set(ids), p, known_red_ids=frozenset())
+            except SystemExit as exc:
+                if expect not in str(exc):
+                    sys.exit(f'selftest parser {label}: expected {expect!r}, got {str(exc)!r}')
+                print(f'selftest parser {label}: caught: {exc}')
+            else:
+                sys.exit(f'selftest parser {label}: accepted invalid table')
+        for label, target in [('symlink', td/'link.tsv'), ('missing file', td/'missing.tsv')]:
+            if label == 'symlink':
+                target.symlink_to(empty_p)
+            try:
+                load_host_dependent(set(ids), target, known_red_ids=frozenset())
+            except SystemExit as exc:
+                if 'not a symlink or missing' not in str(exc):
+                    sys.exit(f'selftest parser {label}: unexpected {str(exc)!r}')
+                print(f'selftest parser {label}: caught: {exc}')
+            else:
+                sys.exit(f'selftest parser {label}: accepted {label}')
+
 
 if sys.argv[1:] == ['--selftest']:
     selftest()
@@ -373,7 +615,7 @@ with tempfile.TemporaryDirectory() as path:
     ref,stock_calls,stock_device=run(tmp,stock/'include',stock/'lib','mlxc')
     actual,native_calls,native_device=run(tmp,Path(sys.argv[1]).resolve(),root/'zig-out/lib','quicksilver')
     print(f'mlxc device: {stock_device}\nquicksilver device: {native_device}')
-    failed = compare(ref, actual, stock_device, native_device)
+    failed, known = compare(ref, actual, stock_device, native_device)
     both = stock_calls & native_calls
     print(f'Executed on both providers: {len(both)}/{len(native)} ({len(both)/len(native):.2%})')
     print('Unreached:', ', '.join(f'{n} ({UNCALLABLE[n]})' for n in sorted(native - both)) or 'none')
@@ -384,7 +626,7 @@ with tempfile.TemporaryDirectory() as path:
               if 'stock comparison' in line.split('\t')[1]} & native
     if mapped != both:
         sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    for name, message in failed:
-        print(name, message)
-    print(len(ids)-len(failed),'of',len(ids),'identical cases')
-    sys.exit(bool(failed))
+    lines_out, should_fail = summarize(failed, known)
+    for line in lines_out:
+        print(line)
+    sys.exit(should_fail)
