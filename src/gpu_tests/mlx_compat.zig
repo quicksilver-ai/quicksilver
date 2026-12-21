@@ -498,15 +498,26 @@ test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vector
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_1001 });
         defer case.deinit();
 
-        const d = try case.dimsAllow(.{ .B = 1, .H = 3, .CAP = 7, .S_new = 2, .D = 16 }, .{ .one = &.{.B} });
+        const d = try case.dimsAllow(.{ .B = 1, .H = 5, .CAP = 7, .S_new = 2, .D = 16 }, .{ .one = &.{.B} });
         const step: i32 = try case.offset("kv3d_step", 1, d.CAP - d.S_new);
         const kv_op = try case.mlxInput("kv3d", .bfloat16, &.{ d.B, d.H, d.CAP, d.D }, .{});
         const upd3_op = try case.mlxInput("upd3", .bfloat16, &.{ d.H, d.S_new, d.D }, .{});
 
+        // `.kv_append` fast path requires full B/H/D match, so only axis 2 (`step`) has shape freedom.
         const kv_st = [_]c_int{ 0, 0, @intCast(step), 0 };
         const kv_sp = [_]c_int{ 1, @intCast(d.H), @intCast(step + d.S_new), @intCast(d.D) };
         const kv_sr = [_]c_int{ 1, 1, 1, 1 };
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv_op.mlx_arr.?, upd3_op.mlx_arr.?, &kv_st, 4, &kv_sp, 4, &kv_sr, 4, s));
+
+        // Follow-up 3D->4D promoted sub-slice update seeding every axis whose shape allows non-zero start (H, CAP, D).
+        const ds = try case.dims(.{ .Hs = 2, .Ss = 3, .Ds = 8 });
+        const h0: i32 = try case.offset("kv3d_h0", 1, d.H - ds.Hs);
+        const s0: i32 = try case.offset("kv3d_s0", 1, d.CAP - ds.Ss);
+        const d0: i32 = try case.offset("kv3d_d0", 1, d.D - ds.Ds);
+        const sub3_op = try case.mlxInput("sub3", .bfloat16, &.{ ds.Hs, ds.Ss, ds.Ds }, .{});
+        const sub_st = [_]c_int{ 0, @intCast(h0), @intCast(s0), @intCast(d0) };
+        const sub_sp = [_]c_int{ 1, @intCast(h0 + ds.Hs), @intCast(s0 + ds.Ss), @intCast(d0 + ds.Ds) };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv_op.mlx_arr.?, sub3_op.mlx_arr.?, &sub_st, 4, &sub_sp, 4, &kv_sr, 4, s));
 
         var kv_mat = m.mlx_array_new();
         defer _ = m.mlx_array_free(kv_mat);
@@ -516,16 +527,27 @@ test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vector
 
         const kv_init = try kv_op.logical(u16);
         const upd3_log = try upd3_op.logical(u16);
+        const sub3_log = try sub3_op.logical(u16);
         const h_u: usize = @intCast(d.H);
         const cap_u: usize = @intCast(d.CAP);
         const snew_u: usize = @intCast(d.S_new);
         const d_u: usize = @intCast(d.D);
         const step_u: usize = @intCast(step);
+        const h0_u: usize = @intCast(h0);
+        const s0_u: usize = @intCast(s0);
+        const d0_u: usize = @intCast(d0);
+        const ss_u: usize = @intCast(ds.Ss);
+        const ds_u: usize = @intCast(ds.Ds);
         for (0..h_u) |h| {
             for (0..cap_u) |seq| {
                 for (0..d_u) |d_i| {
                     const idx = (h * cap_u + seq) * d_u + d_i;
-                    const want = if (seq >= step_u and seq < step_u + snew_u)
+                    const in_sub = h >= h0_u and h < h0_u + @as(usize, @intCast(ds.Hs)) and
+                        seq >= s0_u and seq < s0_u + ss_u and
+                        d_i >= d0_u and d_i < d0_u + ds_u;
+                    const want = if (in_sub)
+                        sub3_log[((h - h0_u) * ss_u + (seq - s0_u)) * ds_u + (d_i - d0_u)]
+                    else if (seq >= step_u and seq < step_u + snew_u)
                         upd3_log[(h * snew_u + (seq - step_u)) * d_u + d_i]
                     else
                         kv_init[idx];

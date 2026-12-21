@@ -1039,3 +1039,101 @@ test "gpu: D09 (#302) Apple M1-M4 never report supportsNax()" {
         try std.testing.expectEqual(qs.backend.MatrixAccel.apple_nax, ctx.dev.info.matrix_accel);
     }
 }
+
+test "gpu: NAX QMM bfloat store 0-ULP RNE rounding on exact power-of-two grid" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!ctx.dev.info.supportsNax()) return;
+
+    const LS = test_operands.LayoutSpec;
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_9331 });
+    defer case.deinit();
+
+    // Distinct tile-aligned dims (M=64, N=128, K=192 -> 3 G64 groups, 24 u32 words/row)
+    // route through `Dtile.store(y, N)` -> `NAXFrag::store` (bfloat16_t store path).
+    const d = try case.dims(.{ .M = 64, .N = 128, .K = 192, .KW = 24, .NG = 3 });
+    const M: usize = @intCast(d.M);
+    const N: usize = @intCast(d.N);
+    const K: usize = @intCast(d.K);
+    const kw: usize = @intCast(d.KW);
+    const ng: usize = @intCast(d.NG);
+
+    // Exact dyadic inputs: x in multiples of 2^-2, scale = 2^-9, bias = 2^-10.
+    // Every product is an exact multiple of 2^-12 and the K=192 sum has <= 16 mantissa bits,
+    // so the FP32 accumulator is 100% exact (zero accumulation rounding) while BF16 storage
+    // must apply round-to-nearest-even rather than truncation.
+    const x_grid = [_]f32{ -1.5, -1.0, -0.5, -0.25, 0.25, 0.5, 1.0, 1.75 };
+    var rng = test_operands.Rng.init(0x5d9a_9332);
+    const x_host = try std.testing.allocator.alloc(u16, M * K);
+    defer std.testing.allocator.free(x_host);
+    for (x_host) |*v| v.* = qs.f32ToBf16(x_grid[@intCast(rng.nextU64() & 7)]);
+
+    const wq_host = try std.testing.allocator.alloc(u32, N * kw);
+    defer std.testing.allocator.free(wq_host);
+    for (wq_host) |*w| w.* = @truncate(rng.nextU64());
+
+    const sc_host = try std.testing.allocator.alloc(u16, N * ng);
+    defer std.testing.allocator.free(sc_host);
+    const bi_host = try std.testing.allocator.alloc(u16, N * ng);
+    defer std.testing.allocator.free(bi_host);
+    for (sc_host) |*v| v.* = qs.f32ToBf16(1.0 / 512.0);
+    for (bi_host) |*v| v.* = qs.f32ToBf16(1.0 / 1024.0);
+
+    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .mlx_qmm),
+        .set = .{ .literal_u16 = x_host },
+    });
+    const w_q = try case.input("w_q", .uint32, &.{ d.N, d.KW }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .mlx_qmm),
+        .set = .{ .literal_u32 = wq_host },
+    });
+    const scales = try case.input("scales", .bfloat16, &.{ d.N, d.NG }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .mlx_qmm),
+        .set = .{ .literal_u16 = sc_host },
+    });
+    const biases = try case.input("biases", .bfloat16, &.{ d.N, d.NG }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .mlx_qmm),
+        .set = .{ .literal_u16 = bi_host },
+    });
+    const y = try case.output("y", .bfloat16, &.{ d.M, d.N }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm),
+    });
+    const sb = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.tensor.byte_offset, w_q.tensor.byte_offset, scales.tensor.byte_offset, .bf16);
+    const scratch = try case.scratch("scratch", .uint8, &.{@intCast(@max(sb, 4096))}, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scratch, .mlx_qmm),
+    });
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y.tensor, M, N, K, scratch.tensor, .bf16);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const want = try std.testing.allocator.alloc(u16, M * N);
+    defer std.testing.allocator.free(want);
+    var rne_vs_trunc_diffs: usize = 0;
+    for (0..M) |m_i| {
+        for (0..N) |n_i| {
+            var acc: f32 = 0.0;
+            for (0..ng) |g| {
+                const sc: f32 = qs.bf16ToF32(sc_host[n_i * ng + g]);
+                const bi: f32 = qs.bf16ToF32(bi_host[n_i * ng + g]);
+                for (0..64) |k_in| {
+                    const k_i = g * 64 + k_in;
+                    const word = wq_host[n_i * kw + (k_i >> 3)];
+                    const nib: f32 = @floatFromInt((word >> @intCast((k_i & 7) * 4)) & 0xf);
+                    const w_val: f32 = nib * sc + bi;
+                    acc += qs.bf16ToF32(x_host[m_i * K + k_i]) * w_val;
+                }
+            }
+            const rne_bits = qs.f32ToBf16(acc);
+            const trunc_bits: u16 = @truncate(@as(u32, @bitCast(acc)) >> 16);
+            if (rne_bits != trunc_bits) rne_vs_trunc_diffs += 1;
+            want[m_i * N + n_i] = rne_bits;
+        }
+    }
+    // Guarantee the seeded dyadic grid actually exercises BF16 RNE-vs-truncation rounding.
+    try std.testing.expect(rne_vs_trunc_diffs >= 100);
+    try y.expectEqual(u16, want);
+    try case.finish();
+}

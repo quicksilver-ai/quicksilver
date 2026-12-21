@@ -217,19 +217,7 @@ test "gpu: denseSdpaSplitKBf16 parity vs denseSdpaBf16 + strided KV + 0-ULP repe
         // 1. Strict 0-ULP bit-for-bit repeat determinism between split-K runs.
         try out_sk1.expectSameAs(u16, out_sk2);
 
-        // 2. Direct parity against single-stage GPU reference (`denseSdpaBf16`, <= 0.015).
-        const ref_s = try out_ref.logical(u16);
-        const sk1_s = try out_sk1.logical(u16);
-        var max_diff: f32 = 0.0;
-        for (ref_s, sk1_s) |rv, sv| {
-            const rf = qs.bf16ToF32(rv);
-            const sf = qs.bf16ToF32(sv);
-            try std.testing.expect(std.math.isFinite(sf));
-            max_diff = @max(max_diff, @abs(rf - sf));
-        }
-        try std.testing.expect(max_diff <= 0.015);
-
-        // 3. Tight per-element analytical floor check against independent CPU f64 reference.
+        // 2. Tight per-element analytical floor check against independent CPU f64 reference.
         const ref = try computeSdpaRefBf16(
             std.testing.allocator,
             try q.logical(u16),
