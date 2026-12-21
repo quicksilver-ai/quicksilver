@@ -79,10 +79,7 @@ NON_TABLE_EXACT = {
     "QPK_KERNEL_FIXTURE",
     "QPK_VENDOR",
     "QS_AOT",
-    "QS_BROKEN",
-    "QS_DIR",
     "QS_EP",
-    "QS_HASH",
     "QS_LANES",
     "QS_METAL_TESTS",
 }

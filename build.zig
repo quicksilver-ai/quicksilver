@@ -1386,6 +1386,29 @@ pub fn build(b: *std.Build) void {
         objc_no_env_step.dependOn(&run_grep.step);
     }
 
+    // Host-independent kernel-group `quickpack.yaml` dependency-coverage and acyclicity check (#905).
+    {
+        const kg_manifest_mod = b.createModule(.{
+            .root_source_file = b.path("packages/groups/manifest_deps_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core_host.fsopen },
+                .{ .name = "qsyaml", .module = core_host.qsyaml },
+            },
+        });
+        const kg_manifest_tests = b.addTest(.{
+            .name = "kernel-group-manifest-check",
+            .root_module = kg_manifest_mod,
+        });
+        const run_kg_manifest = b.addRunArtifact(kg_manifest_tests);
+        run_kg_manifest.setCwd(b.path("."));
+        run_kg_manifest.has_side_effects = true;
+        test_step.dependOn(&run_kg_manifest.step);
+        b.step("kernel-group-manifest-check", "Verify packages/groups/*/quickpack.yaml deps cover @import/.cpp_header/#include and are acyclic").dependOn(&run_kg_manifest.step);
+    }
+
     const zc_handles = addZigCheckHandles(b, test_step, optimize, core_host.qsenv);
     const zc_step = zc_handles.step;
 
