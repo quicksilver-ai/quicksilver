@@ -656,6 +656,8 @@ median_axes.case3.bfloat16.5x4x7	mlx_median_axes	median_axes	3	bfloat16	5x4x7	53
 median_axes.case3.int32.5x4x7	mlx_median_axes	median_axes	3	int32	5x4x7	53
 median_axes.case1.float16.6x3x8	mlx_median_axes	median_axes	1	float16	6x3x8	53
 median_axes.case3.float32.33x7x300	mlx_median_axes	median_axes	3	float32	33x7x300	53
+median_all.float32.40	mlx_median_axes	median_all	-	float32	40	61
+median_all.float32.41	mlx_median_axes	median_all	-	float32	41	61
 median_special.float32.24	mlx_median_axes	median_special	-	float32	24	0
 median_special.float32.23	mlx_median_axes	median_special	-	float32	23	5
 median_special.bfloat16.24	mlx_median_axes	median_special	-	bfloat16	24	0

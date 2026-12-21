@@ -73,7 +73,7 @@ FORMS = {
     'gdn_sumsq': (1, (4, 4), None), 'gather': (1, (2, 3), tuple(range(6))), 'gather_refusals': (1, (3, 3), None),
     'flatten': (1, (3, 3), tuple(range(5))), 'flatten_refusals': (1, (3, 3), None),
     'random_split_num': (1, (2, 2), (1, 3)), 'clear_streams': (1, ANY, None),
-    'median_axes': (1, (3, 3), tuple(range(4))), 'median_special': (1, (1, 1), None),
+    'median_axes': (1, (3, 3), tuple(range(4))), 'median_special': (1, (1, 1), None), 'median_all': (1, (1, 1), None),
     'thread_local_two_threads': (1, ANY, None), 'erfinv_grid': (0, (1, 1), None),
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
     'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),

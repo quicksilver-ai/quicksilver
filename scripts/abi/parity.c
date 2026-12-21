@@ -1528,6 +1528,12 @@ static void f_median_axes(const row *r) {
     RUN(mlx_median_axes(&y,x,median_cases[r->param].axes,median_cases[r->param].n,median_cases[r->param].keep,s));
     release(x);
 }
+// oMLX's served call: omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/.../qwen4_exp.py:86.
+static void f_median_all(const row *r) {
+    mlx_array x=make_hashed(r);
+    RUN(mlx_median_axes(&y,x,(int[]){0},1,false,s));
+    release(x);
+}
 static void f_median_special(const row *r) {
     mlx_array x=in_special(r,0);
     RUN(mlx_median_axes(&y,x,(int[]){0},1,false,s));
