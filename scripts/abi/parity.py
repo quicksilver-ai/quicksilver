@@ -458,17 +458,6 @@ def compare(ref, actual, stock_device, native_device, allowed=None):
     return failed, known
 
 
-def summarize(failed, known):
-    lines = [f'{name} {message}' for name, message in known]
-    lines += [f'{name} {message}' for name, message in failed]
-    identical = len(ids) - len(failed) - len(known)
-    if known:
-        lines.append(f'{identical} of {len(ids)} identical cases ({len(known)} known host-dependent)')
-    else:
-        lines.append(f'{identical} of {len(ids)} identical cases')
-    return lines, bool(failed)
-
-
 def selftest():
     """Every guard of parse(), compare() and load_host_dependent() on fabricated provider output,
     so each one is tested without a GPU: each broken run must fail with that guard's message."""
@@ -532,31 +521,27 @@ def selftest():
 
     # Allow-listed row byte diff on matching device -> non-blocking, prints known host-dependent (#919).
     f_list, k_list = check_compare(pv, (swap(pv[0], line0, f'{first} {meta0} 00 02'), pv[1]), syn_allowed)
-    lines_out, should_fail = summarize(f_list, k_list)
-    if should_fail or f_list or len(k_list) != 1 or 'known host-dependent (#919)' not in lines_out[0]:
-        sys.exit(f'selftest allow-listed row on matching device: got fail={should_fail}, lines={lines_out!r}')
+    if f_list or len(k_list) != 1 or 'known host-dependent (#919)' not in k_list[0][1]:
+        sys.exit(f'selftest allow-listed row on matching device: got failed={f_list!r}, known={k_list!r}')
     print('selftest allow-listed row on matching device: pass')
 
     # Same allow-listed row byte diff on a stable device -> MUST still fail.
     stable = fake(device='Apple M5 Max')
     f_list, k_list = check_compare(stable, (swap(stable[0], line0, f'{first} {meta0} 00 02'), stable[1]), syn_allowed)
-    _, should_fail = summarize(f_list, k_list)
-    if not should_fail or len(f_list) != 1 or k_list:
+    if len(f_list) != 1 or k_list:
         sys.exit(f'selftest allow-listed row on stable device: expected fail, got failed={f_list!r}, known={k_list!r}')
     print('selftest allow-listed row on stable device: caught')
 
     # Host-independent row byte diff on paravirtual device -> MUST still fail.
     f_list, k_list = check_compare(pv, (swap(pv[0], line1, f'{second} {meta1} 00 02'), pv[1]), syn_allowed)
-    _, should_fail = summarize(f_list, k_list)
-    if not should_fail or len(f_list) != 1 or k_list:
+    if len(f_list) != 1 or k_list:
         sys.exit(f'selftest host-independent row on paravirtual device: expected fail, got failed={f_list!r}, known={k_list!r}')
     print('selftest host-independent row on paravirtual device: caught')
 
     # Both an allow-listed row and a host-independent row differ -> MUST still fail.
     both_diff = swap(swap(pv[0], line0, f'{first} {meta0} 00 02'), line1, f'{second} {meta1} 00 02')
     f_list, k_list = check_compare(pv, (both_diff, pv[1]), syn_allowed)
-    _, should_fail = summarize(f_list, k_list)
-    if not should_fail or len(f_list) != 1 or len(k_list) != 1:
+    if len(f_list) != 1 or len(k_list) != 1:
         sys.exit(f'selftest mixed known + failed: expected fail, got failed={f_list!r}, known={k_list!r}')
     print('selftest mixed known + failed: caught')
 
@@ -586,8 +571,7 @@ def selftest():
         ('allow-listed row length mismatch', swap(pv[0], line0, line0 + ' 02')),
     ]:
         f_list, k_list = check_compare(pv, (mutated, pv[1]), syn_allowed)
-        _, should_fail = summarize(f_list, k_list)
-        if not should_fail or len(f_list) != 1 or k_list or 'metadata mismatch' not in f_list[0][1]:
+        if len(f_list) != 1 or k_list or 'metadata mismatch' not in f_list[0][1]:
             sys.exit(f'selftest {label}: expected metadata fail, got failed={f_list!r}, known={k_list!r}')
         print(f'selftest {label}: caught')
 
@@ -605,9 +589,8 @@ def selftest():
                 rline = next(l for l in dev_lines if l.startswith(f'{rid} '))
                 dev_lines = swap(dev_lines, rline, rline[:-2] + '02')
             f_list, k_list = check_compare(dev_base, (dev_lines, dev_base[1]), None)
-            lines_out, should_fail = summarize(f_list, k_list)
-            if should_fail or f_list or len(k_list) != len(items):
-                sys.exit(f'selftest checked-in entries on {dev}: got fail={should_fail}, failed={f_list!r}, known={k_list!r}')
+            if f_list or len(k_list) != len(items):
+                sys.exit(f'selftest checked-in entries on {dev}: got failed={f_list!r}, known={k_list!r}')
             known_by_id = dict(k_list)
             if set(known_by_id) != {rid for rid, _ in items}:
                 sys.exit(f'selftest checked-in entries on {dev}: ids mismatch {sorted(known_by_id)!r}')
