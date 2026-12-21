@@ -99,7 +99,7 @@ Resolution order (`qpk resolve [dep] [--endpoint <ep>]` and `qpk run`):
 Environment variables automatically injected by `qpk run`:
 - `QUICKPACK_ROOT=<cwd>/.quickpack`
 - `QUICKSILVER_BACKEND_PATH=<cwd>/.quickpack/backends[:existing]`
-- `QUICKSILVER_HOME=<active runtime dir>`
+- `QPK_RUNTIME_LIB=<resolved libquicksilver path>` (when a runtime is selected)
 - `QPK_ENDPOINT=<active_endpoint>`
 - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>`
 - `QPK_ENTRY_<UPPER_NAME>_LIB=<cwd>/.quickpack/<kind>/<name>/<resolved_library>` (when resolvable)

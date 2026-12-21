@@ -55,6 +55,8 @@ pub const MockTokenizer = struct {
     ctx: ?*anyopaque = null,
     encode_fn: *const fn (ctx: ?*anyopaque, allocator: Allocator, text: []const u8, opts: EncodeOptions) TokenizerError![]u32,
     token_bytes_fn: *const fn (ctx: ?*anyopaque, token_id: u32) ?[]const u8,
+    decode_step_fn: ?*const fn (ctx: ?*anyopaque, token_id: u32) TokenizerError!?[]const u8 = null,
+    new_decode_stream_err: ?TokenizerError = null,
 };
 
 pub const DecodeStream = union(enum) {
@@ -68,6 +70,10 @@ pub const DecodeStream = union(enum) {
         return switch (self.*) {
             .quicktok => |*ds| ds.step(id) catch |err| mapQuicktokErr(err),
             .mock => |m| blk: {
+                if (m.decode_step_fn) |step_fn| {
+                    const s = (try step_fn(m.ctx, id)) orelse break :blk null;
+                    break :blk if (s.len > 0) s else null;
+                }
                 const s = m.token_bytes_fn(m.ctx, id) orelse break :blk null;
                 break :blk if (s.len > 0) s else null;
             },
@@ -131,7 +137,10 @@ pub const Tokenizer = union(enum) {
             .quicktok => |q| .{
                 .quicktok = q.newDecodeStream(skip_special_tokens) catch |err| return mapQuicktokErr(err),
             },
-            .mock => |m| .{ .mock = m },
+            .mock => |m| blk: {
+                if (m.new_decode_stream_err) |err| return err;
+                break :blk .{ .mock = m };
+            },
         };
     }
 

@@ -13,6 +13,7 @@
 const std = @import("std");
 const qe = @import("quickengine");
 const qst = @import("quickstream");
+const diag = @import("diag.zig");
 
 pub const RING_CAPACITY: usize = 1024;
 pub const MAX_TOP_LOGPROBS: usize = 20;
@@ -78,6 +79,7 @@ pub const TerminalState = struct {
     prompt_tokens: u32 = 0,
     cached_tokens: u32 = 0,
     overflowed: bool = false,
+    stats: diag.CapturedStats = .{},
 };
 
 pub const RequestBridge = struct {
@@ -97,6 +99,7 @@ pub const RequestBridge = struct {
     cached_tokens: u32 = 0,
     finish_reason: qe.Reason = .stop,
     finish_verdict: qe.Verdict = .{},
+    finish_stats: diag.CapturedStats = .{},
 
     pub fn init(io: std.Io, logprob_ring: ?*SpscLogprobRing(RING_CAPACITY)) RequestBridge {
         return .{
@@ -197,6 +200,7 @@ pub const RequestBridge = struct {
                 if (ev.cached > 0 and self.cached_tokens == 0) self.cached_tokens = ev.cached;
                 self.finish_reason = ev.reason;
                 self.finish_verdict = ev.verdict;
+                self.finish_stats = diag.CapturedStats.capture(ev.stats);
                 self.finished_atomic.store(true, .release);
                 self.has_update = true;
                 self.cond.broadcast(self.io);
@@ -232,6 +236,7 @@ pub const RequestBridge = struct {
                     .prompt_tokens = self.prompt_tokens,
                     .cached_tokens = self.cached_tokens,
                     .overflowed = self.overflowed.load(.acquire),
+                    .stats = self.finish_stats,
                 };
                 self.mu.unlock(self.io);
                 return .{ .finished = term };
@@ -259,6 +264,7 @@ pub const RequestBridge = struct {
             .prompt_tokens = self.prompt_tokens,
             .cached_tokens = self.cached_tokens,
             .overflowed = self.overflowed.load(.acquire),
+            .stats = self.finish_stats,
         };
         self.mu.unlock(self.io);
         return term;

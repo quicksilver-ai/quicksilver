@@ -595,6 +595,15 @@ pub fn canonicalPath(allocator: Allocator, path: []const u8) Error![]u8 {
     return allocator.dupe(u8, std.mem.span(res));
 }
 
+/// Resolves `path` to its canonical absolute path, returning `null` ONLY on `Error.NotFound`.
+/// Every other error (`NotDir`, `AccessDenied`, `PathEscape`, `Io`, `OutOfMemory`) is returned.
+pub fn canonicalPathOptional(allocator: Allocator, path: []const u8) Error!?[]u8 {
+    return canonicalPath(allocator, path) catch |err| switch (err) {
+        Error.NotFound => null,
+        else => return err,
+    };
+}
+
 /// Reads the target string of a symlink `name` below `dir_fd`.
 pub fn readLinkAt(allocator: Allocator, dir_fd: Fd, name: []const u8) Error![]u8 {
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return Error.PathEscape;
@@ -803,6 +812,32 @@ pub fn statOptional(
     return st;
 }
 
+/// Checks an optional entry below `anchor_fd` without following a leaf symlink, returning
+/// `null` ONLY on `Error.NotFound` (ENOENT anywhere on the path) and `Stat` (including
+/// `.symlink`) for any existing entry. Unlike `statOptional`, a leaf symlink is returned
+/// as `Stat{ .kind = .symlink }` rather than `Error.IsSymlink`, for callers that inspect
+/// optional symlink slots without following them.
+pub fn statAnyOptional(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    policy: Policy,
+) Error!?Stat {
+    var parent = resolveParentForOpen(allocator, anchor_fd, path, policy) catch |err| switch (err) {
+        Error.NotFound => return null,
+        else => return err,
+    };
+    defer parent.close();
+
+    const leaf_z = try allocator.dupeSentinel(u8, parent.leaf, 0);
+    defer allocator.free(leaf_z);
+
+    return statAtZ(parent.fd, leaf_z.ptr, false) catch |err| switch (err) {
+        Error.NotFound => null,
+        else => return err,
+    };
+}
+
 /// Explicitly reads at most `max_bytes` from an already-open `File` (intended only for
 /// prefix/header inspection such as SPDX/copyright header scans).
 pub fn readPrefix(allocator: Allocator, file: *const File, max_bytes: usize) Error![]u8 {
@@ -982,7 +1017,7 @@ fn replaceInParent(
     allocator: Allocator,
     parent_fd: Fd,
     leaf: []const u8,
-    bytes: []const u8,
+    chunks: []const []const u8,
     existing_mode: ?u32,
 ) Error!void {
     const leaf_z = try allocator.dupeSentinel(u8, leaf, 0);
@@ -1047,7 +1082,9 @@ fn replaceInParent(
             return mapErrno(std.posix.errno(@as(c_int, -1)));
         }
 
-        try writeAllFd(tmp_fd, bytes);
+        for (chunks) |chunk| {
+            if (chunk.len > 0) try writeAllFd(tmp_fd, chunk);
+        }
         _ = try syncFd(tmp_fd);
         _ = std.c.close(tmp_fd);
         fd_closed = true;
@@ -1070,6 +1107,20 @@ pub fn replaceFile(
     anchor_fd: Fd,
     path: []const u8,
     bytes: []const u8,
+    policy: Policy,
+) Error!void {
+    const chunks = [_][]const u8{bytes};
+    return replaceFileChunks(allocator, anchor_fd, path, &chunks, policy);
+}
+
+/// Atomically writes or replaces a file from an ordered list of byte slices (avoiding large
+/// intermediate concatenation buffers, e.g. for safetensors tensor payloads) using the same
+/// temp-file + `fchmod` + `syncFd` + `renameat` + parent `syncFd` path as `replaceFile`.
+pub fn replaceFileChunks(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    chunks: []const []const u8,
     policy: Policy,
 ) Error!void {
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
@@ -1146,12 +1197,12 @@ pub fn replaceFile(
                 Error.NotFound => {},
                 else => return err,
             }
-            return replaceInParent(allocator, tparent_fd, tparts.leaf, bytes, tmode);
+            return replaceInParent(allocator, tparent_fd, tparts.leaf, chunks, tmode);
         }
         if (st.kind != .file) return Error.NotRegular;
-        return replaceInParent(allocator, parent_fd, parts.leaf, bytes, st.mode);
+        return replaceInParent(allocator, parent_fd, parts.leaf, chunks, st.mode);
     } else |err| switch (err) {
-        Error.NotFound => return replaceInParent(allocator, parent_fd, parts.leaf, bytes, null),
+        Error.NotFound => return replaceInParent(allocator, parent_fd, parts.leaf, chunks, null),
         else => return err,
     }
 }

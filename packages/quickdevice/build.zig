@@ -86,6 +86,11 @@ pub fn attachMacosSdkPaths(b: *std.Build, mod: *std.Build.Module, target: std.Bu
 ///   `-target <arch>-apple-macos<min>` from `target.result.os.version_range.semver.min` and
 ///   `-Wl,-exported_symbols_list`, so Zig's Mach-O linker never exports `___dso_handle` or
 ///   `__mh_dylib_header` and `-Dtarget=aarch64-macos.15.0` preserves `minos 15.0`.
+///   All `-framework`/`-weak_framework`/`-Wl,-needed_framework,...`, `-L<lib_path>`,
+///   `-l<syslib>`/`-Wl,-weak-l...`/`-Wl,-needed-l...`, `-lobjc`, and `-lc++` linker flags
+///   are derived directly from `mod` and its transitive module graph (single owner; zero
+///   hand-maintained framework lists). Framework search paths (`-F`) and rpaths (`-rpath`)
+///   are not forwarded (SDK frameworks resolve via `-target`).
 /// - Linux (ELF): links with `--version-script` exposing only the declared symbol prefixes.
 /// - Cross-compiling a macOS target from a non-macOS host falls back to the plain Zig dynamic
 ///   link (not used in macOS CI or release builds).
@@ -97,7 +102,6 @@ pub fn buildExportControlledSharedLib(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     export_prefixes: []const []const u8,
-    macos_link_args: []const []const u8,
 ) std.Build.LazyPath {
     if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
         const archive = b.addLibrary(.{
@@ -142,7 +146,157 @@ pub fn buildExportControlledSharedLib(
         link_cmd.addPrefixedArtifactArg("-Wl,-force_load,", archive);
         link_cmd.addPrefixedFileArg("-Wl,-exported_symbols_list,", exp_file);
         link_cmd.addArgs(&.{ "-install_name", b.fmt("@rpath/lib{s}.dylib", .{name}) });
-        link_cmd.addArgs(macos_link_args);
+
+        // Derive macOS frameworks, library search paths (`-L`), system libraries, `-lobjc`, and
+        // `-lc++` directly from `mod` and every transitively imported module so linker flags can
+        // never drift from `linkFramework` / `addLibraryPath` / `linkSystemLibrary` /
+        // `addCSourceFile` declarations.
+        const LazyPathT = std.meta.Elem(@TypeOf(mod.lib_paths.items));
+        const Collector = struct {
+            const FwFlags = struct { needed: bool = false, weak: bool = false };
+            const LibFlags = struct { needed: bool = false, weak: bool = false };
+
+            visited: std.AutoHashMapUnmanaged(*const anyopaque, void) = .empty,
+            frameworks: std.StringHashMapUnmanaged(FwFlags) = .empty,
+            sys_libs: std.StringHashMapUnmanaged(LibFlags) = .empty,
+            lib_paths: std.ArrayList(LazyPathT) = .empty,
+            seen_cwd_lib_paths: std.StringHashMapUnmanaged(void) = .empty,
+            needs_objc: bool = false,
+            needs_libcpp: bool = false,
+
+            fn isObjcPath(sub_path: []const u8) bool {
+                return std.mem.endsWith(u8, sub_path, ".m") or std.mem.endsWith(u8, sub_path, ".mm");
+            }
+
+            fn hasObjcFlags(flags: []const []const u8) bool {
+                for (flags) |fl| {
+                    if (std.mem.eql(u8, fl, "-fobjc-arc") or std.mem.eql(u8, fl, "-ObjC")) return true;
+                }
+                return false;
+            }
+
+            fn visit(self: *@This(), alloc: std.mem.Allocator, m: anytype) void {
+                const key: *const anyopaque = @ptrCast(m);
+                const gop = self.visited.getOrPut(alloc, key) catch @panic("OOM");
+                if (gop.found_existing) return;
+
+                if (m.link_libcpp == true) self.needs_libcpp = true;
+
+                for (m.lib_paths.items) |lp| {
+                    if (lp == .cwd_relative) {
+                        const lg = self.seen_cwd_lib_paths.getOrPut(alloc, lp.cwd_relative) catch @panic("OOM");
+                        if (lg.found_existing) continue;
+                    }
+                    self.lib_paths.append(alloc, lp) catch @panic("OOM");
+                }
+
+                const fw_keys = m.frameworks.keys();
+                const fw_vals = m.frameworks.values();
+                for (fw_keys, fw_vals) |fw_name, fw_opts| {
+                    const fg = self.frameworks.getOrPut(alloc, fw_name) catch @panic("OOM");
+                    if (fg.found_existing) {
+                        fg.value_ptr.needed = fg.value_ptr.needed or fw_opts.needed;
+                        fg.value_ptr.weak = fg.value_ptr.weak and fw_opts.weak;
+                    } else {
+                        fg.value_ptr.* = .{ .needed = fw_opts.needed, .weak = fw_opts.weak };
+                    }
+                }
+
+                for (m.link_objects.items) |lo| {
+                    switch (lo) {
+                        .system_lib => |sl| {
+                            const sg = self.sys_libs.getOrPut(alloc, sl.name) catch @panic("OOM");
+                            if (sg.found_existing) {
+                                sg.value_ptr.needed = sg.value_ptr.needed or sl.needed;
+                                sg.value_ptr.weak = sg.value_ptr.weak and sl.weak;
+                            } else {
+                                sg.value_ptr.* = .{ .needed = sl.needed, .weak = sl.weak };
+                            }
+                        },
+                        .c_source_file => |csf| {
+                            if (csf.language == .objective_c or csf.language == .objective_cpp or hasObjcFlags(csf.flags)) {
+                                self.needs_objc = true;
+                            } else switch (csf.file) {
+                                .src_path => |sp| if (isObjcPath(sp.sub_path)) {
+                                    self.needs_objc = true;
+                                },
+                                .cwd_relative => |p| if (isObjcPath(p)) {
+                                    self.needs_objc = true;
+                                },
+                                else => {},
+                            }
+                        },
+                        .c_source_files => |csfs| {
+                            if (csfs.language == .objective_c or csfs.language == .objective_cpp or hasObjcFlags(csfs.flags)) {
+                                self.needs_objc = true;
+                            } else {
+                                for (csfs.files) |rel| {
+                                    if (isObjcPath(rel)) {
+                                        self.needs_objc = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        },
+                        .other_step => |step| self.visit(alloc, step.root_module),
+                        else => {},
+                    }
+                }
+
+                for (m.import_table.values()) |child| {
+                    self.visit(alloc, child);
+                }
+            }
+        };
+
+        var col: Collector = .{};
+        col.visit(b.allocator, mod);
+
+        var fw_names: std.ArrayList([]const u8) = .empty;
+        var fw_it = col.frameworks.keyIterator();
+        while (fw_it.next()) |k| fw_names.append(b.allocator, k.*) catch @panic("OOM");
+        const strLess = struct {
+            fn lt(_: void, lhs: []const u8, rhs: []const u8) bool {
+                return std.mem.lessThan(u8, lhs, rhs);
+            }
+        }.lt;
+        std.mem.sort([]const u8, fw_names.items, {}, strLess);
+        for (fw_names.items) |fw_name| {
+            const flags = col.frameworks.get(fw_name).?;
+            if (flags.weak) {
+                link_cmd.addArgs(&.{ "-weak_framework", fw_name });
+            } else if (flags.needed) {
+                link_cmd.addArg(b.fmt("-Wl,-needed_framework,{s}", .{fw_name}));
+            } else {
+                link_cmd.addArgs(&.{ "-framework", fw_name });
+            }
+        }
+
+        for (col.lib_paths.items) |lp| {
+            link_cmd.addDirectoryArg2(lp, .{ .prefix = "-L" });
+        }
+
+        var lib_names: std.ArrayList([]const u8) = .empty;
+        var lib_it = col.sys_libs.keyIterator();
+        while (lib_it.next()) |k| lib_names.append(b.allocator, k.*) catch @panic("OOM");
+        std.mem.sort([]const u8, lib_names.items, {}, strLess);
+        for (lib_names.items) |lib_name| {
+            const flags = col.sys_libs.get(lib_name).?;
+            if (flags.weak) {
+                link_cmd.addArg(b.fmt("-Wl,-weak-l{s}", .{lib_name}));
+            } else if (flags.needed) {
+                link_cmd.addArg(b.fmt("-Wl,-needed-l{s}", .{lib_name}));
+            } else {
+                link_cmd.addArg(b.fmt("-l{s}", .{lib_name}));
+            }
+        }
+        if (col.needs_objc and !col.sys_libs.contains("objc")) {
+            link_cmd.addArg("-lobjc");
+        }
+        if (col.needs_libcpp and !col.sys_libs.contains("c++")) {
+            link_cmd.addArg("-lc++");
+        }
+
         link_cmd.addArg("-o");
         return link_cmd.addOutputFileArg(b.fmt("lib{s}.dylib", .{name}));
     }
@@ -168,28 +322,6 @@ pub fn buildExportControlledSharedLib(
     return dyn.getEmittedBin();
 }
 
-/// Single owner of the macOS frameworks required by `qd_observe.m` (and every shared library
-/// linking `qd_observe` via `buildExportControlledSharedLib`). Derived into both Zig
-/// `mod.linkFramework(...)` calls and `/usr/bin/clang -dynamiclib` flags at comptime so the
-/// static module and export-controlled dylib link lists can never drift (#863, #826).
-pub const observer_macos_frameworks = [_][]const u8{
-    "Metal",
-    "Foundation",
-    "IOKit",
-    "CoreFoundation",
-};
-
-pub const observer_macos_link_args: []const []const u8 = blk: {
-    var args: [observer_macos_frameworks.len * 2 + 1][]const u8 = undefined;
-    for (observer_macos_frameworks, 0..) |fw, i| {
-        args[i * 2] = "-framework";
-        args[i * 2 + 1] = fw;
-    }
-    args[observer_macos_frameworks.len * 2] = "-lobjc";
-    const final = args;
-    break :blk &final;
-};
-
 fn attachObserverMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     mod.addIncludePath(b.path("src/c"));
     if (target.result.os.tag == .macos) {
@@ -198,7 +330,10 @@ fn attachObserverMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.
             .file = b.path("src/c/qd_observe.m"),
             .flags = objcObserverFlags(b, b.root),
         });
-        for (observer_macos_frameworks) |fw| mod.linkFramework(fw, .{});
+        mod.linkFramework("Metal", .{});
+        mod.linkFramework("Foundation", .{});
+        mod.linkFramework("IOKit", .{});
+        mod.linkFramework("CoreFoundation", .{});
     }
 }
 
@@ -321,7 +456,6 @@ pub fn build(b: *std.Build) void {
         target,
         optimize,
         &.{"qs_device_"},
-        observer_macos_link_args,
     );
 
     const cli_mod = b.createModule(.{

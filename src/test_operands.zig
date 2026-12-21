@@ -371,6 +371,8 @@ pub const ValueSet = union(enum) {
     literal_u16: []const u16,
     literal_u32: []const u32,
     literal_i32: []const i32,
+    literal_i64: []const i64,
+    literal_u64: []const u64,
     literal_f32: []const f32,
 };
 
@@ -767,6 +769,12 @@ pub fn denseAttentionFloor(
 /// Higham cancellation floor `γ_k · Σ|a_i · b_i|` for an FP32 dot product of length `k`.
 pub fn dotFloor(k: usize, abs_dot_sum: f64) f32 {
     return @floatCast(@as(f64, fp32Gamma(k)) * abs_dot_sum);
+}
+
+/// Analytical FP32 forward-error floor for RMSNorm `y = x * rsqrt(mean(x^2) + eps) * w`
+/// over row width `H`: `(0.5 * γ_H + 10u) · |ref_val|`.
+pub fn rmsNormFloor(H: usize, ref_val: f64) f32 {
+    return @floatCast((0.5 * @as(f64, fp32Gamma(H)) + 10.0 * FP32_U) * @abs(ref_val));
 }
 
 /// Analytical additive floor for one rotated RoPE pair `(x0, x1)` at angle `|pos * freq|`.
@@ -1422,6 +1430,22 @@ pub const Case = struct {
                     @memcpy(raw[off .. off + 4], std.mem.asBytes(&v));
                 }
             },
+            .literal_i64 => |vals| {
+                if (op.dtype != .int64) return Error.UnsupportedDType;
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                for (vals, 0..) |v, i| {
+                    const off = op.logicalByteOffset(i);
+                    @memcpy(raw[off .. off + 8], std.mem.asBytes(&v));
+                }
+            },
+            .literal_u64 => |vals| {
+                if (op.dtype != .uint64) return Error.UnsupportedDType;
+                if (vals.len != n) return Error.LiteralLengthMismatch;
+                for (vals, 0..) |v, i| {
+                    const off = op.logicalByteOffset(i);
+                    @memcpy(raw[off .. off + 8], std.mem.asBytes(&v));
+                }
+            },
             .literal_f32 => |vals| {
                 if (op.dtype != .float32 and op.dtype != .bfloat16) return Error.UnsupportedDType;
                 if (vals.len != n) return Error.LiteralLengthMismatch;
@@ -2021,6 +2045,7 @@ test "qs_test_operands: expectEqual, expectUlp, expectNear, and expectSameAs rej
     of32.checked = false;
 
     // Mark all outputs checked with their true values and finish cleanly.
+    try std.testing.expect(rmsNormFloor(2048, 2.0) > 0.0 and rmsNormFloor(2048, 2.0) < 1e-3);
     try of32.expectEqual(f32, &base_f32);
     var want_b = base_f32;
     want_b[5] = diff_v;
