@@ -157,6 +157,13 @@ pub const Context = struct {
         return 0;
     }
 
+    pub fn trackedBytes(self: *const Context) u64 {
+        if (self.dev.info.backend == .metal) {
+            return backend.metal.trackedBytes(self.queue.raw);
+        }
+        return 0;
+    }
+
     pub fn wiredLimitBytes(self: *const Context) u64 {
         if (self.dev.info.backend == .metal) {
             return backend.metal.wiredLimitBytes(self.queue.raw);

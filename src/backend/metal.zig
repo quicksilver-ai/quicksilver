@@ -39,6 +39,7 @@ pub const c = struct {
     pub extern "c" fn qs_queue_prepare_commit(queue: ?*anyopaque) void;
     pub extern "c" fn qs_queue_set_wired_limit(queue: ?*anyopaque, limit_bytes: u64, out_prev_bytes: ?*u64) c_int;
     pub extern "c" fn qs_queue_resident_bytes(queue: ?*anyopaque) u64;
+    pub extern "c" fn qs_queue_tracked_bytes(queue: ?*anyopaque) u64;
     pub extern "c" fn qs_queue_wired_limit_bytes(queue: ?*anyopaque) u64;
     pub extern "c" fn qs_queue_residency_set_count(queue: ?*anyopaque) u32;
     pub extern "c" fn qs_queue_set_max_bytes_per_set_for_test(queue: ?*anyopaque, max_bytes_per_set: u64) void;
@@ -340,6 +341,13 @@ pub fn setWiredLimit(stream_raw: *anyopaque, limit_bytes: u64) Error!u64 {
 pub fn residentBytes(stream_raw: *anyopaque) u64 {
     if (comptime is_macos) {
         return c.qs_queue_resident_bytes(stream_raw);
+    }
+    return 0;
+}
+
+pub fn trackedBytes(stream_raw: *anyopaque) u64 {
+    if (comptime is_macos) {
+        return c.qs_queue_tracked_bytes(stream_raw);
     }
     return 0;
 }

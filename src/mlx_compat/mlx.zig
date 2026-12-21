@@ -505,7 +505,6 @@ fn resolveDirectEarlyKick() u32 {
 
 var g_concurrent_override: std.atomic.Value(i8) = .init(-1);
 var g_concurrent_env: std.atomic.Value(i8) = .init(-1);
-var g_weight_residency_env: std.atomic.Value(i8) = .init(-1);
 var g_multi_stream_env: std.atomic.Value(i8) = .init(-1);
 var g_untracked_env: std.atomic.Value(i8) = .init(-1);
 var g_unretained_cb_env: std.atomic.Value(i8) = .init(-1);
@@ -568,16 +567,10 @@ pub fn parseBoolEnvDefaultTrue(raw: ?[]const u8) bool {
     return true;
 }
 
-/// Returns whether lazy GPU residency wiring for `.managed_payload` (mmap weights) and `.owned_buf`
-/// buffers (`<= WEIGHT_RESIDENCY_MAX_BYTES`) is enabled (default ON; opt-out via
-/// `QUICKSILVER_WEIGHT_RESIDENCY=0`/`false`/`off`).
+/// GPU residency wiring for `.owned_buf` and owned `.managed_payload` buffers is unconditional
+/// (no opt-out env switch may leave weights unwired on SSD/pageable RAM).
 pub fn isWeightResidencyEnabled() bool {
-    const cached = g_weight_residency_env.load(.acquire);
-    if (cached >= 0) return cached != 0;
-    const raw: ?[]const u8 = if (std.c.getenv("QUICKSILVER_WEIGHT_RESIDENCY")) |p| std.mem.span(p) else null;
-    const enabled = parseBoolEnvDefaultTrue(raw);
-    g_weight_residency_env.store(if (enabled) 1 else 0, .release);
-    return enabled;
+    return true;
 }
 
 /// Test/diagnostic override for `MTLDispatchTypeConcurrent` encoders (`null` restores env default ON).
@@ -2452,14 +2445,14 @@ pub const ArrayBox = struct {
         return false;
     }
 
-    /// Lazily wires `.owned_buf` (Quicksilver GPU-allocated `newBufferWithLength`) and owned
+    /// Registers `.owned_buf` (Quicksilver GPU-allocated `newBufferWithLength`) and owned
     /// `.managed_payload` (`mlx_array_new_data_managed_payload` `newBufferWithBytesNoCopy`, e.g.
-    /// held Engram tables) buffers into the queue's multi-set `MTLResidencySet`s on first GPU
-    /// touch (bounded by `wired_limit_bytes <= recommendedMaxWorkingSetSize`, mirroring Apple MLX).
+    /// held Engram tables) buffers into the queue's multi-set `MTLResidencySet`s unconditionally
+    /// at creation time (bounded by `wired_limit_bytes <= recommendedMaxWorkingSetSize`, mirroring
+    /// Apple MLX `mlx-metal-wire-user-buffers.patch`).
     /// Shared/host-only `mmap` views (`m.wrapped_raw == null`) are never auto-wired.
     fn ensureGpuResident(self: *ArrayBox) void {
         if (self.resident_rt.load(.acquire) != null) return;
-        if (!isWeightResidencyEnabled()) return;
         switch (self.storage) {
             .owned_buf => |b| {
                 const rt = g_rt.load(.acquire) orelse return;
@@ -2945,6 +2938,9 @@ fn allocExactOwnedBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
         .storage = .{ .owned_buf = buf },
     };
     box.syncStridesU();
+    // Unconditional registration at allocation time (one owner: every GPU weight buffer is tracked
+    // in MTLResidencySet from creation, never waiting for a DSpark warm-up or first GPU touch).
+    box.ensureGpuResident();
     return box;
 }
 
@@ -5569,6 +5565,10 @@ pub fn mlx_array_new_data_managed_payload(
     };
     if (nb > 0) noteAllocBytes(nb);
     box.syncStridesU();
+    // Unconditional registration at wrap time (matches Stock MLX mlx-metal-wire-user-buffers.patch):
+    // held no-copy GPU buffers (e.g. 113.7 GB Engram tables) are tracked in MTLResidencySet from
+    // creation, independent of warmup/spec-decode.
+    box.ensureGpuResident();
     return arrFromBox(box);
 }
 
@@ -5639,6 +5639,10 @@ pub fn qsArrayFromSharedBuffer(
     };
     if (nb > 0) noteAllocBytes(nb);
     box.syncStridesU();
+    // Unconditional registration at wrap time (matches Stock MLX mlx-metal-wire-user-buffers.patch):
+    // held no-copy GPU buffers (e.g. 113.7 GB Engram tables) are tracked in MTLResidencySet from
+    // creation, independent of warmup/spec-decode.
+    box.ensureGpuResident();
     return arrFromBox(box);
 }
 
@@ -8004,9 +8008,6 @@ pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s:
         else
             allocHostBox(out_dims[0 .. nd + 1], dt) catch return -1;
         defer out.release();
-        if (use_exact_owned) {
-            out.ensureGpuResident();
-        }
         const dst_ptr = out.tensor.host_ptr orelse break :blk_fast;
         if (part_bytes > 0) {
             const items = vec.items.items;

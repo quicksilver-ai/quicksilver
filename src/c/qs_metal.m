@@ -192,6 +192,7 @@ typedef struct QsQueueState {
     uint64_t max_bytes_per_set;  // per-set cap (default 5% of recommended_ws, min 64 MiB; 0 = single set)
     uint64_t wired_limit_bytes;  // total wired budget (default 95% of recommended_ws; resizable via mlx_set_wired_limit)
     uint64_t resident_bytes;     // total bytes currently wired across all sets
+    uint64_t tracked_bytes;      // total bytes tracked (wired + unwired QS_NO_SET entries)
 } QsQueueState;
 
 static inline size_t qs_ptr_hash(void* p) {
@@ -295,8 +296,7 @@ static uint64_t resolve_default_wired_limit(uint64_t recommended_ws) {
     if (env == NULL || env[0] == '\0') return def_lim;
     char* end = NULL;
     long long mb = strtoll(env, &end, 10);
-    if (end == env) return def_lim;
-    if (mb <= 0) return 0;
+    if (end == env || mb <= 0) return def_lim;
     // Overflow-safe MiB clamp against recommended_ws.
     if ((uint64_t)mb >= (recommended_ws >> 20)) return recommended_ws;
     uint64_t req = (uint64_t)mb << 20;
@@ -498,9 +498,8 @@ QS_HIDDEN void* qs_queue_create(void* dev) {
         st->max_bytes_per_set = resolve_max_bytes_per_set(st->recommended_ws);
         st->wired_limit_bytes = resolve_default_wired_limit(st->recommended_ws);
 
-        const char* rset_env = getenv("QUICKSILVER_RESIDENCY_SET");
-        int rset_enabled = (rset_env != NULL && strcmp(rset_env, "0") == 0) ? 0 : 1;
-        if (rset_enabled && [d supportsFamily:MTLGPUFamilyMetal3]) {
+        // Unconditional Metal 3 residency sets on macOS 15+ (no env opt-out that leaves weights unwired).
+        if ([d supportsFamily:MTLGPUFamilyMetal3]) {
             if (@available(macOS 15, *)) {
                 pthread_mutex_lock(&st->mu);
                 int ok = qs_add_residency_set_locked(st);
@@ -618,8 +617,9 @@ QS_HIDDEN void qs_queue_make_resident(void* queue, void* buf) {
                     int existed = 0;
                     QsResEntry* ent = qs_res_insert_locked(st, buf, blen, &existed);
                     if (ent != NULL && !existed) {
+                        st->tracked_bytes += blen;
                         // Stay within wired_limit_bytes. Excess allocations stay tracked (set_id = QS_NO_SET)
-                        // and are promoted automatically if mlx_set_wired_limit() raises the budget later.
+                        // and are promoted automatically on qs_queue_set_wired_limit() once room is available.
                         if (blen <= st->wired_limit_bytes && st->resident_bytes <= st->wired_limit_bytes - blen) {
                             qs_add_to_set_locked(st, ent);
                         }
@@ -648,6 +648,7 @@ QS_HIDDEN void qs_queue_evict_resident(void* queue, void* buf) {
                     if (existing->set_id != QS_NO_SET) {
                         qs_remove_from_set_locked(st, existing, 1);
                     }
+                    st->tracked_bytes = (st->tracked_bytes >= existing->len) ? (st->tracked_bytes - existing->len) : 0;
                     existing->buf = QS_RES_TOMBSTONE;
                     existing->len = 0;
                     existing->refs = 0;
@@ -712,27 +713,30 @@ QS_HIDDEN int qs_queue_set_wired_limit(void* queue, uint64_t limit_bytes, uint64
     }
     uint64_t prev = st->wired_limit_bytes;
     if (out_prev_bytes) *out_prev_bytes = prev;
-    if (st->rset_enabled && limit_bytes != prev) {
+    if (st->rset_enabled) {
         st->wired_limit_bytes = limit_bytes;
-        if (st->resident_bytes < limit_bytes) {
-            // Budget grew: wire tracked allocations that now fit.
-            for (size_t i = 0; i < st->res_cap; i++) {
-                QsResEntry* ent = &st->res_entries[i];
-                if (ent->buf == NULL || ent->buf == QS_RES_TOMBSTONE) continue;
-                if (ent->set_id != QS_NO_SET) continue;
-                if (ent->len > limit_bytes || st->resident_bytes > limit_bytes - ent->len) continue;
-                qs_add_to_set_locked(st, ent);
-            }
-        } else if (st->resident_bytes > limit_bytes) {
-            // Budget shrank: evict wired allocations until resident_bytes <= limit_bytes.
-            for (size_t i = 0; i < st->res_cap; i++) {
-                if (st->resident_bytes <= limit_bytes) break;
-                QsResEntry* ent = &st->res_entries[i];
-                if (ent->buf == NULL || ent->buf == QS_RES_TOMBSTONE) continue;
-                if (ent->set_id == QS_NO_SET) continue;
-                qs_remove_from_set_locked(st, ent, 0);
+        if (limit_bytes != prev || st->resident_bytes < st->tracked_bytes) {
+            if (st->resident_bytes < limit_bytes) {
+                // Budget grew or previously-unwired entries now fit after frees: wire tracked allocations.
+                for (size_t i = 0; i < st->res_cap; i++) {
+                    QsResEntry* ent = &st->res_entries[i];
+                    if (ent->buf == NULL || ent->buf == QS_RES_TOMBSTONE) continue;
+                    if (ent->set_id != QS_NO_SET) continue;
+                    if (ent->len > limit_bytes || st->resident_bytes > limit_bytes - ent->len) continue;
+                    qs_add_to_set_locked(st, ent);
+                }
+            } else if (st->resident_bytes > limit_bytes) {
+                // Budget shrank: evict wired allocations until resident_bytes <= limit_bytes.
+                for (size_t i = 0; i < st->res_cap; i++) {
+                    if (st->resident_bytes <= limit_bytes) break;
+                    QsResEntry* ent = &st->res_entries[i];
+                    if (ent->buf == NULL || ent->buf == QS_RES_TOMBSTONE) continue;
+                    if (ent->set_id == QS_NO_SET) continue;
+                    qs_remove_from_set_locked(st, ent, 0);
+                }
             }
         }
+        // Always commit dirty sets (even when limit_bytes == prev) so load-end applyWiredPolicy guarantees residency.
         qs_commit_dirty_sets_locked(st);
     } else {
         st->wired_limit_bytes = limit_bytes;
@@ -746,6 +750,15 @@ QS_HIDDEN uint64_t qs_queue_resident_bytes(void* queue) {
     QsQueueState* st = (QsQueueState*)queue;
     pthread_mutex_lock(&st->mu);
     uint64_t v = st->resident_bytes;
+    pthread_mutex_unlock(&st->mu);
+    return v;
+}
+
+QS_HIDDEN uint64_t qs_queue_tracked_bytes(void* queue) {
+    if (queue == NULL) return 0;
+    QsQueueState* st = (QsQueueState*)queue;
+    pthread_mutex_lock(&st->mu);
+    uint64_t v = st->tracked_bytes;
     pthread_mutex_unlock(&st->mu);
     return v;
 }

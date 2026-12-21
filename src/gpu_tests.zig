@@ -5811,3 +5811,90 @@ test "wave34: argmax NaN total order, +-0.0 argsort stability, and 3D dynamic Ro
         }
     }
 }
+
+test "unconditional residency: owned_buf + managed_payload registered at creation and promoted on setWiredLimit(same)" {
+    const m = qs.mlx;
+    try m.initBackend(.metal);
+    const ctx = try m.getContext();
+    if (ctx.dev.info.backend != .metal or ctx.residencySetCount() == 0) return error.SkipZigTest;
+
+    const mib: usize = 1024 * 1024;
+    const base_res = ctx.residentBytes();
+    const base_tracked = ctx.trackedBytes();
+    try std.testing.expectEqual(base_tracked, base_res);
+
+    // 1. Large >=64 KiB mlx_array_new_data (.owned_buf, e.g. stored HINT8 trunk / dense weights):
+    //    MUST be registered in MTLResidencySet immediately at creation with ZERO GPU dispatch.
+    const owned_len = 2 * mib;
+    const host_owned = try std.testing.allocator.alloc(u8, owned_len);
+    defer std.testing.allocator.free(host_owned);
+    @memset(host_owned, 0x2a);
+    const owned_arr = m.mlx_array_new_data(host_owned.ptr, &[_]c_int{@intCast(owned_len)}, 1, .uint8);
+    try std.testing.expect(owned_arr.ctx != null);
+    defer _ = m.mlx_array_free(owned_arr);
+
+    const after_owned_res = ctx.residentBytes();
+    const after_owned_tracked = ctx.trackedBytes();
+    try std.testing.expect(after_owned_res >= base_res + owned_len);
+    try std.testing.expectEqual(after_owned_tracked, after_owned_res);
+
+    // 2. Managed no-copy host buffer (.managed_payload, e.g. 113.7 GB held Engram tables):
+    //    MUST be registered in MTLResidencySet immediately at wrap time with ZERO GPU dispatch.
+    const page = std.heap.pageSize();
+    const managed_len = std.mem.alignForward(usize, 2 * mib, page);
+    const mem = try std.posix.mmap(
+        null,
+        managed_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(mem);
+    @memset(mem, 0x55);
+    const NoopDtor = struct {
+        fn release(_: ?*anyopaque) callconv(.c) void {}
+    };
+    const managed_arr = m.mlx_array_new_data_managed_payload(
+        mem.ptr,
+        &[_]c_int{ @intCast(managed_len / 4096), 4096 },
+        2,
+        .uint8,
+        null,
+        &NoopDtor.release,
+    );
+    try std.testing.expect(managed_arr.ctx != null);
+    defer _ = m.mlx_array_free(managed_arr);
+
+    const after_managed_res = ctx.residentBytes();
+    const after_managed_tracked = ctx.trackedBytes();
+    try std.testing.expect(after_managed_res >= after_owned_res + managed_len);
+    try std.testing.expectEqual(after_managed_tracked, after_managed_res);
+
+    // 3. Transient overflow into QS_NO_SET followed by free + setWiredLimit(SAME limit):
+    //    MUST promote QS_NO_SET entries even when limit_bytes == prev!
+    const orig_lim = ctx.wiredLimitBytes();
+    defer _ = ctx.setWiredLimit(orig_lim) catch {};
+
+    // Cap wired limit tightly so a 2 MiB transient + 2 MiB second buffer forces second into QS_NO_SET.
+    const tight_lim = after_managed_res + 2 * mib + page;
+    _ = try ctx.setWiredLimit(tight_lim);
+    var b_tmp = try ctx.allocBuffer(2 * mib);
+    ctx.makeBufferResident(b_tmp.raw);
+    var b_overflow = try ctx.allocBuffer(2 * mib);
+    defer {
+        ctx.evictBufferResident(b_overflow.raw);
+        b_overflow.deinit();
+    }
+    ctx.makeBufferResident(b_overflow.raw);
+    // b_overflow must be tracked but NOT yet wired (shortfall > 0).
+    try std.testing.expect(ctx.trackedBytes() > ctx.residentBytes());
+
+    // Free b_tmp so room opens up, then re-apply the EXACT SAME wired limit.
+    ctx.evictBufferResident(b_tmp.raw);
+    b_tmp.deinit();
+    _ = try ctx.setWiredLimit(tight_lim);
+    // b_overflow must now be promoted and residentBytes == trackedBytes!
+    try std.testing.expectEqual(ctx.trackedBytes(), ctx.residentBytes());
+}
+

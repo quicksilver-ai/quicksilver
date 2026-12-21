@@ -47,6 +47,7 @@ QS_HIDDEN void qs_queue_commit_residency(void* queue);
 QS_HIDDEN void qs_queue_prepare_commit(void* queue);
 QS_HIDDEN int qs_queue_set_wired_limit(void* queue, uint64_t limit_bytes, uint64_t* out_prev_bytes);
 QS_HIDDEN uint64_t qs_queue_resident_bytes(void* queue);
+QS_HIDDEN uint64_t qs_queue_tracked_bytes(void* queue);
 QS_HIDDEN uint64_t qs_queue_wired_limit_bytes(void* queue);
 QS_HIDDEN uint32_t qs_queue_residency_set_count(void* queue);
 QS_HIDDEN void qs_queue_set_max_bytes_per_set_for_test(void* queue, uint64_t max_bytes_per_set);
