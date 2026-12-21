@@ -3776,3 +3776,7 @@ test "quickformats.layout: Phase 2 config.json arms emit exact expected Encoding
         }
     }
 }
+
+comptime {
+    _ = @import("codec_edge_red_tests.zig");
+}

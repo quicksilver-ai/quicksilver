@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Compiled-in SHA-256 candidate allowlist for chat templates (D4).
+//! Compiled-in SHA-256 allowlist for chat templates (D4).
 //!
 //! Only templates whose raw UTF-8 SHA-256 digest appears here are accepted by `qt_tpl_open`.
-//! Entries in this table are allowlist candidates whose byte-for-byte parity against pinned
-//! HuggingFace `transformers.apply_chat_template` and 100% reachable branch coverage are
-//! proven by the golden verification suite (PR 3). Production callers (`quickserve`) must
-//! not enable this allowlist until PR 3 lands.
+//! Each entry is verified byte-for-byte against pinned HuggingFace `transformers.apply_chat_template`
+//! with 100% reachable branch coverage by `scripts/quicktok/gen_golden.py` and replayed through
+//! the Zig wrapper by `zig build quicktok-golden-test`.
 
 use sha2::{Digest, Sha256};
 
@@ -57,6 +56,35 @@ pub fn sha256_hex(bytes: &[u8]) -> [u8; 64] {
     out
 }
 
+pub fn is_valid_sha256_hex(bytes: &[u8]) -> bool {
+    bytes.len() == 64 && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub fn is_allowlisted(hex: &[u8; 64]) -> bool {
     ALLOWLIST.iter().any(|entry| entry.sha256_hex.as_bytes() == hex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn allowlist_entries_are_nonempty_valid_and_unique() {
+        assert!(!ALLOWLIST.is_empty(), "ALLOWLIST must not be empty");
+        let mut seen = HashSet::new();
+        for entry in ALLOWLIST {
+            assert!(
+                is_valid_sha256_hex(entry.sha256_hex.as_bytes()),
+                "invalid sha256_hex for {}: {:?}",
+                entry.id,
+                entry.sha256_hex
+            );
+            assert!(
+                seen.insert(entry.sha256_hex),
+                "duplicate sha256_hex in ALLOWLIST: {}",
+                entry.sha256_hex
+            );
+        }
+    }
 }

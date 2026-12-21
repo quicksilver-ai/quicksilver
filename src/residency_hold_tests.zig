@@ -246,7 +246,7 @@ const FakeBackend = struct {
     fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {}
     fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {}
     fn kernelCompile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) Error!hal.CompiledKernel {
-        return .{ .raw = @ptrFromInt(0x3000), .max_threads_per_block = 256, .warp_size = 32 };
+        return .{ .raw = @ptrFromInt(0x3000), .max_threads_per_block = 256, .warp_size = 32, .static_tg_memory_bytes = null };
     }
     fn kernelRelease(_: *anyopaque) void {}
     fn eventCreate(_: *anyopaque) Error!*anyopaque {
@@ -816,6 +816,7 @@ test "residency #528: Debug verify_graph refuses unheld buffer at commit and acc
             .raw = @ptrFromInt(0x7777),
             .max_tg_threads = 256,
             .simd_width = 32,
+            .static_tg_memory_bytes = null,
             .math_mode = .fast,
         };
         var cmd = graph.beginCmd();
@@ -1113,7 +1114,7 @@ test "residency #528: Context.deinit waits for pending handler before freeing wr
             noteFree(&kernel_freed);
         }
         fn kernelCompile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.types.MathMode) Error!hal.CompiledKernel {
-            return .{ .raw = @ptrFromInt(0x7001), .max_threads_per_block = 256, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x7001), .max_threads_per_block = 256, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn cmdBegin(_: *anyopaque, _: bool) Error!*anyopaque {
             const fcb = std.heap.c_allocator.create(FakeCb) catch return Error.OutOfMemory;
@@ -2933,14 +2934,10 @@ test "residency rev3.0 T4 (G016): user session (.idle) acquiring X's class while
     try std.testing.expectEqual(@as(u32, 1), pb_x.buf.ownerHold().?.openCount());
     try std.testing.expectEqual(@as(u32, 0), pb_x.buf.ownerHold().?.foreignCount());
 
-    // User session uses condition (b) (`.idle`: `acquireForGpu` / `acquireForGpuAvoiding`).
+    // User session uses condition (b) (`.idle`: `acquireForGpu`).
     const pb_sess = try pool.acquireForGpu(4096);
     try std.testing.expect(pb_sess.buf.raw != x_raw);
     pool.release(pb_sess);
-
-    const pb_sess_av = try pool.acquireForGpuAvoiding(4096, &.{}, &.{});
-    try std.testing.expect(pb_sess_av.buf.raw != x_raw);
-    pool.release(pb_sess_av);
 
     enc.end();
     cb_tl.release();
@@ -4561,8 +4558,11 @@ test "B18: completion trampoline fired twice panics in every build mode (includi
 
         const hfn = raw_cb.handler_fn orelse posix._exit(6);
         const hctx = raw_cb.handler_ctx;
-        // 1st fire: valid completion.
+        // 1st fire: valid completion. Write marker after it returns so parent distinguishes
+        // an early first-fire panic from the required second-fire panic (#918).
         hfn(hctx, 0);
+        const marker = "B18_FIRST_FIRE_OK\n";
+        _ = std.c.write(2, marker.ptr, marker.len);
         // 2nd fire: MUST hard-panic in every build mode (including ReleaseFast).
         hfn(hctx, 0);
         posix._exit(0);
@@ -4584,5 +4584,7 @@ test "B18: completion trampoline fired twice panics in every build mode (includi
     const exited_zero = std.c.W.IFEXITED(ustatus) and std.c.W.EXITSTATUS(ustatus) == 0;
     try std.testing.expect(!exited_zero);
     const stderr_text = err_buf[0..total];
-    try std.testing.expect(std.mem.indexOf(u8, stderr_text, "completion trampoline") != null);
+    const marker_pos = std.mem.indexOf(u8, stderr_text, "B18_FIRST_FIRE_OK") orelse return error.TestUnexpectedResult;
+    const panic_pos = std.mem.indexOf(u8, stderr_text, "completion trampoline") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(marker_pos < panic_pos);
 }

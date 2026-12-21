@@ -256,7 +256,7 @@ pub fn runScriptWithOverridesAndObserver(
         .device = explicit_device,
     }, run_env.target, cwd_path);
     defer decl.deinit(allocator);
-    var target = try recipe.resolveDeclarationWithIoAlloc(allocator, io, &decl);
+    var target = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, run_env.home.home, m);
     defer target.deinit(allocator);
     return runScriptImpl(
         allocator,

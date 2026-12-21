@@ -62,7 +62,7 @@ fn c(id: []const u8, case: Case) Row {
 const rows = [_]Row{
     // quantize
     c("Q2 bits < 0", .{ .op = .quantize, .bits = -4 }),
-    c("Q3 bits 3 (quantize packs 2/4/8 only)", .{ .op = .quantize, .bits = 3 }),
+    .{ .id = "Q3 bits 3/5/6 x gs 32/64/128 pack stock's bitstream", .func = quantizeBits356 },
     c("Q4 bits 7", .{ .op = .quantize, .bits = 7 }),
     c("Q5 group_size < 0", .{ .op = .quantize, .gs = -64 }),
     c("Q6 group_size 0", .{ .op = .quantize, .gs = 0 }),
@@ -615,41 +615,85 @@ fn roundTo(v: f64, dt: m.mlx_dtype) f64 {
 
 // ── Rows that are not one call ──────────────────────────────────────────────
 
-/// Quantize then dequantize returns w exactly when every group spans 0 to 2^bits - 1 steps of
-/// 1/4: stock's affine quantize then picks scale -1/4 and bias max, so no rounding happens.
 fn quantizeRoundTrip(s: m.mlx_stream) !void {
+    return quantizeKnownAnswer(s, &.{ 2, 4, 8 });
+}
+
+fn quantizeBits356(s: m.mlx_stream) !void {
+    return quantizeKnownAnswer(s, &.{ 3, 5, 6 });
+}
+
+/// Quantize then dequantize returns w exactly when every group spans 0 to 2^bits - 1 steps of
+/// 1/4: stock's affine quantize then picks scale -1/4 and bias max, stores value c / 4 as code
+/// 2^bits - 1 - c, and no rounding happens. For f32 and bf16 w at each width and group size the
+/// row checks the codes word for word against Problem.packWords (stock's contiguous LSB-first
+/// bitstream), the exact scales and biases, and the round trip. At 3, 5 and 6 bits the first code
+/// of each group that crosses a word boundary is pinned to 2^bits - 1, so both words hold its bits.
+fn quantizeKnownAnswer(s: m.mlx_stream, widths: []const c_int) !void {
     const none = m.mlx_array_new();
-    for ([_]c_int{ 2, 4, 8 }) |b| for ([_]c_int{ 32, 64, 128 }) |g| {
-        const shape = [_]c_int{ 4, 128 };
-        const nbins: u32 = (@as(u32, 1) << @intCast(b)) - 1;
+    const R = 4;
+    const K = 128;
+    const shape = [_]c_int{ R, K };
+    for ([_]m.mlx_dtype{ .float32, .bfloat16 }) |dt| for (widths) |b| for ([_]c_int{ 32, 64, 128 }) |g| {
+        const nbits: u32 = @intCast(b);
+        const gsz: usize = @intCast(g);
+        const nbins: u32 = (@as(u32, 1) << @intCast(nbits)) - 1;
+        const straddle: ?usize = for (0..32) |k| {
+            if (k * nbits % 32 + nbits > 32) break k;
+        } else null;
+        const pinned = straddle orelse gsz; // gsz: no code to pin
         var prng = std.Random.DefaultPrng.init(@intCast(b * 1000 + g));
-        const vals = alloc.alloc(f64, 4 * 128) catch @panic("oom");
-        for (vals, 0..) |*v, i| {
-            const code: u32 = switch (i % @as(usize, @intCast(g))) {
-                0 => 0,
-                1 => nbins,
-                else => prng.random().uintAtMost(u32, nbins),
-            };
-            v.* = @as(f64, @floatFromInt(code)) * 0.25;
+        const vals = alloc.alloc(f64, R * K) catch @panic("oom");
+        const codes = alloc.alloc(u32, R * K) catch @panic("oom");
+        for (vals, codes, 0..) |*v, *q, i| {
+            const at = i % gsz;
+            const c_val: u32 = if (at == 0 or at == pinned) 0 else if (at == 1) nbins else prng.random().uintAtMost(u32, nbins);
+            v.* = @as(f64, @floatFromInt(c_val)) * 0.25;
+            q.* = nbins - c_val;
         }
-        const w = newArray(.float32, &shape, vals);
-        var vec = m.mlx_vector_array_new();
         const gs = m.mlx_optional_int.some(g);
         const bits = m.mlx_optional_int.some(b);
-        if (m.mlx_quantize(&vec, w, gs, bits, "affine", none, s) != 0) return fail("quantize b{d} gs{d} refused", .{ b, g });
+        var vec = m.mlx_vector_array_new();
+        if (m.mlx_quantize(&vec, newArray(dt, &shape, vals), gs, bits, "affine", none, s) != 0) {
+            var err_buf: [512]u8 = undefined;
+            return fail("{t} b{d} gs{d}: quantize refused: {s}", .{ dt, b, g, m.takeError(&err_buf) orelse "(no diagnostic)" });
+        }
         var wq = m.mlx_array_new();
         var sc = m.mlx_array_new();
         var bi = m.mlx_array_new();
         _ = m.mlx_vector_array_get(&wq, vec, 0);
         _ = m.mlx_vector_array_get(&sc, vec, 1);
         _ = m.mlx_vector_array_get(&bi, vec, 2);
+        if (m.mlx_array_eval(wq) != 0 or m.mlx_array_eval(sc) != 0 or m.mlx_array_eval(bi) != 0) return fail("eval failed", .{});
+
+        var no_sb = [_]f64{};
+        const p: Problem = .{ .bits = nbits, .gs = gsz, .rows = R, .K = K, .codes = codes, .scales = &no_sb, .biases = &no_sb };
+        const want_words = p.packWords();
+        if (m.mlx_array_dtype(wq) != .uint32 or m.mlx_array_size(wq) != want_words.len) return fail("{t} b{d} gs{d}: w_q is {t} of {d} words, want uint32 of {d}", .{ dt, b, g, m.mlx_array_dtype(wq), m.mlx_array_size(wq), want_words.len });
+        const words = m.mlx_array_data_uint32(wq).?[0..want_words.len];
+        for (words, want_words, 0..) |got, want, i| {
+            if (got != want) return fail("{t} b{d} gs{d} word {d}: 0x{x:0>8}, stock's bitstream 0x{x:0>8}", .{ dt, b, g, i, got, want });
+        }
+        if (straddle) |k| {
+            const bit = k * nbits;
+            const off: u5 = @intCast(bit % 32);
+            const q = ((words[bit / 32] >> off) | (words[bit / 32 + 1] << @intCast(32 - @as(u32, off)))) & nbins;
+            if (q != nbins) return fail("{t} b{d} gs{d}: code {d} across words {d} and {d} reads {d}, want {d}", .{ dt, b, g, k, bit / 32, bit / 32 + 1, q, nbins });
+        }
+        const n_groups = R * K / gsz;
+        if (m.mlx_array_dtype(sc) != dt or m.mlx_array_dtype(bi) != dt or m.mlx_array_size(sc) != n_groups or m.mlx_array_size(bi) != n_groups) return fail("{t} b{d} gs{d}: scales/biases are not {t} of {d}", .{ dt, b, g, dt, n_groups });
+        for (0..n_groups) |i| {
+            const want_b = @as(f64, @floatFromInt(nbins)) * 0.25;
+            if (readAt(sc, dt, i) != -0.25 or readAt(bi, dt, i) != want_b) return fail("{t} b{d} gs{d} group {d}: scale {d} bias {d}, want -0.25 and {d}", .{ dt, b, g, i, readAt(sc, dt, i), readAt(bi, dt, i), want_b });
+        }
+
         var deq = m.mlx_array_new();
-        if (m.mlx_dequantize(&deq, wq, sc, bi, gs, bits, "affine", none, m.mlx_optional_dtype.none(), s) != 0) return fail("dequantize b{d} gs{d} refused", .{ b, g });
+        if (m.mlx_dequantize(&deq, wq, sc, bi, gs, bits, "affine", none, m.mlx_optional_dtype.none(), s) != 0) return fail("{t} b{d} gs{d}: dequantize refused", .{ dt, b, g });
         if (m.mlx_array_eval(deq) != 0) return fail("eval failed", .{});
-        if (m.mlx_array_dtype(deq) != .float32) return fail("b{d} gs{d}: dtype {t}, want float32", .{ b, g, m.mlx_array_dtype(deq) });
-        const got = m.mlx_array_data_float32(deq).?;
-        for (0..4 * 128) |i| {
-            if (got[i] != vals[i]) return fail("b{d} gs{d} element {d}: {d}, want {d}", .{ b, g, i, got[i], vals[i] });
+        if (m.mlx_array_dtype(deq) != dt) return fail("{t} b{d} gs{d}: dequantize gives {t}", .{ dt, b, g, m.mlx_array_dtype(deq) });
+        for (vals, 0..) |want, i| {
+            const got = readAt(deq, dt, i);
+            if (got != want) return fail("{t} b{d} gs{d} element {d}: {d}, want {d}", .{ dt, b, g, i, got, want });
         }
     };
 }

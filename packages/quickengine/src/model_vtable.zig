@@ -264,21 +264,20 @@ pub var global_registry: ModelRegistry = .{};
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
 
-const testing = std.testing;
 
 test "model_vtable: QsLogitsView converts f32 and f16 cleanly" {
     const src32 = [_]f32{ 1.25, -2.5, 0.0, 42.0 };
     var dst: [4]f32 = undefined;
     const out32 = try QsLogitsView.fromF32(&src32).copyToF32(&dst);
-    try testing.expectEqualSlices(f32, &src32, out32);
+    try std.testing.expectEqualSlices(f32, &src32, out32);
 
     const src16 = [_]f16{ 1.5, -0.5, 3.0, 0.25 };
     const out16 = try QsLogitsView.fromF16(&src16).copyToF32(&dst);
-    try testing.expectEqualSlices(f32, &.{ 1.5, -0.5, 3.0, 0.25 }, out16);
+    try std.testing.expectEqualSlices(f32, &.{ 1.5, -0.5, 3.0, 0.25 }, out16);
 
-    try testing.expectError(error.InvalidLogits, (QsLogitsView{}).copyToF32(&dst));
+    try std.testing.expectError(error.InvalidLogits, (QsLogitsView{}).copyToF32(&dst));
     var small: [2]f32 = undefined;
-    try testing.expectError(error.BufferTooSmall, QsLogitsView.fromF32(&src32).copyToF32(&small));
+    try std.testing.expectError(error.BufferTooSmall, QsLogitsView.fromF32(&src32).copyToF32(&small));
 }
 
 test "model_vtable: registry register, copy-on-register, probe, and duplicate rejection" {
@@ -331,46 +330,46 @@ test "model_vtable: registry register, copy-on-register, probe, and duplicate re
 
     var reg: ModelRegistry = .{};
     var v: abi.Verdict = .{};
-    try testing.expect(reg.findForProbe(abi.Str.of("/models/dummy"), .{}, &v) == null);
-    try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
+    try std.testing.expect(reg.findForProbe(abi.Str.of("/models/dummy"), .{}, &v) == null);
+    try std.testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
 
     var oversized_vt = Dummy.vt;
     oversized_vt.size = @sizeOf(QsModelVtable) + 64;
     try reg.register(&oversized_vt);
-    try testing.expectEqual(@as(usize, 1), reg.count());
-    try testing.expectError(error.AlreadyRegistered, reg.register(&Dummy.vt));
+    try std.testing.expectEqual(@as(usize, 1), reg.count());
+    try std.testing.expectError(error.AlreadyRegistered, reg.register(&Dummy.vt));
 
     var v1_vt = Dummy.vt;
     v1_vt.version = 1;
     v1_vt.name = abi.Str.of("dummy-v1");
-    try testing.expect(!v1_vt.validate());
-    try testing.expectError(error.InvalidVtable, reg.register(&v1_vt));
+    try std.testing.expect(!v1_vt.validate());
+    try std.testing.expectError(error.InvalidVtable, reg.register(&v1_vt));
 
     var null_ptr_vt = Dummy.vt;
     null_ptr_vt.name = .{ .ptr = null, .len = 5 };
-    try testing.expect(!null_ptr_vt.validate());
-    try testing.expectError(error.InvalidVtable, reg.register(&null_ptr_vt));
+    try std.testing.expect(!null_ptr_vt.validate());
+    try std.testing.expectError(error.InvalidVtable, reg.register(&null_ptr_vt));
 
     var null_version_vt = Dummy.vt;
     null_version_vt.model_version = .{ .ptr = null, .len = 3 };
-    try testing.expect(!null_version_vt.validate());
-    try testing.expectError(error.InvalidVtable, reg.register(&null_version_vt));
+    try std.testing.expect(!null_version_vt.validate());
+    try std.testing.expectError(error.InvalidVtable, reg.register(&null_version_vt));
 
     // The registry owns its copy: the found vtable points into `reg.slots`, its strings
     // point into the per-slot byte arrays, and `size` is normalised to the known ABI size.
     const found = reg.findForProbe(abi.Str.of("/models/dummy"), .{}, &v) orelse return error.TestUnexpectedResult;
-    try testing.expect(v.isOk());
-    try testing.expect(found != &Dummy.vt);
-    try testing.expect(found == &reg.slots[0]);
-    try testing.expectEqual(@sizeOf(QsModelVtable), found.size);
-    try testing.expectEqualStrings("dummy-test", abi.items(u8, found.name));
-    try testing.expectEqualStrings("0.1.0", abi.items(u8, found.model_version));
-    try testing.expect(@intFromPtr(found.name.ptr) == @intFromPtr(&reg.name_bufs[0]));
-    try testing.expect(@intFromPtr(found.model_version.ptr) == @intFromPtr(&reg.version_bufs[0]));
+    try std.testing.expect(v.isOk());
+    try std.testing.expect(found != &Dummy.vt);
+    try std.testing.expect(found == &reg.slots[0]);
+    try std.testing.expectEqual(@sizeOf(QsModelVtable), found.size);
+    try std.testing.expectEqualStrings("dummy-test", abi.items(u8, found.name));
+    try std.testing.expectEqualStrings("0.1.0", abi.items(u8, found.model_version));
+    try std.testing.expect(@intFromPtr(found.name.ptr) == @intFromPtr(&reg.name_bufs[0]));
+    try std.testing.expect(@intFromPtr(found.model_version.ptr) == @intFromPtr(&reg.version_bufs[0]));
 
     const miss = reg.findForProbe(abi.Str.of("/models/other"), .{}, &v);
-    try testing.expect(miss == null);
-    try testing.expectEqualStrings("not dummy", abi.items(u8, v.why));
+    try std.testing.expect(miss == null);
+    try std.testing.expectEqualStrings("not dummy", abi.items(u8, v.why));
 }
 
 test "model_vtable: registry copies empty model_version and refuses overlong strings" {
@@ -424,18 +423,18 @@ test "model_vtable: registry copies empty model_version and refuses overlong str
 
     try reg.register(&Dummy.base);
     const found = reg.findForProbe(abi.Str.of("any"), .{}, &v) orelse return error.TestUnexpectedResult;
-    try testing.expect(found.model_version.ptr == null and found.model_version.len == 0);
+    try std.testing.expect(found.model_version.ptr == null and found.model_version.len == 0);
 
     const long_name: [max_slot_str_bytes + 1]u8 = @splat('n');
     var long_name_vt = Dummy.base;
     long_name_vt.name = abi.Str.of(&long_name);
-    try testing.expectError(error.InvalidVtable, reg.register(&long_name_vt));
+    try std.testing.expectError(error.InvalidVtable, reg.register(&long_name_vt));
 
     const long_version: [max_slot_str_bytes + 1]u8 = @splat('v');
     var long_version_vt = Dummy.base;
     long_version_vt.name = abi.Str.of("dummy-long-version");
     long_version_vt.model_version = abi.Str.of(&long_version);
-    try testing.expectError(error.InvalidVtable, reg.register(&long_version_vt));
+    try std.testing.expectError(error.InvalidVtable, reg.register(&long_version_vt));
 
-    try testing.expectEqual(@as(usize, 1), reg.count());
+    try std.testing.expectEqual(@as(usize, 1), reg.count());
 }

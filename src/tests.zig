@@ -201,11 +201,13 @@ test "replay: command recording, inline bytes pool, and patch slot bounds" {
     var g = qs.ReplayGraph.init(std.testing.allocator);
     defer g.deinit();
 
+    const stub_vt = qs.backend.stubVTable(.metal);
     const dummy_pso: qs.Pipeline = .{
-        .vt = try qs.backend.defaultVTable(),
+        .vt = &stub_vt,
         .raw = @ptrFromInt(0x1234),
         .max_tg_threads = 1024,
         .simd_width = 32,
+        .static_tg_memory_bytes = null,
         .math_mode = .fast,
     };
     var b = g.beginCmd();
@@ -823,7 +825,7 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
         fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
         fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, mm: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
             last_math_mode = mm;
-            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn kernelRelease(_: *anyopaque) void {}
         fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
@@ -1087,6 +1089,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
     const ck = try (try qs.backend.getVTable(.hip)).kernelCompile(c_raw, .msl, "x", "fn", .fast);
     try std.testing.expectEqual(@as(usize, 0x710), @intFromPtr(ck.raw));
     try std.testing.expectEqual(@as(u32, 0), ck.warp_size);
+    try std.testing.expectEqual(@as(?u32, null), ck.static_tg_memory_bytes);
 }
 
 test "VL-E1 R12: backend discovery records failed plugin loads and refuses silent fallback" {
@@ -2559,7 +2562,7 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         env.set(.math_order, "precise");
 
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
-        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QUICKSILVER_MATH_ORDER") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.math_order)) != null);
         const total_after_first = env.counts[@backingInt(qs.qsenv.VarId.math_order)];
         try std.testing.expectEqual(@as(usize, 1), total_after_first);
 
@@ -2572,17 +2575,21 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         try std.testing.expectEqual(total_after_first, env.counts[@backingInt(qs.qsenv.VarId.math_order)]);
     }
 
-    // V1: bad QPK_SETTING_CUDA_RMS_THREADS fails at Memo load on every chip (including Apple Silicon).
-    {
+    // V1 + D3 bounds: bad QPK_SETTING_CUDA_RMS_THREADS (including out-of-bounds 16 and 512,
+    // and non-multiple-of-32) fails at Memo load on every chip and reports the TABLE bounds
+    // matching docs/ENVIRONMENT.md.
+    for ([_][]const u8{ "max:33", "max:16", "max:512" }) |bad_formula| {
         // B1: unloaded memo fails closed on loaded() / loadedRmsFormula() without reading env or falling back.
         var memo: qs.config.Memo = .{};
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
         var env: CountingEnv = .{};
-        env.set(.cuda_rms_threads, "max:33");
+        env.set(.cuda_rms_threads, bad_formula);
 
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
-        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QPK_SETTING_CUDA_RMS_THREADS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.cuda_rms_threads)) != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "32..=256") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "multiple of 32") != null);
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
     }
 
@@ -2595,13 +2602,15 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         var env: CountingEnv = .{};
         env.set(.warm_pool_mb, bad);
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
-        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QUICKSILVER_WARM_POOL_MB") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.warm_pool_mb)) != null);
     }
 
-    // §5.3: committed docs/ENVIRONMENT.md must match qsenv.formatDocs() byte for byte.
+    // §5.3 + D3: committed docs/ENVIRONMENT.md must match qsenv.formatDocs() byte for byte
+    // and include the comptime-generated QPK_SETTING_CUDA_RMS_THREADS bounds.
     const generated_docs = try qs.qsenv.formatDocs(std.testing.allocator);
     defer std.testing.allocator.free(generated_docs);
     try std.testing.expectEqualStrings(generated_docs, @embedFile("env_docs.md"));
+    try std.testing.expect(std.mem.indexOf(u8, generated_docs, "`32`..=`256`, multiple of `32`") != null);
 }
 
 test "ENV-O (#740): registry reads QUICKSILVER_BACKEND_PATH directly from config.zig" {
@@ -2809,7 +2818,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
         fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
         fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
         fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
-            return .{ .raw = @ptrFromInt(0x1200), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x1200), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn kernelRelease(_: *anyopaque) void {}
         fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
@@ -3525,15 +3534,21 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
     try std.testing.expectEqualSlices(i32, &.{4}, v1_ro.seq_lens);
     try std.testing.expectEqual(@as(u32, 4), v1_ro.entries[0].start_pos);
 
+    // Area 6 ruling (Rev 2.8 §4.2): writing bind (append > 0) is refused with `ActiveLease` while
+    // any tail lease on `h1` is non-terminal (`l1` or `l1_ro`), then succeeds once terminal.
     const t1_more = [_]i32{ 5, 6 };
+    try std.testing.expectError(kv.Error.ActiveLease, ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 2, .tokens = &t1_more }}, .{}));
+
+    try ledger.complete(l1, .ok);
+    try std.testing.expectEqual(@as(u32, 4), try ledger.seqLen(h1));
+    // Still refused while read-only tail lease `l1_ro` is non-terminal.
+    try std.testing.expectError(kv.Error.ActiveLease, ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 2, .tokens = &t1_more }}, .{}));
+    try ledger.complete(l1_ro, .ok);
+
     const l1_next = try ledger.bind(0xAAA1, &.{.{ .seq = h1, .append = 2, .tokens = &t1_more }}, .{});
     const v1_next = ledger.leaseView(l1_next).?;
     try std.testing.expectEqualSlices(i32, &.{6}, v1_next.seq_lens);
     try std.testing.expectEqual(@as(u32, 4), v1_next.entries[0].start_pos);
-
-    try ledger.complete(l1, .ok);
-    try std.testing.expectEqual(@as(u32, 4), try ledger.seqLen(h1));
-    try ledger.complete(l1_ro, .ok);
     try ledger.complete(l1_next, .ok);
     try std.testing.expectEqual(@as(u32, 6), try ledger.seqLen(h1));
     try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3, 4, 5, 6 }, try ledger.seqTokens(h1));
@@ -3643,17 +3658,22 @@ test "kv ledger C01: contiguous_mode caps sequences to one page and pins until c
     const pid = (try ledger.seqPages(h))[0];
     try std.testing.expectEqual(@as(u32, 1), try ledger.pagePins(pid));
 
-    // Appending 4 more exceeds contiguous capacity 8 -> refused without mutating state.
+    // Area 6 Rule 1: a second writing bind while `l1` is non-terminal is refused with ActiveLease.
     const t4 = [_]i32{ 6, 7, 8, 9 };
+    try std.testing.expectError(kv.Error.ActiveLease, ledger.bind(1, &.{.{ .seq = h, .append = 4, .tokens = &t4 }}, .{}));
+
+    try ledger.complete(l1, .ok);
+    try std.testing.expectEqual(@as(u32, 0), try ledger.pagePins(pid));
+
+    // Appending 4 more exceeds contiguous capacity 8 -> refused without mutating state.
     try std.testing.expectError(kv.Error.SequenceTooLong, ledger.bind(1, &.{.{ .seq = h, .append = 4, .tokens = &t4 }}, .{}));
 
     // Appending 3 more fits capacity 8 in the same single page.
     const t3 = [_]i32{ 6, 7, 8 };
     const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 3, .tokens = &t3 }}, .{});
     try std.testing.expectEqual(@as(usize, 1), (try ledger.seqPages(h)).len);
-    try std.testing.expectEqual(@as(u32, 2), try ledger.pagePins(pid));
+    try std.testing.expectEqual(@as(u32, 1), try ledger.pagePins(pid));
 
-    try ledger.complete(l1, .ok);
     try ledger.complete(l2, .ok);
     try std.testing.expectEqual(@as(u32, 0), try ledger.pagePins(pid));
     try std.testing.expectEqual(@as(u32, 8), try ledger.seqLen(h));
@@ -3933,13 +3953,15 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
     });
     defer ledger.deinit();
 
-    // Case 1: N+1 completes OK before N fails -> len stays at N's start (0), sequence becomes failed.
+    // Case 1: Area 6 Rule 1 refuses overlapping writer (`Error.ActiveLease`); read-only `l2`
+    // completing OK before writer `l1` fails keeps len at 0 and poisons sequence to `.failed`.
     {
         const h = try ledger.open();
         const t1 = [_]i32{ 1, 2 };
         const t2 = [_]i32{ 3, 4 };
         const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
-        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        try std.testing.expectError(kv.Error.ActiveLease, ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{}));
+        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 0 }}, .{});
 
         try ledger.complete(l2, .ok);
         // l1 is still open at head -> len MUST remain 0.
@@ -3958,17 +3980,21 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         try std.testing.expect(er.finalized);
     }
 
-    // Case 2: N+1 completes OK before N completes OK -> len advances by N + (N+1) once N completes.
+    // Case 2: trailing reader `l2` completes OK before writer `l1` completes OK -> len advances
+    // only once `l1` completes, then next writer `l3` is admitted and advances len cleanly.
     {
         const h = try ledger.open();
         const t1 = [_]i32{ 10, 20 };
         const t2 = [_]i32{ 30, 40 };
         const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
-        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 0 }}, .{});
 
         try ledger.complete(l2, .ok);
         try std.testing.expectEqual(@as(u32, 0), try ledger.seqLen(h));
         try ledger.complete(l1, .ok);
+        try std.testing.expectEqual(@as(u32, 2), try ledger.seqLen(h));
+        const l3 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        try ledger.complete(l3, .ok);
         try std.testing.expectEqual(@as(u32, 4), try ledger.seqLen(h));
         try std.testing.expectEqualSlices(i32, &.{ 10, 20, 30, 40 }, try ledger.seqTokens(h));
         _ = try ledger.end(h, 0, null);
@@ -3978,9 +4004,8 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
     {
         const h = try ledger.open();
         const t1 = [_]i32{ 1, 2 };
-        const t2 = [_]i32{ 3, 4 };
         const l1 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t1 }}, .{});
-        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 2, .tokens = &t2 }}, .{});
+        const l2 = try ledger.bind(1, &.{.{ .seq = h, .append = 0 }}, .{});
 
         try ledger.complete(l1, .cancelled);
         try std.testing.expectEqual(kv.SeqState.failed, try ledger.seqState(h));
@@ -4392,7 +4417,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
         fn kCompile(_: *anyopaque, lang: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
             compile_calls += 1;
             last_lang = lang;
-            return .{ .raw = @ptrFromInt(0x1234), .max_threads_per_block = 256, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x1234), .max_threads_per_block = 256, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
             return qs.Error.UnsupportedOperation;
@@ -4726,7 +4751,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
         fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
         fn kernCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: []const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
-            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
             return @ptrFromInt(0x500);
@@ -4901,7 +4926,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
 
     const stream: qs.Stream = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x200) };
     const ev: qs.Event = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x500), .owned = false };
-    const pso: qs.Pipeline = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x400), .max_tg_threads = 1024, .simd_width = 32, .math_mode = .fast };
+    const pso: qs.Pipeline = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x400), .max_tg_threads = 1024, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
     const dummy_buf: *anyopaque = @ptrFromInt(0x300);
     var scalar: u32 = 7;
     const dummy_tensor = qs.Tensor{
@@ -5272,7 +5297,7 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
         fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
         fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
         fn kernCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: []const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
-            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
             return @ptrFromInt(0x500);
@@ -5539,7 +5564,7 @@ test "Area 4 Slice C (#392 F01-F04, F11): translated qs_metal.h facts & qs_encod
         var fake_pso_val: u8 = 0;
         var fake_buf_val: u8 = 0;
         var fake_stream_val: u8 = 0;
-        const pso: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&fake_pso_val), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
+        const pso: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&fake_pso_val), .max_tg_threads = 256, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
         var cmd_b = graph.beginCmd();
         try cmd_b.bindBuffer(0, @ptrCast(&fake_buf_val), 0);
         try cmd_b.finish(pso, .{ 1, 1, 1 }, .{ 1, 1, 1 }, false, false);
@@ -5642,8 +5667,8 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     var pso_a_raw: u8 = 0;
     var pso_b_raw: u8 = 0;
     var stream_raw: u8 = 0;
-    const pso_a: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_a_raw), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
-    const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32, .math_mode = .fast };
+    const pso_a: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_a_raw), .max_tg_threads = 256, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
+    const pso_b: qs.Pipeline = .{ .vt = &vt, .raw = @ptrCast(&pso_b_raw), .max_tg_threads = 256, .simd_width = 32, .static_tg_memory_bytes = null, .math_mode = .fast };
     const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&stream_raw) };
 
     // Exercises the active process `QS_EAGER_V2` mode (`=0` baseline vs `=1` eager) in `quicksilver-test`;
@@ -5716,7 +5741,7 @@ test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EA
         calls: usize = 0,
 
         fn lookup(self: *@This(), name: [:0]const u8) ?[]const u8 {
-            if (std.mem.eql(u8, name, "QS_EAGER_V2")) {
+            if (std.mem.eql(u8, name, qs.config.envName(.eager_v2))) {
                 self.calls += 1;
                 return self.val;
             }
@@ -5742,7 +5767,7 @@ test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EA
     try std.testing.expectError(qs.Error.InvalidEnvValue, bad_memo.loadFromLookup(&bad_lookup, CountingLookup.lookup));
     try std.testing.expectEqual(@as(usize, 1), bad_lookup.calls);
     const diag = bad_memo.lastError();
-    try std.testing.expect(std.mem.indexOf(u8, diag, "QS_EAGER_V2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, qs.config.envName(.eager_v2)) != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "ture") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"0\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"1\"") != null);
@@ -6602,13 +6627,13 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
             const name = fn_name_z[0..fn_name_z.len];
             for (compiled_names[0..compiled_len], 0..) |existing, i| {
                 if (std.mem.eql(u8, existing, name)) {
-                    return .{ .raw = @ptrFromInt(0x400 + i * 0x10), .max_threads_per_block = 1024, .warp_size = 32 };
+                    return .{ .raw = @ptrFromInt(0x400 + i * 0x10), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
                 }
             }
             const idx = compiled_len;
             compiled_names[idx] = name;
             compiled_len += 1;
-            return .{ .raw = @ptrFromInt(0x400 + idx * 0x10), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x400 + idx * 0x10), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn evCreate(_: *anyopaque) qs.Error!*anyopaque {
             return @ptrFromInt(0x500);
@@ -7903,16 +7928,20 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         }
     }
 
-    // B-T8: compileOptions is the single owner of AOT/JIT math flags and macros.
+    // B-T8: compileOptions is the single owner of AOT/JIT math flags and macros across all 4 modes.
     const opt_prec = mu.compileOptions(.precise, .metal3_2);
     try std.testing.expectEqualStrings("-std=metal3.2", opt_prec.std_flag);
     try std.testing.expectEqualStrings("-fmetal-math-mode=safe", opt_prec.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.safe, opt_prec.jit_math_mode);
+    try std.testing.expectEqual(mu.MACRO_REQUIRE_PRECISE, opt_prec.macro_mask);
     try std.testing.expectEqual(@as(u32, 0), opt_prec.lang_ver);
     try std.testing.expectEqual(@as(usize, 1), opt_prec.macros.len);
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_prec.macros[0]);
 
     const opt_mlx = mu.compileOptions(.mlx_safe, .metal3_2);
     try std.testing.expectEqualStrings("-fmetal-math-mode=safe", opt_mlx.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.safe, opt_mlx.jit_math_mode);
+    try std.testing.expectEqual(mu.MACRO_REQUIRE_PRECISE | mu.MACRO_FP_CONTRACT_ON, opt_mlx.macro_mask);
     try std.testing.expectEqual(@as(usize, 2), opt_mlx.macros.len);
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_mlx.macros[0]);
     try std.testing.expectEqualStrings("-DQS_FP_CONTRACT_ON=1", opt_mlx.macros[1]);
@@ -7920,9 +7949,18 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     const opt_fast = mu.compileOptions(.fast, .metal4_0);
     try std.testing.expectEqualStrings("-std=metal4.0", opt_fast.std_flag);
     try std.testing.expectEqualStrings("-fmetal-math-mode=fast", opt_fast.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.fast, opt_fast.jit_math_mode);
+    try std.testing.expectEqual(mu.MACRO_FAST_MATH, opt_fast.macro_mask);
     try std.testing.expectEqual(@as(u32, 0x00040000), opt_fast.lang_ver);
     try std.testing.expectEqual(@as(usize, 1), opt_fast.macros.len);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", opt_fast.macros[0]);
+
+    const opt_rel = mu.compileOptions(.relaxed, .metal3_2);
+    try std.testing.expectEqualStrings("-std=metal3.2", opt_rel.std_flag);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=relaxed", opt_rel.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.relaxed, opt_rel.jit_math_mode);
+    try std.testing.expectEqual(@as(u32, 0), opt_rel.macro_mask);
+    try std.testing.expectEqual(@as(usize, 0), opt_rel.macros.len);
 
     // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02).
     const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
@@ -7938,17 +7976,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         if (@intFromEnum(mu.MathMode.mlx_safe) != @intFromEnum(qs.types.MathMode.mlx_safe)) @compileError("mlx_safe mode mismatch");
     }
 
-    // B-T6 (X04): Metal 4 lang_ver matching accepts >= declared std (4.0 hits on 4.0 and 4.1, refuses 3.2).
-    if (comptime @import("builtin").os.tag == .macos) {
-        const mc = qs.backend.metal.c;
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00030002));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040000));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040001));
-        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00030002));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040000));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040001));
-        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040001, 0x00040000));
-    }
+    // Single-owner table entry count holds regardless of -Dprecompile-metal.
+    try std.testing.expectEqual(@as(usize, 34), mu.expectedPrecompiledEntryCount());
 
     // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
     if (qs.backend.metal.precompiledMetallibBytes(mu.units[0].name) != null) {
@@ -7960,6 +7989,62 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
             };
             try std.testing.expect(std.mem.startsWith(u8, bytes, "MTLB"));
         }
+    }
+
+    // expectsPrecompiled recognizes static .rodata slices for declared modes and rejects undeclared modes / inline MSL.
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .precise));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .relaxed));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_reduce_tile).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_splitk).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_splitk).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_fused).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_fused).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_splitk_accum).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_splitk_accum).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .fast));
+    try std.testing.expect(!mu.expectsPrecompiled("kernel void inline_only() {}", .precise));
+
+    // B-T6 (X04), positive loud-miss telemetry, and B-T7 dynamic registry growth.
+    // (C/Zig parity for QS_JIT_MATH_* and QS_MACRO_* is pinned at comptime in src/backend/metal.zig.)
+    if (comptime @import("builtin").os.tag == .macos) {
+        const mc = qs.backend.metal.c;
+
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040001, 0x00040000));
+
+        // Positive loud-miss test: a cataloged precompiled (source, mode) with hit=false increments
+        // miss_count by exactly 1; hit=true, uncataloged source, or undeclared mode must not fire.
+        const before_misses = mc.qs_library_precompiled_miss_count();
+        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, true, "qs_hit", false));
+        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, "kernel void inline_only() {}", .precise, false, "qs_inline", false));
+        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .relaxed, false, "qs_undeclared_mode", false));
+        try std.testing.expectEqual(before_misses, mc.qs_library_precompiled_miss_count());
+        try std.testing.expect(mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, false, "qs_miss_positive", false));
+        try std.testing.expectEqual(before_misses + 1, mc.qs_library_precompiled_miss_count());
+
+        // B-T7 (X05): dynamic registry grows cleanly beyond the old 128-entry cap.
+        // Note: dummy entries remain in the process-wide registry (no subsequent test in this binary counts entries).
+        const dummy_lib = "MTLBdummy";
+        var i: u32 = 0;
+        while (i < 140) : (i += 1) {
+            var sha: [32]u8 = @splat(0xEE);
+            std.mem.writeInt(u32, sha[0..4], i, .little);
+            const rc = mc.qs_library_register_precompiled(&sha, 0, 1, dummy_lib.ptr, dummy_lib.len);
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+        }
+        try std.testing.expect(mc.qs_library_precompiled_count() >= 140);
     }
 }
 
@@ -8035,33 +8120,33 @@ test "WaveEngine: independent ops overlap with zero barriers; RAW/WAR/WAW emit b
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x1000, .is_write = false },
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
 
     // Op 2: independent (read A, write C) -> zero barrier (RAR is safe).
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x1000, .is_write = false },
         .{ .buf_raw = 0x3000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
 
     // Op 3: RAW on B (read B, write D) -> barrier!
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x2000, .is_write = false },
         .{ .buf_raw = 0x4000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
 
     // Op 4: WAR on B (write B) -> barrier!
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
 
     // Op 5: WAW on B (write B again) -> barrier!
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 3), w.barrierCount());
 }
 
@@ -8070,20 +8155,20 @@ test "WaveEngine: inline-bytes skipped; non-inline buf_raw==0 forces conservativ
 
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x1000, .is_write = true },
-    }, false));
+    }));
 
     // Inline setBytes tensor (buf_raw == 0, is_inline == true) does NOT trigger a barrier.
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0, .is_inline = true, .is_write = false },
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
 
     // Unexpected non-inline null buffer (buf_raw == 0, is_inline == false) forces conservative barrier.
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0, .is_inline = false, .is_write = false },
         .{ .buf_raw = 0x3000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
 }
 
@@ -8095,7 +8180,7 @@ test "WaveEngine: immutable managed weight reads do not consume recent_reads slo
         const weight_ptr: usize = 0x10000 + i * 64;
         try std.testing.expect(!w.prepareOp(&.{
             .{ .buf_raw = weight_ptr, .is_managed = true, .is_write = false },
-        }, false));
+        }));
     }
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
     try std.testing.expectEqual(@as(u16, 0), w.reads_len);
@@ -8104,13 +8189,13 @@ test "WaveEngine: immutable managed weight reads do not consume recent_reads slo
     // Writing to a managed buffer after any managed read triggers a WAR barrier.
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x10000, .is_managed = true, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
 
     // Subsequent managed read of the written managed buffer triggers a RAW barrier.
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x10000, .is_managed = true, .is_write = false },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
 }
 
@@ -8121,7 +8206,7 @@ test "WaveEngine: graph replay entry/exit and back-to-back exec_arena barrier" {
     // Eager op writes X.
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x5000, .is_write = true },
-    }, false));
+    }));
 
     // Graph replay reading X requires an entry barrier.
     try std.testing.expect(w.prepareGraphReplay(&.{
@@ -8210,13 +8295,14 @@ test "encoder: live XOR recording refuses attachRecorder on live encoder and ver
     try std.testing.expectError(qs.Error.UnsupportedOperation, live_enc.checkLive());
 }
 
-test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariants (Rev 2.8 §3.6)" {
+test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariants (#875)" {
     const oc = qs.op_contract;
     try std.testing.expectEqual(oc.MAX_METAL_BUFFERS, @as(usize, qs.types.MAX_METAL_BUFFERS));
 
     for (0..40) |slot| {
         try std.testing.expect(!oc.isWriteInputSlot(0, slot));
-        try std.testing.expect(oc.isWriteInputSlot(0xFFFF_FFFF, slot));
+        // No 0xFFFF_FFFF sentinel: slots >= MAX_METAL_BUFFERS (31) are never written.
+        try std.testing.expectEqual(slot < oc.MAX_METAL_BUFFERS, oc.isWriteInputSlot(0xFFFF_FFFF, slot));
     }
     const mask: u32 = (1 << 0) | (1 << 3) | (1 << 30);
     try std.testing.expect(oc.isWriteInputSlot(mask, 0));
@@ -8226,6 +8312,45 @@ test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariant
     try std.testing.expect(oc.isWriteInputSlot(mask, 30));
     try std.testing.expect(!oc.isWriteInputSlot(mask, 31));
     try std.testing.expect(!oc.isWriteInputSlot(mask, 35));
+}
+
+test "custom_kernel: WriteSet.resolve and checkDeclared invariants (#875)" {
+    const ck = qs.custom_kernel;
+    var dummy_a: u8 = 0;
+    var dummy_b: u8 = 0;
+    var inline_val: u32 = 42;
+    const inputs = [_]qs.Tensor{
+        .{ .mtl_buf = @ptrCast(&dummy_a), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .mtl_buf = null, .inline_ptr = @ptrCast(&inline_val), .dtype = .uint32, .ndim = 1, .shape = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .mtl_buf = @ptrCast(&dummy_b), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
+    };
+
+    // Undeclared marks every mutable buffer-bound input, skipping inline (slot 1) and immutable (slot 2).
+    const ws_undef = ck.WriteSet.resolve(null, &inputs, 1 << 2);
+    try std.testing.expectEqual(ck.WriteSet.Basis.undeclared, ws_undef.basis);
+    try std.testing.expectEqual(@as(u32, 1 << 0), ws_undef.may_write);
+    try std.testing.expect(ws_undef.isWritten(0));
+    try std.testing.expect(!ws_undef.isWritten(1));
+    try std.testing.expect(!ws_undef.isWritten(2));
+    try std.testing.expect((ws_undef.may_write & 0x8000_0000) == 0);
+
+    // Undeclared with immutable == 0 marks both buffer-bound slots (0 and 2), still skipping inline slot 1.
+    const ws_undef_all = ck.WriteSet.resolve(null, &inputs, 0);
+    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 2)), ws_undef_all.may_write);
+
+    // Declared passes through exact bitmask within input count and never sets bit 31.
+    try ck.WriteSet.checkDeclared(0, inputs.len);
+    try ck.WriteSet.checkDeclared((1 << 0) | (1 << 2), inputs.len);
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(1 << 3, inputs.len));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(0x8000_0000, inputs.len));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(0xFFFF_FFFF, inputs.len));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(1, 0));
+
+    const ws_decl = ck.WriteSet.resolve(1 << 2, &inputs, 1 << 2);
+    try std.testing.expectEqual(ck.WriteSet.Basis.declared, ws_decl.basis);
+    try std.testing.expectEqual(@as(u32, 1 << 2), ws_decl.may_write);
+    try std.testing.expect(!ws_decl.isWritten(0));
+    try std.testing.expect(ws_decl.isWritten(2));
 }
 
 test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propagation, and late deinit (Rev 2.8 §3.3)" {
@@ -8382,4 +8507,530 @@ test "lifecycle.hold: non-test process exit emits zero stderr diagnostic noise" 
     defer std.testing.allocator.free(res.stderr);
     try std.testing.expect(res.term == .exited and res.term.exited == 0);
     try std.testing.expectEqualStrings("", res.stderr);
+}
+
+fn applyInPlaceRecurrentStepForTest(state: []u8, tok: u32) void {
+    var carry: u32 = tok *% 0x9E37_79B1 +% 0x85EB_CA6B;
+    for (state, 0..) |*b, idx| {
+        const cur: u32 = b.*;
+        const mixed = ((cur *% 33) ^ carry ^ @as(u32, @intCast(idx * 17))) +% (tok & 0xFF);
+        b.* = @truncate(mixed ^ (mixed >> 8));
+        carry = (carry *% 1664525) +% 1013904223 ^ @as(u32, b.*);
+    }
+}
+
+test "RecurrentStateSlot: enforces non-aliasing, backing storage, and matching sizes" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    var b0: [32]u8 = @splat(0x11);
+    var b1: [32]u8 = @splat(0x22);
+    var b_small: [16]u8 = @splat(0x33);
+
+    try std.testing.expectError(qs.kv.Error.InvalidConfig, RecurrentStateSlot.init(a, &.{}));
+
+    try std.testing.expectError(
+        qs.kv.Error.InvalidArgument,
+        RecurrentStateSlot.init(a, &.{.{
+            StateBuffer.fromHostSlice(&b0, 1),
+            StateBuffer.fromHostSlice(&b_small, 2),
+        }}),
+    );
+
+    try std.testing.expectError(
+        qs.kv.Error.InvalidArgument,
+        RecurrentStateSlot.init(a, &.{.{ .{ .nbytes = 0 }, .{ .nbytes = 0 } }}),
+    );
+
+    try std.testing.expectError(
+        qs.kv.Error.InvalidArgument,
+        RecurrentStateSlot.init(a, &.{.{
+            StateBuffer.fromHostSlice(&b0, 1),
+            StateBuffer.fromHostSlice(&b0, 2),
+        }}),
+    );
+    try std.testing.expectError(
+        qs.kv.Error.InvalidArgument,
+        RecurrentStateSlot.init(a, &.{.{
+            StateBuffer.fromHostSlice(&b0, 7),
+            StateBuffer.fromHostSlice(&b1, 7),
+        }}),
+    );
+
+    var b2: [32]u8 = @splat(0x44);
+    try std.testing.expectError(
+        qs.kv.Error.InvalidArgument,
+        RecurrentStateSlot.init(a, &.{
+            .{ StateBuffer.fromHostSlice(&b0, 1), StateBuffer.fromHostSlice(&b1, 2) },
+            .{ StateBuffer.fromHostSlice(&b2, 3), StateBuffer.fromHostSlice(&b1, 4) },
+        }),
+    );
+
+    var slot = try RecurrentStateSlot.init(a, &.{
+        .{ StateBuffer.fromHostSlice(&b0, 1), StateBuffer.fromHostSlice(&b1, 2) },
+    });
+    defer slot.deinit();
+    try std.testing.expectEqual(@as(usize, 1), slot.laneCount());
+}
+
+test "RecurrentStateSlot: reject restores committed state bit-for-bit" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    var b0: [64]u8 = undefined;
+    var b1: [64]u8 = @splat(0xEE);
+    for (&b0, 0..) |*byte, i| byte.* = @truncate(i * 7 + 3);
+    const initial_snapshot = b0;
+
+    var slot = try RecurrentStateSlot.init(a, &.{
+        .{ StateBuffer.fromHostSlice(&b0, 10), StateBuffer.fromHostSlice(&b1, 11) },
+    });
+    defer slot.deinit();
+
+    try slot.beginRound(0, 1);
+    const prov = try slot.prepareProvisional(0, null);
+    try std.testing.expectEqualSlices(u8, &initial_snapshot, prov.host_bytes.?);
+
+    applyInPlaceRecurrentStepForTest(prov.host_bytes.?, 999);
+    try std.testing.expect(!std.mem.eql(u8, &initial_snapshot, prov.host_bytes.?));
+
+    try slot.applyVerdict(0, 1, false);
+    try std.testing.expectEqual(@as(u1, 0), try slot.committedIndex(0));
+    try std.testing.expectEqual(@as(?u64, null), try slot.pendingRound(0));
+    try std.testing.expect(!(try slot.isProvisionalSeeded(0)));
+    try std.testing.expectEqualSlices(u8, &initial_snapshot, (try slot.committedBuffer(0)).host_bytes.?);
+}
+
+test "RecurrentStateSlot: partial accept recomputes j accepted tokens from committed into provisional and matches plain decode bit-for-bit" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    var ref_state: [64]u8 = undefined;
+    for (&ref_state, 0..) |*byte, i| byte.* = @truncate((i * 19 + 11) ^ 0x5A);
+
+    var buf_a: [64]u8 = ref_state;
+    var buf_b: [64]u8 = @splat(0xCC);
+
+    var slot = try RecurrentStateSlot.init(a, &.{
+        .{ StateBuffer.fromHostSlice(&buf_a, 200), StateBuffer.fromHostSlice(&buf_b, 201) },
+    });
+    defer slot.deinit();
+
+    const drafted = [_]u32{ 101, 202, 303, 404 };
+    const accepted_count: usize = 2;
+
+    // Plain reference advances ONLY through the 2 accepted tokens.
+    for (drafted[0..accepted_count]) |tok| {
+        applyInPlaceRecurrentStepForTest(&ref_state, tok);
+    }
+
+    // Speculative draft advances provisional through ALL 4 drafted tokens (diverging on tokens 3 & 4).
+    try slot.beginRound(0, 7);
+    const prov = try slot.prepareProvisional(0, null);
+    for (drafted) |tok| {
+        applyInPlaceRecurrentStepForTest(prov.host_bytes.?, tok);
+    }
+    try std.testing.expect(!std.mem.eql(u8, &ref_state, prov.host_bytes.?));
+
+    const RecomputeCtx = struct {
+        tokens: []const u32,
+        fail: bool = false,
+        fn run(ctx: *anyopaque, _: usize, dst: StateBuffer, n_acc: usize) qs.kv.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return qs.kv.Error.InvalidState;
+            for (self.tokens[0..n_acc]) |tok| {
+                applyInPlaceRecurrentStepForTest(dst.host_bytes.?, tok);
+            }
+        }
+    };
+
+    // Failure during recompute leaves committed intact, round pending, and provisional_seeded cleared.
+    var fail_ctx: RecomputeCtx = .{ .tokens = &drafted, .fail = true };
+    try std.testing.expectError(
+        qs.kv.Error.InvalidState,
+        slot.recomputePartialAccept(0, 7, accepted_count, null, .{
+            .ctx = @ptrCast(&fail_ctx),
+            .recomputeFn = RecomputeCtx.run,
+        }),
+    );
+    try std.testing.expectEqual(@as(u1, 0), try slot.committedIndex(0));
+    try std.testing.expectEqual(@as(?u64, 7), try slot.pendingRound(0));
+    try std.testing.expect(!(try slot.isProvisionalSeeded(0)));
+    // Unseeded full-accept is now refused after failed recompute.
+    try std.testing.expectError(qs.kv.Error.InvalidState, slot.applyVerdict(0, 7, true));
+
+    // Succeeding partial-accept recomputes 2 accepted tokens from committed into provisional and flips.
+    var ok_ctx: RecomputeCtx = .{ .tokens = &drafted, .fail = false };
+    try slot.recomputePartialAccept(0, 7, accepted_count, null, .{
+        .ctx = @ptrCast(&ok_ctx),
+        .recomputeFn = RecomputeCtx.run,
+    });
+    try std.testing.expectEqual(@as(u1, 1), try slot.committedIndex(0));
+    try std.testing.expectEqual(@as(?u64, null), try slot.pendingRound(0));
+    try std.testing.expectEqualSlices(u8, &ref_state, (try slot.committedBuffer(0)).host_bytes.?);
+}
+
+test "RecurrentStateSlot: reject then accept across four rounds matches plain decode bit-for-bit" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    var ref_state: [64]u8 = undefined;
+    for (&ref_state, 0..) |*byte, i| byte.* = @truncate((i * 13 + 5) ^ 0xA5);
+
+    var buf_a: [64]u8 = ref_state;
+    var buf_b: [64]u8 = @splat(0xDE);
+
+    var slot = try RecurrentStateSlot.init(a, &.{
+        .{ StateBuffer.fromHostSlice(&buf_a, 100), StateBuffer.fromHostSlice(&buf_b, 101) },
+    });
+    defer slot.deinit();
+
+    try slot.beginRound(0, 1);
+    const prov1_a = try slot.prepareProvisional(0, null);
+    applyInPlaceRecurrentStepForTest(prov1_a.host_bytes.?, 42);
+    const prov1_b = try slot.prepareProvisional(0, null);
+    try std.testing.expectEqual(prov1_a.buffer_id, prov1_b.buffer_id);
+    applyInPlaceRecurrentStepForTest(prov1_b.host_bytes.?, 77);
+    try slot.applyVerdict(0, 1, false);
+    try std.testing.expectEqual(@as(u1, 0), try slot.committedIndex(0));
+    try std.testing.expectEqualSlices(u8, &ref_state, (try slot.committedBuffer(0)).host_bytes.?);
+
+    applyInPlaceRecurrentStepForTest(&ref_state, 314);
+    try slot.beginRound(0, 2);
+    const prov2 = try slot.prepareProvisional(0, null);
+    applyInPlaceRecurrentStepForTest(prov2.host_bytes.?, 314);
+    try slot.applyVerdict(0, 2, true);
+    try std.testing.expectEqual(@as(u1, 1), try slot.committedIndex(0));
+    try std.testing.expectEqualSlices(u8, &ref_state, (try slot.committedBuffer(0)).host_bytes.?);
+
+    try slot.beginRound(0, 3);
+    const prov3 = try slot.prepareProvisional(0, null);
+    applyInPlaceRecurrentStepForTest(prov3.host_bytes.?, 8888);
+    try slot.applyVerdict(0, 3, false);
+    try std.testing.expectEqual(@as(u1, 1), try slot.committedIndex(0));
+    try std.testing.expectEqualSlices(u8, &ref_state, (try slot.committedBuffer(0)).host_bytes.?);
+
+    applyInPlaceRecurrentStepForTest(&ref_state, 271);
+    try slot.beginRound(0, 4);
+    const prov4 = try slot.prepareProvisional(0, null);
+    applyInPlaceRecurrentStepForTest(prov4.host_bytes.?, 271);
+    try slot.applyVerdict(0, 4, true);
+    try std.testing.expectEqual(@as(u1, 0), try slot.committedIndex(0));
+    try std.testing.expectEqualSlices(u8, &ref_state, (try slot.committedBuffer(0)).host_bytes.?);
+}
+
+test "RecurrentStateSlot: per-lane independence in batch of 2 and depth=1 ActiveLease guard" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    var l0_a: [32]u8 = @splat(0x10);
+    var l0_b: [32]u8 = @splat(0xAA);
+    var l1_a: [32]u8 = @splat(0x20);
+    var l1_b: [32]u8 = @splat(0xBB);
+
+    var expected_l0: [32]u8 = l0_a;
+    applyInPlaceRecurrentStepForTest(&expected_l0, 55);
+    const expected_l1: [32]u8 = l1_a;
+
+    var slot = try RecurrentStateSlot.init(a, &.{
+        .{ StateBuffer.fromHostSlice(&l0_a, 1), StateBuffer.fromHostSlice(&l0_b, 2) },
+        .{ StateBuffer.fromHostSlice(&l1_a, 3), StateBuffer.fromHostSlice(&l1_b, 4) },
+    });
+    defer slot.deinit();
+
+    try slot.beginRound(0, 10);
+    try std.testing.expectError(qs.kv.Error.ActiveLease, slot.beginRound(0, 11));
+    try slot.beginRound(1, 10);
+    const p0 = try slot.prepareProvisional(0, null);
+    const p1 = try slot.prepareProvisional(1, null);
+    applyInPlaceRecurrentStepForTest(p0.host_bytes.?, 55);
+    applyInPlaceRecurrentStepForTest(p1.host_bytes.?, 66);
+
+    try std.testing.expectError(qs.kv.Error.InvalidArgument, slot.applyBatchVerdicts(10, &.{
+        .{ .lane = 0, .accepted = true },
+        .{ .lane = 0, .accepted = false },
+    }));
+    try slot.applyBatchVerdicts(10, &.{
+        .{ .lane = 0, .accepted = true },
+        .{ .lane = 1, .accepted = false },
+    });
+
+    try std.testing.expectEqual(@as(u1, 1), try slot.committedIndex(0));
+    try std.testing.expectEqual(@as(u1, 0), try slot.committedIndex(1));
+    try std.testing.expectEqualSlices(u8, &expected_l0, (try slot.committedBuffer(0)).host_bytes.?);
+    try std.testing.expectEqualSlices(u8, &expected_l1, (try slot.committedBuffer(1)).host_bytes.?);
+}
+
+test "RecurrentStateSlot: single copy callback idempotency, unbacked/offset guards, and unseeded accept refusal" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    const unbacked: StateBuffer = .{ .nbytes = 64 };
+    try std.testing.expectError(qs.kv.Error.InvalidArgument, unbacked.validate());
+
+    var slab: [128]u8 = @splat(0x7A);
+    const raw_buf: *anyopaque = @ptrFromInt(0x9000);
+    const t_c = try qs.types.Tensor.initContiguous(raw_buf, 0, slab[0..64].ptr, &.{16}, .float32);
+    const t_p_ok = try qs.types.Tensor.initContiguous(raw_buf, 64, slab[64..128].ptr, &.{16}, .float32);
+    const t_p_bad = try qs.types.Tensor.initContiguous(raw_buf, 32, slab[32..96].ptr, &.{16}, .float32);
+
+    const sb_c = try StateBuffer.fromTensor(t_c, .{ .slot = 1, .generation = 1 }, 500);
+    const sb_p_ok = try StateBuffer.fromTensor(t_p_ok, .{ .slot = 1, .generation = 1 }, 500);
+    const sb_p_bad = try StateBuffer.fromTensor(t_p_bad, .{ .slot = 1, .generation = 1 }, 500);
+    try std.testing.expect(!StateBuffer.aliases(sb_c, sb_p_ok));
+    try std.testing.expect(StateBuffer.aliases(sb_c, sb_p_bad));
+    try std.testing.expectError(qs.kv.Error.InvalidArgument, RecurrentStateSlot.init(a, &.{.{ sb_c, sb_p_bad }}));
+
+    var slot = try RecurrentStateSlot.init(a, &.{.{ sb_c, sb_p_ok }});
+    defer slot.deinit();
+    try slot.beginRound(0, 1);
+    try std.testing.expectError(qs.kv.Error.InvalidState, slot.applyVerdict(0, 1, true));
+    try slot.abortRound(0, 1);
+    try std.testing.expect(!slot.hasAnyPendingRound());
+}
+
+test "pool: setSlcBudget stores static chip SLC budget without quickdevice import (Rev 2.8 §4.4)" {
+    const FakeSlc = struct {
+        var queue_raw: u8 = 0;
+        var dev_raw: u8 = 0;
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = undefined,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = undefined,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    const dev: qs.Device = .{
+        .vt = &FakeSlc.vt,
+        .raw = @ptrCast(&FakeSlc.dev_raw),
+        .info = .{
+            .backend = .metal,
+            .has_unified_memory = true,
+            .matrix_accel = .none,
+        },
+        .env = try qs.config.snapshot(),
+    };
+    const queue: qs.Stream = .{ .vt = &FakeSlc.vt, .raw = @ptrCast(&FakeSlc.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    defer pool.deinit();
+
+    try std.testing.expectEqual(@as(usize, 0), pool.slcBudget());
+    pool.setSlcBudget(96 * 1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 96 * 1024 * 1024), pool.slcBudget());
+    pool.setSlcBudget(0);
+    try std.testing.expectEqual(@as(usize, 0), pool.slcBudget());
+}
+
+test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter under headroom + backpressure under tight limit" {
+    const FakeOpt0 = struct {
+        var dev_raw: u8 = 0;
+        var queue_raw: u8 = 0;
+        var alloc_count: std.atomic.Value(usize) = .init(0);
+        var flush_calls: std.atomic.Value(usize) = .init(0);
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            _ = alloc_count.fetchAdd(1, .monotonic);
+            const slice = std.heap.c_allocator.alloc(u8, len) catch return qs.Error.OutOfMemory;
+            @memset(slice, 0);
+            return .{
+                .raw = @ptrCast(slice.ptr),
+                .host_ptr = slice.ptr,
+                .len = len,
+                .domain = domain,
+            };
+        }
+        fn bufRelease(raw: *anyopaque) void {
+            // Length is not passed to bufferRelease; leak-free tests track backing via BackingMap.
+            _ = raw;
+        }
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    const dev: qs.Device = .{
+        .vt = &FakeOpt0.vt,
+        .raw = @ptrCast(&FakeOpt0.dev_raw),
+        .info = .{
+            .backend = .metal,
+            .has_unified_memory = true,
+            .matrix_accel = .none,
+        },
+        .env = try qs.config.snapshot(),
+    };
+    const queue: qs.Stream = .{ .vt = &FakeOpt0.vt, .raw = @ptrCast(&FakeOpt0.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    defer pool.deinit();
+
+    var active_bytes = std.atomic.Value(usize).init(0);
+    var memory_limit = std.atomic.Value(usize).init(1024 * 1024 * 1024); // ample headroom (1 GiB)
+
+    const FlushHook = struct {
+        fn flush(_: *anyopaque) void {
+            _ = FakeOpt0.flush_calls.fetchAdd(1, .monotonic);
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    pool.setBackpressure(&active_bytes, &memory_limit, @ptrCast(&dummy_ctx), FlushHook.flush);
+
+    // ── Test 1 (under headroom): in-flight slab held by GPU op 1 never blocks parallel CPU scatter ──
+    const SLAB_BYTES: usize = 64 * 1024;
+    const pb1 = try pool.acquireForGpu(SLAB_BYTES);
+    defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
+    const h1 = pb1.buf.ownerHold().?;
+    // Fill op 1's slab with deterministic pattern 0xA5 and hold it in flight on GPU.
+    @memset(pb1.buf.ptr.?[0..SLAB_BYTES], 0xA5);
+    h1.acquireOpen();
+    h1.promoteOpenToGpu();
+    pool.release(pb1); // Returned to bucket while still GPU-held!
+
+    // While op 1 is still in flight (`gpu_holds == 1`), `.idle` acquire MUST NOT reuse pb1 or wait.
+    const pb2 = try pool.acquireForGpu(SLAB_BYTES);
+    defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
+    try std.testing.expect(pb2.buf.raw != pb1.buf.raw);
+    try std.testing.expectEqual(@as(u64, 0), pool.backpressureWaitCount());
+    try std.testing.expect(pb2.buf.ownerHold().?.isIdle());
+    try pb2.buf.ownerHold().?.waitForReuse(); // Instant no-op on fresh idle slab.
+
+    // Parallel CPU scatter across 4 disjoint worker threads into pb2 while op 1 stays gated in flight.
+    const ScatterArgs = struct { dst: [*]u8, start: usize, end: usize, val: u8 };
+    const ScatterWorker = struct {
+        fn run(a: ScatterArgs) void {
+            @memset(a.dst[a.start..a.end], a.val);
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    const chunk = SLAB_BYTES / 4;
+    for (0..4) |ti| {
+        threads[ti] = try std.Thread.spawn(.{}, ScatterWorker.run, .{ScatterArgs{
+            .dst = pb2.buf.ptr.?,
+            .start = ti * chunk,
+            .end = (ti + 1) * chunk,
+            .val = @intCast(0x10 + ti),
+        }});
+    }
+    for (&threads) |t| t.join();
+
+    // Release op 1's GPU hold and verify ZERO WAR corruption in op 1 AND exact scatter in pb2.
+    _ = h1.releaseGpu();
+    for (pb1.buf.ptr.?[0..SLAB_BYTES]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+    for (0..4) |ti| {
+        const expected: u8 = @intCast(0x10 + ti);
+        for (pb2.buf.ptr.?[ti * chunk .. (ti + 1) * chunk]) |b| try std.testing.expectEqual(expected, b);
+    }
+    pool.release(pb2);
+
+    // ── Test 2 (under tight memory limit): >= 16 MiB miss enters backpressure wait & wakes cleanly ──
+    const BIG_BYTES: usize = 16 * 1024 * 1024;
+    active_bytes.store(BIG_BYTES, .release);
+    memory_limit.store(BIG_BYTES, .release); // active + BIG_BYTES > limit -> over pressure!
+    _ = hc.beginHandler() orelse return error.TestUnexpectedResult;
+    const refs_before_wait = hc.refCountForTest();
+
+    const Releaser = struct {
+        fn run(ctx_hc: *qs.HoldContext, act: *std.atomic.Value(usize), wait_refs: u32) void {
+            // Deterministically wait until `SlabPool.acquireImpl` has snapshotted `dropEpoch()`
+            // and retained `ctx_hc` (`refs == wait_refs + 1`) before calling `waitForDropAfter`.
+            while (ctx_hc.refCountForTest() <= wait_refs) {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
+            act.store(0, .release);
+            ctx_hc.endHandler();
+        }
+    };
+    const rel_t = try std.Thread.spawn(.{}, Releaser.run, .{ hc, &active_bytes, refs_before_wait });
+    defer rel_t.join();
+
+    const pb_big = try pool.acquireForGpu(BIG_BYTES);
+    defer std.heap.c_allocator.free(pb_big.buf.ptr.?[0..pb_big.buf.len]);
+    try std.testing.expect(pool.backpressureWaitCount() >= 1);
+    pool.release(pb_big);
 }

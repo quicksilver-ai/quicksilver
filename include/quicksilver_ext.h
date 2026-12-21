@@ -92,14 +92,16 @@ void qs_mlx_commit_residency(void);
 // Tune primary GPU stream eager CB dispatch threshold (0 restores default 48).
 // Returns previous value (or 48 without persisting if called before runtime initialization).
 uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
-// Explicitly declare which input buffer slots (bit `i` = input `i`, `0 <= i < 31`) a custom
-// Metal kernel (`mlx_fast_metal_kernel.ctx`) mutates in place, overriding the source-text
-// heuristic (`computeWriteInMaskDesc`). Pass `0` for strictly read-only inputs or `0xFFFFFFFFu`
-// for conservative all-inputs-writable; non-`0xFFFFFFFFu` masks with bit 31 set are refused.
-// Note: this mask is caller-declared and unverified until AIR-level verification (#274);
-// under-declaring a mask drops RAW/WAR barriers on inputs the kernel actually writes.
-// Caller-serialized: call before first `apply` (or while idle).
-// Returns 0 on success, -1 on invalid arguments (sets `qs_ext_last_error()`).
+// Explicitly declare which input buffer slots (bit `i` = input `i`, `0 <= i < num_inputs`,
+// `i < 31`) a custom Metal kernel (`mlx_fast_metal_kernel.ctx`) mutates in place (#875).
+// Pass `0` for strictly read-only inputs or `0xFFFFFFFFu` to mark the kernel undeclared.
+// An undeclared kernel is treated by `WriteSet.resolve` as potentially writing every mutable
+// buffer-bound input; immutable MLX-compat storage (`.managed_payload` weights and `.tiny_const`
+// host constants <= 4 KiB) is treated as not written when undeclared (matching MLX's contract;
+// callers that mutate a small host-created array must copy it first).
+// Refuses any mask with bits set at or above `num_inputs` (or bit 31 when != `0xFFFFFFFFu`),
+// and refuses calls after the kernel's first `apply`.
+// Returns 0 on success, -1 on invalid arguments or post-apply call (sets `qs_ext_last_error()`).
 int qs_mlx_fast_metal_kernel_set_write_mask(void* kernel_ctx, uint32_t write_in_mask);
 
 // Stream-0 exclusive session holder contract:
@@ -113,6 +115,12 @@ int qs_mlx_fast_metal_kernel_set_write_mask(void* kernel_ctx, uint32_t write_in_
 // Managed payload destructors (`mlx_array_new_data_managed_payload`):
 // A payload destructor may run on any thread (including a backend command-buffer completion
 // thread) once the last host and GPU reference drops, and must not call `mlx_*` APIs.
+
+// Zero-copy host-writable staging contract (`mlx_empty` + `mlx_array_data_raw`):
+// Outside a Zig `tls_session`, `mlx_empty` returns a GPU-idle pooled slab. Host-scatter callers
+// must acquire a writable pointer via `mlx_array_data_raw` (never by casting read-only typed
+// accessors such as `mlx_array_data_uint8`) and overwrite every byte later read by GPU ops
+// (warm pooled slabs have unspecified contents).
 
 // Static bump-pointer scratch Arena (256-byte aligned, zero per-step malloc).
 // Lifetime contract:

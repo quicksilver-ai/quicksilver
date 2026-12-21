@@ -5,15 +5,24 @@
 const std = @import("std");
 const kg_common = @import("quickgroup_common");
 const fusion = @import("quickgroup_fusion");
+const units = @import("units");
 
-pub const NAX_BF16_CORE_SOURCE: []const u8 = @embedFile("nax_bf16_matmul_core.qkh.hpp");
-pub const NAX_BF16_MLX_AFFINE_LOADERS_SOURCE: []const u8 = @embedFile("nax_bf16_mlx_affine_loaders.qkh.hpp");
-pub const NAX_BF16_EPILOGUES_SOURCE: []const u8 = @embedFile("nax_bf16_epilogues.qkh.hpp");
-pub const NAX_BF16_FORMATS_LOADERS_SOURCE: []const u8 = @embedFile("nax_bf16_formats_loaders.qkh.hpp");
-pub const NAX_BF16_FP8_BLOCK128_LOADER_SOURCE: []const u8 = @embedFile("nax_bf16_fp8_block128_loader.qkh.hpp");
-pub const NAX_BF16_NARROW_CORE_SOURCE: []const u8 = @embedFile("nax_bf16_narrow_core.qkh.hpp");
-pub const NAX_BF16_MOE_CORE_SOURCE: []const u8 = @embedFile("nax_bf16_moe_core.qkh.hpp");
-pub const BACKENDS_TSV: []const u8 = @embedFile("backends.tsv");
+pub const KERNEL_UNITS = units.KERNEL_UNITS;
+
+pub const KERNEL_SOURCES: [KERNEL_UNITS.len][]const u8 = blk: {
+    var out: [KERNEL_UNITS.len][]const u8 = undefined;
+    for (KERNEL_UNITS, 0..) |name, i| {
+        out[i] = @embedFile(name);
+    }
+    break :blk out;
+};
+
+pub fn source(comptime name: []const u8) []const u8 {
+    inline for (KERNEL_UNITS, 0..) |u, i| {
+        if (comptime std.mem.eql(u8, u, name)) return KERNEL_SOURCES[i];
+    }
+    @compileError("kernel unit not in KERNEL_UNITS: " ++ name);
+}
 
 pub const EXPECTED_DEV_GRAPH_COUNT: usize = 27;
 pub const EXPECTED_AOT_GRAPH_COUNT: usize = 27;
@@ -47,6 +56,7 @@ pub const graph_moe_mxfp4_bf16 = fusion.graphs.graph_nax_bf16_moe_mxfp4_bf16;
 pub const graph_moe_mxfp4_scatter_f32 = fusion.graphs.graph_nax_bf16_moe_mxfp4_scatter_f32;
 pub const NaxBf16GemmParams = fusion.graphs.NaxBf16GemmParams;
 pub const NaxBf16MoeParams = fusion.graphs.NaxBf16MoeParams;
+pub const dispatch = @import("dispatch.zig");
 
 /// Single-owner Metal dispatch geometry for `NaxBf16MatmulCore` (zero defaults).
 pub const LaunchGeometry = struct {
@@ -246,47 +256,46 @@ test "quickgroup-nax-bf16: launchGeometry and embedded kernel hygiene" {
     try std.testing.expectEqual(@as(u32, 3 * 4), g_swz.grid_x);
     try std.testing.expectEqual(@as(u32, 1), g_swz.grid_y);
 
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_CORE_SOURCE, "struct NaxBf16MatmulCore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_CORE_SOURCE, "struct NaxBf16ActLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_CORE_SOURCE, "struct Bf16DenseWeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_CORE_SOURCE, "struct NaxBf16StoreBf16") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_CORE_SOURCE, "QS_FP_CONTRACT_ON") == null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV, "kernels/nax_bf16_matmul_core.qkh.hpp\tmetal\tprecise") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV, "kernels/nax_bf16_mlx_affine_loaders.qkh.hpp\tmetal\tprecise") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV, "kernels/nax_bf16_epilogues.qkh.hpp\tmetal\tprecise") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV, "kernels/nax_bf16_formats_loaders.qkh.hpp\tmetal\tprecise") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_MLX_AFFINE_LOADERS_SOURCE, "struct MlxAffineQ4G64WeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_MLX_AFFINE_LOADERS_SOURCE, "struct MlxAffineQ8G64WeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_MLX_AFFINE_LOADERS_SOURCE, "struct MlxAffineQ2G64WeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_MLX_AFFINE_LOADERS_SOURCE, "QS_FP_CONTRACT_ON") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_EPILOGUES_SOURCE, "struct NaxBf16ResidualAddStore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_EPILOGUES_SOURCE, "struct NaxBf16BiasAddStore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_EPILOGUES_SOURCE, "struct NaxBf16SiluStore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_EPILOGUES_SOURCE, "QS_FP_CONTRACT_ON") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FORMATS_LOADERS_SOURCE, "struct Fp8E4m3WeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FORMATS_LOADERS_SOURCE, "struct GgufQ40WeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FORMATS_LOADERS_SOURCE, "struct GgufQ80WeightLoader") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FORMATS_LOADERS_SOURCE, "struct Mxfp4WeightLoader") != null);
+    for (KERNEL_SOURCES) |src| {
+        try std.testing.expect(std.mem.startsWith(u8, src, "// SPDX-License-Identifier: Apache-2.0\n"));
+        try std.testing.expect(std.mem.indexOf(u8, src, "QS_FP_CONTRACT_ON") == null);
+    }
+
+    const core_src = source("nax_bf16_matmul_core.qkh.hpp");
+    const mlx_affine_src = source("nax_bf16_mlx_affine_loaders.qkh.hpp");
+    const epilogues_src = source("nax_bf16_epilogues.qkh.hpp");
+    const formats_src = source("nax_bf16_formats_loaders.qkh.hpp");
+    const fp8_b128_src = source("nax_bf16_fp8_block128_loader.qkh.hpp");
+    const narrow_src = source("nax_bf16_narrow_core.qkh.hpp");
+    const moe_src = source("nax_bf16_moe_core.qkh.hpp");
+
+    try std.testing.expect(std.mem.indexOf(u8, core_src, "struct NaxBf16MatmulCore") != null);
+    try std.testing.expect(std.mem.indexOf(u8, core_src, "struct NaxBf16ActLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, core_src, "struct Bf16DenseWeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, core_src, "struct NaxBf16StoreBf16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mlx_affine_src, "struct MlxAffineQ4G64WeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mlx_affine_src, "struct MlxAffineQ8G64WeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mlx_affine_src, "struct MlxAffineQ2G64WeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, epilogues_src, "struct NaxBf16ResidualAddStore") != null);
+    try std.testing.expect(std.mem.indexOf(u8, epilogues_src, "struct NaxBf16BiasAddStore") != null);
+    try std.testing.expect(std.mem.indexOf(u8, epilogues_src, "struct NaxBf16SiluStore") != null);
+    try std.testing.expect(std.mem.indexOf(u8, formats_src, "struct Fp8E4m3WeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, formats_src, "struct GgufQ40WeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, formats_src, "struct GgufQ80WeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, formats_src, "struct Mxfp4WeightLoader") != null);
     // Single-owner GGUF Q4_0 / Q8_0 decode helpers live in qs_kernel.h (shared with quickgroup-formats).
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FORMATS_LOADERS_SOURCE, "qs_gguf_q4_0_decode_pair(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FORMATS_LOADERS_SOURCE, "qs_gguf_q8_0_decode_val(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FORMATS_LOADERS_SOURCE, "qs_fmt_read_u16_le_unaligned") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FORMATS_LOADERS_SOURCE, "QS_FP_CONTRACT_ON") == null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV, "kernels/nax_bf16_fp8_block128_loader.qkh.hpp\tmetal\tprecise") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV, "kernels/nax_bf16_narrow_core.qkh.hpp\tmetal\tprecise") != null);
-    try std.testing.expect(std.mem.indexOf(u8, BACKENDS_TSV, "kernels/nax_bf16_moe_core.qkh.hpp\tmetal\tprecise") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FP8_BLOCK128_LOADER_SOURCE, "struct Fp8Block128Bf16Loader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, formats_src, "qs_gguf_q4_0_decode_pair(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, formats_src, "qs_gguf_q8_0_decode_val(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, formats_src, "qs_fmt_read_u16_le_unaligned") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fp8_b128_src, "struct Fp8Block128Bf16Loader") != null);
     // Single-owner OCP FP8 E4M3 decoder lives in qs_kernel.h (zero duplicated decode logic).
     try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_fmt_fp8_e4m3_to_f32(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FORMATS_LOADERS_SOURCE, "float qs_fmt_fp8_e4m3_to_f32(") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FP8_BLOCK128_LOADER_SOURCE, "qs_fmt_fp8_e4m3_to_f32(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FP8_BLOCK128_LOADER_SOURCE, "qs_fp8_b128_e4m3_to_f32") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_FP8_BLOCK128_LOADER_SOURCE, "QS_FP_CONTRACT_ON") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_NARROW_CORE_SOURCE, "struct NaxBf16NarrowDecodeCore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_NARROW_CORE_SOURCE, "QS_FP_CONTRACT_ON") == null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_MOE_CORE_SOURCE, "struct NaxBf16MoeCore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_MOE_CORE_SOURCE, "struct NaxBf16MoeWeightedScatterStore") != null);
-    try std.testing.expect(std.mem.indexOf(u8, NAX_BF16_MOE_CORE_SOURCE, "QS_FP_CONTRACT_ON") == null);
+    try std.testing.expect(std.mem.indexOf(u8, formats_src, "float qs_fmt_fp8_e4m3_to_f32(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fp8_b128_src, "qs_fmt_fp8_e4m3_to_f32(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fp8_b128_src, "qs_fp8_b128_e4m3_to_f32") == null);
+    try std.testing.expect(std.mem.indexOf(u8, narrow_src, "struct NaxBf16NarrowDecodeCore") != null);
+    try std.testing.expect(std.mem.indexOf(u8, moe_src, "struct NaxBf16MoeCore") != null);
+    try std.testing.expect(std.mem.indexOf(u8, moe_src, "struct NaxBf16MoeWeightedScatterStore") != null);
     try std.testing.expect(kg_common.QS_KERNEL_HEADER.len > 0);
 }
 
@@ -557,4 +566,8 @@ test "quickgroup-nax-bf16: FP8-Block128, narrow BM=16 decode, and MoE grouped-GE
         try std.testing.expect(std.mem.indexOf(u8, hdr, "NaxBf16ActLoader") != null);
         try std.testing.expect(std.mem.indexOf(u8, hdr, entry[3]) != null);
     }
+}
+
+test {
+    _ = dispatch;
 }

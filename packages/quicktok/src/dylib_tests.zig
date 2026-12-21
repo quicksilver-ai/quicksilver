@@ -7,7 +7,6 @@ const std = @import("std");
 const qt = @import("quicktok");
 const test_opts = @import("quicktok_dylib_opts");
 
-const testing = std.testing;
 const Allocator = std.mem.Allocator;
 
 /// Synthetic BPE + ByteLevel + TemplateProcessing (BOS) + AddedToken(special=true)
@@ -160,31 +159,31 @@ const TINYLLAMA_TEMPLATE =
 const TINYLLAMA_SHA256 = "66291cf0045c2425a3a667cf3cbb7af2b11f09e025c02f97245323ab79119362";
 
 test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_padding, UTF-8 check, fsopen, DecodeStream (P6), Zig-side TSAN concurrency" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var lib = try qt.Library.open(test_opts.quicktok_lib_path);
     defer lib.close();
-    try testing.expectEqualStrings(qt.PINNED_TOKENIZERS_CRATE, lib.tokenizers_version);
-    try testing.expectEqualStrings(qt.PINNED_MINIJINJA_CRATE, lib.minijinja_version);
-    try testing.expectEqualStrings(qt.PINNED_REGEX_BACKEND, lib.regex_backend);
+    try std.testing.expectEqualStrings(qt.PINNED_TOKENIZERS_CRATE, lib.tokenizers_version);
+    try std.testing.expectEqualStrings(qt.PINNED_MINIJINJA_CRATE, lib.minijinja_version);
+    try std.testing.expectEqualStrings(qt.PINNED_REGEX_BACKEND, lib.regex_backend);
 
     // 1. Empty & malformed tokenizer.json fail closed and update thread-local last_error.
-    try testing.expectError(error.LoadFailed, qt.Tokenizer.openJsonBytes(&lib, "{not valid json"));
+    try std.testing.expectError(error.LoadFailed, qt.Tokenizer.openJsonBytes(&lib, "{not valid json"));
     const bad_diag = try lib.lastErrorAlloc(gpa);
     defer gpa.free(bad_diag);
-    try testing.expect(bad_diag.len > 0);
+    try std.testing.expect(bad_diag.len > 0);
 
-    try testing.expectError(error.InvalidArg, qt.Tokenizer.openJsonBytes(&lib, ""));
+    try std.testing.expectError(error.InvalidArg, qt.Tokenizer.openJsonBytes(&lib, ""));
     const empty_diag = try lib.lastErrorAlloc(gpa);
     defer gpa.free(empty_diag);
-    try testing.expect(std.mem.indexOf(u8, empty_diag, "empty") != null);
+    try std.testing.expect(std.mem.indexOf(u8, empty_diag, "empty") != null);
 
     // 2. BPE + special tokens + truncation/padding disabled at load + D5/D6 both modes.
     {
         var tok = try qt.Tokenizer.openJsonBytes(&lib, SYNTHETIC_BPE_SPECIAL_JSON);
         defer tok.deinit();
-        try testing.expectEqual(@as(u32, 22), tok.vocabSize(true));
+        try std.testing.expectEqual(@as(u32, 22), tok.vocabSize(true));
 
         // Long input (>2 tokens, <16 tokens) must NOT be truncated to 2 or padded to 16.
         const ids_plain = try tok.encodeAlloc(gpa, "abcabc", .{
@@ -192,7 +191,7 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
             .encode_special_tokens = true,
         });
         defer gpa.free(ids_plain);
-        try testing.expectEqualSlices(u32, &.{ 15, 16, 17, 15, 16, 17 }, ids_plain);
+        try std.testing.expectEqualSlices(u32, &.{ 15, 16, 17, 15, 16, 17 }, ids_plain);
 
         // D5/D6 mode matrix on input containing special-token text `<|end|>`:
         const input = "a<|end|>b";
@@ -202,7 +201,7 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
             .encode_special_tokens = false,
         });
         defer gpa.free(ids_tf);
-        try testing.expectEqualSlices(u32, &.{ 1, 15, 2, 16 }, ids_tf);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 15, 2, 16 }, ids_tf);
 
         // (b) add_special=false, encode_special=false (chat mode): 'a' (15) + special <|end|> (2) + 'b' (16)
         const ids_ff = try tok.encodeAlloc(gpa, input, .{
@@ -210,7 +209,7 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
             .encode_special_tokens = false,
         });
         defer gpa.free(ids_ff);
-        try testing.expectEqualSlices(u32, &.{ 15, 2, 16 }, ids_ff);
+        try std.testing.expectEqualSlices(u32, &.{ 15, 2, 16 }, ids_ff);
 
         // (c) add_special=true, encode_special=true (D5/D6 /v1/completions mode): BOS (1) + ordinary chars, NEVER ID 2!
         const ids_tt = try tok.encodeAlloc(gpa, input, .{
@@ -218,7 +217,7 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
             .encode_special_tokens = true,
         });
         defer gpa.free(ids_tt);
-        try testing.expectEqualSlices(u32, &.{ 1, 15, 8, 9, 4, 10, 11, 9, 12, 16 }, ids_tt);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 15, 8, 9, 4, 10, 11, 9, 12, 16 }, ids_tt);
 
         // (d) add_special=false, encode_special=true: NO BOS and NEVER ID 2!
         const ids_ft = try tok.encodeAlloc(gpa, input, .{
@@ -226,20 +225,20 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
             .encode_special_tokens = true,
         });
         defer gpa.free(ids_ft);
-        try testing.expectEqualSlices(u32, ids_tt[1..], ids_ft);
+        try std.testing.expectEqualSlices(u32, ids_tt[1..], ids_ft);
 
-        try testing.expectError(error.InvalidUtf8, tok.encodeAlloc(gpa, &.{ 0xFF, 0xFE }, .{
+        try std.testing.expectError(error.InvalidUtf8, tok.encodeAlloc(gpa, &.{ 0xFF, 0xFE }, .{
             .add_special_tokens = false,
             .encode_special_tokens = true,
         }));
         const utf8_diag = try lib.lastErrorAlloc(gpa);
         defer gpa.free(utf8_diag);
-        try testing.expect(utf8_diag.len > 0);
+        try std.testing.expect(utf8_diag.len > 0);
 
         const t2 = (try tok.idToTokenAlloc(gpa, 2)) orelse return error.TestUnexpectedResult;
         defer gpa.free(t2);
-        try testing.expectEqualStrings("<|end|>", t2);
-        try testing.expect((try tok.idToTokenAlloc(gpa, 999_999)) == null);
+        try std.testing.expectEqualStrings("<|end|>", t2);
+        try std.testing.expect((try tok.idToTokenAlloc(gpa, 999_999)) == null);
     }
 
     // 3. Stateful DecodeStream (Metaspace + ByteFallback + Fuse + Strip).
@@ -250,11 +249,11 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
             .encode_special_tokens = false,
         });
         defer gpa.free(ids);
-        try testing.expectEqualSlices(u32, &.{ 1, 15, 20, 10, 21, 22, 23, 24 }, ids);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 15, 20, 10, 21, 22, 23, 24 }, ids);
 
         const batch_decoded = try tok.decodeAlloc(gpa, ids, true);
         defer gpa.free(batch_decoded);
-        try testing.expectEqualStrings("Hello world!😀", batch_decoded);
+        try std.testing.expectEqualStrings("Hello world!😀", batch_decoded);
 
         var stream = try tok.newDecodeStream(true);
         tok.deinit();
@@ -263,34 +262,34 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         var assembled: std.ArrayList(u8) = .empty;
         defer assembled.deinit(gpa);
 
-        try testing.expect((try stream.step(1)) == null);
+        try std.testing.expect((try stream.step(1)) == null);
         const p_hello = (try stream.step(15)) orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings("Hello", p_hello);
+        try std.testing.expectEqualStrings("Hello", p_hello);
         try assembled.appendSlice(gpa, p_hello);
         const p_world = (try stream.step(20)) orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings(" world", p_world);
+        try std.testing.expectEqualStrings(" world", p_world);
         try assembled.appendSlice(gpa, p_world);
         const p_bang = (try stream.step(10)) orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings("!", p_bang);
+        try std.testing.expectEqualStrings("!", p_bang);
         try assembled.appendSlice(gpa, p_bang);
-        try testing.expect((try stream.step(21)) == null);
-        try testing.expect((try stream.step(22)) == null);
-        try testing.expect((try stream.step(23)) == null);
+        try std.testing.expect((try stream.step(21)) == null);
+        try std.testing.expect((try stream.step(22)) == null);
+        try std.testing.expect((try stream.step(23)) == null);
         const p_emoji = (try stream.step(24)) orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings("😀", p_emoji);
+        try std.testing.expectEqualStrings("😀", p_emoji);
         try assembled.appendSlice(gpa, p_emoji);
 
-        try testing.expectEqualStrings("Hello world!😀", assembled.items);
+        try std.testing.expectEqualStrings("Hello world!😀", assembled.items);
     }
 
     // 4. fsopen openModelDir for tokenizer.json.
     {
-        var tmp = testing.tmpDir(.{});
+        var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const dir_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
         defer gpa.free(dir_path);
 
-        try testing.expectError(error.NotFound, qt.Tokenizer.openModelDir(gpa, &lib, dir_path));
+        try std.testing.expectError(error.NotFound, qt.Tokenizer.openModelDir(gpa, &lib, dir_path));
 
         try tmp.dir.writeFile(io, .{ .sub_path = "blob_tok.json", .data = SYNTHETIC_BPE_SPECIAL_JSON });
         try tmp.dir.symLink(io, "blob_tok.json", "tokenizer.json", .{});
@@ -299,13 +298,13 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
         try tmp.dir.deleteFile(io, "tokenizer.json");
 
         try tmp.dir.symLink(io, "missing_blob.json", "tokenizer.json", .{});
-        try testing.expectError(error.NotFound, qt.Tokenizer.openModelDir(gpa, &lib, dir_path));
+        try std.testing.expectError(error.NotFound, qt.Tokenizer.openModelDir(gpa, &lib, dir_path));
         try tmp.dir.deleteFile(io, "tokenizer.json");
 
         try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = SYNTHETIC_METASPACE_BYTEFALLBACK_JSON });
         var reg_tok = try qt.Tokenizer.openModelDir(gpa, &lib, dir_path);
         defer reg_tok.deinit();
-        try testing.expectEqual(@as(u32, 25), reg_tok.vocabSize(true));
+        try std.testing.expectEqual(@as(u32, 25), reg_tok.vocabSize(true));
     }
 
     // 5. Concurrent multi-thread encode (both modes) + independent DecodeStream instances.
@@ -365,13 +364,13 @@ test "quicktok dylib: real libquicktok encode modes (D5/D6), no_truncation/no_pa
             t.* = try std.Thread.spawn(.{}, runWorker, .{ &ctx, i });
         }
         for (&threads) |*t| t.join();
-        try testing.expect(!ctx.failed.load(.acquire));
+        try std.testing.expect(!ctx.failed.load(.acquire));
     }
 }
 
 test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% generation %} refusal, fsopen discovery, and concurrent template render" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var lib = try qt.Library.open(test_opts.quicktok_lib_path);
     defer lib.close();
@@ -396,19 +395,19 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
         defer gpa.free(norm);
 
         // Non-template fields stripped.
-        try testing.expect(std.mem.indexOf(u8, norm, "\"temperature\"") == null);
-        try testing.expect(std.mem.indexOf(u8, norm, "\"stream\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, norm, "\"temperature\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, norm, "\"stream\"") == null);
         // Text parts flattened.
-        try testing.expect(std.mem.indexOf(u8, norm, "\"content\":\"Hi there\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, norm, "\"content\":\"Hi there\"") != null);
         // content:null preserved.
-        try testing.expect(std.mem.indexOf(u8, norm, "\"content\":null") != null);
+        try std.testing.expect(std.mem.indexOf(u8, norm, "\"content\":null") != null);
         // tool_calls[].function.arguments parsed into object preserving key order ("z" before "a").
         const z_pos = std.mem.indexOf(u8, norm, "\"z\":1") orelse return error.TestUnexpectedResult;
         const a_pos = std.mem.indexOf(u8, norm, "\"a\":2") orelse return error.TestUnexpectedResult;
-        try testing.expect(z_pos < a_pos);
+        try std.testing.expect(z_pos < a_pos);
 
         // Multimodal content part rejected with UnsupportedContentPart.
-        try testing.expectError(
+        try std.testing.expectError(
             error.UnsupportedContentPart,
             lib.normalizeChatRequestAlloc(
                 gpa,
@@ -416,14 +415,14 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
             ),
         );
         // continue_final_message: true rejected (both top-level and chat_template_kwargs).
-        try testing.expectError(
+        try std.testing.expectError(
             error.UnsupportedFeature,
             lib.normalizeChatRequestAlloc(
                 gpa,
                 \\{"messages":[{"role":"user","content":"hi"}],"continue_final_message":true}
             ),
         );
-        try testing.expectError(
+        try std.testing.expectError(
             error.UnsupportedFeature,
             lib.normalizeChatRequestAlloc(
                 gpa,
@@ -431,7 +430,7 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
             ),
         );
         // documents rejected.
-        try testing.expectError(
+        try std.testing.expectError(
             error.UnsupportedFeature,
             lib.normalizeChatRequestAlloc(
                 gpa,
@@ -439,7 +438,7 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
             ),
         );
         // Malformed tool_calls arguments JSON rejected.
-        try testing.expectError(
+        try std.testing.expectError(
             error.InvalidArg,
             lib.normalizeChatRequestAlloc(
                 gpa,
@@ -451,17 +450,27 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
     // 2. D4 allowlist enforcement & {% generation %} refusal.
     {
         var hex: [64]u8 = undefined;
-        try testing.expect(!lib.isTemplateAllowlisted("{{ messages[0].content }}", &hex));
-        try testing.expectError(error.TemplateNotAllowlisted, qt.Template.open(&lib, "{{ messages[0].content }}", null));
-        try testing.expectError(
+        try std.testing.expect(!lib.isTemplateAllowlisted("{{ messages[0].content }}", &hex));
+        try std.testing.expectError(error.TemplateNotAllowlisted, qt.Template.open(&lib, "{{ messages[0].content }}", null));
+        try std.testing.expectError(
             error.TemplateUnsupported,
             qt.Template.open(&lib, "{% generation %}{{ messages[0].content }}{% endgeneration %}", null),
         );
 
-        try testing.expect(lib.isTemplateAllowlisted(SMOLLM2_TEMPLATE, &hex));
-        try testing.expectEqualStrings(SMOLLM2_SHA256, &hex);
-        try testing.expect(lib.isTemplateAllowlisted(TINYLLAMA_TEMPLATE, &hex));
-        try testing.expectEqualStrings(TINYLLAMA_SHA256, &hex);
+        try std.testing.expect(lib.isTemplateAllowlisted(SMOLLM2_TEMPLATE, &hex));
+        try std.testing.expectEqualStrings(SMOLLM2_SHA256, &hex);
+        try std.testing.expect(lib.isTemplateAllowlisted(TINYLLAMA_TEMPLATE, &hex));
+        try std.testing.expectEqualStrings(TINYLLAMA_SHA256, &hex);
+
+        const compiled_shas = try lib.allowlistShasAlloc(gpa);
+        defer gpa.free(compiled_shas);
+        var saw_smol = false;
+        var saw_tiny = false;
+        for (compiled_shas) |entry| {
+            if (std.mem.eql(u8, &entry, SMOLLM2_SHA256)) saw_smol = true;
+            if (std.mem.eql(u8, &entry, TINYLLAMA_SHA256)) saw_tiny = true;
+        }
+        try std.testing.expect(saw_smol and saw_tiny);
     }
 
     // 3. Direct rendering of SmolLM2 and TinyLlama (with eos_token global) +
@@ -479,13 +488,13 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
 
         const rendered = try smol.renderAlloc(gpa, norm, 1700000000);
         defer gpa.free(rendered);
-        try testing.expectEqualStrings(
+        try std.testing.expectEqualStrings(
             "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n",
             rendered,
         );
 
         // Passing raw un-normalized JSON straight to renderAlloc still enforces D10 refusals & schema errors:
-        try testing.expectError(
+        try std.testing.expectError(
             error.UnsupportedFeature,
             smol.renderAlloc(
                 gpa,
@@ -494,7 +503,7 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
                 null,
             ),
         );
-        try testing.expectError(
+        try std.testing.expectError(
             error.UnsupportedContentPart,
             smol.renderAlloc(
                 gpa,
@@ -503,7 +512,7 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
                 null,
             ),
         );
-        try testing.expectError(error.InvalidArg, smol.renderAlloc(gpa, "{not json", null));
+        try std.testing.expectError(error.InvalidArg, smol.renderAlloc(gpa, "{not json", null));
     }
 
     {
@@ -518,7 +527,7 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
 
         const rendered = try tiny.renderAlloc(gpa, norm, null);
         defer gpa.free(rendered);
-        try testing.expectEqualStrings(
+        try std.testing.expectEqualStrings(
             "<|system|>\nBe brief.</s>\n<|user|>\nHi</s>\n<|assistant|>\n",
             rendered,
         );
@@ -527,27 +536,30 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
         // TemplateError just like Jinja2 (`UndefinedError`), rather than concatenating "None".
         var tiny_null = try qt.Template.open(&lib, TINYLLAMA_TEMPLATE, "{\"eos_token\":null}");
         defer tiny_null.deinit();
-        try testing.expectError(error.TemplateError, tiny_null.renderAlloc(gpa, norm, null));
+        try std.testing.expectError(error.TemplateError, tiny_null.renderAlloc(gpa, norm, null));
     }
 
     // 4. Template.openModelDir & Template.openFile via fsopen:
-    //    - tokenizer_config.json named variant list selection
-    //    - chat_template.jinja takes precedence ONLY for default/null variant, NEVER hijacking named variants
-    //    - additional_chat_templates/<variant>.jinja lookup
+    //    - chat_template.jinja differs from tokenizer_config.json "default" and wins for null/"default"
+    //    - removing chat_template.jinja falls back to tokenizer_config.json "default"
+    //    - chat_template.jinja NEVER hijacks named variants (e.g. "alt")
+    //    - additional_chat_templates/<variant>.jinja differs from tokenizer_config.json "<variant>"
+    //      and wins while present, falling back to tokenizer_config.json once removed
     //    - fail closed on missing or unsafe named variants
     {
-        var tmp = testing.tmpDir(.{});
+        var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const dir_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
         defer gpa.free(dir_path);
 
-        try testing.expectError(error.TemplateNotFound, qt.Template.openModelDir(gpa, &lib, dir_path, null));
+        try std.testing.expectError(error.TemplateNotFound, qt.Template.openModelDir(gpa, &lib, dir_path, null));
 
-        // Write tokenizer_config.json with named variants (`default` = SmolLM2, `alt` = TinyLlama).
+        // Write tokenizer_config.json where BOTH `default` and `alt` are TinyLlama,
+        // intentionally distinct from the SmolLM2 `.jinja` override files below.
         const cfg_json = try std.json.Stringify.valueAlloc(gpa, .{
             .eos_token = "</s>",
             .chat_template = &.{
-                .{ .name = "default", .template = SMOLLM2_TEMPLATE },
+                .{ .name = "default", .template = TINYLLAMA_TEMPLATE },
                 .{ .name = "alt", .template = TINYLLAMA_TEMPLATE },
             },
         }, .{});
@@ -560,17 +572,17 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
         );
         defer gpa.free(norm);
 
-        // chat_template.jinja symlink present alongside tokenizer_config.json:
+        // chat_template.jinja symlink (SmolLM2) present alongside tokenizer_config.json (default=TinyLlama):
         try tmp.dir.writeFile(io, .{ .sub_path = "blob_tpl.jinja", .data = SMOLLM2_TEMPLATE });
         try tmp.dir.symLink(io, "blob_tpl.jinja", "chat_template.jinja", .{});
 
-        // Default (null / "default") uses chat_template.jinja (SmolLM2).
-        {
-            var t_def = try qt.Template.openModelDir(gpa, &lib, dir_path, null);
+        // Default (null and explicit "default") MUST select chat_template.jinja (SmolLM2), NOT tokenizer_config.json (TinyLlama).
+        for ([_]?[]const u8{ null, "default" }) |variant| {
+            var t_def = try qt.Template.openModelDir(gpa, &lib, dir_path, variant);
             defer t_def.deinit();
             const out = try t_def.renderAlloc(gpa, norm, null);
             defer gpa.free(out);
-            try testing.expect(std.mem.indexOf(u8, out, "SmolLM") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out, "SmolLM") != null);
         }
 
         // Named variant "alt" MUST select TinyLlama from tokenizer_config.json (NEVER chat_template.jinja!).
@@ -579,23 +591,53 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
             defer t_alt.deinit();
             const out = try t_alt.renderAlloc(gpa, norm, null);
             defer gpa.free(out);
-            try testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
+            try std.testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
         }
 
         // Missing named variant MUST fail closed with TemplateNotFound (even when chat_template.jinja exists!).
-        try testing.expectError(error.TemplateNotFound, qt.Template.openModelDir(gpa, &lib, dir_path, "nonexistent"));
+        try std.testing.expectError(error.TemplateNotFound, qt.Template.openModelDir(gpa, &lib, dir_path, "nonexistent"));
         // Path-traversal variant name rejected.
-        try testing.expectError(error.InvalidArg, qt.Template.openModelDir(gpa, &lib, dir_path, "../escape"));
+        try std.testing.expectError(error.InvalidArg, qt.Template.openModelDir(gpa, &lib, dir_path, "../escape"));
 
-        // additional_chat_templates/<name>.jinja takes precedence for named variants.
+        // additional_chat_templates/alt.jinja (SmolLM2) MUST override tokenizer_config.json's "alt" (TinyLlama).
         try tmp.dir.createDir(io, "additional_chat_templates", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "additional_chat_templates/alt.jinja", .data = SMOLLM2_TEMPLATE });
+        {
+            var t_alt_override = try qt.Template.openModelDir(gpa, &lib, dir_path, "alt");
+            defer t_alt_override.deinit();
+            const out = try t_alt_override.renderAlloc(gpa, norm, null);
+            defer gpa.free(out);
+            try std.testing.expect(std.mem.indexOf(u8, out, "SmolLM") != null);
+        }
+
+        // Removing additional_chat_templates/alt.jinja falls back to tokenizer_config.json's "alt" (TinyLlama).
+        try tmp.dir.deleteFile(io, "additional_chat_templates/alt.jinja");
+        {
+            var t_alt_fallback = try qt.Template.openModelDir(gpa, &lib, dir_path, "alt");
+            defer t_alt_fallback.deinit();
+            const out = try t_alt_fallback.renderAlloc(gpa, norm, null);
+            defer gpa.free(out);
+            try std.testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
+        }
+
+        // Removing chat_template.jinja falls back to tokenizer_config.json's "default" (TinyLlama).
+        try tmp.dir.deleteFile(io, "chat_template.jinja");
+        for ([_]?[]const u8{ null, "default" }) |variant| {
+            var t_def_fallback = try qt.Template.openModelDir(gpa, &lib, dir_path, variant);
+            defer t_def_fallback.deinit();
+            const out = try t_def_fallback.renderAlloc(gpa, norm, null);
+            defer gpa.free(out);
+            try std.testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
+        }
+
+        // additional_chat_templates/<name>.jinja also works when not listed in tokenizer_config.json.
         try tmp.dir.writeFile(io, .{ .sub_path = "additional_chat_templates/custom.jinja", .data = TINYLLAMA_TEMPLATE });
         {
             var t_custom = try qt.Template.openModelDir(gpa, &lib, dir_path, "custom");
             defer t_custom.deinit();
             const out = try t_custom.renderAlloc(gpa, norm, null);
             defer gpa.free(out);
-            try testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
+            try std.testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
         }
 
         // Template.openFile (--chat-template path).
@@ -606,7 +648,7 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
             defer t_file.deinit();
             const out = try t_file.renderAlloc(gpa, norm, null);
             defer gpa.free(out);
-            try testing.expect(std.mem.indexOf(u8, out, "SmolLM") != null);
+            try std.testing.expect(std.mem.indexOf(u8, out, "SmolLM") != null);
         }
     }
 
@@ -652,6 +694,6 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
         var threads: [4]std.Thread = undefined;
         for (&threads) |*t| t.* = try std.Thread.spawn(.{}, worker, .{&ctx});
         for (&threads) |*t| t.join();
-        try testing.expect(!ctx.failed.load(.acquire));
+        try std.testing.expect(!ctx.failed.load(.acquire));
     }
 }

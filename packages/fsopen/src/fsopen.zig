@@ -96,12 +96,72 @@ pub const Dir = struct {
     }
 };
 
+pub const MadviseError = error{
+    Overflow,
+    MadviseFailed,
+};
+
+pub const AlignedRange = struct {
+    start: usize,
+    len: usize,
+};
+
+/// Compute the page-aligned byte range for `madvise`:
+/// - `inward = false` (`MADV_WILLNEED`): outward page-alignment covering all touched pages.
+/// - `inward = true` (`MADV_DONTNEED`): strictly inward page-alignment so adjacent allocations
+///   sharing boundary pages are never evicted or zeroed (`null` when no full page fits inside).
+pub fn computeMadviseRange(raw_start: usize, len: usize, page_sz: usize, inward: bool) MadviseError!?AlignedRange {
+    if (len == 0) return null;
+    std.debug.assert(page_sz > 0 and std.math.isPowerOfTwo(page_sz));
+    const raw_end = std.math.add(usize, raw_start, len) catch return error.Overflow;
+
+    if (inward) {
+        if (raw_start > std.math.maxInt(usize) - (page_sz - 1)) return null;
+        const start = std.mem.alignForward(usize, raw_start, page_sz);
+        const end = std.mem.alignBackward(usize, raw_end, page_sz);
+        if (start >= end) return null;
+        return .{ .start = start, .len = end - start };
+    } else {
+        const start = std.mem.alignBackward(usize, raw_start, page_sz);
+        if (start == 0) return error.MadviseFailed;
+        if (raw_end > std.math.maxInt(usize) - (page_sz - 1)) return error.Overflow;
+        const end = std.mem.alignForward(usize, raw_end, page_sz);
+        return .{ .start = start, .len = end - start };
+    }
+}
+
+fn issueMadvise(base_ptr: [*]const u8, offset: usize, len: usize, advice: u32) MadviseError!void {
+    if (len == 0) return;
+
+    const page_sz = std.heap.pageSize();
+    const raw_start = std.math.add(usize, @intFromPtr(base_ptr), offset) catch return error.Overflow;
+    const inward = (advice == std.posix.MADV.DONTNEED);
+    const range = (try computeMadviseRange(raw_start, len, page_sz, inward)) orelse return;
+    if (range.start == 0) return error.MadviseFailed;
+
+    const aligned_ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(range.start);
+    std.posix.madvise(aligned_ptr, range.len, advice) catch return error.MadviseFailed;
+}
+
+/// Issue an outward page-aligned `MADV_WILLNEED` hint for `[base_ptr + offset, base_ptr + offset + len)`.
+/// Safe no-op when `len == 0`.
+pub fn adviseWillNeed(base_ptr: [*]const u8, offset: usize, len: usize) MadviseError!void {
+    return issueMadvise(base_ptr, offset, len, std.posix.MADV.WILLNEED);
+}
+
+/// Issue a strictly inward page-aligned `MADV_DONTNEED` hint for `[base_ptr + offset, base_ptr + offset + len)`.
+/// Boundary pages shared with adjacent mappings are never touched. Safe no-op when `len == 0`
+/// or when no full OS page fits strictly inside the range.
+pub fn adviseDontNeed(base_ptr: [*]const u8, offset: usize, len: usize) MadviseError!void {
+    return issueMadvise(base_ptr, offset, len, std.posix.MADV.DONTNEED);
+}
+
 pub const MappedFile = struct {
     data: []align(std.heap.page_size_min) const u8,
 
     pub fn adviseWillNeed(self: *const MappedFile) void {
         if (self.data.len > 0) {
-            std.posix.madvise(@constCast(self.data.ptr), self.data.len, std.posix.MADV.WILLNEED) catch {};
+            issueMadvise(self.data.ptr, 0, self.data.len, std.posix.MADV.WILLNEED) catch {};
         }
     }
 
@@ -511,6 +571,26 @@ pub fn iterate(allocator: Allocator, dir_fd: Fd) Error!Iterator {
         .dir_fd = dir_fd,
         .raw = raw,
     };
+}
+
+extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) ?[*:0]u8;
+
+/// Resolves `path` to its canonical absolute path via POSIX `realpath(3)`.
+/// Caller owns the returned slice.
+pub fn canonicalPath(allocator: Allocator, path: []const u8) Error![]u8 {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const res = realpath(path_z.ptr, &buf) orelse {
+        return switch (std.posix.errno(-1)) {
+            .NOENT => Error.NotFound,
+            .NOTDIR => Error.NotDir,
+            .ACCES, .PERM => Error.AccessDenied,
+            else => Error.Io,
+        };
+    };
+    return allocator.dupe(u8, std.mem.span(res));
 }
 
 /// Reads the target string of a symlink `name` below `dir_fd`.

@@ -6,8 +6,10 @@
 //! `Error.InvalidEnvValue` rather than silently succeeding on non-3090 GPUs.
 
 const std = @import("std");
+const qsenv = @import("qsenv");
 
 pub const MAX_RULES: usize = 32;
+const RMS_THREADS_SPEC = qsenv.specFor(.cuda_rms_threads);
 
 pub const Rule = struct {
     limit: u32,
@@ -38,7 +40,7 @@ pub const RmsFormula = struct {
             if (limit <= previous) return error.InvalidShape;
             previous = limit;
             const count = std.fmt.parseInt(u32, part[colon + 1 ..], 10) catch return error.InvalidShape;
-            if (count < 32 or count > 256 or count % 32 != 0) return error.InvalidShape;
+            if (count < RMS_THREADS_SPEC.min_uint or count > RMS_THREADS_SPEC.max_uint or count % RMS_THREADS_SPEC.step_uint != 0) return error.InvalidShape;
             out.rules[out.len] = .{ .limit = limit, .threads = count };
             out.len += 1;
         }

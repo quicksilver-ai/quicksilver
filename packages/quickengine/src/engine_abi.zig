@@ -596,12 +596,11 @@ comptime {
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
 
-const testing = std.testing;
 
 fn expectLayout(comptime T: type, size: usize, offsets: anytype) !void {
-    try testing.expectEqual(size, @sizeOf(T));
+    try std.testing.expectEqual(size, @sizeOf(T));
     inline for (@typeInfo(@TypeOf(offsets)).@"struct".field_names) |name| {
-        try testing.expectEqual(@as(usize, @field(offsets, name)), @offsetOf(T, name));
+        try std.testing.expectEqual(@as(usize, @field(offsets, name)), @offsetOf(T, name));
     }
 }
 
@@ -629,15 +628,15 @@ test "engine_abi: extern layouts match mlx-serve pinned 64-bit ABI bit-for-bit" 
     try expectLayout(Admission, 48, .{ .size = 0, .context = 8, .pin_context = 16, .max_safe_context = 24, .cache_budget = 32, .admit = 40 });
     try expectLayout(Bill, 48, .{ .size = 0, .needed = 8, .available = 16, .evictable = 24, .reclaimable = 32, .chunk = 40 });
     try expectLayout(Engine, 168, .{ .size = 0, .version = 4, .probe = 8, .load_bytes = 16, .open = 24, .close = 32, .submit = 40, .cancel = 48, .step = 56, .status = 64, .memory = 72, .report_json = 80, .trim = 88, .media_rows = 96, .embed = 104, .decide = 112, .tokenize = 120, .token_bytes = 128, .chat_template = 136, .render = 144, .admission = 152, .context_for = 160 });
-    try testing.expectEqual(@as(u32, 160), Engine.min_size);
+    try std.testing.expectEqual(@as(u32, 160), Engine.min_size);
 }
 
 test "engine_abi: every sized struct has size at offset 0 defaulting to @sizeOf(T)" {
     inline for (.{ Host, Open, Info, Grammar, Think, ToolGate, Request, Stats, Event, Status, Memory, Engine, Admission, Bill }) |T| {
-        try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
-        try testing.expectEqual(u32, @FieldType(T, "size"));
+        try std.testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
+        try std.testing.expectEqual(u32, @FieldType(T, "size"));
         const d = @typeInfo(T).@"struct".field_attrs[0].defaultValue(u32) orelse return error.NoSizeDefault;
-        try testing.expectEqual(@as(u32, @sizeOf(T)), d);
+        try std.testing.expectEqual(@as(u32, @sizeOf(T)), d);
     }
 }
 
@@ -663,29 +662,29 @@ test "engine_abi: Caps bit positions and enum tags are pinned" {
         "prompt_logprobs",
     };
     inline for (bits, 0..) |name, i| {
-        try testing.expectEqual(@as(u16, i), @bitOffsetOf(Caps, name));
+        try std.testing.expectEqual(@as(u16, i), @bitOffsetOf(Caps, name));
     }
-    try testing.expectEqual(@as(u64, 1 << 2), @as(u64, @bitCast(Caps{ .logprobs = true })));
-    try testing.expectEqual(@as(u64, 1 << 17), @as(u64, @bitCast(Caps{ .prompt_logprobs = true })));
+    try std.testing.expectEqual(@as(u64, 1 << 2), @as(u64, @bitCast(Caps{ .logprobs = true })));
+    try std.testing.expectEqual(@as(u64, 1 << 17), @as(u64, @bitCast(Caps{ .prompt_logprobs = true })));
 
-    try testing.expectEqual(@as(u8, 0), @intFromEnum(Threading.own_thread));
-    try testing.expectEqual(@as(u8, 1), @intFromEnum(Threading.host_gpu_thread));
-    try testing.expectEqual(@as(u8, 4), @intFromEnum(Verdict.Code.failed));
-    try testing.expectEqual(@as(u8, 2), @intFromEnum(EventKind.finished));
-    try testing.expectEqual(@as(u8, 3), @intFromEnum(Reason.failed));
-    try testing.expectEqual(@as(u8, 4), @intFromEnum(GrammarKind.ebnf));
-    try testing.expectEqual(@as(u8, 2), @intFromEnum(MediaKind.audio));
-    try testing.expectEqual(@as(u8, 1), @intFromEnum(Action.stop));
-    try testing.expectEqual(@as(u8, 4), @intFromEnum(Progress.prefill_done));
-    try testing.expectEqualStrings("mlx_serve_engine_v1", entry_symbol);
-    try testing.expectEqualStrings("qs_engine_v1", qs_entry_symbol);
-    try testing.expectEqual(@as(u32, 1), version);
+    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(Threading.own_thread));
+    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(Threading.host_gpu_thread));
+    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(Verdict.Code.failed));
+    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(EventKind.finished));
+    try std.testing.expectEqual(@as(u8, 3), @intFromEnum(Reason.failed));
+    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(GrammarKind.ebnf));
+    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(MediaKind.audio));
+    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(Action.stop));
+    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(Progress.prefill_done));
+    try std.testing.expectEqualStrings("mlx_serve_engine_v1", entry_symbol);
+    try std.testing.expectEqualStrings("qs_engine_v1", qs_entry_symbol);
+    try std.testing.expectEqual(@as(u32, 1), version);
 }
 
 test "engine_abi: needs, missing, refusal, Bill, and Engine.contextFor" {
     const prompt = [_]u32{ 1, 2 };
     const plain: Request = .{ .prompt = span(u32, &prompt), .max_tokens = 4 };
-    try testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(needs(&plain))));
+    try std.testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(needs(&plain))));
 
     const bias = [_]Bias{.{ .token = 3, .bias = 1.5 }};
     const g: Grammar = .{ .kind = .json_object, .text = .{} };
@@ -697,18 +696,18 @@ test "engine_abi: needs, missing, refusal, Bill, and Engine.contextFor" {
         .grammar = &g,
     };
     const n = needs(&req);
-    try testing.expect(n.penalties and n.logit_bias and n.logprobs and n.grammar);
-    try testing.expect(!n.tool_gate and !n.think_budget);
+    try std.testing.expect(n.penalties and n.logit_bias and n.logprobs and n.grammar);
+    try std.testing.expect(!n.tool_gate and !n.think_budget);
 
     const v = refusal(.{ .penalties = true, .logit_bias = true, .logprobs = true }, n).?;
-    try testing.expectEqual(Verdict.Code.unsupported, v.code);
-    try testing.expectEqualStrings("Caps.grammar is not declared by this engine for this model", items(u8, v.why));
-    try testing.expectEqualStrings("grammar", missing(.{ .penalties = true, .logit_bias = true, .logprobs = true }, n).?);
+    try std.testing.expectEqual(Verdict.Code.unsupported, v.code);
+    try std.testing.expectEqualStrings("Caps.grammar is not declared by this engine for this model", items(u8, v.why));
+    try std.testing.expectEqualStrings("grammar", missing(.{ .penalties = true, .logit_bias = true, .logprobs = true }, n).?);
 
     const bill: Bill = .{ .needed = 1000, .available = 600, .evictable = 800, .reclaimable = 500 };
-    try testing.expect(!bill.fits());
-    try testing.expectEqual(@as(u64, 500), bill.evictionCredit());
-    try testing.expect(bill.fitsAfterEviction());
+    try std.testing.expect(!bill.fits());
+    try std.testing.expectEqual(@as(u64, 500), bill.evictionCredit());
+    try std.testing.expect(bill.fitsAfterEviction());
 
     const Fake = struct {
         fn ctx(_: *const Open, out: *u32) callconv(.c) Verdict {
@@ -719,7 +718,7 @@ test "engine_abi: needs, missing, refusal, Bill, and Engine.contextFor" {
     var eng: Engine = undefined;
     eng.size = @sizeOf(Engine);
     eng.context_for = &Fake.ctx;
-    try testing.expect(eng.contextFor() != null);
+    try std.testing.expect(eng.contextFor() != null);
     eng.size = Engine.min_size;
-    try testing.expect(eng.contextFor() == null);
+    try std.testing.expect(eng.contextFor() == null);
 }

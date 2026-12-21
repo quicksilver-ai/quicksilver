@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define QT_ABI_VERSION 2u
+#define QT_ABI_VERSION 3u
 
 typedef enum QtStatus {
     QT_OK = 0,
@@ -98,6 +98,9 @@ QtStatus qt_normalize_chat_request(
     uint8_t** out_bytes,
     size_t* out_len
 );
+
+size_t qt_tpl_allowlist_count(void);
+QtStatus qt_tpl_allowlist_sha256(size_t index, uint8_t* out_sha256_hex);
 
 bool qt_tpl_is_allowlisted(
     const uint8_t* tpl_bytes,

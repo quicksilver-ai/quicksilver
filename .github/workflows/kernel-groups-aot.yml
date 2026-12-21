@@ -1,6 +1,7 @@
 name: Kernel Groups AOT
 on:
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - 'packages/groups/**'
       - 'scripts/check-kernel-groups-aot.sh'
@@ -58,39 +59,5 @@ jobs:
           (cd packages/groups/common && zig build test)
           FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
           rm -rf "${FUSION_OUT}"
-          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/fusion/kernels/*.qkh.hpp packages/groups/nax_int8/kernels/*.qkh.hpp packages/groups/nax_bf16/kernels/*.qkh.hpp
+          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/*/kernels/*.qkh.hpp
           scripts/ci/run-test scripts/check-kernel-groups-aot.sh --fusion-dir "${FUSION_OUT}"
-
-  route:
-    uses: ./.github/workflows/darkbloom-route.yml
-    permissions: {}
-    with:
-      require-darkbloom: false
-      lanes: |
-        aot-metal-msl macos_arm64 xcode-27
-
-  aot-metal-msl:
-    needs: route
-    runs-on: ${{ fromJSON(needs.route.outputs.routes)['aot-metal-msl'] }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Install pinned Zig 0.17.1 and pinned Metal toolchain
-        run: |
-          ZIG_VER="0.17.1"
-          bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
-          tar -xf zig.tar.xz
-          echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH"
-          "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
-          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
-
-      - name: Compile all .qk.hpp, .qkh.hpp, and generated fusion kernels to Metal metallibs
-        run: |
-          zig build quickgroup-common-test quickgroup-nax-int8-test quickgroup-nax-bf16-test qs-fusion-gen qs-kg-validate
-          (cd packages/groups/common && zig build test)
-          FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
-          rm -rf "${FUSION_OUT}"
-          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/fusion/kernels/*.qkh.hpp packages/groups/nax_int8/kernels/*.qkh.hpp packages/groups/nax_bf16/kernels/*.qkh.hpp
-          scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal --fusion-dir "${FUSION_OUT}"

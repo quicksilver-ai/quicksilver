@@ -30,6 +30,15 @@ pub const MatchResult = struct {
     mismatch_predicate: ?[:0]const u8 = null,
     mismatch_reason: ?[:0]const u8 = null,
     mismatch_detail: ?[]const u8 = null,
+    mismatch_origin: ?profile.Origin = null,
+
+    pub fn formatDetail(self: *const MatchResult, buf: []u8) ?[]const u8 {
+        const det = self.mismatch_detail orelse return null;
+        if (self.mismatch_origin) |orig| {
+            return std.fmt.bufPrint(buf, "{s} ({s})", .{ det, @tagName(orig) }) catch det;
+        }
+        return det;
+    }
 };
 
 fn toResult(outcome: MatchOutcome) MatchResult {
@@ -39,6 +48,7 @@ fn toResult(outcome: MatchOutcome) MatchResult {
         .mismatch_predicate = outcome.mismatch_predicate,
         .mismatch_reason = outcome.mismatch_reason,
         .mismatch_detail = outcome.mismatch_detail,
+        .mismatch_origin = outcome.mismatch_origin,
     };
 }
 
@@ -76,8 +86,4 @@ pub fn chain(allocator: Allocator, sealed: SealedSet, view: *const MatchProfile)
 
 pub fn chainWithEndpoint(allocator: Allocator, sealed: SealedSet, view: *const MatchProfile, explicit_endpoint: ?[]const u8) Allocator.Error![]usize {
     return devmatch.chainWithEndpoint(allocator, sealed, view, explicit_endpoint);
-}
-
-pub fn resolveDeviceEndpoint(explicit_endpoint: ?[]const u8, view: *const MatchProfile) []const u8 {
-    return devmatch.resolveDeviceEndpoint(explicit_endpoint, view);
 }

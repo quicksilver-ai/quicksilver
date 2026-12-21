@@ -103,35 +103,22 @@ kernel void qs_where_u64(
 // 5. Creation & Movement: arange, fill_u8/u16/u64, pad, slice_update,
 //    copy_strided_u64, copy_into_slice, tile_general
 // ---------------------------------------------------------------------------
-struct QsArangeParams {
-    uint count;
-    uint _pad;
-    float start;
-    float step;
-    int64_t start_i;
-    int64_t step_i;
-};
-
-kernel void qs_arange_f32(device float* out [[buffer(0)]], constant QsArangeParams& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = p.start + float(tid) * p.step;
+// Stock MLX's arange kernel: start and step arrive in the output dtype and the arithmetic stays in it.
+template <typename T>
+inline void qs_arange(device T* out, T start, T step, uint count, uint index) {
+    if (index < count) out[index] = start + index * step;
 }
-kernel void qs_arange_bf16(device bfloat16_t* out [[buffer(0)]], constant QsArangeParams& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = bfloat16_t(p.start + float(tid) * p.step);
-}
-kernel void qs_arange_f16(device half* out [[buffer(0)]], constant QsArangeParams& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = half(p.start + float(tid) * p.step);
-}
-kernel void qs_arange_i32(device int* out [[buffer(0)]], constant QsArangeParams& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = int(p.start_i + int64_t(tid) * p.step_i);
-}
-kernel void qs_arange_u32(device uint* out [[buffer(0)]], constant QsArangeParams& p [[buffer(1)]], uint tid [[thread_position_in_grid]]) {
-    if (tid >= p.count) return;
-    out[tid] = uint(p.start_i + int64_t(tid) * p.step_i);
-}
+kernel void qs_arange_f32(device float* out [[buffer(0)]], constant float& start [[buffer(1)]], constant float& step [[buffer(2)]], constant uint& count [[buffer(3)]], uint i [[thread_position_in_grid]]) { qs_arange(out, start, step, count, i); }
+kernel void qs_arange_bf16(device bfloat16_t* out [[buffer(0)]], constant bfloat16_t& start [[buffer(1)]], constant bfloat16_t& step [[buffer(2)]], constant uint& count [[buffer(3)]], uint i [[thread_position_in_grid]]) { qs_arange(out, start, step, count, i); }
+kernel void qs_arange_f16(device half* out [[buffer(0)]], constant half& start [[buffer(1)]], constant half& step [[buffer(2)]], constant uint& count [[buffer(3)]], uint i [[thread_position_in_grid]]) { qs_arange(out, start, step, count, i); }
+kernel void qs_arange_i8(device char* out [[buffer(0)]], constant char& start [[buffer(1)]], constant char& step [[buffer(2)]], constant uint& count [[buffer(3)]], uint i [[thread_position_in_grid]]) { qs_arange(out, start, step, count, i); }
+kernel void qs_arange_i16(device short* out [[buffer(0)]], constant short& start [[buffer(1)]], constant short& step [[buffer(2)]], constant uint& count [[buffer(3)]], uint i [[thread_position_in_grid]]) { qs_arange(out, start, step, count, i); }
+kernel void qs_arange_i32(device int* out [[buffer(0)]], constant int& start [[buffer(1)]], constant int& step [[buffer(2)]], constant uint& count [[buffer(3)]], uint i [[thread_position_in_grid]]) { qs_arange(out, start, step, count, i); }
+kernel void qs_arange_i64(device long* out [[buffer(0)]], constant long& start [[buffer(1)]], constant long& step [[buffer(2)]], constant uint& count [[buffer(3)]], uint i [[thread_position_in_grid]]) { qs_arange(out, start, step, count, i); }
+kernel void qs_arange_u8(device uchar* out [[buffer(0)]], constant uchar& start [[buffer(1)]], constant uchar& step [[buffer(2)]], constant uint& count [[buffer(3)]], uint i [[thread_position_in_grid]]) { qs_arange(out, start, step, count, i); }
+kernel void qs_arange_u16(device ushort* out [[buffer(0)]], constant ushort& start [[buffer(1)]], constant ushort& step [[buffer(2)]], constant uint& count [[buffer(3)]], uint i [[thread_position_in_grid]]) { qs_arange(out, start, step, count, i); }
+kernel void qs_arange_u32(device uint* out [[buffer(0)]], constant uint& start [[buffer(1)]], constant uint& step [[buffer(2)]], constant uint& count [[buffer(3)]], uint i [[thread_position_in_grid]]) { qs_arange(out, start, step, count, i); }
+kernel void qs_arange_u64(device ulong* out [[buffer(0)]], constant ulong& start [[buffer(1)]], constant ulong& step [[buffer(2)]], constant uint& count [[buffer(3)]], uint i [[thread_position_in_grid]]) { qs_arange(out, start, step, count, i); }
 
 struct QsFill64Params {
     uint count;

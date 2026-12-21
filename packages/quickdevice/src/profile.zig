@@ -139,7 +139,72 @@ pub const Os = enum(u8) {
     }
 };
 
-pub const Origin = enum { missing, host, metal, catalog, derived, declared, user, project, environment, explicit };
+pub const Origin = enum {
+    missing,
+    host,
+    metal,
+    catalog,
+    derived,
+    declared,
+    user,
+    project,
+    environment,
+    explicit,
+
+    /// True iff this origin represents a live hardware/OS probe observation (`.host`, `.metal`)
+    /// or a capability derived directly from live hardware observation via `capability.zig`
+    /// (`.derived`). Never true for `.catalog`, `.declared`, `.user`, `.project`, `.environment`,
+    /// or `.explicit`.
+    pub fn isProbed(self: Origin) bool {
+        return self == .host or self == .metal or self == .derived;
+    }
+};
+
+/// Single-owner catalog entry for a hardware capability feature (#826).
+/// When `attested == true`, a target requiring this feature matches ONLY when a live
+/// `.host` or `.metal` probe reported it — catalog enrichment, declared devices, and
+/// overlays may remove an attested feature but may never add or forge one.
+pub const FeatureSpec = struct {
+    name: []const u8,
+    attested: bool = false,
+};
+
+pub const FEATURE_CATALOG = [_]FeatureSpec{
+    // Hardware-attested features (live .host/.metal probe only).
+    .{ .name = "metal4", .attested = true },
+    .{ .name = "nax_int8", .attested = true },
+    .{ .name = "nax_bf16", .attested = true },
+    // Non-attested capability features.
+    .{ .name = "bf16", .attested = false },
+    .{ .name = "fp16", .attested = false },
+    .{ .name = "int8", .attested = false },
+    .{ .name = "fp8", .attested = false },
+    .{ .name = "fp4", .attested = false },
+    .{ .name = "simdgroup_matrix", .attested = false },
+    .{ .name = "flash_attn", .attested = false },
+    .{ .name = "rdna4", .attested = false },
+    .{ .name = "wmma_bf16", .attested = false },
+    .{ .name = "wmma_fp8", .attested = false },
+    .{ .name = "wave32", .attested = false },
+    .{ .name = "mfma", .attested = false },
+    .{ .name = "wave64", .attested = false },
+    .{ .name = "tma", .attested = false },
+    .{ .name = "tensor_cores", .attested = false },
+};
+
+pub fn lookupFeatureSpec(name: []const u8) ?FeatureSpec {
+    @setEvalBranchQuota(10000);
+    for (FEATURE_CATALOG) |spec| {
+        if (std.ascii.eqlIgnoreCase(spec.name, name)) return spec;
+    }
+    return null;
+}
+
+/// True iff `name` is marked `attested = true` in `FEATURE_CATALOG`.
+pub fn isAttestedFeature(name: []const u8) bool {
+    if (lookupFeatureSpec(name)) |spec| return spec.attested;
+    return false;
+}
 
 pub const Provenance = struct {
     name: Origin = .missing,
@@ -155,13 +220,14 @@ pub const Provenance = struct {
     unified_memory: Origin = .missing,
     memory_bandwidth_gbs: Origin = .missing,
     shared_mem_kb: Origin = .missing,
+    slc_exclusive_bytes: Origin = .missing,
     max_threads_per_group: Origin = .missing,
     driver_version: Origin = .missing,
     runtime_abi: Origin = .missing,
     os_version: Origin = .missing,
 };
 
-/// Enum of the 17 scalar fields owned by `Provenance` (in `Provenance` declaration order).
+/// Enum of the 18 scalar fields owned by `Provenance` (in `Provenance` declaration order).
 pub const ScalarField = std.meta.FieldEnum(Provenance);
 
 /// Field value type for a scalar field `f` in `DeviceProfile`.
@@ -177,14 +243,14 @@ pub fn isUnsetString(s: []const u8) bool {
 
 /// Single scalar-unset rule for every field in `Provenance` (Invariant 2):
 /// - `[]const u8`: `""` or `"unknown"` (any case)
-/// - `u32`: `0`
+/// - `u32` / `u64`: `0`
 /// - `Vendor` / `Arch` / `Os`: `.unknown`
 /// - `bool` (`unified_memory`): no unset value (presence is provenance-only; missing holds `false`)
 pub fn isUnset(comptime f: ScalarField, value: ScalarFieldType(f)) bool {
     const T = ScalarFieldType(f);
     return switch (T) {
         []const u8 => isUnsetString(value),
-        u32 => value == 0,
+        u32, u64 => value == 0,
         Vendor, Arch, Os => value == .unknown,
         bool => false,
         else => @compileError("unsupported DeviceProfile scalar field type for " ++ @tagName(f)),
@@ -196,7 +262,7 @@ pub fn canonicalUnset(comptime f: ScalarField) ScalarFieldType(f) {
     const T = ScalarFieldType(f);
     return switch (T) {
         []const u8 => "",
-        u32 => 0,
+        u32, u64 => 0,
         Vendor, Arch, Os => .unknown,
         bool => false,
         else => @compileError("unsupported DeviceProfile scalar field type for " ++ @tagName(f)),
@@ -393,6 +459,9 @@ pub const DeviceProfile = struct {
     unified_memory: bool = false,
     memory_bandwidth_gbs: u32 = 0,
     shared_mem_kb: u32 = 0,
+    /// Optional static chip SLC exclusive budget (bytes; 0 = unset / `.missing`).
+    /// Schema v1 optional field (#483: uncited SKUs remain 0; `QsDeviceSummary` untouched).
+    slc_exclusive_bytes: u64 = 0,
     max_threads_per_group: u32 = 0,
     driver_version: []const u8 = "",
     os_version: []const u8 = "",
@@ -434,6 +503,7 @@ pub const DeviceProfile = struct {
             .unified_memory = self.unified_memory,
             .memory_bandwidth_gbs = self.memory_bandwidth_gbs,
             .shared_mem_kb = self.shared_mem_kb,
+            .slc_exclusive_bytes = self.slc_exclusive_bytes,
             .max_threads_per_group = self.max_threads_per_group,
         };
         errdefer copy.deinit(allocator);
@@ -602,6 +672,12 @@ pub const DeviceProfile = struct {
         while (self.features_origins.items.len < self.features.len) self.features_origins.appendAssumeCapacity(.missing);
         self.features = try appendStrItem(allocator, self.features, trimmed);
         self.features_origins.appendAssumeCapacity(origin);
+    }
+
+    /// True iff `feature` is present with a live probe / capability-derived origin (`.host`, `.metal`, `.derived`).
+    pub fn hasProbedFeature(self: *const DeviceProfile, feature: []const u8) bool {
+        const orig = self.featureOrigin(feature) orelse return false;
+        return orig.isProbed();
     }
 
     pub fn addTag(self: *DeviceProfile, allocator: Allocator, tag: []const u8) !void {

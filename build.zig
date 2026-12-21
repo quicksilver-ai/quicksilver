@@ -12,8 +12,45 @@
 const std = @import("std");
 const quickdevice_build = @import("quickdevice");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
+pub const DepRootOverride = build_graph_audit.DepRootOverride;
+pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
+pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
+const fusion_units = @import("packages/groups/fusion/units.zig");
 const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
 const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
+
+const KernelGroupUnits = struct {
+    name: []const u8,
+    units: []const []const u8,
+};
+
+const KERNEL_GROUPS = [_]KernelGroupUnits{
+    .{ .name = "fusion", .units = &fusion_units.KERNEL_UNITS },
+    .{ .name = "nax_int8", .units = &nax_int8_units.KERNEL_UNITS },
+    .{ .name = "nax_bf16", .units = &nax_bf16_units.KERNEL_UNITS },
+};
+
+fn addKernelGroupUnitImports(
+    b: *std.Build,
+    comptime group_name: []const u8,
+    mod: *std.Build.Module,
+) void {
+    inline for (KERNEL_GROUPS) |kg| {
+        if (comptime std.mem.eql(u8, kg.name, group_name)) {
+            const units_mod = b.createModule(.{
+                .root_source_file = b.path("packages/groups/" ++ kg.name ++ "/units.zig"),
+            });
+            mod.addImport("units", units_mod);
+            inline for (kg.units) |unit| {
+                mod.addAnonymousImport(unit, .{
+                    .root_source_file = b.path("packages/groups/" ++ kg.name ++ "/kernels/" ++ unit),
+                });
+            }
+            return;
+        }
+    }
+    @compileError("unknown kernel group: " ++ group_name);
+}
 
 const CoreModulesOpts = struct {
     target: std.Build.ResolvedTarget,
@@ -250,6 +287,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .target = opts.target,
         .optimize = opts.optimize,
         .imports = &.{
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
@@ -290,6 +328,11 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .optimize = .ReleaseFast,
             .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
+        const kg_elem_host = b.createModule(.{
+            .root_source_file = b.path("packages/groups/elem/root.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+        });
         const kg_llm_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/llm/root.zig"),
             .target = host,
@@ -316,6 +359,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .target = host,
             .optimize = .ReleaseFast,
             .imports = &.{
+                .{ .name = "quickgroup_elem", .module = kg_elem_host },
                 .{ .name = "quickgroup_llm", .module = kg_llm_host },
                 .{ .name = "quickgroup_ops", .module = kg_ops_host },
                 .{ .name = "quickgroup_nax", .module = kg_nax_host },
@@ -338,6 +382,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             kg_smoke_host,
             metal_verify_host,
             kg_formats_host,
+            kg_elem_host,
             kg_llm_host,
             kg_ops_host,
             kg_nax_host,
@@ -431,7 +476,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "capability", .module = capability_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
-            .{ .name = "devmatch", .module = devmatch_mod },
+            .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
@@ -491,7 +536,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "capability", .module = capability_mod },
                 .{ .name = "op_contract", .module = op_contract_mod },
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
-                .{ .name = "devmatch", .module = devmatch_mod },
+                .{ .name = "quickdevice", .module = qdev_mod },
                 .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
                 .{ .name = "quickgroup_elem", .module = kg_elem_mod },
                 .{ .name = "quickgroup_llm", .module = kg_llm_mod },
@@ -968,14 +1013,18 @@ pub fn addZigCheck(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    metal_units_mod: *std.Build.Module,
+    qsenv_mod: *std.Build.Module,
 ) *std.Build.Step {
-    return addZigCheckHandles(b, test_step, optimize).step;
+    return addZigCheckHandles(b, test_step, optimize, metal_units_mod, qsenv_mod).step;
 }
 
 fn addZigCheckHandles(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    metal_units_mod: *std.Build.Module,
+    qsenv_mod: *std.Build.Module,
 ) ZigCheckHandles {
     const host = b.graph.host;
     // Detect repo root, active Zig std dir, and any unpacked CI toolchain directory under repo root.
@@ -1023,7 +1072,11 @@ fn addZigCheckHandles(
         .root_source_file = b.path("src/zigcheck/tests.zig"),
         .target = host,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "metal_units", .module = metal_units_mod },
+        },
     });
+    test_mod.addImport("qsenv", qsenv_mod);
     test_mod.addOptions("zc_test_opts", zc_test_opts);
     const unit_tests = b.addTest(.{
         .name = "zigcheck-unit-test",
@@ -1036,11 +1089,16 @@ fn addZigCheckHandles(
         .root_source_file = b.path("src/zigcheck/main.zig"),
         .target = host,
         .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "metal_units", .module = metal_units_mod },
+        },
     });
+    exe_mod.addImport("qsenv", qsenv_mod);
     const exe = b.addExecutable(.{
         .name = "zigcheck",
         .root_module = exe_mod,
     });
+    b.installArtifact(exe);
     const run_check = b.addRunArtifact(exe);
     run_check.addDirectoryArg(b.path("."));
     if (detected_skip_root_dir) |base| {
@@ -1382,7 +1440,7 @@ pub fn build(b: *std.Build) void {
         objc_no_env_step.dependOn(&run_grep.step);
     }
 
-    const zc_handles = addZigCheckHandles(b, test_step, optimize);
+    const zc_handles = addZigCheckHandles(b, test_step, optimize, core_host.metal_units, core_host.qsenv);
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{
@@ -1761,11 +1819,19 @@ pub fn build(b: *std.Build) void {
     const update_env_docs_step = b.step("update-env-docs", "Regenerate docs/ENVIRONMENT.md from packages/qsenv/src/qsenv.zig");
     update_env_docs_step.dependOn(&run_gen_env_docs.step);
 
-    // Compile and execute `qsenv-gen-docs` into a scratch build output during `qsenv-test` (and
-    // `zig build test`) so `update-env-docs` cannot silently rot without mutating the source tree.
+    // Compile and run `qsenv-gen-docs` to a scratch output plus the cross-language name check
+    // on every `qsenv-test` (and `zig build test`) so neither can silently rot.
     const run_gen_env_docs_smoke = b.addRunArtifact(qsenv_gen_docs_exe);
     _ = run_gen_env_docs_smoke.addOutputFileArg("ENVIRONMENT.md");
     qsenv_test_step.dependOn(&run_gen_env_docs_smoke.step);
+
+    const check_env_names_cmd = b.addSystemCommand(&.{ "python3", "scripts/check-env-names.py", "--self-test", "--names-exe" });
+    check_env_names_cmd.setCwd(b.path("."));
+    check_env_names_cmd.addFileArg(qsenv_gen_docs_exe.getEmittedBin());
+    check_env_names_cmd.addArg("--repo-root");
+    check_env_names_cmd.addDirectoryArg(b.path("."));
+    check_env_names_cmd.has_side_effects = true;
+    qsenv_test_step.dependOn(&check_env_names_cmd.step);
 
     const qsyaml_unit_tests = b.addTest(.{
         .name = "qsyaml-unit-test",
@@ -2060,6 +2126,34 @@ pub fn build(b: *std.Build) void {
         quicktok_dylib_tsan_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-tsan-test").step);
     }
 
+    const quicktok_golden_manifest_opt = b.option([]const u8, "quicktok-golden-manifest", "Path to golden_manifest.json produced by scripts/quicktok/gen_golden.py (required for quicktok-golden-test)");
+    const quicktok_golden_step = b.step("quicktok-golden-test", "Replay real-model golden_manifest.json through Zig quicktok wrapper (requires -Dquicktok-lib and -Dquicktok-golden-manifest)");
+    if (quicktok_lib_opt != null and quicktok_golden_manifest_opt != null) {
+        const quicktok_golden_opts = b.addOptions();
+        quicktok_golden_opts.addOption([]const u8, "quicktok_lib_path", quicktok_lib_opt.?);
+        quicktok_golden_opts.addOption([]const u8, "golden_manifest_path", quicktok_golden_manifest_opt.?);
+        const quicktok_golden_test_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quicktok/src/golden_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core.fsopen },
+                .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quicktok_golden_opts", .module = quicktok_golden_opts.createModule() },
+            },
+        });
+        const quicktok_golden_tests = b.addTest(.{
+            .name = "quicktok-golden-test",
+            .root_module = quicktok_golden_test_mod,
+        });
+        const run_quicktok_golden = b.addRunArtifact(quicktok_golden_tests);
+        run_quicktok_golden.has_side_effects = true;
+        quicktok_golden_step.dependOn(&run_quicktok_golden.step);
+    } else {
+        quicktok_golden_step.dependOn(&b.addFail("-Dquicktok-lib=<path> and -Dquicktok-golden-manifest=<path> are required for quicktok-golden-test").step);
+    }
+
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
     qdev_test_step.dependOn(&b.addRunArtifact(cabi_error_unit_tests).step);
     {
@@ -2277,30 +2371,10 @@ pub fn build(b: *std.Build) void {
     const run_gen_dev = b.addRunArtifact(kg_fusion_gen);
     run_gen_dev.addArg("--device-msl");
     const gen_dev_dir = run_gen_dev.addOutputDirectoryArg("fusion_device");
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/map_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/rope_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/smoke_bf16_hooks.qkh.hpp"));
-    inline for (nax_int8_units.KERNEL_UNITS) |unit| {
-        run_gen_dev.addFileArg(b.path("packages/groups/nax_int8/kernels/" ++ unit));
-    }
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf04_hooks.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/fwht256_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/row_quant_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/head_norm_rope_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/drf07_hooks.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_kv_append_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_hint4l_unpack_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_block_quant_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr2_sampling_cores.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3a_hint8_gemv_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3a_moe_stage1_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3a_hint4l_moe_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3b_moe_router_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/pr3b_qsa_tail_commit_core.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x1_x5_extensions.qkh.hpp"));
-    run_gen_dev.addFileArg(b.path("packages/groups/fusion/kernels/x8_x17_extensions.qkh.hpp"));
-    inline for (nax_bf16_units.KERNEL_UNITS) |unit| {
-        run_gen_dev.addFileArg(b.path("packages/groups/nax_bf16/kernels/" ++ unit));
+    inline for (KERNEL_GROUPS) |kg| {
+        inline for (kg.units) |unit| {
+            run_gen_dev.addFileArg(b.path("packages/groups/" ++ kg.name ++ "/kernels/" ++ unit));
+        }
     }
 
     const kg_fusion_generated_pkg_mod = b.createModule(.{
@@ -2311,6 +2385,57 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
         },
     });
+
+    // Unified host-independent kernel-group invariant checker (R1, R2, R2b, R3, R4).
+    {
+        const kg_check_mod = b.createModule(.{
+            .root_source_file = b.path("packages/groups/kernel_groups_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core_host.fsopen },
+                .{ .name = "qsyaml", .module = core_host.qsyaml },
+                .{ .name = "quickgroup_common_header", .module = core_host.quickgroup_common_header },
+                .{ .name = "metal_units", .module = core_host.metal_units },
+            },
+        });
+        const kg_check_exe = b.addExecutable(.{
+            .name = "kernel-groups-check",
+            .root_module = kg_check_mod,
+        });
+        const run_kg_check = b.addRunArtifact(kg_check_exe);
+        run_kg_check.setCwd(b.path("."));
+        run_kg_check.has_side_effects = true;
+        run_kg_check.addArg("--repo");
+        run_kg_check.addDirectoryArg(b.path("."));
+        run_kg_check.addArg("--gen-dev");
+        run_kg_check.addDirectoryArg(gen_dev_dir);
+        inline for (KERNEL_GROUPS) |kg| {
+            run_kg_check.addArg("--group");
+            run_kg_check.addArg(kg.name);
+            comptime var csv: []const u8 = "";
+            inline for (kg.units, 0..) |u, ui| {
+                if (ui > 0) csv = csv ++ ",";
+                csv = csv ++ u;
+            }
+            run_kg_check.addArg(csv);
+        }
+        const kg_check_tests = b.addTest(.{
+            .name = "kernel-groups-check-unit-test",
+            .filters = filters,
+            .root_module = kg_check_mod,
+        });
+        const run_kg_check_tests = b.addRunArtifact(kg_check_tests);
+
+        const kg_check_step = b.step(
+            "kernel-groups-check",
+            "Verify kernel-group unit lists (R1), backends.tsv (R2), metal_units modes (R2b), endpoints (R3), and manifest deps/cycles (R4)",
+        );
+        kg_check_step.dependOn(&run_kg_check.step);
+        kg_check_step.dependOn(&run_kg_check_tests.step);
+        test_step.dependOn(kg_check_step);
+    }
     const kg_fusion_generated_test_mod = b.createModule(.{
         .root_source_file = gen_dev_dir.path(b, "fusion_kernels.zig"),
         .target = target,
@@ -2379,6 +2504,7 @@ pub fn build(b: *std.Build) void {
     run_kg_fusion_zo.addDirectoryArg(gen_dev_dir);
     _ = run_kg_fusion_zo.addOutputFileArg("zero_overhead.ok");
 
+    const kg_umbrellas_wf = b.addWriteFiles();
     const kg_fusion_cpp_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -2386,6 +2512,15 @@ pub fn build(b: *std.Build) void {
     });
     kg_fusion_cpp_mod.addIncludePath(b.path("packages/groups/common/include"));
     kg_fusion_cpp_mod.addIncludePath(gen_hdr_dir);
+    inline for (KERNEL_GROUPS) |kg| {
+        comptime var umbrella_src: []const u8 = "// SPDX-License-Identifier: Apache-2.0\n// AUTO-GENERATED umbrella header for " ++ kg.name ++ ".\n#pragma once\n";
+        inline for (kg.units) |unit| {
+            umbrella_src = umbrella_src ++ "#include \"" ++ unit ++ "\"\n";
+        }
+        _ = kg_umbrellas_wf.add(kg.name ++ "_all_units.h", umbrella_src);
+        kg_fusion_cpp_mod.addIncludePath(b.path("packages/groups/" ++ kg.name ++ "/kernels"));
+    }
+    kg_fusion_cpp_mod.addIncludePath(kg_umbrellas_wf.getDirectory());
     kg_fusion_cpp_mod.addCSourceFile(.{
         .file = b.path("packages/groups/fusion/test/gen_verify.cpp"),
         .flags = &.{ "-std=c++14", "-Wall", "-Wextra", "-Werror" },
@@ -2670,14 +2805,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     for ([_]*std.Build.Module{ kg_nax_int8_mod, kg_nax_int8_test_mod }) |m| {
-        inline for (nax_int8_units.KERNEL_UNITS) |unit| {
-            m.addAnonymousImport(unit, .{
-                .root_source_file = b.path("packages/groups/nax_int8/kernels/" ++ unit),
-            });
-        }
-        m.addAnonymousImport("backends.tsv", .{
-            .root_source_file = b.path("packages/groups/nax_int8/backends.tsv"),
-        });
+        addKernelGroupUnitImports(b, "nax_int8", m);
     }
     const kg_nax_int8_tests = b.addTest(.{
         .filters = filters,
@@ -2690,27 +2818,37 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_nax_int8_step);
 
     // Composable Apple Metal 4.0 NAX BF16 MatmulCore kernel group.
-    const kg_nax_bf16_mod = b.createModule(.{
+    const kg_nax_bf16_mod = b.addModule("quickgroup_nax_bf16", .{
         .root_source_file = b.path("packages/groups/nax_bf16/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
-            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_pkg_mod },
         },
     });
-    inline for (nax_bf16_units.KERNEL_UNITS) |unit| {
-        kg_nax_bf16_mod.addAnonymousImport(unit, .{
-            .root_source_file = b.path("packages/groups/nax_bf16/kernels/" ++ unit),
-        });
-    }
-    kg_nax_bf16_mod.addAnonymousImport("backends.tsv", .{
-        .root_source_file = b.path("packages/groups/nax_bf16/backends.tsv"),
+    const kg_nax_bf16_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_bf16/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
+        },
     });
+    for ([_]*std.Build.Module{ kg_nax_bf16_mod, kg_nax_bf16_test_mod }) |m| {
+        addKernelGroupUnitImports(b, "nax_bf16", m);
+    }
     const kg_nax_bf16_tests = b.addTest(.{
         .filters = filters,
         .name = "quickgroup-nax-bf16-test",
-        .root_module = kg_nax_bf16_mod,
+        .root_module = kg_nax_bf16_test_mod,
     });
     const run_kg_nax_bf16 = b.addRunArtifact(kg_nax_bf16_tests);
     const kg_nax_bf16_step = b.step("quickgroup-nax-bf16-test", "Run quickgroup-nax-bf16 composable NAX BF16 MatmulCore contract and ABI tests");
@@ -2745,6 +2883,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quickgroup_attn", .module = kg_attn_mod },
+                .{ .name = "quickgroup_common", .module = kg_common_mod },
             },
         }),
     });
@@ -2784,13 +2923,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_attn", .module = kg_attn_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
-            .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_mod },
+            .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_test_mod },
             .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },

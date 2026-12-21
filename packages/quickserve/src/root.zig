@@ -20,3 +20,7 @@ pub const TokenizerError = tokenizer.TokenizerError;
 pub const HttpServer = http_server.HttpServer;
 pub const ServerConfig = http_server.ServerConfig;
 pub const CliArgs = cli.CliArgs;
+
+test {
+    _ = engine_host;
+}

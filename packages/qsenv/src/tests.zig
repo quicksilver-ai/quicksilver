@@ -240,7 +240,7 @@ test "qsenv.Config.initFromEnv resolves current process environment once" {
     try std.testing.expectEqualStrings("", diag.var_name);
 }
 
-test "qsenv.formatDocs renders every TABLE entry deterministically" {
+test "qsenv.formatDocs renders every TABLE entry deterministically with direction and bounds" {
     const md = try qsenv.formatDocs(std.testing.allocator);
     defer std.testing.allocator.free(md);
 
@@ -248,5 +248,113 @@ test "qsenv.formatDocs renders every TABLE entry deterministically" {
         try std.testing.expect(std.mem.indexOf(u8, md, row.name) != null);
         try std.testing.expect(std.mem.indexOf(u8, md, row.consumer) != null);
         try std.testing.expect(std.mem.indexOf(u8, md, row.doc) != null);
+        try std.testing.expect(std.mem.indexOf(u8, md, row.direction.label()) != null);
     }
+    try std.testing.expect(std.mem.indexOf(u8, md, "`32`..=`256`, multiple of `32`") != null);
+}
+
+test "qsenv.formatEnvError (item 36): CLI full value and C ABI 96-char cut share one formatter" {
+    const alloc = std.testing.allocator;
+    const long_val: [120]u8 = @splat('x');
+    const short_val: [96]u8 = @splat('x');
+    const diag: qsenv.ParseDiagnostic = .{
+        .var_name = qsenv.name(.cuda_rms_threads),
+        .raw_value = &long_val,
+        .expected = qsenv.grammarExpected(.cuda_rms_threads),
+    };
+
+    var cli_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer cli_aw.deinit();
+    try qsenv.formatEnvError(&cli_aw.writer, diag, null);
+
+    var cabi_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer cabi_aw.deinit();
+    try qsenv.formatEnvError(&cabi_aw.writer, diag, 96);
+
+    var memo: qsenv.Memo(.libquicksilver) = .{};
+    memo.fail(diag);
+    try std.testing.expectEqualStrings(cabi_aw.written(), memo.lastError());
+
+    const expected_cli = try std.fmt.allocPrint(
+        alloc,
+        "invalid environment variable {s}=\"{s}\" (expected {s})",
+        .{ qsenv.name(.cuda_rms_threads), long_val[0..], qsenv.grammarExpected(.cuda_rms_threads) },
+    );
+    defer alloc.free(expected_cli);
+    const expected_cabi = try std.fmt.allocPrint(
+        alloc,
+        "invalid environment variable {s}=\"{s}...\" (expected {s})",
+        .{ qsenv.name(.cuda_rms_threads), short_val[0..], qsenv.grammarExpected(.cuda_rms_threads) },
+    );
+    defer alloc.free(expected_cabi);
+    try std.testing.expectEqualStrings(expected_cli, cli_aw.written());
+    try std.testing.expectEqualStrings(expected_cabi, cabi_aw.written());
+}
+
+test "qsenv.formatNames emits every TABLE row name one per line" {
+    const names = try qsenv.formatNames(std.testing.allocator);
+    defer std.testing.allocator.free(names);
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, names, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        try std.testing.expectEqualStrings(qsenv.TABLE[count].name, line);
+        count += 1;
+    }
+    try std.testing.expectEqual(qsenv.TABLE.len, count);
+}
+
+test "qsenv.Config QUICKSILVER_ENDPOINT is owned across libquicksilver, quickdevice, and qpk (#826)" {
+    var diag: qsenv.ParseDiagnostic = .{};
+
+    inline for (.{ qsenv.Image.libquicksilver, qsenv.Image.quickdevice, qsenv.Image.qpk }) |img| {
+        const unset_cfg = try qsenv.Config.initForImageFromLookup(
+            img,
+            SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = null },
+            SingleVarLookup.lookup,
+            &diag,
+        );
+        try std.testing.expectEqual(@as(?[]const u8, null), unset_cfg.get(.endpoint));
+
+        const empty_cfg = try qsenv.Config.initForImageFromLookup(
+            img,
+            SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = "" },
+            SingleVarLookup.lookup,
+            &diag,
+        );
+        try std.testing.expectEqual(@as(?[]const u8, null), empty_cfg.get(.endpoint));
+
+        const set_cfg = try qsenv.Config.initForImageFromLookup(
+            img,
+            SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = "rdna4" },
+            SingleVarLookup.lookup,
+            &diag,
+        );
+        try std.testing.expectEqualStrings("rdna4", set_cfg.get(.endpoint).?);
+    }
+}
+
+test "qsenv.Config.initForImageFromLookup(.qpk) looks up every readable row and zero export-only rows" {
+    const Counter = struct {
+        total: usize = 0,
+        export_only_hits: usize = 0,
+        fn lookup(self: *@This(), key: [:0]const u8) ?[]const u8 {
+            self.total += 1;
+            for (qsenv.TABLE) |row| {
+                if (std.mem.eql(u8, row.name, key) and row.direction == .@"export") {
+                    self.export_only_hits += 1;
+                }
+            }
+            return null;
+        }
+    };
+    var expected_readable: usize = 0;
+    for (qsenv.TABLE) |row| {
+        if (row.images.qpk and row.direction.isReadable()) expected_readable += 1;
+    }
+    var counter: Counter = .{};
+    var diag: qsenv.ParseDiagnostic = .{};
+    _ = try qsenv.Config.initForImageFromLookup(.qpk, &counter, Counter.lookup, &diag);
+    try std.testing.expectEqual(expected_readable, counter.total);
+    try std.testing.expectEqual(@as(usize, 0), counter.export_only_hits);
 }

@@ -12,24 +12,26 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const qsenv = @import("qsenv");
 const manifest = @import("manifest.zig");
 
 const Allocator = std.mem.Allocator;
 
-// ── Single-Owner Environment Variable Names ──────────────────────────────────
+// ── Environment Variable Names (owned by `qsenv.TABLE`) ──────────────────────
 
-pub const ENDPOINT_VAR: [:0]const u8 = "QUICKSILVER_ENDPOINT";
-pub const DEVICE_VAR: [:0]const u8 = "QPK_DEVICE";
-pub const DEVICE_FILE_VAR: [:0]const u8 = "QPK_DEVICE_FILE";
-pub const RECIPES_VAR: [:0]const u8 = "QPK_RECIPES";
-pub const DEVICE_ID_VAR: [:0]const u8 = "QPK_DEVICE_ID";
+pub const ENDPOINT_VAR: [:0]const u8 = qsenv.name(.endpoint);
+pub const DEVICE_VAR: [:0]const u8 = qsenv.name(.qpk_device);
+pub const DEVICE_FILE_VAR: [:0]const u8 = qsenv.name(.qpk_device_file);
+pub const RECIPES_VAR: [:0]const u8 = qsenv.name(.qpk_recipes);
+pub const DEVICE_ID_VAR: [:0]const u8 = qsenv.name(.qpk_device_id);
 
-pub const OUTPUT_ENDPOINT_VAR: [:0]const u8 = "QPK_ENDPOINT";
-pub const QUICKPACK_ROOT_VAR: [:0]const u8 = "QUICKPACK_ROOT";
-pub const QUICKPACK_HOME_VAR: [:0]const u8 = "QUICKPACK_HOME";
-pub const QUICKSILVER_HOME_VAR: [:0]const u8 = "QUICKSILVER_HOME";
-pub const QUICKSILVER_BACKEND_PATH_VAR: [:0]const u8 = "QUICKSILVER_BACKEND_PATH";
-pub const OUTPUT_KEYS_VAR: [:0]const u8 = "QPK_OUTPUT_KEYS";
+pub const OUTPUT_ENDPOINT_VAR: [:0]const u8 = qsenv.name(.qpk_endpoint);
+pub const QUICKPACK_ROOT_VAR: [:0]const u8 = qsenv.name(.quickpack_root);
+pub const QUICKPACK_HOME_VAR: [:0]const u8 = qsenv.name(.quickpack_home);
+pub const QUICKSILVER_HOME_VAR: [:0]const u8 = qsenv.name(.quicksilver_home);
+pub const QUICKSILVER_BACKEND_PATH_VAR: [:0]const u8 = qsenv.name(.backend_path);
+pub const OUTPUT_KEYS_VAR: [:0]const u8 = qsenv.name(.qpk_output_keys);
+pub const HF_TOKEN_VAR: [:0]const u8 = qsenv.name(.hf_token);
 
 /// The five boundary declaration/device variables cleared before `Declaration.exportTo`.
 pub const TARGET_VARS = [_][:0]const u8{
@@ -144,11 +146,6 @@ pub const Declaration = struct {
         return self.endpoint != null or self.device != .none or self.recipes.items.len > 0;
     }
 
-    /// Returns the declared endpoint or the build host default (`metal` on macOS, `cpu` elsewhere).
-    pub fn activeEndpoint(self: *const Declaration) []const u8 {
-        return self.endpoint orelse manifest.defaultHostEndpoint();
-    }
-
     pub fn eql(self: *const Declaration, other: *const Declaration) bool {
         const ep_eq = if (self.endpoint) |a|
             (if (other.endpoint) |b| std.mem.eql(u8, a, b) else false)
@@ -229,6 +226,7 @@ pub const EnvInput = struct {
     device: ?[]const u8 = null,
     device_file: ?[]const u8 = null,
     recipes: ?[]const u8 = null,
+    home: ?[]const u8 = null,
 };
 
 fn nonEmptyOpt(val: ?[]const u8) ?[]const u8 {
@@ -485,10 +483,10 @@ test "declaration: round-trip property across endpoint x device x recipes with s
                 if (dev_case != .none) parent_env.device_file = "/nonexistent/stale.yaml";
 
                 var flags: Flags = .{};
-                if (ep_case == .explicit) flags.endpoint = "cuda";
+                if (ep_case == .explicit) flags.endpoint = "cpu";
                 switch (dev_case) {
                     .none => {},
-                    .id => flags.device = "bare-gpu-1",
+                    .id => flags.device = "apple-m4",
                     .file_plain => flags.device = plain_rel,
                     .file_split => flags.device = split_rel,
                     .file_slash => flags.device = slash_rel,
@@ -547,7 +545,7 @@ test "declaration: round-trip property across endpoint x device x recipes with s
                 if (ep_case == .none) {
                     try std.testing.expect(child_env.get(ENDPOINT_VAR) == null);
                 } else {
-                    try std.testing.expectEqualStrings("cuda", child_env.get(ENDPOINT_VAR).?);
+                    try std.testing.expectEqualStrings("cpu", child_env.get(ENDPOINT_VAR).?);
                 }
                 switch (dev_case) {
                     .none => {
@@ -556,9 +554,9 @@ test "declaration: round-trip property across endpoint x device x recipes with s
                         try std.testing.expect(child_env.get(DEVICE_ID_VAR) == null);
                     },
                     .id => {
-                        try std.testing.expectEqualStrings("bare-gpu-1", child_env.get(DEVICE_VAR).?);
+                        try std.testing.expectEqualStrings("apple-m4", child_env.get(DEVICE_VAR).?);
                         try std.testing.expect(child_env.get(DEVICE_FILE_VAR) == null);
-                        try std.testing.expectEqualStrings("bare-gpu-1", child_env.get(DEVICE_ID_VAR).?);
+                        try std.testing.expectEqualStrings("apple-m4", child_env.get(DEVICE_ID_VAR).?);
                     },
                     .file_plain, .file_split, .file_slash => {
                         try std.testing.expect(child_env.get(DEVICE_VAR) == null);
@@ -676,4 +674,37 @@ test "declaration: D2 dual env device refusal, lexical join without '..' folding
     try std.testing.expect(!isReservedKey("QPK_SETTING_NAX"));
     try std.testing.expect(!isReservedKey("PATH"));
     try std.testing.expect(!isReservedKey("qpk_device"));
+}
+
+test "declaration (D1 name parity): TARGET_VARS, RESERVED_KEYS, and output keys match exported qsenv.TABLE rows" {
+    const checkInExportedTable = struct {
+        fn run(key: [:0]const u8) !void {
+            for (qsenv.TABLE) |row| {
+                if (std.mem.eql(u8, row.name, key)) {
+                    try std.testing.expect(row.direction.isExported());
+                    return;
+                }
+            }
+            return error.MissingFromQsenvTable;
+        }
+    }.run;
+
+    for (TARGET_VARS) |k| try checkInExportedTable(k);
+    for (RESERVED_KEYS) |k| try checkInExportedTable(k);
+    for ([_][:0]const u8{
+        DEVICE_ID_VAR,
+        OUTPUT_ENDPOINT_VAR,
+        QUICKPACK_ROOT_VAR,
+        QUICKSILVER_HOME_VAR,
+        OUTPUT_KEYS_VAR,
+    }) |k| {
+        try checkInExportedTable(k);
+    }
+
+    // Conversely, every exported row in qsenv.TABLE must appear in RESERVED_KEYS.
+    for (qsenv.TABLE) |row| {
+        if (row.direction.isExported()) {
+            try std.testing.expect(isReservedKey(row.name));
+        }
+    }
 }

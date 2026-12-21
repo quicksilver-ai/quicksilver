@@ -20,7 +20,7 @@
 //!   (unknown or non-matching pins fail closed), and `KernelBundle.preflight(backend)`.
 
 const std = @import("std");
-pub const devmatch = @import("devmatch");
+pub const devmatch = @import("quickdevice").devmatch;
 pub const op_contract = @import("op_contract");
 const types = @import("../types.zig");
 const backend_mod = @import("../backend/backend.zig");

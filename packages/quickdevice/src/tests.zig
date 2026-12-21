@@ -13,7 +13,6 @@ const std = @import("std");
 const qd = @import("quickdevice");
 const cabi_error = @import("cabi_error");
 
-const testing = std.testing;
 
 const M5_ULTRA_YAML =
     \\# Host hardware profile for qualification-host-1
@@ -110,50 +109,50 @@ const CUDA_SM100_YAML =
 ;
 
 test "quickdevice.yaml: parse, clone, predicates, JSON, and byte-identical YAML round-trip" {
-    const alloc = testing.allocator;
+    const alloc = std.testing.allocator;
 
     var p = try qd.parseProfileYaml(alloc, M5_ULTRA_YAML);
     defer p.deinit(alloc);
 
-    try testing.expectEqual(@as(u32, 1), p.schema_version);
-    try testing.expectEqualStrings("qualification-host-1", p.name);
-    try testing.expectEqualStrings("apple-m5-ultra-80c", p.device_id);
-    try testing.expectEqualStrings("Apple M5 Ultra", p.chip);
-    try testing.expectEqual(qd.Vendor.apple, p.vendor);
-    try testing.expectEqual(qd.Arch.arm64, p.arch);
-    try testing.expectEqual(qd.Os.macos, p.os);
-    try testing.expectEqualStrings("apple10", p.gpu_family);
-    try testing.expectEqual(@as(u32, 80), p.gpu_cores);
-    try testing.expectEqual(@as(u32, 32), p.cpu_cores);
-    try testing.expectEqual(@as(u32, 512), p.vram_gb);
-    try testing.expect(p.unified_memory);
-    try testing.expectEqual(@as(u32, 1228), p.memory_bandwidth_gbs);
-    try testing.expectEqual(@as(u32, 32), p.shared_mem_kb);
-    try testing.expectEqual(@as(u32, 1024), p.max_threads_per_group);
-    try testing.expectEqualStrings("Metal 4.0", p.driver_version);
-    try testing.expectEqualStrings("26.0", p.os_version);
+    try std.testing.expectEqual(@as(u32, 1), p.schema_version);
+    try std.testing.expectEqualStrings("qualification-host-1", p.name);
+    try std.testing.expectEqualStrings("apple-m5-ultra-80c", p.device_id);
+    try std.testing.expectEqualStrings("Apple M5 Ultra", p.chip);
+    try std.testing.expectEqual(qd.Vendor.apple, p.vendor);
+    try std.testing.expectEqual(qd.Arch.arm64, p.arch);
+    try std.testing.expectEqual(qd.Os.macos, p.os);
+    try std.testing.expectEqualStrings("apple10", p.gpu_family);
+    try std.testing.expectEqual(@as(u32, 80), p.gpu_cores);
+    try std.testing.expectEqual(@as(u32, 32), p.cpu_cores);
+    try std.testing.expectEqual(@as(u32, 512), p.vram_gb);
+    try std.testing.expect(p.unified_memory);
+    try std.testing.expectEqual(@as(u32, 1228), p.memory_bandwidth_gbs);
+    try std.testing.expectEqual(@as(u32, 32), p.shared_mem_kb);
+    try std.testing.expectEqual(@as(u32, 1024), p.max_threads_per_group);
+    try std.testing.expectEqualStrings("Metal 4.0", p.driver_version);
+    try std.testing.expectEqualStrings("26.0", p.os_version);
 
-    try testing.expect(p.hasEndpoint("metal"));
-    try testing.expect(p.hasEndpoint("METAL4"));
-    try testing.expect(!p.hasEndpoint("cuda"));
+    try std.testing.expect(p.hasEndpoint("metal"));
+    try std.testing.expect(p.hasEndpoint("METAL4"));
+    try std.testing.expect(!p.hasEndpoint("cuda"));
 
-    try testing.expect(p.hasFeature("nax_int8"));
-    try testing.expect(p.hasFeature("NAX_BF16"));
-    try testing.expect(!p.hasFeature("fp4"));
+    try std.testing.expect(p.hasFeature("nax_int8"));
+    try std.testing.expect(p.hasFeature("NAX_BF16"));
+    try std.testing.expect(!p.hasFeature("fp4"));
 
-    try testing.expect(p.hasTag("qualification-host"));
-    try testing.expect(p.hasTag("quant-hint8"));
-    try testing.expect(!p.hasTag("rdna4-dev"));
+    try std.testing.expect(p.hasTag("qualification-host"));
+    try std.testing.expect(p.hasTag("quant-hint8"));
+    try std.testing.expect(!p.hasTag("rdna4-dev"));
 
-    try testing.expectEqualStrings("64", p.getOverride("QWEN4_TILE_M").?);
-    try testing.expectEqualStrings("metal", p.getOverride("QUICKSILVER_ENDPOINT").?);
+    try std.testing.expectEqualStrings("64", p.getOverride("QWEN4_TILE_M").?);
+    try std.testing.expectEqualStrings("metal", p.getOverride(qd.c_abi.ENDPOINT_VAR).?);
 
     // Clone independence check.
     var cloned = try p.clone(alloc);
     defer cloned.deinit(alloc);
     try cloned.addTag(alloc, "ephemeral-clone-tag");
-    try testing.expect(cloned.hasTag("ephemeral-clone-tag"));
-    try testing.expect(!p.hasTag("ephemeral-clone-tag"));
+    try std.testing.expect(cloned.hasTag("ephemeral-clone-tag"));
+    try std.testing.expect(!p.hasTag("ephemeral-clone-tag"));
 
     // Byte-for-byte YAML round-trip stability.
     const y1 = try qd.serializeYaml(alloc, &p);
@@ -162,34 +161,34 @@ test "quickdevice.yaml: parse, clone, predicates, JSON, and byte-identical YAML 
     defer p2.deinit(alloc);
     const y2 = try qd.serializeYaml(alloc, &p2);
     defer alloc.free(y2);
-    try testing.expectEqualStrings(y1, y2);
+    try std.testing.expectEqualStrings(y1, y2);
 
     // JSON emission sanity check.
     const json = try qd.toJson(alloc, &p);
     defer alloc.free(json);
-    try testing.expect(std.mem.indexOf(u8, json, "\"device_id\": \"apple-m5-ultra-80c\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json, "\"unified_memory\": true") != null);
-    try testing.expect(std.mem.indexOf(u8, json, "\"QWEN4_TILE_M\": \"64\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"device_id\": \"apple-m5-ultra-80c\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"unified_memory\": true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"QWEN4_TILE_M\": \"64\"") != null);
 }
 
 test "quickdevice.yaml: device wrapper, tab rejection, and declared-over-probed merge" {
-    const alloc = testing.allocator;
+    const alloc = std.testing.allocator;
 
     // Tab indentation must be rejected.
     const bad_tab = "device_id: foo\n\tchip: bar\n";
-    try testing.expectError(qd.YamlError.TabInIndentation, qd.parseProfileYaml(alloc, bad_tab));
+    try std.testing.expectError(qd.YamlError.TabInIndentation, qd.parseProfileYaml(alloc, bad_tab));
 
     // Unterminated string must be rejected.
     const bad_str = "chip: \"unterminated\n";
-    try testing.expectError(qd.YamlError.UnterminatedString, qd.parseProfileYaml(alloc, bad_str));
+    try std.testing.expectError(qd.YamlError.UnterminatedString, qd.parseProfileYaml(alloc, bad_str));
 
     // Wrapper `device:` works cleanly.
     var b200 = try qd.parseProfileYaml(alloc, CUDA_SM100_YAML);
     defer b200.deinit(alloc);
-    try testing.expectEqualStrings("nvidia-b200", b200.device_id);
-    try testing.expectEqualStrings("sm_100", b200.gpu_family);
-    try testing.expect(b200.hasFeature("fp4"));
-    try testing.expectEqualStrings("0", b200.getOverride("CUDA_LAUNCH_BLOCKING").?);
+    try std.testing.expectEqualStrings("nvidia-b200", b200.device_id);
+    try std.testing.expectEqualStrings("sm_100", b200.gpu_family);
+    try std.testing.expect(b200.hasFeature("fp4"));
+    try std.testing.expectEqualStrings("0", b200.getOverride("CUDA_LAUNCH_BLOCKING").?);
 
     // Declared overlay merges on top of probed baseline without losing untouched probed fields.
     var probed = try qd.parseProfileYaml(alloc, M5_ULTRA_YAML);
@@ -210,23 +209,23 @@ test "quickdevice.yaml: device wrapper, tab rejection, and declared-over-probed 
     defer merged.deinit(alloc);
 
     // Overridden scalar & override map key:
-    try testing.expectEqualStrings("qualification-host-prod", merged.name);
-    try testing.expectEqualStrings("128", merged.getOverride("QWEN4_TILE_M").?);
+    try std.testing.expectEqualStrings("qualification-host-prod", merged.name);
+    try std.testing.expectEqualStrings("128", merged.getOverride("QWEN4_TILE_M").?);
     // Preserved untouched probed fields:
-    try testing.expectEqualStrings("apple-m5-ultra-80c", merged.device_id);
-    try testing.expectEqual(@as(u32, 80), merged.gpu_cores);
-    try testing.expectEqualStrings("metal", merged.getOverride("QUICKSILVER_ENDPOINT").?);
-    try testing.expectEqualStrings("prompt-logits-dump", merged.getOverride("MLX_SERVE_DIAG").?);
+    try std.testing.expectEqualStrings("apple-m5-ultra-80c", merged.device_id);
+    try std.testing.expectEqual(@as(u32, 80), merged.gpu_cores);
+    try std.testing.expectEqualStrings("metal", merged.getOverride(qd.c_abi.ENDPOINT_VAR).?);
+    try std.testing.expectEqualStrings("prompt-logits-dump", merged.getOverride("MLX_SERVE_DIAG").?);
     // Additive features & tags preserved originals + added new ones:
-    try testing.expect(merged.hasFeature("nax_int8"));
-    try testing.expect(merged.hasFeature("custom_kernel_v2"));
-    try testing.expect(merged.hasTag("qualification-host"));
-    try testing.expect(merged.hasTag("ci-primary"));
-    try testing.expect(merged.hasTag("deterministic"));
+    try std.testing.expect(merged.hasFeature("nax_int8"));
+    try std.testing.expect(merged.hasFeature("custom_kernel_v2"));
+    try std.testing.expect(merged.hasTag("qualification-host"));
+    try std.testing.expect(merged.hasTag("ci-primary"));
+    try std.testing.expect(merged.hasTag("deterministic"));
 }
 
 test "quickdevice.probe: Linux /proc + AMD KFD RDNA4 parsers, catalog lookup, and headless host probe" {
-    const alloc = testing.allocator;
+    const alloc = std.testing.allocator;
 
     const cpuinfo_sample =
         \\processor       : 0
@@ -238,15 +237,15 @@ test "quickdevice.probe: Linux /proc + AMD KFD RDNA4 parsers, catalog lookup, an
         \\
     ;
     const cpu = qd.probe.parseProcCpuinfo(cpuinfo_sample);
-    try testing.expectEqual(@as(u32, 3), cpu.cpu_cores);
-    try testing.expectEqualStrings("AMD Ryzen 9 9950X 16-Core Processor", cpu.model_name);
+    try std.testing.expectEqual(@as(u32, 3), cpu.cpu_cores);
+    try std.testing.expectEqualStrings("AMD Ryzen 9 9950X 16-Core Processor", cpu.model_name);
 
     const meminfo_sample =
         \\MemTotal:       65802240 kB
         \\MemFree:        40123456 kB
         \\
     ;
-    try testing.expectEqual(@as(u32, 63), qd.probe.parseProcMeminfoGb(meminfo_sample));
+    try std.testing.expectEqual(@as(u32, 63), qd.probe.parseProcMeminfoGb(meminfo_sample));
 
     const kfd_rdna4_sample =
         \\cpu_cores_count 0
@@ -258,43 +257,43 @@ test "quickdevice.probe: Linux /proc + AMD KFD RDNA4 parsers, catalog lookup, an
         \\
     ;
     const kfd = qd.probe.parseKfdProperties(kfd_rdna4_sample);
-    try testing.expectEqual(@as(u32, 120001), kfd.gfx_target_version);
-    try testing.expectEqual(@as(u32, 64), kfd.computeUnits());
-    try testing.expectEqual(@as(u32, 64), kfd.lds_size_in_kb);
+    try std.testing.expectEqual(@as(u32, 120001), kfd.gfx_target_version);
+    try std.testing.expectEqual(@as(u32, 64), kfd.computeUnits());
+    try std.testing.expectEqual(@as(u32, 64), kfd.lds_size_in_kb);
 
     const fam_rdna4 = try qd.probe.gfxTargetVersionToFamilyAlloc(alloc, kfd.gfx_target_version);
     defer alloc.free(fam_rdna4);
-    try testing.expectEqualStrings("gfx1201", fam_rdna4);
+    try std.testing.expectEqualStrings("gfx1201", fam_rdna4);
 
     const fam_cdna3 = try qd.probe.gfxTargetVersionToFamilyAlloc(alloc, 90402);
     defer alloc.free(fam_cdna3);
-    try testing.expectEqualStrings("gfx942", fam_cdna3);
+    try std.testing.expectEqualStrings("gfx942", fam_cdna3);
 
     // Catalog lookup tests across Apple / AMD / NVIDIA.
     const m5u = qd.probe.lookupCatalogByChip("Apple M5 Ultra").?;
-    try testing.expectEqualStrings("apple-m5-ultra-80c", m5u.device_id);
-    try testing.expectEqualStrings("apple10", m5u.gpu_family);
-    try testing.expectEqual(@as(u32, 80), m5u.default_gpu_cores);
+    try std.testing.expectEqualStrings("apple-m5-ultra-80c", m5u.device_id);
+    try std.testing.expectEqualStrings("apple10", m5u.gpu_family);
+    try std.testing.expectEqual(@as(u32, 80), m5u.default_gpu_cores);
 
     const rx9070xt = qd.probe.lookupCatalogByPci(0x1002, 0x7550).?;
-    try testing.expectEqualStrings("amd-rx-9070-xt-rdna4", rx9070xt.device_id);
-    try testing.expectEqualStrings("gfx1201", rx9070xt.gpu_family);
+    try std.testing.expectEqualStrings("amd-rx-9070-xt-rdna4", rx9070xt.device_id);
+    try std.testing.expectEqualStrings("gfx1201", rx9070xt.gpu_family);
 
     const rtx5090 = qd.probe.lookupCatalogByChip("NVIDIA GeForce RTX 5090").?;
-    try testing.expectEqualStrings("nvidia-rtx-5090", rtx5090.device_id);
-    try testing.expectEqualStrings("sm_100", rtx5090.gpu_family);
+    try std.testing.expectEqualStrings("nvidia-rtx-5090", rtx5090.device_id);
+    try std.testing.expectEqualStrings("sm_100", rtx5090.gpu_family);
 
     // Live headless host probe (no Metal GPU call, no overlays).
     var host = try qd.probeHost(alloc, .{ .query_metal = false, .load_overlays = false });
     defer host.deinit(alloc);
-    try testing.expectEqual(@as(u32, 1), host.schema_version);
-    try testing.expect(host.hasEndpoint("cpu"));
+    try std.testing.expectEqual(@as(u32, 1), host.schema_version);
+    try std.testing.expect(host.hasEndpoint("cpu"));
     try host.checkPresence();
-    try testing.expectEqual(host.present(.device_id), host.device_id.len > 0);
+    try std.testing.expectEqual(host.present(.device_id), host.device_id.len > 0);
 }
 
 test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback chain selection" {
-    const alloc = testing.allocator;
+    const alloc = std.testing.allocator;
 
     var m5 = try qd.parseProfileYaml(alloc, M5_ULTRA_YAML);
     defer m5.deinit(alloc);
@@ -387,10 +386,16 @@ test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback
     defer p_sm100.deinit(alloc);
 
     // Deprecated score is always 0 (no scores in rev 3).
-    try testing.expectEqual(@as(u32, 0), qd.match(&m5, &p_generic.target).specificity_score);
-    try testing.expect(qd.match(&m5, &p_generic.target).matched);
-    try testing.expect(qd.match(&m5, &p_m5_fam.target).matched);
-    try testing.expect(qd.match(&m5, &p_m5_exact.target).matched);
+    // Declared M5 profile without probed Metal provenance must NOT match attested NAX targets (#826).
+    try std.testing.expectEqual(@as(u32, 0), qd.match(&m5, &p_generic.target).specificity_score);
+    try std.testing.expect(qd.match(&m5, &p_generic.target).matched);
+    try std.testing.expect(!qd.match(&m5, &p_m5_fam.target).matched);
+    try std.testing.expect(!qd.match(&m5, &p_m5_exact.target).matched);
+
+    // Stamp live Metal provenance on `m5` features to simulate a probed Apple10 NAX Mac.
+    for (m5.features_origins.items) |*o| o.* = .metal;
+    try std.testing.expect(qd.match(&m5, &p_m5_fam.target).matched);
+    try std.testing.expect(qd.match(&m5, &p_m5_exact.target).matched);
 
     const entries = [_]qd.Entry{
         .{ .name = p_generic.name.?, .fallback = p_generic.fallback, .target = p_generic.target },
@@ -400,49 +405,49 @@ test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback
         .{ .name = p_sm100.name.?, .fallback = p_sm100.fallback, .target = p_sm100.target },
     };
     const sealed = try qd.seal(&entries, null);
-    try testing.expectEqual(@as(?usize, 2), qd.select(sealed, &qd.MatchProfile.fromDeviceProfile(&m5)));
-    try testing.expectEqual(@as(?usize, 3), qd.select(sealed, &qd.MatchProfile.fromDeviceProfile(&rdna4)));
-    try testing.expectEqual(@as(?usize, 4), qd.select(sealed, &qd.MatchProfile.fromDeviceProfile(&b200)));
+    try std.testing.expectEqual(@as(?usize, 2), qd.select(sealed, &qd.MatchProfile.fromDeviceProfile(&m5)));
+    try std.testing.expectEqual(@as(?usize, 3), qd.select(sealed, &qd.MatchProfile.fromDeviceProfile(&rdna4)));
+    try std.testing.expectEqual(@as(?usize, 4), qd.select(sealed, &qd.MatchProfile.fromDeviceProfile(&b200)));
 
     // Detailed mismatch reasons:
     const bad_chip = qd.match(&rdna4, &p_m5_exact.target);
-    try testing.expect(!bad_chip.matched);
-    try testing.expectEqualStrings("device_id mismatch", bad_chip.mismatch_reason.?);
+    try std.testing.expect(!bad_chip.matched);
+    try std.testing.expectEqualStrings("device_id mismatch", bad_chip.mismatch_reason.?);
 
     const missing_feat_target: qd.TargetSpec = .{
         .features = &.{"fp4"},
     };
     const r_feat = qd.match(&m5, &missing_feat_target);
-    try testing.expect(!r_feat.matched);
-    try testing.expectEqualStrings("missing required feature", r_feat.mismatch_reason.?);
-    try testing.expectEqualStrings("fp4", r_feat.mismatch_detail.?);
+    try std.testing.expect(!r_feat.matched);
+    try std.testing.expectEqualStrings("missing required feature", r_feat.mismatch_reason.?);
+    try std.testing.expectEqualStrings("fp4", r_feat.mismatch_detail.?);
 
     const wrong_mem: qd.TargetSpec = .{ .memory_gb = 64 };
     const r_mem = qd.match(&m5, &wrong_mem);
-    try testing.expect(!r_mem.matched);
-    try testing.expectEqualStrings("memory_gb mismatch", r_mem.mismatch_reason.?);
-    try testing.expectEqualStrings("memory_gb", r_mem.mismatch_detail.?);
+    try std.testing.expect(!r_mem.matched);
+    try std.testing.expectEqualStrings("memory_gb mismatch", r_mem.mismatch_reason.?);
+    try std.testing.expectEqualStrings("memory_gb", r_mem.mismatch_detail.?);
 
     const wrong_cores: qd.TargetSpec = .{ .gpu_cores = 96 };
     const r_cores = qd.match(&rdna4, &wrong_cores);
-    try testing.expect(!r_cores.matched);
-    try testing.expectEqualStrings("gpu_cores mismatch", r_cores.mismatch_reason.?);
-    try testing.expectEqualStrings("gpu_cores", r_cores.mismatch_detail.?);
+    try std.testing.expect(!r_cores.matched);
+    try std.testing.expectEqualStrings("gpu_cores mismatch", r_cores.mismatch_reason.?);
+    try std.testing.expectEqualStrings("gpu_cores", r_cores.mismatch_detail.?);
 
     const tag_target: qd.TargetSpec = .{
         .tags = &.{"nonexistent-tag"},
     };
     const r_tag = qd.match(&rdna4, &tag_target);
-    try testing.expect(!r_tag.matched);
-    try testing.expectEqualStrings("missing required tag", r_tag.mismatch_reason.?);
-    try testing.expectEqualStrings("nonexistent-tag", r_tag.mismatch_detail.?);
+    try std.testing.expect(!r_tag.matched);
+    try std.testing.expectEqualStrings("missing required tag", r_tag.mismatch_reason.?);
+    try std.testing.expectEqualStrings("nonexistent-tag", r_tag.mismatch_detail.?);
 }
 
 test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
-    try testing.expectEqual(@as(u32, 2), qd.c_abi.qs_device_abi_version());
+    try std.testing.expectEqual(@as(u32, 2), qd.c_abi.qs_device_abi_version());
     if (@sizeOf(usize) == 8) {
-        try testing.expectEqual(@as(usize, 40), @sizeOf(qd.c_abi.QsDeviceSummary));
-        try testing.expectEqual(@as(usize, 32), @sizeOf(qd.c_abi.QsDeviceMatchResult));
+        try std.testing.expectEqual(@as(usize, 40), @sizeOf(qd.c_abi.QsDeviceSummary));
+        try std.testing.expectEqual(@as(usize, 32), @sizeOf(qd.c_abi.QsDeviceMatchResult));
     }
 
     // Load YAML via C ABI.
@@ -450,70 +455,85 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     defer qd.c_abi.qs_device_free(handle);
 
     // Feature, endpoint, and tag predicates.
-    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_feature(handle, "nax_int8", "nax_int8".len));
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_feature(handle, "fp4", "fp4".len));
-    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_endpoint(handle, "metal4", "metal4".len));
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_endpoint(handle, "rdna4", "rdna4".len));
-    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_tag(handle, "qualification-host", "qualification-host".len));
+    try std.testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_feature(handle, "nax_int8", "nax_int8".len));
+    try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_feature(handle, "fp4", "fp4".len));
+    try std.testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_endpoint(handle, "metal4", "metal4".len));
+    try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_endpoint(handle, "rdna4", "rdna4".len));
+    try std.testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_tag(handle, "qualification-host", "qualification-host".len));
 
     // Null argument safety.
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(null, "nax_int8", 8));
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(handle, null, 0));
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(null, "nax_int8", 8));
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(handle, null, 0));
 
     // Summary POD struct.
     var summary: qd.c_abi.QsDeviceSummary = .{};
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_get_summary(handle, &summary));
-    try testing.expectEqual(@as(u32, 40), summary.size);
-    try testing.expectEqual(@as(u8, @intFromEnum(qd.Vendor.apple)), summary.vendor);
-    try testing.expectEqual(@as(u8, @intFromEnum(qd.Arch.arm64)), summary.arch);
-    try testing.expectEqual(@as(u8, @intFromEnum(qd.Os.macos)), summary.os);
-    try testing.expectEqual(@as(u8, 1), summary.unified_memory);
-    try testing.expectEqual(@as(u32, 80), summary.gpu_cores);
-    try testing.expectEqual(@as(u32, 512), summary.vram_gb);
+    try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_get_summary(handle, &summary));
+    try std.testing.expectEqual(@as(u32, 40), summary.size);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(qd.Vendor.apple)), summary.vendor);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(qd.Arch.arm64)), summary.arch);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(qd.Os.macos)), summary.os);
+    try std.testing.expectEqual(@as(u8, 1), summary.unified_memory);
+    try std.testing.expectEqual(@as(u32, 80), summary.gpu_cores);
+    try std.testing.expectEqual(@as(u32, 512), summary.vram_gb);
 
     // Serialize YAML & JSON through C ABI.
     var yaml_len: usize = 0;
     const yaml_c = qd.c_abi.qs_device_to_yaml(handle, &yaml_len).?;
     defer qd.c_abi.qs_device_free_string(yaml_c);
-    try testing.expect(yaml_len > 0);
-    try testing.expect(std.mem.indexOf(u8, yaml_c[0..yaml_len], "device_id: apple-m5-ultra-80c") != null);
+    try std.testing.expect(yaml_len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, yaml_c[0..yaml_len], "device_id: apple-m5-ultra-80c") != null);
 
     var json_len: usize = 0;
     const json_c = qd.c_abi.qs_device_to_json(handle, &json_len).?;
     defer qd.c_abi.qs_device_free_string(json_c);
-    try testing.expect(json_len > 0);
-    try testing.expect(std.mem.indexOf(u8, json_c[0..json_len], "\"gpu_family\": \"apple10\"") != null);
+    try std.testing.expect(json_len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, json_c[0..json_len], "\"gpu_family\": \"apple10\"") != null);
 
     // Match YAML recipe through C ABI (both match and mismatch).
     // Active endpoint for M5_ULTRA_YAML (`endpoints: [metal, metal4, cpu]`) is `metal`.
+    // Declared YAML handle matches non-attested `simdgroup_matrix` and refuses attested `nax_int8` (#826).
     const ok_recipe =
+        \\target:
+        \\  device_id: apple-m5-ultra-80c
+        \\  endpoint: metal
+        \\  required_features: [simdgroup_matrix]
+        \\
+    ;
+    var mres: qd.c_abi.QsDeviceMatchResult = .{};
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        qd.c_abi.qs_device_match_yaml(handle, ok_recipe.ptr, ok_recipe.len, &mres),
+    );
+    try std.testing.expectEqual(@as(u8, 1), mres.matched);
+    try std.testing.expectEqual(@as(u32, 0), mres.specificity_score); // deprecated, always 0
+    try std.testing.expect(mres.mismatch_reason == null);
+
+    const attested_recipe =
         \\target:
         \\  device_id: apple-m5-ultra-80c
         \\  endpoint: metal
         \\  required_features: [nax_int8]
         \\
     ;
-    var mres: qd.c_abi.QsDeviceMatchResult = .{};
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(c_int, 0),
-        qd.c_abi.qs_device_match_yaml(handle, ok_recipe.ptr, ok_recipe.len, &mres),
+        qd.c_abi.qs_device_match_yaml(handle, attested_recipe.ptr, attested_recipe.len, &mres),
     );
-    try testing.expectEqual(@as(u8, 1), mres.matched);
-    try testing.expectEqual(@as(u32, 0), mres.specificity_score); // deprecated, always 0
-    try testing.expect(mres.mismatch_reason == null);
+    try std.testing.expectEqual(@as(u8, 0), mres.matched);
+    try std.testing.expect(mres.mismatch_reason != null);
 
     const bad_recipe =
         \\target:
         \\  endpoint: cuda
         \\
     ;
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(c_int, 0),
         qd.c_abi.qs_device_match_yaml(handle, bad_recipe.ptr, bad_recipe.len, &mres),
     );
-    try testing.expectEqual(@as(u8, 0), mres.matched);
-    try testing.expect(mres.mismatch_reason != null);
-    try testing.expectEqualStrings("endpoint mismatch", mres.mismatch_reason.?[0..mres.mismatch_reason_len]);
+    try std.testing.expectEqual(@as(u8, 0), mres.matched);
+    try std.testing.expect(mres.mismatch_reason != null);
+    try std.testing.expectEqualStrings("endpoint mismatch", mres.mismatch_reason.?[0..mres.mismatch_reason_len]);
 
     // Old-style glob recipe is refused by the parser through the C ABI.
     const glob_recipe =
@@ -521,7 +541,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
         \\  chip: "Apple M5 Ultra*"
         \\
     ;
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
         qd.c_abi.qs_device_match_yaml(handle, glob_recipe.ptr, glob_recipe.len, &mres),
     );
@@ -570,13 +590,13 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
         const sel_lens = [_]usize{ sel_src[perm[0]].len, sel_src[perm[1]].len, sel_src[perm[2]].len };
         var sel_idx: usize = 0;
         var sel_reason: ?[*:0]u8 = null;
-        try testing.expectEqual(
+        try std.testing.expectEqual(
             @as(c_int, 0),
             qd.c_abi.qs_device_select_yaml(handle, &sel_docs, &sel_lens, sel_docs.len, &sel_idx, &sel_reason),
         );
-        try testing.expect(sel_reason == null);
+        try std.testing.expect(sel_reason == null);
         const leaf_pos: usize = if (perm[0] == 2) 0 else if (perm[1] == 2) 1 else 2;
-        try testing.expectEqual(leaf_pos, sel_idx);
+        try std.testing.expectEqual(leaf_pos, sel_idx);
     }
 
     // No match: index is SIZE_MAX and the reason names the detected profile.
@@ -589,15 +609,15 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     const nm_lens = [_]usize{nomatch_doc.len};
     var nm_idx: usize = 0;
     var nm_reason: ?[*:0]u8 = null;
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(c_int, 0),
         qd.c_abi.qs_device_select_yaml(handle, &nm_docs, &nm_lens, 1, &nm_idx, &nm_reason),
     );
-    try testing.expectEqual(std.math.maxInt(usize), nm_idx);
+    try std.testing.expectEqual(std.math.maxInt(usize), nm_idx);
     const nm_text = std.mem.span(nm_reason.?);
     defer qd.c_abi.qs_device_free_string(nm_reason);
-    try testing.expect(std.mem.indexOf(u8, nm_text, "no recipe matches detected profile") != null);
-    try testing.expect(std.mem.indexOf(u8, nm_text, "chip=\"Apple M5 Ultra\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nm_text, "no recipe matches detected profile") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nm_text, "chip=\"Apple M5 Ultra\"") != null);
 
     // Seal conflict (two off-chain entries agreeing on everything pinned) names both.
     const conflict_a =
@@ -620,14 +640,14 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     const cf_lens = [_]usize{ conflict_a.len, conflict_b.len };
     var cf_idx: usize = 0;
     var cf_reason: ?[*:0]u8 = null;
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(c_int, @intFromEnum(qd.c_abi.Status.invalid_arg)),
         qd.c_abi.qs_device_select_yaml(handle, &cf_docs, &cf_lens, 2, &cf_idx, &cf_reason),
     );
     const cf_text = std.mem.span(cf_reason.?);
     defer qd.c_abi.qs_device_free_string(cf_reason);
-    try testing.expect(std.mem.indexOf(u8, cf_text, "AmbiguousOffChain") != null);
-    try testing.expect(std.mem.indexOf(u8, cf_text, "seal AmbiguousOffChain: a conflicts with b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cf_text, "AmbiguousOffChain") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cf_text, "seal AmbiguousOffChain: a conflicts with b") != null);
 
     // #442: MissingFallback reports a missing fallback requirement rather than a value conflict.
     const lone_child =
@@ -643,13 +663,13 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     const mf_lens = [_]usize{lone_child.len};
     var mf_idx: usize = 0;
     var mf_reason: ?[*:0]u8 = null;
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(c_int, @intFromEnum(qd.c_abi.Status.invalid_arg)),
         qd.c_abi.qs_device_select_yaml(handle, &mf_docs, &mf_lens, 1, &mf_idx, &mf_reason),
     );
     const mf_text = std.mem.span(mf_reason.?);
     defer qd.c_abi.qs_device_free_string(mf_reason);
-    try testing.expectEqualStrings(
+    try std.testing.expectEqualStrings(
         "seal MissingFallback: 'apple-nax' requires fallback 'apple-metal', which is missing from the recipe set",
         mf_text,
     );
@@ -671,35 +691,35 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     const un_lens = [_]usize{ unnamed_amd.len, unnamed_apple.len };
     var un_idx: usize = 0;
     var un_reason: ?[*:0]u8 = null;
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(c_int, 0),
         qd.c_abi.qs_device_select_yaml(handle, &un_docs, &un_lens, un_docs.len, &un_idx, &un_reason),
     );
-    try testing.expectEqual(@as(usize, 1), un_idx);
-    try testing.expect(un_reason == null);
-    var p_apple = try qd.devmatch.parseTargetYaml(testing.allocator, unnamed_apple);
-    defer p_apple.deinit(testing.allocator);
-    const expected_apple_name = try qd.devmatch.resolveEntryName(testing.allocator, &p_apple, unnamed_apple);
-    defer testing.allocator.free(expected_apple_name);
-    try testing.expect(std.mem.startsWith(u8, expected_apple_name, "unnamed-"));
-    try testing.expect(expected_apple_name.len == "unnamed-".len + 8);
+    try std.testing.expectEqual(@as(usize, 1), un_idx);
+    try std.testing.expect(un_reason == null);
+    var p_apple = try qd.devmatch.parseTargetYaml(std.testing.allocator, unnamed_apple);
+    defer p_apple.deinit(std.testing.allocator);
+    const expected_apple_name = try qd.devmatch.resolveEntryName(std.testing.allocator, &p_apple, unnamed_apple);
+    defer std.testing.allocator.free(expected_apple_name);
+    try std.testing.expect(std.mem.startsWith(u8, expected_apple_name, "unnamed-"));
+    try std.testing.expect(expected_apple_name.len == "unnamed-".len + 8);
 
     // n03: the ABI names unnamed entries with the same derived `unnamed-<8 hex>`, so a second
     // document declaring that exact name is refused as DuplicateEntry carrying the derived name.
-    const same_name_doc = try std.fmt.allocPrint(testing.allocator, "recipe:\n  name: {s}\ntarget:\n  vendor: apple\n", .{expected_apple_name});
-    defer testing.allocator.free(same_name_doc);
+    const same_name_doc = try std.fmt.allocPrint(std.testing.allocator, "recipe:\n  name: {s}\ntarget:\n  vendor: apple\n", .{expected_apple_name});
+    defer std.testing.allocator.free(same_name_doc);
     const dn_docs = [_][*]const u8{ unnamed_apple.ptr, same_name_doc.ptr };
     const dn_lens = [_]usize{ unnamed_apple.len, same_name_doc.len };
     var dn_idx: usize = 0;
     var dn_reason: ?[*:0]u8 = null;
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(c_int, @intFromEnum(qd.c_abi.Status.invalid_arg)),
         qd.c_abi.qs_device_select_yaml(handle, &dn_docs, &dn_lens, dn_docs.len, &dn_idx, &dn_reason),
     );
     const dn_text = std.mem.span(dn_reason.?);
     defer qd.c_abi.qs_device_free_string(dn_reason);
-    try testing.expect(std.mem.indexOf(u8, dn_text, "DuplicateEntry") != null);
-    try testing.expect(std.mem.indexOf(u8, dn_text, expected_apple_name) != null);
+    try std.testing.expect(std.mem.indexOf(u8, dn_text, "DuplicateEntry") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dn_text, expected_apple_name) != null);
 
     // YAML-class R03/R04: inline `recipe:` flow maps and scalars are refused with parse error;
     // a comment after `recipe:` stays accepted.
@@ -708,41 +728,41 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     const fr_lens = [_]usize{flow_recipe.len};
     var fr_idx: usize = 0;
     var fr_reason: ?[*:0]u8 = null;
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
         qd.c_abi.qs_device_select_yaml(handle, &fr_docs, &fr_lens, 1, &fr_idx, &fr_reason),
     );
-    try testing.expect(fr_reason == null);
+    try std.testing.expect(fr_reason == null);
     const scalar_recipe = "recipe: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n";
     const sr_docs = [_][*]const u8{scalar_recipe.ptr};
     const sr_lens = [_]usize{scalar_recipe.len};
     var sr_idx: usize = 0;
     var sr_reason: ?[*:0]u8 = null;
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
         qd.c_abi.qs_device_select_yaml(handle, &sr_docs, &sr_lens, 1, &sr_idx, &sr_reason),
     );
-    try testing.expect(sr_reason == null);
+    try std.testing.expect(sr_reason == null);
     const comment_recipe = "recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n";
     const cr_docs = [_][*]const u8{comment_recipe.ptr};
     const cr_lens = [_]usize{comment_recipe.len};
     var cr_idx: usize = 0;
     var cr_reason: ?[*:0]u8 = null;
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(c_int, 0),
         qd.c_abi.qs_device_select_yaml(handle, &cr_docs, &cr_lens, 1, &cr_idx, &cr_reason),
     );
-    try testing.expectEqual(@as(usize, 0), cr_idx);
-    try testing.expect(cr_reason == null);
+    try std.testing.expectEqual(@as(usize, 0), cr_idx);
+    try std.testing.expect(cr_reason == null);
 
     // Headless C ABI probe (NO_METAL | NO_OVERLAY).
     const probed_h = qd.c_abi.qs_device_probe(qd.c_abi.PROBE_NO_METAL | qd.c_abi.PROBE_NO_OVERLAY).?;
     defer qd.c_abi.qs_device_free(probed_h);
-    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_endpoint(probed_h, "cpu", 3));
+    try std.testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_endpoint(probed_h, "cpu", 3));
 }
 
 test "Q2 replay standalone targets without host probes or catalog fallback" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     // apple-metal -> apple-nax -> (m5-ultra-512), plus rdna4-gfx1201.
     const parsed_docs = [_][]const u8{
         \\recipe:
@@ -809,27 +829,32 @@ test "Q2 replay standalone targets without host probes or catalog fallback" {
         .{ .name = parsed[3].name.?, .fallback = parsed[3].fallback, .target = parsed[3].target },
     };
     const sealed = try qd.seal(&entries, null);
-    const cases = [_]struct { data: []const u8, best: ?usize }{
-        .{ .data = @embedFile("fixtures/apple10.yaml"), .best = 1 },
-        .{ .data = @embedFile("fixtures/apple9.yaml"), .best = 0 },
-        .{ .data = @embedFile("fixtures/apple-m5-ultra-512.yaml"), .best = 2 },
-        .{ .data = @embedFile("fixtures/gfx1201.yaml"), .best = 3 },
-        .{ .data = @embedFile("fixtures/unknown.yaml"), .best = null },
+    // Declared fixtures without live Metal attestation fall back to apple-metal (index 0)
+    // rather than matching attested NAX targets (#826); once Metal-probed, they match NAX/M5.
+    const cases = [_]struct { data: []const u8, declared_best: ?usize, probed_best: ?usize }{
+        .{ .data = @embedFile("fixtures/apple10.yaml"), .declared_best = 0, .probed_best = 1 },
+        .{ .data = @embedFile("fixtures/apple9.yaml"), .declared_best = 0, .probed_best = 0 },
+        .{ .data = @embedFile("fixtures/apple-m5-ultra-512.yaml"), .declared_best = 0, .probed_best = 2 },
+        .{ .data = @embedFile("fixtures/gfx1201.yaml"), .declared_best = 3, .probed_best = 3 },
+        .{ .data = @embedFile("fixtures/unknown.yaml"), .declared_best = null, .probed_best = null },
     };
     for (cases) |case| {
         var p = try qd.parseProfileYaml(a, case.data);
         defer p.deinit(a);
         const view = qd.MatchProfile.fromDeviceProfile(&p);
-        try testing.expectEqual(case.best, qd.select(sealed, &view));
-        const expected_origin: qd.profile.Origin = if (case.best == null) .missing else .declared;
-        try testing.expectEqual(expected_origin, p.provenance.device_id);
+        try std.testing.expectEqual(case.declared_best, qd.select(sealed, &view));
+        const expected_origin: qd.profile.Origin = if (case.declared_best == null) .missing else .declared;
+        try std.testing.expectEqual(expected_origin, p.provenance.device_id);
+        for (p.features_origins.items) |*o| o.* = .metal;
+        const probed_view = qd.MatchProfile.fromDeviceProfile(&p);
+        try std.testing.expectEqual(case.probed_best, qd.select(sealed, &probed_view));
     }
 }
 
 test "Q2 schema and missing observations fail closed" {
-    const a = testing.allocator;
-    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 2\n"));
-    try testing.expectError(error.UnknownPredicateKey, qd.parseTargetSpecFromYaml(a, "target:\n  runtime_abii: qs-1\n"));
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 2\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, qd.parseTargetSpecFromYaml(a, "target:\n  runtime_abii: qs-1\n"));
     var p = try qd.parseProfileYaml(a, @embedFile("fixtures/unknown.yaml"));
     defer p.deinit(a);
     const text = try qd.serializeYaml(a, &p);
@@ -840,7 +865,7 @@ test "Q2 schema and missing observations fail closed" {
         .{ .memory_gb = 64 }, .{ .gpu_cores = 8 }, .{ .unified_memory = false },
         .{ .endpoint = "metal" }, .{ .runtime_abi = "qs-1" }, .{ .driver_version = "1" },
     }) |spec| {
-        try testing.expect(!qd.match(&replay, &spec).matched);
+        try std.testing.expect(!qd.match(&replay, &spec).matched);
     }
     // Old range/glob targets are refused by the parser.
     for ([_][]const u8{
@@ -848,78 +873,78 @@ test "Q2 schema and missing observations fail closed" {
         "target:\n  min_gpu_cores: 6\n",
         "target:\n  min_driver_version: ROCm 6.9\n",
     }) |doc| {
-        try testing.expectError(error.RangeNotAllowed, qd.parseTargetSpecFromYaml(a, doc));
+        try std.testing.expectError(error.RangeNotAllowed, qd.parseTargetSpecFromYaml(a, doc));
     }
-    try testing.expectError(error.WildcardNotAllowed, qd.parseTargetSpecFromYaml(a, "target:\n  endpoint: \"*\"\n"));
+    try std.testing.expectError(error.WildcardNotAllowed, qd.parseTargetSpecFromYaml(a, "target:\n  endpoint: \"*\"\n"));
     var catalog: qd.DeviceProfile = .{};
     defer catalog.deinit(a);
     try qd.probe.applyCatalogEntry(a, &catalog, qd.probe.lookupCatalogByChip("Apple M5 Ultra").?);
-    try testing.expect(!catalog.hasFeature("nax_int8"));
-    try testing.expect(catalog.vram_gb == 0);
-    try testing.expect(catalog.provenance.gpu_family == .catalog);
+    try std.testing.expect(!catalog.hasFeature("nax_int8"));
+    try std.testing.expect(catalog.vram_gb == 0);
+    try std.testing.expect(catalog.provenance.gpu_family == .catalog);
 }
 
 test "Q2 exact ABI, rejection details and deterministic selection" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     var p = try qd.parseProfileYaml(a, @embedFile("fixtures/gfx1201.yaml"));
     defer p.deinit(a);
     // gfx1201 fixture now has endpoints [rdna4, hip, cpu], so active endpoint is rdna4.
     var spec = try qd.parseTargetSpecFromYaml(a, "target:\n  runtime_abi: qs-1\n  unified_memory: false\n  endpoint: rdna4\n");
     defer spec.deinit(a);
-    try testing.expect(qd.match(&p, &spec.target).matched);
+    try std.testing.expect(qd.match(&p, &spec.target).matched);
     const wrong = qd.match(&p, &.{ .runtime_abi = "qs-2" });
-    try testing.expectEqualStrings("runtime_abi mismatch", wrong.mismatch_reason.?);
-    try testing.expectEqualStrings("qs-2", wrong.mismatch_detail.?);
+    try std.testing.expectEqualStrings("runtime_abi mismatch", wrong.mismatch_reason.?);
+    try std.testing.expectEqualStrings("qs-2", wrong.mismatch_detail.?);
     // Active endpoint is the first listed endpoint, not any endpoint in the list.
-    try testing.expect(!qd.match(&p, &.{ .endpoint = "hip" }).matched);
-    try testing.expect(!qd.match(&p, &.{ .endpoint = "cpu" }).matched);
+    try std.testing.expect(!qd.match(&p, &.{ .endpoint = "hip" }).matched);
+    try std.testing.expect(!qd.match(&p, &.{ .endpoint = "cpu" }).matched);
     // Exact field match with driver_version.
-    try testing.expect(qd.match(&p, &.{ .driver_version = "ROCm 6.10" }).matched);
+    try std.testing.expect(qd.match(&p, &.{ .driver_version = "ROCm 6.10" }).matched);
     const other = qd.match(&p, &.{ .driver_version = "ROCm 6.9" });
-    try testing.expect(!other.matched);
-    try testing.expectEqualStrings("driver_version mismatch", other.mismatch_reason.?);
-    try testing.expectEqualStrings("ROCm 6.9", other.mismatch_detail.?);
+    try std.testing.expect(!other.matched);
+    try std.testing.expectEqualStrings("driver_version mismatch", other.mismatch_reason.?);
+    try std.testing.expectEqualStrings("ROCm 6.9", other.mismatch_detail.?);
 }
 
 test "Q2 overlays keep individual origins and reject conflicting duplicate keys" {
-    const a = testing.allocator;
-    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "overrides:\n  tile: 32\n  tile: 64\n"));
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "overrides:\n  tile: 32\n  tile: 64\n"));
     var base = try qd.parseProfileYaml(a, "features: [first]\noverrides:\n  tile: 32\n");
     defer base.deinit(a);
     var ov = try qd.parseOverlayYaml(a, "name: project-tune\noverrides:\n  tile: 64\n");
     defer ov.deinit(a);
     var result = try qd.yaml.mergeFrom(a, &base, &ov, .project);
     defer result.deinit(a);
-    try testing.expectEqualStrings("64", result.getOverride("tile").?);
-    try testing.expectEqualStrings("32", base.getOverride("tile").?);
-    try testing.expect(result.overrides[0].origin == .project);
-    try testing.expect(result.provenance.name == .project);
+    try std.testing.expectEqualStrings("64", result.getOverride("tile").?);
+    try std.testing.expectEqualStrings("32", base.getOverride("tile").?);
+    try std.testing.expect(result.overrides[0].origin == .project);
+    try std.testing.expect(result.provenance.name == .project);
 
     // A project overlay may never forge runtime_abi; operator-controlled origins may declare it.
     var abi_proj_ov = try qd.parseOverlayYaml(a, "runtime_abi: qs-2\n");
     defer abi_proj_ov.deinit(a);
-    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &base, &abi_proj_ov, .project));
+    try std.testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &base, &abi_proj_ov, .project));
     var abi_user = try qd.yaml.mergeFrom(a, &base, &abi_proj_ov, .user);
     defer abi_user.deinit(a);
-    try testing.expectEqualStrings("qs-2", abi_user.runtime_abi);
-    try testing.expect(abi_user.provenance.runtime_abi == .user);
+    try std.testing.expectEqualStrings("qs-2", abi_user.runtime_abi);
+    try std.testing.expect(abi_user.provenance.runtime_abi == .user);
     var abi_explicit = try qd.yaml.mergeFrom(a, &base, &abi_proj_ov, .explicit);
     defer abi_explicit.deinit(a);
-    try testing.expectEqualStrings("qs-2", abi_explicit.runtime_abi);
-    try testing.expect(abi_explicit.provenance.runtime_abi == .explicit);
+    try std.testing.expectEqualStrings("qs-2", abi_explicit.runtime_abi);
+    try std.testing.expect(abi_explicit.provenance.runtime_abi == .explicit);
 
     // A project overlay may only narrow features; adding unprobed ones is rejected.
     var add_ov = try qd.parseOverlayYaml(a, "add_features: [unprobed]\n");
     defer add_ov.deinit(a);
-    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &base, &add_ov, .project));
+    try std.testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &base, &add_ov, .project));
     var filter_ov = try qd.parseOverlayYaml(a, "features: [first]\n");
     defer filter_ov.deinit(a);
     var filtered = try qd.yaml.mergeFrom(a, &base, &filter_ov, .project);
     defer filtered.deinit(a);
-    try testing.expect(filtered.hasFeature("first"));
+    try std.testing.expect(filtered.hasFeature("first"));
     const json = try qd.toJson(a, &filtered);
     defer a.free(json);
-    try testing.expect(std.mem.indexOf(u8, json, "\"features\":[\"project\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"features\":[\"project\"]") != null);
 }
 
 test "Q2 DRM preference is independent of directory enumeration" {
@@ -933,66 +958,66 @@ test "Q2 DRM preference is independent of directory enumeration" {
                 card = index;
             }
         }
-        try testing.expectEqual(@as(u32, 1), card);
+        try std.testing.expectEqual(@as(u32, 1), card);
     }
 }
 
 test "T3.8a duplicate scalar keys are rejected" {
-    const a = testing.allocator;
-    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "name: first\nname: second\n"));
-    try testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "vendor: apple\nvendor: amd\n"));
-    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "chip: a\nchip: b\n"));
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "name: first\nname: second\n"));
+    try std.testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "vendor: apple\nvendor: amd\n"));
+    try std.testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "chip: a\nchip: b\n"));
 }
 
 test "T3.8a exact driver_version predicate" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     var p = try qd.parseProfileYaml(a, @embedFile("fixtures/gfx1201.yaml"));
     defer p.deinit(a);
-    try testing.expect(qd.match(&p, &.{ .driver_version = "ROCm 6.10" }).matched);
+    try std.testing.expect(qd.match(&p, &.{ .driver_version = "ROCm 6.10" }).matched);
     const other = qd.match(&p, &.{ .driver_version = "ROCm 6.9" });
-    try testing.expect(!other.matched);
-    try testing.expectEqualStrings("driver_version mismatch", other.mismatch_reason.?);
-    try testing.expectEqualStrings("ROCm 6.9", other.mismatch_detail.?);
-    try testing.expect(!qd.match(&p, &.{ .driver_version = "" }).matched);
+    try std.testing.expect(!other.matched);
+    try std.testing.expectEqualStrings("driver_version mismatch", other.mismatch_reason.?);
+    try std.testing.expectEqualStrings("ROCm 6.9", other.mismatch_detail.?);
+    try std.testing.expect(!qd.match(&p, &.{ .driver_version = "" }).matched);
 }
 
 test "T3.8a non-unknown vendor, arch and OS mismatches are rejected with the wanted value" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     var apple = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
     defer apple.deinit(a);
     var amd = try qd.parseProfileYaml(a, @embedFile("fixtures/gfx1201.yaml"));
     defer amd.deinit(a);
 
     const rv = qd.match(&apple, &.{ .vendor = .amd });
-    try testing.expect(!rv.matched);
-    try testing.expectEqualStrings("vendor mismatch", rv.mismatch_reason.?);
-    try testing.expectEqualStrings("amd", rv.mismatch_detail.?);
+    try std.testing.expect(!rv.matched);
+    try std.testing.expectEqualStrings("vendor mismatch", rv.mismatch_reason.?);
+    try std.testing.expectEqualStrings("amd", rv.mismatch_detail.?);
 
     const ra = qd.match(&apple, &.{ .arch = .x86_64 });
-    try testing.expect(!ra.matched);
-    try testing.expectEqualStrings("arch mismatch", ra.mismatch_reason.?);
-    try testing.expectEqualStrings("x86_64", ra.mismatch_detail.?);
+    try std.testing.expect(!ra.matched);
+    try std.testing.expectEqualStrings("arch mismatch", ra.mismatch_reason.?);
+    try std.testing.expectEqualStrings("x86_64", ra.mismatch_detail.?);
 
     const ro = qd.match(&apple, &.{ .os = .linux });
-    try testing.expect(!ro.matched);
-    try testing.expectEqualStrings("os mismatch", ro.mismatch_reason.?);
-    try testing.expectEqualStrings("linux", ro.mismatch_detail.?);
+    try std.testing.expect(!ro.matched);
+    try std.testing.expectEqualStrings("os mismatch", ro.mismatch_reason.?);
+    try std.testing.expectEqualStrings("linux", ro.mismatch_detail.?);
 
     const rv2 = qd.match(&amd, &.{ .vendor = .nvidia });
-    try testing.expect(!rv2.matched);
-    try testing.expectEqualStrings("nvidia", rv2.mismatch_detail.?);
+    try std.testing.expect(!rv2.matched);
+    try std.testing.expectEqualStrings("nvidia", rv2.mismatch_detail.?);
 
     const ra2 = qd.match(&amd, &.{ .arch = .arm64 });
-    try testing.expect(!ra2.matched);
-    try testing.expectEqualStrings("arm64", ra2.mismatch_detail.?);
+    try std.testing.expect(!ra2.matched);
+    try std.testing.expectEqualStrings("arm64", ra2.mismatch_detail.?);
 
     const ro2 = qd.match(&amd, &.{ .os = .macos });
-    try testing.expect(!ro2.matched);
-    try testing.expectEqualStrings("macos", ro2.mismatch_detail.?);
+    try std.testing.expect(!ro2.matched);
+    try std.testing.expectEqualStrings("macos", ro2.mismatch_detail.?);
 }
 
 test "T3.8a KFD node picker is independent of enumeration order" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const props_low: qd.probe.KfdNodeProps = .{
         .gfx_target_version = 120001,
         .simd_count = 256,
@@ -1013,8 +1038,8 @@ test "T3.8a KFD node picker is independent of enumeration order" {
         .{ .node_index = 0, .props = props_cpu },
     };
     const first_pick = qd.probe.pickKfdNode(&nodes).?;
-    try testing.expectEqual(@as(u32, 1), first_pick.node_index);
-    try testing.expectEqual(@as(u32, 120001), first_pick.props.gfx_target_version);
+    try std.testing.expectEqual(@as(u32, 1), first_pick.node_index);
+    try std.testing.expectEqual(@as(u32, 120001), first_pick.props.gfx_target_version);
 
     // Reverse, rotate and shuffled listings all pick the lowest numeric node with a gfx target.
     const orders = [_][4]usize{
@@ -1029,41 +1054,41 @@ test "T3.8a KFD node picker is independent of enumeration order" {
         var replay: [4]qd.probe.KfdNodeCandidate = undefined;
         for (order, 0..) |src_idx, dst| replay[dst] = nodes[src_idx];
         const pick = qd.probe.pickKfdNode(&replay).?;
-        try testing.expectEqual(@as(u32, 1), pick.node_index);
-        try testing.expectEqual(@as(u32, 120001), pick.props.gfx_target_version);
+        try std.testing.expectEqual(@as(u32, 1), pick.node_index);
+        try std.testing.expectEqual(@as(u32, 120001), pick.props.gfx_target_version);
     }
 
     const none = [_]qd.probe.KfdNodeCandidate{
         .{ .node_index = 0, .props = props_cpu },
         .{ .node_index = 4, .props = props_cpu },
     };
-    try testing.expect(qd.probe.pickKfdNode(&none) == null);
+    try std.testing.expect(qd.probe.pickKfdNode(&none) == null);
     const fam = try qd.probe.gfxTargetVersionToFamilyAlloc(a, first_pick.props.gfx_target_version);
     defer a.free(fam);
-    try testing.expectEqualStrings("gfx1201", fam);
+    try std.testing.expectEqualStrings("gfx1201", fam);
 }
 
 test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     var base: qd.DeviceProfile = .{ .source = .host };
     defer base.deinit(a);
     try qd.probe.applyCatalogEntry(a, &base, qd.probe.lookupCatalogByChip("Apple M5 Ultra").?);
-    try testing.expect(base.provenance.gpu_family == .catalog);
-    try testing.expect(base.provenance.memory_bandwidth_gbs == .catalog);
-    try testing.expect(base.provenance.vendor == .catalog);
-    try testing.expect(base.provenance.device_id == .catalog);
-    try testing.expect(base.provenance.runtime_abi == .missing);
+    try std.testing.expect(base.provenance.gpu_family == .catalog);
+    try std.testing.expect(base.provenance.memory_bandwidth_gbs == .catalog);
+    try std.testing.expect(base.provenance.vendor == .catalog);
+    try std.testing.expect(base.provenance.device_id == .catalog);
+    try std.testing.expect(base.provenance.runtime_abi == .missing);
 
     var declared = try qd.parseProfileYaml(a, "name: Declared Device\n");
     defer declared.deinit(a);
-    try testing.expect(declared.provenance.name == .declared);
-    try testing.expect(declared.provenance.device_id == .derived);
+    try std.testing.expect(declared.provenance.name == .declared);
+    try std.testing.expect(declared.provenance.device_id == .derived);
     var declared_ov = try qd.parseOverlayYaml(a, "gpu_family: apple10\n");
     defer declared_ov.deinit(a);
     var declared_merged = try qd.yaml.mergeFrom(a, &declared, &declared_ov, .declared);
     defer declared_merged.deinit(a);
-    try testing.expect(declared_merged.provenance.gpu_family == .declared);
+    try std.testing.expect(declared_merged.provenance.gpu_family == .declared);
 
     var metal: qd.DeviceProfile = .{};
     defer metal.deinit(a);
@@ -1087,16 +1112,16 @@ test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
     obs.setName("Apple M5 Ultra");
     obs.setArchName("applegpu_g17d");
     try qd.probe.applyMetalProbe(a, &metal, obs);
-    try testing.expect(metal.provenance.chip == .metal);
-    try testing.expect(metal.provenance.shared_mem_kb == .metal);
-    try testing.expect(metal.provenance.max_threads_per_group == .metal);
-    try testing.expect(metal.provenance.unified_memory == .metal);
-    try testing.expect(metal.provenance.gpu_family == .metal);
-    try testing.expect(metal.provenance.driver_version == .derived);
-    try testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("metal4").?);
-    try testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("nax_int8").?);
-    try testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("nax_bf16").?);
-    try testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("bf16").?);
+    try std.testing.expect(metal.provenance.chip == .metal);
+    try std.testing.expect(metal.provenance.shared_mem_kb == .metal);
+    try std.testing.expect(metal.provenance.max_threads_per_group == .metal);
+    try std.testing.expect(metal.provenance.unified_memory == .metal);
+    try std.testing.expect(metal.provenance.gpu_family == .metal);
+    try std.testing.expect(metal.provenance.driver_version == .derived);
+    try std.testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("metal4").?);
+    try std.testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("nax_int8").?);
+    try std.testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("nax_bf16").?);
+    try std.testing.expectEqual(qd.profile.Origin.derived, metal.featureOrigin("bf16").?);
 
     var user_ov = try qd.parseOverlayYaml(a, "name: user\nvendor: amd\n");
     defer user_ov.deinit(a);
@@ -1114,25 +1139,25 @@ test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
     defer exp_ov.deinit(a);
     var exp_prof = try qd.yaml.mergeFrom(a, &env_prof, &exp_ov, .explicit);
     defer exp_prof.deinit(a);
-    try testing.expect(user_prof.provenance.name == .user);
-    try testing.expect(proj_prof.provenance.name == .project);
-    try testing.expect(env_prof.provenance.name == .environment);
-    try testing.expect(exp_prof.provenance.name == .explicit);
-    try testing.expect(exp_prof.provenance.vendor == .user);
+    try std.testing.expect(user_prof.provenance.name == .user);
+    try std.testing.expect(proj_prof.provenance.name == .project);
+    try std.testing.expect(env_prof.provenance.name == .environment);
+    try std.testing.expect(exp_prof.provenance.name == .explicit);
+    try std.testing.expect(exp_prof.provenance.vendor == .user);
 
     const json = try qd.toJson(a, &metal);
     defer a.free(json);
-    try testing.expect(std.mem.indexOf(u8, json, "\"name\":\"missing\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json, "\"chip\":\"metal\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json, "\"shared_mem_kb\":\"metal\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json, "\"driver_version\":\"derived\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json, "\"unified_memory\":\"metal\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"name\":\"missing\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"chip\":\"metal\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"shared_mem_kb\":\"metal\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"driver_version\":\"derived\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"unified_memory\":\"metal\"") != null);
 
     const json_catalog = try qd.toJson(a, &base);
     defer a.free(json_catalog);
-    try testing.expect(std.mem.indexOf(u8, json_catalog, "\"gpu_family\":\"catalog\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json_catalog, "\"vendor\":\"catalog\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json_catalog, "\"runtime_abi\":\"missing\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_catalog, "\"gpu_family\":\"catalog\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_catalog, "\"vendor\":\"catalog\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_catalog, "\"runtime_abi\":\"missing\"") != null);
 
     const json_user = try qd.toJson(a, &user_prof);
     defer a.free(json_user);
@@ -1142,28 +1167,28 @@ test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
     defer a.free(json_env);
     const json_exp = try qd.toJson(a, &exp_prof);
     defer a.free(json_exp);
-    try testing.expect(std.mem.indexOf(u8, json_user, "\"name\":\"user\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json_proj, "\"name\":\"project\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json_env, "\"name\":\"environment\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json_exp, "\"name\":\"explicit\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json_exp, "\"vendor\":\"user\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json_exp, "\"device_id\":\"catalog\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json_exp, "\"gpu_family\":\"catalog\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_user, "\"name\":\"user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_proj, "\"name\":\"project\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_env, "\"name\":\"environment\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_exp, "\"name\":\"explicit\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_exp, "\"vendor\":\"user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_exp, "\"device_id\":\"catalog\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_exp, "\"gpu_family\":\"catalog\"") != null);
     const json_declared = try qd.toJson(a, &declared_merged);
     defer a.free(json_declared);
-    try testing.expect(std.mem.indexOf(u8, json_declared, "\"gpu_family\":\"declared\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_declared, "\"gpu_family\":\"declared\"") != null);
 
     // probeHost with no overlays and no Metal stamps the probed host fields with `.host`.
     var host = try qd.probeHost(a, .{ .query_metal = false, .load_overlays = false });
     defer host.deinit(a);
-    if (host.arch != .unknown) try testing.expect(host.provenance.arch == .host);
-    if (host.os != .unknown) try testing.expect(host.provenance.os == .host);
-    if (host.vendor != .unknown) try testing.expect(host.provenance.vendor == .host);
+    if (host.arch != .unknown) try std.testing.expect(host.provenance.arch == .host);
+    if (host.os != .unknown) try std.testing.expect(host.provenance.os == .host);
+    if (host.vendor != .unknown) try std.testing.expect(host.provenance.vendor == .host);
     const json_host = try qd.toJson(a, &host);
     defer a.free(json_host);
 
     // Every Origin variant name is emitted verbatim in the JSON provenance maps.
-    try testing.expectEqual(@as(usize, 10), std.enums.values(qd.profile.Origin).len);
+    try std.testing.expectEqual(@as(usize, 10), std.enums.values(qd.profile.Origin).len);
     const all_tags = [_][]const u8{
         @tagName(qd.profile.Origin.missing),
         @tagName(qd.profile.Origin.host),
@@ -1181,12 +1206,12 @@ test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
         for ([_][]const u8{ json, json_catalog, json_user, json_proj, json_env, json_exp, json_declared, json_host }) |doc| {
             if (std.mem.indexOf(u8, doc, tag) != null) found = true;
         }
-        try testing.expect(found);
+        try std.testing.expect(found);
     }
 }
 
 test "VL-E1 R21: project overlay cannot add unprobed hardware features" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     // Non-NAX profile (Apple M3-class hardware).
     var probed = try qd.parseProfileYaml(a,
         \\schema_version: 1
@@ -1200,50 +1225,50 @@ test "VL-E1 R21: project overlay cannot add unprobed hardware features" {
         \\
     );
     defer probed.deinit(a);
-    try testing.expect(!probed.hasFeature("nax"));
+    try std.testing.expect(!probed.hasFeature("nax"));
 
     // A checked-out project shipping quickdevice.yaml with add_features: [nax] must be rejected.
     var elevate = try qd.parseOverlayYaml(a, "add_features: [nax]\n");
     defer elevate.deinit(a);
-    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &elevate, .project));
+    try std.testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &elevate, .project));
 
     // Replacing the feature list with an unprobed capability is also rejected.
     var replace = try qd.parseOverlayYaml(a, "features: [bf16, nax]\n");
     defer replace.deinit(a);
-    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &replace, .project));
+    try std.testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &replace, .project));
 
     // Appending an unprobed endpoint is rejected.
     var ep = try qd.parseOverlayYaml(a, "add_endpoints: [cuda]\n");
     defer ep.deinit(a);
-    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &ep, .project));
+    try std.testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &ep, .project));
 
     // Forging identity / capacity fields in a project overlay is rejected.
     var forge = try qd.parseOverlayYaml(a, "chip: Apple M5 Max\ngpu_family: apple10\nvram_gb: 128\n");
     defer forge.deinit(a);
-    try testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &forge, .project));
+    try std.testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &forge, .project));
 
     // Narrowing a probed profile is allowed.
     var narrow = try qd.parseOverlayYaml(a, "remove_features: [simdgroup_matrix]\n");
     defer narrow.deinit(a);
     var narrowed = try qd.yaml.mergeFrom(a, &probed, &narrow, .project);
     defer narrowed.deinit(a);
-    try testing.expect(narrowed.hasFeature("bf16"));
-    try testing.expect(!narrowed.hasFeature("simdgroup_matrix"));
+    try std.testing.expect(narrowed.hasFeature("bf16"));
+    try std.testing.expect(!narrowed.hasFeature("simdgroup_matrix"));
 
     // Operator-controlled origins keep their full overlay authority.
     var user = try qd.yaml.mergeFrom(a, &probed, &elevate, .user);
     defer user.deinit(a);
-    try testing.expect(user.hasFeature("nax"));
+    try std.testing.expect(user.hasFeature("nax"));
     var explicit = try qd.yaml.mergeFrom(a, &probed, &elevate, .explicit);
     defer explicit.deinit(a);
-    try testing.expect(explicit.hasFeature("nax"));
+    try std.testing.expect(explicit.hasFeature("nax"));
     var env = try qd.yaml.mergeFrom(a, &probed, &elevate, .environment);
     defer env.deinit(a);
-    try testing.expect(env.hasFeature("nax"));
+    try std.testing.expect(env.hasFeature("nax"));
 }
 
 test "T3.8a probeHost marks values from an explicit overlay with the explicit origin" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{
@@ -1259,17 +1284,17 @@ test "T3.8a probeHost marks values from an explicit overlay with the explicit or
         .explicit_overlay_path = overlay_path,
     });
     defer prof.deinit(a);
-    try testing.expectEqualStrings("Explicit Host", prof.name);
-    try testing.expect(prof.provenance.name == .explicit);
-    try testing.expectEqualStrings("qs-9", prof.runtime_abi);
-    try testing.expect(prof.provenance.runtime_abi == .explicit);
-    if (prof.arch != .unknown) try testing.expect(prof.provenance.arch == .host);
+    try std.testing.expectEqualStrings("Explicit Host", prof.name);
+    try std.testing.expect(prof.provenance.name == .explicit);
+    try std.testing.expectEqualStrings("qs-9", prof.runtime_abi);
+    try std.testing.expect(prof.provenance.runtime_abi == .explicit);
+    if (prof.arch != .unknown) try std.testing.expect(prof.provenance.arch == .host);
 }
 
 // ── devmatch Exact-Match & Fallback-Chain Tests (#275 rev 3 / #276) ─────────
 
 test "devmatch rev 3 parse refuses wildcards, ranges, disjunctions, empty values, and bad counts" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const dm = qd.devmatch;
 
     // Globs (`*`, `?`) and `default` endpoint are refused everywhere.
@@ -1288,7 +1313,7 @@ test "devmatch rev 3 parse refuses wildcards, ranges, disjunctions, empty values
         "target:\n  driver_version: \"ROCm 6.*\"\n",
     };
     for (wildcard_cases) |doc| {
-        try testing.expectError(error.WildcardNotAllowed, dm.parseTargetYaml(a, doc));
+        try std.testing.expectError(error.WildcardNotAllowed, dm.parseTargetYaml(a, doc));
     }
 
     // All `min_*` and `max_*` range keys are refused.
@@ -1305,7 +1330,7 @@ test "devmatch rev 3 parse refuses wildcards, ranges, disjunctions, empty values
         "target:\n  max_shared_mem_kb: 64\n",
     };
     for (range_cases) |doc| {
-        try testing.expectError(error.RangeNotAllowed, dm.parseTargetYaml(a, doc));
+        try std.testing.expectError(error.RangeNotAllowed, dm.parseTargetYaml(a, doc));
     }
 
     // `devices_any` and plural disjunction lists are refused.
@@ -1319,7 +1344,7 @@ test "devmatch rev 3 parse refuses wildcards, ranges, disjunctions, empty values
         "target:\n  gpu_families_any: [gfx1200, gfx1201]\n",
     };
     for (disjunction_cases) |doc| {
-        try testing.expectError(error.UnsupportedPredicate, dm.parseTargetYaml(a, doc));
+        try std.testing.expectError(error.UnsupportedPredicate, dm.parseTargetYaml(a, doc));
     }
 
     // Empty values, unknown values, surrounding whitespace, empty lists, empty targets, and zero counts are refused.
@@ -1339,10 +1364,10 @@ test "devmatch rev 3 parse refuses wildcards, ranges, disjunctions, empty values
         "target:\n  required_tags:\n  vendor: apple\n",
     };
     for (empty_cases) |doc| {
-        try testing.expectError(error.EmptyValue, dm.parseTargetYaml(a, doc));
+        try std.testing.expectError(error.EmptyValue, dm.parseTargetYaml(a, doc));
     }
-    try testing.expectError(error.EmptyTarget, dm.parseTargetYaml(a, "target: {}\n"));
-    try testing.expectError(error.EmptyTarget, dm.parseTargetYaml(a, "target:\n  fallback: apple-metal\n"));
+    try std.testing.expectError(error.EmptyTarget, dm.parseTargetYaml(a, "target: {}\n"));
+    try std.testing.expectError(error.EmptyTarget, dm.parseTargetYaml(a, "target:\n  fallback: apple-metal\n"));
 
     for ([_][]const u8{
         "target:\n  memory_gb: 0\n",
@@ -1350,24 +1375,24 @@ test "devmatch rev 3 parse refuses wildcards, ranges, disjunctions, empty values
         "target:\n  cpu_cores: 0\n",
         "target:\n  shared_mem_kb: 0\n",
     }) |doc| {
-        try testing.expectError(error.InvalidCount, dm.parseTargetYaml(a, doc));
+        try std.testing.expectError(error.InvalidCount, dm.parseTargetYaml(a, doc));
     }
 
     // Duplicate keys, unknown/unprobed keys (`backend`, `wave_size`), and unknown enums are refused.
-    try testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "target:\n  memory_gb: 512\n  vram_gb: 512\n"));
-    try testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  runtime_abii: qs-1\n"));
-    try testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  backend: metal\n"));
-    try testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  wave_size: 32\n"));
-    try testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  vendor: unknown\n"));
-    try testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  os: unknown\n"));
-    try testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  arch: unknown\n"));
+    try std.testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "target:\n  memory_gb: 512\n  vram_gb: 512\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  runtime_abii: qs-1\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  backend: metal\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  wave_size: 32\n"));
+    try std.testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  vendor: unknown\n"));
+    try std.testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  os: unknown\n"));
+    try std.testing.expectError(error.InvalidEnumValue, dm.parseTargetYaml(a, "target:\n  arch: unknown\n"));
 
     // Single-source memory_gb rounding rule (half-up to nearest GiB).
-    try testing.expectEqual(@as(u32, 0), dm.bytesToMemoryGb(0));
-    try testing.expectEqual(@as(u32, 16), dm.bytesToMemoryGb(16 * 1024 * 1024 * 1024));
-    try testing.expectEqual(@as(u32, 512), dm.bytesToMemoryGb(512 * 1024 * 1024 * 1024));
-    try testing.expectEqual(@as(u32, 1), dm.bytesToMemoryGb(512 * 1024 * 1024));
-    try testing.expectEqual(@as(u32, 0), dm.bytesToMemoryGb(512 * 1024 * 1024 - 1));
+    try std.testing.expectEqual(@as(u32, 0), dm.bytesToMemoryGb(0));
+    try std.testing.expectEqual(@as(u32, 16), dm.bytesToMemoryGb(16 * 1024 * 1024 * 1024));
+    try std.testing.expectEqual(@as(u32, 512), dm.bytesToMemoryGb(512 * 1024 * 1024 * 1024));
+    try std.testing.expectEqual(@as(u32, 1), dm.bytesToMemoryGb(512 * 1024 * 1024));
+    try std.testing.expectEqual(@as(u32, 0), dm.bytesToMemoryGb(512 * 1024 * 1024 - 1));
 }
 
 test "devmatch rev 3 seal enforces rules 1, 2, 3 and names both entries on failure" {
@@ -1375,37 +1400,37 @@ test "devmatch rev 3 seal enforces rules 1, 2, 3 and names both entries on failu
     var conflict: dm.SealConflict = undefined;
 
     // Duplicate entry name refused.
-    try testing.expectError(error.DuplicateEntry, dm.seal(&.{
+    try std.testing.expectError(error.DuplicateEntry, dm.seal(&.{
         .{ .name = "dup", .target = .{ .vendor = .apple } },
         .{ .name = "dup", .target = .{ .vendor = .amd } },
     }, &conflict));
-    try testing.expectEqual(dm.ConflictKind.duplicate_entry, conflict.kind);
-    try testing.expectEqual(@as(usize, 0), conflict.first_index);
-    try testing.expectEqual(@as(?usize, 1), conflict.second_index);
+    try std.testing.expectEqual(dm.ConflictKind.duplicate_entry, conflict.kind);
+    try std.testing.expectEqual(@as(usize, 0), conflict.first_index);
+    try std.testing.expectEqual(@as(?usize, 1), conflict.second_index);
 
     // Rule 1: missing fallback refused, naming both child and missing parent.
-    try testing.expectError(error.MissingFallback, dm.seal(&.{
+    try std.testing.expectError(error.MissingFallback, dm.seal(&.{
         .{ .name = "apple-nax", .fallback = "apple-metal", .target = .{ .vendor = .apple } },
     }, &conflict));
-    try testing.expectEqual(dm.ConflictKind.missing_fallback, conflict.kind);
-    try testing.expectEqualStrings("apple-nax", conflict.first_name);
-    try testing.expectEqualStrings("apple-metal", conflict.second_name);
+    try std.testing.expectEqual(dm.ConflictKind.missing_fallback, conflict.kind);
+    try std.testing.expectEqualStrings("apple-nax", conflict.first_name);
+    try std.testing.expectEqualStrings("apple-metal", conflict.second_name);
 
     // Rule 1: self-cycle and 3-node cycle refused.
-    try testing.expectError(error.FallbackCycle, dm.seal(&.{
+    try std.testing.expectError(error.FallbackCycle, dm.seal(&.{
         .{ .name = "self", .fallback = "self", .target = .{ .vendor = .apple } },
     }, &conflict));
-    try testing.expectEqual(dm.ConflictKind.fallback_cycle, conflict.kind);
+    try std.testing.expectEqual(dm.ConflictKind.fallback_cycle, conflict.kind);
 
-    try testing.expectError(error.FallbackCycle, dm.seal(&.{
+    try std.testing.expectError(error.FallbackCycle, dm.seal(&.{
         .{ .name = "a", .fallback = "b", .target = .{ .vendor = .apple } },
         .{ .name = "b", .fallback = "c", .target = .{ .vendor = .apple } },
         .{ .name = "c", .fallback = "a", .target = .{ .vendor = .apple } },
     }, &conflict));
-    try testing.expectEqual(dm.ConflictKind.fallback_cycle, conflict.kind);
+    try std.testing.expectEqual(dm.ConflictKind.fallback_cycle, conflict.kind);
 
     // Rule 2: child missing parent's feature or scalar field refused, naming offending field.
-    try testing.expectError(error.ChildViolatesParent, dm.seal(&.{
+    try std.testing.expectError(error.ChildViolatesParent, dm.seal(&.{
         .{
             .name = "apple-metal",
             .target = .{ .vendor = .apple, .os = .macos, .features = &.{"simdgroup_matrix"} },
@@ -1416,19 +1441,19 @@ test "devmatch rev 3 seal enforces rules 1, 2, 3 and names both entries on failu
             .target = .{ .vendor = .apple, .os = .macos, .gpu_family = "apple10", .features = &.{"nax_int8"} },
         },
     }, &conflict));
-    try testing.expectEqual(dm.ConflictKind.child_violates_parent, conflict.kind);
-    try testing.expectEqualStrings("apple-nax", conflict.first_name);
-    try testing.expectEqualStrings("apple-metal", conflict.second_name);
-    try testing.expectEqualStrings("features", conflict.field.?);
+    try std.testing.expectEqual(dm.ConflictKind.child_violates_parent, conflict.kind);
+    try std.testing.expectEqualStrings("apple-nax", conflict.first_name);
+    try std.testing.expectEqualStrings("apple-metal", conflict.second_name);
+    try std.testing.expectEqualStrings("features", conflict.field.?);
 
-    try testing.expectError(error.ChildViolatesParent, dm.seal(&.{
+    try std.testing.expectError(error.ChildViolatesParent, dm.seal(&.{
         .{ .name = "parent", .target = .{ .vendor = .apple, .gpu_family = "apple10" } },
         .{ .name = "child", .fallback = "parent", .target = .{ .vendor = .apple, .gpu_family = "apple9" } },
     }, &conflict));
-    try testing.expectEqualStrings("gpu_family", conflict.field.?);
+    try std.testing.expectEqualStrings("gpu_family", conflict.field.?);
 
     // Rule 3: two off-chain entries that can match the same device are refused, naming both.
-    try testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
+    try std.testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
         .{
             .name = "apple-nax",
             .target = .{ .vendor = .apple, .gpu_family = "apple10", .features = &.{ "metal4", "nax_int8", "nax_bf16" } },
@@ -1438,27 +1463,27 @@ test "devmatch rev 3 seal enforces rules 1, 2, 3 and names both entries on failu
             .target = .{ .vendor = .apple, .gpu_family = "apple10", .memory_gb = 512, .gpu_cores = 80 },
         },
     }, &conflict));
-    try testing.expectEqual(dm.ConflictKind.ambiguous_off_chain, conflict.kind);
-    try testing.expectEqualStrings("apple-nax", conflict.first_name);
-    try testing.expectEqualStrings("m5-ultra-512", conflict.second_name);
+    try std.testing.expectEqual(dm.ConflictKind.ambiguous_off_chain, conflict.kind);
+    try std.testing.expectEqualStrings("apple-nax", conflict.first_name);
+    try std.testing.expectEqualStrings("m5-ultra-512", conflict.second_name);
 
     // Off-chain `os: linux` vs `arch: x86_64` agree (no shared pinned field differs) -> refused.
-    try testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
+    try std.testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
         .{ .name = "linux-only", .target = .{ .os = .linux } },
         .{ .name = "x64-only", .target = .{ .arch = .x86_64 } },
     }, &conflict));
-    try testing.expectEqual(dm.ConflictKind.ambiguous_off_chain, conflict.kind);
+    try std.testing.expectEqual(dm.ConflictKind.ambiguous_off_chain, conflict.kind);
 
     // Siblings differing on a pinned scalar field (`gfx1201` vs `gfx1200`) seal cleanly.
     const rdna_sealed = try dm.seal(&.{
         .{ .name = "rdna4-gfx1201", .target = .{ .vendor = .amd, .gpu_family = "gfx1201", .memory_gb = 16 } },
         .{ .name = "rdna4-gfx1200", .target = .{ .vendor = .amd, .gpu_family = "gfx1200", .memory_gb = 16 } },
     }, null);
-    try testing.expectEqual(@as(usize, 2), rdna_sealed.entries.len);
+    try std.testing.expectEqual(@as(usize, 2), rdna_sealed.entries.len);
 }
 
 test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 ati alias, and selectFiltered" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const dm = qd.devmatch;
 
     // Parse full YAML recipes matching #275 rev 3 section 3.
@@ -1563,11 +1588,12 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
         .gpu_cores = 80,
         .unified_memory = true,
         .features = &.{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" },
+        .features_origins = &.{ .metal, .metal, .metal, .metal },
     };
-    try testing.expectEqual(@as(?usize, 0), dm.select(sealed, &m5_ultra));
+    try std.testing.expectEqual(@as(?usize, 0), dm.select(sealed, &m5_ultra));
     const m5_chain = try dm.chain(a, sealed, &m5_ultra);
     defer a.free(m5_chain);
-    try testing.expectEqualSlices(usize, &.{ 2, 4, 0 }, m5_chain);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 4, 0 }, m5_chain);
 
     // 2. M5 Max / generic apple10 -> apple-nax, chain [apple-metal, apple-nax].
     const m5_max: dm.MatchProfile = .{
@@ -1581,11 +1607,12 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
         .gpu_cores = 40,
         .unified_memory = true,
         .features = &.{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" },
+        .features_origins = &.{ .metal, .metal, .metal, .metal },
     };
-    try testing.expectEqual(@as(?usize, 4), dm.select(sealed, &m5_max));
+    try std.testing.expectEqual(@as(?usize, 4), dm.select(sealed, &m5_max));
     const max_chain = try dm.chain(a, sealed, &m5_max);
     defer a.free(max_chain);
-    try testing.expectEqualSlices(usize, &.{ 2, 4 }, max_chain);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 4 }, max_chain);
 
     // 3. M4 (apple9) -> apple-metal, chain [apple-metal].
     const m4: dm.MatchProfile = .{
@@ -1600,7 +1627,7 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
         .unified_memory = true,
         .features = &.{"simdgroup_matrix"},
     };
-    try testing.expectEqual(@as(?usize, 2), dm.select(sealed, &m4));
+    try std.testing.expectEqual(@as(?usize, 2), dm.select(sealed, &m4));
 
     // 4. gfx1201 (with `ati` vendor alias normalized via Vendor.parse) -> rdna4-gfx1201.
     const gfx1201: dm.MatchProfile = .{
@@ -1612,23 +1639,28 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
         .memory_gb = 16,
         .features = &.{"wmma_bf16"},
     };
-    try testing.expectEqual(qd.Vendor.amd, gfx1201.vendor);
-    try testing.expectEqual(@as(?usize, 1), dm.select(sealed, &gfx1201));
+    try std.testing.expectEqual(qd.Vendor.amd, gfx1201.vendor);
+    try std.testing.expectEqual(@as(?usize, 1), dm.select(sealed, &gfx1201));
 
     // 5. unknown hardware -> null, and formatSummary names detected profile.
     var unk_prof = try qd.parseProfileYaml(a, @embedFile("fixtures/unknown.yaml"));
     defer unk_prof.deinit(a);
     const unk = dm.MatchProfile.fromDeviceProfile(&unk_prof);
-    try testing.expectEqual(@as(?usize, null), dm.select(sealed, &unk));
+    try std.testing.expectEqual(@as(?usize, null), dm.select(sealed, &unk));
     const summary = try unk.formatSummary(a);
     defer a.free(summary);
-    try testing.expect(std.mem.indexOf(u8, summary, "vendor=unknown") != null);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "vendor=unknown") != null);
 
     // M16: endpoint `cpu` misses apple10 (`endpoints: [metal, metal4, cpu]`), matches with `--endpoint cpu`.
     const cpu_target: dm.Target = .{ .endpoint = "cpu" };
-    try testing.expectEqualStrings("metal", dm.resolveDeviceEndpoint(null, &m5_max));
-    try testing.expect(!dm.accepts(&m5_max, &cpu_target).matched);
-    try testing.expect(dm.acceptsWithEndpoint(&m5_max, "cpu", &cpu_target).matched);
+    const m5_dp: qd.DeviceProfile = .{
+        .device_id = "apple-m5-max",
+        .endpoints = &.{ "metal", "metal4", "cpu" },
+    };
+    const pure_m5 = try dm.resolveBackend(a, .{}, null, &m5_dp, .{ .provided = &.{ "metal", "cpu" } }, null);
+    try std.testing.expectEqualStrings("metal", pure_m5.backend);
+    try std.testing.expect(!dm.accepts(&m5_max, &cpu_target).matched);
+    try std.testing.expect(dm.acceptsWithEndpoint(&m5_max, "cpu", &cpu_target).matched);
 
     // selectFiltered: vetoed deepest entry falls back to its parent cleanly (Step 2 #231 model).
     const FilterCtx = struct {
@@ -1640,11 +1672,11 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
             return true;
         }
     };
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(?usize, 4),
         dm.selectFiltered(sealed, &m5_ultra, null, FilterCtx{ .veto_m5 = true, .veto_nax = false }, FilterCtx.allow),
     );
-    try testing.expectEqual(
+    try std.testing.expectEqual(
         @as(?usize, 2),
         dm.selectFiltered(sealed, &m5_ultra, null, FilterCtx{ .veto_m5 = true, .veto_nax = true }, FilterCtx.allow),
     );
@@ -1668,6 +1700,7 @@ test "devmatch rev 3 unknown field fails closed for every matchable field" {
         .driver_version = "Metal 4.1",
         .unified_memory = true,
         .features = &.{"nax_int8"},
+        .features_origins = &.{.metal},
         .tags = &.{"workstation"},
     };
     const full_target: dm.Target = .{
@@ -1688,7 +1721,7 @@ test "devmatch rev 3 unknown field fails closed for every matchable field" {
         .features = &.{"nax_int8"},
         .tags = &.{"workstation"},
     };
-    try testing.expect(dm.accepts(&full_dev, &full_target).matched);
+    try std.testing.expect(dm.accepts(&full_dev, &full_target).matched);
 
     const Case = struct { field: []const u8, dev: dm.MatchProfile, target: dm.Target };
     const cases = [_]Case{
@@ -1711,8 +1744,8 @@ test "devmatch rev 3 unknown field fails closed for every matchable field" {
     };
     for (cases) |c| {
         const res = dm.accepts(&c.dev, &c.target);
-        try testing.expect(!res.matched);
-        try testing.expectEqualStrings(c.field, res.mismatch_predicate.?);
+        try std.testing.expect(!res.matched);
+        try std.testing.expectEqualStrings(c.field, res.mismatch_predicate.?);
     }
 }
 
@@ -1882,24 +1915,24 @@ test "devmatch rev 3 seal Rules 2 and 3 enforce every single field" {
         }
 
         var conflict: dm.SealConflict = undefined;
-        try testing.expectError(error.ChildViolatesParent, dm.seal(&.{
+        try std.testing.expectError(error.ChildViolatesParent, dm.seal(&.{
             .{ .name = "p", .target = parent },
             .{ .name = "c", .fallback = "p", .target = dropped },
         }, &conflict));
-        try testing.expectEqualStrings(@tagName(tag), conflict.field.?);
+        try std.testing.expectEqualStrings(@tagName(tag), conflict.field.?);
 
-        try testing.expectError(error.ChildViolatesParent, dm.seal(&.{
+        try std.testing.expectError(error.ChildViolatesParent, dm.seal(&.{
             .{ .name = "p", .target = parent },
             .{ .name = "c", .fallback = "p", .target = altered },
         }, &conflict));
-        try testing.expectEqualStrings(@tagName(tag), conflict.field.?);
+        try std.testing.expectEqualStrings(@tagName(tag), conflict.field.?);
 
         if (is_scalar) {
             _ = try dm.seal(&.{
                 .{ .name = "a", .target = only_a },
                 .{ .name = "b", .target = only_b },
             }, null);
-            try testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
+            try std.testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
                 .{ .name = "a", .target = only_a },
                 .{ .name = "b", .target = only_a },
             }, null));
@@ -2037,10 +2070,10 @@ test "devmatch rev 3 property: rule 2 exactness across all 16 fields (10000 pair
             .{ .name = "child", .fallback = "parent", .target = child },
         };
         if (dm.seal(&pair, null)) |_| {
-            try testing.expect(!counterexample_exists);
+            try std.testing.expect(!counterexample_exists);
         } else |err| {
-            try testing.expectEqual(error.ChildViolatesParent, err);
-            try testing.expect(counterexample_exists);
+            try std.testing.expectEqual(error.ChildViolatesParent, err);
+            try std.testing.expect(counterexample_exists);
         }
     }
 }
@@ -2090,10 +2123,10 @@ test "devmatch rev 3 property: rule 3 exactness across all 14 scalar fields (100
         }
 
         if (dm.seal(&pair, null)) |_| {
-            try testing.expect(!witness_exists);
+            try std.testing.expect(!witness_exists);
         } else |err| {
-            try testing.expectEqual(error.AmbiguousOffChain, err);
-            try testing.expect(witness_exists);
+            try std.testing.expectEqual(error.AmbiguousOffChain, err);
+            try std.testing.expect(witness_exists);
         }
     }
 }
@@ -2165,7 +2198,7 @@ test "devmatch rev 3 property: sealed forest root-path uniqueness & permutation 
             if (dm.seal(entries[0 .. count + 1], null)) |_| {
                 count += 1;
             } else |err| {
-                try testing.expectEqual(error.AmbiguousOffChain, err);
+                try std.testing.expectEqual(error.AmbiguousOffChain, err);
             }
         }
 
@@ -2206,20 +2239,20 @@ test "devmatch rev 3 property: sealed forest root-path uniqueness & permutation 
             const ch2 = try dm.chainBuf(perm_sealed, &dev, null, &buf2);
 
             // Permutation invariance of chain and select.
-            try testing.expectEqual(ch1.len, ch2.len);
+            try std.testing.expectEqual(ch1.len, ch2.len);
             for (ch1, 0..) |idx, pos| {
-                try testing.expectEqual(idx, perm[ch2[pos]]);
+                try std.testing.expectEqual(idx, perm[ch2[pos]]);
             }
 
             const w1 = dm.select(sealed, &dev);
             const w2 = dm.select(perm_sealed, &dev);
             if (ch1.len == 0) {
-                try testing.expectEqual(@as(?usize, null), w1);
-                try testing.expectEqual(@as(?usize, null), w2);
-                for (active) |*e| try testing.expect(!dm.accepts(&dev, &e.target).matched);
+                try std.testing.expectEqual(@as(?usize, null), w1);
+                try std.testing.expectEqual(@as(?usize, null), w2);
+                for (active) |*e| try std.testing.expect(!dm.accepts(&dev, &e.target).matched);
             } else {
-                try testing.expectEqual(ch1[ch1.len - 1], w1.?);
-                try testing.expectEqual(w1.?, perm[w2.?]);
+                try std.testing.expectEqual(ch1[ch1.len - 1], w1.?);
+                try std.testing.expectEqual(w1.?, perm[w2.?]);
 
                 // Every matching entry in the entire set MUST lie on `ch1`, and every entry on `ch1` MUST match.
                 var match_count: usize = 0;
@@ -2229,15 +2262,15 @@ test "devmatch rev 3 property: sealed forest root-path uniqueness & permutation 
                     for (ch1) |cidx| {
                         if (cidx == idx) in_chain = true;
                     }
-                    try testing.expectEqual(in_chain, ok);
+                    try std.testing.expectEqual(in_chain, ok);
                     if (ok) match_count += 1;
                 }
-                try testing.expectEqual(ch1.len, match_count);
+                try std.testing.expectEqual(ch1.len, match_count);
 
                 // Root-to-winner parent links are contiguous.
-                try testing.expectEqual(@as(?usize, null), sealed.parentOf(ch1[0]));
+                try std.testing.expectEqual(@as(?usize, null), sealed.parentOf(ch1[0]));
                 for (1..ch1.len) |pos| {
-                    try testing.expectEqual(@as(?usize, ch1[pos - 1]), sealed.parentOf(ch1[pos]));
+                    try std.testing.expectEqual(@as(?usize, ch1[pos - 1]), sealed.parentOf(ch1[pos]));
                 }
             }
 
@@ -2261,11 +2294,11 @@ test "devmatch rev 3 property: sealed forest root-path uniqueness & permutation 
             for (ch1) |idx| {
                 if (((allow_mask >> @intCast(idx)) & 1) != 0) expected_f = idx;
             }
-            try testing.expectEqual(expected_f, f1);
+            try std.testing.expectEqual(expected_f, f1);
             if (expected_f) |ef| {
-                try testing.expectEqual(ef, perm[f2.?]);
+                try std.testing.expectEqual(ef, perm[f2.?]);
             } else {
-                try testing.expectEqual(@as(?usize, null), f2);
+                try std.testing.expectEqual(@as(?usize, null), f2);
             }
             allow_mask ^= 0x55;
         }
@@ -2283,26 +2316,26 @@ fn seedStaleError() void {
 }
 
 test "c_abi: auditExports enforces cabi_error wrapper and infallible allowlist on every quickdevice export" {
-    const report = try cabi_error.auditExports(testing.allocator, @embedFile("c_abi.zig"), .{
+    const report = try cabi_error.auditExports(std.testing.allocator, @embedFile("c_abi.zig"), .{
         .slot_ident = "Err",
         .getter_name = "qs_device_last_error",
         .expected_exports = &qd.c_abi.exported_symbols,
         .infallible_exports = &qd.c_abi.infallible_symbols,
         .forbid_at_export = true,
     });
-    try testing.expectEqual(qd.c_abi.exported_symbols.len, report.export_count);
-    try testing.expect(report.getter_found);
+    try std.testing.expectEqual(qd.c_abi.exported_symbols.len, report.export_count);
+    try std.testing.expect(report.getter_found);
 }
 
 test "c_abi last_error: qs_device_last_error reads without clearing and isolates threads" {
     qd.c_abi.Err.clear();
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqualStrings("", lastErrSlice());
 
-    try testing.expect(qd.c_abi.qs_device_load_yaml(null, 0) == null);
+    try std.testing.expect(qd.c_abi.qs_device_load_yaml(null, 0) == null);
     const first = lastErrSlice();
-    try testing.expect(first.len > 0);
+    try std.testing.expect(first.len > 0);
     // Repeated reads must never clear the error.
-    try testing.expectEqualStrings(first, lastErrSlice());
+    try std.testing.expectEqualStrings(first, lastErrSlice());
 
     // A second thread's calls must not mutate or clear this thread's error.
     const Worker = struct {
@@ -2316,14 +2349,14 @@ test "c_abi last_error: qs_device_last_error reads without clearing and isolates
     };
     const t = try std.Thread.spawn(.{}, Worker.run, .{});
     t.join();
-    try testing.expectEqualStrings(first, lastErrSlice());
+    try std.testing.expectEqualStrings(first, lastErrSlice());
     qd.c_abi.Err.clear();
 }
 
 test "c_abi last_error: qs_device_abi_version clears stale error on entry" {
     seedStaleError();
-    try testing.expectEqual(qd.c_abi.ABI_VERSION, qd.c_abi.qs_device_abi_version());
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(qd.c_abi.ABI_VERSION, qd.c_abi.qs_device_abi_version());
+    try std.testing.expectEqualStrings("", lastErrSlice());
 }
 
 test "c_abi last_error: qs_device_probe clears on success and qs_device_load_file + probeHost report missing overlay without setenv" {
@@ -2332,24 +2365,24 @@ test "c_abi last_error: qs_device_probe clears on success and qs_device_load_fil
         return error.TestUnexpectedResult;
     };
     defer qd.c_abi.qs_device_free(h);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqualStrings("", lastErrSlice());
 
     // C ABI last-error failure path via `qs_device_load_file` on a missing path (zero setenv).
     seedStaleError();
     const missing = ".zig-cache/nonexistent-qd-probe-overlay.yaml";
-    try testing.expect(qd.c_abi.qs_device_load_file(missing.ptr) == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_load_file") != null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "read failed") != null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "NotFound") != null);
+    try std.testing.expect(qd.c_abi.qs_device_load_file(missing.ptr) == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_load_file") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "read failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "NotFound") != null);
 
     // Explicit overlay and env overlay failure checks pass ProbeOptions directly (zero setenv).
-    try testing.expectError(error.FileNotFound, qd.probeHost(testing.allocator, .{
+    try std.testing.expectError(error.FileNotFound, qd.probeHost(std.testing.allocator, .{
         .query_metal = false,
         .load_overlays = false,
         .explicit_overlay_path = missing,
     }));
-    try testing.expectError(error.FileNotFound, qd.probeHost(testing.allocator, .{
+    try std.testing.expectError(error.FileNotFound, qd.probeHost(std.testing.allocator, .{
         .query_metal = false,
         .load_overlays = true,
         .overlay_path = missing,
@@ -2359,16 +2392,16 @@ test "c_abi last_error: qs_device_probe clears on success and qs_device_load_fil
     var trim_tmp = std.testing.tmpDir(.{});
     defer trim_tmp.cleanup();
     try trim_tmp.dir.writeFile(std.testing.io, .{ .sub_path = "env_overlay.yaml", .data = "name: Trimmed Env Host\n" });
-    const padded_overlay = try std.fmt.allocPrint(testing.allocator, "  .zig-cache/tmp/{s}/env_overlay.yaml \t\n", .{&trim_tmp.sub_path});
-    defer testing.allocator.free(padded_overlay);
-    var trimmed_prof = try qd.probeHost(testing.allocator, .{
+    const padded_overlay = try std.fmt.allocPrint(std.testing.allocator, "  .zig-cache/tmp/{s}/env_overlay.yaml \t\n", .{&trim_tmp.sub_path});
+    defer std.testing.allocator.free(padded_overlay);
+    var trimmed_prof = try qd.probeHost(std.testing.allocator, .{
         .query_metal = false,
         .load_overlays = true,
         .overlay_path = padded_overlay,
     });
-    defer trimmed_prof.deinit(testing.allocator);
-    try testing.expectEqualStrings("Trimmed Env Host", trimmed_prof.name);
-    try testing.expect(trimmed_prof.provenance.name == .environment);
+    defer trimmed_prof.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("Trimmed Env Host", trimmed_prof.name);
+    try std.testing.expect(trimmed_prof.provenance.name == .environment);
 }
 
 test "c_abi last_error: qs_device_load_yaml clears on success and sets error on every failure" {
@@ -2377,24 +2410,24 @@ test "c_abi last_error: qs_device_load_yaml clears on success and sets error on 
         return error.TestUnexpectedResult;
     };
     defer qd.c_abi.qs_device_free(h);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqualStrings("", lastErrSlice());
 
     seedStaleError();
-    try testing.expect(qd.c_abi.qs_device_load_yaml(null, 10) == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_load_yaml") != null);
+    try std.testing.expect(qd.c_abi.qs_device_load_yaml(null, 10) == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_load_yaml") != null);
 
-    try testing.expect(qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, 0) == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty") != null);
+    try std.testing.expect(qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, 0) == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty") != null);
 
     const bad = "schema_version: 999\n";
-    try testing.expect(qd.c_abi.qs_device_load_yaml(bad.ptr, bad.len) == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_load_yaml") != null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty") == null);
+    try std.testing.expect(qd.c_abi.qs_device_load_yaml(bad.ptr, bad.len) == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_load_yaml") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty") == null);
 }
 
 test "c_abi last_error: qs_device_load_file clears on success and sets error on every failure" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "good.yaml", .data = M5_ULTRA_YAML });
@@ -2410,34 +2443,34 @@ test "c_abi last_error: qs_device_load_file clears on success and sets error on 
     seedStaleError();
     const h = qd.c_abi.qs_device_load_file(good_path.ptr) orelse return error.TestUnexpectedResult;
     defer qd.c_abi.qs_device_free(h);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqualStrings("", lastErrSlice());
 
     seedStaleError();
-    try testing.expect(qd.c_abi.qs_device_load_file(null) == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null path") != null);
+    try std.testing.expect(qd.c_abi.qs_device_load_file(null) == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null path") != null);
 
-    try testing.expect(qd.c_abi.qs_device_load_file("") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty path") != null);
+    try std.testing.expect(qd.c_abi.qs_device_load_file("") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty path") != null);
 
-    try testing.expect(qd.c_abi.qs_device_load_file(missing_path.ptr) == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "read failed") != null);
+    try std.testing.expect(qd.c_abi.qs_device_load_file(missing_path.ptr) == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "read failed") != null);
 
-    try testing.expect(qd.c_abi.qs_device_load_file(bad_path.ptr) == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "parse failed") != null);
+    try std.testing.expect(qd.c_abi.qs_device_load_file(bad_path.ptr) == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "parse failed") != null);
 }
 
 test "c_abi last_error: qs_device_free clears stale error on null and valid handles" {
     seedStaleError();
     qd.c_abi.qs_device_free(null);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqualStrings("", lastErrSlice());
 
     const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
         return error.TestUnexpectedResult;
     };
     seedStaleError();
     qd.c_abi.qs_device_free(h);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqualStrings("", lastErrSlice());
 }
 
 test "c_abi last_error: qs_device_to_yaml clears on success and sets error on null handle" {
@@ -2448,16 +2481,16 @@ test "c_abi last_error: qs_device_to_yaml clears on success and sets error on nu
 
     var out_len: usize = 123;
     seedStaleError();
-    try testing.expect(qd.c_abi.qs_device_to_yaml(null, &out_len) == null);
-    try testing.expectEqual(@as(usize, 0), out_len);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_to_yaml") != null);
+    try std.testing.expect(qd.c_abi.qs_device_to_yaml(null, &out_len) == null);
+    try std.testing.expectEqual(@as(usize, 0), out_len);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_to_yaml") != null);
 
     seedStaleError();
     const s = qd.c_abi.qs_device_to_yaml(h, &out_len) orelse return error.TestUnexpectedResult;
     defer qd.c_abi.qs_device_free_string(s);
-    try testing.expect(out_len > 0);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expect(out_len > 0);
+    try std.testing.expectEqualStrings("", lastErrSlice());
 }
 
 test "c_abi last_error: qs_device_to_json clears on success and sets error on null handle" {
@@ -2468,22 +2501,22 @@ test "c_abi last_error: qs_device_to_json clears on success and sets error on nu
 
     var out_len: usize = 123;
     seedStaleError();
-    try testing.expect(qd.c_abi.qs_device_to_json(null, &out_len) == null);
-    try testing.expectEqual(@as(usize, 0), out_len);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_to_json") != null);
+    try std.testing.expect(qd.c_abi.qs_device_to_json(null, &out_len) == null);
+    try std.testing.expectEqual(@as(usize, 0), out_len);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_to_json") != null);
 
     seedStaleError();
     const s = qd.c_abi.qs_device_to_json(h, &out_len) orelse return error.TestUnexpectedResult;
     defer qd.c_abi.qs_device_free_string(s);
-    try testing.expect(out_len > 0);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expect(out_len > 0);
+    try std.testing.expectEqualStrings("", lastErrSlice());
 }
 
 test "c_abi last_error: qs_device_free_string clears stale error on null and valid strings" {
     seedStaleError();
     qd.c_abi.qs_device_free_string(null);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqualStrings("", lastErrSlice());
 
     const h = qd.c_abi.qs_device_load_yaml(M5_ULTRA_YAML.ptr, M5_ULTRA_YAML.len) orelse {
         return error.TestUnexpectedResult;
@@ -2492,7 +2525,7 @@ test "c_abi last_error: qs_device_free_string clears stale error on null and val
     const s = qd.c_abi.qs_device_to_json(h, null) orelse return error.TestUnexpectedResult;
     seedStaleError();
     qd.c_abi.qs_device_free_string(s);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqualStrings("", lastErrSlice());
 }
 
 test "c_abi last_error: qs_device_has_feature clears on 0/1 and sets error on invalid args" {
@@ -2502,23 +2535,23 @@ test "c_abi last_error: qs_device_has_feature clears on 0/1 and sets error on in
     defer qd.c_abi.qs_device_free(h);
 
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(null, "bf16", 4));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_feature") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(null, "bf16", 4));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_feature") != null);
 
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(h, null, 4));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null feature") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(h, null, 4));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null feature") != null);
 
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(h, "bf16", 0));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty feature") != null);
-
-    seedStaleError();
-    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_feature(h, "bf16", 4));
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_feature(h, "bf16", 0));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty feature") != null);
 
     seedStaleError();
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_feature(h, "nope", 4));
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_feature(h, "bf16", 4));
+    try std.testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_feature(h, "nope", 4));
+    try std.testing.expectEqualStrings("", lastErrSlice());
 }
 
 test "c_abi last_error: qs_device_has_endpoint clears on 0/1 and sets error on invalid args" {
@@ -2528,23 +2561,23 @@ test "c_abi last_error: qs_device_has_endpoint clears on 0/1 and sets error on i
     defer qd.c_abi.qs_device_free(h);
 
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(null, "metal", 5));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_endpoint") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(null, "metal", 5));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_endpoint") != null);
 
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(h, null, 5));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null endpoint") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(h, null, 5));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null endpoint") != null);
 
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(h, "metal", 0));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty endpoint") != null);
-
-    seedStaleError();
-    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_endpoint(h, "metal", 5));
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_endpoint(h, "metal", 0));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty endpoint") != null);
 
     seedStaleError();
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_endpoint(h, "cuda", 4));
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_endpoint(h, "metal", 5));
+    try std.testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_endpoint(h, "cuda", 4));
+    try std.testing.expectEqualStrings("", lastErrSlice());
 }
 
 test "c_abi last_error: qs_device_has_tag clears on 0/1 and sets error on invalid args" {
@@ -2554,23 +2587,23 @@ test "c_abi last_error: qs_device_has_tag clears on 0/1 and sets error on invali
     defer qd.c_abi.qs_device_free(h);
 
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(null, "prod", 4));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_tag") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(null, "prod", 4));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_has_tag") != null);
 
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(h, null, 4));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null tag") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(h, null, 4));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null tag") != null);
 
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(h, "prod", 0));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty tag") != null);
-
-    seedStaleError();
-    try testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_tag(h, "studio", 6));
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_has_tag(h, "prod", 0));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty tag") != null);
 
     seedStaleError();
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_tag(h, "missing-tag", 11));
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(@as(c_int, 1), qd.c_abi.qs_device_has_tag(h, "studio", 6));
+    try std.testing.expectEqualStrings("", lastErrSlice());
+
+    seedStaleError();
+    try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_has_tag(h, "missing-tag", 11));
+    try std.testing.expectEqualStrings("", lastErrSlice());
 }
 
 test "c_abi last_error: qs_device_get_summary clears on success and sets error on invalid args" {
@@ -2581,16 +2614,16 @@ test "c_abi last_error: qs_device_get_summary clears on success and sets error o
 
     var sum: qd.c_abi.QsDeviceSummary = .{};
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_get_summary(null, &sum));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null handle") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_get_summary(null, &sum));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null handle") != null);
 
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_get_summary(h, null));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null output") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_get_summary(h, null));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null output") != null);
 
     seedStaleError();
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_get_summary(h, &sum));
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_get_summary(h, &sum));
+    try std.testing.expectEqualStrings("", lastErrSlice());
 }
 
 test "c_abi last_error: qs_device_match_yaml clears on match/mismatch and sets error on failures" {
@@ -2603,59 +2636,59 @@ test "c_abi last_error: qs_device_match_yaml clears on match/mismatch and sets e
     const mismatch_yaml = "vendor: nvidia\n";
     var res: qd.c_abi.QsDeviceMatchResult = .{};
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(null, match_yaml.ptr, match_yaml.len, &res));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null handle") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(null, match_yaml.ptr, match_yaml.len, &res));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null handle") != null);
 
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, null, 1, &res));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null recipe") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, null, 1, &res));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null recipe") != null);
 
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, match_yaml.len, null));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null output") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, match_yaml.len, null));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "null output") != null);
 
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, 0, &res));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty recipe") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, 0, &res));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "empty recipe") != null);
 
     const bad_recipe = "min_vram_gb: not-a-number\n";
-    try testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, bad_recipe.ptr, bad_recipe.len, &res));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_match_yaml") != null);
+    try std.testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, bad_recipe.ptr, bad_recipe.len, &res));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_match_yaml") != null);
 
     seedStaleError();
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, match_yaml.len, &res));
-    try testing.expectEqual(@as(u8, 1), res.matched);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, match_yaml.ptr, match_yaml.len, &res));
+    try std.testing.expectEqual(@as(u8, 1), res.matched);
+    try std.testing.expectEqualStrings("", lastErrSlice());
 
     seedStaleError();
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, mismatch_yaml.ptr, mismatch_yaml.len, &res));
-    try testing.expectEqual(@as(u8, 0), res.matched);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, mismatch_yaml.ptr, mismatch_yaml.len, &res));
+    try std.testing.expectEqual(@as(u8, 0), res.matched);
+    try std.testing.expectEqualStrings("", lastErrSlice());
 
     // YAML-class R03/R04/R08 through qs_device_match_yaml: inline `recipe:` flow map and scalar
     // are parse errors, `recipe: # comment` matches, inline `target: {...}` is a parse error with
     // the inline-target message.
     const flow_recipe = "recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n  endpoint: metal\n";
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, flow_recipe.ptr, flow_recipe.len, &res));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_match_yaml") != null);
+    try std.testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, flow_recipe.ptr, flow_recipe.len, &res));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_match_yaml") != null);
 
     const scalar_recipe = "recipe: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n";
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, scalar_recipe.ptr, scalar_recipe.len, &res));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_match_yaml") != null);
+    try std.testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, scalar_recipe.ptr, scalar_recipe.len, &res));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_match_yaml") != null);
 
     const comment_recipe = "recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n";
     seedStaleError();
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, comment_recipe.ptr, comment_recipe.len, &res));
-    try testing.expectEqual(@as(u8, 1), res.matched);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, comment_recipe.ptr, comment_recipe.len, &res));
+    try std.testing.expectEqual(@as(u8, 1), res.matched);
+    try std.testing.expectEqualStrings("", lastErrSlice());
 
     const flow_target = "recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n";
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, flow_target.ptr, flow_target.len, &res));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "inline target maps are not supported") != null);
+    try std.testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, flow_target.ptr, flow_target.len, &res));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "inline target maps are not supported") != null);
 }
 
 test "c_abi last_error: qs_device_select_yaml clears on success and sets error on failures" {
@@ -2671,52 +2704,52 @@ test "c_abi last_error: qs_device_select_yaml clears on success and sets error o
     var reason: ?[*:0]u8 = null;
 
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_select_yaml(null, &docs, &lens, 1, &idx, &reason));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_select_yaml") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_select_yaml(null, &docs, &lens, 1, &idx, &reason));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_select_yaml") != null);
 
     const bad_doc = "vendor: apple\n";
     const empty_docs = [_][*]const u8{bad_doc.ptr};
     const empty_lens = [_]usize{0};
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_select_yaml(h, &empty_docs, &empty_lens, 1, &idx, &reason));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_select_yaml") != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_select_yaml(h, &empty_docs, &empty_lens, 1, &idx, &reason));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_select_yaml") != null);
 
     const conflict_a = "recipe:\n  name: a\ntarget:\n  vendor: apple\n  os: macos\n";
     const conflict_b = "recipe:\n  name: b\ntarget:\n  vendor: apple\n  arch: arm64\n";
     const cf_docs = [_][*]const u8{ conflict_a.ptr, conflict_b.ptr };
     const cf_lens = [_]usize{ conflict_a.len, conflict_b.len };
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_select_yaml(h, &cf_docs, &cf_lens, 2, &idx, &reason));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_select_yaml") != null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "AmbiguousOffChain") != null);
-    try testing.expect(reason != null);
+    try std.testing.expectEqual(@as(c_int, -1), qd.c_abi.qs_device_select_yaml(h, &cf_docs, &cf_lens, 2, &idx, &reason));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_select_yaml") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "AmbiguousOffChain") != null);
+    try std.testing.expect(reason != null);
     qd.c_abi.qs_device_free_string(reason);
     reason = null;
 
     seedStaleError();
-    try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_select_yaml(h, &docs, &lens, 1, &idx, &reason));
-    try testing.expectEqual(@as(usize, 0), idx);
-    try testing.expect(reason == null);
-    try testing.expectEqualStrings("", lastErrSlice());
+    try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_select_yaml(h, &docs, &lens, 1, &idx, &reason));
+    try std.testing.expectEqual(@as(usize, 0), idx);
+    try std.testing.expect(reason == null);
+    try std.testing.expectEqualStrings("", lastErrSlice());
 
     // R08: an inline `target: {...}` map is refused with parse_err and the inline-target message.
     const flow_target = "recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n";
     const ft_docs = [_][*]const u8{flow_target.ptr};
     const ft_lens = [_]usize{flow_target.len};
     seedStaleError();
-    try testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_select_yaml(h, &ft_docs, &ft_lens, 1, &idx, &reason));
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "inline target maps are not supported") != null);
-    try testing.expect(reason == null);
+    try std.testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_select_yaml(h, &ft_docs, &ft_lens, 1, &idx, &reason));
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "inline target maps are not supported") != null);
+    try std.testing.expect(reason == null);
 }
 
 // ── Mapped row tests (#275 rev 3, M13-M21) ───────────────────────────────────
 
 test "M13/M18: shipped recipe chain selects m5-ultra-512 on M5 Ultra 512 and apple-nax on apple10" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const dm = qd.devmatch;
 
     // Shipped recipes from the repository tree. cwd is the repository root under `zig build`
@@ -2732,10 +2765,10 @@ test "M13/M18: shipped recipe chain selects m5-ultra-512 on M5 Ultra 512 and app
     // cwd is the repository root under `zig build`, or `packages/quickdevice` under the
     // standalone package build.
     const prefix = blk: {
-        if (std.Io.Dir.cwd().statFile(testing.io, "recipes/m5-ultra-512.yaml", .{})) |_| {
+        if (std.Io.Dir.cwd().statFile(std.testing.io, "recipes/m5-ultra-512.yaml", .{})) |_| {
             break :blk "";
         } else |_| {}
-        if (std.Io.Dir.cwd().statFile(testing.io, "../../recipes/m5-ultra-512.yaml", .{})) |_| {
+        if (std.Io.Dir.cwd().statFile(std.testing.io, "../../recipes/m5-ultra-512.yaml", .{})) |_| {
             break :blk "../../";
         } else |_| {}
         break :blk "../";
@@ -2746,7 +2779,7 @@ test "M13/M18: shipped recipe chain selects m5-ultra-512 on M5 Ultra 512 and app
     for (rel_paths, 0..) |rel, i| {
         const path = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix, rel });
         defer a.free(path);
-        texts[i] = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(1024 * 1024));
+        texts[i] = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(1024 * 1024));
         loaded += 1;
     }
 
@@ -2764,35 +2797,40 @@ test "M13/M18: shipped recipe chain selects m5-ultra-512 on M5 Ultra 512 and app
     }
     const sealed = try dm.seal(entries[0..n], null);
 
-    // M5 Ultra 512 fixture -> m5-ultra-512, chain apple-metal -> apple-nax -> m5-ultra-512.
+    // M5 Ultra 512 fixture: declared-only falls back to apple-metal (#826); with probed Metal
+    // provenance it selects m5-ultra-512 (chain apple-metal -> apple-nax -> m5-ultra-512).
     var m5u = try qd.parseProfileYaml(a, @embedFile("fixtures/apple-m5-ultra-512.yaml"));
     defer m5u.deinit(a);
+    try std.testing.expectEqual(@as(?usize, 0), dm.select(sealed, &dm.MatchProfile.fromDeviceProfile(&m5u)));
+    for (m5u.features_origins.items) |*o| o.* = .metal;
     const m5u_view = dm.MatchProfile.fromDeviceProfile(&m5u);
-    try testing.expectEqual(@as(?usize, 2), dm.select(sealed, &m5u_view));
+    try std.testing.expectEqual(@as(?usize, 2), dm.select(sealed, &m5u_view));
     const m5u_chain = try dm.chain(a, sealed, &m5u_view);
     defer a.free(m5u_chain);
-    try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, m5u_chain);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, m5u_chain);
 
-    // Generic apple10 -> apple-nax (chain apple-metal -> apple-nax).
+    // Generic apple10: declared-only falls back to apple-metal; with probed Metal -> apple-nax.
     var apple10 = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
     defer apple10.deinit(a);
+    try std.testing.expectEqual(@as(?usize, 0), dm.select(sealed, &dm.MatchProfile.fromDeviceProfile(&apple10)));
+    for (apple10.features_origins.items) |*o| o.* = .metal;
     const a10_view = dm.MatchProfile.fromDeviceProfile(&apple10);
-    try testing.expectEqual(@as(?usize, 1), dm.select(sealed, &a10_view));
+    try std.testing.expectEqual(@as(?usize, 1), dm.select(sealed, &a10_view));
     const a10_chain = try dm.chain(a, sealed, &a10_view);
     defer a.free(a10_chain);
-    try testing.expectEqualSlices(usize, &.{ 0, 1 }, a10_chain);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, a10_chain);
 
     // apple9 -> apple-metal; gfx1201 -> rdna4-gfx1201.
     var apple9 = try qd.parseProfileYaml(a, @embedFile("fixtures/apple9.yaml"));
     defer apple9.deinit(a);
-    try testing.expectEqual(@as(?usize, 0), dm.select(sealed, &dm.MatchProfile.fromDeviceProfile(&apple9)));
+    try std.testing.expectEqual(@as(?usize, 0), dm.select(sealed, &dm.MatchProfile.fromDeviceProfile(&apple9)));
     var gfx = try qd.parseProfileYaml(a, @embedFile("fixtures/gfx1201.yaml"));
     defer gfx.deinit(a);
     const gfx_view = dm.MatchProfile.fromDeviceProfile(&gfx);
-    try testing.expectEqual(@as(?usize, 3), dm.select(sealed, &gfx_view));
+    try std.testing.expectEqual(@as(?usize, 3), dm.select(sealed, &gfx_view));
     const gfx_chain = try dm.chain(a, sealed, &gfx_view);
     defer a.free(gfx_chain);
-    try testing.expectEqualSlices(usize, &.{3}, gfx_chain);
+    try std.testing.expectEqualSlices(usize, &.{3}, gfx_chain);
 
     // M13: two recipes that both accept the M5 Ultra without being on one chain are refused
     // at seal (naming both), whereas a fallback chain is accepted.
@@ -2821,16 +2859,16 @@ test "M13/M18: shipped recipe chain selects m5-ultra-512 on M5 Ultra 512 and app
     var u_m5 = try dm.parseTargetYaml(a, unedited_m5);
     defer u_m5.deinit(a);
     var conflict: dm.SealConflict = undefined;
-    try testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
+    try std.testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
         .{ .name = u_nax.name.?, .fallback = u_nax.fallback, .target = u_nax.target },
         .{ .name = u_m5.name.?, .fallback = u_m5.fallback, .target = u_m5.target },
     }, &conflict));
-    try testing.expectEqualStrings("apple-nax", conflict.first_name);
-    try testing.expectEqualStrings("m5-ultra-512", conflict.second_name);
+    try std.testing.expectEqualStrings("apple-nax", conflict.first_name);
+    try std.testing.expectEqualStrings("m5-ultra-512", conflict.second_name);
 }
 
 test "M14/M15/M16: globs refused, exact endpoint misses sibling endpoint, seal refuses agreeing off-chain" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const dm = qd.devmatch;
 
     // M14: wildcard match-all / prefix recipes are refused at parse.
@@ -2841,49 +2879,49 @@ test "M14/M15/M16: globs refused, exact endpoint misses sibling endpoint, seal r
         "target:\n  required_features: [\"nax_*\"]\n",
         "target:\n  endpoint: default\n",
     }) |doc| {
-        try testing.expectError(error.WildcardNotAllowed, dm.parseTargetYaml(a, doc));
+        try std.testing.expectError(error.WildcardNotAllowed, dm.parseTargetYaml(a, doc));
     }
 
     // M15: two recipes pinning agreeing fields off-chain are refused naming both.
     var conflict: dm.SealConflict = undefined;
-    try testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
+    try std.testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
         .{ .name = "first", .target = .{ .vendor = .apple, .endpoint = "metal" } },
         .{ .name = "second", .target = .{ .vendor = .apple, .arch = .arm64 } },
     }, &conflict));
-    try testing.expectEqualStrings("first", conflict.first_name);
-    try testing.expectEqualStrings("second", conflict.second_name);
+    try std.testing.expectEqualStrings("first", conflict.first_name);
+    try std.testing.expectEqualStrings("second", conflict.second_name);
 
     // M16: endpoint `cpu` does not match the apple10 fixture (active endpoint is `metal`).
     var apple10 = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
     defer apple10.deinit(a);
     const view = dm.MatchProfile.fromDeviceProfile(&apple10);
     const cpu_target: dm.Target = .{ .endpoint = "cpu" };
-    try testing.expect(!dm.accepts(&view, &cpu_target).matched);
-    try testing.expect(dm.acceptsWithEndpoint(&view, "cpu", &cpu_target).matched);
+    try std.testing.expect(!dm.accepts(&view, &cpu_target).matched);
+    try std.testing.expect(dm.acceptsWithEndpoint(&view, "cpu", &cpu_target).matched);
     // Exact endpoint match: `metal4` is in the list but only `metal` (endpoints[0]) is active.
-    try testing.expect(!dm.accepts(&view, &.{ .endpoint = "metal4" }).matched);
+    try std.testing.expect(!dm.accepts(&view, &.{ .endpoint = "metal4" }).matched);
 }
 
 test "M13-M21 selection-rule parity: target-less recipe, naming rule, and capabilities refusal" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const dm = qd.devmatch;
 
     // M13-M21: a target-less recipe is refused; a standalone target document remains valid.
-    try testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: no-target\nenv:\n  TILE: \"16\"\n"));
-    try testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "env:\n  TILE: \"16\"\n"));
-    try testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: no-target\n  fallback: base\n"));
+    try std.testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: no-target\nenv:\n  TILE: \"16\"\n"));
+    try std.testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "env:\n  TILE: \"16\"\n"));
+    try std.testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: no-target\n  fallback: base\n"));
     var standalone = try dm.parseTargetYaml(a, "vendor: apple\nendpoint: metal\n");
     defer standalone.deinit(a);
-    try testing.expect(standalone.name == null);
+    try std.testing.expect(standalone.name == null);
 
     // Single naming rule: top-level `name:` equals `recipe.name`, and invalid or duplicate
     // names are refused.
     var top = try dm.parseTargetYaml(a, "name: nroot\ntarget:\n  vendor: apple\n");
     defer top.deinit(a);
-    try testing.expectEqualStrings("nroot", top.name.?);
-    try testing.expectError(error.InvalidName, dm.parseTargetYaml(a, "recipe:\n  name: \"bad name\"\ntarget:\n  vendor: apple\n"));
-    try testing.expectError(error.WildcardNotAllowed, dm.parseTargetYaml(a, "recipe:\n  name: \"*\"\ntarget:\n  vendor: apple\n"));
-    try testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "recipe:\n  name: a\nname: b\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectEqualStrings("nroot", top.name.?);
+    try std.testing.expectError(error.InvalidName, dm.parseTargetYaml(a, "recipe:\n  name: \"bad name\"\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectError(error.WildcardNotAllowed, dm.parseTargetYaml(a, "recipe:\n  name: \"*\"\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "recipe:\n  name: a\nname: b\ntarget:\n  vendor: apple\n"));
 
     // Unnamed recipes derive a deterministic, content-distinct, non-colliding `unnamed-<hex>`
     // name (two unnamed recipes differing on vendor no longer collide as `unnamed-recipe`).
@@ -2897,17 +2935,17 @@ test "M13-M21 selection-rule parity: target-less recipe, naming rule, and capabi
     defer a.free(na);
     const nb = try dm.resolveEntryName(a, &pb, doc_b);
     defer a.free(nb);
-    try testing.expect(std.mem.startsWith(u8, na, "unnamed-"));
-    try testing.expect(na.len == "unnamed-".len + 8);
-    try testing.expect(!std.mem.eql(u8, na, nb));
+    try std.testing.expect(std.mem.startsWith(u8, na, "unnamed-"));
+    try std.testing.expect(na.len == "unnamed-".len + 8);
+    try std.testing.expect(!std.mem.eql(u8, na, nb));
     const na2 = try dm.resolveEntryName(a, &pa, doc_a);
     defer a.free(na2);
-    try testing.expectEqualStrings(na, na2);
+    try std.testing.expectEqualStrings(na, na2);
 
     // `capabilities:` is refused as a profile key by quickdevice and qpk alike.
-    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities: [nax_int8]\n"));
-    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities: {nax_int8: true}\n"));
-    try testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities:\n  nax_int8: true\n"));
+    try std.testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities: [nax_int8]\n"));
+    try std.testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities: {nax_int8: true}\n"));
+    try std.testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities:\n  nax_int8: true\n"));
 
     // Only direct children of `recipe:` declare its name/fallback; nested keys under
     // `recipe:` (e.g. `env:` or `metadata:`) never leak into the recipe metadata.
@@ -2921,7 +2959,7 @@ test "M13-M21 selection-rule parity: target-less recipe, naming rule, and capabi
         \\
     );
     defer nested_env.deinit(a);
-    try testing.expectEqualStrings("outer-recipe", nested_env.name.?);
+    try std.testing.expectEqualStrings("outer-recipe", nested_env.name.?);
     var nested_before = try dm.parseTargetYaml(a,
         \\recipe:
         \\  metadata:
@@ -2932,7 +2970,7 @@ test "M13-M21 selection-rule parity: target-less recipe, naming rule, and capabi
         \\
     );
     defer nested_before.deinit(a);
-    try testing.expectEqualStrings("outer-recipe", nested_before.name.?);
+    try std.testing.expectEqualStrings("outer-recipe", nested_before.name.?);
     var nested_fb = try dm.parseTargetYaml(a,
         \\recipe:
         \\  name: child
@@ -2944,19 +2982,19 @@ test "M13-M21 selection-rule parity: target-less recipe, naming rule, and capabi
         \\
     );
     defer nested_fb.deinit(a);
-    try testing.expectEqualStrings("child", nested_fb.name.?);
-    try testing.expectEqualStrings("top-level-right-parent", nested_fb.fallback.?);
+    try std.testing.expectEqualStrings("child", nested_fb.name.?);
+    try std.testing.expectEqualStrings("top-level-right-parent", nested_fb.fallback.?);
     // Two direct `recipe.name` keys remain refused.
-    try testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "recipe:\n  name: a\n  name: b\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "recipe:\n  name: a\n  name: b\ntarget:\n  vendor: apple\n"));
 
     // YAML-class R03/R04/R08: inline `recipe:` values and inline `target: {...}` maps are refused.
-    try testing.expectError(error.InvalidYaml, dm.parseTargetYaml(a, "recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n"));
-    try testing.expectError(error.InvalidYaml, dm.parseTargetYaml(a, "recipe: kid\ntarget:\n  vendor: apple\n"));
-    try testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n"));
-    try testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "target: {vendor: apple}\n"));
+    try std.testing.expectError(error.InvalidYaml, dm.parseTargetYaml(a, "recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectError(error.InvalidYaml, dm.parseTargetYaml(a, "recipe: kid\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n"));
+    try std.testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "target: {vendor: apple}\n"));
     var comment_recipe = try dm.parseTargetYaml(a, "recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n");
     defer comment_recipe.deinit(a);
-    try testing.expectEqualStrings("kid", comment_recipe.name.?);
+    try std.testing.expectEqualStrings("kid", comment_recipe.name.?);
 
     // r03: a 4-space `recipe:` block reads `name` and `fallback` at its own child indent
     // (kills a hard-coded 2-space recipe indent).
@@ -2969,29 +3007,33 @@ test "M13-M21 selection-rule parity: target-less recipe, naming rule, and capabi
         \\
     );
     defer four_space.deinit(a);
-    try testing.expectEqualStrings("four-space-kid", four_space.name.?);
-    try testing.expectEqualStrings("four-space-parent", four_space.fallback.?);
+    try std.testing.expectEqualStrings("four-space-kid", four_space.name.?);
+    try std.testing.expectEqualStrings("four-space-parent", four_space.fallback.?);
 }
 
 test "M19/M08: shared exact-match language and vendor alias normalization" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     _ = a;
     const dm = qd.devmatch;
     // M08: vendor `ati` normalizes to `amd` through Vendor.parse.
     const ati = qd.Vendor.parse("ati").?;
-    try testing.expectEqual(qd.Vendor.amd, ati);
+    try std.testing.expectEqual(qd.Vendor.amd, ati);
     const profile: dm.MatchProfile = .{ .vendor = ati, .gpu_family = "gfx1201" };
-    try testing.expect(dm.accepts(&profile, &.{ .vendor = .amd }).matched);
+    try std.testing.expect(dm.accepts(&profile, &.{ .vendor = .amd }).matched);
     // M19: feature/tag/endpoint names are exact (no globs) in the single language.
-    const dev: dm.MatchProfile = .{ .features = &.{ "nax_int8", "nax_bf16" }, .endpoints = &.{"metal"} };
-    try testing.expect(dm.accepts(&dev, &.{ .features = &.{"nax_int8"} }).matched);
-    try testing.expect(!dm.accepts(&dev, &.{ .features = &.{"nax_bf16_only"} }).matched);
+    const dev: dm.MatchProfile = .{
+        .features = &.{ "nax_int8", "nax_bf16" },
+        .features_origins = &.{ .metal, .metal },
+        .endpoints = &.{"metal"},
+    };
+    try std.testing.expect(dm.accepts(&dev, &.{ .features = &.{"nax_int8"} }).matched);
+    try std.testing.expect(!dm.accepts(&dev, &.{ .features = &.{"nax_bf16_only"} }).matched);
 }
 
 test "golden (pre-fsopen): qs_device_load_file and loadOverlayFileIfExists round-trip regular and symlinked typed paths" {
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer a.free(root);
@@ -3010,7 +3052,7 @@ test "golden (pre-fsopen): qs_device_load_file and loadOverlayFileIfExists round
     const c_sym = struct {
         extern "c" fn symlink(target: [*:0]const u8, path: [*:0]const u8) c_int;
     };
-    try testing.expectEqual(@as(c_int, 0), c_sym.symlink("profile.yaml", link_path_z.ptr));
+    try std.testing.expectEqual(@as(c_int, 0), c_sym.symlink("profile.yaml", link_path_z.ptr));
 
     const h1 = qd.c_abi.qs_device_load_file(prof_path_z.ptr) orelse return error.TestUnexpectedResult;
     defer qd.c_abi.qs_device_free(h1);
@@ -3023,8 +3065,8 @@ test "golden (pre-fsopen): qs_device_load_file and loadOverlayFileIfExists round
     var n2: usize = 0;
     const y2 = qd.c_abi.qs_device_to_yaml(h2, &n2) orelse return error.TestUnexpectedResult;
     defer qd.c_abi.qs_device_free_string(y2);
-    try testing.expectEqualStrings(y1[0..n1], y2[0..n2]);
-    try testing.expect(std.mem.indexOf(u8, y1[0..n1], "device_id: apple-m5-ultra-80c") != null);
+    try std.testing.expectEqualStrings(y1[0..n1], y2[0..n2]);
+    try std.testing.expect(std.mem.indexOf(u8, y1[0..n1], "device_id: apple-m5-ultra-80c") != null);
 
     // Overlay load: regular returns overlay, missing returns null.
     try tmp.dir.writeFile(io, .{ .sub_path = "overlay.yaml", .data = "name: golden-ov\n" });
@@ -3032,17 +3074,17 @@ test "golden (pre-fsopen): qs_device_load_file and loadOverlayFileIfExists round
     defer a.free(ov_path);
     var ov = (try qd.probe.loadOverlayFileIfExists(a, ov_path)).?;
     defer ov.deinit(a);
-    try testing.expectEqualStrings("golden-ov", ov.name.?);
+    try std.testing.expectEqualStrings("golden-ov", ov.name.?);
 
     const missing_path = try std.fmt.allocPrint(a, "{s}/does-not-exist.yaml", .{root});
     defer a.free(missing_path);
-    try testing.expect((try qd.probe.loadOverlayFileIfExists(a, missing_path)) == null);
+    try std.testing.expect((try qd.probe.loadOverlayFileIfExists(a, missing_path)) == null);
 }
 
 test "fsopen (#368, #425, D01-D03): qs_device_load_file and loadOverlayFileIfExists refuse FIFO and cap+1 oversize" {
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer a.free(root);
@@ -3060,8 +3102,8 @@ test "fsopen (#368, #425, D01-D03): qs_device_load_file and loadOverlayFileIfExi
     defer a.free(big_prof_path);
     const big_prof_z = try a.dupeSentinel(u8, big_prof_path, 0);
     defer a.free(big_prof_z);
-    try testing.expect(qd.c_abi.qs_device_load_file(big_prof_z.ptr) == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "TooLarge") != null);
+    try std.testing.expect(qd.c_abi.qs_device_load_file(big_prof_z.ptr) == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "TooLarge") != null);
 
     // 2. Over-cap overlay (> 1 MiB) refused with TooLarge (no silent truncation).
     const big_ov = try a.alloc(u8, 1024 * 1024 + 1);
@@ -3071,7 +3113,7 @@ test "fsopen (#368, #425, D01-D03): qs_device_load_file and loadOverlayFileIfExi
     try tmp.dir.writeFile(io, .{ .sub_path = "big_overlay.yaml", .data = big_ov });
     const big_ov_path = try std.fmt.allocPrint(a, "{s}/big_overlay.yaml", .{root});
     defer a.free(big_ov_path);
-    try testing.expectError(error.TooLarge, qd.probe.loadOverlayFileIfExists(a, big_ov_path));
+    try std.testing.expectError(error.TooLarge, qd.probe.loadOverlayFileIfExists(a, big_ov_path));
 
     // 3. FIFO refused immediately without hanging in both qs_device_load_file and loadOverlayFileIfExists.
     const fifo_path = try std.fmt.allocPrint(a, "{s}/trap.yaml", .{root});
@@ -3082,7 +3124,7 @@ test "fsopen (#368, #425, D01-D03): qs_device_load_file and loadOverlayFileIfExi
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
         extern "c" fn usleep(usec: u32) c_int;
     };
-    try testing.expectEqual(@as(c_int, 0), c_fn.mkfifo(fifo_z.ptr, 0o600));
+    try std.testing.expectEqual(@as(c_int, 0), c_fn.mkfifo(fifo_z.ptr, 0o600));
 
     const WCtx = struct {
         path_z: [*:0]const u8,
@@ -3104,25 +3146,25 @@ test "fsopen (#368, #425, D01-D03): qs_device_load_file and loadOverlayFileIfExi
         }
     }.run, .{&wctx});
 
-    try testing.expect(qd.c_abi.qs_device_load_file(fifo_z.ptr) == null);
-    try testing.expect(std.mem.indexOf(u8, lastErrSlice(), "NotRegular") != null);
-    try testing.expectError(error.NotRegular, qd.probe.loadOverlayFileIfExists(a, fifo_path));
+    try std.testing.expect(qd.c_abi.qs_device_load_file(fifo_z.ptr) == null);
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "NotRegular") != null);
+    try std.testing.expectError(error.NotRegular, qd.probe.loadOverlayFileIfExists(a, fifo_path));
     wctx.done.store(true, .release);
     t.join();
-    try testing.expect(!wctx.rescued.load(.acquire));
+    try std.testing.expect(!wctx.rescued.load(.acquire));
 }
 
 test "fsopen (Linux sysfs): probe.readSysfsAttr reads /sys/class/net/lo/address despite PAGE_SIZE st_size" {
     if (@import("builtin").os.tag != .linux) return;
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const raw = try qd.probe.readSysfsAttr(a, "/sys/class/net/lo/address");
     defer a.free(raw);
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    try testing.expectEqualStrings("00:00:00:00:00:00", trimmed);
+    try std.testing.expectEqualStrings("00:00:00:00:00:00", trimmed);
 }
 
 test "YAML PR 2 (#532): quickdevice and devmatch decode \\b, \\f, and \\uXXXX via qsyaml and stay byte-stable across re-declare" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // 1. parseProfileYaml decodes \b, \f, \uXXXX, \/ across scalar fields, lists, and overrides.
     const doc =
@@ -3142,34 +3184,34 @@ test "YAML PR 2 (#532): quickdevice and devmatch decode \\b, \\f, and \\uXXXX vi
     ;
     var p = try qd.parseProfileYaml(a, doc);
     defer p.deinit(a);
-    try testing.expectEqualStrings("a\x08b\x0cc\xc3\xa9/d", p.name);
-    try testing.expectEqualStrings("M5\xe2\x98\x83", p.chip);
-    try testing.expectEqualStrings("apple10\x08", p.gpu_family);
-    try testing.expectEqualStrings("metal\x0c", p.endpoints[0]);
-    try testing.expectEqualStrings("featA\x08", p.features[0]);
-    try testing.expectEqualStrings("t\x0c1", p.tags[0]);
-    try testing.expectEqualStrings("v\xc3\xa9\x0c2", p.getOverride("K\x081").?);
+    try std.testing.expectEqualStrings("a\x08b\x0cc\xc3\xa9/d", p.name);
+    try std.testing.expectEqualStrings("M5\xe2\x98\x83", p.chip);
+    try std.testing.expectEqualStrings("apple10\x08", p.gpu_family);
+    try std.testing.expectEqualStrings("metal\x0c", p.endpoints[0]);
+    try std.testing.expectEqualStrings("featA\x08", p.features[0]);
+    try std.testing.expectEqualStrings("t\x0c1", p.tags[0]);
+    try std.testing.expectEqualStrings("v\xc3\xa9\x0c2", p.getOverride("K\x081").?);
 
     // 2. Re-declare stability: serialize -> parse -> mutate unrelated tag -> serialize -> parse
     //    must never drift `a\bb` into `a\\bb`.
     const yaml1 = try qd.serializeYaml(a, &p);
     defer a.free(yaml1);
-    try testing.expect(std.mem.indexOf(u8, yaml1, "name: \"a\\bb\\fc\xc3\xa9/d\"\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, yaml1, "name: \"a\\bb\\fc\xc3\xa9/d\"\n") != null);
 
     var p2 = try qd.parseProfileYaml(a, yaml1);
     defer p2.deinit(a);
     try p2.addTag(a, "t9");
     const yaml2 = try qd.serializeYaml(a, &p2);
     defer a.free(yaml2);
-    try testing.expect(std.mem.indexOf(u8, yaml2, "name: \"a\\bb\\fc\xc3\xa9/d\"\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, yaml2, "name: \"a\\bb\\fc\xc3\xa9/d\"\n") != null);
 
     var p3 = try qd.parseProfileYaml(a, yaml2);
     defer p3.deinit(a);
-    try testing.expectEqualStrings(p.name, p3.name);
-    try testing.expectEqualStrings(p.chip, p3.chip);
-    try testing.expectEqualStrings(p.gpu_family, p3.gpu_family);
-    try testing.expectEqualStrings("v\xc3\xa9\x0c2", p3.getOverride("K\x081").?);
-    try testing.expect(p3.hasTag("t9"));
+    try std.testing.expectEqualStrings(p.name, p3.name);
+    try std.testing.expectEqualStrings(p.chip, p3.chip);
+    try std.testing.expectEqualStrings(p.gpu_family, p3.gpu_family);
+    try std.testing.expectEqualStrings("v\xc3\xa9\x0c2", p3.getOverride("K\x081").?);
+    try std.testing.expect(p3.hasTag("t9"));
 
     // 3. Exhaustive single-byte representable round-trip through serializeYaml -> parseProfileYaml.
     for (0..128) |bv| {
@@ -3184,9 +3226,9 @@ test "YAML PR 2 (#532): quickdevice and devmatch decode \\b, \\f, and \\uXXXX vi
             defer a.free(emitted);
             var parsed = try qd.parseProfileYaml(a, emitted);
             defer parsed.deinit(a);
-            try testing.expectEqualStrings(&val, parsed.name);
+            try std.testing.expectEqualStrings(&val, parsed.name);
         } else {
-            try testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &probe_p));
+            try std.testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &probe_p));
         }
     }
 
@@ -3200,10 +3242,10 @@ test "YAML PR 2 (#532): quickdevice and devmatch decode \\b, \\f, and \\uXXXX vi
         \\
     );
     defer pt.deinit(a);
-    try testing.expectEqualStrings("recA", pt.name.?);
-    try testing.expectEqualStrings("M5\x0c\xc3\xa9\x08", pt.target.chip.?);
-    try testing.expectEqualStrings("feat\x081", pt.target.features[0]);
-    try testing.expectError(error.InvalidYaml, qd.devmatch.parseTargetYaml(a, "target:\n  chip: \"a\\u0001b\"\n"));
+    try std.testing.expectEqualStrings("recA", pt.name.?);
+    try std.testing.expectEqualStrings("M5\x0c\xc3\xa9\x08", pt.target.chip.?);
+    try std.testing.expectEqualStrings("feat\x081", pt.target.features[0]);
+    try std.testing.expectError(error.InvalidYaml, qd.devmatch.parseTargetYaml(a, "target:\n  chip: \"a\\u0001b\"\n"));
 
     // 5. C ABI qs_device_load_yaml + qs_device_to_yaml preserve \b, \f, and \uXXXX cleanly.
     const h = qd.c_abi.qs_device_load_yaml(doc.ptr, doc.len) orelse return error.TestUnexpectedResult;
@@ -3211,11 +3253,11 @@ test "YAML PR 2 (#532): quickdevice and devmatch decode \\b, \\f, and \\uXXXX vi
     var out_len: usize = 0;
     const emitted_c = qd.c_abi.qs_device_to_yaml(h, &out_len) orelse return error.TestUnexpectedResult;
     defer qd.c_abi.qs_device_free_string(emitted_c);
-    try testing.expectEqualStrings(yaml1, emitted_c[0..out_len]);
+    try std.testing.expectEqualStrings(yaml1, emitted_c[0..out_len]);
 }
 
 test "YAML PR 2 (#530): serializeYaml refuses unrepresentable scalars across every field" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const bad_values = [_][]const u8{
         "a\x00b",
         "a\x01b",
@@ -3232,64 +3274,64 @@ test "YAML PR 2 (#530): serializeYaml refuses unrepresentable scalars across eve
             var p: qd.DeviceProfile = .{};
             defer p.deinit(a);
             try p.setField(a, .name, bad, .declared);
-            try testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
+            try std.testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
         }
         // feature list element
         {
             var p: qd.DeviceProfile = .{};
             defer p.deinit(a);
             try p.addFeature(a, bad);
-            try testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
+            try std.testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
         }
         // override key and override value
         {
             var p: qd.DeviceProfile = .{};
             defer p.deinit(a);
             try p.setOverride(a, bad, "ok");
-            try testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
+            try std.testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
         }
         {
             var p: qd.DeviceProfile = .{};
             defer p.deinit(a);
             try p.setOverride(a, "OK_KEY", bad);
-            try testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
+            try std.testing.expectError(error.UnrepresentableScalar, qd.serializeYaml(a, &p));
         }
     }
 }
 
 test "YAML PR 2 (#377, #424): quickdevice rejects escaped-trailing unterminated quotes, inner quotes, raw controls, and nested overrides blocks via qsyaml" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // #377: unterminated double- and single-quoted scalars ending in an escaped quote.
-    try testing.expectError(
+    try std.testing.expectError(
         error.UnterminatedString,
         qd.parseProfileYaml(a, "schema_version: 1\nname: \"abc\\\"\ndevice_id: x\n"),
     );
-    try testing.expectError(
+    try std.testing.expectError(
         error.UnterminatedString,
         qd.parseProfileYaml(a, "schema_version: 1\nname: 'abc''\ndevice_id: x\n"),
     );
 
     // #424: nested map or over-indented line under overrides: must be refused (never flattened).
-    try testing.expectError(
+    try std.testing.expectError(
         error.InvalidValue,
         qd.parseOverlayYaml(a, "name: x\noverrides:\n  k:\n    nested: v\n"),
     );
-    try testing.expectError(
+    try std.testing.expectError(
         error.InvalidYaml,
         qd.parseOverlayYaml(a, "overrides:\n  k: v\n    k2: v2\n"),
     );
 
     // #424: inner unescaped quotes and raw forbidden bytes inside quoted scalars refused.
-    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\"b\"\n"));
-    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: 'a'b'\n"));
-    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\x00b\"\n"));
-    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\x01b\"\n"));
-    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\xffb\"\n"));
+    try std.testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\"b\"\n"));
+    try std.testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: 'a'b'\n"));
+    try std.testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\x00b\"\n"));
+    try std.testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\x01b\"\n"));
+    try std.testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, "name: \"a\xffb\"\n"));
 }
 
 test "YAML PR 2 (#532): decoded scalar starting with quote and containing backslash is never double-unquoted" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const expected = [_]u8{ '"', 'q', '\\', 'x', '"' };
     const profile_yaml =
         \\schema_version: 1
@@ -3300,20 +3342,20 @@ test "YAML PR 2 (#532): decoded scalar starting with quote and containing backsl
     // 1. parseOverlayYaml
     var ov = try qd.parseOverlayYaml(a, profile_yaml);
     defer ov.deinit(a);
-    try testing.expectEqualSlices(u8, &expected, ov.name.?);
+    try std.testing.expectEqualSlices(u8, &expected, ov.name.?);
 
     // 2. parseProfileYaml -> serializeYaml -> parseProfileYaml round-trip
     var p = try qd.parseProfileYaml(a, profile_yaml);
     defer p.deinit(a);
-    try testing.expectEqualSlices(u8, &expected, p.name);
+    try std.testing.expectEqualSlices(u8, &expected, p.name);
 
     const emitted = try qd.serializeYaml(a, &p);
     defer a.free(emitted);
-    try testing.expect(std.mem.indexOf(u8, emitted, "name: \"\\\"q\\\\x\\\"\"\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "name: \"\\\"q\\\\x\\\"\"\n") != null);
 
     var p2 = try qd.parseProfileYaml(a, emitted);
     defer p2.deinit(a);
-    try testing.expectEqualSlices(u8, &expected, p2.name);
+    try std.testing.expectEqualSlices(u8, &expected, p2.name);
 
     // 3. devmatch.parseTargetYaml on a string field
     const target_yaml =
@@ -3323,11 +3365,11 @@ test "YAML PR 2 (#532): decoded scalar starting with quote and containing backsl
     ;
     var pt = try qd.devmatch.parseTargetYaml(a, target_yaml);
     defer pt.deinit(a);
-    try testing.expectEqualSlices(u8, &expected, pt.target.chip.?);
+    try std.testing.expectEqualSlices(u8, &expected, pt.target.chip.?);
 }
 
 test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/list sections" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // L1 repro 1: `device:` wrapper combined with sibling root keys must fail closed (InvalidYaml).
     const p_wrapper_sibling =
@@ -3339,8 +3381,8 @@ test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/l
         \\endpoints: [metal]
         \\
     ;
-    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, p_wrapper_sibling));
-    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, p_wrapper_sibling));
+    try std.testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, p_wrapper_sibling));
+    try std.testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, p_wrapper_sibling));
 
     // L1 repro 2: nested `gpu:`, `memory:`, `host:` sections must fail closed instead of dropping fields.
     const p_sections =
@@ -3356,48 +3398,48 @@ test "YAML PR 2 (#617 F1): refuse device: wrapper with siblings and unread map/l
         \\  chip: HostChip
         \\
     ;
-    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, p_sections));
-    try testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, p_sections));
+    try std.testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, p_sections));
+    try std.testing.expectError(error.InvalidYaml, qd.parseProfileYaml(a, p_sections));
 
     // Unread root list key and nested `device:` inside `device:` must also fail closed.
-    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "schema_version: 1\nextra_list: [a, b]\n"));
-    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "device:\n  device:\n    name: nested\n"));
+    try std.testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "schema_version: 1\nextra_list: [a, b]\n"));
+    try std.testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "device:\n  device:\n    name: nested\n"));
 
     // #620 r3: overlay mode keeps strict plain-null refusal while complete profile mode accepts
     // `overrides: null` and `features: null`; DuplicateKey reports the exact duplicated key without UAF.
-    try testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "overrides: null\n"));
-    try testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "features: null\n"));
+    try std.testing.expectError(error.InvalidYaml, qd.parseOverlayYaml(a, "overrides: null\n"));
+    try std.testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "features: null\n"));
     var complete_null = try qd.parseCompleteProfile(a, "device_id: ok\nendpoints: [metal]\nfeatures: null\noverrides: null\n", null);
     defer complete_null.deinit(a);
-    try testing.expectEqual(@as(usize, 0), complete_null.features.len);
-    try testing.expectEqual(@as(usize, 0), complete_null.overrides.len);
+    try std.testing.expectEqual(@as(usize, 0), complete_null.features.len);
+    try std.testing.expectEqual(@as(usize, 0), complete_null.overrides.len);
 
     var dup_diag: qd.ProfileDiagnostic = .{};
-    try testing.expectError(
+    try std.testing.expectError(
         error.InvalidValue,
         qd.parseCompleteProfile(a, "device_id: a\nchip: m5\nchip: m5\n", &dup_diag),
     );
-    try testing.expectEqualStrings("chip", dup_diag.key());
+    try std.testing.expectEqualStrings("chip", dup_diag.key());
 
     var dup_flow_diag: qd.ProfileDiagnostic = .{};
-    try testing.expectError(
+    try std.testing.expectError(
         error.InvalidValue,
         qd.parseCompleteProfile(a, "device_id: a\noverrides: {k1: v1, k1: v2}\n", &dup_flow_diag),
     );
-    try testing.expectEqualStrings("k1", dup_flow_diag.key());
+    try std.testing.expectEqualStrings("k1", dup_flow_diag.key());
 }
 
 test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capability.zig (.derived) and observeHostNax uses capability.naxEligible" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // 1. Declared-only apple10 YAML fixture has declared features, NOT hardware provenance.
     var declared = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
     defer declared.deinit(a);
-    try testing.expect(declared.hasFeature("metal4"));
-    try testing.expect(declared.hasFeature("nax_int8"));
-    try testing.expect(declared.hasFeature("nax_bf16"));
-    try testing.expectEqual(qd.profile.Origin.declared, declared.featureOrigin("metal4").?);
-    try testing.expectEqual(qd.profile.Origin.declared, declared.featureOrigin("nax_int8").?);
+    try std.testing.expect(declared.hasFeature("metal4"));
+    try std.testing.expect(declared.hasFeature("nax_int8"));
+    try std.testing.expect(declared.hasFeature("nax_bf16"));
+    try std.testing.expectEqual(qd.profile.Origin.declared, declared.featureOrigin("metal4").?);
+    try std.testing.expectEqual(qd.profile.Origin.declared, declared.featureOrigin("nax_int8").?);
 
     // 2. M5 (gen 17, Apple10) on macOS 26.2+ derives metal4, nax_int8, nax_bf16, bf16 with .derived origin.
     var obs_m5_262: qd.QdObservation = .{
@@ -3420,19 +3462,19 @@ test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capab
     var observed: qd.DeviceProfile = .{};
     defer observed.deinit(a);
     try qd.probe.applyMetalProbe(a, &observed, obs_m5_262);
-    try testing.expect(observed.provenance.gpu_family == .metal);
-    try testing.expectEqualStrings("apple10", observed.gpu_family);
-    try testing.expectEqualStrings("Metal 4.0", observed.driver_version);
-    try testing.expect(observed.provenance.driver_version == .derived);
-    try testing.expect(observed.hasFeature("metal4"));
-    try testing.expect(observed.hasFeature("nax_int8"));
-    try testing.expect(observed.hasFeature("nax_bf16"));
-    try testing.expect(observed.hasFeature("bf16"));
-    try testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("metal4").?);
-    try testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("nax_int8").?);
-    try testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("nax_bf16").?);
-    try testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("bf16").?);
-    try testing.expect(qd.observeNaxFromObservation(obs_m5_262));
+    try std.testing.expect(observed.provenance.gpu_family == .metal);
+    try std.testing.expectEqualStrings("apple10", observed.gpu_family);
+    try std.testing.expectEqualStrings("Metal 4.0", observed.driver_version);
+    try std.testing.expect(observed.provenance.driver_version == .derived);
+    try std.testing.expect(observed.hasFeature("metal4"));
+    try std.testing.expect(observed.hasFeature("nax_int8"));
+    try std.testing.expect(observed.hasFeature("nax_bf16"));
+    try std.testing.expect(observed.hasFeature("bf16"));
+    try std.testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("metal4").?);
+    try std.testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("nax_int8").?);
+    try std.testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("nax_bf16").?);
+    try std.testing.expectEqual(qd.profile.Origin.derived, observed.featureOrigin("bf16").?);
+    try std.testing.expect(qd.observeNaxFromObservation(obs_m5_262));
 
     // 3. M5 (gen 17, Apple10) on macOS 26.1 has metal4 + bf16, but NO NAX (kills legacy Metal 4 && Apple10 rule).
     var obs_m5_261 = obs_m5_262;
@@ -3441,11 +3483,11 @@ test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capab
     var observed_261: qd.DeviceProfile = .{};
     defer observed_261.deinit(a);
     try qd.probe.applyMetalProbe(a, &observed_261, obs_m5_261);
-    try testing.expect(observed_261.hasFeature("metal4"));
-    try testing.expect(observed_261.hasFeature("bf16"));
-    try testing.expect(!observed_261.hasFeature("nax_int8"));
-    try testing.expect(!observed_261.hasFeature("nax_bf16"));
-    try testing.expect(!qd.observeNaxFromObservation(obs_m5_261));
+    try std.testing.expect(observed_261.hasFeature("metal4"));
+    try std.testing.expect(observed_261.hasFeature("bf16"));
+    try std.testing.expect(!observed_261.hasFeature("nax_int8"));
+    try std.testing.expect(!observed_261.hasFeature("nax_bf16"));
+    try std.testing.expect(!qd.observeNaxFromObservation(obs_m5_261));
 
     // 4. M4 (Apple9) on macOS 26.2+ has metal4 + bf16, NO NAX; spoofed overlay stays .user, not .derived/.metal.
     var obs_m4: qd.QdObservation = .{
@@ -3468,8 +3510,8 @@ test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capab
     var non_nax: qd.DeviceProfile = .{};
     defer non_nax.deinit(a);
     try qd.probe.applyMetalProbe(a, &non_nax, obs_m4);
-    try testing.expect(!non_nax.hasFeature("nax_int8"));
-    try testing.expect(!qd.observeNaxFromObservation(obs_m4));
+    try std.testing.expect(!non_nax.hasFeature("nax_int8"));
+    try std.testing.expect(!qd.observeNaxFromObservation(obs_m4));
     var spoof_ov = try qd.parseOverlayYaml(a,
         \\gpu_family: apple10
         \\add_features: [metal4, nax_int8, nax_bf16]
@@ -3478,8 +3520,9 @@ test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capab
     defer spoof_ov.deinit(a);
     var merged = try qd.yaml.mergeFrom(a, &non_nax, &spoof_ov, .user);
     defer merged.deinit(a);
-    try testing.expect(merged.hasFeature("nax_int8"));
-    try testing.expectEqual(qd.profile.Origin.user, merged.featureOrigin("nax_int8").?);
+    // #826: overlays may never add an attested feature (`metal4`, `nax_int8`, `nax_bf16`).
+    try std.testing.expect(!merged.hasFeature("nax_int8"));
+    try std.testing.expect(!merged.hasProbedFeature("nax_int8"));
 
     // 5. `qd.observeHostNax` keeps the bool-only gate signature (headless comptime check).
     const observer_fn: *const fn (std.mem.Allocator) anyerror!bool = qd.observeHostNax;
@@ -3487,7 +3530,7 @@ test "quickdevice #340 / #858: applyMetalProbe derives NAX/metal4/bf16 via capab
 }
 
 test "#415 (Test 1): round-trip presence over every field in Provenance" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // 1a. Missing: an empty profile serializes only schema_version (no missing keys emitted)
     //     and parsed back keeps every Provenance field missing.
@@ -3496,14 +3539,14 @@ test "#415 (Test 1): round-trip presence over every field in Provenance" {
         defer empty.deinit(a);
         const y = try qd.serializeYaml(a, &empty);
         defer a.free(y);
-        try testing.expectEqualStrings("schema_version: 1\n", y);
+        try std.testing.expectEqualStrings("schema_version: 1\n", y);
         inline for (std.enums.values(qd.ScalarField)) |f| {
-            try testing.expect(std.mem.indexOf(u8, y, @tagName(f) ++ ":") == null);
+            try std.testing.expect(std.mem.indexOf(u8, y, @tagName(f) ++ ":") == null);
         }
         var rt = try qd.parseProfileYaml(a, y);
         defer rt.deinit(a);
         inline for (std.enums.values(qd.ScalarField)) |f| {
-            try testing.expectEqual(qd.profile.Origin.missing, rt.getOrigin(f));
+            try std.testing.expectEqual(qd.profile.Origin.missing, rt.getOrigin(f));
         }
     }
 
@@ -3519,15 +3562,15 @@ test "#415 (Test 1): round-trip presence over every field in Provenance" {
                 defer a.free(y);
                 var rt = try qd.parseProfileYaml(a, y);
                 defer rt.deinit(a);
-                try testing.expectEqual(qd.profile.Origin.declared, rt.getOrigin(f));
-                try testing.expectEqual(bval, rt.getField(f));
+                try std.testing.expectEqual(qd.profile.Origin.declared, rt.getOrigin(f));
+                try std.testing.expectEqual(bval, rt.getField(f));
             }
         } else {
             var p: qd.DeviceProfile = .{};
             defer p.deinit(a);
             if (FT == []const u8) {
                 try p.setField(a, f, "real-value", .declared);
-            } else if (FT == u32) {
+            } else if (FT == u32 or FT == u64) {
                 try p.setField(a, f, 42, .declared);
             } else if (FT == qd.Vendor) {
                 try p.setField(a, f, .apple, .declared);
@@ -3542,7 +3585,7 @@ test "#415 (Test 1): round-trip presence over every field in Provenance" {
             defer a.free(y);
             var rt = try qd.parseProfileYaml(a, y);
             defer rt.deinit(a);
-            try testing.expectEqual(qd.profile.Origin.declared, rt.getOrigin(f));
+            try std.testing.expectEqual(qd.profile.Origin.declared, rt.getOrigin(f));
         }
     }
 
@@ -3552,7 +3595,7 @@ test "#415 (Test 1): round-trip presence over every field in Provenance" {
         const FT = qd.profile.ScalarFieldType(f);
         const unset_lines: []const []const u8 = if (FT == []const u8)
             &.{ "schema_version: 1\n" ++ fname ++ ": \"\"\n", "schema_version: 1\n" ++ fname ++ ": unknown\n", "schema_version: 1\n" ++ fname ++ ": UNKNOWN\n" }
-        else if (FT == u32)
+        else if (FT == u32 or FT == u64)
             &.{"schema_version: 1\n" ++ fname ++ ": 0\n"}
         else if (FT == qd.Vendor or FT == qd.Arch or FT == qd.Os)
             &.{"schema_version: 1\n" ++ fname ++ ": unknown\n"}
@@ -3561,18 +3604,18 @@ test "#415 (Test 1): round-trip presence over every field in Provenance" {
         for (unset_lines) |doc| {
             var p = try qd.parseProfileYaml(a, doc);
             defer p.deinit(a);
-            try testing.expectEqual(qd.profile.Origin.missing, p.getOrigin(f));
+            try std.testing.expectEqual(qd.profile.Origin.missing, p.getOrigin(f));
             const y = try qd.serializeYaml(a, &p);
             defer a.free(y);
             var rt = try qd.parseProfileYaml(a, y);
             defer rt.deinit(a);
-            try testing.expectEqual(qd.profile.Origin.missing, rt.getOrigin(f));
+            try std.testing.expectEqual(qd.profile.Origin.missing, rt.getOrigin(f));
         }
     }
 }
 
 test "#415 (Test 2): old-format file with unset fields as .user overlay preserves probed base" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     var base: qd.DeviceProfile = .{};
     defer base.deinit(a);
     base.source = .host;
@@ -3618,22 +3661,22 @@ test "#415 (Test 2): old-format file with unset fields as .user overlay preserve
     var merged = try qd.yaml.mergeFrom(a, &base, &ov, .user);
     defer merged.deinit(a);
 
-    try testing.expectEqualStrings("Apple M5 Max", merged.chip);
-    try testing.expectEqual(qd.profile.Origin.host, merged.provenance.chip);
-    try testing.expectEqual(@as(u32, 40), merged.gpu_cores);
-    try testing.expectEqual(qd.profile.Origin.host, merged.provenance.gpu_cores);
-    try testing.expectEqual(@as(u32, 128), merged.vram_gb);
-    try testing.expectEqual(qd.Vendor.apple, merged.vendor);
-    try testing.expectEqual(qd.profile.Origin.host, merged.provenance.vendor);
-    try testing.expectEqualStrings("26.2", merged.os_version);
-    try testing.expect(merged.hasEndpoint("metal"));
-    try testing.expect(merged.hasEndpoint("cpu"));
-    try testing.expect(merged.hasFeature("bf16"));
-    try testing.expect(merged.hasTag("prod"));
+    try std.testing.expectEqualStrings("Apple M5 Max", merged.chip);
+    try std.testing.expectEqual(qd.profile.Origin.host, merged.provenance.chip);
+    try std.testing.expectEqual(@as(u32, 40), merged.gpu_cores);
+    try std.testing.expectEqual(qd.profile.Origin.host, merged.provenance.gpu_cores);
+    try std.testing.expectEqual(@as(u32, 128), merged.vram_gb);
+    try std.testing.expectEqual(qd.Vendor.apple, merged.vendor);
+    try std.testing.expectEqual(qd.profile.Origin.host, merged.provenance.vendor);
+    try std.testing.expectEqualStrings("26.2", merged.os_version);
+    try std.testing.expect(merged.hasEndpoint("metal"));
+    try std.testing.expect(merged.hasEndpoint("cpu"));
+    try std.testing.expect(merged.hasFeature("bf16"));
+    try std.testing.expect(merged.hasTag("prod"));
 }
 
 test "#415 (Test 3): applyMetalProbe stamps vendor provenance as .metal" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     var metal: qd.DeviceProfile = .{};
     defer metal.deinit(a);
     var obs: qd.QdObservation = .{
@@ -3642,12 +3685,12 @@ test "#415 (Test 3): applyMetalProbe stamps vendor provenance as .metal" {
     };
     obs.setName("Apple M5 Max");
     try qd.probe.applyMetalProbe(a, &metal, obs);
-    try testing.expectEqual(qd.Vendor.apple, metal.vendor);
-    try testing.expectEqual(qd.profile.Origin.metal, metal.provenance.vendor);
+    try std.testing.expectEqual(qd.Vendor.apple, metal.vendor);
+    try std.testing.expectEqual(qd.profile.Origin.metal, metal.provenance.vendor);
 }
 
 test "#415 (Test 4): serializeYaml omits missing os_version/driver_version/runtime_abi so provenance stays missing" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     const raw =
         \\schema_version: 1
         \\name: Test Host
@@ -3672,36 +3715,36 @@ test "#415 (Test 4): serializeYaml omits missing os_version/driver_version/runti
     ;
     var p = try qd.parseProfileYaml(a, raw);
     defer p.deinit(a);
-    try testing.expectEqual(qd.profile.Origin.missing, p.provenance.os_version);
-    try testing.expectEqual(qd.profile.Origin.missing, p.provenance.driver_version);
-    try testing.expectEqual(qd.profile.Origin.missing, p.provenance.runtime_abi);
+    try std.testing.expectEqual(qd.profile.Origin.missing, p.provenance.os_version);
+    try std.testing.expectEqual(qd.profile.Origin.missing, p.provenance.driver_version);
+    try std.testing.expectEqual(qd.profile.Origin.missing, p.provenance.runtime_abi);
 
     const emitted = try qd.serializeYaml(a, &p);
     defer a.free(emitted);
-    try testing.expect(std.mem.indexOf(u8, emitted, "os_version:") == null);
-    try testing.expect(std.mem.indexOf(u8, emitted, "driver_version:") == null);
-    try testing.expect(std.mem.indexOf(u8, emitted, "runtime_abi:") == null);
-    try testing.expect(std.mem.indexOf(u8, emitted, "tags:") == null);
-    try testing.expect(std.mem.indexOf(u8, emitted, "overrides:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "os_version:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "driver_version:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "runtime_abi:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "tags:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "overrides:") == null);
 
     var p2 = try qd.parseProfileYaml(a, emitted);
     defer p2.deinit(a);
-    try testing.expectEqual(qd.profile.Origin.missing, p2.provenance.os_version);
-    try testing.expectEqual(qd.profile.Origin.missing, p2.provenance.driver_version);
-    try testing.expectEqual(qd.profile.Origin.missing, p2.provenance.runtime_abi);
+    try std.testing.expectEqual(qd.profile.Origin.missing, p2.provenance.os_version);
+    try std.testing.expectEqual(qd.profile.Origin.missing, p2.provenance.driver_version);
+    try std.testing.expectEqual(qd.profile.Origin.missing, p2.provenance.runtime_abi);
 
     // D2: an explicit empty string in YAML reads back as absent (.missing) and is omitted on write.
     const raw_empty = raw ++ "os_version: \"\"\n";
     var p3 = try qd.parseProfileYaml(a, raw_empty);
     defer p3.deinit(a);
-    try testing.expectEqual(qd.profile.Origin.missing, p3.provenance.os_version);
+    try std.testing.expectEqual(qd.profile.Origin.missing, p3.provenance.os_version);
     const emitted3 = try qd.serializeYaml(a, &p3);
     defer a.free(emitted3);
-    try testing.expect(std.mem.indexOf(u8, emitted3, "os_version:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted3, "os_version:") == null);
 }
 
 test "#415 (Guard Test 6): applyDeclareFlags stamps .declared provenance and refuses unset flag values (D5)" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     var p: qd.DeviceProfile = .{};
     defer p.deinit(a);
     try qd.applyDeclareFlags(&p, a, .{
@@ -3709,12 +3752,12 @@ test "#415 (Guard Test 6): applyDeclareFlags stamps .declared provenance and ref
         .vram_gb = 64,
         .chip = "Apple M5",
     }, null);
-    try testing.expectEqual(@as(u32, 8), p.gpu_cores);
-    try testing.expectEqual(qd.profile.Origin.declared, p.provenance.gpu_cores);
-    try testing.expectEqual(@as(u32, 64), p.vram_gb);
-    try testing.expectEqual(qd.profile.Origin.declared, p.provenance.vram_gb);
-    try testing.expectEqualStrings("Apple M5", p.chip);
-    try testing.expectEqual(qd.profile.Origin.declared, p.provenance.chip);
+    try std.testing.expectEqual(@as(u32, 8), p.gpu_cores);
+    try std.testing.expectEqual(qd.profile.Origin.declared, p.provenance.gpu_cores);
+    try std.testing.expectEqual(@as(u32, 64), p.vram_gb);
+    try std.testing.expectEqual(qd.profile.Origin.declared, p.provenance.vram_gb);
+    try std.testing.expectEqualStrings("Apple M5", p.chip);
+    try std.testing.expectEqual(qd.profile.Origin.declared, p.provenance.chip);
 
     // Every scalar flag with an unset value must be refused and name the offending flag.
     const bad_cases = [_]struct { flags: qd.DeclareFlags, want_flag: []const u8 }{
@@ -3728,84 +3771,84 @@ test "#415 (Guard Test 6): applyDeclareFlags stamps .declared provenance and ref
     };
     for (bad_cases) |tc| {
         var bad_flag: []const u8 = "";
-        try testing.expectError(error.UnsetFlagValue, qd.applyDeclareFlags(&p, a, tc.flags, &bad_flag));
-        try testing.expectEqualStrings(tc.want_flag, bad_flag);
+        try std.testing.expectError(error.UnsetFlagValue, qd.applyDeclareFlags(&p, a, tc.flags, &bad_flag));
+        try std.testing.expectEqualStrings(tc.want_flag, bad_flag);
     }
     // Refused calls leave the profile untouched and consistent.
-    try testing.expectEqual(@as(u32, 8), p.gpu_cores);
-    try testing.expectEqualStrings("Apple M5", p.chip);
+    try std.testing.expectEqual(@as(u32, 8), p.gpu_cores);
+    try std.testing.expectEqualStrings("Apple M5", p.chip);
     try p.checkPresence();
 }
 
 test "#415 (Guard Test 7): checkPresence and serializeYaml refuse inconsistent literals in both directions" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
 
     // Direction 1: non-unset value with .missing provenance.
     {
         const bad_count: qd.DeviceProfile = .{ .gpu_cores = 16 };
-        try testing.expectError(error.InconsistentProfile, bad_count.checkPresence());
-        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_count));
+        try std.testing.expectError(error.InconsistentProfile, bad_count.checkPresence());
+        try std.testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_count));
     }
     {
         const bad_str: qd.DeviceProfile = .{ .chip = "Apple M5" };
-        try testing.expectError(error.InconsistentProfile, bad_str.checkPresence());
-        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_str));
+        try std.testing.expectError(error.InconsistentProfile, bad_str.checkPresence());
+        try std.testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_str));
     }
     {
         const bad_non_canonical: qd.DeviceProfile = .{ .device_id = "unknown" };
-        try testing.expectError(error.InconsistentProfile, bad_non_canonical.checkPresence());
-        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_non_canonical));
+        try std.testing.expectError(error.InconsistentProfile, bad_non_canonical.checkPresence());
+        try std.testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_non_canonical));
     }
     {
         const bad_enum: qd.DeviceProfile = .{ .vendor = .apple };
-        try testing.expectError(error.InconsistentProfile, bad_enum.checkPresence());
-        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_enum));
+        try std.testing.expectError(error.InconsistentProfile, bad_enum.checkPresence());
+        try std.testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_enum));
     }
     {
         const bad_bool: qd.DeviceProfile = .{ .unified_memory = true };
-        try testing.expectError(error.InconsistentProfile, bad_bool.checkPresence());
-        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_bool));
+        try std.testing.expectError(error.InconsistentProfile, bad_bool.checkPresence());
+        try std.testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_bool));
     }
 
     // Direction 2: non-missing provenance with unset value.
     {
         var bad_count: qd.DeviceProfile = .{};
         bad_count.provenance.gpu_cores = .declared;
-        try testing.expectError(error.InconsistentProfile, bad_count.checkPresence());
-        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_count));
+        try std.testing.expectError(error.InconsistentProfile, bad_count.checkPresence());
+        try std.testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_count));
     }
     {
         var bad_str: qd.DeviceProfile = .{};
         bad_str.provenance.os_version = .declared;
-        try testing.expectError(error.InconsistentProfile, bad_str.checkPresence());
-        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_str));
+        try std.testing.expectError(error.InconsistentProfile, bad_str.checkPresence());
+        try std.testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_str));
     }
     {
         var bad_unknown_str: qd.DeviceProfile = .{ .device_id = "unknown" };
         bad_unknown_str.provenance.device_id = .derived;
-        try testing.expectError(error.InconsistentProfile, bad_unknown_str.checkPresence());
-        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_unknown_str));
+        try std.testing.expectError(error.InconsistentProfile, bad_unknown_str.checkPresence());
+        try std.testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_unknown_str));
     }
     {
         var bad_enum: qd.DeviceProfile = .{};
         bad_enum.provenance.vendor = .host;
-        try testing.expectError(error.InconsistentProfile, bad_enum.checkPresence());
-        try testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_enum));
+        try std.testing.expectError(error.InconsistentProfile, bad_enum.checkPresence());
+        try std.testing.expectError(error.InconsistentProfile, qd.serializeYaml(a, &bad_enum));
     }
 
     // C ABI qs_device_to_yaml maps InconsistentProfile to InvalidArg (not OutOfMemory).
     {
         var h: qd.c_abi.QsDeviceHandle = .{ .profile = .{ .gpu_cores = 8 } };
         var out_len: usize = 99;
-        try testing.expect(qd.c_abi.qs_device_to_yaml(&h, &out_len) == null);
-        try testing.expectEqual(@as(usize, 0), out_len);
+        try std.testing.expect(qd.c_abi.qs_device_to_yaml(&h, &out_len) == null);
+        try std.testing.expectEqual(@as(usize, 0), out_len);
         const err_msg = std.mem.span(qd.c_abi.qs_device_last_error());
-        try testing.expect(std.mem.indexOf(u8, err_msg, "InconsistentProfile") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_msg, "InconsistentProfile") != null);
     }
 }
 
 test "#415 (Guard Test 9): probeHost without metal or overlays satisfies checkPresence cleanly" {
-    const a = testing.allocator;
+    const a = std.testing.allocator;
     var host = try qd.probeHost(a, .{ .query_metal = false, .load_overlays = false });
     defer host.deinit(a);
     try host.checkPresence();
@@ -3815,6 +3858,1094 @@ test "#415 (Guard Test 9): probeHost without metal or overlays satisfies checkPr
     defer rt.deinit(a);
     try rt.checkPresence();
     inline for (std.enums.values(qd.ScalarField)) |f| {
-        try testing.expectEqual(host.present(f), rt.present(f));
+        try std.testing.expectEqual(host.present(f), rt.present(f));
     }
+}
+
+test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-GPU refusal" {
+    const a = std.testing.allocator;
+
+    // 1. Strict DRM card name parser: ^card[0-9]+$ only.
+    try std.testing.expectEqual(@as(?u32, 0), qd.probe.parseDrmCardIndex("card0"));
+    try std.testing.expectEqual(@as(?u32, 12), qd.probe.parseDrmCardIndex("card12"));
+    try std.testing.expectEqual(@as(?u32, null), qd.probe.parseDrmCardIndex("card0-DP-1"));
+    try std.testing.expectEqual(@as(?u32, null), qd.probe.parseDrmCardIndex("renderD128"));
+    try std.testing.expectEqual(@as(?u32, null), qd.probe.parseDrmCardIndex("card"));
+    try std.testing.expectEqual(@as(?u32, null), qd.probe.parseDrmCardIndex("card0a"));
+
+    const cpu: qd.probe.CpuInfoParsed = .{ .model_name = "AMD Ryzen 9 9950X", .cpu_cores = 16 };
+
+    // 2. simpledrm (card0) + single AMD gfx1201 (card1): simpledrm excluded, resolves to rdna4 with no prompt.
+    const gfx12_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 1,
+        .pci_slot = "0000:03:00.0",
+        .pci_vendor = 0x1002,
+        .pci_device = 0x7550,
+        .vram_gb = 16,
+        .kfd = .{
+            .gfx_target_version = 120001,
+            .simd_count = 128,
+            .simd_per_cu = 2,
+            .lds_size_in_kb = 64,
+            .max_waves_per_simd = 16,
+            .wave_front_size = 32,
+            .drm_render_minor = 128,
+        },
+    };
+    const simpledrm_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 0,
+        .pci_slot = "0000:00:02.0",
+        .pci_vendor = 0x1234, // unbacked virtual/simpledrm device
+        .pci_device = 0x1111,
+        .vram_gb = 0,
+    };
+    {
+        var host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "", .x86_64, &.{ simpledrm_card, gfx12_card });
+        defer host.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), host.gpus.len);
+        try std.testing.expectEqualStrings("0000:03:00.0", host.gpus[0].id);
+        try std.testing.expectEqualStrings("gfx1201", host.gpus[0].profile.gpu_family);
+
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        var res = try qd.resolveDevice(a, std.testing.io, .{
+            .provided = &.{ "rdna4", "hip", "cuda", "cpu" },
+            .synthetic_host = &host,
+        }, &prompt);
+        defer res.deinit(a);
+        try std.testing.expectEqualStrings("rdna4", res.backend);
+        try std.testing.expectEqualStrings("0000:03:00.0", res.device_id);
+        try std.testing.expectEqual(qd.SelectionRule.single_device, res.rule);
+    }
+
+    // 3. RTX 3090 catalog entry: gpu_family=sm86, chip="NVIDIA GeForce RTX 3090", matches recipes/rtx-3090.yaml.
+    const rtx3090_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 0,
+        .pci_slot = "0000:01:00.0",
+        .pci_vendor = 0x10de,
+        .pci_device = 0x2204,
+        .vram_gb = 24,
+    };
+    {
+        var host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "570.124", .x86_64, &.{rtx3090_card});
+        defer host.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), host.gpus.len);
+        try std.testing.expectEqualStrings("sm86", host.gpus[0].profile.gpu_family);
+        try std.testing.expectEqualStrings("NVIDIA GeForce RTX 3090", host.gpus[0].profile.chip);
+        try std.testing.expectEqual(@as(u32, 24), host.gpus[0].profile.vram_gb);
+
+        const rtx_recipe_yaml =
+            \\recipe:
+            \\  name: rtx-3090
+            \\target:
+            \\  vendor: nvidia
+            \\  os: linux
+            \\  endpoint: cuda
+            \\  gpu_family: sm86
+            \\  chip: "NVIDIA GeForce RTX 3090"
+            \\  memory_gb: 24
+            \\
+        ;
+        var pt = try qd.parseTargetSpecFromYaml(a, rtx_recipe_yaml);
+        defer pt.deinit(a);
+        try std.testing.expect(qd.match(&host.gpus[0].profile, &pt.target).matched);
+    }
+
+    // 4. Two GPU devices with no terminal / no override: refused with BackendChoiceNeeded listing both + override.
+    {
+        var host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "570.124", .x86_64, &.{ rtx3090_card, gfx12_card });
+        defer host.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), host.gpus.len);
+
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        try std.testing.expectError(error.BackendChoiceNeeded, qd.resolveDevice(a, std.testing.io, .{
+            .provided = &.{ "cuda", "rdna4", "hip", "cpu" },
+            .synthetic_host = &host,
+        }, &prompt));
+        try std.testing.expectEqual(@as(usize, 2), prompt.choices.len);
+        const msg = try prompt.formatRefusal(a);
+        defer a.free(msg);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "0000:01:00.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "0000:03:00.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "cuda") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "rdna4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, qd.SelectionRule.env_var.asString()) != null);
+
+        // Candidate rule A (#826): 2 GPUs where only ONE has a provided backend (`provided=["cuda"]`)
+        // resolves that single candidate (`cuda` on 0000:01:00.0) with NO prompt.
+        var single_cand = try qd.resolveDevice(a, std.testing.io, .{
+            .provided = &.{"cuda"},
+            .synthetic_host = &host,
+        }, &prompt);
+        defer single_cand.deinit(a);
+        try std.testing.expectEqualStrings("cuda", single_cand.backend);
+        try std.testing.expectEqualStrings("0000:01:00.0", single_cand.device_id);
+        try std.testing.expectEqual(qd.SelectionRule.single_device, single_cand.rule);
+    }
+}
+
+test "#826 S1: step-1 refusal, 0-GPU cpu choice, provided validation, and saved choice lifecycle" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const cpu: qd.probe.CpuInfoParsed = .{ .model_name = "Test CPU", .cpu_cores = 8 };
+
+    // 1. 0-GPU ruling (#826): 1 runnable candidate (`cpu`) auto-resolves with no prompt;
+    //    0 runnable candidates (`provided=["metal"]`) refuses with `--device <profile.yaml>` hint;
+    //    GPU backends are never offered on a 0-GPU host; `provided=null` refuses.
+    {
+        var host0 = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "", .x86_64, &.{});
+        defer host0.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), host0.gpus.len);
+
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        {
+            var res0 = try qd.resolveDevice(a, io, .{
+                .provided = &.{"cpu"},
+                .synthetic_host = &host0,
+            }, &prompt);
+            defer res0.deinit(a);
+            try std.testing.expectEqualStrings("cpu", res0.backend);
+            try std.testing.expectEqualStrings("cpu", res0.device_id);
+            try std.testing.expectEqual(qd.SelectionRule.cpu_fallback, res0.rule);
+        }
+        {
+            // Even when package provides metal+cuda+cpu, a 0-GPU host has ONLY 1 runnable candidate (cpu).
+            var res0_multi = try qd.resolveDevice(a, io, .{
+                .provided = &.{ "metal", "cuda", "cpu" },
+                .synthetic_host = &host0,
+            }, &prompt);
+            defer res0_multi.deinit(a);
+            try std.testing.expectEqualStrings("cpu", res0_multi.backend);
+            try std.testing.expectEqual(qd.SelectionRule.cpu_fallback, res0_multi.rule);
+        }
+        {
+            // 0-GPU host where package provides ONLY GPU backend (`metal`) -> refused with hint, never offers `metal`.
+            try std.testing.expectError(error.NoUsableBackend, qd.resolveDevice(a, io, .{
+                .provided = &.{"metal"},
+                .synthetic_host = &host0,
+            }, &prompt));
+            try std.testing.expectEqual(@as(usize, 0), prompt.choices.len);
+            const msg = try prompt.formatRefusal(a);
+            defer a.free(msg);
+            try std.testing.expect(std.mem.indexOf(u8, msg, "--device <profile.yaml>") != null);
+        }
+
+        // provided == null refuses 0-GPU and step-3.
+        try std.testing.expectError(error.NoUsableBackend, qd.resolveDevice(a, io, .{
+            .provided = null,
+            .synthetic_host = &host0,
+        }, &prompt));
+
+        // Unknown backend name in provided -> InvalidEndpoint.
+        try std.testing.expectError(error.InvalidEndpoint, qd.resolveDevice(a, io, .{
+            .provided = &.{"rdna3"},
+            .synthetic_host = &host0,
+        }, &prompt));
+    }
+
+    // 2. Step-1 refusal: --endpoint or QUICKSILVER_ENDPOINT unsupported by device or not in provided.
+    var m5_info: qd.probe.QdObservation = .{
+        .registry_id = 0x1000004a2,
+        .recommended_working_set_size = 128 * 1024 * 1024 * 1024,
+        .has_unified_memory = 1,
+        .supports_apple10 = 1,
+        .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+        .os_at_least_macos_26 = 1,
+        .os_at_least_macos_26_2 = 1,
+    };
+    m5_info.setName("Apple M5 Max");
+    m5_info.setArchName("applegpu_g17s");
+    var mac_host = try qd.probe.buildMacOsHostProbe(a, "Apple M5 Max", 16, 128 * 1024 * 1024 * 1024, "26.2", .arm64, &.{m5_info});
+    defer mac_host.deinit(a);
+
+    {
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        try std.testing.expectError(error.UnsupportedEndpoint, qd.resolveDevice(a, io, .{
+            .explicit_endpoint = "cuda",
+            .provided = &.{ "metal", "cuda", "cpu" },
+            .synthetic_host = &mac_host,
+        }, &prompt));
+        const msg = try prompt.formatRefusal(a);
+        defer a.free(msg);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "endpoint 'cuda' is not supported by this host's devices [metal]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "--device <profile.yaml>") != null);
+
+        // 0-GPU host UnsupportedEndpoint also lists [none] and the --device hint.
+        var empty_host: qd.probe.HostProbe = .{};
+        try std.testing.expectError(error.UnsupportedEndpoint, qd.resolveDevice(a, io, .{
+            .explicit_endpoint = "rdna4",
+            .provided = &.{ "rdna4", "cpu" },
+            .synthetic_host = &empty_host,
+        }, &prompt));
+        const empty_msg = try prompt.formatRefusal(a);
+        defer a.free(empty_msg);
+        try std.testing.expect(std.mem.indexOf(u8, empty_msg, "endpoint 'rdna4' is not supported by this host's devices [none]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, empty_msg, "--device <profile.yaml>") != null);
+
+        try std.testing.expectError(error.UnsupportedEndpoint, qd.resolveDevice(a, io, .{
+            .env_endpoint = "metal",
+            .provided = &.{"cpu"},
+            .synthetic_host = &mac_host,
+        }, &prompt));
+
+        // 1-GPU host whose package provides ONLY `cpu` resolves `cpu` via `cpu_fallback` (#826).
+        {
+            var res_cpu = try qd.resolveDevice(a, io, .{
+                .provided = &.{"cpu"},
+                .synthetic_host = &mac_host,
+            }, &prompt);
+            defer res_cpu.deinit(a);
+            try std.testing.expectEqualStrings("cpu", res_cpu.backend);
+            try std.testing.expectEqual(qd.SelectionRule.cpu_fallback, res_cpu.rule);
+        }
+
+        // provided == null refuses step 3 (single GPU without explicit override).
+        try std.testing.expectError(error.NoUsableBackend, qd.resolveDevice(a, io, .{
+            .provided = null,
+            .synthetic_host = &mac_host,
+        }, &prompt));
+    }
+
+    // 3. Saved choice: realpath canonicalization, outside .quickpack/, stale & malformed ignored without deletion.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "proj/.quickpack");
+    const home_dir = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home_dir);
+    const proj_dir = try std.fmt.allocPrint(a, "{s}/proj", .{root});
+    defer a.free(proj_dir);
+    const proj_link = try std.fmt.allocPrint(a, "{s}/proj-link", .{root});
+    defer a.free(proj_link);
+    try tmp.dir.symLink(io, "proj", "proj-link", .{ .is_directory = true });
+
+    const rtx_card: qd.probe.LinuxDrmCard = .{ .card_index = 0, .pci_slot = "0000:01:00.0", .pci_vendor = 0x10de, .pci_device = 0x2204, .vram_gb = 24 };
+    const amd_card: qd.probe.LinuxDrmCard = .{
+        .card_index = 1,
+        .pci_slot = "0000:03:00.0",
+        .pci_vendor = 0x1002,
+        .pci_device = 0x7550,
+        .vram_gb = 16,
+        .kfd = .{ .gfx_target_version = 120001, .simd_count = 128, .simd_per_cu = 2, .drm_render_minor = 128 },
+    };
+    var dual_host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "570", .x86_64, &.{ rtx_card, amd_card });
+    defer dual_host.deinit(a);
+
+    // Save choice via proj_dir; verify path is outside .quickpack/ and matches symlink path.
+    try qd.saveBackendChoice(a, io, home_dir, proj_dir, "0000:03:00.0", "hip");
+    const path_real = try qd.resolve.choiceFilePathAlloc(a, io, home_dir, proj_dir);
+    defer a.free(path_real);
+    const path_link = try qd.resolve.choiceFilePathAlloc(a, io, home_dir, proj_link);
+    defer a.free(path_link);
+    try std.testing.expectEqualStrings(path_real, path_link);
+    try std.testing.expect(std.mem.indexOf(u8, path_real, ".quickpack") == null);
+
+    // Removing .quickpack/ (simulating qpk clean) does NOT affect the saved choice.
+    try tmp.dir.deleteTree(io, "proj/.quickpack");
+    {
+        var res = try qd.resolveDevice(a, io, .{
+            .project_dir = proj_link,
+            .home_dir = home_dir,
+            .provided = &.{ "cuda", "rdna4", "hip", "cpu" },
+            .synthetic_host = &dual_host,
+        }, null);
+        defer res.deinit(a);
+        try std.testing.expectEqualStrings("hip", res.backend);
+        try std.testing.expectEqualStrings("0000:03:00.0", res.device_id);
+        try std.testing.expectEqual(qd.SelectionRule.saved_choice, res.rule);
+    }
+
+    // Unset HOME skips saved choice cleanly (falls through to BackendChoiceNeeded on 2 GPUs).
+    try std.testing.expectError(error.BackendChoiceNeeded, qd.resolveDevice(a, io, .{
+        .project_dir = proj_dir,
+        .home_dir = null,
+        .provided = &.{ "cuda", "rdna4", "hip", "cpu" },
+        .synthetic_host = &dual_host,
+    }, null));
+
+    // Stale saved choice (device_id not present on host) is ignored without deleting the file.
+    try qd.saveBackendChoice(a, io, home_dir, proj_dir, "0000:99:00.0", "cuda");
+    try std.testing.expectError(error.BackendChoiceNeeded, qd.resolveDevice(a, io, .{
+        .project_dir = proj_dir,
+        .home_dir = home_dir,
+        .provided = &.{ "cuda", "rdna4", "hip", "cpu" },
+        .synthetic_host = &dual_host,
+    }, null));
+    // File must still exist on disk.
+    const stale_stat = try std.Io.Dir.cwd().statFile(io, path_real, .{});
+    try std.testing.expect(stale_stat.size > 0);
+
+    // Malformed / unknown backend choice file is ignored cleanly and never deleted.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path_real, .data = "schema_version: 1\ndevice_id: 0000:01:00.0\nbackend: rdna3\n" });
+    try std.testing.expect((try qd.loadBackendChoice(a, io, home_dir, proj_dir, false)) == null);
+    try std.testing.expectError(error.BackendChoiceNeeded, qd.resolveDevice(a, io, .{
+        .project_dir = proj_dir,
+        .home_dir = home_dir,
+        .provided = &.{ "cuda", "rdna4", "hip", "cpu" },
+        .synthetic_host = &dual_host,
+    }, null));
+    const bad_stat = try std.Io.Dir.cwd().statFile(io, path_real, .{});
+    try std.testing.expect(bad_stat.size > 0);
+}
+
+test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRecipes/selectChain" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Live NAX Mac vs live non-NAX Mac.
+    var m5_info: qd.probe.QdObservation = .{
+        .registry_id = 0x1000004a2,
+        .recommended_working_set_size = 128 * 1024 * 1024 * 1024,
+        .has_unified_memory = 1,
+        .supports_apple10 = 1,
+        .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+        .os_at_least_macos_26 = 1,
+        .os_at_least_macos_26_2 = 1,
+    };
+    m5_info.setName("Apple M5 Max");
+    m5_info.setArchName("applegpu_g17s");
+    var nax_mac = try qd.probe.buildMacOsHostProbe(a, "Apple M5 Max", 16, 128 * 1024 * 1024 * 1024, "26.2", .arm64, &.{m5_info});
+    defer nax_mac.deinit(a);
+
+    var m4_info: qd.probe.QdObservation = .{
+        .registry_id = 0x100000201,
+        .recommended_working_set_size = 32 * 1024 * 1024 * 1024,
+        .has_unified_memory = 1,
+        .supports_apple9 = 1,
+        .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+    };
+    m4_info.setName("Apple M4");
+    m4_info.setArchName("applegpu_g16g");
+    var non_nax_mac = try qd.probe.buildMacOsHostProbe(a, "Apple M4", 10, 32 * 1024 * 1024 * 1024, "15.4", .arm64, &.{m4_info});
+    defer non_nax_mac.deinit(a);
+
+    // 2. Write schema-2 recipes under recipes/metal/ and load via loadRecipes.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "recipes/metal");
+    try tmp.dir.createDirPath(io, "recipes/cuda");
+
+    const base_yaml =
+        \\recipe:
+        \\  name: apple-metal
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\serve:
+        \\  kv_quant: bf16
+        \\
+    ;
+    const nax_yaml =
+        \\recipe:
+        \\  name: apple-nax
+        \\  schema: 2
+        \\  extends: apple-metal
+        \\target:
+        \\  vendor: apple
+        \\  os: macos
+        \\  arch: arm64
+        \\  gpu_family: apple10
+        \\  required_features: [metal4, nax_int8, nax_bf16]
+        \\serve:
+        \\  kv_quant: int8
+        \\  nax: true
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/metal/base.yaml", .data = base_yaml });
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/metal/nax.yaml", .data = nax_yaml });
+    const recipes_dir = try std.fmt.allocPrint(a, "{s}/recipes/metal", .{root});
+    defer a.free(recipes_dir);
+
+    var set = try qd.loadRecipes(a, io, &.{recipes_dir}, "serve", null);
+    defer set.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), set.recipes.len);
+    // Folder recipes/metal/ sets target.endpoint = "metal" automatically.
+    for (set.recipes) |r| {
+        try std.testing.expectEqualStrings("metal", r.target.endpoint.?);
+        try std.testing.expect(r.payload_raw.len > 0);
+        try std.testing.expect(std.mem.indexOf(u8, r.payload_raw, "kv_quant:") != null);
+        // SHA-256 hex digest is 64 lowercase hex chars.
+        for (r.sha256) |ch| try std.testing.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
+    }
+
+    // NAX Mac with no flags matches the full chain [apple-metal, apple-nax].
+    {
+        var res = try qd.resolveDevice(a, io, .{
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &nax_mac,
+        }, null);
+        defer res.deinit(a);
+        try std.testing.expectEqualStrings("metal", res.backend);
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, null, null);
+        defer sel.deinit(a);
+        try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try std.testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try std.testing.expectEqualStrings("apple-metal", set.recipes[sel.chain[0]].name);
+        try std.testing.expectEqualStrings("apple-nax", set.recipes[sel.chain[1]].name);
+    }
+
+    // Non-NAX Mac + declared fixtures/apple10.yaml claiming nax_int8 does NOT match apple-nax.
+    {
+        var declared_a10 = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
+        defer declared_a10.deinit(a);
+        var res = try qd.resolveDevice(a, io, .{
+            .declared_profile = &declared_a10,
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &non_nax_mac,
+        }, null);
+        defer res.deinit(a);
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, null, null);
+        defer sel.deinit(a);
+        try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try std.testing.expectEqual(@as(usize, 1), sel.chain.len);
+        try std.testing.expectEqualStrings("apple-metal", set.recipes[sel.chain[0]].name);
+        try std.testing.expectEqual(@as(usize, 1), sel.mismatches.len);
+        try std.testing.expectEqualStrings("apple-nax", sel.mismatches[0].name);
+
+        // Even forcing `apple-nax` on non-NAX hardware is refused by attested-feature check,
+        // naming the recipe and missing observed features (F6).
+        var diag: qd.SelectDiagnostic = .{};
+        try std.testing.expectError(
+            error.AttestedFeatureNotObserved,
+            qd.selectChain(a, &set, &res.profile, res.backend, "apple-nax", null, &diag),
+        );
+        try std.testing.expectEqualStrings("recipe 'apple-nax' requires observed metal4, nax_int8, nax_bf16", diag.message());
+        // F8: mismatch detail names the feature and its origin ("metal4 (declared)").
+        var det_buf: [128]u8 = undefined;
+        const det = sel.mismatches[0].outcome.formatDetail(&det_buf).?;
+        try std.testing.expectEqualStrings("metal4 (declared)", det);
+        try std.testing.expectEqual(qd.Origin.declared, sel.mismatches[0].outcome.mismatch_origin.?);
+    }
+
+    // Folder endpoint disagreement refused (recipes/cuda/ file declaring target.endpoint: metal).
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/cuda/mismatch.yaml",
+        .data =
+            \\recipe:
+            \\  name: bad-folder
+            \\  schema: 2
+            \\target:
+            \\  endpoint: metal
+            \\
+        ,
+    });
+    const bad_folder_path = try std.fmt.allocPrint(a, "{s}/recipes/cuda/mismatch.yaml", .{root});
+    defer a.free(bad_folder_path);
+    try std.testing.expectError(error.FolderEndpointMismatch, qd.loadRecipes(a, io, &.{bad_folder_path}, "serve", null));
+
+    // Unknown root key refused; schema: 1 refused.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/metal/bad-root.yaml",
+        .data =
+            \\recipe:
+            \\  name: bad-root
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\bogus_root:
+            \\  x: 1
+            \\
+        ,
+    });
+    const bad_root_path = try std.fmt.allocPrint(a, "{s}/recipes/metal/bad-root.yaml", .{root});
+    defer a.free(bad_root_path);
+    try std.testing.expectError(error.UnknownRootKey, qd.loadRecipes(a, io, &.{bad_root_path}, "serve", null));
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/metal/bad-schema.yaml",
+        .data =
+            \\recipe:
+            \\  name: bad-schema
+            \\  schema: 1
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    const bad_schema_path = try std.fmt.allocPrint(a, "{s}/recipes/metal/bad-schema.yaml", .{root});
+    defer a.free(bad_schema_path);
+    try std.testing.expectError(error.UnsupportedRecipeSchema, qd.loadRecipes(a, io, &.{bad_schema_path}, "serve", null));
+}
+
+test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const dm = qd.devmatch;
+
+    // 1. validateRecipeName accepts single '@' separator and rejects malformed variants.
+    try dm.validateRecipeName("apple10@long-context");
+    try dm.validateRecipeName("apple10-m5-ultra-512@low_mem.v1");
+    try std.testing.expectError(error.InvalidName, dm.validateRecipeName("@long-context"));
+    try std.testing.expectError(error.InvalidName, dm.validateRecipeName("apple10@"));
+    try std.testing.expectError(error.InvalidName, dm.validateRecipeName("a@b@c"));
+    try std.testing.expectError(error.InvalidName, dm.validateRecipeName("apple10@-bad"));
+    try std.testing.expectError(error.InvalidName, dm.validateRecipeName("apple10@a..b"));
+
+    // 2. Plain + multiple @variant files with identical target: seal cleanly together.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "vrecipes/metal");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vrecipes/metal/default.yaml",
+        .data =
+            \\recipe:
+            \\  name: default
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\serve:
+            \\  context: 8192
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vrecipes/metal/apple10.yaml",
+        .data =
+            \\recipe:
+            \\  name: apple10
+            \\  schema: 2
+            \\  extends: default
+            \\target:
+            \\  vendor: apple
+            \\  gpu_family: apple10
+            \\  required_features: [nax_int8]
+            \\serve:
+            \\  context: 32768
+            \\
+        ,
+    });
+    // Variant extending plain apple10 with identical target:.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vrecipes/metal/apple10@long-context.yaml",
+        .data =
+            \\recipe:
+            \\  name: apple10@long-context
+            \\  schema: 2
+            \\  extends: apple10
+            \\target:
+            \\  vendor: apple
+            \\  gpu_family: apple10
+            \\  required_features: [nax_int8]
+            \\serve:
+            \\  context: 131072
+            \\
+        ,
+    });
+    // Second independent variant extending default with identical target: to apple10.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vrecipes/metal/apple10@low-mem.yaml",
+        .data =
+            \\recipe:
+            \\  name: apple10@low-mem
+            \\  schema: 2
+            \\  extends: default
+            \\target:
+            \\  vendor: apple
+            \\  gpu_family: apple10
+            \\  required_features: [nax_int8]
+            \\serve:
+            \\  context: 4096
+            \\
+        ,
+    });
+
+    const vdir = try std.fmt.allocPrint(a, "{s}/vrecipes", .{root});
+    defer a.free(vdir);
+
+    var set = try qd.loadRecipes(a, io, &.{vdir}, "serve", null);
+    defer set.deinit(a);
+    try std.testing.expectEqual(@as(usize, 4), set.recipes.len);
+
+    var m5_info: qd.probe.QdObservation = .{
+        .registry_id = 0x1000004a2,
+        .recommended_working_set_size = 128 * 1024 * 1024 * 1024,
+        .has_unified_memory = 1,
+        .supports_apple10 = 1,
+        .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+        .os_at_least_macos_26 = 1,
+        .os_at_least_macos_26_2 = 1,
+    };
+    m5_info.setName("Apple M5 Max");
+    m5_info.setArchName("applegpu_g17s");
+    var nax_mac = try qd.probe.buildMacOsHostProbe(a, "Apple M5 Max", 16, 128 * 1024 * 1024 * 1024, "26.2", .arm64, &.{m5_info});
+    defer nax_mac.deinit(a);
+
+    var res = try qd.resolveDevice(a, io, .{
+        .provided = &.{ "metal", "cpu" },
+        .synthetic_host = &nax_mac,
+    }, null);
+    defer res.deinit(a);
+
+    // Without --variant: plain wins ([default, apple10]), NOT @long-context.
+    {
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, null, null);
+        defer sel.deinit(a);
+        try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try std.testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try std.testing.expectEqualStrings("default", set.recipes[sel.chain[0]].name);
+        try std.testing.expectEqualStrings("apple10", set.recipes[sel.chain[1]].name);
+    }
+
+    // With --variant long-context: selects full chain including plain ancestors.
+    {
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, "long-context", null);
+        defer sel.deinit(a);
+        try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try std.testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try std.testing.expectEqualStrings("default", set.recipes[sel.chain[0]].name);
+        try std.testing.expectEqualStrings("apple10", set.recipes[sel.chain[1]].name);
+        try std.testing.expectEqualStrings("apple10@long-context", set.recipes[sel.chain[2]].name);
+        try std.testing.expectEqualStrings("long-context", set.recipes[sel.chain[2]].variant.?);
+    }
+
+    // With --variant low-mem: selects [default, apple10@low-mem].
+    {
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, "low-mem", null);
+        defer sel.deinit(a);
+        try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try std.testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try std.testing.expectEqualStrings("default", set.recipes[sel.chain[0]].name);
+        try std.testing.expectEqualStrings("apple10@low-mem", set.recipes[sel.chain[1]].name);
+    }
+
+    // Unknown/typo variant fails closed with error.VariantNotFound (never falls back to plain).
+    try std.testing.expectError(
+        error.VariantNotFound,
+        qd.selectChain(a, &set, &res.profile, res.backend, null, "long-contxt", null),
+    );
+
+    // Forced exact name works for @variant recipes too.
+    {
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, "apple10@long-context", null, null);
+        defer sel.deinit(a);
+        try std.testing.expectEqual(qd.recipes.ChainRule.forced, sel.rule);
+        try std.testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try std.testing.expectEqualStrings("apple10@long-context", set.recipes[sel.chain[2]].name);
+    }
+
+    // 3. Same-variant off-chain overlap is still refused by seal (AmbiguousOffChain).
+    try tmp.dir.createDirPath(io, "voverlap/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "voverlap/metal/a@dup.yaml",
+        .data =
+            \\recipe:
+            \\  name: a@dup
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "voverlap/metal/b@dup.yaml",
+        .data =
+            \\recipe:
+            \\  name: b@dup
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    const ov_dir = try std.fmt.allocPrint(a, "{s}/voverlap", .{root});
+    defer a.free(ov_dir);
+    try std.testing.expectError(error.AmbiguousOffChain, qd.loadRecipes(a, io, &.{ov_dir}, "serve", null));
+
+    // 4. Plain extending a variant and cross-variant extends: are refused (InvalidVariantExtends).
+    try tmp.dir.createDirPath(io, "vbadext/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vbadext/metal/a@v1.yaml",
+        .data =
+            \\recipe:
+            \\  name: a@v1
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vbadext/metal/plain.yaml",
+        .data =
+            \\recipe:
+            \\  name: plain
+            \\  schema: 2
+            \\  extends: a@v1
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    const badext_dir = try std.fmt.allocPrint(a, "{s}/vbadext", .{root});
+    defer a.free(badext_dir);
+    try std.testing.expectError(error.InvalidVariantExtends, qd.loadRecipes(a, io, &.{badext_dir}, "serve", null));
+
+    try tmp.dir.createDirPath(io, "vcross/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vcross/metal/a@v1.yaml",
+        .data =
+            \\recipe:
+            \\  name: a@v1
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vcross/metal/b@v2.yaml",
+        .data =
+            \\recipe:
+            \\  name: b@v2
+            \\  schema: 2
+            \\  extends: a@v1
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    const cross_dir = try std.fmt.allocPrint(a, "{s}/vcross", .{root});
+    defer a.free(cross_dir);
+    try std.testing.expectError(error.InvalidVariantExtends, qd.loadRecipes(a, io, &.{cross_dir}, "serve", null));
+
+    // 5. Malformed '@' filename fails closed with InvalidName.
+    try tmp.dir.createDirPath(io, "vbadname/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vbadname/metal/bad@.yaml",
+        .data =
+            \\recipe:
+            \\  name: bad
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    const badname_dir = try std.fmt.allocPrint(a, "{s}/vbadname", .{root});
+    defer a.free(badname_dir);
+    try std.testing.expectError(error.InvalidName, qd.loadRecipes(a, io, &.{badname_dir}, "serve", null));
+}
+
+test "#826 S1 F6/F7/F8: forced refusal diagnostic, --device file overlay + catalog id, mismatch origin" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var m5_info: qd.probe.QdObservation = .{
+        .registry_id = 0x1000004a2,
+        .recommended_working_set_size = 128 * 1024 * 1024 * 1024,
+        .has_unified_memory = 1,
+        .supports_apple10 = 1,
+        .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+        .os_at_least_macos_26 = 1,
+        .os_at_least_macos_26_2 = 1,
+    };
+    m5_info.setName("Apple M5 Max");
+    m5_info.setArchName("applegpu_g17s");
+    var nax_mac = try qd.probe.buildMacOsHostProbe(a, "Apple M5 Max", 16, 128 * 1024 * 1024 * 1024, "26.0", .arm64, &.{m5_info});
+    defer nax_mac.deinit(a);
+
+    var m4_info: qd.probe.QdObservation = .{
+        .registry_id = 0x100000100,
+        .recommended_working_set_size = 32 * 1024 * 1024 * 1024,
+        .has_unified_memory = 1,
+        .supports_apple9 = 1,
+        .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+    };
+    m4_info.setName("Apple M4");
+    m4_info.setArchName("applegpu_g16g");
+    var non_nax_mac = try qd.probe.buildMacOsHostProbe(a, "Apple M4", 10, 32 * 1024 * 1024 * 1024, "15.4", .arm64, &.{m4_info});
+    defer non_nax_mac.deinit(a);
+
+    // F7a: --device <file> overlays declared fields onto live probe without erasing observed host facts.
+    {
+        var partial = try qd.parseProfileYaml(a,
+            \\schema_version: 1
+            \\tags: [qualification-host]
+            \\
+        );
+        defer partial.deinit(a);
+        var res = try qd.resolveDevice(a, io, .{
+            .declared_profile = &partial,
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &nax_mac,
+        }, null);
+        defer res.deinit(a);
+        // Live observed facts (`device_id`, `vendor`, `chip`, `gpu_family`, `os`, `os_version`,
+        // `cpu_cores`, `nax_int8` with `.metal`/`.derived` origin) survive when no identity field is declared!
+        try std.testing.expectEqualStrings(nax_mac.host_profile.device_id, res.profile.device_id);
+        try std.testing.expectEqual(qd.Vendor.apple, res.profile.vendor);
+        try std.testing.expectEqualStrings("Apple M5 Max", res.profile.chip);
+        try std.testing.expectEqualStrings("apple10", res.profile.gpu_family);
+        try std.testing.expectEqual(qd.Os.macos, res.profile.os);
+        try std.testing.expectEqualStrings("26.0", res.profile.os_version);
+        try std.testing.expectEqual(@as(u32, 16), res.profile.cpu_cores);
+        try std.testing.expect(res.profile.hasProbedFeature("nax_int8"));
+        // Overlaid field (`tags`) is present.
+        try std.testing.expectEqual(@as(usize, 1), res.profile.tags.len);
+        try std.testing.expectEqualStrings("qualification-host", res.profile.tags[0]);
+    }
+
+    // F7a-identity-group (same vendor): declaring device_id + gpu_family without chip drops probed chip.
+    {
+        var decl = try qd.parseProfileYaml(a,
+            \\schema_version: 1
+            \\vendor: apple
+            \\device_id: m5-box
+            \\gpu_family: apple10
+            \\
+        );
+        defer decl.deinit(a);
+        var res = try qd.resolveDevice(a, io, .{
+            .declared_profile = &decl,
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &non_nax_mac,
+        }, null);
+        defer res.deinit(a);
+        try std.testing.expectEqual(qd.Vendor.apple, res.profile.vendor);
+        try std.testing.expectEqualStrings("m5-box", res.profile.device_id);
+        try std.testing.expectEqualStrings("apple10", res.profile.gpu_family);
+        try std.testing.expectEqualStrings("", res.profile.chip);
+        try std.testing.expect(!res.profile.present(.chip));
+        // Host capacities survive.
+        try std.testing.expectEqual(@as(u32, 10), res.profile.cpu_cores);
+    }
+
+    // F7a-identity-group (device_id only): probed vendor, chip, and gpu_family are all dropped.
+    {
+        var decl = try qd.parseProfileYaml(a,
+            \\schema_version: 1
+            \\device_id: custom-box
+            \\
+        );
+        defer decl.deinit(a);
+        var res = try qd.resolveDevice(a, io, .{
+            .declared_profile = &decl,
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &non_nax_mac,
+        }, null);
+        defer res.deinit(a);
+        try std.testing.expectEqualStrings("custom-box", res.profile.device_id);
+        try std.testing.expectEqual(qd.Vendor.unknown, res.profile.vendor);
+        try std.testing.expect(!res.profile.present(.vendor));
+        try std.testing.expectEqualStrings("", res.profile.chip);
+        try std.testing.expect(!res.profile.present(.chip));
+        try std.testing.expectEqualStrings("", res.profile.gpu_family);
+        try std.testing.expect(!res.profile.present(.gpu_family));
+    }
+
+    // F7a-identity-group (same vendor only, id-less): probed device_id, chip, and gpu_family are all dropped.
+    {
+        var decl = try qd.parseProfileYaml(a,
+            \\schema_version: 1
+            \\vendor: apple
+            \\
+        );
+        defer decl.deinit(a);
+        var res = try qd.resolveDevice(a, io, .{
+            .declared_profile = &decl,
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &non_nax_mac,
+        }, null);
+        defer res.deinit(a);
+        try std.testing.expectEqual(qd.Vendor.apple, res.profile.vendor);
+        try std.testing.expectEqualStrings("", res.profile.device_id);
+        try std.testing.expect(!res.profile.present(.device_id));
+        try std.testing.expectEqualStrings("", res.profile.chip);
+        try std.testing.expect(!res.profile.present(.chip));
+        try std.testing.expectEqualStrings("", res.profile.gpu_family);
+        try std.testing.expect(!res.profile.present(.gpu_family));
+    }
+
+    // F7a-0gpu: id-less `vendor: nvidia` declared profile on a 0-GPU Linux host (`probed.vendor == .unknown`)
+    // MUST NOT inherit the host CPU's `device_id` or `chip`.
+    {
+        const cpu0: qd.probe.CpuInfoParsed = .{ .model_name = "AMD EPYC 9V45 96-Core Processor", .cpu_cores = 96 };
+        var host0 = try qd.probe.buildLinuxHostProbe(a, cpu0, "6.12", "", .x86_64, &.{});
+        defer host0.deinit(a);
+        var anon_nv = try qd.parseCompleteProfile(a,
+            \\schema_version: 1
+            \\vendor: nvidia
+            \\endpoints: [cuda]
+            \\
+        , null);
+        defer anon_nv.deinit(a);
+        var res = try qd.resolveDevice(a, io, .{
+            .declared_profile = &anon_nv,
+            .provided = &.{ "cuda", "cpu" },
+            .synthetic_host = &host0,
+        }, null);
+        defer res.deinit(a);
+        try std.testing.expectEqualStrings("cuda", res.backend);
+        try std.testing.expectEqualStrings("", res.profile.device_id);
+        try std.testing.expectEqualStrings("", res.profile.chip);
+        try std.testing.expectEqual(qd.Vendor.nvidia, res.profile.vendor);
+    }
+
+    // F7b: --device <id> resolves catalog entry and uses its facts; unknown id refused with catalog list.
+    {
+        var res = try qd.resolveDevice(a, io, .{
+            .declared_device_id = "nvidia-rtx-3090",
+            .provided = &.{ "cuda", "cpu" },
+            .synthetic_host = &non_nax_mac,
+        }, null);
+        defer res.deinit(a);
+        try std.testing.expectEqualStrings("cuda", res.backend);
+        try std.testing.expectEqualStrings("nvidia-rtx-3090", res.device_id);
+        try std.testing.expectEqualStrings("sm86", res.profile.gpu_family);
+        try std.testing.expectEqual(@as(u32, 24), res.profile.vram_gb);
+        try std.testing.expectEqual(qd.Vendor.nvidia, res.profile.vendor);
+
+        var prompt: qd.BackendChoicePrompt = .{};
+        defer prompt.deinit(a);
+        try std.testing.expectError(error.UnknownDeviceId, qd.resolveDevice(a, io, .{
+            .declared_device_id = "no-such-gpu",
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &non_nax_mac,
+        }, &prompt));
+        const msg = try prompt.formatRefusal(a);
+        defer a.free(msg);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "unknown device id 'no-such-gpu'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "nvidia-rtx-3090") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "apple-m5-max") != null);
+    }
+
+    // F6 + F8: forced recipe skips non-attested target checks on NAX Mac, refuses on non-NAX
+    // naming recipe + ALL missing observed features; mismatch line names feature + origin.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "f6/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "f6/metal/m5-ultra-512.yaml",
+        .data =
+            \\recipe:
+            \\  name: m5-ultra-512
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\  gpu_family: apple10
+            \\  memory_gb: 512
+            \\  required_features: [nax_int8, nax_bf16]
+            \\serve:
+            \\  context: 131072
+            \\
+        ,
+    });
+    const f6_dir = try std.fmt.allocPrint(a, "{s}/f6", .{root});
+    defer a.free(f6_dir);
+    var set = try qd.loadRecipes(a, io, &.{f6_dir}, "serve", null);
+    defer set.deinit(a);
+
+    // Forced on 128 GB NAX Mac: skips `memory_gb: 512` check (F6), succeeds because nax_int8/nax_bf16 ARE observed.
+    {
+        var res = try qd.resolveDevice(a, io, .{
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &nax_mac,
+        }, null);
+        defer res.deinit(a);
+        var diag: qd.SelectDiagnostic = .{};
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, "m5-ultra-512", null, &diag);
+        defer sel.deinit(a);
+        try std.testing.expectEqual(qd.recipes.ChainRule.forced, sel.rule);
+        try std.testing.expectEqual(@as(usize, 1), sel.chain.len);
+        try std.testing.expectEqualStrings("", diag.message());
+    }
+
+    // Forced on non-NAX Mac with declared apple-m5-ultra-80c: refuses with exact F6 message naming both features!
+    {
+        var res = try qd.resolveDevice(a, io, .{
+            .declared_device_id = "apple-m5-ultra-80c",
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &non_nax_mac,
+        }, null);
+        defer res.deinit(a);
+        // F8: feature origins appear in resolution (`nax_int8` present with `.declared` origin).
+        try std.testing.expectEqual(@as(?qd.Origin, .declared), res.profile.featureOrigin("nax_int8"));
+
+        var diag: qd.SelectDiagnostic = .{};
+        try std.testing.expectError(
+            error.AttestedFeatureNotObserved,
+            qd.selectChain(a, &set, &res.profile, res.backend, "m5-ultra-512", null, &diag),
+        );
+        try std.testing.expectEqualStrings("recipe 'm5-ultra-512' requires observed nax_int8, nax_bf16", diag.message());
+
+        // Normal (non-forced) selectChain reports mismatch with `"nax_int8 (declared)"` (F8).
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, null, null);
+        defer sel.deinit(a);
+        try std.testing.expectEqual(qd.recipes.ChainRule.none, sel.rule);
+        try std.testing.expectEqual(@as(usize, 1), sel.mismatches.len);
+        var det_buf: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("nax_int8 (declared)", sel.mismatches[0].outcome.formatDetail(&det_buf).?);
+    }
+}
+
+test "quickdevice: slc_exclusive_bytes optional u64 parsing, 0-omission, round-trip, and negative refusals (#483)" {
+    const a = std.testing.allocator;
+
+    // 1. Default profile has slc_exclusive_bytes == 0 and provenance == .missing; serializer omits key.
+    var base: qd.DeviceProfile = .{};
+    defer base.deinit(a);
+    try std.testing.expectEqual(@as(u64, 0), base.slc_exclusive_bytes);
+    try std.testing.expectEqual(qd.profile.Origin.missing, base.provenance.slc_exclusive_bytes);
+    const base_yaml = try qd.serializeYaml(a, &base);
+    defer a.free(base_yaml);
+    try std.testing.expect(std.mem.indexOf(u8, base_yaml, "slc_exclusive_bytes") == null);
+
+    // 2. Valid non-zero u64 parses cleanly, sets provenance, serializes, and round-trips.
+    const slc_yaml =
+        \\schema_version: 1
+        \\name: m5-test
+        \\slc_exclusive_bytes: 100663296
+        \\
+    ;
+    var parsed = try qd.mergeDeclaredYaml(a, &base, slc_yaml);
+    defer parsed.deinit(a);
+    try std.testing.expectEqual(@as(u64, 100_663_296), parsed.slc_exclusive_bytes);
+    try std.testing.expectEqual(qd.profile.Origin.declared, parsed.provenance.slc_exclusive_bytes);
+
+    const emitted = try qd.serializeYaml(a, &parsed);
+    defer a.free(emitted);
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "slc_exclusive_bytes: 100663296\n") != null);
+
+    var roundtrip = try qd.mergeDeclaredYaml(a, &base, emitted);
+    defer roundtrip.deinit(a);
+    try std.testing.expectEqual(@as(u64, 100_663_296), roundtrip.slc_exclusive_bytes);
+
+    // 3. Zero parses cleanly as u64 = 0 and is omitted on serialization.
+    var parsed_zero = try qd.mergeDeclaredYaml(a, &base, "schema_version: 1\nslc_exclusive_bytes: 0\n");
+    defer parsed_zero.deinit(a);
+    try std.testing.expectEqual(@as(u64, 0), parsed_zero.slc_exclusive_bytes);
+    const emitted_zero = try qd.serializeYaml(a, &parsed_zero);
+    defer a.free(emitted_zero);
+    try std.testing.expect(std.mem.indexOf(u8, emitted_zero, "slc_exclusive_bytes") == null);
+
+    // 4. Reject negative, float, string, and u64 overflow fail-closed.
+    try std.testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "schema_version: 1\nslc_exclusive_bytes: -1\n"));
+    try std.testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "schema_version: 1\nslc_exclusive_bytes: 12.5\n"));
+    try std.testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "schema_version: 1\nslc_exclusive_bytes: 96MiB\n"));
+    try std.testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "schema_version: 1\nslc_exclusive_bytes: 18446744073709551616\n"));
+
+    // 5. Project overlay cannot elevate slc_exclusive_bytes.
+    var proj_ov = try qd.parseOverlayYaml(a, "schema_version: 1\nslc_exclusive_bytes: 67108864\n");
+    defer proj_ov.deinit(a);
+    try std.testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &base, &proj_ov, .project));
 }

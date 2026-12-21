@@ -98,13 +98,13 @@ pub fn ensureProvenanceVerifiedOnce() !void {
 }
 
 // ── Per-row prepared custom-kernel dispatch cache ────────────────────────────
-// `ck.dispatch` runs `generateSource` + `computeShapeInfosWithHeader` + `computeWriteInMaskDesc`
-// over the full MSL source (up to 1.43 MB for `qsa.metal`) on every call. Under microbench's
-// warm-up loop (up to 5,000 submits per pair on fast ~4 us kernels), re-parsing 1.43 MB per
-// submit burns tens of seconds of CPU per pair. Caching `(pso, shape_infos, write_in_mask)`
-// keyed by `(dev, cache, desc metadata, input/output dtypes+ndims, template_args)` and clearing
-// on row boundaries (`beginRow`/`endRow`) keeps the exact same compiled PSO and GPU work with
-// zero per-submit heap allocation or source scanning.
+// `ck.dispatch` runs `generateSource` + `computeShapeInfosWithHeader` over the full MSL source
+// (up to 1.43 MB for `qsa.metal`) on every call. Under microbench's warm-up loop (up to 5,000
+// submits per pair on fast ~4 us kernels), re-parsing 1.43 MB per submit burns tens of seconds
+// of CPU per pair. Caching `(pso, shape_infos, write_set)` keyed by `(dev, cache, desc metadata,
+// write_inputs, input/output dtypes+ndims, template_args)` and clearing on row boundaries
+// (`beginRow`/`endRow`) keeps the exact same compiled PSO and GPU work with zero per-submit
+// heap allocation or source scanning.
 
 const MAX_CACHED_DISPATCHES: usize = 64;
 const MAX_CACHED_INPUTS: usize = 32;
@@ -115,7 +115,7 @@ const CachedDispatch = struct {
     dev_raw: *anyopaque,
     cache_ptr: usize,
     pso: qs.Pipeline,
-    write_in_mask: u32,
+    write_set: ck.WriteSet,
     shape_infos_len: usize,
     shape_infos: [MAX_CACHED_INPUTS]ck.ShapeInfo,
 };
@@ -181,6 +181,8 @@ fn hashDispatchKey(
         desc.header.len,
         @intCast(@intFromEnum(desc.math_mode)),
         @intFromBool(desc.atomic_outputs),
+        @intFromBool(desc.write_inputs != null),
+        @as(usize, desc.write_inputs orelse 0),
         desc.input_names.len,
         desc.output_names.len,
         inputs.len,
@@ -204,7 +206,7 @@ fn hashDispatchKey(
         h.update(n);
     }
     for (inputs) |t| {
-        h.update(&.{t.ndim});
+        h.update(&.{ t.ndim, @intFromBool(t.mtl_buf != null) });
     }
     for (outputs) |t| {
         h.update(&.{t.ndim});
@@ -271,14 +273,18 @@ fn dispatchCached(
             grid_threads,
             tg_threads,
             null,
-            entry.write_in_mask,
+            entry.write_set,
         );
     }
+
+    if (desc.write_inputs) |declared| {
+        try ck.WriteSet.checkDeclared(declared, desc.input_names.len);
+    }
+    const write_set = ck.WriteSet.resolve(desc.write_inputs, inputs, 0);
 
     var gen = try ck.generateSource(allocator, desc, inputs, outputs, template_args);
     defer gen.deinit(allocator);
     const pso: qs.Pipeline = try cache.getOrCompile(dev, gen.source, gen.fn_name_z, desc.math_mode);
-    const write_in_mask = ck.computeWriteInMaskDesc(desc);
 
     if (dispatch_cache_len < MAX_CACHED_DISPATCHES and gen.shape_infos.len <= MAX_CACHED_INPUTS) {
         var entry = &dispatch_cache[dispatch_cache_len];
@@ -287,7 +293,7 @@ fn dispatchCached(
         entry.dev_raw = dev.raw;
         entry.cache_ptr = cache_ptr;
         entry.pso = pso;
-        entry.write_in_mask = write_in_mask;
+        entry.write_set = write_set;
         entry.shape_infos_len = gen.shape_infos.len;
         @memcpy(entry.shape_infos[0..gen.shape_infos.len], gen.shape_infos);
         dispatch_cache_len += 1;
@@ -304,7 +310,7 @@ fn dispatchCached(
         grid_threads,
         tg_threads,
         null,
-        write_in_mask,
+        write_set,
     );
 }
 
@@ -332,6 +338,7 @@ pub fn launchAttnGateMulRot(
         .output_names = &.{"x_rot"},
         .source = SRC_TNX_EPILOGUE,
         .header = sign_lut.SIGN_LUT_HEADER ++ "#define EPI_MODE 2\n",
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "AT", .value = .{ .dtype = attn_out.dtype } },
@@ -378,6 +385,7 @@ pub fn launchRotateH8X(
         .input_names = &.{"x"},
         .output_names = &.{"x_rot"},
         .source = "#define HINT8_STEP 1\n" ++ SRC_TNX_HINT8_GEMV,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "H_BLK", .value = .{ .int = h_blk } },
@@ -461,6 +469,7 @@ pub fn launchGemvH8PreRotatedServed(
         .input_names = &.{ "x_rot", "wq", "ws" },
         .output_names = &.{"y"},
         .source = src,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "BM", .value = .{ .int = m } },
@@ -523,6 +532,7 @@ pub fn launchGemvW8a16B256PreRotated(
         .output_names = &.{"y"},
         .source = src,
         .header = SRC_TNX_MPP,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = y.dtype } },
@@ -600,6 +610,7 @@ pub fn launchMoeRouterTopK(
             .input_names = &.{ "logits", "gx", "gw" },
             .output_names = &.{ "inds", "scores", "glogit" },
             .source = ROUTER_TOPK_SOFTMAX_GATE_SRC,
+            .write_inputs = 0,
         };
         const targs = [_]ck.TemplateBinding{
             .{ .name = "GK", .value = .{ .int = gate_k } },
@@ -627,6 +638,7 @@ pub fn launchMoeRouterTopK(
             .input_names = &.{"logits"},
             .output_names = &.{ "inds", "scores" },
             .source = ROUTER_TOPK_SOFTMAX_SRC,
+            .write_inputs = 0,
         };
         const targs = [_]ck.TemplateBinding{
             .{ .name = "TOUT", .value = .{ .dtype = scores_out.dtype } },
@@ -683,6 +695,7 @@ pub fn launchMoeGemvStage1B256(
         .output_names = &.{"Y1"},
         .source = SRC_TNX_MOE_FUSED,
         .header = "#define FUSED_MOE_MODE 24\n#define WITH_SHARED 0\n",
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "XT", .value = .{ .dtype = x_rot.dtype } },
@@ -734,6 +747,7 @@ pub fn launchMoeGroupSmallM(
         .output_names = &.{ "ACTIVE_EXP", "EXP_OFF", "NUM_ACTIVE", "SORTED_PAIR" },
         .source = SRC_TNX_MOE_FUSED,
         .header = "#define FUSED_MOE_MODE 11\n#include <metal_atomic>\n",
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "E", .value = .{ .int = e_cnt } },
@@ -796,6 +810,7 @@ pub fn launchMoeGroupedGemvHint4lB256Served(
         .output_names = &.{"Y"},
         .source = SRC_TNX_HINT4L_MOE,
         .header = hdr,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = y.dtype } },
@@ -850,6 +865,7 @@ pub fn launchUnpackHint4lMoeToI8Served(
         .output_names = &.{"Q"},
         .source = SRC_TNX_HINT4L_MOE,
         .header = "#define HINT4_MOE_MODE 1\n#define HINT4_N_LUT 16\n#define UNPACK_V4 3\n#define WITH_DEP 0\n" ++ LUT_HEADER,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "K", .value = .{ .int = k } },
@@ -893,6 +909,7 @@ pub fn launchQsaPrepIdxQ(
         .output_names = &.{"OUT"},
         .source = "#define QSA_KERNEL 19\n" ++ SRC_TNX_QSA,
         .header = "#define QSA_HEADER_STD\n" ++ SRC_TNX_QSA,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "QNORM_T", .value = .{ .dtype = q_norm.dtype } },
@@ -933,6 +950,7 @@ pub fn launchQsaQuantPooledK(
         .input_names = &.{ "x", "mean", "eps" },
         .output_names = &.{ "q", "scales" },
         .source = SRC_TNX_INT8_ATTN_QUANT,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "SG", .value = .{ .int = sg } },
@@ -996,6 +1014,7 @@ pub fn launchQsaTailCommitBatch(
         .output_names = &.{ "full_k_out", "new_tails_out" },
         .source = "#define QSA_KERNEL 38\n" ++ SRC_TNX_QSA,
         .header = "#define QSA_HEADER_STD\n" ++ SRC_TNX_QSA,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = raw_k_all.dtype } },
@@ -1040,6 +1059,7 @@ pub fn launchQuantizeHint8ToQ2G64(
         .input_names = &.{ "wq", "ws" },
         .output_names = &.{ "wq_q2", "ws_q2", "wb_q2" },
         .source = "#define HINT8_STEP 14\n#define IS_ROW_MODE 0\n" ++ SRC_TNX_HINT8_DECODE,
+        .write_inputs = 0,
     };
     try dispatchCached(allocator, dev, cache, enc, desc, &.{ wq, ws }, &.{ wq_q2, ws_q2, wb_q2 }, &.{}, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
 }
@@ -1063,6 +1083,7 @@ pub fn launchQuantizeHint8ToQ4G64(
         .input_names = &.{ "wq", "ws" },
         .output_names = &.{ "wq_q4", "ws_q4" },
         .source = "#define HINT8_STEP 9\n#define IS_ROW_MODE 0\n" ++ SRC_TNX_HINT8_DECODE,
+        .write_inputs = 0,
     };
     try dispatchCached(allocator, dev, cache, enc, desc, &.{ wq, ws }, &.{ wq_q4, ws_q4 }, &.{}, .{ grid_x, 1, 1 }, .{ 256, 1, 1 });
 }
@@ -1105,6 +1126,7 @@ pub fn launchKvAppend4D(
         .input_names = &.{"src"},
         .output_names = &.{"dst"},
         .source = KIT_KV_APPEND_4D_SRC,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "B", .value = .{ .int = b } },
@@ -1142,6 +1164,7 @@ pub fn launchSampleTopkShard(
         .input_names = &.{ "LOGITS", "SUPPRESS", "LPARAMS" },
         .output_names = &.{ "SHARD_VALS", "SHARD_IDS" },
         .source = SRC_SAMPLE_TOPK_SHARD,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = logits.dtype } },
@@ -1188,6 +1211,7 @@ pub fn launchSampleTopkMerge(
         .input_names = &.{ "SHARD_VALS", "SHARD_IDS", "LPARAMS", "DRAFT_TOKS" },
         .output_names = &.{ "TOPK_IDS", "TOPK_PROBS", "ACCEPT_P" },
         .source = SRC_SAMPLE_TOPK_MERGE,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "SHARDS", .value = .{ .int = shards } },
@@ -1229,6 +1253,7 @@ pub fn launchSampleMass(
         .input_names = &.{ "LOGITS", "SUPPRESS", "LPARAMS" },
         .output_names = &.{"PMASS"},
         .source = SRC_SAMPLE_MASS,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = logits.dtype } },
@@ -1271,6 +1296,7 @@ pub fn launchDflash2Swiglu(
         .input_names = &.{"gu"},
         .output_names = &.{"act"},
         .source = SRC_DF2_SWIGLU,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = gu.dtype } },
@@ -1306,6 +1332,7 @@ pub fn launchDflash2QkvNormRope(
         .output_names = &.{ "q_out", "k_out", "v_out" },
         .source = if (is_batch) SRC_DF2_QKV_BATCH else SRC_DF2_QKV_SOLO,
         .header = "#include <metal_simdgroup>\n",
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = qkv.dtype } },
@@ -1351,6 +1378,7 @@ pub fn launchDflash2KvNormRope(
         .output_names = &.{ "k_out", "v_out" },
         .source = if (pos_is_array) SRC_DF2_KV_POSARR else SRC_DF2_KV_SEQ,
         .header = "#include <metal_simdgroup>\n",
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = kv_in.dtype } },
@@ -1393,6 +1421,7 @@ pub fn launchDflash2KvNormRopePosArrUnified(
         .output_names = &.{"kv_out"},
         .source = SRC_DF2_KV_POSARR_U,
         .header = "#include <metal_simdgroup>\n",
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = kv_in.dtype } },
@@ -1434,6 +1463,7 @@ pub fn launchDflash2RingWriteInplace(
         .input_names = &.{ "kv_in", "kv_buf", "dep_in", "meta" },
         .output_names = &.{"dep_out"},
         .source = SRC_DF2_RING_INPLACE,
+        .write_inputs = 1 << 1, // mutates `kv_buf` in place
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = kv_buf.dtype } },
@@ -1475,6 +1505,7 @@ pub fn launchDflash2RingWriteBatch(
         .input_names = &.{ "kv_all", "pool_kv", "dep", "dst_meta" },
         .output_names = &.{"sync_out"},
         .source = SRC_DF2_RING_BATCH,
+        .write_inputs = 1 << 1, // mutates `pool_kv` in place
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = pool_kv.dtype } },
@@ -1516,6 +1547,7 @@ pub fn launchDflash2PoolImportRow(
         .input_names = &.{ "src_kv", "pool_kv", "dep", "meta" },
         .output_names = &.{"sync_out"},
         .source = SRC_DF2_POOL_IMPORT,
+        .write_inputs = 1 << 1, // mutates `pool_kv` in place
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = pool_kv.dtype } },
@@ -1555,6 +1587,7 @@ pub fn launchDflash2PoolExportRow(
         .input_names = &.{ "pool_kv", "dep", "meta" },
         .output_names = &.{"out_kv"},
         .source = SRC_DF2_POOL_EXPORT,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = pool_kv.dtype } },
@@ -1655,6 +1688,7 @@ pub fn launchGemmI8Block(
         .output_names = &.{"y"},
         .source = SRC_TNX_GEMM,
         .header = hdr,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = y.dtype } },
@@ -1708,6 +1742,7 @@ pub fn launchGemmI8BlockSplitK2(
             "\n#define TX int8_t\n#define TACC float\n#define INT8 1\n#define MODE 2\n#define MODE2_PIPE 1\n" ++
             "#define BM 64\n#define BN 128\n#define NSG 8\n#define FB 256\n#define WROW 0\n" ++
             "#define SWZ 2\n#define ORDER2D 1\n#define NO_DEAD_TG 1\n#define SPLIT 2\n",
+        .write_inputs = 0,
     };
     const targs_s1 = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = y.dtype } },
@@ -1733,6 +1768,7 @@ pub fn launchGemmI8BlockSplitK2(
         .output_names = &.{"y"},
         .source = SRC_TNX_REDUCE,
         .header = "#define TACC float\n#define INT8 0\n#define WROW 0\n",
+        .write_inputs = 0,
     };
     const targs_s2 = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = y.dtype } },
@@ -1801,6 +1837,7 @@ pub fn launchGemmI8NarrowB256F(
         .output_names = &.{"y"},
         .source = SRC_TNX_DECODE_NARROW,
         .header = hdr,
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "T", .value = .{ .dtype = y.dtype } },
@@ -1851,6 +1888,7 @@ pub fn launchGemmI8BlockSwigluQuant(
         .source = SRC_TNX_MOE_FUSED,
         .header = SRC_TNX_MPP ++ "\n" ++ sign_lut.SIGN_LUT_HEADER ++
             "\n#define FUSED_MOE_MODE 18\n#define BM_T 32\n#define BN_T 256\n#define NSG_T 8\n#define SGB_T 4\n",
+        .write_inputs = 0,
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "K", .value = .{ .int = k } },
@@ -2437,7 +2475,7 @@ test "qwen4_fus_unit: clearDispatchCache forces lookup miss after prior cached e
         .dev_raw = dev_ptr,
         .cache_ptr = cache_ptr,
         .pso = undefined,
-        .write_in_mask = 0,
+        .write_set = ck.WriteSet.resolve(0, &.{x}, 0),
         .shape_infos_len = 1,
         .shape_infos = @splat(.{}),
     };

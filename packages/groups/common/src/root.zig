@@ -8,12 +8,15 @@ const smoke_msl = @import("quickgroup_common_smoke_msl");
 
 pub const metal_verify_record = @import("metal_verify_record");
 pub const validators = @import("validators.zig");
+pub const backends_tsv = common_header.backends_tsv;
 
 pub const QS_KERNEL_HEADER = common_header.QS_KERNEL_HEADER;
 pub const assembleStaticMsl = common_header.assembleStaticMsl;
 pub const assemblePortableMsl = common_header.assemblePortableMsl;
 pub const QS_SMOKE_KERNEL_SRC: []const u8 = smoke_msl.QS_SMOKE_KERNEL_SRC;
 pub const SMOKE_MSL: []const u8 = smoke_msl.SMOKE_MSL;
+pub const QS_OWNER_PROBE_SRC: []const u8 = smoke_msl.QS_OWNER_PROBE_SRC;
+pub const OWNER_PROBE_MSL: []const u8 = smoke_msl.OWNER_PROBE_MSL;
 pub const QS_SMOKE_SM86_PTX: []const u8 = @embedFile("qs_smoke_sm86.ptx");
 
 pub const SmokeParams = extern struct {
@@ -199,6 +202,7 @@ test "quickgroup-common: assemblePortableUnits concatenates with #line and fails
 }
 
 test {
+    _ = backends_tsv;
     _ = validators;
     _ = @import("validate_cli.zig");
 }

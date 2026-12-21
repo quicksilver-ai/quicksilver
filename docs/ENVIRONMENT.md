@@ -1,36 +1,45 @@
-<!-- AUTO-GENERATED from packages/qsenv/src/qsenv.zig (`zig build update-env-docs`). Do not edit by hand. -->
+<!-- reference page; AUTO-GENERATED from packages/qsenv/src/qsenv.zig (`zig build update-env-docs`). Do not edit by hand. -->
 
-# Quicksilver Environment Variables
+# Quicksilver Environment Variables (qsenv-owned)
 
-Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Every variable below is read once per OS image into an immutable `qsenv.Config`.
+Reference page. This page lists each environment variable that `qsenv` owns, with its grammar, default and reader. `zig build update-env-docs` generates it from the table in `packages/qsenv/src/qsenv.zig`; do not edit it by hand.
+
+An image is a shipped binary that reads its own subset of this table: `libquicksilver`, `qpk`, `quickdevice`, or the Python binding (`bindings/python`).
+
+Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped image reads the readable variables it owns at most once into an immutable `qsenv.Config`: `libquicksilver` on first configuration use, `qpk` and `quickdevice` at process start, and `quickdevice` C ABI on first probe. The Python binding (`bindings/python`) reads `QUICKSILVER_LIB`, `QUICKPACK_HOME`, `QUICKSILVER_HOME`, and `HOME` from the process environment directly. Rows with direction `export` are written to child processes by `qpk run` (outputs, not settings).
 
 ## Grammar
 
-- **Unset or empty (`""`)**: uses the table default (`${X:-}` shell convention).
+- An unset variable or an empty string (`""`) gives the table default (`${X:-}` shell convention).
 - **Boolean (`0` | `1`)**: exact `"0"` or `"1"` only (no whitespace trimming, no `"true"` / `"false"` / `"on"` / `"off"`).
-- **Unsigned integer (`u32` MiB)**: ASCII decimal digits only within the documented `[min, max]` bounds (no trimming, no clamping, no overflow).
+- **Unsigned integer**: ASCII decimal digits only, within `[min, max]` (no trimming, no clamping, no overflow). Used only by `QUICKSILVER_WARM_POOL_MB` (MiB, `0`..`4294967295`).
 - **Enum**: exact lowercase token from the documented set.
-- **Path / string / formula**: any non-empty string (`QPK_SETTING_CUDA_RMS_THREADS` is additionally validated as a chip-independent RMS thread formula at library init).
-- **Malformed non-empty values**: fail closed with `Error.InvalidEnvValue` naming the offending variable (never silently fall back to defaults).
+- **Path / string / formula**: any non-empty string. `libquicksilver` also validates `QPK_SETTING_CUDA_RMS_THREADS` as a chip-independent RMS thread formula on the first configuration load.
+- Malformed non-empty values fail closed. `libquicksilver` returns `Error.InvalidEnvValue` with a diagnostic naming the variable; `qpk` and `quickdevice` print the variable name and expected grammar, then exit with status 2. Path values that pass `qsenv` parsing can still fail at use (for example `ConflictingDeviceProfile` or `InvalidEndpoint`).
 
 ## Runtime Variables
 
-| Variable | Image(s) | Grammar | Default | Consumer | Description |
-|---|---|---|---|---|---|
-| `QUICKSILVER_MATH_ORDER` | `libquicksilver` | `fast_lossless` \| `mlx` | `fast_lossless` | `src/config.zig (types.getMathOrder)` | Default floating-point reduction order policy for deterministic kernels. |
-| `QUICKSILVER_WARM_POOL_MB` | `libquicksilver` | u32 MiB (`0`..`4294967295`) | `64` | `src/config.zig (Device.env.warm_pool_bytes)` | Startup warmbuffer pool pre-allocation budget in MiB (`0` disables prewarm). |
-| `QUICKSILVER_BACKEND_PATH` | `libquicksilver` | colon-separated path list | unset | `src/config.zig (backend.registry discovery)` | Additional colon-separated directories scanned before `.quickpack/backends` for backend plugins (unset adds none). |
-| `QPK_SETTING_CUDA_RMS_THREADS` | `libquicksilver` | `<limit>:<threads>,...,max:<threads>` | `max:256` | `src/config.zig (cuda/tuning.zig + ops.rmsNorm)` | RTX 3090 CUDA RMSNorm thread-count formula validated once at library init. |
-| `QS_TRACE_CUDA` | `libquicksilver` | `0` \| `1` | `0` | `src/config.zig (ops.rmsNorm CUDA trace)` | Log CUDA RMSNorm kernel width and thread selection once enabled. |
-| `QS_EAGER_V2` | `libquicksilver` | `0` \| `1` | `0` | `src/config.zig (Encoder + Metal hot path)` | Enable eager runtime v2 hot-path optimizations (temporary rollout toggle tracked for removal in #464). |
-| `QUICKSILVER_UNRETAINED_CB` | `libquicksilver` | `0` \| `1` | `0` | `src/config.zig (mlx_compat ActiveStream CBs)` | Use unretained Metal command buffers for Hold-tracked streams (temporary toggle tracked for removal in #464 P2). |
-| `HOME` | `quickdevice`, `qpk` | non-empty path | unset | `quickdevice (c_abi/CLI) + qpk CLI` | User home directory for `~/.quickdevice/device.yaml`, `~/.quickpack`, and `~/.agents/skills/quickpack`. |
-| `QUICKDEVICE_FILE` | `quickdevice` | non-empty path | unset | `quickdevice (c_abi + CLI)` | Optional declared YAML device overlay file loaded by `quickdevice` after `./quickdevice.yaml`. |
-| `QPK_DEVICE` | `qpk` | device id or YAML path | unset | `packages/quickpack/src/main.zig` | Default target device identifier or device profile YAML path for `qpk`. |
-| `QPK_DEVICE_FILE` | `qpk` | non-empty path | unset | `packages/quickpack/src/main.zig` | Explicit device profile YAML file path for `qpk` target resolution. |
-| `QPK_RECIPES` | `qpk` | colon/comma-separated paths | unset | `packages/quickpack/src/main.zig` | Default recipe YAML file paths applied by `qpk`. |
-| `QUICKSILVER_ENDPOINT` | `qpk` | endpoint name | unset | `packages/quickpack/src/main.zig` | Default backend endpoint (`metal`, `cuda`, `rdna4`, `hip`, `cpu`) for `qpk`. |
-| `QUICKPACK_HOME` | `qpk` | non-empty path | unset | `packages/quickpack/src/main.zig (runtime store)` | Override root directory for managed Quicksilver runtimes (unset resolves to `$HOME/.quickpack`). |
-| `HF_TOKEN` | `qpk` | non-empty token | unset | `packages/quickpack/src/main.zig (HF curl stdin)` | Hugging Face bearer token passed to curl strictly via `-K -` stdin (never argv or child env). |
-| `PATH` | `qpk` | colon-separated path list | `/usr/bin:/bin` | `packages/quickpack/src/main.zig (tools + approval)` | Host executable search path for `qpk` child tools and build-permit digesting. |
-| `QUICKSILVER_LIB` | `bindings/python` | non-empty path | unset | `bindings/python (host binding loader)` | Explicit path to `libquicksilver.{dylib,so}` loaded by the Python ctypes binding. |
+| Variable | Direction | Image(s) | Grammar | Default | Consumer | Description |
+|---|---|---|---|---|---|---|
+| `QUICKSILVER_MATH_ORDER` | read | `libquicksilver` | `fast_lossless` \| `mlx` | `fast_lossless` | `src/types.zig (getMathOrder)` | Default floating-point reduction order policy for deterministic kernels. |
+| `QUICKSILVER_WARM_POOL_MB` | read | `libquicksilver` | u32 MiB (`0`..=`4294967295`) | `64` | `src/mlx_compat/mlx.zig (Runtime.init, warmBufferPool)` | Warmbuffer pool pre-allocation budget in MiB at MLX runtime startup; `0` disables it. |
+| `QUICKSILVER_BACKEND_PATH` | read+export | `libquicksilver`, `qpk` | colon-separated path list | unset | `src/backend/registry.zig (backendSearchPath) + qpk run` | Additional colon-separated directories scanned before `.quickpack/backends` for backend plugins (unset adds none). |
+| `QPK_SETTING_CUDA_RMS_THREADS` | read | `libquicksilver` | `<limit>:<threads>,...,max:<threads>` (limits increase; threads `32`..=`256`, multiple of `32`) | `max:256` | `src/cuda/tuning.zig + src/ops.zig (rmsNorm)` | RTX 3090 CUDA RMSNorm thread-count formula (1 to 32 rules; other GPUs use 256), validated once on the first library configuration load. |
+| `QS_TRACE_CUDA` | read | `libquicksilver` | `0` \| `1` | `0` | `src/ops.zig (rmsNorm CUDA trace)` | Log CUDA RMSNorm kernel width and thread selection once enabled. |
+| `QS_EAGER_V2` | read | `libquicksilver` | `0` \| `1` | `0` | `src/encoder.zig + src/c/qs_metal.m (qs_eager_v2_enabled)` | Enable eager runtime v2 hot-path optimizations (temporary rollout toggle tracked for removal in #464). |
+| `QUICKSILVER_UNRETAINED_CB` | read | `libquicksilver` | `0` \| `1` | `0` | `src/mlx_compat/mlx.zig (ActiveStream CBs)` | Use unretained Metal command buffers for Hold-tracked streams (temporary toggle tracked for removal in #464 P2). |
+| `HOME` | read | `quickdevice`, `qpk` | non-empty path | unset | `quickdevice (c_abi/CLI) + qpk CLI` | User home directory for `~/.quickdevice/device.yaml`, `~/.quickpack`, and `~/.agents/skills/quickpack`. The Python binding (`bindings/python`) also reads `HOME` directly for `~/.quickpack/current`. |
+| `QUICKDEVICE_FILE` | read | `quickdevice` | non-empty path | unset | `quickdevice (c_abi + CLI)` | Optional declared YAML device overlay file loaded by `quickdevice` after `./quickdevice.yaml`. |
+| `QPK_DEVICE` | read+export | `qpk` | device id or YAML path (ends in `.yaml`/`.yml` or contains `/`) | unset | `packages/quickpack/src/main.zig + declaration.zig` | Default target device identifier or device profile YAML path for `qpk`. Refused when `QPK_DEVICE_FILE` is also set. |
+| `QPK_DEVICE_FILE` | read+export | `qpk` | non-empty path | unset | `packages/quickpack/src/main.zig + declaration.zig` | Explicit device profile YAML file path for `qpk` target resolution. Refused when `QPK_DEVICE` is also set. |
+| `QPK_RECIPES` | read+export | `qpk` | colon/comma-separated paths | unset | `packages/quickpack/src/main.zig + declaration.zig` | Default recipe YAML file paths applied by `qpk`. |
+| `QUICKSILVER_ENDPOINT` | read+export | `libquicksilver`, `quickdevice`, `qpk` | endpoint name | unset | `src/backend/backend.zig, packages/quickdevice/src/main.zig, packages/quickpack/src/declaration.zig` | Default backend endpoint for `libquicksilver`, `quickdevice`, and `qpk`. Common values: `metal`, `metal4`, `cuda`, `rdna4`, `rdna4-gfx1201`, `hip`, `cpu`. `qpk` trims and lowercases the name; an unsafe name fails with `InvalidEndpoint`. |
+| `QUICKPACK_HOME` | read+export | `qpk` | non-empty path | unset | `packages/quickpack/src/main.zig (runtime store) + declaration.zig` | Override the `qpk` home directory (toolchains, active runtime, and build permits); unset resolves to `$HOME/.quickpack`. Also read directly by the Python binding (`bindings/python`). |
+| `HF_TOKEN` | read | `qpk` | non-empty token | unset | `packages/quickpack/src/main.zig (HF curl stdin)` | Hugging Face bearer token passed to curl strictly via `-K -` stdin (never argv or child env). |
+| `PATH` | read | `qpk` | colon-separated path list | `/usr/bin:/bin` | `packages/quickpack/src/tools.zig + approval.zig` | Host executable search path for `qpk` child tools and build-permit digesting. |
+| `QUICKSILVER_LIB` | read | Python binding (`bindings/python`) | non-empty path | unset | `bindings/python (host binding loader)` | Explicit path to `libquicksilver.{dylib,so}` loaded by the Python binding (`bindings/python`). |
+| `QPK_DEVICE_ID` | export | `qpk` | resolved device id | — | `child processes of qpk run` | Resolved canonical target device identifier exported to child processes by `qpk run`. |
+| `QPK_ENDPOINT` | export | `qpk` | resolved endpoint name | — | `child processes of qpk run` | Active backend endpoint exported to child processes by `qpk run`. |
+| `QUICKPACK_ROOT` | export | `qpk` | project `.quickpack` directory path | — | `child processes of qpk run` | Project `.quickpack` store directory exported to child processes by `qpk run`. |
+| `QUICKSILVER_HOME` | export | `qpk` | managed toolchain directory path | — | `child processes of qpk run` | Active managed Quicksilver toolchain directory exported to child processes by `qpk run` (also read directly by the Python binding (`bindings/python`)). |
+| `QPK_OUTPUT_KEYS` | export | `qpk` | comma-separated env key list | — | `child processes of qpk run` | Comma-separated list of non-target runner output keys scrubbed on nested `qpk run` invocations. |

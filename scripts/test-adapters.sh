@@ -167,11 +167,11 @@ YAML
     exit 1
   fi
   installed=".quickpack/$section/$name"
-  "$qpk" install --endpoint "$endpoint" --no-build
+  "$qpk" install --endpoint "$endpoint" --device apple-m4 --no-build
   test ! -e "$installed/Makefile"
   cmp upstream/LICENSE "$installed/LICENSE"
   snapshot first
-  "$qpk" install --endpoint "$endpoint" --no-build
+  "$qpk" install --endpoint "$endpoint" --device apple-m4 --no-build
   snapshot repeat
   diff -r first repeat
   if "$external"; then exit 0; fi
@@ -477,14 +477,14 @@ libs:
 YAML
 # 1. Plain install skips a dependency whose endpoints exclude the active
 # endpoint with an actionable message and still exits 0.
-"$qpk" install --endpoint metal >plain.log 2>&1
+"$qpk" install --endpoint metal --device apple-m4 >plain.log 2>&1
 grep -Fq 'rdna_only' plain.log
 grep -Fq 'allowed endpoints: rdna4, hip' plain.log
 grep -Fq "active endpoint 'metal'" plain.log
 test ! -e .quickpack/libs/rdna_only
 test -f .quickpack/libs/metal_only/data
 # 2. An explicit request for that dependency fails with the hint.
-if "$qpk" install --endpoint metal rdna_only >explicit.log 2>&1; then
+if "$qpk" install --endpoint metal --device apple-m4 rdna_only >explicit.log 2>&1; then
   echo "Explicit unsupported endpoint install succeeded" >&2
   exit 1
 fi
@@ -508,7 +508,7 @@ libs:
     path: upstream
     endpoints: [rdna4, hip]
 YAML
-if "$qpk" install --endpoint metal >none.log 2>&1; then
+if "$qpk" install --endpoint metal --device apple-m4 >none.log 2>&1; then
   echo "Install with no supported dependency succeeded" >&2
   exit 1
 fi
@@ -517,7 +517,7 @@ grep -Fq 'rdna_only' none.log
 grep -Fq 'allowed endpoints: rdna4, hip' none.log
 grep -Fq -- '--endpoint' none.log
 test ! -e .quickpack/libs/rdna_only
-"$qpk" install --endpoint rdna4 --no-build
+"$qpk" install --endpoint rdna4 --device "$root/packages/quickdevice/src/fixtures/gfx1201.yaml" --no-build
 test -f .quickpack/libs/rdna_only/data
 
 # A project `licenses:` policy denies adaptation of an otherwise-permissive package.

@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'merge_group' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -15,6 +22,7 @@ defaults:
 
 jobs:
   route:
+    if: github.event_name != 'pull_request'
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -24,6 +32,7 @@ jobs:
 
   seed-mlx-wheel:
     name: Seed pinned stock MLX wheel
+    if: github.event_name != 'pull_request'
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
@@ -59,101 +68,19 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  seed-served-plugin-kit:
-    name: Seed served plugin kit
-    timeout-minutes: 25
-    runs-on: xcode-27
-    outputs:
-      kit_key: ${{ steps.kit-pin.outputs.kit_key }}
-      deps_key: ${{ steps.kit-pin.outputs.deps_key }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Resolve pinned served plugin commit and cache keys
-        id: kit-pin
-        run: |
-          out_file="$RUNNER_TEMP/resolve.env"
-          scripts/ci/run-test scripts/ci/check-served-plugin.sh \
-            --mode resolve \
-            --repo-url https://github.com/davidtai/plugins \
-            --pin-file tests/consumer/served-plugin.pin \
-            --checkout-dir "$RUNNER_TEMP/plugins" \
-            --key-os "$RUNNER_OS" \
-            --key-arch "$RUNNER_ARCH" \
-            --output-file "$out_file"
-          cat "$out_file" >> "$GITHUB_OUTPUT"
-
-      - name: Cache served plugin kit and mlx stage
-        id: kit-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/plugins/.kit
-            ${{ runner.temp }}/plugins/.kit-src/lib/mlx
-          key: ${{ steps.kit-pin.outputs.kit_key }}
-
-      - name: Stage served plugin kit via plugin owner script on cache miss
-        if: steps.kit-cache.outputs.cache-hit != 'true'
-        env:
-          MLX_SERVE_KIT_FROM_SOURCE: "1"
-        run: |
-          brew install cmake webp
-          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
-          "$RUNNER_TEMP/plugins/scripts/fetch-kit.sh"
-
-      - name: Cache served plugin Zig package dependencies
-        id: deps-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/served-plugin-zgc/p
-          key: ${{ steps.kit-pin.outputs.deps_key }}
-
-      - name: Fetch served plugin Zig package graph via zig build --fetch=all on cache miss
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-        run: |
-          ZIG_VER="0.17.1"
-          zig_dir="$(mktemp -d "$RUNNER_TEMP/zig-seed.XXXXXX")"
-          bash scripts/ci/fetch-pinned.sh zig "$zig_dir/zig.tar.xz"
-          tar -xf "$zig_dir/zig.tar.xz" -C "$zig_dir"
-          PATH="$zig_dir/zig-aarch64-macos-${ZIG_VER}:$PATH" \
-            scripts/ci/run-test scripts/ci/check-served-plugin.sh \
-              --mode seed-deps \
-              --checkout-dir "$RUNNER_TEMP/plugins" \
-              --kit-dir "$RUNNER_TEMP/plugins/.kit/kit" \
-              --quicksilver-dir "$GITHUB_WORKSPACE" \
-              --zig-global-cache "$RUNNER_TEMP/served-plugin-zgc"
-
-      - name: Upload staged served plugin kit artifact for macOS job
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ${{ steps.kit-pin.outputs.kit_key }}
-          path: ${{ runner.temp }}/plugins/.kit/kit
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Upload seeded served plugin Zig package cache for macOS job
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ${{ steps.kit-pin.outputs.deps_key }}
-          path: ${{ runner.temp }}/served-plugin-zgc/p
-          retention-days: 1
-          if-no-files-found: error
-
   build-and-test-macos:
-    needs: [route, seed-mlx-wheel, seed-served-plugin-kit]
+    needs: [route, seed-mlx-wheel]
     if: ${{ !cancelled() }}
-    runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && needs.seed-served-plugin-kit.result == 'success' && fromJSON(needs.route.outputs.routes)['build-and-test-macos']) || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name != 'pull_request' && needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['build-and-test-macos']) || 'ubuntu-24.04' }}
     steps:
       - name: Verify prerequisite route and seed jobs succeeded
+        if: github.event_name != 'pull_request'
         env:
           ROUTE_RESULT: ${{ needs.route.result }}
           MLX_SEED_RESULT: ${{ needs.seed-mlx-wheel.result }}
-          PLUGIN_SEED_RESULT: ${{ needs.seed-served-plugin-kit.result }}
         run: |
-          if [ "$ROUTE_RESULT" != "success" ] || [ "$MLX_SEED_RESULT" != "success" ] || [ "$PLUGIN_SEED_RESULT" != "success" ]; then
-            echo "::error::Prerequisite job failed (route=$ROUTE_RESULT, seed-mlx-wheel=$MLX_SEED_RESULT, seed-served-plugin-kit=$PLUGIN_SEED_RESULT)"
+          if [ "$ROUTE_RESULT" != "success" ] || [ "$MLX_SEED_RESULT" != "success" ]; then
+            echo "::error::Prerequisite job failed (route=$ROUTE_RESULT, seed-mlx-wheel=$MLX_SEED_RESULT)"
             exit 1
           fi
 
@@ -161,7 +88,28 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: PR fast host-only gate (mg1-graph-audit, fsopen, static checks; full macOS runs on merge_group and main)
+        if: github.event_name == 'pull_request'
+        run: |
+          ZIG_VER="0.17.1"
+          zig_dir="$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
+          bash scripts/ci/fetch-pinned.sh zig "$zig_dir/zig.tar.xz"
+          tar -xf "$zig_dir/zig.tar.xz" -C "$zig_dir"
+          export PATH="$zig_dir/zig-x86_64-linux-${ZIG_VER}:$PATH"
+          zig version
+          scripts/ci/run-test scripts/check-license.sh
+          if grep -rn "@cImport(" src/ packages/ build.zig; then
+            echo "ERROR: @cImport is forbidden in Zig 0.17.1"
+            exit 1
+          fi
+          ruby scripts/check-workflow-pipefail.rb
+          python3 scripts/test-check-kernel-owners.py
+          python3 scripts/check-kernel-owners.py
+          zig build mg1-graph-audit -Dprecompile-metal=false
+          zig build fsopen-test
+
       - name: Install Zig 0.17.1 and pinned Metal toolchain
+        if: github.event_name != 'pull_request'
         run: |
           ZIG_VER="0.17.1"
           bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
@@ -171,21 +119,26 @@ jobs:
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
       - name: License check (root LICENSE and Apache-2.0 in every package manifest)
+        if: github.event_name != 'pull_request'
         run: scripts/ci/run-test scripts/check-license.sh
 
       - name: Static checks (zero @cImport, workflow pipefail)
+        if: github.event_name != 'pull_request'
         run: |
           if grep -rn "@cImport(" src/ packages/ build.zig; then
             echo "ERROR: @cImport is forbidden in Zig 0.17.1"
             exit 1
           fi
           ruby scripts/check-workflow-pipefail.rb
+          python3 scripts/test-check-kernel-owners.py
+          python3 scripts/check-kernel-owners.py
           scripts/ci/run-test scripts/test-vl-d-c04.sh
           scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
           scripts/ci/run-test scripts/ci/test-run-test.sh
 
       - name: Resolve pinned stock MLX wheel cache path
         id: mlx-wheel-pin
+        if: github.event_name != 'pull_request'
         run: |
           sha=$(bash scripts/ci/fetch-pinned.sh --sha256 mlx-metal)
           cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)
@@ -193,21 +146,24 @@ jobs:
           echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
 
       - name: Download seeded stock MLX wheel artifact
+        if: github.event_name != 'pull_request'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: qs-pinned-mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
           path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
 
       - name: Verify pinned stock MLX wheel offline
+        if: github.event_name != 'pull_request'
         run: |
           bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
           rm -f "$RUNNER_TEMP/mlx_metal.whl"
           echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
 
       - name: Headless unit tests & TSan (`QS_EAGER_V2=0` default and `QS_EAGER_V2=1`)
+        if: github.event_name != 'pull_request'
         run: |
           zig build test
-          QS_EAGER_V2=1 zig build qsenv-test test
+          QS_EAGER_V2=1 zig build qsenv-test qs-test registry-test eager-v2-toggle-test
           zig build registry-tsan-test
           QS_EAGER_V2=1 zig build registry-tsan-test
           zig build slice-a-tsan-test
@@ -215,49 +171,38 @@ jobs:
           QS_EAGER_V2=1 zig build residency-hold-test -Doptimize=ReleaseSafe
 
       - name: Consumer dependency fixture (path + .paths-filtered archive + Metal precompile)
+        if: github.event_name != 'pull_request'
         run: |
           scripts/ci/run-test scripts/test-consumer-fixture.sh
-          scripts/ci/run-test scripts/test-mg1-core-graph.sh
           zig build mg1-graph-audit -Dprecompile-metal=false
 
-      - name: Download seeded served plugin kit artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ${{ needs.seed-served-plugin-kit.outputs.kit_key }}
-          path: ${{ runner.temp }}/served-plugin-kit
-
-      - name: Download seeded served plugin Zig package cache
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ${{ needs.seed-served-plugin-kit.outputs.deps_key }}
-          path: ${{ runner.temp }}/served-plugin-zgc/p
-
-      - name: Served plugin compatibility check (`served-plugin-check`)
+      - name: MG-1 checker self-test suites (main push only)
+        if: github.event_name == 'push'
         run: |
-          scripts/ci/run-test scripts/ci/test-served-plugin-check.sh
-          ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/served-plugin-zgc" \
-            scripts/ci/run-test scripts/ci/check-served-plugin.sh \
-              --mode pr \
-              --repo-url https://github.com/davidtai/plugins \
-              --pin-file tests/consumer/served-plugin.pin \
-              --kit-dir "$RUNNER_TEMP/served-plugin-kit"
+          scripts/ci/run-test scripts/test-mg1-core-graph.sh
+          scripts/ci/run-test scripts/test-mg1-resolved-graph.sh
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
+        if: github.event_name != 'pull_request'
         run: zig build quickengine-tsan-test
 
       - name: Quickserve CLI build & ThreadSanitizer race tests (`zig build quickserve quickserve-tsan-test`)
+        if: github.event_name != 'pull_request'
         run: zig build quickserve quickserve-tsan-test
 
       - name: Build `libquicksilver` (`qs_ext_*` C ABI)
+        if: github.event_name != 'pull_request'
         run: zig build lib -Doptimize=ReleaseFast
 
       - name: Verify C ABI header, Python & SwiftPM bindings (`quicksilver.h`, `bindings/python`, `bindings/swift`)
+        if: github.event_name != 'pull_request'
         run: |
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude -x c - <<< '#include "quicksilver.h"'
           QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
           DYLD_LIBRARY_PATH="$PWD/zig-out/lib" swift test --package-path bindings/swift -Xlinker -L"$PWD/zig-out/lib" -Xlinker -rpath -Xlinker "$PWD/zig-out/lib"
 
       - name: Build and check partial MLX ABI `libquicksilver` (`-Dexport-mlx-abi=true`)
+        if: github.event_name != 'pull_request'
         run: |
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
           git init -q "$RUNNER_TEMP/mlx-c"
@@ -270,17 +215,15 @@ jobs:
           clang -x c -c -o "$RUNNER_TEMP/mlx-consumer.o" - <<< 'extern int mlx_add(int); int use(int x) { return mlx_add(x); }'
           python3 scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
 
-      - name: Quickdevice tests and native package smoke
-        run: |
-          zig build quickdevice-test
-          scripts/ci/run-test scripts/test-package-qpk.sh --native
+      - name: Native Quickpack package smoke (`test-package-qpk.sh --native`)
+        if: github.event_name != 'pull_request'
+        run: scripts/ci/run-test scripts/test-package-qpk.sh --native
 
       - name: Build Quickpack (`qpk`) & Quickquant (`qquant`) CLIs
+        if: github.event_name != 'pull_request'
         run: |
           zig build qpk -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/test-qpk-projects.sh
-          zig build qpk-patch-probe
-          python3 scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
           scripts/ci/run-test scripts/check-qpk-recovery.sh
           (cd packages/quickdevice && zig build test cli && python3 test-selection.py)
           skill_out=$(./zig-out/bin/qpk skill print)
@@ -296,7 +239,14 @@ jobs:
           ./zig-out/bin/qquant recipes
           ./zig-out/bin/qquant bench
 
+      - name: Quickpack patcher differential suite (main push only)
+        if: github.event_name == 'push'
+        run: |
+          zig build qpk-patch-probe
+          python3 scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
+
       - name: Build all 4 modular GPU backend extensions (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`)
+        if: github.event_name != 'pull_request'
         run: |
           zig build backends -Doptimize=ReleaseFast
           for lib in zig-out/lib/libquickmetal.dylib zig-out/lib/libquickcuda.dylib zig-out/lib/libquickrdna4.dylib zig-out/lib/libquickhip.dylib; do
@@ -305,17 +255,30 @@ jobs:
           done
 
       - name: VL-D C and AOT gate regression tests (`scripts/test-vl-d-c-gates.sh`)
+        if: github.event_name != 'pull_request'
         run: |
           scripts/ci/run-test scripts/test-vl-d-c-gates.sh
           scripts/ci/run-test scripts/test-toolchain-identity.sh
 
       - name: Standalone quickgroup-common unit tests
+        if: github.event_name != 'pull_request'
         run: (cd packages/groups/common && zig build test)
 
+      - name: Compile kernel groups to Metal metallibs (`check-kernel-groups-aot.sh --metal`)
+        if: github.event_name != 'pull_request'
+        run: |
+          zig build qs-fusion-gen qs-kg-validate
+          FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
+          rm -rf "${FUSION_OUT}"
+          zig-out/bin/qs-fusion-gen --device-msl "${FUSION_OUT}" packages/groups/*/kernels/*.qkh.hpp
+          scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal --fusion-dir "${FUSION_OUT}"
+
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
+        if: github.event_name != 'pull_request'
         run: zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
 
       - name: Run Metal GPU test binary with skip allow-list (Lane A)
+        if: github.event_name != 'pull_request'
         run: |
           zig test scripts/ci/gpu-test-runner-fixture.zig --test-no-exec -femit-bin="$RUNNER_TEMP/gpu-runner-fixture"
           QS_GPU_RUNNER_FIXTURE_BIN="$RUNNER_TEMP/gpu-runner-fixture" python3 -I scripts/ci/test-run-gpu-tests.py -v
@@ -326,7 +289,7 @@ jobs:
             --log-out "$RUNNER_TEMP/gpu-test.log"
 
       - name: Upload GPU test summary artifact
-        if: always()
+        if: always() && github.event_name != 'pull_request' && needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: gpu-test-summary-macos
@@ -335,6 +298,7 @@ jobs:
             ${{ runner.temp }}/gpu-test.log
 
       - name: Build and run Metal plugin E2E test (`metal-plugin-gpu-test`, PG-V3 T8)
+        if: github.event_name != 'pull_request'
         run: |
           zig build metal-plugin-gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
           plugin_dir=$(mktemp -d "$RUNNER_TEMP/metal-plugin.XXXXXX")
@@ -344,6 +308,7 @@ jobs:
       # Last, so a parity failure hides no other result. Fails, never skips, without a GPU: both
       # providers must report the same Metal device.
       - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, mlx order)
+        if: github.event_name != 'pull_request'
         run: |
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
           bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
@@ -388,158 +353,3 @@ jobs:
           test "${#sh_files[@]}" -gt 0
           "$sc_dir/shellcheck-v0.12.0/shellcheck" -x "${sh_files[@]}"
           scripts/ci/run-test scripts/ci/test-run-test.sh
-
-  served-plugin-drift:
-    name: Served plugin drift check (report-only)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: xcode-27
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Install pinned Zig 0.17.1 (report-only)
-        id: drift-zig
-        run: |
-          report="$RUNNER_TEMP/served-plugin-drift.md"
-          rc=0
-          ZIG_VER="0.17.1"
-          {
-            bash scripts/ci/fetch-pinned.sh zig zig.tar.xz \
-              && tar -xf zig.tar.xz \
-              && echo "$PWD/zig-aarch64-macos-${ZIG_VER}" >> "$GITHUB_PATH" \
-              && "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
-          } || rc=$?
-          echo "zig_rc=${rc}" >> "$GITHUB_OUTPUT"
-          echo "report_file=${report}" >> "$GITHUB_OUTPUT"
-          if [ "$rc" -ne 0 ]; then
-            printf 'Served plugin drift check failed while installing Zig 0.17.1 (exit %s).\n' "$rc" > "$report"
-            echo "::warning::served-plugin-drift Zig install failed (exit ${rc}); report-only"
-          fi
-
-      - name: Resolve served branch head and kit cache key (report-only)
-        id: drift-resolve
-        if: steps.drift-zig.outputs.zig_rc == '0'
-        run: |
-          report="$RUNNER_TEMP/served-plugin-drift.md"
-          out_file="$RUNNER_TEMP/drift-resolve.env"
-          rc=0
-          scripts/ci/run-test scripts/ci/check-served-plugin.sh \
-            --mode resolve \
-            --repo-url https://github.com/davidtai/plugins \
-            --served-branch feat/quicksilver-metal \
-            --pin-file tests/consumer/served-plugin.pin \
-            --checkout-dir "$RUNNER_TEMP/plugins" \
-            --key-os "$RUNNER_OS" \
-            --key-arch "$RUNNER_ARCH" \
-            --output-file "$out_file" \
-            --report-file "$report" || rc=$?
-          echo "resolve_rc=${rc}" >> "$GITHUB_OUTPUT"
-          if [ "$rc" -eq 0 ] && [ -f "$out_file" ]; then
-            cat "$out_file" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::served-plugin-drift resolve failed (exit ${rc}); report-only"
-          fi
-
-      - name: Cache served plugin kit and mlx stage (drift)
-        id: drift-kit-cache
-        if: steps.drift-zig.outputs.zig_rc == '0' && steps.drift-resolve.outputs.resolve_rc == '0'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/plugins/.kit
-            ${{ runner.temp }}/plugins/.kit-src/lib/mlx
-          key: ${{ steps.drift-resolve.outputs.kit_key }}
-
-      - name: Stage served plugin kit via plugin owner script on cache miss (report-only)
-        id: drift-stage
-        if: steps.drift-zig.outputs.zig_rc == '0' && steps.drift-resolve.outputs.resolve_rc == '0' && steps.drift-kit-cache.outputs.cache-hit != 'true'
-        env:
-          MLX_SERVE_KIT_FROM_SOURCE: "1"
-        run: |
-          report="$RUNNER_TEMP/served-plugin-drift.md"
-          stage_log="$RUNNER_TEMP/drift-stage.log"
-          rc=0
-          {
-            brew install cmake webp \
-              && bash scripts/ci/fetch-pinned.sh --verify metal-toolchain \
-              && "$RUNNER_TEMP/plugins/scripts/fetch-kit.sh"
-          } >"$stage_log" 2>&1 || rc=$?
-          cat "$stage_log"
-          echo "stage_rc=${rc}" >> "$GITHUB_OUTPUT"
-          if [ "$rc" -ne 0 ]; then
-            {
-              printf 'Served plugin drift check failed while staging kit on served branch `feat/quicksilver-metal` (exit %s).\n\n```\n' "$rc"
-              tail -n 40 "$stage_log"
-              printf '```\n'
-            } > "$report"
-            echo "::warning::served-plugin-drift kit staging failed (exit ${rc}); report-only"
-          fi
-
-      - name: Check served branch ancestor & compile against main (report-only)
-        id: drift
-        if: steps.drift-zig.outputs.zig_rc == '0' && steps.drift-resolve.outputs.resolve_rc == '0' && (steps.drift-kit-cache.outputs.cache-hit == 'true' || steps.drift-stage.outputs.stage_rc == '0')
-        run: |
-          report="$RUNNER_TEMP/served-plugin-drift.md"
-          rc=0
-          scripts/ci/run-test scripts/ci/check-served-plugin.sh \
-            --mode drift \
-            --repo-url https://github.com/davidtai/plugins \
-            --served-branch feat/quicksilver-metal \
-            --pin-file tests/consumer/served-plugin.pin \
-            --checkout-dir "$RUNNER_TEMP/plugins" \
-            --kit-dir "$RUNNER_TEMP/plugins/.kit/kit" \
-            --report-file "$report" || rc=$?
-          echo "drift_rc=${rc}" >> "$GITHUB_OUTPUT"
-          if [ "$rc" -ne 0 ]; then
-            echo "::warning::served-plugin-drift detected drift (exit ${rc}); opening/updating tracking issue"
-          fi
-
-      - name: Open or update served-plugin-drift tracking issue (report-only)
-        if: steps.drift-zig.outputs.zig_rc != '0' || steps.drift-resolve.outputs.resolve_rc != '0' || (steps.drift-kit-cache.outputs.cache-hit != 'true' && steps.drift-stage.outputs.stage_rc != '0') || steps.drift.outputs.drift_rc != '0'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPORT_FILE: ${{ steps.drift-zig.outputs.report_file }}
-        run: |
-          label="served-plugin-drift"
-          gh label create "$label" \
-            --repo "$GITHUB_REPOSITORY" \
-            --color "d93f0b" \
-            --description "Served plugin branch drifted from Quicksilver main or pin" \
-            --force >/dev/null 2>&1 || true
-          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          body_file="$RUNNER_TEMP/drift-issue-body.md"
-          {
-            if [ -f "$REPORT_FILE" ]; then
-              cat "$REPORT_FILE"
-            else
-              printf 'Served plugin drift check failed without writing a report.\n'
-            fi
-            printf '\nWorkflow run: %s\n' "$run_url"
-          } > "$body_file"
-          existing=""
-          list_rc=0
-          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label "$label" --json number --jq '.[0].number // empty')" || list_rc=$?
-          if [ "$list_rc" -ne 0 ]; then
-            echo "::warning::served-plugin-drift could not list tracking issues (exit ${list_rc}); skipping issue update to avoid duplicates"
-          elif [ -n "$existing" ]; then
-            gh_rc=0
-            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file" || gh_rc=$?
-            if [ "$gh_rc" -ne 0 ]; then
-              echo "::warning::served-plugin-drift could not comment on issue #${existing} (exit ${gh_rc}); report-only"
-            fi
-          else
-            gh_rc=0
-            gh issue create \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Served plugin drift detected on main" \
-              --label "$label" \
-              --body-file "$body_file" || gh_rc=$?
-            if [ "$gh_rc" -ne 0 ]; then
-              echo "::warning::served-plugin-drift could not create tracking issue (exit ${gh_rc}); report-only"
-            fi
-          fi

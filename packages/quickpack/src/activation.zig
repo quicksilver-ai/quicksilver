@@ -71,9 +71,8 @@ pub fn exchange(from: [:0]const u8, to: [:0]const u8) !void {
     switch (builtin.os.tag) {
         .macos => if (renamex_np(from.ptr, to.ptr, 2) != 0) return error.SwapFailed,
         .linux => {
-            const linux = std.os.linux;
             const cwd: usize = @bitCast(@as(isize, std.posix.AT.FDCWD));
-            if (linux.syscall5(.renameat2, cwd, @intFromPtr(from.ptr), cwd, @intFromPtr(to.ptr), 2) != 0)
+            if (std.os.linux.syscall5(.renameat2, cwd, @intFromPtr(from.ptr), cwd, @intFromPtr(to.ptr), 2) != 0)
                 return error.SwapFailed;
         },
         else => return error.UnsupportedPlatform,

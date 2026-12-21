@@ -24,13 +24,12 @@ pub const MAX_DIMS: usize = 8;
 pub const MAX_METAL_BUFFERS: usize = 31;
 pub const index_limit: u64 = std.math.maxInt(u32);
 
-/// Single owner of custom-kernel writable-input bitmask testing.
+/// Single owner of custom-kernel writable-input bitmask testing (#875).
 /// - `write_in_mask == 0`: strictly read-only inputs (all slots return `false`).
-/// - `write_in_mask == 0xFFFF_FFFF`: conservative all-inputs-writable sentinel (all slots return `true`).
-/// - Otherwise: bit `slot` (`0 <= slot < MAX_METAL_BUFFERS`) selects whether input `slot` is mutated.
+/// - Bit `slot` (`0 <= slot < MAX_METAL_BUFFERS`) selects whether input `slot` may be mutated.
+/// - Slots `>= MAX_METAL_BUFFERS` (including bit 31) always return `false` (no sentinel value).
 pub inline fn isWriteInputSlot(write_in_mask: u32, slot: usize) bool {
-    if (write_in_mask == 0) return false;
-    if (slot >= MAX_METAL_BUFFERS) return write_in_mask == 0xFFFF_FFFF;
+    if (write_in_mask == 0 or slot >= MAX_METAL_BUFFERS) return false;
     return ((write_in_mask >> @as(u5, @intCast(slot))) & 1) != 0;
 }
 
@@ -548,8 +547,11 @@ pub fn checkStridedAccess(
     }
 }
 
-/// Checked element count (`<= index_limit`), failing closed on negative dims or overflow.
-pub fn checkedElemCount(f: ArgFacts) Error!u64 {
+/// Checked element count (`<= max_elems`), failing closed on negative dims or `u64` overflow.
+/// Individual dimensions are statically bounded to `i32` by `ArgFacts.shape` (matching 32-bit
+/// `const constant int*` kernel shape buffers).
+pub fn checkedElemCountWithLimit(f: ArgFacts, max_elems: u64) Error!u64 {
+    comptime std.debug.assert(@TypeOf(f.shape[0]) == i32);
     if (f.ndim > MAX_DIMS) return Error.InvalidShape;
     for (0..f.ndim) |i| {
         if (f.shape[i] < 0) return Error.InvalidShape;
@@ -558,8 +560,13 @@ pub fn checkedElemCount(f: ArgFacts) Error!u64 {
     for (0..f.ndim) |i| {
         elems = std.math.mul(u64, elems, @intCast(f.shape[i])) catch return Error.InvalidShape;
     }
-    if (elems > index_limit) return Error.InvalidShape;
+    if (elems > max_elems) return Error.InvalidShape;
     return elems;
+}
+
+/// Checked element count (`<= index_limit`), failing closed on negative dims or overflow.
+pub fn checkedElemCount(f: ArgFacts) Error!u64 {
+    return checkedElemCountWithLimit(f, index_limit);
 }
 
 /// Computes the narrowest `Layout` satisfied by `f` without wrapping arithmetic.
@@ -596,11 +603,11 @@ pub fn layoutOf(f: ArgFacts) Error!Layout {
     return .strided;
 }
 
-/// Computes checked element count (`<= index_limit`) and strided byte span `[byte_lo, byte_hi)`.
-/// Refuses negative dimensions, element count overflow or `> index_limit`, negative span low end,
+/// Computes checked element count (`<= max_elems`) and strided byte span `[byte_lo, byte_hi)`.
+/// Refuses negative dimensions, element count overflow or `> max_elems`, negative span low end,
 /// and byte offset overflow past `maxInt(u64)`.
-pub fn computeSpan(f: ArgFacts) Error!Span {
-    const elems = try checkedElemCount(f);
+pub fn computeSpanWithLimit(f: ArgFacts, max_elems: u64) Error!Span {
+    const elems = try checkedElemCountWithLimit(f, max_elems);
     if (elems == 0) {
         return .{
             .elems = 0,
@@ -634,6 +641,13 @@ pub fn computeSpan(f: ArgFacts) Error!Span {
         .byte_lo = @intCast(lo_i128),
         .byte_hi = @intCast(hi_i128),
     };
+}
+
+/// Computes checked element count (`<= index_limit`) and strided byte span `[byte_lo, byte_hi)`.
+/// Refuses negative dimensions, element count overflow or `> index_limit`, negative span low end,
+/// and byte offset overflow past `maxInt(u64)`.
+pub fn computeSpan(f: ArgFacts) Error!Span {
+    return computeSpanWithLimit(f, index_limit);
 }
 
 /// Conservative strided byte-interval overlap test over two validated spans.
@@ -842,7 +856,6 @@ pub fn validate(
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
 
-const testing = std.testing;
 
 fn makeFacts(
     dtype: DType,
@@ -876,88 +889,88 @@ fn makeFacts(
 }
 
 test "op_contract: enum round-trips, OperandRole buffer_wo = 7, and DTypeSet masks fail closed" {
-    try testing.expectEqual(@as(u8, 0), @backingInt(OperandRole.none));
-    try testing.expectEqual(@as(u8, 1), @backingInt(OperandRole.buffer_ro));
-    try testing.expectEqual(@as(u8, 2), @backingInt(OperandRole.buffer_rw));
-    try testing.expectEqual(@as(u8, 3), @backingInt(OperandRole.scalar_u32));
-    try testing.expectEqual(@as(u8, 4), @backingInt(OperandRole.scalar_i32));
-    try testing.expectEqual(@as(u8, 5), @backingInt(OperandRole.scalar_f32));
-    try testing.expectEqual(@as(u8, 6), @backingInt(OperandRole.scalar_u64));
-    try testing.expectEqual(@as(u8, 7), @backingInt(OperandRole.buffer_wo));
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(OperandRole.none));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(OperandRole.buffer_ro));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(OperandRole.buffer_rw));
+    try std.testing.expectEqual(@as(u8, 3), @backingInt(OperandRole.scalar_u32));
+    try std.testing.expectEqual(@as(u8, 4), @backingInt(OperandRole.scalar_i32));
+    try std.testing.expectEqual(@as(u8, 5), @backingInt(OperandRole.scalar_f32));
+    try std.testing.expectEqual(@as(u8, 6), @backingInt(OperandRole.scalar_u64));
+    try std.testing.expectEqual(@as(u8, 7), @backingInt(OperandRole.buffer_wo));
 
-    try testing.expect(OperandRole.buffer_ro.isBuffer());
-    try testing.expect(!OperandRole.buffer_ro.isWritten());
-    try testing.expect(OperandRole.buffer_rw.isBuffer());
-    try testing.expect(OperandRole.buffer_rw.isWritten());
-    try testing.expect(OperandRole.buffer_wo.isBuffer());
-    try testing.expect(OperandRole.buffer_wo.isWritten());
-    try testing.expect(!OperandRole.scalar_u64.isBuffer());
-    try testing.expect(OperandRole.scalar_u64.isScalar());
+    try std.testing.expect(OperandRole.buffer_ro.isBuffer());
+    try std.testing.expect(!OperandRole.buffer_ro.isWritten());
+    try std.testing.expect(OperandRole.buffer_rw.isBuffer());
+    try std.testing.expect(OperandRole.buffer_rw.isWritten());
+    try std.testing.expect(OperandRole.buffer_wo.isBuffer());
+    try std.testing.expect(OperandRole.buffer_wo.isWritten());
+    try std.testing.expect(!OperandRole.scalar_u64.isBuffer());
+    try std.testing.expect(OperandRole.scalar_u64.isScalar());
 
-    try testing.expectEqual(OperandRole.buffer_wo, try OperandRole.fromInt(7));
-    try testing.expectError(ParseError.UnknownEnumValue, OperandRole.fromInt(8));
-    try testing.expectEqual(DType.bfloat16, try DType.fromInt(11));
-    try testing.expectError(ParseError.UnknownEnumValue, DType.fromInt(12));
-    try testing.expectEqual(Layout.strided, try Layout.fromInt(2));
-    try testing.expectError(ParseError.UnknownEnumValue, Layout.fromInt(3));
-    try testing.expectEqual(Extent.at_least, try Extent.fromInt(1));
-    try testing.expectError(ParseError.UnknownEnumValue, Extent.fromInt(2));
+    try std.testing.expectEqual(OperandRole.buffer_wo, try OperandRole.fromInt(7));
+    try std.testing.expectError(ParseError.UnknownEnumValue, OperandRole.fromInt(8));
+    try std.testing.expectEqual(DType.bfloat16, try DType.fromInt(11));
+    try std.testing.expectError(ParseError.UnknownEnumValue, DType.fromInt(12));
+    try std.testing.expectEqual(Layout.strided, try Layout.fromInt(2));
+    try std.testing.expectError(ParseError.UnknownEnumValue, Layout.fromInt(3));
+    try std.testing.expectEqual(Extent.at_least, try Extent.fromInt(1));
+    try std.testing.expectError(ParseError.UnknownEnumValue, Extent.fromInt(2));
 
     const bf = DTypeSet.only(.bfloat16);
-    try testing.expect(bf.contains(.bfloat16));
-    try testing.expect(!bf.contains(.float32));
-    try testing.expect(!bf.isEmpty());
-    try testing.expectEqual(bf, try DTypeSet.fromMask(bf.mask));
-    try testing.expectError(ParseError.UnknownEnumValue, DTypeSet.fromMask(@as(u32, 1) << 12));
+    try std.testing.expect(bf.contains(.bfloat16));
+    try std.testing.expect(!bf.contains(.float32));
+    try std.testing.expect(!bf.isEmpty());
+    try std.testing.expectEqual(bf, try DTypeSet.fromMask(bf.mask));
+    try std.testing.expectError(ParseError.UnknownEnumValue, DTypeSet.fromMask(@as(u32, 1) << 12));
 
     // Pin byteSize and mslName across all 12 canonical DType variants.
-    try testing.expectEqual(@as(usize, 1), DType.bool_.byteSize());
-    try testing.expectEqual(@as(usize, 1), DType.uint8.byteSize());
-    try testing.expectEqual(@as(usize, 2), DType.uint16.byteSize());
-    try testing.expectEqual(@as(usize, 4), DType.uint32.byteSize());
-    try testing.expectEqual(@as(usize, 8), DType.uint64.byteSize());
-    try testing.expectEqual(@as(usize, 1), DType.int8.byteSize());
-    try testing.expectEqual(@as(usize, 2), DType.int16.byteSize());
-    try testing.expectEqual(@as(usize, 4), DType.int32.byteSize());
-    try testing.expectEqual(@as(usize, 8), DType.int64.byteSize());
-    try testing.expectEqual(@as(usize, 2), DType.float16.byteSize());
-    try testing.expectEqual(@as(usize, 4), DType.float32.byteSize());
-    try testing.expectEqual(@as(usize, 2), DType.bfloat16.byteSize());
-    try testing.expectEqualStrings("bfloat16_t", DType.bfloat16.mslName());
-    try testing.expectEqualStrings("half", DType.float16.mslName());
-    try testing.expectEqualStrings("float", DType.float32.mslName());
+    try std.testing.expectEqual(@as(usize, 1), DType.bool_.byteSize());
+    try std.testing.expectEqual(@as(usize, 1), DType.uint8.byteSize());
+    try std.testing.expectEqual(@as(usize, 2), DType.uint16.byteSize());
+    try std.testing.expectEqual(@as(usize, 4), DType.uint32.byteSize());
+    try std.testing.expectEqual(@as(usize, 8), DType.uint64.byteSize());
+    try std.testing.expectEqual(@as(usize, 1), DType.int8.byteSize());
+    try std.testing.expectEqual(@as(usize, 2), DType.int16.byteSize());
+    try std.testing.expectEqual(@as(usize, 4), DType.int32.byteSize());
+    try std.testing.expectEqual(@as(usize, 8), DType.int64.byteSize());
+    try std.testing.expectEqual(@as(usize, 2), DType.float16.byteSize());
+    try std.testing.expectEqual(@as(usize, 4), DType.float32.byteSize());
+    try std.testing.expectEqual(@as(usize, 2), DType.bfloat16.byteSize());
+    try std.testing.expectEqualStrings("bfloat16_t", DType.bfloat16.mslName());
+    try std.testing.expectEqualStrings("half", DType.float16.mslName());
+    try std.testing.expectEqualStrings("float", DType.float32.mslName());
 }
 
 test "op_contract: layoutOf, computeSpan, negative strides, overflow, and overlaps" {
     // Row-contiguous, inner-unit, strided classification.
     const rc = makeFacts(.bfloat16, &.{ 4, 8 }, null, 0x1000, 0);
-    try testing.expectEqual(Layout.row_contiguous, try layoutOf(rc));
-    try testing.expect(Layout.row_contiguous.satisfies(.row_contiguous));
-    try testing.expect(Layout.row_contiguous.satisfies(.inner_unit));
-    try testing.expect(Layout.row_contiguous.satisfies(.strided));
+    try std.testing.expectEqual(Layout.row_contiguous, try layoutOf(rc));
+    try std.testing.expect(Layout.row_contiguous.satisfies(.row_contiguous));
+    try std.testing.expect(Layout.row_contiguous.satisfies(.inner_unit));
+    try std.testing.expect(Layout.row_contiguous.satisfies(.strided));
 
     const iu = makeFacts(.bfloat16, &.{ 4, 8 }, &.{ 16, 1 }, 0x1000, 0);
-    try testing.expectEqual(Layout.inner_unit, try layoutOf(iu));
-    try testing.expect(!Layout.inner_unit.satisfies(.row_contiguous));
-    try testing.expect(Layout.inner_unit.satisfies(.inner_unit));
-    try testing.expect(Layout.inner_unit.satisfies(.strided));
+    try std.testing.expectEqual(Layout.inner_unit, try layoutOf(iu));
+    try std.testing.expect(!Layout.inner_unit.satisfies(.row_contiguous));
+    try std.testing.expect(Layout.inner_unit.satisfies(.inner_unit));
+    try std.testing.expect(Layout.inner_unit.satisfies(.strided));
 
     const st = makeFacts(.bfloat16, &.{ 4, 8 }, &.{ 16, 2 }, 0x1000, 0);
-    try testing.expectEqual(Layout.strided, try layoutOf(st));
-    try testing.expect(!Layout.strided.satisfies(.inner_unit));
-    try testing.expect(Layout.strided.satisfies(.strided));
+    try std.testing.expectEqual(Layout.strided, try layoutOf(st));
+    try std.testing.expect(!Layout.strided.satisfies(.inner_unit));
+    try std.testing.expect(Layout.strided.satisfies(.strided));
 
     // Negative outer stride is not inner_unit.
     const neg_outer = makeFacts(.bfloat16, &.{ 4, 8 }, &.{ -8, 1 }, 0x1000, 64);
-    try testing.expectEqual(Layout.strided, try layoutOf(neg_outer));
+    try std.testing.expectEqual(Layout.strided, try layoutOf(neg_outer));
 
     // Shape-1 dimensions ignore arbitrary odd strides for row_contiguous classification.
     const unit_mid = makeFacts(.bfloat16, &.{ 2, 1, 4 }, &.{ 4, 999, 1 }, 0x1000, 0);
-    try testing.expectEqual(Layout.row_contiguous, try layoutOf(unit_mid));
+    try std.testing.expectEqual(Layout.row_contiguous, try layoutOf(unit_mid));
     const unit_outer = makeFacts(.bfloat16, &.{ 1, 4 }, &.{ 77, 1 }, 0x1000, 0);
-    try testing.expectEqual(Layout.row_contiguous, try layoutOf(unit_outer));
+    try std.testing.expectEqual(Layout.row_contiguous, try layoutOf(unit_outer));
     const unit_inner = makeFacts(.bfloat16, &.{ 4, 1 }, &.{ 1, 55 }, 0x1000, 0);
-    try testing.expectEqual(Layout.row_contiguous, try layoutOf(unit_inner));
+    try std.testing.expectEqual(Layout.row_contiguous, try layoutOf(unit_inner));
 
     // Shape product overflowing i64 must be refused (kills wrapping *%= mutant where 2^90 wraps to 0).
     const i64_overflow_wrap_match = makeFacts(
@@ -967,7 +980,7 @@ test "op_contract: layoutOf, computeSpan, negative strides, overflow, and overla
         0x1000,
         0,
     );
-    try testing.expectError(Error.InvalidShape, layoutOf(i64_overflow_wrap_match));
+    try std.testing.expectError(Error.InvalidShape, layoutOf(i64_overflow_wrap_match));
     const i64_overflow_strided = makeFacts(
         .bfloat16,
         &.{ 1 << 30, 1 << 30, 1 << 30 },
@@ -975,53 +988,53 @@ test "op_contract: layoutOf, computeSpan, negative strides, overflow, and overla
         0x1000,
         0,
     );
-    try testing.expectError(Error.InvalidShape, layoutOf(i64_overflow_strided));
+    try std.testing.expectError(Error.InvalidShape, layoutOf(i64_overflow_strided));
 
     // Verify every DType enum tag stays < 32 and maps to a unique power-of-two bit.
     var seen_bits: u32 = 0;
     for (std.enums.values(DType)) |dt| {
-        try testing.expect(@backingInt(dt) < 32);
+        try std.testing.expect(@backingInt(dt) < 32);
         const b = dt.bit();
-        try testing.expectEqual(@as(u32, 1) << @as(u5, @intCast(@backingInt(dt))), b);
-        try testing.expectEqual(@as(u32, 0), seen_bits & b);
+        try std.testing.expectEqual(@as(u32, 1) << @as(u5, @intCast(@backingInt(dt))), b);
+        try std.testing.expectEqual(@as(u32, 0), seen_bits & b);
         seen_bits |= b;
     }
 
     // Negative dim and ndim > MAX_DIMS fail closed.
-    try testing.expectError(Error.InvalidShape, layoutOf(makeFacts(.bfloat16, &.{ 4, -1 }, null, 0x1000, 0)));
+    try std.testing.expectError(Error.InvalidShape, layoutOf(makeFacts(.bfloat16, &.{ 4, -1 }, null, 0x1000, 0)));
     var bad_ndim = rc;
     bad_ndim.ndim = MAX_DIMS + 1;
-    try testing.expectError(Error.InvalidShape, layoutOf(bad_ndim));
-    try testing.expectError(Error.InvalidShape, computeSpan(bad_ndim));
+    try std.testing.expectError(Error.InvalidShape, layoutOf(bad_ndim));
+    try std.testing.expectError(Error.InvalidShape, computeSpan(bad_ndim));
 
     // Span checks: normal, strided, flipped negative stride, underflow < 0, overflow > maxInt(u64), elems > index_limit.
     const sp_rc = try computeSpan(rc);
-    try testing.expectEqual(@as(u64, 32), sp_rc.elems);
-    try testing.expectEqual(@as(u64, 0), sp_rc.byte_lo);
-    try testing.expectEqual(@as(u64, 64), sp_rc.byte_hi);
+    try std.testing.expectEqual(@as(u64, 32), sp_rc.elems);
+    try std.testing.expectEqual(@as(u64, 0), sp_rc.byte_lo);
+    try std.testing.expectEqual(@as(u64, 64), sp_rc.byte_hi);
 
     const flipped_ok = makeFacts(.bfloat16, &.{4}, &.{-1}, 0x1000, 6);
     const sp_flip = try computeSpan(flipped_ok);
-    try testing.expectEqual(@as(u64, 0), sp_flip.byte_lo);
-    try testing.expectEqual(@as(u64, 8), sp_flip.byte_hi);
+    try std.testing.expectEqual(@as(u64, 0), sp_flip.byte_lo);
+    try std.testing.expectEqual(@as(u64, 8), sp_flip.byte_hi);
 
     const flipped_underflow = makeFacts(.bfloat16, &.{4}, &.{-1}, 0x1000, 4);
-    try testing.expectError(Error.InvalidShape, computeSpan(flipped_underflow));
+    try std.testing.expectError(Error.InvalidShape, computeSpan(flipped_underflow));
 
     const huge_offset = makeFacts(.bfloat16, &.{2}, &.{std.math.maxInt(i64)}, 0x1000, std.math.maxInt(u64) - 2);
-    try testing.expectError(Error.InvalidShape, computeSpan(huge_offset));
+    try std.testing.expectError(Error.InvalidShape, computeSpan(huge_offset));
 
     const over_limit = makeFacts(.uint8, &.{ 65536, 65536 }, null, 0x1000, 0);
-    try testing.expectError(Error.InvalidShape, computeSpan(over_limit));
+    try std.testing.expectError(Error.InvalidShape, computeSpan(over_limit));
 
     // Conservative strided overlap: interleaved views on one buffer overlap; disjoint slices do not.
     const col0 = makeFacts(.bfloat16, &.{4}, &.{2}, 0x1000, 0); // [0, 14)
     const col1 = makeFacts(.bfloat16, &.{4}, &.{2}, 0x1000, 2); // [2, 16)
     const disjoint = makeFacts(.bfloat16, &.{4}, &.{2}, 0x1000, 14); // [14, 28)
     const other_buf = makeFacts(.bfloat16, &.{4}, &.{2}, 0x2000, 0);
-    try testing.expect(try overlaps(col0, col1));
-    try testing.expect(!try overlaps(col0, disjoint));
-    try testing.expect(!try overlaps(col0, other_buf));
+    try std.testing.expect(try overlaps(col0, col1));
+    try std.testing.expect(!try overlaps(col0, disjoint));
+    try std.testing.expect(!try overlaps(col0, other_buf));
 }
 
 test "op_contract: validate checks all 7 steps in exact order, per-route LayoutCap, and buffer_wo alias rules" {
@@ -1100,22 +1113,22 @@ test "op_contract: validate checks all 7 steps in exact order, per-route LayoutC
 
     // Happy path returns checked route, dims, and a ticket authorizing only that route's kernels.
     const ok = try validate(&contract, .contig_only, &base, {});
-    try testing.expectEqual(Route.contig_only, ok.route);
-    try testing.expectEqual(@as(u32, 4), ok.dims.n);
+    try std.testing.expectEqual(Route.contig_only, ok.route);
+    try std.testing.expectEqual(@as(u32, 4), ok.dims.n);
     try checkBind(ok.ticket(), kernelId("k_contig"));
-    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(ok.ticket(), kernelId("k_stride_a")));
-    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(ok.ticket(), 0));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(ok.ticket(), kernelId("k_stride_a")));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(ok.ticket(), 0));
 
     // Step 1: missing required arg fails; missing optional w succeeds.
     {
         var f = base;
         f.set(.wo, null);
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
     }
     {
         var f = base;
         f.set(.x, null);
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
     }
     {
         var f = base;
@@ -1131,44 +1144,44 @@ test "op_contract: validate checks all 7 steps in exact order, per-route LayoutC
             .rw = makeFacts(.int32, &.{ 2, 4 }, null, 0x3000, 0),
             .wo = makeFacts(.int32, &.{ 2, 4 }, null, 0x4000, 0),
         });
-        try testing.expectError(Error.InvalidDType, validate(&contract, .contig_only, &all_i32, {}));
+        try std.testing.expectError(Error.InvalidDType, validate(&contract, .contig_only, &all_i32, {}));
     }
     // Step 2 precedence: wrong dtype + bad rank must return InvalidDType (not InvalidShape).
     {
         var f = base;
         f.set(.x, makeFacts(.int32, &.{}, null, 0x1000, 0));
-        try testing.expectError(Error.InvalidDType, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidDType, validate(&contract, .contig_only, &f, {}));
     }
     // dtype_as mismatch returns InvalidDType.
     {
         var f = base;
         f.set(.w, makeFacts(.float32, &.{4}, null, 0x2000, 0));
-        try testing.expectError(Error.InvalidDType, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidDType, validate(&contract, .contig_only, &f, {}));
     }
 
     // Step 3: per-route LayoutCap refuses strided x on contig_only, accepts on stride_ok.
     {
         var f = base;
         f.set(.x, makeFacts(.bfloat16, &.{ 2, 4 }, &.{ 8, 2 }, 0x1000, 0));
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
         const ok_s = try validate(&contract, .stride_ok, &f, {});
-        try testing.expectEqual(Route.stride_ok, ok_s.route);
+        try std.testing.expectEqual(Route.stride_ok, ok_s.route);
     }
 
     // Step 6: at_least refuses short, accepts larger; exact refuses both short and larger.
     {
         var f = base;
         f.set(.w, makeFacts(.bfloat16, &.{3}, null, 0x2000, 0));
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
         f.set(.w, makeFacts(.bfloat16, &.{6}, null, 0x2000, 0));
         _ = try validate(&contract, .contig_only, &f, {});
     }
     {
         var f = base;
         f.set(.wo, makeFacts(.bfloat16, &.{ 2, 5 }, null, 0x4000, 0));
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
         f.set(.wo, makeFacts(.bfloat16, &.{ 2, 3 }, null, 0x4000, 0));
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
     }
 
     // Step 7: buffer_rw exact in-place with x allowed; partial overlap, reshaped view, wrong strides,
@@ -1181,38 +1194,38 @@ test "op_contract: validate checks all 7 steps in exact order, per-route LayoutC
     {
         var f = base;
         f.set(.rw, makeFacts(.bfloat16, &.{ 4, 2 }, null, 0x1000, 0)); // same bytes & offset, different shape
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
     }
     {
         var f = base;
         f.set(.rw, makeFacts(.bfloat16, &.{8}, null, 0x1000, 0)); // same bytes & offset, different ndim
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
     }
     {
         var f = base;
         f.set(.x, makeFacts(.bfloat16, &.{ 2, 4 }, &.{ 8, 1 }, 0x1000, 0));
         f.set(.rw, makeFacts(.bfloat16, &.{ 2, 4 }, &.{ 4, 1 }, 0x1000, 0)); // different strides
-        try testing.expectError(Error.InvalidShape, validate(&contract, .stride_ok, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .stride_ok, &f, {}));
     }
     {
         var f = base;
         f.set(.rw, makeFacts(.bfloat16, &.{ 2, 4 }, null, 0x1000, 2)); // partial overlap with x
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
     }
     {
         var f = base;
         f.set(.rw, makeFacts(.bfloat16, &.{ 2, 4 }, null, 0x2000, 0)); // overlaps w (not in_place_with)
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
     }
     {
         var f = base;
         f.set(.wo, base.get(.x).?); // buffer_wo overlaps x -> refused
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
     }
     {
         var f = base;
         f.set(.wo, base.get(.rw).?); // buffer_wo overlaps rw -> refused
-        try testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
+        try std.testing.expectError(Error.InvalidShape, validate(&contract, .contig_only, &f, {}));
     }
 }
 
@@ -1248,10 +1261,10 @@ test "op_contract: Rank max bound and 3x3 LayoutCap matrix (row_contiguous, inne
     };
 
     // Rank bounds: 1 refused (< min), 2 and 3 accepted, 4 refused (> max).
-    try testing.expectError(Error.InvalidShape, validate(&contract, .st, &Facts(Arg).init(.{ .x = makeFacts(.bfloat16, &.{4}, null, 0x1000, 0) }), {}));
+    try std.testing.expectError(Error.InvalidShape, validate(&contract, .st, &Facts(Arg).init(.{ .x = makeFacts(.bfloat16, &.{4}, null, 0x1000, 0) }), {}));
     _ = try validate(&contract, .rc, &Facts(Arg).init(.{ .x = makeFacts(.bfloat16, &.{ 2, 4 }, null, 0x1000, 0) }), {});
     _ = try validate(&contract, .rc, &Facts(Arg).init(.{ .x = makeFacts(.bfloat16, &.{ 2, 3, 4 }, null, 0x1000, 0) }), {});
-    try testing.expectError(Error.InvalidShape, validate(&contract, .st, &Facts(Arg).init(.{ .x = makeFacts(.bfloat16, &.{ 1, 2, 3, 4 }, null, 0x1000, 0) }), {}));
+    try std.testing.expectError(Error.InvalidShape, validate(&contract, .st, &Facts(Arg).init(.{ .x = makeFacts(.bfloat16, &.{ 1, 2, 3, 4 }, null, 0x1000, 0) }), {}));
 
     // Full 3x3 LayoutCap matrix: actual x route cap.
     const f_rc = Facts(Arg).init(.{ .x = makeFacts(.bfloat16, &.{ 2, 4 }, &.{ 4, 1 }, 0x1000, 0) });
@@ -1262,19 +1275,19 @@ test "op_contract: Rank max bound and 3x3 LayoutCap matrix (row_contiguous, inne
     _ = try validate(&contract, .iu, &f_rc, {});
     _ = try validate(&contract, .st, &f_rc, {});
 
-    try testing.expectError(Error.InvalidShape, validate(&contract, .rc, &f_iu, {}));
+    try std.testing.expectError(Error.InvalidShape, validate(&contract, .rc, &f_iu, {}));
     _ = try validate(&contract, .iu, &f_iu, {});
     _ = try validate(&contract, .st, &f_iu, {});
 
-    try testing.expectError(Error.InvalidShape, validate(&contract, .rc, &f_st, {}));
-    try testing.expectError(Error.InvalidShape, validate(&contract, .iu, &f_st, {}));
+    try std.testing.expectError(Error.InvalidShape, validate(&contract, .rc, &f_st, {}));
+    try std.testing.expectError(Error.InvalidShape, validate(&contract, .iu, &f_st, {}));
     _ = try validate(&contract, .st, &f_st, {});
 }
 
 test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search, and mints" {
-    try testing.expectEqual(@as(u64, 0), kernelId(""));
-    try testing.expect(kernelId("k_alpha") != 0);
-    try testing.expect(kernelId("k_alpha") != kernelId("k_beta"));
+    try std.testing.expectEqual(@as(u64, 0), kernelId(""));
+    try std.testing.expect(kernelId("k_alpha") != 0);
+    try std.testing.expect(kernelId("k_alpha") != kernelId("k_beta"));
 
     // Multi-kernel route (simulating GEMM 10-variant list): sorted ascending and every member passes.
     const names = [_][:0]const u8{
@@ -1282,22 +1295,22 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
         "gemm_v5", "gemm_v2", "gemm_v8", "gemm_v4", "gemm_v6",
     };
     const ids = comptime comptimeKernelIds(&names);
-    try testing.expectEqual(names.len, ids.len);
+    try std.testing.expectEqual(names.len, ids.len);
     for (1..ids.len) |i| {
-        try testing.expect(ids[i - 1] < ids[i]);
+        try std.testing.expect(ids[i - 1] < ids[i]);
     }
     const t: DispatchTicket = .{ .dispatch_ticket_kernels = ids };
     for (names) |name| {
         try checkBind(t, kernelId(name));
     }
-    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, 0));
-    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, kernelId("gemm_unlisted")));
-    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, ids[0] - 1));
-    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, ids[ids.len - 1] + 1));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, 0));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, kernelId("gemm_unlisted")));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, ids[0] - 1));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(t, ids[ids.len - 1] + 1));
 
     // Empty slice in ticket fails closed.
     const empty_t: DispatchTicket = .{ .dispatch_ticket_kernels = &.{} };
-    try testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(empty_t, kernelId("gemm_v0")));
+    try std.testing.expectError(DispatchError.UnvalidatedDispatch, checkBind(empty_t, kernelId("gemm_v0")));
 
     // Exempt mints accept any kernel ID (including 0 for synthetic pipelines).
     try checkBind(mintTestTicket(), kernelId("any_kernel"));
@@ -1308,18 +1321,18 @@ test "op_contract: kernelId, comptimeKernelIds sorting, checkBind binary search,
     // Family-level pipelineKernelId maps runtime-generated `qs_ck_*` names to CUSTOM_KERNEL_FAMILY_NAME,
     // leaving static names, bare `qs_ck_`, and empty names distinct.
     const ck_family = kernelId(CUSTOM_KERNEL_FAMILY_NAME);
-    try testing.expect(ck_family != 0);
-    try testing.expectEqual(ck_family, pipelineKernelId("qs_ck_demo_float_float"));
-    try testing.expectEqual(ck_family, pipelineKernelId("qs_ck_a"));
-    try testing.expect(pipelineKernelId("qs_ck_") != ck_family);
-    try testing.expectEqual(kernelId("qs_llm_rmsnorm_residual_bf16"), pipelineKernelId("qs_llm_rmsnorm_residual_bf16"));
-    try testing.expectEqual(@as(u64, 0), pipelineKernelId(""));
+    try std.testing.expect(ck_family != 0);
+    try std.testing.expectEqual(ck_family, pipelineKernelId("qs_ck_demo_float_float"));
+    try std.testing.expectEqual(ck_family, pipelineKernelId("qs_ck_a"));
+    try std.testing.expect(pipelineKernelId("qs_ck_") != ck_family);
+    try std.testing.expectEqual(kernelId("qs_llm_rmsnorm_residual_bf16"), pipelineKernelId("qs_llm_rmsnorm_residual_bf16"));
+    try std.testing.expectEqual(@as(u64, 0), pipelineKernelId(""));
 
     // isByteOffsetAligned checks byte_offset divisibility without caller binops on byte_offset.
-    try testing.expect(isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 0), 2));
-    try testing.expect(isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 6), 2));
-    try testing.expect(!isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 3), 2));
-    try testing.expect(!isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 0), 0));
+    try std.testing.expect(isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 0), 2));
+    try std.testing.expect(isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 6), 2));
+    try std.testing.expect(!isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 3), 2));
+    try std.testing.expect(!isByteOffsetAligned(makeFacts(.bfloat16, &.{4}, null, 0x1000, 0), 0));
 }
 
 test "op_contract: sdpaDims enforces 4D GQA shape relations and checked element counts" {
@@ -1329,31 +1342,31 @@ test "op_contract: sdpaDims enforces 4D GQA shape relations and checked element 
     const o = makeFacts(.bfloat16, &.{ 2, 8, 4, 64 }, null, 0x4000, 0);
 
     const sd = try sdpaDims(q, k, v, o);
-    try testing.expectEqual(@as(u32, 2), sd.B);
-    try testing.expectEqual(@as(u32, 8), sd.HQ);
-    try testing.expectEqual(@as(u32, 2), sd.HKV);
-    try testing.expectEqual(@as(u32, 4), sd.SQ);
-    try testing.expectEqual(@as(u32, 16), sd.SK);
-    try testing.expectEqual(@as(u32, 64), sd.D);
-    try testing.expectEqual(@as(u64, 2 * 8 * 4 * 64), sd.q_elems);
-    try testing.expectEqual(@as(u64, 2 * 2 * 16 * 64), sd.k_elems);
+    try std.testing.expectEqual(@as(u32, 2), sd.B);
+    try std.testing.expectEqual(@as(u32, 8), sd.HQ);
+    try std.testing.expectEqual(@as(u32, 2), sd.HKV);
+    try std.testing.expectEqual(@as(u32, 4), sd.SQ);
+    try std.testing.expectEqual(@as(u32, 16), sd.SK);
+    try std.testing.expectEqual(@as(u32, 64), sd.D);
+    try std.testing.expectEqual(@as(u64, 2 * 8 * 4 * 64), sd.q_elems);
+    try std.testing.expectEqual(@as(u64, 2 * 2 * 16 * 64), sd.k_elems);
 
     // HKV == 0 or HKV does not divide HQ -> InvalidShape.
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 2, 0, 16, 64 }, null, 0x2000, 0), makeFacts(.bfloat16, &.{ 2, 0, 16, 64 }, null, 0x3000, 0), o));
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 2, 3, 16, 64 }, null, 0x2000, 0), makeFacts(.bfloat16, &.{ 2, 3, 16, 64 }, null, 0x3000, 0), o));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 2, 0, 16, 64 }, null, 0x2000, 0), makeFacts(.bfloat16, &.{ 2, 0, 16, 64 }, null, 0x3000, 0), o));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 2, 3, 16, 64 }, null, 0x2000, 0), makeFacts(.bfloat16, &.{ 2, 3, 16, 64 }, null, 0x3000, 0), o));
 
     // Single-clause k/v/o mismatches -> InvalidShape.
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 3, 2, 16, 64 }, null, 0x2000, 0), v, o));
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 2, 2, 16, 32 }, null, 0x2000, 0), v, o));
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 3, 2, 16, 64 }, null, 0x3000, 0), o));
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 2, 4, 16, 64 }, null, 0x3000, 0), o));
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 2, 2, 8, 64 }, null, 0x3000, 0), o));
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 2, 2, 16, 32 }, null, 0x3000, 0), o));
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 3, 8, 4, 64 }, null, 0x4000, 0)));
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 2, 4, 4, 64 }, null, 0x4000, 0)));
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 2, 8, 2, 64 }, null, 0x4000, 0)));
-    try testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 2, 8, 4, 32 }, null, 0x4000, 0)));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 3, 2, 16, 64 }, null, 0x2000, 0), v, o));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, makeFacts(.bfloat16, &.{ 2, 2, 16, 32 }, null, 0x2000, 0), v, o));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 3, 2, 16, 64 }, null, 0x3000, 0), o));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 2, 4, 16, 64 }, null, 0x3000, 0), o));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 2, 2, 8, 64 }, null, 0x3000, 0), o));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, k, makeFacts(.bfloat16, &.{ 2, 2, 16, 32 }, null, 0x3000, 0), o));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 3, 8, 4, 64 }, null, 0x4000, 0)));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 2, 4, 4, 64 }, null, 0x4000, 0)));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 2, 8, 2, 64 }, null, 0x4000, 0)));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(q, k, v, makeFacts(.bfloat16, &.{ 2, 8, 4, 32 }, null, 0x4000, 0)));
 
     // Rank != 4 -> InvalidShape.
-    try testing.expectError(Error.InvalidShape, sdpaDims(makeFacts(.bfloat16, &.{ 8, 4, 64 }, null, 0x1000, 0), k, v, o));
+    try std.testing.expectError(Error.InvalidShape, sdpaDims(makeFacts(.bfloat16, &.{ 8, 4, 64 }, null, 0x1000, 0), k, v, o));
 }

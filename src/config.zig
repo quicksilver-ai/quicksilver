@@ -27,6 +27,10 @@ comptime {
     }
 }
 
+/// Re-export single-owner `qsenv` name and grammar helpers for core tests and callers.
+pub const envName = qsenv.name;
+pub const envGrammarExpected = qsenv.grammarExpected;
+
 fn toTypesMathOrder(m: qsenv.MathOrder) types.MathOrder {
     return switch (m) {
         .fast_lossless => .fast_lossless,
@@ -73,9 +77,9 @@ pub const Memo = struct {
         const formula_raw = cfg.get(.cuda_rms_threads);
         const parsed_formula = cuda_tuning.RmsFormula.parse(formula_raw) catch {
             self.inner.fail(.{
-                .var_name = "QPK_SETTING_CUDA_RMS_THREADS",
+                .var_name = qsenv.name(.cuda_rms_threads),
                 .raw_value = formula_raw,
-                .expected = "<limit>:<threads>,...,max:<threads> (threads in 32..=256, multiple of 32)",
+                .expected = qsenv.grammarExpected(.cuda_rms_threads),
             });
             return types.Error.InvalidEnvValue;
         };
@@ -143,6 +147,12 @@ pub fn snapshot() types.Error!Snapshot {
 pub fn backendSearchPath() types.Error!?[]const u8 {
     const memo = try loadProcessEnv();
     return memo.inner.cfg.get(.backend_path);
+}
+
+/// Pre-object getter for `QUICKSILVER_ENDPOINT`, loading the memo on first use.
+pub fn endpoint() types.Error!?[]const u8 {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.endpoint);
 }
 
 /// Pre-object getter for `QUICKSILVER_MATH_ORDER`, loading the memo on first use.

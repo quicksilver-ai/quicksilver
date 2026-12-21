@@ -1,0 +1,2355 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Host-independent kernel-group invariant checker (`zig build kernel-groups-check`).
+//!
+//! Enforces five invariants across `packages/groups/`:
+//!   - R1: Composable headers (`packages/groups/**/*.qkh.hpp`) sit directly in `<g>/kernels/`,
+//!         equal each group's `units.zig` `KERNEL_UNITS` table entry, belong to a tabled group,
+//!         and have globally unique basenames across all groups.
+//!   - R2: No `backends.tsv` row names a `*.qkh.hpp`. Standalone units (`kernels/**/*.qk.hpp`
+//!         and `kernels/**/*.metal`, excluding `.h` includes) equal `backends.tsv` rows when
+//!         the file exists (groups without `backends.tsv` default to all backends + `precise`).
+//!   - R2b: Each static unit in `src/metal_units.zig` declares the exact math mode of its
+//!          `backends.tsv` row (or `precise` for a group with no `backends.tsv`).
+//!   - R3: `G/quickpack.yaml` `endpoints:` equals the union of `G`'s unit backends (generated
+//!         `manifest.tsv` for composable headers, `backends.tsv` / default-all for standalone
+//!         units; `rdna4_hsa` maps to `rdna4`). Groups with no units (`common`, `qwen4`) skip.
+//!   - R4: Every `quickpack.yaml` `dependencies:` covers cross-package `@import`, `.cpp_header`
+//!         / composable header references (resolved via `KERNEL_UNITS`), and C/C++/MSL `#include`
+//!         references, is acyclic, and has zero stale waivers or allowlist entries (#905).
+
+const std = @import("std");
+const fsopen = @import("fsopen");
+const qsyaml = @import("qsyaml");
+const kg_common_hdr = @import("quickgroup_common_header");
+const metal_units_mod = @import("metal_units");
+
+const btsv = kg_common_hdr.backends_tsv;
+
+/// Directories under `packages/groups/` that intentionally do not ship a `quickpack.yaml`.
+pub const NON_PACKAGE_GROUP_DIRS = [_][]const u8{
+    "qwen4",
+};
+
+/// Non-package Zig modules owned by a specific kernel-group package (not matching `quickgroup_<dir>`).
+pub const OwnedAuxModule = struct {
+    mod: []const u8,
+    pkg: []const u8,
+};
+
+pub const OWNED_AUX_MODULES = [_]OwnedAuxModule{
+    .{ .mod = "metal_verify_record", .pkg = "quickgroup-common" },
+    .{ .mod = "nax_bf16_air_proofs", .pkg = "quickgroup-nax-bf16" },
+    .{ .mod = "nax_int8_air_proofs", .pkg = "quickgroup-nax-int8" },
+    .{ .mod = "qs_fusion_generated", .pkg = "quickgroup-fusion" },
+};
+
+/// Explicit allowlist of synthetic `build.zig` option modules that are not packages.
+pub const BUILD_OPTION_MODULES = [_][]const u8{
+    "kg_cli_test_opts",
+    "kg_val_opts",
+};
+
+/// Build-time generated C++ headers included by name inside a package's own host-verify tests.
+pub const GeneratedLocalHeader = struct {
+    pkg: []const u8,
+    header: []const u8,
+};
+
+pub const GENERATED_LOCAL_HEADERS = [_]GeneratedLocalHeader{
+    .{ .pkg = "quickgroup-fusion", .header = "all_matrix_headers.hpp" },
+    .{ .pkg = "quickgroup-fusion", .header = "linear_rms_scale_metal.hpp" },
+};
+
+pub const RefKind = enum {
+    zig_import,
+    cpp_header,
+    c_include,
+};
+
+pub const WaivedRef = struct {
+    dep: []const u8,
+    kind: RefKind,
+    detail: ?[]const u8 = null,
+};
+
+pub const TrackedException = struct {
+    package: []const u8,
+    waived: []const WaivedRef,
+    issue: []const u8,
+    reason: []const u8,
+};
+
+/// Single tracked exception for the existing `quickgroup-fusion` <-> `quickgroup-nax-*` cycle.
+/// Scoped to the exact reference kinds (and exact air-proofs test imports) present today so any
+/// new undeclared `@import("quickgroup_nax_int8")` or `@import("quickgroup_nax_bf16")` still fails.
+/// Deleted in #905 Step 2 once NAX graph definitions and tests move out of `packages/groups/fusion`.
+pub const TRACKED_EXCEPTIONS = [_]TrackedException{
+    .{
+        .package = "quickgroup-fusion",
+        .waived = &.{
+            .{ .dep = "quickgroup-nax-bf16", .kind = .cpp_header },
+            .{ .dep = "quickgroup-nax-int8", .kind = .cpp_header },
+            .{ .dep = "quickgroup-nax-bf16", .kind = .c_include },
+            .{ .dep = "quickgroup-nax-int8", .kind = .c_include },
+            .{ .dep = "quickgroup-nax-bf16", .kind = .zig_import, .detail = "nax_bf16_air_proofs" },
+            .{ .dep = "quickgroup-nax-int8", .kind = .zig_import, .detail = "nax_int8_air_proofs" },
+        },
+        .issue = "#905",
+        .reason = "fusion/src/graphs.zig still hosts NAX BF16/INT8 graphs and host tests while nax_* @import(quickgroup_fusion); removed by #905 Step 2 plain move",
+    },
+};
+
+pub const GroupUnitList = struct {
+    group: []const u8,
+    units: []const []const u8,
+};
+
+pub const MetalUnitSpec = struct {
+    name: []const u8,
+    modes: []const []const u8,
+};
+
+pub const AllowlistConfig = struct {
+    non_package_dirs: []const []const u8 = &NON_PACKAGE_GROUP_DIRS,
+    owned_aux_modules: []const OwnedAuxModule = &OWNED_AUX_MODULES,
+    build_option_modules: []const []const u8 = &BUILD_OPTION_MODULES,
+    generated_local_headers: []const GeneratedLocalHeader = &GENERATED_LOCAL_HEADERS,
+    check_stale: bool = true,
+    quiet: bool = false,
+};
+
+fn logFail(quiet: bool, comptime fmt: []const u8, args: anytype) void {
+    if (!quiet) std.debug.print(fmt, args);
+}
+
+const AllowlistHits = struct {
+    non_package_dirs: []usize,
+    owned_aux_modules: []usize,
+    build_option_modules: []usize,
+    generated_local_headers: []usize,
+
+    fn init(a: std.mem.Allocator, cfg: AllowlistConfig) !AllowlistHits {
+        const np = try a.alloc(usize, cfg.non_package_dirs.len);
+        errdefer a.free(np);
+        @memset(np, 0);
+        const oa = try a.alloc(usize, cfg.owned_aux_modules.len);
+        errdefer a.free(oa);
+        @memset(oa, 0);
+        const bo = try a.alloc(usize, cfg.build_option_modules.len);
+        errdefer a.free(bo);
+        @memset(bo, 0);
+        const gl = try a.alloc(usize, cfg.generated_local_headers.len);
+        errdefer a.free(gl);
+        @memset(gl, 0);
+        return .{
+            .non_package_dirs = np,
+            .owned_aux_modules = oa,
+            .build_option_modules = bo,
+            .generated_local_headers = gl,
+        };
+    }
+
+    fn deinit(self: *AllowlistHits, a: std.mem.Allocator) void {
+        a.free(self.non_package_dirs);
+        a.free(self.owned_aux_modules);
+        a.free(self.build_option_modules);
+        a.free(self.generated_local_headers);
+    }
+};
+
+pub const DepRef = struct {
+    target_pkg: []const u8,
+    kind: RefKind,
+    file: []const u8,
+    detail: []const u8,
+};
+
+pub const StandaloneUnit = struct {
+    rel_path: []const u8,
+    basename: []const u8,
+    backends: btsv.BackendMask,
+    math_mode: btsv.UnitMathMode,
+};
+
+pub const PackageInfo = struct {
+    dir_name: []const u8,
+    pkg_name: []const u8,
+    endpoints: btsv.BackendMask = .{},
+    has_endpoints: bool = false,
+    declared_deps: std.ArrayListUnmanaged([]const u8) = .empty,
+    owned_headers: std.ArrayListUnmanaged([]const u8) = .empty,
+    standalone_units: std.ArrayListUnmanaged(StandaloneUnit) = .empty,
+    has_backends_tsv: bool = false,
+    refs: std.ArrayListUnmanaged(DepRef) = .empty,
+
+    pub fn deinit(self: *PackageInfo, a: std.mem.Allocator) void {
+        a.free(self.dir_name);
+        a.free(self.pkg_name);
+        for (self.declared_deps.items) |d| a.free(d);
+        self.declared_deps.deinit(a);
+        for (self.owned_headers.items) |h| a.free(h);
+        self.owned_headers.deinit(a);
+        for (self.standalone_units.items) |u| {
+            a.free(u.rel_path);
+            a.free(u.basename);
+        }
+        self.standalone_units.deinit(a);
+        for (self.refs.items) |r| {
+            a.free(r.target_pkg);
+            a.free(r.file);
+            a.free(r.detail);
+        }
+        self.refs.deinit(a);
+    }
+
+    pub fn hasDeclaredDep(self: *const PackageInfo, dep_name: []const u8) bool {
+        for (self.declared_deps.items) |d| {
+            if (std.mem.eql(u8, d, dep_name)) return true;
+        }
+        return false;
+    }
+
+    pub fn addOwnedHeader(self: *PackageInfo, a: std.mem.Allocator, basename: []const u8) !void {
+        if (self.ownsHeader(basename)) return;
+        try self.owned_headers.append(a, try a.dupe(u8, basename));
+    }
+
+    pub fn ownsHeader(self: *const PackageInfo, basename: []const u8) bool {
+        for (self.owned_headers.items) |h| {
+            if (std.mem.eql(u8, h, basename)) return true;
+        }
+        return false;
+    }
+
+    pub fn addRef(
+        self: *PackageInfo,
+        a: std.mem.Allocator,
+        target_pkg: []const u8,
+        kind: RefKind,
+        file: []const u8,
+        detail: []const u8,
+    ) !void {
+        if (std.mem.eql(u8, target_pkg, self.pkg_name)) return;
+        for (self.refs.items) |existing| {
+            if (existing.kind == kind and
+                std.mem.eql(u8, existing.target_pkg, target_pkg) and
+                std.mem.eql(u8, existing.detail, detail))
+            {
+                return;
+            }
+        }
+        try self.refs.append(a, .{
+            .target_pkg = try a.dupe(u8, target_pkg),
+            .kind = kind,
+            .file = try a.dupe(u8, file),
+            .detail = try a.dupe(u8, detail),
+        });
+    }
+};
+
+pub const CheckError = error{
+    // R1
+    InvalidGroupTable,
+    MisplacedComposableHeader,
+    UntabledComposableGroup,
+    UnlistedComposableHeader,
+    MissingComposableHeader,
+    DuplicateComposableHeaderBasename,
+    // R2
+    ComposableHeaderInBackendsTsv,
+    MissingBackendsTsvRow,
+    ExtraBackendsTsvRow,
+    // R2b
+    UnknownMetalUnit,
+    AmbiguousMetalUnit,
+    MetalUnitMathModeMismatch,
+    // R3
+    InvalidGeneratedManifest,
+    EndpointMismatch,
+    // R4
+    InvalidManifest,
+    MissingGroupManifest,
+    InvalidZigSource,
+    UnknownZigImport,
+    UnknownCppHeaderPrefix,
+    UnknownCppInclude,
+    MissingManifestDependency,
+    CyclicManifestDependency,
+    StaleTrackedException,
+    StaleAllowlistEntry,
+    OutOfMemory,
+};
+
+pub const ImportResolution = union(enum) {
+    ignore,
+    package: []const u8,
+    unknown,
+};
+
+fn recordErr(first_err: *?anyerror, err: anyerror) void {
+    if (first_err.* == null) first_err.* = err;
+}
+
+fn pathBasename(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx| return path[idx + 1 ..];
+    return path;
+}
+
+fn parseEndpointToken(tok: []const u8) ?btsv.BackendMask {
+    if (std.mem.eql(u8, tok, "metal")) return .{ .metal = true };
+    if (std.mem.eql(u8, tok, "cuda")) return .{ .cuda = true };
+    if (std.mem.eql(u8, tok, "hip")) return .{ .hip = true };
+    if (std.mem.eql(u8, tok, "rdna4")) return .{ .rdna4_hsa = true };
+    return null;
+}
+
+fn formatBackendMask(mask: btsv.BackendMask, buf: *[64]u8) []const u8 {
+    var pos: usize = 0;
+    inline for (.{
+        .{ .ok = mask.metal, .name = "metal" },
+        .{ .ok = mask.cuda, .name = "cuda" },
+        .{ .ok = mask.hip, .name = "hip" },
+        .{ .ok = mask.rdna4_hsa, .name = "rdna4" },
+    }) |item| {
+        if (item.ok) {
+            if (pos > 0) {
+                buf[pos] = ',';
+                pos += 1;
+            }
+            @memcpy(buf[pos .. pos + item.name.len], item.name);
+            pos += item.name.len;
+        }
+    }
+    if (pos == 0) return "<none>";
+    return buf[0..pos];
+}
+
+/// Parse `package.name`, `endpoints:`, and top-level `dependencies:` from `quickpack.yaml`
+/// using `qsyaml` (single YAML parser owner).
+pub fn parseManifestSummary(
+    a: std.mem.Allocator,
+    dir_name: []const u8,
+    yaml_bytes: []const u8,
+) !PackageInfo {
+    var doc = qsyaml.parse(a, yaml_bytes, .{}) catch return error.InvalidManifest;
+    defer doc.deinit();
+
+    const root_map = switch (doc.root) {
+        .map => |m| m,
+        else => return error.InvalidManifest,
+    };
+    const pkg_node = root_map.entries.get("package") orelse return error.InvalidManifest;
+    const pkg_map = switch (pkg_node) {
+        .map => |m| m,
+        else => return error.InvalidManifest,
+    };
+    const name_node = pkg_map.entries.get("name") orelse return error.InvalidManifest;
+    const name_str = name_node.asString("package.name", null) catch return error.InvalidManifest;
+    if (name_str.len == 0) return error.InvalidManifest;
+
+    var info: PackageInfo = .{
+        .dir_name = try a.dupe(u8, dir_name),
+        .pkg_name = try a.dupe(u8, name_str),
+    };
+    errdefer info.deinit(a);
+
+    if (root_map.entries.get("endpoints")) |ep_node| {
+        if (!ep_node.isNull()) {
+            const ep_seq = ep_node.asList("endpoints", null) catch return error.InvalidManifest;
+            var mask: btsv.BackendMask = .{};
+            for (ep_seq) |item| {
+                const s = item.asString("endpoints[]", null) catch return error.InvalidManifest;
+                const bit = parseEndpointToken(s) orelse return error.InvalidManifest;
+                if ((bit.metal and mask.metal) or
+                    (bit.cuda and mask.cuda) or
+                    (bit.hip and mask.hip) or
+                    (bit.rdna4_hsa and mask.rdna4_hsa))
+                {
+                    return error.InvalidManifest;
+                }
+                mask = mask.merge(bit);
+            }
+            info.endpoints = mask;
+            info.has_endpoints = true;
+        }
+    }
+
+    if (root_map.entries.get("dependencies")) |deps_node| {
+        if (!deps_node.isNull()) {
+            const deps_map = switch (deps_node) {
+                .map => |m| m,
+                else => return error.InvalidManifest,
+            };
+            var it = deps_map.entries.iterator();
+            while (it.next()) |entry| {
+                try info.declared_deps.append(a, try a.dupe(u8, entry.key_ptr.*));
+            }
+        }
+    }
+    return info;
+}
+
+fn findComposableOwnerGroup(kernel_groups: []const GroupUnitList, basename: []const u8) ?[]const u8 {
+    for (kernel_groups) |kg| {
+        for (kg.units) |u| {
+            if (std.mem.eql(u8, u, basename)) return kg.group;
+        }
+    }
+    return null;
+}
+
+fn isTabledComposableGroup(kernel_groups: []const GroupUnitList, group: []const u8) bool {
+    for (kernel_groups) |kg| {
+        if (std.mem.eql(u8, kg.group, group)) return true;
+    }
+    return false;
+}
+
+fn findPackageByDir(packages: []const PackageInfo, dir_name: []const u8) ?[]const u8 {
+    for (packages) |pkg| {
+        if (std.mem.eql(u8, pkg.dir_name, dir_name)) return pkg.pkg_name;
+    }
+    return null;
+}
+
+/// Returns true iff `s` contains at least one valid Zig `std.fmt` placeholder (`{...}` where
+/// `{` is not escaped as `{{`, has a matching `}`, and contains only valid format-spec chars).
+pub fn hasValidFmtPlaceholder(s: []const u8) bool {
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '{') {
+            if (i + 1 < s.len and s[i + 1] == '{') {
+                i += 2;
+                continue;
+            }
+            var j: usize = i + 1;
+            var valid_inner = true;
+            while (j < s.len and s[j] != '}') : (j += 1) {
+                const ch = s[j];
+                const ok = std.ascii.isAlphanumeric(ch) or
+                    ch == '_' or ch == '.' or ch == ':' or ch == '<' or ch == '>' or
+                    ch == '=' or ch == '^' or ch == '+' or ch == '-' or ch == '?' or
+                    ch == '[' or ch == ']';
+                if (!ok) {
+                    valid_inner = false;
+                    break;
+                }
+            }
+            if (valid_inner and j < s.len and s[j] == '}') {
+                return true;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Resolve a Zig `@import("...")` target to its owning quickpack package name, `.ignore` for
+/// stdlib / local `.zig` / toolchain (`quicksilver`) / group's own `units` / explicit
+/// `BUILD_OPTION_MODULES`, or `.unknown` (fail closed).
+pub fn resolveZigImportPackage(
+    packages: []const PackageInfo,
+    kernel_groups: []const GroupUnitList,
+    current_dir_name: []const u8,
+    mod_name: []const u8,
+    allowlist: AllowlistConfig,
+    hits: ?*AllowlistHits,
+) ImportResolution {
+    if (std.mem.eql(u8, mod_name, "std") or
+        std.mem.eql(u8, mod_name, "builtin") or
+        std.mem.eql(u8, mod_name, "quicksilver") or
+        std.mem.endsWith(u8, mod_name, ".zig"))
+    {
+        return .ignore;
+    }
+    if (std.mem.eql(u8, mod_name, "units") and isTabledComposableGroup(kernel_groups, current_dir_name)) {
+        return .ignore;
+    }
+    for (allowlist.build_option_modules, 0..) |opt_mod, idx| {
+        if (std.mem.eql(u8, mod_name, opt_mod)) {
+            if (hits) |h| h.build_option_modules[idx] += 1;
+            return .ignore;
+        }
+    }
+    if (std.mem.eql(u8, mod_name, "quickformats")) return .{ .package = "quickformats" };
+    for (allowlist.owned_aux_modules, 0..) |aux, idx| {
+        if (std.mem.eql(u8, mod_name, aux.mod)) {
+            if (hits) |h| h.owned_aux_modules[idx] += 1;
+            return .{ .package = aux.pkg };
+        }
+    }
+
+    // Match discovered kernel groups dynamically: `quickgroup_<dir>` or `quickgroup_<dir>_*`.
+    // Prefer the longest matching `dir_name` so `nax_bf16` / `nax_int8` beat `nax`.
+    var best_pkg: ?[]const u8 = null;
+    var best_len: usize = 0;
+    for (packages) |pkg| {
+        if (!std.mem.startsWith(u8, mod_name, "quickgroup_")) continue;
+        const rest = mod_name["quickgroup_".len..];
+        if (std.mem.eql(u8, rest, pkg.dir_name) or
+            (std.mem.startsWith(u8, rest, pkg.dir_name) and rest.len > pkg.dir_name.len and rest[pkg.dir_name.len] == '_'))
+        {
+            if (pkg.dir_name.len > best_len) {
+                best_len = pkg.dir_name.len;
+                best_pkg = pkg.pkg_name;
+            }
+        }
+    }
+    if (best_pkg) |pkg_name| return .{ .package = pkg_name };
+    return .unknown;
+}
+
+/// Resolve a standalone header prefix (`quickformats` or a kernel-group dir) to its package.
+pub fn resolveHeaderPrefixPackage(
+    packages: []const PackageInfo,
+    prefix: []const u8,
+) ?[]const u8 {
+    if (std.mem.eql(u8, prefix, "quickformats")) return "quickformats";
+    return findPackageByDir(packages, prefix);
+}
+
+/// Single owner mapping a `.qkh.hpp` or `.qk.hpp` reference to its owning package.
+/// Composable `.qkh.hpp` headers are resolved exclusively from the `KERNEL_UNITS` table
+/// (and their `<prefix>/` must match the owning group); standalone `.qk.hpp` headers resolve
+/// by group directory prefix.
+pub fn resolveKernelHeaderPackage(
+    packages: []const PackageInfo,
+    kernel_groups: []const GroupUnitList,
+    prefix: []const u8,
+    basename: []const u8,
+) ?[]const u8 {
+    if (std.mem.endsWith(u8, basename, ".qkh.hpp")) {
+        const owner_group = findComposableOwnerGroup(kernel_groups, basename) orelse return null;
+        if (!std.mem.eql(u8, prefix, owner_group)) return null;
+        return findPackageByDir(packages, owner_group);
+    }
+    return resolveHeaderPrefixPackage(packages, prefix);
+}
+
+const TokenSpan = struct {
+    start: u32,
+    end: u32,
+};
+
+fn inSpans(spans: []const TokenSpan, tok: u32) bool {
+    for (spans) |sp| {
+        if (tok >= sp.start and tok <= sp.end) return true;
+    }
+    return false;
+}
+
+fn isKernelHeaderLiteral(s: []const u8) bool {
+    return std.mem.endsWith(u8, s, ".qk.hpp") or std.mem.endsWith(u8, s, ".qkh.hpp");
+}
+
+const ParsedZig = struct {
+    src_z: [:0]u8,
+    tree: std.zig.Ast,
+
+    fn parse(a: std.mem.Allocator, bytes: []const u8) !ParsedZig {
+        const src_z = try a.allocSentinel(u8, bytes.len, 0);
+        errdefer a.free(src_z);
+        @memcpy(src_z, bytes);
+        var tree = try std.zig.Ast.parse(a, src_z, .{ .mode = .zig });
+        errdefer tree.deinit(a);
+        if (tree.errors.len != 0) return error.InvalidZigSource;
+        return .{ .src_z = src_z, .tree = tree };
+    }
+
+    fn deinit(self: *ParsedZig, a: std.mem.Allocator) void {
+        self.tree.deinit(a);
+        a.free(self.src_z);
+    }
+};
+
+/// Match `@import("...")` starting at token index `ti` and return the parsed module string
+/// (caller frees), or `null` if `ti` does not start an `@import` literal call.
+fn matchImportToken(a: std.mem.Allocator, tree: *const std.zig.Ast, ti: usize) !?[]u8 {
+    const n_toks = tree.tokens.len;
+    const tok: u32 = @intCast(ti);
+    if (tree.tokenTag(tok) == .builtin and std.mem.eql(u8, tree.tokenSlice(tok), "@import") and
+        ti + 3 < n_toks and
+        tree.tokenTag(tok + 1) == .l_paren and
+        tree.tokenTag(tok + 2) == .string_literal and
+        (tree.tokenTag(tok + 3) == .r_paren or
+            (ti + 4 < n_toks and tree.tokenTag(tok + 3) == .comma and tree.tokenTag(tok + 4) == .r_paren)))
+    {
+        const raw = tree.tokenSlice(tok + 2);
+        return std.zig.string_literal.parseAlloc(a, raw) catch return error.InvalidZigSource;
+    }
+    return null;
+}
+
+/// Scan a Zig source file using `std.zig.Ast` for `@import("...")`, `.cpp_header = "..."`,
+/// and non-test `"<prefix>/*.qk[h].hpp"` kernel header literals.
+pub fn scanZigSource(
+    a: std.mem.Allocator,
+    packages: []const PackageInfo,
+    kernel_groups: []const GroupUnitList,
+    pkg: *PackageInfo,
+    rel_file: []const u8,
+    bytes: []const u8,
+    allowlist: AllowlistConfig,
+    hits: ?*AllowlistHits,
+) !void {
+    var parsed = try ParsedZig.parse(a, bytes);
+    defer parsed.deinit(a);
+    const tree = &parsed.tree;
+
+    var test_spans: std.ArrayListUnmanaged(TokenSpan) = .empty;
+    defer test_spans.deinit(a);
+
+    const n_toks = tree.tokens.len;
+
+    // Locate `test { ... }` spans.
+    {
+        var ti: usize = 0;
+        while (ti < n_toks) : (ti += 1) {
+            const tok: u32 = @intCast(ti);
+            if (tree.tokenTag(tok) != .keyword_test) continue;
+            var j: usize = ti + 1;
+            while (j < n_toks and tree.tokenTag(@intCast(j)) != .l_brace) : (j += 1) {}
+            if (j >= n_toks) break;
+            var depth: usize = 1;
+            j += 1;
+            while (j < n_toks and depth > 0) : (j += 1) {
+                const jt = tree.tokenTag(@intCast(j));
+                if (jt == .l_brace) depth += 1 else if (jt == .r_brace) depth -= 1;
+            }
+            const end_tok: u32 = @intCast(if (j > 0) j - 1 else ti);
+            try test_spans.append(a, .{ .start = tok, .end = end_tok });
+            ti = end_tok;
+        }
+    }
+
+    var ti: usize = 0;
+    while (ti < n_toks) : (ti += 1) {
+        const tok: u32 = @intCast(ti);
+        const ttag = tree.tokenTag(tok);
+        if (try matchImportToken(a, tree, ti)) |mod_name| {
+            defer a.free(mod_name);
+            switch (resolveZigImportPackage(packages, kernel_groups, pkg.dir_name, mod_name, allowlist, hits)) {
+                .ignore => {},
+                .package => |target_pkg| try pkg.addRef(a, target_pkg, .zig_import, rel_file, mod_name),
+                .unknown => {
+                    logFail(
+                        allowlist.quiet,
+                        "[kernel-groups-check] R4 FAIL {s}: unknown @import(\"{s}\") (not a known group, package, or build-option module)\n",
+                        .{ rel_file, mod_name },
+                    );
+                    return error.UnknownZigImport;
+                },
+            }
+            ti += 3;
+            continue;
+        }
+        if (ttag == .period and ti + 3 < n_toks and
+            tree.tokenTag(tok + 1) == .identifier and
+            std.mem.eql(u8, tree.tokenSlice(tok + 1), "cpp_header") and
+            tree.tokenTag(tok + 2) == .equal and
+            tree.tokenTag(tok + 3) == .string_literal)
+        {
+            const raw = tree.tokenSlice(tok + 3);
+            const hdr = std.zig.string_literal.parseAlloc(a, raw) catch return error.InvalidZigSource;
+            defer a.free(hdr);
+            const slash = std.mem.indexOfScalar(u8, hdr, '/') orelse return error.UnknownCppHeaderPrefix;
+            const prefix = hdr[0..slash];
+            const base = pathBasename(hdr);
+            const target_pkg = resolveKernelHeaderPackage(packages, kernel_groups, prefix, base) orelse {
+                logFail(
+                    allowlist.quiet,
+                    "[kernel-groups-check] R4 FAIL {s}: unknown .cpp_header '{s}' (prefix='{s}', unit='{s}' not owned by that group in KERNEL_UNITS)\n",
+                    .{ rel_file, hdr, prefix, base },
+                );
+                return error.UnknownCppHeaderPrefix;
+            };
+            try pkg.addRef(a, target_pkg, .cpp_header, rel_file, hdr);
+            ti += 3;
+            continue;
+        }
+        if (ttag == .string_literal and !inSpans(test_spans.items, tok)) {
+            const raw = tree.tokenSlice(tok);
+            const lit = std.zig.string_literal.parseAlloc(a, raw) catch continue;
+            defer a.free(lit);
+            if (!isKernelHeaderLiteral(lit)) continue;
+            const prefix = blk: {
+                if (std.mem.startsWith(u8, lit, "packages/groups/")) {
+                    const rest = lit["packages/groups/".len..];
+                    const next_slash = std.mem.indexOfScalar(u8, rest, '/') orelse continue;
+                    break :blk rest[0..next_slash];
+                }
+                const slash = std.mem.indexOfScalar(u8, lit, '/') orelse continue;
+                break :blk lit[0..slash];
+            };
+            if (hasValidFmtPlaceholder(prefix)) continue;
+            if (std.mem.eql(u8, prefix, "kernels") or std.mem.eql(u8, prefix, "include")) continue;
+            const base = pathBasename(lit);
+            const target_pkg = resolveKernelHeaderPackage(packages, kernel_groups, prefix, base) orelse {
+                logFail(
+                    allowlist.quiet,
+                    "[kernel-groups-check] R4 FAIL {s}: unknown kernel header '{s}' (prefix='{s}', unit='{s}')\n",
+                    .{ rel_file, lit, prefix, base },
+                );
+                return error.UnknownCppHeaderPrefix;
+            };
+            try pkg.addRef(a, target_pkg, .cpp_header, rel_file, lit);
+        }
+    }
+}
+
+/// Scan a non-package group's Zig source strictly to track `OWNED_AUX_MODULES` liveness
+/// (shares `ParsedZig` + `matchImportToken` and fails closed on parse error).
+fn scanNonPackageZigAuxLiveness(
+    a: std.mem.Allocator,
+    bytes: []const u8,
+    allowlist: AllowlistConfig,
+    hits: *AllowlistHits,
+) !void {
+    var parsed = try ParsedZig.parse(a, bytes);
+    defer parsed.deinit(a);
+    const tree = &parsed.tree;
+
+    const n_toks = tree.tokens.len;
+    var ti: usize = 0;
+    while (ti < n_toks) : (ti += 1) {
+        if (try matchImportToken(a, tree, ti)) |mod_name| {
+            defer a.free(mod_name);
+            for (allowlist.owned_aux_modules, 0..) |aux, idx| {
+                if (std.mem.eql(u8, mod_name, aux.mod)) {
+                    hits.owned_aux_modules[idx] += 1;
+                }
+            }
+            ti += 3;
+        }
+    }
+}
+
+fn isGeneratedLocalHeader(
+    pkg_name: []const u8,
+    basename: []const u8,
+    allowlist: AllowlistConfig,
+    hits: ?*AllowlistHits,
+) bool {
+    for (allowlist.generated_local_headers, 0..) |gh, idx| {
+        if (std.mem.eql(u8, gh.pkg, pkg_name) and std.mem.eql(u8, gh.header, basename)) {
+            if (hits) |h| h.generated_local_headers[idx] += 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Map a build-generated umbrella header `<group>_all_units.h` to its owning package.
+fn findUmbrellaHeaderOwnerPackage(
+    packages: []const PackageInfo,
+    kernel_groups: []const GroupUnitList,
+    basename: []const u8,
+) ?[]const u8 {
+    const suffix = "_all_units.h";
+    if (!std.mem.endsWith(u8, basename, suffix)) return null;
+    const gname = basename[0 .. basename.len - suffix.len];
+    if (!isTabledComposableGroup(kernel_groups, gname)) return null;
+    return findPackageByDir(packages, gname);
+}
+
+fn findHeaderOwnerPackage(
+    packages: []const PackageInfo,
+    kernel_groups: []const GroupUnitList,
+    basename: []const u8,
+) ?[]const u8 {
+    if (std.mem.endsWith(u8, basename, ".qkh.hpp")) {
+        if (findComposableOwnerGroup(kernel_groups, basename)) |owner_group| {
+            return findPackageByDir(packages, owner_group);
+        }
+    }
+    for (packages) |other| {
+        if (other.ownsHeader(basename)) return other.pkg_name;
+    }
+    return null;
+}
+
+fn resolveRelativeInclude(
+    a: std.mem.Allocator,
+    packages: []const PackageInfo,
+    pkg: *const PackageInfo,
+    rel_file: []const u8,
+    inc: []const u8,
+) !?[]const u8 {
+    var segs: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer segs.deinit(a);
+
+    if (std.mem.lastIndexOfScalar(u8, rel_file, '/')) |last_slash| {
+        var it = std.mem.splitScalar(u8, rel_file[0..last_slash], '/');
+        while (it.next()) |s| {
+            if (s.len > 0 and !std.mem.eql(u8, s, ".")) try segs.append(a, s);
+        }
+    }
+
+    var it = std.mem.splitScalar(u8, inc, '/');
+    while (it.next()) |s| {
+        if (s.len == 0 or std.mem.eql(u8, s, ".")) continue;
+        if (std.mem.eql(u8, s, "..")) {
+            if (segs.items.len == 0) return null;
+            _ = segs.pop();
+        } else {
+            try segs.append(a, s);
+        }
+    }
+
+    var group_dir: ?[]const u8 = null;
+    if (segs.items.len >= 3 and
+        std.mem.eql(u8, segs.items[0], "packages") and
+        std.mem.eql(u8, segs.items[1], "groups"))
+    {
+        group_dir = segs.items[2];
+    } else if (segs.items.len >= 2 and
+        !std.mem.eql(u8, segs.items[0], "packages") and
+        resolveHeaderPrefixPackage(packages, segs.items[0]) != null)
+    {
+        group_dir = segs.items[0];
+    }
+
+    const gd = group_dir orelse return null;
+    if (std.mem.eql(u8, gd, pkg.dir_name)) return pkg.pkg_name;
+    return resolveHeaderPrefixPackage(packages, gd);
+}
+
+/// Scan C/C++/MSL source files for `#include "..."` and `#include <...>` outside comments.
+pub fn scanCppIncludes(
+    a: std.mem.Allocator,
+    packages: []const PackageInfo,
+    kernel_groups: []const GroupUnitList,
+    pkg: *PackageInfo,
+    rel_file: []const u8,
+    bytes: []const u8,
+    allowlist: AllowlistConfig,
+    hits: ?*AllowlistHits,
+) !void {
+    var in_block_comment = false;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw_line| {
+        var i: usize = 0;
+        while (i < raw_line.len) {
+            if (in_block_comment) {
+                if (i + 1 < raw_line.len and raw_line[i] == '*' and raw_line[i + 1] == '/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if (raw_line[i] == ' ' or raw_line[i] == '\t' or raw_line[i] == '\r') {
+                i += 1;
+                continue;
+            }
+            if (i + 1 < raw_line.len and raw_line[i] == '/' and raw_line[i + 1] == '*') {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if (in_block_comment or i >= raw_line.len or raw_line[i] != '#') continue;
+        i += 1;
+        while (i < raw_line.len and (raw_line[i] == ' ' or raw_line[i] == '\t')) : (i += 1) {}
+        if (!std.mem.startsWith(u8, raw_line[i..], "include")) continue;
+        i += "include".len;
+        while (i < raw_line.len and (raw_line[i] == ' ' or raw_line[i] == '\t')) : (i += 1) {}
+        if (i >= raw_line.len) continue;
+
+        const open_delim = raw_line[i];
+        const close_delim: u8 = if (open_delim == '"') '"' else if (open_delim == '<') '>' else continue;
+        const start = i + 1;
+        const end = std.mem.indexOfScalarPos(u8, raw_line, start, close_delim) orelse continue;
+        const inc = raw_line[start..end];
+        const base = pathBasename(inc);
+
+        if (std.mem.eql(u8, inc, "qs_kernel.h")) {
+            try pkg.addRef(a, "quickgroup-common", .c_include, rel_file, inc);
+            continue;
+        }
+
+        if (open_delim == '<') {
+            if (findHeaderOwnerPackage(packages, kernel_groups, base)) |owner_pkg| {
+                try pkg.addRef(a, owner_pkg, .c_include, rel_file, inc);
+            }
+            continue;
+        }
+
+        if (std.mem.startsWith(u8, inc, "../")) {
+            const target_pkg = (try resolveRelativeInclude(a, packages, pkg, rel_file, inc)) orelse {
+                logFail(
+                    allowlist.quiet,
+                    "[kernel-groups-check] R4 FAIL {s}: relative #include \"{s}\" resolves outside known kernel groups\n",
+                    .{ rel_file, inc },
+                );
+                return error.UnknownCppInclude;
+            };
+            try pkg.addRef(a, target_pkg, .c_include, rel_file, inc);
+            continue;
+        }
+
+        if (findUmbrellaHeaderOwnerPackage(packages, kernel_groups, base)) |owner_pkg| {
+            try pkg.addRef(a, owner_pkg, .c_include, rel_file, inc);
+            continue;
+        }
+
+        if (pkg.ownsHeader(base) or isGeneratedLocalHeader(pkg.pkg_name, base, allowlist, hits)) continue;
+
+        if (findHeaderOwnerPackage(packages, kernel_groups, base)) |owner_pkg| {
+            try pkg.addRef(a, owner_pkg, .c_include, rel_file, inc);
+            continue;
+        }
+
+        logFail(
+            allowlist.quiet,
+            "[kernel-groups-check] R4 FAIL {s}: unknown quoted #include \"{s}\" (not owned by any kernel group or generated header list)\n",
+            .{ rel_file, inc },
+        );
+        return error.UnknownCppInclude;
+    }
+}
+
+fn findPackageIndex(packages: []const PackageInfo, pkg_name: []const u8) ?usize {
+    for (packages, 0..) |pkg, i| {
+        if (std.mem.eql(u8, pkg.pkg_name, pkg_name)) return i;
+    }
+    return null;
+}
+
+fn detectCycles(packages: []const PackageInfo, a: std.mem.Allocator, quiet: bool) CheckError!void {
+    const Color = enum { unvisited, visiting, visited };
+    const colors = try a.alloc(Color, packages.len);
+    defer a.free(colors);
+    @memset(colors, .unvisited);
+
+    var stack: std.ArrayListUnmanaged(usize) = .empty;
+    defer stack.deinit(a);
+
+    const Dfs = struct {
+        fn visit(
+            pkgs: []const PackageInfo,
+            cols: []Color,
+            stk: *std.ArrayListUnmanaged(usize),
+            alloc: std.mem.Allocator,
+            u: usize,
+            is_quiet: bool,
+        ) CheckError!void {
+            cols[u] = .visiting;
+            try stk.append(alloc, u);
+            for (pkgs[u].declared_deps.items) |dep| {
+                const v = findPackageIndex(pkgs, dep) orelse continue;
+                if (cols[v] == .visiting) {
+                    if (!is_quiet) {
+                        std.debug.print("[kernel-groups-check] R4 FAIL cyclic manifest dependency: ", .{});
+                        var start_pos: usize = 0;
+                        for (stk.items, 0..) |node_idx, pos| {
+                            if (node_idx == v) {
+                                start_pos = pos;
+                                break;
+                            }
+                        }
+                        for (stk.items[start_pos..]) |node_idx| {
+                            std.debug.print("{s} -> ", .{pkgs[node_idx].pkg_name});
+                        }
+                        std.debug.print("{s}\n", .{pkgs[v].pkg_name});
+                    }
+                    return error.CyclicManifestDependency;
+                }
+                if (cols[v] == .unvisited) {
+                    try visit(pkgs, cols, stk, alloc, v, is_quiet);
+                }
+            }
+            _ = stk.pop();
+            cols[u] = .visited;
+        }
+    };
+
+    for (0..packages.len) |i| {
+        if (colors[i] == .unvisited) {
+            try Dfs.visit(packages, colors, &stack, a, i, quiet);
+        }
+    }
+}
+
+pub fn validatePackages(
+    a: std.mem.Allocator,
+    packages: []const PackageInfo,
+    exceptions: []const TrackedException,
+    quiet: bool,
+) CheckError!void {
+    try detectCycles(packages, a, quiet);
+
+    var used_counts: std.ArrayListUnmanaged(usize) = .empty;
+    defer used_counts.deinit(a);
+    var total_waivers: usize = 0;
+    for (exceptions) |ex| total_waivers += ex.waived.len;
+    try used_counts.appendNTimes(a, 0, total_waivers);
+
+    for (packages) |pkg| {
+        for (pkg.refs.items) |ref| {
+            if (pkg.hasDeclaredDep(ref.target_pkg)) continue;
+
+            var waived = false;
+            var flat_idx: usize = 0;
+            for (exceptions) |ex| {
+                for (ex.waived) |w| {
+                    const detail_ok = if (w.detail) |d| std.mem.eql(u8, d, ref.detail) else true;
+                    if (std.mem.eql(u8, ex.package, pkg.pkg_name) and
+                        std.mem.eql(u8, w.dep, ref.target_pkg) and
+                        w.kind == ref.kind and
+                        detail_ok)
+                    {
+                        used_counts.items[flat_idx] += 1;
+                        waived = true;
+                    }
+                    flat_idx += 1;
+                }
+            }
+            if (!waived) {
+                logFail(
+                    quiet,
+                    "[kernel-groups-check] R4 FAIL {s}: missing quickpack.yaml dependency '{s}' required by {s} ({s}: {s})\n",
+                    .{ pkg.pkg_name, ref.target_pkg, @tagName(ref.kind), ref.file, ref.detail },
+                );
+                return error.MissingManifestDependency;
+            }
+        }
+    }
+
+    var flat_idx: usize = 0;
+    for (exceptions) |ex| {
+        for (ex.waived) |w| {
+            if (used_counts.items[flat_idx] == 0) {
+                logFail(
+                    quiet,
+                    "[kernel-groups-check] R4 FAIL stale tracked exception ({s}): {s} no longer misses '{s}' ({s}) — delete the exception row\n",
+                    .{ ex.issue, ex.package, w.dep, @tagName(w.kind) },
+                );
+                return error.StaleTrackedException;
+            }
+            flat_idx += 1;
+        }
+    }
+}
+
+fn checkStaleAllowlists(allowlist: AllowlistConfig, hits: *const AllowlistHits) CheckError!void {
+    if (!allowlist.check_stale) return;
+    var first_err: ?CheckError = null;
+    for (allowlist.non_package_dirs, 0..) |d, i| {
+        if (hits.non_package_dirs[i] == 0) {
+            logFail(allowlist.quiet, "[kernel-groups-check] R4 FAIL stale NON_PACKAGE_GROUP_DIRS entry '{s}'\n", .{d});
+            if (first_err == null) first_err = error.StaleAllowlistEntry;
+        }
+    }
+    for (allowlist.owned_aux_modules, 0..) |aux, i| {
+        if (hits.owned_aux_modules[i] == 0) {
+            logFail(allowlist.quiet, "[kernel-groups-check] R4 FAIL stale OWNED_AUX_MODULES entry '{s}' ({s})\n", .{ aux.mod, aux.pkg });
+            if (first_err == null) first_err = error.StaleAllowlistEntry;
+        }
+    }
+    for (allowlist.build_option_modules, 0..) |m, i| {
+        if (hits.build_option_modules[i] == 0) {
+            logFail(allowlist.quiet, "[kernel-groups-check] R4 FAIL stale BUILD_OPTION_MODULES entry '{s}'\n", .{m});
+            if (first_err == null) first_err = error.StaleAllowlistEntry;
+        }
+    }
+    for (allowlist.generated_local_headers, 0..) |gh, i| {
+        if (hits.generated_local_headers[i] == 0) {
+            logFail(allowlist.quiet, "[kernel-groups-check] R4 FAIL stale GENERATED_LOCAL_HEADERS entry '{s}' ({s})\n", .{ gh.header, gh.pkg });
+            if (first_err == null) first_err = error.StaleAllowlistEntry;
+        }
+    }
+    if (first_err) |e| return e;
+}
+
+fn isCppLike(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".h") or
+        std.mem.endsWith(u8, name, ".hpp") or
+        std.mem.endsWith(u8, name, ".metal") or
+        std.mem.endsWith(u8, name, ".cpp");
+}
+
+fn isHeaderLike(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".h") or
+        std.mem.endsWith(u8, name, ".hpp") or
+        std.mem.endsWith(u8, name, ".metal");
+}
+
+fn isStandaloneUnitFile(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".qk.hpp") or std.mem.endsWith(u8, name, ".metal");
+}
+
+const DiskComposable = struct {
+    group: []u8,
+    rel_in_group: []u8,
+    basename: []u8,
+
+    fn deinit(self: *DiskComposable, a: std.mem.Allocator) void {
+        a.free(self.group);
+        a.free(self.rel_in_group);
+        a.free(self.basename);
+    }
+};
+
+/// Single recursive file walker for `packages/groups/*` trees (skips `.zig-cache`, `zig-out`, `.git`).
+fn walkGroupTree(
+    a: std.mem.Allocator,
+    dir_fd: fsopen.Fd,
+    rel_prefix: []const u8,
+    visitor: anytype,
+) !void {
+    var it = try fsopen.iterate(a, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (std.mem.eql(u8, ent.name, ".zig-cache") or
+            std.mem.eql(u8, ent.name, "zig-out") or
+            std.mem.eql(u8, ent.name, ".git"))
+        {
+            continue;
+        }
+        const sub_rel = if (rel_prefix.len == 0)
+            try a.dupe(u8, ent.name)
+        else
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ rel_prefix, ent.name });
+        defer a.free(sub_rel);
+
+        if (ent.kind == .directory) {
+            var sub = try fsopen.openDirBeneath(a, dir_fd, ent.name);
+            defer sub.close();
+            try walkGroupTree(a, sub.fd, sub_rel, visitor);
+        } else if (ent.kind == .file) {
+            try visitor.onFile(a, dir_fd, ent.name, sub_rel);
+        }
+    }
+}
+
+const DiscoveryVisitor = struct {
+    group_name: []const u8,
+    pkg_opt: ?*PackageInfo,
+    composables: *std.ArrayListUnmanaged(DiskComposable),
+    standalone_rels: *std.ArrayListUnmanaged([]u8),
+
+    fn onFile(self: *const DiscoveryVisitor, a: std.mem.Allocator, _: fsopen.Fd, name: []const u8, sub_rel: []const u8) !void {
+        if (self.pkg_opt) |pkg| {
+            if (isHeaderLike(name)) {
+                try pkg.addOwnedHeader(a, name);
+            }
+        }
+        if (std.mem.endsWith(u8, name, ".qkh.hpp")) {
+            try self.composables.append(a, .{
+                .group = try a.dupe(u8, self.group_name),
+                .rel_in_group = try a.dupe(u8, sub_rel),
+                .basename = try a.dupe(u8, name),
+            });
+        } else if (isStandaloneUnitFile(name) and std.mem.startsWith(u8, sub_rel, "kernels/")) {
+            try self.standalone_rels.append(a, try a.dupe(u8, sub_rel));
+        }
+    }
+};
+
+const NonPackageAuxVisitor = struct {
+    allowlist: AllowlistConfig,
+    hits: *AllowlistHits,
+
+    fn onFile(self: *const NonPackageAuxVisitor, a: std.mem.Allocator, dir_fd: fsopen.Fd, name: []const u8, _: []const u8) !void {
+        if (!std.mem.endsWith(u8, name, ".zig")) return;
+        const bytes = try fsopen.readAlloc(a, dir_fd, name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+        defer a.free(bytes);
+        try scanNonPackageZigAuxLiveness(a, bytes, self.allowlist, self.hits);
+    }
+};
+
+const PackageScanVisitor = struct {
+    packages: []const PackageInfo,
+    kernel_groups: []const GroupUnitList,
+    pkg: *PackageInfo,
+    allowlist: AllowlistConfig,
+    hits: *AllowlistHits,
+
+    fn onFile(self: *const PackageScanVisitor, a: std.mem.Allocator, dir_fd: fsopen.Fd, name: []const u8, rel: []const u8) !void {
+        if (std.mem.endsWith(u8, name, ".zig")) {
+            const bytes = try fsopen.readAlloc(a, dir_fd, name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+            defer a.free(bytes);
+            try scanZigSource(a, self.packages, self.kernel_groups, self.pkg, rel, bytes, self.allowlist, self.hits);
+        } else if (isCppLike(name)) {
+            const bytes = try fsopen.readAlloc(a, dir_fd, name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+            defer a.free(bytes);
+            try scanCppIncludes(a, self.packages, self.kernel_groups, self.pkg, rel, bytes, self.allowlist, self.hits);
+        }
+    }
+};
+
+const ManifestGroupMask = struct {
+    group: []const u8,
+    backends: btsv.BackendMask,
+};
+
+fn parseGeneratedManifestHeaderBackends(
+    a: std.mem.Allocator,
+    manifest_bytes: []const u8,
+    kernel_groups: []const GroupUnitList,
+    quiet: bool,
+) ![]ManifestGroupMask {
+    const out = try a.alloc(ManifestGroupMask, kernel_groups.len);
+    errdefer a.free(out);
+    for (kernel_groups, 0..) |kg, i| {
+        out[i] = .{ .group = kg.group, .backends = .{} };
+    }
+
+    var lines = std.mem.splitScalar(u8, manifest_bytes, '\n');
+    const hdr_line = std.mem.trimEnd(u8, lines.next() orelse return error.InvalidGeneratedManifest, "\r");
+    if (!std.mem.eql(u8, hdr_line, "kind\tpath\tgraphs\tbackends\tmetal_std\tmath_modes")) {
+        logFail(quiet, "[kernel-groups-check] R3 FAIL manifest.tsv: invalid header line '{s}'\n", .{hdr_line});
+        return error.InvalidGeneratedManifest;
+    }
+
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) continue;
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const kind = cols.next() orelse return error.InvalidGeneratedManifest;
+        const path = cols.next() orelse return error.InvalidGeneratedManifest;
+        _ = cols.next() orelse return error.InvalidGeneratedManifest; // graphs
+        const backends_col = cols.next() orelse return error.InvalidGeneratedManifest;
+        _ = cols.next() orelse return error.InvalidGeneratedManifest; // metal_std
+        _ = cols.next() orelse return error.InvalidGeneratedManifest; // math_modes
+        if (cols.next() != null) return error.InvalidGeneratedManifest;
+
+        if (!std.mem.eql(u8, kind, "header")) continue;
+
+        const base = pathBasename(path);
+        const owner = findComposableOwnerGroup(kernel_groups, base) orelse {
+            logFail(quiet, "[kernel-groups-check] R3 FAIL manifest.tsv: header '{s}' not found in KERNEL_UNITS\n", .{path});
+            return error.InvalidGeneratedManifest;
+        };
+        const mask = btsv.parseBackendList(backends_col) catch return error.InvalidGeneratedManifest;
+        for (out) |*entry| {
+            if (std.mem.eql(u8, entry.group, owner)) {
+                entry.backends = entry.backends.merge(mask);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+/// Run R1, R2, R2b, R3, and R4 against `repo_root_fd` and `gen_dev_fd`.
+/// Prints every violation naming the file and entry, then returns the first error encountered.
+pub fn checkTree(
+    a: std.mem.Allocator,
+    repo_root_fd: fsopen.Fd,
+    gen_dev_fd: fsopen.Fd,
+    kernel_groups: []const GroupUnitList,
+    metal_units: []const MetalUnitSpec,
+    exceptions: []const TrackedException,
+    allowlist: AllowlistConfig,
+) !void {
+    var first_err: ?anyerror = null;
+
+    const q = allowlist.quiet;
+
+    // ── R1 table sanity (duplicate groups, duplicate units, cross-group duplicate basenames) ──
+    for (kernel_groups, 0..) |kg, gi| {
+        for (kernel_groups[0..gi]) |prev_kg| {
+            if (std.mem.eql(u8, prev_kg.group, kg.group)) {
+                logFail(q, "[kernel-groups-check] R1 FAIL duplicate KERNEL_GROUPS entry '{s}'\n", .{kg.group});
+                recordErr(&first_err, error.InvalidGroupTable);
+            }
+        }
+        for (kg.units, 0..) |unit, ui| {
+            if (!std.mem.endsWith(u8, unit, ".qkh.hpp") or std.mem.indexOfScalar(u8, unit, '/') != null) {
+                logFail(q, "[kernel-groups-check] R1 FAIL packages/groups/{s}/units.zig: invalid unit name '{s}'\n", .{ kg.group, unit });
+                recordErr(&first_err, error.InvalidGroupTable);
+            }
+            for (kg.units[0..ui]) |prev_u| {
+                if (std.mem.eql(u8, prev_u, unit)) {
+                    logFail(q, "[kernel-groups-check] R1 FAIL packages/groups/{s}/units.zig: duplicate unit '{s}'\n", .{ kg.group, unit });
+                    recordErr(&first_err, error.InvalidGroupTable);
+                }
+            }
+            for (kernel_groups[0..gi]) |other_kg| {
+                for (other_kg.units) |other_u| {
+                    if (std.mem.eql(u8, other_u, unit)) {
+                        logFail(
+                            q,
+                            "[kernel-groups-check] R1 FAIL duplicate composable header basename '{s}' in groups '{s}' and '{s}'\n",
+                            .{ unit, other_kg.group, kg.group },
+                        );
+                        recordErr(&first_err, error.DuplicateComposableHeaderBasename);
+                    }
+                }
+            }
+        }
+    }
+
+    var pkgs_dir = try fsopen.openDirBeneath(a, repo_root_fd, "packages");
+    defer pkgs_dir.close();
+    var groups_dir = try fsopen.openDirBeneath(a, pkgs_dir.fd, "groups");
+    defer groups_dir.close();
+
+    var hits = try AllowlistHits.init(a, allowlist);
+    defer hits.deinit(a);
+
+    var packages: std.ArrayListUnmanaged(PackageInfo) = .empty;
+    defer {
+        for (packages.items) |*p| p.deinit(a);
+        packages.deinit(a);
+    }
+
+    var disk_composables: std.ArrayListUnmanaged(DiskComposable) = .empty;
+    defer {
+        for (disk_composables.items) |*dc| dc.deinit(a);
+        disk_composables.deinit(a);
+    }
+
+    // Track `common/include/*.qk.hpp` for R2b lookup (`qs_smoke_kernel.qk.hpp`).
+    var extra_include_units: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (extra_include_units.items) |s| a.free(s);
+        extra_include_units.deinit(a);
+    }
+
+    // ── Pass 1: discover groups, manifests, composable headers, standalone units, and backends.tsv ──
+    {
+        var it = try fsopen.iterate(a, groups_dir.fd);
+        defer it.deinit();
+        while (try it.next()) |ent| {
+            if (ent.kind != .directory) continue;
+            var gdir = try fsopen.openDirBeneath(a, groups_dir.fd, ent.name);
+            defer gdir.close();
+
+            var standalone_rels: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (standalone_rels.items) |r| a.free(r);
+                standalone_rels.deinit(a);
+            }
+
+            const yaml_opt: ?[]u8 = fsopen.readAlloc(a, gdir.fd, "quickpack.yaml", .{
+                .source = .project,
+                .max_bytes = 1024 * 1024,
+            }) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            defer if (yaml_opt) |y| a.free(y);
+
+            if (yaml_opt == null) {
+                var allowed = false;
+                for (allowlist.non_package_dirs, 0..) |d, idx| {
+                    if (std.mem.eql(u8, d, ent.name)) {
+                        hits.non_package_dirs[idx] += 1;
+                        allowed = true;
+                        break;
+                    }
+                }
+                if (!allowed) {
+                    logFail(
+                        q,
+                        "[kernel-groups-check] R4 FAIL packages/groups/{s}: missing quickpack.yaml (not in NON_PACKAGE_GROUP_DIRS)\n",
+                        .{ent.name},
+                    );
+                    recordErr(&first_err, error.MissingGroupManifest);
+                } else {
+                    const aux_v: NonPackageAuxVisitor = .{ .allowlist = allowlist, .hits = &hits };
+                    try walkGroupTree(a, gdir.fd, "", &aux_v);
+                }
+                // Still walk for misplaced/unlisted `.qkh.hpp` headers in non-package dirs (R1).
+                const disc_v: DiscoveryVisitor = .{
+                    .group_name = ent.name,
+                    .pkg_opt = null,
+                    .composables = &disk_composables,
+                    .standalone_rels = &standalone_rels,
+                };
+                try walkGroupTree(a, gdir.fd, "", &disc_v);
+                continue;
+            }
+
+            var pkg = parseManifestSummary(a, ent.name, yaml_opt.?) catch |err| {
+                logFail(q, "[kernel-groups-check] R4 FAIL packages/groups/{s}/quickpack.yaml: {s}\n", .{ ent.name, @errorName(err) });
+                return err;
+            };
+            errdefer pkg.deinit(a);
+
+            const disc_v: DiscoveryVisitor = .{
+                .group_name = ent.name,
+                .pkg_opt = &pkg,
+                .composables = &disk_composables,
+                .standalone_rels = &standalone_rels,
+            };
+            try walkGroupTree(a, gdir.fd, "", &disc_v);
+
+            // Collect `common/include/*.qk.hpp` for R2b (`qs_smoke_kernel.qk.hpp`).
+            if (std.mem.eql(u8, ent.name, "common")) {
+                if (fsopen.openDirBeneath(a, gdir.fd, "include")) |inc_dir_val| {
+                    var inc_dir = inc_dir_val;
+                    defer inc_dir.close();
+                    var iit = try fsopen.iterate(a, inc_dir.fd);
+                    defer iit.deinit();
+                    while (try iit.next()) |ient| {
+                        if (ient.kind == .file and isStandaloneUnitFile(ient.name)) {
+                            try extra_include_units.append(a, try a.dupe(u8, ient.name));
+                        }
+                    }
+                } else |_| {}
+            }
+
+            // ── R2: parse backends.tsv if present and compare against standalone_rels ──
+            const btsv_opt: ?[]u8 = fsopen.readAlloc(a, gdir.fd, "backends.tsv", .{
+                .source = .project,
+                .max_bytes = 1024 * 1024,
+            }) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            defer if (btsv_opt) |b| a.free(b);
+
+            if (btsv_opt) |btsv_bytes| {
+                pkg.has_backends_tsv = true;
+                const rows = btsv.parseAllAlloc(a, btsv_bytes) catch |err| {
+                    logFail(
+                        q,
+                        "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: parse error {s}\n",
+                        .{ ent.name, @errorName(err) },
+                    );
+                    recordErr(&first_err, err);
+                    try packages.append(a, pkg);
+                    continue;
+                };
+                defer a.free(rows);
+
+                for (rows) |row| {
+                    if (std.mem.endsWith(u8, row.rel_path, ".qkh.hpp")) {
+                        logFail(
+                            q,
+                            "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: composable header '{s}' must not appear in backends.tsv\n",
+                            .{ ent.name, row.rel_path },
+                        );
+                        recordErr(&first_err, error.ComposableHeaderInBackendsTsv);
+                        continue;
+                    }
+                    var on_disk = false;
+                    for (standalone_rels.items) |sr| {
+                        if (std.mem.eql(u8, sr, row.rel_path)) {
+                            on_disk = true;
+                            break;
+                        }
+                    }
+                    if (!on_disk) {
+                        logFail(
+                            q,
+                            "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: row '{s}' has no matching standalone unit under kernels/\n",
+                            .{ ent.name, row.rel_path },
+                        );
+                        recordErr(&first_err, error.ExtraBackendsTsvRow);
+                        continue;
+                    }
+                    try pkg.standalone_units.append(a, .{
+                        .rel_path = try a.dupe(u8, row.rel_path),
+                        .basename = try a.dupe(u8, pathBasename(row.rel_path)),
+                        .backends = row.backends,
+                        .math_mode = row.math_mode,
+                    });
+                }
+
+                for (standalone_rels.items) |sr| {
+                    var listed = false;
+                    for (rows) |row| {
+                        if (std.mem.eql(u8, row.rel_path, sr)) {
+                            listed = true;
+                            break;
+                        }
+                    }
+                    if (!listed) {
+                        logFail(
+                            q,
+                            "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: standalone unit '{s}' missing row\n",
+                            .{ ent.name, sr },
+                        );
+                        recordErr(&first_err, error.MissingBackendsTsvRow);
+                    }
+                }
+            } else {
+                // No backends.tsv -> default all four backends and `precise`.
+                for (standalone_rels.items) |sr| {
+                    try pkg.standalone_units.append(a, .{
+                        .rel_path = try a.dupe(u8, sr),
+                        .basename = try a.dupe(u8, pathBasename(sr)),
+                        .backends = btsv.BackendMask.all(),
+                        .math_mode = .precise,
+                    });
+                }
+            }
+
+            try packages.append(a, pkg);
+        }
+    }
+
+    // ── R1: compare disk `.qkh.hpp` files against `kernel_groups` ──
+    for (disk_composables.items) |dc| {
+        const expected_rel = try std.fmt.allocPrint(a, "kernels/{s}", .{dc.basename});
+        defer a.free(expected_rel);
+        if (!std.mem.eql(u8, dc.rel_in_group, expected_rel)) {
+            logFail(
+                q,
+                "[kernel-groups-check] R1 FAIL packages/groups/{s}/{s}: composable header must sit directly in packages/groups/{s}/kernels/\n",
+                .{ dc.group, dc.rel_in_group, dc.group },
+            );
+            recordErr(&first_err, error.MisplacedComposableHeader);
+        }
+        if (!isTabledComposableGroup(kernel_groups, dc.group)) {
+            logFail(
+                q,
+                "[kernel-groups-check] R1 FAIL packages/groups/{s}/{s}: group '{s}' has composable headers but no KERNEL_GROUPS entry\n",
+                .{ dc.group, dc.rel_in_group, dc.group },
+            );
+            recordErr(&first_err, error.UntabledComposableGroup);
+        }
+    }
+
+    for (kernel_groups) |kg| {
+        // Every disk `.qkh.hpp` in `<kg.group>/kernels/` must appear in `kg.units`.
+        for (disk_composables.items) |dc| {
+            if (!std.mem.eql(u8, dc.group, kg.group)) continue;
+            const expected_rel = try std.fmt.allocPrint(a, "kernels/{s}", .{dc.basename});
+            defer a.free(expected_rel);
+            if (!std.mem.eql(u8, dc.rel_in_group, expected_rel)) continue;
+            var listed = false;
+            for (kg.units) |u| {
+                if (std.mem.eql(u8, u, dc.basename)) {
+                    listed = true;
+                    break;
+                }
+            }
+            if (!listed) {
+                logFail(
+                    q,
+                    "[kernel-groups-check] R1 FAIL packages/groups/{s}/kernels/{s}: file on disk is not listed in packages/groups/{s}/units.zig\n",
+                    .{ kg.group, dc.basename, kg.group },
+                );
+                recordErr(&first_err, error.UnlistedComposableHeader);
+            }
+        }
+        // Every listed unit in `kg.units` must exist on disk in `<kg.group>/kernels/`.
+        for (kg.units) |u| {
+            const expected_rel = try std.fmt.allocPrint(a, "kernels/{s}", .{u});
+            defer a.free(expected_rel);
+            var exists = false;
+            for (disk_composables.items) |dc| {
+                if (std.mem.eql(u8, dc.group, kg.group) and std.mem.eql(u8, dc.rel_in_group, expected_rel)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                logFail(
+                    q,
+                    "[kernel-groups-check] R1 FAIL packages/groups/{s}/units.zig: listed unit '{s}' missing on disk\n",
+                    .{ kg.group, u },
+                );
+                recordErr(&first_err, error.MissingComposableHeader);
+            }
+        }
+    }
+
+    // ── R2b: verify `src/metal_units.zig` math modes match `backends.tsv` (or `precise`) ──
+    for (metal_units) |mu| {
+        var match_count: usize = 0;
+        var expected_mode: btsv.UnitMathMode = .precise;
+        var matched_src: []const u8 = "";
+
+        for (packages.items) |pkg| {
+            for (pkg.standalone_units.items) |su| {
+                if (std.mem.eql(u8, su.basename, mu.name)) {
+                    match_count += 1;
+                    expected_mode = su.math_mode;
+                    matched_src = pkg.dir_name;
+                }
+            }
+        }
+        for (extra_include_units.items) |iu| {
+            if (std.mem.eql(u8, iu, mu.name)) {
+                match_count += 1;
+                expected_mode = .precise;
+                matched_src = "common/include";
+            }
+        }
+
+        if (match_count == 0) {
+            logFail(
+                q,
+                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' not found in any kernel group\n",
+                .{mu.name},
+            );
+            recordErr(&first_err, error.UnknownMetalUnit);
+            continue;
+        }
+        if (match_count > 1) {
+            logFail(
+                q,
+                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' matches {d} kernel-group files\n",
+                .{ mu.name, match_count },
+            );
+            recordErr(&first_err, error.AmbiguousMetalUnit);
+            continue;
+        }
+        const primary_ok = mu.modes.len >= 1 and std.mem.eql(u8, mu.modes[0], expected_mode.name());
+        const extra_ok = mu.modes.len == 1 or (mu.modes.len == 2 and std.mem.eql(u8, mu.modes[1], "fast"));
+        if (!primary_ok or !extra_ok) {
+            const actual = if (mu.modes.len > 0) mu.modes[0] else "<empty>";
+            logFail(
+                q,
+                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' (group '{s}') has mode '{s}' (count={d}), expected '{s}' (optional secondary 'fast' only)\n",
+                .{ mu.name, matched_src, actual, mu.modes.len, expected_mode.name() },
+            );
+            recordErr(&first_err, error.MetalUnitMathModeMismatch);
+        }
+    }
+
+    // ── R3: `quickpack.yaml` `endpoints:` equals union of group's unit backends ──
+    {
+        const manifest_bytes = fsopen.readAlloc(a, gen_dev_fd, "manifest.tsv", .{
+            .source = .project,
+            .max_bytes = 4 * 1024 * 1024,
+        }) catch |err| {
+            logFail(q, "[kernel-groups-check] R3 FAIL manifest.tsv: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        defer a.free(manifest_bytes);
+
+        const manifest_masks = parseGeneratedManifestHeaderBackends(a, manifest_bytes, kernel_groups, q) catch |err| blk: {
+            recordErr(&first_err, err);
+            break :blk null;
+        };
+        defer if (manifest_masks) |mm| a.free(mm);
+
+        if (manifest_masks) |mm| {
+            for (mm) |gm| {
+                var found_pkg = false;
+                for (packages.items) |pkg| {
+                    if (std.mem.eql(u8, pkg.dir_name, gm.group)) {
+                        found_pkg = true;
+                        break;
+                    }
+                }
+                if (!found_pkg) {
+                    logFail(
+                        q,
+                        "[kernel-groups-check] R3 FAIL packages/groups/{s}: KERNEL_GROUPS entry has no quickpack.yaml package\n",
+                        .{gm.group},
+                    );
+                    recordErr(&first_err, error.MissingGroupManifest);
+                }
+            }
+            for (packages.items) |pkg| {
+                var has_units = pkg.standalone_units.items.len > 0;
+                var expected: btsv.BackendMask = .{};
+                for (pkg.standalone_units.items) |su| {
+                    expected = expected.merge(su.backends);
+                }
+                for (mm) |gm| {
+                    if (std.mem.eql(u8, gm.group, pkg.dir_name)) {
+                        has_units = true;
+                        expected = expected.merge(gm.backends);
+                        break;
+                    }
+                }
+                if (!has_units) continue;
+
+                if (!pkg.has_endpoints or !expected.eql(pkg.endpoints)) {
+                    var exp_buf: [64]u8 = undefined;
+                    var got_buf: [64]u8 = undefined;
+                    logFail(
+                        q,
+                        "[kernel-groups-check] R3 FAIL packages/groups/{s}/quickpack.yaml: endpoints=[{s}] != unit backend union [{s}]\n",
+                        .{
+                            pkg.dir_name,
+                            formatBackendMask(pkg.endpoints, &got_buf),
+                            formatBackendMask(expected, &exp_buf),
+                        },
+                    );
+                    recordErr(&first_err, error.EndpointMismatch);
+                }
+            }
+        }
+    }
+
+    // ── R4: Pass 2 — scan package sources, validate deps/cycles/waivers/allowlists ──
+    for (packages.items) |*pkg| {
+        var gdir = try fsopen.openDirBeneath(a, groups_dir.fd, pkg.dir_name);
+        defer gdir.close();
+        const rel = try std.fmt.allocPrint(a, "packages/groups/{s}", .{pkg.dir_name});
+        defer a.free(rel);
+        const pkg_v: PackageScanVisitor = .{
+            .packages = packages.items,
+            .kernel_groups = kernel_groups,
+            .pkg = pkg,
+            .allowlist = allowlist,
+            .hits = &hits,
+        };
+        walkGroupTree(a, gdir.fd, rel, &pkg_v) catch |err| {
+            recordErr(&first_err, err);
+        };
+    }
+
+    validatePackages(a, packages.items, exceptions, q) catch |err| {
+        recordErr(&first_err, err);
+    };
+
+    checkStaleAllowlists(allowlist, &hits) catch |err| {
+        recordErr(&first_err, err);
+    };
+
+    if (first_err) |e| return e;
+}
+
+fn buildRuntimeMetalUnitSpecs(a: std.mem.Allocator) ![]MetalUnitSpec {
+    var list: std.ArrayList(MetalUnitSpec) = .empty;
+    errdefer {
+        for (list.items) |spec| a.free(spec.modes);
+        list.deinit(a);
+    }
+    for (metal_units_mod.units) |u| {
+        const modes = try a.alloc([]const u8, u.modes.len);
+        errdefer a.free(modes);
+        for (u.modes, 0..) |m, i| {
+            modes[i] = m.name();
+        }
+        try list.append(a, .{ .name = u.name, .modes = modes });
+    }
+    return list.toOwnedSlice(a);
+}
+
+fn usage() noreturn {
+    std.debug.print(
+        "usage: kernel-groups-check --repo <repo_root> --gen-dev <gen_dev_dir> [--group <name> <u1,u2,...>]...\n",
+        .{},
+    );
+    std.process.exit(2);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.gpa;
+    const args = try init.minimal.args.toSlice(a);
+    defer a.free(args);
+
+    var repo_path: ?[]const u8 = null;
+    var gen_dev_path: ?[]const u8 = null;
+    var groups: std.ArrayList(GroupUnitList) = .empty;
+    defer {
+        for (groups.items) |g| a.free(g.units);
+        groups.deinit(a);
+    }
+
+    var i: usize = 1;
+    while (i < args.len) {
+        if (std.mem.eql(u8, args[i], "--repo")) {
+            if (i + 1 >= args.len) usage();
+            repo_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, args[i], "--gen-dev")) {
+            if (i + 1 >= args.len) usage();
+            gen_dev_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, args[i], "--group")) {
+            if (i + 2 >= args.len) usage();
+            const gname = args[i + 1];
+            const csv = args[i + 2];
+            var unit_list: std.ArrayList([]const u8) = .empty;
+            errdefer unit_list.deinit(a);
+            if (csv.len > 0) {
+                var it = std.mem.splitScalar(u8, csv, ',');
+                while (it.next()) |u| {
+                    try unit_list.append(a, u);
+                }
+            }
+            try groups.append(a, .{
+                .group = gname,
+                .units = try unit_list.toOwnedSlice(a),
+            });
+            i += 3;
+        } else {
+            usage();
+        }
+    }
+
+    const rpath = repo_path orelse usage();
+    const gpath = gen_dev_path orelse usage();
+
+    var repo_dir = try fsopen.openDir(a, fsopen.CWD, rpath, .{ .source = .project, .max_bytes = 0 });
+    defer repo_dir.close();
+    var gen_dir = try fsopen.openDir(a, fsopen.CWD, gpath, .{ .source = .project, .max_bytes = 0 });
+    defer gen_dir.close();
+
+    const mu_specs = try buildRuntimeMetalUnitSpecs(a);
+    defer {
+        for (mu_specs) |spec| a.free(spec.modes);
+        a.free(mu_specs);
+    }
+
+    checkTree(a, repo_dir.fd, gen_dir.fd, groups.items, mu_specs, &TRACKED_EXCEPTIONS, .{}) catch |err| {
+        std.debug.print("[kernel-groups-check] FAILED: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+}
+
+// ============================================================================
+// Unit tests (synthetic temp trees covering EVERY rule break in R1, R2, R2b, R3, R4)
+// ============================================================================
+
+fn writeTmpFile(a: std.mem.Allocator, root_fd: fsopen.Fd, sub_path: []const u8, data: []const u8) !void {
+    if (std.mem.lastIndexOfScalar(u8, sub_path, '/')) |slash| {
+        var dir = try fsopen.makeDirBeneath(a, root_fd, sub_path[0..slash], .{ .source = .project, .max_bytes = 0 });
+        dir.close();
+    }
+    try fsopen.replaceFile(a, root_fd, sub_path, data, .{ .source = .project, .max_bytes = 0 });
+}
+
+fn seedValidFixtureTree(a: std.mem.Allocator, root_fd: fsopen.Fd) !void {
+    // Unitless group `common` (skipped by R3) with `include/qs_smoke_kernel.qk.hpp`.
+    try writeTmpFile(a, root_fd, "repo/packages/groups/common/quickpack.yaml",
+        \\package:
+        \\  name: quickgroup-common
+        \\endpoints:
+        \\  - metal
+        \\  - cuda
+        \\  - rdna4
+        \\  - hip
+        \\
+    );
+    try writeTmpFile(a, root_fd, "repo/packages/groups/common/include/qs_smoke_kernel.qk.hpp", "// smoke\n");
+
+    // Composable group `fusion`.
+    try writeTmpFile(a, root_fd, "repo/packages/groups/fusion/quickpack.yaml",
+        \\package:
+        \\  name: quickgroup-fusion
+        \\endpoints:
+        \\  - metal
+        \\  - cuda
+        \\  - rdna4
+        \\  - hip
+        \\
+    );
+    try writeTmpFile(a, root_fd, "repo/packages/groups/fusion/kernels/map_core.qkh.hpp", "// map\n");
+
+    // Composable group `nax_int8` (metal-only).
+    try writeTmpFile(a, root_fd, "repo/packages/groups/nax_int8/quickpack.yaml",
+        \\package:
+        \\  name: quickgroup-nax-int8
+        \\endpoints:
+        \\  - metal
+        \\
+    );
+    try writeTmpFile(a, root_fd, "repo/packages/groups/nax_int8/kernels/nax_int8_core.qkh.hpp", "// nax_int8\n");
+
+    // Standalone group `llm` with backends.tsv (metal,cuda,hip,rdna4_hsa precise + metal mlx_safe) and a `.h` include file.
+    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/quickpack.yaml",
+        \\package:
+        \\  name: quickgroup-llm
+        \\endpoints:
+        \\  - metal
+        \\  - cuda
+        \\  - rdna4
+        \\  - hip
+        \\
+    );
+    try writeTmpFile(
+        a,
+        root_fd,
+        "repo/packages/groups/llm/backends.tsv",
+        "kernels/qs_llm_core.qk.hpp\tmetal,cuda,hip,rdna4_hsa\tprecise\n" ++
+            "kernels/qs_llm_trans.qk.hpp\tmetal\tmlx_safe\n",
+    );
+    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", "// core\n");
+    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/kernels/qs_llm_trans.qk.hpp", "// trans\n");
+    try writeTmpFile(a, root_fd, "repo/packages/groups/llm/kernels/helper.h", "// helper include (not a standalone unit)\n");
+
+    // Standalone group `formats` with NO backends.tsv (defaults to all 4 backends + precise).
+    try writeTmpFile(a, root_fd, "repo/packages/groups/formats/quickpack.yaml",
+        \\package:
+        \\  name: quickgroup-formats
+        \\endpoints:
+        \\  - metal
+        \\  - cuda
+        \\  - rdna4
+        \\  - hip
+        \\
+    );
+    try writeTmpFile(a, root_fd, "repo/packages/groups/formats/kernels/qs_formats_decode.qk.hpp", "// fmt\n");
+
+    // Non-package group `qwen4` (skipped by R3 and R4).
+    try writeTmpFile(a, root_fd, "repo/packages/groups/qwen4/harness.zig", "const x = 1;\n");
+
+    // Generated manifest.tsv.
+    try writeTmpFile(
+        a,
+        root_fd,
+        "gen_dev/manifest.tsv",
+        "kind\tpath\tgraphs\tbackends\tmetal_std\tmath_modes\n" ++
+            "unit\tsmoke_metal.metal\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
+            "header\tmap_core.qkh.hpp\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
+            "header\tnax_int8/nax_int8_core.qkh.hpp\tnax_g\tmetal\tmetal4.0\tfast\n",
+    );
+}
+
+fn runFixtureCheck(
+    a: std.mem.Allocator,
+    root_fd: fsopen.Fd,
+    groups: []const GroupUnitList,
+    metal_units: []const MetalUnitSpec,
+    allowlist: AllowlistConfig,
+) !void {
+    var repo_dir = try fsopen.openDirBeneath(a, root_fd, "repo");
+    defer repo_dir.close();
+    var gen_dir = try fsopen.openDirBeneath(a, root_fd, "gen_dev");
+    defer gen_dir.close();
+
+    try checkTree(a, repo_dir.fd, gen_dir.fd, groups, metal_units, &.{}, allowlist);
+}
+
+const FIXTURE_GROUPS = [_]GroupUnitList{
+    .{ .group = "fusion", .units = &.{"map_core.qkh.hpp"} },
+    .{ .group = "nax_int8", .units = &.{"nax_int8_core.qkh.hpp"} },
+};
+
+const FIXTURE_METAL_UNITS = [_]MetalUnitSpec{
+    .{ .name = "qs_llm_core.qk.hpp", .modes = &.{"precise"} },
+    .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"mlx_safe"} },
+    .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+    .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
+};
+
+const FIXTURE_ALLOWLIST = AllowlistConfig{
+    .check_stale = false,
+    .quiet = true,
+};
+
+test "kernel-groups-check: baseline synthetic tree passes all rules (R1, R2, R2b, R3, R4)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try seedValidFixtureTree(a, tmp.dir.handle);
+    try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
+}
+
+test "kernel-groups-check: R1 rejects unlisted header, missing listed header, subfolder header, duplicate basename, and untabled group" {
+    const a = std.testing.allocator;
+
+    // 1. Header on disk not in KERNEL_UNITS.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/fusion/kernels/stray.qkh.hpp", "// stray\n");
+        try std.testing.expectError(
+            error.UnlistedComposableHeader,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 2. Listed name in KERNEL_UNITS with no file on disk.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        const bad_groups = [_]GroupUnitList{
+            .{ .group = "fusion", .units = &.{ "map_core.qkh.hpp", "ghost.qkh.hpp" } },
+            .{ .group = "nax_int8", .units = &.{"nax_int8_core.qkh.hpp"} },
+        };
+        try std.testing.expectError(
+            error.MissingComposableHeader,
+            runFixtureCheck(a, tmp.dir.handle, &bad_groups, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 3. Header in a subfolder of `kernels/`.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/fusion/kernels/sub/nested.qkh.hpp", "// nested\n");
+        try std.testing.expectError(
+            error.MisplacedComposableHeader,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 4. Duplicate basename in two groups.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/nax_int8/kernels/map_core.qkh.hpp", "// dup\n");
+        const dup_groups = [_]GroupUnitList{
+            .{ .group = "fusion", .units = &.{"map_core.qkh.hpp"} },
+            .{ .group = "nax_int8", .units = &.{ "nax_int8_core.qkh.hpp", "map_core.qkh.hpp" } },
+        };
+        try std.testing.expectError(
+            error.DuplicateComposableHeaderBasename,
+            runFixtureCheck(a, tmp.dir.handle, &dup_groups, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 5. Group with `.qkh.hpp` headers and no table row.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/rogue.qkh.hpp", "// rogue\n");
+        try std.testing.expectError(
+            error.UntabledComposableGroup,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+}
+
+test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalone row, and extra row" {
+    const a = std.testing.allocator;
+
+    // 1. `.qkh.hpp` row in `backends.tsv`.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/packages/groups/nax_int8/backends.tsv",
+            "kernels/nax_int8_core.qkh.hpp\tmetal\tprecise\n",
+        );
+        try std.testing.expectError(
+            error.ComposableHeaderInBackendsTsv,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 2. Standalone unit on disk with no `backends.tsv` row.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/unlisted.metal", "// unlisted\n");
+        try std.testing.expectError(
+            error.MissingBackendsTsvRow,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 3. `backends.tsv` row naming a nonexistent standalone unit.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/packages/groups/llm/backends.tsv",
+            "kernels/qs_llm_core.qk.hpp\tmetal,cuda,hip,rdna4_hsa\tprecise\n" ++
+                "kernels/qs_llm_trans.qk.hpp\tmetal\tmlx_safe\n" ++
+                "kernels/ghost.qk.hpp\tmetal\tprecise\n",
+        );
+        try std.testing.expectError(
+            error.ExtraBackendsTsvRow,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+}
+
+test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 rejects quickpack.yaml endpoint drift" {
+    const a = std.testing.allocator;
+
+    // 1. R2b: metal_units mode differs from `backends.tsv` row (`mlx_safe` vs `precise`).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        const bad_mu = [_]MetalUnitSpec{
+            .{ .name = "qs_llm_core.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
+        };
+        try std.testing.expectError(
+            error.MetalUnitMathModeMismatch,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &bad_mu, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 2. R2b: metal_units mode differs from default `precise` for group with no `backends.tsv`.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        const bad_mu = [_]MetalUnitSpec{
+            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"mlx_safe"} },
+        };
+        try std.testing.expectError(
+            error.MetalUnitMathModeMismatch,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &bad_mu, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 2b. R2b dual-mode (#723): `{precise, fast}` and `{mlx_safe, fast}` pass;
+    // `{precise, mlx_safe}`, `{fast, precise}`, and `{precise, fast, fast}` fail MetalUnitMathModeMismatch.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        const ok_dual_mu = [_]MetalUnitSpec{
+            .{ .name = "qs_llm_core.qk.hpp", .modes = &.{ "precise", "fast" } },
+            .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{ "mlx_safe", "fast" } },
+            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
+        };
+        try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &ok_dual_mu, FIXTURE_ALLOWLIST);
+
+        const bad_secondary_modes = [_][]const []const u8{
+            &.{ "precise", "mlx_safe" },
+            &.{ "fast", "precise" },
+            &.{ "precise", "fast", "fast" },
+        };
+        for (bad_secondary_modes) |modes| {
+            const bad_mu = [_]MetalUnitSpec{
+                .{ .name = "qs_llm_core.qk.hpp", .modes = modes },
+            };
+            try std.testing.expectError(
+                error.MetalUnitMathModeMismatch,
+                runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &bad_mu, FIXTURE_ALLOWLIST),
+            );
+        }
+    }
+
+    // 3. R3: `quickpack.yaml` endpoints differ from union of unit backends (e.g. manifest has all 4, yaml has metal only).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "gen_dev/manifest.tsv",
+            "kind\tpath\tgraphs\tbackends\tmetal_std\tmath_modes\n" ++
+                "header\tmap_core.qkh.hpp\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
+                "header\tnax_int8/nax_int8_core.qkh.hpp\tnax_g\tmetal,cuda,hip,rdna4_hsa\tmetal4.0\tfast\n",
+        );
+        try std.testing.expectError(
+            error.EndpointMismatch,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+}
+
+test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_generated ownership, tightened fmt skipping, cycles, waivers, and stale allowlists" {
+    const a = std.testing.allocator;
+    const cfg = AllowlistConfig{ .check_stale = false, .quiet = true };
+
+    // 1. Missing declared `@import` dependency fails closed, including `@import("qs_fusion_generated")` (M5).
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+            try parseManifestSummary(a, "formats", "package:\n  name: quickgroup-formats\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        try scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[1], "formats/src/root.zig",
+            \\const fg = @import("qs_fusion_generated");
+        , cfg, null);
+        try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &.{}, true));
+    }
+
+    // 2. Unknown non-local `@import` (and `@import("units")` in non-composable group) fails closed.
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "formats", "package:\n  name: quickgroup-formats\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        try std.testing.expectError(
+            error.UnknownZigImport,
+            scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[0], "formats/src/root.zig",
+                \\const qd = @import("quickdevice");
+            , cfg, null),
+        );
+        try std.testing.expectError(
+            error.UnknownZigImport,
+            scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[0], "formats/src/root.zig",
+                \\const u = @import("units");
+            , cfg, null),
+        );
+    }
+
+    // 3. `.cpp_header` resolves via `KERNEL_UNITS` (rejects unlisted header or wrong group prefix).
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
+            try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        // Valid header in KERNEL_UNITS requires dependency.
+        try scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[1], "fusion/src/graphs.zig",
+            \\const x = .{ .cpp_header = "nax_int8/nax_int8_core.qkh.hpp" };
+        , cfg, null);
+        try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &.{}, true));
+
+        // Header NOT in KERNEL_UNITS fails closed even with a valid group prefix.
+        try std.testing.expectError(
+            error.UnknownCppHeaderPrefix,
+            scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[1], "fusion/src/graphs.zig",
+                \\const x = .{ .cpp_header = "nax_int8/not_in_units.qkh.hpp" };
+            , cfg, null),
+        );
+    }
+
+    // 4. Tightened `{` format-placeholder skipping.
+    try std.testing.expect(hasValidFmtPlaceholder("{s}"));
+    try std.testing.expect(hasValidFmtPlaceholder("prefix_{d}_suffix"));
+    try std.testing.expect(!hasValidFmtPlaceholder("{unclosed"));
+    try std.testing.expect(!hasValidFmtPlaceholder("{{escaped}}"));
+    try std.testing.expect(!hasValidFmtPlaceholder("plain_prefix"));
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        // Legitimate format placeholder prefix is skipped.
+        try scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[0], "fusion/src/a.zig",
+            \\const p = "{s}/qs_smoke_kernel.qk.hpp";
+        , cfg, null);
+        // Unclosed `{`, escaped `{{...}}`, or bad concrete prefix with `{s}` in filename fail closed!
+        try std.testing.expectError(
+            error.UnknownCppHeaderPrefix,
+            scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[0], "fusion/src/a.zig",
+                \\const p = "{unclosed/foo.qkh.hpp";
+            , cfg, null),
+        );
+        try std.testing.expectError(
+            error.UnknownCppHeaderPrefix,
+            scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[0], "fusion/src/a.zig",
+                \\const p = "{{escaped}}/foo.qkh.hpp";
+            , cfg, null),
+        );
+        try std.testing.expectError(
+            error.UnknownCppHeaderPrefix,
+            scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[0], "fusion/src/a.zig",
+                \\const p = "ghost_group/{s}.qkh.hpp";
+            , cfg, null),
+        );
+    }
+
+    // 5. Generated umbrella header `#include "nax_int8_all_units.h"` produces `.c_include` dep ref.
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
+            try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        try scanCppIncludes(a, &pkgs, &FIXTURE_GROUPS, &pkgs[1], "packages/groups/fusion/test/gen_verify.cpp",
+            \\#include "fusion_all_units.h"
+            \\#include "nax_int8_all_units.h"
+        , cfg, null);
+        try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &.{}, true));
+    }
+
+    // 6. Tracked #905 exception does NOT waive `@import("quickgroup_nax_int8")` in fusion.
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "nax_bf16", "package:\n  name: quickgroup-nax-bf16\n"),
+            try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
+            try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        try scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[2], "fusion/src/root.zig",
+            \\const mutant_ni8 = @import("quickgroup_nax_int8");
+        , cfg, null);
+        try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &TRACKED_EXCEPTIONS, true));
+    }
+
+    // 7. Cycles and stale tracked waivers fail closed.
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "a", "package:\n  name: quickgroup-a\ndependencies:\n  quickgroup-b:\n    version: \"^0.1.0\"\n"),
+            try parseManifestSummary(a, "b", "package:\n  name: quickgroup-b\ndependencies:\n  quickgroup-c:\n    version: \"^0.1.0\"\n"),
+            try parseManifestSummary(a, "c", "package:\n  name: quickgroup-c\ndependencies:\n  quickgroup-a:\n    version: \"^0.1.0\"\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        try std.testing.expectError(error.CyclicManifestDependency, validatePackages(a, &pkgs, &.{}, true));
+    }
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
+            try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        try scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[1], "fusion/src/graphs.zig",
+            \\const x = .{ .cpp_header = "nax_int8/nax_int8_core.qkh.hpp" };
+        , cfg, null);
+        const partial_stale = [_]TrackedException{.{
+            .package = "quickgroup-fusion",
+            .waived = &.{
+                .{ .dep = "quickgroup-nax-int8", .kind = .cpp_header },
+                .{ .dep = "quickgroup-nax-int8", .kind = .c_include },
+            },
+            .issue = "#905",
+            .reason = "stale c_include waiver",
+        }};
+        try std.testing.expectError(error.StaleTrackedException, validatePackages(a, &pkgs, &partial_stale, true));
+    }
+
+    // 8. Stale allowlist entries fail closed for all 4 allowlists.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        const stale_np = AllowlistConfig{
+            .non_package_dirs = &.{ "qwen4", "ghost_dir" },
+            .owned_aux_modules = &.{},
+            .build_option_modules = &.{},
+            .generated_local_headers = &.{},
+            .check_stale = true,
+            .quiet = true,
+        };
+        try std.testing.expectError(
+            error.StaleAllowlistEntry,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_np),
+        );
+
+        const stale_aux = AllowlistConfig{
+            .non_package_dirs = &.{"qwen4"},
+            .owned_aux_modules = &.{.{ .mod = "unused_aux", .pkg = "quickgroup-common" }},
+            .build_option_modules = &.{},
+            .generated_local_headers = &.{},
+            .check_stale = true,
+            .quiet = true,
+        };
+        try std.testing.expectError(
+            error.StaleAllowlistEntry,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_aux),
+        );
+
+        const stale_bo = AllowlistConfig{
+            .non_package_dirs = &.{"qwen4"},
+            .owned_aux_modules = &.{},
+            .build_option_modules = &.{"unused_opts"},
+            .generated_local_headers = &.{},
+            .check_stale = true,
+            .quiet = true,
+        };
+        try std.testing.expectError(
+            error.StaleAllowlistEntry,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_bo),
+        );
+
+        const stale_gl = AllowlistConfig{
+            .non_package_dirs = &.{"qwen4"},
+            .owned_aux_modules = &.{},
+            .build_option_modules = &.{},
+            .generated_local_headers = &.{.{ .pkg = "quickgroup-fusion", .header = "unused_gen.hpp" }},
+            .check_stale = true,
+            .quiet = true,
+        };
+        try std.testing.expectError(
+            error.StaleAllowlistEntry,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, stale_gl),
+        );
+    }
+}
