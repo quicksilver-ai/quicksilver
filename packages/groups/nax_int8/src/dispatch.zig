@@ -31,7 +31,7 @@ const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("qs_fusion_generated");
 
 const op_contract = qs.op_contract;
-const graphs = fusion.graphs;
+const graphs = @import("graphs.zig");
 
 pub const NaxInt8GemmParams = graphs.NaxInt8GemmHint4lG16Bf16Params;
 pub const NaxInt8MoeParams = graphs.NaxInt8MoeParams;

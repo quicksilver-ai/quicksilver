@@ -12,6 +12,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const ck = qs.custom_kernel;
 const kg_fusion = @import("quickgroup_fusion");
+const kg_nax_int8 = @import("quickgroup_nax_int8");
 const fusion_gen = @import("qs_fusion_generated");
 const harness = @import("harness.zig");
 const sign_lut = @import("../reference/turbonax/sign_lut.zig");
@@ -2001,7 +2002,7 @@ comptime {
         "nax_gemm_i8_swiglu_fwht_quant_i1024_k2048",
     };
     for (qwen4_candidate_ids) |rid| {
-        if (kg_fusion.graphs.graphGroup(rid) != .qwen4) {
+        if (kg_nax_int8.graphs.graphGroup(rid) != .qwen4) {
             @compileError("qwen4 candidate graph must have KernelGroup.qwen4: " ++ rid);
         }
     }
@@ -2068,7 +2069,7 @@ pub fn launchDagLin02(
     xs_blk_major: bool,
 ) !void {
     try validateNaxKDim(k);
-    const g = kg_fusion.graphs;
+    const g = kg_nax_int8.graphs;
     const bn: u32 = if (n <= 2048) 32 else 64;
     const ntgs: u32 = ((m + 15) / 16) * (n / bn);
     if (xs_blk_major) {
@@ -2149,7 +2150,7 @@ pub fn launchDagLin03(
     k: u32,
 ) !void {
     try validateNaxKDim(k);
-    const g = kg_fusion.graphs;
+    const g = kg_nax_int8.graphs;
     if (n <= 4096) {
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.nax_w8a16_b256f_bn32_ks4_bf16_metal_fn,
@@ -2196,7 +2197,7 @@ pub fn launchDagLin04(
     variant: Lin04Variant,
 ) !void {
     try validateNaxKDim(k);
-    const g = kg_fusion.graphs;
+    const g = kg_nax_int8.graphs;
     switch (variant) {
         .b256f_128x64_swz3 => {
             if (n == 9856 and k == 2048) {
@@ -2315,7 +2316,7 @@ pub fn launchDagLin04SplitK2(
     k: u32,
 ) !void {
     try validateNaxKDim(k);
-    const g = kg_fusion.graphs;
+    const g = kg_nax_int8.graphs;
     const s1 = g.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage1;
     const s2 = g.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage2;
     const pso1 = try cache.getOrCompileBundle(dev, .{
@@ -2362,7 +2363,7 @@ pub fn launchDagMoe11(
 ) !void {
     try validateNaxKDim(k);
     try kg_fusion.contract.validateNaxBlock256Inter(inter);
-    const g = kg_fusion.graphs;
+    const g = kg_nax_int8.graphs;
     if (inter == 1024 and k == 2048) {
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.nax_gemm_i8_swiglu_fwht_quant_i1024_k2048_metal_fn,

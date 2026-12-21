@@ -10,8 +10,7 @@ const fusionBufSlot = common.fusionBufSlot;
 const fusionParamsSlot = common.fusionParamsSlot;
 
 test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpack + INT8 NAX GEMM" {
-    const kg_fusion = @import("quickgroup_fusion");
-    const g = kg_fusion.graphs;
+    const g = @import("quickgroup_nax_int8").graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -57,7 +56,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
     };
 
     var st: u64 = 0x4147_16A0;
-    const unpack_root = g.graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single;
+    const unpack_root = @import("quickgroup_fusion").graphs.graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single;
     const ref_root = g.graph_nax_gemm_i8_b256f_bf16.single;
     const hint4l_root = g.graph_nax_int8_gemm_hint4l_g16_bf16.single;
 
@@ -117,7 +116,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
         {
             const total_chunks16: u32 = @intCast(N * (K / 16));
             const unpack_tgs: u32 = (total_chunks16 + (256 * 32 - 1)) / (256 * 32);
-            const p_unpack: g.Qwen4Moe19UnpackHint4lG16V43Params = .{ .total_chunks16 = total_chunks16 };
+            const p_unpack: @import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params = .{ .total_chunks16 = total_chunks16 };
             const p_ref: g.NaxGemmI8B256fBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
 
             var cb = try ctx.beginCommandBuffer(true);
@@ -126,7 +125,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
             try enc.setTensorReadOnly(tw_packed, fusionBufSlot(unpack_root, "w_packed"));
             try enc.setTensorReadOnly(tmscales, fusionBufSlot(unpack_root, "mscales"));
             try enc.setTensor(tw_unpacked, fusionBufSlot(unpack_root, "q_out"));
-            try enc.setValue(g.Qwen4Moe19UnpackHint4lG16V43Params, &p_unpack, fusionParamsSlot(unpack_root));
+            try enc.setValue(@import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params, &p_unpack, fusionParamsSlot(unpack_root));
             try enc.dispatchThreadgroups(.{ unpack_tgs, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
@@ -221,8 +220,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
 }
 
 test "gpu: nax_int8 swappable in-TGP HINT8_H256 packed loader bit-exact vs unpacked INT8 NAX GEMM" {
-    const kg_fusion = @import("quickgroup_fusion");
-    const g = kg_fusion.graphs;
+    const g = @import("quickgroup_nax_int8").graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -415,8 +413,7 @@ fn bf16UlpDiff(a: u16, b: u16) u32 {
 }
 
 test "gpu: nax_int8 native INT8 GGUF Q8_0 (FG=32) loader vs f64 reference" {
-    const kg_fusion = @import("quickgroup_fusion");
-    const g = kg_fusion.graphs;
+    const g = @import("quickgroup_nax_int8").graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -583,8 +580,7 @@ test "gpu: nax_int8 native INT8 GGUF Q8_0 (FG=32) loader vs f64 reference" {
 }
 
 test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 reference" {
-    const kg_fusion = @import("quickgroup_fusion");
-    const g = kg_fusion.graphs;
+    const g = @import("quickgroup_nax_int8").graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -623,7 +619,7 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
     };
 
     var st: u64 = 0x5E51_D0A1;
-    const unpack_root = g.graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single;
+    const unpack_root = @import("quickgroup_fusion").graphs.graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single;
     const res_root = g.graph_nax_int8_gemm_hint4l_g16_residual_bf16.single;
 
     for (shapes) |sh| {
@@ -684,14 +680,14 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
         {
             const total_chunks16: u32 = @intCast(N * (K / 16));
             const unpack_tgs: u32 = (total_chunks16 + (256 * 32 - 1)) / (256 * 32);
-            const p_unpack: g.Qwen4Moe19UnpackHint4lG16V43Params = .{ .total_chunks16 = total_chunks16 };
+            const p_unpack: @import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params = .{ .total_chunks16 = total_chunks16 };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_unpack);
             try enc.setTensorReadOnly(tw_packed, fusionBufSlot(unpack_root, "w_packed"));
             try enc.setTensorReadOnly(tmscales, fusionBufSlot(unpack_root, "mscales"));
             try enc.setTensor(tw_unpacked, fusionBufSlot(unpack_root, "q_out"));
-            try enc.setValue(g.Qwen4Moe19UnpackHint4lG16V43Params, &p_unpack, fusionParamsSlot(unpack_root));
+            try enc.setValue(@import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params, &p_unpack, fusionParamsSlot(unpack_root));
             try enc.dispatchThreadgroups(.{ unpack_tgs, 1, 1 }, .{ 256, 1, 1 });
             enc.end();
             _ = try cb.commitAndWait();
@@ -796,8 +792,7 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
 }
 
 test "gpu: nax_int8 swappable bias-add epilogue on direct B256f vs f64 reference" {
-    const kg_fusion = @import("quickgroup_fusion");
-    const g = kg_fusion.graphs;
+    const g = @import("quickgroup_nax_int8").graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -1013,8 +1008,7 @@ fn nextRandByte(st: *u64) u8 {
 }
 
 test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
-    const kg_fusion = @import("quickgroup_fusion");
-    const g = kg_fusion.graphs;
+    const g = @import("quickgroup_nax_int8").graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -1187,8 +1181,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4M_G32 loader vs f64 reference" {
 }
 
 test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & tail u64) vs f64 reference" {
-    const kg_fusion = @import("quickgroup_fusion");
-    const g = kg_fusion.graphs;
+    const g = @import("quickgroup_nax_int8").graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -1421,8 +1414,7 @@ test "gpu: nax_int8 vectorized 17B OCP MXFP4->INT8 loader (incl. e8m0=0,1 FTZ & 
 }
 
 test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 MoE graphs) vs f64 reference" {
-    const kg_fusion = @import("quickgroup_fusion");
-    const g = kg_fusion.graphs;
+    const g = @import("quickgroup_nax_int8").graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
     var ctx = try qs.Context.init(std.testing.allocator);
@@ -1956,8 +1948,7 @@ test "gpu: nax_int8 NaxInt8MoeCore grouped-GEMM and weighted scatter-add (all 8 
 }
 
 test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV graphs) vs f64 reference" {
-    const kg_fusion = @import("quickgroup_fusion");
-    const g = kg_fusion.graphs;
+    const g = @import("quickgroup_nax_int8").graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
     var ctx = try qs.Context.init(std.testing.allocator);

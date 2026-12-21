@@ -7,6 +7,8 @@ const kg_common = @import("quickgroup_common");
 const fusion = @import("quickgroup_fusion");
 const units = @import("units");
 
+pub const graphs = @import("graphs.zig");
+
 pub const KERNEL_UNITS = units.KERNEL_UNITS;
 
 pub const KERNEL_SOURCES: [KERNEL_UNITS.len][]const u8 = blk: {
@@ -27,35 +29,35 @@ pub fn source(comptime name: []const u8) []const u8 {
 pub const EXPECTED_DEV_GRAPH_COUNT: usize = 27;
 pub const EXPECTED_AOT_GRAPH_COUNT: usize = 27;
 
-pub const graph_gemm_nt_bf16 = fusion.graphs.graph_nax_bf16_gemm_nt_bf16;
-pub const graph_gemm_nn_bf16 = fusion.graphs.graph_nax_bf16_gemm_nn_bf16;
-pub const graph_gemm_q4_g64_bf16 = fusion.graphs.graph_nax_bf16_gemm_q4_g64_bf16;
-pub const graph_gemm_q8_g64_bf16 = fusion.graphs.graph_nax_bf16_gemm_q8_g64_bf16;
-pub const graph_gemm_q2_g64_bf16 = fusion.graphs.graph_nax_bf16_gemm_q2_g64_bf16;
-pub const graph_gemm_nt_residual_bf16 = fusion.graphs.graph_nax_bf16_gemm_nt_residual_bf16;
-pub const graph_gemm_nt_bias_bf16 = fusion.graphs.graph_nax_bf16_gemm_nt_bias_bf16;
-pub const graph_gemm_q4_g64_residual_bf16 = fusion.graphs.graph_nax_bf16_gemm_q4_g64_residual_bf16;
-pub const graph_gemm_q4_g64_silu_bf16 = fusion.graphs.graph_nax_bf16_gemm_q4_g64_silu_bf16;
-pub const graph_gemm_fp8_e4m3_bf16 = fusion.graphs.graph_nax_bf16_gemm_fp8_e4m3_bf16;
-pub const graph_gemm_q4_0_bf16 = fusion.graphs.graph_nax_bf16_gemm_q4_0_bf16;
-pub const graph_gemm_q8_0_bf16 = fusion.graphs.graph_nax_bf16_gemm_q8_0_bf16;
-pub const graph_gemm_mxfp4_bf16 = fusion.graphs.graph_nax_bf16_gemm_mxfp4_bf16;
-pub const graph_gemm_fp8_b128_bf16 = fusion.graphs.graph_nax_bf16_gemm_fp8_b128_bf16;
-pub const graph_narrow_nt_bf16 = fusion.graphs.graph_nax_bf16_narrow_nt_bf16;
-pub const graph_narrow_nt_residual_bf16 = fusion.graphs.graph_nax_bf16_narrow_nt_residual_bf16;
-pub const graph_narrow_q4_g64_bf16 = fusion.graphs.graph_nax_bf16_narrow_q4_g64_bf16;
-pub const graph_narrow_q4_g64_silu_bf16 = fusion.graphs.graph_nax_bf16_narrow_q4_g64_silu_bf16;
-pub const graph_narrow_fp8_b128_bf16 = fusion.graphs.graph_nax_bf16_narrow_fp8_b128_bf16;
-pub const graph_narrow_mxfp4_bf16 = fusion.graphs.graph_nax_bf16_narrow_mxfp4_bf16;
-pub const graph_moe_nt_bf16 = fusion.graphs.graph_nax_bf16_moe_nt_bf16;
-pub const graph_moe_nt_scatter_f32 = fusion.graphs.graph_nax_bf16_moe_nt_scatter_f32;
-pub const graph_moe_q4_g64_bf16 = fusion.graphs.graph_nax_bf16_moe_q4_g64_bf16;
-pub const graph_moe_q4_g64_scatter_f32 = fusion.graphs.graph_nax_bf16_moe_q4_g64_scatter_f32;
-pub const graph_moe_fp8_b128_bf16 = fusion.graphs.graph_nax_bf16_moe_fp8_b128_bf16;
-pub const graph_moe_mxfp4_bf16 = fusion.graphs.graph_nax_bf16_moe_mxfp4_bf16;
-pub const graph_moe_mxfp4_scatter_f32 = fusion.graphs.graph_nax_bf16_moe_mxfp4_scatter_f32;
-pub const NaxBf16GemmParams = fusion.graphs.NaxBf16GemmParams;
-pub const NaxBf16MoeParams = fusion.graphs.NaxBf16MoeParams;
+pub const graph_gemm_nt_bf16 = graphs.graph_nax_bf16_gemm_nt_bf16;
+pub const graph_gemm_nn_bf16 = graphs.graph_nax_bf16_gemm_nn_bf16;
+pub const graph_gemm_q4_g64_bf16 = graphs.graph_nax_bf16_gemm_q4_g64_bf16;
+pub const graph_gemm_q8_g64_bf16 = graphs.graph_nax_bf16_gemm_q8_g64_bf16;
+pub const graph_gemm_q2_g64_bf16 = graphs.graph_nax_bf16_gemm_q2_g64_bf16;
+pub const graph_gemm_nt_residual_bf16 = graphs.graph_nax_bf16_gemm_nt_residual_bf16;
+pub const graph_gemm_nt_bias_bf16 = graphs.graph_nax_bf16_gemm_nt_bias_bf16;
+pub const graph_gemm_q4_g64_residual_bf16 = graphs.graph_nax_bf16_gemm_q4_g64_residual_bf16;
+pub const graph_gemm_q4_g64_silu_bf16 = graphs.graph_nax_bf16_gemm_q4_g64_silu_bf16;
+pub const graph_gemm_fp8_e4m3_bf16 = graphs.graph_nax_bf16_gemm_fp8_e4m3_bf16;
+pub const graph_gemm_q4_0_bf16 = graphs.graph_nax_bf16_gemm_q4_0_bf16;
+pub const graph_gemm_q8_0_bf16 = graphs.graph_nax_bf16_gemm_q8_0_bf16;
+pub const graph_gemm_mxfp4_bf16 = graphs.graph_nax_bf16_gemm_mxfp4_bf16;
+pub const graph_gemm_fp8_b128_bf16 = graphs.graph_nax_bf16_gemm_fp8_b128_bf16;
+pub const graph_narrow_nt_bf16 = graphs.graph_nax_bf16_narrow_nt_bf16;
+pub const graph_narrow_nt_residual_bf16 = graphs.graph_nax_bf16_narrow_nt_residual_bf16;
+pub const graph_narrow_q4_g64_bf16 = graphs.graph_nax_bf16_narrow_q4_g64_bf16;
+pub const graph_narrow_q4_g64_silu_bf16 = graphs.graph_nax_bf16_narrow_q4_g64_silu_bf16;
+pub const graph_narrow_fp8_b128_bf16 = graphs.graph_nax_bf16_narrow_fp8_b128_bf16;
+pub const graph_narrow_mxfp4_bf16 = graphs.graph_nax_bf16_narrow_mxfp4_bf16;
+pub const graph_moe_nt_bf16 = graphs.graph_nax_bf16_moe_nt_bf16;
+pub const graph_moe_nt_scatter_f32 = graphs.graph_nax_bf16_moe_nt_scatter_f32;
+pub const graph_moe_q4_g64_bf16 = graphs.graph_nax_bf16_moe_q4_g64_bf16;
+pub const graph_moe_q4_g64_scatter_f32 = graphs.graph_nax_bf16_moe_q4_g64_scatter_f32;
+pub const graph_moe_fp8_b128_bf16 = graphs.graph_nax_bf16_moe_fp8_b128_bf16;
+pub const graph_moe_mxfp4_bf16 = graphs.graph_nax_bf16_moe_mxfp4_bf16;
+pub const graph_moe_mxfp4_scatter_f32 = graphs.graph_nax_bf16_moe_mxfp4_scatter_f32;
+pub const NaxBf16GemmParams = graphs.NaxBf16GemmParams;
+pub const NaxBf16MoeParams = graphs.NaxBf16MoeParams;
 pub const dispatch = @import("dispatch.zig");
 
 /// Single-owner Metal dispatch geometry for `NaxBf16MatmulCore` (zero defaults).
@@ -149,17 +151,17 @@ test "quickgroup-nax-bf16: zero defaults on exported contract and ABI structs" {
 
 test "quickgroup-nax-bf16: NT and NN graphs validate on Metal, refuse non-Metal, and follow global MathOrder" {
     try std.testing.expectEqual(@as(?fusion.contract.MathMode, null), fusion.contract.groupMathMode(.nax_bf16));
-    try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, fusion.graphs.graphGroup("nax_bf16_gemm_nt_bf16"));
-    try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, fusion.graphs.graphGroup("nax_bf16_gemm_nn_bf16"));
+    try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, graphs.graphGroup("nax_bf16_gemm_nt_bf16"));
+    try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, graphs.graphGroup("nax_bf16_gemm_nn_bf16"));
 
     var dev_nax_bf16: usize = 0;
-    inline for (fusion.graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+    inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
         if (entry.group == .nax_bf16) dev_nax_bf16 += 1;
     }
     try std.testing.expectEqual(EXPECTED_DEV_GRAPH_COUNT, dev_nax_bf16);
 
     var aot_nax_bf16: usize = 0;
-    inline for (fusion.graphs.PHASE1_AOT_MATRIX) |entry| {
+    inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
         if (entry.group == .nax_bf16) aot_nax_bf16 += 1;
     }
     try std.testing.expectEqual(EXPECTED_AOT_GRAPH_COUNT, aot_nax_bf16);
@@ -219,17 +221,6 @@ test "quickgroup-nax-bf16: ABI layout, codegen Binding::Tile traits, and identit
     try std.testing.expect(std.mem.indexOf(u8, nn_hdr, "QS_STATIC_CONSTEXPR qs_u32 WN = 2u;") != null);
     try std.testing.expect(std.mem.indexOf(u8, nn_hdr, "KS_IN_TG") == null);
     try std.testing.expect(std.mem.indexOf(u8, nn_hdr, "::QsIdentityHook") != null);
-
-    // Single-owner guarantee: INT8 MatmulCore graphs must emit ZERO BF16-only Tile traits.
-    const i8_root = fusion.graphs.graph_nax_gemm_i8_b256f_bf16.single;
-    const i8_abi = comptime fusion.params.deriveRootAbiLayout(i8_root, .metal);
-    const i8_hdr = try fusion.codegen.emitRootHeaderBody(std.testing.allocator, i8_root, i8_abi, .fast_lossless, .metal);
-    defer std.testing.allocator.free(i8_hdr);
-    try std.testing.expect(std.mem.indexOf(u8, i8_hdr, "TRANSPOSE_B") == null);
-    try std.testing.expect(std.mem.indexOf(u8, i8_hdr, "ALIGN_M") == null);
-    try std.testing.expect(std.mem.indexOf(u8, i8_hdr, "WM =") == null);
-    try std.testing.expect(std.mem.indexOf(u8, i8_hdr, "WN =") == null);
-    try std.testing.expect(std.mem.indexOf(u8, i8_hdr, "KS_IN_TG") == null);
 }
 
 test "quickgroup-nax-bf16: launchGeometry and embedded kernel hygiene" {
@@ -307,7 +298,7 @@ test "quickgroup-nax-bf16: swappable MLX affine Q4/Q8/Q2 weight loaders validate
     };
 
     inline for (quant_graphs) |entry| {
-        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, fusion.graphs.graphGroup(entry.id));
+        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, graphs.graphGroup(entry.id));
         switch (fusion.tree.validateGraph(entry.g, .fast_lossless, .metal)) {
             .ok => {},
             .err => return error.UnexpectedValidationFailure,
@@ -380,7 +371,7 @@ test "quickgroup-nax-bf16: cross-axis weight and epilogue graphs validate, deriv
     };
 
     inline for (composed_graphs) |entry| {
-        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, fusion.graphs.graphGroup(entry.id));
+        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, graphs.graphGroup(entry.id));
         switch (fusion.tree.validateGraph(entry.g, .fast_lossless, .metal)) {
             .ok => {},
             .err => return error.UnexpectedValidationFailure,
@@ -426,7 +417,7 @@ test "quickgroup-nax-bf16: swappable format loader graphs validate Metal-only an
         const want_bufs: usize = entry[2];
         const want_w_name = entry[3];
 
-        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, fusion.graphs.graphGroup(gid));
+        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, graphs.graphGroup(gid));
         switch (fusion.tree.validateGraph(g, .fast_lossless, .metal)) {
             .ok => {},
             .err => return error.UnexpectedValidationFailure,
@@ -457,7 +448,7 @@ test "quickgroup-nax-bf16: swappable format loader graphs validate Metal-only an
 test "quickgroup-nax-bf16: FP8-Block128, narrow BM=16 decode, and MoE grouped-GEMM graphs validate Metal-only with exact ABI" {
     // 1. Dense BM=64 FP8-Block128 graph
     {
-        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, fusion.graphs.graphGroup("nax_bf16_gemm_fp8_b128_bf16"));
+        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, graphs.graphGroup("nax_bf16_gemm_fp8_b128_bf16"));
         switch (fusion.tree.validateGraph(graph_gemm_fp8_b128_bf16, .fast_lossless, .metal)) {
             .ok => {},
             .err => return error.UnexpectedValidationFailure,
@@ -500,7 +491,7 @@ test "quickgroup-nax-bf16: FP8-Block128, narrow BM=16 decode, and MoE grouped-GE
     };
 
     inline for (narrow_graphs) |entry| {
-        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, fusion.graphs.graphGroup(entry[0]));
+        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, graphs.graphGroup(entry[0]));
         switch (fusion.tree.validateGraph(entry[1], .fast_lossless, .metal)) {
             .ok => {},
             .err => return error.UnexpectedValidationFailure,
@@ -542,7 +533,7 @@ test "quickgroup-nax-bf16: FP8-Block128, narrow BM=16 decode, and MoE grouped-GE
     };
 
     inline for (moe_graphs) |entry| {
-        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, fusion.graphs.graphGroup(entry[0]));
+        try std.testing.expectEqual(fusion.contract.KernelGroup.nax_bf16, graphs.graphGroup(entry[0]));
         switch (fusion.tree.validateGraph(entry[1], .fast_lossless, .metal)) {
             .ok => {},
             .err => return error.UnexpectedValidationFailure,
@@ -569,5 +560,6 @@ test "quickgroup-nax-bf16: FP8-Block128, narrow BM=16 decode, and MoE grouped-GE
 }
 
 test {
+    _ = graphs;
     _ = dispatch;
 }

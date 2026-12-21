@@ -1093,30 +1093,7 @@ test "fusion: emitRootHeaderBody, collectUniqueHeaders, and emitDeviceKernelBody
     );
 }
 
-test "fusion: MatmulCore tile_config validation, X7 TwoStage validation, and NAX HostParams layout" {
-    // Valid NAX MatmulCore and TwoStage graphs pass validation on Metal and refuse unsupported CUDA.
-    switch (tree.validateGraph(graphs.graph_nax_gemm_i8_b256f_bf16, .fast_lossless, .metal)) {
-        .ok => |s| {
-            try std.testing.expectEqual(@as(u8, 1), s.stage_count);
-            try std.testing.expect(s.available_backends.metal);
-            try std.testing.expect(!s.available_backends.cuda);
-        },
-        .err => return error.UnexpectedValidationFailure,
-    }
-    switch (tree.checkBackendAvailability(graphs.graph_nax_gemm_i8_b256f_bf16, .cuda)) {
-        .missing => {},
-        .ok => return error.ExpectedMetalOnlyAvailabilityFailure,
-    }
-    switch (tree.validateGraph(graphs.graph_nax_gemm_i8_b256f_splitk2, .fast_lossless, .metal)) {
-        .ok => |s| {
-            try std.testing.expectEqual(@as(u8, 2), s.stage_count);
-            try std.testing.expect(s.available_backends.metal);
-            try std.testing.expect(!s.available_backends.cuda);
-        },
-        .err => return error.UnexpectedValidationFailure,
-    }
-
-    // Invalid tile_config checks (every guard in MatmulTileConfig.isValid refused by Rule 2).
+test "fusion: MatmulTileConfig.isValid refuses invalid tile configurations" {
     const bad_tiles = [_]contract.MatmulTileConfig{
         .{ .bm = 0, .bn = 128, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
         .{ .bm = 64, .bn = 0, .fg = 256, .nsg = 8, .sg_b = 8, .mode2_pipe = true, .paired_n = false, .split_k = 1, .swz = 2, .comptime_n = 0, .comptime_k = 0, .bf16_layout = null },
@@ -1137,79 +1114,7 @@ test "fusion: MatmulCore tile_config validation, X7 TwoStage validation, and NAX
     };
     for (bad_tiles) |tc| {
         try std.testing.expect(!tc.isValid());
-        var bad_tile = graphs.graph_nax_gemm_i8_b256f_bf16;
-        bad_tile.single.matmul.tile_config = tc;
-        switch (tree.validateGraph(bad_tile, .fast_lossless, .metal)) {
-            .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
-            .ok => return error.ExpectedInvalidTileConfigRefusal,
-        }
     }
-
-    // TwoStage validation: invalid id, duplicate stage ids, split_k < 2, stage1 split_k mismatch, backend availability.
-    var bad_ts_id = graphs.graph_nax_gemm_i8_b256f_splitk2;
-    bad_ts_id.two_stage.id = "bad-id";
-    switch (tree.validateGraph(bad_ts_id, .fast_lossless, .metal)) {
-        .err => |f| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, f.rule),
-        .ok => return error.ExpectedBadTwoStageIdRefusal,
-    }
-    var dup_stage_ids = graphs.graph_nax_gemm_i8_b256f_splitk2;
-    dup_stage_ids.two_stage.stage2.map.id = dup_stage_ids.two_stage.stage1.id();
-    switch (tree.validateGraph(dup_stage_ids, .fast_lossless, .metal)) {
-        .err => |f| try std.testing.expectEqual(tree.RuleId.rule1_role_and_arity, f.rule),
-        .ok => return error.ExpectedDuplicateTwoStageIdRefusal,
-    }
-    var bad_split_lt2 = graphs.graph_nax_gemm_i8_b256f_splitk2;
-    bad_split_lt2.two_stage.partials.split_k = 1;
-    switch (tree.validateGraph(bad_split_lt2, .fast_lossless, .metal)) {
-        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
-        .ok => return error.ExpectedSplitKLt2Refusal,
-    }
-    var bad_split_mismatch = graphs.graph_nax_gemm_i8_b256f_splitk2;
-    bad_split_mismatch.two_stage.partials.split_k = 4;
-    switch (tree.validateGraph(bad_split_mismatch, .fast_lossless, .metal)) {
-        .err => |f| try std.testing.expectEqual(tree.RuleId.rule2_granularity_and_tile, f.rule),
-        .ok => return error.ExpectedSplitKMismatchRefusal,
-    }
-    switch (tree.checkBackendAvailability(graphs.graph_nax_gemm_i8_b256f_splitk2, .cuda)) {
-        .missing => {},
-        .ok => return error.ExpectedTwoStageMetalOnlyAvailabilityFailure,
-    }
-    var ts_trace: std.ArrayList([]const u8) = .empty;
-    defer ts_trace.deinit(std.testing.allocator);
-    var ts_vals = [_]f32{ 1.0, 2.0 };
-    var ts_ctx: tree.CpuRefContext = .{
-        .trace = &ts_trace,
-        .allocator = std.testing.allocator,
-        .values = &ts_vals,
-        .aux = &.{},
-        .weights = &.{},
-        .rows = 1,
-        .cols = 2,
-        .math_order = .fast_lossless,
-    };
-    try tree.runComposedCpuRef(graphs.graph_nax_gemm_i8_b256f_splitk2, &ts_ctx);
-    try std.testing.expect(ts_trace.items.len >= 4);
-
-    // NAX HostParams layouts match C++ static_assert ABI expectations.
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8B256fBf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8B256f128x64Bf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8BrBf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8B256fSplitK2S1Params));
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(graphs.NaxGemmI8B256fSplitK2S2Params));
-    try std.testing.expectEqual(@as(usize, 16), @sizeOf(graphs.NaxGemmI8SwigluFwhtQuantParams));
-    try std.testing.expectEqual(@as(usize, 12), @offsetOf(graphs.NaxGemmI8SwigluFwhtQuantParams, "floor_s"));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowB256fBf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxW8a16B256fBf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxW8a16B256fBn32Ks4Bf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowM16Bn64Bf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowM16Bn32Bf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowM16Bn64XsbmBf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxGemmI8NarrowM16Bn32XsbmBf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmHint4lG16Bf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmHint8PackedBf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmQ80Bf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmHint4lG16ResidualBf16Params));
-    try std.testing.expectEqual(@as(usize, 12), @sizeOf(graphs.NaxInt8GemmB256fBiasBf16Params));
 }
 
 test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across BOTH matrices (no name heuristic)" {
@@ -1253,10 +1158,10 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .nax_int8 => dev_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 50), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 17), dev_smoke);
-    try std.testing.expect(dev_nax_bf16 > 0);
-    try std.testing.expect(dev_nax_int8 > 0);
+    try std.testing.expectEqual(@as(usize, 0), dev_nax_bf16);
+    try std.testing.expectEqual(@as(usize, 0), dev_nax_int8);
     try std.testing.expectEqual(graphs.DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
 
     var aot_qwen4: usize = 0;
@@ -1277,10 +1182,10 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .nax_int8 => aot_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 50), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
-    try std.testing.expect(aot_nax_bf16 > 0);
-    try std.testing.expect(aot_nax_int8 > 0);
+    try std.testing.expectEqual(@as(usize, 0), aot_nax_bf16);
+    try std.testing.expectEqual(@as(usize, 0), aot_nax_int8);
     try std.testing.expectEqual(graphs.PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
 }
 
@@ -1463,8 +1368,8 @@ test "MapCore smem_bytes rejects unaligned or >32KiB threadgroup allocations" {
     }
 }
 
-test "composable NAX DAG contracts: K-quantum guard and .tile_2d .act source_loader" {
-    // 1. General K-quantum guard accepts valid multiples across 16/32/64/256 and refuses 0 / non-multiples.
+test "composable NAX DAG contracts: K-quantum guard" {
+    // General K-quantum guard accepts valid multiples across 16/32/64/256 and refuses 0 / non-multiples.
     for ([_]u32{ 16, 32, 64, 256 }) |q| {
         try contract.validateNaxKQuantum(q, q);
         try contract.validateNaxKQuantum(q * 3, q);
@@ -1472,45 +1377,6 @@ test "composable NAX DAG contracts: K-quantum guard and .tile_2d .act source_loa
         try std.testing.expectError(error.InvalidNaxKDim, contract.validateNaxKQuantum(q + 1, q));
     }
     try std.testing.expectError(error.InvalidNaxKDim, contract.validateNaxKQuantum(256, 0));
-
-    // 2. .act slot accepts role=.source_loader (in_arity == 0) only on .tile_2d slots,
-    //    and refuses source_loader with in_arity != 0 or on .element slots.
-    const act_loader = tree.KernelNode.init(
-        "test_i8_act_loader",
-        .{
-            .role = .source_loader,
-            .in_arity = 0,
-            .out_arity = 1,
-            .granularity = .tile_2d,
-            .supported_tiles = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.contract.supported_tiles,
-            .type_pairs = &.{.{ .in = .{ .dtype = .int8 }, .out = .{ .dtype = .int8 } }},
-            .width_ratio = .{ .in_width = 1, .out_width = 1 },
-            .output_transform = .none,
-            .operands = &.{},
-            .needs_context = contract.ContextMask.empty,
-            .load_schedule = .default,
-            .block_m = 16,
-            .block_k = 32,
-            .cpp_symbol = "TestI8ActLoader",
-            .cpp_header = "nax_int8/nax_int8_matmul_core.qkh.hpp",
-        },
-        graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.cpu_ref,
-        graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.impls,
-        null,
-        null,
-    );
-    var act_slot = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.slot_contracts.act;
-    act_slot.accepted_granularity = .tile_2d;
-    act_slot.accepted_tiles = graphs.graph_nax_gemm_i8_b256f_bf16.single.matmul.contract.supported_tiles;
-    act_slot.accepted_type_pairs = &.{.{ .in = .{ .dtype = .int8 }, .out = .{ .dtype = .int8 } }};
-    try std.testing.expect(tree.validateEdge("nax_act", .act, act_slot, &act_loader, .fast_lossless) == null);
-
-    var bad_act_loader = act_loader;
-    bad_act_loader.contract.in_arity = 1;
-    try std.testing.expectEqual(
-        tree.RuleId.rule1_role_and_arity,
-        (tree.validateEdge("nax_act_bad", .act, act_slot, &bad_act_loader, .fast_lossless) orelse return error.ExpectedFailure).rule,
-    );
 }
 
 test "fusion Class-B extensions X8, X9, X11-X16: fail-closed contract refusals" {
@@ -1666,49 +1532,10 @@ test "fusion Class-B extensions X8, X9, X11-X16: fail-closed contract refusals" 
     }
 }
 
-test "fusion: MatmulCore weight_value_type governs mixed-precision weight compatibility" {
+test "fusion: GemvCore refuses mismatched weight loader even when slot contract permits it" {
     const i8_vt: contract.ValueType = .{ .dtype = .int8 };
-    const bf16_vt: contract.ValueType = .{ .dtype = .bfloat16 };
-    const f32_vt: contract.ValueType = .{ .dtype = .float32 };
 
-    // 1. W8A16 MatmulCore explicitly declares `.weight_value_type = int8` and validates cleanly.
-    try std.testing.expect(graphs.graph_nax_w8a16_b256f_bf16.single.matmul.weight_value_type != null);
-    try std.testing.expect(graphs.graph_nax_w8a16_b256f_bf16.single.matmul.weight_value_type.?.eql(i8_vt));
-    switch (tree.validateGraph(graphs.graph_nax_w8a16_b256f_bf16, .fast_lossless, .metal)) {
-        .ok => {},
-        .err => return error.UnexpectedValidationFailure,
-    }
-
-    // 2. Non-W8A16 bf16 -> f32 MatmulCore (`.weight_value_type = null`) refuses an int8 weight loader.
-    {
-        var g = graphs.graph_nax_w8a16_b256f_bf16;
-        g.single.matmul.weight_value_type = null;
-        switch (tree.validateGraph(g, .fast_lossless, .metal)) {
-            .err => |f| {
-                try std.testing.expectEqual(tree.RuleId.rule3_type_pair_width_transform, f.rule);
-                try std.testing.expectEqual(contract.SlotKind.weight, f.slot);
-            },
-            .ok => return error.ExpectedFailure,
-        }
-    }
-
-    // 3. W8A16 MatmulCore (`.weight_value_type = int8`) refuses a non-int8 (bf16 -> f32) weight loader.
-    {
-        var w_bf16 = graphs.node_w8a16_int8_weight_loader;
-        w_bf16.contract.type_pairs = &.{.{ .in = bf16_vt, .out = f32_vt }};
-        var g = graphs.graph_nax_w8a16_b256f_bf16;
-        g.single.matmul.slot_contracts.weight.accepted_type_pairs = &.{.{ .in = bf16_vt, .out = f32_vt }};
-        g.single.matmul.slots.weight = &w_bf16;
-        switch (tree.validateGraph(g, .fast_lossless, .metal)) {
-            .err => |f| {
-                try std.testing.expectEqual(tree.RuleId.rule3_type_pair_width_transform, f.rule);
-                try std.testing.expectEqual(contract.SlotKind.weight, f.slot);
-            },
-            .ok => return error.ExpectedFailure,
-        }
-    }
-
-    // 4. GemvCore (`bf16 -> f32`) refuses an int8 weight loader even if its slot contract allows `i8 -> i8`.
+    // GemvCore (`bf16 -> f32`) refuses an int8 weight loader even if its slot contract allows `i8 -> i8`.
     {
         var w_i8 = graphs.node_bf16_weight_loader;
         w_i8.contract.type_pairs = &.{.{ .in = i8_vt, .out = i8_vt }};

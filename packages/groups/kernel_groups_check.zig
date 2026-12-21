@@ -38,8 +38,6 @@ pub const OwnedAuxModule = struct {
 
 pub const OWNED_AUX_MODULES = [_]OwnedAuxModule{
     .{ .mod = "metal_verify_record", .pkg = "quickgroup-common" },
-    .{ .mod = "nax_bf16_air_proofs", .pkg = "quickgroup-nax-bf16" },
-    .{ .mod = "nax_int8_air_proofs", .pkg = "quickgroup-nax-int8" },
     .{ .mod = "qs_fusion_generated", .pkg = "quickgroup-fusion" },
 };
 
@@ -56,7 +54,6 @@ pub const GeneratedLocalHeader = struct {
 };
 
 pub const GENERATED_LOCAL_HEADERS = [_]GeneratedLocalHeader{
-    .{ .pkg = "quickgroup-fusion", .header = "all_matrix_headers.hpp" },
     .{ .pkg = "quickgroup-fusion", .header = "linear_rms_scale_metal.hpp" },
 };
 
@@ -79,25 +76,8 @@ pub const TrackedException = struct {
     reason: []const u8,
 };
 
-/// Single tracked exception for the existing `quickgroup-fusion` <-> `quickgroup-nax-*` cycle.
-/// Scoped to the exact reference kinds (and exact air-proofs test imports) present today so any
-/// new undeclared `@import("quickgroup_nax_int8")` or `@import("quickgroup_nax_bf16")` still fails.
-/// Deleted in #905 Step 2 once NAX graph definitions and tests move out of `packages/groups/fusion`.
-pub const TRACKED_EXCEPTIONS = [_]TrackedException{
-    .{
-        .package = "quickgroup-fusion",
-        .waived = &.{
-            .{ .dep = "quickgroup-nax-bf16", .kind = .cpp_header },
-            .{ .dep = "quickgroup-nax-int8", .kind = .cpp_header },
-            .{ .dep = "quickgroup-nax-bf16", .kind = .c_include },
-            .{ .dep = "quickgroup-nax-int8", .kind = .c_include },
-            .{ .dep = "quickgroup-nax-bf16", .kind = .zig_import, .detail = "nax_bf16_air_proofs" },
-            .{ .dep = "quickgroup-nax-int8", .kind = .zig_import, .detail = "nax_int8_air_proofs" },
-        },
-        .issue = "#905",
-        .reason = "fusion/src/graphs.zig still hosts NAX BF16/INT8 graphs and host tests while nax_* @import(quickgroup_fusion); removed by #905 Step 2 plain move",
-    },
-};
+/// Tracked R4 dependency exceptions (empty: #905 Step 2 removed the fusion <-> nax_* cycle).
+pub const TRACKED_EXCEPTIONS = [_]TrackedException{};
 
 pub const GroupUnitList = struct {
     group: []const u8,
@@ -2139,6 +2119,33 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
     }
+
+    // 4. R3: tabled composable group in `KERNEL_GROUPS` with no `quickpack.yaml` fails closed
+    //    with `MissingGroupManifest` even when allowlisted in `non_package_dirs`.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/qwen4/kernels/qwen4_core.qkh.hpp", "// qwen4\n");
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "gen_dev/manifest.tsv",
+            "kind\tpath\tgraphs\tbackends\tmetal_std\tmath_modes\n" ++
+                "header\tmap_core.qkh.hpp\tsmoke\tmetal,cuda,hip,rdna4_hsa\tmetal3.2\tfast\n" ++
+                "header\tnax_int8/nax_int8_core.qkh.hpp\tnax_g\tmetal\tmetal4.0\tfast\n" ++
+                "header\tqwen4/qwen4_core.qkh.hpp\tqwen4_g\tmetal\tmetal3.2\tmlx_safe\n",
+        );
+        const groups_with_nonpkg = [_]GroupUnitList{
+            .{ .group = "fusion", .units = &.{"map_core.qkh.hpp"} },
+            .{ .group = "nax_int8", .units = &.{"nax_int8_core.qkh.hpp"} },
+            .{ .group = "qwen4", .units = &.{"qwen4_core.qkh.hpp"} },
+        };
+        try std.testing.expectError(
+            error.MissingGroupManifest,
+            runFixtureCheck(a, tmp.dir.handle, &groups_with_nonpkg, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
 }
 
 test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_generated ownership, tightened fmt skipping, cycles, waivers, and stale allowlists" {
@@ -2250,7 +2257,9 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
         try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &.{}, true));
     }
 
-    // 6. Tracked #905 exception does NOT waive `@import("quickgroup_nax_int8")` in fusion.
+    // 6. Zero live TRACKED_EXCEPTIONS: any undeclared `@import`, `.cpp_header`, or `#include`
+    //    from `quickgroup-fusion` into `quickgroup-nax-*` fails closed.
+    try std.testing.expectEqual(@as(usize, 0), TRACKED_EXCEPTIONS.len);
     {
         var pkgs = [_]PackageInfo{
             try parseManifestSummary(a, "nax_bf16", "package:\n  name: quickgroup-nax-bf16\n"),
@@ -2260,6 +2269,17 @@ test "kernel-groups-check: R4 enforces KERNEL_UNITS header ownership, qs_fusion_
         defer for (&pkgs) |*p| p.deinit(a);
         try scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[2], "fusion/src/root.zig",
             \\const mutant_ni8 = @import("quickgroup_nax_int8");
+        , cfg, null);
+        try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &TRACKED_EXCEPTIONS, true));
+    }
+    {
+        var pkgs = [_]PackageInfo{
+            try parseManifestSummary(a, "nax_int8", "package:\n  name: quickgroup-nax-int8\n"),
+            try parseManifestSummary(a, "fusion", "package:\n  name: quickgroup-fusion\n"),
+        };
+        defer for (&pkgs) |*p| p.deinit(a);
+        try scanZigSource(a, &pkgs, &FIXTURE_GROUPS, &pkgs[1], "fusion/src/graphs.zig",
+            \\const leak = .{ .cpp_header = "nax_int8/nax_int8_core.qkh.hpp" };
         , cfg, null);
         try std.testing.expectError(error.MissingManifestDependency, validatePackages(a, &pkgs, &TRACKED_EXCEPTIONS, true));
     }

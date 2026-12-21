@@ -347,8 +347,8 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
 }
 
 test "gpu: #922 PR R D12 red-first: nax_int8 MXFP4 e8m0=254 yields finite instead of +-inf / admission refusal" {
-    const kg_fusion = @import("quickgroup_fusion");
-    const g = kg_fusion.graphs;
+    const kg_nax_int8 = @import("quickgroup_nax_int8");
+    const g = kg_nax_int8.graphs;
     const fusion_gen = @import("qs_fusion_generated");
 
     var ctx = try qs.Context.init(std.testing.allocator);

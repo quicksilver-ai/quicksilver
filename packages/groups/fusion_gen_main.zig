@@ -14,11 +14,26 @@
 
 const std = @import("std");
 const kg_common = @import("quickgroup_common");
-const c = @import("contract.zig");
-const tree = @import("tree.zig");
-const params = @import("params.zig");
-const codegen = @import("codegen.zig");
-const graphs = @import("graphs.zig");
+const fusion = @import("quickgroup_fusion");
+const c = fusion.contract;
+const tree = fusion.tree;
+const params = fusion.params;
+const codegen = fusion.codegen;
+const graphs = fusion.graphs;
+const nax_int8_graphs = @import("nax_int8_graphs");
+const nax_bf16_graphs = @import("nax_bf16_graphs");
+
+const ALL_PHASE1_AOT_MATRIX =
+    graphs.PHASE1_AOT_MATRIX_HEAD ++
+    nax_int8_graphs.PHASE1_AOT_MATRIX ++
+    graphs.PHASE1_AOT_MATRIX_TAIL ++
+    nax_bf16_graphs.PHASE1_AOT_MATRIX;
+
+const ALL_DEVICE_SMOKE_GRAPHS =
+    graphs.DEVICE_SMOKE_GRAPHS_HEAD ++
+    nax_int8_graphs.DEVICE_SMOKE_GRAPHS ++
+    graphs.DEVICE_SMOKE_GRAPHS_TAIL ++
+    nax_bf16_graphs.DEVICE_SMOKE_GRAPHS;
 
 const FUSION_INC_PREFIX = "fusion/";
 
@@ -28,7 +43,7 @@ fn emitHeaderForRoot(
     cwd: std.Io.Dir,
     out_dir_path: []const u8,
     uw: *std.Io.Writer,
-    comptime root: @import("tree.zig").Root,
+    comptime root: tree.Root,
     comptime order: c.MathOrder,
     comptime backend: c.BackendKind,
 ) !void {
@@ -51,7 +66,7 @@ fn emitHeaderForRoot(
 
 fn emitVerifyExprForRoot(
     uw: *std.Io.Writer,
-    comptime root: @import("tree.zig").Root,
+    comptime root: tree.Root,
     comptime backend: c.BackendKind,
     first: *bool,
 ) !void {
@@ -72,7 +87,7 @@ fn emitByIdAndBackend(
     backend: c.BackendKind,
 ) ![]u8 {
     @setEvalBranchQuota(200_000);
-    inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
+    inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
         if (entry.backend == backend) {
             switch (entry.graph) {
                 .single => |root| {
@@ -128,7 +143,7 @@ fn emitAllMatrixHeaders(
     try uw.writeAll("#ifndef QS_HOST_ABI_CHECK\n#error \"Generated fusion ABI umbrella header is host-check only; define QS_HOST_ABI_CHECK\"\n#endif\n");
     try uw.writeAll("#include \"qs_kernel.h\"\n\n");
 
-    inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
+    inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
         switch (entry.graph) {
             .single => |root| try emitHeaderForRoot(allocator, io, cwd, out_dir_path, uw, root, entry.math_order, entry.backend),
             .two_stage => |ts| {
@@ -155,7 +170,7 @@ fn emitAllMatrixHeaders(
     try uw.writeAll("\n// Instantiates CheckSig AND per-row ABI/const/slot/scalar verifiers for EVERY matrix row.\n");
     try uw.writeAll("#define QS_FUSION_VERIFY_ALL_MATRIX_ROWS() ( \\\n");
     var first = true;
-    inline for (graphs.PHASE1_AOT_MATRIX) |entry| {
+    inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
         switch (entry.graph) {
             .single => |root| try emitVerifyExprForRoot(uw, root, entry.backend, &first),
             .two_stage => |ts| {
@@ -540,7 +555,7 @@ fn emitDeviceMslBundle(
         manifest_headers.deinit(allocator);
     }
 
-    inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+    inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
         const avail_backends = comptime graphBackendMask(entry.graph);
         switch (entry.graph) {
             .single => |root| try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, root, avail_backends, entry.math_order, entry.backend, entry.group),
@@ -846,7 +861,7 @@ test "gen_main: emitManifestTsv derives backends, metal_std, and runtime math_mo
     const smoke_mask = comptime graphBackendMask(graphs.graph_smoke_map_identity);
     try std.testing.expect(smoke_mask.metal and smoke_mask.cuda and smoke_mask.hip and smoke_mask.rdna4_hsa);
 
-    const nax_mask = comptime graphBackendMask(graphs.graph_nax_gemm_i8_b256f_bf16);
+    const nax_mask = comptime graphBackendMask(nax_int8_graphs.graph_nax_gemm_i8_b256f_bf16);
     try std.testing.expect(nax_mask.metal and !nax_mask.cuda and !nax_mask.hip and !nax_mask.rdna4_hsa);
 
     const smoke_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.fast_lossless, .smoke));
@@ -964,7 +979,7 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
         }
     }.run;
 
-    inline for (graphs.DEVICE_SMOKE_GRAPHS) |entry| {
+    inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
         switch (entry.graph) {
             .single => |root| {
                 const hdrs = try codegen.collectUniqueHeaders(a, root);
@@ -1017,4 +1032,42 @@ test "gen_main: two-stage split-K stage 2 unit row and nax_int8_epilogues header
     }
     try std.testing.expect(found_splitk2_s2);
     try std.testing.expect(found_epilogues_hdr);
+}
+
+test "gen_main: aggregate AOT and device matrices preserve exact per-group counts" {
+    var dev_qwen4: usize = 0;
+    var dev_smoke: usize = 0;
+    var dev_nax_bf16: usize = 0;
+    var dev_nax_int8: usize = 0;
+    inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
+        switch (entry.group) {
+            .qwen4 => dev_qwen4 += 1,
+            .smoke => dev_smoke += 1,
+            .nax_bf16 => dev_nax_bf16 += 1,
+            .nax_int8 => dev_nax_int8 += 1,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 17), dev_smoke);
+    try std.testing.expectEqual(@as(usize, 27), dev_nax_bf16);
+    try std.testing.expectEqual(@as(usize, 22), dev_nax_int8);
+    try std.testing.expectEqual(ALL_DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
+
+    var aot_qwen4: usize = 0;
+    var aot_smoke: usize = 0;
+    var aot_nax_bf16: usize = 0;
+    var aot_nax_int8: usize = 0;
+    inline for (ALL_PHASE1_AOT_MATRIX) |entry| {
+        switch (entry.group) {
+            .qwen4 => aot_qwen4 += 1,
+            .smoke => aot_smoke += 1,
+            .nax_bf16 => aot_nax_bf16 += 1,
+            .nax_int8 => aot_nax_int8 += 1,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 38), aot_smoke);
+    try std.testing.expectEqual(@as(usize, 27), aot_nax_bf16);
+    try std.testing.expectEqual(@as(usize, 22), aot_nax_int8);
+    try std.testing.expectEqual(ALL_PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
 }
