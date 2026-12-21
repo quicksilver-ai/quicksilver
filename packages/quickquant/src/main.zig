@@ -2,11 +2,11 @@
 //!
 //! Commands:
 //! - `qquant formats`                                         List all 27 supported formats & bit-rates
-//! - `qquant recipes`                                         List all 9 built-in production recipes
+//! - `qquant plans`                                           List all 9 built-in production quantization plans
 //! - `qquant bench`                                           Accuracy/SNR benchmark across all 27 formats
 //! - `qquant inspect <model.safetensors|model.gguf>`          Inspect tensors & estimate footprints
-//! - `qquant plan <model.safetensors> [--recipe <name>]`      Print JSON mixed-precision quantization plan
-//! - `qquant convert <in.safetensors> <out.safetensors|out.gguf> [--format <f> | --recipe <r>]`
+//! - `qquant plan <model.safetensors> [--plan <name>]`        Print JSON mixed-precision quantization plan
+//! - `qquant convert <in.safetensors> <out.safetensors|out.gguf> [--format <f> | --plan <p>]`
 //! - `qquant eval-kld <ref.f32> <quant.f32> --vocab <V>`      Evaluate KLD/JSD/top-1/top-5 on logit dumps
 
 const std = @import("std");
@@ -21,11 +21,11 @@ const USAGE =
     \\
     \\Usage:
     \\  qquant formats                                           List all 27 quantization formats
-    \\  qquant recipes                                           List all 9 built-in mixed-precision recipes
+    \\  qquant plans                                             List all 9 built-in mixed-precision quantization plans
     \\  qquant bench                                             Benchmark all 27 formats on LLM weights
     \\  qquant inspect <model.safetensors|model.gguf>            Inspect tensors & estimate footprints
-    \\  qquant plan <model.safetensors> [--recipe <name>]        Emit JSON mixed-precision quantization plan
-    \\  qquant convert <in.safetensors> <out.safetensors|.gguf>  Convert model (--format <fmt> | --recipe <name>)
+    \\  qquant plan <model.safetensors> [--plan <name>]          Emit JSON mixed-precision quantization plan
+    \\  qquant convert <in.safetensors> <out.safetensors|.gguf>  Convert model (--format <fmt> | --plan <name>)
     \\  qquant eval-kld <ref_f32.bin> <quant_f32.bin> --vocab V  Compute KLD, JSD, top-1 & top-5 agreement
     \\  qquant --version                                         Print version
     \\
@@ -48,10 +48,10 @@ pub fn main(init: std.process.Init) !void {
     const cmd = args[1];
 
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
-        std.debug.print("qquant {s} (quickquant for Quicksilver — {d} formats, {d} recipes)\n", .{
+        std.debug.print("qquant {s} (quickquant for Quicksilver — {d} formats, {d} plans)\n", .{
             version.VERSION,
             qq.QuantFormat.ALL.len,
-            qq.recipes.ALL_RECIPES.len,
+            qq.plans.ALL_PLANS.len,
         });
         return;
     }
@@ -70,10 +70,10 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, cmd, "recipes")) {
-        std.debug.print("  {s:<18} {s:<18} {s}\n", .{ "RECIPE", "DEFAULT", "DESCRIPTION" });
-        for (qq.recipes.ALL_RECIPES) |r| {
-            std.debug.print("  {s:<18} {s:<18} {s}\n", .{ r.name, r.default_format.name(), r.description });
+    if (std.mem.eql(u8, cmd, "plans")) {
+        std.debug.print("  {s:<18} {s:<18} {s}\n", .{ "PLAN", "DEFAULT", "DESCRIPTION" });
+        for (qq.plans.ALL_PLANS) |p| {
+            std.debug.print("  {s:<18} {s:<18} {s}\n", .{ p.name, p.default_format.name(), p.description });
         }
         return;
     }
@@ -170,23 +170,30 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("qquant plan: missing <model.safetensors> path\n", .{});
             std.process.exit(1);
         }
-        var recipe_name: []const u8 = "hint4l-rp";
+        var plan_name: []const u8 = "hint4l-rp";
         var i: usize = 3;
         while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--recipe") and i + 1 < args.len) {
+            if (std.mem.eql(u8, args[i], "--plan")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("qquant plan: missing value for --plan\n", .{});
+                    std.process.exit(1);
+                }
                 i += 1;
-                recipe_name = args[i];
+                plan_name = args[i];
+            } else {
+                std.debug.print("qquant plan: unknown option '{s}' (expected --plan <name>)\n", .{args[i]});
+                std.process.exit(1);
             }
         }
-        const recipe = qq.builtinRecipe(recipe_name) orelse {
-            std.debug.print("qquant plan: unknown recipe '{s}'\n", .{recipe_name});
+        const plan = qq.builtinPlan(plan_name) orelse {
+            std.debug.print("qquant plan: unknown plan '{s}'\n", .{plan_name});
             std.process.exit(1);
         };
         var st = try qs.SafetensorsFile.open(gpa, args[2]);
         defer st.deinit(null);
-        const entries = try qq.converter.buildRecipePlan(gpa, &st, recipe);
+        const entries = try qq.converter.buildQuantPlan(gpa, &st, plan);
         defer gpa.free(entries);
-        const json = try qq.serializePlanJson(gpa, recipe.name, entries);
+        const json = try qq.serializePlanJson(gpa, plan.name, entries);
         defer gpa.free(json);
         std.debug.print("{s}\n", .{json});
         return;
@@ -194,27 +201,38 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "convert")) {
         if (args.len < 4) {
-            std.debug.print("qquant convert: usage: qquant convert <in.safetensors> <out.safetensors|.gguf> [--format <f> | --recipe <r>]\n", .{});
+            std.debug.print("qquant convert: usage: qquant convert <in.safetensors> <out.safetensors|.gguf> [--format <f> | --plan <p>]\n", .{});
             std.process.exit(1);
         }
         const in_path = args[2];
         const out_path = args[3];
         var fmt_opt: ?qq.QuantFormat = null;
-        var recipe_opt: ?qq.QuantRecipe = null;
+        var plan_opt: ?qq.QuantPlan = null;
         var i: usize = 4;
         while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--format") and i + 1 < args.len) {
+            if (std.mem.eql(u8, args[i], "--format")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("qquant convert: missing value for --format\n", .{});
+                    std.process.exit(1);
+                }
                 i += 1;
                 fmt_opt = qq.QuantFormat.fromString(args[i]) orelse {
                     std.debug.print("qquant convert: unknown format '{s}'\n", .{args[i]});
                     std.process.exit(1);
                 };
-            } else if (std.mem.eql(u8, args[i], "--recipe") and i + 1 < args.len) {
+            } else if (std.mem.eql(u8, args[i], "--plan")) {
+                if (i + 1 >= args.len) {
+                    std.debug.print("qquant convert: missing value for --plan\n", .{});
+                    std.process.exit(1);
+                }
                 i += 1;
-                recipe_opt = qq.builtinRecipe(args[i]) orelse {
-                    std.debug.print("qquant convert: unknown recipe '{s}'\n", .{args[i]});
+                plan_opt = qq.builtinPlan(args[i]) orelse {
+                    std.debug.print("qquant convert: unknown plan '{s}'\n", .{args[i]});
                     std.process.exit(1);
                 };
+            } else {
+                std.debug.print("qquant convert: unknown option '{s}' (expected --format <f> or --plan <p>)\n", .{args[i]});
+                std.process.exit(1);
             }
         }
         var st = try qs.SafetensorsFile.open(gpa, in_path);
@@ -234,7 +252,7 @@ pub fn main(init: std.process.Init) !void {
                 res.report.avg_snr_db,
             });
         } else {
-            const res = try qq.converter.convertSafetensorsBytes(gpa, &st, recipe_opt, fmt_opt);
+            const res = try qq.converter.convertSafetensorsBytes(gpa, &st, plan_opt, fmt_opt);
             defer gpa.free(res.bytes);
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = res.bytes });
             std.debug.print("qquant convert (Safetensors): {d} quantized, {d} copied, {d} -> {d} bytes, avg SNR={d:.2} dB\n", .{

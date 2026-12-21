@@ -12,9 +12,9 @@ write_evidence=false
 pin_only=false
 evidence_path="$root/docs/evidence/qpk-adapters.json"
 mlx_sha=f988e354617dee7682d27f78a4eb4d4155428f89
-# The mlx-serve example lives only in recipes/adapters; the root manifest must not drift from it.
+# The mlx-serve example lives only in adapters/; the root manifest must not drift from it.
 if grep -Eq 'mlx_serve_primitives|ddalcu/mlx-serve' "$root/quickpack.yaml"; then
-  echo "Root quickpack.yaml must not duplicate the recipes/adapters mlx-serve example" >&2
+  echo "Root quickpack.yaml must not duplicate the adapters/ mlx-serve example" >&2
   exit 1
 fi
 case ${1:-} in
@@ -62,7 +62,7 @@ libs:
     files: [src/mlx, src/kernels]
     rev: "$2"
     endpoints: [metal]
-    adapter: recipes/adapters/mlx-serve-primitives.yaml
+    adapter: adapters/mlx-serve-primitives.yaml
 YAML
     pin_only=true ;;
   ''|metal) ;;
@@ -80,7 +80,7 @@ else
   echo "Evidence directory $tmp"
 fi
 
-"$root/scripts/ci/run-test" "$root/scripts/test-adapters.sh" --pin | cmp - "$root/recipes/adapters/pinned-example.yaml"
+"$root/scripts/ci/run-test" "$root/scripts/test-adapters.sh" --pin | cmp - "$root/adapters/pinned-example.yaml"
 
 snapshot() {
   "$qpk" verify
@@ -117,12 +117,12 @@ exercise() (
   endpoint=$1
   mkdir "$tmp/$endpoint $2"
   cd "$tmp/$endpoint $2"
-  mkdir -p recipes upstream
-  cp -R "$root/recipes/adapters" recipes/
+  mkdir -p upstream
+  cp -R "$root/adapters" adapters
   name=mlx_serve_primitives
   selection="src/mlx, src/kernels"
   section=libs
-  overlay=recipes/adapters/mlx-serve-primitives.yaml
+  overlay=adapters/mlx-serve-primitives.yaml
   if "$external"; then
     git -C "$checkout" archive --format=tar "$commit" | tar -xf - -C upstream
     echo "$commit" > revision.txt
@@ -299,7 +299,7 @@ def collect_fixture(snap_dir, mirror_commit=None):
     inv_path = snap_dir / 'inventory.txt'
     inv_lines = [l for l in inv_path.read_text(encoding='utf-8').splitlines() if l.strip()]
     entry = {
-        'adapter_overlay': 'recipes/adapters/mlx-serve-primitives.yaml',
+        'adapter_overlay': 'adapters/mlx-serve-primitives.yaml',
         'endpoint': 'metal',
         'inventory_entries': len(inv_lines),
         'inventory_sha256': sha256_file(inv_path),
@@ -318,7 +318,7 @@ actual = {
     'regeneration_command': 'scripts/ci/run-test scripts/test-adapters.sh --write-evidence',
     'manual_gpu_command': 'RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 scripts/ci/run-test scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"',
     'pinned_upstream': {
-        'adapter': 'recipes/adapters/mlx-serve-primitives.yaml',
+        'adapter': 'adapters/mlx-serve-primitives.yaml',
         'commit': mlx_sha,
         'repository': 'ddalcu/mlx-serve',
         'selection': ['src/mlx', 'src/kernels'],
@@ -380,13 +380,13 @@ PYTHON
     endpoint=$1
     profile=$2
     dir="$tmp/profile-$endpoint"
-    mkdir -p "$dir/upstream/src/mlx" "$dir/recipes"
+    mkdir -p "$dir/upstream/src/mlx"
     cd "$dir"
-    cp -R "$root/recipes/adapters" recipes/
+    cp -R "$root/adapters" adapters
     printf 'MIT License\nCopyright (c) 2026 Fixture Authors\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
     echo 'pub const fixture = true;' > upstream/src/mlx/primitive.zig
     echo '# unrelated developer target' > upstream/Makefile
-    overlay=recipes/adapters/mlx-serve-primitives.yaml
+    overlay=adapters/mlx-serve-primitives.yaml
     cat > quickpack.yaml <<YAML
 package:
   name: profile-fixture
@@ -458,8 +458,8 @@ YAML
     test ! -e quickpack.lock
     test ! -e .quickpack/libs/fixture
   )
-  reject_device_recipe apple-nax "$root/packages/quickdevice/recipes/apple-nax.yaml"
-  reject_device_recipe rdna4-gfx1201 "$root/recipes/rdna4-gfx1201.yaml"
+  reject_device_recipe apple-nax "$root/recipes/metal/apple10.yaml"
+  reject_device_recipe rdna4-gfx1201 "$root/recipes/rdna4/gfx1201.yaml"
 fi
 
 # Endpoint-filtered dependencies: one manifest serves several endpoints.

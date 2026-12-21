@@ -236,7 +236,7 @@ jobs:
           zig build qquant -Doptimize=ReleaseFast
           ./zig-out/bin/qquant --version
           ./zig-out/bin/qquant formats
-          ./zig-out/bin/qquant recipes
+          ./zig-out/bin/qquant plans
           ./zig-out/bin/qquant bench
 
       - name: Quickpack patcher differential suite (main push only)

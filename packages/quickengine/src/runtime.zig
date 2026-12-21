@@ -526,6 +526,13 @@ pub const EngineRuntime = struct {
             return abi.Verdict.refuse(.unsupported, "qs_engine_v1: Open.settings_json is reserved and must be empty");
         }
         if (o.options_json.len > 0) {
+            const raw = abi.items(u8, o.options_json);
+            if (std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, raw, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object and parsed.value.object.contains("cuda_rms_threads")) {
+                    return abi.Verdict.refuse(.unsupported, "qs_engine_v1: Open.options_json option 'cuda_rms_threads' is not supported");
+                }
+            } else |_| {}
             return abi.Verdict.refuse(.unsupported, "qs_engine_v1: no Open.options_json keys are supported");
         }
         return abi.Verdict.ok;

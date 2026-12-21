@@ -3855,7 +3855,7 @@ test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-
         try std.testing.expectEqual(qd.SelectionRule.single_device, res.rule);
     }
 
-    // 3. RTX 3090 catalog entry: gpu_family=sm86, chip="NVIDIA GeForce RTX 3090", matches recipes/rtx-3090.yaml.
+    // 3. RTX 3090 catalog entry: gpu_family=sm86, chip="NVIDIA GeForce RTX 3090", matches recipes/cuda/sm86-rtx-3090.yaml.
     const rtx3090_card: qd.probe.LinuxDrmCard = .{
         .card_index = 0,
         .pci_slot = "0000:01:00.0",
@@ -5146,7 +5146,7 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
     const io = std.testing.io;
 
     // 1. F1: macOS probe fills gpu_cores from live QdObservation (.host origin), matching shipped
-    //    `recipes/m5-ultra-512.yaml` target requirements against a probe-shaped profile (not a declared fixture).
+    //    `recipes/metal/apple10-m5-ultra-512.yaml` target requirements against a probe-shaped profile (not a declared fixture).
     {
         var ultra_obs: qd.probe.QdObservation = .{
             .registry_id = 0x100000512,

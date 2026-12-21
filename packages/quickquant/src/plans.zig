@@ -1,4 +1,4 @@
-//! Production mixed-precision quantization recipes, O(N*M) non-recursive glob matcher,
+//! Production mixed-precision quantization plans, O(N*M) non-recursive glob matcher,
 //! tensor format resolution, and deterministic JSON plan serialization (`quick-quant`).
 
 const std = @import("std");
@@ -14,7 +14,7 @@ pub const TensorRule = struct {
     use_awq: bool = false,
 };
 
-pub const QuantRecipe = struct {
+pub const QuantPlan = struct {
     name: []const u8,
     description: []const u8,
     default_format: formats.QuantFormat,
@@ -211,7 +211,7 @@ const bitnet_158_rules = [_]TensorRule{
     .{ .pattern = "*block_sparse_moe.gate*", .format = .bf16 },
 };
 
-pub const ALL_RECIPES = [_]QuantRecipe{
+pub const ALL_PLANS = [_]QuantPlan{
     .{
         .name = "hint4l-rp",
         .description = "Qwen4 flagship: BF16 norms/router/embed/lm_head/shared_expert_gate, HINT8 attention/GDN/dense trunk, HINT4L-G16 GPTQ MoE experts",
@@ -286,10 +286,10 @@ pub const ALL_RECIPES = [_]QuantRecipe{
     },
 };
 
-/// Looks up one of the built-in production quantization recipes by canonical name.
-pub fn builtinRecipe(name: []const u8) ?QuantRecipe {
-    for (ALL_RECIPES) |r| {
-        if (std.mem.eql(u8, r.name, name)) return r;
+/// Looks up one of the built-in production quantization plans by canonical name.
+pub fn builtinPlan(name: []const u8) ?QuantPlan {
+    for (ALL_PLANS) |p| {
+        if (std.mem.eql(u8, p.name, name)) return p;
     }
     return null;
 }
@@ -299,19 +299,19 @@ fn isUnquantizedFloat(fmt: formats.QuantFormat) bool {
 }
 
 /// Resolves the target quantization format and calibration algorithm flags (`use_gptq`, `use_awq`)
-/// for a single tensor under `recipe`.
+/// for a single tensor under `plan`.
 pub fn resolveTensorFormat(
-    recipe: QuantRecipe,
+    plan: QuantPlan,
     tensor_name: []const u8,
     ndim: u8,
     last_dim: usize,
 ) TensorDecision {
     if (ndim < 2) {
-        return .{ .format = recipe.keep_1d_format };
+        return .{ .format = plan.keep_1d_format };
     }
 
-    var decision: TensorDecision = .{ .format = recipe.default_format };
-    for (recipe.rules) |rule| {
+    var decision: TensorDecision = .{ .format = plan.default_format };
+    for (plan.rules) |rule| {
         if (fsopen.globMatch(rule.pattern, tensor_name)) {
             decision = .{
                 .format = rule.format,
@@ -323,9 +323,9 @@ pub fn resolveTensorFormat(
     }
 
     if (!isUnquantizedFloat(decision.format) and
-        (last_dim < recipe.min_quant_cols or (last_dim % decision.format.blockSize()) != 0))
+        (last_dim < plan.min_quant_cols or (last_dim % decision.format.blockSize()) != 0))
     {
-        return .{ .format = recipe.keep_1d_format };
+        return .{ .format = plan.keep_1d_format };
     }
     return decision;
 }
@@ -341,7 +341,7 @@ pub fn estimateTensorBytes(fmt: formats.QuantFormat, num_params: u64) u64 {
 /// Serializes a quantization plan to clean, deterministic JSON suitable for `qquant plan`.
 pub fn serializePlanJson(
     allocator: Allocator,
-    recipe_name: []const u8,
+    plan_name: []const u8,
     entries: []const PlanEntry,
 ) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -362,8 +362,8 @@ pub fn serializePlanJson(
     else
         (@as(f64, @floatFromInt(total_dst_bytes)) * 8.0) / @as(f64, @floatFromInt(total_params));
 
-    try w.writeAll("{\n  \"recipe\": ");
-    try std.json.Stringify.encodeJsonString(recipe_name, .{}, w);
+    try w.writeAll("{\n  \"plan\": ");
+    try std.json.Stringify.encodeJsonString(plan_name, .{}, w);
     try w.print(",\n  \"num_tensors\": {d},\n", .{entries.len});
     try w.print("  \"total_params\": {d},\n", .{total_params});
     try w.print("  \"total_src_bytes\": {d},\n", .{total_src_bytes});

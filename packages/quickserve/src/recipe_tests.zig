@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const qd = @import("quickdevice");
+const qe = @import("quickengine");
 const qterm = @import("quickterm");
 const qs = @import("quickserve");
 
@@ -699,14 +700,83 @@ test "S4 B1b: every build-time embedded builtin recipe loads through quickdevice
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
+    const repo_root: []const u8 = blk: {
+        if (std.Io.Dir.cwd().statFile(io, "recipes/metal/default.yaml", .{})) |_| {
+            break :blk ".";
+        } else |_| {}
+        if (std.Io.Dir.cwd().statFile(io, "../../recipes/metal/default.yaml", .{})) |_| {
+            break :blk "../..";
+        } else |_| {}
+        return error.FileNotFound;
+    };
+
+    // Walk shipped `recipes/<backend>/*.{yaml,yml}` on disk and prove every shipped file is
+    // present in the build-time embedded table (catches `addBuiltinRecipesModule`'s `catch continue`
+    // silently yielding 0 == 0).
+    var disk_paths: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (disk_paths.items) |p| gpa.free(p);
+        disk_paths.deinit(gpa);
+    }
+    for (qd.backend_catalog.ALL_BACKEND_SHORTHANDS) |be| {
+        const sub = try std.fmt.allocPrint(gpa, "{s}/recipes/{s}", .{ repo_root, be });
+        defer gpa.free(sub);
+        var dir = std.Io.Dir.cwd().openDir(io, sub, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |ent| {
+            if (ent.kind != .file) continue;
+            if (!std.mem.endsWith(u8, ent.name, ".yaml") and !std.mem.endsWith(u8, ent.name, ".yml")) continue;
+            try disk_paths.append(gpa, try std.fmt.allocPrint(gpa, "recipes/{s}/{s}", .{ be, ent.name }));
+        }
+    }
+    try std.testing.expect(disk_paths.items.len >= 6);
+
     const embedded = qs.recipes.builtinRecipeBuffers();
+    try std.testing.expectEqual(disk_paths.items.len, embedded.len);
+    for (disk_paths.items) |rel| {
+        const full = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ repo_root, rel });
+        defer gpa.free(full);
+        const on_disk = try std.Io.Dir.cwd().readFileAlloc(io, full, gpa, .limited(2 * 1024 * 1024));
+        defer gpa.free(on_disk);
+        var found = false;
+        for (embedded) |buf| {
+            if (std.mem.eql(u8, buf.path, rel)) {
+                try std.testing.expectEqualStrings(on_disk, buf.bytes);
+                found = true;
+                break;
+            }
+        }
+        try std.testing.expect(found);
+    }
+
     var rset = try qd.loadRecipesWithBuffers(gpa, io, embedded, &.{}, "serve", null);
     defer rset.deinit(gpa);
     try std.testing.expectEqual(embedded.len, rset.recipes.len);
+
+    var found_apple10 = false;
     for (rset.recipes) |r| {
+        if (std.mem.eql(u8, r.name, "metal/apple10")) found_apple10 = true;
         var ov = try qs.recipes.parseServeBlock(gpa, r.payload_raw, r.path, null);
-        ov.deinit(gpa);
+        defer ov.deinit(gpa);
+        if (ov.engine_options_json) |eo| {
+            var fake_host: qe.Host = undefined;
+            const open_cfg: qe.Open = .{
+                .model_dir = qe.Str.of("mock://b1b"),
+                .model_type = .{},
+                .config_json = .{},
+                .context = 0,
+                .max_concurrent = 0,
+                .memory_budget = 0,
+                .settings_json = .{},
+                .options_json = qe.Str.of(eo),
+                .host = &fake_host,
+            };
+            const v = qe.runtime.EngineRuntime.validateOpenJsonFields(&open_cfg);
+            if (!v.isOk()) return error.EngineOptionsRejected;
+        }
     }
+    try std.testing.expect(found_apple10);
 }
 
 test "S4 B1: builtin engine loads embedded Quicksilver recipes from an empty temp dir (no ./recipes), and project ./recipes still overrides" {
@@ -1495,5 +1565,270 @@ test "S4 project-overrides-package: project file overrides package/embedded reci
             error.DuplicateEntry,
             qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, repo_dir, null),
         );
+    }
+}
+
+test "S5 (#825): every shipped recipe in recipes/<backend>/ loads in qsrv with path identity, matches probe-shaped hosts, and every engine_options key has an engine reader" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const repo_root: []const u8 = blk: {
+        if (std.Io.Dir.cwd().statFile(io, "recipes/metal/default.yaml", .{})) |_| {
+            break :blk ".";
+        } else |_| {}
+        if (std.Io.Dir.cwd().statFile(io, "../../recipes/metal/default.yaml", .{})) |_| {
+            break :blk "../..";
+        } else |_| {}
+        return error.FileNotFound;
+    };
+
+    var conflict: qd.devmatch.SealConflict = undefined;
+    var rset = try qs.recipes.loadServeRecipeSet(gpa, io, null, repo_root, &conflict);
+    defer rset.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 6), rset.recipes.len);
+    // All legacy top-level schema-1 files and recipes/adapters/ are moved away -> 0 skipped entries.
+    try std.testing.expectEqual(@as(usize, 0), rset.skipped.len);
+
+    // 1. Apple M4 (apple9, probed Metal) -> [metal/default].
+    {
+        var m4 = try qd.testProfile(gpa, .{
+            .name = "apple-m4",
+            .chip = "Apple M4",
+            .vendor = qd.Vendor.apple,
+            .arch = qd.Arch.arm64,
+            .os = qd.Os.macos,
+            .gpu_family = "apple9",
+            .vram_gb = @as(u32, 32),
+            .gpu_cores = @as(u32, 10),
+            .unified_memory = true,
+            .endpoints = @as([]const []const u8, &.{"metal"}),
+            .features = @as([]const []const u8, &.{"simdgroup_matrix"}),
+        }, .metal);
+        defer m4.deinit(gpa);
+
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &m4,
+            .backend = "metal",
+            .backend_rule = "single_device",
+            .set = &rset,
+        }, &diag);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(qd.ChainRule.matched, res.chain_rule);
+        try std.testing.expectEqual(@as(usize, 1), res.chain.len);
+        try std.testing.expectEqualStrings("metal/default", res.chain[0].name);
+        try std.testing.expectEqualStrings("", res.options_json);
+    }
+
+    // 2. Apple M5 Max (apple10, probed Metal 4 + NAX) -> [metal/default, metal/apple10].
+    {
+        var m5max = try qd.testProfile(gpa, .{
+            .name = "apple-m5-max",
+            .chip = "Apple M5 Max",
+            .vendor = qd.Vendor.apple,
+            .arch = qd.Arch.arm64,
+            .os = qd.Os.macos,
+            .gpu_family = "apple10",
+            .vram_gb = @as(u32, 128),
+            .gpu_cores = @as(u32, 40),
+            .unified_memory = true,
+            .endpoints = @as([]const []const u8, &.{"metal"}),
+            .features = @as([]const []const u8, &.{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" }),
+        }, .metal);
+        defer m5max.deinit(gpa);
+
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &m5max,
+            .backend = "metal",
+            .backend_rule = "single_device",
+            .set = &rset,
+        }, &diag);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(qd.ChainRule.matched, res.chain_rule);
+        try std.testing.expectEqual(@as(usize, 2), res.chain.len);
+        try std.testing.expectEqualStrings("metal/default", res.chain[0].name);
+        try std.testing.expectEqualStrings("metal/apple10", res.chain[1].name);
+        try std.testing.expectEqualStrings("", res.options_json);
+    }
+
+    // 3. Apple M5 Ultra 512 GB (probed Metal 4 + NAX + gpu_cores=80) -> [metal/default, metal/apple10, metal/apple10-m5-ultra-512].
+    {
+        var m5u = try qd.testProfile(gpa, .{
+            .name = "apple-m5-ultra-512",
+            .chip = "Apple M5 Ultra",
+            .vendor = qd.Vendor.apple,
+            .arch = qd.Arch.arm64,
+            .os = qd.Os.macos,
+            .gpu_family = "apple10",
+            .vram_gb = @as(u32, 512),
+            .gpu_cores = @as(u32, 80),
+            .unified_memory = true,
+            .endpoints = @as([]const []const u8, &.{"metal"}),
+            .features = @as([]const []const u8, &.{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" }),
+        }, .metal);
+        defer m5u.deinit(gpa);
+
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &m5u,
+            .backend = "metal",
+            .backend_rule = "single_device",
+            .set = &rset,
+        }, &diag);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(qd.ChainRule.matched, res.chain_rule);
+        try std.testing.expectEqual(@as(usize, 3), res.chain.len);
+        try std.testing.expectEqualStrings("metal/default", res.chain[0].name);
+        try std.testing.expectEqualStrings("metal/apple10", res.chain[1].name);
+        try std.testing.expectEqualStrings("metal/apple10-m5-ultra-512", res.chain[2].name);
+        try std.testing.expectEqualStrings("", res.options_json);
+
+        // Probe-shaped M5 Ultra 512 without observed gpu_cores (0) falls back to metal/apple10.
+        m5u.gpu_cores = 0;
+        var res_no_cores = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &m5u,
+            .backend = "metal",
+            .backend_rule = "single_device",
+            .set = &rset,
+        }, &diag);
+        defer res_no_cores.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), res_no_cores.chain.len);
+        try std.testing.expectEqualStrings("metal/apple10", res_no_cores.chain[1].name);
+    }
+
+    // 4. NVIDIA GeForce RTX 3090 (probed sm86) -> [cuda/sm86-rtx-3090] with no unsupported options,
+    //    and cuda_rms_threads is refused fail-closed (naming the option) in both recipe serve.engine_options
+    //    and CLI --engine-options / Open.options_json.
+    {
+        var rtx3090 = try qd.testProfile(gpa, .{
+            .name = "nvidia-rtx-3090",
+            .chip = "NVIDIA GeForce RTX 3090",
+            .vendor = qd.Vendor.nvidia,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .gpu_family = "sm86",
+            .vram_gb = @as(u32, 24),
+            .endpoints = @as([]const []const u8, &.{"cuda"}),
+        }, .host);
+        defer rtx3090.deinit(gpa);
+
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &rtx3090,
+            .backend = "cuda",
+            .backend_rule = "single_device",
+            .set = &rset,
+        }, &diag);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(qd.ChainRule.matched, res.chain_rule);
+        try std.testing.expectEqual(@as(usize, 1), res.chain.len);
+        try std.testing.expectEqualStrings("cuda/sm86-rtx-3090", res.chain[0].name);
+        try std.testing.expectEqualStrings("", res.options_json);
+
+        // Recipe parser refuses serve.engine_options.cuda_rms_threads naming the option.
+        var rdiag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.InvalidEngineOptions,
+            qs.recipes.parseServeBlock(
+                gpa,
+                "serve:\n  engine_options:\n    cuda_rms_threads: \"128:32,512:64,2048:128,max:256\"\n",
+                "recipes/cuda/sm86-rtx-3090.yaml",
+                &rdiag,
+            ),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, rdiag.message(), "cuda_rms_threads") != null);
+
+        // CLI --engine-options refuses cuda_rms_threads naming the option.
+        var cdiag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(
+            error.InvalidEngineOptions,
+            qs.recipes.resolveServeConfig(gpa, .{
+                .device = &rtx3090,
+                .backend = "cuda",
+                .backend_rule = "single_device",
+                .set = &rset,
+                .flags = .{ .engine_options_json = "{\"cuda_rms_threads\":\"128:32,512:64,2048:128,max:256\"}" },
+            }, &cdiag),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, cdiag.message(), "cuda_rms_threads") != null);
+
+        // Engine option validator also refuses cuda_rms_threads with .unsupported naming the option.
+        var fake_host: qe.Host = undefined;
+        const open_cfg: qe.Open = .{
+            .model_dir = qe.Str.of("mock://cuda-3090"),
+            .model_type = .{},
+            .config_json = .{},
+            .context = 0,
+            .max_concurrent = 0,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = qe.Str.of("{\"cuda_rms_threads\":\"128:32,512:64,2048:128,max:256\"}"),
+            .host = &fake_host,
+        };
+        const ov = qe.runtime.EngineRuntime.validateOpenJsonFields(&open_cfg);
+        try std.testing.expectEqual(qe.Verdict.Code.unsupported, ov.code);
+        try std.testing.expect(std.mem.indexOf(u8, qe.items(u8, ov.why), "cuda_rms_threads") != null);
+    }
+
+    // 5. Negative CUDA controls: RTX 3090 Ti, RTX 3080, and sm89 -> no match (empty options_json).
+    for ([_]struct { chip: []const u8, fam: []const u8 }{
+        .{ .chip = "NVIDIA GeForce RTX 3090 Ti", .fam = "sm86" },
+        .{ .chip = "NVIDIA GeForce RTX 3080", .fam = "sm86" },
+        .{ .chip = "NVIDIA GeForce RTX 3090", .fam = "sm89" },
+    }) |neg| {
+        var prof = try qd.testProfile(gpa, .{
+            .name = "nvidia-neg",
+            .chip = neg.chip,
+            .vendor = qd.Vendor.nvidia,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .gpu_family = neg.fam,
+            .endpoints = @as([]const []const u8, &.{"cuda"}),
+        }, .host);
+        defer prof.deinit(gpa);
+
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &prof,
+            .backend = "cuda",
+            .backend_rule = "single_device",
+            .set = &rset,
+        }, &diag);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(qd.ChainRule.none, res.chain_rule);
+        try std.testing.expectEqual(@as(usize, 0), res.chain.len);
+        try std.testing.expectEqualStrings("", res.options_json);
+    }
+
+    // 6. AMD RDNA4 gfx1200 and gfx1201 (probed wmma_bf16) -> [rdna4/gfx1200] / [rdna4/gfx1201].
+    for ([_]struct { fam: []const u8, want: []const u8 }{
+        .{ .fam = "gfx1200", .want = "rdna4/gfx1200" },
+        .{ .fam = "gfx1201", .want = "rdna4/gfx1201" },
+    }) |amd_case| {
+        var prof = try qd.testProfile(gpa, .{
+            .name = amd_case.want,
+            .vendor = qd.Vendor.amd,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .gpu_family = amd_case.fam,
+            .vram_gb = @as(u32, 16),
+            .endpoints = @as([]const []const u8, &.{"rdna4"}),
+            .features = @as([]const []const u8, &.{"wmma_bf16"}),
+        }, .host);
+        defer prof.deinit(gpa);
+
+        var diag: qs.recipes.Diagnostic = .{};
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &prof,
+            .backend = "rdna4",
+            .backend_rule = "single_device",
+            .set = &rset,
+        }, &diag);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(qd.ChainRule.matched, res.chain_rule);
+        try std.testing.expectEqual(@as(usize, 1), res.chain.len);
+        try std.testing.expectEqualStrings(amd_case.want, res.chain[0].name);
+        try std.testing.expectEqualStrings("", res.options_json);
     }
 }

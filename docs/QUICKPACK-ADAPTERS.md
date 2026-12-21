@@ -4,14 +4,14 @@
 
 ## Choose an overlay
 
-Put the overlay under the consumer's recipes directory. Set the dependency's `adapter` to its relative file path. Run previews from the consumer directory without `--write` to leave the upstream tree unchanged.
+Put the overlay under the consumer's `adapters/` directory. Set the dependency's `adapter` to its relative file path. Run previews from the consumer directory without `--write` to leave the upstream tree unchanged.
 
 ```sh
-qpk adapt upstream --name mlx_serve_primitives --overlay recipes/adapters/mlx-serve-primitives.yaml > preview.yaml
+qpk adapt upstream --name mlx_serve_primitives --overlay adapters/mlx-serve-primitives.yaml > preview.yaml
 ```
 
-- [Metal primitives](../recipes/adapters/mlx-serve-primitives.yaml) keeps the repository root for attribution and exposes src as source metadata. Use this pattern for header trees, loose Zig files or other projects without a package manifest. Explicit raw_asset suppresses inferred commands and libraries even when a developer Makefile exists. Explicit entrypoints or consumer build overrides can still request execution.
-- Generic overlay or omitted kind retains marker inference. A device recipe belongs in the device selection flow. Passing one as an adapter is rejected.
+- [Metal primitives](../adapters/mlx-serve-primitives.yaml) keeps the repository root for attribution and exposes src as source metadata. Use this pattern for header trees, loose Zig files or other projects without a package manifest. Explicit raw_asset suppresses inferred commands and libraries even when a developer Makefile exists. Explicit entrypoints or consumer build overrides can still request execution.
+- Generic overlay or omitted kind retains marker inference. A serving recipe (`recipes/<backend>/*.yaml`) belongs in the `quickdevice` / `qsrv` selection flow. Passing one as an adapter is rejected.
 
 ## Reproduce the source checks
 
@@ -23,7 +23,7 @@ QPK_KEEP_EVIDENCE=1 scripts/ci/run-test scripts/test-adapters.sh
 
 ## Verified commit metadata
 
-The [pinned consumer manifest](../recipes/adapters/pinned-example.yaml) uses these GitHub commit and tree records.
+The [pinned consumer manifest](../adapters/pinned-example.yaml) uses these GitHub commit and tree records.
 
 | Target | Commit | Source directory |
 |---|---|---|
@@ -65,23 +65,20 @@ This verifies the reinstalled package and checks the SHA-256 of the installed Sw
 
 At the pinned revision on an Apple M5 Ultra host, a historical manual run recorded that all 2,035 results matched bit-for-bit; reassociating the two multiplications changed 592 reference results. This is a historical manual host observation, not CI gate evidence (`device: unverified, no GPU runner`). All 13 guard elements were unchanged and package verification passed after dispatch. This checks one primitive and its operation order. It does not validate the entire model or the upstream runtime.
 
-## Override a kernel from another repository
+## Pin a kernel from another repository
+
+Declare the alternate repository directly in `quickpack.yaml` under `kernels:` with one selector: `tag` for an exact Git tag, `rev` for a 40- or 64-character Git commit SHA (or a ref pinned by `qpk lock`), or `version` for a SemVer range:
 
 ```yaml
-recipe:
-  name: alternate-attention
-target:
-  endpoint: metal
-overrides:
-  kernels:
-    attention:
-      source: github
-      repo: example/alternative-kernels
-      tag: v1.0.0
-      files: [src/attention]
+kernels:
+  attention:
+    source: github
+    repo: example/alternative-kernels
+    tag: v1.0.0
+    files: [src/attention]
 ```
 
-Use your repository and a published tag. Choose one selector. `tag` resolves an exact Git tag, `rev` specifies a Git revision and `version` selects a SemVer range. Verify the planned repository with `qpk recipe inspect alternate.yaml --endpoint metal`. Run `qpk install --recipe alternate.yaml --endpoint metal` and inspect the commit in quickpack.lock. Repeat the same options for offline or frozen replay. Later matching recipes take precedence. The source manifest stays unchanged.
+Run `qpk install --endpoint metal` and inspect the recorded commit and SHA-256 in `quickpack.lock` (then run `qpk resolve attention --endpoint metal` if the dependency declares entrypoints). Repeat the same `--endpoint` (and `--device`, if target filters are declared) for `--offline` or `--frozen` replay. Serving recipes under `recipes/<backend>/*.yaml` are owned by `qsrv` and never override package dependencies.
 
 ## QuickMetal installation
 

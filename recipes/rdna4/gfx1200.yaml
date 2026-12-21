@@ -1,0 +1,10 @@
+recipe:
+  schema: 2
+  description: "AMD RDNA 4 (gfx1200) serving recipe"
+target:
+  vendor: amd
+  os: linux
+  gpu_family: gfx1200
+  memory_gb: 16
+  required_features:
+    - wmma_bf16

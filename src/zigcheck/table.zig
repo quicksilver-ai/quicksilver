@@ -5907,13 +5907,6 @@ pub const rows = [_]Row{
                 .reason = "legacy lockfile entry recipe string read-compat",
                 .remover = "none: lockfile backward-compat reader",
             },
-            .{
-                .site = .{ .path = "packages/quickquant/src/converter.zig", .decl = "convertSafetensorsBytes" },
-                .name = "rec" ++ "ipe",
-                .count = 1,
-                .reason = "safetensors quant-recipe metadata key (not a device recipe YAML parser)",
-                .remover = "none: safetensors metadata header key",
-            },
         },
         .include_tests = false,
         .rule = .{

@@ -6,10 +6,10 @@
 
 On every run of `scripts/ci/run-test scripts/test-adapters.sh`, CI exercises two clean workspaces with repeated `--no-build` installs for both:
 
-1. `synthetic_metal`: local path fixture with `recipes/adapters/mlx-serve-primitives.yaml` (`raw_asset`), unselected `Makefile` suppression, and a `replace:` patch (`replacement.txt` -> `tune.txt`).
-2. `mirrored_checkout_metal`: deterministic local Git mirror exported via the `--checkout metal` (`git archive`) path with `files: [src/mlx, src/kernels]` and `recipes/adapters/mlx-serve-primitives.yaml`.
+1. `synthetic_metal`: local path fixture with `adapters/mlx-serve-primitives.yaml` (`raw_asset`), unselected `Makefile` suppression, and a `replace:` patch (`replacement.txt` -> `tune.txt`).
+2. `mirrored_checkout_metal`: deterministic local Git mirror exported via the `--checkout metal` (`git archive`) path with `files: [src/mlx, src/kernels]` and `adapters/mlx-serve-primitives.yaml`.
 
-For each fixture, CI checks that the installed inventory entry count and SHA-256, synthesized manifest (`preview.yaml` / `.quickpack-adapted.yaml`) SHA-256, `THIRD_PARTY_NOTICES.md` SHA-256, and `quickpack.lock` adapter/license/path/digest/patch fields match `docs/evidence/qpk-adapters.json`. Any drift fails CI.
+For each fixture, CI checks that the installed inventory entry count and SHA-256, synthesized manifest (`preview.yaml` / `.quickpack-adapted.yaml`) SHA-256, `THIRD_PARTY_NOTICES.md` SHA-256, and `quickpack.lock` adapter/path/digest/patch fields match `docs/evidence/qpk-adapters.json`. Any drift fails CI.
 
 ## Regenerating the evidence record
 

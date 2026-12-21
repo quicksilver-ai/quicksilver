@@ -64,7 +64,7 @@ pub fn threads(chip: []const u8, width: u32, formula: ?[]const u8) error{Invalid
     return parsed.select(chip, width);
 }
 
-test "3090 recipe is exact, bounded, covers tails, and parse rejects bad formulas on every chip" {
+test "3090 launch formula is exact, bounded, covers tails, and parse rejects bad formulas on every chip" {
     const formula = "128:32,512:64,2048:128,max:256";
     const parsed = try RmsFormula.parse(formula);
     for ([_]u32{ 1, 128, 129, 512, 513, 2048, 2049, 4096 }, [_]u32{ 32, 32, 64, 64, 128, 128, 256, 256 }) |width, expected| {

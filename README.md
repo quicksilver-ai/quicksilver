@@ -44,26 +44,28 @@ Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Buil
 
 ## Companion Packages (`packages/`)
 
-- **`quickpack` (`qpk` CLI)**: YAML package manager (`quickpack.yaml`, `quickpack.lock`) supporting monorepo `subdir:` paths, SemVer git tags (`<pkg>@X.Y.Z`), and per-endpoint `entrypoints:`. Includes the Package Adapter Layer (for repos like `ddalcu/mlx-serve` or `ROCm/plasm`), root `licenses:` checks with `THIRD_PARTY_NOTICES.md` generation (`qpk notices --write`), external device `recipes/*.yaml`, dependency patching, `qpk scan`, and `qpk skill install`.
-- **`quickdevice` (`quickdevice` CLI and `libquickdevice`)**: Probes native GPU and host hardware, writes `~/.quickdevice/device.yaml` (or a narrowing `./quickdevice.yaml` project overlay), matches schema-2 device recipes deterministically (identity is derived from path as `<backend>/<stem>[@variant]`, or `<endpoint>/<stem>` / bare `<stem>` outside a backend folder), and exposes a pinned C11 ABI (`packages/quickdevice/include/quickdevice.h`).
+- **`quickpack` (`qpk` CLI)**: YAML package manager (`quickpack.yaml`, `quickpack.lock` v4) supporting monorepo `subdir:` paths, SemVer git tags (`<pkg>@X.Y.Z`), and per-endpoint `entrypoints:`. Includes the Package Adapter Layer (for repos like `ddalcu/mlx-serve` and `davidtai/turbonax`, with overlays under `adapters/`), root `licenses:` checks with `THIRD_PARTY_NOTICES.md` generation (`qpk notices --write`), dependency patching, `qpk scan`, and `qpk skill install`.
+- **`quickserve` (`qsrv` CLI)**: OpenAI-compatible HTTP server that selects serving recipes (`qsrv recipe show`). See [ARCHITECTURE.md](docs/ARCHITECTURE.md#4-the-quick-package-ecosystem).
+- **`quickdevice` (`quickdevice` CLI and `libquickdevice`)**: Probes native GPU and host hardware, writes `~/.quickdevice/device.yaml` (or a narrowing `./quickdevice.yaml` project overlay), matches recipes deterministically (see [Quickdevice README](packages/quickdevice/README.md#decisions)), and exposes a pinned C11 ABI (`packages/quickdevice/include/quickdevice.h`).
 - **`quickengine`**: Standalone `mlx_serve_engine_v1` / `qs_engine_v1` C-ABI engine (`Threading.own_thread`, zero `libmlx` dependency) with pluggable `QsModelVtable` and deterministic sampling.
 - **`quickdraft`**: Speculative and tree drafting (`SpecTree`, up to 512 nodes via `[8]u64` ancestor bitsets, RoPE/attention masks, greedy and speculative verify).
 - **`quickbatch`**: Continuous `BatchScheduler` (chunked prefill and decode) and pinned Least Recently Used (LRU) `RadixPrefixCache`.
-- **`quickquant` (`qquant` CLI)**: 27-format quantization toolkit (FP8, MXFP, NVFP4, HINT8/4L/4M, MLX Q8–Q2, GGUF K-quants, AWQ/GPTQ, NF4, BitNet). Supports GGUF v3 and Safetensors I/O, calibration, Kullback-Leibler Divergence (KLD) / Perplexity (PPL) evaluation, and bit-budget allocation.
+- **`quickquant` (`qquant` CLI)**: 27-format quantization toolkit (FP8, MXFP, NVFP4, HINT8/4L/4M, MLX Q8–Q2, GGUF K-quants, AWQ/GPTQ, NF4, BitNet). Supports GGUF v3 and Safetensors I/O, calibration, Kullback-Leibler Divergence (KLD) / Perplexity (PPL) evaluation, built-in quantization plans (`qquant plans`), and bit-budget allocation.
 - **`quickstream`**: Multi-shard zero-copy weight streaming (`ShardIndex`, `WindowStreamer`, `HotSlabCache`), async Direct Memory Access (DMA) `TransferRing`, lock-free `SpscTokenRing`, UTF-8 buffering, and OpenAI Server-Sent Events (SSE) formatting.
 
-## Quickstart (`qpk` and `quickdevice`)
+## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 
 ```sh
 quickdevice init                           # Probe this machine -> ~/.quickdevice/device.yaml (re-run with --force after OS/driver upgrades)
 qpk init my-llm-app
 qpk add backend:metal                      # Stage quickmetal at the revision qpk was built from (no build)
 qpk add github:davidtai/turbonax@9392872688c4f6f79f021165c8f8227e6983b8bc
-qpk install --recipe recipes/m5-ultra-512.yaml   # Stage all inputs; builds stay denied
-qpk approve quickmetal --endpoint metal --recipe recipes/m5-ultra-512.yaml
-qpk approve turbonax --endpoint metal --recipe recipes/m5-ultra-512.yaml
-qpk install --recipe recipes/m5-ultra-512.yaml --allow-builds
+qpk install                                # Stage all inputs; builds stay denied
+qpk approve quickmetal --endpoint metal
+qpk approve turbonax --endpoint metal
+qpk install --allow-builds
 qpk run info
+qsrv recipe show                           # Show the serving recipe selected for this host (e.g. metal/apple10)
 ```
 
 ## Build and Test
@@ -76,6 +78,7 @@ zig build backends -Doptimize=ReleaseFast        # Build quickmetal, quickcuda, 
 zig build lib -Doptimize=ReleaseFast \
     -Dexport-mlx-abi=true                        # Build libquicksilver (Quicksilver and partial mlx_* C ABI)
 zig build qpk -Doptimize=ReleaseFast             # Build Quickpack (qpk) CLI
+zig build qsrv -Doptimize=ReleaseFast            # Build Quickserve (qsrv) CLI
 zig build qquant -Doptimize=ReleaseFast          # Build Quickquant (qquant) CLI
 zig build quickdevice -Doptimize=ReleaseFast     # Build Quickdevice CLI
 zig build quickdevice-lib -Doptimize=ReleaseFast # Build libquickdevice + zig-out/include/quickdevice.h

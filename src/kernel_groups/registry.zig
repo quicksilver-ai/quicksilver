@@ -16,7 +16,7 @@
 //! - Deep ownership: every registered string, target, and `KernelBundle` slice is deep-copied on
 //!   registration and again into `DispatchTable` at resolve time.
 //! - Zero declared/human-entered filter predicates: selection checks only `devmatch`, contract
-//!   compatibility (`major == required.major && minor >= required.minor`), explicit recipe pins
+//!   compatibility (`major == required.major && minor >= required.minor`), explicit kernel pins
 //!   (unknown or non-matching pins fail closed), and `KernelBundle.preflight(backend)`.
 
 const std = @import("std");
@@ -91,20 +91,20 @@ pub const OpRequirement = struct {
     backend: BackendKind,
 };
 
-/// Explicit recipe pin naming a specific `devmatch.Entry.name` for `op_id`.
+/// Explicit kernel pin naming a specific `devmatch.Entry.name` for `op_id`.
 /// Unknown, non-matching, incompatible, or preflight-failing pins fail closed.
-pub const RecipePin = struct {
+pub const KernelPin = struct {
     op_id: []const u8,
     entry_name: []const u8,
 };
 
 /// Load-time resolution request against a frozen `ext.Registry`.
-/// Zero defaults: callers pass `explicit_endpoint` and `recipe_pins` explicitly.
+/// Zero defaults: callers pass `explicit_endpoint` and `kernel_pins` explicitly.
 pub const ResolveRequest = struct {
     device: *const devmatch.MatchProfile,
     explicit_endpoint: ?[]const u8,
     requirements: []const OpRequirement,
-    recipe_pins: []const RecipePin,
+    kernel_pins: []const KernelPin,
 };
 
 /// Integer handle indexing `DispatchTable` in O(1) on the hot path.
@@ -198,18 +198,18 @@ pub fn checkResolveRequest(request: ResolveRequest, comptime ErrSlot: type) Erro
         }
     }
 
-    for (request.recipe_pins, 0..) |pin, pi| {
+    for (request.kernel_pins, 0..) |pin, pi| {
         validateIdent(pin.op_id) catch {
-            ErrSlot.setFmt("resolveDispatchTable: invalid recipe pin op_id", .{});
+            ErrSlot.setFmt("resolveDispatchTable: invalid kernel pin op_id", .{});
             return Error.InvalidShape;
         };
         devmatch.validateRecipeName(pin.entry_name) catch {
-            ErrSlot.setFmt("resolveDispatchTable: invalid recipe pin entry_name '{s}'", .{pin.entry_name});
+            ErrSlot.setFmt("resolveDispatchTable: invalid kernel pin entry_name '{s}'", .{pin.entry_name});
             return Error.InvalidShape;
         };
-        for (request.recipe_pins[pi + 1 ..]) |other| {
+        for (request.kernel_pins[pi + 1 ..]) |other| {
             if (std.mem.eql(u8, pin.op_id, other.op_id)) {
-                ErrSlot.setFmt("resolveDispatchTable: duplicate recipe pin for op '{s}'", .{pin.op_id});
+                ErrSlot.setFmt("resolveDispatchTable: duplicate kernel pin for op '{s}'", .{pin.op_id});
                 return Error.InvalidShape;
             }
         }
@@ -221,7 +221,7 @@ pub fn checkResolveRequest(request: ResolveRequest, comptime ErrSlot: type) Erro
             }
         }
         if (!found_req) {
-            ErrSlot.setFmt("resolveDispatchTable: recipe pin references unrequested op '{s}'", .{pin.op_id});
+            ErrSlot.setFmt("resolveDispatchTable: kernel pin references unrequested op '{s}'", .{pin.op_id});
             return Error.FunctionNotFound;
         }
     }
