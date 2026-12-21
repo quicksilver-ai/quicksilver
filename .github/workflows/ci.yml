@@ -124,6 +124,7 @@ jobs:
         run: |
           scripts/ci/run-test scripts/test-consumer-fixture.sh
           scripts/ci/run-test scripts/test-mg1-core-graph.sh
+          scripts/ci/run-test scripts/test-mg1-resolved-graph.sh
           zig build mg1-graph-audit -Dprecompile-metal=false
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
