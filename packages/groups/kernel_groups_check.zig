@@ -1595,11 +1595,13 @@ pub fn checkTree(
             recordErr(&first_err, error.AmbiguousMetalUnit);
             continue;
         }
-        if (mu.modes.len != 1 or !std.mem.eql(u8, mu.modes[0], expected_mode.name())) {
+        const primary_ok = mu.modes.len >= 1 and std.mem.eql(u8, mu.modes[0], expected_mode.name());
+        const extra_ok = mu.modes.len == 1 or (mu.modes.len == 2 and std.mem.eql(u8, mu.modes[1], "fast"));
+        if (!primary_ok or !extra_ok) {
             const actual = if (mu.modes.len > 0) mu.modes[0] else "<empty>";
             logFail(
                 q,
-                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' (group '{s}') has mode '{s}' (count={d}), expected '{s}'\n",
+                "[kernel-groups-check] R2b FAIL src/metal_units.zig: unit '{s}' (group '{s}') has mode '{s}' (count={d}), expected '{s}' (optional secondary 'fast' only)\n",
                 .{ mu.name, matched_src, actual, mu.modes.len, expected_mode.name() },
             );
             recordErr(&first_err, error.MetalUnitMathModeMismatch);
