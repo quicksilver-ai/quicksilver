@@ -3,7 +3,7 @@
 //! Automatically executes optional `pre<script>` and `post<script>` hooks and injects:
 //! - `QUICKPACK_ROOT=<cwd>/.quickpack`
 //! - `QUICKSILVER_BACKEND_PATH=<cwd>/.quickpack/backends[:existing]`
-//! - `QUICKSILVER_HOME=<toolchain_dir>`
+//! - `QPK_RUNTIME_LIB=<resolved_libquicksilver_path>` (omitted when no runtime is selected)
 //! - `QPK_ENDPOINT=<active_endpoint>`
 //! - `PATH=<cwd>/.quickpack/bin:<toolchain_dir>/bin:$PATH`
 //! - `QPK_<KIND>_<UPPER_NAME>=<cwd>/.quickpack/<kind>/<name>` for every declared dependency that matches the active endpoint
@@ -65,6 +65,7 @@ fn runShellCommand(
 pub const RunEnv = struct {
     target: recipe.TargetEnv = .{},
     home: runtime_mod.HomeEnv = .{},
+    quicksilver_lib: ?[]const u8 = null,
     build_path: ?[]const u8 = null,
 };
 
@@ -170,8 +171,10 @@ fn runScriptImpl(
     defer env.deinit();
 
     // D3a: strip inherited parent runner outputs listed in QPK_OUTPUT_KEYS immediately
-    // after env clone (before PATH or anything else is read).
+    // after env clone (before PATH or anything else is read), plus unconditional
+    // QPK_RUNTIME_LIB strip (D5).
     try declaration.stripInheritedOutputs(allocator, &env);
+    _ = env.swapRemove(declaration.QPK_RUNTIME_LIB_VAR);
 
     const cwd_path = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd_path);
@@ -190,17 +193,32 @@ fn runScriptImpl(
         try env.put(declaration.QUICKSILVER_BACKEND_PATH_VAR, backend_dir);
     }
 
-    const active_rt = runtime_mod.activeRuntimeDir(allocator, run_env.home) catch null;
-    defer if (active_rt) |r| allocator.free(r);
-    if (active_rt) |rt| {
-        try env.put(declaration.QUICKSILVER_HOME_VAR, rt);
+    var invalid_cand: ?[]u8 = null;
+    defer if (invalid_cand) |c| allocator.free(c);
+    var rt_sel_opt = runtime_mod.resolve(allocator, io, .{
+        .quicksilver_lib = run_env.quicksilver_lib,
+        .home = run_env.home,
+        .cwd = cwd_path,
+    }, &invalid_cand) catch |err| {
+        if (runtime_mod.InvalidReason.fromError(err)) |reason| {
+            std.debug.print("qpk run: invalid runtime '{s}': {s}\n", .{ invalid_cand orelse "<runtime>", reason.describe() });
+            return error.InvalidRuntime;
+        }
+        return err;
+    };
+    defer if (rt_sel_opt) |*s| s.deinit(allocator);
+
+    var rt_bin_dir: ?[]const u8 = null;
+    if (rt_sel_opt) |sel| {
+        try env.put(declaration.QPK_RUNTIME_LIB_VAR, sel.lib_path);
+        rt_bin_dir = sel.bin_dir;
     }
 
     const local_bin = try std.fmt.allocPrint(allocator, "{s}/bin", .{qp_root});
     defer allocator.free(local_bin);
     const old_path = run_env.build_path orelse (env.get("PATH") orelse "/usr/bin:/bin");
-    const new_path = if (active_rt) |rt|
-        try std.fmt.allocPrint(allocator, "{s}:{s}/{s}:{s}", .{ local_bin, rt, runtime_mod.BIN_SUBDIR, old_path })
+    const new_path = if (rt_bin_dir) |bdir|
+        try std.fmt.allocPrint(allocator, "{s}:{s}:{s}", .{ local_bin, bdir, old_path })
     else
         try std.fmt.allocPrint(allocator, "{s}:{s}", .{ local_bin, old_path });
     defer allocator.free(new_path);

@@ -1,0 +1,43 @@
+# Single shared vector table for runtime resolution parity between
+# `packages/quickpack/src/runtime.zig` (`runtime.resolve`) and
+# `bindings/python/quicksilver/_lib.py` (`find_library`).
+#
+# Approved design: py-runtime-class rev 2.2 (D1-D6, D7(b) in-place updates +
+# pending-recovery refusal in qpk, one-hop D8 target under QUICKPACK_HOME).
+#
+# Format: id<TAB>setup<TAB>env<TAB>cwd_rel<TAB>qpk_expect<TAB>py_expect
+#   Tokens in env: $QP_HOME, $USER_HOME, $EX_LIB, $EX_REL_LIB, $MISSING_LIB, $SLOT_A, $SLOT_B_LIB
+#   Empty value `KEY=` sets KEY to "" in the process environment.
+
+V01_pin_beats_current	slot:A,slot:B,pin:A,current:B	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:A	selected:A
+V02_quicksilver_lib_beats_pin	slot:A,slot:B,pin:A,current:B,explicit:EX	QUICKSILVER_LIB=$EX_LIB,QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:EX	selected:EX
+V03_qpk_runtime_lib_python_first_qpk_ignores	slot:A,slot:B,pin:A,current:B,explicit:EX	QPK_RUNTIME_LIB=$EX_LIB,QUICKSILVER_LIB=$SLOT_B_LIB,QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:B	selected:EX
+V04_quickpack_home_empty_uses_home	home_slot:B,home_current:B	QUICKPACK_HOME=,HOME=$USER_HOME	outside	selected:HOME_B	selected:HOME_B
+V05_both_homes_empty_none	home_slot:B,home_current:B	QUICKPACK_HOME=,HOME=	outside	none	error
+V06_lib_dir_dotgit_marker	slot_bad_marker:A,current:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	invalid:invalid_marker	selected:A
+V07_pre502_marker_no_lib_dir	slot_pre502:A,current:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	selected:A	selected:A
+V08_missing_quicksilver_lib_no_fallthrough	slot:A,pin:A,current:A	QUICKSILVER_LIB=$MISSING_LIB,QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:missing_library	error
+V09_missing_qpk_runtime_lib_no_fallthrough	slot:A,pin:A,current:A	QPK_RUNTIME_LIB=$MISSING_LIB,QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:A	error
+V10_dangling_pin_no_fallthrough	slot:B,pin_dangling,current:B	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:missing_target	error
+V11_pin_outside_home	slot_outside:OUT,pin_outside,slot:B,current:B	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:target_outside_home	selected:OUT
+V12_chained_symlink_rejected	slot:A,pin_chained:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:chained_symlink	selected:A
+V13_recovery_pending_file	slot:A,current:A,pending:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	invalid:recovery_pending	selected:A
+V14_recovery_pending_journal	slot:A,current:A,journal:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	invalid:recovery_pending	selected:A
+V15_hash_mismatch_rejected	slot_corrupt_hash:A,current:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	invalid:hash_mismatch	selected:A
+V16_missing_marker_rejected	slot_no_marker:A,current:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	invalid:missing_marker	selected:A
+V17_no_runtime_none	-	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	none	error
+V18_inherited_quicksilver_home_ignored	slot:A	QUICKSILVER_HOME=$SLOT_A,QUICKPACK_HOME=,HOME=	outside	none	error
+V19_no_parent_walk	slot:A,pin:A,subdir:proj/child	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj/child	none	error
+V20_no_intree_zig_out_fallback	intree_zigout	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	none	error
+V21_relative_quicksilver_lib_exports_abs	explicit:EX	QUICKSILVER_LIB=$EX_REL_LIB,QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:EX	selected:EX
+V22_current_outside_toolchains_layout	slot_alt_in_home:ALT,current_alt:ALT	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	invalid:target_outside_home	selected:ALT
+V23_symlinked_toolchains_dir_rejected	tc_symlink_slot:A,current_tc_symlink:A,pending_tc_symlink:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	invalid:target_outside_home	selected:A
+V24_pin_real_dir_rejected	pin_real_dir:DIR	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:not_a_symlink	selected:DIR
+V25_store_dir_symlink_rejected	slot:A,store_symlink_to_pin:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:pin_symlink_escape	selected:A
+V26_slot_missing_lib_file	slot_no_lib_file:A,current:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	invalid:missing_library	error
+V27_empty_quicksilver_lib_uses_pin	slot:A,pin:A	QUICKSILVER_LIB=,QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:A	selected:A
+V28_relative_pin_symlink	slot:A,pin_relative:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:A	selected:A
+V29_quicksilver_lib_is_dir	slot:A,pin:A	QUICKSILVER_LIB=$SLOT_A,QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:missing_library	error
+V30_pin_to_file_not_dir	explicit:EX,pin_to_file:EX	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:not_a_directory	error
+V31_quickpack_home_is_file	explicit:EX	QUICKPACK_HOME=$EX_LIB,HOME=$USER_HOME	outside	invalid:missing_target	error
+V32_home_is_file	explicit:EX	QUICKPACK_HOME=,HOME=$EX_LIB	outside	invalid:missing_target	error

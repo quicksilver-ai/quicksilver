@@ -672,6 +672,18 @@ test "fsopen: readOptional and statOptional return null only on NotFound and ref
     try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOptional(a, anchor.fd, "dangling.txt", .{ .source = .typed, .max_bytes = 0 }, .file));
     try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOptional(a, anchor.fd, "dir-link", .{ .source = .typed, .max_bytes = 0 }, .directory));
 
+    // 5b. statAnyOptional and canonicalPathOptional return null only on NotFound; statAnyOptional reports symlinks.
+    try std.testing.expectEqual(@as(?fsopen.Stat, null), try fsopen.statAnyOptional(a, anchor.fd, "missing.txt", .{ .source = .walk, .max_bytes = 0 }));
+    try std.testing.expectEqual(fsopen.Kind.symlink, (try fsopen.statAnyOptional(a, anchor.fd, "leaf-link.txt", .{ .source = .walk, .max_bytes = 0 })).?.kind);
+    try std.testing.expectEqual(fsopen.Kind.directory, (try fsopen.statAnyOptional(a, anchor.fd, "sub", .{ .source = .walk, .max_bytes = 0 })).?.kind);
+    try std.testing.expectEqual(fsopen.Kind.file, (try fsopen.statAnyOptional(a, anchor.fd, "real.txt", .{ .source = .walk, .max_bytes = 0 })).?.kind);
+    const missing_canon = try std.fmt.allocPrint(a, "{s}/does-not-exist-opt", .{root});
+    defer a.free(missing_canon);
+    try std.testing.expectEqual(@as(?[]u8, null), try fsopen.canonicalPathOptional(a, missing_canon));
+    const existing_canon = (try fsopen.canonicalPathOptional(a, root)).?;
+    defer a.free(existing_canon);
+    try std.testing.expect(existing_canon.len > 0 and existing_canon[0] == '/');
+
     // 6. ENOTDIR (regular file used as parent dir) is refused, never null.
     try std.testing.expectError(fsopen.Error.NotDir, fsopen.readOptional(a, anchor.fd, "real.txt/child", .{ .source = .project, .max_bytes = 1024 }));
     try std.testing.expectError(fsopen.Error.NotDir, fsopen.statOptional(a, anchor.fd, "real.txt/child", .{ .source = .project, .max_bytes = 0 }, .file));

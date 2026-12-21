@@ -8157,13 +8157,6 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptImpl" },
-                .name = "catch",
-                .count = 1,
-                .reason = "optional active runtime directory lookup returns null when no runtime is pinned",
-                .remover = "optional-read follow-up: audit runtime active dir lookup",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptImpl" },
                 .name = "switch_arm",
                 .count = 1,
                 .reason = "treats absent live store (NotInstalled) as null before checking required locked deps",
