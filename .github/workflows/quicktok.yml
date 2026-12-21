@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Quicktok
+
+on:
+  pull_request:
+    paths:
+      - 'packages/quicktok/**'
+      - 'scripts/quicktok/**'
+      - 'build.zig'
+      - 'build.zig.zon'
+      - 'scripts/ci/pins.tsv'
+      - 'scripts/ci/fetch-pinned.sh'
+      - '.github/workflows/quicktok.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/quicktok/**'
+      - 'scripts/quicktok/**'
+      - 'build.zig'
+      - 'build.zig.zon'
+      - 'scripts/ci/pins.tsv'
+      - 'scripts/ci/fetch-pinned.sh'
+      - '.github/workflows/quicktok.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+
+jobs:
+  route:
+    uses: ./.github/workflows/darkbloom-route.yml
+    permissions: {}
+    with:
+      lanes: |
+        darwin-arm64 macos_arm64 xcode-27
+        linux-arm64 linux_arm64 ubuntu-24.04-arm
+
+  build-and-verify:
+    needs: route
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: xcode-27, target: darwin-arm64, host: Darwin-arm64, zig: aarch64-macos, rust_triple: aarch64-apple-darwin, dylib: libquicktok.dylib}
+          - {runner: ubuntu-24.04, target: linux-x86_64, host: Linux-x86_64, zig: x86_64-linux, rust_triple: x86_64-unknown-linux-gnu, dylib: libquicktok.so}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64, host: Linux-aarch64, zig: aarch64-linux, rust_triple: aarch64-unknown-linux-gnu, dylib: libquicktok.so}
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify native host and install pinned Zig 0.17.1 and Rust 1.94.0
+        run: |
+          test "$(uname -s)-$(uname -m)" = "${{ matrix.host }}"
+
+          zig_tmp="$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig "$zig_tmp/zig.tar.xz"
+          tar -xf "$zig_tmp/zig.tar.xz" -C "$zig_tmp"
+          echo "$zig_tmp/zig-${{ matrix.zig }}-0.17.1" >> "$GITHUB_PATH"
+          "$zig_tmp/zig-${{ matrix.zig }}-0.17.1/zig" version | grep -qx "0.17.1"
+
+          TOOLCHAIN_VER=$(awk -F'"' '/^channel[[:space:]]*=/ {print $2; exit}' packages/quicktok/rust/rust-toolchain.toml)
+          test -n "$TOOLCHAIN_VER"
+          rust_tmp="$(mktemp -d "$RUNNER_TEMP/rust.XXXXXX")"
+          rust_prefix="$RUNNER_TEMP/rust-${TOOLCHAIN_VER}"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" rust "$rust_tmp/rust.tar.xz"
+          tar -xf "$rust_tmp/rust.tar.xz" -C "$rust_tmp"
+          "$rust_tmp/rust-${TOOLCHAIN_VER}-${{ matrix.rust_triple }}/install.sh" \
+            --prefix="$rust_prefix" \
+            --without=rust-docs \
+            --disable-ldconfig
+          rm -rf "$rust_tmp"
+          echo "$rust_prefix/bin" >> "$GITHUB_PATH"
+          "$rust_prefix/bin/rustc" --version | grep -Fq "rustc ${TOOLCHAIN_VER} "
+          "$rust_prefix/bin/cargo" clippy --version
+
+      - name: Cache Cargo registry and release target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            packages/quicktok/rust/target
+          key: quicktok-cargo-${{ matrix.target }}-1.94.0-${{ hashFiles('packages/quicktok/rust/Cargo.lock') }}
+          restore-keys: |
+            quicktok-cargo-${{ matrix.target }}-1.94.0-
+
+      - name: Test, lint, and build libquicktok dylib (Rust)
+        run: |
+          TOOLCHAIN_VER=$(awk -F'"' '/^channel[[:space:]]*=/ {print $2; exit}' packages/quicktok/rust/rust-toolchain.toml)
+          rustc --version | grep -Fq "rustc ${TOOLCHAIN_VER} "
+          cargo test --manifest-path packages/quicktok/rust/Cargo.toml --locked
+          cargo clippy --manifest-path packages/quicktok/rust/Cargo.toml --locked --all-targets -- -D warnings
+          cargo build --manifest-path packages/quicktok/rust/Cargo.toml --release --locked
+          test -s "packages/quicktok/rust/target/release/${{ matrix.dylib }}"
+
+      - name: Run Zig quicktok unit, dylib FFI, and TSan tests
+        run: |
+          test "$(zig version)" = "0.17.1"
+          LIB="$GITHUB_WORKSPACE/packages/quicktok/rust/target/release/${{ matrix.dylib }}"
+
+          # Fail-closed checks when -Dquicktok-lib is omitted.
+          if zig build quicktok-dylib-test 2>"$RUNNER_TEMP/dylib-fc.err"; then
+            echo "ERROR: quicktok-dylib-test unexpectedly succeeded without -Dquicktok-lib"
+            exit 1
+          fi
+          grep -Fq -- "-Dquicktok-lib=<path> is required for quicktok-dylib-test" "$RUNNER_TEMP/dylib-fc.err"
+          if zig build quicktok-dylib-tsan-test 2>"$RUNNER_TEMP/dylib-tsan-fc.err"; then
+            echo "ERROR: quicktok-dylib-tsan-test unexpectedly succeeded without -Dquicktok-lib"
+            exit 1
+          fi
+          grep -Fq -- "-Dquicktok-lib=<path> is required for quicktok-dylib-tsan-test" "$RUNNER_TEMP/dylib-tsan-fc.err"
+
+          zig build quicktok-test
+          zig build quicktok-dylib-test -Dquicktok-lib="$LIB"
+          zig build quicktok-dylib-tsan-test -Dquicktok-lib="$LIB"
+          (cd packages/quicktok && zig build test dylib-test -Dquicktok-lib="$LIB")
+
+      - name: Cache HuggingFace golden model files
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/hf-cache
+          key: quicktok-hf-${{ hashFiles('scripts/quicktok/gen_golden.py') }}
+          restore-keys: |
+            quicktok-hf-
+
+      - name: Run HF golden parity, 100% template branch coverage, and Zig golden replay
+        env:
+          HF_HOME: ${{ runner.temp }}/hf-cache
+        run: |
+          LIB="$GITHUB_WORKSPACE/packages/quicktok/rust/target/release/${{ matrix.dylib }}"
+          VENV="$RUNNER_TEMP/quicktok-venv"
+          GOLDEN_DIR="$RUNNER_TEMP/quicktok-golden"
+
+          # Prefer Python 3.10-3.13 where all pinned wheels (including coverage==7.6.12) publish binaries.
+          PY_BIN=""
+          for cand in python3.12 python3.13 python3.11 python3.10 python3; do
+            if command -v "$cand" >/dev/null 2>&1; then
+              if "$cand" -c 'import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] <= (3, 13) else 1)'; then
+                PY_BIN="$cand"
+                break
+              fi
+            fi
+          done
+          if [[ -z "$PY_BIN" ]]; then
+            PY_BIN="python3"
+          fi
+          "$PY_BIN" --version
+
+          "$PY_BIN" -m venv "$VENV"
+          "$VENV/bin/python" -m pip install --no-cache-dir -r scripts/quicktok/requirements.txt
+          "$VENV/bin/python" scripts/quicktok/gen_golden.py --lib "$LIB" --export-zig-dir "$GOLDEN_DIR"
+
+          # Fail-closed check when golden options are omitted.
+          if zig build quicktok-golden-test 2>"$RUNNER_TEMP/golden-fc.err"; then
+            echo "ERROR: quicktok-golden-test unexpectedly succeeded without golden options"
+            exit 1
+          fi
+          grep -Fq -- "-Dquicktok-lib=<path> and -Dquicktok-golden-manifest=<path> are required for quicktok-golden-test" "$RUNNER_TEMP/golden-fc.err"
+
+          zig build quicktok-golden-test \
+            -Dquicktok-lib="$LIB" \
+            -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json"
+          (cd packages/quicktok && zig build golden-test \
+            -Dquicktok-lib="$LIB" \
+            -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json")
+
+      - name: Stage libquicktok artifact with SHA256SUMS
+        run: |
+          STAGE="$GITHUB_WORKSPACE/quicktok-dist-${{ matrix.target }}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp "packages/quicktok/rust/target/release/${{ matrix.dylib }}" "$STAGE/${{ matrix.dylib }}"
+          (
+            cd "$STAGE"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${{ matrix.dylib }}" > SHA256SUMS
+            else
+              shasum -a 256 "${{ matrix.dylib }}" > SHA256SUMS
+            fi
+          )
+          cat "$STAGE/SHA256SUMS"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: libquicktok-${{ matrix.target }}
+          path: quicktok-dist-${{ matrix.target }}
+          retention-days: 14
+          if-no-files-found: error
