@@ -1,6 +1,6 @@
 # Vulkan compute compatibility
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21. Epic: [issue #117](https://github.com/quicksilver-ai/quicksilver/issues/117).
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #117](https://github.com/quicksilver-ai/quicksilver/issues/117).
 
 This track would define the Vulkan compute entrypoints that inference applications can use with Quicksilver. Vulkan is a cross-vendor GPU API, and its compute shaders use the SPIR-V binary format. Graphics and translation of arbitrary shaders are out of scope. Nothing of this track exists on main. The backend kinds (`BackendKind` in `src/backend/backend.zig`) are `metal`, `cuda`, `hip` and `rdna4_hsa`, and none of them is Vulkan.
 

@@ -1,6 +1,6 @@
 # Quicksilver Metal migration plan (history)
 
-**Status:** history page for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21. This is the original migration plan, not the current state. It was written in `docs/EPIC.md` on 2026-12-14, copied into `docs/METAL-EPIC.md` on 2026-12-15 and edited there until 2026-12-20, all in quicksilver-ai/quicksilver. This page keeps that plan lightly edited: arrows, em-dashes and repository names are replaced, current-state claims that were wrong are removed, and the qualification caveats are kept.
+**Status:** history page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. This is the original migration plan, not the current state. It was written in `docs/EPIC.md` on 2026-12-14, copied into `docs/METAL-EPIC.md` on 2026-12-15 and edited there until 2026-12-20, all in quicksilver-ai/quicksilver. This page keeps that plan lightly edited: arrows, em-dashes and repository names are replaced, current-state claims that were wrong are removed, and the qualification caveats are kept.
 
 This page owns no live rule. The [Metal epic](METAL-EPIC.md) owns the current outcome, the promotion gates and the status. Read this page for the reasons behind the design and for the record of the original phase gates.
 

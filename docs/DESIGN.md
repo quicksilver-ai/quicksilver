@@ -1,6 +1,6 @@
 # Quicksilver design history: the first MLX alternative design (2026-12-14)
 
-**Status:** history page for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21. It records the design as of commit [2bf2b0f2](https://github.com/quicksilver-ai/quicksilver/commit/2bf2b0f245aca0b9360aa24b2119a8b31ac2a2a1) (2026-12-14). It does not describe current state. "We" is the Quicksilver engineering team that wrote the original design.
+**Status:** history page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. It records the design as of commit [2bf2b0f2](https://github.com/quicksilver-ai/quicksilver/commit/2bf2b0f245aca0b9360aa24b2119a8b31ac2a2a1) (2026-12-14). It does not describe current state. "We" is the Quicksilver engineering team that wrote the original design.
 
 ## Where current state lives
 
@@ -33,7 +33,7 @@ MLX is an array framework for machine learning research on Apple Silicon. Its la
 
 LLM serving repeats the same layer stack thousands of times per second at steady batch sizes. We served Qwen4-35B-A3B on an 80-core Apple M5 Ultra with 512 GB of unified memory. Custom Metal kernels from the `turbonax` kernel library and the `qwen4_hint8` model plugin did almost all decode compute. MLX graph construction and buffer allocation still cost large CPU time at batch size 64 (`B=64`).
 
-We first patched MLX. A C++ `PrecompiledGraph` patch to `mlx` and `mlx-c` inside `mlx-serve` (our HTTP LLM server, pull request 1785 in `ddalcu/mlx-serve`) skipped the graph rebuild. That patch's measured speeds became the targets in [METAL-MIGRATION-HISTORY.md](METAL-MIGRATION-HISTORY.md). Those numbers are local receipts, not in this repository, measured on 2026-12-14 on that M5 Ultra. A private fork of `mlx` and `mlx-c` had three costs:
+We first patched MLX. A C++ `PrecompiledGraph` patch to `mlx` and `mlx-c` inside `mlx-serve` (the external MLX serving application; pull request 1785 in `ddalcu/mlx-serve`) skipped the graph rebuild. That patch's measured speeds became the targets in [METAL-MIGRATION-HISTORY.md](METAL-MIGRATION-HISTORY.md). Those numbers are local receipts, not in this repository, measured on 2026-12-14 on that M5 Ultra. A private fork of `mlx` and `mlx-c` had three costs:
 
 - Every MLX release forced a rebase of private C++ hooks against `metal-cpp` internals.
 - Deployments had to ship a custom `mlx-serve` binary instead of stock `mlx-serve`.

@@ -1,6 +1,6 @@
 # Quicksilver Metal epic
 
-**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21.
+**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21.
 
 [Roadmap](EPIC.md) · [Execution design proposal](METAL-DESIGN.md) · [Design history](DESIGN.md) · [Migration history](METAL-MIGRATION-HISTORY.md)
 
@@ -8,7 +8,12 @@
 
 The outcome is to run the Qwen4 model ([Qwen4 port](QWEN4-PORT.md)) on stock, unpatched [mlx-serve](https://github.com/ddalcu/mlx-serve) with direct Metal execution, bounded memory and repeatable outputs. mlx-serve is the external MLX serving application that loads the Qwen4 plugin. The Metal backend owns execution safety, also when the caller does not use [Quickpack](QUICKPACK-DESIGN.md), the Quicksilver package manager. The correctness gate is GPU bit-exact parity against stock MLX with `QUICKSILVER_MATH_ORDER=mlx` ([QWEN4-PORT.md](QWEN4-PORT.md#rechecking-the-native-path)). The default math order is not held to that gate.
 
-[Issue 239](https://github.com/quicksilver-ai/quicksilver/issues/239) withdrew the earlier device claims of this epic as gate evidence (rows C32, C33, C35 and C45 of the verdict ledger in that issue). Today, the GPU tests run in the macOS CI job (`build-and-test-macos` in [ci.yml](../.github/workflows/ci.yml)) on `merge_group` and on pushes to `main`. They do not run on pull requests. A pull request gets only the host-only gate on Linux. Every gate on this page is a qualification target. A gate passes only when a CI run or a receipt in this repository shows it.
+[Issue 239](https://github.com/quicksilver-ai/quicksilver/issues/239) withdrew the earlier device claims of this epic as gate evidence (rows C32, C33, C35 and C45 of the verdict ledger in that issue). Every gate on this page is a qualification target. A gate passes only when a CI run or a receipt in this repository shows it.
+
+Today, GPU tests run in two CI lanes:
+
+- The macOS CI job (`build-and-test-macos` in [ci.yml](../.github/workflows/ci.yml)) runs them on `merge_group` and on pushes to `main`.
+- On pull requests and pushes to `main`, [gpu-nax-trigger.yml](../.github/workflows/gpu-nax-trigger.yml) queues the `quicksilver/gpu-nax` status check, which runs them on NAX hardware. It skips the run when every changed path is in [gpu-nax-paths.txt](../scripts/ci/gpu-nax-paths.txt).
 
 ## Promotion gates
 
@@ -30,7 +35,7 @@ The [macOS check](../scripts/check-mlx-abi.sh) builds a [C consumer](../scripts/
 
 The C consumer runs the checks in [values.h](../scripts/abi/values.h): managed array creation, shape, size, retention, data access and exactly-once destruction. The Metal kernel destructors have void C adapters, and the Zig plugin keeps the integer status. The C attention adapter accepts `window_size`.
 
-CI runs this check and [parity.py](../scripts/abi/parity.py) in the macOS CI job. `parity.py` compares the bytes of each `mlx_*` case with stock MLX 0.33.0 in `mlx` math order. On main after this page's commit, [PR 897](https://github.com/quicksilver-ai/quicksilver/pull/897) adds a known-red ledger (`scripts/abi/parity-known-red.tsv`). A ledger row may differ from stock MLX only with its recorded bytes.
+CI runs this check and [parity.py](../scripts/abi/parity.py) in the macOS CI job. `parity.py` compares the bytes of each `mlx_*` case with stock MLX 0.33.0 in `mlx` math order. [`scripts/abi/parity-known-red.tsv`](../scripts/abi/parity-known-red.tsv) ([PR 897](https://github.com/quicksilver-ai/quicksilver/pull/897)) is the known-red ledger. A ledger row may differ from stock MLX only with its recorded bytes.
 
 **Open:** verify complete argument and callback signatures, layouts, the BF16 representation, stream semantics, failed GPU waits and end-to-end plugin parity. The window path also needs BF16 and long-context coverage. General-purpose MLX completeness is outside the native inference release gate.
 
@@ -94,7 +99,7 @@ These rules come from the [risk register](METAL-MIGRATION-HISTORY.md#4-risk-regi
 
 ## Inference extensions
 
-Every `inference-extension` row in [METAL-API.tsv](METAL-API.tsv) is a native export ([METAL-API.md](METAL-API.md#scope-actions) explains the actions). Before you use an extension in a model, check its SDK routing, memory budget, shapes, dtypes and output against the model's reference run.
+Every `inference-extension` row in [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) is a native export; `check-mlx-abi.sh` checks that column against the exports ([METAL-API.md](METAL-API.md#symbol-tables) explains the tables). Before you use an extension in a model, check its SDK routing, memory budget, shapes, dtypes and output against the model's reference run.
 
 ### Verification gate
 

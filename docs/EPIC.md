@@ -1,12 +1,12 @@
 # Quicksilver engineering tracks
 
-**Status:** roadmap page for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21.
+**Status:** roadmap page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21.
 
 Each track ships on its own schedule. Each track page describes proposed behavior. The [architecture guide](ARCHITECTURE.md) describes the implementation on main. Quickpack is the package manager, and `qpk` is its command-line tool. It resolves and installs artifacts for a target. Quickdevice probes a host and writes its device profile. mlx-serve is the MLX serving host that loads the Qwen4 plugin ([Qwen4 port](QWEN4-PORT.md)).
 
 | Track | Start here | Release decision |
 |---|---|---|
-| Quicksilver Metal | [Epic and baselines](METAL-EPIC.md) · [Design](METAL-DESIGN.md) · [Design history](DESIGN.md) | Can unpatched (stock) mlx-serve run the workload correctly and safely, with bounded memory and repeatable outputs ([Metal outcome](METAL-EPIC.md#outcome-and-evidence-status))? |
+| Quicksilver Metal | [Epic](METAL-EPIC.md) · [Design](METAL-DESIGN.md) · [Design history](DESIGN.md) | Can unpatched (stock) mlx-serve run the workload correctly and safely, with bounded memory and repeatable outputs ([Metal outcome](METAL-EPIC.md#outcome-and-evidence-status))? |
 | Quickpack and Quickdevice | [Epic](QUICKPACK-EPIC.md) · [Design](QUICKPACK-DESIGN.md) | Can a clean host reproduce a trusted installation and recover from an interrupted upgrade? |
 
 Both release decisions are open. Each track epic lists the gates that would answer its question.

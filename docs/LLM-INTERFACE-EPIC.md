@@ -1,6 +1,6 @@
 # Native LLM interface
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21. Epic: [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111).
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111).
 
 This track lets a new engine build prefill and decode from high-level Quicksilver operations, without code that branches on the GPU vendor. An engine is the program that loads a model and generates tokens ([engine workflows](ENGINE-WORKFLOWS.md)). The engine keeps model parsing and the token sampling policy. On main, `qs.llm` (`src/llm.zig`) records operations into one command buffer through `qs.llm.Step`, and `src/ext/llm.zig` holds the fused LLM operations. Each operation picks its kernel route per backend inside the library (`src/ops.zig`, `src/ext/llm.zig`), and most routes exist only for Metal. Device choices in recipes, a full engine fixture and the cross-backend comparison are planned.
 

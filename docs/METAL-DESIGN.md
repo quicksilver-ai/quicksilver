@@ -1,6 +1,6 @@
 # Quicksilver Metal execution design
 
-**Status:** proposal page (not implemented) for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21.
+**Status:** proposal page (not implemented) for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21.
 
 This proposal refines the [decode flow](DESIGN.md#4-decode-flow) of the first design (commit 2bf2b0f2) for Apple Silicon. It would keep direct Zig encoding, the existing replay path and the existing MLX boundary. It would put lifetime and validation decisions in one submission layer, shared by eager execution and replay. No submission layer exists today. Each section below states the proposal and then names the nearest code that exists today.
 

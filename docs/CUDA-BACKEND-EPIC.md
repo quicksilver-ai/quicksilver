@@ -1,6 +1,6 @@
 # CUDA execution backend
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21. Epic: [issue #110](https://github.com/quicksilver-ai/quicksilver/issues/110).
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #110](https://github.com/quicksilver-ai/quicksilver/issues/110).
 
 This track runs Quicksilver operations on NVIDIA GPUs through the shared [`backend.VTable`](EPIC.md#shared-boundary). On main, `src/backend/cuda.zig` (64-bit Linux and WSL only) loads the CUDA driver when a device opens, and NVRTC, NVIDIA's runtime compiler, when a kernel compiles. Device setup, buffer allocation, copies and NVRTC compiles work in the opt-in hardware test `src/cuda_driver_test.zig`. The backend refuses to submit commands until it has a completion hook, a callback that tells the runtime when GPU work is done. So no CUDA kernel runs through the runtime today.
 
