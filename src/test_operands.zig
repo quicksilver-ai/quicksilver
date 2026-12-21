@@ -286,6 +286,7 @@ pub fn makeU32Slice(dev: qs.Device, shape: []const i32, vals: []const u32) !Owne
 pub const Error = error{
     DimTooSmall,
     DuplicateDimValue,
+    StaleDimException,
     InvalidShape,
     InvalidRange,
     InvalidOffset,
@@ -317,21 +318,44 @@ pub fn DimsAllowFor(comptime Spec: type) type {
     };
 }
 
-pub const LayoutSpec = union(enum) {
+/// Layout specification for test operands.
+/// Contract-backed layouts can ONLY be constructed via `LayoutSpec.fromContract(contract, arg, route)`;
+/// hand-written raw layout overrides are rejected at compile time (sealed `_seal` field).
+pub const LayoutSpec = struct {
+    const Seal = opaque {};
+    const seal_sentinel: u8 = 0x5A;
+    const Kind = union(enum) {
+        default_inner_unit,
+        contract: op_contract.Layout,
+        packed_no_contract,
+    };
+
+    _kind: Kind,
+    _seal: *const Seal,
+
     /// Default for ops without a contract: padded outer strides (distinct per dim), inner stride 1,
     /// and a non-zero 16-byte-aligned byte offset.
-    default_inner_unit,
-    /// Layout capability read directly from an `op_contract.OpContract`.
-    contract: op_contract.Layout,
-    /// Explicit exception for unmigrated ops that refuse padded views (packed strides, non-zero offset).
-    packed_no_contract,
+    pub const default_inner_unit: LayoutSpec = .{
+        ._kind = .default_inner_unit,
+        ._seal = @ptrCast(&seal_sentinel),
+    };
 
+    /// Explicit exception for unmigrated ops that refuse padded views (packed strides, non-zero offset).
+    pub const packed_no_contract: LayoutSpec = .{
+        ._kind = .packed_no_contract,
+        ._seal = @ptrCast(&seal_sentinel),
+    };
+
+    /// Derive layout capability directly from an `op_contract.OpContract`.
     pub fn fromContract(
         comptime contract: anytype,
         comptime arg: @TypeOf(contract).ArgType,
         route: @TypeOf(contract).RouteType,
     ) LayoutSpec {
-        return .{ .contract = contract.args.get(arg).layout.get(route) };
+        return .{
+            ._kind = .{ .contract = contract.args.get(arg).layout.get(route) },
+            ._seal = @ptrCast(&seal_sentinel),
+        };
     }
 };
 
@@ -353,10 +377,14 @@ pub const ValueSet = union(enum) {
 pub const InputOpts = struct {
     layout: LayoutSpec = .default_inner_unit,
     set: ValueSet = .seeded,
+    /// Optional element-alignment requirement for outer strides on `.inner_unit` layouts (e.g. `4` for `bfloat4`).
+    stride_align: u32 = 1,
 };
 
 pub const OutputOpts = struct {
     layout: LayoutSpec = .default_inner_unit,
+    /// Optional element-alignment requirement for outer strides on `.inner_unit` layouts.
+    stride_align: u32 = 1,
 };
 
 pub const IndexMapSpec = union(enum) {
@@ -415,7 +443,17 @@ fn mixRoleSeed(base_seed: u64, name: []const u8, ordinal: usize) u64 {
 
 /// Pure CPU layout planner used by both GPU `Case` and headless self-tests.
 pub fn computeLayout(shape: []const i32, dt: qs.DType, spec: LayoutSpec, seed: u64) Error!ComputedLayout {
-    if (shape.len > MAX_DIMS) return Error.InvalidShape;
+    return computeLayoutAligned(shape, dt, spec, seed, 1);
+}
+
+pub fn computeLayoutAligned(
+    shape: []const i32,
+    dt: qs.DType,
+    spec: LayoutSpec,
+    seed: u64,
+    stride_align: u32,
+) Error!ComputedLayout {
+    if (shape.len > MAX_DIMS or stride_align == 0) return Error.InvalidShape;
     const elem_bytes = dt.byteSize();
     if (elem_bytes == 0) return Error.UnsupportedDType;
 
@@ -432,7 +470,10 @@ pub fn computeLayout(shape: []const i32, dt: qs.DType, spec: LayoutSpec, seed: u
     const align_granule: usize = @max(@as(usize, 16), elem_bytes);
     const byte_offset: usize = (1 + @as(usize, @intCast(rng.nextU64() % 4))) * align_granule;
 
-    const target_class: op_contract.Layout = switch (spec) {
+    if (spec._seal != @as(*const LayoutSpec.Seal, @ptrCast(&LayoutSpec.seal_sentinel))) {
+        return Error.InvalidShape;
+    }
+    const target_class: op_contract.Layout = switch (spec._kind) {
         .default_inner_unit => .inner_unit,
         .packed_no_contract => .row_contiguous,
         .contract => |c| c,
@@ -453,28 +494,31 @@ pub fn computeLayout(shape: []const i32, dt: qs.DType, spec: LayoutSpec, seed: u
             },
             .inner_unit => {
                 strides[last] = 1;
+                const align_step: i64 = @intCast(stride_align);
                 var used_pads: [MAX_DIMS]i64 = @splat(0);
                 var used_count: usize = 0;
                 var d: usize = last;
                 while (d > 0) {
                     d -= 1;
                     const packed_stride = strides[d + 1] * @as(i64, shape[d + 1]);
-                    var pad: i64 = 1 + @as(i64, @intCast(rng.nextU64() % 5));
+                    const rem = @mod(packed_stride, align_step);
+                    const base_aligned = if (rem == 0) packed_stride else packed_stride + (align_step - rem);
+                    var pad_steps: i64 = 1 + @as(i64, @intCast(rng.nextU64() % 5));
                     // Ensure distinct pad per dimension.
                     while (true) {
                         var dup = false;
                         for (used_pads[0..used_count]) |prev| {
-                            if (prev == pad) {
+                            if (prev == pad_steps) {
                                 dup = true;
                                 break;
                             }
                         }
                         if (!dup) break;
-                        pad += 1;
+                        pad_steps += 1;
                     }
-                    used_pads[used_count] = pad;
+                    used_pads[used_count] = pad_steps;
                     used_count += 1;
-                    strides[d] = packed_stride + pad;
+                    strides[d] = base_aligned + pad_steps * align_step;
                 }
             },
             .strided => {
@@ -616,6 +660,84 @@ fn f32UlpDiff(a: f32, b: f32) u32 {
     if (a == b) return 0;
     const d = @abs(f32OrderedInt(a) - f32OrderedInt(b));
     return if (d > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(d);
+}
+
+// ── Tight analytical BF16 floor helpers (shared with SDPA & attention tests) ─────────────
+
+/// 1 ULP of BF16 is 2^-7 relative; 2 ULP is 2^-6.
+pub const BF16_1ULP_REL: f32 = 1.0 / 128.0;
+pub const BF16_2ULP_REL: f32 = 2.0 / 128.0;
+/// FP32 unit roundoff u = 2^-24.
+pub const FP32_U: f64 = 1.0 / 16777216.0;
+
+/// Higham's gamma_n = n*u / (1 - n*u) for n FP32 additions, u = 2^-24.
+pub fn fp32Gamma(n: usize) f32 {
+    if (n < 2) return 0;
+    const m: f64 = @floatFromInt(n);
+    const gamma = (m * FP32_U) / (1.0 - m * FP32_U);
+    return @floatCast(gamma);
+}
+
+/// Analytical additive floor for one dense/paged attention output element.
+pub fn attentionWeightsFloor(
+    nk: usize,
+    d: usize,
+    scale: f32,
+    dot_sum_max: f64,
+    sum_abs_v: f64,
+    softcap: f32,
+    max_abs_v: f64,
+    bf16_weights: bool,
+) f32 {
+    const log2e: f64 = 1.4426950408889634;
+    const dot_err: f64 = 2.0 * @as(f64, fp32Gamma(d)) * @as(f64, scale) * dot_sum_max;
+    const score_err: f64 = log2e * (dot_err + (if (softcap > 0) 64.0 * FP32_U * @as(f64, softcap) else 0));
+    const score_mag: f64 = log2e * @as(f64, scale) * dot_sum_max;
+    const w_err: f64 = score_err + 4.0 * FP32_U * score_mag + 16.0 * FP32_U + 2.0 * @as(f64, fp32Gamma(nk));
+    const p_round: f64 = if (bf16_weights) (1.0 / 256.0) * max_abs_v else 0.0;
+    return @floatCast(w_err * sum_abs_v + p_round);
+}
+
+/// Analytical additive floor for one dense-attention output element `(bi, hi, si, dd)`.
+pub fn denseAttentionFloor(
+    q: []const u16,
+    k: []const u16,
+    v: []const u16,
+    hq: usize,
+    hkv: usize,
+    sq: usize,
+    sk: usize,
+    d: usize,
+    scale: f32,
+    causal: bool,
+    causal_offset: usize,
+    window: usize,
+    bi: usize,
+    hi: usize,
+    si: usize,
+    dd: usize,
+    bf16_weights: bool,
+) f32 {
+    const gqa = hq / hkv;
+    const kv_h = hi / gqa;
+    const q_off = ((bi * hq + hi) * sq + si) * d;
+    const max_k: usize = if (causal) @min(sk, causal_offset + si + 1) else sk;
+    const min_k: usize = if (window > 0 and max_k > window) max_k - window else 0;
+    var dot_sum_max: f64 = 0;
+    var sum_abs_v: f64 = 0;
+    var max_abs_v: f64 = 0;
+    var nk: usize = 0;
+    for (min_k..max_k) |ki| {
+        const kv_off = ((bi * hkv + kv_h) * sk + ki) * d;
+        var dot_abs: f64 = 0;
+        for (0..d) |j| dot_abs += @abs(@as(f64, qs.bf16ToF32(q[q_off + j])) * qs.bf16ToF32(k[kv_off + j]));
+        if (dot_abs > dot_sum_max) dot_sum_max = dot_abs;
+        const av = @abs(@as(f64, qs.bf16ToF32(v[kv_off + dd])));
+        sum_abs_v += av;
+        if (av > max_abs_v) max_abs_v = av;
+        nk += 1;
+    }
+    return attentionWeightsFloor(nk, d, scale, dot_sum_max, sum_abs_v, 0, max_abs_v, bf16_weights);
 }
 
 pub const Operand = struct {
@@ -779,6 +901,50 @@ pub const Operand = struct {
         self.checked = true;
     }
 
+    /// Per-element analytical floor + relative ULP bound check for BF16 operands, plus pad check.
+    /// Rejects NaN and requires exact bit equality on ±inf. Marks `self` as checked for `case.finish()`.
+    pub fn expectBf16Floors(self: *Operand, want: []const u16, floors: []const f32, rel_tol: f32) Error!void {
+        if (self.dtype != .bfloat16) return Error.UnsupportedDType;
+        if (want.len != self.layout.logical_elems or floors.len != self.layout.logical_elems) {
+            return Error.LengthMismatch;
+        }
+        const raw = self.rawBytes();
+        for (want, floors, 0..) |w, floor, i| {
+            const off = self.logicalByteOffset(i);
+            var got: u16 = undefined;
+            @memcpy(std.mem.asBytes(&got), raw[off .. off + 2]);
+            const gf: f64 = qs.bf16ToF32(got);
+            const wf: f64 = qs.bf16ToF32(w);
+            if (std.math.isNan(gf) or std.math.isNan(wf)) {
+                std.debug.print(
+                    "[qs_test_operands] '{s}' bf16 floor NaN mismatch at {d}: got=0x{x} want=0x{x}\n",
+                    .{ self.name, i, got, w },
+                );
+                return Error.ValueMismatch;
+            }
+            if (!std.math.isFinite(gf) or !std.math.isFinite(wf)) {
+                if (got != w) {
+                    std.debug.print(
+                        "[qs_test_operands] '{s}' bf16 floor non-finite mismatch at {d}: got=0x{x} want=0x{x}\n",
+                        .{ self.name, i, got, w },
+                    );
+                    return Error.ValueMismatch;
+                }
+            } else {
+                const tol: f64 = @as(f64, floor) + @as(f64, rel_tol) * @abs(wf);
+                if (@abs(gf - wf) > tol) {
+                    std.debug.print(
+                        "[qs_test_operands] '{s}' bf16 floor mismatch at {d}: got={d:.6} want={d:.6} (floor={e} rel={e} tol={e})\n",
+                        .{ self.name, i, gf, wf, floor, rel_tol, tol },
+                    );
+                    return Error.ValueMismatch;
+                }
+            }
+        }
+        try self.checkPads();
+        self.checked = true;
+    }
+
     /// Determinism / self-parity check against another GPU operand.
     /// Intentionally does NOT mark `self` as checked (PD2: self-parity alone is insufficient).
     pub fn expectSameAs(self: *const Operand, comptime T: type, other: *const Operand) Error!void {
@@ -827,7 +993,7 @@ pub const Case = struct {
     /// `std.testing.allocator` catches the leaked token without panicking inside `defer`.
     finish_token: ?[]u8,
     finished: bool = false,
-    allow_unit_dim: bool = false,
+    allowed_unit_dims: usize = 0,
     offset_ordinal: usize = 0,
 
     pub fn init(ctx: ?*qs.Context, allocator: std.mem.Allocator, opts: CaseOpts) Error!Case {
@@ -853,6 +1019,12 @@ pub const Case = struct {
         // Intentionally do NOT free `self.finish_token` here — only `finish()` frees it (PD2).
     }
 
+    /// Allocate a Step scratch arena owned by the test case (so tests never call `ctx.createArena` directly).
+    pub fn stepScratch(self: *Case, bytes: usize) Error!qs.Arena {
+        const c = self.ctx orelse return Error.BufferAllocFailed;
+        return c.createArena(bytes) catch return Error.BufferAllocFailed;
+    }
+
     /// Validate named dimensions: every value `>= 2` and no two equal.
     pub fn dims(self: *Case, spec: anytype) Error!@TypeOf(spec) {
         return self.dimsAllow(spec, .{});
@@ -871,6 +1043,7 @@ pub const Case = struct {
 
         var vals: [field_names.len]i64 = undefined;
         var tags: [field_names.len]Field = undefined;
+        var unit_count: usize = 0;
         inline for (field_names, 0..) |fname, i| {
             comptime std.debug.assert(std.mem.eql(u8, @tagName(field_tags[i]), fname));
             const v: i64 = @intCast(@field(spec, fname));
@@ -886,8 +1059,32 @@ pub const Case = struct {
                     }
                 }
                 if (!ok_one) return Error.DimTooSmall;
-                self.allow_unit_dim = true;
+                unit_count += 1;
             }
+        }
+
+        // Refuse stale `.one` tags whose field does not actually equal 1.
+        for (allow.one) |allowed| {
+            var matched = false;
+            for (tags, vals) |tag, v| {
+                if (tag == allowed and v == 1) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return Error.StaleDimException;
+        }
+
+        // Refuse stale or self-paired `.equal` tags whose fields are not actually equal.
+        for (allow.equal) |pair| {
+            if (pair[0] == pair[1]) return Error.StaleDimException;
+            var v0: i64 = 0;
+            var v1: i64 = 0;
+            for (tags, vals) |tag, v| {
+                if (tag == pair[0]) v0 = v;
+                if (tag == pair[1]) v1 = v;
+            }
+            if (v0 != v1) return Error.StaleDimException;
         }
 
         for (0..field_names.len) |i| {
@@ -906,6 +1103,7 @@ pub const Case = struct {
                 }
             }
         }
+        self.allowed_unit_dims = unit_count;
         return spec;
     }
 
@@ -926,13 +1124,16 @@ pub const Case = struct {
         dt: qs.DType,
         shape: []const i32,
         layout_spec: LayoutSpec,
+        stride_align: u32,
     ) Error!*Operand {
+        var unit_dims: usize = 0;
         for (shape) |dim| {
             if (dim <= 0) return Error.InvalidShape;
-            if (dim == 1 and !self.allow_unit_dim) return Error.DimTooSmall;
+            if (dim == 1) unit_dims += 1;
         }
+        if (unit_dims > self.allowed_unit_dims) return Error.DimTooSmall;
         const op_seed = mixRoleSeed(self.seed, name, self.operands.items.len);
-        const layout = try computeLayout(shape, dt, layout_spec, op_seed);
+        const layout = try computeLayoutAligned(shape, dt, layout_spec, op_seed, stride_align);
 
         const op = try self.allocator.create(Operand);
         errdefer self.allocator.destroy(op);
@@ -1137,30 +1338,30 @@ pub const Case = struct {
 
     pub fn input(self: *Case, name: []const u8, dt: qs.DType, shape: []const i32, opts: InputOpts) Error!*Operand {
         const seed = mixRoleSeed(self.seed, name, self.operands.items.len);
-        const op = try self.allocOperand(name, .input, dt, shape, opts.layout);
+        const op = try self.allocOperand(name, .input, dt, shape, opts.layout, opts.stride_align);
         try writeLogicalValues(op, opts.set, seed);
         return op;
     }
 
     pub fn inout(self: *Case, name: []const u8, dt: qs.DType, shape: []const i32, opts: InputOpts) Error!*Operand {
         const seed = mixRoleSeed(self.seed, name, self.operands.items.len);
-        const op = try self.allocOperand(name, .inout, dt, shape, opts.layout);
+        const op = try self.allocOperand(name, .inout, dt, shape, opts.layout, opts.stride_align);
         try writeLogicalValues(op, opts.set, seed);
         return op;
     }
 
     pub fn output(self: *Case, name: []const u8, dt: qs.DType, shape: []const i32, opts: OutputOpts) Error!*Operand {
-        return self.allocOperand(name, .output, dt, shape, opts.layout);
+        return self.allocOperand(name, .output, dt, shape, opts.layout, opts.stride_align);
     }
 
     pub fn scratch(self: *Case, name: []const u8, dt: qs.DType, shape: []const i32, opts: OutputOpts) Error!*Operand {
-        return self.allocOperand(name, .scratch, dt, shape, opts.layout);
+        return self.allocOperand(name, .scratch, dt, shape, opts.layout, opts.stride_align);
     }
 
     /// Build a padded, seeded `mlx_array` input via `mlx_as_strided` for MLX-C API tests.
     pub fn mlxInput(self: *Case, name: []const u8, dt: qs.DType, shape: []const i32, opts: InputOpts) Error!*Operand {
         const seed = mixRoleSeed(self.seed, name, self.operands.items.len);
-        const op = try self.allocOperand(name, .mlx_input, dt, shape, opts.layout);
+        const op = try self.allocOperand(name, .mlx_input, dt, shape, opts.layout, opts.stride_align);
         try writeLogicalValues(op, opts.set, seed);
 
         if (self.ctx != null) {
@@ -1205,7 +1406,7 @@ pub const Case = struct {
             if (span_check < 2) return Error.InvalidRange;
         }
         const seed = mixRoleSeed(self.seed, name, self.operands.items.len);
-        const op = try self.allocOperand(name, .input, .int32, shape, opts.layout);
+        const op = try self.allocOperand(name, .input, .int32, shape, opts.layout, 1);
         const n = op.layout.logical_elems;
 
         switch (opts.map) {
@@ -1347,6 +1548,11 @@ test "qs_test_operands: padded layout, contract caps, finite sentinels, and non-
     try std.testing.expect(strided_in.tensor.strides[2] > 1);
 
     // Contracted row_contiguous layout (bf16_gemm_nn_contract .x -> .row_contiguous) still has non-zero offset.
+    // Sealed LayoutSpec has no public `contract` field or decl — hand-written `.{ .contract = ... }` cannot compile.
+    comptime {
+        std.debug.assert(!@hasField(LayoutSpec, "contract"));
+        std.debug.assert(!@hasDecl(LayoutSpec, "contract"));
+    }
     const packed_in = try case.input("gemm_x", .bfloat16, &.{ d.B, d.D }, .{
         .layout = LayoutSpec.fromContract(qs.ops.bf16_gemm_nn_contract, .x, .fast_n1),
     });
@@ -1394,6 +1600,23 @@ test "qs_test_operands: dims anti-degeneracy, indices non-identity, and non-zero
     const ok_one = try case.dimsAllow(.{ .SQ = 1, .D = 8 }, .{ .one = &.{.SQ} });
     try std.testing.expectEqual(@as(i32, 1), ok_one.SQ);
     _ = try case.input("ok_one_in", .float32, &.{ ok_one.SQ, ok_one.D }, .{});
+    // One authorized unit dim must still refuse a shape with two dims of 1.
+    try std.testing.expectError(Error.DimTooSmall, case.input("too_many_ones", .float32, &.{ 1, 1, 8 }, .{}));
+    // Stale `.one` and `.equal` exception tags fail closed.
+    try std.testing.expectError(Error.StaleDimException, case.dimsAllow(.{ .SQ = 5, .D = 8 }, .{ .one = &.{.SQ} }));
+    try std.testing.expectError(Error.StaleDimException, case.dimsAllow(.{ .HQ = 4, .HKV = 8 }, .{ .equal = &.{.{ .HQ, .HKV }} }));
+    try std.testing.expectError(Error.StaleDimException, case.dimsAllow(.{ .HQ = 4, .HKV = 8 }, .{ .equal = &.{.{ .HQ, .HQ }} }));
+    // Subsequent `dims()` resets authorized unit-dim budget back to 0.
+    _ = try case.dims(.{ .M = 3, .N = 5 });
+    try std.testing.expectError(Error.DimTooSmall, case.input("relocked_one", .float32, &.{ 1, 5 }, .{}));
+
+    // Aligned outer strides (`stride_align = 4`) stay padded, distinct, and 4-element aligned.
+    const aligned_in = try case.input("aligned4", .bfloat16, &.{ 2, 3, 5, 16 }, .{ .stride_align = 4 });
+    try std.testing.expectEqual(op_contract.Layout.inner_unit, try op_contract.layoutOf(aligned_in.layout.argFacts(.bfloat16)));
+    try std.testing.expectEqual(@as(i64, 0), aligned_in.tensor.strides[0] & 3);
+    try std.testing.expectEqual(@as(i64, 0), aligned_in.tensor.strides[1] & 3);
+    try std.testing.expectEqual(@as(i64, 0), aligned_in.tensor.strides[2] & 3);
+    try std.testing.expect(aligned_in.tensor.strides[2] > 16);
 
     // Seeded index maps refuse `hi - lo < 2` without `.map = .literal`.
     try std.testing.expectError(Error.InvalidRange, case.indices("narrow", &.{ 2, 3 }, .{ .lo = 0, .hi = 1 }));
@@ -1601,6 +1824,11 @@ test "qs_test_operands: expectEqual, expectUlp, expectNear, and expectSameAs rej
     bf_inf[5] = 0x7F80; // +inf in bf16
     try std.testing.expectError(Error.ValueMismatch, obf.expectNear(u16, &bf_inf, 0.0, 0.0));
     try std.testing.expectError(Error.ValueMismatch, obf.expectNear(u16, &bf_inf, 1e-3, 1e-3));
+    const zero_floors = [_]f32{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    try std.testing.expectError(Error.ValueMismatch, obf.expectBf16Floors(&bad_bf, &zero_floors, BF16_1ULP_REL));
+    try std.testing.expectError(Error.ValueMismatch, obf.expectBf16Floors(&bf_inf, &zero_floors, BF16_1ULP_REL));
+    try obf.expectBf16Floors(&base_bf, &zero_floors, BF16_1ULP_REL);
+    obf.checked = false;
 
     // Mark all outputs checked with their true values and finish cleanly.
     try of32.expectEqual(f32, &base_f32);
