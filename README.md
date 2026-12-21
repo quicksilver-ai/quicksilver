@@ -30,7 +30,7 @@ Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Buil
 
 ## Companion Packages (`packages/`)
 
-Each directory under `packages/` is one package, and its `quickpack.yaml` states its role. [ARCHITECTURE.md](docs/ARCHITECTURE.md#4-the-quick-package-ecosystem) describes the packages on the serving path: `quickpack` (`qpk`), `quickdevice`, `quickserve` (`qsrv`) and `quickengine`.
+Most directories under `packages/` are one package. A package that has a `quickpack.yaml` states its role there. [ARCHITECTURE.md](docs/ARCHITECTURE.md#4-the-quick-package-ecosystem) describes the packages on the serving path: `quickpack` (`qpk`), `quickdevice`, `quickserve` (`qsrv`) and `quickengine`.
 
 ## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 

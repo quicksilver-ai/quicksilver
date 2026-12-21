@@ -34,7 +34,7 @@ This table is the one owner of backend status. The [project scope](EPIC.md#scope
 | Kind | Package | Status on main | `qpk add` |
 | --- | --- | --- | --- |
 | `metal` | `quickmetal` | Live. Apple Metal 3.2 and Metal 4.x, including the Neural Accelerator (NAX) matrix units. Built into `libquicksilver`, and also builds as the plugin `libquickmetal.dylib` ([QuickMetal README](../packages/backends/quickmetal/README.md)). | Yes |
-| `cuda` | `quickcuda` | Partial, on 64-bit Linux and WSL (`src/backend/cuda.zig`). Device, streams, buffers, NVRTC compile, launches, events and command buffers work. Host-pinned buffers, zero-copy host wrap, function-constant compiles, the `mlx_safe` math mode and completion handlers return `UnsupportedOperation`. Concurrent encoders fall back to a serial encoder, and replay runs one dispatch at a time. The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that run. | Yes |
+| `cuda` | `quickcuda` | Partial, on 64-bit Linux and WSL (`src/backend/cuda.zig`). Device setup, streams, device and managed buffers, host and device copies, NVRTC compile and event creation work. Host-pinned buffers, zero-copy host wrap, function-constant compiles and the `mlx_safe` math mode return `UnsupportedOperation`. Command buffers cannot commit: `commitAsync` registers a completion handler first, and CUDA has none, so no kernel launch runs through the runtime (`src/encoder.zig`, `src/cuda_driver_test.zig`). The [QuickCUDA README](../packages/backends/quickcuda/README.md) lists the operations that select a CUDA kernel. | Yes |
 | `rdna4_hsa` | `quickrdna4` | Stub for direct AMD RDNA 4 HSA queues (`src/backend/rdna4_hsa.zig`). Device creation returns `UnsupportedOperation`. | No |
 | `hip` | `quickhip` | Stub for AMD ROCm/HIP (`src/backend/hip.zig`). Device creation returns `UnsupportedOperation`. | No |
 
@@ -113,7 +113,7 @@ The core runtime avoids per-step heap allocation and lazy graph construction.
 
 `quicksilver.llm` (`src/llm.zig`) is the native LLM interface. A `Step` records several operations into one command buffer. The [README](../README.md#native-llm-operations) shows its use, and [issue #111](https://github.com/quicksilver-ai/quicksilver/issues/111) tracks it.
 
-`src/ext/` also holds the serving extensions. `KvPool` (`src/ext/kv_pool.zig`) manages paged KV cache blocks. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry, with the phases build, freeze, shutdown, then deinit. The registry has no unregister, override or unload call.
+`src/ext/` also holds the serving extensions. `KvPool` (`src/ext/kv_pool.zig`) manages paged KV cache blocks. `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) overlaps CPU and GPU decode steps. `Registry` (`src/ext/plugin_registry.zig`) is the custom-op registry. It accepts registrations while it builds, then freezes, and its `shutdown` and `deinit` methods end it. The registry has no unregister, override or unload call.
 
 ---
 
@@ -171,7 +171,7 @@ Quicksilver checks numerical accuracy and repeatability before speed tuning.
 
 ## 4. The `quick*` Package Ecosystem
 
-Each directory under `packages/` is one package, and its `quickpack.yaml` states its role in `description`. This table covers the packages that the serving path uses.
+Most directories under `packages/` are one package. A package that has a `quickpack.yaml` states its role in `description`. This table covers the packages that the serving path uses.
 
 | Package | Role |
 | :--- | :--- |
