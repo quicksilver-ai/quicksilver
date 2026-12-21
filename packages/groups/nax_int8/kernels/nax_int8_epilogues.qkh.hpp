@@ -124,6 +124,18 @@ struct NaxStoreBf16 {
             }
         }
     }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_gemv_elem(
+        QS_CONST_REF(Bindings) b,
+        int m,
+        int n,
+        int N,
+        float val
+    ) {
+        device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
+        y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(val);
+    }
 #endif
 };
 
@@ -506,6 +518,20 @@ struct NaxResidualAddStoreBf16 {
             }
         }
     }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_gemv_elem(
+        QS_CONST_REF(Bindings) b,
+        int m,
+        int n,
+        int N,
+        float val
+    ) {
+        const device bfloat* res_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_residual);
+        device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
+        const size_t off = (size_t)m * (size_t)N + (size_t)n;
+        y_out[off] = bfloat(val + float(res_ptr[off]));
+    }
 #endif
 };
 
@@ -625,6 +651,19 @@ struct NaxBiasAddStoreBf16 {
                 }
             }
         }
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void store_gemv_elem(
+        QS_CONST_REF(Bindings) b,
+        int m,
+        int n,
+        int N,
+        float val
+    ) {
+        const device bfloat* bias_ptr = reinterpret_cast<const device bfloat*>(b.qs__op_bias);
+        device bfloat* y_out = reinterpret_cast<device bfloat*>(b.qs__op_y_out);
+        y_out[(size_t)m * (size_t)N + (size_t)n] = bfloat(val + float(bias_ptr[n]));
     }
 #endif
 };

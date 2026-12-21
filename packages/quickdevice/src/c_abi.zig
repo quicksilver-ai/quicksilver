@@ -11,6 +11,7 @@
 const std = @import("std");
 const cabi_error = @import("cabi_error");
 const fsopen = @import("fsopen");
+const qsenv = @import("qsenv");
 const prof = @import("profile.zig");
 const yaml = @import("yaml.zig");
 const probe = @import("probe.zig");
@@ -131,11 +132,26 @@ fn implAbiVersion() u32 {
     return ABI_VERSION;
 }
 
+var g_qd_env_memo: qsenv.Memo(.quickdevice) = .{};
+
+fn loadQuickdeviceEnv() AbiError!qsenv.Config {
+    return g_qd_env_memo.loadFromEnv() catch {
+        Err.setFmt("qs_device_probe: {s}", .{g_qd_env_memo.lastError()});
+        return error.ProbeErr;
+    };
+}
+
+/// Probes the host device profile. When `PROBE_NO_OVERLAY` is set, `HOME` and
+/// `QUICKDEVICE_FILE` are not used so the once-per-image env load is intentionally skipped.
 fn implProbe(flags: u32) AbiError!*QsDeviceHandle {
     const alloc = std.heap.c_allocator;
+    const load_overlays = (flags & PROBE_NO_OVERLAY) == 0;
+    const env_cfg = if (load_overlays) try loadQuickdeviceEnv() else qsenv.Config.defaults;
     const opts: probe.ProbeOptions = .{
         .query_metal = (flags & PROBE_NO_METAL) == 0,
-        .load_overlays = (flags & PROBE_NO_OVERLAY) == 0,
+        .load_overlays = load_overlays,
+        .home = if (load_overlays) env_cfg.get(.home) else null,
+        .overlay_path = if (load_overlays) env_cfg.get(.quickdevice_file) else null,
     };
     const p = probe.probeHost(alloc, opts) catch |err| {
         Err.setFmt("qs_device_probe: {s}", .{@errorName(err)});

@@ -22,6 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const metal_units = @import("metal_units");
+const metal_verify_record = @import("metal_verify_record");
 
 const IDENTITY_FORMAT = "qs-aot-identity-v1";
 const PROBE_FORMAT = "qs-aot-probe-v2";
@@ -407,6 +408,30 @@ const VerifiedToolchain = struct {
     }
 };
 
+fn parseVerifyStdout(allocator: std.mem.Allocator, stdout: []const u8) !VerifiedToolchain {
+    const rec = metal_verify_record.parse(stdout) catch return error.ToolchainVerificationFailed;
+
+    const mb = try allocator.dupe(u8, rec.metal_bin);
+    errdefer allocator.free(mb);
+    const mlb = try allocator.dupe(u8, rec.metallib_bin);
+    errdefer allocator.free(mlb);
+    const adm = try allocator.dupe(u8, rec.admitted_ver);
+    errdefer allocator.free(adm);
+    const cmp = try allocator.dupe(u8, rec.full_ver);
+    errdefer allocator.free(cmp);
+    const inst = try allocator.dupe(u8, rec.installed_dir);
+    errdefer allocator.free(inst);
+    const dev = try allocator.dupe(u8, rec.developer_dir);
+    return .{
+        .metal_bin = mb,
+        .metallib_bin = mlb,
+        .admitted = adm,
+        .compiler = cmp,
+        .installed_dir = inst,
+        .developer_dir = dev,
+    };
+}
+
 fn verifyToolchain(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -448,48 +473,11 @@ fn verifyToolchain(
         },
     }
 
-    const trimmed = std.mem.trim(u8, res.stdout, "\r\n");
-    if (std.mem.indexOfAny(u8, trimmed, "\r\n") != null) return error.ToolchainVerificationFailed;
-    var fields = std.mem.splitScalar(u8, trimmed, '\t');
-    const metal_bin = fields.next() orelse return error.ToolchainVerificationFailed;
-    const metallib_bin = fields.next() orelse return error.ToolchainVerificationFailed;
-    const admitted = fields.next() orelse return error.ToolchainVerificationFailed;
-    const compiler = fields.next() orelse return error.ToolchainVerificationFailed;
-    const installed_dir = fields.next() orelse return error.ToolchainVerificationFailed;
-    const developer_dir = fields.next() orelse return error.ToolchainVerificationFailed;
-    if (fields.next() != null) return error.ToolchainVerificationFailed;
-
-    if (metal_bin.len == 0 or metallib_bin.len == 0 or admitted.len == 0 or
-        compiler.len == 0 or installed_dir.len == 0 or developer_dir.len == 0)
-    {
-        std.debug.print("[qs-aot] ERROR: fetch-pinned.sh --verify-only returned an empty required field\n", .{});
-        return error.ToolchainVerificationFailed;
-    }
-    if (!std.fs.path.isAbsolute(metal_bin) or !std.fs.path.isAbsolute(metallib_bin) or
-        !std.fs.path.isAbsolute(installed_dir) or !std.fs.path.isAbsolute(developer_dir))
-    {
-        std.debug.print("[qs-aot] ERROR: fetch-pinned.sh --verify-only returned a non-absolute path\n", .{});
-        return error.ToolchainVerificationFailed;
-    }
-
-    const mb = try allocator.dupe(u8, metal_bin);
-    errdefer allocator.free(mb);
-    const mlb = try allocator.dupe(u8, metallib_bin);
-    errdefer allocator.free(mlb);
-    const adm = try allocator.dupe(u8, admitted);
-    errdefer allocator.free(adm);
-    const cmp = try allocator.dupe(u8, compiler);
-    errdefer allocator.free(cmp);
-    const inst = try allocator.dupe(u8, installed_dir);
-    errdefer allocator.free(inst);
-    const dev = try allocator.dupe(u8, developer_dir);
-    return .{
-        .metal_bin = mb,
-        .metallib_bin = mlb,
-        .admitted = adm,
-        .compiler = cmp,
-        .installed_dir = inst,
-        .developer_dir = dev,
+    return parseVerifyStdout(allocator, res.stdout) catch |err| {
+        if (err == error.ToolchainVerificationFailed) {
+            std.debug.print("[qs-aot] ERROR: fetch-pinned.sh --verify-only returned a malformed 6-field record\n", .{});
+        }
+        return err;
     };
 }
 
@@ -2092,4 +2080,22 @@ fn runMain(init: std.process.Init) !void {
         try f.writeStreamingAll(io, zig_out.items);
     }
     try out_dir.rename(tmp_zig_name, out_dir, "precompiled_metallibs.zig", io);
+}
+
+test "qs_aot: parseVerifyStdout conforms to metal_verify_record single-owner rules" {
+    const allocator = std.testing.allocator;
+    for (metal_verify_record.conformance_cases) |tc| {
+        if (tc.expected_error != null) {
+            try std.testing.expectError(error.ToolchainVerificationFailed, parseVerifyStdout(allocator, tc.input));
+        } else {
+            const parsed = try parseVerifyStdout(allocator, tc.input);
+            defer parsed.deinit(allocator);
+            try std.testing.expectEqualStrings("/tc/bin/metal", parsed.metal_bin);
+            try std.testing.expectEqualStrings("/tc/bin/metallib", parsed.metallib_bin);
+            try std.testing.expectEqualStrings("32023.922", parsed.admitted);
+            try std.testing.expectEqualStrings("32023.922.4", parsed.compiler);
+            try std.testing.expectEqualStrings("/tc/bin", parsed.installed_dir);
+            try std.testing.expectEqualStrings("/dev/dir", parsed.developer_dir);
+        }
+    }
 }

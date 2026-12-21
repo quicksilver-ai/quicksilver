@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const config = @import("../config.zig");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 
@@ -273,19 +274,21 @@ pub fn validatePluginVTable(
     expected_kind: ?BackendKind,
     diag_out: ?*[MAX_DISCOVERY_DIAG_BYTES]u8,
 ) Error!BackendKind {
-    const id = pluginIdentity(c_vt);
+    // Check `struct_size` strictly BEFORE spanning plugin `name`/`version` pointers (B05):
+    // a mismatched-size vtable does not share our layout and its pointer fields cannot be trusted.
     const host_size: u32 = @sizeOf(QsBackendVTable);
     if (c_vt.struct_size != host_size) {
         if (diag_out) |out| {
             const msg = std.fmt.bufPrint(
                 out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
-                "backend plugin struct_size mismatch (PluginAbiMismatch, plugin={s} version={s} host_abi={d} plugin_size={d} host_size={d}; rebuild plugin or remove it)",
-                .{ id.name, id.version, QS_BACKEND_ABI_VERSION, c_vt.struct_size, host_size },
+                "backend plugin struct_size mismatch (PluginAbiMismatch, host_abi={d} plugin_size={d} host_size={d}; rebuild plugin or remove it)",
+                .{ QS_BACKEND_ABI_VERSION, c_vt.struct_size, host_size },
             ) catch "backend plugin struct_size mismatch (PluginAbiMismatch)";
             _ = sanitizeDiagInPlace(out, msg.len);
         }
         return Error.PluginAbiMismatch;
     }
+    const id = pluginIdentity(c_vt);
     const kind = std.enums.fromInt(BackendKind, c_vt.kind) orelse {
         if (diag_out) |out| {
             const msg = std.fmt.bufPrint(
@@ -697,6 +700,9 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
                 .raw = ck.raw orelse return Error.PipelineCompileFailed,
                 .max_threads_per_block = ck.max_threads_per_block,
                 .warp_size = ck.warp_size,
+                // ABI v2 QsBackendCompiledKernel does not carry static threadgroup memory length;
+                // set explicitly to null so occupancy-floor gates fail closed.
+                .static_tg_memory_bytes = null,
             };
         }
         fn callEventValue(ev: *anyopaque) u64 {
@@ -1057,16 +1063,16 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
 
 /// Build a C ABI `QsBackendVTable` exporter from any Zig `hal.VTable` (used by all 4
 /// standalone backend extension `.dylib`/`.so` packages: `quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`).
-/// Derived solely from `SLOT_MAP`.
+/// Derived solely from `SLOT_MAP`, with `out.name` derived directly from `vt.kind` via
+/// `hal.catalog` so exported plugin names cannot drift from the single-owner catalog (#787).
 pub fn exportZigVTable(
     comptime vt: *const VTable,
-    comptime pkg_name: [:0]const u8,
     comptime pkg_version: [:0]const u8,
 ) QsBackendVTable {
     var out: QsBackendVTable = undefined;
     out.struct_size = @sizeOf(QsBackendVTable);
     out.kind = @backingInt(vt.kind);
-    out.name = pkg_name.ptr;
+    out.name = hal.catalog.byKind(vt.kind.toCatalogKind()).lib_name.ptr;
     out.version = pkg_version.ptr;
     inline for (SLOT_MAP) |row| {
         @field(out, row.c_name) = expSlotAdapter(vt, row);
@@ -1134,7 +1140,7 @@ comptime {
     // 3. Both `makeDynamicVTable` and `exportZigVTable` must forward every slot in SLOT_MAP.
     //    Dropping or nulling any forwarded slot in either trampoline is a compile error (T1).
     const full_dyn = g_dyn_vtable_templates[@backingInt(BackendKind.metal)];
-    const full_c = exportZigVTable(&g_dyn_vtable_templates[@backingInt(BackendKind.metal)], "comptime-check", "0.0.0");
+    const full_c = exportZigVTable(&g_dyn_vtable_templates[@backingInt(BackendKind.metal)], "0.0.0");
     for (SLOT_MAP) |row| {
         if (isOptionalHalSlot(row)) {
             if (@field(full_dyn, row.hal_name) == null) {
@@ -1154,10 +1160,8 @@ pub fn inferBackendKindFromPath(path: []const u8) ?BackendKind {
         ".dylib"
     else if (std.mem.endsWith(u8, basename, ".so"))
         ".so"
-    else if (builtin.os.tag == .macos)
-        ".dylib"
     else
-        ".so";
+        builtin.target.dynamicLibSuffix();
     return backendKindForLibFilename(basename, suffix);
 }
 
@@ -1240,13 +1244,13 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     };
     const vt_addr = @intFromPtr(vt_raw);
     const vt_align: usize = @alignOf(QsBackendVTable);
-    const min_valid_addr: usize = 4096; // POSIX page zero is always unmapped.
+    const min_valid_addr: usize = std.heap.pageSize(); // Page zero is always unmapped (e.g. 16 KiB on macOS arm64, 4 KiB/64 KiB on Linux).
     if (vt_addr < min_valid_addr or (vt_addr & (vt_align - 1)) != 0) {
         var pbuf: [320]u8 = undefined;
         const prefix = std.fmt.bufPrint(
             &pbuf,
-            "backend plugin returned invalid/misaligned vtable pointer (PluginAbiMismatch, addr=0x{x} required_align={d} host_abi={d}; rebuild plugin or remove it): ",
-            .{ vt_addr, vt_align, QS_BACKEND_ABI_VERSION },
+            "backend plugin returned invalid/misaligned vtable pointer (PluginAbiMismatch, addr=0x{x} min_valid_addr=0x{x} required_align={d} host_abi={d}; rebuild plugin or remove it): ",
+            .{ vt_addr, min_valid_addr, vt_align, QS_BACKEND_ABI_VERSION },
         ) catch "backend plugin returned invalid/misaligned vtable pointer (PluginAbiMismatch): ";
         _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
@@ -1282,20 +1286,26 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     return kind;
 }
 
-/// Discover and load backend extensions from `QUICKSILVER_BACKEND_PATH` (colon-separated dirs)
-/// and `.quickpack/backends/` (installed by `qpk`). Returns count of newly loaded backends.
-pub fn discoverBackends() usize {
+/// Test-only seam to reset discovery state so a test can re-run discovery against a new
+/// test config installed via `config.setForTest(...)`.
+pub fn resetDiscoveryForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("resetDiscoveryForTest is test-only");
     _ = std.c.pthread_mutex_lock(&g_discover_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
-    return discoverLocked();
+    g_discovered = false;
 }
 
-/// Like `discoverBackends`, but returns the recorded load error when any discovered backend
-/// library failed to load instead of treating the run as clean.
+/// Discover and load backend extensions from `config.backendSearchPath()` (colon-separated dirs)
+/// and `.quickpack/backends/` (installed by `qpk`). Returns count of newly loaded backends,
+/// or `0` if loading the environment config failed.
+pub fn discoverBackends() usize {
+    return discoverWithEnvCheck() catch 0;
+}
+
+/// Like `discoverBackends`, but returns the environment error or the recorded plugin load error
+/// when discovery or any discovered backend library failed instead of treating the run as clean.
 pub fn discoverBackendsChecked() Error!usize {
-    _ = std.c.pthread_mutex_lock(&g_discover_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
-    const loaded = discoverLocked();
+    const loaded = try discoverWithEnvCheck();
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     if (g_discovery_failures > 0) {
@@ -1304,12 +1314,18 @@ pub fn discoverBackendsChecked() Error!usize {
     return loaded;
 }
 
-fn discoverLocked() usize {
+fn discoverWithEnvCheck() Error!usize {
+    _ = std.c.pthread_mutex_lock(&g_discover_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
+    return discoverLocked();
+}
+
+fn discoverLocked() Error!usize {
     if (g_discovered) return 0;
+    const search_path = try config.backendSearchPath();
 
     var loaded: usize = 0;
-    if (std.c.getenv("QUICKSILVER_BACKEND_PATH")) |env_p| {
-        const span = std.mem.span(env_p);
+    if (search_path) |span| {
         var it = std.mem.splitScalar(u8, span, ':');
         while (it.next()) |dir| {
             if (dir.len > 0) loaded += scanBackendDir(dir, false);
@@ -1360,11 +1376,8 @@ pub fn loadFailureError(kind: BackendKind) ?Error {
 pub fn backendKindForLibFilename(name: []const u8, suffix: []const u8) ?BackendKind {
     if (!std.mem.endsWith(u8, name, suffix)) return null;
     const stem = name[0 .. name.len - suffix.len];
-    if (std.mem.eql(u8, stem, "libquickmetal") or std.mem.eql(u8, stem, "quickmetal") or std.mem.eql(u8, stem, "libquicksilver_backend_metal")) return .metal;
-    if (std.mem.eql(u8, stem, "libquickcuda") or std.mem.eql(u8, stem, "quickcuda") or std.mem.eql(u8, stem, "libquicksilver_backend_cuda")) return .cuda;
-    if (std.mem.eql(u8, stem, "libquickrdna4") or std.mem.eql(u8, stem, "quickrdna4") or std.mem.eql(u8, stem, "libquicksilver_backend_rdna4")) return .rdna4_hsa;
-    if (std.mem.eql(u8, stem, "libquickhip") or std.mem.eql(u8, stem, "quickhip") or std.mem.eql(u8, stem, "libquicksilver_backend_hip")) return .hip;
-    return null;
+    const entry = hal.catalog.byLibStem(stem) orelse return null;
+    return BackendKind.fromCatalogKind(entry.kind);
 }
 
 /// Returns `true` if `name` matches one of the recognized modular backend extension library filenames
@@ -1380,7 +1393,7 @@ fn lessThanBackendName(_: void, a: []u8, b: []u8) bool {
 }
 
 fn scanBackendDir(dir_path: []const u8, is_store: bool) usize {
-    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+    const suffix = builtin.target.dynamicLibSuffix();
     const allocator = std.heap.c_allocator;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (dir_path.len >= path_buf.len) return 0;
@@ -1467,8 +1480,9 @@ pub fn registerCBridgeForTest(kind: BackendKind, c_vt: ?*const QsBackendVTable) 
     }
 }
 
-/// Clears recorded load-failure diagnostics between tests.
+/// Clears recorded load-failure diagnostics between tests (comptime-gated to test builds).
 pub fn clearDiscoveryFailuresForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("clearDiscoveryFailuresForTest is test-only");
     _ = std.c.pthread_mutex_lock(&g_discover_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_discover_mu);
     _ = std.c.pthread_mutex_lock(&g_mu);
@@ -1488,11 +1502,12 @@ pub fn scanBackendDirForTest(dir_path: []const u8) usize {
 }
 
 /// Returns a dynamically registered backend VTable for `kind`, if one has been loaded.
+/// Propagates `Error.InvalidEnvValue` if loading the environment config failed.
 /// Returns null when no plugin for `kind` was registered or when its plugin failed to load,
 /// so callers that must not silently substitute a built-in backend (see `resolveVTable`)
 /// can tell the two cases apart via `hasLoadFailure(kind)`.
-pub fn lookupRegistered(kind: BackendKind) ?*const VTable {
-    _ = discoverBackends();
+pub fn lookupRegistered(kind: BackendKind) Error!?*const VTable {
+    _ = try discoverWithEnvCheck();
     const idx = @backingInt(kind);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
@@ -1500,10 +1515,10 @@ pub fn lookupRegistered(kind: BackendKind) ?*const VTable {
     return g_registered_vtables[idx];
 }
 
-/// Resolve the VTable for `kind` without silent fallback: a plugin that failed to load
-/// returns its recorded error instead of resolving to the built-in backend.
+/// Resolve the VTable for `kind` without silent fallback: an environment error or a plugin
+/// that failed to load returns its error instead of resolving to the built-in backend.
 pub fn resolveVTable(kind: BackendKind) Error!*const VTable {
-    _ = discoverBackends();
+    _ = try discoverWithEnvCheck();
     const idx = @backingInt(kind);
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);

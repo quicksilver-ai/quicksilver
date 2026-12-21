@@ -15,6 +15,8 @@
 #   C10: unresolved `src_path` (`b.path("src/does_not_exist_mg1.zig")`) fails closed (`INCOMPLETE:`).
 #   C11: unsupported `.generated` producer (`addConfigHeader`) fails closed (`INCOMPLETE:`).
 #   C12: unresolved `.cwd_relative` `LazyPath` fails closed (`INCOMPLETE:`).
+#   C13a/C13b: unsupported `link_object` kinds (`.static_path`, `.assembly_file`) fail closed (`INCOMPLETE:`).
+#   C14: unreadable non-seed relative `@import` target fails closed (`ZC-READ`).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,7 +35,7 @@ tar -C "$ROOT" \
   --exclude='.zig-cache' \
   --exclude='zig-out' \
   --exclude='.git' \
-  -cf - build.zig build.zig.zon include scripts src packages | tar -xf - -C "$WORK"
+  -cf - build.zig build.zig.zon docs/ENVIRONMENT.md include scripts src packages | tar -xf - -C "$WORK"
 
 cp "$WORK/build.zig" "$TMP_REAL/build.zig.orig"
 cp "$WORK/packages/quickpack/src/manifest.zig" "$TMP_REAL/manifest.zig.orig"
@@ -41,7 +43,7 @@ cp "$WORK/packages/quickpack/src/manifest.zig" "$TMP_REAL/manifest.zig.orig"
 restore_work() {
   cp "$TMP_REAL/build.zig.orig" "$WORK/build.zig"
   cp "$TMP_REAL/manifest.zig.orig" "$WORK/packages/quickpack/src/manifest.zig"
-  rm -f "$WORK/src/_mg1_probe_alias.zig"
+  rm -rf "$WORK/src/_mg1_probe_alias.zig" "$WORK/src/_mg1_unreadable_sub.zig"
 }
 
 inject_before_core_audit() {
@@ -172,5 +174,24 @@ restore_work
 inject_before_core_audit '    _ = b.addModule("rogue_cwd_missing", .{ .root_source_file = .{ .cwd_relative = "/nonexistent/mg1_missing_cwd.zig" }, .target = target, .optimize = optimize });'
 run_case "C12: unresolved cwd_relative LazyPath fails closed" fail "INCOMPLETE:" mg1-graph-audit -Dprecompile-metal=false
 
+# C13a (#884): unsupported link_object kind `.static_path` (`addObjectFile`) fails closed (`INCOMPLETE:`).
 restore_work
-echo "PASS MG-1 core resolved-graph suite: all cases verified (C0a-C12)"
+inject_before_core_audit '    const rogue_obj_m = b.addModule("rogue_static_obj", .{ .target = target, .optimize = optimize }); rogue_obj_m.addObjectFile(b.path("src/root.zig"));'
+run_case "C13a: unsupported link_object static_path fails closed" fail "INCOMPLETE:" mg1-graph-audit -Dprecompile-metal=false
+
+# C13b (#884): unsupported link_object kind `.assembly_file` (`addAssemblyFile`) fails closed (`INCOMPLETE:`).
+restore_work
+inject_before_core_audit '    const rogue_asm_m = b.addModule("rogue_asm", .{ .target = target, .optimize = optimize }); rogue_asm_m.addAssemblyFile(b.path("src/root.zig"));'
+run_case "C13b: unsupported link_object assembly_file fails closed" fail "INCOMPLETE:" mg1-graph-audit -Dprecompile-metal=false
+
+# C14 (#884): unreadable non-seed relative `@import` target fails closed (`ZC-READ`).
+restore_work
+mkdir -p "$WORK/src/_mg1_unreadable_sub.zig"
+cat > "$WORK/src/_mg1_probe_alias.zig" <<'ZIG'
+pub const U = @import("_mg1_unreadable_sub.zig");
+ZIG
+inject_before_core_audit '    _ = b.addModule("rogue_unreadable_sub", .{ .root_source_file = b.path("src/_mg1_probe_alias.zig"), .target = target, .optimize = optimize });'
+run_case "C14: unreadable non-seed @import target fails closed" fail "ZC-READ" mg1-graph-audit -Dprecompile-metal=false
+
+restore_work
+echo "PASS MG-1 core resolved-graph suite: all cases verified (C0a-C14)"

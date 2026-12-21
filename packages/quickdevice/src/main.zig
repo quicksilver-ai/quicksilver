@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const qsenv = @import("qsenv");
 const qd = @import("quickdevice");
 
 const version = @import("version.zig");
@@ -75,9 +76,12 @@ fn loadProfileFromFile(allocator: std.mem.Allocator, io: std.Io, path: []const u
     };
 }
 
-fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+fn cmdProbe(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args: []const []const u8) !void {
     var fmt: Format = .yaml;
-    var opts: qd.ProbeOptions = .{};
+    var opts: qd.ProbeOptions = .{
+        .home = env_cfg.get(.home),
+        .overlay_path = env_cfg.get(.quickdevice_file),
+    };
 
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--json")) {
@@ -157,7 +161,7 @@ fn cmdInit(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     std.debug.print("quickdevice: wrote '{s}' ({s}, {s})\n", .{ out_path, prof.device_id, prof.chip });
 }
 
-fn cmdShow(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+fn cmdShow(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args: []const []const u8) !void {
     var file_path: ?[]const u8 = null;
     var fmt: Format = .yaml;
     var query_metal = true;
@@ -183,7 +187,12 @@ fn cmdShow(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     var prof = if (file_path) |fp|
         try loadProfileFromFile(allocator, io, fp)
     else
-        try qd.probeHost(allocator, .{ .query_metal = query_metal, .load_overlays = true });
+        try qd.probeHost(allocator, .{
+            .query_metal = query_metal,
+            .load_overlays = true,
+            .home = env_cfg.get(.home),
+            .overlay_path = env_cfg.get(.quickdevice_file),
+        });
     defer prof.deinit(allocator);
 
     try emitProfile(allocator, io, &prof, fmt);
@@ -208,7 +217,7 @@ fn mismatchLess(_: void, a: Mismatch, b: Mismatch) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
-fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, args: []const []const u8) !void {
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     defer paths.deinit(allocator);
     var device_file: ?[]const u8 = null;
@@ -246,7 +255,12 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var prof = if (device_file) |df|
         try loadProfileFromFile(allocator, io, df)
     else
-        try qd.probeHost(allocator, .{ .query_metal = query_metal, .load_overlays = true });
+        try qd.probeHost(allocator, .{
+            .query_metal = query_metal,
+            .load_overlays = true,
+            .home = env_cfg.get(.home),
+            .overlay_path = env_cfg.get(.quickdevice_file),
+        });
     defer prof.deinit(allocator);
 
     var parsed = try allocator.alloc(qd.ParsedTarget, paths.items.len);
@@ -530,6 +544,15 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
+    var env_diag: qsenv.ParseDiagnostic = .{};
+    const env_cfg = qsenv.Config.initForImageFromMap(.quickdevice, init.environ_map, &env_diag) catch {
+        std.debug.print("quickdevice: invalid environment variable {s}=\"{s}\" (expected {s})\n", .{
+            env_diag.var_name,
+            env_diag.raw_value,
+            env_diag.expected,
+        });
+        std.process.exit(2);
+    };
 
     var arg_list: std.ArrayListUnmanaged([]const u8) = .empty;
     defer arg_list.deinit(gpa);
@@ -557,7 +580,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "probe")) {
-        try cmdProbe(gpa, io, rest);
+        try cmdProbe(gpa, io, env_cfg, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "init")) {
@@ -565,11 +588,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "show")) {
-        try cmdShow(gpa, io, rest);
+        try cmdShow(gpa, io, env_cfg, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "check")) {
-        try cmdCheck(gpa, io, rest);
+        try cmdCheck(gpa, io, env_cfg, rest);
         return;
     }
     if (std.mem.eql(u8, cmd, "declare")) {

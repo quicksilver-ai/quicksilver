@@ -411,7 +411,7 @@ test "tools (#504): real curl sends HF_TOKEN via -K - stdin to loopback HTTP ser
     const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{port});
     defer alloc.free(base_url);
 
-    const sys_path = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    const sys_path = (tools.EnvLookup{}).get("PATH") orelse "/usr/bin:/bin";
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", sys_path);
@@ -716,7 +716,7 @@ test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_
     const scratch_home = try std.fmt.allocPrint(alloc, "{s}/scratch_home", .{abs_root});
     defer alloc.free(scratch_home);
 
-    const sys_path = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "/usr/bin:/bin";
+    const sys_path = (tools.EnvLookup{}).get("PATH") orelse "/usr/bin:/bin";
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", sys_path);
@@ -951,9 +951,11 @@ test "tools (TL-2 T4): runtime install routes git and zig build through tools.zi
     try env_map.put(alloc, "HF_TOKEN", secret_tok);
     try env_map.put(alloc, "UNRELATED_SECRET", "must_not_leak");
 
-    const installed = try runtime_mod.installVersionWithToolEnv(
+    const installed = try runtime_mod.installVersion(
         alloc,
         io,
+        .{ .quickpack_home = qp_home, .home = user_home },
+        fake_path,
         "v0.9.9",
         "https://github.com/example/quicksilver.git",
         commit_sha,
@@ -1062,13 +1064,13 @@ test "tools (TL-2 T8): runner maps signals to 128+sig and script_env is refused 
     );
     defer m.deinit();
 
-    const sig_rc = try runner.runScript(alloc, io, &base_env, &m, "kill-term", &.{});
+    const sig_rc = try runner.runScript(alloc, io, &base_env, .{ .build_path = "/usr/bin:/bin" }, &m, "kill-term", &.{});
     try std.testing.expectEqual(@as(u8, 143), sig_rc);
 
-    const exit_rc = try runner.runScript(alloc, io, &base_env, &m, "exit-seven", &.{});
+    const exit_rc = try runner.runScript(alloc, io, &base_env, .{ .build_path = "/usr/bin:/bin" }, &m, "exit-seven", &.{});
     try std.testing.expectEqual(@as(u8, 7), exit_rc);
 
-    const ok_rc = try runner.runScript(alloc, io, &base_env, &m, "ok-env", &.{});
+    const ok_rc = try runner.runScript(alloc, io, &base_env, .{ .build_path = "/usr/bin:/bin" }, &m, "ok-env", &.{});
     try std.testing.expectEqual(@as(u8, 0), ok_rc);
 }
 
@@ -1518,9 +1520,11 @@ test "runtime (#614): runtime install succeeds on repo content containing scanne
     try env_map.put(alloc, "GIT_CONFIG_VALUE_0", repo_url);
 
     // (a) Commit-pinned runtime install from the mirror containing scanner.zig MUST succeed.
-    const installed = try runtime_mod.installVersionWithToolEnv(
+    const installed = try runtime_mod.installVersion(
         alloc,
         io,
+        .{ .quickpack_home = qp_home, .home = user_home },
+        fake_path,
         "latest",
         repo_url,
         head_sha,
@@ -1613,21 +1617,21 @@ test "#496 (#615 L6): runtime install refuses unapproved floating ref with Build
     // 1. Floating ref without prior approval and without --commit -> BuildApprovalRequired.
     try std.testing.expectError(
         error.BuildApprovalRequired,
-        runtime_mod.installVersionWithToolEnv(alloc, io, "latest", repo_url, null, tools.EnvLookup.fromMap(&env_map)),
+        runtime_mod.installVersion(alloc, io, .{ .quickpack_home = qp_home, .home = user_home }, fake_path, "latest", repo_url, null, tools.EnvLookup.fromMap(&env_map)),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "zig_ran", .{}));
 
     // 2. Explicit --commit that does not match fetched HEAD -> CommitMismatch.
     try std.testing.expectError(
         error.CommitMismatch,
-        runtime_mod.installVersionWithToolEnv(alloc, io, "latest", repo_url, wrong_sha, tools.EnvLookup.fromMap(&env_map)),
+        runtime_mod.installVersion(alloc, io, .{ .quickpack_home = qp_home, .home = user_home }, fake_path, "latest", repo_url, wrong_sha, tools.EnvLookup.fromMap(&env_map)),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "zig_ran", .{}));
 
     // 3. Full 40-char commit version that does not match fetched HEAD -> CommitMismatch.
     try std.testing.expectError(
         error.CommitMismatch,
-        runtime_mod.installVersionWithToolEnv(alloc, io, wrong_sha, repo_url, null, tools.EnvLookup.fromMap(&env_map)),
+        runtime_mod.installVersion(alloc, io, .{ .quickpack_home = qp_home, .home = user_home }, fake_path, wrong_sha, repo_url, null, tools.EnvLookup.fromMap(&env_map)),
     );
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "zig_ran", .{}));
 }

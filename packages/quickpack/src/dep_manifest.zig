@@ -35,7 +35,8 @@ pub fn loadDepManifestAt(a: Allocator, io: std.Io, dep_dir: []const u8) !?manife
     return loadDepManifest(a, io, &dir);
 }
 
-/// Resolves an entrypoint for a dependency on `endpoint`:
+/// Resolves an entrypoint for a dependency on `endpoint` using the canonical
+/// `manifest.resolveDepEntrypoint` precedence:
 /// 1. Consumer-side specific match (exact or prefix, excluding fallback `default`)
 /// 2. Installed dependency's `<dir>/quickpack.yaml` specific match
 /// 3. Consumer-side `default` fallback
@@ -48,29 +49,16 @@ pub fn loadDepEntrypoint(
     dir: ?*const store.Dir,
     endpoint: []const u8,
 ) !?manifest.EntrypointSpec {
-    if (dep_opt) |dep| {
-        if (manifest.resolveSpecificEntrypointFromMap(&dep.entrypoints, endpoint)) |override_ep| {
-            return try override_ep.clone(allocator);
+    if (manifest.resolveDepEntrypointWithSource(dep_opt, null, endpoint)) |resolved| {
+        if (resolved.source == .consumer_specific) {
+            return try resolved.spec.clone(allocator);
         }
     }
     var pkg_m_opt = if (dir) |d_h| try loadDepManifest(allocator, io, d_h) else null;
     defer if (pkg_m_opt) |*pm| pm.deinit();
-    if (pkg_m_opt) |*pm| {
-        if (manifest.resolveSpecificEntrypointFromMap(&pm.entrypoints, endpoint)) |pkg_ep| {
-            return try pkg_ep.clone(allocator);
-        }
-    }
-    if (dep_opt) |dep| {
-        if (dep.entrypoints.get("default")) |override_def| {
-            return try override_def.clone(allocator);
-        }
-    }
-    if (pkg_m_opt) |*pm| {
-        if (pm.entrypoints.get("default")) |pkg_def| {
-            return try pkg_def.clone(allocator);
-        }
-    }
-    return null;
+    const pkg_ptr: ?*const manifest.Manifest = if (pkg_m_opt) |*pm| pm else null;
+    const resolved = manifest.resolveDepEntrypoint(dep_opt, pkg_ptr, endpoint) orelse return null;
+    return try resolved.clone(allocator);
 }
 
 /// Path-string form used by tests and by non-store source directories.

@@ -2,6 +2,7 @@
 //! Zero GPU calls, zero model weights, zero external network access.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const qe = @import("quickengine");
 const qst = @import("quickstream");
 const qs = @import("quickserve");
@@ -17,6 +18,7 @@ const FakeEngineMode = enum {
     stop_seq,
     busy,
     slow_stream,
+    disconnect_stream,
     fail_midstream,
     overflow_burst,
 };
@@ -58,6 +60,8 @@ const FakeEngineState = struct {
     last_bias_count: usize = 0,
     last_eos_count: usize = 0,
     last_max_tokens: u32 = 0,
+    last_logprobs: u8 = 0,
+    last_render_json: ?[]u8 = null,
     cancel_count: std.atomic.Value(u32) = .init(0),
     running_cancel_observed: std.atomic.Value(u32) = .init(0),
     finished_count: std.atomic.Value(u32) = .init(0),
@@ -197,8 +201,14 @@ const FakeEngineState = struct {
         const seq: []const u32 = switch (self.mode) {
             .normal => &.{ 200, 201, 202, 203 },
             .split_utf8 => &.{ 200, 204, 205, 203 },
-            .stop_seq => &.{ 200, 201, 206, 207 },
+            .stop_seq => &.{ 200, 201, 206, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207, 207 },
             .slow_stream => &.{ 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203 },
+            .disconnect_stream => &.{
+                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
+                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
+                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
+                200, 201, 202, 203, 200, 201, 202, 203, 200, 201, 202, 203,
+            },
             else => &.{ 200, 203 },
         };
 
@@ -211,6 +221,10 @@ const FakeEngineState = struct {
             }
             if (self.mode == .slow_stream) {
                 self.io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            } else if (self.mode == .disconnect_stream and emitted >= 1) {
+                self.io.sleep(std.Io.Duration.fromMilliseconds(15), .awake) catch {};
+            } else if (self.mode == .stop_seq and emitted >= 3) {
+                self.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
             }
             if (self.isJobCancelled(job.id)) {
                 _ = self.running_cancel_observed.fetchAdd(1, .acq_rel);
@@ -298,6 +312,10 @@ fn fakeClose(e: *anyopaque) callconv(.c) void {
         w.join();
         st.worker = null;
     }
+    if (st.last_render_json) |buf| {
+        st.gpa.free(buf);
+        st.last_render_json = null;
+    }
     st.jobs.deinit(st.gpa);
 }
 
@@ -321,6 +339,7 @@ fn fakeSubmit(e: *anyopaque, id: u64, r: *const qe.Request, sink: qe.Sink) callc
     st.last_bias_count = r.sampling.logit_bias.len;
     st.last_eos_count = r.eos.len;
     st.last_max_tokens = r.max_tokens;
+    st.last_logprobs = r.logprobs;
 
     st.jobs.append(st.gpa, .{
         .id = id,
@@ -586,7 +605,10 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = "127.0.0.1",
         .port = 0,
         .max_body_bytes = 2048,
@@ -651,6 +673,7 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
         try testing.expectApproxEqAbs(@as(f32, 1.1), fake.last_repeat_penalty, 1e-5);
         try testing.expectEqual(@as(usize, 1), fake.last_bias_count);
         try testing.expectEqual(@as(usize, 1), fake.last_eos_count);
+        try testing.expectEqual(@as(u8, 1), fake.last_logprobs);
     }
 
     // 4. Validation & fail-closed error paths
@@ -676,13 +699,52 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
         try testing.expectEqual(@as(u16, 400), r4.status);
         try testing.expect(std.mem.indexOf(u8, r4.body, "context_length_exceeded") != null);
 
-        // Oversized body (> 2048 bytes) -> 413
+        // Oversized body (> 2048 bytes) via Content-Length -> 413
         const big_body = try gpa.alloc(u8, 3000);
         defer gpa.free(big_body);
         @memset(big_body, 'a');
         var r5 = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", big_body, null);
         defer r5.deinit(gpa);
         try testing.expectEqual(@as(u16, 413), r5.status);
+
+        // Oversized chunked body (> 2048 bytes) without Content-Length -> 413
+        {
+            const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+            const cs = try addr.connect(io, .{ .mode = .stream });
+            defer cs.close(io);
+            var cwbuf: [4096]u8 = undefined;
+            var csw = cs.writer(io, &cwbuf);
+            csw.interface.print(
+                "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nbb8\r\n{s}\r\n0\r\n\r\n",
+                .{ port, big_body },
+            ) catch {};
+            csw.interface.flush() catch {};
+
+            var crbuf: [1024]u8 = undefined;
+            var csr = cs.reader(io, &crbuf);
+            var resp_bytes: std.ArrayList(u8) = .empty;
+            defer resp_bytes.deinit(gpa);
+            var tmp_chunk: [512]u8 = undefined;
+            while (true) {
+                const rn = csr.interface.readSliceShort(&tmp_chunk) catch break;
+                if (rn == 0) break;
+                try resp_bytes.appendSlice(gpa, tmp_chunk[0..rn]);
+            }
+            try testing.expect(std.mem.indexOf(u8, resp_bytes.items, "413 Payload Too Large") != null);
+        }
+
+        // Stop sequence bounds: >4 stops and empty stop strings -> 400
+        var r_stop_many = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"a\",\"stop\":[\"1\",\"2\",\"3\",\"4\",\"5\"]}", null);
+        defer r_stop_many.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_stop_many.status);
+
+        var r_stop_empty_str = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"a\",\"stop\":\"\"}", null);
+        defer r_stop_empty_str.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_stop_empty_str.status);
+
+        var r_stop_empty_arr = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"a\",\"stop\":[\"\"]}", null);
+        defer r_stop_empty_arr.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_stop_empty_arr.status);
 
         // Unknown route -> 404, wrong method -> 405
         var r6 = try sendRawHttp(gpa, io, port, "GET", "/v1/nope", null, null);
@@ -714,7 +776,10 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{ .host = "127.0.0.1", .port = 0 });
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
     defer {
@@ -739,9 +804,10 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
         try testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
     }
 
-    // 2. Stop sequence halts output cleanly before "END" and omits "TAIL"
+    // 2. Stop sequence halts output cleanly before "END", omits "TAIL", and cancels the engine (SSE + non-streaming)
     fake.mode = .stop_seq;
     {
+        const cancel_before = fake.running_cancel_observed.load(.acquire);
         const req_json =
             \\{"model":"utf8-model","prompt":"go","stream":true,"stop":["END"]}
         ;
@@ -753,6 +819,21 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
         try testing.expect(std.mem.indexOf(u8, r.body, "TAIL") == null);
         try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
         try testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before);
+    }
+    {
+        const cancel_before = fake.running_cancel_observed.load(.acquire);
+        const req_json =
+            \\{"model":"utf8-model","prompt":"go","stream":false,"stop":["END"]}
+        ;
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", req_json, null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"Hello, \"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "END") == null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "TAIL") == null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before);
     }
 }
 
@@ -774,7 +855,10 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = "127.0.0.1",
         .port = 0,
         .api_key = "top-secret-key",
@@ -867,7 +951,10 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = "127.0.0.1",
         .port = 0,
         .max_connections = 16,
@@ -947,7 +1034,10 @@ test "http: ring overflow fails closed (500 non-streaming, error finish_reason o
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{ .host = "127.0.0.1", .port = 0 });
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
     defer {
@@ -988,7 +1078,10 @@ test "http: SSE streaming with logprobs emits token_logprobs and top_logprobs" {
     }, 1700000000, null);
     defer host.close();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, .{ .host = "127.0.0.1", .port = 0 });
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
     defer {
@@ -1018,9 +1111,12 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
     }, 1700000000, null);
     defer host.close();
 
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
     // 1. max_connections=1 rejects 2nd connection with 503 AND idle keep-alive unblocks on stop()
     {
-        var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
             .host = "127.0.0.1",
             .port = 0,
             .max_connections = 1,
@@ -1064,7 +1160,7 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
 
     // 2. Shutdown with an in-flight slow streaming request cancels and drains cleanly, plus 431 JSON test.
     {
-        var srv = try qs.HttpServer.bind(gpa, io, &host, .{
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
             .host = "127.0.0.1",
             .port = 0,
             .max_connections = 4,
@@ -1158,4 +1254,1066 @@ test "engine_host: tokenizeAlloc returns TokenizerOverflow cleanly without doubl
     @memset(oversized, 'a');
 
     try testing.expectError(error.TokenizerOverflow, host.tokenizeAlloc(gpa, oversized, false));
+}
+
+test "stream_bridge: requestCancel causes Sink.event to return .stop" {
+    var bridge = qs.stream_bridge.RequestBridge.init(testing.io, null);
+    bridge.requestCancel();
+    const s = bridge.sink();
+    const toks = [_]u32{200};
+    const ev: qe.Event = .{ .kind = .tokens, .tokens = qe.span(u32, &toks) };
+    try testing.expectEqual(qe.Action.stop, s.event(s.ctx, 1, &ev));
+}
+
+// ── QS-2 Single-Owner Tokenizer Bridge Tests ─────────────────────────────────
+
+test "tokenizer: Caps.owns_tokenizer delegates to engine and fails closed when false" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // 1. Caps.owns_tokenizer == true delegates directly to EngineHost.
+    {
+        var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .caps = .{ .owns_tokenizer = true } };
+        g_fake_state = &fake;
+        defer g_fake_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "/definitely/missing/dir" }, 0, null);
+        defer host.close();
+
+        var tok = try qs.Tokenizer.init(&host);
+        defer tok.deinit();
+
+        const ids = try tok.encodeAlloc(gpa, "Hi", true);
+        defer gpa.free(ids);
+        try testing.expectEqualSlices(u32, &.{ 'H', 'i' }, ids);
+        try testing.expectEqualStrings("Hello", tok.tokenBytes(200).?);
+    }
+
+    // 2. Caps.owns_tokenizer == false fails closed with error.TokenizerUnavailable.
+    {
+        var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .caps = .{ .owns_tokenizer = false } };
+        g_fake_state = &fake;
+        defer g_fake_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 0, null);
+        defer host.close();
+
+        try testing.expectError(error.TokenizerUnavailable, qs.Tokenizer.init(&host));
+    }
+}
+
+test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, seed u64, bounds, TokenizerOverflow 400)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .normal,
+        .context_window = 128,
+        .vocab_size = 512,
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "l1-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .api_key = "secret-k",
+        .max_body_bytes = 128 * 1024,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // 1. Short body vs Content-Length -> 400 (and engine never runs)
+    {
+        const before_fin = fake.finished_count.load(.acquire);
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const st = try addr.connect(io, .{ .mode = .stream });
+        defer st.close(io);
+        var wbuf: [512]u8 = undefined;
+        var sw = st.writer(io, &wbuf);
+        const short_json = "{\"model\":\"l1-model\",\"prompt\":\"a\"}";
+        try sw.interface.print(
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret-k\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{s}",
+            .{ port, short_json },
+        );
+        try sw.interface.flush();
+        _ = std.c.shutdown(st.socket.handle, std.posix.SHUT.WR);
+
+        var rbuf: [1024]u8 = undefined;
+        var sr = st.reader(io, &rbuf);
+        var all: std.ArrayList(u8) = .empty;
+        defer all.deinit(gpa);
+        var ch: [512]u8 = undefined;
+        while (true) {
+            const rn = sr.interface.readSliceShort(&ch) catch break;
+            if (rn == 0) break;
+            try all.appendSlice(gpa, ch[0..rn]);
+        }
+        try testing.expect(std.mem.indexOf(u8, all.items, "400 Bad Request") != null);
+        try testing.expectEqual(before_fin, fake.finished_count.load(.acquire));
+    }
+
+    // 2. Expect: bogus -> 417 Expectation Failed (non-empty JSON body)
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const st = try addr.connect(io, .{ .mode = .stream });
+        defer st.close(io);
+        var wbuf: [512]u8 = undefined;
+        var sw = st.writer(io, &wbuf);
+        const body = "{\"model\":\"l1-model\",\"prompt\":\"a\"}";
+        try sw.interface.print(
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret-k\r\nExpect: bogus\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, body.len, body },
+        );
+        try sw.interface.flush();
+
+        var rbuf: [1024]u8 = undefined;
+        var sr = st.reader(io, &rbuf);
+        var all: std.ArrayList(u8) = .empty;
+        defer all.deinit(gpa);
+        var ch: [512]u8 = undefined;
+        while (true) {
+            const rn = sr.interface.readSliceShort(&ch) catch break;
+            if (rn == 0) break;
+            try all.appendSlice(gpa, ch[0..rn]);
+        }
+        try testing.expect(std.mem.indexOf(u8, all.items, "417 Expectation Failed") != null);
+        try testing.expect(std.mem.indexOf(u8, all.items, "unsupported Expect header") != null);
+    }
+
+    // 3. Duplicate Authorization headers -> 401 (both good-first AND bad-first orders)
+    for ([_][2][]const u8{
+        .{ "Bearer secret-k", "Bearer wrong" },
+        .{ "Bearer wrong", "Bearer secret-k" },
+    }) |pair| {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const st = try addr.connect(io, .{ .mode = .stream });
+        defer st.close(io);
+        var wbuf: [512]u8 = undefined;
+        var sw = st.writer(io, &wbuf);
+        try sw.interface.print(
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: {s}\r\nAuthorization: {s}\r\nConnection: close\r\n\r\n",
+            .{ port, pair[0], pair[1] },
+        );
+        try sw.interface.flush();
+
+        var rbuf: [1024]u8 = undefined;
+        var sr = st.reader(io, &rbuf);
+        var all: std.ArrayList(u8) = .empty;
+        defer all.deinit(gpa);
+        var ch: [512]u8 = undefined;
+        while (true) {
+            const rn = sr.interface.readSliceShort(&ch) catch break;
+            if (rn == 0) break;
+            try all.appendSlice(gpa, ch[0..rn]);
+        }
+        try testing.expect(std.mem.indexOf(u8, all.items, "401 Unauthorized") != null);
+    }
+
+    // 4. Seed: -1 rejected (400), maxInt(u64) accepted (200) with exact value
+    {
+        var r_neg = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"seed\":-1}", "secret-k");
+        defer r_neg.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_neg.status);
+
+        var r_max = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"seed\":18446744073709551615}", "secret-k");
+        defer r_max.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r_max.status);
+        try testing.expectEqual(std.math.maxInt(u64), fake.last_seed);
+    }
+
+    // 5. Bounds: top_k > vocab_size -> 400, repetition_penalty > 100 -> 400
+    {
+        var r_tk = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"top_k\":513}", "secret-k");
+        defer r_tk.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_tk.status);
+
+        var r_rp = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"repetition_penalty\":100.5}", "secret-k");
+        defer r_rp.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_rp.status);
+    }
+
+    // 6. TokenizerOverflow -> 400 context_length_exceeded (never 500)
+    {
+        var big_req: std.ArrayList(u8) = .empty;
+        defer big_req.deinit(gpa);
+        try big_req.appendSlice(gpa, "{\"model\":\"l1-model\",\"prompt\":\"");
+        const chunk_a: [1000]u8 = @splat('a');
+        for (0..70) |_| try big_req.appendSlice(gpa, &chunk_a);
+        try big_req.appendSlice(gpa, "\"}");
+        var r_ovf = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", big_req.items, "secret-k");
+        defer r_ovf.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_ovf.status);
+        try testing.expect(std.mem.indexOf(u8, r_ovf.body, "context_length_exceeded") != null);
+    }
+
+    // 7. Parser-level checks: vocab_size==0 rejects logit_bias & enforces MAX_TOP_K_FALLBACK
+    {
+        var pa = std.heap.ArenaAllocator.init(gpa);
+        defer pa.deinit();
+        const res = try qs.openai.parseCompletionRequest(pa.allocator(), "{\"model\":\"m\",\"prompt\":\"a\",\"logit_bias\":{\"1\":1.0}}", "m", 0, .{});
+        try testing.expect(res == .err);
+        try testing.expectEqual(std.http.Status.bad_request, res.err.status);
+
+        const res_tk = try qs.openai.parseCompletionRequest(pa.allocator(), "{\"model\":\"m\",\"prompt\":\"a\",\"top_k\":1000001}", "m", 0, .{});
+        try testing.expect(res_tk == .err);
+        try testing.expectEqual(std.http.Status.bad_request, res_tk.err.status);
+    }
+
+    // 8. context_window == 0 enforces MAX_UNBOUNDED_TOKENS on HTTP /v1/completions
+    {
+        var fake0: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal, .context_window = 0, .vocab_size = 512 };
+        const prev = g_fake_state;
+        g_fake_state = &fake0;
+        defer g_fake_state = prev;
+
+        var host0 = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "ctx0-model" }, 1700000000, null);
+        defer host0.close();
+        var tok0 = try qs.Tokenizer.init(&host0);
+        defer tok0.deinit();
+        var srv0 = try qs.HttpServer.bind(gpa, io, &host0, &tok0, .{ .host = "127.0.0.1", .port = 0 });
+        const port0 = srv0.boundPort();
+        const t0 = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv0});
+        defer {
+            srv0.stop();
+            t0.join();
+            srv0.deinit();
+        }
+        var r_big = try sendRawHttp(gpa, io, port0, "POST", "/v1/completions", "{\"model\":\"ctx0-model\",\"prompt\":\"a\",\"max_tokens\":2000000}", null);
+        defer r_big.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_big.status);
+        try testing.expect(std.mem.indexOf(u8, r_big.body, "context_length_exceeded") != null);
+    }
+}
+
+fn fakeRender(e: *anyopaque, chat_json: qe.Str, out: [*]u32, cap: usize) callconv(.c) usize {
+    const st: *FakeEngineState = @ptrCast(@alignCast(e));
+    const slice = qe.items(u8, chat_json);
+
+    // Record the exact JSON delivered to `Engine.render` under mutex.
+    st.mu.lockUncancelable(st.io);
+    if (st.last_render_json) |prev| st.gpa.free(prev);
+    st.last_render_json = st.gpa.dupe(u8, slice) catch null;
+    st.mu.unlock(st.io);
+
+    // Strictly validate the `Engine.render` ABI contract:
+    // {"messages":[{"role":"...","content":"..."|null,...},...],"add_generation_prompt":true,"tools"?:...,"chat_template_kwargs"?:...}
+    // Reject raw request fields or un-normalized text-part arrays.
+    var arena_state = std.heap.ArenaAllocator.init(st.gpa);
+    defer arena_state.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, arena_state.allocator(), slice, .{}) catch return 0;
+    const root = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return 0,
+    };
+    const agp = root.get("add_generation_prompt") orelse return 0;
+    if (agp != .bool or !agp.bool) return 0;
+    const forbidden_keys = [_][]const u8{
+        "model",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "max_tokens",
+        "max_completion_tokens",
+        "stream",
+        "logit_bias",
+        "seed",
+        "stop",
+        "logprobs",
+    };
+    for (forbidden_keys) |k| {
+        if (root.contains(k)) return 0;
+    }
+    const msgs = root.get("messages") orelse return 0;
+    const arr = switch (msgs) {
+        .array => |a| a,
+        else => return 0,
+    };
+    if (arr.items.len == 0) return 0;
+    for (arr.items) |m| {
+        const mobj = switch (m) {
+            .object => |o| o,
+            else => return 0,
+        };
+        const role = mobj.get("role") orelse return 0;
+        if (role != .string or role.string.len == 0) return 0;
+        const content = mobj.get("content") orelse return 0;
+        if (content != .string and content != .null) return 0;
+    }
+
+    if (std.mem.indexOf(u8, slice, "__FAIL_RENDER__") != null) return 0;
+    if (std.mem.indexOf(u8, slice, "__OVERFLOW_RENDER__") != null) return 70_000;
+    const toks = [_]u32{ 10, 20, 30 };
+    if (cap < toks.len) return toks.len;
+    @memcpy(out[0..toks.len], &toks);
+    return toks.len;
+}
+
+const fake_engine_table_with_render: qe.Engine = blk: {
+    var t = fake_engine_table;
+    t.render = fakeRender;
+    break :blk t;
+};
+
+test "http: /v1/chat/completions delegates to Caps.owns_template (normalized render JSON, sampling, SSE, non-streaming stop/overflow/fail, 501 fail-closed)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // 1. Caps.owns_template == false fails closed with 501 template_engine_unavailable.
+    {
+        var fake_no_tmpl: FakeEngineState = .{
+            .gpa = gpa,
+            .io = io,
+            .mode = .normal,
+            .caps = .{ .owns_tokenizer = true, .owns_template = false },
+        };
+        g_fake_state = &fake_no_tmpl;
+        defer g_fake_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "no-tmpl-model",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = try qs.Tokenizer.init(&host);
+        defer tok.deinit();
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"no-tmpl-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 501), r.status);
+        try testing.expect(std.mem.indexOf(u8, r.body, "template_engine_unavailable") != null);
+    }
+
+    // 2. Caps.owns_template == true with render hook serves full OpenAI /v1/chat/completions.
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .normal,
+        .context_window = 128,
+        .vocab_size = 512,
+        .caps = .{
+            .penalties = true,
+            .logit_bias = true,
+            .logprobs = true,
+            .owns_tokenizer = true,
+            .owns_template = true,
+        },
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table_with_render, .{
+        .model_dir = "m",
+        .served_model_name = "chat-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // 2a. Non-streaming chat completion: asserts normalized render JSON (joined text-part array,
+    // defaulted empty content, add_generation_prompt, tools, chat_template_kwargs, no raw request fields),
+    // max_completion_tokens precedence over max_tokens, and ALL forwarded sampling parameters.
+    {
+        const req_json =
+            \\{"model":"chat-model","messages":[{"role":"user","content":[{"type":"text","text":"Hi"},{"type":"text","text":" there"}]},{"role":"assistant"}],"tools":[{"type":"function","function":{"name":"ping"}}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":50,"max_completion_tokens":10,"temperature":0.4,"top_p":0.85,"top_k":32,"min_p":0.05,"presence_penalty":0.3,"frequency_penalty":-0.2,"repetition_penalty":1.15,"logit_bias":{"65":1.5},"seed":18446744073709551615,"logprobs":true,"top_logprobs":3}
+        ;
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_json, null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"object\":\"chat.completion\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"role\":\"assistant\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"content\":\"Hello, world!\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"prompt_tokens\":3") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"completion_tokens\":4") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[{\"token\":\"Hello\"") != null);
+
+        // Verify normalized JSON passed to `Engine.render`
+        fake.mu.lockUncancelable(io);
+        defer fake.mu.unlock(io);
+        const render_json = fake.last_render_json orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"add_generation_prompt\":true") != null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"content\":\"Hi there\"") != null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"content\":\"\"") != null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"tools\":[{\"type\":\"function\"") != null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"chat_template_kwargs\":{\"enable_thinking\":false}") != null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"temperature\"") == null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"max_tokens\"") == null);
+        try testing.expect(std.mem.indexOf(u8, render_json, "\"logit_bias\"") == null);
+
+        // Verify max_completion_tokens precedence & ALL sampling parameters forwarded to `qe.Request`
+        try testing.expectEqual(@as(u32, 10), fake.last_max_tokens);
+        try testing.expectApproxEqAbs(@as(f32, 0.4), fake.last_temp, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 0.85), fake.last_top_p, 1e-5);
+        try testing.expectEqual(@as(u32, 32), fake.last_top_k);
+        try testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
+        try testing.expect(fake.last_seeded);
+        try testing.expectEqual(std.math.maxInt(u64), fake.last_seed);
+        try testing.expectApproxEqAbs(@as(f32, 0.3), fake.last_pres_penalty, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, -0.2), fake.last_freq_penalty, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 1.15), fake.last_repeat_penalty, 1e-5);
+        try testing.expectEqual(@as(usize, 1), fake.last_bias_count);
+        try testing.expectEqual(@as(usize, 1), fake.last_eos_count);
+        try testing.expectEqual(@as(u8, 3), fake.last_logprobs);
+    }
+
+    // 2b. SSE streaming chat completion with initial role delta, logprobs, stream_options.include_usage, [DONE]
+    {
+        const req_json =
+            \\{"model":"chat-model","messages":[{"role":"user","content":"go"}],"stream":true,"stream_options":{"include_usage":true},"logprobs":true,"top_logprobs":1}
+        ;
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_json, null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expect(containsIgnoreCase(r.headers, "text/event-stream"));
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"object\":\"chat.completion.chunk\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"delta\":{\"role\":\"assistant\",\"content\":\"\"}") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"content\":\"Hello\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}") != null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
+    }
+
+    // 2c. Stop sequence halts BOTH SSE AND non-streaming chat cleanly, omits tail, and cancels engine
+    fake.mode = .stop_seq;
+    {
+        const cancel_before_sse = fake.running_cancel_observed.load(.acquire);
+        const req_sse =
+            \\{"model":"chat-model","messages":[{"role":"user","content":"go"}],"stream":true,"stop":["END"]}
+        ;
+        var r_sse = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_sse, null);
+        defer r_sse.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r_sse.status);
+        try testing.expect(std.mem.indexOf(u8, r_sse.body, "Hello") != null);
+        try testing.expect(std.mem.indexOf(u8, r_sse.body, "END") == null);
+        try testing.expect(std.mem.indexOf(u8, r_sse.body, "TAIL") == null);
+        try testing.expect(std.mem.indexOf(u8, r_sse.body, "\"finish_reason\":\"stop\"") != null);
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before_sse);
+
+        const cancel_before_ns = fake.running_cancel_observed.load(.acquire);
+        const req_ns =
+            \\{"model":"chat-model","messages":[{"role":"user","content":"go"}],"stream":false,"stop":["END"]}
+        ;
+        var r_ns = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_ns, null);
+        defer r_ns.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r_ns.status);
+        try testing.expect(std.mem.indexOf(u8, r_ns.body, "\"content\":\"Hello, \"") != null);
+        try testing.expect(std.mem.indexOf(u8, r_ns.body, "END") == null);
+        try testing.expect(std.mem.indexOf(u8, r_ns.body, "TAIL") == null);
+        try testing.expect(std.mem.indexOf(u8, r_ns.body, "\"finish_reason\":\"stop\"") != null);
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before_ns);
+    }
+
+    // 2d. Ring overflow fails closed: non-streaming -> 500 stream_overflow, SSE -> finish_reason:"error"
+    fake.mode = .overflow_burst;
+    {
+        var r_ovf_ns = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}", null);
+        defer r_ovf_ns.deinit(gpa);
+        try testing.expectEqual(@as(u16, 500), r_ovf_ns.status);
+        try testing.expect(std.mem.indexOf(u8, r_ovf_ns.body, "stream_overflow") != null);
+
+        var r_ovf_sse = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"stream\":true}", null);
+        defer r_ovf_sse.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r_ovf_sse.status);
+        try testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "\"finish_reason\":\"error\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "\"finish_reason\":\"stop\"") == null);
+        try testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "data: [DONE]\n\n") != null);
+    }
+
+    // 2e. Midstream engine failure fails closed: non-streaming -> 500 engine_failed
+    fake.mode = .fail_midstream;
+    {
+        var r_fail = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}", null);
+        defer r_fail.deinit(gpa);
+        try testing.expectEqual(@as(u16, 500), r_fail.status);
+        try testing.expect(std.mem.indexOf(u8, r_fail.body, "engine_failed") != null);
+    }
+
+    // 2f. Validation & fail-closed error paths
+    fake.mode = .normal;
+    {
+        // Multimodal content part rejected with 400 unsupported_content_part
+        var r1 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.com/a.png\"}}]}]}", null);
+        defer r1.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r1.status);
+        try testing.expect(std.mem.indexOf(u8, r1.body, "unsupported_content_part") != null);
+
+        // top_logprobs without logprobs:true -> 400
+        var r2 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_logprobs\":2}", null);
+        defer r2.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r2.status);
+
+        // Shared parameter bounds match /v1/completions (top_k > vocab_size, repetition_penalty > 100)
+        var r_tk = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_k\":513}", null);
+        defer r_tk.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_tk.status);
+
+        var r_rp = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"repetition_penalty\":100.5}", null);
+        defer r_rp.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r_rp.status);
+
+        // Engine render returning 0 tokens -> 400
+        var r3 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"__FAIL_RENDER__\"}]}", null);
+        defer r3.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r3.status);
+
+        // Engine render overflowing max token cap -> 400 context_length_exceeded
+        var r4 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"__OVERFLOW_RENDER__\"}]}", null);
+        defer r4.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r4.status);
+        try testing.expect(std.mem.indexOf(u8, r4.body, "context_length_exceeded") != null);
+
+        // Structured response_format -> 400 unsupported_capability
+        var r5 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":{\"type\":\"json_object\"}}", null);
+        defer r5.deinit(gpa);
+        try testing.expectEqual(@as(u16, 400), r5.status);
+        try testing.expect(std.mem.indexOf(u8, r5.body, "unsupported_capability") != null);
+    }
+}
+
+test "stop: collectNonStreaming and drainStream cancel and drain engine before ActiveGeneration.deinit" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .stop_seq,
+        .context_window = 128,
+        .vocab_size = 512,
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 1700000000, null);
+    defer host.close();
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    const prompt = [_]u32{ 10, 20 };
+    const stops = [_][]const u8{"END"};
+
+    // 1. collectNonStreaming must cancel and drain while `gen` is still alive (before `gen.deinit()`).
+    {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+
+        const before_cancel = fake.running_cancel_observed.load(.acquire);
+        const before_fin = fake.finished_count.load(.acquire);
+
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0)) {
+            .ok => |g| g,
+            .err => return error.TestUnexpectedResult,
+        };
+        defer gen.deinit();
+
+        const collected = switch (qs.openai.collectNonStreaming(arena_state.allocator(), &gen, &tok, &stops, "")) {
+            .ok => |c| c,
+            .err => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqualStrings("Hello, ", collected.text);
+        try testing.expectEqualStrings("stop", collected.finish_reason);
+        // Assert cancel+drain already completed BEFORE `gen.deinit()` runs.
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
+        try testing.expect(fake.finished_count.load(.acquire) > before_fin);
+    }
+
+    // 2. drainStream must cancel and drain while `gen` is still alive (before `gen.deinit()`).
+    {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        var emitted: std.ArrayList(u8) = .empty;
+        const SinkEmitter = struct {
+            arena: Allocator,
+            buf: *std.ArrayList(u8),
+            pub fn emit(self: @This(), text: []const u8, _: ?qs.stream_bridge.LogprobSnapshot, _: usize) !void {
+                try self.buf.appendSlice(self.arena, text);
+            }
+        };
+
+        const before_cancel = fake.running_cancel_observed.load(.acquire);
+        const before_fin = fake.finished_count.load(.acquire);
+
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0)) {
+            .ok => |g| g,
+            .err => return error.TestUnexpectedResult,
+        };
+        defer gen.deinit();
+
+        const summary = try qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &stops, 0, SinkEmitter{
+            .arena = arena_state.allocator(),
+            .buf = &emitted,
+        });
+        try testing.expectEqualStrings("Hello, ", emitted.items);
+        try testing.expectEqualStrings("stop", summary.finish_reason);
+        // Assert cancel+drain already completed BEFORE `gen.deinit()` runs.
+        try testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
+        try testing.expect(fake.finished_count.load(.acquire) > before_fin);
+    }
+}
+
+test "http: SSE client disconnect cancels active generation on /v1/completions and /v1/chat/completions" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .disconnect_stream,
+        .context_window = 128,
+        .vocab_size = 512,
+        .caps = .{
+            .owns_tokenizer = true,
+            .owns_template = true,
+        },
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table_with_render, .{
+        .model_dir = "m",
+        .served_model_name = "dc-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const cases = [_]struct { path: []const u8, body: []const u8 }{
+        .{ .path = "/v1/completions", .body = "{\"model\":\"dc-model\",\"prompt\":\"go\",\"stream\":true}" },
+        .{ .path = "/v1/chat/completions", .body = "{\"model\":\"dc-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"stream\":true}" },
+    };
+
+    for (cases) |c| {
+        const before_cancel = fake.running_cancel_observed.load(.acquire);
+        const before_fin = fake.finished_count.load(.acquire);
+
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const st = try addr.connect(io, .{ .mode = .stream });
+        var wbuf: [1024]u8 = undefined;
+        var sw = st.writer(io, &wbuf);
+        try sw.interface.print(
+            "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ c.path, port, c.body.len, c.body },
+        );
+        try sw.interface.flush();
+
+        // Read headers + initial SSE chunk, then abruptly drop the client connection mid-stream.
+        var rbuf: [1024]u8 = undefined;
+        var sr = st.reader(io, &rbuf);
+        var chunk: [256]u8 = undefined;
+        const n = try sr.interface.readSliceShort(&chunk);
+        try testing.expect(n > 0);
+        st.close(io);
+
+        // Wait bounded time for the server to detect disconnect, cancel the engine, and drain `finished`.
+        var observed = false;
+        for (0..400) |_| {
+            if (fake.running_cancel_observed.load(.acquire) > before_cancel and
+                fake.finished_count.load(.acquire) > before_fin)
+            {
+                observed = true;
+                break;
+            }
+            io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        }
+        try testing.expect(observed);
+    }
+}
+
+test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds, do_sample=false, and HTTP defaults/override" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // 1. CLI flag parsing (accepted + duplicate rejected)
+    {
+        const args_ok = [_][]const u8{ "--model", "/tmp/m", "--use-generation-config" };
+        const parsed = try qs.cli.parseArgs(&args_ok);
+        try testing.expect(parsed.use_generation_config);
+
+        const args_dup = [_][]const u8{ "--model", "/tmp/m", "--use-generation-config", "--use-generation-config" };
+        try testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&args_dup));
+    }
+
+    // 2. Pure parser: do_sample=false forces temperature=0.0; invalid values fail closed & report field name;
+    // startup capability check refuses non-neutral penalties when engine lacks Caps.penalties.
+    {
+        var pa = std.heap.ArenaAllocator.init(gpa);
+        defer pa.deinit();
+
+        var bad_param: ?[]const u8 = null;
+        const greedy = try qs.openai.parseGenerationConfigJson(
+            pa.allocator(),
+            "{\"do_sample\":false,\"temperature\":0.7,\"top_p\":0.9,\"bos_token_id\":1}",
+            512,
+            &bad_param,
+        );
+        try testing.expectApproxEqAbs(@as(f32, 0.0), greedy.temperature, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 0.9), greedy.top_p, 1e-6);
+        try testing.expect(bad_param == null);
+
+        try testing.expectError(error.InvalidJson, qs.openai.parseGenerationConfigJson(pa.allocator(), "{not-json", 512, &bad_param));
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"temperature\":-0.1}", 512, &bad_param));
+        try testing.expectEqualStrings("temperature", bad_param.?);
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"top_k\":513}", 512, &bad_param));
+        try testing.expectEqualStrings("top_k", bad_param.?);
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"repetition_penalty\":101.0}", 512, &bad_param));
+        try testing.expectEqualStrings("repetition_penalty", bad_param.?);
+        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"do_sample\":\"yes\"}", 512, &bad_param));
+        try testing.expectEqualStrings("do_sample", bad_param.?);
+
+        // Capability check against engine Caps
+        try testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .repetition_penalty = 1.1 }) != null);
+        try testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = true }, .{ .repetition_penalty = 1.1 }) == null);
+    }
+
+    // 3. fsopen loader from temp model directory (valid, missing, symlink, dangling symlink)
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(dir_path);
+
+    // Missing generation_config.json fails closed.
+    try testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512, null));
+
+    // Symlinked generation_config.json (as in HuggingFace Hub snapshot caches) loads cleanly,
+    // while a dangling symlink fails closed.
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_gen.json", .data = "{\"temperature\":0.5}\n" });
+    try tmp.dir.symLink(io, "real_gen.json", "generation_config.json", .{});
+    const sym_defaults = try qs.openai.loadGenerationConfig(gpa, dir_path, 512, null);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), sym_defaults.temperature, 1e-5);
+    try tmp.dir.deleteFile(io, "generation_config.json");
+
+    try tmp.dir.symLink(io, "does_not_exist.json", "generation_config.json", .{});
+    try testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512, null));
+    try tmp.dir.deleteFile(io, "generation_config.json");
+
+    // Regular generation_config.json loads cleanly and applies to both /v1/completions and /v1/chat/completions.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "generation_config.json",
+        .data =
+        \\{"do_sample":true,"temperature":0.6,"top_p":0.9,"top_k":40,"min_p":0.05,"repetition_penalty":1.1,"presence_penalty":0.2,"frequency_penalty":-0.1,"eos_token_id":2}
+        ,
+    });
+    const loaded_defaults = try qs.openai.loadGenerationConfig(gpa, dir_path, 512, null);
+    try testing.expectApproxEqAbs(@as(f32, 0.6), loaded_defaults.temperature, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.9), loaded_defaults.top_p, 1e-5);
+    try testing.expectEqual(@as(u32, 40), loaded_defaults.top_k);
+    try testing.expectApproxEqAbs(@as(f32, 0.05), loaded_defaults.min_p, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.1), loaded_defaults.repetition_penalty, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.2), loaded_defaults.presence_penalty, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, -0.1), loaded_defaults.frequency_penalty, 1e-5);
+
+    // 4. HTTP server with sampling_defaults: omitted fields inherit defaults, explicit fields override.
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .normal,
+        .context_window = 128,
+        .vocab_size = 512,
+        .caps = .{
+            .penalties = true,
+            .owns_tokenizer = true,
+            .owns_template = true,
+        },
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table_with_render, .{
+        .model_dir = dir_path,
+        .served_model_name = "gc-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .sampling_defaults = loaded_defaults,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    // /v1/completions inherits defaults when omitted
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gc-model\",\"prompt\":\"hi\"}", null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expectApproxEqAbs(@as(f32, 0.6), fake.last_temp, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 0.9), fake.last_top_p, 1e-5);
+        try testing.expectEqual(@as(u32, 40), fake.last_top_k);
+        try testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 1.1), fake.last_repeat_penalty, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 0.2), fake.last_pres_penalty, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, -0.1), fake.last_freq_penalty, 1e-5);
+    }
+
+    // /v1/chat/completions overrides explicit fields while preserving remaining defaults
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"gc-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.25,\"top_k\":8}", null);
+        defer r.deinit(gpa);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expectApproxEqAbs(@as(f32, 0.25), fake.last_temp, 1e-5);
+        try testing.expectEqual(@as(u32, 8), fake.last_top_k);
+        try testing.expectApproxEqAbs(@as(f32, 0.9), fake.last_top_p, 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
+    }
+}
+
+test "Q05 + engine_host: openDynamic copies verdict.why into host memory, preflights with checkLoadable, and never dlcloses" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return;
+
+    const cc_helper = struct {
+        fn compileFakeEngineDylib(
+            allocator: Allocator,
+            tmp: *std.testing.TmpDir,
+            root: []const u8,
+            src_rel: []const u8,
+            out_rel: []const u8,
+            c_src: []const u8,
+        ) ![]u8 {
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = src_rel, .data = c_src });
+            const src_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, src_rel });
+            defer allocator.free(src_path);
+            const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, out_rel });
+            errdefer allocator.free(out_path);
+
+            const res = try std.process.run(allocator, std.testing.io, .{
+                .argv = &.{ "cc", "-shared", "-fPIC", "-O2", src_path, "-o", out_path },
+            });
+            defer allocator.free(res.stdout);
+            defer allocator.free(res.stderr);
+            const ok = switch (res.term) {
+                .exited => |code| code == 0,
+                else => false,
+            };
+            if (!ok) {
+                std.debug.print("cc failed compiling {s}:\n{s}\n", .{ src_rel, res.stderr });
+                return error.CompileFailed;
+            }
+            return out_path;
+        }
+    };
+
+    const gpa = testing.allocator;
+    const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "fail_dir");
+    try tmp.dir.createDirPath(std.testing.io, "ok_dir");
+    const fail_dir = try std.fmt.allocPrint(gpa, "{s}/fail_dir", .{root});
+    defer gpa.free(fail_dir);
+    const ok_dir = try std.fmt.allocPrint(gpa, "{s}/ok_dir", .{root});
+    defer gpa.free(ok_dir);
+
+    // 1. Q05: fake engine whose open() fails with verdict.why pointing at plugin static storage
+    //    and whose __attribute__((destructor)) poisons g_why + drops a marker if dlclosed.
+    const fail_src = try std.fmt.allocPrint(gpa,
+        \\#include <stdint.h>
+        \\#include <stdio.h>
+        \\#include <string.h>
+        \\typedef struct {{ const char* ptr; size_t len; }} Str;
+        \\typedef struct {{ uint8_t code; Str why; }} Verdict;
+        \\typedef struct {{ uint32_t size; uint32_t _pad; Str model_dir; }} OpenHead;
+        \\static char g_why[64] = "fake-engine-refused";
+        \\static char g_marker[512] = {{0}};
+        \\static int g_armed = 0;
+        \\static void* fake_open(const void* o_raw, void* info, Verdict* out) {{
+        \\    (void)info;
+        \\    const OpenHead* o = (const OpenHead*)o_raw;
+        \\    if (o && o->model_dir.ptr && o->model_dir.len > 0 && o->model_dir.len < 400) {{
+        \\        char pbuf[512];
+        \\        snprintf(g_marker, sizeof(g_marker), "%.*s/unloaded", (int)o->model_dir.len, o->model_dir.ptr);
+        \\        snprintf(pbuf, sizeof(pbuf), "%.*s/why_addr", (int)o->model_dir.len, o->model_dir.ptr);
+        \\        FILE* f = fopen(pbuf, "w");
+        \\        if (f) {{ fprintf(f, "%llu", (unsigned long long)(uintptr_t)g_why); fclose(f); }}
+        \\        g_armed = 1;
+        \\    }}
+        \\    if (out) {{
+        \\        out->code = 4;
+        \\        out->why.ptr = g_why;
+        \\        out->why.len = strlen(g_why);
+        \\    }}
+        \\    return NULL;
+        \\}}
+        \\static void fake_noop(void) {{}}
+        \\__attribute__((destructor)) static void on_unload(void) {{
+        \\    memset(g_why, 'X', 19);
+        \\    if (g_armed && g_marker[0] != 0) {{
+        \\        FILE* f = fopen(g_marker, "w");
+        \\        if (f) {{ fputs("unloaded", f); fclose(f); }}
+        \\    }}
+        \\}}
+        \\typedef struct {{
+        \\    uint32_t size;
+        \\    uint32_t version;
+        \\    void* slots[24];
+        \\}} FakeEngine;
+        \\const FakeEngine qs_engine_v1 = {{
+        \\    .size = {d}u,
+        \\    .version = {d}u,
+        \\    .slots = {{
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_open,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        NULL,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\    }},
+        \\}};
+    , .{ @sizeOf(qe.Engine), qe.version });
+    defer gpa.free(fail_src);
+
+    const fail_out = try std.fmt.allocPrint(gpa, "libfake_fail_engine{s}", .{suffix});
+    defer gpa.free(fail_out);
+    const fail_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_fail_engine.c", fail_out, fail_src);
+    defer gpa.free(fail_path);
+
+    var verdict: qe.Verdict = .{};
+    try testing.expectError(
+        error.EngineOpenFailed,
+        qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try testing.expectEqualStrings("fake-engine-refused", qe.items(u8, verdict.why));
+    // Verify verdict.why was copied into host memory (not pointing at plugin's g_why).
+    const addr_txt = try tmp.dir.readFileAlloc(std.testing.io, "fail_dir/why_addr", gpa, .limited(64));
+    defer gpa.free(addr_txt);
+    const plugin_why_addr = try std.fmt.parseInt(usize, std.mem.trim(u8, addr_txt, " \t\r\n"), 10);
+    try testing.expect(@intFromPtr(verdict.why.ptr) != plugin_why_addr);
+    // Verify openDynamic did not unload the plugin after running its code.
+    try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "fail_dir/unloaded", .{}));
+
+    // 2. Successful openDynamic + close() must NOT dlclose the plugin (process-lifetime residency)
+    //    and openDynamic must refuse symlinks / @rpath via fsopen.checkLoadable.
+    const ok_src = try std.fmt.allocPrint(gpa,
+        \\#include <stdint.h>
+        \\#include <stdio.h>
+        \\typedef struct {{ const char* ptr; size_t len; }} Str;
+        \\typedef struct {{ uint32_t size; uint32_t _pad; Str model_dir; }} OpenHead;
+        \\static int g_dummy_handle = 1;
+        \\static char g_marker[512] = {{0}};
+        \\static int g_armed = 0;
+        \\static void* fake_open(const void* o_raw, void* info, void* out) {{
+        \\    (void)info; (void)out;
+        \\    const OpenHead* o = (const OpenHead*)o_raw;
+        \\    if (o && o->model_dir.ptr && o->model_dir.len > 0 && o->model_dir.len < 400) {{
+        \\        snprintf(g_marker, sizeof(g_marker), "%.*s/unloaded", (int)o->model_dir.len, o->model_dir.ptr);
+        \\        g_armed = 1;
+        \\    }}
+        \\    return &g_dummy_handle;
+        \\}}
+        \\static void fake_close(void* h) {{ (void)h; }}
+        \\static void fake_noop(void) {{}}
+        \\__attribute__((destructor)) static void on_unload(void) {{
+        \\    if (g_armed && g_marker[0] != 0) {{
+        \\        FILE* f = fopen(g_marker, "w");
+        \\        if (f) {{ fputs("unloaded", f); fclose(f); }}
+        \\    }}
+        \\}}
+        \\typedef struct {{
+        \\    uint32_t size;
+        \\    uint32_t version;
+        \\    void* slots[24];
+        \\}} FakeEngine;
+        \\const FakeEngine qs_engine_v1 = {{
+        \\    .size = {d}u,
+        \\    .version = {d}u,
+        \\    .slots = {{
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_open,
+        \\        (void*)fake_close,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\        NULL,
+        \\        (void*)fake_noop,
+        \\        (void*)fake_noop,
+        \\    }},
+        \\}};
+    , .{ @sizeOf(qe.Engine), qe.version });
+    defer gpa.free(ok_src);
+
+    const ok_out = try std.fmt.allocPrint(gpa, "libfake_ok_engine{s}", .{suffix});
+    defer gpa.free(ok_out);
+    const ok_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_ok_engine.c", ok_out, ok_src);
+    defer gpa.free(ok_path);
+
+    // fsopen.checkLoadable preflight must refuse FIFOs (non-blocking), directories, @rpath, and
+    // bare library names (no '/') with EngineLoadFailed BEFORE dlopen (on unpatched main,
+    // bare "libSystem.B.dylib" reaches dlopen and returns EngineSymbolNotFound instead).
+    const fifo_rel = try std.fmt.allocPrint(gpa, "libfake_fifo{s}", .{suffix});
+    defer gpa.free(fifo_rel);
+    const fifo_path = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ root, fifo_rel }, 0);
+    defer gpa.free(fifo_path);
+    const mkfifo_fn = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    }.mkfifo;
+    try testing.expectEqual(@as(c_int, 0), mkfifo_fn(fifo_path.ptr, 0o600));
+    try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, fifo_path, .{ .model_dir = ok_dir }, 0, null));
+    try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, ok_dir, .{ .model_dir = ok_dir }, 0, null));
+    try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, "@rpath/libfake.dylib", .{ .model_dir = ok_dir }, 0, null));
+    if (builtin.os.tag == .macos) {
+        try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, "libSystem.B.dylib", .{ .model_dir = ok_dir }, 0, null));
+    }
+
+    // Real regular path loads cleanly, and host.close() does NOT unload the library.
+    var host = try qs.EngineHost.openDynamic(gpa, ok_path, .{ .model_dir = ok_dir }, 0, null);
+    host.close();
+    try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "ok_dir/unloaded", .{}));
 }

@@ -107,18 +107,15 @@ fn parseFileEdges(
     allocator: std.mem.Allocator,
     io: std.Io,
     file_path: []const u8,
-    required: bool,
     cache: *std.StringHashMapUnmanaged(FileEdges),
     report: *root.Report,
 ) !?*const FileEdges {
     if (cache.getPtr(file_path)) |existing| return existing;
 
     const raw = std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(walk.MAX_FILE_BYTES)) catch |err| {
-        if (required) {
-            const msg = try std.fmt.allocPrint(allocator, "cannot read resolved graph file: {s}", .{@errorName(err)});
-            defer allocator.free(msg);
-            try report.addFinding(allocator, file_path, 1, 1, "ZC-READ", msg, "");
-        }
+        const msg = try std.fmt.allocPrint(allocator, "cannot read resolved graph file: {s}", .{@errorName(err)});
+        defer allocator.free(msg);
+        try report.addFinding(allocator, file_path, 1, 1, "ZC-READ", msg, "");
         return null;
     };
     defer allocator.free(raw);
@@ -262,8 +259,7 @@ fn checkManifestBytesInto(
     var qi: usize = 0;
     while (qi < queue.items.len) : (qi += 1) {
         const cur = queue.items[qi];
-        const is_seed = qi < core_roots.items.len;
-        const edges = (try parseFileEdges(allocator, io, cur, is_seed, &edge_cache, report)) orelse continue;
+        const edges = (try parseFileEdges(allocator, io, cur, &edge_cache, report)) orelse continue;
         report.files_checked += 1;
         for (edges.non_test.items) |imp| {
             const gop = try core_closure.getOrPut(allocator, imp);
@@ -297,8 +293,7 @@ fn checkManifestBytesInto(
         var ti: usize = 0;
         while (ti < tq.items.len and hit_core == null) : (ti += 1) {
             const cur = tq.items[ti];
-            const is_root = (ti == 0);
-            const edges = (try parseFileEdges(allocator, io, cur, is_root, &edge_cache, report)) orelse continue;
+            const edges = (try parseFileEdges(allocator, io, cur, &edge_cache, report)) orelse continue;
             report.files_checked += 1;
             for (edges.all.items) |imp| {
                 if (core_closure.contains(imp)) {

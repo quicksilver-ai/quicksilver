@@ -427,16 +427,30 @@ rm "$root/rec-cases/recipes/adapters/trap.yaml"
 
 # L4 Repro 2: `--recipe foo/../recipes/r-patch.yaml` with `foo` a symlink into `other/sub`:
 # kernel loads `other/recipes/r-patch.yaml`, so qpk MUST apply `other/recipes/patches/ov.txt`
-# (never lexical `proj/recipes/patches/ov.txt`).
+# (never lexical `proj/recipes/patches/ov.txt`). A decoy `proj/recipes/r-patch.yaml` is also
+# planted so a lexical-collapse mutant would apply the DECOY patch instead of failing with
+# RecipeNotFound, truly exercising the "applied the right patch, not the decoy" assertion.
 mkdir -p "$root/rec-repro2/other/sub" "$root/rec-repro2/other/recipes/patches" \
          "$root/rec-repro2/proj/recipes/patches" "$root/rec-repro2/proj/upstream/src"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$root/rec-repro2/proj/upstream/LICENSE"
 printf 'original\n' > "$root/rec-repro2/proj/upstream/src/value.txt"
 printf 'from-other-kernel-recipe\n' > "$root/rec-repro2/other/recipes/patches/ov.txt"
-printf 'from-proj-decoy\n' > "$root/rec-repro2/proj/recipes/patches/ov.txt"
+printf 'DECOY-from-proj-lexical-collapse\n' > "$root/rec-repro2/proj/recipes/patches/ov.txt"
 cat > "$root/rec-repro2/other/recipes/r-patch.yaml" <<'YAML'
 version: 1
 name: kernel-dir-patch
+target:
+  endpoint: cpu
+overrides:
+  libs:
+    demo:
+      patches:
+        - replace: src/value.txt
+          path: patches/ov.txt
+YAML
+cat > "$root/rec-repro2/proj/recipes/r-patch.yaml" <<'YAML'
+version: 1
+name: lexical-decoy-patch
 target:
   endpoint: cpu
 overrides:
@@ -459,6 +473,11 @@ cd "$root/rec-repro2/proj"
 ln -s ../other/sub foo
 "$qpk" install --endpoint cpu --recipe foo/../recipes/r-patch.yaml
 grep -qx from-other-kernel-recipe .quickpack/libs/demo/src/value.txt
+if grep -q DECOY .quickpack/libs/demo/src/value.txt; then
+  echo "FAIL: decoy patch applied" >&2
+  exit 1
+fi
+grep -q 'recipe: kernel-dir-patch' quickpack.lock
 "$qpk" verify --endpoint cpu --recipe foo/../recipes/r-patch.yaml
 "$qpk" install --frozen --offline --endpoint cpu --recipe foo/../recipes/r-patch.yaml
 
@@ -476,5 +495,16 @@ reject_fast "$qpk" install --endpoint cpu --recipe linked_recipes/r-patch.yaml
 test ! -e .quickpack/libs/demo/src/value.txt
 unlink "$root/rec-repro2/other/recipes/patches"
 mv "$root/rec-repro2/other/recipes/patches.real" "$root/rec-repro2/other/recipes/patches"
+
+# Leaf symlink (`patches/ov.txt -> outside`) beneath typed recipe dir is also rejected fail-closed.
+mv "$root/rec-repro2/other/recipes/patches/ov.txt" "$root/rec-repro2/other/recipes/patches/ov.txt.real"
+ln -s "$root/rec-cases/outside/ov.txt" "$root/rec-repro2/other/recipes/patches/ov.txt"
+for rspec in "linked_recipes/r-patch.yaml" "foo/../recipes/r-patch.yaml"; do
+    rm -rf .quickpack .qpk-history quickpack.lock
+    reject_fast "$qpk" install --endpoint cpu --recipe "$rspec"
+    test ! -e .quickpack/libs/demo/src/value.txt
+done
+unlink "$root/rec-repro2/other/recipes/patches/ov.txt"
+mv "$root/rec-repro2/other/recipes/patches/ov.txt.real" "$root/rec-repro2/other/recipes/patches/ov.txt"
 
 echo "Dependency patch checks passed"

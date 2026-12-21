@@ -1,7 +1,7 @@
 //! Standalone Zig 0.17.1 build for `quickserve`.
 //!
 //! Artifacts:
-//! - `zig build`               -> installs `zig-out/bin/qsr`
+//! - `zig build`               -> installs `zig-out/bin/qsrv`
 //! - `zig build test`          -> runs headless CPU unit + fake-engine HTTP loopback tests
 //! - `zig build tsan-test`     -> runs quickserve tests under ThreadSanitizer
 
@@ -39,6 +39,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quickengine", .module = qe_mod },
             .{ .name = "quickstream", .module = qst_mod },
         },
@@ -56,7 +57,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const exe = b.addExecutable(.{
-        .name = "qsr",
+        .name = "qsrv",
         .root_module = exe_mod,
     });
     b.installArtifact(exe);
@@ -116,6 +117,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .sanitize_thread = true,
         .imports = &.{
+            .{ .name = "fsopen", .module = tsan_fsopen_mod },
             .{ .name = "quickengine", .module = tsan_qe_mod },
             .{ .name = "quickstream", .module = tsan_qst_mod },
         },

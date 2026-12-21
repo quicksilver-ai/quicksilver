@@ -13,6 +13,7 @@
 #include <time.h>
 
 #include "qs_metal.h"
+#include "qd_observe.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -33,19 +34,6 @@ static void set_err_ns(const char* prefix, NSError* err) {
     } else {
         snprintf(g_qs_err, sizeof(g_qs_err), "%s", prefix);
     }
-}
-
-static MTLLanguageVersion detect_metal_version(void) {
-    if (@available(macOS 27, *)) {
-        return (MTLLanguageVersion)((4u << 16) | 1u);
-    }
-    if (@available(macOS 26, *)) {
-        return (MTLLanguageVersion)(4u << 16);
-    }
-    if (@available(macOS 15, *)) {
-        return MTLLanguageVersion3_2;
-    }
-    return MTLLanguageVersion3_1;
 }
 
 QS_HIDDEN const char* qs_metal_last_error(void) {
@@ -71,100 +59,46 @@ QS_HIDDEN void qs_device_release(void* dev) {
     }
 }
 
-QS_HIDDEN uint8_t qs_metal_nax_eligible(uint8_t is_macos_26_2_plus, const char* arch_name) {
-    if (!is_macos_26_2_plus || arch_name == NULL) {
-        return 0;
-    }
-    size_t len = strlen(arch_name);
-    if (len < 3) {
-        return 0;
-    }
-    unsigned char tens_c = (unsigned char)arch_name[len - 3];
-    unsigned char ones_c = (unsigned char)arch_name[len - 2];
-    unsigned char suffix = (unsigned char)arch_name[len - 1];
-    if (tens_c < '0' || tens_c > '9' || ones_c < '0' || ones_c > '9') {
-        return 0;
-    }
-    if (!((suffix >= 'a' && suffix <= 'z') || (suffix >= 'A' && suffix <= 'Z'))) {
-        return 0;
-    }
-    int gen = (int)(tens_c - '0') * 10 + (int)(ones_c - '0');
-    int min_gen = (suffix == 'p') ? 18 : 17;
-    return (gen >= min_gen) ? 1u : 0u;
-}
-
-QS_HIDDEN int qs_device_info(void* dev, QsDeviceInfo* out_info) {
-    if (dev == NULL || out_info == NULL) {
-        set_err("qs_device_info: null argument");
-        return -1;
-    }
-    memset(out_info, 0, sizeof(*out_info));
-    @autoreleasepool {
-        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-        const char* nm = d.name ? d.name.UTF8String : "Apple GPU";
-        snprintf(out_info->name, sizeof(out_info->name), "%s", nm);
-        out_info->max_buffer_length = (uint64_t)d.maxBufferLength;
-        out_info->max_recommended_working_set_size = (uint64_t)d.recommendedMaxWorkingSetSize;
-        out_info->max_threadgroup_memory_length = (uint32_t)d.maxThreadgroupMemoryLength;
-        out_info->max_threads_per_threadgroup = (uint32_t)d.maxThreadsPerThreadgroup.width;
-        out_info->language_version = (uint32_t)detect_metal_version();
-        out_info->has_unified_memory = d.hasUnifiedMemory ? 1 : 0;
-        // Match MLX is_nax_available() (mlx/backend/metal/device.cpp): macOS 26.2+ and
-        // observed MTLDevice.architecture.name generation >= 17 (>= 18 for phone suffix 'p').
-        uint8_t is_macos_26_2_plus = 0;
-        if (@available(macOS 26.2, *)) {
-            is_macos_26_2_plus = 1;
-        }
-        const char* arch_name = NULL;
-        if (@available(macOS 14, *)) {
-            if (d.architecture != nil && d.architecture.name != nil) {
-                arch_name = d.architecture.name.UTF8String;
-            }
-        }
-        out_info->supports_nax = qs_metal_nax_eligible(is_macos_26_2_plus, arch_name);
-        return 0;
-    }
-}
-
 QS_HIDDEN int qs_device_arch_name(void* dev, char* out_buf, size_t cap) {
     if (dev == NULL || out_buf == NULL || cap == 0) {
         set_err("qs_device_arch_name: invalid argument");
         return -1;
     }
-    @autoreleasepool {
-        id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-        const char* nm = (d.name != nil && d.name.UTF8String != NULL) ? d.name.UTF8String : "";
-        const char* arch = "applegpu_unknown";
-        // Match turbonax.machine() keys:
-        // - M5 / M5 Max / M5 Ultra or Apple10 -> "applegpu_g17d"
-        // - M4 -> "applegpu_g16g", M3 -> "applegpu_g15g", M2 -> "applegpu_g14g", M1 -> "applegpu_g13g"
-        // Note: MTLGPUFamilyApple10 == 1010 (cast avoids compile failures on older macOS SDKs).
-        if (strstr(nm, "M5") != NULL || [d supportsFamily:(MTLGPUFamily)1010]) {
-            arch = "applegpu_g17d";
-        } else if (strstr(nm, "M4") != NULL) {
-            arch = "applegpu_g16g";
-        } else if (strstr(nm, "M3") != NULL) {
-            arch = "applegpu_g15g";
-        } else if (strstr(nm, "M2") != NULL) {
-            arch = "applegpu_g14g";
-        } else if (strstr(nm, "M1") != NULL) {
-            arch = "applegpu_g13g";
-        } else if ([d supportsFamily:MTLGPUFamilyApple9]) {
-            arch = "applegpu_g16g";
-        } else if ([d supportsFamily:MTLGPUFamilyApple8]) {
-            arch = "applegpu_g14g";
-        } else if ([d supportsFamily:MTLGPUFamilyApple7]) {
-            arch = "applegpu_g13g";
-        }
-        int n = snprintf(out_buf, cap, "%s", arch);
-        if (n < 0) {
-            out_buf[0] = '\0';
-            set_err("qs_device_arch_name: snprintf failed");
-            return -1;
-        }
-        size_t written = (size_t)n < cap ? (size_t)n : (cap - 1);
-        return (int)written;
+    QdObservation obs;
+    if (qd_observe_device(dev, &obs) != 0) {
+        set_err("qs_device_arch_name: qd_observe_device failed");
+        return -1;
     }
+    const char* nm = obs.name;
+    const char* arch = "applegpu_unknown";
+    // Match turbonax.machine() keys (D7: kept unchanged pending M5 Max A/B):
+    // - M5 / M5 Max / M5 Ultra or Apple10 -> "applegpu_g17d"
+    // - M4 -> "applegpu_g16g", M3 -> "applegpu_g15g", M2 -> "applegpu_g14g", M1 -> "applegpu_g13g"
+    if (strstr(nm, "M5") != NULL || obs.supports_apple10 != 0u) {
+        arch = "applegpu_g17d";
+    } else if (strstr(nm, "M4") != NULL) {
+        arch = "applegpu_g16g";
+    } else if (strstr(nm, "M3") != NULL) {
+        arch = "applegpu_g15g";
+    } else if (strstr(nm, "M2") != NULL) {
+        arch = "applegpu_g14g";
+    } else if (strstr(nm, "M1") != NULL) {
+        arch = "applegpu_g13g";
+    } else if (obs.supports_apple9 != 0u) {
+        arch = "applegpu_g16g";
+    } else if (obs.supports_apple8 != 0u) {
+        arch = "applegpu_g14g";
+    } else if (obs.supports_apple7 != 0u) {
+        arch = "applegpu_g13g";
+    }
+    int n = snprintf(out_buf, cap, "%s", arch);
+    if (n < 0) {
+        out_buf[0] = '\0';
+        set_err("qs_device_arch_name: snprintf failed");
+        return -1;
+    }
+    size_t written = (size_t)n < cap ? (size_t)n : (cap - 1);
+    return (int)written;
 }
 
 // Single-owner residency-set wrapper (#392 R01, #481, #575).
@@ -440,26 +374,6 @@ QS_HIDDEN void qs_queue_commit_residency(void* queue) {
 }
 
 #ifdef QS_ENABLE_TEST_PROBES
-// Probes `MTLDevice` directly (independent of `qs_queue_create`) so tests skip
-// on OSes or GPUs that lack Metal 3 `MTLResidencySet` support (e.g. macOS < 15
-// or Apple Paravirtual Apple5 GPUs) while still failing hard if `qs_queue_create`
-// leaves `QsQueueState.rs == NULL` on supported Metal 3 hardware.
-QS_HIDDEN int qs_device_supports_residency_sets(void* dev) {
-    if (dev == NULL) return -1;
-    if (@available(macOS 15, *)) {
-        @autoreleasepool {
-            id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-            if (![d supportsFamily:MTLGPUFamilyMetal3]) return 0;
-            MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
-            rdesc.initialCapacity = 16;
-            NSError* rerr = nil;
-            id<MTLResidencySet> rset = [d newResidencySetWithDescriptor:rdesc error:&rerr];
-            return (rset != nil) ? 1 : 0;
-        }
-    }
-    return 0;
-}
-
 QS_HIDDEN int qs_queue_residency_stats(
     void* queue,
     uint32_t* out_refs,
@@ -790,16 +704,16 @@ QS_HIDDEN int qs_library_is_precompiled(
     void* dev,
     const char* source,
     size_t source_len,
+    uint32_t lang_ver,
     int math_mode) {
-    if (dev == NULL || source == NULL || source_len == 0) return -1;
-    MTLLanguageVersion lang_ver = detect_metal_version();
+    if (dev == NULL || source == NULL || source_len == 0 || lang_ver == 0) return -1;
     uint8_t src_sha[CC_SHA256_DIGEST_LENGTH];
     compute_source_sha256(source, source_len, src_sha);
     int res = -1;
     pthread_mutex_lock(&g_lib_cache_mu);
     for (int i = 0; i < g_lib_cache_count; ++i) {
         if (g_lib_cache[i].dev == dev &&
-            g_lib_cache[i].lang_ver == (uint32_t)lang_ver &&
+            g_lib_cache[i].lang_ver == lang_ver &&
             g_lib_cache[i].math_mode == (int32_t)math_mode &&
             memcmp(g_lib_cache[i].sha, src_sha, CC_SHA256_DIGEST_LENGTH) == 0) {
             res = g_lib_cache[i].is_precompiled ? 1 : 0;
@@ -816,16 +730,17 @@ QS_HIDDEN void* qs_pipeline_compile(
     const char* source,
     size_t source_len,
     const char* fn_name,
+    uint32_t lang_ver_u32,
     int math_mode,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width) {
-    if (dev == NULL || source == NULL || source_len == 0 || fn_name == NULL) {
+    if (dev == NULL || source == NULL || source_len == 0 || fn_name == NULL || lang_ver_u32 == 0) {
         set_err("qs_pipeline_compile: invalid argument");
         return NULL;
     }
     @autoreleasepool {
         id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
-        MTLLanguageVersion lang_ver = detect_metal_version();
+        MTLLanguageVersion lang_ver = (MTLLanguageVersion)lang_ver_u32;
 
         uint8_t src_sha[CC_SHA256_DIGEST_LENGTH];
         compute_source_sha256(source, source_len, src_sha);
@@ -993,6 +908,12 @@ QS_HIDDEN void* qs_pipeline_compile_metallib(
         }
         return (void*)CFBridgingRetain(pso);
     }
+}
+
+QS_HIDDEN uint32_t qs_pipeline_static_tg_memory_length(void* pso) {
+    if (pso == NULL) return 0u;
+    id<MTLComputePipelineState> p = (__bridge id<MTLComputePipelineState>)pso;
+    return (uint32_t)p.staticThreadgroupMemoryLength;
 }
 
 QS_HIDDEN void qs_pipeline_release(void* pso) {

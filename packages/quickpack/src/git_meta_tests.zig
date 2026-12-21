@@ -599,6 +599,80 @@ test "git-meta #8: adapter shim through cfg -> .git symlink is refused" {
     );
 }
 
+test "adapter shim install reads project dir through patchsrc .field and ignores colliding pkg path" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rel_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(rel_root);
+    const abs_root = try makeAbsTmpPath(alloc, io, &tmp.sub_path);
+    defer alloc.free(abs_root);
+
+    const pkg_colliding_dir = try std.fmt.allocPrint(alloc, "src_pkg/{s}/shims/s.c", .{rel_root});
+    defer alloc.free(pkg_colliding_dir);
+    const pkg_colliding_note = try std.fmt.allocPrint(alloc, "{s}/note.txt", .{pkg_colliding_dir});
+    defer alloc.free(pkg_colliding_note);
+
+    try tmp.dir.createDirPath(io, pkg_colliding_dir);
+    try tmp.dir.createDirPath(io, "shims");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src_pkg/LICENSE", .data = MIT_LICENSE });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src_pkg/lib.c", .data = "int lib_ok(void) { return 0; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = pkg_colliding_note, .data = "unrelated upstream dir\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shims/s.c", .data = "int proj_shim(void) { return 0; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.c", .data = "int secret(void) { return 1; }\n" });
+
+    // Leaf symlink at the project-dir shim path must fail closed with PathEscape.
+    try tmp.dir.symLink(io, "../outside/secret.c", "shims/sym_leaf.c", .{});
+
+    const src_dir = try std.fmt.allocPrint(alloc, "{s}/src_pkg", .{abs_root});
+    defer alloc.free(src_dir);
+    const store_root = try std.fmt.allocPrint(alloc, "{s}/store", .{abs_root});
+    defer alloc.free(store_root);
+    const good_shim_rel = try std.fmt.allocPrint(alloc, "{s}/shims/s.c", .{rel_root});
+    defer alloc.free(good_shim_rel);
+    const bad_leaf_rel = try std.fmt.allocPrint(alloc, "{s}/shims/sym_leaf.c", .{rel_root});
+    defer alloc.free(bad_leaf_rel);
+
+    var dep_ok: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "shim_ok"),
+        .kind = .lib,
+        .source = .path,
+        .path = try alloc.dupe(u8, src_dir),
+        .adapter_overlay = .{
+            .kind = try alloc.dupe(u8, "overlay"),
+            .language = try alloc.dupe(u8, "c"),
+            .shim = try alloc.dupe(u8, good_shim_rel),
+        },
+    };
+    defer dep_ok.deinit(alloc);
+    var res_ok = try fetcher.installDepWithOptions(alloc, io, &dep_ok, "cpu", .{ .store_root = store_root });
+    defer res_ok.deinit(alloc);
+    const copied_shim = try std.fmt.allocPrint(alloc, "{s}/libs/shim_ok/.quickpack-shim/s.c", .{store_root});
+    defer alloc.free(copied_shim);
+    const copied_bytes = try std.Io.Dir.cwd().readFileAlloc(io, copied_shim, alloc, .limited(64 * 1024));
+    defer alloc.free(copied_bytes);
+    try std.testing.expectEqualStrings("int proj_shim(void) { return 0; }\n", copied_bytes);
+
+    var dep_bad: manifest.DepSpec = .{
+        .name = try alloc.dupe(u8, "shim_bad_leaf"),
+        .kind = .lib,
+        .source = .path,
+        .path = try alloc.dupe(u8, src_dir),
+        .adapter_overlay = .{
+            .kind = try alloc.dupe(u8, "overlay"),
+            .language = try alloc.dupe(u8, "c"),
+            .shim = try alloc.dupe(u8, bad_leaf_rel),
+        },
+    };
+    defer dep_bad.deinit(alloc);
+    try std.testing.expectError(
+        fetcher.FetchError.PathEscape,
+        fetcher.installDepWithOptions(alloc, io, &dep_bad, "cpu", .{ .store_root = store_root }),
+    );
+}
+
 test "git-meta #9: build_cmd writing x/.git/objects/lib.dylib is stripped before wiring" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

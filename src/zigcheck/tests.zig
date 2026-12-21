@@ -157,9 +157,9 @@ test "ZC1 test 3: bad escape sequences in string literals and quoted idents fail
     try std.testing.expectEqual(@as(usize, 0), r_ml.findings.items.len);
 }
 
-// ── Test 4: Violation after a `test` block fails; `*_test.zig` skipped while `*_tests.zig` checked ──
+// ── Test 4: Violation after a `test` block fails; `*_test.zig` and `*_tests.zig` are both checked ──
 
-test "ZC1 test 4: violation after a test block fails; *_test.zig skipped while *_tests.zig is checked" {
+test "ZC1 test 4: violation after a test block fails; *_test.zig and *_tests.zig are both checked" {
     const a = std.testing.allocator;
     const rows = [_]zc.Row{.{
         .id = "POST-TEST",
@@ -180,12 +180,11 @@ test "ZC1 test 4: violation after a test block fails; *_test.zig skipped while *
     defer r.deinit(a);
     try expectSingleFinding(&r, "POST-TEST", 5, 9, "afterTest");
 
-    // F6: `*_tests.zig` is NOT exempted when `include_tests = false`; `*_test.zig` IS exempted.
+    // Neither `*_tests.zig` nor `*_test.zig` is exempted by filename; only `test` blocks are skipped.
     var r_tests = try zc.checkSource(a, "src/foo_tests.zig", src, &rows, NO_ALLOW);
     defer r_tests.deinit(a);
     try expectSingleFinding(&r_tests, "POST-TEST", 5, 9, "afterTest");
 
-    // `*_test.zig` is skipped for this rule (with a clean non-test file in scope so ZC-SCOPE doesn't fire).
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -197,7 +196,66 @@ test "ZC1 test 4: violation after a test block fails; *_test.zig skipped while *
 
     var r_test = try zc.checkTree(a, io, tree_path, &rows, NO_ALLOW);
     defer r_test.deinit(a);
-    try std.testing.expectEqual(@as(usize, 0), r_test.findings.items.len);
+    try expectSingleFinding(&r_test, "POST-TEST", 5, 9, "afterTest");
+
+    // A `*_test.zig` whose violation lives strictly inside a `test` block is still skipped when `include_tests = false`.
+    const test_block_only =
+        "test \"inside test block only\" {\n" ++
+        "    _ = @" ++ "cImport({});\n" ++
+        "}\n";
+    var r_block_only = try zc.checkSource(a, "src/only_test.zig", test_block_only, &rows, NO_ALLOW);
+    defer r_block_only.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r_block_only.findings.items.len);
+}
+
+test "zigcheck (#861): src/x_test.zig with extern \"c\" fn dlopen gives PLG-DLOPEN finding" {
+    const a = std.testing.allocator;
+
+    var plg_dlopen: ?zc.Row = null;
+    for (zc.table.rows) |row| {
+        if (std.mem.eql(u8, row.id, "PLG-DLOPEN")) plg_dlopen = row;
+    }
+    var dl_row = plg_dlopen orelse return error.MissingPlgDlopenRow;
+    try std.testing.expect(!dl_row.include_tests);
+    dl_row.allow = &.{};
+    const single = [_]zc.Row{dl_row};
+
+    const bad_test_file =
+        "extern \"c\" fn dlopen([*:0]const u8, c_int) ?*anyopaque;\n" ++
+        "pub fn load() ?*anyopaque { return dlopen(\"x\", 0); }\n";
+    const owner_ok = "const std = @import(\"std\");\npub fn load() ?*anyopaque { return std.c.dlopen(null, .{}); }\n";
+
+    var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st.deinit(a);
+    var rep: zc.Report = .{};
+    defer rep.deinit(a);
+    try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "src/backend/registry.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "src/ext/plugin_registry.zig", owner_ok, &single, NO_ALLOW, &st, &rep);
+    try zc.rules.checkBytes(a, "src/x_test.zig", bad_test_file, &single, NO_ALLOW, &st, &rep);
+    try st.finalize(a, &single, NO_ALLOW, &rep);
+    try std.testing.expect(hasFindingId(&rep, "PLG-DLOPEN"));
+    for (rep.findings.items) |f| {
+        try std.testing.expectEqualStrings("PLG-DLOPEN", f.row_id);
+        try std.testing.expectEqualStrings("src/x_test.zig", f.path);
+    }
+
+    // Code strictly inside a `test` block in `src/x_test.zig` remains skipped when `include_tests = false`.
+    const inside_test_only =
+        "test \"test-only dlopen probe\" {\n" ++
+        "    const std = @import(\"std\");\n" ++
+        "    _ = std.c.dlopen;\n" ++
+        "}\n";
+    var st2 = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st2.deinit(a);
+    var rep2: zc.Report = .{};
+    defer rep2.deinit(a);
+    try zc.rules.checkBytes(a, "src/backend/cuda_api.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
+    try zc.rules.checkBytes(a, "src/backend/registry.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
+    try zc.rules.checkBytes(a, "src/ext/plugin_registry.zig", owner_ok, &single, NO_ALLOW, &st2, &rep2);
+    try zc.rules.checkBytes(a, "src/x_test.zig", inside_test_only, &single, NO_ALLOW, &st2, &rep2);
+    try st2.finalize(a, &single, NO_ALLOW, &rep2);
+    try std.testing.expectEqual(@as(usize, 0), rep2.findings.items.len);
 }
 
 // ── Test 5: Fail-closed self-test (ZC-PARSE, ZC-BYTES, ZC-SYMLINK, ZC-READ, ZC-SCOPE, ZC-STALE) ──
@@ -2978,6 +3036,62 @@ test "MG-1: resolved_graph multi-seed alias closure catches leaf alias_root3, di
         try std.testing.expectEqual(@as(usize, 1), r_nct.findings.items.len);
         try std.testing.expectEqualStrings("MG-1", r_nct.findings.items[0].row_id);
     }
+
+    // 8. #884: unreadable or missing non-seed file imported by either a CORE_ROOT or a
+    //    NON_CORE_ROOT must fail closed with ZC-READ (never skipped silently).
+    {
+        // 8a. Core seed imports a non-seed directory (IsDir) and a missing file (FileNotFound).
+        try tmp.dir.createDirPath(io, "src/unreadable_core_sub.zig");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "src/core_imports_dir.zig",
+            .data = "pub const sub = @import(\"unreadable_core_sub.zig\");\n",
+        });
+        const m_core_dir = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/src/core_imports_dir.zig\n", .{root_abs});
+        defer a.free(m_core_dir);
+        var r_cdir = try zc.resolved_graph.checkManifestBytes(a, io, "core_dir.tsv", m_core_dir);
+        defer r_cdir.deinit(a);
+        try std.testing.expect(hasFindingId(&r_cdir, "ZC-READ"));
+
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "src/core_imports_missing.zig",
+            .data = "pub const sub = @import(\"no_such_core_sub.zig\");\n",
+        });
+        const m_core_miss = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}/src/core_imports_missing.zig\n", .{root_abs});
+        defer a.free(m_core_miss);
+        var r_cmiss = try zc.resolved_graph.checkManifestBytes(a, io, "core_miss.tsv", m_core_miss);
+        defer r_cmiss.deinit(a);
+        try std.testing.expect(hasFindingId(&r_cmiss, "ZC-READ"));
+
+        // 8b. Non-core seed imports a non-seed directory (IsDir) and a missing file (FileNotFound).
+        try tmp.dir.createDirPath(io, "consumer/unreadable_nc_sub.zig");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "consumer/nc_imports_dir.zig",
+            .data = "pub const sub = @import(\"unreadable_nc_sub.zig\");\n",
+        });
+        const m_nc_dir = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}/src/root.zig\nNON_CORE_ROOT\t{s}/consumer/nc_imports_dir.zig\n",
+            .{ root_abs, root_abs },
+        );
+        defer a.free(m_nc_dir);
+        var r_ncdir = try zc.resolved_graph.checkManifestBytes(a, io, "nc_dir.tsv", m_nc_dir);
+        defer r_ncdir.deinit(a);
+        try std.testing.expect(hasFindingId(&r_ncdir, "ZC-READ"));
+
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "consumer/nc_imports_missing.zig",
+            .data = "pub const sub = @import(\"no_such_nc_sub.zig\");\n",
+        });
+        const m_nc_miss = try std.fmt.allocPrint(
+            a,
+            "CORE_ROOT\t{s}/src/root.zig\nNON_CORE_ROOT\t{s}/consumer/nc_imports_missing.zig\n",
+            .{ root_abs, root_abs },
+        );
+        defer a.free(m_nc_miss);
+        var r_ncmiss = try zc.resolved_graph.checkManifestBytes(a, io, "nc_miss.tsv", m_nc_miss);
+        defer r_ncmiss.deinit(a);
+        try std.testing.expect(hasFindingId(&r_ncmiss, "ZC-READ"));
+    }
 }
 
 // ── Test 16: PG-V3 (#531) T7 — PLG-DLOPEN & PLG-METAL-C negative fixtures ─────
@@ -3598,7 +3712,7 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
         .literal_arg => |s| s,
         else => return error.UnexpectedRuleKind,
     };
-    try std.testing.expectEqual(@as(usize, 8), live_spec.callees.len);
+    try std.testing.expectEqual(@as(usize, 9), live_spec.callees.len);
     try std.testing.expectEqual(@as(usize, 1), live_spec.audited_callees.len);
     try std.testing.expectEqualStrings("statFollow", live_spec.audited_callees[0]);
 
@@ -3622,6 +3736,7 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
             \\    try fsopen.checkLoadable(a, "x/lib.so", .{ .source = .walk, .max_bytes = cap });
             \\    try fsopen.checkLoadableInDir(a, d, "lib.so", .{ .source = .walk, .max_bytes = cap });
             \\    try fsopen.replaceFile(a, d, "out", "bytes", fsopen.Policy{ .source = .project, .max_bytes = 0 });
+            \\    try fsopen.replaceFileChunks(a, d, "out2", &.{ "a", "b" }, .{ .source = .project, .max_bytes = 0 });
             \\    _ = try fs.openFile(a, fs.CWD, "q", fs.Policy{ .source = .field, .max_bytes = cap });
             \\    _ = try @import("fsopen").openFile(a, d, "r", .{ .source = .walk, .max_bytes = cap });
             \\    _ = fsopen.iterate(a, d);
@@ -3889,6 +4004,222 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
     }
 }
 
+// ── Test 18: ENV-Z (ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4) V6 fixtures against production table rows ──
+
+fn findTableRow(comptime id: []const u8) zc.Row {
+    return comptime blk: {
+        for (zc.table.rows) |row| {
+            if (std.mem.eql(u8, row.id, id)) break :blk row;
+        }
+        @compileError("missing table.zig row: " ++ id);
+    };
+}
+
+fn checkWithEnvRows(
+    a: std.mem.Allocator,
+    rows: []const zc.Row,
+    rel_path: []const u8,
+    src: []const u8,
+) !zc.Report {
+    var st = try zc.rules.RunState.init(a, rows, NO_ALLOW);
+    defer st.deinit(a);
+    var r: zc.Report = .{};
+    errdefer r.deinit(a);
+    try zc.rules.checkBytes(a, rel_path, src, rows, NO_ALLOW, &st, &r);
+    try st.finalize(a, rows, NO_ALLOW, &r);
+    return r;
+}
+
+test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/lookup/plugin/registry-path bypass outside owners and pass inside owners" {
+    const a = std.testing.allocator;
+    // Strip allowlist entries so fixtures test pure owner enforcement of the production rows.
+    var env1a = findTableRow("ENV-1a");
+    env1a.allow = &.{};
+    var env1b = findTableRow("ENV-1b");
+    env1b.allow = &.{};
+    var env2 = findTableRow("ENV-2");
+    env2.allow = &.{};
+    var env3 = findTableRow("ENV-3");
+    env3.allow = &.{};
+    var env4 = findTableRow("ENV-4");
+    env4.allow = &.{};
+
+    const env1a_only = [_]zc.Row{env1a};
+    const env1b_only = [_]zc.Row{env1b};
+    const env2_only = [_]zc.Row{env2};
+    const env3_only = [_]zc.Row{env3};
+    const env4_only = [_]zc.Row{env4};
+
+    // V6.1: std.c.getenv outside ENV-1a owners (including tools.zig and CLI mains!) -> ENV-1a hit; inside qsenv -> PASS.
+    {
+        const src = "const std = @import(\"std\");\npub fn f() ?[*:0]const u8 { return std.c." ++ "get" ++ "env" ++ "(\"FOO\"); }\n";
+        try expectCleanParse(a, src);
+        var r_bad = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src);
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "ENV-1a"));
+
+        // S1: spawn helper and CLI mains cannot call std.c.getenv either.
+        var r_tools = try checkWithEnvRows(a, &env1a_only, "packages/quickpack/src/tools.zig", src);
+        defer r_tools.deinit(a);
+        try std.testing.expect(hasFindingId(&r_tools, "ENV-1a"));
+
+        var r_qpk_main = try checkWithEnvRows(a, &env1a_only, "packages/quickpack/src/main.zig", src);
+        defer r_qpk_main.deinit(a);
+        try std.testing.expect(hasFindingId(&r_qpk_main, "ENV-1a"));
+
+        var r_ok = try checkWithEnvRows(a, &env1a_only, "packages/qsenv/src/qsenv.zig", src);
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "ENV-1a"));
+    }
+
+    // V6.2: std.posix.getenv outside owners -> ENV-1a hit.
+    {
+        const src = "const std = @import(\"std\");\npub fn f() ?[]const u8 { return std.posix." ++ "get" ++ "env" ++ "(\"FOO\"); }\n";
+        try expectCleanParse(a, src);
+        var r_bad = try checkWithEnvRows(a, &env1a_only, "src/pool.zig", src);
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "ENV-1a"));
+    }
+
+    // V6.3: @field(std.c, "getenv") outside owners -> ENV-1a AND ENV-3 hit.
+    {
+        const src = "const std = @import(\"std\");\npub fn f() ?[*:0]const u8 { return @field(std.c, \"" ++ "get" ++ "env" ++ "\")(\"FOO\"); }\n";
+        try expectCleanParse(a, src);
+        var r1 = try checkWithEnvRows(a, &env1a_only, "src/types.zig", src);
+        defer r1.deinit(a);
+        try std.testing.expect(hasFindingId(&r1, "ENV-1a"));
+
+        var r3 = try checkWithEnvRows(a, &env3_only, "src/types.zig", src);
+        defer r3.deinit(a);
+        try std.testing.expect(hasFindingId(&r3, "ENV-3"));
+    }
+
+    // V6.4: Environ.Map parameter outside ENV-1b owners -> ENV-1b hit; inside qpk main.zig / tools.zig -> PASS.
+    {
+        const src = "const std = @import(\"std\");\npub fn f(m: *const std.process." ++ "Env" ++ "iron" ++ ".Map) void { _ = m; }\n";
+        try expectCleanParse(a, src);
+        var r_bad = try checkWithEnvRows(a, &env1b_only, "packages/quickdevice/src/probe.zig", src);
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "ENV-1b"));
+
+        var r_ok = try checkWithEnvRows(a, &env1b_only, "packages/quickpack/src/main.zig", src);
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "ENV-1b"));
+
+        var r_tools = try checkWithEnvRows(a, &env1b_only, "packages/quickpack/src/tools.zig", src);
+        defer r_tools.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_tools, "ENV-1b"));
+    }
+
+    // V6.5: extern "c" fn setenv (including inside a test block, include_tests=true) -> ENV-1a hit.
+    {
+        const src = "extern \"c\" fn " ++ "set" ++ "env" ++ "(n: [*:0]const u8, v: [*:0]const u8, o: c_int) c_int;\ntest \"t\" { _ = " ++ "set" ++ "env" ++ "(\"A\", \"1\", 1); }\n";
+        try expectCleanParse(a, src);
+        var r_bad = try checkWithEnvRows(a, &env1a_only, "packages/quickdevice/src/tests.zig", src);
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "ENV-1a"));
+    }
+
+    // V6.6: secure_getenv outside owners -> ENV-1a hit.
+    {
+        const src = "extern \"c\" fn " ++ "secure_get" ++ "env" ++ "(n: [*:0]const u8) ?[*:0]const u8;\npub fn f() ?[*:0]const u8 { return " ++ "secure_get" ++ "env" ++ "(\"A\"); }\n";
+        try expectCleanParse(a, src);
+        var r_bad = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src);
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "ENV-1a"));
+    }
+
+    // V6.7: @extern(..., .{ .name = "getenv" }) outside owners -> ENV-1a AND ENV-3 hit.
+    {
+        const src = "pub fn f() *const anyopaque { return @extern(*const anyopaque, .{ .name = \"" ++ "get" ++ "env" ++ "\" }); }\n";
+        try expectCleanParse(a, src);
+        var r1 = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src);
+        defer r1.deinit(a);
+        try std.testing.expect(hasFindingId(&r1, "ENV-1a"));
+
+        var r3 = try checkWithEnvRows(a, &env3_only, "src/ops.zig", src);
+        defer r3.deinit(a);
+        try std.testing.expect(hasFindingId(&r3, "ENV-3"));
+    }
+
+    // V6.8: "getenv" passed to dlsym and "/proc/self/environ" outside owners -> ENV-3 hit; inside qsenv owner -> PASS.
+    {
+        const src_dlsym = "pub fn f(h: anytype) void { _ = h.lookup(usize, \"" ++ "get" ++ "env" ++ "\"); }\n";
+        try expectCleanParse(a, src_dlsym);
+        var r_dlsym = try checkWithEnvRows(a, &env3_only, "src/ops.zig", src_dlsym);
+        defer r_dlsym.deinit(a);
+        try std.testing.expect(hasFindingId(&r_dlsym, "ENV-3"));
+
+        var r_owner = try checkWithEnvRows(a, &env3_only, "packages/qsenv/src/qsenv.zig", src_dlsym);
+        defer r_owner.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_owner, "ENV-3"));
+
+        const src_proc = "pub const p = \"/proc/self/" ++ "env" ++ "iron" ++ "\";\n";
+        try expectCleanParse(a, src_proc);
+        var r_proc = try checkWithEnvRows(a, &env3_only, "packages/quickdevice/src/probe.zig", src_proc);
+        defer r_proc.deinit(a);
+        try std.testing.expect(hasFindingId(&r_proc, "ENV-3"));
+    }
+
+    // V6.9: qsenv forbidden in src/backend/ and packages/backends/, allowed in src/config.zig.
+    {
+        const src_qsenv = "const e = @import(\"" ++ "qs" ++ "env" ++ "\");\npub fn f() void { _ = e; }\n";
+        try expectCleanParse(a, src_qsenv);
+        var r_be = try checkWithEnvRows(a, &env2_only, "src/backend/metal.zig", src_qsenv);
+        defer r_be.deinit(a);
+        try std.testing.expect(hasFindingId(&r_be, "ENV-2"));
+
+        var r_pkg_be = try checkWithEnvRows(a, &env2_only, "packages/backends/cuda/src/root.zig", src_qsenv);
+        defer r_pkg_be.deinit(a);
+        try std.testing.expect(hasFindingId(&r_pkg_be, "ENV-2"));
+
+        var r_cfg = try checkWithEnvRows(a, &env2_only, "src/config.zig", src_qsenv);
+        defer r_cfg.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_cfg, "ENV-2"));
+    }
+
+    // V6.10 (ENV-4): setBackendSearchPath and g_backend_search_path forbidden everywhere in src/.
+    {
+        const src_setter = "pub fn f(r: anytype) void { r." ++ "setBackend" ++ "SearchPath" ++ "(null); }\n";
+        try expectCleanParse(a, src_setter);
+        var r_reg = try checkWithEnvRows(a, &env4_only, "src/backend/registry.zig", src_setter);
+        defer r_reg.deinit(a);
+        try std.testing.expect(hasFindingId(&r_reg, "ENV-4"));
+
+        const src_global = "var " ++ "g_backend_" ++ "search_path" ++ ": ?[]const u8 = null;\npub fn f() ?[]const u8 { return " ++ "g_backend_" ++ "search_path" ++ "; }\n";
+        try expectCleanParse(a, src_global);
+        var r_cfg_g = try checkWithEnvRows(a, &env4_only, "src/config.zig", src_global);
+        defer r_cfg_g.deinit(a);
+        try std.testing.expect(hasFindingId(&r_cfg_g, "ENV-4"));
+
+        const src_clean = "pub fn f(c: anytype) !?[]const u8 { return c.backendSearchPath(); }\n";
+        try expectCleanParse(a, src_clean);
+        var r_ok = try checkWithEnvRows(a, &env4_only, "src/backend/registry.zig", src_clean);
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "ENV-4"));
+    }
+
+    // V6.11 (ENV-1a): Zig 0.17 std.Io.Threaded.environString and std.process.Environ.getPosix
+    // forbidden outside ENV-1a owners (e.g. quickpack runner.zig) and allowed inside qsenv.
+    {
+        const src_io_env = "const std = @import(\"std\");\npub fn f() ?[:0]const u8 { return std.Io.Threaded.global_single_threaded." ++ "env" ++ "ironString" ++ "(\"HOME\"); }\n";
+        try expectCleanParse(a, src_io_env);
+        var r_runner = try checkWithEnvRows(a, &env1a_only, "packages/quickpack/src/runner.zig", src_io_env);
+        defer r_runner.deinit(a);
+        try std.testing.expect(hasFindingId(&r_runner, "ENV-1a"));
+
+        var r_qsenv = try checkWithEnvRows(a, &env1a_only, "packages/qsenv/src/qsenv.zig", src_io_env);
+        defer r_qsenv.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_qsenv, "ENV-1a"));
+
+        const src_get_posix = "pub fn f(e: anytype) ?[:0]const u8 { return e." ++ "get" ++ "Posix" ++ "(\"HOME\"); }\n";
+        try expectCleanParse(a, src_get_posix);
+        var r_posix = try checkWithEnvRows(a, &env1a_only, "src/ops.zig", src_get_posix);
+        defer r_posix.deinit(a);
+        try std.testing.expect(hasFindingId(&r_posix, "ENV-1a"));
+    }
+}
+
 test "live row QPK-BOUNDARY-1: strings_only_in_owners confines RESERVED_KEYS literals to declaration.zig" {
     const a = std.testing.allocator;
     var row_opt: ?zc.Row = null;
@@ -3916,4 +4247,58 @@ test "live row QPK-BOUNDARY-1: strings_only_in_owners confines RESERVED_KEYS lit
     );
     try st.finalize(a, &single, NO_ALLOW, &r);
     try expectSingleFinding(&r, "QPK-BOUNDARY-1", 1, 34, "bad");
+}
+
+test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to declared owners (runner.zig excluded)" {
+    const a = std.testing.allocator;
+    const cap1 = findLiveRow("CAP-1") orelse return error.MissingCap1Row;
+    const cap2 = findLiveRow("CAP-2") orelse return error.MissingCap2Row;
+
+    // CAP-1: packages/quickpack/src/runner.zig is NOT an owner (avoids clash with QPK-2/QPK-3).
+    {
+        const single = [_]zc.Row{cap1};
+        var r_bad = try zc.checkSource(
+            a,
+            "packages/quickpack/src/runner.zig",
+            "pub fn bad(c: anytype, o: anytype) bool { return c.naxEligible(o); }\n",
+            &single,
+            NO_ALLOW,
+        );
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "CAP-1"));
+
+        var r_ok = try zc.checkSource(
+            a,
+            "packages/quickdevice/src/probe.zig",
+            "pub fn ok(c: anytype, o: anytype) bool { return c.naxEligible(o); }\n",
+            &single,
+            NO_ALLOW,
+        );
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "CAP-1"));
+    }
+
+    // CAP-2: random core files cannot call qd_observe / observeDevice directly.
+    {
+        const single = [_]zc.Row{cap2};
+        var r_bad = try zc.checkSource(
+            a,
+            "src/device.zig",
+            "pub fn bad(o: anytype, d: *anyopaque) void { _ = o.observeDevice(d); }\n",
+            &single,
+            NO_ALLOW,
+        );
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "CAP-2"));
+
+        var r_ok = try zc.checkSource(
+            a,
+            "src/backend/metal.zig",
+            "pub fn ok(o: anytype, d: *anyopaque) void { _ = o.observeDevice(d); }\n",
+            &single,
+            NO_ALLOW,
+        );
+        defer r_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_ok, "CAP-2"));
+    }
 }

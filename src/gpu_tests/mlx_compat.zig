@@ -106,6 +106,29 @@ fn expectQuantRefused(err_buf: []u8, call: anytype, args: anytype) !void {
     try std.testing.expect(msg.len > 0);
 }
 
+test "gpu: concatenate's result dtype is stock's promote_types on every pair of stored dtypes" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const zeros: [8]u8 = @splat(0);
+    const shape = [_]c_int{1};
+    for (std.enums.values(qs.ext.DType)) |a| for (std.enums.values(qs.ext.DType)) |b| {
+        const parts = [_]m.mlx_array{
+            m.mlx_array_new_data(@ptrCast(&zeros), &shape, 1, m.fromQsDType(a)),
+            m.mlx_array_new_data(@ptrCast(&zeros), &shape, 1, m.fromQsDType(b)),
+        };
+        defer for (parts) |p| {
+            _ = m.mlx_array_free(p);
+        };
+        const vec = m.mlx_vector_array_new_data(&parts, parts.len);
+        defer _ = m.mlx_vector_array_free(vec);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&out, vec, 0, s));
+        try std.testing.expectEqual(m.fromQsDType(m.dtype_rules.promote(a, b)), m.mlx_array_dtype(out));
+    };
+}
+
 test "gpu: #579 quantized_matmul refuses x whose last dim is not w.shape[-1] * 32 / bits" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -255,6 +278,34 @@ test "gpu: mlx_async_eval coalescing preserves exact host readback flush semanti
         const expected = qs.bf16ToF32(a_host[idx]) * 7.0;
         try std.testing.expectApproxEqAbs(expected, qs.bf16ToF32(got[idx]), 0.05);
     }
+}
+
+test "gpu: mlx_eval returns after its arrays are computed, as stock MLX eval does" {
+    // Stock MLX `eval` blocks until its outputs are computed; `async_eval` does not. Before this
+    // test, `mlx_eval` only committed the command buffer and returned, the same as `mlx_async_eval`.
+    // The chain below is large enough that it cannot finish between the commit and the return.
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const sh = [_]c_int{ 4096, 4096 };
+    var a = m.mlx_array_new();
+    defer _ = m.mlx_array_free(a);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_ones(&a, &sh, 2, .bfloat16, s));
+    var cur = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&cur, a, a, s));
+    for (0..16) |_| {
+        var next = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&next, cur, a, s));
+        _ = m.mlx_array_free(cur);
+        cur = next;
+    }
+    defer _ = m.mlx_array_free(cur);
+    const v = m.mlx_vector_array_new_value(cur);
+    defer _ = m.mlx_vector_array_free(v);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_eval(v));
+    // Read the epoch state directly: a data access would wait by itself and hide the defect.
+    try std.testing.expect(m.arrayWritesTerminalForTest(cur));
+    try std.testing.expectEqual(qs.f32ToBf16(2.0), m.mlx_array_data_bfloat16(cur).?[0]);
 }
 
 test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vectorized fill + strided concat + full-overwrite slice_update" {
@@ -967,4 +1018,452 @@ test "gpu: #579 gather_mm and quantized_matmul compute in stock's result dtype, 
         }
     }
     try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+// ============================================================================
+// #667 quickgroup-elem Slice 4a: 14 previously untested indexing/scatter
+// kernels (qs_take_axis_{u8,u16,u32,u64}, qs_take_along_{u8,u16,u32,u64},
+// qs_put_along_{u8,u16,u32}, qs_scatter_add_{f32,bf16,i32})
+// ============================================================================
+
+fn elemSlice4aExpectShape(arr: qs.mlx.mlx_array, expected: []const c_int) !void {
+    const m = qs.mlx;
+    try std.testing.expectEqual(expected.len, m.mlx_array_ndim(arr));
+    for (expected, 0..) |dim, d| {
+        try std.testing.expectEqual(dim, m.mlx_array_dim(arr, @intCast(d)));
+    }
+}
+
+fn elemSlice4aEvalAndRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
+    const m = qs.mlx;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(arr));
+    try std.testing.expectEqual(n, m.mlx_array_size(arr));
+    const ptr: ?[*]const T = switch (T) {
+        u8 => m.mlx_array_data_uint8(arr),
+        u16 => m.mlx_array_data_uint16(arr),
+        u32 => m.mlx_array_data_uint32(arr),
+        u64 => m.mlx_array_data_uint64(arr),
+        i32 => m.mlx_array_data_int32(arr),
+        f32 => m.mlx_array_data_float32(arr),
+        else => @compileError("unsupported elemSlice4aEvalAndRead type"),
+    };
+    try std.testing.expect(ptr != null);
+    return ptr.?[0..n];
+}
+
+fn elemSlice4aRefIdxI32(raw: i32, axis_len: usize) usize {
+    const al: i32 = @intCast(axis_len);
+    const v: i32 = if (raw < 0) raw + al else raw;
+    return if (v >= 0 and v < al) @intCast(v) else 0;
+}
+
+fn elemSlice4aRefIdxU32(raw: u32, axis_len: usize) usize {
+    return if (raw < @as(u32, @intCast(axis_len))) @intCast(raw) else 0;
+}
+
+test "gpu: #667 qs_elem_slice4a take_axis (u8, u16, u32, u64) i32/u32 wrap + OOB exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    // 3D table [2, 5, 3] gathered along middle axis=1 (bypasses axis-0 bf16 vec16 fast path)
+    // with 2D indices [2, 3] -> output shape [2, 2, 3, 3] (ndim=4).
+    const O: usize = 2;
+    const A: usize = 5;
+    const I: usize = 3;
+    const tbl_sh = [_]c_int{ O, A, I };
+    const id_sh = [_]c_int{ 2, 3 };
+    const ids_i32 = [_]i32{ 4, -1, 0, -5, 99, -99 }; // 4, 4, 0, 0, 0(OOB), 0(OOB)
+    const ids_u32 = [_]u32{ 3, 1, 0xFFFF_FFFF, 4, 5, 2 }; // 3, 1, 0(OOB, NOT -1!), 4, 0(OOB), 2
+    const id_i32_arr = m.mlx_array_new_data(@ptrCast(&ids_i32), &id_sh, 2, .int32);
+    defer _ = m.mlx_array_free(id_i32_arr);
+    const id_u32_arr = m.mlx_array_new_data(@ptrCast(&ids_u32), &id_sh, 2, .uint32);
+    defer _ = m.mlx_array_free(id_u32_arr);
+
+    const Helper = struct {
+        fn run(comptime T: type, dt: m.mlx_dtype, seed: u64, id_i: m.mlx_array, id_u: m.mlx_array, stream: m.mlx_stream) !void {
+            var tbl_h: [O * A * I]T = undefined;
+            for (&tbl_h, 0..) |*v, idx| {
+                const raw = seed +% @as(u64, @intCast(idx * 17 + 3));
+                v.* = if (T == u64) (raw << 32) | (raw ^ 0xA55A_1234) else @truncate(raw);
+            }
+            const tbl = m.mlx_array_new_data(@ptrCast(&tbl_h), &tbl_sh, 3, dt);
+            defer _ = m.mlx_array_free(tbl);
+
+            // i32 indices (negative wrap + signed OOB)
+            {
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&out, tbl, id_i, 1, stream));
+                try elemSlice4aExpectShape(out, &.{ O, 2, 3, I });
+                const got = try elemSlice4aEvalAndRead(T, out, O * 6 * I);
+                for (0..O) |o| for (0..6) |p| for (0..I) |inn| {
+                    const ax = elemSlice4aRefIdxI32(ids_i32[p], A);
+                    try std.testing.expectEqual(tbl_h[(o * A + ax) * I + inn], got[(o * 6 + p) * I + inn]);
+                };
+            }
+            // u32 indices (0xFFFF_FFFF must clamp to 0, NOT wrap to A-1)
+            {
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&out, tbl, id_u, 1, stream));
+                try elemSlice4aExpectShape(out, &.{ O, 2, 3, I });
+                const got = try elemSlice4aEvalAndRead(T, out, O * 6 * I);
+                for (0..O) |o| for (0..6) |p| for (0..I) |inn| {
+                    const ax = elemSlice4aRefIdxU32(ids_u32[p], A);
+                    try std.testing.expectEqual(tbl_h[(o * A + ax) * I + inn], got[(o * 6 + p) * I + inn]);
+                };
+            }
+        }
+    };
+
+    try Helper.run(u8, .uint8, 0x10, id_i32_arr, id_u32_arr, s);
+    try Helper.run(u16, .uint16, 0x2200, id_i32_arr, id_u32_arr, s);
+    try Helper.run(u32, .uint32, 0x3000_1000, id_i32_arr, id_u32_arr, s);
+    try Helper.run(u64, .uint64, 0x7000_0001, id_i32_arr, id_u32_arr, s);
+}
+
+test "gpu: #667 qs_elem_slice4a take_along_axis (u8, u16, u32, u64) i32/u32 wrap + OOB exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const O: usize = 2;
+    const A: usize = 5;
+    const K: usize = 4;
+    const I: usize = 3;
+    const src_sh = [_]c_int{ O, A, I };
+    const idx_sh = [_]c_int{ O, K, I };
+
+    // Distinct per-lane i32 and u32 index tensors covering in-range, neg-wrap, and OOB.
+    const idx_i32 = [_]i32{
+        // o=0, k=0..3, i=0..2
+        0,  -1, 4,
+        3,  -5, 99,
+        -2, 2,  -99,
+        1,  0,  -3,
+        // o=1, k=0..3, i=0..2
+        4,  1,  -1,
+        -4, 99, 2,
+        2,  -2, 0,
+        -99, 3,  1,
+    };
+    const idx_u32 = [_]u32{
+        4,           0xFFFF_FFFF, 2,
+        1,           5,           3,
+        0,           2,           0x8000_0000,
+        3,           4,           1,
+        2,           3,           0xFFFF_FFFF,
+        0,           1,           4,
+        5,           0,           2,
+        1,           4,           3,
+    };
+    const idx_i_arr = m.mlx_array_new_data(@ptrCast(&idx_i32), &idx_sh, 3, .int32);
+    defer _ = m.mlx_array_free(idx_i_arr);
+    const idx_u_arr = m.mlx_array_new_data(@ptrCast(&idx_u32), &idx_sh, 3, .uint32);
+    defer _ = m.mlx_array_free(idx_u_arr);
+
+    const Helper = struct {
+        fn run(comptime T: type, dt: m.mlx_dtype, seed: u64, ii: m.mlx_array, iu: m.mlx_array, stream: m.mlx_stream) !void {
+            var src_h: [O * A * I]T = undefined;
+            for (&src_h, 0..) |*v, idx| {
+                const raw = seed +% @as(u64, @intCast(idx * 23 + 5));
+                v.* = if (T == u64) (raw << 32) | (raw ^ 0x55AA_6789) else @truncate(raw);
+            }
+            const src = m.mlx_array_new_data(@ptrCast(&src_h), &src_sh, 3, dt);
+            defer _ = m.mlx_array_free(src);
+
+            {
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_along_axis(&out, src, ii, 1, stream));
+                try elemSlice4aExpectShape(out, &.{ O, K, I });
+                const got = try elemSlice4aEvalAndRead(T, out, O * K * I);
+                for (0..O) |o| for (0..K) |k| for (0..I) |inn| {
+                    const pos = (o * K + k) * I + inn;
+                    const ax = elemSlice4aRefIdxI32(idx_i32[pos], A);
+                    try std.testing.expectEqual(src_h[(o * A + ax) * I + inn], got[pos]);
+                };
+            }
+            {
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_along_axis(&out, src, iu, 1, stream));
+                try elemSlice4aExpectShape(out, &.{ O, K, I });
+                const got = try elemSlice4aEvalAndRead(T, out, O * K * I);
+                for (0..O) |o| for (0..K) |k| for (0..I) |inn| {
+                    const pos = (o * K + k) * I + inn;
+                    const ax = elemSlice4aRefIdxU32(idx_u32[pos], A);
+                    try std.testing.expectEqual(src_h[(o * A + ax) * I + inn], got[pos]);
+                };
+            }
+        }
+    };
+
+    try Helper.run(u8, .uint8, 0x15, idx_i_arr, idx_u_arr, s);
+    try Helper.run(u16, .uint16, 0x3100, idx_i_arr, idx_u_arr, s);
+    try Helper.run(u32, .uint32, 0x4000_2000, idx_i_arr, idx_u_arr, s);
+    try Helper.run(u64, .uint64, 0x9000_0003, idx_i_arr, idx_u_arr, s);
+}
+
+test "gpu: #667 qs_elem_slice4a put_along_axis (u8, u16, u32) duplicate-order + scalar + wrap exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const O: usize = 2;
+    const A: usize = 5;
+    const K: usize = 4;
+    const I: usize = 3;
+    const dst_sh = [_]c_int{ O, A, I };
+    const idx_sh = [_]c_int{ O, K, I };
+
+    // Colliding indices in the same lane (e.g. o=0,i=0 writes ax=2 at k=0 and ax=2 again at k=2 -> k=2 wins;
+    // ax=4 via -1 at k=1; ax=0 via OOB 99 at k=3). Untouched slots (e.g. ax=1,3) must stay preserved.
+    const idx_i32 = [_]i32{
+        2,  1,  4,
+        -1, 3,  0,
+        2,  1,  -1,
+        99, 0,  3,
+        0,  -2, 1,
+        4,  2,  1,
+        0,  3,  -99,
+        1,  2,  4,
+    };
+    const idx_u32 = [_]u32{
+        2,           3,           1,
+        0xFFFF_FFFF, 3,           4,
+        2,           1,           1,
+        4,           5,           0,
+        1,           2,           3,
+        1,           0xFFFF_FFFF, 3,
+        4,           2,           0,
+        0,           4,           2,
+    };
+    const idx_i_arr = m.mlx_array_new_data(@ptrCast(&idx_i32), &idx_sh, 3, .int32);
+    defer _ = m.mlx_array_free(idx_i_arr);
+    const idx_u_arr = m.mlx_array_new_data(@ptrCast(&idx_u32), &idx_sh, 3, .uint32);
+    defer _ = m.mlx_array_free(idx_u_arr);
+
+    const Helper = struct {
+        fn run(comptime T: type, dt: m.mlx_dtype, base_seed: u64, val_seed: u64, sc_val: T, ii: m.mlx_array, iu: m.mlx_array, stream: m.mlx_stream) !void {
+            var dst_h: [O * A * I]T = undefined;
+            for (&dst_h, 0..) |*v, idx| v.* = @truncate(base_seed +% @as(u64, @intCast(idx * 7 + 1)));
+            var vals_h: [O * K * I]T = undefined;
+            for (&vals_h, 0..) |*v, idx| v.* = @truncate(val_seed +% @as(u64, @intCast(idx * 13 + 3)));
+
+            const dst = m.mlx_array_new_data(@ptrCast(&dst_h), &dst_sh, 3, dt);
+            defer _ = m.mlx_array_free(dst);
+            const vals = m.mlx_array_new_data(@ptrCast(&vals_h), &idx_sh, 3, dt);
+            defer _ = m.mlx_array_free(vals);
+            const scalar = m.mlx_array_new_data(@ptrCast(&sc_val), null, 0, dt);
+            defer _ = m.mlx_array_free(scalar);
+
+            // 1. Tensor values + i32 indices (exercises ascending duplicate-k overwrite order)
+            {
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_put_along_axis(&out, dst, ii, vals, 1, stream));
+                try elemSlice4aExpectShape(out, &.{ O, A, I });
+                var ref = dst_h;
+                for (0..O) |o| for (0..I) |inn| for (0..K) |k| {
+                    const i_off = (o * K + k) * I + inn;
+                    const ax = elemSlice4aRefIdxI32(idx_i32[i_off], A);
+                    ref[(o * A + ax) * I + inn] = vals_h[i_off];
+                };
+                try std.testing.expectEqualSlices(T, &ref, try elemSlice4aEvalAndRead(T, out, O * A * I));
+            }
+            // 2. Scalar value (val_is_scalar = 1) + u32 indices (0xFFFF_FFFF -> 0)
+            {
+                var out = m.mlx_array_new();
+                defer _ = m.mlx_array_free(out);
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_put_along_axis(&out, dst, iu, scalar, 1, stream));
+                try elemSlice4aExpectShape(out, &.{ O, A, I });
+                var ref = dst_h;
+                for (0..O) |o| for (0..I) |inn| for (0..K) |k| {
+                    const i_off = (o * K + k) * I + inn;
+                    const ax = elemSlice4aRefIdxU32(idx_u32[i_off], A);
+                    ref[(o * A + ax) * I + inn] = sc_val;
+                };
+                try std.testing.expectEqualSlices(T, &ref, try elemSlice4aEvalAndRead(T, out, O * A * I));
+            }
+        }
+    };
+
+    try Helper.run(u8, .uint8, 0x10, 0x80, 0xFE, idx_i_arr, idx_u_arr, s);
+    try Helper.run(u16, .uint16, 0x1000, 0x8000, 0xBEEF, idx_i_arr, idx_u_arr, s);
+    try Helper.run(u32, .uint32, 0x1000_0000, 0x8000_0000, 0xCAFE_BABE, idx_i_arr, idx_u_arr, s);
+}
+
+test "gpu: #667 qs_elem_slice4a scatter_add_axis (f32, bf16, i32) colliding + scalar + order exact" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const O: usize = 2;
+    const A: usize = 5;
+    const K: usize = 4;
+    const I: usize = 3;
+    const dst_sh = [_]c_int{ O, A, I };
+    const idx_sh = [_]c_int{ O, K, I };
+
+    // Multiple colliding indices per lane (o=0,i=0 collides on ax=2 at k=0,1,2 -> tests ascending
+    // sequential accumulation and bf16 per-step rounding; ax=4 via -1; ax=0 via OOB 99).
+    const idx_i32 = [_]i32{
+        2,  1,  -1,
+        2,  1,  4,
+        2,  3,  -1,
+        99, 0,  2,
+        1,  2,  0,
+        1,  -5, 0,
+        3,  2,  -99,
+        1,  4,  0,
+    };
+    const idx_u32 = [_]u32{
+        2,           0xFFFF_FFFF, 3,
+        2,           1,           3,
+        4,           1,           5,
+        0,           4,           2,
+        3,           2,           1,
+        3,           2,           0xFFFF_FFFF,
+        0,           4,           1,
+        3,           0,           4,
+    };
+    const idx_i_arr = m.mlx_array_new_data(@ptrCast(&idx_i32), &idx_sh, 3, .int32);
+    defer _ = m.mlx_array_free(idx_i_arr);
+    const idx_u_arr = m.mlx_array_new_data(@ptrCast(&idx_u32), &idx_sh, 3, .uint32);
+    defer _ = m.mlx_array_free(idx_u_arr);
+
+    // 1. qs_scatter_add_f32 (tensor values + scalar value)
+    {
+        var dst_h: [O * A * I]f32 = undefined;
+        for (&dst_h, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx)) - 12)) * 0.5;
+        var vals_h: [O * K * I]f32 = undefined;
+        for (&vals_h, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 7 + 3) % 19)) - 9)) * 0.25;
+        const sc: f32 = 1.75;
+
+        const dst = m.mlx_array_new_data(@ptrCast(&dst_h), &dst_sh, 3, .float32);
+        defer _ = m.mlx_array_free(dst);
+        const vals = m.mlx_array_new_data(@ptrCast(&vals_h), &idx_sh, 3, .float32);
+        defer _ = m.mlx_array_free(vals);
+        const scalar = m.mlx_array_new_data(@ptrCast(&sc), null, 0, .float32);
+        defer _ = m.mlx_array_free(scalar);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_scatter_add_axis(&out, dst, idx_i_arr, vals, 1, s));
+        try elemSlice4aExpectShape(out, &.{ O, A, I });
+        var ref = dst_h;
+        for (0..O) |o| for (0..I) |inn| for (0..K) |k| {
+            const i_off = (o * K + k) * I + inn;
+            const ax = elemSlice4aRefIdxI32(idx_i32[i_off], A);
+            ref[(o * A + ax) * I + inn] += vals_h[i_off];
+        };
+        try std.testing.expectEqualSlices(f32, &ref, try elemSlice4aEvalAndRead(f32, out, O * A * I));
+
+        var out_sc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_sc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_scatter_add_axis(&out_sc, dst, idx_u_arr, scalar, 1, s));
+        try elemSlice4aExpectShape(out_sc, &.{ O, A, I });
+        var ref_sc = dst_h;
+        for (0..O) |o| for (0..I) |inn| for (0..K) |k| {
+            const i_off = (o * K + k) * I + inn;
+            const ax = elemSlice4aRefIdxU32(idx_u32[i_off], A);
+            ref_sc[(o * A + ax) * I + inn] += sc;
+        };
+        try std.testing.expectEqualSlices(f32, &ref_sc, try elemSlice4aEvalAndRead(f32, out_sc, O * A * I));
+    }
+
+    // 2. qs_scatter_add_bf16: lane (0,0) collides 3x on ax=2 starting at 256.0 with updates
+    //    (0.75, 0.75, -1.5) -> forward per-step bf16 gives 256+0.75->256, 256+0.75->256,
+    //    256-1.5->254.0, whereas reverse gives 256-1.5->254, 254+0.75->255, 255+0.75->256.0
+    //    (kills reverse-order and f32-defer-round mutants).
+    {
+        var dst_h: [O * A * I]u16 = undefined;
+        for (&dst_h, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast(idx)) - 10)) * 0.5);
+        dst_h[(0 * A + 2) * I + 0] = qs.f32ToBf16(256.0);
+        var vals_h: [O * K * I]u16 = undefined;
+        for (&vals_h, 0..) |*v, idx| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((idx * 5 + 1) % 13)) - 6)) * 0.25);
+        vals_h[(0 * K + 0) * I + 0] = qs.f32ToBf16(0.75);
+        vals_h[(0 * K + 1) * I + 0] = qs.f32ToBf16(0.75);
+        vals_h[(0 * K + 2) * I + 0] = qs.f32ToBf16(-1.5);
+        const sc_bf: u16 = qs.f32ToBf16(1.375);
+
+        const dst = m.mlx_array_new_data(@ptrCast(&dst_h), &dst_sh, 3, .bfloat16);
+        defer _ = m.mlx_array_free(dst);
+        const vals = m.mlx_array_new_data(@ptrCast(&vals_h), &idx_sh, 3, .bfloat16);
+        defer _ = m.mlx_array_free(vals);
+        const scalar = m.mlx_array_new_data(@ptrCast(&sc_bf), null, 0, .bfloat16);
+        defer _ = m.mlx_array_free(scalar);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_scatter_add_axis(&out, dst, idx_i_arr, vals, 1, s));
+        try elemSlice4aExpectShape(out, &.{ O, A, I });
+        var ref = dst_h;
+        for (0..O) |o| for (0..I) |inn| for (0..K) |k| {
+            const i_off = (o * K + k) * I + inn;
+            const ax = elemSlice4aRefIdxI32(idx_i32[i_off], A);
+            const o_off = (o * A + ax) * I + inn;
+            ref[o_off] = qs.f32ToBf16(qs.bf16ToF32(ref[o_off]) + qs.bf16ToF32(vals_h[i_off]));
+        };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expectEqual(O * A * I, m.mlx_array_size(out));
+        try std.testing.expectEqualSlices(u16, &ref, m.mlx_array_data_bfloat16(out).?[0 .. O * A * I]);
+
+        var out_sc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_sc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_scatter_add_axis(&out_sc, dst, idx_u_arr, scalar, 1, s));
+        try elemSlice4aExpectShape(out_sc, &.{ O, A, I });
+        var ref_sc = dst_h;
+        for (0..O) |o| for (0..I) |inn| for (0..K) |k| {
+            const i_off = (o * K + k) * I + inn;
+            const ax = elemSlice4aRefIdxU32(idx_u32[i_off], A);
+            const o_off = (o * A + ax) * I + inn;
+            ref_sc[o_off] = qs.f32ToBf16(qs.bf16ToF32(ref_sc[o_off]) + qs.bf16ToF32(sc_bf));
+        };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_sc));
+        try std.testing.expectEqual(O * A * I, m.mlx_array_size(out_sc));
+        try std.testing.expectEqualSlices(u16, &ref_sc, m.mlx_array_data_bfloat16(out_sc).?[0 .. O * A * I]);
+    }
+
+    // 3. qs_scatter_add_i32 (signed negative + positive collisions, tensor + scalar)
+    {
+        var dst_h: [O * A * I]i32 = undefined;
+        for (&dst_h, 0..) |*v, idx| v.* = -500 + @as(i32, @intCast(idx * 37));
+        var vals_h: [O * K * I]i32 = undefined;
+        for (&vals_h, 0..) |*v, idx| v.* = -90 + @as(i32, @intCast((idx * 29 + 5) % 181));
+        const sc: i32 = -13;
+
+        const dst = m.mlx_array_new_data(@ptrCast(&dst_h), &dst_sh, 3, .int32);
+        defer _ = m.mlx_array_free(dst);
+        const vals = m.mlx_array_new_data(@ptrCast(&vals_h), &idx_sh, 3, .int32);
+        defer _ = m.mlx_array_free(vals);
+        const scalar = m.mlx_array_new_data(@ptrCast(&sc), null, 0, .int32);
+        defer _ = m.mlx_array_free(scalar);
+
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_scatter_add_axis(&out, dst, idx_i_arr, vals, 1, s));
+        try elemSlice4aExpectShape(out, &.{ O, A, I });
+        var ref = dst_h;
+        for (0..O) |o| for (0..I) |inn| for (0..K) |k| {
+            const i_off = (o * K + k) * I + inn;
+            const ax = elemSlice4aRefIdxI32(idx_i32[i_off], A);
+            ref[(o * A + ax) * I + inn] +%= vals_h[i_off];
+        };
+        try std.testing.expectEqualSlices(i32, &ref, try elemSlice4aEvalAndRead(i32, out, O * A * I));
+
+        var out_sc = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_sc);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_scatter_add_axis(&out_sc, dst, idx_u_arr, scalar, 1, s));
+        try elemSlice4aExpectShape(out_sc, &.{ O, A, I });
+        var ref_sc = dst_h;
+        for (0..O) |o| for (0..I) |inn| for (0..K) |k| {
+            const i_off = (o * K + k) * I + inn;
+            const ax = elemSlice4aRefIdxU32(idx_u32[i_off], A);
+            ref_sc[(o * A + ax) * I + inn] +%= sc;
+        };
+        try std.testing.expectEqualSlices(i32, &ref_sc, try elemSlice4aEvalAndRead(i32, out_sc, O * A * I));
+    }
 }

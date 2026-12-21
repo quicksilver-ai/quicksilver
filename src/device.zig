@@ -31,25 +31,17 @@ pub fn isEagerV2Enabled() bool {
     return g_eager_v2_state == .on;
 }
 
-/// Write-once host latch (internal to `device.zig` and headless mock tests).
+/// Write-once host latch (private to `device.zig`; `Device.initWithVTable` is the sole writer).
 /// Matching repeats are no-ops; opposite-value calls fail closed with `InvalidEnvValue`
 /// as a returned error only (no second stored error slot). Backend-side C mirrors latch
 /// inside `vt.deviceInitDefault(cfg, ...)` before `Device.initWithVTable` publishes host state.
-pub fn latchEagerV2(enabled: bool) Error!void {
+fn latchEagerV2(enabled: bool) Error!void {
     const desired: EagerV2State = if (enabled) .on else .off;
     if (g_eager_v2_state != .unset) {
         if (g_eager_v2_state == desired) return;
         return Error.InvalidEnvValue;
     }
     g_eager_v2_state = desired;
-}
-
-/// Reads `config.envConfig()` once and latches `g_eager_v2_state` for this OS image.
-pub fn latchEagerV2FromEnv() Error!bool {
-    const cfg = try config.envConfig();
-    const on = cfg.get(.eager_v2);
-    try latchEagerV2(on);
-    return on;
 }
 
 pub fn lastError() []const u8 {
@@ -67,6 +59,8 @@ pub const Device = struct {
     vt: *const hal.VTable,
     raw: *anyopaque,
     info: DeviceInfo,
+    /// Immutable process-env snapshot captured at `Device` creation (no default value).
+    env: config.Snapshot,
 
     pub fn initDefault() Error!Device {
         return initWithVTable(try hal.defaultVTableChecked());
@@ -76,11 +70,11 @@ pub const Device = struct {
         return initWithVTable(try hal.getVTableChecked(kind));
     }
 
-    /// Initializes a `Device` on `vt` and latches the process-wide `QS_EAGER_V2` toggle once
-    /// from `config.envConfig()`.
+    /// Initializes a `Device` on `vt`, captures its immutable `config.Snapshot`, and latches
+    /// the temporary process-wide `QS_EAGER_V2` toggle from that snapshot.
     pub fn initWithVTable(vt: *const hal.VTable) Error!Device {
-        const env_cfg = try config.envConfig();
-        const eager_v2 = env_cfg.get(.eager_v2);
+        const env = try config.snapshot();
+        const eager_v2 = env.eager_v2;
         const desired: EagerV2State = if (eager_v2) .on else .off;
         if (g_eager_v2_state != .unset and g_eager_v2_state != desired) {
             return Error.InvalidEnvValue;
@@ -92,7 +86,17 @@ pub const Device = struct {
         const raw = try vt.deviceInitDefault(backend_cfg, &info);
         errdefer vt.deviceRelease(raw);
         try latchEagerV2(eager_v2);
-        return .{ .vt = vt, .raw = raw, .info = info };
+        return .{ .vt = vt, .raw = raw, .info = info, .env = env };
+    }
+
+    /// Infallible hot-path `MathOrder` reader combining `types.setMathOrder` override with `self.env`.
+    pub inline fn mathOrder(self: Device) types.MathOrder {
+        return types.resolveMathOrder(self.env.math_order);
+    }
+
+    /// Infallible hot-path convenience predicate: true when `self.mathOrder() == .mlx`.
+    pub inline fn isMlxMathOrder(self: Device) bool {
+        return self.mathOrder() == .mlx;
     }
 
     pub fn deinit(self: *Device) void {
@@ -146,6 +150,7 @@ pub const Device = struct {
             .raw = ck.raw,
             .max_tg_threads = ck.max_threads_per_block,
             .simd_width = ck.warp_size,
+            .static_tg_memory_bytes = ck.static_tg_memory_bytes,
             .math_mode = math_mode,
             .kernel_id = op_contract.pipelineKernelId(fn_name_z),
         };
@@ -242,8 +247,22 @@ pub const Pipeline = struct {
     raw: *anyopaque,
     max_tg_threads: u32,
     simd_width: u32,
+    /// Static threadgroup memory length reported by the backend, or `null` when unavailable.
+    static_tg_memory_bytes: ?u32 = null,
     math_mode: MathMode,
     kernel_id: u64 = 0,
+
+    pub fn maxTotalThreadsPerThreadgroup(self: Pipeline) u32 {
+        return self.max_tg_threads;
+    }
+
+    pub fn threadExecutionWidth(self: Pipeline) u32 {
+        return self.simd_width;
+    }
+
+    pub fn staticThreadgroupMemoryLength(self: Pipeline) ?u32 {
+        return self.static_tg_memory_bytes;
+    }
 
     pub fn deinit(self: *Pipeline) void {
         self.vt.kernelRelease(self.raw);

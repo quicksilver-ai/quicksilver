@@ -185,5 +185,67 @@ pub fn main(init: std.process.Init) !void {
         "poisoned",
     );
 
+    // Negative fixtures (NAX-eligibility R3 / qs_no_observe.h): direct Metal hardware
+    // observation outside `qd_observe.m` must fail compilation with clang's `poisoned` error.
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "bad_supports_family",
+        \\#import <Metal/Metal.h>
+        \\int qs_obs_bad_family(id<MTLDevice> dev) { return [dev supportsFamily:(MTLGPUFamily)1010] ? 1 : 0; }
+        \\
+    ,
+        "poisoned",
+    );
+
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "bad_selector_supports_family",
+        \\#import <Foundation/Foundation.h>
+        \\SEL qs_obs_bad_sel_family(void) { return @selector(supportsFamily:); }
+        \\
+    ,
+        "poisoned",
+    );
+
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "bad_architecture",
+        \\#import <Metal/Metal.h>
+        \\id qs_obs_bad_arch(id<MTLDevice> dev) { return dev.architecture; }
+        \\
+    ,
+        "poisoned",
+    );
+
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "bad_selector_architecture",
+        \\#import <Foundation/Foundation.h>
+        \\SEL qs_obs_bad_sel_arch(void) { return @selector(architecture); }
+        \\
+    ,
+        "poisoned",
+    );
+
     try cwd.writeFile(init.io, .{ .sub_path = stamp_out, .data = "ok\n" });
 }

@@ -11,6 +11,8 @@
 const std = @import("std");
 
 pub const backend = @import("backend/backend.zig");
+pub const qd_observe = @import("qd_observe");
+pub const capability = @import("capability");
 pub const qsenv = @import("qsenv");
 pub const config = @import("config.zig");
 pub const ext = @import("ext/root.zig");
@@ -93,7 +95,6 @@ pub const SharedEvent = device.SharedEvent;
 pub const Pipeline = device.Pipeline;
 pub const PipelineCache = device.PipelineCache;
 pub const EnvConfig = qsenv.Config;
-pub const envConfig = config.envConfig;
 pub const Buffer = buffer.Buffer;
 pub const WrapCache = buffer.WrapCache;
 pub const SlabPool = pool.SlabPool;

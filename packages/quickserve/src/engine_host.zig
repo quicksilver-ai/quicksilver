@@ -6,9 +6,25 @@
 //! - In-process fake/mock `*const quickengine.Engine` tables for headless CPU tests
 
 const std = @import("std");
+const fsopen = @import("fsopen");
 const qe = @import("quickengine");
 
 const Allocator = std.mem.Allocator;
+
+/// Thread-local host-owned copy of the last dynamic engine `open()` refusal reason (Q05),
+/// so `out_verdict.why` always points into host memory and never into plugin storage.
+threadlocal var g_last_open_why_buf: [512]u8 = @splat(0);
+
+fn copyVerdictWhyToHost(v: *qe.Verdict) void {
+    const src = qe.items(u8, v.why);
+    if (src.len == 0) {
+        v.why = .{};
+        return;
+    }
+    const n = @min(src.len, g_last_open_why_buf.len);
+    @memcpy(g_last_open_why_buf[0..n], src[0..n]);
+    v.why = qe.Str.of(g_last_open_why_buf[0..n]);
+}
 
 pub const OpenError = error{
     InvalidEngineAbi,
@@ -147,28 +163,39 @@ pub const EngineHost = struct {
         created_unix: i64,
         out_verdict: ?*qe.Verdict,
     ) OpenError!EngineHost {
+        fsopen.checkLoadable(allocator, lib_path, .{
+            .source = .typed,
+            .max_bytes = std.math.maxInt(usize),
+        }) catch return error.EngineLoadFailed;
+
         var lib = std.DynLib.open(lib_path) catch return error.EngineLoadFailed;
-        errdefer lib.close();
 
         const table_ptr: *const qe.Engine =
             lib.lookup(*const qe.Engine, qe.qs_entry_symbol) orelse
-            lib.lookup(*const qe.Engine, qe.entry_symbol) orelse
-            return error.EngineSymbolNotFound;
+            lib.lookup(*const qe.Engine, qe.entry_symbol) orelse {
+                lib.close();
+                return error.EngineSymbolNotFound;
+            };
 
-        var host = try open(allocator, table_ptr, cfg, created_unix, out_verdict);
+        // Never `dlclose` once plugin code (`table.open`) has been invoked: loaded plugins may
+        // register static state, threads, or async callbacks (process-lifetime residency invariant).
+        // Copy any refusal `verdict.why` into host-owned storage before returning (Q05).
+        var host = open(allocator, table_ptr, cfg, created_unix, out_verdict) catch |err| {
+            if (out_verdict) |ov| copyVerdictWhyToHost(ov);
+            return err;
+        };
         host.dynlib = lib;
         return host;
     }
 
     /// Close the engine handle and release host metadata.
     /// Caller MUST guarantee no requests are in flight before calling `close()`.
+    /// Intentionally keeps any dynamically loaded plugin library resident for the lifetime of
+    /// the process (never calls `dlclose` after plugin code has executed).
     pub fn close(self: *EngineHost) void {
         self.table.close(self.handle);
         self.allocator.free(self.served_name_buf);
         self.allocator.destroy(self.host_cb);
-        if (self.dynlib) |*lib| {
-            lib.close();
-        }
         self.* = undefined;
     }
 

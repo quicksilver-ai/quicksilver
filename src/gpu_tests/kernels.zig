@@ -682,6 +682,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
             ctx.dev.raw,
             chk.src.ptr,
             chk.src.len,
+            ctx.dev.info.api_version,
             @intFromEnum(qs.metal_units.MathMode.precise),
         ));
         checks_run += 1;
@@ -696,6 +697,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
         ctx.dev.raw,
         core_b.msl_source.?.ptr,
         core_b.msl_source.?.len,
+        ctx.dev.info.api_version,
         @intFromEnum(qs.metal_units.MathMode.precise),
     ));
     checks_run += 1;
@@ -706,6 +708,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
         ctx.dev.raw,
         tr_b.msl_source.?.ptr,
         tr_b.msl_source.?.len,
+        ctx.dev.info.api_version,
         @intFromEnum(qs.metal_units.MathMode.mlx_safe),
     ));
     checks_run += 1;
@@ -722,6 +725,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
         ctx.dev.raw,
         fmt_msl.ptr,
         fmt_msl.len,
+        ctx.dev.info.api_version,
         @intFromEnum(qs.metal_units.MathMode.precise),
     ));
     checks_run += 1;
@@ -737,6 +741,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
         ctx.dev.raw,
         smoke_msl.ptr,
         smoke_msl.len,
+        ctx.dev.info.api_version,
         @intFromEnum(qs.metal_units.MathMode.precise),
     ));
     checks_run += 1;
@@ -761,6 +766,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
                 ctx.dev.raw,
                 chk.src.ptr,
                 chk.src.len,
+                ctx.dev.info.api_version,
                 @intFromEnum(qs.metal_units.MathMode.precise),
             ));
             checks_run += 1;
@@ -784,6 +790,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for legacy and kernel-
         ctx.dev.raw,
         inline_msl.ptr,
         inline_msl.len,
+        ctx.dev.info.api_version,
         @intFromEnum(qs.metal_units.MathMode.precise),
     ));
     checks_run += 1;

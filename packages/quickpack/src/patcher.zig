@@ -1189,7 +1189,7 @@ pub fn applyPatchRefWithHook(
     pkg_dir: []const u8,
     patch_ref: *const manifest.PatchRef,
     dep_name: []const u8,
-    recipe_dirs: []const []const u8,
+    recipe_dirs: []const patchsrc.RecipeDirEntry,
     on_fs_access: ?*usize,
 ) PatchError![64]u8 {
     var src = patchsrc.readWithHook(allocator, fsopen.CWD, patch_ref.path, recipe_dirs, on_fs_access) catch |err| switch (err) {
@@ -1229,7 +1229,7 @@ pub fn applyPatchRef(
     pkg_dir: []const u8,
     patch_ref: *const manifest.PatchRef,
     dep_name: []const u8,
-    recipe_dirs: []const []const u8,
+    recipe_dirs: []const patchsrc.RecipeDirEntry,
 ) PatchError![64]u8 {
     return applyPatchRefWithHook(allocator, io, pkg_dir, patch_ref, dep_name, recipe_dirs, null);
 }

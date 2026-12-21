@@ -103,7 +103,7 @@ pub fn loadReader(
 pub fn prepareWithRecipeDigests(
     m: *manifest.Manifest,
     recipe_digests: []const [64]u8,
-    recipe_dirs: []const []const u8,
+    recipe_dirs: []const patchsrc.RecipeDirEntry,
 ) ![32]u8 {
     return prepareWithRecipeDigestsOrder(m, recipe_digests, recipe_dirs, true);
 }
@@ -111,7 +111,7 @@ pub fn prepareWithRecipeDigests(
 pub fn prepareWithRecipeDigestsOrder(
     m: *manifest.Manifest,
     recipe_digests: []const [64]u8,
-    recipe_dirs: []const []const u8,
+    recipe_dirs: []const patchsrc.RecipeDirEntry,
     sort_recipes: bool,
 ) ![32]u8 {
     std.mem.sort(manifest.DepSpec, m.deps.items, {}, struct {
@@ -197,7 +197,7 @@ pub fn checkFingerprintWithRecipeDigests(
     device: ?[]const u8,
     fixed_builds: ?bool,
     recipe_digests: []const [64]u8,
-    recipe_dirs: []const []const u8,
+    recipe_dirs: []const patchsrc.RecipeDirEntry,
     command: []const u8,
 ) !FingerprintMatch {
     if (lf.isLegacy()) {
@@ -269,7 +269,7 @@ pub fn preflight(
     endpoint: []const u8,
     expected: [64]u8,
     offline: bool,
-    recipe_dirs: []const []const u8,
+    recipe_dirs: []const patchsrc.RecipeDirEntry,
 ) !Replay {
     const a = lf.allocator;
     if (lf.isLegacy()) {

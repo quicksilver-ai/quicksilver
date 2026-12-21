@@ -206,11 +206,6 @@ pub const RunState = struct {
     }
 };
 
-fn isTestFilePath(rel_path: []const u8) bool {
-    const base = if (std.mem.lastIndexOfScalar(u8, rel_path, '/')) |idx| rel_path[idx + 1 ..] else rel_path;
-    return base.len >= 9 and std.ascii.eqlIgnoreCase(base[base.len - 9 ..], "_test.zig");
-}
-
 fn pathInScope(rel_path: []const u8, scope: []const []const u8) bool {
     for (scope) |prefix| {
         if (prefix.len == 0) return true;
@@ -331,7 +326,6 @@ const Walker = struct {
     allocator: std.mem.Allocator,
     scratch: std.mem.Allocator,
     rel_path: []const u8,
-    is_test_file: bool,
     tree: *const Ast,
     rows: []const root.Row,
     computed_allow: []const root.Allow,
@@ -473,7 +467,7 @@ const Walker = struct {
     fn rowActiveHere(self: *const Walker, row_i: usize, in_test: bool) bool {
         const row = self.rows[row_i];
         if (!pathInScope(self.rel_path, row.scope)) return false;
-        if (!row.include_tests and (self.is_test_file or in_test)) return false;
+        if (!row.include_tests and in_test) return false;
         return true;
     }
 
@@ -864,7 +858,6 @@ const Walker = struct {
                 else => continue,
             };
             if (!pathInScope(self.rel_path, row.scope)) continue;
-            if (!row.include_tests and self.is_test_file) continue;
 
             for (self.all_fns.items) |f| {
                 if (!row.include_tests and f.in_test) continue;
@@ -1001,7 +994,6 @@ const Walker = struct {
                 else => continue,
             };
             if (!pathInScope(self.rel_path, row.scope)) continue;
-            if (!row.include_tests and self.is_test_file) continue;
 
             const mod_aliases = try analyzeImportAliases(
                 self.scratch,
@@ -1270,7 +1262,6 @@ const Walker = struct {
                 else => continue,
             };
             if (!pathInScope(self.rel_path, row.scope)) continue;
-            if (!row.include_tests and self.is_test_file) continue;
 
             const mod_aliases = try analyzeImportAliases(
                 self.scratch,
@@ -1563,7 +1554,6 @@ const Walker = struct {
                 else => continue,
             };
             if (!pathInScope(self.rel_path, row.scope)) continue;
-            if (!row.include_tests and self.is_test_file) continue;
 
             // Fixed-point same-file alias closure starting from `spec.param_type`.
             var known_names: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -3263,12 +3253,9 @@ pub fn checkBytes(
     }
 
     // Record scope hits and file-level owners for this path before parsing.
-    const is_test_file = isTestFilePath(rel_path);
     for (rows, 0..) |row, ri| {
         if (pathInScope(rel_path, row.scope)) {
-            if (row.include_tests or !is_test_file) {
-                state.row_file_hits[ri] += 1;
-            }
+            state.row_file_hits[ri] += 1;
         }
         for (row.owners, 0..) |owner, oi| {
             if (owner.decl == null and sitePathMatches(rel_path, owner.path)) {
@@ -3382,7 +3369,6 @@ pub fn checkBytes(
             if (owner.decl != null and sitePathMatches(rel_path, owner.path)) has_decl_owners = true;
         }
         if (!pathInScope(rel_path, row.scope)) continue;
-        if (!row.include_tests and is_test_file) continue;
         switch (row.rule) {
             .no_builtin => has_builtin_rule = true,
             .names_only_in_owners => has_name_rule = true,
@@ -3408,7 +3394,6 @@ pub fn checkBytes(
         .allocator = allocator,
         .scratch = scratch,
         .rel_path = rel_path,
-        .is_test_file = is_test_file,
         .tree = &tree,
         .rows = rows,
         .computed_allow = computed_allow,

@@ -224,18 +224,16 @@ fn recipeDedupeKeyAlloc(allocator: Allocator, abs_path: []const u8) Allocator.Er
     }
 }
 
-fn getEnvOpt(env_map: ?*const std.process.Environ.Map, key: [:0]const u8) ?[]const u8 {
-    if (env_map) |em| {
-        if (em.get(key)) |v| {
-            if (v.len > 0) return v;
-        }
-        return null;
-    }
-    if (std.c.getenv(key.ptr)) |cv| {
-        const s = std.mem.span(cv);
-        if (s.len > 0) return s;
-    }
-    return null;
+pub const EnvInput = struct {
+    endpoint: ?[]const u8 = null,
+    device: ?[]const u8 = null,
+    device_file: ?[]const u8 = null,
+    recipes: ?[]const u8 = null,
+};
+
+fn nonEmptyOpt(val: ?[]const u8) ?[]const u8 {
+    const s = val orelse return null;
+    return if (s.len > 0) s else null;
 }
 
 fn looksLikeDevicePath(s: []const u8) bool {
@@ -305,7 +303,7 @@ fn appendRecipeDeduped(
 pub fn classify(
     allocator: Allocator,
     flags: Flags,
-    env_map: ?*const std.process.Environ.Map,
+    env_input: EnvInput,
     cwd: []const u8,
 ) !Declaration {
     var decl: Declaration = .{};
@@ -316,7 +314,7 @@ pub fn classify(
         if (ep.len > 0) {
             decl.endpoint = try manifest.normalizeEndpointAlloc(allocator, ep);
         }
-    } else if (getEnvOpt(env_map, ENDPOINT_VAR)) |ep| {
+    } else if (nonEmptyOpt(env_input.endpoint)) |ep| {
         decl.endpoint = try manifest.normalizeEndpointAlloc(allocator, ep);
     }
 
@@ -331,8 +329,8 @@ pub fn classify(
             }
         }
     } else {
-        const env_dev = if (getEnvOpt(env_map, DEVICE_VAR)) |v| std.mem.trim(u8, v, " \t\r\n") else "";
-        const env_file = if (getEnvOpt(env_map, DEVICE_FILE_VAR)) |v| std.mem.trim(u8, v, " \t\r\n") else "";
+        const env_dev = if (nonEmptyOpt(env_input.device)) |v| std.mem.trim(u8, v, " \t\r\n") else "";
+        const env_file = if (nonEmptyOpt(env_input.device_file)) |v| std.mem.trim(u8, v, " \t\r\n") else "";
         if (env_dev.len > 0 and env_file.len > 0) {
             std.debug.print(
                 "qpk: cannot set both {s} and {s} in the environment (declare a device id or a profile file, never both)\n",
@@ -358,7 +356,7 @@ pub fn classify(
         seen.deinit(allocator);
     }
 
-    if (getEnvOpt(env_map, RECIPES_VAR)) |env_val| {
+    if (nonEmptyOpt(env_input.recipes)) |env_val| {
         var it = std.mem.tokenizeAny(u8, env_val, ":,");
         while (it.next()) |raw| {
             try appendRecipeDeduped(allocator, cwd, raw, &seen, &decl.recipes);
@@ -481,11 +479,10 @@ test "declaration: round-trip property across endpoint x device x recipes with s
         for ([_]DevCase{ .none, .id, .file_plain, .file_split, .file_slash }) |dev_case| {
             for ([_]RecCase{ .none, .env_only, .flag_only, .both_same, .both_distinct }) |rec_case| {
 
-                var parent_env = std.process.Environ.Map.init(alloc);
-                defer parent_env.deinit();
+                var parent_env: EnvInput = .{};
                 // Seed stale values for flags that should override them.
-                if (ep_case == .explicit) try parent_env.put(ENDPOINT_VAR, "stale-ep");
-                if (dev_case != .none) try parent_env.put(DEVICE_FILE_VAR, "/nonexistent/stale.yaml");
+                if (ep_case == .explicit) parent_env.endpoint = "stale-ep";
+                if (dev_case != .none) parent_env.device_file = "/nonexistent/stale.yaml";
 
                 var flags: Flags = .{};
                 if (ep_case == .explicit) flags.endpoint = "cuda";
@@ -500,19 +497,19 @@ test "declaration: round-trip property across endpoint x device x recipes with s
                 const flag_r2 = [_][]const u8{"r2.yaml"};
                 switch (rec_case) {
                     .none => {},
-                    .env_only => try parent_env.put(RECIPES_VAR, "r1.yaml"),
+                    .env_only => parent_env.recipes = "r1.yaml",
                     .flag_only => flags.recipes = &flag_r1,
                     .both_same => {
-                        try parent_env.put(RECIPES_VAR, r1_abs);
+                        parent_env.recipes = r1_abs;
                         flags.recipes = &flag_r1;
                     },
                     .both_distinct => {
-                        try parent_env.put(RECIPES_VAR, "r1.yaml");
+                        parent_env.recipes = "r1.yaml";
                         flags.recipes = &flag_r2;
                     },
                 }
 
-                var parent_decl = try classify(alloc, flags, &parent_env, dir_abs);
+                var parent_decl = try classify(alloc, flags, parent_env, dir_abs);
                 defer parent_decl.deinit(alloc);
 
                 // Dedupe invariant: same file in env + flag yields exactly 1 recipe.
@@ -577,7 +574,13 @@ test "declaration: round-trip property across endpoint x device x recipes with s
                 }
 
                 // Child classifies from a DIFFERENT cwd with NO flags and must recover identical state.
-                var child_decl = try classify(alloc, .{}, &child_env, "/some/other/cwd");
+                const child_input: EnvInput = .{
+                    .endpoint = child_env.get(ENDPOINT_VAR),
+                    .device = child_env.get(DEVICE_VAR),
+                    .device_file = child_env.get(DEVICE_FILE_VAR),
+                    .recipes = child_env.get(RECIPES_VAR),
+                };
+                var child_decl = try classify(alloc, .{}, child_input, "/some/other/cwd");
                 defer child_decl.deinit(alloc);
                 try std.testing.expect(parent_decl.eql(&child_decl));
 
@@ -615,12 +618,10 @@ test "declaration: round-trip property across endpoint x device x recipes with s
 
     // Delimiter refusal: ':' and ',' in recipe path must be refused.
     {
-        var empty_env = std.process.Environ.Map.init(alloc);
-        defer empty_env.deinit();
         const colon_flags = [_][]const u8{"bad:recipe.yaml"};
-        try std.testing.expectError(error.InvalidRecipePath, classify(alloc, .{ .recipes = &colon_flags }, &empty_env, dir_abs));
+        try std.testing.expectError(error.InvalidRecipePath, classify(alloc, .{ .recipes = &colon_flags }, .{}, dir_abs));
         const comma_flags = [_][]const u8{"bad,recipe.yaml"};
-        try std.testing.expectError(error.InvalidRecipePath, classify(alloc, .{ .recipes = &comma_flags }, &empty_env, dir_abs));
+        try std.testing.expectError(error.InvalidRecipePath, classify(alloc, .{ .recipes = &comma_flags }, .{}, dir_abs));
     }
 }
 
@@ -634,22 +635,16 @@ test "declaration: D2 dual env device refusal, lexical join without '..' folding
 
     // 2. D2: QPK_DEVICE + QPK_DEVICE_FILE in env refused for both id and path forms.
     {
-        var env = std.process.Environ.Map.init(alloc);
-        defer env.deinit();
-        try env.put(DEVICE_VAR, "spark-1");
-        try env.put(DEVICE_FILE_VAR, "spark.yaml");
-        try std.testing.expectError(error.ConflictingDeviceProfile, classify(alloc, .{}, &env, "/proj"));
+        const env: EnvInput = .{ .device = "spark-1", .device_file = "spark.yaml" };
+        try std.testing.expectError(error.ConflictingDeviceProfile, classify(alloc, .{}, env, "/proj"));
         // Flag overrides both env vars cleanly.
-        var ok = try classify(alloc, .{ .device = "override-id" }, &env, "/proj");
+        var ok = try classify(alloc, .{ .device = "override-id" }, env, "/proj");
         defer ok.deinit(alloc);
         try std.testing.expectEqualStrings("override-id", ok.device.id);
     }
     {
-        var env = std.process.Environ.Map.init(alloc);
-        defer env.deinit();
-        try env.put(DEVICE_VAR, "other.yaml");
-        try env.put(DEVICE_FILE_VAR, "spark.yaml");
-        try std.testing.expectError(error.ConflictingDeviceProfile, classify(alloc, .{}, &env, "/proj"));
+        const env: EnvInput = .{ .device = "other.yaml", .device_file = "spark.yaml" };
+        try std.testing.expectError(error.ConflictingDeviceProfile, classify(alloc, .{}, env, "/proj"));
     }
 
     // 3. QPK_OUTPUT_KEYS records non-reserved keys and strips them in child env.
