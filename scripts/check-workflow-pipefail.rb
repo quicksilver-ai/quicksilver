@@ -217,19 +217,11 @@ def check_uses(file, key_path, value, level, names, errs)
 end
 
 CACHE_ACTION_RE = /\Aactions\/cache(?:\/(?:restore|save))?@/
-ALLOWED_ZIG_P_CACHE_PATHS = %w[
-  ~/.cache/zig/p
-  $HOME/.cache/zig/p
-  ${HOME}/.cache/zig/p
-  $ZIG_GLOBAL_CACHE_DIR/p
-  ${ZIG_GLOBAL_CACHE_DIR}/p
-].freeze
 ALLOWED_STATIC_CACHE_PATHS = %w[
   ~/.cargo/registry/index
   ~/.cargo/registry/cache
   packages/quicktok/rust/target
 ].freeze
-ALLOWED_EXPR_ZIG_P_RE = /\A\$\{\{\s*env\.(?:HOME\s*\}\}\/\.cache\/zig|ZIG_GLOBAL_CACHE_DIR\s*\}\})\/p\z/
 ALLOWED_QUICKTOK_HF_RE = /\A\$\{\{\s*runner\.temp\s*\}\}\/hf-cache\z/
 STEP_OUTPUT_RE = /\A\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}\z/
 FETCH_PINNED_CACHE_DIR_CMD_RE = /\A(?:bash\s+)?(?:"\$GITHUB_WORKSPACE\/"|\$GITHUB_WORKSPACE\/)?scripts\/ci\/fetch-pinned\.sh(?:\s+--host\s+\S+)?\s+--cache-dir\s+[A-Za-z0-9_.-]+\z/
@@ -277,10 +269,9 @@ def collect_pinned_cache_dir_outputs(step, pinned_outputs)
 end
 
 # Enforces the #624 / #973 rule deny-by-default: every actions/cache path entry must be
-# one of (a) a step output proven to come from `fetch-pinned.sh --cache-dir`, (b) an exact
-# Zig package download path `.../p` with no globs, or (c) an explicit non-Zig download/cargo
-# path allowlisted here. Everything else (including `.zig-cache`, `o/`, globs, broad roots,
-# and unbacked step outputs) is refused.
+# either (a) a step output proven to come from `fetch-pinned.sh --cache-dir`, or (b) one
+# of the explicit quicktok Cargo/HF cache paths. Every Zig cache path (`.zig-cache`, `o/`,
+# `~/.cache/zig`, `~/.cache/zig/p`), glob, broad root, or unbacked step output is refused.
 def check_cache_paths(file, key_path, step, pinned_outputs, errs)
   uses = step["uses"]
   return unless uses.is_a?(String) && CACHE_ACTION_RE.match?(uses)
@@ -305,13 +296,11 @@ def check_cache_paths(file, key_path, step, pinned_outputs, errs)
       if (sm = STEP_OUTPUT_RE.match(norm))
         pinned_outputs.include?("#{sm[1]}.#{sm[2]}")
       else
-        ALLOWED_ZIG_P_CACHE_PATHS.include?(norm) ||
-          ALLOWED_STATIC_CACHE_PATHS.include?(norm) ||
-          ALLOWED_EXPR_ZIG_P_RE.match?(norm) ||
+        ALLOWED_STATIC_CACHE_PATHS.include?(norm) ||
           ALLOWED_QUICKTOK_HF_RE.match?(norm)
       end
     unless allowed
-      errs << "#{file}: #{key_path}.with.path: cache path is not allowlisted (#{raw.inspect}); only fetch-pinned --cache-dir outputs, ZIG_GLOBAL_CACHE_DIR/p, or explicitly allowlisted paths are permitted"
+      errs << "#{file}: #{key_path}.with.path: cache path is not allowlisted (#{raw.inspect}); only fetch-pinned --cache-dir outputs or explicitly allowlisted paths are permitted"
     end
   end
 end

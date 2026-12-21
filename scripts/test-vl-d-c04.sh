@@ -237,10 +237,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - id: pin
+        run: |
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: ~/.cache/zig/p
-          key: test-zig-p
+          path: ${{ steps.pin.outputs.zig_cache_dir }}
+          key: test-zig-pin
       - run: echo ok
 YAML
 expect_pass "C04p job-level reusable workflow and allowlisted actions pass" "$TMP/good-reusable"
@@ -1435,7 +1439,14 @@ YAML
 expect_fail_msg "C05l9 reassigned fetch-pinned cache_dir var refused" "$d_c05l9" \
   "$d_c05l9/workflows/w.yml: jobs.build.steps[Cache step].with.path: cache path is not allowlisted"
 
-d_c05_ok="$(make_c05_case downloads-and-p <<'YAML'
+d_c05m="$(make_c05_cache_path zig-p-denied <<'YAML'
+          path: ~/.cache/zig/p
+YAML
+)"
+expect_fail_msg "C05m ~/.cache/zig/p refused in actions/cache (no Zig cache paths allowed)" "$d_c05m" \
+  "$d_c05m/workflows/w.yml: jobs.build.steps[Cache step].with.path: cache path is not allowlisted"
+
+d_c05_ok="$(make_c05_case downloads-and-quicktok <<'YAML'
       - name: Resolve pin
         id: linux-pins
         run: |
@@ -1446,8 +1457,6 @@ d_c05_ok="$(make_c05_case downloads-and-p <<'YAML'
         with:
           path: |
             ${{ steps.linux-pins.outputs.zig_cache_dir }}
-            ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
-            ~/.cache/zig/p
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             packages/quicktok/rust/target
@@ -1455,7 +1464,7 @@ d_c05_ok="$(make_c05_case downloads-and-p <<'YAML'
           key: test-key
 YAML
 )"
-expect_pass "C05_ok proven fetch-pinned output, ZIG_GLOBAL_CACHE_DIR/p, and quicktok paths pass" "$d_c05_ok"
+expect_pass "C05_ok proven fetch-pinned output and quicktok paths pass" "$d_c05_ok"
 
 echo "VL-D C04 checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
