@@ -601,3 +601,24 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
     // Generic `libquickrdna.so` remains explicitly rejected.
     try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.backendKindForLibFilename("libquickrdna.so", ".so"));
 }
+
+test "abi-facts (#962): collectManifests checkAllAllocationFailures has no leak" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = "package:\n  version: 0.1.0\n" });
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, io_arg: std.Io, dir: std.Io.Dir) !void {
+            var out: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (out.items) |p| alloc.free(p);
+                out.deinit(alloc);
+            }
+            try collectManifests(alloc, io_arg, dir, "packages", &out);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ io, tmp.dir });
+}

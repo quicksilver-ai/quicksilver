@@ -757,3 +757,30 @@ test "quickgroup-attn: host shape, dtype, stride, and scratch validation (dense,
         try std.testing.expectError(error.InvalidShape, bf16.validateQkvPackedMeta(qp, kq, ksc, kbi, vq, vsc, vbi, po, pm, pl, out_strided, gqa, tq, bits, nsplit));
     }
 }
+
+test "quickgroup-attn (#962): malformed later macro does not leak earlier parsed macros" {
+    const a = std.testing.allocator;
+    const bad_msl =
+        \\#define QS_ATTN_DEFINE_OK(A, B) kernel void k_##A(device float* p [[buffer(0)]]) { threadgroup float s[B]; }
+        \\#define QS_ATTN_DEFINE_BAD(X
+        \\
+    ;
+    try std.testing.expectError(error.MalformedMacro, auditMslUnit(a, bad_msl));
+}
+
+test "quickgroup-attn (#962): auditMslUnit checkAllAllocationFailures has no leak" {
+    const a = std.testing.allocator;
+    const msl =
+        \\#define QS_ATTN_DEFINE_M(NAME, SZ) kernel void NAME(device float* p [[buffer(0)]]) { threadgroup float s[SZ]; }
+        \\QS_ATTN_DEFINE_M(k_zero, 16)
+        \\QS_ATTN_DEFINE_M(k_one, 32)
+        \\
+    ;
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, src: []const u8) !void {
+            const audits = try auditMslUnit(alloc, src);
+            defer freeAudits(alloc, audits);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{msl});
+}

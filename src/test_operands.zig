@@ -1609,3 +1609,22 @@ test "qs_test_operands: expectEqual, expectUlp, expectNear, and expectSameAs rej
     try obf.expectEqual(u16, &base_bf);
     try case.finish();
 }
+
+test "qs_test_operands (#962): Operand.logical checkAllAllocationFailures has no leak" {
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var case = try Case.init(null, alloc, .{ .seed = 0x5d9a_0962 });
+            defer {
+                if (case.finish_token) |tok| {
+                    alloc.free(tok);
+                    case.finish_token = null;
+                }
+                case.deinit();
+            }
+            const inp = try case.input("x", .float32, &.{ 2, 3 }, .{});
+            _ = try inp.logical(f32);
+            try case.finish();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
+}

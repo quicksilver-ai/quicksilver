@@ -5241,3 +5241,73 @@ test "CODEC-1: fn_decls_only confines CPU codec twin declarations to their owner
     defer r_own.deinit(a);
     try std.testing.expect(!hasFindingId(&r_own, "CODEC-1"));
 }
+
+test "resolved_graph (#962): checkAllAllocationFailures has no double free or leak" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "pub const b = @import(\"b.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "pub const x = 1;\n" });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    const p_a = try std.fs.path.join(a, &.{ root_abs, "a.zig" });
+    defer a.free(p_a);
+    const manifest = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}\n", .{p_a});
+    defer a.free(manifest);
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, io_arg: std.Io, bytes: []const u8) !void {
+            var report = try zc.resolved_graph.checkManifestBytes(alloc, io_arg, "test.tsv", bytes);
+            defer report.deinit(alloc);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ io, manifest });
+}
+
+test "ast.collectNameTokens (#962): checkAllAllocationFailures has no leak across all 4 append sites" {
+    const a = std.testing.allocator;
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, parsed: *const std.zig.Ast) !void {
+            var toks = try zc.ast.collectNameTokens(alloc, parsed);
+            defer {
+                for (toks.items) |nt| alloc.free(nt.name);
+                toks.deinit(alloc);
+            }
+        }
+    };
+
+    // Dedicated inputs so each of the 4 append sites in ast.zig (:661 struct-init, :671 array-init,
+    // :693 identifier loop, :714 direct builtin string arg) crosses an ArrayList growth boundary.
+    const cases = [_][:0]const u8{
+        // Struct-init fields (ast.zig:661) + identifiers (:693):
+        \\pub const b0 = @extern(*u8, .{ .a = "s0", .b = "s1", .c = "s2", .d = "s3", .e = "s4", .f = "s5", .g = "s6", .h = "s7", .i = "s8", .j = "s9" });
+        \\
+        ,
+        // Array-init elements (ast.zig:671): 18 string elements guarantee growth inside the array-init loop.
+        \\pub const G = @Struct(.auto, null, &.{
+        \\    "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8",
+        \\    "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17",
+        \\}, &.{}, &.{});
+        \\
+        ,
+        // Direct builtin string args (ast.zig:714): 18 @import args guarantee growth inside CollectHooks.enter.
+        \\comptime {
+        \\    _ = @import("m0"); _ = @import("m1"); _ = @import("m2"); _ = @import("m3");
+        \\    _ = @import("m4"); _ = @import("m5"); _ = @import("m6"); _ = @import("m7");
+        \\    _ = @import("m8"); _ = @import("m9"); _ = @import("m10"); _ = @import("m11");
+        \\    _ = @import("m12"); _ = @import("m13"); _ = @import("m14"); _ = @import("m15");
+        \\    _ = @import("m16"); _ = @import("m17");
+        \\}
+        \\
+    };
+
+    for (cases) |src| {
+        var tree = try std.zig.Ast.parse(a, src, .{ .mode = .zig });
+        defer tree.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
+        try std.testing.checkAllAllocationFailures(a, Scenario.run, .{&tree});
+    }
+}

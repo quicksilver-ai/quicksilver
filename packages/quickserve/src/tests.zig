@@ -2376,3 +2376,42 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
     host.close();
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "ok_dir/unloaded", .{}));
 }
+
+test "quickserve (#962): sendRawHttp checkAllAllocationFailures has no leak" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "synthetic-model",
+        .served_model_name = "test-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = try qs.Tokenizer.init(&host);
+    defer tok.deinit();
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .max_body_bytes = 2048,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const Scenario = struct {
+        fn run(alloc: Allocator, io_arg: std.Io, p: u16) !void {
+            var r = try sendRawHttp(alloc, io_arg, p, "GET", "/health", null, null);
+            r.deinit(alloc);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Scenario.run, .{ io, port });
+}
