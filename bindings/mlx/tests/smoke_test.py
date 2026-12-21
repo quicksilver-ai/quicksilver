@@ -12,6 +12,7 @@ Quicksilver difference), both (the stock build fails too: a binding bug), stock-
     smoke_test.py compare --ref-python <py with mlx 0.33.0> --python <py with numpy>
                           --stock <build>/stock --qs <build>/qs
     smoke_test.py run <out.pkl>      # one package, the one `import mlx` finds
+    smoke_test.py selfcheck <pkg>    # binding-only checks on <build>/stock or <build>/qs
 
 The cases run on the GPU; run `compare` on a Metal machine.
 """
@@ -592,9 +593,45 @@ def compare(argv):
     return 0 if counts.get("both", 0) == 0 and counts.get("stock-only", 0) == 0 else 1
 
 
+def selfcheck(pkg):
+    """Binding-only checks with no stock reference: each must hold on every build. The config
+    refusal (src/config.cpp) accepts only oMLX's (MLX_SDPA_PAD_HEAD_DIM, 1)."""
+    sys.path.insert(0, os.path.abspath(pkg))
+    import mlx.core as mx
+    checks = []
+
+    def raises(label, fn):
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001 - any refusal counts
+            checks.append((label, True, f"raised {type(e).__name__}"))
+        else:
+            checks.append((label, False, "accepted, should be refused"))
+
+    def accepted(label, fn):
+        try:
+            fn()
+            checks.append((label, True, "accepted"))
+        except Exception as e:  # noqa: BLE001
+            checks.append((label, False, f"raised {type(e).__name__}: {e}"))
+
+    raises("update(MLX_SDPA_PAD_HEAD_DIM, 0)", lambda: mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 0))
+    raises("update(MLX_SDPA_PAD_HEAD_DIM, 2)", lambda: mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 2))
+    raises("update(SOME_OTHER_KEY, 1)", lambda: mx.config.update("SOME_OTHER_KEY", 1))
+    accepted("update(MLX_SDPA_PAD_HEAD_DIM, 1)", lambda: mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 1))
+    print(f"selfcheck: {mx.__file__}")
+    for label, ok, detail in checks:
+        print(f"{'pass' if ok else 'FAIL':5} {label}: {detail}")
+    bad = sum(1 for _, ok, _ in checks if not ok)
+    print(f"\n{len(checks) - bad} pass, {bad} fail")
+    return 1 if bad else 0
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "run":
         run(sys.argv[2])
+    elif len(sys.argv) >= 3 and sys.argv[1] == "selfcheck":
+        sys.exit(selfcheck(sys.argv[2]))
     elif len(sys.argv) >= 2 and sys.argv[1] == "compare":
         sys.exit(compare(sys.argv[2:]))
     else:
