@@ -138,12 +138,12 @@ overrides:
       tag: source-only
       files: [kernel.txt]
 YAML
-if "$qpk" recipe apply extra.yaml --endpoint metal >bad 2>&1; then
+if "$qpk" recipe apply extra.yaml --endpoint metal --device "$device" >bad 2>&1; then
   echo "ERROR: recipe apply resolved unpinned extra.yaml tag without qpk lock" >&2
   exit 1
 fi
-"$qpk" lock --recipe extra.yaml --endpoint metal
-"$qpk" recipe apply extra.yaml --endpoint metal
+"$qpk" lock --recipe extra.yaml --endpoint metal --device "$device"
+"$qpk" recipe apply extra.yaml --endpoint metal --device "$device"
 test -f .quickpack/kernels/optional/kernel.txt
 test -f .quickpack/kernels/optional/LICENSE
 test ! -e .quickpack/kernels/optional/unselected

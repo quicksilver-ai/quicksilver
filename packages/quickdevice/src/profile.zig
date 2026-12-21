@@ -139,7 +139,72 @@ pub const Os = enum(u8) {
     }
 };
 
-pub const Origin = enum { missing, host, metal, catalog, derived, declared, user, project, environment, explicit };
+pub const Origin = enum {
+    missing,
+    host,
+    metal,
+    catalog,
+    derived,
+    declared,
+    user,
+    project,
+    environment,
+    explicit,
+
+    /// True iff this origin represents a live hardware/OS probe observation (`.host`, `.metal`)
+    /// or a capability derived directly from live hardware observation via `capability.zig`
+    /// (`.derived`). Never true for `.catalog`, `.declared`, `.user`, `.project`, `.environment`,
+    /// or `.explicit`.
+    pub fn isProbed(self: Origin) bool {
+        return self == .host or self == .metal or self == .derived;
+    }
+};
+
+/// Single-owner catalog entry for a hardware capability feature (#826).
+/// When `attested == true`, a target requiring this feature matches ONLY when a live
+/// `.host` or `.metal` probe reported it — catalog enrichment, declared devices, and
+/// overlays may remove an attested feature but may never add or forge one.
+pub const FeatureSpec = struct {
+    name: []const u8,
+    attested: bool = false,
+};
+
+pub const FEATURE_CATALOG = [_]FeatureSpec{
+    // Hardware-attested features (live .host/.metal probe only).
+    .{ .name = "metal4", .attested = true },
+    .{ .name = "nax_int8", .attested = true },
+    .{ .name = "nax_bf16", .attested = true },
+    // Non-attested capability features.
+    .{ .name = "bf16", .attested = false },
+    .{ .name = "fp16", .attested = false },
+    .{ .name = "int8", .attested = false },
+    .{ .name = "fp8", .attested = false },
+    .{ .name = "fp4", .attested = false },
+    .{ .name = "simdgroup_matrix", .attested = false },
+    .{ .name = "flash_attn", .attested = false },
+    .{ .name = "rdna4", .attested = false },
+    .{ .name = "wmma_bf16", .attested = false },
+    .{ .name = "wmma_fp8", .attested = false },
+    .{ .name = "wave32", .attested = false },
+    .{ .name = "mfma", .attested = false },
+    .{ .name = "wave64", .attested = false },
+    .{ .name = "tma", .attested = false },
+    .{ .name = "tensor_cores", .attested = false },
+};
+
+pub fn lookupFeatureSpec(name: []const u8) ?FeatureSpec {
+    @setEvalBranchQuota(10000);
+    for (FEATURE_CATALOG) |spec| {
+        if (std.ascii.eqlIgnoreCase(spec.name, name)) return spec;
+    }
+    return null;
+}
+
+/// True iff `name` is marked `attested = true` in `FEATURE_CATALOG`.
+pub fn isAttestedFeature(name: []const u8) bool {
+    if (lookupFeatureSpec(name)) |spec| return spec.attested;
+    return false;
+}
 
 pub const Provenance = struct {
     name: Origin = .missing,
@@ -602,6 +667,12 @@ pub const DeviceProfile = struct {
         while (self.features_origins.items.len < self.features.len) self.features_origins.appendAssumeCapacity(.missing);
         self.features = try appendStrItem(allocator, self.features, trimmed);
         self.features_origins.appendAssumeCapacity(origin);
+    }
+
+    /// True iff `feature` is present with a live probe / capability-derived origin (`.host`, `.metal`, `.derived`).
+    pub fn hasProbedFeature(self: *const DeviceProfile, feature: []const u8) bool {
+        const orig = self.featureOrigin(feature) orelse return false;
+        return orig.isProbed();
     }
 
     pub fn addTag(self: *DeviceProfile, allocator: Allocator, tag: []const u8) !void {
