@@ -871,6 +871,20 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
             ctx.dev.info.api_version,
             @intFromEnum(fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode),
         ));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            ctx.dev.raw,
+            fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.ptr,
+            fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_msl.len,
+            ctx.dev.info.api_version,
+            @intFromEnum(fusion_gen.nax_bf16_gemm_mxfp4_split_bf16_metal_math_mode),
+        ));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            ctx.dev.raw,
+            fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.ptr,
+            fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_msl.len,
+            ctx.dev.info.api_version,
+            @intFromEnum(fusion_gen.nax_int8_gemm_mxfp4_split_bf16_metal_math_mode),
+        ));
     }
 
     // Zero precompiled misses across every declared unit and mode.

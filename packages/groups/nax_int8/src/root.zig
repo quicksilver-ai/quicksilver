@@ -29,8 +29,8 @@ pub fn source(comptime name: []const u8) []const u8 {
     @compileError("kernel unit not in KERNEL_UNITS: " ++ name);
 }
 
-pub const EXPECTED_DEV_GRAPH_COUNT: usize = 22;
-pub const EXPECTED_AOT_GRAPH_COUNT: usize = 22;
+pub const EXPECTED_DEV_GRAPH_COUNT: usize = 26;
+pub const EXPECTED_AOT_GRAPH_COUNT: usize = 26;
 
 // Single-owner exports of canonical NAX INT8 nodes and graphs.
 pub const node_int8_dense_act_loader = graphs.node_int8_dense_act_loader;
@@ -48,6 +48,9 @@ pub const node_hint8_gemv_scale_fold = graphs.node_hint8_gemv_scale_fold;
 pub const node_mxfp4_int8_tgp_weight_loader = graphs.node_mxfp4_int8_tgp_weight_loader;
 pub const node_mxfp4_int8_inline_scale_fold = graphs.node_mxfp4_int8_inline_scale_fold;
 pub const node_mxfp4_gemv_scale_fold = graphs.node_mxfp4_gemv_scale_fold;
+pub const node_mxfp4_split_int8_tgp_weight_loader = graphs.node_mxfp4_split_int8_tgp_weight_loader;
+pub const node_mxfp4_split_int8_inline_scale_fold = graphs.node_mxfp4_split_int8_inline_scale_fold;
+pub const node_mxfp4_split_gemv_scale_fold = graphs.node_mxfp4_split_gemv_scale_fold;
 pub const node_gguf_q8_0_int8_tgp_weight_loader = graphs.node_gguf_q8_0_int8_tgp_weight_loader;
 pub const node_gguf_q8_0_inline_scale_fold = graphs.node_gguf_q8_0_inline_scale_fold;
 pub const node_b256f_scale_fold = graphs.node_b256f_scale_fold;
@@ -91,6 +94,7 @@ pub const NAX_INT8_SINGLE_GRAPHS = [_]fusion.tree.Graph{
     graphs.graph_nax_int8_gemm_b256f_bias_bf16,
     graphs.graph_nax_int8_gemm_hint4m_g32_bf16,
     graphs.graph_nax_int8_gemm_mxfp4_bf16,
+    graphs.graph_nax_int8_gemm_mxfp4_split_bf16,
     graphs.graph_nax_int8_moe_i8_b256f_bf16,
     graphs.graph_nax_int8_moe_i8_b256f_scatter_f32,
     graphs.graph_nax_int8_moe_hint4l_g16_bf16,
@@ -99,6 +103,8 @@ pub const NAX_INT8_SINGLE_GRAPHS = [_]fusion.tree.Graph{
     graphs.graph_nax_int8_moe_hint8_packed_bf16,
     graphs.graph_nax_int8_moe_mxfp4_bf16,
     graphs.graph_nax_int8_moe_mxfp4_scatter_f32,
+    graphs.graph_nax_int8_moe_mxfp4_split_bf16,
+    graphs.graph_nax_int8_moe_mxfp4_split_scatter_f32,
     graphs.graph_nax_int8_gemv_i8_b256f_m1_bf16,
     graphs.graph_nax_int8_gemv_i8_b256f_m4_bf16,
     graphs.graph_nax_int8_gemv_hint8_packed_m1_bf16,
@@ -106,6 +112,7 @@ pub const NAX_INT8_SINGLE_GRAPHS = [_]fusion.tree.Graph{
     graphs.graph_nax_int8_gemv_hint4l_g16_m1_residual_bf16,
     graphs.graph_nax_int8_gemv_hint4m_g32_m1_bf16,
     graphs.graph_nax_int8_gemv_mxfp4_m1_bf16,
+    graphs.graph_nax_int8_gemv_mxfp4_split_m1_bf16,
 };
 
 test "quickgroup-nax-int8: kernel headers have SPDX, zero hardcoded operand pointers, and real slot policy traits" {
@@ -157,10 +164,13 @@ test "quickgroup-nax-int8: kernel headers have SPDX, zero hardcoded operand poin
     try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "qs_hint4_lut_g16") != null);
     try std.testing.expect(std.mem.indexOf(u8, hint_loaders, "qs_hint4_lut_g32") != null);
 
-    // Vectorized 17B OCP MXFP4 -> INT8 loader, MoE grouped-GEMM core, and Wave-31B GEMV core.
+    // Vectorized 17B & zero-copy split OCP MXFP4 -> INT8 loaders, MoE grouped-GEMM core, and Wave-31B GEMV core.
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4Int8TgpWeightLoader") != null);
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4Int8InlineScaleFold") != null);
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4GemvScaleFold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4SplitInt8TgpWeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4SplitInt8InlineScaleFold") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "struct Mxfp4SplitGemvScaleFold") != null);
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_mxfp4_byte_to_i8x2") != null);
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_mxfp4_load_u64") != null);
     try std.testing.expect(std.mem.indexOf(u8, mxfp4_loader, "qs_mxfp4_e8m0_to_sw_x4") != null);
@@ -214,7 +224,7 @@ test "quickgroup-nax-int8: all NAX INT8 graphs bind .act source_loader, use nax_
         const first_buf = abi.buffers[act_slot].name;
         try std.testing.expect(std.mem.eql(u8, first_buf, "x_q") or std.mem.eql(u8, first_buf, "x_rot"));
         const second_buf = abi.buffers[act_slot + 1].name;
-        try std.testing.expect(std.mem.eql(u8, second_buf, "w_q") or std.mem.eql(u8, second_buf, "w_gu") or std.mem.eql(u8, second_buf, "w_packed"));
+        try std.testing.expect(std.mem.eql(u8, second_buf, "w_q") or std.mem.eql(u8, second_buf, "w_gu") or std.mem.eql(u8, second_buf, "w_packed") or std.mem.eql(u8, second_buf, "w_nibbles"));
     }
 
     // Swappable in-TGP quant, MoE, Wave-31B GEMV, and epilogue graphs belong to KernelGroup.nax_int8.
@@ -226,6 +236,7 @@ test "quickgroup-nax-int8: all NAX INT8 graphs bind .act source_loader, use nax_
         "nax_int8_gemm_b256f_bias_bf16",
         "nax_int8_gemm_hint4m_g32_bf16",
         "nax_int8_gemm_mxfp4_bf16",
+        "nax_int8_gemm_mxfp4_split_bf16",
         "nax_int8_moe_i8_b256f_bf16",
         "nax_int8_moe_i8_b256f_scatter_f32",
         "nax_int8_moe_hint4l_g16_bf16",
@@ -234,6 +245,8 @@ test "quickgroup-nax-int8: all NAX INT8 graphs bind .act source_loader, use nax_
         "nax_int8_moe_hint8_packed_bf16",
         "nax_int8_moe_mxfp4_bf16",
         "nax_int8_moe_mxfp4_scatter_f32",
+        "nax_int8_moe_mxfp4_split_bf16",
+        "nax_int8_moe_mxfp4_split_scatter_f32",
         "nax_int8_gemv_i8_b256f_m1_bf16",
         "nax_int8_gemv_i8_b256f_m4_bf16",
         "nax_int8_gemv_hint8_packed_m1_bf16",
@@ -241,6 +254,7 @@ test "quickgroup-nax-int8: all NAX INT8 graphs bind .act source_loader, use nax_
         "nax_int8_gemv_hint4l_g16_m1_residual_bf16",
         "nax_int8_gemv_hint4m_g32_m1_bf16",
         "nax_int8_gemv_mxfp4_m1_bf16",
+        "nax_int8_gemv_mxfp4_split_m1_bf16",
     };
     inline for (expected_nax_int8_ids) |gid| {
         try std.testing.expectEqual(fusion.contract.KernelGroup.nax_int8, graphs.graphGroup(gid));

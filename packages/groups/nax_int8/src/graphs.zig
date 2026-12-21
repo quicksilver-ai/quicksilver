@@ -102,6 +102,18 @@ fn refMxfp4GemvScaleFold(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("mxfp4_gemv_scale_fold");
 }
 
+fn refMxfp4SplitInt8TgpWeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("mxfp4_split_int8_tgp_weight_loader");
+}
+
+fn refMxfp4SplitInt8InlineScaleFold(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("mxfp4_split_int8_inline_scale_fold");
+}
+
+fn refMxfp4SplitGemvScaleFold(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("mxfp4_split_gemv_scale_fold");
+}
+
 fn refNaxInt8MoeCore(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("nax_int8_moe_core");
 }
@@ -559,6 +571,86 @@ pub const node_mxfp4_gemv_scale_fold: tree.KernelNode = tree.KernelNode.init(
         .cpp_header = "nax_int8/nax_int8_mxfp4_loader.qkh.hpp",
     },
     refMxfp4GemvScaleFold,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_mxfp4_split_int8_tgp_weight_loader: tree.KernelNode = tree.KernelNode.init(
+    "mxfp4_split_int8_tgp_weight_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_MXFP4, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_nibbles", .spec = .{ .buffer_ro = .{ .value_type = VT_MXFP4, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "w_scales", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = false, .col_idx = true, .k_idx = true, .batch_idx = false, .group_idx = true, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 64,
+        .block_k = 32,
+        .cpp_symbol = "Mxfp4SplitInt8TgpWeightLoader",
+        .cpp_header = "nax_int8/nax_int8_mxfp4_loader.qkh.hpp",
+    },
+    refMxfp4SplitInt8TgpWeightLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_mxfp4_split_int8_inline_scale_fold: tree.KernelNode = tree.KernelNode.init(
+    "mxfp4_split_int8_inline_scale_fold",
+    .{
+        .role = .k_fold,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .block_1d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_scale", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+        },
+        .needs_context = .{ .row_idx = true, .col_idx = false, .k_idx = false, .batch_idx = false, .group_idx = true, .lane_idx = false, .warp_idx = false, .row_len = false, .head_idx = false },
+        .load_schedule = .default,
+        .block_m = 64,
+        .block_k = 32,
+        .cpp_symbol = "Mxfp4SplitInt8InlineScaleFold",
+        .cpp_header = "nax_int8/nax_int8_mxfp4_loader.qkh.hpp",
+    },
+    refMxfp4SplitInt8InlineScaleFold,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_mxfp4_split_gemv_scale_fold: tree.KernelNode = tree.KernelNode.init(
+    "mxfp4_split_gemv_scale_fold",
+    .{
+        .role = .k_fold,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .block_1d,
+        .supported_tiles = &TILE_NAX_I8,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = c.ContextMask.empty,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 32,
+        .cpp_symbol = "Mxfp4SplitGemvScaleFold",
+        .cpp_header = "nax_int8/nax_int8_mxfp4_loader.qkh.hpp",
+    },
+    refMxfp4SplitGemvScaleFold,
     METAL_ONLY_BACKEND,
     null,
     null,
@@ -2079,6 +2171,43 @@ pub const graph_nax_int8_gemm_mxfp4_bf16: tree.Graph = .{
     },
 };
 
+/// Composable NAX INT8 GEMM composing zero-copy split OCP MXFP4 -> INT8 (FG=32) loader
+/// (`w_nibbles [N, K/2]` u8 / `[N, K/8]` u32 + `w_scales [N, K/32]` u8 UE8M0) with `NaxStoreBf16`.
+pub const graph_nax_int8_gemm_mxfp4_split_bf16: tree.Graph = .{
+    .single = .{
+        .matmul = tree.MatmulCore.init(
+            "nax_int8_gemm_mxfp4_split_bf16",
+            NAX_MATMUL_CORE_CONTRACT,
+            ROOT_OPERAND_CONSTRAINTS,
+            .{
+                .bm = 64,
+                .bn = 64,
+                .fg = 32,
+                .nsg = 4,
+                .sg_b = 4,
+                .mode2_pipe = false,
+                .paired_n = false,
+                .split_k = 1,
+                .swz = 2,
+                .comptime_n = 0,
+                .comptime_k = 0,
+                .bf16_layout = null,
+            },
+            null,
+            refNaxMatmulCore,
+            METAL_ONLY_BACKEND,
+            .{
+                .act_prepass = null,
+                .act = &node_int8_dense_act_loader,
+                .weight = &node_mxfp4_split_int8_tgp_weight_loader,
+                .k_fold = &node_mxfp4_split_int8_inline_scale_fold,
+                .store = &node_nax_store_bf16,
+            },
+            NAX_MATMUL_SLOT_CONTRACTS,
+        ),
+    },
+};
+
 fn makeNaxInt8MoeGraph(
     comptime id: []const u8,
     comptime fg: u16,
@@ -2170,7 +2299,7 @@ fn makeNaxInt8GemvGraph(
     };
 }
 
-// Composable NAX INT8 MoE Grouped-GEMM graphs (8).
+// Composable NAX INT8 MoE Grouped-GEMM graphs (10).
 pub const graph_nax_int8_moe_i8_b256f_bf16 = makeNaxInt8MoeGraph("nax_int8_moe_i8_b256f_bf16", 256, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_moe_i8_b256f_scatter_f32 = makeNaxInt8MoeGraph("nax_int8_moe_i8_b256f_scatter_f32", 256, &node_int8_tile_weight_loader, &node_b256f_scale_fold, &node_nax_int8_moe_weighted_scatter_store);
 pub const graph_nax_int8_moe_hint4l_g16_bf16 = makeNaxInt8MoeGraph("nax_int8_moe_hint4l_g16_bf16", 256, &node_hint4l_g16_tgp_weight_loader, &node_b256f_scale_fold, &node_nax_store_bf16);
@@ -2179,8 +2308,10 @@ pub const graph_nax_int8_moe_hint4m_g32_bf16 = makeNaxInt8MoeGraph("nax_int8_moe
 pub const graph_nax_int8_moe_hint8_packed_bf16 = makeNaxInt8MoeGraph("nax_int8_moe_hint8_packed_bf16", 256, &node_hint8_packed_tgp_weight_loader, &node_hint8_inline_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_moe_mxfp4_bf16 = makeNaxInt8MoeGraph("nax_int8_moe_mxfp4_bf16", 32, &node_mxfp4_int8_tgp_weight_loader, &node_mxfp4_int8_inline_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_moe_mxfp4_scatter_f32 = makeNaxInt8MoeGraph("nax_int8_moe_mxfp4_scatter_f32", 32, &node_mxfp4_int8_tgp_weight_loader, &node_mxfp4_int8_inline_scale_fold, &node_nax_int8_moe_weighted_scatter_store);
+pub const graph_nax_int8_moe_mxfp4_split_bf16 = makeNaxInt8MoeGraph("nax_int8_moe_mxfp4_split_bf16", 32, &node_mxfp4_split_int8_tgp_weight_loader, &node_mxfp4_split_int8_inline_scale_fold, &node_nax_store_bf16);
+pub const graph_nax_int8_moe_mxfp4_split_scatter_f32 = makeNaxInt8MoeGraph("nax_int8_moe_mxfp4_split_scatter_f32", 32, &node_mxfp4_split_int8_tgp_weight_loader, &node_mxfp4_split_int8_inline_scale_fold, &node_nax_int8_moe_weighted_scatter_store);
 
-// Composable Wave-31B 0-ULP Decode GEMV graphs (7).
+// Composable Wave-31B 0-ULP Decode GEMV graphs (8).
 pub const graph_nax_int8_gemv_i8_b256f_m1_bf16 = makeNaxInt8GemvGraph("nax_int8_gemv_i8_b256f_m1_bf16", &node_bf16_gemv_m1_act_loader, 8, 256, &node_int8_tile_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_gemv_i8_b256f_m4_bf16 = makeNaxInt8GemvGraph("nax_int8_gemv_i8_b256f_m4_bf16", &node_bf16_gemv_m4_act_loader, 8, 256, &node_int8_tile_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_gemv_hint8_packed_m1_bf16 = makeNaxInt8GemvGraph("nax_int8_gemv_hint8_packed_m1_bf16", &node_bf16_gemv_m1_act_loader, 8, 256, &node_hint8_packed_tgp_weight_loader, &node_hint8_gemv_scale_fold, &node_nax_store_bf16);
@@ -2188,6 +2319,7 @@ pub const graph_nax_int8_gemv_hint4l_g16_m1_bf16 = makeNaxInt8GemvGraph("nax_int
 pub const graph_nax_int8_gemv_hint4l_g16_m1_residual_bf16 = makeNaxInt8GemvGraph("nax_int8_gemv_hint4l_g16_m1_residual_bf16", &node_bf16_gemv_m1_act_loader, 8, 256, &node_hint4l_g16_tgp_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_residual_add_store_bf16);
 pub const graph_nax_int8_gemv_hint4m_g32_m1_bf16 = makeNaxInt8GemvGraph("nax_int8_gemv_hint4m_g32_m1_bf16", &node_bf16_gemv_m1_act_loader, 8, 256, &node_hint4m_g32_tgp_weight_loader, &node_w8a16_b256f_scale_fold, &node_nax_store_bf16);
 pub const graph_nax_int8_gemv_mxfp4_m1_bf16 = makeNaxInt8GemvGraph("nax_int8_gemv_mxfp4_m1_bf16", &node_bf16_gemv_m1_act_loader, 64, 32, &node_mxfp4_int8_tgp_weight_loader, &node_mxfp4_gemv_scale_fold, &node_nax_store_bf16);
+pub const graph_nax_int8_gemv_mxfp4_split_m1_bf16 = makeNaxInt8GemvGraph("nax_int8_gemv_mxfp4_split_m1_bf16", &node_bf16_gemv_m1_act_loader, 64, 32, &node_mxfp4_split_int8_tgp_weight_loader, &node_mxfp4_split_gemv_scale_fold, &node_nax_store_bf16);
 
 // ── FUS-2 PR 3a: LIN-01 (rotateH8X + gemvH8PreRotated), MOE-06, MOE-15 ───────
 
@@ -2216,6 +2348,7 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_int8_gemm_b256f_bias_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemm_hint4m_g32_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemm_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_gemm_mxfp4_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_moe_i8_b256f_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_moe_i8_b256f_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_moe_hint4l_g16_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
@@ -2224,6 +2357,8 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_int8_moe_hint8_packed_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_moe_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_moe_mxfp4_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_moe_mxfp4_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_moe_mxfp4_split_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemv_i8_b256f_m1_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemv_i8_b256f_m4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemv_hint8_packed_m1_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
@@ -2231,6 +2366,7 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_int8_gemv_hint4l_g16_m1_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemv_hint4m_g32_m1_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemv_mxfp4_m1_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_gemv_mxfp4_split_m1_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
 };
 
 pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
@@ -2257,6 +2393,7 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_nax_int8_gemm_b256f_bias_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemm_hint4m_g32_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemm_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_gemm_mxfp4_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_moe_i8_b256f_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_moe_i8_b256f_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_moe_hint4l_g16_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
@@ -2265,6 +2402,8 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_nax_int8_moe_hint8_packed_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_moe_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_moe_mxfp4_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_moe_mxfp4_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_moe_mxfp4_split_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemv_i8_b256f_m1_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemv_i8_b256f_m4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemv_hint8_packed_m1_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
@@ -2272,6 +2411,7 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_nax_int8_gemv_hint4l_g16_m1_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemv_hint4m_g32_m1_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
     .{ .graph = graph_nax_int8_gemv_mxfp4_m1_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
+    .{ .graph = graph_nax_int8_gemv_mxfp4_split_m1_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_int8 },
 };
 
 pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
@@ -2306,5 +2446,6 @@ pub const NaxInt8GemmHint4lG16ResidualBf16Params = params.HostParamsType(graph_n
 pub const NaxInt8GemmB256fBiasBf16Params = params.HostParamsType(graph_nax_int8_gemm_b256f_bias_bf16.single);
 pub const NaxInt8GemmHint4mG32Bf16Params = params.HostParamsType(graph_nax_int8_gemm_hint4m_g32_bf16.single);
 pub const NaxInt8GemmMxfp4Bf16Params = params.HostParamsType(graph_nax_int8_gemm_mxfp4_bf16.single);
+pub const NaxInt8GemmMxfp4SplitBf16Params = params.HostParamsType(graph_nax_int8_gemm_mxfp4_split_bf16.single);
 pub const NaxInt8MoeParams = params.HostParamsType(graph_nax_int8_moe_i8_b256f_bf16.single);
 pub const NaxInt8GemvParams = params.HostParamsType(graph_nax_int8_gemv_i8_b256f_m1_bf16.single);

@@ -660,6 +660,10 @@ fn refMxfp4WeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("mxfp4_weight_loader");
 }
 
+fn refMxfp4SplitWeightLoader(ctx: *tree.CpuRefContext) anyerror!void {
+    try ctx.record("mxfp4_split_weight_loader");
+}
+
 pub const node_fp8_e4m3_weight_loader: tree.KernelNode = tree.KernelNode.init(
     "fp8_e4m3_weight_loader",
     .{
@@ -809,6 +813,44 @@ pub const node_mxfp4_weight_loader: tree.KernelNode = tree.KernelNode.init(
     null,
 );
 
+pub const node_mxfp4_split_weight_loader: tree.KernelNode = tree.KernelNode.init(
+    "mxfp4_split_weight_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .tile_2d,
+        .supported_tiles = &TILE_NAX_BF16_K32,
+        .type_pairs = &.{.{ .in = VT_MXFP4, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_nibbles", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "w_scales", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+        },
+        .needs_context = .{
+            .row_idx = false,
+            .col_idx = true,
+            .k_idx = true,
+            .batch_idx = false,
+            .group_idx = true,
+            .lane_idx = false,
+            .warp_idx = false,
+            .row_len = false,
+            .head_idx = false,
+        },
+        .load_schedule = .default,
+        .block_m = 16,
+        .block_k = 32,
+        .cpp_symbol = "Mxfp4SplitWeightLoader",
+        .cpp_header = "nax_bf16/nax_bf16_formats_loaders.qkh.hpp",
+    },
+    refMxfp4SplitWeightLoader,
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
 /// Composable Metal 4.0 NAX BF16 GEMM with swappable FP8 E4M3 weight loader (`k_fold = null`).
 pub const graph_nax_bf16_gemm_fp8_e4m3_bf16: tree.Graph = makeNaxBf16QuantGraph(
     "nax_bf16_gemm_fp8_e4m3_bf16",
@@ -831,6 +873,12 @@ pub const graph_nax_bf16_gemm_q8_0_bf16: tree.Graph = makeNaxBf16QuantGraph(
 pub const graph_nax_bf16_gemm_mxfp4_bf16: tree.Graph = makeNaxBf16QuantGraph(
     "nax_bf16_gemm_mxfp4_bf16",
     &node_mxfp4_weight_loader,
+);
+
+/// Composable Metal 4.0 NAX BF16 GEMM with swappable zero-copy split OCP MXFP4 loader (`k_fold = null`).
+pub const graph_nax_bf16_gemm_mxfp4_split_bf16: tree.Graph = makeNaxBf16QuantGraph(
+    "nax_bf16_gemm_mxfp4_split_bf16",
+    &node_mxfp4_split_weight_loader,
 );
 
 // ── 2D 128x128 Block-Scale FP8 E4M3 Weight Loader, Narrow Decode Core & MoE Core ──
@@ -1006,6 +1054,13 @@ pub const graph_nax_bf16_narrow_fp8_b128_bf16: tree.Graph = makeNaxBf16NarrowGra
 pub const graph_nax_bf16_narrow_mxfp4_bf16: tree.Graph = makeNaxBf16NarrowGraph(
     "nax_bf16_narrow_mxfp4_bf16",
     &node_mxfp4_weight_loader,
+    &node_nax_bf16_store_bf16,
+);
+
+/// Composable Metal 4.0 NAX BF16 narrow small-M / Split-K decode GEMM (zero-copy split OCP MXFP4).
+pub const graph_nax_bf16_narrow_mxfp4_split_bf16: tree.Graph = makeNaxBf16NarrowGraph(
+    "nax_bf16_narrow_mxfp4_split_bf16",
+    &node_mxfp4_split_weight_loader,
     &node_nax_bf16_store_bf16,
 );
 
@@ -1196,6 +1251,20 @@ pub const graph_nax_bf16_moe_mxfp4_scatter_f32: tree.Graph = makeNaxBf16MoeGraph
     &node_nax_bf16_moe_weighted_scatter_store,
 );
 
+/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (swappable zero-copy split OCP MXFP4, grouped BF16 output).
+pub const graph_nax_bf16_moe_mxfp4_split_bf16: tree.Graph = makeNaxBf16MoeGraph(
+    "nax_bf16_moe_mxfp4_split_bf16",
+    &node_mxfp4_split_weight_loader,
+    &node_nax_bf16_store_bf16,
+);
+
+/// Composable Metal 4.0 NAX BF16 MoE grouped GEMM (swappable zero-copy split OCP MXFP4, weighted f32 scatter-add).
+pub const graph_nax_bf16_moe_mxfp4_split_scatter_f32: tree.Graph = makeNaxBf16MoeGraph(
+    "nax_bf16_moe_mxfp4_split_scatter_f32",
+    &node_mxfp4_split_weight_loader,
+    &node_nax_bf16_moe_weighted_scatter_store,
+);
+
 pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_gemm_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_nn_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
@@ -1210,6 +1279,7 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_gemm_q4_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q8_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_mxfp4_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_narrow_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_narrow_nt_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
@@ -1217,6 +1287,7 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_narrow_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_narrow_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_narrow_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_mxfp4_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_moe_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_moe_nt_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_moe_q4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
@@ -1224,6 +1295,8 @@ pub const DEVICE_SMOKE_GRAPHS = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_moe_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_moe_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_moe_mxfp4_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_mxfp4_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_mxfp4_split_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
@@ -1240,6 +1313,7 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_gemm_q4_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_q8_0_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_gemm_mxfp4_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_gemm_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_narrow_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_narrow_nt_residual_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
@@ -1247,6 +1321,7 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_narrow_q4_g64_silu_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_narrow_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_narrow_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_narrow_mxfp4_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_moe_nt_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_moe_nt_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_moe_q4_g64_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
@@ -1254,6 +1329,8 @@ pub const PHASE1_AOT_MATRIX = [_]AotMatrixEntry{
     .{ .graph = graph_nax_bf16_moe_fp8_b128_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_moe_mxfp4_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
     .{ .graph = graph_nax_bf16_moe_mxfp4_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_mxfp4_split_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
+    .{ .graph = graph_nax_bf16_moe_mxfp4_split_scatter_f32, .math_order = .fast_lossless, .backend = .metal, .group = .nax_bf16 },
 };
 
 pub fn graphGroup(comptime root_id: []const u8) c.KernelGroup {
