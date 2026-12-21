@@ -37,7 +37,7 @@ fn copyVerdictWhyToHost(v: *qe.Verdict) void {
 }
 
 test "copyVerdictWhyToHost is idempotent on aliased thread-local slice (#918)" {
-    var v = qe.Verdict.refuse(.invalid_request, "plugin-reason");
+    var v = qe.Verdict.refuse(.failed, "plugin-reason");
     copyVerdictWhyToHost(&v);
     try std.testing.expectEqualStrings("plugin-reason", qe.items(u8, v.why));
     // Second call where `v.why` already points into `g_last_open_why_buf` must not alias-panic.
