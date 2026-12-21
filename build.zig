@@ -253,6 +253,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .target = opts.target,
         .optimize = opts.optimize,
         .imports = &.{
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
@@ -293,6 +294,11 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .optimize = .ReleaseFast,
             .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
+        const kg_elem_host = b.createModule(.{
+            .root_source_file = b.path("packages/groups/elem/root.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+        });
         const kg_llm_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/llm/root.zig"),
             .target = host,
@@ -319,6 +325,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .target = host,
             .optimize = .ReleaseFast,
             .imports = &.{
+                .{ .name = "quickgroup_elem", .module = kg_elem_host },
                 .{ .name = "quickgroup_llm", .module = kg_llm_host },
                 .{ .name = "quickgroup_ops", .module = kg_ops_host },
                 .{ .name = "quickgroup_nax", .module = kg_nax_host },
@@ -341,6 +348,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             kg_smoke_host,
             metal_verify_host,
             kg_formats_host,
+            kg_elem_host,
             kg_llm_host,
             kg_ops_host,
             kg_nax_host,
@@ -971,15 +979,17 @@ pub fn addZigCheck(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    metal_units_mod: *std.Build.Module,
     qsenv_mod: *std.Build.Module,
 ) *std.Build.Step {
-    return addZigCheckHandles(b, test_step, optimize, qsenv_mod).step;
+    return addZigCheckHandles(b, test_step, optimize, metal_units_mod, qsenv_mod).step;
 }
 
 fn addZigCheckHandles(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    metal_units_mod: *std.Build.Module,
     qsenv_mod: *std.Build.Module,
 ) ZigCheckHandles {
     const host = b.graph.host;
@@ -1028,6 +1038,9 @@ fn addZigCheckHandles(
         .root_source_file = b.path("src/zigcheck/tests.zig"),
         .target = host,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "metal_units", .module = metal_units_mod },
+        },
     });
     test_mod.addImport("qsenv", qsenv_mod);
     test_mod.addOptions("zc_test_opts", zc_test_opts);
@@ -1042,6 +1055,9 @@ fn addZigCheckHandles(
         .root_source_file = b.path("src/zigcheck/main.zig"),
         .target = host,
         .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "metal_units", .module = metal_units_mod },
+        },
     });
     exe_mod.addImport("qsenv", qsenv_mod);
     const exe = b.addExecutable(.{
@@ -1413,7 +1429,7 @@ pub fn build(b: *std.Build) void {
         b.step("kernel-group-manifest-check", "Verify packages/groups/*/quickpack.yaml deps cover @import/.cpp_header/#include and are acyclic").dependOn(&run_kg_manifest.step);
     }
 
-    const zc_handles = addZigCheckHandles(b, test_step, optimize, core_host.qsenv);
+    const zc_handles = addZigCheckHandles(b, test_step, optimize, core_host.metal_units, core_host.qsenv);
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{
@@ -2854,6 +2870,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },

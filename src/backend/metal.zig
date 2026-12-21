@@ -6,10 +6,10 @@ const builtin = @import("builtin");
 const qs_metal_c = @import("qs_metal_c");
 const qd_observe = @import("qd_observe");
 const capability = @import("capability");
-const metal_units = @import("metal_units");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const precompiled_metallibs = @import("precompiled_metallibs");
+const metal_units = @import("metal_units");
 const Error = types.Error;
 const MathMode = types.MathMode;
 
@@ -40,13 +40,6 @@ const c_impl = struct {
             out_has_heap: ?*c_int,
         ) c_int;
         pub extern "c" fn qs_buffer_retain_count(buf: ?*anyopaque) usize;
-        pub extern "c" fn qs_library_is_precompiled(
-            dev: ?*anyopaque,
-            source: [*]const u8,
-            source_len: usize,
-            lang_ver: u32,
-            math_mode: c_int,
-        ) c_int;
     } else struct {};
 
     pub extern "c" fn qs_device_default() ?*anyopaque;
@@ -75,7 +68,16 @@ const c_impl = struct {
         metallib_len: usize,
     ) c_int;
     pub extern "c" fn qs_library_precompiled_count() c_int;
+    pub extern "c" fn qs_library_is_precompiled(
+        dev: ?*anyopaque,
+        source: [*]const u8,
+        source_len: usize,
+        lang_ver: u32,
+        math_mode: c_int,
+    ) c_int;
     pub extern "c" fn qs_precompiled_lang_ver_matches(entry_lang_ver: u32, runtime_lang_ver: u32) c_int;
+    pub extern "c" fn qs_library_record_precompiled_miss() u64;
+    pub extern "c" fn qs_library_precompiled_miss_count() u64;
 
     pub extern "c" fn qs_pipeline_compile(
         dev: ?*anyopaque,
@@ -84,6 +86,8 @@ const c_impl = struct {
         fn_name: [*:0]const u8,
         lang_ver: u32,
         math_mode: c_int,
+        jit_math_mode: u32,
+        macro_mask: u32,
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
     ) ?*anyopaque;
@@ -154,6 +158,7 @@ const c_impl = struct {
     pub extern "c" fn qs_cmdbuf_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
     pub extern "c" fn qs_cmdbuf_commit_and_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
     pub extern "c" fn qs_cmdbuf_release(cb: ?*anyopaque) void;
+    pub const checkPrecompiledHitOrMissForTest = checkPrecompiledHitOrMiss;
 };
 
 /// Test-only access to raw Metal C symbols (PG-V1 / F8): non-test callers MUST go through
@@ -165,6 +170,7 @@ else
 
 var g_precompiled_registered: std.atomic.Value(u8) = .init(0);
 var g_precompiled_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_precompiled_miss_logged: std.atomic.Value(u8) = .init(0);
 // Cached host Metal language version from the first observed device. Assumes a single
 // Metal device per process (Apple Silicon Macs expose one integrated GPU).
 var g_metal_lang_ver: std.atomic.Value(u32) = .init(0);
@@ -188,13 +194,19 @@ fn registerPrecompiledLibraries() void {
     if (g_precompiled_registered.load(.monotonic) != 0) return;
     for (precompiled_metallibs.entries) |entry| {
         if (entry.metallib.len == 0) continue;
-        _ = c_impl.qs_library_register_precompiled(
+        const rc = c_impl.qs_library_register_precompiled(
             &entry.source_sha256,
             entry.lang_ver,
             entry.math_mode,
             entry.metallib.ptr,
             entry.metallib.len,
         );
+        if (rc != 0) {
+            if (comptime builtin.mode == .debug) {
+                @panic("qs_library_register_precompiled failed");
+            }
+            std.log.err("[quicksilver] failed to register precompiled metallib '{s}' (rc={d})", .{ entry.name, rc });
+        }
     }
     g_precompiled_registered.store(1, .release);
 }
@@ -481,6 +493,32 @@ fn copyD2H(_: *anyopaque, dst: []u8, src_buf: *anyopaque, src_off: usize) Error!
     @memcpy(dst, src_ptr[src_off .. src_off + dst.len]);
 }
 
+/// Records a loud AOT precompile miss when a cataloged `(source, mode)` unit falls back to JIT.
+/// Returns `true` iff a miss was recorded. Debug builds panic when `panic_on_miss` is true;
+/// Release builds record the telemetry counter and log once so serving continues.
+fn checkPrecompiledHitOrMiss(
+    precompile_enabled: bool,
+    source: []const u8,
+    mu_mode: metal_units.MathMode,
+    hit: bool,
+    fn_name_z: [:0]const u8,
+    panic_on_miss: bool,
+) bool {
+    if (!precompile_enabled or hit) return false;
+    if (!metal_units.expectsPrecompiled(source, mu_mode)) return false;
+    const misses = c_impl.qs_library_record_precompiled_miss();
+    if (panic_on_miss) {
+        @panic("precompiled Metal unit missed AOT registry and fell back to JIT");
+    }
+    if (g_precompiled_miss_logged.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) {
+        std.debug.print(
+            "[quicksilver] precompiled Metal unit missed AOT registry and fell back to JIT (fn={s}, mode={s}, misses={d}); serving continues\n",
+            .{ fn_name_z, mu_mode.name(), misses },
+        );
+    }
+    return true;
+}
+
 fn kernelCompile(
     dev: *anyopaque,
     lang: hal.KernelLanguage,
@@ -494,16 +532,30 @@ fn kernelCompile(
         .msl => blk: {
             registerPrecompiledLibraries();
             const lang_ver = try resolveMetalLangVer(dev);
-            break :blk c_impl.qs_pipeline_compile(
+            const mu_mode: metal_units.MathMode = switch (math_mode) {
+                .fast => .fast,
+                .precise => .precise,
+                .relaxed => .relaxed,
+                .mlx_safe => .mlx_safe,
+            };
+            const co = metal_units.compileOptions(mu_mode, .metal3_2);
+            const compiled = c_impl.qs_pipeline_compile(
                 dev,
                 source.ptr,
                 source.len,
                 fn_name_z.ptr,
                 lang_ver,
                 @intFromEnum(math_mode),
+                @intFromEnum(co.jit_math_mode),
+                co.macro_mask,
                 &max_tg,
                 &simd_w,
             );
+            if (compiled != null and comptime precompiled_metallibs.precompile_enabled) {
+                const hit = c_impl.qs_library_is_precompiled(dev, source.ptr, source.len, lang_ver, @intFromEnum(math_mode)) == 1;
+                _ = checkPrecompiledHitOrMiss(true, source, mu_mode, hit, fn_name_z, comptime builtin.mode == .debug);
+            }
+            break :blk compiled;
         },
         .metallib => blk: {
             if (math_mode == .precise or math_mode == .mlx_safe) return Error.PipelineCompileFailed;
@@ -640,8 +692,32 @@ comptime {
     {
         @compileError("QS_MATH_* mismatch with types.MathMode / metal_units.MathMode");
     }
+    if (qs_metal_c.QS_JIT_MATH_FAST != @intFromEnum(metal_units.JitMathMode.fast) or
+        qs_metal_c.QS_JIT_MATH_SAFE != @intFromEnum(metal_units.JitMathMode.safe) or
+        qs_metal_c.QS_JIT_MATH_RELAXED != @intFromEnum(metal_units.JitMathMode.relaxed))
+    {
+        @compileError("QS_JIT_MATH_* mismatch with metal_units.JitMathMode");
+    }
+    if (qs_metal_c.QS_MACRO_REQUIRE_PRECISE != metal_units.MACRO_REQUIRE_PRECISE or
+        qs_metal_c.QS_MACRO_FP_CONTRACT_ON != metal_units.MACRO_FP_CONTRACT_ON or
+        qs_metal_c.QS_MACRO_FAST_MATH != metal_units.MACRO_FAST_MATH)
+    {
+        @compileError("QS_MACRO_* mismatch with metal_units.MACRO_*");
+    }
 
     for (@typeInfo(qs_metal_c).@"struct".decl_names) |dname| {
+        if (std.mem.startsWith(u8, dname, "QS_JIT_MATH_")) {
+            const known = std.mem.eql(u8, dname, "QS_JIT_MATH_FAST") or
+                std.mem.eql(u8, dname, "QS_JIT_MATH_SAFE") or
+                std.mem.eql(u8, dname, "QS_JIT_MATH_RELAXED");
+            if (!known) @compileError("unmapped QS_JIT_MATH_* enumerator in qs_metal.h: " ++ dname);
+        }
+        if (std.mem.startsWith(u8, dname, "QS_MACRO_")) {
+            const known = std.mem.eql(u8, dname, "QS_MACRO_REQUIRE_PRECISE") or
+                std.mem.eql(u8, dname, "QS_MACRO_FP_CONTRACT_ON") or
+                std.mem.eql(u8, dname, "QS_MACRO_FAST_MATH");
+            if (!known) @compileError("unmapped QS_MACRO_* enumerator in qs_metal.h: " ++ dname);
+        }
         if (std.mem.startsWith(u8, dname, "QS_MATH_")) {
             const known = std.mem.eql(u8, dname, "QS_MATH_FAST") or
                 std.mem.eql(u8, dname, "QS_MATH_PRECISE") or

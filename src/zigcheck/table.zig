@@ -4,6 +4,7 @@
 //! Rows are sorted by `id` (one block per row) to keep rebases mechanical across owner PRs.
 
 const std = @import("std");
+const metal_units = @import("metal_units");
 const qsenv = @import("qsenv");
 const root = @import("root.zig");
 const Row = root.Row;
@@ -4305,6 +4306,24 @@ pub const rows = [_]Row{
             .receiver = "self",
             .drop_guard_var = "prev_refs",
         } },
+    },
+    .{
+        .id = "MU-1",
+        .added_by = "kg-precompile-b2",
+        .scope = &.{"src/"},
+        .owners = &.{
+            .{ .path = "src/metal_units.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/custom_kernel.zig", .decl = "PRELUDE_MSL" },
+                .name = "@" ++ "embedFile",
+                .count = 1,
+                .reason = "N01 custom-kernel user-template prelude header (JIT by design)",
+                .remover = "none: N01 custom-kernel prelude",
+            },
+        },
+        .rule = .{ .no_embed_suffixes = &metal_units.METAL_SOURCE_SUFFIXES },
     },
     .{
         .id = "OA-V1",

@@ -6,6 +6,7 @@
 //! and compiler macros cannot drift apart.
 
 const std = @import("std");
+const kg_elem = @import("quickgroup_elem");
 const kg_llm = @import("quickgroup_llm");
 const kg_ops = @import("quickgroup_ops");
 const kg_nax = @import("quickgroup_nax");
@@ -59,9 +60,19 @@ pub const AotPolicy = enum {
     jit_only,
 };
 
-/// AOT Metal compile options (math mode + preprocessor macros + declared std).
-/// Macros and math modes mirror `src/c/qs_metal.m` JIT compilation; Slice 2 unifies
-/// JIT and AOT option generation through the C ABI.
+pub const JitMathMode = enum(u32) {
+    fast = 0,
+    safe = 1,
+    relaxed = 2,
+};
+
+pub const MACRO_REQUIRE_PRECISE: u32 = 1 << 0;
+pub const MACRO_FP_CONTRACT_ON: u32 = 1 << 1;
+pub const MACRO_FAST_MATH: u32 = 1 << 2;
+
+/// Single authoritative owner of Metal AOT and JIT compile options (math mode +
+/// preprocessor macros + declared std). Both `scripts/qs_aot.zig` (AOT) and
+/// `src/backend/metal.zig` -> `src/c/qs_metal.m` (JIT) consume this function directly.
 pub const CompileOptions = struct {
     std_flag: []const u8,
     min_os_flag: []const u8,
@@ -69,6 +80,8 @@ pub const CompileOptions = struct {
     legacy_math_mode_flag: []const u8,
     fallback_fast_math_flag: []const u8,
     macros: []const []const u8,
+    jit_math_mode: JitMathMode,
+    macro_mask: u32,
     lang_ver: u32,
 };
 
@@ -81,6 +94,8 @@ pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
             .legacy_math_mode_flag = "-fmath-mode=safe",
             .fallback_fast_math_flag = "-fno-fast-math",
             .macros = &.{"-DQS_REQUIRE_PRECISE=1"},
+            .jit_math_mode = .safe,
+            .macro_mask = MACRO_REQUIRE_PRECISE,
             .lang_ver = metal_std.langVer(),
         },
         .mlx_safe => .{
@@ -90,6 +105,8 @@ pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
             .legacy_math_mode_flag = "-fmath-mode=safe",
             .fallback_fast_math_flag = "-fno-fast-math",
             .macros = &.{ "-DQS_REQUIRE_PRECISE=1", "-DQS_FP_CONTRACT_ON=1" },
+            .jit_math_mode = .safe,
+            .macro_mask = MACRO_REQUIRE_PRECISE | MACRO_FP_CONTRACT_ON,
             .lang_ver = metal_std.langVer(),
         },
         .fast => .{
@@ -99,6 +116,8 @@ pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
             .legacy_math_mode_flag = "-fmath-mode=fast",
             .fallback_fast_math_flag = "-ffast-math",
             .macros = &.{"-DQS_FAST_MATH=1"},
+            .jit_math_mode = .fast,
+            .macro_mask = MACRO_FAST_MATH,
             .lang_ver = metal_std.langVer(),
         },
         .relaxed => .{
@@ -108,6 +127,8 @@ pub fn compileOptions(mode: MathMode, metal_std: MetalStd) CompileOptions {
             .legacy_math_mode_flag = "-fmath-mode=relaxed",
             .fallback_fast_math_flag = "-fno-fast-math",
             .macros = &.{},
+            .jit_math_mode = .relaxed,
+            .macro_mask = 0,
             .lang_ver = metal_std.langVer(),
         },
     };
@@ -118,6 +139,11 @@ pub const UnitId = enum {
     qs_mlx_nax_qmm,
     qs_mlx_nax_sdpa,
     qs_mlx_nax_gemm_thin,
+    kg_elem_unary_binary,
+    kg_elem_movement,
+    kg_elem_reduce_tile,
+    kg_elem_index_sort_quant,
+    kg_elem_nn_sdpa,
     kg_ops_copy,
     kg_ops_layout,
     kg_ops_norm_reduce,
@@ -155,36 +181,72 @@ pub fn llmUnitMathMode(is_metal: bool, declared: kg_llm.UnitMathMode) MathMode {
 }
 
 /// Single authoritative table of all static Metal compilation units.
-/// Covers all 14 static units (4 remaining legacy `src/metal` units +
-/// 6 `quickgroup-ops` units + 2 `quickgroup-llm` units + `quickgroup-formats` + `quickgroup-common` smoke).
+/// Slice 2 adds `.fast` precompilation for all 5 dual-mode units and registers all 5
+/// `quickgroup_elem` units (28 entries total across 23 units including `quickgroup_attn`),
+/// routing all static production call sites through this table.
 pub const units = [_]Unit{
     .{
         .id = .qs_nax_ops,
         .name = "qs_nax_ops.metal",
         .source = kg_nax.NAX_OPS_MSL,
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
     },
     .{
         .id = .qs_mlx_nax_qmm,
         .name = "qs_mlx_nax_qmm.metal",
         .source = kg_nax.QMM_MSL,
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
     },
     .{
         .id = .qs_mlx_nax_sdpa,
         .name = "qs_mlx_nax_sdpa.metal",
         .source = kg_nax.SDPA_MSL,
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
     },
     .{
         .id = .qs_mlx_nax_gemm_thin,
         .name = "qs_mlx_nax_gemm_thin.metal",
         .source = kg_nax.GEMM_THIN_MSL,
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_elem_unary_binary,
+        .name = "qs_elem_unary_binary.qk.hpp",
+        .source = kg_elem.UNARY_BINARY_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_movement,
+        .name = "qs_elem_movement.qk.hpp",
+        .source = kg_elem.MOVEMENT_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_reduce_tile,
+        .name = "qs_elem_reduce_tile.qk.hpp",
+        .source = kg_elem.REDUCE_TILE_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_index_sort_quant,
+        .name = "qs_elem_index_sort_quant.qk.hpp",
+        .source = kg_elem.INDEX_SORT_QUANT_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_elem_nn_sdpa,
+        .name = "qs_elem_nn_sdpa.qk.hpp",
+        .source = kg_elem.NN_SDPA_MSL,
+        .modes = &.{.precise},
+        .metal_std = .metal3_2,
     },
     .{
         .id = .kg_ops_copy,
@@ -218,7 +280,7 @@ pub const units = [_]Unit{
         .id = .kg_ops_matmul,
         .name = "qs_ops_matmul.qk.hpp",
         .source = kg_ops.MATMUL_MSL,
-        .modes = &.{.precise},
+        .modes = &.{ .precise, .fast },
         .metal_std = .metal3_2,
     },
     .{
@@ -286,6 +348,29 @@ pub const units = [_]Unit{
     },
 };
 
+/// Single authoritative list of Metal/kernel source file suffixes owned by `metal_units`.
+/// `zigcheck` rule `MU-1` imports this list directly so non-Metal `@embedFile` targets
+/// (such as `.tsv`, `.cu`, `.md`) pass without allow rows and no second suffix list exists.
+pub const METAL_SOURCE_SUFFIXES = [_][]const u8{
+    ".metal",
+    ".qk.hpp",
+    ".qkh.hpp",
+    ".h",
+};
+
+comptime {
+    for (units) |u| {
+        var matched = false;
+        for (METAL_SOURCE_SUFFIXES) |suf| {
+            if (std.mem.endsWith(u8, u.name, suf)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) @compileError("metal_units: unit '" ++ u.name ++ "' suffix missing from METAL_SOURCE_SUFFIXES");
+    }
+}
+
 pub fn get(id: UnitId) Unit {
     for (units) |u| {
         if (u.id == id) return u;
@@ -307,4 +392,28 @@ pub fn sourceSha256(src: []const u8) [32]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(src, &digest, .{});
     return digest;
+}
+
+/// Returns true iff `source` matches a `.precompiled` static unit in `units` that declares `mode`.
+/// Checks pointer+length fast path first (covers all `.rodata` slices), then exact byte match
+/// (covers runtime-assembled copies such as `assembleFormatsMsl` / `assembleSmokeMsl`).
+pub fn expectsPrecompiled(source: []const u8, mode: MathMode) bool {
+    for (units) |u| {
+        if (u.aot != .precompiled) continue;
+        if (source.len == u.source.len) {
+            if (source.ptr == u.source.ptr or std.mem.eql(u8, source, u.source)) {
+                return supportsMode(u.id, mode);
+            }
+        }
+    }
+    return false;
+}
+
+/// Returns true iff `mode` is declared in `unit.modes` for `id`.
+pub fn supportsMode(id: UnitId, mode: MathMode) bool {
+    const u = get(id);
+    for (u.modes) |m| {
+        if (m == mode) return true;
+    }
+    return false;
 }

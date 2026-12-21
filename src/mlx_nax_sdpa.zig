@@ -3,11 +3,11 @@
 //!
 //! Ported from Apple MLX `scaled_dot_product_attention.cpp` + `steel_attention_nax.h` +
 //! `sdpa_vector.h` (`sdpa_split_reduce`), MIT License.
-//! All pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`).
+//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
+//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`.
 
 const std = @import("std");
 const op_contract = @import("op_contract");
-const kg_nax = @import("quickgroup_nax");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -18,8 +18,9 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
-pub const SOURCE: []const u8 = kg_nax.SDPA_MSL;
+pub const SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_sdpa).source;
 
 pub const SplitNaxBlocks = struct {
     blocks: u32,
@@ -81,6 +82,11 @@ fn getPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pip
         .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
+}
+
+pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getPsoForTest is test-only");
+    return getPso(dev, cache, fn_name_z);
 }
 
 /// Matches upstream `scaled_dot_product_attention.cpp:1024,1041-1043`:

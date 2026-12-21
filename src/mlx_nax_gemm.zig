@@ -6,8 +6,9 @@
 //!   - Case 3 (`splitk`): `gemm_splitk_nax` (`64x64x256_2x2`) + `gemm_splitk_accum` (`f32 -> bf16`)
 //!   - Case 4 (`fused`):  `gemm_fused_nax` (M5 Ultra `128x64x512` / `64x128x512`; Max/Pro `64x128x256`)
 //!
-//! All pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) and require
-//! `dev.info.supportsNax()` (Metal 4.0 / Apple9+ / M5 NAX MPP).
+//! Pipelines compile with `.math_mode = .precise` (`MTLMathModeSafe`) under `MathOrder.mlx`
+//! and `.math_mode = .fast` (`MTLMathModeFast`) under default `MathOrder.fast_lossless`, and
+//! require `dev.info.supportsNax()` (Metal 4.0 / Apple9+ / M5 NAX MPP).
 
 const std = @import("std");
 const op_contract = @import("op_contract");
@@ -23,10 +24,11 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
 const COMMON_RAW = kg_nax.GEMM_COMMON_MSL;
 pub const SOURCE: []const u8 = COMMON_RAW;
-pub const THIN_SOURCE: []const u8 = kg_nax.GEMM_THIN_MSL;
+pub const THIN_SOURCE: []const u8 = metal_units.get(.qs_mlx_nax_gemm_thin).source;
 const SPLITK_BODY = kg_nax.GEMM_SPLITK_MSL;
 const FUSED_BODY = kg_nax.GEMM_FUSED_MSL;
 
@@ -417,6 +419,11 @@ fn getPsoFrom(dev: Device, cache: *PipelineCache, src: []const u8, fn_name_z: [:
         .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
+}
+
+pub fn getThinPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getThinPsoForTest is test-only");
+    return getPsoFrom(dev, cache, THIN_SOURCE, fn_name_z);
 }
 
 /// Port of MLX `get_block_dims_common(dim0, dim1, 1, 10)` clamped to `max_threads`.
