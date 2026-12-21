@@ -5,9 +5,10 @@
 //!   - R1: Composable headers (`packages/groups/**/*.qkh.hpp`) sit directly in `<g>/kernels/`,
 //!         equal each group's `units.zig` `KERNEL_UNITS` table entry, belong to a tabled group,
 //!         and have globally unique basenames across all groups.
-//!   - R2: No `backends.tsv` row names a `*.qkh.hpp`. Standalone units (`kernels/**/*.qk.hpp`
-//!         and `kernels/**/*.metal`, excluding `.h` includes) equal `backends.tsv` rows when
-//!         the file exists (groups without `backends.tsv` default to all backends + `precise`).
+//!   - R2: No `backends.tsv` row names a `*.qkh.hpp`. Standalone units (`kernels/**/*.qk.hpp`,
+//!         `kernels/**/*.metal`, and `kernels/<chip>/*.s`, excluding `.h` includes) equal
+//!         `backends.tsv` rows when the file exists (groups without `backends.tsv` default to
+//!         all backends + `precise` for `.qk.hpp`/`.metal`, and fail closed on any `.s` unit).
 //!   - R2b: Each static unit in `src/metal_units.zig` declares the exact math mode of its
 //!          `backends.tsv` row (or `precise` for a group with no `backends.tsv`).
 //!   - R3: `G/quickpack.yaml` `endpoints:` equals the union of `G`'s unit backends (generated
@@ -240,6 +241,8 @@ pub const CheckError = error{
     ComposableHeaderInBackendsTsv,
     MissingBackendsTsvRow,
     ExtraBackendsTsvRow,
+    InvalidAssemblyUnitPath,
+    InvalidAssemblyBackend,
     // R2b
     UnknownMetalUnit,
     AmbiguousMetalUnit,
@@ -1061,8 +1064,30 @@ fn isHeaderLike(name: []const u8) bool {
         std.mem.endsWith(u8, name, ".metal");
 }
 
+fn isAssemblyExt(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".s") or std.mem.endsWith(u8, name, ".S");
+}
+
 fn isStandaloneUnitFile(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".qk.hpp") or std.mem.endsWith(u8, name, ".metal");
+    return std.mem.endsWith(u8, name, ".qk.hpp") or
+        std.mem.endsWith(u8, name, ".metal") or
+        isAssemblyExt(name);
+}
+
+fn isValidAssemblyUnitRelPath(rel: []const u8) bool {
+    if (!std.mem.startsWith(u8, rel, "kernels/") or !std.mem.endsWith(u8, rel, ".s")) return false;
+    const after_kernels = rel["kernels/".len..];
+    const slash = std.mem.indexOfScalar(u8, after_kernels, '/') orelse return false;
+    const chip = after_kernels[0..slash];
+    const file = after_kernels[slash + 1 ..];
+    if (file.len <= ".s".len or file[0] == '.' or file[0] == '-' or std.mem.indexOfScalar(u8, file, '/') != null) return false;
+    if (std.mem.indexOf(u8, file, "..") != null) return false;
+    for (file) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-' or ch == '.';
+        if (!ok) return false;
+    }
+    // Only `gfx1151` is admitted until additional chips land with fixtures and ISA-specific decodes.
+    return std.mem.eql(u8, chip, "gfx1151");
 }
 
 const DiskComposable = struct {
@@ -1128,6 +1153,9 @@ const DiscoveryVisitor = struct {
                 .basename = try a.dupe(u8, name),
             });
         } else if (isStandaloneUnitFile(name) and std.mem.startsWith(u8, sub_rel, "kernels/")) {
+            try self.standalone_rels.append(a, try a.dupe(u8, sub_rel));
+        } else if (isAssemblyExt(name)) {
+            // Stray `.s`/`.S` outside `kernels/` must not be silently ignored; record so R2 fails closed.
             try self.standalone_rels.append(a, try a.dupe(u8, sub_rel));
         }
     }
@@ -1443,7 +1471,7 @@ pub fn checkTree(
                     const aux_v: NonPackageAuxVisitor = .{ .allowlist = allowlist, .hits = &hits };
                     try walkGroupTree(a, gdir.fd, "", &aux_v);
                 }
-                // Still walk for misplaced/unlisted `.qkh.hpp` headers in non-package dirs (R1).
+                // Still walk for misplaced/unlisted `.qkh.hpp` headers and stray `.s`/`.S` files in non-package dirs.
                 const disc_v: DiscoveryVisitor = .{
                     .group_name = ent.name,
                     .pkg_opt = null,
@@ -1451,6 +1479,16 @@ pub fn checkTree(
                     .standalone_rels = &standalone_rels,
                 };
                 try walkGroupTree(a, gdir.fd, "", &disc_v);
+                for (standalone_rels.items) |sr| {
+                    if (isAssemblyExt(sr)) {
+                        logFail(
+                            q,
+                            "[kernel-groups-check] R2 FAIL packages/groups/{s}/{s}: assembly file forbidden in non-package directory\n",
+                            .{ ent.name, sr },
+                        );
+                        recordErr(&first_err, error.InvalidAssemblyUnitPath);
+                    }
+                }
                 continue;
             }
 
@@ -1533,6 +1571,27 @@ pub fn checkTree(
                         recordErr(&first_err, error.ExtraBackendsTsvRow);
                         continue;
                     }
+                    if (isAssemblyExt(row.rel_path)) {
+                        if (!isValidAssemblyUnitRelPath(row.rel_path)) {
+                            logFail(
+                                q,
+                                "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: assembly unit '{s}' must live at kernels/gfx1151/<name>.s\n",
+                                .{ ent.name, row.rel_path },
+                            );
+                            recordErr(&first_err, error.InvalidAssemblyUnitPath);
+                            continue;
+                        }
+                        // `gfx1151` assembly maps strictly to `hip` (never metal/cuda; `rdna4_hsa` rejects gfx1151).
+                        if (!row.backends.hip or row.backends.metal or row.backends.cuda or row.backends.rdna4_hsa) {
+                            logFail(
+                                q,
+                                "[kernel-groups-check] R2 FAIL packages/groups/{s}/backends.tsv: gfx1151 assembly unit '{s}' must declare backend 'hip' only\n",
+                                .{ ent.name, row.rel_path },
+                            );
+                            recordErr(&first_err, error.InvalidAssemblyBackend);
+                            continue;
+                        }
+                    }
                     try pkg.standalone_units.append(a, .{
                         .rel_path = try a.dupe(u8, row.rel_path),
                         .basename = try a.dupe(u8, pathBasename(row.rel_path)),
@@ -1542,6 +1601,15 @@ pub fn checkTree(
                 }
 
                 for (standalone_rels.items) |sr| {
+                    if (isAssemblyExt(sr) and !isValidAssemblyUnitRelPath(sr)) {
+                        logFail(
+                            q,
+                            "[kernel-groups-check] R2 FAIL packages/groups/{s}/{s}: assembly file must sit at kernels/<chip>/<name>.s\n",
+                            .{ ent.name, sr },
+                        );
+                        recordErr(&first_err, error.InvalidAssemblyUnitPath);
+                        continue;
+                    }
                     var listed = false;
                     for (rows) |row| {
                         if (std.mem.eql(u8, row.rel_path, sr)) {
@@ -1559,8 +1627,27 @@ pub fn checkTree(
                     }
                 }
             } else {
-                // No backends.tsv -> default all four backends and `precise`.
+                // No backends.tsv -> default all four backends and `precise` for `.qk.hpp`/`.metal`,
+                // but fail closed on any `.s` assembly file (assembly units require explicit backends.tsv).
                 for (standalone_rels.items) |sr| {
+                    if (isAssemblyExt(sr)) {
+                        if (!isValidAssemblyUnitRelPath(sr)) {
+                            logFail(
+                                q,
+                                "[kernel-groups-check] R2 FAIL packages/groups/{s}/{s}: assembly file must sit at kernels/<chip>/<name>.s\n",
+                                .{ ent.name, sr },
+                            );
+                            recordErr(&first_err, error.InvalidAssemblyUnitPath);
+                        } else {
+                            logFail(
+                                q,
+                                "[kernel-groups-check] R2 FAIL packages/groups/{s}: assembly unit '{s}' requires an explicit backends.tsv row\n",
+                                .{ ent.name, sr },
+                            );
+                            recordErr(&first_err, error.MissingBackendsTsvRow);
+                        }
+                        continue;
+                    }
                     try pkg.standalone_units.append(a, .{
                         .rel_path = try a.dupe(u8, sr),
                         .basename = try a.dupe(u8, pathBasename(sr)),
@@ -2195,6 +2282,125 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
             error.ExtraBackendsTsvRow,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
         );
+    }
+
+    // 4. Unlisted `.s` assembly file fails closed (both in a group with backends.tsv and without).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1151/unlisted.s", "// unlisted\n");
+        try std.testing.expectError(
+            error.MissingBackendsTsvRow,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/formats/kernels/gfx1151/no_btsv.s", "// no btsv\n");
+        try std.testing.expectError(
+            error.MissingBackendsTsvRow,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 5. `.s` assembly file at invalid path (missing <chip> subdir, uppercase .S, space in name, or inside non-package dir) fails closed.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/flat.s", "// flat\n");
+        try std.testing.expectError(
+            error.InvalidAssemblyUnitPath,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1151/upper.S", "// upper\n");
+        try std.testing.expectError(
+            error.InvalidAssemblyUnitPath,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1151/odd name.s", "// space\n");
+        try std.testing.expectError(
+            error.InvalidAssemblyUnitPath,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1151/-leading-dash.s", "// dash\n");
+        try std.testing.expectError(
+            error.InvalidAssemblyUnitPath,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/gfx1201/unadmitted.s", "// gfx1201\n");
+        try std.testing.expectError(
+            error.InvalidAssemblyUnitPath,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/qwen4/kernels/gfx1151/rogue.s", "// rogue\n");
+        try std.testing.expectError(
+            error.InvalidAssemblyUnitPath,
+            runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+        );
+    }
+
+    // 6. `.s` assembly file declared with `metal`, `cuda`, or `rdna4_hsa` backend fails closed, while valid
+    //    `rdna_sampling/kernels/gfx1151/qsa_samp_topk.s` with `hip\tprecise` passes R1-R4.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/quickpack.yaml",
+            \\package:
+            \\  name: quickgroup-rdna-sampling
+            \\endpoints:
+            \\  - hip
+            \\
+        );
+        try writeTmpFile(
+            a,
+            tmp.dir.handle,
+            "repo/packages/groups/rdna_sampling/backends.tsv",
+            "kernels/gfx1151/qsa_samp_topk.s\thip\tprecise\n",
+        );
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/kernels/gfx1151/qsa_samp_topk.s", "// asm\n");
+        try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
+
+        // Mutate backend to metal,hip and rdna4_hsa -> both must fail InvalidAssemblyBackend.
+        for ([_][]const u8{
+            "kernels/gfx1151/qsa_samp_topk.s\tmetal,hip\tprecise\n",
+            "kernels/gfx1151/qsa_samp_topk.s\trdna4_hsa\tprecise\n",
+        }) |bad_btsv| {
+            try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/backends.tsv", bad_btsv);
+            try std.testing.expectError(
+                error.InvalidAssemblyBackend,
+                runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
+            );
+        }
     }
 }
 
