@@ -66,26 +66,6 @@ pub const WaveEngine = struct {
         return self.dirty_len > 0 or self.reads_len > 0 or self.dirty_has_managed or self.read_any_managed;
     }
 
-    pub fn copyDirtyPtrs(self: *const WaveEngine, dst: []*anyopaque) usize {
-        var n: usize = 0;
-        for (self.dirty_writes[0..self.dirty_len]) |k| {
-            if (k == 0 or n >= dst.len) continue;
-            dst[n] = @ptrFromInt(k);
-            n += 1;
-        }
-        return n;
-    }
-
-    pub fn copyReadPtrs(self: *const WaveEngine, dst: []*anyopaque) usize {
-        var n: usize = 0;
-        for (self.recent_reads[0..self.reads_len]) |k| {
-            if (k == 0 or n >= dst.len) continue;
-            dst[n] = @ptrFromInt(k);
-            n += 1;
-        }
-        return n;
-    }
-
     inline fn containsRaw(slice: []const usize, key: usize) bool {
         for (slice) |k| {
             if (k == key) return true;

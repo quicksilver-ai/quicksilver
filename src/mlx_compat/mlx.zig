@@ -257,7 +257,6 @@ pub fn check(ret: c_int) !void {
 
 // ── Auto-Pipelined Single-Queue Stream + 16-Entry Epoch Ring + TinyConstRing ─
 
-const BARRIER_TRACK_CAP: usize = root.wave_engine.BARRIER_TRACK_CAP;
 const INFLIGHT_RING_LEN: usize = 128;
 const INFLIGHT_RING_MASK: usize = INFLIGHT_RING_LEN - 1;
 
@@ -319,6 +318,7 @@ pub const ConstRingCore = struct {
     cursor: usize = 0,
     live: usize = 1,
     closed: bool = false,
+    fallback_resident: bool = false,
     slot_in_use: []bool,
 
     fn create(ctx: *root.Context, slot_bytes: usize, num_slots: usize) ?*ConstRingCore {
@@ -326,30 +326,36 @@ pub const ConstRingCore = struct {
         std.debug.assert(num_slots <= std.math.maxInt(u16) + 1);
         if (!ctx.dev.info.has_unified_memory) return null;
         const ring_bytes = slot_bytes * num_slots;
-        const b = ext.Buffer.allocWithHoldContext(ctx.dev, ring_bytes, ctx.holdContext()) catch return null;
+        var b = ext.Buffer.allocWithHoldContext(ctx.dev, ring_bytes, ctx.holdContext()) catch return null;
         if (b.ptr == null) {
-            var tmp = b;
-            tmp.deinit();
+            b.deinit();
             return null;
         }
         const slots = std.heap.c_allocator.alloc(bool, num_slots) catch {
-            var tmp = b;
-            tmp.deinit();
+            b.deinit();
             return null;
         };
         @memset(slots, false);
         const core = std.heap.c_allocator.create(ConstRingCore) catch {
             std.heap.c_allocator.free(slots);
-            var tmp = b;
-            tmp.deinit();
+            b.deinit();
             return null;
         };
-        ctx.queue.makeBufferResident(b.raw);
-        ctx.queue.commitResidency();
+        var fallback_res = false;
+        if (ctx.holdContext().hasOwnerResidency()) {
+            if (b.tryMakeResident()) {
+                ctx.queue.commitResidency();
+            }
+        } else if (ctx.queue.supportsResidency()) {
+            ctx.queue.makeBufferResident(b.raw);
+            ctx.queue.commitResidency();
+            fallback_res = true;
+        }
         core.* = .{
             .buf = b,
             .slot_bytes = slot_bytes,
             .num_slots = num_slots,
+            .fallback_resident = fallback_res,
             .slot_in_use = slots,
         };
         return core;
@@ -393,8 +399,12 @@ pub const ConstRingCore = struct {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             if (self.buf) |*b| {
-                ctx.queue.evictBufferResident(b.raw);
-                ctx.queue.commitResidency();
+                if (b.isResident() or self.fallback_resident) {
+                    ctx.queue.evictBufferResident(b.raw);
+                    ctx.queue.commitResidency();
+                    self.fallback_resident = false;
+                }
+                b.clearResident();
             }
             self.closed = true;
             std.debug.assert(self.live > 0);
@@ -1756,6 +1766,10 @@ const Runtime = struct {
     fn initInPlace(self: *Runtime, ctx_val: root.Context) ext.Error!void {
         self.ctx = ctx_val;
         errdefer self.ctx.deinit();
+        const rec_ws = std.math.lossyCast(usize, self.ctx.dev.info.recommended_working_set_bytes);
+        if (rec_ws > 0) {
+            self.ctx.holdContext().setResidencyBudget(rec_ws);
+        }
         self.pool = try self.ctx.createPool(std.heap.c_allocator);
         errdefer self.pool.closeAndRelease();
         _ = self.pool.warmBufferPool(self.ctx.dev.env.warm_pool_bytes);
@@ -2097,7 +2111,7 @@ pub const ArrayBox = struct {
     hold: ext.Hold = ext.Hold.initFallback(ArrayBox.dropHold),
     use_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
     write_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
-    resident: std.atomic.Value(bool) = .init(false),
+    residency_slot: root.lifecycle.hold.ResidencySlot = .{},
     tensor: ext.Tensor = .{},
     strides_u: [ext.types.MAX_DIMS]usize = @splat(0),
     storage: Storage = .empty,
@@ -2139,19 +2153,30 @@ pub const ArrayBox = struct {
     }
 
     /// Lazily wires `.managed_payload` (mmap'd model weights) buffers into the owning queue's
-    /// `MTLResidencySet` through `HoldContext.addResident` (owner-gated via `withOwner`, P18) on
-    /// first GPU touch (zero per-CB IOGPU re-wiring, zero wiring of CPU-only mmap tables like PLE
-    /// n-gram). Single atomic load on subsequent hits; safely skips after owner teardown.
+    /// `MTLResidencySet` through `HoldContext.admitSlot` (owner-gated via `withOwner`, P18,
+    /// and bounded by `#554` `wired_limit` / `recommended_working_set_bytes`) on first GPU touch.
+    /// When idle pooled slabs occupy the residency budget, trims idle pool residency once so model
+    /// weights take priority over cached transient slabs. Denied weights stay tracked in
+    /// `HoldContext` (for automatic re-wiring on `mlx_set_wired_limit` growth) and stamp
+    /// `last_failed_epoch` so subsequent GPU ops skip lock/scan retries until headroom changes.
     fn ensureGpuResident(self: *ArrayBox) void {
-        if (self.resident.load(.acquire)) return;
+        if (self.residency_slot.resident.load(.acquire)) return;
         switch (self.storage) {
             .managed_payload => |m| {
                 const raw = m.wrapped_raw orelse return;
-                if (self.tensor.nbytes() == 0) return;
-                if (!self.hold.ctx.hasOwnerResidency()) return;
-                if (self.resident.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
-                    if (!self.hold.ctx.addResident(raw)) {
-                        self.resident.store(false, .release);
+                const nbytes = self.tensor.nbytes();
+                if (nbytes == 0) return;
+                const hc = self.hold.ctx;
+                if (!hc.hasOwnerResidency()) return;
+                const ep = hc.residencyEpoch();
+                if (self.residency_slot.last_failed_epoch.load(.acquire) == ep) return;
+                var admitted = hc.admitSlot(&self.residency_slot, raw, nbytes, true);
+                if (!admitted and nbytes <= hc.residencyBudget()) {
+                    if (g_rt) |rt| {
+                        if (rt.ctx.holdContext() == hc) {
+                            rt.pool.trimResidencyFor(nbytes);
+                            admitted = hc.admitSlot(&self.residency_slot, raw, nbytes, true);
+                        }
                     }
                 }
             },
@@ -2211,10 +2236,8 @@ pub const ArrayBox = struct {
             },
             .tiny_const => |tc| tc.ring.releaseSlot(tc.slot_idx),
             .managed_payload => |m| {
+                _ = self.hold.ctx.evictSlot(&self.residency_slot);
                 if (m.wrapped_raw) |raw| {
-                    if (self.resident.load(.acquire)) {
-                        _ = self.hold.ctx.evictResident(raw);
-                    }
                     m.vt.bufferRelease(raw);
                 }
                 if (m.dtor) |d| d(m.payload);
@@ -2310,30 +2333,6 @@ fn wrapPooledBox(
     box.tensor.owner = pb.buf.ownerHold();
     box.syncStridesU();
     return box;
-}
-
-const AvoidSnap = struct {
-    n_dirty: usize = 0,
-    n_reads: usize = 0,
-    has_open: bool = false,
-};
-
-/// Snapshot stream 0's open concurrent encoder hazard pointers under `st.mu` and unlock BEFORE
-/// locking `rt.pool.mu` — strictly zero nested locks.
-fn snapshotTimelineAvoid(
-    rt: *Runtime,
-    avoid_dirty: *[BARRIER_TRACK_CAP]*anyopaque,
-    avoid_reads: *[BARRIER_TRACK_CAP]*anyopaque,
-) AvoidSnap {
-    const st = &rt.streams[0];
-    if (st.currentOpenEpochFast() == EPOCH_NONE) return .{};
-    _ = std.c.pthread_mutex_lock(&st.mu);
-    defer _ = std.c.pthread_mutex_unlock(&st.mu);
-    if (!st.isOpenLocked()) return .{};
-    if (!st.wave_engine.enabled) return .{ .has_open = true };
-    const n_dirty = st.wave_engine.copyDirtyPtrs(avoid_dirty);
-    const n_reads = st.wave_engine.copyReadPtrs(avoid_reads);
-    return .{ .n_dirty = n_dirty, .n_reads = n_reads, .has_open = true };
 }
 
 fn allocFreshPooledBox(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Error!*ArrayBox {
@@ -2545,20 +2544,10 @@ fn encodeOpImpl(
     const rt = try getRuntime();
     if (comptime has_alloc) {
         if (alloc_specs.len > 0) {
-            var avoid_dirty: [BARRIER_TRACK_CAP]*anyopaque = undefined;
-            var avoid_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined;
-            const snap = snapshotTimelineAvoid(rt, &avoid_dirty, &avoid_reads);
             for (alloc_specs, 0..) |spec, i| {
                 const tmp_t = try ext.Tensor.initContiguous(null, 0, null, spec.dims, spec.dt);
                 const need_bytes = pooledMinBytes(tmp_t.nbytes());
-                const pb = if (snap.has_open)
-                    try rt.pool.acquireForGpuAvoidingTimeline(
-                        need_bytes,
-                        avoid_dirty[0..snap.n_dirty],
-                        avoid_reads[0..snap.n_reads],
-                    )
-                else
-                    try rt.pool.acquireForGpuTimeline(need_bytes);
+                const pb = try rt.pool.acquireForGpuTimeline(need_bytes);
                 alloc_out[i] = try wrapPooledBox(rt, pb, spec.dims, spec.dt);
                 n_alloc = i + 1;
             }
@@ -2729,20 +2718,10 @@ fn encodeCustomOp(
 
     const rt = try getRuntime();
     if (out_specs.len > 0) {
-        var avoid_dirty: [BARRIER_TRACK_CAP]*anyopaque = undefined;
-        var avoid_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined;
-        const snap = snapshotTimelineAvoid(rt, &avoid_dirty, &avoid_reads);
         for (out_specs, 0..) |spec, i| {
             const tmp_t = try ext.Tensor.initContiguous(null, 0, null, spec.dims, spec.dt);
             const need_bytes = pooledMinBytes(tmp_t.nbytes());
-            const pb = if (snap.has_open)
-                try rt.pool.acquireForGpuAvoidingTimeline(
-                    need_bytes,
-                    avoid_dirty[0..snap.n_dirty],
-                    avoid_reads[0..snap.n_reads],
-                )
-            else
-                try rt.pool.acquireForGpuTimeline(need_bytes);
+            const pb = try rt.pool.acquireForGpuTimeline(need_bytes);
             alloc_out[i] = try wrapPooledBox(rt, pb, spec.dims, spec.dt);
             n_alloc = i + 1;
         }
@@ -2910,11 +2889,11 @@ const GraphResources = struct {
         for (self.retained_boxes.items) |rb| rb.release();
         self.retained_boxes.deinit(std.heap.c_allocator);
         if (self.exec_arena) |*ea| {
-            _ = self.hold.ctx.evictResident(ea.buf.raw);
+            _ = ea.buf.evictResidency();
             ea.deinit();
         }
         if (self.const_arena) |*ca| {
-            _ = self.hold.ctx.evictResident(ca.buf.raw);
+            _ = ca.buf.evictResidency();
             ca.deinit();
         }
         std.heap.c_allocator.destroy(self);
@@ -3066,7 +3045,7 @@ pub const NativeGraph = struct {
         };
         try cs.rec_enc.attachRecorder(&self.graph);
 
-        _ = rt.ctx.holdContext().addResident(cs.const_arena.?.buf.raw);
+        _ = cs.const_arena.?.buf.tryMakeResident();
 
         const const_ar_ptr: *ext.Arena = &cs.const_arena.?;
         cs.session = .{
@@ -3129,9 +3108,7 @@ pub const NativeGraph = struct {
         cs.in_bufs.deinit(self.allocator);
         cs.allocs.deinit(std.heap.c_allocator);
         if (cs.const_arena) |*ca| {
-            if (ca.buf.ownerHold()) |h| {
-                _ = h.ctx.evictResident(ca.buf.raw);
-            }
+            _ = ca.buf.evictResidency();
             ca.deinit();
             cs.const_arena = null;
         }
@@ -3165,9 +3142,7 @@ pub const NativeGraph = struct {
             cs.in_bufs.deinit(self.allocator);
             cs.allocs.deinit(std.heap.c_allocator);
             if (cs.const_arena) |*ca| {
-                if (ca.buf.ownerHold()) |h| {
-                    _ = h.ctx.evictResident(ca.buf.raw);
-                }
+                _ = ca.buf.evictResidency();
                 ca.deinit();
                 cs.const_arena = null;
             }
@@ -3341,11 +3316,11 @@ pub const NativeGraph = struct {
         errdefer gr.hold.release();
 
         if (compacted_hw > 0) {
-            const exec_ar = try rt.ctx.createArena(compacted_hw);
+            var exec_ar = try rt.ctx.createArena(compacted_hw);
             if (comptime @import("builtin").is_test) {
                 self.last_exec_arena_raw_for_test = exec_ar.buf.raw;
             }
-            _ = gr.hold.ctx.addResident(exec_ar.buf.raw);
+            _ = exec_ar.buf.tryMakeResident();
             gr.hold.ctx.commitResident();
             const real_raw = exec_ar.buf.raw;
             const real_ptr = exec_ar.buf.ptr;
@@ -3602,21 +3577,6 @@ pub const NativeGraph = struct {
             }
         }
 
-        // Snapshot stream 0's open-CB hazard pointers ONCE for all fresh outputs of this replay
-        // (avoids ~220 redundant 8 KB `@memcpy` + mutex lock/unlock cycles per batched round).
-        var avoid_dirty: [BARRIER_TRACK_CAP]*anyopaque = undefined;
-        var avoid_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined;
-        var n_dirty: usize = 0;
-        var n_reads: usize = 0;
-        const st0_snap = &rt.streams[0];
-        if (st0_snap.currentOpenEpochFast() != EPOCH_NONE) {
-            _ = std.c.pthread_mutex_lock(&st0_snap.mu);
-            defer _ = std.c.pthread_mutex_unlock(&st0_snap.mu);
-            if (st0_snap.isOpenLocked() and st0_snap.wave_engine.enabled) {
-                n_dirty = st0_snap.wave_engine.copyDirtyPtrs(&avoid_dirty);
-                n_reads = st0_snap.wave_engine.copyReadPtrs(&avoid_reads);
-            }
-        }
         var any_copy_out = false;
         const on_timeline = (tls_session == null);
         for (self.out_specs.items, 0..) |*os, i| {
@@ -3624,11 +3584,7 @@ pub const NativeGraph = struct {
                 const tmp_t = try ext.Tensor.initContiguous(null, 0, null, os.shapeSlice(), os.dtype);
                 const need_bytes = pooledMinBytes(tmp_t.nbytes());
                 const pb = if (on_timeline)
-                    try rt.pool.acquireForGpuAvoidingTimeline(
-                        need_bytes,
-                        avoid_dirty[0..n_dirty],
-                        avoid_reads[0..n_reads],
-                    )
+                    try rt.pool.acquireForGpuTimeline(need_bytes)
                 else
                     try rt.pool.acquireForGpu(need_bytes);
                 const fb = try wrapPooledBox(rt, pb, os.shapeSlice(), os.dtype);
@@ -4323,6 +4279,7 @@ pub fn mlx_set_cache_limit(res: *usize, limit: usize) callconv(.c) c_int {
 pub fn mlx_set_memory_limit(res: *usize, limit: usize) callconv(.c) c_int {
     const rt = getRuntime() catch return failErr("mlx_set_memory_limit: no GPU runtime");
     res.* = rt.memory_limit.swap(limit, .acq_rel);
+    rt.pool.trimForMemoryLimit(limit);
     return 0;
 }
 
@@ -4332,6 +4289,12 @@ pub fn mlx_set_wired_limit(res: *usize, limit: usize) callconv(.c) c_int {
         return failErr("[metal::set_wired_limit] Setting a wired limit larger than the maximum working set size is not allowed.");
     }
     res.* = rt.wired_limit.swap(limit, .acq_rel);
+    // Unwire idle pooled slabs FIRST down to `limit` so live weights and arenas are only
+    // unwired if idle pool residency eviction alone cannot reach the new ceiling; then
+    // update HoldContext's residency budget to unwire any remaining live allocations > limit
+    // or re-wire previously unwired tracked allocations when the limit grows (`#554`).
+    rt.pool.trimResidencyToLimit(limit);
+    rt.ctx.holdContext().setResidencyBudget(limit);
     return 0;
 }
 
@@ -13628,7 +13591,28 @@ pub fn arrayTensorForTest(arr: mlx_array) ?ext.Tensor {
 pub fn arrayIsResidentForTest(arr: mlx_array) bool {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const box = boxFromArr(arr) orelse return false;
-    return box.rootBox().resident.load(.acquire);
+    return box.rootBox().residency_slot.resident.load(.acquire);
+}
+
+/// Test-only helper: reports the active Runtime's tracked `HoldContext.residentBytes()` (`#554`).
+pub fn runtimeResidentBytesForTest() usize {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const rt = g_rt orelse return 0;
+    return rt.ctx.holdContext().residentBytes();
+}
+
+/// Test-only helper: reports the active Runtime's `HoldContext.residencyBudget()` (`#554`).
+pub fn runtimeResidencyBudgetForTest() usize {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const rt = g_rt orelse return 0;
+    return rt.ctx.holdContext().residencyBudget();
+}
+
+/// Test-only helper: reports the active Runtime's `DeviceInfo.recommended_working_set_bytes` (`#554`).
+pub fn runtimeRecommendedWorkingSetForTest() usize {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const rt = g_rt orelse return 0;
+    return rt.ctx.dev.info.recommended_working_set_bytes;
 }
 
 /// Test-only helper: returns the active Runtime's `Stream` (for residency probes).

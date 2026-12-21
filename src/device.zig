@@ -64,7 +64,11 @@ pub const Device = struct {
     env: config.Snapshot,
 
     pub fn initDefault() Error!Device {
-        return initWithVTable(try hal.defaultVTableChecked());
+        var dev = try initWithVTable(try hal.defaultVTableChecked());
+        if (dev.info.slc_exclusive_bytes == 0) {
+            dev.info.slc_exclusive_bytes = hal.defaultResolvedSlcExclusiveBytes();
+        }
+        return dev;
     }
 
     pub fn initBackend(kind: BackendKind) Error!Device {

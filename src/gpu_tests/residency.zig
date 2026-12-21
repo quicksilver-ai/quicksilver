@@ -2064,3 +2064,157 @@ test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and Q
         try std.testing.expectEqual(@as(f32, 42.0), weight_buf[0]);
     }
 }
+
+test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency budget and cache trim on Metal" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const m = qs.mlx;
+    defer m.shutdown();
+
+    // 1. Verify `Runtime.initInPlace` initializes `HoldContext.residencyBudget()` to
+    //    `DeviceInfo.recommended_working_set_bytes` (before any `mlx_set_wired_limit` call) and
+    //    `mlx_set_memory_limit` trims cached pooled buffers without changing behavior on reuse.
+    const gs = m.gpuStream();
+    const one_mib_elems: c_int = 256 * 1024; // 1 MiB f32
+    const sh1 = [_]c_int{one_mib_elems};
+    {
+        var a = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&a, &sh1, 1, .float32, gs));
+        try std.testing.expect(a.ctx != null);
+        _ = m.mlx_array_free(a);
+    }
+    const rec_ws = m.runtimeRecommendedWorkingSetForTest();
+    if (rec_ws > 0) {
+        try std.testing.expectEqual(rec_ws, m.runtimeResidencyBudgetForTest());
+    }
+    var cached_before: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cached_before));
+    try std.testing.expect(cached_before >= 1024 * 1024);
+
+    var prev_mem_limit: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_memory_limit(&prev_mem_limit, 256 * 1024));
+    try std.testing.expect(prev_mem_limit > 0);
+    var cached_after: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cached_after));
+    try std.testing.expect(cached_after <= 256 * 1024);
+
+    var restore_mem: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_memory_limit(&restore_mem, prev_mem_limit));
+    try std.testing.expectEqual(@as(usize, 256 * 1024), restore_mem);
+
+    // 2. Verify `mlx_set_wired_limit` enforces `HoldContext` residency budget on Metal
+    //    (full `ResidencySet::resize` semantics — deny, grow/auto-wire, shrink/unwire, regrow/rewire):
+    //    - First call returns previous value 0 (MLX parity).
+    //    - Under `wired_limit == 0`, a new 2 MiB `.managed_payload` weight is refused residency.
+    //    - Raising `wired_limit` to 64 MiB automatically wires the tracked weight into `MTLResidencySet`.
+    //    - Lowering `wired_limit` to 1 MiB (below the 2 MiB weight) immediately unwires the weight
+    //      and brings `residentBytes() <= 1 MiB`.
+    //    - Raising `wired_limit` back to 64 MiB automatically re-wires the weight.
+    var prev_wired: usize = 999;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired, 0));
+    try std.testing.expectEqual(@as(usize, 0), prev_wired);
+    try std.testing.expectEqual(@as(usize, 0), m.runtimeResidentBytesForTest());
+
+    const w_bytes: usize = 2 * 1024 * 1024;
+    const w_buf = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), w_bytes);
+    defer std.testing.allocator.free(w_buf);
+    @memset(w_buf, 0x3C);
+    const w_sh = [_]c_int{@intCast(w_bytes)};
+    const w_arr = m.mlx_array_new_data_managed_payload(w_buf.ptr, &w_sh, 1, .uint8, null, null);
+    defer _ = m.mlx_array_free(w_arr);
+
+    m.makeArrayResident(w_arr);
+    m.commitResidency();
+    try std.testing.expect(!m.arrayIsResidentForTest(w_arr));
+    try std.testing.expectEqual(@as(usize, 0), m.runtimeResidentBytesForTest());
+    if (m.runtimeQueueForTest()) |q| {
+        if (m.arrayTensorForTest(w_arr)) |t| {
+            if (t.mtl_buf) |raw| {
+                if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
+                    try std.testing.expect(!contains);
+                }
+            }
+        }
+    }
+
+    var prev_wired2: usize = 999;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired2, 64 * 1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 0), prev_wired2);
+
+    if (m.runtimeQueueForTest()) |q| {
+        if (q.supportsResidency()) {
+            try std.testing.expect(m.arrayIsResidentForTest(w_arr));
+            try std.testing.expect(m.runtimeResidentBytesForTest() >= w_bytes);
+            if (m.arrayTensorForTest(w_arr)) |t| {
+                if (t.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
+                        try std.testing.expect(contains);
+                    }
+                }
+            }
+
+            // Lower limit below the resident 2 MiB `.managed_payload` weight -> MUST unwire it
+            // and enforce `residentBytes() <= limit` (fails if only idle pool slabs are unwired).
+            var prev_wired3: usize = 999;
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired3, 1024 * 1024));
+            try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), prev_wired3);
+            try std.testing.expect(!m.arrayIsResidentForTest(w_arr));
+            try std.testing.expect(m.runtimeResidentBytesForTest() <= 1024 * 1024);
+            if (m.arrayTensorForTest(w_arr)) |t| {
+                if (t.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
+                        try std.testing.expect(!contains);
+                    }
+                }
+            }
+
+            // Raise limit back to 64 MiB -> MUST automatically re-wire the weight.
+            var prev_wired4: usize = 999;
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired4, 64 * 1024 * 1024));
+            try std.testing.expectEqual(@as(usize, 1024 * 1024), prev_wired4);
+            try std.testing.expect(m.arrayIsResidentForTest(w_arr));
+            try std.testing.expect(m.runtimeResidentBytesForTest() >= w_bytes);
+            if (m.arrayTensorForTest(w_arr)) |t| {
+                if (t.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
+                        try std.testing.expect(contains);
+                    }
+                }
+            }
+
+            // 3. Weights win residency over idle pooled slabs (`ArrayBox.ensureGpuResident`
+            //    `trimResidencyFor` retry): fill the exact budget with an idle resident 2 MiB
+            //    pooled slab, then touch a fresh 2 MiB `.managed_payload` weight; the weight MUST
+            //    evict idle slab residency and become resident within the tight budget.
+            const two_mib_elems: c_int = 512 * 1024; // 2 MiB f32
+            const sh2 = [_]c_int{two_mib_elems};
+            {
+                var tmp = m.mlx_array_new();
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&tmp, &sh2, 1, .float32, gs));
+                try std.testing.expect(tmp.ctx != null);
+                _ = m.mlx_array_free(tmp); // sits idle & resident in SlabPool
+            }
+            const tight_budget = m.runtimeResidentBytesForTest();
+            try std.testing.expect(tight_budget >= 2 * w_bytes);
+            var prev_wired5: usize = 0;
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired5, tight_budget));
+
+            const w2_buf = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), w_bytes);
+            defer std.testing.allocator.free(w2_buf);
+            @memset(w2_buf, 0x5A);
+            const w2_arr = m.mlx_array_new_data_managed_payload(w2_buf.ptr, &w_sh, 1, .uint8, null, null);
+            defer _ = m.mlx_array_free(w2_arr);
+
+            m.makeArrayResident(w2_arr);
+            m.commitResidency();
+            try std.testing.expect(m.arrayIsResidentForTest(w2_arr));
+            try std.testing.expect(m.runtimeResidentBytesForTest() <= tight_budget);
+            if (m.arrayTensorForTest(w2_arr)) |t| {
+                if (t.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
+                        try std.testing.expect(contains);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -9132,6 +9132,7 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
     pool.release(pb2);
 
     // ── Test 2 (under tight memory limit): >= 16 MiB miss enters backpressure wait & wakes cleanly ──
+    pool.clearCache();
     const BIG_BYTES: usize = 16 * 1024 * 1024;
     active_bytes.store(BIG_BYTES, .release);
     memory_limit.store(BIG_BYTES, .release); // active + BIG_BYTES > limit -> over pressure!
@@ -9194,6 +9195,447 @@ test "config + Hold: QUICKSILVER_STRICT_COW single-owner routing and Hold.cpuRef
     _ = h.release();
     try std.testing.expectEqual(@as(u32, 1), h.cpuRefCount());
     _ = h.release();
+}
+
+test "pool: timeline acquireForGpuTimeline prefers open_holds == 0 and falls back to FIFO without avoid lists (#483)" {
+    const FakeTimeline = struct {
+        var dev_raw: u8 = 0;
+        var queue_raw: u8 = 0;
+        var alloc_count: std.atomic.Value(usize) = .init(0);
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            _ = alloc_count.fetchAdd(1, .monotonic);
+            const slice = std.heap.c_allocator.alloc(u8, len) catch return qs.Error.OutOfMemory;
+            @memset(slice, 0);
+            return .{
+                .raw = @ptrCast(slice.ptr),
+                .host_ptr = slice.ptr,
+                .len = len,
+                .domain = domain,
+            };
+        }
+        fn bufRelease(_: *anyopaque) void {}
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+    FakeTimeline.alloc_count.store(0, .release);
+
+    const dev: qs.Device = .{
+        .vt = &FakeTimeline.vt,
+        .raw = @ptrCast(&FakeTimeline.dev_raw),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .matrix_accel = .none },
+        .env = try qs.config.snapshot(),
+    };
+    const queue: qs.Stream = .{ .vt = &FakeTimeline.vt, .raw = @ptrCast(&FakeTimeline.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    defer pool.deinit();
+
+    const SLAB: usize = 64 * 1024;
+    const pb1 = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
+    const pb2 = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
+    const raw1 = pb1.buf.raw;
+    const raw2 = pb2.buf.raw;
+    try std.testing.expectEqual(@as(usize, 2), FakeTimeline.alloc_count.load(.acquire));
+
+    // Mark pb1 as bound in an open timeline CB (`open_holds == 1, foreign_holds == 0`).
+    const h1 = pb1.buf.ownerHold().?;
+    var tl_holds: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
+    try tl_holds.appendOpen(h1);
+    defer tl_holds.releaseAllOpen();
+
+    // Release pb1 first (oldest in FIFO bucket), then pb2 (`open_holds == 0`).
+    pool.release(pb1);
+    pool.release(pb2);
+
+    // 1. Timeline acquire MUST prefer pb2 (`open_holds == 0`) over older pb1 (`open_holds == 1`)
+    //    to avoid a false concurrent barrier without any avoid_a/avoid_b snapshot.
+    const got1 = try pool.acquireForGpuTimeline(SLAB);
+    try std.testing.expect(got1.from_pool);
+    try std.testing.expectEqual(raw2, got1.buf.raw);
+
+    // 2. When only open-held pb1 remains in the bucket, timeline acquire MUST fall back to
+    //    oldest FIFO reuse (zero HAZARD_FRESH_MAX_BYTES fresh-alloc bloat).
+    const got2 = try pool.acquireForGpuTimeline(SLAB);
+    try std.testing.expect(got2.from_pool);
+    try std.testing.expectEqual(raw1, got2.buf.raw);
+    try std.testing.expectEqual(@as(usize, 2), FakeTimeline.alloc_count.load(.acquire));
+
+    pool.release(got1);
+    pool.release(got2);
+}
+
+test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLocked SLC protection (#483 §4.4)" {
+    const qd = qs.backend.quickdevice;
+    const allocator = std.testing.allocator;
+
+    // 1. Single reader in `backend.zig:resolveDefaultKindUncached` propagates
+    //    `DeviceProfile.slc_exclusive_bytes` into `defaultResolvedSlcExclusiveBytes()`.
+    {
+        var host: qd.HostProbe = .{};
+        defer host.deinit(allocator);
+        var prof: qd.profile.DeviceProfile = .{
+            .slc_exclusive_bytes = 96 * 1024 * 1024,
+        };
+        prof.provenance.slc_exclusive_bytes = .declared;
+        const eps = try allocator.alloc([]const u8, 1);
+        eps[0] = try allocator.dupe(u8, "metal");
+        const gpus = try allocator.alloc(qd.probe.ProbedGpu, 1);
+        gpus[0] = .{
+            .id = try allocator.dupe(u8, "apple-m5-test"),
+            .profile = prof,
+            .endpoints = eps,
+        };
+        host.gpus = gpus;
+
+        qs.backend.resetDefaultResolutionCacheForTest();
+        defer qs.backend.resetDefaultResolutionCacheForTest();
+
+        _ = qs.backend.resolveDefaultCachedWithProbeForTest(&host, null, &.{"metal"}) catch {};
+        try std.testing.expectEqual(@as(u64, 96 * 1024 * 1024), qs.backend.defaultResolvedSlcExclusiveBytes());
+    }
+
+    // 2. `SlabPool` initializes `slc_exclusive_bytes` from `DeviceInfo` (zero quickdevice import
+    //    in `src/pool.zig`) and `evictToLimitLocked` evicts `>= slc_exclusive_bytes` slabs BEFORE
+    //    older `< slc_exclusive_bytes` hot slabs.
+    const FakeSlcEvict = struct {
+        var dev_raw: u8 = 0;
+        var queue_raw: u8 = 0;
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            const slice = std.heap.c_allocator.alloc(u8, len) catch return qs.Error.OutOfMemory;
+            return .{ .raw = @ptrCast(slice.ptr), .host_ptr = slice.ptr, .len = len, .domain = domain };
+        }
+        fn bufRelease(_: *anyopaque) void {}
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    const SLC_BUDGET: usize = 256 * 1024;
+    const dev: qs.Device = .{
+        .vt = &FakeSlcEvict.vt,
+        .raw = @ptrCast(&FakeSlcEvict.dev_raw),
+        .info = .{
+            .backend = .metal,
+            .has_unified_memory = true,
+            .matrix_accel = .none,
+            .slc_exclusive_bytes = SLC_BUDGET,
+        },
+        .env = try qs.config.snapshot(),
+    };
+    const queue: qs.Stream = .{ .vt = &FakeSlcEvict.vt, .raw = @ptrCast(&FakeSlcEvict.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(allocator, dev, queue, hc);
+    defer pool.deinit();
+    try std.testing.expectEqual(SLC_BUDGET, pool.slcBudget());
+
+    // Pool an OLDER hot slab (64 KiB < 256 KiB SLC budget) and a NEWER large slab (256 KiB >= budget).
+    const pb_hot = try pool.acquireForGpu(64 * 1024);
+    defer std.heap.c_allocator.free(pb_hot.buf.ptr.?[0..pb_hot.buf.len]);
+    const pb_big = try pool.acquireForGpu(SLC_BUDGET);
+    defer std.heap.c_allocator.free(pb_big.buf.ptr.?[0..pb_big.buf.len]);
+    pool.release(pb_hot); // lru_seq = 1 (older)
+    pool.release(pb_big); // lru_seq = 2 (newer)
+    try std.testing.expectEqual(@as(usize, 64 * 1024 + SLC_BUDGET), pool.pooledBytes());
+
+    // Trim pool to 64 KiB: MUST evict the newer 256 KiB slab (>= slc_exclusive_bytes) and KEEP
+    // the older 64 KiB SLC-fitting slab! (A mutant ignoring `slc_exclusive_bytes` keeps the 64 MiB
+    // default threshold and evicts the older 64 KiB slab first.)
+    _ = pool.setCacheLimit(64 * 1024);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), pool.pooledBytes());
+
+    const re_hot = try pool.acquireForGpu(64 * 1024);
+    try std.testing.expect(re_hot.from_pool);
+    try std.testing.expectEqual(pb_hot.buf.raw, re_hot.buf.raw);
+    pool.release(re_hot);
+}
+
+test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memory_limit trim, and teardown zero" {
+    const FakeRes = struct {
+        var dev_raw: u8 = 0;
+        var queue_raw: u8 = 0;
+        var adds: std.atomic.Value(usize) = .init(0);
+        var removes: std.atomic.Value(usize) = .init(0);
+        var commits: std.atomic.Value(usize) = .init(0);
+
+        fn resAdd(_: *anyopaque, _: *anyopaque) void {
+            _ = adds.fetchAdd(1, .monotonic);
+        }
+        fn resRemove(_: *anyopaque, _: *anyopaque) void {
+            _ = removes.fetchAdd(1, .monotonic);
+        }
+        fn resCommit(_: *anyopaque) void {
+            _ = commits.fetchAdd(1, .monotonic);
+        }
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            const slice = std.heap.c_allocator.alloc(u8, len) catch return qs.Error.OutOfMemory;
+            return .{ .raw = @ptrCast(slice.ptr), .host_ptr = slice.ptr, .len = len, .domain = domain };
+        }
+        fn bufRelease(_: *anyopaque) void {}
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = resAdd,
+            .residencyRemove = resRemove,
+            .residencyCommit = resCommit,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+    FakeRes.adds.store(0, .release);
+    FakeRes.removes.store(0, .release);
+    FakeRes.commits.store(0, .release);
+
+    const dev: qs.Device = .{
+        .vt = &FakeRes.vt,
+        .raw = @ptrCast(&FakeRes.dev_raw),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .matrix_accel = .none },
+        .env = try qs.config.snapshot(),
+    };
+    const queue: qs.Stream = .{ .vt = &FakeRes.vt, .raw = @ptrCast(&FakeRes.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, FakeRes.resAdd, FakeRes.resRemove, FakeRes.resCommit);
+    defer hc.destroy();
+
+    const SLAB: usize = 64 * 1024;
+    hc.setResidencyBudget(2 * SLAB); // 128 KiB total budget
+
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    var active_bytes = std.atomic.Value(usize).init(0);
+    var memory_limit = std.atomic.Value(usize).init(16 * 1024 * 1024);
+    pool.setBackpressure(&active_bytes, &memory_limit, null, null);
+
+    // 1. First two 64 KiB slabs fit within 128 KiB residency budget.
+    const pb1 = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
+    const pb2 = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
+    try std.testing.expect(pb1.buf.isResident());
+    try std.testing.expect(pb2.buf.isResident());
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+
+    // 2. While both are checked out (no idle cached slabs to unwire), a 3rd 64 KiB slab allocates
+    //    cleanly but stays non-resident so total resident bytes NEVER exceed budget.
+    const pb3 = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb3.buf.ptr.?[0..pb3.buf.len]);
+    try std.testing.expect(!pb3.buf.isResident());
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+
+    // 3. Return pb1 to the pool (now idle). Acquiring a new exact 64 KiB slab MUST automatically
+    //    unwire idle pb1 and admit pb4 within the 128 KiB budget.
+    pool.release(pb1);
+    const pb4 = try pool.acquireExactIdle(SLAB);
+    defer std.heap.c_allocator.free(pb4.buf.ptr.?[0..pb4.buf.len]);
+    try std.testing.expect(pb4.buf.isResident());
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+    try std.testing.expect(FakeRes.removes.load(.acquire) >= 1);
+
+    // 4. Oversized allocation (> budget) MUST NOT thrash/unwire existing resident slabs.
+    const removes_before_over = FakeRes.removes.load(.acquire);
+    const pb_over = try pool.acquireExactIdle(4 * SLAB);
+    defer std.heap.c_allocator.free(pb_over.buf.ptr.?[0..pb_over.buf.len]);
+    try std.testing.expect(!pb_over.buf.isResident());
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+    try std.testing.expectEqual(removes_before_over, FakeRes.removes.load(.acquire));
+
+    // 5. Return pb2 & pb3 to pool, trim idle pool residency down to 0 first, then lower
+    //    `hc.setResidencyBudget(0)` (`#554` full resize semantics):
+    //    - `trimResidencyToLimit(0)` unwires idle pb2 first (checked-out pb4 stays resident).
+    //    - `setResidencyBudget(0)` then unwires live checked-out pb4 down to 0.
+    //    - Raising `setResidencyBudget(SLAB)` automatically re-wires live checked-out pb4.
+    pool.release(pb2);
+    pool.release(pb3);
+    pool.trimResidencyToLimit(0);
+    try std.testing.expectEqual(@as(usize, SLAB), hc.residentBytes());
+    try std.testing.expect(pb4.buf.isResident());
+    hc.setResidencyBudget(0);
+    try std.testing.expectEqual(@as(usize, 0), hc.residentBytes());
+    try std.testing.expect(!pb4.buf.isResident());
+    hc.setResidencyBudget(SLAB);
+    try std.testing.expectEqual(@as(usize, SLAB), hc.residentBytes());
+    try std.testing.expect(pb4.buf.isResident());
+
+    // 6. `trimForMemoryLimit`: `0` means no limit (no-op); non-zero evicts cached pooled slabs
+    //    down to limit without changing cacheLimit().
+    const prev_cache_limit = pool.cacheLimit();
+    try std.testing.expectEqual(@as(usize, 3 * SLAB), pool.pooledBytes());
+    pool.trimForMemoryLimit(0);
+    try std.testing.expectEqual(@as(usize, 3 * SLAB), pool.pooledBytes());
+    pool.trimForMemoryLimit(SLAB);
+    try std.testing.expectEqual(@as(usize, SLAB), pool.pooledBytes());
+    try std.testing.expectEqual(prev_cache_limit, pool.cacheLimit());
+
+    // 7. `computeMissEvictTargetLocked` honors `memory_limit` on cache misses even when
+    //    `max_pool_bytes` has abundant headroom (`#554` miss-trim enforcement).
+    var active_mem: std.atomic.Value(usize) = .init(0);
+    var mem_limit: std.atomic.Value(usize) = .init(2 * SLAB);
+    pool.setBackpressure(&active_mem, &mem_limit, null, null);
+    defer pool.setBackpressure(null, null, null, null);
+    try std.testing.expectEqual(@as(usize, SLAB), pool.pooledBytes());
+    // Miss on a larger size class (2 * SLAB = 128 KiB): `active (0) + miss (2*SLAB) == mem_limit`
+    // so `mem_target == 0`, forcing the cached 64 KiB slab to be evicted on miss even though
+    // `max_pool_bytes` is 16 GiB.
+    const pb_miss = try pool.acquireForGpu(2 * SLAB);
+    defer std.heap.c_allocator.free(pb_miss.buf.ptr.?[0..pb_miss.buf.len]);
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+
+    // 8. `trimIdleResidencyToTargetLocked` sole-idle guard: a pooled slab with an active open
+    //    hold MUST NOT be unwired by idle residency trimming, while a sole-idle slab IS unwired.
+    hc.setResidencyBudget(4 * SLAB);
+    const pb_busy = try pool.acquireExactIdle(SLAB);
+    defer std.heap.c_allocator.free(pb_busy.buf.ptr.?[0..pb_busy.buf.len]);
+    try std.testing.expect(pb_busy.buf.isResident());
+    const busy_hold = pb_busy.buf.ownerHold().?;
+    var busy_hl: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
+    errdefer busy_hl.releaseAllOpen();
+    try busy_hl.appendOpen(busy_hold);
+    pool.release(pb_busy); // back in bucket, but still has open_holds == 1 (not sole-idle)
+    const pb_idle_victim = try pool.acquireExactIdle(SLAB);
+    defer std.heap.c_allocator.free(pb_idle_victim.buf.ptr.?[0..pb_idle_victim.buf.len]);
+    try std.testing.expect(pb_idle_victim.buf.isResident());
+    pool.release(pb_idle_victim); // sole-idle in bucket
+
+    pool.trimResidencyToLimit(0);
+    // Only the sole-idle slab unwired; busy pooled slab (`SLAB`) and checked-out `pb4` (`SLAB`) remain resident.
+    try std.testing.expect(pb_busy.buf.isResident());
+    try std.testing.expect(!pb_idle_victim.buf.isResident());
+    busy_hl.releaseAllOpen();
+
+    // 9. Release remaining buffers + teardown drains `hc.residentBytes()` cleanly to 0.
+    pool.release(pb_miss);
+    pool.release(pb4);
+    pool.release(pb_over);
+    pool.deinit();
+    try std.testing.expectEqual(@as(usize, 0), hc.residentBytes());
 }
 
 test "FnConstants: sorted canonical bytes, validation, and PipelineCache static key parity" {
