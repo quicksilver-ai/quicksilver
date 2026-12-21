@@ -4521,7 +4521,8 @@ pub fn mlx_array_tostring(str: *mlx_string, arr: mlx_array) callconv(.c) c_int {
     if (box.storage == .empty) return failErr("[tostring] the array handle is empty");
     ensureHostReadable(box) catch return -1;
     const nothing = [_]u8{0};
-    const base: [*]const u8 = box.tensor.host_ptr orelse if (box.tensor.elemCount() == 0) &nothing else return -1;
+    const base: [*]const u8 = box.tensor.host_ptr orelse if (box.tensor.elemCount() == 0) &nothing else
+        return failErr("[tostring] the array has no host-readable storage");
     const gpa = std.heap.c_allocator;
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(gpa);
@@ -5864,20 +5865,22 @@ pub fn mlx_squeeze(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_
 /// target axis is 1), and an empty result has row-major strides.
 pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, _: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
-    if (src.storage == .empty or shape_num > ext.types.MAX_DIMS or shape_num < src.tensor.ndim) return -1;
+    if (src.storage == .empty) return failErr("[broadcast_to] the array handle is empty");
+    if (shape_num > ext.types.MAX_DIMS) return failErr("[broadcast_to] the shape has more dimensions than Quicksilver stores");
+    if (shape_num < src.tensor.ndim) return failErr("[broadcast_to] cannot broadcast an array into a shape of fewer dimensions");
     var t = src.tensor;
     t.ndim = @intCast(shape_num);
     t.shape = @splat(0);
     t.strides = @splat(0);
     const lead = shape_num - src.tensor.ndim;
     if (shape_num > 0) {
-        const sp = shape orelse return -1;
+        const sp = shape orelse return failErr("[broadcast_to] the shape pointer is null");
         for (sp[0..shape_num], 0..) |target_d, i| {
-            if (target_d < 0) return -1;
+            if (target_d < 0) return failErr("[broadcast_to] the shape has a negative dimension");
             t.shape[i] = target_d;
             if (i < lead) continue;
             const sd = src.tensor.shape[i - lead];
-            if (sd != target_d and sd != 1) return -1;
+            if (sd != target_d and sd != 1) return failErr("[broadcast_to] the array's shape cannot be broadcast into the shape");
             t.strides[i] = if (sd == 1) 0 else src.tensor.strides[i - lead];
         }
     }
@@ -5900,12 +5903,12 @@ pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, s
 /// Broadcasts every input to the inputs' common shape (computeBroadcast2's rule), each a view
 /// from mlx_broadcast_to. No inputs give no outputs.
 pub fn mlx_broadcast_arrays(res: *mlx_vector_array, inputs: mlx_vector_array, s: mlx_stream) callconv(.c) c_int {
-    const vec: *VecArrayBox = @ptrCast(@alignCast(inputs.ctx orelse return -1));
+    const vec: *VecArrayBox = @ptrCast(@alignCast(inputs.ctx orelse return failErr("[broadcast_arrays] the vector handle is empty")));
     const items = vec.items.items;
     var common: ?ext.Tensor = null;
     for (items) |item| {
-        const box = boxFromArr(item) orelse return -1;
-        if (box.storage == .empty) return -1;
+        const box = boxFromArr(item) orelse return failErr("[broadcast_arrays] an input handle is empty");
+        if (box.storage == .empty) return failErr("[broadcast_arrays] an input handle is empty");
         const acc = common orelse {
             common = box.tensor;
             continue;
