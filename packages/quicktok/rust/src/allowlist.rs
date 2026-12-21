@@ -56,6 +56,35 @@ pub fn sha256_hex(bytes: &[u8]) -> [u8; 64] {
     out
 }
 
+pub fn is_valid_sha256_hex(bytes: &[u8]) -> bool {
+    bytes.len() == 64 && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub fn is_allowlisted(hex: &[u8; 64]) -> bool {
     ALLOWLIST.iter().any(|entry| entry.sha256_hex.as_bytes() == hex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn allowlist_entries_are_nonempty_valid_and_unique() {
+        assert!(!ALLOWLIST.is_empty(), "ALLOWLIST must not be empty");
+        let mut seen = HashSet::new();
+        for entry in ALLOWLIST {
+            assert!(
+                is_valid_sha256_hex(entry.sha256_hex.as_bytes()),
+                "invalid sha256_hex for {}: {:?}",
+                entry.id,
+                entry.sha256_hex
+            );
+            assert!(
+                seen.insert(entry.sha256_hex),
+                "duplicate sha256_hex in ALLOWLIST: {}",
+                entry.sha256_hex
+            );
+        }
+    }
 }

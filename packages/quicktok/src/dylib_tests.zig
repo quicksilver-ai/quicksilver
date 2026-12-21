@@ -461,6 +461,16 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
         try std.testing.expectEqualStrings(SMOLLM2_SHA256, &hex);
         try std.testing.expect(lib.isTemplateAllowlisted(TINYLLAMA_TEMPLATE, &hex));
         try std.testing.expectEqualStrings(TINYLLAMA_SHA256, &hex);
+
+        const compiled_shas = try lib.allowlistShasAlloc(gpa);
+        defer gpa.free(compiled_shas);
+        var saw_smol = false;
+        var saw_tiny = false;
+        for (compiled_shas) |entry| {
+            if (std.mem.eql(u8, &entry, SMOLLM2_SHA256)) saw_smol = true;
+            if (std.mem.eql(u8, &entry, TINYLLAMA_SHA256)) saw_tiny = true;
+        }
+        try std.testing.expect(saw_smol and saw_tiny);
     }
 
     // 3. Direct rendering of SmolLM2 and TinyLlama (with eos_token global) +
@@ -530,9 +540,11 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
     }
 
     // 4. Template.openModelDir & Template.openFile via fsopen:
-    //    - tokenizer_config.json named variant list selection
-    //    - chat_template.jinja takes precedence ONLY for default/null variant, NEVER hijacking named variants
-    //    - additional_chat_templates/<variant>.jinja lookup
+    //    - chat_template.jinja differs from tokenizer_config.json "default" and wins for null/"default"
+    //    - removing chat_template.jinja falls back to tokenizer_config.json "default"
+    //    - chat_template.jinja NEVER hijacks named variants (e.g. "alt")
+    //    - additional_chat_templates/<variant>.jinja differs from tokenizer_config.json "<variant>"
+    //      and wins while present, falling back to tokenizer_config.json once removed
     //    - fail closed on missing or unsafe named variants
     {
         var tmp = std.testing.tmpDir(.{});
@@ -542,11 +554,12 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
 
         try std.testing.expectError(error.TemplateNotFound, qt.Template.openModelDir(gpa, &lib, dir_path, null));
 
-        // Write tokenizer_config.json with named variants (`default` = SmolLM2, `alt` = TinyLlama).
+        // Write tokenizer_config.json where BOTH `default` and `alt` are TinyLlama,
+        // intentionally distinct from the SmolLM2 `.jinja` override files below.
         const cfg_json = try std.json.Stringify.valueAlloc(gpa, .{
             .eos_token = "</s>",
             .chat_template = &.{
-                .{ .name = "default", .template = SMOLLM2_TEMPLATE },
+                .{ .name = "default", .template = TINYLLAMA_TEMPLATE },
                 .{ .name = "alt", .template = TINYLLAMA_TEMPLATE },
             },
         }, .{});
@@ -559,13 +572,13 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
         );
         defer gpa.free(norm);
 
-        // chat_template.jinja symlink present alongside tokenizer_config.json:
+        // chat_template.jinja symlink (SmolLM2) present alongside tokenizer_config.json (default=TinyLlama):
         try tmp.dir.writeFile(io, .{ .sub_path = "blob_tpl.jinja", .data = SMOLLM2_TEMPLATE });
         try tmp.dir.symLink(io, "blob_tpl.jinja", "chat_template.jinja", .{});
 
-        // Default (null / "default") uses chat_template.jinja (SmolLM2).
-        {
-            var t_def = try qt.Template.openModelDir(gpa, &lib, dir_path, null);
+        // Default (null and explicit "default") MUST select chat_template.jinja (SmolLM2), NOT tokenizer_config.json (TinyLlama).
+        for ([_]?[]const u8{ null, "default" }) |variant| {
+            var t_def = try qt.Template.openModelDir(gpa, &lib, dir_path, variant);
             defer t_def.deinit();
             const out = try t_def.renderAlloc(gpa, norm, null);
             defer gpa.free(out);
@@ -586,8 +599,38 @@ test "quicktok dylib: D10 single-owner normalizer, D4 SHA-256 allowlist, {% gene
         // Path-traversal variant name rejected.
         try std.testing.expectError(error.InvalidArg, qt.Template.openModelDir(gpa, &lib, dir_path, "../escape"));
 
-        // additional_chat_templates/<name>.jinja takes precedence for named variants.
+        // additional_chat_templates/alt.jinja (SmolLM2) MUST override tokenizer_config.json's "alt" (TinyLlama).
         try tmp.dir.createDir(io, "additional_chat_templates", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "additional_chat_templates/alt.jinja", .data = SMOLLM2_TEMPLATE });
+        {
+            var t_alt_override = try qt.Template.openModelDir(gpa, &lib, dir_path, "alt");
+            defer t_alt_override.deinit();
+            const out = try t_alt_override.renderAlloc(gpa, norm, null);
+            defer gpa.free(out);
+            try std.testing.expect(std.mem.indexOf(u8, out, "SmolLM") != null);
+        }
+
+        // Removing additional_chat_templates/alt.jinja falls back to tokenizer_config.json's "alt" (TinyLlama).
+        try tmp.dir.deleteFile(io, "additional_chat_templates/alt.jinja");
+        {
+            var t_alt_fallback = try qt.Template.openModelDir(gpa, &lib, dir_path, "alt");
+            defer t_alt_fallback.deinit();
+            const out = try t_alt_fallback.renderAlloc(gpa, norm, null);
+            defer gpa.free(out);
+            try std.testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
+        }
+
+        // Removing chat_template.jinja falls back to tokenizer_config.json's "default" (TinyLlama).
+        try tmp.dir.deleteFile(io, "chat_template.jinja");
+        for ([_]?[]const u8{ null, "default" }) |variant| {
+            var t_def_fallback = try qt.Template.openModelDir(gpa, &lib, dir_path, variant);
+            defer t_def_fallback.deinit();
+            const out = try t_def_fallback.renderAlloc(gpa, norm, null);
+            defer gpa.free(out);
+            try std.testing.expectEqualStrings("<|user|>\nPing</s>\n<|assistant|>\n", out);
+        }
+
+        // additional_chat_templates/<name>.jinja also works when not listed in tokenizer_config.json.
         try tmp.dir.writeFile(io, .{ .sub_path = "additional_chat_templates/custom.jinja", .data = TINYLLAMA_TEMPLATE });
         {
             var t_custom = try qt.Template.openModelDir(gpa, &lib, dir_path, "custom");
