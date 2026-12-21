@@ -8592,6 +8592,30 @@ test "custom_kernel: CbC reflection encoder invariants (written_slots OR, null r
         try std.testing.expect(!graph.bindings.items[2].is_write);
         try std.testing.expect(graph.bindings.items[3].is_write);
     }
+
+    // 4. Dispatch-time guard isolation (`checkCustomKernelDispatchAllowed`): binding inline bytes
+    //    at slot 0 BEFORE switching to a `qs_ck_*` pipeline whose reflected `written_slots`
+    //    includes slot 0 passes the bind-time check and MUST be refused at dispatch time.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var rec: qs.Encoder = .{ .vt = &vt, .raw = null };
+        try rec.attachRecorder(&graph);
+        try rec.setBytes(&inline_val, @sizeOf(u32), 0);
+        const pso_w0: qs.Pipeline = .{
+            .vt = &vt,
+            .raw = @ptrFromInt(0x104),
+            .max_tg_threads = 256,
+            .simd_width = 32,
+            .static_tg_memory_bytes = 0,
+            .written_slots = (1 << 0),
+            .math_mode = .fast,
+            .kernel_id = ck_kid,
+        };
+        rec.setPipeline(pso_w0);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.dispatchThreads(.{ 4, 1, 1 }, .{ 4, 1, 1 }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, rec.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 4, 1, 1 }));
+    }
 }
 
 test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propagation, and late deinit (Rev 2.8 §3.3)" {

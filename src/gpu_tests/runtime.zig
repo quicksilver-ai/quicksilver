@@ -1988,3 +1988,119 @@ test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonl
         try std.testing.expectEqual(@as(f32, 13.0), out_shared.hostSlice(f32).?[0]);
     }
 }
+
+test "gpu: #875 live encoder qs_ck dispatch refused under verify mode" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = try qs.Arena.init(ctx.dev, 64 * 1024);
+    defer arena.deinit();
+    const ro = try arena.allocTensor(&.{16}, .float32);
+    const out = try arena.allocTensor(&.{16}, .float32);
+    @memset(ro.hostSlice(f32).?, 3.0);
+    @memset(out.hostSlice(f32).?, 0.0);
+    const tt = qs.op_contract.mintTestTicket();
+    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        const desc: qs.custom_kernel.KernelDesc = .{
+            .name = "cbc_live_enc_refusal",
+            .input_names = &.{"ro_in"},
+            .output_names = &.{"out"},
+            .source = "uint i = thread_position_in_grid.x; if (i < 16u) { ((device float*)ro_in)[i] = 99.0f; out[i] = 1.0f; }",
+        };
+        var gen = try qs.custom_kernel.generateSource(std.testing.allocator, desc, &.{ro}, &.{out}, &.{});
+        defer gen.deinit(std.testing.allocator);
+        const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .fast);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso);
+        try enc.setTensorReadOnly(ro, 0);
+        try enc.setTensor(out, 1);
+        try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreads(tt, .{ 16, 1, 1 }, .{ 16, 1, 1 }));
+        try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 16, 1, 1 }));
+        enc.end();
+        try std.testing.expectEqual(@as(f32, 3.0), ro.hostSlice(f32).?[0]);
+    } else {
+        // Non-verify build: raw live-encoder dispatch of a clean `qs_ck_*` kernel succeeds
+        // (avoids SkipZigTest on Lane A while exercising the same encoder path).
+        const desc: qs.custom_kernel.KernelDesc = .{
+            .name = "cbc_live_enc_nonverify_ok",
+            .input_names = &.{"ro_in"},
+            .output_names = &.{"out"},
+            .source = "uint i = thread_position_in_grid.x; if (i < 16u) { out[i] = ro_in[i] + 1.0f; }",
+        };
+        var gen = try qs.custom_kernel.generateSource(std.testing.allocator, desc, &.{ro}, &.{out}, &.{});
+        defer gen.deinit(std.testing.allocator);
+        const pso = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, .fast);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        try enc.bindPipeline(tt, pso);
+        try enc.setTensorReadOnly(ro, 0);
+        try enc.setTensor(out, 1);
+        try enc.launchThreads(tt, .{ 16, 1, 1 }, .{ 16, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(@as(f32, 3.0), ro.hostSlice(f32).?[0]);
+        try std.testing.expectEqual(@as(f32, 4.0), out.hostSlice(f32).?[0]);
+    }
+}
+
+test "gpu: #875 MPP tensor<device const half> compile probe" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    // Positive control on NAX hardware: non-const `tensor<device half, ...>` compiles, proving
+    // MPP headers and `matmul2d` syntax are valid so the `const` probe below fails specifically
+    // on `const`-qualified element types. On non-NAX runners (e.g. paravirtual Metal 4.1), the
+    // `const` probe still runs and fails closed with `PipelineCompileFailed` (no SkipZigTest).
+    if (ctx.dev.info.supportsNax()) {
+        const msl_ok =
+            \\#include <metal_stdlib>
+            \\#include <metal_tensor>
+            \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+            \\using namespace metal;
+            \\using namespace mpp::tensor_ops;
+            \\kernel void qs_probe_875_mpp_nonconst(
+            \\    device half* A [[buffer(0)]],
+            \\    device half* B [[buffer(1)]],
+            \\    device float* C [[buffer(2)]]) {
+            \\    auto tA = tensor<device half, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(32, 32));
+            \\    auto tB = tensor<device half, dextents<int, 2>, tensor_inline>(B, dextents<int, 2>(32, 32));
+            \\    auto tC = tensor<device float, dextents<int, 2>, tensor_inline>(C, dextents<int, 2>(32, 32));
+            \\    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply);
+            \\    matmul2d<desc, execution_simdgroups<4>> op;
+            \\    auto c = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+            \\    op.run(tA, tB, c);
+            \\    c.store(tC);
+            \\}
+        ;
+        _ = try ctx.pipelines.getOrCompile(ctx.dev, msl_ok, "qs_probe_875_mpp_nonconst", .fast);
+    }
+    const msl =
+        \\#include <metal_stdlib>
+        \\#include <metal_tensor>
+        \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+        \\using namespace metal;
+        \\using namespace mpp::tensor_ops;
+        \\kernel void qs_probe_875_mpp_const(
+        \\    const device half* A [[buffer(0)]],
+        \\    const device half* B [[buffer(1)]],
+        \\    device float* C [[buffer(2)]]) {
+        \\    auto tA = tensor<device const half, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(32, 32));
+        \\    auto tB = tensor<device const half, dextents<int, 2>, tensor_inline>(B, dextents<int, 2>(32, 32));
+        \\    auto tC = tensor<device float, dextents<int, 2>, tensor_inline>(C, dextents<int, 2>(32, 32));
+        \\    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply);
+        \\    matmul2d<desc, execution_simdgroups<4>> op;
+        \\    auto c = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+        \\    op.run(tA, tB, c);
+        \\    c.store(tC);
+        \\}
+    ;
+    // Metal 4.0 MPP rejects `const`-qualified element types in `matmul2d` (`static_assert` in
+    // `MPPTensorOpsMatMul2dImpl.h`), so read-only `tensor_inline` views rely on
+    // `-Dverify-readonly-inputs=true` rather than MSL `const`. If a future SDK accepts `const`
+    // here, this probe turns red so the cast workarounds can be retired.
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.pipelines.getOrCompile(ctx.dev, msl, "qs_probe_875_mpp_const", .fast),
+    );
+}

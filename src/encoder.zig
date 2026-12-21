@@ -291,6 +291,8 @@ const CmdState = struct {
         if (VERIFY_READONLY_INPUTS) false else {},
     verify_concurrent: if (VERIFY_READONLY_INPUTS) bool else void =
         if (VERIFY_READONLY_INPUTS) false else {},
+    verify_isolated: if (VERIFY_READONLY_INPUTS) bool else void =
+        if (VERIFY_READONLY_INPUTS) false else {},
 
     fn deinitDebug(self: *CmdState) void {
         if (comptime DEBUG_VERIFY_HOLDS) {
@@ -322,6 +324,8 @@ const EncState = struct {
     cb: Handle,
     raw: *anyopaque,
     pipeline_set: std.atomic.Value(bool) = .init(false),
+    verify_isolated_custom_ok: if (VERIFY_READONLY_INPUTS) bool else void =
+        if (VERIFY_READONLY_INPUTS) false else {},
 };
 
 var g_cmd_states: SlotTable(CmdState) = .{};
@@ -430,7 +434,7 @@ pub const CommandBuffer = struct {
     /// synchronous commit+wait through `CommandBuffer.commitAndWait` (honoring `OG-3` and the
     /// mandatory completion handler). The caller's outer `CommandBuffer` retains all holds across
     /// the synchronous wait.
-    pub fn adoptRawForVerify(vt: *const hal.VTable, queue_raw: *anyopaque, raw: *anyopaque, hold_ctx: *HoldContext) Error!CommandBuffer {
+    fn adoptRawForVerify(vt: *const hal.VTable, queue_raw: *anyopaque, raw: *anyopaque, hold_ctx: *HoldContext, isolated: bool) Error!CommandBuffer {
         if (comptime !VERIFY_READONLY_INPUTS) return Error.UnsupportedOperation;
         hold_ctx.retain();
         errdefer hold_ctx.unref();
@@ -441,6 +445,7 @@ pub const CommandBuffer = struct {
             .verify_queue_raw = if (VERIFY_READONLY_INPUTS) queue_raw else {},
             .verify_cb_raw = if (VERIFY_READONLY_INPUTS) raw else {},
             .verify_unretained = if (VERIFY_READONLY_INPUTS) false else {},
+            .verify_isolated = if (VERIFY_READONLY_INPUTS) isolated else {},
         }) catch return Error.OutOfMemory;
         return .{ .vt = vt, .raw = raw, .handle = handle };
     }
@@ -451,7 +456,7 @@ pub const CommandBuffer = struct {
         if (comptime !VERIFY_READONLY_INPUTS) return Error.UnsupportedOperation;
         const raw = try vt.cmdBegin(queue_raw, false);
         errdefer vt.cmdRelease(raw);
-        return adoptRawForVerify(vt, queue_raw, raw, hold_ctx);
+        return adoptRawForVerify(vt, queue_raw, raw, hold_ctx, true);
     }
 
     fn readVerifyCbRawLocked(st: *CmdState, _: void) ?*anyopaque {
@@ -562,13 +567,18 @@ pub const CommandBuffer = struct {
         return st.phase == .committed;
     }
 
-    fn claimEncoding(st: *CmdState, concurrent: bool) bool {
-        if (st.phase != .recording) return false;
+    const ClaimEncodingResult = enum { busy, normal, isolated_verify };
+
+    fn claimEncoding(st: *CmdState, concurrent: bool) ClaimEncodingResult {
+        if (st.phase != .recording) return .busy;
         st.phase = .encoding;
         st.active_enc = Handle.invalid;
         st.pipeline_set = false;
-        if (comptime VERIFY_READONLY_INPUTS) st.verify_concurrent = concurrent;
-        return true;
+        if (comptime VERIFY_READONLY_INPUTS) {
+            st.verify_concurrent = concurrent;
+            if (st.verify_isolated) return .isolated_verify;
+        }
+        return .normal;
     }
 
     fn finishBeginEncoding(st: *CmdState, eh: Handle) *HoldList {
@@ -584,8 +594,8 @@ pub const CommandBuffer = struct {
 
     fn beginComputeImpl(self: CommandBuffer, concurrent: bool) Error!Encoder {
         const raw = self.currentRaw() orelse return Error.CommandBufferBeginFailed;
-        const claimed = g_cmd_states.withLocked(self.handle, concurrent, claimEncoding) orelse return Error.UnsupportedOperation;
-        if (!claimed) return Error.EncoderBeginFailed;
+        const claim = g_cmd_states.withLocked(self.handle, concurrent, claimEncoding) orelse return Error.UnsupportedOperation;
+        if (claim == .busy) return Error.EncoderBeginFailed;
         const enc = (if (concurrent) blk: {
             if (self.vt.cmdBeginComputeConcurrent) |f| break :blk f(raw);
             break :blk self.vt.cmdBeginCompute(raw);
@@ -596,6 +606,7 @@ pub const CommandBuffer = struct {
         const eh = g_enc_states.acquire(std.heap.page_allocator, .{
             .cb = self.handle,
             .raw = enc,
+            .verify_isolated_custom_ok = if (VERIFY_READONLY_INPUTS) (claim == .isolated_verify and !concurrent) else {},
         }) catch {
             self.vt.encEnd(enc);
             _ = g_cmd_states.withLocked(self.handle, {}, rollbackBeginEncoding);
@@ -1042,13 +1053,33 @@ pub const Encoder = struct {
         }
     }
 
-    /// Check at dispatch time that any bound `qs_ck_*` pipeline has reflection metadata and no
-    /// reflected written slot is currently bound via inline bytes.
+    fn readVerifyIsolatedEncLocked(es: *EncState, _: void) bool {
+        if (comptime !VERIFY_READONLY_INPUTS) return true;
+        return es.verify_isolated_custom_ok;
+    }
+
+    /// Returns true when a live `Encoder` was created from `CommandBuffer.beginIsolatedForVerify`
+    /// (non-concurrent) and is therefore authorized to dispatch `qs_ck_*` custom kernels under
+    /// `-Dverify-readonly-inputs`. State lives in module-private `g_enc_states` so callers
+    /// cannot forge authorization by mutating `Encoder` fields.
+    pub inline fn isVerifyIsolatedCustomAllowed(self: *const Encoder) bool {
+        if (comptime !VERIFY_READONLY_INPUTS) return true;
+        return g_enc_states.withLocked(self.enc_handle, {}, readVerifyIsolatedEncLocked) orelse false;
+    }
+
+    /// Check at dispatch time that any bound `qs_ck_*` pipeline has reflection metadata, no
+    /// reflected written slot is currently bound via inline bytes, and under
+    /// `-Dverify-readonly-inputs` live encoders must be isolated verify encoders.
     inline fn checkCustomKernelDispatchAllowed(self: *const Encoder) Error!void {
         if (isCustomKernelId(self.bound_kernel_id)) {
             const ws = self.bound_written_slots orelse return Error.UnsupportedOperation;
             if ((ws & self.bound_inline_mask) != 0) {
                 return Error.UnsupportedOperation;
+            }
+            if (comptime VERIFY_READONLY_INPUTS) {
+                if (self.raw != null and !self.isVerifyIsolatedCustomAllowed()) {
+                    return Error.UnsupportedOperation;
+                }
             }
         }
     }
@@ -1454,7 +1485,7 @@ pub const Encoder = struct {
         self.vt.encEnd(old_enc);
         self.raw = null;
         self.invalidateCachedState();
-        var tmp_cb = CommandBuffer.adoptRawForVerify(self.vt, info.queue_raw, info.cb_raw, info.hold_ctx) catch |e| {
+        var tmp_cb = CommandBuffer.adoptRawForVerify(self.vt, info.queue_raw, info.cb_raw, info.hold_ctx, false) catch |e| {
             self.vt.cmdRelease(info.cb_raw);
             return e;
         };

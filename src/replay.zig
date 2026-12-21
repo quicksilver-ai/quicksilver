@@ -1130,7 +1130,8 @@ pub const ReplayGraph = struct {
         }
 
         const vctx = try enc.verifyFlushQueueForCustom();
-        defer enc.verifyReopenAfterCustom(vctx.queue_raw) catch {};
+        var reopened = false;
+        errdefer if (!reopened) enc.verifyReopenAfterCustom(vctx.queue_raw) catch {};
 
         var before_hashes: [types.MAX_METAL_BUFFERS]u64 = undefined;
         try custom_kernel.snapshotReadOnlyHashes(vctx.queue_raw, vbinds[0..n_vbinds], &before_hashes);
@@ -1181,6 +1182,8 @@ pub const ReplayGraph = struct {
         enc.dispatch_count += 1;
 
         try custom_kernel.checkReadOnlyHashes(vctx.queue_raw, cmd.pso.verify_name, vbinds[0..n_vbinds], &before_hashes);
+        try enc.verifyReopenAfterCustom(vctx.queue_raw);
+        reopened = true;
     }
 
     /// Optimal deterministic BFS level-order concurrent scheduler with exact RAW/WAW/WAR barriers.

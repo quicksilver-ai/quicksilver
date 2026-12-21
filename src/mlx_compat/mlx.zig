@@ -2755,18 +2755,21 @@ fn encodeCustomOp(
             for (eff_outputs) |ob| ob.rootBox().ensureGpuResident();
             ext.device.Stream.flushResidencyForVerify(sess.ctx.queue.vt, sess.ctx.queue.raw);
             const vctx = try sess.enc.verifyFlushQueueForCustom();
-            defer sess.enc.verifyReopenAfterCustom(vctx.queue_raw) catch {};
+            var reopened = false;
+            errdefer if (!reopened) sess.enc.verifyReopenAfterCustom(vctx.queue_raw) catch {};
             var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.VerifyBinding = undefined;
             const n_vb = buildVerifyBindingsForCustomOp(inputs, eff_outputs, reflected_write_inputs, input_names, &vbinds);
             var before_hashes: [ext.types.MAX_METAL_BUFFERS]u64 = undefined;
             try ext.custom_kernel.snapshotReadOnlyHashes(vctx.queue_raw, vbinds[0..n_vb], &before_hashes);
-            var iso_cb = try sess.ctx.beginCommandBuffer(false);
+            var iso_cb = try ext.encoder.CommandBuffer.beginIsolatedForVerify(sess.ctx.queue.vt, vctx.queue_raw, vctx.hold_ctx);
             defer iso_cb.release();
             var iso_enc = try iso_cb.beginCompute();
             try @call(.auto, body, .{ sess.ctx, &iso_enc, eff_outputs } ++ args);
             iso_enc.end();
             _ = try iso_cb.commitAndWait();
             try ext.custom_kernel.checkReadOnlyHashes(vctx.queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
+            try sess.enc.verifyReopenAfterCustom(vctx.queue_raw);
+            reopened = true;
             return;
         } else if (sess.wave_engine) |we| {
             wavePrepareOp(we, sess.enc, inputs, eff_outputs, input_access);
@@ -2825,7 +2828,7 @@ fn encodeCustomOp(
         var before_hashes: [ext.types.MAX_METAL_BUFFERS]u64 = undefined;
         try ext.custom_kernel.snapshotReadOnlyHashes(queue_raw, vbinds[0..n_vb], &before_hashes);
         {
-            var iso_cb = try rt.ctx.beginCommandBuffer(false);
+            var iso_cb = try ext.encoder.CommandBuffer.beginIsolatedForVerify(rt.ctx.queue.vt, queue_raw, rt.ctx.holdContext());
             defer iso_cb.release();
             var iso_enc = try iso_cb.beginCompute();
             try @call(.auto, body, .{ &rt.ctx, &iso_enc, eff_outputs } ++ args);
@@ -12649,7 +12652,7 @@ pub fn mlx_fast_metal_kernel_apply(
             var out_ts: [16]ext.Tensor = undefined;
             for (out_bs, 0..) |ob, i| out_ts[i] = ob.tensor;
             const outs = out_ts[0..out_bs.len];
-            return ext.custom_kernel.dispatchPsoRwVerified(
+            return ext.custom_kernel.dispatchPsoRwNamed(
                 ctx.dev,
                 &ctx.pipelines,
                 enc,

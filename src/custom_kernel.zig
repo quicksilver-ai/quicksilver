@@ -144,7 +144,9 @@ pub const ByteSpan = struct {
 
 /// Hash `bytes[0..bytes.len]` while skipping all byte offsets covered by `excluded`.
 /// Handles unsorted, overlapping, empty, and out-of-bounds spans deterministically.
-pub fn hashBytesExcludingSpans(bytes: []const u8, excluded: []const ByteSpan) u64 {
+/// Refuses more than 64 excluded spans (`Error.BufferSlotOverflow`) rather than falling back
+/// to a heap allocation (Metal has at most `MAX_METAL_BUFFERS` = 31 buffer slots).
+pub fn hashBytesExcludingSpans(bytes: []const u8, excluded: []const ByteSpan) Error!u64 {
     var h = std.hash.Wyhash.init(0x5153_5652_4f49_0001);
     var total_hashed: u64 = 0;
     if (excluded.len == 0) {
@@ -155,19 +157,8 @@ pub fn hashBytesExcludingSpans(bytes: []const u8, excluded: []const ByteSpan) u6
     }
 
     var stack_spans: [64]ByteSpan = undefined;
-    var heap_spans: ?[]ByteSpan = null;
-    defer if (heap_spans) |hs| std.heap.c_allocator.free(hs);
-    const spans: []ByteSpan = if (excluded.len <= stack_spans.len)
-        stack_spans[0..excluded.len]
-    else blk: {
-        const allocd = std.heap.c_allocator.alloc(ByteSpan, excluded.len) catch {
-            // Unreachable in practice (Metal has <= 31 buffer slots); hash nothing rather than panic.
-            h.update(std.mem.asBytes(&total_hashed));
-            return h.final();
-        };
-        heap_spans = allocd;
-        break :blk allocd;
-    };
+    if (excluded.len > stack_spans.len) return Error.BufferSlotOverflow;
+    const spans: []ByteSpan = stack_spans[0..excluded.len];
 
     var n: usize = 0;
     for (excluded) |sp| {
@@ -1415,7 +1406,6 @@ fn dispatchPsoRwMetal(
     tg_threads: [3]u32,
     init_value: ?f32,
     input_names: ?[]const []const u8,
-    allow_live_verify: bool,
     v: op_contract.Validated(CustomKernelRoute, CustomKernelDims),
 ) Error!void {
     if (v.dims.slot_count > types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
@@ -1425,10 +1415,10 @@ fn dispatchPsoRwMetal(
     op_contract.checkBind(ticket, pso.kernel_id) catch return Error.UnvalidatedDispatch;
     // Ordering reads compiled Metal reflection (`written_slots`); refuse pipelines without it.
     const written_slots = pso.written_slots orelse return Error.UnsupportedOperation;
-    // In `-Dverify-readonly-inputs` mode, direct caller-owned live encoders cannot be split/verified
-    // here; callers must run through `ReplayGraph` or MLX-compat `encodeCustomOp`.
+    // In `-Dverify-readonly-inputs` mode, refuse unauthorized live encoders before any optional
+    // `fillAny` dispatch; `Encoder.checkCustomKernelDispatchAllowed` also enforces this at launch.
     if (comptime VERIFY_READONLY_INPUTS) {
-        if (!allow_live_verify and enc.raw != null) return Error.UnsupportedOperation;
+        if (enc.raw != null and !enc.isVerifyIsolatedCustomAllowed()) return Error.UnsupportedOperation;
     }
     if (init_value) |iv| {
         for (outputs) |out_t| {
@@ -1493,7 +1483,7 @@ pub fn dispatchPsoRw(
 }
 
 /// Same as `dispatchPsoRw`, carrying input names for `-Dverify-readonly-inputs` diagnostics on
-/// recorder-only encoders (`ReplayGraph`).
+/// recorder-only encoders (`ReplayGraph`) and isolated verify encoders (`CommandBuffer.beginIsolatedForVerify`).
 pub fn dispatchPsoRwNamed(
     dev: Device,
     cache: *PipelineCache,
@@ -1533,54 +1523,6 @@ pub fn dispatchPsoRwNamed(
             tg_threads,
             init_value,
             if (input_names.len > 0) input_names else null,
-            false,
-            v,
-        ),
-    }
-}
-
-/// Internal dispatch used exclusively by verified callers (e.g. `mlx_compat.encodeCustomOp`) that
-/// already isolated the custom kernel in its own CB with before/after read-only buffer hashing.
-pub fn dispatchPsoRwVerified(
-    dev: Device,
-    cache: *PipelineCache,
-    enc: *Encoder,
-    pso: Pipeline,
-    shape_infos: []const ShapeInfo,
-    inputs: []const Tensor,
-    outputs: []const Tensor,
-    grid_threads: [3]u32,
-    tg_threads: [3]u32,
-    init_value: ?f32,
-    input_names: ?[]const []const u8,
-) Error!void {
-    const r = try customKernelRoute(dev);
-    const facts: op_contract.Facts(CustomKernelArg) = .init(.{
-        .output0 = if (outputs.len > 0) outputs[0].facts() else null,
-    });
-    const scalars: CustomKernelScalars = .{
-        .inputs = inputs,
-        .outputs = outputs,
-        .shape_infos = shape_infos,
-        .expected_in_names = null,
-        .expected_out_names = null,
-        .grid_threads = grid_threads,
-    };
-    const v = try op_contract.validate(&custom_kernel_contract, r, &facts, scalars);
-    switch (v.route) {
-        .metal => try dispatchPsoRwMetal(
-            dev,
-            cache,
-            enc,
-            pso,
-            shape_infos,
-            inputs,
-            outputs,
-            grid_threads,
-            tg_threads,
-            init_value,
-            input_names,
-            true,
             v,
         ),
     }
@@ -1617,7 +1559,6 @@ fn dispatchWithInitMetal(
         tg_threads,
         init_value,
         desc.input_names,
-        false,
         v,
     );
 }
@@ -1750,18 +1691,21 @@ test "custom_kernel CbC: checkDeclaredWriteInputs, generateSource signature, wri
     dummy_pso.written_slots = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4);
     try std.testing.expectEqual(@as(u32, 0b111), try writtenInputsFromPipeline(dummy_pso, &.{ scalar_t, small_t, dev_t }, gen.shape_infos));
 
-    // hashBytesExcludingSpans ignores mutations inside excluded spans and detects mutations outside.
+    // hashBytesExcludingSpans ignores mutations inside excluded spans, detects mutations outside,
+    // and fails closed (`BufferSlotOverflow`) if more than 64 excluded spans are supplied.
     var buf_bytes = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
     const excl = [_]ByteSpan{ .{ .start = 6, .end = 9 }, .{ .start = 2, .end = 5 }, .{ .start = 4, .end = 7 } };
-    const h0 = hashBytesExcludingSpans(&buf_bytes, &excl);
+    const h0 = try hashBytesExcludingSpans(&buf_bytes, &excl);
     // Mutate bytes inside merged excluded range [2..9) -> hash MUST stay identical.
     buf_bytes[2] ^= 0xff;
     buf_bytes[5] ^= 0xff;
     buf_bytes[8] ^= 0xff;
-    try std.testing.expectEqual(h0, hashBytesExcludingSpans(&buf_bytes, &excl));
+    try std.testing.expectEqual(h0, try hashBytesExcludingSpans(&buf_bytes, &excl));
     // Mutate byte outside excluded range (index 9) -> hash MUST change.
     buf_bytes[9] ^= 0x01;
-    try std.testing.expect(h0 != hashBytesExcludingSpans(&buf_bytes, &excl));
+    try std.testing.expect(h0 != try hashBytesExcludingSpans(&buf_bytes, &excl));
+    const too_many: [65]ByteSpan = @splat(.{ .start = 0, .end = 1 });
+    try std.testing.expectError(Error.BufferSlotOverflow, hashBytesExcludingSpans(&buf_bytes, &too_many));
 }
 
 test "isConstantInput boundary agrees between generated variant name and MSL address space" {
