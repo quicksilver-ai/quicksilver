@@ -461,7 +461,7 @@ fn wavePrepareOp(
     enc: *ext.Encoder,
     inputs: []const *ArrayBox,
     outputs: []const *ArrayBox,
-    write_in_mask: u32,
+    write_set: ?ext.custom_kernel.WriteSet,
 ) void {
     if (!we.enabled) return;
     const total = inputs.len + outputs.len;
@@ -485,7 +485,8 @@ fn wavePrepareOp(
 
     var idx: usize = 0;
     for (inputs, 0..) |ib, i| {
-        refs[idx] = boxToWaveRef(ib, root.op_contract.isWriteInputSlot(write_in_mask, i));
+        const is_write = if (write_set) |ws| ws.isWritten(i) else false;
+        refs[idx] = boxToWaveRef(ib, is_write);
         idx += 1;
     }
     for (outputs) |ob| {
@@ -493,8 +494,7 @@ fn wavePrepareOp(
         idx += 1;
     }
 
-    const conservative_all_inputs = (write_in_mask == 0xFFFF_FFFF and inputs.len > 0);
-    if (we.prepareOp(refs, conservative_all_inputs)) {
+    if (we.prepareOp(refs)) {
         enc.memoryBarrierBuffers();
     }
 }
@@ -1793,9 +1793,7 @@ const Runtime = struct {
     }
 
     fn finishDestroyAfterQuiesce(self: *Runtime) void {
-        // 5. Dump `[qs-mem-diag]` once per Runtime after all handlers have drained.
-        root.lifecycle.hold.dumpMemDiagForRuntime();
-        // 6. Destroy stream, ring cores, MemPool core, and Context (owner teardown).
+        // 5. Destroy stream, ring cores, MemPool core, and Context (owner teardown).
         self.streams[0].deinit();
         if (self.med_ring) |mr| {
             mr.closeAndRelease(&self.ctx);
@@ -2377,7 +2375,12 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
     return allocFreshPooledBox(rt, dims, dt, gpu_only);
 }
 
-fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox, write_mask: u32) void {
+fn recordCapturedExternalBoxes(
+    sess: *ActiveSession,
+    boxes: []const *ArrayBox,
+    write_set: ?ext.custom_kernel.WriteSet,
+    all_written: bool,
+) void {
     const ret_list = sess.capture_retained orelse return;
     for (boxes, 0..) |b, idx| {
         if (b.tensor.patch_id != null) continue;
@@ -2387,7 +2390,8 @@ fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox, w
             .tiny_const, .pooled_buf, .managed_payload => {
                 if (rb.storage == .managed_payload) {
                     sess.capture_saw_managed_read = true;
-                    if (root.op_contract.isWriteInputSlot(write_mask, idx)) {
+                    const is_written = all_written or if (write_set) |ws| ws.isWritten(idx) else false;
+                    if (is_written) {
                         sess.capture_saw_managed_write = true;
                     }
                 }
@@ -2515,10 +2519,10 @@ fn encodeOpImpl(
         }
         const eff_outputs: []const *ArrayBox = if (comptime has_alloc) alloc_out else outputs;
         if (sess.record_only) {
-            recordCapturedExternalBoxes(sess, inputs, 0);
-            recordCapturedExternalBoxes(sess, eff_outputs, 0xFFFF_FFFF);
+            recordCapturedExternalBoxes(sess, inputs, null, false);
+            recordCapturedExternalBoxes(sess, eff_outputs, null, true);
         } else if (sess.wave_engine) |we| {
-            wavePrepareOp(we, sess.enc, inputs, eff_outputs, 0);
+            wavePrepareOp(we, sess.enc, inputs, eff_outputs, null);
         }
         const sess_ep = sess.currentEpoch();
         if (sess_ep != EPOCH_NONE) {
@@ -2579,7 +2583,7 @@ fn encodeOpImpl(
         }
     }
     const enc = st.activeEncoderLocked();
-    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, 0);
+    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, null);
     const before = enc.dispatch_count;
     if (comptime has_alloc) {
         try @call(.auto, body, .{ &rt.ctx, enc, eff_outputs } ++ args);
@@ -2601,7 +2605,7 @@ fn encodeCustomOp(
     inputs: []const *ArrayBox,
     out_specs: []const OutputSpec,
     alloc_out: []*ArrayBox,
-    write_in_mask: u32,
+    write_set: ext.custom_kernel.WriteSet,
     comptime body: anytype,
     args: anytype,
 ) ext.Error!void {
@@ -2616,17 +2620,15 @@ fn encodeCustomOp(
         }
         const eff_outputs: []const *ArrayBox = alloc_out;
         if (sess.record_only) {
-            recordCapturedExternalBoxes(sess, inputs, write_in_mask);
-            recordCapturedExternalBoxes(sess, eff_outputs, 0xFFFF_FFFF);
+            recordCapturedExternalBoxes(sess, inputs, write_set, false);
+            recordCapturedExternalBoxes(sess, eff_outputs, null, true);
         } else if (sess.wave_engine) |we| {
-            wavePrepareOp(we, sess.enc, inputs, eff_outputs, write_in_mask);
+            wavePrepareOp(we, sess.enc, inputs, eff_outputs, write_set);
         }
         const sess_ep = sess.currentEpoch();
         if (sess_ep != EPOCH_NONE) {
             for (inputs, 0..) |ib, idx| {
-                const is_in_write = root.op_contract.isWriteInputSlot(write_in_mask, idx);
-                const rb = ib.rootBox();
-                if (is_in_write and rb.storage != .managed_payload) {
+                if (write_set.isWritten(idx)) {
                     ib.markWritten(sess_ep);
                 } else {
                     ib.markUsed(sess_ep);
@@ -2670,9 +2672,7 @@ fn encodeCustomOp(
     try st.openEagerLocked();
     const ep = st.openEpochLocked();
     for (inputs, 0..) |ib, idx| {
-        const is_in_write = root.op_contract.isWriteInputSlot(write_in_mask, idx);
-        const rb = ib.rootBox();
-        if (is_in_write and rb.storage != .managed_payload) {
+        if (write_set.isWritten(idx)) {
             ib.markWritten(ep);
         } else {
             ib.markUsed(ep);
@@ -2685,7 +2685,7 @@ fn encodeCustomOp(
         }
     }
     const enc = st.activeEncoderLocked();
-    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, write_in_mask);
+    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, write_set);
     const before = enc.dispatch_count;
     try @call(.auto, body, .{ &rt.ctx, enc, eff_outputs } ++ args);
     const added = enc.dispatch_count -| before;
@@ -5087,15 +5087,6 @@ const QsCastAnyParams = extern struct {
     strides: [8]i64 = @splat(0),
 };
 
-const QsArangeParams = extern struct {
-    count: u32,
-    _pad: u32 = 0,
-    start: f32 = 0,
-    step: f32 = 1,
-    start_i: i64 = 0,
-    step_i: i64 = 1,
-};
-
 const QsFill64Params = extern struct {
     count: u32,
     _pad: u32 = 0,
@@ -6919,12 +6910,16 @@ pub fn mlx_full(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, val: 
 }
 
 pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_dtype, _: mlx_stream) callconv(.c) c_int {
-    if (!std.math.isFinite(start) or !std.math.isFinite(stop) or !std.math.isFinite(step) or step == 0.0) return -1;
+    // Stock's checks and length (ops.cpp arange): an infinite step toward stop gives one element,
+    // start; a length above INT_MAX is refused.
     const dt = toQsDType(dtype) catch return -1;
-    const diff = (stop - start) / step;
-    if (!std.math.isFinite(diff)) return -1;
-    const n_i64: i64 = if (diff <= 0.0) 0 else safeFloatToInt(i64, @ceil(diff));
-    const count: u32 = std.math.cast(u32, n_i64) orelse return -1;
+    if (dt == .bool_) return -1;
+    if (!std.math.isFinite(start) or !std.math.isFinite(stop) or std.math.isNan(step) or step == 0.0) return -1;
+    const toward_stop = (step > 0 and start < stop) or (step < 0 and start > stop);
+    const one_step = std.math.isInf(step) and toward_stop;
+    const real_size = if (one_step) 1.0 else @ceil((stop - start) / step);
+    if (!(real_size <= std.math.maxInt(i32))) return -1;
+    const count: u32 = if (real_size <= 0) 0 else @intFromFloat(real_size);
     const dims = [_]i32{@intCast(count)};
     if (count == 0) {
         const out_empty = allocOutputBox(&dims, dt) catch return -1;
@@ -6935,29 +6930,74 @@ pub fn mlx_arange(res: *mlx_array, start: f64, stop: f64, step: f64, dtype: mlx_
         .float32 => "qs_arange_f32",
         .bfloat16 => "qs_arange_bf16",
         .float16 => "qs_arange_f16",
+        .int8 => "qs_arange_i8",
+        .int16 => "qs_arange_i16",
         .int32 => "qs_arange_i32",
+        .int64 => "qs_arange_i64",
+        .uint8 => "qs_arange_u8",
+        .uint16 => "qs_arange_u16",
         .uint32 => "qs_arange_u32",
-        else => return -1,
+        .uint64 => "qs_arange_u64",
+        .bool_ => unreachable,
     };
-    const params: QsArangeParams = .{
-        .count = count,
-        .start = @floatCast(start),
-        .step = @floatCast(step),
-        .start_i = if (dt == .int32 or dt == .uint32) safeFloatToInt(i64, start) else 0,
-        .step_i = if (dt == .int32 or dt == .uint32) safeFloatToInt(i64, step) else 1,
-    };
+    const scalars = arangeScalars(dt, start, if (one_step) 0 else step);
     const Runner = struct {
-        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, p: QsArangeParams, nm: [:0]const u8) ext.Error!void {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, s: [2]u64, n: u32, nm: [:0]const u8) ext.Error!void {
             const pso = try getElemPso(ctx.dev, &ctx.pipelines, nm);
             enc.setPipeline(pso);
             try enc.setTensor(outs[0].tensor, 0);
-            try enc.setValue(QsArangeParams, &p, 1);
-            try enc.dispatchThreads(.{ p.count, 1, 1 }, .{ @min(p.count, 256), 1, 1 });
+            try enc.setValue(u64, &s[0], 1);
+            try enc.setValue(u64, &s[1], 2);
+            try enc.setValue(u32, &n, 3);
+            try enc.dispatchThreads(.{ n, 1, 1 }, .{ @min(n, 256), 1, 1 });
         }
     };
-    const out = encodeOpAlloc1(&.{}, .{ .dims = &dims, .dt = dt }, Runner.run, .{ params, fn_name }) catch return -1;
+    const out = encodeOpAlloc1(&.{}, .{ .dims = &dims, .dt = dt }, Runner.run, .{ scalars, count, fn_name }) catch return -1;
     assignResult(res, out);
     return 0;
+}
+
+/// Stock MLX's Arange scalars: start and start + step cast to the output dtype, and the step is
+/// their difference in that dtype. Returns the bits of each, zero-extended to 8 bytes (the kernel
+/// reads the low bytes).
+fn arangeScalars(dt: ext.DType, start: f64, step: f64) [2]u64 {
+    const next = start + step;
+    return switch (dt) {
+        .float32 => blk: {
+            const s: f32 = @floatCast(start);
+            const n: f32 = @floatCast(next);
+            break :blk .{ @as(u32, @bitCast(s)), @as(u32, @bitCast(n - s)) };
+        },
+        .float16 => blk: {
+            const s: f16 = @floatCast(start);
+            const n: f16 = @floatCast(next);
+            break :blk .{ @as(u16, @bitCast(s)), @as(u16, @bitCast(n - s)) };
+        },
+        .bfloat16 => blk: {
+            // MLX's host bfloat16_t converts from float and subtracts in float.
+            const s = ext.bf16ToF32(ext.f32ToBf16(@floatCast(start)));
+            const n = ext.bf16ToF32(ext.f32ToBf16(@floatCast(next)));
+            break :blk .{ ext.f32ToBf16(s), ext.f32ToBf16(n - s) };
+        },
+        // The integer kernels read the low bytes, so wrapping in 64 bits matches the
+        // subtraction in the output dtype.
+        else => blk: {
+            const s = stockIntCast(dt, start);
+            break :blk .{ s, stockIntCast(dt, next) -% s };
+        },
+    };
+}
+
+/// static_cast<T>(double) as stock's arm64 build runs it: int64 and uint64 saturate in 64 bits,
+/// uint32 saturates as unsigned, and the narrower types and int32 saturate to int32 and keep the
+/// low bytes. Returns the bits zero-extended to 8 bytes.
+fn stockIntCast(dt: ext.DType, v: f64) u64 {
+    return switch (dt) {
+        .int64 => @bitCast(safeFloatToInt(i64, v)),
+        .uint64 => safeFloatToInt(u64, v),
+        .uint32 => safeFloatToInt(u32, v),
+        else => @bitCast(@as(i64, safeFloatToInt(i32, v))),
+    };
 }
 
 pub fn mlx_pad(
@@ -11229,7 +11269,8 @@ const KernelBox = struct {
     header: []u8,
     ensure_row_contiguous: bool,
     atomic_outputs: bool,
-    write_in_mask: u32 = 0xFFFF_FFFF,
+    declared_write_inputs: ?u32 = null,
+    applied: bool = false,
     shape_infos: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.ShapeInfo = @splat(.{}),
     pso_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     pso_cache: std.AutoHashMapUnmanaged(u64, *const KernelPsoEntry) = .empty,
@@ -11338,35 +11379,56 @@ pub fn mlx_fast_metal_kernel_new(
     const n_in_info = @min(in_names.len, in_const.len);
     for (in_names[0..n_in_info], 0..) |s, i| in_const[i] = s;
     ext.custom_kernel.computeShapeInfosWithHeader(hdr, src, in_const[0..n_in_info], kb.shape_infos[0..n_in_info]);
-    kb.write_in_mask = ext.custom_kernel.computeWriteInMaskDesc(.{
-        .name = nm,
-        .input_names = in_const[0..n_in_info],
-        .output_names = &.{},
-        .source = src,
-        .header = hdr,
-        .atomic_outputs = atomic_outputs,
-    });
     return .{ .ctx = @ptrCast(kb) };
 }
 
-/// Explicitly set the writable-input bitmask on a `mlx_fast_metal_kernel` handle (`KernelBox`),
-/// overriding the source-text `computeWriteInMaskDesc` heuristic.
-/// Accepts `0` (all inputs read-only), `0xFFFF_FFFF` (conservative all-inputs-writable), or any
-/// bitmask using slots `0..30` (`(mask & 0x8000_0000) == 0`).
+/// Explicitly declare the writable-input bitmask on a `mlx_fast_metal_kernel` handle (`KernelBox`).
+/// - `0xFFFF_FFFF` clears the declaration (undeclared: `WriteSet.resolve` treats every mutable
+///   buffer-bound input as potentially written, exempting `.managed_payload` and `.tiny_const`).
+/// - Otherwise every set bit must be `< input_names.len` and `< MAX_METAL_BUFFERS` (bit 31 is
+///   always refused).
+/// - Refuses calls after the kernel has been applied (`Error.UnsupportedOperation`).
 pub fn setFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) ext.Error!void {
     const raw = kernel_ctx orelse return ext.Error.InvalidShape;
-    if (write_in_mask != 0xFFFF_FFFF and (write_in_mask & 0x8000_0000) != 0) {
-        return ext.Error.InvalidShape;
-    }
     const kb: *KernelBox = @ptrCast(@alignCast(raw));
-    kb.write_in_mask = write_in_mask;
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+    if (kb.applied) return ext.Error.UnsupportedOperation;
+    if (write_in_mask == 0xFFFF_FFFF) {
+        kb.declared_write_inputs = null;
+        return;
+    }
+    try ext.custom_kernel.WriteSet.checkDeclared(write_in_mask, kb.input_names.len);
+    kb.declared_write_inputs = write_in_mask;
 }
 
-/// Read the active writable-input bitmask on a `mlx_fast_metal_kernel` handle (for unit tests).
+/// Read the declared writable-input bitmask on a `mlx_fast_metal_kernel` handle (`0xFFFF_FFFF`
+/// when undeclared; for unit tests).
 pub fn getFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque) ext.Error!u32 {
     const raw = kernel_ctx orelse return ext.Error.InvalidShape;
-    const kb: *const KernelBox = @ptrCast(@alignCast(raw));
-    return kb.write_in_mask;
+    const kb: *KernelBox = @ptrCast(@alignCast(raw));
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+    return kb.declared_write_inputs orelse 0xFFFF_FFFF;
+}
+
+/// Read the optional declared writable-input mask (`null` = undeclared; for unit tests).
+pub fn getFastMetalKernelDeclaredWriteInputs(kernel_ctx: ?*anyopaque) ext.Error!?u32 {
+    const raw = kernel_ctx orelse return ext.Error.InvalidShape;
+    const kb: *KernelBox = @ptrCast(@alignCast(raw));
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+    return kb.declared_write_inputs;
+}
+
+/// Test-only helper: mark a `KernelBox` as applied to exercise post-apply declaration refusal
+/// without requiring a Metal GPU device.
+pub fn markFastMetalKernelAppliedForTest(kernel_ctx: ?*anyopaque) ext.Error!void {
+    const raw = kernel_ctx orelse return ext.Error.InvalidShape;
+    const kb: *KernelBox = @ptrCast(@alignCast(raw));
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+    kb.applied = true;
 }
 
 pub fn mlx_fast_metal_kernel_free(k: mlx_fast_metal_kernel) callconv(.c) c_int {
@@ -11530,6 +11592,27 @@ pub fn mlx_fast_metal_kernel_apply(
     for (kb.output_names, 0..) |nm, i| out_name_slices[i] = nm;
 
     const rt_ck = getRuntime() catch return -1;
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    kb.applied = true;
+    const declared_write_inputs = kb.declared_write_inputs;
+    _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+
+    // Decision 3(a): on the MLX-compat path, `.managed_payload` (mmap'd weights) and
+    // `.tiny_const` (shared small host-created constant ring) are immutable for undeclared kernels.
+    var immutable_inputs: u32 = 0;
+    for (in_boxes[0..n_in], 0..) |ib, i| {
+        const rb = ib.rootBoxConst();
+        if (rb.storage == .managed_payload or rb.storage == .tiny_const) {
+            immutable_inputs |= (@as(u32, 1) << @as(u5, @intCast(i)));
+        }
+    }
+    // Single WriteSet resolution per apply so encoder binding, barriers, epochs, and capture agree.
+    const write_set = ext.custom_kernel.WriteSet.resolve(
+        declared_write_inputs,
+        in_tensors[0..n_in],
+        immutable_inputs,
+    );
+
     const desc: ext.custom_kernel.KernelDesc = .{
         .name = kb.name,
         .input_names = in_name_slices[0..kb.input_names.len],
@@ -11538,6 +11621,7 @@ pub fn mlx_fast_metal_kernel_apply(
         .header = kb.header,
         .atomic_outputs = kb.atomic_outputs,
         .math_mode = if (rt_ck.ctx.dev.isMlxMathOrder()) .precise else .fast,
+        .write_inputs = declared_write_inputs,
     };
 
     // Fast O(1) specialization cache on KernelBox: skips 30 KB MSL source generation & scanning on hit!
@@ -11587,6 +11671,7 @@ pub fn mlx_fast_metal_kernel_apply(
             grid: [3]u32,
             tg: [3]u32,
             init_v: ?f32,
+            ws: ext.custom_kernel.WriteSet,
         ) ext.Error!void {
             var out_ts: [16]ext.Tensor = undefined;
             for (out_bs, 0..) |ob, i| out_ts[i] = ob.tensor;
@@ -11654,12 +11739,12 @@ pub fn mlx_fast_metal_kernel_apply(
                 grid,
                 tg,
                 init_v,
-                kbox.write_in_mask,
+                ws,
             );
         }
     };
 
-    encodeCustomOp(in_boxes[0..n_in], out_specs[0..n_alloc], out_boxes[0..n_alloc], kb.write_in_mask, Runner.run, .{
+    encodeCustomOp(in_boxes[0..n_in], out_specs[0..n_alloc], out_boxes[0..n_alloc], write_set, Runner.run, .{
         kb,
         spec_key,
         desc,
@@ -11668,6 +11753,7 @@ pub fn mlx_fast_metal_kernel_apply(
         cfg.grid,
         cfg.tg,
         cfg.init_value,
+        write_set,
     }) catch return -1;
 
     var out_arrs: [16]mlx_array = undefined;

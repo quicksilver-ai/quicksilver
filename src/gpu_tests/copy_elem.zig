@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const handleMissingDevice = common.handleMissingDevice;
 const randUniform = common.randUniform;
@@ -783,65 +784,88 @@ test "gpu: #667 qs_ops_layout elemwiseBroadcast 3D asymmetric bf16/f32 bit-exact
 test "gpu: #667 qs_ops_layout sliceUpdate scalar u8/u16/u32 bit-exact + guard tail" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
-    var arena = try ctx.createArena(4 * 1024 * 1024);
-    defer arena.deinit();
 
-    // 1. qs_slice_update_u8: dst [3,4,5], update [2,2,3] at starts [1,1,2] (inner_bytes=3 -> scalar).
-    var u8_dst = try GuardedOutTensor.init(&ctx, &.{ 3, 4, 5 }, .uint8);
-    defer u8_dst.deinit();
-    for (u8_dst.tensor.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((i + 10) & 0xff);
-    const u8_upd = try arena.allocTensor(&.{ 2, 2, 3 }, .uint8);
-    for (u8_upd.hostSlice(u8).?, 0..) |*v, i| v.* = @intCast((200 + i * 3) & 0xff);
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x7690_0001 });
+    defer case.deinit();
 
-    // 2. qs_slice_update_u16: dst [3,4,5], update [2,2,3] at starts [1,2,1] (inner_bytes=6 -> scalar).
-    var u16_dst = try GuardedOutTensor.init(&ctx, &.{ 3, 4, 5 }, .uint16);
-    defer u16_dst.deinit();
-    for (u16_dst.tensor.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x1000 + i);
-    const u16_upd = try arena.allocTensor(&.{ 2, 2, 3 }, .uint16);
-    for (u16_upd.hostSlice(u16).?, 0..) |*v, i| v.* = @intCast(0x5000 + i * 7);
+    // Distinct non-degenerate dims; U2=3 keeps inner_bytes in {3, 6, 12} (< 16) -> scalar route.
+    const d = try case.dims(.{ .D0 = 5, .D1 = 7, .D2 = 9, .U0 = 2, .U1 = 4, .U2 = 3 });
+    const u8_starts = [_]i32{
+        try case.offset("u8_s0", 1, d.D0 - d.U0 + 1),
+        try case.offset("u8_s1", 1, d.D1 - d.U1 + 1),
+        try case.offset("u8_s2", 1, d.D2 - d.U2 + 1),
+    };
+    const u16_starts = [_]i32{
+        try case.offset("u16_s0", 1, d.D0 - d.U0 + 1),
+        try case.offset("u16_s1", 1, d.D1 - d.U1 + 1),
+        try case.offset("u16_s2", 1, d.D2 - d.U2 + 1),
+    };
+    const u32_starts = [_]i32{
+        try case.offset("u32_s0", 1, d.D0 - d.U0 + 1),
+        try case.offset("u32_s1", 1, d.D1 - d.U1 + 1),
+        try case.offset("u32_s2", 1, d.D2 - d.U2 + 1),
+    };
 
-    // 3. qs_slice_update_u32: dst [3,4,5], update [2,2,3] at starts [1,1,2] (inner_bytes=12 -> scalar).
-    var u32_dst = try GuardedOutTensor.init(&ctx, &.{ 3, 4, 5 }, .uint32);
-    defer u32_dst.deinit();
-    for (u32_dst.tensor.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x1100_0000 + i);
-    const u32_upd = try arena.allocTensor(&.{ 2, 2, 3 }, .uint32);
-    for (u32_upd.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast(0x2200_0000 + i * 11);
+    const dst_layout = test_operands.LayoutSpec.fromContract(qs.ops.slice_update_contract, .dst, .scalar);
+    const upd_layout = test_operands.LayoutSpec.fromContract(qs.ops.slice_update_contract, .update, .scalar);
+
+    // 1. qs_slice_update_u8 (strided dst & update, non-zero offsets & starts)
+    const u8_dst = try case.inout("u8_dst", .uint8, &.{ d.D0, d.D1, d.D2 }, .{ .layout = dst_layout });
+    const u8_upd = try case.input("u8_upd", .uint8, &.{ d.U0, d.U1, d.U2 }, .{ .layout = upd_layout });
+    const u8_init = try u8_dst.logical(u8);
+    const u8_upd_l = try u8_upd.logical(u8);
+
+    // 2. qs_slice_update_u16 (strided dst & update, non-zero offsets & starts)
+    const u16_dst = try case.inout("u16_dst", .uint16, &.{ d.D0, d.D1, d.D2 }, .{ .layout = dst_layout });
+    const u16_upd = try case.input("u16_upd", .uint16, &.{ d.U0, d.U1, d.U2 }, .{ .layout = upd_layout });
+    const u16_init = try u16_dst.logical(u16);
+    const u16_upd_l = try u16_upd.logical(u16);
+
+    // 3. qs_slice_update_u32 (strided dst & update, non-zero offsets & starts)
+    const u32_dst = try case.inout("u32_dst", .uint32, &.{ d.D0, d.D1, d.D2 }, .{ .layout = dst_layout });
+    const u32_upd = try case.input("u32_upd", .uint32, &.{ d.U0, d.U1, d.U2 }, .{ .layout = upd_layout });
+    const u32_init = try u32_dst.logical(u32);
+    const u32_upd_l = try u32_upd.logical(u32);
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, u8_dst.tensor, u8_upd, &.{ 1, 1, 2 });
-    try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, u16_dst.tensor, u16_upd, &.{ 1, 2, 1 });
-    try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, u32_dst.tensor, u32_upd, &.{ 1, 1, 2 });
+    try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, u8_dst.tensor, u8_upd.tensor, &u8_starts);
+    try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, u16_dst.tensor, u16_upd.tensor, &u16_starts);
+    try qs.ops.sliceUpdate(ctx.dev, &ctx.pipelines, &enc, u32_dst.tensor, u32_upd.tensor, &u32_starts);
     enc.end();
     _ = try cb.commitAndWait();
 
-    for (0..3) |d0| {
-        for (0..4) |d1| {
-            for (0..5) |d2| {
-                const flat = (d0 * 4 + d1) * 5 + d2;
-                const exp_u8: u8 = if (d0 >= 1 and d0 < 3 and d1 >= 1 and d1 < 3 and d2 >= 2 and d2 < 5)
-                    u8_upd.hostSlice(u8).?[((d0 - 1) * 2 + (d1 - 1)) * 3 + (d2 - 2)]
-                else
-                    @intCast((flat + 10) & 0xff);
-                try std.testing.expectEqual(exp_u8, u8_dst.tensor.hostSlice(u8).?[flat]);
+    const D1: usize = @intCast(d.D1);
+    const D2: usize = @intCast(d.D2);
+    const U0: usize = @intCast(d.U0);
+    const U1: usize = @intCast(d.U1);
+    const U2: usize = @intCast(d.U2);
 
-                const exp_u16: u16 = if (d0 >= 1 and d0 < 3 and d1 >= 2 and d1 < 4 and d2 >= 1 and d2 < 4)
-                    u16_upd.hostSlice(u16).?[((d0 - 1) * 2 + (d1 - 2)) * 3 + (d2 - 1)]
-                else
-                    @intCast(0x1000 + flat);
-                try std.testing.expectEqual(exp_u16, u16_dst.tensor.hostSlice(u16).?[flat]);
+    const want_u8 = try std.testing.allocator.dupe(u8, u8_init);
+    defer std.testing.allocator.free(want_u8);
+    const want_u16 = try std.testing.allocator.dupe(u16, u16_init);
+    defer std.testing.allocator.free(want_u16);
+    const want_u32 = try std.testing.allocator.dupe(u32, u32_init);
+    defer std.testing.allocator.free(want_u32);
 
-                const exp_u32: u32 = if (d0 >= 1 and d0 < 3 and d1 >= 1 and d1 < 3 and d2 >= 2 and d2 < 5)
-                    u32_upd.hostSlice(u32).?[((d0 - 1) * 2 + (d1 - 1)) * 3 + (d2 - 2)]
-                else
-                    @intCast(0x1100_0000 + flat);
-                try std.testing.expectEqual(exp_u32, u32_dst.tensor.hostSlice(u32).?[flat]);
+    for (0..U0) |a0| {
+        for (0..U1) |a1| {
+            for (0..U2) |a2| {
+                const src_i = (a0 * U1 + a1) * U2 + a2;
+                const d_u8 = ((@as(usize, @intCast(u8_starts[0])) + a0) * D1 + (@as(usize, @intCast(u8_starts[1])) + a1)) * D2 + (@as(usize, @intCast(u8_starts[2])) + a2);
+                const d_u16 = ((@as(usize, @intCast(u16_starts[0])) + a0) * D1 + (@as(usize, @intCast(u16_starts[1])) + a1)) * D2 + (@as(usize, @intCast(u16_starts[2])) + a2);
+                const d_u32 = ((@as(usize, @intCast(u32_starts[0])) + a0) * D1 + (@as(usize, @intCast(u32_starts[1])) + a1)) * D2 + (@as(usize, @intCast(u32_starts[2])) + a2);
+                want_u8[d_u8] = u8_upd_l[src_i];
+                want_u16[d_u16] = u16_upd_l[src_i];
+                want_u32[d_u32] = u32_upd_l[src_i];
             }
         }
     }
-    try u8_dst.expectGuardIntact();
-    try u16_dst.expectGuardIntact();
-    try u32_dst.expectGuardIntact();
+
+    try u8_dst.expectEqual(u8, want_u8);
+    try u16_dst.expectEqual(u16, want_u16);
+    try u32_dst.expectEqual(u32, want_u32);
+    try case.finish();
 }
 
 test "gpu: #667 qs_ops_layout concatAxis 3-way concat_place u8/u16/u32/vec16 bit-exact + guard tail" {
@@ -2366,6 +2390,50 @@ test "gpu: #667 qs_elem_slice2 where (u8, u16, u64) contiguous + 3-way broadcast
     }
 }
 
+test "gpu: arange refuses bool and a length above INT_MAX, and takes an infinite step as stock does" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const inf = std.math.inf(f64);
+
+    // Stock's arange (ops.cpp) refuses bool before anything else, so even at length 0.
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_arange(&out, 0, 0, 1, .bool_, s) != 0);
+    }
+    // It refuses ceil((stop - start) / step) > INT_MAX.
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expect(m.mlx_arange(&out, 0, 3e9, 1, .float32, s) != 0);
+    }
+    // An infinite step toward stop gives one element, start in the output dtype.
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&out, 2.75, 10, inf, .int32, s));
+        const got = try elemSlice2EvalAndRead(i32, out, 1);
+        try std.testing.expectEqual(@as(i32, 2), got[0]);
+    }
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&out, 2.75, -10, -inf, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expectEqual(@as(usize, 1), m.mlx_array_size(out));
+        try std.testing.expectEqual(@as(f32, 2.75), m.mlx_array_data_float32(out).?[0]);
+    }
+    // Away from stop, it gives none.
+    {
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&out, 2.75, 10, -inf, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_size(out));
+    }
+}
+
 test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exact" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -2373,6 +2441,9 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
 
     // 1. qs_arange_bf16: non-bf16-exact start/step so RNE differs from truncation on 3/14
     //    elements, with exact quotient 14.0 so mlx_array_size == n kills floor+1 count bugs.
+    //    Stock steps by bf16(start + step) - bf16(start), not by bf16(step). The reference rounds
+    //    once from f32; on these inputs that equals stock's in-dtype kernel, and the arange.p6/p7
+    //    parity rows pin the kernel arithmetic itself.
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
@@ -2384,13 +2455,16 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out));
         try std.testing.expectEqual(n, m.mlx_array_size(out));
         const got = m.mlx_array_data_bfloat16(out).?[0..n];
+        const start_bf = qs.bf16ToF32(qs.f32ToBf16(@floatCast(start)));
+        const step_bf = qs.bf16ToF32(qs.f32ToBf16(qs.bf16ToF32(qs.f32ToBf16(@floatCast(start + step))) - start_bf));
         for (0..n) |i| {
-            const ref_f: f32 = @as(f32, @floatCast(start)) + @as(f32, @floatFromInt(i)) * @as(f32, @floatCast(step));
-            try std.testing.expectEqual(qs.f32ToBf16(ref_f), got[i]);
+            try std.testing.expectEqual(qs.f32ToBf16(start_bf + @as(f32, @floatFromInt(i)) * step_bf), got[i]);
         }
     }
 
     // 2. qs_arange_f16: descending non-f16-exact step (10/13 differ from f16-via-bf16, 4/13 round up).
+    //    Stock steps by f16(start + step) - f16(start), not by f16(step). As in case 1, the
+    //    reference rounds once from f32, which equals stock's kernel on these inputs.
     {
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
@@ -2400,8 +2474,10 @@ test "gpu: #667 qs_elem_slice2 arange (bf16, f16, i32, u32) + fill (u8, u16) exa
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_arange(&out, start, stop, step, .float16, s));
         const n: usize = 13; // ceil(17.005859375 / 1.37548828125) = ceil(12.3635...) = 13
         const got = try elemSlice2EvalAndRead(f16, out, n);
+        const start_h: f16 = @floatCast(start);
+        const step_h: f16 = @as(f16, @floatCast(start + step)) - start_h;
         for (0..n) |i| {
-            const ref_f: f32 = @as(f32, @floatCast(start)) + @as(f32, @floatFromInt(i)) * @as(f32, @floatCast(step));
+            const ref_f: f32 = @as(f32, start_h) + @as(f32, @floatFromInt(i)) * @as(f32, step_h);
             const ref_h: f16 = @floatCast(ref_f);
             try std.testing.expectEqual(@as(u16, @bitCast(ref_h)), @as(u16, @bitCast(got[i])));
         }

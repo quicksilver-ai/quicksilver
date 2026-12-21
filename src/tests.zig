@@ -201,8 +201,9 @@ test "replay: command recording, inline bytes pool, and patch slot bounds" {
     var g = qs.ReplayGraph.init(std.testing.allocator);
     defer g.deinit();
 
+    const stub_vt = qs.backend.stubVTable(.metal);
     const dummy_pso: qs.Pipeline = .{
-        .vt = try qs.backend.defaultVTable(),
+        .vt = &stub_vt,
         .raw = @ptrFromInt(0x1234),
         .max_tg_threads = 1024,
         .simd_width = 32,
@@ -8035,33 +8036,33 @@ test "WaveEngine: independent ops overlap with zero barriers; RAW/WAR/WAW emit b
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x1000, .is_write = false },
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
 
     // Op 2: independent (read A, write C) -> zero barrier (RAR is safe).
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x1000, .is_write = false },
         .{ .buf_raw = 0x3000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
 
     // Op 3: RAW on B (read B, write D) -> barrier!
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x2000, .is_write = false },
         .{ .buf_raw = 0x4000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
 
     // Op 4: WAR on B (write B) -> barrier!
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
 
     // Op 5: WAW on B (write B again) -> barrier!
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 3), w.barrierCount());
 }
 
@@ -8070,20 +8071,20 @@ test "WaveEngine: inline-bytes skipped; non-inline buf_raw==0 forces conservativ
 
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x1000, .is_write = true },
-    }, false));
+    }));
 
     // Inline setBytes tensor (buf_raw == 0, is_inline == true) does NOT trigger a barrier.
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0, .is_inline = true, .is_write = false },
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
 
     // Unexpected non-inline null buffer (buf_raw == 0, is_inline == false) forces conservative barrier.
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0, .is_inline = false, .is_write = false },
         .{ .buf_raw = 0x3000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
 }
 
@@ -8095,7 +8096,7 @@ test "WaveEngine: immutable managed weight reads do not consume recent_reads slo
         const weight_ptr: usize = 0x10000 + i * 64;
         try std.testing.expect(!w.prepareOp(&.{
             .{ .buf_raw = weight_ptr, .is_managed = true, .is_write = false },
-        }, false));
+        }));
     }
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
     try std.testing.expectEqual(@as(u16, 0), w.reads_len);
@@ -8104,13 +8105,13 @@ test "WaveEngine: immutable managed weight reads do not consume recent_reads slo
     // Writing to a managed buffer after any managed read triggers a WAR barrier.
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x10000, .is_managed = true, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
 
     // Subsequent managed read of the written managed buffer triggers a RAW barrier.
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x10000, .is_managed = true, .is_write = false },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
 }
 
@@ -8121,7 +8122,7 @@ test "WaveEngine: graph replay entry/exit and back-to-back exec_arena barrier" {
     // Eager op writes X.
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x5000, .is_write = true },
-    }, false));
+    }));
 
     // Graph replay reading X requires an entry barrier.
     try std.testing.expect(w.prepareGraphReplay(&.{
@@ -8210,13 +8211,14 @@ test "encoder: live XOR recording refuses attachRecorder on live encoder and ver
     try std.testing.expectError(qs.Error.UnsupportedOperation, live_enc.checkLive());
 }
 
-test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariants (Rev 2.8 §3.6)" {
+test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariants (#875)" {
     const oc = qs.op_contract;
     try std.testing.expectEqual(oc.MAX_METAL_BUFFERS, @as(usize, qs.types.MAX_METAL_BUFFERS));
 
     for (0..40) |slot| {
         try std.testing.expect(!oc.isWriteInputSlot(0, slot));
-        try std.testing.expect(oc.isWriteInputSlot(0xFFFF_FFFF, slot));
+        // No 0xFFFF_FFFF sentinel: slots >= MAX_METAL_BUFFERS (31) are never written.
+        try std.testing.expectEqual(slot < oc.MAX_METAL_BUFFERS, oc.isWriteInputSlot(0xFFFF_FFFF, slot));
     }
     const mask: u32 = (1 << 0) | (1 << 3) | (1 << 30);
     try std.testing.expect(oc.isWriteInputSlot(mask, 0));
@@ -8226,6 +8228,45 @@ test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariant
     try std.testing.expect(oc.isWriteInputSlot(mask, 30));
     try std.testing.expect(!oc.isWriteInputSlot(mask, 31));
     try std.testing.expect(!oc.isWriteInputSlot(mask, 35));
+}
+
+test "custom_kernel: WriteSet.resolve and checkDeclared invariants (#875)" {
+    const ck = qs.custom_kernel;
+    var dummy_a: u8 = 0;
+    var dummy_b: u8 = 0;
+    var inline_val: u32 = 42;
+    const inputs = [_]qs.Tensor{
+        .{ .mtl_buf = @ptrCast(&dummy_a), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .mtl_buf = null, .inline_ptr = @ptrCast(&inline_val), .dtype = .uint32, .ndim = 1, .shape = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .mtl_buf = @ptrCast(&dummy_b), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
+    };
+
+    // Undeclared marks every mutable buffer-bound input, skipping inline (slot 1) and immutable (slot 2).
+    const ws_undef = ck.WriteSet.resolve(null, &inputs, 1 << 2);
+    try std.testing.expectEqual(ck.WriteSet.Basis.undeclared, ws_undef.basis);
+    try std.testing.expectEqual(@as(u32, 1 << 0), ws_undef.may_write);
+    try std.testing.expect(ws_undef.isWritten(0));
+    try std.testing.expect(!ws_undef.isWritten(1));
+    try std.testing.expect(!ws_undef.isWritten(2));
+    try std.testing.expect((ws_undef.may_write & 0x8000_0000) == 0);
+
+    // Undeclared with immutable == 0 marks both buffer-bound slots (0 and 2), still skipping inline slot 1.
+    const ws_undef_all = ck.WriteSet.resolve(null, &inputs, 0);
+    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 2)), ws_undef_all.may_write);
+
+    // Declared passes through exact bitmask within input count and never sets bit 31.
+    try ck.WriteSet.checkDeclared(0, inputs.len);
+    try ck.WriteSet.checkDeclared((1 << 0) | (1 << 2), inputs.len);
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(1 << 3, inputs.len));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(0x8000_0000, inputs.len));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(0xFFFF_FFFF, inputs.len));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(1, 0));
+
+    const ws_decl = ck.WriteSet.resolve(1 << 2, &inputs, 1 << 2);
+    try std.testing.expectEqual(ck.WriteSet.Basis.declared, ws_decl.basis);
+    try std.testing.expectEqual(@as(u32, 1 << 2), ws_decl.may_write);
+    try std.testing.expect(!ws_decl.isWritten(0));
+    try std.testing.expect(ws_decl.isWritten(2));
 }
 
 test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propagation, and late deinit (Rev 2.8 §3.3)" {
@@ -8369,4 +8410,17 @@ test "backend.metal: probe-enabled macOS test build exposes Metal test probes" {
         }
     }
     try std.testing.expect(qs.backend.metal.eagerImpHitsForTest() != null);
+}
+
+test "lifecycle.hold: non-test process exit emits zero stderr diagnostic noise" {
+    const probe_path = @import("mem_diag_probe_opts").probe_exe_path;
+    const res = try std.process.run(std.testing.allocator, std.testing.io, .{
+        .argv = &.{probe_path},
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    });
+    defer std.testing.allocator.free(res.stdout);
+    defer std.testing.allocator.free(res.stderr);
+    try std.testing.expect(res.term == .exited and res.term.exited == 0);
+    try std.testing.expectEqualStrings("", res.stderr);
 }

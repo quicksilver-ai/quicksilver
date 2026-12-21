@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define QT_ABI_VERSION 1u
+#define QT_ABI_VERSION 2u
 
 typedef enum QtStatus {
     QT_OK = 0,
@@ -20,7 +20,12 @@ typedef enum QtStatus {
     QT_ERR_ENCODE_FAILED = 4,
     QT_ERR_DECODE_FAILED = 5,
     QT_ERR_NOT_FOUND = 6,
-    QT_ERR_PANIC = 7
+    QT_ERR_PANIC = 7,
+    QT_ERR_TEMPLATE_NOT_ALLOWLISTED = 8,
+    QT_ERR_TEMPLATE_UNSUPPORTED = 9,
+    QT_ERR_TEMPLATE_ERROR = 10,
+    QT_ERR_UNSUPPORTED_FEATURE = 11,
+    QT_ERR_UNSUPPORTED_CONTENT_PART = 12
 } QtStatus;
 
 typedef struct QtInfo {
@@ -28,10 +33,12 @@ typedef struct QtInfo {
     uint32_t abi_version;
     const char* tokenizers_version;
     const char* regex_backend;
+    const char* minijinja_version;
 } QtInfo;
 
 typedef struct QtTokenizer QtTokenizer;
 typedef struct QtDecodeStream QtDecodeStream;
+typedef struct QtTemplate QtTemplate;
 
 uint32_t qt_abi_version(void);
 QtStatus qt_info(QtInfo* out);
@@ -84,6 +91,39 @@ QtStatus qt_decode_stream_step(
     size_t* out_len
 );
 void qt_decode_stream_free(QtDecodeStream* stream);
+
+QtStatus qt_normalize_chat_request(
+    const uint8_t* req_json,
+    size_t req_len,
+    uint8_t** out_bytes,
+    size_t* out_len
+);
+
+bool qt_tpl_is_allowlisted(
+    const uint8_t* tpl_bytes,
+    size_t tpl_len,
+    uint8_t* out_sha256_hex
+);
+
+QtStatus qt_tpl_open(
+    const uint8_t* tpl_bytes,
+    size_t tpl_len,
+    const uint8_t* special_tokens_json,
+    size_t special_len,
+    QtTemplate** out_handle
+);
+
+QtStatus qt_tpl_render(
+    const QtTemplate* handle,
+    const uint8_t* req_json,
+    size_t req_len,
+    int64_t now_unix_secs,
+    bool has_now_unix,
+    uint8_t** out_bytes,
+    size_t* out_len
+);
+
+void qt_tpl_free(QtTemplate* handle);
 
 #ifdef __cplusplus
 }

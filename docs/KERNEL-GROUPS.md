@@ -1,0 +1,400 @@
+# Kernel Groups and DAG Fusion (KGDAG)
+
+Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `100e8cbf` on 2026-12-20. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
+
+Editing rule: this page never copies the members of a set that the code grows, such as cores, loaders, store hooks, graphs, weight formats or counts. It names the file that owns the set instead. Closed enums that the code defines, such as core kinds, slot names, rule tags and math-mode tags, may be listed.
+
+## Summary
+
+A kernel group is a package that holds the GPU kernels for one family of operations, such as matmul, attention or format decode. Each group lives under `packages/groups/<name>/`.
+
+DAG fusion builds fused kernels from parts. Authors write each part once in C++: a core (the main loop) or a hook (a step that plugs into a core). Each part also has a Zig description. A Zig fusion graph says which parts make one fused kernel. At build time the generator `qs-fusion-gen` writes each fused kernel's entry point, parameter struct and Metal source from its graph.
+
+The zero-overhead check tests the claim that the generated glue code adds no instructions. For each kernel it covers, it compiles the generated kernel and a hand-written kernel that calls the same core directly. The two compiled forms must be identical. A deliberate `+ 1.0f` change must make them differ, which shows that the check can fail.
+
+Two precision tiers use this design for matmul. The Standard BF16 tier uses the `nax_bf16` group, and the Fast 8-bit tier uses the `nax_int8` group. In both, weight loaders plug into the core's `weight` slot, so one core serves many weight formats.
+
+Today the fused kernels run only in GPU tests and in the Qwen4 parity and benchmark suites. No runtime path selects them yet; [Gaps](#gaps) lists what is missing.
+
+### Why generate fused kernels
+
+A model needs many fused combinations: a matmul with each weight format, followed by each output step (bias, residual add, SiLU, quantize). The number of hand-written fused kernels grows with the product of those choices, and each copy can drift from the others. With generation, each loader and output step exists once. The generator composes them into one specialized kernel per graph.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Kernel group | A package under `packages/groups/` that holds the kernels for one family of operations. |
+| Core | The main loop of a fused kernel. A core has a kind (map, rope, GEMV or matmul), which fixes its slots, and an implementation, which is a C++ struct in a `.qkh.hpp` file. |
+| Slot | A named place in a core where a node plugs in, such as `weight` or `store`. |
+| Node | The Zig description of one part in a slot: its contract, its CPU reference and the C++ hook that implements it. The Zig type is `KernelNode`. |
+| Hook | The C++ struct, in a `.qkh.hpp` file, that implements a node. The generator inlines it into the core. |
+| Weight loader | A node in the `weight` slot. It reads weights and decodes them to the type the core uses. |
+| Store hook | The node in the `store` slot, and its C++ hook. It applies the output step, such as a residual add, and writes the result. |
+| W8A16 | 8-bit (INT8) weights with 16-bit (BF16) activations. |
+| Precision tier | The set of kernel groups that a model would use for one compute precision of matmul and attention: Standard BF16 or Fast 8-bit. |
+| Proof | One pair of kernels that the zero-overhead check compares. |
+| Graph | A fusion graph: one root core with its slots filled, or a two-stage or horizontal composite of cores. In code it is a tree (`fusion/src/tree.zig`). |
+| Build matrix | A list of entries (graph, math order, backend, math-mode tag) that the generator turns into source at build time. |
+| Math order | The reduction order a graph must follow. `fast_lossless` is Quicksilver's own fixed order. `mlx` is MLX's order. |
+| Math mode | The Metal compiler setting (`src/types.zig`). `fast` allows fast math. `precise` uses `MTLMathModeSafe` without floating-point contraction. `mlx_safe` uses `MTLMathModeSafe` with contraction, as stock MLX does. |
+| Math-mode tag | The `contract.KernelGroup` value on a build-matrix entry: `smoke`, `qwen4`, `nax_bf16` or `nax_int8`. It is not a package name. |
+| Smoke kernel | A minimal kernel that tests the generator and the toolchain. It is not a model operation. The `smoke` math-mode tag also covers the fusion extension graphs and the first example graphs, which exist only as host headers. |
+| NAX | The matrix units of Apple GPUs that Metal 4.0 exposes. |
+| LLVM IR, AIR | LLVM IR is the compiler's intermediate form. AIR is Apple's LLVM IR form of a compiled Metal kernel. |
+| Mutant | A deliberately changed copy of a kernel, used to show that a check can fail. |
+| Candidate, control | In the Qwen4 parity and benchmark suites, a candidate is a generated fused kernel. The control is the existing Qwen4 kernel that the candidate must match. |
+
+## How this fits the rest of Quicksilver
+
+[`ARCHITECTURE.md`](ARCHITECTURE.md) describes the runtime layers that dispatch kernels, and the precompile step in [Metal kernels are build outputs](ARCHITECTURE.md#metal-kernels-are-build-outputs). [`QUICKPACK-DESIGN.md`](QUICKPACK-DESIGN.md) defines the `quickpack.yaml` manifests. Epic [#791](https://github.com/quicksilver-ai/quicksilver/issues/791) defines recipes, device matching and package filters.
+
+## The groups
+
+Each directory under `packages/groups/` is one group. Each group's `quickpack.yaml` states its purpose in `description` and its backends in `endpoints`. The last column says how far each group reaches today.
+
+| Group | Package name | What it holds | `endpoints` | Status on main |
+|---|---|---|---|---|
+| `common` | `quickgroup-common` | The portable C++14 kernel header `include/qs_kernel.h`, smoke kernels, source assembly and kernel validators. | metal, cuda, rdna4, hip | Imported by the runtime; smoke kernel precompiled |
+| `fusion` | `quickgroup-fusion` | The graph model, the generator, every node, graph and build matrix (`src/graphs.zig`), and the smoke, extension and Qwen4 candidate cores and hooks in `kernels/`. | metal, cuda, rdna4, hip | GPU tests and Qwen4 suites only |
+| `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders, store hooks, and zero-overhead proofs. | metal | GPU tests only |
+| `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds, store hooks, and zero-overhead proofs. | metal | GPU tests and Qwen4 suites only |
+| `attn` | `quickgroup-attn` | Attention kernels in `shared` and `bf16` parts. The `int8` part has contract types only (`src/int8.zig`). | metal | Precompiled; GPU tests only |
+| `formats` | `quickgroup-formats` | Decode kernels from quantized formats to BF16. | metal, cuda, rdna4, hip | Precompiled; GPU tests only |
+| `llm` | `quickgroup-llm` | The portable `qs.llm` kernels and their ABI. | metal, cuda, rdna4, hip | Imported by the runtime; precompiled |
+| `ops` | `quickgroup-ops` | Foundation compute kernels, moved without change from `src/metal/qs_ops.metal`. | metal | Imported by the runtime; precompiled |
+| `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, moved without change from `src/metal/`. They are not fusion cores. | metal | Imported by the runtime; precompiled |
+| `elem` | `quickgroup-elem` | Metal elementwise kernels. | metal | Imported by the runtime |
+| `qwen4` | (no manifest) | The Qwen4 parity and benchmark suites (`src/candidates_*.zig`). It defines no graphs. | not applicable | Qwen4 suites only |
+
+"Imported by the runtime" means the `quicksilver` module's `imports` list in `build.zig` names the group. "Precompiled" means `src/metal_units.zig` lists its sources. Only the GPU tests dispatch the `attn` and `formats` kernels today.
+
+In the diagram, an arrow points from a module to a module that it imports. The edges come from each manifest's `dependencies:` list and from the module imports in `build.zig`.
+
+```mermaid
+flowchart BT
+  core["quicksilver runtime"]
+  mu["src/metal_units.zig<br/>(precompile list)"]
+  common["common"]
+  qf["packages/quickformats"]
+  fusion["fusion<br/>graph model, generator, graphs"]
+  bf16["nax_bf16<br/>Standard BF16"]
+  int8["nax_int8<br/>Fast 8-bit"]
+  attn["attn"]
+  llm["llm"]
+  formats["formats"]
+  ops["ops"]
+  nax["nax"]
+  elem["elem"]
+  qwen4["qwen4<br/>parity and benchmark suites"]
+  core --> common
+  core --> qf
+  core --> elem
+  core --> llm
+  core --> ops
+  core --> nax
+  core --> mu
+  mu --> llm
+  mu --> ops
+  mu --> nax
+  mu --> formats
+  mu --> attn
+  mu --> common
+  fusion --> core
+  fusion --> common
+  fusion --> qf
+  formats --> common
+  formats --> qf
+  bf16 --> common
+  bf16 --> fusion
+  int8 --> common
+  int8 --> fusion
+  attn --> core
+  attn --> common
+  llm --> common
+  qwen4 --> fusion
+  qwen4 --> core
+```
+
+`fusion` imports the runtime only for shared types such as `MathOrder` and `DType`. No runtime module imports `fusion`, `nax_bf16` or `nax_int8`.
+
+<details>
+<summary>Files that each NAX group owns</summary>
+
+- `kernels/*.qkh.hpp`: the group's cores and hooks.
+- `units.zig`: the list of the group's `.qkh.hpp` files. `build.zig` passes it to the generator.
+- `kernels/all_units.h`: one header that includes all the group's units, for the host C++ checks.
+- `air_proofs.zig`: the group's zero-overhead proofs.
+- `src/root.zig`: re-exports of the group's graphs (and, for `nax_int8`, nodes) from `fusion/src/graphs.zig`, and the expected numbers of `DEVICE_SMOKE_GRAPHS` and `PHASE1_AOT_MATRIX` entries that carry the group's math-mode tag.
+- GPU tests in `src/gpu_tests/fusion_nax_bf16.zig` and `src/gpu_tests/fusion_nax_int8.zig`.
+
+</details>
+
+## The fusion graph model
+
+A fusion graph is a Zig value that the compiler checks at `comptime`. It has three layers.
+
+1. A **core** is the main loop. Its kind is one of `GemvCore`, `MapCore`, `RopeCore` and `MatmulCore` (`tree.Root` in `fusion/src/tree.zig`). Many C++ implementations share one kind; for example, several Qwen4 MoE cores are `MapCore` kind.
+2. A core has named **slots**. GEMV and matmul cores have `act_prepass`, `act`, `weight`, `k_fold` and `store`, and of these `weight` and `store` are required. A map core has `in` and `store`. A rope core has one optional `epilogue` slot.
+3. A **node** fills a slot. A node can have its own `prologue` and `epilogue` nodes, so a slot can hold a chain.
+
+A graph (`tree.Graph`) is one root core (`single`), or one of two composites. A `two_stage` graph runs two dispatches in order, with a shared scratch buffer. A `horizontal` graph runs several sibling cores in one launch, and each gets its own range of threadgroups.
+
+No node or contract struct has default field values. If an author leaves out a field, the Zig compile fails. A test in `fusion/src/root.zig` walks the public types to keep this true.
+
+The example below is the BF16 matmul with Q4 weights and a residual-add store hook. `makeNaxBf16ComposedGraph` in `fusion/src/graphs.zig` builds it from a weight loader and a store hook. A different loader in the `weight` slot gives another weight format with the same core.
+
+```mermaid
+flowchart LR
+  subgraph G["graph nax_bf16_gemm_q4_g64_residual_bf16"]
+    act["act slot<br/>dense BF16 activations"]
+    pre["act_prepass slot<br/>(empty)"]
+    w["weight slot<br/>MLX affine Q4 G64 loader"]
+    kf["k_fold slot<br/>(empty)"]
+    core["MatmulCore<br/>NAX BF16"]
+    st["store slot<br/>residual-add store hook"]
+    act --> core
+    pre -.-> core
+    w --> core
+    kf -.-> core
+    core --> st
+  end
+```
+
+### The six rules
+
+`tree.assertValidGraph` runs at `comptime`. It checks each edge between a slot and its node against six rules (`tree.RuleId`): role, granularity, value types, coordinates, operands, and load schedule with math order. It also checks graph-wide limits and that every node has an implementation for the requested backend. A failure stops the build with a message that names the failing part.
+
+<details>
+<summary>The six rules in detail</summary>
+
+A rule failure names the parent, child, slot, rule and reason. A missing backend implementation names the graph, the node and the backend.
+
+| Rule (`tree.RuleId`) | What it checks | What failure it stops |
+|---|---|---|
+| `rule1_role_and_arity` | The node's role and its input and output counts are allowed in the slot. Its names are valid C++ identifiers. | A node in a slot that does not accept its role, or a generated name that collides with a C++ keyword. |
+| `rule2_granularity_and_tile` | The node works at the slot's granularity (element, row, tile or block) and declares tile shapes that the slot supports. | A hook written for a different granularity than the slot hands over, or a node with no usable tile shape. |
+| `rule3_type_pair_width_transform` | Value types, widths and format transforms match across the edge. | A loader whose output type differs from what the core reads. The build finds it before any C++ is written. |
+| `rule4_context_availability` | The slot provides every coordinate that the node declares. Some roles must declare certain coordinates. | A hook that requests a coordinate, such as a row index, that the slot does not provide. A mask hook that does not declare row and column indices. A hook that uses an undeclared coordinate in C++ fails to compile instead, because its generated context struct has only the declared fields. |
+| `rule5_operands_and_bindings` | Extra operands and buffer bindings are valid and within the backend limit. | Duplicate bindings, or more buffers than the backend can bind. |
+| `rule6_schedule_and_math_order` | The slot supports the node's load schedule (the order in which it reads input). The math order is not `mlx`. | A node whose load schedule the slot does not allow. A graph that requests the `mlx` math order (see [Gaps](#gaps)). |
+
+</details>
+
+### Build matrices and math mode
+
+A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `graphs.zig`). There are two matrices:
+
+- `PHASE1_AOT_MATRIX` drives the C++14 host headers. Its rows for CUDA, HIP and RDNA 4 all carry the `smoke` tag. No fused kernel runs on those backends.
+- `DEVICE_SMOKE_GRAPHS` drives the Metal device sources. Despite its name, it holds every graph with complete device code, including the Qwen4 and NAX graphs. A `comptime` block requires each of its entries to also be in `PHASE1_AOT_MATRIX`, with the same tag.
+
+`contract.pipelineMathMode` sets the math mode of each generated kernel:
+
+- An entry tagged `qwen4` compiles in `mlx_safe` mode.
+- Other entries follow their math order. `fast_lossless` gives `fast`; the code marks this mapping as temporary. `mlx` would give `precise`, but every entry on main uses `fast_lossless`.
+
+The tag follows the graph's use, not the package that holds its hooks. For example, the `nax_gemm_i8_*` and `nax_w8a16_*` graphs use `nax_int8` hooks but carry the tag `qwen4`, so they compile in `mlx_safe` mode. Graphs whose ids start with `nax_int8_` carry the tag `nax_int8`.
+
+## The build flow
+
+The generator writes each fused kernel's source into the Zig build cache. No one commits generated files. `zig build quickgroup-fusion-test` runs steps 1 to 5 below, and `zig build zigcheck` runs step 6. `zig build test` runs both, and CI runs `zig build test`.
+
+```mermaid
+flowchart TD
+  graphs["fusion/src/graphs.zig<br/>nodes, graphs, build matrices"]
+  hooks["*.qkh.hpp cores and hooks<br/>fusion, nax_bf16, nax_int8"]
+  header["common/include/qs_kernel.h"]
+  gen["qs-fusion-gen<br/>comptime: run the rules, derive Params"]
+  all["--all<br/>C++14 host headers"]
+  dev["--device-msl<br/>Metal sources + fusion_kernels.zig"]
+  verify["gen_verify.cpp and negative tests<br/>host C++14 compile, -Werror"]
+  direct["air_proofs.zig and smoke proofs<br/>hand-written direct kernels"]
+  zo["zero-overhead check<br/>LLVM IR and AIR, mutants"]
+  users["GPU tests, Qwen4 suites"]
+  zc["zigcheck<br/>Zig source rules"]
+  graphs --> gen
+  gen --> all --> verify
+  header --> verify
+  hooks --> verify
+  gen --> dev
+  hooks --> dev
+  header --> dev
+  dev --> zo
+  direct --> zo
+  dev --> users
+  graphs -.-> zc
+```
+
+1. **Run the rules.** `qs-fusion-gen` (`fusion/src/gen_main.zig`) imports `graphs.zig`. The Zig compiler runs the six rules on every matrix graph while it builds the generator. An invalid graph means no generator binary.
+2. **Derive the parameters.** `params.HostParamsType` builds the host `Params` struct from the graph, and `params.deriveRootAbiLayout` computes its layout and buffer bindings. The C++ side never declares its own copy. The build refuses a `Params` larger than the inline-parameter limit (`MAX_INLINE_BYTES`).
+3. **Write host headers.** `qs-fusion-gen --all` writes a C++14 header for each `PHASE1_AOT_MATRIX` row. Each header declares `struct Params` with layout assertions that match the Zig layout. `fusion/test/gen_verify.cpp` compiles all headers with `-Werror`. Negative tests show that a wrong hook signature does not compile.
+4. **Write Metal sources.** `qs-fusion-gen --device-msl` writes a Metal source for each `DEVICE_SMOKE_GRAPHS` row. It also writes `fusion_kernels.zig`, which embeds those sources. Zig code imports it as `qs_fusion_generated`.
+5. **Run the zero-overhead check.** `fusion/test/zero_overhead_check.zig` compares generated and hand-written kernels. The next section explains it.
+6. **Check Zig source rules.** `zig build zigcheck` parses the repository's Zig files with `std.zig.Ast` and applies the rules in `src/zigcheck/table.zig`, which include rows for the fusion sources.
+
+At run time, the GPU tests and the Qwen4 suites give the generated Metal source to the Metal backend, which compiles it. Every kernel must be precompiled at build, from one list ([#851](https://github.com/quicksilver-ai/quicksilver/issues/851) states the rule for generated units). The Metal precompiler does not include these sources yet (see [Gaps](#gaps)).
+
+<details>
+<summary>Generator output details</summary>
+
+- `--all` writes `<core_id>_<backend>.hpp` for each core in each row. A two-stage or horizontal graph gets one per core, and a horizontal graph also gets one for the composite. It also writes `all_matrix_headers.hpp`, which includes `qs_kernel.h`.
+- Each host header holds `struct Params` with `sizeof`, `alignof` and offset assertions, the buffer bindings, a narrowed context struct for each hook, and the inline `eval_<slot>` calls.
+- `--device-msl` writes one `.metal` file per row, or one per stage for a two-stage graph. Each file is `qs_kernel.h`, the generated header body, the `.qkh.hpp` files that the graph uses, and a `qs_fus__<id>` kernel entry point.
+- `--device-msl` also writes `manifest.tsv`, which the cross-backend CI script reads.
+- `build.zig` passes the generator the `.qkh.hpp` files it may read: the `fusion` files listed in `build.zig`, and the files in each NAX group's `units.zig`. Each Metal source includes only the files that its graph's core and nodes name in `cpp_header`. If a named file is missing from the inputs, the generator fails.
+
+</details>
+
+### The zero-overhead check
+
+The check compares two compiled forms of one kernel. The first is the generated kernel. The second is a short hand-written kernel that calls the same core directly (`::qs_cores::<Core>::run`). The check takes the function body and its attribute groups from the LLVM IR. It renames only the function symbol, local symbols that carry that name, and attribute-group numbers. Then it requires the two texts to be equal. Next it compiles a mutant: the generated source with `+ 1.0f` added at a fixed place. The mutant's IR must differ, or the check fails.
+
+The check covers a fixed set of kernels:
+
+| Kernels | The direct kernel | What equality shows |
+|---|---|---|
+| Smoke map core with empty hook chains; smoke rope core with an empty optional slot | The core with no hooks | Empty slots and empty chains add no instructions. |
+| The NAX matmul graphs listed in `nax_bf16/air_proofs.zig` and `nax_int8/air_proofs.zig` | The core with the same hook structs, bound by hand | The generated entry point and binding code add no instructions. |
+
+<details>
+<summary>Platforms, toolchain and the contraction probe</summary>
+
+The smoke kernels compile to NVPTX LLVM IR with `zig c++` on every platform, and to AIR on macOS. The NAX kernels compile to Metal 4.0 AIR on macOS only. On macOS the check finds the pinned Metal compiler with `scripts/ci/fetch-pinned.sh --verify metal-toolchain`. Under `CI` a missing compiler fails the check. Outside `CI`, and on other platforms, the check prints `SKIP` for the Metal proofs. Zig never caches this step, so each run of `quickgroup-fusion-test` or `zig build test` repeats it.
+
+The same program also compiles the Metal sources of the smoke map and rope graphs. On macOS it compiles one probe kernel in `mlx_safe` and `precise` modes. The `mlx_safe` form must contain fused multiply-adds, and the `precise` form must not.
+
+</details>
+
+In the NAX proofs, both sides use the same hook structs and the generated `Params` and `Bindings` types. So the check shows that the generated entry point and binding add nothing. It does not show that a composed kernel matches a hand-fused kernel. It does not cover the other graphs, and it does not measure speed.
+
+## Standard BF16 and Fast 8-bit
+
+Standard BF16 and Fast 8-bit are precision tiers, and each tier spans more than one group:
+
+| | Standard BF16 | Fast 8-bit |
+|---|---|---|
+| Matmul | `nax_bf16`: cores that multiply in BF16. Its loaders read dense BF16 weights or decode quantized weights to BF16. | `nax_int8`: cores whose weights are INT8 or packed low-bit formats with scales. Some cores take INT8 activations; others take BF16 activations, for example the W8A16 core. Its `k_fold` hooks apply the scales. |
+| Attention | The `bf16` part of `attn` | The `int8` part of `attn`, which has types but no kernels |
+
+No measurement on main compares the tiers' speed or accuracy.
+
+<details>
+<summary>How the tiers' results differ</summary>
+
+A `nax_int8` core that takes INT8 activations reads activations that an earlier kernel quantized. Quantized activations change the result, so such a core's outputs differ from a `nax_bf16` core's. A `nax_bf16` graph with an 8-bit weight loader also differs from a W8A16 graph. The `nax_bf16` loader decodes weights to BF16 before the NAX multiply. The W8A16 core multiplies INT8 weights directly. The node contracts in `fusion/src/graphs.zig` say which activation type each graph reads. Math modes also differ by tag; see [Build matrices and math mode](#build-matrices-and-math-mode).
+
+</details>
+
+The `weight` slot makes the weight loader swappable, and the core does not change. A new weight format needs these changes:
+
+1. A C++ loader hook in the group's `kernels/`. If it is a new file, list it in `units.zig` and `kernels/all_units.h`, and add a `backends.tsv` row. The cross-backend CI script compiles a file without a row on every backend.
+2. A Zig `KernelNode` for it in `fusion/src/graphs.zig`.
+3. A graph that puts the node in the `weight` slot, added to `PHASE1_AOT_MATRIX` and `DEVICE_SMOKE_GRAPHS`.
+4. If the graph carries the group's tag, both expected counts raised in the group's `src/root.zig`.
+
+Rule 3 checks that the loader's output type matches what the core reads. `MatmulCore.weight_value_type` declares a mixed pair, such as INT8 weights with BF16 activations.
+
+<details>
+<summary>Where to find the parts of a NAX group</summary>
+
+This page does not list a group's cores, loaders, store hooks or graphs, because each group adds them often. These files hold the current lists:
+
+| To find | Read |
+|---|---|
+| The group's C++ files (cores, loaders, folds, store hooks) | The group's `units.zig` |
+| Which C++ struct implements a core or node, and in which file | The `cpp_symbol` and `cpp_header` fields of that core or node in `fusion/src/graphs.zig` |
+| The weight formats the group supports | The weight-loader nodes in `fusion/src/graphs.zig` that name a file of the group |
+| The group's graphs | The re-exports in the group's `src/root.zig` |
+| Which graphs carry the group's math-mode tag | The `.group` field of the entries in `PHASE1_AOT_MATRIX` and `DEVICE_SMOKE_GRAPHS` |
+| The kernels with a zero-overhead proof | The group's `air_proofs.zig` |
+
+</details>
+
+## The kernel registry
+
+`src/kernel_groups/registry.zig` defines the data types for kernel registration and load-time selection. `quicksilver.ext.Registry` (`src/ext/plugin_registry.zig`) runs the lifecycle: build, freeze, resolve and shut down. The diagram shows the designed flow.
+
+```mermaid
+sequenceDiagram
+  participant G as Group or plugin
+  participant R as ext.Registry
+  participant L as Loader
+  participant T as DispatchTable
+  G->>R: registerKernel(KernelDescriptor), while building
+  Note over R: freeze() seals each (op, contract major, backend) set
+  L->>R: resolveDispatchTable(device, endpoint, requirements, pins)
+  R-->>L: DispatchTable
+  L->>T: get(OpHandle), on the thread that resolved it, no locks
+```
+
+A `KernelDescriptor` names the operation, contract version, backend, registry group name, device-match entry, kernel source or binary, kind and capabilities. The registry group name is a free string, such as `builtin.llm.metal`. It is not a package name or a math-mode tag.
+
+<details>
+<summary>What selection checks</summary>
+
+1. The kind. Only `dispatchable` entries resolve; `capability_only` entries never do.
+2. The device match, through `devmatch` in `packages/quickdevice`.
+3. Contract compatibility: the same major version and an equal or higher minor version.
+4. An explicit pin, if the request has one. An unknown or non-matching pin fails.
+5. The bundle's own preflight for the backend.
+
+</details>
+
+On main, only tests run the resolve and dispatch steps. Outside tests, only `registerBuiltinKernels` in `src/llm_preflight.zig` registers entries. They are `capability_only` records for the built-in `qs.llm` operations, with no kernel attached, and `llm.preflight` reads them with `probeKernel`.
+
+### How a model will get one tier or the other
+
+The maintainers plan a static choice: a package dependency or a kernel pin decides it, not a flag that a running kernel reads. #791 owns these mechanisms. No issue yet says which of them picks the tier for a model, and on main nothing picks it (see [Gaps](#gaps)).
+
+<details>
+<summary>The mechanisms in short</summary>
+
+- A device profile reports features such as `nax_int8` and `nax_bf16` in its `features` list (`packages/quickdevice`). An Apple10 NAX device reports both. A feature match therefore says only that a tier is available.
+- #791 plans a `target:` filter on package dependencies, so that a package depends on a group only on matching devices. Issue #822 tracks it; it is not on main.
+- The registry can already pin one registered entry for an operation (`RecipePin`). #791 renames these pins to "kernel pins".
+
+</details>
+
+## Checks
+
+Each group's `quickpack.yaml` names its test command under `scripts.test`. Counts of graphs, proofs and tests come from these commands; this page does not repeat them.
+
+<details>
+<summary>Check commands</summary>
+
+| Check | Command | What it shows | In CI |
+|---|---|---|---|
+| Rules, generator, host headers, zero overhead | `zig build quickgroup-fusion-test` | Steps 1 to 5 of [The build flow](#the-build-flow), plus comptime refusal tests in `fusion/test/` and `build.zig` | Yes, through `zig build test` |
+| NAX groups | `zig build quickgroup-nax-bf16-test`, `zig build quickgroup-nax-int8-test` | Each group's tests, including its expected matrix-entry count | Yes, through `zig build test` |
+| Zig source rules | `zig build zigcheck` | Rules in `src/zigcheck/table.zig` | Yes, through `zig build test` |
+| GPU execution | `zig build gpu-test` | Fused kernels run on a Metal device against references (`src/gpu_tests/fusion*.zig`) | Yes. The macOS job in `ci.yml` builds the test binary with `gpu-test-build` and runs it; NAX sections skip on a device without NAX. The `quicksilver/gpu-nax` status check runs them on NAX hardware. |
+| Qwen4 candidate parity | `zig build qwen4-fus-parity` | Candidates with a Metal control must match it bit for bit | No |
+| Qwen4 candidate timing | `zig build qwen4-fus-bench -Dmicrobench=<path>` | Paired A/B timing and bit-exact checks of candidates against their controls, on a GPU | No |
+| Cross-backend compile | `.github/workflows/kernel-groups-aot.yml` | Group and generated sources compile for CUDA and AMD targets on Linux, and to `.metallib` on macOS | Yes, on pull requests that change `packages/groups/**` |
+
+</details>
+
+## Gaps
+
+| Gap | What closes it |
+|---|---|
+| No runtime path selects a fused kernel. No code registers fused kernels, and no load path resolves a `DispatchTable`. | Registration and load-time selection in #221 ("Registration"). |
+| Nothing picks the tier for a model, and no issue says which mechanism will. | A ruling under #791 and #221, then the package filter (#822) or kernel pins. |
+| The Fast 8-bit tier has no attention kernels. The `int8` part of `attn` has types only. | INT8 attention kernels in `packages/groups/attn` (#221). |
+| The Metal precompiler does not include the generated sources, so they compile from Metal source at run time. | [#851](https://github.com/quicksilver-ai/quicksilver/issues/851): precompile every generated unit at build, from the same single list as the static units. It builds on [#723](https://github.com/quicksilver-ai/quicksilver/pull/723), which precompiles static units only. |
+
+<details>
+<summary>Smaller gaps</summary>
+
+| Gap | What closes it |
+|---|---|
+| The zero-overhead check covers a fixed set of kernels and compares each hook only with itself. | Proofs for more graphs, and the IR proof tooling in #221 ("Proofs", [#215](https://github.com/quicksilver-ai/quicksilver/issues/215)). |
+| Only the Qwen4 benchmark suite times fused kernels, against their Qwen4 controls. No CI job runs it, and nothing times the graphs tagged `nax_bf16` or `nax_int8`. | The paired A/B in #223 for the NAX graphs. |
+| Rule 6 refuses every graph that requests the `mlx` math order. | Unfused output types in the operation contracts, and parity evidence (#223). |
+| The rules do not check cross-thread register reads or tail safety (correct results when a shape is not a multiple of the tile). | The maintainers plan to add these rules when an analysis of compiled AIR can compute those facts, as `fusion/src/tree.zig` says (#221 "Proofs"). |
+| Two sources set NAX math modes. The `backends.tsv` files of both NAX groups declare `precise`, and the cross-backend CI script reads them. Generated kernels use the mode from `pipelineMathMode` instead ([Build matrices and math mode](#build-matrices-and-math-mode)). | A decision on NAX math modes under #223. |
+| The `fast_lossless` to `fast` mapping is marked temporary in `contract.zig`. | The math-mode owner work in [#520](https://github.com/quicksilver-ai/quicksilver/issues/520). |
+| No CI job runs `qwen4-fus-parity`, and the suite skips rows that need an MLX reference. | Add the suite to CI, and wire the MLX reference from #525 into it. |
+| All nodes and graphs live in `fusion/src/graphs.zig`. | Move each group's nodes and graphs into the group, as a follow-up to #835 under #221. |
+
+</details>

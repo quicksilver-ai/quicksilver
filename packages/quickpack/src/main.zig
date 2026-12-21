@@ -40,6 +40,7 @@ const CliEnv = struct {
             .device = self.cfg.get(.qpk_device),
             .device_file = self.cfg.get(.qpk_device_file),
             .recipes = self.cfg.get(.qpk_recipes),
+            .home = self.cfg.get(.home),
         };
     }
 
@@ -163,8 +164,9 @@ fn applyClassifiedDeclaration(
     io: std.Io,
     decl: *const declaration.Declaration,
     m: *manifest.Manifest,
+    home_dir: ?[]const u8,
 ) !AppliedTarget {
-    var probe = try recipe.resolveDeclarationWithIoAlloc(allocator, io, decl);
+    var probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, decl, home_dir, m);
     errdefer probe.deinit(allocator);
 
     var applied = recipe.AppliedRecipes.init(allocator);
@@ -249,7 +251,7 @@ fn collectAndApplyRecipes(
     }, target_env, cwd_path);
     errdefer decl.deinit(allocator);
 
-    const res = try applyClassifiedDeclaration(allocator, io, &decl, m);
+    const res = try applyClassifiedDeclaration(allocator, io, &decl, m, target_env.home);
     return .{
         .decl = decl,
         .probe = res.probe,
@@ -854,9 +856,8 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }, ctx.cli_env.targetEnv(), cwd_path);
     defer decl.deinit(allocator);
 
-    var probe = try recipe.resolveDeclarationWithIoAlloc(allocator, io, &decl);
-    defer probe.deinit(allocator);
-    const active_endpoint = probe.endpoint;
+    var active_endpoint_owned: ?[]u8 = null;
+    defer if (active_endpoint_owned) |ae| allocator.free(ae);
 
     var resolved_opt: ?manifest.EntrypointSpec = null;
     defer if (resolved_opt) |*ep_clean| ep_clean.deinit(allocator);
@@ -880,8 +881,9 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             defer allocator.free(root_txt);
             var root_m = try manifest.Manifest.parseFromYaml(allocator, root_txt);
             defer root_m.deinit();
-            var rc = try applyClassifiedDeclaration(allocator, io, &decl, &root_m);
+            var rc = try applyClassifiedDeclaration(allocator, io, &decl, &root_m, ctx.cli_env.cfg.get(.home));
             defer rc.deinit(allocator);
+            active_endpoint_owned = try allocator.dupe(u8, rc.probe.endpoint);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
                 var st = store.Store.open(allocator, ".", .live) catch |err| switch (err) {
@@ -916,7 +918,21 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                         else => return err,
                     };
                     defer pkg.close();
-                    if (try dep_manifest.loadDepEntrypoint(allocator, io, null, &pkg, active_endpoint)) |found_ep| {
+                    const ep_for_dep: []const u8 = if (active_endpoint_owned) |ae| ae else blk_dep_ep: {
+                        var pkg_m_opt = try dep_manifest.loadDepManifest(allocator, io, &pkg);
+                        defer if (pkg_m_opt) |*pm| pm.deinit();
+                        var probe = try recipe.resolveDeclarationWithEnvAlloc(
+                            allocator,
+                            io,
+                            &decl,
+                            ctx.cli_env.cfg.get(.home),
+                            if (pkg_m_opt) |*pm| pm else null,
+                        );
+                        defer probe.deinit(allocator);
+                        active_endpoint_owned = try allocator.dupe(u8, probe.endpoint);
+                        break :blk_dep_ep active_endpoint_owned.?;
+                    };
+                    if (try dep_manifest.loadDepEntrypoint(allocator, io, null, &pkg, ep_for_dep)) |found_ep| {
                         resolved_opt = found_ep;
                         break;
                     }
@@ -931,12 +947,20 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             break :blk_rm try readManifest(allocator, io);
         };
         defer m.deinit();
-        var rc = try applyClassifiedDeclaration(allocator, io, &decl, &m);
+        var rc = try applyClassifiedDeclaration(allocator, io, &decl, &m, ctx.cli_env.cfg.get(.home));
         defer rc.deinit(allocator);
+        active_endpoint_owned = try allocator.dupe(u8, rc.probe.endpoint);
         if (m.resolveEntrypoint(rc.probe.endpoint)) |root_ep| {
             resolved_opt = try root_ep.clone(allocator);
         }
     }
+
+    const active_endpoint: []const u8 = active_endpoint_owned orelse blk_fb: {
+        var probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), null);
+        defer probe.deinit(allocator);
+        active_endpoint_owned = try allocator.dupe(u8, probe.endpoint);
+        break :blk_fb active_endpoint_owned.?;
+    };
 
     const resolved = resolved_opt orelse {
         if (dep_opt) |dn| {
@@ -1014,7 +1038,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const recipe_dirs: []const patchsrc.RecipeDirEntry = if (decl.hasAny()) blk_rc: {
         var m = try readManifest(allocator, io);
         defer m.deinit();
-        target_opt = try applyClassifiedDeclaration(allocator, io, &decl, &m);
+        target_opt = try applyClassifiedDeclaration(allocator, io, &decl, &m, ctx.cli_env.cfg.get(.home));
         const rc = &target_opt.?;
         const dirs = rc.recipe_dirs.slice();
         _ = try resolution.checkFingerprintWithRecipeDigests(
@@ -1158,7 +1182,28 @@ fn cmdRecipeInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     };
     defer r.deinit();
 
-    var probe = try recipe.detectHostProbeWithIoAlloc(allocator, io, explicit_ep, explicit_dev, ctx.cli_env.targetEnv());
+    var cwd_m_opt: ?manifest.Manifest = null;
+    defer if (cwd_m_opt) |*cm| cm.deinit();
+    const cwd_m_txt: ?[]u8 = fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
+        .source = .project,
+        .max_bytes = 4 * 1024 * 1024,
+    }) catch |err| switch (err) {
+        fsopen.Error.NotFound => null,
+        else => return err,
+    };
+    if (cwd_m_txt) |txt| {
+        defer allocator.free(txt);
+        cwd_m_opt = try manifest.Manifest.parseFromYaml(allocator, txt);
+    }
+
+    var probe = try recipe.detectHostProbeWithManifestAlloc(
+        allocator,
+        io,
+        explicit_ep,
+        explicit_dev,
+        ctx.cli_env.targetEnv(),
+        if (cwd_m_opt) |*cm| cm else null,
+    );
     defer probe.deinit(allocator);
     const match_res = recipe.matchTargetSpec(&r.target, probe.asProbe());
     if (match_res.mismatch_predicate) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
