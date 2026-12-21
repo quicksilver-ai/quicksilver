@@ -61,11 +61,11 @@ For ordering, the submission layer would run concurrent waves only after it prov
 - the encoder is live and not recording;
 - every patch tensor has a buffer, and the patch count is within the fast-path limit.
 
-Otherwise `replayWithMode` encodes each command in a loop. That loop checks only the pipeline vtable, the patch ID and slot bounds and the inline byte length. `replay` uses `BarrierMode.scheduled` by default, and `BarrierMode.every_cmd` is the conservative mode for unmodeled aliasing. `scheduleConcurrentGraph` builds the waves, and `compactGraphArena` compacts the scratch arena.
+Otherwise `replayWithMode` encodes each command in a loop. Before it binds each command, that loop checks the pipeline vtable, the patch ID, the slot bounds and the inline byte length. `replay` uses `BarrierMode.scheduled` by default, and `BarrierMode.every_cmd` is the conservative mode for unmodeled aliasing. `scheduleConcurrentGraph` builds the waves, and `compactGraphArena` compacts the scratch arena.
 
 ## Inference state
 
-The KV and recurrent-state rules have one owner, the [KV ownership spec](specs/kv-ownership.md) (`src/kv/ledger.zig`). It covers request generations, copy-on-write prefix pages, leases and rewind. The submission layer would add only one rule. It would publish accepted tokens, KV mappings and the matching recurrent state ([recurrent_slot.zig](../src/kv/recurrent_slot.zig)) together, and only when the submission succeeds.
+The KV and recurrent-state rules have one owner, the [KV ownership spec](specs/kv-ownership.md). The code is in `src/kv/ledger.zig`. It covers request generations, copy-on-write prefix pages, leases and rewind. The submission layer would add only one rule. It would publish accepted tokens, KV mappings and the matching recurrent state ([recurrent_slot.zig](../src/kv/recurrent_slot.zig)) together, and only when the submission succeeds.
 
 ## Recovery
 
@@ -79,7 +79,7 @@ The submission layer would also write a failure record with these fields: the st
 
 The submission layer would keep ticket mechanics behind the existing synchronous MLX calls. It would reject unsupported options explicitly. It would check device features and pipeline limits before dispatch. If a kernel needs a feature that the device lacks, the layer would use a fallback kernel that does not need that feature. If no fallback kernel exists, it would return an unsupported-operation error.
 
-**Code today:** [METAL-API.md](METAL-API.md#symbol-tables) owns the per-symbol scope. No document gives per-symbol ownership, stream, dtype, broadcasting, view and error semantics. `MathOrder` ([types.zig](../src/types.zig)) has the values `fast_lossless` (the default) and `mlx` (the MLX-matching reduction order).
+**Code today:** [METAL-API.md](METAL-API.md#symbol-tables) owns the per-symbol scope. [MLX-COVERAGE.tsv](MLX-COVERAGE.tsv) records the C and Zig signatures. No document gives the per-symbol stream, dtype, broadcasting, view and error semantics. `MathOrder` ([types.zig](../src/types.zig)) has the values `fast_lossless` (the default) and `mlx` (the MLX-matching reduction order).
 
 The proposal would add these checks:
 

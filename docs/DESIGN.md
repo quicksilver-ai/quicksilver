@@ -60,7 +60,7 @@ This layer ran on the host CPU. One `VTable` (`src/backend/backend.zig`) mapped 
 | Backend | Target hardware | Planned native runtime | State at 2bf2b0f2 |
 |---|---|---|---|
 | Apple Metal (`metal.zig`, `src/c/qs_metal.{h,m}`) | Apple Silicon with unified memory | Public `Metal.framework`; the CPU replayed a flat command list into one compute encoder | Working |
-| NVIDIA CUDA (`cuda.zig`) | NVIDIA RTX, Hopper, Blackwell | `libcuda` Driver API, NVRTC, `CUgraph` | Stub: every call returned `UnsupportedOperation` |
+| NVIDIA CUDA (`cuda.zig`) | NVIDIA RTX, Hopper, Blackwell | `libcuda` Driver API, NVRTC, `CUgraph` | Stub: device, stream, buffer, compile, copy and commit calls returned `UnsupportedOperation`; encoder setters and launch were no-ops |
 | Direct AMD HSA (`rdna_hsa.zig`) | AMD RDNA and CDNA over `/dev/kfd` | AQL packet ring and LLVM `HSACO` binaries, no ROCm user-space stack | Stub |
 | AMD ROCm / HIP (`hip.zig`) | ROCm servers (CDNA MI300X and RDNA) | `libamdhip64`, hipRTC, `hipGraph_t` | Stub |
 
