@@ -112,4 +112,35 @@ pub fn build(b: *std.Build) void {
         dylib_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for dylib-test").step);
         dylib_tsan_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for dylib-tsan-test").step);
     }
+
+    const golden_manifest_opt = b.option([]const u8, "quicktok-golden-manifest", "Path to golden_manifest.json produced by scripts/quicktok/gen_golden.py (required for golden-test)");
+    const golden_step = b.step("golden-test", "Replay real-model golden_manifest.json through Zig quicktok wrapper (requires -Dquicktok-lib and -Dquicktok-golden-manifest)");
+    if (quicktok_lib_opt != null and golden_manifest_opt != null) {
+        const golden_opts = b.addOptions();
+        golden_opts.addOption([]const u8, "quicktok_lib_path", quicktok_lib_opt.?);
+        golden_opts.addOption([]const u8, "golden_manifest_path", golden_manifest_opt.?);
+        const golden_mod = b.createModule(.{
+            .root_source_file = b.path("src/golden_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = fsopen_mod },
+                .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quicktok_golden_opts", .module = golden_opts.createModule() },
+            },
+        });
+        golden_mod.addAnonymousImport("allowlist_rs", .{
+            .root_source_file = b.path("rust/src/allowlist.rs"),
+        });
+        const golden_tests = b.addTest(.{
+            .name = "quicktok-golden-test",
+            .root_module = golden_mod,
+        });
+        const run_golden = b.addRunArtifact(golden_tests);
+        run_golden.has_side_effects = true;
+        golden_step.dependOn(&run_golden.step);
+    } else {
+        golden_step.dependOn(&b.addFail("-Dquicktok-lib=<path> and -Dquicktok-golden-manifest=<path> are required for golden-test").step);
+    }
 }
