@@ -181,11 +181,15 @@ QS_FUNC QS_FORCEINLINE float  qs_hw_precise_rsqrt_f32(float x) { return metal::p
 // `metal::fast::exp` is explicitly fast. Non-Metal freestanding deletes transcendentals.
 QS_FUNC QS_FORCEINLINE float  qs_rsqrt_f32(float x) { return metal::rsqrt(x); }
 QS_FUNC QS_FORCEINLINE float  qs_exp_f32(float x) { return metal::exp(x); }
+QS_FUNC QS_FORCEINLINE float  qs_exp_precise_f32(float x) { return metal::precise::exp(x); }
+QS_FUNC QS_FORCEINLINE float  qs_log_f32(float x) { return metal::log(x); }
+QS_FUNC QS_FORCEINLINE float  qs_log_precise_f32(float x) { return metal::precise::log(x); }
 QS_FUNC QS_FORCEINLINE float  qs_exp2_f32(float x) { return metal::exp2(x); }
 QS_FUNC QS_FORCEINLINE float  qs_fast_exp_f32(float x) { return metal::fast::exp(x); }
 QS_FUNC QS_FORCEINLINE float  qs_tanh_f32(float x) { return metal::tanh(x); }
 QS_FUNC QS_FORCEINLINE float  qs_clamp_f32(float x, float lo, float hi) { return metal::clamp(x, lo, hi); }
 QS_FUNC QS_FORCEINLINE float  qs_max_f32(float a, float b) { return metal::max(a, b); }
+QS_FUNC QS_FORCEINLINE float  qs_min_f32(float a, float b) { return metal::min(a, b); }
 QS_FUNC QS_FORCEINLINE qs_u32 qs_min_u32(qs_u32 a, qs_u32 b) { return metal::min(a, b); }
 QS_FUNC QS_FORCEINLINE float  qs_cos_f32(float x) { return metal::cos(x); }
 QS_FUNC QS_FORCEINLINE float  qs_sin_f32(float x) { return metal::sin(x); }
@@ -193,6 +197,9 @@ QS_FUNC QS_FORCEINLINE float  qs_exp2_precise_f32(float x) { return metal::preci
 QS_FUNC QS_FORCEINLINE float  qs_log2_precise_f32(float x) { return metal::precise::log2(x); }
 QS_FUNC QS_FORCEINLINE float  qs_cos_precise_f32(float x) { return metal::precise::cos(x); }
 QS_FUNC QS_FORCEINLINE float  qs_sin_precise_f32(float x) { return metal::precise::sin(x); }
+QS_FUNC QS_FORCEINLINE float  qs_sigmoid_f32(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
+QS_FUNC QS_FORCEINLINE float  qs_silu_f32(float x) { return x / (1.0f + metal::precise::exp(-x)); }
+QS_FUNC QS_FORCEINLINE float  qs_softplus_f32(float x) { return (x > 20.0f) ? x : metal::precise::log(1.0f + metal::precise::exp(x)); }
 QS_FUNC QS_FORCEINLINE float  qs_simd_sum_fast(float v) { return metal::simd_sum(v); }
 QS_FUNC QS_FORCEINLINE float  qs_simd_max_fast(float v) { return metal::simd_max(v); }
 QS_FUNC QS_FORCEINLINE qs_u32 qs_simd_min_u32_fast(qs_u32 v) { return metal::simd_min(v); }
@@ -560,6 +567,11 @@ QS_FUNC QS_FORCEINLINE float qs_clamp_f32(float x, float lo, float hi) {
 QS_FUNC QS_FORCEINLINE float qs_max_f32(float a, float b) {
     return qs_fmax(a, b);
 }
+QS_FUNC QS_FORCEINLINE float qs_min_f32(float a, float b) {
+    if (a != a) return b;
+    if (b != b) return a;
+    return a < b ? a : b;
+}
 QS_FUNC QS_FORCEINLINE qs_u32 qs_min_u32(qs_u32 a, qs_u32 b) {
     return (a < b) ? a : b;
 }
@@ -568,6 +580,9 @@ QS_FUNC QS_FORCEINLINE qs_u32 qs_min_u32(qs_u32 a, qs_u32 b) {
 // math library. Refuse transcendental calls at compile time rather than silently lowering
 // precise or safe-mode helpers to hardware .approx instructions.
 QS_FUNC float qs_exp_f32(float) = delete;
+QS_FUNC float qs_exp_precise_f32(float) = delete;
+QS_FUNC float qs_log_f32(float) = delete;
+QS_FUNC float qs_log_precise_f32(float) = delete;
 QS_FUNC float qs_exp2_f32(float) = delete;
 QS_FUNC float qs_fast_exp_f32(float) = delete;
 QS_FUNC float qs_tanh_f32(float) = delete;
@@ -577,6 +592,9 @@ QS_FUNC float qs_exp2_precise_f32(float) = delete;
 QS_FUNC float qs_log2_precise_f32(float) = delete;
 QS_FUNC float qs_cos_precise_f32(float) = delete;
 QS_FUNC float qs_sin_precise_f32(float) = delete;
+QS_FUNC float qs_sigmoid_f32(float) = delete;
+QS_FUNC float qs_silu_f32(float) = delete;
+QS_FUNC float qs_softplus_f32(float) = delete;
 #else
 QS_FUNC QS_FORCEINLINE float qs_exp_f32(float x) {
 #if defined(__CUDACC_RTC__)
@@ -584,6 +602,19 @@ QS_FUNC QS_FORCEINLINE float qs_exp_f32(float x) {
 #else
     return __builtin_expf(x);
 #endif
+}
+QS_FUNC QS_FORCEINLINE float qs_exp_precise_f32(float x) {
+    return qs_exp_f32(x);
+}
+QS_FUNC QS_FORCEINLINE float qs_log_f32(float x) {
+#if defined(__CUDACC_RTC__)
+    return logf(x);
+#else
+    return __builtin_logf(x);
+#endif
+}
+QS_FUNC QS_FORCEINLINE float qs_log_precise_f32(float x) {
+    return qs_log_f32(x);
 }
 QS_FUNC QS_FORCEINLINE float qs_exp2_f32(float x) {
 #if defined(__CUDACC_RTC__)
@@ -628,6 +659,9 @@ QS_FUNC QS_FORCEINLINE float qs_log2_precise_f32(float x) {
 }
 QS_FUNC QS_FORCEINLINE float qs_cos_precise_f32(float x) { return qs_cos_f32(x); }
 QS_FUNC QS_FORCEINLINE float qs_sin_precise_f32(float x) { return qs_sin_f32(x); }
+QS_FUNC QS_FORCEINLINE float qs_sigmoid_f32(float x) { return 1.0f / (1.0f + qs_exp_precise_f32(-x)); }
+QS_FUNC QS_FORCEINLINE float qs_silu_f32(float x) { return x / (1.0f + qs_exp_precise_f32(-x)); }
+QS_FUNC QS_FORCEINLINE float qs_softplus_f32(float x) { return (x > 20.0f) ? x : qs_log_precise_f32(1.0f + qs_exp_precise_f32(x)); }
 #endif
 #undef QS_AMDGCN_REAL_DEVICE
 

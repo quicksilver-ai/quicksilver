@@ -21,4 +21,7 @@ pub const KERNEL_UNITS = [_][]const u8{
     "pr3b_qsa_tail_commit_core.qkh.hpp",
     "x1_x5_extensions.qkh.hpp",
     "x8_x17_extensions.qkh.hpp",
+    "wave2_elem_hooks.qkh.hpp",
+    "wave2_strided_layout_core.qkh.hpp",
+    "wave2_row_norm_quant_core.qkh.hpp",
 };
