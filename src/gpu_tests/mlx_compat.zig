@@ -1963,3 +1963,196 @@ test "gpu: Option 0 host-writable staging (mlx_empty + mlx_array_data_raw parall
     const ws_ptr = m.mlx_array_data_float32(warm_sum).?;
     for (0..N) |i| try std.testing.expectEqual(@as(f32, 11.5), ws_ptr[i]);
 }
+
+fn expectLayout(arr: qs.mlx.mlx_array, shape: []const c_int, strides: []const usize) !void {
+    const m = qs.mlx;
+    try std.testing.expectEqual(shape.len, m.mlx_array_ndim(arr));
+    try std.testing.expectEqualSlices(c_int, shape, m.mlx_array_shape(arr)[0..shape.len]);
+    try std.testing.expectEqualSlices(usize, strides, m.mlx_array_strides(arr)[0..strides.len]);
+}
+
+test "gpu: expand_dims_axes and squeeze_axes refuse what stock refuses and give stock's view strides" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const host = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const x = m.mlx_array_new_data(&host, &[_]c_int{ 2, 3 }, 2, .float32);
+    defer _ = m.mlx_array_free(x);
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+
+    // Stock normalizes each axis against the result's rank and gives each new axis stride 1.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_expand_dims_axes(&out, x, &[_]c_int{ 2, -4 }, 2, s));
+    try expectLayout(out, &.{ 1, 2, 1, 3 }, &.{ 1, 3, 1, 1 });
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_expand_dims(&out, x, -1, s));
+    try expectLayout(out, &.{ 2, 3, 1 }, &.{ 3, 1, 1 });
+    // An axis out of range for the result's rank, and two axes that name one position.
+    try std.testing.expect(m.mlx_expand_dims_axes(&out, x, &[_]c_int{3}, 1, s) != 0);
+    try std.testing.expect(m.mlx_expand_dims_axes(&out, x, &[_]c_int{-4}, 1, s) != 0);
+    try std.testing.expect(m.mlx_expand_dims_axes(&out, x, &[_]c_int{ 1, -3 }, 2, s) != 0);
+    try std.testing.expect(m.mlx_expand_dims(&out, x, 3, s) != 0);
+    // Quicksilver stores at most 8 dimensions; stock has no limit.
+    try std.testing.expect(m.mlx_expand_dims_axes(&out, x, &[_]c_int{ 0, 1, 2, 3, 4, 5, 6 }, 7, s) != 0);
+
+    const y = m.mlx_array_new_data(&host, &[_]c_int{ 1, 2, 1, 3 }, 4, .float32);
+    defer _ = m.mlx_array_free(y);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_squeeze_axes(&out, y, &[_]c_int{ -2, 0 }, 2, s));
+    try expectLayout(out, &.{ 2, 3 }, &.{ 3, 1 });
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_squeeze_axis(&out, y, 2, s));
+    try expectLayout(out, &.{ 1, 2, 3 }, &.{ 6, 3, 1 });
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_squeeze(&out, y, s));
+    try expectLayout(out, &.{ 2, 3 }, &.{ 3, 1 });
+    // An axis whose size is not 1, axes out of range, one axis twice, any axis of a 0-d array.
+    try std.testing.expect(m.mlx_squeeze_axes(&out, y, &[_]c_int{1}, 1, s) != 0);
+    try std.testing.expect(m.mlx_squeeze_axis(&out, y, 4, s) != 0);
+    try std.testing.expect(m.mlx_squeeze_axis(&out, y, -5, s) != 0);
+    try std.testing.expect(m.mlx_squeeze_axes(&out, y, &[_]c_int{ 0, -4 }, 2, s) != 0);
+    const scalar = m.mlx_array_new_data(&host, null, 0, .float32);
+    defer _ = m.mlx_array_free(scalar);
+    try std.testing.expect(m.mlx_squeeze_axis(&out, scalar, 0, s) != 0);
+}
+
+// A refusal that reports its reason: rc nonzero and a message for the error handler. The latch is
+// cleared first, so a bare -1 leaves no message and fails this check.
+fn expectReported(call: anytype, args: anytype) !void {
+    var buf: [512]u8 = undefined;
+    _ = qs.mlx.takeError(&buf);
+    try std.testing.expect(@call(.auto, call, args) != 0);
+    try std.testing.expect(qs.mlx.takeError(&buf) != null);
+}
+
+test "gpu: broadcast_arrays refuses shapes that do not broadcast and gives stock's view strides" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const host = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const col = m.mlx_array_new_data(&host, &[_]c_int{ 2, 1 }, 2, .float32);
+    defer _ = m.mlx_array_free(col);
+    const row = m.mlx_array_new_data(&host, &[_]c_int{ 1, 3 }, 2, .float32);
+    defer _ = m.mlx_array_free(row);
+    const wide = m.mlx_array_new_data(&host, &[_]c_int{ 2, 3 }, 2, .float32);
+    defer _ = m.mlx_array_free(wide);
+    const four = m.mlx_array_new_data(&host, &[_]c_int{4}, 1, .float32);
+    defer _ = m.mlx_array_free(four);
+
+    const pair = m.mlx_vector_array_new_data(&[_]m.mlx_array{ col, row }, 2);
+    defer _ = m.mlx_vector_array_free(pair);
+    var outs = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(outs);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_arrays(&outs, pair, s));
+    try std.testing.expectEqual(@as(usize, 2), m.mlx_vector_array_size(outs));
+    var got = m.mlx_array_new();
+    defer _ = m.mlx_array_free(got);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&got, outs, 0));
+    try expectLayout(got, &.{ 2, 3 }, &.{ 1, 0 });
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&got, outs, 1));
+    try expectLayout(got, &.{ 2, 3 }, &.{ 0, 1 });
+
+    // Stock gives every size-1 input axis stride 0 in a broadcast, also where the result's axis is 1.
+    // An input already of the target shape keeps its strides, and an empty result is row-major.
+    var view = m.mlx_array_new();
+    defer _ = m.mlx_array_free(view);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&view, row, &[_]c_int{ 2, 1, 3 }, 3, s));
+    try expectLayout(view, &.{ 2, 1, 3 }, &.{ 0, 0, 1 });
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&view, row, &[_]c_int{ 1, 3 }, 2, s));
+    try expectLayout(view, &.{ 1, 3 }, &.{ 3, 1 });
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_to(&view, col, &[_]c_int{ 2, 0 }, 2, s));
+    try expectLayout(view, &.{ 2, 0 }, &.{ 0, 1 });
+
+    // (2,3) and (4) do not broadcast; neither does (4) into (2,3).
+    const bad = m.mlx_vector_array_new_data(&[_]m.mlx_array{ wide, row, four }, 3);
+    defer _ = m.mlx_vector_array_free(bad);
+    try expectReported(m.mlx_broadcast_arrays, .{ &outs, bad, s });
+    try expectReported(m.mlx_broadcast_to, .{ &view, four, &[_]c_int{ 2, 3 }, 2, s });
+    // A negative dimension, fewer dimensions than the input, an empty input, an empty vector handle.
+    try expectReported(m.mlx_broadcast_to, .{ &view, row, &[_]c_int{ -1, 3 }, 2, s });
+    try expectReported(m.mlx_broadcast_to, .{ &view, wide, &[_]c_int{3}, 1, s });
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+    try expectReported(m.mlx_broadcast_to, .{ &view, empty, &[_]c_int{ 2, 3 }, 2, s });
+    const with_empty = m.mlx_vector_array_new_data(&[_]m.mlx_array{ col, empty }, 2);
+    defer _ = m.mlx_vector_array_free(with_empty);
+    try expectReported(m.mlx_broadcast_arrays, .{ &outs, with_empty, s });
+    try expectReported(m.mlx_broadcast_arrays, .{ &outs, m.mlx_vector_array{ .ctx = null }, s });
+
+    // No inputs give no outputs; one input is returned as it is.
+    const none = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(none);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_arrays(&outs, none, s));
+    try std.testing.expectEqual(@as(usize, 0), m.mlx_vector_array_size(outs));
+    const one = m.mlx_vector_array_new_value(col);
+    defer _ = m.mlx_vector_array_free(one);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_broadcast_arrays(&outs, one, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&got, outs, 0));
+    try expectLayout(got, &.{ 2, 1 }, &.{ 1, 1 });
+}
+
+test "gpu: mlx_array_tostring prints as stock's formatter does and refuses an empty handle" {
+    const m = qs.mlx;
+    var text = m.mlx_string_new();
+    defer _ = m.mlx_string_free(text);
+    const ints = [_]i32{ 1, -2, 30, 4 };
+    const x = m.mlx_array_new_data(&ints, &[_]c_int{ 2, 2 }, 2, .int32);
+    defer _ = m.mlx_array_free(x);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_tostring(&text, x));
+    try std.testing.expectEqualStrings("array([[1, -2],\n       [30, 4]], dtype=int32)", std.mem.span(m.mlx_string_data(text)));
+    const flag = [_]bool{true};
+    const b = m.mlx_array_new_data(&flag, null, 0, .bool_);
+    defer _ = m.mlx_array_free(b);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_tostring(&text, b));
+    try std.testing.expectEqualStrings("array(true, dtype=bool)", std.mem.span(m.mlx_string_data(text)));
+    const empty = m.mlx_array_new();
+    defer _ = m.mlx_array_free(empty);
+    try std.testing.expect(m.mlx_array_tostring(&text, empty) != 0);
+
+    // Stock's text for each value (the stock wheel's repr): "%.6g", ties to even on the exact value.
+    const cases = [_]struct { f32, []const u8 }{
+        .{ 0.1, "0.1" },
+        .{ -0.0, "-0" },
+        .{ 1e-5, "1e-05" },
+        .{ 1e7, "1e+07" },
+        .{ 1234565, "1.23456e+06" },
+        .{ 1234575, "1.23458e+06" },
+        .{ 999999.5, "1e+06" },
+        .{ 65520, "65520" },
+        .{ 1e-40, "9.99995e-41" },
+        .{ 1e-45, "1.4013e-45" },
+        .{ 1e-4, "0.0001" },
+        .{ 3.140625, "3.14062" },
+        .{ 123456, "123456" },
+        .{ 1.0 / 3.0, "0.333333" },
+        .{ 123456789.0, "1.23457e+08" },
+        .{ 3.4028235e38, "3.40282e+38" },
+        .{ -1e-7, "-1e-07" },
+        .{ 1.00390625, "1.00391" },
+        .{ std.math.inf(f32), "inf" },
+        .{ -std.math.inf(f32), "-inf" },
+        .{ std.math.nan(f32), "nan" },
+        .{ -std.math.nan(f32), "nan" },
+    };
+    for (cases) |c| {
+        var buf: [32]u8 = undefined;
+        try std.testing.expectEqualStrings(c[1], m.array_format.formatFloat(&buf, c[0]));
+    }
+}
+
+test "gpu: mlx_set_default_stream sets the default stream of the stream's device" {
+    const m = qs.mlx;
+    const cpu_dev = m.mlx_device_new_type(.cpu, 0);
+    const gpu_dev = m.mlx_device_new_type(.gpu, 0);
+    const cpu = m.mlx_default_cpu_stream_new();
+    const gpu = m.mlx_default_gpu_stream_new();
+    var got = m.mlx_stream_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_default_stream(cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_default_stream(&got, cpu_dev));
+    try std.testing.expect(m.mlx_stream_equal(got, cpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_default_stream(&got, gpu_dev));
+    try std.testing.expect(m.mlx_stream_equal(got, gpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_default_stream(gpu));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_default_stream(&got, gpu_dev));
+    try std.testing.expect(m.mlx_stream_equal(got, gpu));
+    // An empty handle and a handle that is not one of Quicksilver's streams.
+    var other: u8 = 0;
+    try std.testing.expect(m.mlx_set_default_stream(.{ .ctx = null }) != 0);
+    try std.testing.expect(m.mlx_set_default_stream(.{ .ctx = @ptrCast(&other) }) != 0);
+}

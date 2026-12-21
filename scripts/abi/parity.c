@@ -196,6 +196,151 @@ static void f_broadcast_to(const row *r) {
     RUN(mlx_broadcast_to(&y,low,r->dims,r->rank,s));
     release(low);
 }
+static void emit_strides(const char *name,mlx_array out){
+    int32_t v[9];
+    int n=(int)mlx_array_ndim(out);
+    OK(mlx_array_eval(out));
+    const size_t *st=mlx_array_strides(out);
+    v[0]=n;
+    for(int i=0;i<n && i<8;i++) v[1+i]=(int32_t)st[i];
+    emit_ints(name,v,n+1);
+}
+// Axes in any order with negative entries: param 0 is for a rank-2 input, 1 for rank 3.
+static const int expand_axes[][3]={{0,-1},{-1,1,3}};
+static const size_t expand_count[]={2,3};
+static void expand_axes_form(const row *r,bool strides) {
+    mlx_array x=in(r,0),t=mlx_array_new();
+    int set=r->param==2 ? 0 : r->param;
+    if(r->param==2) OK(mlx_transpose(&t,x,s));
+    OK(mlx_expand_dims_axes(&y,r->param==2 ? t : x,expand_axes[set],expand_count[set],s));
+    if(strides) emit_strides(r->id,y); else emit(r->id,y);
+    release(x); release(t);
+}
+static void f_expand_dims_axes(const row *r) { expand_axes_form(r,false); }
+// param 2: the rank-2 input transposed, then axes set 0.
+static void f_expand_dims_axes_strides(const row *r) { expand_axes_form(r,true); }
+// A (1,2,1,17) input: param 0 squeezes {0,-2}, 1 no axes, 2 {-4}; the strides form's param 1
+// squeezes {1,3} of the transposed (17,1,2,1) input.
+static const int squeeze_axes[][2]={{0,-2},{0},{-4}};
+static const size_t squeeze_count[]={2,0,1};
+static void squeeze_axes_form(const row *r,bool strides) {
+    mlx_array x=in(r,0),t=mlx_array_new();
+    if(strides && r->param==1) {
+        OK(mlx_transpose(&t,x,s));
+        OK(mlx_squeeze_axes(&y,t,(int[]){1,3},2,s));
+    } else OK(mlx_squeeze_axes(&y,x,squeeze_axes[r->param],squeeze_count[r->param],s));
+    if(strides) emit_strides(r->id,y); else emit(r->id,y);
+    release(x); release(t);
+}
+static void f_squeeze_axes(const row *r) { squeeze_axes_form(r,false); }
+static void f_squeeze_axes_strides(const row *r) { squeeze_axes_form(r,true); }
+// param 0 squeezes axis -2, 1 axis 0.
+X_FORM(f_squeeze_axis,mlx_squeeze_axis(&y,x,r->param ? 0 : -2,s))
+// Five inputs that broadcast to (2,5,17,1): x (2,1,17,1) is the row's input, then (5,1,1)
+// seeds[1], (17,1) seeds[2], a 0-d array seeds[3] and one already (2,5,17,1) seeds[0]. param
+// k < 5 emits output k, k >= 5 the strides of output k-5.
+static void f_broadcast_arrays(const row *r) {
+    mlx_array parts[5]={in(r,0),RAMP(r->dt,r->seeds[1],5,1,1),RAMP(r->dt,r->seeds[2],17,1),
+                        make(r->dt,NULL,0,r->seeds[3]),RAMP(r->dt,r->seeds[0],2,5,17,1)};
+    mlx_vector_array inputs=mlx_vector_array_new_data(parts,5),outputs=mlx_vector_array_new();
+    OK(mlx_broadcast_arrays(&outputs,inputs,s));
+    OK(mlx_vector_array_get(&y,outputs,r->param%5));
+    if(r->param<5) emit(r->id,y); else emit_strides(r->id,y);
+    OK(mlx_vector_array_free(outputs)); OK(mlx_vector_array_free(inputs));
+    for(int i=0;i<5;i++) release(parts[i]);
+}
+// mlx_array_tostring inputs: ties at the seventh significant digit, both notations of %g and the
+// values at their edges, signed zero, infinities, NaNs of both signs, subnormals, and float16 and
+// bfloat16 rounding. Integer dtypes take the low bytes of print_ints, bool its low bit.
+static const float print_floats[]={0.1f,-0.f,1e-5f,1e7f,INFINITY,-INFINITY,NAN,-NAN,1/3.f,123456789.f,
+    1.5f,-2.25f,65504.f,3.14159265f,1e-40f,1.234565e-5f,1234565.f,1234575.f,1e16f,100000.f,999999.5f,
+    1e-4f,9.99995e-5f,1e-45f,2.5f,1e20f,-1e-7f,65520.f,1.00390625f,1.01171875f,999999.f,9999995.f,
+    123456.f,1234567.f,3.4028235e38f,1.17549435e-38f,-123.456f,6.1035156e-5f,5.9604645e-8f,2049.f};
+static const int64_t print_ints[]={0,1,-1,7,-7,42,127,-128,128,255,256,-129,32767,-32768,65535,65536,
+    2147483647,-2147483648LL,4294967295LL,4294967296LL,INT64_MAX,INT64_MIN,-2,1000000,123456789012LL,99,-100};
+static size_t int_bytes(mlx_dtype dt) {
+    switch(dt){
+        case MLX_UINT8: case MLX_INT8: return 1;
+        case MLX_UINT16: case MLX_INT16: return 2;
+        case MLX_UINT32: case MLX_INT32: return 4;
+        default: return 8;
+    }
+}
+// Element i holds print value i+seed of its kind.
+static mlx_array make_print(mlx_dtype dt,const int *dims,int rank,int seed) {
+    const size_t nf=sizeof print_floats/sizeof print_floats[0],ni=sizeof print_ints/sizeof print_ints[0];
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
+    unsigned char *data=malloc(n*8+1);
+    for(size_t i=0;i<n;i++){
+        float f=print_floats[(i+seed)%nf];
+        uint64_t u=(uint64_t)print_ints[(i+seed)%ni];
+        switch(dt){
+            case MLX_FLOAT32: memcpy(data+4*i,&f,4); break;
+            case MLX_FLOAT16: { _Float16 h=(_Float16)f; memcpy(data+2*i,&h,2); break; }
+            case MLX_BFLOAT16: { uint16_t b=bf16_bits(f); memcpy(data+2*i,&b,2); break; }
+            case MLX_BOOL: data[i]=(unsigned char)(u&1); break;
+            default: memcpy(data+int_bytes(dt)*i,&u,int_bytes(dt)); // little-endian low bytes
+        }
+    }
+    mlx_array x=mlx_array_new_data(data,dims,rank,dt);
+    free(data);
+    return x;
+}
+// The string's bytes, as a uint8 array.
+static void emit_string(const char *name,mlx_array a) {
+    mlx_string text=mlx_string_new();
+    OK(mlx_array_tostring(&text,a));
+    const char *bytes=mlx_string_data(text);
+    mlx_array out=mlx_array_new_data(bytes,(int[]){(int)strlen(bytes)},1,MLX_UINT8);
+    emit(name,out);
+    release(out);
+    OK(mlx_string_free(text));
+}
+// The row's print values (seeds[0] rotates them): param 0 as they are, 1 transposed, 2 broadcast
+// along a new leading axis of 2.
+static void f_tostring(const row *r) {
+    note_input(r,r->dt);
+    mlx_array x=make_print(r->dt,r->dims,r->rank,r->seeds[0]),v=mlx_array_new();
+    int wide[7]={2};
+    memcpy(wide+1,r->dims,(size_t)r->rank*sizeof(int));
+    if(r->param==1) OK(mlx_transpose(&v,x,s));
+    if(r->param==2) OK(mlx_broadcast_to(&v,x,wide,r->rank+1,s));
+    emit_string(r->id,r->param ? v : x);
+    release(x); release(v);
+}
+// A 0-d array of the param dtype that holds print value seeds[0].
+static void f_tostring_scalar(const row *r) {
+    mlx_array x=make_print((mlx_dtype)r->param,NULL,0,r->seeds[0]);
+    emit_string(r->id,x);
+    release(x);
+}
+// Empty arrays: param 0 is float32 (0), 1 bool (2,0,3), 2 bfloat16 (0,4).
+static void f_tostring_empty(const row *r) {
+    static const int shapes[][3]={{0},{2,0,3},{0,4}},ranks[]={1,3,2};
+    static const mlx_dtype dts[]={MLX_FLOAT32,MLX_BOOL,MLX_BFLOAT16};
+    mlx_array x=make_print(dts[r->param],shapes[r->param],ranks[r->param],0);
+    emit_string(r->id,x);
+    release(x);
+}
+// Set a new CPU stream as the CPU default, then the GPU stream as the GPU default, then restore
+// the CPU default. Each get_default_stream must return the stream set for that device.
+static void f_default_stream(const row *r) {
+    mlx_device cpu=mlx_device_new_type(MLX_CPU,0),gpu=mlx_device_new_type(MLX_GPU,0);
+    mlx_stream old_cpu=mlx_stream_new(),fresh=mlx_stream_new_device(cpu),got=mlx_stream_new();
+    int32_t v[4];
+    OK(mlx_get_default_stream(&old_cpu,cpu));
+    OK(mlx_set_default_stream(fresh));
+    OK(mlx_get_default_stream(&got,cpu)); v[0]=mlx_stream_equal(got,fresh);
+    OK(mlx_get_default_stream(&got,gpu)); v[1]=mlx_stream_equal(got,s);
+    OK(mlx_set_default_stream(s));
+    OK(mlx_get_default_stream(&got,gpu)); v[2]=mlx_stream_equal(got,s);
+    OK(mlx_set_default_stream(old_cpu));
+    OK(mlx_get_default_stream(&got,cpu)); v[3]=mlx_stream_equal(got,old_cpu);
+    emit_ints(r->id,v,4);
+    OK(mlx_stream_free(old_cpu)); OK(mlx_stream_free(fresh)); OK(mlx_stream_free(got));
+    OK(mlx_device_free(cpu)); OK(mlx_device_free(gpu));
+}
 static void f_arange(const row *r) { RUN(mlx_arange(&y,0,r->dims[0],1,r->dt,s)); }
 // Stock casts start and start+step to the output dtype and steps by their difference in that
 // dtype. Each (start, step) pair is inexact in some dtype; stop gives a length of dims[0].
