@@ -634,13 +634,14 @@ pub fn formatCatalogIds(allocator: Allocator) Allocator.Error![]u8 {
     return buf.toOwnedSlice(allocator);
 }
 
-/// Materializes a built-in `CatalogEntry` into a declared `DeviceProfile` (F7, #826).
+/// Materializes a built-in `CatalogEntry` into a standalone declared `DeviceProfile` (F7, #826, #306).
 /// Every field and feature carries `.declared` provenance/origin so attested features
 /// (`metal4`, `nax_*`) never pretend to be live hardware observations unless the live probe
 /// on matching vendor/OS also attested them.
 pub fn catalogEntryToProfile(allocator: Allocator, entry: *const CatalogEntry) Allocator.Error!DeviceProfile {
     var dp: DeviceProfile = .{
         .schema_version = prof.CURRENT_SCHEMA_VERSION,
+        .standalone = true,
         .source = .declared,
         .vendor = entry.vendor,
         .gpu_cores = entry.default_gpu_cores,
@@ -742,6 +743,16 @@ pub fn applyCatalogEntry(allocator: Allocator, profile: *DeviceProfile, entry: *
         if (prof.isAttestedFeature(feat)) continue;
         try profile.addFeature(allocator, feat);
     }
+}
+
+// ── Host Page Size (single owner in quickdevice, #306) ──────────────────────
+
+/// Single owner of the runtime host OS page size (#306).
+/// Returns `0` (unknown) if the OS reports a non-power-of-two or out-of-range page size
+/// outside `[4096, 65536]` so callers fail closed.
+pub fn hostPageSize() u64 {
+    const ps: u64 = @intCast(std.heap.pageSize());
+    return if (prof.isValidPageSize(ps)) ps else 0;
 }
 
 // ── macOS Probing (`sysctlbyname` + lazy `qd_observe`) ───────────────────────
@@ -846,14 +857,24 @@ pub fn applyMetalProbe(allocator: Allocator, profile: *DeviceProfile, obs: QdObs
     if (capability.bf16(obs)) {
         try profile.addFeatureWithOrigin(allocator, "bf16", .derived);
     }
-    if (!profile.unified_memory and obs.recommended_working_set_size > 0) {
-        const vram = devmatch.bytesToMemoryGb(obs.recommended_working_set_size);
-        if (vram > 0) try profile.setField(allocator, .vram_gb, vram, .metal);
+    if (obs.max_buffer_length > 0) {
+        try profile.setField(allocator, .max_buffer_bytes, obs.max_buffer_length, .metal);
+    }
+    if (obs.recommended_working_set_size > 0) {
+        try profile.setField(allocator, .recommended_working_set_bytes, obs.recommended_working_set_size, .metal);
+    }
+    if (obs.memory_size_bytes > 0 and !profile.present(.total_memory_bytes)) {
+        try profile.setField(allocator, .total_memory_bytes, obs.memory_size_bytes, .host);
+        const vram = devmatch.bytesToMemoryGb(obs.memory_size_bytes);
+        if (vram > 0) try profile.setField(allocator, .vram_gb, vram, .derived);
     }
 }
 
 fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptions) !void {
     if (builtin.os.tag != .macos) return;
+
+    const ps = hostPageSize();
+    if (ps > 0) try profile.setField(allocator, .page_size, ps, .host);
 
     if (sysctlStringAlloc(allocator, "machdep.cpu.brand_string")) |brand| {
         defer allocator.free(brand);
@@ -862,10 +883,11 @@ fn probeMacOs(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptio
     if (sysctlU32("hw.ncpu")) |ncpu| {
         if (ncpu > 0) try profile.setField(allocator, .cpu_cores, ncpu, .host);
     }
-    if (profile.arch == .arm64) {
-        if (sysctlU64("hw.memsize")) |mem_bytes| {
+    if (sysctlU64("hw.memsize")) |mem_bytes| {
+        if (mem_bytes > 0) {
+            try profile.setField(allocator, .total_memory_bytes, mem_bytes, .host);
             const vram = devmatch.bytesToMemoryGb(mem_bytes);
-            if (vram > 0) try profile.setField(allocator, .vram_gb, vram, .host);
+            if (vram > 0) try profile.setField(allocator, .vram_gb, vram, .derived);
         }
     }
     if (sysctlStringAlloc(allocator, "kern.osproductversion")) |os_ver| {
@@ -921,8 +943,8 @@ pub fn parseProcCpuinfo(text: []const u8) CpuInfoParsed {
     return result;
 }
 
-/// Parses `MemTotal:` from `/proc/meminfo` and returns total RAM rounded to GiB.
-pub fn parseProcMeminfoGb(text: []const u8) u32 {
+/// Parses `MemTotal:` from `/proc/meminfo` and returns total RAM in bytes (0 if absent/invalid).
+pub fn parseProcMeminfoBytes(text: []const u8) u64 {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
@@ -931,15 +953,21 @@ pub fn parseProcMeminfoGb(text: []const u8) u32 {
             var tok_it = std.mem.tokenizeAny(u8, rest, " \t");
             const num_s = tok_it.next() orelse return 0;
             const kib = std.fmt.parseInt(u64, num_s, 10) catch return 0;
-            return devmatch.bytesToMemoryGb(kib *| 1024);
+            return kib *| 1024;
         }
     }
     return 0;
 }
 
+/// Parses `MemTotal:` from `/proc/meminfo` and returns total RAM rounded to GiB.
+pub fn parseProcMeminfoGb(text: []const u8) u32 {
+    return devmatch.bytesToMemoryGb(parseProcMeminfoBytes(text));
+}
+
 pub const KfdNodeProps = struct {
     drm_render_minor: u32 = 0,
     gfx_target_version: u32 = 0,
+    cpu_cores_count: u32 = 0,
     simd_count: u32 = 0,
     simd_per_cu: u32 = 0,
     lds_size_in_kb: u32 = 0,
@@ -950,6 +978,11 @@ pub const KfdNodeProps = struct {
         if (self.simd_count == 0) return 0;
         const div: u32 = if (self.simd_per_cu > 0) self.simd_per_cu else 4;
         return self.simd_count / div;
+    }
+
+    /// True when the KFD topology node also exposes host CPU cores (unified-memory APU).
+    pub fn isApu(self: KfdNodeProps) bool {
+        return self.cpu_cores_count > 0;
     }
 };
 
@@ -969,6 +1002,8 @@ pub fn parseKfdProperties(text: []const u8) KfdNodeProps {
             out.drm_render_minor = val;
         } else if (std.mem.eql(u8, key, "gfx_target_version")) {
             out.gfx_target_version = val;
+        } else if (std.mem.eql(u8, key, "cpu_cores_count")) {
+            out.cpu_cores_count = val;
         } else if (std.mem.eql(u8, key, "simd_count")) {
             out.simd_count = val;
         } else if (std.mem.eql(u8, key, "simd_per_cu")) {
@@ -1052,6 +1087,14 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
     defer if (cpu_txt) |t| allocator.free(t);
     const cpu_info = if (cpu_txt) |t| parseProcCpuinfo(t) else CpuInfoParsed{};
 
+    const meminfo_path = std.fmt.bufPrint(&path_buf, "{s}/meminfo", .{roots.proc_root}) catch "";
+    const mem_txt = if (meminfo_path.len > 0)
+        fsopen.readAlloc(allocator, fsopen.CWD, meminfo_path, .{ .source = .typed, .max_bytes = 256 * 1024 }) catch null
+    else
+        null;
+    defer if (mem_txt) |t| allocator.free(t);
+    const host_mem_bytes = if (mem_txt) |t| parseProcMeminfoBytes(t) else 0;
+
     const osrel_path = std.fmt.bufPrint(&path_buf, "{s}/sys/kernel/osrelease", .{roots.proc_root}) catch "";
     const osrel = if (osrel_path.len > 0)
         fsopen.readAlloc(allocator, fsopen.CWD, osrel_path, .{ .source = .typed, .max_bytes = 4096 }) catch null
@@ -1125,6 +1168,7 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
                     did = parseHexU16(dtxt) orelse 0;
                 } else |_| {}
 
+                var vram_bytes: u64 = 0;
                 var vram_gb: u32 = 0;
                 const vrampath = try std.fmt.allocPrint(allocator, "{s}/class/drm/{s}/device/mem_info_vram_total", .{ roots.sys_root, ename });
                 defer allocator.free(vrampath);
@@ -1132,6 +1176,7 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
                     defer allocator.free(vrtxt);
                     const vr_clean = std.mem.trim(u8, vrtxt, " \t\r\n");
                     if (std.fmt.parseInt(u64, vr_clean, 10)) |vbytes| {
+                        vram_bytes = vbytes;
                         vram_gb = devmatch.bytesToMemoryGb(vbytes);
                     } else |_| {}
                 } else |_| {}
@@ -1169,6 +1214,7 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
                     .pci_slot = pci_slot,
                     .pci_vendor = vid,
                     .pci_device = did,
+                    .vram_bytes = vram_bytes,
                     .vram_gb = vram_gb,
                     .kfd = matched_kfd,
                 });
@@ -1176,7 +1222,7 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
         } else |_| {}
     } else |_| {}
 
-    return buildLinuxHostProbe(allocator, cpu_info, os_ver, nv_drv, Arch.fromBuiltin(), cards.items);
+    return buildLinuxHostProbeWithMem(allocator, cpu_info, os_ver, nv_drv, Arch.fromBuiltin(), host_mem_bytes, cards.items);
 }
 
 // ── Overlay Slot Naming, Classification & Complete-Profile Reader (#366/#687) ─
@@ -1491,6 +1537,7 @@ pub const LinuxDrmCard = struct {
     pci_slot: []const u8 = "",
     pci_vendor: u16,
     pci_device: u16 = 0,
+    vram_bytes: u64 = 0,
     vram_gb: u32 = 0,
     kfd: ?KfdNodeProps = null,
 };
@@ -1562,6 +1609,20 @@ pub fn buildLinuxHostProbe(
     arch: Arch,
     cards_in: []const LinuxDrmCard,
 ) !HostProbe {
+    return buildLinuxHostProbeWithMem(allocator, cpu_info, os_version, nvidia_driver, arch, 0, cards_in);
+}
+
+/// Pure, cross-platform Linux multi-device probe builder with host `/proc/meminfo` `MemTotal` bytes
+/// (used by KFD unified-memory APUs; discrete GPUs use DRM `mem_info_vram_total`, #306).
+pub fn buildLinuxHostProbeWithMem(
+    allocator: Allocator,
+    cpu_info: CpuInfoParsed,
+    os_version: []const u8,
+    nvidia_driver: []const u8,
+    arch: Arch,
+    host_mem_bytes: u64,
+    cards_in: []const LinuxDrmCard,
+) !HostProbe {
     var base: DeviceProfile = .{
         .schema_version = prof.CURRENT_SCHEMA_VERSION,
         .source = .host,
@@ -1569,6 +1630,8 @@ pub fn buildLinuxHostProbe(
     errdefer base.deinit(allocator);
     try base.setField(allocator, .arch, arch, .host);
     try base.setField(allocator, .os, .linux, .host);
+    const ps = hostPageSize();
+    if (ps > 0) try base.setField(allocator, .page_size, ps, .host);
     if (cpu_info.cpu_cores > 0) try base.setField(allocator, .cpu_cores, cpu_info.cpu_cores, .host);
     if (!prof.isUnsetString(cpu_info.model_name)) try base.setField(allocator, .chip, cpu_info.model_name, .host);
     if (!prof.isUnsetString(os_version)) try base.setField(allocator, .os_version, os_version, .host);
@@ -1595,6 +1658,7 @@ pub fn buildLinuxHostProbe(
                 const fam = try gfxTargetVersionToFamilyAlloc(allocator, kfd.gfx_target_version);
                 defer allocator.free(fam);
                 try p.setField(allocator, .gpu_family, fam, .host);
+                if (kfd.isApu()) try p.setField(allocator, .unified_memory, true, .host);
                 const cus = kfd.computeUnits();
                 if (cus > 0) try p.setField(allocator, .gpu_cores, cus, .host);
                 if (kfd.lds_size_in_kb > 0) try p.setField(allocator, .shared_mem_kb, kfd.lds_size_in_kb, .host);
@@ -1612,7 +1676,6 @@ pub fn buildLinuxHostProbe(
 
         if (card.pci_vendor == 0x1002) {
             try p.setField(allocator, .vendor, .amd, .host);
-            if (card.vram_gb > 0) try p.setField(allocator, .vram_gb, card.vram_gb, .host);
             if (lookupCatalogByPci(card.pci_vendor, card.pci_device)) |entry| {
                 try p.setField(allocator, .chip, entry.chip, .catalog);
                 try applyCatalogEntry(allocator, &p, entry);
@@ -1622,9 +1685,19 @@ pub fn buildLinuxHostProbe(
             } else {
                 try p.addEndpoint(allocator, "hip");
             }
+            const is_apu = (card.kfd != null and card.kfd.?.isApu()) or p.unified_memory;
+            const total_mem: u64 = if (is_apu) host_mem_bytes else card.vram_bytes;
+            if (total_mem > 0) {
+                try p.setField(allocator, .total_memory_bytes, total_mem, .host);
+                const vram = devmatch.bytesToMemoryGb(total_mem);
+                if (vram > 0) try p.setField(allocator, .vram_gb, vram, .derived);
+                try p.setField(allocator, .max_buffer_bytes, total_mem, .derived);
+                try p.setField(allocator, .recommended_working_set_bytes, prof.derivedWorkingSet(total_mem), .derived);
+            } else if (card.vram_gb > 0) {
+                try p.setField(allocator, .vram_gb, card.vram_gb, .host);
+            }
         } else if (card.pci_vendor == 0x10de) {
             try p.setField(allocator, .vendor, .nvidia, .host);
-            if (card.vram_gb > 0) try p.setField(allocator, .vram_gb, card.vram_gb, .host);
             if (!prof.isUnsetString(nvidia_driver)) {
                 try p.setField(allocator, .driver_version, nvidia_driver, .host);
             }
@@ -1636,6 +1709,15 @@ pub fn buildLinuxHostProbe(
                 try p.addFeature(allocator, "bf16");
                 try p.addFeature(allocator, "fp16");
                 try p.addFeature(allocator, "int8");
+            }
+            if (card.vram_bytes > 0) {
+                try p.setField(allocator, .total_memory_bytes, card.vram_bytes, .host);
+                const vram = devmatch.bytesToMemoryGb(card.vram_bytes);
+                if (vram > 0) try p.setField(allocator, .vram_gb, vram, .derived);
+                try p.setField(allocator, .max_buffer_bytes, card.vram_bytes, .derived);
+                try p.setField(allocator, .recommended_working_set_bytes, prof.derivedWorkingSet(card.vram_bytes), .derived);
+            } else if (card.vram_gb > 0) {
+                try p.setField(allocator, .vram_gb, card.vram_gb, .host);
             }
         } else if (card.pci_vendor == 0x8086) {
             try p.setField(allocator, .vendor, .intel, .host);
@@ -1707,11 +1789,14 @@ pub fn buildMacOsHostProbe(
     errdefer base.deinit(allocator);
     try base.setField(allocator, .arch, arch, .host);
     try base.setField(allocator, .os, .macos, .host);
+    const ps = hostPageSize();
+    if (ps > 0) try base.setField(allocator, .page_size, ps, .host);
     if (!prof.isUnsetString(brand)) try base.setField(allocator, .chip, brand, .host);
     if (ncpu > 0) try base.setField(allocator, .cpu_cores, ncpu, .host);
-    if (arch == .arm64 and mem_bytes > 0) {
+    if (mem_bytes > 0) {
+        try base.setField(allocator, .total_memory_bytes, mem_bytes, .host);
         const vram = devmatch.bytesToMemoryGb(mem_bytes);
-        if (vram > 0) try base.setField(allocator, .vram_gb, vram, .host);
+        if (vram > 0) try base.setField(allocator, .vram_gb, vram, .derived);
     }
     if (!prof.isUnsetString(os_ver)) try base.setField(allocator, .os_version, os_ver, .host);
     if (arch == .arm64 or containsIgnoreCase(brand, "Apple")) {
@@ -1844,7 +1929,7 @@ pub fn probeHostDevices(allocator: Allocator, options: ProbeOptions) !HostProbe 
             const brand = sysctlStringAlloc(allocator, "machdep.cpu.brand_string");
             defer if (brand) |b| allocator.free(b);
             const ncpu = sysctlU32("hw.ncpu") orelse 0;
-            const mem_bytes = if (Arch.fromBuiltin() == .arm64) (sysctlU64("hw.memsize") orelse 0) else 0;
+            const mem_bytes = sysctlU64("hw.memsize") orelse 0;
             const os_ver = sysctlStringAlloc(allocator, "kern.osproductversion");
             defer if (os_ver) |o| allocator.free(o);
 
@@ -1872,6 +1957,8 @@ pub fn probeHostDevices(allocator: Allocator, options: ProbeOptions) !HostProbe 
             errdefer base.deinit(allocator);
             try base.setField(allocator, .arch, Arch.fromBuiltin(), .host);
             try base.setField(allocator, .os, Os.fromBuiltin(), .host);
+            const ps = hostPageSize();
+            if (ps > 0) try base.setField(allocator, .page_size, ps, .host);
             try base.addEndpoint(allocator, "cpu");
             try base.normalizeIdentity(allocator);
             base.source = .declared;

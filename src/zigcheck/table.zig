@@ -2016,7 +2016,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickdevice/src/probe.zig", .decl = "probeLinux" },
                 .name = "typed",
-                .count = 6,
+                .count = 7,
                 .reason = "fixed Linux /proc and /sys hardware probe paths",
                 .remover = "none: audited fixed system paths",
             },

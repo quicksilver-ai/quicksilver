@@ -206,6 +206,28 @@ pub fn isAttestedFeature(name: []const u8) bool {
     return false;
 }
 
+/// Supported runtime host page-size bounds (single owner in `quickdevice`, #306).
+pub const MIN_PAGE_SIZE: u64 = 4096;
+pub const MAX_PAGE_SIZE: u64 = 65536;
+
+/// Returns true iff `ps` is a power of two within `[MIN_PAGE_SIZE, MAX_PAGE_SIZE]`.
+pub fn isValidPageSize(ps: u64) bool {
+    return ps >= MIN_PAGE_SIZE and ps <= MAX_PAGE_SIZE and std.math.isPowerOfTwo(ps);
+}
+
+/// Single-owner working-set derivation when the device does not report a native working set
+/// (CUDA, Linux KFD/DRM, fallback): `total - total / 8` (returns 0 when `total_bytes == 0`).
+pub fn derivedWorkingSet(total_bytes: u64) u64 {
+    return total_bytes - (total_bytes / 8);
+}
+
+/// Records which overlay origin narrowed a probed capacity field while `Provenance` retains
+/// the original probe origin (#306).
+pub const NarrowedBy = struct {
+    max_buffer_bytes: Origin = .missing,
+    recommended_working_set_bytes: Origin = .missing,
+};
+
 pub const Provenance = struct {
     name: Origin = .missing,
     device_id: Origin = .missing,
@@ -217,6 +239,10 @@ pub const Provenance = struct {
     gpu_cores: Origin = .missing,
     cpu_cores: Origin = .missing,
     vram_gb: Origin = .missing,
+    page_size: Origin = .missing,
+    total_memory_bytes: Origin = .missing,
+    max_buffer_bytes: Origin = .missing,
+    recommended_working_set_bytes: Origin = .missing,
     unified_memory: Origin = .missing,
     memory_bandwidth_gbs: Origin = .missing,
     shared_mem_kb: Origin = .missing,
@@ -227,7 +253,7 @@ pub const Provenance = struct {
     os_version: Origin = .missing,
 };
 
-/// Enum of the 19 scalar fields owned by `Provenance` (in `Provenance` declaration order).
+/// Enum of the 22 scalar fields owned by `Provenance` (in `Provenance` declaration order).
 pub const ScalarField = std.meta.FieldEnum(Provenance);
 
 /// Field value type for a scalar field `f` in `DeviceProfile`.
@@ -247,6 +273,10 @@ pub fn isIdentityField(comptime f: ScalarField) bool {
         .gpu_cores,
         .cpu_cores,
         .vram_gb,
+        .page_size,
+        .total_memory_bytes,
+        .max_buffer_bytes,
+        .recommended_working_set_bytes,
         .unified_memory,
         .memory_bandwidth_gbs,
         .shared_mem_kb,
@@ -256,6 +286,17 @@ pub fn isIdentityField(comptime f: ScalarField) bool {
         .os_version,
         => false,
     };
+}
+
+/// Capacity facts that an overlay may never override (a differing declared value fails, #306).
+pub fn isNeverOverriddenCapacityField(comptime f: ScalarField) bool {
+    return f == .page_size or f == .total_memory_bytes;
+}
+
+/// Capacity facts that an overlay may only narrow (keeping probe origin and recording
+/// narrowing in `narrowed_by`, never widening or filling a missing fact, #306).
+pub fn isNarrowOnlyCapacityField(comptime f: ScalarField) bool {
+    return f == .max_buffer_bytes or f == .recommended_working_set_bytes;
 }
 
 /// Single string-unset rule shared by `quickdevice`, `devmatch`, and `quickpack`:
@@ -465,6 +506,9 @@ pub fn cloneKvList(allocator: Allocator, list: []const KeyValue) ![]const KeyVal
 pub const DeviceProfile = struct {
     schema_version: u32 = CURRENT_SCHEMA_VERSION,
     provenance: Provenance = .{},
+    narrowed_by: NarrowedBy = .{},
+    /// True when constructed from a standalone declared YAML/catalog profile rather than a live probe.
+    standalone: bool = false,
     source: Origin = .declared,
     runtime_abi: []const u8 = "",
     name: []const u8 = "",
@@ -479,6 +523,14 @@ pub const DeviceProfile = struct {
     gpu_cores: u32 = 0,
     cpu_cores: u32 = 0,
     vram_gb: u32 = 0,
+    /// Host OS runtime page size in bytes (power of 2 in `[4096, 65536]`; 0 = unknown / `.missing`).
+    page_size: u64 = 0,
+    /// Total addressable device memory in bytes (0 = unknown / `.missing`).
+    total_memory_bytes: u64 = 0,
+    /// Maximum single allocation / buffer size in bytes (0 = unknown / `.missing`).
+    max_buffer_bytes: u64 = 0,
+    /// Recommended working set in bytes (0 = unknown / `.missing`).
+    recommended_working_set_bytes: u64 = 0,
     unified_memory: bool = false,
     memory_bandwidth_gbs: u32 = 0,
     shared_mem_kb: u32 = 0,
@@ -516,6 +568,8 @@ pub const DeviceProfile = struct {
         var copy: DeviceProfile = .{
             .schema_version = self.schema_version,
             .provenance = self.provenance,
+            .narrowed_by = self.narrowed_by,
+            .standalone = self.standalone,
             .source = self.source,
             .vendor = self.vendor,
             .arch = self.arch,
@@ -523,6 +577,10 @@ pub const DeviceProfile = struct {
             .gpu_cores = self.gpu_cores,
             .cpu_cores = self.cpu_cores,
             .vram_gb = self.vram_gb,
+            .page_size = self.page_size,
+            .total_memory_bytes = self.total_memory_bytes,
+            .max_buffer_bytes = self.max_buffer_bytes,
+            .recommended_working_set_bytes = self.recommended_working_set_bytes,
             .unified_memory = self.unified_memory,
             .memory_bandwidth_gbs = self.memory_bandwidth_gbs,
             .shared_mem_kb = self.shared_mem_kb,
@@ -669,6 +727,18 @@ pub const DeviceProfile = struct {
                 }
             }
         }
+        if (self.present(.page_size) and !isValidPageSize(self.page_size)) {
+            std.debug.print("quickdevice: inconsistent profile field 'page_size': invalid page size {d}\n", .{self.page_size});
+            return error.InconsistentProfile;
+        }
+        if (self.narrowed_by.max_buffer_bytes != .missing and !self.present(.max_buffer_bytes)) {
+            std.debug.print("quickdevice: inconsistent profile field 'narrowed_by.max_buffer_bytes': narrowed without present value\n", .{});
+            return error.InconsistentProfile;
+        }
+        if (self.narrowed_by.recommended_working_set_bytes != .missing and !self.present(.recommended_working_set_bytes)) {
+            std.debug.print("quickdevice: inconsistent profile field 'narrowed_by.recommended_working_set_bytes': narrowed without present value\n", .{});
+            return error.InconsistentProfile;
+        }
     }
 
     pub fn addEndpoint(self: *DeviceProfile, allocator: Allocator, endpoint: []const u8) !void {
@@ -814,6 +884,8 @@ comptime {
     const non_scalar_fields = [_][]const u8{
         "schema_version",
         "provenance",
+        "narrowed_by",
+        "standalone",
         "source",
         "endpoints_origins",
         "endpoints",
