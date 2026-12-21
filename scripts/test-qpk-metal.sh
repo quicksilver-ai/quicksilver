@@ -39,28 +39,32 @@ export GIT_CONFIG_KEY_0="url.file://$root.insteadOf"
 export GIT_CONFIG_VALUE_0="https://github.com/quicksilver-ai/quicksilver.git"
 
 # 1. Consumer project uses `backend:metal` with no explicit @rev; verify it resolves to host HEAD.
+# Single target setting for every qpk call in this consumer block (#1048).
+export QUICKSILVER_ENDPOINT=metal
+export QPK_DEVICE=apple-m4
+
 mkdir "$tmp/consumer"
 cd "$tmp/consumer"
 "$qpk" init consumer
 # Reject non-backend --kind up front for backend:* shorthands.
-if QPK_DEVICE=apple-m4 "$qpk" add backend:metal --kind lib --endpoint metal >/dev/null 2>&1; then
+if "$qpk" add backend:metal --kind lib >/dev/null 2>&1; then
   echo "qpk add backend:metal --kind lib unexpectedly succeeded" >&2
   exit 1
 fi
-QPK_DEVICE=apple-m4 "$qpk" add backend:metal --endpoint metal
+"$qpk" add backend:metal
 grep -Fq "rev: $host_head" quickpack.yaml
 grep -Fq "commit: $host_head" quickpack.lock
 
-"$qpk" resolve quickmetal --endpoint metal --device apple-m4 > plan 2>&1
+"$qpk" resolve quickmetal > plan 2>&1
 grep -Fq "libquickmetal.dylib" plan
 
 active_lib=".quickpack/backends/libquickmetal.dylib"
 if [ "$os_name" = "Darwin" ]; then
   if bash "$root/scripts/ci/fetch-pinned.sh" --verify metal-toolchain >/dev/null 2>&1; then
     # 2. Approve and build `libquickmetal.dylib` with AOT precompilation from the filtered `dep.files` subset.
-    "$qpk" approve quickmetal --endpoint metal --device apple-m4
-    "$qpk" install --endpoint metal --device apple-m4 --allow-builds
-    "$qpk" verify --endpoint metal --device apple-m4
+    "$qpk" approve quickmetal
+    "$qpk" install --allow-builds
+    "$qpk" verify
 
     built_lib=".quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib"
     test -f "$built_lib"
@@ -70,7 +74,7 @@ if [ "$os_name" = "Darwin" ]; then
     # 3. Load the qpk-built plugin into the HEAD host with zero GPU calls.
     #    Running from the project root (with `.quickpack/backends/libquickmetal.dylib` present)
     #    proves `isDynamicallyLoaded(.metal)` does not trigger ambient discovery (`AlreadyLoaded`).
-    guard_out="$(env -u QUICKSILVER_BACKEND_PATH "$guard" "$PWD/$active_lib" 2>&1)"
+    guard_out="$(env -u QUICKSILVER_BACKEND_PATH -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$guard" "$PWD/$active_lib" 2>&1)"
     printf '%s\n' "$guard_out"
     if grep -Fq "AlreadyLoaded" <<< "$guard_out"; then
       echo "metal-plugin-abi-guard unexpectedly triggered ambient discovery: $guard_out" >&2
@@ -112,16 +116,16 @@ int qs_backend_plugin_init(const LegacyVTable **out_vtable, uint32_t *out_abi_ve
 EOF
 "$CC" -shared -fPIC -std=c11 -Wall -Wextra -Werror \
   "$tmp/fake_abi2_metal.c" -o "$tmp/libfake_abi2_metal$dylib_ext"
-env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/libfake_abi2_metal$dylib_ext"
+env -u QUICKSILVER_BACKEND_PATH -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$guard" --expect-abi-mismatch "$tmp/libfake_abi2_metal$dylib_ext"
 # Verify `--` end-of-options separator works (fails with exit 2 without `--` handling).
-env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch -- "$tmp/libfake_abi2_metal$dylib_ext"
-if env -u QUICKSILVER_BACKEND_PATH "$guard" --expect-abi-mismatch "$tmp/does-not-exist$dylib_ext" >/dev/null 2>&1; then
+env -u QUICKSILVER_BACKEND_PATH -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$guard" --expect-abi-mismatch -- "$tmp/libfake_abi2_metal$dylib_ext"
+if env -u QUICKSILVER_BACKEND_PATH -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$guard" --expect-abi-mismatch "$tmp/does-not-exist$dylib_ext" >/dev/null 2>&1; then
   echo "metal-plugin-abi-guard --expect-abi-mismatch accepted a non-PluginAbiMismatch error" >&2
   exit 1
 fi
 # Solo unknown flag must exit 2 (without strict flag parsing, it was treated as a path and exited 1).
 set +e
-unknown_err="$(env -u QUICKSILVER_BACKEND_PATH "$guard" --unknown-flag 2>&1 >/dev/null)"
+unknown_err="$(env -u QUICKSILVER_BACKEND_PATH -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$guard" --unknown-flag 2>&1 >/dev/null)"
 unknown_rc=$?
 set -e
 if [ "$unknown_rc" -ne 2 ] || ! grep -Fq "unknown option" <<< "$unknown_err"; then
@@ -130,7 +134,7 @@ if [ "$unknown_rc" -ne 2 ] || ! grep -Fq "unknown option" <<< "$unknown_err"; th
 fi
 
 # 5. Remove cleans the installed plugin copy and package directory.
-QPK_DEVICE=apple-m4 "$qpk" remove quickmetal --endpoint metal
+"$qpk" remove quickmetal
 test ! -e "$active_lib"
 test ! -e .quickpack/backends/quickmetal
 
