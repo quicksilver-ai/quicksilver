@@ -8,3 +8,9 @@ pub const SMOKE_MSL: []const u8 = common_header.assembleStaticMsl(
     common_header.QS_KERNEL_HEADER,
     QS_SMOKE_KERNEL_SRC,
 );
+
+pub const QS_OWNER_PROBE_SRC: []const u8 = @embedFile("include/qs_owner_probe.qk.hpp");
+pub const OWNER_PROBE_MSL: []const u8 = common_header.assembleStaticMsl(
+    common_header.QS_KERNEL_HEADER,
+    QS_OWNER_PROBE_SRC,
+);

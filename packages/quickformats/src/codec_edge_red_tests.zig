@@ -70,4 +70,18 @@ test "#922 PR R P1 CPU control: ocp_mx.dequantizeMxfp4 preserves exact format va
     try std.testing.expectEqual(@as(u32, 0x8040_0000), @as(u32, @bitCast(dst1[4])));
     // +1.0 * 2^-126 is normal (0x0080_0000), kept by both format and Metal.
     try std.testing.expectEqual(@as(u32, 0x0080_0000), @as(u32, @bitCast(dst1[1])));
+
+    // Verify `ftzF32` / `ftzMulF32` twin step matches stock MLX 0.33.0 P1 bits for e8m0 = 0, 1, 2.
+    const c = qf.codecs.common;
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(c.ftzF32(@bitCast(@as(u32, 0x0000_0001))))));
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(c.ftzF32(@bitCast(@as(u32, 0x8000_0001))))));
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(c.ftzF32(@bitCast(@as(u32, 0x007F_FFFF))))));
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(c.ftzF32(@bitCast(@as(u32, 0x807F_FFFF))))));
+    try std.testing.expectEqual(@as(u32, 0x0080_0000), @as(u32, @bitCast(c.ftzF32(@bitCast(@as(u32, 0x0080_0000))))));
+    try std.testing.expectEqual(@as(u32, 0x7FC0_0000), @as(u32, @bitCast(c.ftzF32(@bitCast(@as(u32, 0x7FC0_0000))))));
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), @as(u32, @bitCast(c.ftzMulF32(c.decodeE8M0(0), 6.0))));
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(c.ftzMulF32(c.decodeE8M0(0), -6.0))));
+    try std.testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(c.ftzMulF32(c.decodeE8M0(1), -0.5))));
+    try std.testing.expectEqual(@as(u32, 0x0080_0000), @as(u32, @bitCast(c.ftzMulF32(c.decodeE8M0(1), 1.0))));
+    try std.testing.expectEqual(@as(u32, 0x8080_0000), @as(u32, @bitCast(c.ftzMulF32(c.decodeE8M0(2), -0.5))));
 }

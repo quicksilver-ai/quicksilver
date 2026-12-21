@@ -4830,3 +4830,43 @@ test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing n
     try st.finalize(a, &single, NO_ALLOW, &r);
     try expectSingleFinding(&r, "MU-1", 1, 17, "BAD");
 }
+
+test "CODEC-1: fn_decls_only confines CPU codec twin declarations to their owners while allowing callers and re-exports" {
+    const a = std.testing.allocator;
+    const codec1 = findLiveRow("CODEC-1") orelse return error.MissingRow;
+    const single = [_]zc.Row{codec1};
+
+    // Duplicate `fn` outside owner is rejected.
+    var r_bad = try zc.checkSource(
+        a,
+        "src/ops.zig",
+        "fn encodeE2M1(v: f32) u4 { _ = v; return 0; }\n",
+        &single,
+        NO_ALLOW,
+    );
+    defer r_bad.deinit(a);
+    try std.testing.expect(hasFindingId(&r_bad, "CODEC-1"));
+
+    // Calling or re-exporting from a non-owner is allowed.
+    var r_call = try zc.checkSource(
+        a,
+        "src/ops.zig",
+        "pub const f32ToBf16 = @import(\"quickformats\").f32ToBf16;\n" ++
+            "pub fn ok(x: f32) u16 { return f32ToBf16(x); }\n",
+        &single,
+        NO_ALLOW,
+    );
+    defer r_call.deinit(a);
+    try std.testing.expect(!hasFindingId(&r_call, "CODEC-1"));
+
+    // Defining inside the owner file is allowed.
+    var r_own = try zc.checkSource(
+        a,
+        "packages/quickformats/src/codecs/common.zig",
+        "pub inline fn ftzF32(v: f32) f32 { return v; }\n",
+        &single,
+        NO_ALLOW,
+    );
+    defer r_own.deinit(a);
+    try std.testing.expect(!hasFindingId(&r_own, "CODEC-1"));
+}

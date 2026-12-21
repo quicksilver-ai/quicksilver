@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Bit-exact GPU parity tests for `qs_kernel.h` single-owner primitives (#922 PR 0).
+//!
+//! Compiles `qs_owner_probe.qk.hpp` in every caller math mode (`precise`, `mlx_safe`, `fast`)
+//! and verifies each owner bit-for-bit against its CPU twin across exhaustive / edge inputs.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const qf = @import("quickformats");
+const kg_common = @import("quickgroup_common");
+const test_operands = @import("qs_test_operands");
+
+const OwnerProbeParams = extern struct {
+    count: u32,
+    _pad: u32 = 0,
+};
+
+fn f16BitsToF32Ref(bits: u16) u32 {
+    const sign: u32 = @as(u32, bits & 0x8000) << 16;
+    var exp: u32 = (bits >> 10) & 0x1F;
+    var mant: u32 = bits & 0x03FF;
+    if (exp == 0) {
+        if (mant == 0) return sign;
+        exp = 113;
+        while ((mant & 0x0400) == 0) {
+            mant <<= 1;
+            exp -= 1;
+        }
+        mant &= 0x03FF;
+        return sign | (exp << 23) | (mant << 13);
+    }
+    if (exp == 31) {
+        return sign | 0x7F80_0000 | (mant << 13);
+    }
+    return sign | ((exp + 112) << 23) | (mant << 13);
+}
+
+fn f32ToOrdRef(bits: u32) u32 {
+    // Metal GPU FP32 compare is DAZ (`x == 0.0f` matches subnormals), so the CPU twin
+    // applies `ftzF32` before the sign/magnitude bijection (Design Section 9).
+    const u: u32 = @bitCast(qf.codecs.common.ftzF32(@bitCast(bits)));
+    if ((u & 0x7FFF_FFFF) == 0) return 0x8000_0000;
+    return if ((u & 0x8000_0000) != 0) ~u else (u ^ 0x8000_0000);
+}
+
+test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across precise, mlx_safe, and fast" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const modes = [_]qs.types.MathMode{ .precise, .mlx_safe, .fast };
+
+    // 1. FP8 E4M3 decode: all 256 codes vs float_fp8.decodeFp8E4M3 (incl. 0x7F/0xFF -> +qNaN).
+    var fp8_codes: [256]u8 = undefined;
+    var want_fp8: [256]u32 = undefined;
+    for (0..256) |i| {
+        fp8_codes[i] = @intCast(i);
+        want_fp8[i] = @bitCast(qf.codecs.float_fp8.decodeFp8E4M3(@intCast(i)));
+    }
+
+    // 2. f16 -> f32: all 65536 codes vs exact IEEE bit conversion.
+    const f16_codes = try std.testing.allocator.alloc(u16, 65536);
+    defer std.testing.allocator.free(f16_codes);
+    const want_f16 = try std.testing.allocator.alloc(u32, 65536);
+    defer std.testing.allocator.free(want_f16);
+    for (0..65536) |i| {
+        f16_codes[i] = @intCast(i);
+        want_f16[i] = f16BitsToF32Ref(@intCast(i));
+    }
+
+    // 3. Edge f32 set covering +-0, +-subnormals, normals, RNE ties, +-127.5, +-inf, +-qNaN, +-sNaN.
+    const edge_f32 = [_]u32{
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x0000_0001, // +min subnormal
+        0x8000_0001, // -min subnormal
+        0x0000_9700, // +subnormal rounding to bf16 0x0001 in SW, 0x0000 in HW
+        0x8000_9700, // -subnormal rounding to bf16 0x8001 in SW, 0x8000 in HW
+        0x007F_FFFF, // +max subnormal
+        0x807F_FFFF, // -max subnormal
+        0x0080_0000, // +min normal
+        0x8080_0000, // -min normal
+        0x3F00_0000, // +0.5 (RNE -> 0)
+        0xBF00_0000, // -0.5 (RNE -> 0)
+        0x3FC0_0000, // +1.5 (RNE -> 2)
+        0xBFC0_0000, // -1.5 (RNE -> -2)
+        0x4020_0000, // +2.5 (RNE -> 2)
+        0x42FE_0000, // +127.0
+        0x4300_0000, // +128.0 (clamp 127)
+        0xC2FE_0000, // -127.0
+        0xC300_0000, // -128.0 (clamp -127)
+        0x7F80_0000, // +inf
+        0xFF80_0000, // -inf
+        0x7FC0_0000, // +canonical qNaN
+        0x7FC1_0020, // +payload qNaN
+        0xFFC0_0000, // -canonical qNaN
+        0x7F81_0000, // +sNaN
+        0xFF81_0000, // -sNaN
+    };
+    var want_bf_rne: [edge_f32.len]u16 = undefined;
+    var want_bf_hw: [edge_f32.len]u16 = undefined;
+    var want_ord: [edge_f32.len]u32 = undefined;
+    var want_i8_round: [edge_f32.len]i8 = undefined;
+    var want_i8_quant: [edge_f32.len]i8 = undefined;
+    for (edge_f32, 0..) |bits, i| {
+        const f: f32 = @bitCast(bits);
+        want_bf_rne[i] = qs.f32ToBf16(f);
+        const ab = bits & 0x7FFF_FFFF;
+        want_bf_hw[i] = if (ab > 0x7F80_0000)
+            0x7FC0
+        else if (ab < 0x0080_0000)
+            @intCast((bits & 0x8000_0000) >> 16)
+        else
+            want_bf_rne[i];
+        want_ord[i] = f32ToOrdRef(bits);
+        if (std.math.isNan(f)) {
+            want_i8_round[i] = 0;
+            want_i8_quant[i] = -127;
+        } else if (f >= 127.0) {
+            want_i8_round[i] = 127;
+            want_i8_quant[i] = 127;
+        } else if (f <= -127.0) {
+            want_i8_round[i] = -127;
+            want_i8_quant[i] = -127;
+        } else {
+            const r = @round(f);
+            // Ties-to-even for exact half-integers.
+            const fl = @floor(f);
+            const frac = f - fl;
+            const bi: i32 = @intFromFloat(fl);
+            const rne_i: i32 = if (frac > 0.5 or (frac == 0.5 and (@mod(bi, 2) != 0))) bi + 1 else bi;
+            _ = r;
+            const clamped: i8 = @intCast(std.math.clamp(rne_i, -127, 127));
+            want_i8_round[i] = clamped;
+            want_i8_quant[i] = clamped;
+        }
+    }
+
+    for (modes, 0..) |mode, mi| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_0100 + @as(u64, mi) });
+        defer case.deinit();
+
+        const pso_fp8 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_fp8_e4m3_decode",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_f16 = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_f16_to_f32",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_bf_rne = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_f32_to_bf16_rne",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_bf_hw = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_f32_to_bf16_hw",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_ord = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_f32_to_ord",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_i8r = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_round_rne_clamp_i8",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+        const pso_i8q = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_probe_quant_i8_elem",
+            .msl_source = kg_common.OWNER_PROBE_MSL,
+            .math_mode = mode,
+        });
+
+        const in_fp8 = try case.input("fp8_codes", .uint8, &.{256}, .{ .layout = .packed_no_contract, .set = .{ .literal_u8 = &fp8_codes } });
+        const out_fp8 = try case.output("fp8_out", .uint32, &.{256}, .{ .layout = .packed_no_contract });
+
+        const in_f16 = try case.input("f16_codes", .uint16, &.{65536}, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = f16_codes } });
+        const out_f16 = try case.output("f16_out", .uint32, &.{65536}, .{ .layout = .packed_no_contract });
+
+        const in_edge = try case.input("edge_f32", .uint32, &.{edge_f32.len}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &edge_f32 } });
+        const out_bf_rne = try case.output("bf_rne", .uint16, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
+        const out_bf_hw = try case.output("bf_hw", .uint16, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
+        const out_ord = try case.output("ord", .uint32, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
+        const out_i8r = try case.output("i8_round", .int8, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
+        const out_i8q = try case.output("i8_quant", .int8, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
+
+        const p256: OwnerProbeParams = .{ .count = 256 };
+        const p65k: OwnerProbeParams = .{ .count = 65536 };
+        const pedge: OwnerProbeParams = .{ .count = edge_f32.len };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+
+        enc.setPipeline(pso_fp8);
+        try enc.setTensorReadOnly(in_fp8.tensor, 0);
+        try enc.setTensor(out_fp8.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &p256, 2);
+        try enc.dispatchThreadgroups(.{ 4, 1, 1 }, .{ 64, 1, 1 });
+
+        enc.setPipeline(pso_f16);
+        try enc.setTensorReadOnly(in_f16.tensor, 0);
+        try enc.setTensor(out_f16.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &p65k, 2);
+        try enc.dispatchThreadgroups(.{ 256, 1, 1 }, .{ 256, 1, 1 });
+
+        enc.setPipeline(pso_bf_rne);
+        try enc.setTensorReadOnly(in_edge.tensor, 0);
+        try enc.setTensor(out_bf_rne.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.setPipeline(pso_bf_hw);
+        try enc.setTensorReadOnly(in_edge.tensor, 0);
+        try enc.setTensor(out_bf_hw.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.setPipeline(pso_ord);
+        try enc.setTensorReadOnly(in_edge.tensor, 0);
+        try enc.setTensor(out_ord.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.setPipeline(pso_i8r);
+        try enc.setTensorReadOnly(in_edge.tensor, 0);
+        try enc.setTensor(out_i8r.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.setPipeline(pso_i8q);
+        try enc.setTensorReadOnly(in_edge.tensor, 0);
+        try enc.setTensor(out_i8q.tensor, 1);
+        try enc.setValue(OwnerProbeParams, &pedge, 2);
+        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try out_fp8.expectEqual(u32, &want_fp8);
+        try out_f16.expectEqual(u32, want_f16);
+        try out_bf_rne.expectEqual(u16, &want_bf_rne);
+        try out_bf_hw.expectEqual(u16, &want_bf_hw);
+        try out_ord.expectEqual(u32, &want_ord);
+        try out_i8r.expectEqual(i8, &want_i8_round);
+        try out_i8q.expectEqual(i8, &want_i8_quant);
+        try case.finish();
+    }
+}

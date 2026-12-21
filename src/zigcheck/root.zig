@@ -55,6 +55,9 @@ pub const NamesOnlyInOwners = struct {
     names: []const NameMatcher,
     /// Optional exclusion matchers for unrelated identifier families (e.g. `*_SCHEMA_VERSION`, `*_ABI_VERSION`).
     exclude: []const NameMatcher = &.{},
+    /// When true, only function declarations (`fn <name>`) outside owners are forbidden;
+    /// callers and `const` re-exports remain allowed everywhere.
+    fn_decls_only: bool = false,
 };
 
 /// Inverted position-based rule: every occurrence of a listed field name (from `ast.collectNameTokens`)
