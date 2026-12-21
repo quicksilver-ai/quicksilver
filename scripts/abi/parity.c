@@ -4,6 +4,7 @@
 #include <mlx/c/mlx.h>
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1406,6 +1407,173 @@ static void f_sum_axes(const row *r) {
     bool fl=r->dt==MLX_FLOAT32||r->dt==MLX_FLOAT16||r->dt==MLX_BFLOAT16;
     mlx_array x=fl?make_hashed(r):in_hashed(r,0);
     RUN(mlx_sum_axes(&y,x,sum_cases[r->param].axes,sum_cases[r->param].n,sum_cases[r->param].keep,s));
+    release(x);
+}
+static mlx_array ints(mlx_dtype dt,const int64_t *v,const int *dims,int rank) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=dims[i];
+    unsigned char *data=malloc(n*8+1);
+    for(size_t i=0;i<n;i++) switch(dt){
+        case MLX_INT32: ((int32_t*)data)[i]=(int32_t)v[i]; break;
+        case MLX_INT64: ((int64_t*)data)[i]=v[i]; break;
+        case MLX_UINT8: ((uint8_t*)data)[i]=(uint8_t)v[i]; break;
+        case MLX_BOOL: ((bool*)data)[i]=v[i]!=0; break;
+        case MLX_FLOAT32: ((float*)data)[i]=(float)v[i]; break;
+        default: exit(3);
+    }
+    mlx_array a=mlx_array_new_data(data,dims,rank,dt);
+    free(data);
+    return a;
+}
+// Cases 0-1 are a[idx] as the binding calls it: axis 0, whole rows.
+static void f_gather(const row *r) {
+    mlx_array a=in(r,0);
+    const int *d=r->dims;
+    mlx_array ix[2];
+    int n=0,axes[2]={0,0},slice[3];
+    switch(r->param){
+        case 0: ix[n++]=ints(MLX_INT32,(int64_t[]){3,-1,0,d[0]-2,1,-d[0]},(int[]){2,3},2);
+                slice[0]=1; slice[1]=d[1]; break;
+        case 1: ix[n++]=ints(MLX_UINT8,(int64_t[]){3,0,1,2},(int[]){4},1);
+                slice[0]=1; slice[1]=d[1]; break;
+        case 2: ix[n++]=ints(MLX_INT32,(int64_t[]){0,-1,2},(int[]){3,1},2);
+                ix[n++]=ints(MLX_INT32,(int64_t[]){4,-2},(int[]){1,2},2);
+                axes[1]=2; slice[0]=1; slice[1]=d[1]; slice[2]=1; break;
+        case 3: ix[n++]=ints(MLX_INT32,(int64_t[]){1,-1,0,3},(int[]){4},1);
+                axes[0]=1; slice[0]=2; slice[1]=1; slice[2]=3; break;
+        case 4: slice[0]=2; slice[1]=3; slice[2]=4; break;
+        case 5: ix[n++]=ints(MLX_INT64,(int64_t[]){-1,-d[1],2,0},(int[]){2,2},2);
+                axes[0]=1; slice[0]=d[0]; slice[1]=1; slice[2]=d[2]; break;
+    }
+    mlx_vector_array v=mlx_vector_array_new_data(ix,n);
+    RUN(mlx_gather(&y,a,v,axes,n,slice,r->rank,s));
+    OK(mlx_vector_array_free(v));
+    for(int i=0;i<n;i++) release(ix[i]);
+    release(a);
+}
+static void ignore_error(const char *msg,void *data);
+static void f_gather_refusals(const row *r) {
+    mlx_array a=in(r,0),out=mlx_array_new();
+    mlx_array i1=ints(MLX_INT32,(int64_t[]){0,1},(int[]){2},1),i3=ints(MLX_INT32,(int64_t[]){0,1,0},(int[]){3},1);
+    mlx_array ib=ints(MLX_BOOL,(int64_t[]){1,0},(int[]){2},1),ifl=ints(MLX_FLOAT32,(int64_t[]){0,1},(int[]){2},1);
+    const int *d=r->dims;
+    int whole[3]={1,d[1],d[2]},big[3]={1,d[1]+1,d[2]};
+    mlx_vector_array vb=mlx_vector_array_new_data(&ib,1),vf=mlx_vector_array_new_data(&ifl,1);
+    mlx_vector_array v1=mlx_vector_array_new_data(&i1,1),v2=mlx_vector_array_new_data((mlx_array[]){i1,i1},2);
+    mlx_vector_array v13=mlx_vector_array_new_data((mlx_array[]){i1,i3},2);
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t refused[8];
+    refused[0]=mlx_gather(&out,a,vb,(int[]){0},1,whole,3,s)!=0;
+    refused[1]=mlx_gather(&out,a,vf,(int[]){0},1,whole,3,s)!=0;
+    refused[2]=mlx_gather(&out,a,v2,(int[]){1,1},2,(int[]){1,1,d[2]},3,s)!=0;
+    refused[3]=mlx_gather(&out,a,v1,(int[]){-3},1,whole,3,s)!=0;
+    refused[4]=mlx_gather(&out,a,v2,(int[]){0},1,whole,3,s)!=0;
+    refused[5]=mlx_gather(&out,a,v1,(int[]){0},1,big,3,s)!=0;
+    refused[6]=mlx_gather(&out,a,v1,(int[]){0},1,whole,2,s)!=0;
+    refused[7]=mlx_gather(&out,a,v13,(int[]){0,1},2,(int[]){1,1,d[2]},3,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,8);
+    OK(mlx_vector_array_free(vb)); OK(mlx_vector_array_free(vf)); OK(mlx_vector_array_free(v1));
+    OK(mlx_vector_array_free(v2)); OK(mlx_vector_array_free(v13));
+    release(i1); release(i3); release(ib); release(ifl); release(out); release(a);
+}
+static void f_flatten(const row *r) {
+    static const int cases[][2]={{0,-1},{1,2},{-2,-1},{1,1},{-10,10}};
+    mlx_array x=in(r,0);
+    RUN(mlx_flatten(&y,x,cases[r->param][0],cases[r->param][1],s));
+    release(x);
+}
+static void f_flatten_refusals(const row *r) {
+    mlx_array x=in(r,0),out=mlx_array_new();
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t refused[3];
+    refused[0]=mlx_flatten(&out,x,2,1,s)!=0;
+    refused[1]=mlx_flatten(&out,x,3,3,s)!=0;
+    refused[2]=mlx_flatten(&out,x,0,-4,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,3);
+    release(out); release(x);
+}
+static void f_random_split_num(const row *r) {
+    mlx_array key=key_of(r->seeds[0]);
+    RUN(mlx_random_split_num(&y,key,r->param,s));
+    release(key);
+}
+// Stock refuses later work on the cleared thread's streams; QS keeps one stream per device.
+struct clear_job { mlx_array x, out; int rc; };
+static void *clear_worker(void *arg) {
+    struct clear_job *j=arg;
+    mlx_device dev=mlx_device_new_type(MLX_GPU,0);
+    mlx_stream_thread_local tls=mlx_stream_thread_local_new(dev);
+    mlx_stream ts=mlx_stream_new();
+    j->out=mlx_array_new();
+    j->rc=mlx_stream_from_thread_local(&ts,tls)||mlx_add(&j->out,j->x,j->x,ts)||mlx_array_eval(j->out)
+        ||mlx_stream_free(ts)||mlx_stream_thread_local_free(tls)||mlx_device_free(dev)||mlx_clear_streams();
+    return NULL;
+}
+static void f_clear_streams(const row *r) {
+    struct clear_job j={in(r,0),{0},0};
+    pthread_t t;
+    if(pthread_create(&t,NULL,clear_worker,&j)) exit(2);
+    pthread_join(t,NULL);
+    if(j.rc){fprintf(stderr,"clear_streams worker failed\n"); exit(2);}
+    RUN(mlx_copy(&y,j.out,s));
+    release(j.out); release(j.x);
+}
+static const struct { int n; int axes[3]; bool keep; } median_cases[]={
+    {1,{1},false},{2,{0,2},true},{3,{2,0,1},false},{1,{-1},true}};
+static void f_median_axes(const row *r) {
+    bool fl=r->dt==MLX_FLOAT32||r->dt==MLX_FLOAT16||r->dt==MLX_BFLOAT16;
+    mlx_array x=fl?make_hashed(r):in_hashed(r,0);
+    RUN(mlx_median_axes(&y,x,median_cases[r->param].axes,median_cases[r->param].n,median_cases[r->param].keep,s));
+    release(x);
+}
+static void f_median_special(const row *r) {
+    mlx_array x=in_special(r,0);
+    RUN(mlx_median_axes(&y,x,(int[]){0},1,false,s));
+    release(x);
+}
+struct tls_job { mlx_array x, out; int op; int rc; };
+static void *tls_worker(void *arg) {
+    struct tls_job *j=arg;
+    mlx_device dev=mlx_device_new_type(MLX_GPU,0);
+    mlx_stream_thread_local tls=mlx_stream_thread_local_new(dev);
+    mlx_stream ts=mlx_stream_new();
+    j->out=mlx_array_new();
+    j->rc=mlx_stream_from_thread_local(&ts,tls)
+        ||(j->op==0?mlx_add(&j->out,j->x,j->x,ts):mlx_multiply(&j->out,j->x,j->x,ts))
+        ||mlx_array_eval(j->out)
+        ||mlx_stream_free(ts)||mlx_stream_thread_local_free(tls)||mlx_device_free(dev);
+    return NULL;
+}
+static void f_thread_local_two_threads(const row *r) {
+    mlx_array x=in(r,0);
+    struct tls_job jobs[2]={{x,{0},0,0},{x,{0},1,0}};
+    pthread_t t[2];
+    for(int i=0;i<2;i++) if(pthread_create(&t[i],NULL,tls_worker,&jobs[i])) exit(2);
+    for(int i=0;i<2;i++) pthread_join(t[i],NULL);
+    for(int i=0;i<2;i++) if(jobs[i].rc){fprintf(stderr,"thread %d failed\n",i); exit(2);}
+    mlx_vector_array v=mlx_vector_array_new_data((mlx_array[]){jobs[0].out,jobs[1].out},2);
+    RUN(mlx_concatenate_axis(&y,v,0,s));
+    OK(mlx_vector_array_free(v));
+    release(jobs[0].out); release(jobs[1].out); release(x);
+}
+static void f_erfinv_grid(const row *r) {
+    note_input(r,r->dt);
+    int n=r->dims[0];
+    unsigned char *data=malloc((size_t)n*4);
+    for(int i=0;i<n;i++){
+        float v=-1.f+(2.f*i+1.f)/n;
+        switch(r->dt){
+            case MLX_FLOAT32: ((float*)data)[i]=v; break;
+            case MLX_FLOAT16: ((_Float16*)data)[i]=(_Float16)v; break;
+            case MLX_BFLOAT16: ((uint16_t*)data)[i]=bf16_bits(v); break;
+            default: exit(3);
+        }
+    }
+    mlx_array x=mlx_array_new_data(data,r->dims,1,r->dt);
+    free(data);
+    RUN(mlx_erfinv(&y,x,s));
     release(x);
 }
 // oMLX's GDN q/k L2 normalize sum: mlx_vlm qwen4_exp language.py:803 and :1771.
