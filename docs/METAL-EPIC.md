@@ -6,13 +6,13 @@
 
 ## Outcome and evidence status
 
-The outcome is to run the Qwen4 model ([Qwen4 port](QWEN4-PORT.md)) on stock, unpatched [mlx-serve](https://github.com/ddalcu/mlx-serve) with direct Metal execution, bounded memory and repeatable outputs. mlx-serve is the external MLX serving application that loads the Qwen4 plugin. The Metal backend owns execution safety, also when the caller does not use [Quickpack](QUICKPACK-DESIGN.md), the Quicksilver package manager. The correctness gate is GPU bit-exact parity against stock MLX with `QUICKSILVER_MATH_ORDER=mlx` ([QWEN4-PORT.md](QWEN4-PORT.md#rechecking-the-native-path)). The default math order is not held to that gate.
+Apple Silicon Metal is the project's active focus ([scope](EPIC.md#scope)). The outcome is to run the Qwen4 model ([Qwen4 port](QWEN4-PORT.md)) on stock, unpatched [mlx-serve](https://github.com/ddalcu/mlx-serve) with direct Metal execution, bounded memory and repeatable outputs. mlx-serve is the external MLX serving application that loads the Qwen4 plugin. The Metal backend owns execution safety, also when the caller does not use [Quickpack](QUICKPACK-DESIGN.md), the Quicksilver package manager. The correctness gate is GPU bit-exact parity against stock MLX with `QUICKSILVER_MATH_ORDER=mlx` ([QWEN4-PORT.md](QWEN4-PORT.md#rechecking-the-native-path)). The default math order is not held to that gate.
 
 [Issue 239](https://github.com/quicksilver-ai/quicksilver/issues/239) withdrew the earlier device claims of this epic as gate evidence (rows C32, C33, C35 and C45 of the verdict ledger in that issue). Every gate on this page is a qualification target. A gate passes only when a CI run or a receipt in this repository shows it.
 
 Today, GPU tests run in two CI lanes:
 
-- The macOS CI job (`build-and-test-macos` in [ci.yml](../.github/workflows/ci.yml)) runs them on `merge_group` and on pushes to `main`.
+- The macOS CI job (`build-and-test-macos` in [ci.yml](../.github/workflows/ci.yml)) runs them on every pull request that is not a draft, in the merge queue (`merge_group`) and on pushes to `main`. The same job runs `zig build test`. A few of its steps run only on pushes to `main`; each such step says so in its `if:` line.
 - On pull requests, [gpu-nax-trigger.yml](../.github/workflows/gpu-nax-trigger.yml) queues the `quicksilver/gpu-nax` status check, which runs them on NAX hardware. It skips the run when every changed path is in [gpu-nax-paths.txt](../scripts/ci/gpu-nax-paths.txt). A pull request from a fork fails this check. Every push to `main` queues the `quicksilver/gpu-nax-main` check, with no path filter ([gpu-nax-trigger.py](../scripts/ci/gpu-nax-trigger.py)).
 
 ## Promotion gates
@@ -90,7 +90,7 @@ These rules come from the [risk register](METAL-MIGRATION-HISTORY.md#4-risk-regi
 
 | Risk | What the code does |
 |---|---|
-| Small host buffers that are not page-aligned fail `newBufferWithBytesNoCopy` | A tensor binds inline through `setBytes` when it has no Metal buffer and its `inline_ptr` is set ([encoder.zig](../src/encoder.zig)). `wrapReadOnlyInline` ([buffer.zig](../src/buffer.zig)) and `Tensor.initInline` ([types.zig](../src/types.zig)) set `inline_ptr` for a read-only input of 1 to 4,096 bytes (`MAX_INLINE_BYTES`). `WrapCache` wraps every other host pointer, of any size, on 16 KB page boundaries ([buffer.zig](../src/buffer.zig)). |
+| Small host buffers that are not page-aligned fail `newBufferWithBytesNoCopy` | A tensor binds inline through `setBytes` when it has no Metal buffer and its `inline_ptr` is set ([encoder.zig](../src/encoder.zig)). `wrapReadOnlyInline` ([buffer.zig](../src/buffer.zig)) and `Tensor.initInline` ([types.zig](../src/types.zig)) set `inline_ptr` for a read-only input of 1 to 4,096 bytes (`MAX_INLINE_BYTES`). `WrapCache` wraps every other host pointer, of any size, on the device's page boundaries (`Device.pageSize`, [device.zig](../src/device.zig)). It refuses a span larger than the device's `maxBufferBytes` ([buffer.zig](../src/buffer.zig)). |
 | Metal has a limit of 31 buffer arguments | The encoder returns `Error.BufferSlotOverflow` when the slot index is 31 or more ([encoder.zig](../src/encoder.zig)). |
 | Autorelease objects pile up on long-running server threads | Shim functions in [qs_metal.m](../src/c/qs_metal.m) drain an `@autoreleasepool`. Some skip it when `QS_EAGER_V2=1` ([ENVIRONMENT.md](ENVIRONMENT.md)). |
 | An unretained command buffer outlives its buffers | Command buffers are retained by default. A caller opts in to unretained references when it passes `unretained=1` to `qs_cmdbuf_begin` ([qs_metal.h](../src/c/qs_metal.h)). The MLX `ActiveStream` does so for its normal command buffers when `QUICKSILVER_UNRETAINED_CB=1`. Its signal-only abort buffer is always unretained (`commitSignalOnlyAbortLocked` in [mlx.zig](../src/mlx_compat/mlx.zig)). Hold tracking ([hold.zig](../src/lifecycle/hold.zig)) then keeps the buffers alive. |

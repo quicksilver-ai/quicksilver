@@ -6,7 +6,7 @@
 
 On every run of `scripts/ci/run-test scripts/test-adapters.sh`, CI exercises two clean workspaces with repeated `--no-build` installs for both:
 
-1. `synthetic_metal`: local path fixture with `adapters/mlx-serve-primitives.yaml` (`raw_asset`), unselected `Makefile` suppression, and a `replace:` patch (`replacement.txt` -> `tune.txt`).
+1. `synthetic_metal`: local path fixture with `adapters/mlx-serve-primitives.yaml` (`raw_asset`), unselected `Makefile` suppression, and a `replace:` patch that replaces `tune.txt` with `replacement.txt`.
 2. `mirrored_checkout_metal`: deterministic local Git mirror exported via the `--checkout metal` (`git archive`) path with `files: [src/mlx, src/kernels]` and `adapters/mlx-serve-primitives.yaml`.
 
 For each fixture, CI checks that the installed inventory entry count and SHA-256, synthesized manifest (`preview.yaml` / `.quickpack-adapted.yaml`) SHA-256, `THIRD_PARTY_NOTICES.md` SHA-256, and `quickpack.lock` adapter/path/digest/patch fields match `docs/evidence/qpk-adapters.json`. Any drift fails CI.
@@ -24,7 +24,7 @@ Review the diff in `docs/evidence/qpk-adapters.json` before committing.
 
 ## Separate manual Metal GPU run
 
-Hardware execution of the pinned upstream Metal primitive remains a separate manual host verification run and is not executed by CI:
+This page owns the manual command. It runs the pinned upstream Metal primitive on a GPU host, and CI does not run it. [QUICKPACK-ADAPTERS.md](../QUICKPACK-ADAPTERS.md#execute-an-installed-metal-primitive) explains what it checks.
 
 ```sh
 RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 scripts/ci/run-test scripts/test-adapters.sh --checkout metal "$MLX_SERVE_DIR"
