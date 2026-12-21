@@ -2182,3 +2182,150 @@ test "gpu: mlx_set_default_stream sets the default stream of the stream's device
     try std.testing.expect(m.mlx_set_default_stream(.{ .ctx = null }) != 0);
     try std.testing.expect(m.mlx_set_default_stream(.{ .ctx = @ptrCast(&other) }) != 0);
 }
+
+test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, padding, overwrite, and empty/zero-byte refusal" {
+    const m = qs.mlx;
+    {
+        var clear_eb: [256]u8 = undefined;
+        _ = m.takeError(&clear_eb);
+    }
+    defer {
+        var clear_eb: [256]u8 = undefined;
+        _ = m.takeError(&clear_eb);
+    }
+    defer m.shutdown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path_z = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/saved.safetensors", .{&tmp.sub_path}, 0);
+    defer std.testing.allocator.free(path_z);
+
+    const a_vals = [_]i32{42};
+    const a_sh = [_]c_int{1};
+    const a_arr = m.mlx_array_new_data(&a_vals, &a_sh, 1, .int32);
+    defer _ = m.mlx_array_free(a_arr);
+
+    const b_vals = [_]i32{ 10, -20 };
+    const b_sh = [_]c_int{2};
+    const b_arr = m.mlx_array_new_data(&b_vals, &b_sh, 1, .int32);
+    defer _ = m.mlx_array_free(b_arr);
+
+    const m_vals = [_]f32{9.5};
+    const m_sh = [_]c_int{1};
+    const m_arr = m.mlx_array_new_data(&m_vals, &m_sh, 1, .float32);
+    defer _ = m.mlx_array_free(m_arr);
+
+    const z_vals = [_]f32{ 1.25, -2.5, 3.75, 4.0, 5.5, -6.25 };
+    const z_sh_arr = [_]c_int{ 2, 3 };
+    const z_arr_data = m.mlx_array_new_data(&z_vals, &z_sh_arr, 2, .float32);
+    defer _ = m.mlx_array_free(z_arr_data);
+
+    // Insert 4 keys in unsorted order so hash-map iteration order differs from sorted order ("a", "b", "m", "z").
+    const tmap = m.mlx_map_string_to_array_new();
+    defer _ = m.mlx_map_string_to_array_free(tmap);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(tmap, "z", z_arr_data));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(tmap, "m", m_arr));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(tmap, "a", a_arr));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(tmap, "b", b_arr));
+
+    // Exercise overwrite in `mlx_map_string_to_string_insert` ("old_value" -> "qs_test").
+    const mmap = m.mlx_map_string_to_string_new();
+    defer _ = m.mlx_map_string_to_string_free(mmap);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_string_insert(mmap, "format", "old_value"));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_string_insert(mmap, "format", "qs_test"));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_string_insert(mmap, "version", "1"));
+    var got_val: [*:0]const u8 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_string_get(&got_val, mmap, "format"));
+    try std.testing.expectEqualStrings("qs_test", std.mem.span(got_val));
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(path_z.ptr, tmap, mmap));
+
+    // Read raw file back and verify exact sorted header JSON, non-zero 0x20 padding to 8-byte alignment,
+    // and exact payload bytes.
+    const raw = try tmp.dir.readFileAlloc(std.testing.io, "saved.safetensors", std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(raw);
+    try std.testing.expect(raw.len >= 8);
+    const hdr_len = std.mem.readInt(u64, raw[0..8], .little);
+    try std.testing.expectEqual(@as(u64, 0), hdr_len & 7);
+    const hdr_end: usize = @intCast(8 + hdr_len);
+    const hdr_json = raw[8..hdr_end];
+    const payload = raw[hdr_end..];
+    const want_payload_len = @sizeOf(@TypeOf(a_vals)) + @sizeOf(@TypeOf(b_vals)) + @sizeOf(@TypeOf(m_vals)) + @sizeOf(@TypeOf(z_vals));
+    try std.testing.expectEqual(@as(usize, want_payload_len), payload.len);
+
+    const want_hdr =
+        "{\"__metadata__\":{\"format\":\"qs_test\",\"version\":\"1\"}," ++
+        "\"a\":{\"data_offsets\":[0,4],\"dtype\":\"I32\",\"shape\":[1]}," ++
+        "\"b\":{\"data_offsets\":[4,12],\"dtype\":\"I32\",\"shape\":[2]}," ++
+        "\"m\":{\"data_offsets\":[12,16],\"dtype\":\"F32\",\"shape\":[1]}," ++
+        "\"z\":{\"data_offsets\":[16,40],\"dtype\":\"F32\",\"shape\":[2,3]}}";
+    // Unpadded header is not a multiple of 8 (268 B -> 4 padding spaces to 272 B).
+    try std.testing.expect((want_hdr.len & 7) != 0);
+    const pad_len = hdr_json.len - want_hdr.len;
+    try std.testing.expect(pad_len > 0 and pad_len < 8);
+    try std.testing.expectEqualStrings(want_hdr, hdr_json[0..want_hdr.len]);
+    for (hdr_json[want_hdr.len..]) |ch| {
+        try std.testing.expectEqual(@as(u8, 0x20), ch);
+    }
+
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&a_vals), payload[0..4]);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&b_vals), payload[4..12]);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&m_vals), payload[12..16]);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&z_vals), payload[16..40]);
+
+    // Zero-byte tensors are written as empty spans, equal offsets and no bytes, as stock's
+    // safetensors.cpp does (its test_load.py round-trips (0,), (0,3), (3,0) and (2,0,4)), before
+    // and after a tensor with bytes.
+    {
+        const zmap = m.mlx_map_string_to_array_new();
+        defer _ = m.mlx_map_string_to_array_free(zmap);
+        const shapes = [_][]const c_int{ &.{0}, &.{ 0, 3 }, &.{ 3, 0 }, &.{ 2, 0, 4 } };
+        const names = [_][:0]const u8{ "a", "b", "d", "e" };
+        for (shapes, names) |shp, name| {
+            var z = m.mlx_array_new();
+            defer _ = m.mlx_array_free(z);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&z, shp.ptr, shp.len, .float32, m.gpuStream()));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(zmap, name, z));
+        }
+        const c_vals = [_]f32{ 1.5, -2.0 };
+        const c_arr = m.mlx_array_new_data(&c_vals, &[_]c_int{2}, 1, .float32);
+        defer _ = m.mlx_array_free(c_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(zmap, "c", c_arr));
+        const zpath_z = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/empty.safetensors", .{&tmp.sub_path}, 0);
+        defer std.testing.allocator.free(zpath_z);
+        const zmeta = m.mlx_map_string_to_string_new();
+        defer _ = m.mlx_map_string_to_string_free(zmeta);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(zpath_z.ptr, zmap, zmeta));
+
+        const zraw = try tmp.dir.readFileAlloc(std.testing.io, "empty.safetensors", std.testing.allocator, .limited(1024 * 1024));
+        defer std.testing.allocator.free(zraw);
+        const zhdr_end: usize = @intCast(8 + std.mem.readInt(u64, zraw[0..8], .little));
+        const want_zhdr =
+            "{\"__metadata__\":null," ++
+            "\"a\":{\"data_offsets\":[0,0],\"dtype\":\"F32\",\"shape\":[0]}," ++
+            "\"b\":{\"data_offsets\":[0,0],\"dtype\":\"F32\",\"shape\":[0,3]}," ++
+            "\"c\":{\"data_offsets\":[0,8],\"dtype\":\"F32\",\"shape\":[2]}," ++
+            "\"d\":{\"data_offsets\":[8,8],\"dtype\":\"F32\",\"shape\":[3,0]}," ++
+            "\"e\":{\"data_offsets\":[8,8],\"dtype\":\"F32\",\"shape\":[2,0,4]}}";
+        try std.testing.expectEqualStrings(want_zhdr, zraw[8..][0..want_zhdr.len]);
+        for (zraw[8 + want_zhdr.len .. zhdr_end]) |ch| try std.testing.expectEqual(@as(u8, 0x20), ch);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&c_vals), zraw[zhdr_end..]);
+    }
+
+    // Verify uninitialized empty-storage array (`mlx_array_new()`) refusal (`InvalidArray`,
+    // not `UnreadableBuffer`) and that no file is created.
+    const uninit_arr = m.mlx_array_new();
+    defer _ = m.mlx_array_free(uninit_arr);
+    const emap = m.mlx_map_string_to_array_new();
+    defer _ = m.mlx_map_string_to_array_free(emap);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(emap, "uninit", uninit_arr));
+    const epath_z = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/uninit.safetensors", .{&tmp.sub_path}, 0);
+    defer std.testing.allocator.free(epath_z);
+    try std.testing.expectEqual(@as(c_int, 1), m.mlx_save_safetensors(epath_z.ptr, emap, mmap));
+    {
+        var ebuf: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("mlx_save_safetensors: InvalidArray", m.takeError(&ebuf) orelse "");
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "uninit.safetensors", .{ .follow_symlinks = false }));
+}
