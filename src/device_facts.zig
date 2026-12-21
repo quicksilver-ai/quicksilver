@@ -25,8 +25,6 @@ pub const ReclaimFn = *const fn (ctx: ?*anyopaque, needed_bytes: u64) void;
 pub const LedgerSnapshot = struct {
     budget: u64 = 0,
     reserved: u64 = 0,
-    active: u64 = 0,
-    peak: u64 = 0,
 };
 
 /// Charge transferred from a `Reservation` onto an individual `Buffer` (`Buffer.allocCovered`).
@@ -82,8 +80,6 @@ pub const MemoryLedger = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     budget: u64 = 0,
     reserved: u64 = 0,
-    active: u64 = 0,
-    peak: u64 = 0,
     reclaim_fn: ?ReclaimFn = null,
     reclaim_ctx: ?*anyopaque = null,
 
@@ -108,8 +104,6 @@ pub const MemoryLedger = struct {
         return .{
             .budget = self.budget,
             .reserved = self.reserved,
-            .active = self.active,
-            .peak = self.peak,
         };
     }
 
@@ -125,8 +119,6 @@ pub const MemoryLedger = struct {
         if (std.math.add(u64, self.reserved, bytes)) |next| {
             if (next <= self.budget) {
                 self.reserved = next;
-                self.active = next;
-                if (next > self.peak) self.peak = next;
                 _ = std.c.pthread_mutex_unlock(&self.mu);
                 return .{ .ledger = self, .bytes = bytes };
             }
@@ -144,8 +136,6 @@ pub const MemoryLedger = struct {
             const next = std.math.add(u64, self.reserved, bytes) catch return Error.MemoryBudgetExceeded;
             if (next <= self.budget) {
                 self.reserved = next;
-                self.active = next;
-                if (next > self.peak) self.peak = next;
                 return .{ .ledger = self, .bytes = bytes };
             }
         }
@@ -158,8 +148,6 @@ pub const MemoryLedger = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.reserved +|= excess;
-        self.active = self.reserved;
-        if (self.reserved > self.peak) self.peak = self.reserved;
     }
 
     /// Releases `bytes` from `reserved`: asserts in debug/safe builds if `bytes > reserved` and
@@ -170,7 +158,6 @@ pub const MemoryLedger = struct {
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         std.debug.assert(self.reserved >= bytes);
         self.reserved -|= bytes;
-        self.active = self.reserved;
     }
 };
 

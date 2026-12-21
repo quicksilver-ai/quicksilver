@@ -812,51 +812,42 @@ test "Slice B (P1-1): synthetic cuda:plugin-0 join never inherits another vendor
     }
 }
 
-test "Slice B Track B (#306): MemoryLedger updates active and peak across admit, draw excess, and release" {
+test "Slice B Track B (#306): MemoryLedger tracks budget/reserved only (no duplicate active/cached/peak fields)" {
+    comptime {
+        std.debug.assert(!@hasField(qs.MemoryLedger, "active"));
+        std.debug.assert(!@hasField(qs.MemoryLedger, "cached"));
+        std.debug.assert(!@hasField(qs.MemoryLedger, "peak"));
+        std.debug.assert(!@hasField(qs.LedgerSnapshot, "active"));
+        std.debug.assert(!@hasField(qs.LedgerSnapshot, "cached"));
+        std.debug.assert(!@hasField(qs.LedgerSnapshot, "peak"));
+    }
+
     var led = qs.MemoryLedger.init(1024 * 1024);
     defer led.deinit();
 
     const s0 = led.snapshot();
+    try std.testing.expectEqual(@as(u64, 1024 * 1024), s0.budget);
     try std.testing.expectEqual(@as(u64, 0), s0.reserved);
-    try std.testing.expectEqual(@as(u64, 0), s0.active);
-    try std.testing.expectEqual(@as(u64, 0), s0.peak);
 
     var r1 = try led.admit(4096);
     errdefer r1.release();
-    const s1 = led.snapshot();
-    try std.testing.expectEqual(@as(u64, 4096), s1.reserved);
-    try std.testing.expectEqual(@as(u64, 4096), s1.active);
-    try std.testing.expectEqual(@as(u64, 4096), s1.peak);
+    try std.testing.expectEqual(@as(u64, 4096), led.snapshot().reserved);
 
     var r2 = try led.admit(8192);
     errdefer r2.release();
-    const s2 = led.snapshot();
-    try std.testing.expectEqual(@as(u64, 12288), s2.reserved);
-    try std.testing.expectEqual(@as(u64, 12288), s2.active);
-    try std.testing.expectEqual(@as(u64, 12288), s2.peak);
+    try std.testing.expectEqual(@as(u64, 12288), led.snapshot().reserved);
 
-    // Backend rounding excess during draw must raise both active and peak.
+    // Backend rounding excess during draw adds to reserved.
     var charge = try r2.draw(8192, 8192 + 2048);
     errdefer charge.release();
-    const s3 = led.snapshot();
-    try std.testing.expectEqual(@as(u64, 14336), s3.reserved);
-    try std.testing.expectEqual(@as(u64, 14336), s3.active);
-    try std.testing.expectEqual(@as(u64, 14336), s3.peak);
+    try std.testing.expectEqual(@as(u64, 14336), led.snapshot().reserved);
 
-    // Releasing r1 drops reserved and active while preserving high-water peak.
     r1.release();
-    const s4 = led.snapshot();
-    try std.testing.expectEqual(@as(u64, 10240), s4.reserved);
-    try std.testing.expectEqual(@as(u64, 10240), s4.active);
-    try std.testing.expectEqual(@as(u64, 14336), s4.peak);
+    try std.testing.expectEqual(@as(u64, 10240), led.snapshot().reserved);
 
-    // Releasing remaining charge drops reserved and active to 0 while peak stays at high-water mark.
     charge.release();
     r2.release();
-    const s5 = led.snapshot();
-    try std.testing.expectEqual(@as(u64, 0), s5.reserved);
-    try std.testing.expectEqual(@as(u64, 0), s5.active);
-    try std.testing.expectEqual(@as(u64, 14336), s5.peak);
+    try std.testing.expectEqual(@as(u64, 0), led.snapshot().reserved);
 }
 
 test "Slice B Track B (#306): wrapHostRange .exact checks maxBufferBytes without requiring pageSize" {
