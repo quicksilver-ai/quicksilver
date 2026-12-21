@@ -238,6 +238,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/zig/p
+          key: test-zig-p
       - run: echo ok
 YAML
 expect_pass "C04p job-level reusable workflow and allowlisted actions pass" "$TMP/good-reusable"
@@ -1228,6 +1231,87 @@ if [ "$rc_p5i" -ne 0 ] && grep -Fq 'fallback label "linux-only-label" is not an 
 else
   fail "P5i Linux runner-label must not admit macOS lane" "rc=$rc_p5i out=$out_p5i"
 fi
+
+# ── C05 (#624 / #973): actions/cache must never cache Zig build/run results (.zig-cache, o/, whole Zig cache) ──
+make_c05_case() {
+  local name="$1"
+  local path_block="$2"
+  local d="$TMP/c05-${name}/github"
+  mkdir -p "$d/workflows"
+  cat > "$d/workflows/w.yml" <<YAML
+name: C05-${name}
+on: push
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache step
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+${path_block}
+          key: test-key
+YAML
+  printf '%s' "$d"
+}
+
+d_c05a="$(make_c05_case dot-zig-cache '          path: .zig-cache')"
+expect_fail_msg "C05a .zig-cache refused in actions/cache" "$d_c05a" \
+  "$d_c05a/workflows/w.yml: jobs.build.steps[Cache step].with.path: must not cache Zig build/run artifacts"
+
+d_c05b="$(make_c05_case pkg-zig-cache '          path: |
+            ~/.cache/zig/p
+            packages/fsopen/.zig-cache')"
+expect_fail_msg "C05b packages/fsopen/.zig-cache refused in actions/cache" "$d_c05b" \
+  "$d_c05b/workflows/w.yml: jobs.build.steps[Cache step].with.path: must not cache Zig build/run artifacts"
+
+d_c05c="$(make_c05_case zig-o '          path: ~/.cache/zig/o')"
+expect_fail_msg "C05c ~/.cache/zig/o refused in actions/cache" "$d_c05c" \
+  "$d_c05c/workflows/w.yml: jobs.build.steps[Cache step].with.path: must not cache Zig build/run artifacts"
+
+d_c05d="$(make_c05_case zig-o-slash '          path: ~/.cache/zig/o/')"
+expect_fail_msg "C05d ~/.cache/zig/o/ refused in actions/cache" "$d_c05d" \
+  "$d_c05d/workflows/w.yml: jobs.build.steps[Cache step].with.path: must not cache Zig build/run artifacts"
+
+d_c05e="$(make_c05_case bare-o '          path: o/')"
+expect_fail_msg "C05e bare o/ refused in actions/cache" "$d_c05e" \
+  "$d_c05e/workflows/w.yml: jobs.build.steps[Cache step].with.path: must not cache Zig build/run artifacts"
+
+d_c05f="$(make_c05_case whole-zig-cache '          path: ~/.cache/zig')"
+expect_fail_msg "C05f whole ~/.cache/zig refused in actions/cache (must be .../p)" "$d_c05f" \
+  "$d_c05f/workflows/w.yml: jobs.build.steps[Cache step].with.path: must not cache Zig build/run artifacts"
+
+d_c05g="$(make_c05_case whole-global-env '          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}')"
+expect_fail_msg "C05g whole ZIG_GLOBAL_CACHE_DIR refused in actions/cache" "$d_c05g" \
+  "$d_c05g/workflows/w.yml: jobs.build.steps[Cache step].with.path: must not cache Zig build/run artifacts"
+
+d_c05h="$(make_c05_case zig-glob '          path: ~/.cache/zig/*')"
+expect_fail_msg "C05h ~/.cache/zig/* wildcard refused in actions/cache" "$d_c05h" \
+  "$d_c05h/workflows/w.yml: jobs.build.steps[Cache step].with.path: must not cache Zig build/run artifacts"
+
+d_c05i="$(make_c05_case parent-sweep '          path: ~/.cache')"
+expect_fail_msg "C05i broad ~/.cache parent dir refused in actions/cache" "$d_c05i" \
+  "$d_c05i/workflows/w.yml: jobs.build.steps[Cache step].with.path: must not cache Zig build/run artifacts"
+
+d_c05i2="$(make_c05_case dot-sweep '          path: .')"
+expect_fail_msg "C05i2 repo root '.' refused in actions/cache" "$d_c05i2" \
+  "$d_c05i2/workflows/w.yml: jobs.build.steps[Cache step].with.path: must not cache Zig build/run artifacts"
+
+d_c05j="$(make_c05_case zig-out '          path: zig-out')"
+expect_fail_msg "C05j zig-out refused in actions/cache" "$d_c05j" \
+  "$d_c05j/workflows/w.yml: jobs.build.steps[Cache step].with.path: must not cache Zig build/run artifacts"
+
+d_c05k="$(make_c05_case missing-path '          restore-keys: k-')"
+expect_fail_msg "C05k actions/cache without with.path refused" "$d_c05k" \
+  "$d_c05k/workflows/w.yml: jobs.build.steps[Cache step].with.path: must be a non-empty string"
+
+d_c05_ok="$(make_c05_case downloads-and-p '          path: |
+            ${{ steps.linux-pins.outputs.zig_cache_dir }}
+            ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
+            ~/.cache/zig/p')"
+expect_pass "C05_ok pinned downloads and ZIG_GLOBAL_CACHE_DIR/p pass" "$d_c05_ok"
 
 echo "VL-D C04 checks: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

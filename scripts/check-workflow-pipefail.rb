@@ -215,6 +215,49 @@ def check_uses(file, key_path, value, level, names, errs)
   errs << "#{file}: #{key_path}.uses: not an allowlisted uses (got #{value.inspect})"
 end
 
+CACHE_ACTION_RE = /\Aactions\/cache(?:\/(?:restore|save))?@/
+BROAD_CACHE_ROOTS = %w[
+  . .. ~ $HOME ${HOME} ~/.cache $HOME/.cache ${HOME}/.cache * **
+].freeze
+
+# Enforces the #624 / #973 rule: CI caches may store downloads (pinned archives and
+# ZIG_GLOBAL_CACHE_DIR/p) only — never Zig build or run result directories (.zig-cache,
+# zig-out, o/, or the whole Zig cache root).
+def check_cache_paths(file, key_path, step, errs)
+  uses = step["uses"]
+  return unless uses.is_a?(String) && CACHE_ACTION_RE.match?(uses)
+  with_map = step["with"]
+  path_val = with_map.is_a?(Hash) ? with_map["path"] : nil
+  unless path_val.is_a?(String) && !path_val.strip.empty?
+    errs << "#{file}: #{key_path}.with.path: must be a non-empty string for actions/cache"
+    return
+  end
+  entries = path_val.lines.map(&:strip).reject { |l| l.empty? || l.start_with?("!") }
+  if entries.empty?
+    errs << "#{file}: #{key_path}.with.path: must list at least one cache path"
+    return
+  end
+  entries.each do |raw|
+    norm = raw.tr("\\", "/").sub(%r{/+\z}, "")
+    segs = norm.split("/").reject(&:empty?)
+    if segs.empty? || BROAD_CACHE_ROOTS.include?(norm) ||
+       norm.match?(/\A\$\{\{\s*env\.HOME\s*\}\}(?:\/\.cache)?\z/) ||
+       segs.include?("..")
+      errs << "#{file}: #{key_path}.with.path: must not cache Zig build/run artifacts or broad root (#{raw.inspect})"
+      next
+    end
+    if segs.any? { |s| s.match?(/zig-cache/i) || s == "zig-out" || s == "o" }
+      errs << "#{file}: #{key_path}.with.path: must not cache Zig build/run artifacts (#{raw.inspect})"
+      next
+    end
+    is_zig_cache_root = norm.match?(/ZIG_(?:GLOBAL|LOCAL)_CACHE_DIR/i) ||
+                        (segs.include?("zig") && segs.any? { |s| s == ".cache" || s == "cache" })
+    if is_zig_cache_root && segs.last != "p"
+      errs << "#{file}: #{key_path}.with.path: must not cache Zig build/run artifacts — only ZIG_GLOBAL_CACHE_DIR/p package downloads are allowed (#{raw.inspect})"
+    end
+  end
+end
+
 def check_mapping_keys(file, key_path, value, allowed, errs)
   return unless value.is_a?(Hash)
   (value.keys.map(&:to_s) - allowed).sort.each do |k|
@@ -473,6 +516,7 @@ def check_workflow(file, doc, names, pins, errs)
         sp = "#{jp}.steps[#{label}]"
         check_env_map(file, sp, step["env"], errs) if step.key?("env")
         check_uses(file, sp, step["uses"], :step, names, errs) if step.key?("uses")
+        check_cache_paths(file, sp, step, errs) if step.key?("uses")
         if step.key?("run")
           check_step_shell(file, sp, step, job_run, wf_run, jp, errs)
           check_fetch_pinned_calls(file, sp, step["run"], job_host, pins, errs)
