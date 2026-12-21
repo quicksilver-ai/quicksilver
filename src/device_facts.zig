@@ -25,9 +25,6 @@ pub const ReclaimFn = *const fn (ctx: ?*anyopaque, needed_bytes: u64) void;
 pub const LedgerSnapshot = struct {
     budget: u64 = 0,
     reserved: u64 = 0,
-    active: u64 = 0,
-    cached: u64 = 0,
-    peak: u64 = 0,
 };
 
 /// Charge transferred from a `Reservation` onto an individual `Buffer` (`Buffer.allocCovered`).
@@ -83,9 +80,6 @@ pub const MemoryLedger = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     budget: u64 = 0,
     reserved: u64 = 0,
-    active: u64 = 0,
-    cached: u64 = 0,
-    peak: u64 = 0,
     reclaim_fn: ?ReclaimFn = null,
     reclaim_ctx: ?*anyopaque = null,
 
@@ -110,9 +104,6 @@ pub const MemoryLedger = struct {
         return .{
             .budget = self.budget,
             .reserved = self.reserved,
-            .active = self.active,
-            .cached = self.cached,
-            .peak = self.peak,
         };
     }
 

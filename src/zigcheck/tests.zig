@@ -6171,9 +6171,10 @@ test "PS-1..PS-6 (#306 Slice B): page-size, align-only page_size_min, wrap/alloc
         }
     }
 
-    // PS-3: APPLE_PAGE_SIZE forbidden outside types.zig (and legacy computePageBounds allow).
+    // PS-3: APPLE_PAGE_SIZE forbidden everywhere outside types.zig (zero legacy allow entries).
     {
         var ps3 = findLiveRow("PS-3") orelse return error.MissingPs3Row;
+        try std.testing.expectEqual(@as(usize, 0), ps3.allow.len);
         ps3.owners = &.{};
         ps3.allow = &.{};
         const single = [_]zc.Row{ps3};
@@ -6182,6 +6183,14 @@ test "PS-1..PS-6 (#306 Slice B): page-size, align-only page_size_min, wrap/alloc
         var r_bad = try zc.checkSource(a, "src/bad_apple_page.zig", bad, &single, NO_ALLOW);
         defer r_bad.deinit(a);
         try std.testing.expect(hasFindingId(&r_bad, "PS-3"));
+    }
+
+    // PS-4: bufferWrapHostNoCopy has zero mlx.zig allow entries (managed payload routes through wrapHostRange).
+    {
+        const ps4 = findLiveRow("PS-4") orelse return error.MissingPs4Row;
+        for (ps4.allow) |entry| {
+            try std.testing.expect(!std.mem.eql(u8, entry.site.path, "src/mlx_compat/mlx.zig"));
+        }
     }
 
     // PS-6: join-key prefix literals forbidden outside packages/quickdevice/src/probe.zig.

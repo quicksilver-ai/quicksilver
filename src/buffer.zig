@@ -24,13 +24,13 @@ pub const WrapMode = enum {
     exact,
 };
 
-const PageBounds = struct {
+pub const PageBounds = struct {
     base: usize,
     off: usize,
     len: usize,
 };
 
-fn computePageBoundsWithPage(
+pub fn computePageBoundsWithPage(
     ptr_addr: usize,
     nbytes: usize,
     page: usize,
@@ -45,20 +45,22 @@ fn computePageBoundsWithPage(
 
 /// Single-owner host-range zero-copy wrapper (I-2).
 /// Rounds to the joined device's exact host page size in `.round_out` mode, refuses unknown
-/// `page_size` or `max_buffer_bytes` (D5), and refuses spans exceeding `max_buffer_bytes`
-/// before calling `dev.vt.bufferWrapHostNoCopy`.
+/// `page_size` (in `.round_out`) or `max_buffer_bytes` (in both modes, D5), and refuses spans
+/// exceeding `max_buffer_bytes` before calling `dev.vt.bufferWrapHostNoCopy`.
 pub fn wrapHostRange(
     dev: device.Device,
     data_ptr: *const anyopaque,
     nbytes: usize,
     mode: WrapMode,
 ) Error!WrappedView {
-    const page = try dev.pageSize();
     const max_buf = try dev.maxBufferBytes();
     const ptr_addr = @intFromPtr(data_ptr);
     const eff_len = @max(nbytes, 1);
     const bounds: PageBounds = switch (mode) {
-        .round_out => computePageBoundsWithPage(ptr_addr, eff_len, page) orelse return Error.InvalidShape,
+        .round_out => blk: {
+            const page = try dev.pageSize();
+            break :blk computePageBoundsWithPage(ptr_addr, eff_len, page) orelse return Error.InvalidShape;
+        },
         .exact => .{ .base = ptr_addr, .off = 0, .len = eff_len },
     };
     if (bounds.len > max_buf) return Error.BufferWrapFailed;
@@ -426,14 +428,6 @@ pub const WrapCache = struct {
         self.retired.deinit(self.allocator);
         _ = std.c.pthread_mutex_unlock(&self.mu);
         _ = std.c.pthread_mutex_destroy(&self.mu);
-    }
-
-    /// Legacy 16 KiB helper kept only for the MLX client-wrap path until Slice C.
-    pub fn computePageBounds(ptr_addr: usize, nbytes: usize) struct { base: usize, off: usize, len: usize } {
-        const base = types.alignDown(ptr_addr, types.APPLE_PAGE_SIZE);
-        const off = ptr_addr - base;
-        const end = types.alignUp(ptr_addr + @max(nbytes, 1), types.APPLE_PAGE_SIZE);
-        return .{ .base = base, .off = off, .len = end - base };
     }
 
     fn rebuildPrefixMaxLocked(self: *WrapCache, from: usize) void {

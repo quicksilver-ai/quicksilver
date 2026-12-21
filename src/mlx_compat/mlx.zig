@@ -4696,10 +4696,10 @@ pub fn mlx_array_new_data_managed_payload(
     const rt = getRuntime() catch return .{ .ctx = null };
     const ctx = &rt.ctx;
     var t = ext.Tensor.initContiguous(null, 0, @ptrCast(dp), dims[0..nd], dt) catch return .{ .ctx = null };
-    const bounds = ext.WrapCache.computePageBounds(@intFromPtr(dp), t.nbytes());
-    const raw = ctx.dev.vt.bufferWrapHostNoCopy(ctx.dev.raw, @ptrFromInt(bounds.base), bounds.len) catch return .{ .ctx = null };
+    const view = root.buffer.wrapHostRange(ctx.dev, dp, t.nbytes(), .round_out) catch return .{ .ctx = null };
+    const raw = view.mtl_buf;
     t.mtl_buf = raw;
-    t.byte_offset = bounds.off;
+    t.byte_offset = view.byte_offset;
 
     const box = std.heap.c_allocator.create(ArrayBox) catch {
         ctx.dev.vt.bufferRelease(raw);
