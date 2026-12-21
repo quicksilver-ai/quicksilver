@@ -13,55 +13,78 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
 
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
 
-    const shape_tbl = [_]c_int{ 16, 64 };
-    var tbl_data: [16 * 64]u16 = undefined;
-    for (&tbl_data, 0..) |*v, i| v.* = ext.f32ToBf16(@as(f32, @floatFromInt((i % 19) + 1)) * 0.25);
-    const tbl = m.mlx_array_new_data(@ptrCast(&tbl_data), &shape_tbl, 2, .bfloat16);
-    defer _ = m.mlx_array_free(tbl);
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x5d9a_4101 });
+    defer case.deinit();
 
-    const id_vals = [_]i32{ 3, 7, 1, 15 };
-    const shape_ids = [_]c_int{4};
-    const ids = m.mlx_array_new_data(@ptrCast(&id_vals), &shape_ids, 1, .int32);
-    defer _ = m.mlx_array_free(ids);
+    // Distinct non-unit dims; H=64 hits vectorized `qs_rms_norm_bf16` (lines 79-82).
+    const d = try case.dims(.{ .V = 16, .N = 5, .H = 64 });
+    const N: usize = @intCast(d.N);
+    const H: usize = @intCast(d.H);
+    const eps: f32 = 1e-6;
 
-    var w_data: [64]u16 = undefined;
-    for (&w_data) |*v| v.* = ext.f32ToBf16(1.0);
-    const shape_w = [_]c_int{64};
-    const w = m.mlx_array_new_data(@ptrCast(&w_data), &shape_w, 1, .bfloat16);
-    defer _ = m.mlx_array_free(w);
+    const tbl = try case.mlxInput("tbl", .bfloat16, &.{ d.V, d.H }, .{ .layout = .packed_no_contract });
+    const ids_op = try case.indices("ids", &.{d.N}, .{ .lo = 0, .hi = d.V, .layout = .packed_no_contract });
+    const ids_l = try ids_op.logical(i32);
+    const ids = try case.mlxInput("ids_mlx", .int32, &.{d.N}, .{ .layout = .packed_no_contract, .set = .{ .literal_i32 = ids_l } });
+    // Non-uniform seeded weights (pins `w0`/`w1` multiply in `qs_rms_norm_bf16` at :81/:82)
+    // and distinct `bias` (pins `b0` read in `qs_add_bf16` instead of `a + a`).
+    const w = try case.mlxInput("w", .bfloat16, &.{d.H}, .{ .layout = .packed_no_contract });
+    const bias = try case.mlxInput("bias", .bfloat16, &.{ d.N, d.H }, .{ .layout = .packed_no_contract });
 
     // Eager drop-in mlx_* call chain: take_axis -> fast_rms_norm -> add
     var emb = m.mlx_array_new();
     defer _ = m.mlx_array_free(emb);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&emb, tbl, ids, 0, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&emb, tbl.mlx_arr.?, ids.mlx_arr.?, 0, s));
 
     var normed = m.mlx_array_new();
     defer _ = m.mlx_array_free(normed);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&normed, emb, w, 1e-6, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&normed, emb, w.mlx_arr.?, eps, s));
 
-    var doubled = m.mlx_array_new();
-    defer _ = m.mlx_array_free(doubled);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&doubled, normed, normed, s));
+    var added = m.mlx_array_new();
+    defer _ = m.mlx_array_free(added);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&added, normed, bias.mlx_arr.?, s));
 
+    // Full independent host reference checks for every stage (take_axis, rms_norm, add).
+    const tbl_l = try tbl.logical(u16);
+    const w_l = try w.logical(u16);
+    const bias_l = try bias.logical(u16);
+    const e_ptr = m.mlx_array_data_bfloat16(emb).?;
     const n_ptr = m.mlx_array_data_bfloat16(normed).?;
-    const d_ptr = m.mlx_array_data_bfloat16(doubled).?;
-    for (0..4 * 64) |i| {
-        const nv = ext.bf16ToF32(n_ptr[i]);
-        const dv = ext.bf16ToF32(d_ptr[i]);
-        try std.testing.expectApproxEqAbs(nv * 2.0, dv, 0.05);
+    const a_ptr = m.mlx_array_data_bfloat16(added).?;
+
+    for (0..N) |n| {
+        const uid: usize = @intCast(ids_l[n]);
+        var sum_sq: f64 = 0.0;
+        for (0..H) |h| {
+            const want_e = tbl_l[uid * H + h];
+            try std.testing.expectEqual(want_e, e_ptr[n * H + h]);
+            const fv: f64 = ext.bf16ToF32(want_e);
+            sum_sq += fv * fv;
+        }
+        const inv_rms: f64 = 1.0 / @sqrt(sum_sq / @as(f64, @floatFromInt(H)) + @as(f64, eps));
+        for (0..H) |h| {
+            const idx = n * H + h;
+            const ref_n_f: f64 = @as(f64, ext.bf16ToF32(tbl_l[uid * H + h])) * inv_rms * @as(f64, ext.bf16ToF32(w_l[h]));
+            const got_n_f: f32 = ext.bf16ToF32(n_ptr[idx]);
+            const tol_n: f32 = test_operands.rmsNormFloor(H, ref_n_f) + test_operands.BF16_2ULP_REL * @as(f32, @floatCast(@abs(ref_n_f)));
+            try std.testing.expect(@abs(got_n_f - @as(f32, @floatCast(ref_n_f))) <= tol_n);
+
+            const want_add = ext.f32ToBf16(got_n_f + ext.bf16ToF32(bias_l[idx]));
+            try std.testing.expectEqual(want_add, a_ptr[idx]);
+        }
     }
 
     // Record-only ReplayGraph capture (`live XOR recording`), then explicit replay vs direct execution!
-    const ctx = try m.getContext();
-    var arena = try ctx.createArena(4 * 1024 * 1024);
-    defer arena.deinit();
+    var scratch = try case.stepScratch(4 * 1024 * 1024);
+    defer scratch.deinit();
     var graph = ext.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
 
     var rec_enc: ext.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
     try rec_enc.attachRecorder(&graph);
-    var sess: m.ActiveSession = .{ .ctx = ctx, .arena = &arena, .enc = &rec_enc, .record_only = true };
+    var sess: m.ActiveSession = .{ .ctx = ctx, .arena = &scratch, .enc = &rec_enc, .record_only = true };
     const prev = m.beginSession(&sess);
     var s_emb = m.mlx_array_new();
     defer _ = m.mlx_array_free(s_emb);
@@ -71,9 +94,9 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
     defer _ = m.mlx_array_free(s_out);
     {
         defer m.endSession(prev);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&s_emb, tbl, ids, 0, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&s_norm, s_emb, w, 1e-6, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&s_out, s_norm, s_norm, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_take_axis(&s_emb, tbl.mlx_arr.?, ids.mlx_arr.?, 0, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_rms_norm(&s_norm, s_emb, w.mlx_arr.?, eps, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&s_out, s_norm, bias.mlx_arr.?, s));
     }
     rec_enc.end();
 
@@ -95,7 +118,8 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
     _ = try cb.commitAndWait();
 
     const so_ptr = m.mlx_array_data_bfloat16(s_out).?;
-    try std.testing.expectEqualSlices(u16, d_ptr[0 .. 4 * 64], so_ptr[0 .. 4 * 64]);
+    try std.testing.expectEqualSlices(u16, a_ptr[0 .. N * H], so_ptr[0 .. N * H]);
+    try case.finish();
 }
 
 /// Runs `call` and checks that it fails closed: rc -1 and a recorded diagnostic.
