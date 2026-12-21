@@ -116,6 +116,12 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
         .reason = "attention softmax exp2 only",
     },
     .{
+        .rel_path = "packages/groups/gather/mlx/backend/metal/kernels/bf16_math.h",
+        .sincos_calls = 4,
+        .exp2_calls = 1,
+        .reason = "vendored stock MLX 0.33.0 MIT header (included by bf16.h; unused by affine_gather_qmm_rhs_nax)",
+    },
+    .{
         .rel_path = "packages/groups/attn/kernels/bf16/attn_dense_nax_bf16.metal",
         .sincos_calls = 0,
         .exp2_calls = 1,

@@ -26,6 +26,7 @@ const root = @import("../root.zig");
 const kg_elem = @import("quickgroup_elem");
 pub const dtype_rules = @import("dtype_rules.zig");
 pub const array_format = @import("array_format.zig");
+pub const stock_route = @import("stock_route.zig");
 
 // ── Exact `mlx-c` ABI Types (matching `include/mlx/c/*.h`) ───────────────────
 
@@ -9700,6 +9701,7 @@ const QuantDims = struct {
     n_dim: i32,
     /// w.shape[0] for gather_qmm, 1 otherwise.
     e_len: u32,
+    e_dim: i32,
     /// Product of x.shape[:-1] for quantized_matmul and gather_qmm, 0 otherwise.
     x_rows: u32,
     x_rows_dim: i32,
@@ -9717,6 +9719,7 @@ const QuantDims = struct {
     fn expertRows(qd: QuantDims, experts: u32) QuantDims {
         var d = qd;
         d.e_len = experts;
+        d.e_dim = @intCast(experts);
         d.w_rows = experts * qd.n_len;
         return d;
     }
@@ -9790,6 +9793,7 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
         .n_len = @intCast(rows),
         .n_dim = rows,
         .e_len = 1,
+        .e_dim = 1,
         .x_rows = 0,
         .x_rows_dim = 0,
         .compute_dtype = .float32,
@@ -9823,6 +9827,7 @@ fn quantAdmit(a: QuantArgs) ?QuantDims {
     qd.n_len = @intCast(qd.n_dim);
     if (a.op == .gather_qmm) {
         if (wt.shape[0] == 0) return quantRefuse(a.op, "w.shape[0] must be positive");
+        qd.e_dim = wt.shape[0];
         qd.e_len = @intCast(wt.shape[0]);
     }
     const xb = optionalBox(a.x) orelse return quantRefuse(a.op, "x is missing");
@@ -10995,7 +11000,8 @@ pub fn mlx_gather_qmm(
     if (boxFromArr(global_scale)) |gs_box| {
         if (gs_box.storage != .empty) return failErr("mlx_gather_qmm: global_scale is unsupported");
     }
-    _ = sorted_indices;
+    const has_lhs_idx = optionalBox(lhs_indices) != null;
+    const has_rhs_idx = optionalBox(rhs_indices) != null;
     const qd = quantAdmit(.{
         .op = .gather_qmm,
         .x = x,
@@ -11006,7 +11012,7 @@ pub fn mlx_gather_qmm(
         .bits = bits,
         .mode = mode,
         .transpose = transpose_w,
-        .has_indices = optionalBox(lhs_indices) != null or optionalBox(rhs_indices) != null,
+        .has_indices = has_lhs_idx or has_rhs_idx,
     }) orelse return -1;
 
     const xb_c = ensureContiguousBox(boxFromArr(x).?) catch return -1;
@@ -11043,6 +11049,110 @@ pub fn mlx_gather_qmm(
     defer bb_c.release();
     const bb = castBox(bb_c, .bfloat16) catch return -1;
     defer bb.release();
+
+    // Route-class slice 3 (#579): single route owner selects stock MLX 0.33.0's grouped
+    // `affine_gather_qmm_rhs_nax` for sorted bf16 affine gather_qmm when stock's condition holds.
+    if (gi.count > 0 and qd.n_len > 0) {
+        if (stock_route.FloatDType.fromDType(qd.out_dtype)) |fdt| {
+            const rt = getRuntime() catch return -1;
+            const route = stock_route.routeGatherQmm(.{
+                .mode = .affine,
+                .dtype = fdt,
+                .bits = @intCast(qd.bits),
+                .group_size = @intCast(qd.group_size),
+                .transpose = transpose_w,
+                .m = xb.tensor.shape[xb.tensor.ndim - 2],
+                .b = @intCast(gi.count),
+                .e = qd.e_dim,
+                .n = qd.n_dim,
+                .k = qd.k_dim,
+                .sorted_indices = sorted_indices,
+                .has_lhs_indices = has_lhs_idx,
+                .has_rhs_indices = has_rhs_idx,
+                .supports_nax = rt.ctx.dev.info.supportsNax(),
+            });
+            switch (route) {
+                .rhs_nax => |plan| {
+                    // quantized.cpp:2139-2150: broadcast x with rhs_indices when batch counts differ.
+                    // Deliberate divergence from stock quantized.cpp:2766 (which passes pre-broadcast
+                    // M = x.size()/K and leaves remaining rows unwritten): we compute all B rows and
+                    // select bm from B/E — do not change this branch to reproduce stock's partial write.
+                    const x_rc = if (qd.x_rows == gi.count) blk_x: {
+                        xb.retain();
+                        break :blk_x xb;
+                    } else blk_x: {
+                        var bcast_x: [ext.types.MAX_DIMS]c_int = @splat(0);
+                        for (0..gi.ndim) |i| bcast_x[i] = @intCast(gi.shape[i]);
+                        bcast_x[gi.ndim] = xb.tensor.shape[xb.tensor.ndim - 2];
+                        bcast_x[gi.ndim + 1] = qd.k_dim;
+                        var xv = mlx_array_new();
+                        defer _ = mlx_array_free(xv);
+                        if (mlx_broadcast_to(&xv, arrFromBox(xb), &bcast_x, gi.ndim + 2, s) != 0) return -1;
+                        const xvb = boxFromArr(xv) orelse return -1;
+                        break :blk_x ensureContiguousBox(xvb) catch return -1;
+                    };
+                    defer x_rc.release();
+
+                    const rhs_u32 = castBox(gi.rhs, .uint32) catch return -1;
+                    defer rhs_u32.release();
+
+                    const m_rows: i32 = @intCast(gi.count);
+                    const e_dim: i32 = qd.e_dim;
+                    const offset_dims = [_]i32{e_dim};
+                    const Runner = struct {
+                        fn run(
+                            ctx: *root.Context,
+                            enc: *ext.Encoder,
+                            outs: []const *ArrayBox,
+                            pl: stock_route.RhsNaxPlan,
+                            xt: ext.Tensor,
+                            wt_: ext.Tensor,
+                            st: ext.Tensor,
+                            bt: ext.Tensor,
+                            idx: ext.Tensor,
+                            m_r: i32,
+                            n_d: i32,
+                            k_d: i32,
+                            e_d: i32,
+                        ) ext.Error!void {
+                            try stock_route.encodeGatherQmmRhsNax(
+                                ctx,
+                                enc,
+                                pl,
+                                xt,
+                                wt_,
+                                st,
+                                bt,
+                                idx,
+                                outs[0].tensor,
+                                outs[1].tensor,
+                                m_r,
+                                n_d,
+                                k_d,
+                                e_d,
+                            );
+                        }
+                    };
+                    const outs = encodeOpAllocN(
+                        2,
+                        &.{ x_rc, wb, sb, bb, rhs_u32 },
+                        .{
+                            .{ .dims = &offset_dims, .dt = .int32 },
+                            .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype },
+                        },
+                        Runner.run,
+                        .{ plan, x_rc.tensor, wb.tensor, sb.tensor, bb.tensor, rhs_u32.tensor, m_rows, qd.n_dim, qd.k_dim, e_dim },
+                    ) catch return -1;
+                    outs[0].release();
+                    defer outs[1].release();
+                    assignRetained(res, outs[1]);
+                    return 0;
+                },
+                .legacy_fallback => {},
+            }
+        }
+    }
+
     const out = QuantKernel.gatherQmm(qd, gi, xb, wb, sb, bb, .{ .dims = out_dims[0 .. gi.ndim + 2], .dt = qd.out_dtype }) catch return -1;
     defer out.release();
     assignRetained(res, out);

@@ -87,6 +87,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .source = .{ .exempt = "kernel group graph/codegen package; no Zig/C package semver constant" },
     },
     .{
+        .manifest_rel = "packages/groups/gather/quickpack.yaml",
+        .source = .{ .exempt = "Metal gather kernel group package; no Zig/C package semver constant" },
+    },
+    .{
         .manifest_rel = "packages/groups/llm/quickpack.yaml",
         .source = .{ .exempt = "portable qs.llm kernel group package; no Zig/C package semver constant" },
     },
