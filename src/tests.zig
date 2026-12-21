@@ -9594,10 +9594,24 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         try std.testing.expect(graph.cmds.items[2].barrier_before);
     }
 
-    // Direction D (live patch alias guard): if a compiled graph captured two disjoint patch inputs
-    // (one written, one read) and replay is later called with two live patch tensors over
-    // overlapping host spans (even with distinct GPU handles), `hasUnmodeledPatchAlias` returns true.
+    // Direction D (live patch alias guard + B2/B4 replayWithMode refusal):
+    // Capture 3 patch inputs (`in_count = 3`: slot 0 written, slot 1 read, slot 2 unused trailing).
+    // Replaying with a short `patch_tensors` slice (`len = 2 < n_in = 3`) MUST still catch live
+    // patch aliasing in BOTH `hasUnmodeledPatchAlias` and `replayWithMode`:
+    // - `.scheduled` refuses any unmodeled alias (same handle or overlapping host range), killing
+    //   the `replay.zig` `.scheduled` gate mutant.
+    // - On `.metal`, `.every_cmd` STILL refuses two distinct handles over overlapping host ranges
+    //   with a write (even with short `patch_tensors`), killing the `.metal` gate mutant + B2.
     {
+        // Also directly pin `HostByteRange.overlaps` half-open boundary (`<` vs `<=` mutant).
+        const r_a: qs.types.HostByteRange = .{ .lo = 0, .hi = 4096 };
+        const r_touch: qs.types.HostByteRange = .{ .lo = 4096, .hi = 5120 };
+        const r_ov: qs.types.HostByteRange = .{ .lo = 4095, .hi = 5120 };
+        try std.testing.expect(!r_a.overlaps(r_touch));
+        try std.testing.expect(!r_touch.overlaps(r_a));
+        try std.testing.expect(r_a.overlaps(r_ov));
+        try std.testing.expect(r_ov.overlaps(r_a));
+
         var graph = qs.ReplayGraph.init(std.testing.allocator);
         defer graph.deinit();
         var enc: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
@@ -9620,13 +9634,92 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         try enc.setTensor(out1, 1);
         try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
 
-        const patch_bufs = [_]?*anyopaque{ h_whole, h_disjoint };
-        var sched = try graph.scheduleConcurrentGraphWithPatchBufs(&allocs, cap_raw, 2, &patch_bufs, true);
+        // `in_count = 3` (trailing slot 2 unused) to test short `patch_tensors.len < n_in`.
+        const patch_bufs = [_]?*anyopaque{ h_whole, h_disjoint, null };
+        var sched = try graph.scheduleConcurrentGraphWithPatchBufs(&allocs, cap_raw, 3, &patch_bufs, true);
         defer sched.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u32, 1), sched.n_waves);
 
+        var sink_cuda = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink_cuda.deinit();
+        var live_cuda: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
+        try live_cuda.attachRecorder(&sink_cuda);
+        // Disjoint live inputs (short slice len=2 < n_in=3) -> allowed and replays cleanly.
         try std.testing.expect(!graph.hasUnmodeledPatchAlias(&.{ t_whole, t_disjoint }));
+        try graph.replayWithMode(&live_cuda, &.{ t_whole, t_disjoint }, .scheduled);
+        try std.testing.expectEqual(@as(usize, 2), sink_cuda.cmdCount());
+
+        // Live alias via overlapping host spans (short slice len=2 < n_in=3) -> refused in `.scheduled`.
+        sink_cuda.clear();
         try std.testing.expect(graph.hasUnmodeledPatchAlias(&.{ t_whole, t_slice }));
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_cuda, &.{ t_whole, t_slice }, .scheduled),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_cuda.cmdCount());
+        // Same-handle live alias (same `h_whole` passed to both slots) -> refused in `.scheduled`,
+        // allowed in `.every_cmd` fallback.
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_cuda, &.{ t_whole, t_whole }, .scheduled),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_cuda.cmdCount());
+        try graph.replayWithMode(&live_cuda, &.{ t_whole, t_whole }, .every_cmd);
+        try std.testing.expectEqual(@as(usize, 2), sink_cuda.cmdCount());
+    }
+    {
+        // Metal `.every_cmd` live dual-handle patch alias with short `patch_tensors` (slot 2 omitted)
+        // MUST return `Error.UnsupportedOperation` (kills B2 + `:472` Metal gate mutant).
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        var p0_cap = t_whole;
+        p0_cap.patch_id = 0;
+        var p1_cap = t_disjoint;
+        p1_cap.patch_id = 1;
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensor(p0_cap, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensorReadOnly(p1_cap, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        const patch_bufs = [_]?*anyopaque{ h_whole, h_disjoint, null };
+        var sched = try graph.scheduleConcurrentGraphWithPatchBufs(&allocs, cap_raw, 3, &patch_bufs, true);
+        defer sched.deinit(std.testing.allocator);
+
+        var sink_metal = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink_metal.deinit();
+        var live_metal: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try live_metal.attachRecorder(&sink_metal);
+        // Control: disjoint live inputs on Metal replay cleanly.
+        try graph.replayWithMode(&live_metal, &.{ t_whole, t_disjoint }, .scheduled);
+        try std.testing.expectEqual(@as(usize, 2), sink_metal.cmdCount());
+        // Same-handle live alias on Metal: `.scheduled` refuses, `.every_cmd` succeeds (1 handle).
+        sink_metal.clear();
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_metal, &.{ t_whole, t_whole }, .scheduled),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
+        try graph.replayWithMode(&live_metal, &.{ t_whole, t_whole }, .every_cmd);
+        try std.testing.expectEqual(@as(usize, 2), sink_metal.cmdCount());
+        // Dual-handle mutable host-range alias on Metal with short slice (`len=2 < n_in=3`):
+        // MUST refuse even in `.every_cmd` mode!
+        sink_metal.clear();
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_metal, &.{ t_whole, t_slice }, .every_cmd),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
     }
 
     // Direction E (Option X Metal refusal): on `.metal`, two distinct `mtl_buf` handles over
@@ -9773,41 +9866,47 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
         .env = try qs.config.snapshot(),
     };
 
-    const TOTAL: usize = 64 * 1024;
-    const SLICE_OFF: usize = 16 * 1024;
-    const SLICE_LEN: usize = 16 * 1024;
+    const PG: usize = qs.types.APPLE_PAGE_SIZE;
+    const TOTAL: usize = 4 * PG;
+    const SLICE_OFF: usize = PG;
+    const SLICE_LEN: usize = PG;
     const buf_a = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL);
     defer std.testing.allocator.free(buf_a);
     const buf_b = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL);
     defer std.testing.allocator.free(buf_b);
+    const buf_c = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL);
+    defer std.testing.allocator.free(buf_c);
 
-    // 1. Whole wrapped first -> inner slice reuses exact same handle with `byte_offset = SLICE_OFF`.
+    // 1. Whole wrapped first -> inner slice AND tail slice hitting exact `page_end` (`>=` vs `>`
+    //    mutant) reuse exact same handle with `byte_offset`.
     const v_whole = try wraps.wrapExternal(dev, buf_a.ptr, TOTAL);
     const v_slice = try wraps.wrapExternal(dev, buf_a.ptr + SLICE_OFF, SLICE_LEN);
+    const v_tail = try wraps.wrapExternal(dev, buf_a.ptr + 3 * PG, PG);
     try std.testing.expectEqual(@as(usize, 1), FakeWrap.wrap_calls);
     try std.testing.expectEqual(v_whole.mtl_buf, v_slice.mtl_buf);
     try std.testing.expectEqual(SLICE_OFF, v_slice.byte_offset);
+    try std.testing.expectEqual(v_whole.mtl_buf, v_tail.mtl_buf);
+    try std.testing.expectEqual(3 * PG, v_tail.byte_offset);
     try std.testing.expectEqual(@as(usize, 1), wraps.count());
 
     const hit_slice = wraps.lookupExternal(buf_a.ptr + SLICE_OFF + 128, 1024) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(v_whole.mtl_buf, hit_slice.mtl_buf);
     try std.testing.expectEqual(SLICE_OFF + 128, hit_slice.byte_offset);
+    const hit_tail = wraps.lookupExternal(buf_a.ptr + 3 * PG, PG) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(v_whole.mtl_buf, hit_tail.mtl_buf);
+    try std.testing.expectEqual(3 * PG, hit_tail.byte_offset);
 
-    // 2. Reverse order: slice wrapped BEFORE whole -> whole evicts old slice (while in-flight
-    //    Hold keeps old buffer alive) and subsequent wraps/lookups converge onto `whole.mtl_buf`.
+    // 2. Reverse order: slice wrapped BEFORE whole -> whole retires old slice from active lookup
+    //    WITHOUT releasing it (so existing non-owning Tensors/views never UAF even with zero
+    //    in-flight CB holds!), and subsequent wraps/lookups converge onto `whole.mtl_buf`.
     const v_slice_old = try wraps.wrapExternal(dev, buf_b.ptr + SLICE_OFF, SLICE_LEN);
     try std.testing.expectEqual(@as(usize, 2), FakeWrap.wrap_calls);
     try std.testing.expectEqual(@as(usize, 2), wraps.count());
 
-    // Simulate an in-flight CB retaining the old slice's Hold.
-    const old_hold = v_slice_old.owner.?;
-    old_hold.retain();
-
     const v_whole_b = try wraps.wrapExternal(dev, buf_b.ptr, TOTAL);
     try std.testing.expectEqual(@as(usize, 3), FakeWrap.wrap_calls);
     try std.testing.expect(v_whole_b.mtl_buf != v_slice_old.mtl_buf);
-    // Old slice evicted from cache map (`count` stays 2: `buf_a` + `buf_b` whole),
-    // but NOT released yet because the in-flight Hold still retains it.
+    // Active map count stays 2 (`buf_a` whole + `buf_b` whole), and ZERO buffers were released!
     try std.testing.expectEqual(@as(usize, 2), wraps.count());
     try std.testing.expectEqual(@as(usize, 0), FakeWrap.release_calls);
 
@@ -9816,14 +9915,26 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
     try std.testing.expectEqual(v_whole_b.mtl_buf, v_slice_new.mtl_buf);
     try std.testing.expectEqual(SLICE_OFF, v_slice_new.byte_offset);
 
-    // Releasing the simulated in-flight CB hold now drops and releases the superseded slice buffer.
-    old_hold.release();
-    try std.testing.expectEqual(@as(usize, 1), FakeWrap.release_calls);
+    // 3. Partial overlap (B1 regression test — matches `SafetensorsFile.makeResident` chunk +
+    //    straddle tensor): NEITHER chunk0 nor straddle is released, and both remain directly
+    //    lookup-able in `WrapCache`!
+    const chunk0 = try wraps.wrapExternal(dev, buf_c.ptr, 2 * PG); // pages [0, 2)
+    const straddle = try wraps.wrapExternal(dev, buf_c.ptr + PG + 100, PG); // pages [1, 3)
+    try std.testing.expectEqual(@as(usize, 0), FakeWrap.release_calls);
+    const hit_chunk0 = wraps.lookupExternal(buf_c.ptr, 2 * PG) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(chunk0.mtl_buf, hit_chunk0.mtl_buf);
+    const hit_straddle = wraps.lookupExternal(buf_c.ptr + PG + 100, PG) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(straddle.mtl_buf, hit_straddle.mtl_buf);
+    // Sub-slice inside chunk0 (page 0) still reuses chunk0!
+    const hit_p0 = wraps.lookupExternal(buf_c.ptr + 64, 512) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(chunk0.mtl_buf, hit_p0.mtl_buf);
+    try std.testing.expectEqual(@as(usize, 64), hit_p0.byte_offset);
 
-    // 3. Invalidating `buf_a` leaves `buf_b` intact.
-    wraps.invalidateRange(buf_a.ptr, TOTAL, false);
-    try std.testing.expectEqual(@as(usize, 1), wraps.count());
+    // 4. `invalidateRange` on `buf_b` releases BOTH `v_whole_b` AND the retired `v_slice_old`,
+    //    leaving `buf_a` and `buf_c` intact.
+    wraps.invalidateRange(buf_b.ptr, TOTAL, false);
     try std.testing.expectEqual(@as(usize, 2), FakeWrap.release_calls);
-    try std.testing.expect(wraps.lookupExternal(buf_a.ptr, SLICE_LEN) == null);
-    try std.testing.expect(wraps.lookupExternal(buf_b.ptr + SLICE_OFF, SLICE_LEN) != null);
+    try std.testing.expect(wraps.lookupExternal(buf_b.ptr + SLICE_OFF, SLICE_LEN) == null);
+    try std.testing.expect(wraps.lookupExternal(buf_a.ptr, SLICE_LEN) != null);
+    try std.testing.expect(wraps.lookupExternal(buf_c.ptr, 2 * PG) != null);
 }

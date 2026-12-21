@@ -148,6 +148,8 @@ pub const ReplayGraph = struct {
     /// `replayWithMode` fails closed if live `patch_tensors` introduce unmodeled handle/host-range
     /// aliasing or Metal dual-handle mutable host-range aliasing (`#1022`).
     sched_alias_active: bool = false,
+    sched_any_patch_written: bool = false,
+    sched_any_ext_written: bool = false,
     sched_patch_class: std.ArrayListUnmanaged(usize) = .empty,
     sched_patch_written: std.ArrayListUnmanaged(bool) = .empty,
     sched_ext_entries: std.ArrayListUnmanaged(ScheduledExtEntry) = .empty,
@@ -179,6 +181,8 @@ pub const ReplayGraph = struct {
         self.baked_vt = null;
         self.baked_valid = false;
         self.sched_alias_active = false;
+        self.sched_any_patch_written = false;
+        self.sched_any_ext_written = false;
         self.sched_patch_class.clearRetainingCapacity();
         self.sched_patch_written.clearRetainingCapacity();
         self.sched_ext_entries.clearRetainingCapacity();
@@ -383,23 +387,30 @@ pub const ReplayGraph = struct {
     /// Single-owner live replay check (`#1022`): returns `true` iff any live `patch_tensors`
     /// input aliases another `patch_tensors` input or a recorded external `.buffer` binding
     /// (by handle equality OR overlapping host virtual address range) across distinct capture-time
-    /// alias classes where at least one side writes.
+    /// alias classes where at least one side writes. Checks `min(n_in, patch_tensors.len)` slots
+    /// so short patch slices omitting unused trailing slots cannot bypass validation.
     pub fn hasUnmodeledPatchAlias(self: *const ReplayGraph, patch_tensors: []const Tensor) bool {
         if (!self.sched_alias_active) return false;
-        const n_in = self.sched_patch_class.items.len;
-        if (n_in == 0 or patch_tensors.len < n_in) return false;
+        if (!self.sched_any_patch_written and !self.sched_any_ext_written) return false;
+        const check_n = @min(self.sched_patch_class.items.len, patch_tensors.len);
+        if (check_n == 0) return false;
 
-        for (0..n_in) |i| {
+        var cached_spans: [512]?types.HostByteRange = undefined;
+        const n_cached = @min(check_n, cached_spans.len);
+        for (0..n_cached) |k| cached_spans[k] = patch_tensors[k].hostByteSpan();
+
+        for (0..check_n) |i| {
             const bi = patch_tensors[i].mtl_buf;
-            const ri = patch_tensors[i].hostByteSpan();
+            const ri = if (i < n_cached) cached_spans[i] else patch_tensors[i].hostByteSpan();
             if (bi == null and ri == null) continue;
             const ci = self.sched_patch_class.items[i];
             const wi = self.sched_patch_written.items[i];
 
-            for (i + 1..n_in) |j| {
+            for (i + 1..check_n) |j| {
                 if (ci == self.sched_patch_class.items[j]) continue;
                 if (!wi and !self.sched_patch_written.items[j]) continue;
-                if (externalAccessOverlaps(bi, ri, patch_tensors[j].mtl_buf, patch_tensors[j].hostByteSpan())) {
+                const rj = if (j < n_cached) cached_spans[j] else patch_tensors[j].hostByteSpan();
+                if (externalAccessOverlaps(bi, ri, patch_tensors[j].mtl_buf, rj)) {
                     return true;
                 }
             }
@@ -421,21 +432,27 @@ pub const ReplayGraph = struct {
     /// Returns `true` iff any live `patch_tensors` pair or `(patch_tensor, recorded_ext)` pair
     /// uses two distinct non-null `mtl_buf` handles whose host virtual byte ranges overlap AND
     /// at least one side writes (`#1022` Metal dual-handle GPU-L2 incoherency guard).
+    /// Checks `min(n_in, patch_tensors.len)` slots so short patch slices cannot bypass validation.
     fn hasMetalDistinctHandlePatchAlias(self: *const ReplayGraph, patch_tensors: []const Tensor) bool {
         if (!self.sched_alias_active) return false;
-        const n_in = self.sched_patch_class.items.len;
-        if (n_in == 0 or patch_tensors.len < n_in) return false;
+        if (!self.sched_any_patch_written and !self.sched_any_ext_written) return false;
+        const check_n = @min(self.sched_patch_class.items.len, patch_tensors.len);
+        if (check_n == 0) return false;
 
-        for (0..n_in) |i| {
+        var cached_spans: [512]?types.HostByteRange = undefined;
+        const n_cached = @min(check_n, cached_spans.len);
+        for (0..n_cached) |k| cached_spans[k] = patch_tensors[k].hostByteSpan();
+
+        for (0..check_n) |i| {
             const bi = patch_tensors[i].mtl_buf orelse continue;
-            const ri = patch_tensors[i].hostByteSpan() orelse continue;
+            const ri = (if (i < n_cached) cached_spans[i] else patch_tensors[i].hostByteSpan()) orelse continue;
             const wi = self.sched_patch_written.items[i];
 
-            for (i + 1..n_in) |j| {
+            for (i + 1..check_n) |j| {
                 if (!wi and !self.sched_patch_written.items[j]) continue;
                 const bj = patch_tensors[j].mtl_buf orelse continue;
                 if (bi == bj) continue;
-                const rj = patch_tensors[j].hostByteSpan() orelse continue;
+                const rj = (if (j < n_cached) cached_spans[j] else patch_tensors[j].hostByteSpan()) orelse continue;
                 if (ri.overlaps(rj)) {
                     std.log.warn(
                         "quicksilver: ReplayGraph refused Metal dual-handle mutable patch alias: patch[{d}] buf={*} [{x}..{x}) write={} vs patch[{d}] buf={*} [{x}..{x}) write={}",
@@ -681,6 +698,8 @@ pub const ReplayGraph = struct {
         patch_class: []usize,
         patch_written: []bool,
         ext_entries: std.ArrayListUnmanaged(ScheduledExtEntry) = .empty,
+        any_patch_written: bool = false,
+        any_ext_written: bool = false,
 
         const Node = struct {
             mtl_buf: ?*anyopaque = null,
@@ -967,9 +986,18 @@ pub const ReplayGraph = struct {
             }
 
             // Record deduplicated external `.buffer` entries (with canonical Union-Find root as
-            // `class_id`) for `hasUnmodeledPatchAlias` live replay validation when `in_count > 0`.
+            // `class_id`) for live replay validation when `in_count > 0`. When no patch slot is
+            // written, omit pure read-only weights so hot-path replay skips scanning them.
+            var any_patch_written = false;
+            for (patch_written) |pw| {
+                if (pw) {
+                    any_patch_written = true;
+                    break;
+                }
+            }
             var ext_entries: std.ArrayListUnmanaged(ScheduledExtEntry) = .empty;
             errdefer ext_entries.deinit(a_mem);
+            var any_ext_written = false;
             if (in_count > 0) {
                 const ExtKey = struct { buf: usize, lo: usize, hi: usize };
                 var ext_seen: std.AutoHashMapUnmanaged(ExtKey, usize) = .empty;
@@ -995,6 +1023,15 @@ pub const ReplayGraph = struct {
                         }) catch return Error.OutOfMemory;
                     }
                 }
+                var w_idx: usize = 0;
+                for (ext_entries.items) |e| {
+                    if (e.is_written) any_ext_written = true;
+                    if (any_patch_written or e.is_written) {
+                        ext_entries.items[w_idx] = e;
+                        w_idx += 1;
+                    }
+                }
+                ext_entries.items.len = w_idx;
             }
 
             return .{
@@ -1003,6 +1040,8 @@ pub const ReplayGraph = struct {
                 .patch_class = patch_class,
                 .patch_written = patch_written,
                 .ext_entries = ext_entries,
+                .any_patch_written = any_patch_written,
+                .any_ext_written = any_ext_written,
             };
         }
     };
@@ -1037,6 +1076,8 @@ pub const ReplayGraph = struct {
         const a_mem = self.allocator;
         self.baked_valid = false;
         self.sched_alias_active = false;
+        self.sched_any_patch_written = false;
+        self.sched_any_ext_written = false;
         self.sched_patch_class.clearRetainingCapacity();
         self.sched_patch_written.clearRetainingCapacity();
         self.sched_ext_entries.clearRetainingCapacity();
@@ -1074,6 +1115,8 @@ pub const ReplayGraph = struct {
                 self.sched_patch_class.appendSlice(a_mem, alias_map.patch_class) catch return Error.OutOfMemory;
                 self.sched_patch_written.appendSlice(a_mem, alias_map.patch_written) catch return Error.OutOfMemory;
                 self.sched_ext_entries.appendSlice(a_mem, alias_map.ext_entries.items) catch return Error.OutOfMemory;
+                self.sched_any_patch_written = alias_map.any_patch_written;
+                self.sched_any_ext_written = alias_map.any_ext_written;
                 self.sched_alias_active = true;
             }
             for (0..n_cmds) |ci| {
@@ -1140,6 +1183,8 @@ pub const ReplayGraph = struct {
             self.sched_patch_class.appendSlice(a_mem, alias_map.patch_class) catch return Error.OutOfMemory;
             self.sched_patch_written.appendSlice(a_mem, alias_map.patch_written) catch return Error.OutOfMemory;
             self.sched_ext_entries.appendSlice(a_mem, alias_map.ext_entries.items) catch return Error.OutOfMemory;
+            self.sched_any_patch_written = alias_map.any_patch_written;
+            self.sched_any_ext_written = alias_map.any_ext_written;
             self.sched_alias_active = true;
         }
 

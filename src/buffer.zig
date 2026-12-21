@@ -260,16 +260,24 @@ pub const WrapEntry = struct {
 /// GPU VAs across two distinct `MTLBuffer` handles (0/4096 floats coherent; only 1 shared `MTLBuffer`
 /// with `byte_offset` [probe D] or a full CPU `commitAndWait()` between CBs [probe G] is coherent).
 ///
-/// Therefore `WrapCache` maintains pairwise-disjoint sorted page spans (`spans`):
+/// Therefore `WrapCache` maintains active page spans (`spans`, sorted by `(page_base ASC,
+/// page_end DESC)` with monotonic `prefix_max_end`) alongside the exact-key map (`map`) and a
+/// lifetime-retaining `retired` list:
 /// - `lookupExternal` and `wrapExternal` reuse any cached enclosing span
 ///   (`span.page_base <= req_base && span.page_end >= req_end`) and return `byte_offset = ptr - span.page_base`.
-/// - When `wrapExternal` wraps a larger or overlapping span, all superseded entries are evicted from
-///   the cache map and released outside `mu` while their `Hold` refs keep them alive for in-flight CBs,
-///   so subsequent wraps/lookups converge onto a single canonical `MTLBuffer`.
+/// - When `wrapExternal` wraps a larger span that strictly encloses existing cached sub-spans
+///   (`sp.page_base >= req_base && sp.page_end <= req_end`), those superseded sub-spans are moved
+///   out of `map`/`spans` into `retired` so future lookups/wraps converge onto the enclosing
+///   `MTLBuffer` — while keeping every handed-out `WrapEntry` alive (never releasing during
+///   `wrapExternal`) until `invalidateRange` or `deinit`.
+/// - Partial overlaps (such as `SafetensorsFile.makeResident` chunk-boundary straddle tensors or
+///   distinct allocations sharing a 16 KiB page) are neither retired nor released; both spans stay
+///   live and directly searchable in `map` and `spans`.
 pub const WrapCache = struct {
     const WrapSpan = struct {
         page_base: usize,
         page_end: usize,
+        prefix_max_end: usize,
         entry: *WrapEntry,
     };
 
@@ -279,6 +287,8 @@ pub const WrapCache = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(WrapKey, *WrapEntry) = .{},
     spans: std.ArrayListUnmanaged(WrapSpan) = .empty,
+    /// Strictly-enclosed superseded entries retained for lifetime safety until `invalidateRange`/`deinit`.
+    retired: std.ArrayListUnmanaged(WrapSpan) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Error!WrapCache {
         return initWithVTable(allocator, try hal.defaultVTableChecked());
@@ -302,8 +312,12 @@ pub const WrapCache = struct {
         while (it.next()) |ent_ptr| {
             ent_ptr.*.hold.release();
         }
+        for (self.retired.items) |sp| {
+            sp.entry.hold.release();
+        }
         self.map.deinit(self.allocator);
         self.spans.deinit(self.allocator);
+        self.retired.deinit(self.allocator);
         _ = std.c.pthread_mutex_unlock(&self.mu);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
@@ -313,6 +327,16 @@ pub const WrapCache = struct {
         const off = ptr_addr - base;
         const end = types.alignUp(ptr_addr + @max(nbytes, 1), types.APPLE_PAGE_SIZE);
         return .{ .base = base, .off = off, .len = end - base };
+    }
+
+    fn rebuildPrefixMaxLocked(self: *WrapCache, from: usize) void {
+        const items = self.spans.items;
+        if (from >= items.len) return;
+        var cur_max: usize = if (from > 0) items[from - 1].prefix_max_end else 0;
+        for (items[from..]) |*sp| {
+            if (sp.page_end > cur_max) cur_max = sp.page_end;
+            sp.prefix_max_end = cur_max;
+        }
     }
 
     fn findEnclosingLocked(self: *const WrapCache, req_base: usize, req_end: usize) ?WrapSpan {
@@ -328,28 +352,14 @@ pub const WrapCache = struct {
                 hi = mid;
             }
         }
-        if (lo == 0) return null;
-        const cand = items[lo - 1];
-        if (cand.page_end >= req_end) return cand;
-        return null;
-    }
-
-    fn findOverlapRangeLocked(self: *const WrapCache, req_base: usize, req_end: usize) struct { lo: usize, hi: usize } {
-        const items = self.spans.items;
-        var lo: usize = 0;
-        var hi: usize = items.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (items[mid].page_end <= req_base) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+        var idx = lo;
+        while (idx > 0) {
+            idx -= 1;
+            const sp = items[idx];
+            if (sp.prefix_max_end < req_end) return null;
+            if (sp.page_end >= req_end) return sp;
         }
-        const ov_lo = lo;
-        var ov_hi = ov_lo;
-        while (ov_hi < items.len and items[ov_hi].page_base < req_end) : (ov_hi += 1) {}
-        return .{ .lo = ov_lo, .hi = ov_hi };
+        return null;
     }
 
     pub fn lookupExternal(
@@ -384,89 +394,88 @@ pub const WrapCache = struct {
         const req_end = bounds.base +| bounds.len;
         const key: WrapKey = .{ .page_base = bounds.base, .page_len = bounds.len };
 
-        var evicted_stack: [64]*WrapEntry = undefined;
-        var evicted_heap: ?[]*WrapEntry = null;
-        defer if (evicted_heap) |h| self.allocator.free(h);
-        var evicted_len: usize = 0;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
-        var result: WrappedView = undefined;
-        {
-            _ = std.c.pthread_mutex_lock(&self.mu);
-            defer _ = std.c.pthread_mutex_unlock(&self.mu);
-
-            if (self.map.get(key)) |existing| {
-                return .{ .mtl_buf = existing.raw, .byte_offset = bounds.off, .owner = &existing.hold };
-            }
-            if (self.findEnclosingLocked(bounds.base, req_end)) |span| {
-                return .{ .mtl_buf = span.entry.raw, .byte_offset = ptr_addr - span.page_base, .owner = &span.entry.hold };
-            }
-
-            const ov = self.findOverlapRangeLocked(bounds.base, req_end);
-            const n_ov = ov.hi - ov.lo;
-            if (n_ov > evicted_stack.len) {
-                evicted_heap = self.allocator.alloc(*WrapEntry, n_ov) catch return Error.OutOfMemory;
-            }
-
-            const wrapped = try dev.vt.bufferWrapHostNoCopy(
-                dev.raw,
-                @ptrFromInt(bounds.base),
-                bounds.len,
-            );
-            errdefer dev.vt.bufferRelease(wrapped);
-            const ent = std.heap.c_allocator.create(WrapEntry) catch return Error.OutOfMemory;
-            ent.* = .{
-                .hold = Hold.init(WrapEntry.drop, self.hold_ctx),
-                .vt = dev.vt,
-                .raw = wrapped,
-            };
-            errdefer {
-                ent.hold.ctx.unref();
-                std.heap.c_allocator.destroy(ent);
-            }
-
-            self.map.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
-            if (n_ov == 0) {
-                self.spans.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
-            }
-
-            // Atomically evict any superseded overlapping spans and insert the new canonical span.
-            const ev_buf: []*WrapEntry = if (evicted_heap) |h| h else evicted_stack[0..];
-            for (self.spans.items[ov.lo..ov.hi], 0..) |sp, i| {
-                _ = self.map.remove(.{ .page_base = sp.page_base, .page_len = sp.page_end - sp.page_base });
-                sp.entry.resident = true;
-                ev_buf[i] = sp.entry;
-            }
-            evicted_len = n_ov;
-
-            const new_span: WrapSpan = .{ .page_base = bounds.base, .page_end = req_end, .entry = ent };
-            if (n_ov == 0) {
-                const old_len = self.spans.items.len;
-                self.spans.items.len = old_len + 1;
-                if (ov.lo < old_len) {
-                    std.mem.copyBackwards(WrapSpan, self.spans.items[ov.lo + 1 .. old_len + 1], self.spans.items[ov.lo..old_len]);
-                }
-                self.spans.items[ov.lo] = new_span;
-            } else {
-                self.spans.items[ov.lo] = new_span;
-                if (n_ov > 1) {
-                    const tail = self.spans.items[ov.hi..];
-                    std.mem.copyForwards(WrapSpan, self.spans.items[ov.lo + 1 .. ov.lo + 1 + tail.len], tail);
-                    self.spans.items.len -= (n_ov - 1);
-                }
-            }
-            self.map.putAssumeCapacity(key, ent);
-            result = .{ .mtl_buf = ent.raw, .byte_offset = bounds.off, .owner = &ent.hold };
+        if (self.map.get(key)) |existing| {
+            return .{ .mtl_buf = existing.raw, .byte_offset = bounds.off, .owner = &existing.hold };
+        }
+        if (self.findEnclosingLocked(bounds.base, req_end)) |span| {
+            return .{ .mtl_buf = span.entry.raw, .byte_offset = ptr_addr - span.page_base, .owner = &span.entry.hold };
         }
 
-        // Release evicted cache refs outside `self.mu` so `WrapEntry.drop` -> `evictResident`
-        // never nests under `WrapCache.mu`; in-flight CBs keep old buffers alive via their GPU holds.
-        if (evicted_len > 0) {
-            const ev_buf: []*WrapEntry = if (evicted_heap) |h| h else evicted_stack[0..];
-            for (ev_buf[0..evicted_len]) |old_ent| {
-                old_ent.hold.release();
+        // Count strictly-enclosed active sub-spans to retire (partial overlaps stay active and untouched).
+        var n_enclosed: usize = 0;
+        for (self.spans.items) |sp| {
+            if (sp.page_base >= bounds.base and sp.page_end <= req_end) {
+                n_enclosed += 1;
             }
         }
-        return result;
+
+        const wrapped = try dev.vt.bufferWrapHostNoCopy(
+            dev.raw,
+            @ptrFromInt(bounds.base),
+            bounds.len,
+        );
+        errdefer dev.vt.bufferRelease(wrapped);
+        const ent = std.heap.c_allocator.create(WrapEntry) catch return Error.OutOfMemory;
+        ent.* = .{
+            .hold = Hold.init(WrapEntry.drop, self.hold_ctx),
+            .vt = dev.vt,
+            .raw = wrapped,
+        };
+        errdefer {
+            ent.hold.ctx.unref();
+            std.heap.c_allocator.destroy(ent);
+        }
+
+        self.map.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+        if (n_enclosed == 0) {
+            self.spans.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+        }
+        if (n_enclosed > 0) {
+            self.retired.ensureUnusedCapacity(self.allocator, n_enclosed) catch return Error.OutOfMemory;
+        }
+
+        // Atomically retire strictly-enclosed sub-spans (never releasing them here; they stay alive
+        // in `self.retired` until `invalidateRange` or `deinit`), then insert the enclosing span.
+        var rebuild_from: usize = self.spans.items.len;
+        if (n_enclosed > 0) {
+            var write_idx: usize = 0;
+            for (self.spans.items, 0..) |sp, read_idx| {
+                if (sp.page_base >= bounds.base and sp.page_end <= req_end) {
+                    if (read_idx < rebuild_from) rebuild_from = read_idx;
+                    _ = self.map.remove(.{ .page_base = sp.page_base, .page_len = sp.page_end - sp.page_base });
+                    self.retired.appendAssumeCapacity(sp);
+                } else {
+                    self.spans.items[write_idx] = sp;
+                    write_idx += 1;
+                }
+            }
+            self.spans.items.len = write_idx;
+        }
+
+        // Insert into `self.spans` ordered by `(page_base ASC, page_end DESC)`.
+        var ins_idx: usize = 0;
+        while (ins_idx < self.spans.items.len) : (ins_idx += 1) {
+            const sp = self.spans.items[ins_idx];
+            if (sp.page_base > bounds.base) break;
+            if (sp.page_base == bounds.base and sp.page_end < req_end) break;
+        }
+        const old_len = self.spans.items.len;
+        self.spans.items.len = old_len + 1;
+        if (ins_idx < old_len) {
+            std.mem.copyBackwards(WrapSpan, self.spans.items[ins_idx + 1 .. old_len + 1], self.spans.items[ins_idx..old_len]);
+        }
+        self.spans.items[ins_idx] = .{
+            .page_base = bounds.base,
+            .page_end = req_end,
+            .prefix_max_end = req_end,
+            .entry = ent,
+        };
+        self.rebuildPrefixMaxLocked(@min(rebuild_from, ins_idx));
+        self.map.putAssumeCapacity(key, ent);
+        return .{ .mtl_buf = ent.raw, .byte_offset = bounds.off, .owner = &ent.hold };
     }
 
     /// Wrap an external contiguous tensor as a real backend `MTLBuffer` (safe for both GPU reads AND GPU writes).
@@ -511,10 +520,11 @@ pub const WrapCache = struct {
         return t;
     }
 
-    /// Evict and release EVERY cached wrapper whose page span overlaps `[ptr, ptr + nbytes)`.
-    /// Drains completely (no 64-entry cap) so multi-page dynamic KV pools never leave stale wrappers.
-    /// Entries still held by in-flight GPU CBs stay alive until the completed handler drops the last ref;
-    /// when `evict` is true, `WrapEntry.drop` evicts and commits through `self.hold_ctx.evictResident`.
+    /// Evict and release EVERY cached wrapper (active or retired) whose page span overlaps
+    /// `[ptr, ptr + nbytes)`. Drains completely (no 64-entry cap) so multi-page dynamic KV pools
+    /// never leave stale wrappers. Entries still held by in-flight GPU CBs stay alive until the
+    /// completed handler drops the last ref; when `evict` is true, `WrapEntry.drop` evicts and
+    /// commits through `self.hold_ctx.evictResident`.
     pub fn invalidateRange(
         self: *WrapCache,
         ptr: *const anyopaque,
@@ -529,18 +539,41 @@ pub const WrapCache = struct {
             {
                 _ = std.c.pthread_mutex_lock(&self.mu);
                 defer _ = std.c.pthread_mutex_unlock(&self.mu);
-                const ov = self.findOverlapRangeLocked(range_start, range_end);
-                const take = @min(ov.hi - ov.lo, removed.len);
-                if (take > 0) {
-                    for (self.spans.items[ov.lo .. ov.lo + take]) |sp| {
+
+                // Drain overlapping active spans (keeping `self.map` and `self.spans` in sync).
+                var write_idx: usize = 0;
+                var first_removed: usize = self.spans.items.len;
+                for (self.spans.items, 0..) |sp, read_idx| {
+                    if (n_rem < removed.len and sp.page_base < range_end and sp.page_end > range_start) {
+                        if (read_idx < first_removed) first_removed = read_idx;
                         _ = self.map.remove(.{ .page_base = sp.page_base, .page_len = sp.page_end - sp.page_base });
                         sp.entry.resident = evict;
                         removed[n_rem] = sp.entry;
                         n_rem += 1;
+                    } else {
+                        self.spans.items[write_idx] = sp;
+                        write_idx += 1;
                     }
-                    const tail = self.spans.items[ov.lo + take ..];
-                    std.mem.copyForwards(WrapSpan, self.spans.items[ov.lo .. ov.lo + tail.len], tail);
-                    self.spans.items.len -= take;
+                }
+                if (write_idx != self.spans.items.len) {
+                    self.spans.items.len = write_idx;
+                    self.rebuildPrefixMaxLocked(first_removed);
+                }
+
+                // Drain overlapping retired spans too.
+                if (n_rem < removed.len and self.retired.items.len > 0) {
+                    var r_write: usize = 0;
+                    for (self.retired.items) |sp| {
+                        if (n_rem < removed.len and sp.page_base < range_end and sp.page_end > range_start) {
+                            sp.entry.resident = evict;
+                            removed[n_rem] = sp.entry;
+                            n_rem += 1;
+                        } else {
+                            self.retired.items[r_write] = sp;
+                            r_write += 1;
+                        }
+                    }
+                    self.retired.items.len = r_write;
                 }
             }
             if (n_rem == 0) break;

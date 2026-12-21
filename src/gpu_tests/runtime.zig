@@ -1403,6 +1403,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
 
     const backing = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL_BYTES);
     defer std.testing.allocator.free(backing);
+    defer ctx.wraps.invalidateRange(backing.ptr, TOTAL_BYTES, false);
     const backing_f32: [*]f32 = @ptrCast(@alignCast(backing.ptr));
 
     // (a) Wrap whole [0, 64 KiB) then inner slice [16 KiB, 32 KiB) through `WrapCache`.

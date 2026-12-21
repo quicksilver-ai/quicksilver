@@ -143,8 +143,6 @@ pub fn dtypeToTag(self: DType) qf.DTypeTag {
     };
 }
 
-/// Lightweight non-owning view of a Metal buffer (or small inline bytes `<= 4096 B`) + tensor metadata.
-/// Copying a `Tensor` is O(1) with zero allocation and zero reference-count traffic.
 /// Half-open host virtual byte interval `[lo, hi)` (`lo < hi`) for overlap-aware alias tracking.
 pub const HostByteRange = struct {
     lo: usize,
@@ -155,6 +153,8 @@ pub const HostByteRange = struct {
     }
 };
 
+/// Lightweight non-owning view of a Metal buffer (or small inline bytes `<= 4096 B`) + tensor metadata.
+/// Copying a `Tensor` is O(1) with zero allocation and zero reference-count traffic.
 pub const Tensor = struct {
     /// Raw `id<MTLBuffer>` pointer (retained by `Buffer`, `Arena`, or `WrapCache`), or null if `inline_ptr != null`.
     mtl_buf: ?*anyopaque = null,
@@ -235,6 +235,7 @@ pub const Tensor = struct {
     /// negative-stride views). Returns `null` if `host_ptr == null` or the tensor has 0 elements.
     pub fn hostByteSpan(self: Tensor) ?HostByteRange {
         const hp = self.host_ptr orelse return null;
+        if (self.ndim > MAX_DIMS) return null;
         const base: usize = @intFromPtr(hp);
         const elem_bytes = self.dtype.byteSize();
         if (elem_bytes == 0) return null;

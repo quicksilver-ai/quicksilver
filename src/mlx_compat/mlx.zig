@@ -3518,7 +3518,6 @@ pub const NativeGraph = struct {
     }
 
     fn hasUnmodeledReplayAlias(self: *const NativeGraph, pts: []const ext.Tensor) bool {
-        if (self.graph.hasUnmodeledPatchAlias(pts)) return true;
         const n_in = self.in_count;
         if (n_in == 0) return false;
         for (0..n_in) |i| {
