@@ -1073,6 +1073,21 @@ pub const ActiveGeneration = struct {
         req_logprobs: u8,
         diag_ctx: DiagContext,
     ) StartResult {
+        return startWithCache(io, gpa, host, tracker, prompt_tokens, max_tokens, sampling, req_logprobs, .{}, diag_ctx);
+    }
+
+    pub fn startWithCache(
+        io: std.Io,
+        gpa: Allocator,
+        host: *engine_host.EngineHost,
+        tracker: ?InflightTracker,
+        prompt_tokens: []const u32,
+        max_tokens: u32,
+        sampling: SamplingParams,
+        req_logprobs: u8,
+        cache: qe.CacheHint,
+        diag_ctx: DiagContext,
+    ) StartResult {
         const prompt_len: u32 = std.math.cast(u32, prompt_tokens.len) orelse return .{ .err = .{
             .status = .bad_request,
             .message = "prompt exceeds maximum token length",
@@ -1097,6 +1112,7 @@ pub const ActiveGeneration = struct {
             },
             .eos = host.info.eos,
             .logprobs = req_logprobs,
+            .cache = cache,
         };
 
         if (qe.refusal(host.info.caps, qe.needs(&qe_req))) |cap_verdict| {
@@ -1177,30 +1193,37 @@ pub const ActiveGeneration = struct {
         return self.bridge.waitFinished();
     }
 
+    /// Snapshot the diagnostic request record using the current terminal state (shared by
+    /// `deinit` and `qsrv bench`).
+    pub fn snapshotRecord(self: *const ActiveGeneration, t_end_ns: i128, peak_bytes: ?u64) diag.RequestRecord {
+        const term = self.final_terminal orelse stream_bridge.TerminalState{};
+        const pt = if (term.prompt_tokens > 0) term.prompt_tokens else self.prompt_len;
+        return .{
+            .id = self.req_id,
+            .route = self.diag_ctx.route,
+            .stream = self.diag_ctx.stream,
+            .prompt_tokens = pt,
+            .cached_tokens = term.cached_tokens,
+            .completion_tokens = self.completion_tokens,
+            .finish = self.finish,
+            .t_start_ns = self.diag_ctx.t_start_ns,
+            .t_first_ns = self.t_first_ns,
+            .t_last_ns = self.t_last_ns,
+            .t_end_ns = t_end_ns,
+            .stats = term.stats,
+            .peak_bytes = peak_bytes,
+        };
+    }
+
     pub fn deinit(self: *ActiveGeneration) void {
         self.bridge.requestCancel();
         self.host.cancel(self.req_id);
         const drained = self.bridge.waitFinished();
-        const term = self.final_terminal orelse drained;
+        if (self.final_terminal == null) self.final_terminal = drained;
         if (self.diag_ctx.sink) |sink| {
             const t_end_ns = self.diag_ctx.clock.nowNs(self.io);
             const fp = self.diag_ctx.footprint.read();
-            const pt = if (term.prompt_tokens > 0) term.prompt_tokens else self.prompt_len;
-            sink.writeRequestLine(self.io, .{
-                .id = self.req_id,
-                .route = self.diag_ctx.route,
-                .stream = self.diag_ctx.stream,
-                .prompt_tokens = pt,
-                .cached_tokens = term.cached_tokens,
-                .completion_tokens = self.completion_tokens,
-                .finish = self.finish,
-                .t_start_ns = self.diag_ctx.t_start_ns,
-                .t_first_ns = self.t_first_ns,
-                .t_last_ns = self.t_last_ns,
-                .t_end_ns = t_end_ns,
-                .stats = term.stats,
-                .peak_bytes = fp.peak_bytes,
-            });
+            sink.writeRequestLine(self.io, self.snapshotRecord(t_end_ns, fp.peak_bytes));
         }
         if (self.tracker) |t| t.unregister(self.req_id);
         self.gpa.destroy(self.bridge);

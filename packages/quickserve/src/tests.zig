@@ -60,6 +60,11 @@ const FakeEngineState = struct {
     last_eos_count: usize = 0,
     last_max_tokens: u32 = 0,
     last_logprobs: u8 = 0,
+    last_cache_keep: bool = true,
+    last_cache_cold: bool = false,
+    last_prompt_tokens: ?[]u32 = null,
+    forced_cached_tokens: u32 = 0,
+    submit_count: std.atomic.Value(u32) = .init(0),
     last_render_json: ?[]u8 = null,
     last_render_has_tools: ?bool = null,
     cancel_count: std.atomic.Value(u32) = .init(0),
@@ -157,6 +162,7 @@ const FakeEngineState = struct {
         const pre: qe.Event = .{
             .kind = .prefilled,
             .prompt_tokens = job.prompt_len,
+            .cached = self.forced_cached_tokens,
         };
         if (job.sink.event(job.sink.ctx, job.id, &pre) == .stop) {
             const fin: qe.Event = .{
@@ -316,6 +322,10 @@ fn fakeClose(e: *anyopaque) callconv(.c) void {
         st.gpa.free(buf);
         st.last_render_json = null;
     }
+    if (st.last_prompt_tokens) |buf| {
+        st.gpa.free(buf);
+        st.last_prompt_tokens = null;
+    }
     st.jobs.deinit(st.gpa);
 }
 
@@ -340,6 +350,12 @@ fn fakeSubmit(e: *anyopaque, id: u64, r: *const qe.Request, sink: qe.Sink) callc
     st.last_eos_count = r.eos.len;
     st.last_max_tokens = r.max_tokens;
     st.last_logprobs = r.logprobs;
+    st.last_cache_keep = r.cache.keep;
+    st.last_cache_cold = r.cache.cold;
+    if (st.last_prompt_tokens) |prev| st.gpa.free(prev);
+    const prompt_slice = qe.items(u32, r.prompt);
+    st.last_prompt_tokens = st.gpa.dupe(u32, prompt_slice) catch null;
+    _ = st.submit_count.fetchAdd(1, .acq_rel);
 
     st.jobs.append(st.gpa, .{
         .id = id,
@@ -3259,4 +3275,334 @@ test "diag: server-side decode errors log finish=failed (never disconnected) for
         try std.testing.expect(std.mem.indexOf(u8, line, "finish=failed") != null);
         try std.testing.expect(std.mem.indexOf(u8, line, "finish=disconnected") == null);
     }
+}
+
+// ── `qsrv bench` Tests (PR 2) ───────────────────────────────────────────────
+
+test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-only flags" {
+    const ok = try qs.cli.parseCommand(&.{
+        "bench",
+        "--model",
+        "/models/qwen",
+        "--workloads",
+        "/tmp/wl",
+        "--engine",
+        "/engines/libq.dylib",
+        "--served-model-name",
+        "qwen-served",
+        "--context",
+        "16384",
+        "--max-concurrent",
+        "2",
+        "--memory-budget-mb",
+        "8192",
+        "--engine-options",
+        "{\"draft\":true}",
+        "--defaults",
+        "{\"temperature\":0}",
+        "--recipe",
+        "fast",
+        "--variant",
+        "int8",
+        "--max-body-bytes",
+        "2097152",
+        "--chat-template",
+        "/tpl/chat.jinja",
+        "--quicktok-lib",
+        "/lib/libquicktok.dylib",
+        "--use-generation-config",
+    });
+    try std.testing.expect(ok == .bench);
+    try std.testing.expectEqualStrings("/models/qwen", ok.bench.serve.model_dir);
+    try std.testing.expectEqualStrings("/tmp/wl", ok.bench.workloads_dir);
+    try std.testing.expectEqualStrings("/engines/libq.dylib", ok.bench.serve.engine);
+    try std.testing.expectEqualStrings("qwen-served", ok.bench.serve.served_model_name.?);
+    try std.testing.expectEqual(@as(u32, 16384), ok.bench.serve.context);
+    try std.testing.expect(ok.bench.serve.context_set);
+    try std.testing.expectEqual(@as(u32, 2), ok.bench.serve.max_concurrent);
+    try std.testing.expect(ok.bench.serve.max_concurrent_set);
+    try std.testing.expectEqual(@as(?u64, 8192), ok.bench.serve.memory_budget_mb);
+    try std.testing.expectEqual(@as(usize, 2097152), ok.bench.serve.max_body_bytes);
+    try std.testing.expect(ok.bench.serve.use_generation_config);
+
+    // Help works without required flags.
+    const help = try qs.cli.parseCommand(&.{ "bench", "--help" });
+    try std.testing.expect(help == .bench and help.bench.help);
+
+    // Required flags enforced.
+    try std.testing.expectError(error.MissingModel, qs.cli.parseCommand(&.{ "bench", "--workloads", "/tmp/wl" }));
+    try std.testing.expectError(error.MissingWorkloads, qs.cli.parseCommand(&.{ "bench", "--model", "/m" }));
+    try std.testing.expectError(error.ConflictingFlags, qs.cli.parseCommand(&.{
+        "bench", "--model", "/m", "--workloads", "/w", "--chat-template", "a", "--chat-template-variant", "b",
+    }));
+
+    // HTTP-only flags rejected on `qsrv bench`.
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--port", "8080" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--host", "0.0.0.0" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--api-key", "k" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--max-connections", "4" }));
+}
+
+fn sha256HexForTest(bytes: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+test "bench.loadWorkloads: enforces SHA256SUMS, missing files, path safety, and greedy temperature=0" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+
+    const body_ok = "{\"model\":\"fake-llm\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0,\"max_tokens\":8}\n";
+    const sum_ok = sha256HexForTest(body_ok);
+    const body_hot = "{\"model\":\"fake-llm\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":1,\"max_tokens\":8}\n";
+    const sum_hot = sha256HexForTest(body_hot);
+    const body_no_temp = "{\"model\":\"fake-llm\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}\n";
+    const sum_no_temp = sha256HexForTest(body_no_temp);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "p01.json", .data = body_ok });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hot.json", .data = body_hot });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notemp.json", .data = body_no_temp });
+
+    // 1. Valid order.txt + SHA256SUMS (supports comments, blank lines, and `*` binary marker).
+    const sums_valid = try std.fmt.allocPrint(gpa, "# comment\n{s}  p01.json\n{s} *hot.json\n{s}  notemp.json\n", .{
+        sum_ok[0..],
+        sum_hot[0..],
+        sum_no_temp[0..],
+    });
+    defer gpa.free(sums_valid);
+    try tmp.dir.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = sums_valid });
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "# order\np01.json\n" });
+
+    var diag_msg: qs.bench.LoadDiagnostic = .{};
+    var ws = try qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg);
+    defer ws.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), ws.items.len);
+    try std.testing.expectEqualStrings("p01.json", ws.items[0].filename);
+    try std.testing.expectEqualStrings("p01", ws.items[0].prompt_id);
+    try std.testing.expectEqualStrings(body_ok, ws.items[0].body);
+
+    // 2. Non-greedy temperature: 1 is rejected.
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "hot.json\n" });
+    try std.testing.expectError(error.NonGreedyWorkload, qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg));
+
+    // 3. Omitted temperature is rejected (cannot silently inherit non-zero default).
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "notemp.json\n" });
+    try std.testing.expectError(error.NonGreedyWorkload, qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg));
+
+    // 4. Wrong SHA-256 checksum fails closed.
+    const bad_sums = "0000000000000000000000000000000000000000000000000000000000000000  p01.json\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = bad_sums });
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "p01.json\n" });
+    try std.testing.expectError(error.ChecksumMismatch, qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg));
+
+    // 5. Missing workload file fails closed.
+    const missing_sums = try std.fmt.allocPrint(gpa, "{s}  missing.json\n", .{sum_ok[0..]});
+    defer gpa.free(missing_sums);
+    try tmp.dir.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = missing_sums });
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "missing.json\n" });
+    try std.testing.expectError(error.MissingWorkloadFile, qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg));
+
+    // 6. Missing checksum entry fails closed.
+    try tmp.dir.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "p01.json\n" });
+    try std.testing.expectError(error.MissingChecksum, qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg));
+
+    // 7. Path traversal filename in order.txt fails closed.
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "../p01.json\n" });
+    try std.testing.expectError(error.InvalidWorkloadFilename, qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg));
+
+    // 8. Empty order.txt fails closed.
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "# empty\n\n" });
+    try std.testing.expectError(error.EmptyOrderFile, qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, &diag_msg));
+}
+
+test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token parity, cached_tokens refusal, and harness text_sha256" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .normal,
+        .context_window = 256,
+        .vocab_size = 512,
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "bench-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = qs.Tokenizer.initMock(.{
+        .encode_fn = mockEncode,
+        .token_bytes_fn = mockTokenBytes,
+    });
+    defer tok.deinit();
+
+    const mockRender = struct {
+        fn render(
+            _: ?*anyopaque,
+            a: Allocator,
+            req_json: []const u8,
+            _: bool,
+        ) qs.tokenizer.TemplateRenderError![]u8 {
+            // Deterministic mock render incorporating user content length/bytes.
+            return std.fmt.allocPrint(a, "<user>{s}</user>", .{req_json[0..@min(req_json.len, 24)]}) catch return error.OutOfMemory;
+        }
+    };
+    var chat_tpl = qs.ChatTemplate.initMock(.{ .render_fn = mockRender.render });
+
+    // Prepare a real workloads dir on disk with one greedy chat body.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+
+    const body = "{\"model\":\"bench-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hello bench\"}],\"temperature\":0,\"seed\":1234,\"max_tokens\":8,\"stream\":true}\n";
+    const body_sum = sha256HexForTest(body);
+    const sums_txt = try std.fmt.allocPrint(gpa, "{s}  p01.json\n", .{body_sum[0..]});
+    defer gpa.free(sums_txt);
+    try tmp.dir.writeFile(io, .{ .sub_path = "p01.json", .data = body });
+    try tmp.dir.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = sums_txt });
+    try tmp.dir.writeFile(io, .{ .sub_path = "order.txt", .data = "p01.json\n" });
+
+    var workloads = try qs.bench.loadWorkloads(gpa, dir_path, 1024 * 1024, null);
+    defer workloads.deinit(gpa);
+
+    // 1. Run the same body through HTTP POST /v1/chat/completions to record exact prompt token IDs.
+    var http_prompt_tokens: []u32 = undefined;
+    {
+        var discard_sink = qs.diag.LogSink.discard();
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &chat_tpl },
+            .diag_sink = &discard_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+        var resp = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", body, null);
+        defer resp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        http_prompt_tokens = try gpa.dupe(u32, fake.last_prompt_tokens.?);
+    }
+    defer gpa.free(http_prompt_tokens);
+
+    // 2. Run `bench.runBench` with warmup=true, deterministic BenchStepClock, and FixedFootprint.
+    fake.submit_count.store(0, .release);
+    const BenchStepClock = struct {
+        times: []const i128,
+        idx: std.atomic.Value(usize) = .init(0),
+        fn nowNs(ctx: ?*anyopaque, _: std.Io) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const i = self.idx.fetchAdd(1, .monotonic);
+            return self.times[@min(i, self.times.len - 1)];
+        }
+        fn clock(self: *@This()) qs.diag.Clock {
+            return .{ .ctx = self, .now_ns_fn = nowNs };
+        }
+    };
+    const FixedFootprint = struct {
+        fn read(_: ?*anyopaque) qs.diag.Footprint {
+            return .{ .current_bytes = 1073741824, .peak_bytes = 2147483648 }; // 2.00 GiB
+        }
+    };
+    // Warmup consumes 6 clock ticks (t_start, 4 tokens, t_end); measured consumes:
+    // t_start=0s, tok1=2s, tok2=3s, tok3=4s, tok4=5s, t_end(row)=5s, t_end(deinit)=5s.
+    var step_clock: BenchStepClock = .{
+        .times = &.{
+            0, 0, 0, 0, 0, 0, // warmup
+            0,
+            2_000_000_000,
+            3_000_000_000,
+            4_000_000_000,
+            5_000_000_000,
+            5_000_000_000,
+            5_000_000_000,
+        },
+    };
+    var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+    defer log_buf.deinit();
+    var diag_sink = log_buf.sink();
+
+    var report = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
+        .warmup = true,
+        .clock = step_clock.clock(),
+        .footprint = .{ .read_fn = FixedFootprint.read },
+        .diag_sink = &diag_sink,
+    }, null);
+    defer report.deinit(gpa);
+
+    // Warmup + measured = 2 submissions, both with cold=true and keep=false, identical prompt IDs to HTTP!
+    try std.testing.expectEqual(@as(u32, 2), fake.submit_count.load(.acquire));
+    try std.testing.expect(fake.last_cache_cold);
+    try std.testing.expect(!fake.last_cache_keep);
+    try std.testing.expectEqualSlices(u32, http_prompt_tokens, fake.last_prompt_tokens.?);
+
+    // Only the measured run wrote a `qsrv: req` line (warmup is unmeasured).
+    const log_text = log_buf.buf.items;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log_text, "qsrv: req "));
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "route=bench stream=0 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "cached_tokens=0 completion_tokens=4 finish=stop ttft_s=2.00 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "decode_tok_s=1.00 wall_s=5.00 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "peak_bytes=2147483648") != null);
+
+    // Output hash must match `sha256("\x00Hello, world!")` (harness formula with empty reasoning).
+    try std.testing.expect(report.all_ok);
+    try std.testing.expectEqual(@as(usize, 1), report.rows.len);
+    const expected_hash = "5b46949aadbedb396264fe3eed80cfe647906f1bab038e49ab9c1ebb85cfff15";
+    try std.testing.expectEqualStrings(expected_hash, &qs.bench.outputTextSha256Hex("Hello, world!"));
+    try std.testing.expectEqualStrings(expected_hash, &report.rows[0].text_sha256);
+
+    // Format stdout Markdown table and verify title, columns, GiB, hash, and final_peak_bytes.
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try qs.bench.formatBenchTable(&aw.writer, &report);
+    const table = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, table, "qsrv bench, in-process, one process") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, "| Prompt | Prompt tokens | Completion tokens | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory so far (GiB) | text_sha256 |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, "| p01 | ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, " | 1.00 | 2.00 | 5.00 | - | 2.00 | " ++ expected_hash ++ " |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, "final_peak_bytes=2147483648\n") != null);
+
+    // 3. Non-zero cached_tokens on cold bench must fail closed.
+    fake.forced_cached_tokens = 3;
+    defer fake.forced_cached_tokens = 0;
+    var rdiag: qs.bench.LoadDiagnostic = .{};
+    try std.testing.expectError(
+        error.CacheHitOnColdBench,
+        qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
+            .warmup = false,
+            .clock = qs.diag.Clock.monotonic(),
+            .footprint = .{ .read_fn = FixedFootprint.read },
+        }, &rdiag),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, rdiag.message(), "cached_tokens=3") != null);
+
+    // 4. Engine failure midstream must fail closed.
+    fake.forced_cached_tokens = 0;
+    fake.mode = .fail_midstream;
+    defer fake.mode = .normal;
+    try std.testing.expectError(
+        error.GenerationFailed,
+        qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
+            .warmup = false,
+            .clock = qs.diag.Clock.monotonic(),
+            .footprint = .{ .read_fn = FixedFootprint.read },
+        }, &rdiag),
+    );
 }

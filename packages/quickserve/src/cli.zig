@@ -8,10 +8,12 @@ pub const USAGE =
     \\
     \\Usage:
     \\  qsrv --model <dir> [options]
+    \\  qsrv bench --model <dir> --workloads <dir> [options]
     \\  qsrv recipe show [--json] [--recipe <name>] [--variant <name>] [--engine <builtin|pkg|path>]
     \\
     \\Options:
-    \\  --model <dir>               Model directory (required for serving)
+    \\  --model <dir>               Model directory (required for serving and bench)
+    \\  --workloads <dir>           Workload directory (order.txt, SHA256SUMS, bodies; required for bench)
     \\  --engine <builtin|pkg|path> Engine source: 'builtin' (default), package name, or .dylib/.so path
     \\  --host <addr>               Bind address (default: 127.0.0.1)
     \\  --port <u16>                Bind port (default: 8080)
@@ -74,8 +76,15 @@ pub const CliArgs = struct {
     help: bool = false,
 };
 
+pub const BenchArgs = struct {
+    serve: CliArgs = .{},
+    workloads_dir: []const u8 = "",
+    help: bool = false,
+};
+
 pub const Command = union(enum) {
     serve: CliArgs,
+    bench: BenchArgs,
     recipe_show: RecipeShowArgs,
 };
 
@@ -84,13 +93,14 @@ pub const ParseError = error{
     MissingValue,
     InvalidValue,
     MissingModel,
+    MissingWorkloads,
     UnexpectedPositional,
     DuplicateFlag,
     ConflictingFlags,
     UnknownSubcommand,
 };
 
-/// Dispatch `qsrv recipe show [--json] ...` BEFORE regular serve flag parsing (#824).
+/// Dispatch `qsrv recipe show` and `qsrv bench` BEFORE regular serve flag parsing (#824).
 pub fn parseCommand(args: []const []const u8) ParseError!Command {
     if (args.len >= 1 and std.mem.eql(u8, args[0], "recipe")) {
         if (args.len < 2) return error.UnknownSubcommand;
@@ -100,7 +110,138 @@ pub fn parseCommand(args: []const []const u8) ParseError!Command {
         if (!std.mem.eql(u8, args[1], "show")) return error.UnknownSubcommand;
         return .{ .recipe_show = try parseRecipeShowArgs(args[2..]) };
     }
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "bench")) {
+        return .{ .bench = try parseBenchArgs(args[1..]) };
+    }
     return .{ .serve = try parseArgs(args) };
+}
+
+pub fn parseBenchArgs(args: []const []const u8) ParseError!BenchArgs {
+    var out: BenchArgs = .{};
+    var seen_model = false;
+    var seen_workloads = false;
+    var seen_engine = false;
+    var seen_name = false;
+    var seen_context = false;
+    var seen_max_conc = false;
+    var seen_mem_mb = false;
+    var seen_engine_opts = false;
+    var seen_defaults = false;
+    var seen_recipe = false;
+    var seen_variant = false;
+    var seen_max_body = false;
+    var seen_template = false;
+    var seen_template_variant = false;
+    var seen_quicktok_lib = false;
+    var seen_gen_config = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            out.help = true;
+            return out;
+        }
+        if (std.mem.eql(u8, arg, "--use-generation-config")) {
+            if (seen_gen_config) return error.DuplicateFlag;
+            seen_gen_config = true;
+            out.serve.use_generation_config = true;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, arg, "--")) {
+            return error.UnexpectedPositional;
+        }
+
+        const next_val = blk: {
+            if (i + 1 >= args.len) return error.MissingValue;
+            i += 1;
+            break :blk args[i];
+        };
+
+        if (std.mem.eql(u8, arg, "--model")) {
+            if (seen_model) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_model = true;
+            out.serve.model_dir = next_val;
+        } else if (std.mem.eql(u8, arg, "--workloads")) {
+            if (seen_workloads) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_workloads = true;
+            out.workloads_dir = next_val;
+        } else if (std.mem.eql(u8, arg, "--engine")) {
+            if (seen_engine) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_engine = true;
+            out.serve.engine = next_val;
+        } else if (std.mem.eql(u8, arg, "--served-model-name")) {
+            if (seen_name) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_name = true;
+            out.serve.served_model_name = next_val;
+        } else if (std.mem.eql(u8, arg, "--context")) {
+            if (seen_context) return error.DuplicateFlag;
+            seen_context = true;
+            out.serve.context = std.fmt.parseInt(u32, next_val, 10) catch return error.InvalidValue;
+            out.serve.context_set = true;
+        } else if (std.mem.eql(u8, arg, "--max-concurrent")) {
+            if (seen_max_conc) return error.DuplicateFlag;
+            seen_max_conc = true;
+            out.serve.max_concurrent = std.fmt.parseInt(u32, next_val, 10) catch return error.InvalidValue;
+            out.serve.max_concurrent_set = true;
+        } else if (std.mem.eql(u8, arg, "--memory-budget-mb")) {
+            if (seen_mem_mb) return error.DuplicateFlag;
+            seen_mem_mb = true;
+            out.serve.memory_budget_mb = std.fmt.parseInt(u64, next_val, 10) catch return error.InvalidValue;
+        } else if (std.mem.eql(u8, arg, "--engine-options")) {
+            if (seen_engine_opts) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_engine_opts = true;
+            out.serve.engine_options = next_val;
+        } else if (std.mem.eql(u8, arg, "--defaults")) {
+            if (seen_defaults) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_defaults = true;
+            out.serve.defaults = next_val;
+        } else if (std.mem.eql(u8, arg, "--recipe")) {
+            if (seen_recipe) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_recipe = true;
+            out.serve.recipe = next_val;
+        } else if (std.mem.eql(u8, arg, "--variant")) {
+            if (seen_variant) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_variant = true;
+            out.serve.variant = next_val;
+        } else if (std.mem.eql(u8, arg, "--max-body-bytes")) {
+            if (seen_max_body) return error.DuplicateFlag;
+            seen_max_body = true;
+            const n = std.fmt.parseInt(usize, next_val, 10) catch return error.InvalidValue;
+            if (n == 0) return error.InvalidValue;
+            out.serve.max_body_bytes = n;
+        } else if (std.mem.eql(u8, arg, "--chat-template")) {
+            if (seen_template) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_template = true;
+            out.serve.chat_template_path = next_val;
+        } else if (std.mem.eql(u8, arg, "--chat-template-variant")) {
+            if (seen_template_variant) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_template_variant = true;
+            out.serve.chat_template_variant = next_val;
+        } else if (std.mem.eql(u8, arg, "--quicktok-lib")) {
+            if (seen_quicktok_lib) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_quicktok_lib = true;
+            out.serve.quicktok_lib_path = next_val;
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+
+    if (!seen_model) return error.MissingModel;
+    if (!seen_workloads) return error.MissingWorkloads;
+    if (seen_template and seen_template_variant) return error.ConflictingFlags;
+    return out;
 }
 
 pub fn parseRecipeShowArgs(args: []const []const u8) ParseError!RecipeShowArgs {
