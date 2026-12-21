@@ -1,6 +1,6 @@
 # Kernel Groups and DAG Fusion (KGDAG)
 
-Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `300a6b5e` on 2026-12-21. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
+Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
 
 Editing rule: this page names the file that owns each set the code grows (cores, loaders, store hooks, graphs, weight formats, counts) and never copies its members. It may list closed enums, such as core kinds, slot names, rule tags and math-mode tags.
 
@@ -39,7 +39,7 @@ The number of hand-written fused kernels grows with the product of weight format
 | Math order | The reduction order a graph must follow. `fast_lossless` is Quicksilver's own fixed order. `mlx` is MLX's order. |
 | Math mode | The Metal compiler setting (`src/types.zig`). `fast` allows fast math. `precise` uses `MTLMathModeSafe` without floating-point contraction. `mlx_safe` uses `MTLMathModeSafe` with contraction, as stock MLX does. |
 | Math-mode tag | The `contract.KernelGroup` value on a build-matrix entry: `smoke`, `qwen4`, `nax_bf16` or `nax_int8`. It is not a package name. |
-| Smoke kernel | A minimal kernel that tests the generator and the toolchain. It is not a model operation. The `smoke` math-mode tag also covers the fusion extension graphs and the first example graphs, which exist only as host headers. |
+| Smoke kernel | A minimal kernel that tests the generator and the toolchain. It is not a model operation. The `smoke` math-mode tag also covers two more sets in `fusion/src/graphs.zig`. The fusion extension graphs run on Metal in GPU tests (`src/gpu_tests/fusion_x.zig`). The example graphs exist only as host headers. They are the `PHASE1_AOT_MATRIX_HEAD` entries that `DEVICE_SMOKE_GRAPHS_HEAD` leaves out. |
 | NAX | The matrix units of Apple GPUs that Metal 4.0 exposes. |
 | LLVM IR, AIR | LLVM IR is the compiler's intermediate form. AIR is Apple's LLVM IR form of a compiled Metal kernel. |
 | Mutant | A deliberately changed copy of a kernel, used to show that a check can fail. |
@@ -53,7 +53,7 @@ The number of hand-written fused kernels grows with the product of weight format
 
 Each directory under `packages/groups/` is one group. Each group's `quickpack.yaml` states its purpose in `description` and its backends in `endpoints`. The last column says how far each group reaches today.
 
-"Imported by the runtime" means the `quicksilver` module's `imports` list in `build.zig` names the group. "Precompiled" means `src/metal_units.zig` lists its sources. "Dispatch API" means the group's `src/dispatch.zig` selects and dispatches its generated kernels, and `build.zig` exports the group as a public module. Only the GPU tests call the dispatch APIs. The Qwen4 suites use only the `nax_int8` graphs.
+"Imported by the runtime" means the `quicksilver` module's `imports` list in `build.zig` names the group. "Precompiled" means `src/metal_units.zig` lists its sources. "Dispatch API" means the group's `src/dispatch.zig` selects and dispatches its generated kernels, and `build.zig` exports the group as a public module. Only the GPU tests call the dispatch APIs. The Qwen4 suites use the `qwen4` graphs of `fusion` and the `nax_int8` graphs.
 
 | Group | Package name | What it holds | `endpoints` | Status on main |
 |---|---|---|---|---|
@@ -64,10 +64,10 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | `attn` | `quickgroup-attn` | Attention kernels in `shared` and `bf16` parts. The `int8` part has contract types only (`src/int8.zig`). | metal | Precompiled; GPU tests only |
 | `formats` | `quickgroup-formats` | Decode kernels from quantized formats to BF16. | metal, cuda, rdna4, hip | Precompiled; GPU tests only |
 | `llm` | `quickgroup-llm` | The portable `qs.llm` kernels and their ABI. | metal, cuda, rdna4, hip | Imported by the runtime; precompiled |
-| `ops` | `quickgroup-ops` | Foundation compute kernels, moved without change from `src/metal/qs_ops.metal`. | metal | Imported by the runtime; precompiled |
-| `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, moved without change from `src/metal/`. They are not fusion cores. | metal | Imported by the runtime; precompiled |
+| `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. | metal | Imported by the runtime; precompiled |
+| `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. They are not fusion cores. | metal | Imported by the runtime; precompiled |
 | `elem` | `quickgroup-elem` | Metal elementwise kernels. | metal | Imported by the runtime; precompiled |
-| `qwen4` | (no manifest) | The Qwen4 parity and benchmark suites (`src/candidates_*.zig`). It defines no graphs. | not applicable | Qwen4 suites only |
+| `qwen4` | (no manifest) | The Qwen4 parity and benchmark suites (`packages/groups/qwen4/src/candidates_*.zig`). It defines no graphs. | not applicable | Qwen4 suites only |
 
 In the diagram, an arrow points from a module to a module that it imports. The edges come from each manifest's `dependencies:` list and from the module imports in `build.zig`.
 
@@ -116,6 +116,7 @@ flowchart BT
   attn --> core
   attn --> common
   llm --> common
+  nax --> common
   qwen4 --> fusion
   qwen4 --> int8
   qwen4 --> core
@@ -123,7 +124,7 @@ flowchart BT
 
 `fusion` imports the runtime only for shared types such as `MathOrder` and `DType`. The NAX groups import it for the device, pipeline and tensor types of their dispatch APIs. No runtime module imports `fusion`, `nax_bf16` or `nax_int8`.
 
-The generator and its check programs (`packages/groups/fusion_*`) sit outside every group. Two of them, `fusion_gen_main.zig` and `fusion_zero_overhead_check.zig`, import the graphs of `fusion` and both NAX groups. The NAX groups import `fusion`, so these imports inside `fusion` would make a dependency cycle. The `.cpp` programs include only generated headers.
+The generator and its check programs (`packages/groups/fusion_*`) sit outside every group. Two of them, `fusion_gen_main.zig` and `fusion_zero_overhead_check.zig`, import the graphs of `fusion` and both NAX groups. The NAX groups import `fusion`, so these imports inside `fusion` would make a dependency cycle. The positive program, `fusion_gen_verify.cpp`, includes the generated matrix headers and the generated `<group>_all_units.h` umbrella headers. The negative program, `fusion_neg_matrix_hook_mismatch.cpp`, includes the generated matrix headers and also some group `.qkh.hpp` files directly.
 
 <details>
 <summary>Files that each NAX group owns</summary>
@@ -214,7 +215,7 @@ flowchart TD
   header["common/include/qs_kernel.h"]
   gen["qs-fusion-gen<br/>comptime: run the rules, derive Params"]
   all["--all<br/>C++14 host headers"]
-  dev["--device-msl<br/>Metal sources + fusion_kernels.zig"]
+  dev["--device-msl<br/>Metal sources, fusion_metal_units.zig,<br/>fusion_kernels.zig"]
   verify["fusion_gen_verify.cpp and negative tests<br/>host C++14 compile, -Werror"]
   direct["air_proofs.zig and smoke proofs<br/>hand-written direct kernels"]
   zo["zero-overhead check<br/>LLVM IR and AIR, mutants"]
@@ -240,7 +241,7 @@ flowchart TD
 5. Run the zero-overhead check. `packages/groups/fusion_zero_overhead_check.zig` compares generated and hand-written kernels. The next section explains it.
 6. Check Zig source rules. `zig build zigcheck` parses the repository's Zig files with `std.zig.Ast` and applies the rules in `src/zigcheck/table.zig`, which include rows for the fusion sources.
 
-At run time, the Metal backend loads each generated fusion unit from the precompiled `.metallib`; it compiles no Metal source on the served path. `kernel-groups-check` (R2b) and the `metal_units` tests fail if a generated unit is missing from `src/metal_units.zig` or from the precompiled output.
+At run time, the Metal backend loads each generated fusion unit from the precompiled `.metallib`. A unit can lack a precompiled entry. Then the backend records a miss and logs it once, and Release builds compile the Metal source at run time. Debug builds panic instead (`checkPrecompiledHitOrMiss` in `src/backend/metal.zig`). `kernel-groups-check` (R2b) and the `metal_units` tests fail if a generated unit is missing from `src/metal_units.zig` or from the precompiled output.
 
 <details>
 <summary>Generator output details</summary>
@@ -325,7 +326,7 @@ This page does not list a group's cores, loaders, store hooks or graphs, because
 
 ## The kernel registry
 
-`src/kernel_groups/registry.zig` defines the data types for kernel registration and load-time selection. `quicksilver.ext.Registry` (`src/ext/plugin_registry.zig`) runs the lifecycle: build, freeze, resolve and shut down. The diagram shows the designed flow.
+`src/kernel_groups/registry.zig` defines the data types for kernel registration and load-time selection. `quicksilver.ext.Registry` (`src/ext/plugin_registry.zig`) runs the registry lifecycle. It accepts registrations while it builds, and then it freezes, resolves dispatch tables and shuts down. The diagram shows the designed flow.
 
 ```mermaid
 sequenceDiagram
@@ -384,7 +385,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | Rules, generator, host headers, zero overhead | `zig build quickgroup-fusion-test` | Steps 1 to 5 of [The build flow](#the-build-flow), plus comptime refusal tests in `fusion/test/` and `build.zig` | Yes, through `zig build test` |
 | NAX groups | `zig build quickgroup-nax-bf16-test`, `zig build quickgroup-nax-int8-test` | Each group's tests, including its expected matrix-entry count | Yes, through `zig build test` |
 | Zig source rules | `zig build zigcheck` | Rules in `src/zigcheck/table.zig` | Yes, through `zig build test` |
-| Kernel-group invariants | `zig build kernel-groups-check` | Rules R1, R2, R2b, R3 and R4 in `packages/groups/kernel_groups_check.zig`. They cover each group's unit list, `backends.tsv` rows, math modes in `src/metal_units.zig`, `endpoints`, and `dependencies:` coverage and acyclicity. R4 has no tracked exceptions, and a test keeps `TRACKED_EXCEPTIONS` empty. | Yes, through `zig build test` |
+| Kernel-group invariants | `zig build kernel-groups-check` | Rules R1, R2, R2b, R3 and R4 in `packages/groups/kernel_groups_check.zig`. They cover each group's unit list, `backends.tsv` rows, math modes in `src/metal_units.zig`, `endpoints`, and `dependencies:` coverage and acyclicity. R2b also requires `src/metal_units.zig` to list every generated unit in `manifest.tsv`. R4 has no tracked exceptions, and a test keeps `TRACKED_EXCEPTIONS` empty. | Yes, through `zig build test` |
 | GPU execution | `zig build gpu-test` | Fused kernels run on a Metal device against references (`src/gpu_tests/fusion*.zig`), including the NAX dispatch APIs | Yes, in both GPU CI lanes ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) owns when each runs). The macOS job builds the test binary with `gpu-test-build`; NAX sections skip on a device without NAX. |
 | Qwen4 candidate parity | `zig build qwen4-fus-parity` | Candidates with a Metal control must match it bit for bit | No |
 | Qwen4 candidate timing | `zig build qwen4-fus-bench -Dmicrobench=<path>` | Paired A/B timing and bit-exact checks of candidates against their controls, on a GPU | No |

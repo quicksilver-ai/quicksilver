@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against 4b8f7561 on 2026-12-21. It describes the code on main, not plans. "We" is the Quicksilver maintainers.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against d69de523 on 2026-12-21. It describes the code on main, not plans. "We" is the Quicksilver maintainers.
 
 ## Summary
 
@@ -29,7 +29,7 @@ The diagram names selected types only. The tables below give each layer's parts.
 
 #### Backend status
 
-This table is the one owner of backend status. `BackendKind` names the kinds. `packages/quickdevice/src/backend_catalog.zig` owns the package names and whether `qpk add backend:<name>` accepts each one (`qpk_shorthand_supported`).
+This table is the one owner of backend status. The [project scope](EPIC.md#scope) makes Metal the active backend and defers CUDA and AMD. `BackendKind` names the kinds. `packages/quickdevice/src/backend_catalog.zig` owns the package names and whether `qpk add backend:<name>` accepts each one (`qpk_shorthand_supported`).
 
 | Kind | Package | Status on main | `qpk add` |
 | --- | --- | --- | --- |

@@ -1,6 +1,6 @@
 # Two ways to bring an LLM engine to Quicksilver
 
-**Status:** design overview for quicksilver-ai/quicksilver main, checked against 4b8f7561 on 2026-12-21.
+**Status:** design overview for quicksilver-ai/quicksilver main, checked against d69de523 on 2026-12-21.
 
 Quicksilver accepts an LLM engine by two routes. An existing MLX-C engine can relink against the partial `mlx_*` C ABI of `libquicksilver`. A new engine can build on the native LLM interface, `quicksilver.llm` (`src/llm.zig`). Both routes call the same operations (`src/ops.zig`, `src/ext/llm.zig`), and the operations call the backend through `backend.VTable`. [ARCHITECTURE.md](ARCHITECTURE.md#backend-status) gives the status of each backend.
 
@@ -41,7 +41,7 @@ The [shared boundary rules](EPIC.md#shared-boundary) say what evidence each clai
 - [Vulkan compute compatibility](VULKAN-COMPAT-EPIC.md) · [Issue #117](https://github.com/quicksilver-ai/quicksilver/issues/117)
 - [RDNA device and kernel compatibility](RDNA-COMPAT-EPIC.md) · [Issue #118](https://github.com/quicksilver-ai/quicksilver/issues/118)
 
-The CUDA execution backend comes first. CUDA, HIP, ROCm and Vulkan client compatibility are future work. RDNA is a hardware target. `qpk` refuses the AMD backends in this release (`qpk_shorthand_supported` in `packages/quickdevice/src/backend_catalog.zig`). Their operations return `UnsupportedOperation` until hardware qualification.
+The [project scope](EPIC.md#scope) says which tracks are active and which are deferred. RDNA is a hardware target. `qpk` refuses the AMD backends in this release (`qpk_shorthand_supported` in `packages/quickdevice/src/backend_catalog.zig`). Their operations return `UnsupportedOperation` until hardware qualification.
 
 ## Terms
 
