@@ -318,9 +318,12 @@ void synchronize(ThreadLocalStream s) {
   MLXC_CALL(mlx_synchronize_thread_local, registry().find_tls(s));
 }
 
+// MLX 0.33.0's clear_streams (scheduler.cpp:37-41) drops the compile cache and the command
+// encoders (the calling thread's, and the global ones when called on the main thread). It
+// leaves every thread's default stream as it was (stream.cpp default_stream_storage), so the
+// per-thread cache of default streams stays valid in every thread and is not cleared.
 void clear_streams() {
   MLXC_CALL(mlx_clear_streams);
-  tls_default_streams.clear();
 }
 
 } // namespace mlx::core
