@@ -2430,7 +2430,7 @@ test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, 
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "uninit.safetensors", .{ .follow_symlinks = false }));
 }
 
-test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes and dropHold madvise preserves sibling bits" {
+test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes and releases on drop" {
     const m = qs.mlx;
     const gs = m.gpuStream();
     defer m.shutdown();
@@ -2542,32 +2542,22 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_with_view));
     try std.testing.expectEqual(active_loaded, active_with_view);
 
-    const advised_before = m.managedDropAdvisedBytesForTest();
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(arr_a));
     try std.testing.expectEqual(@as(usize, 3), owner.refs.load(.acquire));
-    try std.testing.expectEqual(advised_before, m.managedDropAdvisedBytesForTest());
     var active_after_root_drop: usize = 0;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_after_root_drop));
     try std.testing.expectEqual(active_loaded, active_after_root_drop);
     try std.testing.expectEqualSlices(u8, a_host[16..272], m.mlx_array_data_uint8(view_a).?[0..256]);
 
     // 3. Dropping the last view of `arr_a` runs `ArrayBox.dropHold`: decrements active memory by
-    //    exactly `a_bytes`, drops `owner.refs` to 2 (shard stays mapped), advises strictly interior
-    //    pages of `a`, and leaves sibling tensors `b` and `c` readable with identical bits on CPU + GPU.
+    //    exactly `a_bytes`, drops `owner.refs` to 2 (shard stays mapped), and leaves sibling
+    //    tensors `b` and `c` readable with identical bits on CPU + GPU.
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(view_a));
     try std.testing.expectEqual(@as(usize, 2), owner.refs.load(.acquire));
     try std.testing.expect(!owner.unmapped.load(.acquire));
     var active_after_a: usize = 0;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_after_a));
     try std.testing.expectEqual(active_before + b_bytes + c_bytes, active_after_a);
-    const advised_after_a = m.managedDropAdvisedBytesForTest();
-    if (comptime @import("builtin").os.tag == .macos) {
-        const pg = std.heap.pageSize();
-        const a_start = std.mem.alignForward(usize, @intFromPtr(a_slice.ptr), pg);
-        const a_end = std.mem.alignBackward(usize, @intFromPtr(a_slice.ptr) + a_bytes, pg);
-        try std.testing.expect(a_end > a_start);
-        try std.testing.expectEqual(advised_before + (a_end - a_start), advised_after_a);
-    }
 
     try std.testing.expectEqualSlices(u8, b_host, m.mlx_array_data_uint8(arr_b).?[0..b_bytes]);
     try std.testing.expectEqualSlices(u8, &c_host, m.mlx_array_data_uint8(arr_c).?[0..c_bytes]);
@@ -2585,11 +2575,9 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
         try std.testing.expectEqualSlices(u8, &c_host, m.mlx_array_data_uint8(c_copy).?[0..c_bytes]);
     }
 
-    // 4. Drop small sibling `c` (< 1 OS page): zero interior pages exist, so madvise must NOT
-    //    touch boundary pages shared with `b`, while active memory drops by `c_bytes`.
+    // 4. Drop small sibling `c`: active memory drops by `c_bytes` and `b` stays intact.
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(arr_c));
     try std.testing.expectEqual(@as(usize, 1), owner.refs.load(.acquire));
-    try std.testing.expectEqual(advised_after_a, m.managedDropAdvisedBytesForTest());
     var active_after_c: usize = 0;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_after_c));
     try std.testing.expectEqual(active_before + b_bytes, active_after_c);
@@ -2609,19 +2597,17 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_after_all));
     try std.testing.expectEqual(active_before, active_after_all);
 
-    // 6. Borrowed `.managed_payload` (`dtor == null`): counts active memory on create/free,
-    //    does NOT issue `madvise` on drop, and leaves caller buffer untouched.
+    // 6. Borrowed `.managed_payload` (`dtor == null`): counts active memory on create/free
+    //    and leaves caller buffer untouched.
     const borrowed = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), 32768);
     defer std.testing.allocator.free(borrowed);
     for (borrowed, 0..) |*v, i| v.* = @truncate(i ^ 0x5A);
-    const advised_pre_borrow = m.managedDropAdvisedBytesForTest();
     const borrow_arr = m.mlx_array_new_data_managed_payload(borrowed.ptr, &[_]c_int{32768}, 1, .uint8, null, null);
     try std.testing.expect(borrow_arr.ctx != null);
     var active_borrowed: usize = 0;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_borrowed));
     try std.testing.expectEqual(active_before + 32768, active_borrowed);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(borrow_arr));
-    try std.testing.expectEqual(advised_pre_borrow, m.managedDropAdvisedBytesForTest());
     var active_post_borrow: usize = 0;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_post_borrow));
     try std.testing.expectEqual(active_before, active_post_borrow);
