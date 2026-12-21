@@ -12,6 +12,9 @@
 const std = @import("std");
 const quickdevice_build = @import("quickdevice");
 const build_graph_audit = @import("scripts/build_graph_audit.zig");
+pub const DepRootOverride = build_graph_audit.DepRootOverride;
+pub const ConsumerAuditOptions = build_graph_audit.ConsumerAuditOptions;
+pub const addGraphAuditStep = build_graph_audit.addConsumerGraphAudit;
 const nax_bf16_units = @import("packages/groups/nax_bf16/units.zig");
 const nax_int8_units = @import("packages/groups/nax_int8/units.zig");
 
@@ -250,6 +253,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .target = opts.target,
         .optimize = opts.optimize,
         .imports = &.{
+            .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
@@ -290,6 +294,11 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .optimize = .ReleaseFast,
             .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
         });
+        const kg_elem_host = b.createModule(.{
+            .root_source_file = b.path("packages/groups/elem/root.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+        });
         const kg_llm_host = b.createModule(.{
             .root_source_file = b.path("packages/groups/llm/root.zig"),
             .target = host,
@@ -316,6 +325,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .target = host,
             .optimize = .ReleaseFast,
             .imports = &.{
+                .{ .name = "quickgroup_elem", .module = kg_elem_host },
                 .{ .name = "quickgroup_llm", .module = kg_llm_host },
                 .{ .name = "quickgroup_ops", .module = kg_ops_host },
                 .{ .name = "quickgroup_nax", .module = kg_nax_host },
@@ -338,6 +348,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             kg_smoke_host,
             metal_verify_host,
             kg_formats_host,
+            kg_elem_host,
             kg_llm_host,
             kg_ops_host,
             kg_nax_host,
@@ -968,14 +979,18 @@ pub fn addZigCheck(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    metal_units_mod: *std.Build.Module,
+    qsenv_mod: *std.Build.Module,
 ) *std.Build.Step {
-    return addZigCheckHandles(b, test_step, optimize).step;
+    return addZigCheckHandles(b, test_step, optimize, metal_units_mod, qsenv_mod).step;
 }
 
 fn addZigCheckHandles(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    metal_units_mod: *std.Build.Module,
+    qsenv_mod: *std.Build.Module,
 ) ZigCheckHandles {
     const host = b.graph.host;
     // Detect repo root, active Zig std dir, and any unpacked CI toolchain directory under repo root.
@@ -1023,7 +1038,11 @@ fn addZigCheckHandles(
         .root_source_file = b.path("src/zigcheck/tests.zig"),
         .target = host,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "metal_units", .module = metal_units_mod },
+        },
     });
+    test_mod.addImport("qsenv", qsenv_mod);
     test_mod.addOptions("zc_test_opts", zc_test_opts);
     const unit_tests = b.addTest(.{
         .name = "zigcheck-unit-test",
@@ -1036,11 +1055,16 @@ fn addZigCheckHandles(
         .root_source_file = b.path("src/zigcheck/main.zig"),
         .target = host,
         .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "metal_units", .module = metal_units_mod },
+        },
     });
+    exe_mod.addImport("qsenv", qsenv_mod);
     const exe = b.addExecutable(.{
         .name = "zigcheck",
         .root_module = exe_mod,
     });
+    b.installArtifact(exe);
     const run_check = b.addRunArtifact(exe);
     run_check.addDirectoryArg(b.path("."));
     if (detected_skip_root_dir) |base| {
@@ -1382,7 +1406,30 @@ pub fn build(b: *std.Build) void {
         objc_no_env_step.dependOn(&run_grep.step);
     }
 
-    const zc_handles = addZigCheckHandles(b, test_step, optimize);
+    // Host-independent kernel-group `quickpack.yaml` dependency-coverage and acyclicity check (#905).
+    {
+        const kg_manifest_mod = b.createModule(.{
+            .root_source_file = b.path("packages/groups/manifest_deps_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core_host.fsopen },
+                .{ .name = "qsyaml", .module = core_host.qsyaml },
+            },
+        });
+        const kg_manifest_tests = b.addTest(.{
+            .name = "kernel-group-manifest-check",
+            .root_module = kg_manifest_mod,
+        });
+        const run_kg_manifest = b.addRunArtifact(kg_manifest_tests);
+        run_kg_manifest.setCwd(b.path("."));
+        run_kg_manifest.has_side_effects = true;
+        test_step.dependOn(&run_kg_manifest.step);
+        b.step("kernel-group-manifest-check", "Verify packages/groups/*/quickpack.yaml deps cover @import/.cpp_header/#include and are acyclic").dependOn(&run_kg_manifest.step);
+    }
+
+    const zc_handles = addZigCheckHandles(b, test_step, optimize, core_host.metal_units, core_host.qsenv);
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{
@@ -1761,11 +1808,19 @@ pub fn build(b: *std.Build) void {
     const update_env_docs_step = b.step("update-env-docs", "Regenerate docs/ENVIRONMENT.md from packages/qsenv/src/qsenv.zig");
     update_env_docs_step.dependOn(&run_gen_env_docs.step);
 
-    // Compile and execute `qsenv-gen-docs` into a scratch build output during `qsenv-test` (and
-    // `zig build test`) so `update-env-docs` cannot silently rot without mutating the source tree.
+    // Compile and run `qsenv-gen-docs` to a scratch output plus the cross-language name check
+    // on every `qsenv-test` (and `zig build test`) so neither can silently rot.
     const run_gen_env_docs_smoke = b.addRunArtifact(qsenv_gen_docs_exe);
     _ = run_gen_env_docs_smoke.addOutputFileArg("ENVIRONMENT.md");
     qsenv_test_step.dependOn(&run_gen_env_docs_smoke.step);
+
+    const check_env_names_cmd = b.addSystemCommand(&.{ "python3", "scripts/check-env-names.py", "--self-test", "--names-exe" });
+    check_env_names_cmd.setCwd(b.path("."));
+    check_env_names_cmd.addFileArg(qsenv_gen_docs_exe.getEmittedBin());
+    check_env_names_cmd.addArg("--repo-root");
+    check_env_names_cmd.addDirectoryArg(b.path("."));
+    check_env_names_cmd.has_side_effects = true;
+    qsenv_test_step.dependOn(&check_env_names_cmd.step);
 
     const qsyaml_unit_tests = b.addTest(.{
         .name = "qsyaml-unit-test",
@@ -2069,6 +2124,37 @@ pub fn build(b: *std.Build) void {
     } else {
         quicktok_dylib_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-test").step);
         quicktok_dylib_tsan_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-tsan-test").step);
+    }
+
+    const quicktok_golden_manifest_opt = b.option([]const u8, "quicktok-golden-manifest", "Path to golden_manifest.json produced by scripts/quicktok/gen_golden.py (required for quicktok-golden-test)");
+    const quicktok_golden_step = b.step("quicktok-golden-test", "Replay real-model golden_manifest.json through Zig quicktok wrapper (requires -Dquicktok-lib and -Dquicktok-golden-manifest)");
+    if (quicktok_lib_opt != null and quicktok_golden_manifest_opt != null) {
+        const quicktok_golden_opts = b.addOptions();
+        quicktok_golden_opts.addOption([]const u8, "quicktok_lib_path", quicktok_lib_opt.?);
+        quicktok_golden_opts.addOption([]const u8, "golden_manifest_path", quicktok_golden_manifest_opt.?);
+        const quicktok_golden_test_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quicktok/src/golden_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core.fsopen },
+                .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quicktok_golden_opts", .module = quicktok_golden_opts.createModule() },
+            },
+        });
+        quicktok_golden_test_mod.addAnonymousImport("allowlist_rs", .{
+            .root_source_file = b.path("packages/quicktok/rust/src/allowlist.rs"),
+        });
+        const quicktok_golden_tests = b.addTest(.{
+            .name = "quicktok-golden-test",
+            .root_module = quicktok_golden_test_mod,
+        });
+        const run_quicktok_golden = b.addRunArtifact(quicktok_golden_tests);
+        run_quicktok_golden.has_side_effects = true;
+        quicktok_golden_step.dependOn(&run_quicktok_golden.step);
+    } else {
+        quicktok_golden_step.dependOn(&b.addFail("-Dquicktok-lib=<path> and -Dquicktok-golden-manifest=<path> are required for quicktok-golden-test").step);
     }
 
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
@@ -2795,6 +2881,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_elem", .module = core.quickgroup_elem },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },

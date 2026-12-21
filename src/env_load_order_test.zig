@@ -51,7 +51,7 @@ test "ENV-O L3: lookupRegistered(.hip) loads plugin on QUICKSILVER_BACKEND_PATH 
 test "ENV-O L3-invalid: lookupRegistered(.hip) returns InvalidEnvValue on invalid env" {
     try std.testing.expectError(qs.Error.InvalidEnvValue, qs.BackendRegistry.lookupRegistered(.hip));
     try std.testing.expectEqual(@as(usize, 0), qs.BackendRegistry.discoveryFailureCount());
-    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), "QS_EAGER_V2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.config.envName(.eager_v2)) != null);
 }
 
 test "ENV-O L4: getMathOrder first call honors QUICKSILVER_MATH_ORDER=mlx" {
@@ -63,7 +63,7 @@ test "ENV-O L5: invalid env fails Context.init then getMathOrder returns Invalid
     try std.testing.expectError(qs.Error.InvalidEnvValue, qs.Context.init(std.testing.allocator));
     try std.testing.expectError(qs.Error.InvalidEnvValue, qs.getMathOrder());
     try std.testing.expectError(qs.Error.InvalidEnvValue, qs.isMlxMathOrder());
-    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), "QS_EAGER_V2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qs.lastEnvError(), qs.config.envName(.eager_v2)) != null);
     if (comptime builtin.os.tag.isDarwin()) {
         var avail: bool = true;
         try std.testing.expectEqual(@as(c_int, -1), qs.mlx.mlx_metal_is_available(&avail));

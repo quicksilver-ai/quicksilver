@@ -12,7 +12,6 @@ cd "$root"
 export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_COUNT=1
 export GIT_CONFIG_KEY_0="url.file://$root/.insteadOf"
 export GIT_CONFIG_VALUE_0=https://github.com/fixture/
-unset QPK_RECIPES
 reject() {
     if "$@" >log 2>&1; then
         echo "unexpected success $*" >&2

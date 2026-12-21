@@ -468,7 +468,7 @@ YAML
 rm quickpack.lock
 "$qpk" install --endpoint cpu --device apple-m4
 "$qpk" verify --endpoint cpu --device apple-m4
-reject "$qpk" verify --endpoint metal
+reject "$qpk" verify --endpoint metal --device apple-m4
 grep -q ResolutionDrift log
 
 # R23: nested .git, planted symlink, and mode change inside installed package fail verify and frozen preflight.
@@ -575,6 +575,6 @@ rm -f ran.marker
 reject "$qpk" run --endpoint cpu --device profiles/dev-b.yaml probe
 grep -q ResolutionDrift log
 test ! -e ran.marker
-reject env QUICKSILVER_ENDPOINT="metal" "$qpk" probe
+reject env QUICKSILVER_ENDPOINT="metal" QPK_DEVICE="profiles/dev-a.yaml" "$qpk" probe
 grep -q ResolutionDrift log
 test ! -e ran.marker

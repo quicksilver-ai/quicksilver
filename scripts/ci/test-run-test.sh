@@ -1186,7 +1186,6 @@ t7_fx_expect_fail "T7a13 gate refuses duplicate test-lib.sh source lines" \
 # T7b: each converted / reordered script refuses a direct /bin/bash run.
 t7b_bad=""
 for rel in \
-  scripts/test-cuda-recipe.sh \
   scripts/test-registry-asan.sh \
   scripts/check-registry-lifecycle.sh \
   scripts/test-qpk-runtime.sh \

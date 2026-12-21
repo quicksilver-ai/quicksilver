@@ -152,6 +152,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "backend_catalog", .module = backend_catalog_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
             .{ .name = "qpk_build_opts", .module = build_opts_mod },
         },
     });

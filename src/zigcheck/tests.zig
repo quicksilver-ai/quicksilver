@@ -2768,54 +2768,100 @@ test "QPK-1: untrusted-git subcommand allowlist enforces single commit reader, l
     }
 }
 
-test "live rows QPK-2 and QPK-3: forbid probeHost in quickpack and confine observeHostNax to runner defaultNaxObserver" {
+test "live row QD-PROBE-1 (#826 R9): only quickdevice probes (replaces QPK-2 and QPK-3)" {
     const a = std.testing.allocator;
 
-    var qpk_2: ?zc.Row = null;
-    var qpk_3: ?zc.Row = null;
+    var qd_probe_1: ?zc.Row = null;
     for (zc.table.rows) |row| {
-        if (std.mem.eql(u8, row.id, "QPK-2")) qpk_2 = row;
-        if (std.mem.eql(u8, row.id, "QPK-3")) qpk_3 = row;
+        try std.testing.expect(!std.mem.eql(u8, row.id, "QPK-2"));
+        try std.testing.expect(!std.mem.eql(u8, row.id, "QPK-3"));
+        if (std.mem.eql(u8, row.id, "QD-PROBE-1")) qd_probe_1 = row;
     }
-    try std.testing.expect(qpk_2 != null);
-    try std.testing.expect(qpk_3 != null);
+    try std.testing.expect(qd_probe_1 != null);
 
-    // 1. QPK-2 forbids probeHost anywhere in packages/quickpack/src/ (ignores comments and strings).
+    // Strip live allow list for isolated negative tests; keep full row for runner allow test.
+    var row_no_allow = qd_probe_1.?;
+    row_no_allow.allow = &.{};
+
+    const Helper = struct {
+        fn runOne(alloc: std.mem.Allocator, row: zc.Row, path: []const u8, src: []const u8) !zc.Report {
+            const single = [_]zc.Row{row};
+            var st = try zc.rules.RunState.init(alloc, &single, NO_ALLOW);
+            defer st.deinit(alloc);
+            var r: zc.Report = .{};
+            errdefer r.deinit(alloc);
+            for (row.owners) |o| {
+                if (!std.mem.eql(u8, o.path, path)) {
+                    try zc.rules.checkBytes(alloc, o.path, "pub fn _owner() void {}\n", &single, NO_ALLOW, &st, &r);
+                }
+            }
+            try zc.rules.checkBytes(alloc, path, src, &single, NO_ALLOW, &st, &r);
+            try st.finalize(alloc, &single, NO_ALLOW, &r);
+            return r;
+        }
+    };
+
+    // 1. Non-owners anywhere in src/ or packages/ are caught for every probing symbol.
     {
-        const single = [_]zc.Row{qpk_2.?};
-        const bad = "pub fn detect() !void { _ = try quickdevice.probeHost(a, .{}); }\n";
-        var r_bad = try zc.checkSource(a, "packages/quickpack/src/recipe.zig", bad, &single, NO_ALLOW);
-        defer r_bad.deinit(a);
-        try expectSingleFinding(&r_bad, "QPK-2", 1, 45, "detect");
+        const bad_qpk = "pub fn detect() !void { _ = try quickdevice.probeHost(a, .{}); }\n";
+        var r_qpk = try Helper.runOne(a, row_no_allow, "packages/quickpack/src/recipe.zig", bad_qpk);
+        defer r_qpk.deinit(a);
+        try expectSingleFinding(&r_qpk, "QD-PROBE-1", 1, 45, "detect");
 
+        const bad_rt = "pub fn detect() !void { _ = try quickdevice.probeHostDevices(a, .{}); }\n";
+        var r_rt = try Helper.runOne(a, row_no_allow, "src/backend/backend.zig", bad_rt);
+        defer r_rt.deinit(a);
+        try expectSingleFinding(&r_rt, "QD-PROBE-1", 1, 45, "detect");
+
+        const bad_obs = "pub fn detect() void { _ = qd_observe.observeAll(&buf); }\n";
+        var r_obs = try Helper.runOne(a, row_no_allow, "packages/quickserve/src/main.zig", bad_obs);
+        defer r_obs.deinit(a);
+        try expectSingleFinding(&r_obs, "QD-PROBE-1", 1, 39, "detect");
+
+        const bad_c = "pub fn detect() void { _ = qd_observe_all(null, 0, null); }\n";
+        var r_c = try Helper.runOne(a, row_no_allow, "src/backend/metal.zig", bad_c);
+        defer r_c.deinit(a);
+        try expectSingleFinding(&r_c, "QD-PROBE-1", 1, 28, "detect");
+
+        const bad_cabi = "pub fn detect() void { _ = quickdevice.c_abi.qs_device_probe(0); }\n";
+        var r_cabi = try Helper.runOne(a, row_no_allow, "src/backend/backend.zig", bad_cabi);
+        defer r_cabi.deinit(a);
+        try expectSingleFinding(&r_cabi, "QD-PROBE-1", 1, 46, "detect");
+
+        // Comments and string literals mentioning probeHost are ignored.
         const clean =
             \\// quickdevice.probeHost is mentioned in a comment only
             \\pub const msg = "quickdevice.probeHost did not observe NAX";
             \\pub fn ok() void {}
             \\
         ;
-        var r_clean = try zc.checkSource(a, "packages/quickpack/src/runner.zig", clean, &single, NO_ALLOW);
+        var r_clean = try Helper.runOne(a, row_no_allow, "packages/quickpack/src/runner.zig", clean);
         defer r_clean.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), r_clean.findings.items.len);
     }
 
-    // 2. QPK-3 forbids observeHostNax anywhere in packages/quickpack/src/ (#823).
+    // 2. Owners inside packages/quickdevice/src/ pass cleanly.
     {
-        const single = [_]zc.Row{qpk_3.?};
-        const bad = "pub fn bad(a: anytype) !bool { return quickdevice.observeHostNax(a); }\n";
-        var r_bad = try zc.checkSource(a, "packages/quickpack/src/runner.zig", bad, &single, NO_ALLOW);
-        defer r_bad.deinit(a);
-        try expectSingleFinding(&r_bad, "QPK-3", 1, 51, "bad");
-
-        const clean =
-            \\// observeHostNax is mentioned in a comment only
-            \\pub const msg = "observeHostNax";
-            \\pub fn ok() void {}
+        const owner_src =
+            \\pub fn f(a: anytype) !void {
+            \\    _ = try probeHost(a, .{});
+            \\    _ = try probeHostDevices(a, .{});
+            \\    _ = try observeHostNax(a);
+            \\}
             \\
         ;
-        var r_clean = try zc.checkSource(a, "packages/quickpack/src/runner.zig", clean, &single, NO_ALLOW);
-        defer r_clean.deinit(a);
-        try std.testing.expectEqual(@as(usize, 0), r_clean.findings.items.len);
+        var r_owner = try Helper.runOne(a, row_no_allow, "packages/quickdevice/src/probe.zig", owner_src);
+        defer r_owner.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_owner.findings.items.len);
+    }
+
+    // 3. QD-PROBE-1 forbids observeHostNax anywhere outside quickdevice (including runner.zig, #823).
+    {
+        try std.testing.expectEqual(@as(usize, 0), qd_probe_1.?.allow.len);
+        const bad_runner = "pub fn bad(a: anytype) !bool { return quickdevice.observeHostNax(a); }\n";
+        var r_bad = try Helper.runOne(a, qd_probe_1.?, "packages/quickpack/src/runner.zig", bad_runner);
+        defer r_bad.deinit(a);
+        try expectSingleFinding(&r_bad, "QD-PROBE-1", 1, 51, "bad");
     }
 }
 
@@ -3677,7 +3723,7 @@ test "FS-2 receiver_aware_calls: catches colliding raw calls, qualified refs, an
 
 // ── Test 19: `literal_arg` (`FS-D`) red/green fixtures, bypasses, and audited tag counts ──
 
-test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field, audits typed/entry/home_config with ZC-STALE" {
+test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field, audits typed/entry/home_config/output with ZC-STALE" {
     const a = std.testing.allocator;
     const fsd_live = findLiveRow("FS-D") orelse return error.MissingFsDRow;
 
@@ -3813,9 +3859,9 @@ test "FS-D literal_arg: enforces literal Policy, catches escapes/aliases/@field,
         try expectSingleFinding(&r, "FS-D", 4, 36, "mix");
     }
 
-    // 3. Audited tags (.typed, .entry, .home_config): unlisted fails, exact count passes,
+    // 3. Audited tags (.typed, .entry, .home_config, .output): unlisted fails, exact count passes,
     //    excess count reports 2nd hit, 0 hits triggers ZC-STALE, aliased import + quoted tag caught.
-    for ([_][]const u8{ "typed", "entry", "home_config" }) |tag| {
+    for ([_][]const u8{ "typed", "entry", "home_config", "output" }) |tag| {
         const allow_one = [_]zc.Allow{.{
             .site = .{ .path = "src/aud.zig", .decl = "load" },
             .name = tag,
@@ -4194,22 +4240,48 @@ test "ENV-Z V6: ENV-1a, ENV-1b, ENV-2, ENV-3, ENV-4 catch every env read/write/l
     }
 }
 
-test "live row QPK-BOUNDARY-1: strings_only_in_owners confines RESERVED_KEYS literals to declaration.zig" {
+test "live row ENV-3 (D2): comptime qsenv.TABLE names confine non-POSIX env literals to qsenv while os_standard HOME passes" {
     const a = std.testing.allocator;
-    var row_opt: ?zc.Row = null;
-    for (zc.table.rows) |row| {
-        if (std.mem.eql(u8, row.id, "QPK-BOUNDARY-1")) row_opt = row;
-    }
-    try std.testing.expect(row_opt != null);
-    const single = [_]zc.Row{row_opt.?};
+    // QPK-BOUNDARY-1 is deleted and subsumed by ENV-3.
+    try std.testing.expect(findLiveRow("QPK-BOUNDARY-1") == null);
 
-    const owner_src = "pub const ENDPOINT_VAR = \"QUICKSILVER_ENDPOINT\";\n";
-    // Owner passes; non-owner string literal (including hex-escaped) is caught.
+    var env3 = findLiveRow("ENV-3") orelse return error.MissingEnv3Row;
+    env3.allow = &.{};
+    const single = [_]zc.Row{env3};
+
+    // Owner (`packages/qsenv/src/qsenv.zig`) passes; non-owner literal `"QPK_DEVICE"` (including
+    // hex-escaped) fails ENV-3; `os_standard` `"HOME"` passes outside qsenv.
     var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
     defer st.deinit(a);
     var r: zc.Report = .{};
     defer r.deinit(a);
-    try zc.rules.checkBytes(a, "packages/quickpack/src/declaration.zig", owner_src, &single, NO_ALLOW, &st, &r);
+    try zc.rules.checkBytes(
+        a,
+        "packages/qsenv/src/qsenv.zig",
+        "pub const X = \"\\x51PK_DEVICE\";\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try zc.rules.checkBytes(
+        a,
+        "packages/qsenv/src/tests.zig",
+        "pub const Y = \"\\x51PK_ENDPOINT\";\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try zc.rules.checkBytes(
+        a,
+        "packages/quickpack/src/runner.zig",
+        "pub fn okHome() []const u8 { return \"HOME\"; }\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
     try zc.rules.checkBytes(
         a,
         "packages/quickpack/src/runner.zig",
@@ -4220,7 +4292,7 @@ test "live row QPK-BOUNDARY-1: strings_only_in_owners confines RESERVED_KEYS lit
         &r,
     );
     try st.finalize(a, &single, NO_ALLOW, &r);
-    try expectSingleFinding(&r, "QPK-BOUNDARY-1", 1, 34, "bad");
+    try expectSingleFinding(&r, "ENV-3", 1, 34, "bad");
 }
 
 test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to declared owners (runner.zig excluded)" {
@@ -4228,7 +4300,7 @@ test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to decl
     const cap1 = findLiveRow("CAP-1") orelse return error.MissingCap1Row;
     const cap2 = findLiveRow("CAP-2") orelse return error.MissingCap2Row;
 
-    // CAP-1: packages/quickpack/src/runner.zig is NOT an owner (avoids clash with QPK-2/QPK-3).
+    // CAP-1: packages/quickpack/src/runner.zig is NOT an owner (avoids clash with QD-PROBE-1).
     {
         const single = [_]zc.Row{cap1};
         var r_bad = try zc.checkSource(
@@ -4275,4 +4347,58 @@ test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to decl
         defer r_ok.deinit(a);
         try std.testing.expect(!hasFindingId(&r_ok, "CAP-2"));
     }
+}
+
+test "live row MU-1: rejects Metal/kernel source embeds in src/ while allowing non-Metal .tsv/.cu embeds" {
+    const a = std.testing.allocator;
+    var mu1 = findLiveRow("MU-1") orelse return error.MissingMu1Row;
+    mu1.allow = &.{};
+    const single = [_]zc.Row{mu1};
+
+    var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+    defer st.deinit(a);
+    var r: zc.Report = .{};
+    defer r.deinit(a);
+
+    // Owner (`src/metal_units.zig`) passes for `.metal`.
+    try zc.rules.checkBytes(
+        a,
+        "src/metal_units.zig",
+        "pub const OK = @" ++ "embedFile(\"unit.metal\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    // Non-Metal data (`.tsv`) and CUDA (`.cu`) pass outside `metal_units.zig`.
+    try zc.rules.checkBytes(
+        a,
+        "src/mlx_compat/dtype_rules.zig",
+        "const table = @" ++ "embedFile(\"dtype_rules.tsv\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try zc.rules.checkBytes(
+        a,
+        "src/ops.zig",
+        "pub const CUDA_SRC = @" ++ "embedFile(\"cuda/rmsnorm.cu\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    // Metal source (`.metal`) outside `metal_units.zig` fails `MU-1`.
+    try zc.rules.checkBytes(
+        a,
+        "src/ops.zig",
+        "pub const BAD = @" ++ "embedFile(\"rogue.metal\");\n",
+        &single,
+        NO_ALLOW,
+        &st,
+        &r,
+    );
+    try st.finalize(a, &single, NO_ALLOW, &r);
+    try expectSingleFinding(&r, "MU-1", 1, 17, "BAD");
 }

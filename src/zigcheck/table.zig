@@ -3,9 +3,39 @@
 //!
 //! Rows are sorted by `id` (one block per row) to keep rebases mechanical across owner PRs.
 
+const std = @import("std");
+const metal_units = @import("metal_units");
+const qsenv = @import("qsenv");
 const root = @import("root.zig");
 const Row = root.Row;
 const Allow = root.Allow;
+
+const ENV_3_BASE_STRINGS = [_][]const u8{
+    "get" ++ "env",
+    "env" ++ "iron",
+    "/proc/self/env" ++ "iron",
+};
+
+/// Comptime-computed string list for `ENV-3`: raw-env symbols plus every non-POSIX
+/// (`!os_standard`) environment variable name owned by `qsenv.TABLE`.
+const ENV_3_STRINGS: []const []const u8 = blk: {
+    @setEvalBranchQuota(10000);
+    var count: usize = ENV_3_BASE_STRINGS.len;
+    for (qsenv.TABLE) |row| {
+        if (!row.os_standard) count += 1;
+    }
+    var list: [count][]const u8 = undefined;
+    for (ENV_3_BASE_STRINGS, 0..) |s, i| list[i] = s;
+    var idx: usize = ENV_3_BASE_STRINGS.len;
+    for (qsenv.TABLE) |row| {
+        if (!row.os_standard) {
+            list[idx] = row.name;
+            idx += 1;
+        }
+    }
+    const final = list;
+    break :blk &final;
+};
 
 /// Shrink-only allowlist of computed `@field(obj, expr)` sites in the tree, sorted by file path.
 /// Every entry is keyed by file and declaration path (never line numbers) with an exact count;
@@ -692,9 +722,13 @@ pub const rows = [_]Row{
             .{ .path = "packages/qsenv/src/tests.zig" },
             .{ .path = "packages/qsenv/src/gen_docs.zig" },
             .{ .path = "src/config.zig" },
+            .{ .path = "src/cuda/tuning.zig" },
             .{ .path = "src/root.zig" },
+            .{ .path = "src/zigcheck/table.zig" },
             .{ .path = "packages/quickdevice/src/c_abi.zig" },
+            .{ .path = "packages/quickdevice/src/devmatch.zig" },
             .{ .path = "packages/quickdevice/src/main.zig" },
+            .{ .path = "packages/quickpack/src/declaration.zig" },
             .{ .path = "packages/quickpack/src/main.zig" },
         },
         .allow = &.{
@@ -755,11 +789,7 @@ pub const rows = [_]Row{
         },
         .include_tests = true,
         .rule = .{
-            .strings_only_in_owners = &.{
-                "get" ++ "env",
-                "env" ++ "iron",
-                "/proc/self/env" ++ "iron",
-            },
+            .strings_only_in_owners = ENV_3_STRINGS,
         },
     },
     .{
@@ -2712,7 +2742,7 @@ pub const rows = [_]Row{
                 },
                 .tag_field = "source",
                 .struct_type_name = "Policy",
-                .audited_tags = &.{ "typed", "entry", "home_config" },
+                .audited_tags = &.{ "typed", "entry", "home_config", "output" },
                 .allowed_tags = &.{ "project", "field", "walk" },
                 .audited_callees = &.{"statFollow"},
             },
@@ -4208,6 +4238,24 @@ pub const rows = [_]Row{
         } },
     },
     .{
+        .id = "MU-1",
+        .added_by = "kg-precompile-b2",
+        .scope = &.{"src/"},
+        .owners = &.{
+            .{ .path = "src/metal_units.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/custom_kernel.zig", .decl = "PRELUDE_MSL" },
+                .name = "@" ++ "embedFile",
+                .count = 1,
+                .reason = "N01 custom-kernel user-template prelude header (JIT by design)",
+                .remover = "none: N01 custom-kernel prelude",
+            },
+        },
+        .rule = .{ .no_embed_suffixes = &metal_units.METAL_SOURCE_SUFFIXES },
+    },
+    .{
         .id = "OA-V1",
         .added_by = "op-args-1b",
         .scope = &op_args_scope,
@@ -4620,29 +4668,27 @@ pub const rows = [_]Row{
         },
     },
     .{
-        .id = "QPK-2",
-        .added_by = "qpk-observed-vs-declared",
-        .scope = &.{"packages/quickpack/src/"},
-        .owners = &.{},
+        .id = "QD-PROBE-1",
+        .added_by = "recipes-s1b",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickdevice/src/probe.zig" },
+            .{ .path = "packages/quickdevice/src/observe.zig" },
+            .{ .path = "packages/quickdevice/src/resolve.zig" },
+            .{ .path = "packages/quickdevice/src/main.zig" },
+            .{ .path = "packages/quickdevice/src/c_abi.zig" },
+            .{ .path = "packages/quickdevice/src/root.zig" },
+        },
         .include_tests = false,
         .rule = .{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "probeHost" },
-                },
-            },
-        },
-    },
-    .{
-        .id = "QPK-3",
-        .added_by = "qpk-observed-vs-declared",
-        .scope = &.{"packages/quickpack/src/"},
-        .owners = &.{},
-        .include_tests = false,
-        .rule = .{
-            .names_only_in_owners = .{
-                .names = &.{
+                    .{ .exact = "probeHostDevices" },
                     .{ .exact = "observeHostNax" },
+                    .{ .exact = "qd_observe_all" },
+                    .{ .exact = "observeAll" },
+                    .{ .exact = "qs_device_probe" },
                 },
             },
         },
@@ -5214,28 +5260,6 @@ pub const rows = [_]Row{
                     .{ .exact = "minimal" },
                     .{ .exact = "Minimal" },
                 },
-            },
-        },
-    },
-    .{
-        .id = "QPK-BOUNDARY-1",
-        .added_by = "qpk-boundary",
-        .scope = &.{"packages/quickpack/src/"},
-        .owners = &.{
-            .{ .path = "packages/quickpack/src/declaration.zig" },
-        },
-        .include_tests = false,
-        .rule = .{
-            .strings_only_in_owners = &.{
-                "QUICKSILVER_ENDPOINT",
-                "QPK_DEVICE",
-                "QPK_DEVICE_ID",
-                "QPK_ENDPOINT",
-                "QUICKPACK_ROOT",
-                "QUICKPACK_HOME",
-                "QUICKSILVER_HOME",
-                "QUICKSILVER_BACKEND_PATH",
-                "QPK_OUTPUT_KEYS",
             },
         },
     },

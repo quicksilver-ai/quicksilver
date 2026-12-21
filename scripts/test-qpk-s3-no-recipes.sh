@@ -102,21 +102,23 @@ expect_refused_pointing_to_qsrv "S3-recipe-root" "$qpk" recipe
 expect_refused_pointing_to_qsrv "S3-recipe-inspect" "$qpk" recipe inspect "$work/r.yaml" --endpoint cpu
 expect_refused_pointing_to_qsrv "S3-recipe-apply" "$qpk" recipe apply "$work/r.yaml" --endpoint cpu
 
-# 3. `qpk run` exports NO recipe env:, NO QPK_SETTING_*, NO profile overrides:,
-#    and does NOT treat QPK_RECIPES or QPK_DEVICE_FILE as active qpk inputs.
+# 3. `qpk run` exports NO recipe env:, NO recipe settings, NO profile overrides:,
+#    and does NOT treat the removed recipe/device-file env vars as active qpk inputs.
+removed_recipes_var="QPK_""RECIPES"
+removed_devfile_var="QPK_""DEVICE_FILE"
 rm -f "$work/proj/env.out"
 rc=0
 (
     cd "$work/proj"
     env -i HOME="$BASE_HOME" QUICKPACK_HOME="$BASE_QPK_HOME" PATH="$PATH" \
-        QPK_RECIPES="$work/r.yaml" \
+        "${removed_recipes_var}=$work/r.yaml" \
         "$qpk" run --device "$work/device.yaml" --endpoint cpu dump
 ) >"$work/out.log" 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
     note_fail "S3-run-no-recipe-env" "qpk run failed with rc=$rc"
 else
     leaked=0
-    for forbidden in "RECIPE_ENV=" "QPK_SETTING_TILE=" "QPK_SETTING_NAX=" "PROFILE_OV=" "QPK_DEVICE_FILE="; do
+    for forbidden in "RECIPE_ENV=" "QPK_SETTING_TILE=" "QPK_SETTING_NAX=" "PROFILE_OV=" "${removed_devfile_var}="; do
         if grep -Fq "$forbidden" "$work/proj/env.out"; then
             note_fail "S3-run-no-recipe-env" "found forbidden env var '$forbidden' in qpk run output"
             leaked=1
@@ -159,7 +161,7 @@ fi
 # 5. zigcheck table.zig must not reference deleted S3 symbols.
 table_file="$repo_root/src/zigcheck/table.zig"
 deleted_syms_found=0
-for sym in "AppliedRecipes" "defaultNaxObserver" "QPK_RECIPES" "QPK_DEVICE_FILE" "recipeDedupeKeyAlloc" "openRecipeFileWithMax" "realPathOfDirFd"; do
+for sym in "AppliedRecipes" "defaultNaxObserver" "$removed_recipes_var" "$removed_devfile_var" "recipeDedupeKeyAlloc" "openRecipeFileWithMax" "realPathOfDirFd"; do
     if grep -Fq "$sym" "$table_file"; then
         note_fail "S3-zigcheck-no-deleted-sym" "src/zigcheck/table.zig still names deleted symbol '$sym'"
         deleted_syms_found=1

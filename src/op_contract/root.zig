@@ -24,13 +24,12 @@ pub const MAX_DIMS: usize = 8;
 pub const MAX_METAL_BUFFERS: usize = 31;
 pub const index_limit: u64 = std.math.maxInt(u32);
 
-/// Single owner of custom-kernel writable-input bitmask testing.
+/// Single owner of custom-kernel writable-input bitmask testing (#875).
 /// - `write_in_mask == 0`: strictly read-only inputs (all slots return `false`).
-/// - `write_in_mask == 0xFFFF_FFFF`: conservative all-inputs-writable sentinel (all slots return `true`).
-/// - Otherwise: bit `slot` (`0 <= slot < MAX_METAL_BUFFERS`) selects whether input `slot` is mutated.
+/// - Bit `slot` (`0 <= slot < MAX_METAL_BUFFERS`) selects whether input `slot` may be mutated.
+/// - Slots `>= MAX_METAL_BUFFERS` (including bit 31) always return `false` (no sentinel value).
 pub inline fn isWriteInputSlot(write_in_mask: u32, slot: usize) bool {
-    if (write_in_mask == 0) return false;
-    if (slot >= MAX_METAL_BUFFERS) return write_in_mask == 0xFFFF_FFFF;
+    if (write_in_mask == 0 or slot >= MAX_METAL_BUFFERS) return false;
     return ((write_in_mask >> @as(u5, @intCast(slot))) & 1) != 0;
 }
 
@@ -548,8 +547,11 @@ pub fn checkStridedAccess(
     }
 }
 
-/// Checked element count (`<= index_limit`), failing closed on negative dims or overflow.
-pub fn checkedElemCount(f: ArgFacts) Error!u64 {
+/// Checked element count (`<= max_elems`), failing closed on negative dims or `u64` overflow.
+/// Individual dimensions are statically bounded to `i32` by `ArgFacts.shape` (matching 32-bit
+/// `const constant int*` kernel shape buffers).
+pub fn checkedElemCountWithLimit(f: ArgFacts, max_elems: u64) Error!u64 {
+    comptime std.debug.assert(@TypeOf(f.shape[0]) == i32);
     if (f.ndim > MAX_DIMS) return Error.InvalidShape;
     for (0..f.ndim) |i| {
         if (f.shape[i] < 0) return Error.InvalidShape;
@@ -558,8 +560,13 @@ pub fn checkedElemCount(f: ArgFacts) Error!u64 {
     for (0..f.ndim) |i| {
         elems = std.math.mul(u64, elems, @intCast(f.shape[i])) catch return Error.InvalidShape;
     }
-    if (elems > index_limit) return Error.InvalidShape;
+    if (elems > max_elems) return Error.InvalidShape;
     return elems;
+}
+
+/// Checked element count (`<= index_limit`), failing closed on negative dims or overflow.
+pub fn checkedElemCount(f: ArgFacts) Error!u64 {
+    return checkedElemCountWithLimit(f, index_limit);
 }
 
 /// Computes the narrowest `Layout` satisfied by `f` without wrapping arithmetic.
@@ -596,11 +603,11 @@ pub fn layoutOf(f: ArgFacts) Error!Layout {
     return .strided;
 }
 
-/// Computes checked element count (`<= index_limit`) and strided byte span `[byte_lo, byte_hi)`.
-/// Refuses negative dimensions, element count overflow or `> index_limit`, negative span low end,
+/// Computes checked element count (`<= max_elems`) and strided byte span `[byte_lo, byte_hi)`.
+/// Refuses negative dimensions, element count overflow or `> max_elems`, negative span low end,
 /// and byte offset overflow past `maxInt(u64)`.
-pub fn computeSpan(f: ArgFacts) Error!Span {
-    const elems = try checkedElemCount(f);
+pub fn computeSpanWithLimit(f: ArgFacts, max_elems: u64) Error!Span {
+    const elems = try checkedElemCountWithLimit(f, max_elems);
     if (elems == 0) {
         return .{
             .elems = 0,
@@ -634,6 +641,13 @@ pub fn computeSpan(f: ArgFacts) Error!Span {
         .byte_lo = @intCast(lo_i128),
         .byte_hi = @intCast(hi_i128),
     };
+}
+
+/// Computes checked element count (`<= index_limit`) and strided byte span `[byte_lo, byte_hi)`.
+/// Refuses negative dimensions, element count overflow or `> index_limit`, negative span low end,
+/// and byte offset overflow past `maxInt(u64)`.
+pub fn computeSpan(f: ArgFacts) Error!Span {
+    return computeSpanWithLimit(f, index_limit);
 }
 
 /// Conservative strided byte-interval overlap test over two validated spans.

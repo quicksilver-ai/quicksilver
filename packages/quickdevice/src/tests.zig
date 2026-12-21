@@ -146,7 +146,7 @@ test "quickdevice.yaml: parse, clone, predicates, JSON, and byte-identical YAML 
     try testing.expect(!p.hasTag("rdna4-dev"));
 
     try testing.expectEqualStrings("64", p.getOverride("QWEN4_TILE_M").?);
-    try testing.expectEqualStrings("metal", p.getOverride("QUICKSILVER_ENDPOINT").?);
+    try testing.expectEqualStrings("metal", p.getOverride(qd.c_abi.ENDPOINT_VAR).?);
 
     // Clone independence check.
     var cloned = try p.clone(alloc);
@@ -215,7 +215,7 @@ test "quickdevice.yaml: device wrapper, tab rejection, and declared-over-probed 
     // Preserved untouched probed fields:
     try testing.expectEqualStrings("apple-m5-ultra-80c", merged.device_id);
     try testing.expectEqual(@as(u32, 80), merged.gpu_cores);
-    try testing.expectEqualStrings("metal", merged.getOverride("QUICKSILVER_ENDPOINT").?);
+    try testing.expectEqualStrings("metal", merged.getOverride(qd.c_abi.ENDPOINT_VAR).?);
     try testing.expectEqualStrings("prompt-logits-dump", merged.getOverride("MLX_SERVE_DIAG").?);
     // Additive features & tags preserved originals + added new ones:
     try testing.expect(merged.hasFeature("nax_int8"));
@@ -3971,7 +3971,7 @@ test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-
         try testing.expect(std.mem.indexOf(u8, msg, "0000:03:00.0") != null);
         try testing.expect(std.mem.indexOf(u8, msg, "cuda") != null);
         try testing.expect(std.mem.indexOf(u8, msg, "rdna4") != null);
-        try testing.expect(std.mem.indexOf(u8, msg, "QUICKSILVER_ENDPOINT") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, qd.SelectionRule.env_var.asString()) != null);
 
         // Candidate rule A (#826): 2 GPUs where only ONE has a provided backend (`provided=["cuda"]`)
         // resolves that single candidate (`cuda` on 0000:01:00.0) with NO prompt.

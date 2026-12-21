@@ -25,6 +25,7 @@
 const std = @import("std");
 const qsyaml = @import("qsyaml");
 const backend_catalog = @import("backend_catalog");
+const qsenv = @import("qsenv");
 pub const profile = @import("profile.zig");
 pub const yaml = @import("yaml.zig");
 
@@ -269,7 +270,7 @@ pub const SelectionRule = enum {
     pub fn asString(self: SelectionRule) []const u8 {
         return switch (self) {
             .explicit_flag => "--endpoint",
-            .env_var => "QUICKSILVER_ENDPOINT",
+            .env_var => qsenv.name(.endpoint),
             .saved_choice => "saved choice",
             .single_device => "single GPU device",
             .cpu_fallback => "cpu fallback",
@@ -637,7 +638,7 @@ pub fn resolveBackend(
 
     // Declared device file with no explicit override.
     if (declared) |dp| {
-        if (dp.getOverride("QUICKSILVER_ENDPOINT")) |ov| {
+        if (dp.getOverride(qsenv.name(.endpoint))) |ov| {
             const canon = canonicalBackendName(ov) orelse return error.InvalidEndpoint;
             if (dp.endpoints.len > 0 and !dp.hasEndpoint(canon)) return error.UnsupportedEndpoint;
             if (opts.provided) |prov| {
@@ -646,7 +647,21 @@ pub fn resolveBackend(
             return .{ .gpu_index = null, .backend = canon, .rule = .declared_file };
         }
         if (dp.endpoints.len == 0) {
-            return .{ .gpu_index = null, .backend = "", .rule = .declared_file };
+            if (opts.provided) |prov| {
+                if (strListContains(prov, "cpu")) {
+                    return .{ .gpu_index = null, .backend = "cpu", .rule = .cpu_fallback };
+                }
+            }
+            if (choice_out) |co| {
+                const hdr = try std.fmt.allocPrint(
+                    allocator,
+                    "declared device '{s}' has no `endpoints:` and this package does not provide `cpu`; add `endpoints:` to the profile or pass --endpoint <backend>",
+                    .{if (dp.device_id.len > 0) dp.device_id else "<unnamed>"},
+                );
+                defer allocator.free(hdr);
+                co.message = try formatChoiceMessage(allocator, hdr, &.{});
+            }
+            return error.NoUsableBackend;
         }
         for (dp.endpoints) |ep| {
             const canon = canonicalBackendName(ep) orelse continue;

@@ -111,6 +111,13 @@ pub fn build(b: *std.Build) void {
     });
     const qsyaml_mod = qsyaml_dep.module("qsyaml");
 
+    // Leaf environment owner (`qsenv`: std + libc only).
+    const qsenv_dep = b.dependency("qsenv", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const qsenv_mod = qsenv_dep.module("qsenv");
+
     // Pure-Zig (std-only, zero libc/Metal) unified device matcher module.
     const devmatch_mod = b.addModule("devmatch", .{
         .root_source_file = b.path("src/devmatch.zig"),
@@ -119,6 +126,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "backend_catalog", .module = backend_catalog_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
         },
     });
 
@@ -128,13 +136,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const fsopen_mod = fsopen_dep.module("fsopen");
-
-    // Leaf environment owner (`qsenv`: std + libc only).
-    const qsenv_dep = b.dependency("qsenv", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const qsenv_mod = qsenv_dep.module("qsenv");
 
     // Single-owner hardware observer module (`qd_observe`: layout-pinned against qd_observe.h).
     const qd_observe_tc = b.addTranslateC(.{

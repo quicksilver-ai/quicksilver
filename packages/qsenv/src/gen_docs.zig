@@ -14,12 +14,18 @@ pub fn main(init: std.process.Init) !void {
     while (it.next()) |a| try arg_list.append(gpa, a);
 
     if (arg_list.items.len != 2) {
-        std.debug.print("usage: qsenv-gen-docs <out_path>\n", .{});
+        std.debug.print("usage: qsenv-gen-docs <out_path> | --print-names\n", .{});
         std.process.exit(2);
     }
-    const out_path = arg_list.items[1];
+    const arg = arg_list.items[1];
+    if (std.mem.eql(u8, arg, "--print-names")) {
+        const names = try qsenv.formatNames(gpa);
+        defer gpa.free(names);
+        try std.Io.File.stdout().writeStreamingAll(init.io, names);
+        return;
+    }
     const md = try qsenv.formatDocs(gpa);
     defer gpa.free(md);
 
-    try fsopen.replaceFile(gpa, fsopen.CWD, out_path, md, .{ .source = .project, .max_bytes = 0 });
+    try fsopen.replaceFile(gpa, fsopen.CWD, arg, md, .{ .source = .project, .max_bytes = 0 });
 }

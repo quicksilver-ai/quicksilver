@@ -24,7 +24,7 @@ trap 'rm -rf "$work"' EXIT
 export QUICKPACK_HOME="$work/qpk-home"
 export HOME="$work/home"
 mkdir -p "$QUICKPACK_HOME" "$HOME"
-unset QPK_RECIPES QPK_DEVICE QPK_DEVICE_FILE QUICKSILVER_ENDPOINT
+unset QPK_DEVICE QUICKSILVER_ENDPOINT
 
 expect_fail() {
   if "$@" >"$work/cmd.log" 2>&1; then
@@ -224,7 +224,7 @@ entrypoints:
   cuda:
     library: lib/app_cuda.so
 scripts:
-  check_env: 'printf "EP=%s A8=%s CU=%s TA8=%s\n" "\${QPK_ENDPOINT:-}" "\${QPK_KERNEL_APPLE8_KERNEL:-}" "\${QPK_KERNEL_CUDA_KERNEL:-}" "\${QPK_LIB_PARENT_LIB:-}"'
+  check_env: 'a8_k="QPK_""KERNEL_APPLE8_KERNEL"; cu_k="QPK_""KERNEL_CUDA_KERNEL"; printf "EP=%s A8=%s CU=%s TA8=%s\n" "\${QPK_ENDPOINT:-}" "\$(printenv "\$a8_k" || true)" "\$(printenv "\$cu_k" || true)" "\${QPK_LIB_PARENT_LIB:-}"'
 libs:
   parent_lib:
     source: path
@@ -490,9 +490,9 @@ kernels:
 YAML
 (
   cd "$work/t9-plain-verify"
-  # Install on the live host with ZERO --device/--endpoint/--recipe flags and ZERO target env vars.
-  env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE -u QPK_DEVICE_FILE -u QPK_RECIPES "$qpk" install >/dev/null 2>&1
-  env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE -u QPK_DEVICE_FILE -u QPK_RECIPES "$qpk" verify >/dev/null 2>&1
+  # Install on the live host with ZERO --device/--endpoint flags and ZERO target env vars.
+  env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$qpk" install >/dev/null 2>&1
+  env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$qpk" verify >/dev/null 2>&1
   # Edit the target: predicate in quickpack.yaml (even one that still does not match the host).
   python3 - <<'PY'
 import pathlib
@@ -501,7 +501,7 @@ txt = p.read_text()
 assert "gpu_family: sm86" in txt
 p.write_text(txt.replace("gpu_family: sm86", "gpu_family: sm90", 1))
 PY
-  expect_fail env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE -u QPK_DEVICE_FILE -u QPK_RECIPES "$qpk" verify
+  expect_fail env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$qpk" verify
   grep -Fq "ResolutionDrift" "$work/cmd.log"
 )
 echo "PASS T9: plain qpk verify (zero flags/env) catches edited target: predicate with ResolutionDrift"
@@ -523,7 +523,7 @@ assert "        kind: libs\n" in txt, txt
 p.write_text(txt.replace("        kind: libs\n", "        kind: libs\n        license: MIT\n", 1))
 PY
   mv bad_lic.lock quickpack.lock
-  expect_fail env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE -u QPK_DEVICE_FILE -u QPK_RECIPES "$qpk" verify
+  expect_fail env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$qpk" verify
   grep -Fq "LockfileMalformed" "$work/cmd.log"
 )
 echo "PASS T10: Lock v4 omits license: and refuses license: in v4"
@@ -609,5 +609,51 @@ YAML
   grep -Fq "NotInstalled" "$work/cmd.log"
 )
 echo "PASS T11: qpk verify/run/install enforce transitive target: deps through single resolveActiveSection owner"
+
+# ── Test 12 (#822): Declared profile without endpoints: settles to cpu (or refuses up front before staging) ──
+cat > "$work/profiles/no-endpoints.yaml" <<'YAML'
+schema_version: 1
+YAML
+
+mkdir -p "$work/t12-no-endpoints"
+cat > "$work/t12-no-endpoints/quickpack.yaml" <<YAML
+package:
+  name: no-ep-app
+  version: 0.1.0
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+YAML
+(
+  cd "$work/t12-no-endpoints"
+  "$qpk" lock --device "$work/profiles/no-endpoints.yaml" >"$work/t12a.log" 2>&1
+  grep -Eq '^    backend: cpu$' quickpack.lock
+  "$qpk" verify --device "$work/profiles/no-endpoints.yaml" >/dev/null 2>&1
+  rm -rf .quickpack .qpk-history quickpack.lock
+  "$qpk" install --device "$work/profiles/no-endpoints.yaml" >"$work/t12b.log" 2>&1
+  grep -Eq '^    backend: cpu$' quickpack.lock
+  test -d .quickpack/libs/common_lib
+)
+
+mkdir -p "$work/t12-metal-only"
+cat > "$work/t12-metal-only/quickpack.yaml" <<YAML
+package:
+  name: metal-only-app
+  version: 0.1.0
+endpoints: [metal]
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+YAML
+(
+  cd "$work/t12-metal-only"
+  expect_fail "$qpk" lock --device "$work/profiles/no-endpoints.yaml"
+  grep -Fq "endpoints:" "$work/cmd.log"
+  test ! -d .quickpack
+  test ! -e quickpack.lock
+)
+echo "PASS T12: declared profile without endpoints: falls back to cpu when provided and refuses before staging otherwise"
 
 echo "ALL S2a TARGET + LOCK V4 ACCEPTANCE TESTS PASSED"

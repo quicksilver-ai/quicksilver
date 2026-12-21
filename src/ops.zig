@@ -4,7 +4,6 @@
 const std = @import("std");
 const op_contract = @import("op_contract");
 const kg_ops = @import("quickgroup_ops");
-const kg_nax = @import("quickgroup_nax");
 const types = @import("types.zig");
 const device = @import("device.zig");
 const encoder = @import("encoder.zig");
@@ -18,9 +17,10 @@ const Pipeline = device.Pipeline;
 const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
+const metal_units = @import("metal_units");
 
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
-pub const NAX_OPS_MSL = kg_nax.NAX_OPS_MSL;
+pub const NAX_OPS_MSL = metal_units.get(.qs_nax_ops).source;
 
 const QsEmbedParams = extern struct {
     M: u32,
@@ -288,6 +288,11 @@ fn getGroupOpsMatmulFastPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]c
     return cache.getOrCompileBundle(dev, bundle);
 }
 
+pub fn getGroupOpsMatmulFastPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getGroupOpsMatmulFastPsoForTest is test-only");
+    return getGroupOpsMatmulFastPso(dev, cache, fn_name_z);
+}
+
 fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
@@ -304,6 +309,11 @@ fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Erro
         .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
+}
+
+pub fn getNaxOpPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
+    if (comptime !@import("builtin").is_test) @compileError("getNaxOpPsoForTest is test-only");
+    return getNaxOpPso(dev, cache, fn_name_z);
 }
 
 const ceilDiv = types.ceilDiv;
@@ -7543,6 +7553,7 @@ pub fn kvAppendPairBf16(
 }
 
 test "ops: every dispatched kernel literal matches quickgroup-ops or quickgroup-nax entries" {
+    const kg_nax = @import("quickgroup_nax");
     const src: [:0]const u8 = @embedFile("ops.zig");
     var known = std.StringHashMap(void).init(std.testing.allocator);
     defer known.deinit();

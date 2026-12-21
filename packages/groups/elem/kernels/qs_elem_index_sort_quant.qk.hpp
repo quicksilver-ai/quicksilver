@@ -400,8 +400,8 @@ kernel void qs_bitonic_extract(
 
 // ---------------------------------------------------------------------------
 // 9. Affine Quantize & Dequantize (exact MLX bit-for-bit affine format)
-//    group_size in {32, 64, 128}. Quantize packs bits in {2, 4, 8}; the decoders read the
-//    contiguous bitstream for bits in {2, 3, 4, 5, 6, 8}. quantAdmit (mlx.zig) admits both.
+//    group_size in {32, 64, 128}, bits in {2, 3, 4, 5, 6, 8}. Quantize writes and the decoders
+//    read MLX's contiguous LSB-first bitstream. quantAdmit (mlx.zig) admits both.
 // ---------------------------------------------------------------------------
 struct QsQuantParams {
     uint rows;
@@ -456,20 +456,25 @@ kernel void qs_quantize_affine_f32(
     scales[sb_off] = scale;
     biases[sb_off] = bias;
 
-    const uint pack = 32u / p.bits;
-    const uint words_per_group = p.group_size / pack;
-    const uint words_per_row = p.K / pack;
-    const uint mask = (1u << p.bits) - 1u;
-    const size_t q_base = size_t(r) * size_t(words_per_row) + size_t(g) * size_t(words_per_group);
-
-    for (uint w_i = 0u; w_i < words_per_group; ++w_i) {
-        uint packed = 0u;
-        for (uint j = 0u; j < pack; ++j) {
-            const float v = w[w_base + w_i * pack + j];
-            const float qf = metal::clamp(metal::round((v - bias) / scale), 0.0f, n_bins);
-            packed |= (uint(qf) & mask) << (j * p.bits);
+    // Stock's layout: codes as one contiguous LSB-first bitstream along the row, read as
+    // little-endian u32 words. group_size * bits is a multiple of 32 for every admitted pair, so
+    // this group owns whole words and the thread writes them alone. A code that crosses a word
+    // boundary puts its low bits at the top of one word and its high bits at the bottom of the next.
+    const uint words_per_row = (p.K * p.bits) >> 5;
+    const uint words_per_group = (p.group_size * p.bits) >> 5;
+    device uint* q_out = w_q + size_t(r) * size_t(words_per_row) + size_t(g) * size_t(words_per_group);
+    uint packed = 0u;
+    uint bit_off = 0u;
+    for (uint i = 0u; i < p.group_size; ++i) {
+        const float v = w[w_base + i];
+        const uint q = uint(metal::clamp(metal::round((v - bias) / scale), 0.0f, n_bins));
+        packed |= q << bit_off;
+        bit_off += p.bits;
+        if (bit_off >= 32u) {
+            *q_out++ = packed;
+            bit_off -= 32u;
+            packed = (bit_off == 0u) ? 0u : (q >> (p.bits - bit_off));
         }
-        w_q[q_base + w_i] = packed;
     }
 }
 

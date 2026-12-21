@@ -2560,7 +2560,7 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         env.set(.math_order, "precise");
 
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
-        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QUICKSILVER_MATH_ORDER") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.math_order)) != null);
         const total_after_first = env.counts[@backingInt(qs.qsenv.VarId.math_order)];
         try std.testing.expectEqual(@as(usize, 1), total_after_first);
 
@@ -2573,17 +2573,21 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         try std.testing.expectEqual(total_after_first, env.counts[@backingInt(qs.qsenv.VarId.math_order)]);
     }
 
-    // V1: bad QPK_SETTING_CUDA_RMS_THREADS fails at Memo load on every chip (including Apple Silicon).
-    {
+    // V1 + D3 bounds: bad QPK_SETTING_CUDA_RMS_THREADS (including out-of-bounds 16 and 512,
+    // and non-multiple-of-32) fails at Memo load on every chip and reports the TABLE bounds
+    // matching docs/ENVIRONMENT.md.
+    for ([_][]const u8{ "max:33", "max:16", "max:512" }) |bad_formula| {
         // B1: unloaded memo fails closed on loaded() / loadedRmsFormula() without reading env or falling back.
         var memo: qs.config.Memo = .{};
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loaded());
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadedRmsFormula());
         var env: CountingEnv = .{};
-        env.set(.cuda_rms_threads, "max:33");
+        env.set(.cuda_rms_threads, bad_formula);
 
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
-        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QPK_SETTING_CUDA_RMS_THREADS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.cuda_rms_threads)) != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "32..=256") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "multiple of 32") != null);
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
     }
 
@@ -2596,13 +2600,15 @@ test "ENV-O V1-V5 + docs/ENVIRONMENT.md drift: single-owner Memo lookup count, s
         var env: CountingEnv = .{};
         env.set(.warm_pool_mb, bad);
         try std.testing.expectError(qs.Error.InvalidEnvValue, memo.loadFromLookup(&env, CountingEnv.lookup));
-        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), "QUICKSILVER_WARM_POOL_MB") != null);
+        try std.testing.expect(std.mem.indexOf(u8, memo.lastError(), qs.config.envName(.warm_pool_mb)) != null);
     }
 
-    // §5.3: committed docs/ENVIRONMENT.md must match qsenv.formatDocs() byte for byte.
+    // §5.3 + D3: committed docs/ENVIRONMENT.md must match qsenv.formatDocs() byte for byte
+    // and include the comptime-generated QPK_SETTING_CUDA_RMS_THREADS bounds.
     const generated_docs = try qs.qsenv.formatDocs(std.testing.allocator);
     defer std.testing.allocator.free(generated_docs);
     try std.testing.expectEqualStrings(generated_docs, @embedFile("env_docs.md"));
+    try std.testing.expect(std.mem.indexOf(u8, generated_docs, "`32`..=`256`, multiple of `32`") != null);
 }
 
 test "ENV-O (#740): registry reads QUICKSILVER_BACKEND_PATH directly from config.zig" {
@@ -5717,7 +5723,7 @@ test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EA
         calls: usize = 0,
 
         fn lookup(self: *@This(), name: [:0]const u8) ?[]const u8 {
-            if (std.mem.eql(u8, name, "QS_EAGER_V2")) {
+            if (std.mem.eql(u8, name, qs.config.envName(.eager_v2))) {
                 self.calls += 1;
                 return self.val;
             }
@@ -5743,7 +5749,7 @@ test "P0a: config.Memo reads once and caches sticky InvalidEnvValue naming QS_EA
     try std.testing.expectError(qs.Error.InvalidEnvValue, bad_memo.loadFromLookup(&bad_lookup, CountingLookup.lookup));
     try std.testing.expectEqual(@as(usize, 1), bad_lookup.calls);
     const diag = bad_memo.lastError();
-    try std.testing.expect(std.mem.indexOf(u8, diag, "QS_EAGER_V2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag, qs.config.envName(.eager_v2)) != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "ture") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"0\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag, "\"1\"") != null);
@@ -7904,16 +7910,20 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         }
     }
 
-    // B-T8: compileOptions is the single owner of AOT/JIT math flags and macros.
+    // B-T8: compileOptions is the single owner of AOT/JIT math flags and macros across all 4 modes.
     const opt_prec = mu.compileOptions(.precise, .metal3_2);
     try std.testing.expectEqualStrings("-std=metal3.2", opt_prec.std_flag);
     try std.testing.expectEqualStrings("-fmetal-math-mode=safe", opt_prec.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.safe, opt_prec.jit_math_mode);
+    try std.testing.expectEqual(mu.MACRO_REQUIRE_PRECISE, opt_prec.macro_mask);
     try std.testing.expectEqual(@as(u32, 0), opt_prec.lang_ver);
     try std.testing.expectEqual(@as(usize, 1), opt_prec.macros.len);
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_prec.macros[0]);
 
     const opt_mlx = mu.compileOptions(.mlx_safe, .metal3_2);
     try std.testing.expectEqualStrings("-fmetal-math-mode=safe", opt_mlx.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.safe, opt_mlx.jit_math_mode);
+    try std.testing.expectEqual(mu.MACRO_REQUIRE_PRECISE | mu.MACRO_FP_CONTRACT_ON, opt_mlx.macro_mask);
     try std.testing.expectEqual(@as(usize, 2), opt_mlx.macros.len);
     try std.testing.expectEqualStrings("-DQS_REQUIRE_PRECISE=1", opt_mlx.macros[0]);
     try std.testing.expectEqualStrings("-DQS_FP_CONTRACT_ON=1", opt_mlx.macros[1]);
@@ -7921,9 +7931,18 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     const opt_fast = mu.compileOptions(.fast, .metal4_0);
     try std.testing.expectEqualStrings("-std=metal4.0", opt_fast.std_flag);
     try std.testing.expectEqualStrings("-fmetal-math-mode=fast", opt_fast.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.fast, opt_fast.jit_math_mode);
+    try std.testing.expectEqual(mu.MACRO_FAST_MATH, opt_fast.macro_mask);
     try std.testing.expectEqual(@as(u32, 0x00040000), opt_fast.lang_ver);
     try std.testing.expectEqual(@as(usize, 1), opt_fast.macros.len);
     try std.testing.expectEqualStrings("-DQS_FAST_MATH=1", opt_fast.macros[0]);
+
+    const opt_rel = mu.compileOptions(.relaxed, .metal3_2);
+    try std.testing.expectEqualStrings("-std=metal3.2", opt_rel.std_flag);
+    try std.testing.expectEqualStrings("-fmetal-math-mode=relaxed", opt_rel.metal_math_mode_flag);
+    try std.testing.expectEqual(mu.JitMathMode.relaxed, opt_rel.jit_math_mode);
+    try std.testing.expectEqual(@as(u32, 0), opt_rel.macro_mask);
+    try std.testing.expectEqual(@as(usize, 0), opt_rel.macros.len);
 
     // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02).
     const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
@@ -7939,17 +7958,8 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
         if (@intFromEnum(mu.MathMode.mlx_safe) != @intFromEnum(qs.types.MathMode.mlx_safe)) @compileError("mlx_safe mode mismatch");
     }
 
-    // B-T6 (X04): Metal 4 lang_ver matching accepts >= declared std (4.0 hits on 4.0 and 4.1, refuses 3.2).
-    if (comptime @import("builtin").os.tag == .macos) {
-        const mc = qs.backend.metal.c;
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00030002));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040000));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040001));
-        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00030002));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040000));
-        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040001));
-        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040001, 0x00040000));
-    }
+    // Single-owner table entry count holds regardless of -Dprecompile-metal.
+    try std.testing.expectEqual(@as(usize, 28), mu.expectedPrecompiledEntryCount());
 
     // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
     if (qs.backend.metal.precompiledMetallibBytes(mu.units[0].name) != null) {
@@ -7961,6 +7971,56 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
             };
             try std.testing.expect(std.mem.startsWith(u8, bytes, "MTLB"));
         }
+    }
+
+    // expectsPrecompiled recognizes static .rodata slices for declared modes and rejects undeclared modes / inline MSL.
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .precise));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_elem_unary_binary).source, .relaxed));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_movement).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_reduce_tile).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_index_sort_quant).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_elem_nn_sdpa).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .mlx_safe));
+    try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .fast));
+    try std.testing.expect(!mu.expectsPrecompiled("kernel void inline_only() {}", .precise));
+
+    // B-T6 (X04), positive loud-miss telemetry, and B-T7 dynamic registry growth.
+    // (C/Zig parity for QS_JIT_MATH_* and QS_MACRO_* is pinned at comptime in src/backend/metal.zig.)
+    if (comptime @import("builtin").os.tag == .macos) {
+        const mc = qs.backend.metal.c;
+
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00030002));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040000));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_precompiled_lang_ver_matches(0x00040000, 0x00040001));
+        try std.testing.expectEqual(@as(c_int, 0), mc.qs_precompiled_lang_ver_matches(0x00040001, 0x00040000));
+
+        // Positive loud-miss test: a cataloged precompiled (source, mode) with hit=false increments
+        // miss_count by exactly 1; hit=true, uncataloged source, or undeclared mode must not fire.
+        const before_misses = mc.qs_library_precompiled_miss_count();
+        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, true, "qs_hit", false));
+        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, "kernel void inline_only() {}", .precise, false, "qs_inline", false));
+        try std.testing.expect(!mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .relaxed, false, "qs_undeclared_mode", false));
+        try std.testing.expectEqual(before_misses, mc.qs_library_precompiled_miss_count());
+        try std.testing.expect(mc.checkPrecompiledHitOrMissForTest(true, mu.get(.kg_ops_copy).source, .precise, false, "qs_miss_positive", false));
+        try std.testing.expectEqual(before_misses + 1, mc.qs_library_precompiled_miss_count());
+
+        // B-T7 (X05): dynamic registry grows cleanly beyond the old 128-entry cap.
+        // Note: dummy entries remain in the process-wide registry (no subsequent test in this binary counts entries).
+        const dummy_lib = "MTLBdummy";
+        var i: u32 = 0;
+        while (i < 140) : (i += 1) {
+            var sha: [32]u8 = @splat(0xEE);
+            std.mem.writeInt(u32, sha[0..4], i, .little);
+            const rc = mc.qs_library_register_precompiled(&sha, 0, 1, dummy_lib.ptr, dummy_lib.len);
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+        }
+        try std.testing.expect(mc.qs_library_precompiled_count() >= 140);
     }
 }
 
@@ -8036,33 +8096,33 @@ test "WaveEngine: independent ops overlap with zero barriers; RAW/WAR/WAW emit b
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x1000, .is_write = false },
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
 
     // Op 2: independent (read A, write C) -> zero barrier (RAR is safe).
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x1000, .is_write = false },
         .{ .buf_raw = 0x3000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
 
     // Op 3: RAW on B (read B, write D) -> barrier!
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x2000, .is_write = false },
         .{ .buf_raw = 0x4000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
 
     // Op 4: WAR on B (write B) -> barrier!
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
 
     // Op 5: WAW on B (write B again) -> barrier!
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 3), w.barrierCount());
 }
 
@@ -8071,20 +8131,20 @@ test "WaveEngine: inline-bytes skipped; non-inline buf_raw==0 forces conservativ
 
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x1000, .is_write = true },
-    }, false));
+    }));
 
     // Inline setBytes tensor (buf_raw == 0, is_inline == true) does NOT trigger a barrier.
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0, .is_inline = true, .is_write = false },
         .{ .buf_raw = 0x2000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
 
     // Unexpected non-inline null buffer (buf_raw == 0, is_inline == false) forces conservative barrier.
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0, .is_inline = false, .is_write = false },
         .{ .buf_raw = 0x3000, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
 }
 
@@ -8096,7 +8156,7 @@ test "WaveEngine: immutable managed weight reads do not consume recent_reads slo
         const weight_ptr: usize = 0x10000 + i * 64;
         try std.testing.expect(!w.prepareOp(&.{
             .{ .buf_raw = weight_ptr, .is_managed = true, .is_write = false },
-        }, false));
+        }));
     }
     try std.testing.expectEqual(@as(u32, 0), w.barrierCount());
     try std.testing.expectEqual(@as(u16, 0), w.reads_len);
@@ -8105,13 +8165,13 @@ test "WaveEngine: immutable managed weight reads do not consume recent_reads slo
     // Writing to a managed buffer after any managed read triggers a WAR barrier.
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x10000, .is_managed = true, .is_write = true },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 1), w.barrierCount());
 
     // Subsequent managed read of the written managed buffer triggers a RAW barrier.
     try std.testing.expect(w.prepareOp(&.{
         .{ .buf_raw = 0x10000, .is_managed = true, .is_write = false },
-    }, false));
+    }));
     try std.testing.expectEqual(@as(u32, 2), w.barrierCount());
 }
 
@@ -8122,7 +8182,7 @@ test "WaveEngine: graph replay entry/exit and back-to-back exec_arena barrier" {
     // Eager op writes X.
     try std.testing.expect(!w.prepareOp(&.{
         .{ .buf_raw = 0x5000, .is_write = true },
-    }, false));
+    }));
 
     // Graph replay reading X requires an entry barrier.
     try std.testing.expect(w.prepareGraphReplay(&.{
@@ -8211,13 +8271,14 @@ test "encoder: live XOR recording refuses attachRecorder on live encoder and ver
     try std.testing.expectError(qs.Error.UnsupportedOperation, live_enc.checkLive());
 }
 
-test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariants (Rev 2.8 §3.6)" {
+test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariants (#875)" {
     const oc = qs.op_contract;
     try std.testing.expectEqual(oc.MAX_METAL_BUFFERS, @as(usize, qs.types.MAX_METAL_BUFFERS));
 
     for (0..40) |slot| {
         try std.testing.expect(!oc.isWriteInputSlot(0, slot));
-        try std.testing.expect(oc.isWriteInputSlot(0xFFFF_FFFF, slot));
+        // No 0xFFFF_FFFF sentinel: slots >= MAX_METAL_BUFFERS (31) are never written.
+        try std.testing.expectEqual(slot < oc.MAX_METAL_BUFFERS, oc.isWriteInputSlot(0xFFFF_FFFF, slot));
     }
     const mask: u32 = (1 << 0) | (1 << 3) | (1 << 30);
     try std.testing.expect(oc.isWriteInputSlot(mask, 0));
@@ -8227,6 +8288,45 @@ test "op_contract: isWriteInputSlot and single-owner MAX_METAL_BUFFERS invariant
     try std.testing.expect(oc.isWriteInputSlot(mask, 30));
     try std.testing.expect(!oc.isWriteInputSlot(mask, 31));
     try std.testing.expect(!oc.isWriteInputSlot(mask, 35));
+}
+
+test "custom_kernel: WriteSet.resolve and checkDeclared invariants (#875)" {
+    const ck = qs.custom_kernel;
+    var dummy_a: u8 = 0;
+    var dummy_b: u8 = 0;
+    var inline_val: u32 = 42;
+    const inputs = [_]qs.Tensor{
+        .{ .mtl_buf = @ptrCast(&dummy_a), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .mtl_buf = null, .inline_ptr = @ptrCast(&inline_val), .dtype = .uint32, .ndim = 1, .shape = .{ 1, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .mtl_buf = @ptrCast(&dummy_b), .dtype = .float32, .ndim = 1, .shape = .{ 4, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } },
+    };
+
+    // Undeclared marks every mutable buffer-bound input, skipping inline (slot 1) and immutable (slot 2).
+    const ws_undef = ck.WriteSet.resolve(null, &inputs, 1 << 2);
+    try std.testing.expectEqual(ck.WriteSet.Basis.undeclared, ws_undef.basis);
+    try std.testing.expectEqual(@as(u32, 1 << 0), ws_undef.may_write);
+    try std.testing.expect(ws_undef.isWritten(0));
+    try std.testing.expect(!ws_undef.isWritten(1));
+    try std.testing.expect(!ws_undef.isWritten(2));
+    try std.testing.expect((ws_undef.may_write & 0x8000_0000) == 0);
+
+    // Undeclared with immutable == 0 marks both buffer-bound slots (0 and 2), still skipping inline slot 1.
+    const ws_undef_all = ck.WriteSet.resolve(null, &inputs, 0);
+    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 2)), ws_undef_all.may_write);
+
+    // Declared passes through exact bitmask within input count and never sets bit 31.
+    try ck.WriteSet.checkDeclared(0, inputs.len);
+    try ck.WriteSet.checkDeclared((1 << 0) | (1 << 2), inputs.len);
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(1 << 3, inputs.len));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(0x8000_0000, inputs.len));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(0xFFFF_FFFF, inputs.len));
+    try std.testing.expectError(qs.Error.InvalidShape, ck.WriteSet.checkDeclared(1, 0));
+
+    const ws_decl = ck.WriteSet.resolve(1 << 2, &inputs, 1 << 2);
+    try std.testing.expectEqual(ck.WriteSet.Basis.declared, ws_decl.basis);
+    try std.testing.expectEqual(@as(u32, 1 << 2), ws_decl.may_write);
+    try std.testing.expect(!ws_decl.isWritten(0));
+    try std.testing.expect(ws_decl.isWritten(2));
 }
 
 test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propagation, and late deinit (Rev 2.8 §3.3)" {

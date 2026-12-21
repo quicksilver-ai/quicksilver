@@ -712,6 +712,30 @@ const Walker = struct {
                                     try self.emitRowHit(ri, main_tok, bname, msg);
                                 }
                             },
+                            .no_embed_suffixes => |suffixes| {
+                                if (std.mem.eql(u8, bname, "@" ++ "embedFile") and params.len >= 1) {
+                                    const arg_node = ast.unwrapNameExpr(tree, params[0]);
+                                    if (try ast.decodeStringNode(self.allocator, tree, arg_node)) |decoded| {
+                                        defer self.allocator.free(decoded);
+                                        var matched = false;
+                                        for (suffixes) |suf| {
+                                            if (std.mem.endsWith(u8, decoded, suf)) {
+                                                matched = true;
+                                                break;
+                                            }
+                                        }
+                                        if (matched) {
+                                            const msg = try std.fmt.allocPrint(self.allocator, "forbidden {s} target '{s}' outside owner", .{ bname, decoded });
+                                            defer self.allocator.free(msg);
+                                            try self.emitRowHit(ri, main_tok, bname, msg);
+                                        }
+                                    } else {
+                                        const msg = try std.fmt.allocPrint(self.allocator, "non-literal {s} target outside owner", .{bname});
+                                        defer self.allocator.free(msg);
+                                        try self.emitRowHit(ri, main_tok, bname, msg);
+                                    }
+                                }
+                            },
                             .names_only_in_owners, .strings_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                         }
                     }
@@ -773,7 +797,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
+                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                             }
                         }
                     }
@@ -843,7 +867,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .strings_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
+                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg => {},
                 }
             }
         }
@@ -3370,7 +3394,7 @@ pub fn checkBytes(
         }
         if (!pathInScope(rel_path, row.scope)) continue;
         switch (row.rule) {
-            .no_builtin => has_builtin_rule = true,
+            .no_builtin, .no_embed_suffixes => has_builtin_rule = true,
             .names_only_in_owners => has_name_rule = true,
             .forbid_names_in_decls => {
                 has_name_rule = true;

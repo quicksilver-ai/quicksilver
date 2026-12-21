@@ -44,12 +44,12 @@ if [[ "$1" == "--check-workflow" ]]; then
   wf=${2:-"$repo_root/.github/workflows/release-qpk.yml"}
   [[ -f "$wf" ]] || { echo "qpk-source-archive: missing workflow file: $wf" >&2; exit 1; }
   wf_paths=$(awk '
-    /^on:[[:space:]]*$/ { in_on=1; in_pr=0; in_paths=0; next }
-    /^[^[:space:]#]/ { in_on=0; in_pr=0; in_paths=0 }
-    in_on && /^  pull_request:[[:space:]]*$/ { in_pr=1; in_paths=0; next }
-    in_on && /^  [^[:space:]#]/ { in_pr=0; in_paths=0 }
-    in_pr && /^    paths:[[:space:]]*$/ { in_paths=1; next }
-    in_pr && /^    [^[:space:]#]/ { in_paths=0 }
+    /^on:[[:space:]]*$/ { in_on=1; in_push=0; in_paths=0; next }
+    /^[^[:space:]#]/ { in_on=0; in_push=0; in_paths=0 }
+    in_on && /^  push:[[:space:]]*$/ { in_push=1; in_paths=0; next }
+    in_on && /^  [^[:space:]#]/ { in_push=0; in_paths=0 }
+    in_push && /^    paths:[[:space:]]*$/ { in_paths=1; next }
+    in_push && /^    [^[:space:]#]/ { in_paths=0 }
     in_paths && /^      -[[:space:]]+/ {
       val=$0
       sub(/^      -[[:space:]]+/, "", val)
@@ -66,7 +66,7 @@ if [[ "$1" == "--check-workflow" ]]; then
     if [[ "$p" == packages/* ]]; then
       want="${p}/**"
       if ! grep -Fxq "$want" <<<"$wf_paths"; then
-        echo "qpk-source-archive: workflow $wf on.pull_request.paths missing '$want'" >&2
+        echo "qpk-source-archive: workflow $wf on.push.paths missing '$want'" >&2
         missing=1
       fi
     fi

@@ -4425,7 +4425,7 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
     var cuda_env = std.process.Environ.Map.init(alloc);
     defer cuda_env.deinit();
     try cuda_env.put("HOME", root);
-    try cuda_env.put("QPK_DEVICE", cuda_profile_path);
+    try cuda_env.put(declaration.DEVICE_VAR, cuda_profile_path);
 
     const cuda_rc = try runner.runScript(alloc, io, &cuda_env, .{ .target = .{ .device = cuda_profile_path }, .home = .{ .home = root } }, &m, "dump", &.{});
     try std.testing.expectEqual(@as(u8, 0), cuda_rc);
@@ -8859,6 +8859,43 @@ test "#822: Lockfile.resolveActiveSection is single decider for transitive targe
     var lk10_dual = try lookup.checkLock(alloc, io, ".", "metal", &prof10);
     defer lk10_dual.deinit(alloc);
     try std.testing.expectEqualStrings(sec10_key, lk10_dual.section_key);
+}
+
+test "#822: declared profile without endpoints: settles to cpu when provided and refuses before staging otherwise" {
+    const alloc = std.testing.allocator;
+    var empty_dp: quickdevice.DeviceProfile = .{
+        .schema_version = 1,
+        .device_id = "unknown",
+    };
+
+    // 1. When package provides `cpu`, resolves cleanly to `cpu` (.cpu_fallback) rather than "".
+    const res_cpu = try devmatch.resolveBackend(
+        alloc,
+        .{},
+        null,
+        &empty_dp,
+        .{ .provided = &.{ "metal", "cpu" } },
+        null,
+    );
+    try std.testing.expectEqualStrings("cpu", res_cpu.backend);
+    try std.testing.expectEqual(quickdevice.SelectionRule.cpu_fallback, res_cpu.rule);
+
+    // 2. When package does NOT provide `cpu`, refuses up front with NoUsableBackend naming `endpoints:`.
+    var choice: quickdevice.BackendChoicePrompt = .{};
+    defer choice.deinit(alloc);
+    try std.testing.expectError(
+        error.NoUsableBackend,
+        devmatch.resolveBackend(
+            alloc,
+            .{},
+            null,
+            &empty_dp,
+            .{ .provided = &.{"metal"} },
+            &choice,
+        ),
+    );
+    try std.testing.expect(choice.message.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, choice.message, "endpoints:") != null);
 }
 
 test {

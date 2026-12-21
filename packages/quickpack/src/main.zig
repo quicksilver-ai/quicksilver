@@ -193,7 +193,12 @@ fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     {
         const script_name = try allocator.dupe(u8, "info");
         errdefer allocator.free(script_name);
-        const script_cmd = try allocator.dupe(u8, "echo \"QUICKPACK_ROOT=$QUICKPACK_ROOT QPK_ENDPOINT=$QPK_ENDPOINT QUICKSILVER_BACKEND_PATH=$QUICKSILVER_BACKEND_PATH\"");
+        const script_cmd = try allocator.dupe(
+            u8,
+            "echo \"" ++ declaration.QUICKPACK_ROOT_VAR ++ "=$" ++ declaration.QUICKPACK_ROOT_VAR ++
+                " " ++ declaration.OUTPUT_ENDPOINT_VAR ++ "=$" ++ declaration.OUTPUT_ENDPOINT_VAR ++
+                " " ++ declaration.QUICKSILVER_BACKEND_PATH_VAR ++ "=$" ++ declaration.QUICKSILVER_BACKEND_PATH_VAR ++ "\"",
+        );
         errdefer allocator.free(script_cmd);
         try m.scripts.append(allocator, .{
             .name = script_name,
@@ -2727,11 +2732,13 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var env_diag: qsenv.ParseDiagnostic = .{};
     const env_cfg = qsenv.Config.initForImageFromMap(.qpk, init.environ_map, &env_diag) catch {
-        std.debug.print("qpk: invalid environment variable {s}=\"{s}\" (expected {s})\n", .{
-            env_diag.var_name,
-            env_diag.raw_value,
-            env_diag.expected,
-        });
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        qsenv.formatEnvError(&aw.writer, env_diag, null) catch {
+            std.debug.print("qpk: invalid environment variable (InvalidEnvValue)\n", .{});
+            std.process.exit(2);
+        };
+        std.debug.print("qpk: {s}\n", .{aw.written()});
         std.process.exit(2);
     };
     const cli_env: CliEnv = .{

@@ -17,8 +17,9 @@
 //! - The heap MemPool core (`createForContext`) is reference-counted by `checked_out` under
 //!   `pool.mu` (zero new atomics): after `closeAndRelease()`, late `release()` calls free their
 //!   slabs immediately without re-pooling, and the last release destroys the core (Teardown Clause 2).
-//! - Newly allocated Metal buffers `<= 768 MiB` are registered with the queue's `MTLResidencySet`
-//!   and evicted prior to release so zero-overhead residency tracking never leaks allocations.
+//! - Newly allocated positive-size Metal buffers are registered with the queue's `MTLResidencySet`
+//!   and evicted prior to release (via `BufferHold.drop` / `deinitSoleIdlePurge`) so zero-overhead
+//!   residency tracking never leaks allocations or forces per-CB IOGPU re-wiring on multi-GB banks.
 //! - Timeline GPU acquires use barrier-aware FIFO selection (`acquireForGpuAvoidingTimeline`) to
 //!   avoid handing out slabs still referenced in an open `MTLDispatchTypeConcurrent` encoder's
 //!   `dirty_writes` or `recent_reads` sets.
@@ -35,7 +36,6 @@ pub const MIN_CLASS_SHIFT: u6 = 12; // 4 KiB
 pub const MAX_CLASS_SHIFT: u6 = 30; // 1 GiB (covers S=18K..1M QSA/prefill slabs; >1 GiB exact unpooled)
 pub const MIN_CLASS_BYTES: usize = @as(usize, 1) << MIN_CLASS_SHIFT;
 pub const MAX_POOLED_BYTES: usize = @as(usize, 1) << MAX_CLASS_SHIFT;
-pub const RESIDENCY_MAX_BYTES: usize = 768 * 1024 * 1024; // 768 MiB (keeps 18K prefill slabs resident)
 pub const HAZARD_FRESH_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap for barrier-avoidance fresh alloc
 pub const HAZARD_FRESH_MAX_BUCKET_LEN: usize = 8; // max pooled slabs/class before oldest-FIFO fallback
 pub const DEFAULT_MAX_POOL_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB (preserves 512K/1M prefill/decode slab reuse; evicted slabs purge immediately)
@@ -865,7 +865,7 @@ pub const SlabPool = struct {
     }
 
     inline fn shouldRegisterResidency(self: *const SlabPool, byte_len: usize) bool {
-        return self.queue.supportsResidency() and byte_len <= RESIDENCY_MAX_BYTES;
+        return self.queue.supportsResidency() and byte_len > 0;
     }
 
     /// Owner-teardown slab drain (OG-2): evicts + commits residency directly through `self.queue`
