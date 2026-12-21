@@ -77,6 +77,7 @@ QS_HIDDEN void qs_buffer_purge(void* buf);
 QS_HIDDEN void qs_buffer_release(void* buf);
 QS_HIDDEN void* qs_buffer_contents(void* buf);
 QS_HIDDEN size_t qs_buffer_length(void* buf);
+QS_HIDDEN int qs_buffer_copy_to_host(void* queue, void* buf, void* dst, size_t len);
 
 QS_HIDDEN int qs_library_register_precompiled(
     const uint8_t source_sha256[32],
@@ -120,7 +121,9 @@ QS_HIDDEN void* qs_pipeline_compile(
     const QsBackendFnConstant* constants,
     uint32_t n_constants,
     uint32_t* out_max_tg_threads,
-    uint32_t* out_simd_width);
+    uint32_t* out_simd_width,
+    uint32_t* out_written_slots,
+    uint8_t* out_has_written_slots);
 QS_HIDDEN void* qs_pipeline_compile_metallib(
     void* dev,
     const void* metallib_bytes,
@@ -129,7 +132,9 @@ QS_HIDDEN void* qs_pipeline_compile_metallib(
     const QsBackendFnConstant* constants,
     uint32_t n_constants,
     uint32_t* out_max_tg_threads,
-    uint32_t* out_simd_width);
+    uint32_t* out_simd_width,
+    uint32_t* out_written_slots,
+    uint8_t* out_has_written_slots);
 QS_HIDDEN uint32_t qs_pipeline_static_tg_memory_length(void* pso);
 QS_HIDDEN void qs_pipeline_release(void* pso);
 

@@ -217,6 +217,10 @@ pub const CompiledKernel = struct {
     /// or `null` when unavailable (e.g. backends or C ABI v2 plugins that do not report it).
     /// Callers enforcing an SRAM ceiling MUST treat `null` as fail-closed.
     static_tg_memory_bytes: ?u32,
+    /// Bitmask of buffer binding slots (`0..30`) with write access (`MTLBindingAccessReadWrite`
+    /// or `MTLBindingAccessWriteOnly`) reported by backend reflection (`#875`), or `null` when
+    /// reflection is unavailable (non-Metal backends / unreflected plugins).
+    written_slots: ?u32 = null,
 };
 
 pub const FnConstantKind = enum(u8) {

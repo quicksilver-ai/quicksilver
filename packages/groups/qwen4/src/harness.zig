@@ -743,6 +743,31 @@ pub fn submitOne(
     args: anytype,
     comptime encode_fn: fn (@TypeOf(args), *qs.Encoder) anyerror!void,
 ) !void {
+    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        const VerifyHold = struct {
+            hold: qs.Hold,
+            fn drop(h: *qs.Hold) void {
+                const self: *@This() = @fieldParentPtr("hold", h);
+                std.heap.c_allocator.destroy(self);
+            }
+        };
+        var graph = qs.ReplayGraph.init(std.heap.c_allocator);
+        defer graph.deinit();
+        var rec: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try rec.attachRecorder(&graph);
+        try encode_fn(args, &rec);
+        const vh = try std.heap.c_allocator.create(VerifyHold);
+        vh.* = .{ .hold = qs.Hold.init(VerifyHold.drop, ctx.holdContext()) };
+        defer vh.hold.release();
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        try cb.addGraphHold(&vh.hold);
+        var enc = try cb.beginCompute();
+        try graph.replayWithMode(&enc, &.{}, .none);
+        enc.end();
+        _ = try cb.commitAndWait();
+        return;
+    }
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
     try encode_fn(args, &enc);

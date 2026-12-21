@@ -69,6 +69,9 @@ const CoreModulesOpts = struct {
     /// When true, builds the backend-plugin image (`qs_image_opts.is_plugin = true`), where
     /// any process-environment load in `src/config.zig` hits `@compileError` (Option E Rule 3).
     is_plugin: bool = false,
+    /// When true, enables GPU before/after read-only input verification for custom Metal kernels
+    /// (`-Dverify-readonly-inputs`, #875).
+    verify_readonly_inputs: bool = false,
     /// When true, registers public named modules (`quicksilver`, `op_contract`, `qsenv`,
     /// `quickformats`, `quickgroup_elem`, `quickgroup_llm`, `quickgroup_ops`, `quickgroup_nax`, `metal_units`) via `b.addModule` for R0 and dependency consumers.
     export_modules: bool = false,
@@ -519,6 +522,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
 
     const image_opts = b.addOptions();
     image_opts.addOption(bool, "is_plugin", opts.is_plugin);
+    image_opts.addOption(bool, "verify_readonly_inputs", opts.verify_readonly_inputs);
     const qs_image_opts_mod = image_opts.createModule();
 
     const root_create: std.Build.Module.CreateOptions = .{
@@ -1204,6 +1208,11 @@ pub fn build(b: *std.Build) void {
         "precompile-metal",
         "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS; fails closed if pinned Metal toolchain is absent)",
     ) orelse (target.result.os.tag == .macos);
+    const verify_readonly_inputs = b.option(
+        bool,
+        "verify-readonly-inputs",
+        "Verify custom Metal kernels do not mutate read-only inputs via GPU before/after buffer hashing (default: false)",
+    ) orelse false;
 
     const host_rev_opt = b.option([]const u8, "host-rev", "Override default git revision for qpk backend:metal shorthand");
     const has_quickpack = hasLocalFile(b, "packages/quickpack/build.zig.zon");
@@ -1298,6 +1307,7 @@ pub fn build(b: *std.Build) void {
         .build_qs_aot = true,
         .precompile = precompile_metal,
         .fusion_metal_units = fusion_metal_units_lp,
+        .verify_readonly_inputs = verify_readonly_inputs,
         .export_modules = true,
     });
     const qs_test_mod = core.test_root;
@@ -1745,6 +1755,7 @@ pub fn build(b: *std.Build) void {
         .test_probes = true,
         .precompile = false,
         .fusion_metal_units = fusion_metal_units_lp,
+        .verify_readonly_inputs = verify_readonly_inputs,
     });
     const qs_tsan_mod = core_tsan.root;
     const registry_tsan_mod = b.createModule(.{
@@ -3996,6 +4007,7 @@ pub fn build(b: *std.Build) void {
         .shared_precompiled = core.precompiled_metallibs,
         .fusion_metal_units = fusion_metal_units_lp,
         .is_plugin = true,
+        .verify_readonly_inputs = verify_readonly_inputs,
     });
 
     var quickmetal_install_step: ?*std.Build.Step = null;
