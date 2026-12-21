@@ -24,6 +24,7 @@ const QuickdeviceErrorTag = struct {};
 pub const Err = cabi_error.Slot(QuickdeviceErrorTag, 1024);
 
 pub const ABI_VERSION: u32 = 2;
+pub const ENDPOINT_VAR: [:0]const u8 = qsenv.name(.endpoint);
 
 pub const PROBE_DEFAULT: u32 = 0;
 pub const PROBE_NO_METAL: u32 = 1 << 0;

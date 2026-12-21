@@ -4,6 +4,7 @@
 //! without calling `setenv`.
 
 const std = @import("std");
+const declaration = @import("declaration.zig");
 const tools = @import("tools.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
@@ -157,7 +158,7 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", fake_path);
-    try env_map.put(alloc, "HF_TOKEN", secret_tok);
+    try env_map.put(alloc, declaration.HF_TOKEN_VAR, secret_tok);
     try env_map.put(alloc, "https_proxy", "http://proxy.internal:3128");
     try env_map.put(alloc, "SSL_CERT_FILE", "/etc/ssl/cert.pem");
     try env_map.put(alloc, "UNRELATED_SECRET", "must_not_leak");
@@ -415,7 +416,7 @@ test "tools (#504): real curl sends HF_TOKEN via -K - stdin to loopback HTTP ser
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", sys_path);
-    try env_map.put(alloc, "HF_TOKEN", secret_tok);
+    try env_map.put(alloc, declaration.HF_TOKEN_VAR, secret_tok);
 
     const store_root = try std.fmt.allocPrint(alloc, "{s}/store", .{abs_root});
     defer alloc.free(store_root);
@@ -478,7 +479,7 @@ test "tools (T3, I2): untrusted git rows enforce -c flags, GIT_TERMINAL_PROMPT=0
     try env_map.put(alloc, "GIT_CONFIG_KEY_0", "url.file:///tmp/x.insteadOf");
     try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/x.git");
     // Secrets that MUST NOT reach git:
-    try env_map.put(alloc, "HF_TOKEN", "hf_never_in_git");
+    try env_map.put(alloc, declaration.HF_TOKEN_VAR, "hf_never_in_git");
     try env_map.put(alloc, "GH_TOKEN", "ghp_never_in_git");
     try env_map.put(alloc, "GITHUB_TOKEN", "ghs_never_in_git");
 
@@ -720,7 +721,7 @@ test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", sys_path);
-    try env_map.put(alloc, "HF_TOKEN", "hf_must_not_reach_build");
+    try env_map.put(alloc, declaration.HF_TOKEN_VAR, "hf_must_not_reach_build");
     // User/test GIT_CONFIG_* entry trying to override core.fsmonitor -> qpk's appended keys must win.
     try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
     try env_map.put(alloc, "GIT_CONFIG_KEY_0", "core.fsmonitor");
@@ -738,7 +739,7 @@ test "tools (git-meta I2, #516): build_dep appends git hardening after user GIT_
         .ceiling_dir = install_parent,
         .extra_env = &.{
             .{ .key = "CUSTOM_BUILD_VAR", .value = "ok" },
-            .{ .key = "HF_TOKEN", .value = "blocked_extra" },
+            .{ .key = declaration.HF_TOKEN_VAR, .value = "blocked_extra" },
         },
         .env_lookup = tools.EnvLookup.fromMap(&env_map),
     });
@@ -946,9 +947,9 @@ test "tools (TL-2 T4): runtime install routes git and zig build through tools.zi
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", fake_path);
     try env_map.put(alloc, "HOME", user_home);
-    try env_map.put(alloc, "QUICKPACK_HOME", qp_home);
+    try env_map.put(alloc, declaration.QUICKPACK_HOME_VAR, qp_home);
     try env_map.put(alloc, "DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer");
-    try env_map.put(alloc, "HF_TOKEN", secret_tok);
+    try env_map.put(alloc, declaration.HF_TOKEN_VAR, secret_tok);
     try env_map.put(alloc, "UNRELATED_SECRET", "must_not_leak");
 
     const installed = try runtime_mod.installVersion(
@@ -1225,7 +1226,7 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", fake_path);
-    try env_map.put(alloc, "HF_TOKEN", "must_not_reach_publish_git");
+    try env_map.put(alloc, declaration.HF_TOKEN_VAR, "must_not_reach_publish_git");
 
     // 1. `.git_publish` stdin + hardened env/argv check (`mktag`).
     var mk_res = try tools.run(alloc, io, .git_publish, .{
@@ -1513,7 +1514,7 @@ test "runtime (#614): runtime install succeeds on repo content containing scanne
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", fake_path);
     try env_map.put(alloc, "HOME", user_home);
-    try env_map.put(alloc, "QUICKPACK_HOME", qp_home);
+    try env_map.put(alloc, declaration.QUICKPACK_HOME_VAR, qp_home);
     try env_map.put(alloc, "GIT_ALLOW_PROTOCOL", "file");
     try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
     try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_of_key);
@@ -1612,7 +1613,7 @@ test "#496 (#615 L6): runtime install refuses unapproved floating ref with Build
     defer env_map.deinit(alloc);
     try env_map.put(alloc, "PATH", fake_path);
     try env_map.put(alloc, "HOME", user_home);
-    try env_map.put(alloc, "QUICKPACK_HOME", qp_home);
+    try env_map.put(alloc, declaration.QUICKPACK_HOME_VAR, qp_home);
 
     // 1. Floating ref without prior approval and without --commit -> BuildApprovalRequired.
     try std.testing.expectError(

@@ -968,14 +968,16 @@ pub fn addZigCheck(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    qsenv_mod: *std.Build.Module,
 ) *std.Build.Step {
-    return addZigCheckHandles(b, test_step, optimize).step;
+    return addZigCheckHandles(b, test_step, optimize, qsenv_mod).step;
 }
 
 fn addZigCheckHandles(
     b: *std.Build,
     test_step: *std.Build.Step,
     optimize: std.builtin.OptimizeMode,
+    qsenv_mod: *std.Build.Module,
 ) ZigCheckHandles {
     const host = b.graph.host;
     // Detect repo root, active Zig std dir, and any unpacked CI toolchain directory under repo root.
@@ -1024,6 +1026,7 @@ fn addZigCheckHandles(
         .target = host,
         .optimize = optimize,
     });
+    test_mod.addImport("qsenv", qsenv_mod);
     test_mod.addOptions("zc_test_opts", zc_test_opts);
     const unit_tests = b.addTest(.{
         .name = "zigcheck-unit-test",
@@ -1037,6 +1040,7 @@ fn addZigCheckHandles(
         .target = host,
         .optimize = .ReleaseSafe,
     });
+    exe_mod.addImport("qsenv", qsenv_mod);
     const exe = b.addExecutable(.{
         .name = "zigcheck",
         .root_module = exe_mod,
@@ -1405,7 +1409,7 @@ pub fn build(b: *std.Build) void {
         b.step("kernel-group-manifest-check", "Verify packages/groups/*/quickpack.yaml deps cover @import/.cpp_header/#include and are acyclic").dependOn(&run_kg_manifest.step);
     }
 
-    const zc_handles = addZigCheckHandles(b, test_step, optimize);
+    const zc_handles = addZigCheckHandles(b, test_step, optimize, core_host.qsenv);
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{
@@ -1784,11 +1788,19 @@ pub fn build(b: *std.Build) void {
     const update_env_docs_step = b.step("update-env-docs", "Regenerate docs/ENVIRONMENT.md from packages/qsenv/src/qsenv.zig");
     update_env_docs_step.dependOn(&run_gen_env_docs.step);
 
-    // Compile and execute `qsenv-gen-docs` into a scratch build output during `qsenv-test` (and
-    // `zig build test`) so `update-env-docs` cannot silently rot without mutating the source tree.
+    // Compile and run `qsenv-gen-docs` to a scratch output plus the cross-language name check
+    // on every `qsenv-test` (and `zig build test`) so neither can silently rot.
     const run_gen_env_docs_smoke = b.addRunArtifact(qsenv_gen_docs_exe);
     _ = run_gen_env_docs_smoke.addOutputFileArg("ENVIRONMENT.md");
     qsenv_test_step.dependOn(&run_gen_env_docs_smoke.step);
+
+    const check_env_names_cmd = b.addSystemCommand(&.{ "python3", "scripts/check-env-names.py", "--self-test", "--names-exe" });
+    check_env_names_cmd.setCwd(b.path("."));
+    check_env_names_cmd.addFileArg(qsenv_gen_docs_exe.getEmittedBin());
+    check_env_names_cmd.addArg("--repo-root");
+    check_env_names_cmd.addDirectoryArg(b.path("."));
+    check_env_names_cmd.has_side_effects = true;
+    qsenv_test_step.dependOn(&check_env_names_cmd.step);
 
     const qsyaml_unit_tests = b.addTest(.{
         .name = "qsyaml-unit-test",

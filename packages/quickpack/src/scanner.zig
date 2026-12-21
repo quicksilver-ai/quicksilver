@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 
 const Allocator = std.mem.Allocator;
@@ -151,7 +152,7 @@ const TEXT_RULES = [_]PatternRule{
     .{ .needle = "OPENAI_API_KEY", .severity = .high, .rule = "secret-env" },
     .{ .needle = "ANTHROPIC_API_KEY", .severity = .high, .rule = "secret-env" },
     .{ .needle = "GITHUB_TOKEN", .severity = .medium, .rule = "secret-env" },
-    .{ .needle = "HF_TOKEN", .severity = .medium, .rule = "secret-env" },
+    .{ .needle = declaration.HF_TOKEN_VAR, .severity = .medium, .rule = "secret-env" },
     .{ .needle = "find-generic-password", .severity = .high, .rule = "keychain-access" },
     // Persistence & library injection
     .{ .needle = "DYLD_INSERT_LIBRARIES", .severity = .high, .rule = "dylib-injection" },

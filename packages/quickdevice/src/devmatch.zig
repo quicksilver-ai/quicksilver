@@ -25,6 +25,7 @@
 const std = @import("std");
 const qsyaml = @import("qsyaml");
 const backend_catalog = @import("backend_catalog");
+const qsenv = @import("qsenv");
 pub const profile = @import("profile.zig");
 pub const yaml = @import("yaml.zig");
 
@@ -269,7 +270,7 @@ pub const SelectionRule = enum {
     pub fn asString(self: SelectionRule) []const u8 {
         return switch (self) {
             .explicit_flag => "--endpoint",
-            .env_var => "QUICKSILVER_ENDPOINT",
+            .env_var => qsenv.name(.endpoint),
             .saved_choice => "saved choice",
             .single_device => "single GPU device",
             .cpu_fallback => "cpu fallback",
@@ -637,7 +638,7 @@ pub fn resolveBackend(
 
     // Declared device file with no explicit override.
     if (declared) |dp| {
-        if (dp.getOverride("QUICKSILVER_ENDPOINT")) |ov| {
+        if (dp.getOverride(qsenv.name(.endpoint))) |ov| {
             const canon = canonicalBackendName(ov) orelse return error.InvalidEndpoint;
             if (dp.endpoints.len > 0 and !dp.hasEndpoint(canon)) return error.UnsupportedEndpoint;
             if (opts.provided) |prov| {

@@ -2840,7 +2840,7 @@ test "#826 S1 (REPEAT): runtime backend resolution diagnoses exact resolved kind
         const diag = hal.lastDefaultError();
         try std.testing.expect(std.mem.indexOf(u8, diag, "0000:01:00.0") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "0000:03:00.0") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "QUICKSILVER_ENDPOINT") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, qs.kernel_groups.devmatch.SelectionRule.env_var.asString()) != null);
 
         // Explicit QUICKSILVER_ENDPOINT=rdna4 on the 2-GPU host selects .rdna4_hsa and diagnoses it.
         try std.testing.expectError(
