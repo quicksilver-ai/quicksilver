@@ -521,7 +521,7 @@ test "gpu: Wave 5 Lane C mlx_eval epoch-aware flush + scalar zeros/ones + vector
 
         const d = try case.dimsAllow(.{ .B = 1, .H = 5, .CAP = 7, .S_new = 2, .D = 16 }, .{ .one = &.{.B} });
         const step: i32 = try case.offset("kv3d_step", 1, d.CAP - d.S_new);
-        const kv_op = try case.mlxInput("kv3d", .bfloat16, &.{ d.B, d.H, d.CAP, d.D }, .{});
+        const kv_op = try case.mlxInput("kv3d", .bfloat16, &.{ d.B, d.H, d.CAP, d.D }, .{ .gpu_writable = true });
         const upd3_op = try case.mlxInput("upd3", .bfloat16, &.{ d.H, d.S_new, d.D }, .{});
 
         // `.kv_append` fast path requires full B/H/D match, so only axis 2 (`step`) has shape freedom.
@@ -4387,4 +4387,479 @@ test "gpu: loaded arrays view the file mapping until the last array is freed" {
     try std.testing.expect(m.loadMappingOfArrayForTest(got) == null);
     try std.testing.expectEqual(live0, m.loadMappingsLiveForTest());
     try std.testing.expectEqualSlices(f32, &w_vals, m.mlx_array_data_float32(got).?[0..4]);
+}
+
+/// Takes the latched error and checks it is `want`.
+fn expectTakenError(want: []const u8) !void {
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(want, qs.mlx.takeError(&buf) orelse return error.NoErrorLatched);
+}
+
+/// Writes a safetensors file holding one f32[4] tensor "w". Spaces pad the header so the payload
+/// starts at an 8-byte file offset, and the loaded "w" views the read-only mapping.
+fn writeMappedW(tmp: anytype, name: []const u8, w_vals: *const [4]f32) !void {
+    const json = "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}";
+    const header_bytes = comptime blk: {
+        var buf: [std.mem.alignForward(usize, json.len, 8)]u8 = @splat(' ');
+        @memcpy(buf[0..json.len], json);
+        break :blk buf;
+    };
+    const header: []const u8 = &header_bytes;
+    const len_b = u64Le(header.len);
+    try writeTmpFile(tmp, name, &.{ &len_b, header, std.mem.sliceAsBytes(w_vals) });
+}
+
+/// Checks that two f32[4] arrays hold the same bits.
+fn expectSameBits4(want: qs.mlx.mlx_array, got: qs.mlx.mlx_array) !void {
+    const m = qs.mlx;
+    const a = m.mlx_array_data_float32(want) orelse return error.NoData;
+    const b = m.mlx_array_data_float32(got) orelse return error.NoData;
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a[0..4]), std.mem.sliceAsBytes(b[0..4]));
+}
+
+test "gpu: a loaded array's read-only file mapping is never written in place" {
+    const m = qs.mlx;
+    defer m.shutdown();
+    const alloc = std.testing.allocator;
+    const s = m.gpuStream();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const w_vals = [_]f32{ 1.5, -2.0, 3.25, 4.0 };
+    try writeMappedW(tmp, "ro.safetensors", &w_vals);
+    const path = try loadTmpPath(tmp, "ro.safetensors");
+    defer alloc.free(path);
+    const file_before = try fsopen.readAlloc(alloc, tmp.dir.handle, "ro.safetensors", .{ .source = .project, .max_bytes = 4096 });
+    defer alloc.free(file_before);
+
+    var arrays: m.mlx_map_string_to_array = .{};
+    defer _ = m.mlx_map_string_to_array_free(arrays);
+    var meta: m.mlx_map_string_to_string = .{};
+    defer _ = m.mlx_map_string_to_string_free(meta);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_safetensors(&arrays, &meta, path.ptr, s));
+    var w = m.mlx_array_new();
+    defer _ = m.mlx_array_free(w);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&w, arrays, "w"));
+    _ = m.loadMappingOfArrayForTest(w) orelse return error.NotMapped;
+    var drain: [512]u8 = undefined;
+    _ = m.takeError(&drain);
+
+    // mlx_slice_update_inplace into the mapping is refused with a named error.
+    const nines = [_]f32{ 9.0, 9.0 };
+    const upd_sh = [_]c_int{2};
+    const upd = m.mlx_array_new_data(@ptrCast(&nines), &upd_sh, 1, .float32);
+    defer _ = m.mlx_array_free(upd);
+    const start = [_]c_int{0};
+    const stop = [_]c_int{2};
+    const step = [_]c_int{1};
+    try std.testing.expect(m.mlx_slice_update_inplace(w, upd, &start, 1, &stop, 1, &step, 1, s) != 0);
+    try expectTakenError(slice_update_refusal);
+    // The same holds for a small host-made array (.tiny_const); a writable copy takes the update.
+    const small_vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const small = m.mlx_array_new_data(@ptrCast(&small_vals), &[_]c_int{4}, 1, .float32);
+    defer _ = m.mlx_array_free(small);
+    _ = m.tinyConstSlotIdxForTest(small) orelse return error.NotTinyConst;
+    try std.testing.expect(m.mlx_slice_update_inplace(small, upd, &start, 1, &stop, 1, &step, 1, s) != 0);
+    try expectTakenError(slice_update_refusal);
+    try std.testing.expectEqualSlices(f32, &small_vals, m.mlx_array_data_float32(small).?[0..4]);
+    const writable = try pooledF32(&small_vals);
+    defer _ = m.mlx_array_free(writable);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(writable, upd, &start, 1, &stop, 1, &step, 1, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+    try std.testing.expectEqualSlices(f32, &.{ 9.0, 9.0, 3.0, 4.0 }, m.mlx_array_data_float32(writable).?[0..4]);
+
+    // A custom kernel that declares a write to its input is refused on the mapping by
+    // validateCustomWriteInputs, which refuses declared writes into any `.managed_payload`; a kernel
+    // that only reads it runs.
+    const in_names = m.mlx_vector_string_new_data(&.{"w"}, 1);
+    defer _ = m.mlx_vector_string_free(in_names);
+    const out_names = m.mlx_vector_string_new_data(&.{"y"}, 1);
+    defer _ = m.mlx_vector_string_free(out_names);
+    const write_k = m.mlx_fast_metal_kernel_new("ro_map_write", in_names, out_names,
+        \\uint i = thread_position_in_grid.x;
+        \\((device float*)w)[i] = 9.0f;
+        \\y[i] = w[i];
+    , "", true, false);
+    defer _ = m.mlx_fast_metal_kernel_free(write_k);
+    try m.setFastMetalKernelWriteMask(write_k.ctx, 0b1);
+    const read_k = m.mlx_fast_metal_kernel_new("ro_map_read", in_names, out_names,
+        \\uint i = thread_position_in_grid.x;
+        \\y[i] = w[i] + 1.0f;
+    , "", true, false);
+    defer _ = m.mlx_fast_metal_kernel_free(read_k);
+    const cfg = m.mlx_fast_metal_kernel_config_new();
+    defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+    const out_sh = [_]c_int{4};
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_sh, 1, .float32));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 4, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 4, 1, 1));
+    const ins = m.mlx_vector_array_new_value(w);
+    defer _ = m.mlx_vector_array_free(ins);
+    var outs = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(outs);
+    try std.testing.expect(m.mlx_fast_metal_kernel_apply(&outs, write_k, ins, cfg, s) != 0);
+    try expectTakenError("ImmutableBuffer");
+    const small_ins = m.mlx_vector_array_new_value(small);
+    defer _ = m.mlx_vector_array_free(small_ins);
+    try std.testing.expect(m.mlx_fast_metal_kernel_apply(&outs, write_k, small_ins, cfg, s) != 0);
+    try expectTakenError("ImmutableBuffer");
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outs, read_k, ins, cfg, s));
+    var y = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y, outs, 0));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+    try std.testing.expectEqualSlices(f32, &.{ 2.5, -1.0, 4.25, 5.0 }, m.mlx_array_data_float32(y).?[0..4]);
+
+    // No mutable host pointer is handed out for the mapping. The small host-made array takes host
+    // writes through mlx_array_data_raw (its hold gate), as stock's arrays do.
+    try std.testing.expect(m.mlx_array_data_raw(w) == null);
+    try expectTakenError("ImmutableBuffer: [data_raw] array storage is immutable (mapped weights)");
+    const small_raw: [*]f32 = @ptrCast(@alignCast(m.mlx_array_data_raw(small) orelse return error.NoHostPointer));
+    small_raw[0] = 7.0;
+    try std.testing.expectEqualSlices(f32, &.{ 7.0, 2.0, 3.0, 4.0 }, m.mlx_array_data_float32(small).?[0..4]);
+    try std.testing.expect(m.mlx_array_data_raw(writable) != null);
+
+    // The array's values and the file's bytes on disk are unchanged.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+    try std.testing.expectEqualSlices(f32, &w_vals, m.mlx_array_data_float32(w).?[0..4]);
+    const file_after = try fsopen.readAlloc(alloc, tmp.dir.handle, "ro.safetensors", .{ .source = .project, .max_bytes = 4096 });
+    defer alloc.free(file_after);
+    try std.testing.expectEqualSlices(u8, file_before, file_after);
+}
+
+/// out = w * x + 1, where `w` and the scalar 1 come from the payload.
+const AffinePayload = struct { w: qs.mlx.mlx_array, one: qs.mlx.mlx_array };
+
+fn affineClosure(res: *qs.mlx.mlx_vector_array, input: qs.mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+    const m = qs.mlx;
+    const p: *const AffinePayload = @ptrCast(@alignCast(payload orelse return -1));
+    const s = m.gpuStream();
+    var x = m.mlx_array_new();
+    defer _ = m.mlx_array_free(x);
+    if (m.mlx_vector_array_get(&x, input, 0) != 0) return -1;
+    var prod = m.mlx_array_new();
+    defer _ = m.mlx_array_free(prod);
+    if (m.mlx_multiply(&prod, p.w, x, s) != 0) return -1;
+    var out = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out);
+    if (m.mlx_add(&out, prod, p.one, s) != 0) return -1;
+    const out_vec = m.mlx_vector_array_new_value(out);
+    if (out_vec.ctx == null) return -1;
+    if (res.ctx != null) _ = m.mlx_vector_array_free(res.*);
+    res.* = out_vec;
+    return 0;
+}
+
+/// Applies `cls` to `x` and returns its one output, owned by the caller.
+fn applyOne(cls: qs.mlx.mlx_closure, x: qs.mlx.mlx_array) !qs.mlx.mlx_array {
+    const m = qs.mlx;
+    const ins = m.mlx_vector_array_new_value(x);
+    defer _ = m.mlx_vector_array_free(ins);
+    var outs = m.mlx_vector_array_new();
+    defer _ = m.mlx_vector_array_free(outs);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_closure_apply(&outs, cls, ins));
+    try std.testing.expectEqual(@as(usize, 1), m.mlx_vector_array_size(outs));
+    var y = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y, outs, 0));
+    return y;
+}
+
+test "gpu: compiled calls and graph replays that only read a loaded array match the uncompiled call bit for bit" {
+    const m = qs.mlx;
+    defer m.shutdown();
+    const alloc = std.testing.allocator;
+    const s = m.gpuStream();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const w_vals = [_]f32{ 1.5, -2.0, 3.25, 4.0 };
+    try writeMappedW(tmp, "ro.safetensors", &w_vals);
+    const path = try loadTmpPath(tmp, "ro.safetensors");
+    defer alloc.free(path);
+    var arrays: m.mlx_map_string_to_array = .{};
+    defer _ = m.mlx_map_string_to_array_free(arrays);
+    var meta: m.mlx_map_string_to_string = .{};
+    defer _ = m.mlx_map_string_to_string_free(meta);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_safetensors(&arrays, &meta, path.ptr, s));
+    var w = m.mlx_array_new();
+    defer _ = m.mlx_array_free(w);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&w, arrays, "w"));
+    _ = m.loadMappingOfArrayForTest(w) orelse return error.NotMapped;
+
+    const sh = [_]c_int{4};
+    const x1_vals = [_]f32{ 0.5, 3.0, -1.25, 2.0 };
+    const x2_vals = [_]f32{ -4.0, 0.125, 7.5, -0.75 };
+    const x1 = m.mlx_array_new_data(@ptrCast(&x1_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(x1);
+    const x2 = m.mlx_array_new_data(@ptrCast(&x2_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(x2);
+    const one = m.mlx_array_new_float32(1.0);
+    defer _ = m.mlx_array_free(one);
+
+    // The uncompiled call is the reference.
+    var payload: AffinePayload = .{ .w = w, .one = one };
+    const cls = m.mlx_closure_new_func_payload(affineClosure, &payload, null);
+    defer _ = m.mlx_closure_free(cls);
+    const ref1 = try applyOne(cls, x1);
+    defer _ = m.mlx_array_free(ref1);
+    const ref2 = try applyOne(cls, x2);
+    defer _ = m.mlx_array_free(ref2);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+    const want1 = [_]f32{ 1.75, -5.0, -3.0625, 9.0 };
+    try std.testing.expectEqualSlices(f32, &want1, m.mlx_array_data_float32(ref1).?[0..4]);
+
+    // mlx_compile over the loaded weight: two calls, same bits.
+    var compiled: m.mlx_closure = .{ .ctx = null };
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_compile(&compiled, cls, false));
+    defer _ = m.mlx_closure_free(compiled);
+    for ([_]m.mlx_array{ x1, x2, x1 }, [_]m.mlx_array{ ref1, ref2, ref1 }) |x, ref| {
+        const y = try applyOne(compiled, x);
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+        try expectSameBits4(ref, y);
+    }
+
+    // A captured graph with the loaded weight bound as a read-only replay input: it replays (both
+    // replay entry points), so the read-only guard refuses only slots the graph writes.
+    {
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCaptureDefault();
+        const dyn_w = try ng.bindDynamic(w);
+        defer _ = m.mlx_array_free(dyn_w);
+        const dyn_x = try ng.bindDynamic(x1);
+        defer _ = m.mlx_array_free(dyn_x);
+        var prod = m.mlx_array_new();
+        defer _ = m.mlx_array_free(prod);
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&prod, dyn_w, dyn_x, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y, prod, one, s));
+        try ng.finalizeCapture(&.{y});
+        try std.testing.expectEqualSlices(bool, &.{ false, false }, ng.input_is_write.items);
+
+        var outs1 = [_]m.mlx_array{m.mlx_array_new()};
+        defer _ = m.mlx_array_free(outs1[0]);
+        var outs2 = [_]m.mlx_array{m.mlx_array_new()};
+        defer _ = m.mlx_array_free(outs2[0]);
+        _ = try ng.replayAndWait(&.{ w, x1 }, &outs1);
+        _ = try ng.replayAsync(&.{ w, x2 }, &outs2);
+        try m.syncAll();
+        try expectSameBits4(ref1, outs1[0]);
+        try expectSameBits4(ref2, outs2[0]);
+    }
+
+    // A captured graph that holds the loaded weight as a constant replays too.
+    {
+        var ng = m.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCaptureDefault();
+        const dyn_x = try ng.bindDynamic(x1);
+        defer _ = m.mlx_array_free(dyn_x);
+        var prod = m.mlx_array_new();
+        defer _ = m.mlx_array_free(prod);
+        var y = m.mlx_array_new();
+        defer _ = m.mlx_array_free(y);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&prod, w, dyn_x, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y, prod, one, s));
+        try ng.finalizeCapture(&.{y});
+
+        for ([_]m.mlx_array{ x2, x1 }, [_]m.mlx_array{ ref2, ref1 }) |x, ref| {
+            var outs = [_]m.mlx_array{m.mlx_array_new()};
+            defer _ = m.mlx_array_free(outs[0]);
+            _ = try ng.replayAndWait(&.{x}, &outs);
+            try expectSameBits4(ref, outs[0]);
+        }
+    }
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(s));
+    try std.testing.expectEqualSlices(f32, &w_vals, m.mlx_array_data_float32(w).?[0..4]);
+}
+
+const slice_update_refusal = "ImmutableBuffer: [slice_update_inplace] the destination holds mapped weights or a shared constant";
+const replay_refusal = "ImmutableBuffer: [replay] a slot the graph writes holds mapped weights or a shared constant";
+
+/// A writable float32 array holding `vals`: a copy of a host-made one, which is `.tiny_const`.
+fn pooledF32(vals: []const f32) !qs.mlx.mlx_array {
+    const m = qs.mlx;
+    const host = m.mlx_array_new_data(@ptrCast(vals.ptr), &[_]c_int{@intCast(vals.len)}, 1, .float32);
+    defer _ = m.mlx_array_free(host);
+    var out = m.mlx_array_new();
+    if (m.mlx_copy(&out, host, m.gpuStream()) != 0) return error.CopyFailed;
+    if (m.tinyConstSlotIdxForTest(out) != null) return error.StillTinyConst;
+    return out;
+}
+
+test "gpu: graph replay refuses a loaded array in a slot the graph writes in place" {
+    const m = qs.mlx;
+    defer m.shutdown();
+    const alloc = std.testing.allocator;
+    const s = m.gpuStream();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const w_vals = [_]f32{ 1.5, -2.0, 3.25, 4.0 };
+    try writeMappedW(tmp, "ro.safetensors", &w_vals);
+    const path = try loadTmpPath(tmp, "ro.safetensors");
+    defer alloc.free(path);
+    const file_before = try fsopen.readAlloc(alloc, tmp.dir.handle, "ro.safetensors", .{ .source = .project, .max_bytes = 4096 });
+    defer alloc.free(file_before);
+    var arrays: m.mlx_map_string_to_array = .{};
+    defer _ = m.mlx_map_string_to_array_free(arrays);
+    var meta: m.mlx_map_string_to_string = .{};
+    defer _ = m.mlx_map_string_to_string_free(meta);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_safetensors(&arrays, &meta, path.ptr, s));
+    var w = m.mlx_array_new();
+    defer _ = m.mlx_array_free(w);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&w, arrays, "w"));
+    _ = m.loadMappingOfArrayForTest(w) orelse return error.NotMapped;
+
+    // Capture over a writable template: the graph writes rows [0, 2) of its input in place
+    // (the KV-cache append pattern), then reads it.
+    const sh = [_]c_int{4};
+    const tmpl = try pooledF32(&.{ 0.0, 0.0, 0.0, 0.0 });
+    defer _ = m.mlx_array_free(tmpl);
+    const nines = [_]f32{ 9.0, 9.0 };
+    const upd_sh = [_]c_int{2};
+    const upd = m.mlx_array_new_data(@ptrCast(&nines), &upd_sh, 1, .float32);
+    defer _ = m.mlx_array_free(upd);
+    const one = m.mlx_array_new_float32(1.0);
+    defer _ = m.mlx_array_free(one);
+    const start = [_]c_int{0};
+    const stop = [_]c_int{2};
+    const step = [_]c_int{1};
+
+    var ng = m.NativeGraph.init(std.testing.allocator);
+    defer ng.deinit();
+    try ng.beginCaptureDefault();
+    const dyn = try ng.bindDynamic(tmpl);
+    defer _ = m.mlx_array_free(dyn);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(dyn, upd, &start, 1, &stop, 1, &step, 1, s));
+    var y = m.mlx_array_new();
+    defer _ = m.mlx_array_free(y);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&y, dyn, one, s));
+    try ng.finalizeCapture(&.{y});
+    try std.testing.expectEqualSlices(bool, &.{true}, ng.input_is_write.items);
+
+    // The control: a writable array in the write slot replays and is written.
+    const dst = try pooledF32(&.{ 0.5, 0.25, -1.0, 2.0 });
+    defer _ = m.mlx_array_free(dst);
+    var outs = [_]m.mlx_array{m.mlx_array_new()};
+    defer _ = m.mlx_array_free(outs[0]);
+    _ = try ng.replayAndWait(&.{dst}, &outs);
+    try std.testing.expectEqualSlices(f32, &.{ 9.0, 9.0, -1.0, 2.0 }, m.mlx_array_data_float32(dst).?[0..4]);
+    try std.testing.expectEqualSlices(f32, &.{ 10.0, 10.0, 0.0, 3.0 }, m.mlx_array_data_float32(outs[0]).?[0..4]);
+
+    // The loaded array (.managed_payload) and a small host-made array (.tiny_const) in the write
+    // slot are refused on both replay entry points.
+    var drain: [512]u8 = undefined;
+    _ = m.takeError(&drain);
+    try std.testing.expectError(qs.Error.ImmutableBuffer, ng.replayAndWait(&.{w}, &outs));
+    try expectTakenError(replay_refusal);
+    try std.testing.expectError(qs.Error.ImmutableBuffer, ng.replayAsync(&.{w}, &outs));
+    try expectTakenError(replay_refusal);
+    const small_vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const small = m.mlx_array_new_data(@ptrCast(&small_vals), &sh, 1, .float32);
+    defer _ = m.mlx_array_free(small);
+    _ = m.tinyConstSlotIdxForTest(small) orelse return error.NotTinyConst;
+    try std.testing.expectError(qs.Error.ImmutableBuffer, ng.replayAndWait(&.{small}, &outs));
+    try expectTakenError(replay_refusal);
+    try std.testing.expectEqualSlices(f32, &small_vals, m.mlx_array_data_float32(small).?[0..4]);
+
+    // The array's values and the file's bytes on disk are unchanged.
+    try m.syncAll();
+    try std.testing.expectEqualSlices(f32, &w_vals, m.mlx_array_data_float32(w).?[0..4]);
+    const file_after = try fsopen.readAlloc(alloc, tmp.dir.handle, "ro.safetensors", .{ .source = .project, .max_bytes = 4096 });
+    defer alloc.free(file_after);
+    try std.testing.expectEqualSlices(u8, file_before, file_after);
+}
+
+test "gpu: zero-byte tensors saved by mlx_save_safetensors load back with their shapes" {
+    const m = qs.mlx;
+    defer m.shutdown();
+    const alloc = std.testing.allocator;
+    const s = m.gpuStream();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Stock's test_load.py round-trips these shapes; "c" has bytes between them.
+    const shapes = [_][]const c_int{ &.{0}, &.{ 0, 3 }, &.{ 3, 0 }, &.{ 2, 0, 4 } };
+    const names = [_][:0]const u8{ "a", "b", "d", "e" };
+    const saved = m.mlx_map_string_to_array_new();
+    defer _ = m.mlx_map_string_to_array_free(saved);
+    for (shapes, names) |shp, name| {
+        var z = m.mlx_array_new();
+        defer _ = m.mlx_array_free(z);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&z, shp.ptr, shp.len, .float32, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(saved, name, z));
+    }
+    const c_vals = [_]f32{ 1.5, -2.0 };
+    const c_arr = m.mlx_array_new_data(&c_vals, &[_]c_int{2}, 1, .float32);
+    defer _ = m.mlx_array_free(c_arr);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(saved, "c", c_arr));
+    const path = try loadTmpPath(tmp, "zero.safetensors");
+    defer alloc.free(path);
+    const no_meta = m.mlx_map_string_to_string_new();
+    defer _ = m.mlx_map_string_to_string_free(no_meta);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(path.ptr, saved, no_meta));
+
+    var arrays: m.mlx_map_string_to_array = .{};
+    defer _ = m.mlx_map_string_to_array_free(arrays);
+    var meta: m.mlx_map_string_to_string = .{};
+    defer _ = m.mlx_map_string_to_string_free(meta);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_load_safetensors(&arrays, &meta, path.ptr, s));
+    var got = m.mlx_array_new();
+    defer _ = m.mlx_array_free(got);
+    for (shapes, names) |shp, name| {
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&got, arrays, name));
+        try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(got));
+        try std.testing.expectEqualSlices(c_int, shp, m.mlx_array_shape(got)[0..shp.len]);
+        try std.testing.expectEqual(@as(usize, 0), m.mlx_array_size(got));
+    }
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&got, arrays, "c"));
+    try std.testing.expectEqualSlices(f32, &c_vals, m.mlx_array_data_float32(got).?[0..2]);
+}
+
+test "gpu: mlx_load_safetensors refuses a header with a duplicate key" {
+    const m = qs.mlx;
+    defer m.shutdown();
+    const alloc = std.testing.allocator;
+    const s = m.gpuStream();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const a0 = "\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}";
+    const a1 = "\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}";
+    const b1 = "\"b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}";
+    const Case = struct { name: []const u8, json: []const u8, loads: bool };
+    const cases = [_]Case{
+        // The control: the same file with distinct keys loads.
+        .{ .name = "distinct", .json = "{\"__metadata__\":{\"k\":\"v\"}," ++ a0 ++ "," ++ b1 ++ "}", .loads = true },
+        // Stock (nlohmann JSON) keeps the last value of a repeated key; Quicksilver refuses the file.
+        .{ .name = "tensor_twice", .json = "{" ++ a0 ++ "," ++ a1 ++ "}", .loads = false },
+        .{ .name = "metadata_twice", .json = "{\"__metadata__\":{\"k\":\"v\"},\"__metadata__\":{\"k\":\"w\"}," ++ a0 ++ "}", .loads = false },
+        .{ .name = "metadata_key_twice", .json = "{\"__metadata__\":{\"k\":\"v\",\"k\":\"w\"}," ++ a0 ++ "}", .loads = false },
+        .{ .name = "field_twice", .json = "{\"a\":{\"dtype\":\"U8\",\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", .loads = false },
+    };
+    const payload = [_]u8{ 0x11, 0x22 };
+    for (cases) |c| {
+        errdefer std.debug.print("duplicate-key case {s}\n", .{c.name});
+        const len_b = u64Le(c.json.len);
+        try writeTmpFile(tmp, c.name, &.{ &len_b, c.json, &payload });
+        const p = try loadTmpPath(tmp, c.name);
+        defer alloc.free(p);
+        var arrays: m.mlx_map_string_to_array = .{};
+        defer _ = m.mlx_map_string_to_array_free(arrays);
+        var meta: m.mlx_map_string_to_string = .{};
+        defer _ = m.mlx_map_string_to_string_free(meta);
+        const rc = m.mlx_load_safetensors(&arrays, &meta, p.ptr, s);
+        if (c.loads) {
+            try std.testing.expectEqual(@as(c_int, 0), rc);
+            var got = m.mlx_array_new();
+            defer _ = m.mlx_array_free(got);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&got, arrays, "a"));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_get(&got, arrays, "b"));
+        } else {
+            try std.testing.expect(rc != 0);
+        }
+    }
 }
