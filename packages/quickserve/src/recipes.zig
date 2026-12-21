@@ -491,10 +491,14 @@ pub fn parseServeBlock(
 
     if (serve_map.get("engine_options")) |n| {
         if (!n.isNull()) {
-            _ = n.asMap("engine_options", &ydiag) catch {
+            const eo_map = n.asMap("engine_options", &ydiag) catch {
                 if (diag) |d| d.set("serve.engine_options must be a YAML mapping", .{});
                 return error.InvalidEngineOptions;
             };
+            if (eo_map.get("cuda_rms_threads") != null) {
+                if (diag) |d| d.set("serve.engine_options option 'cuda_rms_threads' is not supported", .{});
+                return error.InvalidEngineOptions;
+            }
             const jval = try yamlNodeToJsonValue(aa, n, recipe_path, null, diag);
             out.engine_options_json = try std.json.Stringify.valueAlloc(allocator, jval, .{});
         }
@@ -602,6 +606,10 @@ fn mergeJsonObjectsAlloc(
         }
         var it = op.object.iterator();
         while (it.next()) |kv| {
+            if (std.mem.eql(u8, kv.key_ptr.*, "cuda_rms_threads")) {
+                if (diag) |d| d.set("engine_options option 'cuda_rms_threads' is not supported", .{});
+                return error.InvalidEngineOptions;
+            }
             try merged.put(aa, kv.key_ptr.*, kv.value_ptr.*);
         }
     }

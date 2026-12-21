@@ -9,4 +9,4 @@ libs:
     files: [src/mlx, src/kernels]
     rev: "f988e354617dee7682d27f78a4eb4d4155428f89"
     endpoints: [metal]
-    adapter: recipes/adapters/mlx-serve-primitives.yaml
+    adapter: adapters/mlx-serve-primitives.yaml

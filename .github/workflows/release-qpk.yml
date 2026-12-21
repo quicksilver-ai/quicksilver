@@ -14,7 +14,7 @@ on:
       - 'packages/quickterm/**'
       - 'scripts/*qpk*'
       - 'scripts/test-adapters.sh'
-      - 'recipes/adapters/**'
+      - 'adapters/**'
       - 'docs/QUICKPACK-SUPPORT.md'
       - 'docs/evidence/**'
       - '.github/workflows/release-qpk.yml'

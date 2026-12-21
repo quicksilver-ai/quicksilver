@@ -1,0 +1,18 @@
+recipe:
+  schema: 2
+  extends: apple10
+  description: "Apple M5 Ultra 512 GB (80-core Metal 4.1 NAX) serving recipe"
+target:
+  vendor: apple
+  arch: arm64
+  os: macos
+  chip: "Apple M5 Ultra"
+  gpu_family: apple10
+  memory_gb: 512
+  gpu_cores: 80
+  unified_memory: true
+  required_features:
+    - metal4
+    - nax_int8
+    - nax_bf16
+    - simdgroup_matrix

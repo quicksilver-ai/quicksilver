@@ -11,7 +11,7 @@
 //! - `gptq`: Block-wise Optimal Brain Quantization (GPTQ) with `act_order` & HINT WHT support
 //! - `awq`: Activation-Aware Weight Quantization (AWQ) scale grid search & SmoothQuant migration
 //! - `metrics`: Exact `KLD(P || Q)`, symmetric `JSD`, top-1/top-5 agreement, `Perplexity`, and `ErrorMetrics`
-//! - `recipes`: 9 built-in production mixed-precision recipes + glob matcher + JSON plan export
+//! - `plans`: 9 built-in production mixed-precision quantization plans + glob matcher + JSON plan export
 //! - `bit_alloc`: Sensitivity-driven per-layer marginal-utility bit-budget allocator
 //! - `converter`: End-to-end Safetensors/GGUF model inspector, planner & converter
 
@@ -24,7 +24,7 @@ pub const calibrate = @import("calibrate.zig");
 pub const gptq = @import("gptq.zig");
 pub const awq = @import("awq.zig");
 pub const metrics = @import("metrics.zig");
-pub const recipes = @import("recipes.zig");
+pub const plans = @import("plans.zig");
 pub const bit_alloc = @import("bit_alloc.zig");
 pub const converter = @import("converter.zig");
 
@@ -129,11 +129,11 @@ pub const evalLogitKld = metrics.evalLogitKld;
 pub const evalLogitKldBf16 = metrics.evalLogitKldBf16;
 pub const evalPerplexity = metrics.evalPerplexity;
 
-pub const QuantRecipe = recipes.QuantRecipe;
-pub const PlanEntry = recipes.PlanEntry;
-pub const builtinRecipe = recipes.builtinRecipe;
-pub const resolveTensorFormat = recipes.resolveTensorFormat;
-pub const serializePlanJson = recipes.serializePlanJson;
+pub const QuantPlan = plans.QuantPlan;
+pub const PlanEntry = plans.PlanEntry;
+pub const builtinPlan = plans.builtinPlan;
+pub const resolveTensorFormat = plans.resolveTensorFormat;
+pub const serializePlanJson = plans.serializePlanJson;
 
 pub const LayerSensitivity = bit_alloc.LayerSensitivity;
 pub const BitChoice = bit_alloc.BitChoice;

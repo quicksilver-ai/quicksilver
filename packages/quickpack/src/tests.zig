@@ -5141,7 +5141,7 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
         "packages/backends/quickcuda/quickpack.yaml",
         "packages/backends/quickhip/quickpack.yaml",
         "packages/backends/quickrdna4/quickpack.yaml",
-        "recipes/adapters/pinned-example.yaml",
+        "adapters/pinned-example.yaml",
     };
     for (shipped_manifests) |p| {
         const full = try std.fmt.allocPrint(alloc, "{s}{s}", .{ root_prefix, p });
@@ -5154,7 +5154,7 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
     }
 
     {
-        const full = try std.fmt.allocPrint(alloc, "{s}recipes/adapters/mlx-serve-primitives.yaml", .{root_prefix});
+        const full = try std.fmt.allocPrint(alloc, "{s}adapters/mlx-serve-primitives.yaml", .{root_prefix});
         defer alloc.free(full);
         const txt = try std.Io.Dir.cwd().readFileAlloc(io, full, alloc, .limited(adapter.adapter_max_bytes));
         defer alloc.free(txt);

@@ -2021,7 +2021,7 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
                 .device = &prof,
                 .explicit_endpoint = null,
                 .requirements = &reqs,
-                .recipe_pins = &.{},
+                .kernel_pins = &.{},
             }) catch @panic("initial resolveDispatchTable failed before shutdown");
             _ = s.ready_leases.fetchAdd(1, .acq_rel);
             while (!s.release_initial.load(.acquire)) {
@@ -2042,7 +2042,7 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
                     .device = &prof,
                     .explicit_endpoint = null,
                     .requirements = &reqs,
-                    .recipe_pins = &.{},
+                    .kernel_pins = &.{},
                 }) catch |err| {
                     if (err == qs.Error.Closed) {
                         _ = s.saw_closed.fetchAdd(1, .acq_rel);
@@ -2076,7 +2076,7 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
                 .device = &prof,
                 .explicit_endpoint = null,
                 .requirements = &reqs,
-                .recipe_pins = &.{},
+                .kernel_pins = &.{},
             });
             if (res) |_| {
                 @panic("resolveDispatchTable succeeded after registry shutdown");
@@ -2237,7 +2237,7 @@ test "kernel groups: checkAllAllocationFailures across registerKernel, freeze, a
                 .device = &prof,
                 .explicit_endpoint = null,
                 .requirements = &reqs,
-                .recipe_pins = &.{},
+                .kernel_pins = &.{},
             });
             defer table.deinit();
 

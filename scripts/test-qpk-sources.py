@@ -170,8 +170,8 @@ class Inputs(unittest.TestCase):
     def test_skill_paths_exist(self):
         root = qpk.parents[2]
         skill = (root/"packages/quickpack/skills/quickpack/SKILL.md").read_text()
-        paths = set(re.findall(r"recipes/[A-Za-z0-9_./-]+\.yaml", skill))
-        self.assertIn("recipes/adapters/mlx-serve-primitives.yaml", paths)
+        paths = set(re.findall(r"(?:adapters|recipes)/[A-Za-z0-9_./-]+\.yaml", skill))
+        self.assertIn("adapters/mlx-serve-primitives.yaml", paths)
         for rel in sorted(paths):
             self.assertTrue((root/rel).is_file(), rel)
         for doc in (skill, (root/"README.md").read_text()):
@@ -180,7 +180,7 @@ class Inputs(unittest.TestCase):
         readme = (root/"README.md").read_text()
         rev = re.search(r"github:davidtai/turbonax@([0-9a-f]{40})", readme)
         self.assertIsNotNone(rev)
-        self.assertIn(f"rev: {rev.group(1)}", (root/"recipes/m5-ultra-512.yaml").read_text())
+        self.assertIn(f"rev: {rev.group(1)}", (root/"quickpack.yaml").read_text())
 
     def test_http(self):
         archive = self.lib.parent/"demo.tar.gz"

@@ -16,7 +16,7 @@ Native filesystem, Git, lock, selection, rollback and subprocess behavior is cov
 
 ## [Q1](https://github.com/quicksilver-ai/quicksilver/issues/40) · Define reproducibility
 
-Version the manifest, lock and installation record. Keep single-target version 2 locks: one lock is bound to one endpoint, device, build mode and recipe set. Specify migrations, target-specific dependency graphs, transitive conflicts and explicit update semantics. Freeze immutable source revisions, subdirectories, digests, adapters, patches and build inputs. Mark mutable local paths as development inputs unless snapshotted.
+Version the manifest, lock and installation record. Write per-target version 4 locks keyed by backend, OS, architecture and matched target filters. Specify migrations, target-specific dependency graphs, transitive conflicts and explicit update semantics. Freeze immutable source revisions, subdirectories, digests, adapters, patches and build inputs. Mark mutable local paths as development inputs unless snapshotted.
 
 **Exit** Two clean workspaces resolve the same pinned inputs to byte-identical canonical locks. Frozen mode refuses drift without rewriting files. Offline installation with a warm store makes zero network requests. A missing object reports its digest and dependency chain. A previous-version project has an explicit migration fixture.
 
@@ -26,7 +26,7 @@ Give Quickdevice a versioned profile and fixture corpus. Record the provenance o
 
 **Exit** Add Apple NAX and non-NAX recipes alongside the existing M5 Ultra and RDNA4 examples. Replay profiles for both Apple paths, gfx1201 and unknown hardware. Verify independence from filesystem enumeration and respect explicit recipe order, conflicting overrides and incompatible driver or ABI rejection. Run Quickdevice tests explicitly in CI.
 
-**Acceptance tests** [Quickdevice unit tests](../packages/quickdevice/src/tests.zig) (`zig build quickdevice-test`), [test-selection.py](../packages/quickdevice/test-selection.py) replaying the [apple10, apple9, gfx1201 and unknown fixtures](../packages/quickdevice/src/fixtures/) against the Apple and RDNA4 recipes in both orders, and [test-qpk-device-profile.sh](../scripts/test-qpk-device-profile.sh) for `qpk recipe inspect`. [ci.yml](../.github/workflows/ci.yml) runs all three on `merge_group` and `push`, and [release-qpk.yml](../.github/workflows/release-qpk.yml) runs the 3-host native matrix (darwin-arm64, linux-x86_64, linux-arm64) on main pushes, tags, and manual dispatch.
+**Acceptance tests** [Quickdevice unit tests](../packages/quickdevice/src/tests.zig) (`zig build quickdevice-test`), [test-selection.py](../packages/quickdevice/test-selection.py) replaying the [apple10, apple9, gfx1201 and unknown fixtures](../packages/quickdevice/src/fixtures/) against the Apple and RDNA4 recipes in both orders, and [test-qpk-device-profile.sh](../scripts/test-qpk-device-profile.sh) for `quickdevice check` and `qpk` profile handling. [ci.yml](../.github/workflows/ci.yml) runs all three on `merge_group` and `push`, and [release-qpk.yml](../.github/workflows/release-qpk.yml) runs the 3-host native matrix (darwin-arm64, linux-x86_64, linux-arm64) on main pushes, tags, and manual dispatch.
 
 ## [Q3](https://github.com/quicksilver-ai/quicksilver/issues/42) · Install and recover
 
@@ -36,7 +36,7 @@ Separate fetch, verification, extraction, policy checks, optional authorized bui
 
 ## [Q4](https://github.com/quicksilver-ai/quicksilver/issues/43) · Prove adapters on external projects
 
-Pin ROCm/plasm with the RDNA4 recipe and ddalcu/mlx-serve primitives through an adapter. Keep the upstream checkouts unchanged. Record the resulting manifest, lock, attribution, applied patch digests and artifact inventory.
+Adapt external repositories (such as `ddalcu/mlx-serve` primitives through [`adapters/mlx-serve-primitives.yaml`](../adapters/mlx-serve-primitives.yaml)) while keeping the upstream checkouts unchanged. Record the resulting manifest, lock, attribution, applied patch digests and artifact inventory.
 
 **Exit** Exercise adapt, install, verify and repeat installation on clean workspaces. Compare outputs and notices. Record actual execution separately on supported hosts. An unsupported endpoint yields an actionable failure.
 

@@ -1939,4 +1939,27 @@ test "quickengine R12: open, load_bytes, and context_for fail closed on non-empt
             try std.testing.expectEqual(abi.Verdict.Code.unsupported, cf(&o, &ctx_out).code);
         }
     }
+
+    // 4. S5: cuda_rms_threads in Open.options_json fails closed with .unsupported naming the option.
+    {
+        var o = base_open;
+        o.options_json = abi.Str.of("{\"cuda_rms_threads\":\"128:32,512:64,2048:128,max:256\"}");
+        var info: abi.Info = undefined;
+        var v: abi.Verdict = .{};
+        try std.testing.expect(eng.open(&o, &info, &v) == null);
+        try std.testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
+        try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, v.why), "cuda_rms_threads") != null);
+
+        var bytes: u64 = 0;
+        const lv = eng.load_bytes(&o, &bytes);
+        try std.testing.expectEqual(abi.Verdict.Code.unsupported, lv.code);
+        try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, lv.why), "cuda_rms_threads") != null);
+
+        var ctx_out: u32 = 0;
+        if (eng.contextFor()) |cf| {
+            const cv = cf(&o, &ctx_out);
+            try std.testing.expectEqual(abi.Verdict.Code.unsupported, cv.code);
+            try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, cv.why), "cuda_rms_threads") != null);
+        }
+    }
 }

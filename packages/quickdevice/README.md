@@ -5,8 +5,8 @@ Run from `packages/quickdevice` with an installed Quickdevice CLI.
 ```sh
 quickdevice show --file src/fixtures/apple10.yaml --json
 quickdevice check --file src/fixtures/apple10.yaml --json \
-  --recipe recipes/apple-metal.yaml --recipe recipes/apple-nax.yaml \
-  --recipe ../../recipes/rdna4-gfx1201.yaml --recipe ../../recipes/m5-ultra-512.yaml
+  --recipe ../../recipes/metal/default.yaml --recipe ../../recipes/metal/apple10.yaml \
+  --recipe ../../recipes/metal/apple10-m5-ultra-512.yaml --recipe ../../recipes/rdna4/gfx1201.yaml
 quickdevice probe --no-overlay --no-metal --json
 ```
 
@@ -22,7 +22,7 @@ Unknown memory and core counts use zero. Unknown unified memory is omitted in YA
 
 ## Decisions
 
-Repeated `--recipe` arguments are sealed as one set: each recipe may name its parent with `fallback: <recipe-name>`, and any recipe with a `fallback:` requires every fallback in its chain to be included in the same `--recipe` set (passing a lone inheriting recipe is refused with `MissingFallback`). Targets pin exact values of detected fields (`vendor`, `device_id`, `chip`, `gpu_family`, `memory_gb`, `gpu_cores`, `cpu_cores`, `shared_mem_kb`, `os`, `arch`, `endpoint`, `runtime_abi`, `driver_version`, `unified_memory`, plus all-present `required_features` and `required_tags`). There are no globs, ranges, priority numbers or scores. The active endpoint is `--endpoint`, else the profile's first listed endpoint. The matching recipes form one chain from root to winner; output is the chain (least specific first, winner marked selected) followed by deterministically sorted mismatches, byte-identical for every input order. JSON returns one object for a single recipe and an ordered array for several. Exit codes are 0 for a match, 2 for no match and 1 for invalid inputs or a seal conflict (missing fallback, cycle, child not repeating its parent's fields, or two off-chain entries that could accept the same device).
+Repeated `--recipe` arguments are sealed as one set. Each schema-2 recipe derives its identity from its path (`<backend>/<stem>[@variant]`, with no `recipe.name:` key) and may name its parent with `extends: <stem>` (or `<backend>/<stem>`). Any recipe with `extends:` requires every ancestor in its chain to be included in the same `--recipe` set (passing a lone inheriting recipe is refused with `MissingFallback`). Targets pin exact values of detected fields (`vendor`, `device_id`, `chip`, `gpu_family`, `memory_gb`, `gpu_cores`, `cpu_cores`, `shared_mem_kb`, `os`, `arch`, `endpoint`, `runtime_abi`, `driver_version`, `unified_memory`, plus all-present `required_features` and `required_tags`). There are no globs, ranges, priority numbers or scores. The active endpoint is `--endpoint`, else the profile's first listed endpoint. The matching recipes form one chain from root to winner; output is the chain (least specific first, winner marked selected) followed by deterministically sorted mismatches, byte-identical for every input order. JSON returns one object for a single recipe and an ordered array for several. Exit codes are 0 for a match, 2 for no match and 1 for invalid inputs or a seal conflict (missing fallback, cycle, child not repeating its parent's fields, or two off-chain entries that could accept the same device).
 
 Use `runtime_abi` and `driver_version` for exact string equality. The runtime ABI must be supplied by a declaration. The macOS Metal version string is inferred from OS support. It does not identify a vendor driver build.
 

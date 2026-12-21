@@ -5906,7 +5906,7 @@ test "kernel_groups: Registry phase guards (NotFrozen, Frozen, Closed)" {
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
 
@@ -5949,7 +5949,7 @@ test "kernel_groups: Registry phase guards (NotFrozen, Frozen, Closed)" {
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
 }
 
@@ -5983,7 +5983,7 @@ test "kernel_groups: DispatchTable reader lease (Busy, AlreadyReleased, zero lea
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     });
     defer table.deinit();
 
@@ -6066,7 +6066,7 @@ test "kernel_groups: deep copies isolate Registry and DispatchTable from caller 
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     });
     defer table.deinit();
 
@@ -6262,7 +6262,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         });
         defer table.deinit();
 
@@ -6296,7 +6296,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v12,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     });
     defer fb_table.deinit();
     try std.testing.expectEqualStrings("apple-metal", (try fb_table.get(0)).entry_name);
@@ -6310,7 +6310,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "apple-metal" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "apple-metal" }},
     });
     defer pin_ok.deinit();
     const pinned_k = try pin_ok.get(0);
@@ -6323,35 +6323,35 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "does-not-exist" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "does-not-exist" }},
     }));
     // Non-matching device recipe pin fails closed (UnsupportedOperation).
     try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "nvidia-only" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "nvidia-only" }},
     }));
     // Pin with incompatible contract (child is v1.0, req asks v1.2) fails closed (UnsupportedOperation).
     try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v12,
-        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "apple-m5-nax" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "apple-m5-nax" }},
     }));
     // Pin targeting unrequested op fails closed (FunctionNotFound).
     try std.testing.expectError(qs.Error.FunctionNotFound, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{.{ .op_id = "qwen4.other", .entry_name = "apple-metal" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.other", .entry_name = "apple-metal" }},
     }));
     // Duplicate recipe pin fails closed (InvalidShape).
     try std.testing.expectError(qs.Error.InvalidShape, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{
+        .kernel_pins = &.{
             .{ .op_id = "qwen4.moe_gate", .entry_name = "apple-metal" },
             .{ .op_id = "qwen4.moe_gate", .entry_name = "apple-m5-nax" },
         },
@@ -6361,7 +6361,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "bad pin name!" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "bad pin name!" }},
     }));
     // Duplicate requirement op_id fails closed (InvalidShape).
     const dup_reqs = [_]kg.OpRequirement{
@@ -6372,7 +6372,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &dup_reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     // Contract mismatch with no candidate left (v1.9 > max v1.2) fails closed (UnsupportedOperation).
     const req_v19 = [_]kg.OpRequirement{
@@ -6382,7 +6382,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v19,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     // No group registered for op/major/backend fails closed (FunctionNotFound).
     const req_missing = [_]kg.OpRequirement{
@@ -6392,7 +6392,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_missing,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     // No device match (AMD profile against Apple + NVIDIA entries) fails closed (FunctionNotFound).
     const amd_prof: kg.devmatch.MatchProfile = .{
@@ -6403,7 +6403,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &amd_prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
 
     try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
@@ -6437,7 +6437,7 @@ test "kernel_groups: KernelBundle.preflight vetoes empty/missing/invalid-prebuil
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         }));
         try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
         try reg.shutdown();
@@ -6465,14 +6465,14 @@ test "kernel_groups: KernelBundle.preflight vetoes empty/missing/invalid-prebuil
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         }));
         // Explicit pin to preflight-failing candidate also fails closed with the preflight error.
         try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{.{ .op_id = "qwen4.missing_msl", .entry_name = "apple-no-msl" }},
+            .kernel_pins = &.{.{ .op_id = "qwen4.missing_msl", .entry_name = "apple-no-msl" }},
         }));
         try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
         try reg.shutdown();
@@ -6519,7 +6519,7 @@ test "kernel_groups: KernelBundle.preflight vetoes empty/missing/invalid-prebuil
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         });
         defer table.deinit();
         const k = try table.get(0);
@@ -6576,7 +6576,7 @@ test "kernel_groups: resolveDispatchTable OOM partway leaks zero memory and zero
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         });
         if (res) |table| {
             table.deinit();
@@ -6627,7 +6627,7 @@ test "kernel_groups: O(1) DispatchTable.get, out-of-bounds refusal, and 1-stage 
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     });
     defer table.deinit();
 
@@ -7329,13 +7329,13 @@ test "llm preflight: capability_only built-ins never resolve as dispatchable ker
         .device = &metal_prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     try std.testing.expectError(qs.Error.UnsupportedOperation, reg_builtins.resolveDispatchTable(alloc, .{
         .device = &metal_prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{.{ .op_id = llm.opId(.rms_norm), .entry_name = "metal.llm.rms_norm" }},
+        .kernel_pins = &.{.{ .op_id = llm.opId(.rms_norm), .entry_name = "metal.llm.rms_norm" }},
     }));
     // lastRegistryError was populated by the failed resolve; read-only preflight queries must preserve it.
     const saved_err_len = qs.ext.lastRegistryError().len;
@@ -7375,7 +7375,7 @@ test "llm preflight: capability_only built-ins never resolve as dispatchable ker
         .device = &apple_prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     });
     defer table.deinit();
     try std.testing.expectEqualStrings("plugin.metal.rms_norm", (try table.get(0)).entry_name);
@@ -7895,7 +7895,7 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
             .device = &metal_profile,
             .explicit_endpoint = null,
             .requirements = &.{req_rms_v10},
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         });
         defer tbl_rms.deinit();
         const resolved_rms = try tbl_rms.get(0);
@@ -7919,7 +7919,7 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
         .device = &metal_profile,
         .explicit_endpoint = null,
         .requirements = &.{req_rms_v12},
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     const res_cap = (try reg.probeKernel(&metal_profile, null, req_rms_v12)) orelse
         return error.ExpectedCapabilityFallbackHit;
@@ -7937,7 +7937,7 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
         .device = &metal_profile,
         .explicit_endpoint = null,
         .requirements = &.{req_cast},
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     const res_preflight_fb = (try reg.probeKernel(&metal_profile, null, req_cast)) orelse
         return error.ExpectedPreflightFallbackHit;
@@ -7954,7 +7954,7 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
         .device = &metal_profile,
         .explicit_endpoint = null,
         .requirements = &.{req_add},
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     const res_add = (try reg.probeKernel(&metal_profile, null, req_add)) orelse
         return error.ExpectedCapOnlyProbeHit;
@@ -7972,7 +7972,7 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
         .device = &metal_profile,
         .explicit_endpoint = null,
         .requirements = &.{req_rms_v13},
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     try std.testing.expect((try reg.probeKernel(&metal_profile, null, req_rms_v13)) == null);
     try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
