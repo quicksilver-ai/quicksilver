@@ -5500,7 +5500,12 @@ fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: ?*MapStrStrBo
         chunks.appendAssumeCapacity(ptr[0..nb]);
     }
 
-    try fsopen.replaceFileChunks(alloc, fsopen.CWD, std.mem.span(file), chunks.items, .{
+    // Stock appends ".safetensors" when the name does not end in it (io/safetensors.cpp:299-302).
+    const name = std.mem.span(file);
+    const suffix = ".safetensors";
+    const path = if (std.mem.endsWith(u8, name, suffix)) name else try std.mem.concat(alloc, u8, &.{ name, suffix });
+    defer if (path.ptr != name.ptr) alloc.free(path);
+    try fsopen.replaceFileChunks(alloc, fsopen.CWD, path, chunks.items, .{
         .source = .typed,
         .max_bytes = 0,
     });
