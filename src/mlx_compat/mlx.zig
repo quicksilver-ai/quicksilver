@@ -1803,7 +1803,8 @@ const Runtime = struct {
             tr.closeAndRelease(&self.ctx);
             self.tiny_ring = null;
         }
-        self.pool.closeAndRelease();
+        const wide_freed = self.pool.closeAndReleaseReportingWideFreed();
+        if (wide_freed > 0) noteFreeBytes(wide_freed);
         self.ctx.deinit();
     }
 
@@ -2179,8 +2180,13 @@ pub const ArrayBox = struct {
             .empty, .arena_ref => {},
             .view_of => |parent| parent.release(),
             .pooled_buf => |p| {
-                noteFreeBytes(p.pb.capacity);
-                p.pool.release(p.pb);
+                if (p.pb.wide_gen == 0) {
+                    noteFreeBytes(p.pb.capacity);
+                    p.pool.release(p.pb);
+                } else {
+                    const freed_wide = p.pool.releaseReportingWideFreed(p.pb);
+                    if (freed_wide > 0) noteFreeBytes(freed_wide);
+                }
             },
             .tiny_const => |tc| tc.ring.releaseSlot(tc.slot_idx),
             .managed_payload => |m| {
@@ -2261,11 +2267,18 @@ fn wrapPooledBox(
     dims: []const i32,
     dt: ext.DType,
 ) ext.Error!*ArrayBox {
-    errdefer rt.pool.release(pb);
+    errdefer {
+        if (pb.wide_gen == 0) {
+            rt.pool.release(pb);
+        } else {
+            const freed_wide = rt.pool.releaseReportingWideFreed(pb);
+            if (freed_wide > 0) noteFreeBytes(freed_wide);
+        }
+    }
     const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
     errdefer std.heap.c_allocator.destroy(box);
     const t = try pb.buf.asTensor(dims, dt);
-    noteAllocBytes(pb.capacity);
+    if (pb.wide_gen == 0) noteAllocBytes(pb.capacity);
     box.* = .{
         .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
         .tensor = t,
@@ -2422,6 +2435,13 @@ fn allocOutputBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
 
 fn allocHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     return allocBoxWithPolicy(dims, dt, false);
+}
+
+fn allocExactHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
+    const rt = try getRuntime();
+    const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
+    const pb = try rt.pool.acquireExactIdle(@max(tmp_t.nbytes(), 16));
+    return wrapPooledBox(rt, pb, dims, dt);
 }
 
 fn makeViewBox(parent: *ArrayBox, t: ext.Tensor) ext.Error!*ArrayBox {
@@ -4281,6 +4301,44 @@ pub fn prewarmPool(budget_bytes: usize) usize {
     return rt.pool.warmBufferPool(budget_bytes);
 }
 
+/// Arm or disarm Quicksilver's dedicated wide-buffer reserve (`qsWideReserve`).
+/// Reserve bytes count as active memory from arming until disarm, survive `mlx_clear_cache`
+/// and `mlx_set_cache_limit(0)`, and serve `>= min_bytes` allocations from the smallest idle
+/// resident buffer.
+pub fn qsWideReserve(min_bytes: usize, sizes: ?[*]const usize, n: usize) callconv(.c) c_int {
+    if (min_bytes == 0 or sizes == null or n == 0) {
+        if (g_rt) |rt| {
+            const res = rt.pool.wideReserveSet(0, &.{});
+            if (res.freed_bytes > 0) noteFreeBytes(res.freed_bytes);
+        }
+        return 0;
+    }
+    const rt = getRuntime() catch |e| {
+        recordError(@errorName(e));
+        return -1;
+    };
+    const res = rt.pool.wideReserveSet(min_bytes, sizes.?[0..n]);
+    if (res.freed_bytes > 0) noteFreeBytes(res.freed_bytes);
+    if (res.armed_bytes > 0) noteAllocBytes(res.armed_bytes);
+    return res.rc;
+}
+
+/// Read Quicksilver's wide-buffer reserve counters:
+/// `[floor, buffers, bytes, idle, hits, misses, missed_bytes]`.
+pub fn qsWideReserveStats(out: ?[*]usize, n: usize) callconv(.c) void {
+    if (n == 0) return;
+    const dst = out orelse return;
+    const rt = g_rt orelse {
+        for (0..n) |i| dst[i] = 0;
+        return;
+    };
+    const st = rt.pool.wideReserveStats();
+    const vals = [_]usize{ st.floor, st.buffers, st.bytes, st.idle, st.hits, st.misses, st.missed_bytes };
+    for (0..n) |i| {
+        dst[i] = if (i < vals.len) vals[i] else 0;
+    }
+}
+
 /// Pre-allocate, page-fault, and register residency for custom `WarmSpec` slab classes in
 /// the active `quicksilver.mlx` runtime's `SlabPool`.
 /// Initializes the runtime lazily if needed; returns total bytes warmed (or `0` on error).
@@ -4496,7 +4554,15 @@ pub fn mlx_array_new_data(
         } else |_| {}
     }
 
-    const box = allocHostBox(dims[0..nd], dt) catch return .{ .ctx = null };
+    // Route medium/large host-data copies (>= 64 KiB, e.g. dense model weights, scales, tables)
+    // outside active capture/arena sessions to exact-sized unpooled buffers instead of `SlabPool`
+    // size classes to avoid 1.0x/1.5x slab rounding bloat and avoid polluting the inference slab
+    // cache. Inside an active session (`tls_session != null`), stay on `allocHostBox` so arena
+    // tensors and `capture_allocs` tracking remain intact.
+    const box = (if (tls_session == null and nb >= 64 * 1024)
+        allocExactHostBox(dims[0..nd], dt)
+    else
+        allocHostBox(dims[0..nd], dt)) catch return .{ .ctx = null };
     if (nb > 0) {
         const src_bytes = src_ptr.?;
         if (box.tensor.host_ptr) |hp| {
@@ -4567,6 +4633,68 @@ pub fn mlx_array_new_data_managed_payload(
         .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
         .tensor = t,
         .storage = .{ .managed_payload = .{ .payload = payload, .dtor = dtor, .wrapped_raw = raw, .vt = ctx.dev.vt } },
+    };
+    box.tensor.owner = &box.hold;
+    box.syncStridesU();
+    return arrFromBox(box);
+}
+
+fn adviseDontNeedInteriorPages(ptr: [*]const u8, len: usize) void {
+    // Only advise `MADV_DONTNEED` on macOS: on Linux `MADV_DONTNEED` on private/anonymous
+    // mappings zero-fills caller-owned pages rather than merely hinting page-cache eviction.
+    if (comptime builtin.os.tag != .macos) return;
+    const page: usize = std.heap.pageSize();
+    if (page == 0 or len < page) return;
+    const start_addr = @intFromPtr(ptr);
+    const end_addr = start_addr + len;
+    const p0 = std.mem.alignForward(usize, start_addr, page);
+    const p1 = std.mem.alignBackward(usize, end_addr, page);
+    if (p1 > p0) {
+        _ = std.c.madvise(@ptrFromInt(p0), p1 - p0, std.c.MADV.DONTNEED);
+    }
+}
+
+/// Creates a zero-MTLBuffer host-only `mmap` view backed by `dtor(payload)`.
+/// Valid ONLY as an axis-0 `mlx_stack_axis` input (its `mtl_buf` is `null`, so passing it to
+/// GPU ops returns an error). Intended for temporary weight shards stacked via
+/// `mlx_stack_axis(axis=0)`: avoids creating persistent `newBufferWithBytesNoCopy` Metal buffers
+/// and lets `mlx_stack_axis` copy directly from `mmap` into a single GPU bank.
+pub fn qsArrayFromHostMmap(
+    data: ?*anyopaque,
+    shape: ?[*]const c_int,
+    dim: c_int,
+    dtype: mlx_dtype,
+    payload: ?*anyopaque,
+    dtor: ?*const fn (?*anyopaque) callconv(.c) void,
+) mlx_array {
+    if (dim < 0 or dim > ext.types.MAX_DIMS) return .{ .ctx = null };
+    const dp = data orelse return .{ .ctx = null };
+    const dt = toQsDType(dtype) catch return .{ .ctx = null };
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    const nd: usize = @intCast(dim);
+    if (nd > 0) {
+        const sp = shape orelse return .{ .ctx = null };
+        for (0..nd) |i| {
+            if (sp[i] < 0) return .{ .ctx = null };
+            dims[i] = @intCast(sp[i]);
+        }
+    }
+    const rt = getRuntime() catch return .{ .ctx = null };
+    const ctx = &rt.ctx;
+    var t = ext.Tensor.initContiguous(null, 0, @ptrCast(dp), dims[0..nd], dt) catch return .{ .ctx = null };
+    t.mtl_buf = null;
+    t.byte_offset = 0;
+
+    const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
+    box.* = .{
+        .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
+        .tensor = t,
+        .storage = .{ .managed_payload = .{
+            .payload = payload,
+            .dtor = dtor,
+            .wrapped_raw = null,
+            .vt = ctx.dev.vt,
+        } },
     };
     box.tensor.owner = &box.hold;
     box.syncStridesU();
@@ -6286,7 +6414,40 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
             n_prep = i + 1;
             if (!b.tensor.isRowContiguous()) all_contig = false;
         }
+        var all_exact_weights = (tls_session == null and out_tmp.nbytes() >= 64 * 1024);
+        if (all_exact_weights) {
+            for (in_boxes[0..n_in]) |ib| {
+                const rb = ib.rootBox();
+                const is_exact_weight = switch (rb.storage) {
+                    .managed_payload => true,
+                    .pooled_buf => |p| p.pb.class_idx == root.pool.UNPOOLED_CLASS,
+                    else => false,
+                };
+                if (!is_exact_weight) {
+                    all_exact_weights = false;
+                    break;
+                }
+            }
+        }
         if (all_contig and out_dt.byteSize() <= 4 and std.math.cast(u32, out_tmp.elemCount()) != null) {
+            if (all_exact_weights) {
+                // Static weight fusions (e.g. DeepSeek-V4.1 `fuseRows` concatenating 2x 135 MiB
+                // expert scale banks -> 270 MiB across 40 layers) have all inputs as exact/unpooled
+                // weight buffers. Allocate exact-sized unpooled storage instead of SlabPool 1.0x/1.5x
+                // buckets to avoid ~7-8 GB of permanent slab rounding bloat.
+                const RunnerFastExact = struct {
+                    fn run(ctx: *root.Context, enc: *ext.Encoder, ins: []const ext.Tensor, ot: ext.Tensor, axis_u: usize) ext.Error!void {
+                        return ext.ops.concatAxis(ctx.dev, &ctx.pipelines, enc, ins, ot, axis_u);
+                    }
+                };
+                const out = allocExactHostBox(out_dims[0..nd], out_dt) catch return -1;
+                encodeOp(in_boxes[0..n_in], &.{out}, RunnerFastExact.run, .{ in_tensors[0..n_in], out.tensor, ax }) catch {
+                    out.release();
+                    return -1;
+                };
+                assignResult(res, out);
+                return 0;
+            }
             const RunnerFast = struct {
                 fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, ins: []const ext.Tensor, axis_u: usize) ext.Error!void {
                     return ext.ops.concatAxis(ctx.dev, &ctx.pipelines, enc, ins, outs[0].tensor, axis_u);
@@ -6439,9 +6600,104 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
     return 0;
 }
 
+/// Safe copy-on-write / buffer-donating slice update: when `src_arr` has sole ownership
+/// (`refCount == 1`), owns a mutable `.pooled_buf` with zero foreign holds, does not alias
+/// `update_arr`, and is row-contiguous, updates `[start..stop]` in place and retains `src_arr`
+/// into `res`. Otherwise falls back to copy-out `mlx_slice_update`.
+pub fn qsSliceUpdateDonate(
+    res: *mlx_array,
+    src_arr: mlx_array,
+    update_arr: mlx_array,
+    start: ?[*]const c_int,
+    start_num: usize,
+    stop: ?[*]const c_int,
+    stop_num: usize,
+    strides: ?[*]const c_int,
+    strides_num: usize,
+    s: mlx_stream,
+) callconv(.c) c_int {
+    if (boxFromArr(src_arr)) |src| {
+        const upd_opt = boxFromArr(update_arr);
+        const aliases_update = if (upd_opt) |u|
+            (u.rootBox() == src or (src.tensor.mtl_buf != null and u.tensor.mtl_buf == src.tensor.mtl_buf))
+        else
+            false;
+        const foreign_busy = if (src.tensor.owner) |own| own.foreignCount() > 0 else false;
+        const is_unique_mutable = (src.hold.refCount() == 1) and
+            (src.storage == .pooled_buf) and
+            !aliases_update and
+            !foreign_busy and
+            src.tensor.isRowContiguous();
+        if (is_unique_mutable and start != null and stop != null and strides != null) {
+            const rc = mlx_slice_update_inplace(
+                src_arr,
+                update_arr,
+                start.?,
+                start_num,
+                stop.?,
+                stop_num,
+                strides.?,
+                strides_num,
+                s,
+            );
+            if (rc == 0) {
+                assignRetained(res, src);
+                return 0;
+            }
+        }
+    }
+    return mlx_slice_update(res, src_arr, update_arr, start, start_num, stop, stop_num, strides, strides_num, s);
+}
+
 pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
     const vec: *VecArrayBox = @ptrCast(@alignCast(arrays.ctx orelse return -1));
     if (vec.items.items.len == 0) return -1;
+
+    // Host-mmap axis-0 stack fast path: engages STRICTLY when every input is a zero-MTLBuffer
+    // `qsArrayFromHostMmap` view (zero change to non-mmap GPU-resident served paths).
+    blk_fast: {
+        if (tls_session != null) break :blk_fast;
+        const first = boxFromArr(vec.items.items[0]) orelse break :blk_fast;
+        if (first.storage == .empty) break :blk_fast;
+        const nd: usize = first.tensor.ndim;
+        if (nd + 1 > ext.types.MAX_DIMS) break :blk_fast;
+        const ax = normAxis(axis, nd + 1) orelse break :blk_fast;
+        if (ax != 0) break :blk_fast;
+        const dt = first.tensor.dtype;
+        const part_bytes = first.tensor.nbytes();
+        for (vec.items.items) |a| {
+            const b = boxFromArr(a) orelse break :blk_fast;
+            if (b.storage == .empty or b.tensor.ndim != nd or b.tensor.dtype != dt) break :blk_fast;
+            if (!(b.rootBox().storage == .managed_payload and b.tensor.mtl_buf == null)) break :blk_fast;
+            if (!b.tensor.isRowContiguous() or (part_bytes > 0 and b.tensor.host_ptr == null)) break :blk_fast;
+            for (0..nd) |d| {
+                if (b.tensor.shape[d] != first.tensor.shape[d]) break :blk_fast;
+            }
+        }
+        const total_bytes = std.math.mul(usize, vec.items.items.len, part_bytes) catch break :blk_fast;
+
+        var out_dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+        out_dims[0] = std.math.cast(i32, vec.items.items.len) orelse return -1;
+        for (0..nd) |d| out_dims[d + 1] = first.tensor.shape[d];
+
+        const out = if (total_bytes >= 1024 * 1024)
+            allocExactHostBox(out_dims[0 .. nd + 1], dt) catch return -1
+        else
+            allocHostBox(out_dims[0 .. nd + 1], dt) catch return -1;
+        defer out.release();
+        const dst_ptr = out.tensor.host_ptr orelse break :blk_fast;
+        if (part_bytes > 0) {
+            for (vec.items.items, 0..) |a, idx| {
+                const b = boxFromArr(a).?;
+                const src_ptr = b.tensor.host_ptr.?;
+                @memcpy(dst_ptr[idx * part_bytes ..][0..part_bytes], src_ptr[0..part_bytes]);
+                adviseDontNeedInteriorPages(src_ptr, part_bytes);
+            }
+        }
+        assignRetained(res, out);
+        return 0;
+    }
+
     const expanded = mlx_vector_array_new();
     if (expanded.ctx == null) return -1;
     defer _ = mlx_vector_array_free(expanded);
