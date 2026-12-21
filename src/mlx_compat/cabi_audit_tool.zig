@@ -7,9 +7,11 @@
 //!      `exported_symbols`, `infallible_symbols`, `Err` Slot binding, and zero local `threadlocal`).
 //!   2. Audits every `.zig` file in `src/ext/` with `cabi_error.auditNonExportModule()` so no
 //!      module under `src/ext/` can ship an unaudited `export` or `@export`.
-//!   3. Audits `include/quicksilver_ext.h` (`qs_ext_*`), `include/quicksilver_backend.h`
-//!      (`qs_backend_*`), and `include/quicksilver.h` (`qs_abi_version`, `qs_version_string`)
-//!      with `cabi_error.auditHeaderDeclarations()` 1-to-1 against `c_abi.zig`.
+//!   3. Audits `include/quicksilver_ext.h` (all `qs_*` prototypes, covering `qs_ext_*`, `qs_mlx_*`,
+//!      and any future `qs_*` family, plus comptime C-vs-Zig return/arg signature parity),
+//!      `include/quicksilver_backend.h` (`qs_backend_*`), and `include/quicksilver.h`
+//!      (`qs_abi_version`, `qs_version_string`) with `cabi_error.auditHeaderDeclarations()` 1-to-1
+//!      against `c_abi.zig`.
 //!   4. Runs `nm -gP` (macOS) / `nm -D -gP` (Linux) on the freshly built `libquicksilver.{dylib,so}`
 //!      and audits its defined global text symbols with `cabi_error.auditNmPortableOutput()` so any
 //!      unaudited exported C function from any Zig, C, or Objective-C object fails closed.
@@ -18,6 +20,121 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cabi_error = @import("cabi_error");
 const c_abi = @import("c_abi");
+const qs = @import("quicksilver");
+const ext_h_c = @import("quicksilver_ext_c");
+
+/// Comptime ABI signature check between a `translate-c` type from `include/quicksilver_ext.h`
+/// and the corresponding Zig `callconv(.c)` export parameter or return type.
+fn abiTypesMatch(comptime CType: type, comptime ZType: type) bool {
+    if (CType == ZType) return true;
+    const ci = @typeInfo(CType);
+    const zi = @typeInfo(ZType);
+
+    // Unwrap optional pointer on either side (`?*T` / `?[*:0]T` vs `[*c]T` / `?*anyopaque`).
+    if (ci == .optional and zi == .optional) {
+        return abiTypesMatch(ci.optional.child, zi.optional.child);
+    }
+    if (ci == .optional and @typeInfo(ci.optional.child) == .pointer and zi == .pointer) {
+        return abiTypesMatch(ci.optional.child, ZType);
+    }
+    if (zi == .optional and @typeInfo(zi.optional.child) == .pointer and ci == .pointer) {
+        return abiTypesMatch(CType, zi.optional.child);
+    }
+
+    // Integers must match exact signedness and bit width (`size_t` != `uint32_t`, `int` != `uint32_t`).
+    if (ci == .int and zi == .int) {
+        return ci.int.signedness == zi.int.signedness and ci.int.bits == zi.int.bits;
+    }
+
+    // Pointers must match constness and pointee ABI type.
+    if (ci == .pointer and zi == .pointer) {
+        if (ci.pointer.attrs.@"const" != zi.pointer.attrs.@"const") return false;
+        const cc = ci.pointer.child;
+        const zc = zi.pointer.child;
+        if (cc == anyopaque or zc == anyopaque) {
+            return cc == anyopaque and zc == anyopaque;
+        }
+        // C `char*` translates to `[*c]u8` (or `[*c]i8` on signed-char targets).
+        if ((cc == u8 or cc == i8) and (zc == u8 or zc == i8)) return true;
+        // Extern structs from separate translation units (`ext_h_c.QsOpDesc` vs `qs.ext.QsOpDesc`).
+        const cci = @typeInfo(cc);
+        const zci = @typeInfo(zc);
+        if (cci == .@"struct" and zci == .@"struct") {
+            return cci.@"struct".layout == .@"extern" and
+                zci.@"struct".layout == .@"extern" and
+                @sizeOf(cc) == @sizeOf(zc) and
+                @alignOf(cc) == @alignOf(zc);
+        }
+        return abiTypesMatch(cc, zc);
+    }
+
+    return false;
+}
+
+fn checkSig(comptime name: []const u8, comptime c_fn: anytype, comptime z_fn: anytype) []const u8 {
+    const c_info = @typeInfo(@TypeOf(c_fn)).@"fn";
+    const z_info = @typeInfo(@TypeOf(z_fn)).@"fn";
+    const c_ret = c_info.return_type orelse void;
+    const z_ret = z_info.return_type orelse void;
+    if (!abiTypesMatch(c_ret, z_ret)) {
+        @compileError("ext-cabi-audit: return type mismatch for " ++ name);
+    }
+    if (c_info.param_types.len != z_info.param_types.len) {
+        @compileError("ext-cabi-audit: parameter count mismatch for " ++ name);
+    }
+    for (c_info.param_types, z_info.param_types) |cp, zp| {
+        if (!abiTypesMatch(cp.?, zp.?)) {
+            @compileError("ext-cabi-audit: parameter type mismatch for " ++ name);
+        }
+    }
+    return name;
+}
+
+comptime {
+    @setEvalBranchQuota(50_000);
+    // Enforce exact C-header vs Zig-export signature parity for every prototype in
+    // `include/quicksilver_ext.h` (all 19 `qs_ext_*` and 4 `qs_mlx_*` entries, no computed @field).
+    const checked_names = [_][]const u8{
+        checkSig("qs_ext_init_backend", ext_h_c.qs_ext_init_backend, c_abi.qs_ext_init_backend),
+        checkSig("qs_ext_shutdown", ext_h_c.qs_ext_shutdown, c_abi.qs_ext_shutdown),
+        checkSig("qs_ext_last_error", ext_h_c.qs_ext_last_error, c_abi.qs_ext_last_error),
+        checkSig("qs_ext_set_math_order", ext_h_c.qs_ext_set_math_order, c_abi.qs_ext_set_math_order),
+        checkSig("qs_ext_get_math_order", ext_h_c.qs_ext_get_math_order, c_abi.qs_ext_get_math_order),
+        checkSig("qs_mlx_prewarm_pool", ext_h_c.qs_mlx_prewarm_pool, qs.mlx.qs_mlx_prewarm_pool),
+        checkSig("qs_mlx_commit_residency", ext_h_c.qs_mlx_commit_residency, qs.mlx.qs_mlx_commit_residency),
+        checkSig("qs_mlx_set_stream_cb_dispatches", ext_h_c.qs_mlx_set_stream_cb_dispatches, qs.mlx.qs_mlx_set_stream_cb_dispatches),
+        checkSig("qs_mlx_fast_metal_kernel_set_write_mask", ext_h_c.qs_mlx_fast_metal_kernel_set_write_mask, c_abi.qs_mlx_fast_metal_kernel_set_write_mask),
+        checkSig("qs_ext_arena_create", ext_h_c.qs_ext_arena_create, c_abi.qs_ext_arena_create),
+        checkSig("qs_ext_arena_destroy", ext_h_c.qs_ext_arena_destroy, c_abi.qs_ext_arena_destroy),
+        checkSig("qs_ext_arena_reset", ext_h_c.qs_ext_arena_reset, c_abi.qs_ext_arena_reset),
+        checkSig("qs_ext_arena_used", ext_h_c.qs_ext_arena_used, c_abi.qs_ext_arena_used),
+        checkSig("qs_ext_arena_high_water", ext_h_c.qs_ext_arena_high_water, c_abi.qs_ext_arena_high_water),
+        checkSig("qs_ext_graph_create", ext_h_c.qs_ext_graph_create, c_abi.qs_ext_graph_create),
+        checkSig("qs_ext_graph_destroy", ext_h_c.qs_ext_graph_destroy, c_abi.qs_ext_graph_destroy),
+        checkSig("qs_ext_graph_cmd_count", ext_h_c.qs_ext_graph_cmd_count, c_abi.qs_ext_graph_cmd_count),
+        checkSig("qs_ext_register_op", ext_h_c.qs_ext_register_op, c_abi.qs_ext_register_op),
+        checkSig("qs_ext_freeze", ext_h_c.qs_ext_freeze, c_abi.qs_ext_freeze),
+        checkSig("qs_ext_has_op", ext_h_c.qs_ext_has_op, c_abi.qs_ext_has_op),
+        checkSig("qs_ext_invoke_op", ext_h_c.qs_ext_invoke_op, c_abi.qs_ext_invoke_op),
+        checkSig("qs_ext_list_ops", ext_h_c.qs_ext_list_ops, c_abi.qs_ext_list_ops),
+        checkSig("qs_ext_op_count", ext_h_c.qs_ext_op_count, c_abi.qs_ext_op_count),
+    };
+    if (checked_names.len != c_abi.ext_header_symbols.len) {
+        @compileError("ext-cabi-audit: checked_names count does not match c_abi.ext_header_symbols");
+    }
+    for (c_abi.ext_header_symbols) |expected| {
+        var found = false;
+        for (checked_names) |checked| {
+            if (std.mem.eql(u8, expected, checked)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            @compileError("ext-cabi-audit: symbol in c_abi.ext_header_symbols missing from checkSig list: " ++ expected);
+        }
+    }
+}
 
 fn readFileZ(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![:0]u8 {
     return std.Io.Dir.cwd().readFileAllocOptions(
@@ -102,7 +219,7 @@ pub fn main(init: std.process.Init) !void {
     {
         const hdr = try std.Io.Dir.cwd().readFileAlloc(io, ext_h, gpa, .limited(2 * 1024 * 1024));
         defer gpa.free(hdr);
-        _ = cabi_error.auditHeaderDeclarations(gpa, hdr, "qs_ext_", &c_abi.ext_header_symbols) catch |err| {
+        _ = cabi_error.auditHeaderDeclarations(gpa, hdr, "qs_", &c_abi.ext_header_symbols) catch |err| {
             std.debug.print("ext-cabi-audit FAIL ({s}): header mismatch ({s})\n", .{ ext_h, @errorName(err) });
             std.process.exit(1);
         };
