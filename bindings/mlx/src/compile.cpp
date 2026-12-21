@@ -46,6 +46,8 @@ Signature signature(const std::vector<array>& inputs, bool with_shapes) {
 
 struct Entry {
   mlx_closure compiled{nullptr};
+  // One compiled function can run on several threads at once; mu guards both maps.
+  std::mutex mu;
   std::map<Signature, std::shared_ptr<void>> extra_by_shape;
   std::map<Signature, std::shared_ptr<void>> extra_by_rank;
 
@@ -180,6 +182,7 @@ ArrayFnWithExtra compile(
     auto outputs = out.take();
     auto by_shape = signature(inputs, true);
     auto by_rank = signature(inputs, false);
+    std::lock_guard<std::mutex> lock(entry->mu);
     if (call.called) {
       entry->extra_by_shape[by_shape] = call.extra;
       entry->extra_by_rank[by_rank] = call.extra;
