@@ -10,6 +10,7 @@
 //! `openai.zig`. Never invokes engine text hooks (D7).
 
 const std = @import("std");
+const qe = @import("quickengine");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
 const tokenizer = @import("tokenizer.zig");
@@ -44,7 +45,7 @@ pub fn parseChatRequest(
     body: []const u8,
     served_model: []const u8,
     vocab_size: u32,
-    defaults: openai.SamplingDefaults,
+    defaults: qe.Sampling,
 ) Allocator.Error!ParseChatResult {
     const root = switch (openai.parseJsonObject(arena, body)) {
         .ok => |obj| obj,
@@ -333,7 +334,7 @@ pub fn prepareChat(
     tok: *const tokenizer.Tokenizer,
     chat_template: *const tokenizer.ChatTemplate,
     body: []const u8,
-    defaults: openai.SamplingDefaults,
+    defaults: qe.Sampling,
 ) PrepareChatResult {
     const parsed_res = parseChatRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
         return .{ .err = .{
@@ -459,7 +460,7 @@ pub fn handleChatCompletions(
     tok: *const tokenizer.Tokenizer,
     chat_template: *const tokenizer.ChatTemplate,
     body: []const u8,
-    defaults: openai.SamplingDefaults,
+    defaults: qe.Sampling,
     tracker: ?openai.InflightTracker,
     diag_ctx: openai.DiagContext,
 ) void {
