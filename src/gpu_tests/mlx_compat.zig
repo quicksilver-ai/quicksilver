@@ -835,6 +835,22 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
     const sb_sh = [_]c_int{ E, N, NG };
     const b_arr = m.mlx_array_new_data(@ptrCast(&w_dense), &w_dense_sh, 3, .bfloat16);
     defer _ = m.mlx_array_free(b_arr);
+    // Batch-strided view of `w_dense`: slice `[0..E, 0..K, 0..N]` from `[E, K + 8, N]` with poisoned
+    // tail rows so `mat_batch_stride = (K + 8) * N != K * N` (pins `tid.z * p.mat_batch_stride`).
+    const K_PAD = K + 8;
+    var w_dense_pad: [E * K_PAD * N]u16 = @splat(qs.f32ToBf16(47.0));
+    for (0..E) |e| for (0..K) |k| for (0..N) |n| {
+        w_dense_pad[(e * K_PAD + k) * N + n] = w_dense[(e * K + k) * N + n];
+    };
+    const w_pad_sh = [_]c_int{ E, K_PAD, N };
+    const b_pad_arr = m.mlx_array_new_data(@ptrCast(&w_dense_pad), &w_pad_sh, 3, .bfloat16);
+    defer _ = m.mlx_array_free(b_pad_arr);
+    var b_strided = m.mlx_array_new();
+    defer _ = m.mlx_array_free(b_strided);
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        m.mlx_slice(&b_strided, b_pad_arr, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ E, K, N }, 3, &[_]c_int{ 1, 1, 1 }, 3, s),
+    );
     const wq = m.mlx_array_new_data(@ptrCast(&wq_host), &wq_sh, 3, .uint32);
     defer _ = m.mlx_array_free(wq);
     const sc = m.mlx_array_new_data(@ptrCast(&sc_host), &sb_sh, 3, .bfloat16);
@@ -886,7 +902,7 @@ test "gpu: mlx gather_mm and gather_qmm broadcast lhs and rhs indices as stock d
             const rc = if (quantized)
                 m.mlx_gather_qmm(&out, a_arr, wq, sc, bi, lhs, rhs, true, m.mlx_optional_int.some(GS), m.mlx_optional_int.some(4), "affine", no_scale, false, s)
             else
-                m.mlx_gather_mm(&out, a_arr, b_arr, lhs, rhs, false, s);
+                m.mlx_gather_mm(&out, a_arr, if (c.lhs == null and c.rhs == null) b_strided else b_arr, lhs, rhs, false, s);
             const expected = if (quantized and c.qmm_refused) null else c.want_lhs;
             const want_lhs = expected orelse {
                 if (rc == 0) {

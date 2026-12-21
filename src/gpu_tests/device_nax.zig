@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const RequireNaxMode = common.RequireNaxMode;
 const parseRequireNaxValue = common.parseRequireNaxValue;
@@ -13,8 +14,98 @@ const requireNax = common.requireNax;
 const checkResidencySetsWithMode = common.checkResidencySetsWithMode;
 const handleMissingDeviceWithMode = common.handleMissingDeviceWithMode;
 const handleMissingDevice = common.handleMissingDevice;
-const lcgNext = common.lcgNext;
-const randUniform = common.randUniform;
+
+/// Round-to-nearest-even matching Metal `rint(float)`.
+inline fn rintF32(v: f32) f32 {
+    const f = @floor(v);
+    const d = v - f;
+    if (d > 0.5) return f + 1.0;
+    if (d < 0.5) return f;
+    return if (@mod(f, 2.0) != 0.0) f + 1.0 else f;
+}
+
+/// Fast SIMD host Q4-G64 reference + analytical per-element Higham/quantization floors.
+/// - `quantize_int8 = false`: BF16-activation Q4-G64 (`qmm_nax_staged` stages dequantized weights in BF16,
+///   so weight rounding contributes ≤ `BF16_1ULP_REL · Σ|x·w|` and accumulation adds `2·γ_K · Σ|x·w|`).
+/// - `quantize_int8 = true`: group-64 symmetric INT8 activation quantization matching
+///   `qs_q4_g64_mlx_quantize_rows_bf16` (`rint(v * (127 / amax))`); fast-math reciprocal tie-breaks
+///   contribute at most 1 INT8 LSB (`(1/127) · Σ|x·w|`) plus `2·γ_K · Σ|x·w|`.
+fn hostRefQ4G64(
+    allocator: std.mem.Allocator,
+    x_bf16: []const u16,
+    w_q: []const u32,
+    scales: []const u16,
+    biases: []const u16,
+    out: []u16,
+    floors: []f32,
+    M: usize,
+    N: usize,
+    K: usize,
+    quantize_int8: bool,
+) !void {
+    @setRuntimeSafety(false);
+    const ng64 = K / 64;
+    const k_words = K / 8;
+    const Vec8 = @Vector(8, f32);
+    const floor_coeff: f64 = 2.0 * @as(f64, test_operands.fp32Gamma(K)) +
+        (if (quantize_int8) (1.0 / 127.0) else @as(f64, test_operands.BF16_1ULP_REL));
+
+    const x_f = try allocator.alloc(f32, M * K);
+    defer allocator.free(x_f);
+    for (0..M) |m| {
+        const x_row_in = x_bf16[m * K ..][0..K];
+        const x_row_out = x_f[m * K ..][0..K];
+        if (!quantize_int8) {
+            for (0..K) |k| x_row_out[k] = qs.bf16ToF32(x_row_in[k]);
+        } else {
+            for (0..ng64) |g| {
+                const base = g * 64;
+                var amax: f32 = 0.0;
+                for (0..64) |j| {
+                    const av = @abs(qs.bf16ToF32(x_row_in[base + j]));
+                    if (av > amax) amax = av;
+                }
+                const inv: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                const deq_s: f32 = if (amax > 0.0) amax / 127.0 else 0.0;
+                for (0..64) |j| {
+                    const qv = rintF32(qs.bf16ToF32(x_row_in[base + j]) * inv);
+                    x_row_out[base + j] = qv * deq_s;
+                }
+            }
+        }
+    }
+
+    const w_row = try allocator.alloc(f32, K);
+    defer allocator.free(w_row);
+    for (0..N) |n| {
+        for (0..ng64) |g| {
+            const s_val = qs.bf16ToF32(scales[n * ng64 + g]);
+            const b_val = qs.bf16ToF32(biases[n * ng64 + g]);
+            const base_k = g * 64;
+            for (0..8) |w_off| {
+                const word = w_q[n * k_words + g * 8 + w_off];
+                inline for (0..8) |nib_i| {
+                    const q: f32 = @floatFromInt((word >> @as(u5, @intCast(nib_i * 4))) & 0xF);
+                    w_row[base_k + w_off * 8 + nib_i] = q * s_val + b_val;
+                }
+            }
+        }
+        for (0..M) |m| {
+            const xr = x_f[m * K ..][0..K];
+            var v_acc: Vec8 = @splat(0.0);
+            var v_abs: Vec8 = @splat(0.0);
+            var k: usize = 0;
+            while (k < K) : (k += 8) {
+                const xv: Vec8 = xr[k..][0..8].*;
+                const wv: Vec8 = w_row[k..][0..8].*;
+                v_acc = @mulAdd(Vec8, xv, wv, v_acc);
+                v_abs += @abs(xv * wv);
+            }
+            out[m * N + n] = qs.f32ToBf16(@reduce(.Add, v_acc));
+            floors[m * N + n] = @floatCast(floor_coeff * @as(f64, @reduce(.Add, v_abs)));
+        }
+    }
+}
 
 test "gpu: QS_REQUIRE_NAX policy fails closed on missing NAX or device and refuses invalid values" {
     try std.testing.expectEqual(RequireNaxMode.optional, try parseRequireNaxValue(null));
@@ -94,22 +185,16 @@ test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)"
     defer ctx.deinit();
     try requireNax(ctx.dev.info, "NAX MPP matmul2d");
 
-    var arena = try ctx.createArena(4 * 1024 * 1024);
-    defer arena.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3101 });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
 
-    // 32x32x32 FP16/BF16 -> FP32 NAX matmul2d using Apple MetalPerformancePrimitives!
-    const A = try arena.allocTensor(&.{ 32, 32 }, .float16);
-    const B = try arena.allocTensor(&.{ 32, 32 }, .float16);
-    const C = try arena.allocTensor(&.{ 32, 32 }, .float32);
-
-    const a_h = A.hostSlice(f16).?;
-    const b_h = B.hostSlice(f16).?;
-    for (0..32) |r| {
-        for (0..32) |c_idx| {
-            a_h[r * 32 + c_idx] = if (r == c_idx) @as(f16, 2.0) else @as(f16, 0.0);
-            b_h[r * 32 + c_idx] = @floatFromInt(r + c_idx + 1);
-        }
-    }
+    // 32x32x32 FP16 -> FP32 NAX matmul2d with seeded asymmetric A and B (transposing either changes C).
+    // Raw inline MPP kernel binds `dextents<int, 2>(32, 32)` packed row-major, so `.packed_no_contract`.
+    const d32 = try case.dimsAllow(.{ .M = 32, .K = 32, .N = 32 }, .{ .equal = &.{ .{ .M, .K }, .{ .M, .N }, .{ .K, .N } } });
+    const A = try case.input("A", .float16, &.{ d32.M, d32.K }, .{ .layout = .packed_no_contract });
+    const B = try case.input("B", .float16, &.{ d32.K, d32.N }, .{ .layout = .packed_no_contract });
+    const C = try case.output("C", .float32, &.{ d32.M, d32.N }, .{ .layout = .packed_no_contract });
 
     const nax_msl =
         \\#include <metal_stdlib>
@@ -142,59 +227,74 @@ test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)"
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
     try enc.bindPipeline(tt, pso);
-    try enc.setTensor(A, 0);
-    try enc.setTensor(B, 1);
-    try enc.setTensor(C, 2);
+    try enc.setTensor(A.tensor, 0);
+    try enc.setTensor(B.tensor, 1);
+    try enc.setTensor(C.tensor, 2);
     try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 128, 1, 1 });
     enc.end();
     const timing = try cb.commitAndWait();
     std.debug.print("[quicksilver] Native Metal 4.0 NAX matmul2d 32x32x32 PASS ({d:.4} ms)\n", .{timing.elapsedMs()});
 
-    const c_f = C.hostSlice(f32).?;
+    const a_h = try A.logical(f16);
+    const b_h = try B.logical(f16);
+    var c_ref: [32 * 32]f32 = undefined;
+    var c_floors: [32 * 32]f32 = undefined;
     for (0..32) |r| {
         for (0..32) |c_idx| {
-            const exp: f32 = 2.0 * @as(f32, @floatFromInt(r + c_idx + 1));
-            try std.testing.expectApproxEqAbs(exp, c_f[r * 32 + c_idx], 1e-3);
+            var acc: f64 = 0.0;
+            var abs_sum: f64 = 0.0;
+            for (0..32) |k| {
+                const term = @as(f64, @floatCast(a_h[r * 32 + k])) * @as(f64, @floatCast(b_h[k * 32 + c_idx]));
+                acc += term;
+                abs_sum += @abs(term);
+            }
+            c_ref[r * 32 + c_idx] = @floatCast(acc);
+            c_floors[r * 32 + c_idx] = test_operands.dotFloor(32, abs_sum);
         }
     }
+    try C.expectF32Floors(&c_ref, &c_floors, 0.0);
 
     // Also verify high-M auto-dispatched NAX BF16 GEMM (`M=80, K=256, N=96` — both full 64x64 and edge tiles!).
-    const M_nax: i32 = 80;
-    const K_nax: i32 = 256;
-    const N_nax: i32 = 96;
-    const X = try arena.allocTensor(&.{ M_nax, K_nax }, .bfloat16);
-    const W = try arena.allocTensor(&.{ N_nax, K_nax }, .bfloat16);
-    const Y1 = try arena.allocTensor(&.{ M_nax, N_nax }, .bfloat16);
-    const Y2 = try arena.allocTensor(&.{ M_nax, N_nax }, .bfloat16);
-    var rng: u64 = 0x1122_3344_5566_7788;
-    for (X.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
-    for (W.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
-    inline for (.{ Y1, Y2 }) |dst| {
+    const dn = try case.dims(.{ .M = 80, .K = 256, .N = 96 });
+    const X = try case.input("X", .bfloat16, &.{ dn.M, dn.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_nax_mlx) });
+    const W = try case.input("W", .bfloat16, &.{ dn.N, dn.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_nax_mlx) });
+    const Y1 = try case.output("Y1", .bfloat16, &.{ dn.M, dn.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_nax_mlx) });
+    const Y2 = try case.output("Y2", .bfloat16, &.{ dn.M, dn.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_nax_mlx) });
+    for ([_]*test_operands.Operand{ Y1, Y2 }) |dst| {
         var cb_n = try ctx.beginCommandBuffer(true);
         var enc_n = try cb_n.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_n, X, W, dst);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_n, X.tensor, W.tensor, dst.tensor);
         enc_n.end();
         _ = try cb_n.commitAndWait();
     }
-    const y1s = Y1.hostSlice(u16).?;
-    const y2s = Y2.hostSlice(u16).?;
-    try std.testing.expectEqualSlices(u16, y1s, y2s);
-    const xs = X.hostSlice(u16).?;
-    const ws = W.hostSlice(u16).?;
-    var max_err: f32 = 0.0;
-    for (0..@intCast(M_nax)) |m| {
-        for (0..@intCast(N_nax)) |n| {
+    try Y1.expectSameAs(u16, Y2);
+
+    const M_nax: usize = @intCast(dn.M);
+    const K_nax: usize = @intCast(dn.K);
+    const N_nax: usize = @intCast(dn.N);
+    const xs = try X.logical(u16);
+    const ws = try W.logical(u16);
+    const ref_y = try std.testing.allocator.alloc(u16, M_nax * N_nax);
+    defer std.testing.allocator.free(ref_y);
+    const y_floors = try std.testing.allocator.alloc(f32, M_nax * N_nax);
+    defer std.testing.allocator.free(y_floors);
+    for (0..M_nax) |m| {
+        for (0..N_nax) |n| {
             var acc: f64 = 0.0;
-            for (0..@intCast(K_nax)) |k| {
-                acc += @as(f64, qs.bf16ToF32(xs[m * @as(usize, @intCast(K_nax)) + k])) *
-                    @as(f64, qs.bf16ToF32(ws[n * @as(usize, @intCast(K_nax)) + k]));
+            var abs_sum: f64 = 0.0;
+            for (0..K_nax) |k| {
+                const term = @as(f64, qs.bf16ToF32(xs[m * K_nax + k])) *
+                    @as(f64, qs.bf16ToF32(ws[n * K_nax + k]));
+                acc += term;
+                abs_sum += @abs(term);
             }
-            const got = qs.bf16ToF32(y1s[m * @as(usize, @intCast(N_nax)) + n]);
-            max_err = @max(max_err, @abs(@as(f32, @floatCast(acc)) - got));
+            ref_y[m * N_nax + n] = qs.f32ToBf16(@floatCast(acc));
+            y_floors[m * N_nax + n] = test_operands.dotFloor(K_nax, abs_sum);
         }
     }
-    try std.testing.expect(max_err <= 0.15);
-    std.debug.print("[quicksilver] NAX BF16 GEMM (80x256x96 full+edge tiles) PASS (max_err={d:.4}, 0-ULP repeat)\n", .{max_err});
+    try Y1.expectBf16Floors(ref_y, y_floors, test_operands.BF16_1ULP_REL);
+    try Y2.expectBf16Floors(ref_y, y_floors, test_operands.BF16_1ULP_REL);
+    try case.finish();
 }
 
 test "gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)" {
@@ -202,57 +302,103 @@ test "gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)" {
     defer ctx.deinit();
     try requireNax(ctx.dev.info, "NAX bf16->fp32 accumulator boundary");
 
-    var arena = try ctx.createArena(64 * 1024 * 1024);
-    defer arena.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3201 });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
 
-    // Drive FP32 accumulator right to +-2^24 (16,777,216) using exact BF16 integers across K=4096:
-    // Each term is a[m,k] * b[n,k] = (+-64.0) * 64.0 = +-4096.0 -> 4096 * 4096 = +-16,777,216 = +-2^24.
-    // Also test alternating cancellation (+2^23 - (2^23 - 4096) + 64 = 4160) to catch truncated internal accumulators.
-    const M: i32 = 64;
-    const N: i32 = 64;
-    const K: i32 = 4096;
-    const a = try arena.allocTensor(&.{ M, K }, .bfloat16);
-    const b = try arena.allocTensor(&.{ N, K }, .bfloat16);
-    const y = try arena.allocTensor(&.{ M, N }, .bfloat16);
+    // Drive FP32 accumulator right to +-2^24 (16,777,216) using exact BF16 integers across K=4096 on
+    // row 0..3 x col 0, AND vary A across row tiles (m >= 4) and B across columns (n >= 1) using exact
+    // powers-of-2 / small integers so every (m, n) is 0-ULP exact while pinning A m_off and B n_off
+    // on the `.thin` NAX path (`M <= 64, N <= 64`, two 32-row and two 32-col tiles).
+    const d = try case.dims(.{ .M = 60, .N = 64, .K = 4096 });
+    const M: usize = @intCast(d.M);
+    const N: usize = @intCast(d.N);
+    const K: usize = @intCast(d.K);
 
-    const a_sl = a.hostSlice(u16).?;
-    const b_sl = b.hostSlice(u16).?;
+    const a_host = try std.testing.allocator.alloc(u16, M * K);
+    defer std.testing.allocator.free(a_host);
+    const b_host = try std.testing.allocator.alloc(u16, N * K);
+    defer std.testing.allocator.free(b_host);
+
     const bf_64 = qs.f32ToBf16(64.0);
     const bf_neg64 = qs.f32ToBf16(-64.0);
     const bf_1 = qs.f32ToBf16(1.0);
     const bf_0 = qs.f32ToBf16(0.0);
+    const row_scales = [_]f32{ 1.0, -2.0, 4.0, -8.0, 16.0, -32.0, 3.0, -5.0 };
+    const col_scales = [_]f32{ 64.0, -32.0, 16.0, -8.0, 4.0, -2.0, 1.0, 32.0 };
 
-    for (0..@intCast(M)) |m| {
-        for (0..@intCast(K)) |k| {
-            a_sl[m * @as(usize, @intCast(K)) + k] = switch (m % 4) {
-                0 => bf_64, // sum = +2^24
-                1 => bf_neg64, // sum = -2^24
-                2 => if (k < 2048) bf_64 else if (k < 4095) bf_neg64 else bf_1, // +2^23 - (2^23 - 4096) + 64 = 4160
-                else => if (k < 4095) bf_0 else bf_64, // exact 4096
+    // Per-row constant sums over K=4096:
+    // - m=0..3: exact +-2^24, cancellation 4160, exact 4096 (when paired with col 0 = 64.0).
+    // - m>=4: distinct per-row exact integer value (varies across 32-row tiles!) at every k so
+    //         sum_k A[m,k]*B[n,k] is an exact small integer <= 2^24 representable cleanly in FP32.
+    var row_sum: [60]f64 = undefined;
+    for (0..M) |m| {
+        if (m < 4) {
+            for (0..K) |k| {
+                a_host[m * K + k] = switch (m) {
+                    0 => bf_64,
+                    1 => bf_neg64,
+                    2 => if (k < 2048) bf_64 else if (k < 4095) bf_neg64 else bf_1,
+                    else => if (k < 4095) bf_0 else bf_64,
+                };
+            }
+            row_sum[m] = switch (m) {
+                0 => 4096.0 * 64.0,
+                1 => -4096.0 * 64.0,
+                2 => 64.0 + 1.0,
+                else => 64.0,
             };
+        } else {
+            // Vary both the constant value and the active K window across rows and 32-row tiles.
+            const tile_factor: f32 = if (m >= 32) -1.0 else 1.0;
+            const val: f32 = row_scales[m % row_scales.len] * tile_factor;
+            const active_k: usize = 64 + ((m * 19) % 512);
+            const bf_v = qs.f32ToBf16(val);
+            for (0..K) |k| {
+                a_host[m * K + k] = if (k < active_k) bf_v else bf_0;
+            }
+            row_sum[m] = @as(f64, val) * @as(f64, @floatFromInt(active_k));
         }
     }
-    for (b_sl) |*v| v.* = bf_64;
+    var col_val: [64]f64 = undefined;
+    for (0..N) |n| {
+        // Col 0 is 64.0 (drives +-2^24 boundary); n >= 1 varies across columns and 32-col tiles.
+        const v: f32 = if (n == 0) 64.0 else col_scales[n % col_scales.len] * (if (n >= 32) @as(f32, -1.0) else @as(f32, 1.0));
+        col_val[n] = v;
+        @memset(b_host[n * K ..][0..K], qs.f32ToBf16(v));
+    }
+
+    const a = try case.input("a", .bfloat16, &.{ d.M, d.K }, .{
+        .layout = LS.fromContract(qs.mlx_nax_gemm.bf16_gemm_mlx_nax_contract, .x, .thin),
+        .set = .{ .literal_u16 = a_host },
+    });
+    const b = try case.input("b", .bfloat16, &.{ d.N, d.K }, .{
+        .layout = LS.fromContract(qs.mlx_nax_gemm.bf16_gemm_mlx_nax_contract, .w, .thin),
+        .set = .{ .literal_u16 = b_host },
+    });
+    const y = try case.output("y", .bfloat16, &.{ d.M, d.N }, .{
+        .layout = LS.fromContract(qs.mlx_nax_gemm.bf16_gemm_mlx_nax_contract, .y, .thin),
+    });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, a, b, y, null, true);
+    try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, a.tensor, b.tensor, y.tensor, null, true);
     enc.end();
     _ = try cb.commitAndWait();
 
-    const y_sl = y.hostSlice(u16).?;
-    const exp_rows = [4]u16{
-        qs.f32ToBf16(16_777_216.0),
-        qs.f32ToBf16(-16_777_216.0),
-        qs.f32ToBf16(4160.0),
-        qs.f32ToBf16(4096.0),
-    };
-    for (0..@intCast(M)) |m| {
-        const exp = exp_rows[m % 4];
-        for (0..@intCast(N)) |n| {
-            try std.testing.expectEqual(exp, y_sl[m * @as(usize, @intCast(N)) + n]);
+    const ref_y = try std.testing.allocator.alloc(u16, M * N);
+    defer std.testing.allocator.free(ref_y);
+    for (0..M) |m| {
+        for (0..N) |n| {
+            ref_y[m * N + n] = qs.f32ToBf16(@floatCast(row_sum[m] * col_val[n]));
         }
     }
+    try std.testing.expectEqual(qs.f32ToBf16(16_777_216.0), ref_y[0 * N + 0]);
+    try std.testing.expectEqual(qs.f32ToBf16(-16_777_216.0), ref_y[1 * N + 0]);
+    try std.testing.expectEqual(qs.f32ToBf16(4160.0), ref_y[2 * N + 0]);
+    try std.testing.expectEqual(qs.f32ToBf16(4096.0), ref_y[3 * N + 0]);
+    try y.expectEqual(u16, ref_y);
+    try case.finish();
 }
 
 test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
@@ -260,56 +406,98 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
     defer ctx.deinit();
     try requireNax(ctx.dev.info, "NAX int8->int32 Q4-G64 accumulator boundary");
 
-    var arena = try ctx.createArena(64 * 1024 * 1024);
-    defer arena.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3301 });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
 
     // Large enough to trigger `qmm_int_nax` (M >= 32, 2*tiles >= 3*cores on M5 Ultra: M=520 -> tiles_m=9,
     // N=1024 -> tiles_n=16, 144 tiles).
-    const M: u32 = 520;
-    const N: u32 = 1024;
-    const K: u32 = 512;
-    const ng64: u32 = K / 64;
-    const k_words: u32 = K / 8;
+    const d = try case.dims(.{ .M = 520, .N = 1024, .K = 512, .KW = 64, .NG = 8 });
+    const M: u32 = @intCast(d.M);
+    const N: u32 = @intCast(d.N);
+    const K: u32 = @intCast(d.K);
+    const ng64: u32 = @intCast(d.NG);
+    const k_words: u32 = @intCast(d.KW);
 
-    const x = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
-    const w_q = try arena.allocTensor(&.{ @intCast(N), @intCast(k_words) }, .uint32);
-    const scales = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
-    const biases = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
-    const y = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-    const scratch_bytes = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset, .int8_auto);
-    const scratch = try arena.allocTensor(&.{@intCast(@max(scratch_bytes, 4096))}, .uint8);
-
-    var rng: u64 = 0x55AA_1234_9876_CAFE;
-    const x_sl = x.hostSlice(u16).?;
+    var rng = test_operands.Rng.init(0x55AA_1234_9876_CAFE);
+    const x_host = try std.testing.allocator.alloc(u16, M * K);
+    defer std.testing.allocator.free(x_host);
     for (0..M) |m| {
         for (0..K) |k| {
-            // Row 0 stresses max positive saturation (`+127.0` * `q=15`), others random in `[-2, 2]`.
-            x_sl[m * K + k] = if (m == 0) qs.f32ToBf16(127.0) else qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+            // Row 0 stresses max positive saturation (`+127.0` * `q=15`), others seeded in `[-2, 2]`.
+            x_host[m * K + k] = if (m == 0) qs.f32ToBf16(127.0) else qs.f32ToBf16(rng.nextUnitF32() * 2.0);
         }
     }
-    const wq_sl = w_q.hostSlice(u32).?;
+    const wq_host = try std.testing.allocator.alloc(u32, N * k_words);
+    defer std.testing.allocator.free(wq_host);
     for (0..N) |n| {
         for (0..k_words) |kw| {
-            wq_sl[n * k_words + kw] = if (n == 0) 0xFFFF_FFFF else lcgNext(&rng);
+            wq_host[n * k_words + kw] = if (n == 0) 0xFFFF_FFFF else @truncate(rng.nextU64());
         }
     }
-    const sc_sl = scales.hostSlice(u16).?;
-    const bi_sl = biases.hostSlice(u16).?;
+    const sc_host = try std.testing.allocator.alloc(u16, N * ng64);
+    defer std.testing.allocator.free(sc_host);
+    const bi_host = try std.testing.allocator.alloc(u16, N * ng64);
+    defer std.testing.allocator.free(bi_host);
     for (0..N) |n| {
         for (0..ng64) |g| {
-            sc_sl[n * ng64 + g] = if (n == 0) qs.f32ToBf16(1.0) else qs.f32ToBf16(randUniform(&rng, 0.01, 0.25));
-            bi_sl[n * ng64 + g] = if (n == 0) qs.f32ToBf16(0.0) else qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+            sc_host[n * ng64 + g] = if (n == 0) qs.f32ToBf16(1.0) else qs.f32ToBf16(0.01 + (rng.nextUnitF32() + 1.0) * 0.12);
+            bi_host[n * ng64 + g] = if (n == 0) qs.f32ToBf16(0.0) else qs.f32ToBf16(rng.nextUnitF32() * 0.5);
         }
     }
+
+    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .mlx_qmm),
+        .set = .{ .literal_u16 = x_host },
+    });
+    const w_q = try case.input("w_q", .uint32, &.{ d.N, d.KW }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .mlx_qmm),
+        .set = .{ .literal_u32 = wq_host },
+    });
+    const scales = try case.input("scales", .bfloat16, &.{ d.N, d.NG }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .mlx_qmm),
+        .set = .{ .literal_u16 = sc_host },
+    });
+    const biases = try case.input("biases", .bfloat16, &.{ d.N, d.NG }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .mlx_qmm),
+        .set = .{ .literal_u16 = bi_host },
+    });
+    const y_int8 = try case.output("y_int8", .bfloat16, &.{ d.M, d.N }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm),
+    });
+    const y_bf16 = try case.output("y_bf16", .bfloat16, &.{ d.M, d.N }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm),
+    });
+    const y_fast = try case.output("y_fast", .bfloat16, &.{ d.M, d.N }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm),
+    });
+    const scratch_bytes = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.tensor.byte_offset, w_q.tensor.byte_offset, scales.tensor.byte_offset, .int8_auto);
+    const scratch = try case.scratch("scratch", .uint8, &.{@intCast(@max(scratch_bytes, 4096))}, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scratch, .mlx_qmm),
+    });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y, M, N, K, scratch, .int8_auto);
+    try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_int8.tensor, M, N, K, scratch.tensor, .int8_auto);
     enc.end();
     _ = try cb.commitAndWait();
 
-    // Boundary check: row 0 x col 0 = 512 * (127 * 15) = 975,360 (exact, zero INT32 saturation/truncation).
-    try std.testing.expectEqual(qs.f32ToBf16(975_360.0), y.hostSlice(u16).?[0]);
+    // Compute independent host CPU references + analytical floors (both INT8 and BF16 activations) over ALL M*N elements.
+    const ref_int8 = try std.testing.allocator.alloc(u16, M * N);
+    defer std.testing.allocator.free(ref_int8);
+    const fl_int8 = try std.testing.allocator.alloc(f32, M * N);
+    defer std.testing.allocator.free(fl_int8);
+    try hostRefQ4G64(std.testing.allocator, x_host, wq_host, sc_host, bi_host, ref_int8, fl_int8, M, N, K, true);
+    const ref_bf16 = try std.testing.allocator.alloc(u16, M * N);
+    defer std.testing.allocator.free(ref_bf16);
+    const fl_bf16 = try std.testing.allocator.alloc(f32, M * N);
+    defer std.testing.allocator.free(fl_bf16);
+    try hostRefQ4G64(std.testing.allocator, x_host, wq_host, sc_host, bi_host, ref_bf16, fl_bf16, M, N, K, false);
+
+    // Boundary check: row 0 x col 0 = 512 * (127 * 15) = 975,360 (exact, zero INT32 saturation/truncation),
+    // plus full-matrix parity across all 520 * 1024 outputs (kills scales + y_col * K_g -> scales).
+    try std.testing.expectEqual(qs.f32ToBf16(975_360.0), (try y_int8.logical(u16))[0]);
+    try y_int8.expectBf16Floors(ref_int8, fl_int8, test_operands.BF16_2ULP_REL);
 
     // Default served path (`ops.q4G64GemmWithScratch` / `q4G64Mlx(..., .bf16)`) on the same
     // M=520, N=1024, K=512 shape must select BF16-activation `qs_q4_g64_mlx_qmm_t_nax_staged_bf16`
@@ -339,16 +527,17 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
     );
     qs.types.setMathOrder(.mlx);
     defer qs.types.setMathOrder(null);
-    try std.testing.expectEqual(@as(usize, 0), qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset));
+    try std.testing.expectEqual(@as(usize, 0), qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.tensor.byte_offset, w_q.tensor.byte_offset, scales.tensor.byte_offset));
     var cb_bf16 = try ctx.beginCommandBuffer(true);
     var enc_bf16 = try cb_bf16.beginCompute();
-    try qs.ops.q4G64GemmWithScratch(ctx.dev, &served_cache, &enc_bf16, x, w_q, scales, biases, y, null);
+    try qs.ops.q4G64GemmWithScratch(ctx.dev, &served_cache, &enc_bf16, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_bf16.tensor, null);
     enc_bf16.end();
     _ = try cb_bf16.commitAndWait();
     try std.testing.expect(served_cache.map.contains(staged_key));
     try std.testing.expect(!served_cache.map.contains(int8_key));
     try std.testing.expect(!served_cache.map.contains(int8_q_key));
-    try std.testing.expectEqual(qs.f32ToBf16(975_360.0), y.hostSlice(u16).?[0]);
+    try std.testing.expectEqual(qs.f32ToBf16(975_360.0), (try y_bf16.logical(u16))[0]);
+    try y_bf16.expectBf16Floors(ref_bf16, fl_bf16, test_operands.BF16_2ULP_REL);
 
     // Same guarantee under `.fast_lossless` (`ops.q4G64GemmWithScratch` fast path).
     var fast_cache = qs.PipelineCache.init(std.testing.allocator);
@@ -370,12 +559,14 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
     qs.types.setMathOrder(.fast_lossless);
     var cb_fast = try ctx.beginCommandBuffer(true);
     var enc_fast = try cb_fast.beginCompute();
-    try qs.ops.q4G64GemmWithScratch(ctx.dev, &fast_cache, &enc_fast, x, w_q, scales, biases, y, null);
+    try qs.ops.q4G64GemmWithScratch(ctx.dev, &fast_cache, &enc_fast, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_fast.tensor, null);
     enc_fast.end();
     _ = try cb_fast.commitAndWait();
     try std.testing.expect(fast_cache.map.contains(staged_fast_key));
     try std.testing.expect(!fast_cache.map.contains(int8_fast_key));
-    try std.testing.expectEqual(qs.f32ToBf16(975_360.0), y.hostSlice(u16).?[0]);
+    try std.testing.expectEqual(qs.f32ToBf16(975_360.0), (try y_fast.logical(u16))[0]);
+    try y_fast.expectBf16Floors(ref_bf16, fl_bf16, test_operands.BF16_2ULP_REL);
+    try case.finish();
 }
 
 test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstRing roundtrip" {
@@ -383,24 +574,34 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
     defer ctx.deinit();
 
     if (try checkOptionalNaxSection(ctx.dev.info, "Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX")) {
-        var arena = try ctx.createArena(64 * 1024 * 1024);
-        defer arena.deinit();
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3401 });
+        defer case.deinit();
+        const LS = test_operands.LayoutSpec;
 
-        // Verify 0-ULP bit-for-bit parity between BM=64 (WM=4) and BM=128 (WM=8) on aligned (M=256)
-        // and unaligned edge (M=133, M=193) shapes at N=10240 (tiles_n=160, triggers BM=128).
-        const N: u32 = 10240;
-        const K: u32 = 256;
-        const ng64: u32 = K / 64;
-        const k_words: u32 = K / 8;
+        // Verify 0-ULP bit-for-bit parity between BM=64 (WM=4) and BM=128 (WM=8) AND independent
+        // host Q4-G64 INT8 reference on aligned (M=256, 64) and unaligned edge (M=133, 193) shapes
+        // at N=10240 (tiles_n=160, triggers BM=128).
+        const dw = try case.dims(.{ .N = 10240, .K = 256, .KW = 32, .NG = 4 });
+        const N: u32 = @intCast(dw.N);
+        const K: u32 = @intCast(dw.K);
 
-        const w_q = try arena.allocTensor(&.{ @intCast(N), @intCast(k_words) }, .uint32);
-        const scales = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
-        const biases = try arena.allocTensor(&.{ @intCast(N), @intCast(ng64) }, .bfloat16);
-
-        var rng: u64 = 0x22AA_9988_7766_5544;
-        for (w_q.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
-        for (scales.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.01, 0.25));
-        for (biases.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
+        var sc_rng = test_operands.Rng.init(0x22AA_9988_7766_5544);
+        const sc_host = try std.testing.allocator.alloc(u16, @intCast(dw.N * dw.NG));
+        defer std.testing.allocator.free(sc_host);
+        for (sc_host) |*v| v.* = qs.f32ToBf16(0.01 + (sc_rng.nextUnitF32() + 1.0) * 0.12);
+        const w_q = try case.input("w_q", .uint32, &.{ dw.N, dw.KW }, .{
+            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .w_q, .qmm_int_nax),
+        });
+        const scales = try case.input("scales", .bfloat16, &.{ dw.N, dw.NG }, .{
+            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .scales, .qmm_int_nax),
+            .set = .{ .literal_u16 = sc_host },
+        });
+        const biases = try case.input("biases", .bfloat16, &.{ dw.N, dw.NG }, .{
+            .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .biases, .qmm_int_nax),
+        });
+        const wq_s = try w_q.logical(u32);
+        const sc_s = try scales.logical(u16);
+        const bi_s = try biases.logical(u16);
 
         var bm64_cache = qs.PipelineCache.init(std.testing.allocator);
         defer bm64_cache.deinit();
@@ -429,22 +630,37 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
             math_mode,
         );
 
-        for ([_]u32{ 256, 133, 193, 64 }) |M| {
-            const x = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
-            const y64 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-            const y128 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-            const y_auto = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-            for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
-            @memset(y64.hostSlice(u16).?, 0x1234);
-            @memset(y128.hostSlice(u16).?, 0x5678);
-            @memset(y_auto.hostSlice(u16).?, 0x9abc);
-            const sb = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset, .int8_auto);
-            const scratch = try arena.allocTensor(&.{@intCast(@max(sb, 4096))}, .uint8);
+        const m_specs = [_]struct { m: u32, xn: []const u8, y64n: []const u8, y128n: []const u8, yan: []const u8, sn: []const u8 }{
+            .{ .m = 256, .xn = "x256", .y64n = "y64_256", .y128n = "y128_256", .yan = "ya_256", .sn = "sc256" },
+            .{ .m = 133, .xn = "x133", .y64n = "y64_133", .y128n = "y128_133", .yan = "ya_133", .sn = "sc133" },
+            .{ .m = 193, .xn = "x193", .y64n = "y64_193", .y128n = "y128_193", .yan = "ya_193", .sn = "sc193" },
+            .{ .m = 64, .xn = "x64", .y64n = "y64_64", .y128n = "y128_64", .yan = "ya_64", .sn = "sc64" },
+        };
+        for (m_specs) |ms| {
+            const M = ms.m;
+            if (M == K) {
+                _ = try case.dimsAllow(.{ .M = @as(i32, @intCast(M)), .K = dw.K }, .{ .equal = &.{.{ .M, .K }} });
+            } else {
+                _ = try case.dims(.{ .M = @as(i32, @intCast(M)), .K = dw.K });
+            }
+            const x = try case.input(ms.xn, .bfloat16, &.{ @intCast(M), dw.K }, .{
+                .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .x, .qmm_int_nax),
+            });
+            const y64 = try case.output(ms.y64n, .bfloat16, &.{ @intCast(M), dw.N }, .{
+                .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .y, .qmm_int_nax),
+            });
+            const y128 = try case.output(ms.y128n, .bfloat16, &.{ @intCast(M), dw.N }, .{
+                .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .y, .qmm_int_nax),
+            });
+            const sb = qs.mlx_nax_qmm.scratchBytesNeededWithMode(ctx.dev, M, N, K, 4, x.tensor.byte_offset, w_q.tensor.byte_offset, scales.tensor.byte_offset, .int8_auto);
+            const scratch = try case.scratch(ms.sn, .uint8, &.{@intCast(@max(sb, 4096))}, .{
+                .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .scratch, .qmm_int_nax),
+            });
 
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &bm64_cache, &enc, x, w_q, scales, biases, y64, M, N, K, scratch, .int8_bm64);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &bm64_cache, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y64.tensor, M, N, K, scratch.tensor, .int8_bm64);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -454,17 +670,31 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
                 const cache128 = if (M < 128) &bm128_lo_cache else &bm128_cache;
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, cache128, &enc, x, w_q, scales, biases, y128, M, N, K, scratch, .int8_bm128);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, cache128, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y128.tensor, M, N, K, scratch.tensor, .int8_bm128);
                 enc.end();
                 _ = try cb.commitAndWait();
                 try std.testing.expect(cache128.map.contains(bm128_key));
                 try std.testing.expect(!cache128.map.contains(bm64_key));
             }
+            try y64.expectSameAs(u16, y128);
+
+            // Independent host Q4-G64 INT8 reference + analytical floors over EVERY element (kills self-oracle mutants).
+            const ref_y = try std.testing.allocator.alloc(u16, M * N);
+            defer std.testing.allocator.free(ref_y);
+            const fl_y = try std.testing.allocator.alloc(f32, M * N);
+            defer std.testing.allocator.free(fl_y);
+            try hostRefQ4G64(std.testing.allocator, try x.logical(u16), wq_s, sc_s, bi_s, ref_y, fl_y, M, N, K, true);
+            try y64.expectBf16Floors(ref_y, fl_y, test_operands.BF16_2ULP_REL);
+            try y128.expectBf16Floors(ref_y, fl_y, test_operands.BF16_2ULP_REL);
+
             if (M == 256 or M == 64) {
+                const y_auto = try case.output(ms.yan, .bfloat16, &.{ @intCast(M), dw.N }, .{
+                    .layout = LS.fromContract(qs.mlx_nax_qmm.q4_g64_mlx_contract, .y, .qmm_int_nax),
+                });
                 const auto_cache = if (M >= 128) &auto_hi_cache else &auto_lo_cache;
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, auto_cache, &enc, x, w_q, scales, biases, y_auto, M, N, K, scratch, .int8_auto);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, auto_cache, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_auto.tensor, M, N, K, scratch.tensor, .int8_auto);
                 enc.end();
                 _ = try cb.commitAndWait();
                 if (M >= 128) {
@@ -474,10 +704,11 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
                     try std.testing.expect(auto_cache.map.contains(bm64_key));
                     try std.testing.expect(!auto_cache.map.contains(bm128_key));
                 }
-                try std.testing.expectEqualSlices(u16, y64.hostSlice(u16).?, y_auto.hostSlice(u16).?);
+                try y64.expectSameAs(u16, y_auto);
+                try y_auto.expectBf16Floors(ref_y, fl_y, test_operands.BF16_2ULP_REL);
             }
-            try std.testing.expectEqualSlices(u16, y64.hostSlice(u16).?, y128.hostSlice(u16).?);
         }
+        try case.finish();
     }
 
     // Verify TinyConstRing/MedConstRing/HostBox boundary payloads (256 B, 260 B, 4096 B, 4100 B)
@@ -524,128 +755,234 @@ test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determini
     defer ctx.deinit();
     try requireNax(ctx.dev.info, "Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA");
 
-    var arena = try ctx.createArena(64 * 1024 * 1024);
-    defer arena.deinit();
-
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3501 });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
     defer qs.types.setMathOrder(null);
 
     // 1. Q4-G64 NAX QMM (`qmm_nax_staged`, M=128, N=8192, K=256)
-    const M: u32 = 128;
-    const N: u32 = 8192;
-    const K: u32 = 256;
-    const x = try arena.allocTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
-    const w_q = try arena.allocTensor(&.{ @intCast(N), @intCast(K / 8) }, .uint32);
-    const scales = try arena.allocTensor(&.{ @intCast(N), @intCast(K / 64) }, .bfloat16);
-    const biases = try arena.allocTensor(&.{ @intCast(N), @intCast(K / 64) }, .bfloat16);
-    const y_mlx = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-    const y_fast1 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-    const y_fast2 = try arena.allocTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-
-    var rng: u64 = 0x23FF_1122_3344_5566;
-    for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-    for (w_q.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
-    for (scales.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.01, 0.25));
-    for (biases.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-    @memset(y_mlx.hostSlice(u16).?, 0x1111);
-    @memset(y_fast1.hostSlice(u16).?, 0x2222);
-    @memset(y_fast2.hostSlice(u16).?, 0x3333);
-
-    const sb = qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.byte_offset, w_q.byte_offset, scales.byte_offset);
-    const scratch = try arena.allocTensor(&.{@intCast(@max(sb, 4096))}, .uint8);
+    const dq = try case.dims(.{ .M = 128, .N = 8192, .K = 256, .KW = 32, .NG = 4 });
+    const M: u32 = @intCast(dq.M);
+    const N: u32 = @intCast(dq.N);
+    const K: u32 = @intCast(dq.K);
+    var qsc_rng = test_operands.Rng.init(0x23FF_1122_3344_5566);
+    const qsc_host = try std.testing.allocator.alloc(u16, @intCast(dq.N * dq.NG));
+    defer std.testing.allocator.free(qsc_host);
+    for (qsc_host) |*v| v.* = qs.f32ToBf16(0.01 + (qsc_rng.nextUnitF32() + 1.0) * 0.12);
+    const x = try case.input("q_x", .bfloat16, &.{ dq.M, dq.K }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .mlx_qmm),
+    });
+    const w_q = try case.input("q_wq", .uint32, &.{ dq.N, dq.KW }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .mlx_qmm),
+    });
+    const scales = try case.input("q_sc", .bfloat16, &.{ dq.N, dq.NG }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .mlx_qmm),
+        .set = .{ .literal_u16 = qsc_host },
+    });
+    const biases = try case.input("q_bi", .bfloat16, &.{ dq.N, dq.NG }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .mlx_qmm),
+    });
+    const y_mlx = try case.output("q_ymlx", .bfloat16, &.{ dq.M, dq.N }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm),
+    });
+    const y_fast1 = try case.output("q_yf1", .bfloat16, &.{ dq.M, dq.N }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm),
+    });
+    const y_fast2 = try case.output("q_yf2", .bfloat16, &.{ dq.M, dq.N }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm),
+    });
+    const sb = qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.tensor.byte_offset, w_q.tensor.byte_offset, scales.tensor.byte_offset);
+    const scratch = try case.scratch("q_scr", .uint8, &.{@intCast(@max(sb, 4096))}, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scratch, .mlx_qmm),
+    });
 
     qs.types.setMathOrder(.mlx);
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, y_mlx, scratch);
+        try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_mlx.tensor, scratch.tensor);
         enc.end();
         _ = try cb.commitAndWait();
     }
     qs.types.setMathOrder(.fast_lossless);
-    for ([_]qs.Tensor{ y_fast1, y_fast2 }) |yo| {
+    for ([_]*test_operands.Operand{ y_fast1, y_fast2 }) |yo| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x, w_q, scales, biases, yo, scratch);
+        try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, yo.tensor, scratch.tensor);
         enc.end();
         _ = try cb.commitAndWait();
     }
-    try std.testing.expectEqualSlices(u16, y_fast1.hostSlice(u16).?, y_fast2.hostSlice(u16).?);
-    for (y_mlx.hostSlice(u16).?, y_fast1.hostSlice(u16).?) |rb, fb| {
+    try y_fast1.expectSameAs(u16, y_fast2);
+    // Independent CPU reference + analytical floors over EVERY element (kills self-oracle scales + y_col * K_g -> scales).
+    const ref_qmm = try std.testing.allocator.alloc(u16, M * N);
+    defer std.testing.allocator.free(ref_qmm);
+    const fl_qmm = try std.testing.allocator.alloc(f32, M * N);
+    defer std.testing.allocator.free(fl_qmm);
+    try hostRefQ4G64(std.testing.allocator, try x.logical(u16), try w_q.logical(u32), try scales.logical(u16), try biases.logical(u16), ref_qmm, fl_qmm, M, N, K, false);
+    try y_mlx.expectBf16Floors(ref_qmm, fl_qmm, test_operands.BF16_2ULP_REL);
+    try y_fast1.expectBf16Floors(ref_qmm, fl_qmm, test_operands.BF16_2ULP_REL);
+    try y_fast2.expectBf16Floors(ref_qmm, fl_qmm, test_operands.BF16_2ULP_REL);
+    for (try y_mlx.logical(u16), try y_fast1.logical(u16)) |rb, fb| {
         const rv = qs.bf16ToF32(rb);
         const diff = @abs(rv - qs.bf16ToF32(fb));
         try std.testing.expect(diff <= @max(@as(f32, 0.125), 0.01 * @abs(rv)));
     }
 
-    // 2. BF16 NAX GEMM (`M=64, N=128, K=256`, `.fast` vs `.precise`)
-    const gx = try arena.allocTensor(&.{ 64, 256 }, .bfloat16);
-    const gw = try arena.allocTensor(&.{ 128, 256 }, .bfloat16);
-    const gy_mlx = try arena.allocTensor(&.{ 64, 128 }, .bfloat16);
-    const gy_f1 = try arena.allocTensor(&.{ 64, 128 }, .bfloat16);
-    const gy_f2 = try arena.allocTensor(&.{ 64, 128 }, .bfloat16);
-    for (gx.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    for (gw.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    @memset(gy_mlx.hostSlice(u16).?, 0x1111);
-    @memset(gy_f1.hostSlice(u16).?, 0x2222);
-    @memset(gy_f2.hostSlice(u16).?, 0x3333);
+    // 2. BF16 NAX GEMM (`M=64, N=128, K=256`, `.fast` vs `.precise` + independent CPU ref with dotFloor)
+    const dg = try case.dims(.{ .M = 64, .N = 128, .K = 256 });
+    const gx = try case.input("g_x", .bfloat16, &.{ dg.M, dg.K }, .{
+        .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_nax_mlx),
+    });
+    const gw = try case.input("g_w", .bfloat16, &.{ dg.N, dg.K }, .{
+        .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_nax_mlx),
+    });
+    const gy_mlx = try case.output("g_ymlx", .bfloat16, &.{ dg.M, dg.N }, .{
+        .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_nax_mlx),
+    });
+    const gy_f1 = try case.output("g_yf1", .bfloat16, &.{ dg.M, dg.N }, .{
+        .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_nax_mlx),
+    });
+    const gy_f2 = try case.output("g_yf2", .bfloat16, &.{ dg.M, dg.N }, .{
+        .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_nax_mlx),
+    });
     qs.types.setMathOrder(.mlx);
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, gx, gw, gy_mlx);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, gx.tensor, gw.tensor, gy_mlx.tensor);
         enc.end();
         _ = try cb.commitAndWait();
     }
     qs.types.setMathOrder(.fast_lossless);
-    for ([_]qs.Tensor{ gy_f1, gy_f2 }) |yo| {
+    for ([_]*test_operands.Operand{ gy_f1, gy_f2 }) |yo| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, gx, gw, yo);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, gx.tensor, gw.tensor, yo.tensor);
         enc.end();
         _ = try cb.commitAndWait();
     }
-    try std.testing.expectEqualSlices(u16, gy_f1.hostSlice(u16).?, gy_f2.hostSlice(u16).?);
-    for (gy_mlx.hostSlice(u16).?, gy_f1.hostSlice(u16).?) |rb, fb| {
+    try gy_f1.expectSameAs(u16, gy_f2);
+    const gx_l = try gx.logical(u16);
+    const gw_l = try gw.logical(u16);
+    const ref_gemm = try std.testing.allocator.alloc(u16, 64 * 128);
+    defer std.testing.allocator.free(ref_gemm);
+    const fl_gemm = try std.testing.allocator.alloc(f32, 64 * 128);
+    defer std.testing.allocator.free(fl_gemm);
+    for (0..64) |m| {
+        for (0..128) |n| {
+            var acc: f64 = 0.0;
+            var abs_sum: f64 = 0.0;
+            for (0..256) |k| {
+                const term = @as(f64, qs.bf16ToF32(gx_l[m * 256 + k])) * @as(f64, qs.bf16ToF32(gw_l[n * 256 + k]));
+                acc += term;
+                abs_sum += @abs(term);
+            }
+            ref_gemm[m * 128 + n] = qs.f32ToBf16(@floatCast(acc));
+            fl_gemm[m * 128 + n] = test_operands.dotFloor(256, abs_sum);
+        }
+    }
+    try gy_mlx.expectBf16Floors(ref_gemm, fl_gemm, test_operands.BF16_1ULP_REL);
+    try gy_f1.expectBf16Floors(ref_gemm, fl_gemm, test_operands.BF16_1ULP_REL);
+    try gy_f2.expectBf16Floors(ref_gemm, fl_gemm, test_operands.BF16_1ULP_REL);
+    for (try gy_mlx.logical(u16), try gy_f1.logical(u16)) |rb, fb| {
         const rv = qs.bf16ToF32(rb);
         const diff = @abs(rv - qs.bf16ToF32(fb));
         try std.testing.expect(diff <= @max(@as(f32, 0.125), 0.01 * @abs(rv)));
     }
 
-    // 3. Full NAX Flash SDPA (`B=1, HQ=4, HKV=2, SQ=64, SK=64, D=128` causal, `.fast` vs `.precise`)
-    const sq = try arena.allocTensor(&.{ 1, 4, 64, 128 }, .bfloat16);
-    const sk = try arena.allocTensor(&.{ 1, 2, 64, 128 }, .bfloat16);
-    const sv = try arena.allocTensor(&.{ 1, 2, 64, 128 }, .bfloat16);
-    const so_mlx = try arena.allocTensor(&.{ 1, 4, 64, 128 }, .bfloat16);
-    const so_f1 = try arena.allocTensor(&.{ 1, 4, 64, 128 }, .bfloat16);
-    const so_f2 = try arena.allocTensor(&.{ 1, 4, 64, 128 }, .bfloat16);
-    for (sq.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    for (sk.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    for (sv.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-    @memset(so_mlx.hostSlice(u16).?, 0x1111);
-    @memset(so_f1.hostSlice(u16).?, 0x2222);
-    @memset(so_f2.hostSlice(u16).?, 0x3333);
+    // 3. Full NAX Flash SDPA (`B=2, HQ=6, HKV=3, SQ=64, SK=72, D=128` causal, `.fast` vs `.precise` + CPU ref)
+    const ds = try case.dims(.{ .B = 2, .HQ = 6, .HKV = 3, .SQ = 64, .SK = 72, .D = 128 });
+    const sB: usize = @intCast(ds.B);
+    const sHQ: usize = @intCast(ds.HQ);
+    const sHKV: usize = @intCast(ds.HKV);
+    const sSQ: usize = @intCast(ds.SQ);
+    const sSK: usize = @intCast(ds.SK);
+    const sD: usize = @intCast(ds.D);
+    const sq = try case.input("s_q", .bfloat16, &.{ ds.B, ds.HQ, ds.SQ, ds.D }, .{
+        .layout = LS.fromContract(qs.mlx_nax_sdpa.full_sdpa_nax_contract, .q, .metal_nax),
+    });
+    const sk = try case.input("s_k", .bfloat16, &.{ ds.B, ds.HKV, ds.SK, ds.D }, .{
+        .layout = LS.fromContract(qs.mlx_nax_sdpa.full_sdpa_nax_contract, .k, .metal_nax),
+    });
+    const sv = try case.input("s_v", .bfloat16, &.{ ds.B, ds.HKV, ds.SK, ds.D }, .{
+        .layout = LS.fromContract(qs.mlx_nax_sdpa.full_sdpa_nax_contract, .v, .metal_nax),
+    });
+    const so_mlx = try case.output("s_omlx", .bfloat16, &.{ ds.B, ds.HQ, ds.SQ, ds.D }, .{
+        .layout = LS.fromContract(qs.mlx_nax_sdpa.full_sdpa_nax_contract, .o, .metal_nax),
+    });
+    const so_f1 = try case.output("s_of1", .bfloat16, &.{ ds.B, ds.HQ, ds.SQ, ds.D }, .{
+        .layout = LS.fromContract(qs.mlx_nax_sdpa.full_sdpa_nax_contract, .o, .metal_nax),
+    });
+    const so_f2 = try case.output("s_of2", .bfloat16, &.{ ds.B, ds.HQ, ds.SQ, ds.D }, .{
+        .layout = LS.fromContract(qs.mlx_nax_sdpa.full_sdpa_nax_contract, .o, .metal_nax),
+    });
     const sc: f32 = 1.0 / @sqrt(@as(f32, 128.0));
     qs.types.setMathOrder(.mlx);
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, sq, sk, sv, so_mlx, sc, true);
+        try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, sq.tensor, sk.tensor, sv.tensor, so_mlx.tensor, sc, true);
         enc.end();
         _ = try cb.commitAndWait();
     }
     qs.types.setMathOrder(.fast_lossless);
-    for ([_]qs.Tensor{ so_f1, so_f2 }) |yo| {
+    for ([_]*test_operands.Operand{ so_f1, so_f2 }) |yo| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, sq, sk, sv, yo, sc, true);
+        try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, sq.tensor, sk.tensor, sv.tensor, yo.tensor, sc, true);
         enc.end();
         _ = try cb.commitAndWait();
     }
-    try std.testing.expectEqualSlices(u16, so_f1.hostSlice(u16).?, so_f2.hostSlice(u16).?);
-    for (so_mlx.hostSlice(u16).?, so_f1.hostSlice(u16).?) |rb, fb| {
+    try so_f1.expectSameAs(u16, so_f2);
+
+    const sq_l = try sq.logical(u16);
+    const sk_l = try sk.logical(u16);
+    const sv_l = try sv.logical(u16);
+    const ref_sdpa = try std.testing.allocator.alloc(u16, sB * sHQ * sSQ * sD);
+    defer std.testing.allocator.free(ref_sdpa);
+    try qs.llm_ref.attention(sq_l, sk_l, sv_l, ref_sdpa, sB, sHQ, sHKV, sSQ, sSK, sD, .{
+        .scale = sc,
+        .causal = true,
+        .causal_offset = @intCast(sSK - sSQ),
+    });
+    const sdpa_floors = try std.testing.allocator.alloc(f32, sB * sHQ * sSQ * sD);
+    defer std.testing.allocator.free(sdpa_floors);
+    for (0..sB) |bi| {
+        for (0..sHQ) |hi| {
+            for (0..sSQ) |si| {
+                for (0..sD) |dd| {
+                    sdpa_floors[((bi * sHQ + hi) * sSQ + si) * sD + dd] = test_operands.denseAttentionFloor(
+                        sq_l,
+                        sk_l,
+                        sv_l,
+                        sHQ,
+                        sHKV,
+                        sSQ,
+                        sSK,
+                        sD,
+                        sc,
+                        true,
+                        sSK - sSQ,
+                        0,
+                        bi,
+                        hi,
+                        si,
+                        dd,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+    try so_mlx.expectBf16Floors(ref_sdpa, sdpa_floors, test_operands.BF16_2ULP_REL);
+    try so_f1.expectBf16Floors(ref_sdpa, sdpa_floors, test_operands.BF16_2ULP_REL);
+    try so_f2.expectBf16Floors(ref_sdpa, sdpa_floors, test_operands.BF16_2ULP_REL);
+    for (try so_mlx.logical(u16), try so_f1.logical(u16)) |rb, fb| {
         const rv = qs.bf16ToF32(rb);
         const diff = @abs(rv - qs.bf16ToF32(fb));
         try std.testing.expect(diff <= @max(@as(f32, 0.05), 0.01 * @abs(rv)));
     }
+    try case.finish();
 }
 
 test "gpu: D09 (#302) Apple M1-M4 never report supportsNax()" {

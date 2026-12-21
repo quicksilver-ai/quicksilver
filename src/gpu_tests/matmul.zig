@@ -7,121 +7,133 @@ const test_operands = @import("qs_test_operands");
 const kg_elem = @import("quickgroup_elem");
 const common = @import("common.zig");
 const handleMissingDevice = common.handleMissingDevice;
-const lcgNext = common.lcgNext;
 const randUniform = common.randUniform;
-const GuardedOutTensor = common.GuardedOutTensor;
 
 test "gpu: bf16GemmNt (DFlash2 conv shape M=12, K=2048, N=512) & determinism" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(32 * 1024 * 1024);
-    defer arena.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x55aa_1234 });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
 
-    const M: i32 = 12;
-    const K: i32 = 2048;
-    const N: i32 = 512;
+    const d = try case.dims(.{ .M = 12, .K = 2048, .N = 512 });
+    const M: usize = @intCast(d.M);
+    const K: usize = @intCast(d.K);
+    const N: usize = @intCast(d.N);
 
-    const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
-    const w = try arena.allocTensor(&.{ N, K }, .bfloat16);
-    const y1 = try arena.allocTensor(&.{ M, N }, .bfloat16);
-    const y2 = try arena.allocTensor(&.{ M, N }, .bfloat16);
-
-    var rng: u64 = 0x55aa_1234_9988_7766;
-    for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
-    for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
+    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
+    const w = try case.input("w", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
+    const y1 = try case.output("y1", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+    const y2 = try case.output("y2", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
 
     inline for (.{ y1, y2 }) |dst| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x, w, dst);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor);
         enc.end();
         _ = try cb.commitAndWait();
     }
 
-    const xs = x.hostSlice(u16).?;
-    const ws = w.hostSlice(u16).?;
-    const y1s = y1.hostSlice(u16).?;
-    const y2s = y2.hostSlice(u16).?;
-    try std.testing.expectEqualSlices(u16, y1s, y2s);
+    try y1.expectSameAs(u16, y2);
 
-    var max_err: f32 = 0.0;
-    for (0..@intCast(M)) |m| {
-        for (0..@intCast(N)) |n| {
+    const xs = try x.logical(u16);
+    const ws = try w.logical(u16);
+    const want = try std.testing.allocator.alloc(u16, M * N);
+    defer std.testing.allocator.free(want);
+    const fl = try std.testing.allocator.alloc(f32, M * N);
+    defer std.testing.allocator.free(fl);
+
+    for (0..M) |m| {
+        for (0..N) |n| {
             var acc: f64 = 0.0;
-            for (0..@intCast(K)) |k| {
-                acc += @as(f64, qs.bf16ToF32(xs[m * @as(usize, @intCast(K)) + k])) *
-                    @as(f64, qs.bf16ToF32(ws[n * @as(usize, @intCast(K)) + k]));
+            var abs_sum: f64 = 0.0;
+            for (0..K) |k| {
+                const term = @as(f64, qs.bf16ToF32(xs[m * K + k])) *
+                    @as(f64, qs.bf16ToF32(ws[n * K + k]));
+                acc += term;
+                abs_sum += @abs(term);
             }
-            const ref = qs.bf16ToF32(qs.f32ToBf16(@floatCast(acc)));
-            const got = qs.bf16ToF32(y1s[m * @as(usize, @intCast(N)) + n]);
-            max_err = @max(max_err, @abs(ref - got));
+            want[m * N + n] = qs.f32ToBf16(@floatCast(acc));
+            fl[m * N + n] = test_operands.dotFloor(K, abs_sum);
         }
     }
-    try std.testing.expect(max_err <= 0.05);
+    try y1.expectBf16Floors(want, fl, test_operands.BF16_1ULP_REL);
+    try y2.expectBf16Floors(want, fl, test_operands.BF16_1ULP_REL);
+    try case.finish();
 }
 
 test "gpu: q4G64Gemm (DFlash2 affine Q4-G64) exact parity & strict M=1 vs M=12 0-ULP row invariance" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(32 * 1024 * 1024);
-    defer arena.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xfeed_face });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
 
-    const M: i32 = 12;
-    const K: i32 = 256;
-    const N: i32 = 64;
-    const NG64: i32 = K / 64;
+    const d = try case.dimsAllow(.{ .M = 12, .M1 = 1, .K = 256, .KW = 32, .N = 64, .NG64 = 4 }, .{ .one = &.{.M1} });
+    const M: usize = @intCast(d.M);
+    const K: usize = @intCast(d.K);
+    const N: usize = @intCast(d.N);
+    const NG64: usize = @intCast(d.NG64);
 
-    const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
-    const wq = try arena.allocTensor(&.{ N, K / 8 }, .uint32);
-    const sc = try arena.allocTensor(&.{ N, NG64 }, .bfloat16);
-    const bi = try arena.allocTensor(&.{ N, NG64 }, .bfloat16);
-    const y_batch = try arena.allocTensor(&.{ M, N }, .bfloat16);
-    const y_solo = try arena.allocTensor(&.{ 1, N }, .bfloat16);
+    var sc_rng = test_operands.Rng.init(0xfeed_0001);
+    const sc_host = try std.testing.allocator.alloc(u16, N * NG64);
+    defer std.testing.allocator.free(sc_host);
+    for (sc_host) |*v| v.* = qs.f32ToBf16(0.01 + (sc_rng.nextUnitF32() + 1.0) * 0.02);
 
-    var rng: u64 = 0xfeed_face_cafebabe;
-    for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-    for (wq.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
-    for (sc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.01, 0.05));
-    for (bi.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.3, 0.3));
+    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .fast_bm4) });
+    const wq = try case.input("wq", .uint32, &.{ d.N, d.KW }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .fast_bm4) });
+    const sc = try case.input("sc", .bfloat16, &.{ d.N, d.NG64 }, .{
+        .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .fast_bm4),
+        .set = .{ .literal_u16 = sc_host },
+    });
+    const bi = try case.input("bi", .bfloat16, &.{ d.N, d.NG64 }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .fast_bm4) });
+    const y_batch = try case.output("y_batch", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_bm4) });
+    const y_solo = try case.output("y_solo", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_base) });
 
-    const x_row5 = try x.sliceDim0(5, 1);
+    const x_row5 = try x.tensor.sliceDim0(5, 1);
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x, wq, sc, bi, y_batch);
-    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_row5, wq, sc, bi, y_solo);
+    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, y_batch.tensor);
+    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_row5, wq.tensor, sc.tensor, bi.tensor, y_solo.tensor);
     enc.end();
     _ = try cb.commitAndWait();
 
     // Row 5 of M=12 MUST be 0-ULP bit-for-bit identical to solo M=1!
-    const yb = y_batch.hostSlice(u16).?;
-    const ys = y_solo.hostSlice(u16).?;
-    const n_u: usize = @intCast(N);
-    try std.testing.expectEqualSlices(u16, yb[5 * n_u .. 6 * n_u], ys[0..n_u]);
+    const yb = try y_batch.logical(u16);
+    const ys = try y_solo.logical(u16);
+    try std.testing.expectEqualSlices(u16, yb[5 * N .. 6 * N], ys[0..N]);
 
-    // Check numerical accuracy vs CPU FP64 dequant reference.
-    const xs = x.hostSlice(u16).?;
-    const wqs = wq.hostSlice(u32).?;
-    const scs = sc.hostSlice(u16).?;
-    const bis = bi.hostSlice(u16).?;
-    var max_err: f32 = 0.0;
-    for (0..@intCast(M)) |m| {
-        for (0..n_u) |n| {
+    // Check numerical accuracy vs CPU FP64 dequant reference with analytical Higham floors.
+    const xs = try x.logical(u16);
+    const wqs = try wq.logical(u32);
+    const scs = try sc.logical(u16);
+    const bis = try bi.logical(u16);
+    const want = try std.testing.allocator.alloc(u16, M * N);
+    defer std.testing.allocator.free(want);
+    const fl = try std.testing.allocator.alloc(f32, M * N);
+    defer std.testing.allocator.free(fl);
+    for (0..M) |m| {
+        for (0..N) |n| {
             var acc: f64 = 0.0;
-            for (0..@intCast(K)) |k| {
-                const word = wqs[n * @as(usize, @intCast(K / 8)) + (k / 8)];
+            var abs_sum: f64 = 0.0;
+            for (0..K) |k| {
+                const word = wqs[n * (K / 8) + (k / 8)];
                 const nib: f64 = @floatFromInt((word >> @intCast((k % 8) * 4)) & 0xf);
                 const g = k / 64;
-                const s: f64 = qs.bf16ToF32(scs[n * @as(usize, @intCast(NG64)) + g]);
-                const b: f64 = qs.bf16ToF32(bis[n * @as(usize, @intCast(NG64)) + g]);
-                const wv = nib * s + b;
-                acc += @as(f64, qs.bf16ToF32(xs[m * @as(usize, @intCast(K)) + k])) * wv;
+                const s: f64 = qs.bf16ToF32(scs[n * NG64 + g]);
+                const b: f64 = qs.bf16ToF32(bis[n * NG64 + g]);
+                const term = @as(f64, qs.bf16ToF32(xs[m * K + k])) * (nib * s + b);
+                acc += term;
+                abs_sum += @abs(term);
             }
-            const got = qs.bf16ToF32(yb[m * n_u + n]);
-            max_err = @max(max_err, @abs(@as(f32, @floatCast(acc)) - got));
+            want[m * N + n] = qs.f32ToBf16(@floatCast(acc));
+            fl[m * N + n] = test_operands.dotFloor(K, abs_sum);
         }
     }
-    try std.testing.expect(max_err <= 0.1);
+    try y_batch.expectBf16Floors(want, fl, test_operands.BF16_1ULP_REL);
+    try y_solo.expectBf16Floors(want[5 * N .. 6 * N], fl[5 * N .. 6 * N], test_operands.BF16_1ULP_REL);
+    try case.finish();
 }
 
 fn bf16Ordered(bits: u16) i32 {
@@ -138,41 +150,48 @@ fn bf16UlpDiff(a: u16, b: u16) u32 {
 test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & strict M=1/4/7/8 0-ULP row invariance" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(32 * 1024 * 1024);
-    defer arena.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x2222_cafe });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
 
-    const M: i32 = 8;
-    const K: i32 = 256;
-    const N: i32 = 83; // non-multiple of 16 and 32 -> exercises partial tiles on both BM=4 and BM=8
-    const NG64: i32 = K / 64;
-    const n_u: usize = @intCast(N);
+    // N=83 (non-multiple of 16 and 32) exercises partial tiles on both BM=4 and BM=8.
+    const d = try case.dimsAllow(
+        .{ .M = 8, .M7 = 7, .M4 = 4, .M1 = 1, .K = 256, .KW = 16, .N = 83, .NG64 = 4 },
+        .{ .one = &.{.M1}, .equal = &.{.{ .M4, .NG64 }} },
+    );
+    const M: usize = @intCast(d.M);
+    const K: usize = @intCast(d.K);
+    const N: usize = @intCast(d.N);
+    const NG64: usize = @intCast(d.NG64);
 
-    const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
-    const wq = try arena.allocTensor(&.{ N, K / 16 }, .uint32);
-    const sc = try arena.allocTensor(&.{ N, NG64 }, .bfloat16);
-    const bi = try arena.allocTensor(&.{ N, NG64 }, .bfloat16);
+    var sc_rng = test_operands.Rng.init(0x2222_0001);
+    const sc_host = try std.testing.allocator.alloc(u16, N * NG64);
+    defer std.testing.allocator.free(sc_host);
+    for (sc_host) |*v| v.* = qs.f32ToBf16(0.02 + (sc_rng.nextUnitF32() + 1.0) * 0.03);
 
-    const y_m8 = try arena.allocTensor(&.{ 8, N }, .bfloat16);
-    const y_m7 = try arena.allocTensor(&.{ 7, N }, .bfloat16);
-    const y_m4 = try arena.allocTensor(&.{ 4, N }, .bfloat16);
-    const y_r0 = try arena.allocTensor(&.{ 1, N }, .bfloat16);
-    const y_r3 = try arena.allocTensor(&.{ 1, N }, .bfloat16);
-    const y_r6 = try arena.allocTensor(&.{ 1, N }, .bfloat16);
-    const y_r7 = try arena.allocTensor(&.{ 1, N }, .bfloat16);
-    const y_gen = try arena.allocTensor(&.{ M, N }, .bfloat16);
+    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .x, .fast_bm4) });
+    const wq = try case.input("wq", .uint32, &.{ d.N, d.KW }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .w_q, .fast_bm4) });
+    const sc = try case.input("sc", .bfloat16, &.{ d.N, d.NG64 }, .{
+        .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .scales, .fast_bm4),
+        .set = .{ .literal_u16 = sc_host },
+    });
+    const bi = try case.input("bi", .bfloat16, &.{ d.N, d.NG64 }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .biases, .fast_bm4) });
 
-    var rng: u64 = 0x2222_cafe_beef_9911;
-    for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-    for (wq.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
-    for (sc.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.02, 0.08));
-    for (bi.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.3, 0.3));
+    const y_m8 = try case.output("y_m8", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_m7 = try case.output("y_m7", .bfloat16, &.{ d.M7, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_m4 = try case.output("y_m4", .bfloat16, &.{ d.M4, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_r0 = try case.output("y_r0", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_r3 = try case.output("y_r3", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_r6 = try case.output("y_r6", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_r7 = try case.output("y_r7", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+    const y_gen = try case.output("y_gen", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
 
-    const x_m7 = try x.sliceDim0(0, 7);
-    const x_m4 = try x.sliceDim0(0, 4);
-    const x_r0 = try x.sliceDim0(0, 1);
-    const x_r3 = try x.sliceDim0(3, 1);
-    const x_r6 = try x.sliceDim0(6, 1);
-    const x_r7 = try x.sliceDim0(7, 1);
+    const x_m7 = try x.tensor.sliceDim0(0, 7);
+    const x_m4 = try x.tensor.sliceDim0(0, 4);
+    const x_r0 = try x.tensor.sliceDim0(0, 1);
+    const x_r3 = try x.tensor.sliceDim0(3, 1);
+    const x_r6 = try x.tensor.sliceDim0(6, 1);
+    const x_r7 = try x.tensor.sliceDim0(7, 1);
 
     const QsGatherMmParams = extern struct {
         M: u32,
@@ -210,191 +229,209 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x, wq, sc, bi, y_m8);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m7, wq, sc, bi, y_m7);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m4, wq, sc, bi, y_m4);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r0, wq, sc, bi, y_r0);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r3, wq, sc, bi, y_r3);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r6, wq, sc, bi, y_r6);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r7, wq, sc, bi, y_r7);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, y_m8.tensor);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m7, wq.tensor, sc.tensor, bi.tensor, y_m7.tensor);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m4, wq.tensor, sc.tensor, bi.tensor, y_m4.tensor);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r0, wq.tensor, sc.tensor, bi.tensor, y_r0.tensor);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r3, wq.tensor, sc.tensor, bi.tensor, y_r3.tensor);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r6, wq.tensor, sc.tensor, bi.tensor, y_r6.tensor);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r7, wq.tensor, sc.tensor, bi.tensor, y_r7.tensor);
 
     const tt = qs.op_contract.mintTestTicket();
     try enc.bindPipeline(tt, gen_pso);
-    try enc.setTensorReadOnly(x, 0);
-    try enc.setTensorReadOnly(wq, 1);
-    try enc.setTensorReadOnly(sc, 2);
-    try enc.setTensorReadOnly(bi, 3);
-    try enc.setTensor(y_gen, 4);
+    try enc.setTensorReadOnly(x.tensor, 0);
+    try enc.setTensorReadOnly(wq.tensor, 1);
+    try enc.setTensorReadOnly(sc.tensor, 2);
+    try enc.setTensorReadOnly(bi.tensor, 3);
+    try enc.setTensor(y_gen.tensor, 4);
     try enc.setValue(QsGatherMmParams, &gen_params, 5);
     try enc.launchThreadgroups(tt, .{ @intCast(M), (@as(u32, @intCast(N)) + 7) / 8, 1 }, .{ 64, 1, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
     // Strict 0-ULP bit-for-bit row invariance across M=1, M=4 (BM=4), M=7 (BM=8 partial), M=8 (BM=8 full).
-    const ym8 = y_m8.hostSlice(u16).?;
-    const ym7 = y_m7.hostSlice(u16).?;
-    const ym4 = y_m4.hostSlice(u16).?;
-    try std.testing.expectEqualSlices(u16, ym8[0 .. 7 * n_u], ym7[0 .. 7 * n_u]);
-    try std.testing.expectEqualSlices(u16, ym8[0 .. 4 * n_u], ym4[0 .. 4 * n_u]);
-    try std.testing.expectEqualSlices(u16, ym8[0 * n_u .. 1 * n_u], y_r0.hostSlice(u16).?[0..n_u]);
-    try std.testing.expectEqualSlices(u16, ym8[3 * n_u .. 4 * n_u], y_r3.hostSlice(u16).?[0..n_u]);
-    try std.testing.expectEqualSlices(u16, ym8[6 * n_u .. 7 * n_u], y_r6.hostSlice(u16).?[0..n_u]);
-    try std.testing.expectEqualSlices(u16, ym8[7 * n_u .. 8 * n_u], y_r7.hostSlice(u16).?[0..n_u]);
+    const ym8 = try y_m8.logical(u16);
+    const ym7 = try y_m7.logical(u16);
+    const ym4 = try y_m4.logical(u16);
+    try std.testing.expectEqualSlices(u16, ym8[0 .. 7 * N], ym7[0 .. 7 * N]);
+    try std.testing.expectEqualSlices(u16, ym8[0 .. 4 * N], ym4[0 .. 4 * N]);
+    try std.testing.expectEqualSlices(u16, ym8[0 * N .. 1 * N], (try y_r0.logical(u16))[0..N]);
+    try std.testing.expectEqualSlices(u16, ym8[3 * N .. 4 * N], (try y_r3.logical(u16))[0..N]);
+    try std.testing.expectEqualSlices(u16, ym8[6 * N .. 7 * N], (try y_r6.logical(u16))[0..N]);
+    try std.testing.expectEqualSlices(u16, ym8[7 * N .. 8 * N], (try y_r7.logical(u16))[0..N]);
 
-    // Parity vs qs_qmm_affine_gen_bf16 (within 1 ULP BF16 for non-cancelling values & tiny abs error)
-    // and vs CPU FP64 dequant reference.
-    const yg = y_gen.hostSlice(u16).?;
-    const xs = x.hostSlice(u16).?;
-    const wqs = wq.hostSlice(u32).?;
-    const scs = sc.hostSlice(u16).?;
-    const bis = bi.hostSlice(u16).?;
-    var max_err_fp64: f32 = 0.0;
-    var max_err_gen: f32 = 0.0;
-    for (0..@intCast(M)) |m| {
-        for (0..n_u) |n| {
+    // Parity vs qs_qmm_affine_gen_bf16 and vs CPU FP64 dequant reference with analytical floors.
+    const yg = try y_gen.logical(u16);
+    const xs = try x.logical(u16);
+    const wqs = try wq.logical(u32);
+    const scs = try sc.logical(u16);
+    const bis = try bi.logical(u16);
+    const want = try std.testing.allocator.alloc(u16, M * N);
+    defer std.testing.allocator.free(want);
+    const fl = try std.testing.allocator.alloc(f32, M * N);
+    defer std.testing.allocator.free(fl);
+    for (0..M) |m| {
+        for (0..N) |n| {
             var acc: f64 = 0.0;
-            for (0..@intCast(K)) |k| {
-                const word = wqs[n * @as(usize, @intCast(K / 16)) + (k / 16)];
+            var abs_sum: f64 = 0.0;
+            for (0..K) |k| {
+                const word = wqs[n * (K / 16) + (k / 16)];
                 const q: f64 = @floatFromInt((word >> @intCast((k % 16) * 2)) & 0x3);
                 const g = k / 64;
-                const s_val: f64 = qs.bf16ToF32(scs[n * @as(usize, @intCast(NG64)) + g]);
-                const b_val: f64 = qs.bf16ToF32(bis[n * @as(usize, @intCast(NG64)) + g]);
-                acc += @as(f64, qs.bf16ToF32(xs[m * @as(usize, @intCast(K)) + k])) * (q * s_val + b_val);
+                const s_val: f64 = qs.bf16ToF32(scs[n * NG64 + g]);
+                const b_val: f64 = qs.bf16ToF32(bis[n * NG64 + g]);
+                const term = @as(f64, qs.bf16ToF32(xs[m * K + k])) * (q * s_val + b_val);
+                acc += term;
+                abs_sum += @abs(term);
             }
-            const got_u16 = ym8[m * n_u + n];
-            const gen_u16 = yg[m * n_u + n];
-            const got = qs.bf16ToF32(got_u16);
-            const gen_f = qs.bf16ToF32(gen_u16);
-            max_err_fp64 = @max(max_err_fp64, @abs(@as(f32, @floatCast(acc)) - got));
-            max_err_gen = @max(max_err_gen, @abs(gen_f - got));
-            if (@abs(gen_f) >= 0.01) {
+            want[m * N + n] = qs.f32ToBf16(@floatCast(acc));
+            fl[m * N + n] = test_operands.dotFloor(K, abs_sum);
+            const got_u16 = ym8[m * N + n];
+            const gen_u16 = yg[m * N + n];
+            if (@abs(qs.bf16ToF32(gen_u16)) >= fl[m * N + n]) {
                 try std.testing.expect(bf16UlpDiff(got_u16, gen_u16) <= 1);
             }
         }
     }
-    try std.testing.expect(max_err_fp64 <= 0.05);
-    try std.testing.expect(max_err_gen <= 0.02);
+    try y_m8.expectBf16Floors(want, fl, test_operands.BF16_1ULP_REL);
+    try y_m7.expectBf16Floors(want[0 .. 7 * N], fl[0 .. 7 * N], test_operands.BF16_1ULP_REL);
+    try y_m4.expectBf16Floors(want[0 .. 4 * N], fl[0 .. 4 * N], test_operands.BF16_1ULP_REL);
+    try y_r0.expectBf16Floors(want[0 * N .. 1 * N], fl[0 * N .. 1 * N], test_operands.BF16_1ULP_REL);
+    try y_r3.expectBf16Floors(want[3 * N .. 4 * N], fl[3 * N .. 4 * N], test_operands.BF16_1ULP_REL);
+    try y_r6.expectBf16Floors(want[6 * N .. 7 * N], fl[6 * N .. 7 * N], test_operands.BF16_1ULP_REL);
+    try y_r7.expectBf16Floors(want[7 * N .. 8 * N], fl[7 * N .. 8 * N], test_operands.BF16_1ULP_REL);
+    try y_gen.expectBf16Floors(want, fl, test_operands.BF16_1ULP_REL);
 
     // Verify `mlx_quantized_matmul` with group_size=64, bits=2 routes to `q2G64Gemm` 0-ULP identically.
     const m_api = qs.mlx;
     const s = m_api.mlx_default_gpu_stream_new();
-    const x_sh = [_]c_int{ M, K };
-    const w_sh = [_]c_int{ N, K / 16 };
-    const sb_sh = [_]c_int{ N, NG64 };
-    const ax = m_api.mlx_array_new_data(@ptrCast(xs.ptr), &x_sh, 2, .bfloat16);
-    defer _ = m_api.mlx_array_free(ax);
-    const aw = m_api.mlx_array_new_data(@ptrCast(wqs.ptr), &w_sh, 2, .uint32);
-    defer _ = m_api.mlx_array_free(aw);
-    const asc = m_api.mlx_array_new_data(@ptrCast(scs.ptr), &sb_sh, 2, .bfloat16);
-    defer _ = m_api.mlx_array_free(asc);
-    const abi = m_api.mlx_array_new_data(@ptrCast(bis.ptr), &sb_sh, 2, .bfloat16);
-    defer _ = m_api.mlx_array_free(abi);
+    defer _ = m_api.mlx_stream_free(s);
+    const ax = try case.mlxInput("ax", .bfloat16, &.{ d.M, d.K }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = xs } });
+    const aw = try case.mlxInput("aw", .uint32, &.{ d.N, d.KW }, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = wqs } });
+    const asc = try case.mlxInput("asc", .bfloat16, &.{ d.N, d.NG64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = scs } });
+    const abi = try case.mlxInput("abi", .bfloat16, &.{ d.N, d.NG64 }, .{ .layout = .packed_no_contract, .set = .{ .literal_u16 = bis } });
     var aout = m_api.mlx_array_new();
     defer _ = m_api.mlx_array_free(aout);
     try std.testing.expectEqual(
         @as(c_int, 0),
-        m_api.mlx_quantized_matmul(&aout, ax, aw, asc, abi, true, m_api.mlx_optional_int.some(64), m_api.mlx_optional_int.some(2), "affine", s),
+        m_api.mlx_quantized_matmul(&aout, ax.mlx_arr.?, aw.mlx_arr.?, asc.mlx_arr.?, abi.mlx_arr.?, true, m_api.mlx_optional_int.some(64), m_api.mlx_optional_int.some(2), "affine", s),
     );
-    const mlx_out = m_api.mlx_array_data_bfloat16(aout).?[0 .. @as(usize, @intCast(M)) * n_u];
-    try std.testing.expectEqualSlices(u16, ym8[0 .. @as(usize, @intCast(M)) * n_u], mlx_out);
+    const mlx_out = m_api.mlx_array_data_bfloat16(aout).?[0 .. M * N];
+    try std.testing.expectEqualSlices(u16, ym8[0 .. M * N], mlx_out);
+    try case.finish();
 }
 
 test "gpu: bf16GemmNt & bf16GemmNn BM=8 exact parity & strict M=1 vs M=5 vs M=8 0-ULP row invariance" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(32 * 1024 * 1024);
-    defer arena.deinit();
+    const LS = test_operands.LayoutSpec;
 
     // Test both K=256 (K%64==0, 4x-unrolled NN) and K=40 (K%8==0, K%64!=0) with non-multiple-of-8 N=37.
     inline for (.{ 256, 40 }) |K_val| {
-        const M: i32 = 8;
-        const K: i32 = K_val;
-        const N: i32 = 37;
-        const n_u: usize = @intCast(N);
-        const k_u: usize = @intCast(K);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x7711_aa22 ^ @as(u64, @intCast(K_val)) });
+        defer case.deinit();
 
-        const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
-        const w_nt = try arena.allocTensor(&.{ N, K }, .bfloat16);
-        const w_nn = try arena.allocTensor(&.{ K, N }, .bfloat16);
+        const d = try case.dimsAllow(.{ .M = 8, .M5 = 5, .M1 = 1, .K = K_val, .N = 37 }, .{ .one = &.{.M1} });
+        const M: usize = @intCast(d.M);
+        const K: usize = @intCast(d.K);
+        const N: usize = @intCast(d.N);
 
-        var rng: u64 = 0x7711_aa22_cc33_ee44 ^ @as(u64, @intCast(K_val));
-        for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.35, 0.35));
-        for (w_nt.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.35, 0.35));
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
+        const w_nt = try case.input("w_nt", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
+        const w_nt_s = try w_nt.logical(u16);
+        const w_nn_host = try std.testing.allocator.alloc(u16, K * N);
+        defer std.testing.allocator.free(w_nn_host);
         // Mirror w_nn[k, n] = w_nt[n, k] so NT and NN compute the same mathematical matrix product.
-        const w_nt_s = w_nt.hostSlice(u16).?;
-        const w_nn_s = w_nn.hostSlice(u16).?;
-        for (0..k_u) |k| {
-            for (0..n_u) |n| {
-                w_nn_s[k * n_u + n] = w_nt_s[n * k_u + k];
+        for (0..K) |k| {
+            for (0..N) |n| {
+                w_nn_host[k * N + n] = w_nt_s[n * K + k];
             }
         }
+        const w_nn = try case.input("w_nn", .bfloat16, &.{ d.K, d.N }, .{
+            .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .fast_bm8),
+            .set = .{ .literal_u16 = w_nn_host },
+        });
 
-        const x_m5 = try x.sliceDim0(0, 5);
-        const x_r0 = try x.sliceDim0(0, 1);
-        const x_r4 = try x.sliceDim0(4, 1);
-        const x_r7 = try x.sliceDim0(7, 1);
+        const x_m5 = try x.tensor.sliceDim0(0, 5);
+        const x_r0 = try x.tensor.sliceDim0(0, 1);
+        const x_r4 = try x.tensor.sliceDim0(4, 1);
+        const x_r7 = try x.tensor.sliceDim0(7, 1);
 
-        const y_nt_m8 = try arena.allocTensor(&.{ 8, N }, .bfloat16);
-        const y_nt_m5 = try arena.allocTensor(&.{ 5, N }, .bfloat16);
-        const y_nt_r0 = try arena.allocTensor(&.{ 1, N }, .bfloat16);
-        const y_nt_r4 = try arena.allocTensor(&.{ 1, N }, .bfloat16);
-        const y_nt_r7 = try arena.allocTensor(&.{ 1, N }, .bfloat16);
+        const y_nt_m8 = try case.output("y_nt_m8", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_nt_m5 = try case.output("y_nt_m5", .bfloat16, &.{ d.M5, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_nt_r0 = try case.output("y_nt_r0", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_nt_r4 = try case.output("y_nt_r4", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_nt_r7 = try case.output("y_nt_r7", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
 
-        const y_nn_m8 = try arena.allocTensor(&.{ 8, N }, .bfloat16);
-        const y_nn_m5 = try arena.allocTensor(&.{ 5, N }, .bfloat16);
-        const y_nn_r0 = try arena.allocTensor(&.{ 1, N }, .bfloat16);
-        const y_nn_r4 = try arena.allocTensor(&.{ 1, N }, .bfloat16);
-        const y_nn_r7 = try arena.allocTensor(&.{ 1, N }, .bfloat16);
+        const y_nn_m8 = try case.output("y_nn_m8", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_nn_m5 = try case.output("y_nn_m5", .bfloat16, &.{ d.M5, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_nn_r0 = try case.output("y_nn_r0", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_nn_r4 = try case.output("y_nn_r4", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_nn_r7 = try case.output("y_nn_r7", .bfloat16, &.{ d.M1, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x, w_nt, y_nt_m8);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nt, y_nt_m5);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nt, y_nt_r0);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nt, y_nt_r4);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nt, y_nt_r7);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_nt.tensor, y_nt_m8.tensor);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nt.tensor, y_nt_m5.tensor);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nt.tensor, y_nt_r0.tensor);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nt.tensor, y_nt_r4.tensor);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nt.tensor, y_nt_r7.tensor);
 
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x, w_nn, y_nn_m8);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nn, y_nn_m5);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nn, y_nn_r0);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nn, y_nn_r4);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nn, y_nn_r7);
+        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_nn.tensor, y_nn_m8.tensor);
+        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nn.tensor, y_nn_m5.tensor);
+        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nn.tensor, y_nn_r0.tensor);
+        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nn.tensor, y_nn_r4.tensor);
+        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nn.tensor, y_nn_r7.tensor);
         enc.end();
         _ = try cb.commitAndWait();
 
         // Exact 0-ULP bit-for-bit row invariance across M=1, M=5, M=8 for BOTH NT and NN!
-        const nt8 = y_nt_m8.hostSlice(u16).?;
-        const nt5 = y_nt_m5.hostSlice(u16).?;
-        try std.testing.expectEqualSlices(u16, nt8[0 .. 5 * n_u], nt5[0 .. 5 * n_u]);
-        try std.testing.expectEqualSlices(u16, nt8[0 * n_u .. 1 * n_u], y_nt_r0.hostSlice(u16).?[0..n_u]);
-        try std.testing.expectEqualSlices(u16, nt8[4 * n_u .. 5 * n_u], y_nt_r4.hostSlice(u16).?[0..n_u]);
-        try std.testing.expectEqualSlices(u16, nt8[7 * n_u .. 8 * n_u], y_nt_r7.hostSlice(u16).?[0..n_u]);
+        const nt8 = try y_nt_m8.logical(u16);
+        const nt5 = try y_nt_m5.logical(u16);
+        try std.testing.expectEqualSlices(u16, nt8[0 .. 5 * N], nt5[0 .. 5 * N]);
+        try std.testing.expectEqualSlices(u16, nt8[0 * N .. 1 * N], (try y_nt_r0.logical(u16))[0..N]);
+        try std.testing.expectEqualSlices(u16, nt8[4 * N .. 5 * N], (try y_nt_r4.logical(u16))[0..N]);
+        try std.testing.expectEqualSlices(u16, nt8[7 * N .. 8 * N], (try y_nt_r7.logical(u16))[0..N]);
 
-        const nn8 = y_nn_m8.hostSlice(u16).?;
-        const nn5 = y_nn_m5.hostSlice(u16).?;
-        try std.testing.expectEqualSlices(u16, nn8[0 .. 5 * n_u], nn5[0 .. 5 * n_u]);
-        try std.testing.expectEqualSlices(u16, nn8[0 * n_u .. 1 * n_u], y_nn_r0.hostSlice(u16).?[0..n_u]);
-        try std.testing.expectEqualSlices(u16, nn8[4 * n_u .. 5 * n_u], y_nn_r4.hostSlice(u16).?[0..n_u]);
-        try std.testing.expectEqualSlices(u16, nn8[7 * n_u .. 8 * n_u], y_nn_r7.hostSlice(u16).?[0..n_u]);
+        const nn8 = try y_nn_m8.logical(u16);
+        const nn5 = try y_nn_m5.logical(u16);
+        try std.testing.expectEqualSlices(u16, nn8[0 .. 5 * N], nn5[0 .. 5 * N]);
+        try std.testing.expectEqualSlices(u16, nn8[0 * N .. 1 * N], (try y_nn_r0.logical(u16))[0..N]);
+        try std.testing.expectEqualSlices(u16, nn8[4 * N .. 5 * N], (try y_nn_r4.logical(u16))[0..N]);
+        try std.testing.expectEqualSlices(u16, nn8[7 * N .. 8 * N], (try y_nn_r7.logical(u16))[0..N]);
 
-        // Numerical accuracy vs CPU FP64 reference.
-        const xs = x.hostSlice(u16).?;
-        var max_nt_err: f32 = 0.0;
-        var max_nn_err: f32 = 0.0;
-        for (0..@intCast(M)) |m| {
-            for (0..n_u) |n| {
+        // Numerical accuracy vs CPU FP64 reference with analytical floors.
+        const xs = try x.logical(u16);
+        const want = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(want);
+        const fl = try std.testing.allocator.alloc(f32, M * N);
+        defer std.testing.allocator.free(fl);
+        for (0..M) |m| {
+            for (0..N) |n| {
                 var acc: f64 = 0.0;
-                for (0..k_u) |k| {
-                    acc += @as(f64, qs.bf16ToF32(xs[m * k_u + k])) *
-                        @as(f64, qs.bf16ToF32(w_nt_s[n * k_u + k]));
+                var abs_sum: f64 = 0.0;
+                for (0..K) |k| {
+                    const term = @as(f64, qs.bf16ToF32(xs[m * K + k])) *
+                        @as(f64, qs.bf16ToF32(w_nt_s[n * K + k]));
+                    acc += term;
+                    abs_sum += @abs(term);
                 }
-                const ref = qs.bf16ToF32(qs.f32ToBf16(@floatCast(acc)));
-                max_nt_err = @max(max_nt_err, @abs(ref - qs.bf16ToF32(nt8[m * n_u + n])));
-                max_nn_err = @max(max_nn_err, @abs(ref - qs.bf16ToF32(nn8[m * n_u + n])));
+                want[m * N + n] = qs.f32ToBf16(@floatCast(acc));
+                fl[m * N + n] = test_operands.dotFloor(K, abs_sum);
             }
         }
-        try std.testing.expect(max_nt_err <= 0.03);
-        try std.testing.expect(max_nn_err <= 0.03);
+        try y_nt_m8.expectBf16Floors(want, fl, test_operands.BF16_1ULP_REL);
+        try y_nt_m5.expectBf16Floors(want[0 .. 5 * N], fl[0 .. 5 * N], test_operands.BF16_1ULP_REL);
+        try y_nt_r0.expectBf16Floors(want[0 * N .. 1 * N], fl[0 * N .. 1 * N], test_operands.BF16_1ULP_REL);
+        try y_nt_r4.expectBf16Floors(want[4 * N .. 5 * N], fl[4 * N .. 5 * N], test_operands.BF16_1ULP_REL);
+        try y_nt_r7.expectBf16Floors(want[7 * N .. 8 * N], fl[7 * N .. 8 * N], test_operands.BF16_1ULP_REL);
+
+        try y_nn_m8.expectBf16Floors(want, fl, test_operands.BF16_1ULP_REL);
+        try y_nn_m5.expectBf16Floors(want[0 .. 5 * N], fl[0 .. 5 * N], test_operands.BF16_1ULP_REL);
+        try y_nn_r0.expectBf16Floors(want[0 * N .. 1 * N], fl[0 * N .. 1 * N], test_operands.BF16_1ULP_REL);
+        try y_nn_r4.expectBf16Floors(want[4 * N .. 5 * N], fl[4 * N .. 5 * N], test_operands.BF16_1ULP_REL);
+        try y_nn_r7.expectBf16Floors(want[7 * N .. 8 * N], fl[7 * N .. 8 * N], test_operands.BF16_1ULP_REL);
+        try case.finish();
     }
 }
 
@@ -403,8 +440,7 @@ test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) Mat
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(16 * 1024 * 1024);
-    defer arena.deinit();
+    const LS = test_operands.LayoutSpec;
 
     const K: i32 = 2048;
     const k_u: usize = @intCast(K);
@@ -412,57 +448,80 @@ test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) Mat
     const ng64_u: usize = @intCast(ng64);
     const w_cols_u: usize = k_u / 8;
 
-    const m_vals = [_]i32{ 4, 8 };
+    // Include M=3 (m_len < 4 tail in `qs_q4_g64_gemm_bm4_bf16` at N=256) plus M=4, 8.
+    const m_vals = [_]i32{ 3, 4, 8 };
     const n_vals = [_]i32{ 256, 512, 2048 };
     const orders = [_]qs.types.MathOrder{ .fast_lossless, .mlx };
 
-    const ref_buf = try std.testing.allocator.alloc(f32, 8 * 2048);
+    const ref_buf = try std.testing.allocator.alloc(u16, 8 * 2048);
     defer std.testing.allocator.free(ref_buf);
+    const fl_buf = try std.testing.allocator.alloc(f32, 8 * 2048);
+    defer std.testing.allocator.free(fl_buf);
     var w_row: [2048]f32 = undefined;
-    var rng: u64 = 0x55a5_1122_3344_7788;
 
-    for (m_vals) |M| {
+    for (m_vals, 0..) |M, mi| {
         const m_u: usize = @intCast(M);
-        for (n_vals) |N| {
+        for (n_vals, 0..) |N, ni| {
             const n_u: usize = @intCast(N);
-            try arena.reset();
+            const seed: u64 = 0x55a5_1122_3344_7788 ^ (@as(u64, mi) << 16) ^ @as(u64, ni);
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = seed });
+            defer case.deinit();
 
-            const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
-            const wq = try arena.allocTensor(&.{ N, K / 8 }, .uint32);
-            const sc = try arena.allocTensor(&.{ N, ng64 }, .bfloat16);
-            const bi = try arena.allocTensor(&.{ N, ng64 }, .bfloat16);
-            const y1 = try arena.allocTensor(&.{ M, N }, .bfloat16);
-            const y2 = try arena.allocTensor(&.{ M, N }, .bfloat16);
+            if (N == K) {
+                _ = try case.dimsAllow(.{ .M = M, .N = N, .K = K, .KW = K / 8, .NG = ng64 }, .{ .equal = &.{.{ .N, .K }} });
+            } else if (N == K / 8) {
+                _ = try case.dimsAllow(.{ .M = M, .N = N, .K = K, .KW = K / 8, .NG = ng64 }, .{ .equal = &.{.{ .N, .KW }} });
+            } else {
+                _ = try case.dims(.{ .M = M, .N = N, .K = K, .KW = K / 8, .NG = ng64 });
+            }
 
-            const xs = x.hostSlice(u16).?;
-            const wqs = wq.hostSlice(u32).?;
-            const scs = sc.hostSlice(u16).?;
-            const bis = bi.hostSlice(u16).?;
-            for (xs) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.25, 0.25));
-            for (wqs) |*v| v.* = lcgNext(&rng);
-            for (scs, bis) |*sv, *bv| {
-                const sf = randUniform(&rng, 0.004, 0.016);
+            var rng = test_operands.Rng.init(seed ^ 0x9999);
+            const sc_host = try std.testing.allocator.alloc(u16, n_u * ng64_u);
+            defer std.testing.allocator.free(sc_host);
+            const bi_host = try std.testing.allocator.alloc(u16, n_u * ng64_u);
+            defer std.testing.allocator.free(bi_host);
+            for (sc_host, bi_host) |*sv, *bv| {
+                const sf: f32 = 0.004 + (rng.nextUnitF32() + 1.0) * 0.006;
                 sv.* = qs.f32ToBf16(sf);
                 bv.* = qs.f32ToBf16(-7.5 * sf);
             }
 
-            // Compute CPU FP32 reference once for this (M, N) shape.
+            const x = try case.input("x", .bfloat16, &.{ M, K }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .mlx_qmm) });
+            const wq = try case.input("wq", .uint32, &.{ N, K / 8 }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .mlx_qmm) });
+            const sc = try case.input("sc", .bfloat16, &.{ N, ng64 }, .{
+                .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .mlx_qmm),
+                .set = .{ .literal_u16 = sc_host },
+            });
+            const bi = try case.input("bi", .bfloat16, &.{ N, ng64 }, .{
+                .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .mlx_qmm),
+                .set = .{ .literal_u16 = bi_host },
+            });
+            const y1 = try case.output("y1", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm) });
+            const y2 = try case.output("y2", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm) });
+
+            const xs = try x.logical(u16);
+            const wqs = try wq.logical(u32);
+            // Compute CPU FP32 reference + analytical floor once for this (M, N) shape.
             for (0..n_u) |n_idx| {
                 for (0..k_u) |k_idx| {
                     const word = wqs[n_idx * w_cols_u + (k_idx >> 3)];
                     const nib: f32 = @floatFromInt((word >> @as(u5, @intCast((k_idx & 7) * 4))) & 0xf);
                     const g = k_idx >> 6;
-                    const s_val = qs.bf16ToF32(scs[n_idx * ng64_u + g]);
-                    const b_val = qs.bf16ToF32(bis[n_idx * ng64_u + g]);
+                    const s_val = qs.bf16ToF32(sc_host[n_idx * ng64_u + g]);
+                    const b_val = qs.bf16ToF32(bi_host[n_idx * ng64_u + g]);
                     w_row[k_idx] = nib * s_val + b_val;
                 }
                 for (0..m_u) |m_idx| {
-                    var acc: f32 = 0.0;
+                    var acc: f64 = 0.0;
+                    var abs_sum: f64 = 0.0;
                     const x_row = xs[m_idx * k_u ..][0..k_u];
                     for (0..k_u) |k_idx| {
-                        acc += qs.bf16ToF32(x_row[k_idx]) * w_row[k_idx];
+                        const term = @as(f64, qs.bf16ToF32(x_row[k_idx])) * @as(f64, w_row[k_idx]);
+                        acc += term;
+                        abs_sum += @abs(term);
                     }
-                    ref_buf[m_idx * n_u + n_idx] = acc;
+                    ref_buf[m_idx * n_u + n_idx] = qs.f32ToBf16(@floatCast(acc));
+                    fl_buf[m_idx * n_u + n_idx] = @floatCast((2.0 * @as(f64, test_operands.fp32Gamma(k_u)) + @as(f64, test_operands.BF16_1ULP_REL)) * abs_sum);
                 }
             }
 
@@ -471,26 +530,19 @@ test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) Mat
                 try std.testing.expectEqual(ord, try qs.types.getMathOrder());
                 try std.testing.expectEqual(ord == .mlx, try qs.types.isMlxMathOrder());
 
-                inline for (.{ y1, y2 }) |dst| {
+                for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x, wq, sc, bi, dst);
+                    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, dst.tensor);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
 
-                const y1s = y1.hostSlice(u16).?;
-                const y2s = y2.hostSlice(u16).?;
-                try std.testing.expectEqualSlices(u16, y1s, y2s);
-
-                var max_err: f32 = 0.0;
-                for (0..m_u * n_u) |idx| {
-                    const got = qs.bf16ToF32(y1s[idx]);
-                    try std.testing.expect(std.math.isFinite(got));
-                    max_err = @max(max_err, @abs(ref_buf[idx] - got));
-                }
-                try std.testing.expect(max_err < 0.02);
+                try y1.expectSameAs(u16, y2);
+                try y1.expectBf16Floors(ref_buf[0 .. m_u * n_u], fl_buf[0 .. m_u * n_u], test_operands.BF16_2ULP_REL);
+                try y2.expectBf16Floors(ref_buf[0 .. m_u * n_u], fl_buf[0 .. m_u * n_u], test_operands.BF16_2ULP_REL);
             }
+            try case.finish();
         }
     }
 }
@@ -500,8 +552,7 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(16 * 1024 * 1024);
-    defer arena.deinit();
+    const LS = test_operands.LayoutSpec;
 
     const N: i32 = 256;
     const K: i32 = 2048;
@@ -510,33 +561,37 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
     const m_vals = [_]i32{ 4, 8 };
     const orders = [_]qs.types.MathOrder{ .fast_lossless, .mlx };
 
-    const ref_buf = try std.testing.allocator.alloc(f32, 8 * 256);
+    const ref_buf = try std.testing.allocator.alloc(u16, 8 * 256);
     defer std.testing.allocator.free(ref_buf);
-    var rng: u64 = 0x7711_8822_9933_aa44;
+    const fl_buf = try std.testing.allocator.alloc(f32, 8 * 256);
+    defer std.testing.allocator.free(fl_buf);
 
-    for (m_vals) |M| {
+    for (m_vals, 0..) |M, mi| {
         const m_u: usize = @intCast(M);
-        try arena.reset();
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x7711_8822_9933_aa44 ^ @as(u64, mi) });
+        defer case.deinit();
+        _ = try case.dims(.{ .M = M, .N = N, .K = K });
 
-        const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
-        const w = try arena.allocTensor(&.{ N, K }, .bfloat16);
-        const y1 = try arena.allocTensor(&.{ M, N }, .bfloat16);
-        const y2 = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        const x = try case.input("x", .bfloat16, &.{ M, K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
+        const w = try case.input("w", .bfloat16, &.{ N, K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
+        const y1 = try case.output("y1", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y2 = try case.output("y2", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
 
-        const xs = x.hostSlice(u16).?;
-        const ws = w.hostSlice(u16).?;
-        for (xs) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.15, 0.15));
-        for (ws) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.15, 0.15));
-
+        const xs = try x.logical(u16);
+        const ws = try w.logical(u16);
         for (0..m_u) |m_idx| {
             const x_row = xs[m_idx * k_u ..][0..k_u];
             for (0..n_u) |n_idx| {
                 const w_row = ws[n_idx * k_u ..][0..k_u];
-                var acc: f32 = 0.0;
+                var acc: f64 = 0.0;
+                var abs_sum: f64 = 0.0;
                 for (0..k_u) |k_idx| {
-                    acc += qs.bf16ToF32(x_row[k_idx]) * qs.bf16ToF32(w_row[k_idx]);
+                    const term = @as(f64, qs.bf16ToF32(x_row[k_idx])) * @as(f64, qs.bf16ToF32(w_row[k_idx]));
+                    acc += term;
+                    abs_sum += @abs(term);
                 }
-                ref_buf[m_idx * n_u + n_idx] = acc;
+                ref_buf[m_idx * n_u + n_idx] = qs.f32ToBf16(@floatCast(acc));
+                fl_buf[m_idx * n_u + n_idx] = test_operands.dotFloor(k_u, abs_sum);
             }
         }
 
@@ -544,26 +599,83 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
             qs.types.setMathOrder(ord);
             try std.testing.expectEqual(ord, try qs.types.getMathOrder());
 
-            inline for (.{ y1, y2 }) |dst| {
+            for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x, w, dst);
+                try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
 
-            const y1s = y1.hostSlice(u16).?;
-            const y2s = y2.hostSlice(u16).?;
-            try std.testing.expectEqualSlices(u16, y1s, y2s);
-
-            var max_err: f32 = 0.0;
-            for (0..m_u * n_u) |idx| {
-                const got = qs.bf16ToF32(y1s[idx]);
-                try std.testing.expect(std.math.isFinite(got));
-                max_err = @max(max_err, @abs(ref_buf[idx] - got));
-            }
-            try std.testing.expect(max_err < 0.02);
+            try y1.expectSameAs(u16, y2);
+            try y1.expectBf16Floors(ref_buf[0 .. m_u * n_u], fl_buf[0 .. m_u * n_u], test_operands.BF16_1ULP_REL);
+            try y2.expectBf16Floors(ref_buf[0 .. m_u * n_u], fl_buf[0 .. m_u * n_u], test_operands.BF16_1ULP_REL);
         }
+        try case.finish();
+    }
+
+    // Batched `bf16GemvWideBatchedMlx` (batch=3, padded b_batch_stride) exercises `tid.z * p.mat_batch_stride`
+    // in `qs_bf16_mlx_gemv_nt_wide_bf16`, which 2D `bf16GemmNt` always passes with batch=1.
+    {
+        qs.types.setMathOrder(.mlx);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x7711_8822_9933_bb01 });
+        defer case.deinit();
+        const db = try case.dims(.{ .B = 3, .M = 4, .N = 32, .K = 64 });
+        const B_u: usize = @intCast(db.B);
+        const M_u: usize = @intCast(db.M);
+        const N_u: usize = @intCast(db.N);
+        const K_u: usize = @intCast(db.K);
+
+        const a = try case.input("a", .bfloat16, &.{ db.B, db.M, db.K }, .{ .layout = .default_inner_unit, .stride_align = 4 });
+        const b = try case.input("b", .bfloat16, &.{ db.B, db.N, db.K }, .{ .layout = .default_inner_unit, .stride_align = 4 });
+        const out = try case.output("out", .bfloat16, &.{ db.B, db.M * db.N }, .{ .layout = .default_inner_unit });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.bf16GemvWideBatchedMlx(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            a.tensor,
+            b.tensor,
+            out.tensor,
+            @intCast(B_u),
+            @intCast(M_u),
+            @intCast(N_u),
+            @intCast(K_u),
+            @intCast(a.tensor.strides[1]),
+            @intCast(b.tensor.strides[1]),
+            a.tensor.strides[0],
+            b.tensor.strides[0],
+            out.tensor.strides[0],
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const a_l = try a.logical(u16);
+        const b_l = try b.logical(u16);
+        const want = try std.testing.allocator.alloc(u16, B_u * M_u * N_u);
+        defer std.testing.allocator.free(want);
+        const want_fl = try std.testing.allocator.alloc(f32, B_u * M_u * N_u);
+        defer std.testing.allocator.free(want_fl);
+        for (0..B_u) |bi| {
+            for (0..M_u) |mi| {
+                for (0..N_u) |ni| {
+                    var acc: f64 = 0.0;
+                    var abs_sum: f64 = 0.0;
+                    for (0..K_u) |ki| {
+                        const term = @as(f64, qs.bf16ToF32(a_l[(bi * M_u + mi) * K_u + ki])) *
+                            @as(f64, qs.bf16ToF32(b_l[(bi * N_u + ni) * K_u + ki]));
+                        acc += term;
+                        abs_sum += @abs(term);
+                    }
+                    want[(bi * M_u + mi) * N_u + ni] = qs.f32ToBf16(@floatCast(acc));
+                    want_fl[(bi * M_u + mi) * N_u + ni] = test_operands.dotFloor(K_u, abs_sum);
+                }
+            }
+        }
+        try out.expectBf16Floors(want, want_fl, test_operands.BF16_1ULP_REL);
+        try case.finish();
     }
 }
 
@@ -572,43 +684,47 @@ test "gpu: Wave 6 bf16GemmNn small-N MoE router shapes (M=4,8 x N=256,512 x K=20
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(16 * 1024 * 1024);
-    defer arena.deinit();
+    const LS = test_operands.LayoutSpec;
 
     const K: i32 = 2048;
     const k_u: usize = @intCast(K);
-    const m_vals = [_]i32{ 4, 8 };
+    // Include M=3 (m_len < 4 tail in `qs_bf16_gemm_nn_small_n_bm8`) plus M=4, 8.
+    const m_vals = [_]i32{ 3, 4, 8 };
     const n_vals = [_]i32{ 256, 512 };
     const orders = [_]qs.types.MathOrder{ .fast_lossless, .mlx };
 
-    const ref_buf = try std.testing.allocator.alloc(f32, 8 * 512);
+    const ref_buf = try std.testing.allocator.alloc(u16, 8 * 512);
     defer std.testing.allocator.free(ref_buf);
-    var rng: u64 = 0x6611_2233_4455_8899;
+    const fl_buf = try std.testing.allocator.alloc(f32, 8 * 512);
+    defer std.testing.allocator.free(fl_buf);
 
-    for (m_vals) |M| {
+    for (m_vals, 0..) |M, mi| {
         const m_u: usize = @intCast(M);
-        for (n_vals) |N| {
+        for (n_vals, 0..) |N, ni| {
             const n_u: usize = @intCast(N);
-            try arena.reset();
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6611_2233_4455_8899 ^ (@as(u64, mi) << 16) ^ @as(u64, ni) });
+            defer case.deinit();
+            _ = try case.dims(.{ .M = M, .N = N, .K = K });
 
-            const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
-            const w = try arena.allocTensor(&.{ K, N }, .bfloat16);
-            const y1 = try arena.allocTensor(&.{ M, N }, .bfloat16);
-            const y2 = try arena.allocTensor(&.{ M, N }, .bfloat16);
+            const x = try case.input("x", .bfloat16, &.{ M, K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .x, .fast_small_n_bm8) });
+            const w = try case.input("w", .bfloat16, &.{ K, N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .fast_small_n_bm8) });
+            const y1 = try case.output("y1", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_small_n_bm8) });
+            const y2 = try case.output("y2", .bfloat16, &.{ M, N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_small_n_bm8) });
 
-            const xs = x.hostSlice(u16).?;
-            const ws = w.hostSlice(u16).?;
-            for (xs) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.15, 0.15));
-            for (ws) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.15, 0.15));
-
+            const xs = try x.logical(u16);
+            const ws = try w.logical(u16);
             for (0..m_u) |m_idx| {
                 const x_row = xs[m_idx * k_u ..][0..k_u];
                 for (0..n_u) |n_idx| {
-                    var acc: f32 = 0.0;
+                    var acc: f64 = 0.0;
+                    var abs_sum: f64 = 0.0;
                     for (0..k_u) |k_idx| {
-                        acc += qs.bf16ToF32(x_row[k_idx]) * qs.bf16ToF32(ws[k_idx * n_u + n_idx]);
+                        const term = @as(f64, qs.bf16ToF32(x_row[k_idx])) * @as(f64, qs.bf16ToF32(ws[k_idx * n_u + n_idx]));
+                        acc += term;
+                        abs_sum += @abs(term);
                     }
-                    ref_buf[m_idx * n_u + n_idx] = acc;
+                    ref_buf[m_idx * n_u + n_idx] = qs.f32ToBf16(@floatCast(acc));
+                    fl_buf[m_idx * n_u + n_idx] = test_operands.dotFloor(k_u, abs_sum);
                 }
             }
 
@@ -616,26 +732,19 @@ test "gpu: Wave 6 bf16GemmNn small-N MoE router shapes (M=4,8 x N=256,512 x K=20
                 qs.types.setMathOrder(ord);
                 try std.testing.expectEqual(ord, try qs.types.getMathOrder());
 
-                inline for (.{ y1, y2 }) |dst| {
+                for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x, w, dst);
+                    try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
 
-                const y1s = y1.hostSlice(u16).?;
-                const y2s = y2.hostSlice(u16).?;
-                try std.testing.expectEqualSlices(u16, y1s, y2s);
-
-                var max_err: f32 = 0.0;
-                for (0..m_u * n_u) |idx| {
-                    const got = qs.bf16ToF32(y1s[idx]);
-                    try std.testing.expect(std.math.isFinite(got));
-                    max_err = @max(max_err, @abs(ref_buf[idx] - got));
-                }
-                try std.testing.expect(max_err < 0.02);
+                try y1.expectSameAs(u16, y2);
+                try y1.expectBf16Floors(ref_buf[0 .. m_u * n_u], fl_buf[0 .. m_u * n_u], test_operands.BF16_1ULP_REL);
+                try y2.expectBf16Floors(ref_buf[0 .. m_u * n_u], fl_buf[0 .. m_u * n_u], test_operands.BF16_1ULP_REL);
             }
+            try case.finish();
         }
     }
 }
@@ -654,12 +763,12 @@ test "gpu: #667 qs_ops_matmul bf16GemmNt bm8, bf16Gemv n1, and non-NAX bf16GemmN
     defer qs.types.setMathOrder(null);
 
     // 1) qs_bf16_gemm_nt_bm8: M=11 (2..15, crosses 2 BM=8 blocks + tail), N=1035 (>1024 skips
-    //    small_n_bm8, non-multiple of 8 exercises BN=8 tail), K=40 (K%8==0).
+    //    small_n_bm8, non-multiple of 8 exercises BN=8 tail), K=168 (K%8==0, 3 passes of k+=64u).
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x7710_0001 });
         defer case.deinit();
 
-        const d = try case.dims(.{ .M = 11, .N = 1035, .K = 40 });
+        const d = try case.dims(.{ .M = 11, .N = 1035, .K = 168 });
         const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{
             .layout = test_operands.LayoutSpec.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_bm8),
         });
@@ -850,397 +959,511 @@ test "gpu: #773 qs_bf16_mlx_gemv_nt_m1_bf16 split-K fallback bit-exact vs row-by
     qs.types.setMathOrder(.mlx);
     defer qs.types.setMathOrder(prev_order);
 
-    // M=65, N=65, K=133: M>64 & N>64 (not thin NAX), K>2*max(M,N) (split-K needed),
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x7730_0001 });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
+
+    // M=65, N=67, K=135: M>64 & N>64 (not thin NAX), K>2*max(M,N) (split-K needed),
     // so zero-scratch `ops.bf16GemmNt` under MathOrder.mlx dispatches `qs_bf16_mlx_gemv_nt_m1_bf16`
-    // even on NAX GPUs, exercising both n_iter=1 (128), leftover=5, and out_row>=N tail (65%4=1).
-    const M: u32 = 65;
-    const N: u32 = 65;
-    const K: u32 = 133;
-    try std.testing.expect(qs.mlx_nax_gemm.splitKScratchElemsFor(M, N, K, true) > 0);
+    // even on NAX GPUs, exercising both n_iter=1 (128), leftover=7, and out_row>=N tail (67%4=3).
+    const d = try case.dims(.{ .M = 65, .N = 67, .K = 135 });
+    const M: usize = @intCast(d.M);
+    const N: usize = @intCast(d.N);
+    const K: usize = @intCast(d.K);
+    try std.testing.expect(qs.mlx_nax_gemm.splitKScratchElemsFor(@intCast(M), @intCast(N), @intCast(K), true) > 0);
 
-    var arena = qs.Arena.init(ctx.dev, 8 * 1024 * 1024) catch return error.SkipZigTest;
-    defer arena.deinit();
-
-    var x = try arena.allocTensor(&.{ M, K }, .bfloat16);
-    var w = try arena.allocTensor(&.{ N, K }, .bfloat16);
-    var y_g = try GuardedOutTensor.init(&ctx, &.{ M, N }, .bfloat16);
-    defer y_g.deinit();
-    var y_ref = try arena.allocTensor(&.{ M, N }, .bfloat16);
-
-    var rng: u64 = 0x7730_0001;
-    for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-    for (w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -0.5, 0.5));
-    @memset(y_g.tensor.hostSlice(u16).?, 0x2222);
-    @memset(y_ref.hostSlice(u16).?, 0x3333);
+    const x = try case.input("x", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .mlx_gemv_m1) });
+    const w = try case.input("w", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .mlx_gemv_m1) });
+    const y_g = try case.output("y_g", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .mlx_gemv_m1) });
+    // `bf16_gemv_mlx_contract` marks `.out` as `.strided` while `bf16GemvMlxDims` requires unit inner stride.
+    const y_ref = try case.output("y_ref", .bfloat16, &.{ d.M, d.N }, .{ .layout = .default_inner_unit });
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x, w, y_g.tensor);
-    try qs.ops.bf16GemvMlx(ctx.dev, &ctx.pipelines, &enc, w, x, y_ref, M, K, N, K, @as(i64, K), 0, @as(i64, N), false);
+    try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y_g.tensor);
+    try qs.ops.bf16GemvMlx(ctx.dev, &ctx.pipelines, &enc, w.tensor, x.tensor, y_ref.tensor, @intCast(M), @intCast(K), @intCast(N), @intCast(K), @intCast(K), 0, y_ref.tensor.strides[0], false);
     enc.end();
     _ = try cb.commitAndWait();
 
     // 0-ULP bit-exact against row-by-row `bf16GemvMlx` (which matches Stock MLX 0.33.0 bit-for-bit).
-    try std.testing.expectEqualSlices(u16, y_ref.hostSlice(u16).?, y_g.tensor.hostSlice(u16).?);
-    try y_g.expectGuardIntact();
+    try y_g.expectSameAs(u16, y_ref);
 
-    // Also sanity-check against host f64 matmul so both GPU paths cannot share a zero/constant bug.
-    const xs = x.hostSlice(u16).?;
-    const ws = w.hostSlice(u16).?;
-    const ys = y_g.tensor.hostSlice(u16).?;
+    // Verify full host f64 matmul with analytical dotFloor so both GPU paths cannot share a bug.
+    const xs = try x.logical(u16);
+    const ws = try w.logical(u16);
+    const want = try std.testing.allocator.alloc(u16, M * N);
+    defer std.testing.allocator.free(want);
+    const fl = try std.testing.allocator.alloc(f32, M * N);
+    defer std.testing.allocator.free(fl);
     for (0..M) |m| {
         for (0..N) |n| {
             var acc: f64 = 0.0;
+            var abs_sum: f64 = 0.0;
             for (0..K) |k| {
-                acc += @as(f64, qs.bf16ToF32(xs[m * K + k])) * @as(f64, qs.bf16ToF32(ws[n * K + k]));
+                const term = @as(f64, qs.bf16ToF32(xs[m * K + k])) * @as(f64, qs.bf16ToF32(ws[n * K + k]));
+                acc += term;
+                abs_sum += @abs(term);
             }
-            const got = qs.bf16ToF32(ys[m * N + n]);
-            const exp: f32 = @floatCast(acc);
-            try std.testing.expect(@abs(got - exp) <= @max(@as(f32, 0.0625), 0.02 * @abs(exp)));
+            want[m * N + n] = qs.f32ToBf16(@floatCast(acc));
+            fl[m * N + n] = test_operands.dotFloor(K, abs_sum);
         }
     }
+    try y_g.expectBf16Floors(want, fl, test_operands.BF16_1ULP_REL);
+    try y_ref.expectBf16Floors(want, fl, test_operands.BF16_1ULP_REL);
+    try case.finish();
 }
 
 test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU writes and contiguous controls stay bit-exact" {
     defer qs.types.setMathOrder(null);
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try ctx.createArena(4 * 1024 * 1024);
-    defer arena.deinit();
+    const LS = test_operands.LayoutSpec;
 
-    const sentinel: u16 = 0xDEAD;
-
-    // 1. bf16GemmNt: strided x (strides = {128, 1} for M=2 and {128, 2} for M=1) on fast_lossless and mlx routes.
+    // 1. bf16GemmNt: strided x refused on fast_lossless and mlx; contiguous control uses M=14, N=12, K=320
+    //    (m_len==8 + m_len==6 tail, K > 256 exercises `w_row + k + 256u` prefetch in `qs_bf16_gemm_nt_small_n_bm8`).
     {
-        const M: i32 = 2;
-        const N: i32 = 8;
-        const K: i32 = 64;
-        const x_backing = try arena.allocTensor(&.{ M, 128 }, .bfloat16);
-        const x_contig = try arena.allocTensor(&.{ M, K }, .bfloat16);
-        const w_nk = try arena.allocTensor(&.{ N, K }, .bfloat16);
-        const y_bad = try arena.allocTensor(&.{ M, N }, .bfloat16);
-        const y_ok = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3701 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 14, .N = 12, .K = 320 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
 
-        var rng: u64 = 0x1020_3040_5060_7080;
-        const xb_h = x_backing.hostSlice(u16).?;
-        for (xb_h) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-        const xc_h = x_contig.hostSlice(u16).?;
-        for (0..@intCast(M)) |m| {
-            for (0..@intCast(K)) |k| {
-                xc_h[m * @as(usize, @intCast(K)) + k] = xb_h[m * 128 + k];
+        const x_strided = try case.input("x_strided", .bfloat16, &.{ d.M, d.K }, .{ .layout = .default_inner_unit });
+        const x_contig = try case.input("x_contig", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .fast_small_n_bm8) });
+        const w_nk = try case.input("w_nk", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_small_n_bm8) });
+        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_ok_fast = try case.output("y_ok_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_small_n_bm8) });
+        const y_ok_mlx = try case.output("y_ok_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .mlx_gemv_wide) });
+
+        const xc_h = try x_contig.logical(u16);
+        const w_h = try w_nk.logical(u16);
+        const want = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(want);
+        const want_fl = try std.testing.allocator.alloc(f32, M * N);
+        defer std.testing.allocator.free(want_fl);
+        for (0..M) |m| {
+            for (0..N) |n| {
+                var acc: f64 = 0.0;
+                var abs_sum: f64 = 0.0;
+                for (0..K) |k| {
+                    const term = @as(f64, qs.bf16ToF32(xc_h[m * K + k])) * @as(f64, qs.bf16ToF32(w_h[n * K + k]));
+                    acc += term;
+                    abs_sum += @abs(term);
+                }
+                want[m * N + n] = qs.f32ToBf16(@floatCast(acc));
+                want_fl[m * N + n] = test_operands.dotFloor(K, abs_sum);
             }
         }
-        const w_h = w_nk.hostSlice(u16).?;
-        for (w_h) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
 
-        var x_strided = x_backing;
-        x_strided.shape[0] = M;
-        x_strided.shape[1] = K;
-        x_strided.strides[0] = 128;
-        x_strided.strides[1] = 1;
-
-        for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+        const orders = [2]qs.types.MathOrder{ .fast_lossless, .mlx };
+        const outs = [2]*test_operands.Operand{ y_ok_fast, y_ok_mlx };
+        for (orders, outs) |ord, y_ok| {
             qs.types.setMathOrder(ord);
-            @memset(y_bad.hostSlice(u16).?, sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_strided, w_nk, y_bad),
+                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_nk.tensor, y_bad.tensor),
             );
             enc.end();
             _ = try cb.commitAndWait();
-            for (y_bad.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+            for (y_bad.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
 
-            // Contiguous control executes cleanly and matches CPU reference.
-            @memset(y_ok.hostSlice(u16).?, 0);
             var cb_ok = try ctx.beginCommandBuffer(true);
             var enc_ok = try cb_ok.beginCompute();
-            try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_ok, x_contig, w_nk, y_ok);
+            try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_nk.tensor, y_ok.tensor);
             enc_ok.end();
             _ = try cb_ok.commitAndWait();
-            const y_h = y_ok.hostSlice(u16).?;
-            for (0..@intCast(M)) |m| {
-                for (0..@intCast(N)) |n| {
-                    var acc: f32 = 0.0;
-                    for (0..@intCast(K)) |k| {
-                        acc += qs.bf16ToF32(xc_h[m * @as(usize, @intCast(K)) + k]) *
-                            qs.bf16ToF32(w_h[n * @as(usize, @intCast(K)) + k]);
-                    }
-                    const got = qs.bf16ToF32(y_h[m * @as(usize, @intCast(N)) + n]);
-                    try std.testing.expect(@abs(got - acc) <= 0.05 * @max(1.0, @abs(acc)));
-                }
-            }
+            try y_ok.expectBf16Floors(want, want_fl, test_operands.BF16_1ULP_REL);
         }
 
-        // M=1, N=1 under .mlx routes to bf16DotProductMlx; strided x [1, 64] strides {128, 2} must be refused.
+        // M=1, N=1 under .mlx routes to bf16DotProductMlx; strided x [1, K] with inner stride 2 must be refused.
         {
             qs.types.setMathOrder(.mlx);
-            const w_1k = try arena.allocTensor(&.{ 1, K }, .bfloat16);
-            @memcpy(w_1k.hostSlice(u16).?, w_h[0..@intCast(K)]);
-            const y_11 = try arena.allocTensor(&.{ 1, 1 }, .bfloat16);
-            @memset(y_11.hostSlice(u16).?, sentinel);
-
-            var x_m1_strided = x_backing;
-            x_m1_strided.shape[0] = 1;
-            x_m1_strided.shape[1] = K;
-            x_m1_strided.strides[0] = 128;
+            const d1 = try case.dimsAllow(.{ .M1 = 1, .N1 = 1, .K = d.K }, .{ .one = &.{ .M1, .N1 }, .equal = &.{.{ .M1, .N1 }} });
+            const w_1k = try case.input("w_1k", .bfloat16, &.{ d1.N1, d1.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .mlx_dot) });
+            const y_11 = try case.scratch("y_11", .bfloat16, &.{ d1.M1, d1.N1 }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .mlx_dot) });
+            const x_m1_backing = try case.input("x_m1_bak", .bfloat16, &.{ d1.M1, d1.K * 2 }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .mlx_dot) });
+            var x_m1_strided = x_m1_backing.tensor;
+            x_m1_strided.shape[1] = d1.K;
             x_m1_strided.strides[1] = 2;
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k, y_11),
+                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k.tensor, y_11.tensor),
             );
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k, y_11, @intCast(K)),
+                qs.ops.bf16DotProductMlx(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k.tensor, y_11.tensor, @intCast(K)),
             );
             enc.end();
             _ = try cb.commitAndWait();
-            try std.testing.expectEqual(sentinel, y_11.hostSlice(u16).?[0]);
+            for (y_11.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
 
-            // M=1 fast_lossless qs_bf16_gemm_nt route with strided x [1, 64] strides {128, 2}.
             qs.types.setMathOrder(.fast_lossless);
             var cb_f = try ctx.beginCommandBuffer(true);
             var enc_f = try cb_f.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_f, x_m1_strided, w_nk, y_bad),
+                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_f, x_m1_strided, w_nk.tensor, y_bad.tensor),
             );
             enc_f.end();
             _ = try cb_f.commitAndWait();
         }
+        try case.finish();
     }
 
-    // 2. bf16GemmNn: strided x (strides = {128, 1}) refused under fast_lossless and mlx; contiguous control matches CPU.
+    // 2. bf16GemmNn: strided x refused; contiguous control uses M=5, N=12, K=80 (K%8==0, K<128, K%32==16 != 0
+    //    so `qs_bf16_gemm_nn_bm8` exercises the K-tail loop `w_col[k * stride_n]` and all 4 tile rows) +
+    //    NAX multi-row-tile control (M=36 > 32 -> m_off > 0) + `matmulFusedBatched` with padded `ldd > N`.
     {
-        const M: i32 = 2;
-        const N: i32 = 8;
-        const K: i32 = 64;
-        const x_backing = try arena.allocTensor(&.{ M, 128 }, .bfloat16);
-        const x_contig = try arena.allocTensor(&.{ M, K }, .bfloat16);
-        const w_kn = try arena.allocTensor(&.{ K, N }, .bfloat16);
-        const y_bad = try arena.allocTensor(&.{ M, N }, .bfloat16);
-        const y_ok = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3702 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 5, .N = 12, .K = 80 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
 
-        var rng: u64 = 0x2030_4050_6070_8090;
-        const xb_h = x_backing.hostSlice(u16).?;
-        for (xb_h) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-        const xc_h = x_contig.hostSlice(u16).?;
-        for (0..@intCast(M)) |m| {
-            for (0..@intCast(K)) |k| {
-                xc_h[m * @as(usize, @intCast(K)) + k] = xb_h[m * 128 + k];
+        const x_strided = try case.input("x_strided", .bfloat16, &.{ d.M, d.K }, .{ .layout = .default_inner_unit });
+        const x_contig = try case.input("x_contig", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .x, .fast_bm8) });
+        const w_kn = try case.input("w_kn", .bfloat16, &.{ d.K, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .fast_bm8) });
+        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_ok_fast = try case.output("y_ok_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .fast_bm8) });
+        const y_ok_mlx = try case.output("y_ok_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .mlx_nax) });
+
+        const xc_h = try x_contig.logical(u16);
+        const w_h = try w_kn.logical(u16);
+        const want = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(want);
+        const want_fl = try std.testing.allocator.alloc(f32, M * N);
+        defer std.testing.allocator.free(want_fl);
+        for (0..M) |m| {
+            for (0..N) |n| {
+                var acc: f64 = 0.0;
+                var abs_sum: f64 = 0.0;
+                for (0..K) |k| {
+                    const term = @as(f64, qs.bf16ToF32(xc_h[m * K + k])) * @as(f64, qs.bf16ToF32(w_h[k * N + n]));
+                    acc += term;
+                    abs_sum += @abs(term);
+                }
+                want[m * N + n] = qs.f32ToBf16(@floatCast(acc));
+                want_fl[m * N + n] = test_operands.dotFloor(K, abs_sum);
             }
         }
-        const w_h = w_kn.hostSlice(u16).?;
-        for (w_h) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
 
-        var x_strided = x_backing;
-        x_strided.shape[0] = M;
-        x_strided.shape[1] = K;
-        x_strided.strides[0] = 128;
-        x_strided.strides[1] = 1;
-
-        for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+        const orders = [2]qs.types.MathOrder{ .fast_lossless, .mlx };
+        const outs = [2]*test_operands.Operand{ y_ok_fast, y_ok_mlx };
+        for (orders, outs) |ord, y_ok| {
             qs.types.setMathOrder(ord);
-            @memset(y_bad.hostSlice(u16).?, sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_strided, w_kn, y_bad),
+                qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_kn.tensor, y_bad.tensor),
             );
             enc.end();
             _ = try cb.commitAndWait();
-            for (y_bad.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+            for (y_bad.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
 
-            @memset(y_ok.hostSlice(u16).?, 0);
             var cb_ok = try ctx.beginCommandBuffer(true);
             var enc_ok = try cb_ok.beginCompute();
-            try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_ok, x_contig, w_kn, y_ok);
+            try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_kn.tensor, y_ok.tensor);
             enc_ok.end();
             _ = try cb_ok.commitAndWait();
-            const y_h = y_ok.hostSlice(u16).?;
-            for (0..@intCast(M)) |m| {
-                for (0..@intCast(N)) |n| {
-                    var acc: f32 = 0.0;
-                    for (0..@intCast(K)) |k| {
-                        acc += qs.bf16ToF32(xc_h[m * @as(usize, @intCast(K)) + k]) *
-                            qs.bf16ToF32(w_h[k * @as(usize, @intCast(N)) + n]);
+            try y_ok.expectBf16Floors(want, want_fl, test_operands.BF16_1ULP_REL);
+        }
+
+        // NAX multi-row-tile (M=132 > BM=128/64/32 -> m_off > 0 in `qs_mlx_nax_gemm_thin.metal:117`
+        // AND c_row > 0 in `qs_mlx_nax_gemm_fused.metal:47` across all Apple Silicon SKUs) +
+        // `matmulFusedBatched` with padded `ldd > N` (pins `params->ldd`).
+        if (ctx.dev.info.supportsNax()) {
+            qs.types.setMathOrder(.mlx);
+            const dn = try case.dims(.{ .M = 132, .N = 40, .K = 64 });
+            const Mn: usize = @intCast(dn.M);
+            const Nn: usize = @intCast(dn.N);
+            const Kn: usize = @intCast(dn.K);
+            const xn = try case.input("xn", .bfloat16, &.{ dn.M, dn.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .x, .mlx_nax) });
+            const wn = try case.input("wn", .bfloat16, &.{ dn.K, dn.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .mlx_nax) });
+            const yn = try case.output("yn", .bfloat16, &.{ dn.M, dn.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .y, .mlx_nax) });
+            const y_pad = try case.output("y_pad", .bfloat16, &.{ dn.M, dn.N }, .{ .layout = .default_inner_unit, .stride_align = 8 });
+            try std.testing.expect(y_pad.tensor.strides[0] > dn.N);
+
+            var cb_n = try ctx.beginCommandBuffer(true);
+            var enc_n = try cb_n.beginCompute();
+            try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_n, xn.tensor, wn.tensor, yn.tensor);
+            try qs.mlx_nax_gemm.matmulFusedBatched(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc_n,
+                xn.tensor,
+                wn.tensor,
+                y_pad.tensor,
+                1,
+                @intCast(Mn),
+                @intCast(Nn),
+                @intCast(Kn),
+                @intCast(Kn),
+                @intCast(Nn),
+                @intCast(y_pad.tensor.strides[0]),
+                0,
+                0,
+                0,
+                false,
+            );
+            enc_n.end();
+            _ = try cb_n.commitAndWait();
+
+            const xn_l = try xn.logical(u16);
+            const wn_l = try wn.logical(u16);
+            const want_n = try std.testing.allocator.alloc(u16, Mn * Nn);
+            defer std.testing.allocator.free(want_n);
+            const want_n_fl = try std.testing.allocator.alloc(f32, Mn * Nn);
+            defer std.testing.allocator.free(want_n_fl);
+            for (0..Mn) |m| {
+                for (0..Nn) |n| {
+                    var acc: f64 = 0.0;
+                    var abs_sum: f64 = 0.0;
+                    for (0..Kn) |k| {
+                        const term = @as(f64, qs.bf16ToF32(xn_l[m * Kn + k])) * @as(f64, qs.bf16ToF32(wn_l[k * Nn + n]));
+                        acc += term;
+                        abs_sum += @abs(term);
                     }
-                    const got = qs.bf16ToF32(y_h[m * @as(usize, @intCast(N)) + n]);
-                    try std.testing.expect(@abs(got - acc) <= 0.05 * @max(1.0, @abs(acc)));
+                    want_n[m * Nn + n] = qs.f32ToBf16(@floatCast(acc));
+                    want_n_fl[m * Nn + n] = test_operands.dotFloor(Kn, abs_sum);
                 }
             }
+            try yn.expectBf16Floors(want_n, want_n_fl, test_operands.BF16_1ULP_REL);
+            try y_pad.expectBf16Floors(want_n, want_n_fl, test_operands.BF16_1ULP_REL);
         }
+        try case.finish();
     }
 
-    // 3. q4G64GemmWithScratch & q2G64GemmWithScratch: strided x refused on fast_lossless base/bm4 AND mlx routes.
+    // 3. q4G64GemmWithScratch & q2G64GemmWithScratch: strided x refused; contiguous controls use
+    //    seeded per-row/per-group scales & biases across K=128 (2 groups -> pins `scales + n*ng64`
+    //    and `scales + out_row*in_vec_size_g` in both fast_lossless and MLX Q4/Q2 paths).
     {
-        const M: i32 = 2;
-        const N: i32 = 8;
-        const K: i32 = 64;
-        const x_backing = try arena.allocTensor(&.{ M, 128 }, .bfloat16);
-        const x_contig = try arena.allocTensor(&.{ M, K }, .bfloat16);
-        const w_q4 = try arena.allocTensor(&.{ N, K / 8 }, .uint32);
-        const w_q2 = try arena.allocTensor(&.{ N, K / 16 }, .uint32);
-        const scales = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
-        const biases = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
-        const y_bad = try arena.allocTensor(&.{ M, N }, .bfloat16);
-        const y_ok = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3703 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 3, .N = 12, .K = 128, .KW4 = 16, .KW2 = 8, .NG = 2 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const NG: usize = @intCast(d.NG);
 
-        var rng: u64 = 0x3040_5060_7080_90a0;
-        const xb_h = x_backing.hostSlice(u16).?;
-        for (xb_h) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.0, 1.0));
-        const xc_h = x_contig.hostSlice(u16).?;
-        for (0..@intCast(M)) |m| {
-            for (0..@intCast(K)) |k| {
-                xc_h[m * @as(usize, @intCast(K)) + k] = xb_h[m * 128 + k];
-            }
-        }
-        for (w_q4.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
-        for (w_q2.hostSlice(u32).?) |*v| v.* = lcgNext(&rng);
-        for (scales.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(0.25);
-        for (biases.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(-0.5);
+        var sc_rng = test_operands.Rng.init(0x5d9a_3799);
+        const sc_host = try std.testing.allocator.alloc(u16, N * NG);
+        defer std.testing.allocator.free(sc_host);
+        for (sc_host) |*v| v.* = qs.f32ToBf16(0.05 + (sc_rng.nextUnitF32() + 1.0) * 0.20);
 
-        var x_strided = x_backing;
-        x_strided.shape[0] = M;
-        x_strided.shape[1] = K;
-        x_strided.strides[0] = 128;
-        x_strided.strides[1] = 1;
+        const x_strided = try case.input("x_strided", .bfloat16, &.{ d.M, d.K }, .{ .layout = .default_inner_unit });
+        const x_contig = try case.input("x_contig", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .fast_bm4) });
+        const w_q4 = try case.input("w_q4", .uint32, &.{ d.N, d.KW4 }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .fast_bm4) });
+        const w_q2 = try case.input("w_q2", .uint32, &.{ d.N, d.KW2 }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .w_q, .fast_bm4) });
+        const scales = try case.input("scales", .bfloat16, &.{ d.N, d.NG }, .{
+            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .fast_bm4),
+            .set = .{ .literal_u16 = sc_host },
+        });
+        const biases = try case.input("biases", .bfloat16, &.{ d.N, d.NG }, .{
+            .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .fast_bm4),
+        });
+        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_bm4) });
+        const y_q4_fast = try case.output("y_q4_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .fast_bm4) });
+        const y_q4_mlx = try case.output("y_q4_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .y, .mlx_qmm) });
+        const y_q2_fast = try case.output("y_q2_fast", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .fast_bm4) });
+        const y_q2_mlx = try case.output("y_q2_mlx", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.q2_g64_gemm_contract, .y, .mlx_qmm) });
 
-        var x_m1_strided = x_backing;
-        x_m1_strided.shape[0] = 1;
-        x_m1_strided.shape[1] = K;
-        x_m1_strided.strides[0] = 128;
+        const d1 = try case.dimsAllow(.{ .M1 = 1, .K = d.K }, .{ .one = &.{.M1} });
+        const x_m1_bak = try case.input("x_m1_bak", .bfloat16, &.{ d1.M1, d.K * 2 }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .x, .fast_base) });
+        var x_m1_strided = x_m1_bak.tensor;
+        x_m1_strided.shape[1] = d.K;
         x_m1_strided.strides[1] = 2;
 
-        for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |ord| {
+        const xc_h = try x_contig.logical(u16);
+        const w4_h = try w_q4.logical(u32);
+        const w2_h = try w_q2.logical(u32);
+        const sc_h = try scales.logical(u16);
+        const bi_h = try biases.logical(u16);
+
+        const want_q4 = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(want_q4);
+        const fl_q4 = try std.testing.allocator.alloc(f32, M * N);
+        defer std.testing.allocator.free(fl_q4);
+        const want_q2 = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(want_q2);
+        const fl_q2 = try std.testing.allocator.alloc(f32, M * N);
+        defer std.testing.allocator.free(fl_q2);
+        for (0..M) |m| {
+            for (0..N) |n| {
+                var acc4: f64 = 0.0;
+                var abs4: f64 = 0.0;
+                var acc2: f64 = 0.0;
+                var abs2: f64 = 0.0;
+                for (0..K) |k| {
+                    const g = k / 64;
+                    const s: f64 = qs.bf16ToF32(sc_h[n * NG + g]);
+                    const b: f64 = qs.bf16ToF32(bi_h[n * NG + g]);
+                    const xv: f64 = qs.bf16ToF32(xc_h[m * K + k]);
+                    const q4: f64 = @floatFromInt((w4_h[n * (K / 8) + (k / 8)] >> @intCast((k % 8) * 4)) & 0xF);
+                    const q2: f64 = @floatFromInt((w2_h[n * (K / 16) + (k / 16)] >> @intCast((k % 16) * 2)) & 0x3);
+                    const t4 = xv * (q4 * s + b);
+                    const t2 = xv * (q2 * s + b);
+                    acc4 += t4;
+                    abs4 += @abs(t4);
+                    acc2 += t2;
+                    abs2 += @abs(t2);
+                }
+                want_q4[m * N + n] = qs.f32ToBf16(@floatCast(acc4));
+                fl_q4[m * N + n] = test_operands.dotFloor(K, abs4);
+                want_q2[m * N + n] = qs.f32ToBf16(@floatCast(acc2));
+                fl_q2[m * N + n] = test_operands.dotFloor(K, abs2);
+            }
+        }
+
+        const orders = [2]qs.types.MathOrder{ .fast_lossless, .mlx };
+        const q4_outs = [2]*test_operands.Operand{ y_q4_fast, y_q4_mlx };
+        const q2_outs = [2]*test_operands.Operand{ y_q2_fast, y_q2_mlx };
+        for (orders, q4_outs, q2_outs) |ord, yq4, yq2| {
             qs.types.setMathOrder(ord);
-            @memset(y_bad.hostSlice(u16).?, sentinel);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided, w_q4, scales, biases, y_bad, null),
+                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_q4.tensor, scales.tensor, biases.tensor, y_bad.tensor, null),
             );
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_q4, scales, biases, y_bad, null),
+                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_q4.tensor, scales.tensor, biases.tensor, y_bad.tensor, null),
             );
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided, w_q2, scales, biases, y_bad, null),
+                qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_q2.tensor, scales.tensor, biases.tensor, y_bad.tensor, null),
             );
             enc.end();
             _ = try cb.commitAndWait();
-            for (y_bad.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+            for (y_bad.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
 
-            // Contiguous Q4 and Q2 controls succeed cleanly.
-            @memset(y_ok.hostSlice(u16).?, sentinel);
             var cb_ok = try ctx.beginCommandBuffer(true);
             var enc_ok = try cb_ok.beginCompute();
-            try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig, w_q4, scales, biases, y_ok, null);
+            try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_q4.tensor, scales.tensor, biases.tensor, yq4.tensor, null);
+            try qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_q2.tensor, scales.tensor, biases.tensor, yq2.tensor, null);
             enc_ok.end();
             _ = try cb_ok.commitAndWait();
-            const q4_h = y_ok.hostSlice(u16).?;
-            for (0..@intCast(M)) |m| {
-                for (0..@intCast(N)) |n| {
-                    const s = qs.bf16ToF32(scales.hostSlice(u16).?[n]);
-                    const b = qs.bf16ToF32(biases.hostSlice(u16).?[n]);
-                    var acc: f32 = 0.0;
-                    for (0..@intCast(K)) |k| {
-                        const word = w_q4.hostSlice(u32).?[n * 8 + (k / 8)];
-                        const q: f32 = @floatFromInt((word >> @intCast((k % 8) * 4)) & 0xF);
-                        const wv = q * s + b;
-                        acc += qs.bf16ToF32(xc_h[m * @as(usize, @intCast(K)) + k]) * wv;
-                    }
-                    const got = qs.bf16ToF32(q4_h[m * @as(usize, @intCast(N)) + n]);
-                    try std.testing.expect(@abs(got - acc) <= 0.1 * @max(1.0, @abs(acc)));
-                }
-            }
-
-            @memset(y_ok.hostSlice(u16).?, sentinel);
-            var cb_q2 = try ctx.beginCommandBuffer(true);
-            var enc_q2 = try cb_q2.beginCompute();
-            try qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_q2, x_contig, w_q2, scales, biases, y_ok, null);
-            enc_q2.end();
-            _ = try cb_q2.commitAndWait();
-            const q2_h = y_ok.hostSlice(u16).?;
-            for (0..@intCast(M)) |m| {
-                for (0..@intCast(N)) |n| {
-                    const s = qs.bf16ToF32(scales.hostSlice(u16).?[n]);
-                    const b = qs.bf16ToF32(biases.hostSlice(u16).?[n]);
-                    var acc: f32 = 0.0;
-                    for (0..@intCast(K)) |k| {
-                        const word = w_q2.hostSlice(u32).?[n * 4 + (k / 16)];
-                        const q: f32 = @floatFromInt((word >> @intCast((k % 16) * 2)) & 0x3);
-                        const wv = q * s + b;
-                        acc += qs.bf16ToF32(xc_h[m * @as(usize, @intCast(K)) + k]) * wv;
-                    }
-                    const got = qs.bf16ToF32(q2_h[m * @as(usize, @intCast(N)) + n]);
-                    try std.testing.expect(@abs(got - acc) <= 0.1 * @max(1.0, @abs(acc)));
-                }
-            }
+            try yq4.expectBf16Floors(want_q4, fl_q4, test_operands.BF16_1ULP_REL);
+            try yq2.expectBf16Floors(want_q2, fl_q2, test_operands.BF16_1ULP_REL);
         }
+        try case.finish();
     }
 
-    // 4. bf16GemvMlx & bf16GemvWideBatchedMlx: raw-stride OOB batch_stride / ld refused without GPU writes.
+    // 4. bf16GemvMlx & bf16GemvWideBatchedMlx: raw-stride OOB batch_stride / ld refused without GPU writes,
+    //    plus valid padded-`mat_ld` (`ld_b > K`, `batch = 2`, `N = 16`) control pinning `p.mat_ld` and `p.mat_batch_stride`.
     {
         qs.types.setMathOrder(.mlx);
-        const a_small = try arena.allocTensor(&.{ 2, 64 }, .bfloat16);
-        const b_small = try arena.allocTensor(&.{ 8, 64 }, .bfloat16);
-        const y_bad = try arena.allocTensor(&.{ 2, 8 }, .bfloat16);
-        @memset(y_bad.hostSlice(u16).?, sentinel);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3704 });
+        defer case.deinit();
+        const d = try case.dims(.{ .B = 2, .M = 3, .N = 16, .K = 64 });
+        const B_u: usize = @intCast(d.B);
+        const M_u: usize = @intCast(d.M);
+        const N_u: usize = @intCast(d.N);
+        const K_u: usize = @intCast(d.K);
+
+        const a_small = try case.input("a_small", .bfloat16, &.{ d.M, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .x, .mlx_gemv_wide) });
+        const b_small = try case.input("b_small", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .mlx_gemv_wide) });
+        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .mlx_gemv_wide) });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        // batch=2 with a_batch_stride=1024 far exceeds a_small's 128-element span.
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ops.bf16GemvWideBatchedMlx(ctx.dev, &ctx.pipelines, &enc, a_small, b_small, y_bad, 2, 2, 8, 64, 64, 64, 1024, 0, 16),
+            qs.ops.bf16GemvWideBatchedMlx(ctx.dev, &ctx.pipelines, &enc, a_small.tensor, b_small.tensor, y_bad.tensor, 2, @intCast(M_u), @intCast(N_u), @intCast(K_u), @intCast(K_u), @intCast(K_u), 1024, 0, @intCast(M_u * N_u)),
         );
-        // mat_ld=256 with out_vec_size=8 exceeds b_small's 512-element span.
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ops.bf16GemvMlx(ctx.dev, &ctx.pipelines, &enc, b_small, a_small, y_bad, 1, 64, 8, 256, 0, 0, 0, false),
+            qs.ops.bf16GemvMlx(ctx.dev, &ctx.pipelines, &enc, b_small.tensor, a_small.tensor, y_bad.tensor, 1, @intCast(K_u), @intCast(N_u), 256, 0, 0, 0, false),
         );
         enc.end();
         _ = try cb.commitAndWait();
-        for (y_bad.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+        for (y_bad.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
+
+        // Positive padded-`mat_ld` control (`b.strides[1] > K`, `b.strides[0] > N * b.strides[1]`, poisoned input pads).
+        const a_pad = try case.input("a_pad", .bfloat16, &.{ d.B, d.M, d.K }, .{ .layout = .default_inner_unit, .stride_align = 4 });
+        const b_pad = try case.input("b_pad", .bfloat16, &.{ d.B, d.N, d.K }, .{ .layout = .default_inner_unit, .stride_align = 4 });
+        try std.testing.expect(b_pad.tensor.strides[1] > d.K);
+        const y_pad = try case.output("y_pad", .bfloat16, &.{ d.B, d.M * d.N }, .{ .layout = .default_inner_unit });
+
+        var cb_ok = try ctx.beginCommandBuffer(true);
+        var enc_ok = try cb_ok.beginCompute();
+        try qs.ops.bf16GemvWideBatchedMlx(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc_ok,
+            a_pad.tensor,
+            b_pad.tensor,
+            y_pad.tensor,
+            @intCast(B_u),
+            @intCast(M_u),
+            @intCast(N_u),
+            @intCast(K_u),
+            @intCast(a_pad.tensor.strides[1]),
+            @intCast(b_pad.tensor.strides[1]),
+            a_pad.tensor.strides[0],
+            b_pad.tensor.strides[0],
+            y_pad.tensor.strides[0],
+        );
+        enc_ok.end();
+        _ = try cb_ok.commitAndWait();
+
+        const al = try a_pad.logical(u16);
+        const bl = try b_pad.logical(u16);
+        const want = try std.testing.allocator.alloc(u16, B_u * M_u * N_u);
+        defer std.testing.allocator.free(want);
+        const want_fl = try std.testing.allocator.alloc(f32, B_u * M_u * N_u);
+        defer std.testing.allocator.free(want_fl);
+        for (0..B_u) |bi| {
+            for (0..M_u) |mi| {
+                for (0..N_u) |ni| {
+                    var acc: f64 = 0.0;
+                    var abs_sum: f64 = 0.0;
+                    for (0..K_u) |ki| {
+                        const term = @as(f64, qs.bf16ToF32(al[(bi * M_u + mi) * K_u + ki])) *
+                            @as(f64, qs.bf16ToF32(bl[(bi * N_u + ni) * K_u + ki]));
+                        acc += term;
+                        abs_sum += @abs(term);
+                    }
+                    want[(bi * M_u + mi) * N_u + ni] = qs.f32ToBf16(@floatCast(acc));
+                    want_fl[(bi * M_u + mi) * N_u + ni] = test_operands.dotFloor(K_u, abs_sum);
+                }
+            }
+        }
+        try y_pad.expectBf16Floors(want, want_fl, test_operands.BF16_1ULP_REL);
+        try case.finish();
     }
 
     // 5. ext.llm.quantLinear: strided x refused across bf16_nt, bf16_nn, and q4_g64_affine.
     {
         qs.types.setMathOrder(.fast_lossless);
-        const M: i32 = 2;
-        const N: i32 = 8;
-        const K: i32 = 64;
-        const x_backing = try arena.allocTensor(&.{ M, 128 }, .bfloat16);
-        var x_strided = x_backing;
-        x_strided.shape[0] = M;
-        x_strided.shape[1] = K;
-        x_strided.strides[0] = 128;
-        x_strided.strides[1] = 1;
-        const w_nt = try arena.allocTensor(&.{ N, K }, .bfloat16);
-        const w_nn = try arena.allocTensor(&.{ K, N }, .bfloat16);
-        const w_q4 = try arena.allocTensor(&.{ N, K / 8 }, .uint32);
-        const scales = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
-        const biases = try arena.allocTensor(&.{ N, K / 64 }, .bfloat16);
-        const y_bad = try arena.allocTensor(&.{ M, N }, .bfloat16);
-        @memset(y_bad.hostSlice(u16).?, sentinel);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3705 });
+        defer case.deinit();
+        const d = try case.dims(.{ .M = 3, .N = 8, .K = 128, .KW = 16, .NG = 2 });
+        const x_strided = try case.input("x_strided", .bfloat16, &.{ d.M, d.K }, .{ .layout = .default_inner_unit });
+        const w_nt = try case.input("w_nt", .bfloat16, &.{ d.N, d.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .fast_bm8) });
+        const w_nn = try case.input("w_nn", .bfloat16, &.{ d.K, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nn_contract, .w, .fast_bm8) });
+        const w_q4 = try case.input("w_q4", .uint32, &.{ d.N, d.KW }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .w_q, .fast_bm4) });
+        const scales = try case.input("scales", .bfloat16, &.{ d.N, d.NG }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scales, .fast_bm4) });
+        const biases = try case.input("biases", .bfloat16, &.{ d.N, d.NG }, .{ .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .biases, .fast_bm4) });
+        const y_bad = try case.scratch("y_bad", .bfloat16, &.{ d.M, d.N }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_bm8) });
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided, .{ .format = .bf16_nt, .weight = w_nt }, y_bad),
+            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_bad.tensor),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided, .{ .format = .bf16_nn, .weight = w_nn }, y_bad),
+            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_bad.tensor),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
@@ -1248,21 +1471,21 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
                 ctx.dev,
                 &ctx.pipelines,
                 &enc,
-                x_strided,
-                .{ .format = .q4_g64_affine, .weight = w_q4, .scales = scales, .biases = biases },
-                y_bad,
+                x_strided.tensor,
+                .{ .format = .q4_g64_affine, .weight = w_q4.tensor, .scales = scales.tensor, .biases = biases.tensor },
+                y_bad.tensor,
             ),
         );
         enc.end();
         _ = try cb.commitAndWait();
-        for (y_bad.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+        for (y_bad.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
+        try case.finish();
     }
 
     // 6. ext.llm.rmsNormResidual & ext.llm.gdnStep live GPU strided-view regression checks + full CPU-ref controls.
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_2c01 });
         defer case.deinit();
-        const LS = test_operands.LayoutSpec;
 
         const d = try case.dims(.{ .M = 3, .H = 16 });
         const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal) });
@@ -1307,7 +1530,6 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_2c02 });
         defer case.deinit();
-        const LS = test_operands.LayoutSpec;
 
         const d = try case.dims(.{ .B = 2, .H = 3, .DK = 8, .DV = 4 });
         const q = try case.input("q", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .q, .metal) });
