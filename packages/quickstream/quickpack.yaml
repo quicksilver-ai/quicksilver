@@ -12,20 +12,3 @@ toolchain:
 scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test
-
-libs:
-  quickbatch:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/quickbatch
-    version: "^0.1.0"
-  quickdraft:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/quickdraft
-    version: "^0.1.0"
-  quickengine:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/quickengine
-    version: "^0.2.0"
