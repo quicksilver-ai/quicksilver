@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - 'packages/quicktok/**'
+      - 'packages/quickserve/**'
       - 'packages/fsopen/**'
       - 'scripts/quicktok/**'
       - 'scripts/ci/pins.tsv'
@@ -14,6 +15,7 @@ on:
     branches: [main]
     paths:
       - 'packages/quicktok/**'
+      - 'packages/quickserve/**'
       - 'packages/fsopen/**'
       - 'scripts/quicktok/**'
       # Keep root build files on push-to-main only (intentionally omitted from PR triggers per #941).
@@ -40,88 +42,29 @@ jobs:
         darwin-arm64 macos_arm64 xcode-27
         linux-arm64 linux_arm64 ubuntu-24.04-arm
 
-  build-and-verify:
-    needs: route
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {runner: xcode-27, target: darwin-arm64, host: Darwin-arm64, zig: aarch64-macos, rust_triple: aarch64-apple-darwin, dylib: libquicktok.dylib}
-          - {runner: ubuntu-24.04, target: linux-x86_64, host: Linux-x86_64, zig: x86_64-linux, rust_triple: x86_64-unknown-linux-gnu, dylib: libquicktok.so}
-          - {runner: ubuntu-24.04-arm, target: linux-arm64, host: Linux-aarch64, zig: aarch64-linux, rust_triple: aarch64-unknown-linux-gnu, dylib: libquicktok.so}
-    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || matrix.runner }}
+  seed-golden:
+    name: Seed HF golden bundle & verify 100% template coverage (Linux)
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - name: Verify native host and install pinned Zig 0.17.1 and Rust 1.94.0
+      - name: Install pinned Zig 0.17.1
         run: |
-          test "$(uname -s)-$(uname -m)" = "${{ matrix.host }}"
-
+          test "$(uname -s)-$(uname -m)" = "Linux-x86_64"
           zig_tmp="$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
           bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig "$zig_tmp/zig.tar.xz"
           tar -xf "$zig_tmp/zig.tar.xz" -C "$zig_tmp"
-          echo "$zig_tmp/zig-${{ matrix.zig }}-0.17.1" >> "$GITHUB_PATH"
-          "$zig_tmp/zig-${{ matrix.zig }}-0.17.1/zig" version | grep -qx "0.17.1"
+          echo "$zig_tmp/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          "$zig_tmp/zig-x86_64-linux-0.17.1/zig" version | grep -qx "0.17.1"
 
-          TOOLCHAIN_VER=$(awk -F'"' '/^channel[[:space:]]*=/ {print $2; exit}' packages/quicktok/rust/rust-toolchain.toml)
-          test -n "$TOOLCHAIN_VER"
-          rust_tmp="$(mktemp -d "$RUNNER_TEMP/rust.XXXXXX")"
-          rust_prefix="$RUNNER_TEMP/rust-${TOOLCHAIN_VER}"
-          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" rust "$rust_tmp/rust.tar.xz"
-          tar -xf "$rust_tmp/rust.tar.xz" -C "$rust_tmp"
-          "$rust_tmp/rust-${TOOLCHAIN_VER}-${{ matrix.rust_triple }}/install.sh" \
-            --prefix="$rust_prefix" \
-            --without=rust-docs \
-            --disable-ldconfig
-          rm -rf "$rust_tmp"
-          echo "$rust_prefix/bin" >> "$GITHUB_PATH"
-          "$rust_prefix/bin/rustc" --version | grep -Fq "rustc ${TOOLCHAIN_VER} "
-          "$rust_prefix/bin/cargo" clippy --version
-
-      - name: Cache Cargo registry and release target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            packages/quicktok/rust/target
-          key: quicktok-cargo-${{ matrix.target }}-1.94.0-${{ hashFiles('packages/quicktok/rust/Cargo.lock') }}
-          restore-keys: |
-            quicktok-cargo-${{ matrix.target }}-1.94.0-
-
-      - name: Test, lint, and build libquicktok dylib (Rust)
+      - name: Materialize pinned mlx_serve_text adapter via qpk and build golden driver
         run: |
-          TOOLCHAIN_VER=$(awk -F'"' '/^channel[[:space:]]*=/ {print $2; exit}' packages/quicktok/rust/rust-toolchain.toml)
-          rustc --version | grep -Fq "rustc ${TOOLCHAIN_VER} "
-          cargo test --manifest-path packages/quicktok/rust/Cargo.toml --locked
-          cargo clippy --manifest-path packages/quicktok/rust/Cargo.toml --locked --all-targets -- -D warnings
-          cargo build --manifest-path packages/quicktok/rust/Cargo.toml --release --locked
-          test -s "packages/quicktok/rust/target/release/${{ matrix.dylib }}"
-
-      - name: Run Zig quicktok unit, dylib FFI, and TSan tests
-        run: |
-          test "$(zig version)" = "0.17.1"
-          LIB="$GITHUB_WORKSPACE/packages/quicktok/rust/target/release/${{ matrix.dylib }}"
-
-          # Fail-closed checks when -Dquicktok-lib is omitted.
-          if zig build quicktok-dylib-test 2>"$RUNNER_TEMP/dylib-fc.err"; then
-            echo "ERROR: quicktok-dylib-test unexpectedly succeeded without -Dquicktok-lib"
-            exit 1
-          fi
-          grep -Fq -- "-Dquicktok-lib=<path> is required for quicktok-dylib-test" "$RUNNER_TEMP/dylib-fc.err"
-          if zig build quicktok-dylib-tsan-test 2>"$RUNNER_TEMP/dylib-tsan-fc.err"; then
-            echo "ERROR: quicktok-dylib-tsan-test unexpectedly succeeded without -Dquicktok-lib"
-            exit 1
-          fi
-          grep -Fq -- "-Dquicktok-lib=<path> is required for quicktok-dylib-tsan-test" "$RUNNER_TEMP/dylib-tsan-fc.err"
-
-          zig build quicktok-test
-          zig build quicktok-dylib-test -Dquicktok-lib="$LIB"
-          zig build quicktok-dylib-tsan-test -Dquicktok-lib="$LIB"
-          (cd packages/quicktok && zig build test dylib-test -Dquicktok-lib="$LIB")
+          zig build qpk -Doptimize=ReleaseFast
+          bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
+          zig build quicktok-golden-driver -Doptimize=ReleaseFast
 
       - name: Cache HuggingFace golden model files
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -131,15 +74,13 @@ jobs:
           restore-keys: |
             quicktok-hf-
 
-      - name: Run HF golden parity, 100% template branch coverage, and Zig golden replay
+      - name: Run HF golden parity, 100% template branch coverage, and export bundle
         env:
           HF_HOME: ${{ runner.temp }}/hf-cache
         run: |
-          LIB="$GITHUB_WORKSPACE/packages/quicktok/rust/target/release/${{ matrix.dylib }}"
           VENV="$RUNNER_TEMP/quicktok-venv"
-          GOLDEN_DIR="$RUNNER_TEMP/quicktok-golden"
+          GOLDEN_DIR="$RUNNER_TEMP/quicktok-golden-bundle"
 
-          # Prefer Python 3.10-3.13 where all pinned wheels (including coverage==7.6.12) publish binaries.
           PY_BIN=""
           for cand in python3.12 python3.13 python3.11 python3.10 python3; do
             if command -v "$cand" >/dev/null 2>&1; then
@@ -156,41 +97,74 @@ jobs:
 
           "$PY_BIN" -m venv "$VENV"
           "$VENV/bin/python" -m pip install --no-cache-dir -r scripts/quicktok/requirements.txt
-          "$VENV/bin/python" scripts/quicktok/gen_golden.py --lib "$LIB" --export-zig-dir "$GOLDEN_DIR"
+          "$VENV/bin/python" scripts/quicktok/gen_golden.py \
+            --driver ./zig-out/bin/quicktok-golden-driver \
+            --export-zig-dir "$GOLDEN_DIR"
 
-          # Fail-closed check when golden options are omitted.
-          if zig build quicktok-golden-test 2>"$RUNNER_TEMP/golden-fc.err"; then
-            echo "ERROR: quicktok-golden-test unexpectedly succeeded without golden options"
+      - name: Upload verified golden bundle for native 3-target replay
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: quicktok-golden-bundle
+          path: ${{ runner.temp }}/quicktok-golden-bundle
+          retention-days: 1
+          if-no-files-found: error
+
+  verify:
+    name: Native Zig quicktok & quickserve verify (${{ matrix.target }})
+    needs: [route, seed-golden]
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: xcode-27, target: darwin-arm64, host: Darwin-arm64, zig: aarch64-macos}
+          - {runner: ubuntu-24.04, target: linux-x86_64, host: Linux-x86_64, zig: x86_64-linux}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64, host: Linux-aarch64, zig: aarch64-linux}
+    runs-on: ${{ fromJSON(needs.route.outputs.routes)[matrix.target] || matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify native host and install pinned Zig 0.17.1
+        run: |
+          test "$(uname -s)-$(uname -m)" = "${{ matrix.host }}"
+          zig_tmp="$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
+          bash "$GITHUB_WORKSPACE/scripts/ci/fetch-pinned.sh" zig "$zig_tmp/zig.tar.xz"
+          tar -xf "$zig_tmp/zig.tar.xz" -C "$zig_tmp"
+          echo "$zig_tmp/zig-${{ matrix.zig }}-0.17.1" >> "$GITHUB_PATH"
+          "$zig_tmp/zig-${{ matrix.zig }}-0.17.1/zig" version | grep -qx "0.17.1"
+
+      - name: Verify fail-closed build before adapter fetch, then materialize via qpk
+        run: |
+          test "$(zig version)" = "0.17.1"
+          if zig build quicktok-test 2>"$RUNNER_TEMP/missing-adapter.err"; then
+            echo "ERROR: quicktok-test unexpectedly succeeded without materialized mlx_serve_text adapter"
             exit 1
           fi
-          grep -Fq -- "-Dquicktok-lib=<path> and -Dquicktok-golden-manifest=<path> are required for quicktok-golden-test" "$RUNNER_TEMP/golden-fc.err"
+          grep -Fq -- "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh" "$RUNNER_TEMP/missing-adapter.err"
 
-          zig build quicktok-golden-test \
-            -Dquicktok-lib="$LIB" \
-            -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json"
-          (cd packages/quicktok && zig build golden-test \
-            -Dquicktok-lib="$LIB" \
-            -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json")
+          zig build qpk -Doptimize=ReleaseFast
+          bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
 
-      - name: Stage libquicktok artifact with SHA256SUMS
-        run: |
-          STAGE="$GITHUB_WORKSPACE/quicktok-dist-${{ matrix.target }}"
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE"
-          cp "packages/quicktok/rust/target/release/${{ matrix.dylib }}" "$STAGE/${{ matrix.dylib }}"
-          (
-            cd "$STAGE"
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${{ matrix.dylib }}" > SHA256SUMS
-            else
-              shasum -a 256 "${{ matrix.dylib }}" > SHA256SUMS
-            fi
-          )
-          cat "$STAGE/SHA256SUMS"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Download verified HF golden bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: libquicktok-${{ matrix.target }}
-          path: quicktok-dist-${{ matrix.target }}
-          retention-days: 14
-          if-no-files-found: error
+          name: quicktok-golden-bundle
+          path: ${{ runner.temp }}/quicktok-golden-bundle
+
+      - name: Run pure-Zig quicktok unit, TSan, golden replay, and quickserve integration tests
+        run: |
+          GOLDEN_DIR="$RUNNER_TEMP/quicktok-golden-bundle"
+
+          if zig build quicktok-golden-test 2>"$RUNNER_TEMP/golden-fc.err"; then
+            echo "ERROR: quicktok-golden-test unexpectedly succeeded without -Dquicktok-golden-manifest"
+            exit 1
+          fi
+          grep -Fq -- "-Dquicktok-golden-manifest=<path> is required for quicktok-golden-test" "$RUNNER_TEMP/golden-fc.err"
+
+          zig build quicktok-test
+          zig build quicktok-tsan-test
+          zig build quicktok-golden-test -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json"
+          zig build quickserve quickserve-quicktok-test quickserve-quicktok-tsan-test
+          (cd packages/quicktok && zig build test tsan-test golden-test --cache-dir "$RUNNER_TEMP/quicktok-pkg-cache" -Dquicktok-golden-manifest="$GOLDEN_DIR/golden_manifest.json")

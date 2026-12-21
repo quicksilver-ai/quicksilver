@@ -594,7 +594,6 @@ test "cli: parses valid flags and rejects invalid/duplicate/missing flags" {
         "--max-connections",   "16",
         "--max-body-bytes",        "1048576",
         "--chat-template",         "/tmp/chat.jinja",
-        "--quicktok-lib",          "/tmp/libquicktok.dylib",
         "--api-key",               "secret",
     });
     try std.testing.expect(!ok.help);
@@ -606,7 +605,6 @@ test "cli: parses valid flags and rejects invalid/duplicate/missing flags" {
     try std.testing.expectEqual(@as(usize, 1048576), ok.max_body_bytes);
     try std.testing.expectEqualStrings("/tmp/chat.jinja", ok.chat_template_path.?);
     try std.testing.expect(ok.chat_template_variant == null);
-    try std.testing.expectEqualStrings("/tmp/libquicktok.dylib", ok.quicktok_lib_path.?);
     try std.testing.expectEqualStrings("secret", ok.api_key.?);
 
     const with_variant = try qs.cli.parseArgs(&.{ "--model", "/tmp/m", "--chat-template-variant", "tool_use" });
@@ -3319,8 +3317,6 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
         "2097152",
         "--chat-template",
         "/tpl/chat.jinja",
-        "--quicktok-lib",
-        "/lib/libquicktok.dylib",
         "--use-generation-config",
     });
     try std.testing.expect(ok == .bench);
@@ -3377,8 +3373,6 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
         "2097152",
         "--chat-template",
         "/tpl/chat.jinja",
-        "--quicktok-lib",
-        "/lib/libquicktok.dylib",
         "--use-generation-config",
     };
     const serve_cmd = try qs.cli.parseCommand(&shared_flags);

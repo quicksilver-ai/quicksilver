@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Single-owner OpenAI chat request normalizer (D10).
+//!
+//! Both `quickserve` and `gen_golden.py` route requests through
+//! `normalizeChatRequestAlloc` so the template step receives the exact same
+//! normalized `messages`, `tools`, `add_generation_prompt`, and
+//! `chat_template_kwargs` payload.
+//!
+//! Rules:
+//! - Refuses `continue_final_message: true` and non-null `documents` (`UnsupportedFeature`).
+//! - Validates `messages` is a non-empty array of objects, each with a non-empty string `role`.
+//! - `content`: string kept, `null` kept as JSON `null`, array flattened from
+//!   `{"type":"text","text":"..."}` parts (any other part -> `UnsupportedContentPart`).
+//! - `tool_calls`: parses JSON-string `arguments` into key-order-preserving JSON objects.
+//! - Strips non-template OpenAI fields (`model`, `temperature`, `max_tokens`, `stream`, ...).
+
+const std = @import("std");
+const diag = @import("diag.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const NormalizeError = error{
+    InvalidArg,
+    InvalidUtf8,
+    UnsupportedFeature,
+    UnsupportedContentPart,
+    OutOfMemory,
+};
+
+fn normalizeArguments(aa: Allocator, v: std.json.Value) NormalizeError!std.json.Value {
+    return switch (v) {
+        .object => v,
+        .string => |s| {
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, s, .{}) catch {
+                diag.set("tool_call 'arguments' string is not valid JSON");
+                return error.InvalidArg;
+            };
+            if (parsed != .object) {
+                diag.set("tool_call 'arguments' JSON must be an object");
+                return error.InvalidArg;
+            }
+            return parsed;
+        },
+        else => {
+            diag.set("tool_call 'arguments' must be a JSON string or object");
+            return error.InvalidArg;
+        },
+    };
+}
+
+fn normalizeToolCalls(aa: Allocator, arr: []const std.json.Value) NormalizeError!std.json.Value {
+    var out_calls = std.json.Array.init(aa);
+    try out_calls.ensureTotalCapacity(arr.len);
+
+    for (arr) |item| {
+        if (item != .object) {
+            diag.set("every element of 'tool_calls' must be an object");
+            return error.InvalidArg;
+        }
+        var copy: std.json.ObjectMap = .empty;
+        var it = item.object.iterator();
+        while (it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            const v = entry.value_ptr.*;
+            if (std.mem.eql(u8, k, "function")) {
+                if (v != .object) {
+                    diag.set("'tool_calls[].function' must be an object");
+                    return error.InvalidArg;
+                }
+                var fcopy: std.json.ObjectMap = .empty;
+                var fit = v.object.iterator();
+                while (fit.next()) |fe| {
+                    const fk = fe.key_ptr.*;
+                    const fv = fe.value_ptr.*;
+                    if (std.mem.eql(u8, fk, "arguments")) {
+                        try fcopy.put(aa, fk, try normalizeArguments(aa, fv));
+                    } else {
+                        try fcopy.put(aa, fk, fv);
+                    }
+                }
+                try copy.put(aa, k, .{ .object = fcopy });
+            } else if (std.mem.eql(u8, k, "arguments")) {
+                try copy.put(aa, k, try normalizeArguments(aa, v));
+            } else {
+                try copy.put(aa, k, v);
+            }
+        }
+        out_calls.appendAssumeCapacity(.{ .object = copy });
+    }
+    return .{ .array = out_calls };
+}
+
+fn normalizeMessage(aa: Allocator, item: std.json.Value) NormalizeError!std.json.Value {
+    if (item != .object) {
+        diag.set("every element of 'messages' must be an object");
+        return error.InvalidArg;
+    }
+    const role_val = item.object.get("role") orelse {
+        diag.set("every message must include a string 'role'");
+        return error.InvalidArg;
+    };
+    if (role_val != .string) {
+        diag.set("every message must include a string 'role'");
+        return error.InvalidArg;
+    }
+    if (role_val.string.len == 0) {
+        diag.set("message 'role' must not be empty");
+        return error.InvalidArg;
+    }
+
+    var copy: std.json.ObjectMap = .empty;
+    var it = item.object.iterator();
+    while (it.next()) |entry| {
+        const k = entry.key_ptr.*;
+        const v = entry.value_ptr.*;
+        if (std.mem.eql(u8, k, "content")) {
+            switch (v) {
+                .string, .null => try copy.put(aa, k, v),
+                .array => |parts| {
+                    var joined: std.ArrayList(u8) = .empty;
+                    for (parts.items) |part| {
+                        if (part != .object) {
+                            diag.set("message 'content' array parts must be objects");
+                            return error.InvalidArg;
+                        }
+                        const ptype_val = part.object.get("type") orelse {
+                            diag.set("message content part must have a string 'type'");
+                            return error.InvalidArg;
+                        };
+                        if (ptype_val != .string) {
+                            diag.set("message content part must have a string 'type'");
+                            return error.InvalidArg;
+                        }
+                        if (!std.mem.eql(u8, ptype_val.string, "text")) {
+                            diag.setFmt("only text content parts are supported (got '{s}')", .{ptype_val.string});
+                            return error.UnsupportedContentPart;
+                        }
+                        const text_val = part.object.get("text") orelse {
+                            diag.set("text content part must have a string 'text'");
+                            return error.InvalidArg;
+                        };
+                        if (text_val != .string) {
+                            diag.set("text content part must have a string 'text'");
+                            return error.InvalidArg;
+                        }
+                        try joined.appendSlice(aa, text_val.string);
+                    }
+                    try copy.put(aa, k, .{ .string = joined.items });
+                },
+                else => {
+                    diag.set("message 'content' must be a string, null, or array of text parts");
+                    return error.InvalidArg;
+                },
+            }
+        } else if (std.mem.eql(u8, k, "tool_calls")) {
+            switch (v) {
+                .null => try copy.put(aa, k, .null),
+                .array => |arr| try copy.put(aa, k, try normalizeToolCalls(aa, arr.items)),
+                else => {
+                    diag.set("message 'tool_calls' must be an array");
+                    return error.InvalidArg;
+                },
+            }
+        } else {
+            try copy.put(aa, k, v);
+        }
+    }
+    return .{ .object = copy };
+}
+
+fn checkContinueFinalMessage(val: std.json.Value) NormalizeError!void {
+    switch (val) {
+        .null => {},
+        .bool => |b| if (b) {
+            diag.set("'continue_final_message' is not supported");
+            return error.UnsupportedFeature;
+        },
+        else => {
+            diag.set("'continue_final_message' must be a boolean");
+            return error.InvalidArg;
+        },
+    }
+}
+
+pub fn normalizeChatRequestAlloc(allocator: Allocator, raw_json: []const u8) NormalizeError![]u8 {
+    diag.clear();
+    if (!std.unicode.utf8ValidateSlice(raw_json)) {
+        diag.set("request JSON is not valid UTF-8");
+        return error.InvalidUtf8;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw_json, .{}) catch {
+        diag.set("malformed JSON request");
+        return error.InvalidArg;
+    };
+    if (parsed != .object) {
+        diag.set("request body must be a JSON object");
+        return error.InvalidArg;
+    }
+    const root = parsed.object;
+
+    if (root.get("continue_final_message")) |cfm| {
+        try checkContinueFinalMessage(cfm);
+    }
+    if (root.get("documents")) |docs| {
+        if (docs != .null) {
+            diag.set("'documents' is not supported");
+            return error.UnsupportedFeature;
+        }
+    }
+
+    const msgs_val = root.get("messages") orelse {
+        diag.set("'messages' must be a non-empty array");
+        return error.InvalidArg;
+    };
+    if (msgs_val != .array) {
+        diag.set("'messages' must be a non-empty array");
+        return error.InvalidArg;
+    }
+    if (msgs_val.array.items.len == 0) {
+        diag.set("'messages' must not be empty");
+        return error.InvalidArg;
+    }
+
+    var norm_msgs = std.json.Array.init(aa);
+    try norm_msgs.ensureTotalCapacity(msgs_val.array.items.len);
+    for (msgs_val.array.items) |m| {
+        norm_msgs.appendAssumeCapacity(try normalizeMessage(aa, m));
+    }
+
+    const add_generation_prompt: bool = if (root.get("add_generation_prompt")) |agp| switch (agp) {
+        .null => true,
+        .bool => |b| b,
+        else => {
+            diag.set("'add_generation_prompt' must be a boolean");
+            return error.InvalidArg;
+        },
+    } else true;
+
+    var out: std.json.ObjectMap = .empty;
+    try out.put(aa, "messages", .{ .array = norm_msgs });
+    try out.put(aa, "add_generation_prompt", .{ .bool = add_generation_prompt });
+
+    if (root.get("tools")) |tools| {
+        switch (tools) {
+            .null => {},
+            .array => try out.put(aa, "tools", tools),
+            else => {
+                diag.set("'tools' must be an array");
+                return error.InvalidArg;
+            },
+        }
+    }
+
+    if (root.get("chat_template_kwargs")) |kwargs| {
+        switch (kwargs) {
+            .null => {},
+            .object => |kw_obj| {
+                if (kw_obj.get("continue_final_message")) |cfm| {
+                    try checkContinueFinalMessage(cfm);
+                }
+                if (kw_obj.get("documents")) |docs| {
+                    if (docs != .null) {
+                        diag.set("'documents' is not supported");
+                        return error.UnsupportedFeature;
+                    }
+                }
+                try out.put(aa, "chat_template_kwargs", kwargs);
+            },
+            else => {
+                diag.set("'chat_template_kwargs' must be an object");
+                return error.InvalidArg;
+            },
+        }
+    }
+
+    return std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = out }, .{});
+}

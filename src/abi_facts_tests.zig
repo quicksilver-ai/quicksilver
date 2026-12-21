@@ -98,6 +98,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .manifest_rel = "packages/groups/nax/quickpack.yaml",
         .source = .{ .exempt = "Metal 4.0 NAX kernel group package; no Zig/C package semver constant" },
     },
+    .{
+        .manifest_rel = "packages/quicktok/quickpack.yaml",
+        .source = .{ .exempt = "pure-Zig tokenizer/template host package declaring pinned mlx_serve_text vendor adapter; no Zig/C package semver constant" },
+    },
     .{ .manifest_rel = "packages/quickbatch/quickpack.yaml", .source = .quickbatch_live },
     .{
         .manifest_rel = "packages/quickdevice/quickpack.yaml",

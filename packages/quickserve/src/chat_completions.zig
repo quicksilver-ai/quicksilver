@@ -384,11 +384,6 @@ pub fn prepareChat(
                 .param = "messages",
                 .code = "template_error",
             },
-            error.DylibPanic => .{
-                .status = .internal_server_error,
-                .message = detail orelse "chat template runtime error",
-                .err_type = "server_error",
-            },
         } };
     };
 

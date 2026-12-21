@@ -1,28 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Runtime loader and single-owner Zig wrapper for `libquicktok` (C-ABI dylib binding
-//! pinned HuggingFace `tokenizers` with the `onig` regex backend, stateful `DecodeStream`,
-//! D10 single-owner OpenAI chat request normalizer, and D4 allowlisted `minijinja` chat
-//! template renderer).
+//! Pure-Zig single-owner tokenizer, stateful `DecodeStream`, D10 OpenAI chat
+//! request normalizer, and D4 allowlisted Jinja2 chat-template renderer for
+//! Quicksilver (`packages/quicktok`).
 //!
-//! Invariants:
-//! - Verifies ABI revision, `tokenizers` crate version (`0.22.1`), `minijinja` crate version
-//!   (`2.24.0`), and `"onig"` regex backend at load.
-//! - Every `encodeAlloc` call requires explicit `EncodeOptions` (`add_special_tokens` and
-//!   `encode_special_tokens`) with no silent defaults (D5/D6).
+//! Backed by the pinned `mlx_serve_text` vendor adapter materialized via `qpk`
+//! (`packages/quicktok/quickpack.yaml` + `packages/quicktok/quickpack.lock`):
+//! - Every `encodeAlloc` call requires explicit `EncodeOptions`
+//!   (`add_special_tokens` and `encode_special_tokens`) with no silent defaults (D5/D6).
 //! - Model files (`tokenizer.json`, `chat_template.jinja`, `tokenizer_config.json`,
 //!   `special_tokens_map.json`) are read via `fsopen` (`.typed` dir anchor + `.entry`
 //!   single-component reads, supporting HF Hub snapshot blob symlinks while bounding size).
+//! - Thread-safe and TSan-clean: upstream logger level is silenced once via `std.once`,
+//!   all runtime diagnostics use thread-local storage (`diag.zig`), and `Tokenizer` /
+//!   `Template` instances are read-only across concurrent workers.
 
 const std = @import("std");
 const fsopen = @import("fsopen");
+const mlx_serve_text = @import("mlx_serve_text");
+
+pub const allowlist = @import("allowlist.zig");
+pub const normalize = @import("normalize.zig");
+pub const diag = @import("diag.zig");
+const decode_stream = @import("decode_stream.zig");
 
 const Allocator = std.mem.Allocator;
+const UpstreamTok = mlx_serve_text.tokenizer.Tokenizer;
+const UpstreamLoad = mlx_serve_text.load;
+const UpstreamTemplate = mlx_serve_text.template;
 
-pub const ABI_REV: u32 = 3;
-pub const PINNED_TOKENIZERS_CRATE: []const u8 = "0.22.1";
-pub const PINNED_MINIJINJA_CRATE: []const u8 = "2.24.0";
-pub const PINNED_REGEX_BACKEND: []const u8 = "onig";
 pub const MAX_TOKENIZER_JSON_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CONFIG_JSON_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TEMPLATE_BYTES: usize = 1 * 1024 * 1024;
@@ -38,104 +44,8 @@ const SPECIAL_TOKEN_KEYS = [_][]const u8{
     "additional_special_tokens",
 };
 
-pub const Status = enum(u32) {
-    ok = 0,
-    invalid_arg = 1,
-    invalid_utf8 = 2,
-    load_failed = 3,
-    encode_failed = 4,
-    decode_failed = 5,
-    not_found = 6,
-    panic = 7,
-    template_not_allowlisted = 8,
-    template_unsupported = 9,
-    template_error = 10,
-    unsupported_feature = 11,
-    unsupported_content_part = 12,
-    _,
-};
-
-pub const Info = extern struct {
-    struct_size: u32 = @sizeOf(Info),
-    abi_version: u32 = 0,
-    tokenizers_version: ?[*:0]const u8 = null,
-    regex_backend: ?[*:0]const u8 = null,
-    minijinja_version: ?[*:0]const u8 = null,
-};
-
-pub const RawTokenizer = opaque {};
-pub const RawDecodeStream = opaque {};
-pub const RawTemplate = opaque {};
-
-pub const VTable = struct {
-    abi_version: *const fn () callconv(.c) u32,
-    info: *const fn (*Info) callconv(.c) Status,
-    last_error: *const fn (?[*]u8, usize) callconv(.c) usize,
-
-    tok_open_json: *const fn (?[*]const u8, usize, *?*RawTokenizer) callconv(.c) Status,
-    tok_free: *const fn (?*RawTokenizer) callconv(.c) void,
-    tok_vocab_size: *const fn (*const RawTokenizer, bool) callconv(.c) u32,
-    tok_encode: *const fn (
-        *const RawTokenizer,
-        ?[*]const u8,
-        usize,
-        bool,
-        bool,
-        *?[*]u32,
-        *usize,
-    ) callconv(.c) Status,
-    u32_free: *const fn (?[*]u32, usize) callconv(.c) void,
-    bytes_free: *const fn (?[*]u8, usize) callconv(.c) void,
-    tok_decode: *const fn (
-        *const RawTokenizer,
-        ?[*]const u32,
-        usize,
-        bool,
-        *?[*]u8,
-        *usize,
-    ) callconv(.c) Status,
-    tok_id_to_token: *const fn (
-        *const RawTokenizer,
-        u32,
-        *?[*]u8,
-        *usize,
-    ) callconv(.c) Status,
-
-    decode_stream_new: *const fn (*const RawTokenizer, bool, *?*RawDecodeStream) callconv(.c) Status,
-    decode_stream_step: *const fn (
-        *RawDecodeStream,
-        u32,
-        *?[*]const u8,
-        *usize,
-    ) callconv(.c) Status,
-    decode_stream_free: *const fn (?*RawDecodeStream) callconv(.c) void,
-
-    normalize_chat_request: *const fn (?[*]const u8, usize, *?[*]u8, *usize) callconv(.c) Status,
-    tpl_allowlist_count: *const fn () callconv(.c) usize,
-    tpl_allowlist_sha256: *const fn (usize, ?[*]u8) callconv(.c) Status,
-    tpl_is_allowlisted: *const fn (?[*]const u8, usize, ?[*]u8) callconv(.c) bool,
-    tpl_open: *const fn (?[*]const u8, usize, ?[*]const u8, usize, *?*RawTemplate) callconv(.c) Status,
-    tpl_render: *const fn (
-        *const RawTemplate,
-        ?[*]const u8,
-        usize,
-        i64,
-        bool,
-        *?[*]u8,
-        *usize,
-    ) callconv(.c) Status,
-    tpl_free: *const fn (?*RawTemplate) callconv(.c) void,
-};
-
-pub const OpenError = error{
-    LibraryLoadFailed,
-    MissingSymbol,
-    AbiVersionMismatch,
-    VersionMismatch,
-    UnsupportedRegexBackend,
-    DylibPanic,
-    InvalidInfo,
-};
+const METASPACE_UTF8 = "\xe2\x96\x81";
+const REPLACEMENT_UTF8 = "\xef\xbf\xbd";
 
 pub const Error = error{
     InvalidArg,
@@ -143,13 +53,11 @@ pub const Error = error{
     LoadFailed,
     EncodeFailed,
     DecodeFailed,
-    DylibPanic,
     TemplateNotAllowlisted,
     TemplateUnsupported,
     TemplateError,
     UnsupportedFeature,
     UnsupportedContentPart,
-    UnexpectedStatus,
 };
 
 pub const TemplateLoadError = Error || Allocator.Error || error{
@@ -163,14 +71,9 @@ pub const AllowlistError = Error || Allocator.Error || error{
     DuplicateAllowlistSha,
 };
 
-pub fn isHex64(s: []const u8) bool {
-    if (s.len != 64) return false;
-    for (s) |c| {
-        const ok = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
-        if (!ok) return false;
-    }
-    return true;
-}
+pub const isHex64 = allowlist.isHex64;
+pub const isTemplateAllowlisted = allowlist.isAllowlisted;
+pub const lastErrorAlloc = diag.lastErrorAlloc;
 
 /// Explicit encoding flags (D5/D6): no defaults so every endpoint states its policy.
 pub const EncodeOptions = struct {
@@ -181,188 +84,1143 @@ pub const EncodeOptions = struct {
     encode_special_tokens: bool,
 };
 
-fn mapStatus(status: Status) Error!void {
-    return switch (status) {
-        .ok => {},
-        .invalid_arg => error.InvalidArg,
-        .invalid_utf8 => error.InvalidUtf8,
-        .load_failed => error.LoadFailed,
-        .encode_failed => error.EncodeFailed,
-        .decode_failed => error.DecodeFailed,
-        .panic => error.DylibPanic,
-        .template_not_allowlisted => error.TemplateNotAllowlisted,
-        .template_unsupported => error.TemplateUnsupported,
-        .template_error => error.TemplateError,
-        .unsupported_feature => error.UnsupportedFeature,
-        .unsupported_content_part => error.UnsupportedContentPart,
-        else => error.UnexpectedStatus,
+var g_log_silenced_mu: std.Io.Mutex = .init;
+var g_log_silenced: std.atomic.Value(bool) = .init(false);
+
+fn ensureUpstreamLogSilenced(io: std.Io) void {
+    if (g_log_silenced.load(.acquire)) return;
+    g_log_silenced_mu.lockUncancelable(io);
+    defer g_log_silenced_mu.unlock(io);
+    if (!g_log_silenced.load(.monotonic)) {
+        mlx_serve_text.log.setLevel(.err);
+        g_log_silenced.store(true, .release);
+    }
+}
+
+/// Normalize an OpenAI `/v1/chat/completions` JSON request body into canonical
+/// template input JSON (D10 single-owner normalizer).
+pub fn normalizeChatRequestAlloc(
+    allocator: Allocator,
+    raw_req_json: []const u8,
+) (Error || Allocator.Error)![]u8 {
+    diag.clear();
+    return normalize.normalizeChatRequestAlloc(allocator, raw_req_json) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidUtf8 => error.InvalidUtf8,
+        error.InvalidArg => error.InvalidArg,
+        error.UnsupportedFeature => error.UnsupportedFeature,
+        error.UnsupportedContentPart => error.UnsupportedContentPart,
     };
 }
 
-pub const Library = struct {
-    dynlib: ?std.DynLib = null,
-    vt: VTable,
-    tokenizers_version: []const u8,
-    minijinja_version: []const u8,
-    regex_backend: []const u8,
-
-    /// Dynamically open `libquicktok` from `path`, resolve all ABI symbols, and verify
-    /// ABI revision, pinned `tokenizers`/`minijinja` versions, and `"onig"` regex backend.
-    pub fn open(path: []const u8) OpenError!Library {
-        var dl = std.DynLib.open(path) catch return error.LibraryLoadFailed;
-        errdefer dl.close();
-
-        const vt: VTable = .{
-            .abi_version = dl.lookup(*const fn () callconv(.c) u32, "qt_abi_version") orelse return error.MissingSymbol,
-            .info = dl.lookup(*const fn (*Info) callconv(.c) Status, "qt_info") orelse return error.MissingSymbol,
-            .last_error = dl.lookup(*const fn (?[*]u8, usize) callconv(.c) usize, "qt_last_error") orelse return error.MissingSymbol,
-            .tok_open_json = dl.lookup(*const fn (?[*]const u8, usize, *?*RawTokenizer) callconv(.c) Status, "qt_tok_open_json") orelse return error.MissingSymbol,
-            .tok_free = dl.lookup(*const fn (?*RawTokenizer) callconv(.c) void, "qt_tok_free") orelse return error.MissingSymbol,
-            .tok_vocab_size = dl.lookup(*const fn (*const RawTokenizer, bool) callconv(.c) u32, "qt_tok_vocab_size") orelse return error.MissingSymbol,
-            .tok_encode = dl.lookup(*const fn (*const RawTokenizer, ?[*]const u8, usize, bool, bool, *?[*]u32, *usize) callconv(.c) Status, "qt_tok_encode") orelse return error.MissingSymbol,
-            .u32_free = dl.lookup(*const fn (?[*]u32, usize) callconv(.c) void, "qt_u32_free") orelse return error.MissingSymbol,
-            .bytes_free = dl.lookup(*const fn (?[*]u8, usize) callconv(.c) void, "qt_bytes_free") orelse return error.MissingSymbol,
-            .tok_decode = dl.lookup(*const fn (*const RawTokenizer, ?[*]const u32, usize, bool, *?[*]u8, *usize) callconv(.c) Status, "qt_tok_decode") orelse return error.MissingSymbol,
-            .tok_id_to_token = dl.lookup(*const fn (*const RawTokenizer, u32, *?[*]u8, *usize) callconv(.c) Status, "qt_tok_id_to_token") orelse return error.MissingSymbol,
-            .decode_stream_new = dl.lookup(*const fn (*const RawTokenizer, bool, *?*RawDecodeStream) callconv(.c) Status, "qt_decode_stream_new") orelse return error.MissingSymbol,
-            .decode_stream_step = dl.lookup(*const fn (*RawDecodeStream, u32, *?[*]const u8, *usize) callconv(.c) Status, "qt_decode_stream_step") orelse return error.MissingSymbol,
-            .decode_stream_free = dl.lookup(*const fn (?*RawDecodeStream) callconv(.c) void, "qt_decode_stream_free") orelse return error.MissingSymbol,
-            .normalize_chat_request = dl.lookup(*const fn (?[*]const u8, usize, *?[*]u8, *usize) callconv(.c) Status, "qt_normalize_chat_request") orelse return error.MissingSymbol,
-            .tpl_allowlist_count = dl.lookup(*const fn () callconv(.c) usize, "qt_tpl_allowlist_count") orelse return error.MissingSymbol,
-            .tpl_allowlist_sha256 = dl.lookup(*const fn (usize, ?[*]u8) callconv(.c) Status, "qt_tpl_allowlist_sha256") orelse return error.MissingSymbol,
-            .tpl_is_allowlisted = dl.lookup(*const fn (?[*]const u8, usize, ?[*]u8) callconv(.c) bool, "qt_tpl_is_allowlisted") orelse return error.MissingSymbol,
-            .tpl_open = dl.lookup(*const fn (?[*]const u8, usize, ?[*]const u8, usize, *?*RawTemplate) callconv(.c) Status, "qt_tpl_open") orelse return error.MissingSymbol,
-            .tpl_render = dl.lookup(*const fn (*const RawTemplate, ?[*]const u8, usize, i64, bool, *?[*]u8, *usize) callconv(.c) Status, "qt_tpl_render") orelse return error.MissingSymbol,
-            .tpl_free = dl.lookup(*const fn (?*RawTemplate) callconv(.c) void, "qt_tpl_free") orelse return error.MissingSymbol,
-        };
-
-        var lib = try openFromVTable(vt);
-        lib.dynlib = dl;
-        return lib;
-    }
-
-    /// Verify a resolved `VTable` (shared by `open` and unit tests).
-    pub fn openFromVTable(vt: VTable) OpenError!Library {
-        if (vt.abi_version() != ABI_REV) {
-            return error.AbiVersionMismatch;
-        }
-        var info: Info = .{};
-        switch (vt.info(&info)) {
-            .ok => {},
-            .panic => return error.DylibPanic,
-            else => return error.InvalidInfo,
-        }
-        if (info.abi_version != ABI_REV) {
-            return error.AbiVersionMismatch;
-        }
-        const tv_ptr = info.tokenizers_version orelse return error.InvalidInfo;
-        const rb_ptr = info.regex_backend orelse return error.InvalidInfo;
-        const mj_ptr = info.minijinja_version orelse return error.InvalidInfo;
-        const tv = std.mem.span(tv_ptr);
-        const rb = std.mem.span(rb_ptr);
-        const mj = std.mem.span(mj_ptr);
-        if (!std.mem.eql(u8, tv, PINNED_TOKENIZERS_CRATE)) {
-            return error.VersionMismatch;
-        }
-        if (!std.mem.eql(u8, mj, PINNED_MINIJINJA_CRATE)) {
-            return error.VersionMismatch;
-        }
-        if (!std.mem.eql(u8, rb, PINNED_REGEX_BACKEND)) {
-            return error.UnsupportedRegexBackend;
-        }
-        return .{
-            .dynlib = null,
-            .vt = vt,
-            .tokenizers_version = tv,
-            .minijinja_version = mj,
-            .regex_backend = rb,
-        };
-    }
-
-    pub fn close(self: *Library) void {
-        if (self.dynlib) |*dl| {
-            dl.close();
-            self.dynlib = null;
+/// Return the exact compiled-in chat-template SHA-256 allowlist (D4).
+/// Fails closed if the allowlist is empty, contains a non-64-lowercase-hex entry,
+/// or has duplicates.
+pub fn allowlistShasAlloc(allocator: Allocator) AllowlistError![][64]u8 {
+    diag.clear();
+    if (allowlist.ALLOWLIST.len == 0) return error.EmptyAllowlist;
+    const out = try allocator.alloc([64]u8, allowlist.ALLOWLIST.len);
+    errdefer allocator.free(out);
+    for (allowlist.ALLOWLIST, 0..) |entry, i| {
+        if (!isHex64(entry.sha256_hex)) return error.InvalidAllowlistSha;
+        out[i] = entry.sha256_hex.*;
+        for (out[0..i]) |prev| {
+            if (std.mem.eql(u8, &prev, &out[i])) return error.DuplicateAllowlistSha;
         }
     }
+    return out;
+}
 
-    /// Copy the current thread's last FFI diagnostic string into `allocator`.
-    pub fn lastErrorAlloc(self: *const Library, allocator: Allocator) Allocator.Error![]u8 {
-        const needed = self.vt.last_error(null, 0);
-        if (needed == 0) return allocator.alloc(u8, 0);
-        const buf = try allocator.alloc(u8, needed + 1);
-        defer allocator.free(buf);
-        const actual = self.vt.last_error(buf.ptr, buf.len);
-        const n = @min(actual, needed);
-        return allocator.dupe(u8, buf[0..n]);
-    }
+const DecoderKind = enum {
+    byte_level,
+    sentencepiece,
+    wordpiece,
+};
 
-    /// Normalize an OpenAI `/v1/chat/completions` JSON request body into canonical template input JSON (D10).
-    pub fn normalizeChatRequestAlloc(
-        self: *const Library,
-        allocator: Allocator,
-        raw_req_json: []const u8,
-    ) (Error || Allocator.Error)![]u8 {
-        var raw_ptr: ?[*]u8 = null;
-        var raw_len: usize = 0;
-        const ptr: ?[*]const u8 = if (raw_req_json.len > 0) raw_req_json.ptr else null;
-        try mapStatus(self.vt.normalize_chat_request(ptr, raw_req_json.len, &raw_ptr, &raw_len));
-        defer self.vt.bytes_free(raw_ptr, raw_len);
+const TokenizerMeta = struct {
+    base_vocab_size: u32 = 0,
+    post_bos_ids: []u32 = &.{},
+    post_eos_ids: []u32 = &.{},
+    normalizer_nfc: bool = false,
+    normalizer_prepend_always: bool = false,
+    normalizer_replace_space: bool = false,
+    pretok_digits_individual: bool = false,
+    pretok_classic_byte_level: bool = false,
+    pretok_add_prefix_space: bool = false,
+    /// True when the Split regex uses `\p{L}+` without `\p{M}` (Qwen2/Qwen3-0.6B),
+    /// as distinct from `[\p{L}\p{M}]+` (Qwen3.5).
+    pretok_qwen_no_marks: bool = false,
+    decoder_kind: DecoderKind = .sentencepiece,
+    decoder_replace_metaspace: bool = false,
+    decoder_byte_fallback: bool = false,
+    decoder_strip_leading_space: bool = false,
+    decoder_replace_before_byte_fallback: bool = false,
 
-        if (raw_len == 0) return allocator.alloc(u8, 0);
-        const slice = (raw_ptr orelse return error.InvalidArg)[0..raw_len];
-        return allocator.dupe(u8, slice);
-    }
-
-    /// Return the exact compiled-in chat-template SHA-256 allowlist exported by `libquicktok` (D4).
-    /// Fails closed if the allowlist is empty, contains a non-64-lowercase-hex entry, or has duplicates.
-    pub fn allowlistShasAlloc(self: *const Library, allocator: Allocator) AllowlistError![][64]u8 {
-        const count = self.vt.tpl_allowlist_count();
-        if (count == 0) return error.EmptyAllowlist;
-
-        const out = try allocator.alloc([64]u8, count);
-        errdefer allocator.free(out);
-
-        for (0..count) |i| {
-            try mapStatus(self.vt.tpl_allowlist_sha256(i, &out[i]));
-            if (!isHex64(&out[i])) return error.InvalidAllowlistSha;
-            for (out[0..i]) |prev| {
-                if (std.mem.eql(u8, &prev, &out[i])) return error.DuplicateAllowlistSha;
-            }
-        }
-        return out;
-    }
-
-    /// Return true iff `tpl_bytes` has a SHA-256 on the compiled-in allowlist (D4).
-    /// When `out_sha256_hex` is non-null, fills it with the 64 lowercase ASCII hex digits.
-    pub fn isTemplateAllowlisted(
-        self: *const Library,
-        tpl_bytes: []const u8,
-        out_sha256_hex: ?*[64]u8,
-    ) bool {
-        const ptr: ?[*]const u8 = if (tpl_bytes.len > 0) tpl_bytes.ptr else null;
-        const hex_ptr: ?[*]u8 = if (out_sha256_hex) |h| h else null;
-        return self.vt.tpl_is_allowlisted(ptr, tpl_bytes.len, hex_ptr);
+    fn deinit(self: *TokenizerMeta, allocator: Allocator) void {
+        if (self.post_bos_ids.len > 0) allocator.free(self.post_bos_ids);
+        if (self.post_eos_ids.len > 0) allocator.free(self.post_eos_ids);
     }
 };
 
-pub const Tokenizer = struct {
-    lib: *const Library,
-    handle: *RawTokenizer,
+fn inspectNormalizer(n: std.json.Value, meta: *TokenizerMeta) void {
+    if (n != .object) return;
+    const t = n.object.get("type") orelse return;
+    if (t != .string) return;
+    if (std.mem.eql(u8, t.string, "NFC")) {
+        meta.normalizer_nfc = true;
+    } else if (std.mem.eql(u8, t.string, "Sequence")) {
+        if (n.object.get("normalizers")) |subs| {
+            if (subs == .array) {
+                for (subs.array.items) |sub| inspectNormalizer(sub, meta);
+            }
+        }
+    } else if (std.mem.eql(u8, t.string, "Prepend")) {
+        if (n.object.get("prepend")) |p| {
+            if (p == .string and std.mem.eql(u8, p.string, METASPACE_UTF8)) {
+                meta.normalizer_prepend_always = true;
+            }
+        }
+    } else if (std.mem.eql(u8, t.string, "Replace")) {
+        const pat = n.object.get("pattern") orelse return;
+        const content = n.object.get("content") orelse return;
+        if (pat == .object and content == .string and std.mem.eql(u8, content.string, METASPACE_UTF8)) {
+            if (pat.object.get("String")) |s| {
+                if (s == .string and std.mem.eql(u8, s.string, " ")) {
+                    meta.normalizer_replace_space = true;
+                }
+            }
+        }
+    }
+}
 
-    pub fn openJsonBytes(lib: *const Library, json_bytes: []const u8) Error!Tokenizer {
-        var raw: ?*RawTokenizer = null;
-        const ptr: ?[*]const u8 = if (json_bytes.len > 0) json_bytes.ptr else null;
-        try mapStatus(lib.vt.tok_open_json(ptr, json_bytes.len, &raw));
+fn inspectPreTokenizer(pt: std.json.Value, meta: *TokenizerMeta, has_split: *bool) void {
+    if (pt != .object) return;
+    const t = pt.object.get("type") orelse return;
+    if (t != .string) return;
+    if (std.mem.eql(u8, t.string, "Sequence")) {
+        if (pt.object.get("pretokenizers")) |subs| {
+            if (subs == .array) {
+                for (subs.array.items) |sub| inspectPreTokenizer(sub, meta, has_split);
+            }
+        }
+    } else if (std.mem.eql(u8, t.string, "Split")) {
+        has_split.* = true;
+        if (pt.object.get("pattern")) |pat| {
+            if (pat == .object) {
+                if (pat.object.get("Regex")) |rx| {
+                    if (rx == .string and
+                        std.mem.indexOf(u8, rx.string, "\\p{L}+") != null and
+                        std.mem.indexOf(u8, rx.string, "\\p{M}") == null and
+                        std.mem.indexOf(u8, rx.string, "\\p{Lu}") == null)
+                    {
+                        meta.pretok_qwen_no_marks = true;
+                    }
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, t.string, "Digits")) {
+        if (pt.object.get("individual_digits")) |ind| {
+            if (ind == .bool and ind.bool) {
+                meta.pretok_digits_individual = true;
+            }
+        }
+    } else if (std.mem.eql(u8, t.string, "ByteLevel")) {
+        const use_regex = if (pt.object.get("use_regex")) |ur| (ur == .bool and ur.bool) else true;
+        const add_prefix_space = if (pt.object.get("add_prefix_space")) |aps| (aps == .bool and aps.bool) else false;
+        if (add_prefix_space) meta.pretok_add_prefix_space = true;
+        if (use_regex and !has_split.*) {
+            meta.pretok_classic_byte_level = true;
+        }
+    }
+}
+
+fn inspectDecoder(dec: std.json.Value, meta: *TokenizerMeta, replace_ord: *?usize, bf_ord: *?usize, step_idx: *usize) void {
+    if (dec != .object) return;
+    const t = dec.object.get("type") orelse return;
+    if (t != .string) return;
+    if (std.mem.eql(u8, t.string, "Sequence")) {
+        if (dec.object.get("decoders")) |subs| {
+            if (subs == .array) {
+                for (subs.array.items) |sub| inspectDecoder(sub, meta, replace_ord, bf_ord, step_idx);
+            }
+        }
+        return;
+    }
+    const idx = step_idx.*;
+    step_idx.* += 1;
+    if (std.mem.eql(u8, t.string, "ByteLevel")) {
+        meta.decoder_kind = .byte_level;
+    } else if (std.mem.eql(u8, t.string, "WordPiece")) {
+        meta.decoder_kind = .wordpiece;
+    } else if (std.mem.eql(u8, t.string, "Metaspace")) {
+        meta.decoder_kind = .sentencepiece;
+        meta.decoder_replace_metaspace = true;
+        if (replace_ord.* == null) replace_ord.* = idx;
+        const ps = dec.object.get("prepend_scheme");
+        if (ps == null or (ps.? == .string and !std.mem.eql(u8, ps.?.string, "never"))) {
+            meta.decoder_strip_leading_space = true;
+        }
+    } else if (std.mem.eql(u8, t.string, "Replace")) {
+        const pat = dec.object.get("pattern") orelse return;
+        const content = dec.object.get("content") orelse return;
+        if (pat == .object and content == .string and std.mem.eql(u8, content.string, " ")) {
+            if (pat.object.get("String")) |s| {
+                if (s == .string and std.mem.eql(u8, s.string, METASPACE_UTF8)) {
+                    meta.decoder_replace_metaspace = true;
+                    if (replace_ord.* == null) replace_ord.* = idx;
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, t.string, "ByteFallback")) {
+        meta.decoder_byte_fallback = true;
+        if (bf_ord.* == null) bf_ord.* = idx;
+    } else if (std.mem.eql(u8, t.string, "Strip")) {
+        const content = dec.object.get("content") orelse return;
+        const start = dec.object.get("start") orelse return;
+        if (content == .string and std.mem.eql(u8, content.string, " ") and start == .integer and start.integer >= 1) {
+            meta.decoder_strip_leading_space = true;
+        }
+    }
+}
+
+fn parsePostProcessor(
+    allocator: Allocator,
+    pp: std.json.Value,
+    bos_out: *std.ArrayList(u32),
+    eos_out: *std.ArrayList(u32),
+) Allocator.Error!void {
+    if (pp != .object) return;
+    const t = pp.object.get("type") orelse return;
+    if (t != .string) return;
+    if (std.mem.eql(u8, t.string, "Sequence")) {
+        if (pp.object.get("processors")) |subs| {
+            if (subs == .array) {
+                for (subs.array.items) |sub| {
+                    try parsePostProcessor(allocator, sub, bos_out, eos_out);
+                }
+            }
+        }
+        return;
+    }
+    if (!std.mem.eql(u8, t.string, "TemplateProcessing")) return;
+    const single = pp.object.get("single") orelse return;
+    const specials = pp.object.get("special_tokens") orelse return;
+    if (single != .array or specials != .object) return;
+
+    var seen_seq = false;
+    for (single.array.items) |item| {
+        if (item != .object) continue;
+        if (item.object.get("Sequence") != null) {
+            seen_seq = true;
+            continue;
+        }
+        if (item.object.get("SpecialToken")) |st| {
+            if (st != .object) continue;
+            const name_val = st.object.get("id") orelse continue;
+            if (name_val != .string) continue;
+            const spec_entry = specials.object.get(name_val.string) orelse continue;
+            if (spec_entry != .object) continue;
+            const ids_val = spec_entry.object.get("ids") orelse continue;
+            if (ids_val != .array) continue;
+            const target = if (!seen_seq) bos_out else eos_out;
+            for (ids_val.array.items) |id_val| {
+                if (id_val == .integer and id_val.integer >= 0 and id_val.integer <= std.math.maxInt(u32)) {
+                    try target.append(allocator, @intCast(id_val.integer));
+                }
+            }
+        }
+    }
+}
+
+fn parseAndValidateMeta(
+    allocator: Allocator,
+    json_bytes: []const u8,
+) (Error || Allocator.Error)!TokenizerMeta {
+    if (json_bytes.len == 0) {
+        diag.set("tokenizer.json input is empty");
+        return error.InvalidArg;
+    }
+    if (!std.unicode.utf8ValidateSlice(json_bytes)) {
+        diag.set("tokenizer.json is not valid UTF-8");
+        return error.InvalidUtf8;
+    }
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            diag.set("tokenizer.json is not valid JSON");
+            return error.LoadFailed;
+        },
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) {
+        diag.set("tokenizer.json root must be a JSON object");
+        return error.LoadFailed;
+    }
+    const root = parsed.value.object;
+    const model_val = root.get("model") orelse {
+        diag.set("tokenizer.json missing required 'model' object");
+        return error.LoadFailed;
+    };
+    if (model_val != .object) {
+        diag.set("tokenizer.json 'model' must be a JSON object");
+        return error.LoadFailed;
+    }
+    const vocab_val = model_val.object.get("vocab") orelse {
+        diag.set("tokenizer.json missing required 'model.vocab' object");
+        return error.LoadFailed;
+    };
+    if (vocab_val != .object) {
+        diag.set("tokenizer.json 'model.vocab' must be a JSON object");
+        return error.LoadFailed;
+    }
+
+    // Validate vocab entries so upstream parser cannot trap on bad types.
+    var vit = vocab_val.object.iterator();
+    while (vit.next()) |e| {
+        if (e.value_ptr.* != .integer or e.value_ptr.integer < 0 or e.value_ptr.integer > std.math.maxInt(u32)) {
+            diag.set("tokenizer.json 'model.vocab' contains non-u32 token ID");
+            return error.LoadFailed;
+        }
+    }
+
+    // Validate merges array if present.
+    if (model_val.object.get("merges")) |mv| {
+        if (mv != .array) {
+            diag.set("tokenizer.json 'model.merges' must be an array");
+            return error.LoadFailed;
+        }
+    }
+
+    // Validate added_tokens array and fail closed on unsupported matching modifiers.
+    if (root.get("added_tokens")) |at_val| {
+        if (at_val != .array) {
+            diag.set("tokenizer.json 'added_tokens' must be an array");
+            return error.LoadFailed;
+        }
+        for (at_val.array.items) |item| {
+            if (item != .object) {
+                diag.set("tokenizer.json 'added_tokens' entry must be an object");
+                return error.LoadFailed;
+            }
+            const id_v = item.object.get("id") orelse {
+                diag.set("tokenizer.json 'added_tokens' entry missing 'id'");
+                return error.LoadFailed;
+            };
+            const content_v = item.object.get("content") orelse {
+                diag.set("tokenizer.json 'added_tokens' entry missing 'content'");
+                return error.LoadFailed;
+            };
+            if (id_v != .integer or id_v.integer < 0 or id_v.integer > std.math.maxInt(u32) or content_v != .string) {
+                diag.set("tokenizer.json 'added_tokens' entry has invalid 'id' or 'content'");
+                return error.LoadFailed;
+            }
+            inline for (.{ "single_word", "lstrip", "rstrip" }) |flag| {
+                if (item.object.get(flag)) |fv| {
+                    if (fv == .bool and fv.bool) {
+                        diag.set("tokenizer.json uses unsupported added_tokens flag: " ++ flag);
+                        return error.LoadFailed;
+                    }
+                }
+            }
+        }
+    }
+
+    var meta: TokenizerMeta = .{
+        .base_vocab_size = @intCast(vocab_val.object.count()),
+    };
+    errdefer meta.deinit(allocator);
+
+    if (root.get("normalizer")) |norm_val| {
+        inspectNormalizer(norm_val, &meta);
+    }
+
+    var has_split = false;
+    if (root.get("pre_tokenizer")) |pt_val| {
+        inspectPreTokenizer(pt_val, &meta, &has_split);
+    }
+
+    var replace_ord: ?usize = null;
+    var bf_ord: ?usize = null;
+    var dec_step: usize = 0;
+    if (root.get("decoder")) |dec_val| {
+        inspectDecoder(dec_val, &meta, &replace_ord, &bf_ord, &dec_step);
+    }
+    if (replace_ord != null and bf_ord != null and replace_ord.? < bf_ord.?) {
+        meta.decoder_replace_before_byte_fallback = true;
+    }
+
+    var bos_list: std.ArrayList(u32) = .empty;
+    defer bos_list.deinit(allocator);
+    var eos_list: std.ArrayList(u32) = .empty;
+    defer eos_list.deinit(allocator);
+    if (root.get("post_processor")) |pp_val| {
+        try parsePostProcessor(allocator, pp_val, &bos_list, &eos_list);
+    }
+    if (bos_list.items.len > 0) meta.post_bos_ids = try bos_list.toOwnedSlice(allocator);
+    if (eos_list.items.len > 0) meta.post_eos_ids = try eos_list.toOwnedSlice(allocator);
+
+    return meta;
+}
+
+/// WHATWG / Rust `String::from_utf8_lossy` maximal-subpart U+FFFD replacement.
+/// Preserves valid UTF-8 byte runs verbatim and replaces each maximal invalid
+/// prefix with a single U+FFFD (matching HF `tokenizers-0.22.1` and `DecodeStream`).
+pub fn utf8LossyAlloc(allocator: Allocator, bytes: []const u8) Allocator.Error![]u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) {
+        return allocator.dupe(u8, bytes);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, bytes.len);
+
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b0 = bytes[i];
+        if (b0 < 0x80) {
+            try out.append(allocator, b0);
+            i += 1;
+            continue;
+        }
+        if (b0 >= 0xC2 and b0 <= 0xDF) {
+            if (i + 1 < bytes.len and (bytes[i + 1] & 0xC0) == 0x80) {
+                try out.appendSlice(allocator, bytes[i .. i + 2]);
+                i += 2;
+            } else {
+                try out.appendSlice(allocator, REPLACEMENT_UTF8);
+                i += 1;
+            }
+            continue;
+        }
+        if (b0 >= 0xE0 and b0 <= 0xEF) {
+            const b1_ok = i + 1 < bytes.len and switch (b0) {
+                0xE0 => bytes[i + 1] >= 0xA0 and bytes[i + 1] <= 0xBF,
+                0xED => bytes[i + 1] >= 0x80 and bytes[i + 1] <= 0x9F,
+                else => (bytes[i + 1] & 0xC0) == 0x80,
+            };
+            if (b1_ok) {
+                if (i + 2 < bytes.len and (bytes[i + 2] & 0xC0) == 0x80) {
+                    try out.appendSlice(allocator, bytes[i .. i + 3]);
+                    i += 3;
+                } else {
+                    try out.appendSlice(allocator, REPLACEMENT_UTF8);
+                    i += 2;
+                }
+            } else {
+                try out.appendSlice(allocator, REPLACEMENT_UTF8);
+                i += 1;
+            }
+            continue;
+        }
+        if (b0 >= 0xF0 and b0 <= 0xF4) {
+            const b1_ok = i + 1 < bytes.len and switch (b0) {
+                0xF0 => bytes[i + 1] >= 0x90 and bytes[i + 1] <= 0xBF,
+                0xF4 => bytes[i + 1] >= 0x80 and bytes[i + 1] <= 0x8F,
+                else => (bytes[i + 1] & 0xC0) == 0x80,
+            };
+            if (b1_ok) {
+                const b2_ok = i + 2 < bytes.len and (bytes[i + 2] & 0xC0) == 0x80;
+                if (b2_ok) {
+                    if (i + 3 < bytes.len and (bytes[i + 3] & 0xC0) == 0x80) {
+                        try out.appendSlice(allocator, bytes[i .. i + 4]);
+                        i += 4;
+                    } else {
+                        try out.appendSlice(allocator, REPLACEMENT_UTF8);
+                        i += 3;
+                    }
+                } else {
+                    try out.appendSlice(allocator, REPLACEMENT_UTF8);
+                    i += 2;
+                }
+            } else {
+                try out.appendSlice(allocator, REPLACEMENT_UTF8);
+                i += 1;
+            }
+            continue;
+        }
+        // Invalid lead byte or stray continuation byte.
+        try out.appendSlice(allocator, REPLACEMENT_UTF8);
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn decodeCodepointAt(text: []const u8, pos: usize) struct { cp: u21, len: usize } {
+    const b = text[pos];
+    if (b < 0x80) return .{ .cp = b, .len = 1 };
+    const n = std.unicode.utf8ByteSequenceLength(b) catch return .{ .cp = b, .len = 1 };
+    if (pos + n > text.len) return .{ .cp = b, .len = 1 };
+    const cp = std.unicode.utf8Decode(text[pos .. pos + n]) catch return .{ .cp = b, .len = 1 };
+    return .{ .cp = cp, .len = n };
+}
+
+fn isGpt2Letter(cp: u21) bool {
+    return mlx_serve_text.tokenizer.isLetter(cp);
+}
+
+fn isGpt2Digit(cp: u21) bool {
+    return mlx_serve_text.tokenizer.isDigit(cp);
+}
+
+fn isGpt2Ws(cp: u21) bool {
+    return mlx_serve_text.tokenizer.isWhitespaceCp(cp);
+}
+
+/// Classic GPT-2 `ByteLevel(use_regex=true)` pre-tokenizer:
+/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+fn classicByteLevelPreTokenize(
+    allocator: Allocator,
+    text: []const u8,
+    pieces: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < text.len) {
+        const start = i;
+
+        // 1. Exact case-sensitive English contractions: 's|'t|'re|'ve|'m|'ll|'d
+        if (text[i] == '\'' and i + 1 < text.len) {
+            const c1 = text[i + 1];
+            if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') {
+                i += 2;
+                try pieces.append(allocator, text[start..i]);
+                continue;
+            }
+            if (i + 2 < text.len) {
+                const c2 = text[i + 2];
+                if ((c1 == 'r' and c2 == 'e') or (c1 == 'v' and c2 == 'e') or (c1 == 'l' and c2 == 'l')) {
+                    i += 3;
+                    try pieces.append(allocator, text[start..i]);
+                    continue;
+                }
+            }
+        }
+
+        // 2. ` ?\p{L}+`
+        {
+            const p = if (text[i] == ' ') i + 1 else i;
+            if (p < text.len and isGpt2Letter(decodeCodepointAt(text, p).cp)) {
+                var j = p;
+                while (j < text.len) {
+                    const c = decodeCodepointAt(text, j);
+                    if (!isGpt2Letter(c.cp)) break;
+                    j += c.len;
+                }
+                i = j;
+                try pieces.append(allocator, text[start..i]);
+                continue;
+            }
+        }
+
+        // 3. ` ?\p{N}+`
+        {
+            const p = if (text[i] == ' ') i + 1 else i;
+            if (p < text.len and isGpt2Digit(decodeCodepointAt(text, p).cp)) {
+                var j = p;
+                while (j < text.len) {
+                    const c = decodeCodepointAt(text, j);
+                    if (!isGpt2Digit(c.cp)) break;
+                    j += c.len;
+                }
+                i = j;
+                try pieces.append(allocator, text[start..i]);
+                continue;
+            }
+        }
+
+        // 4. ` ?[^\s\p{L}\p{N}]+`
+        {
+            const p = if (text[i] == ' ') i + 1 else i;
+            if (p < text.len) {
+                const first = decodeCodepointAt(text, p);
+                if (!isGpt2Ws(first.cp) and !isGpt2Letter(first.cp) and !isGpt2Digit(first.cp)) {
+                    var j = p + first.len;
+                    while (j < text.len) {
+                        const c = decodeCodepointAt(text, j);
+                        if (isGpt2Ws(c.cp) or isGpt2Letter(c.cp) or isGpt2Digit(c.cp)) break;
+                        j += c.len;
+                    }
+                    i = j;
+                    try pieces.append(allocator, text[start..i]);
+                    continue;
+                }
+            }
+        }
+
+        // 5. `\s+(?!\S)` and 6. `\s+`
+        if (isGpt2Ws(decodeCodepointAt(text, i).cp)) {
+            var j = i;
+            var last = i;
+            while (j < text.len) {
+                const c = decodeCodepointAt(text, j);
+                if (!isGpt2Ws(c.cp)) break;
+                last = j;
+                j += c.len;
+            }
+            if (j < text.len and last > i) {
+                i = last;
+            } else {
+                i = j;
+            }
+            try pieces.append(allocator, text[start..i]);
+            continue;
+        }
+
+        // Fallback (unreachable for valid UTF-8).
+        const c = decodeCodepointAt(text, i);
+        i += c.len;
+        try pieces.append(allocator, text[start..i]);
+    }
+}
+
+/// Unicode 11.0-17.0 combining-mark and Gurung-Khema / Kirat-Rai ranges that
+/// `mlx-serve`'s Unicode 17.0 `nfc_table.zig` assigns non-zero CCC or compositions to,
+/// whereas HF `tokenizers-0.22.1` (`unicode-normalization 0.1.24`, Unicode 10.0)
+/// leaves untouched as starter barriers.
+const HF_NFC_BARRIER_RANGES = [_][2]u21{
+    .{ 0x07FD, 0x07FD },   .{ 0x0897, 0x089F },   .{ 0x08CA, 0x08D3 },   .{ 0x09FE, 0x09FE },
+    .{ 0x0C3C, 0x0C3C },   .{ 0x0D3B, 0x0D3C },   .{ 0x0EBA, 0x0EBA },   .{ 0x1715, 0x1715 },
+    .{ 0x1ABF, 0x1ADD },   .{ 0x1AE0, 0x1AEB },   .{ 0x1DF6, 0x1DFA },   .{ 0xA82C, 0xA82C },
+    .{ 0x10D24, 0x10D27 }, .{ 0x10D69, 0x10D6D }, .{ 0x10EAB, 0x10EAC }, .{ 0x10EFA, 0x10EFB },
+    .{ 0x10EFD, 0x10EFF }, .{ 0x10F46, 0x10F50 }, .{ 0x10F82, 0x10F85 }, .{ 0x11070, 0x11070 },
+    .{ 0x1133B, 0x1133B }, .{ 0x113CE, 0x113D0 }, .{ 0x1145E, 0x1145E }, .{ 0x11839, 0x1183A },
+    .{ 0x1193D, 0x1193E }, .{ 0x11943, 0x11943 }, .{ 0x119E0, 0x119E0 }, .{ 0x11A34, 0x11A34 },
+    .{ 0x11A47, 0x11A47 }, .{ 0x11A99, 0x11A99 }, .{ 0x11D42, 0x11D42 }, .{ 0x11D44, 0x11D45 },
+    .{ 0x11D97, 0x11D97 }, .{ 0x11F41, 0x11F42 }, .{ 0x1611E, 0x16129 }, .{ 0x1612F, 0x1612F },
+    .{ 0x16D63, 0x16D6A }, .{ 0x16FF0, 0x16FF1 }, .{ 0x1E08F, 0x1E08F }, .{ 0x1E130, 0x1E136 },
+    .{ 0x1E2AE, 0x1E2AE }, .{ 0x1E2EC, 0x1E2EF }, .{ 0x1E4EC, 0x1E4EF }, .{ 0x1E5EE, 0x1E5EF },
+    .{ 0x1E6E3, 0x1E6E3 }, .{ 0x1E6E6, 0x1E6E6 }, .{ 0x1E6EE, 0x1E6EF }, .{ 0x1E6F5, 0x1E6F5 },
+};
+
+fn isHfNfcBarrier(cp: u21) bool {
+    if (cp < 0x07FD) return false;
+    var lo: usize = 0;
+    var hi: usize = HF_NFC_BARRIER_RANGES.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (cp < HF_NFC_BARRIER_RANGES[mid][0]) {
+            hi = mid;
+        } else if (cp > HF_NFC_BARRIER_RANGES[mid][1]) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn nfcNormalizeSlice(allocator: Allocator, s: []const u8) (Error || Allocator.Error)!?[]u8 {
+    return mlx_serve_text.nfc.normalize(allocator, s) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => {
+            diag.set("NFC normalization failed");
+            return error.EncodeFailed;
+        },
+    };
+}
+
+/// NFC normalization matching HF `tokenizers-0.22.1` exactly, delegating to
+/// `mlx_serve_text.nfc.normalize` around the Unicode 11-17 barrier codepoints.
+/// Returns `null` when `text` is already normalized (zero allocations on ASCII).
+fn nfcNormalizeHfCompat(allocator: Allocator, text: []const u8) (Error || Allocator.Error)!?[]u8 {
+    // Fast scan: check if any non-ASCII byte exists, and whether any barrier exists.
+    var has_non_ascii = false;
+    var has_barrier = false;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] < 0x80) {
+            i += 1;
+            continue;
+        }
+        has_non_ascii = true;
+        const c = decodeCodepointAt(text, i);
+        if (isHfNfcBarrier(c.cp)) {
+            has_barrier = true;
+            break;
+        }
+        i += c.len;
+    }
+    if (!has_non_ascii) return null;
+    if (!has_barrier) return nfcNormalizeSlice(allocator, text);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, text.len);
+    var seg_start: usize = 0;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        if (text[pos] < 0x80) {
+            pos += 1;
+            continue;
+        }
+        const c = decodeCodepointAt(text, pos);
+        if (isHfNfcBarrier(c.cp)) {
+            if (pos > seg_start) {
+                const seg = text[seg_start..pos];
+                const norm = try nfcNormalizeSlice(allocator, seg);
+                defer if (norm) |n| allocator.free(n);
+                try out.appendSlice(allocator, norm orelse seg);
+            }
+            try out.appendSlice(allocator, text[pos .. pos + c.len]);
+            pos += c.len;
+            seg_start = pos;
+        } else {
+            pos += c.len;
+        }
+    }
+    if (seg_start < text.len) {
+        const seg = text[seg_start..];
+        const norm = try nfcNormalizeSlice(allocator, seg);
+        defer if (norm) |n| allocator.free(n);
+        try out.appendSlice(allocator, norm orelse seg);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Qwen2/Qwen3-0.6B Split pre-tokenizer (`\p{L}+` without `\p{M}`):
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn qwenNoMarksPreTokenize(
+    allocator: Allocator,
+    text: []const u8,
+    digit_group: u8,
+    pieces: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < text.len) {
+        const start = i;
+
+        // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if (text[i] == '\'' and i + 1 < text.len) {
+            const c1 = std.ascii.toLower(text[i + 1]);
+            if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') {
+                i += 2;
+                try pieces.append(allocator, text[start..i]);
+                continue;
+            }
+            if (i + 2 < text.len) {
+                const c2 = std.ascii.toLower(text[i + 2]);
+                if ((c1 == 'r' and c2 == 'e') or (c1 == 'v' and c2 == 'e') or (c1 == 'l' and c2 == 'l')) {
+                    i += 3;
+                    try pieces.append(allocator, text[start..i]);
+                    continue;
+                }
+            }
+        }
+
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        {
+            const c0 = decodeCodepointAt(text, i);
+            var matched_end: ?usize = null;
+            if (!isGpt2Letter(c0.cp) and !isGpt2Digit(c0.cp) and text[i] != '\r' and text[i] != '\n') {
+                const after = i + c0.len;
+                if (after < text.len and isGpt2Letter(decodeCodepointAt(text, after).cp)) {
+                    var j = after;
+                    while (j < text.len) {
+                        const c = decodeCodepointAt(text, j);
+                        if (!isGpt2Letter(c.cp)) break;
+                        j += c.len;
+                    }
+                    matched_end = j;
+                }
+            }
+            if (matched_end == null and isGpt2Letter(c0.cp)) {
+                var j = i + c0.len;
+                while (j < text.len) {
+                    const c = decodeCodepointAt(text, j);
+                    if (!isGpt2Letter(c.cp)) break;
+                    j += c.len;
+                }
+                matched_end = j;
+            }
+            if (matched_end) |end| {
+                i = end;
+                try pieces.append(allocator, text[start..i]);
+                continue;
+            }
+        }
+
+        // 3. \p{N} (up to digit_group)
+        if (isGpt2Digit(decodeCodepointAt(text, i).cp)) {
+            i += decodeCodepointAt(text, i).len;
+            var taken: u8 = 1;
+            while (taken < digit_group and i < text.len) : (taken += 1) {
+                const c = decodeCodepointAt(text, i);
+                if (!isGpt2Digit(c.cp)) break;
+                i += c.len;
+            }
+            try pieces.append(allocator, text[start..i]);
+            continue;
+        }
+
+        // 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+        {
+            const p = if (text[i] == ' ') i + 1 else i;
+            if (p < text.len) {
+                const first = decodeCodepointAt(text, p);
+                if (!isGpt2Ws(first.cp) and !isGpt2Letter(first.cp) and !isGpt2Digit(first.cp)) {
+                    var j = p + first.len;
+                    while (j < text.len) {
+                        const c = decodeCodepointAt(text, j);
+                        if (isGpt2Ws(c.cp) or isGpt2Letter(c.cp) or isGpt2Digit(c.cp)) break;
+                        j += c.len;
+                    }
+                    while (j < text.len and (text[j] == '\r' or text[j] == '\n')) j += 1;
+                    i = j;
+                    try pieces.append(allocator, text[start..i]);
+                    continue;
+                }
+            }
+        }
+
+        // 5. `\s*[\r\n]+`
+        {
+            var j = i;
+            var nl_end: ?usize = null;
+            while (j < text.len) {
+                const c = decodeCodepointAt(text, j);
+                if (!isGpt2Ws(c.cp)) break;
+                j += c.len;
+                if (c.cp == '\r' or c.cp == '\n') nl_end = j;
+            }
+            if (nl_end) |end| {
+                i = end;
+                try pieces.append(allocator, text[start..i]);
+                continue;
+            }
+        }
+
+        // 6. `\s+(?!\S)` and 7. `\s+`
+        if (isGpt2Ws(decodeCodepointAt(text, i).cp)) {
+            var j = i;
+            var last = i;
+            while (j < text.len) {
+                const c = decodeCodepointAt(text, j);
+                if (!isGpt2Ws(c.cp)) break;
+                last = j;
+                j += c.len;
+            }
+            i = if (j < text.len and last > i) last else j;
+            try pieces.append(allocator, text[start..i]);
+            continue;
+        }
+
+        const c = decodeCodepointAt(text, i);
+        i += c.len;
+        try pieces.append(allocator, text[start..i]);
+    }
+}
+
+/// Strict HF BPE merge for byte-level pieces: unlike `mlx-serve`'s `bpeMergeInto` fallback
+/// (which re-encodes missing symbols' UTF-8 bytes), matches HF `tokenizers-0.22.1` when
+/// `unk_token == null` and `byte_fallback == false` (omits unknown symbols, e.g. SmolLM2).
+fn bpeMergeStrictInto(
+    tok: *const UpstreamTok,
+    allocator: Allocator,
+    input: []const u8,
+    out: *std.ArrayList(u32),
+) Allocator.Error!void {
+    if (input.len == 0) return;
+    if (tok.ignore_merges) {
+        if (tok.vocab.get(input)) |id| {
+            try out.append(allocator, id);
+            return;
+        }
+    }
+
+    const Node = struct {
+        sym: []const u8,
+        prev: i32,
+        next: i32,
+        ver: u32,
+        id: u32,
+    };
+    const no_id = std.math.maxInt(u32);
+    const Cand = struct {
+        rank: u32,
+        left: u32,
+        right: u32,
+        lver: u32,
+        rver: u32,
+        merged: u32,
+        fn less(a: @This(), b: @This()) bool {
+            if (a.rank != b.rank) return a.rank < b.rank;
+            return a.left < b.left;
+        }
+    };
+    const MinHeap = struct {
+        items: std.ArrayList(Cand) = .empty,
+        fn deinit(self: *@This(), a: Allocator) void {
+            self.items.deinit(a);
+        }
+        fn push(self: *@This(), a: Allocator, c: Cand) Allocator.Error!void {
+            try self.items.append(a, c);
+            var k = self.items.items.len - 1;
+            while (k > 0) {
+                const p = (k - 1) / 2;
+                if (!Cand.less(self.items.items[k], self.items.items[p])) break;
+                std.mem.swap(Cand, &self.items.items[k], &self.items.items[p]);
+                k = p;
+            }
+        }
+        fn pop(self: *@This()) ?Cand {
+            if (self.items.items.len == 0) return null;
+            const top = self.items.items[0];
+            const last = self.items.pop().?;
+            if (self.items.items.len > 0) {
+                self.items.items[0] = last;
+                var k: usize = 0;
+                const n = self.items.items.len;
+                while (true) {
+                    var best = k;
+                    const l = 2 * k + 1;
+                    const r = 2 * k + 2;
+                    if (l < n and Cand.less(self.items.items[l], self.items.items[best])) best = l;
+                    if (r < n and Cand.less(self.items.items[r], self.items.items[best])) best = r;
+                    if (best == k) break;
+                    std.mem.swap(Cand, &self.items.items[k], &self.items.items[best]);
+                    k = best;
+                }
+            }
+            return top;
+        }
+    };
+
+    var nodes: std.ArrayList(Node) = .empty;
+    defer nodes.deinit(allocator);
+
+    // Build initial symbol list matching HF `BPE::merge_word`: drop unknown symbols
+    // (or map to `unk_id` with `fuse_unk`) BEFORE running BPE merges so remaining
+    // symbols become adjacent and merge identically to HF `tokenizers-0.22.1`.
+    var idx: usize = 0;
+    while (idx < input.len) {
+        const char_len = std.unicode.utf8ByteSequenceLength(input[idx]) catch 1;
+        const end = @min(idx + char_len, input.len);
+        const sym = input[idx..end];
+        idx = end;
+        const tok_id: u32 = tok.vocab.get(sym) orelse blk: {
+            if (tok.unk_id) |unk| {
+                if (tok.fuse_unk and nodes.items.len > 0 and nodes.items[nodes.items.len - 1].id == unk) {
+                    continue;
+                }
+                break :blk unk;
+            }
+            continue;
+        };
+        const i: i32 = @intCast(nodes.items.len);
+        if (i > 0) nodes.items[@intCast(i - 1)].next = i;
+        try nodes.append(allocator, .{
+            .sym = tok.id_to_token.get(tok_id) orelse sym,
+            .prev = i - 1,
+            .next = -1,
+            .ver = 0,
+            .id = tok_id,
+        });
+    }
+
+    var heap: MinHeap = .{};
+    defer heap.deinit(allocator);
+
+    const pushCand = struct {
+        fn f(t: *const UpstreamTok, a: Allocator, h: *MinHeap, ns: []const Node, l: u32, r: u32) Allocator.Error!void {
+            if (t.id_merges) |m| {
+                const got = m.get(@as(u64, ns[l].id) << 32 | ns[r].id) orelse return;
+                return h.push(a, .{ .rank = got.rank, .left = l, .right = r, .lver = ns[l].ver, .rver = ns[r].ver, .merged = got.id });
+            }
+            if (t.merge_ranks.get(.{ .left = ns[l].sym, .right = ns[r].sym })) |rank| {
+                var cat_buf: [512]u8 = undefined;
+                const merged_id: u32 = if (ns[l].sym.len + ns[r].sym.len <= cat_buf.len) blk: {
+                    @memcpy(cat_buf[0..ns[l].sym.len], ns[l].sym);
+                    @memcpy(cat_buf[ns[l].sym.len .. ns[l].sym.len + ns[r].sym.len], ns[r].sym);
+                    break :blk t.vocab.get(cat_buf[0 .. ns[l].sym.len + ns[r].sym.len]) orelse no_id;
+                } else no_id;
+                if (merged_id != no_id) {
+                    return h.push(a, .{ .rank = rank, .left = l, .right = r, .lver = ns[l].ver, .rver = ns[r].ver, .merged = merged_id });
+                }
+            }
+        }
+    }.f;
+
+    if (nodes.items.len > 1) {
+        for (0..nodes.items.len - 1) |j| {
+            try pushCand(tok, allocator, &heap, nodes.items, @intCast(j), @intCast(j + 1));
+        }
+    }
+
+    while (heap.pop()) |c| {
+        const ns = nodes.items;
+        if (ns[c.left].ver != c.lver or ns[c.right].ver != c.rver) continue;
+        ns[c.left].id = c.merged;
+        ns[c.left].sym = tok.id_to_token.get(c.merged) orelse ns[c.left].sym;
+        ns[c.left].ver += 1;
+        ns[c.right].ver += 1;
+        ns[c.left].next = ns[c.right].next;
+        if (ns[c.right].next >= 0) ns[@intCast(ns[c.right].next)].prev = @intCast(c.left);
+        if (ns[c.left].prev >= 0) try pushCand(tok, allocator, &heap, ns, @intCast(ns[c.left].prev), c.left);
+        if (ns[c.left].next >= 0) try pushCand(tok, allocator, &heap, ns, c.left, @intCast(ns[c.left].next));
+    }
+
+    var cur: i32 = if (nodes.items.len > 0) 0 else -1;
+    while (cur >= 0) : (cur = nodes.items[@intCast(cur)].next) {
+        try out.append(allocator, nodes.items[@intCast(cur)].id);
+    }
+}
+
+fn encodeByteLevelPieceStrict(
+    tok: *const UpstreamTok,
+    allocator: Allocator,
+    piece: []const u8,
+    out: *std.ArrayList(u32),
+) Allocator.Error!void {
+    var mapped: std.ArrayList(u8) = .empty;
+    defer mapped.deinit(allocator);
+    try mapped.ensureTotalCapacity(allocator, piece.len * 2);
+
+    var utf8_buf: [4]u8 = undefined;
+    for (piece) |b| {
+        const cp = tok.byte_to_unicode[b];
+        const n = std.unicode.utf8Encode(cp, &utf8_buf) catch unreachable;
+        mapped.appendSliceAssumeCapacity(utf8_buf[0..n]);
+    }
+    try bpeMergeStrictInto(tok, allocator, mapped.items, out);
+}
+
+fn encodeClassicByteLevelSegment(
+    tok: *const UpstreamTok,
+    allocator: Allocator,
+    text: []const u8,
+    digits_individual: bool,
+    add_prefix_space: bool,
+    out: *std.ArrayList(u32),
+) Allocator.Error!void {
+    if (text.len == 0) return;
+
+    var prefixed: ?[]u8 = null;
+    defer if (prefixed) |p| allocator.free(p);
+    const work_text: []const u8 = if (add_prefix_space and text[0] != ' ') blk: {
+        const buf = try allocator.alloc(u8, text.len + 1);
+        buf[0] = ' ';
+        @memcpy(buf[1..], text);
+        prefixed = buf;
+        break :blk buf;
+    } else text;
+
+    var pieces: std.ArrayList([]const u8) = .empty;
+    defer pieces.deinit(allocator);
+
+    if (digits_individual) {
+        // HF `Digits(individual_digits=true)`: isolate each individual `\p{N}` codepoint
+        // before running `ByteLevel(use_regex=true)` on each resulting split.
+        var pos: usize = 0;
+        var run_start: usize = 0;
+        while (pos < work_text.len) {
+            const c = decodeCodepointAt(work_text, pos);
+            if (isGpt2Digit(c.cp)) {
+                if (pos > run_start) {
+                    try classicByteLevelPreTokenize(allocator, work_text[run_start..pos], &pieces);
+                }
+                try pieces.append(allocator, work_text[pos .. pos + c.len]);
+                pos += c.len;
+                run_start = pos;
+            } else {
+                pos += c.len;
+            }
+        }
+        if (run_start < work_text.len) {
+            try classicByteLevelPreTokenize(allocator, work_text[run_start..], &pieces);
+        }
+    } else {
+        try classicByteLevelPreTokenize(allocator, work_text, &pieces);
+    }
+
+    for (pieces.items) |piece| {
+        try encodeByteLevelPieceStrict(tok, allocator, piece, out);
+    }
+}
+
+pub const Tokenizer = struct {
+    allocator: Allocator,
+    inner: UpstreamTok,
+    /// Shallow copy of `inner` whose `special_tokens` / `special_index` hold ONLY
+    /// `special: false` added tokens (used when `encode_special_tokens == true`).
+    /// Never double-frees `inner`'s shared maps or `string_slab`.
+    non_special_view: UpstreamTok,
+    flagged_special_ids: std.AutoHashMapUnmanaged(u32, void),
+    added_token_ids: std.AutoHashMapUnmanaged(u32, void),
+    meta: TokenizerMeta,
+    total_vocab_size: u32,
+
+    pub fn openJsonBytes(io: std.Io, allocator: Allocator, json_bytes: []const u8) (Error || Allocator.Error)!Tokenizer {
+        diag.clear();
+        ensureUpstreamLogSilenced(io);
+
+        var meta = try parseAndValidateMeta(allocator, json_bytes);
+        errdefer meta.deinit(allocator);
+
+        var inner = UpstreamLoad.parseTokenizerContent(io, allocator, json_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                diag.set("failed to parse tokenizer.json");
+                return error.LoadFailed;
+            },
+        };
+        errdefer inner.deinit();
+
+        // Handle NFC in `quicktok` (`nfcNormalizeHfCompat`) so upstream does not apply
+        // Unicode 17.0 CCC reordering ahead of our HF-compatible barrier segmentation.
+        if (meta.normalizer_nfc) {
+            inner.nfc = false;
+        }
+
+        // Infer default decoder kind if `decoder` was omitted in tokenizer.json.
+        if (meta.decoder_kind == .sentencepiece and inner.tok_type == .byte_level_bpe) {
+            meta.decoder_kind = .byte_level;
+        } else if (inner.tok_type == .wordpiece) {
+            meta.decoder_kind = .wordpiece;
+        }
+
+        var flagged_special_ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        errdefer flagged_special_ids.deinit(allocator);
+        try flagged_special_ids.ensureTotalCapacity(allocator, @intCast(inner.flagged_specials.len));
+        for (inner.flagged_specials) |fs| {
+            flagged_special_ids.putAssumeCapacity(fs.id, {});
+        }
+
+        var added_token_ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        errdefer added_token_ids.deinit(allocator);
+        try added_token_ids.ensureTotalCapacity(allocator, @intCast(inner.special_tokens.count()));
+
+        var non_special_tokens = std.StringHashMap(u32).init(allocator);
+        errdefer non_special_tokens.deinit();
+        var sit = inner.special_tokens.iterator();
+        while (sit.next()) |e| {
+            const id = e.value_ptr.*;
+            added_token_ids.putAssumeCapacity(id, {});
+            if (!flagged_special_ids.contains(id)) {
+                try non_special_tokens.put(e.key_ptr.*, id);
+            }
+        }
+
+        var non_special_index = try UpstreamTok.SpecialIndex.init(allocator, &non_special_tokens);
+        errdefer non_special_index.deinit(allocator);
+
+        var non_special_view = inner;
+        non_special_view.special_tokens = non_special_tokens;
+        non_special_view.special_index = non_special_index;
+
         return .{
-            .lib = lib,
-            .handle = raw orelse return error.LoadFailed,
+            .allocator = allocator,
+            .total_vocab_size = @intCast(inner.id_to_token.count()),
+            .inner = inner,
+            .non_special_view = non_special_view,
+            .flagged_special_ids = flagged_special_ids,
+            .added_token_ids = added_token_ids,
+            .meta = meta,
         };
     }
 
     /// Open `<model_dir>/tokenizer.json` via `fsopen` (`.typed` dir anchor + `.entry` read,
     /// supporting HF Hub snapshot blob symlinks while enforcing `MAX_TOKENIZER_JSON_BYTES`).
-    pub fn openModelDir(allocator: Allocator, lib: *const Library, model_dir: []const u8) !Tokenizer {
+    pub fn openModelDir(io: std.Io, allocator: Allocator, model_dir: []const u8) !Tokenizer {
         var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
             .source = .typed,
             .max_bytes = 0,
@@ -375,16 +1233,89 @@ pub const Tokenizer = struct {
         });
         defer allocator.free(raw);
 
-        return openJsonBytes(lib, raw);
+        return openJsonBytes(io, allocator, raw);
     }
 
     pub fn deinit(self: *Tokenizer) void {
-        self.lib.vt.tok_free(self.handle);
+        if (self.non_special_view.special_index) |*idx| idx.deinit(self.allocator);
+        self.non_special_view.special_tokens.deinit();
+        self.flagged_special_ids.deinit(self.allocator);
+        self.added_token_ids.deinit(self.allocator);
+        self.meta.deinit(self.allocator);
+        self.inner.deinit();
         self.* = undefined;
     }
 
     pub fn vocabSize(self: *const Tokenizer, with_added_tokens: bool) u32 {
-        return self.lib.vt.tok_vocab_size(self.handle, with_added_tokens);
+        return if (with_added_tokens) self.total_vocab_size else self.meta.base_vocab_size;
+    }
+
+    fn encodePlainSegment(
+        self: *const Tokenizer,
+        tok: *const UpstreamTok,
+        allocator: Allocator,
+        segment_in: []const u8,
+        at_start: bool,
+        out: *std.ArrayList(u32),
+    ) (Error || Allocator.Error)!void {
+        if (segment_in.len == 0) return;
+
+        const nfc_owned: ?[]u8 = if (self.meta.normalizer_nfc)
+            try nfcNormalizeHfCompat(allocator, segment_in)
+        else
+            null;
+        defer if (nfc_owned) |n| allocator.free(n);
+        const segment = nfc_owned orelse segment_in;
+
+        // 1. Classic GPT-2 ByteLevel(use_regex=true) (SmolLM2 / standalone ByteLevel).
+        if (self.meta.pretok_classic_byte_level) {
+            return encodeClassicByteLevelSegment(
+                tok,
+                allocator,
+                segment,
+                self.meta.pretok_digits_individual,
+                self.meta.pretok_add_prefix_space,
+                out,
+            );
+        }
+
+        // 2. Qwen2/Qwen3-0.6B Split regex (`\p{L}+` without `\p{M}`).
+        if (self.meta.pretok_qwen_no_marks and tok.tok_type == .byte_level_bpe) {
+            var pieces: std.ArrayList([]const u8) = .empty;
+            defer pieces.deinit(allocator);
+            try qwenNoMarksPreTokenize(allocator, segment, tok.digit_group, &pieces);
+            for (pieces.items) |piece| {
+                try encodeByteLevelPieceStrict(tok, allocator, piece, out);
+            }
+            return;
+        }
+
+        // 3. SentencePiece normalizer `Sequence[Prepend("▁"), Replace(" " -> "▁")]` (TinyLlama).
+        if (tok.tok_type == .sentencepiece_bpe and self.meta.normalizer_prepend_always) {
+            var prep: std.ArrayList(u8) = .empty;
+            defer prep.deinit(allocator);
+            try prep.ensureTotalCapacity(allocator, METASPACE_UTF8.len + segment.len);
+            prep.appendSliceAssumeCapacity(METASPACE_UTF8);
+            prep.appendSliceAssumeCapacity(segment);
+            const ids = try tok.encodeSentencePiece(allocator, prep.items, at_start);
+            defer allocator.free(ids);
+            try out.appendSlice(allocator, ids);
+            return;
+        }
+
+        // 4. Default upstream path (Qwen3.5 Split + ByteLevel, Metaspace, WordPiece).
+        const ids = switch (tok.tok_type) {
+            .sentencepiece_bpe => try tok.encodeSentencePiece(allocator, segment, at_start),
+            else => tok.encode(allocator, segment) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    diag.set("tokenizer encode failed");
+                    return error.EncodeFailed;
+                },
+            },
+        };
+        defer allocator.free(ids);
+        try out.appendSlice(allocator, ids);
     }
 
     pub fn encodeAlloc(
@@ -393,23 +1324,101 @@ pub const Tokenizer = struct {
         text: []const u8,
         opts: EncodeOptions,
     ) (Error || Allocator.Error)![]u32 {
-        var raw_ptr: ?[*]u32 = null;
-        var raw_len: usize = 0;
-        const text_ptr: ?[*]const u8 = if (text.len > 0) text.ptr else null;
-        try mapStatus(self.lib.vt.tok_encode(
-            self.handle,
-            text_ptr,
-            text.len,
-            opts.add_special_tokens,
-            opts.encode_special_tokens,
-            &raw_ptr,
-            &raw_len,
-        ));
-        defer self.lib.vt.u32_free(raw_ptr, raw_len);
+        diag.clear();
+        if (!std.unicode.utf8ValidateSlice(text)) {
+            diag.set("encode input is not valid UTF-8");
+            return error.InvalidUtf8;
+        }
 
-        if (raw_len == 0) return allocator.alloc(u32, 0);
-        const slice = (raw_ptr orelse return error.EncodeFailed)[0..raw_len];
-        return allocator.dupe(u32, slice);
+        const view: *const UpstreamTok = if (opts.encode_special_tokens) &self.non_special_view else &self.inner;
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(allocator);
+
+        if (opts.add_special_tokens and self.meta.post_bos_ids.len > 0) {
+            try out.appendSlice(allocator, self.meta.post_bos_ids);
+        }
+
+        if (text.len > 0) {
+            const needs_segment_hook = self.meta.normalizer_nfc or
+                self.meta.pretok_classic_byte_level or
+                self.meta.pretok_qwen_no_marks or
+                self.meta.normalizer_prepend_always;
+            if (!needs_segment_hook) {
+                const body = view.encode(allocator, text) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        diag.set("tokenizer encode failed");
+                        return error.EncodeFailed;
+                    },
+                };
+                defer allocator.free(body);
+                try out.appendSlice(allocator, body);
+            } else {
+                // Split around active added tokens (`view.special_index`), then run
+                // our exact segment encoder on each non-empty plain segment.
+                const index = &view.special_index.?;
+                var pos: usize = 0;
+                var seg_start: usize = 0;
+                while (pos < text.len) {
+                    if (index.longestAt(text[pos..])) |m| {
+                        if (pos > seg_start) {
+                            try self.encodePlainSegment(view, allocator, text[seg_start..pos], seg_start == 0, &out);
+                        }
+                        try out.append(allocator, m.id);
+                        pos += m.bytes.len;
+                        seg_start = pos;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if (seg_start < text.len) {
+                    try self.encodePlainSegment(view, allocator, text[seg_start..], seg_start == 0, &out);
+                }
+            }
+        }
+
+        if (opts.add_special_tokens and self.meta.post_eos_ids.len > 0) {
+            try out.appendSlice(allocator, self.meta.post_eos_ids);
+        }
+
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn appendByteLevelToken(self: *const Tokenizer, allocator: Allocator, out: *std.ArrayList(u8), raw: []const u8) Allocator.Error!void {
+        var i: usize = 0;
+        while (i < raw.len) {
+            if (raw[i] < 0x80) {
+                try out.append(allocator, self.inner.unicode_to_byte.get(raw[i]) orelse raw[i]);
+                i += 1;
+                continue;
+            }
+            const cp_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch 1;
+            const end = @min(i + cp_len, raw.len);
+            const cp = std.unicode.utf8Decode(raw[i..end]) catch {
+                try out.append(allocator, raw[i]);
+                i += 1;
+                continue;
+            };
+            if (self.inner.unicode_to_byte.get(cp)) |byte| {
+                try out.append(allocator, byte);
+            } else {
+                try out.appendSlice(allocator, raw[i..end]);
+            }
+            i = end;
+        }
+    }
+
+    fn appendReplaceMetaspace(allocator: Allocator, out: *std.ArrayList(u8), raw: []const u8) Allocator.Error!void {
+        var i: usize = 0;
+        while (i < raw.len) {
+            if (i + 2 < raw.len and raw[i] == 0xE2 and raw[i + 1] == 0x96 and raw[i + 2] == 0x81) {
+                try out.append(allocator, ' ');
+                i += 3;
+            } else {
+                try out.append(allocator, raw[i]);
+                i += 1;
+            }
+        }
     }
 
     pub fn decodeAlloc(
@@ -418,22 +1427,72 @@ pub const Tokenizer = struct {
         ids: []const u32,
         skip_special_tokens: bool,
     ) (Error || Allocator.Error)![]u8 {
-        var raw_ptr: ?[*]u8 = null;
-        var raw_len: usize = 0;
-        const ids_ptr: ?[*]const u32 = if (ids.len > 0) ids.ptr else null;
-        try mapStatus(self.lib.vt.tok_decode(
-            self.handle,
-            ids_ptr,
-            ids.len,
-            skip_special_tokens,
-            &raw_ptr,
-            &raw_len,
-        ));
-        defer self.lib.vt.bytes_free(raw_ptr, raw_len);
+        diag.clear();
+        if (ids.len == 0) return allocator.alloc(u8, 0);
 
-        if (raw_len == 0) return allocator.alloc(u8, 0);
-        const slice = (raw_ptr orelse return error.DecodeFailed)[0..raw_len];
-        return allocator.dupe(u8, slice);
+        switch (self.meta.decoder_kind) {
+            .byte_level => {
+                // HF ByteLevel decoder: added tokens emit literal text; normal vocab
+                // tokens reverse-map through `unicode_to_byte`, then the fused byte
+                // stream is decoded with lossy UTF-8 (maximal-subpart U+FFFD).
+                var raw_bytes: std.ArrayList(u8) = .empty;
+                defer raw_bytes.deinit(allocator);
+                for (ids) |id| {
+                    if (skip_special_tokens and self.flagged_special_ids.contains(id)) continue;
+                    const token = self.inner.id_to_token.get(id) orelse continue;
+                    if (self.added_token_ids.contains(id)) {
+                        try raw_bytes.appendSlice(allocator, token);
+                    } else {
+                        try self.appendByteLevelToken(allocator, &raw_bytes, token);
+                    }
+                }
+                return utf8LossyAlloc(allocator, raw_bytes.items);
+            },
+            .sentencepiece => {
+                var fused: std.ArrayList(u8) = .empty;
+                defer fused.deinit(allocator);
+                var pending_bytes: std.ArrayList(u8) = .empty;
+                defer pending_bytes.deinit(allocator);
+
+                for (ids) |id| {
+                    if (skip_special_tokens and self.flagged_special_ids.contains(id)) continue;
+                    const token = self.inner.id_to_token.get(id) orelse continue;
+
+                    if (self.meta.decoder_byte_fallback and !self.added_token_ids.contains(id)) {
+                        if (UpstreamLoad.byteTokenValue(token)) |b| {
+                            try pending_bytes.append(allocator, b);
+                            continue;
+                        }
+                        if (pending_bytes.items.len > 0) {
+                            try flushByteFallbackRun(allocator, &fused, &pending_bytes, self.meta.decoder_replace_metaspace and !self.meta.decoder_replace_before_byte_fallback);
+                        }
+                    }
+
+                    if (self.meta.decoder_replace_metaspace and !self.added_token_ids.contains(id)) {
+                        try appendReplaceMetaspace(allocator, &fused, token);
+                    } else {
+                        try fused.appendSlice(allocator, token);
+                    }
+                }
+                if (pending_bytes.items.len > 0) {
+                    try flushByteFallbackRun(allocator, &fused, &pending_bytes, self.meta.decoder_replace_metaspace and !self.meta.decoder_replace_before_byte_fallback);
+                }
+
+                const start: usize = if (self.meta.decoder_strip_leading_space and fused.items.len > 0 and fused.items[0] == ' ') 1 else 0;
+                return utf8LossyAlloc(allocator, fused.items[start..]);
+            },
+            .wordpiece => {
+                var filtered: std.ArrayList(u32) = .empty;
+                defer filtered.deinit(allocator);
+                for (ids) |id| {
+                    if (skip_special_tokens and self.flagged_special_ids.contains(id)) continue;
+                    try filtered.append(allocator, id);
+                }
+                const raw = try self.inner.decode(allocator, filtered.items, false);
+                defer allocator.free(raw);
+                return utf8LossyAlloc(allocator, raw);
+            },
+        }
     }
 
     pub fn idToTokenAlloc(
@@ -441,53 +1500,40 @@ pub const Tokenizer = struct {
         allocator: Allocator,
         id: u32,
     ) (Error || Allocator.Error)!?[]u8 {
-        var raw_ptr: ?[*]u8 = null;
-        var raw_len: usize = 0;
-        const status = self.lib.vt.tok_id_to_token(self.handle, id, &raw_ptr, &raw_len);
-        if (status == .not_found) return null;
-        try mapStatus(status);
-        defer self.lib.vt.bytes_free(raw_ptr, raw_len);
-
-        if (raw_len == 0) return try allocator.alloc(u8, 0);
-        const slice = (raw_ptr orelse return error.DecodeFailed)[0..raw_len];
-        return try allocator.dupe(u8, slice);
+        diag.clear();
+        const tok = self.inner.id_to_token.get(id) orelse return null;
+        return try allocator.dupe(u8, tok);
     }
 
-    pub fn newDecodeStream(self: *const Tokenizer, skip_special_tokens: bool) Error!DecodeStream {
-        var raw: ?*RawDecodeStream = null;
-        try mapStatus(self.lib.vt.decode_stream_new(self.handle, skip_special_tokens, &raw));
-        return .{
-            .lib = self.lib,
-            .handle = raw orelse return error.DecodeFailed,
-        };
+    pub fn newDecodeStream(
+        self: *const Tokenizer,
+        skip_special_tokens: bool,
+    ) Error!DecodeStream {
+        diag.clear();
+        return DecodeStream.init(self.allocator, self, skip_special_tokens);
     }
 };
 
-pub const DecodeStream = struct {
-    lib: *const Library,
-    handle: *RawDecodeStream,
-
-    /// Step the stateful decoder by one token ID.
-    /// Returns `null` while buffering (e.g. incomplete multi-byte UTF-8 / ByteFallback or skipped special token),
-    /// or a borrowed UTF-8 slice valid until the next `step()` or `deinit()` call.
-    pub fn step(self: *DecodeStream, id: u32) Error!?[]const u8 {
-        var ptr: ?[*]const u8 = null;
-        var len: usize = 0;
-        try mapStatus(self.lib.vt.decode_stream_step(
-            self.handle,
-            id,
-            &ptr,
-            &len,
-        ));
-        if (len == 0) return null;
-        return (ptr orelse return error.DecodeFailed)[0..len];
+fn flushByteFallbackRun(
+    allocator: Allocator,
+    out: *std.ArrayList(u8),
+    pending: *std.ArrayList(u8),
+    replace_metaspace: bool,
+) Allocator.Error!void {
+    if (std.unicode.utf8ValidateSlice(pending.items)) {
+        if (replace_metaspace) {
+            try Tokenizer.appendReplaceMetaspace(allocator, out, pending.items);
+        } else {
+            try out.appendSlice(allocator, pending.items);
+        }
+    } else {
+        // Match HF `ByteFallback` decoder: invalid UTF-8 run emits U+FFFD per byte.
+        for (pending.items) |_| try out.appendSlice(allocator, REPLACEMENT_UTF8);
     }
+    pending.clearRetainingCapacity();
+}
 
-    pub fn deinit(self: *DecodeStream) void {
-        self.lib.vt.decode_stream_free(self.handle);
-        self.* = undefined;
-    }
-};
+pub const DecodeStream = decode_stream.DecodeStreamImpl(Tokenizer, Error);
 
 fn readOptionalEntry(
     allocator: Allocator,
@@ -577,26 +1623,107 @@ fn extractTemplateFromConfig(
     };
 }
 
+fn parseSpecialTokensJson(
+    arena: Allocator,
+    special_tokens_json: ?[]const u8,
+) (Error || Allocator.Error)!std.json.ObjectMap {
+    var out: std.json.ObjectMap = .empty;
+    const raw = special_tokens_json orelse return out;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return out;
+    if (!std.unicode.utf8ValidateSlice(raw)) {
+        diag.set("special_tokens_json is not valid UTF-8");
+        return error.InvalidUtf8;
+    }
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            diag.set("invalid special_tokens_json");
+            return error.InvalidArg;
+        },
+    };
+    if (parsed != .object) {
+        diag.set("special_tokens_json must be a JSON object");
+        return error.InvalidArg;
+    }
+    var it = parsed.object.iterator();
+    while (it.next()) |e| {
+        const k = try arena.dupe(u8, e.key_ptr.*);
+        switch (e.value_ptr.*) {
+            .string => |s| {
+                if (s.len > 0) {
+                    try out.put(arena, k, .{ .string = try arena.dupe(u8, s) });
+                }
+            },
+            .object => |inner| {
+                if (inner.get("content")) |cv| {
+                    if (cv == .string and cv.string.len > 0) {
+                        try out.put(arena, k, .{ .string = try arena.dupe(u8, cv.string) });
+                    }
+                }
+            },
+            .array => |arr| {
+                if (arr.items.len > 0) {
+                    try out.put(arena, k, .{ .array = arr });
+                }
+            },
+            else => {},
+        }
+    }
+    return out;
+}
+
 pub const Template = struct {
-    lib: *const Library,
-    handle: *RawTemplate,
+    allocator: Allocator,
+    compiled: UpstreamTemplate.Template,
+    specials_arena: std.heap.ArenaAllocator,
+    special_tokens: std.json.ObjectMap,
 
     /// Compile an allowlisted Jinja2 chat template with optional special-token JSON globals (D4).
     /// Fails closed with `error.TemplateNotAllowlisted` for unlisted templates and
     /// `error.TemplateUnsupported` for templates using `{% generation %}`.
     pub fn open(
-        lib: *const Library,
+        allocator: Allocator,
         template_bytes: []const u8,
         special_tokens_json: ?[]const u8,
-    ) Error!Template {
-        var raw: ?*RawTemplate = null;
-        const tpl_ptr: ?[*]const u8 = if (template_bytes.len > 0) template_bytes.ptr else null;
-        const sp_slice = special_tokens_json orelse "";
-        const sp_ptr: ?[*]const u8 = if (sp_slice.len > 0) sp_slice.ptr else null;
-        try mapStatus(lib.vt.tpl_open(tpl_ptr, template_bytes.len, sp_ptr, sp_slice.len, &raw));
+    ) (Error || Allocator.Error)!Template {
+        diag.clear();
+        if (template_bytes.len == 0) {
+            diag.set("template is empty");
+            return error.InvalidArg;
+        }
+        if (!std.unicode.utf8ValidateSlice(template_bytes)) {
+            diag.set("template is not valid UTF-8");
+            return error.InvalidUtf8;
+        }
+        if (allowlist.hasGenerationBlock(template_bytes)) {
+            diag.set("template uses unsupported {% generation %} block");
+            return error.TemplateUnsupported;
+        }
+        var sha_hex: [64]u8 = undefined;
+        if (!allowlist.isAllowlisted(template_bytes, &sha_hex)) {
+            diag.setFmt("chat template sha256 {s} is not on the allowlist", .{sha_hex});
+            return error.TemplateNotAllowlisted;
+        }
+
+        var specials_arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer specials_arena.deinit();
+        const special_tokens = try parseSpecialTokensJson(specials_arena.allocator(), special_tokens_json);
+
+        var t_diag: UpstreamTemplate.Diagnostic = .{};
+        const compiled = UpstreamTemplate.Template.compile(allocator, template_bytes, &t_diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                diag.set(t_diag.message());
+                return error.LoadFailed;
+            },
+        };
+
         return .{
-            .lib = lib,
-            .handle = raw orelse return error.LoadFailed,
+            .allocator = allocator,
+            .compiled = compiled,
+            .specials_arena = specials_arena,
+            .special_tokens = special_tokens,
         };
     }
 
@@ -604,7 +1731,6 @@ pub const Template = struct {
     /// and enforce the D4 SHA-256 allowlist.
     pub fn openFile(
         allocator: Allocator,
-        lib: *const Library,
         template_path: []const u8,
         special_tokens_json: ?[]const u8,
     ) !Template {
@@ -613,7 +1739,7 @@ pub const Template = struct {
             .max_bytes = MAX_TEMPLATE_BYTES,
         });
         defer allocator.free(raw);
-        return open(lib, raw, special_tokens_json);
+        return open(allocator, raw, special_tokens_json);
     }
 
     /// Open a caller-supplied template file (`--chat-template <path>`) with special-token
@@ -621,7 +1747,6 @@ pub const Template = struct {
     /// `tokenizer_config.json`), enforcing the D4 SHA-256 allowlist.
     pub fn openFileForModelDir(
         allocator: Allocator,
-        lib: *const Library,
         template_path: []const u8,
         model_dir: []const u8,
     ) !Template {
@@ -667,21 +1792,13 @@ pub const Template = struct {
         });
         defer allocator.free(tpl_bytes);
 
-        return open(lib, tpl_bytes, sp_json);
+        return open(allocator, tpl_bytes, sp_json);
     }
 
     /// Discover and open a model directory's chat template via `fsopen` (`.typed` dir anchor
     /// + `.entry` single-component reads).
-    /// - When `variant_name` is `null` or `"default"`, checks `chat_template.jinja` first,
-    ///   then `tokenizer_config.json` (`chat_template` string or `"default"` list entry).
-    /// - When a non-default `variant_name` is requested, checks `additional_chat_templates/<name>.jinja`
-    ///   first, then `tokenizer_config.json`'s `chat_template` variant list, failing closed with
-    ///   `error.TemplateNotFound` rather than silently falling back to `chat_template.jinja`.
-    /// - Populates special-token globals from `special_tokens_map.json` overlaid by
-    ///   `tokenizer_config.json` (modern `transformers` 4.x precedence), omitting null/empty entries.
     pub fn openModelDir(
         allocator: Allocator,
-        lib: *const Library,
         model_dir: []const u8,
         variant_name: ?[]const u8,
     ) !Template {
@@ -752,38 +1869,110 @@ pub const Template = struct {
             null;
         defer if (sp_json) |j| allocator.free(j);
 
-        return open(lib, tpl_bytes, sp_json);
+        return open(allocator, tpl_bytes, sp_json);
     }
 
-    /// Render a normalized chat request JSON payload (`Library.normalizeChatRequestAlloc` output).
+    /// Render a raw or normalized OpenAI chat request JSON payload (always enforces D10 normalization).
     /// Pass `now_unix_secs` for deterministic `strftime_now` rendering or `null` for live UTC.
     pub fn renderAlloc(
         self: *const Template,
         allocator: Allocator,
-        normalized_req_json: []const u8,
+        raw_or_normalized_json: []const u8,
         now_unix_secs: ?i64,
     ) (Error || Allocator.Error)![]u8 {
-        var raw_ptr: ?[*]u8 = null;
-        var raw_len: usize = 0;
-        const req_ptr: ?[*]const u8 = if (normalized_req_json.len > 0) normalized_req_json.ptr else null;
-        try mapStatus(self.lib.vt.tpl_render(
-            self.handle,
-            req_ptr,
-            normalized_req_json.len,
-            now_unix_secs orelse 0,
-            now_unix_secs != null,
-            &raw_ptr,
-            &raw_len,
-        ));
-        defer self.lib.vt.bytes_free(raw_ptr, raw_len);
+        diag.clear();
 
-        if (raw_len == 0) return allocator.alloc(u8, 0);
-        const slice = (raw_ptr orelse return error.TemplateError)[0..raw_len];
-        return allocator.dupe(u8, slice);
+        // Mandatory D10 normalization (idempotent on already-normalized JSON).
+        const normalized_json = try normalizeChatRequestAlloc(allocator, raw_or_normalized_json);
+        defer allocator.free(normalized_json);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        const req_val = std.json.parseFromSliceLeaky(std.json.Value, aa, normalized_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                diag.set("invalid normalized render input JSON");
+                return error.InvalidArg;
+            },
+        };
+        if (req_val != .object) {
+            diag.set("render input must be a JSON object");
+            return error.InvalidArg;
+        }
+        const req_obj = req_val.object;
+
+        const messages_val = req_obj.get("messages") orelse {
+            diag.set("normalized request missing 'messages'");
+            return error.InvalidArg;
+        };
+        const messages_json = try std.json.Stringify.valueAlloc(aa, messages_val, .{});
+
+        const agp_val = req_obj.get("add_generation_prompt");
+        const add_generation_prompt: bool = if (agp_val) |v| (v == .bool and v.bool) else true;
+
+        const top_tools = req_obj.get("tools");
+        const has_top_tools = top_tools != null and top_tools.? != .null;
+        const tools_json: ?[]const u8 = if (has_top_tools)
+            try std.json.Stringify.valueAlloc(aa, top_tools.?, .{})
+        else
+            null;
+
+        // Build extra globals matching HF transformers precedence:
+        // special_tokens -> defaults (documents=null, tools=null when absent) -> chat_template_kwargs
+        // (skipping keys owned by top-level messages / add_generation_prompt / tools so
+        // top-level fields always beat chat_template_kwargs).
+        var extra_obj: std.json.ObjectMap = .empty;
+        var sp_it = self.special_tokens.iterator();
+        while (sp_it.next()) |e| {
+            try extra_obj.put(aa, e.key_ptr.*, e.value_ptr.*);
+        }
+        try extra_obj.put(aa, "documents", .null);
+        if (!has_top_tools) {
+            try extra_obj.put(aa, "tools", .null);
+        }
+        if (req_obj.get("chat_template_kwargs")) |kw_val| {
+            if (kw_val == .object) {
+                var kw_it = kw_val.object.iterator();
+                while (kw_it.next()) |e| {
+                    const k = e.key_ptr.*;
+                    if (std.mem.eql(u8, k, "messages") or
+                        std.mem.eql(u8, k, "add_generation_prompt") or
+                        (has_top_tools and std.mem.eql(u8, k, "tools")))
+                    {
+                        continue;
+                    }
+                    try extra_obj.put(aa, k, e.value_ptr.*);
+                }
+            }
+        }
+        const extra_json = try std.json.Stringify.valueAlloc(aa, std.json.Value{ .object = extra_obj }, .{});
+
+        const json_ctx: UpstreamTemplate.JsonContext = .{
+            .messages = messages_json,
+            .tools = tools_json,
+            .extra = extra_json,
+        };
+        var t_diag: UpstreamTemplate.Diagnostic = .{};
+        const rendered = self.compiled.render(aa, .{
+            .context = json_ctx.context(),
+            .add_generation_prompt = add_generation_prompt,
+            .now_unix = now_unix_secs,
+        }, &t_diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                diag.set(t_diag.message());
+                return error.TemplateError;
+            },
+        };
+
+        return allocator.dupe(u8, rendered);
     }
 
     pub fn deinit(self: *Template) void {
-        self.lib.vt.tpl_free(self.handle);
+        self.compiled.deinit();
+        self.specials_arena.deinit();
         self.* = undefined;
     }
 };

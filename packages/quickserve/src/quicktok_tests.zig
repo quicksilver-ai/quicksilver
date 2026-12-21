@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! End-to-end loopback HTTP integration tests for `packages/quickserve` wired to REAL `libquicktok`.
+//! End-to-end loopback HTTP integration tests for `packages/quickserve` wired to pure-Zig `quicktok`.
 //! Run via:
-//!   `zig build quickserve-quicktok-test -Dquicktok-lib=<path>`
-//!   `zig build quickserve-quicktok-tsan-test -Dquicktok-lib=<path>`
+//!   `zig build quickserve-quicktok-test`
+//!   `zig build quickserve-quicktok-tsan-test`
 //!
 //! Proves on the live HTTP path:
 //! 1. D5/D6 `/v1/completions`: raw prompt text containing `<|end|>` is encoded as literal
@@ -24,7 +24,6 @@ const std = @import("std");
 const qe = @import("quickengine");
 const qt = @import("quicktok");
 const qs = @import("quickserve");
-const test_opts = @import("quicktok_dylib_opts");
 
 const Allocator = std.mem.Allocator;
 
@@ -319,9 +318,6 @@ test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D4/D10 /v1/cha
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var lib = try qt.Library.open(test_opts.quicktok_lib_path);
-    defer lib.close();
-
     // Prepare a temporary model directory with tokenizer.json, tokenizer_config.json, and chat_template.jinja.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -338,18 +334,18 @@ test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D4/D10 /v1/cha
     defer gpa.free(unlisted_path);
     try std.testing.expectError(
         error.TemplateNotAllowlisted,
-        qt.Template.openFileForModelDir(gpa, &lib, unlisted_path, model_dir),
+        qt.Template.openFileForModelDir(gpa, unlisted_path, model_dir),
     );
 
     // Allowlisted --chat-template file loads with model_dir special tokens (eos_token="</s>").
     const listed_path = try std.fmt.allocPrint(gpa, "{s}/chat_template.jinja", .{model_dir});
     defer gpa.free(listed_path);
-    var file_tpl = try qt.Template.openFileForModelDir(gpa, &lib, listed_path, model_dir);
+    var file_tpl = try qt.Template.openFileForModelDir(gpa, listed_path, model_dir);
     defer file_tpl.deinit();
 
-    var qt_tok = try qt.Tokenizer.openModelDir(gpa, &lib, model_dir);
+    var qt_tok = try qt.Tokenizer.openModelDir(io, gpa, model_dir);
     defer qt_tok.deinit();
-    var qt_tpl = try qt.Template.openModelDir(gpa, &lib, model_dir, null);
+    var qt_tpl = try qt.Template.openModelDir(gpa, model_dir, null);
     defer qt_tpl.deinit();
 
     // Emitted output tokens: "H", "i", "!" (IDs 7, 8, 21)
@@ -455,7 +451,7 @@ test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D4/D10 /v1/cha
     //    Non-empty `tools` selects `tool_use`; `tools: []`, `tools: null`, and omitted `tools`
     //    all select `default`.
     {
-        var smol_tpl = try qt.Template.open(&lib, SMOLLM2_TEMPLATE, null);
+        var smol_tpl = try qt.Template.open(gpa, SMOLLM2_TEMPLATE, null);
         defer smol_tpl.deinit();
         const dual_tpl = qs.ChatTemplate.initQuicktok(&smol_tpl, &qt_tpl);
 
@@ -519,10 +515,7 @@ test "quickserve+quicktok: P6 stateful DecodeStream strips Metaspace leading spa
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    var lib = try qt.Library.open(test_opts.quicktok_lib_path);
-    defer lib.close();
-
-    var qt_tok = try qt.Tokenizer.openJsonBytes(&lib, METASPACE_TOKENIZER_JSON);
+    var qt_tok = try qt.Tokenizer.openJsonBytes(io, gpa, METASPACE_TOKENIZER_JSON);
     defer qt_tok.deinit();
 
     // Emitted tokens: <s> (1, skipped), ▁Hello (15 -> "Hello" without leading space),

@@ -1,0 +1,28 @@
+package:
+  name: quicktok
+  version: 0.1.0
+  kind: lib
+  license: Apache-2.0
+  description: "Pure-Zig HuggingFace BPE tokenizer and Jinja2 chat template engine for Quicksilver"
+
+libs:
+  mlx_serve_text:
+    source: github
+    repo: ddalcu/mlx-serve
+    rev: "7b4bd099f562e6b35332092d5441f385da0b3f57"
+    files:
+      - src/sdk/tokenizer
+      - src/sdk/util/log.zig
+      - src/sdk/util/os_mutex.zig
+      - src/sdk/util/crt.zig
+      - src/sdk/util/rtfmt.zig
+      - src/sdk/util/shared.zig
+      - src/sdk/util/shared_cells.zig
+      - src/sdk/util/large_page_allocator.zig
+      - src/sdk/util/io_util.zig
+      - src/env.zig
+      - src/host/chat/template
+    adapter:
+      kind: raw_asset
+      language: zig
+      include: src

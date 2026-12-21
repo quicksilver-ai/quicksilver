@@ -1457,9 +1457,6 @@ d_c05_ok="$(make_c05_case downloads-and-quicktok <<'YAML'
         with:
           path: |
             ${{ steps.linux-pins.outputs.zig_cache_dir }}
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            packages/quicktok/rust/target
             ${{ runner.temp }}/hf-cache
           key: test-key
 YAML

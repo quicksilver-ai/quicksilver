@@ -217,11 +217,7 @@ def check_uses(file, key_path, value, level, names, errs)
 end
 
 CACHE_ACTION_RE = /\Aactions\/cache(?:\/(?:restore|save))?@/
-ALLOWED_STATIC_CACHE_PATHS = %w[
-  ~/.cargo/registry/index
-  ~/.cargo/registry/cache
-  packages/quicktok/rust/target
-].freeze
+ALLOWED_STATIC_CACHE_PATHS = %w[].freeze
 ALLOWED_QUICKTOK_HF_RE = /\A\$\{\{\s*runner\.temp\s*\}\}\/hf-cache\z/
 STEP_OUTPUT_RE = /\A\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}\z/
 FETCH_PINNED_CACHE_DIR_CMD_RE = /\A(?:bash\s+)?(?:"\$GITHUB_WORKSPACE\/"|\$GITHUB_WORKSPACE\/)?scripts\/ci\/fetch-pinned\.sh(?:\s+--host\s+\S+)?\s+--cache-dir\s+[A-Za-z0-9_.-]+\z/
@@ -269,8 +265,8 @@ def collect_pinned_cache_dir_outputs(step, pinned_outputs)
 end
 
 # Enforces the #624 / #973 rule deny-by-default: every actions/cache path entry must be
-# either (a) a step output proven to come from `fetch-pinned.sh --cache-dir`, or (b) one
-# of the explicit quicktok Cargo/HF cache paths. Every Zig cache path (`.zig-cache`, `o/`,
+# either (a) a step output proven to come from `fetch-pinned.sh --cache-dir`, or (b) the
+# explicit quicktok HF cache path. Every Zig cache path (`.zig-cache`, `o/`,
 # `~/.cache/zig`, `~/.cache/zig/p`), glob, broad root, or unbacked step output is refused.
 def check_cache_paths(file, key_path, step, pinned_outputs, errs)
   uses = step["uses"]

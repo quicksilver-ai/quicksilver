@@ -1,15 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Standalone Zig 0.17.1 build for `quickserve`.
 //!
 //! Artifacts:
-//! - `zig build`               -> installs `zig-out/bin/qsrv`
-//! - `zig build test`          -> runs headless CPU unit + fake-engine HTTP loopback tests
-//! - `zig build tsan-test`     -> runs quickserve tests under ThreadSanitizer
+//! - `zig build`                   -> installs `zig-out/bin/qsrv`
+//! - `zig build test`              -> runs headless CPU unit + fake-engine HTTP loopback tests
+//! - `zig build tsan-test`         -> runs quickserve tests under ThreadSanitizer
+//! - `zig build quicktok-test`     -> runs quickserve HTTP tests backed by pure-Zig quicktok
+//! - `zig build quicktok-tsan-test`-> runs quickserve+quicktok tests under ThreadSanitizer
 
 const std = @import("std");
+
+const MISSING_ADAPTER_MSG = "mlx_serve_text adapter not fetched; run scripts/quicktok/fetch-adapter.sh";
+
+fn createMlxServeTextModule(
+    b: *std.Build,
+    dir_path: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    sanitize_thread: bool,
+) ?*std.Build.Module {
+    const sentinel = std.fs.path.join(b.allocator, &.{ dir_path, "src/sdk/tokenizer/load.zig" }) catch return null;
+    const exists = if (std.fs.path.isAbsolute(sentinel)) blk: {
+        std.Io.Dir.accessAbsolute(b.graph.io, sentinel, .{}) catch break :blk false;
+        break :blk true;
+    } else blk: {
+        const joined = b.root.join(b.allocator, sentinel) catch break :blk false;
+        _ = joined.root_dir.handle.statFile(b.graph.io, joined.sub_path, .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (!exists) {
+        b.graph.poisonCache();
+        return null;
+    }
+    b.dependOnFileMetadata(if (std.fs.path.isAbsolute(sentinel)) .{ .cwd_relative = sentinel } else b.path(sentinel));
+
+    const wf = b.addWriteFiles();
+    const lp: std.Build.LazyPath = if (std.fs.path.isAbsolute(dir_path))
+        .{ .cwd_relative = dir_path }
+    else
+        b.path(dir_path);
+    _ = wf.addCopyDirectory(lp, "mlx_serve", .{});
+    _ = wf.add(
+        "mlx_serve/src/sdk/quant/gguf/claim.zig",
+        "// Unused GGUF stub for mlx-serve parseTokenizerContent.\npub fn sidecar(_: anytype, _: anytype, _: []const u8, _: anytype) !?[]u8 { return null; }\n",
+    );
+    _ = wf.add(
+        "mlx_serve/src/sdk/util/err_name.zig",
+        "// Unused test-only stub for mlx-serve shared.zig.\n",
+    );
+    const entry = wf.add(
+        "mlx_serve_text.zig",
+        \\pub const tokenizer = @import("mlx_serve/src/sdk/tokenizer/tokenizer.zig");
+        \\pub const load = @import("mlx_serve/src/sdk/tokenizer/load.zig");
+        \\pub const nfc = @import("mlx_serve/src/sdk/tokenizer/nfc.zig");
+        \\pub const unicode_cat = @import("mlx_serve/src/sdk/tokenizer/unicode_cat.zig");
+        \\pub const log = @import("mlx_serve/src/sdk/util/log.zig");
+        \\pub const template = @import("mlx_serve/src/host/chat/template/template.zig");
+        \\
+    );
+    return b.createModule(.{
+        .root_source_file = entry,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = sanitize_thread,
+    });
+}
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    const adapter_dir = b.option(
+        []const u8,
+        "quicktok-mlx-serve-dir",
+        "Path to materialized mlx_serve_text adapter directory",
+    ) orelse "../../.quickpack/quicktok/.quickpack/libs/mlx_serve_text";
+
+    const test_step = b.step("test", "Run headless CPU unit and loopback HTTP tests for quickserve");
+    const tsan_step = b.step("tsan-test", "Run quickserve concurrency tests under ThreadSanitizer");
+    const qt_test_step = b.step("quicktok-test", "Run quickserve HTTP tests backed by pure-Zig quicktok");
+    const qt_tsan_step = b.step("quicktok-tsan-test", "Run quickserve HTTP tests backed by pure-Zig quicktok under ThreadSanitizer");
+
+    const mlx_serve_mod = createMlxServeTextModule(b, adapter_dir, target, optimize, false) orelse {
+        const fail = b.addFail(MISSING_ADAPTER_MSG);
+        b.getInstallStep().dependOn(&fail.step);
+        test_step.dependOn(&fail.step);
+        tsan_step.dependOn(&fail.step);
+        qt_test_step.dependOn(&fail.step);
+        qt_tsan_step.dependOn(&fail.step);
+        return;
+    };
+    const mlx_serve_tsan_mod = createMlxServeTextModule(b, adapter_dir, target, optimize, true).?;
 
     const fsopen_mod = b.createModule(.{
         .root_source_file = b.path("../fsopen/src/fsopen.zig"),
@@ -39,6 +122,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "mlx_serve_text", .module = mlx_serve_mod },
         },
     });
 
@@ -93,7 +177,6 @@ pub fn build(b: *std.Build) void {
         .root_module = suite_mod,
     });
 
-    const test_step = b.step("test", "Run headless CPU unit and loopback HTTP tests for quickserve");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     test_step.dependOn(&b.addRunArtifact(suite_tests).step);
 
@@ -129,6 +212,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{
             .{ .name = "fsopen", .module = tsan_fsopen_mod },
+            .{ .name = "mlx_serve_text", .module = mlx_serve_tsan_mod },
         },
     });
     const tsan_serve_mod = b.createModule(.{
@@ -161,58 +245,44 @@ pub fn build(b: *std.Build) void {
         .name = "quickserve-tsan-test",
         .root_module = tsan_suite_mod,
     });
-    b.step("tsan-test", "Run quickserve concurrency tests under ThreadSanitizer").dependOn(&b.addRunArtifact(tsan_tests).step);
+    tsan_step.dependOn(&b.addRunArtifact(tsan_tests).step);
 
-    const quicktok_lib_opt = b.option([]const u8, "quicktok-lib", "Path to built libquicktok.{dylib,so} (required for quicktok-test / quicktok-tsan-test)");
-    const qt_test_step = b.step("quicktok-test", "Run quickserve HTTP tests backed by real libquicktok (requires -Dquicktok-lib)");
-    const qt_tsan_step = b.step("quicktok-tsan-test", "Run quickserve HTTP tests backed by real libquicktok under ThreadSanitizer (requires -Dquicktok-lib)");
-    if (quicktok_lib_opt) |lib_path| {
-        const opts = b.addOptions();
-        opts.addOption([]const u8, "quicktok_lib_path", lib_path);
-        const opts_mod = opts.createModule();
+    const qt_suite_mod = b.createModule(.{
+        .root_source_file = b.path("src/quicktok_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickserve", .module = qs_serve_mod },
+            .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "quicktok", .module = qt_mod },
+        },
+    });
+    const qt_tests = b.addTest(.{
+        .name = "quickserve-quicktok-test",
+        .root_module = qt_suite_mod,
+    });
+    const run_qt = b.addRunArtifact(qt_tests);
+    run_qt.has_side_effects = true;
+    qt_test_step.dependOn(&run_qt.step);
 
-        const qt_suite_mod = b.createModule(.{
-            .root_source_file = b.path("src/quicktok_tests.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "quickserve", .module = qs_serve_mod },
-                .{ .name = "quickengine", .module = qe_mod },
-                .{ .name = "quicktok", .module = qt_mod },
-                .{ .name = "quicktok_dylib_opts", .module = opts_mod },
-            },
-        });
-        const qt_tests = b.addTest(.{
-            .name = "quickserve-quicktok-test",
-            .root_module = qt_suite_mod,
-        });
-        const run_qt = b.addRunArtifact(qt_tests);
-        run_qt.has_side_effects = true;
-        qt_test_step.dependOn(&run_qt.step);
-
-        const qt_tsan_suite_mod = b.createModule(.{
-            .root_source_file = b.path("src/quicktok_tests.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .sanitize_thread = true,
-            .imports = &.{
-                .{ .name = "quickserve", .module = tsan_serve_mod },
-                .{ .name = "quickengine", .module = tsan_qe_mod },
-                .{ .name = "quicktok", .module = tsan_qt_mod },
-                .{ .name = "quicktok_dylib_opts", .module = opts_mod },
-            },
-        });
-        const qt_tsan_tests = b.addTest(.{
-            .name = "quickserve-quicktok-tsan-test",
-            .root_module = qt_tsan_suite_mod,
-        });
-        const run_qt_tsan = b.addRunArtifact(qt_tsan_tests);
-        run_qt_tsan.has_side_effects = true;
-        qt_tsan_step.dependOn(&run_qt_tsan.step);
-    } else {
-        qt_test_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-test").step);
-        qt_tsan_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-tsan-test").step);
-    }
+    const qt_tsan_suite_mod = b.createModule(.{
+        .root_source_file = b.path("src/quicktok_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "quickserve", .module = tsan_serve_mod },
+            .{ .name = "quickengine", .module = tsan_qe_mod },
+            .{ .name = "quicktok", .module = tsan_qt_mod },
+        },
+    });
+    const qt_tsan_tests = b.addTest(.{
+        .name = "quickserve-quicktok-tsan-test",
+        .root_module = qt_tsan_suite_mod,
+    });
+    const run_qt_tsan = b.addRunArtifact(qt_tsan_tests);
+    run_qt_tsan.has_side_effects = true;
+    qt_tsan_step.dependOn(&run_qt_tsan.step);
 }
