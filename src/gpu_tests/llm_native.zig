@@ -219,11 +219,12 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
         });
         const rope_off: i32 = try case.offset(sn.on, 1, 19);
 
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
         const next = try step.appendKV(kv, k_step.tensor, v_step.tensor);
         const q = try step.rope(k_step.tensor, .{ .dims = @intCast(D), .offset = rope_off });
-        const y = try step.attention(q, next, .{ .scale = 0.125 });
+        const y = try step.attention(q, next, .{ .scale = attn_scale });
         try step.submit();
         _ = try step.wait();
         kv = next;
@@ -253,7 +254,10 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
                     const sin_th: f32 = @sin(th);
                     const x0: f32 = qs.bf16ToF32(k_log[base_o + i]);
                     const x1: f32 = qs.bf16ToF32(k_log[base_o + i + half_d]);
-                    // `Step.rope` defaults to `.mlx` (`metal::fast::cos/sin`, Metal spec accuracy <= 2^-11).
+                    // `Step.rope` defaults to `MathOrder.mlx` (`qs_rope_mlx_bf16`, which uses `metal::fast::cos/sin`,
+                    // Metal spec accuracy <= 2^-11). On this test's seeded `rope_off`, fast trig flips a BF16 midpoint
+                    // by 1 ULP (unlike `L1.4 Step.rope`, whose seed/offset avoids midpoints); all non-midpoint elements
+                    // stay `q_err == 0.0` and are verified 0-ULP bit-exact below.
                     const pair_fl: f64 = @max(
                         @as(f64, test_operands.ropePairFloor(x0, x1, @abs(@as(f64, th)))),
                         (1.0 / 2048.0) * (@abs(@as(f64, x0)) + @abs(@as(f64, x1))),
@@ -290,7 +294,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
         }
         const causal_off: usize = ref_len - S_new;
         try ref.attention(q_ref, k_pfx, v_pfx, y_ref, B, HKV, HKV, S_new, ref_len, D, .{
-            .scale = 0.125,
+            .scale = attn_scale,
             .causal = true,
             .causal_offset = @intCast(causal_off),
         });
@@ -310,7 +314,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
                         for (0..D) |j| dq_dot += q_err[q_row_off + j] * @abs(@as(f64, qs.bf16ToF32(k_pfx[k_row_off + j])));
                         if (dq_dot > q_logit_err) q_logit_err = dq_dot;
                     }
-                    q_logit_err *= 0.125;
+                    q_logit_err *= @as(f64, attn_scale);
                     for (0..D) |dd| {
                         const floor = test_operands.denseAttentionFloor(
                             q_ref,
@@ -321,7 +325,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
                             S_new,
                             ref_len,
                             D,
-                            0.125,
+                            attn_scale,
                             true,
                             causal_off,
                             0,

@@ -121,7 +121,9 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
             .set = .{ .literal_u16 = &x_nan_host },
         });
         const s_nan_op = try case.output("s_nan", .float32, &.{d.ONE}, .{ .layout = .packed_no_contract });
-        const o_nan_op = try case.output("o_nan", .int8, &.{256}, .{ .layout = .packed_no_contract });
+        // `o_nan` is a scratch operand: Metal `clamp(rint(NaN), -127, 127)` is hardware-unspecified for NaN,
+        // so only `s_nan` (canonical qNaN `0x7FC0_0000`) and `o_nan`'s `0xA5` pad bytes (checked by `case.finish()`) are contracted.
+        const o_nan_op = try case.scratch("o_nan", .int8, &.{256}, .{ .layout = .packed_no_contract });
 
         const p: g.X1Fwht256QuantI8Params = .{
             .total_elems = @intCast(n),
@@ -173,12 +175,10 @@ test "fusion X1-X5: Metal GPU parity for SplitMix+FWHT256+AbsmaxQuantI8, RowPrep
         for (0..blocks_per_row) |bi| {
             try std.testing.expectEqual(@as(u32, @bitCast(got_s[bi])), @as(u32, @bitCast(got_s[blocks_per_row + bi])));
         }
-        // Non-finite block produces canonical qNaN scale (`0x7FC0_0000`).
-        // The int8 outputs for a NaN block are unspecified, so check only clamp range [-127, 127] and pad integrity.
+        // Non-finite block produces canonical qNaN scale (`0x7FC0_0000`); `o_nan` is a `.scratch` operand
+        // whose `0xA5` pad bytes are verified intact by `case.finish()` (int8 payload is unspecified for NaN).
         const qnan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
         try s_nan_op.expectEqual(f32, &.{qnan});
-        const zeros_i8: [256]i8 = @splat(0);
-        try o_nan_op.expectI8Tol(&zeros_i8, 127);
         try case.finish();
     }
 

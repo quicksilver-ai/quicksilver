@@ -1043,7 +1043,7 @@ test "gpu: D09 (#302) Apple M1-M4 never report supportsNax()" {
 test "gpu: NAX QMM bfloat store 0-ULP RNE rounding on exact power-of-two grid" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    if (!ctx.dev.info.supportsNax()) return;
+    try requireNax(ctx.dev.info, "NAX QMM bfloat store 0-ULP RNE rounding");
 
     const LS = test_operands.LayoutSpec;
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_9331 });
