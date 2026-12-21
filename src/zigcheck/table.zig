@@ -6115,4 +6115,30 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        .id = "CODEC-1",
+        .added_by = "device-codec-pr0",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/mlx_compat/mlx.zig" },
+            .{ .path = "packages/quickformats/src/codecs/ocp_mx.zig" },
+            .{ .path = "packages/quickformats/src/codecs/float_fp8.zig" },
+            .{ .path = "packages/quickformats/src/codecs/common.zig" },
+        },
+        .include_tests = true,
+        .rule = .{
+            .names_only_in_owners = .{
+                .fn_decls_only = true,
+                .names = &.{
+                    .{ .exact = "floatToSortKey" },
+                    .{ .exact = "encodeE2M1" },
+                    .{ .exact = "encodeFp8E4M3" },
+                    .{ .exact = "decodeE8M0" },
+                    .{ .exact = "chooseE8M0" },
+                    .{ .exact = "ftzF32" },
+                    .{ .exact = "f32ToBf16" },
+                },
+            },
+        },
+    },
 };

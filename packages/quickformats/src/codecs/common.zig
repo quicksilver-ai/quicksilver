@@ -123,6 +123,22 @@ pub inline fn decodeE8M0(e8m0: u8) f32 {
     return std.math.ldexp(@as(f32, 1.0), @as(i32, e8m0) - 127);
 }
 
+/// Sign-preserving IEEE-754 FP32 flush-to-zero / denormals-are-zero (Metal GPU FP32 arithmetic).
+/// Flushes subnormals (`0 < |x| < 2^-126`) to `copysign(0.0, x)`; leaves `+-0`, normals, `+-inf`,
+/// and NaN bit-identical.
+pub inline fn ftzF32(v: f32) f32 {
+    const bits: u32 = @bitCast(v);
+    if ((bits & 0x7FFF_FFFF) < 0x0080_0000) {
+        return @bitCast(bits & 0x8000_0000);
+    }
+    return v;
+}
+
+/// FP32 multiply with DAZ on inputs and FTZ on the product (matches Apple GPU Metal FP32 mul).
+pub inline fn ftzMulF32(a: f32, b: f32) f32 {
+    return ftzF32(ftzF32(a) * ftzF32(b));
+}
+
 pub inline fn e8m0Scale(amax: f32, max_code_val: f32) f32 {
     return decodeE8M0(chooseE8M0(amax, max_code_val));
 }

@@ -868,6 +868,9 @@ const Walker = struct {
                 if (!self.rowActiveHere(ri, in_test)) continue;
                 switch (row.rule) {
                     .names_only_in_owners => |spec| {
+                        if (spec.fn_decls_only and (nt.tok == 0 or self.tree.tokenTag(nt.tok - 1) != .keyword_fn)) {
+                            continue;
+                        }
                         if (matchersMatch(spec.names, nt.name) and !matchersMatch(spec.exclude, nt.name)) {
                             const msg = try std.fmt.allocPrint(self.allocator, "forbidden name '{s}' outside owner", .{nt.name});
                             defer self.allocator.free(msg);
