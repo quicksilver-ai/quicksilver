@@ -10,7 +10,6 @@
 //! - `QPK_ENTRY_<UPPER_NAME>_LIB` and `QPK_ENTRY_<UPPER_NAME>_SYMBOL` for every installed dependency matching the active endpoint with a resolvable entrypoint!
 
 const std = @import("std");
-const quickdevice = @import("quickdevice");
 const declaration = @import("declaration.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
@@ -18,91 +17,10 @@ const runtime_mod = @import("runtime.zig");
 const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
-const patchsrc = @import("patchsrc.zig");
 const resolution = @import("resolution.zig");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
-
-pub const NaxObserver = *const fn (Allocator) anyerror!bool;
-
-fn defaultNaxObserver(allocator: Allocator) anyerror!bool {
-    const root = @import("root");
-    if (@hasDecl(root, "observeNax")) {
-        if (try root.observeNax(allocator)) |stubbed| return stubbed;
-    }
-    return quickdevice.observeHostNax(allocator);
-}
-
-pub fn isTruthySettingValue(raw: []const u8) bool {
-    const v = std.mem.trim(u8, raw, " \t\r\n");
-    if (v.len == 0) return false;
-    if (std.mem.eql(u8, v, "0")) return false;
-    if (std.ascii.eqlIgnoreCase(v, "false")) return false;
-    if (std.ascii.eqlIgnoreCase(v, "no")) return false;
-    if (std.ascii.eqlIgnoreCase(v, "off")) return false;
-    return true;
-}
-
-/// Returns true iff a matched recipe attempts to export a truthy `QPK_SETTING_NAX`
-/// via `settings.nax` or `env.QPK_SETTING_NAX`.
-pub fn recipeRequestsNax(
-    recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
-    recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
-) bool {
-    if (recipe_settings) |smap| {
-        var sit = smap.iterator();
-        while (sit.next()) |kv| {
-            if (std.ascii.eqlIgnoreCase(kv.key_ptr.*, "nax") and isTruthySettingValue(kv.value_ptr.*)) {
-                return true;
-            }
-        }
-    }
-    if (recipe_env) |rmap| {
-        var eit = rmap.iterator();
-        while (eit.next()) |kv| {
-            if (std.ascii.eqlIgnoreCase(kv.key_ptr.*, "QPK_SETTING_NAX") and isTruthySettingValue(kv.value_ptr.*)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-/// Runtime export gate (#340): exporting an enabling `QPK_SETTING_NAX` into a child
-/// process requires observed host hardware provenance from `quickdevice.observeHostNax`.
-/// Declared `--device` files and environment variables cannot enable runtime NAX.
-pub fn validateRuntimeNaxExport(
-    nax_observed: bool,
-    recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
-    recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
-) error{UnobservedHardwareFeature}!void {
-    if (nax_observed) return;
-    if (recipe_settings) |smap| {
-        var sit = smap.iterator();
-        while (sit.next()) |kv| {
-            if (std.ascii.eqlIgnoreCase(kv.key_ptr.*, "nax") and isTruthySettingValue(kv.value_ptr.*)) {
-                std.debug.print(
-                    "qpk: refusing to export QPK_SETTING_NAX={s} without observed host NAX hardware provenance (quickdevice.probeHost did not observe Apple10/Metal 4/NAX; declared --device files and environment variables cannot enable runtime NAX)\n",
-                    .{kv.value_ptr.*},
-                );
-                return error.UnobservedHardwareFeature;
-            }
-        }
-    }
-    if (recipe_env) |rmap| {
-        var eit = rmap.iterator();
-        while (eit.next()) |kv| {
-            if (std.ascii.eqlIgnoreCase(kv.key_ptr.*, "QPK_SETTING_NAX") and isTruthySettingValue(kv.value_ptr.*)) {
-                std.debug.print(
-                    "qpk: refusing to export QPK_SETTING_NAX={s} without observed host NAX hardware provenance (quickdevice.probeHost did not observe Apple10/Metal 4/NAX; declared --device files and environment variables cannot enable runtime NAX)\n",
-                    .{kv.value_ptr.*},
-                );
-                return error.UnobservedHardwareFeature;
-            }
-        }
-    }
-}
 
 fn toEnvIdent(allocator: Allocator, name: []const u8) ![]u8 {
     const out = try allocator.alloc(u8, name.len);
@@ -159,16 +77,14 @@ pub fn runScript(
     script_name: []const u8,
     extra_args: []const []const u8,
 ) !u8 {
-    return runScriptWithOverrides(allocator, io, base_env, run_env, m, script_name, extra_args, null, null, null, null);
+    return runScriptWithOverrides(allocator, io, base_env, run_env, m, script_name, extra_args, null, null);
 }
 
 const LockCheck = struct {
     manifest: *manifest.Manifest,
-    recipe_digests: []const [64]u8,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
 };
 
-/// Runs `script_name` with a pre-classified `Declaration` and declared-only resolved target,
+/// Runs `script_name` with a pre-classified `Declaration` and resolved target,
 /// enforcing `quickpack.lock`'s resolution fingerprint before executing any hook or script.
 pub fn runScriptWithDeclaration(
     allocator: Allocator,
@@ -180,10 +96,6 @@ pub fn runScriptWithDeclaration(
     extra_args: []const []const u8,
     decl: *const declaration.Declaration,
     target: *const recipe.OwnedHostProbe,
-    recipe_digests: []const [64]u8,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
-    recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
-    recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
 ) !u8 {
     return runScriptImpl(
         allocator,
@@ -195,15 +107,12 @@ pub fn runScriptWithDeclaration(
         extra_args,
         decl,
         target,
-        recipe_env,
-        recipe_settings,
-        .{ .manifest = m, .recipe_digests = recipe_digests, .recipe_dirs = recipe_dirs },
-        defaultNaxObserver,
+        .{ .manifest = m },
     );
 }
 
-/// Runs `script_name` with optional external device recipe `env:` and `settings:` (`QPK_SETTING_<KEY>`)
-/// plus optional explicit endpoint/device overrides injected into the child process environment.
+/// Runs `script_name` with optional explicit endpoint/device overrides injected into
+/// the child process environment.
 pub fn runScriptWithOverrides(
     allocator: Allocator,
     io: std.Io,
@@ -214,40 +123,6 @@ pub fn runScriptWithOverrides(
     extra_args: []const []const u8,
     explicit_endpoint: ?[]const u8,
     explicit_device: ?[]const u8,
-    recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
-    recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
-) !u8 {
-    return runScriptWithOverridesAndObserver(
-        allocator,
-        io,
-        base_env,
-        run_env,
-        m,
-        script_name,
-        extra_args,
-        explicit_endpoint,
-        explicit_device,
-        recipe_env,
-        recipe_settings,
-        defaultNaxObserver,
-    );
-}
-
-/// Runs `script_name` using an explicit `nax_observer` for the runtime NAX export gate.
-/// The observer is called only when a matched recipe requests a truthy `QPK_SETTING_NAX`.
-pub fn runScriptWithOverridesAndObserver(
-    allocator: Allocator,
-    io: std.Io,
-    base_env: *const std.process.Environ.Map,
-    run_env: RunEnv,
-    m: *const manifest.Manifest,
-    script_name: []const u8,
-    extra_args: []const []const u8,
-    explicit_endpoint: ?[]const u8,
-    explicit_device: ?[]const u8,
-    recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
-    recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
-    nax_observer: NaxObserver,
 ) !u8 {
     const cwd_path = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd_path);
@@ -268,10 +143,7 @@ pub fn runScriptWithOverridesAndObserver(
         extra_args,
         &decl,
         &target,
-        recipe_env,
-        recipe_settings,
         null,
-        nax_observer,
     );
 }
 
@@ -285,10 +157,7 @@ fn runScriptImpl(
     extra_args: []const []const u8,
     decl: *const declaration.Declaration,
     target: *const recipe.OwnedHostProbe,
-    recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8),
-    recipe_settings: ?*const std.StringArrayHashMapUnmanaged([]u8),
     lock_check: ?LockCheck,
-    nax_observer: NaxObserver,
 ) !u8 {
     const main_cmd = m.findScript(script_name) orelse return error.ScriptNotFound;
 
@@ -301,10 +170,8 @@ fn runScriptImpl(
     defer env.deinit();
 
     // D3a: strip inherited parent runner outputs listed in QPK_OUTPUT_KEYS immediately
-    // after env clone (before PATH or anything else is read), beside #688's unconditional
-    // QPK_SETTING_NAX strip.
+    // after env clone (before PATH or anything else is read).
     try declaration.stripInheritedOutputs(allocator, &env);
-    _ = env.swapRemove("QPK_SETTING_NAX");
 
     const cwd_path = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd_path);
@@ -345,35 +212,8 @@ fn runScriptImpl(
     // Export the user's declaration losslessly (and QPK_DEVICE_ID when a device was declared).
     try decl.exportTo(allocator, &env, target.device_id orelse target.device);
 
-    // Invariant 3 (#340): qpk owns `QPK_SETTING_NAX`. Export only when a matched recipe
-    // asks for NAX and the live host NAX observer confirms hardware provenance.
-    if (recipeRequestsNax(recipe_env, recipe_settings)) {
-        const nax_observed = try nax_observer(allocator);
-        try validateRuntimeNaxExport(nax_observed, recipe_env, recipe_settings);
-    }
-
     var output_keys: declaration.OutputKeys = .{};
     defer output_keys.deinit(allocator);
-
-    // Export external recipe `env:` and `settings:` (`QPK_SETTING_<UPPER_KEY>`).
-    if (recipe_env) |rmap| {
-        var eit = rmap.iterator();
-        while (eit.next()) |kv| {
-            try env.put(kv.key_ptr.*, kv.value_ptr.*);
-            try output_keys.record(allocator, kv.key_ptr.*);
-        }
-    }
-    if (recipe_settings) |smap| {
-        var sit = smap.iterator();
-        while (sit.next()) |kv| {
-            const up = try toEnvIdent(allocator, kv.key_ptr.*);
-            defer allocator.free(up);
-            const skey = try std.fmt.allocPrint(allocator, "QPK_SETTING_{s}", .{up});
-            defer allocator.free(skey);
-            try env.put(skey, kv.value_ptr.*);
-            try output_keys.record(allocator, skey);
-        }
-    }
 
     var dep_store_opt = try store.Store.openOptional(allocator, ".", .live);
     defer if (dep_store_opt) |*s| s.close();
@@ -436,14 +276,12 @@ fn runScriptImpl(
             return error.LegacyLockfile;
         }
         if (lf.sections.items.len > 0 or lf.entries.items.len > 0 or lf.resolution != null) {
-            const fm = try resolution.checkFingerprintWithRecipeDigests(
+            const fm = try resolution.checkFingerprint(
                 &lf,
                 lc.manifest,
                 active_endpoint,
                 &target.device_profile,
                 null,
-                lc.recipe_digests,
-                lc.recipe_dirs,
                 "qpk run",
             );
             // Fresh checkout check (#822 F4): when the lockfile has this machine's section and its

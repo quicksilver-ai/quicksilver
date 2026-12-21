@@ -515,11 +515,11 @@ reject "$qpk" install github:fixture/moving@main --endpoint cpu --device apple-m
 grep -q UnboundEdge log
 "$qpk" verify --endpoint cpu --device apple-m4
 
-# #412, #413, #439: shared resolution-fingerprint owner across verify, run, and install --frozen,
-# env-only QPK_RECIPES/QPK_DEVICE_FILE/QPK_DEVICE enforcement in verify, and order-independent recipe hashing.
+# #412, #413: shared resolution-fingerprint owner across verify, run, and install --frozen,
+# and env-only QPK_DEVICE / QUICKSILVER_ENDPOINT enforcement in verify and run.
 mkdir "$work/fp_owner"
 cd "$work/fp_owner"
-mkdir -p upstream profiles recipes
+mkdir -p upstream profiles
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > upstream/LICENSE
 echo payload > upstream/data
 cat > profiles/dev-a.yaml <<'YAML'
@@ -538,28 +538,6 @@ arch: x86_64
 endpoints: [cpu]
 features: [feat_a]
 YAML
-cat > recipes/base.yaml <<'YAML'
-schema: 1
-recipe:
-  name: base
-  version: 1
-target:
-  endpoint: cpu
-env:
-  BASE_FLAG: "1"
-YAML
-cat > recipes/child.yaml <<'YAML'
-schema: 1
-recipe:
-  name: child
-  version: 1
-  fallback: base
-target:
-  endpoint: cpu
-  features: [feat_a]
-env:
-  CHILD_FLAG: "1"
-YAML
 cat > quickpack.yaml <<'YAML'
 package:
   name: fpowner
@@ -572,38 +550,31 @@ libs:
     path: upstream
 YAML
 
-"$qpk" install --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/base.yaml --recipe recipes/child.yaml
+"$qpk" install --endpoint cpu --device profiles/dev-a.yaml
 
-# #439: reordered CLI / env recipes for the same sealed chain must match in verify, install --frozen, and run.
-"$qpk" verify --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/child.yaml --recipe recipes/base.yaml
-"$qpk" install --frozen --no-build --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/child.yaml --recipe recipes/base.yaml
-QPK_RECIPES="recipes/child.yaml:recipes/base.yaml" "$qpk" verify --endpoint cpu --device profiles/dev-a.yaml
+"$qpk" verify --endpoint cpu --device profiles/dev-a.yaml
+"$qpk" install --frozen --no-build --endpoint cpu --device profiles/dev-a.yaml
 rm -f ran.marker
-"$qpk" run --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/child.yaml --recipe recipes/base.yaml probe
+"$qpk" run --endpoint cpu --device profiles/dev-a.yaml probe
 test -f ran.marker
 rm -f ran.marker
-QUICKSILVER_ENDPOINT="cpu" QPK_DEVICE_FILE="profiles/dev-a.yaml" QPK_RECIPES="recipes/child.yaml:recipes/base.yaml" "$qpk" probe
+QUICKSILVER_ENDPOINT="cpu" QPK_DEVICE="profiles/dev-a.yaml" "$qpk" probe
 test -f ran.marker
 
-# #412: env-only QPK_RECIPES / QPK_DEVICE_FILE / QUICKSILVER_ENDPOINT (no CLI flags) must be enforced by verify.
-QPK_DEVICE_FILE="profiles/dev-a.yaml" QPK_RECIPES="recipes/child.yaml:recipes/base.yaml" "$qpk" verify
-reject env QPK_RECIPES="recipes/base.yaml" "$qpk" verify
-grep -q ResolutionDrift log
-reject env QPK_DEVICE_FILE="profiles/dev-b.yaml" QPK_RECIPES="recipes/base.yaml:recipes/child.yaml" "$qpk" verify
+# #412: env-only QPK_DEVICE / QUICKSILVER_ENDPOINT (no CLI flags) must be enforced by verify.
+QPK_DEVICE="profiles/dev-a.yaml" "$qpk" verify
+reject env QPK_DEVICE="profiles/dev-b.yaml" "$qpk" verify
 grep -q ResolutionDrift log
 reject env QPK_DEVICE="apple-m5" "$qpk" verify
 grep -q ResolutionDrift log
-reject env QUICKSILVER_ENDPOINT="metal" QPK_DEVICE_FILE="profiles/dev-a.yaml" "$qpk" verify
+reject env QUICKSILVER_ENDPOINT="metal" QPK_DEVICE="profiles/dev-a.yaml" "$qpk" verify
 grep -q ResolutionDrift log
 
 # #413: qpk run and qpk <script> must refuse resolution drift before running any script.
 rm -f ran.marker
-reject "$qpk" run --endpoint cpu --device profiles/dev-b.yaml --recipe recipes/base.yaml --recipe recipes/child.yaml probe
+reject "$qpk" run --endpoint cpu --device profiles/dev-b.yaml probe
 grep -q ResolutionDrift log
 test ! -e ran.marker
-reject "$qpk" run --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/base.yaml probe
-grep -q ResolutionDrift log
-test ! -e ran.marker
-reject "$qpk" probe
+reject env QUICKSILVER_ENDPOINT="metal" "$qpk" probe
 grep -q ResolutionDrift log
 test ! -e ran.marker

@@ -2799,49 +2799,23 @@ test "live rows QPK-2 and QPK-3: forbid probeHost in quickpack and confine obser
         try std.testing.expectEqual(@as(usize, 0), r_clean.findings.items.len);
     }
 
-    // 2. QPK-3 allows observeHostNax ONLY in packages/quickpack/src/runner.zig:defaultNaxObserver.
+    // 2. QPK-3 forbids observeHostNax anywhere in packages/quickpack/src/ (#823).
     {
         const single = [_]zc.Row{qpk_3.?};
-        const runner_ok =
-            \\fn defaultNaxObserver(a: anytype) !bool { return quickdevice.observeHostNax(a); }
-            \\pub fn other() void {}
+        const bad = "pub fn bad(a: anytype) !bool { return quickdevice.observeHostNax(a); }\n";
+        var r_bad = try zc.checkSource(a, "packages/quickpack/src/runner.zig", bad, &single, NO_ALLOW);
+        defer r_bad.deinit(a);
+        try expectSingleFinding(&r_bad, "QPK-3", 1, 51, "bad");
+
+        const clean =
+            \\// observeHostNax is mentioned in a comment only
+            \\pub const msg = "observeHostNax";
+            \\pub fn ok() void {}
             \\
         ;
-        var r_ok = try zc.checkSource(a, "packages/quickpack/src/runner.zig", runner_ok, &single, NO_ALLOW);
-        defer r_ok.deinit(a);
-        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
-
-        // Unauthorized caller in recipe.zig is caught.
-        {
-            var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
-            defer st.deinit(a);
-            var r: zc.Report = .{};
-            defer r.deinit(a);
-            try zc.rules.checkBytes(a, "packages/quickpack/src/runner.zig", runner_ok, &single, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(
-                a,
-                "packages/quickpack/src/recipe.zig",
-                "pub fn bad(a: anytype) !bool { return quickdevice.observeHostNax(a); }\n",
-                &single,
-                NO_ALLOW,
-                &st,
-                &r,
-            );
-            try st.finalize(a, &single, NO_ALLOW, &r);
-            try expectSingleFinding(&r, "QPK-3", 1, 51, "bad");
-        }
-
-        // Unauthorized caller in a DIFFERENT function inside runner.zig is also caught.
-        {
-            const runner_bad =
-                \\fn defaultNaxObserver(a: anytype) !bool { return quickdevice.observeHostNax(a); }
-                \\pub fn rogue(a: anytype) !bool { return quickdevice.observeHostNax(a); }
-                \\
-            ;
-            var r_bad = try zc.checkSource(a, "packages/quickpack/src/runner.zig", runner_bad, &single, NO_ALLOW);
-            defer r_bad.deinit(a);
-            try expectSingleFinding(&r_bad, "QPK-3", 2, 53, "rogue");
-        }
+        var r_clean = try zc.checkSource(a, "packages/quickpack/src/runner.zig", clean, &single, NO_ALLOW);
+        defer r_clean.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_clean.findings.items.len);
     }
 }
 

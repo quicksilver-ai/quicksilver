@@ -628,25 +628,17 @@ pub const AdapterOverlay = struct {
         }
     }
 
-    /// Loads a content-derived adapter recipe file (`adapter: <path>` in `quickpack.yaml`
-    /// or a device recipe) through `patchsrc` using `.field` semantics.
-    pub fn loadRecipeFileWithDirs(
-        a: Allocator,
-        recipe_path: []const u8,
-        recipe_dirs: []const patchsrc.RecipeDirEntry,
-    ) !AdapterOverlay {
-        var src = patchsrc.readWithMax(a, fsopen.CWD, recipe_path, recipe_dirs, adapter_max_bytes) catch |err| switch (err) {
+    /// Loads a content-derived adapter file (`adapter: <path>` in `quickpack.yaml`)
+    /// through `patchsrc` using `.field` semantics.
+    pub fn loadRecipeFile(a: Allocator, io: std.Io, recipe_path: []const u8) !AdapterOverlay {
+        _ = io;
+        var src = patchsrc.readWithMax(a, fsopen.CWD, recipe_path, adapter_max_bytes) catch |err| switch (err) {
             patchsrc.Error.OutOfMemory => return error.OutOfMemory,
             patchsrc.Error.PathEscape => return error.PathEscape,
             else => return error.InvalidAdapter,
         };
         defer src.deinit(a);
         return parseFromYamlAt(a, src.bytes, recipe_path);
-    }
-
-    pub fn loadRecipeFile(a: Allocator, io: std.Io, recipe_path: []const u8) !AdapterOverlay {
-        _ = io;
-        return loadRecipeFileWithDirs(a, recipe_path, &.{});
     }
 
     /// Loads an operator-typed `--overlay <path>` CLI argument via `.typed`

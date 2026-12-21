@@ -171,7 +171,7 @@ class Inputs(unittest.TestCase):
         root = qpk.parents[2]
         skill = (root/"packages/quickpack/skills/quickpack/SKILL.md").read_text()
         paths = set(re.findall(r"recipes/[A-Za-z0-9_./-]+\.yaml", skill))
-        self.assertIn("recipes/m5-ultra-512.yaml", paths)
+        self.assertIn("recipes/adapters/mlx-serve-primitives.yaml", paths)
         for rel in sorted(paths):
             self.assertTrue((root/rel).is_file(), rel)
         for doc in (skill, (root/"README.md").read_text()):

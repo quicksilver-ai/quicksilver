@@ -97,45 +97,28 @@ pub fn loadReader(
     return loadReaderInDir(a, fsopen.CWD, path, path, command, allow_missing, missing_hint);
 }
 
-/// Computes the resolution input digest from pre-computed recipe SHA-256 hex digests
-/// (hashed from the exact bytes parsed by `Recipe.loadFromFileWithDigest`, closing #348's
-/// double-open bug) plus each dependency's `adapter_recipe` read once via `patchsrc` (`fsopen`).
-pub fn prepareWithRecipeDigests(
-    m: *manifest.Manifest,
-    recipe_digests: []const [64]u8,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
-) ![32]u8 {
-    return prepareWithRecipeDigestsOrder(m, recipe_digests, recipe_dirs, true);
-}
-
-pub fn prepareWithRecipeDigestsOrder(
-    m: *manifest.Manifest,
-    recipe_digests: []const [64]u8,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
-    sort_recipes: bool,
-) ![32]u8 {
-    return manifest.LockSection.prepareInputsInDir(m, fsopen.CWD, recipe_digests, recipe_dirs, sort_recipes);
+/// Computes the resolution input digest over each dependency's `adapter_recipe`
+/// read once via `patchsrc` (`fsopen`).
+pub fn prepare(m: *manifest.Manifest) ![32]u8 {
+    return manifest.LockSection.prepareInputsInDir(m, fsopen.CWD);
 }
 
 pub const FingerprintMatch = struct {
     expected: [64]u8,
     inputs: [32]u8,
     sort_lists: bool,
-    sort_recipes: bool,
     section: *const manifest.LockSection,
 };
 
 /// Shared resolution-fingerprint owner called by `install --frozen`, `verify`, and `run`,
 /// resolving the current machine's Lock v4 section and validating its `"qpk-resolution-v4"`
-/// fingerprint against `m`, `section.key`, build mode, recipe/adapter digests, and `section.entries`.
-pub fn checkFingerprintWithRecipeDigests(
+/// fingerprint against `m`, `section.key`, build mode, adapter digests, and `section.entries`.
+pub fn checkFingerprint(
     lf: *const manifest.Lockfile,
     m: *manifest.Manifest,
     endpoint: []const u8,
     profile: *const quickdevice.DeviceProfile,
     fixed_builds: ?bool,
-    recipe_digests: []const [64]u8,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
     command: []const u8,
 ) !FingerprintMatch {
     const a = lf.allocator;
@@ -160,12 +143,11 @@ pub fn checkFingerprintWithRecipeDigests(
         _ = try manifest.validateLockedPin(e);
     }
 
-    if (try sec.checkFingerprintInDir(a, m, fsopen.CWD, fixed_builds, recipe_digests, recipe_dirs)) |hit| {
+    if (try sec.checkFingerprintInDir(a, m, fsopen.CWD, fixed_builds)) |hit| {
         return .{
             .expected = hit.expected,
             .inputs = hit.inputs,
             .sort_lists = hit.sort_lists,
-            .sort_recipes = hit.sort_recipes,
             .section = sec,
         };
     }
@@ -219,7 +201,6 @@ pub fn preflight(
     profile: *const quickdevice.DeviceProfile,
     expected: [64]u8,
     offline: bool,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
 ) !Replay {
     const a = lf.allocator;
     if (lf.isLegacy()) {
@@ -261,9 +242,9 @@ pub fn preflight(
     for (sec.entries.items) |*e| {
         const expected_hex = try manifest.validateLockedPin(e);
         for (e.patches.items) |patch| {
-            const outcome = try patchsrc.verifyLockedPatch(a, fsopen.CWD, patch.path, patch.sha256, recipe_dirs);
+            const outcome = try patchsrc.verifyLockedPatch(a, fsopen.CWD, patch.path, patch.sha256);
             if (outcome != .ok) {
-                patchsrc.printMismatch("qpk: ", patch.path, outcome == .recipe_required);
+                patchsrc.printMismatch("qpk: ", patch.path);
                 std.debug.print(": sha256={s} for ", .{patch.sha256});
                 try reportSection(a, sec, e, m.name);
                 std.debug.print("\n", .{});

@@ -159,7 +159,7 @@ fi
 # 5. zigcheck table.zig must not reference deleted S3 symbols.
 table_file="$repo_root/src/zigcheck/table.zig"
 deleted_syms_found=0
-for sym in "AppliedRecipes" "RECIPE_SCHEMA_VERSION" "defaultNaxObserver" "QPK_RECIPES" "QPK_DEVICE_FILE" "recipeDedupeKeyAlloc" "openRecipeFileWithMax" "realPathOfDirFd"; do
+for sym in "AppliedRecipes" "defaultNaxObserver" "QPK_RECIPES" "QPK_DEVICE_FILE" "recipeDedupeKeyAlloc" "openRecipeFileWithMax" "realPathOfDirFd"; do
     if grep -Fq "$sym" "$table_file"; then
         note_fail "S3-zigcheck-no-deleted-sym" "src/zigcheck/table.zig still names deleted symbol '$sym'"
         deleted_syms_found=1

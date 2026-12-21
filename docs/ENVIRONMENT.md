@@ -27,8 +27,6 @@ Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Every variable 
 | `HOME` | `quickdevice`, `qpk` | non-empty path | unset | `quickdevice (c_abi/CLI) + qpk CLI` | User home directory for `~/.quickdevice/device.yaml`, `~/.quickpack`, and `~/.agents/skills/quickpack`. |
 | `QUICKDEVICE_FILE` | `quickdevice` | non-empty path | unset | `quickdevice (c_abi + CLI)` | Optional declared YAML device overlay file loaded by `quickdevice` after `./quickdevice.yaml`. |
 | `QPK_DEVICE` | `qpk` | device id or YAML path | unset | `packages/quickpack/src/main.zig` | Default target device identifier or device profile YAML path for `qpk`. |
-| `QPK_DEVICE_FILE` | `qpk` | non-empty path | unset | `packages/quickpack/src/main.zig` | Explicit device profile YAML file path for `qpk` target resolution. |
-| `QPK_RECIPES` | `qpk` | colon/comma-separated paths | unset | `packages/quickpack/src/main.zig` | Default recipe YAML file paths applied by `qpk`. |
 | `QUICKSILVER_ENDPOINT` | `libquicksilver`, `quickdevice`, `qpk` | endpoint name | unset | `src/backend/backend.zig, packages/quickdevice/src/main.zig, packages/quickpack/src/declaration.zig` | Default backend endpoint (`metal`, `cuda`, `rdna4`, `hip`, `cpu`) for the runtime, `quickdevice`, and `qpk`. |
 | `QUICKPACK_HOME` | `qpk` | non-empty path | unset | `packages/quickpack/src/main.zig (runtime store)` | Override root directory for managed Quicksilver runtimes (unset resolves to `$HOME/.quickpack`). |
 | `HF_TOKEN` | `qpk` | non-empty token | unset | `packages/quickpack/src/main.zig (HF curl stdin)` | Hugging Face bearer token passed to curl strictly via `-K -` stdin (never argv or child env). |

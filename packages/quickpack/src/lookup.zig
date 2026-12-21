@@ -453,7 +453,7 @@ pub fn checkLock(
         _ = manifest.validateLockedPin(e) catch return error.LockfileMalformed;
     }
 
-    const match_opt = sec.checkFingerprintInDir(a, &m, proj_dir.fd, null, &.{}, &.{}) catch |err| switch (err) {
+    const match_opt = sec.checkFingerprintInDir(a, &m, proj_dir.fd, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.IncompleteResolution => return error.ResolutionDrift,
         error.PathEscape => return error.PathEscape,
@@ -520,7 +520,7 @@ fn testMakeSection(
     a.free(sec.key);
     sec.key = new_key;
     if (set_resolution) {
-        const inputs = try manifest.LockSection.prepareInputsInDir(m, proj_dir_fd, &.{}, &.{}, true);
+        const inputs = try manifest.LockSection.prepareInputsInDir(m, proj_dir_fd);
         sec.resolution = try sec.fingerprintOrder(a, m, false, inputs, true);
     }
     return sec;

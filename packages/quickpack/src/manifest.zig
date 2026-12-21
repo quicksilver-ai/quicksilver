@@ -64,12 +64,12 @@ pub const LOCK_V3_ENTRY_KEYS = [_][]const u8{
     "recipe",               "patches",       "limits",        "install_path",
     "sha256",               "source_sha256", "prepared_sha256", "edges",
 };
-/// Lock v4 drops `license:` (license-gate rev 3 D2(a)); v4 entries refuse `license:`.
+/// Lock v4 drops `license:` (license-gate rev 3 D2(a)) and `recipe:` (Recipes S3, #823).
 pub const LOCK_V4_ENTRY_KEYS = [_][]const u8{
     "kind",                 "source",        "resolved",      "subdir",
-    "base_identity_sha256", "commit",        "adapter",       "recipe",
-    "patches",              "limits",        "install_path",  "sha256",
-    "source_sha256",        "prepared_sha256", "edges",
+    "base_identity_sha256", "commit",        "adapter",       "patches",
+    "limits",               "install_path",  "sha256",        "source_sha256",
+    "prepared_sha256",      "edges",
 };
 pub const LOCK_EDGE_KEYS = [_][]const u8{ "from", "want", "tag", "request_sha256" };
 pub const LOCK_PATCH_KEYS = [_][]const u8{ "path", "sha256" };
@@ -800,7 +800,6 @@ pub const DepSpec = struct {
     adapter_recipe: ?[]u8 = null,
     adapter_overlay: ?adapter.AdapterOverlay = null,
     patches: std.ArrayListUnmanaged(PatchRef) = .empty,
-    applied_recipe: ?[]u8 = null,
     files: std.ArrayListUnmanaged([]u8) = .empty,
     entrypoints: EntrypointMap = .empty,
 
@@ -821,7 +820,6 @@ pub const DepSpec = struct {
         if (self.adapter_overlay) |*ov| ov.deinit(a);
         for (self.patches.items) |*p| p.deinit(a);
         self.patches.deinit(a);
-        if (self.applied_recipe) |rn| a.free(rn);
         for (self.files.items) |f| a.free(f);
         self.files.deinit(a);
         deinitEntrypointMap(&self.entrypoints, a);
@@ -857,7 +855,6 @@ pub const DepSpec = struct {
             errdefer pc.deinit(a);
             try out.patches.append(a, pc);
         }
-        if (self.applied_recipe) |rn| out.applied_recipe = try a.dupe(u8, rn);
         for (self.files.items) |f| {
             const d = try a.dupe(u8, f);
             errdefer a.free(d);
@@ -1980,7 +1977,6 @@ pub const LockEntry = struct {
     /// Full commit SHA for git, github, and hf entries only.
     commit: ?[]u8 = null,
     adapter: ?[]u8 = null,
-    recipe: ?[]u8 = null,
     patches: std.ArrayListUnmanaged(LockedPatch) = .empty,
     limits: ?DepLimits = null,
     sha256: []u8,
@@ -1998,7 +1994,6 @@ pub const LockEntry = struct {
         if (self.base_identity_sha256) |s| a.free(s);
         if (self.commit) |s| a.free(s);
         if (self.adapter) |s| a.free(s);
-        if (self.recipe) |s| a.free(s);
         for (self.patches.items) |*lp| lp.deinit(a);
         self.patches.deinit(a);
         a.free(self.sha256);
@@ -2021,8 +2016,6 @@ pub const LockEntry = struct {
         errdefer if (com_d) |s| a.free(s);
         const ad_d = if (self.adapter) |s| try a.dupe(u8, s) else null;
         errdefer if (ad_d) |s| a.free(s);
-        const rec_d = if (self.recipe) |s| try a.dupe(u8, s) else null;
-        errdefer if (rec_d) |s| a.free(s);
         var patches_d: std.ArrayListUnmanaged(LockedPatch) = .empty;
         errdefer {
             for (patches_d.items) |*lp| lp.deinit(a);
@@ -2058,7 +2051,6 @@ pub const LockEntry = struct {
             .base_identity_sha256 = base_d,
             .commit = com_d,
             .adapter = ad_d,
-            .recipe = rec_d,
             .patches = patches_d,
             .limits = self.limits,
             .sha256 = sha_d,
@@ -2884,16 +2876,11 @@ fn parsePackagesMap(
             ad_d = try allocator.dupe(u8, ad_s);
         }
 
-        // Legacy v1/v2/v3 locks may still contain `license:`; validate scalar type and ignore.
-        // Lock v4 refuses `license:` via `LOCK_V4_ENTRY_KEYS` above (D2(a)).
+        // Legacy v1/v2/v3 locks may still contain `license:` or `recipe:`; validate scalar type and ignore.
+        // Lock v4 refuses both via `LOCK_V4_ENTRY_KEYS` above.
         if (schema != .v4) {
             _ = tbl.getOptionalString("license", null) catch return error.InvalidLockfile;
-        }
-
-        var rec_d: ?[]u8 = null;
-        errdefer if (rec_d) |s| allocator.free(s);
-        if (tbl.getOptionalString("recipe", null) catch return error.InvalidLockfile) |rec_s| {
-            rec_d = try allocator.dupe(u8, rec_s);
+            _ = tbl.getOptionalString("recipe", null) catch return error.InvalidLockfile;
         }
 
         var locked_patches: std.ArrayListUnmanaged(LockedPatch) = .empty;
@@ -2906,7 +2893,11 @@ fn parsePackagesMap(
                 const pm = item.asMap("patches", null) catch return error.InvalidLockfile;
                 pm.expectOnly(&LOCK_PATCH_KEYS, null) catch return error.InvalidLockfile;
                 const pp = pm.getString("path", null) catch return error.InvalidLockfile;
-                if (!isSafePatchSourcePath(pp)) return error.InvalidPatch;
+                if (schema == .v4) {
+                    if (!isSafeRelPath(pp)) return error.InvalidPatch;
+                } else {
+                    if (!isSafePatchSourcePath(pp)) return error.InvalidPatch;
+                }
                 const ps = pm.getString("sha256", null) catch return error.InvalidLockfile;
                 if (!validDigest(ps)) return error.InvalidLockfile;
                 const pp_d = try allocator.dupe(u8, pp);
@@ -2996,7 +2987,6 @@ fn parsePackagesMap(
             .base_identity_sha256 = base_id_d,
             .commit = com_d,
             .adapter = ad_d,
-            .recipe = rec_d,
             .patches = locked_patches,
             .limits = locked_limits,
             .sha256 = s_d,
@@ -3053,10 +3043,6 @@ fn writePackagesMap(
         if (e.adapter) |ad| {
             try w.print("\n{s}    adapter: ", .{base_indent});
             try qsyaml.writeScalar(w, ad);
-        }
-        if (e.recipe) |rec| {
-            try w.print("\n{s}    recipe: ", .{base_indent});
-            try qsyaml.writeScalar(w, rec);
         }
         if (e.patches.items.len > 0) {
             try w.print("\n{s}    patches:", .{base_indent});
@@ -3259,37 +3245,24 @@ pub const LockSection = struct {
         return std.fmt.bytesToHex(digest, .lower);
     }
 
-    /// Pure read-only owner for computing the 32-byte recipe + adapter_recipe digest
+    /// Pure read-only owner for computing the 32-byte adapter_recipe input digest
     /// relative to `project_dir_fd` (zero `fetcher.zig` / CWD dependencies; shared by
     /// `resolution.zig` and S2b's `quickpack_lookup`).
     pub fn prepareInputsInDir(
         m: *Manifest,
         project_dir_fd: fsopen.Fd,
-        recipe_digests: []const [64]u8,
-        recipe_dirs: []const patchsrc.RecipeDirEntry,
-        sort_recipes: bool,
     ) ![32]u8 {
         std.mem.sort(DepSpec, m.deps.items, {}, struct {
             fn less(_: void, lhs: DepSpec, rhs: DepSpec) bool {
                 return std.mem.lessThan(u8, lhs.name, rhs.name);
             }
         }.less);
-        const ordered = try m.allocator.dupe([64]u8, recipe_digests);
-        defer m.allocator.free(ordered);
-        if (sort_recipes) {
-            std.mem.sort([64]u8, ordered, {}, struct {
-                fn less(_: void, lhs: [64]u8, rhs: [64]u8) bool {
-                    return std.mem.lessThan(u8, &lhs, &rhs);
-                }
-            }.less);
-        }
 
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        for (ordered) |*rd| hash.update(rd);
         for (m.deps.items, 0..) |d, i| {
             if (i > 0 and std.mem.eql(u8, d.name, m.deps.items[i - 1].name)) return error.DuplicateDependency;
             if (d.adapter_recipe) |path| {
-                var src = patchsrc.readWithMax(m.allocator, project_dir_fd, path, recipe_dirs, adapter.adapter_max_bytes) catch |err| switch (err) {
+                var src = patchsrc.readWithMax(m.allocator, project_dir_fd, path, adapter.adapter_max_bytes) catch |err| switch (err) {
                     patchsrc.Error.OutOfMemory => return error.OutOfMemory,
                     patchsrc.Error.PathEscape => return error.PathEscape,
                     patchsrc.Error.NotRegular => return fsopen.Error.NotRegular,
@@ -3310,7 +3283,6 @@ pub const LockSection = struct {
         expected: [64]u8,
         inputs: [32]u8,
         sort_lists: bool,
-        sort_recipes: bool,
     };
 
     /// Pure read-only `"qpk-resolution-v4"` fingerprint check for `self` relative to `project_dir_fd`
@@ -3321,8 +3293,6 @@ pub const LockSection = struct {
         m: *Manifest,
         project_dir_fd: fsopen.Fd,
         fixed_builds: ?bool,
-        recipe_digests: []const [64]u8,
-        recipe_dirs: []const patchsrc.RecipeDirEntry,
     ) !?SectionFingerprintMatch {
         const locked = self.resolution orelse return error.IncompleteResolution;
         const build_modes: []const bool = if (fixed_builds) |b|
@@ -3330,34 +3300,16 @@ pub const LockSection = struct {
         else
             &.{ false, true };
 
-        const canonical_inputs = try prepareInputsInDir(m, project_dir_fd, recipe_digests, recipe_dirs, true);
+        const inputs = try prepareInputsInDir(m, project_dir_fd);
         for ([_]bool{ true, false }) |sort_lists| {
             for (build_modes) |builds| {
-                const candidate = try self.fingerprintOrder(a, m, builds, canonical_inputs, sort_lists);
+                const candidate = try self.fingerprintOrder(a, m, builds, inputs, sort_lists);
                 if (std.mem.eql(u8, &locked, &candidate)) {
                     return .{
                         .expected = candidate,
-                        .inputs = canonical_inputs,
+                        .inputs = inputs,
                         .sort_lists = sort_lists,
-                        .sort_recipes = true,
                     };
-                }
-            }
-        }
-
-        const legacy_inputs = try prepareInputsInDir(m, project_dir_fd, recipe_digests, recipe_dirs, false);
-        if (!std.mem.eql(u8, &legacy_inputs, &canonical_inputs)) {
-            for ([_]bool{ true, false }) |sort_lists| {
-                for (build_modes) |builds| {
-                    const candidate = try self.fingerprintOrder(a, m, builds, legacy_inputs, sort_lists);
-                    if (std.mem.eql(u8, &locked, &candidate)) {
-                        return .{
-                            .expected = candidate,
-                            .inputs = legacy_inputs,
-                            .sort_lists = sort_lists,
-                            .sort_recipes = false,
-                        };
-                    }
                 }
             }
         }
@@ -4012,9 +3964,8 @@ test "hashField frames u64 little-endian length then bytes" {
     try std.testing.expectEqualSlices(u8, &expected, &actual);
 }
 
-test "DepKind.SECTION_KEYS drives manifest sections, recipe overrides, and fromString" {
+test "DepKind.SECTION_KEYS drives manifest sections and fromString" {
     const a = std.testing.allocator;
-    const recipe_mod = @import("recipe.zig");
     comptime std.debug.assert(DepKind.SECTION_KEYS.len == DepKind.ALL.len);
 
     inline for (DepKind.ALL) |kind| {
@@ -4028,24 +3979,12 @@ test "DepKind.SECTION_KEYS drives manifest sections, recipe overrides, and fromS
         defer m.deinit();
         try std.testing.expectEqual(@as(usize, 1), m.deps.items.len);
         try std.testing.expectEqual(kind, m.deps.items[0].kind);
-
-        const r_yaml = try std.fmt.allocPrint(a, "name: sec-test\nmatch:\n  os: macos\noverrides:\n  {s}:\n    x: path:../x\n", .{sec});
-        defer a.free(r_yaml);
-        var r = try recipe_mod.Recipe.parseFromYaml(a, r_yaml, null);
-        defer r.deinit();
-        try std.testing.expectEqual(@as(usize, 1), r.overrides.items.len);
-        try std.testing.expectEqual(kind, r.overrides.items[0].kind);
     }
 
-    // `dependencies:` is a manifest-only alias for `.asset` and refused under recipe `overrides:`.
+    // `dependencies:` is a manifest-only alias for `.asset`.
     var dep_m = try Manifest.parseFromYaml(a, "dependencies:\n  x: path:../x\n");
     defer dep_m.deinit();
     try std.testing.expectEqual(@as(usize, 1), dep_m.deps.items.len);
     try std.testing.expectEqual(DepKind.asset, dep_m.deps.items[0].kind);
-
-    try std.testing.expectError(
-        error.InvalidRecipe,
-        recipe_mod.Recipe.parseFromYaml(a, "name: sec-test\nmatch:\n  os: macos\noverrides:\n  dependencies:\n    x: path:../x\n", null),
-    );
     try std.testing.expect(DepKind.fromString("dependencies") == null);
 }

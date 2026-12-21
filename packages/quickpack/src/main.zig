@@ -38,8 +38,6 @@ const CliEnv = struct {
         return .{
             .endpoint = self.cfg.get(.endpoint),
             .device = self.cfg.get(.qpk_device),
-            .device_file = self.cfg.get(.qpk_device_file),
-            .recipes = self.cfg.get(.qpk_recipes),
             .home = self.cfg.get(.home),
         };
     }
@@ -129,135 +127,36 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
     };
 }
 
-const AppliedTarget = struct {
-    probe: recipe.OwnedHostProbe,
-    applied: recipe.AppliedRecipes,
-    recipe_digests: [][64]u8,
-    recipe_dirs: patchsrc.RecipeDirSet = .empty,
-
-    pub fn deinit(self: *AppliedTarget, allocator: std.mem.Allocator) void {
-        self.probe.deinit(allocator);
-        self.applied.deinit();
-        allocator.free(self.recipe_digests);
-        self.recipe_dirs.deinit(allocator);
-    }
-};
-
-const RecipeContext = struct {
+const TargetContext = struct {
     decl: declaration.Declaration,
     probe: recipe.OwnedHostProbe,
-    applied: recipe.AppliedRecipes,
-    recipe_digests: [][64]u8,
-    recipe_dirs: patchsrc.RecipeDirSet = .empty,
 
-    pub fn deinit(self: *RecipeContext, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *TargetContext, allocator: std.mem.Allocator) void {
         self.decl.deinit(allocator);
         self.probe.deinit(allocator);
-        self.applied.deinit();
-        allocator.free(self.recipe_digests);
-        self.recipe_dirs.deinit(allocator);
     }
 };
 
-fn applyClassifiedDeclaration(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    decl: *const declaration.Declaration,
-    m: *manifest.Manifest,
-    home_dir: ?[]const u8,
-) !AppliedTarget {
-    var probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, decl, home_dir, m);
-    errdefer probe.deinit(allocator);
-
-    var applied = recipe.AppliedRecipes.init(allocator);
-    errdefer applied.deinit();
-    try applied.applyProfile(probe.asProbe());
-
-    var recipe_dirs: patchsrc.RecipeDirSet = .empty;
-    errdefer recipe_dirs.deinit(allocator);
-
-    const paths = decl.recipes.items;
-    var loaded: std.ArrayListUnmanaged(recipe.Recipe) = .empty;
-    defer {
-        for (loaded.items) |*r| r.deinit();
-        loaded.deinit(allocator);
-    }
-    var recipe_digests: std.ArrayListUnmanaged([64]u8) = .empty;
-    errdefer recipe_digests.deinit(allocator);
-    for (paths) |rp| {
-        const res = recipe.Recipe.loadFromFileWithDigestIntoDirs(allocator, io, rp, &recipe_dirs) catch |err| {
-            if (err == error.MissingTarget) {
-                std.debug.print("qpk: failed to load recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{rp});
-            } else {
-                std.debug.print("qpk: failed to load recipe '{s}': {s}\n", .{ rp, @errorName(err) });
-            }
-            return err;
-        };
-        try loaded.append(allocator, res.recipe);
-        try recipe_digests.append(allocator, res.sha256);
-    }
-
-    if (loaded.items.len > 0) {
-        var refs: std.ArrayListUnmanaged(*const recipe.Recipe) = .empty;
-        defer refs.deinit(allocator);
-        for (loaded.items) |*r| try refs.append(allocator, r);
-
-        const order = recipe.applyRecipeChain(allocator, m, refs.items, probe.asProbe(), &applied) catch |err| {
-            switch (err) {
-                // `applyRecipeChain` already reports the seal conflict for these.
-                error.EmptyEntryName, error.DuplicateEntry, error.MissingFallback, error.FallbackCycle, error.ChildViolatesParent, error.AmbiguousOffChain, error.WildcardNotAllowed, error.EmptyValue, error.InvalidEnumValue, error.InvalidCount => {},
-                else => std.debug.print("qpk: recipe apply failed: {s}\n", .{@errorName(err)}),
-            }
-            return err;
-        };
-        defer allocator.free(order);
-
-        for (order) |ri| {
-            const r = refs.items[ri];
-            std.debug.print("qpk: applied recipe '{s}' ({s}) for endpoint={s}", .{
-                r.name,
-                paths[ri],
-                probe.endpoint,
-            });
-            if (probe.device) |d| std.debug.print(", device={s}", .{d});
-            std.debug.print("\n", .{});
-        }
-    }
-
-    const owned_digests = try recipe_digests.toOwnedSlice(allocator);
-    return .{
-        .probe = probe,
-        .applied = applied,
-        .recipe_digests = owned_digests,
-        .recipe_dirs = recipe_dirs,
-    };
-}
-
-fn collectAndApplyRecipes(
+fn resolveTargetContext(
     allocator: std.mem.Allocator,
     io: std.Io,
     target_env: declaration.EnvInput,
-    m: *manifest.Manifest,
-    cli_recipes: []const []const u8,
+    m: *const manifest.Manifest,
     explicit_ep: ?[]const u8,
     explicit_device: ?[]const u8,
-) !RecipeContext {
+) !TargetContext {
     const cwd_path = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd_path);
     var decl = try declaration.classify(allocator, .{
         .endpoint = explicit_ep,
         .device = explicit_device,
-        .recipes = cli_recipes,
     }, target_env, cwd_path);
     errdefer decl.deinit(allocator);
 
-    const res = try applyClassifiedDeclaration(allocator, io, &decl, m, target_env.home);
+    const probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, target_env.home, m);
     return .{
         .decl = decl,
-        .probe = res.probe,
-        .applied = res.applied,
-        .recipe_digests = res.recipe_digests,
-        .recipe_dirs = res.recipe_dirs,
+        .probe = probe,
     };
 }
 
@@ -457,8 +356,6 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dep_name = parsed.positional(0).?;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
-    const cli_recipes = try parsed.getAllAlloc(allocator, "--recipe");
-    defer allocator.free(cli_recipes);
 
     var m = try readManifest(allocator, io);
     defer m.deinit();
@@ -498,10 +395,9 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             lock.sections.items[0].backend
         else
             explicit_ep;
-        var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, remove_ep, explicit_dev);
+        var rc = try resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), &m, remove_ep, explicit_dev);
         defer rc.deinit(allocator);
-        const recipe_dirs = rc.recipe_dirs.slice();
-        const inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
+        const inputs = try resolution.prepare(&m);
         const provided_backends = try m.providedBackendsAlloc(allocator);
         defer {
             for (provided_backends) |pb| allocator.free(pb);
@@ -513,8 +409,7 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             .device_profile = &rc.probe.device_profile,
             .provided_backends = @ptrCast(provided_backends),
             .expected_epoch = observed_epoch,
-            .recipe_digest = inputs,
-            .recipe_dirs = recipe_dirs,
+            .inputs_digest = inputs,
             .tool_env = ctx.cli_env.toolEnv(),
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = ctx.cli_env.buildPath(),
@@ -534,7 +429,6 @@ const InstallOptions = struct {
     mode: InstallMode,
     explicit_ep: ?[]const u8 = null,
     explicit_dev: ?[]const u8 = null,
-    cli_recipes: []const []const u8 = &.{},
     frozen: bool = false,
     offline: bool = false,
     no_build: bool = false,
@@ -545,13 +439,10 @@ const InstallOptions = struct {
 };
 
 fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const cli_recipes = try parsed.getAllAlloc(ctx.gpa, "--recipe");
-    defer ctx.gpa.free(cli_recipes);
     return runInstall(ctx, .{
         .mode = .install,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
-        .cli_recipes = cli_recipes,
         .frozen = parsed.has("--frozen"),
         .offline = parsed.has("--offline"),
         .no_build = parsed.has("--no-build"),
@@ -561,25 +452,19 @@ fn cmdInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn cmdLock(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const cli_recipes = try parsed.getAllAlloc(ctx.gpa, "--recipe");
-    defer ctx.gpa.free(cli_recipes);
     return runInstall(ctx, .{
         .mode = .lock,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
-        .cli_recipes = cli_recipes,
         .positionals = parsed.positionals.items,
     });
 }
 
 fn cmdUpdate(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const cli_recipes = try parsed.getAllAlloc(ctx.gpa, "--recipe");
-    defer ctx.gpa.free(cli_recipes);
     return runInstall(ctx, .{
         .mode = .update,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
-        .cli_recipes = cli_recipes,
         .no_build = parsed.has("--no-build"),
         .positionals = parsed.positionals.items,
     });
@@ -591,13 +476,10 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.debug.print("qpk approve: invalid dependency name '{s}'\n", .{name});
         return error.InvalidArgs;
     }
-    const cli_recipes = try parsed.getAllAlloc(ctx.gpa, "--recipe");
-    defer ctx.gpa.free(cli_recipes);
     return runInstall(ctx, .{
         .mode = .install,
         .explicit_ep = parsed.get("--endpoint"),
         .explicit_dev = parsed.get("--device"),
-        .cli_recipes = cli_recipes,
         .request = .{ .name = name },
     });
 }
@@ -616,7 +498,6 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
     const no_build = opts.no_build;
     const allow_builds = opts.allow_builds;
     var request = opts.request;
-    const cli_recipes = opts.cli_recipes;
 
     var filter_names: std.ArrayListUnmanaged([]const u8) = .empty;
     defer filter_names.deinit(allocator);
@@ -679,7 +560,6 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
             .mode = mode,
             .explicit_ep = explicit_ep,
             .explicit_dev = explicit_dev,
-            .cli_recipes = cli_recipes,
             .allow_builds = allow_builds,
             .no_build = no_build,
             .positionals = filter_names.items,
@@ -687,7 +567,7 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
         });
     }
 
-    var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
+    var rc = try resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
     recipe.printDeviceSummaryLine(allocator, &m, &rc.probe);
 
@@ -707,25 +587,22 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
             return error.UnsupportedEndpoint;
         }
     }
-    const recipe_dirs = rc.recipe_dirs.slice();
     var inputs: [32]u8 = undefined;
     var expected_fingerprint: ?[64]u8 = null;
     var expected_section_key: ?[]const u8 = null;
     var sort_lists = true;
     if (locked_mode) {
-        const fm = try resolution.checkFingerprintWithRecipeDigests(
+        const fm = try resolution.checkFingerprint(
             &lf,
             &m,
             rc.probe.endpoint,
             &rc.probe.device_profile,
             allow_builds,
-            rc.recipe_digests,
-            recipe_dirs,
             "qpk",
         );
         inputs = fm.inputs;
         sort_lists = fm.sort_lists;
-        switch (try resolution.preflight(io, &lf, fm.section, &m, rc.probe.endpoint, &rc.probe.device_profile, fm.expected, offline, recipe_dirs)) {
+        switch (try resolution.preflight(io, &lf, fm.section, &m, rc.probe.endpoint, &rc.probe.device_profile, fm.expected, offline)) {
             .warm => {
                 try fetcher.runtimeLibrariesForSection(allocator, manifest.STORE_DIR, fm.section, null);
                 std.debug.print("qpk: verified {d} locked packages from local store\n", .{fm.section.entries.items.len});
@@ -738,7 +615,7 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
             },
         }
     } else {
-        inputs = try resolution.prepareWithRecipeDigests(&m, rc.recipe_digests, recipe_dirs);
+        inputs = try resolution.prepare(&m);
     }
 
     if (reader_lease) |*rl| {
@@ -766,13 +643,11 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
             .device = rc.probe.device,
             .device_profile = &rc.probe.device_profile,
             .provided_backends = @ptrCast(provided_backends),
-            .recipe_digest = inputs,
+            .inputs_digest = inputs,
             .expected_fingerprint = expected_fingerprint,
             .expected_section_key = expected_section_key,
             .expected_epoch = observed_epoch,
             .sort_lists = sort_lists,
-            .recipe_env = if (rc.applied.env.count() > 0) &rc.applied.env else null,
-            .recipe_dirs = recipe_dirs,
             .tool_env = ctx.cli_env.toolEnv(),
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = ctx.cli_env.buildPath(),
@@ -872,8 +747,6 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const dep_opt = parsed.positional(0);
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
-    const cli_recipes = try parsed.getAllAlloc(allocator, "--recipe");
-    defer allocator.free(cli_recipes);
 
     var lease = try fetcher.openReaderLease(allocator, io);
     defer lease.deinit();
@@ -883,7 +756,6 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var decl = try declaration.classify(allocator, .{
         .endpoint = explicit_ep,
         .device = explicit_dev,
-        .recipes = cli_recipes,
     }, ctx.cli_env.targetEnv(), cwd_path);
     defer decl.deinit(allocator);
 
@@ -912,13 +784,13 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             defer allocator.free(root_txt);
             var root_m = try manifest.Manifest.parseFromYaml(allocator, root_txt);
             defer root_m.deinit();
-            var rc = try applyClassifiedDeclaration(allocator, io, &decl, &root_m, ctx.cli_env.cfg.get(.home));
-            defer rc.deinit(allocator);
-            recipe.printDeviceSummaryLine(allocator, &root_m, &rc.probe);
-            active_endpoint_owned = try allocator.dupe(u8, rc.probe.endpoint);
+            var probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), &root_m);
+            defer probe.deinit(allocator);
+            recipe.printDeviceSummaryLine(allocator, &root_m, &probe);
+            active_endpoint_owned = try allocator.dupe(u8, probe.endpoint);
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
-                if (d.matchesDevice(rc.probe.endpoint, &rc.probe.device_profile)) {
+                if (d.matchesDevice(probe.endpoint, &probe.device_profile)) {
                     var st = store.Store.open(allocator, ".", .live) catch |err| switch (err) {
                         error.NotInstalled => null,
                         else => return err,
@@ -931,7 +803,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                         };
                         defer if (pkg) |*p| p.close();
                         if (pkg) |*p| {
-                            resolved_opt = try dep_manifest.loadDepEntrypoint(allocator, io, d, p, rc.probe.endpoint);
+                            resolved_opt = try dep_manifest.loadDepEntrypoint(allocator, io, d, p, probe.endpoint);
                         }
                     }
                 }
@@ -988,11 +860,11 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             };
         };
         defer m.deinit();
-        var rc = try applyClassifiedDeclaration(allocator, io, &decl, &m, ctx.cli_env.cfg.get(.home));
-        defer rc.deinit(allocator);
-        recipe.printDeviceSummaryLine(allocator, &m, &rc.probe);
-        active_endpoint_owned = try allocator.dupe(u8, rc.probe.endpoint);
-        if (m.resolveEntrypoint(rc.probe.endpoint)) |root_ep| {
+        var probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), &m);
+        defer probe.deinit(allocator);
+        recipe.printDeviceSummaryLine(allocator, &m, &probe);
+        active_endpoint_owned = try allocator.dupe(u8, probe.endpoint);
+        if (m.resolveEntrypoint(probe.endpoint)) |root_ep| {
             resolved_opt = try root_ep.clone(allocator);
         }
     }
@@ -1047,8 +919,6 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const io = ctx.io;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
-    const cli_recipes = try parsed.getAllAlloc(allocator, "--recipe");
-    defer allocator.free(cli_recipes);
 
     var lease = try fetcher.openReaderLease(allocator, io);
     defer lease.deinit();
@@ -1071,12 +941,11 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var decl = try declaration.classify(allocator, .{
         .endpoint = explicit_ep,
         .device = explicit_dev,
-        .recipes = cli_recipes,
     }, ctx.cli_env.targetEnv(), cwd_path);
     defer decl.deinit(allocator);
 
-    var target_opt: ?AppliedTarget = null;
-    defer if (target_opt) |*t| t.deinit(allocator);
+    var probe_opt: ?recipe.OwnedHostProbe = null;
+    defer if (probe_opt) |*p| p.deinit(allocator);
 
     const has_explicit_target = decl.hasAny();
 
@@ -1089,30 +958,25 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         });
     defer if (m_opt) |*m| m.deinit();
 
-    var standalone_probe_opt: ?recipe.OwnedHostProbe = null;
-    defer if (standalone_probe_opt) |*p| p.deinit(allocator);
-
     const active_sec: *const manifest.LockSection = blk_sec: {
         if (m_opt) |*m| {
             // DeepSeek F12: plain `qpk verify` ALWAYS resolves the current lock section
             // and validates its resolution fingerprint unconditionally whenever `quickpack.yaml`
-            // exists (not gated on `--endpoint`/`--device`/`--recipe` flags or env vars).
-            target_opt = try applyClassifiedDeclaration(allocator, io, &decl, m, ctx.cli_env.cfg.get(.home));
-            const rc = &target_opt.?;
-            recipe.printDeviceSummaryLine(allocator, m, &rc.probe);
-            const fm = try resolution.checkFingerprintWithRecipeDigests(
+            // exists (not gated on `--endpoint`/`--device` flags or env vars).
+            probe_opt = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), m);
+            const probe = &probe_opt.?;
+            recipe.printDeviceSummaryLine(allocator, m, probe);
+            const fm = try resolution.checkFingerprint(
                 &lf,
                 m,
-                rc.probe.endpoint,
-                &rc.probe.device_profile,
+                probe.endpoint,
+                &probe.device_profile,
                 null,
-                rc.recipe_digests,
-                rc.recipe_dirs.slice(),
                 "qpk verify",
             );
             break :blk_sec fm.section;
         }
-        standalone_probe_opt = recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), null) catch |err| blk_sp: {
+        probe_opt = recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), null) catch |err| blk_sp: {
             if (!has_explicit_target and lf.sections.items.len == 1 and
                 (err == error.NoUsableBackend or err == error.BackendChoiceNeeded or err == error.UnsupportedEndpoint))
             {
@@ -1120,17 +984,16 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             }
             return err;
         };
-        if (standalone_probe_opt) |*sp| recipe.printDeviceSummaryLine(allocator, null, sp);
-        if (standalone_probe_opt) |*probe| {
+        if (probe_opt) |*sp| recipe.printDeviceSummaryLine(allocator, null, sp);
+        if (probe_opt) |*probe| {
             if (try lf.resolveActiveSection(allocator, null, probe.endpoint, &probe.device_profile)) |sec| {
                 break :blk_sec sec;
             }
         }
         if (lf.sections.items.len == 1) break :blk_sec &lf.sections.items[0];
-        std.debug.print("qpk verify: FAIL resolution drift (no lockfile section for endpoint={s})\n", .{if (standalone_probe_opt) |*p| p.endpoint else "unknown"});
+        std.debug.print("qpk verify: FAIL resolution drift (no lockfile section for endpoint={s})\n", .{if (probe_opt) |*p| p.endpoint else "unknown"});
         return error.ResolutionDrift;
     };
-    const recipe_dirs: []const patchsrc.RecipeDirEntry = if (target_opt) |*rc| rc.recipe_dirs.slice() else &.{};
 
     if (active_sec.entries.items.len == 0) {
         const allow_empty_target = active_sec.resolution != null and m_opt != null and m_opt.?.deps.items.len > 0;
@@ -1183,17 +1046,17 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         // Missing, unreadable, symlinked, oversize, and tampered patches all produce one
         // unified L1 diagnostic without leaking on-disk hashes or existence.
         for (e.patches.items) |lp| {
-            const outcome = try patchsrc.verifyLockedPatch(allocator, fsopen.CWD, lp.path, lp.sha256, recipe_dirs);
+            const outcome = try patchsrc.verifyLockedPatch(allocator, fsopen.CWD, lp.path, lp.sha256);
             switch (outcome) {
                 .ok => {},
                 .invalid_path => {
                     std.debug.print("qpk verify: FAIL {s}: unsafe locked patch path '{s}'\n", .{ e.name, lp.path });
                     return error.InvalidPath;
                 },
-                .mismatch, .recipe_required => {
+                .mismatch => {
                     const prefix = try std.fmt.allocPrint(allocator, "qpk verify: FAIL {s}: ", .{e.name});
                     defer allocator.free(prefix);
-                    patchsrc.printMismatch(prefix, lp.path, outcome == .recipe_required);
+                    patchsrc.printMismatch(prefix, lp.path);
                     std.debug.print("\n", .{});
                     return error.HashMismatch;
                 },
@@ -1204,167 +1067,12 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             if (e.isTransitive()) " [transitive]" else "",
             expected_hex[0..@min(expected_hex.len, 16)],
         });
-        if (e.recipe) |rn| std.debug.print(", recipe={s}", .{rn});
         if (e.patches.items.len > 0) std.debug.print(", patches={d}", .{e.patches.items.len});
         std.debug.print(")\n", .{});
         ok += 1;
     }
     try fetcher.runtimeLibrariesForSection(allocator, manifest.STORE_DIR, active_sec, null);
     std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{ok});
-}
-
-fn printStrSlice(label: []const u8, items: []const []const u8) void {
-    if (items.len == 0) return;
-    std.debug.print("  {s}: [", .{label});
-    for (items, 0..) |it, idx| {
-        if (idx > 0) std.debug.print(", ", .{});
-        std.debug.print("{s}", .{it});
-    }
-    std.debug.print("]\n", .{});
-}
-
-fn printMutStrSlice(label: []const u8, items: []const []u8) void {
-    if (items.len == 0) return;
-    std.debug.print("  {s}: [", .{label});
-    for (items, 0..) |it, idx| {
-        if (idx > 0) std.debug.print(", ", .{});
-        std.debug.print("{s}", .{it});
-    }
-    std.debug.print("]\n", .{});
-}
-
-fn cmdRecipeApply(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const recipe_file = parsed.positional(0).?;
-    const extra_recipes = try parsed.getAllAlloc(ctx.gpa, "--recipe");
-    defer ctx.gpa.free(extra_recipes);
-    var all_recipes: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer all_recipes.deinit(ctx.gpa);
-    try all_recipes.append(ctx.gpa, recipe_file);
-    try all_recipes.appendSlice(ctx.gpa, extra_recipes);
-    return runInstall(ctx, .{
-        .mode = .install,
-        .explicit_ep = parsed.get("--endpoint"),
-        .explicit_dev = parsed.get("--device"),
-        .cli_recipes = all_recipes.items,
-        .frozen = parsed.has("--frozen"),
-        .offline = parsed.has("--offline"),
-        .no_build = parsed.has("--no-build"),
-        .allow_builds = parsed.has("--allow-builds"),
-        .positionals = parsed.positionals.items[1..],
-    });
-}
-
-fn cmdRecipeInspect(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    const allocator = ctx.gpa;
-    const io = ctx.io;
-    const recipe_path = parsed.positional(0).?;
-    const explicit_ep = parsed.get("--endpoint");
-    const explicit_dev = parsed.get("--device");
-    var r = recipe.Recipe.loadFromFile(allocator, io, recipe_path) catch |err| {
-        if (err == error.MissingTarget) {
-            std.debug.print("qpk recipe inspect: failed to load recipe '{s}': MissingTarget (no target: section; inline target maps are not supported)\n", .{recipe_path});
-        }
-        return err;
-    };
-    defer r.deinit();
-
-    var cwd_m_opt: ?manifest.Manifest = null;
-    defer if (cwd_m_opt) |*cm| cm.deinit();
-    const cwd_m_txt: ?[]u8 = fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
-        .source = .project,
-        .max_bytes = 4 * 1024 * 1024,
-    }) catch |err| switch (err) {
-        fsopen.Error.NotFound => null,
-        else => return err,
-    };
-    if (cwd_m_txt) |txt| {
-        defer allocator.free(txt);
-        cwd_m_opt = try manifest.Manifest.parseFromYaml(allocator, txt);
-    }
-
-    var probe = try recipe.detectHostProbeWithManifestAlloc(
-        allocator,
-        io,
-        explicit_ep,
-        explicit_dev,
-        ctx.cli_env.targetEnv(),
-        if (cwd_m_opt) |*cm| cm else null,
-    );
-    defer probe.deinit(allocator);
-    const match_res = recipe.matchTargetSpec(&r.target, probe.asProbe());
-    if (match_res.mismatch_predicate) |reason| std.debug.print("Rejected predicate: {s}\n", .{reason});
-
-    std.debug.print("Recipe: {s}@{d} ({s})\n", .{ r.name, r.version, recipe_path });
-    if (r.description) |desc| std.debug.print("Description: {s}\n", .{desc});
-    if (r.fallback) |fb| std.debug.print("Fallback: {s} (pass every fallback in the chain to --recipe / QPK_RECIPES; recipe inspect evaluates one file only)\n", .{fb});
-
-    std.debug.print("Host probe: endpoint={s}", .{probe.endpoint});
-    if (probe.device_id orelse probe.device) |d| std.debug.print(", device={s}", .{d});
-    if (probe.chip) |c| std.debug.print(", chip={s}", .{c});
-    if (probe.vendor) |v| std.debug.print(", vendor={s}", .{v});
-    if (probe.gpu_family) |gf| std.debug.print(", gpu_family={s}", .{gf});
-    if (probe.memory_gib) |m| std.debug.print(", memory_gb={d}", .{m});
-    if (probe.gpu_cores) |gc| std.debug.print(", gpu_cores={d}", .{gc});
-    if (probe.profile_path) |pp| std.debug.print(", profile={s}", .{pp});
-    std.debug.print("\n", .{});
-    printStrSlice("probe.features", probe.features.items);
-    printStrSlice("probe.tags", probe.tags.items);
-
-    std.debug.print("Target predicates:\n", .{});
-    if (r.target.vendor) |v| std.debug.print("  vendor: {s}\n", .{v.asString()});
-    if (r.target.device_id) |d| std.debug.print("  device_id: {s}\n", .{d});
-    if (r.target.chip) |c| std.debug.print("  chip: {s}\n", .{c});
-    if (r.target.gpu_family) |gf| std.debug.print("  gpu_family: {s}\n", .{gf});
-    if (r.target.memory_gb) |mv| std.debug.print("  memory_gb: {d}\n", .{mv});
-    if (r.target.gpu_cores) |gc| std.debug.print("  gpu_cores: {d}\n", .{gc});
-    if (r.target.cpu_cores) |cc| std.debug.print("  cpu_cores: {d}\n", .{cc});
-    if (r.target.shared_mem_kb) |sm| std.debug.print("  shared_mem_kb: {d}\n", .{sm});
-    if (r.target.os) |o| std.debug.print("  os: {s}\n", .{o.asString()});
-    if (r.target.arch) |a| std.debug.print("  arch: {s}\n", .{a.asString()});
-    if (r.target.endpoint) |e| std.debug.print("  endpoint: {s}\n", .{e});
-    if (r.target.runtime_abi) |a| std.debug.print("  runtime_abi: {s}\n", .{a});
-    if (r.target.driver_version) |d| std.debug.print("  driver_version: {s}\n", .{d});
-    if (r.target.unified_memory) |um| std.debug.print("  unified_memory: {s}\n", .{if (um) "true" else "false"});
-    printStrSlice("features", r.target.features);
-    printStrSlice("tags", r.target.tags);
-    std.debug.print("Matches current host: {s}\n", .{if (match_res.matched) "YES" else "NO"});
-
-    if (r.env.count() > 0) {
-        std.debug.print("Env ({d}):\n", .{r.env.count()});
-        var it = r.env.iterator();
-        while (it.next()) |kv| {
-            std.debug.print("  {s}={s}\n", .{ kv.key_ptr.*, kv.value_ptr.* });
-        }
-    }
-    if (r.settings.count() > 0) {
-        std.debug.print("Settings ({d}):\n", .{r.settings.count()});
-        var it = r.settings.iterator();
-        while (it.next()) |kv| {
-            std.debug.print("  {s}={s}\n", .{ kv.key_ptr.*, kv.value_ptr.* });
-        }
-    }
-    if (r.overrides.items.len > 0) {
-        std.debug.print("Overrides ({d}):\n", .{r.overrides.items.len});
-        for (r.overrides.items) |*ov| {
-            std.debug.print("  [{s}] {s}", .{ ov.kind.sectionPrefix(), ov.name });
-            if (ov.source) |src| std.debug.print(" source={s}", .{src.asString()});
-            if (ov.repo) |repo| std.debug.print(" repo={s}", .{repo});
-            if (ov.path) |path| std.debug.print(" path={s}", .{path});
-            if (ov.version) |v| std.debug.print(" version={s}", .{v});
-            if (ov.rev) |rv| std.debug.print(" rev={s}", .{rv});
-            if (ov.subdir) |sd| std.debug.print(" subdir={s}", .{sd});
-            if (ov.adapter_overlay != null or ov.adapter_recipe != null) std.debug.print(" [adapter]", .{});
-            if (ov.patches.items.len > 0) std.debug.print(" patches={d}", .{ov.patches.items.len});
-            std.debug.print("\n", .{});
-            for (ov.patches.items) |p| {
-                if (p.replace) |rep| {
-                    std.debug.print("    patch(replace -> {s}): {s}\n", .{ rep, p.path });
-                } else {
-                    std.debug.print("    patch(diff): {s}\n", .{p.path});
-                }
-            }
-        }
-    }
 }
 
 fn activeLockEntries(
@@ -2306,8 +2014,6 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const io = ctx.io;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
-    const cli_recipes = try parsed.getAllAlloc(allocator, "--recipe");
-    defer allocator.free(cli_recipes);
 
     var lease = try fetcher.openReaderLease(allocator, io);
     defer lease.deinit();
@@ -2315,7 +2021,7 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var m = try readManifest(allocator, io);
     defer m.deinit();
 
-    var rc = try collectAndApplyRecipes(allocator, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
+    var rc = try resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
     const resolution = @import("resolution.zig");
@@ -2323,11 +2029,6 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer lf.deinit();
 
     std.debug.print("Package: {s}@{s}\n", .{ m.name, m.version });
-    if (rc.applied.applied_names.items.len > 0) {
-        std.debug.print("Active recipes:", .{});
-        for (rc.applied.applied_names.items) |rn| std.debug.print(" {s}", .{rn});
-        std.debug.print("\n", .{});
-    }
     if (m.toolchain) |tc| {
         std.debug.print("Toolchain: quicksilver={s} ({s})\n", .{ tc.quicksilver, tc.repo });
     }
@@ -2370,18 +2071,12 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         } else if (d.rev) |rv| {
             std.debug.print(", rev={s}", .{rv});
         }
-        if (d.applied_recipe) |rn| {
-            std.debug.print(", recipe={s}", .{rn});
-        }
         if (d.patches.items.len > 0) {
             std.debug.print(", patches={d}", .{d.patches.items.len});
         }
         if (lock_ent) |le| {
             if (le.adapter) |ad| {
                 std.debug.print(", adapter={s}", .{ad});
-            }
-            if (d.applied_recipe == null) {
-                if (le.recipe) |lr| std.debug.print(", locked_recipe={s}", .{lr});
             }
             if (d.patches.items.len == 0 and le.patches.items.len > 0) {
                 std.debug.print(", locked_patches={d}", .{le.patches.items.len});
@@ -2955,12 +2650,10 @@ fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const script_name = parsed.positional(0).?;
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
-    const cli_recipes = try parsed.getAllAlloc(gpa, "--recipe");
-    defer gpa.free(cli_recipes);
 
     var m = try readManifest(gpa, io);
     defer m.deinit();
-    var rc = try collectAndApplyRecipes(gpa, io, ctx.cli_env.targetEnv(), &m, cli_recipes, explicit_ep, explicit_dev);
+    var rc = try resolveTargetContext(gpa, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
     defer rc.deinit(gpa);
     recipe.printDeviceSummaryLine(gpa, &m, &rc.probe);
     const exit_code = try runner.runScriptWithDeclaration(
@@ -2973,10 +2666,6 @@ fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         parsed.passthrough.items,
         &rc.decl,
         &rc.probe,
-        rc.recipe_digests,
-        rc.recipe_dirs.slice(),
-        if (rc.applied.env.count() > 0) &rc.applied.env else null,
-        if (rc.applied.settings.count() > 0) &rc.applied.settings else null,
     );
     if (exit_code != 0) std.process.exit(exit_code);
 }
@@ -3000,8 +2689,6 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .install => cmdInstall,
         .update => cmdUpdate,
         .update_quicksilver => cmdRuntimeInstall,
-        .recipe_inspect => cmdRecipeInspect,
-        .recipe_apply => cmdRecipeApply,
         .adapt => cmdAdapt,
         .resolve => cmdResolve,
         .verify => cmdVerify,
@@ -3024,7 +2711,7 @@ fn handlerFor(id: cli_args.CommandId) Handler {
         .gc => cmdGc,
         .clean => cmdClean,
         .script_shorthand => cmdRun,
-        .patch_group, .recipe_group, .skill_group, .runtime_group => unreachable,
+        .patch_group, .skill_group, .runtime_group => unreachable,
     };
 }
 
@@ -3063,6 +2750,11 @@ pub fn main(init: std.process.Init) !void {
     const rest = raw_args[2..];
     var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = init.environ_map, .cli_env = cli_env };
     var diag: cli_args.Diagnostic = .{};
+
+    if (cli_args.isRemovedRecipeCommand(cmd)) {
+        cli_args.printRemovedRecipeCommandError();
+        return error.InvalidArgs;
+    }
 
     if (cli_args.lookupCommand(cmd)) |top_spec| {
         var parsed = cli_args.parseDispatch(gpa, top_spec, rest, &diag) catch |err| {

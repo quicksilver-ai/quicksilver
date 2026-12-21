@@ -372,13 +372,9 @@ pub const InstallOptions = struct {
     expected_epoch: ?u64 = null,
     /// Canonical list order flag for resolution fingerprints.
     sort_lists: bool = true,
-    recipe_digest: [32]u8 = @splat(0),
+    inputs_digest: [32]u8 = @splat(0),
     /// Optional license compliance policy (`licenses:` / `license_policy:` from `quickpack.yaml`).
     license_policy: ?*const license.LicensePolicy = null,
-    /// Optional extra environment variables from active external device recipes (`--recipe`).
-    recipe_env: ?*const std.StringArrayHashMapUnmanaged([]u8) = null,
-    /// Normalized absolute recipe directories for lexical containment of absolute patch source paths.
-    recipe_dirs: []const patchsrc.RecipeDirEntry = &.{},
     /// Parent-environment lookup forwarded to `tools.zig` (tests inject maps).
     tool_env: tools.EnvLookup = .{},
     /// Typed home/path settings resolved once at CLI startup via `qsenv` (for build permits).
@@ -2549,7 +2545,7 @@ pub fn installDepWithOptions(
     }
     if (dep.patches.items.len > 0) {
         for (dep.patches.items) |*pref| {
-            const p_sha = patcher.applyPatchRef(allocator, io, install_rel, pref, dep.name, options.recipe_dirs) catch |err| switch (err) {
+            const p_sha = patcher.applyPatchRef(allocator, io, install_rel, pref, dep.name) catch |err| switch (err) {
                 patcher.PatchError.OutOfMemory => return FetchError.OutOfMemory,
                 patcher.PatchError.PatchTargetEscape => return FetchError.PathEscape,
                 patcher.PatchError.PatchSecurityScanFailed => return FetchError.SecurityScanFailed,
@@ -2574,7 +2570,7 @@ pub fn installDepWithOptions(
         .none => null,
         .overlay => |ov| ov,
         .recipe_path => |recipe_path| blk_rec: {
-            loaded_recipe_overlay = adapter.AdapterOverlay.loadRecipeFileWithDirs(allocator, recipe_path, options.recipe_dirs) catch |err| switch (err) {
+            loaded_recipe_overlay = adapter.AdapterOverlay.loadRecipeFile(allocator, io, recipe_path) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.GitMetadataPath => return FetchError.GitMetadataPath,
                 error.PathEscape => return FetchError.PathEscape,
@@ -2609,7 +2605,7 @@ pub fn installDepWithOptions(
             std.debug.print("qpk: refusing adapter shim '{s}' for '{s}': git metadata path is not allowed\n", .{ shim_src, dep.name });
             return FetchError.GitMetadataPath;
         }
-        var shim_res = patchsrc.readWithMax(allocator, fsopen.CWD, shim_src, &.{}, 4 * 1024 * 1024) catch |err| return switch (err) {
+        var shim_res = patchsrc.readWithMax(allocator, fsopen.CWD, shim_src, 4 * 1024 * 1024) catch |err| return switch (err) {
             patchsrc.Error.OutOfMemory => FetchError.OutOfMemory,
             patchsrc.Error.NotFound, patchsrc.Error.InvalidPatchPath => FetchError.InvalidAdapter,
             patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => FetchError.PathEscape,
@@ -2731,10 +2727,6 @@ pub fn installDepWithOptions(
                 var it = ov.env.iterator();
                 while (it.next()) |kv| try extra_env.append(allocator, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
             }
-            if (options.recipe_env) |recipe| {
-                var it = recipe.iterator();
-                while (it.next()) |kv| try extra_env.append(allocator, .{ .key = kv.key_ptr.*, .value = kv.value_ptr.* });
-            }
             try tools.runVoid(allocator, io, .build_dep, .{
                 .cwd = .{ .path = install_rel },
                 .build_cmd = bcmd,
@@ -2777,8 +2769,6 @@ pub fn installDepWithOptions(
     errdefer allocator.free(name_dup);
     const subdir_dup = if (dep.subdir) |sd| try allocator.dupe(u8, sd) else null;
     errdefer if (subdir_dup) |sd| allocator.free(sd);
-    const recipe_dup = if (dep.applied_recipe) |rn| try allocator.dupe(u8, rn) else null;
-    errdefer if (recipe_dup) |rn| allocator.free(rn);
     const sha_dup = try manifest.formatTreeDigestV2(allocator, &final_digest);
 
     return .{
@@ -2790,7 +2780,6 @@ pub fn installDepWithOptions(
         .base_identity_sha256 = base_id,
         .commit = resolved_commit,
         .adapter = resolved_adapter,
-        .recipe = recipe_dup,
         .patches = applied_patches,
         .limits = dep.archive_limits,
         .sha256 = sha_dup,
@@ -2825,7 +2814,7 @@ fn requestDigest(a: Allocator, dep: *const manifest.DepSpec, endpoint: []const u
         .os = @constCast(os_str),
         .arch = @constCast(arch_str),
     };
-    return empty_sec.fingerprintOrder(a, &view, options.run_builds, options.recipe_digest, options.sort_lists) catch return FetchError.OutOfMemory;
+    return empty_sec.fingerprintOrder(a, &view, options.run_builds, options.inputs_digest, options.sort_lists) catch return FetchError.OutOfMemory;
 }
 
 const DepRequirement = struct {
@@ -3878,10 +3867,8 @@ const GraphResolver = struct {
                     .device_profile = self.options.device_profile,
                     .section_key = self.options.section_key,
                     .sort_lists = self.options.sort_lists,
-                    .recipe_digest = self.options.recipe_digest,
+                    .inputs_digest = self.options.inputs_digest,
                     .license_policy = self.options.license_policy,
-                    .recipe_env = self.options.recipe_env,
-                    .recipe_dirs = self.options.recipe_dirs,
                     .tool_env = self.options.tool_env,
                     .home_env = self.options.home_env,
                     .build_path = self.options.build_path,
@@ -3927,10 +3914,8 @@ const GraphResolver = struct {
                 .device_profile = self.options.device_profile,
                 .section_key = self.options.section_key,
                 .sort_lists = self.options.sort_lists,
-                .recipe_digest = self.options.recipe_digest,
+                .inputs_digest = self.options.inputs_digest,
                 .license_policy = self.options.license_policy,
-                .recipe_env = self.options.recipe_env,
-                .recipe_dirs = self.options.recipe_dirs,
                 .tool_env = self.options.tool_env,
                 .home_env = self.options.home_env,
                 .build_path = self.options.build_path,
@@ -5910,7 +5895,7 @@ pub fn installTransactional(
     working_lock.entries = .empty;
 
     new_section.resolution = if (complete)
-        try new_section.fingerprintOrder(allocator, m, resolved_builds, options.recipe_digest, options.sort_lists)
+        try new_section.fingerprintOrder(allocator, m, resolved_builds, options.inputs_digest, options.sort_lists)
     else
         null;
     if (options.expected_fingerprint) |expected| {

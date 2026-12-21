@@ -458,7 +458,7 @@ if grep -Fq "pkg_entry_sym" log; then
     exit 1
 fi
 
-# #451: FIFO at quickpack.yaml, --recipe, and --device fail closed immediately
+# #451: FIFO at quickpack.yaml and --device fail closed immediately
 # without hanging (under a 5s alarm).
 mkdir -p "$work/fifoproj"
 cd "$work/fifoproj"
@@ -472,12 +472,10 @@ package:
   version: 0.1.0
   license: MIT
 YAML
-mkfifo recipe.fifo prof.fifo
-reject perl -e 'alarm 5; exec @ARGV' "$qpk" recipe inspect recipe.fifo
-grep -q NotRegular log
+mkfifo prof.fifo
 reject perl -e 'alarm 5; exec @ARGV' "$qpk" list --device ./prof.fifo
 grep -q NotRegular log
-rm recipe.fifo prof.fifo
+rm prof.fifo
 
 # ── fsopen PR 2 (#451 + #348): full quickpack FAIL-row & parent-link regression suite ──
 reject_fast() {
@@ -595,29 +593,11 @@ rm patches/trap.fifo
 reject_fast "$qpk" patch add dep patches/adir
 grep -q NotRegular log
 
-# QP31/QP32/QP33 (#348): FIFO recipe, process-substitution recipe (`<(cat ...)`), and FIFO
-# manifest `adapter:` recipe all fail fast with NotRegular (no hang, no sha256("") drift).
+# QP33 (#348): FIFO manifest `adapter:` fails fast with NotRegular (no hang, no sha256("") drift).
 mkdir -p "$work/fs2-348/up"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/fs2-348/up/LICENSE"
 printf 'ok\n' > "$work/fs2-348/up/data.txt"
 cd "$work/fs2-348"
-cat > quickpack.yaml <<'YAML'
-package:
-  name: app348
-  version: 0.1.0
-libs:
-  dep:
-    source: path
-    path: up
-YAML
-cat > r.yaml <<'YAML'
-version: 1
-name: r348
-target:
-  endpoint: cpu
-YAML
-reject_fast bash -c 'exec "$1" lock --endpoint cpu --recipe <(cat r.yaml)' _ "$qpk"
-grep -q NotRegular log
 mkfifo adapter.fifo
 cat > quickpack.yaml <<'YAML'
 package:

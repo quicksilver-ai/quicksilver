@@ -444,18 +444,18 @@ YAML
 mkdir "$tmp/backend-cuda"
 cd "$tmp/backend-cuda"
 "$qpk" init consumer
-QPK_DEVICE_FILE="$tmp/cuda-device.yaml" "$qpk" add backend:cuda@main --endpoint cuda
-if QPK_DEVICE_FILE="$tmp/cuda-device.yaml" "$qpk" install --endpoint cuda --allow-builds > log 2>&1; then
+QPK_DEVICE="$tmp/cuda-device.yaml" "$qpk" add backend:cuda@main --endpoint cuda
+if QPK_DEVICE="$tmp/cuda-device.yaml" "$qpk" install --endpoint cuda --allow-builds > log 2>&1; then
   echo "unapproved backend:cuda build was allowed" >&2
   exit 1
 fi
 grep -Fq "unapproved build for quickcuda" log
 test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
-QPK_DEVICE_FILE="$tmp/cuda-device.yaml" "$qpk" approve quickcuda --endpoint cuda
-QPK_DEVICE_FILE="$tmp/cuda-device.yaml" "$qpk" install --endpoint cuda --allow-builds
+QPK_DEVICE="$tmp/cuda-device.yaml" "$qpk" approve quickcuda --endpoint cuda
+QPK_DEVICE="$tmp/cuda-device.yaml" "$qpk" install --endpoint cuda --allow-builds
 test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 2
 grep -Fq "build quickcuda -Doptimize=ReleaseFast" "$tmp/fakebin/invoked"
-QPK_DEVICE_FILE="$tmp/cuda-device.yaml" "$qpk" verify --endpoint cuda
+QPK_DEVICE="$tmp/cuda-device.yaml" "$qpk" verify --endpoint cuda
 
 # qpk-tag-verify route table + per-run ls-remote listing cache:
 # (a) Every fetch shape x variant x ref kind (moved and unmoved) goes through the single

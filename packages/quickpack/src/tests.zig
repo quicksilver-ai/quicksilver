@@ -2664,67 +2664,14 @@ test "quickpack.license: dual LICENSE files, ecosystem manifests, deny/allow pre
     try std.testing.expectEqualStrings("MIT", lic.?);
 }
 
-test "quickpack.recipe: device target matching, quickdevice.yaml capability schema & skipping" {
+test "quickpack.device: quickdevice.yaml capability schema, attested features, and capabilities key refusal" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    // 1. Classic m5-ultra recipe targeting exact chip/memory/GPU-core values.
-    const m5u_yaml =
-        \\recipe:
-        \\  name: m5-ultra-512gb
-        \\  version: 1
-        \\  description: "M5 Ultra 80-core NAX overrides"
-        \\
-        \\target:
-        \\  endpoint: metal
-        \\  chip: "Apple M5 Ultra"
-        \\  memory_gb: 512
-        \\  gpu_cores: 80
-        \\
-        \\env:
-        \\  TNX_MOE_S2_BN: "128"
-        \\
-    ;
-    var r_m5u = try recipe.Recipe.parseFromYaml(alloc, m5u_yaml, "recipes/m5u.recipe.yaml");
-    defer r_m5u.deinit();
-
-    const m5u_probe: recipe.HostProbe = .{
-        .endpoint = "metal",
-        .chip = "Apple M5 Ultra",
-        .memory_gib = 512,
-        .gpu_cores = 80,
-    };
-    try std.testing.expect(recipe.targetMatches(&r_m5u.target, m5u_probe));
-    // Skips wrong chip, wrong endpoint, different memory, or different GPU cores.
-    try std.testing.expect(!recipe.targetMatches(&r_m5u.target, .{
-        .endpoint = "metal",
-        .chip = "RX 9070",
-        .memory_gib = 512,
-        .gpu_cores = 80,
-    }));
-    try std.testing.expect(!recipe.targetMatches(&r_m5u.target, .{
-        .endpoint = "rdna4",
-        .chip = "Apple M5 Ultra",
-        .memory_gib = 512,
-        .gpu_cores = 80,
-    }));
-    try std.testing.expect(!recipe.targetMatches(&r_m5u.target, .{
-        .endpoint = "metal",
-        .chip = "Apple M5 Ultra",
-        .memory_gib = 128,
-        .gpu_cores = 80,
-    }));
-    try std.testing.expect(!recipe.targetMatches(&r_m5u.target, .{
-        .endpoint = "metal",
-        .chip = "Apple M5 Ultra",
-        .memory_gib = 512,
-        .gpu_cores = 40,
-    }));
-
-    // 2. Full `quickdevice.yaml` capability profile loaded via `--device <path/to/quickdevice.yaml>`.
+    // 1. Full `quickdevice.yaml` capability profile loaded via `--device <path/to/quickdevice.yaml>`.
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "quickdevice.yaml",
         .data =
@@ -2757,30 +2704,7 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
     try std.testing.expectEqual(@as(?u64, 80), probe.gpu_cores);
     try std.testing.expectEqual(@as(?bool, true), probe.unified_memory);
 
-    const cap_recipe_yaml =
-        \\recipe:
-        \\  name: m5u-nax-cap
-        \\  version: 2
-        \\target:
-        \\  device_id: apple-m5-ultra-80c-512gb
-        \\  chip: "Apple M5 Ultra"
-        \\  vendor: apple
-        \\  arch: arm64
-        \\  os: macos
-        \\  endpoint: metal
-        \\  gpu_family: apple10
-        \\  memory_gb: 512
-        \\  gpu_cores: 80
-        \\  unified_memory: true
-        \\  required_features: [nax_int8, nax_bf16, metal4]
-        \\  required_tags: [qualification-host]
-        \\
-    ;
-    var r_cap = try recipe.Recipe.parseFromYaml(alloc, cap_recipe_yaml, null);
-    defer r_cap.deinit();
-
-    // Host-independent attested-feature check (#826): inject both synthetic NAX and non-NAX hosts
-    // so this test never depends on the CI runner's hardware.
+    // 2. Host-independent attested-feature check (#826): inject both synthetic NAX and non-NAX hosts.
     {
         const qd = @import("quickdevice");
         const yaml_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, qd_path, alloc, .limited(64 * 1024));
@@ -2811,7 +2735,9 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
         defer res_nax.deinit(alloc);
         var probe_nax = try recipe.probeFromResolution(alloc, &res_nax, qd_path);
         defer probe_nax.deinit(alloc);
-        try std.testing.expect(recipe.targetMatches(&r_cap.target, probe_nax.asProbe()));
+        const nax_target: devmatch.Target = .{ .features = &.{"nax_int8"} };
+        const nax_mp = devmatch.MatchProfile.fromDeviceProfile(&probe_nax.device_profile);
+        try std.testing.expect(devmatch.accepts(&nax_mp, &nax_target).matched);
 
         var m4_info: qd.probe.QdObservation = .{
             .registry_id = 0x100000100,
@@ -2834,57 +2760,11 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
         defer res_non_nax.deinit(alloc);
         var probe_non_nax = try recipe.probeFromResolution(alloc, &res_non_nax, qd_path);
         defer probe_non_nax.deinit(alloc);
-        try std.testing.expect(!recipe.targetMatches(&r_cap.target, probe_non_nax.asProbe()));
+        const non_nax_mp = devmatch.MatchProfile.fromDeviceProfile(&probe_non_nax.device_profile);
+        try std.testing.expect(!devmatch.accepts(&non_nax_mp, &nax_target).matched);
     }
 
-    // M13-M21 parity: target-less recipes are refused by qpk exactly as by `quickdevice check`.
-    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc,
-        \\recipe:
-        \\  name: no-target
-        \\env:
-        \\  TILE: "16"
-        \\
-    , null));
-    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc, "env:\n  TILE: \"16\"\n", null));
-    // Duplicate fallback on a target-less recipe is refused too (never silently dropped).
-    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc,
-        \\recipe:
-        \\  name: no-target
-        \\  fallback: base
-        \\
-    , null));
-
-    // YAML-class R03/R04: an inline `recipe:` flow map or scalar is refused; `recipe: # comment`
-    // stays accepted. R08: an inline `target: {...}` map is refused with MissingTarget.
-    try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc,
-        \\recipe: {name: kid, fallback: apple-metal}
-        \\target:
-        \\  vendor: apple
-        \\
-    , null));
-    try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc,
-        \\recipe: kid
-        \\target:
-        \\  vendor: apple
-        \\
-    , null));
-    try std.testing.expectError(error.MissingTarget, recipe.Recipe.parseFromYaml(alloc,
-        \\recipe:
-        \\  name: kid
-        \\target: {vendor: apple, gpu_family: apple10}
-        \\
-    , null));
-    var comment_recipe = try recipe.Recipe.parseFromYaml(alloc,
-        \\recipe: # comment
-        \\  name: kid
-        \\target:
-        \\  vendor: apple
-        \\
-    , null);
-    defer comment_recipe.deinit();
-    try std.testing.expectEqualStrings("kid", comment_recipe.name);
-
-    // M13-M21 parity: a `capabilities:` key is refused in qpk profiles just like quickdevice.
+    // 3. M13-M21 parity: a `capabilities:` key is refused in qpk profiles just like quickdevice.
     try std.testing.expectError(error.InvalidDeviceProfile, recipe.parseDeviceProfileYaml(alloc,
         \\schema_version: 1
         \\vendor: apple
@@ -2900,52 +2780,6 @@ test "quickpack.recipe: device target matching, quickdevice.yaml capability sche
         \\  nax_int8: true
         \\
     , &probe, true));
-
-    // Single naming rule: top-level `name:` and `recipe.name` resolve identically; unnamed
-    // recipes get the content-derived `unnamed-<hex>` name instead of a shared constant.
-    var r_top = try recipe.Recipe.parseFromYaml(alloc, "name: nroot\ntarget:\n  vendor: apple\n", null);
-    defer r_top.deinit();
-    try std.testing.expectEqualStrings("nroot", r_top.name);
-    try std.testing.expectError(error.InvalidName, recipe.Recipe.parseFromYaml(alloc, "recipe:\n  name: \"bad name\"\ntarget:\n  vendor: apple\n", null));
-    const unnamed_a = "target:\n  vendor: apple\n";
-    const unnamed_b = "target:\n  vendor: amd\n";
-    var r_ua = try recipe.Recipe.parseFromYaml(alloc, unnamed_a, "a.yaml");
-    defer r_ua.deinit();
-    var r_ub = try recipe.Recipe.parseFromYaml(alloc, unnamed_b, "b.yaml");
-    defer r_ub.deinit();
-    try std.testing.expect(std.mem.startsWith(u8, r_ua.name, "unnamed-"));
-    try std.testing.expect(r_ua.name.len == "unnamed-".len + 8);
-    try std.testing.expect(!std.mem.eql(u8, r_ua.name, r_ub.name));
-
-    // Nested `name:`/`fallback:` keys under `recipe:` never leak into the recipe metadata.
-    var r_nested = try recipe.Recipe.parseFromYaml(alloc,
-        \\recipe:
-        \\  name: outer-recipe
-        \\  env:
-        \\    name: leaked-nested
-        \\  metadata:
-        \\    fallback: nested-wrong-parent
-        \\  fallback: top-level-right-parent
-        \\target:
-        \\  vendor: apple
-        \\
-    , null);
-    defer r_nested.deinit();
-    try std.testing.expectEqualStrings("outer-recipe", r_nested.name);
-    try std.testing.expectEqualStrings("top-level-right-parent", r_nested.fallback.?);
-
-    // Missing required feature (`fp8`) -> skipped!
-    const fp8_recipe_yaml =
-        \\recipe:
-        \\  name: fp8-only
-        \\  version: 1
-        \\target:
-        \\  required_features: [nax_int8, fp8]
-        \\
-    ;
-    var r_fp8 = try recipe.Recipe.parseFromYaml(alloc, fp8_recipe_yaml, null);
-    defer r_fp8.deinit();
-    try std.testing.expect(!recipe.targetMatches(&r_fp8.target, probe.asProbe()));
 }
 
 test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_features" {
@@ -2984,211 +2818,9 @@ test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_
     for (probe.features.items) |f| {
         try std.testing.expect(!std.ascii.eqlIgnoreCase(f, "nax"));
     }
-    const nax_recipe_yaml =
-        \\recipe:
-        \\  name: m3-nax
-        \\  version: 1
-        \\target:
-        \\  required_features: [nax]
-        \\
-    ;
-    var r_nax = try recipe.Recipe.parseFromYaml(alloc, nax_recipe_yaml, null);
-    defer r_nax.deinit();
-    try std.testing.expect(!recipe.targetMatches(&r_nax.target, probe.asProbe()));
 
     // A profile passed explicitly via --device must not carry overlay-only elevation keys.
     try std.testing.expectError(error.InvalidDeviceProfile, recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, "quickdevice.yaml", .{}));
-}
-
-test "quickpack.recipe: ordered overrides mutate in-memory manifest without touching quickpack.yaml" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const base_yaml =
-        \\package:
-        \\  name: qwen4-stack
-        \\  version: 0.1.0
-        \\  license: MIT
-        \\kernels:
-        \\  turbonax:
-        \\    source: github
-        \\    repo: quicksilver-ai/turbonax
-        \\    version: "^0.2.0"
-        \\libs:
-        \\  rocm_plasm:
-        \\    source: github
-        \\    repo: ROCm/plasm
-        \\    rev: main
-        \\    adapter:
-        \\      kind: cmake
-        \\      language: cpp
-        \\      build: cmake -B build && cmake --build build
-        \\
-    ;
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "quickpack.yaml", .data = base_yaml });
-
-    var m = try manifest.Manifest.parseFromYaml(alloc, base_yaml);
-    defer m.deinit();
-
-    const r1_yaml =
-        \\recipe:
-        \\  name: m5u-base
-        \\  version: 1
-        \\target:
-        \\  endpoint: metal
-        \\env:
-        \\  TNX_MOE_S2_BN: "64"
-        \\  MLX_SERVE_QWEN4_GROUP_W64: "5"
-        \\settings:
-        \\  prefill_chunk: "8192"
-        \\  ctx_size: "32768"
-        \\overrides:
-        \\  kernels:
-        \\    turbonax:
-        \\      source: github:quicksilver-ai/turbonax-m5u
-        \\      version: "^0.3.0"
-        \\
-    ;
-    const r2_yaml =
-        \\recipe:
-        \\  name: m5u-tuned
-        \\  version: 2
-        \\target:
-        \\  fallback: m5u-base
-        \\  endpoint: metal
-        \\  gpu_family: apple10
-        \\env:
-        \\  TNX_MOE_S2_BN: "128"
-        \\settings:
-        \\  prefill_chunk: "18432"
-        \\overrides:
-        \\  kernels:
-        \\    turbonax:
-        \\      version: "^0.4.0"
-        \\  libs:
-        \\    rocm_plasm:
-        \\      adapter:
-        \\        build: cmake -B build -DGPU_TARGETS=gfx1201 && cmake --build build -j
-        \\
-    ;
-    const r_skip_yaml =
-        \\recipe:
-        \\  name: rdna4-only
-        \\  version: 1
-        \\target:
-        \\  endpoint: rdna4
-        \\  gpu_family: gfx1201
-        \\env:
-        \\  TNX_MOE_S2_BN: "999"
-        \\overrides:
-        \\  kernels:
-        \\    turbonax:
-        \\      version: "^9.0.0"
-        \\
-    ;
-    const r_skip2_yaml =
-        \\recipe:
-        \\  name: a-cuda-only
-        \\  version: 1
-        \\target:
-        \\  endpoint: cuda
-        \\  vendor: nvidia
-        \\
-    ;
-
-    var r1 = try recipe.Recipe.parseFromYaml(alloc, r1_yaml, null);
-    defer r1.deinit();
-    var r2 = try recipe.Recipe.parseFromYaml(alloc, r2_yaml, null);
-    defer r2.deinit();
-    var r_skip = try recipe.Recipe.parseFromYaml(alloc, r_skip_yaml, null);
-    defer r_skip.deinit();
-    var r_skip2 = try recipe.Recipe.parseFromYaml(alloc, r_skip2_yaml, null);
-    defer r_skip2.deinit();
-
-    var applied = recipe.AppliedRecipes.init(alloc);
-    defer applied.deinit();
-    const probe: recipe.HostProbe = .{
-        .endpoint = "metal",
-        .gpu_family = "apple10",
-        .memory_gib = 512,
-        .gpu_cores = 80,
-    };
-
-    // Sealed set applies root-to-winner regardless of input order; skipped-recipe lines are
-    // sorted identically regardless of CLI order (all 6 permutations of {skip, skip2, tuned}).
-    const perm_sets = [_][4]*const recipe.Recipe{
-        .{ &r_skip, &r_skip2, &r2, &r1 },
-        .{ &r_skip, &r2, &r_skip2, &r1 },
-        .{ &r_skip2, &r_skip, &r2, &r1 },
-        .{ &r_skip2, &r2, &r_skip, &r1 },
-        .{ &r2, &r_skip, &r_skip2, &r1 },
-        .{ &r2, &r_skip2, &r_skip, &r1 },
-    };
-    var first_skipped: ?[][]u8 = null;
-    defer if (first_skipped) |lines| {
-        for (lines) |line| alloc.free(line);
-        alloc.free(lines);
-    };
-    for (perm_sets) |order_arr| {
-        const order: []const *const recipe.Recipe = &order_arr;
-        var trial_manifest = try manifest.Manifest.parseFromYaml(alloc, base_yaml);
-        defer trial_manifest.deinit();
-        var trial_applied = recipe.AppliedRecipes.init(alloc);
-        defer trial_applied.deinit();
-        const applied_order = try recipe.applyRecipeChain(alloc, &trial_manifest, order, probe, &trial_applied);
-        defer alloc.free(applied_order);
-        // Root then winner, skipping rdna4-only and a-cuda-only.
-        try std.testing.expectEqual(@as(usize, 2), applied_order.len);
-        try std.testing.expectEqualStrings("m5u-base", order[applied_order[0]].name);
-        try std.testing.expectEqualStrings("m5u-tuned", order[applied_order[1]].name);
-        try std.testing.expectEqual(@as(usize, 2), trial_applied.applied_names.items.len);
-
-        // Build the sealed set in the same order as `order` so chain indices address `order`.
-        var trial_entries: [4]devmatch.Entry = undefined;
-        for (order, 0..) |r, k| {
-            trial_entries[k] = .{ .name = r.name, .fallback = r.fallback, .target = r.target };
-        }
-        const trial_sealed = try devmatch.seal(&trial_entries, null);
-        const trial_chain = try devmatch.chain(alloc, trial_sealed, &recipe.probeToMatchProfile(probe));
-        defer alloc.free(trial_chain);
-        const skipped_lines = try recipe.skippedRecipeLines(alloc, order, trial_chain, probe);
-        try std.testing.expectEqual(@as(usize, 2), skipped_lines.len);
-        // Sorted by line text, so `a-cuda-only` precedes `rdna4-only` for every CLI order.
-        try std.testing.expect(std.mem.indexOf(u8, skipped_lines[0], "a-cuda-only") != null);
-        try std.testing.expect(std.mem.indexOf(u8, skipped_lines[1], "rdna4-only") != null);
-        if (first_skipped) |lines| {
-            for (lines, 0..) |prev, k| try std.testing.expectEqualStrings(prev, skipped_lines[k]);
-            for (skipped_lines) |line| alloc.free(line);
-            alloc.free(skipped_lines);
-        } else {
-            first_skipped = skipped_lines;
-        }
-    }
-
-    const applied_order = try recipe.applyRecipeChain(alloc, &m, &.{ &r_skip, &r2, &r1 }, probe, &applied);
-    defer alloc.free(applied_order);
-
-    // Later (deeper) matching recipe wins; skipped recipe does not interfere.
-    try std.testing.expectEqual(@as(usize, 2), applied.applied_names.items.len);
-    try std.testing.expectEqualStrings("128", applied.env.get("TNX_MOE_S2_BN").?);
-    try std.testing.expectEqualStrings("5", applied.env.get("MLX_SERVE_QWEN4_GROUP_W64").?);
-    try std.testing.expectEqualStrings("18432", applied.settings.get("prefill_chunk").?);
-    try std.testing.expectEqualStrings("32768", applied.settings.get("ctx_size").?);
-
-    const tnx = m.findDepConst("turbonax").?;
-    try std.testing.expectEqualStrings("quicksilver-ai/turbonax-m5u", tnx.repo.?);
-    try std.testing.expectEqualStrings("^0.4.0", tnx.version.?);
-    try std.testing.expectEqualStrings("m5u-tuned", tnx.applied_recipe.?);
-
-    const plasm = m.findDepConst("rocm_plasm").?;
-    try std.testing.expectEqualStrings("cmake -B build -DGPU_TARGETS=gfx1201 && cmake --build build -j", plasm.adapter_overlay.?.build.?);
-    try std.testing.expectEqualStrings("cmake", plasm.adapter_overlay.?.kind.?);
-
-    // Base `quickpack.yaml` on disk MUST remain byte-for-byte unmodified!
-    const on_disk = try tmp.dir.readFileAlloc(std.testing.io, "quickpack.yaml", alloc, .limited(65536));
-    defer alloc.free(on_disk);
-    try std.testing.expectEqualStrings(base_yaml, on_disk);
 }
 
 test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lockfile round-trip & verify" {
@@ -3213,10 +2845,10 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
         .data = "default\n",
     });
 
-    // External recipe + unified diff patch (modify + create) + file overlay (`replace:`).
-    try tmp.dir.createDirPath(std.testing.io, "recipes/patches");
+    // Project-relative unified diff patch (modify + create) + file overlay (`replace:`).
+    try tmp.dir.createDirPath(std.testing.io, "patches");
     try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "recipes/patches/m5u-tile.patch",
+        .sub_path = "patches/m5u-tile.patch",
         .data =
             \\--- a/src/tile.h
             \\+++ b/src/tile.h
@@ -3234,47 +2866,19 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
         ,
     });
     try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "recipes/patches/tune_m5u.txt",
+        .sub_path = "patches/tune_m5u.txt",
         .data = "m5-ultra-512gb\n",
-    });
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "recipes/m5u.recipe.yaml",
-        .data =
-            \\recipe:
-            \\  name: m5-ultra-512gb
-            \\  version: 1
-            \\target:
-            \\  endpoint: metal
-            \\overrides:
-            \\  kernels:
-            \\    turbonax:
-            \\      patches:
-            \\        - patches/m5u-tile.patch
-            \\        - replace: src/tune.txt
-            \\          path: patches/tune_m5u.txt
-            \\
-        ,
     });
 
     const base_yaml = try std.fmt.allocPrint(alloc,
         "package:\n  name: patch-app\n  version: 0.1.0\n  license: MIT\n" ++
-            "kernels:\n  turbonax:\n    source: path\n    path: {s}/upstream/turbonax\n",
-        .{root},
+            "kernels:\n  turbonax:\n    source: path\n    path: {s}/upstream/turbonax\n" ++
+            "    patches:\n      - {s}/patches/m5u-tile.patch\n      - replace: src/tune.txt\n        path: {s}/patches/tune_m5u.txt\n",
+        .{ root, root, root },
     );
     defer alloc.free(base_yaml);
     var m = try manifest.Manifest.parseFromYaml(alloc, base_yaml);
     defer m.deinit();
-
-    const recipe_path = try std.fmt.allocPrint(alloc, "{s}/recipes/m5u.recipe.yaml", .{root});
-    defer alloc.free(recipe_path);
-    var r = try recipe.Recipe.loadFromFile(alloc, std.testing.io, recipe_path);
-    defer r.deinit();
-
-    var applied = recipe.AppliedRecipes.init(alloc);
-    defer applied.deinit();
-    try std.testing.expect(try recipe.applyRecipeToManifest(alloc, &m, &r, .{
-        .endpoint = "metal",
-    }, &applied));
 
     const upstream_path = try std.fmt.allocPrint(alloc, "{s}/upstream/turbonax", .{root});
     defer alloc.free(upstream_path);
@@ -3311,16 +2915,14 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
     defer alloc.free(pkg_installed);
     const post_sha = try fetcher.sha256Path(alloc, pkg_installed);
     try std.testing.expectEqualStrings(&post_sha, le_hex);
-    try std.testing.expectEqualStrings("m5-ultra-512gb", le.recipe.?);
     try std.testing.expectEqual(@as(usize, 2), le.patches.items.len);
 
-    // Lockfile serialize -> parse round-trip preserves recipe & patch SHA-256s deterministically!
+    // Lockfile serialize -> parse round-trip preserves patch SHA-256s deterministically!
     const lf_yaml = try lf.serialize(alloc);
     defer alloc.free(lf_yaml);
     var lf2 = try manifest.Lockfile.parseFromYaml(alloc, lf_yaml);
     defer lf2.deinit();
     const le2 = lf2.findEntry("turbonax").?;
-    try std.testing.expectEqualStrings("m5-ultra-512gb", le2.recipe.?);
     try std.testing.expectEqual(@as(usize, 2), le2.patches.items.len);
     for (le2.patches.items) |lp| {
         const disk_patch_sha = try fetcher.sha256File(alloc, lp.path);
@@ -3329,7 +2931,7 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
 
     // Tampering with patch file on disk causes hash mismatch against locked patch SHA-256!
     try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "recipes/patches/tune_m5u.txt",
+        .sub_path = "patches/tune_m5u.txt",
         .data = "tampered\n",
     });
     const tampered_sha = try fetcher.sha256File(alloc, le2.patches.items[1].path);
@@ -4199,7 +3801,7 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
         // `resolution.preflight` refuses the locked entry without a full commit SHA.
         try std.testing.expectError(
             error.UnpinnedLockEntry,
-            resolution.preflight(io, &lf_branch, &lf_branch.sections.items[0], &m_locked, "metal", &r24_prof, sha64[0..64].*, false, &.{}),
+            resolution.preflight(io, &lf_branch, &lf_branch.sections.items[0], &m_locked, "metal", &r24_prof, sha64[0..64].*, false),
         );
         // `fetcher.bindEdgeReplay` and `fetcher.installManifestDeps` refuse the bad locked entry
         // instead of falling back to `rev: main`.
@@ -4722,7 +4324,6 @@ test "fsopen (#451): recipe.loadFromFile and loadDeviceProfileFile refuse FIFO w
         }
     }.run, .{&wctx});
 
-    try std.testing.expectError(fsopen.Error.NotRegular, recipe.Recipe.loadFromFile(alloc, io, fifo_path));
     var owned: recipe.OwnedHostProbe = .{
         .endpoint = try alloc.dupe(u8, "cpu"),
         .device = try alloc.dupe(u8, "dev-a"),
@@ -4797,7 +4398,7 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
     try env.put("HOME", root);
 
     // Run `qpk run --endpoint cpu dump`: only deps matching `cpu` may be exported.
-    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .home = root } }, &m, "dump", &.{}, "cpu", null, null, null);
+    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .home = root } }, &m, "dump", &.{}, "cpu", null);
     try std.testing.expectEqual(@as(u8, 0), rc);
 
     const dump_path = try std.fmt.allocPrint(alloc, "{s}/dump.env", .{project_dir});
@@ -4817,7 +4418,7 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
     try std.testing.expect(!envHasKey(dump, "QPK_ENTRY_CUDALIB_LIB"));
     try std.testing.expect(!envHasKey(dump, "QPK_ENTRY_CUDALIB_SYMBOL"));
 
-    // With no explicit endpoint, a device profile selecting `cuda` (via QPK_DEVICE_FILE) must
+    // With no explicit endpoint, a device profile selecting `cuda` (via QPK_DEVICE) must
     // feed both QPK_ENDPOINT and the dep filter through the same probe owner as `qpk install`.
     const cuda_profile =
         \\schema_version: 1
@@ -4833,9 +4434,9 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
     var cuda_env = std.process.Environ.Map.init(alloc);
     defer cuda_env.deinit();
     try cuda_env.put("HOME", root);
-    try cuda_env.put("QPK_DEVICE_FILE", cuda_profile_path);
+    try cuda_env.put("QPK_DEVICE", cuda_profile_path);
 
-    const cuda_rc = try runner.runScript(alloc, io, &cuda_env, .{ .target = .{ .device_file = cuda_profile_path }, .home = .{ .home = root } }, &m, "dump", &.{});
+    const cuda_rc = try runner.runScript(alloc, io, &cuda_env, .{ .target = .{ .device = cuda_profile_path }, .home = .{ .home = root } }, &m, "dump", &.{});
     try std.testing.expectEqual(@as(u8, 0), cuda_rc);
 
     const cuda_dump = try std.Io.Dir.cwd().readFileAlloc(io, dump_path, alloc, .limited(256 * 1024));
@@ -4843,10 +4444,9 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
 
     try std.testing.expect(envHasLine(cuda_dump, "QPK_ENDPOINT=cuda"));
     try std.testing.expect(envHasLine(cuda_dump, "QPK_DEVICE_ID=test-cuda-gpu"));
-    try std.testing.expect(!envHasKey(cuda_dump, "QPK_DEVICE"));
-    const expected_df_line = try std.fmt.allocPrint(alloc, "QPK_DEVICE_FILE={s}", .{cuda_profile_path});
-    defer alloc.free(expected_df_line);
-    try std.testing.expect(envHasLine(cuda_dump, expected_df_line));
+    const expected_dev_line = try std.fmt.allocPrint(alloc, "QPK_DEVICE={s}", .{cuda_profile_path});
+    defer alloc.free(expected_dev_line);
+    try std.testing.expect(envHasLine(cuda_dump, expected_dev_line));
     try std.testing.expect(envHasKey(cuda_dump, "QPK_LIB_CUDALIB"));
     try std.testing.expect(envHasKey(cuda_dump, "QPK_ENTRY_CUDALIB_LIB"));
     try std.testing.expect(envHasKey(cuda_dump, "QPK_ENTRY_CUDALIB_SYMBOL"));
@@ -4910,25 +4510,10 @@ test "qsyaml: strict manifest, adapter, and recipe decoding (D3, D7, M01/M05/M06
     try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "package:\n  name: demo\nscripts:\n  build: 123\n"));
     try std.testing.expectError(error.InvalidAdapter, adapter.AdapterOverlay.parseFromYaml(alloc, "kind: cmake\nunknown_adapter_key: true\n"));
 
-    // D3 version gates (> supported refused across manifest, lock, adapter, recipe).
+    // D3 version gates (> supported refused across manifest, lock, adapter).
     try std.testing.expectError(error.InvalidManifest, manifest.Manifest.parseFromYaml(alloc, "schema: 2\npackage:\n  name: demo\n"));
     try std.testing.expectError(error.InvalidLockfile, manifest.Lockfile.parseFromYaml(alloc, "version: 4\nresolution: null\npackages: {}\n"));
     try std.testing.expectError(error.InvalidAdapter, adapter.AdapterOverlay.parseFromYaml(alloc, "schema: 2\nkind: cmake\n"));
-    try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc, "schema: 2\nrecipe:\n  name: r\ntarget:\n  vendor: apple\n", null));
-
-    // D7 / R17: recipe version is an integer; shipped `version: 1` and `version: 2` decode as 1/2, not 0.1.0.
-    {
-        var r1 = try recipe.Recipe.parseFromYaml(alloc, "schema: 1\nrecipe:\n  name: r1\n  version: 1\ntarget:\n  vendor: apple\n", null);
-        defer r1.deinit();
-        try std.testing.expectEqual(@as(u32, 1), r1.version);
-
-        var r2 = try recipe.Recipe.parseFromYaml(alloc, "recipe:\n  name: r2\n  version: 2\ntarget:\n  vendor: apple\n", null);
-        defer r2.deinit();
-        try std.testing.expectEqual(@as(u32, 2), r2.version);
-
-        try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc, "recipe:\n  name: bad\n  version: 0.1.0\ntarget:\n  vendor: apple\n", null));
-        try std.testing.expectError(error.InvalidRecipe, recipe.Recipe.parseFromYaml(alloc, "recipe:\n  name: bad\n  version: \"1\"\ntarget:\n  vendor: apple\n", null));
-    }
 }
 
 test "qsyaml: lockfile golden key parity (v1, v2 & v3) and N1 null/absent/value contract" {
@@ -4970,7 +4555,6 @@ test "qsyaml: lockfile golden key parity (v1, v2 & v3) and N1 null/absent/value 
             .base_identity_sha256 = try alloc.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ h4),
             .commit = try alloc.dupe(u8, commit),
             .adapter = try alloc.dupe(u8, "cmake"),
-            .recipe = try alloc.dupe(u8, "m5-ultra-512"),
             .limits = .{ .entries = 100, .bytes = 1024 * 1024 },
             .sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h2),
             .source_sha256 = try alloc.dupe(u8, "sha256-tree-v2:" ++ h3),
@@ -5103,22 +4687,6 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
         var m = try manifest.Manifest.parseFromYaml(alloc, txt);
         defer m.deinit();
         try std.testing.expect(m.name.len > 0);
-    }
-
-    const shipped_recipes = [_][]const u8{
-        "recipes/m5-ultra-512.yaml",
-        "recipes/rdna4-gfx1200.yaml",
-        "recipes/rdna4-gfx1201.yaml",
-        "recipes/rtx-3090.yaml",
-    };
-    for (shipped_recipes) |p| {
-        const full = try std.fmt.allocPrint(alloc, "{s}{s}", .{ root_prefix, p });
-        defer alloc.free(full);
-        const txt = try std.Io.Dir.cwd().readFileAlloc(io, full, alloc, .limited(recipe.recipe_max_bytes));
-        defer alloc.free(txt);
-        var r = try recipe.Recipe.parseFromYaml(alloc, txt, full);
-        defer r.deinit();
-        try std.testing.expectEqual(@as(u32, 1), r.version);
     }
 
     {
@@ -6164,113 +5732,6 @@ test "quickpack.release: validatePublishLock enforces pin, manifest match, and n
     try std.testing.expectError(fetcher.FetchError.LegacyLockfile, fetcher.validatePublishLock(alloc, &m, &lf_v3));
 }
 
-test "quickpack.recipe (#561): reserved qpk run output keys QPK_ENDPOINT and QPK_DEVICE are refused in profile overrides and recipe env" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    defer alloc.free(root);
-
-    // 1. Device profile top-level `overrides:` setting QPK_ENDPOINT -> ReservedOutputKey.
-    {
-        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
-        defer probe.deinit(alloc);
-        try std.testing.expectError(error.ReservedOutputKey, recipe.parseDeviceProfileYaml(alloc,
-            \\schema_version: 1
-            \\endpoints: [metal, cuda]
-            \\overrides:
-            \\  QPK_ENDPOINT: cuda
-            \\
-        , &probe, true));
-    }
-
-    // 2. Device profile nested `device: overrides:` setting QPK_DEVICE -> ReservedOutputKey.
-    {
-        try tmp.dir.writeFile(io, .{
-            .sub_path = "reserved-dev.yaml",
-            .data =
-                \\device:
-                \\  schema_version: 1
-                \\  endpoints: [metal]
-                \\  overrides:
-                \\    QPK_DEVICE: forged-device
-                \\
-            ,
-        });
-        const ppath = try std.fmt.allocPrint(alloc, "{s}/reserved-dev.yaml", .{root});
-        defer alloc.free(ppath);
-        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
-        defer probe.deinit(alloc);
-        try std.testing.expectError(error.ReservedOutputKey, recipe.loadDeviceProfileFile(alloc, io, ppath, &probe, true, null));
-    }
-
-    // 3. Recipe `env:` setting QPK_ENDPOINT -> ReservedOutputKey.
-    try std.testing.expectError(error.ReservedOutputKey, recipe.Recipe.parseFromYaml(alloc,
-        \\recipe:
-        \\  name: bad-ep
-        \\target:
-        \\  endpoint: metal
-        \\env:
-        \\  QPK_ENDPOINT: cuda
-        \\
-    , "bad-ep.yaml"));
-
-    // 4. Recipe `env:` setting QPK_DEVICE -> ReservedOutputKey.
-    try std.testing.expectError(error.ReservedOutputKey, recipe.Recipe.parseFromYaml(alloc,
-        \\recipe:
-        \\  name: bad-dev
-        \\target:
-        \\  endpoint: metal
-        \\env:
-        \\  QPK_DEVICE: forged-device
-        \\
-    , "bad-dev.yaml"));
-
-    // 5. QPK_DEVICE_FILE in profile overrides is refused (#695), while look-alike keys
-    // (prefix-sharing and lowercase) are allowed: exact-name match only.
-    {
-        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
-        defer probe.deinit(alloc);
-        try std.testing.expectError(error.ReservedOutputKey, recipe.parseDeviceProfileYaml(alloc,
-            \\schema_version: 1
-            \\endpoints: [metal]
-            \\overrides:
-            \\  QPK_DEVICE_FILE: /tmp/custom.yaml
-            \\
-        , &probe, true));
-    }
-    {
-        var probe: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "metal") };
-        defer probe.deinit(alloc);
-        try recipe.parseDeviceProfileYaml(alloc,
-            \\schema_version: 1
-            \\endpoints: [metal]
-            \\overrides:
-            \\  QPK_DEVICE_EXTRA: /tmp/custom.yaml
-            \\  qpk_endpoint: custom
-            \\
-        , &probe, true);
-        try std.testing.expectEqualStrings("/tmp/custom.yaml", probe.overrides.get("QPK_DEVICE_EXTRA").?);
-        try std.testing.expectEqualStrings("custom", probe.overrides.get("qpk_endpoint").?);
-    }
-    {
-        var r = try recipe.Recipe.parseFromYaml(alloc,
-            \\recipe:
-            \\  name: ok-lookalikes
-            \\target:
-            \\  endpoint: metal
-            \\env:
-            \\  QPK_ENDPOINT_FILE: /tmp/ep.yaml
-            \\  qpk_device: custom
-            \\
-        , "ok-lookalikes.yaml");
-        defer r.deinit();
-        try std.testing.expectEqualStrings("/tmp/ep.yaml", r.env.get("QPK_ENDPOINT_FILE").?);
-        try std.testing.expectEqualStrings("custom", r.env.get("qpk_device").?);
-    }
-}
-
 fn containsCaseInsensitive(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (haystack.len < needle.len) return false;
@@ -6709,27 +6170,9 @@ test "#419: generateNotices summary table shows 16 hex digits after sha256-tree-
     try std.testing.expect(std.mem.indexOf(u8, notices, "- Content SHA-256: `" ++ full_sha ++ "`") != null);
 }
 
-test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, legacy input order, and drift" {
+test "#412/#413: resolution.checkFingerprint validates section fingerprint and detects drift" {
     const alloc = std.testing.allocator;
-    const io = std.testing.io;
     const resolution = @import("resolution.zig");
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
-    defer alloc.free(root);
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "a.yaml", .data = "recipe:\n  name: a\ntarget:\n  endpoint: cpu\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "b.yaml", .data = "recipe:\n  name: b\ntarget:\n  endpoint: cpu\n" });
-    const path_a = try std.fmt.allocPrint(alloc, "{s}/a.yaml", .{root});
-    defer alloc.free(path_a);
-    const path_b = try std.fmt.allocPrint(alloc, "{s}/b.yaml", .{root});
-    defer alloc.free(path_b);
-
-    var la = try recipe.Recipe.loadFromFileWithDigest(alloc, io, path_a);
-    defer la.recipe.deinit();
-    var lb = try recipe.Recipe.loadFromFileWithDigest(alloc, io, path_b);
-    defer lb.recipe.deinit();
 
     var m = try manifest.Manifest.parseFromYaml(alloc,
         \\package:
@@ -6751,64 +6194,29 @@ test "#412/#413/#439: resolution.checkFingerprint handles reordered recipes, leg
     });
     const sec = lf.findSectionMut("cpu/macos/arm64").?;
 
-    // Canonical prepareWithRecipeDigests() is order-independent across recipe orderings and CLI/env splits.
-    const d_ab = try resolution.prepareWithRecipeDigests(&m, &.{ la.sha256, lb.sha256 }, &.{});
-    const d_ba = try resolution.prepareWithRecipeDigests(&m, &.{ lb.sha256, la.sha256 }, &.{});
-    try std.testing.expectEqualSlices(u8, &d_ab, &d_ba);
-    const env_ba = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ path_b, path_a });
-    defer alloc.free(env_ba);
-    var env_decl = try declaration.classify(alloc, .{}, .{ .recipes = env_ba }, "");
-    defer env_decl.deinit(alloc);
-    var env_digests: std.ArrayListUnmanaged([64]u8) = .empty;
-    defer env_digests.deinit(alloc);
-    for (env_decl.recipes.items) |rp| {
-        var loaded = try recipe.Recipe.loadFromFileWithDigest(alloc, io, rp);
-        defer loaded.recipe.deinit();
-        try env_digests.append(alloc, loaded.sha256);
-    }
-    const d_env = try resolution.prepareWithRecipeDigests(&m, env_digests.items, &.{});
-    try std.testing.expectEqualSlices(u8, &d_ab, &d_env);
-
-    // Canonical lock matches any recipe order via checkFingerprintWithRecipeDigests, and rejects drift.
-    sec.resolution = try sec.fingerprint(alloc, &m, false, d_ab);
-    const hit_ba = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", &prof_a, null, &.{ lb.sha256, la.sha256 }, &.{}, "qpk verify");
-    try std.testing.expect(hit_ba.sort_recipes);
+    const inputs = try resolution.prepare(&m);
+    sec.resolution = try sec.fingerprint(alloc, &m, false, inputs);
+    const hit = try resolution.checkFingerprint(&lf, &m, "cpu", &prof_a, null, "qpk verify");
+    try std.testing.expect(hit.sort_lists);
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", &prof_b, null, &.{ la.sha256, lb.sha256 }, &.{}, "qpk verify"),
+        resolution.checkFingerprint(&lf, &m, "cpu", &prof_b, null, "qpk verify"),
     );
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", &prof_a, true, &.{ la.sha256, lb.sha256 }, &.{}, "qpk"),
+        resolution.checkFingerprint(&lf, &m, "cpu", &prof_a, true, "qpk"),
     );
 
-    // Legacy input-order lock (written before canonical recipe sorting) still matches unchanged inputs.
-    const legacy_ab = try resolution.prepareWithRecipeDigestsOrder(&m, &.{ la.sha256, lb.sha256 }, &.{}, false);
-    const non_canonical_order: [2][64]u8 = if (!std.mem.eql(u8, &legacy_ab, &d_ab))
-        .{ la.sha256, lb.sha256 }
-    else
-        .{ lb.sha256, la.sha256 };
-    const non_canonical_inputs = try resolution.prepareWithRecipeDigestsOrder(&m, &non_canonical_order, &.{}, false);
-    try std.testing.expect(!std.mem.eql(u8, &non_canonical_inputs, &d_ab));
-    sec.resolution = try sec.fingerprint(alloc, &m, false, non_canonical_inputs);
-    const hit_legacy = try resolution.checkFingerprintWithRecipeDigests(&lf, &m, "cpu", &prof_a, false, &non_canonical_order, &.{}, "qpk");
-    try std.testing.expect(!hit_legacy.sort_recipes);
-
-    // Env target/recipe detection for verify (#412/#695: single reader declaration.classify).
+    // Env target detection for verify (#412/#695: single reader declaration.classify).
     {
         var d0 = try declaration.classify(alloc, .{}, .{}, "");
         defer d0.deinit(alloc);
         try std.testing.expect(!d0.hasAny());
     }
     {
-        var d1 = try declaration.classify(alloc, .{}, .{ .recipes = " : , " }, "");
+        var d1 = try declaration.classify(alloc, .{}, .{ .endpoint = "cpu" }, "");
         defer d1.deinit(alloc);
-        try std.testing.expect(!d1.hasAny());
-    }
-    {
-        var d2 = try declaration.classify(alloc, .{}, .{ .recipes = "recipes/a.yaml" }, "");
-        defer d2.deinit(alloc);
-        try std.testing.expect(d2.hasAny());
+        try std.testing.expect(d1.hasAny());
     }
 }
 
@@ -6995,11 +6403,6 @@ test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field
         try std.testing.expectEqual(prof.tags.len, probe.tags.items.len);
         for (prof.tags, probe.tags.items) |want_t, got_t| {
             try std.testing.expectEqualStrings(want_t, got_t);
-        }
-        try std.testing.expectEqual(prof.overrides.len, probe.overrides.count());
-        for (prof.overrides) |kv| {
-            const got_v = probe.overrides.get(kv.key) orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqualStrings(kv.value, got_v);
         }
     }
 }
@@ -7692,313 +7095,10 @@ test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with R
     }
 }
 
-test "#340: declared-only resolution ignores spoofed env vars and runtime NAX gate enforces observer" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    const runner = @import("runner.zig");
-
-    // 1. Declared non-NAX profile cannot be spoofed by env vars and never adds attested NAX (#340, #826).
-    var tmp_prof = std.testing.tmpDir(.{});
-    defer tmp_prof.cleanup();
-    try tmp_prof.dir.writeFile(io, .{
-        .sub_path = "apple9.yaml",
-        .data =
-            \\schema_version: 1
-            \\device_id: apple-m4
-            \\vendor: apple
-            \\os: macos
-            \\arch: arm64
-            \\gpu_family: apple9
-            \\endpoints: [metal, cpu]
-            \\features: [simdgroup_matrix]
-            \\
-        ,
-    });
-    const apple9_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/apple9.yaml", .{&tmp_prof.sub_path});
-    defer alloc.free(apple9_path);
-
-    var probe = try recipe.detectHostProbeWithIoAlloc(alloc, io, null, apple9_path, .{});
-    defer probe.deinit(alloc);
-    try std.testing.expectEqualStrings("apple-m4", probe.device_id.?);
-    try std.testing.expectEqualStrings("apple9", probe.gpu_family.?);
-
-    const nax_recipe_yaml =
-        \\recipe:
-        \\  name: apple-nax
-        \\  version: 1
-        \\target:
-        \\  vendor: apple
-        \\  gpu_family: apple10
-        \\  endpoint: metal
-        \\  required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
-        \\settings:
-        \\  nax: "1"
-        \\
-    ;
-    var r_nax = try recipe.Recipe.parseFromYaml(alloc, nax_recipe_yaml, null);
-    defer r_nax.deinit();
-    try std.testing.expect(!recipe.targetMatches(&r_nax.target, probe.asProbe()));
-
-    // 2. recipeRequestsNax + validateRuntimeNaxExport: refuses truthy settings.nax / env.QPK_SETTING_NAX
-    //    when unobserved, allows falsy values (nax=0), and allows truthy values when observed=true.
-    var settings_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
-    defer settings_on.deinit(alloc);
-    try settings_on.put(alloc, @constCast("nax"), @constCast("1"));
-    try std.testing.expect(runner.recipeRequestsNax(null, &settings_on));
-    try std.testing.expectError(error.UnobservedHardwareFeature, runner.validateRuntimeNaxExport(false, null, &settings_on));
-    try runner.validateRuntimeNaxExport(true, null, &settings_on);
-
-    var settings_off: std.StringArrayHashMapUnmanaged([]u8) = .empty;
-    defer settings_off.deinit(alloc);
-    try settings_off.put(alloc, @constCast("nax"), @constCast("0"));
-    try std.testing.expect(!runner.recipeRequestsNax(null, &settings_off));
-    try runner.validateRuntimeNaxExport(false, null, &settings_off);
-
-    var env_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
-    defer env_on.deinit(alloc);
-    try env_on.put(alloc, @constCast("QPK_SETTING_NAX"), @constCast("1"));
-    try std.testing.expect(runner.recipeRequestsNax(&env_on, null));
-    try std.testing.expectError(error.UnobservedHardwareFeature, runner.validateRuntimeNaxExport(false, &env_on, null));
-    try runner.validateRuntimeNaxExport(true, &env_on, null);
-
-    try std.testing.expect(!runner.recipeRequestsNax(null, null));
-}
-
-test "#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer only when recipe requests NAX" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    const runner = @import("runner.zig");
-
-    const Observers = struct {
-        fn mustNotBeCalled(_: std.mem.Allocator) anyerror!bool {
-            return error.UnexpectedObserverCall;
-        }
-        fn alwaysFalse(_: std.mem.Allocator) anyerror!bool {
-            return false;
-        }
-        fn alwaysTrue(_: std.mem.Allocator) anyerror!bool {
-            return true;
-        }
-    };
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    defer alloc.free(root);
-    const root_z = try alloc.dupeSentinel(u8, root, 0);
-    defer alloc.free(root_z);
-
-    const prev_cwd = try std.process.currentPathAlloc(io, alloc);
-    defer alloc.free(prev_cwd);
-    const prev_cwd_z = try alloc.dupeSentinel(u8, prev_cwd, 0);
-    defer alloc.free(prev_cwd_z);
-
-    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
-    defer _ = std.c.chdir(prev_cwd_z.ptr);
-
-    var m = try manifest.Manifest.parseFromYaml(alloc,
-        \\package:
-        \\  name: nax-gate-runner-test
-        \\  version: 0.1.0
-        \\scripts:
-        \\  dump: 'printf "NAX=%s DEV=%s\n" "${QPK_SETTING_NAX-unset}" "${QPK_DEVICE-unset}" > out.txt'
-        \\
-    );
-    defer m.deinit();
-
-    var base_env = std.process.Environ.Map.init(alloc);
-    defer base_env.deinit();
-    try base_env.put("HOME", root);
-    try base_env.put("QPK_SETTING_NAX", "1");
-
-    // 1. Invariant 3 + lazy observer: inherited QPK_SETTING_NAX=1 with no NAX recipe is stripped
-    //    unconditionally and the observer is NEVER called.
-    {
-        const rc = try runner.runScriptWithOverridesAndObserver(
-            alloc,
-            io,
-            &base_env,
-            .{ .home = .{ .home = root } },
-            &m,
-            "dump",
-            &.{},
-            null,
-            null,
-            null,
-            null,
-            Observers.mustNotBeCalled,
-        );
-        try std.testing.expectEqual(@as(u8, 0), rc);
-        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
-        defer alloc.free(out);
-        try std.testing.expect(std.mem.startsWith(u8, out, "NAX=unset DEV="));
-    }
-
-    // 2. Recipe setting nax: "0" does NOT invoke observer and exports QPK_SETTING_NAX=0.
-    {
-        var settings_off: std.StringArrayHashMapUnmanaged([]u8) = .empty;
-        defer settings_off.deinit(alloc);
-        try settings_off.put(alloc, @constCast("nax"), @constCast("0"));
-        const rc = try runner.runScriptWithOverridesAndObserver(
-            alloc,
-            io,
-            &base_env,
-            .{ .home = .{ .home = root } },
-            &m,
-            "dump",
-            &.{},
-            null,
-            null,
-            null,
-            &settings_off,
-            Observers.mustNotBeCalled,
-        );
-        try std.testing.expectEqual(@as(u8, 0), rc);
-        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
-        defer alloc.free(out);
-        try std.testing.expect(std.mem.startsWith(u8, out, "NAX=0 DEV="));
-    }
-
-    // 3. Recipe setting nax: "1" with observer returning false fails closed with UnobservedHardwareFeature
-    //    and never runs the script.
-    {
-        std.Io.Dir.cwd().deleteFile(io, "out.txt") catch {};
-        var settings_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
-        defer settings_on.deinit(alloc);
-        try settings_on.put(alloc, @constCast("nax"), @constCast("1"));
-        try std.testing.expectError(
-            error.UnobservedHardwareFeature,
-            runner.runScriptWithOverridesAndObserver(
-                alloc,
-                io,
-                &base_env,
-                .{ .home = .{ .home = root } },
-                &m,
-                "dump",
-                &.{},
-                null,
-                null,
-                null,
-                &settings_on,
-                Observers.alwaysFalse,
-            ),
-        );
-        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "out.txt", .{}));
-
-        // 4. Same recipe with observer returning true exports QPK_SETTING_NAX=1 (D2(a)).
-        const rc = try runner.runScriptWithOverridesAndObserver(
-            alloc,
-            io,
-            &base_env,
-            .{ .home = .{ .home = root } },
-            &m,
-            "dump",
-            &.{},
-            null,
-            null,
-            null,
-            &settings_on,
-            Observers.alwaysTrue,
-        );
-        try std.testing.expectEqual(@as(u8, 0), rc);
-        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
-        defer alloc.free(out);
-        try std.testing.expect(std.mem.startsWith(u8, out, "NAX=1 DEV="));
-    }
-
-    // 5. Recipe env.QPK_SETTING_NAX="1" obeys the exact same observer gate.
-    {
-        std.Io.Dir.cwd().deleteFile(io, "out.txt") catch {};
-        var env_on: std.StringArrayHashMapUnmanaged([]u8) = .empty;
-        defer env_on.deinit(alloc);
-        try env_on.put(alloc, @constCast("QPK_SETTING_NAX"), @constCast("1"));
-        try std.testing.expectError(
-            error.UnobservedHardwareFeature,
-            runner.runScriptWithOverridesAndObserver(
-                alloc,
-                io,
-                &base_env,
-                .{ .home = .{ .home = root } },
-                &m,
-                "dump",
-                &.{},
-                null,
-                null,
-                &env_on,
-                null,
-                Observers.alwaysFalse,
-            ),
-        );
-        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "out.txt", .{}));
-
-        const rc = try runner.runScriptWithOverridesAndObserver(
-            alloc,
-            io,
-            &base_env,
-            .{ .home = .{ .home = root } },
-            &m,
-            "dump",
-            &.{},
-            null,
-            null,
-            &env_on,
-            null,
-            Observers.alwaysTrue,
-        );
-        try std.testing.expectEqual(@as(u8, 0), rc);
-        const out = try std.Io.Dir.cwd().readFileAlloc(io, "out.txt", alloc, .limited(4096));
-        defer alloc.free(out);
-        try std.testing.expect(std.mem.startsWith(u8, out, "NAX=1 DEV="));
-    }
-}
-
-test "#348: loadFromFileWithDigest hashes exact parsed bytes and prepareWithRecipeDigests never reopens recipe" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    const resolution = @import("resolution.zig");
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const text =
-        \\recipe:
-        \\  name: single-open
-        \\target:
-        \\  endpoint: cpu
-        \\
-    ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "r.yaml", .data = text });
-    const r_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/r.yaml", .{&tmp.sub_path});
-    defer alloc.free(r_path);
-
-    var loaded = try recipe.Recipe.loadFromFileWithDigest(alloc, io, r_path);
-    defer loaded.recipe.deinit();
-    const expected_hex = fsopen.sha256BytesHex(text);
-    try std.testing.expectEqualSlices(u8, &expected_hex, &loaded.sha256);
-
-    // Delete the recipe file on disk; resolution.prepareWithRecipeDigests must still succeed
-    // using the exact parsed bytes' digest with zero second open (#348).
-    try tmp.dir.deleteFile(io, "r.yaml");
-
-    var m = try manifest.Manifest.parseFromYaml(alloc,
-        \\package:
-        \\  name: single-open-app
-        \\  version: 0.1.0
-        \\
-    );
-    defer m.deinit();
-
-    const got = try resolution.prepareWithRecipeDigests(&m, &.{loaded.sha256}, &.{});
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update(&expected_hex);
-    var expected_digest: [32]u8 = undefined;
-    h.final(&expected_digest);
-    try std.testing.expectEqualSlices(u8, &expected_digest, &got);
-}
-
 test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver listing helpers, and v3 suffix check" {
     const alloc = std.testing.allocator;
 
-    // Decision 10: manifest, recipe, and adapter all refuse version + rev (or tag) at parse time.
+    // Decision 10: manifest and adapter refuse version + rev (or tag) at parse time.
     try std.testing.expectError(
         error.ConflictingRevision,
         manifest.Manifest.parseFromYaml(alloc,
@@ -8029,22 +7129,6 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
     );
     try std.testing.expectError(
         error.ConflictingRevision,
-        recipe.Recipe.parseFromYaml(alloc,
-            \\name: bad-rev
-            \\match:
-            \\  os: macos
-            \\overrides:
-            \\  libs:
-            \\    x:
-            \\      source: github
-            \\      repo: o/x
-            \\      version: "^1.0"
-            \\      rev: main
-            \\
-        , null),
-    );
-    try std.testing.expectError(
-        error.ConflictingRevision,
         adapter.AdapterOverlay.parseFromYaml(alloc,
             \\kind: cmake
             \\extra_deps:
@@ -8056,7 +7140,7 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
             \\
         ),
     );
-    // Shorthand `@ref` combined with explicit `version` or `rev` must fail across adapter, manifest, and recipe.
+    // Shorthand `@ref` combined with explicit `version` or `rev` must fail across adapter and manifest.
     try std.testing.expectError(
         error.ConflictingRevision,
         adapter.AdapterOverlay.parseFromYaml(alloc,
@@ -8091,22 +7175,8 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
             \\
         ),
     );
-    try std.testing.expectError(
-        error.ConflictingRevision,
-        recipe.Recipe.parseFromYaml(alloc,
-            \\name: bad-shorthand-rev
-            \\match:
-            \\  os: macos
-            \\overrides:
-            \\  libs:
-            \\    x:
-            \\      source: "github:o/x@v1.0.0"
-            \\      rev: v1.3.0
-            \\
-        , null),
-    );
     // Shorthand without `@ref` fills a default rev (`ref_from_default = true`), so explicit
-    // `version` or `rev` replaces the default across adapter `extra_deps` and recipe overrides.
+    // `version` or `rev` replaces the default across adapter `extra_deps`.
     {
         var ao_ver = try adapter.AdapterOverlay.parseFromYaml(alloc,
             \\kind: cmake
@@ -8137,42 +7207,6 @@ test "slot-identity PR2: Decision 10 version+rev/tag parse refusals, semver list
         try std.testing.expectEqualStrings("o/x", ed_rev.repo.?);
         try std.testing.expect(ed_rev.version == null);
         try std.testing.expectEqualStrings("v1.3.0", ed_rev.rev.?);
-
-        var rec_ver = try recipe.Recipe.parseFromYaml(alloc,
-            \\name: shorthand-default-ver
-            \\match:
-            \\  os: macos
-            \\overrides:
-            \\  libs:
-            \\    x:
-            \\      source: "github:o/x"
-            \\      version: "^1.0"
-            \\
-        , null);
-        defer rec_ver.deinit();
-        try std.testing.expectEqual(@as(usize, 1), rec_ver.overrides.items.len);
-        const ov_ver = &rec_ver.overrides.items[0];
-        try std.testing.expectEqualStrings("o/x", ov_ver.repo.?);
-        try std.testing.expectEqualStrings("^1.0", ov_ver.version.?);
-        try std.testing.expect(ov_ver.rev == null);
-
-        var rec_rev = try recipe.Recipe.parseFromYaml(alloc,
-            \\name: shorthand-default-rev
-            \\match:
-            \\  os: macos
-            \\overrides:
-            \\  libs:
-            \\    x:
-            \\      source: "github:o/x"
-            \\      rev: v1.3.0
-            \\
-        , null);
-        defer rec_rev.deinit();
-        try std.testing.expectEqual(@as(usize, 1), rec_rev.overrides.items.len);
-        const ov_rev = &rec_rev.overrides.items[0];
-        try std.testing.expectEqualStrings("o/x", ov_rev.repo.?);
-        try std.testing.expect(ov_rev.version == null);
-        try std.testing.expectEqualStrings("v1.3.0", ov_rev.rev.?);
     }
     // hf:// shorthand without @ref fills default rev (`ref_from_default = true`), so explicit
     // `version:` is accepted (clearing default rev), while `hf://org/model@main` + `version:`
@@ -8467,7 +7501,7 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
     defer dummy_sec.deinit(alloc);
     try std.testing.expectError(
         error.LegacyLockfile,
-        resolution.preflight(io, &lf, &dummy_sec, &m, "metal", &dummy_prof, "0000000000000000000000000000000000000000000000000000000000000000".*, false, &.{}),
+        resolution.preflight(io, &lf, &dummy_sec, &m, "metal", &dummy_prof, "0000000000000000000000000000000000000000000000000000000000000000".*, false),
     );
 
     // Resolution (`qpk lock`) migrates v2 -> v4 and preserves the full-SHA hf pin.
@@ -8950,7 +7984,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
     try env.put("HOME", qpk_home);
-    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .quickpack_home = qpk_home } }, &consumer_m, "dump", &.{}, "metal", "apple-m4", null, null);
+    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .quickpack_home = qpk_home } }, &consumer_m, "dump", &.{}, "metal", "apple-m4");
     try std.testing.expectEqual(@as(u8, 0), rc);
 
     const dump = try std.Io.Dir.cwd().readFileAlloc(io, "dump.env", alloc, .limited(256 * 1024));
@@ -9060,7 +8094,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
     try env.put("HOME", qpk_home);
-    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .quickpack_home = qpk_home } }, &consumer_m, "dump", &.{}, "metal", "apple-m4", null, null);
+    const rc = try runner.runScriptWithOverrides(alloc, io, &env, .{ .home = .{ .quickpack_home = qpk_home } }, &consumer_m, "dump", &.{}, "metal", "apple-m4");
     try std.testing.expectEqual(@as(u8, 0), rc);
 
     const dump = try std.Io.Dir.cwd().readFileAlloc(io, "dump.env", alloc, .limited(256 * 1024));
@@ -9119,7 +8153,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     });
     try std.testing.expectError(
         error.LegacyLockfile,
-        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null),
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target),
     );
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
 
@@ -9130,7 +8164,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     });
     try std.testing.expectError(
         error.LegacyLockfile,
-        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null),
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target),
     );
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
 
@@ -9141,14 +8175,14 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     });
     try std.testing.expectError(
         error.LegacyLockfile,
-        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null),
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target),
     );
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
 
     // 4. Green control: valid empty v4 lockfile section with matching resolution fingerprint runs cleanly.
     var empty_v4 = manifest.Lockfile.init(alloc);
     defer empty_v4.deinit();
-    const inputs = try resolution.prepareWithRecipeDigests(&m, &.{}, &.{});
+    const inputs = try resolution.prepare(&m);
     const sec_key = try manifest.formatSectionKeyAlloc(
         alloc,
         target.endpoint,
@@ -9170,7 +8204,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     defer alloc.free(v4_yaml);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.LOCK_FILE, .data = v4_yaml });
     {
-        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null);
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target);
         try std.testing.expectEqual(@as(u8, 0), rc);
         const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
         defer alloc.free(out);
@@ -9184,7 +8218,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
         .data = "version: 4\nsections: {}\n",
     });
     {
-        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target, &.{}, &.{}, null, null);
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target);
         try std.testing.expectEqual(@as(u8, 0), rc);
         const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
         defer alloc.free(out);
@@ -9571,7 +8605,7 @@ test "S2a (#822): dep target: filter, attested origin enforcement, transitive ta
     try std.testing.expectEqual(@as(usize, 1), sec_a.attested_features.items.len);
     try std.testing.expectEqualStrings("nax_int8", sec_a.attested_features.items[0]);
     try std.testing.expectEqual(@as(usize, 2), sec_a.provided_backends.items.len);
-    const empty_recipes = try resolution.prepareWithRecipeDigests(&m, &.{}, &.{});
+    const empty_recipes = try resolution.prepare(&m);
     sec_a.resolution = try sec_a.fingerprint(alloc, &m, false, empty_recipes);
 
     // Refresh on non-NAX Mac (Section B) -> installs ONLY common + parent, preserves Section A verbatim!
@@ -9610,11 +8644,11 @@ test "S2a (#822): dep target: filter, attested origin enforcement, transitive ta
     try std.testing.expectEqualStrings("metal", pb_union[1]);
 
     // Check fingerprint on NAX Mac, non-NAX Mac, and spoofed profile (spoof resolves to non-NAX section!).
-    const fm_nax = try resolution.checkFingerprintWithRecipeDigests(&lf_rt, &m, "metal", &prof_nax, false, &.{}, &.{}, "qpk verify");
+    const fm_nax = try resolution.checkFingerprint(&lf_rt, &m, "metal", &prof_nax, false, "qpk verify");
     try std.testing.expectEqual(@as(usize, 4), fm_nax.section.entries.items.len);
-    const fm_m2 = try resolution.checkFingerprintWithRecipeDigests(&lf_rt, &m, "metal", &prof_m2, false, &.{}, &.{}, "qpk verify");
+    const fm_m2 = try resolution.checkFingerprint(&lf_rt, &m, "metal", &prof_m2, false, "qpk verify");
     try std.testing.expectEqual(@as(usize, 2), fm_m2.section.entries.items.len);
-    const fm_spoof = try resolution.checkFingerprintWithRecipeDigests(&lf_rt, &m, "metal", &prof_spoof, false, &.{}, &.{}, "qpk verify");
+    const fm_spoof = try resolution.checkFingerprint(&lf_rt, &m, "metal", &prof_spoof, false, "qpk verify");
     try std.testing.expectEqualStrings("metal/macos/arm64", fm_spoof.section.key);
 
     // 4. Editing a target: predicate in quickpack.yaml triggers ResolutionDrift!
@@ -9649,7 +8683,7 @@ test "S2a (#822): dep target: filter, attested origin enforcement, transitive ta
     defer m_edited.deinit();
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprintWithRecipeDigests(&lf_rt, &m_edited, "metal", &prof_nax, false, &.{}, &.{}, "qpk verify"),
+        resolution.checkFingerprint(&lf_rt, &m_edited, "metal", &prof_nax, false, "qpk verify"),
     );
 
     // 5. Legacy v3 lockfile fails closed with LegacyLockfile.
@@ -9658,7 +8692,7 @@ test "S2a (#822): dep target: filter, attested origin enforcement, transitive ta
     try std.testing.expectEqual(@as(?u8, 3), lf_v3.legacy_version);
     try std.testing.expectError(
         error.LegacyLockfile,
-        resolution.checkFingerprintWithRecipeDigests(&lf_v3, &m, "metal", &prof_nax, false, &.{}, &.{}, "qpk verify"),
+        resolution.checkFingerprint(&lf_v3, &m, "metal", &prof_nax, false, "qpk verify"),
     );
 
     // 6. Build permit qpk-build-v3 binds section_key + identity (changing either invalidates permit).
@@ -9682,7 +8716,7 @@ test "S2a (#822): dep target: filter, attested origin enforcement, transitive ta
     defer prof_m2_host_b.deinit(alloc);
     if (prof_m2_host_b.device_id.len > 0) alloc.free(prof_m2_host_b.device_id);
     prof_m2_host_b.device_id = try alloc.dupe(u8, "other-workstation-hostname");
-    const fm_m2_host_b = try resolution.checkFingerprintWithRecipeDigests(&lf_rt, &m, "metal", &prof_m2_host_b, false, &.{}, &.{}, "qpk verify");
+    const fm_m2_host_b = try resolution.checkFingerprint(&lf_rt, &m, "metal", &prof_m2_host_b, false, "qpk verify");
     try std.testing.expectEqualStrings(fm_m2.section.key, fm_m2_host_b.section.key);
     try std.testing.expectEqualStrings(&fm_m2.expected, &fm_m2_host_b.expected);
 
