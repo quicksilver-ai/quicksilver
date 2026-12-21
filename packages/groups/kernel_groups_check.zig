@@ -2091,6 +2091,36 @@ test "kernel-groups-check: R2b rejects metal_units math mode drift and R3 reject
         );
     }
 
+    // 2b. R2b dual-mode (#723): `{precise, fast}` and `{mlx_safe, fast}` pass;
+    // `{precise, mlx_safe}`, `{fast, precise}`, and `{precise, fast, fast}` fail MetalUnitMathModeMismatch.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try seedValidFixtureTree(a, tmp.dir.handle);
+        const ok_dual_mu = [_]MetalUnitSpec{
+            .{ .name = "qs_llm_core.qk.hpp", .modes = &.{ "precise", "fast" } },
+            .{ .name = "qs_llm_trans.qk.hpp", .modes = &.{ "mlx_safe", "fast" } },
+            .{ .name = "qs_formats_decode.qk.hpp", .modes = &.{"precise"} },
+            .{ .name = "qs_smoke_kernel.qk.hpp", .modes = &.{"precise"} },
+        };
+        try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &ok_dual_mu, FIXTURE_ALLOWLIST);
+
+        const bad_secondary_modes = [_][]const []const u8{
+            &.{ "precise", "mlx_safe" },
+            &.{ "fast", "precise" },
+            &.{ "precise", "fast", "fast" },
+        };
+        for (bad_secondary_modes) |modes| {
+            const bad_mu = [_]MetalUnitSpec{
+                .{ .name = "qs_llm_core.qk.hpp", .modes = modes },
+            };
+            try std.testing.expectError(
+                error.MetalUnitMathModeMismatch,
+                runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &bad_mu, FIXTURE_ALLOWLIST),
+            );
+        }
+    }
+
     // 3. R3: `quickpack.yaml` endpoints differ from union of unit backends (e.g. manifest has all 4, yaml has metal only).
     {
         var tmp = std.testing.tmpDir(.{});
