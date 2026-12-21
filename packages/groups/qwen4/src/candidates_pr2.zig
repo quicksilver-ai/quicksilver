@@ -22,13 +22,14 @@ pub const Fus2Pr2OwnershipEntry = struct {
     owner: KernelOwner,
 };
 
-// Comptime single-owner table for all 16 served shapes (32 parity pairs) across the 6 PR 2 rows.
+// Comptime single-owner table for all 20 shapes (40 parity pairs) across the 6 PR 2 rows.
 // Any shape whose 3-run A B B A median on Apple Silicon falls below 0.99 moves to `.bespoke`
 // with zero runtime fallback.
 pub const FUS2_PR2_OWNERSHIP = [_]Fus2Pr2OwnershipEntry{
-    // MOE-19 (2 shapes)
+    // MOE-19 (3 shapes)
     .{ .row = "MOE-19", .shape_tag = "gate_up", .owner = .fused_dag },
     .{ .row = "MOE-19", .shape_tag = "down", .owner = .fused_dag },
+    .{ .row = "MOE-19", .shape_tag = "tail", .owner = .fused_dag },
     // HEAD-04 (2 shapes)
     .{ .row = "HEAD-04", .shape_tag = "q2_g64", .owner = .fused_dag },
     .{ .row = "HEAD-04", .shape_tag = "q4_g64", .owner = .fused_dag },
@@ -36,22 +37,26 @@ pub const FUS2_PR2_OWNERSHIP = [_]Fus2Pr2OwnershipEntry{
     .{ .row = "KIT-02", .shape_tag = "T1", .owner = .fused_dag },
     .{ .row = "KIT-02", .shape_tag = "T8", .owner = .fused_dag },
     .{ .row = "KIT-02", .shape_tag = "T16", .owner = .fused_dag },
-    // SMP-05 (4 shapes; bf16_W1_M0 stays bespoke after 3-run A B B A median 0.9883 on wide)
+    // SMP-05 (5 shapes; bf16_W1_M0 stays bespoke after 3-run A B B A median 0.9883 on wide)
     .{ .row = "SMP-05", .shape_tag = "bf16_W1_M0", .owner = .bespoke },
     .{ .row = "SMP-05", .shape_tag = "bf16_W8_M1", .owner = .fused_dag },
     .{ .row = "SMP-05", .shape_tag = "f32_W1_M0", .owner = .fused_dag },
     .{ .row = "SMP-05", .shape_tag = "f32_W8_M1", .owner = .fused_dag },
-    // SMP-06 (2 shapes)
+    .{ .row = "SMP-05", .shape_tag = "bf16_B2_W8_M1", .owner = .fused_dag },
+    // SMP-06 (3 shapes)
     .{ .row = "SMP-06", .shape_tag = "W1_D0", .owner = .fused_dag },
     .{ .row = "SMP-06", .shape_tag = "W8_D1", .owner = .fused_dag },
-    // SMP-07 (3 shapes)
+    .{ .row = "SMP-06", .shape_tag = "B2_W8_D1", .owner = .fused_dag },
+    // SMP-07 (4 shapes)
     .{ .row = "SMP-07", .shape_tag = "bf16_W1_M0", .owner = .fused_dag },
     .{ .row = "SMP-07", .shape_tag = "bf16_W8_M1", .owner = .fused_dag },
     .{ .row = "SMP-07", .shape_tag = "f32_W8_M1", .owner = .fused_dag },
+    .{ .row = "SMP-07", .shape_tag = "bf16_B2_W8_M1", .owner = .fused_dag },
 };
 
 pub fn fus2Pr2Owner(comptime row: []const u8, comptime shape_tag: []const u8) KernelOwner {
     return comptime blk: {
+        @setEvalBranchQuota(10_000);
         for (FUS2_PR2_OWNERSHIP) |e| {
             if (std.mem.eql(u8, e.row, row) and std.mem.eql(u8, e.shape_tag, shape_tag)) {
                 break :blk e.owner;
@@ -62,7 +67,7 @@ pub fn fus2Pr2Owner(comptime row: []const u8, comptime shape_tag: []const u8) Ke
 }
 
 comptime {
-    if (FUS2_PR2_OWNERSHIP.len != 16) @compileError("FUS2_PR2_OWNERSHIP must cover all 16 served shapes");
+    if (FUS2_PR2_OWNERSHIP.len != 20) @compileError("FUS2_PR2_OWNERSHIP must cover all 20 shapes");
     for (FUS2_PR2_OWNERSHIP, 0..) |a, i| {
         for (FUS2_PR2_OWNERSHIP[i + 1 ..]) |b| {
             if (std.mem.eql(u8, a.row, b.row) and std.mem.eql(u8, a.shape_tag, b.shape_tag)) {
@@ -466,7 +471,7 @@ pub fn launchDagSmp07(
     try enc.dispatchThreadgroups(.{ shards, rows, 1 }, .{ 256, 1, 1 });
 }
 
-test "qwen4_fus_unit: FUS2_PR2_OWNERSHIP partitions all 16 served shapes cleanly" {
+test "qwen4_fus_unit: FUS2_PR2_OWNERSHIP partitions all 20 shapes cleanly" {
     var fused: usize = 0;
     var bespoke: usize = 0;
     for (FUS2_PR2_OWNERSHIP) |e| {
@@ -475,7 +480,7 @@ test "qwen4_fus_unit: FUS2_PR2_OWNERSHIP partitions all 16 served shapes cleanly
             .bespoke => bespoke += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 15), fused);
+    try std.testing.expectEqual(@as(usize, 19), fused);
     try std.testing.expectEqual(@as(usize, 1), bespoke);
     try std.testing.expectEqual(KernelOwner.bespoke, fus2Pr2Owner("SMP-05", "bf16_W1_M0"));
 }
