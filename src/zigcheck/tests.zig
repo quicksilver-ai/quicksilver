@@ -3723,8 +3723,11 @@ test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2
         "var std = @import(\"std\");\npub fn f() void { _ = std.mem.eql(u8, \"a\", \"b\"); }\n",
         "const std = @import(\"std\");\npub fn f(std: anytype) void { _ = std; }\n",
         "pub fn f(std: anytype) void { _ = std; }\n",
+        "pub fn f(std: anytype) void { _ = std.mem.eql(u8, \"a\", \"b\"); }\n",
         "const std = @import(\"std\");\npub fn f(opt: ?u8) void { if (opt) |std| { _ = std; } }\n",
         "pub fn f(opt: ?u8) void { if (opt) |std| { _ = std; } }\n",
+        "pub fn f(opt: ?u8) void { if (opt) |std| { _ = std.mem.eql(u8, \"a\", \"b\"); } }\n",
+        "const std = @import(\"other.zig\");\npub fn f() void { _ = std.mem.eql(u8, \"a\", \"b\"); }\n",
         "pub fn f() void { const std = @import(\"std\"); _ = std.mem.eql(u8, \"a\", \"b\"); }\n",
         "const std = @import(\"std\");\npub fn f() void { _ = @import(\"std\").posix.open(\"a\", .{}, 0); }\n",
         "const std = @import(\"std\");\npub fn f() void { const s = std; _ = s; }\n",
@@ -3883,6 +3886,22 @@ test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2
                 .reason = "test type row",
                 .remover = "none: test",
             },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "typedStructFieldVal" },
+                .name = "std.Io.net.IpAddress",
+                .count = 2,
+                .allow_type = true,
+                .reason = "test typed struct-init field value must stay value, not type_pos",
+                .remover = "none: test",
+            },
+            .{
+                .site = .{ .path = "src/b2_test.zig", .decl = "typedArrayElemVal" },
+                .name = "std.c.mkdir",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test typed array-init element value must stay value, not type_pos",
+                .remover = "none: test",
+            },
         };
         var fsn_b2 = fsn_live;
         fsn_b2.allow = &b2_allows;
@@ -3896,6 +3915,8 @@ test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2
             "const std = @import(\"std\");\npub fn arrayElemVal() void { _ = .{ std.c.mkdir }; }\n",
             "const std = @import(\"std\");\npub fn dirParamNoType(d: std.Io.Dir) void { _ = d; }\n",
             "const std = @import(\"std\");\npub const ipBind = std.Io.net.IpAddress;\n",
+            "const std = @import(\"std\");\npub fn typedStructFieldVal() void { _ = std.Io.net.IpAddress{ .ip4 = std.Io.net.IpAddress }; }\n",
+            "const std = @import(\"std\");\npub fn typedArrayElemVal() void { _ = [_]u32{ std.c.mkdir }; }\n",
         };
         for (b2_bad_cases) |src| {
             try expectCleanParse(a, src);
