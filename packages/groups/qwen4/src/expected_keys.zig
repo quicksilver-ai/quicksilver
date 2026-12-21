@@ -20,6 +20,8 @@ pub const EXPECTED_ROW_KEYS = [_]RowKeySet{
         "EPI-01/M16_H16_S9856_wide",
         "EPI-01/M32_H16_S9856_norm",
         "EPI-01/M32_H16_S9856_wide",
+        "EPI-01/M5_H12_S6400_norm",
+        "EPI-01/M5_H12_S6400_wide",
     } },
     .{ .id = "LIN-01", .keys = &.{
         "LIN-01/rotate_M1_K1024_norm",
@@ -86,6 +88,8 @@ pub const EXPECTED_ROW_KEYS = [_]RowKeySet{
         "LIN-03/oproj_M16_N2048_K4096_bn32_ks4_wide",
         "LIN-03/oproj_M32_N2048_K4096_bn32_ks4_norm",
         "LIN-03/oproj_M32_N2048_K4096_bn32_ks4_wide",
+        "LIN-03/tail_M19_N300_K512_bn32_ks4_norm",
+        "LIN-03/tail_M19_N300_K512_bn32_ks4_wide",
     } },
     .{ .id = "MOE-02", .keys = &.{
         "MOE-02/topk_M1_E256_norm",
@@ -118,8 +122,10 @@ pub const EXPECTED_ROW_KEYS = [_]RowKeySet{
     .{ .id = "MOE-15", .keys = &.{
         "MOE-15/s1_M4_N1024_K2048_gf1_r2_i2_norm",
         "MOE-15/s1_M16_N1024_K2048_gf1_r2_i2_norm",
+        "MOE-15/s1_hot_M16_N1024_K2048_gf1_r2_i2_norm",
         "MOE-15/s1_M4_N1024_K2048_gf1_r2_i2_wide",
         "MOE-15/s1_M16_N1024_K2048_gf1_r2_i2_wide",
+        "MOE-15/s1_hot_M16_N1024_K2048_gf1_r2_i2_wide",
         "MOE-15/s2_M4_N2048_K512_gf1_r2_i2_norm",
         "MOE-15/s2_M16_N2048_K512_gf1_r2_i2_norm",
         "MOE-15/s2_M4_N2048_K512_gf1_r2_i2_wide",
@@ -130,6 +136,8 @@ pub const EXPECTED_ROW_KEYS = [_]RowKeySet{
         "MOE-19/gate_up_E256_N1024_K2048_v4_3_wide",
         "MOE-19/down_E256_N2048_K512_v4_3_norm",
         "MOE-19/down_E256_N2048_K512_v4_3_wide",
+        "MOE-19/tail_E5_N131_K256_v4_3_norm",
+        "MOE-19/tail_E5_N131_K256_v4_3_wide",
     } },
     .{ .id = "ATT-02", .keys = &.{
         "ATT-02/posarr_Q1_norm",
@@ -148,6 +156,8 @@ pub const EXPECTED_ROW_KEYS = [_]RowKeySet{
         "ATT-04/B512_D128_wide",
         "ATT-04/B2048_D128_norm",
         "ATT-04/B2048_D128_wide",
+        "ATT-04/B67_D128_norm",
+        "ATT-04/B67_D128_wide",
     } },
     .{ .id = "ATT-17", .keys = &.{
         "ATT-17/L8_R4_D128_norm",
@@ -178,12 +188,16 @@ pub const EXPECTED_ROW_KEYS = [_]RowKeySet{
         "SMP-05/f32_W1_M0_wide",
         "SMP-05/f32_W8_M1_norm",
         "SMP-05/f32_W8_M1_wide",
+        "SMP-05/bf16_B2_W8_M1_norm",
+        "SMP-05/bf16_B2_W8_M1_wide",
     } },
     .{ .id = "SMP-06", .keys = &.{
         "SMP-06/W1_D0_norm",
         "SMP-06/W1_D0_wide",
         "SMP-06/W8_D1_norm",
         "SMP-06/W8_D1_wide",
+        "SMP-06/B2_W8_D1_norm",
+        "SMP-06/B2_W8_D1_wide",
     } },
     .{ .id = "SMP-07", .keys = &.{
         "SMP-07/bf16_W1_M0_norm",
@@ -192,6 +206,8 @@ pub const EXPECTED_ROW_KEYS = [_]RowKeySet{
         "SMP-07/bf16_W8_M1_wide",
         "SMP-07/f32_W8_M1_norm",
         "SMP-07/f32_W8_M1_wide",
+        "SMP-07/bf16_B2_W8_M1_norm",
+        "SMP-07/bf16_B2_W8_M1_wide",
     } },
     .{ .id = "DRF-04", .keys = &.{
         "DRF-04/B1_I6144_norm",

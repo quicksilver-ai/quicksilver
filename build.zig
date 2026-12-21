@@ -1474,6 +1474,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
             .{ .name = "quickgroup_fusion_msl", .module = core.quickgroup_fusion_msl },
         },

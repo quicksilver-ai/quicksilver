@@ -3096,3 +3096,58 @@ test "gpu: #667 qs_elem_slice3b tile (general u8/u16/u64 + vec16) padded/strided
         }
     }
 }
+
+test "gpu: ops.elemwiseBf16 v8 tail and scalar parity (#856 PD5)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0251 });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
+
+    // `N_v8 = 37` (`37 % 8 == 5`) hits both the v8 main loop and the `< 8` tail loop
+    // (`qs_ops_layout.qk.hpp:91-101`, P251); `N_sc = 5` hits the scalar kernel (`metal_scalar`).
+    const d = try case.dims(.{ .N_v8 = 37, .N_sc = 5 });
+    inline for (.{
+        .{ .tag = "v8", .N = d.N_v8, .route = qs.ops.ElemwiseBf16Route.metal_v8 },
+        .{ .tag = "sc", .N = d.N_sc, .route = qs.ops.ElemwiseBf16Route.metal_scalar },
+    }) |sh| {
+        const n_u: usize = @intCast(sh.N);
+        const a = try case.input("a_" ++ sh.tag, .bfloat16, &.{sh.N}, .{ .layout = LS.fromContract(qs.ops.elemwise_bf16_contract, .a, sh.route) });
+        const b = try case.input("b_" ++ sh.tag, .bfloat16, &.{sh.N}, .{ .layout = LS.fromContract(qs.ops.elemwise_bf16_contract, .b, sh.route) });
+        const o_add = try case.output("add_" ++ sh.tag, .bfloat16, &.{sh.N}, .{ .layout = LS.fromContract(qs.ops.elemwise_bf16_contract, .out, sh.route) });
+        const o_mul = try case.output("mul_" ++ sh.tag, .bfloat16, &.{sh.N}, .{ .layout = LS.fromContract(qs.ops.elemwise_bf16_contract, .out, sh.route) });
+        const o_silu = try case.output("silu_" ++ sh.tag, .bfloat16, &.{sh.N}, .{ .layout = LS.fromContract(qs.ops.elemwise_bf16_contract, .out, sh.route) });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, a.tensor, b.tensor, o_add.tensor, .add);
+        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, a.tensor, b.tensor, o_mul.tensor, .mul);
+        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &enc, a.tensor, b.tensor, o_silu.tensor, .silu_mul);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const as = try a.logical(u16);
+        const bs = try b.logical(u16);
+        const want_add = try std.testing.allocator.alloc(u16, n_u);
+        defer std.testing.allocator.free(want_add);
+        const want_mul = try std.testing.allocator.alloc(u16, n_u);
+        defer std.testing.allocator.free(want_mul);
+        const want_silu = try std.testing.allocator.alloc(u16, n_u);
+        defer std.testing.allocator.free(want_silu);
+        for (0..n_u) |i| {
+            const fa = qs.bf16ToF32(as[i]);
+            const fb = qs.bf16ToF32(bs[i]);
+            want_add[i] = qs.f32ToBf16(fa + fb);
+            want_mul[i] = qs.f32ToBf16(fa * fb);
+            const sig: f32 = if (fa < -80.0) 0.0 else if (fa >= 0.0) 1.0 / (1.0 + @exp(-fa)) else blk: {
+                const e = @exp(fa);
+                break :blk e / (1.0 + e);
+            };
+            want_silu[i] = qs.f32ToBf16((if (fa < -80.0) 0.0 else fa * sig) * fb);
+        }
+        try o_add.expectEqual(u16, want_add);
+        try o_mul.expectEqual(u16, want_mul);
+        try o_silu.expectUlp(u16, want_silu, 1);
+    }
+    try case.finish();
+}

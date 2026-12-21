@@ -25,6 +25,15 @@ fn stringsMatchSpec(spec: root.StringsMatchOnlyInOwners, decoded: []const u8) bo
             if (std.mem.eql(u8, decoded, want)) return true;
         }
     }
+    for (spec.prefixes) |pre| {
+        if (decoded.len < pre.len) continue;
+        const head = decoded[0..pre.len];
+        if (spec.ignore_case) {
+            if (std.ascii.eqlIgnoreCase(head, pre)) return true;
+        } else {
+            if (std.mem.eql(u8, head, pre)) return true;
+        }
+    }
     for (spec.suffixes) |suf| {
         if (decoded.len < suf.len) continue;
         const tail = decoded[decoded.len - suf.len ..];
@@ -35,6 +44,50 @@ fn stringsMatchSpec(spec: root.StringsMatchOnlyInOwners, decoded: []const u8) bo
         }
     }
     return false;
+}
+
+/// Returns true iff `tok` (e.g. `page_size_min` inside `std.heap.page_size_min`) is used strictly
+/// inside an `align(...)` specifier or a `.fromByteUnits(...)` / `Alignment.fromByteUnits(...)` call.
+fn isInAlignOrFromByteUnits(tree: *const Ast, pm: *const ast.ParentMap, tok: Ast.TokenIndex) bool {
+    var cur = pm.tok_node[tok].unwrap() orelse return false;
+    while (true) {
+        const parent = pm.parents[@intFromEnum(cur)].unwrap() orelse return false;
+        switch (tree.nodeTag(parent)) {
+            .field_access, .grouped_expression => {
+                cur = parent;
+                continue;
+            },
+            .ptr_type_aligned, .ptr_type, .ptr_type_sentinel, .ptr_type_bit_range => {
+                const pt = tree.fullPtrType(parent) orelse return false;
+                return pt.ast.align_node.unwrap() == cur;
+            },
+            .aligned_var_decl, .global_var_decl, .local_var_decl => {
+                const vd = tree.fullVarDecl(parent) orelse return false;
+                return vd.ast.align_node.unwrap() == cur;
+            },
+            .container_field_align, .container_field => {
+                const cf = tree.fullContainerField(parent) orelse return false;
+                return cf.ast.align_expr.unwrap() == cur;
+            },
+            .fn_proto, .fn_proto_one, .fn_proto_multi => {
+                var fbuf: [1]Ast.Node.Index = undefined;
+                const fp = tree.fullFnProto(&fbuf, parent) orelse return false;
+                return fp.ast.align_expr.unwrap() == cur;
+            },
+            .call_one, .call_one_comma, .call, .call_comma => {
+                var cbuf: [1]Ast.Node.Index = undefined;
+                const call = tree.fullCall(&cbuf, parent) orelse return false;
+                if (call.ast.params.len != 1 or call.ast.params[0] != cur) return false;
+                const callee = call.ast.fn_expr;
+                return switch (tree.nodeTag(callee)) {
+                    .enum_literal => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(callee)), "fromByteUnits"),
+                    .field_access => std.mem.eql(u8, tree.tokenSlice(tree.nodeData(callee).node_and_token[1]), "fromByteUnits"),
+                    else => false,
+                };
+            },
+            else => return false,
+        }
+    }
 }
 
 fn ruleTargetDecls(rule: root.Rule) []const []const u8 {
@@ -851,7 +904,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
+                            .names_only_in_owners, .align_only_names, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
                         }
                     }
                 }
@@ -919,7 +972,7 @@ const Walker = struct {
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
                                     }
                                 },
-                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
+                                .no_builtin, .no_embed_suffixes, .names_only_in_owners, .align_only_names, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
                             }
                         }
                     }
@@ -958,6 +1011,19 @@ const Walker = struct {
                             const msg = try std.fmt.allocPrint(self.allocator, "forbidden name '{s}' outside owner", .{nt.name});
                             defer self.allocator.free(msg);
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
+                        }
+                    },
+                    .align_only_names => |names| {
+                        if (listContains(names, nt.name)) {
+                            if (!isInAlignOrFromByteUnits(self.tree, pm_opt.?, nt.tok)) {
+                                const msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "forbidden non-alignment use of '{s}' (allowed only in align(...) or .fromByteUnits(...))",
+                                    .{nt.name},
+                                );
+                                defer self.allocator.free(msg);
+                                try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
+                            }
                         }
                     },
                     .no_binop_on_field => |spec| {
@@ -4062,6 +4128,10 @@ pub fn checkBytes(
         switch (row.rule) {
             .no_builtin, .no_embed_suffixes => has_builtin_rule = true,
             .names_only_in_owners => has_name_rule = true,
+            .align_only_names => {
+                has_name_rule = true;
+                has_position_rule = true;
+            },
             .forbid_names_in_decls => {
                 has_name_rule = true;
                 has_decl_owners = true;

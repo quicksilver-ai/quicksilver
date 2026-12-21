@@ -777,7 +777,7 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
         \\- **Unsigned integer**: ASCII decimal digits only, within `[min, max]` (no trimming, no clamping, no overflow). Used only by `QUICKSILVER_WARM_POOL_MB` (MiB, `0`..`4294967295`).
         \\- **Enum**: exact lowercase token from the documented set.
         \\- **Path / string / formula**: any non-empty string. `libquicksilver` also validates `QPK_SETTING_CUDA_RMS_THREADS` as a chip-independent RMS thread formula on the first configuration load.
-        \\- Malformed non-empty values fail closed. `libquicksilver` returns `Error.InvalidEnvValue` with a diagnostic naming the variable; `qpk`, `qsrv`, and `quickdevice` print the variable name and expected grammar, then exit with status 2. Path values that pass `qsenv` parsing can still fail at use (for example `ConflictingDeviceProfile` or `InvalidEndpoint`).
+        \\- Malformed non-empty values fail closed. `libquicksilver` returns `Error.InvalidEnvValue` with a diagnostic naming the variable; `qpk`, `qsrv`, and `quickdevice` print the variable name and expected grammar, then exit with status 2. Path values that pass `qsenv` parsing can still fail at use (for example `ProjectOverlayNotCompleteProfile` or `InvalidEndpoint`).
         \\
         \\## Runtime Variables
         \\

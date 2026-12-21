@@ -35,17 +35,18 @@ pub fn Rows(comptime Runner: type) type {
             var qctx = try qs.Context.init(allocator);
             defer qctx.deinit();
 
-            const h_count: i32 = 16;
-            const q_stride: i32 = 9856;
             var seed_idx: u64 = 0;
 
-            inline for ([_]struct { owner_tag: []const u8, m_rows: i32 }{
-                .{ .owner_tag = "M1", .m_rows = 1 },
-                .{ .owner_tag = "M8", .m_rows = 8 },
-                .{ .owner_tag = "M16", .m_rows = 16 },
-                .{ .owner_tag = "M32", .m_rows = 32 },
+            inline for ([_]struct { owner_tag: []const u8, m_rows: i32, h_count: i32, q_stride: i32 }{
+                .{ .owner_tag = "M1", .m_rows = 1, .h_count = 16, .q_stride = 9856 },
+                .{ .owner_tag = "M8", .m_rows = 8, .h_count = 16, .q_stride = 9856 },
+                .{ .owner_tag = "M16", .m_rows = 16, .h_count = 16, .q_stride = 9856 },
+                .{ .owner_tag = "M32", .m_rows = 32, .h_count = 16, .q_stride = 9856 },
+                .{ .owner_tag = "M5_H12_S6400", .m_rows = 5, .h_count = 12, .q_stride = 6400 },
             }) |sh| {
                 const m_rows = sh.m_rows;
+                const h_count = sh.h_count;
+                const q_stride = sh.q_stride;
                 const owner = comptime cand1b.fus2Pr1bOwner("EPI-01", sh.owner_tag);
                 for (active_dists) |dist| {
                     seed_idx += 1;
@@ -294,6 +295,7 @@ pub fn Rows(comptime Runner: type) type {
                 .{ .tag = "qkvz", .owner_tag = "qkvz_M32", .m = 32, .n = 12288, .k = 2048 },
                 .{ .tag = "oproj", .owner_tag = "oproj_M16", .m = 16, .n = 2048, .k = 4096 },
                 .{ .tag = "oproj", .owner_tag = "oproj_M32", .m = 32, .n = 2048, .k = 4096 },
+                .{ .tag = "tail", .owner_tag = "tail_M19", .m = 19, .n = 300, .k = 512 },
             }) |sh| {
                 const owner = comptime ctl.fus4Owner("LIN-03", sh.owner_tag);
                 const bn: i32 = if (sh.n <= 4096) 32 else 64;
@@ -889,16 +891,46 @@ pub fn Rows(comptime Runner: type) type {
                     defer ws.deinit();
 
                     inline for (.{
-                        .{ .m = @as(i32, 4), .otag = st.tag ++ "_M4" },
-                        .{ .m = @as(i32, 16), .otag = st.tag ++ "_M16" },
+                        .{ .m = @as(i32, 4), .otag = st.tag ++ "_M4", .key_tag = st.tag, .hot = false },
+                        .{ .m = @as(i32, 16), .otag = st.tag ++ "_M16", .key_tag = st.tag, .hot = false },
+                        .{ .m = @as(i32, 16), .otag = st.tag ++ "_M16_hot", .key_tag = st.tag ++ "_hot", .hot = true },
                     }) |ms_row| {
+                        if (comptime ms_row.hot and !st.is_s1) continue;
                         const owner = comptime pr3a.fus2Pr3aOwner("MOE-15", ms_row.otag);
                         const m_rows = ms_row.m;
-                        seed_idx += 1;
+                        const row_seed: u64 = if (comptime !ms_row.hot) blk: {
+                            seed_idx += 1;
+                            break :blk seed_idx;
+                        } else 0x5000 +% @as(u64, @intFromEnum(dist)) * 37;
                         const total_pairs = m_rows * topk;
                         const max_u = @min(e_cnt, total_pairs);
-                        var inds = try h.makeUniqueTopkIndsU32(qctx.dev, m_rows, topk, @intCast(e_cnt), 0xF15_4000 +% seed_idx * 31);
+                        var inds = try h.makeUniqueTopkIndsU32(qctx.dev, m_rows, topk, @intCast(e_cnt), 0xF15_4000 +% row_seed * 31);
                         defer inds.deinit();
+                        if (comptime ms_row.hot) {
+                            // Concentrate experts 7 and 19 onto 12 distinct rows (12 pairs >= 8)
+                            // while keeping every row's 8 expert IDs unique, exercising the 8-pair
+                            // batch loop (`p0 + 8 <= p_hi`) in `pr3a_hint4l_moe_core.qkh.hpp`.
+                            const ids_s = inds.tensor.hostSlice(u32).?;
+                            const tk_u: usize = @intCast(topk);
+                            for (0..12) |r| {
+                                const row_ids = ids_s[r * tk_u .. (r + 1) * tk_u];
+                                const hot_exps = [_]u32{ 7, 19 };
+                                for (hot_exps, 0..) |he, hi| {
+                                    var has_he = false;
+                                    for (row_ids) |v| {
+                                        if (v == he) {
+                                            has_he = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!has_he) {
+                                        const slot_k = (r + hi * 3) % tk_u;
+                                        const alt_slot = if (row_ids[slot_k] == hot_exps[1 - hi]) (slot_k + 1) % tk_u else slot_k;
+                                        row_ids[alt_slot] = he;
+                                    }
+                                }
+                            }
+                        }
                         var active_exp = try h.allocZeroOut(qctx.dev, &.{max_u}, .uint32);
                         defer active_exp.deinit();
                         var exp_off = try h.allocZeroOut(qctx.dev, &.{max_u + 1}, .uint32);
@@ -932,10 +964,10 @@ pub fn Rows(comptime Runner: type) type {
                         }, GrpArgs.enc);
 
                         const x_rows: i32 = if (st.is_s1) m_rows else total_pairs;
-                        var xr = try h.makeBf16(qctx.dev, &.{ x_rows, st.k }, 0xF15_6000 +% seed_idx * 17, dist);
+                        var xr = try h.makeBf16(qctx.dev, &.{ x_rows, st.k }, 0xF15_6000 +% row_seed * 17, dist);
                         defer xr.deinit();
                         var scores = if (!st.is_s1)
-                            try h.makePositiveScaleF32(qctx.dev, &.{total_pairs}, 0xF15_8000 +% seed_idx * 19, dist)
+                            try h.makePositiveScaleF32(qctx.dev, &.{total_pairs}, 0xF15_8000 +% row_seed * 19, dist)
                         else
                             try h.makeF32Scalar(qctx.dev, 1.0);
                         defer scores.deinit();
@@ -998,7 +1030,7 @@ pub fn Rows(comptime Runner: type) type {
                             .is_s1 = st.is_s1,
                         };
                         var kbuf: [112]u8 = undefined;
-                        const key = try std.fmt.bufPrint(&kbuf, "MOE-15/{s}_M{d}_N{d}_K{d}_gf1_r2_i2_{s}", .{ st.tag, m_rows, st.n, st.k, dist.tag() });
+                        const key = try std.fmt.bufPrint(&kbuf, "MOE-15/{s}_M{d}_N{d}_K{d}_gf1_r2_i2_{s}", .{ ms_row.key_tag, m_rows, st.n, st.k, dist.tag() });
                         if (comptime owner == .fused_dag) {
                             try Runner.runCandidatePair(key, "hint4l_g16", &c, Ctx.runA, Ctx.runB, Ctx.check);
                         } else {
@@ -1020,6 +1052,7 @@ pub fn Rows(comptime Runner: type) type {
             inline for (.{
                 .{ .tag = "gate_up", .e = @as(i32, 256), .n = @as(i32, 1024), .k = @as(i32, 2048) },
                 .{ .tag = "down", .e = @as(i32, 256), .n = @as(i32, 2048), .k = @as(i32, 512) },
+                .{ .tag = "tail", .e = @as(i32, 5), .n = @as(i32, 131), .k = @as(i32, 256) },
             }) |sh| {
                 const owner = comptime pr2.fus2Pr2Owner("MOE-19", sh.tag);
                 for (active_dists) |dist| {
@@ -1094,7 +1127,7 @@ pub fn Rows(comptime Runner: type) type {
                     var q_norm = try h.makeBf16(qctx.dev, &.{128}, 0xA02_4000 +% seed_idx * 23, dist);
                     defer q_norm.deinit();
                     var pos = if (cs.use_pos)
-                        try h.makeI32Seq(qctx.dev, cs.n_q, 128, 1)
+                        try h.makeI32Positions(qctx.dev, cs.n_q, 1, 2048, 0xA02_6000 +% seed_idx * 29)
                     else
                         try h.makeI32Slice(qctx.dev, &.{1}, &.{0});
                     defer pos.deinit();
@@ -1155,10 +1188,11 @@ pub fn Rows(comptime Runner: type) type {
             defer eps_sc.deinit();
             var seed_idx: u64 = 0;
 
-            inline for ([_]struct { owner_tag: []const u8, num_blk: i32 }{
-                .{ .owner_tag = "B64", .num_blk = 64 },
-                .{ .owner_tag = "B512", .num_blk = 512 },
-                .{ .owner_tag = "B2048", .num_blk = 2048 },
+            inline for ([_]struct { owner_tag: []const u8, num_blk: i32, zero_row: ?usize }{
+                .{ .owner_tag = "B64", .num_blk = 64, .zero_row = null },
+                .{ .owner_tag = "B512", .num_blk = 512, .zero_row = null },
+                .{ .owner_tag = "B2048", .num_blk = 2048, .zero_row = null },
+                .{ .owner_tag = "B67", .num_blk = 67, .zero_row = 13 },
             }) |sh| {
                 const num_blk = sh.num_blk;
                 const owner = comptime cand1b.fus2Pr1bOwner("ATT-04", sh.owner_tag);
@@ -1166,6 +1200,10 @@ pub fn Rows(comptime Runner: type) type {
                     seed_idx += 1;
                     var pk = try h.makeBf16(qctx.dev, &.{ 1, 1, num_blk, 128 }, 0xA04_0000 +% seed_idx * 17, dist);
                     defer pk.deinit();
+                    if (sh.zero_row) |zr| {
+                        // All-zero row forces `amax == 0` so `max(amax, eps) / 127.0f` is observable.
+                        @memset(pk.tensor.hostSlice(u16).?[zr * 128 .. (zr + 1) * 128], 0);
+                    }
                     var qa = try h.allocZeroOut(qctx.dev, &.{ 1, 1, num_blk, 128 }, .int8);
                     defer qa.deinit();
                     var qb = try h.allocZeroOut(qctx.dev, &.{ 1, 1, num_blk, 128 }, .int8);
@@ -1494,7 +1532,7 @@ pub fn Rows(comptime Runner: type) type {
 
             const hkv: i32 = 2;
             const d_dim: i32 = 256;
-            const cap: i32 = 256;
+            const cap: i32 = 320;
             const prefix_len: i32 = 64;
             var seed_idx: u64 = 0;
 
@@ -1625,8 +1663,13 @@ pub fn Rows(comptime Runner: type) type {
             const vocab: i32 = 248_320;
             const shards: i32 = 16;
             const k_cap: i32 = 64;
-            var lparams = try h.makeF32Slice(qctx.dev, &.{ 1, 4 }, &.{ 0.7, 50.0, 0.95, 0.0 });
-            defer lparams.deinit();
+            var lparams_b1 = try h.makeF32Slice(qctx.dev, &.{ 1, 4 }, &.{ 0.7, 50.0, 0.95, 0.0 });
+            defer lparams_b1.deinit();
+            var lparams_b2 = try h.makeF32Slice(qctx.dev, &.{ 2, 4 }, &.{
+                0.7, 50.0, 0.95, 0.0,
+                1.4, 24.0, 0.85, 0.02,
+            });
+            defer lparams_b2.deinit();
             var mask_off = try h.makeBoolZeros(qctx.dev, vocab);
             defer mask_off.deinit();
             var mask_on = try h.makeBoolMask(qctx.dev, vocab, 0x505_AAAA);
@@ -1634,26 +1677,28 @@ pub fn Rows(comptime Runner: type) type {
 
             var seed_idx: u64 = 0;
             inline for (.{
-                .{ .tag = "bf16_W1_M0", .dt = qs.DType.bfloat16, .dt_name = "bf16", .rows = @as(i32, 1), .use_mask = false },
-                .{ .tag = "bf16_W8_M1", .dt = qs.DType.bfloat16, .dt_name = "bf16", .rows = @as(i32, 8), .use_mask = true },
-                .{ .tag = "f32_W1_M0", .dt = qs.DType.float32, .dt_name = "f32", .rows = @as(i32, 1), .use_mask = false },
-                .{ .tag = "f32_W8_M1", .dt = qs.DType.float32, .dt_name = "f32", .rows = @as(i32, 8), .use_mask = true },
+                .{ .tag = "bf16_W1_M0", .dt = qs.DType.bfloat16, .dt_name = "bf16", .batch = @as(i32, 1), .w = @as(i32, 1), .use_mask = false },
+                .{ .tag = "bf16_W8_M1", .dt = qs.DType.bfloat16, .dt_name = "bf16", .batch = @as(i32, 1), .w = @as(i32, 8), .use_mask = true },
+                .{ .tag = "f32_W1_M0", .dt = qs.DType.float32, .dt_name = "f32", .batch = @as(i32, 1), .w = @as(i32, 1), .use_mask = false },
+                .{ .tag = "f32_W8_M1", .dt = qs.DType.float32, .dt_name = "f32", .batch = @as(i32, 1), .w = @as(i32, 8), .use_mask = true },
+                .{ .tag = "bf16_B2_W8_M1", .dt = qs.DType.bfloat16, .dt_name = "bf16", .batch = @as(i32, 2), .w = @as(i32, 8), .use_mask = true },
             }) |v| {
                 const owner = comptime pr2.fus2Pr2Owner("SMP-05", v.tag);
+                const rows: i32 = v.batch * v.w;
                 for (active_dists) |dist| {
                     seed_idx += 1;
                     var logits = if (comptime v.dt == .bfloat16)
-                        try h.makeBf16(qctx.dev, &.{ v.rows, vocab }, 0x505_0000 +% seed_idx * 17, dist)
+                        try h.makeBf16(qctx.dev, &.{ rows, vocab }, 0x505_0000 +% seed_idx * 17, dist)
                     else
-                        try h.makeF32(qctx.dev, &.{ v.rows, vocab }, 0x505_0000 +% seed_idx * 17, dist);
+                        try h.makeF32(qctx.dev, &.{ rows, vocab }, 0x505_0000 +% seed_idx * 17, dist);
                     defer logits.deinit();
-                    var va = try h.allocZeroOut(qctx.dev, &.{ v.rows, shards, k_cap }, .float32);
+                    var va = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .float32);
                     defer va.deinit();
-                    var vb = try h.allocZeroOut(qctx.dev, &.{ v.rows, shards, k_cap }, .float32);
+                    var vb = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .float32);
                     defer vb.deinit();
-                    var ia = try h.allocZeroOut(qctx.dev, &.{ v.rows, shards, k_cap }, .int32);
+                    var ia = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .int32);
                     defer ia.deinit();
-                    var ib = try h.allocZeroOut(qctx.dev, &.{ v.rows, shards, k_cap }, .int32);
+                    var ib = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .int32);
                     defer ib.deinit();
 
                     const Ctx = struct {
@@ -1667,15 +1712,16 @@ pub fn Rows(comptime Runner: type) type {
                         ia: h.OwnedTensor,
                         ib: h.OwnedTensor,
                         rows: i32,
+                        w: i32,
                         use_mask: bool,
                         fn encA(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchSampleTopkShard(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.va.tensor, p.ia.tensor, p.rows, vocab, vocab, shards, p.use_mask, k_cap);
+                            try ctl.launchSampleTopkShard(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.va.tensor, p.ia.tensor, p.rows, p.w, vocab, vocab, shards, p.use_mask, k_cap);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
                             if (comptime owner == .fused_dag) {
                                 try pr2.launchDagSmp05(v.dt == .bfloat16, v.use_mask, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.vb.tensor, p.ib.tensor, @intCast(p.rows), @intCast(shards));
                             } else {
-                                try ctl.launchSampleTopkShard(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.vb.tensor, p.ib.tensor, p.rows, vocab, vocab, shards, p.use_mask, k_cap);
+                                try ctl.launchSampleTopkShard(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.vb.tensor, p.ib.tensor, p.rows, p.w, vocab, vocab, shards, p.use_mask, k_cap);
                             }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
@@ -1689,16 +1735,17 @@ pub fn Rows(comptime Runner: type) type {
                         .q = &qctx,
                         .logits = logits.tensor,
                         .mask = if (v.use_mask) mask_on.tensor else mask_off.tensor,
-                        .lp = lparams.tensor,
+                        .lp = if (v.batch == 1) lparams_b1.tensor else lparams_b2.tensor,
                         .va = va,
                         .vb = vb,
                         .ia = ia,
                         .ib = ib,
-                        .rows = v.rows,
+                        .rows = rows,
+                        .w = v.w,
                         .use_mask = v.use_mask,
                     };
                     var kbuf: [96]u8 = undefined;
-                    const key = try std.fmt.bufPrint(&kbuf, "SMP-05/{s}_W{d}_M{d}_{s}", .{ v.dt_name, v.rows, if (v.use_mask) @as(u8, 1) else 0, dist.tag() });
+                    const key = try std.fmt.bufPrint(&kbuf, "SMP-05/{s}_{s}", .{ v.tag, dist.tag() });
                     if (comptime owner == .fused_dag) {
                         try Runner.runCandidatePair(key, v.dt_name, &c, Ctx.runA, Ctx.runB, Ctx.check);
                     } else {
@@ -1718,27 +1765,55 @@ pub fn Rows(comptime Runner: type) type {
             const vocab: i32 = 248_320;
             const shards: i32 = 16;
             const k_cap: i32 = 64;
-            var lparams = try h.makeF32Slice(qctx.dev, &.{ 1, 4 }, &.{ 0.7, 50.0, 0.95, 0.0 });
-            defer lparams.deinit();
+            var lparams_b1 = try h.makeF32Slice(qctx.dev, &.{ 1, 4 }, &.{ 0.7, 50.0, 0.95, 0.0 });
+            defer lparams_b1.deinit();
+            var lparams_b2 = try h.makeF32Slice(qctx.dev, &.{ 2, 4 }, &.{
+                0.7, 50.0, 0.95, 0.0,
+                1.4, 24.0, 0.85, 0.02,
+            });
+            defer lparams_b2.deinit();
             var mask_off = try h.makeBoolZeros(qctx.dev, vocab);
             defer mask_off.deinit();
 
             var seed_idx: u64 = 0;
 
             inline for (.{
-                .{ .tag = "W1_D0", .rows = @as(i32, 1), .has_draft = @as(i32, 0) },
-                .{ .tag = "W8_D1", .rows = @as(i32, 8), .has_draft = @as(i32, 1) },
+                .{ .tag = "W1_D0", .batch = @as(i32, 1), .w = @as(i32, 1), .has_draft = @as(i32, 0) },
+                .{ .tag = "W8_D1", .batch = @as(i32, 1), .w = @as(i32, 8), .has_draft = @as(i32, 1) },
+                .{ .tag = "B2_W8_D1", .batch = @as(i32, 2), .w = @as(i32, 8), .has_draft = @as(i32, 1) },
             }) |v| {
                 const owner = comptime pr2.fus2Pr2Owner("SMP-06", v.tag);
-                var dtoks = try h.makeI32Seq(qctx.dev, v.rows, 42, 13);
+                const rows: i32 = v.batch * v.w;
+                const lp_t = if (v.batch == 1) lparams_b1.tensor else lparams_b2.tensor;
+                var dtoks = try h.makeI32UniqueRange(qctx.dev, rows, 0, vocab, 0x506_8000 +% @as(u64, @intCast(rows)) * 31 +% @as(u64, @intCast(v.batch)) * 97);
                 defer dtoks.deinit();
                 for (active_dists) |dist| {
                     seed_idx += 1;
-                    var logits = try h.makeBf16(qctx.dev, &.{ v.rows, vocab }, 0x506_0000 +% seed_idx * 17, dist);
+                    var logits = try h.makeBf16(qctx.dev, &.{ rows, vocab }, 0x506_0000 +% seed_idx * 17, dist);
                     defer logits.deinit();
-                    var sh_vals = try h.allocZeroOut(qctx.dev, &.{ v.rows, shards, k_cap }, .float32);
+                    if (v.has_draft != 0) {
+                        // Boost each row's draft token into the top-K kept set (plus a second
+                        // nearby token so accept_p[r] is strictly in (0, 1) and distinct per row)
+                        // so `DRAFT_TOKS[row] -> DRAFT_TOKS[0]` is killed.
+                        const log_s = logits.tensor.hostSlice(u16).?;
+                        const dt_s = dtoks.tensor.hostSlice(i32).?;
+                        const v_u: usize = @intCast(vocab);
+                        for (0..@intCast(rows)) |r| {
+                            const row_slice = log_s[r * v_u .. (r + 1) * v_u];
+                            var rmax: f32 = -std.math.inf(f32);
+                            for (row_slice) |bits| {
+                                const fv = qs.bf16ToF32(bits);
+                                if (std.math.isFinite(fv) and fv > rmax) rmax = fv;
+                            }
+                            const dt_idx: usize = @intCast(dt_s[r]);
+                            const alt_idx: usize = (dt_idx + 7) % v_u;
+                            row_slice[dt_idx] = qs.f32ToBf16(rmax + 0.5 + 0.125 * @as(f32, @floatFromInt(r % 7)));
+                            row_slice[alt_idx] = qs.f32ToBf16(rmax + 0.25);
+                        }
+                    }
+                    var sh_vals = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .float32);
                     defer sh_vals.deinit();
-                    var sh_ids = try h.allocZeroOut(qctx.dev, &.{ v.rows, shards, k_cap }, .int32);
+                    var sh_ids = try h.allocZeroOut(qctx.dev, &.{ rows, shards, k_cap }, .int32);
                     defer sh_ids.deinit();
 
                     const ShardArgs = struct {
@@ -1750,8 +1825,9 @@ pub fn Rows(comptime Runner: type) type {
                         sv: qs.Tensor,
                         si: qs.Tensor,
                         rows: i32,
+                        w: i32,
                         fn enc(p: @This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchSampleTopkShard(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.sv, p.si, p.rows, vocab, vocab, shards, false, k_cap);
+                            try ctl.launchSampleTopkShard(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.sv, p.si, p.rows, p.w, vocab, vocab, shards, false, k_cap);
                         }
                     };
                     try h.submitOne(&qctx, ShardArgs{
@@ -1759,23 +1835,24 @@ pub fn Rows(comptime Runner: type) type {
                         .q = &qctx,
                         .logits = logits.tensor,
                         .mask = mask_off.tensor,
-                        .lp = lparams.tensor,
+                        .lp = lp_t,
                         .sv = sh_vals.tensor,
                         .si = sh_ids.tensor,
-                        .rows = v.rows,
+                        .rows = rows,
+                        .w = v.w,
                     }, ShardArgs.enc);
 
-                    var ia = try h.allocZeroOut(qctx.dev, &.{ v.rows, k_cap }, .int32);
+                    var ia = try h.allocZeroOut(qctx.dev, &.{ rows, k_cap }, .int32);
                     defer ia.deinit();
-                    var ib = try h.allocZeroOut(qctx.dev, &.{ v.rows, k_cap }, .int32);
+                    var ib = try h.allocZeroOut(qctx.dev, &.{ rows, k_cap }, .int32);
                     defer ib.deinit();
-                    var pa = try h.allocZeroOut(qctx.dev, &.{ v.rows, k_cap }, .float32);
+                    var pa = try h.allocZeroOut(qctx.dev, &.{ rows, k_cap }, .float32);
                     defer pa.deinit();
-                    var pb = try h.allocZeroOut(qctx.dev, &.{ v.rows, k_cap }, .float32);
+                    var pb = try h.allocZeroOut(qctx.dev, &.{ rows, k_cap }, .float32);
                     defer pb.deinit();
-                    var aa = try h.allocZeroOut(qctx.dev, &.{v.rows}, .float32);
+                    var aa = try h.allocZeroOut(qctx.dev, &.{rows}, .float32);
                     defer aa.deinit();
-                    var ab = try h.allocZeroOut(qctx.dev, &.{v.rows}, .float32);
+                    var ab = try h.allocZeroOut(qctx.dev, &.{rows}, .float32);
                     defer ab.deinit();
 
                     const Ctx = struct {
@@ -1792,15 +1869,16 @@ pub fn Rows(comptime Runner: type) type {
                         aa: h.OwnedTensor,
                         ab: h.OwnedTensor,
                         rows: i32,
+                        w: i32,
                         has_draft: i32,
                         fn encA(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchSampleTopkMerge(p.alloc, p.q.dev, &p.q.pipelines, e, p.sv, p.si, p.lp, p.dt, p.ia.tensor, p.pa.tensor, p.aa.tensor, p.rows, shards, k_cap, p.has_draft);
+                            try ctl.launchSampleTopkMerge(p.alloc, p.q.dev, &p.q.pipelines, e, p.sv, p.si, p.lp, p.dt, p.ia.tensor, p.pa.tensor, p.aa.tensor, p.rows, p.w, shards, k_cap, p.has_draft);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
                             if (comptime owner == .fused_dag) {
                                 try pr2.launchDagSmp06(v.has_draft != 0, p.q.dev, &p.q.pipelines, e, p.sv, p.si, p.lp, p.dt, p.ib.tensor, p.pb.tensor, p.ab.tensor, @intCast(p.rows));
                             } else {
-                                try ctl.launchSampleTopkMerge(p.alloc, p.q.dev, &p.q.pipelines, e, p.sv, p.si, p.lp, p.dt, p.ib.tensor, p.pb.tensor, p.ab.tensor, p.rows, shards, k_cap, p.has_draft);
+                                try ctl.launchSampleTopkMerge(p.alloc, p.q.dev, &p.q.pipelines, e, p.sv, p.si, p.lp, p.dt, p.ib.tensor, p.pb.tensor, p.ab.tensor, p.rows, p.w, shards, k_cap, p.has_draft);
                             }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
@@ -1814,7 +1892,7 @@ pub fn Rows(comptime Runner: type) type {
                         .q = &qctx,
                         .sv = sh_vals.tensor,
                         .si = sh_ids.tensor,
-                        .lp = lparams.tensor,
+                        .lp = lp_t,
                         .dt = dtoks.tensor,
                         .ia = ia,
                         .ib = ib,
@@ -1822,11 +1900,12 @@ pub fn Rows(comptime Runner: type) type {
                         .pb = pb,
                         .aa = aa,
                         .ab = ab,
-                        .rows = v.rows,
+                        .rows = rows,
+                        .w = v.w,
                         .has_draft = v.has_draft,
                     };
                     var kbuf: [96]u8 = undefined;
-                    const key = try std.fmt.bufPrint(&kbuf, "SMP-06/W{d}_D{d}_{s}", .{ v.rows, v.has_draft, dist.tag() });
+                    const key = try std.fmt.bufPrint(&kbuf, "SMP-06/{s}_{s}", .{ v.tag, dist.tag() });
                     if (comptime owner == .fused_dag) {
                         try Runner.runCandidatePair(key, "f32_i32", &c, Ctx.runA, Ctx.runB, Ctx.check);
                     } else {
@@ -1845,8 +1924,13 @@ pub fn Rows(comptime Runner: type) type {
 
             const vocab: i32 = 248_320;
             const shards: i32 = 16;
-            var lparams = try h.makeF32Slice(qctx.dev, &.{ 1, 4 }, &.{ 0.7, 0.0, 0.95, 0.05 });
-            defer lparams.deinit();
+            var lparams_b1 = try h.makeF32Slice(qctx.dev, &.{ 1, 4 }, &.{ 0.7, 0.0, 0.95, 0.05 });
+            defer lparams_b1.deinit();
+            var lparams_b2 = try h.makeF32Slice(qctx.dev, &.{ 2, 4 }, &.{
+                0.7, 0.0, 0.95, 0.05,
+                1.4, 0.0, 0.85, 0.02,
+            });
+            defer lparams_b2.deinit();
             var mask_off = try h.makeBoolZeros(qctx.dev, vocab);
             defer mask_off.deinit();
             var mask_on = try h.makeBoolMask(qctx.dev, vocab, 0x507_AAAA);
@@ -1854,21 +1938,23 @@ pub fn Rows(comptime Runner: type) type {
 
             var seed_idx: u64 = 0;
             inline for (.{
-                .{ .tag = "bf16_W1_M0", .dt = qs.DType.bfloat16, .dt_name = "bf16", .rows = @as(i32, 1), .use_mask = false },
-                .{ .tag = "bf16_W8_M1", .dt = qs.DType.bfloat16, .dt_name = "bf16", .rows = @as(i32, 8), .use_mask = true },
-                .{ .tag = "f32_W8_M1", .dt = qs.DType.float32, .dt_name = "f32", .rows = @as(i32, 8), .use_mask = true },
+                .{ .tag = "bf16_W1_M0", .dt = qs.DType.bfloat16, .dt_name = "bf16", .batch = @as(i32, 1), .w = @as(i32, 1), .use_mask = false },
+                .{ .tag = "bf16_W8_M1", .dt = qs.DType.bfloat16, .dt_name = "bf16", .batch = @as(i32, 1), .w = @as(i32, 8), .use_mask = true },
+                .{ .tag = "f32_W8_M1", .dt = qs.DType.float32, .dt_name = "f32", .batch = @as(i32, 1), .w = @as(i32, 8), .use_mask = true },
+                .{ .tag = "bf16_B2_W8_M1", .dt = qs.DType.bfloat16, .dt_name = "bf16", .batch = @as(i32, 2), .w = @as(i32, 8), .use_mask = true },
             }) |v| {
                 const owner = comptime pr2.fus2Pr2Owner("SMP-07", v.tag);
+                const rows: i32 = v.batch * v.w;
                 for (active_dists) |dist| {
                     seed_idx += 1;
                     var logits = if (comptime v.dt == .bfloat16)
-                        try h.makeBf16(qctx.dev, &.{ v.rows, vocab }, 0x507_0000 +% seed_idx * 17, dist)
+                        try h.makeBf16(qctx.dev, &.{ rows, vocab }, 0x507_0000 +% seed_idx * 17, dist)
                     else
-                        try h.makeF32(qctx.dev, &.{ v.rows, vocab }, 0x507_0000 +% seed_idx * 17, dist);
+                        try h.makeF32(qctx.dev, &.{ rows, vocab }, 0x507_0000 +% seed_idx * 17, dist);
                     defer logits.deinit();
-                    var oa = try h.allocZeroOut(qctx.dev, &.{ v.rows, shards, 4 }, .float32);
+                    var oa = try h.allocZeroOut(qctx.dev, &.{ rows, shards, 4 }, .float32);
                     defer oa.deinit();
-                    var ob = try h.allocZeroOut(qctx.dev, &.{ v.rows, shards, 4 }, .float32);
+                    var ob = try h.allocZeroOut(qctx.dev, &.{ rows, shards, 4 }, .float32);
                     defer ob.deinit();
 
                     const Ctx = struct {
@@ -1880,15 +1966,16 @@ pub fn Rows(comptime Runner: type) type {
                         oa: h.OwnedTensor,
                         ob: h.OwnedTensor,
                         rows: i32,
+                        w: i32,
                         use_mask: bool,
                         fn encA(p: *@This(), e: *qs.Encoder) anyerror!void {
-                            try ctl.launchSampleMass(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.oa.tensor, p.rows, vocab, vocab, shards, p.use_mask);
+                            try ctl.launchSampleMass(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.oa.tensor, p.rows, p.w, vocab, vocab, shards, p.use_mask);
                         }
                         fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
                             if (comptime owner == .fused_dag) {
                                 try pr2.launchDagSmp07(v.dt == .bfloat16, v.use_mask, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.ob.tensor, @intCast(p.rows), @intCast(shards));
                             } else {
-                                try ctl.launchSampleMass(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.ob.tensor, p.rows, vocab, vocab, shards, p.use_mask);
+                                try ctl.launchSampleMass(p.alloc, p.q.dev, &p.q.pipelines, e, p.logits, p.mask, p.lp, p.ob.tensor, p.rows, p.w, vocab, vocab, shards, p.use_mask);
                             }
                         }
                         fn runA(p: *@This()) anyerror!void { try h.submitOne(p.q, p, encA); }
@@ -1900,14 +1987,15 @@ pub fn Rows(comptime Runner: type) type {
                         .q = &qctx,
                         .logits = logits.tensor,
                         .mask = if (v.use_mask) mask_on.tensor else mask_off.tensor,
-                        .lp = lparams.tensor,
+                        .lp = if (v.batch == 1) lparams_b1.tensor else lparams_b2.tensor,
                         .oa = oa,
                         .ob = ob,
-                        .rows = v.rows,
+                        .rows = rows,
+                        .w = v.w,
                         .use_mask = v.use_mask,
                     };
                     var kbuf: [96]u8 = undefined;
-                    const key = try std.fmt.bufPrint(&kbuf, "SMP-07/{s}_W{d}_M{d}_{s}", .{ v.dt_name, v.rows, if (v.use_mask) @as(u8, 1) else 0, dist.tag() });
+                    const key = try std.fmt.bufPrint(&kbuf, "SMP-07/{s}_{s}", .{ v.tag, dist.tag() });
                     if (comptime owner == .fused_dag) {
                         try Runner.runCandidatePair(key, v.dt_name, &c, Ctx.runA, Ctx.runB, Ctx.check);
                     } else {
@@ -1997,7 +2085,7 @@ pub fn Rows(comptime Runner: type) type {
                 .{ .owner_tag = "batch_B4", .tag = "batch", .batch = 4, .is_batch = true },
             }) |m| {
                 const owner = comptime cand1b.fus2Pr1bOwner("DRF-05", m.owner_tag);
-                var pos_arr = try h.makeI32Seq(qctx.dev, m.batch, 64, 17);
+                var pos_arr = try h.makeI32Positions(qctx.dev, m.batch, 1, 1024, 0xD05_6000 +% @as(u64, @intCast(m.batch)) * 29);
                 defer pos_arr.deinit();
                 for (active_dists) |dist| {
                     seed_idx += 1;
@@ -2107,7 +2195,7 @@ pub fn Rows(comptime Runner: type) type {
             }) |m| {
                 const owner = comptime cand1b.fus2Pr1bOwner("DRF-06", m.owner_tag);
                 var pos_arr = if (m.pos_is_array)
-                    try h.makeI32Seq(qctx.dev, m.b_len, 200, 3)
+                    try h.makeI32Positions(qctx.dev, m.b_len, 1, 1024, 0xD06_3000 +% @as(u64, @intCast(m.b_len)) * 29)
                 else
                     try h.makeI32Slice(qctx.dev, &.{2}, &.{ 128, m.b_len });
                 defer pos_arr.deinit();
@@ -2175,7 +2263,7 @@ pub fn Rows(comptime Runner: type) type {
                 const b_len = sh.b_len;
                 const u_owner = comptime cand1b.fus2Pr1bOwner("DRF-06", sh.u_tag);
                 const r_owner = comptime cand1b.fus2Pr1bOwner("DRF-06", sh.r_tag);
-                var pos_u = try h.makeI32Seq(qctx.dev, b_len, 200, 3);
+                var pos_u = try h.makeI32Positions(qctx.dev, b_len, 1, 1024, 0xD06_4000 +% @as(u64, @intCast(b_len)) * 31);
                 defer pos_u.deinit();
                 var meta = try h.makeI32Slice(qctx.dev, &.{3}, &.{ ring_cap - 4, b_len, ring_cap }); // wraps across cap=2048 when b_len=8
                 defer meta.deinit();
@@ -2292,9 +2380,11 @@ pub fn Rows(comptime Runner: type) type {
             const dst_meta_vals = [_]i32{ 0, 10, 0, 11, 1, 200, 1, 201, 2, 2047, 2, 0, 3, 512, 3, 513 };
             var dst_meta = try h.makeI32Slice(qctx.dev, &.{16}, &dst_meta_vals);
             defer dst_meta.deinit();
-            var imp_meta = try h.makeI32Slice(qctx.dev, &.{8}, &.{ 1, 16, 128, 256, ring_cap, 0, 0, 0 });
+            // `src_head=200 + len=128 = 328 >= src_cap=256` and `src_head=1980 + len=128 = 2108 >= ring_cap=2048`
+            // both exercise the ring wrap-around branch in `drf07_hooks.qkh.hpp`.
+            var imp_meta = try h.makeI32Slice(qctx.dev, &.{8}, &.{ 1, 200, 128, 256, ring_cap, 0, 0, 0 });
             defer imp_meta.deinit();
-            var exp_meta = try h.makeI32Slice(qctx.dev, &.{8}, &.{ 1, 16, 128, ring_cap, 0, 0, 0, 0 });
+            var exp_meta = try h.makeI32Slice(qctx.dev, &.{8}, &.{ 1, 1980, 128, ring_cap, 0, 0, 0, 0 });
             defer exp_meta.deinit();
 
             const wb_owner = comptime cand1b.fus2Pr1bOwner("DRF-07", "ring_write_M8");
@@ -2530,9 +2620,9 @@ pub fn Rows(comptime Runner: type) type {
                     defer qn.deinit();
                     var kn = try h.makeBf16(qctx.dev, &.{d}, 0x901_4200 +% seed_idx * 23, dist);
                     defer kn.deinit();
-                    var pos = try h.makeI32Seq(qctx.dev, m, 32, 1);
+                    var pos = try h.makeI32Positions(qctx.dev, m, 1, 512, 0x901_4300 +% seed_idx * 27);
                     defer pos.deinit();
-                    var slot = try h.makeI32Seq(qctx.dev, m, 8, 1);
+                    var slot = try h.makeI32UniqueRange(qctx.dev, m, 0, 64, 0x901_4400 +% seed_idx * 29);
                     defer slot.deinit();
                     var qa = try h.allocZeroOut(qctx.dev, &.{ m, hq, d }, .bfloat16);
                     defer qa.deinit();
@@ -2589,7 +2679,7 @@ pub fn Rows(comptime Runner: type) type {
                     defer kp.deinit();
                     var vp = try h.makeBf16(qctx.dev, &.{ 4, 16, 2, d }, 0x901_5200 +% seed_idx * 23, dist);
                     defer vp.deinit();
-                    var bt = try h.makeI32Slice(qctx.dev, &.{ 1, 4 }, &.{ 0, 1, 2, 3 });
+                    var bt = try h.makeI32Slice(qctx.dev, &.{ 1, 4 }, &.{ 2, 0, 3, 1 });
                     defer bt.deinit();
                     var sl = try h.makeI32Slice(qctx.dev, &.{1}, &.{64});
                     defer sl.deinit();
@@ -2706,9 +2796,9 @@ pub fn Rows(comptime Runner: type) type {
                     defer kt.deinit();
                     var vt = try h.makeBf16(qctx.dev, &.{ 1, 32, 128 }, 0x901_8200 +% seed_idx * 23, dist);
                     defer vt.deinit();
-                    var dec = try h.makeF32Fill(qctx.dev, &.{ 1, 32 }, 0.95);
+                    var dec = try h.makeF32Range(qctx.dev, &.{ 1, 32 }, 0.5, 0.99, 0x901_8300 +% seed_idx * 25);
                     defer dec.deinit();
-                    var bet = try h.makeF32Fill(qctx.dev, &.{ 1, 32 }, 0.1);
+                    var bet = try h.makeF32Range(qctx.dev, &.{ 1, 32 }, 0.05, 0.5, 0x901_8400 +% seed_idx * 27);
                     defer bet.deinit();
                     var s_init = try h.makeF32(qctx.dev, &.{ 1, 32, 128, 128 }, 0x901_8500 +% seed_idx * 29, dist);
                     defer s_init.deinit();

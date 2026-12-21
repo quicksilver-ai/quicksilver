@@ -62,6 +62,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "fmt", .kind = .subtree },
     .{ .path = "hash", .kind = .subtree },
     .{ .path = "heap", .kind = .subtree },
+    .{ .path = "heap.pageSize", .kind = .owned, .owner_row_id = "PS-1" },
     .{ .path = "json", .kind = .subtree },
     .{ .path = "log", .kind = .subtree },
     .{ .path = "macho", .kind = .subtree },
@@ -2357,7 +2358,7 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "src/weights.zig", .decl = "SafetensorsFile.openIfExists" },
+                .site = .{ .path = "src/weights.zig", .decl = "openShardFileIfExists" },
                 .name = "typed",
                 .count = 1,
                 .reason = "caller-supplied safetensors model file path",
@@ -5802,6 +5803,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickdevice/src/main.zig" },
             .{ .path = "packages/quickdevice/src/c_abi.zig" },
             .{ .path = "packages/quickdevice/src/root.zig" },
+            .{ .path = "src/device_facts.zig" },
         },
         .include_tests = false,
         .rule = .{
@@ -8340,6 +8342,215 @@ pub const rows = [_]Row{
                     "deleteTree",
                     "close",
                     "closedir",
+                },
+            },
+        },
+    },
+    .{
+        .id = "PS-1",
+        .added_by = "pagesize-306-slice-b",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickdevice/src/probe.zig" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "sysconf" },
+                    .{ .exact = "_SC_PAGESIZE" },
+                    .{ .exact = "_SC_PAGE_SIZE" },
+                    .{ .exact = "getpagesize" },
+                    .{ .exact = "vm_page_size" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "PS-2",
+        .added_by = "pagesize-306-slice-b",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .align_only_names = &.{"page_size_min"},
+        },
+    },
+    .{
+        .id = "PS-3",
+        .added_by = "pagesize-306-slice-b",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/types.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/buffer.zig", .decl = "WrapCache.computePageBounds" },
+                .name = "APPLE_PAGE_SIZE",
+                .count = 2,
+                .reason = "legacy 16 KiB helper kept only for MLX client-wrap path until #306 Slice C",
+                .remover = "#306 Slice C deletes WrapCache.computePageBounds and APPLE_PAGE_SIZE",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "APPLE_PAGE_SIZE" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "PS-4",
+        .added_by = "pagesize-306-slice-b",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/buffer.zig", .decl = "wrapHostRange" },
+            .{ .path = "src/backend/backend.zig" },
+            .{ .path = "src/backend/metal.zig" },
+            .{ .path = "src/backend/cuda.zig" },
+            .{ .path = "src/backend/hip.zig" },
+            .{ .path = "src/backend/rdna4_hsa.zig" },
+            .{ .path = "src/backend/registry.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_array_new_data_managed_payload" },
+                .name = "bufferWrapHostNoCopy",
+                .count = 1,
+                .reason = "MLX client-wrap path deferred to #306 Slice C",
+                .remover = "#306 Slice C routes mlx_array_new_data_managed_payload through wrapHostRange",
+            },
+            .{
+                .site = .{ .path = "src/op_contract_tests.zig", .decl = "CountingMock.bufferWrapHostNoCopy" },
+                .name = "bufferWrapHostNoCopy",
+                .count = 1,
+                .reason = "headless test mock VTable definition",
+                .remover = "none: test harness mock",
+            },
+            .{
+                .site = .{ .path = "src/op_contract_tests.zig", .decl = "CountingMock.makeVTable" },
+                .name = "bufferWrapHostNoCopy",
+                .count = 2,
+                .reason = "headless test mock VTable wiring",
+                .remover = "none: test harness mock",
+            },
+            .{
+                .site = .{ .path = "src/residency_hold_tests.zig", .decl = "FakeBackend.vt_with_handler" },
+                .name = "bufferWrapHostNoCopy",
+                .count = 1,
+                .reason = "headless test mock VTable wiring",
+                .remover = "none: test harness mock",
+            },
+            .{
+                .site = .{ .path = "src/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.bufferWrapHostNoCopy" },
+                .name = "bufferWrapHostNoCopy",
+                .count = 1,
+                .reason = "headless test mock VTable definition",
+                .remover = "none: test harness mock",
+            },
+            .{
+                .site = .{ .path = "src/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.VTABLE_WITH_HANDLER" },
+                .name = "bufferWrapHostNoCopy",
+                .count = 2,
+                .reason = "headless test mock VTable wiring",
+                .remover = "none: test harness mock",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "bufferWrapHostNoCopy" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "PS-5",
+        .added_by = "pagesize-306-slice-b",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/buffer.zig", .decl = "Buffer.allocDomainWithHoldContext" },
+            .{ .path = "src/buffer.zig", .decl = "Buffer.allocCoveredWithHoldContext" },
+            .{ .path = "src/backend/backend.zig" },
+            .{ .path = "src/backend/metal.zig" },
+            .{ .path = "src/backend/cuda.zig" },
+            .{ .path = "src/backend/hip.zig" },
+            .{ .path = "src/backend/rdna4_hsa.zig" },
+            .{ .path = "src/backend/registry.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "src/op_contract_tests.zig", .decl = "CountingMock.bufferAlloc" },
+                .name = "bufferAlloc",
+                .count = 1,
+                .reason = "headless test mock VTable definition",
+                .remover = "none: test harness mock",
+            },
+            .{
+                .site = .{ .path = "src/op_contract_tests.zig", .decl = "CountingMock.makeVTable" },
+                .name = "bufferAlloc",
+                .count = 2,
+                .reason = "headless test mock VTable wiring",
+                .remover = "none: test harness mock",
+            },
+            .{
+                .site = .{ .path = "src/residency_hold_tests.zig", .decl = "FakeBackend.bufferAlloc" },
+                .name = "bufferAlloc",
+                .count = 1,
+                .reason = "headless test mock VTable definition",
+                .remover = "none: test harness mock",
+            },
+            .{
+                .site = .{ .path = "src/residency_hold_tests.zig", .decl = "FakeBackend.vt_with_handler" },
+                .name = "bufferAlloc",
+                .count = 2,
+                .reason = "headless test mock VTable wiring",
+                .remover = "none: test harness mock",
+            },
+            .{
+                .site = .{ .path = "src/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.bufferAlloc" },
+                .name = "bufferAlloc",
+                .count = 1,
+                .reason = "headless test mock VTable definition",
+                .remover = "none: test harness mock",
+            },
+            .{
+                .site = .{ .path = "src/slice_a_epoch_tests.zig", .decl = "FakeGpuBackend.VTABLE_WITH_HANDLER" },
+                .name = "bufferAlloc",
+                .count = 2,
+                .reason = "headless test mock VTable wiring",
+                .remover = "none: test harness mock",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "bufferAlloc" },
+                },
+            },
+        },
+    },
+    .{
+        .id = "PS-6",
+        .added_by = "pagesize-306-slice-b",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickdevice/src/probe.zig" },
+            .{ .path = "src/zigcheck/table.zig", .decl = "rows" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .strings_match_only_in_owners = .{
+                .prefixes = &.{
+                    "metal:0x",
+                    "pci:",
                 },
             },
         },

@@ -51,6 +51,9 @@ pub const Error = error{
     AlreadyReleased,
     ImmutableBuffer,
     SharedBufferAlias,
+    DeviceProfileMismatch,
+    MemoryBudgetExceeded,
+    NotAdmitted,
     OutOfMemory,
 };
 

@@ -101,24 +101,26 @@ pub const OwnershipEntry = struct {
     owner: KernelOwner,
 };
 
-/// Single-owner comptime dispatch table for the 26 FUS-2 PR 1b served shapes
-/// (17 fused DAG + 9 bespoke = 26 shapes; 34 fused + 18 bespoke = 52 parity rows).
+/// Single-owner comptime dispatch table for the 28 FUS-2 PR 1b shapes
+/// (19 fused DAG + 9 bespoke = 28 shapes; 38 fused + 18 bespoke = 56 parity rows).
 /// Every shape has one comptime-selected owner with zero runtime fallback.
 pub const FUS2_PR1B_OWNERSHIP = [_]OwnershipEntry{
-    // EPI-01 (4 fused / 0 bespoke)
+    // EPI-01 (5 fused / 0 bespoke)
     .{ .row = "EPI-01", .shape_tag = "M1", .owner = .fused_dag },
     .{ .row = "EPI-01", .shape_tag = "M8", .owner = .fused_dag },
     .{ .row = "EPI-01", .shape_tag = "M16", .owner = .fused_dag },
     .{ .row = "EPI-01", .shape_tag = "M32", .owner = .fused_dag },
+    .{ .row = "EPI-01", .shape_tag = "M5_H12_S6400", .owner = .fused_dag },
     // ATT-02 (3 fused / 1 bespoke)
     .{ .row = "ATT-02", .shape_tag = "posarr_Q1", .owner = .bespoke },
     .{ .row = "ATT-02", .shape_tag = "posarr_Q16", .owner = .fused_dag },
     .{ .row = "ATT-02", .shape_tag = "offset_Q64", .owner = .fused_dag },
     .{ .row = "ATT-02", .shape_tag = "offset_Q512", .owner = .fused_dag },
-    // ATT-04 (3 fused / 0 bespoke)
+    // ATT-04 (4 fused / 0 bespoke)
     .{ .row = "ATT-04", .shape_tag = "B64", .owner = .fused_dag },
     .{ .row = "ATT-04", .shape_tag = "B512", .owner = .fused_dag },
     .{ .row = "ATT-04", .shape_tag = "B2048", .owner = .fused_dag },
+    .{ .row = "ATT-04", .shape_tag = "B67", .owner = .fused_dag },
     // DRF-04 (2 fused / 0 bespoke)
     .{ .row = "DRF-04", .shape_tag = "B1", .owner = .fused_dag },
     .{ .row = "DRF-04", .shape_tag = "B8", .owner = .fused_dag },
@@ -167,8 +169,8 @@ comptime {
             .bespoke => bespoke += 1,
         }
     }
-    if (fused != 17 or bespoke != 9) {
-        @compileError("FUS2_PR1B_OWNERSHIP must partition 26 shapes (52 parity rows) into 17 fused_dag + 9 bespoke");
+    if (fused != 19 or bespoke != 9) {
+        @compileError("FUS2_PR1B_OWNERSHIP must partition 28 shapes (56 parity rows) into 19 fused_dag + 9 bespoke");
     }
 }
 
@@ -640,8 +642,8 @@ test "qwen4_fus_unit: PR 1b launch shape guards fail closed" {
     try std.testing.expectError(error.InvalidShape, validateRingShape(2, 128, 512, 128, 4));
 }
 
-test "qwen4_fus_unit: FUS2_PR1B_OWNERSHIP partitions 26 shapes into 17 fused_dag + 9 bespoke" {
-    try std.testing.expectEqual(@as(usize, 26), FUS2_PR1B_OWNERSHIP.len);
+test "qwen4_fus_unit: FUS2_PR1B_OWNERSHIP partitions 28 shapes into 19 fused_dag + 9 bespoke" {
+    try std.testing.expectEqual(@as(usize, 28), FUS2_PR1B_OWNERSHIP.len);
     try std.testing.expectEqual(KernelOwner.fused_dag, comptime fus2Pr1bOwner("EPI-01", "M1"));
     try std.testing.expectEqual(KernelOwner.bespoke, comptime fus2Pr1bOwner("ATT-02", "posarr_Q1"));
     try std.testing.expectEqual(KernelOwner.fused_dag, comptime fus2Pr1bOwner("ATT-02", "posarr_Q16"));

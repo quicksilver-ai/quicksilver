@@ -66,7 +66,7 @@ pub const QdObservation = extern struct {
 const c_ffi = if (is_macos) struct {
     extern "c" fn qd_observe(out_obs: *QdObservation) c_int;
     extern "c" fn qd_observe_device(dev: ?*anyopaque, out_obs: *QdObservation) c_int;
-    extern "c" fn qd_observe_all(out_obs: [*]QdObservation, max_obs: usize, out_count: *usize) c_int;
+    extern "c" fn qd_observe_all(out_obs: [*]QdObservation, max_obs: usize, out_count: *usize, out_total_count: ?*usize) c_int;
     extern "c" fn qd_observe_parse_os_version(
         version_str: ?[*:0]const u8,
         out_major: *u32,
@@ -93,14 +93,27 @@ pub fn observeDevice(dev_raw: *anyopaque) ?QdObservation {
     return obs;
 }
 
+pub const ObserveAllResult = struct {
+    slice: []QdObservation,
+    /// Raw total count reported by `MTLCopyAllDevices().count` (may exceed `slice.len` if truncated).
+    total_count: usize,
+};
+
+/// Enumerates all Metal GPUs on macOS into `buf` and returns both the populated slice and raw
+/// `MTLCopyAllDevices().count` total.
+pub fn observeAllWithTotal(buf: []QdObservation) ObserveAllResult {
+    if (comptime !is_macos) return .{ .slice = buf[0..0], .total_count = 0 };
+    if (buf.len == 0) return .{ .slice = buf[0..0], .total_count = 0 };
+    var count: usize = 0;
+    var total_count: usize = 0;
+    if (c_ffi.qd_observe_all(buf.ptr, buf.len, &count, &total_count) != 0) return .{ .slice = buf[0..0], .total_count = 0 };
+    return .{ .slice = buf[0..@min(count, buf.len)], .total_count = @max(total_count, count) };
+}
+
 /// Enumerates all Metal GPUs on macOS into `buf` and returns the populated slice.
 /// Returns an empty slice on non-macOS or when no Metal devices are available.
 pub fn observeAll(buf: []QdObservation) []QdObservation {
-    if (comptime !is_macos) return buf[0..0];
-    if (buf.len == 0) return buf[0..0];
-    var count: usize = 0;
-    if (c_ffi.qd_observe_all(buf.ptr, buf.len, &count) != 0) return buf[0..0];
-    return buf[0..@min(count, buf.len)];
+    return observeAllWithTotal(buf).slice;
 }
 
 pub const OsVersionTriple = struct {

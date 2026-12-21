@@ -9,6 +9,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const device = @import("device.zig");
+const device_facts = @import("device_facts.zig");
 const hal = @import("backend/backend.zig");
 const hold_mod = @import("lifecycle/hold.zig");
 const Error = types.Error;
@@ -17,6 +18,57 @@ const DType = types.DType;
 const MemoryDomain = hal.MemoryDomain;
 const Hold = hold_mod.Hold;
 const HoldContext = hold_mod.HoldContext;
+
+pub const WrapMode = enum {
+    round_out,
+    exact,
+};
+
+const PageBounds = struct {
+    base: usize,
+    off: usize,
+    len: usize,
+};
+
+fn computePageBoundsWithPage(
+    ptr_addr: usize,
+    nbytes: usize,
+    page: usize,
+) ?PageBounds {
+    if (page == 0 or !std.math.isPowerOfTwo(page)) return null;
+    const base = types.alignDown(ptr_addr, page);
+    const off = ptr_addr - base;
+    const eff_end = std.math.add(usize, ptr_addr, @max(nbytes, 1)) catch return null;
+    const end = types.alignUpChecked(eff_end, page) orelse return null;
+    return .{ .base = base, .off = off, .len = end - base };
+}
+
+/// Single-owner host-range zero-copy wrapper (I-2).
+/// Rounds to the joined device's exact host page size in `.round_out` mode, refuses unknown
+/// `page_size` or `max_buffer_bytes` (D5), and refuses spans exceeding `max_buffer_bytes`
+/// before calling `dev.vt.bufferWrapHostNoCopy`.
+pub fn wrapHostRange(
+    dev: device.Device,
+    data_ptr: *const anyopaque,
+    nbytes: usize,
+    mode: WrapMode,
+) Error!WrappedView {
+    const page = try dev.pageSize();
+    const max_buf = try dev.maxBufferBytes();
+    const ptr_addr = @intFromPtr(data_ptr);
+    const eff_len = @max(nbytes, 1);
+    const bounds: PageBounds = switch (mode) {
+        .round_out => computePageBoundsWithPage(ptr_addr, eff_len, page) orelse return Error.InvalidShape,
+        .exact => .{ .base = ptr_addr, .off = 0, .len = eff_len },
+    };
+    if (bounds.len > max_buf) return Error.BufferWrapFailed;
+    const wrapped = try dev.vt.bufferWrapHostNoCopy(
+        dev.raw,
+        @ptrFromInt(bounds.base),
+        bounds.len,
+    );
+    return .{ .mtl_buf = wrapped, .byte_offset = bounds.off };
+}
 
 /// Heap-allocated refcounted owner for a `Buffer`'s backend handle so GPU completed handlers
 /// can retain the buffer past `Buffer.deinit()` and defer residency eviction + buffer release
@@ -27,6 +79,7 @@ pub const BufferHold = struct {
     raw: *anyopaque,
     len: usize = 0,
     residency_slot: hold_mod.ResidencySlot = .{},
+    charge: device_facts.BufferCharge = .{},
 
     /// Single owner of late buffer residency eviction (routed through `HoldContext.evictSlot`
     /// inside `withOwner`). Idempotent: untracks and clears `resident` so a buffer is evicted at
@@ -43,6 +96,7 @@ pub const BufferHold = struct {
         }
         _ = self.evictResidencyOnce();
         self.vt.bufferRelease(self.raw);
+        self.charge.release();
         std.heap.c_allocator.destroy(self);
     }
 
@@ -93,6 +147,48 @@ pub const Buffer = struct {
         const rb = try dev.vt.bufferAlloc(dev.raw, length, domain);
         errdefer dev.vt.bufferRelease(rb.raw);
         const bh = try BufferHold.create(dev.vt, rb.raw, rb.len, hold_ctx);
+        return .{
+            .vt = dev.vt,
+            .raw = rb.raw,
+            .ptr = rb.host_ptr,
+            .len = rb.len,
+            .domain = rb.domain,
+            .hold = bh,
+        };
+    }
+
+    /// Allocate a `Buffer` covered by an admitted `Reservation` (`KvPool.init`, Appendix D).
+    /// Draws `alignUp(length, page)` from `reservation`; any backend length rounding above that
+    /// is charged to the ledger in every build mode (P1-4, R6) and never refused post-alloc.
+    pub fn allocCovered(
+        dev: device.Device,
+        length: usize,
+        reservation: *device_facts.Reservation,
+    ) Error!Buffer {
+        return allocCoveredWithHoldContext(dev, length, reservation, hold_mod.fallbackContext());
+    }
+
+    pub fn allocCoveredWithHoldContext(
+        dev: device.Device,
+        length: usize,
+        reservation: *device_facts.Reservation,
+        hold_ctx: *HoldContext,
+    ) Error!Buffer {
+        const page = try dev.pageSize();
+        const covered_usize = types.alignUpChecked(length, page) orelse return Error.InvalidShape;
+        const covered_u64: u64 = @intCast(covered_usize);
+        if (reservation.ledger == null) return Error.NotAdmitted;
+        if (covered_u64 > reservation.bytes) return Error.MemoryBudgetExceeded;
+
+        const default_domain: MemoryDomain = if (dev.info.has_unified_memory) .unified_shared else .device_local;
+        const rb = try dev.vt.bufferAlloc(dev.raw, length, default_domain);
+        errdefer dev.vt.bufferRelease(rb.raw);
+        const bh = try BufferHold.create(dev.vt, rb.raw, rb.len, hold_ctx);
+        errdefer {
+            bh.hold.ctx.unref();
+            std.heap.c_allocator.destroy(bh);
+        }
+        bh.charge = try reservation.draw(covered_u64, rb.len);
         return .{
             .vt = dev.vt,
             .raw = rb.raw,
@@ -215,24 +311,18 @@ pub const Buffer = struct {
         return t;
     }
 
-    /// Create a one-shot (non-cached) 16 KB page-aligned zero-copy wrapper over an external host pointer.
+    /// Create a one-shot (non-cached) host-page-aligned zero-copy wrapper over an external host pointer.
+    /// Routes through `wrapHostRange(..., .round_out)` using the joined device's exact page size
+    /// and `max_buffer_bytes` ceiling.
     /// Lifetime contract: both `view.mtl_buf` (released via `Buffer.releaseRaw(dev.vt, view.mtl_buf)`)
     /// AND the underlying host pages `data_ptr[0..nbytes]` MUST remain alive until GPU completion
-    /// (`cb.wait()` / `cb.commitAndWait()`) — especially for `unretained = true` command buffers which
-    /// do not retain bound `MTLBuffer`s.
-    /// Use this for ephemeral per-step inputs so they never pollute `WrapCache` or risk stale page mappings.
+    /// (`cb.wait()` / `cb.commitAndWait()`).
     pub fn wrapExternalNoCopy(
         dev: device.Device,
         data_ptr: *const anyopaque,
         nbytes: usize,
     ) Error!WrappedView {
-        const bounds = WrapCache.computePageBounds(@intFromPtr(data_ptr), nbytes);
-        const wrapped = try dev.vt.bufferWrapHostNoCopy(
-            dev.raw,
-            @ptrFromInt(bounds.base),
-            bounds.len,
-        );
-        return .{ .mtl_buf = wrapped, .byte_offset = bounds.off };
+        return wrapHostRange(dev, data_ptr, nbytes, .round_out);
     }
 };
 
@@ -338,6 +428,7 @@ pub const WrapCache = struct {
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 
+    /// Legacy 16 KiB helper kept only for the MLX client-wrap path until Slice C.
     pub fn computePageBounds(ptr_addr: usize, nbytes: usize) struct { base: usize, off: usize, len: usize } {
         const base = types.alignDown(ptr_addr, types.APPLE_PAGE_SIZE);
         const off = ptr_addr - base;
@@ -384,15 +475,10 @@ pub const WrapCache = struct {
         nbytes: usize,
     ) ?WrappedView {
         const ptr_addr = @intFromPtr(data_ptr);
-        const bounds = computePageBounds(ptr_addr, nbytes);
-        const req_end = bounds.base +| bounds.len;
-        const key: WrapKey = .{ .page_base = bounds.base, .page_len = bounds.len };
+        const req_end = std.math.add(usize, ptr_addr, @max(nbytes, 1)) catch return null;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        if (self.map.get(key)) |existing| {
-            return .{ .mtl_buf = existing.raw, .byte_offset = bounds.off, .owner = &existing.hold };
-        }
-        if (self.findEnclosingLocked(bounds.base, req_end)) |span| {
+        if (self.findEnclosingLocked(ptr_addr, req_end)) |span| {
             return .{ .mtl_buf = span.entry.raw, .byte_offset = ptr_addr - span.page_base, .owner = &span.entry.hold };
         }
         return null;
@@ -405,8 +491,11 @@ pub const WrapCache = struct {
         nbytes: usize,
     ) Error!WrappedView {
         if (dev.vt != self.vt) return Error.UnsupportedOperation;
+        const page = try dev.pageSize();
+        const max_buf = try dev.maxBufferBytes();
         const ptr_addr = @intFromPtr(data_ptr);
-        const bounds = computePageBounds(ptr_addr, nbytes);
+        const bounds = computePageBoundsWithPage(ptr_addr, nbytes, page) orelse return Error.InvalidShape;
+        if (bounds.len > max_buf) return Error.BufferWrapFailed;
         const req_end = bounds.base +| bounds.len;
         const key: WrapKey = .{ .page_base = bounds.base, .page_len = bounds.len };
 
@@ -428,11 +517,8 @@ pub const WrapCache = struct {
             }
         }
 
-        const wrapped = try dev.vt.bufferWrapHostNoCopy(
-            dev.raw,
-            @ptrFromInt(bounds.base),
-            bounds.len,
-        );
+        const wrapped_view = try wrapHostRange(dev, @ptrFromInt(bounds.base), bounds.len, .exact);
+        const wrapped = wrapped_view.mtl_buf;
         errdefer dev.vt.bufferRelease(wrapped);
         const ent = std.heap.c_allocator.create(WrapEntry) catch return Error.OutOfMemory;
         ent.* = .{

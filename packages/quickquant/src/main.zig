@@ -131,7 +131,7 @@ pub fn main(init: std.process.Init) !void {
             }
             return;
         }
-        var st = try qs.SafetensorsFile.open(gpa, path);
+        var st = try qs.SafetensorsFile.openHostReadOnly(gpa, path);
         defer st.deinit(null);
         const sum = qq.converter.inspectSafetensors(&st);
         std.debug.print("Safetensors File: {s}\n", .{path});
@@ -189,7 +189,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("qquant plan: unknown plan '{s}'\n", .{plan_name});
             std.process.exit(1);
         };
-        var st = try qs.SafetensorsFile.open(gpa, args[2]);
+        var st = try qs.SafetensorsFile.openHostReadOnly(gpa, args[2]);
         defer st.deinit(null);
         const entries = try qq.converter.buildQuantPlan(gpa, &st, plan);
         defer gpa.free(entries);
@@ -235,7 +235,7 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
         }
-        var st = try qs.SafetensorsFile.open(gpa, in_path);
+        var st = try qs.SafetensorsFile.openHostReadOnly(gpa, in_path);
         defer st.deinit(null);
 
         if (std.mem.endsWith(u8, out_path, ".gguf")) {

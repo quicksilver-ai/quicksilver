@@ -127,7 +127,14 @@ test "types: Arena.init and allocBytes refuse align-up overflow without panickin
     };
     var vt = qs.backend.hip.vtable;
     vt.bufferAlloc = Mock.bufAlloc;
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot(), .facts = facts };
 
     const max = std.math.maxInt(usize);
     try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max));
@@ -1754,11 +1761,19 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
 
     // Note: backend kind is `.cuda` (NOT `.metal`), proving every gate checks vtable slots
     // rather than `info.backend == .metal`.
+    var prof_t5: qs.quickdevice.DeviceProfile = .{};
+    defer prof_t5.deinit(std.testing.allocator);
+    try prof_t5.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_t5.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_t5.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_t5 = try qs.device_facts.initForTest(&prof_t5);
+    defer qs.device_facts.deinitForTest(facts_t5);
     const dev: qs.Device = .{
         .vt = &Rec.vt,
         .raw = DEV_RAW,
         .info = .{ .backend = .cuda, .has_unified_memory = true },
         .env = try qs.config.snapshot(),
+        .facts = facts_t5,
     };
     const queue: qs.Stream = .{ .vt = &Rec.vt, .raw = STREAM_RAW };
     try std.testing.expect(dev.supportsBufferPurge());
@@ -1863,6 +1878,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         .raw = DEV_RAW,
         .info = .{ .backend = .metal, .has_unified_memory = true },
         .env = try qs.config.snapshot(),
+        .facts = facts_t5,
     };
     const null_queue: qs.Stream = .{ .vt = &Rec.null_vt, .raw = STREAM_RAW };
     try std.testing.expect(!null_dev.supportsBufferPurge());
@@ -1917,6 +1933,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .raw = DEV_RAW,
             .info = .{ .backend = .cuda, .has_unified_memory = true },
             .env = try qs.config.snapshot(),
+            .facts = facts_t5,
         };
         const p_queue: qs.Stream = .{ .vt = pvt, .raw = STREAM_RAW };
         try std.testing.expect(!p_queue.supportsResidency());
@@ -2996,7 +3013,14 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     Mock.fail_wait = false;
     Mock.event_counter = 0;
 
-    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{}, .env = try qs.config.snapshot() };
+    var prof_sched: qs.quickdevice.DeviceProfile = .{};
+    defer prof_sched.deinit(std.testing.allocator);
+    try prof_sched.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_sched.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_sched.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_sched = try qs.device_facts.initForTest(&prof_sched);
+    defer qs.device_facts.deinitForTest(facts_sched);
+    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_sched };
     const alloc = std.testing.allocator;
 
     // 1. Corrected L3 vertical slice: acquire -> double-acquire rejected -> abort -> acquire ->
@@ -3431,6 +3455,7 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3445,7 +3470,7 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(0, .ok));
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(lid + 1, .ok));
     {
-        var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4 });
+        var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4, .bytes_per_page = 4096 });
         defer exh.deinit();
         const hx = try exh.open();
         try exh.setNextLeaseIdForTest(std.math.maxInt(kv.LeaseId));
@@ -3485,6 +3510,7 @@ test "kv ledger P11/B08: SeqHandle generation rejects stale reuse and retires at
         .max_slots = 2,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3538,6 +3564,7 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3614,6 +3641,7 @@ test "kv ledger S05: rewind is shrink-only, releases tail pages, refuses open le
         .max_slots = 2,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3646,6 +3674,7 @@ test "kv ledger S09: lease owns independent table memory across interleaved step
         .max_slots = 4,
         .num_pages = 16,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3681,6 +3710,7 @@ test "kv ledger C01: contiguous_mode caps sequences to one page and pins until c
         .max_slots = 2,
         .num_pages = 2,
         .page_size = 8,
+        .bytes_per_page = 4096,
         .contiguous_mode = true,
     });
     defer ledger.deinit();
@@ -3719,6 +3749,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3884,6 +3915,7 @@ test "kv ledger E07/B03: end(keep_len) donates only full committed pages under m
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3927,6 +3959,7 @@ test "kv ledger B02/B07/B10/B11: bind allocates pre-execute, cancel mid-step dra
         .max_slots = 2,
         .num_pages = 4,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3983,6 +4016,7 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4073,6 +4107,7 @@ test "kv ledger T01: owner-thread check enforced on all mutations and owner-gate
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4161,6 +4196,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4201,6 +4237,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
         .max_slots = 2,
         .num_pages = 2,
         .page_size = 4,
+        .bytes_per_page = 4096,
         .contiguous_mode = true,
     });
     defer contig.deinit();
@@ -4215,6 +4252,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
         .max_slots = 4,
         .num_pages = 3,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4260,7 +4298,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     var fail_idx: usize = 0;
     while (fail_idx < 48) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
-        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096 });
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
@@ -4313,7 +4351,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     fail_idx = 0;
     while (fail_idx < 32) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
-        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096 });
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
@@ -5301,9 +5339,16 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         Counting.reset();
         const step_hc = try qs.HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit);
         defer step_hc.destroy();
+        var prof_k: qs.quickdevice.DeviceProfile = .{};
+        defer prof_k.deinit(std.testing.allocator);
+        try prof_k.setField(std.testing.allocator, .page_size, 16384, .host);
+        try prof_k.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+        try prof_k.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+        const facts_k = try qs.device_facts.initForTest(&prof_k);
+        defer qs.device_facts.deinitForTest(facts_k);
         var ctx = qs.Context{
             .allocator = std.testing.allocator,
-            .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
+            .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = facts_k },
             .queue = stream,
             .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
             .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Counting.vt, step_hc),
@@ -5729,7 +5774,14 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     };
     vt.deviceInitDefault = DevMock.devInit;
     vt.deviceRelease = DevMock.devRel;
-    var init_dev = try qs.Device.initWithVTable(&vt);
+    var prof_p0a: qs.quickdevice.DeviceProfile = .{};
+    defer prof_p0a.deinit(std.testing.allocator);
+    try prof_p0a.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_p0a.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_p0a.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_p0a = try qs.device_facts.initForTest(&prof_p0a);
+    defer qs.device_facts.deinitForTest(facts_p0a);
+    var init_dev = try qs.Device.initForTest(&vt, facts_p0a);
     defer init_dev.deinit();
     const eager_v2 = init_dev.env.eager_v2;
     var pso_a_raw: u8 = 0;
@@ -6812,9 +6864,16 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     const fus_queue: qs.Stream = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) };
     const fus_hc = try qs.HoldContext.createForQueue(fus_queue.raw, fus_queue.vt.residencyAdd, fus_queue.vt.residencyRemove, fus_queue.vt.residencyCommit);
     defer fus_hc.destroy();
+    var prof_fus: qs.quickdevice.DeviceProfile = .{};
+    defer prof_fus.deinit(std.testing.allocator);
+    try prof_fus.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_fus.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_fus.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_fus = try qs.device_facts.initForTest(&prof_fus);
+    defer qs.device_facts.deinitForTest(facts_fus);
     var ctx = qs.Context{
         .allocator = std.testing.allocator,
-        .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
+        .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = facts_fus },
         .queue = fus_queue,
         .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
         .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Mock.vt_metal, fus_hc),
@@ -10368,12 +10427,20 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
     FakeWrap.reset();
     var wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &FakeWrap.vt);
     defer wraps.deinit();
+    var prof_1022: qs.quickdevice.DeviceProfile = .{};
+    defer prof_1022.deinit(std.testing.allocator);
+    try prof_1022.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_1022.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_1022.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_1022 = try qs.device_facts.initForTest(&prof_1022);
+    defer qs.device_facts.deinitForTest(facts_1022);
     var dev_sentinel: u64 = 1;
     const dev: qs.Device = .{
         .vt = &FakeWrap.vt,
         .raw = @ptrCast(&dev_sentinel),
         .info = .{ .backend = .metal },
         .env = try qs.config.snapshot(),
+        .facts = facts_1022,
     };
 
     const PG: usize = qs.types.APPLE_PAGE_SIZE;
@@ -10489,4 +10556,8 @@ test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_s
         try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx.shouldUseMlxSdpa2Pass(info_nm, 8, 8, 1024));
         try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx.mlxSdpa2PassBlocks(info_nm, 8, 1, 16384));
     }
+}
+
+test {
+    _ = @import("pagesize_slice_b_tests.zig");
 }

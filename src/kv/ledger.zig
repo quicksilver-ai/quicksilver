@@ -88,7 +88,7 @@ pub const LedgerConfig = struct {
     max_slots: u32,
     num_pages: u32,
     page_size: u32,
-    bytes_per_page: u64 = 4096,
+    bytes_per_page: u64,
     /// Contiguous pool mode: each sequence holds at most one page (`page_size == capacity`).
     contiguous_mode: bool = false,
     /// Enforce single-owner thread access on every mutation (debug/safe check + `WrongThread` error).
