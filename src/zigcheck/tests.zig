@@ -3402,11 +3402,12 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369) + 8 production raw path-op FS-N entries (#909).
     try std.testing.expectEqual(@as(usize, 14), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (O5 = 41 allow rows, 12 follow-up #909 rows, 2 owner rows).
+    // FS-N5 whole-repo extern gate invariants (42 allow rows, 12 follow-up #909 rows, 2 owner rows).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 2), fsn5_live.rule.extern_gate.owner_rows.len);
+    try std.testing.expectEqual(@as(usize, 42), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);
@@ -4593,6 +4594,18 @@ test "FS-N5 extern_gate & FS-N6 no_inline_asm: catches all extern/asm forms, enf
             .src =
             \\pub fn f() void {
             \\    asm volatile ("bl _dlopen");
+            \\}
+            \\
+            ,
+        },
+        .{
+            .path = "src/asm_operands.zig",
+            .src =
+            \\pub fn f() usize {
+            \\    return asm volatile ("svc #0x80"
+            \\        : [ret] "={x0}" (-> usize),
+            \\        : [num] "{x16}" (@as(usize, 20)),
+            \\    );
             \\}
             \\
             ,
