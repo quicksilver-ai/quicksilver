@@ -1,0 +1,24 @@
+package:
+  name: quickgroup-rdna-sampling
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Native AMD RDNA assembly sampling kernels (gfx1151); endpoints: [hip] is a package-matching label for quickdevice's current gfx1151 mapping, not a runtime choice (#310)"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+endpoints:
+  - hip
+
+scripts:
+  test: zig build quickgroup-rdna-sampling-test
+
+dependencies:
+  quickgroup-common:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/common
+    version: "^0.1.0"
