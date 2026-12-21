@@ -372,12 +372,12 @@ The maintainers plan a static choice: a package dependency or a kernel pin decid
 
 ## Checks
 
-Each group's `quickpack.yaml` names its test command under `scripts.test`. Counts of graphs, proofs and tests come from these commands; this page does not repeat them. On a pull request, CI runs none of these checks except the GPU check, which it skips only when every changed path is in `scripts/ci/gpu-nax-paths.txt`. The Check commands block gives the CI events of each check.
+Each group's `quickpack.yaml` names its test command under `scripts.test`. Counts of graphs, proofs and tests come from these commands; this page does not repeat them. [METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when each CI job runs, including the GPU lanes. The Check commands block gives the CI events of each check.
 
 <details>
 <summary>Check commands</summary>
 
-"Through `zig build test`" means the merge queue and pushes to main. On a pull request, `ci.yml` does not run `zig build test`. Its "PR fast host-only gate" step runs `mg1-graph-audit`, `fsopen-test` and static checks, but none of the checks in this table.
+"Through `zig build test`" means the macOS job in `ci.yml`, which runs `zig build test`.
 
 | Check | Command | What it shows | In CI |
 |---|---|---|---|
@@ -389,7 +389,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | Qwen4 candidate parity | `zig build qwen4-fus-parity` | Candidates with a Metal control must match it bit for bit | No |
 | Qwen4 candidate timing | `zig build qwen4-fus-bench -Dmicrobench=<path>` | Paired A/B timing and bit-exact checks of candidates against their controls, on a GPU | No |
 | Cross-backend compile | `.github/workflows/kernel-groups-aot.yml` | On Linux, group and generated sources compile for CUDA (Clang and NVRTC), AMD RDNA 4 and CDNA3, and to LLVM IR. No job in this workflow compiles Metal. | Only on pushes to main that change `packages/groups/**`, `scripts/check-kernel-groups-aot.sh` or the workflow, and on manual runs. Not on pull requests. |
-| Metal compile | `scripts/check-kernel-groups-aot.sh --metal` | On macOS, group sources and the `qs-fusion-gen --device-msl` sources compile to metallibs with the pinned Metal toolchain. The script deletes the metallibs when it exits. | Yes. In the merge queue and on pushes to main, the macOS job in `ci.yml` runs it. Not on pull requests. |
+| Metal compile | `scripts/check-kernel-groups-aot.sh --metal` | On macOS, group sources and the `qs-fusion-gen --device-msl` sources compile to metallibs with the pinned Metal toolchain. The script deletes the metallibs when it exits. | Yes, in the macOS job in `ci.yml` |
 
 </details>
 

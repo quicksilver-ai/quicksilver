@@ -1,57 +1,36 @@
 # Quicksilver (`quicksilver-ai/quicksilver`)
 
-Quicksilver is a standalone multi-backend Zig GPU compute runtime and modular `quick*` large language model (LLM) serving ecosystem. It replaces MLX with direct native GPU backends, zero graph overhead, strict math parity, and an optional partial `mlx-c` Application Binary Interface (ABI).
+Quicksilver is a multi-backend GPU compute runtime for large language model (LLM) inference, written in Zig, with a set of `quick*` packages for serving. It encodes GPU dispatches directly instead of building a lazy graph as MLX does. It also offers an optional, partial `mlx-c` compatible C ABI.
 
-Start with the [Metal and Quickpack epics](docs/EPIC.md). Read the full architecture and ABI guide in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). See [docs/DESIGN.md](docs/DESIGN.md) for design background and target baselines, and [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for the qsenv-owned table of environment variables.
-
-See the [Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, execution paths and Metal-only fallback policy.
+Start with the [roadmap](docs/EPIC.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the code on main: the runtime layers, the [backend status](docs/ARCHITECTURE.md#backend-status), the C ABI, the packages and the build commands. [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) lists the environment variables. [docs/DESIGN.md](docs/DESIGN.md) records the original design of 2026-12-14 and its reasons; it does not describe main today. The [Qwen4 port](docs/QWEN4-PORT.md) covers the Qwen4 plugin and its Metal-only fallback policy.
 
 ## Core Runtime and MLX-Compatible ABI
 
-- **`quicksilver`** (`src/root.zig`, `libquicksilver`):
-  - **Multi-Backend Hardware Abstraction Layer (HAL, `src/backend/`)**: Portable `QsBackendVTable` (`QS_BACKEND_ABI_VERSION = 3`) with dynamic discovery of backend plugins. See [backend plugins](docs/ARCHITECTURE.md#backend-plugins).
-  - **Zero-Overhead Execution**: `SlabPool`, 256-byte-aligned `Arena`, 16 KB zero-copy `WrapCache`, `Encoder`, `ReplayGraph`, `custom_kernel` (`KernelDesc`/`GeneratedKernel`), `KernelBundle`, and zero-copy `mmap` Safetensors loaders (`SafetensorsFile`, `ShardedSafetensors`).
-  - **High-Level Ops**: 36 tensor ops (`src/ops.zig`) plus 8 fused LLM primitives (`src/ext/llm.zig`: `rmsNormResidual`, `fusedGateUp`, `ropePagedKvAppend`, `pagedGqaAttention`, `moeRouteTopK`, `greedyArgmax`, `gdnStep`, `quantLinear`).
-  - **MLX-Compatible ABI**:
-    - `quicksilver.mlx` (`src/mlx_compat/mlx.zig`) provides MLX-style Zig calls with zero `libmlxc` linkage.
-    - `zig build lib -Dexport-mlx-abi=true` exports the Quicksilver C ABI (`include/quicksilver.h` and `include/quicksilver_ext.h`) plus a partial `mlx_*` C ABI in `libquicksilver`. [ARCHITECTURE.md](docs/ARCHITECTURE.md#2-mlx-compatible-abi) lists the symbols.
-  - **Language Bindings**: Swift (`bindings/swift/`) and Python (`bindings/python/`).
+The `quicksilver` module (`src/root.zig`) and the `libquicksilver` library hold the runtime. [ARCHITECTURE.md](docs/ARCHITECTURE.md#1-runtime-layers-and-abstractions) describes its layers. The general operations are in `src/ops.zig`, and the fused LLM operations are in `src/ext/llm.zig`; the `pub fn` declarations in each file give the current set. `quicksilver.mlx` and the `mlx_*` C exports give partial MLX compatibility ([MLX-compatible ABI](docs/ARCHITECTURE.md#2-mlx-compatible-abi)).
 
 ## SlabPool Warmbuffer
 
-Quicksilver's `SlabPool` includes a generic, budgeted **Warmbuffer** pre-allocator that pre-allocates size-class slabs, touches every 16 KiB unified-memory VM page (`WARM_PAGE_STRIDE`), and commits Metal `MTLResidencySet` entries in a single batch. This eliminates first-request `newBufferWithLength`, residency ioctl, and macOS VM zero-fill page-fault stalls for any model or caller without per-plugin `mlx_zeros` workarounds.
+Quicksilver's `SlabPool` includes a generic, budgeted **Warmbuffer** pre-allocator that pre-allocates size-class slabs, touches every 16 KiB unified-memory VM page (`WARM_PAGE_STRIDE`), and commits Metal `MTLResidencySet` entries in a single batch. This moves the `newBufferWithLength` calls, residency ioctls and macOS VM zero-fill page faults out of the first request, for any model or caller, without per-plugin `mlx_zeros` workarounds.
 
 - **Environment Variable**:
-  - See [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for `QUICKSILVER_WARM_POOL_MB` (default: `64` MiB across a balanced `64 KiB .. 64 MiB` ladder; `0` disables automatic startup prewarm).
+  - `QUICKSILVER_WARM_POOL_MB` sets the startup budget. [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) gives its grammar and default.
 - **Zig API**:
   - `qs.SlabPool.warmBufferPool(budget_bytes)` / `qs.SlabPool.warmSpecs(specs, budget_bytes)` using `qs.SlabPool.WarmSpec` (`{ .bytes, .count }`).
   - `qs.mlx.prewarmPool(budget_bytes)` / `qs.mlx.prewarmPoolSpecs(specs, budget_bytes)`.
 - **C ABI** (`include/quicksilver_ext.h`):
-  - `size_t qs_mlx_prewarm_pool(size_t budget_bytes);` — lazily initializes the runtime if needed and returns total bytes warmed (`0` on error or when `budget_bytes == 0`).
+  - `size_t qs_mlx_prewarm_pool(size_t budget_bytes);` initializes the runtime if needed and returns the total bytes warmed (`0` on error or when `budget_bytes == 0`).
 - **Tuning Guidance**:
-  - Keep the default `64` MiB for low idle memory footprint and fast cold-start decode.
+  - Keep the default budget for a low idle memory footprint and fast cold-start decode.
   - Set `QUICKSILVER_WARM_POOL_MB=128`–`512` (or call `qs_mlx_prewarm_pool` / `prewarmPoolSpecs`) for long-context prefill servers to pre-warm `32 MiB` / `64 MiB` slabs.
   - Set `QUICKSILVER_WARM_POOL_MB=0` for short-lived CLI tools or memory-constrained tests where startup allocation should be skipped.
 
 ## Modular GPU Backend Extensions (`packages/backends/`)
 
-Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Builds are denied by default. Approve each build with `qpk approve`, then run `qpk install --allow-builds`, as in the [Quickstart](#quickstart-qpk-and-quickdevice). [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval rules. The RDNA and HIP stubs below remain source build targets.
-
-- **`quickmetal`** (live): Apple Metal 3.2 and Metal 4.x Neural Accelerator (NAX) Metal Performance Primitives (MPP), `MTLSharedEvent`, and tiled BF16/quantized GEMMs. It is built into `libquicksilver` and also builds as the plugin `libquickmetal.dylib`. See the [QuickMetal README](packages/backends/quickmetal/README.md).
-- **`quickcuda`** uses the Linux CUDA driver and NVRTC. Native fast-lossless preflight accepts FP32 and BF16 RMSNorm and BF16 SwiGLU and GeGLU. A full CUDA decoder still requires additional operations.
-- **`quickrdna4`** (`libquickrdna4.{so,dylib}`, VTable stub): Direct AMD RDNA 4 (`gfx1200`/`gfx1201`) `/dev/kfd` HSA-AQL and HSACO contract stub.
-- **`quickhip`** (`libquickhip.{so,dylib}`, VTable stub): AMD ROCm/HIP and hipRTC contract stub.
+Quickpack 0.6.0 accepts `qpk add backend:metal` and `qpk add backend:cuda`. Builds are denied by default. Approve each build with `qpk approve`, then run `qpk install --allow-builds`, as in the [Quickstart](#quickstart-qpk-quickdevice-and-qsrv). [QUICKPACK-SUPPORT.md](docs/QUICKPACK-SUPPORT.md#upgrade-and-recover) gives the approval rules. [ARCHITECTURE.md](docs/ARCHITECTURE.md#backend-status) gives the status of each backend. The [QuickMetal](packages/backends/quickmetal/README.md) and [QuickCUDA](packages/backends/quickcuda/README.md) READMEs explain how to build and test those plugins.
 
 ## Companion Packages (`packages/`)
 
-- **`quickpack` (`qpk` CLI)**: YAML package manager (`quickpack.yaml`, `quickpack.lock` v4) supporting monorepo `subdir:` paths, SemVer git tags (`<pkg>@X.Y.Z`), and per-endpoint `entrypoints:`. Includes the Package Adapter Layer (for repos like `ddalcu/mlx-serve` and `davidtai/turbonax`, with overlays under `adapters/`), root `licenses:` checks with `THIRD_PARTY_NOTICES.md` generation (`qpk notices --write`), dependency patching, `qpk scan`, and `qpk skill install`.
-- **`quickserve` (`qsrv` CLI)**: OpenAI-compatible HTTP server that selects serving recipes (`qsrv recipe show`). See [ARCHITECTURE.md](docs/ARCHITECTURE.md#4-the-quick-package-ecosystem).
-- **`quickdevice` (`quickdevice` CLI and `libquickdevice`)**: Probes native GPU and host hardware, writes `~/.quickdevice/device.yaml` (or a narrowing `./quickdevice.yaml` project overlay), matches recipes deterministically (see [Quickdevice README](packages/quickdevice/README.md#decisions)), and exposes a pinned C11 ABI (`packages/quickdevice/include/quickdevice.h`).
-- **`quickengine`**: Standalone `mlx_serve_engine_v1` / `qs_engine_v1` C-ABI engine (`Threading.own_thread`, zero `libmlx` dependency) with pluggable `QsModelVtable` and deterministic sampling.
-- **`quickdraft`**: Speculative and tree drafting (`SpecTree`, up to 512 nodes via `[8]u64` ancestor bitsets, RoPE/attention masks, greedy and speculative verify).
-- **`quickbatch`**: Continuous `BatchScheduler` (chunked prefill and decode) and pinned Least Recently Used (LRU) `RadixPrefixCache`.
-- **`quickquant` (`qquant` CLI)**: 27-format quantization toolkit (FP8, MXFP, NVFP4, HINT8/4L/4M, MLX Q8–Q2, GGUF K-quants, AWQ/GPTQ, NF4, BitNet). Supports GGUF v3 and Safetensors I/O, calibration, Kullback-Leibler Divergence (KLD) / Perplexity (PPL) evaluation, built-in quantization plans (`qquant plans`), and bit-budget allocation.
-- **`quickstream`**: Multi-shard zero-copy weight streaming (`ShardIndex`, `WindowStreamer`, `HotSlabCache`), async Direct Memory Access (DMA) `TransferRing`, lock-free `SpscTokenRing`, UTF-8 buffering, and OpenAI Server-Sent Events (SSE) formatting.
+Each directory under `packages/` is one package, and its `quickpack.yaml` states its role. [ARCHITECTURE.md](docs/ARCHITECTURE.md#4-the-quick-package-ecosystem) describes the packages on the serving path: `quickpack` (`qpk`), `quickdevice`, `quickserve` (`qsrv`) and `quickengine`.
 
 ## Quickstart (`qpk`, `quickdevice`, and `qsrv`)
 
@@ -70,20 +49,7 @@ qsrv recipe show                           # Show the serving recipe selected fo
 
 ## Build and Test
 
-Run builds and GPU tests on the target GPU host:
-
-```sh
-zig build test                                   # Headless CPU tests across all packages
-zig build backends -Doptimize=ReleaseFast        # Build quickmetal, quickcuda, quickrdna4, quickhip
-zig build lib -Doptimize=ReleaseFast \
-    -Dexport-mlx-abi=true                        # Build libquicksilver (Quicksilver and partial mlx_* C ABI)
-zig build qpk -Doptimize=ReleaseFast             # Build Quickpack (qpk) CLI
-zig build qsrv -Doptimize=ReleaseFast            # Build Quickserve (qsrv) CLI
-zig build qquant -Doptimize=ReleaseFast          # Build Quickquant (qquant) CLI
-zig build quickdevice -Doptimize=ReleaseFast     # Build Quickdevice CLI
-zig build quickdevice-lib -Doptimize=ReleaseFast # Build libquickdevice + zig-out/include/quickdevice.h
-zig build gpu-test -Doptimize=ReleaseFast        # Live Apple Silicon Metal + NAX GPU suite
-```
+[ARCHITECTURE.md](docs/ARCHITECTURE.md#6-build-targets-reference) lists the build and test commands. `zig build test` runs the headless CPU tests. GPU tests need an Apple Silicon Metal host.
 
 ### Native LLM operations
 

@@ -16,7 +16,7 @@
 | [METAL-TESTS.tsv](METAL-TESTS.tsv) | The test sources and parity cases for each export | `parity.py --check` fails on a stale test map or an export with no test call. |
 | [METAL-API.tsv](METAL-API.tsv) | A dated planning snapshot (2026-12-15) of the scope scan from the Qwen4 plugin and TurboNAX. It has no export column and is not kept current. | None. |
 
-CI runs both checks in the macOS CI job on `merge_group` and on pushes to `main`.
+CI runs both checks in the macOS CI job ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when it runs).
 
 ## Scope actions
 
