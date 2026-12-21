@@ -1060,12 +1060,16 @@ test "hsaco_validator: parseFpModeSpec, parseAsmContractsAlloc, and lookupAsmCon
         "kernels/gfx1201/a.s\tgfx1201\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
     try std.testing.expectError(HsacoError.UnknownChip, parseAsmContractsAlloc(a, bad_chip_tsv));
 
-    // Path traversal, dir-vs-chip mismatch, leading-dash filename, space in entry, and vgpr overflow all fail closed.
+    // Path traversal, dir-vs-chip mismatch, leading-dash/dot, `..`, invalid charset, invalid entry name, and vgpr overflow all fail closed.
     for ([_][]const u8{
         ASM_CONTRACTS_HEADER ++ "\n../../etc/x.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
         ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1201/a.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
         ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/-bad.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
+        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/.hidden.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
+        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a..b.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
+        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a$b.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
         ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\ta b\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
+        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\t1abc\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
         ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t4294967295\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
     }) |bad_path_tsv| {
         try std.testing.expectError(HsacoError.MalformedContract, parseAsmContractsAlloc(a, bad_path_tsv));
