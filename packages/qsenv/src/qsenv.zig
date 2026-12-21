@@ -222,7 +222,7 @@ pub const TABLE = [_]VarSpec{
         .name = "QUICKSILVER_UNRETAINED_CB",
         .kind = .bool_01,
         .images = .{ .libquicksilver = true },
-        .default_bool = false,
+        .default_bool = true,
         .grammar_hint = "`0` \\| `1`",
         .consumer = "src/mlx_compat/mlx.zig (ActiveStream CBs)",
         .doc = "Use unretained Metal command buffers for Hold-tracked streams (temporary toggle tracked for removal in #464 P2).",
