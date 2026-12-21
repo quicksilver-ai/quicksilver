@@ -47,6 +47,7 @@ pub const Snapshot = struct {
     trace_cuda: bool,
     eager_v2: bool,
     unretained_cb: bool,
+    strict_cow: bool,
 };
 
 /// Single load-once state machine wrapping `qsenv.Memo(.libquicksilver)` plus the validated
@@ -105,6 +106,7 @@ pub const Memo = struct {
             .trace_cuda = cfg.get(.trace_cuda),
             .eager_v2 = cfg.get(.eager_v2),
             .unretained_cb = cfg.get(.unretained_cb),
+            .strict_cow = cfg.get(.strict_cow),
         };
     }
 
@@ -159,6 +161,12 @@ pub fn endpoint() types.Error!?[]const u8 {
 pub fn mathOrder() types.Error!types.MathOrder {
     const memo = try loadProcessEnv();
     return toTypesMathOrder(memo.inner.cfg.get(.math_order));
+}
+
+/// Pre-object getter for `QUICKSILVER_STRICT_COW`, loading the memo on first use.
+pub fn strictCowCustomWrites() types.Error!bool {
+    const memo = try loadProcessEnv();
+    return memo.inner.cfg.get(.strict_cow);
 }
 
 /// Returns the sticky environment diagnostic after ensuring the process memo has been loaded,

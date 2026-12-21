@@ -1888,6 +1888,7 @@ pub const ActiveSession = struct {
     prev: ?*ActiveSession = null,
     capture_allocs: ?*std.ArrayListUnmanaged(ext.replay.ArenaAlloc) = null,
     capture_retained: ?*std.ArrayListUnmanaged(*ArrayBox) = null,
+    capture_in_specs: ?*std.ArrayListUnmanaged(NativeGraph.InputSpec) = null,
     capture_saw_managed_read: bool = false,
     capture_saw_managed_write: bool = false,
     capture_allocator: std.mem.Allocator = std.heap.c_allocator,
@@ -2592,6 +2593,76 @@ fn encodeOpImpl(
     }
 }
 
+fn boxIsCaptureRetained(box: *const ArrayBox) bool {
+    const sess = tls_session orelse return false;
+    if (!sess.record_only) return false;
+    const ret_list = sess.capture_retained orelse return false;
+    for (ret_list.items) |existing| {
+        if (existing == box) return true;
+    }
+    return false;
+}
+
+/// Validate explicitly declared `write_inputs` custom-kernel inputs before allocating outputs,
+/// copying non-contiguous inputs, or mutating session/wave-engine state (#813).
+///
+/// Applies ONLY when the kernel has a declared write mask (`declared_write_inputs != null`);
+/// undeclared kernels never trigger these guards (following #875's `WriteSet` design).
+///
+/// 1. Always fail closed (`Error.ImmutableBuffer`) when a declared writable slot targets
+///    immutable storage (`.managed_payload` or `.tiny_const`, matching #875).
+/// 2. Under `QUICKSILVER_STRICT_COW=1` (`root.types.resolveStrictCowForCustomWrites`), fail closed
+///    (`Error.SharedBufferAlias`) when a declared writable slot or any ancestor along its
+///    `.view_of` chain has another live CPU owner (via tear-free `Hold.cpuRefCount()`).
+fn validateCustomWriteInputs(
+    inputs: []const *ArrayBox,
+    declared_write_inputs: ?u32,
+    caller_retained_inputs: bool,
+    strict_cow_env_default: bool,
+) ext.Error!void {
+    const write_in_mask = declared_write_inputs orelse return;
+    if (write_in_mask == 0) return;
+    const strict_cow = root.types.resolveStrictCowForCustomWrites(strict_cow_env_default);
+    for (inputs, 0..) |ib, idx| {
+        if (!root.op_contract.isWriteInputSlot(write_in_mask, idx)) continue;
+        const rb = ib.rootBox();
+        if (rb.storage == .managed_payload or rb.storage == .tiny_const) {
+            return ext.Error.ImmutableBuffer;
+        }
+        if (strict_cow) {
+            const leaf_cpu_refs = ib.hold.cpuRefCount();
+            var direct_ib_in_count: u32 = 0;
+            if (caller_retained_inputs) {
+                for (inputs) |other| {
+                    if (other == ib) direct_ib_in_count += 1;
+                }
+            }
+            const leaf_cap_ret: u32 = @intFromBool(boxIsCaptureRetained(ib));
+            const max_leaf_sole: u32 = 1 + direct_ib_in_count + leaf_cap_ret;
+            if (leaf_cpu_refs > max_leaf_sole) {
+                return ext.Error.SharedBufferAlias;
+            }
+            if (ib != rb) {
+                var cur: *ArrayBox = switch (ib.storage) {
+                    .view_of => |parent| parent,
+                    else => unreachable,
+                };
+                while (true) {
+                    const anc_cpu_refs = cur.hold.cpuRefCount();
+                    const anc_cap_ret: u32 = @intFromBool(boxIsCaptureRetained(cur));
+                    if (anc_cpu_refs > 1 + anc_cap_ret) {
+                        return ext.Error.SharedBufferAlias;
+                    }
+                    switch (cur.storage) {
+                        .view_of => |parent| cur = parent,
+                        else => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Allocates custom-kernel outputs (using `.timeline` when encoding into stream 0's timeline CB,
 /// or `.idle`/arena in sessions) and encodes the custom Metal kernel in the same call.
 fn encodeCustomOp(
@@ -2615,6 +2686,18 @@ fn encodeCustomOp(
         if (sess.record_only) {
             recordCapturedExternalBoxes(sess, inputs, write_set, false);
             recordCapturedExternalBoxes(sess, eff_outputs, null, true);
+            if (write_set.basis == .declared and write_set.may_write != 0) {
+                if (sess.capture_in_specs) |in_specs| {
+                    for (inputs, 0..) |ib, idx| {
+                        if (!write_set.isWritten(idx)) continue;
+                        if (ib.tensor.patch_id) |pid| {
+                            if (pid < in_specs.items.len) {
+                                in_specs.items[pid].explicit_custom_write = true;
+                            }
+                        }
+                    }
+                }
+            }
         } else if (sess.wave_engine) |we| {
             wavePrepareOp(we, sess.enc, inputs, eff_outputs, write_set);
         }
@@ -2849,6 +2932,7 @@ pub const NativeGraph = struct {
         ndim: u8,
         shape: [ext.types.MAX_DIMS]i32,
         strides: [ext.types.MAX_DIMS]i64,
+        explicit_custom_write: bool = false,
     };
 
     allocator: std.mem.Allocator,
@@ -2988,6 +3072,7 @@ pub const NativeGraph = struct {
             .non_recordable = false,
             .capture_allocs = &cs.allocs,
             .capture_retained = &cs.retained,
+            .capture_in_specs = &self.in_specs,
             .capture_allocator = std.heap.c_allocator,
         };
         pushSession(&cs.session);
@@ -3413,6 +3498,11 @@ pub const NativeGraph = struct {
                     if (spec.shape[d] > 1 and b.tensor.strides[d] != spec.strides[d]) {
                         return ext.Error.InvalidShape;
                     }
+                }
+                if (spec.explicit_custom_write) {
+                    const one_box = [_]*ArrayBox{b};
+                    const strict_cow_env = if (self.rt) |rt| rt.ctx.dev.env.strict_cow else false;
+                    try validateCustomWriteInputs(&one_box, 0b0001, false, strict_cow_env);
                 }
             }
             dst_slice[i] = b.tensor;
@@ -11779,24 +11869,52 @@ pub fn mlx_fast_metal_kernel_apply(
     const cfg: *ConfigBox = @ptrCast(@alignCast(c.ctx orelse return -1));
     const iv: *VecArrayBox = @ptrCast(@alignCast(inputs.ctx orelse return -1));
 
+    var orig_boxes: [ext.types.MAX_METAL_BUFFERS]*ArrayBox = undefined;
     var in_tensors: [ext.types.MAX_METAL_BUFFERS]ext.Tensor = undefined;
     var in_boxes: [ext.types.MAX_METAL_BUFFERS]*ArrayBox = undefined;
+    var is_temp_copy: [ext.types.MAX_METAL_BUFFERS]bool = @splat(false);
     var out_specs: [16]OutputSpec = undefined;
     var out_boxes: [16]*ArrayBox = undefined;
     if (iv.items.items.len != kb.input_names.len or cfg.outputs.items.len != kb.output_names.len or
         iv.items.items.len > in_tensors.len or cfg.outputs.items.len > out_specs.len) return -1;
 
-    var n_in: usize = 0;
-    defer for (in_boxes[0..n_in]) |ib| ib.release();
+    const n_orig = iv.items.items.len;
     for (iv.items.items, 0..) |a, i| {
         const b = boxFromArr(a) orelse return -1;
         if (b.storage == .empty) return -1;
+        orig_boxes[i] = b;
+    }
+
+    const rt_ck = getRuntime() catch return -1;
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    kb.applied = true;
+    const declared_write_inputs = kb.declared_write_inputs;
+    _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+
+    // Validate original inputs ONCE before any `copyBoxContiguous` copy or output allocation (#813).
+    // Only declared masks trigger `ImmutableBuffer` / `SharedBufferAlias`; `iv.items` holds one
+    // retained ref per element for the call duration, so pass `true`.
+    validateCustomWriteInputs(orig_boxes[0..n_orig], declared_write_inputs, true, rt_ck.ctx.dev.env.strict_cow) catch |e| {
+        recordError(@errorName(e));
+        return -1;
+    };
+
+    var n_in: usize = 0;
+    defer for (in_boxes[0..n_in], is_temp_copy[0..n_in]) |ib, owned| {
+        if (owned) ib.release();
+    };
+    for (orig_boxes[0..n_orig], 0..) |b, i| {
         // Match MLX semantics: `ensure_row_contiguous` materializes non-contiguous inputs!
         if (kb.ensure_row_contiguous and !b.tensor.isRowContiguous()) {
-            in_boxes[i] = copyBoxContiguous(b) catch return -1;
+            in_boxes[i] = copyBoxContiguous(b) catch |e| {
+                recordError(@errorName(e));
+                return -1;
+            };
+            is_temp_copy[i] = true;
         } else {
-            b.retain();
+            // Borrow directly from `iv.items` (which already retains `b` for the call duration).
             in_boxes[i] = b;
+            is_temp_copy[i] = false;
         }
         n_in = i + 1;
         in_tensors[i] = in_boxes[i].tensor;
@@ -11811,12 +11929,6 @@ pub fn mlx_fast_metal_kernel_apply(
     var out_name_slices: [16][]const u8 = undefined;
     for (kb.input_names, 0..) |nm, i| in_name_slices[i] = nm;
     for (kb.output_names, 0..) |nm, i| out_name_slices[i] = nm;
-
-    const rt_ck = getRuntime() catch return -1;
-    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
-    kb.applied = true;
-    const declared_write_inputs = kb.declared_write_inputs;
-    _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
 
     // Decision 3(a): on the MLX-compat path, `.managed_payload` (mmap'd weights) and
     // `.tiny_const` (shared small host-created constant ring) are immutable for undeclared kernels.
@@ -11833,7 +11945,6 @@ pub fn mlx_fast_metal_kernel_apply(
         in_tensors[0..n_in],
         immutable_inputs,
     );
-
     const desc: ext.custom_kernel.KernelDesc = .{
         .name = kb.name,
         .input_names = in_name_slices[0..kb.input_names.len],
@@ -11975,7 +12086,10 @@ pub fn mlx_fast_metal_kernel_apply(
         cfg.tg,
         cfg.init_value,
         write_set,
-    }) catch return -1;
+    }) catch |e| {
+        recordError(@errorName(e));
+        return -1;
+    };
 
     var out_arrs: [16]mlx_array = undefined;
     for (out_boxes[0..n_alloc], 0..) |ob, i| out_arrs[i] = arrFromBox(ob);
@@ -13012,6 +13126,24 @@ pub fn tinyConstSlotIdxForTest(arr: mlx_array) ?u16 {
         .tiny_const => |tc| if (tc.tier == 0) tc.slot_idx else null,
         else => null,
     };
+}
+
+/// Test-only helper: validates explicit `write_in_mask` custom-kernel inputs against the
+/// immutable-buffer and strict-COW guards (`#813`).
+pub fn validateCustomWriteInputsForTest(
+    arrs: []const mlx_array,
+    declared_write_inputs: ?u32,
+    caller_retained_inputs: bool,
+) ext.Error!void {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    var boxes: [ext.types.MAX_METAL_BUFFERS]*ArrayBox = undefined;
+    if (arrs.len > boxes.len) return ext.Error.InvalidShape;
+    for (arrs, 0..) |a, i| {
+        const b = boxFromArr(a) orelse return ext.Error.InvalidShape;
+        boxes[i] = b;
+    }
+    const env_default = if (g_rt) |rt| rt.ctx.dev.env.strict_cow else (try root.config.strictCowCustomWrites());
+    return validateCustomWriteInputs(boxes[0..arrs.len], declared_write_inputs, caller_retained_inputs, env_default);
 }
 
 /// Test-only helper: reports whether a `TinyConstRing` slot is currently pinned in use.

@@ -49,6 +49,8 @@ pub const Error = error{
     WrongRegistry,
     AlreadyLoaded,
     AlreadyReleased,
+    ImmutableBuffer,
+    SharedBufferAlias,
     OutOfMemory,
 };
 
@@ -95,6 +97,30 @@ pub fn getMathOrder() Error!MathOrder {
 /// Pre-object convenience predicate: true when `(try getMathOrder()) == .mlx`.
 pub fn isMlxMathOrder() Error!bool {
     return (try getMathOrder()) == .mlx;
+}
+
+var g_strict_cow_override: std.atomic.Value(i8) = .init(-1);
+
+/// Runtime override for strict COW-alias enforcement on explicit `write_in_mask` custom kernels
+/// (`null` restores the `QUICKSILVER_STRICT_COW` environment default from `src/config.zig`).
+pub fn setStrictCowForCustomWrites(opt: ?bool) void {
+    const v: i8 = if (opt) |b| @intFromBool(b) else -1;
+    g_strict_cow_override.store(v, .release);
+}
+
+/// Resolves strict COW-alias enforcement infallibly from the runtime override and an
+/// already-snapshotted `env_default` (`dev.env.strict_cow`).
+pub inline fn resolveStrictCowForCustomWrites(env_default: bool) bool {
+    const ov = g_strict_cow_override.load(.acquire);
+    if (ov >= 0) return ov != 0;
+    return env_default;
+}
+
+/// Pre-object getter: returns whether strict COW-alias enforcement (`QUICKSILVER_STRICT_COW=1`
+/// or runtime override) is active, loading `src/config.zig` on first use.
+pub fn isStrictCowForCustomWrites() Error!bool {
+    const env_default = try config.strictCowCustomWrites();
+    return resolveStrictCowForCustomWrites(env_default);
 }
 
 pub const DType = op_contract.DType;

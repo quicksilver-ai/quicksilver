@@ -191,6 +191,16 @@ pub const Hold = struct {
         return @as(u32, @truncate(self.state.load(.acquire) >> FOREIGN_SHIFT)) & FOREIGN_MASK;
     }
 
+    /// Single-load consistent snapshot of CPU-owned references (`refs - open_holds - gpu_holds`),
+    /// immune to torn reads against concurrent GPU command-buffer completion handlers.
+    pub fn cpuRefCount(self: *const Hold) u32 {
+        const s = self.state.load(.acquire);
+        const refs: u32 = @truncate(s);
+        const open: u32 = @as(u32, @truncate(s >> OPEN_SHIFT)) & OPEN_MASK;
+        const gpu: u32 = @as(u32, @truncate(s >> GPU_SHIFT)) & GPU_MASK;
+        return refs -| open -| gpu;
+    }
+
     pub fn isIdle(self: *const Hold) bool {
         return (self.state.load(.acquire) & ACTIVE_MASK) == 0;
     }

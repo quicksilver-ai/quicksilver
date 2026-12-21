@@ -98,25 +98,26 @@ pub const VarId = enum(usize) {
     trace_cuda = 4,
     eager_v2 = 5,
     unretained_cb = 6,
+    strict_cow = 7,
 
     // ── libquickdevice / quickdevice CLI / qpk CLI ───────────────────────────
-    home = 7,
-    quickdevice_file = 8,
-    qpk_device = 9,
-    endpoint = 10,
-    quickpack_home = 11,
-    hf_token = 12,
-    path = 13,
+    home = 8,
+    quickdevice_file = 9,
+    qpk_device = 10,
+    endpoint = 11,
+    quickpack_home = 12,
+    hf_token = 13,
+    path = 14,
 
     // ── Host Python binding (documented in TABLE; read by host binding only) ─
-    quicksilver_lib = 14,
+    quicksilver_lib = 15,
 
     // ── Export-only child process outputs (qpk run) ──────────────────────────
-    qpk_device_id = 15,
-    qpk_endpoint = 16,
-    quickpack_root = 17,
-    quicksilver_home = 18,
-    qpk_output_keys = 19,
+    qpk_device_id = 16,
+    qpk_endpoint = 17,
+    quickpack_root = 18,
+    quicksilver_home = 19,
+    qpk_output_keys = 20,
 };
 
 pub const VarSpec = struct {
@@ -224,6 +225,16 @@ pub const TABLE = [_]VarSpec{
         .grammar_hint = "`0` \\| `1`",
         .consumer = "src/mlx_compat/mlx.zig (ActiveStream CBs)",
         .doc = "Use unretained Metal command buffers for Hold-tracked streams (temporary toggle tracked for removal in #464 P2).",
+    },
+    .{
+        .id = .strict_cow,
+        .name = "QUICKSILVER_STRICT_COW",
+        .kind = .bool_01,
+        .images = .{ .libquicksilver = true },
+        .default_bool = false,
+        .grammar_hint = "`0` \\| `1`",
+        .consumer = "src/config.zig (mlx_compat custom-kernel write guards)",
+        .doc = "Fail closed with SharedBufferAlias when an explicit write_in_mask custom-kernel input is aliased by another live CPU owner.",
     },
     .{
         .id = .home,
@@ -527,6 +538,7 @@ pub const Config = struct {
     trace_cuda: bool = defaultValue(.trace_cuda),
     eager_v2: bool = defaultValue(.eager_v2),
     unretained_cb: bool = defaultValue(.unretained_cb),
+    strict_cow: bool = defaultValue(.strict_cow),
     home: ?[]const u8 = defaultValue(.home),
     quickdevice_file: ?[]const u8 = defaultValue(.quickdevice_file),
     qpk_device: ?[]const u8 = defaultValue(.qpk_device),
@@ -628,6 +640,7 @@ pub const Config = struct {
             .trace_cuda => cfg.trace_cuda = parsed,
             .eager_v2 => cfg.eager_v2 = parsed,
             .unretained_cb => cfg.unretained_cb = parsed,
+            .strict_cow => cfg.strict_cow = parsed,
             .home => cfg.home = parsed,
             .quickdevice_file => cfg.quickdevice_file = parsed,
             .qpk_device => cfg.qpk_device = parsed,
@@ -655,6 +668,7 @@ pub const Config = struct {
             .trace_cuda => self.trace_cuda,
             .eager_v2 => self.eager_v2,
             .unretained_cb => self.unretained_cb,
+            .strict_cow => self.strict_cow,
             .home => self.home,
             .quickdevice_file => self.quickdevice_file,
             .qpk_device => self.qpk_device,
@@ -683,6 +697,7 @@ pub const Config = struct {
             .trace_cuda => next.trace_cuda = val,
             .eager_v2 => next.eager_v2 = val,
             .unretained_cb => next.unretained_cb = val,
+            .strict_cow => next.strict_cow = val,
             .home => next.home = val,
             .quickdevice_file => next.quickdevice_file = val,
             .qpk_device => next.qpk_device = val,
