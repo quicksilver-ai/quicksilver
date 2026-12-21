@@ -1336,6 +1336,36 @@ test "fusion Class-B extensions X1-X5: fail-closed contract refusals and Horizon
         try std.testing.expectApproxEqAbs(fwht_signed[i], fwht_vals[i] * 0.0625, 1e-4);
     }
 
+    // Multi-block X1 SplitMix64 block sign parity (`blocks_per_row = 3` and `blocks_per_row = 0` fallback).
+    {
+        const bpr: u32 = 3;
+        var multi: [2 * 3 * 256]f32 = @splat(1.0);
+        graphs.applyX1SplitmixBlockSign(&multi, bpr);
+        // Row 1 (blocks 3..5) matches Row 0 (blocks 0..2) bit-for-bit.
+        try std.testing.expectEqualSlices(f32, multi[0 .. 3 * 256], multi[3 * 256 .. 6 * 256]);
+        // Distinct blocks within a row use distinct k_in_row indices, not repeating block 0.
+        try std.testing.expect(!std.mem.eql(f32, multi[0..256], multi[256..512]));
+        try std.testing.expect(!std.mem.eql(f32, multi[256..512], multi[512..768]));
+        // `blocks_per_row == 0` pins `blk_in_row = 0` for every block (matching SplitmixBlockSignHook).
+        var zero_bpr: [2 * 256]f32 = @splat(1.0);
+        graphs.applyX1SplitmixBlockSign(&zero_bpr, 0);
+        try std.testing.expectEqualSlices(f32, multi[0..256], zero_bpr[0..256]);
+        try std.testing.expectEqualSlices(f32, multi[0..256], zero_bpr[256..512]);
+        // Non-multiple-of-256 width fails closed in `refX1SplitmixSign`.
+        var odd_vals: [300]f32 = @splat(1.0);
+        var odd_ctx: tree.CpuRefContext = .{
+            .trace = null,
+            .allocator = null,
+            .values = &odd_vals,
+            .aux = &.{},
+            .weights = &.{},
+            .rows = 1,
+            .cols = 300,
+            .math_order = .fast_lossless,
+        };
+        try std.testing.expectError(error.InvalidShape, tree.runComposedCpuRef(graphs.graph_x1_fwht256_quant_i8, &odd_ctx));
+    }
+
     // Verify all new X1/X2/X5 cores emit minimal Metal attributes (zero 6-arg QS_METAL_ATTRS).
     try std.testing.expect(graphs.graph_x1_fwht256_quant_i8.single.map.minimal_metal_attrs);
     try std.testing.expect(graphs.graph_x2_row_prepass_rmsnorm.single.map.minimal_metal_attrs);

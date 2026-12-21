@@ -163,7 +163,7 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0801 });
         defer case.deinit();
 
-        const d = try case.dims(.{ .B = 2, .H = 3, .CAP = 11, .S_new = 4, .D = 256 });
+        const d = try case.dims(.{ .B = 3, .H = 5, .CAP = 11, .S_new = 4, .D = 256 });
         const step: i32 = try case.offset("kv_step", 1, d.CAP - d.S_new);
         const kv_op = try case.mlxInput("kv", .bfloat16, &.{ d.B, d.H, d.CAP, d.D }, .{});
         const upd_op = try case.mlxInput("upd", .bfloat16, &.{ d.B, d.H, d.S_new, d.D }, .{});
@@ -171,11 +171,24 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
         const kv_cache = kv_op.mlx_arr.?;
         const kv_buf_before = (try m.asTensor(kv_cache)).mtl_buf;
 
+        // `.kv_append` fast path requires full B/H/D match, so only axis 2 (`step`) has shape freedom.
         const st4 = [_]c_int{ 0, 0, @intCast(step), 0 };
         const sp4 = [_]c_int{ @intCast(d.B), @intCast(d.H), @intCast(step + d.S_new), @intCast(d.D) };
         const sr4 = [_]c_int{ 1, 1, 1, 1 };
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv_cache, upd_op.mlx_arr.?, &st4, 4, &sp4, 4, &sr4, 4, s));
         // Must mutate the exact same underlying GPU buffer in place!
+        try std.testing.expectEqual(kv_buf_before, (try m.asTensor(kv_cache)).mtl_buf);
+
+        // Generic multi-axis sub-slice update on the same buffer with non-zero `case.offset` on all 4 axes.
+        const ds = try case.dimsAllow(.{ .Bs = 1, .Hs = 2, .Ss = 3, .Ds = 64 }, .{ .one = &.{.Bs} });
+        const b0: i32 = try case.offset("sub_b", 1, d.B - ds.Bs);
+        const h0: i32 = try case.offset("sub_h", 1, d.H - ds.Hs);
+        const s0: i32 = try case.offset("sub_s", 1, d.CAP - ds.Ss);
+        const d0: i32 = try case.offset("sub_d", 1, d.D - ds.Ds);
+        const sub_op = try case.mlxInput("sub", .bfloat16, &.{ ds.Bs, ds.Hs, ds.Ss, ds.Ds }, .{});
+        const sub_st = [_]c_int{ @intCast(b0), @intCast(h0), @intCast(s0), @intCast(d0) };
+        const sub_sp = [_]c_int{ @intCast(b0 + ds.Bs), @intCast(h0 + ds.Hs), @intCast(s0 + ds.Ss), @intCast(d0 + ds.Ds) };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(kv_cache, sub_op.mlx_arr.?, &sub_st, 4, &sub_sp, 4, &sr4, 4, s));
         try std.testing.expectEqual(kv_buf_before, (try m.asTensor(kv_cache)).mtl_buf);
 
         var kv_mat = m.mlx_array_new();
@@ -186,22 +199,36 @@ test "gpu: Lane D1 (16-entry epoch ring, NativeDirectSession, NativeGraph, mlx_s
 
         const kv_init = try kv_op.logical(u16);
         const upd_log = try upd_op.logical(u16);
+        const sub_log = try sub_op.logical(u16);
         const b_u: usize = @intCast(d.B);
         const h_u: usize = @intCast(d.H);
         const cap_u: usize = @intCast(d.CAP);
         const snew_u: usize = @intCast(d.S_new);
         const d_u: usize = @intCast(d.D);
         const step_u: usize = @intCast(step);
+        const b0_u: usize = @intCast(b0);
+        const h0_u: usize = @intCast(h0);
+        const s0_u: usize = @intCast(s0);
+        const d0_u: usize = @intCast(d0);
+        const hs_u: usize = @intCast(ds.Hs);
+        const ss_u: usize = @intCast(ds.Ss);
+        const ds_u: usize = @intCast(ds.Ds);
         for (0..b_u) |bi| {
             for (0..h_u) |hi| {
                 for (0..cap_u) |t_i| {
-                    const dst_row = kv_ptr[((bi * h_u + hi) * cap_u + t_i) * d_u ..][0..d_u];
-                    if (t_i >= step_u and t_i < step_u + snew_u) {
-                        const exp_row = upd_log[((bi * h_u + hi) * snew_u + (t_i - step_u)) * d_u ..][0..d_u];
-                        try std.testing.expectEqualSlices(u16, exp_row, dst_row);
-                    } else {
-                        const exp_row = kv_init[((bi * h_u + hi) * cap_u + t_i) * d_u ..][0..d_u];
-                        try std.testing.expectEqualSlices(u16, exp_row, dst_row);
+                    const row_base = ((bi * h_u + hi) * cap_u + t_i) * d_u;
+                    for (0..d_u) |di| {
+                        const in_sub = bi >= b0_u and bi < b0_u + @as(usize, @intCast(ds.Bs)) and
+                            hi >= h0_u and hi < h0_u + hs_u and
+                            t_i >= s0_u and t_i < s0_u + ss_u and
+                            di >= d0_u and di < d0_u + ds_u;
+                        const want = if (in_sub)
+                            sub_log[(((bi - b0_u) * hs_u + (hi - h0_u)) * ss_u + (t_i - s0_u)) * ds_u + (di - d0_u)]
+                        else if (t_i >= step_u and t_i < step_u + snew_u)
+                            upd_log[((bi * h_u + hi) * snew_u + (t_i - step_u)) * d_u + di]
+                        else
+                            kv_init[row_base + di];
+                        try std.testing.expectEqual(want, kv_ptr[row_base + di]);
                     }
                 }
             }
@@ -319,67 +346,76 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    const sh = [_]c_int{ 4, 64 };
-    const n_elems = 4 * 64;
-    var x_host: [n_elems]u16 = undefined;
-    var y_host: [n_elems]u16 = undefined;
-    var w_host: [64]u16 = undefined;
-    var rng: u64 = 0x3b11_9988_7766_5544;
-    for (&x_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-    for (&y_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -1.5, 1.5));
-    for (&w_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, 0.5, 1.5));
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0901 });
+    defer case.deinit();
 
-    const x_arr = m.mlx_array_new_data(@ptrCast(&x_host), &sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(x_arr);
-    const y_arr = m.mlx_array_new_data(@ptrCast(&y_host), &sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(y_arr);
-    const w_sh = [_]c_int{64};
-    const w_arr = m.mlx_array_new_data(@ptrCast(&w_host), &w_sh, 1, .bfloat16);
-    defer _ = m.mlx_array_free(w_arr);
+    // Distinct dims across all ops: R=6, H=64, U_r=2, U_c=40, concat A=48 != B=80 != C=32.
+    const d = try case.dims(.{ .R = 6, .H = 64, .U_r = 2, .U_c = 40, .A = 48, .B = 80, .C = 32 });
+    const R: usize = @intCast(d.R);
+    const H: usize = @intCast(d.H);
+    const U_r: usize = @intCast(d.U_r);
+    const U_c: usize = @intCast(d.U_c);
+    const A: usize = @intCast(d.A);
+    const B_cat: usize = @intCast(d.B);
+    const C_cat: usize = @intCast(d.C);
+    const pad_lo_c: usize = 4;
+    const pad_hi_c: usize = 4;
+    const n_elems: usize = R * H;
+    const pad_w: usize = H + pad_lo_c + pad_hi_c;
+    const pad_elems: usize = R * pad_w;
+    const cat2_w: usize = A + B_cat;
+    const cat3_w: usize = A + B_cat + C_cat;
+    const cat2_elems: usize = R * cat2_w;
+    const cat3_elems: usize = R * cat3_w;
 
-    const upd_sh = [_]c_int{ 2, 64 };
-    var upd1_host: [2 * 64]u16 = undefined;
-    var upd2_host: [2 * 64]u16 = undefined;
-    for (&upd1_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
-    for (&upd2_host) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
-    const upd1_arr = m.mlx_array_new_data(@ptrCast(&upd1_host), &upd_sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(upd1_arr);
-    const upd2_arr = m.mlx_array_new_data(@ptrCast(&upd2_host), &upd_sh, 2, .bfloat16);
-    defer _ = m.mlx_array_free(upd2_arr);
+    const x_op = try case.mlxInput("x", .bfloat16, &.{ d.R, d.H }, .{});
+    const y_op = try case.mlxInput("y", .bfloat16, &.{ d.R, d.H }, .{});
+    const w_op = try case.mlxInput("w", .bfloat16, &.{d.H}, .{});
+    const upd1_op = try case.mlxInput("upd1", .bfloat16, &.{ d.U_r, d.U_c }, .{});
+    const upd2_op = try case.mlxInput("upd2", .bfloat16, &.{ d.U_r, d.U_c }, .{});
 
-    // Distinct concat widths (`a_dim=48 != b_dim=80 != c_dim=32`) via `qs_test_operands` so
-    // `qs_concat2_u16` (`a_dim` vs `b_dim`) is verified against an independent host reference.
-    var ctx_cat = try qs.Context.init(std.testing.allocator);
-    defer ctx_cat.deinit();
-    var cat_case = try test_operands.Case.init(&ctx_cat, std.testing.allocator, .{ .seed = 0x5d9a_0901 });
-    defer cat_case.deinit();
-    const cd = try cat_case.dims(.{ .R = 4, .A = 48, .B = 80, .C = 32 });
-    const cat_a_op = try cat_case.mlxInput("cat_a", .bfloat16, &.{ cd.R, cd.A }, .{
+    const cat_a_op = try case.mlxInput("cat_a", .bfloat16, &.{ d.R, d.A }, .{
         .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .a, .scalar),
     });
-    const cat_b_op = try cat_case.mlxInput("cat_b", .bfloat16, &.{ cd.R, cd.B }, .{
+    const cat_b_op = try case.mlxInput("cat_b", .bfloat16, &.{ d.R, d.B }, .{
         .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .b, .scalar),
     });
-    const cat_c_op = try cat_case.mlxInput("cat_c", .bfloat16, &.{ cd.R, cd.C }, .{
+    const cat_c_op = try case.mlxInput("cat_c", .bfloat16, &.{ d.R, d.C }, .{
         .layout = test_operands.LayoutSpec.fromContract(qs.ops.concat_axis2_contract, .a, .scalar),
     });
-    const cat2_elems: usize = 4 * (48 + 80);
-    const cat3_elems: usize = 4 * (48 + 80 + 32);
+
+    // Seed non-zero starts on BOTH row and col axes while keeping an overlapping WAW region.
+    const row_a: i32 = try case.offset("mut_row_a", 1, d.R - d.U_r - 1);
+    const row_b: i32 = row_a + 1;
+    const col_a: i32 = try case.offset("mut_col_a", 1, d.H - d.U_c - 8);
+    const col_b: i32 = col_a + try case.offset("mut_col_d", 1, 8);
 
     const RunResult = struct {
-        joined: [n_elems]u16,
-        snap_before_mut: [n_elems]u16,
-        mut_final: [n_elems]u16,
-        concat2: [cat2_elems]u16,
-        concat3: [cat3_elems]u16,
-        padded: [4 * 72]u16,
+        joined: []u16,
+        snap_before_mut: []u16,
+        mut_final: []u16,
+        concat2: []u16,
+        concat3: []u16,
+        padded: []u16,
         mid_read_elem0: u16,
         barriers: u32,
         dispatches: u32,
+
+        fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+            alloc.free(self.joined);
+            alloc.free(self.snap_before_mut);
+            alloc.free(self.mut_final);
+            alloc.free(self.concat2);
+            alloc.free(self.concat3);
+            alloc.free(self.padded);
+        }
     };
 
     const Runner = struct {
         fn run(
+            alloc: std.mem.Allocator,
             concurrent_mode: bool,
             xa: m.mlx_array,
             ya: m.mlx_array,
@@ -389,6 +425,18 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             ca: m.mlx_array,
             cb: m.mlx_array,
             cc: m.mlx_array,
+            r_dim: i32,
+            h_dim: i32,
+            ur_dim: i32,
+            uc_dim: i32,
+            ra: i32,
+            rb: i32,
+            cola: i32,
+            colb: i32,
+            plo: i32,
+            phi: i32,
+            c2_n: usize,
+            c3_n: usize,
             st: m.mlx_stream,
         ) !RunResult {
             try m.syncAll();
@@ -424,7 +472,7 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_multiply(&joined, j12, j34, st));
 
             // 3. WAR + WAW hazard sequence: copy `mut_buf` -> `snap` (READ), then in-place mutate
-            //    overlapping rows twice (WRITE after READ, then WRITE after WRITE).
+            //    overlapping tiles twice (WRITE after READ, then WRITE after WRITE) at seeded starts.
             var mut_buf = m.mlx_array_new();
             defer _ = m.mlx_array_free(mut_buf);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&mut_buf, joined, st));
@@ -433,15 +481,15 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             defer _ = m.mlx_array_free(snap);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&snap, mut_buf, br1, st));
 
-            const st_a = [_]c_int{ 0, 0 };
-            const sp_a = [_]c_int{ 2, 64 };
-            const st_b = [_]c_int{ 1, 0 };
-            const sp_b = [_]c_int{ 3, 64 };
+            const st_a = [_]c_int{ @intCast(ra), @intCast(cola) };
+            const sp_a = [_]c_int{ @intCast(ra + ur_dim), @intCast(cola + uc_dim) };
+            const st_b = [_]c_int{ @intCast(rb), @intCast(colb) };
+            const sp_b = [_]c_int{ @intCast(rb + ur_dim), @intCast(colb + uc_dim) };
             const sr2 = [_]c_int{ 1, 1 };
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(mut_buf, upd_a, &st_a, 2, &sp_a, 2, &sr2, 2, st));
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update_inplace(mut_buf, upd_b, &st_b, 2, &sp_b, 2, &sr2, 2, st));
 
-            // 4. `mlx_concatenate_axis` with distinct widths `a_dim=48 != b_dim=80 != c_dim=32`.
+            // 4. `mlx_concatenate_axis` with distinct widths `A != B != C`.
             var c2_items = [_]m.mlx_array{ ca, cb };
             const c2_vec = m.mlx_vector_array_new_data(&c2_items, 2);
             defer _ = m.mlx_vector_array_free(c2_vec);
@@ -459,7 +507,7 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             // 5. `mlx_full` and `mlx_pad` with host f32 scalar converted to bf16 on CPU inside session.
             const fill_val = m.mlx_array_new_float(0.75);
             defer _ = m.mlx_array_free(fill_val);
-            const full_sh = [_]c_int{ 4, 64 };
+            const full_sh = [_]c_int{ @intCast(r_dim), @intCast(h_dim) };
             var filled = m.mlx_array_new();
             defer _ = m.mlx_array_free(filled);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_full(&filled, &full_sh, 2, fill_val, .bfloat16, st));
@@ -467,11 +515,12 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             const pad_val = m.mlx_array_new_float(-0.5);
             defer _ = m.mlx_array_free(pad_val);
             const pad_axes = [_]c_int{1};
-            const pad_lo = [_]c_int{4};
-            const pad_hi = [_]c_int{4};
+            const pad_lo = [_]c_int{@intCast(plo)};
+            const pad_hi = [_]c_int{@intCast(phi)};
             var padded = m.mlx_array_new();
             defer _ = m.mlx_array_free(padded);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&padded, filled, &pad_axes, 1, &pad_lo, 1, &pad_hi, 1, pad_val, "constant", st));
+            // Pad non-uniform `xa` (not constant `filled`) so `src[off]` indexing in `qs_pad` is pinned.
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&padded, xa, &pad_axes, 1, &pad_lo, 1, &pad_hi, 1, pad_val, "constant", st));
 
             // 6. Mid-session host readback (`ensureHostReadable` must flush+wait cleanly and reopen CB!).
             const mid_ptr = m.mlx_array_data_bfloat16(joined).?;
@@ -486,22 +535,26 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             const dispatches = ds.dispatchCount();
             _ = try ds.commitAndWait();
 
-            var res: RunResult = undefined;
-            @memcpy(&res.joined, m.mlx_array_data_bfloat16(joined).?[0..n_elems]);
-            @memcpy(&res.snap_before_mut, m.mlx_array_data_bfloat16(snap).?[0..n_elems]);
-            @memcpy(&res.mut_final, m.mlx_array_data_bfloat16(post_mut).?[0..n_elems]);
-            @memcpy(&res.concat2, m.mlx_array_data_bfloat16(concat2).?[0..cat2_elems]);
-            @memcpy(&res.concat3, m.mlx_array_data_bfloat16(concat3).?[0..cat3_elems]);
-            @memcpy(&res.padded, m.mlx_array_data_bfloat16(padded).?[0 .. 4 * 72]);
-            res.mid_read_elem0 = mid_elem0;
-            res.barriers = barriers;
-            res.dispatches = dispatches;
-            return res;
+            const n_el: usize = @as(usize, @intCast(r_dim)) * @as(usize, @intCast(h_dim));
+            const p_el: usize = @as(usize, @intCast(r_dim)) * @as(usize, @intCast(h_dim + plo + phi));
+            return .{
+                .joined = try alloc.dupe(u16, m.mlx_array_data_bfloat16(joined).?[0..n_el]),
+                .snap_before_mut = try alloc.dupe(u16, m.mlx_array_data_bfloat16(snap).?[0..n_el]),
+                .mut_final = try alloc.dupe(u16, m.mlx_array_data_bfloat16(post_mut).?[0..n_el]),
+                .concat2 = try alloc.dupe(u16, m.mlx_array_data_bfloat16(concat2).?[0..c2_n]),
+                .concat3 = try alloc.dupe(u16, m.mlx_array_data_bfloat16(concat3).?[0..c3_n]),
+                .padded = try alloc.dupe(u16, m.mlx_array_data_bfloat16(padded).?[0..p_el]),
+                .mid_read_elem0 = mid_elem0,
+                .barriers = barriers,
+                .dispatches = dispatches,
+            };
         }
     };
 
-    const ref_serial = try Runner.run(false, x_arr, y_arr, w_arr, upd1_arr, upd2_arr, cat_a_op.mlx_arr.?, cat_b_op.mlx_arr.?, cat_c_op.mlx_arr.?, s);
-    const got_conc = try Runner.run(true, x_arr, y_arr, w_arr, upd1_arr, upd2_arr, cat_a_op.mlx_arr.?, cat_b_op.mlx_arr.?, cat_c_op.mlx_arr.?, s);
+    const ref_serial = try Runner.run(std.testing.allocator, false, x_op.mlx_arr.?, y_op.mlx_arr.?, w_op.mlx_arr.?, upd1_op.mlx_arr.?, upd2_op.mlx_arr.?, cat_a_op.mlx_arr.?, cat_b_op.mlx_arr.?, cat_c_op.mlx_arr.?, d.R, d.H, d.U_r, d.U_c, row_a, row_b, col_a, col_b, @intCast(pad_lo_c), @intCast(pad_hi_c), cat2_elems, cat3_elems, s);
+    defer ref_serial.deinit(std.testing.allocator);
+    const got_conc = try Runner.run(std.testing.allocator, true, x_op.mlx_arr.?, y_op.mlx_arr.?, w_op.mlx_arr.?, upd1_op.mlx_arr.?, upd2_op.mlx_arr.?, cat_a_op.mlx_arr.?, cat_b_op.mlx_arr.?, cat_c_op.mlx_arr.?, d.R, d.H, d.U_r, d.U_c, row_a, row_b, col_a, col_b, @intCast(pad_lo_c), @intCast(pad_hi_c), cat2_elems, cat3_elems, s);
+    defer got_conc.deinit(std.testing.allocator);
 
     // Serial mode must emit zero concurrent-encoder barriers; concurrent mode must emit strictly
     // fewer barriers than dispatches (parallel overlap!).
@@ -511,37 +564,111 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
     try std.testing.expect(got_conc.barriers < got_conc.dispatches);
 
     // Strict 0-ULP bit-for-bit identical results across EVERY hazard and op!
-    try std.testing.expectEqualSlices(u16, &ref_serial.joined, &got_conc.joined);
-    try std.testing.expectEqualSlices(u16, &ref_serial.snap_before_mut, &got_conc.snap_before_mut);
-    try std.testing.expectEqualSlices(u16, &ref_serial.mut_final, &got_conc.mut_final);
-    try std.testing.expectEqualSlices(u16, &ref_serial.concat2, &got_conc.concat2);
-    try std.testing.expectEqualSlices(u16, &ref_serial.concat3, &got_conc.concat3);
-    try std.testing.expectEqualSlices(u16, &ref_serial.padded, &got_conc.padded);
+    try std.testing.expectEqual(n_elems, got_conc.joined.len);
+    try std.testing.expectEqual(pad_elems, got_conc.padded.len);
+    try std.testing.expectEqualSlices(u16, ref_serial.joined, got_conc.joined);
+    try std.testing.expectEqualSlices(u16, ref_serial.snap_before_mut, got_conc.snap_before_mut);
+    try std.testing.expectEqualSlices(u16, ref_serial.mut_final, got_conc.mut_final);
+    try std.testing.expectEqualSlices(u16, ref_serial.concat2, got_conc.concat2);
+    try std.testing.expectEqualSlices(u16, ref_serial.concat3, got_conc.concat3);
+    try std.testing.expectEqualSlices(u16, ref_serial.padded, got_conc.padded);
     try std.testing.expectEqual(ref_serial.joined[0], got_conc.mid_read_elem0);
     try std.testing.expectEqual(ref_serial.mid_read_elem0, got_conc.mid_read_elem0);
 
-    // Independent host-reference check on `concat2` (48+80) and `concat3` (48+80+32).
+    // Independent host-reference checks for `joined`, `snap_before_mut`, `mut_final`, and `padded`.
+    const x_log = try x_op.logical(u16);
+    const y_log = try y_op.logical(u16);
+    const w_log = try w_op.logical(u16);
+    const upd1_log = try upd1_op.logical(u16);
+    const upd2_log = try upd2_op.logical(u16);
+    const ra_u: usize = @intCast(row_a);
+    const rb_u: usize = @intCast(row_b);
+    const ca_u: usize = @intCast(col_a);
+    const cb_u: usize = @intCast(col_b);
+    const ulp_rel: f64 = test_operands.BF16_1ULP_REL;
+    for (0..R) |r| {
+        var ss_x: f64 = 0.0;
+        var ss_y: f64 = 0.0;
+        for (0..H) |c| {
+            const xv: f64 = qs.bf16ToF32(x_log[r * H + c]);
+            const yv: f64 = qs.bf16ToF32(y_log[r * H + c]);
+            ss_x += xv * xv;
+            ss_y += yv * yv;
+        }
+        const inv_x: f64 = 1.0 / @sqrt(ss_x / @as(f64, @floatFromInt(H)) + 1e-6);
+        const inv_y: f64 = 1.0 / @sqrt(ss_y / @as(f64, @floatFromInt(H)) + 1e-6);
+        for (0..H) |c| {
+            const idx = r * H + c;
+            const xv: f32 = qs.bf16ToF32(x_log[idx]);
+            const yv: f32 = qs.bf16ToF32(y_log[idx]);
+            const wv: f32 = qs.bf16ToF32(w_log[c]);
+
+            const br1_f: f64 = @as(f64, xv) * inv_x * @as(f64, wv);
+            const br4_f: f64 = @as(f64, yv) * inv_y * @as(f64, wv);
+            const br1_bf: f64 = qs.bf16ToF32(qs.f32ToBf16(@floatCast(br1_f)));
+            const br4_bf: f64 = qs.bf16ToF32(qs.f32ToBf16(@floatCast(br4_f)));
+            const br2_bf: f64 = qs.bf16ToF32(qs.f32ToBf16(xv + yv));
+            const br3_bf: f64 = qs.bf16ToF32(qs.f32ToBf16(xv * yv));
+
+            // Analytical error bounds propagated through bf16 rmsNorm -> add -> mul -> add.
+            const e_br1: f64 = @as(f64, test_operands.rmsNormFloor(H, br1_f)) + ulp_rel * @abs(br1_bf);
+            const e_br4: f64 = @as(f64, test_operands.rmsNormFloor(H, br4_f)) + ulp_rel * @abs(br4_bf);
+
+            const j12_f: f64 = br1_bf + br2_bf;
+            const j12_bf: f64 = qs.bf16ToF32(qs.f32ToBf16(@floatCast(j12_f)));
+            const e_j12: f64 = e_br1 + ulp_rel * @abs(j12_bf);
+
+            const j34_f: f64 = br3_bf + br4_bf;
+            const j34_bf: f64 = qs.bf16ToF32(qs.f32ToBf16(@floatCast(j34_f)));
+            const e_j34: f64 = e_br4 + ulp_rel * @abs(j34_bf);
+
+            const joined_f: f64 = j12_bf * j34_bf;
+            const joined_bf: f64 = qs.bf16ToF32(qs.f32ToBf16(@floatCast(joined_f)));
+            const e_joined: f64 = @abs(j34_bf) * e_j12 + @abs(j12_bf) * e_j34 + e_j12 * e_j34 + ulp_rel * @abs(joined_bf);
+            try std.testing.expect(@abs(@as(f64, qs.bf16ToF32(got_conc.joined[idx])) - joined_bf) <= e_joined);
+
+            const snap_f: f64 = joined_bf + br1_bf;
+            const snap_bf: f64 = qs.bf16ToF32(qs.f32ToBf16(@floatCast(snap_f)));
+            const e_snap: f64 = e_joined + e_br1 + ulp_rel * @abs(snap_bf);
+            try std.testing.expect(@abs(@as(f64, qs.bf16ToF32(got_conc.snap_before_mut[idx])) - snap_bf) <= e_snap);
+
+            const in_b = r >= rb_u and r < rb_u + U_r and c >= cb_u and c < cb_u + U_c;
+            const in_a = r >= ra_u and r < ra_u + U_r and c >= ca_u and c < ca_u + U_c;
+            if (in_b) {
+                const uv = qs.bf16ToF32(upd2_log[(r - rb_u) * U_c + (c - cb_u)]);
+                try std.testing.expectEqual(qs.f32ToBf16(uv + 0.75), got_conc.mut_final[idx]);
+            } else if (in_a) {
+                const uv = qs.bf16ToF32(upd1_log[(r - ra_u) * U_c + (c - ca_u)]);
+                try std.testing.expectEqual(qs.f32ToBf16(uv + 0.75), got_conc.mut_final[idx]);
+            } else {
+                const mut_bf: f64 = qs.bf16ToF32(qs.f32ToBf16(@floatCast(joined_bf + 0.75)));
+                const e_mut: f64 = e_joined + ulp_rel * @abs(mut_bf);
+                try std.testing.expect(@abs(@as(f64, qs.bf16ToF32(got_conc.mut_final[idx])) - mut_bf) <= e_mut);
+            }
+        }
+    }
+
+    // Independent host-reference check on `concat2` (A+B) and `concat3` (A+B+C).
     const ca_log = try cat_a_op.logical(u16);
     const cb_log = try cat_b_op.logical(u16);
     const cc_log = try cat_c_op.logical(u16);
-    for (0..4) |r| {
-        try std.testing.expectEqualSlices(u16, ca_log[r * 48 ..][0..48], got_conc.concat2[r * 128 ..][0..48]);
-        try std.testing.expectEqualSlices(u16, cb_log[r * 80 ..][0..80], got_conc.concat2[r * 128 + 48 ..][0..80]);
-        try std.testing.expectEqualSlices(u16, ca_log[r * 48 ..][0..48], got_conc.concat3[r * 160 ..][0..48]);
-        try std.testing.expectEqualSlices(u16, cb_log[r * 80 ..][0..80], got_conc.concat3[r * 160 + 48 ..][0..80]);
-        try std.testing.expectEqualSlices(u16, cc_log[r * 32 ..][0..32], got_conc.concat3[r * 160 + 128 ..][0..32]);
+    for (0..R) |r| {
+        try std.testing.expectEqualSlices(u16, ca_log[r * A ..][0..A], got_conc.concat2[r * cat2_w ..][0..A]);
+        try std.testing.expectEqualSlices(u16, cb_log[r * B_cat ..][0..B_cat], got_conc.concat2[r * cat2_w + A ..][0..B_cat]);
+        try std.testing.expectEqualSlices(u16, ca_log[r * A ..][0..A], got_conc.concat3[r * cat3_w ..][0..A]);
+        try std.testing.expectEqualSlices(u16, cb_log[r * B_cat ..][0..B_cat], got_conc.concat3[r * cat3_w + A ..][0..B_cat]);
+        try std.testing.expectEqualSlices(u16, cc_log[r * C_cat ..][0..C_cat], got_conc.concat3[r * cat3_w + A + B_cat ..][0..C_cat]);
     }
-    try cat_case.finish();
 
-    // Verify `mlx_pad` values directly (`-0.5` border, `0.75` interior).
+    // Verify `mlx_pad` values directly (`-0.5` border, seeded `x_log` interior).
     const exp_pad = qs.f32ToBf16(-0.5);
-    const exp_fill = qs.f32ToBf16(0.75);
-    for (0..4) |r| {
-        for (0..72) |c| {
-            const want = if (c < 4 or c >= 68) exp_pad else exp_fill;
-            try std.testing.expectEqual(want, got_conc.padded[r * 72 + c]);
+    for (0..R) |r| {
+        for (0..pad_w) |c| {
+            const want = if (c < pad_lo_c or c >= pad_lo_c + H) exp_pad else x_log[r * H + (c - pad_lo_c)];
+            try std.testing.expectEqual(want, got_conc.padded[r * pad_w + c]);
         }
     }
+    try case.finish();
 }
 
 test "gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" {
@@ -1357,9 +1484,20 @@ test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler p
 test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late GPU drop (Rev 2.8 §3.3)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_5801 });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
 
-    // 1. Healthy CommandBuffer producer: GPU fills Readback(f32), commitAsync, read() awaits + returns 0-ULP slice.
-    var rb = try qs.Readback(f32).init(&ctx, 16);
+    // Non-multiple-of-4 count (19 = 4*4 + 3) exercises the scalar tail in `qs_fill_f32_vec4`
+    // (`min(4ul, cnt - base)` at qs_ops_copy.qk.hpp:331); `fill_tail`'s output guard catches tail overrun.
+    const d = try case.dims(.{ .N = 19 });
+    const N: usize = @intCast(d.N);
+    const fill_tail = try case.output("fill_tail", .float32, &.{d.N}, .{
+        .layout = LS.fromContract(qs.ops.fill_f32_contract, .out, .vec4),
+    });
+
+    // 1. Healthy CommandBuffer producer: GPU fills Readback(f32) + guarded output, commitAsync, read() awaits + returns 0-ULP slice.
+    var rb = try qs.Readback(f32).init(&ctx, N);
     defer rb.deinit();
     const rb_t = try rb.tensor();
 
@@ -1367,16 +1505,20 @@ test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late G
     errdefer cb.release();
     var enc = try cb.beginCompute();
     try qs.ops.fillAny(ctx.dev, &ctx.pipelines, &enc, rb_t, 3.25);
+    try qs.ops.fillAny(ctx.dev, &ctx.pipelines, &enc, fill_tail.tensor, 3.25);
     rb.attachProducer(.{ .command_buffer = &cb });
     enc.end();
     try cb.commitAsync();
 
     const vals = try rb.read();
-    try std.testing.expectEqual(@as(usize, 16), vals.len);
-    for (vals) |v| try std.testing.expectEqual(@as(f32, 3.25), v);
+    try std.testing.expectEqual(N, vals.len);
+    const want: [19]f32 = @splat(3.25);
+    try std.testing.expectEqualSlices(f32, &want, vals);
+    try fill_tail.expectEqual(f32, &want);
+    try case.finish();
 
     // 2. Dropping Readback while CB is in flight keeps GPU buffer alive until completion handler finishes.
-    var rb2 = try qs.Readback(f32).init(&ctx, 16);
+    var rb2 = try qs.Readback(f32).init(&ctx, N);
     const rb2_t = try rb2.tensor();
     var cb2 = try ctx.beginCommandBuffer(true);
     errdefer cb2.release();

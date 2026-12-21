@@ -16,6 +16,7 @@
 gpu_tests.device_nax.test.gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)
 gpu_tests.device_nax.test.gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)
 gpu_tests.device_nax.test.gpu: NAX int8->int32 Q4-G64 accumulator boundary
+gpu_tests.device_nax.test.gpu: NAX QMM bfloat store 0-ULP RNE rounding on exact power-of-two grid
 gpu_tests.device_nax.test.gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determinism & accuracy
 gpu_tests.fusion.test.gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE-11 SwiGLU/FWHT256/Quant)
 gpu_tests.attn.test.gpu: quickgroup-attn BF16 dense NAX SDPA f64 parity + 2-pass bit-exact handoff + non-causal kL<qL

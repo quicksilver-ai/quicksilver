@@ -389,14 +389,21 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
         }
     }
 
-    // B=256 strided fast path (non-contiguous transposed 4x1 -> 1x4 inputs).
+    // B=256 truly non-contiguous strided fast path (transposed 4x2 -> 2x4, strides [1, 4],
+    // pinning `io += idx * in_strides[d]` in `qs_elem_reduce_tile.qk.hpp:31`).
     var strided_src: [256]m.mlx_array = undefined;
     var strided_t: [256]m.mlx_array = undefined;
     const perm_t = [_]c_int{ 1, 0 };
     for (0..256) |i| {
-        var col: [4]f32 = .{ @floatFromInt(i), @floatFromInt(i + 10), @floatFromInt(i + 20), @floatFromInt(i + 30) };
-        const csh = [_]c_int{ 4, 1 };
-        strided_src[i] = m.mlx_array_new_data(&col, &csh, 2, .float32);
+        const fi: f32 = @floatFromInt(i);
+        var mat: [8]f32 = .{
+            fi * 100.0 + 1.0,  fi * 100.0 + 2.0,
+            fi * 100.0 + 11.0, fi * 100.0 + 12.0,
+            fi * 100.0 + 21.0, fi * 100.0 + 22.0,
+            fi * 100.0 + 31.0, fi * 100.0 + 32.0,
+        };
+        const csh = [_]c_int{ 4, 2 };
+        strided_src[i] = m.mlx_array_new_data(&mat, &csh, 2, .float32);
         strided_t[i] = m.mlx_array_new();
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&strided_t[i], strided_src[i], &perm_t, 2, gs));
     }
@@ -412,12 +419,16 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
     const cat256_s_ptr = m.mlx_array_data_float32(cat256_s).?;
     for (0..256) |i| {
-        for (0..4) |j| {
-            try std.testing.expectEqual(@as(f32, @floatFromInt(i + j * 10)), cat256_s_ptr[i * 4 + j]);
+        const fi: f32 = @floatFromInt(i);
+        for (0..2) |r| {
+            for (0..4) |c| {
+                const want_v = fi * 100.0 + @as(f32, @floatFromInt(c * 10 + r + 1));
+                try std.testing.expectEqual(want_v, cat256_s_ptr[(i * 2 + r) * 4 + c]);
+            }
         }
     }
 
-    // B=257 fallback path (> CONCAT_FAST_MAX).
+    // B=257 fallback path (> CONCAT_FAST_MAX): verify every element across all 257 parts.
     const vec257 = m.mlx_vector_array_new_data(&parts257, 257);
     defer _ = m.mlx_vector_array_free(vec257);
     var cat257 = m.mlx_array_new();
@@ -425,8 +436,11 @@ test "gpu 34: Wave 21 huge-first pool eviction, mlx_empty, 128-way concat & CB d
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&cat257, vec257, 0, gs));
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
     const cat257_ptr = m.mlx_array_data_float32(cat257).?;
-    try std.testing.expectEqual(@as(f32, 256.0), cat257_ptr[256 * 4 + 0]);
-    try std.testing.expectEqual(@as(f32, 259.0), cat257_ptr[256 * 4 + 3]);
+    for (0..257) |i| {
+        for (0..4) |j| {
+            try std.testing.expectEqual(@as(f32, @floatFromInt(i + j)), cat257_ptr[i * 4 + j]);
+        }
+    }
 
     // 4. `setStreamCbDispatches` / `qs_mlx_set_stream_cb_dispatches` tune, clamp & restore.
     const prev0 = m.setStreamCbDispatches(512);

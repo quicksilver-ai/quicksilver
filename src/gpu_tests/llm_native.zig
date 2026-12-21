@@ -219,11 +219,12 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
         });
         const rope_off: i32 = try case.offset(sn.on, 1, 19);
 
+        const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
         var step = try qs.llm.Step.begin(&ctx, &scratch);
         defer step.deinit();
         const next = try step.appendKV(kv, k_step.tensor, v_step.tensor);
         const q = try step.rope(k_step.tensor, .{ .dims = @intCast(D), .offset = rope_off });
-        const y = try step.attention(q, next, .{ .scale = 0.125 });
+        const y = try step.attention(q, next, .{ .scale = attn_scale });
         try step.submit();
         _ = try step.wait();
         kv = next;
@@ -236,6 +237,52 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
 
         try ref.rope(u16, k_log, q_ref, B, HKV, S_new, D, .{ .dims = @intCast(D), .offset = rope_off });
 
+        // Compute per-element host RoPE rounding uncertainty `q_err` (0 everywhere except BF16 midpoints
+        // within `ropePairFloor` where `metal::cos/sin/exp2` vs CPU libm can differ by 1 BF16 ULP),
+        // verify `step.rope` output `q` against it, and fold its propagated logit error into the attention floor.
+        const q_err = try std.testing.allocator.alloc(f64, B * HKV * S_new * D);
+        defer std.testing.allocator.free(q_err);
+        const inv_freq_scale: f32 = @floatCast(-2.0 * std.math.log2(@as(f64, 10000.0)) / @as(f64, @floatFromInt(D)));
+        const half_d = D / 2;
+        for (0..B * HKV) |bh| {
+            for (0..S_new) |si| {
+                const base_o = (bh * S_new + si) * D;
+                const pos: f32 = @floatFromInt(@as(i64, rope_off) + @as(i64, @intCast(si)));
+                for (0..half_d) |i| {
+                    const th: f32 = pos * @exp2(@as(f32, @floatFromInt(i)) * inv_freq_scale);
+                    const cos_th: f32 = @cos(th);
+                    const sin_th: f32 = @sin(th);
+                    const x0: f32 = qs.bf16ToF32(k_log[base_o + i]);
+                    const x1: f32 = qs.bf16ToF32(k_log[base_o + i + half_d]);
+                    // `Step.rope` defaults to `MathOrder.mlx` (`qs_rope_mlx_bf16`, which uses `metal::fast::cos/sin`,
+                    // Metal spec accuracy <= 2^-11). On this test's seeded `rope_off`, fast trig flips a BF16 midpoint
+                    // by 1 ULP (unlike `L1.4 Step.rope`, whose seed/offset avoids midpoints); all non-midpoint elements
+                    // stay `q_err == 0.0` and are verified 0-ULP bit-exact below.
+                    const pair_fl: f64 = @max(
+                        @as(f64, test_operands.ropePairFloor(x0, x1, @abs(@as(f64, th)))),
+                        (1.0 / 2048.0) * (@abs(@as(f64, x0)) + @abs(@as(f64, x1))),
+                    );
+                    for ([_]struct { off: usize, vf: f32 }{
+                        .{ .off = base_o + i, .vf = x0 * cos_th - x1 * sin_th },
+                        .{ .off = base_o + i + half_d, .vf = x0 * sin_th + x1 * cos_th },
+                    }) |el| {
+                        const rounded: f64 = qs.bf16ToF32(q_ref[el.off]);
+                        const ulp: f64 = @as(f64, test_operands.BF16_1ULP_REL) * @max(@abs(rounded), @as(f64, std.math.floatMin(f32)));
+                        const dist_to_mid: f64 = @abs(0.5 * ulp - @abs(@as(f64, el.vf) - rounded));
+                        q_err[el.off] = if (dist_to_mid <= pair_fl) ulp else 0.0;
+                    }
+                }
+            }
+        }
+        const q_got = q.hostSlice(u16).?[0 .. B * HKV * S_new * D];
+        for (0..q_got.len) |idx| {
+            if (q_err[idx] == 0.0) {
+                try std.testing.expectEqual(q_ref[idx], q_got[idx]);
+            } else {
+                try std.testing.expect(@abs(@as(f64, qs.bf16ToF32(q_got[idx])) - @as(f64, qs.bf16ToF32(q_ref[idx]))) <= q_err[idx]);
+            }
+        }
+
         // Pack the active [0..ref_len) KV prefix for `llm_ref.attention`.
         const k_pfx = try std.testing.allocator.alloc(u16, B * HKV * ref_len * D);
         defer std.testing.allocator.free(k_pfx);
@@ -247,7 +294,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
         }
         const causal_off: usize = ref_len - S_new;
         try ref.attention(q_ref, k_pfx, v_pfx, y_ref, B, HKV, HKV, S_new, ref_len, D, .{
-            .scale = 0.125,
+            .scale = attn_scale,
             .causal = true,
             .causal_offset = @intCast(causal_off),
         });
@@ -258,6 +305,16 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
         for (0..B) |bi| {
             for (0..HKV) |hi| {
                 for (0..S_new) |si| {
+                    const q_row_off = ((bi * HKV + hi) * S_new + si) * D;
+                    const max_k = @min(ref_len, causal_off + si + 1);
+                    var q_logit_err: f64 = 0.0;
+                    for (0..max_k) |ki| {
+                        const k_row_off = ((bi * HKV + hi) * ref_len + ki) * D;
+                        var dq_dot: f64 = 0.0;
+                        for (0..D) |j| dq_dot += q_err[q_row_off + j] * @abs(@as(f64, qs.bf16ToF32(k_pfx[k_row_off + j])));
+                        if (dq_dot > q_logit_err) q_logit_err = dq_dot;
+                    }
+                    q_logit_err *= @as(f64, attn_scale);
                     for (0..D) |dd| {
                         const floor = test_operands.denseAttentionFloor(
                             q_ref,
@@ -268,7 +325,7 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
                             S_new,
                             ref_len,
                             D,
-                            0.125,
+                            attn_scale,
                             true,
                             causal_off,
                             0,
@@ -278,12 +335,17 @@ test "native llm: append, cancel and attend over a bounded KV prefix" {
                             dd,
                             false,
                         );
-                        const idx = ((bi * HKV + hi) * S_new + si) * D + dd;
+                        var max_abs_v: f64 = 0.0;
+                        for (0..max_k) |ki| {
+                            const av = @abs(@as(f64, qs.bf16ToF32(v_pfx[((bi * HKV + hi) * ref_len + ki) * D + dd])));
+                            if (av > max_abs_v) max_abs_v = av;
+                        }
+                        const rope_q_floor: f64 = 2.0 * q_logit_err * max_abs_v;
+                        const idx = q_row_off + dd;
                         const wf = qs.bf16ToF32(y_ref[idx]);
                         const gf = qs.bf16ToF32(y_got[idx]);
                         try std.testing.expect(std.math.isFinite(gf));
-                        // `q` comes from GPU `step.rope` (up to 1 BF16 ULP from host `q_ref`), so allow 2 BF16 ULP relative + analytical attention floor.
-                        try std.testing.expect(@abs(wf - gf) <= floor + test_operands.BF16_2ULP_REL * @abs(wf) + 0.005);
+                        try std.testing.expect(@abs(@as(f64, wf) - @as(f64, gf)) <= @as(f64, floor) + rope_q_floor + @as(f64, test_operands.BF16_1ULP_REL) * @abs(@as(f64, wf)));
                     }
                 }
             }
