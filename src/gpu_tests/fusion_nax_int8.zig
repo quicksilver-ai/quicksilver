@@ -2374,7 +2374,7 @@ test "gpu: nax_int8 Wave-31B 0-ULP ping-pong NaxInt8GemvCore (all 7 decode GEMV 
     }
 }
 
-test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor gate (all 25 graphs)" {
+test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor gate (all 29 graphs)" {
     const nax_int8 = @import("quickgroup_nax_int8");
     const disp = nax_int8.dispatch;
 
@@ -2382,8 +2382,8 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
     defer ctx.deinit();
     if (!try checkOptionalNaxSection(ctx.dev.info, "nax_int8 typed runtime dispatch")) return;
 
-    // 1. Live Metal PSO occupancy-floor gate across ALL 25 supported composable nax_int8 graphs.
-    try std.testing.expectEqual(@as(usize, 25), disp.SUPPORTED_COMPOSITIONS.len);
+    // 1. Live Metal PSO occupancy-floor gate across ALL 29 supported composable nax_int8 graphs.
+    try std.testing.expectEqual(@as(usize, 29), disp.SUPPORTED_COMPOSITIONS.len);
     for (disp.SUPPORTED_COMPOSITIONS) |sel| {
         const compiled = disp.compileAndValidatePipeline(ctx.dev, &ctx.pipelines, sel) catch |err| {
             std.debug.print("[quicksilver] nax_int8 dispatch compile/occupancy error ({s}): {s}\n", .{ sel.kernel_symbol, qs.lastError() });
@@ -3245,4 +3245,362 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         enc.end();
         cb.release();
     }
+}
+
+fn splitMxfp4FromInterleavedInt8(interleaved: []const u8, nibbles_out: []u8, scales_out: []u8) void {
+    const num_blocks = scales_out.len;
+    std.debug.assert(interleaved.len == num_blocks * 17);
+    std.debug.assert(nibbles_out.len == num_blocks * 16);
+    for (0..num_blocks) |b| {
+        @memcpy(nibbles_out[b * 16 .. (b + 1) * 16], interleaved[b * 17 .. b * 17 + 16]);
+        scales_out[b] = interleaved[b * 17 + 16];
+    }
+}
+
+test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact parity vs interleaved across dense, GEMV, and skewed MoE" {
+    const nax_int8 = @import("quickgroup_nax_int8");
+    const disp = nax_int8.dispatch;
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!try checkOptionalNaxSection(ctx.dev.info, "nax_int8 split MXFP4 0-ULP parity")) return;
+
+    // 1. Live Metal PSO occupancy-floor gate for all 4 new nax_int8 split-MXFP4 PSOs.
+    const split_ids = [_]disp.GraphId{
+        .gemm_mxfp4_split_bf16,
+        .moe_mxfp4_split_bf16,
+        .moe_mxfp4_split_scatter_f32,
+        .gemv_mxfp4_split_m1_bf16,
+    };
+    for (split_ids) |gid| {
+        const sel = disp.SUPPORTED_COMPOSITIONS[@intFromEnum(gid)];
+        const compiled = try disp.compileAndValidatePipeline(ctx.dev, &ctx.pipelines, sel);
+        const static_tg_bytes = compiled.metrics.static_tg_memory_bytes orelse return error.OccupancyFloorFailed;
+        try std.testing.expectEqual(@as(u32, 32), compiled.metrics.thread_execution_width);
+        try std.testing.expect(compiled.metrics.max_total_threads_per_threadgroup >= sel.occupancy.required_tg_threads);
+        try std.testing.expect(static_tg_bytes > 0 and static_tg_bytes <= disp.MAX_STATIC_TG_SRAM_BYTES);
+        if (sel.core_kind == .dense_gemm) {
+            try std.testing.expectEqual(@as(u32, 14336), static_tg_bytes);
+        }
+    }
+
+    var st: u64 = 0x18F4_5F17_9C21;
+
+    // 2. Dense NaxMatmulCore (FG=32): normal shapes + NB=5 > SG_B=4 + explicit e8m0 = {0, 1, 127, 254, 255}.
+    const DenseCase = struct { m: usize, n: usize, k: usize, edge_e8m0: bool };
+    const dense_cases = [_]DenseCase{
+        .{ .m = 64, .n = 64, .k = 128, .edge_e8m0 = false },
+        .{ .m = 37, .n = 71, .k = 160, .edge_e8m0 = false }, // unaligned M/N + odd NB=5 > SG_B=4
+        .{ .m = 129, .n = 71, .k = 64, .edge_e8m0 = false },
+        .{ .m = 16, .n = 35, .k = 64, .edge_e8m0 = true },
+    };
+
+    for (dense_cases) |tc| {
+        const M = tc.m;
+        const N = tc.n;
+        const K = tc.k;
+        const nb = K / 32;
+
+        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
+        defer bx_q.deinit();
+        var bx_s = try qs.Buffer.alloc(ctx.dev, M * nb * 4);
+        defer bx_s.deinit();
+        var bw_blk = try qs.Buffer.alloc(ctx.dev, N * nb * 17);
+        defer bw_blk.deinit();
+        var bw_nib = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+        defer bw_nib.deinit();
+        var bw_scl = try qs.Buffer.alloc(ctx.dev, N * nb);
+        defer bw_scl.deinit();
+        var by_ref = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_ref.deinit();
+        var by_u8 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_u8.deinit();
+        var by_u32 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_u32.deinit();
+
+        const xq = bx_q.sliceAs(i8, M * K).?;
+        const xs = bx_s.sliceAs(f32, M * nb).?;
+        const blk = bw_blk.sliceAs(u8, N * nb * 17).?;
+        const nib = bw_nib.sliceAs(u8, N * (K / 2)).?;
+        const scl = bw_scl.sliceAs(u8, N * nb).?;
+
+        if (tc.edge_e8m0) {
+            for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, 10.0, 100.0))));
+            for (0..M) |mi| {
+                const sv: f32 = switch (mi & 3) {
+                    0 => @floatCast(std.math.ldexp(@as(f64, 1.0), 100)), // e8m0=0,1 nonzero FTZ-safe
+                    1 => 0.01, // e8m0=127 normal
+                    2 => @floatCast(std.math.ldexp(@as(f64, 1.0), -120)), // e8m0=254 finite BF16
+                    else => 0.02,
+                };
+                for (0..nb) |g| xs[mi * nb + g] = sv;
+            }
+            const edge_e8 = [_]u8{ 0, 1, 127, 254, 255 };
+            for (0..N) |ni| {
+                const e8 = edge_e8[ni % edge_e8.len];
+                for (0..nb) |g| {
+                    const off = (ni * nb + g) * 17;
+                    for (0..16) |bi| blk[off + bi] = if (e8 == 254 or e8 == 255) 0x55 else nextRandByte(&st);
+                    blk[off + 16] = e8;
+                }
+            }
+        } else {
+            for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
+            for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
+            for (0..N * nb) |bi| {
+                const off = bi * 17;
+                for (0..16) |j| blk[off + j] = nextRandByte(&st);
+                blk[off + 16] = @as(u8, 123 + (nextRandByte(&st) % 7));
+            }
+        }
+        splitMxfp4FromInterleavedInt8(blk, nib, scl);
+
+        const act: disp.ActivationSpec = .{ .int8_g32 = .{
+            .q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8),
+            .scales = try bx_s.asTensor(&.{ @intCast(M), @intCast(nb) }, .float32),
+        } };
+        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = try bw_blk.asTensor(&.{ @intCast(N), @intCast(nb * 17) }, .uint8) } };
+        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
+            .nibbles = try bw_nib.asTensor(&.{ @intCast(N), @intCast(K / 2) }, .uint8),
+            .scales = try bw_scl.asTensor(&.{ @intCast(N), @intCast(nb) }, .uint8),
+        } };
+        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
+            .nibbles = try bw_nib.asTensor(&.{ @intCast(N), @intCast(K / 8) }, .uint32),
+            .scales = try bw_scl.asTensor(&.{ @intCast(N), @intCast(nb) }, .uint8),
+        } };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_blk, .none, try by_ref.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_u8, .none, try by_u8.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_u32, .none, try by_u32.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const g_ref = by_ref.sliceAs(u16, M * N).?;
+        const g_u8 = by_u8.sliceAs(u16, M * N).?;
+        const g_u32 = by_u32.sliceAs(u16, M * N).?;
+        try std.testing.expectEqualSlices(u16, g_ref, g_u8);
+        try std.testing.expectEqualSlices(u16, g_ref, g_u32);
+        if (tc.edge_e8m0) {
+            // Confirm FTZ-safe e8m0=0/1 nonzero on row 0, e8m0=254 finite nonzero on row 2, e8m0=255 NaN on col 4.
+            try std.testing.expect(qs.bf16ToF32(g_u8[0 * N + 0]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u8[0 * N + 0])));
+            try std.testing.expect(qs.bf16ToF32(g_u8[2 * N + 3]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u8[2 * N + 3])));
+            try std.testing.expect(std.math.isNan(qs.bf16ToF32(g_u8[1 * N + 4])));
+        }
+    }
+
+    // 3. Wave-31B Decode GEMV (M = 1, 3, 5) including e8m0 = {0, 1, 127, 254, 255}.
+    const GemvCase = struct { m: usize, n: usize, k: usize, edge_e8m0: bool };
+    const gemv_cases = [_]GemvCase{
+        .{ .m = 1, .n = 71, .k = 160, .edge_e8m0 = false },
+        .{ .m = 3, .n = 130, .k = 96, .edge_e8m0 = false },
+        .{ .m = 5, .n = 71, .k = 160, .edge_e8m0 = false },
+        .{ .m = 5, .n = 35, .k = 64, .edge_e8m0 = true },
+    };
+
+    for (gemv_cases) |tc| {
+        const M = tc.m;
+        const N = tc.n;
+        const K = tc.k;
+        const nb = K / 32;
+
+        var bx = try qs.Buffer.alloc(ctx.dev, M * K * 2);
+        defer bx.deinit();
+        var bw_blk = try qs.Buffer.alloc(ctx.dev, N * nb * 17);
+        defer bw_blk.deinit();
+        var bw_nib = try qs.Buffer.alloc(ctx.dev, N * (K / 2));
+        defer bw_nib.deinit();
+        var bw_scl = try qs.Buffer.alloc(ctx.dev, N * nb);
+        defer bw_scl.deinit();
+        var by_ref = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_ref.deinit();
+        var by_u8 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_u8.deinit();
+        var by_u32 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
+        defer by_u32.deinit();
+
+        const xh = bx.sliceAs(u16, M * K).?;
+        const blk = bw_blk.sliceAs(u8, N * nb * 17).?;
+        const nib = bw_nib.sliceAs(u8, N * (K / 2)).?;
+        const scl = bw_scl.sliceAs(u8, N * nb).?;
+
+        if (tc.edge_e8m0) {
+            for (0..M) |mi| {
+                const mag: f32 = switch (mi % 3) {
+                    0 => @floatCast(std.math.ldexp(@as(f64, 1.0), 115)), // brings e8m0=0/1 into normal BF16
+                    1 => 1.0,
+                    else => @floatCast(std.math.ldexp(@as(f64, 1.0), -115)), // keeps e8m0=254 finite in BF16
+                };
+                for (0..K) |ki| xh[mi * K + ki] = qs.f32ToBf16(randUniform(&st, 0.25, 1.0) * mag);
+            }
+            const edge_e8 = [_]u8{ 0, 1, 127, 254, 255 };
+            for (0..N) |ni| {
+                const e8 = edge_e8[ni % edge_e8.len];
+                for (0..nb) |g| {
+                    const off = (ni * nb + g) * 17;
+                    for (0..16) |bi| blk[off + bi] = if (e8 == 254 or e8 == 255) 0x55 else nextRandByte(&st);
+                    blk[off + 16] = e8;
+                }
+            }
+        } else {
+            for (xh) |*v| v.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
+            for (0..N * nb) |bi| {
+                const off = bi * 17;
+                for (0..16) |j| blk[off + j] = nextRandByte(&st);
+                blk[off + 16] = @as(u8, 123 + (nextRandByte(&st) % 7));
+            }
+        }
+        splitMxfp4FromInterleavedInt8(blk, nib, scl);
+
+        const gact: disp.Bf16Activation = .{ .data = try bx.asTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16) };
+        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = try bw_blk.asTensor(&.{ @intCast(N), @intCast(nb * 17) }, .uint8) } };
+        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
+            .nibbles = try bw_nib.asTensor(&.{ @intCast(N), @intCast(K / 2) }, .uint8),
+            .scales = try bw_scl.asTensor(&.{ @intCast(N), @intCast(nb) }, .uint8),
+        } };
+        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
+            .nibbles = try bw_nib.asTensor(&.{ @intCast(N), @intCast(K / 8) }, .uint32),
+            .scales = try bw_scl.asTensor(&.{ @intCast(N), @intCast(nb) }, .uint8),
+        } };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_blk, .none, try by_ref.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_u8, .none, try by_u8.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_u32, .none, try by_u32.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16));
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const g_ref = by_ref.sliceAs(u16, M * N).?;
+        const g_u8 = by_u8.sliceAs(u16, M * N).?;
+        const g_u32 = by_u32.sliceAs(u16, M * N).?;
+        try std.testing.expectEqualSlices(u16, g_ref, g_u8);
+        try std.testing.expectEqualSlices(u16, g_ref, g_u32);
+        if (tc.edge_e8m0) {
+            try std.testing.expect(qs.bf16ToF32(g_u32[0 * N + 0]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u32[0 * N + 0])));
+            try std.testing.expect(qs.bf16ToF32(g_u32[2 * N + 3]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u32[2 * N + 3])));
+            try std.testing.expect(std.math.isNan(qs.bf16ToF32(g_u32[1 * N + 4])));
+        }
+    }
+
+    // 4. Skewed MoE NaxInt8MoeCore (DeepSeek-V4.1 hot path): grouped BF16 + weighted scatter F32 (incl. e8m0 = {0, 1, 127, 254, 255}).
+    {
+        const E: usize = 4;
+        const expert_counts = [4]u32{ 0, 1, 35, 12 };
+        const A: usize = 48;
+        const T: usize = 48; // unique token per assignment -> deterministic 0-ULP scatter-add parity too!
+        const N: usize = 135;
+        const K: usize = 160; // odd NB=5 > SG_B=4
+        const nb: usize = K / 32;
+
+        var beo = try qs.Buffer.alloc(ctx.dev, (E + 1) * 4);
+        defer beo.deinit();
+        var bti = try qs.Buffer.alloc(ctx.dev, A * 4);
+        defer bti.deinit();
+        var brw = try qs.Buffer.alloc(ctx.dev, A * 4);
+        defer brw.deinit();
+        var bx_q = try qs.Buffer.alloc(ctx.dev, T * K);
+        defer bx_q.deinit();
+        var bx_s = try qs.Buffer.alloc(ctx.dev, T * nb * 4);
+        defer bx_s.deinit();
+        var bw_blk = try qs.Buffer.alloc(ctx.dev, E * N * nb * 17);
+        defer bw_blk.deinit();
+        var bw_nib = try qs.Buffer.alloc(ctx.dev, E * N * (K / 2));
+        defer bw_nib.deinit();
+        var bw_scl = try qs.Buffer.alloc(ctx.dev, E * N * nb);
+        defer bw_scl.deinit();
+        var by_grp_ref = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+        defer by_grp_ref.deinit();
+        var by_grp_u8 = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+        defer by_grp_u8.deinit();
+        var by_grp_u32 = try qs.Buffer.alloc(ctx.dev, A * N * 2);
+        defer by_grp_u32.deinit();
+        var by_sc_ref = try qs.Buffer.alloc(ctx.dev, T * N * 4);
+        defer by_sc_ref.deinit();
+        var by_sc_u32 = try qs.Buffer.alloc(ctx.dev, T * N * 4);
+        defer by_sc_u32.deinit();
+
+        const eo = beo.sliceAs(u32, E + 1).?;
+        const ti = bti.sliceAs(u32, A).?;
+        const rw = brw.sliceAs(f32, A).?;
+        const xq = bx_q.sliceAs(i8, T * K).?;
+        const xs = bx_s.sliceAs(f32, T * nb).?;
+        const blk = bw_blk.sliceAs(u8, E * N * nb * 17).?;
+        const nib = bw_nib.sliceAs(u8, E * N * (K / 2)).?;
+        const scl = bw_scl.sliceAs(u8, E * N * nb).?;
+
+        eo[0] = 0;
+        for (0..E) |e| eo[e + 1] = eo[e] + expert_counts[e];
+        for (0..A) |r| {
+            ti[r] = @intCast(r);
+            rw[r] = randUniform(&st, 0.2, 0.8);
+        }
+        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
+        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
+        for (0..E * N) |row_i| {
+            const col_i = row_i % N;
+            for (0..nb) |g| {
+                const off = (row_i * nb + g) * 17;
+                for (0..16) |j| blk[off + j] = nextRandByte(&st);
+                blk[off + 16] = switch (col_i) {
+                    0 => 0,
+                    1 => 1,
+                    2 => 127,
+                    3 => 254,
+                    4 => 255,
+                    else => @as(u8, 123 + (nextRandByte(&st) % 7)),
+                };
+            }
+        }
+        splitMxfp4FromInterleavedInt8(blk, nib, scl);
+
+        @memset(by_grp_ref.sliceAs(u16, A * N).?, qs.f32ToBf16(-55.0));
+        @memset(by_grp_u8.sliceAs(u16, A * N).?, qs.f32ToBf16(-55.0));
+        @memset(by_grp_u32.sliceAs(u16, A * N).?, qs.f32ToBf16(-55.0));
+        @memset(by_sc_ref.sliceAs(f32, T * N).?, 0.0);
+        @memset(by_sc_u32.sliceAs(f32, T * N).?, 0.0);
+
+        const teo = try beo.asTensor(&.{@intCast(E + 1)}, .uint32);
+        const tti = try bti.asTensor(&.{@intCast(A)}, .uint32);
+        const trw = try brw.asTensor(&.{@intCast(A)}, .float32);
+        const routing: disp.MoeRoutingSpec = .{ .expert_offsets = teo, .token_indices = tti };
+        const act: disp.ActivationSpec = .{ .int8_g32 = .{
+            .q = try bx_q.asTensor(&.{ @intCast(T), @intCast(K) }, .int8),
+            .scales = try bx_s.asTensor(&.{ @intCast(T), @intCast(nb) }, .float32),
+        } };
+        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = try bw_blk.asTensor(&.{ @intCast(E), @intCast(N), @intCast(nb * 17) }, .uint8) } };
+        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
+            .nibbles = try bw_nib.asTensor(&.{ @intCast(E), @intCast(N), @intCast(K / 2) }, .uint8),
+            .scales = try bw_scl.asTensor(&.{ @intCast(E), @intCast(N), @intCast(nb) }, .uint8),
+        } };
+        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{
+            .nibbles = try bw_nib.asTensor(&.{ @intCast(E), @intCast(N), @intCast(K / 8) }, .uint32),
+            .scales = try bw_scl.asTensor(&.{ @intCast(E), @intCast(N), @intCast(nb) }, .uint8),
+        } };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_blk, .{ .grouped_bf16 = try by_grp_ref.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
+        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_u8, .{ .grouped_bf16 = try by_grp_u8.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
+        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_u32, .{ .grouped_bf16 = try by_grp_u32.asTensor(&.{ @intCast(A), @intCast(N) }, .bfloat16) });
+        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_blk, .{ .weighted_scatter_f32 = .{ .scatter_indices = tti, .route_weights = trw, .y_out = try by_sc_ref.asTensor(&.{ @intCast(T), @intCast(N) }, .float32) } });
+        _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_u32, .{ .weighted_scatter_f32 = .{ .scatter_indices = tti, .route_weights = trw, .y_out = try by_sc_u32.asTensor(&.{ @intCast(T), @intCast(N) }, .float32) } });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const grp_ref = by_grp_ref.sliceAs(u16, A * N).?;
+        const grp_u8 = by_grp_u8.sliceAs(u16, A * N).?;
+        const grp_u32 = by_grp_u32.sliceAs(u16, A * N).?;
+        try std.testing.expectEqualSlices(u16, grp_ref, grp_u8);
+        try std.testing.expectEqualSlices(u16, grp_ref, grp_u32);
+        // Column 4 (e8m0=255) must propagate NaN on every active row.
+        for (0..A) |r| {
+            try std.testing.expect(std.math.isNan(qs.bf16ToF32(grp_u32[r * N + 4])));
+        }
+        const sc_ref_bits = by_sc_ref.sliceAs(u32, T * N).?;
+        const sc_u32_bits = by_sc_u32.sliceAs(u32, T * N).?;
+        try std.testing.expectEqualSlices(u32, sc_ref_bits, sc_u32_bits);
+    }
+    std.debug.print("[nax_int8_mxfp4_split] 0-ULP bit-exact parity + occupancy gate passed across dense, GEMV, and skewed MoE\n", .{});
 }

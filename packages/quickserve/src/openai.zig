@@ -499,17 +499,35 @@ pub fn checkDefaultsAgainstCaps(caps: qe.Caps, defaults: SamplingDefaults) ?qe.V
     return qe.refusal(caps, qe.needs(&probe_req));
 }
 
-/// Parse HuggingFace `generation_config.json` bytes into validated `SamplingDefaults`.
-/// Applies the exact same bounds as HTTP request validation, maps `do_sample: false`
-/// to `temperature = 0.0`, and fails closed on malformed JSON or invalid sampling values.
-/// When `bad_param_out` is non-null and `error.InvalidValue` is returned, it receives the
-/// offending field name (e.g. `"temperature"`, `"do_sample"`).
-pub fn parseGenerationConfigJson(
+pub const PartialSamplingDefaults = struct {
+    temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    top_k: ?u32 = null,
+    min_p: ?f32 = null,
+    presence_penalty: ?f32 = null,
+    frequency_penalty: ?f32 = null,
+    repetition_penalty: ?f32 = null,
+
+    pub fn applyTo(self: PartialSamplingDefaults, out: *SamplingDefaults) void {
+        if (self.temperature) |v| out.temperature = v;
+        if (self.top_p) |v| out.top_p = v;
+        if (self.top_k) |v| out.top_k = v;
+        if (self.min_p) |v| out.min_p = v;
+        if (self.presence_penalty) |v| out.presence_penalty = v;
+        if (self.frequency_penalty) |v| out.frequency_penalty = v;
+        if (self.repetition_penalty) |v| out.repetition_penalty = v;
+    }
+};
+
+/// Parse HuggingFace `generation_config.json` bytes into validated per-field `PartialSamplingDefaults`
+/// (populating only fields explicitly present and non-null, plus `temperature = 0.0` when `do_sample: false`).
+/// Applies the exact same bounds as HTTP request validation and fails closed on malformed JSON or invalid values.
+pub fn parseGenerationConfigPartialJson(
     arena: Allocator,
     json_bytes: []const u8,
     vocab_size: u32,
     bad_param_out: ?*?[]const u8,
-) (GenConfigError || Allocator.Error)!SamplingDefaults {
+) (GenConfigError || Allocator.Error)!PartialSamplingDefaults {
     if (bad_param_out) |p| p.* = null;
     const parsed = std.json.parseFromSlice(std.json.Value, arena, json_bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -520,11 +538,34 @@ pub fn parseGenerationConfigJson(
         else => return error.InvalidJson,
     };
 
-    var out: SamplingDefaults = .{};
-    if (parseSamplingDefaultsFields(root, vocab_size, &out)) |err_resp| {
+    var validated: SamplingDefaults = .{};
+    if (parseSamplingDefaultsFields(root, vocab_size, &validated)) |err_resp| {
         if (bad_param_out) |p| p.* = err_resp.param;
         return error.InvalidValue;
     }
+
+    var out: PartialSamplingDefaults = .{};
+    if (root.get("temperature")) |v| if (v != .null) {
+        out.temperature = validated.temperature;
+    };
+    if (root.get("top_p")) |v| if (v != .null) {
+        out.top_p = validated.top_p;
+    };
+    if (root.get("top_k")) |v| if (v != .null) {
+        out.top_k = validated.top_k;
+    };
+    if (root.get("min_p")) |v| if (v != .null) {
+        out.min_p = validated.min_p;
+    };
+    if (root.get("presence_penalty")) |v| if (v != .null) {
+        out.presence_penalty = validated.presence_penalty;
+    };
+    if (root.get("frequency_penalty")) |v| if (v != .null) {
+        out.frequency_penalty = validated.frequency_penalty;
+    };
+    if (root.get("repetition_penalty")) |v| if (v != .null) {
+        out.repetition_penalty = validated.repetition_penalty;
+    };
 
     if (root.get("do_sample")) |v| {
         switch (v) {
@@ -541,16 +582,27 @@ pub fn parseGenerationConfigJson(
     return out;
 }
 
-/// Load and validate `<model_dir>/generation_config.json` via `fsopen` (`--use-generation-config`).
-/// Follows a single-component symlink inside `model_dir` (for HuggingFace Hub snapshot caches)
-/// and fails closed on a missing file, a dangling symlink, a file exceeding `MAX_GEN_CONFIG_BYTES`,
-/// malformed JSON, or invalid sampling values.
-pub fn loadGenerationConfig(
+/// Parse HuggingFace `generation_config.json` bytes into validated `SamplingDefaults`.
+pub fn parseGenerationConfigJson(
+    arena: Allocator,
+    json_bytes: []const u8,
+    vocab_size: u32,
+    bad_param_out: ?*?[]const u8,
+) (GenConfigError || Allocator.Error)!SamplingDefaults {
+    const partial = try parseGenerationConfigPartialJson(arena, json_bytes, vocab_size, bad_param_out);
+    var out: SamplingDefaults = .{};
+    partial.applyTo(&out);
+    return out;
+}
+
+/// Load and validate `<model_dir>/generation_config.json` into per-field `PartialSamplingDefaults`
+/// via `fsopen` (`--use-generation-config`) so callers can layer `generation_config < recipe < flag`.
+pub fn loadGenerationConfigPartial(
     allocator: Allocator,
     model_dir: []const u8,
     vocab_size: u32,
     bad_param_out: ?*?[]const u8,
-) !SamplingDefaults {
+) !PartialSamplingDefaults {
     if (bad_param_out) |p| p.* = null;
     var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
         .source = .typed,
@@ -566,7 +618,23 @@ pub fn loadGenerationConfig(
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    return parseGenerationConfigJson(arena_state.allocator(), raw, vocab_size, bad_param_out);
+    return parseGenerationConfigPartialJson(arena_state.allocator(), raw, vocab_size, bad_param_out);
+}
+
+/// Load and validate `<model_dir>/generation_config.json` via `fsopen` (`--use-generation-config`).
+/// Follows a single-component symlink inside `model_dir` (for HuggingFace Hub snapshot caches)
+/// and fails closed on a missing file, a dangling symlink, a file exceeding `MAX_GEN_CONFIG_BYTES`,
+/// malformed JSON, or invalid sampling values.
+pub fn loadGenerationConfig(
+    allocator: Allocator,
+    model_dir: []const u8,
+    vocab_size: u32,
+    bad_param_out: ?*?[]const u8,
+) !SamplingDefaults {
+    const partial = try loadGenerationConfigPartial(allocator, model_dir, vocab_size, bad_param_out);
+    var out: SamplingDefaults = .{};
+    partial.applyTo(&out);
+    return out;
 }
 
 pub const ParseSamplingResult = union(enum) {

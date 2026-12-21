@@ -223,12 +223,21 @@ pub const NoErrorDroppingHandlers = struct {
     cleanup_callees: []const []const u8 = &.{},
 };
 
+/// Matches decoded string literals against exact values and/or suffixes (optionally ASCII
+/// case-insensitive), confining matching literals to the row's declared owners (#366 Proof Test 9).
+pub const StringsMatchOnlyInOwners = struct {
+    exact: []const []const u8 = &.{},
+    suffixes: []const []const u8 = &.{},
+    ignore_case: bool = false,
+};
+
 /// Syntactic rule kinds evaluated over `std.zig.Ast`.
 pub const Rule = union(enum) {
     no_builtin: []const []const u8,
     no_embed_suffixes: []const []const u8,
     names_only_in_owners: NamesOnlyInOwners,
     strings_only_in_owners: []const []const u8,
+    strings_match_only_in_owners: StringsMatchOnlyInOwners,
     no_binop_on_field: NoBinopOnField,
     fn_requires: FnRequires,
     forbid_names_in_decls: ForbidNamesInDecls,

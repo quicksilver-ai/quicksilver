@@ -64,6 +64,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "heap", .kind = .subtree },
     .{ .path = "json", .kind = .subtree },
     .{ .path = "log", .kind = .subtree },
+    .{ .path = "macho", .kind = .subtree },
     .{ .path = "math", .kind = .subtree },
     .{ .path = "mem", .kind = .subtree },
     .{ .path = "meta", .kind = .subtree },
@@ -165,14 +166,12 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "c.AT", .kind = .constant },
     .{ .path = "c.S", .kind = .constant },
     .{ .path = "c.W", .kind = .constant },
-    .{ .path = "c.MADV", .kind = .constant },
     .{ .path = "c.X_OK", .kind = .constant },
     .{ .path = "c.close", .kind = .member },
     .{ .path = "c.read", .kind = .member },
     .{ .path = "c.write", .kind = .member },
     .{ .path = "c.fstat", .kind = .member },
     .{ .path = "c.fcntl", .kind = .member },
-    .{ .path = "c.madvise", .kind = .member },
     .{ .path = "c.malloc", .kind = .member },
     .{ .path = "c.free", .kind = .member },
     .{ .path = "c.sysctlbyname", .kind = .member },
@@ -197,7 +196,6 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "posix.POLL", .kind = .constant },
     .{ .path = "posix.SHUT", .kind = .constant },
     .{ .path = "posix.SIG", .kind = .constant },
-    .{ .path = "posix.MADV", .kind = .constant },
     .{ .path = "posix.PATH_MAX", .kind = .constant },
     .{ .path = "posix.STDERR_FILENO", .kind = .constant },
     .{ .path = "posix.STDOUT_FILENO", .kind = .constant },
@@ -575,10 +573,10 @@ pub const computed_allow = [_]Allow{
         .remover = "none: backend vtable single-source SLOT_MAP reflection",
     },
     .{
-        .site = .{ .path = "src/backend/registry.zig", .decl = "firstMissingMandatorySlot" },
+        .site = .{ .path = "src/backend/registry.zig", .decl = "firstSlotDefect" },
         .name = "@field",
         .count = 1,
-        .reason = "comptime SLOT_MAP mandatory C slot null check",
+        .reason = "comptime SLOT_MAP mandatory slot null and B09 acceptCode check",
         .remover = "none: backend vtable single-source SLOT_MAP reflection",
     },
     .{
@@ -929,6 +927,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickdevice/src/main.zig" },
             .{ .path = "packages/quickpack/src/declaration.zig" },
             .{ .path = "packages/quickpack/src/main.zig" },
+            .{ .path = "packages/quickserve/src/main.zig" },
         },
         .allow = &.{
             .{
@@ -1750,13 +1749,6 @@ pub const rows = [_]Row{
                 .remover = "none: fixed system loader name",
             },
             .{
-                .site = .{ .path = "src/backend/registry.zig", .decl = "loadBackendPlugin" },
-                .name = "dlopen",
-                .count = 1,
-                .reason = "dlopen immediately after fsopen.checkLoadable preflight (D5)",
-                .remover = "none: dlopen post-checkLoadable (D5)",
-            },
-            .{
                 .site = .{ .path = "src/c/objc_no_env_neg_check.zig", .decl = "main" },
                 .name = "createDirPath",
                 .count = 1,
@@ -1778,25 +1770,32 @@ pub const rows = [_]Row{
                 .remover = "none: build negative-check tool",
             },
             .{
-                .site = .{ .path = "src/ext/plugin_registry.zig", .decl = "acquireOpClaimsAndUserdata" },
-                .name = "dlopen",
-                .count = 2,
-                .reason = "dlopen(null, RTLD_NOW) / RTLD_NOLOAD image pinning for already-loaded code images",
-                .remover = "none: in-process dlopen RTLD_NOLOAD image pin",
-            },
-            .{
-                .site = .{ .path = "src/ext/plugin_registry.zig", .decl = "dlopen" },
+                .site = .{ .path = "src/plugin_boundary.zig", .decl = "dlopen" },
                 .name = "dlopen",
                 .count = 1,
-                .reason = "dlopen(null, RTLD_NOW) / RTLD_NOLOAD image pinning for already-loaded code images",
-                .remover = "none: in-process dlopen RTLD_NOLOAD image pin",
+                .reason = "single plugin-boundary owner extern dlopen declaration (#896)",
+                .remover = "none: plugin_boundary single owner (#896)",
             },
             .{
-                .site = .{ .path = "src/ext/plugin_registry.zig", .decl = "ensureExemptImagesLocked" },
+                .site = .{ .path = "src/plugin_boundary.zig", .decl = "open" },
                 .name = "dlopen",
                 .count = 1,
-                .reason = "dlopen(null, RTLD_NOW) / RTLD_NOLOAD image pinning for already-loaded code images",
-                .remover = "none: in-process dlopen RTLD_NOLOAD image pin",
+                .reason = "dlopen immediately after fsopen preflight inside plugin_boundary.open (#896)",
+                .remover = "none: plugin_boundary single owner (#896)",
+            },
+            .{
+                .site = .{ .path = "src/plugin_boundary.zig", .decl = "pinImage" },
+                .name = "dlopen",
+                .count = 1,
+                .reason = "RTLD_NOLOAD image pin for already-loaded code images (#896)",
+                .remover = "none: plugin_boundary single owner (#896)",
+            },
+            .{
+                .site = .{ .path = "src/plugin_boundary.zig", .decl = "selfImage" },
+                .name = "dlopen",
+                .count = 1,
+                .reason = "dlopen(null, RTLD_NOW) main executable base lookup on Linux (#896)",
+                .remover = "none: plugin_boundary single owner (#896)",
             },
             .{
                 .site = .{ .path = "src/mlx_compat/cabi_audit_tool.zig", .decl = "main" },
@@ -1813,7 +1812,7 @@ pub const rows = [_]Row{
                 .remover = "none: build audit tool",
             },
             .{
-                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "compileSharedCWithFilename" },
+                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "compileSharedCExtra" },
                 .name = "writeFile",
                 .count = 1,
                 .reason = "test helper outside test block in test suite file",
@@ -2043,7 +2042,7 @@ pub const rows = [_]Row{
                 .remover = "none: audited home_config choice read",
             },
             .{
-                .site = .{ .path = "packages/quickdevice/src/recipes.zig", .decl = "loadRecipesWithDetail" },
+                .site = .{ .path = "packages/quickdevice/src/recipes.zig", .decl = "loadRecipesLayered" },
                 .name = "typed",
                 .count = 2,
                 .reason = "caller-supplied recipe directories and YAML files (#826)",
@@ -2141,14 +2140,14 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfig" },
+                .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfigPartial" },
                 .name = "typed",
                 .count = 1,
                 .reason = "CLI --model directory anchor for --use-generation-config",
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfig" },
+                .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfigPartial" },
                 .name = "entry",
                 .count = 1,
                 .reason = "single-component generation_config.json inside CLI --model directory (supports HF Hub snapshot blob symlinks)",
@@ -2202,6 +2201,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "single-component chat_template.jinja / tokenizer_config.json / special_tokens_map.json inside model directory (supports HF Hub snapshot blob symlinks)",
                 .remover = "none: audited entry source",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/recipes.zig", .decl = "dirExists" },
+                .name = "typed",
+                .count = 1,
+                .reason = "probe optional engine-package or project recipes/ directory before passing to quickdevice.loadRecipes",
+                .remover = "none: audited typed source",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/patch_probe.zig", .decl = "main" },
@@ -2302,10 +2308,17 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "src/backend/registry.zig", .decl = "loadBackendPlugin" },
+                .site = .{ .path = "src/plugin_boundary.zig", .decl = "open" },
                 .name = "typed",
                 .count = 1,
-                .reason = "C ABI / CLI explicit plugin library path",
+                .reason = "C ABI / CLI explicit plugin library path preflight (#896)",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "src/plugin_boundary.zig", .decl = "resolveOpenedImageBaseDarwin" },
+                .name = "typed",
+                .count = 2,
+                .reason = "dyld loaded image path fstat (dev, ino) match against opened plugin (#896)",
                 .remover = "none: audited typed source",
             },
             .{
@@ -3407,6 +3420,21 @@ pub const rows = [_]Row{
                 .remover = "none: build audit tool",
             },
             .{
+                .site = .{ .path = "src/plugin_boundary.zig", .decl = "linuxAddressInExecPtLoad.Cb.visit" },
+                .name = "std.c.dl_phdr_info",
+                .count = 1,
+                .allow_type = true,
+                .reason = "single-owner plugin boundary inspects ELF PT_LOAD headers in-memory for acceptCode (B01/B09)",
+                .remover = "none: plugin_boundary owner",
+            },
+            .{
+                .site = .{ .path = "src/plugin_boundary.zig", .decl = "linuxAddressInExecPtLoad" },
+                .name = "std.c.dl_iterate_phdr",
+                .count = 1,
+                .reason = "single-owner plugin boundary inspects loaded ELF program headers for acceptCode (B01/B09)",
+                .remover = "none: plugin_boundary owner",
+            },
+            .{
                 .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "compileSharedC" },
                 .name = "std.testing.TmpDir",
                 .count = 1,
@@ -3416,6 +3444,14 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "compileSharedCWithFilename" },
+                .name = "std.testing.TmpDir",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "compileSharedCExtra" },
                 .name = "std.testing.TmpDir",
                 .count = 1,
                 .allow_type = true,
@@ -3664,20 +3700,6 @@ pub const rows = [_]Row{
                 .remover = "none: non-filesystem libc allocator free",
             },
             .{
-                .site = .{ .path = "src/ext/plugin_registry.zig", .decl = "dladdr" },
-                .name = "dladdr",
-                .count = 1,
-                .reason = "dyld/libc image address lookup inside plugin loader owner",
-                .remover = "none: plugin loader owner introspection",
-            },
-            .{
-                .site = .{ .path = "src/ext/plugin_registry.zig", .decl = "dyld_get_image_header._dyld_get_image_header" },
-                .name = "_dyld_get_image_header",
-                .count = 1,
-                .reason = "macOS dyld image header lookup inside plugin loader owner",
-                .remover = "none: plugin loader owner introspection",
-            },
-            .{
                 .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "dlopen" },
                 .name = "dlopen",
                 .count = 1,
@@ -3775,7 +3797,7 @@ pub const rows = [_]Row{
                 .exempt_prefixes = &.{"packages/fsopen/"},
                 .owner_rows = &.{
                     .{ .path = "src/backend/metal.zig", .plg_row_id = "PLG-METAL-C", .allow_pub = true },
-                    .{ .path = "src/ext/plugin_registry.zig", .plg_row_id = "PLG-DLOPEN", .allow_pub = false },
+                    .{ .path = "src/plugin_boundary.zig", .plg_row_id = "PLG-DLOPEN", .allow_pub = false },
                 },
             },
         },
@@ -5713,6 +5735,27 @@ pub const rows = [_]Row{
             },
         },
     },
+    // Proof Test 9 (#366 / #826): confine any string literal equal to `quickdevice.yaml` or
+    // ending in `/quickdevice.yaml` (ASCII case-insensitive, matching `isProjectOverlayName`)
+    // to `probe.project_overlay_name`. Boundary: inspects single string-literal tokens (split
+    // comptime concatenations like `"a" ++ "b"` are not folded).
+    .{
+        .id = "QD-OVERLAY-1",
+        .added_by = "recipes-s1-366-gate",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickdevice/src/probe.zig", .decl = "project_overlay_name" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .strings_match_only_in_owners = .{
+                .exact = &.{"quickdevice." ++ "yaml"},
+                .suffixes = &.{"/quickdevice." ++ "yaml"},
+                .ignore_case = true,
+            },
+        },
+    },
     .{
         .id = "QD-PROBE-1",
         .added_by = "recipes-s1b",
@@ -5795,6 +5838,13 @@ pub const rows = [_]Row{
                 .remover = "none: qsyaml oracle test corpus",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/cli.zig", .decl = "parseCommand" },
+                .name = "rec" ++ "ipe",
+                .count = 1,
+                .reason = "CLI subcommand token for `qsrv recipe show` (not a YAML recipe parser)",
+                .remover = "none: qsrv CLI subcommand",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "AdapterOverlay.parseFromYamlAt" },
                 .name = "rec" ++ "ipe",
                 .count = 1,
@@ -5854,9 +5904,8 @@ pub const rows = [_]Row{
         .added_by = "PG-V3",
         .scope = &.{""},
         .owners = &.{
+            .{ .path = "src/plugin_boundary.zig" },
             .{ .path = "src/backend/cuda_api.zig" },
-            .{ .path = "src/backend/registry.zig" },
-            .{ .path = "src/ext/plugin_registry.zig" },
         },
         .allow = &.{
             .{
@@ -5907,6 +5956,12 @@ pub const rows = [_]Row{
                     .{ .exact = "dlsym" },
                     .{ .exact = "dlvsym" },
                     .{ .exact = "dlclose" },
+                    .{ .exact = "dladdr" },
+                    .{ .exact = "dlinfo" },
+                    .{ .exact = "dl_iterate_phdr" },
+                    .{ .exact = "_dyld_get_image_header" },
+                    .{ .exact = "_dyld_image_count" },
+                    .{ .exact = "_dyld_get_image_name" },
                     .{ .exact = "DynLib" },
                     .{ .exact = "NSAddImage" },
                     .{ .exact = "NSLinkModule" },
@@ -6121,7 +6176,7 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper in *_tests.zig",
             },
             .{
-                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "compileSharedCWithFilename" },
+                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "compileSharedCExtra" },
                 .name = "argv",
                 .count = 1,
                 .reason = "test-only fixture compiler invokes zig cc to build test shared libraries",
@@ -6443,6 +6498,7 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "packages/quickdevice/src/capability.zig" },
             .{ .path = "packages/quickdevice/src/probe.zig" },
+            .{ .path = "src/backend/backend.zig" },
             .{ .path = "src/backend/metal.zig" },
             .{ .path = "src/backend/registry.zig" },
             .{ .path = "src/mlx_nax_qmm.zig" },
@@ -6460,6 +6516,9 @@ pub const rows = [_]Row{
                     .{ .exact = "appleFamily" },
                     .{ .exact = "skuTier" },
                     .{ .exact = "mlxArchString" },
+                    .{ .exact = "resourceLimit" },
+                    .{ .exact = "archGen" },
+                    .{ .exact = "archSuffix" },
                 },
             },
         },
@@ -6474,6 +6533,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickdevice/src/probe.zig" },
             .{ .path = "packages/quickdevice/src/root.zig" },
             .{ .path = "src/backend/metal.zig" },
+            .{ .path = "src/backend/registry.zig" },
             .{ .path = "src/root.zig" },
         },
         .include_tests = false,

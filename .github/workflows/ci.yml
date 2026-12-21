@@ -78,7 +78,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run fast host-only checks (license, @cImport, workflow pipefail, kernel owners, mg1-graph-audit, fsopen)
+      - name: Run fast host-only checks (license, @cImport, workflow pipefail, kernel owners, zigcheck, mg1-graph-audit, fsopen)
         run: |
           ZIG_VER="0.17.1"
           zig_dir="$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
@@ -94,7 +94,7 @@ jobs:
           ruby scripts/check-workflow-pipefail.rb
           python3 scripts/test-check-kernel-owners.py
           python3 scripts/check-kernel-owners.py
-          zig build mg1-graph-audit -Dprecompile-metal=false
+          zig build zigcheck -Dprecompile-metal=false
           zig build fsopen-test
 
   build-and-test-macos:

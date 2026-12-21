@@ -26,8 +26,8 @@ pub fn source(comptime name: []const u8) []const u8 {
     @compileError("kernel unit not in KERNEL_UNITS: " ++ name);
 }
 
-pub const EXPECTED_DEV_GRAPH_COUNT: usize = 27;
-pub const EXPECTED_AOT_GRAPH_COUNT: usize = 27;
+pub const EXPECTED_DEV_GRAPH_COUNT: usize = 31;
+pub const EXPECTED_AOT_GRAPH_COUNT: usize = 31;
 
 pub const graph_gemm_nt_bf16 = graphs.graph_nax_bf16_gemm_nt_bf16;
 pub const graph_gemm_nn_bf16 = graphs.graph_nax_bf16_gemm_nn_bf16;
@@ -42,6 +42,7 @@ pub const graph_gemm_fp8_e4m3_bf16 = graphs.graph_nax_bf16_gemm_fp8_e4m3_bf16;
 pub const graph_gemm_q4_0_bf16 = graphs.graph_nax_bf16_gemm_q4_0_bf16;
 pub const graph_gemm_q8_0_bf16 = graphs.graph_nax_bf16_gemm_q8_0_bf16;
 pub const graph_gemm_mxfp4_bf16 = graphs.graph_nax_bf16_gemm_mxfp4_bf16;
+pub const graph_gemm_mxfp4_split_bf16 = graphs.graph_nax_bf16_gemm_mxfp4_split_bf16;
 pub const graph_gemm_fp8_b128_bf16 = graphs.graph_nax_bf16_gemm_fp8_b128_bf16;
 pub const graph_narrow_nt_bf16 = graphs.graph_nax_bf16_narrow_nt_bf16;
 pub const graph_narrow_nt_residual_bf16 = graphs.graph_nax_bf16_narrow_nt_residual_bf16;
@@ -49,6 +50,7 @@ pub const graph_narrow_q4_g64_bf16 = graphs.graph_nax_bf16_narrow_q4_g64_bf16;
 pub const graph_narrow_q4_g64_silu_bf16 = graphs.graph_nax_bf16_narrow_q4_g64_silu_bf16;
 pub const graph_narrow_fp8_b128_bf16 = graphs.graph_nax_bf16_narrow_fp8_b128_bf16;
 pub const graph_narrow_mxfp4_bf16 = graphs.graph_nax_bf16_narrow_mxfp4_bf16;
+pub const graph_narrow_mxfp4_split_bf16 = graphs.graph_nax_bf16_narrow_mxfp4_split_bf16;
 pub const graph_moe_nt_bf16 = graphs.graph_nax_bf16_moe_nt_bf16;
 pub const graph_moe_nt_scatter_f32 = graphs.graph_nax_bf16_moe_nt_scatter_f32;
 pub const graph_moe_q4_g64_bf16 = graphs.graph_nax_bf16_moe_q4_g64_bf16;
@@ -56,6 +58,8 @@ pub const graph_moe_q4_g64_scatter_f32 = graphs.graph_nax_bf16_moe_q4_g64_scatte
 pub const graph_moe_fp8_b128_bf16 = graphs.graph_nax_bf16_moe_fp8_b128_bf16;
 pub const graph_moe_mxfp4_bf16 = graphs.graph_nax_bf16_moe_mxfp4_bf16;
 pub const graph_moe_mxfp4_scatter_f32 = graphs.graph_nax_bf16_moe_mxfp4_scatter_f32;
+pub const graph_moe_mxfp4_split_bf16 = graphs.graph_nax_bf16_moe_mxfp4_split_bf16;
+pub const graph_moe_mxfp4_split_scatter_f32 = graphs.graph_nax_bf16_moe_mxfp4_split_scatter_f32;
 pub const NaxBf16GemmParams = graphs.NaxBf16GemmParams;
 pub const NaxBf16MoeParams = graphs.NaxBf16MoeParams;
 pub const dispatch = @import("dispatch.zig");
@@ -274,6 +278,7 @@ test "quickgroup-nax-bf16: launchGeometry and embedded kernel hygiene" {
     try std.testing.expect(std.mem.indexOf(u8, formats_src, "struct GgufQ40WeightLoader") != null);
     try std.testing.expect(std.mem.indexOf(u8, formats_src, "struct GgufQ80WeightLoader") != null);
     try std.testing.expect(std.mem.indexOf(u8, formats_src, "struct Mxfp4WeightLoader") != null);
+    try std.testing.expect(std.mem.indexOf(u8, formats_src, "struct Mxfp4SplitWeightLoader") != null);
     // Single-owner GGUF Q4_0 / Q8_0 decode helpers live in qs_kernel.h (shared with quickgroup-formats).
     try std.testing.expect(std.mem.indexOf(u8, formats_src, "qs_gguf_q4_0_decode_pair(") != null);
     try std.testing.expect(std.mem.indexOf(u8, formats_src, "qs_gguf_q8_0_decode_val(") != null);
@@ -409,6 +414,7 @@ test "quickgroup-nax-bf16: swappable format loader graphs validate Metal-only an
         .{ "nax_bf16_gemm_q4_0_bf16", graph_gemm_q4_0_bf16, 3, "w_blocks" },
         .{ "nax_bf16_gemm_q8_0_bf16", graph_gemm_q8_0_bf16, 3, "w_blocks" },
         .{ "nax_bf16_gemm_mxfp4_bf16", graph_gemm_mxfp4_bf16, 3, "w_blocks" },
+        .{ "nax_bf16_gemm_mxfp4_split_bf16", graph_gemm_mxfp4_split_bf16, 4, "w_nibbles" },
     };
 
     inline for (quant_graphs) |entry| {
@@ -488,6 +494,7 @@ test "quickgroup-nax-bf16: FP8-Block128, narrow BM=16 decode, and MoE grouped-GE
         .{ "nax_bf16_narrow_q4_g64_silu_bf16", graph_narrow_q4_g64_silu_bf16, 5, "NaxBf16SiluStore" },
         .{ "nax_bf16_narrow_fp8_b128_bf16", graph_narrow_fp8_b128_bf16, 4, "Fp8Block128Bf16Loader" },
         .{ "nax_bf16_narrow_mxfp4_bf16", graph_narrow_mxfp4_bf16, 3, "Mxfp4WeightLoader" },
+        .{ "nax_bf16_narrow_mxfp4_split_bf16", graph_narrow_mxfp4_split_bf16, 4, "Mxfp4SplitWeightLoader" },
     };
 
     inline for (narrow_graphs) |entry| {
@@ -530,6 +537,8 @@ test "quickgroup-nax-bf16: FP8-Block128, narrow BM=16 decode, and MoE grouped-GE
         .{ "nax_bf16_moe_fp8_b128_bf16", graph_moe_fp8_b128_bf16, 6, "Fp8Block128Bf16Loader" },
         .{ "nax_bf16_moe_mxfp4_bf16", graph_moe_mxfp4_bf16, 5, "Mxfp4WeightLoader" },
         .{ "nax_bf16_moe_mxfp4_scatter_f32", graph_moe_mxfp4_scatter_f32, 7, "NaxBf16MoeWeightedScatterStore" },
+        .{ "nax_bf16_moe_mxfp4_split_bf16", graph_moe_mxfp4_split_bf16, 6, "Mxfp4SplitWeightLoader" },
+        .{ "nax_bf16_moe_mxfp4_split_scatter_f32", graph_moe_mxfp4_split_scatter_f32, 8, "NaxBf16MoeWeightedScatterStore" },
     };
 
     inline for (moe_graphs) |entry| {

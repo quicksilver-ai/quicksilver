@@ -5029,9 +5029,9 @@ test "quickdevice (#962): recipes loadRecipes and selectChain checkAllAllocation
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer a.free(root);
-    try tmp.dir.createDirPath(io, "rdir");
+    try tmp.dir.createDirPath(io, "rdir/metal");
     try tmp.dir.writeFile(io, .{
-        .sub_path = "rdir/apple.yaml",
+        .sub_path = "rdir/metal/apple.yaml",
         .data =
             \\recipe:
             \\  schema: 2
@@ -5041,6 +5041,10 @@ test "quickdevice (#962): recipes loadRecipes and selectChain checkAllAllocation
             \\  context: 4096
             \\
         ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "rdir/loose-ignored.yaml",
+        .data = "legacy: true\n",
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "nvidia.yaml",

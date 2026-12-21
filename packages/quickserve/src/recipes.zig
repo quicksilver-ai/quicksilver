@@ -1,0 +1,1626 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Single-owner serving recipe loader, schema validator, picker, and `qsrv recipe show`
+//! formatter for `quickserve` (Recipes S4, #824).
+//!
+//! Architecture:
+//! - Layout (R11): loads `<engine_package>/recipes/` and optional `<project_dir>/recipes/`
+//!   as ONE sealed `quickdevice.RecipeSet` via `quickdevice.loadRecipes(..., "serve", ...)`.
+//!   Missing folders count as empty; duplicate names and folder/endpoint mismatches fail closed.
+//! - Schema (`serve:` allowlist): ONLY `context`, `max_concurrent`, `memory_budget_mb`,
+//!   `engine_options` (mapped unchanged to `Open.options_json`; `Open.settings_json` stays empty
+//!   per #827), and `defaults` (7 `openai.SamplingDefaults` fields validated by the single owner
+//!   `openai.parseSamplingDefaultsFields`). Every other key is refused.
+//! - Terminal UI: delegates interactive choice menus and startup status-line formatting to
+//!   `packages/quickterm` so `qsrv` and `qpk` share one layout.
+//! - Backend/lock integration: consumes `quickpack_lookup` (`lockProvidedBackends`, `checkLock`,
+//!   `resolveEntrypoint`) and `quickdevice` (`resolveDevice`, `saveBackendChoice`, `selectChain`).
+
+const std = @import("std");
+const fsopen = @import("fsopen");
+const qd = @import("quickdevice");
+const qpl = @import("quickpack_lookup");
+const qterm = @import("quickterm");
+const qsyaml = @import("qsyaml");
+const builtin_recipes_embed = @import("builtin_recipes");
+const openai = @import("openai.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const PartialSamplingDefaults = openai.PartialSamplingDefaults;
+
+const builtin_recipe_buffers: [builtin_recipes_embed.entries.len]qd.RecipeBuffer = blk: {
+    var arr: [builtin_recipes_embed.entries.len]qd.RecipeBuffer = undefined;
+    for (builtin_recipes_embed.entries, 0..) |e, i| {
+        arr[i] = .{ .path = e.path, .bytes = e.bytes };
+    }
+    break :blk arr;
+};
+
+/// Build-time embedded schema-2 serving recipes from Quicksilver's top-level `recipes/<backend>/`.
+pub fn builtinRecipeBuffers() []const qd.RecipeBuffer {
+    return &builtin_recipe_buffers;
+}
+
+pub const SERVE_ALLOWED_KEYS = [_][]const u8{
+    "context",
+    "max_concurrent",
+    "memory_budget_mb",
+    "engine_options",
+    "defaults",
+};
+
+pub const SAMPLING_DEFAULT_KEYS = [_][]const u8{
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "repetition_penalty",
+};
+
+pub const ServeError = error{
+    UnknownServeKey,
+    InvalidServeValue,
+    RelativePathMissing,
+    InvalidEngineOptions,
+    InvalidDefaults,
+    VariantNotFound,
+    RecipeNotFound,
+    AmbiguousRecipeName,
+    ConflictingRecipeAndVariant,
+    AttestedFeatureNotObserved,
+    OutOfMemory,
+};
+
+pub const ServeOverlay = struct {
+    context: ?u32 = null,
+    max_concurrent: ?u32 = null,
+    memory_budget_mb: ?u64 = null,
+    /// Canonical JSON object string for `Open.options_json` (null if unset by this overlay).
+    engine_options_json: ?[]u8 = null,
+    defaults: PartialSamplingDefaults = .{},
+
+    pub fn deinit(self: *ServeOverlay, allocator: Allocator) void {
+        if (self.engine_options_json) |s| allocator.free(s);
+        self.* = .{};
+    }
+};
+
+pub const FlagOverrides = struct {
+    context: ?u32 = null,
+    max_concurrent: ?u32 = null,
+    memory_budget_mb: ?u64 = null,
+    engine_options_json: ?[]const u8 = null,
+    defaults_json: ?[]const u8 = null,
+};
+
+pub const ValueTrace = struct {
+    key: []u8,
+    default_value: []u8,
+    effective_value: []u8,
+    source: []u8,
+
+    pub fn deinit(self: *ValueTrace, allocator: Allocator) void {
+        allocator.free(self.key);
+        allocator.free(self.default_value);
+        allocator.free(self.effective_value);
+        allocator.free(self.source);
+    }
+};
+
+pub const MismatchSummary = struct {
+    recipe_name: []u8,
+    path: []u8,
+    reason: []u8,
+    is_root: bool,
+
+    pub fn deinit(self: *MismatchSummary, allocator: Allocator) void {
+        allocator.free(self.recipe_name);
+        allocator.free(self.path);
+        allocator.free(self.reason);
+    }
+};
+
+pub const ChainStep = struct {
+    name: []u8,
+    path: []u8,
+    reason: []u8,
+    source: qd.RecipeSource = .project,
+
+    pub fn deinit(self: *ChainStep, allocator: Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.path);
+        allocator.free(self.reason);
+    }
+};
+
+pub const ResolvedServe = struct {
+    device_name: []u8,
+    gpu_family: []u8,
+    origin: []u8,
+    overlay_note: []u8,
+    backend: []u8,
+    backend_rule: []u8,
+    chain_rule: qd.ChainRule,
+    chain: []ChainStep,
+    available_variants: [][]u8,
+    root_mismatches: []MismatchSummary,
+    skipped: []qd.SkippedEntry,
+    traces: []ValueTrace,
+    values_set: usize,
+
+    context: u32 = 0,
+    max_concurrent: u32 = 0,
+    memory_budget_mb: u64 = 0,
+    /// Passed to `Open.options_json`. `Open.settings_json` stays empty (#827).
+    options_json: []u8,
+    sampling_defaults: openai.SamplingDefaults = .{},
+
+    pub fn deinit(self: *ResolvedServe, allocator: Allocator) void {
+        allocator.free(self.device_name);
+        allocator.free(self.gpu_family);
+        allocator.free(self.origin);
+        allocator.free(self.overlay_note);
+        allocator.free(self.backend);
+        allocator.free(self.backend_rule);
+        for (self.chain) |*c| c.deinit(allocator);
+        allocator.free(self.chain);
+        for (self.available_variants) |v| allocator.free(v);
+        allocator.free(self.available_variants);
+        for (self.root_mismatches) |*m| m.deinit(allocator);
+        allocator.free(self.root_mismatches);
+        for (self.skipped) |*sk| sk.deinit(allocator);
+        if (self.skipped.len > 0) allocator.free(self.skipped);
+        for (self.traces) |*t| t.deinit(allocator);
+        allocator.free(self.traces);
+        allocator.free(self.options_json);
+        self.* = undefined;
+    }
+
+    /// Memory budget in bytes (`memory_budget_mb * 1024 * 1024`, saturating).
+    pub fn memoryBudgetBytes(self: *const ResolvedServe) u64 {
+        return std.math.mul(u64, self.memory_budget_mb, 1024 * 1024) catch std.math.maxInt(u64);
+    }
+};
+
+pub const Diagnostic = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    pub fn message(self: *const Diagnostic) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn set(self: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.buf, fmt, args) catch self.buf[0..0];
+        self.len = s.len;
+    }
+};
+
+fn dirExists(allocator: Allocator, path: []const u8) bool {
+    var d = fsopen.openDir(allocator, fsopen.CWD, path, .{
+        .source = .typed,
+        .max_bytes = 0,
+    }) catch return false;
+    d.close();
+    return true;
+}
+
+fn checkRelativeFileExists(allocator: Allocator, recipe_path: []const u8, rel_val: []const u8) bool {
+    const base_dir = std.fs.path.dirname(recipe_path) orelse ".";
+    const joined = std.fs.path.join(allocator, &.{ base_dir, rel_val }) catch return false;
+    defer allocator.free(joined);
+    var trimmed: []const u8 = joined;
+    while (trimmed.len > 1 and trimmed[trimmed.len - 1] == '/') {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    const file_st = fsopen.statOptional(allocator, fsopen.CWD, trimmed, .{ .source = .typed, .max_bytes = 0 }, .file) catch |err| switch (err) {
+        error.NotRegular => {
+            const dir_st = fsopen.statOptional(allocator, fsopen.CWD, trimmed, .{ .source = .typed, .max_bytes = 0 }, .directory) catch return false;
+            return dir_st != null;
+        },
+        else => return false,
+    };
+    return file_st != null;
+}
+
+fn isPathLikeKey(key: []const u8) bool {
+    return std.mem.endsWith(u8, key, "_path") or
+        std.mem.endsWith(u8, key, "_file") or
+        std.mem.endsWith(u8, key, "_dir") or
+        std.mem.eql(u8, key, "path") or
+        std.mem.eql(u8, key, "file");
+}
+
+fn looksRelativePath(s: []const u8) bool {
+    return std.mem.startsWith(u8, s, "./") or std.mem.startsWith(u8, s, "../");
+}
+
+/// Load embedded builtin package recipes (when non-empty), `<engine_pkg_dir>/recipes` (package layer),
+/// and `<project_dir>/recipes` (project layer) as ONE sealed `quickdevice.RecipeSet` via
+/// `quickdevice.loadRecipesLayered(..., "serve", ...)`.
+/// `quickdevice` owns the R11 `recipes/<backend>/*.yaml` walk, skip list, and project-over-package override.
+pub fn loadServeRecipeSetWithEmbeddedDetail(
+    allocator: Allocator,
+    io: std.Io,
+    embedded: []const qd.RecipeBuffer,
+    engine_pkg_dir: ?[]const u8,
+    project_dir: ?[]const u8,
+    conflict_out: ?*qd.devmatch.SealConflict,
+    detail_out: ?*?[]u8,
+) qd.recipes.LoadError!qd.RecipeSet {
+    if (detail_out) |slot| slot.* = null;
+    var pkg_dir_owned: ?[]u8 = null;
+    defer if (pkg_dir_owned) |p| allocator.free(p);
+    var proj_dir_owned: ?[]u8 = null;
+    defer if (proj_dir_owned) |p| allocator.free(p);
+
+    if (engine_pkg_dir) |ed| {
+        const p = try std.fs.path.join(allocator, &.{ ed, "recipes" });
+        if (dirExists(allocator, p)) {
+            pkg_dir_owned = p;
+        } else {
+            allocator.free(p);
+        }
+    }
+    if (project_dir) |pd| {
+        const p = try std.fs.path.join(allocator, &.{ pd, "recipes" });
+        const same_as_pkg = if (pkg_dir_owned) |pk| std.mem.eql(u8, pk, p) else false;
+        if (!same_as_pkg and dirExists(allocator, p)) {
+            proj_dir_owned = p;
+        } else {
+            allocator.free(p);
+        }
+    }
+
+    if (embedded.len == 0 and pkg_dir_owned == null and proj_dir_owned == null) {
+        return .{};
+    }
+
+    const pkg_slice: []const []const u8 = if (pkg_dir_owned) |p| &.{p} else &.{};
+    const proj_slice: []const []const u8 = if (proj_dir_owned) |p| &.{p} else &.{};
+
+    return qd.loadRecipesLayered(allocator, io, embedded, pkg_slice, proj_slice, "serve", conflict_out, detail_out, null);
+}
+
+/// Load embedded builtin package recipes (when non-empty), `<engine_pkg_dir>/recipes/<backend>/`,
+/// and `<project_dir>/recipes/<backend>/` as ONE sealed `quickdevice.RecipeSet`. Missing folders count as empty.
+pub fn loadServeRecipeSetWithEmbedded(
+    allocator: Allocator,
+    io: std.Io,
+    embedded: []const qd.RecipeBuffer,
+    engine_pkg_dir: ?[]const u8,
+    project_dir: ?[]const u8,
+    conflict_out: ?*qd.devmatch.SealConflict,
+) qd.recipes.LoadError!qd.RecipeSet {
+    return loadServeRecipeSetWithEmbeddedDetail(allocator, io, embedded, engine_pkg_dir, project_dir, conflict_out, null);
+}
+
+/// Load `<engine_pkg_dir>/recipes` (when present) and `<project_dir>/recipes` (when present)
+/// as ONE sealed `quickdevice.RecipeSet` via `quickdevice.loadRecipes(..., "serve", ...)`.
+/// Missing folders count as empty.
+pub fn loadServeRecipeSet(
+    allocator: Allocator,
+    io: std.Io,
+    engine_pkg_dir: ?[]const u8,
+    project_dir: ?[]const u8,
+    conflict_out: ?*qd.devmatch.SealConflict,
+) qd.recipes.LoadError!qd.RecipeSet {
+    return loadServeRecipeSetWithEmbedded(allocator, io, &.{}, engine_pkg_dir, project_dir, conflict_out);
+}
+
+fn yamlNodeToJsonValue(
+    aa: Allocator,
+    node: *const qsyaml.Node,
+    recipe_path: []const u8,
+    parent_key: ?[]const u8,
+    diag: ?*Diagnostic,
+) ServeError!std.json.Value {
+    return switch (node.*) {
+        .null_ => .null,
+        .scalar => |sc| blk: {
+            if (sc.style == .plain) {
+                if (std.mem.eql(u8, sc.text, "null") or std.mem.eql(u8, sc.text, "~")) {
+                    break :blk .null;
+                }
+                if (std.mem.eql(u8, sc.text, "true")) break :blk .{ .bool = true };
+                if (std.mem.eql(u8, sc.text, "false")) break :blk .{ .bool = false };
+                if (std.fmt.parseInt(i64, sc.text, 10)) |iv| {
+                    break :blk .{ .integer = iv };
+                } else |_| {}
+                if (std.fmt.parseFloat(f64, sc.text)) |fv| {
+                    if (std.math.isFinite(fv)) break :blk .{ .float = fv };
+                } else |_| {}
+            }
+            // R4: relative path values inside serve.engine_options resolve against recipe file.
+            if (recipe_path.len > 0 and sc.text.len > 0 and !std.fs.path.isAbsolute(sc.text)) {
+                const is_rel = looksRelativePath(sc.text) or (if (parent_key) |k| isPathLikeKey(k) else false);
+                if (is_rel) {
+                    if (!checkRelativeFileExists(aa, recipe_path, sc.text)) {
+                        if (diag) |d| d.set("missing relative path '{s}' referenced by recipe '{s}'", .{ sc.text, recipe_path });
+                        return error.RelativePathMissing;
+                    }
+                    const base_dir = std.fs.path.dirname(recipe_path) orelse ".";
+                    const resolved = try std.fs.path.join(aa, &.{ base_dir, sc.text });
+                    break :blk .{ .string = resolved };
+                }
+            }
+            break :blk .{ .string = try aa.dupe(u8, sc.text) };
+        },
+        .list => |l| blk: {
+            var arr = std.json.Array.init(aa);
+            try arr.ensureTotalCapacity(l.items.items.len);
+            for (l.items.items) |*item| {
+                arr.appendAssumeCapacity(try yamlNodeToJsonValue(aa, item, recipe_path, null, diag));
+            }
+            break :blk .{ .array = arr };
+        },
+        .map => |m| blk: {
+            var obj: std.json.ObjectMap = .empty;
+            var it = m.entries.iterator();
+            while (it.next()) |kv| {
+                const k = try aa.dupe(u8, kv.key_ptr.*);
+                const v = try yamlNodeToJsonValue(aa, kv.value_ptr, recipe_path, kv.key_ptr.*, diag);
+                try obj.put(aa, k, v);
+            }
+            break :blk .{ .object = obj };
+        },
+    };
+}
+
+fn validateSamplingDefaultsObject(
+    obj: std.json.ObjectMap,
+    out: *PartialSamplingDefaults,
+    diag: ?*Diagnostic,
+) ServeError!void {
+    // Reject unknown keys in defaults.
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        var allowed = false;
+        for (SAMPLING_DEFAULT_KEYS) |ok| {
+            if (std.mem.eql(u8, kv.key_ptr.*, ok)) {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed) {
+            if (diag) |d| d.set("unknown key '{s}' in serve.defaults", .{kv.key_ptr.*});
+            return error.UnknownServeKey;
+        }
+    }
+
+    var validated: openai.SamplingDefaults = .{};
+    if (openai.parseSamplingDefaultsFields(obj, 0, &validated)) |err_resp| {
+        if (diag) |d| d.set("invalid serve.defaults ({s}): {s}", .{ err_resp.param orelse "defaults", err_resp.message });
+        return error.InvalidDefaults;
+    }
+
+    if (obj.get("temperature")) |v| if (v != .null) {
+        out.temperature = validated.temperature;
+    };
+    if (obj.get("top_p")) |v| if (v != .null) {
+        out.top_p = validated.top_p;
+    };
+    if (obj.get("top_k")) |v| if (v != .null) {
+        out.top_k = validated.top_k;
+    };
+    if (obj.get("min_p")) |v| if (v != .null) {
+        out.min_p = validated.min_p;
+    };
+    if (obj.get("presence_penalty")) |v| if (v != .null) {
+        out.presence_penalty = validated.presence_penalty;
+    };
+    if (obj.get("frequency_penalty")) |v| if (v != .null) {
+        out.frequency_penalty = validated.frequency_penalty;
+    };
+    if (obj.get("repetition_penalty")) |v| if (v != .null) {
+        out.repetition_penalty = validated.repetition_penalty;
+    };
+}
+
+/// Parse and strictly validate a recipe's `serve:` YAML block against the #824 allowlist.
+pub fn parseServeBlock(
+    allocator: Allocator,
+    serve_raw: []const u8,
+    recipe_path: []const u8,
+    diag: ?*Diagnostic,
+) ServeError!ServeOverlay {
+    var out: ServeOverlay = .{};
+    errdefer out.deinit(allocator);
+
+    const trimmed = std.mem.trim(u8, serve_raw, " \t\r\n");
+    if (trimmed.len == 0) return out;
+
+    var ydiag: qsyaml.Diagnostic = .{};
+    var doc = qsyaml.parseWithDiag(allocator, serve_raw, .{}, &ydiag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            if (diag) |d| d.set("invalid YAML in serve: block ({s})", .{@errorName(err)});
+            return error.InvalidServeValue;
+        },
+    };
+    defer doc.deinit();
+
+    const root_map = doc.asMap(&ydiag) catch {
+        if (diag) |d| d.set("serve: block must be a YAML mapping", .{});
+        return error.InvalidServeValue;
+    };
+
+    const serve_node = root_map.get("serve") orelse return out;
+    if (serve_node.isNull()) return out;
+    const serve_map = serve_node.asMap("serve", &ydiag) catch {
+        if (diag) |d| d.set("serve: value must be a YAML mapping", .{});
+        return error.InvalidServeValue;
+    };
+
+    // Strict closed allowlist: refuse api_key, host, port, model, engine, settings_json, unknown keys.
+    serve_map.expectOnly(&SERVE_ALLOWED_KEYS, &ydiag) catch {
+        if (diag) |d| d.set("disallowed key '{s}' in serve: block", .{ydiag.keyName() orelse "<unknown>"});
+        return error.UnknownServeKey;
+    };
+
+    if (serve_map.get("context")) |n| {
+        const v = n.asInt(u32, "context", &ydiag) catch {
+            if (diag) |d| d.set("serve.context must be an unsigned 32-bit integer", .{});
+            return error.InvalidServeValue;
+        };
+        out.context = v;
+    }
+
+    if (serve_map.get("max_concurrent")) |n| {
+        const v = n.asInt(u32, "max_concurrent", &ydiag) catch {
+            if (diag) |d| d.set("serve.max_concurrent must be an unsigned 32-bit integer", .{});
+            return error.InvalidServeValue;
+        };
+        out.max_concurrent = v;
+    }
+
+    if (serve_map.get("memory_budget_mb")) |n| {
+        const v = n.asInt(u64, "memory_budget_mb", &ydiag) catch {
+            if (diag) |d| d.set("serve.memory_budget_mb must be an unsigned 64-bit integer", .{});
+            return error.InvalidServeValue;
+        };
+        out.memory_budget_mb = v;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    if (serve_map.get("engine_options")) |n| {
+        if (!n.isNull()) {
+            _ = n.asMap("engine_options", &ydiag) catch {
+                if (diag) |d| d.set("serve.engine_options must be a YAML mapping", .{});
+                return error.InvalidEngineOptions;
+            };
+            const jval = try yamlNodeToJsonValue(aa, n, recipe_path, null, diag);
+            out.engine_options_json = try std.json.Stringify.valueAlloc(allocator, jval, .{});
+        }
+    }
+
+    if (serve_map.get("defaults")) |n| {
+        if (!n.isNull()) {
+            _ = n.asMap("defaults", &ydiag) catch {
+                if (diag) |d| d.set("serve.defaults must be a YAML mapping", .{});
+                return error.InvalidDefaults;
+            };
+            const jval = try yamlNodeToJsonValue(aa, n, "", null, diag);
+            try validateSamplingDefaultsObject(jval.object, &out.defaults, diag);
+        }
+    }
+
+    return out;
+}
+
+/// Format a `devmatch.MatchOutcome` into a concise human reason string.
+pub fn formatMismatchReasonAlloc(allocator: Allocator, outcome: *const qd.devmatch.MatchOutcome) Allocator.Error![]u8 {
+    var detail_buf: [256]u8 = undefined;
+    const pred = outcome.mismatch_predicate orelse "target";
+    const reason = outcome.mismatch_reason orelse "mismatch";
+    if (outcome.formatDetail(&detail_buf)) |det| {
+        return std.fmt.allocPrint(allocator, "{s}: {s} ({s})", .{ pred, reason, det });
+    }
+    return std.fmt.allocPrint(allocator, "{s}: {s}", .{ pred, reason });
+}
+
+fn collectMatchingVariantsAlloc(
+    allocator: Allocator,
+    set: *const qd.RecipeSet,
+    device: *const qd.DeviceProfile,
+    endpoint: ?[]const u8,
+) Allocator.Error![][]u8 {
+    const view = qd.devmatch.MatchProfile.fromDeviceProfile(device);
+    var list: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (list.items) |s| allocator.free(s);
+        list.deinit(allocator);
+    }
+
+    for (set.recipes) |r| {
+        const vname = r.variant orelse continue;
+        // Check whether this variant produces a valid matching chain on this device.
+        const ch = qd.devmatch.chainWithVariant(allocator, set.sealed, &view, endpoint, vname) catch continue;
+        defer allocator.free(ch);
+        if (ch.len == 0) continue;
+
+        var seen = false;
+        for (list.items) |prev| {
+            if (std.mem.eql(u8, prev, vname)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            try list.append(allocator, try allocator.dupe(u8, vname));
+        }
+    }
+
+    const less = struct {
+        fn f(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.f;
+    std.mem.sort([]u8, list.items, {}, less);
+    return list.toOwnedSlice(allocator);
+}
+
+fn mergeJsonObjectsAlloc(
+    allocator: Allocator,
+    base_json: []const u8,
+    overlay_json: []const u8,
+    diag: ?*Diagnostic,
+) ServeError![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var merged: std.json.ObjectMap = .empty;
+    if (base_json.len > 0) {
+        const bp = std.json.parseFromSliceLeaky(std.json.Value, aa, base_json, .{}) catch {
+            if (diag) |d| d.set("malformed JSON in base engine_options", .{});
+            return error.InvalidEngineOptions;
+        };
+        if (bp != .object) {
+            if (diag) |d| d.set("engine_options must be a JSON object", .{});
+            return error.InvalidEngineOptions;
+        }
+        var it = bp.object.iterator();
+        while (it.next()) |kv| {
+            try merged.put(aa, kv.key_ptr.*, kv.value_ptr.*);
+        }
+    }
+    if (overlay_json.len > 0) {
+        const op = std.json.parseFromSliceLeaky(std.json.Value, aa, overlay_json, .{}) catch {
+            if (diag) |d| d.set("malformed JSON in --engine-options", .{});
+            return error.InvalidEngineOptions;
+        };
+        if (op != .object) {
+            if (diag) |d| d.set("--engine-options must be a JSON object", .{});
+            return error.InvalidEngineOptions;
+        }
+        var it = op.object.iterator();
+        while (it.next()) |kv| {
+            try merged.put(aa, kv.key_ptr.*, kv.value_ptr.*);
+        }
+    }
+    if (merged.count() == 0) return allocator.alloc(u8, 0);
+    return std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = merged }, .{});
+}
+
+pub const PickerIo = struct {
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    is_tty: bool = false,
+};
+
+pub const ResolveServeInput = struct {
+    device: *const qd.DeviceProfile,
+    backend: []const u8,
+    backend_rule: []const u8 = "matched",
+    overlay_note: []const u8 = "",
+    set: *const qd.RecipeSet,
+    forced_recipe: ?[]const u8 = null,
+    variant: ?[]const u8 = null,
+    /// Optional per-field sampling defaults loaded from `<model>/generation_config.json`
+    /// (`--use-generation-config`). Precedence per field: `default < generation_config < recipe < flag`.
+    generation_config_defaults: ?PartialSamplingDefaults = null,
+    flags: FlagOverrides = .{},
+    picker: ?PickerIo = null,
+};
+
+fn buildInteractiveChoice(
+    allocator: Allocator,
+    set: *const qd.RecipeSet,
+    device: *const qd.DeviceProfile,
+    backend: []const u8,
+    plain_sel: *const qd.Selection,
+    variants: []const []u8,
+    picker: PickerIo,
+) !?struct { forced_name: ?[]const u8, variant_name: ?[]const u8 } {
+    if (!picker.is_tty or set.recipes.len <= 1) return null;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const ChoiceTarget = struct {
+        forced_name: ?[]const u8 = null,
+        variant_name: ?[]const u8 = null,
+    };
+
+    var compat_items: std.ArrayListUnmanaged(qterm.ChoiceItem) = .empty;
+    var compat_targets: std.ArrayListUnmanaged(ChoiceTarget) = .empty;
+    var compat_indices: std.ArrayListUnmanaged(usize) = .empty;
+
+    // Section 1: deepest plain match first (default), then its matching @variant recipes.
+    if (plain_sel.chain.len > 0) {
+        const win_idx = plain_sel.chain[plain_sel.chain.len - 1];
+        try compat_items.append(aa, .{
+            .label = set.recipes[win_idx].name,
+            .detail = set.recipes[win_idx].path,
+            .selectable = true,
+        });
+        try compat_targets.append(aa, .{ .forced_name = null, .variant_name = null });
+        for (plain_sel.chain) |ci| try compat_indices.append(aa, ci);
+    }
+
+    for (variants) |vname| {
+        const vsel = qd.selectChain(aa, set, device, backend, null, vname, null) catch continue;
+        if (vsel.chain.len == 0) continue;
+        const win_idx = vsel.chain[vsel.chain.len - 1];
+        const detail = try std.fmt.allocPrint(aa, "variant {s} (--variant {s})", .{ vname, vname });
+        try compat_items.append(aa, .{
+            .label = set.recipes[win_idx].name,
+            .detail = detail,
+            .selectable = true,
+        });
+        try compat_targets.append(aa, .{ .forced_name = null, .variant_name = vname });
+        for (vsel.chain) |ci| try compat_indices.append(aa, ci);
+    }
+
+    // Section 2: non-compatible recipes, each with its first mismatch.
+    // Picking one acts like `--recipe <name>`, so recipes requiring unobserved attested
+    // features (e.g. nax) are listed as unavailable with the exact quickdevice reason.
+    var incompat_items: std.ArrayListUnmanaged(qterm.ChoiceItem) = .empty;
+    var incompat_targets: std.ArrayListUnmanaged(ChoiceTarget) = .empty;
+
+    const view = qd.devmatch.MatchProfile.fromDeviceProfile(device);
+    for (set.recipes, 0..) |r, idx| {
+        var in_compat = false;
+        for (compat_indices.items) |ci| {
+            if (ci == idx) {
+                in_compat = true;
+                break;
+            }
+        }
+        if (in_compat) continue;
+
+        const outcome = qd.devmatch.acceptsWithEndpoint(&view, backend, &r.target);
+        if (outcome.matched) continue;
+
+        const mismatch_str = try formatMismatchReasonAlloc(aa, &outcome);
+        var sdiag: qd.SelectDiagnostic = .{};
+        var selectable = true;
+        var unavail_reason: ?[]const u8 = null;
+
+        if (qd.selectChain(aa, set, device, backend, r.name, null, &sdiag)) |_| {
+            selectable = true;
+        } else |err| switch (err) {
+            error.AttestedFeatureNotObserved => {
+                selectable = false;
+                unavail_reason = try aa.dupe(u8, sdiag.message());
+            },
+            else => {
+                selectable = false;
+                unavail_reason = mismatch_str;
+            },
+        }
+
+        try incompat_items.append(aa, .{
+            .label = r.name,
+            .detail = mismatch_str,
+            .selectable = selectable,
+            .unavailable_reason = unavail_reason,
+        });
+        try incompat_targets.append(aa, .{ .forced_name = r.name, .variant_name = null });
+    }
+
+    const total = compat_items.items.len + incompat_items.items.len;
+    if (total <= 1) return null;
+
+    var default_idx: usize = 0;
+    var found_default = false;
+    for (compat_items.items, 0..) |it, i| {
+        if (it.selectable) {
+            default_idx = i;
+            found_default = true;
+            break;
+        }
+    }
+    if (!found_default) {
+        for (incompat_items.items, 0..) |it, i| {
+            if (it.selectable) {
+                default_idx = compat_items.items.len + i;
+                found_default = true;
+                break;
+            }
+        }
+    }
+    if (!found_default) return null;
+
+    const sections = [_]qterm.ChoiceSection{
+        .{ .heading = "Compatible recipes", .items = compat_items.items },
+        .{ .heading = "Incompatible recipes", .items = incompat_items.items },
+    };
+
+    const chosen = qterm.readChoice(
+        picker.reader,
+        picker.writer,
+        "Choose a serving recipe",
+        &sections,
+        default_idx,
+        true,
+    ) catch return null;
+
+    const target = if (chosen.section_index == 0)
+        compat_targets.items[chosen.item_index]
+    else
+        incompat_targets.items[chosen.item_index];
+
+    return .{
+        .forced_name = if (target.forced_name) |s| try allocator.dupe(u8, s) else null,
+        .variant_name = if (target.variant_name) |s| try allocator.dupe(u8, s) else null,
+    };
+}
+
+/// Select the active recipe chain (including interactive 2-section TTY picker when
+/// no `--recipe`/`QSRV_RECIPE`/`--variant` is set), validate every `serve:` block in the
+/// chain, merge values with CLI flag precedence, and build full provenance traces.
+pub fn resolveServeConfig(
+    allocator: Allocator,
+    input: ResolveServeInput,
+    diag: ?*Diagnostic,
+) ServeError!ResolvedServe {
+    // Validate every recipe's `serve:` block in the sealed set up front so malformed
+    // recipes fail closed immediately (even if a non-matching recipe has an illegal key).
+    for (input.set.recipes) |r| {
+        var check_ov = try parseServeBlock(allocator, r.payload_raw, r.path, diag);
+        check_ov.deinit(allocator);
+    }
+
+    // Refuse `--recipe` / `QSRV_RECIPE` combined with `--variant`: a forced recipe name
+    // already carries any `@variant`, and `quickdevice.selectChain` ignores `variant` when forced.
+    if (input.forced_recipe != null and input.variant != null) {
+        if (diag) |d| d.set(
+            "--recipe / QSRV_RECIPE ('{s}') cannot be combined with --variant ('{s}'); specify '@{s}' in the recipe name instead",
+            .{ input.forced_recipe.?, input.variant.?, input.variant.? },
+        );
+        return error.ConflictingRecipeAndVariant;
+    }
+
+    const all_variants = try collectMatchingVariantsAlloc(allocator, input.set, input.device, input.backend);
+    defer {
+        for (all_variants) |v| allocator.free(v);
+        allocator.free(all_variants);
+    }
+
+    var effective_forced: ?[]const u8 = input.forced_recipe;
+    var effective_variant: ?[]const u8 = input.variant;
+    var owned_picked_forced: ?[]u8 = null;
+    defer if (owned_picked_forced) |s| allocator.free(s);
+    var owned_picked_variant: ?[]u8 = null;
+    defer if (owned_picked_variant) |s| allocator.free(s);
+
+    // Interactive picker when no --recipe / QSRV_RECIPE / --variant was provided.
+    if (effective_forced == null and effective_variant == null) {
+        if (input.picker) |pk| {
+            var plain_probe = qd.selectChain(allocator, input.set, input.device, input.backend, null, null, null) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => qd.Selection{},
+            };
+            defer plain_probe.deinit(allocator);
+
+            if (buildInteractiveChoice(allocator, input.set, input.device, input.backend, &plain_probe, all_variants, pk) catch null) |picked| {
+                owned_picked_forced = if (picked.forced_name) |s| @constCast(s) else null;
+                owned_picked_variant = if (picked.variant_name) |s| @constCast(s) else null;
+                effective_forced = picked.forced_name;
+                effective_variant = picked.variant_name;
+            }
+        }
+    }
+
+    var sdiag: qd.SelectDiagnostic = .{};
+    var sel = qd.selectChain(
+        allocator,
+        input.set,
+        input.device,
+        input.backend,
+        effective_forced,
+        effective_variant,
+        &sdiag,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.RecipeNotFound => {
+            if (diag) |d| d.set("{s}", .{sdiag.message()});
+            return error.RecipeNotFound;
+        },
+        error.AmbiguousRecipeName => {
+            if (diag) |d| d.set("{s}", .{sdiag.message()});
+            return error.AmbiguousRecipeName;
+        },
+        error.AttestedFeatureNotObserved => {
+            if (diag) |d| d.set("{s}", .{sdiag.message()});
+            return error.AttestedFeatureNotObserved;
+        },
+        error.VariantNotFound => {
+            if (diag) |d| {
+                if (all_variants.len == 0) {
+                    d.set("variant '{s}' not found (no variants available for this device)", .{effective_variant orelse ""});
+                } else {
+                    var aw: std.Io.Writer.Allocating = .init(allocator);
+                    defer aw.deinit();
+                    aw.writer.print("variant '{s}' not found; available variants: ", .{effective_variant orelse ""}) catch {};
+                    for (all_variants, 0..) |v, i| {
+                        if (i > 0) aw.writer.writeAll(", ") catch {};
+                        aw.writer.writeAll(v) catch {};
+                    }
+                    d.set("{s}", .{aw.written()});
+                }
+            }
+            return error.VariantNotFound;
+        },
+    };
+    defer sel.deinit(allocator);
+
+    // Filter `available_variants` for startup line: other available variants (excluding active variant).
+    var other_variants: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (other_variants.items) |v| allocator.free(v);
+        other_variants.deinit(allocator);
+    }
+    for (all_variants) |v| {
+        if (effective_variant) |ev| {
+            if (std.mem.eql(u8, v, ev)) continue;
+        }
+        try other_variants.append(allocator, try allocator.dupe(u8, v));
+    }
+
+    // Build chain steps + merge serve overlays parent -> child.
+    var chain_steps: std.ArrayListUnmanaged(ChainStep) = .empty;
+    errdefer {
+        for (chain_steps.items) |*cs| cs.deinit(allocator);
+        chain_steps.deinit(allocator);
+    }
+
+    var ctx_val: u32 = 0;
+    var ctx_src: []const u8 = "default";
+    var mc_val: u32 = 0;
+    var mc_src: []const u8 = "default";
+    var mb_val: u64 = 0;
+    var mb_src: []const u8 = "default";
+    var opt_json: []u8 = try allocator.alloc(u8, 0);
+    errdefer allocator.free(opt_json);
+
+    const OptionKeyEntry = struct {
+        value: []u8,
+        source: []const u8,
+    };
+    var opt_key_traces: std.StringArrayHashMapUnmanaged(OptionKeyEntry) = .empty;
+    defer {
+        for (opt_key_traces.keys(), opt_key_traces.values()) |k, v| {
+            allocator.free(k);
+            allocator.free(v.value);
+        }
+        opt_key_traces.deinit(allocator);
+    }
+
+    const recordOptionKeys = struct {
+        fn record(
+            alloc: Allocator,
+            map: *std.StringArrayHashMapUnmanaged(OptionKeyEntry),
+            json_str: []const u8,
+            source: []const u8,
+        ) ServeError!void {
+            if (json_str.len == 0) return;
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json_str, .{}) catch
+                return error.InvalidEngineOptions;
+            if (parsed != .object) return error.InvalidEngineOptions;
+            var it = parsed.object.iterator();
+            while (it.next()) |kv| {
+                const val_json = try std.json.Stringify.valueAlloc(alloc, kv.value_ptr.*, .{});
+                errdefer alloc.free(val_json);
+                if (map.getPtr(kv.key_ptr.*)) |existing| {
+                    alloc.free(existing.value);
+                    existing.* = .{ .value = val_json, .source = source };
+                } else {
+                    const owned_key = try alloc.dupe(u8, kv.key_ptr.*);
+                    errdefer alloc.free(owned_key);
+                    try map.put(alloc, owned_key, .{ .value = val_json, .source = source });
+                }
+            }
+        }
+    }.record;
+
+    var sd: openai.SamplingDefaults = .{};
+    var sd_temp_src: []const u8 = "default";
+    var sd_topp_src: []const u8 = "default";
+    var sd_topk_src: []const u8 = "default";
+    var sd_minp_src: []const u8 = "default";
+    var sd_pres_src: []const u8 = "default";
+    var sd_freq_src: []const u8 = "default";
+    var sd_rep_src: []const u8 = "default";
+
+    // Layer 1 (--use-generation-config): default < generation_config < recipe < flag.
+    if (input.generation_config_defaults) |gc| {
+        if (gc.temperature) |v| {
+            sd.temperature = v;
+            sd_temp_src = "generation_config";
+        }
+        if (gc.top_p) |v| {
+            sd.top_p = v;
+            sd_topp_src = "generation_config";
+        }
+        if (gc.top_k) |v| {
+            sd.top_k = v;
+            sd_topk_src = "generation_config";
+        }
+        if (gc.min_p) |v| {
+            sd.min_p = v;
+            sd_minp_src = "generation_config";
+        }
+        if (gc.presence_penalty) |v| {
+            sd.presence_penalty = v;
+            sd_pres_src = "generation_config";
+        }
+        if (gc.frequency_penalty) |v| {
+            sd.frequency_penalty = v;
+            sd_freq_src = "generation_config";
+        }
+        if (gc.repetition_penalty) |v| {
+            sd.repetition_penalty = v;
+            sd_rep_src = "generation_config";
+        }
+    }
+
+    for (sel.chain) |idx| {
+        const r = input.set.recipes[idx];
+        const reason_str = switch (sel.rule) {
+            .forced => try allocator.dupe(u8, "forced (--recipe)"),
+            .matched => if (r.variant) |vn|
+                try std.fmt.allocPrint(allocator, "matched device (variant {s})", .{vn})
+            else
+                try allocator.dupe(u8, "matched device"),
+            .none => try allocator.dupe(u8, "none"),
+        };
+        try chain_steps.append(allocator, .{
+            .name = try allocator.dupe(u8, r.name),
+            .path = try allocator.dupe(u8, r.path),
+            .reason = reason_str,
+            .source = r.source,
+        });
+
+        var ov = try parseServeBlock(allocator, r.payload_raw, r.path, diag);
+        defer ov.deinit(allocator);
+
+        if (ov.context) |v| {
+            ctx_val = v;
+            ctx_src = r.name;
+        }
+        if (ov.max_concurrent) |v| {
+            mc_val = v;
+            mc_src = r.name;
+        }
+        if (ov.memory_budget_mb) |v| {
+            mb_val = v;
+            mb_src = r.name;
+        }
+        if (ov.engine_options_json) |eo| {
+            const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, diag);
+            allocator.free(opt_json);
+            opt_json = next;
+            try recordOptionKeys(allocator, &opt_key_traces, eo, r.name);
+        }
+        if (ov.defaults.temperature) |v| {
+            sd.temperature = v;
+            sd_temp_src = r.name;
+        }
+        if (ov.defaults.top_p) |v| {
+            sd.top_p = v;
+            sd_topp_src = r.name;
+        }
+        if (ov.defaults.top_k) |v| {
+            sd.top_k = v;
+            sd_topk_src = r.name;
+        }
+        if (ov.defaults.min_p) |v| {
+            sd.min_p = v;
+            sd_minp_src = r.name;
+        }
+        if (ov.defaults.presence_penalty) |v| {
+            sd.presence_penalty = v;
+            sd_pres_src = r.name;
+        }
+        if (ov.defaults.frequency_penalty) |v| {
+            sd.frequency_penalty = v;
+            sd_freq_src = r.name;
+        }
+        if (ov.defaults.repetition_penalty) |v| {
+            sd.repetition_penalty = v;
+            sd_rep_src = r.name;
+        }
+    }
+
+    // Apply CLI flags (flags beat recipe and generation_config values).
+    if (input.flags.context) |v| {
+        ctx_val = v;
+        ctx_src = "flag";
+    }
+    if (input.flags.max_concurrent) |v| {
+        mc_val = v;
+        mc_src = "flag";
+    }
+    if (input.flags.memory_budget_mb) |v| {
+        mb_val = v;
+        mb_src = "flag";
+    }
+    if (input.flags.engine_options_json) |eo| {
+        const next = try mergeJsonObjectsAlloc(allocator, opt_json, eo, diag);
+        allocator.free(opt_json);
+        opt_json = next;
+        try recordOptionKeys(allocator, &opt_key_traces, eo, "flag");
+    }
+    if (input.flags.defaults_json) |dj| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), dj, .{}) catch {
+            if (diag) |d| d.set("malformed JSON in --defaults", .{});
+            return error.InvalidDefaults;
+        };
+        if (parsed != .object) {
+            if (diag) |d| d.set("--defaults must be a JSON object", .{});
+            return error.InvalidDefaults;
+        }
+        var fdef: PartialSamplingDefaults = .{};
+        try validateSamplingDefaultsObject(parsed.object, &fdef, diag);
+        if (fdef.temperature) |v| {
+            sd.temperature = v;
+            sd_temp_src = "flag";
+        }
+        if (fdef.top_p) |v| {
+            sd.top_p = v;
+            sd_topp_src = "flag";
+        }
+        if (fdef.top_k) |v| {
+            sd.top_k = v;
+            sd_topk_src = "flag";
+        }
+        if (fdef.min_p) |v| {
+            sd.min_p = v;
+            sd_minp_src = "flag";
+        }
+        if (fdef.presence_penalty) |v| {
+            sd.presence_penalty = v;
+            sd_pres_src = "flag";
+        }
+        if (fdef.frequency_penalty) |v| {
+            sd.frequency_penalty = v;
+            sd_freq_src = "flag";
+        }
+        if (fdef.repetition_penalty) |v| {
+            sd.repetition_penalty = v;
+            sd_rep_src = "flag";
+        }
+    }
+
+    // Collect root mismatches (for R6 no-match reporting and recipe show).
+    var root_mismatches: std.ArrayListUnmanaged(MismatchSummary) = .empty;
+    errdefer {
+        for (root_mismatches.items) |*m| m.deinit(allocator);
+        root_mismatches.deinit(allocator);
+    }
+    for (sel.mismatches) |mm| {
+        const is_root = input.set.recipes[mm.index].extends == null;
+        if (!is_root) continue;
+        try root_mismatches.append(allocator, .{
+            .recipe_name = try allocator.dupe(u8, mm.name),
+            .path = try allocator.dupe(u8, mm.path),
+            .reason = try formatMismatchReasonAlloc(allocator, &mm.outcome),
+            .is_root = true,
+        });
+    }
+
+    // Build complete provenance trace list.
+    var traces: std.ArrayListUnmanaged(ValueTrace) = .empty;
+    errdefer {
+        for (traces.items) |*t| t.deinit(allocator);
+        traces.deinit(allocator);
+    }
+    const def_sd: openai.SamplingDefaults = .{};
+
+    try traces.append(allocator, .{
+        .key = try allocator.dupe(u8, "context"),
+        .default_value = try allocator.dupe(u8, "0"),
+        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{ctx_val}),
+        .source = try allocator.dupe(u8, ctx_src),
+    });
+    try traces.append(allocator, .{
+        .key = try allocator.dupe(u8, "max_concurrent"),
+        .default_value = try allocator.dupe(u8, "0"),
+        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{mc_val}),
+        .source = try allocator.dupe(u8, mc_src),
+    });
+    try traces.append(allocator, .{
+        .key = try allocator.dupe(u8, "memory_budget_mb"),
+        .default_value = try allocator.dupe(u8, "0"),
+        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{mb_val}),
+        .source = try allocator.dupe(u8, mb_src),
+    });
+    if (opt_key_traces.count() == 0) {
+        try traces.append(allocator, .{
+            .key = try allocator.dupe(u8, "engine_options"),
+            .default_value = try allocator.dupe(u8, "{}"),
+            .effective_value = try allocator.dupe(u8, "{}"),
+            .source = try allocator.dupe(u8, "default"),
+        });
+    } else {
+        const sorted_keys = try allocator.alloc([]const u8, opt_key_traces.count());
+        defer allocator.free(sorted_keys);
+        for (opt_key_traces.keys(), 0..) |k, i| sorted_keys[i] = k;
+        std.mem.sort([]const u8, sorted_keys, {}, struct {
+            fn less(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.less);
+        for (sorted_keys) |k| {
+            const entry = opt_key_traces.get(k).?;
+            try traces.append(allocator, .{
+                .key = try std.fmt.allocPrint(allocator, "engine_options.{s}", .{k}),
+                .default_value = try allocator.dupe(u8, "(unset)"),
+                .effective_value = try allocator.dupe(u8, entry.value),
+                .source = try allocator.dupe(u8, entry.source),
+            });
+        }
+    }
+    try traces.append(allocator, .{
+        .key = try allocator.dupe(u8, "defaults.temperature"),
+        .default_value = try std.fmt.allocPrint(allocator, "{d}", .{def_sd.temperature}),
+        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{sd.temperature}),
+        .source = try allocator.dupe(u8, sd_temp_src),
+    });
+    try traces.append(allocator, .{
+        .key = try allocator.dupe(u8, "defaults.top_p"),
+        .default_value = try std.fmt.allocPrint(allocator, "{d}", .{def_sd.top_p}),
+        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{sd.top_p}),
+        .source = try allocator.dupe(u8, sd_topp_src),
+    });
+    try traces.append(allocator, .{
+        .key = try allocator.dupe(u8, "defaults.top_k"),
+        .default_value = try std.fmt.allocPrint(allocator, "{d}", .{def_sd.top_k}),
+        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{sd.top_k}),
+        .source = try allocator.dupe(u8, sd_topk_src),
+    });
+    try traces.append(allocator, .{
+        .key = try allocator.dupe(u8, "defaults.min_p"),
+        .default_value = try std.fmt.allocPrint(allocator, "{d}", .{def_sd.min_p}),
+        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{sd.min_p}),
+        .source = try allocator.dupe(u8, sd_minp_src),
+    });
+    try traces.append(allocator, .{
+        .key = try allocator.dupe(u8, "defaults.presence_penalty"),
+        .default_value = try std.fmt.allocPrint(allocator, "{d}", .{def_sd.presence_penalty}),
+        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{sd.presence_penalty}),
+        .source = try allocator.dupe(u8, sd_pres_src),
+    });
+    try traces.append(allocator, .{
+        .key = try allocator.dupe(u8, "defaults.frequency_penalty"),
+        .default_value = try std.fmt.allocPrint(allocator, "{d}", .{def_sd.frequency_penalty}),
+        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{sd.frequency_penalty}),
+        .source = try allocator.dupe(u8, sd_freq_src),
+    });
+    try traces.append(allocator, .{
+        .key = try allocator.dupe(u8, "defaults.repetition_penalty"),
+        .default_value = try std.fmt.allocPrint(allocator, "{d}", .{def_sd.repetition_penalty}),
+        .effective_value = try std.fmt.allocPrint(allocator, "{d}", .{sd.repetition_penalty}),
+        .source = try allocator.dupe(u8, sd_rep_src),
+    });
+
+    var values_set: usize = 0;
+    for (traces.items) |t| {
+        if (!std.mem.eql(u8, t.source, "default")) values_set += 1;
+    }
+
+    const dev_name = if (!qd.isUnsetString(input.device.name)) input.device.name else "unknown";
+    const gpu_fam = if (!qd.isUnsetString(input.device.gpu_family)) input.device.gpu_family else "";
+    const dev_origin: []const u8 = if (gpu_fam.len > 0)
+        @tagName(input.device.provenance.gpu_family)
+    else
+        @tagName(input.device.provenance.name);
+
+    var skipped_copies: std.ArrayListUnmanaged(qd.SkippedEntry) = .empty;
+    errdefer {
+        for (skipped_copies.items) |*sk| sk.deinit(allocator);
+        skipped_copies.deinit(allocator);
+    }
+    for (input.set.skipped) |sk| {
+        const p = try allocator.dupe(u8, sk.path);
+        errdefer allocator.free(p);
+        const r = try allocator.dupe(u8, sk.reason);
+        errdefer allocator.free(r);
+        try skipped_copies.append(allocator, .{ .path = p, .reason = r });
+    }
+
+    return .{
+        .device_name = try allocator.dupe(u8, dev_name),
+        .gpu_family = try allocator.dupe(u8, gpu_fam),
+        .origin = try allocator.dupe(u8, dev_origin),
+        .overlay_note = try allocator.dupe(u8, input.overlay_note),
+        .backend = try allocator.dupe(u8, input.backend),
+        .backend_rule = try allocator.dupe(u8, input.backend_rule),
+        .chain_rule = sel.rule,
+        .chain = try chain_steps.toOwnedSlice(allocator),
+        .available_variants = try other_variants.toOwnedSlice(allocator),
+        .root_mismatches = try root_mismatches.toOwnedSlice(allocator),
+        .skipped = try skipped_copies.toOwnedSlice(allocator),
+        .traces = try traces.toOwnedSlice(allocator),
+        .values_set = values_set,
+        .context = ctx_val,
+        .max_concurrent = mc_val,
+        .memory_budget_mb = mb_val,
+        .options_json = opt_json,
+        .sampling_defaults = sd,
+    };
+}
+
+pub const VocabBoundError = struct {
+    field: []const u8,
+    source: []const u8,
+    value: u32,
+    vocab_size: u32,
+};
+
+/// Validate resolved `sampling_defaults` against the opened engine's `vocab_size`.
+/// Returns `null` when `vocab_size == 0` (unknown) or all defaults are within range;
+/// otherwise returns the offending field, its provenance source, value, and `vocab_size`.
+pub fn validateResolvedAgainstVocab(
+    resolved: *const ResolvedServe,
+    vocab_size: u32,
+) ?VocabBoundError {
+    if (vocab_size == 0) return null;
+    if (resolved.sampling_defaults.top_k > vocab_size) {
+        var src: []const u8 = "default";
+        for (resolved.traces) |t| {
+            if (std.mem.eql(u8, t.key, "defaults.top_k")) {
+                src = t.source;
+                break;
+            }
+        }
+        return .{
+            .field = "defaults.top_k",
+            .source = src,
+            .value = resolved.sampling_defaults.top_k,
+            .vocab_size = vocab_size,
+        };
+    }
+    return null;
+}
+
+/// Format the one-line startup summary via `quickterm.formatStatusLine`.
+/// When no recipe matched (`chain.len == 0`), also prints the first mismatch of each root recipe (R6).
+pub fn formatStartupLine(
+    allocator: Allocator,
+    writer: *std.Io.Writer,
+    resolved: *const ResolvedServe,
+) !void {
+    const chain_names = try allocator.alloc([]const u8, resolved.chain.len);
+    defer allocator.free(chain_names);
+    for (resolved.chain, 0..) |c, i| chain_names[i] = c.name;
+
+    const var_names = try allocator.alloc([]const u8, resolved.available_variants.len);
+    defer allocator.free(var_names);
+    for (resolved.available_variants, 0..) |v, i| var_names[i] = v;
+
+    const detail_str: []const u8 = if (resolved.chain.len == 0)
+        "chain=none"
+    else if (resolved.chain[resolved.chain.len - 1].source == .project)
+        "source=project"
+    else
+        "source=package";
+
+    try qterm.formatStatusLine(writer, .{
+        .tool = "qsrv",
+        .device = resolved.device_name,
+        .gpu_family = resolved.gpu_family,
+        .chip = if (!std.mem.eql(u8, resolved.device_name, "unknown")) resolved.device_name else "",
+        .origin = resolved.origin,
+        .backend = resolved.backend,
+        .overlay_note = resolved.overlay_note,
+        .detail = detail_str,
+        .chain = chain_names,
+        .values_set = resolved.values_set,
+        .available_variants = var_names,
+    });
+
+    if (resolved.chain.len == 0 and resolved.root_mismatches.len > 0) {
+        for (resolved.root_mismatches) |mm| {
+            try writer.print("qsrv: root recipe '{s}' did not match: {s}\n", .{ mm.recipe_name, mm.reason });
+        }
+    }
+}
+
+/// Format `qsrv recipe show` (human text or `--json`).
+pub fn formatRecipeShow(
+    allocator: Allocator,
+    writer: *std.Io.Writer,
+    device: *const qd.DeviceProfile,
+    resolved: *const ResolvedServe,
+    json_mode: bool,
+) !void {
+    if (!json_mode) {
+        try writer.print("device: {s} (vendor={s} [{s}], arch={s} [{s}], os={s} [{s}], gpu_family={s} [{s}], vram_gb={d} [{s}])\n", .{
+            resolved.device_name,
+            @tagName(device.vendor),
+            @tagName(device.provenance.vendor),
+            @tagName(device.arch),
+            @tagName(device.provenance.arch),
+            @tagName(device.os),
+            @tagName(device.provenance.os),
+            if (device.gpu_family.len > 0) device.gpu_family else "unknown",
+            @tagName(device.provenance.gpu_family),
+            device.vram_gb,
+            @tagName(device.provenance.vram_gb),
+        });
+        try writer.print("backend: {s} (rule={s})\n", .{ resolved.backend, resolved.backend_rule });
+        try writer.writeAll("chain:\n");
+        if (resolved.chain.len == 0) {
+            try writer.writeAll("  (none)\n");
+            for (resolved.root_mismatches) |mm| {
+                try writer.print("  mismatch {s}: {s}\n", .{ mm.recipe_name, mm.reason });
+            }
+        } else {
+            for (resolved.chain) |c| {
+                try writer.print("  - {s} [{s}] ({s}): {s}\n", .{ c.name, @tagName(c.source), c.path, c.reason });
+            }
+        }
+        if (resolved.skipped.len > 0) {
+            try writer.writeAll("skipped:\n");
+            for (resolved.skipped) |sk| {
+                try writer.print("  skipped {s} ({s})\n", .{ sk.path, sk.reason });
+            }
+        }
+        try writer.writeAll("values:\n");
+        for (resolved.traces) |t| {
+            try writer.print("  {s}: {s} -> {s} from {s}\n", .{
+                t.key,
+                t.default_value,
+                t.effective_value,
+                t.source,
+            });
+        }
+        return;
+    }
+
+    // JSON output
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+
+    try w.writeAll("{\"device\":{\"name\":");
+    try std.json.Stringify.encodeJsonString(resolved.device_name, .{}, w);
+    try w.print(",\"vendor\":{{\"value\":\"{s}\",\"origin\":\"{s}\"}}", .{ @tagName(device.vendor), @tagName(device.provenance.vendor) });
+    try w.print(",\"arch\":{{\"value\":\"{s}\",\"origin\":\"{s}\"}}", .{ @tagName(device.arch), @tagName(device.provenance.arch) });
+    try w.print(",\"os\":{{\"value\":\"{s}\",\"origin\":\"{s}\"}}", .{ @tagName(device.os), @tagName(device.provenance.os) });
+    try w.writeAll(",\"gpu_family\":{\"value\":");
+    try std.json.Stringify.encodeJsonString(device.gpu_family, .{}, w);
+    try w.print(",\"origin\":\"{s}\"}}", .{@tagName(device.provenance.gpu_family)});
+    try w.print(",\"vram_gb\":{{\"value\":{d},\"origin\":\"{s}\"}}", .{ device.vram_gb, @tagName(device.provenance.vram_gb) });
+    try w.writeAll("},\"backend\":{\"name\":");
+    try std.json.Stringify.encodeJsonString(resolved.backend, .{}, w);
+    try w.writeAll(",\"rule\":");
+    try std.json.Stringify.encodeJsonString(resolved.backend_rule, .{}, w);
+    try w.writeAll("},\"chain\":[");
+    for (resolved.chain, 0..) |c, i| {
+        if (i > 0) try w.writeAll(",");
+        try w.writeAll("{\"name\":");
+        try std.json.Stringify.encodeJsonString(c.name, .{}, w);
+        try w.writeAll(",\"source\":");
+        try std.json.Stringify.encodeJsonString(@tagName(c.source), .{}, w);
+        try w.writeAll(",\"path\":");
+        try std.json.Stringify.encodeJsonString(c.path, .{}, w);
+        try w.writeAll(",\"reason\":");
+        try std.json.Stringify.encodeJsonString(c.reason, .{}, w);
+        try w.writeAll("}");
+    }
+    try w.writeAll("],\"available_variants\":[");
+    for (resolved.available_variants, 0..) |v, i| {
+        if (i > 0) try w.writeAll(",");
+        try std.json.Stringify.encodeJsonString(v, .{}, w);
+    }
+    try w.writeAll("],\"root_mismatches\":[");
+    for (resolved.root_mismatches, 0..) |mm, i| {
+        if (i > 0) try w.writeAll(",");
+        try w.writeAll("{\"name\":");
+        try std.json.Stringify.encodeJsonString(mm.recipe_name, .{}, w);
+        try w.writeAll(",\"path\":");
+        try std.json.Stringify.encodeJsonString(mm.path, .{}, w);
+        try w.writeAll(",\"reason\":");
+        try std.json.Stringify.encodeJsonString(mm.reason, .{}, w);
+        try w.writeAll("}");
+    }
+    try w.writeAll("],\"skipped\":[");
+    for (resolved.skipped, 0..) |sk, i| {
+        if (i > 0) try w.writeAll(",");
+        try w.writeAll("{\"path\":");
+        try std.json.Stringify.encodeJsonString(sk.path, .{}, w);
+        try w.writeAll(",\"reason\":");
+        try std.json.Stringify.encodeJsonString(sk.reason, .{}, w);
+        try w.writeAll("}");
+    }
+    try w.writeAll("],\"values\":[");
+    for (resolved.traces, 0..) |t, i| {
+        if (i > 0) try w.writeAll(",");
+        try w.writeAll("{\"key\":");
+        try std.json.Stringify.encodeJsonString(t.key, .{}, w);
+        try w.writeAll(",\"default\":");
+        try std.json.Stringify.encodeJsonString(t.default_value, .{}, w);
+        try w.writeAll(",\"value\":");
+        try std.json.Stringify.encodeJsonString(t.effective_value, .{}, w);
+        try w.writeAll(",\"source\":");
+        try std.json.Stringify.encodeJsonString(t.source, .{}, w);
+        try w.writeAll("}");
+    }
+    try w.writeAll("]}\n");
+
+    try writer.writeAll(aw.written());
+}
+
+pub const ProjectBackendResolution = struct {
+    resolution: qd.DeviceResolution,
+    in_qpk_project: bool = false,
+    engine_package_dir: ?[]u8 = null,
+    engine_library_path: ?[]u8 = null,
+
+    pub fn deinit(self: *ProjectBackendResolution, allocator: Allocator) void {
+        self.resolution.deinit(allocator);
+        if (self.engine_package_dir) |p| allocator.free(p);
+        if (self.engine_library_path) |p| allocator.free(p);
+        self.* = undefined;
+    }
+};
+
+pub const ResolveProjectBackendOptions = struct {
+    project_dir: []const u8 = ".",
+    home_dir: ?[]const u8 = null,
+    engine_arg: []const u8 = "builtin",
+    builtin_backends: []const []const u8 = &qd.backend_catalog.ALL_BACKEND_SHORTHANDS,
+    explicit_endpoint: ?[]const u8 = null,
+    env_endpoint: ?[]const u8 = null,
+    probe_options: qd.ProbeOptions = .{},
+    synthetic_host: ?*const qd.HostProbe = null,
+    picker: ?PickerIo = null,
+    /// Injectable resolver for unit tests driving `BackendChoiceNeeded` -> picker -> retry.
+    resolve_device_fn: *const @TypeOf(qd.resolveDevice) = qd.resolveDevice,
+};
+
+/// Resolve host device + backend via `quickpack_lookup` (when in a qpk project with `quickpack.lock`)
+/// and `quickdevice.resolveDevice`. Handles `BackendChoiceNeeded` through `quickterm.readChoice` and
+/// persists the chosen backend through `quickdevice.saveBackendChoice`.
+/// When `engine_arg` is a package name (not `"builtin"` and not a direct library path), resolves
+/// `library_path` and `package_dir` via `quickpack_lookup.resolveEntrypoint`.
+pub fn resolveProjectBackend(
+    allocator: Allocator,
+    io: std.Io,
+    opts: ResolveProjectBackendOptions,
+) !ProjectBackendResolution {
+    var in_qpk_project = false;
+    var lock_backends_owned: ?[][]u8 = null;
+    defer if (lock_backends_owned) |lb| qpl.freeStringSlice(allocator, lb);
+
+    const provided: []const []const u8 = blk: {
+        if (qpl.lockProvidedBackends(allocator, io, opts.project_dir)) |lb| {
+            in_qpk_project = true;
+            lock_backends_owned = lb;
+            break :blk lb;
+        } else |err| switch (err) {
+            error.LockfileMissing => break :blk opts.builtin_backends,
+            else => return err,
+        }
+    };
+
+    var prompt_out: qd.BackendChoicePrompt = .{};
+    defer prompt_out.deinit(allocator);
+
+    const base_resolve_opts: qd.ResolveOptions = .{
+        .project_dir = opts.project_dir,
+        .home_dir = opts.home_dir,
+        .explicit_endpoint = opts.explicit_endpoint,
+        .env_endpoint = opts.env_endpoint,
+        .provided = provided,
+        .warn_malformed_choice = true,
+        .probe_options = opts.probe_options,
+        .synthetic_host = opts.synthetic_host,
+    };
+
+    var res = opts.resolve_device_fn(allocator, io, base_resolve_opts, &prompt_out) catch |err| switch (err) {
+        error.BackendChoiceNeeded => blk: {
+            const pk = opts.picker orelse return error.BackendChoiceNeeded;
+            if (!pk.is_tty) return error.BackendChoiceNeeded;
+
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const aa = arena.allocator();
+
+            const Pair = struct { device_id: []const u8, backend: []const u8 };
+            var items: std.ArrayListUnmanaged(qterm.ChoiceItem) = .empty;
+            var pairs: std.ArrayListUnmanaged(Pair) = .empty;
+
+            for (prompt_out.choices) |dc| {
+                for (dc.backends) |b| {
+                    const detail = if (dc.chip.len > 0)
+                        try std.fmt.allocPrint(aa, "{s} ({s})", .{ dc.chip, dc.device_id })
+                    else
+                        dc.device_id;
+                    try items.append(aa, .{
+                        .label = b,
+                        .detail = detail,
+                        .selectable = true,
+                    });
+                    try pairs.append(aa, .{ .device_id = dc.device_id, .backend = b });
+                }
+            }
+            if (items.items.len == 0) return error.BackendChoiceNeeded;
+
+            const sections = [_]qterm.ChoiceSection{
+                .{ .heading = "Available backends", .items = items.items },
+            };
+            const picked = try qterm.readChoice(pk.reader, pk.writer, "Choose a device and backend", &sections, 0, true);
+            const chosen = pairs.items[picked.item_index];
+            if (opts.home_dir) |hd| {
+                if (hd.len > 0) {
+                    qd.saveBackendChoice(allocator, io, hd, opts.project_dir, chosen.device_id, chosen.backend) catch |save_err| {
+                        pk.writer.print("qsrv: warning: could not save backend choice ({s})\n", .{@errorName(save_err)}) catch {};
+                        pk.writer.flush() catch {};
+                    };
+                }
+            }
+            var retry_prompt: qd.BackendChoicePrompt = .{};
+            defer retry_prompt.deinit(allocator);
+            var retry_opts = base_resolve_opts;
+            retry_opts.warn_malformed_choice = false;
+            retry_opts.selected_choice = .{ .device_id = chosen.device_id, .backend = chosen.backend };
+            break :blk try opts.resolve_device_fn(allocator, io, retry_opts, &retry_prompt);
+        },
+        else => return err,
+    };
+    errdefer res.deinit(allocator);
+
+    if (in_qpk_project) {
+        var check = try qpl.checkLock(allocator, io, opts.project_dir, res.backend, &res.profile);
+        check.deinit(allocator);
+    }
+
+    var pkg_dir: ?[]u8 = null;
+    errdefer if (pkg_dir) |p| allocator.free(p);
+    var lib_path: ?[]u8 = null;
+    errdefer if (lib_path) |p| allocator.free(p);
+
+    const is_direct_path = std.mem.indexOfScalar(u8, opts.engine_arg, '/') != null or
+        std.mem.endsWith(u8, opts.engine_arg, ".dylib") or
+        std.mem.endsWith(u8, opts.engine_arg, ".so");
+    if (!std.mem.eql(u8, opts.engine_arg, "builtin") and !is_direct_path) {
+        var ep = try qpl.resolveEntrypoint(allocator, io, opts.project_dir, opts.engine_arg, res.backend);
+        defer ep.deinit(allocator);
+        pkg_dir = try allocator.dupe(u8, ep.package_dir);
+        lib_path = try allocator.dupe(u8, ep.library_path);
+    }
+
+    return .{
+        .resolution = res,
+        .in_qpk_project = in_qpk_project,
+        .engine_package_dir = pkg_dir,
+        .engine_library_path = lib_path,
+    };
+}

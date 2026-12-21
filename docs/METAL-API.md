@@ -4,6 +4,8 @@
 
 [Full inventory of 676 upstream names](METAL-API.tsv) · [Qwen4 architecture](QWEN4-PORT.md) · [Metal epic](METAL-EPIC.md)
 
+The table and the inventory are a dated planning snapshot (2026-12-15) and are not kept current. Which names Quicksilver exports is owned by [`src/mlx_compat/exports.zig`](../src/mlx_compat/exports.zig), which `scripts/abi/generate.py` writes.
+
 | Action | Names | What to do |
 |---|---:|---|
 | protect-qwen | 134 | Direct model references. Require a native implementation, wrapper coverage and regression evidence. Also protect the Quicksilver extension `mlx_slice_update_inplace` outside the upstream count. |
@@ -17,7 +19,7 @@
 
 Run `python3 scripts/abi/check-model.py path/to/model/src` on model sources. Missing direct calls fail with file and line. The scanner recognizes Zig calls through `mlx` and `qs_mlx` and C-family call syntax. Review aliases, wrapper branches, inline tests and indirect dispatch separately. Run the native checks below before approving a new use. Keep the Qwen4 plugin and its existing optimized paths independent of these additions.
 
-The SDK contains 32 explicit zero-mode error returns among the upstream names. None overlaps the direct Qwen4 call inventory. Three are now exported by Quicksilver but still rejected in that SDK (layer norm and both FP8 conversions). Keep explicit failures visible. In particular, a rejected `mlx_load_safetensors` call is consistent with the port's native weight source.
+The SDK contains 32 explicit zero-mode error returns among the upstream names. None overlaps the direct Qwen4 call inventory. At the snapshot, three of them were exported by Quicksilver but still rejected in that SDK (layer norm and both FP8 conversions). Keep explicit failures visible. In particular, a rejected `mlx_load_safetensors` call is consistent with the port's native weight source.
 
 ## Fallback contract
 

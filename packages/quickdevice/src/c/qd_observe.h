@@ -37,9 +37,11 @@ typedef struct QdObservation {
     uint64_t registry_id;
     uint64_t max_buffer_length;
     uint64_t recommended_working_set_size;
+    uint64_t memory_size_bytes;
     uint32_t max_threadgroup_memory_length;
     uint32_t max_threads_per_threadgroup;
     uint32_t gpu_cores;
+    uint32_t iogpu_resource_limit;
     uint32_t os_major;
     uint32_t os_minor;
     uint32_t os_patch;

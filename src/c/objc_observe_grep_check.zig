@@ -194,3 +194,123 @@ test "objc-observe-grep-check: all repo .m files outside qd_observe.m are clean"
     try std.testing.expect(summary.seen_qs_metal);
     try std.testing.expect(summary.checked_other_m >= 1);
 }
+
+// ── fc-specialize single-owner scan over all .m / .mm / .swift files ──────────
+
+const FC_SPECIALIZE_OWNER = "src/c/qs_metal.m";
+const FC_SPECIALIZE_PROBE_EXCEPTION = "scripts/qpk-metal-probe.m";
+const FC_SPECIALIZE_POISON_PRAGMA =
+    "#pragma GCC poison newFunctionWithName newFunctionWithDescriptor newComputePipelineStateWithDescriptor newComputePipelineStateWithFunction";
+
+const FORBIDDEN_FC_METAL_CALLS = [_][]const u8{
+    "newFunctionWith",
+    "newComputePipelineState",
+    "makeFunction",
+    "makeComputePipelineState",
+};
+
+pub fn scanFcSpecializeSource(src: []const u8) ?Violation {
+    var line_no: usize = 1;
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |line| : (line_no += 1) {
+        for (FORBIDDEN_FC_METAL_CALLS) |needle| {
+            if (std.mem.indexOf(u8, line, needle) != null) {
+                return .{
+                    .line = line_no,
+                    .reason = "forbidden Metal function lookup or pipeline creation outside src/c/qs_metal.m (fc-specialize)",
+                };
+            }
+        }
+    }
+    return null;
+}
+
+const FcWalkSummary = struct {
+    seen_owner: bool = false,
+    checked_other_files: usize = 0,
+};
+
+fn isObjcOrSwiftExt(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".m") or
+        std.mem.endsWith(u8, name, ".mm") or
+        std.mem.endsWith(u8, name, ".swift");
+}
+
+fn walkRepoForFcSpecialize(
+    allocator: std.mem.Allocator,
+    dir_fd: fsopen.Fd,
+    rel_prefix: []const u8,
+    summary: *FcWalkSummary,
+) !void {
+    var it = try fsopen.iterate(allocator, dir_fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        if (std.mem.eql(u8, ent.name, ".zig-cache") or
+            std.mem.eql(u8, ent.name, "zig-out") or
+            std.mem.eql(u8, ent.name, ".git") or
+            std.mem.eql(u8, ent.name, ".quickpack") or
+            std.mem.eql(u8, ent.name, "toolchain") or
+            std.mem.eql(u8, ent.name, "node_modules"))
+        {
+            continue;
+        }
+        const rel = if (rel_prefix.len == 0)
+            try allocator.dupe(u8, ent.name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, ent.name });
+        defer allocator.free(rel);
+
+        if (ent.kind == .directory) {
+            var sub = try fsopen.openDirBeneath(allocator, dir_fd, ent.name);
+            defer sub.close();
+            try walkRepoForFcSpecialize(allocator, sub.fd, rel, summary);
+        } else if (ent.kind == .file and isObjcOrSwiftExt(ent.name)) {
+            const bytes = try fsopen.readAlloc(allocator, dir_fd, ent.name, .{ .source = .project, .max_bytes = 4 * 1024 * 1024 });
+            defer allocator.free(bytes);
+            if (std.mem.eql(u8, rel, FC_SPECIALIZE_OWNER)) {
+                summary.seen_owner = true;
+                if (std.mem.indexOf(u8, bytes, FC_SPECIALIZE_POISON_PRAGMA) == null) {
+                    std.debug.print(
+                        "[fc-specialize-scan] FAIL {s}: missing poison pragma `{s}`\n",
+                        .{ rel, FC_SPECIALIZE_POISON_PRAGMA },
+                    );
+                    return error.MissingFcPoisonPragma;
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, rel, FC_SPECIALIZE_PROBE_EXCEPTION)) {
+                continue;
+            }
+            if (scanFcSpecializeSource(bytes)) |v| {
+                std.debug.print(
+                    "[fc-specialize-scan] FAIL {s}:{d}: {s}\n",
+                    .{ rel, v.line, v.reason },
+                );
+                return error.ForbiddenMetalSpecializeCall;
+            }
+            summary.checked_other_files += 1;
+        }
+    }
+}
+
+test "fc-specialize scan: refuses Metal function lookup and pipeline creation fixtures" {
+    try std.testing.expect(scanFcSpecializeSource("id fn = [lib newFunctionWithName:ns];") != null);
+    try std.testing.expect(scanFcSpecializeSource("id fn = [lib newFunctionWithDescriptor:desc error:&err];") != null);
+    try std.testing.expect(scanFcSpecializeSource("id p = [dev newComputePipelineStateWithDescriptor:d options:0 reflection:nil error:&e];") != null);
+    try std.testing.expect(scanFcSpecializeSource("id p = [dev newComputePipelineStateWithFunction:f error:&e];") != null);
+    try std.testing.expect(scanFcSpecializeSource("let f = lib.makeFunction(name: \"k\")") != null);
+    try std.testing.expect(scanFcSpecializeSource("let p = try dev.makeComputePipelineState(function: f)") != null);
+    try std.testing.expect(scanFcSpecializeSource("id<MTLDevice> dev = MTLCreateSystemDefaultDevice();") == null);
+}
+
+test "fc-specialize scan: no .m, .mm, or .swift file outside qs_metal.m and qpk-metal-probe.m creates functions or pipelines" {
+    const a = std.testing.allocator;
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, ".", .{ .source = .project, .max_bytes = 0 });
+    defer root_dir.close();
+
+    var summary: FcWalkSummary = .{};
+    try walkRepoForFcSpecialize(a, root_dir.fd, "", &summary);
+
+    try std.testing.expect(summary.seen_owner);
+    try std.testing.expect(summary.checked_other_files >= 1);
+}

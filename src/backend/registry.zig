@@ -1,4 +1,4 @@
-//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 2`).
+//! Dynamic Backend Extension Registry & C ABI Bridge (`QS_BACKEND_ABI_VERSION = 3`).
 //!
 //! Enables every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 //! `quickhip`) to be packaged, distributed, and installed independently via `quickpack`
@@ -10,7 +10,10 @@ const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const config = @import("../config.zig");
 const types = @import("../types.zig");
+const plugin_boundary = @import("../plugin_boundary.zig");
 const hal = @import("backend.zig");
+const qd_observe = @import("qd_observe");
+const capability = @import("capability");
 
 const Error = types.Error;
 const MathMode = types.MathMode;
@@ -28,7 +31,7 @@ const ReplayPatchTensor = hal.ReplayPatchTensor;
 const CmdCompletedFn = hal.CmdCompletedFn;
 const VTable = hal.VTable;
 
-pub const QS_BACKEND_ABI_VERSION: u32 = 2;
+pub const QS_BACKEND_ABI_VERSION: u32 = 3;
 
 pub const QS_BACKEND_CONFIG_FLAG_EAGER_V2: u32 = hal.BACKEND_CONFIG_FLAG_EAGER_V2;
 
@@ -49,19 +52,37 @@ pub const QS_BACKEND_BARRIER_ALL: u8 = 2;
 
 pub const QsBackendConfig = extern struct {
     flags: u32 = 0,
+    metal_language_version: u32 = 0,
 };
 
 pub const QsBackendDeviceInfo = extern struct {
     backend: u8 = 0,
     name: [128]u8 = @splat(0),
+    arch_name: [64]u8 = @splat(0),
     max_buffer_bytes: u64 = 0,
     recommended_working_set_bytes: u64 = 0,
+    memory_size_bytes: u64 = 0,
     shared_mem_per_block_bytes: u32 = 0,
     max_threads_per_block: u32 = 0,
     warp_size: u32 = 0,
     api_version: u32 = 0,
+    iogpu_resource_limit: u32 = 0,
+    gpu_core_count: u32 = 0,
+    os_major: u32 = 0,
+    os_minor: u32 = 0,
+    os_patch: u32 = 0,
     has_unified_memory: u8 = 0,
     matrix_accel: u8 = 0,
+    supports_apple7: u8 = 0,
+    supports_apple8: u8 = 0,
+    supports_apple9: u8 = 0,
+    supports_apple10: u8 = 0,
+    supports_metal3: u8 = 0,
+    supports_residency_sets: u8 = 0,
+    os_at_least_macos_15: u8 = 0,
+    os_at_least_macos_26: u8 = 0,
+    os_at_least_macos_26_2: u8 = 0,
+    os_at_least_macos_27: u8 = 0,
 };
 
 pub const QsBackendRawBuffer = extern struct {
@@ -77,56 +98,68 @@ pub const QsBackendCompiledKernel = extern struct {
     warp_size: u32 = 0,
 };
 
+pub const QS_BACKEND_FN_CONSTANT_BOOL: u8 = 0;
+pub const QS_BACKEND_FN_CONSTANT_INT32: u8 = 1;
+pub const QS_BACKEND_FN_CONSTANT_UINT32: u8 = 2;
+
+pub const QsBackendFnConstant = extern struct {
+    index: u16 = 0,
+    kind: u8 = 0,
+    _pad: u8 = 0,
+    value: u32 = 0,
+};
+
 pub const QsBackendTiming = extern struct {
     start_s: f64 = 0.0,
     end_s: f64 = 0.0,
 };
 
-/// Versioned C ABI backend vtable (`QS_BACKEND_ABI_VERSION = 2`).
+/// Versioned C ABI backend vtable.
 /// Every function slot is nullable for safe validation of external C plugins, and NO field
 /// carries a `= null` default so every Zig literal must name every slot explicitly.
 pub const QsBackendVTable = extern struct {
     struct_size: u32,
     kind: u8,
-    name: ?[*:0]const u8,
-    version: ?[*:0]const u8,
+    name: [64]u8,
+    version: [32]u8,
 
     device_init_default: ?*const fn (?*const QsBackendConfig, ?*QsBackendDeviceInfo, ?*?*anyopaque) callconv(.c) c_int,
-    device_release: ?*const fn (*anyopaque) callconv(.c) void,
-    device_arch_name: ?*const fn (*anyopaque, ?[*]u8, usize) callconv(.c) c_int,
-    stream_create: ?*const fn (*anyopaque, ?*?*anyopaque) callconv(.c) c_int,
-    stream_release: ?*const fn (*anyopaque) callconv(.c) void,
+    device_release: ?*const fn (?*anyopaque) callconv(.c) void,
+    device_arch_name: ?*const fn (?*anyopaque, ?[*]u8, usize) callconv(.c) c_int,
+    stream_create: ?*const fn (?*anyopaque, ?*?*anyopaque) callconv(.c) c_int,
+    stream_release: ?*const fn (?*anyopaque) callconv(.c) void,
 
-    residency_add: ?*const fn (*anyopaque, *anyopaque) callconv(.c) void,
-    residency_remove: ?*const fn (*anyopaque, *anyopaque) callconv(.c) void,
-    residency_commit: ?*const fn (*anyopaque) callconv(.c) void,
+    residency_add: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
+    residency_remove: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
+    residency_commit: ?*const fn (?*anyopaque) callconv(.c) void,
 
-    buffer_alloc: ?*const fn (*anyopaque, usize, u8, ?*QsBackendRawBuffer) callconv(.c) c_int,
-    buffer_wrap_host_nocopy: ?*const fn (*anyopaque, ?*anyopaque, usize, ?*?*anyopaque) callconv(.c) c_int,
-    buffer_retain: ?*const fn (*anyopaque) callconv(.c) ?*anyopaque,
-    buffer_purge: ?*const fn (*anyopaque) callconv(.c) void,
-    buffer_release: ?*const fn (*anyopaque) callconv(.c) void,
-    copy_h2d: ?*const fn (*anyopaque, *anyopaque, usize, ?[*]const u8, usize) callconv(.c) c_int,
-    copy_d2h: ?*const fn (*anyopaque, ?[*]u8, usize, *anyopaque, usize) callconv(.c) c_int,
+    buffer_alloc: ?*const fn (?*anyopaque, usize, u8, ?*QsBackendRawBuffer) callconv(.c) c_int,
+    buffer_wrap_host_nocopy: ?*const fn (?*anyopaque, ?*anyopaque, usize, ?*?*anyopaque) callconv(.c) c_int,
+    buffer_retain: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    buffer_purge: ?*const fn (?*anyopaque) callconv(.c) void,
+    buffer_release: ?*const fn (?*anyopaque) callconv(.c) void,
+    copy_h2d: ?*const fn (?*anyopaque, ?*anyopaque, ?[*]u8, usize, usize, ?[*]const u8, usize) callconv(.c) c_int,
+    copy_d2h: ?*const fn (?*anyopaque, ?[*]u8, usize, ?*anyopaque, ?[*]const u8, usize, usize) callconv(.c) c_int,
 
-    kernel_compile: ?*const fn (*anyopaque, u8, ?[*]const u8, usize, ?[*:0]const u8, i32, ?*QsBackendCompiledKernel) callconv(.c) c_int,
-    kernel_release: ?*const fn (*anyopaque) callconv(.c) void,
+    kernel_compile: ?*const fn (?*anyopaque, u8, ?[*]const u8, usize, ?[*:0]const u8, i32, ?*QsBackendCompiledKernel) callconv(.c) c_int,
+    kernel_compile_fc: ?*const fn (?*anyopaque, u8, ?[*]const u8, usize, ?[*:0]const u8, i32, ?[*]const QsBackendFnConstant, u32, ?*QsBackendCompiledKernel) callconv(.c) c_int,
+    kernel_release: ?*const fn (?*anyopaque) callconv(.c) void,
 
-    event_create: ?*const fn (*anyopaque, ?*?*anyopaque) callconv(.c) c_int,
-    event_release: ?*const fn (*anyopaque) callconv(.c) void,
-    event_value: ?*const fn (*anyopaque) callconv(.c) u64,
-    event_signal_cpu: ?*const fn (*anyopaque, u64) callconv(.c) void,
+    event_create: ?*const fn (?*anyopaque, ?*?*anyopaque) callconv(.c) c_int,
+    event_release: ?*const fn (?*anyopaque) callconv(.c) void,
+    event_value: ?*const fn (?*anyopaque) callconv(.c) u64,
+    event_signal_cpu: ?*const fn (?*anyopaque, u64) callconv(.c) void,
 
-    cmd_begin: ?*const fn (*anyopaque, c_int, ?*?*anyopaque) callconv(.c) c_int,
-    cmd_wait_event: ?*const fn (*anyopaque, *anyopaque, u64) callconv(.c) c_int,
-    cmd_signal_event: ?*const fn (*anyopaque, *anyopaque, u64) callconv(.c) c_int,
-    cmd_begin_compute: ?*const fn (*anyopaque, ?*?*anyopaque) callconv(.c) c_int,
-    cmd_begin_compute_concurrent: ?*const fn (*anyopaque, ?*?*anyopaque) callconv(.c) c_int,
-    enc_set_kernel: ?*const fn (*anyopaque, *anyopaque) callconv(.c) void,
-    enc_set_buffer: ?*const fn (*anyopaque, *anyopaque, usize, u32) callconv(.c) void,
-    enc_set_buffers: ?*const fn (*anyopaque, ?[*]const *anyopaque, ?[*]const usize, u32, u32) callconv(.c) c_int,
+    cmd_begin: ?*const fn (?*anyopaque, c_int, ?*?*anyopaque) callconv(.c) c_int,
+    cmd_wait_event: ?*const fn (?*anyopaque, ?*anyopaque, u64) callconv(.c) c_int,
+    cmd_signal_event: ?*const fn (?*anyopaque, ?*anyopaque, u64) callconv(.c) c_int,
+    cmd_begin_compute: ?*const fn (?*anyopaque, ?*?*anyopaque) callconv(.c) c_int,
+    cmd_begin_compute_concurrent: ?*const fn (?*anyopaque, ?*?*anyopaque) callconv(.c) c_int,
+    enc_set_kernel: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
+    enc_set_buffer: ?*const fn (?*anyopaque, ?*anyopaque, usize, u32) callconv(.c) void,
+    enc_set_buffers: ?*const fn (?*anyopaque, ?[*]const ?*anyopaque, ?[*]const usize, u32, u32) callconv(.c) c_int,
     enc_replay_batch: ?*const fn (
-        *anyopaque,
+        ?*anyopaque,
         ?[*]const ReplayCmd,
         u32,
         ?[*]const ReplayBind,
@@ -137,19 +170,19 @@ pub const QsBackendVTable = extern struct {
         u32,
         u8,
     ) callconv(.c) c_int,
-    enc_set_bytes: ?*const fn (*anyopaque, *const anyopaque, usize, u32) callconv(.c) void,
-    enc_set_shared_mem: ?*const fn (*anyopaque, usize, u32) callconv(.c) void,
-    enc_barrier: ?*const fn (*anyopaque) callconv(.c) void,
-    enc_launch_blocks: ?*const fn (*anyopaque, u32, u32, u32, u32, u32, u32) callconv(.c) void,
-    enc_launch_threads: ?*const fn (*anyopaque, u32, u32, u32, u32, u32, u32) callconv(.c) void,
-    enc_end: ?*const fn (*anyopaque) callconv(.c) void,
-    cmd_add_completed_handler: ?*const fn (*anyopaque, ?CmdCompletedFn, ?*anyopaque) callconv(.c) c_int,
-    cmd_commit_async: ?*const fn (*anyopaque) callconv(.c) c_int,
-    cmd_wait: ?*const fn (*anyopaque, ?*QsBackendTiming) callconv(.c) c_int,
-    cmd_commit_and_wait: ?*const fn (*anyopaque, ?*QsBackendTiming) callconv(.c) c_int,
-    cmd_release: ?*const fn (*anyopaque) callconv(.c) void,
+    enc_set_bytes: ?*const fn (?*anyopaque, ?*const anyopaque, usize, u32) callconv(.c) void,
+    enc_set_shared_mem: ?*const fn (?*anyopaque, usize, u32) callconv(.c) void,
+    enc_barrier: ?*const fn (?*anyopaque) callconv(.c) void,
+    enc_launch_blocks: ?*const fn (?*anyopaque, u32, u32, u32, u32, u32, u32) callconv(.c) void,
+    enc_launch_threads: ?*const fn (?*anyopaque, u32, u32, u32, u32, u32, u32) callconv(.c) void,
+    enc_end: ?*const fn (?*anyopaque) callconv(.c) void,
+    cmd_add_completed_handler: ?*const fn (?*anyopaque, ?CmdCompletedFn, ?*anyopaque) callconv(.c) c_int,
+    cmd_commit_async: ?*const fn (?*anyopaque) callconv(.c) c_int,
+    cmd_wait: ?*const fn (?*anyopaque, ?*QsBackendTiming) callconv(.c) c_int,
+    cmd_commit_and_wait: ?*const fn (?*anyopaque, ?*QsBackendTiming) callconv(.c) c_int,
+    cmd_release: ?*const fn (?*anyopaque) callconv(.c) void,
 
-    last_error: ?*const fn () callconv(.c) ?[*:0]const u8,
+    last_error: ?*const fn (?[*]u8, usize) callconv(.c) usize,
 };
 
 pub const SlotShape = enum {
@@ -164,6 +197,7 @@ pub const SlotShape = enum {
     copy_h2d,
     copy_d2h,
     kernel_compile,
+    kernel_compile_fc,
     event_value,
     event_signal_cpu,
     cmd_begin,
@@ -208,6 +242,7 @@ pub const SLOT_MAP = [_]SlotMapping{
     .{ .hal_name = "copyH2D", .c_name = "copy_h2d", .shape = .copy_h2d },
     .{ .hal_name = "copyD2H", .c_name = "copy_d2h", .shape = .copy_d2h },
     .{ .hal_name = "kernelCompile", .c_name = "kernel_compile", .shape = .kernel_compile },
+    .{ .hal_name = "kernelCompileFc", .c_name = "kernel_compile_fc", .shape = .kernel_compile_fc },
     .{ .hal_name = "kernelRelease", .c_name = "kernel_release", .shape = .void_1 },
     .{ .hal_name = "eventCreate", .c_name = "event_create", .shape = .create_handle, .fail_err = Error.SharedEventCreateFailed },
     .{ .hal_name = "eventRelease", .c_name = "event_release", .shape = .void_1 },
@@ -240,15 +275,33 @@ pub fn isOptionalHalSlot(comptime row: SlotMapping) bool {
     return @typeInfo(@FieldType(VTable, row.hal_name)) == .optional;
 }
 
-/// Returns the first mandatory C field/slot name that is NULL for `kind`, or null if every
-/// mandatory header string and function slot is populated.
-pub fn firstMissingMandatorySlot(c_vt: *const QsBackendVTable, kind: BackendKind) ?[]const u8 {
-    if (c_vt.name == null) return "name";
-    if (c_vt.version == null) return "version";
+/// Returns the first mandatory C field/slot name that is missing/invalid for `kind`, or null
+/// if every mandatory header string and function slot is populated.
+/// Single `SLOT_MAP` defect scanner: checks inline strings, mandatory non-null slots,
+/// all-or-none residency hooks, and (when `image_opt` is provided) B09 `acceptCode` for
+/// every non-null slot in one pass.
+fn firstSlotDefect(
+    c_vt: *const QsBackendVTable,
+    kind: BackendKind,
+    image_opt: ?plugin_boundary.Image,
+    bad_addr_out: ?*usize,
+) ?[]const u8 {
+    if (bad_addr_out) |out| out.* = 0;
+    const nm = plugin_boundary.acceptStr(&c_vt.name) catch return "name";
+    if (nm.len == 0) return "name";
+    const ver = plugin_boundary.acceptStr(&c_vt.version) catch return "version";
+    if (ver.len == 0) return "version";
     inline for (SLOT_MAP) |row| {
+        const slot_val = @field(c_vt, row.c_name);
         const required = (kind == .metal) or comptime !isOptionalHalSlot(row);
-        if (required and @field(c_vt, row.c_name) == null) {
-            return row.c_name;
+        if (slot_val == null) {
+            if (required) return row.c_name;
+        } else if (image_opt) |image| {
+            const addr = @intFromPtr(slot_val.?);
+            if (!plugin_boundary.acceptCode(image, addr)) {
+                if (bad_addr_out) |out| out.* = addr;
+                return row.c_name;
+            }
         }
     }
     // Residency hooks are all-or-none for every backend kind so callers never observe a
@@ -264,18 +317,29 @@ pub fn firstMissingMandatorySlot(c_vt: *const QsBackendVTable, kind: BackendKind
     return null;
 }
 
-/// Single validator for plugin `QsBackendVTable` layout, kind, and mandatory slots, called
-/// directly by both `loadBackendPlugin` and unit tests. When `expected_kind` is non-null,
-/// also verifies `c_vt.kind` matches it. Returns the validated `BackendKind` on success, or
-/// writes a diagnostic naming the exact mismatch/missing slot into `diag_out` and returns
-/// `Error.PluginAbiMismatch`.
+pub fn firstMissingMandatorySlot(c_vt: *const QsBackendVTable, kind: BackendKind) ?[]const u8 {
+    return firstSlotDefect(c_vt, kind, null, null);
+}
+
+/// Single validator for a host-copied `QsBackendVTable` layout, inline NUL-terminated strings,
+/// kind enum, and mandatory slots, called directly by both `loadBackendPlugin` and unit tests.
+/// When `expected_kind` is non-null, also verifies `c_vt.kind` matches it. Returns the
+/// validated `BackendKind` on success, or writes a diagnostic naming the exact mismatch/missing
+/// slot into `diag_out` and returns `Error.PluginAbiMismatch`.
 pub fn validatePluginVTable(
     c_vt: *const QsBackendVTable,
     expected_kind: ?BackendKind,
     diag_out: ?*[MAX_DISCOVERY_DIAG_BYTES]u8,
 ) Error!BackendKind {
-    // Check `struct_size` strictly BEFORE spanning plugin `name`/`version` pointers (B05):
-    // a mismatched-size vtable does not share our layout and its pointer fields cannot be trusted.
+    return validatePluginVTableWithImage(c_vt, expected_kind, null, diag_out);
+}
+
+fn validatePluginVTableWithImage(
+    c_vt: *const QsBackendVTable,
+    expected_kind: ?BackendKind,
+    image_opt: ?plugin_boundary.Image,
+    diag_out: ?*[MAX_DISCOVERY_DIAG_BYTES]u8,
+) Error!BackendKind {
     const host_size: u32 = @sizeOf(QsBackendVTable);
     if (c_vt.struct_size != host_size) {
         if (diag_out) |out| {
@@ -288,13 +352,35 @@ pub fn validatePluginVTable(
         }
         return Error.PluginAbiMismatch;
     }
-    const id = pluginIdentity(c_vt);
+    // B05/B15: require NUL-terminated inline name and version inside the host copy.
+    const nm = plugin_boundary.acceptStr(&c_vt.name) catch {
+        if (diag_out) |out| {
+            const msg = std.fmt.bufPrint(
+                out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
+                "backend plugin missing NUL terminator in inline 'name' (PluginAbiMismatch, host_abi={d}; rebuild plugin or remove it)",
+                .{QS_BACKEND_ABI_VERSION},
+            ) catch "backend plugin missing NUL terminator in inline 'name' (PluginAbiMismatch)";
+            _ = sanitizeDiagInPlace(out, msg.len);
+        }
+        return Error.PluginAbiMismatch;
+    };
+    const ver = plugin_boundary.acceptStr(&c_vt.version) catch {
+        if (diag_out) |out| {
+            const msg = std.fmt.bufPrint(
+                out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
+                "backend plugin missing NUL terminator in inline 'version' (PluginAbiMismatch, plugin={s} host_abi={d}; rebuild plugin or remove it)",
+                .{ nm, QS_BACKEND_ABI_VERSION },
+            ) catch "backend plugin missing NUL terminator in inline 'version' (PluginAbiMismatch)";
+            _ = sanitizeDiagInPlace(out, msg.len);
+        }
+        return Error.PluginAbiMismatch;
+    };
     const kind = std.enums.fromInt(BackendKind, c_vt.kind) orelse {
         if (diag_out) |out| {
             const msg = std.fmt.bufPrint(
                 out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
                 "backend plugin unknown kind {d} (PluginAbiMismatch, plugin={s} version={s}; rebuild plugin or remove it)",
-                .{ c_vt.kind, id.name, id.version },
+                .{ c_vt.kind, nm, ver },
             ) catch "backend plugin unknown kind (PluginAbiMismatch)";
             _ = sanitizeDiagInPlace(out, msg.len);
         }
@@ -306,20 +392,28 @@ pub fn validatePluginVTable(
                 const msg = std.fmt.bufPrint(
                     out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
                     "backend plugin kind mismatch (PluginAbiMismatch, plugin={s} version={s} reported_kind={d} expected_kind={s})",
-                    .{ id.name, id.version, c_vt.kind, @tagName(exp) },
+                    .{ nm, ver, c_vt.kind, @tagName(exp) },
                 ) catch "backend plugin kind mismatch (PluginAbiMismatch)";
                 _ = sanitizeDiagInPlace(out, msg.len);
             }
             return Error.PluginAbiMismatch;
         }
     }
-    if (firstMissingMandatorySlot(c_vt, kind)) |missing_slot| {
+    var bad_addr: usize = 0;
+    if (firstSlotDefect(c_vt, kind, image_opt, &bad_addr)) |bad_slot| {
         if (diag_out) |out| {
-            const msg = std.fmt.bufPrint(
-                out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
-                "backend plugin missing mandatory slot '{s}' (PluginAbiMismatch, plugin={s} version={s} kind={s} host_abi={d}; rebuild plugin or remove it)",
-                .{ missing_slot, id.name, id.version, @tagName(kind), QS_BACKEND_ABI_VERSION },
-            ) catch "backend plugin missing mandatory slot (PluginAbiMismatch)";
+            const msg = if (bad_addr != 0)
+                std.fmt.bufPrint(
+                    out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
+                    "backend plugin slot '{s}' failed acceptCode (PluginAbiMismatch, plugin={s} version={s} kind={s} addr=0x{x} image_base=0x{x} host_abi={d}; rebuild plugin or remove it)",
+                    .{ bad_slot, nm, ver, @tagName(kind), bad_addr, if (image_opt) |img| img.base else 0, QS_BACKEND_ABI_VERSION },
+                ) catch "backend plugin slot failed acceptCode (PluginAbiMismatch)"
+            else
+                std.fmt.bufPrint(
+                    out[0 .. MAX_DISCOVERY_DIAG_BYTES - 1],
+                    "backend plugin missing mandatory slot '{s}' (PluginAbiMismatch, plugin={s} version={s} kind={s} host_abi={d}; rebuild plugin or remove it)",
+                    .{ bad_slot, nm, ver, @tagName(kind), QS_BACKEND_ABI_VERSION },
+                ) catch "backend plugin missing mandatory slot (PluginAbiMismatch)";
             _ = sanitizeDiagInPlace(out, msg.len);
         }
         return Error.PluginAbiMismatch;
@@ -327,14 +421,48 @@ pub fn validatePluginVTable(
     return kind;
 }
 
-pub const QsBackendPluginInitFn = *const fn (*?*const QsBackendVTable, *u32) callconv(.c) c_int;
+/// Versioned C ABI entry-point symbol exported by every ABI-3 backend plugin.
+pub const INIT_SYMBOL_V3: [:0]const u8 = "qs_backend_plugin_init_v3";
+/// Legacy ABI-2 unversioned entry-point symbol: checked ONLY for presence (never cast or called)
+/// so pre-v3 plugins fail cleanly with `PluginAbiMismatch` instead of crashing on the old 2-arg ABI.
+const LEGACY_INIT_SYMBOL_V2: [:0]const u8 = "qs_backend_plugin_init";
 
-const NUM_KINDS = 4;
+/// Single authoritative C ABI declaration for `"qs_backend_plugin_init_v3"` (copy-out, §5.1 / §8.1).
+pub const QsBackendPluginInitFn = *const fn (?*QsBackendVTable, u32, ?*u32, ?*u32) callconv(.c) c_int;
+
+/// Single helper used by all four in-tree backend plugins to implement copy-out `qs_backend_plugin_init_v3`.
+pub fn copyOutPluginInit(
+    src: *const QsBackendVTable,
+    out_vt_opt: ?*QsBackendVTable,
+    out_cap: u32,
+    out_written_opt: ?*u32,
+    out_abi_version_opt: ?*u32,
+) callconv(.c) c_int {
+    const out_vt = out_vt_opt orelse return -1;
+    const out_written = out_written_opt orelse return -1;
+    const out_abi_version = out_abi_version_opt orelse return -1;
+    const needed: u32 = @sizeOf(QsBackendVTable);
+    out_abi_version.* = QS_BACKEND_ABI_VERSION;
+    out_written.* = needed;
+    if (out_cap < needed) return -1;
+    out_vt.* = src.*;
+    return 0;
+}
+
+pub const NUM_KINDS: usize = @typeInfo(BackendKind).@"enum".field_names.len;
+comptime {
+    const vals = @typeInfo(BackendKind).@"enum".field_values;
+    for (vals, 0..) |v, i| {
+        if (v != i) @compileError("BackendKind enum values must be dense 0..NUM_KINDS-1");
+    }
+}
 
 var g_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_discover_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_discovered: bool = false;
-var g_c_vtables: [NUM_KINDS]?*const QsBackendVTable = @splat(null);
+// Host-owned copies of accepted plugin vtables (B08: host never re-reads plugin memory after load).
+var g_c_vtables: [NUM_KINDS]QsBackendVTable = @splat(std.mem.zeroes(QsBackendVTable));
+var g_c_vtable_loaded: [NUM_KINDS]std.atomic.Value(bool) = @splat(.init(false));
 var g_dl_handles: [NUM_KINDS]?*anyopaque = @splat(null);
 var g_registered_vtables: [NUM_KINDS]?*const VTable = @splat(null);
 
@@ -413,24 +541,6 @@ pub fn lastLoadError() []const u8 {
     return tl_last_load_diag_buf[0..tl_last_load_diag_len];
 }
 
-fn pluginIdentity(c_vt_opt: ?*const QsBackendVTable) struct {
-    name: []const u8,
-    version: []const u8,
-    struct_size: ?u32,
-} {
-    const c_vt = c_vt_opt orelse return .{ .name = "<null>", .version = "<unknown>", .struct_size = null };
-    const header_min_size: u32 = @offsetOf(QsBackendVTable, "version") + @sizeOf(?[*:0]const u8);
-    const name = if (c_vt.struct_size >= header_min_size)
-        if (c_vt.name) |n| std.mem.span(n) else "<null>"
-    else
-        "<unknown>";
-    const version = if (c_vt.struct_size >= header_min_size)
-        if (c_vt.version) |v| std.mem.span(v) else "<null>"
-    else
-        "<unknown>";
-    return .{ .name = name, .version = version, .struct_size = c_vt.struct_size };
-}
-
 /// Copy a failure diagnostic into a threadlocal buffer so callers can keep the slice
 /// after releasing `g_mu` without racing a concurrent failure write.
 fn copyDiagToThreadlocal(f: *const LoadFailure) []const u8 {
@@ -507,12 +617,13 @@ fn bindDynamicVTableLocked(kind: BackendKind, c_vt: *const QsBackendVTable) *con
     return &g_dyn_vtables[idx];
 }
 
-/// Single commit point for registering a loaded backend plugin VTable under `g_mu`.
+/// Single commit point for registering a host-copied backend plugin VTable under `g_mu`.
 /// Supersedes any earlier failure record for `kind` atomically with publishing the VTable.
-fn commitLoadedVTableLocked(kind: BackendKind, c_vt: *const QsBackendVTable, handle: ?*anyopaque) void {
+fn commitLoadedVTableLocked(kind: BackendKind, c_vt_copy: *const QsBackendVTable, handle: ?*anyopaque) void {
     const idx = @backingInt(kind);
-    const dyn_vt = bindDynamicVTableLocked(kind, c_vt);
-    @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], c_vt, .release);
+    g_c_vtables[idx] = c_vt_copy.*;
+    const dyn_vt = bindDynamicVTableLocked(kind, &g_c_vtables[idx]);
+    g_c_vtable_loaded[idx].store(true, .release);
     g_registered_vtables[idx] = dyn_vt;
     if (handle) |h| g_dl_handles[idx] = h;
     clearKindFailureLocked(kind);
@@ -558,10 +669,20 @@ fn recordLoadFailure(kind: ?BackendKind, path: []const u8, err: Error) void {
 
 fn mapInitRc(rc: c_int) Error {
     return switch (rc) {
+        QS_BACKEND_INIT_ERR_NO_DEVICE => Error.NoMetalDevice,
         QS_BACKEND_INIT_ERR_CONFIG => Error.InvalidEnvValue,
         QS_BACKEND_INIT_ERR_DEVICE_INFO => Error.DeviceInfoFailed,
         QS_BACKEND_INIT_ERR_UNSUPPORTED => Error.UnsupportedOperation,
-        else => Error.NoMetalDevice,
+        else => blk: {
+            var pbuf: [160]u8 = undefined;
+            const msg = std.fmt.bufPrint(
+                &pbuf,
+                "backend plugin returned unknown init return code rc={d} (PluginAbiMismatch)",
+                .{rc},
+            ) catch "backend plugin returned unknown init return code (PluginAbiMismatch)";
+            _ = setLastLoadDiag(null, msg, "");
+            break :blk Error.PluginAbiMismatch;
+        },
     };
 }
 
@@ -599,8 +720,11 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
     const missing_err = if (comptime isOptionalHalSlot(row)) Error.UnsupportedOperation else Error.PluginAbiMismatch;
     const SlotFn = @FieldType(QsBackendVTable, row.c_name);
     const S = struct {
+        threadlocal var tl_plugin_last_err: [1024]u8 = @splat(0);
+
         inline fn cvt() ?*const QsBackendVTable {
-            return @atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire);
+            if (!g_c_vtable_loaded[idx].load(.acquire)) return null;
+            return &g_c_vtables[idx];
         }
         inline fn slotFn(c: *const QsBackendVTable) SlotFn {
             return @field(c, row.c_name);
@@ -613,25 +737,96 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
         fn callDeviceInitDefault(cfg: BackendConfig, out_info: *DeviceInfo) Error!*anyopaque {
             const c = try requireC();
             const f = slotFn(c) orelse return missing_err;
-            const c_cfg: QsBackendConfig = .{ .flags = cfg.flags };
+            const lang_ver: u32 = if (cfg.metal_language_version != 0)
+                cfg.metal_language_version
+            else if (kind == .metal)
+                if (qd_observe.observeDefault()) |host_obs| capability.metalLanguageVersion(host_obs) else 0
+            else
+                0;
+            const c_cfg: QsBackendConfig = .{
+                .flags = cfg.flags,
+                .metal_language_version = lang_ver,
+            };
             var ci: QsBackendDeviceInfo = .{};
             var raw: ?*anyopaque = null;
             const rc = f(&c_cfg, &ci, &raw);
             if (rc != QS_BACKEND_INIT_OK) return mapInitRc(rc);
-            out_info.* = .{
-                .backend = kind,
-                .name_buf = ci.name,
-                .name_len = std.mem.indexOfScalar(u8, &ci.name, 0) orelse ci.name.len,
-                .max_buffer_bytes = ci.max_buffer_bytes,
-                .recommended_working_set_bytes = ci.recommended_working_set_bytes,
-                .shared_mem_per_block_bytes = ci.shared_mem_per_block_bytes,
-                .max_threads_per_block = ci.max_threads_per_block,
-                .warp_size = ci.warp_size,
-                .api_version = ci.api_version,
-                .has_unified_memory = ci.has_unified_memory != 0,
-                .matrix_accel = std.enums.fromInt(hal.MatrixAccel, ci.matrix_accel) orelse .none,
+            // §8.1: OK with a null device handle is an ABI violation (never silently report NoMetalDevice).
+            const dev_handle = raw orelse {
+                _ = setLastLoadDiag(kind, "backend plugin device_init_default returned OK with null handle (PluginAbiMismatch)", "");
+                return Error.PluginAbiMismatch;
             };
-            return raw orelse Error.NoMetalDevice;
+            if (kind == .metal) {
+                // NAX-eligibility D6 / N5: Metal plugins report raw hardware/OS observation facts;
+                // the host derives `api_version`, `matrix_accel`, and `resource_limit` via
+                // `capability.zig`, ignoring plugin-side derived answers.
+                var obs: qd_observe.QdObservation = .{
+                    .name = ci.name,
+                    .arch_name = ci.arch_name,
+                    .max_buffer_length = ci.max_buffer_bytes,
+                    .recommended_working_set_size = ci.recommended_working_set_bytes,
+                    .memory_size_bytes = ci.memory_size_bytes,
+                    .max_threadgroup_memory_length = ci.shared_mem_per_block_bytes,
+                    .max_threads_per_threadgroup = ci.max_threads_per_block,
+                    .iogpu_resource_limit = ci.iogpu_resource_limit,
+                    .gpu_cores = ci.gpu_core_count,
+                    .os_major = ci.os_major,
+                    .os_minor = ci.os_minor,
+                    .os_patch = ci.os_patch,
+                    .has_unified_memory = ci.has_unified_memory,
+                    .supports_apple7 = ci.supports_apple7,
+                    .supports_apple8 = ci.supports_apple8,
+                    .supports_apple9 = ci.supports_apple9,
+                    .supports_apple10 = ci.supports_apple10,
+                    .supports_metal3 = ci.supports_metal3,
+                    .supports_residency_sets = ci.supports_residency_sets,
+                    .os_at_least_macos_15 = ci.os_at_least_macos_15,
+                    .os_at_least_macos_26 = ci.os_at_least_macos_26,
+                    .os_at_least_macos_26_2 = ci.os_at_least_macos_26_2,
+                    .os_at_least_macos_27 = ci.os_at_least_macos_27,
+                };
+                obs.name[obs.name.len - 1] = 0;
+                obs.arch_name[obs.arch_name.len - 1] = 0;
+                const info = DeviceInfo.fromMetalObservation(obs);
+                // When the host computed `lang_ver` from its own observation (`cfg.metal_language_version == 0`),
+                // verify the plugin's reported raw observation derives the same Metal language version.
+                if (cfg.metal_language_version == 0 and lang_ver != 0 and info.api_version != lang_ver) {
+                    if (c.device_release) |rel| rel(dev_handle);
+                    var pbuf: [256]u8 = undefined;
+                    const msg = std.fmt.bufPrint(
+                        &pbuf,
+                        "backend plugin Metal language version mismatch (PluginAbiMismatch, host_lang_ver=0x{x} plugin_api_version=0x{x})",
+                        .{ lang_ver, info.api_version },
+                    ) catch "backend plugin Metal language version mismatch (PluginAbiMismatch)";
+                    _ = setLastLoadDiag(kind, msg, "");
+                    return Error.PluginAbiMismatch;
+                }
+                out_info.* = info;
+            } else {
+                const decoded_accel = std.enums.fromInt(hal.MatrixAccel, ci.matrix_accel) orelse {
+                    if (c.device_release) |rel| rel(dev_handle);
+                    return Error.PluginAbiMismatch;
+                };
+                out_info.* = .{
+                    .backend = kind,
+                    .name_buf = ci.name,
+                    .name_len = std.mem.indexOfScalar(u8, &ci.name, 0) orelse ci.name.len,
+                    .arch_name_buf = ci.arch_name,
+                    .arch_name_len = std.mem.indexOfScalar(u8, &ci.arch_name, 0) orelse ci.arch_name.len,
+                    .max_buffer_bytes = ci.max_buffer_bytes,
+                    .recommended_working_set_bytes = ci.recommended_working_set_bytes,
+                    .memory_size_bytes = ci.memory_size_bytes,
+                    .shared_mem_per_block_bytes = ci.shared_mem_per_block_bytes,
+                    .max_threads_per_block = ci.max_threads_per_block,
+                    .warp_size = ci.warp_size,
+                    .api_version = ci.api_version,
+                    .resource_limit = ci.iogpu_resource_limit,
+                    .gpu_core_count = ci.gpu_core_count,
+                    .has_unified_memory = ci.has_unified_memory != 0,
+                    .matrix_accel = decoded_accel,
+                };
+            }
+            return dev_handle;
         }
         fn callVoid1(a: *anyopaque) void {
             if (cvt()) |c| if (slotFn(c)) |f| f(a);
@@ -660,11 +855,27 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
             const f = slotFn(c) orelse return missing_err;
             var rb: QsBackendRawBuffer = .{};
             if (f(dev, len, @backingInt(domain), &rb) != 0) return Error.BufferAllocFailed;
+            const raw = rb.raw orelse return Error.PluginAbiMismatch;
+            errdefer if (c.buffer_release) |rel| rel(raw);
+
+            // B13: validate returned domain enum, exact length, host_ptr nullness, and alignment.
+            const decoded_domain = std.enums.fromInt(MemoryDomain, rb.domain) orelse return Error.PluginAbiMismatch;
+            const expected_len: usize = if (len == 0 and kind == .metal) types.MIN_METAL_BUFFER_LEN else len;
+            try plugin_boundary.acceptLen(expected_len, rb.len);
+            if (decoded_domain == .device_local) {
+                if (rb.host_ptr != null) return Error.PluginAbiMismatch;
+            } else {
+                const hp = rb.host_ptr orelse return Error.PluginAbiMismatch;
+                const hp_addr = @intFromPtr(hp);
+                if (hp_addr < std.heap.pageSize() or !std.mem.isAligned(hp_addr, @alignOf(u64))) {
+                    return Error.PluginAbiMismatch;
+                }
+            }
             return .{
-                .raw = rb.raw orelse return Error.BufferAllocFailed,
+                .raw = raw,
                 .host_ptr = rb.host_ptr,
                 .len = rb.len,
-                .domain = std.enums.fromInt(MemoryDomain, rb.domain) orelse domain,
+                .domain = decoded_domain,
             };
         }
         fn callBufferWrap(dev: *anyopaque, ptr: *anyopaque, len: usize) Error!*anyopaque {
@@ -679,15 +890,15 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
             const f = slotFn(c) orelse return null;
             return f(buf);
         }
-        fn callCopyH2D(s: *anyopaque, dst_buf: *anyopaque, dst_off: usize, src: []const u8) Error!void {
+        fn callCopyH2D(s: *anyopaque, dst_buf: *anyopaque, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usize, src: []const u8) Error!void {
             const c = try requireC();
             const f = slotFn(c) orelse return missing_err;
-            if (f(s, dst_buf, dst_off, src.ptr, src.len) != 0) return Error.CommandBufferExecutionFailed;
+            if (f(s, dst_buf, dst_host_ptr, dst_len, dst_off, src.ptr, src.len) != 0) return Error.CommandBufferExecutionFailed;
         }
-        fn callCopyD2H(s: *anyopaque, dst: []u8, src_buf: *anyopaque, src_off: usize) Error!void {
+        fn callCopyD2H(s: *anyopaque, dst: []u8, src_buf: *anyopaque, src_host_ptr: ?[*]const u8, src_len: usize, src_off: usize) Error!void {
             const c = try requireC();
             const f = slotFn(c) orelse return missing_err;
-            if (f(s, dst.ptr, dst.len, src_buf, src_off) != 0) return Error.CommandBufferExecutionFailed;
+            if (f(s, dst.ptr, dst.len, src_buf, src_host_ptr, src_len, src_off) != 0) return Error.CommandBufferExecutionFailed;
         }
         fn callKernelCompile(dev: *anyopaque, lang: KernelLanguage, src: []const u8, fn_z: [:0]const u8, mm: MathMode) Error!CompiledKernel {
             const c = try requireC();
@@ -702,6 +913,22 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
                 .warp_size = ck.warp_size,
                 // ABI v2 QsBackendCompiledKernel does not carry static threadgroup memory length;
                 // set explicitly to null so occupancy-floor gates fail closed.
+                .static_tg_memory_bytes = null,
+            };
+        }
+        fn callKernelCompileFc(dev: *anyopaque, lang: KernelLanguage, src: []const u8, fn_z: [:0]const u8, mm: MathMode, fc: *const hal.FnConstants) Error!CompiledKernel {
+            const c = try requireC();
+            const f = slotFn(c) orelse return missing_err;
+            const cs = fc.slice();
+            var ck: QsBackendCompiledKernel = .{};
+            const raw: ?[*]const QsBackendFnConstant = if (cs.len == 0) null else @ptrCast(cs.ptr);
+            if (f(dev, @backingInt(lang), src.ptr, src.len, fn_z.ptr, @backingInt(mm), raw, @intCast(cs.len), &ck) != 0) {
+                return Error.PipelineCompileFailed;
+            }
+            return .{
+                .raw = ck.raw orelse return Error.PipelineCompileFailed,
+                .max_threads_per_block = ck.max_threads_per_block,
+                .warp_size = ck.warp_size,
                 .static_tg_memory_bytes = null,
             };
         }
@@ -731,7 +958,7 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
         fn callEncSetBuffers(enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) Error!void {
             const c = try requireC();
             const f = slotFn(c) orelse return missing_err;
-            return mapReplayRc(f(enc, bufs, offsets, start_slot, count));
+            return mapReplayRc(f(enc, @ptrCast(bufs), offsets, start_slot, count));
         }
         fn callEncReplayBatch(
             enc: *anyopaque,
@@ -789,7 +1016,12 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
         fn callLastError() []const u8 {
             if (cvt()) |c| {
                 if (slotFn(c)) |f| {
-                    return if (f()) |p| std.mem.span(p) else "";
+                    tl_plugin_last_err = @splat(0);
+                    const written = f(&tl_plugin_last_err, tl_plugin_last_err.len);
+                    const clamped = @min(written, tl_plugin_last_err.len - 1);
+                    tl_plugin_last_err[clamped] = 0;
+                    const nul = std.mem.indexOfScalar(u8, tl_plugin_last_err[0..clamped], 0) orelse clamped;
+                    return tl_plugin_last_err[0..nul];
                 }
             }
             if (kindFailureDiag(idx)) |d| return d;
@@ -808,6 +1040,7 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
         .copy_h2d => S.callCopyH2D,
         .copy_d2h => S.callCopyD2H,
         .kernel_compile => S.callKernelCompile,
+        .kernel_compile_fc => S.callKernelCompileFc,
         .event_value => S.callEventValue,
         .event_signal_cpu => S.callEventSignalCpu,
         .cmd_begin => S.callCmdBegin,
@@ -854,35 +1087,58 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
     else
         raw_field;
     const S = struct {
-        threadlocal var err_buf: [1024]u8 = @splat(0);
-
         fn callDeviceInitDefault(cfg_opt: ?*const QsBackendConfig, out_info_opt: ?*QsBackendDeviceInfo, out_dev_opt: ?*?*anyopaque) callconv(.c) c_int {
             const c_cfg = cfg_opt orelse return QS_BACKEND_INIT_ERR_CONFIG;
             const out_info = out_info_opt orelse return QS_BACKEND_INIT_ERR_DEVICE_INFO;
             const out_dev = out_dev_opt orelse return QS_BACKEND_INIT_ERR_NO_DEVICE;
             var di: DeviceInfo = .{};
-            const raw = hal_fn(.{ .flags = c_cfg.flags }, &di) catch |err| return mapInitErr(err);
+            const raw = hal_fn(.{
+                .flags = c_cfg.flags,
+                .metal_language_version = c_cfg.metal_language_version,
+            }, &di) catch |err| return mapInitErr(err);
             var safe_name = di.name_buf;
             safe_name[safe_name.len - 1] = 0;
+            var safe_arch = di.arch_name_buf;
+            safe_arch[safe_arch.len - 1] = 0;
+            const obs = di.observation;
             out_info.* = .{
                 .backend = @backingInt(vt.kind),
                 .name = safe_name,
+                .arch_name = safe_arch,
                 .max_buffer_bytes = di.max_buffer_bytes,
                 .recommended_working_set_bytes = di.recommended_working_set_bytes,
+                .memory_size_bytes = di.memory_size_bytes,
                 .shared_mem_per_block_bytes = di.shared_mem_per_block_bytes,
                 .max_threads_per_block = di.max_threads_per_block,
                 .warp_size = di.warp_size,
                 .api_version = di.api_version,
+                .iogpu_resource_limit = if (vt.kind == .metal) obs.iogpu_resource_limit else di.resource_limit,
+                .gpu_core_count = di.gpu_core_count,
+                .os_major = obs.os_major,
+                .os_minor = obs.os_minor,
+                .os_patch = obs.os_patch,
                 .has_unified_memory = if (di.has_unified_memory) 1 else 0,
                 .matrix_accel = @backingInt(di.matrix_accel),
+                .supports_apple7 = obs.supports_apple7,
+                .supports_apple8 = obs.supports_apple8,
+                .supports_apple9 = obs.supports_apple9,
+                .supports_apple10 = obs.supports_apple10,
+                .supports_metal3 = obs.supports_metal3,
+                .supports_residency_sets = obs.supports_residency_sets,
+                .os_at_least_macos_15 = obs.os_at_least_macos_15,
+                .os_at_least_macos_26 = obs.os_at_least_macos_26,
+                .os_at_least_macos_26_2 = obs.os_at_least_macos_26_2,
+                .os_at_least_macos_27 = obs.os_at_least_macos_27,
             };
             out_dev.* = raw;
             return QS_BACKEND_INIT_OK;
         }
-        fn callVoid1(a: *anyopaque) callconv(.c) void {
+        fn callVoid1(a_opt: ?*anyopaque) callconv(.c) void {
+            const a = a_opt orelse return;
             hal_fn(a);
         }
-        fn callDeviceArchName(d: *anyopaque, out_buf_opt: ?[*]u8, cap: usize) callconv(.c) c_int {
+        fn callDeviceArchName(d_opt: ?*anyopaque, out_buf_opt: ?[*]u8, cap: usize) callconv(.c) c_int {
+            const d = d_opt orelse return -1;
             const out_buf = out_buf_opt orelse return -1;
             if (cap == 0) return -1;
             const s = hal_fn(d, out_buf[0..cap]);
@@ -897,43 +1153,54 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             out_buf[n] = 0;
             return @intCast(@min(n, @as(usize, std.math.maxInt(c_int))));
         }
-        fn callCreateHandle(parent: *anyopaque, out_h_opt: ?*?*anyopaque) callconv(.c) c_int {
+        fn callCreateHandle(parent_opt: ?*anyopaque, out_h_opt: ?*?*anyopaque) callconv(.c) c_int {
+            const parent = parent_opt orelse return -1;
             const out_h = out_h_opt orelse return -1;
             out_h.* = hal_fn(parent) catch return -1;
             return 0;
         }
-        fn callVoid2(a: *anyopaque, b: *anyopaque) callconv(.c) void {
+        fn callVoid2(a_opt: ?*anyopaque, b_opt: ?*anyopaque) callconv(.c) void {
+            const a = a_opt orelse return;
+            const b = b_opt orelse return;
             hal_fn(a, b);
         }
-        fn callBufferAlloc(d: *anyopaque, len: usize, dom: u8, out_b_opt: ?*QsBackendRawBuffer) callconv(.c) c_int {
+        fn callBufferAlloc(d_opt: ?*anyopaque, len: usize, dom: u8, out_b_opt: ?*QsBackendRawBuffer) callconv(.c) c_int {
+            const d = d_opt orelse return -1;
             const out_b = out_b_opt orelse return -1;
             const md = std.enums.fromInt(MemoryDomain, dom) orelse return -1;
             const rb = hal_fn(d, len, md) catch return -1;
             out_b.* = .{ .raw = rb.raw, .host_ptr = rb.host_ptr, .len = rb.len, .domain = @backingInt(rb.domain) };
             return 0;
         }
-        fn callBufferWrap(d: *anyopaque, ptr_opt: ?*anyopaque, len: usize, out_b_opt: ?*?*anyopaque) callconv(.c) c_int {
+        fn callBufferWrap(d_opt: ?*anyopaque, ptr_opt: ?*anyopaque, len: usize, out_b_opt: ?*?*anyopaque) callconv(.c) c_int {
+            const d = d_opt orelse return -1;
             const ptr = ptr_opt orelse return -1;
             const out_b = out_b_opt orelse return -1;
             out_b.* = hal_fn(d, ptr, len) catch return -1;
             return 0;
         }
-        fn callBufferRetain(b: *anyopaque) callconv(.c) ?*anyopaque {
+        fn callBufferRetain(b_opt: ?*anyopaque) callconv(.c) ?*anyopaque {
+            const b = b_opt orelse return null;
             return hal_fn(b);
         }
-        fn callCopyH2D(s: *anyopaque, dst: *anyopaque, off: usize, src_opt: ?[*]const u8, len: usize) callconv(.c) c_int {
+        fn callCopyH2D(s_opt: ?*anyopaque, dst_opt: ?*anyopaque, dst_host_ptr: ?[*]u8, dst_len: usize, off: usize, src_opt: ?[*]const u8, len: usize) callconv(.c) c_int {
             if (len == 0) return 0;
-            const src = src_opt orelse return -1;
-            hal_fn(s, dst, off, src[0..len]) catch return -1;
-            return 0;
-        }
-        fn callCopyD2H(s: *anyopaque, dst_opt: ?[*]u8, len: usize, src: *anyopaque, off: usize) callconv(.c) c_int {
-            if (len == 0) return 0;
+            const s = s_opt orelse return -1;
             const dst = dst_opt orelse return -1;
-            hal_fn(s, dst[0..len], src, off) catch return -1;
+            const src = src_opt orelse return -1;
+            hal_fn(s, dst, dst_host_ptr, dst_len, off, src[0..len]) catch return -1;
             return 0;
         }
-        fn callKernelCompile(d: *anyopaque, lang_u: u8, src_opt: ?[*]const u8, src_len: usize, fn_z_opt: ?[*:0]const u8, mm_i: i32, out_k_opt: ?*QsBackendCompiledKernel) callconv(.c) c_int {
+        fn callCopyD2H(s_opt: ?*anyopaque, dst_opt: ?[*]u8, len: usize, src_opt: ?*anyopaque, src_host_ptr: ?[*]const u8, src_len: usize, off: usize) callconv(.c) c_int {
+            if (len == 0) return 0;
+            const s = s_opt orelse return -1;
+            const src = src_opt orelse return -1;
+            const dst = dst_opt orelse return -1;
+            hal_fn(s, dst[0..len], src, src_host_ptr, src_len, off) catch return -1;
+            return 0;
+        }
+        fn callKernelCompile(d_opt: ?*anyopaque, lang_u: u8, src_opt: ?[*]const u8, src_len: usize, fn_z_opt: ?[*:0]const u8, mm_i: i32, out_k_opt: ?*QsBackendCompiledKernel) callconv(.c) c_int {
+            const d = d_opt orelse return -1;
             const fn_z = fn_z_opt orelse return -1;
             const out_k = out_k_opt orelse return -1;
             const src_slice: []const u8 = if (src_len == 0)
@@ -946,25 +1213,54 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             out_k.* = .{ .raw = ck.raw, .max_threads_per_block = ck.max_threads_per_block, .warp_size = ck.warp_size };
             return 0;
         }
-        fn callEventValue(e: *anyopaque) callconv(.c) u64 {
+        fn callKernelCompileFc(d_opt: ?*anyopaque, lang_u: u8, src_opt: ?[*]const u8, src_len: usize, fn_z_opt: ?[*:0]const u8, mm_i: i32, cs_opt: ?[*]const QsBackendFnConstant, n_cs: u32, out_k_opt: ?*QsBackendCompiledKernel) callconv(.c) c_int {
+            const d = d_opt orelse return -1;
+            const fn_z = fn_z_opt orelse return -1;
+            const out_k = out_k_opt orelse return -1;
+            const src_slice: []const u8 = if (src_len == 0)
+                ""
+            else
+                (src_opt orelse return -1)[0..src_len];
+            const lang = std.enums.fromInt(KernelLanguage, lang_u) orelse return -1;
+            const mm = std.enums.fromInt(MathMode, mm_i) orelse return -1;
+            const cs = cs_opt orelse return -1;
+            if (n_cs == 0) return -1;
+            var fc: hal.FnConstants = .{};
+            for (cs[0..n_cs]) |c| {
+                const c_kind = std.enums.fromInt(hal.FnConstantKind, c.kind) orelse return -1;
+                fc.put(.{ .index = c.index, .kind = c_kind, .value = c.value }) catch return -1;
+            }
+            const ck = hal_fn(d, lang, src_slice, std.mem.span(fn_z), mm, &fc) catch return -1;
+            out_k.* = .{ .raw = ck.raw, .max_threads_per_block = ck.max_threads_per_block, .warp_size = ck.warp_size };
+            return 0;
+        }
+        fn callEventValue(e_opt: ?*anyopaque) callconv(.c) u64 {
+            const e = e_opt orelse return 0;
             return hal_fn(e);
         }
-        fn callEventSignalCpu(e: *anyopaque, v: u64) callconv(.c) void {
+        fn callEventSignalCpu(e_opt: ?*anyopaque, v: u64) callconv(.c) void {
+            const e = e_opt orelse return;
             hal_fn(e, v);
         }
-        fn callCmdBegin(s: *anyopaque, unret: c_int, out_c_opt: ?*?*anyopaque) callconv(.c) c_int {
+        fn callCmdBegin(s_opt: ?*anyopaque, unret: c_int, out_c_opt: ?*?*anyopaque) callconv(.c) c_int {
+            const s = s_opt orelse return -1;
             const out_c = out_c_opt orelse return -1;
             out_c.* = hal_fn(s, unret != 0) catch return -1;
             return 0;
         }
-        fn callCmdEventOp(c: *anyopaque, e: *anyopaque, v: u64) callconv(.c) c_int {
+        fn callCmdEventOp(c_opt: ?*anyopaque, e_opt: ?*anyopaque, v: u64) callconv(.c) c_int {
+            const c = c_opt orelse return -1;
+            const e = e_opt orelse return -1;
             hal_fn(c, e, v) catch return -1;
             return 0;
         }
-        fn callEncSetBuffer(e: *anyopaque, b: *anyopaque, off: usize, slot: u32) callconv(.c) void {
+        fn callEncSetBuffer(e_opt: ?*anyopaque, b_opt: ?*anyopaque, off: usize, slot: u32) callconv(.c) void {
+            const e = e_opt orelse return;
+            const b = b_opt orelse return;
             hal_fn(e, b, off, slot);
         }
-        fn callEncSetBuffers(e: *anyopaque, bufs_opt: ?[*]const *anyopaque, offs_opt: ?[*]const usize, start_slot: u32, count: u32) callconv(.c) c_int {
+        fn callEncSetBuffers(e_opt: ?*anyopaque, bufs_opt: ?[*]const ?*anyopaque, offs_opt: ?[*]const usize, start_slot: u32, count: u32) callconv(.c) c_int {
+            const e = e_opt orelse return QS_BACKEND_RC_BAD_ARG;
             if (count == 0) {
                 var empty_bufs: [1]*anyopaque = undefined;
                 var empty_offs: [1]usize = undefined;
@@ -973,11 +1269,14 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             }
             const bufs = bufs_opt orelse return QS_BACKEND_RC_BAD_ARG;
             const offs = offs_opt orelse return QS_BACKEND_RC_BAD_ARG;
-            hal_fn(e, bufs, offs, start_slot, count) catch |err| return mapReplayErr(err);
+            for (bufs[0..count]) |b_opt| {
+                if (b_opt == null) return QS_BACKEND_RC_BAD_ARG;
+            }
+            hal_fn(e, @ptrCast(bufs), offs, start_slot, count) catch |err| return mapReplayErr(err);
             return QS_BACKEND_RC_OK;
         }
         fn callEncReplayBatch(
-            e: *anyopaque,
+            e_opt: ?*anyopaque,
             cmds_opt: ?[*]const ReplayCmd,
             n_cmds: u32,
             binds_opt: ?[*]const ReplayBind,
@@ -988,6 +1287,7 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             n_patches: u32,
             barrier_mode: u8,
         ) callconv(.c) c_int {
+            const e = e_opt orelse return QS_BACKEND_RC_BAD_ARG;
             if (barrier_mode > QS_BACKEND_BARRIER_ALL) return QS_BACKEND_RC_BAD_SHAPE;
             if (n_cmds == 0) return QS_BACKEND_RC_OK;
             const cmds = cmds_opt orelse return QS_BACKEND_RC_BAD_ARG;
@@ -999,37 +1299,48 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
             hal_fn(e, cmds, n_cmds, binds, n_binds, bytes_pool, bytes_pool_len, patches, n_patches, barrier_mode) catch |err| return mapReplayErr(err);
             return QS_BACKEND_RC_OK;
         }
-        fn callEncSetBytes(e: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) callconv(.c) void {
+        fn callEncSetBytes(e_opt: ?*anyopaque, ptr_opt: ?*const anyopaque, len: usize, slot: u32) callconv(.c) void {
+            const e = e_opt orelse return;
+            const ptr = ptr_opt orelse return;
             hal_fn(e, ptr, len, slot);
         }
-        fn callEncSetSharedMem(e: *anyopaque, len: usize, slot: u32) callconv(.c) void {
+        fn callEncSetSharedMem(e_opt: ?*anyopaque, len: usize, slot: u32) callconv(.c) void {
+            const e = e_opt orelse return;
             hal_fn(e, len, slot);
         }
-        fn callEncLaunch(e: *anyopaque, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32) callconv(.c) void {
+        fn callEncLaunch(e_opt: ?*anyopaque, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32) callconv(.c) void {
+            const e = e_opt orelse return;
             hal_fn(e, .{ gx, gy, gz }, .{ bx, by, bz });
         }
-        fn callCmdAddCompletedHandler(c: *anyopaque, fn_ptr_opt: ?CmdCompletedFn, ctx: ?*anyopaque) callconv(.c) c_int {
+        fn callCmdAddCompletedHandler(c_opt: ?*anyopaque, fn_ptr_opt: ?CmdCompletedFn, ctx: ?*anyopaque) callconv(.c) c_int {
+            const c = c_opt orelse return -1;
             const fn_ptr = fn_ptr_opt orelse return -1;
             hal_fn(c, fn_ptr, ctx) catch return -1;
             return 0;
         }
-        fn callCmdCommitAsync(c: *anyopaque) callconv(.c) c_int {
+        fn callCmdCommitAsync(c_opt: ?*anyopaque) callconv(.c) c_int {
+            const c = c_opt orelse return -1;
             hal_fn(c) catch return -1;
             return 0;
         }
-        fn callCmdTiming(c: *anyopaque, out_t_opt: ?*QsBackendTiming) callconv(.c) c_int {
+        fn callCmdTiming(c_opt: ?*anyopaque, out_t_opt: ?*QsBackendTiming) callconv(.c) c_int {
+            const c = c_opt orelse return -1;
             const t = hal_fn(c) catch return -1;
             if (out_t_opt) |out_t| {
                 out_t.* = .{ .start_s = t.start_s, .end_s = t.end_s };
             }
             return 0;
         }
-        fn callLastError() callconv(.c) ?[*:0]const u8 {
+        fn callLastError(buf_opt: ?[*]u8, cap: usize) callconv(.c) usize {
             const msg = hal_fn();
-            const n = @min(msg.len, err_buf.len - 1);
-            @memcpy(err_buf[0..n], msg[0..n]);
-            err_buf[n] = 0;
-            return @ptrCast(&err_buf);
+            if (buf_opt) |buf| {
+                if (cap > 0) {
+                    const n = @min(msg.len, cap - 1);
+                    if (n > 0) @memcpy(buf[0..n], msg[0..n]);
+                    buf[n] = 0;
+                }
+            }
+            return msg.len;
         }
     };
     return switch (row.shape) {
@@ -1044,6 +1355,7 @@ fn expSlotAdapter(comptime vt: *const VTable, comptime row: SlotMapping) @FieldT
         .copy_h2d => S.callCopyH2D,
         .copy_d2h => S.callCopyD2H,
         .kernel_compile => S.callKernelCompile,
+        .kernel_compile_fc => S.callKernelCompileFc,
         .event_value => S.callEventValue,
         .event_signal_cpu => S.callEventSignalCpu,
         .cmd_begin => S.callCmdBegin,
@@ -1072,8 +1384,19 @@ pub fn exportZigVTable(
     var out: QsBackendVTable = undefined;
     out.struct_size = @sizeOf(QsBackendVTable);
     out.kind = @backingInt(vt.kind);
-    out.name = hal.catalog.byKind(vt.kind.toCatalogKind()).lib_name.ptr;
-    out.version = pkg_version.ptr;
+    const lib_name = comptime hal.catalog.byKind(vt.kind.toCatalogKind()).lib_name;
+    comptime {
+        if (lib_name.len >= @typeInfo(@FieldType(QsBackendVTable, "name")).array.len) {
+            @compileError("backend lib_name exceeds QsBackendVTable.name[64]");
+        }
+        if (pkg_version.len >= @typeInfo(@FieldType(QsBackendVTable, "version")).array.len) {
+            @compileError("backend version exceeds QsBackendVTable.version[32]");
+        }
+    }
+    out.name = @splat(0);
+    @memcpy(out.name[0..lib_name.len], lib_name);
+    out.version = @splat(0);
+    @memcpy(out.version[0..pkg_version.len], pkg_version);
     inline for (SLOT_MAP) |row| {
         @field(out, row.c_name) = expSlotAdapter(vt, row);
     }
@@ -1166,52 +1489,60 @@ pub fn inferBackendKindFromPath(path: []const u8) ?BackendKind {
 }
 
 /// Dynamically load a backend extension shared library (`.dylib` / `.so`) exporting
-/// `qs_backend_plugin_init` and register its `QsBackendVTable` into the active registry.
+/// `qs_backend_plugin_init_v3` and register its host-copied `QsBackendVTable` into the active registry.
 ///
-/// Trust & symbol contract (#816): backend plugins are trusted native code loaded via
-/// `dlopen`/`dlsym`. The exported `qs_backend_plugin_init` symbol MUST be a function
-/// matching `QsBackendPluginInitFn` (never a data symbol, because POSIX `dlsym` cannot
-/// portably distinguish data symbols from code symbols).
-///
-/// Validates ABI version, `*out_vt` non-null/alignment/non-page-zero, `struct_size`,
-/// backend kind, and every mandatory `SLOT_MAP` entry for the plugin's kind (including
-/// all-or-none residency slots) before registering.
+/// Plugin boundary contract (#896):
+/// 1. Opens and pins image base via `plugin_boundary.open(path_z)`.
+/// 2. Looks up ONLY `qs_backend_plugin_init_v3`. If absent but legacy `qs_backend_plugin_init` is
+///    present, refuses immediately with `PluginAbiMismatch` without ever calling the legacy symbol.
+/// 3. Validates `qs_backend_plugin_init_v3` via `plugin_boundary.acceptCode` BEFORE calling (B01).
+/// 4. Invokes copy-out `qs_backend_plugin_init_v3(&vt_copy, sizeof, &written, &abi_ver)` into a zeroed
+///    host buffer so the host never reads plugin-owned vtable or string pointers (B03/B05/B06/B08/B15).
+/// 5. Validates `written`, `abi_ver`, `struct_size`, inline NUL-terminated `name`/`version`, fallible
+///    `kind` enum, mandatory slots, and `plugin_boundary.acceptCode` on every non-null function slot (B09).
 pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     clearLastLoadDiag();
-    fsopen.checkLoadable(std.heap.c_allocator, path_z, .{
-        .source = .typed,
-        .max_bytes = std.math.maxInt(usize),
-    }) catch return Error.PluginLoadFailed;
-
-    const handle = std.c.dlopen(path_z.ptr, if (comptime builtin.os.tag == .linux) .{ .LAZY = true } else .{ .LAZY = true, .LOCAL = true }) orelse {
-        return Error.PluginLoadFailed;
-    };
-    const sym = std.c.dlsym(handle, "qs_backend_plugin_init") orelse {
-        _ = std.c.dlclose(handle);
-        return Error.PluginLoadFailed;
-    };
-    // Receive `*out_vt` as an untyped pointer so a malformed plugin writing an unaligned
-    // or page-zero address cannot trip `@alignCast` UB before we validate it (#816).
-    comptime {
-        std.debug.assert(@sizeOf(?*const anyopaque) == @sizeOf(?*const QsBackendVTable));
-        std.debug.assert(@alignOf(?*const anyopaque) == @alignOf(?*const QsBackendVTable));
-    }
-    const RawPluginInitFn = *const fn (out_vt: *?*const anyopaque, out_abi_version: *u32) callconv(.c) c_int;
-    const init_fn: RawPluginInitFn = @ptrCast(@alignCast(sym));
-    var c_vt_raw: ?*const anyopaque = null;
-    var abi_ver: u32 = 0;
-    const init_rc = init_fn(&c_vt_raw, &abi_ver);
-    const host_size: u32 = @sizeOf(QsBackendVTable);
     const expected_kind = tl_expected_kind;
     const inferred_kind = inferBackendKindFromPath(path_z);
-
-    // Never `dlclose` after `qs_backend_plugin_init` has run (process-lifetime residency invariant).
-    // Never dereference `c_vt_raw` before verifying `init_rc == 0`,
-    // `abi_ver == QS_BACKEND_ABI_VERSION`, and non-null/aligned/non-page-zero pointer:
-    // an older/newer ABI or failed init may not share our `QsBackendVTable` header layout,
-    // and reading `c_vt.kind` before ABI verification could misclassify the failure (#776, #816).
     const pre_abi_kind = expected_kind orelse inferred_kind;
 
+    const image = plugin_boundary.open(path_z) catch return Error.PluginLoadFailed;
+    const sym = plugin_boundary.lookupSymbol(image, INIT_SYMBOL_V3) orelse {
+        // Presence check only: never cast or call the legacy 2-arg ABI-2 init symbol.
+        const has_legacy = plugin_boundary.lookupSymbol(image, LEGACY_INIT_SYMBOL_V2) != null;
+        plugin_boundary.closeUnused(image);
+        if (has_legacy) {
+            _ = setLastLoadDiag(
+                pre_abi_kind,
+                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 3 (PluginAbiMismatch): ",
+                path_z,
+            );
+            return Error.PluginAbiMismatch;
+        }
+        return Error.PluginLoadFailed;
+    };
+    // B01: verify `qs_backend_plugin_init_v3` is executable code inside THIS opened image (never a
+    // dependent library or data symbol) strictly BEFORE calling it.
+    if (!plugin_boundary.acceptCode(image, @intFromPtr(sym))) {
+        plugin_boundary.closeUnused(image);
+        var pbuf: [320]u8 = undefined;
+        const prefix = std.fmt.bufPrint(
+            &pbuf,
+            "backend plugin init symbol failed acceptCode (PluginAbiMismatch, addr=0x{x} image_base=0x{x} host_abi={d}; rebuild plugin or remove it): ",
+            .{ @intFromPtr(sym), image.base, QS_BACKEND_ABI_VERSION },
+        ) catch "backend plugin init symbol failed acceptCode (PluginAbiMismatch): ";
+        _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
+        return Error.PluginAbiMismatch;
+    }
+
+    const init_fn: QsBackendPluginInitFn = @ptrCast(@alignCast(sym));
+    const host_size: u32 = @sizeOf(QsBackendVTable);
+    var vt_copy: QsBackendVTable = std.mem.zeroes(QsBackendVTable);
+    var written: u32 = 0;
+    var abi_ver: u32 = 0;
+    const init_rc = init_fn(&vt_copy, host_size, &written, &abi_ver);
+
+    // Never `dlclose` after `qs_backend_plugin_init_v3` has run (process-lifetime residency invariant).
     if (init_rc != 0) {
         var pbuf: [320]u8 = undefined;
         const prefix = std.fmt.bufPrint(
@@ -1232,40 +1563,23 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
         _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
     }
-    const vt_raw = c_vt_raw orelse {
+    plugin_boundary.acceptStruct(QsBackendVTable, written, abi_ver, QS_BACKEND_ABI_VERSION) catch {
         var pbuf: [320]u8 = undefined;
         const prefix = std.fmt.bufPrint(
             &pbuf,
-            "backend plugin returned null vtable (PluginAbiMismatch, plugin_abi={d} host_abi={d} host_size={d}; rebuild plugin or remove it): ",
-            .{ abi_ver, QS_BACKEND_ABI_VERSION, host_size },
-        ) catch "backend plugin returned null vtable (PluginAbiMismatch): ";
+            "backend plugin written size mismatch (PluginAbiMismatch, out_written={d} host_size={d} host_abi={d}; rebuild plugin or remove it): ",
+            .{ written, host_size, QS_BACKEND_ABI_VERSION },
+        ) catch "backend plugin written size mismatch (PluginAbiMismatch): ";
         _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
         return Error.PluginAbiMismatch;
     };
-    const vt_addr = @intFromPtr(vt_raw);
-    const vt_align: usize = @alignOf(QsBackendVTable);
-    const min_valid_addr: usize = std.heap.pageSize(); // Page zero is always unmapped (e.g. 16 KiB on macOS arm64, 4 KiB/64 KiB on Linux).
-    if (vt_addr < min_valid_addr or (vt_addr & (vt_align - 1)) != 0) {
-        var pbuf: [320]u8 = undefined;
-        const prefix = std.fmt.bufPrint(
-            &pbuf,
-            "backend plugin returned invalid/misaligned vtable pointer (PluginAbiMismatch, addr=0x{x} min_valid_addr=0x{x} required_align={d} host_abi={d}; rebuild plugin or remove it): ",
-            .{ vt_addr, min_valid_addr, vt_align, QS_BACKEND_ABI_VERSION },
-        ) catch "backend plugin returned invalid/misaligned vtable pointer (PluginAbiMismatch): ";
-        _ = setLastLoadDiag(pre_abi_kind, prefix, path_z);
-        return Error.PluginAbiMismatch;
-    }
-    const c_vt: *const QsBackendVTable = @ptrCast(@alignCast(vt_raw));
-    const kind_header_min_size: u32 = @offsetOf(QsBackendVTable, "kind") + @sizeOf(u8);
-    const reported_kind: ?BackendKind = if (c_vt.struct_size >= kind_header_min_size)
-        std.enums.fromInt(BackendKind, c_vt.kind)
-    else
-        null;
-    // Prefer caller-expected / filename-inferred kind over untrusted plugin bytes so a broken or
-    // spoofed `libquickmetal.dylib` cannot poison another kind while leaving `.metal` unblocked.
+
+    const reported_kind: ?BackendKind = std.enums.fromInt(BackendKind, vt_copy.kind);
     const diag_kind = expected_kind orelse inferred_kind orelse reported_kind;
     var vdiag: [MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
-    const kind = validatePluginVTable(c_vt, expected_kind, &vdiag) catch |err| {
+    // Validates struct_size, inline NUL-terminated name/version, kind, mandatory slots, and B09
+    // `acceptCode` on every non-null slot inside THIS opened plugin image.
+    const kind = validatePluginVTableWithImage(&vt_copy, expected_kind, image, &vdiag) catch |err| {
         const vmsg = std.mem.sliceTo(&vdiag, 0);
         var pbuf: [MAX_DISCOVERY_DIAG_BYTES]u8 = undefined;
         const prefix = std.fmt.bufPrint(&pbuf, "{s}: ", .{vmsg}) catch "backend plugin validation failed (PluginAbiMismatch): ";
@@ -1276,13 +1590,10 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
     const idx = @backingInt(kind);
-    if (@atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire) != null) {
-        // Never `dlclose` after `qs_backend_plugin_init` has run: the image may have registered
-        // static state or pointers during init (same process-lifetime residency invariant as #263).
+    if (g_c_vtable_loaded[idx].load(.acquire)) {
         return Error.AlreadyLoaded;
     }
-    // Keep handle resident for the lifetime of the process (GPUs may hold async callbacks/strings).
-    commitLoadedVTableLocked(kind, c_vt, handle);
+    commitLoadedVTableLocked(kind, &vt_copy, image.handle);
     return kind;
 }
 
@@ -1475,7 +1786,8 @@ pub fn registerCBridgeForTest(kind: BackendKind, c_vt: ?*const QsBackendVTable) 
         commitLoadedVTableLocked(kind, vt, null);
     } else {
         const idx = @backingInt(kind);
-        @atomicStore(?*const QsBackendVTable, &g_c_vtables[idx], null, .release);
+        g_c_vtable_loaded[idx].store(false, .release);
+        g_c_vtables[idx] = std.mem.zeroes(QsBackendVTable);
         g_registered_vtables[idx] = null;
     }
 }
@@ -1540,8 +1852,8 @@ pub fn isDynamicallyLoaded(kind: BackendKind) bool {
 
 pub fn loadedBackendName(kind: BackendKind) ?[]const u8 {
     const idx = @backingInt(kind);
-    if (@atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire)) |cvt| {
-        if (cvt.name) |n| return std.mem.span(n);
+    if (g_c_vtable_loaded[idx].load(.acquire)) {
+        return plugin_boundary.acceptStr(&g_c_vtables[idx].name) catch null;
     }
     return null;
 }
@@ -1584,8 +1896,9 @@ pub fn cBackendIsLoaded(kind_u: u8) c_int {
 pub fn cBackendName(kind_u: u8) ?[*:0]const u8 {
     const kind = std.enums.fromInt(BackendKind, kind_u) orelse return null;
     const idx = @backingInt(kind);
-    if (@atomicLoad(?*const QsBackendVTable, &g_c_vtables[idx], .acquire)) |cvt| {
-        return cvt.name;
+    if (g_c_vtable_loaded[idx].load(.acquire)) {
+        _ = plugin_boundary.acceptStr(&g_c_vtables[idx].name) catch return null;
+        return @ptrCast(&g_c_vtables[idx].name);
     }
     return null;
 }

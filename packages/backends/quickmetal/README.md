@@ -3,7 +3,7 @@
 QuickMetal is the Apple Metal backend of Quicksilver. The same Metal code ships in two forms:
 
 - `libquicksilver` contains it as the built-in Metal backend.
-- `libquickmetal.dylib` contains it as a backend plugin. `src/plugin.zig` exports `qs_backend_plugin_init`, which returns the built-in Metal vtable as a `QsBackendVTable`.
+- `libquickmetal.dylib` contains it as a backend plugin. `src/plugin.zig` exports `qs_backend_plugin_init_v3`, which copies the built-in Metal vtable into the host-owned `QsBackendVTable` buffer.
 
 When the runtime finds `libquickmetal.dylib` in a directory that it scans, it uses the plugin instead of the built-in backend. [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md#backend-plugins) describes the C ABI, how the runtime finds and checks plugins, and when the runtime uses a plugin instead of the built-in backend.
 
@@ -66,4 +66,4 @@ Do not install `github:quicksilver-ai/quicksilver//packages/backends/quickmetal`
 | --- | --- | --- |
 | `zig build metal-plugin-gpu-test` | Yes | Builds `libquickmetal.dylib`, loads it through `QUICKSILVER_BACKEND_PATH`, and runs residency, `SlabPool`, concurrent encoders, batch replay and error reporting through the plugin vtable. |
 | `zig build metal-plugin-abi-guard` | No | Builds `zig-out/bin/metal-plugin-abi-guard`. Run it as `metal-plugin-abi-guard <plugin-path>`. The tool loads a built plugin into the current host with no GPU calls. `--expect-abi-mismatch` passes only when the host refuses the plugin with `PluginAbiMismatch`. |
-| `scripts/ci/run-test scripts/test-qpk-metal.sh` | No | Needs a built `qpk`. Checks that `backend:metal` resolves to the checkout `HEAD`, installs and builds the plugin offline, loads it with the ABI guard, checks that an ABI 1 plugin is refused, and removes it. Without the pinned Metal toolchain it skips the build, except in the macOS CI job. |
+| `scripts/ci/run-test scripts/test-qpk-metal.sh` | No | Needs a built `qpk`. Checks that `backend:metal` resolves to the checkout `HEAD`, installs and builds the plugin offline, loads it with the ABI guard, checks that a legacy ABI-2 plugin is refused without calling its init symbol, and removes it. Without the pinned Metal toolchain it skips the build, except in the macOS CI job. |
