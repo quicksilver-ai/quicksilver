@@ -27,7 +27,7 @@ reject_code() {
     fi
 }
 fail_escape_reader() {
-    reject "$qpk" verify --endpoint cpu
+    reject "$qpk" verify --endpoint cpu --device apple-m4
     grep -Fq "qpk verify: $1" log
     reject "$qpk" licenses
     grep -Fq "qpk licenses: $1" log
@@ -97,12 +97,12 @@ reject_code 2 "$qpk" scan .quickpack
 grep -Fq "path-escape" log
 reject "$qpk" patch edit fixture data
 grep -q InvalidPath log
-reject "$qpk" install --frozen --offline
+reject "$qpk" install --frozen --offline --endpoint cpu --device apple-m4
 if grep -q OUTSIDE-MARKER log; then
     echo "symlinked kind folder leaked outside text" >&2
     exit 1
 fi
-reject "$qpk" run hello
+reject "$qpk" run --endpoint cpu --device apple-m4 hello
 grep -q PathEscape log
 if grep -q RAN-HELLO log || grep -q OUTSIDE-MARKER log; then
     echo "qpk run executed or leaked on symlinked kind folder" >&2
@@ -112,7 +112,7 @@ rm .quickpack/libs
 mkdir -p .quickpack/libs
 ln -s "$work/outside/libs/fixture" .quickpack/libs/fixture
 fail_escape_reader "FAIL fixture: package folder is a symlink or wrong type" "package folder for 'fixture' is not accessible (symlink or wrong type)" "package folder for 'fixture' is a symlink or wrong type"
-reject "$qpk" run hello
+reject "$qpk" run --endpoint cpu --device apple-m4 hello
 grep -q PathEscape log
 if grep -q RAN-HELLO log || grep -q OUTSIDE-MARKER log; then
     echo "qpk run executed or leaked on symlinked package folder" >&2

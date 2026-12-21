@@ -59,9 +59,10 @@ pub const FUS2_PR3A_OWNERSHIP = [_]Fus2Pr3aOwnershipEntry{
     .{ .row = "MOE-06", .shape_tag = "M8", .owner = .fused_dag },
     .{ .row = "MOE-06", .shape_tag = "M16", .owner = .bespoke },
     .{ .row = "MOE-06", .shape_tag = "M32", .owner = .fused_dag },
-    // MOE-15: moeGroupedGemvHint4lB256 (4 shapes: s1 1.11-1.26x .fused_dag; s2 0.87-0.94x .bespoke tracked in #601)
+    // MOE-15: moeGroupedGemvHint4lB256 (5 shapes: s1 1.11-1.26x .fused_dag; s2 0.87-0.94x .bespoke tracked in #601)
     .{ .row = "MOE-15", .shape_tag = "s1_M4", .owner = .fused_dag },
     .{ .row = "MOE-15", .shape_tag = "s1_M16", .owner = .fused_dag },
+    .{ .row = "MOE-15", .shape_tag = "s1_M16_hot", .owner = .fused_dag },
     .{ .row = "MOE-15", .shape_tag = "s2_M4", .owner = .bespoke },
     .{ .row = "MOE-15", .shape_tag = "s2_M16", .owner = .bespoke },
 };
@@ -80,7 +81,7 @@ pub fn fus2Pr3aOwner(comptime row: []const u8, comptime shape_tag: []const u8) K
 
 comptime {
     @setEvalBranchQuota(20_000);
-    if (FUS2_PR3A_OWNERSHIP.len != 33) @compileError("FUS2_PR3A_OWNERSHIP must cover all 33 served shapes");
+    if (FUS2_PR3A_OWNERSHIP.len != 34) @compileError("FUS2_PR3A_OWNERSHIP must cover all 34 shapes");
     for (FUS2_PR3A_OWNERSHIP, 0..) |a, i| {
         for (FUS2_PR3A_OWNERSHIP[i + 1 ..]) |b| {
             if (std.mem.eql(u8, a.row, b.row) and std.mem.eql(u8, a.shape_tag, b.shape_tag)) {
@@ -522,7 +523,7 @@ pub fn launchDagMoe15(
     }
 }
 
-test "qwen4_fus_unit: FUS2_PR3A_OWNERSHIP partitions all 33 served shapes cleanly" {
+test "qwen4_fus_unit: FUS2_PR3A_OWNERSHIP partitions all 34 shapes cleanly" {
     const expected_bespoke = [_]struct { row: []const u8, shape_tag: []const u8 }{
         .{ .row = "LIN-01", .shape_tag = "rotate_M1_K1024" },
         .{ .row = "LIN-01", .shape_tag = "rotate_M8_K1024" },
@@ -559,6 +560,6 @@ test "qwen4_fus_unit: FUS2_PR3A_OWNERSHIP partitions all 33 served shapes cleanl
             },
         }
     }
-    try std.testing.expectEqual(@as(usize, 20), fused);
+    try std.testing.expectEqual(@as(usize, 21), fused);
     try std.testing.expectEqual(@as(usize, 13), bespoke);
 }

@@ -138,8 +138,14 @@ pub fn allocOut(dev: qs.Device, shape: []const i32, dt: qs.DType) !OwnedTensor {
     const nbytes = @max(@as(usize, 16), n * dt.byteSize());
     var buf = try qs.Buffer.alloc(dev, nbytes);
     errdefer buf.deinit();
-    const t = try qs.Tensor.initContiguous(buf.raw, 0, buf.ptr, shape, dt);
+    const t = try buf.asTensor(shape, dt);
     return .{ .buf = buf, .tensor = t };
+}
+
+/// Metadata-only contiguous tensor (null buffer/ptr) for headless CPU unit tests
+/// (e.g. variant-name / dispatch-key hashing) without raw `Tensor.initContiguous` calls.
+pub fn metadataTensor(shape: []const i32, dt: qs.DType) !qs.Tensor {
+    return qs.Tensor.initContiguous(null, 0, null, shape, dt);
 }
 
 pub fn allocZeroOut(dev: qs.Device, shape: []const i32, dt: qs.DType) !OwnedTensor {
@@ -278,6 +284,101 @@ pub fn makeU32Slice(dev: qs.Device, shape: []const i32, vals: []const u32) !Owne
     const dst = ot.tensor.hostSlice(u32).?;
     std.debug.assert(dst.len == vals.len);
     @memcpy(dst, vals);
+    return ot;
+}
+
+/// Fill `dst` with seeded `i32` positions in `[lo, hi)`. When `dst.len >= 2` and `hi - lo >= 2`,
+/// guarantees the sequence is neither constant nor a step-1 ramp (`dst[i] == dst[0] + i`).
+pub fn fillI32Positions(dst: []i32, lo: i32, hi: i32, seed: u64) Error!void {
+    if (hi <= lo) return Error.InvalidRange;
+    const span: u64 = @intCast(@as(i64, hi) - @as(i64, lo));
+    var rng = Rng.init(seed);
+    for (dst) |*v| {
+        v.* = @intCast(@as(i64, lo) + @as(i64, @intCast(rng.nextU64() % span)));
+    }
+    if (dst.len >= 2 and span >= 2) {
+        var all_same = true;
+        var is_ramp = true;
+        for (dst, 0..) |v, i| {
+            if (v != dst[0]) all_same = false;
+            if (@as(i64, v) != @as(i64, dst[0]) + @as(i64, @intCast(i))) is_ramp = false;
+        }
+        if (all_same or is_ramp) {
+            const alt: i64 = @as(i64, lo) + @mod((@as(i64, dst[0]) - @as(i64, lo) + @as(i64, @intCast(span - 1))), @as(i64, @intCast(span)));
+            dst[1] = @intCast(alt);
+        }
+    }
+}
+
+pub fn makeI32Positions(dev: qs.Device, len: i32, lo: i32, hi: i32, seed: u64) !OwnedTensor {
+    if (len <= 0) return Error.InvalidShape;
+    var ot = try allocOut(dev, &.{len}, .int32);
+    errdefer ot.deinit();
+    try fillI32Positions(ot.tensor.hostSlice(i32).?, lo, hi, seed);
+    return ot;
+}
+
+/// Fill `dst` with seeded unique `i32` values in `[lo, hi)` (no duplicates; safe for scatter/slot
+/// maps without write races). When `dst.len >= 2`, guarantees the sequence is not a step-1 ramp.
+pub fn fillI32UniqueRange(dst: []i32, lo: i32, hi: i32, seed: u64) Error!void {
+    if (hi <= lo) return Error.InvalidRange;
+    const span: u64 = @intCast(@as(i64, hi) - @as(i64, lo));
+    if (span < dst.len) return Error.InvalidRange;
+    var rng = Rng.init(seed);
+    for (dst, 0..) |*v, i| {
+        var cand: i32 = undefined;
+        while (true) {
+            cand = @intCast(@as(i64, lo) + @as(i64, @intCast(rng.nextU64() % span)));
+            var dup = false;
+            for (dst[0..i]) |prev| {
+                if (prev == cand) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) break;
+        }
+        v.* = cand;
+    }
+    if (dst.len >= 2) {
+        var is_ramp = true;
+        for (dst, 0..) |v, i| {
+            if (@as(i64, v) != @as(i64, dst[0]) + @as(i64, @intCast(i))) {
+                is_ramp = false;
+                break;
+            }
+        }
+        if (is_ramp) {
+            const tmp = dst[0];
+            dst[0] = dst[1];
+            dst[1] = tmp;
+        }
+    }
+}
+
+pub fn makeI32UniqueRange(dev: qs.Device, len: i32, lo: i32, hi: i32, seed: u64) !OwnedTensor {
+    if (len <= 0) return Error.InvalidShape;
+    var ot = try allocOut(dev, &.{len}, .int32);
+    errdefer ot.deinit();
+    try fillI32UniqueRange(ot.tensor.hostSlice(i32).?, lo, hi, seed);
+    return ot;
+}
+
+/// Fill `dst` with seeded varied `f32` values uniformly distributed in `[lo, hi)`.
+pub fn fillF32Range(dst: []f32, lo: f32, hi: f32, seed: u64) Error!void {
+    if (!(hi > lo)) return Error.InvalidRange;
+    var rng = Rng.init(seed);
+    const width = hi - lo;
+    for (dst) |*v| {
+        const u: f32 = @as(f32, @floatFromInt(rng.nextU64() >> 40)) * (1.0 / 16777216.0);
+        v.* = lo + u * width;
+    }
+}
+
+pub fn makeF32Range(dev: qs.Device, shape: []const i32, lo: f32, hi: f32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(dev, shape, .float32);
+    errdefer ot.deinit();
+    try fillF32Range(ot.tensor.hostSlice(f32).?, lo, hi, seed);
     return ot;
 }
 
@@ -2239,4 +2340,46 @@ test "qs_test_operands: every expect* method rejects corrupted pad bytes" {
     try onan.expectAllNan();
 
     try case.finish();
+}
+
+test "qs_test_operands: metadataTensor and non-ramp/range qwen4 helpers" {
+    const mt = try metadataTensor(&.{ 2, 16 }, .bfloat16);
+    try std.testing.expectEqual(@as(u8, 2), mt.ndim);
+    try std.testing.expectEqual(@as(i32, 2), mt.shape[0]);
+    try std.testing.expectEqual(@as(i32, 16), mt.shape[1]);
+    try std.testing.expect(mt.mtl_buf == null);
+
+    var pos: [16]i32 = undefined;
+    try fillI32Positions(&pos, 1, 2048, 0xA02_6000);
+    var pos_ramp = true;
+    var pos_const = true;
+    for (pos, 0..) |v, i| {
+        try std.testing.expect(v >= 1 and v < 2048);
+        if (v != pos[0]) pos_const = false;
+        if (v != pos[0] + @as(i32, @intCast(i))) pos_ramp = false;
+    }
+    try std.testing.expect(!pos_const);
+    try std.testing.expect(!pos_ramp);
+    try std.testing.expectError(Error.InvalidRange, fillI32Positions(&pos, 10, 10, 1));
+
+    var slots: [8]i32 = undefined;
+    try fillI32UniqueRange(&slots, 0, 64, 0x901_4400);
+    var slot_ramp = true;
+    for (slots, 0..) |v, i| {
+        try std.testing.expect(v >= 0 and v < 64);
+        if (v != slots[0] + @as(i32, @intCast(i))) slot_ramp = false;
+        for (slots[0..i]) |prev| try std.testing.expect(prev != v);
+    }
+    try std.testing.expect(!slot_ramp);
+    try std.testing.expectError(Error.InvalidRange, fillI32UniqueRange(&slots, 0, 4, 1));
+
+    var dec: [32]f32 = undefined;
+    try fillF32Range(&dec, 0.5, 0.99, 0x901_8300);
+    var dec_const = true;
+    for (dec) |v| {
+        try std.testing.expect(v >= 0.5 and v < 0.99);
+        if (v != dec[0]) dec_const = false;
+    }
+    try std.testing.expect(!dec_const);
+    try std.testing.expectError(Error.InvalidRange, fillF32Range(&dec, 1.0, 0.5, 1));
 }

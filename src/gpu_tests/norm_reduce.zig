@@ -1405,3 +1405,66 @@ test "gpu: #667 qs_elem_slice3 cum_axis (bf16, i32) multi-block cumsum + cummax 
     }
     try case.finish();
 }
+
+test "gpu: ops.rmsNorm H>2048 vectorized loop and scalar H%8!=0 parity (#856 PD5)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_0248 });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
+    const eps: f32 = 1e-6;
+
+    // Cover both the H > 2048 vectorized uint4 loop (`qs_ops_norm_reduce.qk.hpp:94-119`, P248)
+    // and the scalar fallback (`H % 8 != 0`), weighted and unweighted.
+    const d = try case.dims(.{ .M = 3, .H_big = 2560, .H_odd = 2563 });
+    inline for (.{
+        .{ .tag = "big", .H = d.H_big },
+        .{ .tag = "odd", .H = d.H_odd },
+    }) |sh| {
+        const M: usize = @intCast(d.M);
+        const H: usize = @intCast(sh.H);
+        const x = try case.input("x_" ++ sh.tag, .bfloat16, &.{ d.M, sh.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast) });
+        const w = try case.input("w_" ++ sh.tag, .bfloat16, &.{sh.H}, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .weight, .metal_fast) });
+        const y_w = try case.output("yw_" ++ sh.tag, .bfloat16, &.{ d.M, sh.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast) });
+        const y_u = try case.output("yu_" ++ sh.tag, .bfloat16, &.{ d.M, sh.H }, .{ .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast) });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y_w.tensor, eps);
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x.tensor, null, y_u.tensor, eps);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const xs = try x.logical(u16);
+        const ws = try w.logical(u16);
+        const want_w = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(want_w);
+        const want_u = try std.testing.allocator.alloc(u16, M * H);
+        defer std.testing.allocator.free(want_u);
+        const fl_w = try std.testing.allocator.alloc(f32, M * H);
+        defer std.testing.allocator.free(fl_w);
+        const fl_u = try std.testing.allocator.alloc(f32, M * H);
+        defer std.testing.allocator.free(fl_u);
+        for (0..M) |m| {
+            var sum_sq: f64 = 0.0;
+            for (0..H) |h| {
+                const fv: f64 = qs.bf16ToF32(xs[m * H + h]);
+                sum_sq += fv * fv;
+            }
+            const inv: f64 = 1.0 / @sqrt(sum_sq / @as(f64, @floatFromInt(H)) + @as(f64, eps));
+            for (0..H) |h| {
+                const idx = m * H + h;
+                const x_f: f64 = qs.bf16ToF32(xs[idx]);
+                const ref_u: f64 = x_f * inv;
+                const ref_w: f64 = ref_u * @as(f64, qs.bf16ToF32(ws[h]));
+                want_w[idx] = qs.f32ToBf16(@floatCast(ref_w));
+                want_u[idx] = qs.f32ToBf16(@floatCast(ref_u));
+                fl_w[idx] = test_operands.rmsNormFloor(H, ref_w);
+                fl_u[idx] = test_operands.rmsNormFloor(H, ref_u);
+            }
+        }
+        try y_w.expectBf16Floors(want_w, fl_w, test_operands.BF16_1ULP_REL);
+        try y_u.expectBf16Floors(want_u, fl_u, test_operands.BF16_1ULP_REL);
+    }
+    try case.finish();
+}

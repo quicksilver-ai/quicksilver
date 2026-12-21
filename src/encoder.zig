@@ -778,6 +778,8 @@ const StagedSlot = struct {
     offset_or_len: usize = 0,
     patch_id: u16 = 0,
     bytes_pool_off: u32 = 0,
+    host_lo: usize = 0,
+    host_hi: usize = 0,
 };
 
 /// Compute command encoder wrapper.
@@ -1129,6 +1131,9 @@ pub const Encoder = struct {
                 self.vt.encSetBuffer(raw, b, tensor.byte_offset, index);
             }
             if (self.recorder != null) {
+                const hrange = tensor.hostByteSpan();
+                const host_lo: usize = if (hrange) |hr| hr.lo else 0;
+                const host_hi: usize = if (hrange) |hr| hr.hi else 0;
                 if (tensor.patch_id) |pid| {
                     self.staged_slots[index] = .{
                         .active = true,
@@ -1136,6 +1141,8 @@ pub const Encoder = struct {
                         .is_write = is_write,
                         .patch_id = pid,
                         .offset_or_len = tensor.patch_rel_offset,
+                        .host_lo = host_lo,
+                        .host_hi = host_hi,
                     };
                 } else {
                     self.staged_slots[index] = .{
@@ -1144,6 +1151,8 @@ pub const Encoder = struct {
                         .is_write = is_write,
                         .mtl_buf = b,
                         .offset_or_len = tensor.byte_offset,
+                        .host_lo = host_lo,
+                        .host_hi = host_hi,
                     };
                 }
             }
@@ -1224,6 +1233,8 @@ pub const Encoder = struct {
                 .offset_or_len = s.offset_or_len,
                 .bytes_pool_off = s.bytes_pool_off,
                 .patch_id = s.patch_id,
+                .host_lo = s.host_lo,
+                .host_hi = s.host_hi,
             }) catch return Error.OutOfMemory;
             binding_count += 1;
         }

@@ -486,11 +486,12 @@ pub export fn qb_slot_pool_stats(handle: ?*const QbSlotPool, out_stats: ?*QbSlot
 
 pub export fn qb_scheduler_config_default(out_cfg: ?*QbSchedulerConfig) callconv(.c) void {
     const out = out_cfg orelse return;
-    out.* = .{};
+    out.* = .{ .bytes_per_page = 0 };
 }
 
 pub export fn qb_scheduler_create(cfg_ptr: ?*const QbSchedulerConfig) callconv(.c) ?*QbScheduler {
-    const cfg: QbSchedulerConfig = if (cfg_ptr) |p| p.* else .{};
+    const p = cfg_ptr orelse return null;
+    const cfg: QbSchedulerConfig = p.*;
     const ptr = std.heap.c_allocator.create(Scheduler) catch return null;
     ptr.* = Scheduler.init(std.heap.c_allocator, cfg) catch {
         std.heap.c_allocator.destroy(ptr);

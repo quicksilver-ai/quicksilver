@@ -46,7 +46,8 @@ pub const Arena = struct {
     }
 
     pub fn initWithHoldContext(dev: device.Device, capacity_bytes: usize, hold_ctx: *HoldContext) Error!Arena {
-        const cap = types.alignUpChecked(@max(capacity_bytes, types.APPLE_PAGE_SIZE), types.APPLE_PAGE_SIZE) orelse return Error.InvalidShape;
+        const page = try dev.pageSize();
+        const cap = types.alignUpChecked(@max(capacity_bytes, page), page) orelse return Error.InvalidShape;
         var buf = try buffer.Buffer.allocWithHoldContext(dev, cap, hold_ctx);
         errdefer buf.deinit();
         const core = std.heap.c_allocator.create(ArenaCore) catch return Error.OutOfMemory;

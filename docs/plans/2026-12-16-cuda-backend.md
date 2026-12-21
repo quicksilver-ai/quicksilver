@@ -1,6 +1,8 @@
 # CUDA backend implementation plan
 
-Use the existing backend ABI, Zig 0.17.1 and CUDA Driver API on striker-noir. Follow docs/specs/2026-12-16-cuda-backend-design.md. Keep the model runner independent of tuning decisions.
+**Status:** deferred by the 2026-12-21 [scope](../EPIC.md#scope). This plan is kept as a record, and no new work starts.
+
+Use the existing backend ABI, Zig 0.17.1 and CUDA Driver API on a CUDA test host. Follow docs/specs/2026-12-16-cuda-backend-design.md. Keep the model runner independent of tuning decisions.
 
 - [ ] In src/backend/cuda.zig exercise device and stream creation, a buffer round trip and invalid bounds. Replace stub entries with runtime loading, command argument storage and submission. Verify with a real GPU and a missing-driver host.
 - [ ] Write selection tests for an exact 3090, a 3090 Ti, a 3080 and varying row widths. Add `recipes/cuda/sm86-rtx-3090.yaml` for RTX 3090 selection (with `cuda_rms_threads` returning as an engine option once an engine owner lands). Prove selection in `qsrv` against matching and nonmatching profiles.

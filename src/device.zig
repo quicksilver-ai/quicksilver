@@ -2,10 +2,13 @@
 //! Routes 100% of GPU calls through `backend.VTable` (Apple Metal today; pluggable CUDA & ROCm/HIP).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const op_contract = @import("op_contract");
+const quickdevice = @import("quickdevice");
 const types = @import("types.zig");
 const config = @import("config.zig");
 const hal = @import("backend/backend.zig");
+const device_facts = @import("device_facts.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
 
@@ -48,7 +51,11 @@ fn latchEagerV2(enabled: bool) Error!void {
 pub fn lastError() []const u8 {
     const env_err = config.lastEnvError();
     if (env_err.len > 0) return env_err;
-    if (hal.defaultVTableChecked()) |vt| return vt.lastError() else |_| {}
+    if (hal.defaultVTableChecked()) |vt| {
+        const join_err = device_facts.lastJoinError();
+        if (join_err.len > 0) return join_err;
+        return vt.lastError();
+    } else |_| {}
     return hal.lastDefaultError();
 }
 
@@ -62,6 +69,8 @@ pub const Device = struct {
     info: DeviceInfo,
     /// Immutable process-env snapshot captured at `Device` creation (no default value).
     env: config.Snapshot,
+    /// Joined process-wide `DeviceFacts` entry (profile + memory ledger, #306 Slice B).
+    facts: ?*device_facts.DeviceFacts = null,
 
     pub fn initDefault() Error!Device {
         var dev = try initWithVTable(try hal.defaultVTableChecked());
@@ -75,9 +84,12 @@ pub const Device = struct {
         return initWithVTable(try hal.getVTableChecked(kind));
     }
 
-    /// Initializes a `Device` on `vt`, captures its immutable `config.Snapshot`, and latches
-    /// the temporary process-wide `QS_EAGER_V2` toggle from that snapshot.
+    /// Initializes a `Device` on `vt`, captures its immutable `config.Snapshot`, latches
+    /// the temporary process-wide `QS_EAGER_V2` toggle from that snapshot, joins the opened
+    /// hardware device to its probed `quickdevice` profile (`DeviceFacts`), and fills
+    /// `info.max_buffer_bytes` and `info.recommended_working_set_bytes` from that profile.
     pub fn initWithVTable(vt: *const hal.VTable) Error!Device {
+        device_facts.clearJoinDiag();
         const env = try config.snapshot();
         const eager_v2 = env.eager_v2;
         const desired: EagerV2State = if (eager_v2) .on else .off;
@@ -91,7 +103,64 @@ pub const Device = struct {
         const raw = try vt.deviceInitDefault(backend_cfg, &info);
         errdefer vt.deviceRelease(raw);
         try latchEagerV2(eager_v2);
-        return .{ .vt = vt, .raw = raw, .info = info, .env = env };
+        const report: quickdevice.ProbeReport = .{
+            .total_memory_bytes = info.memory_size_bytes,
+            .max_buffer_bytes = if (info.backend == .metal) info.observation.max_buffer_length else info.max_buffer_bytes,
+            .recommended_working_set_bytes = if (info.backend == .metal) info.observation.recommended_working_set_size else info.recommended_working_set_bytes,
+        };
+        const joined = try device_facts.joinForDevice(&info, hal.registry.isDynamicVTable(vt), report);
+        joined.applyToDeviceInfo(&info);
+        return .{ .vt = vt, .raw = raw, .info = info, .env = env, .facts = joined };
+    }
+
+    /// Test-only `Device` initializer attaching a caller-owned test `DeviceFacts` without
+    /// touching the process registry or host probe (compile error outside `builtin.is_test`).
+    pub fn initForTest(vt: *const hal.VTable, facts: *device_facts.DeviceFacts) Error!Device {
+        comptime {
+            if (!builtin.is_test) {
+                @compileError("Device.initForTest may only be called in test builds");
+            }
+        }
+        device_facts.clearJoinDiag();
+        const env = try config.snapshot();
+        const eager_v2 = env.eager_v2;
+        const desired: EagerV2State = if (eager_v2) .on else .off;
+        if (g_eager_v2_state != .unset and g_eager_v2_state != desired) {
+            return Error.InvalidEnvValue;
+        }
+        var info: DeviceInfo = .{};
+        const backend_cfg: hal.BackendConfig = .{
+            .flags = if (eager_v2) hal.BACKEND_CONFIG_FLAG_EAGER_V2 else 0,
+        };
+        const raw = try vt.deviceInitDefault(backend_cfg, &info);
+        errdefer vt.deviceRelease(raw);
+        try latchEagerV2(eager_v2);
+        facts.applyToDeviceInfo(&info);
+        return .{ .vt = vt, .raw = raw, .info = info, .env = env, .facts = facts };
+    }
+
+    pub fn deviceFacts(self: Device) Error!*device_facts.DeviceFacts {
+        return self.facts orelse Error.DeviceProfileMismatch;
+    }
+
+    pub fn pageSize(self: Device) Error!usize {
+        const f = try self.deviceFacts();
+        return f.pageSize();
+    }
+
+    pub fn maxBufferBytes(self: Device) Error!u64 {
+        const f = try self.deviceFacts();
+        return f.maxBufferBytes();
+    }
+
+    pub fn recommendedWorkingSetBytes(self: Device) Error!u64 {
+        const f = try self.deviceFacts();
+        return f.workingSetBytes() orelse Error.DeviceProfileMismatch;
+    }
+
+    pub fn ledger(self: Device) Error!*device_facts.MemoryLedger {
+        const f = try self.deviceFacts();
+        return &f.ledger;
     }
 
     /// Infallible hot-path `MathOrder` reader combining `types.setMathOrder` override with `self.env`.

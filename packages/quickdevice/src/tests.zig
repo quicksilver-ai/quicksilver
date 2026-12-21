@@ -1171,12 +1171,20 @@ test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
     const json_host = try qd.toJson(a, &host);
     defer a.free(json_host);
 
+    var plugin_prof: qd.DeviceProfile = .{};
+    defer plugin_prof.deinit(a);
+    try qd.applyProbeReport(a, &plugin_prof, .{ .total_memory_bytes = 32 * 1024 * 1024 * 1024 }, .plugin);
+    try std.testing.expect(plugin_prof.provenance.total_memory_bytes == .plugin);
+    const json_plugin = try qd.toJson(a, &plugin_prof);
+    defer a.free(json_plugin);
+
     // Every Origin variant name is emitted verbatim in the JSON provenance maps.
-    try std.testing.expectEqual(@as(usize, 10), std.enums.values(qd.profile.Origin).len);
+    try std.testing.expectEqual(@as(usize, 11), std.enums.values(qd.profile.Origin).len);
     const all_tags = [_][]const u8{
         @tagName(qd.profile.Origin.missing),
         @tagName(qd.profile.Origin.host),
         @tagName(qd.profile.Origin.metal),
+        @tagName(qd.profile.Origin.plugin),
         @tagName(qd.profile.Origin.catalog),
         @tagName(qd.profile.Origin.derived),
         @tagName(qd.profile.Origin.declared),
@@ -1187,7 +1195,7 @@ test "T3.8a all Origin variants are recorded on profiles and emitted in JSON" {
     };
     for (all_tags) |tag| {
         var found = false;
-        for ([_][]const u8{ json, json_catalog, json_user, json_proj, json_env, json_exp, json_declared, json_host }) |doc| {
+        for ([_][]const u8{ json, json_catalog, json_user, json_proj, json_env, json_exp, json_declared, json_host, json_plugin }) |doc| {
             if (std.mem.indexOf(u8, doc, tag) != null) found = true;
         }
         try std.testing.expect(found);

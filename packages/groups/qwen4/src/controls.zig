@@ -1160,6 +1160,7 @@ pub fn launchSampleTopkShard(
     shard_vals: qs.Tensor,
     shard_ids: qs.Tensor,
     rows: i32,
+    w: i32,
     vocab: i32,
     stride: i32,
     shards: i32,
@@ -1178,7 +1179,7 @@ pub fn launchSampleTopkShard(
         .{ .name = "V", .value = .{ .int = vocab } },
         .{ .name = "STRIDE", .value = .{ .int = stride } },
         .{ .name = "SHARDS", .value = .{ .int = shards } },
-        .{ .name = "W", .value = .{ .int = rows } },
+        .{ .name = "W", .value = .{ .int = w } },
         .{ .name = "MASK", .value = .{ .int = if (use_mask) 1 else 0 } },
         .{ .name = "K_CAP", .value = .{ .int = k_cap } },
     };
@@ -1209,6 +1210,7 @@ pub fn launchSampleTopkMerge(
     topk_probs: qs.Tensor,
     accept_p: qs.Tensor,
     rows: i32,
+    w: i32,
     shards: i32,
     k_cap: i32,
     has_draft: i32,
@@ -1222,7 +1224,7 @@ pub fn launchSampleTopkMerge(
     };
     const targs = [_]ck.TemplateBinding{
         .{ .name = "SHARDS", .value = .{ .int = shards } },
-        .{ .name = "W", .value = .{ .int = rows } },
+        .{ .name = "W", .value = .{ .int = w } },
         .{ .name = "K_CAP", .value = .{ .int = k_cap } },
         .{ .name = "HAS_DRAFT", .value = .{ .int = has_draft } },
     };
@@ -1250,6 +1252,7 @@ pub fn launchSampleMass(
     lparams: qs.Tensor,
     pmass: qs.Tensor,
     rows: i32,
+    w: i32,
     vocab: i32,
     stride: i32,
     shards: i32,
@@ -1267,7 +1270,7 @@ pub fn launchSampleMass(
         .{ .name = "V", .value = .{ .int = vocab } },
         .{ .name = "STRIDE", .value = .{ .int = stride } },
         .{ .name = "SHARDS", .value = .{ .int = shards } },
-        .{ .name = "W", .value = .{ .int = rows } },
+        .{ .name = "W", .value = .{ .int = w } },
         .{ .name = "MASK", .value = .{ .int = if (use_mask) 1 else 0 } },
     };
     try dispatchCached(
@@ -1949,6 +1952,7 @@ pub const FUS4_OWNERSHIP = [_]Fus4OwnershipEntry{
     .{ .row = "LIN-03", .shape_tag = "qkvz_M32", .owner = .matmul_core },
     .{ .row = "LIN-03", .shape_tag = "oproj_M16", .owner = .matmul_core },
     .{ .row = "LIN-03", .shape_tag = "oproj_M32", .owner = .matmul_core },
+    .{ .row = "LIN-03", .shape_tag = "tail_M19", .owner = .matmul_core },
     // LIN-04 (12 MatmulCore / 8 Bespoke)
     .{ .row = "LIN-04", .shape_tag = "gdn_qkvz_128x64", .owner = .bespoke },
     .{ .row = "LIN-04", .shape_tag = "q_proj_128x64", .owner = .matmul_core },
@@ -1968,6 +1972,7 @@ pub const FUS4_OWNERSHIP = [_]Fus4OwnershipEntry{
 
 pub fn fus4Owner(comptime row: []const u8, comptime shape_tag: []const u8) KernelOwner {
     return comptime blk: {
+        @setEvalBranchQuota(10_000);
         for (FUS4_OWNERSHIP) |e| {
             if (std.mem.eql(u8, e.row, row) and std.mem.eql(u8, e.shape_tag, shape_tag)) {
                 break :blk e.owner;
@@ -1986,7 +1991,7 @@ comptime {
             .bespoke => bp += 1,
         }
     }
-    if (mc != 15 or bp != 9) @compileError("FUS4_OWNERSHIP must partition 24 shapes (48 rows) into 15 MatmulCore (30 rows) + 9 Bespoke (18 rows)");
+    if (mc != 16 or bp != 9) @compileError("FUS4_OWNERSHIP must partition 25 shapes (50 rows) into 16 MatmulCore (32 rows) + 9 Bespoke (18 rows)");
 }
 
 // ── Generated DAG Fusion Candidates (`qs_fusion_generated`) ──────────────────
@@ -2421,12 +2426,12 @@ test "qwen4_fus_unit: dispatchCached key distinguishes constant (<8) vs device (
         .output_names = &.{"out"},
         .source = "out[0] = pos[0];",
     };
-    const out = try qs.Tensor.initContiguous(null, 0, null, &.{16}, .bfloat16);
-    const in_scalar = try qs.Tensor.initContiguous(null, 0, null, &.{}, .int32);
-    const in_1 = try qs.Tensor.initContiguous(null, 0, null, &.{1}, .int32);
-    const in_7 = try qs.Tensor.initContiguous(null, 0, null, &.{7}, .int32);
-    const in_8 = try qs.Tensor.initContiguous(null, 0, null, &.{8}, .int32);
-    const in_16 = try qs.Tensor.initContiguous(null, 0, null, &.{16}, .int32);
+    const out = try harness.metadataTensor(&.{16}, .bfloat16);
+    const in_scalar = try harness.metadataTensor(&.{}, .int32);
+    const in_1 = try harness.metadataTensor(&.{1}, .int32);
+    const in_7 = try harness.metadataTensor(&.{7}, .int32);
+    const in_8 = try harness.metadataTensor(&.{8}, .int32);
+    const in_16 = try harness.metadataTensor(&.{16}, .int32);
 
     // 1. Verify single-owner `ck.writeVariantName` matches `ck.generateSource` and emits `"s"`, `"c"`, and `""` suffixes cleanly.
     var aw_s: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -2478,8 +2483,8 @@ test "qwen4_fus_unit: clearDispatchCache forces lookup miss after prior cached e
         .output_names = &.{"y"},
         .source = "y[0] = x[0];",
     };
-    const x = try qs.Tensor.initContiguous(null, 0, null, &.{16}, .bfloat16);
-    const y = try qs.Tensor.initContiguous(null, 0, null, &.{16}, .bfloat16);
+    const x = try harness.metadataTensor(&.{16}, .bfloat16);
+    const y = try harness.metadataTensor(&.{16}, .bfloat16);
     const h1 = hashDispatchKey(0x5153_4354_4C31, @intFromPtr(dev_ptr), cache_ptr, desc, &.{x}, &.{y}, &.{});
     const h2 = hashDispatchKey(0x9E37_79B9_7F4A, @intFromPtr(dev_ptr), cache_ptr, desc, &.{x}, &.{y}, &.{});
 

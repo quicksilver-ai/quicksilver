@@ -1872,7 +1872,14 @@ test "P0a (#481 TSan): concurrent CommandBuffer completions/retirements while si
     };
     vt.deviceInitDefault = DevMock.devInit;
     vt.deviceRelease = DevMock.devRel;
-    var init_dev = try qs.Device.initWithVTable(&vt);
+    var tprof: qs.quickdevice.DeviceProfile = .{};
+    defer tprof.deinit(std.testing.allocator);
+    try tprof.setField(std.testing.allocator, .page_size, 16384, .host);
+    try tprof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try tprof.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const tfacts = try qs.device_facts.initForTest(&tprof);
+    defer qs.device_facts.deinitForTest(tfacts);
+    var init_dev = try qs.Device.initForTest(&vt, tfacts);
     defer init_dev.deinit();
     var pso_raw: u8 = 0;
     var buf_raw: u8 = 0;
@@ -2384,8 +2391,16 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
     vt_res.streamRelease = &StubHooks.streamRelease;
     vt_res.deviceRelease = &StubHooks.devRelease;
 
+    var tprof: qs.quickdevice.DeviceProfile = .{};
+    defer tprof.deinit(alloc);
+    try tprof.setField(alloc, .page_size, 16384, .host);
+    try tprof.setField(alloc, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try tprof.setField(alloc, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const tfacts = try qs.device_facts.initForTest(&tprof);
+    defer qs.device_facts.deinitForTest(tfacts);
+
     {
-        var ctx = try qs.Context.initWithVTable(alloc, &vt_res);
+        var ctx = try qs.Context.initForTest(alloc, &vt_res, tfacts);
         try std.testing.expect(ctx.hold_ctx != null);
         try std.testing.expect(ctx.queue.supportsResidency());
 
@@ -2421,7 +2436,7 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
     // 2. Context.initFromDeviceAndStream preserves the exact same #528 S1/T01 teardown order.
     StubHooks.reset(alloc);
     {
-        const dev_ds = try qs.Device.initWithVTable(&vt_res);
+        const dev_ds = try qs.Device.initForTest(&vt_res, tfacts);
         const stream_ds = try dev_ds.createStream();
         var ctx_ds = try qs.Context.initFromDeviceAndStream(alloc, dev_ds, stream_ds);
         const wrapped_ds = try ctx_ds.wraps.wrapTensor(ctx_ds.dev, &page_backing, &.{16}, .float32);
@@ -2433,14 +2448,14 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
 
     // 3. stubVTable without residency hooks -> supportsResidency() is false.
     var vt_nores = qs.backend.stubVTable(.metal);
-    var ctx2 = try qs.Context.initWithVTable(alloc, &vt_nores);
+    var ctx2 = try qs.Context.initForTest(alloc, &vt_nores, tfacts);
     defer ctx2.deinit();
     try std.testing.expect(!ctx2.queue.supportsResidency());
 
     // 4. initFromDeviceAndStream rejects mismatched dev.vt != stream.vt.
-    var dev_a = try qs.Device.initWithVTable(&vt_res);
+    var dev_a = try qs.Device.initForTest(&vt_res, tfacts);
     defer dev_a.deinit();
-    var dev_b = try qs.Device.initWithVTable(&vt_nores);
+    var dev_b = try qs.Device.initForTest(&vt_nores, tfacts);
     defer dev_b.deinit();
     var stream_b = try dev_b.createStream();
     defer stream_b.deinit();

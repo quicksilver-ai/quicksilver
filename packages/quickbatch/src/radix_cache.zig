@@ -30,8 +30,6 @@ pub const Error = error{
     OutOfMemory,
 };
 
-pub const DEFAULT_BYTES_PER_PAGE: u64 = 4096;
-
 pub const PrefixMatch = extern struct {
     /// Total matched prompt tokens (`matched_pages * page_size`).
     matched_tokens: u32 = 0,
@@ -115,8 +113,8 @@ pub const RadixPrefixCache = struct {
     cached_pages: u32 = 0,
     alive_nodes: u32 = 0,
 
-    pub fn init(allocator: Allocator, page_size: u32) Error!RadixPrefixCache {
-        return initWithConfig(allocator, page_size, DEFAULT_BYTES_PER_PAGE, 0);
+    pub fn init(allocator: Allocator, page_size: u32, bytes_per_page: u64) Error!RadixPrefixCache {
+        return initWithConfig(allocator, page_size, bytes_per_page, 0);
     }
 
     pub fn initWithConfig(

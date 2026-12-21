@@ -526,6 +526,8 @@ cat > profiles/dev-a.yaml <<'YAML'
 schema_version: 1
 device_id: dev-a
 vendor: apple
+os: macos
+arch: arm64
 endpoints: [cpu, metal]
 features: [feat_a]
 YAML

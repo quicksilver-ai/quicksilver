@@ -8,6 +8,7 @@ pub const Driver = struct {
     cuDeviceGet: *const fn (*c_int, c_int) callconv(.c) c_int,
     cuDriverGetVersion: *const fn (*c_int) callconv(.c) c_int,
     cuDeviceGetName: *const fn ([*]u8, c_int, c_int) callconv(.c) c_int,
+    cuDeviceGetPCIBusId: *const fn ([*]u8, c_int, c_int) callconv(.c) c_int,
     cuDeviceGetAttribute: *const fn (*c_int, c_int, c_int) callconv(.c) c_int,
     cuDeviceTotalMem_v2: *const fn (*usize, c_int) callconv(.c) c_int,
     cuDevicePrimaryCtxRetain: *const fn (*H, c_int) callconv(.c) c_int,

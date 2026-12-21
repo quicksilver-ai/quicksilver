@@ -127,7 +127,14 @@ test "types: Arena.init and allocBytes refuse align-up overflow without panickin
     };
     var vt = qs.backend.hip.vtable;
     vt.bufferAlloc = Mock.bufAlloc;
-    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    defer prof.deinit(std.testing.allocator);
+    try prof.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+    const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot(), .facts = facts };
 
     const max = std.math.maxInt(usize);
     try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max));
@@ -1754,11 +1761,19 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
 
     // Note: backend kind is `.cuda` (NOT `.metal`), proving every gate checks vtable slots
     // rather than `info.backend == .metal`.
+    var prof_t5: qs.quickdevice.DeviceProfile = .{};
+    defer prof_t5.deinit(std.testing.allocator);
+    try prof_t5.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_t5.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_t5.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_t5 = try qs.device_facts.initForTest(&prof_t5);
+    defer qs.device_facts.deinitForTest(facts_t5);
     const dev: qs.Device = .{
         .vt = &Rec.vt,
         .raw = DEV_RAW,
         .info = .{ .backend = .cuda, .has_unified_memory = true },
         .env = try qs.config.snapshot(),
+        .facts = facts_t5,
     };
     const queue: qs.Stream = .{ .vt = &Rec.vt, .raw = STREAM_RAW };
     try std.testing.expect(dev.supportsBufferPurge());
@@ -1863,6 +1878,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         .raw = DEV_RAW,
         .info = .{ .backend = .metal, .has_unified_memory = true },
         .env = try qs.config.snapshot(),
+        .facts = facts_t5,
     };
     const null_queue: qs.Stream = .{ .vt = &Rec.null_vt, .raw = STREAM_RAW };
     try std.testing.expect(!null_dev.supportsBufferPurge());
@@ -1917,6 +1933,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .raw = DEV_RAW,
             .info = .{ .backend = .cuda, .has_unified_memory = true },
             .env = try qs.config.snapshot(),
+            .facts = facts_t5,
         };
         const p_queue: qs.Stream = .{ .vt = pvt, .raw = STREAM_RAW };
         try std.testing.expect(!p_queue.supportsResidency());
@@ -2996,7 +3013,14 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     Mock.fail_wait = false;
     Mock.event_counter = 0;
 
-    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{}, .env = try qs.config.snapshot() };
+    var prof_sched: qs.quickdevice.DeviceProfile = .{};
+    defer prof_sched.deinit(std.testing.allocator);
+    try prof_sched.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_sched.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_sched.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_sched = try qs.device_facts.initForTest(&prof_sched);
+    defer qs.device_facts.deinitForTest(facts_sched);
+    const dev: qs.Device = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_sched };
     const alloc = std.testing.allocator;
 
     // 1. Corrected L3 vertical slice: acquire -> double-acquire rejected -> abort -> acquire ->
@@ -3431,6 +3455,7 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3445,7 +3470,7 @@ test "kv ledger P07/P08: close refuses active lease, closed ledger refuses ops, 
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(0, .ok));
     try std.testing.expectError(kv.Error.InvalidLease, ledger.complete(lid + 1, .ok));
     {
-        var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4 });
+        var exh = try kv.Ledger.init(std.testing.allocator, .{ .max_slots = 1, .num_pages = 2, .page_size = 4, .bytes_per_page = 4096 });
         defer exh.deinit();
         const hx = try exh.open();
         try exh.setNextLeaseIdForTest(std.math.maxInt(kv.LeaseId));
@@ -3485,6 +3510,7 @@ test "kv ledger P11/B08: SeqHandle generation rejects stale reuse and retires at
         .max_slots = 2,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3538,6 +3564,7 @@ test "kv ledger S03/S04/C02: auto-bind queue affinity, pipelined pending-len rea
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3614,6 +3641,7 @@ test "kv ledger S05: rewind is shrink-only, releases tail pages, refuses open le
         .max_slots = 2,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3646,6 +3674,7 @@ test "kv ledger S09: lease owns independent table memory across interleaved step
         .max_slots = 4,
         .num_pages = 16,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3681,6 +3710,7 @@ test "kv ledger C01: contiguous_mode caps sequences to one page and pins until c
         .max_slots = 2,
         .num_pages = 2,
         .page_size = 8,
+        .bytes_per_page = 4096,
         .contiguous_mode = true,
     });
     defer ledger.deinit();
@@ -3719,6 +3749,7 @@ test "kv ledger E02/B05: copy-on-write on shared page preserves peer/radix page 
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3884,6 +3915,7 @@ test "kv ledger E07/B03: end(keep_len) donates only full committed pages under m
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3927,6 +3959,7 @@ test "kv ledger B02/B07/B10/B11: bind allocates pre-execute, cancel mid-step dra
         .max_slots = 2,
         .num_pages = 4,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -3983,6 +4016,7 @@ test "kv ledger D02: out-of-order completion advances len strictly in bind order
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4073,6 +4107,7 @@ test "kv ledger T01: owner-thread check enforced on all mutations and owner-gate
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4161,6 +4196,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
         .max_slots = 4,
         .num_pages = 8,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4201,6 +4237,7 @@ test "kv ledger attachPrefix refusals: draining, uncommitted, duplicate, non-emp
         .max_slots = 2,
         .num_pages = 2,
         .page_size = 4,
+        .bytes_per_page = 4096,
         .contiguous_mode = true,
     });
     defer contig.deinit();
@@ -4215,6 +4252,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
         .max_slots = 4,
         .num_pages = 3,
         .page_size = 4,
+        .bytes_per_page = 4096,
     });
     defer ledger.deinit();
 
@@ -4260,7 +4298,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     var fail_idx: usize = 0;
     while (fail_idx < 48) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
-        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096 });
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
@@ -4313,7 +4351,7 @@ test "kv ledger R01/R02, planBind and Phase1 OOM sweeps (multi-item COW bind, en
     fail_idx = 0;
     while (fail_idx < 32) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 10000 });
-        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4 });
+        var oom_l = try kv.Ledger.init(fa.allocator(), .{ .max_slots = 4, .num_pages = 8, .page_size = 4, .bytes_per_page = 4096 });
         defer oom_l.deinit();
 
         const hs = try oom_l.open();
@@ -5301,9 +5339,16 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         Counting.reset();
         const step_hc = try qs.HoldContext.createForQueue(stream.raw, stream.vt.residencyAdd, stream.vt.residencyRemove, stream.vt.residencyCommit);
         defer step_hc.destroy();
+        var prof_k: qs.quickdevice.DeviceProfile = .{};
+        defer prof_k.deinit(std.testing.allocator);
+        try prof_k.setField(std.testing.allocator, .page_size, 16384, .host);
+        try prof_k.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+        try prof_k.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+        const facts_k = try qs.device_facts.initForTest(&prof_k);
+        defer qs.device_facts.deinitForTest(facts_k);
         var ctx = qs.Context{
             .allocator = std.testing.allocator,
-            .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
+            .dev = .{ .vt = &Counting.vt, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = facts_k },
             .queue = stream,
             .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
             .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Counting.vt, step_hc),
@@ -5729,7 +5774,14 @@ test "P0a (#481): QS_EAGER_V2=0 vs =1 toggles Encoder dedup/lock-free while stic
     };
     vt.deviceInitDefault = DevMock.devInit;
     vt.deviceRelease = DevMock.devRel;
-    var init_dev = try qs.Device.initWithVTable(&vt);
+    var prof_p0a: qs.quickdevice.DeviceProfile = .{};
+    defer prof_p0a.deinit(std.testing.allocator);
+    try prof_p0a.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_p0a.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_p0a.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_p0a = try qs.device_facts.initForTest(&prof_p0a);
+    defer qs.device_facts.deinitForTest(facts_p0a);
+    var init_dev = try qs.Device.initForTest(&vt, facts_p0a);
     defer init_dev.deinit();
     const eager_v2 = init_dev.env.eager_v2;
     var pso_a_raw: u8 = 0;
@@ -6812,9 +6864,16 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
     const fus_queue: qs.Stream = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x200) };
     const fus_hc = try qs.HoldContext.createForQueue(fus_queue.raw, fus_queue.vt.residencyAdd, fus_queue.vt.residencyRemove, fus_queue.vt.residencyCommit);
     defer fus_hc.destroy();
+    var prof_fus: qs.quickdevice.DeviceProfile = .{};
+    defer prof_fus.deinit(std.testing.allocator);
+    try prof_fus.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_fus.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_fus.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_fus = try qs.device_facts.initForTest(&prof_fus);
+    defer qs.device_facts.deinitForTest(facts_fus);
     var ctx = qs.Context{
         .allocator = std.testing.allocator,
-        .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot() },
+        .dev = .{ .vt = &Mock.vt_metal, .raw = @ptrFromInt(0x100), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = facts_fus },
         .queue = fus_queue,
         .pipelines = qs.device.PipelineCache.init(std.testing.allocator),
         .wraps = qs.buffer.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Mock.vt_metal, fus_hc),
@@ -9815,6 +9874,648 @@ test "plugin-vtable B1: legacy qs_backend_plugin_init is only presence-checked v
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, src, "LEGACY_INIT_SYMBOL_V2) orelse"));
 }
 
+test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-Metal and refuses dual-handle mutable aliasing on Metal" {
+    const FakeVt = struct {
+        fn makeVt(comptime kind: qs.backend.BackendKind) qs.backend.VTable {
+            return .{
+                .kind = kind,
+                .deviceInitDefault = undefined,
+                .deviceRelease = undefined,
+                .deviceArchName = null,
+                .streamCreate = undefined,
+                .streamRelease = undefined,
+                .residencyAdd = null,
+                .residencyRemove = null,
+                .residencyCommit = null,
+                .bufferAlloc = undefined,
+                .bufferWrapHostNoCopy = undefined,
+                .bufferRetain = undefined,
+                .bufferPurge = null,
+                .bufferRelease = undefined,
+                .copyH2D = undefined,
+                .copyD2H = undefined,
+                .kernelCompile = undefined,
+                .kernelCompileFc = null,
+                .kernelRelease = undefined,
+                .eventCreate = undefined,
+                .eventRelease = undefined,
+                .eventValue = undefined,
+                .eventSignalCpu = undefined,
+                .cmdBegin = undefined,
+                .cmdWaitEvent = undefined,
+                .cmdSignalEvent = undefined,
+                .cmdBeginCompute = undefined,
+                .cmdBeginComputeConcurrent = null,
+                .encSetKernel = undefined,
+                .encSetBuffer = undefined,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
+                .encSetBytes = undefined,
+                .encSetSharedMem = undefined,
+                .encBarrier = undefined,
+                .encLaunchBlocks = undefined,
+                .encLaunchThreads = undefined,
+                .encEnd = undefined,
+                .cmdAddCompletedHandler = undefined,
+                .cmdCommitAsync = undefined,
+                .cmdWait = undefined,
+                .cmdCommitAndWait = undefined,
+                .cmdRelease = undefined,
+                .lastError = undefined,
+            };
+        }
+        const cuda_vt = makeVt(.cuda);
+        const metal_vt = makeVt(.metal);
+    };
+
+    var cap_sentinel: u64 = 1;
+    var h_whole_sentinel: u64 = 2;
+    var h_slice_sentinel: u64 = 3;
+    var h_disjoint_sentinel: u64 = 4;
+    var h_weight_sentinel: u64 = 5;
+    const cap_raw: *anyopaque = @ptrCast(&cap_sentinel);
+    const h_whole: *anyopaque = @ptrCast(&h_whole_sentinel);
+    const h_slice: *anyopaque = @ptrCast(&h_slice_sentinel);
+    const h_disjoint: *anyopaque = @ptrCast(&h_disjoint_sentinel);
+    const h_weight: *anyopaque = @ptrCast(&h_weight_sentinel);
+
+    // One contiguous host allocation (8192 bytes):
+    // - whole KV span: [0, 4096) with distinct GPU handle `h_whole`
+    // - inner slice:   [1024, 2048) with distinct GPU handle `h_slice`
+    // - adjacent span: [4096, 5120) with distinct GPU handle `h_disjoint` (half-open boundary, non-overlapping)
+    var backing: [8192]u8 align(16) = @splat(0);
+    var weight_backing: [1024]u8 align(16) = @splat(0);
+
+    const t_whole = try qs.Tensor.initContiguous(h_whole, 0, backing[0..4096].ptr, &.{1024}, .float32);
+    const t_slice = try qs.Tensor.initContiguous(h_slice, 0, backing[1024..2048].ptr, &.{256}, .float32);
+    const t_disjoint = try qs.Tensor.initContiguous(h_disjoint, 0, backing[4096..5120].ptr, &.{256}, .float32);
+    const t_weight = try qs.Tensor.initContiguous(h_weight, 0, weight_backing[0..1024].ptr, &.{256}, .float32);
+
+    const pso: qs.Pipeline = .{
+        .vt = &FakeVt.cuda_vt,
+        .raw = cap_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = 0,
+    };
+    const metal_pso: qs.Pipeline = .{
+        .vt = &FakeVt.metal_vt,
+        .raw = cap_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = 0,
+    };
+
+    const allocs = [_]qs.ext.replay.ArenaAlloc{
+        .{ .old_off = 0, .size = 256 },
+        .{ .old_off = 256, .size = 256 },
+        .{ .old_off = 512, .size = 256 },
+        .{ .old_off = 768, .size = 256 },
+    };
+
+    const ticket = qs.op_contract.mintReplayTicket();
+
+    // Direction A (non-Metal): writer on whole cache (`h_whole`, [0, 4096)) -> reader on sub-slice (`h_slice`, [1024, 2048)),
+    // plus independent reader on adjacent non-overlapping span (`h_disjoint`, [4096, 5120)) and RO weight.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+        const out2 = try qs.Tensor.initContiguous(cap_raw, 512, null, &.{64}, .float32);
+        const out3 = try qs.Tensor.initContiguous(cap_raw, 768, null, &.{64}, .float32);
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_whole, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(t_slice, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(t_disjoint, 0);
+        try enc.setTensor(out2, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(t_weight, 0);
+        try enc.setTensor(out3, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(@as(u32, 2), sched.n_waves);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1 }, sched.cmd_waves);
+        try std.testing.expect(!graph.cmds.items[0].barrier_before);
+        try std.testing.expect(!graph.cmds.items[1].barrier_before);
+        try std.testing.expect(!graph.cmds.items[2].barrier_before);
+        try std.testing.expect(graph.cmds.items[3].barrier_before);
+    }
+
+    // Direction B (reverse, non-Metal): write slice -> read whole -> write slice (RAW + WAR + WAW).
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+        const out2 = try qs.Tensor.initContiguous(cap_raw, 512, null, &.{64}, .float32);
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_slice, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(t_whole, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_slice, 0);
+        try enc.setTensor(out2, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(@as(u32, 3), sched.n_waves);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, sched.cmd_waves);
+        try std.testing.expect(!graph.cmds.items[0].barrier_before);
+        try std.testing.expect(graph.cmds.items[1].barrier_before);
+        try std.testing.expect(graph.cmds.items[2].barrier_before);
+    }
+
+    // Direction C (WAW across distinct overlapping handles, non-Metal): write whole -> write slice -> write whole.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+        const out2 = try qs.Tensor.initContiguous(cap_raw, 512, null, &.{64}, .float32);
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_whole, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_slice, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_whole, 0);
+        try enc.setTensor(out2, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(@as(u32, 3), sched.n_waves);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, sched.cmd_waves);
+        try std.testing.expect(!graph.cmds.items[0].barrier_before);
+        try std.testing.expect(graph.cmds.items[1].barrier_before);
+        try std.testing.expect(graph.cmds.items[2].barrier_before);
+    }
+
+    // Direction D (live patch alias guard + B2/B4 replayWithMode refusal):
+    // Capture 3 patch inputs (`in_count = 3`: slot 0 written, slot 1 read, slot 2 unused trailing).
+    // Replaying with a short `patch_tensors` slice (`len = 2 < n_in = 3`) MUST still catch live
+    // patch aliasing in BOTH `hasUnmodeledPatchAlias` and `replayWithMode`:
+    // - `.scheduled` refuses any unmodeled alias (same handle or overlapping host range), killing
+    //   the `replay.zig` `.scheduled` gate mutant.
+    // - On `.metal`, `.every_cmd` STILL refuses two distinct handles over overlapping host ranges
+    //   with a write (even with short `patch_tensors`), killing the `.metal` gate mutant + B2.
+    {
+        // Also directly pin `HostByteRange.overlaps` half-open boundary (`<` vs `<=` mutant).
+        const r_a: qs.types.HostByteRange = .{ .lo = 0, .hi = 4096 };
+        const r_touch: qs.types.HostByteRange = .{ .lo = 4096, .hi = 5120 };
+        const r_ov: qs.types.HostByteRange = .{ .lo = 4095, .hi = 5120 };
+        try std.testing.expect(!r_a.overlaps(r_touch));
+        try std.testing.expect(!r_touch.overlaps(r_a));
+        try std.testing.expect(r_a.overlaps(r_ov));
+        try std.testing.expect(r_ov.overlaps(r_a));
+
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        var p0_cap = t_whole;
+        p0_cap.patch_id = 0;
+        var p1_cap = t_disjoint;
+        p1_cap.patch_id = 1;
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(pso);
+        try enc.setTensor(p0_cap, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(p1_cap, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        // `in_count = 3` (trailing slot 2 unused) to test short `patch_tensors.len < n_in`.
+        const patch_bufs = [_]?*anyopaque{ h_whole, h_disjoint, null };
+        var sched = try graph.scheduleConcurrentGraphWithPatchBufs(&allocs, cap_raw, 3, &patch_bufs, true);
+        defer sched.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 1), sched.n_waves);
+
+        var sink_cuda = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink_cuda.deinit();
+        var live_cuda: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
+        try live_cuda.attachRecorder(&sink_cuda);
+        // Disjoint live inputs (short slice len=2 < n_in=3) -> allowed and replays cleanly.
+        try std.testing.expect(!graph.hasUnmodeledPatchAlias(&.{ t_whole, t_disjoint }));
+        try graph.replayWithMode(&live_cuda, &.{ t_whole, t_disjoint }, .scheduled);
+        try std.testing.expectEqual(@as(usize, 2), sink_cuda.cmdCount());
+
+        // Live alias via overlapping host spans (short slice len=2 < n_in=3) -> refused in `.scheduled`.
+        sink_cuda.clear();
+        try std.testing.expect(graph.hasUnmodeledPatchAlias(&.{ t_whole, t_slice }));
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_cuda, &.{ t_whole, t_slice }, .scheduled),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_cuda.cmdCount());
+        // Same-handle live alias (same `h_whole` passed to both slots) -> refused in `.scheduled`,
+        // allowed in `.every_cmd` fallback.
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_cuda, &.{ t_whole, t_whole }, .scheduled),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_cuda.cmdCount());
+        try graph.replayWithMode(&live_cuda, &.{ t_whole, t_whole }, .every_cmd);
+        try std.testing.expectEqual(@as(usize, 2), sink_cuda.cmdCount());
+    }
+    {
+        // Metal `.every_cmd` live dual-handle patch alias with short `patch_tensors` (slot 2 omitted)
+        // MUST return `Error.UnsupportedOperation` (kills B2 + `:472` Metal gate mutant).
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        var p0_cap = t_whole;
+        p0_cap.patch_id = 0;
+        var p1_cap = t_disjoint;
+        p1_cap.patch_id = 1;
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensor(p0_cap, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensorReadOnly(p1_cap, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        const patch_bufs = [_]?*anyopaque{ h_whole, h_disjoint, null };
+        var sched = try graph.scheduleConcurrentGraphWithPatchBufs(&allocs, cap_raw, 3, &patch_bufs, true);
+        defer sched.deinit(std.testing.allocator);
+
+        var sink_metal = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink_metal.deinit();
+        var live_metal: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try live_metal.attachRecorder(&sink_metal);
+        // Control: disjoint live inputs on Metal replay cleanly.
+        try graph.replayWithMode(&live_metal, &.{ t_whole, t_disjoint }, .scheduled);
+        try std.testing.expectEqual(@as(usize, 2), sink_metal.cmdCount());
+        // Same-handle live alias on Metal: `.scheduled` refuses, `.every_cmd` succeeds (1 handle).
+        sink_metal.clear();
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_metal, &.{ t_whole, t_whole }, .scheduled),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
+        try graph.replayWithMode(&live_metal, &.{ t_whole, t_whole }, .every_cmd);
+        try std.testing.expectEqual(@as(usize, 2), sink_metal.cmdCount());
+        // Dual-handle mutable host-range alias on Metal with short slice (`len=2 < n_in=3`):
+        // MUST refuse even in `.every_cmd` mode!
+        sink_metal.clear();
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_metal, &.{ t_whole, t_slice }, .every_cmd),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
+    }
+    {
+        // B5 (written patch slot vs read-only external `.buffer` binding — kills `any_patch_written`
+        // filter mutant in `ExternalAliasMap.build`): capture 1 written patch input (`t_disjoint`)
+        // alongside 1 static read-only external binding (`t_slice`). Because `any_patch_written` is
+        // true, the RO external binding stays in `sched_ext_entries`, so replaying with a live patch
+        // that overlaps `t_slice` MUST return `UnsupportedOperation` in `.scheduled` (same or
+        // distinct handle) AND on Metal in `.every_cmd` when the live handle differs (`h_whole != h_slice`).
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        var p0_cap = t_disjoint;
+        p0_cap.patch_id = 0;
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensor(p0_cap, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensorReadOnly(t_slice, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        const patch_bufs = [_]?*anyopaque{h_disjoint};
+        var sched = try graph.scheduleConcurrentGraphWithPatchBufs(&allocs, cap_raw, 1, &patch_bufs, true);
+        defer sched.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 1), sched.n_waves);
+
+        var sink_metal = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink_metal.deinit();
+        var live_metal: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try live_metal.attachRecorder(&sink_metal);
+
+        // Control: disjoint live patch replays cleanly.
+        try std.testing.expect(!graph.hasUnmodeledPatchAlias(&.{t_disjoint}));
+        try graph.replayWithMode(&live_metal, &.{t_disjoint}, .scheduled);
+        try std.testing.expectEqual(@as(usize, 2), sink_metal.cmdCount());
+
+        // Same-handle overlap against RO external (`t_slice`): `.scheduled` refuses, `.every_cmd` succeeds.
+        sink_metal.clear();
+        try std.testing.expect(graph.hasUnmodeledPatchAlias(&.{t_slice}));
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_metal, &.{t_slice}, .scheduled),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
+        try graph.replayWithMode(&live_metal, &.{t_slice}, .every_cmd);
+        try std.testing.expectEqual(@as(usize, 2), sink_metal.cmdCount());
+
+        // Distinct-handle overlapping span (`t_whole`, `h_whole != h_slice`) against RO external (`t_slice`):
+        // MUST refuse in BOTH `.scheduled` AND `.every_cmd` on Metal!
+        sink_metal.clear();
+        try std.testing.expect(graph.hasUnmodeledPatchAlias(&.{t_whole}));
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_metal, &.{t_whole}, .scheduled),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_metal, &.{t_whole}, .every_cmd),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
+    }
+
+    // Direction E (Option X Metal refusal): on `.metal`, two distinct `mtl_buf` handles over
+    // overlapping host ranges with a write MUST fail closed (`Error.UnsupportedOperation`) in BOTH
+    // concurrent AND serial modes, populating `last_alias_conflict` naming both bindings; read-only
+    // overlapping handles remain allowed (wave 0, zero barriers).
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensor(t_whole, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensorReadOnly(t_slice, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        try std.testing.expectError(qs.Error.UnsupportedOperation, graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true));
+        const c1 = graph.last_alias_conflict orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u32, 0), c1.a.cmd_index);
+        try std.testing.expectEqual(@as(u8, 0), c1.a.slot);
+        try std.testing.expectEqual(@as(?*anyopaque, h_whole), c1.a.mtl_buf);
+        try std.testing.expect(c1.a.is_write);
+        try std.testing.expectEqual(@as(u32, 1), c1.b.cmd_index);
+        try std.testing.expectEqual(@as(u8, 0), c1.b.slot);
+        try std.testing.expectEqual(@as(?*anyopaque, h_slice), c1.b.mtl_buf);
+        try std.testing.expect(!c1.b.is_write);
+
+        // Even serial scheduling (`enable_concurrent = false`) must refuse on `.metal` (probe B).
+        try std.testing.expectError(qs.Error.UnsupportedOperation, graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, false));
+        try std.testing.expect(graph.last_alias_conflict != null);
+    }
+    {
+        // Pure read-only overlapping handles on `.metal` stay allowed and barrier-free.
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensorReadOnly(t_whole, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensorReadOnly(t_slice, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 1), sched.n_waves);
+        try std.testing.expect(graph.last_alias_conflict == null);
+    }
+}
+
+test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence" {
+    const FakeWrap = struct {
+        var next_id: usize = 0x10000;
+        var wrap_calls: usize = 0;
+        var release_calls: usize = 0;
+
+        fn reset() void {
+            next_id = 0x10000;
+            wrap_calls = 0;
+            release_calls = 0;
+        }
+        fn wrapNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            wrap_calls += 1;
+            const id = next_id;
+            next_id += 0x100;
+            return @ptrFromInt(id);
+        }
+        fn releaseBuf(_: *anyopaque) void {
+            release_calls += 1;
+        }
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = undefined,
+            .bufferWrapHostNoCopy = wrapNoCopy,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = releaseBuf,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    FakeWrap.reset();
+    var wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &FakeWrap.vt);
+    defer wraps.deinit();
+    var prof_1022: qs.quickdevice.DeviceProfile = .{};
+    defer prof_1022.deinit(std.testing.allocator);
+    try prof_1022.setField(std.testing.allocator, .page_size, 16384, .host);
+    try prof_1022.setField(std.testing.allocator, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof_1022.setField(std.testing.allocator, .recommended_working_set_bytes, 128 * 1024 * 1024, .host);
+    const facts_1022 = try qs.device_facts.initForTest(&prof_1022);
+    defer qs.device_facts.deinitForTest(facts_1022);
+    var dev_sentinel: u64 = 1;
+    const dev: qs.Device = .{
+        .vt = &FakeWrap.vt,
+        .raw = @ptrCast(&dev_sentinel),
+        .info = .{ .backend = .metal },
+        .env = try qs.config.snapshot(),
+        .facts = facts_1022,
+    };
+
+    const PG: usize = qs.types.APPLE_PAGE_SIZE;
+    const TOTAL: usize = 4 * PG;
+    const SLICE_OFF: usize = PG;
+    const SLICE_LEN: usize = PG;
+    const buf_a = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL);
+    defer std.testing.allocator.free(buf_a);
+    const buf_b = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL);
+    defer std.testing.allocator.free(buf_b);
+    const buf_c = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL);
+    defer std.testing.allocator.free(buf_c);
+
+    // 1. Whole wrapped first -> inner slice AND tail slice hitting exact `page_end` (`>=` vs `>`
+    //    mutant) reuse exact same handle with `byte_offset`.
+    const v_whole = try wraps.wrapExternal(dev, buf_a.ptr, TOTAL);
+    const v_slice = try wraps.wrapExternal(dev, buf_a.ptr + SLICE_OFF, SLICE_LEN);
+    const v_tail = try wraps.wrapExternal(dev, buf_a.ptr + 3 * PG, PG);
+    try std.testing.expectEqual(@as(usize, 1), FakeWrap.wrap_calls);
+    try std.testing.expectEqual(v_whole.mtl_buf, v_slice.mtl_buf);
+    try std.testing.expectEqual(SLICE_OFF, v_slice.byte_offset);
+    try std.testing.expectEqual(v_whole.mtl_buf, v_tail.mtl_buf);
+    try std.testing.expectEqual(3 * PG, v_tail.byte_offset);
+    try std.testing.expectEqual(@as(usize, 1), wraps.count());
+
+    const hit_slice = wraps.lookupExternal(buf_a.ptr + SLICE_OFF + 128, 1024) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(v_whole.mtl_buf, hit_slice.mtl_buf);
+    try std.testing.expectEqual(SLICE_OFF + 128, hit_slice.byte_offset);
+    const hit_tail = wraps.lookupExternal(buf_a.ptr + 3 * PG, PG) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(v_whole.mtl_buf, hit_tail.mtl_buf);
+    try std.testing.expectEqual(3 * PG, hit_tail.byte_offset);
+
+    // 2. Reverse order: slice wrapped BEFORE whole -> whole retires old slice from active lookup
+    //    WITHOUT releasing it (so existing non-owning Tensors/views never UAF even with zero
+    //    in-flight CB holds!), and subsequent wraps/lookups converge onto `whole.mtl_buf`.
+    const v_slice_old = try wraps.wrapExternal(dev, buf_b.ptr + SLICE_OFF, SLICE_LEN);
+    try std.testing.expectEqual(@as(usize, 2), FakeWrap.wrap_calls);
+    try std.testing.expectEqual(@as(usize, 2), wraps.count());
+
+    const v_whole_b = try wraps.wrapExternal(dev, buf_b.ptr, TOTAL);
+    try std.testing.expectEqual(@as(usize, 3), FakeWrap.wrap_calls);
+    try std.testing.expect(v_whole_b.mtl_buf != v_slice_old.mtl_buf);
+    // Active map count stays 2 (`buf_a` whole + `buf_b` whole), and ZERO buffers were released!
+    try std.testing.expectEqual(@as(usize, 2), wraps.count());
+    try std.testing.expectEqual(@as(usize, 0), FakeWrap.release_calls);
+
+    const v_slice_new = try wraps.wrapExternal(dev, buf_b.ptr + SLICE_OFF, SLICE_LEN);
+    try std.testing.expectEqual(@as(usize, 3), FakeWrap.wrap_calls);
+    try std.testing.expectEqual(v_whole_b.mtl_buf, v_slice_new.mtl_buf);
+    try std.testing.expectEqual(SLICE_OFF, v_slice_new.byte_offset);
+
+    // 3. Partial overlap (B1 regression test — matches `SafetensorsFile.makeResident` chunk +
+    //    straddle tensor): NEITHER chunk0 nor straddle is released, and both remain directly
+    //    lookup-able in `WrapCache`!
+    const chunk0 = try wraps.wrapExternal(dev, buf_c.ptr, 2 * PG); // pages [0, 2)
+    const straddle = try wraps.wrapExternal(dev, buf_c.ptr + PG + 100, PG); // pages [1, 3)
+    try std.testing.expectEqual(@as(usize, 0), FakeWrap.release_calls);
+    const hit_chunk0 = wraps.lookupExternal(buf_c.ptr, 2 * PG) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(chunk0.mtl_buf, hit_chunk0.mtl_buf);
+    const hit_straddle = wraps.lookupExternal(buf_c.ptr + PG + 100, PG) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(straddle.mtl_buf, hit_straddle.mtl_buf);
+    // Sub-slice inside chunk0 (page 0) still reuses chunk0!
+    const hit_p0 = wraps.lookupExternal(buf_c.ptr + 64, 512) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(chunk0.mtl_buf, hit_p0.mtl_buf);
+    try std.testing.expectEqual(@as(usize, 64), hit_p0.byte_offset);
+
+    // 4. `invalidateRange` on `buf_b` releases BOTH `v_whole_b` AND the retired `v_slice_old`,
+    //    leaving `buf_a` and `buf_c` intact.
+    wraps.invalidateRange(buf_b.ptr, TOTAL, false);
+    try std.testing.expectEqual(@as(usize, 2), FakeWrap.release_calls);
+    try std.testing.expect(wraps.lookupExternal(buf_b.ptr + SLICE_OFF, SLICE_LEN) == null);
+    try std.testing.expect(wraps.lookupExternal(buf_a.ptr, SLICE_LEN) != null);
+    try std.testing.expect(wraps.lookupExternal(buf_c.ptr, 2 * PG) != null);
+}
+
 test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_sdpa, and mlx SDPA 2-pass" {
     const Case = struct {
         name: []const u8,
@@ -9855,4 +10556,8 @@ test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_s
         try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx.shouldUseMlxSdpa2Pass(info_nm, 8, 8, 1024));
         try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx.mlxSdpa2PassBlocks(info_nm, 8, 1, 16384));
     }
+}
+
+test {
+    _ = @import("pagesize_slice_b_tests.zig");
 }
