@@ -5713,6 +5713,27 @@ pub const rows = [_]Row{
             },
         },
     },
+    // Proof Test 9 (#366 / #826): confine any string literal equal to `quickdevice.yaml` or
+    // ending in `/quickdevice.yaml` (ASCII case-insensitive, matching `isProjectOverlayName`)
+    // to `probe.project_overlay_name`. Boundary: inspects single string-literal tokens (split
+    // comptime concatenations like `"a" ++ "b"` are not folded).
+    .{
+        .id = "QD-OVERLAY-1",
+        .added_by = "recipes-s1-366-gate",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickdevice/src/probe.zig", .decl = "project_overlay_name" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .strings_match_only_in_owners = .{
+                .exact = &.{"quickdevice." ++ "yaml"},
+                .suffixes = &.{"/quickdevice." ++ "yaml"},
+                .ignore_case = true,
+            },
+        },
+    },
     .{
         .id = "QD-PROBE-1",
         .added_by = "recipes-s1b",
