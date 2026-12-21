@@ -2980,7 +2980,7 @@ pub const NativeDirectSession = struct {
 
 /// Record-only Metal 4 concurrent capture & replay graph over `ext.replay.ReplayGraph`.
 /// Captures `mlx_*` and `mlx_fast_metal_kernel_apply` ops WITHOUT committing, schedules
-/// concurrent waves via `scheduleConcurrentGraphWithPatchBufs()`, compacts scratch allocations via
+/// concurrent waves via `scheduleConcurrentGraphWithPatches()`, compacts scratch allocations via
 /// `compactGraphArena()` into an exact-sized resident `exec_arena`, and replays inside a
 /// SINGLE `MTLDispatchTypeConcurrent` encoder with fresh refcounted `SlabPool` output boxes
 /// (zero `exec_arena` output aliasing across segments or rounds).
@@ -3015,7 +3015,7 @@ pub const NativeGraph = struct {
         const_arena: ?ext.Arena = null,
         rec_enc: ext.Encoder,
         allocs: std.ArrayListUnmanaged(ext.replay.ArenaAlloc) = .empty,
-        in_bufs: std.ArrayListUnmanaged(?*anyopaque) = .empty,
+        in_tensors: std.ArrayListUnmanaged(ext.Tensor) = .empty,
         retained: std.ArrayListUnmanaged(*ArrayBox) = .empty,
         session: ActiveSession = undefined,
         prev_session: ?*ActiveSession = null,
@@ -3041,8 +3041,6 @@ pub const NativeGraph = struct {
     in_count: usize = 0,
     direct_out_count: usize = 0,
     input_is_write: std.ArrayListUnmanaged(bool) = .empty,
-    in_alias_id: std.ArrayListUnmanaged(u16) = .empty,
-    in_cap_ext_buf: std.ArrayListUnmanaged(?*anyopaque) = .empty,
     in_specs: std.ArrayListUnmanaged(InputSpec) = .empty,
     out_specs: std.ArrayListUnmanaged(ext.Tensor) = .empty,
     out_patch_ids: std.ArrayListUnmanaged(?u16) = .empty,
@@ -3088,8 +3086,6 @@ pub const NativeGraph = struct {
         self.retained_is_write.deinit(self.allocator);
         self.mutable_retained_bufs.deinit(self.allocator);
         self.input_is_write.deinit(self.allocator);
-        self.in_alias_id.deinit(self.allocator);
-        self.in_cap_ext_buf.deinit(self.allocator);
         self.in_specs.deinit(self.allocator);
         self.out_specs.deinit(self.allocator);
         self.out_patch_ids.deinit(self.allocator);
@@ -3131,11 +3127,9 @@ pub const NativeGraph = struct {
         self.direct_out_count = 0;
         self.internal_barriers = 0;
         self.in_specs.clearRetainingCapacity();
-        self.in_cap_ext_buf.clearRetainingCapacity();
         self.n_waves = 0;
         self.compacted_bytes = 0;
         self.input_is_write.clearRetainingCapacity();
-        self.in_alias_id.clearRetainingCapacity();
         self.out_specs.clearRetainingCapacity();
         self.out_patch_ids.clearRetainingCapacity();
         self.out_direct_patch_ids.clearRetainingCapacity();
@@ -3182,14 +3176,14 @@ pub const NativeGraph = struct {
         if (src.storage == .empty) return ext.Error.InvalidShape;
         const pid: u16 = std.math.cast(u16, self.in_count) orelse return ext.Error.BufferSlotOverflow;
 
-        cs.in_bufs.append(self.allocator, src.tensor.mtl_buf) catch return ext.Error.OutOfMemory;
+        cs.in_tensors.append(self.allocator, src.tensor) catch return ext.Error.OutOfMemory;
         self.in_specs.append(self.allocator, .{
             .dtype = src.tensor.dtype,
             .ndim = src.tensor.ndim,
             .shape = src.tensor.shape,
             .strides = src.tensor.strides,
         }) catch {
-            _ = cs.in_bufs.pop();
+            _ = cs.in_tensors.pop();
             return ext.Error.OutOfMemory;
         };
 
@@ -3198,7 +3192,7 @@ pub const NativeGraph = struct {
         t.patch_rel_offset = 0;
 
         const proxy = std.heap.c_allocator.create(ArrayBox) catch {
-            _ = cs.in_bufs.pop();
+            _ = cs.in_tensors.pop();
             _ = self.in_specs.pop();
             return ext.Error.OutOfMemory;
         };
@@ -3214,7 +3208,7 @@ pub const NativeGraph = struct {
         unwindSession(&cs.session);
         for (cs.retained.items) |rb| rb.release();
         cs.retained.deinit(std.heap.c_allocator);
-        cs.in_bufs.deinit(self.allocator);
+        cs.in_tensors.deinit(self.allocator);
         cs.allocs.deinit(std.heap.c_allocator);
         if (cs.const_arena) |*ca| {
             _ = ca.buf.evictResidency();
@@ -3228,7 +3222,6 @@ pub const NativeGraph = struct {
         self.direct_out_count = 0;
         self.internal_barriers = 0;
         self.in_specs.clearRetainingCapacity();
-        self.in_cap_ext_buf.clearRetainingCapacity();
         self.out_direct_patch_ids.clearRetainingCapacity();
         self.ext_write_bufs.clearRetainingCapacity();
         self.mutable_retained_bufs.clearRetainingCapacity();
@@ -3237,7 +3230,7 @@ pub const NativeGraph = struct {
         self.retained_is_write.clearRetainingCapacity();
     }
 
-    /// Finalize record-only capture: runs `scheduleConcurrentGraphWithPatchBufs()` +
+    /// Finalize record-only capture: runs `scheduleConcurrentGraphWithPatches()` +
     /// direct output binding + `compactGraphArena()` into an exact-sized resident `exec_arena`
     /// and frees the capture arena. Fails with `ext.Error.UnsupportedOperation` if any op was
     /// non-recordable so callers cleanly fall back to `NativeDirectSession`.
@@ -3248,7 +3241,7 @@ pub const NativeGraph = struct {
         defer {
             for (cs.retained.items) |rb| rb.release();
             cs.retained.deinit(std.heap.c_allocator);
-            cs.in_bufs.deinit(self.allocator);
+            cs.in_tensors.deinit(self.allocator);
             cs.allocs.deinit(std.heap.c_allocator);
             if (cs.const_arena) |*ca| {
                 _ = ca.buf.evictResidency();
@@ -3271,8 +3264,6 @@ pub const NativeGraph = struct {
             self.has_managed_retained = false;
             self.ext_write_has_managed = false;
             self.input_is_write.clearRetainingCapacity();
-            self.in_alias_id.clearRetainingCapacity();
-            self.in_cap_ext_buf.clearRetainingCapacity();
             self.in_specs.clearRetainingCapacity();
             self.releaseResources();
         }
@@ -3296,11 +3287,10 @@ pub const NativeGraph = struct {
             self.out_patch_ids.appendAssumeCapacity(ob.tensor.patch_id);
         }
 
-        var sched = try self.graph.scheduleConcurrentGraphWithPatchBufs(
+        var sched = try self.graph.scheduleConcurrentGraphWithPatches(
             cs.allocs.items,
             cap_raw,
-            self.in_count,
-            cs.in_bufs.items,
+            cs.in_tensors.items,
             self.enable_concurrent,
         );
         defer sched.deinit(self.allocator);
@@ -3345,7 +3335,7 @@ pub const NativeGraph = struct {
 
             var has_write_binding = false;
             for (self.graph.bindings.items) |b| {
-                if (b.kind == .buffer and b.mtl_buf == cap_raw and b.is_write) {
+                if (b.kind == .buffer and b.bind_buf == cap_raw and b.is_write) {
                     if (ext.replay.findArenaAlloc(cs.allocs.items, b.offset_or_len) == ai) {
                         has_write_binding = true;
                         break;
@@ -3358,13 +3348,15 @@ pub const NativeGraph = struct {
             self.out_direct_patch_ids.items[oi] = next_pid;
             self.direct_out_count += 1;
 
+            const cap_base: ext.replay.SlotBinding.Base = .{
+                .raw = cap_raw,
+                .host_ptr = if (cs.cap_arena.buf.ptr) |p| p + al.old_off else null,
+                .off = al.old_off,
+            };
             for (self.graph.bindings.items) |*b| {
-                if (b.kind == .buffer and b.mtl_buf == cap_raw) {
+                if (b.kind == .buffer and b.bind_buf == cap_raw) {
                     if (ext.replay.findArenaAlloc(cs.allocs.items, b.offset_or_len) == ai) {
-                        b.kind = .patch_tensor;
-                        b.patch_id = next_pid;
-                        b.offset_or_len = b.offset_or_len - al.old_off;
-                        b.mtl_buf = null;
+                        b.toPatch(next_pid, cap_base);
                     }
                 }
             }
@@ -3401,23 +3393,6 @@ pub const NativeGraph = struct {
             }
         }
 
-        // Record capture-time alias groups so replay can detect any unmodeled runtime buffer aliasing.
-        self.in_alias_id.ensureTotalCapacity(self.allocator, self.in_count) catch return ext.Error.OutOfMemory;
-        for (0..self.in_count) |pi| {
-            var gid: u16 = @intCast(pi);
-            if (pi < cs.in_bufs.items.len) {
-                if (cs.in_bufs.items[pi]) |mb| {
-                    for (0..pi) |pj| {
-                        if (cs.in_bufs.items[pj] == mb) {
-                            gid = @intCast(pj);
-                            break;
-                        }
-                    }
-                }
-            }
-            self.in_alias_id.appendAssumeCapacity(gid);
-        }
-
         const gr = std.heap.c_allocator.create(GraphResources) catch return ext.Error.OutOfMemory;
         gr.* = .{
             .hold = ext.Hold.init(GraphResources.dropHold, rt.ctx.holdContext()),
@@ -3433,9 +3408,11 @@ pub const NativeGraph = struct {
             gr.hold.ctx.commitResident();
             const real_raw = exec_ar.buf.raw;
             const real_ptr = exec_ar.buf.ptr;
+            const dummy_base: ext.replay.SlotBinding.Base = .{ .raw = dummy_raw, .host_ptr = null, .off = 0 };
+            const real_base: ext.replay.SlotBinding.Base = .{ .raw = real_raw, .host_ptr = real_ptr, .off = 0 };
             for (self.graph.bindings.items) |*b| {
-                if (b.kind == .buffer and b.mtl_buf == dummy_raw) {
-                    b.mtl_buf = real_raw;
+                if (b.kind == .buffer and b.bind_buf == dummy_raw) {
+                    b.relocate(dummy_base, real_base);
                 }
             }
             for (self.out_specs.items) |*os| {
@@ -3460,7 +3437,7 @@ pub const NativeGraph = struct {
         const exec_raw_opt: ?*anyopaque = if (gr.exec_arena) |ea| ea.buf.raw else null;
         for (self.graph.bindings.items) |b| {
             if (b.kind == .buffer and b.is_write) {
-                if (b.mtl_buf) |mb| {
+                if (b.bind_buf) |mb| {
                     if (exec_raw_opt == null or mb != exec_raw_opt.?) {
                         var seen = false;
                         for (self.ext_write_bufs.items) |ex| {
@@ -3512,31 +3489,6 @@ pub const NativeGraph = struct {
                 }
             }
             self.retained_is_write.appendAssumeCapacity(is_w);
-        }
-
-        self.in_cap_ext_buf.clearRetainingCapacity();
-        self.in_cap_ext_buf.ensureTotalCapacity(self.allocator, self.in_count) catch return ext.Error.OutOfMemory;
-        for (0..self.in_count) |pi| {
-            var matched_ext: ?*anyopaque = null;
-            if (pi < cs.in_bufs.items.len) {
-                if (cs.in_bufs.items[pi]) |mb| {
-                    for (self.ext_write_bufs.items) |eb| {
-                        if (eb == mb) {
-                            matched_ext = mb;
-                            break;
-                        }
-                    }
-                    if (matched_ext == null) {
-                        for (cs.retained.items) |rb| {
-                            if (rb.tensor.mtl_buf == mb) {
-                                matched_ext = mb;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            self.in_cap_ext_buf.appendAssumeCapacity(matched_ext);
         }
 
         // Pre-bake flat C-ABI replay tables for single-call cached-IMP Metal encoding.
@@ -3601,40 +3553,6 @@ pub const NativeGraph = struct {
         return .{ .pts = dst_slice, .in_boxes = box_slice };
     }
 
-    fn hasUnmodeledReplayAlias(self: *const NativeGraph, pts: []const ext.Tensor) bool {
-        const n_in = self.in_count;
-        if (n_in == 0) return false;
-        for (0..n_in) |i| {
-            const bi = pts[i].mtl_buf orelse continue;
-            const wi = self.input_is_write.items[i];
-            for (i + 1..n_in) |j| {
-                const bj = pts[j].mtl_buf orelse continue;
-                if (bi == bj and (wi or self.input_is_write.items[j]) and
-                    self.in_alias_id.items[i] != self.in_alias_id.items[j])
-                {
-                    return true;
-                }
-            }
-            const cap_ext = if (i < self.in_cap_ext_buf.items.len) self.in_cap_ext_buf.items[i] else null;
-            for (self.ext_write_bufs.items) |eb| {
-                if (bi == eb and cap_ext != bi) {
-                    return true;
-                }
-            }
-            if (wi) {
-                if (self.resources) |gr| {
-                    for (gr.retained_boxes.items) |rb| {
-                        const rb_buf = rb.tensor.mtl_buf orelse continue;
-                        if (bi == rb_buf and cap_ext != bi) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
     /// Replays this `NativeGraph` directly into `ActiveStream`'s already-open concurrent
     /// `MTLComputeCommandEncoder` with ZERO command-buffer splits and direct output binding
     /// into freshly-allocated refcounted `SlabPool` boxes (zero `encodeTensorCopy` wave for
@@ -3663,9 +3581,8 @@ pub const NativeGraph = struct {
         const resolved = try self.resolvePatchTensors(dynamic_inputs, &stack_pts, &heap_pts, &stack_boxes, &heap_boxes);
         const pts = resolved.pts;
         const in_boxes = resolved.in_boxes;
-        if (self.enable_concurrent and self.hasUnmodeledReplayAlias(pts)) {
-            return ext.Error.UnsupportedOperation;
-        }
+        const early_mode: ext.ReplayGraph.BarrierMode = if (self.enable_concurrent) .scheduled else .every_cmd;
+        try self.graph.checkLive(pts[0..self.in_count], early_mode, rt.ctx.dev.vt.kind);
 
         // Allocate fresh refcounted SlabPool boxes outside `rt.stream.mu` so callers NEVER receive
         // raw `exec_arena` pointers and `SlabPool` lock ordering stays strictly outside `stream.mu`.
@@ -3899,9 +3816,8 @@ pub const NativeGraph = struct {
         const resolved = try self.resolvePatchTensors(dynamic_inputs, &stack_pts, &heap_pts, &stack_boxes, &heap_boxes);
         const pts = resolved.pts;
         const in_boxes = resolved.in_boxes;
-        if (self.enable_concurrent and self.hasUnmodeledReplayAlias(pts)) {
-            return ext.Error.UnsupportedOperation;
-        }
+        const early_mode: ext.ReplayGraph.BarrierMode = if (self.enable_concurrent) .scheduled else .none;
+        try self.graph.checkLive(pts[0..self.in_count], early_mode, rt.ctx.dev.vt.kind);
 
         // Allocate fresh refcounted SlabPool boxes for every non-pass-through output so callers
         // NEVER receive raw `exec_arena` pointers (eliminates cross-segment & cross-round aliasing).

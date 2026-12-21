@@ -8540,4 +8540,36 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        // Single-owner binding-location write fence (#1022): outside `src/replay.zig`,
+        // `SlotBinding` location fields (`bind_buf`, `offset_or_len`, `host_lo`, `host_hi`,
+        // `span_back`, `span_len`) may be read or declared on structs, never written directly
+        // (`assign_lhs`, `assign_compound_lhs`, `struct_init_field_name`, `unary_address_of`).
+        .id = "REP-LOC-1",
+        .added_by = "binding-metadata-owner",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/replay.zig" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .no_binop_on_field = .{
+                .fields = &.{ "bind_buf", "offset_or_len", "host_lo", "host_hi", "span_back", "span_len" },
+                .passing_positions = &.{
+                    .root,                   .container_field_decl,   .container_field_type,    .container_field_align,
+                    .container_field_default, .struct_init_field_value, .struct_init_type,       .array_init_elem,
+                    .array_init_type,        .var_init,               .var_type_or_attr,        .assign_rhs,
+                    .assign_compound_rhs,    .call_callee,            .call_arg,                .builtin_arg,
+                    .field_access_base,      .index_base,             .index_key,               .slice_base,
+                    .slice_bound,            .compare,                .binop_arith,             .binop_bitwise,
+                    .binop_bool,             .binop_other,            .unary_deref,             .unary_try,
+                    .unary_other,            .catch_lhs,              .catch_rhs,               .return_val,
+                    .break_or_continue_val,  .defer_or_errdefer,      .if_cond,                 .if_branch,
+                    .while_part,             .for_part,               .switch_cond,             .switch_case,
+                    .block_stmt,             .type_expr,              .destructure,             .asm_part,
+                    .decl_other,
+                },
+            },
+        },
+    },
 };

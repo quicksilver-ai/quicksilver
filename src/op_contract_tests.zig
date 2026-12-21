@@ -1389,12 +1389,15 @@ test "op_contract T1R: ReplayGraph.replay dispatches threadgroups and threads vi
     var graph = qs.ReplayGraph.init(std.testing.allocator);
     defer graph.deinit();
 
+    const t0 = try qs.Tensor.initContiguous(@ptrFromInt(0x10000), 0, null, &.{4}, .float32);
+    const t1 = try qs.Tensor.initContiguous(@ptrFromInt(0x20000), 0, null, &.{4}, .float32);
+
     var c0 = graph.beginCmd();
-    try c0.bindBuffer(0, @ptrFromInt(0x10000), 0);
+    try c0.bindTensor(0, t0);
     try c0.finish(pso_compiled, .{ 2, 1, 1 }, .{ 32, 1, 1 }, true, false);
 
     var c1 = graph.beginCmd();
-    try c1.bindBuffer(0, @ptrFromInt(0x20000), 0);
+    try c1.bindTensor(0, t1);
     try c1.finish(pso_synth, .{ 64, 1, 1 }, .{ 32, 1, 1 }, false, true);
 
     var cb = try qs.CommandBuffer.begin(stream, true);

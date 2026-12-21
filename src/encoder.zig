@@ -847,17 +847,7 @@ pub const CommandBuffer = struct {
 
 const StagedSlot = struct {
     active: bool = false,
-    kind: replay_mod.BindingKind = .buffer,
-    is_write: bool = true,
-    mtl_buf: ?*anyopaque = null,
-    offset_or_len: usize = 0,
-    patch_id: u16 = 0,
-    bytes_pool_off: u32 = 0,
-    host_lo: usize = 0,
-    host_hi: usize = 0,
-    verify_span_bytes: usize = 0,
-    verify_name_off: u32 = 0,
-    verify_name_len: u16 = 0,
+    binding: replay_mod.SlotBinding = .{},
 };
 
 /// Compute command encoder wrapper.
@@ -1157,10 +1147,11 @@ pub const Encoder = struct {
     }
 
     /// Replay-internal raw buffer bind used ONLY by `ReplayGraph.replayWithMode` for static
-    /// `.buffer` bindings. In Debug builds, skips recording `buf_handle` as unbound ONLY when
-    /// a graph-level hold was attached via `addGraphHold`.
+    /// `.buffer` bindings on live encoders. Refused while recording (use `setTensor` or
+    /// `stageSlotBindingFromReplay`).
     pub fn setBufferFromReplay(self: *Encoder, buf_handle: *anyopaque, offset: usize, index: u32) Error!void {
         try self.verifyLive(false);
+        if (self.recorder != null) return Error.UnsupportedOperation;
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
         if (self.raw) |raw| {
@@ -1171,36 +1162,35 @@ pub const Encoder = struct {
             }
             self.vt.encSetBuffer(raw, buf_handle, offset, index);
         }
-        if (self.recorder != null) {
-            self.staged_slots[index] = .{
-                .active = true,
-                .kind = .buffer,
-                .mtl_buf = buf_handle,
-                .offset_or_len = offset,
-            };
-        }
+    }
+
+    /// Replay-internal staging helper used ONLY by `ReplayGraph.replayWithMode` when replaying a
+    /// recorded graph into another recording `Encoder`, preserving all location metadata intact.
+    pub fn stageSlotBindingFromReplay(self: *Encoder, binding: replay_mod.SlotBinding) Error!void {
+        try self.verifyLive(false);
+        if (self.recorder == null) return Error.UnsupportedOperation;
+        if (binding.slot >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
+        self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(binding.slot)));
+        self.staged_slots[binding.slot] = .{
+            .active = true,
+            .binding = binding,
+        };
     }
 
     pub fn setBufferHeld(self: *Encoder, buf_handle: *anyopaque, owner_hold: *Hold, offset: usize, index: u32) Error!void {
         try self.verifyLive(false);
+        if (self.recorder != null) return Error.UnsupportedOperation;
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
         if (self.raw) |raw| {
             try self.addHoldFast(owner_hold, buf_handle);
             self.vt.encSetBuffer(raw, buf_handle, offset, index);
         }
-        if (self.recorder != null) {
-            self.staged_slots[index] = .{
-                .active = true,
-                .kind = .buffer,
-                .mtl_buf = buf_handle,
-                .offset_or_len = offset,
-            };
-        }
     }
 
     pub fn setBuffer(self: *Encoder, buf_handle: *anyopaque, offset: usize, index: u32) Error!void {
         try self.verifyLive(false);
+        if (self.recorder != null) return Error.UnsupportedOperation;
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
         if (self.raw) |raw| {
@@ -1208,14 +1198,6 @@ pub const Encoder = struct {
                 _ = g_cmd_states.withLocked(self.handle, buf_handle, CommandBuffer.recordUnboundBufLocked);
             }
             self.vt.encSetBuffer(raw, buf_handle, offset, index);
-        }
-        if (self.recorder != null) {
-            self.staged_slots[index] = .{
-                .active = true,
-                .kind = .buffer,
-                .mtl_buf = buf_handle,
-                .offset_or_len = offset,
-            };
         }
     }
 
@@ -1229,12 +1211,11 @@ pub const Encoder = struct {
         if (self.recorder) |graph| {
             const bytes: [*]const u8 = @ptrCast(ptr);
             const pool_off: u32 = @intCast(graph.bytes_pool.items.len);
+            const sb = try replay_mod.SlotBinding.fromInlineBytes(@intCast(index), pool_off, len);
             graph.bytes_pool.appendSlice(graph.allocator, bytes[0..len]) catch return Error.OutOfMemory;
             self.staged_slots[index] = .{
                 .active = true,
-                .kind = .inline_bytes,
-                .offset_or_len = len,
-                .bytes_pool_off = pool_off,
+                .binding = sb,
             };
         }
     }
@@ -1258,7 +1239,6 @@ pub const Encoder = struct {
     fn setTensorAccess(self: *Encoder, tensor: Tensor, index: u32, is_write: bool, verify_name: []const u8) Error!void {
         try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
-        const span_bytes: usize = if (comptime VERIFY_READONLY_INPUTS) tensor.nbytes() else 0;
         if (tensor.mtl_buf) |b| {
             self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
             if (self.raw) |raw| {
@@ -1270,46 +1250,19 @@ pub const Encoder = struct {
                 self.vt.encSetBuffer(raw, b, tensor.byte_offset, index);
             }
             if (self.recorder) |graph| {
-                const hrange = tensor.hostByteSpan();
-                const host_lo: usize = if (hrange) |hr| hr.lo else 0;
-                const host_hi: usize = if (hrange) |hr| hr.hi else 0;
-                var name_off: u32 = 0;
-                var name_len: u16 = 0;
+                var sb = try replay_mod.SlotBinding.fromTensor(@intCast(index), is_write, tensor);
                 if (comptime VERIFY_READONLY_INPUTS) {
                     if (verify_name.len > 0) {
                         const clen = @min(verify_name.len, std.math.maxInt(u16));
-                        name_off = @intCast(graph.bytes_pool.items.len);
+                        sb.verify_name_off = @intCast(graph.bytes_pool.items.len);
                         graph.bytes_pool.appendSlice(graph.allocator, verify_name[0..clen]) catch return Error.OutOfMemory;
-                        name_len = @intCast(clen);
+                        sb.verify_name_len = @intCast(clen);
                     }
                 }
-                if (tensor.patch_id) |pid| {
-                    self.staged_slots[index] = .{
-                        .active = true,
-                        .kind = .patch_tensor,
-                        .is_write = is_write,
-                        .patch_id = pid,
-                        .offset_or_len = tensor.patch_rel_offset,
-                        .host_lo = host_lo,
-                        .host_hi = host_hi,
-                        .verify_span_bytes = span_bytes,
-                        .verify_name_off = name_off,
-                        .verify_name_len = name_len,
-                    };
-                } else {
-                    self.staged_slots[index] = .{
-                        .active = true,
-                        .kind = .buffer,
-                        .is_write = is_write,
-                        .mtl_buf = b,
-                        .offset_or_len = tensor.byte_offset,
-                        .host_lo = host_lo,
-                        .host_hi = host_hi,
-                        .verify_span_bytes = span_bytes,
-                        .verify_name_off = name_off,
-                        .verify_name_len = name_len,
-                    };
-                }
+                self.staged_slots[index] = .{
+                    .active = true,
+                    .binding = sb,
+                };
             }
         } else if (tensor.inline_ptr) |p| {
             const nb = tensor.nbytes();
@@ -1318,25 +1271,20 @@ pub const Encoder = struct {
             self.bound_inline_mask |= (@as(u32, 1) << @as(u5, @intCast(index)));
             if (self.raw) |raw| self.vt.encSetBytes(raw, p, nb, index);
             if (self.recorder) |graph| {
-                if (tensor.patch_id) |pid| {
+                if (tensor.patch_id != null) {
+                    const sb = try replay_mod.SlotBinding.fromTensor(@intCast(index), is_write, tensor);
                     self.staged_slots[index] = .{
                         .active = true,
-                        .kind = .patch_tensor,
-                        .is_write = is_write,
-                        .patch_id = pid,
-                        .offset_or_len = tensor.patch_rel_offset,
-                        .verify_span_bytes = span_bytes,
+                        .binding = sb,
                     };
                 } else {
                     const bytes: [*]const u8 = @ptrCast(p);
                     const pool_off: u32 = @intCast(graph.bytes_pool.items.len);
+                    const sb = try replay_mod.SlotBinding.fromInlineBytes(@intCast(index), pool_off, nb);
                     graph.bytes_pool.appendSlice(graph.allocator, bytes[0..nb]) catch return Error.OutOfMemory;
                     self.staged_slots[index] = .{
                         .active = true,
-                        .kind = .inline_bytes,
-                        .is_write = false,
-                        .offset_or_len = nb,
-                        .bytes_pool_off = pool_off,
+                        .binding = sb,
                     };
                 }
             }
@@ -1386,7 +1334,7 @@ pub const Encoder = struct {
             for (self.staged_slots, 0..) |s, idx| {
                 if (!s.active) continue;
                 const reflected_write = (ws & (@as(u32, 1) << @as(u5, @intCast(idx)))) != 0;
-                if (s.kind == .inline_bytes and reflected_write) return Error.UnsupportedOperation;
+                if (s.binding.kind == .inline_bytes and reflected_write) return Error.UnsupportedOperation;
             }
         }
         const binding_start: u32 = @intCast(graph.bindings.items.len);
@@ -1398,20 +1346,9 @@ pub const Encoder = struct {
                 ((ws & (@as(u32, 1) << @as(u5, @intCast(idx)))) != 0)
             else
                 false;
-            graph.bindings.append(graph.allocator, .{
-                .slot = @intCast(idx),
-                .kind = s.kind,
-                .is_write = s.is_write or reflected_write,
-                .mtl_buf = s.mtl_buf,
-                .offset_or_len = s.offset_or_len,
-                .bytes_pool_off = s.bytes_pool_off,
-                .patch_id = s.patch_id,
-                .host_lo = s.host_lo,
-                .host_hi = s.host_hi,
-                .verify_span_bytes = s.verify_span_bytes,
-                .verify_name_off = s.verify_name_off,
-                .verify_name_len = s.verify_name_len,
-            }) catch return Error.OutOfMemory;
+            var b = s.binding;
+            b.is_write = b.is_write or reflected_write;
+            graph.bindings.append(graph.allocator, b) catch return Error.OutOfMemory;
             binding_count += 1;
         }
         graph.cmds.append(graph.allocator, .{

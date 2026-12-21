@@ -920,12 +920,12 @@ test "gpu: Wave 19 baked ReplayGraph cached-IMP batch replay 0-ULP parity (sched
     {
         var b0 = graph.beginCmd();
         try b0.bindPatchSlotOffset(0, 0, slice_bytes);
-        try b0.bindBuffer(1, mid_t.mtl_buf.?, mid_t.byte_offset);
+        try b0.bindTensor(1, mid_t);
         try b0.bindBytes(2, std.mem.asBytes(&p0));
         try b0.finish(pso, .{ @intCast(n_elems), 1, 1 }, .{ 64, 1, 1 }, false, false);
 
         var b1 = graph.beginCmd();
-        try b1.bindBuffer(0, mid_t.mtl_buf.?, mid_t.byte_offset);
+        try b1.bindTensor(0, mid_t);
         try b1.bindPatchSlotOffset(1, 1, slice_bytes);
         try b1.bindBytes(2, std.mem.asBytes(&p1));
         try b1.finish(pso, .{ @intCast(n_elems), 1, 1 }, .{ 64, 1, 1 }, false, true);
@@ -1115,15 +1115,16 @@ test "gpu: T-P0-TGMEM (#481) sticky setThreadgroupMemoryLength resets across dis
     {
         var graph = qs.ReplayGraph.init(std.testing.allocator);
         defer graph.deinit();
+        const out_t = try qs.Tensor.initContiguous(out_buf.raw, 0, out_buf.ptr, &.{4}, .uint32);
         {
             var c0 = graph.beginCmd();
-            try c0.bindBuffer(0, out_buf.raw, 0);
+            try c0.bindTensor(0, out_t);
             c0.setSharedMem(24 * 1024, 0);
             try c0.finish(pso_dyn, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
         }
         {
             var c1 = graph.beginCmd();
-            try c1.bindBuffer(0, out_buf.raw, 0);
+            try c1.bindTensor(0, out_t);
             try c1.finish(pso_static, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, true);
         }
         var cb = try ctx.beginCommandBuffer(false);

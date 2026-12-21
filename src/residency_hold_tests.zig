@@ -838,7 +838,8 @@ test "residency #528: Debug verify_graph refuses unheld buffer at commit and acc
             .math_mode = .fast,
         };
         var cmd = graph.beginCmd();
-        try cmd.bindBuffer(0, @ptrFromInt(0x9600), 0); // static graph buffer
+        const static_t = try qs.Tensor.initContiguous(@ptrFromInt(0x9600), 0, null, &.{4}, .float32);
+        try cmd.bindTensor(0, static_t); // static graph buffer
         try cmd.bindPatchSlot(1, 0); // dynamic patch slot 0
         try cmd.finish(pso, .{ 1, 1, 1 }, .{ 32, 1, 1 }, true, false);
 
