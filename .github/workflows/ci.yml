@@ -88,7 +88,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: PR fast host-only gate (mg1-graph-audit, fsopen, static checks; full macOS runs on merge_group and main)
+      - name: PR fast host-only gate (zigcheck, mg1-graph-audit, fsopen, static checks; full macOS runs on merge_group and main)
         if: github.event_name == 'pull_request'
         run: |
           ZIG_VER="0.17.1"
@@ -105,7 +105,7 @@ jobs:
           ruby scripts/check-workflow-pipefail.rb
           python3 scripts/test-check-kernel-owners.py
           python3 scripts/check-kernel-owners.py
-          zig build mg1-graph-audit -Dprecompile-metal=false
+          zig build zigcheck -Dprecompile-metal=false
           zig build fsopen-test
 
       - name: Install Zig 0.17.1 and pinned Metal toolchain
