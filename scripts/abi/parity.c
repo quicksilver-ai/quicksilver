@@ -433,6 +433,30 @@ MIXED_FORM(f_mixed_remainder,mlx_remainder(&y,x,b,s))
 MIXED_FORM(f_mixed_power,mlx_power(&y,x,b,s))
 MIXED_FORM(f_mixed_left_shift,mlx_left_shift(&y,x,b,s))
 MIXED_FORM(f_mixed_right_shift,mlx_right_shift(&y,x,b,s))
+static mlx_array in_hashed(const row *r,int k) {
+    note_input(r,r->dt);
+    return make_hashed_int(r->dt,r->dims,r->rank,r->seeds[k]);
+}
+// Equal seeds pair each special value with itself; different seeds pair it with another.
+static const float specials[]={0.f,-0.f,1e-8f,-1e-8f,.5f,-.5f,1,-1,.6931472f,10,-10,87.5f,88,89,-88,-89,
+                               100,-100,1e-30f,-1e-30f,INFINITY,-INFINITY,NAN,-NAN};
+static mlx_array in_special(const row *r,int k) {
+    note_input(r,r->dt);
+    int n=r->dims[0],count=(int)(sizeof specials/sizeof specials[0]);
+    unsigned char *data=malloc((size_t)n*4);
+    for(int i=0;i<n;i++){
+        float v=specials[(i+r->seeds[k])%count];
+        switch(r->dt){
+            case MLX_FLOAT32: ((float*)data)[i]=v; break;
+            case MLX_FLOAT16: ((_Float16*)data)[i]=(_Float16)v; break;
+            case MLX_BFLOAT16: ((uint16_t*)data)[i]=bf16_bits(v); break;
+            default: fprintf(stderr,"no special values for dtype %d\n",r->dt); exit(3);
+        }
+    }
+    mlx_array a=mlx_array_new_data(data,r->dims,1,r->dt);
+    free(data);
+    return a;
+}
 // Integer edges, both inputs in the row's dtype: element i pairs x = xs[i/10%8] with b = bs[i%10],
 // written as the dtype's low bits, so a row of 80 elements holds every pair once.
 static mlx_array make_edges(const row *r,bool second) {
