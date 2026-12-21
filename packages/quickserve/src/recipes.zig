@@ -1606,7 +1606,13 @@ pub fn resolveProjectBackend(
     errdefer res.deinit(allocator);
 
     if (in_qpk_project) {
-        var check = try qpl.checkLock(allocator, io, opts.project_dir, res.backend, &res.profile);
+        const lock_triple = try qpl.tripleFor(res.backend, res.profile.os.asString(), res.profile.arch.asString());
+        var check = try qpl.checkLock(
+            allocator,
+            io,
+            opts.project_dir,
+            lock_triple,
+        );
         check.deinit(allocator);
     }
 

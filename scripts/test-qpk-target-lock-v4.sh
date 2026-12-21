@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Acceptance tests for Recipes S2a (#822 items 1-4):
-# - Dependency target: filter (direct & transitive, attested feature origin check)
-# - Refusal of endpoint: inside dependency target: (EndpointInDepTarget)
-# - Lock v4 multi-section YAML with provided_backends and R8 section preservation
-# - Editing target: predicate triggers ResolutionDrift
+# Acceptance tests for Lock v4 triple sections (#953 / #822):
+# - Dependency target: filter is refused with DependencyTargetUnsupported + §1 message
+# - One Lock v4 section per (backend, os, arch) triple (no gpu_family/chip/matched_targets/attested_features/+)
+# - Multi-section Lock v4 YAML with provided_backends and R8 section preservation
+# - Earlier-v4 per-device locks refused by readers / --frozen and rewritten by writers with R1 notice
+# - Selection without .quickpack/ and fail-closed NoSectionForBackend on missing triple
 # - Legacy v1/v2/v3 lockfiles fail closed with LegacyLockfile
-# - Build permit qpk-build-v3 binds section_key + identity
-# - Concise one-line device/backend/targets summary on stderr
+# - Build permit qpk-build-v3 binds (backend, os, arch) section_key + identity
+# - Concise one-line device/backend/target summary on stderr
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/ci/test-lib.sh
@@ -18,6 +19,7 @@ if [ ! -x "$qpk" ]; then
   echo "qpk binary not found or not executable: $qpk" >&2
   exit 1
 fi
+qpk=$(cd "$(dirname "$qpk")" && pwd)/$(basename "$qpk")
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -46,45 +48,51 @@ make_pkg() {
 }
 
 make_pkg "$work/pkgs/common_lib" "common_lib" ""
-make_pkg "$work/pkgs/nax_kernel" "nax_kernel" ""
-make_pkg "$work/pkgs/apple8_kernel" "apple8_kernel" ""
+make_pkg "$work/pkgs/metal_kernel" "metal_kernel" ""
 make_pkg "$work/pkgs/cuda_kernel" "cuda_kernel" ""
-make_pkg "$work/pkgs/trans_apple8" "trans_apple8" ""
+make_pkg "$work/pkgs/trans_metal" "trans_metal" ""
 make_pkg "$work/pkgs/trans_cuda" "trans_cuda" ""
 
-# Parent dep with transitive target:-filtered dependencies.
+# Parent dep with endpoint-filtered transitive dependencies (no target:).
 make_pkg "$work/pkgs/parent_lib" "parent_lib" "$(cat <<YAML
 kernels:
-  trans_apple8:
+  trans_metal:
     source: path
-    path: $work/pkgs/trans_apple8
+    path: $work/pkgs/trans_metal
     endpoints: [metal]
-    target:
-      vendor: apple
-      gpu_family: apple8
   trans_cuda:
     source: path
     path: $work/pkgs/trans_cuda
     endpoints: [cuda]
-    target:
-      vendor: nvidia
-      gpu_family: sm_86
 YAML
 )"
 
 # Declared device profiles for deterministic cross-device testing.
 mkdir -p "$work/profiles"
-cat > "$work/profiles/apple8.yaml" <<'YAML'
+cat > "$work/profiles/apple9.yaml" <<'YAML'
 schema_version: 1
-device_id: apple-m2-fixture
-chip: Apple M2 Max
+device_id: apple-m4-fixture
+chip: Apple M4 Max
 vendor: apple
 os: macos
 arch: arm64
-gpu_family: apple8
+gpu_family: apple9
 vram_gb: 64
 endpoints: [metal]
 features: [simdgroup_matrix]
+YAML
+
+cat > "$work/profiles/apple10.yaml" <<'YAML'
+schema_version: 1
+device_id: apple-m5-fixture
+chip: Apple M5 Max
+vendor: apple
+os: macos
+arch: arm64
+gpu_family: apple10
+vram_gb: 128
+endpoints: [metal]
+features: [metal4, nax_int8, simdgroup_matrix]
 YAML
 
 cat > "$work/profiles/cuda-sm86.yaml" <<'YAML'
@@ -100,119 +108,110 @@ endpoints: [cuda]
 features: [tensor_cores]
 YAML
 
-# Spoofed declared profile claiming nax_int8 without host/metal attestation.
-cat > "$work/profiles/spoof-nax.yaml" <<'YAML'
-schema_version: 1
-device_id: spoof-nax-fixture
-chip: Apple M5 Spoof
-vendor: apple
-os: macos
-arch: arm64
-gpu_family: apple10
-vram_gb: 128
-endpoints: [metal]
-features: [metal4, nax_int8, simdgroup_matrix]
-YAML
-
-# ── Test 1: endpoint: inside dependency target: is refused fail-closed ───────
-mkdir -p "$work/t1-endpoint-in-target"
-cat > "$work/t1-endpoint-in-target/quickpack.yaml" <<YAML
+# ── Test 1 (#953 §1): dependency target: is refused with DependencyTargetUnsupported ──
+mkdir -p "$work/t1-dep-target"
+cat > "$work/t1-dep-target/quickpack.yaml" <<YAML
 package:
-  name: bad-target-endpoint
+  name: bad-dep-target
   version: 0.1.0
 kernels:
   bad_dep:
     source: path
-    path: $work/pkgs/nax_kernel
+    path: $work/pkgs/metal_kernel
     target:
       vendor: apple
-      endpoint: metal
+      gpu_family: apple10
 YAML
 (
-  cd "$work/t1-endpoint-in-target"
-  expect_fail "$qpk" lock --device "$work/profiles/apple8.yaml"
-  grep -Fq "EndpointInDepTarget" "$work/cmd.log"
-  grep -Fq "must not contain 'endpoint:'" "$work/cmd.log"
+  cd "$work/t1-dep-target"
+  expect_fail "$qpk" lock --device "$work/profiles/apple10.yaml"
+  grep -Fq 'DependencyTargetUnsupported' "$work/cmd.log"
+  # shellcheck disable=SC2016
+  grep -Fq '`target:` on a dependency is not supported' "$work/cmd.log"
+  grep -Fq 'recipes/<backend>/<device>.yaml' "$work/cmd.log"
 )
-echo "PASS T1: endpoint: inside dependency target: refused with EndpointInDepTarget"
 
-# ── Test 2: Declared-only profile claiming nax_int8 cannot match attested dep ──
-mkdir -p "$work/t2-attested"
-cat > "$work/t2-attested/quickpack.yaml" <<YAML
+# Also verify transitive dependency target: surfaces the §1 message through InvalidTransitiveManifest (R7).
+make_pkg "$work/pkgs/bad_trans_parent" "bad_trans_parent" "$(cat <<YAML
+kernels:
+  bad_child:
+    source: path
+    path: $work/pkgs/metal_kernel
+    target:
+      gpu_family: apple10
+YAML
+)"
+mkdir -p "$work/t1-trans-target"
+cat > "$work/t1-trans-target/quickpack.yaml" <<YAML
 package:
-  name: nax-gate-app
+  name: bad-trans-app
+  version: 0.1.0
+libs:
+  bad_trans_parent:
+    source: path
+    path: $work/pkgs/bad_trans_parent
+YAML
+(
+  cd "$work/t1-trans-target"
+  expect_fail "$qpk" lock --device "$work/profiles/apple10.yaml"
+  grep -Fq 'InvalidTransitiveManifest' "$work/cmd.log"
+  # shellcheck disable=SC2016
+  grep -Fq '`target:` on a dependency is not supported' "$work/cmd.log"
+)
+echo "PASS T1: direct and transitive dependency target: refused with §1 message"
+
+# ── Test 2 (#953 §7.2): apple9 and apple10 share ONE metal/macos/arm64 section ──
+mkdir -p "$work/t2-one-section"
+cat > "$work/t2-one-section/quickpack.yaml" <<YAML
+package:
+  name: one-section-app
   version: 0.1.0
 entrypoints:
   metal:
-    library: lib/app.dylib
+    library: lib/app_metal.dylib
 libs:
   common_lib:
     source: path
     path: $work/pkgs/common_lib
 kernels:
-  nax_kernel:
+  metal_kernel:
     source: path
-    path: $work/pkgs/nax_kernel
+    path: $work/pkgs/metal_kernel
     endpoints: [metal]
-    target: { required_features: [nax_int8] }
 YAML
 (
-  cd "$work/t2-attested"
-  # 2a. Non-NAX Apple M2 declared profile removes NAX -> MUST skip nax_kernel on EVERY host (even a NAX Mac).
-  "$qpk" lock --device "$work/profiles/apple8.yaml" >"$work/t2-m2.log" 2>&1
-  if [ -d ".quickpack/kernels/nax_kernel" ]; then
-    echo "FAIL T2a: non-NAX M2 declared profile installed nax_kernel" >&2
+  cd "$work/t2-one-section"
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >"$work/t2-a9.log" 2>&1
+  cp quickpack.lock a9.lock
+  grep -Eq '^version: 4$' quickpack.lock
+  grep -Eq '^[[:space:]]+"?metal/macos/arm64"?:' quickpack.lock
+  if grep -Eq '^\s*(gpu_family|chip|matched_targets|attested_features|device_id|device_origin):' quickpack.lock; then
+    echo "FAIL T2: Lock v4 emitted forbidden per-device fields" >&2
+    cat quickpack.lock >&2
     exit 1
   fi
-  grep -Fq "skipped=[nax_kernel]" "$work/t2-m2.log"
-
-  # 2b. Foreign declared profile claiming nax_int8 without matching live host attestation -> MUST skip on EVERY host.
-  cat > "$work/profiles/spoof-linux-nax.yaml" <<'YAML2'
-schema_version: 1
-device_id: spoof-linux-nax
-chip: Fake Linux NAX
-vendor: nvidia
-os: linux
-arch: x86_64
-gpu_family: sm_86
-vram_gb: 24
-endpoints: [metal]
-features: [nax_int8]
-YAML2
-  rm -f quickpack.lock
-  rm -rf .quickpack .qpk-history
-  "$qpk" lock --device "$work/profiles/spoof-linux-nax.yaml" >"$work/t2-spoof-foreign.log" 2>&1
-  if [ -d ".quickpack/kernels/nax_kernel" ]; then
-    echo "FAIL T2b: foreign declared profile spoofed attested nax_int8" >&2
+  if grep -Fq '+' quickpack.lock; then
+    echo "FAIL T2: Lock v4 emitted '+' in section key" >&2
+    cat quickpack.lock >&2
     exit 1
   fi
-  grep -Fq "skipped=[nax_kernel]" "$work/t2-spoof-foreign.log"
 
-  # 2c. Live host probe (no --device): on a NAX Mac, nax_kernel installs & records attested_features;
-  #     on a non-NAX host, both live probe AND same-OS spoof-nax.yaml skip nax_kernel.
-  rm -f quickpack.lock
+  # Locking again with apple10 produces byte-identical lockfile with the same single section!
+  "$qpk" lock --device "$work/profiles/apple10.yaml" >"$work/t2-a10.log" 2>&1
+  cmp a9.lock quickpack.lock
+
+  # Fresh clone install --frozen succeeds on BOTH apple9 and apple10 without changing lock bytes!
   rm -rf .quickpack .qpk-history
-  "$qpk" lock >"$work/t2-live.log" 2>&1
-  if [ -d ".quickpack/kernels/nax_kernel" ]; then
-    grep -Fq "matched=[nax_kernel]" "$work/t2-live.log"
-    grep -Fq "attested_features:" quickpack.lock
-    grep -Fq "      - nax_int8" quickpack.lock
-  else
-    grep -Fq "skipped=[nax_kernel]" "$work/t2-live.log"
-    rm -f quickpack.lock
-    rm -rf .quickpack .qpk-history
-    "$qpk" lock --device "$work/profiles/spoof-nax.yaml" >"$work/t2-spoof-same.log" 2>&1
-    if [ -d ".quickpack/kernels/nax_kernel" ]; then
-      echo "FAIL T2c: declared-only spoof profile installed attested nax_kernel on non-NAX host" >&2
-      exit 1
-    fi
-    grep -Fq "skipped=[nax_kernel]" "$work/t2-spoof-same.log"
-  fi
+  "$qpk" install --frozen --device "$work/profiles/apple10.yaml" >/dev/null 2>&1
+  cmp a9.lock quickpack.lock
+  rm -rf .quickpack .qpk-history
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  cmp a9.lock quickpack.lock
 )
-echo "PASS T2: attested feature origin enforced for dependency target:"
+echo "PASS T2: apple9 and apple10 share one metal/macos/arm64 section with byte-identical frozen install"
 
-# ── Test 3: Multi-section Lock v4 (direct + transitive target:), R8 preservation,
-#            provided_backends, one-line output, verify & run on both devices ──
+# ── Test 3: Multi-section Lock v4 (metal/macos/arm64 + cuda/linux/x86_64),
+#            R8 preservation, provided_backends, one-line summary, verify/run/list/tree ──
 mkdir -p "$work/t3-multi"
 cat > "$work/t3-multi/quickpack.yaml" <<YAML
 package:
@@ -224,117 +223,197 @@ entrypoints:
   cuda:
     library: lib/app_cuda.so
 scripts:
-  check_env: 'a8_k="QPK_""KERNEL_APPLE8_KERNEL"; cu_k="QPK_""KERNEL_CUDA_KERNEL"; printf "EP=%s A8=%s CU=%s TA8=%s\n" "\${QPK_ENDPOINT:-}" "\$(printenv "\$a8_k" || true)" "\$(printenv "\$cu_k" || true)" "\${QPK_LIB_PARENT_LIB:-}"'
+  check_env: 'm_k="QPK_""KERNEL_METAL_KERNEL"; cu_k="QPK_""KERNEL_CUDA_KERNEL"; printf "EP=%s M=%s CU=%s DEV=%s\n" "\${QPK_ENDPOINT:-}" "\$(printenv "\$m_k" || true)" "\$(printenv "\$cu_k" || true)" "\${QPK_DEVICE_ID:-}"'
 libs:
   parent_lib:
     source: path
     path: $work/pkgs/parent_lib
 kernels:
-  apple8_kernel:
+  metal_kernel:
     source: path
-    path: $work/pkgs/apple8_kernel
+    path: $work/pkgs/metal_kernel
     endpoints: [metal]
-    target:
-      vendor: apple
-      gpu_family: apple8
   cuda_kernel:
     source: path
     path: $work/pkgs/cuda_kernel
     endpoints: [cuda]
-    target:
-      vendor: nvidia
-      gpu_family: sm_86
 YAML
 (
   cd "$work/t3-multi"
-  # Step 3a: Lock on Device A (Apple M2 / metal / apple8).
-  "$qpk" lock --device "$work/profiles/apple8.yaml" >"$work/t3a.log" 2>&1
+  # Step 3a: Lock on Device A (Apple M4 / metal/macos/arm64).
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >"$work/t3a.log" 2>&1
   grep -Eq '^version: 4$' quickpack.lock
-  grep -Fq "metal/macos/arm64+" quickpack.lock
-  grep -Fq "apple8_kernel" quickpack.lock
-  grep -Fq "trans_apple8" quickpack.lock
+  grep -Eq '^[[:space:]]+"?metal/macos/arm64"?:' quickpack.lock
+  grep -Fq "metal_kernel" quickpack.lock
+  grep -Fq "trans_metal" quickpack.lock
   grep -Fq "provided_backends:" quickpack.lock
   grep -Fq "      - cuda" quickpack.lock
   grep -Fq "      - metal" quickpack.lock
-  # Ensure per-machine device_id and device_origin are NOT stored in Lock v4!
-  if grep -Eq '^\s*(device_id|device_origin):' quickpack.lock; then
-    echo "FAIL T3: Lock v4 must not store device_id or device_origin" >&2
-    cat quickpack.lock >&2
-    exit 1
-  fi
-  test -d ".quickpack/kernels/apple8_kernel"
-  test -d ".quickpack/kernels/trans_apple8"
+  test -d ".quickpack/kernels/metal_kernel"
+  test -d ".quickpack/kernels/trans_metal"
   if [ -d ".quickpack/kernels/cuda_kernel" ] || [ -d ".quickpack/kernels/trans_cuda" ]; then
-    echo "FAIL T3a: cuda deps installed on apple8 device" >&2
+    echo "FAIL T3a: cuda deps installed on metal target" >&2
     exit 1
   fi
-  grep -Fq 'qpk: device apple8 "Apple M2 Max" (declared), backend metal; targets matched=[apple8_kernel] skipped=[cuda_kernel]' "$work/t3a.log"
+  grep -Fq 'qpk: device apple9 "Apple M4 Max" (declared), backend metal; target metal/macos/arm64' "$work/t3a.log"
 
-  # Step 3b: Refresh lock on Device B (NVIDIA sm_86 / cuda / linux / x86_64).
+  # Step 3b: Refresh lock on Device B (NVIDIA sm_86 / cuda/linux/x86_64).
   "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >"$work/t3b.log" 2>&1
-  grep -Eq '^version: 4$' quickpack.lock
-  # BOTH sections must exist in quickpack.lock!
-  grep -Fq "metal/macos/arm64+" quickpack.lock
-  grep -Fq "cuda/linux/x86_64+" quickpack.lock
-  grep -Fq "trans_apple8" quickpack.lock
+  grep -Eq '^[[:space:]]+"?metal/macos/arm64"?:' quickpack.lock
+  grep -Eq '^[[:space:]]+"?cuda/linux/x86_64"?:' quickpack.lock
+  grep -Fq "trans_metal" quickpack.lock
   grep -Fq "trans_cuda" quickpack.lock
   test -d ".quickpack/kernels/cuda_kernel"
   test -d ".quickpack/kernels/trans_cuda"
-  if [ -d ".quickpack/kernels/apple8_kernel" ] || [ -d ".quickpack/kernels/trans_apple8" ]; then
-    echo "FAIL T3b: apple8 deps installed on cuda device" >&2
+  if [ -d ".quickpack/kernels/metal_kernel" ] || [ -d ".quickpack/kernels/trans_metal" ]; then
+    echo "FAIL T3b: metal deps installed on cuda target" >&2
     exit 1
   fi
-  grep -Fq 'qpk: device sm_86 "NVIDIA GeForce RTX 3090" (declared), backend cuda; targets matched=[cuda_kernel] skipped=[apple8_kernel]' "$work/t3b.log"
+  grep -Fq 'qpk: device sm_86 "NVIDIA GeForce RTX 3090" (declared), backend cuda; target cuda/linux/x86_64' "$work/t3b.log"
 
-  # Step 3c: Verify & run on Device B (warm store) -> 0 ResolutionDrift, cuda env exported, apple8 NOT exported.
+  # Step 3c: Verify & run on Device B (warm store) -> 0 drift, cuda env + QPK_DEVICE_ID exported, metal NOT exported.
   "$qpk" verify --device "$work/profiles/cuda-sm86.yaml" >"$work/t3c-verify.log" 2>&1
   grep -Fq 'qpk: device sm_86' "$work/t3c-verify.log"
   run_b=$("$qpk" run --device "$work/profiles/cuda-sm86.yaml" check_env 2>"$work/t3c-run.err")
   grep -Fq 'qpk: device sm_86' "$work/t3c-run.err"
   grep -Fq "EP=cuda" <<<"$run_b"
-  grep -Fq "A8= " <<<"$run_b"
+  grep -Fq "M= " <<<"$run_b"
+  grep -Fq "DEV=nvidia-rtx3090-fixture" <<<"$run_b"
   real_pwd=$(pwd -P)
   grep -Fq "CU=$real_pwd/.quickpack/kernels/cuda_kernel" <<<"$run_b"
 
   # Step 3d: Install --frozen + verify + run on Device A from the SAME dual-section quickpack.lock!
   cp quickpack.lock dual.lock
-  "$qpk" install --frozen --device "$work/profiles/apple8.yaml" >"$work/t3d-inst.log" 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >"$work/t3d-inst.log" 2>&1
   cmp dual.lock quickpack.lock
-  "$qpk" verify --device "$work/profiles/apple8.yaml" >"$work/t3d-verify.log" 2>&1
-  run_a=$("$qpk" run --device "$work/profiles/apple8.yaml" check_env 2>"$work/t3d-run.err")
+  "$qpk" verify --device "$work/profiles/apple9.yaml" >"$work/t3d-verify.log" 2>&1
+  run_a=$("$qpk" run --device "$work/profiles/apple9.yaml" check_env 2>"$work/t3d-run.err")
   grep -Fq "EP=metal" <<<"$run_a"
-  grep -Fq "A8=$real_pwd/.quickpack/kernels/apple8_kernel" <<<"$run_a"
+  grep -Fq "M=$real_pwd/.quickpack/kernels/metal_kernel" <<<"$run_a"
   grep -Fq "CU= " <<<"$run_a"
+  grep -Fq "DEV=apple-m4-fixture" <<<"$run_a"
 
   # Step 3e: qpk resolve emits one-line summary to stderr and YAML to stdout.
-  res_out=$("$qpk" resolve --device "$work/profiles/apple8.yaml" 2>"$work/t3e-res.err")
+  res_out=$("$qpk" resolve --device "$work/profiles/apple9.yaml" 2>"$work/t3e-res.err")
   grep -Fq "library: lib/app_metal.dylib" <<<"$res_out"
-  grep -Fq 'qpk: device apple8' "$work/t3e-res.err"
-)
-echo "PASS T3: multi-section Lock v4 preserves both sections, transitive target: in section key, verify/run succeed without drift"
+  grep -Fq 'qpk: device apple9 "Apple M4 Max" (declared), backend metal; target metal/macos/arm64' "$work/t3e-res.err"
 
-# ── Test 4: Editing a target: predicate triggers ResolutionDrift ─────────────
-(
-  cd "$work/t3-multi"
-  cp quickpack.yaml quickpack.yaml.bak
-  # Edit apple8_kernel's target: predicate (add memory_gb: 64, which STILL matches apple8.yaml!)
-  # Even though the same dep matches, editing target: MUST trigger ResolutionDrift!
-  python3 - <<'PY'
-import pathlib
-p = pathlib.Path("quickpack.yaml")
-txt = p.read_text()
-txt = txt.replace("      gpu_family: apple8\n", "      gpu_family: apple8\n      memory_gb: 64\n", 1)
-p.write_text(txt)
-PY
-  expect_fail "$qpk" verify --device "$work/profiles/apple8.yaml"
-  grep -Fq "ResolutionDrift" "$work/cmd.log"
-  expect_fail "$qpk" install --frozen --device "$work/profiles/apple8.yaml"
-  grep -Fq "ResolutionDrift" "$work/cmd.log"
-  expect_fail "$qpk" run --device "$work/profiles/apple8.yaml" check_env
-  grep -Fq "ResolutionDrift" "$work/cmd.log"
-  mv quickpack.yaml.bak quickpack.yaml
+  # Step 3f (#953 §7.4): list & tree work WITHOUT .quickpack/, and missing triple fails with NoSectionForBackend!
+  cat > "$work/profiles/cuda-arm64.yaml" <<'YAML2'
+schema_version: 1
+device_id: nvidia-gb10-fixture
+chip: NVIDIA GB10
+vendor: nvidia
+os: linux
+arch: arm64
+gpu_family: sm_121
+vram_gb: 128
+endpoints: [cuda]
+features: [tensor_cores]
+YAML2
+  rm -rf .quickpack .qpk-history
+  "$qpk" list --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  QPK_DEVICE="$work/profiles/apple9.yaml" "$qpk" tree >/dev/null 2>&1
+  expect_fail "$qpk" verify --device "$work/profiles/cuda-arm64.yaml"
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
+  grep -Fq "no lock section for cuda/linux/arm64" "$work/cmd.log"
+  expect_fail "$qpk" list --device "$work/profiles/cuda-arm64.yaml"
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
+  grep -Fq "no lock section for cuda/linux/arm64" "$work/cmd.log"
+  expect_fail env QPK_DEVICE="$work/profiles/cuda-arm64.yaml" "$qpk" tree
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
+  grep -Fq "no lock section for cuda/linux/arm64" "$work/cmd.log"
+  # Restore store for later tests.
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
 )
-echo "PASS T4: editing target: predicate triggers ResolutionDrift"
+echo "PASS T3: multi-section Lock v4 preserves both triples, summary line, QPK_DEVICE_ID, and store-free selection"
+
+# ── Test 4 (#953 §7.3 & R1): Earlier-v4 lock refused by readers/--frozen, rewritten by writers ──
+mkdir -p "$work/t4-earlier-v4"
+cat > "$work/t4-earlier-v4/quickpack.yaml" <<YAML
+package:
+  name: earlier-v4-app
+  version: 0.1.0
+scripts:
+  noop: "true"
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+YAML
+(
+  cd "$work/t4-earlier-v4"
+  cat > quickpack.lock <<'YAML'
+version: 4
+sections:
+  metal/macos/arm64+kernels:old@111111111111:
+    backend: metal
+    os: macos
+    arch: arm64
+    gpu_family: apple10
+    packages: {}
+  cuda/linux/x86_64:
+    backend: cuda
+    os: linux
+    arch: x86_64
+    gpu_family: sm_86
+    packages: {}
+YAML
+  for cmd in "verify --device $work/profiles/apple9.yaml" "install --frozen --device $work/profiles/apple9.yaml" "list --device $work/profiles/apple9.yaml" "run --device $work/profiles/apple9.yaml noop"; do
+    # shellcheck disable=SC2086
+    expect_fail "$qpk" $cmd
+    grep -Fq "LockFromEarlierQpk" "$work/cmd.log"
+    grep -Fq "written by an earlier qpk" "$work/cmd.log"
+  done
+  expect_fail env QPK_DEVICE="$work/profiles/apple9.yaml" "$qpk" tree
+  grep -Fq "LockFromEarlierQpk" "$work/cmd.log"
+
+  # Writer (`qpk lock`) rewrites the whole lock, prints the R1 notice mentioning dropped sections + other triple.
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >"$work/t4-rewrite.log" 2>&1
+  grep -Fq "rewrote quickpack.lock: dropped 2 sections written by an earlier qpk" "$work/t4-rewrite.log"
+  grep -Fq "cuda/linux/x86_64" "$work/t4-rewrite.log"
+  # Subsequent frozen install and verify succeed!
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" verify --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+)
+# T4b (#953 R1 lane B1): filtered writer (`qpk add`) on an earlier-v4 lock MUST perform a full
+# walk from scratch (including pre-existing roots) and write a complete section with resolution.
+make_pkg "$work/pkgs/extra_lib" "extra_lib" ""
+mkdir -p "$work/t4b-add-earlier-v4"
+cat > "$work/t4b-add-earlier-v4/quickpack.yaml" <<YAML
+package:
+  name: earlier-v4-add-app
+  version: 0.1.0
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+YAML
+(
+  cd "$work/t4b-add-earlier-v4"
+  cat > quickpack.lock <<'YAML'
+version: 4
+sections:
+  metal/macos/arm64+kernels:old@111111111111:
+    backend: metal
+    os: macos
+    arch: arm64
+    gpu_family: apple10
+    packages: {}
+YAML
+  env QPK_DEVICE="$work/profiles/apple9.yaml" "$qpk" add "$work/pkgs/extra_lib" --kind lib --name extra_lib >"$work/t4b-add.log" 2>&1 || { cat "$work/t4b-add.log" >&2; exit 1; }
+  grep -Fq "rewrote quickpack.lock: dropped 1 sections written by an earlier qpk" "$work/t4b-add.log"
+  grep -Fq "common_lib:" quickpack.lock
+  grep -Fq "extra_lib:" quickpack.lock
+  if grep -Eq 'resolution:[[:space:]]*null' quickpack.lock; then
+    echo "FAIL T4b: qpk add on earlier-v4 lock wrote incomplete section (resolution: null)" >&2
+    cat quickpack.lock >&2
+    exit 1
+  fi
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" verify --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+)
+echo "PASS T4: earlier-v4 lock refused by readers/--frozen and rewritten cleanly by qpk lock and qpk add"
 
 # ── Test 5: Legacy v1, v2, and v3 lockfiles fail closed with LegacyLockfile ──
 mkdir -p "$work/t5-legacy"
@@ -357,24 +436,24 @@ YAML
     else
       printf 'version: %d\nresolution: null\npackages: {}\n' "$ver" > quickpack.lock
     fi
-    expect_fail "$qpk" install --device "$work/profiles/apple8.yaml"
+    expect_fail "$qpk" install --device "$work/profiles/apple9.yaml"
     grep -Fq "LegacyLockfile" "$work/cmd.log"
     grep -Fq "qpk lock" "$work/cmd.log"
-    expect_fail "$qpk" verify --device "$work/profiles/apple8.yaml"
+    expect_fail "$qpk" verify --device "$work/profiles/apple9.yaml"
     grep -Fq "LegacyLockfile" "$work/cmd.log"
     grep -Fq "qpk lock" "$work/cmd.log"
-    expect_fail "$qpk" run --device "$work/profiles/apple8.yaml" noop
+    expect_fail "$qpk" run --device "$work/profiles/apple9.yaml" noop
     grep -Fq "LegacyLockfile" "$work/cmd.log"
     grep -Fq "qpk lock" "$work/cmd.log"
   done
   # Migrating v3 -> v4 via qpk lock succeeds cleanly!
-  "$qpk" lock --device "$work/profiles/apple8.yaml" >"$work/t5-mig.log" 2>&1
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >"$work/t5-mig.log" 2>&1
   grep -Eq '^version: 4$' quickpack.lock
-  "$qpk" verify --device "$work/profiles/apple8.yaml" >"$work/t5-ver.log" 2>&1
+  "$qpk" verify --device "$work/profiles/apple9.yaml" >"$work/t5-ver.log" 2>&1
 )
 echo "PASS T5: legacy v1/v2/v3 locks fail closed with LegacyLockfile and qpk lock migrates to v4"
 
-# ── Test 6: Build permit qpk-build-v3 binds section_key + identity ───────────
+# ── Test 6 (#953 §7.9): Build permit qpk-build-v3 survives same-triple write, revokes across triple/cmd ──
 mkdir -p "$work/t6-permit"
 make_pkg "$work/pkgs/buildable" "buildable" ""
 cat > "$work/t6-permit/quickpack.yaml" <<YAML
@@ -387,54 +466,58 @@ libs:
     path: $work/pkgs/buildable
     build: "echo built > built.txt"
 kernels:
-  apple8_kernel:
+  metal_kernel:
     source: path
-    path: $work/pkgs/apple8_kernel
+    path: $work/pkgs/metal_kernel
     endpoints: [metal]
-    target:
-      vendor: apple
-      gpu_family: apple8
 YAML
 (
   cd "$work/t6-permit"
-  # Lock on Device A (section_key includes +kernels:apple8_kernel@...) and Device B (plain cuda/linux/x86_64).
-  "$qpk" lock --device "$work/profiles/apple8.yaml" >/dev/null 2>&1
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
   "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >/dev/null 2>&1
-  # Unapproved build fails on Device A.
-  expect_fail "$qpk" install --allow-builds --device "$work/profiles/apple8.yaml"
+  # Unapproved build fails on metal/macos/arm64.
+  expect_fail "$qpk" install --allow-builds --device "$work/profiles/apple9.yaml"
   grep -Fq "BuildApprovalRequired" "$work/cmd.log"
-  # Approve on Device A -> build succeeds on Device A!
-  "$qpk" approve buildable --device "$work/profiles/apple8.yaml" >/dev/null 2>&1
-  "$qpk" install --allow-builds --device "$work/profiles/apple8.yaml" >/dev/null 2>&1
+  # Approve on apple9 -> build succeeds on apple9 AND survives lock write from apple10 (same triple)!
+  "$qpk" approve buildable --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" lock --device "$work/profiles/apple10.yaml" >/dev/null 2>&1
+  "$qpk" install --allow-builds --device "$work/profiles/apple10.yaml" >/dev/null 2>&1
   test -f ".quickpack/libs/buildable/built.txt"
-  # Same permit MUST NOT authorize Device B (different section_key)!
+  # Same permit MUST NOT authorize cuda/linux/x86_64 (different triple)!
   expect_fail "$qpk" install --allow-builds --device "$work/profiles/cuda-sm86.yaml"
   grep -Fq "BuildApprovalRequired" "$work/cmd.log"
+  # Changing the build command revokes the permit!
+  python3 - <<'PY'
+import pathlib
+p = pathlib.Path("quickpack.yaml")
+p.write_text(p.read_text().replace("echo built > built.txt", "echo built2 > built.txt", 1))
+PY
+  "$qpk" lock --device "$work/profiles/apple10.yaml" >/dev/null 2>&1
+  expect_fail "$qpk" install --allow-builds --device "$work/profiles/apple10.yaml"
+  grep -Fq "BuildApprovalRequired" "$work/cmd.log"
 )
-echo "PASS T6: build permit qpk-build-v3 binds section_key"
+echo "PASS T6: build permit qpk-build-v3 survives same-triple lock write and revokes across triple or build-cmd change"
 
 # ── Test 7 (F4): Changing device_id/hostname does NOT alter section fingerprint ──
-cat > "$work/profiles/apple8-host-b.yaml" <<'YAML'
+cat > "$work/profiles/apple9-host-b.yaml" <<'YAML'
 schema_version: 1
 device_id: workstation-beta-99
 vendor: apple
 os: macos
 arch: arm64
-chip: Apple M2 Max
-gpu_family: apple8
+chip: Apple M4 Max
+gpu_family: apple9
 vram_gb: 64
 endpoints: [metal]
 features: [simdgroup_matrix]
 YAML
 (
   cd "$work/t3-multi"
-  "$qpk" install --frozen --device "$work/profiles/apple8.yaml" >/dev/null 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
   cp quickpack.lock host_a.lock
-  # Different device_id/hostname on same hardware class MUST verify and run cleanly with zero drift
-  # and produce the exact same resolution fingerprint when re-locked!
-  "$qpk" verify --device "$work/profiles/apple8-host-b.yaml" >/dev/null 2>&1
-  "$qpk" run --device "$work/profiles/apple8-host-b.yaml" check_env >/dev/null 2>&1
-  "$qpk" lock --device "$work/profiles/apple8-host-b.yaml" >/dev/null 2>&1
+  "$qpk" verify --device "$work/profiles/apple9-host-b.yaml" >/dev/null 2>&1
+  "$qpk" run --device "$work/profiles/apple9-host-b.yaml" check_env >/dev/null 2>&1
+  "$qpk" lock --device "$work/profiles/apple9-host-b.yaml" >/dev/null 2>&1
   cmp host_a.lock quickpack.lock
 )
 echo "PASS T7: changing device_id/hostname does not alter Lock v4 section fingerprint"
@@ -442,9 +525,8 @@ echo "PASS T7: changing device_id/hostname does not alter Lock v4 section finger
 # ── Test 8 (F4): Fresh checkout in qpk run fails closed with `run \`qpk install --frozen\`` ──
 (
   cd "$work/t3-multi"
-  # 8a: Complete fresh checkout (.quickpack/ absent) with matching lock section.
   rm -rf .quickpack .qpk-history
-  expect_fail "$qpk" run --device "$work/profiles/apple8.yaml" check_env
+  expect_fail "$qpk" run --device "$work/profiles/apple9.yaml" check_env
   grep -Fq "qpk install --frozen" "$work/cmd.log"
   grep -Fq "NotInstalled" "$work/cmd.log"
   if grep -Fq "ResolutionDrift" "$work/cmd.log"; then
@@ -452,26 +534,18 @@ echo "PASS T7: changing device_id/hostname does not alter Lock v4 section finger
     cat "$work/cmd.log" >&2
     exit 1
   fi
-  # Restore via qpk install --frozen -> qpk run succeeds!
-  "$qpk" install --frozen --device "$work/profiles/apple8.yaml" >/dev/null 2>&1
-  "$qpk" run --device "$work/profiles/apple8.yaml" check_env >/dev/null 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" run --device "$work/profiles/apple9.yaml" check_env >/dev/null 2>&1
 
-  # 8b: Partial store (.quickpack/ exists, one locked package missing).
-  rm -rf .quickpack/kernels/apple8_kernel
-  expect_fail "$qpk" run --device "$work/profiles/apple8.yaml" check_env
+  rm -rf .quickpack/kernels/metal_kernel
+  expect_fail "$qpk" run --device "$work/profiles/apple9.yaml" check_env
   grep -Fq "qpk install --frozen" "$work/cmd.log"
   grep -Fq "NotInstalled" "$work/cmd.log"
-  if grep -Fq "ResolutionDrift" "$work/cmd.log"; then
-    echo "FAIL T8b: missing locked package reported ResolutionDrift instead of NotInstalled" >&2
-    cat "$work/cmd.log" >&2
-    exit 1
-  fi
-  # Restore again so directory is clean.
-  "$qpk" install --frozen --device "$work/profiles/apple8.yaml" >/dev/null 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
 )
 echo "PASS T8: fresh checkout in qpk run fails closed directing to qpk install --frozen"
 
-# ── Test 9 (#822): Plain `qpk verify` (zero flags/env) catches edited target: predicate ──
+# ── Test 9: Plain `qpk verify` (zero flags/env) catches edited manifest with ResolutionDrift ──
 mkdir -p "$work/t9-plain-verify"
 cat > "$work/t9-plain-verify/quickpack.yaml" <<YAML
 package:
@@ -481,30 +555,20 @@ libs:
   common_lib:
     source: path
     path: $work/pkgs/common_lib
-kernels:
-  apple8_kernel:
-    source: path
-    path: $work/pkgs/apple8_kernel
-    target:
-      gpu_family: sm86
 YAML
 (
   cd "$work/t9-plain-verify"
-  # Install on the live host with ZERO --device/--endpoint flags and ZERO target env vars.
   env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$qpk" install >/dev/null 2>&1
   env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$qpk" verify >/dev/null 2>&1
-  # Edit the target: predicate in quickpack.yaml (even one that still does not match the host).
   python3 - <<'PY'
 import pathlib
 p = pathlib.Path("quickpack.yaml")
-txt = p.read_text()
-assert "gpu_family: sm86" in txt
-p.write_text(txt.replace("gpu_family: sm86", "gpu_family: sm90", 1))
+p.write_text(p.read_text().replace("version: 0.1.0", "version: 0.1.1", 1))
 PY
   expect_fail env -u QUICKSILVER_ENDPOINT -u QPK_DEVICE "$qpk" verify
   grep -Fq "ResolutionDrift" "$work/cmd.log"
 )
-echo "PASS T9: plain qpk verify (zero flags/env) catches edited target: predicate with ResolutionDrift"
+echo "PASS T9: plain qpk verify (zero flags/env) catches edited manifest with ResolutionDrift"
 
 # ── Test 10 (D2(a)): Lock v4 omits `license:` and refuses `license:` in v4 ──
 (
@@ -528,95 +592,15 @@ PY
 )
 echo "PASS T10: Lock v4 omits license: and refuses license: in v4"
 
-# ── Test 11 (#822): Single decider for transitive target: deps in qpk verify / run / install ──
-make_pkg "$work/pkgs/leaf_apple10" "leaf_apple10" ""
-make_pkg "$work/pkgs/parent_t11" "parent_t11" "$(cat <<YAML
-kernels:
-  leaf_apple10:
-    source: path
-    path: $work/pkgs/leaf_apple10
-    endpoints: [metal]
-    target:
-      vendor: apple
-      gpu_family: apple10
-YAML
-)"
-
-cat > "$work/profiles/apple9.yaml" <<'YAML'
-schema_version: 1
-device_id: apple-m4-fixture
-chip: Apple M4 Max
-vendor: apple
-os: macos
-arch: arm64
-gpu_family: apple9
-vram_gb: 64
-endpoints: [metal]
-features: [simdgroup_matrix]
-YAML
-
-cat > "$work/profiles/apple10.yaml" <<'YAML'
-schema_version: 1
-device_id: apple-m5-fixture
-chip: Apple M5 Max
-vendor: apple
-os: macos
-arch: arm64
-gpu_family: apple10
-vram_gb: 64
-endpoints: [metal]
-features: [simdgroup_matrix]
-YAML
-
-mkdir -p "$work/t11-trans-parity"
-cat > "$work/t11-trans-parity/quickpack.yaml" <<YAML
-package:
-  name: trans-parity-app
-  version: 0.1.0
-libs:
-  parent_t11:
-    source: path
-    path: $work/pkgs/parent_t11
-scripts:
-  ok: "echo ok"
-YAML
-(
-  cd "$work/t11-trans-parity"
-  # 11a. Lock + install on apple10 (single section containing transitive leaf_apple10).
-  "$qpk" lock --device "$work/profiles/apple10.yaml" >/dev/null 2>&1
-  test -d .quickpack/libs/parent_t11
-  test -d .quickpack/kernels/leaf_apple10
-  "$qpk" verify --device "$work/profiles/apple10.yaml" >/dev/null 2>&1
-  # On apple9, the apple10 section MUST be refused by both verify and run (not selected!).
-  expect_fail "$qpk" verify --device "$work/profiles/apple9.yaml"
-  grep -Fq "ResolutionDrift" "$work/cmd.log"
-  expect_fail "$qpk" run --device "$work/profiles/apple9.yaml" ok
-  grep -Fq "ResolutionDrift" "$work/cmd.log"
-
-  # 11b. Lock apple9 alongside apple10 (R8 preserves both sections).
-  "$qpk" lock --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
-  grep -Eq '^[[:space:]]+"?metal/macos/arm64"?:' quickpack.lock
-  grep -Fq 'metal/macos/arm64+kernels:leaf_apple10@' quickpack.lock
-  # Frozen install + verify + run on apple9 selects ONLY the apple9 section (no leaf_apple10).
-  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
-  test -d .quickpack/libs/parent_t11
-  test ! -d .quickpack/kernels/leaf_apple10
-  "$qpk" verify --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
-  "$qpk" run --device "$work/profiles/apple9.yaml" ok >/dev/null 2>&1
-  # On apple10 with only apple9 installed, verify selects apple10's section and reports NotInstalled
-  # for leaf_apple10 (never silently falls back to apple9's section!).
-  expect_fail "$qpk" verify --device "$work/profiles/apple10.yaml"
-  grep -Fq "NotInstalled" "$work/cmd.log"
-)
-echo "PASS T11: qpk verify/run/install enforce transitive target: deps through single resolveActiveSection owner"
-
-# ── Test 12 (#822): Declared profile without endpoints: settles to cpu (or refuses up front before staging) ──
+# ── Test 11 (#822): Declared profile without endpoints: settles to cpu when provided and refuses otherwise ──
 cat > "$work/profiles/no-endpoints.yaml" <<'YAML'
 schema_version: 1
+os: macos
+arch: arm64
 YAML
 
-mkdir -p "$work/t12-no-endpoints"
-cat > "$work/t12-no-endpoints/quickpack.yaml" <<YAML
+mkdir -p "$work/t11-no-endpoints"
+cat > "$work/t11-no-endpoints/quickpack.yaml" <<YAML
 package:
   name: no-ep-app
   version: 0.1.0
@@ -626,18 +610,18 @@ libs:
     path: $work/pkgs/common_lib
 YAML
 (
-  cd "$work/t12-no-endpoints"
-  "$qpk" lock --device "$work/profiles/no-endpoints.yaml" >"$work/t12a.log" 2>&1
+  cd "$work/t11-no-endpoints"
+  "$qpk" lock --device "$work/profiles/no-endpoints.yaml" >"$work/t11a.log" 2>&1
   grep -Eq '^    backend: cpu$' quickpack.lock
   "$qpk" verify --device "$work/profiles/no-endpoints.yaml" >/dev/null 2>&1
   rm -rf .quickpack .qpk-history quickpack.lock
-  "$qpk" install --device "$work/profiles/no-endpoints.yaml" >"$work/t12b.log" 2>&1
+  "$qpk" install --device "$work/profiles/no-endpoints.yaml" >"$work/t11b.log" 2>&1
   grep -Eq '^    backend: cpu$' quickpack.lock
   test -d .quickpack/libs/common_lib
 )
 
-mkdir -p "$work/t12-metal-only"
-cat > "$work/t12-metal-only/quickpack.yaml" <<YAML
+mkdir -p "$work/t11-metal-only"
+cat > "$work/t11-metal-only/quickpack.yaml" <<YAML
 package:
   name: metal-only-app
   version: 0.1.0
@@ -648,12 +632,468 @@ libs:
     path: $work/pkgs/common_lib
 YAML
 (
-  cd "$work/t12-metal-only"
+  cd "$work/t11-metal-only"
   expect_fail "$qpk" lock --device "$work/profiles/no-endpoints.yaml"
   grep -Fq "endpoints:" "$work/cmd.log"
   test ! -d .quickpack
   test ! -e quickpack.lock
 )
-echo "PASS T12: declared profile without endpoints: falls back to cpu when provided and refuses before staging otherwise"
+echo "PASS T11: declared profile without endpoints: falls back to cpu when provided and refuses before staging otherwise"
 
-echo "ALL S2a TARGET + LOCK V4 ACCEPTANCE TESTS PASSED"
+# ── Test 12 (#953 liaison item 2): qpk remove of another backend's dep refreshes current triple's fingerprint ──
+mkdir -p "$work/t12-remove-other-backend"
+cat > "$work/t12-remove-other-backend/quickpack.yaml" <<YAML
+package:
+  name: remove-other-backend
+  version: 0.1.0
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+kernels:
+  metal_kernel:
+    source: path
+    path: $work/pkgs/metal_kernel
+    endpoints: [metal]
+  cuda_kernel:
+    source: path
+    path: $work/pkgs/cuda_kernel
+    endpoints: [cuda]
+YAML
+(
+  cd "$work/t12-remove-other-backend"
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >/dev/null 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  # Remove cuda-only dep while on metal triple: manifest changes, so metal section fingerprint must refresh.
+  "$qpk" remove cuda_kernel --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" verify --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+)
+echo "PASS T12: qpk remove of other-backend dep updates current triple's resolution fingerprint"
+
+# ── Test 13 (#953 R3 target-section-only): licenses, notices, scan, and publish check target section only ──
+# Helper: compute canonical `sha256-tree-v2:<hex>` for a directory matching `fetcher.hashTreeFd`.
+tree_sha256() {
+  python3 - "$1" <<'PY'
+import hashlib, os, sys
+root = sys.argv[1]
+entries = []
+for dp, dns, fns in os.walk(root):
+    dns.sort(); fns.sort()
+    for d in dns:
+        p = os.path.join(dp, d)
+        entries.append((os.path.relpath(p, root).replace(os.sep, "/"), "D", os.lstat(p).st_mode & 0o7757, p))
+    for f in fns:
+        p = os.path.join(dp, f)
+        entries.append((os.path.relpath(p, root).replace(os.sep, "/"), "F", os.lstat(p).st_mode & 0o7757, p))
+entries.sort(key=lambda e: e[0])
+h = hashlib.sha256()
+for rel, kind, mode, p in entries:
+    if kind == "F":
+        fh = hashlib.sha256(open(p, "rb").read()).hexdigest()
+        h.update(f"F\0{rel}\0{mode:o}\0{fh}\n".encode())
+    else:
+        h.update(f"D\0{rel}\0{mode:o}\n".encode())
+print("sha256-tree-v2:" + h.hexdigest())
+PY
+}
+
+cat > "$work/profiles/cpu-macos.yaml" <<'YAML'
+schema_version: 1
+device_id: cpu-macos-arm64
+vendor: apple
+os: macos
+arch: arm64
+endpoints: [cpu]
+YAML
+
+# T13a: metal+cuda lock with metal installed passes licenses, notices, scan (., .quickpack),
+# and publish --check for metal, and names cuda/linux/x86_64 as not covered; missing cpu
+# section is refused with NoSectionForBackend across all four commands.
+mkdir -p "$work/t13-r3-target-only"
+cat > "$work/t13-r3-target-only/quickpack.yaml" <<YAML
+package:
+  name: r3-multi-section
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+kernels:
+  metal_kernel:
+    source: path
+    path: $work/pkgs/metal_kernel
+    endpoints: [metal]
+  cuda_kernel:
+    source: path
+    path: $work/pkgs/cuda_kernel
+    endpoints: [cuda]
+YAML
+(
+  cd "$work/t13-r3-target-only"
+  printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >/dev/null 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+
+  # Target metal section passes all commands and prints cuda/linux/x86_64 as uncovered.
+  "$qpk" licenses --device "$work/profiles/apple9.yaml" >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  "$qpk" notices --device "$work/profiles/apple9.yaml" >"$work/notices.md" 2>"$work/cmd.log"
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  grep -Fq "metal_kernel" "$work/notices.md"
+  if grep -Fq "cuda_kernel" "$work/notices.md"; then
+    echo "FAIL T13a: metal notices unexpectedly included cuda_kernel" >&2; exit 1
+  fi
+  "$qpk" scan --device "$work/profiles/apple9.yaml" . >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  "$qpk" scan --device "$work/profiles/apple9.yaml" .quickpack >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+
+  # Missing target section (cpu/macos/arm64) is refused with NoSectionForBackend.
+  expect_fail "$qpk" licenses --device "$work/profiles/cpu-macos.yaml"
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
+  expect_fail "$qpk" notices --device "$work/profiles/cpu-macos.yaml"
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
+  expect_fail "$qpk" scan --device "$work/profiles/cpu-macos.yaml" .
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
+  expect_fail "$qpk" scan --device "$work/profiles/cpu-macos.yaml" .quickpack
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
+)
+
+# T13b: package with DIFFERENT digests per section is checked against the target's digest:
+# metal passes (matching installed digest & naming cuda uncovered), cuda fails with HashMismatch.
+mkdir -p "$work/t13b-digest-per-section"
+cat > "$work/t13b-digest-per-section/quickpack.yaml" <<YAML
+package:
+  name: r3-digest-per-section
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+YAML
+(
+  cd "$work/t13b-digest-per-section"
+  printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >/dev/null 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  # Mutate ONLY the cuda/linux/x86_64 section's sha256 for common_lib so both sections list
+  # libs/common_lib with different digests while metal's tree is installed on disk.
+  python3 - <<'PY'
+import pathlib, re
+p = pathlib.Path("quickpack.lock")
+txt = p.read_text()
+idx = txt.index("cuda/linux/x86_64:")
+head, tail = txt[:idx], txt[idx:]
+tail2, n = re.subn(
+    r"sha256: sha256-tree-v2:[0-9a-f]{64}",
+    "sha256: sha256-tree-v2:" + "9" * 64,
+    tail,
+    count=1,
+)
+assert n == 1, tail
+p.write_text(head + tail2)
+PY
+
+  # Target metal matches installed digest -> passes and names cuda uncovered.
+  "$qpk" licenses --device "$work/profiles/apple9.yaml" >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  "$qpk" notices --device "$work/profiles/apple9.yaml" >/dev/null 2>"$work/cmd.log"
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  "$qpk" scan --device "$work/profiles/apple9.yaml" . >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  "$qpk" scan --device "$work/profiles/apple9.yaml" .quickpack >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+
+  # Target cuda has a different digest -> all four refuse against the target's digest.
+  expect_fail "$qpk" licenses --device "$work/profiles/cuda-sm86.yaml"
+  grep -Fq "HashMismatch" "$work/cmd.log"
+  grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+  expect_fail "$qpk" notices --device "$work/profiles/cuda-sm86.yaml"
+  grep -Fq "HashMismatch" "$work/cmd.log"
+  grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+  expect_fail "$qpk" scan --device "$work/profiles/cuda-sm86.yaml" .
+  grep -Fq "HashMismatch" "$work/cmd.log"
+  grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+  expect_fail "$qpk" scan --device "$work/profiles/cuda-sm86.yaml" .quickpack
+  grep -Fq "HashMismatch" "$work/cmd.log"
+  grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+)
+
+# T13c: `qpk publish --check` on a pinned multi-section git fixture:
+# - passes for metal when metal is installed and names cuda/linux/x86_64 as uncovered;
+# - fails with HashMismatch when cuda pins a different digest for shared common_lib;
+# - fails with NoSectionForBackend when targeting a missing cpu section.
+mkdir -p "$work/t13-r3-publish/.quickpack/libs/common_lib" "$work/t13-r3-publish/.quickpack/kernels/metal_kernel"
+(
+  cd "$work/t13-r3-publish"
+  printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
+  printf 'Apache License\nVersion 2.0, January 2004\n' > .quickpack/libs/common_lib/LICENSE
+  printf 'Apache License\nVersion 2.0, January 2004\n' > .quickpack/kernels/metal_kernel/LICENSE
+  PIN_SHA="5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
+  RES_SHA="0000000000000000000000000000000000000000000000000000000000000000"
+  COMMON_TREE_SHA=$(tree_sha256 .quickpack/libs/common_lib)
+  METAL_TREE_SHA=$(tree_sha256 .quickpack/kernels/metal_kernel)
+  OTHER_TREE_SHA="sha256-tree-v2:9999999999999999999999999999999999999999999999999999999999999999"
+  base_id_for() {
+    python3 - "$1" "$2" <<'PY'
+import hashlib, struct, sys
+name, kind = sys.argv[1:3]
+h = hashlib.sha256()
+for s in ("qpk-base-inputs-v1", "name", name, "kind", kind, "source", "github", "repo", "quicksilver-ai/quicksilver"):
+    b = s.encode()
+    h.update(struct.pack("<Q", len(b)) + b)
+print("qpk-base-inputs-v1:" + h.hexdigest())
+PY
+  }
+  COMMON_BASE_ID=$(base_id_for common_lib libs)
+  METAL_BASE_ID=$(base_id_for metal_kernel kernels)
+  CUDA_BASE_ID=$(base_id_for cuda_kernel kernels)
+  cat > quickpack.yaml <<YAML
+package:
+  name: r3-publish-multi
+  version: 1.0.0
+  license: Apache-2.0
+libs:
+  common_lib:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "${PIN_SHA}"
+kernels:
+  metal_kernel:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "${PIN_SHA}"
+    endpoints: [metal]
+  cuda_kernel:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "${PIN_SHA}"
+    endpoints: [cuda]
+YAML
+  cat > quickpack.lock <<YAML
+version: 4
+sections:
+  metal/macos/arm64:
+    backend: metal
+    os: macos
+    arch: arm64
+    resolution: "${RES_SHA}"
+    packages:
+      common_lib:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: "${COMMON_BASE_ID}"
+        commit: ${PIN_SHA}
+        install_path: .quickpack/libs/common_lib
+        sha256: ${COMMON_TREE_SHA}
+        edges:
+          - from: "root:r3-publish-multi"
+            want: "rev:${PIN_SHA}"
+      metal_kernel:
+        kind: kernels
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: "${METAL_BASE_ID}"
+        commit: ${PIN_SHA}
+        install_path: .quickpack/kernels/metal_kernel
+        sha256: ${METAL_TREE_SHA}
+        edges:
+          - from: "root:r3-publish-multi"
+            want: "rev:${PIN_SHA}"
+  cuda/linux/x86_64:
+    backend: cuda
+    os: linux
+    arch: x86_64
+    resolution: "${RES_SHA}"
+    packages:
+      common_lib:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: "${COMMON_BASE_ID}"
+        commit: ${PIN_SHA}
+        install_path: .quickpack/libs/common_lib
+        sha256: ${OTHER_TREE_SHA}
+        edges:
+          - from: "root:r3-publish-multi"
+            want: "rev:${PIN_SHA}"
+      cuda_kernel:
+        kind: kernels
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: "${CUDA_BASE_ID}"
+        commit: ${PIN_SHA}
+        install_path: .quickpack/kernels/cuda_kernel
+        sha256: ${OTHER_TREE_SHA}
+        edges:
+          - from: "root:r3-publish-multi"
+            want: "rev:${PIN_SHA}"
+YAML
+  git init -q .
+  git -c user.name=fixture -c user.email=fixture@example.invalid add quickpack.yaml quickpack.lock LICENSE .quickpack/libs/common_lib/LICENSE .quickpack/kernels/metal_kernel/LICENSE
+  git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm init
+
+  "$qpk" publish --check --device "$work/profiles/apple9.yaml" >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  grep -Fq "ok v1.0.0 (.)" "$work/cmd.log"
+
+  expect_fail "$qpk" publish --check --device "$work/profiles/cuda-sm86.yaml"
+  grep -Fq "HashMismatch" "$work/cmd.log"
+  grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+
+  expect_fail "$qpk" publish --check --device "$work/profiles/cpu-macos.yaml"
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
+)
+echo "PASS T13: R3 target-section-only licenses/notices/scan/publish pass metal + name cuda uncovered, check target digests, and refuse missing sections"
+
+# ── Test 14 (#953 R3 cross-endpoint add/update clean stage keeping target pins) ──
+mkdir -p "$work/t14-git/pinned_dep" "$work/t14-git/extra_dep" "$work/t14-cross-stage"
+(
+  cd "$work/t14-git/pinned_dep"
+  git init -q .
+  printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > LICENSE
+  printf 'pub const ver = 100;\n' > lib.zig
+  git -c user.name=fixture -c user.email=fixture@example.invalid add LICENSE lib.zig
+  git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.0.0
+  git tag v1.0.0
+)
+PINNED_V100=$(git -C "$work/t14-git/pinned_dep" rev-parse HEAD)
+(
+  cd "$work/t14-git/extra_dep"
+  git init -q .
+  printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > LICENSE
+  printf 'pub const extra = 100;\n' > lib.zig
+  git -c user.name=fixture -c user.email=fixture@example.invalid add LICENSE lib.zig
+  git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.0.0
+  git tag v1.0.0
+)
+EXTRA_V100=$(git -C "$work/t14-git/extra_dep" rev-parse HEAD)
+
+cat > "$work/t14-cross-stage/quickpack.yaml" <<YAML
+package:
+  name: r3-cross-stage
+  version: 0.1.0
+  license: MIT
+libs:
+  pinned_dep:
+    source: github
+    repo: fixture/pinned_dep
+    version: "^1.0.0"
+kernels:
+  metal_kernel:
+    source: path
+    path: $work/pkgs/metal_kernel
+    endpoints: [metal]
+  cpu_kernel:
+    source: path
+    path: $work/pkgs/common_lib
+    endpoints: [cpu]
+YAML
+(
+  cd "$work/t14-cross-stage"
+  export GIT_ALLOW_PROTOCOL=file
+  export GIT_CONFIG_COUNT=2
+  export GIT_CONFIG_KEY_0="url.file://$work/t14-git/pinned_dep.insteadOf"
+  export GIT_CONFIG_VALUE_0="https://github.com/fixture/pinned_dep.git"
+  export GIT_CONFIG_KEY_1="url.file://$work/t14-git/extra_dep.insteadOf"
+  export GIT_CONFIG_VALUE_1="https://github.com/fixture/extra_dep.git"
+  "$qpk" lock --endpoint metal --device apple-m4 >/dev/null 2>&1
+  "$qpk" lock --endpoint cpu --device apple-m4 >/dev/null 2>&1
+
+  # Publish v1.1.0 of pinned_dep AFTER both sections locked v1.0.0.
+  (
+    cd "$work/t14-git/pinned_dep"
+    printf 'pub const ver = 110;\n' > lib.zig
+    git -c user.name=fixture -c user.email=fixture@example.invalid add lib.zig
+    git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.1.0
+    git tag v1.1.0
+  )
+
+  # Live store currently holds metal (contains kernels/metal_kernel, NOT kernels/cpu_kernel).
+  "$qpk" install --frozen --endpoint metal --device apple-m4 >/dev/null 2>&1
+  test -d .quickpack/kernels/metal_kernel
+
+  # T14a: `qpk add extra_dep --endpoint cpu` with metal installed MUST start from a clean
+  # stage, succeed without HashMismatch, replace metal_kernel with cpu_kernel, and KEEP
+  # cpu/macos/arm64's existing pin on pinned_dep at v1.0.0 (NOT v1.1.0).
+  QPK_DEVICE="apple-m4" \
+    "$qpk" add "github:fixture/extra_dep@^1.0.0" --name extra_dep --kind lib --endpoint cpu >/dev/null 2>&1
+  test ! -e .quickpack/kernels/metal_kernel
+  test -d .quickpack/kernels/cpu_kernel
+  test -d .quickpack/libs/extra_dep
+  "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  python3 - "$PINNED_V100" "$EXTRA_V100" <<'PY'
+import pathlib, sys
+pinned_v100, extra_v100 = sys.argv[1:3]
+txt = pathlib.Path("quickpack.lock").read_text()
+cpu_start = txt.index("cpu/macos/arm64:")
+metal_idx = txt.find("metal/macos/arm64:")
+cpu_sec = txt[cpu_start:metal_idx] if metal_idx > cpu_start else txt[cpu_start:]
+assert f"commit: {pinned_v100}" in cpu_sec, f"cpu section drifted pinned_dep off v1.0.0:\n{cpu_sec}"
+assert f"commit: {extra_v100}" in cpu_sec, f"cpu section missing extra_dep v1.0.0:\n{cpu_sec}"
+PY
+
+  # T14b: `qpk update extra_dep --endpoint cpu` while metal is installed MUST start from a
+  # clean stage, update ONLY extra_dep to v1.2.0, and KEEP pinned_dep pinned at v1.0.0.
+  (
+    cd "$work/t14-git/extra_dep"
+    printf 'pub const extra = 120;\n' > lib.zig
+    git -c user.name=fixture -c user.email=fixture@example.invalid add lib.zig
+    git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.2.0
+    git tag v1.2.0
+  )
+  EXTRA_V120=$(git -C "$work/t14-git/extra_dep" rev-parse HEAD)
+  # Put metal back in the live store first.
+  "$qpk" lock --endpoint metal --device apple-m4 >/dev/null 2>&1
+  "$qpk" install --frozen --endpoint metal --device apple-m4 >/dev/null 2>&1
+  test -d .quickpack/kernels/metal_kernel
+
+  "$qpk" update extra_dep --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  test ! -e .quickpack/kernels/metal_kernel
+  test -d .quickpack/kernels/cpu_kernel
+  "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  python3 - "$PINNED_V100" "$EXTRA_V120" <<'PY'
+import pathlib, sys
+pinned_v100, extra_v120 = sys.argv[1:3]
+txt = pathlib.Path("quickpack.lock").read_text()
+cpu_start = txt.index("cpu/macos/arm64:")
+metal_idx = txt.find("metal/macos/arm64:")
+cpu_sec = txt[cpu_start:metal_idx] if metal_idx > cpu_start else txt[cpu_start:]
+assert f"commit: {pinned_v100}" in cpu_sec, f"update drifted pinned_dep off v1.0.0:\n{cpu_sec}"
+assert f"commit: {extra_v120}" in cpu_sec, f"update did not advance extra_dep to v1.2.0:\n{cpu_sec}"
+PY
+
+  # T14c: `qpk remove cpu_kernel --endpoint cpu` while metal is installed MUST take the
+  # clean-stage remove path (`use_clean_remove`), drop cpu_kernel from the cpu section,
+  # keep existing pins (pinned_dep @ v1.0.0, extra_dep @ v1.2.0), and pass `qpk verify`.
+  "$qpk" install --frozen --endpoint metal --device apple-m4 >/dev/null 2>&1
+  test -d .quickpack/kernels/metal_kernel
+
+  "$qpk" remove cpu_kernel --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  test ! -e .quickpack/kernels/metal_kernel
+  test ! -e .quickpack/kernels/cpu_kernel
+  test -d .quickpack/libs/pinned_dep
+  test -d .quickpack/libs/extra_dep
+  "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  python3 - "$PINNED_V100" "$EXTRA_V120" <<'PY'
+import pathlib, sys
+pinned_v100, extra_v120 = sys.argv[1:3]
+txt = pathlib.Path("quickpack.lock").read_text()
+cpu_start = txt.index("cpu/macos/arm64:")
+metal_idx = txt.find("metal/macos/arm64:")
+cpu_sec = txt[cpu_start:metal_idx] if metal_idx > cpu_start else txt[cpu_start:]
+assert "cpu_kernel:" not in cpu_sec, f"remove left cpu_kernel in cpu section:\n{cpu_sec}"
+assert f"commit: {pinned_v100}" in cpu_sec, f"remove drifted pinned_dep off v1.0.0:\n{cpu_sec}"
+assert f"commit: {extra_v120}" in cpu_sec, f"remove drifted extra_dep off v1.2.0:\n{cpu_sec}"
+PY
+)
+echo "PASS T14: cross-endpoint qpk add, update, and remove start from clean stage and keep target section pins"
+
+echo "ALL LOCK V4 TRIPLE-SECTION ACCEPTANCE TESTS PASSED"

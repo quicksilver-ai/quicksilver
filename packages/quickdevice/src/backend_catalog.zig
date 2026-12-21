@@ -123,6 +123,61 @@ pub fn byShorthand(shorthand: []const u8) ?Entry {
     return null;
 }
 
+fn isAsciiSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        const la: u8 = if (ca >= 'A' and ca <= 'Z') ca + 32 else ca;
+        const lb: u8 = if (cb >= 'A' and cb <= 'Z') cb + 32 else cb;
+        if (la != lb) return false;
+    }
+    return true;
+}
+
+/// Canonicalizes a backend identifier (`"cpu"` or any catalog shorthand) with zero
+/// `std` or `quickdevice` imports (#953 R6).
+pub fn canonicalBackendName(raw: []const u8) ?[]const u8 {
+    var start: usize = 0;
+    var end: usize = raw.len;
+    while (start < end and isAsciiSpace(raw[start])) : (start += 1) {}
+    while (end > start and isAsciiSpace(raw[end - 1])) : (end -= 1) {}
+    const trimmed = raw[start..end];
+    if (eqlIgnoreCase(trimmed, "cpu")) return "cpu";
+    for (ENTRIES) |e| {
+        if (eqlIgnoreCase(e.shorthand, trimmed)) return e.shorthand;
+    }
+    return null;
+}
+
+/// Validates safe endpoint identifiers (`[a-z0-9_-]{1,64}`, cannot start with `-`).
+/// Single owner shared by `quickdevice` and `quickpack`.
+pub fn isSafeEndpointName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    if (s[0] == '-') return false;
+    for (s) |c| {
+        const is_lower_alpha = c >= 'a' and c <= 'z';
+        const is_digit = c >= '0' and c <= '9';
+        if (!(is_lower_alpha or is_digit or c == '_' or c == '-')) return false;
+    }
+    return true;
+}
+
+/// Validates safe C symbol / environment variable identifiers (`[A-Za-z_][A-Za-z0-9_]*`, `<= 128` chars).
+/// Single owner shared by `quickdevice` and `quickpack`.
+pub fn isSafeCIdent(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    const is_alpha0 = (s[0] >= 'a' and s[0] <= 'z') or (s[0] >= 'A' and s[0] <= 'Z');
+    if (!(is_alpha0 or s[0] == '_')) return false;
+    for (s[1..]) |c| {
+        const is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9');
+        if (!(is_alnum or c == '_')) return false;
+    }
+    return true;
+}
+
 /// Maps a recognized shared-library filename stem (`libquick<name>`, `quick<name>`, or
 /// `libquicksilver_backend_<shorthand>`) to its catalog entry.
 pub fn byLibStem(stem: []const u8) ?Entry {

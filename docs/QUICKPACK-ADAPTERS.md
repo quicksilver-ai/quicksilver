@@ -80,7 +80,7 @@ kernels:
     files: [src/attention]
 ```
 
-Run `qpk install --endpoint metal`, then inspect the recorded commit and SHA-256 in `quickpack.lock`. If the dependency declares entrypoints, run `qpk resolve attention --endpoint metal`. For `--offline` or `--frozen` replay, repeat the same `--endpoint`. Also repeat the same `--device` if the manifest declares target filters. Serving recipes under `recipes/<backend>/*.yaml` belong to `qsrv` and never override package dependencies.
+Run `qpk install --endpoint metal`, then inspect the recorded commit and SHA-256 in `quickpack.lock`. If the dependency declares entrypoints, run `qpk resolve attention --endpoint metal`. For `--offline` or `--frozen` replay, repeat the same `--endpoint`. If you installed with `--device`, repeat it too, because the device profile selects the lock section. Serving recipes under `recipes/<backend>/*.yaml` belong to `qsrv` and never override package dependencies.
 
 ## QuickMetal installation
 

@@ -442,13 +442,13 @@ test ! -e THIRD_PARTY_NOTICES.md || note_fail "Li08" "THIRD_PARTY_NOTICES.md wri
 # Li09: typo --write-notice
 expect_refused "Li09" "--write-notice" "$qpk" licenses --write-notice || true
 # Li04 positive control (bare --write-notices writes default) and D5 --write-notices=custom.md
-if run_expect_code "Li04" 0 "$qpk" licenses --write-notices && [ -f THIRD_PARTY_NOTICES.md ]; then
+if run_expect_code "Li04" 0 "$qpk" licenses --endpoint cpu --write-notices && [ -f THIRD_PARTY_NOTICES.md ]; then
     note_pass
     rm -f THIRD_PARTY_NOTICES.md
 else
     note_fail "Li04" "bare --write-notices failed"
 fi
-if run_expect_code "D5-lic-eq" 0 "$qpk" licenses --write-notices=custom.md && [ -f custom.md ]; then
+if run_expect_code "D5-lic-eq" 0 "$qpk" licenses --endpoint cpu --write-notices=custom.md && [ -f custom.md ]; then
     note_pass
     rm -f custom.md
 else
@@ -478,13 +478,13 @@ test ! -e a.md && test ! -e b.md || note_fail "No07" "notices file written on re
 expect_refused "No08" "--" "$qpk" notices -- --write || true
 test ! -e THIRD_PARTY_NOTICES.md || note_fail "No08" "THIRD_PARTY_NOTICES.md written"
 # No04 positive control & D5 --write=custom2.md
-if run_expect_code "No04" 0 "$qpk" notices --write && [ -f THIRD_PARTY_NOTICES.md ]; then
+if run_expect_code "No04" 0 "$qpk" notices --endpoint cpu --write && [ -f THIRD_PARTY_NOTICES.md ]; then
     note_pass
     rm -f THIRD_PARTY_NOTICES.md
 else
     note_fail "No04" "bare --write failed"
 fi
-if run_expect_code "D5-not-eq" 0 "$qpk" notices --write=custom2.md && [ -f custom2.md ]; then
+if run_expect_code "D5-not-eq" 0 "$qpk" notices --endpoint cpu --write=custom2.md && [ -f custom2.md ]; then
     note_pass
     rm -f custom2.md
 else

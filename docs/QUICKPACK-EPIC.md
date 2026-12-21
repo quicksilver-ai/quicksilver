@@ -1,6 +1,6 @@
 # Quickpack and Quickdevice epic
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against ded921f7 on 2026-12-21.
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21.
 
 [Support and layout](QUICKPACK-SUPPORT.md) · [Roadmap](EPIC.md) · [Installation design](QUICKPACK-DESIGN.md) · [CLI source](../packages/quickpack/src/) · [Probe source](../packages/quickdevice/src/)
 
@@ -18,7 +18,7 @@ The [external adapter guide](QUICKPACK-ADAPTERS.md) distinguishes installation e
 
 ## [Q1](https://github.com/quicksilver-ai/quicksilver/issues/40) · Define reproducibility
 
-Version the manifest, lock and installation record. Write per-target version 4 locks keyed by backend, OS, architecture and matched target filters. Specify migrations, target-specific dependency graphs, transitive conflicts and explicit update semantics. Freeze immutable source revisions, subdirectories, digests, adapters, patches and build inputs. Mark mutable local paths as development inputs unless snapshotted.
+Version the manifest, lock and installation record. Write version 4 locks with one section per `(backend, os, arch)` triple. Specify migrations, backend-specific dependency graphs, transitive conflicts and explicit update semantics. Freeze immutable source revisions, subdirectories, digests, adapters, patches and build inputs. Mark mutable local paths as development inputs unless snapshotted.
 
 **Exit** Two clean workspaces resolve the same pinned inputs to byte-identical canonical locks. Frozen mode refuses drift without rewriting files. Offline installation with a warm store makes zero network requests. A missing object reports its digest and dependency chain. A previous-version project has an explicit migration fixture.
 
@@ -28,7 +28,7 @@ Give Quickdevice a versioned profile and fixture corpus. Record the provenance o
 
 **Exit** Keep Apple NAX, Apple non-NAX, M5 Ultra and RDNA4 recipe fixtures. Replay profiles for both Apple paths, gfx1201 and unknown hardware. Give identical selection output for every recipe order and for any filesystem enumeration order. Reject an incompatible driver or ABI. Run Quickdevice tests explicitly in CI.
 
-**Acceptance tests** [Quickdevice unit tests](../packages/quickdevice/src/tests.zig) (`zig build quickdevice-test`) and [test-selection.py](../packages/quickdevice/test-selection.py). The script replays the [profile fixtures](../packages/quickdevice/src/fixtures/) against the recipe fixtures in `src/fixtures/recipes/`, in every order. [test-qpk-device-profile.sh](../scripts/test-qpk-device-profile.sh) tests `quickdevice check` and the `qpk` profile handling. The macOS job in [ci.yml](../.github/workflows/ci.yml) runs all three ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when that job runs). [release-qpk.yml](../.github/workflows/release-qpk.yml) runs the native host matrix on tags, on manual dispatch, and on pushes to main that change Quickpack paths.
+**Acceptance tests** [Quickdevice unit tests](../packages/quickdevice/src/tests.zig) (`zig build quickdevice-test`) and [test-selection.py](../packages/quickdevice/test-selection.py). The script replays the [profile fixtures](../packages/quickdevice/src/fixtures/) against the recipe fixtures in `src/fixtures/recipes/`, in every order. [test-qpk-device-profile.sh](../scripts/test-qpk-device-profile.sh) tests `quickdevice check`, profile selection with `qpk --device`, and the profile handling in `qpk`. It also checks that `qpk` refuses a narrowing project overlay named by `--device` or `QPK_DEVICE`. The macOS job in [ci.yml](../.github/workflows/ci.yml) runs all three ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) says when that job runs). [release-qpk.yml](../.github/workflows/release-qpk.yml) runs the native host matrix on tags, on manual dispatch, and on pushes to main that change Quickpack paths.
 
 ## [Q3](https://github.com/quicksilver-ai/quicksilver/issues/42) · Install and recover
 

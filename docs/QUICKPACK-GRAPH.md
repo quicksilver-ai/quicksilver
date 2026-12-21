@@ -1,6 +1,6 @@
 # Project-local dependency graphs
 
-**Status:** user guide for quicksilver-ai/quicksilver main, checked against ded921f7 on 2026-12-21.
+**Status:** user guide for quicksilver-ai/quicksilver main, checked against ad28b44c on 2026-12-21.
 
 Run `qpk install` in the project. Quickpack keeps a flat store per package kind under `.quickpack/`. Commit the resulting `quickpack.lock`. Keep the store local.
 
@@ -8,7 +8,7 @@ Run `qpk install` in the project. Quickpack keeps a flat store per package kind 
 - `qpk why shared` traces all requesters back to the project. Each node expands once, including cycles.
 - `qpk path shared --from a` prints the installation selected for package a. With one installation, `qpk path shared` suffices. When the parent itself has multiple versions, pass its exact name from the tree, such as `a__qpk_<digest>`.
 
-When the lock has sections for several targets, these commands read the section that matches this machine. If no section matches, they read the first section (`graph.zig`).
+With a version 4 lock, these commands read only the lock section of the current target, the `(backend, os, arch)` triple. `QUICKSILVER_ENDPOINT` and `QPK_DEVICE` can select another target. If the lock has no section for the target, they stop with `NoSectionForBackend` and tell you to run `qpk lock` (`graph.zig`).
 
 For example, if a and b use the same shared 1.x release and c requires 2.x, a and b can share `.quickpack/libs/shared`. The other version occupies a sibling slot, a package directory named `shared__qpk_<digest>`. The digest covers the package inputs and the bound commit (`slotKeyDigest` in `manifest.zig`). The suffix is reserved. Read the exact version and SHA-256 from the lock. Avoid relying on which branch gets the unsuffixed name.
 
@@ -20,6 +20,6 @@ The graph walk uses a heap stack and has no fixed 32-level recursion limit. The 
 
 Run `qpk install ../math ../codec` to add both sources in one generation. A missing source or rejected license aborts the batch. Use `qpk add ../codec --name codec_v2` for a second source with the same inferred name.
 
-A named install reserves slots reachable from untouched project roots. Reinstalling a parent reuses compatible shared children even when only a suffixed slot remains. The lock records the installation identity for sharing and each root's request digest for frozen replay. Run an unfiltered `qpk install` to migrate older locks missing identities or reconcile changes to unrelated roots before offline use.
+A named install reserves slots reachable from untouched project roots. Reinstalling a parent reuses compatible shared children even when only a suffixed slot remains. The lock records the installation identity for sharing and each root's request digest for frozen replay. Before offline use, run `qpk lock` to migrate an older lock or to reconcile changes to unrelated roots.
 
 For Git branches and tags, a regular install reuses the recorded commit while the repository, subdirectory and selector match. Run `qpk update` to follow a moved ref. Changing the selector explicitly also requests a fresh resolution.

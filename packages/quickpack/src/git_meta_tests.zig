@@ -200,6 +200,7 @@ test "git-meta #1: archive with nested .GIT/hooks and .git/objects dylib strips 
     defer dep.deinit(alloc);
 
     var lock = try fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{
+        .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
         .store_root = store_root,
         .defer_wiring = false,
     });
@@ -249,6 +250,7 @@ test "git-meta #2: HF listing with .git/config strips metadata before scan and h
     defer dep.deinit(alloc);
 
     var lock = try fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{
+        .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
         .hf_api_base = hf_base,
         .store_root = store_root,
     });
@@ -309,6 +311,7 @@ test "git-meta #3: HF bare-repo shape with git-running build_cmd does not trigge
     defer dep.deinit(alloc);
 
     var lock = try fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{
+        .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
         .hf_api_base = hf_base,
         .store_root = store_root,
         .run_builds = true,
@@ -348,6 +351,7 @@ test "git-meta #4: path dep with nested submodule .git file installs with metada
     defer dep.deinit(alloc);
 
     var lock = try fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{
+        .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
         .store_root = store_root,
     });
     defer lock.deinit(alloc);
@@ -403,7 +407,7 @@ test "git-meta #5: path dependency targeting .git segment or realpath basename i
         defer dep.deinit(alloc);
         try std.testing.expectError(
             fetcher.FetchError.GitMetadataPath,
-            fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{ .store_root = store_root }),
+            fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" }, .store_root = store_root }),
         );
     }
 
@@ -418,7 +422,7 @@ test "git-meta #5: path dependency targeting .git segment or realpath basename i
         defer dep.deinit(alloc);
         try std.testing.expectError(
             fetcher.FetchError.GitMetadataPath,
-            fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{ .store_root = store_root }),
+            fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" }, .store_root = store_root }),
         );
     }
 
@@ -434,7 +438,7 @@ test "git-meta #5: path dependency targeting .git segment or realpath basename i
         defer dep_sub.deinit(alloc);
         try std.testing.expectError(
             fetcher.FetchError.GitMetadataPath,
-            fetcher.installDepWithOptions(alloc, io, &dep_sub, "cpu", .{ .store_root = store_root }),
+            fetcher.installDepWithOptions(alloc, io, &dep_sub, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" }, .store_root = store_root }),
         );
     }
     {
@@ -448,7 +452,7 @@ test "git-meta #5: path dependency targeting .git segment or realpath basename i
         try dep_files.files.append(alloc, try alloc.dupe(u8, "sub"));
         try std.testing.expectError(
             fetcher.FetchError.GitMetadataPath,
-            fetcher.installDepWithOptions(alloc, io, &dep_files, "cpu", .{ .store_root = store_root }),
+            fetcher.installDepWithOptions(alloc, io, &dep_files, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" }, .store_root = store_root }),
         );
     }
 }
@@ -507,6 +511,7 @@ test "git-meta #7: URL ending in /.git is saved as asset.bin" {
     defer dep.deinit(alloc);
 
     var lock = try fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{
+        .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
         .store_root = store_root,
         .license_policy = &pol,
     });
@@ -561,7 +566,7 @@ test "git-meta #8: adapter shim through cfg -> .git symlink is refused" {
 
     try std.testing.expectError(
         fetcher.FetchError.PathEscape,
-        fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{ .store_root = store_root }),
+        fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" }, .store_root = store_root }),
     );
 
     // Direct predicate-matched shim path (`.GIT/config`) is refused with `GitMetadataPath`.
@@ -580,7 +585,7 @@ test "git-meta #8: adapter shim through cfg -> .git symlink is refused" {
     defer dep_direct.deinit(alloc);
     try std.testing.expectError(
         fetcher.FetchError.GitMetadataPath,
-        fetcher.installDepWithOptions(alloc, io, &dep_direct, "cpu", .{ .store_root = store_root }),
+        fetcher.installDepWithOptions(alloc, io, &dep_direct, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" }, .store_root = store_root }),
     );
 }
 
@@ -632,7 +637,7 @@ test "adapter shim install reads project dir through patchsrc .field and ignores
         },
     };
     defer dep_ok.deinit(alloc);
-    var res_ok = try fetcher.installDepWithOptions(alloc, io, &dep_ok, "cpu", .{ .store_root = store_root });
+    var res_ok = try fetcher.installDepWithOptions(alloc, io, &dep_ok, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" }, .store_root = store_root });
     defer res_ok.deinit(alloc);
     const copied_shim = try std.fmt.allocPrint(alloc, "{s}/libs/shim_ok/.quickpack-shim/s.c", .{store_root});
     defer alloc.free(copied_shim);
@@ -654,7 +659,7 @@ test "adapter shim install reads project dir through patchsrc .field and ignores
     defer dep_bad.deinit(alloc);
     try std.testing.expectError(
         fetcher.FetchError.PathEscape,
-        fetcher.installDepWithOptions(alloc, io, &dep_bad, "cpu", .{ .store_root = store_root }),
+        fetcher.installDepWithOptions(alloc, io, &dep_bad, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" }, .store_root = store_root }),
     );
 }
 
@@ -690,6 +695,7 @@ test "git-meta #9: build_cmd writing x/.git/objects/lib.dylib is stripped before
     defer dep.deinit(alloc);
 
     var lock = try fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{
+        .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
         .store_root = store_root,
         .run_builds = true,
         .defer_wiring = false,
@@ -883,6 +889,7 @@ test "git-meta #13: path selection dep.files and admitTree symlink/readonly hand
     try dep.files.append(alloc, try alloc.dupe(u8, "vendor"));
 
     var lock = try fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{
+        .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
         .store_root = store_root,
     });
     defer lock.deinit(alloc);

@@ -376,10 +376,7 @@ pub fn isKnownBackendName(ep: []const u8) bool {
 
 /// Normalizes a backend shorthand to canonical lowercase (`"metal"`, `"cuda"`, `"rdna4"`, `"hip"`, `"cpu"`).
 pub fn canonicalBackendName(raw: []const u8) ?[]const u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (std.ascii.eqlIgnoreCase(trimmed, "cpu")) return "cpu";
-    if (backend_catalog.byShorthand(trimmed)) |entry| return entry.shorthand;
-    return null;
+    return backend_catalog.canonicalBackendName(raw);
 }
 
 fn strListContains(list: []const []const u8, needle: []const u8) bool {
