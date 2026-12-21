@@ -374,18 +374,38 @@ struct QsBinaryParams {
     int64_t b_strides[8];
 };
 
+// Stock calls fmod in the dtype: half has Metal's own half fmod (-6 % 3 is +0 there), bfloat16 and
+// float use the float one.
+template <typename T>
+inline float qs_fmod(float a, float b) {
+    return metal::precise::fmod(a, b);
+}
+template <>
+inline float qs_fmod<half>(float a, float b) {
+    return float(metal::fmod(half(a), half(b)));
+}
+// Float ops computed in float for an output stored as T. Stock's floor_divide is floor(divide(a, b)),
+// so the quotient rounds to T before the floor. Remainder is stock binary_ops.h Remainder: fmod, then
+// + b when the result is nonzero and differs from b in sign.
+template <typename T>
 inline float qs_apply_bin_f(float a, float b, uint op) {
     switch (op) {
         case 0u: return a + b;
         case 1u: return a - b;
         case 2u: return a * b;
         case 3u: return a / b;
-        case 4u: return metal::floor(a / b);
+        case 4u: return metal::floor(float(T(a / b)));
         case 5u: return (metal::isnan(a) || metal::isnan(b)) ? NAN : metal::fmax(a, b);
         case 6u: return (metal::isnan(a) || metal::isnan(b)) ? NAN : metal::fmin(a, b);
         case 7u: return qs_logaddexp(a, b);
         case 8u: return metal::precise::pow(a, b);
-        case 9u: return a - metal::floor(a / b) * b;
+        case 9u: {
+            float r = qs_fmod<T>(a, b);
+            if (r != 0 && (r < 0) != (b < 0)) {
+                r += b;
+            }
+            return r;
+        }
         default: return NAN;
     }
 }
@@ -424,7 +444,7 @@ kernel void qs_bin_bf16(
     if (p.op == 7u) {
         out[tid] = qs_logaddexp_bf16(a[oa], b[ob]);
     } else {
-        out[tid] = bfloat16_t(qs_apply_bin_f(float(a[oa]), float(b[ob]), p.op));
+        out[tid] = bfloat16_t(qs_apply_bin_f<bfloat16_t>(float(a[oa]), float(b[ob]), p.op));
     }
 }
 
@@ -492,8 +512,8 @@ kernel void qs_bin_bf16_bcast_v8(
     } else {
         #pragma clang loop unroll(full)
         for (uint i = 0u; i < 4u; ++i) {
-            r0[i] = bfloat16_t(qs_apply_bin_f(float(a0[i]), float(b0[i]), p.op));
-            r1[i] = bfloat16_t(qs_apply_bin_f(float(a1[i]), float(b1[i]), p.op));
+            r0[i] = bfloat16_t(qs_apply_bin_f<bfloat16_t>(float(a0[i]), float(b0[i]), p.op));
+            r1[i] = bfloat16_t(qs_apply_bin_f<bfloat16_t>(float(a1[i]), float(b1[i]), p.op));
         }
     }
     const uint64_t out_off = (uint64_t(row) * uint64_t(p.cols_v8) + uint64_t(col_v8)) * 8ul;
@@ -510,7 +530,7 @@ kernel void qs_bin_f32(
     if (tid >= p.total) return;
     int64_t oa, ob;
     qs_decode_bcast2(tid, p, oa, ob);
-    out[tid] = qs_apply_bin_f(a[oa], b[ob], p.op);
+    out[tid] = qs_apply_bin_f<float>(a[oa], b[ob], p.op);
 }
 
 kernel void qs_bin_f16(
@@ -522,7 +542,7 @@ kernel void qs_bin_f16(
     if (tid >= p.total) return;
     int64_t oa, ob;
     qs_decode_bcast2(tid, p, oa, ob);
-    out[tid] = half(qs_apply_bin_f(float(a[oa]), float(b[ob]), p.op));
+    out[tid] = half(qs_apply_bin_f<half>(float(a[oa]), float(b[ob]), p.op));
 }
 
 // Integer and bool binary ops: stock MLX's binary_ops.h functors, computed in the output dtype T.

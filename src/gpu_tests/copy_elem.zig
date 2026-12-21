@@ -1404,6 +1404,18 @@ test "gpu: #667 qs_elem_slice1 isfinite (bf16, f16) contiguous + strided exact" 
     }
 }
 
+// Stock binary_ops.h Remainder for floats: fmod, then + b when the result is nonzero and differs
+// from b in sign.
+fn stockRemainder(a: f32, b: f32) f32 {
+    const r = @rem(a, b);
+    return if (r != 0 and (r < 0) != (b < 0)) r + b else r;
+}
+// float16 uses Metal's half fmod, which returns +0 when a nonzero x has a zero remainder (-3.5 % -0.5).
+fn stockRemainderF16(a: f32, b: f32) f32 {
+    const r = stockRemainder(a, b);
+    return if (r == 0 and a != 0) 0 else r;
+}
+
 test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16, qs_bin_u32) exact" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -1450,10 +1462,10 @@ test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16,
                 .sub => a - b,
                 .mul => a * b,
                 .div => a / b,
-                .fdiv => @floor(a / b),
+                .fdiv => @floor(qs.bf16ToF32(qs.f32ToBf16(a / b))),
                 .max => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @max(a, b),
                 .min => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @min(a, b),
-                .rem => a - @floor(a / b) * b,
+                .rem => stockRemainder(a, b),
             };
             const got_u = got[r * 7 + c];
             if (std.math.isNan(ref_f)) {
@@ -1557,10 +1569,10 @@ test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16,
                 .sub => a - b,
                 .mul => a * b,
                 .div => a / b,
-                .fdiv => @floor(a / b),
+                .fdiv => @floor(@as(f32, @as(f16, @floatCast(a / b)))),
                 .max => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @max(a, b),
                 .min => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @min(a, b),
-                .rem => a - @floor(a / b) * b,
+                .rem => stockRemainderF16(a, b),
             };
             const got_h = got[r * 7 + c];
             if (std.math.isNan(ref_f)) {
