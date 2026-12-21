@@ -22,7 +22,7 @@ defaults:
 
 jobs:
   route:
-    if: github.event_name != 'pull_request'
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -32,7 +32,7 @@ jobs:
 
   seed-mlx-wheel:
     name: Seed pinned stock MLX wheel
-    if: github.event_name != 'pull_request'
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
@@ -68,28 +68,17 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  build-and-test-macos:
-    needs: [route, seed-mlx-wheel]
-    if: ${{ !cancelled() }}
-    runs-on: ${{ (github.event_name != 'pull_request' && needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['build-and-test-macos']) || 'ubuntu-24.04' }}
+  pr-fast-gate:
+    name: Fast host gate (Linux)
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
     steps:
-      - name: Verify prerequisite route and seed jobs succeeded
-        if: github.event_name != 'pull_request'
-        env:
-          ROUTE_RESULT: ${{ needs.route.result }}
-          MLX_SEED_RESULT: ${{ needs.seed-mlx-wheel.result }}
-        run: |
-          if [ "$ROUTE_RESULT" != "success" ] || [ "$MLX_SEED_RESULT" != "success" ]; then
-            echo "::error::Prerequisite job failed (route=$ROUTE_RESULT, seed-mlx-wheel=$MLX_SEED_RESULT)"
-            exit 1
-          fi
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - name: PR fast host-only gate (mg1-graph-audit, fsopen, static checks; full macOS runs on merge_group and main)
-        if: github.event_name == 'pull_request'
+      - name: Run fast host-only checks (license, @cImport, workflow pipefail, kernel owners, mg1-graph-audit, fsopen)
         run: |
           ZIG_VER="0.17.1"
           zig_dir="$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")"
@@ -108,8 +97,26 @@ jobs:
           zig build mg1-graph-audit -Dprecompile-metal=false
           zig build fsopen-test
 
+  build-and-test-macos:
+    needs: [route, seed-mlx-wheel]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['build-and-test-macos']) || 'ubuntu-24.04' }}
+    steps:
+      - name: Verify prerequisite route and seed jobs succeeded
+        env:
+          ROUTE_RESULT: ${{ needs.route.result }}
+          MLX_SEED_RESULT: ${{ needs.seed-mlx-wheel.result }}
+        run: |
+          if [ "$ROUTE_RESULT" != "success" ] || [ "$MLX_SEED_RESULT" != "success" ]; then
+            echo "::error::Prerequisite job failed (route=$ROUTE_RESULT, seed-mlx-wheel=$MLX_SEED_RESULT)"
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
       - name: Install Zig 0.17.1 and pinned Metal toolchain
-        if: github.event_name != 'pull_request'
         run: |
           ZIG_VER="0.17.1"
           bash scripts/ci/fetch-pinned.sh zig zig.tar.xz
@@ -119,11 +126,9 @@ jobs:
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
       - name: License check (root LICENSE and Apache-2.0 in every package manifest)
-        if: github.event_name != 'pull_request'
         run: scripts/ci/run-test scripts/check-license.sh
 
       - name: Static checks (zero @cImport, workflow pipefail)
-        if: github.event_name != 'pull_request'
         run: |
           if grep -rn "@cImport(" src/ packages/ build.zig; then
             echo "ERROR: @cImport is forbidden in Zig 0.17.1"
@@ -138,7 +143,6 @@ jobs:
 
       - name: Resolve pinned stock MLX wheel cache path
         id: mlx-wheel-pin
-        if: github.event_name != 'pull_request'
         run: |
           sha=$(bash scripts/ci/fetch-pinned.sh --sha256 mlx-metal)
           cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir mlx-metal)
@@ -146,21 +150,18 @@ jobs:
           echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
 
       - name: Download seeded stock MLX wheel artifact
-        if: github.event_name != 'pull_request'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: qs-pinned-mlx-metal-${{ steps.mlx-wheel-pin.outputs.sha256 }}
           path: ${{ steps.mlx-wheel-pin.outputs.cache_dir }}
 
       - name: Verify pinned stock MLX wheel offline
-        if: github.event_name != 'pull_request'
         run: |
           bash scripts/ci/fetch-pinned.sh --offline mlx-metal "$RUNNER_TEMP/mlx_metal.whl"
           rm -f "$RUNNER_TEMP/mlx_metal.whl"
           echo "Verified mlx-metal offline (sha256=${{ steps.mlx-wheel-pin.outputs.sha256 }})"
 
       - name: Headless unit tests & TSan (`QS_EAGER_V2=0` default and `QS_EAGER_V2=1`)
-        if: github.event_name != 'pull_request'
         run: |
           zig build test
           QS_EAGER_V2=1 zig build qsenv-test qs-test registry-test eager-v2-toggle-test
@@ -171,7 +172,6 @@ jobs:
           QS_EAGER_V2=1 zig build residency-hold-test -Doptimize=ReleaseSafe
 
       - name: Consumer dependency fixture (path + .paths-filtered archive + Metal precompile)
-        if: github.event_name != 'pull_request'
         run: |
           scripts/ci/run-test scripts/test-consumer-fixture.sh
           zig build mg1-graph-audit -Dprecompile-metal=false
@@ -183,26 +183,21 @@ jobs:
           scripts/ci/run-test scripts/test-mg1-resolved-graph.sh
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
-        if: github.event_name != 'pull_request'
         run: zig build quickengine-tsan-test
 
       - name: Quickserve CLI build & ThreadSanitizer race tests (`zig build quickserve quickserve-tsan-test`)
-        if: github.event_name != 'pull_request'
         run: zig build quickserve quickserve-tsan-test
 
       - name: Build `libquicksilver` (`qs_ext_*` C ABI)
-        if: github.event_name != 'pull_request'
         run: zig build lib -Doptimize=ReleaseFast
 
       - name: Verify C ABI header, Python & SwiftPM bindings (`quicksilver.h`, `bindings/python`, `bindings/swift`)
-        if: github.event_name != 'pull_request'
         run: |
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude -x c - <<< '#include "quicksilver.h"'
           QUICKSILVER_LIB="$PWD/zig-out/lib/libquicksilver.dylib" PYTHONPATH=bindings/python python3 -m unittest discover -s bindings/python/tests -v
           DYLD_LIBRARY_PATH="$PWD/zig-out/lib" swift test --package-path bindings/swift -Xlinker -L"$PWD/zig-out/lib" -Xlinker -rpath -Xlinker "$PWD/zig-out/lib"
 
       - name: Build and check partial MLX ABI `libquicksilver` (`-Dexport-mlx-abi=true`)
-        if: github.event_name != 'pull_request'
         run: |
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
           git init -q "$RUNNER_TEMP/mlx-c"
@@ -216,11 +211,9 @@ jobs:
           python3 scripts/abi/check-model.py --exports-lib zig-out/lib/libquicksilver.dylib "$RUNNER_TEMP/mlx-consumer.o"
 
       - name: Native Quickpack package smoke (`test-package-qpk.sh --native`)
-        if: github.event_name != 'pull_request'
         run: scripts/ci/run-test scripts/test-package-qpk.sh --native
 
       - name: Build Quickpack (`qpk`) & Quickquant (`qquant`) CLIs
-        if: github.event_name != 'pull_request'
         run: |
           zig build qpk -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/test-qpk-projects.sh
@@ -246,7 +239,6 @@ jobs:
           python3 scripts/test-qpk-patch-differential.py ./zig-out/bin/qpk-patch-probe
 
       - name: Build all 4 modular GPU backend extensions (`quickmetal`, `quickcuda`, `quickrdna4`, `quickhip`)
-        if: github.event_name != 'pull_request'
         run: |
           zig build backends -Doptimize=ReleaseFast
           for lib in zig-out/lib/libquickmetal.dylib zig-out/lib/libquickcuda.dylib zig-out/lib/libquickrdna4.dylib zig-out/lib/libquickhip.dylib; do
@@ -255,17 +247,14 @@ jobs:
           done
 
       - name: VL-D C and AOT gate regression tests (`scripts/test-vl-d-c-gates.sh`)
-        if: github.event_name != 'pull_request'
         run: |
           scripts/ci/run-test scripts/test-vl-d-c-gates.sh
           scripts/ci/run-test scripts/test-toolchain-identity.sh
 
       - name: Standalone quickgroup-common unit tests
-        if: github.event_name != 'pull_request'
         run: (cd packages/groups/common && zig build test)
 
       - name: Compile kernel groups to Metal metallibs (`check-kernel-groups-aot.sh --metal`)
-        if: github.event_name != 'pull_request'
         run: |
           zig build qs-fusion-gen qs-kg-validate
           FUSION_OUT="${RUNNER_TEMP}/fusion-device-msl"
@@ -274,11 +263,9 @@ jobs:
           scripts/ci/run-test scripts/check-kernel-groups-aot.sh --metal --fusion-dir "${FUSION_OUT}"
 
       - name: Compile Metal GPU test binary (`zig build gpu-test-build`)
-        if: github.event_name != 'pull_request'
         run: zig build gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
 
       - name: Run Metal GPU test binary with skip allow-list (Lane A)
-        if: github.event_name != 'pull_request'
         run: |
           zig test scripts/ci/gpu-test-runner-fixture.zig --test-no-exec -femit-bin="$RUNNER_TEMP/gpu-runner-fixture"
           QS_GPU_RUNNER_FIXTURE_BIN="$RUNNER_TEMP/gpu-runner-fixture" python3 -I scripts/ci/test-run-gpu-tests.py -v
@@ -289,7 +276,7 @@ jobs:
             --log-out "$RUNNER_TEMP/gpu-test.log"
 
       - name: Upload GPU test summary artifact
-        if: always() && github.event_name != 'pull_request' && needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success'
+        if: always() && needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: gpu-test-summary-macos
@@ -298,7 +285,6 @@ jobs:
             ${{ runner.temp }}/gpu-test.log
 
       - name: Build and run Metal plugin E2E test (`metal-plugin-gpu-test`, PG-V3 T8)
-        if: github.event_name != 'pull_request'
         run: |
           zig build metal-plugin-gpu-test-build -Doptimize=ReleaseFast -Dprecompile-metal=true
           plugin_dir=$(mktemp -d "$RUNNER_TEMP/metal-plugin.XXXXXX")
@@ -308,7 +294,6 @@ jobs:
       # Last, so a parity failure hides no other result. Fails, never skips, without a GPU: both
       # providers must report the same Metal device.
       - name: MLX parity against stock MLX 0.33.0 (`scripts/abi/parity.py`, mlx order)
-        if: github.event_name != 'pull_request'
         run: |
           zig build lib -Doptimize=ReleaseFast -Dexport-mlx-abi=true
           bash scripts/abi/oracle.sh "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"
