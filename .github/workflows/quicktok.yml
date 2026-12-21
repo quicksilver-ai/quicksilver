@@ -5,7 +5,10 @@ on:
   pull_request:
     paths:
       - 'packages/quicktok/**'
+      - 'packages/fsopen/**'
       - 'scripts/quicktok/**'
+      - 'build.zig'
+      - 'build.zig.zon'
       - 'scripts/ci/pins.tsv'
       - 'scripts/ci/fetch-pinned.sh'
       - '.github/workflows/quicktok.yml'
@@ -13,6 +16,7 @@ on:
     branches: [main]
     paths:
       - 'packages/quicktok/**'
+      - 'packages/fsopen/**'
       - 'scripts/quicktok/**'
       - 'build.zig'
       - 'build.zig.zon'
