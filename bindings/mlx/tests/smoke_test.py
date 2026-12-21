@@ -595,8 +595,12 @@ def compare(argv):
 
 def selfcheck(pkg):
     """Binding-only checks with no stock reference: each must hold on every build. The config
-    refusal (src/config.cpp) accepts only oMLX's (MLX_SDPA_PAD_HEAD_DIM, 1)."""
+    refusal (src/config.cpp) accepts only oMLX's (MLX_SDPA_PAD_HEAD_DIM, 1). Host buffers are
+    read-only (vendor/python/src/buffer.h, convert.cpp): stock MLX's are writable, but mlx-c hands
+    out const data pointers and Quicksilver maps loaded weights read-only."""
     sys.path.insert(0, os.path.abspath(pkg))
+    import ctypes
+    import numpy as np
     import mlx.core as mx
     checks = []
 
@@ -619,11 +623,55 @@ def selfcheck(pkg):
     raises("update(MLX_SDPA_PAD_HEAD_DIM, 2)", lambda: mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 2))
     raises("update(SOME_OTHER_KEY, 1)", lambda: mx.config.update("SOME_OTHER_KEY", 1))
     accepted("update(MLX_SDPA_PAD_HEAD_DIM, 1)", lambda: mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 1))
+
+    def read_only(label, view, write):
+        """A view of an mx.array's host buffer refuses a write, as numpy does for read-only
+        buffers; a refused export of a writable buffer counts too."""
+        try:
+            write(view())
+        except (ValueError, TypeError, BufferError) as e:
+            checks.append((label, True, f"raised {type(e).__name__}"))
+        else:
+            checks.append((label, False, "written, should be read-only"))
+
+    def set0(v):
+        v[0] = 9
+
+    x = mx.arange(4, dtype=mx.float32)
+    read_only("memoryview(x)", lambda: memoryview(x), set0)
+    read_only("np.array(x, copy=False)", lambda: np.array(x, copy=False), set0)
+    read_only("np.asarray(x)", lambda: np.asarray(x), set0)
+    read_only("x.__array__()", lambda: x.__array__(), set0)
+    read_only("x.__getstate__()", lambda: x.__getstate__()[0], set0)
+    read_only("np.from_dlpack(x, device='cpu')", lambda: np.from_dlpack(x, device="cpu"), set0)
+    read_only("ctypes from_buffer(x)", lambda: (ctypes.c_float * 4).from_buffer(x), set0)
+
+    def copy_writable():
+        y = mx.arange(4, dtype=mx.float32)
+        for c in (np.array(y), np.array(y, copy=True)):
+            c[0] = 9
+            assert c[0] == 9 and y[0].item() == 0, "the copy shares the array's buffer"
+    accepted("np.array(x) copy is writable", copy_writable)
+
+    # A loaded array: on Quicksilver, a view of a read-only file mapping.
+    p = os.path.join(tempfile.mkdtemp(), "w.safetensors")
+    write_safetensors(p, {"w": ("F32", (4,), np.arange(4, dtype=np.float32).tobytes())},
+                      {"format": "mlx"})
+    try:
+        w = mx.load(p)["w"]
+    except RuntimeError as e:
+        if "not exported by libquicksilver" not in str(e):
+            raise
+        checks.append(("loaded arrays", None, str(e)))
+    else:
+        read_only("np.array(loaded, copy=False)", lambda: np.array(w, copy=False), set0)
+        read_only("memoryview(loaded)", lambda: memoryview(w), set0)
     print(f"selfcheck: {mx.__file__}")
     for label, ok, detail in checks:
-        print(f"{'pass' if ok else 'FAIL':5} {label}: {detail}")
-    bad = sum(1 for _, ok, _ in checks if not ok)
-    print(f"\n{len(checks) - bad} pass, {bad} fail")
+        print(f"{'skip' if ok is None else 'pass' if ok else 'FAIL':5} {label}: {detail}")
+    bad = sum(1 for _, ok, _ in checks if ok is False)
+    skipped = sum(1 for _, ok, _ in checks if ok is None)
+    print(f"\n{len(checks) - bad - skipped} pass, {bad} fail, {skipped} skip")
     return 1 if bad else 0
 
 

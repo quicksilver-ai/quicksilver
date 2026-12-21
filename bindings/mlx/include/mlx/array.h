@@ -168,15 +168,12 @@ class MLX_API array {
   /** Elements of the buffer spanned by the array. Valid after eval(). */
   size_t data_size() const;
 
-  /** Host pointer to the first element. Evaluates the array if needed. */
-  template <typename T>
-  T* data() {
-    return reinterpret_cast<T*>(raw_data());
-  }
-
+  /** Host pointer to the first element. Evaluates the array if needed. It is read-only: MLX's
+   * array also has a writable overload, but mlx-c hands out const data pointers
+   * (mlx_array_data_*) and Quicksilver maps loaded weights read-only. */
   template <typename T>
   const T* data() const {
-    return const_cast<array&>(*this).data<T>();
+    return static_cast<const T*>(raw_data());
   }
 
   enum Status { unscheduled, evaluated, available };
@@ -206,7 +203,7 @@ class MLX_API array {
 
  private:
   static array from_host(const void* data, Shape shape, Dtype dtype);
-  void* raw_data();
+  const void* raw_data() const;
 
   template <typename It>
   static array from_iter(It src, Shape shape, Dtype dtype);
