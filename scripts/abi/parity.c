@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "trace.inc"
 #define OK(call) do { if ((call)!=0) {fprintf(stderr,"%s failed\n",#call); exit(2);} } while(0)
 static mlx_stream s;
@@ -972,6 +973,35 @@ static void f_mxfp_gather_qmm(const row *r) {
     release(pw); release(sw);
 }
 static void ignore_error(const char *msg,void *data) { (void)msg; (void)data; }
+// mlx_save_safetensors' file name rule, read back from the file system: x saved to <dir>/out and to
+// <dir>/w.safetensors in a fresh directory; 1 where <dir>/out, <dir>/out.safetensors,
+// <dir>/w.safetensors and <dir>/w.safetensors.safetensors exist.
+static void f_save_safetensors_suffix(const row *r) {
+    char dir[]="/tmp/qs-parity-save-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    mlx_array x=in(r,0);
+    mlx_map_string_to_array m=mlx_map_string_to_array_new();
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(m,"x",x));
+    char out[96],w[96];
+    snprintf(out,sizeof out,"%s/out",dir);
+    snprintf(w,sizeof w,"%s/w.safetensors",dir);
+    OK(mlx_save_safetensors(out,m,meta));
+    OK(mlx_save_safetensors(w,m,meta));
+    static const char *names[4]={"out","out.safetensors","w.safetensors","w.safetensors.safetensors"};
+    int32_t exists[4];
+    for(int i=0;i<4;i++){
+        char p[128];
+        snprintf(p,sizeof p,"%s/%s",dir,names[i]);
+        exists[i]=access(p,F_OK)==0;
+        remove(p);
+    }
+    rmdir(dir);
+    emit_ints(r->id,exists,4);
+    OK(mlx_map_string_to_string_free(meta));
+    OK(mlx_map_string_to_array_free(m));
+    release(x);
+}
 static void f_mxfp_refusals(const row *r) {
     mlx_array packed,scales;
     mxfp_quantize_pair(r,2,&packed,&scales);
