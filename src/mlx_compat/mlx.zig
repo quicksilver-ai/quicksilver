@@ -1888,6 +1888,7 @@ var g_cpu_device_token: u8 = 2;
 var g_default_dev_type: mlx_device_type = .gpu;
 var g_active_bytes: std.atomic.Value(usize) = .init(0);
 var g_peak_bytes: std.atomic.Value(usize) = .init(0);
+var g_managed_drop_advised_bytes: std.atomic.Value(usize) = .init(0);
 var g_rng_seed: std.atomic.Value(u64) = .init(0);
 
 /// Optional active session on the current thread (set by `beginSession` / `endSession`,
@@ -2104,6 +2105,7 @@ const Storage = union(enum) {
         dtor: ?*const fn (?*anyopaque) callconv(.c) void,
         wrapped_raw: ?*anyopaque,
         vt: *const ext.backend.VTable,
+        tracked_bytes: usize = 0,
     },
 };
 
@@ -2239,6 +2241,20 @@ pub const ArrayBox = struct {
                 _ = self.hold.ctx.evictSlot(&self.residency_slot);
                 if (m.wrapped_raw) |raw| {
                     m.vt.bufferRelease(raw);
+                }
+                if (m.tracked_bytes > 0) {
+                    noteFreeBytes(m.tracked_bytes);
+                }
+                if (m.wrapped_raw != null and m.dtor != null) {
+                    if (self.tensor.host_ptr) |hp| {
+                        const nb = self.tensor.nbytes();
+                        if (nb > 0) {
+                            const advised = adviseDontNeedInteriorPages(hp, nb);
+                            if (comptime builtin.is_test) {
+                                if (advised > 0) _ = g_managed_drop_advised_bytes.fetchAdd(advised, .monotonic);
+                            }
+                        }
+                    }
                 }
                 if (m.dtor) |d| d(m.payload);
             },
@@ -4705,21 +4721,29 @@ pub fn mlx_array_new_data_managed_payload(
         ctx.dev.vt.bufferRelease(raw);
         return .{ .ctx = null };
     };
+    const tracked_bytes = t.nbytes();
     box.* = .{
         .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
         .tensor = t,
-        .storage = .{ .managed_payload = .{ .payload = payload, .dtor = dtor, .wrapped_raw = raw, .vt = ctx.dev.vt } },
+        .storage = .{ .managed_payload = .{
+            .payload = payload,
+            .dtor = dtor,
+            .wrapped_raw = raw,
+            .vt = ctx.dev.vt,
+            .tracked_bytes = tracked_bytes,
+        } },
     };
     box.tensor.owner = &box.hold;
     box.syncStridesU();
+    if (tracked_bytes > 0) noteAllocBytes(tracked_bytes);
     return arrFromBox(box);
 }
 
-fn adviseDontNeedInteriorPages(ptr: [*]const u8, len: usize) void {
+fn adviseDontNeedInteriorPages(ptr: [*]const u8, len: usize) usize {
     // Only advise `MADV_DONTNEED` on macOS: on Linux `MADV_DONTNEED` on private/anonymous
     // mappings zero-fills caller-owned pages rather than merely hinting page-cache eviction.
-    if (comptime builtin.os.tag != .macos) return;
-    fsopen.adviseDontNeed(ptr, 0, len) catch {};
+    if (comptime builtin.os.tag != .macos) return 0;
+    return fsopen.adviseDontNeedBytes(ptr, 0, len) catch 0;
 }
 
 /// Creates a zero-MTLBuffer host-only `mmap` view backed by `dtor(payload)`.
@@ -7185,7 +7209,7 @@ pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s:
                 const b = boxFromArr(a).?;
                 const src_ptr = b.tensor.host_ptr.?;
                 @memcpy(dst_ptr[idx * part_bytes ..][0..part_bytes], src_ptr[0..part_bytes]);
-                adviseDontNeedInteriorPages(src_ptr, part_bytes);
+                _ = adviseDontNeedInteriorPages(src_ptr, part_bytes);
             }
         }
         assignRetained(res, out);
@@ -13589,6 +13613,13 @@ pub fn arrayTensorForTest(arr: mlx_array) ?ext.Tensor {
     const box = boxFromArr(arr) orelse return null;
     if (box.storage == .empty) return null;
     return box.tensor;
+}
+
+/// Test-only helper: cumulative interior page bytes advised with `MADV_DONTNEED` by
+/// `ArrayBox.dropHold` on `.managed_payload` drops (`#1059`).
+pub fn managedDropAdvisedBytesForTest() usize {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    return g_managed_drop_advised_bytes.load(.monotonic);
 }
 
 /// Test-only helper: reports whether `arr`'s root box is marked GPU-resident (`P18` test).

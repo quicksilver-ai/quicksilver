@@ -132,29 +132,36 @@ pub fn computeMadviseRange(raw_start: usize, len: usize, page_sz: usize, inward:
     }
 }
 
-fn issueMadvise(base_ptr: [*]const u8, offset: usize, len: usize, advice: u32) MadviseError!void {
-    if (len == 0) return;
+fn issueMadvise(base_ptr: [*]const u8, offset: usize, len: usize, advice: u32) MadviseError!usize {
+    if (len == 0) return 0;
 
     const page_sz = std.heap.pageSize();
     const raw_start = std.math.add(usize, @intFromPtr(base_ptr), offset) catch return error.Overflow;
     const inward = (advice == std.posix.MADV.DONTNEED);
-    const range = (try computeMadviseRange(raw_start, len, page_sz, inward)) orelse return;
+    const range = (try computeMadviseRange(raw_start, len, page_sz, inward)) orelse return 0;
     if (range.start == 0) return error.MadviseFailed;
 
     const aligned_ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(range.start);
     std.posix.madvise(aligned_ptr, range.len, advice) catch return error.MadviseFailed;
+    return range.len;
 }
 
 /// Issue an outward page-aligned `MADV_WILLNEED` hint for `[base_ptr + offset, base_ptr + offset + len)`.
 /// Safe no-op when `len == 0`.
 pub fn adviseWillNeed(base_ptr: [*]const u8, offset: usize, len: usize) MadviseError!void {
-    return issueMadvise(base_ptr, offset, len, std.posix.MADV.WILLNEED);
+    _ = try issueMadvise(base_ptr, offset, len, std.posix.MADV.WILLNEED);
 }
 
 /// Issue a strictly inward page-aligned `MADV_DONTNEED` hint for `[base_ptr + offset, base_ptr + offset + len)`.
 /// Boundary pages shared with adjacent mappings are never touched. Safe no-op when `len == 0`
 /// or when no full OS page fits strictly inside the range.
 pub fn adviseDontNeed(base_ptr: [*]const u8, offset: usize, len: usize) MadviseError!void {
+    _ = try issueMadvise(base_ptr, offset, len, std.posix.MADV.DONTNEED);
+}
+
+/// Same as `adviseDontNeed`, returning the interior page-aligned byte count advised (`0` when no
+/// full OS page fits strictly inside `[base_ptr + offset, base_ptr + offset + len)`).
+pub fn adviseDontNeedBytes(base_ptr: [*]const u8, offset: usize, len: usize) MadviseError!usize {
     return issueMadvise(base_ptr, offset, len, std.posix.MADV.DONTNEED);
 }
 
@@ -163,7 +170,7 @@ pub const MappedFile = struct {
 
     pub fn adviseWillNeed(self: *const MappedFile) void {
         if (self.data.len > 0) {
-            issueMadvise(self.data.ptr, 0, self.data.len, std.posix.MADV.WILLNEED) catch {};
+            _ = issueMadvise(self.data.ptr, 0, self.data.len, std.posix.MADV.WILLNEED) catch {};
         }
     }
 
