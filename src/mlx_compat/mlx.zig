@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fsopen = @import("fsopen");
 const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const kg_elem = @import("quickgroup_elem");
@@ -4643,15 +4644,7 @@ fn adviseDontNeedInteriorPages(ptr: [*]const u8, len: usize) void {
     // Only advise `MADV_DONTNEED` on macOS: on Linux `MADV_DONTNEED` on private/anonymous
     // mappings zero-fills caller-owned pages rather than merely hinting page-cache eviction.
     if (comptime builtin.os.tag != .macos) return;
-    const page: usize = std.heap.pageSize();
-    if (page == 0 or len < page) return;
-    const start_addr = @intFromPtr(ptr);
-    const end_addr = start_addr + len;
-    const p0 = std.mem.alignForward(usize, start_addr, page);
-    const p1 = std.mem.alignBackward(usize, end_addr, page);
-    if (p1 > p0) {
-        _ = std.c.madvise(@ptrFromInt(p0), p1 - p0, std.c.MADV.DONTNEED);
-    }
+    fsopen.adviseDontNeed(ptr, 0, len) catch {};
 }
 
 /// Creates a zero-MTLBuffer host-only `mmap` view backed by `dtor(payload)`.

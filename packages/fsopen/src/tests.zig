@@ -506,3 +506,41 @@ test "fsopen: canonicalPath resolves symlinks and relative paths and refuses inv
     try std.testing.expectError(fsopen.Error.PathEscape, fsopen.canonicalPath(a, ""));
     try std.testing.expectError(fsopen.Error.PathEscape, fsopen.canonicalPath(a, "bad\x00path"));
 }
+
+test "fsopen: computeMadviseRange and inward MADV_DONTNEED / outward MADV_WILLNEED" {
+    const page_sz: usize = 4096;
+
+    // Zero-length range is a no-op for both directions.
+    try std.testing.expect((try fsopen.computeMadviseRange(page_sz, 0, page_sz, false)) == null);
+    try std.testing.expect((try fsopen.computeMadviseRange(page_sz, 0, page_sz, true)) == null);
+
+    // Outward alignment (MADV_WILLNEED): expands to cover both boundary pages.
+    const will = (try fsopen.computeMadviseRange(page_sz + 128, page_sz, page_sz, false)).?;
+    try std.testing.expectEqual(page_sz, will.start);
+    try std.testing.expectEqual(page_sz * 2, will.len);
+
+    // Inward alignment (MADV_DONTNEED): shrinks strictly inside full pages.
+    try std.testing.expect((try fsopen.computeMadviseRange(page_sz + 128, page_sz, page_sz, true)) == null);
+    try std.testing.expect((try fsopen.computeMadviseRange(page_sz + 128, page_sz - 256, page_sz, true)) == null);
+    const dont = (try fsopen.computeMadviseRange(page_sz + 128, page_sz * 3 - 256, page_sz, true)).?;
+    try std.testing.expectEqual(page_sz * 2, dont.start);
+    try std.testing.expectEqual(page_sz, dont.len);
+
+    // Overflow fails closed.
+    try std.testing.expectError(error.Overflow, fsopen.computeMadviseRange(std.math.maxInt(usize) - 8, 16, page_sz, true));
+
+    // Live 3-page OS buffer: inward MADV_DONTNEED must never disturb boundary pages 0 or 2.
+    const os_page = std.heap.pageSize();
+    const buf = try std.heap.page_allocator.alloc(u8, os_page * 3);
+    defer std.heap.page_allocator.free(buf);
+    @memset(buf[0..os_page], 0xA5);
+    @memset(buf[os_page .. os_page * 2], 0x3C);
+    @memset(buf[os_page * 2 .. os_page * 3], 0x5A);
+
+    try fsopen.adviseWillNeed(buf.ptr, 128, os_page * 3 - 256);
+    try fsopen.adviseDontNeed(buf.ptr, 128, os_page * 3 - 256);
+    try std.testing.expectEqual(@as(u8, 0xA5), buf[0]);
+    try std.testing.expectEqual(@as(u8, 0xA5), buf[os_page - 1]);
+    try std.testing.expectEqual(@as(u8, 0x5A), buf[os_page * 2]);
+    try std.testing.expectEqual(@as(u8, 0x5A), buf[os_page * 3 - 1]);
+}
