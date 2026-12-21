@@ -23,15 +23,24 @@ fn symlinkPath(a: std.mem.Allocator, target: []const u8, path: []const u8) !void
 
 fn lockWithInstallPath(a: std.mem.Allocator, kind: []const u8, name: []const u8, install_path: []const u8) ![]u8 {
     return std.fmt.allocPrint(a,
-        \\version: 2
-        \\resolution: null
-        \\packages:
-        \\  {s}:
-        \\    kind: {s}
-        \\    source: path
-        \\    resolved: upstream
-        \\    install_path: "{s}"
-        \\    sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        \\version: 4
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    resolution: null
+        \\    packages:
+        \\      {s}:
+        \\        kind: {s}
+        \\        source: path
+        \\        resolved: upstream
+        \\        base_identity_sha256: "qpk-base-inputs-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        \\        install_path: "{s}"
+        \\        sha256: "sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        \\        edges:
+        \\          - from: "root:app"
+        \\            want: head
         \\
     , .{ name, kind, install_path });
 }
@@ -63,10 +72,10 @@ test "store: parser refuses every non-canonical install_path" {
     defer a.free(good);
     var lf = try manifest.Lockfile.parseFromYaml(a, good);
     defer lf.deinit();
-    try std.testing.expectEqual(@as(usize, 1), lf.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), lf.defaultEntries().len);
     const out = try lf.serialize(a);
     defer a.free(out);
-    try std.testing.expect(std.mem.indexOf(u8, out, "    install_path: .quickpack/libs/demo\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "        install_path: .quickpack/libs/demo\n") != null);
 }
 
 test "store: symlinked store components give PathEscape and no outside text" {
@@ -402,7 +411,6 @@ test "store: generateNotices refuses oversize LICENSE and NOTICE at cap+1" {
         .kind = .lib,
         .source = .path,
         .resolved = try a.dupe(u8, "path:upstream"),
-        .license = try a.dupe(u8, "MIT"),
         .sha256 = try a.dupe(u8, "sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
     });
 

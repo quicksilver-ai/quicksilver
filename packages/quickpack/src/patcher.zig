@@ -1189,12 +1189,11 @@ pub fn applyPatchRefWithHook(
     pkg_dir: []const u8,
     patch_ref: *const manifest.PatchRef,
     dep_name: []const u8,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
     on_fs_access: ?*usize,
 ) PatchError![64]u8 {
-    var src = patchsrc.readWithHook(allocator, fsopen.CWD, patch_ref.path, recipe_dirs, on_fs_access) catch |err| switch (err) {
+    var src = patchsrc.readWithHook(allocator, fsopen.CWD, patch_ref.path, on_fs_access) catch |err| switch (err) {
         patchsrc.Error.OutOfMemory => return PatchError.OutOfMemory,
-        patchsrc.Error.InvalidPatchPath, patchsrc.Error.RecipeRequired, patchsrc.Error.NotFound => return PatchError.InvalidPatchPath,
+        patchsrc.Error.InvalidPatchPath, patchsrc.Error.NotFound => return PatchError.InvalidPatchPath,
         patchsrc.Error.PathEscape, patchsrc.Error.NotRegular => return PatchError.PatchTargetEscape,
         patchsrc.Error.TooLarge => return PatchError.TooLarge,
         patchsrc.Error.IoFailed => return PatchError.IoFailed,
@@ -1229,9 +1228,8 @@ pub fn applyPatchRef(
     pkg_dir: []const u8,
     patch_ref: *const manifest.PatchRef,
     dep_name: []const u8,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
 ) PatchError![64]u8 {
-    return applyPatchRefWithHook(allocator, io, pkg_dir, patch_ref, dep_name, recipe_dirs, null);
+    return applyPatchRefWithHook(allocator, io, pkg_dir, patch_ref, dep_name, null);
 }
 
 test "patcher.applyPatchRef: reads patch source exactly once (scans bytes in memory, no second open)" {
@@ -1257,7 +1255,7 @@ test "patcher.applyPatchRef: reads patch source exactly once (scans bytes in mem
         .replace = @constCast("src/v.txt"),
     };
     var fs_calls: usize = 0;
-    const sha = try applyPatchRefWithHook(a, io, pkg_dir, &ref, "demo", &.{}, &fs_calls);
+    const sha = try applyPatchRefWithHook(a, io, pkg_dir, &ref, "demo", &fs_calls);
     try std.testing.expectEqual(@as(usize, 1), fs_calls);
     try std.testing.expectEqualStrings(&fsopen.sha256BytesHex("new\n"), &sha);
 
@@ -1270,6 +1268,6 @@ test "patcher.applyPatchRef: reads patch source exactly once (scans bytes in mem
         .replace = @constCast("src/v.txt"),
     };
     var evil_calls: usize = 0;
-    try std.testing.expectError(PatchError.PatchSecurityScanFailed, applyPatchRefWithHook(a, io, pkg_dir, &evil_ref, "demo", &.{}, &evil_calls));
+    try std.testing.expectError(PatchError.PatchSecurityScanFailed, applyPatchRefWithHook(a, io, pkg_dir, &evil_ref, "demo", &evil_calls));
     try std.testing.expectEqual(@as(usize, 1), evil_calls);
 }

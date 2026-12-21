@@ -1,9 +1,9 @@
 //! Validate frozen inputs before choosing local reuse or transactional materialization.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const quickdevice = @import("quickdevice");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
-const adapter = @import("adapter.zig");
 const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
@@ -97,148 +97,105 @@ pub fn loadReader(
     return loadReaderInDir(a, fsopen.CWD, path, path, command, allow_missing, missing_hint);
 }
 
-/// Computes the resolution input digest from pre-computed recipe SHA-256 hex digests
-/// (hashed from the exact bytes parsed by `Recipe.loadFromFileWithDigest`, closing #348's
-/// double-open bug) plus each dependency's `adapter_recipe` read once via `patchsrc` (`fsopen`).
-pub fn prepareWithRecipeDigests(
-    m: *manifest.Manifest,
-    recipe_digests: []const [64]u8,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
-) ![32]u8 {
-    return prepareWithRecipeDigestsOrder(m, recipe_digests, recipe_dirs, true);
-}
-
-pub fn prepareWithRecipeDigestsOrder(
-    m: *manifest.Manifest,
-    recipe_digests: []const [64]u8,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
-    sort_recipes: bool,
-) ![32]u8 {
-    std.mem.sort(manifest.DepSpec, m.deps.items, {}, struct {
-        fn less(_: void, lhs: manifest.DepSpec, rhs: manifest.DepSpec) bool {
-            return std.mem.lessThan(u8, lhs.name, rhs.name);
-        }
-    }.less);
-    const ordered = try m.allocator.dupe([64]u8, recipe_digests);
-    defer m.allocator.free(ordered);
-    if (sort_recipes) {
-        std.mem.sort([64]u8, ordered, {}, struct {
-            fn less(_: void, lhs: [64]u8, rhs: [64]u8) bool {
-                return std.mem.lessThan(u8, &lhs, &rhs);
-            }
-        }.less);
-    }
-
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    for (ordered) |*rd| hash.update(rd);
-    for (m.deps.items, 0..) |d, i| {
-        if (i > 0 and std.mem.eql(u8, d.name, m.deps.items[i - 1].name)) return error.DuplicateDependency;
-        if (d.adapter_recipe) |path| {
-            var src = patchsrc.readWithMax(m.allocator, fsopen.CWD, path, recipe_dirs, adapter.adapter_max_bytes) catch |err| switch (err) {
-                patchsrc.Error.OutOfMemory => return error.OutOfMemory,
-                patchsrc.Error.PathEscape => return error.PathEscape,
-                patchsrc.Error.NotRegular => return fsopen.Error.NotRegular,
-                patchsrc.Error.TooLarge => return fsopen.Error.TooLarge,
-                patchsrc.Error.NotFound => return fsopen.Error.NotFound,
-                else => return error.InvalidAdapter,
-            };
-            defer src.deinit(m.allocator);
-            hash.update(&src.sha256);
-        }
-    }
-    var digest: [32]u8 = undefined;
-    hash.final(&digest);
-    return digest;
+/// Computes the resolution input digest over each dependency's `adapter_recipe`
+/// read once via `patchsrc` (`fsopen`).
+pub fn prepare(m: *manifest.Manifest) ![32]u8 {
+    return manifest.LockSection.prepareInputsInDir(m, fsopen.CWD);
 }
 
 pub const FingerprintMatch = struct {
     expected: [64]u8,
     inputs: [32]u8,
     sort_lists: bool,
-    sort_recipes: bool,
+    section: *const manifest.LockSection,
 };
 
-fn matchFingerprintWithInputs(
-    lf: *const manifest.Lockfile,
-    locked: *const [64]u8,
-    m: *const manifest.Manifest,
-    endpoint: []const u8,
-    device: ?[]const u8,
-    fixed_builds: ?bool,
-    inputs: [32]u8,
-    sort_recipes: bool,
-) !?FingerprintMatch {
-    const build_modes: []const bool = if (fixed_builds) |b|
-        (if (b) &.{true} else &.{false})
-    else
-        &.{ false, true };
-    for ([_]bool{ true, false }) |sort_lists| {
-        for (build_modes) |builds| {
-            const candidate = try lf.fingerprintOrder(m, endpoint, device, builds, inputs, sort_lists);
-            if (std.mem.eql(u8, locked, &candidate)) {
-                return .{
-                    .expected = candidate,
-                    .inputs = inputs,
-                    .sort_lists = sort_lists,
-                    .sort_recipes = sort_recipes,
-                };
-            }
-        }
-    }
-    return null;
-}
-
 /// Shared resolution-fingerprint owner called by `install --frozen`, `verify`, and `run`,
-/// consuming pre-computed recipe SHA-256 digests from `Recipe.loadFromFileWithDigest` (#348).
-pub fn checkFingerprintWithRecipeDigests(
+/// resolving the current machine's Lock v4 section and validating its `"qpk-resolution-v4"`
+/// fingerprint against `m`, `section.key`, build mode, adapter digests, and `section.entries`.
+pub fn checkFingerprint(
     lf: *const manifest.Lockfile,
     m: *manifest.Manifest,
     endpoint: []const u8,
-    device: ?[]const u8,
+    profile: *const quickdevice.DeviceProfile,
     fixed_builds: ?bool,
-    recipe_digests: []const [64]u8,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
     command: []const u8,
 ) !FingerprintMatch {
+    const a = lf.allocator;
     if (lf.isLegacy()) {
         std.debug.print("{s}: legacy v{d} lockfile cannot be used; run `qpk lock` to migrate\n", .{ command, lf.legacy_version.? });
         return error.LegacyLockfile;
     }
-    const locked = lf.resolution orelse {
-        std.debug.print("{s}: lock has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{command});
-        return error.IncompleteResolution;
-    };
-
-    const canonical_inputs = try prepareWithRecipeDigestsOrder(m, recipe_digests, recipe_dirs, true);
-    if (try matchFingerprintWithInputs(lf, &locked, m, endpoint, device, fixed_builds, canonical_inputs, true)) |hit| {
-        return hit;
-    }
-
-    const legacy_inputs = try prepareWithRecipeDigestsOrder(m, recipe_digests, recipe_dirs, false);
-    if (!std.mem.eql(u8, &legacy_inputs, &canonical_inputs)) {
-        if (try matchFingerprintWithInputs(lf, &locked, m, endpoint, device, fixed_builds, legacy_inputs, false)) |hit| {
-            return hit;
+    var st_opt = store.Store.openOptional(a, ".", .live) catch |err| {
+        if (err == error.PathEscape) {
+            std.debug.print("{s}: FAIL {s}: store path is a symlink or wrong type\n", .{ command, manifest.STORE_DIR });
         }
+        return err;
+    };
+    defer if (st_opt) |*s| s.close();
+    const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
+
+    const sec = (lf.resolveActiveSection(a, m, st_ptr, endpoint, profile) catch |err| {
+        if (err == error.PathEscape) {
+            if (st_ptr) |st| {
+                outer: for (lf.sections.items) |*s| {
+                    for (s.entries.items) |*e| {
+                        var pkg = st.openPackage(e.kind, e.name) catch |perr| {
+                            if (perr == error.PathEscape) {
+                                std.debug.print("{s}: FAIL {s}: package folder is a symlink or wrong type\n", .{ command, e.name });
+                                break :outer;
+                            }
+                            continue;
+                        };
+                        pkg.close();
+                    }
+                }
+            }
+        }
+        return err;
+    }) orelse {
+        std.debug.print("{s}: FAIL resolution drift (no lockfile section for endpoint={s}, os={s}, arch={s})\n", .{
+            command,
+            endpoint,
+            manifest.profileOsName(profile),
+            manifest.profileArchName(profile),
+        });
+        return error.ResolutionDrift;
+    };
+    if (sec.resolution == null) {
+        std.debug.print("{s}: lock section '{s}' has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{ command, sec.key });
+        return error.IncompleteResolution;
+    }
+    for (sec.entries.items) |*e| {
+        _ = try manifest.validateLockedPin(e);
     }
 
-    std.debug.print("{s}: FAIL resolution drift for endpoint={s}, device={s}\n", .{
+    if (try sec.checkFingerprintInDir(a, m, fsopen.CWD, fixed_builds)) |hit| {
+        return .{
+            .expected = hit.expected,
+            .inputs = hit.inputs,
+            .sort_lists = hit.sort_lists,
+            .section = sec,
+        };
+    }
+
+    std.debug.print("{s}: FAIL resolution drift for section '{s}' (endpoint={s})\n", .{
         command,
+        sec.key,
         endpoint,
-        device orelse "<none>",
     });
     return error.ResolutionDrift;
 }
 
 // Walk reverse edges breadth-first. The first route to the project is
 // shortest, and a visited slot cannot pull us around a cycle.
-fn report(lf: *const manifest.Lockfile, entry: *const manifest.LockEntry, project: []const u8) !void {
-    const a = lf.allocator;
+fn reportSection(a: Allocator, sec: *const manifest.LockSection, entry: *const manifest.LockEntry, project: []const u8) !void {
     var queue: std.StringArrayHashMapUnmanaged(usize) = .empty;
     defer queue.deinit(a);
     try queue.put(a, entry.name, 0);
     var i: usize = 0;
     while (i < queue.count()) : (i += 1) {
-        const node = lf.findEntry(queue.keys()[i]) orelse continue;
+        const node = sec.findEntry(queue.keys()[i]) orelse continue;
         for (node.edges.items) |edge| {
             const parent = edge.from;
             if (manifest.isRootFrom(parent) or std.mem.eql(u8, project, parent)) {
@@ -259,39 +216,47 @@ fn report(lf: *const manifest.Lockfile, entry: *const manifest.LockEntry, projec
 pub const Replay = enum { warm, stage };
 
 /// Only absence permits a cold install. Check every remaining object and patch
-/// before allowing the caller to stage anything, even after the first miss.
+/// in `sec` before allowing the caller to stage anything, even after the first miss.
 /// On a warm replay, read each installed package manifest from the store and
-/// verify every transitive edge by `bindEdge` rule 2 (else `UnboundEdge`, 0 network).
+/// verify every transitive edge (including `target:` filters) by `bindEdge` rule 2.
 pub fn preflight(
     io: std.Io,
     lf: *const manifest.Lockfile,
+    sec: *const manifest.LockSection,
     m: *const manifest.Manifest,
     endpoint: []const u8,
+    profile: *const quickdevice.DeviceProfile,
     expected: [64]u8,
     offline: bool,
-    recipe_dirs: []const patchsrc.RecipeDirEntry,
 ) !Replay {
     const a = lf.allocator;
     if (lf.isLegacy()) {
         std.debug.print("qpk: legacy v{d} lockfile cannot be used; run `qpk lock` to migrate\n", .{lf.legacy_version.?});
         return error.LegacyLockfile;
     }
-    const locked = lf.resolution orelse {
-        std.debug.print("qpk: lock has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{});
+    const locked = sec.resolution orelse {
+        std.debug.print("qpk: lock section '{s}' has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{sec.key});
         return error.IncompleteResolution;
     };
     if (!std.mem.eql(u8, &locked, &expected)) return error.ResolutionDrift;
 
+    // Borrowed single-section Lockfile view for `bindEdgeReplay` (never deinit'd).
+    const sec_view: manifest.Lockfile = .{
+        .allocator = a,
+        .entries = sec.entries,
+        .resolution = sec.resolution,
+    };
+
     const root_from = try manifest.formatRootFromAlloc(a, m.name);
     defer a.free(root_from);
     for (m.deps.items) |*dep| {
-        if (!dep.matchesEndpoint(endpoint)) continue;
-        const entry = lf.findEntry(dep.name) orelse return error.IncompleteLockfile;
+        if (!dep.matchesDevice(endpoint, profile)) continue;
+        const entry = sec.findEntry(dep.name) orelse return error.IncompleteLockfile;
         if (entry.kind != dep.kind or entry.source != dep.source or !entry.hasRequester(root_from))
             return error.ResolutionDrift;
         const base_id = try manifest.baseIdentitySha256(a, dep);
         defer a.free(base_id);
-        var bound = try fetcher.bindEdgeReplay(a, lf, dep, base_id, root_from);
+        var bound = try fetcher.bindEdgeReplay(a, &sec_view, dep, base_id, root_from);
         defer bound.deinit(a);
         const want_key = manifest.slotKeyDigest(base_id, bound.commit);
         const entry_key = entry.slotKey() orelse return error.UnboundEdge;
@@ -301,14 +266,14 @@ pub fn preflight(
     var replay: Replay = .warm;
     var st_opt = try store.Store.openOptional(a, ".", .live);
     defer if (st_opt) |*s| s.close();
-    for (lf.entries.items) |*e| {
+    for (sec.entries.items) |*e| {
         const expected_hex = try manifest.validateLockedPin(e);
         for (e.patches.items) |patch| {
-            const outcome = try patchsrc.verifyLockedPatch(a, fsopen.CWD, patch.path, patch.sha256, recipe_dirs);
+            const outcome = try patchsrc.verifyLockedPatch(a, fsopen.CWD, patch.path, patch.sha256);
             if (outcome != .ok) {
-                patchsrc.printMismatch("qpk: ", patch.path, outcome == .recipe_required);
+                patchsrc.printMismatch("qpk: ", patch.path);
                 std.debug.print(": sha256={s} for ", .{patch.sha256});
-                try report(lf, e, m.name);
+                try reportSection(a, sec, e, m.name);
                 std.debug.print("\n", .{});
                 return error.PatchDrift;
             }
@@ -317,7 +282,7 @@ pub fn preflight(
             error.NotInstalled => {
                 if (offline) {
                     std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
-                    try report(lf, e, m.name);
+                    try reportSection(a, sec, e, m.name);
                     std.debug.print("\n", .{});
                     return error.StoreMiss;
                 }
@@ -336,10 +301,12 @@ pub fn preflight(
     }
 
     // Warm replay: verify every transitive edge declared by each installed package manifest
-    // via rule 2 (`bindEdgeReplay`), with zero network access.
+    // via rule 2 (`bindEdgeReplay`), with zero network access, AND verify matched target set.
     if (replay == .warm) {
+        var observed_targets = try manifest.collectDirectMatchedTargetsAlloc(a, m, endpoint, profile);
+        defer observed_targets.deinit(a);
         if (st_opt) |*st| {
-            for (lf.entries.items) |*e| {
+            for (sec.entries.items) |*e| {
                 var pkg = st.openPackage(e.kind, e.name) catch return error.StoreMiss;
                 defer pkg.close();
                 var child_m_opt = dep_manifest.loadInstalledManifest(a, io, &pkg, e.adapter != null) catch |err| switch (err) {
@@ -349,14 +316,17 @@ pub fn preflight(
                 defer if (child_m_opt) |*cm| cm.deinit();
                 if (child_m_opt) |*child_m| {
                     for (child_m.deps.items) |*child_dep| {
-                        if (!child_dep.matchesEndpoint(endpoint)) continue;
+                        if (!child_dep.matchesDevice(endpoint, profile)) continue;
                         const base_id = try manifest.baseIdentitySha256(a, child_dep);
                         defer a.free(base_id);
-                        var bound = try fetcher.bindEdgeReplay(a, lf, child_dep, base_id, e.name);
+                        if (child_dep.target != null) {
+                            try manifest.appendUniqueMatchedTarget(a, &observed_targets.matched_targets, child_dep.kind, child_dep.name, base_id);
+                        }
+                        var bound = try fetcher.bindEdgeReplay(a, &sec_view, child_dep, base_id, e.name);
                         defer bound.deinit(a);
                         const want_key = manifest.slotKeyDigest(base_id, bound.commit);
                         var found_slot = false;
-                        for (lf.entries.items) |*cand| {
+                        for (sec.entries.items) |*cand| {
                             const ck = cand.slotKey() orelse continue;
                             if (std.mem.eql(u8, &ck, &want_key) and cand.hasRequester(e.name)) {
                                 found_slot = true;
@@ -371,6 +341,15 @@ pub fn preflight(
                 }
             }
         }
+        const observed_key = try manifest.formatSectionKeyAlloc(
+            a,
+            sec.backend,
+            sec.os,
+            sec.arch,
+            observed_targets.matched_targets.items,
+        );
+        defer a.free(observed_key);
+        if (!std.mem.eql(u8, observed_key, sec.key)) return error.ResolutionDrift;
     }
     return replay;
 }

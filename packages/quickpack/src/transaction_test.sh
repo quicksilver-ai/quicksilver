@@ -111,6 +111,7 @@ cmp scoped.lock quickpack.lock
 
 # A declared, approved backend can produce its native library. An extra
 # executable from that very same command must still be rejected.
+rm -f quickpack.lock
 case "$(uname)" in
     Darwin) suffix=dylib; link=-dynamiclib ;;
     Linux) suffix=so; link=-shared ;;
@@ -147,27 +148,27 @@ mv other quickpack.yaml
 if "$qpk" install --endpoint cpu --allow-builds >log 2>&1; then exit 1; fi
 grep 'undeclared.*unexpected-native-binary' log
 cmp native.lock quickpack.lock
+cp native.yaml quickpack.yaml
 
 # Runtime copies are separate files, outside the locked package tree.
 wired=".quickpack/backends/libexample.$suffix"
 original=".quickpack/backends/example/libexample.$suffix"
 printf broken > "$wired"
-if "$qpk" verify >log 2>&1; then exit 1; fi
+if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
 grep HashMismatch log
 rm "$wired"
 ln -s "example/libexample.$suffix" "$wired"
-if "$qpk" verify >log 2>&1; then exit 1; fi
+if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
 rm "$wired"
-if "$qpk" verify >log 2>&1; then exit 1; fi
+if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
 cp "$original" "$wired"
 cp "$original" ".quickpack/backends/libextra.$suffix"
-if "$qpk" verify >log 2>&1; then exit 1; fi
+if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
 rm ".quickpack/backends/libextra.$suffix"
-"$qpk" verify
-cp native.yaml quickpack.yaml
-"$qpk" remove example
+"$qpk" verify --endpoint cpu
+"$qpk" remove example --endpoint cpu
 test ! -e "$wired"
-if "$qpk" verify >log 2>&1; then exit 1; fi
+if "$qpk" verify --endpoint cpu >log 2>&1; then exit 1; fi
 grep EmptyLockfile log
 saved=".qpk-history/$(cat .quickpack/.qpk-previous)/store/backends"
 printf broken > "$saved/libexample.$suffix"
@@ -177,9 +178,9 @@ test ! -e "$wired"
 cp "$saved/example/libexample.$suffix" "$saved/libexample.$suffix"
 "$qpk" rollback
 cmp "$original" "$wired"
-"$qpk" verify
-# Two packages cannot silently overwrite the same runtime library.
 cp native.yaml quickpack.yaml
+"$qpk" verify --endpoint cpu
+# Two packages cannot silently overwrite the same runtime library.
 cp -R nested second
 sed -n '/^  example:/,$p' native.yaml | sed 's/^  example:/  other:/;s/path: nested/path: second/' >>quickpack.yaml
 "$qpk" approve other --endpoint cpu
@@ -264,10 +265,10 @@ mkdir -p "$init_dir"
     test "$(cat external.yaml)" = keep-target
 )
 
-# qpk remove must parse --endpoint/--device/--recipe, refuse unknown flags and extra
+# qpk remove must parse --endpoint/--device, refuse unknown flags and extra
 # positionals, and preserve a valid resolution fingerprint (#438).
 rm_dir="$work/remove-flags"
-mkdir -p "$rm_dir/pc" "$rm_dir/pd" "$rm_dir/profiles" "$rm_dir/recipes"
+mkdir -p "$rm_dir/pc" "$rm_dir/pd" "$rm_dir/profiles"
 (
     cd "$rm_dir"
     printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > pc/LICENSE
@@ -279,16 +280,6 @@ schema_version: 1
 device_id: dev-a
 vendor: apple
 endpoints: [cpu]
-YAML
-    cat > recipes/r1.yaml <<'YAML'
-schema: 1
-recipe:
-  name: r1
-  version: 1
-target:
-  endpoint: cpu
-env:
-  R1_FLAG: "1"
 YAML
     cat > quickpack.yaml <<'YAML'
 package:
@@ -302,8 +293,8 @@ libs:
     source: path
     path: pd
 YAML
-    "$qpk" install --no-build --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
-    grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
+    "$qpk" install --no-build --endpoint cpu --device profiles/dev-a.yaml
+    grep -Eq '^[[:space:]]*resolution: "[0-9a-f]{64}"$' quickpack.lock
     cp quickpack.yaml before.yaml
     cp quickpack.lock before.lock
 
@@ -317,10 +308,10 @@ YAML
     cmp before.yaml quickpack.yaml
     cmp before.lock quickpack.lock
 
-    "$qpk" remove pd --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
-    grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
-    "$qpk" verify --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
-    "$qpk" install --frozen --no-build --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
+    "$qpk" remove pd --endpoint cpu --device profiles/dev-a.yaml
+    grep -Eq '^[[:space:]]*resolution: "[0-9a-f]{64}"$' quickpack.lock
+    "$qpk" verify --endpoint cpu --device profiles/dev-a.yaml
+    "$qpk" install --frozen --no-build --endpoint cpu --device profiles/dev-a.yaml
 
     # Removing a dep from a `--allow-builds` lock must also preserve a valid resolution fingerprint.
     cat > quickpack.yaml <<'YAML'
@@ -336,10 +327,10 @@ libs:
     path: pd
 YAML
     rm -rf .quickpack .qpk-history quickpack.lock
-    "$qpk" install --allow-builds --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
-    grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
-    "$qpk" remove pd --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
-    grep -Eq '^resolution: "[0-9a-f]{64}"$' quickpack.lock
-    "$qpk" verify --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
-    "$qpk" install --frozen --allow-builds --endpoint cpu --device profiles/dev-a.yaml --recipe recipes/r1.yaml
+    "$qpk" install --allow-builds --endpoint cpu --device profiles/dev-a.yaml
+    grep -Eq '^[[:space:]]*resolution: "[0-9a-f]{64}"$' quickpack.lock
+    "$qpk" remove pd --endpoint cpu --device profiles/dev-a.yaml
+    grep -Eq '^[[:space:]]*resolution: "[0-9a-f]{64}"$' quickpack.lock
+    "$qpk" verify --endpoint cpu --device profiles/dev-a.yaml
+    "$qpk" install --frozen --allow-builds --endpoint cpu --device profiles/dev-a.yaml
 )

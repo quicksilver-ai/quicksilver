@@ -238,6 +238,7 @@ def unquote_yaml(raw):
 
 def parse_lock_package(lock_text, pkg_name):
     in_packages = False
+    pkg_indent = 0
     in_pkg = False
     in_patches = False
     pkg = {}
@@ -245,40 +246,49 @@ def parse_lock_package(lock_text, pkg_name):
     for line in lock_text.splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
             continue
-        if not line.startswith(' '):
-            in_packages = line.strip() == 'packages:'
+        indent = len(line) - len(line.lstrip(' '))
+        stripped = line.strip()
+        if stripped == 'packages:' and indent in (0, 4):
+            in_packages = True
+            pkg_indent = indent + 2
+            in_pkg = False
+            in_patches = False
+            continue
+        if in_packages and indent <= pkg_indent - 2:
+            in_packages = False
             in_pkg = False
             in_patches = False
             continue
         if not in_packages:
             continue
-        if line.startswith('  ') and not line.startswith('    '):
-            stripped = line.strip()
+        if indent == pkg_indent:
             key = unquote_yaml(stripped[:-1] if stripped.endswith(':') else stripped)
             in_pkg = key == pkg_name
             in_patches = False
             continue
         if not in_pkg:
             continue
-        if line.startswith('    ') and not line.startswith('      '):
+        field_indent = pkg_indent + 2
+        if indent == field_indent:
             in_patches = False
-            k, _, v = line.strip().partition(':')
+            k, _, v = stripped.partition(':')
             if k == 'patches':
                 in_patches = True
             else:
                 pkg[k] = unquote_yaml(v)
-        elif in_patches and line.startswith('      - '):
-            k, _, v = line[8:].partition(':')
+        elif in_patches and indent == field_indent + 2 and stripped.startswith('- '):
+            k, _, v = stripped[2:].partition(':')
             patches.append({k.strip(): unquote_yaml(v)})
-        elif in_patches and line.startswith('        '):
-            k, _, v = line.strip().partition(':')
+        elif in_patches and indent >= field_indent + 4:
+            k, _, v = stripped.partition(':')
             patches[-1][k.strip()] = unquote_yaml(v)
     if not pkg:
         raise SystemExit(f'package {pkg_name!r} not found in quickpack.lock')
+    if 'license' in pkg:
+        raise SystemExit(f'Lock v4 package {pkg_name!r} must not carry license: (D2(a))')
     return {
         'adapter': pkg.get('adapter'),
         'install_path': pkg.get('install_path'),
-        'license': pkg.get('license'),
         'patches': patches,
         'prepared_sha256': pkg.get('prepared_sha256'),
         'sha256': pkg.get('sha256'),
@@ -409,7 +419,7 @@ YAML
       exit 1
     fi
     grep -Fq "no matching entrypoint for dependency 'mlx_serve_primitives' on endpoint '$endpoint'" resolve.log
-    "$qpk" verify
+    "$qpk" verify --endpoint "$endpoint" --device "$profile"
   )
   profile_fixture metal "$root/packages/quickdevice/src/fixtures/apple10.yaml"
   profile_fixture rdna4 "$root/packages/quickdevice/src/fixtures/gfx1201.yaml"

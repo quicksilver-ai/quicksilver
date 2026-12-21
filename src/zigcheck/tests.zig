@@ -2855,51 +2855,13 @@ test "live row QD-PROBE-1 (#826 R9): only quickdevice probes (replaces QPK-2 and
         try std.testing.expectEqual(@as(usize, 0), r_owner.findings.items.len);
     }
 
-    // 3. Temporary allow row confines observeHostNax to packages/quickpack/src/runner.zig:defaultNaxObserver
-    //    and catches unauthorized callers both in other files and in other functions of runner.zig.
+    // 3. QD-PROBE-1 forbids observeHostNax anywhere outside quickdevice (including runner.zig, #823).
     {
-        const runner_ok =
-            \\fn defaultNaxObserver(a: anytype) !bool { return quickdevice.observeHostNax(a); }
-            \\pub fn other() void {}
-            \\
-        ;
-        var r_ok = try Helper.runOne(a, qd_probe_1.?, "packages/quickpack/src/runner.zig", runner_ok);
-        defer r_ok.deinit(a);
-        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
-
-        {
-            const single_live = [_]zc.Row{qd_probe_1.?};
-            var st = try zc.rules.RunState.init(a, &single_live, NO_ALLOW);
-            defer st.deinit(a);
-            var r: zc.Report = .{};
-            defer r.deinit(a);
-            for (qd_probe_1.?.owners) |o| {
-                try zc.rules.checkBytes(a, o.path, "pub fn _owner() void {}\n", &single_live, NO_ALLOW, &st, &r);
-            }
-            try zc.rules.checkBytes(a, "packages/quickpack/src/runner.zig", runner_ok, &single_live, NO_ALLOW, &st, &r);
-            try zc.rules.checkBytes(
-                a,
-                "packages/quickpack/src/recipe.zig",
-                "pub fn bad(a: anytype) !bool { return quickdevice.observeHostNax(a); }\n",
-                &single_live,
-                NO_ALLOW,
-                &st,
-                &r,
-            );
-            try st.finalize(a, &single_live, NO_ALLOW, &r);
-            try expectSingleFinding(&r, "QD-PROBE-1", 1, 51, "bad");
-        }
-
-        {
-            const runner_bad =
-                \\fn defaultNaxObserver(a: anytype) !bool { return quickdevice.observeHostNax(a); }
-                \\pub fn rogue(a: anytype) !bool { return quickdevice.observeHostNax(a); }
-                \\
-            ;
-            var r_bad = try Helper.runOne(a, qd_probe_1.?, "packages/quickpack/src/runner.zig", runner_bad);
-            defer r_bad.deinit(a);
-            try expectSingleFinding(&r_bad, "QD-PROBE-1", 2, 53, "rogue");
-        }
+        try std.testing.expectEqual(@as(usize, 0), qd_probe_1.?.allow.len);
+        const bad_runner = "pub fn bad(a: anytype) !bool { return quickdevice.observeHostNax(a); }\n";
+        var r_bad = try Helper.runOne(a, qd_probe_1.?, "packages/quickpack/src/runner.zig", bad_runner);
+        defer r_bad.deinit(a);
+        try expectSingleFinding(&r_bad, "QD-PROBE-1", 1, 51, "bad");
     }
 }
 
@@ -3391,8 +3353,8 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
         }
     }
     // Shrink-only exact pin on temporary `"routed in a follow-up"` entries across FS-1/FS-2/FS-D/FS-N:
-    // 6 OUT-W writer entries (#369) + 8 production raw path-op FS-N entries (#909).
-    try std.testing.expectEqual(@as(usize, 14), temp_follow_up_count);
+    // 6 OUT-W writer entries (#369) + 7 production raw path-op FS-N entries (#909).
+    try std.testing.expectEqual(@as(usize, 13), temp_follow_up_count);
 
     // store.zig and license.zig must carry zero raw FS-1 / FS-2 / FS-N allow entries.
     for ([_]zc.Row{ fs1_live, fs2_live, fsn_live }) |row| {

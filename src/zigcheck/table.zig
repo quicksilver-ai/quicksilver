@@ -498,13 +498,6 @@ pub const computed_allow = [_]Allow{
         .remover = "none: quickformats single-owner layout verification (#710)",
     },
     .{
-        .site = .{ .path = "packages/quickpack/src/recipe.zig", .decl = "AppliedRecipes.deinit" },
-        .name = "@field",
-        .count = 1,
-        .reason = "comptime map teardown over recipe slots",
-        .remover = "overrides PR 2",
-    },
-    .{
         .site = .{ .path = "src/backend/cuda_api.zig", .decl = "bind" },
         .name = "@field",
         .count = 1,
@@ -867,13 +860,6 @@ pub const rows = [_]Row{
                 .remover = "qpk-spawn-helper",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptWithOverridesAndObserver" },
-                .name = "Environ",
-                .count = 1,
-                .reason = "child process env plumbing until single spawn helper consolidation",
-                .remover = "qpk-spawn-helper",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptImpl" },
                 .name = "Environ",
                 .count = 1,
@@ -885,13 +871,6 @@ pub const rows = [_]Row{
                 .name = "Environ",
                 .count = 2,
                 .reason = "test constructs local Environ.Map fixtures for runner child env verification",
-                .remover = "qpk-spawn-helper",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/tests.zig", .decl = "test:#340: runner unconditionally strips QPK_SETTING_NAX and calls NAX observer only when recipe requests NAX" },
-                .name = "Environ",
-                .count = 1,
-                .reason = "test constructs local Environ.Map fixture for runner child env strip test",
                 .remover = "qpk-spawn-helper",
             },
             .{
@@ -1589,27 +1568,6 @@ pub const rows = [_]Row{
                 .remover = "none: patch target unlinkat",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "openRecipeFileWithMax" },
-                .name = "realPathFile",
-                .count = 1,
-                .reason = "containment realpath check canonicalizing process CWD for recipe-relative paths",
-                .remover = "none: containment realpath",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "realPathOfDirFd" },
-                .name = "readlink",
-                .count = 1,
-                .reason = "Linux /proc/self/fd canonical path resolution of open recipe directory fd",
-                .remover = "none: containment realpath",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "realPathOfDirFd" },
-                .name = "realPathFile",
-                .count = 1,
-                .reason = "containment realpath fallback for open recipe directory fd",
-                .remover = "none: containment realpath",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/publish_odb.zig", .decl = "extractCommitTreeFromOdb" },
                 .name = "createDirPath",
                 .count = 2,
@@ -2237,13 +2195,6 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/declaration.zig", .decl = "recipeDedupeKeyAlloc" },
-                .name = "statFollow",
-                .count = 1,
-                .reason = "CLI/env recipe path deduplication by (dev, ino) following user-typed symlinks",
-                .remover = "none: audited recipe dedupe statFollow",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installDepWithOptions" },
                 .name = "typed",
                 .count = 1,
@@ -2359,14 +2310,7 @@ pub const rows = [_]Row{
                 .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "openTypedFile" },
                 .name = "typed",
                 .count = 2,
-                .reason = "CLI/env recipe or overlay parent directory and file path",
-                .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "readWithMaxAndHook" },
-                .name = "typed",
-                .count = 1,
-                .reason = "user-supplied recipe directory anchor for recipe-relative patch read",
+                .reason = "CLI/env overlay parent directory and file path",
                 .remover = "none: audited typed source",
             },
             .{
@@ -3236,27 +3180,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "test helper outside test block in test suite file",
                 .remover = "none: test-only helper",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "openRecipeFileWithMax" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
-                .reason = "containment realpath check canonicalizing process CWD for recipe-relative paths",
-                .remover = "none: containment realpath",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "realPathOfDirFd" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
-                .reason = "containment realpath fallback for open recipe directory fd",
-                .remover = "none: containment realpath",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/patchsrc.zig", .decl = "realPathOfDirFd" },
-                .name = "std.c.readlink",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909: route remaining raw path ops through fsopen",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/publish_odb.zig", .decl = "extractCommitTreeFromOdb" },
@@ -5470,15 +5393,6 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickdevice/src/c_abi.zig" },
             .{ .path = "packages/quickdevice/src/root.zig" },
         },
-        .allow = &.{
-            .{
-                .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "defaultNaxObserver" },
-                .name = "observeHostNax",
-                .count = 1,
-                .reason = "legacy qpk QPK_SETTING_NAX host NAX check until S3 removes recipe handling from qpk (#823)",
-                .remover = "S3 (#823): remove recipe handling from qpk",
-            },
-        },
         .include_tests = false,
         .rule = .{
             .names_only_in_owners = .{
@@ -5967,7 +5881,7 @@ pub const rows = [_]Row{
                     .{ .exact = "QS_BACKEND_ABI_VERSION" }, // packages/backends/*/src/plugin.zig
                     .{ .exact = "CURRENT_SCHEMA_VERSION" }, // packages/quickdevice/src/{profile,probe,yaml,devmatch,c_abi,root}.zig
                     .{ .exact = "MANIFEST_SCHEMA_VERSION" }, // packages/quickpack/src/manifest.zig
-                    .{ .exact = "RECIPE_SCHEMA_VERSION" }, // packages/quickpack/src/recipe.zig
+                    .{ .exact = "RECIPE_SCHEMA_VERSION" }, // packages/quickdevice/src/recipes.zig
                     .{ .exact = "ADAPTER_SCHEMA_VERSION" }, // packages/quickpack/src/adapter.zig
                     .{ .exact = "LOCK_MAX_VERSION" }, // packages/quickpack/src/manifest.zig
                 },

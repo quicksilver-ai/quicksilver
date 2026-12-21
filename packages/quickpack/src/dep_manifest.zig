@@ -10,8 +10,7 @@ const Allocator = std.mem.Allocator;
 /// Loads `<dir>/quickpack.yaml`, falling back to `<dir>/.quickpack-adapted.yaml`,
 /// or `null` if neither exists. The directory handle is opened without following
 /// symlinks below the root; the manifest files are opened no-follow regular.
-pub fn loadDepManifest(a: Allocator, io: std.Io, dir: *const store.Dir) !?manifest.Manifest {
-    _ = io;
+pub fn loadDepManifestNoIo(a: Allocator, dir: *const store.Dir) !?manifest.Manifest {
     if (dir.readRegular(manifest.MANIFEST_FILE, 4 * 1024 * 1024)) |text| {
         defer a.free(text);
         return try manifest.Manifest.parseFromYaml(a, text);
@@ -25,6 +24,11 @@ pub fn loadDepManifest(a: Allocator, io: std.Io, dir: *const store.Dir) !?manife
     };
     defer a.free(atext);
     return try manifest.Manifest.parseFromYaml(a, atext);
+}
+
+pub fn loadDepManifest(a: Allocator, io: std.Io, dir: *const store.Dir) !?manifest.Manifest {
+    _ = io;
+    return loadDepManifestNoIo(a, dir);
 }
 
 /// Loads a dependency manifest from a filesystem directory the caller named

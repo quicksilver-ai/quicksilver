@@ -27,7 +27,7 @@ reject_code() {
     fi
 }
 fail_escape_reader() {
-    reject "$qpk" verify
+    reject "$qpk" verify --endpoint cpu
     grep -Fq "qpk verify: $1" log
     reject "$qpk" licenses
     grep -Fq "qpk licenses: $1" log
@@ -162,20 +162,25 @@ for s in ("qpk-base-inputs-v1", "name", dep, "kind", "libs", "source", "github",
     b = s.encode()
     h.update(struct.pack("<Q", len(b)) + b)
 base_id = "qpk-base-inputs-v1:" + h.hexdigest()
-print(f"""version: 3
-resolution: "0000000000000000000000000000000000000000000000000000000000000000"
-packages:
-  {dep}:
-    kind: libs
-    source: github
-    resolved: git+https://github.com/{repo}.git
-    base_identity_sha256: "{base_id}"
-    commit: {commit}
-    install_path: .quickpack/libs/{dep}
-    sha256: {tree_sha}
-    edges:
-      - from: "root:{proj}"
-        want: "rev:{commit}"
+print(f"""version: 4
+sections:
+  metal/macos/arm64:
+    backend: metal
+    os: macos
+    arch: arm64
+    resolution: "0000000000000000000000000000000000000000000000000000000000000000"
+    packages:
+      {dep}:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/{repo}.git
+        base_identity_sha256: "{base_id}"
+        commit: {commit}
+        install_path: .quickpack/libs/{dep}
+        sha256: {tree_sha}
+        edges:
+          - from: "root:{proj}"
+            want: "rev:{commit}"
 """, end="")
 PY
 }
@@ -229,11 +234,18 @@ make_pub_symlink_repo "$work/pub_sym_root"
 ln -s "$work/outside/quickpack" "$work/pub_sym_root/.quickpack"
 check_pub_symlink_case "$work/pub_sym_root"
 
-# Missing package folder table: verify, publish, patch edit, path, licenses,
-# notices, licenses --write-notices, scan, install --frozen/--offline.
+# Missing package folder table (#336, updated for #822 F4 fresh-checkout contract):
+# run fails closed directing the user to qpk install --frozen; verify, publish,
+# patch edit, path, licenses, notices, scan, install --frozen/--offline refuse.
 rm -rf .quickpack/libs/fixture
-"$qpk" run --endpoint cpu --device apple-m4 hello >log 2>&1
-grep -Fq "RAN-HELLO" log
+reject "$qpk" run --endpoint cpu --device apple-m4 hello
+grep -Fq "qpk install --frozen" log
+grep -Fq "NotInstalled" log
+if grep -Fq "RAN-HELLO" log || grep -Fq "ResolutionDrift" log; then
+    echo "qpk run executed or misreported drift on missing locked package" >&2
+    cat log >&2
+    exit 1
+fi
 reject "$qpk" verify --endpoint cpu --device apple-m4
 grep -Fq "qpk verify: FAIL fixture: package folder is not installed" log
 mkdir -p "$work/pub_missing/.quickpack/libs"
@@ -348,7 +360,7 @@ if grep -q BLOCKED log; then
     echo "publish of sub read the cwd store instead of the package store" >&2
     exit 1
 fi
-printf 'version: 3\nresolution: null\npackages: {}\n' > packages/sub/quickpack.lock
+printf 'version: 4\nsections: {}\n' > packages/sub/quickpack.lock
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add packages/sub/quickpack.lock
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm empty-sub-lock
 reject "$qpk" publish --check
@@ -446,7 +458,7 @@ if grep -Fq "pkg_entry_sym" log; then
     exit 1
 fi
 
-# #451: FIFO at quickpack.yaml, --recipe, and --device fail closed immediately
+# #451: FIFO at quickpack.yaml and --device fail closed immediately
 # without hanging (under a 5s alarm).
 mkdir -p "$work/fifoproj"
 cd "$work/fifoproj"
@@ -460,12 +472,10 @@ package:
   version: 0.1.0
   license: MIT
 YAML
-mkfifo recipe.fifo prof.fifo
-reject perl -e 'alarm 5; exec @ARGV' "$qpk" recipe inspect recipe.fifo
-grep -q NotRegular log
+mkfifo prof.fifo
 reject perl -e 'alarm 5; exec @ARGV' "$qpk" list --device ./prof.fifo
 grep -q NotRegular log
-rm recipe.fifo prof.fifo
+rm prof.fifo
 
 # ── fsopen PR 2 (#451 + #348): full quickpack FAIL-row & parent-link regression suite ──
 reject_fast() {
@@ -583,29 +593,11 @@ rm patches/trap.fifo
 reject_fast "$qpk" patch add dep patches/adir
 grep -q NotRegular log
 
-# QP31/QP32/QP33 (#348): FIFO recipe, process-substitution recipe (`<(cat ...)`), and FIFO
-# manifest `adapter:` recipe all fail fast with NotRegular (no hang, no sha256("") drift).
+# QP33 (#348): FIFO manifest `adapter:` fails fast with NotRegular (no hang, no sha256("") drift).
 mkdir -p "$work/fs2-348/up"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/fs2-348/up/LICENSE"
 printf 'ok\n' > "$work/fs2-348/up/data.txt"
 cd "$work/fs2-348"
-cat > quickpack.yaml <<'YAML'
-package:
-  name: app348
-  version: 0.1.0
-libs:
-  dep:
-    source: path
-    path: up
-YAML
-cat > r.yaml <<'YAML'
-version: 1
-name: r348
-target:
-  endpoint: cpu
-YAML
-reject_fast bash -c 'exec "$1" lock --endpoint cpu --recipe <(cat r.yaml)' _ "$qpk"
-grep -q NotRegular log
 mkfifo adapter.fifo
 cat > quickpack.yaml <<'YAML'
 package:

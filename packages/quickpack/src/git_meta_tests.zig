@@ -8,7 +8,6 @@ const fetcher = @import("fetcher.zig");
 const scanner = @import("scanner.zig");
 const license = @import("license.zig");
 const adapter = @import("adapter.zig");
-const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -470,20 +469,6 @@ test "git-meta #6: dependency named .GIT refused at manifest parse with GitMetad
     for (cases) |yaml| {
         try std.testing.expectError(error.GitMetadataPath, manifest.Manifest.parseFromYaml(alloc, yaml));
     }
-
-    // Recipe dependency override named `.GIT` also refused with `GitMetadataPath`.
-    const recipe_yaml =
-        \\name: bad-dep
-        \\target:
-        \\  os: macos
-        \\overrides:
-        \\  libs:
-        \\    .GIT:
-        \\      source: path
-        \\      path: ../x
-        \\
-    ;
-    try std.testing.expectError(error.GitMetadataPath, recipe.Recipe.parseFromYaml(alloc, recipe_yaml, null));
 }
 
 test "git-meta #7: URL ending in /.git is saved as asset.bin" {

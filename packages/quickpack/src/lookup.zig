@@ -1,0 +1,1060 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Read-only lookup module (`quickpack_lookup`) for `.quickpack/` installs and Lock v4 sections.
+//!
+//! Designed for read-only consumers such as `quickserve` (`qsrv`):
+//! - Depends only on `fsopen`, `qsyaml`, `quickdevice`, `backend_catalog`, and quickpack's
+//!   read-only manifest/store modules — zero network, git, build-tool, process-spawning,
+//!   approval, or store-mutating code.
+//! - Uses `store.Store` and `store.Dir` (`fsopen` containment) so symlink escapes out of
+//!   `.quickpack/` or the project directory fail closed, and never reads process CWD.
+//! - Delegates entrypoint selection to the single canonical selector in `manifest.zig` (#786/#839).
+//! - Delegates Lock v4 section-key, `provided_backends` union, section selection, and
+//!   `qpk-resolution-v4` fingerprint checks to the single owner in `manifest.zig` (#822).
+
+const std = @import("std");
+const quickdevice = @import("quickdevice");
+const manifest = @import("manifest.zig");
+const store = @import("store.zig");
+const dep_manifest = @import("dep_manifest.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const DepKind = manifest.DepKind;
+pub const Dir = store.Dir;
+
+pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_LOCKFILE_BYTES: usize = 4 * 1024 * 1024;
+
+pub const LookupError = error{
+    /// `<project_dir>/.quickpack/` does not exist -> run `qpk install`.
+    StoreMissing,
+    /// Package or its resolved library file is missing from `.quickpack/` -> run `qpk install`.
+    NotInstalled,
+    /// No entrypoint matches `endpoint` for the package -> run `qpk install`.
+    EntrypointNotFound,
+    /// Symlink, directory, absolute path, or `..` traversal attempted to escape containment.
+    PathEscape,
+    /// Invalid package or endpoint identifier.
+    InvalidName,
+    /// `quickpack.lock` does not exist -> run `qpk lock && qpk install`.
+    LockfileMissing,
+    /// `quickpack.lock` is legacy v1/v2/v3 -> run `qpk lock && qpk install`.
+    LegacyLockfile,
+    /// `quickpack.lock` is unreadable, non-regular, or malformed YAML.
+    LockfileMalformed,
+    /// `quickpack.yaml` is missing, unreadable, non-regular, or malformed YAML.
+    ManifestMalformed,
+    /// `quickpack.lock` v4 has no section matching the resolved device/backend -> run `qpk lock && qpk install`.
+    LockSectionMissing,
+    /// Project manifest (`quickpack.yaml`, `target:` predicates, patches, or adapters) drifted from lock -> run `qpk lock && qpk install`.
+    ResolutionDrift,
+    IoFailed,
+    FileTooBig,
+    OutOfMemory,
+};
+
+pub const InstalledPackage = struct {
+    kind: DepKind,
+    name: []u8,
+    root_path: []u8,
+    dir: store.Dir,
+
+    pub fn deinit(self: *InstalledPackage, a: Allocator) void {
+        self.dir.close();
+        a.free(self.name);
+        a.free(self.root_path);
+        self.* = undefined;
+    }
+};
+
+pub const ResolvedEntrypoint = struct {
+    kind: DepKind,
+    /// Owning package root directory (`<project_dir>/.quickpack/<kind>/<name>`),
+    /// e.g. for locating `<package_dir>/recipes/` in one call.
+    package_dir: []u8,
+    /// Contained regular library path (`<package_dir>/<rel_library>`).
+    library_path: []u8,
+    symbol: ?[]u8 = null,
+    shutdown_symbol: ?[]u8 = null,
+
+    pub fn deinit(self: *ResolvedEntrypoint, a: Allocator) void {
+        a.free(self.package_dir);
+        a.free(self.library_path);
+        if (self.symbol) |s| a.free(s);
+        if (self.shutdown_symbol) |s| a.free(s);
+        self.* = undefined;
+    }
+};
+
+pub const LockCheckResult = struct {
+    section_key: []u8,
+    backend: []u8,
+    provided_backends: [][]u8,
+
+    pub fn deinit(self: *LockCheckResult, a: Allocator) void {
+        a.free(self.section_key);
+        a.free(self.backend);
+        freeStringSlice(a, self.provided_backends);
+        self.* = undefined;
+    }
+};
+
+/// Returns the canonical remediation hint for a `LookupError`.
+pub fn errorHint(err: anyerror) []const u8 {
+    return switch (err) {
+        error.StoreMissing,
+        error.NotInstalled,
+        error.EntrypointNotFound,
+        => "run `qpk install`",
+        error.LockfileMissing,
+        error.LegacyLockfile,
+        error.LockSectionMissing,
+        error.ResolutionDrift,
+        => "run `qpk lock && qpk install`",
+        else => "check project manifest and `.quickpack/` integrity",
+    };
+}
+
+/// Frees a slice of owned strings returned by lookup helpers such as `lockProvidedBackends`.
+pub fn freeStringSlice(a: Allocator, items: [][]u8) void {
+    for (items) |s| a.free(s);
+    a.free(items);
+}
+
+fn normalizedStoreRoot(a: Allocator, project_dir: []const u8) Allocator.Error![]u8 {
+    const trimmed = std.mem.trimEnd(u8, project_dir, "/");
+    if (trimmed.len == 0) {
+        if (project_dir.len > 0 and project_dir[0] == '/') {
+            return std.fmt.allocPrint(a, "/{s}", .{manifest.STORE_DIR});
+        }
+        return a.dupe(u8, manifest.STORE_DIR);
+    }
+    if (std.mem.eql(u8, trimmed, ".")) {
+        return a.dupe(u8, manifest.STORE_DIR);
+    }
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ trimmed, manifest.STORE_DIR });
+}
+
+fn mapStoreOpenErr(err: store.OpenError) LookupError {
+    return switch (err) {
+        error.NotInstalled => error.NotInstalled,
+        error.PathEscape => error.PathEscape,
+        error.IoFailed => error.IoFailed,
+    };
+}
+
+fn openProjectDir(a: Allocator, project_dir: []const u8, missing_err: LookupError) LookupError!store.Dir {
+    const trimmed = std.mem.trimEnd(u8, project_dir, "/");
+    const use_path: []const u8 = if (trimmed.len == 0)
+        (if (project_dir.len > 0 and project_dir[0] == '/') "/" else ".")
+    else
+        trimmed;
+    return store.Dir.openPath(a, use_path) catch |err| switch (err) {
+        error.NotInstalled => missing_err,
+        error.PathEscape => error.PathEscape,
+        error.IoFailed => error.IoFailed,
+    };
+}
+
+fn readOptionalProjectManifest(a: Allocator, proj_dir: *const store.Dir) LookupError!?manifest.Manifest {
+    const text = proj_dir.readRegular(manifest.MANIFEST_FILE, MAX_MANIFEST_BYTES) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotInstalled => return null,
+        error.FileTooBig => return error.FileTooBig,
+        error.PathEscape => return error.PathEscape,
+        error.IoFailed => return error.IoFailed,
+    };
+    defer a.free(text);
+    return manifest.Manifest.parseFromYaml(a, text) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ManifestMalformed,
+    };
+}
+
+fn readLockfileV4(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest.Lockfile {
+    const text = proj_dir.readRegular(manifest.LOCK_FILE, MAX_LOCKFILE_BYTES) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotInstalled => return error.LockfileMissing,
+        error.FileTooBig => return error.FileTooBig,
+        error.PathEscape => return error.PathEscape,
+        error.IoFailed => return error.IoFailed,
+    };
+    defer a.free(text);
+
+    var lf = manifest.Lockfile.parseFromYaml(a, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.LegacyLockfile => return error.LegacyLockfile,
+        else => return error.LockfileMalformed,
+    };
+    errdefer lf.deinit();
+    if (lf.isLegacy()) return error.LegacyLockfile;
+    return lf;
+}
+
+fn validateLibraryRelPath(rel: []const u8) LookupError!void {
+    if (rel.len == 0) return error.PathEscape;
+    if (rel[0] == '/' or rel[rel.len - 1] == '/') return error.PathEscape;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return error.PathEscape;
+        }
+    }
+}
+
+/// Returns `<project_dir>/.quickpack/backends` through `store.kindPath` (single path owner).
+pub fn backendSearchDir(a: Allocator, project_dir: []const u8) Allocator.Error![]u8 {
+    const store_root = try normalizedStoreRoot(a, project_dir);
+    defer a.free(store_root);
+    return store.kindPath(a, store_root, .backend);
+}
+
+/// Opens an installed package `<project_dir>/.quickpack/<kind>/<name>` read-only through
+/// `store.Store` (`fsopen` containment rejects symlink escapes fail-closed).
+pub fn resolvePackage(
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    kind: DepKind,
+    name: []const u8,
+) LookupError!InstalledPackage {
+    _ = io;
+    if (!manifest.isSafeName(name)) return error.InvalidName;
+    var st = (store.Store.openOptional(a, project_dir, .live) catch |err| return mapStoreOpenErr(err)) orelse
+        return error.StoreMissing;
+    defer st.close();
+
+    var dir = st.openPackage(kind, name) catch |err| return mapStoreOpenErr(err);
+    errdefer dir.close();
+
+    const owned_name = try a.dupe(u8, name);
+    errdefer a.free(owned_name);
+    const root_path = try store.packagePath(a, st.root_path, kind, name);
+    return .{
+        .kind = kind,
+        .name = owned_name,
+        .root_path = root_path,
+        .dir = dir,
+    };
+}
+
+/// Resolves an installed package's active entrypoint for `endpoint`.
+/// - Reads optional `<project_dir>/quickpack.yaml` for consumer overrides and declared `DepKind`.
+/// - Opens `<project_dir>/.quickpack/<kind>/<name>` under `fsopen` containment.
+/// - Delegates entrypoint selection to the canonical selector (`dep_manifest.loadDepEntrypoint` ->
+///   `manifest.resolveDepEntrypointWithSource` / `manifest.resolveDepEntrypoint`, #786/#839).
+/// - Requires `spec.library` to exist as a regular file contained under `package_dir` with no
+///   symlink escape (`error.NotInstalled` if absent, `error.PathEscape` on symlink/traversal/dir).
+pub fn resolveEntrypoint(
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    name: []const u8,
+    endpoint: []const u8,
+) LookupError!ResolvedEntrypoint {
+    if (!manifest.isSafeName(name)) return error.InvalidName;
+    if (!manifest.isSafeEndpointName(endpoint)) return error.InvalidName;
+
+    var proj_dir = try openProjectDir(a, project_dir, error.StoreMissing);
+    defer proj_dir.close();
+
+    var proj_manifest_opt = try readOptionalProjectManifest(a, &proj_dir);
+    defer if (proj_manifest_opt) |*pm| pm.deinit();
+    const dep_opt: ?*const manifest.DepSpec = if (proj_manifest_opt) |*pm| pm.findDepConst(name) else null;
+
+    var st = (store.Store.openOptional(a, project_dir, .live) catch |err| return mapStoreOpenErr(err)) orelse
+        return error.StoreMissing;
+    defer st.close();
+
+    var found_kind: DepKind = undefined;
+    var pkg_dir: store.Dir = undefined;
+    if (dep_opt) |dep| {
+        found_kind = dep.kind;
+        pkg_dir = st.openPackage(dep.kind, name) catch |err| return mapStoreOpenErr(err);
+    } else {
+        var opened = false;
+        for (DepKind.ALL) |k| {
+            if (st.openPackage(k, name)) |d| {
+                found_kind = k;
+                pkg_dir = d;
+                opened = true;
+                break;
+            } else |err| switch (err) {
+                error.NotInstalled => continue,
+                else => return mapStoreOpenErr(err),
+            }
+        }
+        if (!opened) return error.NotInstalled;
+    }
+    defer pkg_dir.close();
+
+    var ep = (dep_manifest.loadDepEntrypoint(a, io, dep_opt, &pkg_dir, endpoint) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileTooBig => return error.FileTooBig,
+        error.PathEscape => return error.PathEscape,
+        error.NotInstalled => return error.NotInstalled,
+        error.IoFailed => return error.IoFailed,
+        else => return error.ManifestMalformed,
+    }) orelse return error.EntrypointNotFound;
+    defer ep.deinit(a);
+
+    try validateLibraryRelPath(ep.library);
+    const lib_fd = pkg_dir.openTreeFile(ep.library) catch |err| return mapStoreOpenErr(err);
+    _ = std.c.close(lib_fd);
+
+    const package_dir = try store.packagePath(a, st.root_path, found_kind, name);
+    errdefer a.free(package_dir);
+    const library_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ package_dir, ep.library });
+    errdefer a.free(library_path);
+    const symbol = if (ep.symbol) |s| try a.dupe(u8, s) else null;
+    errdefer if (symbol) |s| a.free(s);
+    const shutdown_symbol = if (ep.shutdown_symbol) |s| try a.dupe(u8, s) else null;
+
+    return .{
+        .kind = found_kind,
+        .package_dir = package_dir,
+        .library_path = library_path,
+        .symbol = symbol,
+        .shutdown_symbol = shutdown_symbol,
+    };
+}
+
+/// Reads `<project_dir>/quickpack.lock` (v4) and returns the deduplicated, sorted union of
+/// `provided_backends` across all sections via `manifest.Lockfile.providedBackendsUnionAlloc`.
+/// Caller frees with `freeStringSlice`.
+pub fn lockProvidedBackends(
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+) LookupError![][]u8 {
+    _ = io;
+    var proj_dir = try openProjectDir(a, project_dir, error.LockfileMissing);
+    defer proj_dir.close();
+
+    var lf = try readLockfileV4(a, &proj_dir);
+    defer lf.deinit();
+
+    return lf.providedBackendsUnionAlloc(a);
+}
+
+/// Validates `<project_dir>/quickpack.lock` (v4) against `<project_dir>/quickpack.yaml`,
+/// `backend`, and `profile` without mutating disk or consulting process CWD:
+/// - Refuses missing (`LockfileMissing`), legacy v1/v2/v3 (`LegacyLockfile`), and malformed
+///   (`LockfileMalformed`) lockfiles.
+/// - Selects the active section via the single owner `manifest.Lockfile.resolveActiveSection`
+///   (direct + installed transitive `target:` deps and attested features).
+/// - Verifies the per-section `"qpk-resolution-v4"` fingerprint via `LockSection.checkFingerprintInDir`
+///   anchored on `proj_dir.fd`.
+pub fn checkLock(
+    a: Allocator,
+    io: std.Io,
+    project_dir: []const u8,
+    backend: []const u8,
+    profile: *const quickdevice.DeviceProfile,
+) LookupError!LockCheckResult {
+    _ = io;
+    if (!manifest.isSafeEndpointName(backend)) return error.InvalidName;
+
+    var proj_dir = try openProjectDir(a, project_dir, error.LockfileMissing);
+    defer proj_dir.close();
+
+    var lf = try readLockfileV4(a, &proj_dir);
+    defer lf.deinit();
+
+    var m = (try readOptionalProjectManifest(a, &proj_dir)) orelse return error.ManifestMalformed;
+    defer m.deinit();
+
+    var st_opt = store.Store.openOptional(a, project_dir, .live) catch |err| return mapStoreOpenErr(err);
+    defer if (st_opt) |*s| s.close();
+    const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
+
+    const sec = (try lf.resolveActiveSection(a, &m, st_ptr, backend, profile)) orelse return error.LockSectionMissing;
+
+    if (sec.resolution == null) return error.ResolutionDrift;
+    for (sec.entries.items) |*e| {
+        _ = manifest.validateLockedPin(e) catch return error.LockfileMalformed;
+    }
+
+    const match_opt = sec.checkFingerprintInDir(a, &m, proj_dir.fd, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.IncompleteResolution => return error.ResolutionDrift,
+        error.PathEscape => return error.PathEscape,
+        error.TooLarge => return error.FileTooBig,
+        error.NotFound, error.NotRegular, error.InvalidAdapter, error.DuplicateDependency => return error.ResolutionDrift,
+        else => return error.IoFailed,
+    };
+    if (match_opt == null) return error.ResolutionDrift;
+
+    const section_key = try a.dupe(u8, sec.key);
+    errdefer a.free(section_key);
+    const out_backend = try a.dupe(u8, sec.backend);
+    errdefer a.free(out_backend);
+    const prov = try a.alloc([]u8, sec.provided_backends.items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (prov[0..filled]) |s| a.free(s);
+        a.free(prov);
+    }
+    for (sec.provided_backends.items, 0..) |b, i| {
+        prov[i] = try a.dupe(u8, b);
+        filled += 1;
+    }
+
+    return .{
+        .section_key = section_key,
+        .backend = out_backend,
+        .provided_backends = prov,
+    };
+}
+
+// ============================================================================
+// Isolated unit tests proving `quickpack_lookup` compiles & runs with zero
+// fetcher/tools/runner/approval/network/write imports.
+// ============================================================================
+
+fn testMakeSection(
+    a: Allocator,
+    m: *manifest.Manifest,
+    proj_dir_fd: @import("fsopen").Fd,
+    backend: []const u8,
+    os_str: []const u8,
+    arch_str: []const u8,
+    provided: []const []const u8,
+    attested: []const []const u8,
+    matched: []const struct { kind: DepKind, name: []const u8, slot: []const u8 },
+    entries: []const manifest.LockEntry,
+    set_resolution: bool,
+) !manifest.LockSection {
+    var sec = try manifest.LockSection.initCopy(a, "", backend, os_str, arch_str);
+    errdefer sec.deinit(a);
+    for (provided) |p| try sec.provided_backends.append(a, try a.dupe(u8, p));
+    for (attested) |f| try sec.attested_features.append(a, try a.dupe(u8, f));
+    for (matched) |mt| {
+        try manifest.appendUniqueMatchedTarget(a, &sec.matched_targets, mt.kind, mt.name, mt.slot);
+    }
+    for (entries) |*e| try sec.entries.append(a, try e.clone(a));
+    const new_key = try manifest.formatSectionKeyAlloc(a, backend, os_str, arch_str, sec.matched_targets.items);
+    a.free(sec.key);
+    sec.key = new_key;
+    if (set_resolution) {
+        const inputs = try manifest.LockSection.prepareInputsInDir(m, proj_dir_fd);
+        sec.resolution = try sec.fingerprintOrder(a, m, false, inputs, true);
+    }
+    return sec;
+}
+
+fn testMakePathEntry(
+    a: Allocator,
+    kind: DepKind,
+    name: []const u8,
+    path: []const u8,
+    from: []const u8,
+    base_id: []const u8,
+) !manifest.LockEntry {
+    var e: manifest.LockEntry = .{
+        .name = try a.dupe(u8, name),
+        .kind = kind,
+        .source = .path,
+        .resolved = try a.dupe(u8, path),
+        .sha256 = try a.dupe(u8, "sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        .base_identity_sha256 = try a.dupe(u8, base_id),
+    };
+    errdefer e.deinit(a);
+    try e.addEdge(a, .{
+        .from = try a.dupe(u8, from),
+        .want = try a.dupe(u8, "*"),
+    });
+    return e;
+}
+
+test "quickpack_lookup: backendSearchDir normalizes project_dir and delegates to store.kindPath" {
+    const a = std.testing.allocator;
+    const p1 = try backendSearchDir(a, "/tmp/demo-proj/");
+    defer a.free(p1);
+    try std.testing.expectEqualStrings("/tmp/demo-proj/.quickpack/backends", p1);
+
+    const p2 = try backendSearchDir(a, ".");
+    defer a.free(p2);
+    try std.testing.expectEqualStrings(".quickpack/backends", p2);
+
+    const p3 = try backendSearchDir(a, "relative/proj");
+    defer a.free(p3);
+    try std.testing.expectEqualStrings("relative/proj/.quickpack/backends", p3);
+}
+
+test "quickpack_lookup: errorHint maps install vs lock+install errors" {
+    try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.StoreMissing));
+    try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.NotInstalled));
+    try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.EntrypointNotFound));
+    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LockfileMissing));
+    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LegacyLockfile));
+    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LockSectionMissing));
+    try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.ResolutionDrift));
+}
+
+test "quickpack_lookup: resolvePackage missing store, missing package, happy path, and symlink escape" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "proj");
+
+    // 1) Missing .quickpack/ -> StoreMissing
+    try std.testing.expectError(error.StoreMissing, resolvePackage(a, io, proj, .backend, "quickmetal"));
+
+    // 2) Store present, package absent -> NotInstalled
+    try tmp.dir.createDirPath(io, "proj/.quickpack/backends/quickmetal");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack/backends/quickmetal/marker.txt", .data = "ok\n" });
+    try std.testing.expectError(error.NotInstalled, resolvePackage(a, io, proj, .backend, "missing_pkg"));
+
+    // 3) Invalid package name -> InvalidName
+    try std.testing.expectError(error.InvalidName, resolvePackage(a, io, proj, .backend, "../escape"));
+
+    // 4) Happy path opens package dir with fsopen handle
+    var pkg = try resolvePackage(a, io, proj, .backend, "quickmetal");
+    defer pkg.deinit(a);
+    try std.testing.expectEqual(DepKind.backend, pkg.kind);
+    try std.testing.expectEqualStrings("quickmetal", pkg.name);
+    const exp_root = try std.fmt.allocPrint(a, "{s}/.quickpack/backends/quickmetal", .{proj});
+    defer a.free(exp_root);
+    try std.testing.expectEqualStrings(exp_root, pkg.root_path);
+    const marker = try pkg.dir.readRegular("marker.txt", 64);
+    defer a.free(marker);
+    try std.testing.expectEqualStrings("ok\n", marker);
+
+    // 5) Symlink package dir -> PathEscape
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.symLink(io, "../../../outside", "proj/.quickpack/backends/escaped", .{ .is_directory = true });
+    try std.testing.expectError(error.PathEscape, resolvePackage(a, io, proj, .backend, "escaped"));
+}
+
+test "quickpack_lookup: resolveEntrypoint #839 precedence, missing library, directory, and symlink escape" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "proj/.quickpack/libs/my_engine/zig-out/lib/dir_as_lib");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/evil.dylib", .data = "evil" });
+
+    // Package manifest declares metal-specific, cuda (missing lib), hip (file symlink),
+    // rdna4 (intermediate dir symlink), rdna4-dir (directory instead of regular file), and default.
+    const pkg_yaml =
+        \\package:
+        \\  name: my_engine
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  metal:
+        \\    library: zig-out/lib/libmy_metal.dylib
+        \\    symbol: qs_engine_metal
+        \\    shutdown_symbol: qs_engine_shutdown
+        \\  cuda:
+        \\    library: zig-out/lib/libmissing_cuda.so
+        \\    symbol: qs_engine_cuda
+        \\  hip:
+        \\    library: zig-out/lib/liblink_hip.so
+        \\    symbol: qs_engine_hip
+        \\  rdna4:
+        \\    library: linkdir/evil.dylib
+        \\    symbol: qs_engine_rdna4
+        \\  rdna4-dir:
+        \\    library: zig-out/lib/dir_as_lib
+        \\    symbol: qs_engine_dir
+        \\  default:
+        \\    library: zig-out/lib/libdefault.so
+        \\    symbol: qs_engine_default
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack/libs/my_engine/quickpack.yaml", .data = pkg_yaml });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack/libs/my_engine/zig-out/lib/libmy_metal.dylib", .data = "macho" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack/libs/my_engine/zig-out/lib/libdefault.so", .data = "elf" });
+    try tmp.dir.symLink(io, "../../../../../../outside/evil.dylib", "proj/.quickpack/libs/my_engine/zig-out/lib/liblink_hip.so", .{});
+    try tmp.dir.symLink(io, "../../../../outside", "proj/.quickpack/libs/my_engine/linkdir", .{ .is_directory = true });
+
+    // Consumer manifest overrides `default` ONLY (must NOT shadow package's `metal` specific entrypoint per #839).
+    const consumer_yaml =
+        \\package:
+        \\  name: app
+        \\  version: 0.1.0
+        \\libs:
+        \\  my_engine:
+        \\    source: path
+        \\    path: ./vendor/my_engine
+        \\    endpoint_overrides:
+        \\      default:
+        \\        library: zig-out/lib/libdefault.so
+        \\        symbol: consumer_default_sym
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/quickpack.yaml", .data = consumer_yaml });
+
+    // 1) Happy path: package metal-specific wins over consumer default; returns package_dir + library_path + symbols.
+    var ep = try resolveEntrypoint(a, io, proj, "my_engine", "metal");
+    defer ep.deinit(a);
+    try std.testing.expectEqual(DepKind.lib, ep.kind);
+    const exp_pkg_dir = try std.fmt.allocPrint(a, "{s}/.quickpack/libs/my_engine", .{proj});
+    defer a.free(exp_pkg_dir);
+    const exp_lib = try std.fmt.allocPrint(a, "{s}/zig-out/lib/libmy_metal.dylib", .{exp_pkg_dir});
+    defer a.free(exp_lib);
+    try std.testing.expectEqualStrings(exp_pkg_dir, ep.package_dir);
+    try std.testing.expectEqualStrings(exp_lib, ep.library_path);
+    try std.testing.expectEqualStrings("qs_engine_metal", ep.symbol.?);
+    try std.testing.expectEqualStrings("qs_engine_shutdown", ep.shutdown_symbol.?);
+
+    // 2) Consumer default fallback works when endpoint has no specific match.
+    var ep_cpu = try resolveEntrypoint(a, io, proj, "my_engine", "cpu");
+    defer ep_cpu.deinit(a);
+    try std.testing.expectEqualStrings("consumer_default_sym", ep_cpu.symbol.?);
+
+    // 3) Missing compiled library file -> error.NotInstalled (hint: run `qpk install`).
+    try std.testing.expectError(error.NotInstalled, resolveEntrypoint(a, io, proj, "my_engine", "cuda"));
+
+    // 4) File symlink library escaping package_dir -> error.PathEscape.
+    try std.testing.expectError(error.PathEscape, resolveEntrypoint(a, io, proj, "my_engine", "hip"));
+
+    // 5) Intermediate directory symlink escaping package_dir -> error.PathEscape.
+    try std.testing.expectError(error.PathEscape, resolveEntrypoint(a, io, proj, "my_engine", "rdna4"));
+
+    // 6) Directory at library path (non-regular) -> error.PathEscape.
+    try std.testing.expectError(error.PathEscape, resolveEntrypoint(a, io, proj, "my_engine", "rdna4-dir"));
+
+    // 7) validateLibraryRelPath rejects absolute and `..` paths directly.
+    try std.testing.expectError(error.PathEscape, validateLibraryRelPath("/etc/passwd"));
+    try std.testing.expectError(error.PathEscape, validateLibraryRelPath("../outside.dylib"));
+    try std.testing.expectError(error.PathEscape, validateLibraryRelPath("zig-out/../../outside.dylib"));
+    try std.testing.expectError(error.PathEscape, validateLibraryRelPath("zig-out/lib/"));
+
+    // 8) Unmatched endpoint with no consumer/package default -> EntrypointNotFound; missing store -> StoreMissing.
+    try tmp.dir.createDirPath(io, "proj_nodefault/.quickpack/backends/metal_only/lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_nodefault/.quickpack/backends/metal_only/quickpack.yaml",
+        .data =
+            \\package:
+            \\  name: metal_only
+            \\  version: 0.1.0
+            \\entrypoints:
+            \\  metal:
+            \\    library: lib/libm.dylib
+            \\    symbol: m_init
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_nodefault/.quickpack/backends/metal_only/lib/libm.dylib", .data = "macho" });
+    const proj_nd = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj_nodefault", .{&tmp.sub_path});
+    defer a.free(proj_nd);
+    // Works with NO project quickpack.yaml (scans DepKind.ALL -> finds .backend).
+    var ep_nd = try resolveEntrypoint(a, io, proj_nd, "metal_only", "metal");
+    defer ep_nd.deinit(a);
+    try std.testing.expectEqual(DepKind.backend, ep_nd.kind);
+    try std.testing.expectEqualStrings("m_init", ep_nd.symbol.?);
+    try std.testing.expectError(error.EntrypointNotFound, resolveEntrypoint(a, io, proj_nd, "metal_only", "cuda"));
+    const proj_empty = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj_nostore", .{&tmp.sub_path});
+    defer a.free(proj_empty);
+    try tmp.dir.createDirPath(io, "proj_nostore");
+    try std.testing.expectError(error.StoreMissing, resolveEntrypoint(a, io, proj_empty, "metal_only", "metal"));
+}
+
+test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, drift, legacy, and CWD isolation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj_v4", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "proj_v4/adapters");
+
+    // 1) Missing lockfile -> LockfileMissing.
+    var p_nax: quickdevice.DeviceProfile = .{};
+    defer p_nax.deinit(a);
+    try p_nax.setField(a, .os, .macos, .host);
+    try p_nax.setField(a, .arch, .arm64, .host);
+    try p_nax.setField(a, .vendor, .apple, .metal);
+    try p_nax.setField(a, .gpu_family, "apple10", .metal);
+    try p_nax.addFeatureWithOrigin(a, "nax_int8", .metal);
+
+    var p_m4: quickdevice.DeviceProfile = .{};
+    defer p_m4.deinit(a);
+    try p_m4.setField(a, .os, .macos, .host);
+    try p_m4.setField(a, .arch, .arm64, .host);
+    try p_m4.setField(a, .vendor, .apple, .metal);
+    try p_m4.setField(a, .gpu_family, "apple9", .metal);
+    // Declared-only nax_int8 must NEVER satisfy an attested NAX lock section.
+    try p_m4.addFeatureWithOrigin(a, "nax_int8", .declared);
+
+    try std.testing.expectError(error.LockfileMissing, lockProvidedBackends(a, io, proj));
+    try std.testing.expectError(error.LockfileMissing, checkLock(a, io, proj, "metal", &p_nax));
+
+    // 2) Legacy v3 lockfile -> LegacyLockfile.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_v4/quickpack.lock",
+        .data = "version: 3\nresolution: null\npackages: {}\n",
+    });
+    try std.testing.expectError(error.LegacyLockfile, lockProvidedBackends(a, io, proj));
+    try std.testing.expectError(error.LegacyLockfile, checkLock(a, io, proj, "metal", &p_nax));
+
+    // 3) Malformed Lock v4 (including forbidden legacy `license:` field per D2(a)) -> LockfileMalformed.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_v4/quickpack.lock",
+        .data =
+            \\version: 4
+            \\sections:
+            \\  metal/macos/arm64:
+            \\    backend: metal
+            \\    os: macos
+            \\    arch: arm64
+            \\    packages:
+            \\      demo:
+            \\        kind: lib
+            \\        source: path
+            \\        path: ./demo
+            \\        license: MIT
+            \\        sha256: sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+            \\        base_identity_sha256: qpk-base-inputs-v1:1111111111111111111111111111111111111111111111111111111111111111
+            \\        from:
+            \\          - from: root:app
+            \\            want: path
+            \\
+        ,
+    });
+    try std.testing.expectError(error.LockfileMalformed, lockProvidedBackends(a, io, proj));
+    try std.testing.expectError(error.LockfileMalformed, checkLock(a, io, proj, "metal", &p_nax));
+
+    // 4) Build a real multi-section Lock v4 with an adapter_recipe relative to `proj_v4` (NOT process CWD).
+    const adapter_yaml =
+        \\schema: 1
+        \\adapter:
+        \\  name: demo-adapter
+        \\  version: 0.1.0
+        \\package:
+        \\  name: base_lib
+        \\  version: 0.1.0
+        \\  license: MIT
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/adapters/base.yaml", .data = adapter_yaml });
+
+    const manifest_yaml =
+        \\package:
+        \\  name: app_v4
+        \\  version: 0.1.0
+        \\libs:
+        \\  base_lib:
+        \\    source: path
+        \\    path: ./vendor/base_lib
+        \\    adapter: adapters/base.yaml
+        \\  nax_kern:
+        \\    source: path
+        \\    path: ./vendor/nax_kern
+        \\    target:
+        \\      gpu_family: apple10
+        \\      required_features: [nax_int8]
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/quickpack.yaml", .data = manifest_yaml });
+
+    var m = try manifest.Manifest.parseFromYaml(a, manifest_yaml);
+    defer m.deinit();
+    const base_dep = m.findDepConst("base_lib").?;
+    const nax_dep = m.findDepConst("nax_kern").?;
+    const base_id = try manifest.baseIdentitySha256(a, base_dep);
+    defer a.free(base_id);
+    const nax_id = try manifest.baseIdentitySha256(a, nax_dep);
+    defer a.free(nax_id);
+
+    var e_base = try testMakePathEntry(a, .lib, "base_lib", "./vendor/base_lib", "root:app_v4", base_id);
+    defer e_base.deinit(a);
+    var e_nax = try testMakePathEntry(a, .lib, "nax_kern", "./vendor/nax_kern", "root:app_v4", nax_id);
+    defer e_nax.deinit(a);
+
+    var proj_dir = try store.Dir.openPath(a, proj);
+    defer proj_dir.close();
+
+    var lf = manifest.Lockfile.init(a);
+    defer lf.deinit();
+    const sec_nax = try testMakeSection(
+        a,
+        &m,
+        proj_dir.fd,
+        "metal",
+        "macos",
+        "arm64",
+        &.{ "metal", "cpu" },
+        &.{"nax_int8"},
+        &.{.{ .kind = .lib, .name = "nax_kern", .slot = nax_id }},
+        &.{ e_base, e_nax },
+        true,
+    );
+    try lf.upsertSection(sec_nax);
+    const sec_plain = try testMakeSection(
+        a,
+        &m,
+        proj_dir.fd,
+        "metal",
+        "macos",
+        "arm64",
+        &.{"metal"},
+        &.{},
+        &.{},
+        &.{e_base},
+        true,
+    );
+    try lf.upsertSection(sec_plain);
+    const sec_cuda = try testMakeSection(
+        a,
+        &m,
+        proj_dir.fd,
+        "cuda",
+        "linux",
+        "x86_64",
+        &.{ "cuda", "cpu" },
+        &.{},
+        &.{},
+        &.{e_base},
+        true,
+    );
+    try lf.upsertSection(sec_cuda);
+
+    const lock_yaml = try lf.serialize(a);
+    defer a.free(lock_yaml);
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/quickpack.lock", .data = lock_yaml });
+
+    // 4a) lockProvidedBackends returns sorted deduplicated union across all v4 sections.
+    const prov = try lockProvidedBackends(a, io, proj);
+    defer freeStringSlice(a, prov);
+    try std.testing.expectEqual(@as(usize, 3), prov.len);
+    try std.testing.expectEqualStrings("cpu", prov[0]);
+    try std.testing.expectEqualStrings("cuda", prov[1]);
+    try std.testing.expectEqualStrings("metal", prov[2]);
+
+    // 4b) NAX Mac selects NAX section and passes fingerprint check (with adapter_recipe resolved via proj_dir.fd).
+    var res_nax = try checkLock(a, io, proj, "metal", &p_nax);
+    defer res_nax.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, res_nax.section_key, "+libs:nax_kern@") != null);
+    try std.testing.expectEqualStrings("metal", res_nax.backend);
+    try std.testing.expectEqual(@as(usize, 2), res_nax.provided_backends.len);
+
+    // 4c) Non-NAX Mac (even with declared nax_int8) selects plain section, never the attested NAX section.
+    var res_m4 = try checkLock(a, io, proj, "metal", &p_m4);
+    defer res_m4.deinit(a);
+    try std.testing.expectEqualStrings("metal/macos/arm64", res_m4.section_key);
+    try std.testing.expectEqual(@as(usize, 1), res_m4.provided_backends.len);
+    try std.testing.expectEqualStrings("metal", res_m4.provided_backends[0]);
+
+    // 4d) Unmatched backend/OS -> LockSectionMissing.
+    try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, "rdna4", &p_m4));
+
+    // 4e) Adapter edit (without re-locking) -> ResolutionDrift.
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/adapters/base.yaml", .data = adapter_yaml ++ "# drift\n" });
+    try std.testing.expectError(error.ResolutionDrift, checkLock(a, io, proj, "metal", &p_nax));
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/adapters/base.yaml", .data = adapter_yaml });
+
+    // 4f) Manifest `target:` predicate edit (without re-locking) -> ResolutionDrift.
+    const drifted_manifest =
+        \\package:
+        \\  name: app_v4
+        \\  version: 0.1.1
+        \\libs:
+        \\  base_lib:
+        \\    source: path
+        \\    path: ./vendor/base_lib
+        \\    adapter: adapters/base.yaml
+        \\  nax_kern:
+        \\    source: path
+        \\    path: ./vendor/nax_kern
+        \\    target:
+        \\      gpu_family: apple10
+        \\      required_features: [nax_int8]
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/quickpack.yaml", .data = drifted_manifest });
+    try std.testing.expectError(error.ResolutionDrift, checkLock(a, io, proj, "metal", &p_nax));
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/quickpack.yaml", .data = manifest_yaml });
+
+    // 4g) Incomplete section (`resolution: null`) -> ResolutionDrift.
+    {
+        var lf_inc = manifest.Lockfile.init(a);
+        defer lf_inc.deinit();
+        try lf_inc.upsertSection(try testMakeSection(
+            a,
+            &m,
+            proj_dir.fd,
+            "metal",
+            "macos",
+            "arm64",
+            &.{"metal"},
+            &.{},
+            &.{},
+            &.{e_base},
+            false,
+        ));
+        const inc_yaml = try lf_inc.serialize(a);
+        defer a.free(inc_yaml);
+        try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/quickpack.lock", .data = inc_yaml });
+        try std.testing.expectError(error.ResolutionDrift, checkLock(a, io, proj, "metal", &p_m4));
+    }
+}
+
+test "quickpack_lookup: checkLock enforces installed transitive target: dependencies" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj_trans", .{&tmp.sub_path});
+    defer a.free(proj);
+    try tmp.dir.createDirPath(io, "proj_trans/.quickpack/libs/mid_pkg");
+    try tmp.dir.createDirPath(io, "proj_trans/.quickpack/libs/sub_a10");
+
+    const root_yaml =
+        \\package:
+        \\  name: trans_app
+        \\  version: 0.1.0
+        \\libs:
+        \\  mid_pkg:
+        \\    source: path
+        \\    path: ./vendor/mid_pkg
+        \\
+    ;
+    const mid_yaml =
+        \\package:
+        \\  name: mid_pkg
+        \\  version: 0.1.0
+        \\libs:
+        \\  sub_a10:
+        \\    source: path
+        \\    path: ./vendor/sub_a10
+        \\    target:
+        \\      gpu_family: apple10
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_trans/quickpack.yaml", .data = root_yaml });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj_trans/.quickpack/libs/mid_pkg/quickpack.yaml", .data = mid_yaml });
+
+    var m_root = try manifest.Manifest.parseFromYaml(a, root_yaml);
+    defer m_root.deinit();
+    var m_mid = try manifest.Manifest.parseFromYaml(a, mid_yaml);
+    defer m_mid.deinit();
+
+    const mid_id = try manifest.baseIdentitySha256(a, m_root.findDepConst("mid_pkg").?);
+    defer a.free(mid_id);
+    const sub_id = try manifest.baseIdentitySha256(a, m_mid.findDepConst("sub_a10").?);
+    defer a.free(sub_id);
+
+    var e_mid = try testMakePathEntry(a, .lib, "mid_pkg", "./vendor/mid_pkg", "root:trans_app", mid_id);
+    defer e_mid.deinit(a);
+    var e_sub = try testMakePathEntry(a, .lib, "sub_a10", "./vendor/sub_a10", "mid_pkg", sub_id);
+    defer e_sub.deinit(a);
+
+    var proj_dir = try store.Dir.openPath(a, proj);
+    defer proj_dir.close();
+
+    var p_a10: quickdevice.DeviceProfile = .{};
+    defer p_a10.deinit(a);
+    try p_a10.setField(a, .os, .macos, .host);
+    try p_a10.setField(a, .arch, .arm64, .host);
+    try p_a10.setField(a, .gpu_family, "apple10", .metal);
+
+    var p_a9: quickdevice.DeviceProfile = .{};
+    defer p_a9.deinit(a);
+    try p_a9.setField(a, .os, .macos, .host);
+    try p_a9.setField(a, .arch, .arm64, .host);
+    try p_a9.setField(a, .gpu_family, "apple9", .metal);
+
+    // 1) Multi-section lockfile with both transitive-matched (apple10) and plain (apple9) sections.
+    {
+        var lf = manifest.Lockfile.init(a);
+        defer lf.deinit();
+        try lf.upsertSection(try testMakeSection(
+            a,
+            &m_root,
+            proj_dir.fd,
+            "metal",
+            "macos",
+            "arm64",
+            &.{"metal"},
+            &.{},
+            &.{.{ .kind = .lib, .name = "sub_a10", .slot = sub_id }},
+            &.{ e_mid, e_sub },
+            true,
+        ));
+        try lf.upsertSection(try testMakeSection(
+            a,
+            &m_root,
+            proj_dir.fd,
+            "metal",
+            "macos",
+            "arm64",
+            &.{"metal"},
+            &.{},
+            &.{},
+            &.{e_mid},
+            true,
+        ));
+        const y = try lf.serialize(a);
+        defer a.free(y);
+        try tmp.dir.writeFile(io, .{ .sub_path = "proj_trans/quickpack.lock", .data = y });
+
+        var r10 = try checkLock(a, io, proj, "metal", &p_a10);
+        defer r10.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, r10.section_key, "+libs:sub_a10@") != null);
+
+        var r9 = try checkLock(a, io, proj, "metal", &p_a9);
+        defer r9.deinit(a);
+        try std.testing.expectEqualStrings("metal/macos/arm64", r9.section_key);
+    }
+
+    // 2) Lockfile with ONLY the plain section fails closed on apple10 (missing transitive target match).
+    {
+        var lf = manifest.Lockfile.init(a);
+        defer lf.deinit();
+        try lf.upsertSection(try testMakeSection(
+            a,
+            &m_root,
+            proj_dir.fd,
+            "metal",
+            "macos",
+            "arm64",
+            &.{"metal"},
+            &.{},
+            &.{},
+            &.{e_mid},
+            true,
+        ));
+        const y = try lf.serialize(a);
+        defer a.free(y);
+        try tmp.dir.writeFile(io, .{ .sub_path = "proj_trans/quickpack.lock", .data = y });
+
+        try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, "metal", &p_a10));
+    }
+
+    // 3) Lockfile with ONLY the apple10 section fails closed on apple9 (unmatched transitive target present).
+    {
+        var lf = manifest.Lockfile.init(a);
+        defer lf.deinit();
+        try lf.upsertSection(try testMakeSection(
+            a,
+            &m_root,
+            proj_dir.fd,
+            "metal",
+            "macos",
+            "arm64",
+            &.{"metal"},
+            &.{},
+            &.{.{ .kind = .lib, .name = "sub_a10", .slot = sub_id }},
+            &.{ e_mid, e_sub },
+            true,
+        ));
+        const y = try lf.serialize(a);
+        defer a.free(y);
+        try tmp.dir.writeFile(io, .{ .sub_path = "proj_trans/quickpack.lock", .data = y });
+
+        try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, "metal", &p_a9));
+    }
+}
