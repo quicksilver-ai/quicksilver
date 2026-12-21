@@ -371,6 +371,8 @@ pub const DeclareFlags = struct {
     device_id: ?[]const u8 = null,
     chip: ?[]const u8 = null,
     gpu_family: ?[]const u8 = null,
+    os: ?Os = null,
+    arch: ?Arch = null,
     vram_gb: ?u32 = null,
     gpu_cores: ?u32 = null,
     tags: []const []const u8 = &.{},
@@ -400,6 +402,8 @@ pub fn applyDeclareFlags(
         .{ ScalarField.device_id, flags.device_id, "--device-id" },
         .{ ScalarField.chip, flags.chip, "--chip" },
         .{ ScalarField.gpu_family, flags.gpu_family, "--gpu-family" },
+        .{ ScalarField.os, flags.os, "--os" },
+        .{ ScalarField.arch, flags.arch, "--arch" },
         .{ ScalarField.vram_gb, flags.vram_gb, "--vram-gb" },
         .{ ScalarField.gpu_cores, flags.gpu_cores, "--gpu-cores" },
     };
