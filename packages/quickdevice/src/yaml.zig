@@ -34,7 +34,16 @@ pub const UntrustedOverlayElevation = error{UntrustedOverlayElevation};
 
 pub const InconsistentProfile = error{InconsistentProfile};
 
-pub const OverlayError = YamlError || UntrustedOverlayElevation || InconsistentProfile;
+/// Overlay capacity policy errors (#306):
+/// - `OverlayPageSizeMismatch`: an overlay declared a `page_size` differing from the probed host page size.
+/// - `OverlayCapacityElevation`: an overlay attempted to widen `max_buffer_bytes` /
+///   `recommended_working_set_bytes`, change `total_memory_bytes`, or fill a missing capacity fact.
+pub const CapacityOverlayError = error{
+    OverlayPageSizeMismatch,
+    OverlayCapacityElevation,
+};
+
+pub const OverlayError = YamlError || UntrustedOverlayElevation || InconsistentProfile || CapacityOverlayError;
 
 /// Size limit for complete device profile files (`parseCompleteProfile`, `quickdevice show/check --file`,
 /// `qpk --device <file>`, `qs_device_load_file`).
@@ -120,6 +129,10 @@ pub const ProfileOverlay = struct {
     gpu_cores: ?u32 = null,
     cpu_cores: ?u32 = null,
     vram_gb: ?u32 = null,
+    page_size: ?u64 = null,
+    total_memory_bytes: ?u64 = null,
+    max_buffer_bytes: ?u64 = null,
+    recommended_working_set_bytes: ?u64 = null,
     unified_memory: ?bool = null,
     memory_bandwidth_gbs: ?u32 = null,
     shared_mem_kb: ?u32 = null,
@@ -420,6 +433,31 @@ fn parseOverlayYamlWithMode(
                 setDiag(diag, key, "must be a plain non-negative integer");
                 return mapQsyamlError(e);
             };
+        } else if (std.mem.eql(u8, key, "page_size")) {
+            const ps = val.asInt(u64, key, null) catch |e| {
+                setDiag(diag, key, "must be a plain non-negative integer");
+                return mapQsyamlError(e);
+            };
+            if (ps != 0 and !prof.isValidPageSize(ps)) {
+                setDiag(diag, key, "page_size must be a power of two in [4096, 65536]");
+                return YamlError.InvalidValue;
+            }
+            ov.page_size = ps;
+        } else if (std.mem.eql(u8, key, "total_memory_bytes")) {
+            ov.total_memory_bytes = val.asInt(u64, key, null) catch |e| {
+                setDiag(diag, key, "must be a plain non-negative integer");
+                return mapQsyamlError(e);
+            };
+        } else if (std.mem.eql(u8, key, "max_buffer_bytes")) {
+            ov.max_buffer_bytes = val.asInt(u64, key, null) catch |e| {
+                setDiag(diag, key, "must be a plain non-negative integer");
+                return mapQsyamlError(e);
+            };
+        } else if (std.mem.eql(u8, key, "recommended_working_set_bytes")) {
+            ov.recommended_working_set_bytes = val.asInt(u64, key, null) catch |e| {
+                setDiag(diag, key, "must be a plain non-negative integer");
+                return mapQsyamlError(e);
+            };
         } else if (std.mem.eql(u8, key, "unified_memory")) {
             ov.unified_memory = val.asBool(key, null) catch |e| {
                 setDiag(diag, key, "must be a boolean");
@@ -608,7 +646,7 @@ pub fn parseCompleteProfile(
 ) OverlayError!DeviceProfile {
     var ov = try parseOverlayYamlWithMode(allocator, text, .complete, diag);
     defer ov.deinit(allocator);
-    const empty_base: DeviceProfile = .{};
+    const empty_base: DeviceProfile = .{ .standalone = true };
     var p = try mergeDeclared(allocator, &empty_base, &ov);
     errdefer p.deinit(allocator);
     try validateCompleteProfile(&p, diag);
@@ -620,7 +658,7 @@ pub fn parseCompleteProfile(
 pub fn parseProfileYaml(allocator: Allocator, text: []const u8) OverlayError!DeviceProfile {
     var ov = try parseOverlayYaml(allocator, text);
     defer ov.deinit(allocator);
-    const empty_base: DeviceProfile = .{};
+    const empty_base: DeviceProfile = .{ .standalone = true };
     return mergeDeclared(allocator, &empty_base, &ov);
 }
 
@@ -637,12 +675,19 @@ pub fn mergeDeclared(
 
 /// True when a project-local overlay attempts to add unprobed hardware capabilities, change
 /// hardware capacity/identity, or forge matching-predicate labels. A project overlay may only
-/// narrow the probed profile (`remove_features`, `remove_endpoints`, or a replacement list
-/// whose every entry is already probed) and set non-capability display fields such as `name`.
+/// narrow the probed profile (`remove_features`, `remove_endpoints`, a replacement list whose
+/// every entry is already probed, or strictly narrowing `max_buffer_bytes` /
+/// `recommended_working_set_bytes`) and set non-capability display fields such as `name`.
 fn projectOverlayElevates(probed: *const DeviceProfile, ov: *const ProfileOverlay) bool {
     inline for (std.enums.values(prof.ScalarField)) |f| {
         if (f != .name) {
-            if (@field(ov, @tagName(f)) != null) return true;
+            if (@field(ov, @tagName(f))) |v| {
+                if (comptime prof.isNarrowOnlyCapacityField(f)) {
+                    if (!probed.present(f) or v > probed.getField(f)) return true;
+                } else {
+                    return true;
+                }
+            }
         }
     }
     if (ov.add_endpoints.len > 0 or ov.add_features.len > 0 or ov.add_tags.len > 0) return true;
@@ -669,7 +714,41 @@ pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *
     if (declared.schema_version) |v| merged.schema_version = v;
     inline for (std.enums.values(prof.ScalarField)) |f| {
         if (@field(declared, @tagName(f))) |v| {
-            try merged.setField(allocator, f, v, source);
+            if (comptime prof.isNeverOverriddenCapacityField(f)) {
+                if (f == .page_size and !prof.isValidPageSize(v)) return YamlError.InvalidValue;
+                if (probed.standalone) {
+                    try merged.setField(allocator, f, v, source);
+                } else if (!probed.present(f)) {
+                    return error.OverlayCapacityElevation;
+                } else if (v != probed.getField(f)) {
+                    return if (f == .page_size) error.OverlayPageSizeMismatch else error.OverlayCapacityElevation;
+                }
+            } else if (comptime prof.isNarrowOnlyCapacityField(f)) {
+                if (probed.standalone) {
+                    try merged.setField(allocator, f, v, source);
+                } else if (!probed.present(f) or v > probed.getField(f)) {
+                    return error.OverlayCapacityElevation;
+                } else if (v < probed.getField(f)) {
+                    // Narrowed field keeps its probe origin; narrowing source is recorded in `narrowed_by` (#306).
+                    switch (f) {
+                        .max_buffer_bytes => {
+                            merged.max_buffer_bytes = v;
+                            merged.narrowed_by.max_buffer_bytes = source;
+                        },
+                        .recommended_working_set_bytes => {
+                            merged.recommended_working_set_bytes = v;
+                            merged.narrowed_by.recommended_working_set_bytes = source;
+                        },
+                        else => unreachable,
+                    }
+                }
+            } else if (f == .vram_gb and !probed.standalone and probed.present(.total_memory_bytes)) {
+                const expected_gb = prof.bytesToMemoryGb(probed.total_memory_bytes);
+                if (v != expected_gb) return error.OverlayCapacityElevation;
+                if (!merged.present(.vram_gb)) try merged.setField(allocator, .vram_gb, v, .derived);
+            } else {
+                try merged.setField(allocator, f, v, source);
+            }
         }
     }
 
@@ -774,6 +853,10 @@ pub fn mergeDeclaredProfile(
                 .gpu_cores => ov.gpu_cores = val,
                 .cpu_cores => ov.cpu_cores = val,
                 .vram_gb => ov.vram_gb = val,
+                .page_size => ov.page_size = val,
+                .total_memory_bytes => ov.total_memory_bytes = val,
+                .max_buffer_bytes => ov.max_buffer_bytes = val,
+                .recommended_working_set_bytes => ov.recommended_working_set_bytes = val,
                 .unified_memory => ov.unified_memory = val,
                 .memory_bandwidth_gbs => ov.memory_bandwidth_gbs = val,
                 .shared_mem_kb => ov.shared_mem_kb = val,
@@ -823,6 +906,7 @@ pub fn mergeDeclaredProfile(
         // overlay so live and declared identities never mix.
         var base = try probed.clone(allocator);
         defer base.deinit(allocator);
+        if (declared.standalone) base.standalone = true;
         inline for (std.enums.values(prof.ScalarField)) |idf| {
             if (comptime prof.isIdentityField(idf)) {
                 try base.setField(allocator, idf, prof.canonicalUnset(idf), .missing);
@@ -832,7 +916,10 @@ pub fn mergeDeclaredProfile(
     }
 
     // Cross-vendor / cross-OS declaration: carry only host-level OS/arch/CPU facts as baseline.
-    var host_base: DeviceProfile = .{ .schema_version = probed.schema_version };
+    var host_base: DeviceProfile = .{
+        .schema_version = probed.schema_version,
+        .standalone = true,
+    };
     defer host_base.deinit(allocator);
     inline for (.{ prof.ScalarField.os, prof.ScalarField.os_version, prof.ScalarField.arch, prof.ScalarField.cpu_cores }) |hf| {
         const horig = probed.getOrigin(hf);
@@ -1023,6 +1110,15 @@ pub fn toJson(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     try appendFmt(&out, allocator, "  \"gpu_cores\": {d},\n", .{p.gpu_cores});
     try appendFmt(&out, allocator, "  \"cpu_cores\": {d},\n", .{p.cpu_cores});
     try appendFmt(&out, allocator, "  \"vram_gb\": {d},\n", .{p.vram_gb});
+    try appendFmt(&out, allocator, "  \"page_size\": {d},\n", .{p.page_size});
+    try appendFmt(&out, allocator, "  \"total_memory_bytes\": {d},\n", .{p.total_memory_bytes});
+    try appendFmt(&out, allocator, "  \"max_buffer_bytes\": {d},\n", .{p.max_buffer_bytes});
+    try appendFmt(&out, allocator, "  \"recommended_working_set_bytes\": {d},\n", .{p.recommended_working_set_bytes});
+    try appendFmt(&out, allocator, "  \"standalone\": {s},\n", .{if (p.standalone) "true" else "false"});
+    try appendFmt(&out, allocator, "  \"narrowed_by\": {{\"max_buffer_bytes\":\"{s}\",\"recommended_working_set_bytes\":\"{s}\"}},\n", .{
+        @tagName(p.narrowed_by.max_buffer_bytes),
+        @tagName(p.narrowed_by.recommended_working_set_bytes),
+    });
     try appendFmt(&out, allocator, "  \"unified_memory\": {s},\n", .{if (!p.present(.unified_memory)) "null" else if (p.unified_memory) "true" else "false"});
     try appendFmt(&out, allocator, "  \"memory_bandwidth_gbs\": {d},\n", .{p.memory_bandwidth_gbs});
     try appendFmt(&out, allocator, "  \"shared_mem_kb\": {d},\n", .{p.shared_mem_kb});
