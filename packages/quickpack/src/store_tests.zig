@@ -66,11 +66,11 @@ test "store: parser refuses every non-canonical install_path" {
     for (bad) |b| {
         const text = try lockWithInstallPath(a, b.kind, b.name, b.path);
         defer a.free(text);
-        try std.testing.expectError(b.want, manifest.Lockfile.parseFromYaml(a, text));
+        try std.testing.expectError(b.want, manifest.Lockfile.decodeForReader(a, text));
     }
     const good = try lockWithInstallPath(a, "libs", "demo", ".quickpack/libs/demo");
     defer a.free(good);
-    var lf = try manifest.Lockfile.parseFromYaml(a, good);
+    var lf = try manifest.Lockfile.decodeForReader(a, good);
     defer lf.deinit();
     try std.testing.expectEqual(@as(usize, 1), lf.defaultEntries().len);
     const out = try lf.serialize(a);

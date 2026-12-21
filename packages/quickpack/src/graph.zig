@@ -2,6 +2,7 @@
 //! edges even for diamonds and cycles.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const recipe = @import("recipe.zig");
@@ -21,8 +22,12 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
     if (!path and from_parent != null) return error.InvalidArgs;
     var gen = try fetcher.openGeneration(a, io);
     defer gen.deinit();
-    const bytes = (try gen.lock()) orelse return error.LockfileNotFound;
-    var lf = try manifest.Lockfile.parseFromYaml(a, bytes);
+    const cmd: lock_reader.Command = switch (mode) {
+        .tree => .tree,
+        .why => .why,
+        .path => .path,
+    };
+    var lf = try lock_reader.readFromGeneration(a, &gen, lock_reader.policyFor(cmd));
     defer lf.deinit();
 
     const entries: []const manifest.LockEntry = blk_ent: {

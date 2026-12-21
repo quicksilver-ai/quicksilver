@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const quickdevice = @import("quickdevice");
+const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
@@ -23,7 +24,7 @@ pub const DepKind = manifest.DepKind;
 pub const Dir = store.Dir;
 
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_LOCKFILE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_LOCKFILE_BYTES: usize = manifest.lock_max_bytes;
 
 pub const LookupError = error{
     /// `<project_dir>/.quickpack/` does not exist -> run `qpk install`.
@@ -181,14 +182,15 @@ fn readLockfileV4(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest
     };
     defer a.free(text);
 
-    var lf = manifest.Lockfile.parseFromYaml(a, text) catch |err| switch (err) {
+    return lock_reader.parseBytes(a, text, .{
+        .command = "",
+        .missing = .refuse,
+        .legacy_v1 = .refuse,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.LegacyLockfile => return error.LegacyLockfile,
         else => return error.LockfileMalformed,
     };
-    errdefer lf.deinit();
-    if (lf.isLegacy()) return error.LegacyLockfile;
-    return lf;
 }
 
 fn validateLibraryRelPath(rel: []const u8) LookupError!void {

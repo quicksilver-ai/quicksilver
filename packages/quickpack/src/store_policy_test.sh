@@ -139,7 +139,7 @@ for cmd in "verify" "licenses" "notices" "path fixture" "scan .quickpack" "run h
     fi
 done
 reject "$qpk" patch edit fixture data
-grep -q InvalidPath log
+grep -q PathEscape log
 if grep -q OUTSIDE-MARKER log; then
     echo "patch edit leaked outside text" >&2
     exit 1
@@ -583,8 +583,11 @@ libs:
 YAML
 mkfifo quickpack.lock
 reject_fast "$qpk" tree
-grep -q NotRegular log
+grep -q LockfileUnreadable log
+grep -Fq "qpk tree: cannot read quickpack.lock" log
 reject_fast "$qpk" patch edit dep a.txt
+grep -q LockfileUnreadable log
+grep -Fq "qpk patch edit: cannot read quickpack.lock" log
 rm quickpack.lock
 mkfifo patches/trap.fifo
 reject_fast "$qpk" patch add dep patches/trap.fifo
