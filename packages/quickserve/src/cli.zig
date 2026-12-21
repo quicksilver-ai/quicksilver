@@ -1,6 +1,7 @@
 //! Strict CLI argument parser for `quickserve` (`qsrv`).
 
 const std = @import("std");
+const bench = @import("bench.zig");
 const http_server = @import("http_server.zig");
 
 pub const USAGE =
@@ -14,6 +15,7 @@ pub const USAGE =
     \\Options:
     \\  --model <dir>               Model directory (required for serving and bench)
     \\  --workloads <dir>           Workload directory (order.txt, SHA256SUMS, bodies; required for bench)
+    \\  --warmup <full|short|none>  Bench warm-up mode: full (default), short (16-tok first prompt), or none
     \\  --engine <builtin|pkg|path> Engine source: 'builtin' (default), package name, or .dylib/.so path
     \\  --host <addr>               Bind address (default: 127.0.0.1)
     \\  --port <u16>                Bind port (default: 8080)
@@ -79,6 +81,7 @@ pub const CliArgs = struct {
 pub const BenchArgs = struct {
     serve: CliArgs = .{},
     workloads_dir: []const u8 = "",
+    warmup: bench.WarmupMode = .full,
     help: bool = false,
 };
 
@@ -224,6 +227,7 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
     var out: BenchArgs = .{};
     var seen_model = false;
     var seen_workloads = false;
+    var seen_warmup = false;
     var seen_engine = false;
     var seen_host = false;
     var seen_port = false;
@@ -277,6 +281,10 @@ fn parseServeOrBench(args: []const []const u8, mode: ServeParseMode) ParseError!
             if (next_val.len == 0) return error.InvalidValue;
             seen_workloads = true;
             out.workloads_dir = next_val;
+        } else if (mode == .bench and std.mem.eql(u8, arg, "--warmup")) {
+            if (seen_warmup) return error.DuplicateFlag;
+            seen_warmup = true;
+            out.warmup = bench.WarmupMode.parse(next_val) orelse return error.InvalidValue;
         } else if (std.mem.eql(u8, arg, "--engine")) {
             if (seen_engine) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
