@@ -67,6 +67,7 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. | metal | Imported by the runtime; precompiled |
 | `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. They are not fusion cores. | metal | Imported by the runtime; precompiled |
 | `elem` | `quickgroup-elem` | Metal elementwise kernels. | metal | Imported by the runtime; precompiled |
+| `rdna_sampling` | `quickgroup-rdna-sampling` | AMD RDNA assembly (`.s`) sampling kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151, with a CPU reference. `PROVENANCE.tsv` pins each file's source commit and SHA-256. | hip (a package-matching label, not a runtime choice) | Unit tests only, through `zig build test`; no runtime backend runs them |
 | `qwen4` | (no manifest) | The Qwen4 parity and benchmark suites (`packages/groups/qwen4/src/candidates_*.zig`). It defines no graphs. | not applicable | Qwen4 suites only |
 
 In the diagram, an arrow points from a module to a module that it imports. The edges come from each manifest's `dependencies:` list and from the module imports in `build.zig`.
