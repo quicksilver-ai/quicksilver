@@ -56,7 +56,7 @@ def run(label, tool, *args, reject=False):
     return stdout, stderr
 
 def snapshot(label, expected, approved):
-    run(label + "-verify", "qpk", "verify")
+    run(label + "-verify", "qpk", "verify", *target)
     run(label + "-notices", "qpk", "notices", "--write")
     notices = work / "THIRD_PARTY_NOTICES.md"
     require("fixture" in notices.read_text(), "missing fixture attribution")

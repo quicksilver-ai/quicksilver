@@ -83,7 +83,7 @@ fi
 "$root/scripts/ci/run-test" "$root/scripts/test-adapters.sh" --pin | cmp - "$root/adapters/pinned-example.yaml"
 
 snapshot() {
-  "$qpk" verify
+  "$qpk" verify --endpoint "$endpoint" --device apple-m4
   "$qpk" notices --write
   grep -q "$name" THIRD_PARTY_NOTICES.md
   if ! "$external"; then
@@ -176,9 +176,9 @@ YAML
   diff -r first repeat
   if "$external"; then exit 0; fi
   echo changed > replacement.txt
-  if "$qpk" verify; then echo "Changed patch passed verification" >&2; exit 1; fi
+  if "$qpk" verify --endpoint "$endpoint" --device apple-m4; then echo "Changed patch passed verification" >&2; exit 1; fi
   echo patched > replacement.txt
-  "$qpk" verify
+  "$qpk" verify --endpoint "$endpoint" --device apple-m4
 )
 
 for endpoint in ${1:-metal}; do
