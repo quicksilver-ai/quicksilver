@@ -302,7 +302,7 @@ pub fn build(b: *std.Build) void {
         target,
         optimize,
         &.{"qs_device_"},
-        &.{ "-framework", "Metal", "-framework", "Foundation", "-lobjc" },
+        &.{ "-framework", "Metal", "-framework", "Foundation", "-framework", "IOKit", "-framework", "CoreFoundation", "-lobjc" },
     );
 
     const cli_mod = b.createModule(.{

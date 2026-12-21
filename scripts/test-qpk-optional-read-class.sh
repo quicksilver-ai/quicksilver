@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-unset QPK_DEVICE QPK_DEVICE_FILE QUICKSILVER_ENDPOINT
+unset QPK_DEVICE QUICKSILVER_ENDPOINT
 
 pass_count=0
 fail_count=0
