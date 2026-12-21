@@ -1,6 +1,6 @@
 # ROCm library compatibility
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #116](https://github.com/quicksilver-ai/quicksilver/issues/116). Deferred: the 2026-12-21 [scope](EPIC.md#scope) moves AMD work to a later backend based on pl.asm.
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #116](https://github.com/quicksilver-ai/quicksilver/issues/116). Deferred: the 2026-12-21 [scope](EPIC.md#scope) defers AMD work; it is not active.
 
 This track would cover the ROCm library calls that engines make beyond HIP. ROCm is AMD's GPU software stack. Its libraries include rocBLAS (basic linear algebra), hipBLASLt (matrix multiply) and MIOpen (neural network primitives). HIP runtime calls belong to the [HIP client compatibility](HIP-COMPAT-EPIC.md) track. Nothing of this track exists on main: no source file imports or exports a ROCm library symbol, and the [`hip` backend is a stub](HIP-COMPAT-EPIC.md). Each library and version would be scoped one at a time.
 

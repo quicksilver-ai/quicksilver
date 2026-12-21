@@ -1,12 +1,14 @@
 # CUDA through Quicksilver's existing GPU backend
 
+**Status:** deferred by the 2026-12-21 [scope](../EPIC.md#scope). This design is kept as a record, and no new work starts.
+
 GPU clients use the existing high-level API or MLX-C entrypoints. Device.initBackend(.cuda) selects the registered backend or the built-in CUDA vtable. The QuickCUDA package registers that same vtable. Keep the backend ABI unchanged. The current MLX default-device setter tracks CPU versus GPU only. Resolve the concrete backend when creating the GPU context.
 
 ## First milestone
 
 Implement device lifetime, streams, buffer transfers and CUDA C kernel compilation and launch behind src/backend/cuda.zig. Load the CUDA driver and NVRTC on demand on Linux under WSL. Preserve macOS defaults. Use the existing kernel source selection and command encoder. Keep launch parameters alive through submission and surface encoding failures on commit. Reject invalid bounds, missing libraries, unsupported memory domains and unsupported operations explicitly. Synchronize before releasing resources in flight.
 
-Exercise FP32 RMSNorm from the existing high-level API on striker-noir. Route supported mlx_fast_rms_norm inputs through the same dispatch once GPU context creation works. Keep the existing Metal path. A standalone kernel launch cannot qualify either path.
+Exercise FP32 RMSNorm from the existing high-level API on a CUDA test host. Route supported mlx_fast_rms_norm inputs through the same dispatch once GPU context creation works. Keep the existing Metal path. A standalone kernel launch cannot qualify either path.
 
 ## Verification and later scope
 
