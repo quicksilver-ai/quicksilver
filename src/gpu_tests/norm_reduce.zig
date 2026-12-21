@@ -346,8 +346,6 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
 
     const want_bf_dyn = try std.testing.allocator.alloc(u16, total);
     defer std.testing.allocator.free(want_bf_dyn);
-    const fl_bf_dyn = try std.testing.allocator.alloc(f32, total);
-    defer std.testing.allocator.free(fl_bf_dyn);
     const want_f32_dyn = try std.testing.allocator.alloc(f32, total);
     defer std.testing.allocator.free(want_f32_dyn);
     const fl_f32_dyn = try std.testing.allocator.alloc(f32, total);
@@ -355,8 +353,6 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
 
     const want_bf_st = try std.testing.allocator.alloc(u16, total);
     defer std.testing.allocator.free(want_bf_st);
-    const fl_bf_st = try std.testing.allocator.alloc(f32, total);
-    defer std.testing.allocator.free(fl_bf_st);
     const want_f32_st = try std.testing.allocator.alloc(f32, total);
     defer std.testing.allocator.free(want_f32_st);
     const fl_f32_st = try std.testing.allocator.alloc(f32, total);
@@ -400,12 +396,11 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
         const modes = [_]struct {
             offs: [2]i32,
             wbf: []u16,
-            fbf: []f32,
             wf32: []f32,
             ff32: []f32,
         }{
-            .{ .offs = per_b_vals, .wbf = want_bf_dyn, .fbf = fl_bf_dyn, .wf32 = want_f32_dyn, .ff32 = fl_f32_dyn },
-            .{ .offs = .{ bcast_vals[0], bcast_vals[0] }, .wbf = want_bf_st, .fbf = fl_bf_st, .wf32 = want_f32_st, .ff32 = fl_f32_st },
+            .{ .offs = per_b_vals, .wbf = want_bf_dyn, .wf32 = want_f32_dyn, .ff32 = fl_f32_dyn },
+            .{ .offs = .{ bcast_vals[0], bcast_vals[0] }, .wbf = want_bf_st, .wf32 = want_f32_st, .ff32 = fl_f32_st },
         };
         for (modes) |md| {
             for (0..B) |b_idx| {
@@ -415,30 +410,26 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
                         const pos: f32 = @as(f32, @floatFromInt(md.offs[b_idx] + @as(i32, @intCast(s_idx)))) * scale;
                         for (0..half_d) |i| {
                             const th: f32 = pos * std.math.exp2(@as(f32, @floatFromInt(i)) * inv_freq_scale_f32);
-                            const c: f64 = @cos(th);
-                            const sn: f64 = @sin(th);
+                            const c: f32 = @cos(th);
+                            const sn: f32 = @sin(th);
                             const ia = if (traditional) 2 * i else i;
                             const ib = if (traditional) 2 * i + 1 else i + half_d;
 
-                            const xa_bf: f64 = qs.bf16ToF32(x_bf_l[row_off + ia]);
-                            const xb_bf: f64 = qs.bf16ToF32(x_bf_l[row_off + ib]);
-                            md.wbf[row_off + ia] = qs.f32ToBf16(@floatCast(xa_bf * c - xb_bf * sn));
-                            md.wbf[row_off + ib] = qs.f32ToBf16(@floatCast(xa_bf * sn + xb_bf * c));
-                            const fl_b = test_operands.ropePairFloor(xa_bf, xb_bf, @abs(@as(f64, th)));
-                            md.fbf[row_off + ia] = fl_b;
-                            md.fbf[row_off + ib] = fl_b;
+                            const xa_bf: f32 = qs.bf16ToF32(x_bf_l[row_off + ia]);
+                            const xb_bf: f32 = qs.bf16ToF32(x_bf_l[row_off + ib]);
+                            md.wbf[row_off + ia] = qs.f32ToBf16(xa_bf * c - xb_bf * sn);
+                            md.wbf[row_off + ib] = qs.f32ToBf16(xa_bf * sn + xb_bf * c);
 
                             const xa_f: f64 = x_f32_l[row_off + ia];
                             const xb_f: f64 = x_f32_l[row_off + ib];
-                            md.wf32[row_off + ia] = @floatCast(xa_f * c - xb_f * sn);
-                            md.wf32[row_off + ib] = @floatCast(xa_f * sn + xb_f * c);
+                            md.wf32[row_off + ia] = @floatCast(xa_f * @as(f64, c) - xb_f * @as(f64, sn));
+                            md.wf32[row_off + ib] = @floatCast(xa_f * @as(f64, sn) + xb_f * @as(f64, c));
                             const fl_f = test_operands.ropePairFloor(xa_f, xb_f, @abs(@as(f64, th)));
                             md.ff32[row_off + ia] = fl_f;
                             md.ff32[row_off + ib] = fl_f;
                         }
                         for (dims..D) |d_idx| {
                             md.wbf[row_off + d_idx] = x_bf_l[row_off + d_idx];
-                            md.fbf[row_off + d_idx] = 0.0;
                             md.wf32[row_off + d_idx] = x_f32_l[row_off + d_idx];
                             md.ff32[row_off + d_idx] = 0.0;
                         }
@@ -447,19 +438,18 @@ test "gpu: #667 ops_norm_reduce ropeDynamic fast_lossless (bf16/f32)" {
             }
         }
 
-        try out_dyn_bf.expectBf16Floors(want_bf_dyn, fl_bf_dyn, test_operands.BF16_1ULP_REL);
-        try out_static_bf.expectBf16Floors(want_bf_st, fl_bf_st, test_operands.BF16_1ULP_REL);
-        try out_bcast_bf.expectBf16Floors(want_bf_st, fl_bf_st, test_operands.BF16_1ULP_REL);
+        // Exact 0-ULP bit compare for bf16 (kills truncating bf16 store mutants).
+        try out_dyn_bf.expectEqual(u16, want_bf_dyn);
+        try out_static_bf.expectEqual(u16, want_bf_st);
+        try out_bcast_bf.expectEqual(u16, want_bf_st);
         try out_dyn_f32.expectF32Floors(want_f32_dyn, fl_f32_dyn, test_operands.MOE_ROUTE_F32_REL);
         try out_static_f32.expectF32Floors(want_f32_st, fl_f32_st, test_operands.MOE_ROUTE_F32_REL);
         try out_bcast_f32.expectF32Floors(want_f32_st, fl_f32_st, test_operands.MOE_ROUTE_F32_REL);
 
-        // Pass-through dims (dims..D) must stay 0-ULP bit-exact on both bf16 and f32.
-        const got_bf = try out_dyn_bf.logical(u16);
+        // Pass-through dims (dims..D) must stay 0-ULP bit-exact on f32 as well (bf16 covered above).
         const got_f32 = try out_dyn_f32.logical(f32);
         for (0..B * H * S) |row| {
             for (dims..D) |d_idx| {
-                try std.testing.expectEqual(x_bf_l[row * D + d_idx], got_bf[row * D + d_idx]);
                 try std.testing.expectEqual(@as(u32, @bitCast(x_f32_l[row * D + d_idx])), @as(u32, @bitCast(got_f32[row * D + d_idx])));
             }
         }
