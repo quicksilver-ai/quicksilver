@@ -595,6 +595,15 @@ pub fn canonicalPath(allocator: Allocator, path: []const u8) Error![]u8 {
     return allocator.dupe(u8, std.mem.span(res));
 }
 
+/// Resolves `path` to its canonical absolute path, returning `null` ONLY on `Error.NotFound`.
+/// Every other error (`NotDir`, `AccessDenied`, `PathEscape`, `Io`, `OutOfMemory`) is returned.
+pub fn canonicalPathOptional(allocator: Allocator, path: []const u8) Error!?[]u8 {
+    return canonicalPath(allocator, path) catch |err| switch (err) {
+        Error.NotFound => null,
+        else => return err,
+    };
+}
+
 /// Reads the target string of a symlink `name` below `dir_fd`.
 pub fn readLinkAt(allocator: Allocator, dir_fd: Fd, name: []const u8) Error![]u8 {
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return Error.PathEscape;
@@ -801,6 +810,32 @@ pub fn statOptional(
         .directory => if (st.kind != .directory) return Error.NotDir,
     }
     return st;
+}
+
+/// Checks an optional entry below `anchor_fd` without following a leaf symlink, returning
+/// `null` ONLY on `Error.NotFound` (ENOENT anywhere on the path) and `Stat` (including
+/// `.symlink`) for any existing entry. Unlike `statOptional`, a leaf symlink is returned
+/// as `Stat{ .kind = .symlink }` rather than `Error.IsSymlink`, for callers that inspect
+/// optional symlink slots without following them.
+pub fn statAnyOptional(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    policy: Policy,
+) Error!?Stat {
+    var parent = resolveParentForOpen(allocator, anchor_fd, path, policy) catch |err| switch (err) {
+        Error.NotFound => return null,
+        else => return err,
+    };
+    defer parent.close();
+
+    const leaf_z = try allocator.dupeSentinel(u8, parent.leaf, 0);
+    defer allocator.free(leaf_z);
+
+    return statAtZ(parent.fd, leaf_z.ptr, false) catch |err| switch (err) {
+        Error.NotFound => null,
+        else => return err,
+    };
 }
 
 /// Explicitly reads at most `max_bytes` from an already-open `File` (intended only for

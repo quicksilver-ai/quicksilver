@@ -68,6 +68,20 @@ pub const ResolveSource = enum {
     home_current,
 };
 
+pub const ResolveError = error{
+    MissingLibrary,
+    PinSymlinkEscape,
+    NotASymlink,
+    MissingTarget,
+    ChainedSymlink,
+    NotADirectory,
+    TargetOutsideHome,
+    RecoveryPending,
+    MissingMarker,
+    InvalidMarker,
+    HashMismatch,
+};
+
 pub const InvalidReason = enum {
     missing_library,
     pin_symlink_escape,
@@ -80,6 +94,23 @@ pub const InvalidReason = enum {
     missing_marker,
     invalid_marker,
     hash_mismatch,
+
+    pub fn fromError(err: anyerror) ?InvalidReason {
+        return switch (err) {
+            error.MissingLibrary => .missing_library,
+            error.PinSymlinkEscape => .pin_symlink_escape,
+            error.NotASymlink => .not_a_symlink,
+            error.MissingTarget => .missing_target,
+            error.ChainedSymlink => .chained_symlink,
+            error.NotADirectory => .not_a_directory,
+            error.TargetOutsideHome => .target_outside_home,
+            error.RecoveryPending => .recovery_pending,
+            error.MissingMarker => .missing_marker,
+            error.InvalidMarker => .invalid_marker,
+            error.HashMismatch => .hash_mismatch,
+            else => null,
+        };
+    }
 
     pub fn tag(self: InvalidReason) []const u8 {
         return @tagName(self);
@@ -113,28 +144,13 @@ pub const SelectedRuntime = struct {
     }
 };
 
-pub const InvalidRuntime = struct {
-    candidate: []u8,
-    reason: InvalidReason,
-
-    pub fn deinit(self: *InvalidRuntime, allocator: Allocator) void {
-        allocator.free(self.candidate);
+fn recordCandidate(allocator: Allocator, out: ?*?[]u8, path: []const u8) Allocator.Error!void {
+    if (out) |slot| {
+        if (slot.*) |prev| allocator.free(prev);
+        slot.* = null;
+        slot.* = try allocator.dupe(u8, path);
     }
-};
-
-pub const ResolveResult = union(enum) {
-    selected: SelectedRuntime,
-    none,
-    invalid: InvalidRuntime,
-
-    pub fn deinit(self: *ResolveResult, allocator: Allocator) void {
-        switch (self.*) {
-            .selected => |*s| s.deinit(allocator),
-            .invalid => |*i| i.deinit(allocator),
-            .none => {},
-        }
-    }
-};
+}
 
 /// Checks `requested_ver` against a manifest's declared `toolchain.quicksilver` version (M5/N3).
 /// Runs before building or re-linking `current`; skipped when the manifest has no `toolchain:` block.
@@ -155,31 +171,39 @@ fn isStrictlyUnder(path: []const u8, dir: []const u8) bool {
     return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
 }
 
-fn verifySlotDir(allocator: Allocator, io: std.Io, slot_dir: []const u8) ?InvalidReason {
-    var dir = store.Dir.openPath(allocator, slot_dir) catch return .missing_target;
+fn verifySlotDir(allocator: Allocator, io: std.Io, slot_dir: []const u8) (ResolveError || Allocator.Error)!void {
+    var dir = store.Dir.openPath(allocator, slot_dir) catch return error.MissingTarget;
     defer dir.close();
 
-    const payload = fsopen.readAlloc(allocator, dir.fd, STATE_MARKER, .{
+    const payload = (fsopen.readOptional(allocator, dir.fd, STATE_MARKER, .{
         .source = .project,
         .max_bytes = 4096,
     }) catch |err| switch (err) {
-        fsopen.Error.NotFound => return .missing_marker,
-        else => return .invalid_marker,
-    };
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidMarker,
+    }) orelse return error.MissingMarker;
     defer allocator.free(payload);
 
     verifyRuntimePayload(allocator, io, slot_dir, payload) catch |err| switch (err) {
-        error.InvalidSnapshot => return .invalid_marker,
-        error.HashMismatch => return .hash_mismatch,
-        error.FileNotFound, fsopen.Error.NotFound => return .missing_library,
-        else => return .invalid_marker,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidSnapshot => return error.InvalidMarker,
+        error.HashMismatch => return error.HashMismatch,
+        else => return error.InvalidMarker,
     };
 
-    var lib_dir = fsopen.openDirBeneath(allocator, dir.fd, LIB_SUBDIR) catch return .missing_library;
+    var lib_dir = fsopen.openDirBeneath(allocator, dir.fd, LIB_SUBDIR) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MissingLibrary,
+    };
     defer lib_dir.close();
-    const lib_st = fsopen.statNoFollow(allocator, lib_dir.fd, libFilename()) catch return .missing_library;
-    if (lib_st.kind != .file) return .missing_library;
-    return null;
+    const lib_st = (fsopen.statOptional(allocator, lib_dir.fd, libFilename(), .{
+        .source = .walk,
+        .max_bytes = 0,
+    }, .file) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MissingLibrary,
+    }) orelse return error.MissingLibrary;
+    _ = lib_st;
 }
 
 fn resolveLinkSlot(
@@ -191,24 +215,32 @@ fn resolveLinkSlot(
     link_name: []const u8,
     full_link_path: []const u8,
     source: ResolveSource,
-) !ResolveResult {
-    const link_st = fsopen.statNoFollow(allocator, parent_fd, link_name) catch {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .missing_target } };
+    invalid_candidate: ?*?[]u8,
+) (ResolveError || Allocator.Error)!SelectedRuntime {
+    const link_st = fsopen.statNoFollow(allocator, parent_fd, link_name) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.MissingTarget;
     };
     if (link_st.kind != .symlink) {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .not_a_symlink } };
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.NotASymlink;
     }
 
-    const raw_target = fsopen.readLinkAt(allocator, parent_fd, link_name) catch {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .missing_target } };
+    const raw_target = fsopen.readLinkAt(allocator, parent_fd, link_name) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.MissingTarget;
     };
     defer allocator.free(raw_target);
 
     const target_path = if (raw_target.len > 0 and raw_target[0] == '/')
         try allocator.dupe(u8, raw_target)
     else blk: {
-        const canon_parent = fsopen.canonicalPath(allocator, parent_path) catch {
-            return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .missing_target } };
+        const canon_parent = fsopen.canonicalPath(allocator, parent_path) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try recordCandidate(allocator, invalid_candidate, full_link_path);
+            return error.MissingTarget;
         };
         defer allocator.free(canon_parent);
         break :blk try std.fs.path.resolve(allocator, &.{ canon_parent, raw_target });
@@ -216,82 +248,102 @@ fn resolveLinkSlot(
     defer allocator.free(target_path);
 
     // Strictly one hop (D8): the target itself must be a real directory, never another symlink.
-    const target_st = fsopen.statNoFollow(allocator, fsopen.CWD, target_path) catch |err| switch (err) {
-        fsopen.Error.NotFound, fsopen.Error.NotDir => {
-            return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .missing_target } };
-        },
-        else => {
-            return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .missing_target } };
-        },
+    const target_st = fsopen.statNoFollow(allocator, fsopen.CWD, target_path) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.MissingTarget;
     };
     if (target_st.kind == .symlink) {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .chained_symlink } };
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.ChainedSymlink;
     }
     if (target_st.kind != .directory) {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .not_a_directory } };
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.NotADirectory;
     }
 
     // D8 + D7(b) deny-by-default: target must sit at `<canon_home>/toolchains/quicksilver/<safe_ver>`
     // with no intermediate symlink under `<canon_home>`, so the pending-recovery check can never be skipped.
-    const qp_home = quickpackHome(allocator, home_env) catch {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .target_outside_home } };
+    const qp_home = (try quickpackHomeOptional(allocator, home_env)) orelse {
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
     };
     defer allocator.free(qp_home);
-    const canon_home = fsopen.canonicalPath(allocator, qp_home) catch {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .target_outside_home } };
+    const canon_home = fsopen.canonicalPath(allocator, qp_home) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
     };
     defer allocator.free(canon_home);
     const expected_tc_root = try toolchainsRootFromHome(allocator, canon_home);
     defer allocator.free(expected_tc_root);
-    const canon_tc_root = fsopen.canonicalPath(allocator, expected_tc_root) catch {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .target_outside_home } };
+    const canon_tc_root = fsopen.canonicalPath(allocator, expected_tc_root) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
     };
     defer allocator.free(canon_tc_root);
     if (!std.mem.eql(u8, canon_tc_root, expected_tc_root)) {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .target_outside_home } };
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
     }
-    const canon_target = fsopen.canonicalPath(allocator, target_path) catch {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .missing_target } };
+    const canon_target = fsopen.canonicalPath(allocator, target_path) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.MissingTarget;
     };
     defer allocator.free(canon_target);
 
     if (!isStrictlyUnder(canon_target, canon_tc_root)) {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .target_outside_home } };
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
     }
     const ver_part = canon_target[canon_tc_root.len + 1 ..];
     if (ver_part.len == 0 or ver_part[0] == '.' or std.mem.indexOfScalar(u8, ver_part, '/') != null or !manifest.isSafeName(ver_part)) {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .target_outside_home } };
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
     }
 
     // D7(b): unconditionally check pending recovery without ever executing recovery.
     var tc_dir = store.Dir.openPath(allocator, canon_tc_root) catch {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .target_outside_home } };
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
     };
     defer tc_dir.close();
     const history_rel = try runtimeHistoryRel(allocator, ver_part);
     defer allocator.free(history_rel);
     if (activation.hasPendingRecovery(allocator, tc_dir.fd, history_rel)) {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .recovery_pending } };
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.RecoveryPending;
     }
 
-    if (verifySlotDir(allocator, io, canon_target)) |reason| {
-        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = reason } };
-    }
+    verifySlotDir(allocator, io, canon_target) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return err;
+    };
 
     const lib_path = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ canon_target, LIB_SUBDIR, libFilename() });
     errdefer allocator.free(lib_path);
     const bin_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ canon_target, BIN_SUBDIR });
-    return .{ .selected = .{
+    return .{
         .lib_path = lib_path,
         .bin_dir = bin_dir,
         .source = source,
-    } };
+    };
 }
 
 /// Single decider for which `libquicksilver` a process loads (`QUICKSILVER_LIB` >
-/// `<cwd>/.quickpack/runtime` > `<home>/current`). Never runs recovery and never falls through
-/// past an invalid selected runtime.
-pub fn resolve(allocator: Allocator, io: std.Io, env: ResolveEnv) !ResolveResult {
+/// `<cwd>/.quickpack/runtime` > `<home>/current`). Returns `SelectedRuntime` on hit,
+/// `null` when no runtime is selected, or a typed `ResolveError` on an invalid selected
+/// runtime (recording the offending candidate into `invalid_candidate` when non-null).
+/// Never runs recovery and never falls through past an invalid selected runtime.
+pub fn resolve(
+    allocator: Allocator,
+    io: std.Io,
+    env: ResolveEnv,
+    invalid_candidate: ?*?[]u8,
+) (ResolveError || Allocator.Error)!?SelectedRuntime {
     // 1. Explicit user override: QUICKSILVER_LIB (empty counts as unset).
     //    Exports canonical absolute path so children that change cwd still load the exact file.
     if (env.quicksilver_lib) |explicit| {
@@ -303,108 +355,96 @@ pub fn resolve(allocator: Allocator, io: std.Io, env: ResolveEnv) !ResolveResult
             defer allocator.free(explicit_abs);
             const canon = fsopen.canonicalPath(allocator, explicit_abs) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return .{ .invalid = .{
-                    .candidate = try allocator.dupe(u8, explicit),
-                    .reason = .missing_library,
-                } };
+                try recordCandidate(allocator, invalid_candidate, explicit);
+                return error.MissingLibrary;
             };
             var canon_owned = true;
             defer if (canon_owned) allocator.free(canon);
             const st = fsopen.statNoFollow(allocator, fsopen.CWD, canon) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return .{ .invalid = .{
-                    .candidate = try allocator.dupe(u8, explicit),
-                    .reason = .missing_library,
-                } };
+                try recordCandidate(allocator, invalid_candidate, explicit);
+                return error.MissingLibrary;
             };
             if (st.kind != .file) {
-                return .{ .invalid = .{
-                    .candidate = try allocator.dupe(u8, explicit),
-                    .reason = .missing_library,
-                } };
+                try recordCandidate(allocator, invalid_candidate, explicit);
+                return error.MissingLibrary;
             }
             canon_owned = false;
-            return .{ .selected = .{
+            return .{
                 .lib_path = canon,
                 .bin_dir = null,
                 .source = .quicksilver_lib,
-            } };
+            };
         }
     }
 
     // 2. Project pin: `<cwd>/.quickpack/runtime` (current folder only, no parent walk).
     const store_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ env.cwd, manifest.STORE_DIR });
     defer allocator.free(store_path);
-    const store_st_opt: ?fsopen.Stat = fsopen.statNoFollow(allocator, fsopen.CWD, store_path) catch |err| switch (err) {
-        fsopen.Error.NotFound, fsopen.Error.NotDir => null,
-        else => {
-            return .{ .invalid = .{
-                .candidate = try allocator.dupe(u8, store_path),
-                .reason = .pin_symlink_escape,
-            } };
-        },
+    var store_opt = store.Store.openOptional(allocator, env.cwd, .live) catch {
+        try recordCandidate(allocator, invalid_candidate, store_path);
+        return error.PinSymlinkEscape;
     };
-    if (store_st_opt) |store_st| {
-        if (store_st.kind == .symlink) {
-            return .{ .invalid = .{
-                .candidate = try allocator.dupe(u8, store_path),
-                .reason = .pin_symlink_escape,
-            } };
-        }
-        if (store_st.kind == .directory) {
-            var store_dir = store.Dir.openPath(allocator, store_path) catch {
-                return .{ .invalid = .{
-                    .candidate = try allocator.dupe(u8, store_path),
-                    .reason = .pin_symlink_escape,
-                } };
-            };
-            defer store_dir.close();
-            const pin_exists = if (fsopen.statNoFollow(allocator, store_dir.fd, "runtime")) |_| true else |err| switch (err) {
-                fsopen.Error.NotFound, fsopen.Error.NotDir => false,
-                else => true,
-            };
-            if (pin_exists) {
-                const pin_path = try std.fmt.allocPrint(allocator, "{s}/runtime", .{store_path});
-                defer allocator.free(pin_path);
-                return resolveLinkSlot(allocator, io, env.home, store_dir.fd, store_path, "runtime", pin_path, .project_pin);
-            }
+    defer if (store_opt) |*s| s.close();
+    if (store_opt) |s| {
+        const pin_st_opt = fsopen.statAnyOptional(allocator, s.fd, "runtime", .{
+            .source = .walk,
+            .max_bytes = 0,
+        }) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try recordCandidate(allocator, invalid_candidate, store_path);
+            return error.PinSymlinkEscape;
+        };
+        if (pin_st_opt != null) {
+            const pin_path = try std.fmt.allocPrint(allocator, "{s}/runtime", .{store_path});
+            defer allocator.free(pin_path);
+            return try resolveLinkSlot(allocator, io, env.home, s.fd, store_path, "runtime", pin_path, .project_pin, invalid_candidate);
         }
     }
 
     // 3. Global active runtime: `<home>/current` (empty QUICKPACK_HOME falls back to HOME;
-    //    unset or empty HOME yields `.none`). Only a missing home directory (`NotInstalled`)
-    //    maps to `.none`; unreadable or non-directory home paths fail closed as `.invalid`.
-    const qp_home = quickpackHome(allocator, env.home) catch return .none;
+    //    unset or empty HOME yields `null`). Only a missing home directory maps to `null`;
+    //    unreadable or non-directory home paths fail closed as `error.MissingTarget`.
+    const qp_home = (try quickpackHomeOptional(allocator, env.home)) orelse return null;
     defer allocator.free(qp_home);
-    var home_dir = store.Dir.openPath(allocator, qp_home) catch |err| switch (err) {
-        error.NotInstalled => return .none,
-        else => {
-            return .{ .invalid = .{
-                .candidate = try allocator.dupe(u8, qp_home),
-                .reason = .missing_target,
-            } };
-        },
+    const canon_home = (fsopen.canonicalPathOptional(allocator, qp_home) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, qp_home);
+        return error.MissingTarget;
+    }) orelse return null;
+    defer allocator.free(canon_home);
+    var home_dir = store.Dir.openPath(allocator, canon_home) catch {
+        try recordCandidate(allocator, invalid_candidate, qp_home);
+        return error.MissingTarget;
     };
     defer home_dir.close();
 
-    const cur_exists = if (fsopen.statNoFollow(allocator, home_dir.fd, "current")) |_| true else |err| switch (err) {
-        fsopen.Error.NotFound, fsopen.Error.NotDir => false,
-        else => true,
+    const cur_st_opt = fsopen.statAnyOptional(allocator, home_dir.fd, "current", .{
+        .source = .walk,
+        .max_bytes = 0,
+    }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, qp_home);
+        return error.MissingTarget;
     };
-    if (!cur_exists) return .none;
+    if (cur_st_opt == null) return null;
 
     const current_path = try std.fmt.allocPrint(allocator, "{s}/current", .{qp_home});
     defer allocator.free(current_path);
-    return resolveLinkSlot(allocator, io, env.home, home_dir.fd, qp_home, "current", current_path, .home_current);
+    return try resolveLinkSlot(allocator, io, env.home, home_dir.fd, qp_home, "current", current_path, .home_current, invalid_candidate);
+}
+
+pub fn quickpackHomeOptional(allocator: Allocator, env: HomeEnv) Allocator.Error!?[]u8 {
+    if (env.quickpack_home) |h| {
+        if (h.len > 0) return try allocator.dupe(u8, h);
+    }
+    const home = env.home orelse return null;
+    if (home.len == 0) return null;
+    return try std.fmt.allocPrint(allocator, "{s}/.quickpack", .{home});
 }
 
 pub fn quickpackHome(allocator: Allocator, env: HomeEnv) ![]u8 {
-    if (env.quickpack_home) |h| {
-        if (h.len > 0) return allocator.dupe(u8, h);
-    }
-    const home = env.home orelse return error.HomeNotSet;
-    if (home.len == 0) return error.HomeNotSet;
-    return std.fmt.allocPrint(allocator, "{s}/.quickpack", .{home});
+    return (try quickpackHomeOptional(allocator, env)) orelse return error.HomeNotSet;
 }
 
 pub fn toolchainsRoot(allocator: Allocator, env: HomeEnv) ![]u8 {
@@ -825,10 +865,13 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
         .max_bytes = 0,
     }, .directory);
     if (ver_stat == null) return error.VersionNotInstalled;
-    if (verifySlotDir(allocator, io, target)) |reason| {
-        std.debug.print("qpk runtime use: version '{s}' is invalid ({s})\n", .{ version, reason.describe() });
-        return error.InvalidRuntime;
-    }
+    verifySlotDir(allocator, io, target) catch |err| {
+        if (InvalidReason.fromError(err)) |reason| {
+            std.debug.print("qpk runtime use: version '{s}' is invalid ({s})\n", .{ version, reason.describe() });
+            return error.InvalidRuntime;
+        }
+        return err;
+    };
     const home = try quickpackHome(allocator, home_env);
     defer allocator.free(home);
     try activation.link(allocator, io, home, target, current_link);

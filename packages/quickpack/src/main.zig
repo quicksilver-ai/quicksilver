@@ -2074,27 +2074,28 @@ fn cmdRuntimeWhich(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
     const cwd_path = try std.process.currentPathAlloc(ctx.io, ctx.gpa);
     defer ctx.gpa.free(cwd_path);
-    var res = try runtime_mod.resolve(ctx.gpa, ctx.io, .{
+    var invalid_cand: ?[]u8 = null;
+    defer if (invalid_cand) |c| ctx.gpa.free(c);
+    var sel_opt = runtime_mod.resolve(ctx.gpa, ctx.io, .{
         .quicksilver_lib = ctx.cli_env.cfg.get(.quicksilver_lib),
         .home = ctx.cli_env.homeEnv(),
         .cwd = cwd_path,
-    });
-    defer res.deinit(ctx.gpa);
-    switch (res) {
-        .selected => |sel| {
-            var buf: [4096]u8 = undefined;
-            var w = std.Io.File.stdout().writer(ctx.io, &buf);
-            try w.interface.print("{s}\n", .{sel.lib_path});
-            try w.interface.flush();
-        },
-        .none => {
-            std.debug.print("qpk runtime which: no Quicksilver runtime selected\n", .{});
-            return error.NoActiveRuntime;
-        },
-        .invalid => |inv| {
-            std.debug.print("qpk runtime which: invalid runtime '{s}': {s}\n", .{ inv.candidate, inv.reason.describe() });
+    }, &invalid_cand) catch |err| {
+        if (runtime_mod.InvalidReason.fromError(err)) |reason| {
+            std.debug.print("qpk runtime which: invalid runtime '{s}': {s}\n", .{ invalid_cand orelse "<runtime>", reason.describe() });
             return error.InvalidRuntime;
-        },
+        }
+        return err;
+    };
+    defer if (sel_opt) |*s| s.deinit(ctx.gpa);
+    if (sel_opt) |sel| {
+        var buf: [4096]u8 = undefined;
+        var w = std.Io.File.stdout().writer(ctx.io, &buf);
+        try w.interface.print("{s}\n", .{sel.lib_path});
+        try w.interface.flush();
+    } else {
+        std.debug.print("qpk runtime which: no Quicksilver runtime selected\n", .{});
+        return error.NoActiveRuntime;
     }
 }
 

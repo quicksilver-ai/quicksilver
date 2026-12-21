@@ -9808,48 +9808,52 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
         }
 
         const row_cwd = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, cwd_rel });
-        var res = try runtime_mod.resolve(alloc, io, .{
+        var invalid_cand: ?[]u8 = null;
+        defer if (invalid_cand) |c| alloc.free(c);
+        const res_or_err = runtime_mod.resolve(alloc, io, .{
             .quicksilver_lib = qs_lib,
             .home = .{ .quickpack_home = qp_home_val, .home = home_val },
             .cwd = row_cwd,
-        });
-        defer res.deinit(alloc);
+        }, &invalid_cand);
 
         if (std.mem.eql(u8, qpk_exp, "none")) {
-            if (res != .none) {
-                std.debug.print("{s}: expected .none, got {s}\n", .{ row_id, @tagName(res) });
+            var sel_opt = res_or_err catch |err| {
+                std.debug.print("{s}: expected none, got error.{s} ({s})\n", .{ row_id, @errorName(err), invalid_cand orelse "" });
+                return error.TestExpectedEqual;
+            };
+            defer if (sel_opt) |*s| s.deinit(alloc);
+            if (sel_opt != null) {
+                std.debug.print("{s}: expected none, got selected\n", .{row_id});
                 return error.TestExpectedEqual;
             }
         } else if (std.mem.startsWith(u8, qpk_exp, "selected:")) {
             const want_key = qpk_exp["selected:".len..];
             const want_path = expected_libs.get(want_key) orelse return error.MissingExpectedKey;
-            switch (res) {
-                .selected => |sel| {
-                    // Exported library path must always be absolute (B1 / design §5.3).
-                    try std.testing.expect(sel.lib_path.len > 0 and sel.lib_path[0] == '/');
-                    const got_canon = try fsopen.canonicalPath(a, sel.lib_path);
-                    const want_canon = try fsopen.canonicalPath(a, want_path);
-                    try std.testing.expectEqualStrings(want_canon, got_canon);
-                },
-                .invalid => |inv| {
-                    std.debug.print("{s}: expected .selected({s}), got .invalid({s}: {s})\n", .{ row_id, want_key, inv.reason.tag(), inv.candidate });
-                    return error.TestExpectedEqual;
-                },
-                .none => {
-                    std.debug.print("{s}: expected .selected({s}), got .none\n", .{ row_id, want_key });
-                    return error.TestExpectedEqual;
-                },
-            }
+            var sel_opt = res_or_err catch |err| {
+                std.debug.print("{s}: expected selected({s}), got error.{s} ({s})\n", .{ row_id, want_key, @errorName(err), invalid_cand orelse "" });
+                return error.TestExpectedEqual;
+            };
+            defer if (sel_opt) |*s| s.deinit(alloc);
+            const sel = sel_opt orelse {
+                std.debug.print("{s}: expected selected({s}), got none\n", .{ row_id, want_key });
+                return error.TestExpectedEqual;
+            };
+            // Exported library path must always be absolute (B1 / design §5.3).
+            try std.testing.expect(sel.lib_path.len > 0 and sel.lib_path[0] == '/');
+            const got_canon = try fsopen.canonicalPath(a, sel.lib_path);
+            const want_canon = try fsopen.canonicalPath(a, want_path);
+            try std.testing.expectEqualStrings(want_canon, got_canon);
         } else if (std.mem.startsWith(u8, qpk_exp, "invalid:")) {
             const want_reason = qpk_exp["invalid:".len..];
-            switch (res) {
-                .invalid => |inv| {
-                    try std.testing.expectEqualStrings(want_reason, inv.reason.tag());
-                },
-                else => {
-                    std.debug.print("{s}: expected .invalid({s}), got {s}\n", .{ row_id, want_reason, @tagName(res) });
-                    return error.TestExpectedEqual;
-                },
+            if (res_or_err) |sel_opt_val| {
+                var sel_opt = sel_opt_val;
+                defer if (sel_opt) |*s| s.deinit(alloc);
+                std.debug.print("{s}: expected invalid({s}), got {s}\n", .{ row_id, want_reason, if (sel_opt != null) "selected" else "none" });
+                return error.TestExpectedEqual;
+            } else |err| {
+                const reason = runtime_mod.InvalidReason.fromError(err) orelse return err;
+                try std.testing.expectEqualStrings(want_reason, reason.tag());
+                try std.testing.expect(invalid_cand != null);
             }
         } else {
             return error.UnknownExpect;
@@ -9869,15 +9873,21 @@ test "runtime.resolve: checkAllAllocationFailures on V29 directory QUICKSILVER_L
 
     const Scenario = struct {
         fn run(alloc: std.mem.Allocator, io_arg: std.Io, dir_path: []const u8) !void {
-            var res = try runtime_mod.resolve(alloc, io_arg, .{
+            var invalid_cand: ?[]u8 = null;
+            defer if (invalid_cand) |c| alloc.free(c);
+            const res_or_err = runtime_mod.resolve(alloc, io_arg, .{
                 .quicksilver_lib = dir_path,
                 .home = .{ .quickpack_home = null, .home = null },
                 .cwd = dir_path,
-            });
-            defer res.deinit(alloc);
-            switch (res) {
-                .invalid => |inv| try std.testing.expectEqual(runtime_mod.InvalidReason.missing_library, inv.reason),
-                else => return error.TestExpectedEqual,
+            }, &invalid_cand);
+            if (res_or_err) |sel_opt_val| {
+                var sel_opt = sel_opt_val;
+                defer if (sel_opt) |*s| s.deinit(alloc);
+                return error.TestExpectedEqual;
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try std.testing.expectEqual(error.MissingLibrary, err);
+                try std.testing.expect(invalid_cand != null);
             }
         }
     };

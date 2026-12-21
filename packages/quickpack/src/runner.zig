@@ -193,24 +193,25 @@ fn runScriptImpl(
         try env.put(declaration.QUICKSILVER_BACKEND_PATH_VAR, backend_dir);
     }
 
-    var rt_res = try runtime_mod.resolve(allocator, io, .{
+    var invalid_cand: ?[]u8 = null;
+    defer if (invalid_cand) |c| allocator.free(c);
+    var rt_sel_opt = runtime_mod.resolve(allocator, io, .{
         .quicksilver_lib = run_env.quicksilver_lib,
         .home = run_env.home,
         .cwd = cwd_path,
-    });
-    defer rt_res.deinit(allocator);
+    }, &invalid_cand) catch |err| {
+        if (runtime_mod.InvalidReason.fromError(err)) |reason| {
+            std.debug.print("qpk run: invalid runtime '{s}': {s}\n", .{ invalid_cand orelse "<runtime>", reason.describe() });
+            return error.InvalidRuntime;
+        }
+        return err;
+    };
+    defer if (rt_sel_opt) |*s| s.deinit(allocator);
 
     var rt_bin_dir: ?[]const u8 = null;
-    switch (rt_res) {
-        .selected => |sel| {
-            try env.put(declaration.QPK_RUNTIME_LIB_VAR, sel.lib_path);
-            rt_bin_dir = sel.bin_dir;
-        },
-        .none => {},
-        .invalid => |inv| {
-            std.debug.print("qpk run: invalid runtime '{s}': {s}\n", .{ inv.candidate, inv.reason.describe() });
-            return error.InvalidRuntime;
-        },
+    if (rt_sel_opt) |sel| {
+        try env.put(declaration.QPK_RUNTIME_LIB_VAR, sel.lib_path);
+        rt_bin_dir = sel.bin_dir;
     }
 
     const local_bin = try std.fmt.allocPrint(allocator, "{s}/bin", .{qp_root});
