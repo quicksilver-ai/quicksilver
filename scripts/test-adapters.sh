@@ -82,8 +82,15 @@ fi
 
 "$root/scripts/ci/run-test" "$root/scripts/test-adapters.sh" --pin | cmp - "$root/adapters/pinned-example.yaml"
 
+# Single target owner for adapter exercise, snapshot, and GPU verify calls (macOS and CPU-only Linux).
+qpk_for_endpoint() {
+  local ep=$1
+  shift
+  "$qpk" "$@" --endpoint "$ep" --device apple-m4
+}
+
 snapshot() {
-  "$qpk" verify --endpoint "$endpoint" --device apple-m4
+  qpk_for_endpoint "$endpoint" verify
   "$qpk" notices --write
   grep -q "$name" THIRD_PARTY_NOTICES.md
   if ! "$external"; then
@@ -167,18 +174,18 @@ YAML
     exit 1
   fi
   installed=".quickpack/$section/$name"
-  "$qpk" install --endpoint "$endpoint" --device apple-m4 --no-build
+  qpk_for_endpoint "$endpoint" install --no-build
   test ! -e "$installed/Makefile"
   cmp upstream/LICENSE "$installed/LICENSE"
   snapshot first
-  "$qpk" install --endpoint "$endpoint" --device apple-m4 --no-build
+  qpk_for_endpoint "$endpoint" install --no-build
   snapshot repeat
   diff -r first repeat
   if "$external"; then exit 0; fi
   echo changed > replacement.txt
-  if "$qpk" verify --endpoint "$endpoint" --device apple-m4; then echo "Changed patch passed verification" >&2; exit 1; fi
+  if qpk_for_endpoint "$endpoint" verify; then echo "Changed patch passed verification" >&2; exit 1; fi
   echo patched > replacement.txt
-  "$qpk" verify --endpoint "$endpoint" --device apple-m4
+  qpk_for_endpoint "$endpoint" verify
 )
 
 for endpoint in ${1:-metal}; do
@@ -695,13 +702,13 @@ if [[ ${RUN_METAL_GPU:-0} == 1 ]]; then
     exit 2
   fi
   cd "$tmp/metal two"
-  "$qpk" verify
+  qpk_for_endpoint metal verify
   body=.quickpack/libs/mlx_serve_primitives/src/kernels/mlp/swiglu.metal
   echo "f8e34292bc187540af7d2262d981e581de1bfea52bddfcb4323115c3eec20d72  $body" | shasum -a 256 -c -
   xcrun clang -fobjc-arc -Wall -Werror -framework Foundation -framework Metal \
     "$root/scripts/qpk-metal-probe.m" -o "$tmp/probe"
   "$tmp/probe" "$body" >metal-result.txt
   cat metal-result.txt
-  "$qpk" verify
+  qpk_for_endpoint metal verify
 fi
 fi

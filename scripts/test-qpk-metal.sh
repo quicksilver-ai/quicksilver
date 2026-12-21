@@ -38,29 +38,34 @@ export GIT_ALLOW_PROTOCOL=file
 export GIT_CONFIG_KEY_0="url.file://$root.insteadOf"
 export GIT_CONFIG_VALUE_0="https://github.com/quicksilver-ai/quicksilver.git"
 
+# Single target owner for all consumer `qpk` calls in this script (macOS and CPU-only Linux).
+qpk_metal() {
+  QUICKSILVER_ENDPOINT=metal QPK_DEVICE=apple-m4 "$qpk" "$@"
+}
+
 # 1. Consumer project uses `backend:metal` with no explicit @rev; verify it resolves to host HEAD.
 mkdir "$tmp/consumer"
 cd "$tmp/consumer"
-"$qpk" init consumer
+qpk_metal init consumer
 # Reject non-backend --kind up front for backend:* shorthands.
-if QPK_DEVICE=apple-m4 "$qpk" add backend:metal --kind lib --endpoint metal >/dev/null 2>&1; then
+if qpk_metal add backend:metal --kind lib >/dev/null 2>&1; then
   echo "qpk add backend:metal --kind lib unexpectedly succeeded" >&2
   exit 1
 fi
-QPK_DEVICE=apple-m4 "$qpk" add backend:metal --endpoint metal
+qpk_metal add backend:metal
 grep -Fq "rev: $host_head" quickpack.yaml
 grep -Fq "commit: $host_head" quickpack.lock
 
-"$qpk" resolve quickmetal --endpoint metal --device apple-m4 > plan 2>&1
+qpk_metal resolve quickmetal > plan 2>&1
 grep -Fq "libquickmetal.dylib" plan
 
 active_lib=".quickpack/backends/libquickmetal.dylib"
 if [ "$os_name" = "Darwin" ]; then
   if bash "$root/scripts/ci/fetch-pinned.sh" --verify metal-toolchain >/dev/null 2>&1; then
     # 2. Approve and build `libquickmetal.dylib` with AOT precompilation from the filtered `dep.files` subset.
-    "$qpk" approve quickmetal --endpoint metal --device apple-m4
-    "$qpk" install --endpoint metal --device apple-m4 --allow-builds
-    "$qpk" verify --endpoint metal --device apple-m4
+    qpk_metal approve quickmetal
+    qpk_metal install --allow-builds
+    qpk_metal verify
 
     built_lib=".quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib"
     test -f "$built_lib"
@@ -130,7 +135,7 @@ if [ "$unknown_rc" -ne 2 ] || ! grep -Fq "unknown option" <<< "$unknown_err"; th
 fi
 
 # 5. Remove cleans the installed plugin copy and package directory.
-QPK_DEVICE=apple-m4 "$qpk" remove quickmetal --endpoint metal
+qpk_metal remove quickmetal
 test ! -e "$active_lib"
 test ! -e .quickpack/backends/quickmetal
 
