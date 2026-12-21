@@ -1,6 +1,6 @@
 # Quicksilver design history: the first MLX alternative design (2026-12-14)
 
-**Status:** history page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. It records the design as of commit [2bf2b0f2](https://github.com/quicksilver-ai/quicksilver/commit/2bf2b0f245aca0b9360aa24b2119a8b31ac2a2a1) (2026-12-14). It does not describe current state. "We" is the Quicksilver engineering team that wrote the original design.
+**Status:** history page for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21. It records the design as of commit [2bf2b0f2](https://github.com/quicksilver-ai/quicksilver/commit/2bf2b0f245aca0b9360aa24b2119a8b31ac2a2a1) (2026-12-14). It does not describe current state. "We" is the Quicksilver engineering team that wrote the original design.
 
 ## Where current state lives
 
@@ -60,7 +60,7 @@ This layer ran on the host CPU. One `VTable` (`src/backend/backend.zig`) mapped 
 | Backend | Target hardware | Planned native runtime | State at 2bf2b0f2 |
 |---|---|---|---|
 | Apple Metal (`metal.zig`, `src/c/qs_metal.{h,m}`) | Apple Silicon with unified memory | Public `Metal.framework`; the CPU replayed a flat command list into one compute encoder | Working |
-| NVIDIA CUDA (`cuda.zig`) | NVIDIA RTX, Hopper, Blackwell | `libcuda` Driver API, NVRTC, `CUgraph` | Stub: device, stream, buffer, compile, copy and commit calls returned `UnsupportedOperation`; encoder setters and launch were no-ops |
+| NVIDIA CUDA (`cuda.zig`) | NVIDIA RTX, Hopper, Blackwell | `libcuda` Driver API, NVRTC, `CUgraph` | Stub: every call that can fail returned `UnsupportedOperation`; the encoder setters, barrier and launch were no-ops |
 | Direct AMD HSA (`rdna_hsa.zig`) | AMD RDNA and CDNA over `/dev/kfd` | AQL packet ring and LLVM `HSACO` binaries, no ROCm user-space stack | Stub |
 | AMD ROCm / HIP (`hip.zig`) | ROCm servers (CDNA MI300X and RDNA) | `libamdhip64`, hipRTC, `hipGraph_t` | Stub |
 

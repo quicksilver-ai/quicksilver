@@ -1,6 +1,6 @@
 # Quicksilver Metal epic
 
-**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21.
+**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21.
 
 [Roadmap](EPIC.md) · [Execution design proposal](METAL-DESIGN.md) · [Design history](DESIGN.md) · [Migration history](METAL-MIGRATION-HISTORY.md)
 
@@ -90,7 +90,7 @@ These rules come from the [risk register](METAL-MIGRATION-HISTORY.md#4-risk-regi
 
 | Risk | What the code does |
 |---|---|
-| Small host buffers that are not page-aligned fail `newBufferWithBytesNoCopy` | A read-only input of 1 to 4,096 bytes can bind inline through `setBytes` when the caller wraps it with `wrapReadOnlyInline` ([buffer.zig](../src/buffer.zig)) or `Tensor.initInline` (`MAX_INLINE_BYTES`, [types.zig](../src/types.zig)). Other small tensors bind as Metal buffers. `WrapCache` wraps larger host pointers on 16 KB page boundaries ([buffer.zig](../src/buffer.zig)). |
+| Small host buffers that are not page-aligned fail `newBufferWithBytesNoCopy` | A tensor binds inline through `setBytes` when it has no Metal buffer and its `inline_ptr` is set ([encoder.zig](../src/encoder.zig)). `wrapReadOnlyInline` ([buffer.zig](../src/buffer.zig)) and `Tensor.initInline` ([types.zig](../src/types.zig)) set `inline_ptr` for a read-only input of 1 to 4,096 bytes (`MAX_INLINE_BYTES`). `WrapCache` wraps every other host pointer, of any size, on 16 KB page boundaries ([buffer.zig](../src/buffer.zig)). |
 | Metal has a limit of 31 buffer arguments | The encoder returns `Error.BufferSlotOverflow` when the slot index is 31 or more ([encoder.zig](../src/encoder.zig)). |
 | Autorelease objects pile up on long-running server threads | Shim functions in [qs_metal.m](../src/c/qs_metal.m) drain an `@autoreleasepool`. Some skip it when `QS_EAGER_V2=1` ([ENVIRONMENT.md](ENVIRONMENT.md)). |
 | An unretained command buffer outlives its buffers | Command buffers are retained by default. A caller opts in to unretained references when it passes `unretained=1` to `qs_cmdbuf_begin` ([qs_metal.h](../src/c/qs_metal.h)). The MLX `ActiveStream` does so for its normal command buffers when `QUICKSILVER_UNRETAINED_CB=1`. Its signal-only abort buffer is always unretained (`commitSignalOnlyAbortLocked` in [mlx.zig](../src/mlx_compat/mlx.zig)). Hold tracking ([hold.zig](../src/lifecycle/hold.zig)) then keeps the buffers alive. |

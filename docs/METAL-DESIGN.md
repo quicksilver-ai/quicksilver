@@ -1,6 +1,6 @@
 # Quicksilver Metal execution design
 
-**Status:** proposal page (not implemented) for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21.
+**Status:** proposal page (not implemented) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21.
 
 This proposal refines the [decode flow](DESIGN.md#4-decode-flow) of the first design (commit 2bf2b0f2) for Apple Silicon. It would keep direct Zig encoding, the existing replay path and the existing MLX boundary. It would put lifetime and validation decisions in one submission layer, shared by eager execution and replay. No submission layer exists today. Each section below states the proposal and then names the nearest code that exists today.
 
@@ -61,11 +61,11 @@ For ordering, the submission layer would run concurrent waves only after it prov
 - the encoder is live and not recording;
 - every patch tensor has a buffer, and the patch count is within the fast-path limit.
 
-Otherwise `replayWithMode` encodes each command in a loop. Before it binds each command, that loop checks the pipeline vtable, the patch ID, the slot bounds and the inline byte length. `replay` uses `BarrierMode.scheduled` by default, and `BarrierMode.every_cmd` is the conservative mode for unmodeled aliasing. `scheduleConcurrentGraph` builds the waves, and `compactGraphArena` compacts the scratch arena.
+Otherwise `replayWithMode` encodes each command in a loop. For each command, that loop checks the pipeline vtable before it binds the pipeline. It checks the patch ID, the slot bounds and the inline byte length as it binds each argument. `replay` uses `BarrierMode.scheduled` by default, and `BarrierMode.every_cmd` is the conservative mode for unmodeled aliasing. `scheduleConcurrentGraph` builds the waves, and `compactGraphArena` compacts the scratch arena.
 
 ## Inference state
 
-The KV and recurrent-state rules have one owner, the [KV ownership spec](specs/kv-ownership.md). The code is in `src/kv/ledger.zig`. It covers request generations, copy-on-write prefix pages, leases and rewind. The submission layer would add only one rule. It would publish accepted tokens, KV mappings and the matching recurrent state ([recurrent_slot.zig](../src/kv/recurrent_slot.zig)) together, and only when the submission succeeds.
+The KV-cache rules have one owner, the [KV ownership spec](specs/kv-ownership.md). The code is in `src/kv/ledger.zig`. It covers sequence generations, copy-on-write prefix pages, leases and rewind. `RecurrentStateSlot` ([recurrent_slot.zig](../src/kv/recurrent_slot.zig)) owns the recurrent state. The submission layer would add only one rule. It would publish accepted tokens, KV mappings and the matching recurrent state together, and only when the submission succeeds.
 
 ## Recovery
 
