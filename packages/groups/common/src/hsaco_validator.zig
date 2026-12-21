@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-owner AMDGPU HSACO (`llvm-readobj --elf-output-style=JSON`) validator,
-//! `asm_contracts.tsv` parser, and `PROVENANCE.tsv` verifier for RDNA assembly kernel
-//! groups (#207, #443).
+//! Single-owner AMDGPU HSACO (`llvm-readobj --elf-output-style=JSON`) validator and
+//! `asm_contracts.tsv` parser for RDNA assembly kernel groups (#207, #443).
 //!
 //! Design invariants (#443):
 //!   - One ELF reader: pinned `llvm-readobj` (19.1.1 in CI) is the sole ELF reader; this
@@ -43,9 +42,11 @@ pub const HsacoError = error{
     WaveSizeMismatch,
     KernargAbiMismatch,
     FpModeMismatch,
+    NonPreciseFpMode,
     MetadataMismatch,
     MalformedFpModeSpec,
     MalformedContract,
+    ContractNotFound,
     UnknownChip,
     UnsupportedWaveSize,
     DuplicateContractPath,
@@ -54,7 +55,12 @@ pub const HsacoError = error{
 };
 
 /// Declared AMDGPU hardware FP mode bits encoded in `amdhsa_kernel_descriptor_t.compute_pgm_rsrc1`.
-/// Checked on every `.s` kernel declared `precise` in `backends.tsv`.
+/// All 6 bits are checked bit-for-bit against the compiled `.kd` on every `.s` kernel.
+/// When `backends.tsv` declares `precise`, `isPreciseCompatible()` additionally enforces IEEE RNE
+/// rounding (`r32=0, r16=0`) and full denormal preservation (`d32=3, d16=3`, no FTZ/DAZ) on both
+/// the contract and the binary `.kd`; `ieee_mode` and `dx10_clamp` remain exact per-kernel contract
+/// checks (Clang C++ emits `ieee=1,dx10=1`, whereas hand-written GFX11 kernels with explicit NaN
+/// handling may set `ieee=0,dx10=0`).
 pub const FpModeContract = struct {
     round_mode_32: u2,
     round_mode_16_64: u2,
@@ -71,9 +77,37 @@ pub const FpModeContract = struct {
             a.ieee_mode == b.ieee_mode and
             a.dx10_clamp == b.dx10_clamp;
     }
+
+    /// Strict `precise` math-mode policy for AMDGPU assembly kernels:
+    /// requires IEEE round-to-nearest-even (`0`) and full denormal preservation (`3`, no FTZ/DAZ)
+    /// for both 32-bit and 16/64-bit floats.
+    pub fn isPreciseCompatible(self: FpModeContract) bool {
+        return self.round_mode_32 == 0 and
+            self.round_mode_16_64 == 0 and
+            self.denorm_mode_32 == 3 and
+            self.denorm_mode_16_64 == 3;
+    }
+
+    pub fn formatSpec(self: FpModeContract, buf: *[64]u8) []const u8 {
+        return std.fmt.bufPrint(
+            buf,
+            "r32={d},r16={d},d32={d},d16={d},ieee={d},dx10={d}",
+            .{
+                self.round_mode_32,
+                self.round_mode_16_64,
+                self.denorm_mode_32,
+                self.denorm_mode_16_64,
+                @intFromBool(self.ieee_mode),
+                @intFromBool(self.dx10_clamp),
+            },
+        ) catch unreachable;
+    }
 };
 
 /// Declared binary contract for one native AMDGPU `.s` kernel.
+/// Every field here is verified directly against the compiled HSACO `.kd` descriptor;
+/// hardware-reserved fields not encoded in GFX11 `.kd` (such as SGPR count or launch block_x)
+/// are intentionally omitted.
 pub const AsmKernelContract = struct {
     rel_path: []const u8,
     chip: []const u8,
@@ -81,9 +115,7 @@ pub const AsmKernelContract = struct {
     lds_bytes: u32,
     kernarg_bytes: u32,
     vgpr_count: u32,
-    sgpr_count: u32,
     wave_size: u32,
-    workgroup_x: u32,
     fp_mode: FpModeContract,
 };
 
@@ -119,27 +151,20 @@ pub const HsacoReport = struct {
     metadata_matched_entry: bool,
 };
 
-/// Map a supported RDNA/AMDGPU chip name to its exact ELF `e_flags` mach name from `llvm-readobj`.
+/// Map a supported AMDGPU chip name to its exact ELF `e_flags` mach name from `llvm-readobj`.
+/// Only `gfx1151` is admitted in this PR (verified with recorded fixtures and GFX11 `.kd` bit layout);
+/// additional chips (e.g. `gfx1201`) are added alongside their first kernel, fixture, and ISA decode.
 pub fn expectedMachFlagForChip(chip: []const u8) HsacoError![]const u8 {
     if (std.mem.eql(u8, chip, "gfx1151")) return "EF_AMDGPU_MACH_AMDGCN_GFX1151";
-    if (std.mem.eql(u8, chip, "gfx1200")) return "EF_AMDGPU_MACH_AMDGCN_GFX1200";
-    if (std.mem.eql(u8, chip, "gfx1201")) return "EF_AMDGPU_MACH_AMDGCN_GFX1201";
-    if (std.mem.eql(u8, chip, "gfx942")) return "EF_AMDGPU_MACH_AMDGCN_GFX942";
     return HsacoError.UnknownChip;
 }
 
 /// Hardware VGPR allocation granularity (in VGPRs per `granulated_workitem_vgpr_count` step).
-/// On GFX11/GFX12: Wave32 allocates in blocks of 8 VGPRs; Wave64 allocates in blocks of 4 VGPRs.
+/// On GFX11 (`gfx1151`): Wave32 allocates in blocks of 8 VGPRs; Wave64 allocates in blocks of 4 VGPRs.
 pub fn vgprGranuleStep(chip: []const u8, wave_size: u32) HsacoError!u32 {
+    if (!std.mem.eql(u8, chip, "gfx1151")) return HsacoError.UnknownChip;
     if (wave_size != 32 and wave_size != 64) return HsacoError.UnsupportedWaveSize;
-    if (std.mem.startsWith(u8, chip, "gfx11") or std.mem.startsWith(u8, chip, "gfx12")) {
-        return if (wave_size == 32) 8 else 4;
-    }
-    if (std.mem.startsWith(u8, chip, "gfx9")) {
-        if (wave_size != 64) return HsacoError.UnsupportedWaveSize;
-        return 4;
-    }
-    return HsacoError.UnknownChip;
+    return if (wave_size == 32) 8 else 4;
 }
 
 /// Parse `r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0` strictly (all 6 keys required once, no extras).
@@ -201,9 +226,7 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     const lds_s = cols.next() orelse return HsacoError.MalformedContract;
     const ka_s = cols.next() orelse return HsacoError.MalformedContract;
     const vgpr_s = cols.next() orelse return HsacoError.MalformedContract;
-    const sgpr_s = cols.next() orelse return HsacoError.MalformedContract;
     const wave_s = cols.next() orelse return HsacoError.MalformedContract;
-    const wg_s = cols.next() orelse return HsacoError.MalformedContract;
     const fp_s = cols.next() orelse return HsacoError.MalformedContract;
     if (cols.next() != null) return HsacoError.MalformedContract;
     if (rel_path.len == 0 or entry.len == 0) return HsacoError.MalformedContract;
@@ -212,11 +235,9 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     const lds_bytes = std.fmt.parseInt(u32, lds_s, 10) catch return HsacoError.MalformedContract;
     const kernarg_bytes = std.fmt.parseInt(u32, ka_s, 10) catch return HsacoError.MalformedContract;
     const vgpr_count = std.fmt.parseInt(u32, vgpr_s, 10) catch return HsacoError.MalformedContract;
-    const sgpr_count = std.fmt.parseInt(u32, sgpr_s, 10) catch return HsacoError.MalformedContract;
     const wave_size = std.fmt.parseInt(u32, wave_s, 10) catch return HsacoError.MalformedContract;
-    const workgroup_x = std.fmt.parseInt(u32, wg_s, 10) catch return HsacoError.MalformedContract;
     if (wave_size != 32 and wave_size != 64) return HsacoError.UnsupportedWaveSize;
-    if (vgpr_count == 0 or workgroup_x == 0) return HsacoError.MalformedContract;
+    if (vgpr_count == 0) return HsacoError.MalformedContract;
     const fp_mode = try parseFpModeSpec(fp_s);
 
     return .{
@@ -226,14 +247,12 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
         .lds_bytes = lds_bytes,
         .kernarg_bytes = kernarg_bytes,
         .vgpr_count = vgpr_count,
-        .sgpr_count = sgpr_count,
         .wave_size = wave_size,
-        .workgroup_x = workgroup_x,
         .fp_mode = fp_mode,
     };
 }
 
-pub const ASM_CONTRACTS_HEADER = "rel_path\tchip\tentry\tlds_bytes\tkernarg_bytes\tvgpr_count\tsgpr_count\twave_size\tworkgroup_x\tfp_mode";
+pub const ASM_CONTRACTS_HEADER = "rel_path\tchip\tentry\tlds_bytes\tkernarg_bytes\tvgpr_count\twave_size\tfp_mode";
 
 /// Parse all contracts in an `asm_contracts.tsv` file, failing closed on bad header or duplicate paths.
 pub fn parseAsmContractsAlloc(allocator: std.mem.Allocator, tsv_bytes: []const u8) HsacoError![]AsmKernelContract {
@@ -258,6 +277,20 @@ pub fn parseAsmContractsAlloc(allocator: std.mem.Allocator, tsv_bytes: []const u
     }
     if (!saw_header or out.items.len == 0) return HsacoError.MalformedContract;
     return out.toOwnedSlice(allocator);
+}
+
+/// Validate an entire `asm_contracts.tsv` and look up the single contract for `target_rel_path`.
+pub fn lookupAsmContract(
+    allocator: std.mem.Allocator,
+    tsv_bytes: []const u8,
+    target_rel_path: []const u8,
+) HsacoError!AsmKernelContract {
+    const rows = try parseAsmContractsAlloc(allocator, tsv_bytes);
+    defer allocator.free(rows);
+    for (rows) |row| {
+        if (std.mem.eql(u8, row.rel_path, target_rel_path)) return row;
+    }
+    return HsacoError.ContractNotFound;
 }
 
 /// Decode a 64-byte `amdhsa_kernel_descriptor_t` (AMDGPU HSA Code Object v3/v4/v5/v6 layout).
@@ -523,10 +556,10 @@ fn checkYamlNoteForEntry(
     var cur_name: ?[]const u8 = null;
     var cur_sym: ?[]const u8 = null;
     var cur_lds: ?u32 = null;
+    var cur_priv: ?u32 = null;
     var cur_ka: ?u32 = null;
     var cur_wave: ?u32 = null;
     var cur_vgpr: ?u32 = null;
-    var cur_sgpr: ?u32 = null;
     var matched_count: usize = 0;
 
     const flush = struct {
@@ -534,10 +567,10 @@ fn checkYamlNoteForEntry(
             name_opt: ?[]const u8,
             sym_opt: ?[]const u8,
             lds: ?u32,
+            priv: ?u32,
             ka: ?u32,
             wave: ?u32,
             vgpr: ?u32,
-            sgpr: ?u32,
             c: AsmKernelContract,
             k: DecodedKernelDescriptor,
             expected_kd_sym: []const u8,
@@ -546,10 +579,10 @@ fn checkYamlNoteForEntry(
             if (!std.mem.eql(u8, nm, c.entry)) return 0;
             if (sym_opt) |s| if (!std.mem.eql(u8, s, expected_kd_sym)) return HsacoError.MetadataMismatch;
             if (lds) |v| if (v != k.group_segment_fixed_size) return HsacoError.MetadataMismatch;
+            if (priv) |v| if (v != k.private_segment_fixed_size) return HsacoError.MetadataMismatch;
             if (ka) |v| if (v != k.kernarg_size) return HsacoError.MetadataMismatch;
             if (wave) |v| if (v != c.wave_size) return HsacoError.MetadataMismatch;
             if (vgpr) |v| if (v != c.vgpr_count) return HsacoError.MetadataMismatch;
-            if (sgpr) |v| if (v != c.sgpr_count) return HsacoError.MetadataMismatch;
             return 1;
         }
     }.check;
@@ -563,21 +596,26 @@ fn checkYamlNoteForEntry(
         }
         if (!in_kernels) continue;
         if (line.len > 0 and line[0] != ' ' and line[0] != '-') {
-            matched_count += try flush(cur_name, cur_sym, cur_lds, cur_ka, cur_wave, cur_vgpr, cur_sgpr, contract, kd, kd_name);
+            matched_count += try flush(cur_name, cur_sym, cur_lds, cur_priv, cur_ka, cur_wave, cur_vgpr, contract, kd, kd_name);
             in_kernels = false;
             cur_name = null;
             cur_sym = null;
-            continue;
-        }
-        if (std.mem.startsWith(u8, line, "  - ")) {
-            matched_count += try flush(cur_name, cur_sym, cur_lds, cur_ka, cur_wave, cur_vgpr, cur_sgpr, contract, kd, kd_name);
-            cur_name = null;
-            cur_sym = null;
             cur_lds = null;
+            cur_priv = null;
             cur_ka = null;
             cur_wave = null;
             cur_vgpr = null;
-            cur_sgpr = null;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "  - ")) {
+            matched_count += try flush(cur_name, cur_sym, cur_lds, cur_priv, cur_ka, cur_wave, cur_vgpr, contract, kd, kd_name);
+            cur_name = null;
+            cur_sym = null;
+            cur_lds = null;
+            cur_priv = null;
+            cur_ka = null;
+            cur_wave = null;
+            cur_vgpr = null;
         }
         const trimmed = std.mem.trimStart(u8, line, " -");
         if (std.mem.startsWith(u8, trimmed, ".name:")) {
@@ -587,6 +625,9 @@ fn checkYamlNoteForEntry(
         } else if (std.mem.startsWith(u8, trimmed, ".group_segment_fixed_size:")) {
             const s = std.mem.trim(u8, trimmed[".group_segment_fixed_size:".len..], " \t");
             cur_lds = std.fmt.parseInt(u32, s, 10) catch return HsacoError.MetadataMismatch;
+        } else if (std.mem.startsWith(u8, trimmed, ".private_segment_fixed_size:")) {
+            const s = std.mem.trim(u8, trimmed[".private_segment_fixed_size:".len..], " \t");
+            cur_priv = std.fmt.parseInt(u32, s, 10) catch return HsacoError.MetadataMismatch;
         } else if (std.mem.startsWith(u8, trimmed, ".kernarg_segment_size:")) {
             const s = std.mem.trim(u8, trimmed[".kernarg_segment_size:".len..], " \t");
             cur_ka = std.fmt.parseInt(u32, s, 10) catch return HsacoError.MetadataMismatch;
@@ -596,27 +637,28 @@ fn checkYamlNoteForEntry(
         } else if (std.mem.startsWith(u8, trimmed, ".vgpr_count:")) {
             const s = std.mem.trim(u8, trimmed[".vgpr_count:".len..], " \t");
             cur_vgpr = std.fmt.parseInt(u32, s, 10) catch return HsacoError.MetadataMismatch;
-        } else if (std.mem.startsWith(u8, trimmed, ".sgpr_count:")) {
-            const s = std.mem.trim(u8, trimmed[".sgpr_count:".len..], " \t");
-            cur_sgpr = std.fmt.parseInt(u32, s, 10) catch return HsacoError.MetadataMismatch;
         }
     }
     if (in_kernels) {
-        matched_count += try flush(cur_name, cur_sym, cur_lds, cur_ka, cur_wave, cur_vgpr, cur_sgpr, contract, kd, kd_name);
+        matched_count += try flush(cur_name, cur_sym, cur_lds, cur_priv, cur_ka, cur_wave, cur_vgpr, contract, kd, kd_name);
     }
     return matched_count;
 }
 
 /// Validate `llvm-readobj --elf-output-style=JSON --file-headers --symbols --sections --section-data --notes -`
 /// of a linked AMDGPU HSACO code object against `contract` and any `extra_entries` (e.g. linked C++ kernels).
+/// When `require_precise` is true (e.g. `backends.tsv` declares `precise`), both `contract.fp_mode`
+/// and the binary `.kd` descriptor must satisfy `FpModeContract.isPreciseCompatible()` (RNE + no denorm flush).
 pub fn validateHsacoJson(
     allocator: std.mem.Allocator,
     json_bytes: []const u8,
     contract: AsmKernelContract,
+    require_precise: bool,
     extra_entries: []const []const u8,
 ) HsacoError!HsacoReport {
     if (json_bytes.len == 0) return HsacoError.EmptyInput;
     if (extra_entries.len > MAX_EXTRA_ENTRIES) return HsacoError.TooManyExtraEntries;
+    if (require_precise and !contract.fp_mode.isPreciseCompatible()) return HsacoError.NonPreciseFpMode;
 
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return HsacoError.OutOfMemory,
@@ -769,6 +811,7 @@ pub fn validateHsacoJson(
     }
 
     if (!kd.fp_mode.eql(contract.fp_mode)) return HsacoError.FpModeMismatch;
+    if (require_precise and !kd.fp_mode.isPreciseCompatible()) return HsacoError.NonPreciseFpMode;
 
     const notes_res = try crossCheckMetadataNotes(root_obj, contract, kd, kd_name);
 
@@ -782,102 +825,6 @@ pub fn validateHsacoJson(
         .metadata_note_count = notes_res.note_count,
         .metadata_matched_entry = notes_res.matched,
     };
-}
-
-// ── Shared PROVENANCE.tsv verifier for RDNA kernel groups ─────────────────────
-
-pub const PROVENANCE_HEADER = "local_path\tsource_repo\tcommit_sha\tsource_path\tlicense\tsha256";
-
-pub const ProvenanceBlob = struct {
-    local_path: []const u8,
-    bytes: []const u8,
-};
-
-pub const ProvenancePin = struct {
-    source_repo: []const u8,
-    commit_sha: []const u8,
-};
-
-pub const ProvenanceError = error{
-    MissingProvenanceHeader,
-    InvalidProvenanceHeader,
-    MalformedProvenanceRow,
-    UnknownProvenancePin,
-    MissingEmbeddedBlob,
-    DuplicateProvenanceRow,
-    ProvenanceSha256Mismatch,
-    UnlistedEmbeddedBlob,
-    TooManyBlobs,
-};
-
-pub fn verifyProvenanceTsv(
-    blobs: []const ProvenanceBlob,
-    allowed_pins: []const ProvenancePin,
-    provenance_tsv: []const u8,
-) ProvenanceError!void {
-    const Sha256 = std.crypto.hash.sha2.Sha256;
-    var matched: [64]bool = @splat(false);
-    if (blobs.len > matched.len) return ProvenanceError.TooManyBlobs;
-
-    var lines = std.mem.splitScalar(u8, provenance_tsv, '\n');
-    const hdr_raw = lines.next() orelse return ProvenanceError.MissingProvenanceHeader;
-    if (!std.mem.eql(u8, std.mem.trimEnd(u8, hdr_raw, "\r"), PROVENANCE_HEADER)) {
-        return ProvenanceError.InvalidProvenanceHeader;
-    }
-
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (line.len == 0) continue;
-
-        var fields = std.mem.splitScalar(u8, line, '\t');
-        const local_path = fields.next() orelse return ProvenanceError.MalformedProvenanceRow;
-        const source_repo = fields.next() orelse return ProvenanceError.MalformedProvenanceRow;
-        const commit_sha = fields.next() orelse return ProvenanceError.MalformedProvenanceRow;
-        const source_path = fields.next() orelse return ProvenanceError.MalformedProvenanceRow;
-        const license = fields.next() orelse return ProvenanceError.MalformedProvenanceRow;
-        const expected_hex = fields.next() orelse return ProvenanceError.MalformedProvenanceRow;
-        if (fields.next() != null) return ProvenanceError.MalformedProvenanceRow;
-
-        if (local_path.len == 0 or source_repo.len == 0 or source_path.len == 0 or license.len == 0) {
-            return ProvenanceError.MalformedProvenanceRow;
-        }
-        if (commit_sha.len != 40 or expected_hex.len != 64) {
-            return ProvenanceError.MalformedProvenanceRow;
-        }
-
-        var pin_ok = false;
-        for (allowed_pins) |pin| {
-            if (std.mem.eql(u8, pin.source_repo, source_repo) and
-                std.mem.eql(u8, pin.commit_sha, commit_sha))
-            {
-                pin_ok = true;
-                break;
-            }
-        }
-        if (!pin_ok) return ProvenanceError.UnknownProvenancePin;
-
-        var found_idx: ?usize = null;
-        for (blobs, 0..) |b, idx| {
-            if (std.mem.eql(u8, b.local_path, local_path)) {
-                found_idx = idx;
-                break;
-            }
-        }
-        const bi = found_idx orelse return ProvenanceError.MissingEmbeddedBlob;
-        if (matched[bi]) return ProvenanceError.DuplicateProvenanceRow;
-        matched[bi] = true;
-
-        var digest: [32]u8 = undefined;
-        Sha256.hash(blobs[bi].bytes, &digest, .{});
-        const actual_hex = std.fmt.bytesToHex(digest, .lower);
-        if (!std.mem.eql(u8, &actual_hex, expected_hex)) {
-            return ProvenanceError.ProvenanceSha256Mismatch;
-        }
-    }
-
-    for (blobs, 0..) |_, idx| {
-        if (!matched[idx]) return ProvenanceError.UnlistedEmbeddedBlob;
-    }
 }
 
 // ============================================================================
@@ -896,9 +843,7 @@ const FIXTURE_CONTRACT: AsmKernelContract = .{
     .lds_bytes = 4096,
     .kernarg_bytes = 32,
     .vgpr_count = 16,
-    .sgpr_count = 16,
     .wave_size = 32,
-    .workgroup_x = 64,
     .fp_mode = .{
         .round_mode_32 = 0,
         .round_mode_16_64 = 0,
@@ -909,16 +854,20 @@ const FIXTURE_CONTRACT: AsmKernelContract = .{
     },
 };
 
-test "hsaco_validator: ET_REL guard accepts real relocatable object and rejects real ET_DYN trap" {
+test "hsaco_validator: ET_REL guard accepts real relocatable object and rejects real ET_DYN trap and unverified chips" {
     const a = std.testing.allocator;
     const rel = try validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1151");
     try std.testing.expectEqualStrings("EF_AMDGPU_MACH_AMDGCN_GFX1151", rel.chip_flag);
     try std.testing.expectEqual(@as(u64, 4), rel.abi_version);
 
-    // Wrong chip rejected.
+    // Chips without fixtures/decodes fail closed with UnknownChip.
     try std.testing.expectError(
-        HsacoError.ChipMismatch,
+        HsacoError.UnknownChip,
         validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1201"),
+    );
+    try std.testing.expectError(
+        HsacoError.UnknownChip,
+        validateRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx942"),
     );
 
     // Real `clang++ -x hip -c` ET_DYN SharedObject rejected fail-closed.
@@ -931,8 +880,8 @@ test "hsaco_validator: ET_REL guard accepts real relocatable object and rejects 
 test "hsaco_validator: validates real standalone and combined asm+C++ HSACO fixtures from pinned llvm-readobj 19.1.1" {
     const a = std.testing.allocator;
 
-    // 1. Standalone self-written asm fixture HSACO.
-    const r1 = try validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, FIXTURE_CONTRACT, &.{});
+    // 1. Standalone self-written asm fixture HSACO (`precise`).
+    const r1 = try validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, FIXTURE_CONTRACT, true, &.{});
     try std.testing.expectEqualStrings("EF_AMDGPU_MACH_AMDGCN_GFX1151", r1.chip_flag);
     try std.testing.expectEqual(@as(u64, 4), r1.abi_version);
     try std.testing.expect(r1.fn_size_bytes > 0);
@@ -950,7 +899,7 @@ test "hsaco_validator: validates real standalone and combined asm+C++ HSACO fixt
         "qs_common_smoke_identity_bf16",
         "qs_common_smoke_sync_u32",
     };
-    const r2 = try validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, FIXTURE_CONTRACT, &smoke_entries);
+    const r2 = try validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, FIXTURE_CONTRACT, true, &smoke_entries);
     try std.testing.expectEqual(@as(usize, 3), r2.extra_entries_verified);
     try std.testing.expectEqual(@as(usize, 1), r2.metadata_note_count);
     try std.testing.expect(!r2.metadata_matched_entry);
@@ -958,92 +907,96 @@ test "hsaco_validator: validates real standalone and combined asm+C++ HSACO fixt
     // Requiring an extra entry not present in the linked HSACO fails closed.
     try std.testing.expectError(
         HsacoError.MissingExtraEntrySymbol,
-        validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, FIXTURE_CONTRACT, &.{"qs_dropped_cpp_kernel"}),
+        validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, FIXTURE_CONTRACT, true, &.{"qs_dropped_cpp_kernel"}),
     );
     // Standalone HSACO fails if C++ smoke symbols are expected (catches silently dropped C++ object).
     try std.testing.expectError(
         HsacoError.MissingExtraEntrySymbol,
-        validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, FIXTURE_CONTRACT, &.{"qs_common_smoke_bf16"}),
+        validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, FIXTURE_CONTRACT, true, &.{"qs_common_smoke_bf16"}),
     );
 }
 
-test "hsaco_validator: rejects mutants of every checked descriptor and header field" {
+test "hsaco_validator: rejects mutants of every checked descriptor, header, and precise FP-mode field" {
     const a = std.testing.allocator;
 
-    // Chip mismatch.
+    // Unsupported chip rejected fail-closed.
     var c = FIXTURE_CONTRACT;
     c.chip = "gfx1201";
-    try std.testing.expectError(HsacoError.ChipMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
+    try std.testing.expectError(HsacoError.UnknownChip, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
 
     // Missing entry.
     c = FIXTURE_CONTRACT;
     c.entry = "k_nonexistent";
-    try std.testing.expectError(HsacoError.MissingEntrySymbol, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
+    try std.testing.expectError(HsacoError.MissingEntrySymbol, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
 
     // LDS mismatch.
     c = FIXTURE_CONTRACT;
     c.lds_bytes = 4100;
-    try std.testing.expectError(HsacoError.LdsSizeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
+    try std.testing.expectError(HsacoError.LdsSizeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
 
     // Kernarg mismatch.
     c = FIXTURE_CONTRACT;
     c.kernarg_bytes = 40;
-    try std.testing.expectError(HsacoError.KernargSizeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
+    try std.testing.expectError(HsacoError.KernargSizeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
 
     // VGPR mismatch.
     c = FIXTURE_CONTRACT;
     c.vgpr_count = 24;
-    try std.testing.expectError(HsacoError.VgprCountMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
+    try std.testing.expectError(HsacoError.VgprCountMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
 
     // Wave size mismatch.
     c = FIXTURE_CONTRACT;
     c.wave_size = 64;
-    try std.testing.expectError(HsacoError.WaveSizeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
+    try std.testing.expectError(HsacoError.WaveSizeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
 
-    // Every single FP mode bit mismatch (`round_mode_32`, `round_mode_16_64`, `denorm_mode_32`,
-    // `denorm_mode_16_64`, `ieee_mode`, `dx10_clamp`).
-    c = FIXTURE_CONTRACT;
-    c.fp_mode.round_mode_32 = 1;
-    try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
+    // Non-precise FP modes refused when `require_precise = true` (every rounding and denormal field).
+    inline for (.{
+        .{ .r32 = @as(u2, 1), .r16 = @as(u2, 0), .d32 = @as(u2, 3), .d16 = @as(u2, 3) },
+        .{ .r32 = @as(u2, 3), .r16 = @as(u2, 0), .d32 = @as(u2, 3), .d16 = @as(u2, 3) },
+        .{ .r32 = @as(u2, 0), .r16 = @as(u2, 2), .d32 = @as(u2, 3), .d16 = @as(u2, 3) },
+        .{ .r32 = @as(u2, 0), .r16 = @as(u2, 0), .d32 = @as(u2, 0), .d16 = @as(u2, 3) },
+        .{ .r32 = @as(u2, 0), .r16 = @as(u2, 0), .d32 = @as(u2, 1), .d16 = @as(u2, 3) },
+        .{ .r32 = @as(u2, 0), .r16 = @as(u2, 0), .d32 = @as(u2, 3), .d16 = @as(u2, 0) },
+        .{ .r32 = @as(u2, 0), .r16 = @as(u2, 0), .d32 = @as(u2, 3), .d16 = @as(u2, 2) },
+    }) |bad_fp| {
+        c = FIXTURE_CONTRACT;
+        c.fp_mode.round_mode_32 = bad_fp.r32;
+        c.fp_mode.round_mode_16_64 = bad_fp.r16;
+        c.fp_mode.denorm_mode_32 = bad_fp.d32;
+        c.fp_mode.denorm_mode_16_64 = bad_fp.d16;
+        try std.testing.expectError(HsacoError.NonPreciseFpMode, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
+        // Even with `require_precise = false`, differing from the binary `.kd` still fails FpModeMismatch.
+        try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, false, &.{}));
+    }
 
-    c = FIXTURE_CONTRACT;
-    c.fp_mode.round_mode_16_64 = 2;
-    try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
-
-    c = FIXTURE_CONTRACT;
-    c.fp_mode.denorm_mode_32 = 0;
-    try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
-
-    c = FIXTURE_CONTRACT;
-    c.fp_mode.denorm_mode_16_64 = 0;
-    try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
-
+    // `ieee_mode` and `dx10_clamp` bit mismatches fail `FpModeMismatch` even under `require_precise = true`.
     c = FIXTURE_CONTRACT;
     c.fp_mode.ieee_mode = true;
-    try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
+    try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
 
     c = FIXTURE_CONTRACT;
     c.fp_mode.dx10_clamp = true;
-    try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, &.{}));
+    try std.testing.expectError(HsacoError.FpModeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
 
     // Relocatable object passed where HSACO SharedObject is expected fails closed.
-    try std.testing.expectError(HsacoError.NotSharedObject, validateHsacoJson(a, FIXTURE_SMOKE_ET_REL_JSON, FIXTURE_CONTRACT, &.{}));
+    try std.testing.expectError(HsacoError.NotSharedObject, validateHsacoJson(a, FIXTURE_SMOKE_ET_REL_JSON, FIXTURE_CONTRACT, true, &.{}));
 
     // Duplicate extra entry and empty/truncated JSON fail closed.
     try std.testing.expectError(
         HsacoError.DuplicateEntrySymbol,
-        validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, FIXTURE_CONTRACT, &.{ "qs_common_smoke_bf16", "qs_common_smoke_bf16" }),
+        validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, FIXTURE_CONTRACT, true, &.{ "qs_common_smoke_bf16", "qs_common_smoke_bf16" }),
     );
-    try std.testing.expectError(HsacoError.EmptyInput, validateHsacoJson(a, "", FIXTURE_CONTRACT, &.{}));
-    try std.testing.expectError(HsacoError.MalformedJson, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON[0 .. FIXTURE_ASM_HSACO_JSON.len / 2], FIXTURE_CONTRACT, &.{}));
+    try std.testing.expectError(HsacoError.EmptyInput, validateHsacoJson(a, "", FIXTURE_CONTRACT, true, &.{}));
+    try std.testing.expectError(HsacoError.MalformedJson, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON[0 .. FIXTURE_ASM_HSACO_JSON.len / 2], FIXTURE_CONTRACT, true, &.{}));
     try std.testing.expectError(HsacoError.EmptyInput, validateRelocatableObjectJson(a, "", "gfx1151"));
     try std.testing.expectError(HsacoError.MalformedJson, validateRelocatableObjectJson(a, "[]", "gfx1151"));
 }
 
-test "hsaco_validator: parseFpModeSpec, parseAsmContractsAlloc, and verifyProvenanceTsv fail closed on malformed inputs" {
+test "hsaco_validator: parseFpModeSpec, parseAsmContractsAlloc, and lookupAsmContract fail closed on malformed inputs" {
     const a = std.testing.allocator;
     const fp = try parseFpModeSpec("r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0");
     try std.testing.expect(fp.eql(FIXTURE_CONTRACT.fp_mode));
+    try std.testing.expect(fp.isPreciseCompatible());
     try std.testing.expectError(HsacoError.MalformedFpModeSpec, parseFpModeSpec(""));
     try std.testing.expectError(HsacoError.MalformedFpModeSpec, parseFpModeSpec("r32=0,r16=0,d32=3,d16=3,ieee=0"));
     try std.testing.expectError(HsacoError.MalformedFpModeSpec, parseFpModeSpec("r32=0,r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0"));
@@ -1052,7 +1005,7 @@ test "hsaco_validator: parseFpModeSpec, parseAsmContractsAlloc, and verifyProven
     const tsv =
         "# comment\n" ++
         ASM_CONTRACTS_HEADER ++ "\n" ++
-        "kernels/gfx1151/qs_asm_fixture.s\tgfx1151\tqs_asm_fixture_noop\t4096\t32\t16\t16\t32\t64\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
+        "kernels/gfx1151/qs_asm_fixture.s\tgfx1151\tqs_asm_fixture_noop\t4096\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
     const rows = try parseAsmContractsAlloc(a, tsv);
     defer a.free(rows);
     try std.testing.expectEqual(@as(usize, 1), rows.len);
@@ -1060,26 +1013,74 @@ test "hsaco_validator: parseFpModeSpec, parseAsmContractsAlloc, and verifyProven
     try std.testing.expectEqual(@as(u32, 4096), rows[0].lds_bytes);
     try std.testing.expect(rows[0].fp_mode.eql(FIXTURE_CONTRACT.fp_mode));
 
-    // Duplicate rel_path fails closed.
-    const dup_tsv = tsv ++ "kernels/gfx1151/qs_asm_fixture.s\tgfx1151\tqs_asm_fixture_noop\t4096\t32\t16\t16\t32\t64\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
+    const found = try lookupAsmContract(a, tsv, "kernels/gfx1151/qs_asm_fixture.s");
+    try std.testing.expectEqualStrings("qs_asm_fixture_noop", found.entry);
+    try std.testing.expectError(HsacoError.ContractNotFound, lookupAsmContract(a, tsv, "kernels/gfx1151/missing.s"));
+
+    // Duplicate rel_path and unknown chip fail closed.
+    const dup_tsv = tsv ++ "kernels/gfx1151/qs_asm_fixture.s\tgfx1151\tqs_asm_fixture_noop\t4096\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
     try std.testing.expectError(HsacoError.DuplicateContractPath, parseAsmContractsAlloc(a, dup_tsv));
 
-    // Provenance verifier positive + tampered blob mutant.
-    const payload = "synthetic-asm-bytes\n";
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    const pin_sha = "0123456789abcdef0123456789abcdef01234567";
-    const prov = try std.fmt.allocPrint(
-        a,
-        "{s}\nkernels/gfx1151/a.s\torg/repo\t{s}\tsrc/a.s\tMIT\t{s}\n",
-        .{ PROVENANCE_HEADER, pin_sha, hex },
-    );
-    defer a.free(prov);
-    const blobs = [_]ProvenanceBlob{.{ .local_path = "kernels/gfx1151/a.s", .bytes = payload }};
-    const pins = [_]ProvenancePin{.{ .source_repo = "org/repo", .commit_sha = pin_sha }};
-    try verifyProvenanceTsv(&blobs, &pins, prov);
+    const bad_chip_tsv =
+        ASM_CONTRACTS_HEADER ++ "\n" ++
+        "kernels/gfx1201/a.s\tgfx1201\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
+    try std.testing.expectError(HsacoError.UnknownChip, parseAsmContractsAlloc(a, bad_chip_tsv));
+}
 
-    const bad_blobs = [_]ProvenanceBlob{.{ .local_path = "kernels/gfx1151/a.s", .bytes = "tampered-asm-bytes\n" }};
-    try std.testing.expectError(ProvenanceError.ProvenanceSha256Mismatch, verifyProvenanceTsv(&bad_blobs, &pins, prov));
+fn replaceFirstAlloc(allocator: std.mem.Allocator, haystack: []const u8, needle: []const u8, replacement: []const u8) ![]u8 {
+    const idx = std.mem.indexOf(u8, haystack, needle) orelse return error.TestNeedleNotFound;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, haystack[0..idx]);
+    try out.appendSlice(allocator, replacement);
+    try out.appendSlice(allocator, haystack[idx + needle.len ..]);
+    return out.toOwnedSlice(allocator);
+}
+
+test "hsaco_validator: NT_AMDGPU_METADATA cross-check passes on real C++ entry and kills per-field mutants" {
+    const a = std.testing.allocator;
+
+    // Validate the real Clang 19 C++ smoke kernel `qs_common_smoke_bf16` inside the combined HSACO
+    // (which carries an `NT_AMDGPU_METADATA` note describing it) against its exact `.kd` & metadata.
+    const smoke_contract: AsmKernelContract = .{
+        .rel_path = "kernels/gfx1151/qs_smoke_kernel.s",
+        .chip = "gfx1151",
+        .entry = "qs_common_smoke_bf16",
+        .lds_bytes = 256,
+        .kernarg_bytes = 304,
+        .vgpr_count = 12,
+        .wave_size = 32,
+        .fp_mode = .{
+            .round_mode_32 = 0,
+            .round_mode_16_64 = 0,
+            .denorm_mode_32 = 3,
+            .denorm_mode_16_64 = 3,
+            .ieee_mode = true,
+            .dx10_clamp = true,
+        },
+    };
+    const r = try validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, smoke_contract, true, &.{"qs_asm_fixture_noop"});
+    try std.testing.expectEqual(@as(usize, 1), r.metadata_note_count);
+    try std.testing.expect(r.metadata_matched_entry);
+    try std.testing.expectEqual(@as(u32, 16), r.kd.vgpr_count_hw);
+
+    // Mutate each of the 6 cross-checked YAML metadata fields one at a time + duplicate `.name`;
+    // every mutant must fail closed with `MetadataMismatch`.
+    const mutants = [_]struct { old: []const u8, new: []const u8 }{
+        .{ .old = ".symbol:         qs_common_smoke_bf16.kd", .new = ".symbol:         qs_common_smoke_bf16_wrong.kd" },
+        .{ .old = ".group_segment_fixed_size: 256", .new = ".group_segment_fixed_size: 512" },
+        .{ .old = ".private_segment_fixed_size: 0", .new = ".private_segment_fixed_size: 16" },
+        .{ .old = ".kernarg_segment_size: 304", .new = ".kernarg_segment_size: 312" },
+        .{ .old = ".wavefront_size: 32", .new = ".wavefront_size: 64" },
+        .{ .old = ".vgpr_count:     12", .new = ".vgpr_count:     13" },
+        .{ .old = ".name:           qs_common_smoke_identity_bf16", .new = ".name:           qs_common_smoke_bf16" },
+    };
+    for (mutants) |m| {
+        const mutated = try replaceFirstAlloc(a, FIXTURE_COMBINED_HSACO_JSON, m.old, m.new);
+        defer a.free(mutated);
+        try std.testing.expectError(
+            HsacoError.MetadataMismatch,
+            validateHsacoJson(a, mutated, smoke_contract, true, &.{"qs_asm_fixture_noop"}),
+        );
+    }
 }

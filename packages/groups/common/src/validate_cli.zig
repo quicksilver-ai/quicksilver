@@ -5,8 +5,10 @@
 //! Usage:
 //!   qs-kg-validate metallib <file> <entries_csv>
 //!   qs-kg-validate parse-verify   (reads raw 6-field TSV record from stdin, emits named key=value lines)
+//!   qs-kg-validate list-contracts (reads asm_contracts.tsv from stdin, validates all rows, prints rel_paths)
+//!   qs-kg-validate parse-contract <rel_path> (reads asm_contracts.tsv from stdin, emits named key=value lines)
 //!   qs-kg-validate relobj <chip>  (reads `llvm-readobj --elf-output-style=JSON --file-headers -` from stdin)
-//!   qs-kg-validate hsaco <entry> <chip> <lds_bytes> <kernarg_bytes> <vgpr_count> <sgpr_count> <wave_size> <fp_spec> [extra_entries_csv]
+//!   qs-kg-validate hsaco <entry> <chip> <lds_bytes> <kernarg_bytes> <vgpr_count> <wave_size> <math_mode> <fp_spec> [extra_entries_csv]
 //!                  (reads `llvm-readobj --elf-output-style=JSON --file-headers --symbols --sections --section-data --notes -` from stdin)
 
 const std = @import("std");
@@ -15,6 +17,7 @@ const validators = @import("validators.zig");
 const hsaco = @import("hsaco_validator.zig");
 
 const MAX_VERIFY_STDIN_BYTES: usize = 16 * 1024;
+const MAX_CONTRACTS_STDIN_BYTES: usize = 1024 * 1024;
 const MAX_READOBJ_STDIN_BYTES: usize = 32 * 1024 * 1024;
 
 fn usage() noreturn {
@@ -22,8 +25,10 @@ fn usage() noreturn {
         "usage:\n" ++
             "  qs-kg-validate metallib <file> <entries_csv>\n" ++
             "  qs-kg-validate parse-verify\n" ++
+            "  qs-kg-validate list-contracts\n" ++
+            "  qs-kg-validate parse-contract <rel_path>\n" ++
             "  qs-kg-validate relobj <chip>\n" ++
-            "  qs-kg-validate hsaco <entry> <chip> <lds_bytes> <kernarg_bytes> <vgpr_count> <sgpr_count> <wave_size> <fp_spec> [extra_entries_csv]\n",
+            "  qs-kg-validate hsaco <entry> <chip> <lds_bytes> <kernarg_bytes> <vgpr_count> <wave_size> <math_mode> <fp_spec> [extra_entries_csv]\n",
         .{},
     );
     std.process.exit(2);
@@ -88,6 +93,37 @@ pub fn main(init: std.process.Init) !void {
         try std.Io.File.stdout().writeStreamingAll(init.io, formatted);
         return;
     }
+    if (std.mem.eql(u8, mode, "list-contracts")) {
+        if (args.len != 2) usage();
+        const raw = readStdinBounded(allocator, init.io, MAX_CONTRACTS_STDIN_BYTES) catch |err| fail(mode, err);
+        defer allocator.free(raw);
+        const rows = hsaco.parseAsmContractsAlloc(allocator, raw) catch |err| fail(mode, err);
+        defer allocator.free(rows);
+        var out_buf: std.ArrayList(u8) = .empty;
+        defer out_buf.deinit(allocator);
+        for (rows) |r| {
+            try out_buf.appendSlice(allocator, r.rel_path);
+            try out_buf.append(allocator, '\n');
+        }
+        try std.Io.File.stdout().writeStreamingAll(init.io, out_buf.items);
+        return;
+    }
+    if (std.mem.eql(u8, mode, "parse-contract")) {
+        if (args.len != 3) usage();
+        const target_rel = args[2];
+        const raw = readStdinBounded(allocator, init.io, MAX_CONTRACTS_STDIN_BYTES) catch |err| fail(mode, err);
+        defer allocator.free(raw);
+        const c = hsaco.lookupAsmContract(allocator, raw, target_rel) catch |err| fail(mode, err);
+        var fp_buf: [64]u8 = undefined;
+        const formatted = try std.fmt.allocPrint(
+            allocator,
+            "chip={s}\nentry={s}\nlds_bytes={d}\nkernarg_bytes={d}\nvgpr_count={d}\nwave_size={d}\nfp_mode={s}\n",
+            .{ c.chip, c.entry, c.lds_bytes, c.kernarg_bytes, c.vgpr_count, c.wave_size, c.fp_mode.formatSpec(&fp_buf) },
+        );
+        defer allocator.free(formatted);
+        try std.Io.File.stdout().writeStreamingAll(init.io, formatted);
+        return;
+    }
     if (std.mem.eql(u8, mode, "relobj")) {
         if (args.len != 3) usage();
         const chip = args[2];
@@ -110,8 +146,14 @@ pub fn main(init: std.process.Init) !void {
         const lds_bytes = std.fmt.parseInt(u32, args[4], 10) catch fail(mode, hsaco.HsacoError.MalformedContract);
         const kernarg_bytes = std.fmt.parseInt(u32, args[5], 10) catch fail(mode, hsaco.HsacoError.MalformedContract);
         const vgpr_count = std.fmt.parseInt(u32, args[6], 10) catch fail(mode, hsaco.HsacoError.MalformedContract);
-        const sgpr_count = std.fmt.parseInt(u32, args[7], 10) catch fail(mode, hsaco.HsacoError.MalformedContract);
-        const wave_size = std.fmt.parseInt(u32, args[8], 10) catch fail(mode, hsaco.HsacoError.MalformedContract);
+        const wave_size = std.fmt.parseInt(u32, args[7], 10) catch fail(mode, hsaco.HsacoError.MalformedContract);
+        const math_mode_str = args[8];
+        const require_precise: bool = if (std.mem.eql(u8, math_mode_str, "precise"))
+            true
+        else if (std.mem.eql(u8, math_mode_str, "fast"))
+            false
+        else
+            fail(mode, hsaco.HsacoError.MalformedContract);
         const fp_mode = hsaco.parseFpModeSpec(args[9]) catch |err| fail(mode, err);
 
         var extra_buf: [hsaco.MAX_EXTRA_ENTRIES][]const u8 = undefined;
@@ -129,15 +171,13 @@ pub fn main(init: std.process.Init) !void {
             .lds_bytes = lds_bytes,
             .kernarg_bytes = kernarg_bytes,
             .vgpr_count = vgpr_count,
-            .sgpr_count = sgpr_count,
             .wave_size = wave_size,
-            .workgroup_x = 1,
             .fp_mode = fp_mode,
         };
-        const report = hsaco.validateHsacoJson(allocator, raw, contract, extras) catch |err| fail(mode, err);
+        const report = hsaco.validateHsacoJson(allocator, raw, contract, require_precise, extras) catch |err| fail(mode, err);
         const out_line = try std.fmt.allocPrint(
             allocator,
-            "[qs-kg-validate] status=parsed mode=hsaco entry={s} chip={s} flag={s} abi_version={d} fn_bytes={d} lds={d} kernarg={d} vgprs={d} wave={d} extras={d} notes={d}\n",
+            "[qs-kg-validate] status=parsed mode=hsaco entry={s} chip={s} flag={s} abi_version={d} fn_bytes={d} lds={d} kernarg={d} vgprs={d} wave={d} math_mode={s} extras={d} notes={d}\n",
             .{
                 report.entry,
                 chip,
@@ -148,6 +188,7 @@ pub fn main(init: std.process.Init) !void {
                 report.kd.kernarg_size,
                 report.kd.vgpr_count_hw,
                 if (report.kd.enable_wavefront_size32) @as(u32, 32) else @as(u32, 64),
+                math_mode_str,
                 report.extra_entries_verified,
                 report.metadata_note_count,
             },
@@ -474,7 +515,7 @@ test "validate_cli: relobj and hsaco stdin modes accept recorded 19.1.1 fixtures
         try std.testing.expect(std.mem.indexOf(u8, r_dyn.stderr, "NotRelocatableObject") != null);
     }
 
-    // 2. hsaco accepts combined asm+C++ fixture and rejects mutated FP mode.
+    // 2. hsaco accepts combined asm+C++ fixture and rejects mutated FP mode and non-precise denorm flush.
     {
         const r_ok = try runWithStdin(allocator, io, &.{
             cli_path,
@@ -484,8 +525,8 @@ test "validate_cli: relobj and hsaco stdin modes accept recorded 19.1.1 fixtures
             "4096",
             "32",
             "16",
-            "16",
             "32",
+            "precise",
             "r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0",
             "qs_common_smoke_bf16,qs_common_smoke_identity_bf16,qs_common_smoke_sync_u32",
         }, comb_json);
@@ -493,7 +534,7 @@ test "validate_cli: relobj and hsaco stdin modes accept recorded 19.1.1 fixtures
         defer allocator.free(r_ok.stderr);
         try std.testing.expectEqual(@as(u8, 0), r_ok.code);
         try std.testing.expect(std.mem.indexOf(u8, r_ok.stdout, "entry=qs_asm_fixture_noop") != null);
-        try std.testing.expect(std.mem.indexOf(u8, r_ok.stdout, "extras=3 notes=1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_ok.stdout, "math_mode=precise extras=3 notes=1") != null);
 
         const r_bad_fp = try runWithStdin(allocator, io, &.{
             cli_path,
@@ -503,13 +544,56 @@ test "validate_cli: relobj and hsaco stdin modes accept recorded 19.1.1 fixtures
             "4096",
             "32",
             "16",
-            "16",
             "32",
+            "precise",
             "r32=0,r16=0,d32=3,d16=3,ieee=1,dx10=0",
         }, comb_json);
         defer allocator.free(r_bad_fp.stdout);
         defer allocator.free(r_bad_fp.stderr);
         try std.testing.expectEqual(@as(u8, 1), r_bad_fp.code);
         try std.testing.expect(std.mem.indexOf(u8, r_bad_fp.stderr, "FpModeMismatch") != null);
+
+        const r_non_prec = try runWithStdin(allocator, io, &.{
+            cli_path,
+            "hsaco",
+            "qs_asm_fixture_noop",
+            "gfx1151",
+            "4096",
+            "32",
+            "16",
+            "32",
+            "precise",
+            "r32=0,r16=0,d32=0,d16=3,ieee=0,dx10=0",
+        }, comb_json);
+        defer allocator.free(r_non_prec.stdout);
+        defer allocator.free(r_non_prec.stderr);
+        try std.testing.expectEqual(@as(u8, 1), r_non_prec.code);
+        try std.testing.expect(std.mem.indexOf(u8, r_non_prec.stderr, "NonPreciseFpMode") != null);
+    }
+
+    // 3. Single-owner contract parser CLI (`list-contracts`, `parse-contract`).
+    {
+        const tsv = hsaco.ASM_CONTRACTS_HEADER ++ "\n" ++
+            "kernels/gfx1151/qs_asm_fixture.s\tgfx1151\tqs_asm_fixture_noop\t4096\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
+        const r_list = try runWithStdin(allocator, io, &.{ cli_path, "list-contracts" }, tsv);
+        defer allocator.free(r_list.stdout);
+        defer allocator.free(r_list.stderr);
+        try std.testing.expectEqual(@as(u8, 0), r_list.code);
+        try std.testing.expectEqualStrings("kernels/gfx1151/qs_asm_fixture.s\n", r_list.stdout);
+
+        const r_parse = try runWithStdin(allocator, io, &.{ cli_path, "parse-contract", "kernels/gfx1151/qs_asm_fixture.s" }, tsv);
+        defer allocator.free(r_parse.stdout);
+        defer allocator.free(r_parse.stderr);
+        try std.testing.expectEqual(@as(u8, 0), r_parse.code);
+        try std.testing.expectEqualStrings(
+            "chip=gfx1151\nentry=qs_asm_fixture_noop\nlds_bytes=4096\nkernarg_bytes=32\nvgpr_count=16\nwave_size=32\nfp_mode=r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
+            r_parse.stdout,
+        );
+
+        const r_miss = try runWithStdin(allocator, io, &.{ cli_path, "parse-contract", "kernels/gfx1151/missing.s" }, tsv);
+        defer allocator.free(r_miss.stdout);
+        defer allocator.free(r_miss.stderr);
+        try std.testing.expectEqual(@as(u8, 1), r_miss.code);
+        try std.testing.expect(std.mem.indexOf(u8, r_miss.stderr, "ContractNotFound") != null);
     }
 }
