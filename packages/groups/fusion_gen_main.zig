@@ -1140,3 +1140,64 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     try std.testing.expectEqual(@as(usize, 26), aot_nax_int8);
     try std.testing.expectEqual(ALL_PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
 }
+
+test "gen_main (#962): emitDeviceRootMsl failing allocator has no double-free or leak" {
+    const a = std.testing.allocator;
+    const graph = graphs.graph_smoke_map_identity;
+    const req_hdrs = try codegen.collectUniqueHeaders(a, graph.single);
+    defer a.free(req_hdrs);
+
+    const disk_units = try a.alloc(kg_common.PortableUnit, req_hdrs.len);
+    defer a.free(disk_units);
+    for (req_hdrs, 0..) |hdr, idx| {
+        disk_units[idx] = .{ .name = hdr, .source = "// stub\n" };
+    }
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, units: []const kg_common.PortableUnit, pre_reserve_mod: bool) !void {
+            var outputs: std.ArrayList(GeneratedFile) = .empty;
+            defer {
+                for (outputs.items) |f| {
+                    alloc.free(f.fname);
+                    alloc.free(f.data);
+                }
+                outputs.deinit(alloc);
+            }
+            var mod_entries: std.ArrayList(KernelModuleEntry) = .empty;
+            defer mod_entries.deinit(alloc);
+            var manifest_units: std.ArrayList(ManifestUnitEntry) = .empty;
+            defer manifest_units.deinit(alloc);
+            var manifest_headers: std.ArrayList(ManifestHeaderEntry) = .empty;
+            defer {
+                for (manifest_headers.items) |*mh| mh.deinit(alloc);
+                manifest_headers.deinit(alloc);
+            }
+
+            if (pre_reserve_mod) {
+                try outputs.ensureTotalCapacityPrecise(alloc, 1);
+                try mod_entries.ensureTotalCapacityPrecise(alloc, 1);
+            }
+
+            emitDeviceRootMsl(
+                alloc,
+                units,
+                &outputs,
+                &mod_entries,
+                &manifest_units,
+                &manifest_headers,
+                graph.single,
+                comptime graphBackendMask(graph),
+                .fast_lossless,
+                .metal,
+                .smoke,
+            ) catch |err| switch (err) {
+                // std.Io.Writer.Allocating maps allocator OOM to error.WriteFailed.
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            };
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ disk_units, false });
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ disk_units, true });
+}
