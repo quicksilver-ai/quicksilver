@@ -4585,9 +4585,11 @@ pub fn mlx_array_new_data(
     }
 
     // Route medium/large host-data copies (>= 64 KiB, e.g. dense model weights, scales, tables)
-    // to exact-sized unpooled buffers instead of `SlabPool` size classes to avoid 1.0x/1.5x slab
-    // rounding bloat (~13 GB on DeepSeek-V4.1) and avoid polluting the inference slab cache.
-    const box = (if (nb >= 64 * 1024)
+    // outside active capture/arena sessions to exact-sized unpooled buffers instead of `SlabPool`
+    // size classes to avoid 1.0x/1.5x slab rounding bloat and avoid polluting the inference slab
+    // cache. Inside an active session (`tls_session != null`), stay on `allocHostBox` so arena
+    // tensors and `capture_allocs` tracking remain intact.
+    const box = (if (tls_session == null and nb >= 64 * 1024)
         allocExactHostBox(dims[0..nd], dt)
     else
         allocHostBox(dims[0..nd], dt)) catch return .{ .ctx = null };
