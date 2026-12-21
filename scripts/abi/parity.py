@@ -103,6 +103,11 @@ FORMS = {
     'qmm': (2, (2, 2), None), 'gather_qmm': (2, (2, 2), None), 'dequantize': (1, (2, 2), None),
     'quantize_bits': (1, (2, 2), QUANT_BITS),
     'dequantize_bits': (1, (2, 2), tuple(q for q in QUANT_BITS if q % 10 == 0)),
+    'mxfp_quantize': (1, (2, 2), (0, 1, 2, 3, 4, 5)),
+    'mxfp_dequantize': (1, (2, 2), (0, 1, 2, 3, 4, 5, 6)),
+    'mxfp_qmm': (2, (2, 2), tuple(range(14))),
+    'mxfp_gather_qmm': (2, (2, 2), (0, 1, 2, 3)),
+    'mxfp_refusals': (1, (2, 2), None),
 }
 # make() builds host bits for these dtypes, so a dtype cell or an astype target is one of them.
 BUILT = [d for d in DTYPES if d not in ('float64', 'complex64')]

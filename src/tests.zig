@@ -7977,7 +7977,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
 
     // Single-owner table entry count holds regardless of -Dprecompile-metal.
-    try std.testing.expectEqual(@as(usize, 34), mu.expectedPrecompiledEntryCount());
+    try std.testing.expectEqual(@as(usize, 36), mu.expectedPrecompiledEntryCount());
 
     // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
     if (qs.backend.metal.precompiledMetallibBytes(mu.units[0].name) != null) {

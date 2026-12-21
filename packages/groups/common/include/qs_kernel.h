@@ -1091,6 +1091,36 @@ QS_FUNC QS_FORCEINLINE float qs_fmt_fp8_e4m3_to_f32(qs_u8 bits) {
     return qs_bits_to_f32(sign | ((exp + 120u) << 23u) | (mant << 20u));
 }
 
+// Single-owner OCP FP8 E4M3FN encode: exact RNE, finite saturation at 448.0 (no Inf),
+// subnormals exact, sign of -0 preserved.
+QS_FUNC QS_FORCEINLINE qs_u8 qs_fmt_f32_to_fp8_e4m3(float x) {
+    const qs_u32 bits = qs_f32_to_bits(x);
+    const qs_u32 sign = (bits >> 24u) & 0x80u;
+    const qs_u32 mag = bits & 0x7FFFFFFFu;
+    if (mag > 0x7F800000u) return (qs_u8)(sign | 0x7Fu); // NaN
+    if (mag >= 0x43E00000u) return (qs_u8)(sign | 0x7Eu); // saturate >= 448.0 (incl. Inf)
+    if (mag < 0x3C800000u) {
+        return (qs_u8)(sign | (qs_u32)qs_rint_rne(qs_fabs(x) * 512.0f));
+    }
+    const qs_u32 rounded = (mag + 0x7FFFFu + ((mag >> 20u) & 1u)) >> 20u;
+    return (qs_u8)(sign | (rounded - 960u));
+}
+
+#if defined(__METAL_VERSION__)
+// Metal pairwise OCP FP8 E4M3FN decode from bits [7:0] and [23:16] of `w`, each scaled by 2^-8.
+QS_FUNC QS_FORCEINLINE half2 qs_fmt_fp8_e4m3x2_to_half2_x2m8(qs_u32 w) {
+    const qs_u32 v = w & 0x007F007Fu;
+    return as_type<half2>((v << 7) | (((v + 0x00010001u) & 0x00800080u) << 7) | ((w & 0x00800080u) << 8));
+}
+
+// Metal 4-lane OCP FP8 E4M3FN decode from little-endian uint32 `w` into float4.
+QS_FUNC QS_FORCEINLINE float4 qs_fmt_fp8_e4m3x4_to_f32x4(qs_u32 w) {
+    const half2 p02 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w);
+    const half2 p13 = qs_fmt_fp8_e4m3x2_to_half2_x2m8(w >> 8);
+    return float4(float(p02.x), float(p13.x), float(p02.y), float(p13.y)) * 256.0f;
+}
+#endif
+
 // Single-owner GGUF Q4_0 (18-byte block: f16 d + 16B split-half nibbles) decode primitives.
 struct QsGgufQ40Pair {
     float lo;
