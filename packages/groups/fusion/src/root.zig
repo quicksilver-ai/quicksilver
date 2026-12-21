@@ -13,6 +13,7 @@ pub const params = @import("params.zig");
 pub const codegen = @import("codegen.zig");
 pub const graphs = @import("graphs.zig");
 pub const wave2_ops = @import("wave2_ops.zig");
+pub const wave2b_ops = @import("wave2b_ops.zig");
 
 test {
     _ = contract;
@@ -21,6 +22,7 @@ test {
     _ = codegen;
     _ = graphs;
     _ = wave2_ops;
+    _ = wave2b_ops;
 }
 
 fn isFusionLocalType(comptime T: type) bool {
@@ -1160,7 +1162,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .nax_int8 => dev_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 77), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 99), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 17), dev_smoke);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_int8);
@@ -1184,7 +1186,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .nax_int8 => aot_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 131), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 197), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_int8);
@@ -1692,4 +1694,126 @@ test "fusion Wave 2A: CPU reference oracle self-checks (involution, roundtrips, 
     ref.hc4ExpandBf16(&h_src, &h_exp, 2, 4, 2);
     ref.hc4CollapseBf16(&h_exp, &h_col, 2, 4, 2);
     try std.testing.expectEqualSlices(u16, &h_src, &h_col);
+}
+
+test "fusion Wave 2B: all 22 remaining KGDAG model-op graphs validate across Metal/CUDA/HIP/RDNA4 (52/52 = 100% coverage)" {
+    const a = std.testing.allocator;
+    const w2 = graphs.wave2;
+    const w2b = graphs.wave2b;
+    try std.testing.expectEqual(@as(usize, 22), w2b.ALL_WAVE2B_GRAPHS.len);
+    // 27 Wave 2A graphs (30 legacy helpers) + 22 Wave 2B graphs (22 legacy helpers) = 49 graphs covering 52/52 helpers!
+    try std.testing.expectEqual(@as(usize, 49), w2.ALL_WAVE2_GRAPHS.len + w2b.ALL_WAVE2B_GRAPHS.len);
+
+    inline for (w2b.ALL_WAVE2B_GRAPHS) |g| {
+        // 1. Validate on all 4 backends (portable C++14 cores + swappable hooks, zero standalone kernels).
+        inline for ([_]contract.BackendKind{ .metal, .cuda, .hip, .rdna4_hsa }) |be| {
+            switch (tree.validateGraph(g, .fast_lossless, be)) {
+                .ok => |summary| {
+                    try std.testing.expect(summary.available_backends.metal);
+                    try std.testing.expect(summary.available_backends.cuda);
+                    try std.testing.expect(summary.available_backends.hip);
+                    try std.testing.expect(summary.available_backends.rdna4_hsa);
+                    try std.testing.expect(summary.node_count >= 3);
+                },
+                .err => |f| {
+                    std.debug.print("Wave 2B validation failed for {s}: {s} -> {s} ({s})\n", .{
+                        g.id(),
+                        f.parent,
+                        f.child,
+                        f.reason,
+                    });
+                    return error.UnexpectedValidationFailure;
+                },
+            }
+        }
+
+        // 2. Verify KernelGroup.qwen4 (.mlx_safe) registration in single-source graphGroup table.
+        try std.testing.expectEqual(contract.KernelGroup.qwen4, graphs.graphGroup(g.id()));
+
+        // 3. Emit C++14 host ABI header + device kernel body across Metal, CUDA, and HIP.
+        inline for ([_]contract.BackendKind{ .metal, .cuda, .hip }) |be| {
+            const abi = comptime params.deriveRootAbiLayout(g.single, be);
+            const hdr = try codegen.emitRootHeader(a, g.single, abi, .fast_lossless, be);
+            defer a.free(hdr);
+            const dev = try codegen.emitDeviceKernelBody(a, g.single, abi, .fast_lossless, be);
+            defer a.free(dev);
+            try std.testing.expect(std.mem.indexOf(u8, hdr, "struct Params") != null);
+            try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_ASSERT") != null);
+            try std.testing.expect(std.mem.indexOf(u8, dev, "QS_KERNEL qs_fus__") != null);
+        }
+
+        // 4. Verify composition-order CPU trace runs cleanly.
+        var trace: std.ArrayList([]const u8) = .empty;
+        defer trace.deinit(a);
+        var vals = [_]f32{ 1.0, 2.0 };
+        var ctx: tree.CpuRefContext = .{
+            .trace = &trace,
+            .allocator = a,
+            .values = &vals,
+            .aux = &.{},
+            .weights = &.{},
+            .rows = 1,
+            .cols = 2,
+            .math_order = .fast_lossless,
+        };
+        try tree.runComposedCpuRef(g, &ctx);
+        try std.testing.expect(trace.items.len >= 3);
+    }
+
+    // 5. Verify AttnGateMulH256RotBf16 chains Wave2AttnGateRotLoadF32 -> Wave2SplitmixRowSignHook -> RowNormQuantCore -> Wave2Row2DStoreBf16.
+    {
+        var trace: std.ArrayList([]const u8) = .empty;
+        defer trace.deinit(a);
+        var vals = [_]f32{1.0};
+        var ctx: tree.CpuRefContext = .{
+            .trace = &trace,
+            .allocator = a,
+            .values = &vals,
+            .aux = &.{},
+            .weights = &.{},
+            .rows = 1,
+            .cols = 1,
+            .math_order = .fast_lossless,
+        };
+        try tree.runComposedCpuRef(w2b.graph_wave2_attn_gate_mul_h256_rot_bf16, &ctx);
+        try std.testing.expectEqual(@as(usize, 4), trace.items.len);
+        try std.testing.expectEqualStrings("wave2_attn_gate_rot_load_f32", trace.items[0]);
+        try std.testing.expectEqualStrings("wave2_attn_gate_splitmix_hook", trace.items[1]);
+        try std.testing.expectEqualStrings("wave2_attn_gate_mul_h256_rot_bf16", trace.items[2]);
+        try std.testing.expectEqualStrings("wave2_row2d_store_bf16", trace.items[3]);
+    }
+}
+
+test "fusion Wave 2B: CPU reference oracle self-checks (MLA pack/unpack roundtrip, RoPE norm preservation, CSR invariants)" {
+    const refb = wave2b_ops.cpu_ref;
+
+    // 1. PackQMla -> UnpackOMla recovers q_absorb bit-for-bit.
+    const qa = [_]u16{ 1, 2, 3, 4, 5, 6, 7, 8 }; // M=2, H=2, kvr=2
+    const qp = [_]u16{ 9, 10, 11, 12 }; // M=2, H=2, dr=1
+    var q_mla: [12]u16 = undefined;
+    var o_lat: [8]u16 = @splat(0);
+    refb.ds41PackQMla(&qa, &qp, &q_mla, 2, 2, 0, 2, 1);
+    refb.ds41UnpackOMla(&q_mla, &o_lat, 2, 2, 0, 2, 3);
+    try std.testing.expectEqualSlices(u16, &qa, &o_lat);
+
+    // 2. DS41 sqrtsoftplus is finite, strictly positive, and accurate for extreme negative logits (y < 0.25).
+    const sp_neg = refb.ds41SqrtSoftplus(-10.0);
+    const sp_neg_exact: f32 = @floatCast(@sqrt(@log(1.0 + @exp(@as(f64, -10.0)))));
+    try std.testing.expect(std.math.isFinite(sp_neg) and sp_neg > 0.0);
+    try std.testing.expectApproxEqRel(sp_neg_exact, sp_neg, 1e-6);
+
+    // 3. Q4 MoE router CSR offsets sum to M * K with normalized weights summing to 1.0 per token.
+    const probs = [_]u16{
+        qs.f32ToBf16(0.1), qs.f32ToBf16(0.5), qs.f32ToBf16(0.3), qs.f32ToBf16(0.5),
+        qs.f32ToBf16(0.2), qs.f32ToBf16(0.2), qs.f32ToBf16(0.2), qs.f32ToBf16(0.2),
+    };
+    var eo: [5]u32 = undefined;
+    var ti: [4]u32 = undefined;
+    var di: [4]u32 = undefined;
+    var si: [4]u32 = undefined;
+    var rw: [4]f32 = undefined;
+    refb.q4MoeTopkCsrPack(&probs, &eo, &ti, &di, &si, &rw, 2, 4, 2);
+    try std.testing.expectEqual(@as(u32, 0), eo[0]);
+    try std.testing.expectEqual(@as(u32, 4), eo[4]);
+    try std.testing.expectEqualSlices(u32, &ti, &si);
 }

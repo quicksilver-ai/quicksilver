@@ -191,4 +191,82 @@ struct Wave2HcWriteLoadF32 {
     }
 };
 
+// ── Wave 2B Family 4 Strided Split / MLA Pack-Unpack Hooks ──
+
+struct Wave2SplitKvLoadBf16 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u64 row_base = (qs_u64)ctx.row_idx * (qs_u64)ctx.qs__op_in_stride;
+        if (ctx.col_idx < ctx.qs__op_src_kvr) {
+            return ctx.qs__op_kv_a[row_base + (qs_u64)ctx.col_idx];
+        }
+        return ctx.qs__op_kv_a[row_base + (qs_u64)ctx.qs__op_pe_off + (qs_u64)(ctx.col_idx - ctx.qs__op_src_kvr)];
+    }
+};
+
+struct Wave2SplitKvTeeStoreBf16 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        if (ctx.col_idx < ctx.qs__op_dst_kvr) {
+            ctx.qs__op_c_kv_raw[(qs_u64)ctx.row_idx * (qs_u64)ctx.qs__op_dst_kvr + (qs_u64)ctx.col_idx] = v;
+        } else {
+            ctx.qs__op_k_pe_raw[(qs_u64)ctx.row_idx * (qs_u64)ctx.qs__op_dst_dr + (qs_u64)(ctx.col_idx - ctx.qs__op_dst_kvr)] = v;
+        }
+        return v;
+    }
+};
+
+struct Wave2PackQMlaLoadBf16 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u32 h = ctx.row_idx;
+        const qs_u32 r = ctx.head_idx;
+        const qs_u32 m = ctx.qs__op_src_row_off + r;
+        const qs_u64 mh = (qs_u64)m * (qs_u64)ctx.batch_idx + (qs_u64)h;
+        if (ctx.col_idx < ctx.qs__op_kvr) {
+            return ctx.qs__op_q_absorb[mh * (qs_u64)ctx.qs__op_kvr + (qs_u64)ctx.col_idx];
+        }
+        return ctx.qs__op_q_pe[mh * (qs_u64)ctx.qs__op_dr + (qs_u64)(ctx.col_idx - ctx.qs__op_kvr)];
+    }
+};
+
+struct Wave2PackKvMlaLoadBf16 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        if (ctx.col_idx < ctx.qs__op_kvr) {
+            return ctx.qs__op_src_kv[(qs_u64)ctx.row_idx * (qs_u64)ctx.qs__op_kvr + (qs_u64)ctx.col_idx];
+        }
+        return ctx.qs__op_src_pe[(qs_u64)ctx.row_idx * (qs_u64)ctx.qs__op_dr + (qs_u64)(ctx.col_idx - ctx.qs__op_kvr)];
+    }
+};
+
+struct Wave2PackKvMlaTeeStoreBf16 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_k_mla[ctx.k_idx] = v;
+        qs_bf16 zero_bf;
+        zero_bf.bits = 0u;
+        ctx.qs__op_v_mla[ctx.k_idx] = (ctx.col_idx < ctx.qs__op_v_kvr) ? v : zero_bf;
+        return v;
+    }
+};
+
+struct Wave2UnpackOMlaLoadBf16 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u64 off = ((qs_u64)ctx.row_idx * (qs_u64)ctx.group_idx + (qs_u64)ctx.head_idx) * (qs_u64)ctx.qs__op_dk_mla + (qs_u64)ctx.col_idx;
+        return ctx.qs__op_o_mla[off];
+    }
+};
+
+struct Wave2UnpackOMlaStoreBf16 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        const qs_u32 m = ctx.qs__op_dst_row_off + ctx.head_idx;
+        const qs_u64 off = ((qs_u64)m * (qs_u64)ctx.batch_idx + (qs_u64)ctx.row_idx) * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx;
+        ctx.qs__op_o_lat[off] = v;
+        return v;
+    }
+};
+
 } // namespace qs_hooks

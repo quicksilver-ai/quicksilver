@@ -24,4 +24,8 @@ pub const KERNEL_UNITS = [_][]const u8{
     "wave2_elem_hooks.qkh.hpp",
     "wave2_strided_layout_core.qkh.hpp",
     "wave2_row_norm_quant_core.qkh.hpp",
+    "wave2_rope_split_core.qkh.hpp",
+    "wave2_moe_router_scatter_core.qkh.hpp",
+    "wave2_seq_pool_conv_attn_core.qkh.hpp",
+    "wave2_table_lookup_gate_core.qkh.hpp",
 };

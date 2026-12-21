@@ -21,6 +21,7 @@ comptime {
     _ = @import("gpu_tests/fusion_nax_int8.zig");
     _ = @import("gpu_tests/fusion_x.zig");
     _ = @import("gpu_tests/fusion_wave2.zig");
+    _ = @import("gpu_tests/fusion_wave2b.zig");
     _ = @import("gpu_tests/attn.zig");
     _ = @import("gpu_tests/codec_edge_red.zig");
     _ = @import("gpu_tests/owners.zig");
