@@ -661,6 +661,18 @@ fn emitDeviceHorizontalMsl(
     });
 }
 
+fn appendMetalUnitsOutput(
+    allocator: std.mem.Allocator,
+    outputs: *std.ArrayList(GeneratedFile),
+    mod_entries: []const KernelModuleEntry,
+) !void {
+    const metal_units_src = try emitFusionMetalUnitsModule(allocator, mod_entries);
+    errdefer allocator.free(metal_units_src);
+    const metal_units_fname = try allocator.dupe(u8, "fusion_metal_units.zig");
+    errdefer allocator.free(metal_units_fname);
+    try outputs.append(allocator, .{ .fname = metal_units_fname, .data = metal_units_src });
+}
+
 fn emitDeviceMslBundle(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -714,11 +726,7 @@ fn emitDeviceMslBundle(
         }
     }
 
-    const metal_units_src = try emitFusionMetalUnitsModule(allocator, mod_entries.items);
-    errdefer allocator.free(metal_units_src);
-    const metal_units_fname = try allocator.dupe(u8, "fusion_metal_units.zig");
-    errdefer allocator.free(metal_units_fname);
-    try outputs.append(allocator, .{ .fname = metal_units_fname, .data = metal_units_src });
+    try appendMetalUnitsOutput(allocator, &outputs, mod_entries.items);
 
     const zig_mod_src = try emitFusionKernelsModule(allocator, mod_entries.items);
     defer allocator.free(zig_mod_src);
@@ -1285,4 +1293,122 @@ test "gen_main (#962): emitDeviceHorizontalMsl failing allocator has no double-f
 
     try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ disk_units, false });
     try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ disk_units, true });
+}
+
+test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-free or leak" {
+    @setEvalBranchQuota(400_000);
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    var seen_names: std.ArrayList([]const u8) = .empty;
+    defer seen_names.deinit(a);
+    var stub_paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (stub_paths.items) |p| a.free(p);
+        stub_paths.deinit(a);
+    }
+
+    const addHeader = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            io_ctx: std.Io,
+            dir: std.Io.Dir,
+            base_abs: []const u8,
+            seen: *std.ArrayList([]const u8),
+            paths: *std.ArrayList([]u8),
+            hdr: []const u8,
+        ) !void {
+            for (seen.items) |prev| {
+                if (std.mem.eql(u8, prev, hdr)) return;
+            }
+            try seen.append(alloc, hdr);
+            const slash = std.mem.indexOfScalar(u8, hdr, '/') orelse return error.InvalidHeaderName;
+            const pkg = hdr[0..slash];
+            const fname = hdr[slash + 1 ..];
+            const rel_dir = try std.fmt.allocPrint(alloc, "packages/groups/{s}/kernels", .{pkg});
+            defer alloc.free(rel_dir);
+            try dir.createDirPath(io_ctx, rel_dir);
+            const rel_file = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ rel_dir, fname });
+            defer alloc.free(rel_file);
+            try dir.writeFile(io_ctx, .{ .sub_path = rel_file, .data = "// stub\n" });
+            const abs_file = try std.fs.path.join(alloc, &.{ base_abs, rel_file });
+            errdefer alloc.free(abs_file);
+            try paths.append(alloc, abs_file);
+        }
+    }.run;
+
+    inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
+        switch (entry.graph) {
+            .single => |root| {
+                const hdrs = try codegen.collectUniqueHeaders(a, root);
+                defer a.free(hdrs);
+                for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+            },
+            .two_stage => |ts| {
+                const h1 = try codegen.collectUniqueHeaders(a, ts.stage1);
+                defer a.free(h1);
+                for (h1) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+                const h2 = try codegen.collectUniqueHeaders(a, ts.stage2);
+                defer a.free(h2);
+                for (h2) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+            },
+            .horizontal => |h| {
+                const hh = try codegen.collectUniqueHeadersForHorizontal(a, h);
+                defer a.free(hh);
+                for (hh) |hdr| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, hdr);
+            },
+        }
+    }
+
+    // Create a regular file at `not_a_dir` so createDirPath fails after metal_units_* are appended to outputs.
+    try tmp.dir.writeFile(io, .{ .sub_path = "not_a_dir", .data = "blocker\n" });
+    const bad_out_dir = try std.fs.path.join(a, &.{ tmp_abs, "not_a_dir", "out_dev" });
+    defer a.free(bad_out_dir);
+
+    try std.testing.expectError(
+        error.NotDir,
+        emitDeviceMslBundle(a, io, bad_out_dir, stub_paths.items),
+    );
+}
+
+test "gen_main (#962): appendMetalUnitsOutput failing allocator has no double-free or leak" {
+    const a = std.testing.allocator;
+    const mod_entries = [_]KernelModuleEntry{
+        .{
+            .rid = "synthetic",
+            .be_name = "metal",
+            .flat_fname = "synthetic_metal.metal",
+            .math_order = .fast_lossless,
+            .group = .smoke,
+            .has_params = false,
+            .is_metal4 = false,
+        },
+    };
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, mods: []const KernelModuleEntry) !void {
+            var outputs: std.ArrayList(GeneratedFile) = .empty;
+            defer {
+                for (outputs.items) |f| {
+                    alloc.free(f.fname);
+                    alloc.free(f.data);
+                }
+                outputs.deinit(alloc);
+            }
+            appendMetalUnitsOutput(alloc, &outputs, mods) catch |err| switch (err) {
+                // std.Io.Writer.Allocating maps allocator OOM to error.WriteFailed.
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            };
+            try std.testing.expectEqual(@as(usize, 1), outputs.items.len);
+            try std.testing.expectEqualStrings("fusion_metal_units.zig", outputs.items[0].fname);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{&mod_entries});
 }

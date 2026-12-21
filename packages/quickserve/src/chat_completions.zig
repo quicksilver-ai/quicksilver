@@ -324,6 +324,7 @@ pub fn handleChatCompletions(
     body: []const u8,
     defaults: openai.SamplingDefaults,
     tracker: ?openai.InflightTracker,
+    diag_ctx: openai.DiagContext,
 ) void {
     const parsed_res = parseChatRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
         openai.respondError(req, arena, .{
@@ -442,6 +443,9 @@ pub fn handleChatCompletions(
     };
 
     const req_logprobs: u8 = if (chat_req.logprobs) @max(chat_req.top_logprobs, 1) else 0;
+    var req_diag = diag_ctx;
+    req_diag.route = .chat;
+    req_diag.stream = chat_req.stream;
     var gen = switch (openai.ActiveGeneration.start(
         io,
         gpa,
@@ -451,6 +455,7 @@ pub fn handleChatCompletions(
         max_tokens,
         chat_req.sampling,
         req_logprobs,
+        req_diag,
     )) {
         .ok => |g| g,
         .err => |e| {
@@ -489,12 +494,24 @@ pub fn handleChatCompletions(
         };
         const summary = openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, emitter) catch return;
 
-        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, summary.finish_reason) catch return;
+        writeChatSseChunk(arena, &bw, tok, chat_id, created, chat_req.model, null, null, null, summary.finish_reason) catch {
+            gen.finish = .disconnected;
+            return;
+        };
         if (chat_req.include_usage) {
-            writeChatUsageSseChunk(&bw, chat_id, created, chat_req.model, summary.prompt_tokens, summary.completion_tokens) catch return;
+            writeChatUsageSseChunk(&bw, chat_id, created, chat_req.model, summary.prompt_tokens, summary.completion_tokens) catch {
+                gen.finish = .disconnected;
+                return;
+            };
         }
-        bw.writer.writeAll("data: [DONE]\n\n") catch return;
-        bw.end() catch return;
+        bw.writer.writeAll("data: [DONE]\n\n") catch {
+            gen.finish = .disconnected;
+            return;
+        };
+        bw.end() catch {
+            gen.finish = .disconnected;
+            return;
+        };
         return;
     }
 

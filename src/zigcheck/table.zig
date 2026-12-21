@@ -2154,6 +2154,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited entry source",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/diag.zig", .decl = "hashBinaryFileSha256Hex" },
+                .name = "typed",
+                .count = 1,
+                .reason = "stream-hash engine shared library or qsrv binary for startup diagnostic report",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Tokenizer.openModelDir" },
                 .name = "typed",
                 .count = 1,
@@ -3306,6 +3313,13 @@ pub const rows = [_]Row{
                 .remover = "none: build.zig build graph",
             },
             .{
+                .site = .{ .path = "packages/quickserve/src/diag.zig", .decl = "readFootprint" },
+                .name = "std.c.getpid",
+                .count = 1,
+                .reason = "macOS proc_pid_rusage(getpid(), RUSAGE_INFO_V4) physical footprint reader (Q3)",
+                .remover = "none: OS process footprint telemetry",
+            },
+            .{
                 .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer" },
                 .name = "std.Io.net.Server",
                 .count = 1,
@@ -3572,6 +3586,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "macOS hardware capability sysctl query",
                 .remover = "none: non-filesystem sysctl probe",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/diag.zig", .decl = "proc_pid_rusage" },
+                .name = "proc_pid_rusage",
+                .count = 1,
+                .reason = "macOS process physical memory footprint (RUSAGE_INFO_V4) for qsrv diagnostics",
+                .remover = "none: non-filesystem macOS process rusage query",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "rename" },
@@ -8154,13 +8175,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "records missing locked package in preflight mismatch list and continues checking remaining entries",
                 .remover = "none: aggregate preflight checker",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptImpl" },
-                .name = "catch",
-                .count = 1,
-                .reason = "optional active runtime directory lookup returns null when no runtime is pinned",
-                .remover = "optional-read follow-up: audit runtime active dir lookup",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/runner.zig", .decl = "runScriptImpl" },

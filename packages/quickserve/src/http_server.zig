@@ -12,6 +12,7 @@
 const std = @import("std");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
+const diag = @import("diag.zig");
 const tokenizer = @import("tokenizer.zig");
 const openai = @import("openai.zig");
 const chat_completions = @import("chat_completions.zig");
@@ -30,6 +31,9 @@ pub const ServerConfig = struct {
     api_key: ?[]const u8 = null,
     sampling_defaults: openai.SamplingDefaults = .{},
     chat_template: tokenizer.TemplateStatus = .unavailable,
+    diag_clock: diag.Clock = diag.Clock.monotonic(),
+    diag_footprint: diag.FootprintReader = diag.FootprintReader.system(),
+    diag_sink: ?*diag.LogSink = null,
 };
 
 const InflightEntry = struct {
@@ -43,6 +47,7 @@ pub const HttpServer = struct {
     host: *engine_host.EngineHost,
     tok: *const tokenizer.Tokenizer,
     config: ServerConfig,
+    default_diag_sink: diag.LogSink = diag.LogSink.stderr(),
     listener: std.Io.net.Server,
     bound_port: u16,
 
@@ -256,6 +261,7 @@ pub const HttpServer = struct {
     }
 
     fn handleRequest(self: *HttpServer, req: *std.http.Server.Request) void {
+        const t_start_ns = self.config.diag_clock.nowNs(self.io);
         var arena_impl = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
@@ -368,6 +374,13 @@ pub const HttpServer = struct {
             return;
         }
 
+        const diag_ctx: openai.DiagContext = .{
+            .t_start_ns = t_start_ns,
+            .clock = self.config.diag_clock,
+            .footprint = self.config.diag_footprint,
+            .sink = self.config.diag_sink orelse &self.default_diag_sink,
+        };
+
         // POST /v1/completions
         if (std.mem.eql(u8, path, "/v1/completions")) {
             if (method != .POST) {
@@ -379,7 +392,7 @@ pub const HttpServer = struct {
                 return;
             }
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
-            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker());
+            openai.handleCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker(), diag_ctx);
             return;
         }
 
@@ -415,7 +428,7 @@ pub const HttpServer = struct {
                 },
             };
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
-            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker());
+            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker(), diag_ctx);
             return;
         }
 

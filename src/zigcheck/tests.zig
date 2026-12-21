@@ -3366,12 +3366,12 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369) + 6 production raw path-op FS-N entries (#909).
     try std.testing.expectEqual(@as(usize, 12), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (38 allow rows after plugin_boundary consolidation, 12 follow-up #909 rows, 2 owner rows).
+    // FS-N5 whole-repo extern gate invariants (39 allow rows after plugin_boundary consolidation + diag proc_pid_rusage, 12 follow-up #909 rows, 2 owner rows).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 2), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 38), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 39), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);

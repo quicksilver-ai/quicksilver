@@ -329,6 +329,10 @@ if [ "$cur" != "$QUICKPACK_HOME/toolchains/quicksilver/2.0" ]; then
     note_fail "Rt08" "active runtime switched to $cur"
 fi
 
+# Clean up the unmarked Rt07/Rt08 fixture so later `qpk run`/`qpk serve` checks do not see an invalid `current` slot.
+rm -f "$QUICKPACK_HOME/current"
+rm -rf "$QUICKPACK_HOME/toolchains"
+
 # Rt10: runtime approve extra positional
 expect_refused "Rt10" "2.0" "$qpk" runtime approve 1.0 2.0 --commit 0000000000000000000000000000000000000001 || true
 

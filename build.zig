@@ -107,6 +107,7 @@ const CoreModules = struct {
     qs_aot_exe: ?*std.Build.Step.Compile,
     qs_aot_modules: []const *std.Build.Module,
     precompile_step: ?*std.Build.Step,
+    precompile_out_dir: ?std.Build.LazyPath,
     precompile_base_record: ?std.Build.LazyPath,
     precompile_probe_record: ?std.Build.LazyPath,
     qs_metal_c: *std.Build.Module,
@@ -451,6 +452,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     } else null;
 
     var precompile_step_opt: ?*std.Build.Step = null;
+    var precompile_out_dir_opt: ?std.Build.LazyPath = null;
     var precompile_base_record_opt: ?std.Build.LazyPath = null;
     var precompile_probe_record_opt: ?std.Build.LazyPath = null;
     const precompiled_mod = if (opts.shared_precompiled) |shared| shared else if (want_precompile) blk: {
@@ -488,6 +490,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         run_aot.addArg("--probe-file");
         run_aot.addFileArg(probe_record);
         precompile_step_opt = &run_aot.step;
+        precompile_out_dir_opt = out_dir;
         break :blk b.createModule(.{
             .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
             .target = opts.target,
@@ -657,6 +660,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .qs_aot_exe = qs_aot_exe_opt,
         .qs_aot_modules = qs_aot_modules,
         .precompile_step = precompile_step_opt,
+        .precompile_out_dir = precompile_out_dir_opt,
         .precompile_base_record = precompile_base_record_opt,
         .precompile_probe_record = precompile_probe_record_opt,
         .qs_metal_c = qs_metal_c_mod,
@@ -2995,6 +2999,14 @@ pub fn build(b: *std.Build) void {
     if (core.precompile_step) |ps| {
         precompile_metallibs_step.dependOn(ps);
     }
+    if (core.precompile_out_dir) |pod| {
+        const install_precompiled = b.addInstallDirectory(.{
+            .source_dir = pod,
+            .install_dir = .prefix,
+            .install_subdir = "precompiled_metallibs",
+        });
+        precompile_metallibs_step.dependOn(&install_precompiled.step);
+    }
 
     // Composable Apple Metal 4.0 NAX INT8 MatmulCore, MoE, GEMV, loaders, scale folds, and epilogues.
     const kg_nax_int8_mod = b.addModule("quickgroup_nax_int8", .{
@@ -3145,26 +3157,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         });
-    } else blk: {
-        const wf = b.addWriteFiles();
-        const stub = wf.add("precompiled_metallibs.zig",
-            \\pub const Entry = struct {
-            \\    name: []const u8,
-            \\    source_sha256: [32]u8,
-            \\    lang_ver: u32,
-            \\    math_mode: c_int,
-            \\    metallib: []const u8,
-            \\};
-            \\pub const precompile_enabled: bool = false;
-            \\pub const entries: []const Entry = &.{};
-            \\
-        );
-        break :blk b.createModule(.{
-            .root_source_file = stub,
-            .target = target,
-            .optimize = optimize,
-        });
-    };
+    } else core.precompiled_metallibs; // same empty stub; a second byte-identical copy is one file in two modules
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{

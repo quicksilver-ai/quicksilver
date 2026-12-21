@@ -385,12 +385,14 @@ pub fn main(init: std.process.Init) !void {
                 .served_model_name = parsed.served_model_name,
             };
 
+            const diag_clock = qs.diag.Clock.monotonic();
             const engine_lib_path: ?[]const u8 = if (std.mem.eql(u8, parsed.engine, "builtin"))
                 null
             else
                 backend_res.engine_library_path orelse parsed.engine;
 
             var verdict: qe.Verdict = .{};
+            const t_load_start = diag_clock.nowNs(io);
             var host = if (engine_lib_path) |lib_p|
                 qs.EngineHost.openDynamic(gpa, lib_p, open_cfg, created, &verdict) catch |err| {
                     std.debug.print("qsrv: failed to open engine '{s}' ({s}): {s}\n", .{ lib_p, @errorName(err), qe.items(u8, verdict.why) });
@@ -401,7 +403,37 @@ pub fn main(init: std.process.Init) !void {
                     std.debug.print("qsrv: failed to open builtin engine ({s}): {s}\n", .{ @errorName(err), qe.items(u8, verdict.why) });
                     std.process.exit(1);
                 };
+            const t_load_end = diag_clock.nowNs(io);
             defer host.close();
+
+            // Compute engine/binary SHA-256 after the load timer stops.
+            const sha_opt: ?[64]u8 = if (engine_lib_path) |lib_p|
+                qs.diag.hashBinaryFileSha256Hex(gpa, lib_p)
+            else if (argv0) |exe|
+                qs.diag.hashExecutableSha256Hex(gpa, exe, env_cfg.get(.path))
+            else
+                null;
+            const fp_after_load = qs.diag.readFootprint();
+            const load_s: f64 = if (t_load_end >= t_load_start)
+                @as(f64, @floatFromInt(t_load_end - t_load_start)) / 1_000_000_000.0
+            else
+                0.0;
+
+            var diag_sink = qs.diag.LogSink.stderr();
+            diag_sink.writeStartupReport(io, .{
+                .engine = engine_lib_path orelse parsed.engine,
+                .sha256_hex = if (sha_opt) |*sh| sh[0..] else null,
+                .abi_version = host.table.version,
+                .name = qe.items(u8, host.info.name),
+                .version = qe.items(u8, host.info.version),
+                .model_dir = parsed.model_dir,
+                .context_window = host.info.context_window,
+                .max_concurrent = host.info.max_concurrent,
+                .caps = host.info.caps,
+                .load_s = load_s,
+                .footprint_bytes = fp_after_load.current_bytes,
+                .engine_says = qe.items(u8, host.info.startup),
+            });
 
             var tok = qs.Tokenizer.initQuicktok(&qt_tok);
             defer tok.deinit();
@@ -431,6 +463,8 @@ pub fn main(init: std.process.Init) !void {
                 .api_key = parsed.api_key,
                 .sampling_defaults = sampling_defaults,
                 .chat_template = template_status,
+                .diag_clock = diag_clock,
+                .diag_sink = &diag_sink,
             }) catch |err| {
                 std.debug.print("qsrv: failed to bind {s}:{d} ({s})\n", .{ parsed.host, parsed.port, @errorName(err) });
                 std.process.exit(1);
@@ -460,11 +494,7 @@ pub fn main(init: std.process.Init) !void {
                 server.deinit();
             }
 
-            std.log.info("qsrv listening on http://{s}:{d} (model={s})", .{
-                parsed.host,
-                server.boundPort(),
-                host.servedModelName(),
-            });
+            diag_sink.writeListeningLine(io, parsed.host, server.boundPort());
             server.serve();
         },
     }

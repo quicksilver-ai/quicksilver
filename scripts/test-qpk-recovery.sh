@@ -584,23 +584,59 @@ def t6_optional_read_recovery(root):
     rt_case.mkdir()
     os.chdir(rt_case)
     real_home = rt_case / "real-home"
+    real_home.mkdir()
     sym_home = rt_case / "sym-home"
     os.symlink(real_home, sym_home)
     tc_real = real_home / ".quickpack/toolchains/quicksilver"
     tc_sym = sym_home / ".quickpack/toolchains/quicksilver"
     ver = "v1"
-    live_rt = tc_real / ver
     hist_rt = tc_real / ".history" / ver
-    stage_rt = hist_rt / "qpk-stage1"
-    for d in (live_rt / "bin", live_rt / "lib", stage_rt / "bin", stage_rt / "lib"):
-        d.mkdir(parents=True)
-    bin_bytes = b"#!/bin/sh\necho rt-v1\n"
-    lib_bytes = b"lib-payload\n"
-    (live_rt / "bin/qpk").write_bytes(bin_bytes)
-    os.chmod(live_rt / "bin/qpk", 0o755)
-    (live_rt / "lib/libquicksilver.dylib").write_bytes(lib_bytes)
+    # Install a genuine verified runtime slot via `qpk runtime install` (single owner of .qpk-runtime).
+    lib_name = "libquicksilver.dylib" if sys.platform == "darwin" else "libquicksilver.so"
+    tools_dir = rt_case / "tools"
+    tools_dir.mkdir()
+    fake_zig = tools_dir / "zig"
+    fake_zig.write_text(
+        f"#!/bin/sh\nset -eu\nmkdir -p zig-out/bin zig-out/lib\n"
+        f"printf '#!/bin/sh\\necho rt-v1\\n' > zig-out/bin/qpk\nchmod +x zig-out/bin/qpk\n"
+        f"printf 'lib-payload\\n' > zig-out/lib/{lib_name}\n"
+    )
+    os.chmod(fake_zig, 0o755)
+    upstream = rt_case / "upstream"
+    subprocess.run(["git", "init", "-q", str(upstream)], check=True)
+    (upstream / "gen").write_text("v1\n")
+    subprocess.run(["git", "-C", str(upstream), "add", "gen"], check=True)
+    subprocess.run(
+        ["git", "-C", str(upstream), "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+         "commit", "-qm", "v1"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(upstream), "tag", ver], check=True)
+    commit_sha = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+    fixture_url = "https://github.com/fixture/quicksilver.git"
+    rt_install_env = {
+        "HOME": str(real_home),
+        "QUICKPACK_HOME": "",
+        "PATH": f"{tools_dir}:{os.environ['PATH']}",
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.file://{upstream}.insteadOf",
+        "GIT_CONFIG_VALUE_0": fixture_url,
+    }
+    proc = start(("runtime", "approve", ver, "--repo", fixture_url, "--commit", commit_sha), extra_env=rt_install_env)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"t6-rt-approve failed: rc={proc.returncode}\n{out}")
+    proc = start(
+        ("runtime", "install", ver, "--repo", fixture_url, "--commit", commit_sha, "--allow-builds"),
+        extra_env=rt_install_env,
+    )
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"t6-rt-install failed: rc={proc.returncode}\n{out}")
 
-    # Compute sha256File for bin/qpk and sha256Path (sha256-tree-v2 style? verifyRuntimePayload uses fetcher.sha256Path).
+    stage_rt = hist_rt / "qpk-stage1"
+    for d in (stage_rt / "bin", stage_rt / "lib"):
+        d.mkdir(parents=True)
+
     # For a stage-not-exchanged (stage inode == journal inode, live != stage), recovery cleans pending/journal
     # without running verify_fn, proving both normalization and recovery end-to-end!
     st_ino = os.lstat(stage_rt).st_ino

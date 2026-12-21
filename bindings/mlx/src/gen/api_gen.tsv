@@ -1,0 +1,480 @@
+mlx_c	cxx	status	note
+mlx_compile	mlx::core::compile	manual	compile is hand-written in src/compile.cpp over mlx-c closures
+mlx_compile_cache_free	-	manual	compile is hand-written in src/compile.cpp over mlx-c closures
+mlx_compile_cache_new	-	manual	compile is hand-written in src/compile.cpp over mlx-c closures
+mlx_detail_compile	mlx::core::detail::compile	manual	compile is hand-written in src/compile.cpp over mlx-c closures
+mlx_detail_compile_cache	mlx::core::detail::compile_cache	manual	compile is hand-written in src/compile.cpp over mlx-c closures
+mlx_detail_compile_clear_cache	mlx::core::detail::compile_clear_cache	manual	compile is hand-written in src/compile.cpp over mlx-c closures
+mlx_detail_compile_erase	mlx::core::detail::compile_erase	manual	compile is hand-written in src/compile.cpp over mlx-c closures
+mlx_disable_compile	mlx::core::disable_compile	manual	compile is hand-written in src/compile.cpp over mlx-c closures
+mlx_enable_compile	mlx::core::enable_compile	manual	compile is hand-written in src/compile.cpp over mlx-c closures
+mlx_set_compile_mode	mlx::core::set_compile_mode	manual	compile is hand-written in src/compile.cpp over mlx-c closures
+mlx_cuda_get_arch_list	mlx::core::cu::get_arch_list	manual	return type std::vector<std::string>
+mlx_cuda_is_available	mlx::core::cu::is_available	generated	bool is_available()
+mlx_device_count	mlx::core::device_count	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_equal	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_free	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_get_index	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_get_type	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_info_free	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_info_get	mlx::core::device_info	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_info_get_keys	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_info_get_size	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_info_get_string	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_info_has_key	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_info_is_string	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_info_new	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_is_available	mlx::core::is_available	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_new	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_new_type	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_set	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_device_tostring	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_get_default_device	mlx::core::default_device	manual	streams and devices are hand-written in src/stream.cpp
+mlx_set_default_device	mlx::core::set_default_device	manual	streams and devices are hand-written in src/stream.cpp
+mlx_distributed_all_gather	mlx::core::distributed::all_gather	manual	distributed is refused in src/refused.cpp
+mlx_distributed_all_max	mlx::core::distributed::all_max	manual	distributed is refused in src/refused.cpp
+mlx_distributed_all_min	mlx::core::distributed::all_min	manual	distributed is refused in src/refused.cpp
+mlx_distributed_all_sum	mlx::core::distributed::all_sum	manual	distributed is refused in src/refused.cpp
+mlx_distributed_recv	mlx::core::distributed::recv	manual	distributed is refused in src/refused.cpp
+mlx_distributed_recv_like	mlx::core::distributed::recv_like	manual	distributed is refused in src/refused.cpp
+mlx_distributed_send	mlx::core::distributed::send	manual	distributed is refused in src/refused.cpp
+mlx_distributed_sum_scatter	mlx::core::distributed::sum_scatter	manual	distributed is refused in src/refused.cpp
+mlx_distributed_clear_backends	mlx::core::distributed::clear_backends	manual	distributed is refused in src/refused.cpp
+mlx_distributed_group_free	-	manual	distributed is refused in src/refused.cpp
+mlx_distributed_group_get_rank	-	manual	distributed is refused in src/refused.cpp
+mlx_distributed_group_get_size	-	manual	distributed is refused in src/refused.cpp
+mlx_distributed_group_new	-	manual	distributed is refused in src/refused.cpp
+mlx_distributed_group_split	-	manual	distributed is refused in src/refused.cpp
+mlx_distributed_init	-	manual	distributed is refused in src/refused.cpp
+mlx_distributed_init_with_all_gather	mlx::core::distributed::init	manual	distributed is refused in src/refused.cpp
+mlx_distributed_is_available	-	manual	distributed is refused in src/refused.cpp
+mlx_export_function	mlx::core::export_function	manual	export has no route through the bridge; refused in src/refused.cpp
+mlx_export_function_kwargs	mlx::core::export_function	manual	export has no route through the bridge; refused in src/refused.cpp
+mlx_function_exporter_apply	-	manual	export has no route through the bridge; refused in src/refused.cpp
+mlx_function_exporter_apply_kwargs	-	manual	export has no route through the bridge; refused in src/refused.cpp
+mlx_function_exporter_free	-	manual	export has no route through the bridge; refused in src/refused.cpp
+mlx_function_exporter_new	mlx::core::exporter	manual	export has no route through the bridge; refused in src/refused.cpp
+mlx_imported_function_apply	-	manual	export has no route through the bridge; refused in src/refused.cpp
+mlx_imported_function_apply_kwargs	-	manual	export has no route through the bridge; refused in src/refused.cpp
+mlx_imported_function_free	-	manual	export has no route through the bridge; refused in src/refused.cpp
+mlx_imported_function_new	mlx::core::import_function	manual	export has no route through the bridge; refused in src/refused.cpp
+mlx_fast_cross_entropy	mlx::core::fast::cross_entropy	generated	array cross_entropy(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_fast_cuda_kernel_apply	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_config_add_output_arg	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_config_add_template_arg_bool	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_config_add_template_arg_dtype	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_config_add_template_arg_int	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_config_free	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_config_new	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_config_set_grid	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_config_set_init_value	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_config_set_thread_group	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_config_set_verbose	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_free	-	manual	0 mlx::core calls
+mlx_fast_cuda_kernel_new	-	manual	0 mlx::core calls
+mlx_fast_gated_delta_update	mlx::core::fast::gated_delta_update	generated	std::vector<array> gated_delta_update(const array & p0, const array & p1, const array & p2, const array & p3, const array & p4, const std::optional<array> & p5, const std::optional<array> & p6, std::optional<int> p7, bool p8, StreamOrDevice p9)
+mlx_fast_layer_norm	mlx::core::fast::layer_norm	generated	array layer_norm(const array & p0, const std::optional<array> & p1, const std::optional<array> & p2, float p3, StreamOrDevice p4)
+mlx_fast_metal_kernel_apply	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_config_add_output_arg	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_config_add_template_arg_bool	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_config_add_template_arg_dtype	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_config_add_template_arg_int	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_config_free	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_config_new	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_config_set_grid	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_config_set_init_value	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_config_set_thread_group	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_config_set_verbose	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_free	-	manual	0 mlx::core calls
+mlx_fast_metal_kernel_new	-	manual	0 mlx::core calls
+mlx_fast_rms_norm	mlx::core::fast::rms_norm	generated	array rms_norm(const array & p0, const std::optional<array> & p1, float p2, StreamOrDevice p3)
+mlx_fast_rope	mlx::core::fast::rope	generated	array rope(const array & p0, int p1, bool p2, std::optional<float> p3, float p4, int p5, const std::optional<array> & p6, StreamOrDevice p7)
+mlx_fast_rope_dynamic	mlx::core::fast::rope	generated	array rope(const array & p0, int p1, bool p2, std::optional<float> p3, float p4, const array & p5, const std::optional<array> & p6, StreamOrDevice p7)
+mlx_fast_scaled_dot_product_attention	mlx::core::fast::scaled_dot_product_attention	generated	array scaled_dot_product_attention(const array & p0, const array & p1, const array & p2, const float p3, int p4, const std::string & p5, std::optional<array> p6, const std::optional<array> & p7, bool p8, StreamOrDevice p9)
+mlx_fft_fft	mlx::core::fft::fft	manual	the callee is defined inline in MLX's header
+mlx_fft_fft2	mlx::core::fft::fft2	manual	the callee is defined inline in MLX's header
+mlx_fft_fftfreq	mlx::core::fft::fftfreq	manual	the callee is defined inline in MLX's header
+mlx_fft_fftn	mlx::core::fft::fftn	generated	array fftn(const array & p0, const Shape & p1, const std::vector<int> & p2, FFTNorm p3, StreamOrDevice p4)
+mlx_fft_fftshift	mlx::core::fft::fftshift	generated	array fftshift(const array & p0, const std::vector<int> & p1, StreamOrDevice p2)
+mlx_fft_ifft	mlx::core::fft::ifft	manual	the callee is defined inline in MLX's header
+mlx_fft_ifft2	mlx::core::fft::ifft2	manual	the callee is defined inline in MLX's header
+mlx_fft_ifftn	mlx::core::fft::ifftn	generated	array ifftn(const array & p0, const Shape & p1, const std::vector<int> & p2, FFTNorm p3, StreamOrDevice p4)
+mlx_fft_ifftshift	mlx::core::fft::ifftshift	generated	array ifftshift(const array & p0, const std::vector<int> & p1, StreamOrDevice p2)
+mlx_fft_irfft	mlx::core::fft::irfft	manual	the callee is defined inline in MLX's header
+mlx_fft_irfft2	mlx::core::fft::irfft2	manual	the callee is defined inline in MLX's header
+mlx_fft_irfftn	mlx::core::fft::irfftn	generated	array irfftn(const array & p0, const Shape & p1, const std::vector<int> & p2, FFTNorm p3, StreamOrDevice p4)
+mlx_fft_rfft	mlx::core::fft::rfft	manual	the callee is defined inline in MLX's header
+mlx_fft_rfft2	mlx::core::fft::rfft2	manual	the callee is defined inline in MLX's header
+mlx_fft_rfftfreq	mlx::core::fft::rfftfreq	manual	the callee is defined inline in MLX's header
+mlx_fft_rfftn	mlx::core::fft::rfftn	generated	array rfftn(const array & p0, const Shape & p1, const std::vector<int> & p2, FFTNorm p3, StreamOrDevice p4)
+mlx_export_to_dot	mlx::core::export_to_dot	manual	graph export is refused in src/refused.cpp
+mlx_node_namer_free	-	manual	graph export is refused in src/refused.cpp
+mlx_node_namer_get_name	-	manual	graph export is refused in src/refused.cpp
+mlx_node_namer_new	-	manual	graph export is refused in src/refused.cpp
+mlx_node_namer_set_name	-	manual	graph export is refused in src/refused.cpp
+mlx_print_graph	mlx::core::print_graph	manual	graph export is refused in src/refused.cpp
+mlx_load	mlx::core::load	generated	array load(std::string p0, StreamOrDevice p1)
+mlx_load_gguf	mlx::core::load_gguf	manual	C parameters not fed: ['gguf']
+mlx_load_reader	mlx::core::load	manual	parameter type std::shared_ptr<io::Reader>
+mlx_load_safetensors	mlx::core::load_safetensors	manual	return type SafetensorsLoad
+mlx_load_safetensors_reader	mlx::core::load_safetensors	manual	parameter type std::shared_ptr<io::Reader>
+mlx_save	mlx::core::save	generated	void save(std::string p0, array p1)
+mlx_save_gguf	mlx::core::save_gguf	manual	constant argument 'cpp_gguf.first' for std::unordered_map<std::string, array>
+mlx_save_safetensors	mlx::core::save_safetensors	manual	parameter type std::unordered_map<std::string, array>
+mlx_save_safetensors_writer	mlx::core::save_safetensors	manual	parameter type std::shared_ptr<io::Writer>
+mlx_save_writer	mlx::core::save	manual	parameter type std::shared_ptr<io::Writer>
+mlx_linalg_cholesky	mlx::core::linalg::cholesky	generated	array cholesky(const array & p0, bool p1, StreamOrDevice p2)
+mlx_linalg_cholesky_inv	mlx::core::linalg::cholesky_inv	generated	array cholesky_inv(const array & p0, bool p1, StreamOrDevice p2)
+mlx_linalg_cross	mlx::core::linalg::cross	generated	array cross(const array & p0, const array & p1, int p2, StreamOrDevice p3)
+mlx_linalg_det	mlx::core::linalg::det	generated	array det(const array & p0, StreamOrDevice p1)
+mlx_linalg_eig	mlx::core::linalg::eig	generated	std::pair<array, array> eig(const array & p0, StreamOrDevice p1)
+mlx_linalg_eigh	mlx::core::linalg::eigh	generated	std::pair<array, array> eigh(const array & p0, std::string p1, StreamOrDevice p2)
+mlx_linalg_eigvals	mlx::core::linalg::eigvals	generated	array eigvals(const array & p0, StreamOrDevice p1)
+mlx_linalg_eigvalsh	mlx::core::linalg::eigvalsh	generated	array eigvalsh(const array & p0, std::string p1, StreamOrDevice p2)
+mlx_linalg_inv	mlx::core::linalg::inv	generated	array inv(const array & p0, StreamOrDevice p1)
+mlx_linalg_lu	mlx::core::linalg::lu	generated	std::vector<array> lu(const array & p0, StreamOrDevice p1)
+mlx_linalg_lu_factor	mlx::core::linalg::lu_factor	generated	std::pair<array, array> lu_factor(const array & p0, StreamOrDevice p1)
+mlx_linalg_norm	mlx::core::linalg::norm	generated	array norm(const array & p0, const double p1, const std::optional<std::vector<int>> & p2, bool p3, StreamOrDevice p4)
+mlx_linalg_norm_l2	mlx::core::linalg::norm	generated	array norm(const array & p0, const std::optional<std::vector<int>> & p1, bool p2, StreamOrDevice p3)
+mlx_linalg_norm_matrix	mlx::core::linalg::norm	generated	array norm(const array & p0, const std::string & p1, const std::optional<std::vector<int>> & p2, bool p3, StreamOrDevice p4)
+mlx_linalg_pinv	mlx::core::linalg::pinv	generated	array pinv(const array & p0, StreamOrDevice p1)
+mlx_linalg_qr	mlx::core::linalg::qr	generated	std::pair<array, array> qr(const array & p0, StreamOrDevice p1)
+mlx_linalg_slogdet	mlx::core::linalg::slogdet	generated	std::pair<array, array> slogdet(const array & p0, StreamOrDevice p1)
+mlx_linalg_solve	mlx::core::linalg::solve	generated	array solve(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_linalg_solve_triangular	mlx::core::linalg::solve_triangular	generated	array solve_triangular(const array & p0, const array & p1, bool p2, StreamOrDevice p3)
+mlx_linalg_svd	mlx::core::linalg::svd	generated	std::vector<array> svd(const array & p0, bool p1, StreamOrDevice p2)
+mlx_linalg_tri_inv	mlx::core::linalg::tri_inv	generated	array tri_inv(const array & p0, bool p1, StreamOrDevice p2)
+mlx_clear_cache	mlx::core::clear_cache	generated	void clear_cache()
+mlx_get_active_memory	mlx::core::get_active_memory	generated	size_t get_active_memory()
+mlx_get_array_buffer_size	mlx::core::get_array_buffer_size	generated	size_t get_array_buffer_size(const std::vector<array> & p0)
+mlx_get_cache_memory	mlx::core::get_cache_memory	generated	size_t get_cache_memory()
+mlx_get_memory_limit	mlx::core::get_memory_limit	generated	size_t get_memory_limit()
+mlx_get_peak_memory	mlx::core::get_peak_memory	generated	size_t get_peak_memory()
+mlx_reset_peak_memory	mlx::core::reset_peak_memory	generated	void reset_peak_memory()
+mlx_set_cache_limit	mlx::core::set_cache_limit	generated	size_t set_cache_limit(size_t p0)
+mlx_set_memory_limit	mlx::core::set_memory_limit	generated	size_t set_memory_limit(size_t p0)
+mlx_set_wired_limit	mlx::core::set_wired_limit	generated	size_t set_wired_limit(size_t p0)
+mlx_metal_get_metallib_path	mlx::core::metal::get_metallib_path	manual	return type const std::string &
+mlx_metal_is_available	mlx::core::metal::is_available	generated	bool is_available()
+mlx_metal_is_nax_available	mlx::core::metal::is_nax_available	generated	bool is_nax_available()
+mlx_metal_set_metallib_path	mlx::core::metal::set_metallib_path	generated	void set_metallib_path(const std::string & p0)
+mlx_metal_start_capture	mlx::core::metal::start_capture	generated	void start_capture(std::string p0)
+mlx_metal_stop_capture	mlx::core::metal::stop_capture	generated	void stop_capture()
+mlx_abs	mlx::core::abs	generated	array abs(const array & p0, StreamOrDevice p1)
+mlx_add	mlx::core::add	generated	array add(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_addmm	mlx::core::addmm	generated	array addmm(array p0, array p1, array p2, const float & p3, const float & p4, StreamOrDevice p5)
+mlx_all	mlx::core::all	generated	array all(const array & p0, bool p1, StreamOrDevice p2)
+mlx_all_axes	mlx::core::all	generated	array all(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3)
+mlx_all_axis	mlx::core::all	generated	array all(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_allclose	mlx::core::allclose	generated	array allclose(const array & p0, const array & p1, double p2, double p3, bool p4, StreamOrDevice p5)
+mlx_any	mlx::core::any	generated	array any(const array & p0, bool p1, StreamOrDevice p2)
+mlx_any_axes	mlx::core::any	generated	array any(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3)
+mlx_any_axis	mlx::core::any	generated	array any(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_arange	mlx::core::arange	generated	array arange(double p0, double p1, double p2, Dtype p3, StreamOrDevice p4)
+mlx_arccos	mlx::core::arccos	generated	array arccos(const array & p0, StreamOrDevice p1)
+mlx_arccosh	mlx::core::arccosh	generated	array arccosh(const array & p0, StreamOrDevice p1)
+mlx_arcsin	mlx::core::arcsin	generated	array arcsin(const array & p0, StreamOrDevice p1)
+mlx_arcsinh	mlx::core::arcsinh	generated	array arcsinh(const array & p0, StreamOrDevice p1)
+mlx_arctan	mlx::core::arctan	generated	array arctan(const array & p0, StreamOrDevice p1)
+mlx_arctan2	mlx::core::arctan2	generated	array arctan2(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_arctanh	mlx::core::arctanh	generated	array arctanh(const array & p0, StreamOrDevice p1)
+mlx_argmax	mlx::core::argmax	generated	array argmax(const array & p0, bool p1, StreamOrDevice p2)
+mlx_argmax_axis	mlx::core::argmax	generated	array argmax(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_argmin	mlx::core::argmin	generated	array argmin(const array & p0, bool p1, StreamOrDevice p2)
+mlx_argmin_axis	mlx::core::argmin	generated	array argmin(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_argpartition	mlx::core::argpartition	generated	array argpartition(const array & p0, int p1, StreamOrDevice p2)
+mlx_argpartition_axis	mlx::core::argpartition	generated	array argpartition(const array & p0, int p1, int p2, StreamOrDevice p3)
+mlx_argsort	mlx::core::argsort	generated	array argsort(const array & p0, StreamOrDevice p1)
+mlx_argsort_axis	mlx::core::argsort	generated	array argsort(const array & p0, int p1, StreamOrDevice p2)
+mlx_array_equal	mlx::core::array_equal	generated	array array_equal(const array & p0, const array & p1, bool p2, StreamOrDevice p3)
+mlx_as_strided	mlx::core::as_strided	generated	array as_strided(array p0, Shape p1, Strides p2, size_t p3, StreamOrDevice p4)
+mlx_astype	mlx::core::astype	generated	array astype(array p0, Dtype p1, StreamOrDevice p2)
+mlx_atleast_1d	mlx::core::atleast_1d	generated	array atleast_1d(const array & p0, StreamOrDevice p1)
+mlx_atleast_2d	mlx::core::atleast_2d	generated	array atleast_2d(const array & p0, StreamOrDevice p1)
+mlx_atleast_3d	mlx::core::atleast_3d	generated	array atleast_3d(const array & p0, StreamOrDevice p1)
+mlx_bartlett	mlx::core::bartlett	generated	array bartlett(int p0, StreamOrDevice p1)
+mlx_bitwise_and	mlx::core::bitwise_and	generated	array bitwise_and(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_bitwise_invert	mlx::core::bitwise_invert	generated	array bitwise_invert(const array & p0, StreamOrDevice p1)
+mlx_bitwise_or	mlx::core::bitwise_or	generated	array bitwise_or(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_bitwise_xor	mlx::core::bitwise_xor	generated	array bitwise_xor(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_blackman	mlx::core::blackman	generated	array blackman(int p0, StreamOrDevice p1)
+mlx_block_masked_mm	mlx::core::block_masked_mm	generated	array block_masked_mm(array p0, array p1, int p2, std::optional<array> p3, std::optional<array> p4, std::optional<array> p5, StreamOrDevice p6)
+mlx_broadcast_arrays	mlx::core::broadcast_arrays	generated	std::vector<array> broadcast_arrays(const std::vector<array> & p0, StreamOrDevice p1)
+mlx_broadcast_to	mlx::core::broadcast_to	generated	array broadcast_to(const array & p0, const Shape & p1, StreamOrDevice p2)
+mlx_ceil	mlx::core::ceil	generated	array ceil(const array & p0, StreamOrDevice p1)
+mlx_clip	mlx::core::clip	generated	array clip(const array & p0, const std::optional<array> & p1, const std::optional<array> & p2, StreamOrDevice p3)
+mlx_concatenate	mlx::core::concatenate	generated	array concatenate(std::vector<array> p0, StreamOrDevice p1)
+mlx_concatenate_axis	mlx::core::concatenate	generated	array concatenate(std::vector<array> p0, int p1, StreamOrDevice p2)
+mlx_conjugate	mlx::core::conjugate	generated	array conjugate(const array & p0, StreamOrDevice p1)
+mlx_contiguous	mlx::core::contiguous	generated	array contiguous(const array & p0, bool p1, StreamOrDevice p2)
+mlx_conv1d	mlx::core::conv1d	generated	array conv1d(const array & p0, const array & p1, int p2, int p3, int p4, int p5, StreamOrDevice p6)
+mlx_conv2d	mlx::core::conv2d	generated	array conv2d(const array & p0, const array & p1, const std::pair<int, int> & p2, const std::pair<int, int> & p3, const std::pair<int, int> & p4, int p5, StreamOrDevice p6)
+mlx_conv3d	mlx::core::conv3d	generated	array conv3d(const array & p0, const array & p1, const std::tuple<int, int, int> & p2, const std::tuple<int, int, int> & p3, const std::tuple<int, int, int> & p4, int p5, StreamOrDevice p6)
+mlx_conv_general	mlx::core::conv_general	generated	array conv_general(array p0, array p1, std::vector<int> p2, std::vector<int> p3, std::vector<int> p4, std::vector<int> p5, std::vector<int> p6, int p7, bool p8, StreamOrDevice p9)
+mlx_conv_transpose1d	mlx::core::conv_transpose1d	generated	array conv_transpose1d(const array & p0, const array & p1, int p2, int p3, int p4, int p5, int p6, StreamOrDevice p7)
+mlx_conv_transpose2d	mlx::core::conv_transpose2d	generated	array conv_transpose2d(const array & p0, const array & p1, const std::pair<int, int> & p2, const std::pair<int, int> & p3, const std::pair<int, int> & p4, const std::pair<int, int> & p5, int p6, StreamOrDevice p7)
+mlx_conv_transpose3d	mlx::core::conv_transpose3d	generated	array conv_transpose3d(const array & p0, const array & p1, const std::tuple<int, int, int> & p2, const std::tuple<int, int, int> & p3, const std::tuple<int, int, int> & p4, const std::tuple<int, int, int> & p5, int p6, StreamOrDevice p7)
+mlx_copy	mlx::core::copy	generated	array copy(array p0, StreamOrDevice p1)
+mlx_cos	mlx::core::cos	generated	array cos(const array & p0, StreamOrDevice p1)
+mlx_cosh	mlx::core::cosh	generated	array cosh(const array & p0, StreamOrDevice p1)
+mlx_count_nonzero	mlx::core::count_nonzero	generated	array count_nonzero(const array & p0, bool p1, StreamOrDevice p2)
+mlx_count_nonzero_axes	mlx::core::count_nonzero	generated	array count_nonzero(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3)
+mlx_count_nonzero_axis	mlx::core::count_nonzero	generated	array count_nonzero(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_cummax	mlx::core::cummax	generated	array cummax(const array & p0, bool p1, bool p2, StreamOrDevice p3)
+mlx_cummax_axis	mlx::core::cummax	generated	array cummax(const array & p0, int p1, bool p2, bool p3, StreamOrDevice p4)
+mlx_cummin	mlx::core::cummin	generated	array cummin(const array & p0, bool p1, bool p2, StreamOrDevice p3)
+mlx_cummin_axis	mlx::core::cummin	generated	array cummin(const array & p0, int p1, bool p2, bool p3, StreamOrDevice p4)
+mlx_cumprod	mlx::core::cumprod	generated	array cumprod(const array & p0, bool p1, bool p2, std::optional<Dtype> p3, StreamOrDevice p4)
+mlx_cumprod_axis	mlx::core::cumprod	generated	array cumprod(const array & p0, int p1, bool p2, bool p3, std::optional<Dtype> p4, StreamOrDevice p5)
+mlx_cumsum	mlx::core::cumsum	generated	array cumsum(const array & p0, bool p1, bool p2, std::optional<Dtype> p3, StreamOrDevice p4)
+mlx_cumsum_axis	mlx::core::cumsum	generated	array cumsum(const array & p0, int p1, bool p2, bool p3, std::optional<Dtype> p4, StreamOrDevice p5)
+mlx_degrees	mlx::core::degrees	generated	array degrees(const array & p0, StreamOrDevice p1)
+mlx_depends	mlx::core::depends	generated	std::vector<array> depends(const std::vector<array> & p0, const std::vector<array> & p1)
+mlx_dequantize	mlx::core::dequantize	generated	array dequantize(const array & p0, const array & p1, const std::optional<array> & p2, std::optional<int> p3, std::optional<int> p4, const std::string & p5, const std::optional<array> & p6, std::optional<Dtype> p7, StreamOrDevice p8)
+mlx_diag	mlx::core::diag	generated	array diag(const array & p0, int p1, StreamOrDevice p2)
+mlx_diagonal	mlx::core::diagonal	generated	array diagonal(const array & p0, int p1, int p2, int p3, StreamOrDevice p4)
+mlx_diff	mlx::core::diff	generated	array diff(const array & p0, int p1, int p2, StreamOrDevice p3)
+mlx_divide	mlx::core::divide	generated	array divide(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_divmod	mlx::core::divmod	generated	std::vector<array> divmod(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_einsum	mlx::core::einsum	generated	array einsum(const std::string & p0, const std::vector<array> & p1, StreamOrDevice p2)
+mlx_equal	mlx::core::equal	generated	array equal(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_erf	mlx::core::erf	generated	array erf(const array & p0, StreamOrDevice p1)
+mlx_erfinv	mlx::core::erfinv	generated	array erfinv(const array & p0, StreamOrDevice p1)
+mlx_exp	mlx::core::exp	generated	array exp(const array & p0, StreamOrDevice p1)
+mlx_expand_dims	mlx::core::expand_dims	generated	array expand_dims(const array & p0, int p1, StreamOrDevice p2)
+mlx_expand_dims_axes	mlx::core::expand_dims	generated	array expand_dims(const array & p0, const std::vector<int> & p1, StreamOrDevice p2)
+mlx_expm1	mlx::core::expm1	generated	array expm1(const array & p0, StreamOrDevice p1)
+mlx_eye	mlx::core::eye	generated	array eye(int p0, int p1, int p2, Dtype p3, StreamOrDevice p4)
+mlx_flatten	mlx::core::flatten	generated	array flatten(const array & p0, int p1, int p2, StreamOrDevice p3)
+mlx_flip	mlx::core::flip	generated	array flip(const array & p0, StreamOrDevice p1)
+mlx_flip_axes	mlx::core::flip	generated	array flip(const array & p0, const std::vector<int> & p1, StreamOrDevice p2)
+mlx_flip_axis	mlx::core::flip	generated	array flip(const array & p0, int p1, StreamOrDevice p2)
+mlx_floor	mlx::core::floor	generated	array floor(const array & p0, StreamOrDevice p1)
+mlx_floor_divide	mlx::core::floor_divide	generated	array floor_divide(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_from_fp8	mlx::core::from_fp8	generated	array from_fp8(array p0, Dtype p1, StreamOrDevice p2)
+mlx_full	mlx::core::full	generated	array full(Shape p0, array p1, Dtype p2, StreamOrDevice p3)
+mlx_full_like	mlx::core::full_like	generated	array full_like(const array & p0, array p1, Dtype p2, StreamOrDevice p3)
+mlx_gather	mlx::core::gather	generated	array gather(const array & p0, const std::vector<array> & p1, const std::vector<int> & p2, const Shape & p3, StreamOrDevice p4)
+mlx_gather_mm	mlx::core::gather_mm	generated	array gather_mm(array p0, array p1, std::optional<array> p2, std::optional<array> p3, bool p4, StreamOrDevice p5)
+mlx_gather_qmm	mlx::core::gather_qmm	generated	array gather_qmm(const array & p0, const array & p1, const array & p2, const std::optional<array> & p3, std::optional<array> p4, std::optional<array> p5, bool p6, std::optional<int> p7, std::optional<int> p8, const std::string & p9, const std::optional<array> & p10, bool p11, StreamOrDevice p12)
+mlx_gather_qqmm	mlx::core::gather_qqmm	generated	array gather_qqmm(const array & p0, const array & p1, const std::optional<array> & p2, const std::optional<array> & p3, const std::optional<array> & p4, std::optional<int> p5, std::optional<int> p6, const std::string & p7, const std::optional<array> & p8, const std::optional<array> & p9, bool p10, StreamOrDevice p11)
+mlx_gather_single	mlx::core::gather	manual	the callee is defined inline in MLX's header
+mlx_greater	mlx::core::greater	generated	array greater(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_greater_equal	mlx::core::greater_equal	generated	array greater_equal(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_hadamard_transform	mlx::core::hadamard_transform	generated	array hadamard_transform(const array & p0, std::optional<float> p1, StreamOrDevice p2)
+mlx_hamming	mlx::core::hamming	generated	array hamming(int p0, StreamOrDevice p1)
+mlx_hanning	mlx::core::hanning	generated	array hanning(int p0, StreamOrDevice p1)
+mlx_identity	mlx::core::identity	generated	array identity(int p0, Dtype p1, StreamOrDevice p2)
+mlx_imag	mlx::core::imag	generated	array imag(const array & p0, StreamOrDevice p1)
+mlx_inner	mlx::core::inner	generated	array inner(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_isclose	mlx::core::isclose	generated	array isclose(const array & p0, const array & p1, double p2, double p3, bool p4, StreamOrDevice p5)
+mlx_isfinite	mlx::core::isfinite	generated	array isfinite(const array & p0, StreamOrDevice p1)
+mlx_isinf	mlx::core::isinf	generated	array isinf(const array & p0, StreamOrDevice p1)
+mlx_isnan	mlx::core::isnan	generated	array isnan(const array & p0, StreamOrDevice p1)
+mlx_isneginf	mlx::core::isneginf	generated	array isneginf(const array & p0, StreamOrDevice p1)
+mlx_isposinf	mlx::core::isposinf	generated	array isposinf(const array & p0, StreamOrDevice p1)
+mlx_kron	mlx::core::kron	generated	array kron(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_left_shift	mlx::core::left_shift	generated	array left_shift(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_less	mlx::core::less	generated	array less(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_less_equal	mlx::core::less_equal	generated	array less_equal(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_linspace	mlx::core::linspace	manual	the callee is defined inline in MLX's header
+mlx_linspace_endpoint	mlx::core::linspace	generated	array linspace(double p0, double p1, int p2, bool p3, Dtype p4, StreamOrDevice p5)
+mlx_log	mlx::core::log	generated	array log(const array & p0, StreamOrDevice p1)
+mlx_log10	mlx::core::log10	generated	array log10(const array & p0, StreamOrDevice p1)
+mlx_log1p	mlx::core::log1p	generated	array log1p(const array & p0, StreamOrDevice p1)
+mlx_log2	mlx::core::log2	generated	array log2(const array & p0, StreamOrDevice p1)
+mlx_logaddexp	mlx::core::logaddexp	generated	array logaddexp(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_logcumsumexp	mlx::core::logcumsumexp	generated	array logcumsumexp(const array & p0, bool p1, bool p2, StreamOrDevice p3)
+mlx_logcumsumexp_axis	mlx::core::logcumsumexp	generated	array logcumsumexp(const array & p0, int p1, bool p2, bool p3, StreamOrDevice p4)
+mlx_logical_and	mlx::core::logical_and	generated	array logical_and(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_logical_not	mlx::core::logical_not	generated	array logical_not(const array & p0, StreamOrDevice p1)
+mlx_logical_or	mlx::core::logical_or	generated	array logical_or(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_logical_xor	mlx::core::logical_xor	generated	array logical_xor(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_logsumexp	mlx::core::logsumexp	generated	array logsumexp(const array & p0, bool p1, StreamOrDevice p2)
+mlx_logsumexp_axes	mlx::core::logsumexp	generated	array logsumexp(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3)
+mlx_logsumexp_axis	mlx::core::logsumexp	generated	array logsumexp(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_masked_scatter	mlx::core::masked_scatter	generated	array masked_scatter(const array & p0, const array & p1, const array & p2, StreamOrDevice p3)
+mlx_matmul	mlx::core::matmul	generated	array matmul(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_matrix_transpose	mlx::core::matrix_transpose	generated	array matrix_transpose(const array & p0, StreamOrDevice p1)
+mlx_max	mlx::core::max	generated	array max(const array & p0, bool p1, StreamOrDevice p2)
+mlx_max_axes	mlx::core::max	generated	array max(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3)
+mlx_max_axis	mlx::core::max	generated	array max(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_maximum	mlx::core::maximum	generated	array maximum(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_mean	mlx::core::mean	generated	array mean(const array & p0, bool p1, StreamOrDevice p2)
+mlx_mean_axes	mlx::core::mean	generated	array mean(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3)
+mlx_mean_axis	mlx::core::mean	generated	array mean(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_median	mlx::core::median	generated	array median(const array & p0, bool p1, StreamOrDevice p2)
+mlx_median_axes	mlx::core::median	generated	array median(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3)
+mlx_median_axis	mlx::core::median	generated	array median(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_meshgrid	mlx::core::meshgrid	generated	std::vector<array> meshgrid(const std::vector<array> & p0, bool p1, const std::string & p2, StreamOrDevice p3)
+mlx_min	mlx::core::min	generated	array min(const array & p0, bool p1, StreamOrDevice p2)
+mlx_min_axes	mlx::core::min	generated	array min(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3)
+mlx_min_axis	mlx::core::min	generated	array min(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_minimum	mlx::core::minimum	generated	array minimum(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_moveaxis	mlx::core::moveaxis	generated	array moveaxis(const array & p0, int p1, int p2, StreamOrDevice p3)
+mlx_multiply	mlx::core::multiply	generated	array multiply(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_nan_to_num	mlx::core::nan_to_num	generated	array nan_to_num(const array & p0, float p1, const std::optional<float> p2, const std::optional<float> p3, StreamOrDevice p4)
+mlx_negative	mlx::core::negative	generated	array negative(const array & p0, StreamOrDevice p1)
+mlx_not_equal	mlx::core::not_equal	generated	array not_equal(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_number_of_elements	mlx::core::number_of_elements	generated	array number_of_elements(const array & p0, std::vector<int> p1, bool p2, Dtype p3, StreamOrDevice p4)
+mlx_ones	mlx::core::ones	generated	array ones(const Shape & p0, Dtype p1, StreamOrDevice p2)
+mlx_ones_like	mlx::core::ones_like	generated	array ones_like(const array & p0, StreamOrDevice p1)
+mlx_ones_like_dtype	mlx::core::ones_like	generated	array ones_like(const array & p0, Dtype p1, StreamOrDevice p2)
+mlx_outer	mlx::core::outer	generated	array outer(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_pad	mlx::core::pad	generated	array pad(const array & p0, const std::vector<int> & p1, const Shape & p2, const Shape & p3, const array & p4, const std::string & p5, StreamOrDevice p6)
+mlx_pad_symmetric	mlx::core::pad	generated	array pad(const array & p0, int p1, const array & p2, const std::string & p3, StreamOrDevice p4)
+mlx_partition	mlx::core::partition	generated	array partition(const array & p0, int p1, StreamOrDevice p2)
+mlx_partition_axis	mlx::core::partition	generated	array partition(const array & p0, int p1, int p2, StreamOrDevice p3)
+mlx_positive	mlx::core::positive	generated	array positive(const array & p0, StreamOrDevice p1)
+mlx_power	mlx::core::power	generated	array power(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_prod	mlx::core::prod	generated	array prod(const array & p0, bool p1, StreamOrDevice p2)
+mlx_prod_axes	mlx::core::prod	generated	array prod(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3)
+mlx_prod_axis	mlx::core::prod	generated	array prod(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_put_along_axis	mlx::core::put_along_axis	generated	array put_along_axis(const array & p0, const array & p1, const array & p2, int p3, StreamOrDevice p4)
+mlx_qqmm	mlx::core::qqmm	generated	array qqmm(const array & p0, const array & p1, const std::optional<array> & p2, std::optional<int> p3, std::optional<int> p4, const std::string & p5, const std::optional<array> & p6, const std::optional<array> & p7, StreamOrDevice p8)
+mlx_quantize	mlx::core::quantize	generated	std::vector<array> quantize(const array & p0, std::optional<int> p1, std::optional<int> p2, const std::string & p3, const std::optional<array> & p4, StreamOrDevice p5)
+mlx_quantized_matmul	mlx::core::quantized_matmul	generated	array quantized_matmul(const array & p0, const array & p1, const array & p2, const std::optional<array> & p3, bool p4, std::optional<int> p5, std::optional<int> p6, const std::string & p7, const std::optional<array> & p8, StreamOrDevice p9)
+mlx_radians	mlx::core::radians	generated	array radians(const array & p0, StreamOrDevice p1)
+mlx_real	mlx::core::real	generated	array real(const array & p0, StreamOrDevice p1)
+mlx_reciprocal	mlx::core::reciprocal	generated	array reciprocal(const array & p0, StreamOrDevice p1)
+mlx_remainder	mlx::core::remainder	generated	array remainder(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_repeat	mlx::core::repeat	generated	array repeat(const array & p0, int p1, StreamOrDevice p2)
+mlx_repeat_axis	mlx::core::repeat	generated	array repeat(const array & p0, int p1, int p2, StreamOrDevice p3)
+mlx_reshape	mlx::core::reshape	generated	array reshape(const array & p0, Shape p1, StreamOrDevice p2)
+mlx_right_shift	mlx::core::right_shift	generated	array right_shift(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_roll	mlx::core::roll	generated	array roll(const array & p0, const Shape & p1, StreamOrDevice p2)
+mlx_roll_axes	mlx::core::roll	generated	array roll(const array & p0, const Shape & p1, const std::vector<int> & p2, StreamOrDevice p3)
+mlx_roll_axis	mlx::core::roll	generated	array roll(const array & p0, const Shape & p1, int p2, StreamOrDevice p3)
+mlx_round	mlx::core::round	generated	array round(const array & p0, int p1, StreamOrDevice p2)
+mlx_rsqrt	mlx::core::rsqrt	generated	array rsqrt(const array & p0, StreamOrDevice p1)
+mlx_scatter	mlx::core::scatter	generated	array scatter(const array & p0, const std::vector<array> & p1, const array & p2, const std::vector<int> & p3, StreamOrDevice p4)
+mlx_scatter_add	mlx::core::scatter_add	generated	array scatter_add(const array & p0, const std::vector<array> & p1, const array & p2, const std::vector<int> & p3, StreamOrDevice p4)
+mlx_scatter_add_axis	mlx::core::scatter_add_axis	generated	array scatter_add_axis(const array & p0, const array & p1, const array & p2, int p3, StreamOrDevice p4)
+mlx_scatter_add_single	mlx::core::scatter_add	manual	the callee is defined inline in MLX's header
+mlx_scatter_max	mlx::core::scatter_max	generated	array scatter_max(const array & p0, const std::vector<array> & p1, const array & p2, const std::vector<int> & p3, StreamOrDevice p4)
+mlx_scatter_max_single	mlx::core::scatter_max	manual	the callee is defined inline in MLX's header
+mlx_scatter_min	mlx::core::scatter_min	generated	array scatter_min(const array & p0, const std::vector<array> & p1, const array & p2, const std::vector<int> & p3, StreamOrDevice p4)
+mlx_scatter_min_single	mlx::core::scatter_min	manual	the callee is defined inline in MLX's header
+mlx_scatter_prod	mlx::core::scatter_prod	generated	array scatter_prod(const array & p0, const std::vector<array> & p1, const array & p2, const std::vector<int> & p3, StreamOrDevice p4)
+mlx_scatter_prod_single	mlx::core::scatter_prod	manual	the callee is defined inline in MLX's header
+mlx_scatter_single	mlx::core::scatter	manual	the callee is defined inline in MLX's header
+mlx_searchsorted	mlx::core::searchsorted	generated	array searchsorted(const array & p0, const array & p1, const std::string & p2, StreamOrDevice p3)
+mlx_segmented_mm	mlx::core::segmented_mm	generated	array segmented_mm(array p0, array p1, array p2, StreamOrDevice p3)
+mlx_sigmoid	mlx::core::sigmoid	generated	array sigmoid(const array & p0, StreamOrDevice p1)
+mlx_sign	mlx::core::sign	generated	array sign(const array & p0, StreamOrDevice p1)
+mlx_sin	mlx::core::sin	generated	array sin(const array & p0, StreamOrDevice p1)
+mlx_sinh	mlx::core::sinh	generated	array sinh(const array & p0, StreamOrDevice p1)
+mlx_slice	mlx::core::slice	generated	array slice(const array & p0, Shape p1, Shape p2, Shape p3, StreamOrDevice p4)
+mlx_slice_dynamic	mlx::core::slice	generated	array slice(const array & p0, const array & p1, std::vector<int> p2, Shape p3, StreamOrDevice p4)
+mlx_slice_update	mlx::core::slice_update	generated	array slice_update(const array & p0, const array & p1, Shape p2, Shape p3, Shape p4, StreamOrDevice p5)
+mlx_slice_update_add	mlx::core::slice_update_add	generated	array slice_update_add(const array & p0, const array & p1, Shape p2, Shape p3, Shape p4, StreamOrDevice p5)
+mlx_slice_update_dynamic	mlx::core::slice_update	generated	array slice_update(const array & p0, const array & p1, const array & p2, std::vector<int> p3, StreamOrDevice p4)
+mlx_slice_update_max	mlx::core::slice_update_max	generated	array slice_update_max(const array & p0, const array & p1, Shape p2, Shape p3, Shape p4, StreamOrDevice p5)
+mlx_slice_update_min	mlx::core::slice_update_min	generated	array slice_update_min(const array & p0, const array & p1, Shape p2, Shape p3, Shape p4, StreamOrDevice p5)
+mlx_slice_update_prod	mlx::core::slice_update_prod	generated	array slice_update_prod(const array & p0, const array & p1, Shape p2, Shape p3, Shape p4, StreamOrDevice p5)
+mlx_softmax	mlx::core::softmax	generated	array softmax(const array & p0, bool p1, StreamOrDevice p2)
+mlx_softmax_axes	mlx::core::softmax	generated	array softmax(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3)
+mlx_softmax_axis	mlx::core::softmax	manual	the callee is defined inline in MLX's header
+mlx_sort	mlx::core::sort	generated	array sort(const array & p0, StreamOrDevice p1)
+mlx_sort_axis	mlx::core::sort	generated	array sort(const array & p0, int p1, StreamOrDevice p2)
+mlx_split	mlx::core::split	generated	std::vector<array> split(const array & p0, int p1, int p2, StreamOrDevice p3)
+mlx_split_sections	mlx::core::split	generated	std::vector<array> split(const array & p0, const Shape & p1, int p2, StreamOrDevice p3)
+mlx_sqrt	mlx::core::sqrt	generated	array sqrt(const array & p0, StreamOrDevice p1)
+mlx_square	mlx::core::square	generated	array square(const array & p0, StreamOrDevice p1)
+mlx_squeeze	mlx::core::squeeze	generated	array squeeze(const array & p0, StreamOrDevice p1)
+mlx_squeeze_axes	mlx::core::squeeze	generated	array squeeze(const array & p0, const std::vector<int> & p1, StreamOrDevice p2)
+mlx_squeeze_axis	mlx::core::squeeze	generated	array squeeze(const array & p0, int p1, StreamOrDevice p2)
+mlx_stack	mlx::core::stack	generated	array stack(const std::vector<array> & p0, StreamOrDevice p1)
+mlx_stack_axis	mlx::core::stack	generated	array stack(const std::vector<array> & p0, int p1, StreamOrDevice p2)
+mlx_std	mlx::core::std	generated	array std(const array & p0, bool p1, int p2, StreamOrDevice p3)
+mlx_std_axes	mlx::core::std	generated	array std(const array & p0, const std::vector<int> & p1, bool p2, int p3, StreamOrDevice p4)
+mlx_std_axis	mlx::core::std	generated	array std(const array & p0, int p1, bool p2, int p3, StreamOrDevice p4)
+mlx_stop_gradient	mlx::core::stop_gradient	generated	array stop_gradient(const array & p0, StreamOrDevice p1)
+mlx_subtract	mlx::core::subtract	generated	array subtract(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_sum	mlx::core::sum	generated	array sum(const array & p0, bool p1, StreamOrDevice p2)
+mlx_sum_axes	mlx::core::sum	generated	array sum(const array & p0, const std::vector<int> & p1, bool p2, StreamOrDevice p3)
+mlx_sum_axis	mlx::core::sum	generated	array sum(const array & p0, int p1, bool p2, StreamOrDevice p3)
+mlx_swapaxes	mlx::core::swapaxes	generated	array swapaxes(const array & p0, int p1, int p2, StreamOrDevice p3)
+mlx_take	mlx::core::take	generated	array take(const array & p0, const array & p1, StreamOrDevice p2)
+mlx_take_along_axis	mlx::core::take_along_axis	generated	array take_along_axis(const array & p0, const array & p1, int p2, StreamOrDevice p3)
+mlx_take_axis	mlx::core::take	generated	array take(const array & p0, const array & p1, int p2, StreamOrDevice p3)
+mlx_tan	mlx::core::tan	generated	array tan(const array & p0, StreamOrDevice p1)
+mlx_tanh	mlx::core::tanh	generated	array tanh(const array & p0, StreamOrDevice p1)
+mlx_tensordot	mlx::core::tensordot	generated	array tensordot(const array & p0, const array & p1, const std::vector<int> & p2, const std::vector<int> & p3, StreamOrDevice p4)
+mlx_tensordot_axis	mlx::core::tensordot	generated	array tensordot(const array & p0, const array & p1, const int p2, StreamOrDevice p3)
+mlx_tile	mlx::core::tile	generated	array tile(const array & p0, std::vector<int> p1, StreamOrDevice p2)
+mlx_to_fp8	mlx::core::to_fp8	generated	array to_fp8(array p0, StreamOrDevice p1)
+mlx_topk	mlx::core::topk	generated	array topk(const array & p0, int p1, StreamOrDevice p2)
+mlx_topk_axis	mlx::core::topk	generated	array topk(const array & p0, int p1, int p2, StreamOrDevice p3)
+mlx_trace	mlx::core::trace	generated	array trace(const array & p0, StreamOrDevice p1)
+mlx_trace_axes	mlx::core::trace	generated	array trace(const array & p0, int p1, int p2, int p3, Dtype p4, StreamOrDevice p5)
+mlx_transpose	mlx::core::transpose	generated	array transpose(const array & p0, StreamOrDevice p1)
+mlx_transpose_axes	mlx::core::transpose	generated	array transpose(const array & p0, std::vector<int> p1, StreamOrDevice p2)
+mlx_tri	mlx::core::tri	generated	array tri(int p0, int p1, int p2, Dtype p3, StreamOrDevice p4)
+mlx_tril	mlx::core::tril	generated	array tril(array p0, int p1, StreamOrDevice p2)
+mlx_triu	mlx::core::triu	generated	array triu(array p0, int p1, StreamOrDevice p2)
+mlx_trunc	mlx::core::trunc	generated	array trunc(const array & p0, StreamOrDevice p1)
+mlx_unflatten	mlx::core::unflatten	generated	array unflatten(const array & p0, int p1, Shape p2, StreamOrDevice p3)
+mlx_unique	mlx::core::unique	generated	std::vector<array> unique(const array & p0, int p1, bool p2, bool p3, bool p4, const std::optional<array> & p5, StreamOrDevice p6)
+mlx_unstack	mlx::core::unstack	generated	std::vector<array> unstack(const array & p0, StreamOrDevice p1)
+mlx_unstack_axis	mlx::core::unstack	generated	std::vector<array> unstack(const array & p0, int p1, StreamOrDevice p2)
+mlx_var	mlx::core::var	generated	array var(const array & p0, bool p1, int p2, StreamOrDevice p3)
+mlx_var_axes	mlx::core::var	generated	array var(const array & p0, const std::vector<int> & p1, bool p2, int p3, StreamOrDevice p4)
+mlx_var_axis	mlx::core::var	generated	array var(const array & p0, int p1, bool p2, int p3, StreamOrDevice p4)
+mlx_vecdot	mlx::core::vecdot	generated	array vecdot(const array & p0, const array & p1, int p2, StreamOrDevice p3)
+mlx_view	mlx::core::view	generated	array view(const array & p0, const Dtype & p1, StreamOrDevice p2)
+mlx_where	mlx::core::where	generated	array where(const array & p0, const array & p1, const array & p2, StreamOrDevice p3)
+mlx_zeros	mlx::core::zeros	generated	array zeros(const Shape & p0, Dtype p1, StreamOrDevice p2)
+mlx_zeros_like	mlx::core::zeros_like	generated	array zeros_like(const array & p0, StreamOrDevice p1)
+mlx_zeros_like_dtype	mlx::core::zeros_like	generated	array zeros_like(const array & p0, Dtype p1, StreamOrDevice p2)
+mlx_random_bernoulli	mlx::core::random::bernoulli	generated	array bernoulli(const array & p0, const Shape & p1, const std::optional<array> & p2, StreamOrDevice p3)
+mlx_random_bits	mlx::core::random::bits	generated	array bits(const Shape & p0, int p1, const std::optional<array> & p2, StreamOrDevice p3)
+mlx_random_categorical	mlx::core::random::categorical	generated	array categorical(const array & p0, int p1, const std::optional<array> & p2, StreamOrDevice p3)
+mlx_random_categorical_num_samples	mlx::core::random::categorical	generated	array categorical(const array & p0, int p1, int p2, const std::optional<array> & p3, StreamOrDevice p4)
+mlx_random_categorical_shape	mlx::core::random::categorical	generated	array categorical(const array & p0, int p1, const Shape & p2, const std::optional<array> & p3, StreamOrDevice p4)
+mlx_random_gumbel	mlx::core::random::gumbel	generated	array gumbel(const Shape & p0, Dtype p1, const std::optional<array> & p2, StreamOrDevice p3)
+mlx_random_key	mlx::core::random::key	generated	array key(uint64_t p0)
+mlx_random_laplace	mlx::core::random::laplace	generated	array laplace(const Shape & p0, Dtype p1, const float p2, const float p3, const std::optional<array> & p4, StreamOrDevice p5)
+mlx_random_multivariate_normal	mlx::core::random::multivariate_normal	generated	array multivariate_normal(const array & p0, const array & p1, const Shape & p2, Dtype p3, const std::optional<array> & p4, StreamOrDevice p5)
+mlx_random_normal	mlx::core::random::normal	manual	the callee is defined inline in MLX's header
+mlx_random_normal_broadcast	mlx::core::random::normal	generated	array normal(const Shape & p0, Dtype p1, const std::optional<array> & p2, const std::optional<array> & p3, const std::optional<array> & p4, StreamOrDevice p5)
+mlx_random_permutation	mlx::core::random::permutation	generated	array permutation(const array & p0, int p1, const std::optional<array> & p2, StreamOrDevice p3)
+mlx_random_permutation_arange	mlx::core::random::permutation	generated	array permutation(int p0, const std::optional<array> & p1, StreamOrDevice p2)
+mlx_random_randint	mlx::core::random::randint	generated	array randint(const array & p0, const array & p1, const Shape & p2, Dtype p3, const std::optional<array> & p4, StreamOrDevice p5)
+mlx_random_seed	mlx::core::random::seed	generated	void seed(uint64_t p0)
+mlx_random_split	mlx::core::random::split	generated	std::pair<array, array> split(const array & p0, StreamOrDevice p1)
+mlx_random_split_num	mlx::core::random::split	generated	array split(const array & p0, int p1, StreamOrDevice p2)
+mlx_random_truncated_normal	mlx::core::random::truncated_normal	generated	array truncated_normal(const array & p0, const array & p1, const Shape & p2, Dtype p3, const std::optional<array> & p4, StreamOrDevice p5)
+mlx_random_uniform	mlx::core::random::uniform	generated	array uniform(const array & p0, const array & p1, const Shape & p2, Dtype p3, const std::optional<array> & p4, StreamOrDevice p5)
+mlx_clear_streams	mlx::core::clear_streams	manual	streams and devices are hand-written in src/stream.cpp
+mlx_default_cpu_stream_new	mlx::core::default_stream	manual	streams and devices are hand-written in src/stream.cpp
+mlx_default_gpu_stream_new	mlx::core::default_stream	manual	streams and devices are hand-written in src/stream.cpp
+mlx_get_default_stream	mlx::core::default_stream	manual	streams and devices are hand-written in src/stream.cpp
+mlx_get_streams	mlx::core::get_streams	manual	streams and devices are hand-written in src/stream.cpp
+mlx_set_default_stream	mlx::core::set_default_stream	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_equal	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_free	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_from_thread_local	mlx::core::stream_from_thread_local_stream	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_get_device	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_get_index	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_new	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_new_device	mlx::core::new_stream	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_new_thread_unsafe	mlx::core::new_thread_unsafe_stream	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_set	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_thread_local_free	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_thread_local_new	mlx::core::new_thread_local_stream	manual	streams and devices are hand-written in src/stream.cpp
+mlx_stream_thread_local_set	-	manual	streams and devices are hand-written in src/stream.cpp
+mlx_synchronize	mlx::core::synchronize	manual	streams and devices are hand-written in src/stream.cpp
+mlx_synchronize_default	mlx::core::synchronize	manual	streams and devices are hand-written in src/stream.cpp
+mlx_synchronize_thread_local	mlx::core::synchronize	manual	streams and devices are hand-written in src/stream.cpp
+mlx_async_eval	mlx::core::async_eval	generated	void async_eval(std::vector<array> p0)
+mlx_checkpoint	mlx::core::checkpoint	manual	parameter type std::function<std::vector<array> (const std::vector<array> &)>
+mlx_custom_function	mlx::core::custom_function	manual	parameter type std::function<std::vector<array> (const std::vector<array> &)>
+mlx_custom_vjp	mlx::core::custom_vjp	manual	parameter type std::function<std::vector<array> (const std::vector<array> &)>
+mlx_eval	mlx::core::eval	generated	void eval(std::vector<array> p0)
+mlx_jvp	mlx::core::jvp	manual	parameter type const std::function<std::vector<array> (const std::vector<array> &)> &
+mlx_value_and_grad	mlx::core::value_and_grad	manual	parameter type const std::function<std::vector<array> (const std::vector<array> &)> &
+mlx_vjp	mlx::core::vjp	manual	parameter type const std::function<std::vector<array> (const std::vector<array> &)> &
+mlx_detail_vmap_replace	mlx::core::detail::vmap_replace	manual	vmap is refused in src/refused.cpp
+mlx_detail_vmap_trace	mlx::core::detail::vmap_trace	manual	vmap is refused in src/refused.cpp
+mlx_version	mlx::core::version	manual	C parameters not fed: ['str_']
