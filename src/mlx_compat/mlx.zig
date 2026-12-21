@@ -5433,9 +5433,8 @@ fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: ?*MapStrStrBo
         const cb = t.cbox.?;
         try ensureHostReadable(cb);
         const nb = cb.tensor.nbytes();
-        // Match stock MLX parity: refuse zero-byte tensors.
-        if (nb == 0) return error.EmptyTensor;
-        if (cb.tensor.host_ptr == null and cb.tensor.inline_ptr == null) {
+        // Stock writes a zero-byte tensor as an empty span (equal offsets, no bytes).
+        if (nb > 0 and cb.tensor.host_ptr == null and cb.tensor.inline_ptr == null) {
             return error.UnreadableBuffer;
         }
         const next_off = std.math.add(u64, cur_off, @as(u64, @intCast(nb))) catch return error.SizeOverflow;
@@ -5496,6 +5495,7 @@ fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: ?*MapStrStrBo
     for (tensors) |t| {
         const cb = t.cbox.?;
         const nb = cb.tensor.nbytes();
+        if (nb == 0) continue;
         const ptr: [*]const u8 = cb.tensor.host_ptr orelse @ptrCast(cb.tensor.inline_ptr.?);
         chunks.appendAssumeCapacity(ptr[0..nb]);
     }
