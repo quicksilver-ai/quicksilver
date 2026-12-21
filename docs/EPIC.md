@@ -13,6 +13,17 @@ Both release decisions are open. Each track epic lists the gates that would answ
 
 The [Qwen4 port page](QWEN4-PORT.md) and its architecture diagram map the Metal port to the serving plugin and its three execution paths.
 
+## Scope
+
+This section owns the project scope. The maintainers set it on 2026-12-21:
+
+- Active: Apple Silicon Metal.
+- Deferred: CUDA. The CUDA pages, plans and issues stay open as a record, and no new CUDA work starts.
+- Later: AMD. AMD support comes later; it is not active work. The AMD pages and issues stay open.
+- Closed: the Lean proof work.
+
+The track pages in [engine workflows](ENGINE-WORKFLOWS.md#delivery-tracks) keep their criteria. The status line of each CUDA and AMD track page says that the track is deferred.
+
 ## Shared boundary
 
 Every backend implements one table of functions, `backend.VTable` (`src/backend/backend.zig`). A backend plugin is built for one backend ABI version, the version of that C interface (`QS_BACKEND_ABI_VERSION` in `src/backend/registry.zig`). An endpoint is a backend name that a device profile lists, such as `metal`, `cuda`, `hip` or `rdna4`. A recipe tunes the runtime for one device ([engine workflows](ENGINE-WORKFLOWS.md)). The base configuration is a run with no recipe, so the runtime uses its default settings.

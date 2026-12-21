@@ -1,6 +1,6 @@
 # RDNA device and kernel compatibility
 
-**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #118](https://github.com/quicksilver-ai/quicksilver/issues/118).
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #118](https://github.com/quicksilver-ai/quicksilver/issues/118). Deferred: the 2026-12-21 [scope](EPIC.md#scope) defers AMD work; it is not active.
 
 This track would qualify AMD RDNA 3.5 and RDNA 4 GPUs as hardware targets behind the existing backends. On main, both AMD backends are stubs: [`hip`](HIP-COMPAT-EPIC.md) and `rdna4_hsa` (`src/backend/rdna4_hsa.zig`). The `rdna4_hsa` backend would drive RDNA 4 (gfx12) GPUs through HSA queues, AMD's low-level dispatch interface. Quickdevice's built-in catalog (`packages/quickdevice/src/probe.zig`) has entries for RDNA 4 cards and the CDNA 3 MI300X, but none for RDNA 3.5. Two RDNA 4 serving recipes (`recipes/rdna4/gfx1200.yaml`, `recipes/rdna4/gfx1201.yaml`) match those GPUs; [issue #56](https://github.com/quicksilver-ai/quicksilver/issues/56) tracks pinning and validating external AMD kernels such as `ROCm/plasm`.
 
