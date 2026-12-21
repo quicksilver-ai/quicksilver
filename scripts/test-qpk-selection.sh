@@ -430,7 +430,7 @@ test ! -e .quickpack/backends/quickmetal/zig-out
 "$qpk" install --endpoint metal --device apple-m4 --allow-builds
 test "$(wc -l < "$tmp/fakebin/invoked" | tr -d ' ')" -eq 1
 grep -Fq "build quickmetal -Doptimize=ReleaseFast" "$tmp/fakebin/invoked"
-"$qpk" verify
+"$qpk" verify --endpoint metal --device apple-m4
 
 cat > "$tmp/cuda-device.yaml" <<'YAML'
 schema_version: 1
