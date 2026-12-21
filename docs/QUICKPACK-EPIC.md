@@ -30,7 +30,7 @@ Give Quickdevice a versioned profile and fixture corpus. Record the provenance o
 
 ## [Q3](https://github.com/quicksilver-ai/quicksilver/issues/42) · Install and recover
 
-Separate fetch, verification, extraction, policy checks, optional authorized build, staging and atomic activation. Restrict archive contents to staging. Keep dependency scripts disabled without explicit permission. Record license decisions and notices for native and adapted inputs. Protect active generations during concurrent installs and garbage collection.
+Separate fetch, verification, extraction, policy checks, optional authorized build, staging and atomic activation. Restrict archive contents to staging. Keep dependency scripts disabled without explicit permission. Record license decisions and notices for native and adapted inputs. Run one `qpk` command at a time per project and store; recover interrupted generations before the next command reads project state and protect active rollback chains during garbage collection.
 
 **Exit** Inject interruption at every transition, disk exhaustion and simultaneous writers. Readers see one complete generation. Tampered content, denied licenses and unauthorized scripts never activate. Rollback works offline. Reclamation preserves pinned and in-use objects.
 

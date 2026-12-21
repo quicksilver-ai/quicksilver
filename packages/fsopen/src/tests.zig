@@ -568,3 +568,107 @@ test "fsopen (#962): removeStaleTemps checkAllAllocationFailures has no leak" {
     };
     try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ io, tmp.dir, dir.fd });
 }
+
+test "fsopen: readOptional and statOptional return null only on NotFound and refuse symlinks, wrong kinds, ENOTDIR, and unreadable" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "anchor/sub");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "anchor/real.txt", .data = "hello-opt" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "anchor/big.txt", .data = "0123456789abcdef" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "anchor/unreadable.txt", .data = "secret" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/ext.txt", .data = "ext" });
+    try tmp.dir.createDirPath(io, "outside/extdir");
+
+    const anchor_path = try std.fmt.allocPrint(a, "{s}/anchor", .{root});
+    defer a.free(anchor_path);
+    const leaf_link = try std.fmt.allocPrint(a, "{s}/anchor/leaf-link.txt", .{root});
+    defer a.free(leaf_link);
+    try symlinkPath(a, "real.txt", leaf_link);
+    const dir_link = try std.fmt.allocPrint(a, "{s}/anchor/dir-link", .{root});
+    defer a.free(dir_link);
+    try symlinkPath(a, "../outside", dir_link);
+    const dangling = try std.fmt.allocPrint(a, "{s}/anchor/dangling.txt", .{root});
+    defer a.free(dangling);
+    try symlinkPath(a, "no-such-target.txt", dangling);
+    const fifo = try std.fmt.allocPrint(a, "{s}/anchor/trap.fifo", .{root});
+    defer a.free(fifo);
+    try mkfifoPath(a, fifo);
+    const unread = try std.fmt.allocPrint(a, "{s}/anchor/unreadable.txt", .{root});
+    defer a.free(unread);
+    try chmodPath(a, unread, 0o000);
+    defer chmodPath(a, unread, 0o600) catch {};
+
+    try tmp.dir.createDirPath(io, "anchor/locked_dir");
+    const locked_dir = try std.fmt.allocPrint(a, "{s}/anchor/locked_dir", .{root});
+    defer a.free(locked_dir);
+    try chmodPath(a, locked_dir, 0o000);
+    defer chmodPath(a, locked_dir, 0o700) catch {};
+
+    var anchor = try fsopen.openDir(a, fsopen.CWD, anchor_path, .{ .source = .typed, .max_bytes = 0 });
+    defer anchor.close();
+
+    // 1. Absent file and missing parent -> null.
+    try std.testing.expectEqual(@as(?[]u8, null), try fsopen.readOptional(a, anchor.fd, "missing.txt", .{ .source = .project, .max_bytes = 1024 }));
+    try std.testing.expectEqual(@as(?[]u8, null), try fsopen.readOptional(a, anchor.fd, "missing-parent/child.txt", .{ .source = .project, .max_bytes = 1024 }));
+    try std.testing.expectEqual(@as(?fsopen.Stat, null), try fsopen.statOptional(a, anchor.fd, "missing.txt", .{ .source = .project, .max_bytes = 0 }, .file));
+    try std.testing.expectEqual(@as(?fsopen.Stat, null), try fsopen.statOptional(a, anchor.fd, "missing-parent/child.txt", .{ .source = .project, .max_bytes = 0 }, .file));
+    try std.testing.expectEqual(@as(?fsopen.Stat, null), try fsopen.statOptional(a, anchor.fd, "missing-dir", .{ .source = .project, .max_bytes = 0 }, .directory));
+    try std.testing.expectEqual(@as(?fsopen.Stat, null), try fsopen.statOptional(a, anchor.fd, "missing-parent/sub", .{ .source = .project, .max_bytes = 0 }, .directory));
+
+    // 2. Present regular file and directory.
+    const got = (try fsopen.readOptional(a, anchor.fd, "real.txt", .{ .source = .project, .max_bytes = 1024 })).?;
+    defer a.free(got);
+    try std.testing.expectEqualStrings("hello-opt", got);
+    const fstat = (try fsopen.statOptional(a, anchor.fd, "real.txt", .{ .source = .project, .max_bytes = 0 }, .file)).?;
+    try std.testing.expectEqual(fsopen.Kind.file, fstat.kind);
+    const dstat = (try fsopen.statOptional(a, anchor.fd, "sub", .{ .source = .project, .max_bytes = 0 }, .directory)).?;
+    try std.testing.expectEqual(fsopen.Kind.directory, dstat.kind);
+
+    // 3. Wrong kind is refused (never null).
+    try std.testing.expectError(fsopen.Error.NotDir, fsopen.statOptional(a, anchor.fd, "real.txt", .{ .source = .project, .max_bytes = 0 }, .directory));
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.statOptional(a, anchor.fd, "sub", .{ .source = .project, .max_bytes = 0 }, .file));
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.readOptional(a, anchor.fd, "sub", .{ .source = .project, .max_bytes = 1024 }));
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.readOptional(a, anchor.fd, "trap.fifo", .{ .source = .project, .max_bytes = 1024 }));
+    try std.testing.expectError(fsopen.Error.NotRegular, fsopen.statOptional(a, anchor.fd, "trap.fifo", .{ .source = .project, .max_bytes = 0 }, .file));
+    try std.testing.expectError(fsopen.Error.NotDir, fsopen.statOptional(a, anchor.fd, "trap.fifo", .{ .source = .project, .max_bytes = 0 }, .directory));
+
+    // 4. Symlinks (live, dir, dangling, parent) are refused for .project/.field/.walk.
+    for ([_]fsopen.Source{ .project, .field, .walk }) |src| {
+        try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.readOptional(a, anchor.fd, "leaf-link.txt", .{ .source = src, .max_bytes = 1024 }));
+        try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.readOptional(a, anchor.fd, "dangling.txt", .{ .source = src, .max_bytes = 1024 }));
+        try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.readOptional(a, anchor.fd, "dir-link/ext.txt", .{ .source = src, .max_bytes = 1024 }));
+        try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOptional(a, anchor.fd, "leaf-link.txt", .{ .source = src, .max_bytes = 0 }, .file));
+        try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOptional(a, anchor.fd, "dangling.txt", .{ .source = src, .max_bytes = 0 }, .file));
+        try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOptional(a, anchor.fd, "dir-link", .{ .source = src, .max_bytes = 0 }, .directory));
+        try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOptional(a, anchor.fd, "dir-link/ext.txt", .{ .source = src, .max_bytes = 0 }, .file));
+        try std.testing.expectError(fsopen.Error.PathEscape, fsopen.statOptional(a, anchor.fd, "../outside/ext.txt", .{ .source = src, .max_bytes = 0 }, .file));
+        try std.testing.expectError(fsopen.Error.PathEscape, fsopen.readOptional(a, anchor.fd, "../outside/ext.txt", .{ .source = src, .max_bytes = 1024 }));
+    }
+
+    // 5. statOptional under .typed follows parent symlinks but still refuses leaf symlinks.
+    const typed_child = (try fsopen.statOptional(a, anchor.fd, "dir-link/ext.txt", .{ .source = .typed, .max_bytes = 0 }, .file)).?;
+    try std.testing.expectEqual(fsopen.Kind.file, typed_child.kind);
+    const typed_dir = (try fsopen.statOptional(a, anchor.fd, "dir-link/extdir", .{ .source = .typed, .max_bytes = 0 }, .directory)).?;
+    try std.testing.expectEqual(fsopen.Kind.directory, typed_dir.kind);
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOptional(a, anchor.fd, "leaf-link.txt", .{ .source = .typed, .max_bytes = 0 }, .file));
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOptional(a, anchor.fd, "dangling.txt", .{ .source = .typed, .max_bytes = 0 }, .file));
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.statOptional(a, anchor.fd, "dir-link", .{ .source = .typed, .max_bytes = 0 }, .directory));
+
+    // 6. ENOTDIR (regular file used as parent dir) is refused, never null.
+    try std.testing.expectError(fsopen.Error.NotDir, fsopen.readOptional(a, anchor.fd, "real.txt/child", .{ .source = .project, .max_bytes = 1024 }));
+    try std.testing.expectError(fsopen.Error.NotDir, fsopen.statOptional(a, anchor.fd, "real.txt/child", .{ .source = .project, .max_bytes = 0 }, .file));
+    try std.testing.expectError(fsopen.Error.NotDir, fsopen.statOptional(a, anchor.fd, "real.txt/child", .{ .source = .typed, .max_bytes = 0 }, .file));
+
+    // 7. TooLarge and AccessDenied are refused (never null).
+    try std.testing.expectError(fsopen.Error.TooLarge, fsopen.readOptional(a, anchor.fd, "big.txt", .{ .source = .project, .max_bytes = 4 }));
+    if (std.c.geteuid() != 0) {
+        try std.testing.expectError(fsopen.Error.AccessDenied, fsopen.readOptional(a, anchor.fd, "unreadable.txt", .{ .source = .project, .max_bytes = 1024 }));
+        try std.testing.expectError(fsopen.Error.AccessDenied, fsopen.statOptional(a, anchor.fd, "locked_dir/any", .{ .source = .project, .max_bytes = 0 }, .file));
+    }
+}

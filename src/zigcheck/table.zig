@@ -1190,13 +1190,6 @@ pub const rows = [_]Row{
                 .remover = "#369: route GgufWriter.writeToFile via fsopen.replaceFile",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "acquireMode" },
-                .name = "openatZ",
-                .count = 1,
-                .reason = "flock writer lock directory handle",
-                .remover = "none: lock file open",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "deleteFileDurable" },
                 .name = "deleteFile",
                 .count = 1,
@@ -1225,13 +1218,6 @@ pub const rows = [_]Row{
                 .remover = "none: transactional activation rename/exchange",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "publishTransaction" },
-                .name = "deleteFile",
-                .count = 2,
-                .reason = "transaction temp/journal cleanup in activation staging",
-                .remover = "none: transaction staging cleanup",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "rename" },
                 .name = "rename",
                 .count = 1,
@@ -1251,13 +1237,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "durable fsync open of activation file or directory handle",
                 .remover = "none: durable fsync handle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fault_cli.zig", .decl = "inject" },
-                .name = "openatZ",
-                .count = 2,
-                .reason = "test-only fault-injection CLI binary pause gate",
-                .remover = "none: test-only fault_cli binary",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.deinit" },
@@ -1610,23 +1589,9 @@ pub const rows = [_]Row{
                 .remover = "none: managed runtime staging lifecycle",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "installVersion" },
-                .name = "statFile",
-                .count = 1,
-                .reason = "managed runtime tool installation staging, verification, and cleanup",
-                .remover = "none: managed runtime staging lifecycle",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "rollbackVersion" },
                 .name = "createDirPath",
                 .count = 1,
-                .reason = "managed runtime tool installation staging, verification, and cleanup",
-                .remover = "none: managed runtime staging lifecycle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "useVersion" },
-                .name = "statFile",
-                .count = 2,
                 .reason = "managed runtime tool installation staging, verification, and cleanup",
                 .remover = "none: managed runtime staging lifecycle",
             },
@@ -2113,13 +2078,6 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "readControlledFile" },
-                .name = "typed",
-                .count = 1,
-                .reason = "absolute parent directory anchor for controlled transaction file",
-                .remover = "none: audited typed parent anchor",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "writeFileDurable" },
                 .name = "typed",
                 .count = 1,
@@ -2129,29 +2087,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "detectAndSynthesize" },
                 .name = "typed",
-                .count = 3,
+                .count = 1,
                 .reason = "CLI/caller-supplied model directory path",
-                .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "dirHasWeightFile" },
-                .name = "typed",
-                .count = 1,
-                .reason = "caller-supplied model directory path",
-                .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "fileInDirIsReg" },
-                .name = "typed",
-                .count = 1,
-                .reason = "caller-supplied model directory path",
-                .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "readRegularFileAlloc" },
-                .name = "typed",
-                .count = 1,
-                .reason = "caller-supplied model/recipe file parent directory",
                 .remover = "none: audited typed source",
             },
             .{
@@ -2209,6 +2146,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "CLI skill install output path outside project",
                 .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "findScanProjectRoot" },
+                .name = "typed",
+                .count = 1,
+                .reason = "ancestor directory anchor for quickpack.yaml lookup (qpk-optional-read rev 2.2 §4.1)",
+                .remover = "none: audited typed anchor",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "validatePublishPackage" },
@@ -2316,11 +2260,11 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "rollbackVersion" },
+                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "openRuntimeAnchor" },
                 .name = "typed",
-                .count = 2,
-                .reason = "managed runtime version directory",
-                .remover = "none: audited typed source",
+                .count = 1,
+                .reason = "toolchainsRoot anchor opened once for symlinked HOME ancestors (qpk-optional-read rev 2.2 §4.1)",
+                .remover = "none: audited typed anchor",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/scanner.zig", .decl = "openRootDirNoFollow" },
@@ -2950,13 +2894,6 @@ pub const rows = [_]Row{
                 .remover = "none: build.zig build graph",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "acquireMode" },
-                .name = "std.posix.openatZ",
-                .count = 1,
-                .reason = "routed in a follow-up",
-                .remover = "#909: route remaining raw path ops through fsopen",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "deleteFileDurable" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
@@ -2978,13 +2915,6 @@ pub const rows = [_]Row{
                 .remover = "none: transaction staging cleanup",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "publishTransaction" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
-                .reason = "transaction temp/journal cleanup in activation staging",
-                .remover = "none: transaction staging cleanup",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "syncDir" },
                 .name = "std.posix.openatZ",
                 .count = 1,
@@ -2997,13 +2927,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "routed in a follow-up",
                 .remover = "#909: route remaining raw path ops through fsopen",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fault_cli.zig", .decl = "inject" },
-                .name = "std.posix.openatZ",
-                .count = 2,
-                .reason = "test-only fault-injection CLI binary pause gate",
-                .remover = "none: test-only fault_cli binary",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "GraphResolver.deinit" },
@@ -3227,13 +3150,6 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "rollbackVersion" },
-                .name = "std.Io.Dir.cwd",
-                .count = 1,
-                .reason = "managed runtime tool installation staging, verification, and cleanup",
-                .remover = "none: managed runtime staging lifecycle",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/runtime.zig", .decl = "useVersion" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
                 .reason = "managed runtime tool installation staging, verification, and cleanup",
@@ -3557,13 +3473,6 @@ pub const rows = [_]Row{
                 .remover = "none: non-filesystem sysctl probe",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "flock" },
-                .name = "flock",
-                .count = 1,
-                .reason = "advisory file-descriptor lock for atomic activation",
-                .remover = "none: fd-only libc lock",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "rename" },
                 .name = "rename",
                 .count = 1,
@@ -3604,13 +3513,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "libc free for realpath buffer",
                 .remover = "none: non-filesystem libc allocator free",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.getpid" },
-                .name = "getpid",
-                .count = 1,
-                .reason = "process ID for temporary staging directory naming",
-                .remover = "none: non-filesystem process ID query",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "c_sys.rmdir" },

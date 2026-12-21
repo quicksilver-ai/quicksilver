@@ -89,22 +89,7 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\
 ;
 
-fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
-    _ = io;
-    const text = fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
-        .source = .project,
-        .max_bytes = 4 * 1024 * 1024,
-    }) catch |err| switch (err) {
-        fsopen.Error.NotFound => {
-            std.debug.print("qpk: '{s}' not found (run `qpk init` first)\n", .{manifest.MANIFEST_FILE});
-            return error.ManifestNotFound;
-        },
-        else => {
-            std.debug.print("qpk: failed to read '{s}': {s}\n", .{ manifest.MANIFEST_FILE, @errorName(err) });
-            return err;
-        },
-    };
-    defer allocator.free(text);
+fn parseManifestText(allocator: std.mem.Allocator, text: []const u8) !manifest.Manifest {
     return manifest.Manifest.parseFromYaml(allocator, text) catch |err| {
         if (err == error.UnsupportedBackendRdna) {
             std.debug.print("qpk: AMD backends are excluded from this release\n", .{});
@@ -122,8 +107,26 @@ fn readManifest(allocator: std.mem.Allocator, io: std.Io) !manifest.Manifest {
             std.debug.print("qpk: invalid 'patches:' entry in '{s}'\n", .{manifest.MANIFEST_FILE});
         } else if (err == error.InvalidLimits) {
             std.debug.print("qpk: invalid 'limits:' entry in '{s}' (expected positive integer 'entries' and/or 'bytes')\n", .{manifest.MANIFEST_FILE});
+        } else {
+            std.debug.print("qpk: malformed '{s}': {s}\n", .{ manifest.MANIFEST_FILE, @errorName(err) });
         }
         return err;
+    };
+}
+
+fn parseOptionalManifest(allocator: std.mem.Allocator, source: anytype) !?manifest.Manifest {
+    const text_opt = source.manifest() catch |err| {
+        std.debug.print("qpk: failed to read '{s}': {s}\n", .{ manifest.MANIFEST_FILE, @errorName(err) });
+        return err;
+    };
+    const text = text_opt orelse return null;
+    return try parseManifestText(allocator, text);
+}
+
+fn parseManifestFromGen(allocator: std.mem.Allocator, gen: *const activation.Generation) !manifest.Manifest {
+    return (try parseOptionalManifest(allocator, gen)) orelse {
+        std.debug.print("qpk: '{s}' not found (run `qpk init` first)\n", .{manifest.MANIFEST_FILE});
+        return error.ManifestNotFound;
     };
 }
 
@@ -158,16 +161,6 @@ fn resolveTargetContext(
         .decl = decl,
         .probe = probe,
     };
-}
-
-fn writeManifest(allocator: std.mem.Allocator, io: std.Io, m: *const manifest.Manifest) !void {
-    _ = io;
-    const out = try m.serialize(allocator);
-    defer allocator.free(out);
-    try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, out, .{
-        .source = .project,
-        .max_bytes = 0,
-    });
 }
 
 fn cmdInit(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -244,7 +237,10 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const no_install = parsed.has("--no-install");
 
-    var m = try readManifest(allocator, io);
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
+
+    var m = try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
 
     var dep = manifest.parseShorthandSpec(allocator, spec_str, explicit_name, explicit_kind) catch |err| {
@@ -294,7 +290,7 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     // Fail closed on legacy v1/v2 lockfiles before editing quickpack.yaml.
     {
         const resolution = @import("resolution.zig");
-        var existing_lock = try resolution.load(allocator, io, false);
+        var existing_lock = try resolution.parseFromGeneration(allocator, &gen, "qpk add", true, "");
         defer existing_lock.deinit();
         if (existing_lock.isLegacy()) {
             std.debug.print("qpk add: legacy v{d} lockfile cannot be used; run `qpk lock` to migrate\n", .{existing_lock.legacy_version.?});
@@ -308,51 +304,20 @@ fn cmdAdd(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = m.removeDep(dep.name);
     try m.deps.append(allocator, dep);
     dep_owned = false;
-    const names = [_][]const u8{dep_name};
-    const install_opts: ?InstallOptions = if (no_install) null else .{
-        .mode = .resolve_add,
-        .explicit_ep = explicit_ep,
-        .positionals = &names,
-        .inline_already_expanded = true,
-    };
-    try saveAndInstall(ctx, &m, install_opts);
-    std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
-}
-
-fn saveAndInstall(
-    ctx: *Ctx,
-    m: *const manifest.Manifest,
-    opts: ?InstallOptions,
-) anyerror!void {
-    const allocator = ctx.gpa;
-    const before = try fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
-        .source = .project,
-        .max_bytes = 4 * 1024 * 1024,
-    });
-    defer allocator.free(before);
     const proposed = try m.serialize(allocator);
     defer allocator.free(proposed);
-    try fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, proposed, .{
-        .source = .project,
-        .max_bytes = 0,
-    });
-    errdefer {
-        // Never overwrite edits made while a fetch was in progress.
-        if (fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
-            .source = .project,
-            .max_bytes = 4 * 1024 * 1024,
-        })) |now| {
-            defer allocator.free(now);
-            if (std.mem.eql(u8, now, proposed)) {
-                fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, before, .{
-                    .source = .project,
-                    .max_bytes = 0,
-                }) catch
-                    std.debug.print("qpk: failed to restore quickpack.yaml\n", .{});
-            }
-        } else |_| {}
+    if (no_install) {
+        try gen.writeManifest(proposed);
+    } else {
+        const names = [_][]const u8{dep_name};
+        try runInstallWithGen(ctx, &gen, &m, proposed, .{
+            .mode = .resolve_add,
+            .explicit_ep = explicit_ep,
+            .positionals = &names,
+            .inline_already_expanded = true,
+        });
     }
-    if (opts) |install_opts| try runInstall(ctx, install_opts);
+    std.debug.print("qpk: added '{s}' to {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
 }
 
 fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -362,30 +327,23 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var m = try readManifest(allocator, io);
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
+    var m = try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
     if (!m.removeDep(dep_name)) {
         std.debug.print("qpk: dependency '{s}' not found\n", .{dep_name});
         return error.NotFound;
     }
+    const proposed = try m.serialize(allocator);
+    defer allocator.free(proposed);
     const resolution = @import("resolution.zig");
-    var lock = try resolution.load(allocator, io, false);
+    var lock = try resolution.parseFromGeneration(allocator, &gen, "qpk", true, "");
     defer lock.deinit();
     if (lock.isLegacy()) {
         std.debug.print("qpk remove: legacy v{d} lockfile cannot be used; run `qpk lock` to migrate\n", .{lock.legacy_version.?});
         return error.LegacyLockfile;
     }
-    const observed_epoch = try activation.readEpoch(allocator, io, ".qpk-history");
-    const before = try fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
-        .source = .project,
-        .max_bytes = 4 * 1024 * 1024,
-    });
-    defer allocator.free(before);
-    try writeManifest(allocator, io, &m);
-    errdefer fsopen.replaceFile(allocator, fsopen.CWD, manifest.MANIFEST_FILE, before, .{
-        .source = .project,
-        .max_bytes = 0,
-    }) catch {};
     var has_dep_in_lock = lock.findEntry(dep_name) != null;
     if (!has_dep_in_lock) {
         for (lock.sections.items) |*sec| {
@@ -408,18 +366,19 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             for (provided_backends) |pb| allocator.free(pb);
             if (provided_backends.len > 0) allocator.free(provided_backends);
         }
-        _ = try fetcher.installTransactional(allocator, io, &m, &lock, &.{}, rc.probe.endpoint, .{
+        _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, &lock, &.{}, rc.probe.endpoint, .{
             .remove_root = dep_name,
             .device = rc.probe.device,
             .device_profile = &rc.probe.device_profile,
             .provided_backends = @ptrCast(provided_backends),
-            .expected_epoch = observed_epoch,
             .inputs_digest = inputs,
             .tool_env = ctx.cli_env.toolEnv(),
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = ctx.cli_env.buildPath(),
         });
+        try fetcher.checkpoint("crash:before-manifest");
     }
+    try gen.writeManifest(proposed);
     std.debug.print("qpk: removed '{s}' from {s}\n", .{ dep_name, manifest.MANIFEST_FILE });
 }
 
@@ -490,6 +449,18 @@ fn cmdApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 }
 
 fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
+    var gen = try fetcher.openGeneration(ctx.gpa, ctx.io);
+    defer gen.deinit();
+    return runInstallWithGen(ctx, &gen, null, null, opts);
+}
+
+fn runInstallWithGen(
+    ctx: *Ctx,
+    gen: *activation.Generation,
+    preloaded_m: ?*manifest.Manifest,
+    preloaded_proposed: ?[]const u8,
+    opts: InstallOptions,
+) anyerror!void {
     const allocator = ctx.gpa;
     const io = ctx.io;
     const mode = opts.mode;
@@ -528,9 +499,7 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
     if (request != null and (allow_builds or frozen or offline or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
     const locked_mode = frozen or offline;
     if (locked_mode and (allow_update or inline_specs.items.len != 0 or filter_names.items.len != 0)) return error.InvalidArgs;
-    var reader_lease: ?activation.ReaderLease = if (locked_mode) try fetcher.openReaderLease(allocator, io) else null;
-    defer if (reader_lease) |*rl| rl.deinit();
-    var lf = try resolution.load(allocator, io, locked_mode or allow_update);
+    var lf = try resolution.parseFromGeneration(allocator, gen, "qpk", !(locked_mode or allow_update), "");
     defer lf.deinit();
     if (lf.isLegacy() and (mode == .install or mode == .resolve_add)) {
         std.debug.print("qpk: legacy v{d} lockfile cannot be used with {s}; run `qpk lock` to migrate\n", .{
@@ -539,12 +508,14 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
         });
         return error.LegacyLockfile;
     }
-    const observed_epoch = try activation.readEpoch(allocator, io, ".qpk-history");
 
-    var m = try readManifest(allocator, io);
-    defer m.deinit();
+    var owned_m: ?manifest.Manifest = if (preloaded_m == null) try parseManifestFromGen(allocator, gen) else null;
+    defer if (owned_m) |*om| om.deinit();
+    const m: *manifest.Manifest = preloaded_m orelse &owned_m.?;
 
-    // Resolve the whole batch against one manifest and publish one generation.
+    // Resolve inline specs in memory and write `quickpack.yaml` only after commit.
+    var inline_proposed: ?[]u8 = null;
+    defer if (inline_proposed) |p| allocator.free(p);
     if (inline_specs.items.len > 0) {
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(allocator);
@@ -561,20 +532,12 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
             _ = m.removeDep(dep.name);
             try m.deps.append(allocator, dep);
         }
-        return saveAndInstall(ctx, &m, .{
-            .mode = mode,
-            .explicit_ep = explicit_ep,
-            .explicit_dev = explicit_dev,
-            .allow_builds = allow_builds,
-            .no_build = no_build,
-            .positionals = filter_names.items,
-            .inline_already_expanded = true,
-        });
+        inline_proposed = try m.serialize(allocator);
     }
 
-    var rc = try resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
+    var rc = try resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), m, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
-    recipe.printDeviceSummaryLine(allocator, &m, &rc.probe);
+    recipe.printDeviceSummaryLine(allocator, m, &rc.probe);
 
     // A direct approval should resolve just that root and its dependencies.
     // Transitive approvals still need the full graph to locate their slot.
@@ -599,7 +562,7 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
     if (locked_mode) {
         const fm = try resolution.checkFingerprint(
             &lf,
-            &m,
+            m,
             rc.probe.endpoint,
             &rc.probe.device_profile,
             allow_builds,
@@ -607,7 +570,7 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
         );
         inputs = fm.inputs;
         sort_lists = fm.sort_lists;
-        switch (try resolution.preflight(io, &lf, fm.section, &m, rc.probe.endpoint, &rc.probe.device_profile, fm.expected, offline)) {
+        switch (try resolution.preflight(io, &lf, fm.section, m, rc.probe.endpoint, &rc.probe.device_profile, fm.expected, offline)) {
             .warm => {
                 try fetcher.runtimeLibrariesForSection(allocator, manifest.STORE_DIR, fm.section, null);
                 std.debug.print("qpk: verified {d} locked packages from local store\n", .{fm.section.entries.items.len});
@@ -620,23 +583,19 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
             },
         }
     } else {
-        inputs = try resolution.prepare(&m);
+        inputs = try resolution.prepare(m);
     }
 
-    if (reader_lease) |*rl| {
-        rl.deinit();
-        reader_lease = null;
-    }
-    try fetcher.checkpoint("pause:before-lock");
     const provided_backends = try m.providedBackendsAlloc(allocator);
     defer {
         for (provided_backends) |pb| allocator.free(pb);
         if (provided_backends.len > 0) allocator.free(provided_backends);
     }
-    const installed = try fetcher.installTransactional(
+    const installed = try fetcher.installTransactionalWithGen(
         allocator,
         io,
-        &m,
+        gen,
+        m,
         &lf,
         filter_names.items,
         rc.probe.endpoint,
@@ -651,13 +610,17 @@ fn runInstall(ctx: *Ctx, opts: InstallOptions) anyerror!void {
             .inputs_digest = inputs,
             .expected_fingerprint = expected_fingerprint,
             .expected_section_key = expected_section_key,
-            .expected_epoch = observed_epoch,
             .sort_lists = sort_lists,
             .tool_env = ctx.cli_env.toolEnv(),
             .home_env = ctx.cli_env.homeEnv(),
             .build_path = ctx.cli_env.buildPath(),
         },
     );
+
+    if (preloaded_proposed orelse inline_proposed) |proposed| {
+        try fetcher.checkpoint("crash:before-manifest");
+        try gen.writeManifest(proposed);
+    }
 
     if (frozen) {
         std.debug.print("qpk: installed {d} packages matching the frozen lock\n", .{installed});
@@ -697,7 +660,9 @@ fn cmdAdapt(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         loaded_ov = try adapter.AdapterOverlay.loadTypedOverlayFile(allocator, op);
     }
 
-    var root_m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
+    var root_m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (root_m_opt) |*rm| rm.deinit();
     const policy_opt: ?*const license.LicensePolicy = if (root_m_opt) |*rm|
         (if (rm.license_policy) |*lp| lp else null)
@@ -753,8 +718,8 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var lease = try fetcher.openReaderLease(allocator, io);
-    defer lease.deinit();
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
 
     const cwd_path = try std.process.currentPathAlloc(io, allocator);
     defer allocator.free(cwd_path);
@@ -778,16 +743,8 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
         // First check root manifest entry (supports recipe overrides + consumer overrides + exact store kind).
         var found_via_manifest = false;
-        const root_txt_opt: ?[]u8 = fsopen.readAlloc(allocator, fsopen.CWD, manifest.MANIFEST_FILE, .{
-            .source = .project,
-            .max_bytes = 4 * 1024 * 1024,
-        }) catch |err| switch (err) {
-            fsopen.Error.NotFound => null,
-            else => return err,
-        };
-        if (root_txt_opt) |root_txt| {
-            defer allocator.free(root_txt);
-            var root_m = try manifest.Manifest.parseFromYaml(allocator, root_txt);
+        if (try parseOptionalManifest(allocator, &gen)) |root_m_val| {
+            var root_m = root_m_val;
             defer root_m.deinit();
             var probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), &root_m);
             defer probe.deinit(allocator);
@@ -856,7 +813,7 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             if (dep_manifest.loadDepManifestAt(allocator, io, ".")) |maybe_m| {
                 if (maybe_m) |loaded| break :blk_rm loaded;
             } else |err| return err;
-            break :blk_rm readManifest(allocator, io) catch |err| {
+            break :blk_rm parseManifestFromGen(allocator, &gen) catch |err| {
                 if (err == error.ManifestNotFound) {
                     var probe = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, ctx.cli_env.cfg.get(.home), null);
                     probe.deinit(allocator);
@@ -925,11 +882,11 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var lease = try fetcher.openReaderLease(allocator, io);
-    defer lease.deinit();
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
 
     const resolution = @import("resolution.zig");
-    var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk verify", false, " (run `qpk install` first)");
+    var lf = try resolution.parseFromGeneration(allocator, &gen, "qpk verify", false, " (run `qpk install` first)");
     defer lf.deinit();
     if (lf.isLegacy()) {
         std.debug.print("qpk verify: legacy v{d} lockfile; run `qpk lock` to migrate\n", .{lf.legacy_version.?});
@@ -955,12 +912,9 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const has_explicit_target = decl.hasAny();
 
     var m_opt: ?manifest.Manifest = if (has_explicit_target)
-        try readManifest(allocator, io)
+        try parseManifestFromGen(allocator, &gen)
     else
-        (readManifest(allocator, io) catch |err| switch (err) {
-            error.ManifestNotFound => null,
-            else => return err,
-        });
+        try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
 
     // A symlinked store always fails PathEscape. A missing store is fine only
@@ -1157,10 +1111,10 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const write_notices = parsed.has("--write-notices");
     const notices_path = parsed.get("--write-notices") orelse "THIRD_PARTY_NOTICES.md";
 
-    var lease = try fetcher.openReaderLease(allocator, io);
-    defer lease.deinit();
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
 
-    var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
+    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
     const policy_opt: ?*const license.LicensePolicy = if (m_opt) |*m|
         (if (m.license_policy) |*lp| lp else null)
@@ -1168,7 +1122,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         null;
 
     const resolution = @import("resolution.zig");
-    var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk licenses", true, "");
+    var lf = try resolution.parseFromGeneration(allocator, &gen, "qpk licenses", true, "");
     defer lf.deinit();
 
     const entries = activeLockEntries(allocator, io, &lf, if (m_opt) |*m| m else null);
@@ -1255,13 +1209,13 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const write_file = parsed.has("--write");
     const out_path = parsed.get("--write") orelse "THIRD_PARTY_NOTICES.md";
 
-    var lease = try fetcher.openReaderLease(allocator, io);
-    defer lease.deinit();
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
 
-    var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
+    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
     const resolution = @import("resolution.zig");
-    var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk notices", true, "");
+    var lf = try resolution.parseFromGeneration(allocator, &gen, "qpk notices", true, "");
     defer lf.deinit();
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
@@ -2024,17 +1978,17 @@ fn cmdList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var lease = try fetcher.openReaderLease(allocator, io);
-    defer lease.deinit();
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
 
-    var m = try readManifest(allocator, io);
+    var m = try parseManifestFromGen(allocator, &gen);
     defer m.deinit();
 
     var rc = try resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
 
     const resolution = @import("resolution.zig");
-    var lf = try resolution.loadReader(allocator, io, manifest.LOCK_FILE, "qpk list", true, "");
+    var lf = try resolution.parseFromGeneration(allocator, &gen, "qpk list", true, "");
     defer lf.deinit();
 
     std.debug.print("Package: {s}@{s}\n", .{ m.name, m.version });
@@ -2149,7 +2103,9 @@ fn cmdRuntimeApprove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const io = ctx.io;
     var ver: []const u8 = "main";
     var repo: []const u8 = manifest.DEFAULT_QS_REPO;
-    var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
+    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
     if (m_opt) |m| {
         if (m.toolchain) |tc| {
@@ -2171,7 +2127,9 @@ fn cmdRuntimeInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const io = ctx.io;
     var ver: []const u8 = "main";
     var repo: []const u8 = manifest.DEFAULT_QS_REPO;
-    var m_opt: ?manifest.Manifest = readManifest(allocator, io) catch null;
+    var gen = try fetcher.openGeneration(allocator, io);
+    defer gen.deinit();
+    var m_opt: ?manifest.Manifest = try parseOptionalManifest(allocator, &gen);
     defer if (m_opt) |*m| m.deinit();
     if (m_opt) |m| {
         if (m.toolchain) |tc| {
@@ -2221,13 +2179,24 @@ fn findScanProjectRoot(allocator: std.mem.Allocator, cwd_real: []const u8) !Proj
     var cur: []const u8 = cwd_real;
     while (true) {
         if (!hasStoreDirSegment(cur)) {
-            const cand = try joinAbsPath(allocator, cur, manifest.MANIFEST_FILE);
-            defer allocator.free(cand);
-            if (fsopen.statNoFollow(allocator, fsopen.CWD, cand)) |st| {
-                if (st.kind == .file) {
-                    return .{ .root = try allocator.dupe(u8, cur), .found = true };
-                }
-            } else |_| {}
+            var anc = fsopen.openDir(allocator, fsopen.CWD, cur, .{
+                .source = .typed,
+                .max_bytes = 0,
+            }) catch |err| {
+                std.debug.print("qpk scan: cannot inspect directory '{s}': {s}\n", .{ cur, @errorName(err) });
+                return err;
+            };
+            defer anc.close();
+            const st_opt = fsopen.statOptional(allocator, anc.fd, manifest.MANIFEST_FILE, .{
+                .source = .project,
+                .max_bytes = 0,
+            }, .file) catch |err| {
+                std.debug.print("qpk scan: '{s}' at '{s}': {s}\n", .{ manifest.MANIFEST_FILE, cur, @errorName(err) });
+                return err;
+            };
+            if (st_opt != null) {
+                return .{ .root = try allocator.dupe(u8, cur), .found = true };
+            }
         }
         const parent = std.fs.path.dirname(cur) orelse break;
         if (std.mem.eql(u8, parent, cur)) break;
@@ -2290,14 +2259,14 @@ fn clearTrustedSet(allocator: std.mem.Allocator, set: *std.StringHashMapUnmanage
 }
 
 const ScanStoreTrust = struct {
-    lease: ?activation.ReaderLease = null,
+    view: ?activation.ScanView = null,
     lockfile: ?manifest.Lockfile = null,
     trusted_files: std.StringHashMapUnmanaged(void) = .empty,
 
     fn deinit(self: *ScanStoreTrust, gpa: std.mem.Allocator) void {
         clearTrustedSet(gpa, &self.trusted_files);
         if (self.lockfile) |*lf| lf.deinit();
-        if (self.lease) |*sl| sl.deinit();
+        if (self.view) |*v| v.deinit();
     }
 };
 
@@ -2314,48 +2283,47 @@ fn verifyStoreTrusted(
 
 /// Single owner for `qpk scan` lockfile validation and verified-store native trust.
 /// Used identically for store-root (`qpk scan .quickpack`) and project-root (`qpk scan .`) targets:
-/// - A present but malformed, unreadable, or directory `quickpack.lock` always fails closed.
+/// - A present but malformed, unreadable, symlinked, or directory `quickpack.lock` always fails closed.
 /// - A missing `quickpack.lock` grants zero store trust and lets scanning continue.
-/// - Any store lease/read/verification failure (symlinked `.quickpack`, unreadable package file,
-///   hash mismatch, missing package, etc.) revokes store binary trust so the scanner still runs
-///   and reports all HIGH findings instead of aborting with zero findings.
+/// - Any live-store refusal (`view.live()` error) or store read/verification failure revokes store
+///   binary trust so the scanner still runs and reports all HIGH findings (#692).
 fn buildScanTrust(
     gpa: std.mem.Allocator,
     io: std.Io,
     store_root_path: []const u8,
+    shared_view: ?*const activation.ScanView,
 ) !ScanStoreTrust {
     const resolution = @import("resolution.zig");
 
     var out: ScanStoreTrust = .{};
     errdefer out.deinit(gpa);
 
+    const active_view: *const activation.ScanView = if (shared_view) |sv| sv else blk_v: {
+        out.view = try fetcher.openScanView(gpa, io);
+        break :blk_v &out.view.?;
+    };
+
     var store_accessible = true;
-    out.lease = fetcher.openReaderLease(gpa, io) catch |err| switch (err) {
-        error.PathEscape, error.AccessDenied => blk_l: {
-            std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
-            store_accessible = false;
-            break :blk_l null;
-        },
-        else => return err,
+    // #692: a refused store is reported as HIGH findings while trusting no store binaries.
+    _ = active_view.live() catch |err| {
+        const label = switch (err) {
+            fsopen.Error.IsSymlink, fsopen.Error.NotDir, fsopen.Error.PathEscape => "PathEscape",
+            else => @errorName(err),
+        };
+        std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{label});
+        store_accessible = false;
     };
 
-    const lock_present = blk_lp: {
-        if (fsopen.statNoFollow(gpa, fsopen.CWD, manifest.LOCK_FILE)) |_| {
-            break :blk_lp true;
-        } else |err| switch (err) {
-            fsopen.Error.NotFound => {
-                if (store_accessible) {
-                    std.debug.print("qpk scan: store verification skipped (no lockfile); trusting no store binaries\n", .{});
-                }
-                break :blk_lp false;
-            },
-            fsopen.Error.OutOfMemory => return error.OutOfMemory,
-            else => break :blk_lp true,
-        }
+    const lock_opt = active_view.lock() catch |err| {
+        // Delegate to `parseFromGeneration` so exact lock diagnostics and errors are emitted.
+        _ = try resolution.parseFromGeneration(gpa, active_view, "qpk scan", false, "");
+        return err;
     };
-    if (!lock_present) return out;
-
-    out.lockfile = try resolution.loadReader(gpa, io, manifest.LOCK_FILE, "qpk scan", false, "");
+    if (lock_opt == null) {
+        std.debug.print("qpk scan: store verification skipped (no lockfile); trusting no store binaries\n", .{});
+        return out;
+    }
+    out.lockfile = try resolution.parseFromGeneration(gpa, active_view, "qpk scan", false, "");
     if (!store_accessible) return out;
 
     const lf = &out.lockfile.?;
@@ -2410,7 +2378,13 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer gpa.free(proj_z);
     if (std.c.chdir(proj_z.ptr) != 0) return error.IoFailed;
 
-    var root_m_opt: ?manifest.Manifest = if (proj.found) (readManifest(gpa, io) catch null) else null;
+    var proj_view_opt: ?activation.ScanView = if (proj.found)
+        try fetcher.openScanView(gpa, io)
+    else
+        null;
+    defer if (proj_view_opt) |*pv| pv.deinit();
+
+    var root_m_opt: ?manifest.Manifest = if (proj_view_opt) |*pv| try parseOptionalManifest(gpa, pv) else null;
     defer if (root_m_opt) |*rm| rm.deinit();
     const policy_opt: ?*const license.LicensePolicy = if (root_m_opt) |*rm|
         (if (rm.license_policy) |*lp| lp else null)
@@ -2430,7 +2404,7 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         const needs_trust = is_store_root or is_project_root;
 
         var scan_trust: ScanStoreTrust = if (needs_trust)
-            try buildScanTrust(gpa, io, store_root_path)
+            try buildScanTrust(gpa, io, store_root_path, if (proj_view_opt) |*pv| pv else null)
         else
             .{};
         defer scan_trust.deinit(gpa);
@@ -2591,10 +2565,17 @@ fn runPatchOp(ctx: *Ctx, op: patch_command.Op, parsed: *const cli_args.Parsed) a
     const dep = parsed.positional(0).?;
     const target_or_path = parsed.positional(1);
     if (!manifest.isSafeName(dep)) return error.InvalidArgs;
-    var project = try readManifest(ctx.gpa, ctx.io);
+    var gen = fetcher.openGeneration(ctx.gpa, ctx.io) catch |err| switch (err) {
+        error.PathEscape => return error.InvalidPath,
+        else => return err,
+    };
+    defer gen.deinit();
+    var project = try parseManifestFromGen(ctx.gpa, &gen);
     defer project.deinit();
-    if (try patch_command.run(ctx.gpa, ctx.io, &project, op, dep, target_or_path)) {
-        try writeManifest(ctx.gpa, ctx.io, &project);
+    if (try patch_command.run(ctx.gpa, ctx.io, &gen, &project, op, dep, target_or_path)) {
+        const proposed = try project.serialize(ctx.gpa);
+        defer ctx.gpa.free(proposed);
+        try gen.writeManifest(proposed);
         std.debug.print("Updated quickpack.yaml. Reinstall {s} to refresh quickpack.lock.\n", .{dep});
     }
 }
@@ -2649,9 +2630,8 @@ fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    const fd = try activation.acquire(".");
-    defer _ = std.c.close(fd);
-    try fetcher.recover(ctx.gpa, ctx.io);
+    var gen = try fetcher.openGeneration(ctx.gpa, ctx.io);
+    defer gen.deinit();
     try std.Io.Dir.cwd().deleteTree(ctx.io, manifest.STORE_DIR);
     std.debug.print("qpk: removed '{s}/'\n", .{manifest.STORE_DIR});
 }
@@ -2663,7 +2643,9 @@ fn cmdRun(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const explicit_ep = parsed.get("--endpoint");
     const explicit_dev = parsed.get("--device");
 
-    var m = try readManifest(gpa, io);
+    var gen = try fetcher.openGeneration(gpa, io);
+    defer gen.deinit();
+    var m = try parseManifestFromGen(gpa, &gen);
     defer m.deinit();
     var rc = try resolveTargetContext(gpa, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
     defer rc.deinit(gpa);
@@ -2788,8 +2770,10 @@ pub fn main(init: std.process.Init) !void {
 
     // npm-style shorthand: if `cmd` is not a flag and matches a `scripts:` entry in `quickpack.yaml`, run it.
     if (cmd.len > 0 and cmd[0] != '-') {
+        var shorthand_gen = try fetcher.openGeneration(gpa, io);
+        defer shorthand_gen.deinit();
         const is_script = blk_s: {
-            var m = readManifest(gpa, io) catch break :blk_s false;
+            var m = (try parseOptionalManifest(gpa, &shorthand_gen)) orelse break :blk_s false;
             defer m.deinit();
             break :blk_s m.findScript(cmd) != null;
         };

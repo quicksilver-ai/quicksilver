@@ -65,6 +65,11 @@ pub const Kind = enum {
     other,
 };
 
+pub const Expect = enum {
+    file,
+    directory,
+};
+
 pub const Stat = struct {
     kind: Kind,
     size: u64,
@@ -750,6 +755,50 @@ pub fn readAlloc(allocator: Allocator, anchor_fd: Fd, path: []const u8, policy: 
     var f = try openFile(allocator, anchor_fd, path, policy);
     defer f.close();
     return readFdAlloc(allocator, f.fd, policy.max_bytes);
+}
+
+/// Opens and reads an optional regular file up to `policy.max_bytes`, returning `null`
+/// ONLY on `Error.NotFound` (ENOENT anywhere on the path). Every other error (`IsSymlink`,
+/// `NotRegular`, `NotDir`, `AccessDenied`, `PathEscape`, `TooLarge`, `Changed`, `Io`,
+/// `OutOfMemory`) is returned.
+pub fn readOptional(allocator: Allocator, anchor_fd: Fd, path: []const u8, policy: Policy) Error!?[]u8 {
+    return readAlloc(allocator, anchor_fd, path, policy) catch |err| switch (err) {
+        Error.NotFound => null,
+        else => return err,
+    };
+}
+
+/// Checks an optional file or directory below `anchor_fd` without following a leaf symlink.
+/// Parents are walked according to `policy.source` (the same rule `openFile` uses).
+/// Returns `null` ONLY on `Error.NotFound` (ENOENT anywhere on the path).
+/// A leaf symlink returns `Error.IsSymlink`; a non-matching kind returns `Error.NotRegular`
+/// (when `expect == .file`) or `Error.NotDir` (when `expect == .directory`).
+pub fn statOptional(
+    allocator: Allocator,
+    anchor_fd: Fd,
+    path: []const u8,
+    policy: Policy,
+    expect: Expect,
+) Error!?Stat {
+    var parent = resolveParentForOpen(allocator, anchor_fd, path, policy) catch |err| switch (err) {
+        Error.NotFound => return null,
+        else => return err,
+    };
+    defer parent.close();
+
+    const leaf_z = try allocator.dupeSentinel(u8, parent.leaf, 0);
+    defer allocator.free(leaf_z);
+
+    const st = statAtZ(parent.fd, leaf_z.ptr, false) catch |err| switch (err) {
+        Error.NotFound => return null,
+        else => return err,
+    };
+    if (st.kind == .symlink) return Error.IsSymlink;
+    switch (expect) {
+        .file => if (st.kind != .file) return Error.NotRegular,
+        .directory => if (st.kind != .directory) return Error.NotDir,
+    }
+    return st;
 }
 
 /// Explicitly reads at most `max_bytes` from an already-open `File` (intended only for

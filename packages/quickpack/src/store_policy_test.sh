@@ -613,8 +613,8 @@ reject_fast "$qpk" lock --endpoint cpu
 grep -q NotRegular log
 rm adapter.fifo
 
-# QP55/QP58/QP59/QP60: FIFO `.qpk-history/pending`, `.qpk-history/epoch`, `.quickpack/.qpk-previous`
-# fail fast; symlinked `.qpk-history/epoch` does not write through to victim.
+# QP55/QP58/QP59/QP60: FIFO `.qpk-history/pending`, `.qpk-history/journal`, `.quickpack/.qpk-previous`
+# fail fast; symlinked `.qpk-history/journal.tmp` does not write through to victim.
 mkdir -p "$work/fs2-act/up" "$work/fs2-act/.qpk-history" "$work/fs2-act/.quickpack"
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$work/fs2-act/up/LICENSE"
 cd "$work/fs2-act"
@@ -632,17 +632,18 @@ reject_fast "$qpk" tree
 grep -q NotRegular log
 rm .qpk-history/pending
 
-mkfifo .qpk-history/epoch
-reject_fast "$qpk" install --endpoint cpu
+printf 'pending\n' > .qpk-history/pending
+mkfifo .qpk-history/journal
+reject_fast "$qpk" tree
 grep -q NotRegular log
-rm .qpk-history/epoch
+rm .qpk-history/journal .qpk-history/pending
 
-printf 'keep-epoch-victim\n' > "$work/fs2-outside/epoch-victim.txt"
-ln -s "$work/fs2-outside/epoch-victim.txt" .qpk-history/epoch
+printf 'keep-journal-victim\n' > "$work/fs2-outside/journal-victim.txt"
+ln -s "$work/fs2-outside/journal-victim.txt" .qpk-history/journal.tmp
 reject_fast "$qpk" install --endpoint cpu
 grep -q IsSymlink log
-grep -Fxq keep-epoch-victim "$work/fs2-outside/epoch-victim.txt"
-unlink .qpk-history/epoch
+grep -Fxq keep-journal-victim "$work/fs2-outside/journal-victim.txt"
+unlink .qpk-history/journal.tmp
 
 mkfifo .quickpack/.qpk-previous
 reject_fast "$qpk" rollback

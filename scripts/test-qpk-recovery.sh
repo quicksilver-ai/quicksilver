@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # scripts/ci/run-test scripts/test-qpk-recovery.sh /absolute/path/to/test-qpk
 # Requires Python 3.9+ and a test build implementing QPK_TEST_FAILPOINT.
-# crash:locked (after recover), staged, draft, pending, exchanged, published
-# exit immediately with status 86. enospc:stage, draft, publish return
-# NoSpaceLeft before writes/rename, exercising ordinary cleanup and swap-back.
+# crash:locked (in Generation.open after recover), staged, draft, pending,
+# exchanged, published, before-manifest exit immediately with status 86.
+# enospc:stage, draft, publish return NoSpaceLeft. fail:after-exchange and
+# fail:after-commit return SyncFailed between rename/unlink and trailing fsync.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/ci/test-lib.sh
@@ -17,13 +18,13 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 
 binary = Path(sys.argv[1]).resolve(strict=True)
 install = ("install",)
 rollback = ("rollback",)
 data = "kernels/fixture/data"
 lock = Path("quickpack.lock")
+manifest_file = Path("quickpack.yaml")
 pending = Path(".qpk-history/pending")
 journal_meta = Path(".qpk-history/journal")
 epoch_file = Path(".qpk-history/epoch")
@@ -66,15 +67,26 @@ def finish(proc, fault=None):
         stop(proc)
         raise
     code = proc.returncode
-    if fault in ("InstallBusy", "InstallConflict", "NoSpaceLeft"):
+    if fault in ("NoSpaceLeft", "SyncFailed"):
         ok = code > 0 and code != 86 and fault in log
     else:
         ok = code == (86 if fault else 0)
     require(ok, f"{proc.args} expected {fault or 'success'}, exit {code}\n{log}")
+    return log
+
+
+def expected_fault(fault):
+    if not fault:
+        return None
+    if fault.startswith("enospc:"):
+        return "NoSpaceLeft"
+    if fault.startswith("fail:"):
+        return "SyncFailed"
+    return fault
 
 
 def run(args=install, fault=None):
-    finish(start(args, fault), "NoSpaceLeft" if fault and fault.startswith("enospc:") else fault)
+    return finish(start(args, fault), expected_fault(fault))
 
 
 def snapshot(fd):
@@ -97,22 +109,33 @@ def consistent(expected):
     require(lock.read_bytes() == expected[1], "external lock differs from generation")
     require(not pending.exists(), "pending journal survived recovery")
     require(not journal_meta.exists(), "journal metadata survived recovery")
+    require(not epoch_file.exists(), "legacy epoch file should not be written")
     require(source.read_bytes() == b"original\n", "patch modified upstream")
+
+
+def check_previous_slot_exists():
+    prev_path = Path(".quickpack/.qpk-previous")
+    require(prev_path.is_file(), "missing .quickpack/.qpk-previous")
+    slot_id = prev_path.read_text().strip()
+    slot_dir = Path(".qpk-history") / slot_id / "store"
+    require(slot_dir.is_dir(), f"history slot {slot_dir} missing")
 
 
 def seed(root, name):
     project = root / name
     project.mkdir()
     os.chdir(project)
-    for d in ("home", "tmp", "upstream", "qpk-home"):
+    for d in ("home", "tmp", "upstream", "upstream2", "qpk-home"):
         Path(d).mkdir()
     source.write_text("original\n")
     Path("upstream/LICENSE").write_text(
         "MIT License\nPermission is hereby granted, free of charge, without restriction.\n")
-    # The approved command names its own barrier. Build HOME is disposable.
+    Path("upstream2/data").write_text("extra\n")
+    Path("upstream2/LICENSE").write_text(
+        "MIT License\nPermission is hereby granted, free of charge, without restriction.\n")
     barrier = shlex.quote(str(project / "home"))
     command = f"echo ready > {barrier}/ready; read token < {barrier}/gate"
-    Path("quickpack.yaml").write_text(f"""package:
+    manifest_file.write_text(f"""package:
   name: recovery
   version: 0.1.0
 scripts:
@@ -146,7 +169,8 @@ def inject(root, args, fault):
         consistent(before)
     run(args, fault)
     after = live()
-    if fault in ("crash:exchanged", "crash:published"):
+    exchanged_faults = ("crash:exchanged", "crash:published", "fail:after-exchange", "fail:after-commit")
+    if fault in exchanged_faults:
         if args == rollback:
             require(after == old, "rollback exposed unexpected generation")
         else:
@@ -154,20 +178,22 @@ def inject(root, args, fault):
                     "incomplete upgrade")
     else:
         require(after == before, "failed transaction changed live state")
-    external = after if fault == "crash:published" else before
+    external = after if fault in ("crash:published", "fail:after-commit") else before
     require(lock.read_bytes() == external[1], "wrong pre-recovery external lock")
-    require(pending.exists() == (fault in ("crash:pending", "crash:exchanged")),
+    require(pending.exists() == (fault in ("crash:pending", "crash:exchanged", "fail:after-exchange")),
             "unexpected pending state")
     if pending.exists():
         journal = pending.read_bytes()
         require(journal and journal != before[1], "invalid journal candidate")
-        if fault == "crash:exchanged":
+        if fault in ("crash:exchanged", "fail:after-exchange"):
             require(journal == after[1], "journal differs from exchanged lock")
     require(draft.exists() == (fault == "crash:draft"), "unexpected draft state")
     # Force recovery twice without permitting an install to hide journal errors.
     for _ in range(2):
         run(install, "crash:locked")
         consistent(after)
+    check_previous_slot_exists()
+    run(("gc", "--dry-run"))
     if after == old:
         run()
         upgraded = live()
@@ -182,47 +208,6 @@ def inject(root, args, fault):
     print("PASS", name, flush=True)
 
 
-def contention(root):
-    old = seed(root, "contention")
-    run(("approve", "fixture"))
-    os.mkfifo("home/gate")
-    gate = os.open("home/gate", os.O_RDWR | os.O_NONBLOCK)
-    reader = os.open(".quickpack", os.O_RDONLY | os.O_DIRECTORY)
-    writer = start(("install", "--allow-builds"))
-    try:
-        deadline = time.monotonic() + 30
-        while not Path("home/ready").exists():
-            if writer.poll() is not None:
-                finish(writer)
-                raise RuntimeError("fixture build never reached barrier")
-            require(time.monotonic() < deadline, "writer barrier timeout")
-            time.sleep(0.01)
-        for args in (install, rollback):
-            finish(start(args), "InstallBusy")
-            consistent(old)
-        os.write(gate, b"go\n")
-        seen = set()
-        deadline = time.monotonic() + 30
-        while writer.poll() is None:
-            require(time.monotonic() < deadline, "writer completion timeout")
-            seen.add(live())
-            time.sleep(0.001)
-        finish(writer)
-        new = live()
-        require(new[0] == b"new\n" and new[1] != old[1], "winning writer failed")
-        consistent(new)
-        require(snapshot(reader) == old, "pinned reader lost its generation")
-        require(seen <= {old, new}, "reader observed mixed generation")
-    finally:
-        os.close(gate)
-        os.close(reader)
-        if writer.poll() is None:
-            stop(writer)
-    run(rollback)
-    consistent(old)
-    print("PASS contention", flush=True)
-
-
 def corrupt_exchanged_restores_prior(root):
     for mode in ("payload", "marker", "noncanonical"):
         old = seed(root, f"corrupt-exchanged-{mode}")
@@ -233,8 +218,6 @@ def corrupt_exchanged_restores_prior(root):
         elif mode == "marker":
             Path(".quickpack/.qpk-lock").write_bytes(b"not-valid-lock\n")
         else:
-            # A pending lock naming a non-canonical install_path is refused by
-            # the parser during recovery verification, so the prior snapshot returns.
             bad = pending.read_bytes().replace(
                 b"install_path: .quickpack/kernels/fixture",
                 b"install_path: .quickpack/libs/fixture")
@@ -251,42 +234,77 @@ def corrupt_exchanged_restores_prior(root):
         print(f"PASS corrupt-exchanged-{mode}", flush=True)
 
 
-def stale_after_rollback(root):
-    old = seed(root, "stale-after-rollback")
-    require(int(epoch_file.read_text().strip()) == 1, "unexpected baseline epoch")
-    ready = Path.cwd() / "home/pause_ready"
-    gate_path = Path.cwd() / "home/pause_gate"
-    os.mkfifo(gate_path)
-    gate = os.open(gate_path, os.O_RDWR | os.O_NONBLOCK)
-    writer = start(install, "pause:before-lock", extra_env={
-        "QPK_TEST_PAUSE_READY": str(ready),
-        "QPK_TEST_PAUSE_GATE": str(gate_path),
-    })
-    try:
-        deadline = time.monotonic() + 30
-        while not ready.exists():
-            if writer.poll() is not None:
-                finish(writer)
-                raise RuntimeError("stale writer never reached pause barrier")
-            require(time.monotonic() < deadline, "stale writer barrier timeout")
-            time.sleep(0.01)
+def p07_first_install_after_crash_exchanged(root):
+    old = seed(root, "p07-first-install-after-exchanged")
+    run(install, "crash:exchanged")
+    require(pending.exists() and journal_meta.exists(), "missing journal after exchange")
+    # P07: the very first `qpk install` recovers before reading and succeeds.
+    run(install)
+    upgraded = live()
+    require(upgraded[0] == b"new\n" and upgraded[1] != old[1], "first install did not converge")
+    consistent(upgraded)
+    check_previous_slot_exists()
+    print("PASS p07-first-install-after-exchanged", flush=True)
+
+
+def p08_add_and_remove_manifest_after_commit(root):
+    all_crashes = (
+        "crash:locked", "crash:staged", "crash:draft", "crash:pending",
+        "crash:exchanged", "crash:published", "crash:before-manifest",
+    )
+    for point in all_crashes:
+        seed(root, f"p08-add-{point.replace(':', '-')}")
+        patch.write_text("old\n")
         run()
-        new = live()
-        require(new[0] == b"new\n" and new[1] != old[1], "intervening install failed")
-        consistent(new)
-        run(rollback)
-        consistent(old)
-        require(lock.read_bytes() == old[1], "rollback lock bytes mismatch")
-        require(int(epoch_file.read_text().strip()) == 3, "epoch did not advance across install+rollback")
-        os.write(gate, b"g")
-        finish(writer, "InstallConflict")
-        consistent(old)
-        require(int(epoch_file.read_text().strip()) == 3, "rejected writer mutated epoch")
-    finally:
-        os.close(gate)
-        if writer.poll() is None:
-            stop(writer)
-    print("PASS stale-after-rollback", flush=True)
+        before_yaml = manifest_file.read_bytes()
+        run(("add", "path:upstream2", "--name", "extra"), point)
+        require(manifest_file.read_bytes() == before_yaml,
+                f"qpk add mutated quickpack.yaml on {point}")
+        if point in ("crash:published", "crash:before-manifest"):
+            # Lock committed with extra, manifest still lacks it: --frozen refuses, install repairs.
+            proc = start(("install", "--frozen"))
+            out, _ = proc.communicate(timeout=30)
+            require(proc.returncode != 0 and "ResolutionDrift" in out,
+                    f"expected ResolutionDrift on {point}, got rc={proc.returncode}\n{out}")
+            run(install)
+            require(lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(),
+                    "install did not repair post-commit manifest window")
+        else:
+            run(("list",))
+            require(lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(),
+                    f"store/lock diverged after recovery from {point}")
+
+    for point in all_crashes:
+        seed(root, f"p08-remove-{point.replace(':', '-')}")
+        patch.write_text("old\n")
+        run(("add", "path:upstream2", "--name", "extra"))
+        before_yaml = manifest_file.read_bytes()
+        run(("remove", "extra"), point)
+        require(manifest_file.read_bytes() == before_yaml,
+                f"qpk remove mutated quickpack.yaml on {point}")
+        run(install)
+        require(lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(),
+                f"install did not converge after remove {point}")
+    print("PASS p08-manifest-after-commit", flush=True)
+
+
+def p05_frozen_after_swap_keeps_previous(root):
+    old = seed(root, "p05-frozen-after-swap")
+    patch.write_text("old\n")
+    os.link("quickpack.lock", "lock-inode")
+    # Cold package dir inside live store forces frozen staging + swap.
+    import shutil
+    shutil.rmtree(".quickpack/kernels/fixture")
+    run(("install", "--frozen"), "fail:after-exchange")
+    require(pending.exists() and journal_meta.exists(), "frozen after-exchange lost journal")
+    check_previous_slot_exists()
+    # Next command converges and keeps lock inode untouched.
+    run(("install", "--frozen"))
+    require(os.path.samefile("quickpack.lock", "lock-inode"), "frozen recovery replaced lock inode")
+    consistent(old)
+    check_previous_slot_exists()
+    run(("gc", "--dry-run"))
+    print("PASS p05-frozen-after-swap", flush=True)
 
 
 def readers_recover_after_exchange(root):
@@ -295,6 +313,8 @@ def readers_recover_after_exchange(root):
         ("offline", ("install", "--offline"), None),
         ("run", ("run", "show"), "new\n"),
         ("tree", ("tree",), "fixture"),
+        ("gc", ("gc", "--dry-run"), "qpk gc:"),
+        ("scan", ("scan",), None),
     )
     for label, cmd, want in cases:
         old = seed(root, f"reader-recover-{label}")
@@ -321,6 +341,306 @@ def readers_recover_after_exchange(root):
     consistent(old)
     print("PASS reader-recover-corrupt-list", flush=True)
 
+    # Recovery errors MUST propagate on runtime approve/install and script shorthand (never silently swallowed).
+    seed(root, "runtime-propagates-recovery-err")
+    Path(".qpk-history").mkdir(exist_ok=True)
+    pending.write_bytes(b"corrupt-unrecoverable-pending\n")
+    journal_meta.write_text("v1\nstage=.qpk-history/missing\ninode=999999\nprior=\n")
+    proc = start(("runtime", "approve", "--commit", "0" * 40))
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode != 0, f"runtime approve swallowed recovery error!\n{out}")
+    proc2 = start(("nonexistent-shorthand",))
+    out2, _ = proc2.communicate(timeout=30)
+    require(proc2.returncode != 0 and "unknown command or script" not in out2,
+            f"shorthand swallowed recovery error!\n{out2}")
+    print("PASS runtime-propagates-recovery-err", flush=True)
+
+
+def property_single_process(root):
+    """G6 class guard: ~61 single-process fault cases across install, filtered
+    install, add, remove, rollback, and frozen install."""
+    import shutil
+
+    common_install_faults = (
+        "crash:locked", "crash:staged", "crash:draft", "crash:pending",
+        "crash:exchanged", "crash:published",
+        "enospc:stage", "enospc:draft", "enospc:publish",
+        "fail:after-exchange", "fail:after-commit",
+    )
+    manifest_faults = common_install_faults + ("crash:before-manifest",)
+    rollback_faults = (
+        "crash:locked", "crash:draft", "crash:pending", "crash:exchanged",
+        "crash:published", "enospc:draft", "enospc:publish",
+        "fail:after-exchange", "fail:after-commit",
+    )
+    frozen_faults = (
+        "crash:locked", "crash:staged", "crash:pending", "crash:exchanged",
+        "fail:after-exchange", "fail:after-commit",
+    )
+
+    cases = 0
+
+    def verify_invariants(case_id, old_yaml, expect_prev_gen):
+        # One recovery command converges any pending transaction.
+        run(("list",))
+        require(not pending.exists(), f"{case_id}: pending survived recovery")
+        require(not journal_meta.exists(), f"{case_id}: journal survived recovery")
+        require(not epoch_file.exists(), f"{case_id}: epoch file written")
+        cur_lock = lock.read_bytes()
+        store_lock = Path(".quickpack/.qpk-lock").read_bytes()
+        require(cur_lock == store_lock, f"{case_id}: quickpack.lock != .quickpack/.qpk-lock")
+        check_previous_slot_exists()
+        run(("gc", "--dry-run"))
+        # Manifest is either unchanged or updated; in any case `qpk install` repairs convergence.
+        cur_yaml = manifest_file.read_bytes()
+        if cur_yaml == old_yaml:
+            run(install)
+            require(lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(),
+                    f"{case_id}: install repair failed")
+        if expect_prev_gen:
+            run(rollback)
+            require(lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(),
+                    f"{case_id}: rollback lock/store mismatch")
+            require(not pending.exists() and not journal_meta.exists(),
+                    f"{case_id}: rollback left journal behind")
+
+    # 1. Full install (11 cases)
+    for fault in common_install_faults:
+        cid = f"prop-install-{fault.replace(':', '-')}"
+        seed(root, cid)
+        old_yaml = manifest_file.read_bytes()
+        run(install, fault)
+        verify_invariants(cid, old_yaml, expect_prev_gen=True)
+        cases += 1
+
+    # 2. Filtered install (11 cases)
+    for fault in common_install_faults:
+        cid = f"prop-filtered-{fault.replace(':', '-')}"
+        seed(root, cid)
+        old_yaml = manifest_file.read_bytes()
+        run(("install", "fixture"), fault)
+        verify_invariants(cid, old_yaml, expect_prev_gen=True)
+        cases += 1
+
+    # 3. qpk add (12 cases)
+    for fault in manifest_faults:
+        cid = f"prop-add-{fault.replace(':', '-')}"
+        seed(root, cid)
+        patch.write_text("old\n")
+        run()
+        old_yaml = manifest_file.read_bytes()
+        run(("add", "path:upstream2", "--name", "extra"), fault)
+        require(manifest_file.read_bytes() == old_yaml,
+                f"{cid}: add mutated quickpack.yaml on fault {fault}")
+        verify_invariants(cid, old_yaml, expect_prev_gen=True)
+        cases += 1
+
+    # 4. qpk remove (12 cases)
+    for fault in manifest_faults:
+        cid = f"prop-remove-{fault.replace(':', '-')}"
+        seed(root, cid)
+        patch.write_text("old\n")
+        run(("add", "path:upstream2", "--name", "extra"))
+        old_yaml = manifest_file.read_bytes()
+        run(("remove", "extra"), fault)
+        require(manifest_file.read_bytes() == old_yaml,
+                f"{cid}: remove mutated quickpack.yaml on fault {fault}")
+        verify_invariants(cid, old_yaml, expect_prev_gen=True)
+        cases += 1
+
+    # 5. qpk rollback (9 cases)
+    for fault in rollback_faults:
+        cid = f"prop-rollback-{fault.replace(':', '-')}"
+        seed(root, cid)
+        run()
+        old_yaml = manifest_file.read_bytes()
+        run(rollback, fault)
+        verify_invariants(cid, old_yaml, expect_prev_gen=True)
+        cases += 1
+
+    # 6. qpk install --frozen cold store (6 cases)
+    for fault in frozen_faults:
+        cid = f"prop-frozen-{fault.replace(':', '-')}"
+        seed(root, cid)
+        patch.write_text("old\n")
+        run()
+        old_yaml = manifest_file.read_bytes()
+        shutil.rmtree(".quickpack/kernels/fixture")
+        run(("install", "--frozen"), fault)
+        # Note: the manually emptied live store cannot be rolled back into if displaced;
+        # verify lock/store agreement, .qpk-previous slot retention, gc, and frozen repair.
+        run(("list",))
+        require(not pending.exists() and not journal_meta.exists(), f"{cid}: journal survived")
+        require(lock.read_bytes() == Path(".quickpack/.qpk-lock").read_bytes(), f"{cid}: lock mismatch")
+        check_previous_slot_exists()
+        run(("gc", "--dry-run"))
+        run(("install", "--frozen"))
+        run(("verify",))
+        require(manifest_file.read_bytes() == old_yaml, f"{cid}: frozen mutated manifest")
+        cases += 1
+
+    require(cases >= 60, f"expected >= 60 property cases, ran {cases}")
+    print(f"PASS property-single-process ({cases} cases)", flush=True)
+
+
+def t6_optional_read_recovery(root):
+    """T6 (qpk-optional-read rev 2.2 §9): refused/malformed journal artifacts,
+    out-of-history stage=/prior= paths, missing prior= (H06), and runtime
+    absolute + symlinked-HOME realpath recovery."""
+    import hashlib
+
+    def expect_recovery_required(label, cmd, extra_env=None):
+        proc = start(cmd, extra_env=extra_env)
+        out, _ = proc.communicate(timeout=30)
+        require(proc.returncode != 0 and "RecoveryRequired" in out,
+                f"{label}: expected RecoveryRequired, got rc={proc.returncode}\n{out}")
+        return out
+
+    # 1. Journal chmod 000 after crash:exchanged -> RecoveryRequired, files intact;
+    #    after restoring permissions, recovery converges cleanly.
+    old = seed(root, "t6-journal-chmod000")
+    run(install, "crash:exchanged")
+    exchanged = live()
+    p_bytes = pending.read_bytes()
+    j_bytes = journal_meta.read_bytes()
+    os.chmod(journal_meta, 0o000)
+    try:
+        expect_recovery_required("t6-journal-chmod000", ("list",))
+        require(pending.read_bytes() == p_bytes, "t6-journal-chmod000: pending modified")
+        require(live() == exchanged, "t6-journal-chmod000: live modified")
+    finally:
+        os.chmod(journal_meta, 0o644)
+    require(journal_meta.read_bytes() == j_bytes, "t6-journal-chmod000: journal modified")
+    run(("list",))
+    consistent(exchanged)
+    print("PASS t6-journal-chmod000", flush=True)
+
+    # 2. Truncated journal -> RecoveryRequired, files intact.
+    seed(root, "t6-journal-truncated")
+    run(install, "crash:exchanged")
+    exchanged = live()
+    p_bytes = pending.read_bytes()
+    journal_meta.write_text("v1\nstage=")
+    expect_recovery_required("t6-journal-truncated", ("list",))
+    require(pending.read_bytes() == p_bytes, "t6-journal-truncated: pending modified")
+    require(live() == exchanged, "t6-journal-truncated: live modified")
+    print("PASS t6-journal-truncated", flush=True)
+
+    # 3. Live marker chmod 000 with legacy pending (no journal) -> RecoveryRequired, pending intact.
+    seed(root, "t6-live-marker-chmod000")
+    Path(".qpk-history").mkdir(exist_ok=True)
+    pending.write_bytes(b"legacy-pending\n")
+    marker = Path(".quickpack/.qpk-lock")
+    os.chmod(marker, 0o000)
+    try:
+        expect_recovery_required("t6-live-marker-chmod000", ("list",))
+        require(pending.read_bytes() == b"legacy-pending\n", "t6-live-marker-chmod000: pending deleted")
+    finally:
+        os.chmod(marker, 0o644)
+    print("PASS t6-live-marker-chmod000", flush=True)
+
+    # 4. Dangling symlink pending -> RecoveryRequired, journal intact.
+    seed(root, "t6-dangling-pending")
+    Path(".qpk-history").mkdir(exist_ok=True)
+    os.symlink("does-not-exist", pending)
+    journal_meta.write_text("v1\nstage=.qpk-history/fake\ninode=1\nprior=\n")
+    expect_recovery_required("t6-dangling-pending", ("list",))
+    require(pending.is_symlink() and journal_meta.exists(), "t6-dangling-pending: journal deleted")
+    print("PASS t6-dangling-pending", flush=True)
+
+    # 5. Out-of-history stage= and prior= (relative and absolute) -> RecoveryRequired.
+    bad_journals = (
+        ("rel-stage", "v1\nstage=../outside/store\ninode=1\nprior=\n"),
+        ("abs-stage", "v1\nstage=/tmp/outside/store\ninode=1\nprior=\n"),
+        ("dotdot-stage", "v1\nstage=.qpk-history/../outside/store\ninode=1\nprior=\n"),
+        ("rel-prior", "v1\nstage=.qpk-history/qpk-abc123/store\ninode=1\nprior=../outside/lock\n"),
+        ("abs-prior", "v1\nstage=.qpk-history/qpk-abc123/store\ninode=1\nprior=/tmp/outside/lock\n"),
+    )
+    for tag, body in bad_journals:
+        seed(root, f"t6-bad-{tag}")
+        Path(".qpk-history").mkdir(exist_ok=True)
+        pending.write_bytes(b"pending-stay\n")
+        journal_meta.write_text(body)
+        expect_recovery_required(f"t6-bad-{tag}", ("list",))
+        require(pending.read_bytes() == b"pending-stay\n", f"t6-bad-{tag}: pending modified")
+        print(f"PASS t6-bad-{tag}", flush=True)
+
+    # 6. H06 strict: journal names prior= inside history, but file is missing when live is corrupt -> RecoveryRequired.
+    seed(root, "t6-missing-prior")
+    run(install, "crash:exchanged")
+    (Path(".quickpack") / data).write_bytes(b"corrupted\n")
+    j_txt = journal_meta.read_text()
+    prior_line = [ln for ln in j_txt.splitlines() if ln.startswith("prior=")][0]
+    prior_path = Path(prior_line[len("prior="):])
+    require(prior_path.exists(), "expected prior= file to exist after crash:exchanged")
+    prior_path.unlink()
+    expect_recovery_required("t6-missing-prior", ("list",))
+    require(pending.exists() and journal_meta.exists(), "t6-missing-prior: journal/pending deleted")
+    print("PASS t6-missing-prior", flush=True)
+
+    # 7. Runtime journal recovery: absolute stage= under toolchainsRoot recovers;
+    #    symlinked HOME realpath form recovers; absolute stage= outside history gives RecoveryRequired.
+    rt_case = root / "t6-runtime-anchor"
+    rt_case.mkdir()
+    os.chdir(rt_case)
+    real_home = rt_case / "real-home"
+    sym_home = rt_case / "sym-home"
+    os.symlink(real_home, sym_home)
+    tc_real = real_home / ".quickpack/toolchains/quicksilver"
+    tc_sym = sym_home / ".quickpack/toolchains/quicksilver"
+    ver = "v1"
+    live_rt = tc_real / ver
+    hist_rt = tc_real / ".history" / ver
+    stage_rt = hist_rt / "qpk-stage1"
+    for d in (live_rt / "bin", live_rt / "lib", stage_rt / "bin", stage_rt / "lib"):
+        d.mkdir(parents=True)
+    bin_bytes = b"#!/bin/sh\necho rt-v1\n"
+    lib_bytes = b"lib-payload\n"
+    (live_rt / "bin/qpk").write_bytes(bin_bytes)
+    os.chmod(live_rt / "bin/qpk", 0o755)
+    (live_rt / "lib/libquicksilver.dylib").write_bytes(lib_bytes)
+
+    # Compute sha256File for bin/qpk and sha256Path (sha256-tree-v2 style? verifyRuntimePayload uses fetcher.sha256Path).
+    # For a stage-not-exchanged (stage inode == journal inode, live != stage), recovery cleans pending/journal
+    # without running verify_fn, proving both normalization and recovery end-to-end!
+    st_ino = os.lstat(stage_rt).st_ino
+    rt_env_sym = {"HOME": str(sym_home), "QUICKPACK_HOME": ""}
+
+    # 7a: absolute stage= using symlinked HOME path recovers cleanly.
+    (hist_rt / "pending").write_text("v1\nversion=v1\n")
+    (hist_rt / "journal").write_text(
+        f"v1\nstage={tc_sym}/.history/{ver}/qpk-stage1\ninode={st_ino}\nprior=\nkeep=1\n"
+    )
+    proc = start(("runtime", "use", ver), extra_env=rt_env_sym)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"t6-rt-abs-sym failed: rc={proc.returncode}\n{out}")
+    require(not (hist_rt / "pending").exists() and not (hist_rt / "journal").exists(),
+            "t6-rt-abs-sym: journal not cleaned after recovery")
+    print("PASS t6-rt-abs-sym", flush=True)
+
+    # 7b: absolute stage= written with realpath (resolved) recovers when invoked through symlinked HOME!
+    tc_canonical = tc_real.resolve()
+    (hist_rt / "pending").write_text("v1\nversion=v1\n")
+    (hist_rt / "journal").write_text(
+        f"v1\nstage={tc_canonical}/.history/{ver}/qpk-stage1\ninode={st_ino}\nprior=\nkeep=1\n"
+    )
+    proc = start(("runtime", "use", ver), extra_env=rt_env_sym)
+    out, _ = proc.communicate(timeout=30)
+    require(proc.returncode == 0, f"t6-rt-abs-realpath failed: rc={proc.returncode}\n{out}")
+    require(not (hist_rt / "pending").exists() and not (hist_rt / "journal").exists(),
+            "t6-rt-abs-realpath: journal not cleaned after recovery")
+    print("PASS t6-rt-abs-realpath", flush=True)
+
+    # 7c: runtime absolute stage= outside history gives RecoveryRequired!
+    (hist_rt / "pending").write_text("v1\nversion=v1\n")
+    (hist_rt / "journal").write_text(
+        f"v1\nstage=/tmp/outside-history/qpk-stage1\ninode={st_ino}\nprior=\nkeep=1\n"
+    )
+    expect_recovery_required("t6-rt-abs-outside", ("runtime", "use", ver), extra_env=rt_env_sym)
+    require((hist_rt / "pending").exists() and (hist_rt / "journal").exists(),
+            "t6-rt-abs-outside: recovery modified journal/pending")
+    print("PASS t6-rt-abs-outside", flush=True)
+
 
 original = Path.cwd()
 with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
@@ -331,12 +651,16 @@ with tempfile.TemporaryDirectory(prefix="qpk-recovery-") as tmp:
                 for fault in ("crash:locked", "crash:staged", "enospc:stage"):
                     inject(root, args, fault)
             for fault in ("crash:draft", "crash:pending", "crash:exchanged",
-                          "crash:published", "enospc:draft", "enospc:publish"):
+                          "crash:published", "enospc:draft", "enospc:publish",
+                          "fail:after-exchange", "fail:after-commit"):
                 inject(root, args, fault)
-        contention(root)
         corrupt_exchanged_restores_prior(root)
-        stale_after_rollback(root)
+        p07_first_install_after_crash_exchanged(root)
+        p08_add_and_remove_manifest_after_commit(root)
+        p05_frozen_after_swap_keeps_previous(root)
         readers_recover_after_exchange(root)
+        property_single_process(root)
+        t6_optional_read_recovery(root)
     finally:
         os.chdir(original)
 PY
