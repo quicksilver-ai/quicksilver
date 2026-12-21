@@ -1169,7 +1169,6 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
                 } else |_| {}
 
                 var vram_bytes: u64 = 0;
-                var vram_gb: u32 = 0;
                 const vrampath = try std.fmt.allocPrint(allocator, "{s}/class/drm/{s}/device/mem_info_vram_total", .{ roots.sys_root, ename });
                 defer allocator.free(vrampath);
                 if (readSysfsAttr(allocator, vrampath)) |vrtxt| {
@@ -1177,7 +1176,6 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
                     const vr_clean = std.mem.trim(u8, vrtxt, " \t\r\n");
                     if (std.fmt.parseInt(u64, vr_clean, 10)) |vbytes| {
                         vram_bytes = vbytes;
-                        vram_gb = devmatch.bytesToMemoryGb(vbytes);
                     } else |_| {}
                 } else |_| {}
 
@@ -1215,7 +1213,6 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
                     .pci_vendor = vid,
                     .pci_device = did,
                     .vram_bytes = vram_bytes,
-                    .vram_gb = vram_gb,
                     .kfd = matched_kfd,
                 });
             }
@@ -1538,7 +1535,6 @@ pub const LinuxDrmCard = struct {
     pci_vendor: u16,
     pci_device: u16 = 0,
     vram_bytes: u64 = 0,
-    vram_gb: u32 = 0,
     kfd: ?KfdNodeProps = null,
 };
 
@@ -1685,7 +1681,7 @@ pub fn buildLinuxHostProbeWithMem(
             } else {
                 try p.addEndpoint(allocator, "hip");
             }
-            const is_apu = (card.kfd != null and card.kfd.?.isApu()) or p.unified_memory;
+            const is_apu = card.kfd != null and card.kfd.?.isApu();
             const total_mem: u64 = if (is_apu) host_mem_bytes else card.vram_bytes;
             if (total_mem > 0) {
                 try p.setField(allocator, .total_memory_bytes, total_mem, .host);
@@ -1693,8 +1689,6 @@ pub fn buildLinuxHostProbeWithMem(
                 if (vram > 0) try p.setField(allocator, .vram_gb, vram, .derived);
                 try p.setField(allocator, .max_buffer_bytes, total_mem, .derived);
                 try p.setField(allocator, .recommended_working_set_bytes, prof.derivedWorkingSet(total_mem), .derived);
-            } else if (card.vram_gb > 0) {
-                try p.setField(allocator, .vram_gb, card.vram_gb, .host);
             }
         } else if (card.pci_vendor == 0x10de) {
             try p.setField(allocator, .vendor, .nvidia, .host);
@@ -1716,8 +1710,6 @@ pub fn buildLinuxHostProbeWithMem(
                 if (vram > 0) try p.setField(allocator, .vram_gb, vram, .derived);
                 try p.setField(allocator, .max_buffer_bytes, card.vram_bytes, .derived);
                 try p.setField(allocator, .recommended_working_set_bytes, prof.derivedWorkingSet(card.vram_bytes), .derived);
-            } else if (card.vram_gb > 0) {
-                try p.setField(allocator, .vram_gb, card.vram_gb, .host);
             }
         } else if (card.pci_vendor == 0x8086) {
             try p.setField(allocator, .vendor, .intel, .host);

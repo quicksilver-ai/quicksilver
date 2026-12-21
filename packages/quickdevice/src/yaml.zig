@@ -742,6 +742,10 @@ pub fn mergeFrom(allocator: Allocator, probed: *const DeviceProfile, declared: *
                         else => unreachable,
                     }
                 }
+            } else if (f == .vram_gb and !probed.standalone and probed.present(.total_memory_bytes)) {
+                const expected_gb = prof.bytesToMemoryGb(probed.total_memory_bytes);
+                if (v != expected_gb) return error.OverlayCapacityElevation;
+                if (!merged.present(.vram_gb)) try merged.setField(allocator, .vram_gb, v, .derived);
             } else {
                 try merged.setField(allocator, f, v, source);
             }
