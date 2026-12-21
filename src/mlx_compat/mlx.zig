@@ -2108,6 +2108,9 @@ const Storage = union(enum) {
     },
 };
 
+/// The kind of write `ArrayBox.isWritable` is asked about.
+const WriteKind = enum { host, gpu };
+
 pub const ArrayBox = struct {
     /// Active iff `has_hold == true` (`.pooled_buf`, `.tiny_const`, session `.arena_ref`,
     /// GPU-backed `.view_of`). Unused (`has_hold == false`) for `.managed_payload` (whose single
@@ -2167,6 +2170,21 @@ pub const ArrayBox = struct {
                 else => return cur,
             }
         }
+    }
+
+    /// The one decision (#875 Decision 3(a)) on whether an array's bytes may be written, by the
+    /// root box's storage (set when that box was created) and the kind of write:
+    /// - `.managed_payload` (mmap'd or wrapped external bytes, a load mapping included): neither;
+    /// - `.tiny_const` (a slot of the shared constant ring): host writes only. A GPU write would be
+    ///   tracked against the whole ring buffer, which every slot shares;
+    /// - everything else: both.
+    /// Every write path asks with its access kind and refuses with `ImmutableBuffer`.
+    fn isWritable(self: *const ArrayBox, kind: WriteKind) bool {
+        return switch (self.rootBoxConst().storage) {
+            .managed_payload => false,
+            .tiny_const => kind == .host,
+            else => true,
+        };
     }
 
     fn snapshotWriteEpochs(self: *const ArrayBox) EpochVec {
@@ -2676,9 +2694,7 @@ fn validateCustomWriteInputs(
             return ext.Error.UnsupportedOperation;
         }
         const rb = ib.rootBox();
-        if (rb.storage == .managed_payload or rb.storage == .tiny_const) {
-            return ext.Error.ImmutableBuffer;
-        }
+        if (!ib.isWritable(.gpu)) return ext.Error.ImmutableBuffer;
         if (strict_cow) {
             const leaf_cpu_refs = ib.cpuRefCount();
             var direct_ib_in_count: u32 = 0;
@@ -3582,6 +3598,11 @@ pub const NativeGraph = struct {
                     const strict_cow_env = if (self.rt) |rt| rt.ctx.dev.env.strict_cow else false;
                     try validateCustomWriteInputs(&one_box, 0b0001, false, strict_cow_env);
                 }
+            }
+            // Replay writes into an input the captured graph wrote in place.
+            if (self.input_is_write.items[i] and !b.isWritable(.gpu)) {
+                recordError("ImmutableBuffer: [replay] a slot the graph writes holds mapped weights or a shared constant");
+                return ext.Error.ImmutableBuffer;
             }
             dst_slice[i] = b.tensor;
             box_slice[i] = b;
@@ -5050,7 +5071,8 @@ pub fn arrayStridesIfAvailable(arr: mlx_array) ?[*]const usize {
     return mlx_array_strides(arr);
 }
 
-fn arrayDataReadOnly(arr: mlx_array) ?[*]const u8 {
+/// Reads of an array's bytes go here; writes go through `mlx_array_data_raw`.
+pub fn arrayDataReadOnly(arr: mlx_array) ?[*]const u8 {
     const box = boxFromArr(arr) orelse return null;
     if (box.storage == .empty) return null;
     ensureHostReadable(box) catch return null;
@@ -5060,6 +5082,10 @@ fn arrayDataReadOnly(arr: mlx_array) ?[*]const u8 {
 pub fn mlx_array_data_raw(arr: mlx_array) callconv(.c) ?[*]u8 {
     const box = boxFromArr(arr) orelse return null;
     if (box.storage == .empty) return null;
+    if (!box.isWritable(.host)) {
+        recordError("ImmutableBuffer: [data_raw] array storage is immutable (mapped weights)");
+        return null;
+    }
     ensureHostWritable(box) catch return null;
     return box.tensor.hostPtr();
 }
@@ -5933,15 +5959,14 @@ pub const LoadMappingProbe = struct { bytes: []const u8, refs: usize };
 pub fn loadMappingOfArrayForTest(arr: mlx_array) ?LoadMappingProbe {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const box = boxFromArr(arr) orelse return null;
-    return switch (box.rootBox().storage) {
-        .managed_payload => |mp| {
-            const d = mp.dtor orelse return null;
-            if (d != &LoadMapping.dropArrayRef) return null;
-            const lm: *LoadMapping = @ptrCast(@alignCast(mp.payload.?));
-            return .{ .bytes = lm.file.data, .refs = lm.refs.load(.acquire) };
-        },
-        else => null,
+    const mp = switch (box.rootBoxConst().storage) {
+        .managed_payload => |p| p,
+        else => return null,
     };
+    const d = mp.dtor orelse return null;
+    if (d != &LoadMapping.dropArrayRef) return null;
+    const lm: *LoadMapping = @ptrCast(@alignCast(mp.payload orelse return null));
+    return .{ .bytes = lm.file.data, .refs = lm.refs.load(.acquire) };
 }
 
 /// Test-only: the number of load mappings not yet unmapped.
@@ -7270,6 +7295,7 @@ pub fn mlx_slice_update_inplace(
     _: mlx_stream,
 ) callconv(.c) c_int {
     const dst_box = boxFromArr(dst) orelse return -1;
+    if (!dst_box.isWritable(.gpu)) return failErr("ImmutableBuffer: [slice_update_inplace] the destination holds mapped weights or a shared constant");
     const upd_raw = boxFromArr(update) orelse return -1;
     if (dst_box.storage == .empty or upd_raw.storage == .empty) return -1;
     const nd: usize = dst_box.tensor.ndim;
