@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Chip-independent parser and selector for `QPK_SETTING_CUDA_RMS_THREADS`.
 //!
-//! `RmsFormula.parse` validates the formula syntax and bounds once at library init
-//! (`src/config.zig`) on every chip/OS so malformed formulas fail closed with
-//! `Error.InvalidEnvValue` rather than silently succeeding on non-3090 GPUs.
+//! `RmsFormula.parse` validates the formula syntax and bounds once on the first
+//! configuration load (`src/config.zig`) on every chip/OS so malformed formulas
+//! fail closed with `Error.InvalidEnvValue` rather than silently succeeding on
+//! non-3090 GPUs.
 
 const std = @import("std");
 const qsenv = @import("qsenv");
