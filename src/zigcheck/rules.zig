@@ -52,7 +52,7 @@ fn stringsMatchSpec(spec: root.StringsMatchOnlyInOwners, decoded: []const u8) bo
 fn isInAlignOrFromByteUnits(tree: *const Ast, pm: *const ast.ParentMap, tok: Ast.TokenIndex) bool {
     var cur = pm.tok_node[tok].unwrap() orelse return false;
     while (true) {
-        const parent = pm.parents[@intFromEnum(cur)].unwrap() orelse return false;
+        const parent = pm.parents[@backingInt(cur)].unwrap() orelse return false;
         switch (tree.nodeTag(parent)) {
             .field_access, .grouped_expression => {
                 cur = parent;

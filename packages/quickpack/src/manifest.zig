@@ -1580,6 +1580,7 @@ pub const metal_backend_files = [_][]const u8{
     "packages/fsopen",
     "packages/groups",
     "packages/qsenv",
+    "packages/qsgate",
     "packages/qslifecycle",
     "packages/qsyaml",
     "packages/quickdevice",
@@ -3757,51 +3758,78 @@ fn populateTestOomLockFixture(gpa: Allocator, lf: *Lockfile) !void {
     try lf.entries.append(gpa, try lf.sections.items[0].entries.items[1].clone(gpa));
 }
 
-test "#962: LockEntry.clone is OOM-safe" {
+test "error-path: LockEntry.clone" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     var lf = try Lockfile.decodeForReader(gpa, test_oom_lock_yaml);
     defer lf.deinit();
     try populateTestOomLockFixture(gpa, &lf);
-    const Helpers = struct {
+    {
+        var baseline = try LockEntry.clone(&lf.sections.items[0].entries.items[1], gpa);
+        baseline.deinit(gpa);
+    }
+    const runs = try qsgate.run(struct {
         fn cloneEntry(a: Allocator, entry: *const LockEntry) !void {
-            var c = try entry.clone(a);
+            var c = try LockEntry.clone(entry, a);
             c.deinit(a);
         }
-    };
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.cloneEntry, .{&lf.sections.items[0].entries.items[1]});
+    }.cloneEntry, .{&lf.sections.items[0].entries.items[1]});
+    try std.testing.expect(runs >= 2);
 }
 
-test "#962: LockSection.clone is OOM-safe" {
+test "error-path: LockSection.clone" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     var lf = try Lockfile.decodeForReader(gpa, test_oom_lock_yaml);
     defer lf.deinit();
     try populateTestOomLockFixture(gpa, &lf);
-    const Helpers = struct {
+    {
+        var baseline = try LockSection.clone(&lf.sections.items[0], gpa);
+        baseline.deinit(gpa);
+    }
+    const runs = try qsgate.run(struct {
         fn cloneSection(a: Allocator, sec: *const LockSection) !void {
-            var c = try sec.clone(a);
+            var c = try LockSection.clone(sec, a);
             c.deinit(a);
         }
-    };
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.cloneSection, .{&lf.sections.items[0]});
+    }.cloneSection, .{&lf.sections.items[0]});
+    try std.testing.expect(runs >= 2);
 }
 
-test "#962: Lockfile.clone is OOM-safe" {
+test "error-path: Lockfile.clone" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     var lf = try Lockfile.decodeForReader(gpa, test_oom_lock_yaml);
     defer lf.deinit();
     try populateTestOomLockFixture(gpa, &lf);
-    const Helpers = struct {
+    {
+        var baseline = try Lockfile.clone(&lf, gpa);
+        baseline.deinit();
+    }
+    const runs = try qsgate.run(struct {
         fn cloneLockfile(a: Allocator, src: *const Lockfile) !void {
-            var c = try src.clone(a);
+            var c = try Lockfile.clone(src, a);
             c.deinit();
         }
-    };
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.cloneLockfile, .{&lf});
+    }.cloneLockfile, .{&lf});
+    try std.testing.expect(runs >= 2);
 }
 
-test "#962: appendUniqueOwnedStr is OOM-safe" {
+test "error-path: appendUniqueOwnedStr" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
-    const Helpers = struct {
+    {
+        var base: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (base.items) |s| gpa.free(s);
+            base.deinit(gpa);
+        }
+        try appendUniqueOwnedStr(gpa, &base, "alpha");
+        try appendUniqueOwnedStr(gpa, &base, "beta");
+        try appendUniqueOwnedStr(gpa, &base, "gamma");
+        try std.testing.expectEqual(@as(usize, 3), base.items.len);
+    }
+    const runs = try qsgate.run(struct {
         fn appendStr(a: Allocator) !void {
             var list: std.ArrayListUnmanaged([]u8) = .empty;
             defer {
@@ -3812,11 +3840,12 @@ test "#962: appendUniqueOwnedStr is OOM-safe" {
             try appendUniqueOwnedStr(a, &list, "beta");
             try appendUniqueOwnedStr(a, &list, "gamma");
         }
-    };
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.appendStr, .{});
+    }.appendStr, .{});
+    try std.testing.expect(runs >= 2);
 }
 
-test "#962: appendCanonicalBackendUnique via providedBackendsAlloc is OOM-safe" {
+test "error-path: Manifest.providedBackendsAlloc" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     var m = try Manifest.parseFromYaml(gpa,
         \\package:
@@ -3832,14 +3861,22 @@ test "#962: appendCanonicalBackendUnique via providedBackendsAlloc is OOM-safe" 
         \\
     );
     defer m.deinit();
-    const Helpers = struct {
+    {
+        const base = try Manifest.providedBackendsAlloc(&m, gpa);
+        defer {
+            for (base) |item| gpa.free(item);
+            if (base.len > 0) gpa.free(base);
+        }
+        try std.testing.expectEqual(@as(usize, 3), base.len);
+    }
+    const runs = try qsgate.run(struct {
         fn providedBackends(a: Allocator, man: *const Manifest) !void {
-            const list = try man.providedBackendsAlloc(a);
+            const list = try Manifest.providedBackendsAlloc(man, a);
             defer {
                 for (list) |item| a.free(item);
                 if (list.len > 0) a.free(list);
             }
         }
-    };
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.providedBackends, .{&m});
+    }.providedBackends, .{&m});
+    try std.testing.expect(runs >= 2);
 }

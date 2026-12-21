@@ -10626,6 +10626,8 @@ test {
     std.testing.refAllDecls(@import("cli_args.zig"));
     std.testing.refAllDecls(@import("lock_reader.zig"));
     std.testing.refAllDecls(declaration);
+    _ = manifest;
+    _ = fetcher;
 }
 
 comptime {

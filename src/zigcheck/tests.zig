@@ -6686,21 +6686,78 @@ test "EP-1 coverage & binding: callee forms, manifest clone collisions, spread, 
     //    - free fn called as method (`x.n`)
     //    - member called as bare (`n`)
     //    - free fn shadowed by local decl in test
-    const bad_cases = [_][]const u8{
-        "const std = @import(\"std\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { try f(std.testing.allocator); }\n",
-        "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\npub fn g(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { _ = try gate.run(g, .{}); }\n",
-        "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: noSuch\" { _ = try gate.run(f, .{}); }\n",
-        "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub const S = struct {\n    pub fn f(a: std.mem.Allocator) !void { _ = a; }\n    test \"error-path: S.f\" { _ = try gate.run(S.f, .{}); }\n};\n",
-        "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\nconst toml = @import(\"toml.zig\");\npub fn parse(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: parse\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try toml.parse(al); } }.run, .{}); }\n",
-        "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\nconst toml = @import(\"toml.zig\");\npub const Foo = struct { pub fn parse(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };\ntest \"error-path: Foo.parse\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try toml.parse(al); } }.run, .{}); }\n",
-        "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn n(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: n\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { var x: u8 = 0; try x.n(al); } }.run, .{}); }\n",
-        "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub const C = struct { pub fn n(a: std.mem.Allocator) !void { _ = a; } };\ntest \"error-path: C.n\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try n(al); } }.run, .{}); }\n",
-        "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn n(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: n\" {\n    const n = struct {};\n    _ = n;\n    _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try n(al); } }.run, .{});\n}\n",
+    const BadCase = struct {
+        src: []const u8,
+        want_msg: []const u8,
     };
-    for (bad_cases) |src| {
-        var r = try runEp1MultiFile(a, &.{.{ .path = "pkg/src/a.zig", .src = src }}, base_row);
+    const bad_cases = [_]BadCase{
+        .{
+            .src = "const std = @import(\"std\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { try f(std.testing.allocator); }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\npub fn g(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { _ = try gate.run(g, .{}); }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: noSuch\" { _ = try gate.run(f, .{}); }\n",
+            .want_msg = "names 'noSuch' which is not a unit of this file",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub const S = struct {\n    pub fn f(a: std.mem.Allocator) !void { _ = a; }\n    test \"error-path: S.f\" { _ = try gate.run(S.f, .{}); }\n};\n",
+            .want_msg = "must be declared at file top level",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\nconst toml = @import(\"toml.zig\");\npub fn parse(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: parse\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try toml.parse(al); } }.run, .{}); }\n",
+            .want_msg = "does not call parse inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\nconst toml = @import(\"toml.zig\");\npub const Foo = struct { pub fn parse(self: *@This(), a: std.mem.Allocator) !void { _ = self; _ = a; } };\ntest \"error-path: Foo.parse\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try toml.parse(al); } }.run, .{}); }\n",
+            .want_msg = "does not call Foo.parse inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn n(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: n\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { var x: u8 = 0; try x.n(al); } }.run, .{}); }\n",
+            .want_msg = "does not call n inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub const C = struct { pub fn n(a: std.mem.Allocator) !void { _ = a; } };\ntest \"error-path: C.n\" { _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try n(al); } }.run, .{}); }\n",
+            .want_msg = "does not call C.n inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn n(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: n\" {\n    const n = struct {};\n    _ = n;\n    _ = try gate.run(struct { fn run(al: std.mem.Allocator) !void { try n(al); } }.run, .{});\n}\n",
+            .want_msg = "does not call n inside qsgate.run",
+        },
+        // Mask M1: swallowed qsgate.run verdict (`catch 0`) must not bind.
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { _ = gate.run(f, .{}) catch 0; }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+        // Mask M2: dead `if (false)` branch or uncalled nested fn must not bind.
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { if (false) { _ = try gate.run(f, .{}); } }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\ntest \"error-path: f\" { const H = struct { fn dead() !void { _ = try gate.run(f, .{}); } }; _ = H; }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+        // Mask M3: callee in `extra_args` (not first arg) must not bind.
+        .{
+            .src = "const std = @import(\"std\");\nconst gate = @import(\"qsgate\");\npub fn f(a: std.mem.Allocator) !void { _ = a; }\nfn dummy(a: std.mem.Allocator, _: void) !void { _ = a; }\ntest \"error-path: f\" { _ = try gate.run(dummy, .{ try f(std.testing.allocator) }); }\n",
+            .want_msg = "does not call f inside qsgate.run",
+        },
+    };
+    for (bad_cases) |bc| {
+        var r = try runEp1MultiFile(a, &.{.{ .path = "pkg/src/a.zig", .src = bc.src }}, base_row);
         defer r.deinit(a);
-        try std.testing.expect(hasFindingId(&r, "EP-1-test"));
+        var saw_want = false;
+        for (r.findings.items) |f| {
+            if (std.mem.eql(u8, f.row_id, "EP-1-test") and std.mem.indexOf(u8, f.message, bc.want_msg) != null) {
+                saw_want = true;
+                break;
+            }
+        }
+        try std.testing.expect(saw_want);
     }
 
     // 4. Cross-file call chain does NOT spread coverage across files.
@@ -6772,12 +6829,14 @@ test "EP-1 listing & ratchet: force edges, named-test rejection, test_support im
             },
         };
         var r = try runEp1MultiFile(a, &.{
-            .{ .path = "pkg/src/root.zig", .src = "const a_mod = @import(\"a.zig\");\nconst b_mod = @import(\"b.zig\");\ntest \"named\" { _ = a_mod; _ = @import(\"c_mod\"); }\ncomptime { _ = @import(\"c_mod\"); }\n" },
+            .{ .path = "pkg/src/root.zig", .src = "const a_mod = @import(\"a.zig\");\nconst b_mod = @import(\"b.zig\");\nconst d_mod = @import(\"d.zig\");\nconst e_mod = @import(\"e.zig\");\nconst Hidden = struct { test { _ = d_mod; } };\ntest { if (false) { _ = e_mod; } }\ntest \"named\" { _ = a_mod; _ = @import(\"c_mod\"); }\ncomptime { _ = @import(\"c_mod\"); }\n" },
             .{ .path = "pkg/src/a.zig", .src = "test \"ta\" {}\n" },
             .{ .path = "pkg/src/b.zig", .src = "test \"tb\" {}\n" },
+            .{ .path = "pkg/src/d.zig", .src = "test \"td\" {}\n" },
+            .{ .path = "pkg/src/e.zig", .src = "test \"te\" {}\n" },
         }, row);
         defer r.deinit(a);
-        try std.testing.expectEqual(@as(usize, 2), r.findings.items.len);
+        try std.testing.expectEqual(@as(usize, 4), r.findings.items.len);
     }
 
     // 3. Missing test_root -> ZC-SCOPE; production file importing test_support -> EP-1.
@@ -6861,6 +6920,19 @@ test "EP-1 listing & ratchet: force edges, named-test rejection, test_support im
         try std.testing.expectEqual(@as(usize, 5), stale_cnt);
         try std.testing.expectEqual(@as(usize, 1), scope_cnt);
     }
+}
+
+test "EP-1 live rows: shrink-only exact uncovered length pins" {
+    const ep1_uncovered = @import("ep1_uncovered.zig");
+    // Shrink-only exact pins for the six EP-1 package uncovered lists (#962).
+    // Covering, deleting, or de-triggering a unit triggers ZC-STALE until its entry is removed
+    // from `ep1_uncovered.zig` and the pin below is lowered by 1.
+    try std.testing.expectEqual(@as(usize, 451), ep1_uncovered.quickpack.len);
+    try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.qsyaml.len);
+    try std.testing.expectEqual(@as(usize, 120), ep1_uncovered.quickdevice.len);
+    try std.testing.expectEqual(@as(usize, 55), ep1_uncovered.quickformats.len);
+    try std.testing.expectEqual(@as(usize, 31), ep1_uncovered.groups_codegen.len);
+    try std.testing.expectEqual(@as(usize, 68), ep1_uncovered.zigcheck.len);
 }
 
 test {

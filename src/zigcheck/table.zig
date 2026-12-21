@@ -10140,6 +10140,7 @@ pub const rows = [_]Row{
                     "packages/qsyaml/src/qsyaml.zig",
                     "packages/qsyaml/src/tests.zig",
                     "packages/qsyaml/src/doc_parity_test.zig",
+                    "packages/qsyaml/src/json_cli.zig",
                 },
                 .test_support = &.{
                     "packages/qsyaml/src/tests.zig",

@@ -544,72 +544,61 @@ fn collectReachedCalleesInNode(
     }
 }
 
-fn collectTestLocalsAndRuns(
+/// Extracts the `try` operand from a direct test-body statement (`try ...`, `_ = try ...`,
+/// or `const/var x = try ...`). Swallowed calls (`catch`) and nested control flow (`if`,
+/// nested `fn`) do not match (closes masks M1 and M2).
+fn directTryExpr(tree: *const Ast, stmt: Ast.Node.Index) ?Ast.Node.Index {
+    const expr: Ast.Node.Index = switch (tree.nodeTag(stmt)) {
+        .@"try" => stmt,
+        .assign => tree.nodeData(stmt).node_and_node[1],
+        .simple_var_decl, .local_var_decl, .aligned_var_decl => blk: {
+            const vd = tree.fullVarDecl(stmt) orelse return null;
+            break :blk vd.ast.init_node.unwrap() orelse return null;
+        },
+        else => return null,
+    };
+    const inner = unwrapGroup(tree, expr);
+    if (tree.nodeTag(inner) != .@"try") return null;
+    return unwrapGroup(tree, tree.nodeData(inner).node);
+}
+
+fn collectDirectTryQsgateRuns(
     arena: std.mem.Allocator,
     tree: *const Ast,
-    node: Ast.Node.Index,
+    body: Ast.Node.Index,
     file_qsgate_aliases: *const std.StringHashMapUnmanaged(void),
     file_containers: *const std.StringHashMapUnmanaged(void),
-    local_qsgate_aliases: *std.StringHashMapUnmanaged(void),
-    local_decls: *std.StringHashMapUnmanaged(void),
+    local_qsgate_aliases: *const std.StringHashMapUnmanaged(void),
+    local_decls: *const std.StringHashMapUnmanaged(void),
     reached: *std.ArrayListUnmanaged(ReachedCallee),
 ) !void {
-    switch (tree.nodeTag(node)) {
-        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
-            if (tree.fullVarDecl(node)) |vd| {
-                const name = try ast.decodeIdent(arena, tree.tokenSlice(vd.ast.mut_token + 1));
-                try local_decls.put(arena, name, {});
-                if (tree.tokenTag(vd.ast.mut_token) == .keyword_const) {
-                    if (vd.ast.init_node.unwrap()) |init_n| {
-                        if (try extractImportString(arena, tree, init_n)) |lit| {
-                            if (std.mem.eql(u8, lit, "qsgate")) {
-                                try local_qsgate_aliases.put(arena, name, {});
+    switch (tree.nodeTag(body)) {
+        .block, .block_semicolon, .block_two, .block_two_semicolon => {},
+        else => return,
+    }
+    var stmts: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+    _ = try ast.children(tree, body, &stmts, arena);
+    for (stmts.items) |stmt| {
+        const tried = directTryExpr(tree, stmt) orelse continue;
+        switch (tree.nodeTag(tried)) {
+            .call_one, .call_one_comma, .call, .call_comma => {
+                var cbuf: [1]Ast.Node.Index = undefined;
+                if (tree.fullCall(&cbuf, tried)) |fc| {
+                    if (try isQsgateRunCallee(arena, tree, fc.ast.fn_expr, file_qsgate_aliases, local_qsgate_aliases, local_decls)) {
+                        // Record callees from the first argument only (not `extra_args`, closing mask M3).
+                        if (fc.ast.params.len > 0) {
+                            const first_arg = unwrapGroup(tree, fc.ast.params[0]);
+                            switch (tree.nodeTag(first_arg)) {
+                                .identifier, .field_access => try recordCalleeExpr(arena, tree, first_arg, file_containers, reached),
+                                else => {},
                             }
+                            try collectReachedCalleesInNode(arena, tree, first_arg, file_containers, reached);
                         }
                     }
                 }
-            }
-        },
-        .fn_decl => {
-            const pair = tree.nodeData(node).node_and_node;
-            var pbuf: [1]Ast.Node.Index = undefined;
-            if (tree.fullFnProto(&pbuf, pair[0])) |fp| {
-                if (fp.name_token) |ntok| {
-                    const name = try ast.decodeIdent(arena, tree.tokenSlice(ntok));
-                    try local_decls.put(arena, name, {});
-                }
-            }
-        },
-        else => {},
-    }
-
-    // Visit children first for var/fn decls in the same block? Doing a two-pass per test block is
-    // cleaner so forward declarations of local qsgate aliases or local fns are seen accurately.
-    switch (tree.nodeTag(node)) {
-        .call_one, .call_one_comma, .call, .call_comma => {
-            var cbuf: [1]Ast.Node.Index = undefined;
-            if (tree.fullCall(&cbuf, node)) |fc| {
-                if (try isQsgateRunCallee(arena, tree, fc.ast.fn_expr, file_qsgate_aliases, local_qsgate_aliases, local_decls)) {
-                    if (fc.ast.params.len > 0) {
-                        const first_arg = unwrapGroup(tree, fc.ast.params[0]);
-                        switch (tree.nodeTag(first_arg)) {
-                            .identifier, .field_access => try recordCalleeExpr(arena, tree, first_arg, file_containers, reached),
-                            else => {},
-                        }
-                    }
-                    for (fc.ast.params) |arg| {
-                        try collectReachedCalleesInNode(arena, tree, arg, file_containers, reached);
-                    }
-                }
-            }
-        },
-        else => {},
-    }
-
-    var children_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    _ = try ast.children(tree, node, &children_buf, arena);
-    for (children_buf.items) |ch| {
-        try collectTestLocalsAndRuns(arena, tree, ch, file_qsgate_aliases, file_containers, local_qsgate_aliases, local_decls, reached);
+            },
+            else => {},
+        }
     }
 }
 
@@ -694,39 +683,46 @@ fn collectBodyCalleeLastNames(
 fn collectForceEdgesInBlock(
     arena: std.mem.Allocator,
     tree: *const Ast,
-    node: Ast.Node.Index,
+    block_node: Ast.Node.Index,
     rel_path: []const u8,
     file_rel_imports: *const std.StringHashMapUnmanaged([]const u8),
     out_edges: *std.StringHashMapUnmanaged(void),
 ) !void {
-    switch (tree.nodeTag(node)) {
-        .assign => {
-            const pair = tree.nodeData(node).node_and_node;
-            const lhs = unwrapGroup(tree, pair[0]);
-            if (tree.nodeTag(lhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) {
-                try tryAddForceTarget(arena, tree, pair[1], rel_path, file_rel_imports, out_edges);
-            }
+    // Only direct statements of a top-level unnamed `test {}` or `comptime {}` block count
+    // (closes mask M4: conditional `if (false) { _ = x; }` does not satisfy listing).
+    var stmts: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+    switch (tree.nodeTag(block_node)) {
+        .block, .block_semicolon, .block_two, .block_two_semicolon => {
+            _ = try ast.children(tree, block_node, &stmts, arena);
         },
-        .call_one, .call_one_comma, .call, .call_comma => {
-            var cbuf: [1]Ast.Node.Index = undefined;
-            if (tree.fullCall(&cbuf, node)) |fc| {
-                const callee = unwrapGroup(tree, fc.ast.fn_expr);
-                if (tree.nodeTag(callee) == .field_access) {
-                    const rhs_tok = tree.nodeData(callee).node_and_token[1];
-                    const rhs = try ast.decodeIdent(arena, tree.tokenSlice(rhs_tok));
-                    if (std.mem.eql(u8, rhs, "refAllDecls") and fc.ast.params.len == 1) {
-                        try tryAddForceTarget(arena, tree, fc.ast.params[0], rel_path, file_rel_imports, out_edges);
+        else => {
+            try stmts.append(arena, block_node);
+        },
+    }
+    for (stmts.items) |stmt| {
+        switch (tree.nodeTag(stmt)) {
+            .assign => {
+                const pair = tree.nodeData(stmt).node_and_node;
+                const lhs = unwrapGroup(tree, pair[0]);
+                if (tree.nodeTag(lhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) {
+                    try tryAddForceTarget(arena, tree, pair[1], rel_path, file_rel_imports, out_edges);
+                }
+            },
+            .call_one, .call_one_comma, .call, .call_comma => {
+                var cbuf: [1]Ast.Node.Index = undefined;
+                if (tree.fullCall(&cbuf, stmt)) |fc| {
+                    const callee = unwrapGroup(tree, fc.ast.fn_expr);
+                    if (tree.nodeTag(callee) == .field_access) {
+                        const rhs_tok = tree.nodeData(callee).node_and_token[1];
+                        const rhs = try ast.decodeIdent(arena, tree.tokenSlice(rhs_tok));
+                        if (std.mem.eql(u8, rhs, "refAllDecls") and fc.ast.params.len == 1) {
+                            try tryAddForceTarget(arena, tree, fc.ast.params[0], rel_path, file_rel_imports, out_edges);
+                        }
                     }
                 }
-            }
-        },
-        else => {},
-    }
-
-    var children_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
-    _ = try ast.children(tree, node, &children_buf, arena);
-    for (children_buf.items) |ch| {
-        try collectForceEdgesInBlock(arena, tree, ch, rel_path, file_rel_imports, out_edges);
+            },
+            else => {},
+        }
     }
 }
 
@@ -914,13 +910,13 @@ const FileAnalyzer = struct {
                                 });
                             }
                         }
-                    } else {
-                        // Unnamed `test {}` block: always runs, so its force edges count.
+                    } else if (container_depth == 0) {
+                        // Top-level unnamed `test {}` block: always runs, so its direct force edges count (M4).
                         try collectForceEdgesInBlock(self.arena, self.tree, pair[1], self.rel_path, &self.file_rel_imports, &self.force_edges);
                     }
                 },
                 .@"comptime" => {
-                    if (enclosing_unit_idx != null) continue;
+                    if (enclosing_unit_idx != null or container_depth != 0) continue;
                     const body = self.tree.nodeData(member).node;
                     try collectForceEdgesInBlock(self.arena, self.tree, body, self.rel_path, &self.file_rel_imports, &self.force_edges);
                 },
@@ -1011,7 +1007,7 @@ const FileAnalyzer = struct {
             try collectTestLocalsOnly(self.arena, self.tree, t.body, &local_qsgate_aliases, &local_decls);
 
             var reached: std.ArrayListUnmanaged(ReachedCallee) = .empty;
-            try collectTestLocalsAndRuns(
+            try collectDirectTryQsgateRuns(
                 self.arena,
                 self.tree,
                 t.body,

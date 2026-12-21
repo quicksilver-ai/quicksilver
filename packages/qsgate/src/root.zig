@@ -301,6 +301,6 @@ test "qsgate: ArrayList growth routes through alloc and gets indexed failure poi
             try list.appendSlice(a, "0123456789abcdef0123456789abcdef0123456789abcdef");
         }
     }.f, .{});
-    // Initial alloc + at least one growth alloc => >= 3 runs (fail initial, fail growth, pass).
-    try std.testing.expect(runs >= 3);
+    // Initial alloc (8) + growth alloc (covering both appends) + final passing run = 3 runs.
+    try std.testing.expectEqual(@as(usize, 3), runs);
 }
