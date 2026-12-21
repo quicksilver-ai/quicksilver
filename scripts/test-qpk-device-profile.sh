@@ -156,12 +156,13 @@ YAML
 (cd obs-t3 && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" "$qpk" run ci >t3-ci.log 2>&1) || { cat obs-t3/t3-ci.log >&2; exit 1; }
 
 # Parity & validation checks across quickdevice CLI and qpk device profile loader (#620, #503, #532, #415, #826).
-python3 - "$qpk" "$quickdevice_bin" "$work" "$qd" "$repo" <<'PY'
+python3 - "$qpk" "$quickdevice_bin" "$work" "$qd" "$repo" "$live_has_nax" <<'PY'
 import json, os, re, subprocess, sys
 
-qpk, qd_bin, work, qd, repo = sys.argv[1:6]
+qpk, qd_bin, work, qd, repo, live_has_nax = sys.argv[1:7]
 fixtures = os.path.join(qd, 'src', 'fixtures')
 profile_apple10 = os.path.join(fixtures, 'apple10.yaml')
+env = {'HOME': os.path.join(work, 'home'), 'PATH': os.environ['PATH']}
 
 
 def write(name, text):
@@ -738,10 +739,6 @@ assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr
 
 env_q01 = dict(ov_env, QPK_DEVICE='./quickdevice.yaml')
 p = subprocess.run([qpk, 'list'], cwd=t8_dir, env=env_q01, capture_output=True, text=True, timeout=10)
-assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
-
-env_qdf = dict(ov_env, QPK_DEVICE_FILE='quickdevice.yaml')
-p = subprocess.run([qpk, 'list'], cwd=t8_dir, env=env_qdf, capture_output=True, text=True, timeout=10)
 assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
 
 p = subprocess.run([qd_bin, 'show', '--no-metal', '--file', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)

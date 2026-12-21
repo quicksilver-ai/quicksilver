@@ -206,12 +206,26 @@ fn parseSchema2RecipeBytes(
     buffer_index_opt: ?usize,
     payload_key: ?[]const u8,
 ) LoadError!LoadedRecipe {
+    var doc = qsyaml.parse(allocator, raw, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return error.InvalidYaml;
+    };
+    defer doc.deinit();
+
+    return parseSchema2RecipeDoc(allocator, &doc, raw, path_opt, buffer_index_opt, payload_key);
+}
+
+fn parseSchema2RecipeDoc(
+    allocator: Allocator,
+    doc: *const qsyaml.Document,
+    raw: []const u8,
+    path_opt: ?[]const u8,
+    buffer_index_opt: ?usize,
+    payload_key: ?[]const u8,
+) LoadError!LoadedRecipe {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
     const sha_hex = std.fmt.bytesToHex(digest, .lower);
-
-    var doc = qsyaml.parse(allocator, raw, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidYaml;
-    defer doc.deinit();
 
     const root_map = doc.asMap(null) catch return error.InvalidYaml;
 
@@ -279,7 +293,7 @@ fn parseSchema2RecipeBytes(
     var target: devmatch.Target = if (target_map.entries.count() == 0 and folder_ep != null)
         .{}
     else
-        try devmatch.parseTargetMap(allocator, target_map, false, null);
+        try devmatch.parseTargetMap(allocator, target_map);
     errdefer target.deinit(allocator);
 
     // Backend folder (`recipes/<backend>/`) sets `target.endpoint`; disagreement is refused.
@@ -536,12 +550,67 @@ pub fn loadRecipesFromBuffers(
     }
 
     for (docs, 0..) |raw, idx| {
+        try loaded.ensureUnusedCapacity(allocator, 1);
         const rec = try parseSchema2RecipeBytes(allocator, raw, null, idx, "serve");
-        try loaded.append(allocator, rec);
+        loaded.appendAssumeCapacity(rec);
     }
 
     const recipes = try loaded.toOwnedSlice(allocator);
     return sealLoadedRecipes(allocator, recipes, null, seal_detail_out);
+}
+
+/// Parses a single in-memory YAML buffer for C ABI `qs_device_match_yaml` (#826 S1c B3):
+/// Parses YAML once through `qsyaml.parse`:
+/// - Any document containing a `recipe:` root section goes through `parseSchema2RecipeDoc`
+///   as `buffer/0` (identical schema-2 grammar to `qs_device_select_yaml`: refuses `recipe.name`,
+///   `fallback`, `version`, unknown root/recipe keys, inline `{...}` maps, and `extends:`).
+/// - Pure target-spec documents (`target:`-only with no sibling root keys and no inline `{...}`,
+///   or bare target keys) parse directly through `devmatch.parseTargetMap`
+///   (never touching legacy recipe syntax).
+/// - Legacy root keys (`name:`, `fallback:`, `match:`, `env:`, `settings:`, `overrides:`) or
+///   sibling keys beside `target:` are refused with `error.UnknownRootKey`.
+pub fn parseMatchYamlBuffer(allocator: Allocator, raw: []const u8) LoadError!devmatch.Target {
+    var doc = qsyaml.parse(allocator, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        qsyaml.Error.EmptyDocument => return error.EmptyTarget,
+        else => return error.InvalidYaml,
+    };
+    defer doc.deinit();
+
+    const root_map = doc.asMap(null) catch return error.InvalidYaml;
+    if (root_map.entries.count() == 0) return error.EmptyTarget;
+
+    if (root_map.get("recipe") != null) {
+        var rec = try parseSchema2RecipeDoc(allocator, &doc, raw, null, 0, "serve");
+        const target = rec.target;
+        rec.target = .{};
+        rec.deinit(allocator);
+        return target;
+    }
+    if (root_map.get("name") != null or
+        root_map.get("fallback") != null or
+        root_map.get("match") != null or
+        root_map.get("env") != null or
+        root_map.get("settings") != null or
+        root_map.get("overrides") != null)
+    {
+        return error.UnknownRootKey;
+    }
+
+    if (root_map.get("target")) |target_node| {
+        if (root_map.entries.count() > 1) return error.UnknownRootKey;
+        const target_key_line = findKeyLine(root_map, "target") orelse 0;
+        const target_map = switch (target_node.*) {
+            .map => |*m| blk_tm: {
+                if (m.line == target_key_line) return error.MissingTargetSection;
+                break :blk_tm m;
+            },
+            else => return error.MissingTargetSection,
+        };
+        return try devmatch.parseTargetMap(allocator, target_map);
+    }
+
+    return try devmatch.parseTargetMap(allocator, root_map);
 }
 
 fn mismatchLess(_: void, a: RecipeMismatch, b: RecipeMismatch) bool {

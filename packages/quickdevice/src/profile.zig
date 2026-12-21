@@ -227,7 +227,7 @@ pub const Provenance = struct {
     os_version: Origin = .missing,
 };
 
-/// Enum of the 18 scalar fields owned by `Provenance` (in `Provenance` declaration order).
+/// Enum of the 19 scalar fields owned by `Provenance` (in `Provenance` declaration order).
 pub const ScalarField = std.meta.FieldEnum(Provenance);
 
 /// Field value type for a scalar field `f` in `DeviceProfile`.
@@ -250,6 +250,7 @@ pub fn isIdentityField(comptime f: ScalarField) bool {
         .unified_memory,
         .memory_bandwidth_gbs,
         .shared_mem_kb,
+        .slc_exclusive_bytes,
         .max_threads_per_group,
         .driver_version,
         .os_version,

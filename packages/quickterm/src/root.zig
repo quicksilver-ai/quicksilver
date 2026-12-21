@@ -19,7 +19,7 @@ pub fn isTty(fd: std.posix.fd_t) bool {
 
 /// Returns true iff standard input (fd 0) is attached to an interactive terminal.
 pub fn stdinIsTty() bool {
-    return isTty(std.posix.STDIN_FILENO);
+    return isTty(std.Io.File.stdin().handle);
 }
 
 pub const ChoiceItem = struct {

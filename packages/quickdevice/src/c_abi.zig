@@ -406,20 +406,31 @@ fn implMatchYaml(
     }
 
     const alloc = std.heap.c_allocator;
-    var parsed = matcher.parseTargetSpecFromYaml(alloc, rp[0..recipe_yaml_len]) catch |err| {
-        if (err == error.MissingTarget) {
+    var target = recipes_mod.parseMatchYamlBuffer(alloc, rp[0..recipe_yaml_len]) catch |err| switch (err) {
+        error.OutOfMemory => {
+            Err.set("qs_device_match_yaml: out of memory");
+            return error.OutOfMemory;
+        },
+        error.ExtendsRequiresPath => {
+            Err.set("qs_device_match_yaml: ExtendsRequiresPath (extends needs a recipe path; use file-based loading)");
+            return error.ParseErr;
+        },
+        error.UnexpectedRecipeName => {
+            Err.set("qs_device_match_yaml: UnexpectedRecipeName (recipe.name is forbidden in schema 2; identity is buffer/<n>)");
+            return error.ParseErr;
+        },
+        error.MissingTargetSection, error.MissingTarget => {
             Err.set("qs_device_match_yaml: MissingTarget (no target: section; inline target maps are not supported)");
-        } else {
+            return error.ParseErr;
+        },
+        else => {
             Err.setFmt("qs_device_match_yaml: {s}", .{@errorName(err)});
-        }
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.ParseErr,
-        };
+            return error.ParseErr;
+        },
     };
-    defer parsed.deinit(alloc);
+    defer target.deinit(alloc);
 
-    const res = matcher.match(&h.profile, &parsed.target);
+    const res = matcher.match(&h.profile, &target);
     out.* = .{
         .size = @sizeOf(QsDeviceMatchResult),
         .specificity_score = 0,

@@ -1217,7 +1217,7 @@ pub fn userOverlayPath(allocator: Allocator, home: ?[]const u8) Allocator.Error!
 }
 
 /// Single-owner reader for complete device profile files (`show --file`, `check --file`,
-/// `qs_device_load_file`, `qpk --device`, `QPK_DEVICE_FILE`, path-form `QPK_DEVICE`, #366/#687).
+/// `qs_device_load_file`, `qpk --device`, path-form `QPK_DEVICE`, #366/#687).
 /// Refuses any path whose leaf name is the narrowing project overlay (`project_overlay_name`).
 pub fn readCompleteProfileFile(
     allocator: Allocator,

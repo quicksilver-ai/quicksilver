@@ -146,19 +146,6 @@ pub fn validateRecipeName(raw: []const u8) ParseError!void {
     try validateRecipeSegment(rest);
 }
 
-/// Single entry-name rule for a parsed recipe: the declared name (`recipe.name` or top-level
-/// `name:`) when present, else a content-derived `unnamed-<8 hex>` from the recipe YAML text.
-/// The fallback depends only on the document bytes, so every tool derives the same
-/// non-colliding name regardless of file path or argument order.
-pub fn resolveEntryName(allocator: Allocator, parsed: *const ParsedTarget, yaml_text: []const u8) Allocator.Error![]u8 {
-    if (parsed.name) |n| return allocator.dupe(u8, n);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(yaml_text, &digest, .{});
-    const short: [4]u8 = digest[0..4].*;
-    const hex = std.fmt.bytesToHex(short, .lower);
-    return std.fmt.allocPrint(allocator, "unnamed-{s}", .{hex[0..]});
-}
-
 fn tokenListIndex(tokens: []const []const u8, want: []const u8) ?usize {
     for (tokens, 0..) |tok, idx| {
         if (isKnown(tok) and std.ascii.eqlIgnoreCase(tok, want)) return idx;
@@ -671,7 +658,7 @@ pub fn resolveBackend(
                     .{if (dp.device_id.len > 0) dp.device_id else "<unnamed>"},
                 );
                 defer allocator.free(hdr);
-                co.message = try formatChoiceMessage(allocator, hdr, &.{});
+                co.message = try formatChoiceMessage(allocator, hdr, &.{}, false);
             }
             return error.NoUsableBackend;
         }
@@ -1791,19 +1778,15 @@ fn parsePositiveCountNode(node: *const qsyaml.Node) ParseError!u32 {
 /// - a standalone target YAML document.
 ///
 /// Parses a pre-parsed `target:` `qsyaml.Map` into an exact `Target` predicate (#826).
-/// Single owner shared by `parseTargetYaml` and `recipes.loadRecipes`.
+/// Single owner shared by `recipes.zig`, `devmatch.parseTargetYaml`, and `quickpack` dependency
+/// target filters. Legacy `fallback:` inside `target:` is always refused (`UnknownPredicateKey`).
 pub fn parseTargetMap(
     allocator: Allocator,
     target_map: *const qsyaml.Map,
-    allow_fallback_key: bool,
-    fallback_out: ?*?[]const u8,
 ) ParseError!Target {
     var target: Target = .{};
     errdefer target.deinit(allocator);
     var seen: SeenFields = .{};
-    if (fallback_out) |fb_ptr| {
-        if (fb_ptr.* != null) seen.fallback = true;
-    }
 
     var tit = target_map.entries.iterator();
     while (tit.next()) |kv| {
@@ -1817,14 +1800,7 @@ pub fn parseTargetMap(
             return error.UnsupportedPredicate;
         }
 
-        if (std.mem.eql(u8, key, "fallback")) {
-            if (!allow_fallback_key) return error.UnknownPredicateKey;
-            if (seen.fallback) return error.DuplicateConstraint;
-            seen.fallback = true;
-            const u = try parseExactStringNode(val);
-            try validateExactValue(u);
-            if (fallback_out) |fb_ptr| fb_ptr.* = try profile.dupStr(allocator, u);
-        } else if (std.mem.eql(u8, key, "vendor")) {
+        if (std.mem.eql(u8, key, "vendor")) {
             if (seen.vendor) return error.DuplicateConstraint;
             seen.vendor = true;
             const u = try parseExactStringNode(val);
@@ -1923,13 +1899,13 @@ pub fn parseTargetMap(
     return target;
 }
 
-/// Uses the single strict-subset YAML owner (`qsyaml.parse`).
-/// Refuses `*`, `?`, any `min_*`/`max_*` range key, `devices`/`devices_any` and plural
+/// Parses a pure target-spec YAML document (`target:` block map with no sibling root keys,
+/// or bare target predicate keys) via `qsyaml.parse` + `parseTargetMap` (#826).
+/// Refuses recipe documents (`recipe:`, `name:`, `fallback:`, `match:`, `env:`, `settings:`,
+/// `overrides:`), inline `target: {...}` flow maps, `*`, `?`, any `min_*`/`max_*` range key,
 /// disjunction keys, empty values, `0` counts, duplicate keys, unknown keys, and empty targets.
+/// Recipe documents MUST be loaded through `quickdevice.recipes` (single schema-2 owner).
 pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!ParsedTarget {
-    var out: ParsedTarget = .{};
-    errdefer out.deinit(allocator);
-
     var doc = qsyaml.parse(allocator, yaml_text, .{}) catch |err| {
         if (err == qsyaml.Error.EmptyDocument) return error.EmptyTarget;
         return mapQsyamlTargetError(err);
@@ -1937,45 +1913,11 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
     defer doc.deinit();
 
     const root_map = doc.asMap(null) catch |err| return mapQsyamlTargetError(err);
+    if (root_map.entries.count() == 0) return error.EmptyTarget;
 
-    const target_node_opt = root_map.get("target");
-    const match_node_opt = root_map.get("match");
-    if (target_node_opt != null and match_node_opt != null) return error.DuplicateConstraint;
-
-    const target_key: ?[]const u8 = if (target_node_opt != null)
-        "target"
-    else if (match_node_opt != null)
-        "match"
-    else
-        null;
-
-    // Validate top-level `recipe:` if present (must be a block map, never an inline flow map or scalar).
-    var has_recipe_section = false;
-    var recipe_map_opt: ?*const qsyaml.Map = null;
-    if (root_map.get("recipe")) |recipe_node| {
-        const key_line = findKeyLine(root_map, "recipe") orelse 0;
-        switch (recipe_node.*) {
-            .map => |*rm| {
-                // Inline flow map `recipe: {...}` starts on the same line as `recipe:`.
-                if (rm.line == key_line) return error.InvalidYaml;
-                recipe_map_opt = rm;
-                has_recipe_section = true;
-            },
-            .null_ => {
-                has_recipe_section = true;
-            },
-            else => return error.InvalidYaml,
-        }
-    }
-    if (root_map.get("env") != null or root_map.get("settings") != null or root_map.get("overrides") != null) {
-        has_recipe_section = true;
-    }
-
-    var seen_name = false;
-    var seen_fallback = false;
-    const target_map: *const qsyaml.Map = if (target_key) |tk| blk: {
-        const tn = root_map.get(tk).?;
-        const tkey_line = findKeyLine(root_map, tk) orelse 0;
+    const target_map: *const qsyaml.Map = if (root_map.get("target")) |tn| blk: {
+        if (root_map.entries.count() > 1) return error.UnknownPredicateKey;
+        const tkey_line = findKeyLine(root_map, "target") orelse 0;
         switch (tn.*) {
             .null_ => return error.EmptyTarget,
             .map => |*tm| {
@@ -1986,52 +1928,11 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
             },
             else => return error.MissingTarget,
         }
-    } else blk: {
-        if (has_recipe_section) return error.MissingTarget;
-        break :blk root_map;
+    } else root_map;
+
+    return .{
+        .target = try parseTargetMap(allocator, target_map),
     };
-
-    // Extract top-level and direct `recipe:` `name` and `fallback` (only when a `target:`/`match:` wrapper exists).
-    if (target_key != null) {
-        if (root_map.get("name")) |n| {
-            seen_name = true;
-            const s = try parseExactStringNode(n);
-            try validateRecipeName(s);
-            out.name = try profile.dupStr(allocator, s);
-        }
-        if (root_map.get("fallback")) |fb| {
-            seen_fallback = true;
-            const s = try parseExactStringNode(fb);
-            try validateExactValue(s);
-            out.fallback = try profile.dupStr(allocator, s);
-        }
-        if (recipe_map_opt) |rm| {
-            if (rm.get("name")) |n| {
-                if (seen_name) return error.DuplicateConstraint;
-                seen_name = true;
-                const s = try parseExactStringNode(n);
-                try validateRecipeName(s);
-                out.name = try profile.dupStr(allocator, s);
-            }
-            if (rm.get("fallback")) |fb| {
-                if (seen_fallback) return error.DuplicateConstraint;
-                seen_fallback = true;
-                const s = try parseExactStringNode(fb);
-                try validateExactValue(s);
-                out.fallback = try profile.dupStr(allocator, s);
-            }
-            if (rm.get("extends")) |ext| {
-                if (seen_fallback) return error.DuplicateConstraint;
-                seen_fallback = true;
-                const s = try parseExactStringNode(ext);
-                try validateExactValue(s);
-                out.fallback = try profile.dupStr(allocator, s);
-            }
-        }
-    }
-
-    out.target = try parseTargetMap(allocator, target_map, true, &out.fallback);
-    return out;
 }
 
 test "devmatch rev 3 pure-zig smoke" {

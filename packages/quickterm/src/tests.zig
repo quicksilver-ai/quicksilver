@@ -5,10 +5,9 @@
 const std = @import("std");
 const qt = @import("quickterm");
 
-const testing = std.testing;
 
 test "quickterm: renderChoices and readChoice support 2 sections, unavailable items, re-prompt, and non-TTY auto-select" {
-    const gpa = testing.allocator;
+    const gpa = std.testing.allocator;
 
     const compat = [_]qt.ChoiceItem{
         .{ .label = "metal/apple10", .selectable = true },
@@ -29,10 +28,10 @@ test "quickterm: renderChoices and readChoice support 2 sections, unavailable it
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         const sel = try qt.readChoice(&r, &aw.writer, "Choose recipe", &sections, 0, false);
-        try testing.expectEqual(@as(usize, 0), sel.section_index);
-        try testing.expectEqual(@as(usize, 0), sel.item_index);
-        try testing.expectEqual(@as(usize, 0), sel.flat_index);
-        try testing.expectEqual(@as(usize, 0), aw.written().len);
+        try std.testing.expectEqual(@as(usize, 0), sel.section_index);
+        try std.testing.expectEqual(@as(usize, 0), sel.item_index);
+        try std.testing.expectEqual(@as(usize, 0), sel.flat_index);
+        try std.testing.expectEqual(@as(usize, 0), aw.written().len);
     }
 
     // 2. TTY Enter picks default (0) and renders both sections + unavailable marker.
@@ -41,14 +40,14 @@ test "quickterm: renderChoices and readChoice support 2 sections, unavailable it
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         const sel = try qt.readChoice(&r, &aw.writer, "Choose recipe", &sections, 0, true);
-        try testing.expectEqual(@as(usize, 0), sel.flat_index);
+        try std.testing.expectEqual(@as(usize, 0), sel.flat_index);
         const out = aw.written();
-        try testing.expect(std.mem.indexOf(u8, out, "Compatible recipes:") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "[1] metal/apple10 (default)") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "[2] metal/apple10@long-context") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "Non-compatible recipes:") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "[3] cuda/sm90 - endpoint: metal != cuda") != null);
-        try testing.expect(std.mem.indexOf(u8, out, "[-] metal/apple10-nax [unavailable: missing attested feature nax]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Compatible recipes:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "[1] metal/apple10 (default)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "[2] metal/apple10@long-context") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Non-compatible recipes:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "[3] cuda/sm90 - endpoint: metal != cuda") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "[-] metal/apple10-nax [unavailable: missing attested feature nax]") != null);
     }
 
     // 3. TTY rejects unavailable choice 4, out-of-range 99, bad text, then accepts selectable 3.
@@ -57,15 +56,15 @@ test "quickterm: renderChoices and readChoice support 2 sections, unavailable it
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
         const sel = try qt.readChoice(&r, &aw.writer, "Choose recipe", &sections, 0, true);
-        try testing.expectEqual(@as(usize, 1), sel.section_index);
-        try testing.expectEqual(@as(usize, 0), sel.item_index);
-        try testing.expectEqual(@as(usize, 2), sel.flat_index);
-        try testing.expect(std.mem.indexOf(u8, aw.written(), "unavailable: missing attested feature nax") != null);
+        try std.testing.expectEqual(@as(usize, 1), sel.section_index);
+        try std.testing.expectEqual(@as(usize, 0), sel.item_index);
+        try std.testing.expectEqual(@as(usize, 2), sel.flat_index);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "unavailable: missing attested feature nax") != null);
     }
 }
 
 test "quickterm: formatStatusLine prints chain, values count, and available variants" {
-    const gpa = testing.allocator;
+    const gpa = std.testing.allocator;
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
 
@@ -79,14 +78,14 @@ test "quickterm: formatStatusLine prints chain, values count, and available vari
         .values_set = 3,
         .available_variants = &variants,
     });
-    try testing.expectEqualStrings(
+    try std.testing.expectEqualStrings(
         "qsrv: device=apple-m5-ultra-512 backend=metal chain=metal/default -> metal/apple10 values=3; variants available: long-context (--variant long-context), low-mem (--variant low-mem)\n",
         aw.written(),
     );
 }
 
 test "quickterm (#826 S1d golden): qpk backend menu and qsrv recipe menu share exact layout and canonical status-line format" {
-    const gpa = testing.allocator;
+    const gpa = std.testing.allocator;
 
     // 1. Golden menu layout: qpk backend menu (multi-GPU) vs qsrv recipe menu.
     {
@@ -114,7 +113,7 @@ test "quickterm (#826 S1d golden): qpk backend menu and qsrv recipe menu share e
             \\    [3] hip - device 0000:02:00.0 (AMD Radeon RX 9070 XT)
             \\
         ;
-        try testing.expectEqualStrings(expected_qpk, qpk_aw.written());
+        try std.testing.expectEqualStrings(expected_qpk, qpk_aw.written());
 
         const qsrv_compat = [_]qt.ChoiceItem{
             .{ .label = "metal/apple10", .detail = "Apple10 NAX default", .selectable = true },
@@ -137,7 +136,7 @@ test "quickterm (#826 S1d golden): qpk backend menu and qsrv recipe menu share e
             \\    [-] metal/apple10-m5-ultra-512 [unavailable: memory_gb: 128 != 512]
             \\
         ;
-        try testing.expectEqualStrings(expected_qsrv, qsrv_aw.written());
+        try std.testing.expectEqualStrings(expected_qsrv, qsrv_aw.written());
     }
 
     // 2. Canonical #826 S1d status-line format for qpk (with overlay note) and qsrv.
@@ -152,7 +151,7 @@ test "quickterm (#826 S1d golden): qpk backend menu and qsrv recipe menu share e
             .backend = "metal",
             .overlay_note = "project overlay ./quickdevice.yaml removed metal4",
         });
-        try testing.expectEqualStrings(
+        try std.testing.expectEqualStrings(
             "qpk: device apple10 \"Apple M5 Max\" (probed), backend metal (project overlay ./quickdevice.yaml removed metal4)\n",
             aw.written(),
         );
@@ -170,7 +169,7 @@ test "quickterm (#826 S1d golden): qpk backend menu and qsrv recipe menu share e
             .chain = &chain,
             .values_set = 4,
         });
-        try testing.expectEqualStrings(
+        try std.testing.expectEqualStrings(
             "qsrv: device apple10 \"Apple M5 Max\" (probed), backend metal; chain=metal/default -> metal/apple10 values=4\n",
             aw.written(),
         );

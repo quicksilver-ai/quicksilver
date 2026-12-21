@@ -661,17 +661,27 @@ pub fn resolveDeclarationWithEnvAlloc(
     const is_tty = quickterm.stdinIsTty();
     var in_buf: [256]u8 = undefined;
     var out_buf: [1024]u8 = undefined;
-    var stdin_r_opt: ?std.Io.File.Reader = if (is_tty) (if (io_opt) |io| std.Io.File.stdin().reader(io, &in_buf) else null) else null;
-    var stderr_w_opt: ?std.Io.File.Writer = if (is_tty) (if (io_opt) |io| std.Io.File.stderr().writer(io, &out_buf) else null) else null;
-    var res = resolveDeviceInteractiveAlloc(
+    var res = (if (is_tty and io_opt != null) blk_tty: {
+        var stdin_r = std.Io.File.stdin().reader(io_opt.?, &in_buf);
+        var stderr_w = std.Io.File.stderr().writer(io_opt.?, &out_buf);
+        break :blk_tty resolveDeviceInteractiveAlloc(
+            allocator,
+            io_opt,
+            base_opts,
+            &stdin_r.interface,
+            &stderr_w.interface,
+            true,
+            &choice,
+        );
+    } else resolveDeviceInteractiveAlloc(
         allocator,
         io_opt,
         base_opts,
-        if (stdin_r_opt) |*sr| &sr.interface else null,
-        if (stderr_w_opt) |*sw| &sw.interface else null,
+        null,
+        null,
         is_tty,
         &choice,
-    ) catch |err| {
+    )) catch |err| {
         switch (err) {
             error.BackendChoiceNeeded, error.UnsupportedEndpoint, error.InvalidEndpoint, error.NoUsableBackend, error.UnknownDeviceId => {
                 if (choice.formatRefusal(allocator)) |msg| {

@@ -305,20 +305,17 @@ test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback
     // Recipe 1: generic metal root
     const recipe_generic =
         \\recipe:
-        \\  name: generic-metal
+        \\  schema: 2
         \\target:
         \\  vendor: apple
         \\  endpoint: metal
-        \\env:
-        \\  QS_PRESET: generic
         \\
     ;
     // Recipe 2: Apple10 NAX child of generic-metal
     const recipe_m5_family =
         \\recipe:
-        \\  name: apple-m5-nax
+        \\  schema: 2
         \\target:
-        \\  fallback: generic-metal
         \\  vendor: apple
         \\  endpoint: metal
         \\  gpu_family: apple10
@@ -329,9 +326,8 @@ test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback
     // Recipe 3: Exact M5 Ultra 512 GB studio host child of apple-m5-nax
     const recipe_m5_exact =
         \\recipe:
-        \\  name: qualification-host-hint8
+        \\  schema: 2
         \\target:
-        \\  fallback: apple-m5-nax
         \\  device_id: apple-m5-ultra-80c
         \\  chip: "Apple M5 Ultra"
         \\  vendor: apple
@@ -349,7 +345,7 @@ test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback
     // Recipe 4: AMD RDNA 4 gfx1201 recipe
     const recipe_rdna4 =
         \\recipe:
-        \\  name: rdna4-gfx1201
+        \\  schema: 2
         \\target:
         \\  vendor: amd
         \\  os: linux
@@ -363,7 +359,7 @@ test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback
     // Recipe 5: NVIDIA Blackwell sm_100 recipe
     const recipe_sm100 =
         \\recipe:
-        \\  name: cuda-blackwell
+        \\  schema: 2
         \\target:
         \\  vendor: nvidia
         \\  gpu_family: sm_100
@@ -374,35 +370,35 @@ test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback
         \\
     ;
 
-    var p_generic = try qd.parseTargetSpecFromYaml(alloc, recipe_generic);
-    defer p_generic.deinit(alloc);
-    var p_m5_fam = try qd.parseTargetSpecFromYaml(alloc, recipe_m5_family);
-    defer p_m5_fam.deinit(alloc);
-    var p_m5_exact = try qd.parseTargetSpecFromYaml(alloc, recipe_m5_exact);
-    defer p_m5_exact.deinit(alloc);
-    var p_rdna4 = try qd.parseTargetSpecFromYaml(alloc, recipe_rdna4);
-    defer p_rdna4.deinit(alloc);
-    var p_sm100 = try qd.parseTargetSpecFromYaml(alloc, recipe_sm100);
-    defer p_sm100.deinit(alloc);
+    var t_generic = try qd.recipes.parseMatchYamlBuffer(alloc, recipe_generic);
+    defer t_generic.deinit(alloc);
+    var t_m5_fam = try qd.recipes.parseMatchYamlBuffer(alloc, recipe_m5_family);
+    defer t_m5_fam.deinit(alloc);
+    var t_m5_exact = try qd.recipes.parseMatchYamlBuffer(alloc, recipe_m5_exact);
+    defer t_m5_exact.deinit(alloc);
+    var t_rdna4 = try qd.recipes.parseMatchYamlBuffer(alloc, recipe_rdna4);
+    defer t_rdna4.deinit(alloc);
+    var t_sm100 = try qd.recipes.parseMatchYamlBuffer(alloc, recipe_sm100);
+    defer t_sm100.deinit(alloc);
 
     // Deprecated score is always 0 (no scores in rev 3).
     // Declared M5 profile without probed Metal provenance must NOT match attested NAX targets (#826).
-    try std.testing.expectEqual(@as(u32, 0), qd.match(&m5, &p_generic.target).specificity_score);
-    try std.testing.expect(qd.match(&m5, &p_generic.target).matched);
-    try std.testing.expect(!qd.match(&m5, &p_m5_fam.target).matched);
-    try std.testing.expect(!qd.match(&m5, &p_m5_exact.target).matched);
+    try std.testing.expectEqual(@as(u32, 0), qd.match(&m5, &t_generic).specificity_score);
+    try std.testing.expect(qd.match(&m5, &t_generic).matched);
+    try std.testing.expect(!qd.match(&m5, &t_m5_fam).matched);
+    try std.testing.expect(!qd.match(&m5, &t_m5_exact).matched);
 
     // Stamp live Metal provenance on `m5` features to simulate a probed Apple10 NAX Mac.
     for (m5.features_origins.items) |*o| o.* = .metal;
-    try std.testing.expect(qd.match(&m5, &p_m5_fam.target).matched);
-    try std.testing.expect(qd.match(&m5, &p_m5_exact.target).matched);
+    try std.testing.expect(qd.match(&m5, &t_m5_fam).matched);
+    try std.testing.expect(qd.match(&m5, &t_m5_exact).matched);
 
     const entries = [_]qd.Entry{
-        .{ .name = p_generic.name.?, .fallback = p_generic.fallback, .target = p_generic.target },
-        .{ .name = p_m5_fam.name.?, .fallback = p_m5_fam.fallback, .target = p_m5_fam.target },
-        .{ .name = p_m5_exact.name.?, .fallback = p_m5_exact.fallback, .target = p_m5_exact.target },
-        .{ .name = p_rdna4.name.?, .fallback = p_rdna4.fallback, .target = p_rdna4.target },
-        .{ .name = p_sm100.name.?, .fallback = p_sm100.fallback, .target = p_sm100.target },
+        .{ .name = "generic-metal", .fallback = null, .target = t_generic },
+        .{ .name = "apple-m5-nax", .fallback = "generic-metal", .target = t_m5_fam },
+        .{ .name = "qualification-host-hint8", .fallback = "apple-m5-nax", .target = t_m5_exact },
+        .{ .name = "rdna4-gfx1201", .fallback = null, .target = t_rdna4 },
+        .{ .name = "cuda-blackwell", .fallback = null, .target = t_sm100 },
     };
     const sealed = try qd.seal(&entries, null);
     try std.testing.expectEqual(@as(?usize, 2), qd.select(sealed, &qd.MatchProfile.fromDeviceProfile(&m5)));
@@ -410,7 +406,7 @@ test "quickdevice.matcher: exact match, feature/endpoint mismatches and fallback
     try std.testing.expectEqual(@as(?usize, 4), qd.select(sealed, &qd.MatchProfile.fromDeviceProfile(&b200)));
 
     // Detailed mismatch reasons:
-    const bad_chip = qd.match(&rdna4, &p_m5_exact.target);
+    const bad_chip = qd.match(&rdna4, &t_m5_exact);
     try std.testing.expect(!bad_chip.matched);
     try std.testing.expectEqualStrings("device_id mismatch", bad_chip.mismatch_reason.?);
 
@@ -756,7 +752,7 @@ test "Q2 replay standalone targets without host probes or catalog fallback" {
     // apple-metal -> apple-nax -> (m5-ultra-512), plus rdna4-gfx1201.
     const parsed_docs = [_][]const u8{
         \\recipe:
-        \\  name: apple-metal
+        \\  schema: 2
         \\target:
         \\  vendor: apple
         \\  os: macos
@@ -766,9 +762,8 @@ test "Q2 replay standalone targets without host probes or catalog fallback" {
         \\
         ,
         \\recipe:
-        \\  name: apple-nax
+        \\  schema: 2
         \\target:
-        \\  fallback: apple-metal
         \\  vendor: apple
         \\  os: macos
         \\  arch: arm64
@@ -778,9 +773,8 @@ test "Q2 replay standalone targets without host probes or catalog fallback" {
         \\
         ,
         \\recipe:
-        \\  name: m5-ultra-512
+        \\  schema: 2
         \\target:
-        \\  fallback: apple-nax
         \\  vendor: apple
         \\  os: macos
         \\  arch: arm64
@@ -794,7 +788,7 @@ test "Q2 replay standalone targets without host probes or catalog fallback" {
         \\
         ,
         \\recipe:
-        \\  name: rdna4-gfx1201
+        \\  schema: 2
         \\target:
         \\  vendor: amd
         \\  os: linux
@@ -805,18 +799,18 @@ test "Q2 replay standalone targets without host probes or catalog fallback" {
         \\
         ,
     };
-    var parsed: [4]qd.ParsedTarget = undefined;
+    var parsed: [4]qd.TargetSpec = undefined;
     var filled: usize = 0;
     defer for (parsed[0..filled]) |*p| p.deinit(a);
     for (parsed_docs, 0..) |doc, i| {
-        parsed[i] = try qd.parseTargetSpecFromYaml(a, doc);
+        parsed[i] = try qd.recipes.parseMatchYamlBuffer(a, doc);
         filled += 1;
     }
     const entries = [_]qd.Entry{
-        .{ .name = parsed[0].name.?, .fallback = parsed[0].fallback, .target = parsed[0].target },
-        .{ .name = parsed[1].name.?, .fallback = parsed[1].fallback, .target = parsed[1].target },
-        .{ .name = parsed[2].name.?, .fallback = parsed[2].fallback, .target = parsed[2].target },
-        .{ .name = parsed[3].name.?, .fallback = parsed[3].fallback, .target = parsed[3].target },
+        .{ .name = "apple-metal", .fallback = null, .target = parsed[0] },
+        .{ .name = "apple-nax", .fallback = "apple-metal", .target = parsed[1] },
+        .{ .name = "m5-ultra-512", .fallback = "apple-nax", .target = parsed[2] },
+        .{ .name = "rdna4-gfx1201", .fallback = null, .target = parsed[3] },
     };
     const sealed = try qd.seal(&entries, null);
     // Declared fixtures without live Metal attestation fall back to apple-metal (index 0)
@@ -844,7 +838,7 @@ test "Q2 replay standalone targets without host probes or catalog fallback" {
 test "Q2 schema and missing observations fail closed" {
     const a = std.testing.allocator;
     try std.testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 2\n"));
-    try std.testing.expectError(error.UnknownPredicateKey, qd.parseTargetSpecFromYaml(a, "target:\n  runtime_abii: qs-1\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, qd.recipes.parseMatchYamlBuffer(a, "target:\n  runtime_abii: qs-1\n"));
     var p = try qd.parseProfileYaml(a, @embedFile("fixtures/unknown.yaml"));
     defer p.deinit(a);
     const text = try qd.serializeYaml(a, &p);
@@ -863,9 +857,9 @@ test "Q2 schema and missing observations fail closed" {
         "target:\n  min_gpu_cores: 6\n",
         "target:\n  min_driver_version: ROCm 6.9\n",
     }) |doc| {
-        try std.testing.expectError(error.RangeNotAllowed, qd.parseTargetSpecFromYaml(a, doc));
+        try std.testing.expectError(error.RangeNotAllowed, qd.recipes.parseMatchYamlBuffer(a, doc));
     }
-    try std.testing.expectError(error.WildcardNotAllowed, qd.parseTargetSpecFromYaml(a, "target:\n  endpoint: \"*\"\n"));
+    try std.testing.expectError(error.WildcardNotAllowed, qd.recipes.parseMatchYamlBuffer(a, "target:\n  endpoint: \"*\"\n"));
     var catalog: qd.DeviceProfile = .{};
     defer catalog.deinit(a);
     try qd.probe.applyCatalogEntry(a, &catalog, qd.probe.lookupCatalogByChip("Apple M5 Ultra").?);
@@ -879,9 +873,9 @@ test "Q2 exact ABI, rejection details and deterministic selection" {
     var p = try qd.parseProfileYaml(a, @embedFile("fixtures/gfx1201.yaml"));
     defer p.deinit(a);
     // gfx1201 fixture now has endpoints [rdna4, hip, cpu], so active endpoint is rdna4.
-    var spec = try qd.parseTargetSpecFromYaml(a, "target:\n  runtime_abi: qs-1\n  unified_memory: false\n  endpoint: rdna4\n");
+    var spec = try qd.recipes.parseMatchYamlBuffer(a, "target:\n  runtime_abi: qs-1\n  unified_memory: false\n  endpoint: rdna4\n");
     defer spec.deinit(a);
-    try std.testing.expect(qd.match(&p, &spec.target).matched);
+    try std.testing.expect(qd.match(&p, &spec).matched);
     const wrong = qd.match(&p, &.{ .runtime_abi = "qs-2" });
     try std.testing.expectEqualStrings("runtime_abi mismatch", wrong.mismatch_reason.?);
     try std.testing.expectEqualStrings("qs-2", wrong.mismatch_detail.?);
@@ -1344,12 +1338,6 @@ test "devmatch rev 3 parse refuses wildcards, ranges, disjunctions, empty values
         "target:\n  chip: \" Apple M5 Ultra\"\n",
         "target:\n  chip: \"Apple M5 Ultra \"\n",
         "target:\n  endpoint: unknown\n",
-        "target:\n  fallback: \"\"\n  vendor: apple\n",
-        "target:\n  fallback:\n  vendor: apple\n",
-        "fallback:\ntarget:\n  vendor: apple\n",
-        "recipe:\n  name: demo\n  fallback:\ntarget:\n  vendor: apple\n",
-        "recipe:\n  name:\ntarget:\n  vendor: apple\n",
-        "recipe:\n  name: \" demo\"\ntarget:\n  vendor: apple\n",
         "target:\n  required_features: []\n",
         "target:\n  required_tags:\n  vendor: apple\n",
     };
@@ -1357,7 +1345,7 @@ test "devmatch rev 3 parse refuses wildcards, ranges, disjunctions, empty values
         try std.testing.expectError(error.EmptyValue, dm.parseTargetYaml(a, doc));
     }
     try std.testing.expectError(error.EmptyTarget, dm.parseTargetYaml(a, "target: {}\n"));
-    try std.testing.expectError(error.EmptyTarget, dm.parseTargetYaml(a, "target:\n  fallback: apple-metal\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  fallback: apple-metal\n"));
 
     for ([_][]const u8{
         "target:\n  memory_gb: 0\n",
@@ -1476,11 +1464,8 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
     const a = std.testing.allocator;
     const dm = qd.devmatch;
 
-    // Parse full YAML recipes matching #275 rev 3 section 3.
+    // Parse target-only YAML specs matching #275 rev 3 section 3 (devmatch.parseTargetYaml is target-only; recipes live in recipes.zig).
     var p_metal = try dm.parseTargetYaml(a,
-        \\recipe:
-        \\  name: apple-metal
-        \\  version: 1
         \\target:
         \\  vendor: apple
         \\  os: macos
@@ -1492,11 +1477,7 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
     defer p_metal.deinit(a);
 
     var p_nax = try dm.parseTargetYaml(a,
-        \\recipe:
-        \\  name: apple-nax
-        \\  version: 1
         \\target:
-        \\  fallback: apple-metal
         \\  vendor: apple
         \\  os: macos
         \\  arch: arm64
@@ -1508,11 +1489,7 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
     defer p_nax.deinit(a);
 
     var p_m5 = try dm.parseTargetYaml(a,
-        \\recipe:
-        \\  name: m5-ultra-512
-        \\  version: 1
         \\target:
-        \\  fallback: apple-nax
         \\  vendor: apple
         \\  os: macos
         \\  arch: arm64
@@ -1528,9 +1505,6 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
     defer p_m5.deinit(a);
 
     var p_gfx1201 = try dm.parseTargetYaml(a,
-        \\recipe:
-        \\  name: rdna4-gfx1201
-        \\  version: 1
         \\target:
         \\  vendor: amd
         \\  os: linux
@@ -1543,9 +1517,6 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
     defer p_gfx1201.deinit(a);
 
     var p_gfx1200 = try dm.parseTargetYaml(a,
-        \\recipe:
-        \\  name: rdna4-gfx1200
-        \\  version: 1
         \\target:
         \\  vendor: amd
         \\  os: linux
@@ -1558,11 +1529,11 @@ test "devmatch rev 3 recipe chain, four device results, M16 endpoint rule, M08 a
     defer p_gfx1200.deinit(a);
 
     const entries = [_]dm.Entry{
-        .{ .name = p_m5.name.?, .fallback = p_m5.fallback, .target = p_m5.target },
-        .{ .name = p_gfx1201.name.?, .fallback = p_gfx1201.fallback, .target = p_gfx1201.target },
-        .{ .name = p_metal.name.?, .fallback = p_metal.fallback, .target = p_metal.target },
-        .{ .name = p_gfx1200.name.?, .fallback = p_gfx1200.fallback, .target = p_gfx1200.target },
-        .{ .name = p_nax.name.?, .fallback = p_nax.fallback, .target = p_nax.target },
+        .{ .name = "m5-ultra-512", .fallback = "apple-nax", .target = p_m5.target },
+        .{ .name = "rdna4-gfx1201", .fallback = null, .target = p_gfx1201.target },
+        .{ .name = "apple-metal", .fallback = null, .target = p_metal.target },
+        .{ .name = "rdna4-gfx1200", .fallback = null, .target = p_gfx1200.target },
+        .{ .name = "apple-nax", .fallback = "apple-metal", .target = p_nax.target },
     };
     const sealed = try dm.seal(&entries, null);
 
@@ -2668,17 +2639,87 @@ test "c_abi last_error: qs_device_match_yaml clears on match/mismatch and sets e
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "qs_device_match_yaml") != null);
 
-    const comment_recipe = "recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n";
+    const comment_recipe = "recipe: # comment\n  schema: 2\ntarget:\n  vendor: apple\n  endpoint: metal\n";
     seedStaleError();
     try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, comment_recipe.ptr, comment_recipe.len, &res));
     try std.testing.expectEqual(@as(u8, 1), res.matched);
     try std.testing.expectEqualStrings("", lastErrSlice());
 
-    const flow_target = "recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n";
+    const flow_target = "recipe:\n  schema: 2\ntarget: {vendor: apple, gpu_family: apple10}\n";
     seedStaleError();
     try std.testing.expectEqual(@as(c_int, -2), qd.c_abi.qs_device_match_yaml(h, flow_target.ptr, flow_target.len, &res));
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "pre-seeded") == null);
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "inline target maps are not supported") != null);
+
+    // #826 S1c B3: qs_device_match_yaml and qs_device_select_yaml enforce the same single
+    // schema-2 grammar on identical bytes (refusing recipe.name, recipe.fallback, recipe.version,
+    // top-level name/fallback/match/env/settings/overrides, target.fallback, and path-less
+    // extends:, while matching and mismatching valid schema-2 recipes identically).
+    const b3_refused_cases = [_]struct { doc: []const u8, err_tok: []const u8 }{
+        .{ .doc = "recipe:\n  name: apple-metal\n  schema: 2\ntarget:\n  vendor: apple\n", .err_tok = "UnexpectedRecipeName" },
+        .{ .doc = "recipe:\n  name: apple-metal\n  version: 1\n  fallback: root\ntarget:\n  vendor: apple\n", .err_tok = "UnexpectedRecipeName" },
+        .{ .doc = "recipe:\n  schema: 2\n  fallback: root\ntarget:\n  vendor: apple\n", .err_tok = "UnknownRecipeKey" },
+        .{ .doc = "recipe:\n  schema: 2\n  version: 1\ntarget:\n  vendor: apple\n", .err_tok = "UnknownRecipeKey" },
+        .{ .doc = "recipe:\n  schema: 2\ntarget:\n  vendor: apple\n  fallback: root\n", .err_tok = "UnknownPredicateKey" },
+        .{ .doc = "name: root\ntarget:\n  vendor: apple\n", .err_tok = "UnknownRootKey" },
+        .{ .doc = "fallback: root\ntarget:\n  vendor: apple\n", .err_tok = "UnknownRootKey" },
+        .{ .doc = "match:\n  vendor: apple\n", .err_tok = "UnknownRootKey" },
+        .{ .doc = "target:\n  vendor: apple\nenv:\n  FOO: bar\n", .err_tok = "UnknownRootKey" },
+        .{ .doc = "target:\n  vendor: apple\nsettings:\n  batch: 1\n", .err_tok = "UnknownRootKey" },
+        .{ .doc = "target:\n  vendor: apple\noverrides:\n  x: y\n", .err_tok = "UnknownRootKey" },
+        .{ .doc = "recipe:\n  schema: 2\n  extends: root\ntarget:\n  vendor: apple\n", .err_tok = "ExtendsRequiresPath" },
+    };
+    for (b3_refused_cases) |tc| {
+        seedStaleError();
+        const m_rc = qd.c_abi.qs_device_match_yaml(h, tc.doc.ptr, tc.doc.len, &res);
+        try std.testing.expectEqual(@as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)), m_rc);
+        try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), tc.err_tok) != null);
+
+        const s_docs = [_][*]const u8{tc.doc.ptr};
+        const s_lens = [_]usize{tc.doc.len};
+        var s_idx: usize = 0;
+        var s_reason: ?[*:0]u8 = null;
+        seedStaleError();
+        const s_rc = qd.c_abi.qs_device_select_yaml(h, &s_docs, &s_lens, 1, &s_idx, &s_reason);
+        defer if (s_reason != null) qd.c_abi.qs_device_free_string(s_reason);
+        try std.testing.expectEqual(m_rc, s_rc);
+        try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), tc.err_tok) != null);
+    }
+
+    // Pure target-spec with legacy `fallback:` is also refused by qs_device_match_yaml.
+    const pure_target_fallback = "target:\n  vendor: apple\n  fallback: root\n";
+    seedStaleError();
+    try std.testing.expectEqual(
+        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        qd.c_abi.qs_device_match_yaml(h, pure_target_fallback.ptr, pure_target_fallback.len, &res),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "UnknownPredicateKey") != null);
+
+    // Valid schema-2 match and mismatch parity between qs_device_match_yaml and qs_device_select_yaml.
+    const b3_parity_cases = [_]struct { doc: []const u8, expect_match: bool }{
+        .{ .doc = "recipe:\n  schema: 2\ntarget:\n  vendor: apple\n  endpoint: metal\n", .expect_match = true },
+        .{ .doc = "recipe:\n  schema: 2\ntarget:\n  vendor: nvidia\n  endpoint: cuda\n", .expect_match = false },
+    };
+    for (b3_parity_cases) |tc| {
+        seedStaleError();
+        try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_match_yaml(h, tc.doc.ptr, tc.doc.len, &res));
+        try std.testing.expectEqual(@as(u8, if (tc.expect_match) 1 else 0), res.matched);
+
+        const s_docs = [_][*]const u8{tc.doc.ptr};
+        const s_lens = [_]usize{tc.doc.len};
+        var s_idx: usize = 999;
+        var s_reason: ?[*:0]u8 = null;
+        seedStaleError();
+        try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_select_yaml(h, &s_docs, &s_lens, 1, &s_idx, &s_reason));
+        defer if (s_reason != null) qd.c_abi.qs_device_free_string(s_reason);
+        if (tc.expect_match) {
+            try std.testing.expectEqual(@as(usize, 0), s_idx);
+            try std.testing.expect(s_reason == null);
+        } else {
+            try std.testing.expectEqual(std.math.maxInt(usize), s_idx);
+            try std.testing.expect(s_reason != null);
+        }
+    }
 }
 
 test "c_abi last_error: qs_device_select_yaml clears on success and sets error on failures" {
@@ -2738,95 +2779,62 @@ test "c_abi last_error: qs_device_select_yaml clears on success and sets error o
 
 // ── Mapped row tests (#275 rev 3, M13-M21) ───────────────────────────────────
 
-test "M13/M18: shipped recipe chain selects m5-ultra-512 on M5 Ultra 512 and apple-nax on apple10" {
+test "M13/M18: schema-2 recipe chain selects m5-ultra-512 on M5 Ultra 512 and apple-nax on apple10" {
     const a = std.testing.allocator;
     const dm = qd.devmatch;
 
-    // Shipped recipes from the repository tree. cwd is the repository root under `zig build`
-    // or `packages/quickdevice` under the standalone build.
-    const rel_paths = [_][]const u8{
-        "packages/quickdevice/recipes/apple-metal.yaml",
-        "packages/quickdevice/recipes/apple-nax.yaml",
-        "recipes/m5-ultra-512.yaml",
-        "recipes/rdna4-gfx1201.yaml",
-        "recipes/rdna4-gfx1200.yaml",
-        "recipes/rtx-3090.yaml",
-    };
-    // cwd is the repository root under `zig build`, or `packages/quickdevice` under the
-    // standalone package build.
-    const prefix = blk: {
-        if (std.Io.Dir.cwd().statFile(std.testing.io, "recipes/m5-ultra-512.yaml", .{})) |_| {
-            break :blk "";
-        } else |_| {}
-        if (std.Io.Dir.cwd().statFile(std.testing.io, "../../recipes/m5-ultra-512.yaml", .{})) |_| {
-            break :blk "../../";
-        } else |_| {}
-        break :blk "../";
-    };
-    var texts: [rel_paths.len][]u8 = undefined;
-    var loaded: usize = 0;
-    defer for (texts[0..loaded]) |t| a.free(t);
-    for (rel_paths, 0..) |rel, i| {
-        const path = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix, rel });
-        defer a.free(path);
-        texts[i] = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(1024 * 1024));
-        loaded += 1;
-    }
+    // Schema-2 fixture chain loaded through the single recipe owner `qd.loadRecipes`.
+    // cwd is the repository root under `zig build` or `packages/quickdevice` under standalone build.
+    const v2_dir = if (std.Io.Dir.cwd().statFile(std.testing.io, "packages/quickdevice/src/fixtures/recipes/metal/m5-ultra-512.yaml", .{})) |_|
+        "packages/quickdevice/src/fixtures/recipes"
+    else |_|
+        "src/fixtures/recipes";
+    var set = try qd.loadRecipes(a, std.testing.io, &.{v2_dir}, "serve", null);
+    defer set.deinit(a);
 
-    var parsed: [rel_paths.len]dm.ParsedTarget = undefined;
-    var filled: usize = 0;
-    defer for (parsed[0..filled]) |*p| p.deinit(a);
-    for (texts, 0..) |doc, i| {
-        parsed[i] = try dm.parseTargetYaml(a, doc);
-        filled += 1;
-    }
-    const n = texts.len;
-    var entries: [rel_paths.len]dm.Entry = undefined;
-    for (parsed, 0..) |p, i| {
-        entries[i] = .{ .name = p.name.?, .fallback = p.fallback, .target = p.target };
-    }
-    const sealed = try dm.seal(entries[0..n], null);
+    const idx_metal = set.sealed.findByName("metal/apple-metal").?;
+    const idx_nax = set.sealed.findByName("metal/apple-nax").?;
+    const idx_m5 = set.sealed.findByName("metal/m5-ultra-512").?;
+    const idx_gfx1201 = set.sealed.findByName("rdna4/rdna4-gfx1201").?;
 
-    // M5 Ultra 512 fixture: declared-only falls back to apple-metal (#826); with probed Metal
-    // provenance it selects m5-ultra-512 (chain apple-metal -> apple-nax -> m5-ultra-512).
+    // M5 Ultra 512 fixture: declared-only falls back to metal/apple-metal (#826); with probed Metal
+    // provenance it selects metal/m5-ultra-512 (chain apple-metal -> apple-nax -> m5-ultra-512).
     var m5u = try qd.parseProfileYaml(a, @embedFile("fixtures/apple-m5-ultra-512.yaml"));
     defer m5u.deinit(a);
-    try std.testing.expectEqual(@as(?usize, 0), dm.select(sealed, &dm.MatchProfile.fromDeviceProfile(&m5u)));
+    try std.testing.expectEqual(@as(?usize, idx_metal), dm.select(set.sealed, &dm.MatchProfile.fromDeviceProfile(&m5u)));
     for (m5u.features_origins.items) |*o| o.* = .metal;
     const m5u_view = dm.MatchProfile.fromDeviceProfile(&m5u);
-    try std.testing.expectEqual(@as(?usize, 2), dm.select(sealed, &m5u_view));
-    const m5u_chain = try dm.chain(a, sealed, &m5u_view);
+    try std.testing.expectEqual(@as(?usize, idx_m5), dm.select(set.sealed, &m5u_view));
+    const m5u_chain = try dm.chain(a, set.sealed, &m5u_view);
     defer a.free(m5u_chain);
-    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, m5u_chain);
+    try std.testing.expectEqualSlices(usize, &.{ idx_metal, idx_nax, idx_m5 }, m5u_chain);
 
-    // Generic apple10: declared-only falls back to apple-metal; with probed Metal -> apple-nax.
+    // Generic apple10: declared-only falls back to metal/apple-metal; with probed Metal -> metal/apple-nax.
     var apple10 = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
     defer apple10.deinit(a);
-    try std.testing.expectEqual(@as(?usize, 0), dm.select(sealed, &dm.MatchProfile.fromDeviceProfile(&apple10)));
+    try std.testing.expectEqual(@as(?usize, idx_metal), dm.select(set.sealed, &dm.MatchProfile.fromDeviceProfile(&apple10)));
     for (apple10.features_origins.items) |*o| o.* = .metal;
     const a10_view = dm.MatchProfile.fromDeviceProfile(&apple10);
-    try std.testing.expectEqual(@as(?usize, 1), dm.select(sealed, &a10_view));
-    const a10_chain = try dm.chain(a, sealed, &a10_view);
+    try std.testing.expectEqual(@as(?usize, idx_nax), dm.select(set.sealed, &a10_view));
+    const a10_chain = try dm.chain(a, set.sealed, &a10_view);
     defer a.free(a10_chain);
-    try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, a10_chain);
+    try std.testing.expectEqualSlices(usize, &.{ idx_metal, idx_nax }, a10_chain);
 
-    // apple9 -> apple-metal; gfx1201 -> rdna4-gfx1201.
+    // apple9 -> metal/apple-metal; gfx1201 -> rdna4/rdna4-gfx1201.
     var apple9 = try qd.parseProfileYaml(a, @embedFile("fixtures/apple9.yaml"));
     defer apple9.deinit(a);
-    try std.testing.expectEqual(@as(?usize, 0), dm.select(sealed, &dm.MatchProfile.fromDeviceProfile(&apple9)));
+    try std.testing.expectEqual(@as(?usize, idx_metal), dm.select(set.sealed, &dm.MatchProfile.fromDeviceProfile(&apple9)));
     var gfx = try qd.parseProfileYaml(a, @embedFile("fixtures/gfx1201.yaml"));
     defer gfx.deinit(a);
     const gfx_view = dm.MatchProfile.fromDeviceProfile(&gfx);
-    try std.testing.expectEqual(@as(?usize, 3), dm.select(sealed, &gfx_view));
-    const gfx_chain = try dm.chain(a, sealed, &gfx_view);
+    try std.testing.expectEqual(@as(?usize, idx_gfx1201), dm.select(set.sealed, &gfx_view));
+    const gfx_chain = try dm.chain(a, set.sealed, &gfx_view);
     defer a.free(gfx_chain);
-    try std.testing.expectEqualSlices(usize, &.{3}, gfx_chain);
+    try std.testing.expectEqualSlices(usize, &.{idx_gfx1201}, gfx_chain);
 
     // M13: two recipes that both accept the M5 Ultra without being on one chain are refused
     // at seal (naming both), whereas a fallback chain is accepted.
     const unedited_nax =
-        \\recipe:
-        \\  name: apple-nax
         \\target:
         \\  vendor: apple
         \\  gpu_family: apple10
@@ -2834,8 +2842,6 @@ test "M13/M18: shipped recipe chain selects m5-ultra-512 on M5 Ultra 512 and app
         \\
     ;
     const unedited_m5 =
-        \\recipe:
-        \\  name: m5-ultra-512
         \\target:
         \\  vendor: apple
         \\  gpu_family: apple10
@@ -2850,8 +2856,8 @@ test "M13/M18: shipped recipe chain selects m5-ultra-512 on M5 Ultra 512 and app
     defer u_m5.deinit(a);
     var conflict: dm.SealConflict = undefined;
     try std.testing.expectError(error.AmbiguousOffChain, dm.seal(&.{
-        .{ .name = u_nax.name.?, .fallback = u_nax.fallback, .target = u_nax.target },
-        .{ .name = u_m5.name.?, .fallback = u_m5.fallback, .target = u_m5.target },
+        .{ .name = "apple-nax", .fallback = null, .target = u_nax.target },
+        .{ .name = "m5-ultra-512", .fallback = null, .target = u_m5.target },
     }, &conflict));
     try std.testing.expectEqualStrings("apple-nax", conflict.first_name);
     try std.testing.expectEqualStrings("m5-ultra-512", conflict.second_name);
@@ -2896,109 +2902,51 @@ test "M13-M21 selection-rule parity: target-less recipe, naming rule, and capabi
     const a = std.testing.allocator;
     const dm = qd.devmatch;
 
-    // M13-M21: a target-less recipe is refused; a standalone target document remains valid.
-    try std.testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: no-target\nenv:\n  TILE: \"16\"\n"));
-    try std.testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "env:\n  TILE: \"16\"\n"));
-    try std.testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: no-target\n  fallback: base\n"));
+    // #826 S1c: devmatch.parseTargetYaml is strictly target-only (refuses recipe:, name:,
+    // fallback:, match:, env:, inline target: {...}); standalone target documents remain valid.
+    try std.testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "recipe:\n  schema: 2\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "recipe:\n  name: no-target\nenv:\n  TILE: \"16\"\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "env:\n  TILE: \"16\"\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "name: nroot\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "fallback: base\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "match:\n  vendor: apple\n"));
+    try std.testing.expectError(error.UnknownPredicateKey, dm.parseTargetYaml(a, "target:\n  vendor: apple\n  fallback: base\n"));
+    try std.testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "target: {vendor: apple}\n"));
+
     var standalone = try dm.parseTargetYaml(a, "vendor: apple\nendpoint: metal\n");
     defer standalone.deinit(a);
-    try std.testing.expect(standalone.name == null);
+    try std.testing.expectEqual(@as(?qd.Vendor, .apple), standalone.target.vendor);
+    try std.testing.expectEqualStrings("metal", standalone.target.endpoint.?);
 
-    // Single naming rule: top-level `name:` equals `recipe.name`, and invalid or duplicate
-    // names are refused.
-    var top = try dm.parseTargetYaml(a, "name: nroot\ntarget:\n  vendor: apple\n");
-    defer top.deinit(a);
-    try std.testing.expectEqualStrings("nroot", top.name.?);
-    try std.testing.expectError(error.InvalidName, dm.parseTargetYaml(a, "recipe:\n  name: \"bad name\"\ntarget:\n  vendor: apple\n"));
-    try std.testing.expectError(error.WildcardNotAllowed, dm.parseTargetYaml(a, "recipe:\n  name: \"*\"\ntarget:\n  vendor: apple\n"));
-    try std.testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "recipe:\n  name: a\nname: b\ntarget:\n  vendor: apple\n"));
-
-    // Unnamed recipes derive a deterministic, content-distinct, non-colliding `unnamed-<hex>`
-    // name (two unnamed recipes differing on vendor no longer collide as `unnamed-recipe`).
-    const doc_a = "target:\n  vendor: apple\n";
-    const doc_b = "target:\n  vendor: amd\n";
-    var pa = try dm.parseTargetYaml(a, doc_a);
-    defer pa.deinit(a);
-    var pb = try dm.parseTargetYaml(a, doc_b);
-    defer pb.deinit(a);
-    const na = try dm.resolveEntryName(a, &pa, doc_a);
-    defer a.free(na);
-    const nb = try dm.resolveEntryName(a, &pb, doc_b);
-    defer a.free(nb);
-    try std.testing.expect(std.mem.startsWith(u8, na, "unnamed-"));
-    try std.testing.expect(na.len == "unnamed-".len + 8);
-    try std.testing.expect(!std.mem.eql(u8, na, nb));
-    const na2 = try dm.resolveEntryName(a, &pa, doc_a);
-    defer a.free(na2);
-    try std.testing.expectEqualStrings(na, na2);
+    var wrapped = try dm.parseTargetYaml(a, "target:\n  vendor: apple\n");
+    defer wrapped.deinit(a);
+    try std.testing.expectEqual(@as(?qd.Vendor, .apple), wrapped.target.vendor);
 
     // `capabilities:` is refused as a profile key by quickdevice and qpk alike.
     try std.testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities: [nax_int8]\n"));
     try std.testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities: {nax_int8: true}\n"));
     try std.testing.expectError(error.InvalidValue, qd.parseProfileYaml(a, "schema_version: 1\nvendor: apple\ncapabilities:\n  nax_int8: true\n"));
 
-    // Only direct children of `recipe:` declare its name/fallback; nested keys under
-    // `recipe:` (e.g. `env:` or `metadata:`) never leak into the recipe metadata.
-    var nested_env = try dm.parseTargetYaml(a,
-        \\recipe:
-        \\  name: outer-recipe
-        \\  env:
-        \\    name: leaked-nested
-        \\target:
-        \\  vendor: apple
-        \\
-    );
-    defer nested_env.deinit(a);
-    try std.testing.expectEqualStrings("outer-recipe", nested_env.name.?);
-    var nested_before = try dm.parseTargetYaml(a,
-        \\recipe:
-        \\  metadata:
-        \\    name: hijacked
-        \\  name: outer-recipe
-        \\target:
-        \\  vendor: apple
-        \\
-    );
-    defer nested_before.deinit(a);
-    try std.testing.expectEqualStrings("outer-recipe", nested_before.name.?);
-    var nested_fb = try dm.parseTargetYaml(a,
-        \\recipe:
-        \\  name: child
-        \\  metadata:
-        \\    fallback: nested-wrong-parent
-        \\  fallback: top-level-right-parent
-        \\target:
-        \\  vendor: apple
-        \\
-    );
-    defer nested_fb.deinit(a);
-    try std.testing.expectEqualStrings("child", nested_fb.name.?);
-    try std.testing.expectEqualStrings("top-level-right-parent", nested_fb.fallback.?);
-    // Two direct `recipe.name` keys remain refused.
-    try std.testing.expectError(error.DuplicateConstraint, dm.parseTargetYaml(a, "recipe:\n  name: a\n  name: b\ntarget:\n  vendor: apple\n"));
-
-    // YAML-class R03/R04/R08: inline `recipe:` values and inline `target: {...}` maps are refused.
-    try std.testing.expectError(error.InvalidYaml, dm.parseTargetYaml(a, "recipe: {name: kid, fallback: apple-metal}\ntarget:\n  vendor: apple\n"));
-    try std.testing.expectError(error.InvalidYaml, dm.parseTargetYaml(a, "recipe: kid\ntarget:\n  vendor: apple\n"));
-    try std.testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "recipe:\n  name: kid\ntarget: {vendor: apple, gpu_family: apple10}\n"));
-    try std.testing.expectError(error.MissingTarget, dm.parseTargetYaml(a, "target: {vendor: apple}\n"));
-    var comment_recipe = try dm.parseTargetYaml(a, "recipe: # comment\n  name: kid\ntarget:\n  vendor: apple\n");
+    // YAML-class R03/R04/R08/r03 through the single schema-2 owner `recipes.parseMatchYamlBuffer`:
+    // inline `recipe:` flow map/scalar and inline `target: {...}` are refused; `recipe: # comment`
+    // and 4-space indented schema-2 blocks are accepted; legacy `recipe.name` and `fallback` are refused.
+    try std.testing.expectError(error.InvalidYaml, qd.recipes.parseMatchYamlBuffer(a, "recipe: {schema: 2}\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectError(error.InvalidYaml, qd.recipes.parseMatchYamlBuffer(a, "recipe: kid\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectError(error.MissingTargetSection, qd.recipes.parseMatchYamlBuffer(a, "recipe:\n  schema: 2\ntarget: {vendor: apple, gpu_family: apple10}\n"));
+    try std.testing.expectError(error.UnexpectedRecipeName, qd.recipes.parseMatchYamlBuffer(a, "recipe:\n  name: kid\n  schema: 2\ntarget:\n  vendor: apple\n"));
+    try std.testing.expectError(error.UnknownRecipeKey, qd.recipes.parseMatchYamlBuffer(a, "recipe:\n  schema: 2\n  fallback: root\ntarget:\n  vendor: apple\n"));
+    var comment_recipe = try qd.recipes.parseMatchYamlBuffer(a, "recipe: # comment\n  schema: 2\ntarget:\n  vendor: apple\n");
     defer comment_recipe.deinit(a);
-    try std.testing.expectEqualStrings("kid", comment_recipe.name.?);
-
-    // r03: a 4-space `recipe:` block reads `name` and `fallback` at its own child indent
-    // (kills a hard-coded 2-space recipe indent).
-    var four_space = try dm.parseTargetYaml(a,
+    try std.testing.expectEqual(@as(?qd.Vendor, .apple), comment_recipe.vendor);
+    var four_space = try qd.recipes.parseMatchYamlBuffer(a,
         \\recipe:
-        \\    name: four-space-kid
-        \\    fallback: four-space-parent
+        \\    schema: 2
         \\target:
         \\    vendor: apple
         \\
     );
     defer four_space.deinit(a);
-    try std.testing.expectEqualStrings("four-space-kid", four_space.name.?);
-    try std.testing.expectEqualStrings("four-space-parent", four_space.fallback.?);
+    try std.testing.expectEqual(@as(?qd.Vendor, .apple), four_space.vendor);
 }
 
 test "M19/M08: shared exact-match language and vendor alias normalization" {
@@ -3224,15 +3172,12 @@ test "YAML PR 2 (#532): quickdevice and devmatch decode \\b, \\f, and \\uXXXX vi
 
     // 4. devmatch.parseTargetYaml uses qsyaml.parse: decodes \b, \f, \uXXXX and refuses forbidden escapes.
     var pt = try qd.devmatch.parseTargetYaml(a,
-        \\recipe:
-        \\  name: "rec\u0041"
         \\target:
         \\  chip: "M5\f\u00e9\b"
         \\  required_features: ["feat\b1"]
         \\
     );
     defer pt.deinit(a);
-    try std.testing.expectEqualStrings("recA", pt.name.?);
     try std.testing.expectEqualStrings("M5\x0c\xc3\xa9\x08", pt.target.chip.?);
     try std.testing.expectEqualStrings("feat\x081", pt.target.features[0]);
     try std.testing.expectError(error.InvalidYaml, qd.devmatch.parseTargetYaml(a, "target:\n  chip: \"a\\u0001b\"\n"));
@@ -3926,7 +3871,7 @@ test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-
 
         const rtx_recipe_yaml =
             \\recipe:
-            \\  name: rtx-3090
+            \\  schema: 2
             \\target:
             \\  vendor: nvidia
             \\  os: linux
@@ -3936,9 +3881,9 @@ test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-
             \\  memory_gb: 24
             \\
         ;
-        var pt = try qd.parseTargetSpecFromYaml(a, rtx_recipe_yaml);
+        var pt = try qd.recipes.parseMatchYamlBuffer(a, rtx_recipe_yaml);
         defer pt.deinit(a);
-        try std.testing.expect(qd.match(&host.gpus[0].profile, &pt.target).matched);
+        try std.testing.expect(qd.match(&host.gpus[0].profile, &pt).matched);
     }
 
     // 4. Two GPU devices with no terminal / no override: refused with BackendChoiceNeeded listing both + override.
@@ -4331,7 +4276,7 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
     });
     const bad_name_path = try std.fmt.allocPrint(a, "{s}/recipes/metal/named.yaml", .{root});
     defer a.free(bad_name_path);
-    try testing.expectError(error.UnexpectedRecipeName, qd.loadRecipes(a, io, &.{bad_name_path}, "serve", null));
+    try std.testing.expectError(error.UnexpectedRecipeName, qd.loadRecipes(a, io, &.{bad_name_path}, "serve", null));
 
     // Folder endpoint disagreement refused (recipes/cuda/ file declaring target.endpoint: metal).
     try tmp.dir.writeFile(io, .{
@@ -4531,9 +4476,9 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
     {
         var sel = try qd.selectChain(a, &set, &res.profile, res.backend, "metal/apple10@long-context", null, null);
         defer sel.deinit(a);
-        try testing.expectEqual(qd.recipes.ChainRule.forced, sel.rule);
-        try testing.expectEqual(@as(usize, 3), sel.chain.len);
-        try testing.expectEqualStrings("metal/apple10@long-context", set.recipes[sel.chain[2]].name);
+        try std.testing.expectEqual(qd.recipes.ChainRule.forced, sel.rule);
+        try std.testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try std.testing.expectEqualStrings("metal/apple10@long-context", set.recipes[sel.chain[2]].name);
     }
     {
         var sel = try qd.selectChain(a, &set, &res.profile, res.backend, "apple10@long-context", null, null);
@@ -5089,7 +5034,6 @@ test "quickdevice (#962): recipes loadRecipes and selectChain checkAllAllocation
         .sub_path = "rdir/apple.yaml",
         .data =
             \\recipe:
-            \\  name: apple-base
             \\  schema: 2
             \\target:
             \\  vendor: apple
@@ -5102,7 +5046,6 @@ test "quickdevice (#962): recipes loadRecipes and selectChain checkAllAllocation
         .sub_path = "nvidia.yaml",
         .data =
             \\recipe:
-            \\  name: nvidia-base
             \\  schema: 2
             \\target:
             \\  vendor: nvidia
@@ -5193,8 +5136,8 @@ test "probeLinux (#962): failing allocator across fake sysfs DRM card has no slo
 }
 
 test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI selectChain, and refusal wording" {
-    const a = testing.allocator;
-    const io = testing.io;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
 
     // 1. F1: macOS probe fills gpu_cores from live QdObservation (.host origin), matching shipped
     //    `recipes/m5-ultra-512.yaml` target requirements against a probe-shaped profile (not a declared fixture).
@@ -5229,23 +5172,23 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
             &.{ultra_obs},
         );
         defer ultra_host.deinit(a);
-        try testing.expectEqual(@as(u32, 80), ultra_host.host_profile.gpu_cores);
-        try testing.expectEqual(qd.Origin.host, ultra_host.host_profile.getOrigin(.gpu_cores));
+        try std.testing.expectEqual(@as(u32, 80), ultra_host.host_profile.gpu_cores);
+        try std.testing.expectEqual(qd.Origin.host, ultra_host.host_profile.getOrigin(.gpu_cores));
 
         // Load the actual schema-2 fixture chain (including `chip: "Apple M5 Ultra"`, `gpu_cores: 80`,
         // `memory_gb: 512`, `simdgroup_matrix`, and NAX features) from disk so changes to the target
         // file are exercised directly against a probe-shaped profile (#826 S1c F1).
-        const v2_dir = if (std.Io.Dir.cwd().statFile(testing.io, "packages/quickdevice/src/fixtures/recipes/metal/m5-ultra-512.yaml", .{})) |_|
+        const v2_dir = if (std.Io.Dir.cwd().statFile(std.testing.io, "packages/quickdevice/src/fixtures/recipes/metal/m5-ultra-512.yaml", .{})) |_|
             "packages/quickdevice/src/fixtures/recipes/metal"
         else |_|
             "src/fixtures/recipes/metal";
-        var set = try qd.loadRecipes(a, testing.io, &.{v2_dir}, "serve", null);
+        var set = try qd.loadRecipes(a, std.testing.io, &.{v2_dir}, "serve", null);
         defer set.deinit(a);
         var sel = try qd.selectChain(a, &set, &ultra_host.host_profile, "metal", null, null, null);
         defer sel.deinit(a);
-        try testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
-        try testing.expectEqual(@as(usize, 3), sel.chain.len);
-        try testing.expectEqualStrings("metal/m5-ultra-512", set.recipes[sel.chain[sel.chain.len - 1]].name);
+        try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try std.testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try std.testing.expectEqualStrings("metal/m5-ultra-512", set.recipes[sel.chain[sel.chain.len - 1]].name);
 
         // With 40 GPU cores (M5 Max), the 80-core M5 Ultra target does NOT match (falls back to apple-nax).
         ultra_obs.gpu_cores = 40;
@@ -5259,12 +5202,12 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
             &.{ultra_obs},
         );
         defer max_host.deinit(a);
-        try testing.expectEqual(@as(u32, 40), max_host.host_profile.gpu_cores);
+        try std.testing.expectEqual(@as(u32, 40), max_host.host_profile.gpu_cores);
         var sel_max = try qd.selectChain(a, &set, &max_host.host_profile, "metal", null, null, null);
         defer sel_max.deinit(a);
-        try testing.expectEqual(qd.recipes.ChainRule.matched, sel_max.rule);
-        try testing.expectEqual(@as(usize, 2), sel_max.chain.len);
-        try testing.expectEqualStrings("metal/apple-nax", set.recipes[sel_max.chain[sel_max.chain.len - 1]].name);
+        try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel_max.rule);
+        try std.testing.expectEqual(@as(usize, 2), sel_max.chain.len);
+        try std.testing.expectEqualStrings("metal/apple-nax", set.recipes[sel_max.chain[sel_max.chain.len - 1]].name);
     }
 
     // 2. F4 + B1: C ABI `qs_device_select_yaml` routes through `loadRecipesFromBuffers` + `selectChain`
@@ -5300,10 +5243,10 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         const nax_lens = [_]usize{nax_v2.len};
         var nax_idx: usize = 0;
         var nax_reason: ?[*:0]u8 = null;
-        try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_select_yaml(h, &nax_docs, &nax_lens, 1, &nax_idx, &nax_reason));
+        try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_select_yaml(h, &nax_docs, &nax_lens, 1, &nax_idx, &nax_reason));
         defer if (nax_reason != null) qd.c_abi.qs_device_free_string(nax_reason);
-        try testing.expectEqual(std.math.maxInt(usize), nax_idx);
-        try testing.expect(nax_reason != null);
+        try std.testing.expectEqual(std.math.maxInt(usize), nax_idx);
+        try std.testing.expect(nax_reason != null);
 
         // Disjoint single-recipe buffers select the matching non-NAX Apple recipe (`buffer/1`).
         const amd_v2 =
@@ -5328,10 +5271,10 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         const lens = [_]usize{ amd_v2.len, apple_v2.len };
         var idx: usize = 0;
         var reason: ?[*:0]u8 = null;
-        try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_select_yaml(h, &docs, &lens, docs.len, &idx, &reason));
+        try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_select_yaml(h, &docs, &lens, docs.len, &idx, &reason));
         defer if (reason != null) qd.c_abi.qs_device_free_string(reason);
-        try testing.expectEqual(@as(usize, 1), idx);
-        try testing.expect(reason == null);
+        try std.testing.expectEqual(@as(usize, 1), idx);
+        try std.testing.expect(reason == null);
     }
 
     // 3. UnsupportedEndpoint vs BackendChoiceNeeded refusal wording (#826 S1c).
@@ -5352,7 +5295,7 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         // UnsupportedEndpoint prints the `--device` hint and list, NEVER "Specify --endpoint".
         var prompt_u: qd.BackendChoicePrompt = .{};
         defer prompt_u.deinit(a);
-        try testing.expectError(
+        try std.testing.expectError(
             error.UnsupportedEndpoint,
             qd.resolveDevice(a, io, .{
                 .explicit_endpoint = "cuda",
@@ -5362,8 +5305,8 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         );
         const msg_u = try prompt_u.formatRefusal(a);
         defer a.free(msg_u);
-        try testing.expect(std.mem.indexOf(u8, msg_u, "pass --device <profile.yaml>") != null);
-        try testing.expect(std.mem.indexOf(u8, msg_u, "Specify --endpoint") == null);
+        try std.testing.expect(std.mem.indexOf(u8, msg_u, "pass --device <profile.yaml>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg_u, "Specify --endpoint") == null);
 
         // BackendChoiceNeeded (2 GPU devices) keeps the "Specify --endpoint" line.
         const cpu: qd.probe.CpuInfoParsed = .{ .model_name = "AMD EPYC", .cpu_cores = 16 };
@@ -5375,7 +5318,7 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         defer multi.deinit(a);
         var prompt_c: qd.BackendChoicePrompt = .{};
         defer prompt_c.deinit(a);
-        try testing.expectError(
+        try std.testing.expectError(
             error.BackendChoiceNeeded,
             qd.resolveDevice(a, io, .{
                 .provided = &.{ "cuda", "rdna4", "hip" },
@@ -5384,13 +5327,13 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         );
         const msg_c = try prompt_c.formatRefusal(a);
         defer a.free(msg_c);
-        try testing.expect(std.mem.indexOf(u8, msg_c, "Specify --endpoint") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg_c, "Specify --endpoint") != null);
     }
 
     // 4. #366/#687 Proof Test 11: C ABI qs_device_load_file refuses any path ending in quickdevice.yaml
     //    (case-insensitive), even when holding the narrowing template.
     {
-        var tmp_ov = testing.tmpDir(.{});
+        var tmp_ov = std.testing.tmpDir(.{});
         defer tmp_ov.cleanup();
         const ov_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp_ov.sub_path});
         defer a.free(ov_root);
@@ -5403,18 +5346,18 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         const ov_path_z = try a.dupeSentinel(u8, ov_path, 0);
         defer a.free(ov_path_z);
 
-        try testing.expect(qd.c_abi.qs_device_load_file(ov_path_z.ptr) == null);
+        try std.testing.expect(qd.c_abi.qs_device_load_file(ov_path_z.ptr) == null);
         const err_str = std.mem.span(qd.c_abi.qs_device_last_error());
-        try testing.expect(std.mem.indexOf(u8, err_str, "narrowing project overlay") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_str, "narrowing project overlay") != null);
 
         // Also check isProjectOverlayName case-insensitivity and userOverlayPath absolute HOME guard.
-        try testing.expect(qd.isProjectOverlayName("quickdevice.yaml"));
-        try testing.expect(qd.isProjectOverlayName("sub/QuickDevice.YAML"));
-        try testing.expect(!qd.isProjectOverlayName("device.yaml"));
-        try testing.expect((try qd.userOverlayPath(a, ".")) == null);
-        try testing.expect((try qd.userOverlayPath(a, "relative/home")) == null);
+        try std.testing.expect(qd.isProjectOverlayName("quickdevice.yaml"));
+        try std.testing.expect(qd.isProjectOverlayName("sub/QuickDevice.YAML"));
+        try std.testing.expect(!qd.isProjectOverlayName("device.yaml"));
+        try std.testing.expect((try qd.userOverlayPath(a, ".")) == null);
+        try std.testing.expect((try qd.userOverlayPath(a, "relative/home")) == null);
         const abs_u = (try qd.userOverlayPath(a, "/tmp/h")).?;
         defer a.free(abs_u);
-        try testing.expectEqualStrings("/tmp/h/.quickdevice/device.yaml", abs_u);
+        try std.testing.expectEqualStrings("/tmp/h/.quickdevice/device.yaml", abs_u);
     }
 }
