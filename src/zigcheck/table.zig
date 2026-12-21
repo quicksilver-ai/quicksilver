@@ -3526,6 +3526,20 @@ pub const rows = [_]Row{
                 .remover = "none: test-only helper",
             },
             .{
+                .site = .{ .path = "src/test_operands.zig", .decl = "Case.dimsAllow" },
+                .name = "@TypeOf",
+                .count = 1,
+                .reason = "comptime named-dim reflection over caller anonymous dim struct (non-Io)",
+                .remover = "none: test-only named-dim owner reflection",
+            },
+            .{
+                .site = .{ .path = "src/test_operands.zig", .decl = "LayoutSpec.fromContract" },
+                .name = "@TypeOf",
+                .count = 2,
+                .reason = "comptime op_contract ArgType/RouteType reflection (non-Io)",
+                .remover = "none: test-only op-contract reflection",
+            },
+            .{
                 .site = .{ .path = "src/zigcheck/resolved_graph.zig", .decl = "checkManifestFile" },
                 .name = "std.Io.Dir.cwd",
                 .count = 1,
@@ -3594,6 +3608,13 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi.qd_observe_device" },
                 .name = "qd_observe_device",
+                .count = 1,
+                .reason = "quickdevice C observer FFI entry point",
+                .remover = "none: quickdevice C FFI",
+            },
+            .{
+                .site = .{ .path = "packages/quickdevice/src/observe.zig", .decl = "c_ffi.qd_observe_all" },
+                .name = "qd_observe_all",
                 .count = 1,
                 .reason = "quickdevice C observer FFI entry point",
                 .remover = "none: quickdevice C FFI",

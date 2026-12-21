@@ -509,7 +509,7 @@ test "ZC1 test 5: fail-closed self-test across parse, bytes, symlinks, reads, sc
 
             try tmp.dir.createDirPath(io, "tree/locked_dir");
             try tmp.dir.writeFile(io, .{ .sub_path = "tree/locked_dir/hidden.zig", .data = "pub const x: u32 = 1;\n" });
-            var ldir = try tmp.dir.openDir(io, "tree/locked_dir", .{});
+            var ldir = try tmp.dir.openDir(io, "tree/locked_dir", .{ .iterate = true });
             defer {
                 ldir.setPermissions(io, .fromMode(0o755)) catch {};
                 ldir.close(io);
