@@ -58,6 +58,7 @@ const CliEnv = struct {
         return .{
             .target = self.targetEnv(),
             .home = self.homeEnv(),
+            .quicksilver_lib = self.cfg.get(.quicksilver_lib),
             .build_path = self.buildPath(),
         };
     }
@@ -2071,13 +2072,42 @@ fn cmdRuntimeList(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdRuntimeWhich(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    const cur = try runtime_mod.activeRuntimeDir(ctx.gpa, ctx.cli_env.homeEnv());
-    defer ctx.gpa.free(cur);
-    std.debug.print("{s}\n", .{cur});
+    const cwd_path = try std.process.currentPathAlloc(ctx.io, ctx.gpa);
+    defer ctx.gpa.free(cwd_path);
+    var res = try runtime_mod.resolve(ctx.gpa, ctx.io, .{
+        .quicksilver_lib = ctx.cli_env.cfg.get(.quicksilver_lib),
+        .home = ctx.cli_env.homeEnv(),
+        .cwd = cwd_path,
+    });
+    defer res.deinit(ctx.gpa);
+    switch (res) {
+        .selected => |sel| {
+            var buf: [4096]u8 = undefined;
+            var w = std.Io.File.stdout().writer(ctx.io, &buf);
+            try w.interface.print("{s}\n", .{sel.lib_path});
+            try w.interface.flush();
+        },
+        .none => {
+            std.debug.print("qpk runtime which: no Quicksilver runtime selected\n", .{});
+            return error.NoActiveRuntime;
+        },
+        .invalid => |inv| {
+            std.debug.print("qpk runtime which: invalid runtime '{s}': {s}\n", .{ inv.candidate, inv.reason.describe() });
+            return error.InvalidRuntime;
+        },
+    }
 }
 
 fn cmdRuntimeUse(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
-    try runtime_mod.useVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), parsed.positional(0).?);
+    const ver = parsed.positional(0).?;
+    var m_opt: ?manifest.Manifest = readManifest(ctx.gpa, ctx.io) catch null;
+    defer if (m_opt) |*m| m.deinit();
+    if (m_opt) |m| {
+        if (m.toolchain) |tc| {
+            try runtime_mod.checkToolchainPin(tc.quicksilver, ver);
+        }
+    }
+    try runtime_mod.useVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ver);
 }
 
 fn cmdRuntimeRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -2125,6 +2155,11 @@ fn cmdRuntimeInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     }
     if (parsed.get("--repo")) |r| repo = r;
     if (parsed.positional(0)) |v| ver = v;
+    if (m_opt) |m| {
+        if (m.toolchain) |tc| {
+            try runtime_mod.checkToolchainPin(tc.quicksilver, ver);
+        }
+    }
     const expected_commit = parsed.get("--commit");
     if (!parsed.has("--allow-builds")) {
         std.debug.print("Runtime compilation requires --allow-builds and a commit-bound approval (--commit <sha> or `qpk runtime approve <version> --commit <sha>`).\n", .{});

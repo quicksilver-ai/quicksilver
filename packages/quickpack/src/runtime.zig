@@ -5,6 +5,7 @@
 //! `.quickpack/runtime` for per-project `toolchain: quicksilver:` pinning.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const activation = @import("activation.zig");
 const approval = @import("approval.zig");
@@ -22,11 +23,327 @@ pub const BIN_SUBDIR = "bin";
 pub const LIB_SUBDIR = "lib";
 pub const STATE_MARKER = ".qpk-runtime";
 
+/// Platform shared library filename for `libquicksilver`.
+pub fn libFilename() []const u8 {
+    return switch (builtin.os.tag) {
+        .macos => "libquicksilver.dylib",
+        .windows => "quicksilver.dll",
+        else => "libquicksilver.so",
+    };
+}
+
 /// Typed home/path environment resolved once at CLI startup via `qsenv`.
 pub const HomeEnv = struct {
     quickpack_home: ?[]const u8 = null,
     home: ?[]const u8 = null,
 };
+
+/// Typed inputs to `runtime.resolve` — the single decider for which `libquicksilver`
+/// library a process loads (`py-runtime-class` design rev 2.2, D1-D6, D7(b), one-hop D8).
+pub const ResolveEnv = struct {
+    quicksilver_lib: ?[]const u8 = null,
+    home: HomeEnv = .{},
+    cwd: []const u8,
+};
+
+pub const ResolveSource = enum {
+    quicksilver_lib,
+    project_pin,
+    home_current,
+};
+
+pub const InvalidReason = enum {
+    missing_library,
+    pin_symlink_escape,
+    not_a_symlink,
+    missing_target,
+    chained_symlink,
+    not_a_directory,
+    target_outside_home,
+    recovery_pending,
+    missing_marker,
+    invalid_marker,
+    hash_mismatch,
+
+    pub fn tag(self: InvalidReason) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn describe(self: InvalidReason) []const u8 {
+        return switch (self) {
+            .missing_library => "library file is missing or not a regular file",
+            .pin_symlink_escape => ".quickpack directory must not be a symlink",
+            .not_a_symlink => "runtime pointer must be a symlink",
+            .missing_target => "runtime symlink target does not exist",
+            .chained_symlink => "runtime symlink target must not be a symlink (one hop only)",
+            .not_a_directory => "runtime symlink target is not a directory",
+            .target_outside_home => "runtime symlink target must sit under QUICKPACK_HOME",
+            .recovery_pending => "runtime update recovery is pending; run `qpk runtime update` or `qpk runtime rollback` first",
+            .missing_marker => "runtime slot is missing .qpk-runtime state marker",
+            .invalid_marker => "runtime .qpk-runtime state marker is invalid",
+            .hash_mismatch => "runtime payload failed SHA-256 verification",
+        };
+    }
+};
+
+pub const SelectedRuntime = struct {
+    lib_path: []u8,
+    bin_dir: ?[]u8,
+    source: ResolveSource,
+
+    pub fn deinit(self: *SelectedRuntime, allocator: Allocator) void {
+        allocator.free(self.lib_path);
+        if (self.bin_dir) |b| allocator.free(b);
+    }
+};
+
+pub const InvalidRuntime = struct {
+    candidate: []u8,
+    reason: InvalidReason,
+
+    pub fn deinit(self: *InvalidRuntime, allocator: Allocator) void {
+        allocator.free(self.candidate);
+    }
+};
+
+pub const ResolveResult = union(enum) {
+    selected: SelectedRuntime,
+    none,
+    invalid: InvalidRuntime,
+
+    pub fn deinit(self: *ResolveResult, allocator: Allocator) void {
+        switch (self.*) {
+            .selected => |*s| s.deinit(allocator),
+            .invalid => |*i| i.deinit(allocator),
+            .none => {},
+        }
+    }
+};
+
+/// Checks `requested_ver` against a manifest's declared `toolchain.quicksilver` version (M5/N3).
+/// Runs before building or re-linking `current`; skipped when the manifest has no `toolchain:` block.
+pub fn checkToolchainPin(manifest_toolchain_ver: ?[]const u8, requested_ver: []const u8) error{ToolchainVersionMismatch}!void {
+    const want = manifest_toolchain_ver orelse return;
+    if (want.len == 0) return;
+    if (!std.mem.eql(u8, want, requested_ver)) {
+        std.debug.print(
+            "qpk runtime: requested version '{s}' disagrees with quickpack.yaml toolchain.quicksilver '{s}'\n",
+            .{ requested_ver, want },
+        );
+        return error.ToolchainVersionMismatch;
+    }
+}
+
+fn isStrictlyUnder(path: []const u8, dir: []const u8) bool {
+    if (std.mem.eql(u8, dir, "/")) return path.len > 1 and path[0] == '/';
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+}
+
+fn verifySlotDir(allocator: Allocator, slot_dir: []const u8) ?InvalidReason {
+    var dir = store.Dir.openPath(allocator, slot_dir) catch return .missing_target;
+    defer dir.close();
+
+    const payload = fsopen.readAlloc(allocator, dir.fd, STATE_MARKER, .{
+        .source = .project,
+        .max_bytes = 4096,
+    }) catch |err| switch (err) {
+        fsopen.Error.NotFound => return .missing_marker,
+        else => return .invalid_marker,
+    };
+    defer allocator.free(payload);
+
+    var alloc = allocator;
+    verifyRuntimePayload(@ptrCast(&alloc), slot_dir, payload) catch |err| switch (err) {
+        error.InvalidSnapshot => return .invalid_marker,
+        error.HashMismatch => return .hash_mismatch,
+        error.FileNotFound, fsopen.Error.NotFound => return .missing_library,
+        else => return .invalid_marker,
+    };
+
+    var lib_dir = fsopen.openDirBeneath(allocator, dir.fd, LIB_SUBDIR) catch return .missing_library;
+    defer lib_dir.close();
+    const lib_st = fsopen.statNoFollow(allocator, lib_dir.fd, libFilename()) catch return .missing_library;
+    if (lib_st.kind != .file) return .missing_library;
+    return null;
+}
+
+fn resolveLinkSlot(
+    allocator: Allocator,
+    io: std.Io,
+    home_env: HomeEnv,
+    parent_fd: fsopen.Fd,
+    parent_path: []const u8,
+    link_name: []const u8,
+    full_link_path: []const u8,
+    source: ResolveSource,
+) !ResolveResult {
+    const link_st = fsopen.statNoFollow(allocator, parent_fd, link_name) catch {
+        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .missing_target } };
+    };
+    if (link_st.kind != .symlink) {
+        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .not_a_symlink } };
+    }
+
+    const raw_target = fsopen.readLinkAt(allocator, parent_fd, link_name) catch {
+        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .missing_target } };
+    };
+    defer allocator.free(raw_target);
+
+    const target_path = if (raw_target.len > 0 and raw_target[0] == '/')
+        try allocator.dupe(u8, raw_target)
+    else
+        try std.fs.path.resolve(allocator, &.{ parent_path, raw_target });
+    defer allocator.free(target_path);
+
+    // Strictly one hop (D8): the target itself must be a real directory, never another symlink.
+    const target_st = fsopen.statNoFollow(allocator, fsopen.CWD, target_path) catch |err| switch (err) {
+        fsopen.Error.NotFound, fsopen.Error.NotDir => {
+            return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .missing_target } };
+        },
+        else => {
+            return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .missing_target } };
+        },
+    };
+    if (target_st.kind == .symlink) {
+        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .chained_symlink } };
+    }
+    if (target_st.kind != .directory) {
+        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .not_a_directory } };
+    }
+
+    // D8: target must sit strictly under canonical QUICKPACK_HOME.
+    const qp_home = quickpackHome(allocator, home_env) catch {
+        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .target_outside_home } };
+    };
+    defer allocator.free(qp_home);
+    const canon_home = fsopen.canonicalPath(allocator, qp_home) catch {
+        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .target_outside_home } };
+    };
+    defer allocator.free(canon_home);
+    const canon_target = fsopen.canonicalPath(allocator, target_path) catch {
+        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .missing_target } };
+    };
+    defer allocator.free(canon_target);
+
+    if (!isStrictlyUnder(canon_target, canon_home)) {
+        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .target_outside_home } };
+    }
+
+    // D7(b): check pending recovery without ever executing recovery.
+    const tc_prefix = try std.fmt.allocPrint(allocator, "{s}/toolchains/quicksilver/", .{canon_home});
+    defer allocator.free(tc_prefix);
+    if (std.mem.startsWith(u8, canon_target, tc_prefix)) {
+        const ver_part = canon_target[tc_prefix.len..];
+        if (ver_part.len > 0 and std.mem.indexOfScalar(u8, ver_part, '/') == null and manifest.isSafeName(ver_part)) {
+            const hist_dir = try std.fmt.allocPrint(allocator, "{s}/toolchains/quicksilver/.history/{s}", .{ canon_home, ver_part });
+            defer allocator.free(hist_dir);
+            if (activation.hasPendingRecovery(io, hist_dir)) {
+                return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .recovery_pending } };
+            }
+        }
+    }
+
+    if (verifySlotDir(allocator, canon_target)) |reason| {
+        return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = reason } };
+    }
+
+    const lib_path = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ canon_target, LIB_SUBDIR, libFilename() });
+    errdefer allocator.free(lib_path);
+    const bin_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ canon_target, BIN_SUBDIR });
+    return .{ .selected = .{
+        .lib_path = lib_path,
+        .bin_dir = bin_dir,
+        .source = source,
+    } };
+}
+
+/// Single decider for which `libquicksilver` a process loads (`QUICKSILVER_LIB` >
+/// `<cwd>/.quickpack/runtime` > `<home>/current`). Never runs recovery and never falls through
+/// past an invalid selected runtime.
+pub fn resolve(allocator: Allocator, io: std.Io, env: ResolveEnv) !ResolveResult {
+    // 1. Explicit user override: QUICKSILVER_LIB (empty counts as unset).
+    if (env.quicksilver_lib) |explicit| {
+        if (explicit.len > 0) {
+            const canon = fsopen.canonicalPath(allocator, explicit) catch {
+                return .{ .invalid = .{
+                    .candidate = try allocator.dupe(u8, explicit),
+                    .reason = .missing_library,
+                } };
+            };
+            defer allocator.free(canon);
+            const st = fsopen.statNoFollow(allocator, fsopen.CWD, canon) catch {
+                return .{ .invalid = .{
+                    .candidate = try allocator.dupe(u8, explicit),
+                    .reason = .missing_library,
+                } };
+            };
+            if (st.kind != .file) {
+                return .{ .invalid = .{
+                    .candidate = try allocator.dupe(u8, explicit),
+                    .reason = .missing_library,
+                } };
+            }
+            return .{ .selected = .{
+                .lib_path = try allocator.dupe(u8, explicit),
+                .bin_dir = null,
+                .source = .quicksilver_lib,
+            } };
+        }
+    }
+
+    // 2. Project pin: `<cwd>/.quickpack/runtime` (current folder only, no parent walk).
+    const store_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ env.cwd, manifest.STORE_DIR });
+    defer allocator.free(store_path);
+    const store_st_opt: ?fsopen.Stat = fsopen.statNoFollow(allocator, fsopen.CWD, store_path) catch |err| switch (err) {
+        fsopen.Error.NotFound, fsopen.Error.NotDir => null,
+        else => {
+            return .{ .invalid = .{
+                .candidate = try allocator.dupe(u8, store_path),
+                .reason = .pin_symlink_escape,
+            } };
+        },
+    };
+    if (store_st_opt) |store_st| {
+        if (store_st.kind == .symlink) {
+            return .{ .invalid = .{
+                .candidate = try allocator.dupe(u8, store_path),
+                .reason = .pin_symlink_escape,
+            } };
+        }
+        if (store_st.kind == .directory) {
+            var store_dir = store.Dir.openPath(allocator, store_path) catch null;
+            if (store_dir) |*sd| {
+                defer sd.close();
+                const pin_exists = if (fsopen.statNoFollow(allocator, sd.fd, "runtime")) |_| true else |err| switch (err) {
+                    fsopen.Error.NotFound, fsopen.Error.NotDir => false,
+                    else => true,
+                };
+                if (pin_exists) {
+                    const pin_path = try std.fmt.allocPrint(allocator, "{s}/runtime", .{store_path});
+                    defer allocator.free(pin_path);
+                    return resolveLinkSlot(allocator, io, env.home, sd.fd, store_path, "runtime", pin_path, .project_pin);
+                }
+            }
+        }
+    }
+
+    // 3. Global active runtime: `<home>/current` (empty QUICKPACK_HOME falls back to HOME;
+    //    unset or empty HOME yields `.none`).
+    const qp_home = quickpackHome(allocator, env.home) catch return .none;
+    defer allocator.free(qp_home);
+    var home_dir = store.Dir.openPath(allocator, qp_home) catch return .none;
+    defer home_dir.close();
+
+    const cur_exists = if (fsopen.statNoFollow(allocator, home_dir.fd, "current")) |_| true else |err| switch (err) {
+        fsopen.Error.NotFound, fsopen.Error.NotDir => false,
+        else => true,
+    };
+    if (!cur_exists) return .none;
+
+    const current_path = try std.fmt.allocPrint(allocator, "{s}/current", .{qp_home});
+    defer allocator.free(current_path);
+    return resolveLinkSlot(allocator, io, env.home, home_dir.fd, qp_home, "current", current_path, .home_current);
+}
 
 pub fn quickpackHome(allocator: Allocator, env: HomeEnv) ![]u8 {
     if (env.quickpack_home) |h| {
@@ -191,7 +508,7 @@ fn verifyRuntimePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
             lib_sha = line["lib_sha256=".len..];
         } else if (std.mem.startsWith(u8, line, "lib_dir=")) {
             const val = line["lib_dir=".len..];
-            if (lib_dir_seen != null or !manifest.isSafeName(val)) return error.InvalidSnapshot;
+            if (lib_dir_seen != null or !manifest.isSafeName(val) or !std.mem.eql(u8, val, LIB_SUBDIR)) return error.InvalidSnapshot;
             lib_dir_seen = val;
         }
     }
@@ -456,6 +773,10 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
     }, .directory);
     if (ver_stat == null) return error.VersionNotInstalled;
 
+    if (verifySlotDir(allocator, target)) |reason| {
+        std.debug.print("qpk runtime use: version '{s}' is invalid ({s})\n", .{ version, reason.describe() });
+        return error.InvalidRuntime;
+    }
     const home = try quickpackHome(allocator, home_env);
     defer allocator.free(home);
     try activation.link(allocator, io, home, target, current_link);

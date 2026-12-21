@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import ctypes
-import ctypes.util
 import operator
 import os
-import re
-import stat
 import sys
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 QUICKSILVER_VERSION_MAJOR = 0
 QUICKSILVER_VERSION_MINOR = 1
@@ -302,117 +299,33 @@ def _lib_filenames() -> tuple[str, ...]:
     return ("libquicksilver.so",)
 
 
-# Protocol names owned by packages/quickpack/src/runtime.zig (`STATE_MARKER`, `formatRuntimeRecord`).
-_RUNTIME_STATE_MARKER = ".qpk-runtime"
-_RUNTIME_LIB_DIR_PREFIX = "lib_dir="
-_MAX_RUNTIME_MARKER_BYTES = 65536
-
-# Exact match of packages/quickpack/src/manifest.zig `isSafeName`:
-# non-empty, <= 128 ASCII chars in [A-Za-z0-9._-], no leading '-', not '.', and no '..'.
-_SAFE_NAME_RE = re.compile(r"\A(?!-)(?!\.\Z)(?!.*\.\.)[A-Za-z0-9._-]{1,128}\Z", re.ASCII)
-
-
-def _is_safe_name(name: str) -> bool:
-    return _SAFE_NAME_RE.match(name) is not None
-
-
-def _runtime_lib_dir(runtime_root: Path) -> Path | None:
-    """Read the runtime library subdirectory from ``<runtime_root>/.qpk-runtime``,
-    written by ``packages/quickpack/src/runtime.zig`` (the single layout owner)."""
-    marker = runtime_root / _RUNTIME_STATE_MARKER
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(marker, flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_RUNTIME_MARKER_BYTES:
-            return None
-        chunks: list[bytes] = []
-        remaining = _MAX_RUNTIME_MARKER_BYTES + 1
-        while remaining > 0:
-            chunk = os.read(fd, remaining)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        raw = b"".join(chunks)
-        if len(raw) > _MAX_RUNTIME_MARKER_BYTES:
-            return None
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-
-    lib_dir: str | None = None
-    for line in text.split("\n"):
-        if line.startswith(_RUNTIME_LIB_DIR_PREFIX):
-            val = line[len(_RUNTIME_LIB_DIR_PREFIX):]
-            if lib_dir is not None or not _is_safe_name(val):
-                return None
-            lib_dir = val
-    if lib_dir is None:
-        return None
-    return runtime_root / lib_dir
+# Cross-language frozen relative library subdirectory pinned by
+# packages/quickpack/testdata/runtime-resolve.tsv (py-runtime-class design §5.4).
+_RUNTIME_LIB_SUBDIR = "lib"
 
 
 def _home_runtime_root() -> Path | None:
     qpk_home = os.environ.get("QUICKPACK_HOME")
     if qpk_home:
         return Path(qpk_home) / "current"
-    try:
-        return Path.home() / ".quickpack" / "current"
-    except RuntimeError:
-        return None
+    home = os.environ.get("HOME")
+    if home:
+        return Path(home) / ".quickpack" / "current"
+    return None
 
 
-def _candidate_paths() -> Iterable[Path]:
+def _resolve_slot_lib(slot_root: Path, label: str) -> str:
+    """Resolve ``<slot_root>/lib/libquicksilver.<ext>`` with no marker parsing and no fall-through."""
+    lib_dir = slot_root / _RUNTIME_LIB_SUBDIR
     names = _lib_filenames()
-    cwd = Path.cwd()
-    pkg_file = Path(__file__).resolve()
-    # bindings/python/quicksilver/_lib.py -> repo root is parents[3] when in-tree
-    repo_root = pkg_file.parents[3] if len(pkg_file.parents) >= 4 else None
-
-    seen_dirs: set[Path] = set()
-
-    def _emit_dir(base: Path) -> Iterable[Path]:
-        if base in seen_dirs:
-            return
-        seen_dirs.add(base)
-        for name in names:
-            yield base / name
-
-    # 1. Explicit QUICKSILVER_HOME (exported by `qpk run`).
-    qs_home = os.environ.get("QUICKSILVER_HOME")
-    if qs_home:
-        lib_dir = _runtime_lib_dir(Path(qs_home))
-        if lib_dir is not None:
-            yield from _emit_dir(lib_dir)
-
-    # 2-5. Project-local and in-tree checkout paths:
-    #      cwd/.quickpack/runtime, cwd/zig-out/lib, repo/.quickpack/runtime, repo/zig-out/lib.
-    roots: list[Path] = [cwd]
-    if repo_root is not None and repo_root != cwd:
-        roots.append(repo_root)
-    for root in roots:
-        rt_lib = _runtime_lib_dir(root / ".quickpack" / "runtime")
-        if rt_lib is not None:
-            yield from _emit_dir(rt_lib)
-        yield from _emit_dir(root / "zig-out" / "lib")
-
-    # 6. Global/home active qpk runtime (`$QUICKPACK_HOME/current` or `~/.quickpack/current`) LAST,
-    #    so an in-tree `zig-out/lib` build is never shadowed by an older global runtime.
-    home_rt = _home_runtime_root()
-    if home_rt is not None:
-        home_lib = _runtime_lib_dir(home_rt)
-        if home_lib is not None:
-            yield from _emit_dir(home_lib)
+    for name in names:
+        candidate = lib_dir / name
+        if candidate.is_file():
+            return str(candidate)
+    expected = ", ".join(str(lib_dir / name) for name in names)
+    raise FileNotFoundError(
+        f"Selected Quicksilver runtime ({label}: {slot_root}) is missing library: {expected}"
+    )
 
 
 # Single authoritative C ABI signature table shared by `_bind_signatures` and `__init__._call_c`.
@@ -469,34 +382,51 @@ _LIB_PATH: str | None = None
 
 
 def find_library(explicit_path: str | os.PathLike[str] | None = None) -> str:
-    """Locate ``libquicksilver.dylib`` / ``libquicksilver.so``."""
+    """Locate ``libquicksilver.dylib`` / ``libquicksilver.so``.
+
+    Fixed path rule (D1-D6, D7(b), one-hop D8):
+    1. Explicit ``explicit_path`` argument.
+    2. ``QPK_RUNTIME_LIB`` (exported by ``qpk run``).
+    3. ``QUICKSILVER_LIB`` (explicit user override).
+    4. ``./.quickpack/runtime/lib/libquicksilver.<ext>`` in cwd only (no parent walk).
+    5. ``<QUICKPACK_HOME or $HOME/.quickpack>/current/lib/libquicksilver.<ext>``.
+    A missing library at any selected candidate raises ``FileNotFoundError`` with no fall-through.
+    """
     if explicit_path is not None:
         p = Path(explicit_path)
         if not p.is_file():
             raise FileNotFoundError(f"Quicksilver library not found at {p}")
         return str(p)
 
+    # 1. QPK_RUNTIME_LIB (set only by `qpk run`).
+    qpk_rt = os.environ.get("QPK_RUNTIME_LIB")
+    if qpk_rt:
+        p = Path(qpk_rt)
+        if not p.is_file():
+            raise FileNotFoundError(f"QPK_RUNTIME_LIB points to missing file: {p}")
+        return str(p)
+
+    # 2. Explicit QUICKSILVER_LIB.
     env_path = os.environ.get("QUICKSILVER_LIB")
     if env_path:
         p = Path(env_path)
         if not p.is_file():
-            raise FileNotFoundError(
-                f"QUICKSILVER_LIB points to missing file: {p}"
-            )
+            raise FileNotFoundError(f"QUICKSILVER_LIB points to missing file: {p}")
         return str(p)
 
-    for candidate in _candidate_paths():
-        if candidate.is_file():
-            return str(candidate)
+    # 3. Project pin in current directory only (no parent walk).
+    project_pin = Path.cwd() / ".quickpack" / "runtime"
+    if os.path.lexists(project_pin):
+        return _resolve_slot_lib(project_pin, ".quickpack/runtime")
 
-    sys_found = ctypes.util.find_library("quicksilver")
-    if sys_found:
-        return sys_found
+    # 4. Global active runtime `<QUICKPACK_HOME or $HOME/.quickpack>/current`.
+    home_rt = _home_runtime_root()
+    if home_rt is not None and os.path.lexists(home_rt):
+        return _resolve_slot_lib(home_rt, str(home_rt))
 
-    searched = ", ".join(str(p) for p in _candidate_paths())
     raise FileNotFoundError(
         f"Could not locate libquicksilver ({', '.join(_lib_filenames())}). "
-        f"Set QUICKSILVER_LIB or build with `zig build lib`. Searched: {searched}"
+        "Set QUICKSILVER_LIB or install a runtime with `qpk runtime install`."
     )
 
 

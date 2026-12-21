@@ -778,25 +778,31 @@ class TestRuntimeDiscovery(unittest.TestCase):
         cwd: str,
         env_overrides: dict[str, str | None],
         pythonpath: str | None = None,
+        load_real: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         from pathlib import Path
 
-        env = os.environ.copy()
+        env: dict[str, str] = {}
+        if "PATH" in os.environ:
+            env["PATH"] = os.environ["PATH"]
         env["PYTHONPATH"] = pythonpath or str(Path(qs.__file__).resolve().parents[1])
-        env.pop("QUICKSILVER_LIB", None)
-        env.pop("QUICKSILVER_HOME", None)
-        env.pop("QUICKPACK_HOME", None)
         for key, val in env_overrides.items():
             if val is None:
                 env.pop(key, None)
             else:
                 env[key] = val
-        script = (
-            "import quicksilver as qs\n"
-            "lib = qs.load_lib()\n"
-            "print(qs.loaded_library_path())\n"
-            "assert int(lib.qs_abi_version()) == qs.QUICKSILVER_ABI_VERSION\n"
-        )
+        if load_real:
+            script = (
+                "import quicksilver as qs\n"
+                "lib = qs.load_lib()\n"
+                "print(qs.loaded_library_path())\n"
+                "assert int(lib.qs_abi_version()) == qs.QUICKSILVER_ABI_VERSION\n"
+            )
+        else:
+            script = (
+                "import quicksilver as qs\n"
+                "print(qs.find_library())\n"
+            )
         return subprocess.run(
             [sys.executable, "-c", script],
             cwd=cwd,
@@ -806,7 +812,193 @@ class TestRuntimeDiscovery(unittest.TestCase):
             timeout=30,
         )
 
-    def test_discovers_runtime_layout_from_owner_marker(self) -> None:
+    def test_runtime_resolve_vector_table(self) -> None:
+        """Drive Python's fixed path rule over every row in packages/quickpack/testdata/runtime-resolve.tsv."""
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[3]
+        tsv_path = repo_root / "packages" / "quickpack" / "testdata" / "runtime-resolve.tsv"
+        self.assertTrue(tsv_path.is_file(), f"missing vector table: {tsv_path}")
+
+        lib_name = qs._lib._lib_filenames()[0]
+        pkg_dir = Path(qs.__file__).resolve().parent
+
+        rows: list[tuple[str, str, str, str, str, str]] = []
+        for raw_line in tsv_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            self.assertEqual(len(parts), 6, f"malformed vector row: {line!r}")
+            rows.append((parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]))
+        self.assertGreaterEqual(len(rows), 15)
+
+        def make_slot(slot_dir: Path, marker_kind: str) -> Path:
+            (slot_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (slot_dir / "lib").mkdir(parents=True, exist_ok=True)
+            (slot_dir / "bin" / "qpk").write_text("qpk-stub\n", encoding="utf-8")
+            lib_file = slot_dir / "lib" / lib_name
+            lib_file.write_text("lib-stub\n", encoding="utf-8")
+            if marker_kind == "normal":
+                (slot_dir / ".qpk-runtime").write_text(
+                    "v1\nversion=v1\ncommit=0000000000000000000000000000000000000000\nepoch=1\nlib_dir=lib\n",
+                    encoding="utf-8",
+                )
+            elif marker_kind == "pre502":
+                (slot_dir / ".qpk-runtime").write_text(
+                    "v1\nversion=v1\ncommit=0000000000000000000000000000000000000000\nepoch=1\n",
+                    encoding="utf-8",
+                )
+            elif marker_kind == "bad_marker":
+                (slot_dir / ".qpk-runtime").write_text(
+                    "v1\nversion=v1\ncommit=0000000000000000000000000000000000000000\nepoch=1\nlib_dir=.git\n",
+                    encoding="utf-8",
+                )
+            elif marker_kind == "corrupt_hash":
+                (slot_dir / ".qpk-runtime").write_text(
+                    "v1\nversion=v1\ncommit=0000000000000000000000000000000000000000\nepoch=1\nlib_dir=lib\n"
+                    f"bin_sha256={'0' * 64}\nlib_sha256={'0' * 64}\n",
+                    encoding="utf-8",
+                )
+            elif marker_kind == "no_marker":
+                pass
+            return lib_file
+
+        for row_id, setup_spec, env_spec, cwd_rel, _qpk_exp, py_exp in rows:
+            with self.subTest(row=row_id):
+                with tempfile.TemporaryDirectory() as tmp_str:
+                    tmp = Path(tmp_str).resolve()
+                    site_pkg = tmp / "site_packages"
+                    shutil.copytree(pkg_dir, site_pkg / "quicksilver")
+                    qp_home = tmp / "qp_home"
+                    user_home = tmp / "user_home"
+                    proj = tmp / "proj"
+                    outside = tmp / "outside"
+                    for d in (qp_home, user_home, proj, outside):
+                        d.mkdir(parents=True, exist_ok=True)
+
+                    expected_libs: dict[str, Path] = {}
+                    slot_dirs: dict[str, Path] = {}
+                    ex_lib = tmp / "explicit" / lib_name
+                    missing_lib = tmp / "missing" / lib_name
+
+                    if setup_spec != "-":
+                        for item in setup_spec.split(","):
+                            if item.startswith("slot:"):
+                                name = item.split(":", 1)[1]
+                                sdir = qp_home / "toolchains" / "quicksilver" / name
+                                slot_dirs[name] = sdir
+                                expected_libs[name] = make_slot(sdir, "normal")
+                            elif item.startswith("slot_pre502:"):
+                                name = item.split(":", 1)[1]
+                                sdir = qp_home / "toolchains" / "quicksilver" / name
+                                slot_dirs[name] = sdir
+                                expected_libs[name] = make_slot(sdir, "pre502")
+                            elif item.startswith("slot_bad_marker:"):
+                                name = item.split(":", 1)[1]
+                                sdir = qp_home / "toolchains" / "quicksilver" / name
+                                slot_dirs[name] = sdir
+                                expected_libs[name] = make_slot(sdir, "bad_marker")
+                            elif item.startswith("slot_corrupt_hash:"):
+                                name = item.split(":", 1)[1]
+                                sdir = qp_home / "toolchains" / "quicksilver" / name
+                                slot_dirs[name] = sdir
+                                expected_libs[name] = make_slot(sdir, "corrupt_hash")
+                            elif item.startswith("slot_no_marker:"):
+                                name = item.split(":", 1)[1]
+                                sdir = qp_home / "toolchains" / "quicksilver" / name
+                                slot_dirs[name] = sdir
+                                expected_libs[name] = make_slot(sdir, "no_marker")
+                            elif item.startswith("home_slot:"):
+                                name = item.split(":", 1)[1]
+                                sdir = user_home / ".quickpack" / "toolchains" / "quicksilver" / name
+                                slot_dirs[f"HOME_{name}"] = sdir
+                                expected_libs[f"HOME_{name}"] = make_slot(sdir, "normal")
+                            elif item.startswith("slot_outside:"):
+                                name = item.split(":", 1)[1]
+                                sdir = tmp / "outside_slot"
+                                slot_dirs[name] = sdir
+                                expected_libs[name] = make_slot(sdir, "normal")
+                            elif item.startswith("pin:"):
+                                name = item.split(":", 1)[1]
+                                (proj / ".quickpack").mkdir(parents=True, exist_ok=True)
+                                (proj / ".quickpack" / "runtime").symlink_to(slot_dirs[name])
+                            elif item == "pin_dangling":
+                                (proj / ".quickpack").mkdir(parents=True, exist_ok=True)
+                                (proj / ".quickpack" / "runtime").symlink_to(qp_home / "toolchains" / "quicksilver" / "nonexistent")
+                            elif item == "pin_outside":
+                                (proj / ".quickpack").mkdir(parents=True, exist_ok=True)
+                                (proj / ".quickpack" / "runtime").symlink_to(tmp / "outside_slot")
+                            elif item.startswith("pin_chained:"):
+                                name = item.split(":", 1)[1]
+                                hop = qp_home / "link_hop"
+                                hop.symlink_to(slot_dirs[name])
+                                (proj / ".quickpack").mkdir(parents=True, exist_ok=True)
+                                (proj / ".quickpack" / "runtime").symlink_to(hop)
+                            elif item.startswith("current:"):
+                                name = item.split(":", 1)[1]
+                                (qp_home / "current").symlink_to(slot_dirs[name])
+                            elif item.startswith("home_current:"):
+                                name = item.split(":", 1)[1]
+                                (user_home / ".quickpack" / "current").symlink_to(slot_dirs[f"HOME_{name}"])
+                            elif item.startswith("pending:"):
+                                name = item.split(":", 1)[1]
+                                hdir = qp_home / "toolchains" / "quicksilver" / ".history" / name
+                                hdir.mkdir(parents=True, exist_ok=True)
+                                (hdir / "pending").write_text("v1\n", encoding="utf-8")
+                            elif item.startswith("journal:"):
+                                name = item.split(":", 1)[1]
+                                hdir = qp_home / "toolchains" / "quicksilver" / ".history" / name
+                                hdir.mkdir(parents=True, exist_ok=True)
+                                (hdir / "journal").write_text("stage=x\n", encoding="utf-8")
+                            elif item.startswith("explicit:"):
+                                name = item.split(":", 1)[1]
+                                ex_lib.parent.mkdir(parents=True, exist_ok=True)
+                                ex_lib.write_text("explicit-stub\n", encoding="utf-8")
+                                expected_libs[name] = ex_lib
+                            elif item == "intree_zigout":
+                                (proj / "zig-out" / "lib").mkdir(parents=True, exist_ok=True)
+                                (proj / "zig-out" / "lib" / lib_name).write_text("intree-stub\n", encoding="utf-8")
+                            elif item.startswith("subdir:"):
+                                (tmp / item.split(":", 1)[1]).mkdir(parents=True, exist_ok=True)
+                            else:
+                                self.fail(f"unknown setup token {item!r} in row {row_id}")
+
+                    tokens = {
+                        "$QP_HOME": str(qp_home),
+                        "$USER_HOME": str(user_home),
+                        "$EX_LIB": str(ex_lib),
+                        "$MISSING_LIB": str(missing_lib),
+                        "$SLOT_A": str(slot_dirs.get("A", qp_home / "toolchains" / "quicksilver" / "A")),
+                        "$SLOT_B_LIB": str(expected_libs.get("B", qp_home / "toolchains" / "quicksilver" / "B" / "lib" / lib_name)),
+                    }
+                    row_env: dict[str, str | None] = {}
+                    if env_spec != "-":
+                        for kv in env_spec.split(","):
+                            k, v = kv.split("=", 1)
+                            for tok, repl in tokens.items():
+                                v = v.replace(tok, repl)
+                            row_env[k] = v
+
+                    cwd_dir = tmp / cwd_rel
+                    proc = self._run_discovery(str(cwd_dir), row_env, pythonpath=str(site_pkg), load_real=False)
+                    if py_exp == "error":
+                        self.assertNotEqual(proc.returncode, 0, f"{row_id}: expected error, got stdout={proc.stdout!r}")
+                    elif py_exp.startswith("selected:"):
+                        want_key = py_exp.split(":", 1)[1]
+                        self.assertEqual(proc.returncode, 0, f"{row_id}: unexpected failure: {proc.stderr}")
+                        self.assertEqual(
+                            Path(proc.stdout.strip()).resolve(),
+                            expected_libs[want_key].resolve(),
+                            f"{row_id}: wrong resolved library",
+                        )
+                    else:
+                        self.fail(f"unknown py_expect {py_exp!r} in row {row_id}")
+
+    def test_loads_real_lib_via_qpk_runtime_lib_and_pin_order(self) -> None:
+        """End-to-end ctypes load verifying QPK_RUNTIME_LIB > QUICKSILVER_LIB > project pin > current."""
         import shutil
         import tempfile
         from pathlib import Path
@@ -816,100 +1008,46 @@ class TestRuntimeDiscovery(unittest.TestCase):
         pkg_dir = Path(qs.__file__).resolve().parent
 
         with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
+            tmp = Path(tmp_str).resolve()
             outside = tmp / "outside"
             outside.mkdir()
-            # Copy the Python package out of the repo tree so `pkg_file.parents[3]` has no zig-out/lib,
-            # matching an installed site-packages wheel.
             site_pkg = tmp / "site_packages"
             shutil.copytree(pkg_dir, site_pkg / "quicksilver")
 
-            # 1. Standard qpk runtime layout under QUICKPACK_HOME/current with lib_dir=lib (out-of-tree).
             qpk_home = tmp / "qpk_home"
-            rt_ver = qpk_home / "toolchains" / "quicksilver" / "v1"
-            (rt_ver / "lib").mkdir(parents=True)
-            dst_lib = rt_ver / "lib" / lib_name
-            shutil.copy2(src_lib, dst_lib)
-            (rt_ver / ".qpk-runtime").write_text(
-                "v1\nversion=v1\ncommit=0000000000000000000000000000000000000000\nepoch=1\nlib_dir=lib\n",
-                encoding="utf-8",
-            )
-            (qpk_home / "current").symlink_to(rt_ver)
+            rt_a = qpk_home / "toolchains" / "quicksilver" / "vA"
+            rt_b = qpk_home / "toolchains" / "quicksilver" / "vB"
+            for rt in (rt_a, rt_b):
+                (rt / "lib").mkdir(parents=True)
+                shutil.copy2(src_lib, rt / "lib" / lib_name)
+            (qpk_home / "current").symlink_to(rt_b)
 
-            proc = self._run_discovery(str(outside), {"QUICKPACK_HOME": str(qpk_home)}, pythonpath=str(site_pkg))
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(Path(proc.stdout.strip()).resolve(), dst_lib.resolve())
-
-            # 2. Search-order check (B1): with BOTH an in-tree zig-out/lib AND a global QUICKPACK_HOME/current
-            #    present, find_library() MUST prefer the in-tree build over the global home runtime.
-            in_tree = tmp / "checkout"
-            (in_tree / "zig-out" / "lib").mkdir(parents=True)
-            in_tree_lib = in_tree / "zig-out" / "lib" / lib_name
-            shutil.copy2(src_lib, in_tree_lib)
-            proc_intree = self._run_discovery(
-                str(in_tree),
-                {"QUICKPACK_HOME": str(qpk_home)},
-                pythonpath=str(site_pkg),
-            )
-            self.assertEqual(proc_intree.returncode, 0, proc_intree.stderr)
-            self.assertEqual(Path(proc_intree.stdout.strip()).resolve(), in_tree_lib.resolve())
-
-            # 3. Project-pinned .quickpack/runtime symlink beats in-tree zig-out/lib.
             proj = tmp / "project"
             (proj / ".quickpack").mkdir(parents=True)
-            (proj / ".quickpack" / "runtime").symlink_to(rt_ver)
-            (proj / "zig-out" / "lib").mkdir(parents=True)
-            shutil.copy2(src_lib, proj / "zig-out" / "lib" / lib_name)
-            proc_proj = self._run_discovery(str(proj), {})
-            self.assertEqual(proc_proj.returncode, 0, proc_proj.stderr)
-            self.assertEqual(Path(proc_proj.stdout.strip()).resolve(), dst_lib.resolve())
+            (proj / ".quickpack" / "runtime").symlink_to(rt_a)
 
-            # 4. QUICKSILVER_HOME (as exported by `qpk run`) with a non-default lib_dir proves
-            #    Python reads the layout from the owner marker instead of a hard-coded "lib" copy.
-            custom_rt = tmp / "custom_rt"
-            (custom_rt / "lib64").mkdir(parents=True)
-            custom_dst = custom_rt / "lib64" / lib_name
-            shutil.copy2(src_lib, custom_dst)
-            (custom_rt / ".qpk-runtime").write_text(
-                "v1\nversion=custom\ncommit=0000000000000000000000000000000000000000\nepoch=1\nlib_dir=lib64\n",
-                encoding="utf-8",
+            # 1. Project pin A beats current B (D1).
+            proc_pin = self._run_discovery(str(proj), {"QUICKPACK_HOME": str(qpk_home)}, pythonpath=str(site_pkg))
+            self.assertEqual(proc_pin.returncode, 0, proc_pin.stderr)
+            self.assertEqual(Path(proc_pin.stdout.strip()).resolve(), (rt_a / "lib" / lib_name).resolve())
+
+            # 2. QPK_RUNTIME_LIB (set by `qpk run`) beats QUICKSILVER_LIB, pin, and current (D5).
+            proc_qpk = self._run_discovery(
+                str(proj),
+                {
+                    "QPK_RUNTIME_LIB": str(rt_b / "lib" / lib_name),
+                    "QUICKSILVER_LIB": str(rt_a / "lib" / lib_name),
+                    "QUICKPACK_HOME": str(qpk_home),
+                },
+                pythonpath=str(site_pkg),
             )
-            proc_custom = self._run_discovery(str(in_tree), {"QUICKSILVER_HOME": str(custom_rt)})
-            self.assertEqual(proc_custom.returncode, 0, proc_custom.stderr)
-            self.assertEqual(Path(proc_custom.stdout.strip()).resolve(), custom_dst.resolve())
+            self.assertEqual(proc_qpk.returncode, 0, proc_qpk.stderr)
+            self.assertEqual(Path(proc_qpk.stdout.strip()).resolve(), (rt_b / "lib" / lib_name).resolve())
 
-            # 5. Unsafe lib_dir values (control byte, traversal, slash, leading dash, '..', >128 chars,
-            #    duplicate, symlink marker, FIFO marker) are refused matching manifest.isSafeName.
-            for idx, bad_text in enumerate(
-                (
-                    "v1\nlib_dir=li\x01b\n",
-                    "v1\nlib_dir=a\x0bb\n",
-                    "v1\r\nlib_dir=lib\r\n",
-                    "v1\nlib_dir=../lib\n",
-                    "v1\nlib_dir=a/b\n",
-                    "v1\nlib_dir=-lib\n",
-                    "v1\nlib_dir=.\n",
-                    "v1\nlib_dir=..\n",
-                    "v1\nlib_dir=a..b\n",
-                    f"v1\nlib_dir={'a' * 129}\n",
-                    "v1\nlib_dir=lib\nlib_dir=lib\n",
-                )
-            ):
-                bad_rt = tmp / f"bad_rt_{idx}"
-                bad_rt.mkdir()
-                (bad_rt / ".qpk-runtime").write_text(bad_text, encoding="utf-8")
-                self.assertIsNone(qs._lib._runtime_lib_dir(bad_rt), bad_text)
-
-            sym_rt = tmp / "sym_rt"
-            sym_rt.mkdir()
-            (sym_rt / ".qpk-runtime").symlink_to(rt_ver / ".qpk-runtime")
-            self.assertIsNone(qs._lib._runtime_lib_dir(sym_rt))
-
-            if hasattr(os, "mkfifo"):
-                fifo_rt = tmp / "fifo_rt"
-                fifo_rt.mkdir()
-                os.mkfifo(fifo_rt / ".qpk-runtime")
-                self.assertIsNone(qs._lib._runtime_lib_dir(fifo_rt))
+            # 3. Outside project, QUICKPACK_HOME/current loads B.
+            proc_cur = self._run_discovery(str(outside), {"QUICKPACK_HOME": str(qpk_home)}, pythonpath=str(site_pkg))
+            self.assertEqual(proc_cur.returncode, 0, proc_cur.stderr)
+            self.assertEqual(Path(proc_cur.stdout.strip()).resolve(), (rt_b / "lib" / lib_name).resolve())
 
 
 class TestCtypesBoundaryValidation(unittest.TestCase):

@@ -123,16 +123,20 @@ site_pkg="$work/site_packages"
 mkdir -p "$site_pkg"
 cp -R "$repo_root/bindings/python/quicksilver" "$site_pkg/quicksilver"
 # (a) Out-of-tree installed package with QUICKPACK_HOME set and QUICKSILVER_LIB unset:
-(cd "$outside_dir" && env -u QUICKSILVER_LIB -u QUICKSILVER_HOME QPK_TEST_LOAD_REAL="$load_real" \
+(cd "$outside_dir" && env -u QUICKSILVER_LIB -u QPK_RUNTIME_LIB QPK_TEST_LOAD_REAL="$load_real" \
   PYTHONPATH="$site_pkg" python3 -c "$py_check" "$installed/lib/$lib_name")
 # (b) Inside project dir (.quickpack/runtime) with QUICKPACK_HOME and QUICKSILVER_LIB unset:
-(cd "$work" && env -u QUICKSILVER_LIB -u QUICKSILVER_HOME -u QUICKPACK_HOME QPK_TEST_LOAD_REAL="$load_real" \
-  PYTHONPATH="$repo_root/bindings/python" python3 -c "$py_check" "$installed/lib/$lib_name")
-# (c) Via QUICKSILVER_HOME (as exported by `qpk run`) with QUICKPACK_HOME and QUICKSILVER_LIB unset:
-(cd "$outside_dir" && env -u QUICKSILVER_LIB -u QUICKPACK_HOME QUICKSILVER_HOME="$QUICKPACK_HOME/current" \
-  QPK_TEST_LOAD_REAL="$load_real" PYTHONPATH="$repo_root/bindings/python" \
+(cd "$work" && env -u QUICKSILVER_LIB -u QPK_RUNTIME_LIB -u QUICKPACK_HOME QPK_TEST_LOAD_REAL="$load_real" \
+  PYTHONPATH="$site_pkg" python3 -c "$py_check" "$installed/lib/$lib_name")
+# (c) Via QPK_RUNTIME_LIB (as exported by `qpk run`) with QUICKPACK_HOME and QUICKSILVER_LIB unset:
+(cd "$outside_dir" && env -u QUICKSILVER_LIB -u QUICKPACK_HOME QPK_RUNTIME_LIB="$installed/lib/$lib_name" \
+  QPK_TEST_LOAD_REAL="$load_real" PYTHONPATH="$site_pkg" \
   python3 -c "$py_check" "$installed/lib/$lib_name")
-# (d) Inside `qpk run` (exports QUICKSILVER_HOME from runtime.zig) with QUICKSILVER_LIB unset:
+# (d) `qpk runtime which` prints the resolved lib path on stdout:
+which_out=$(cd "$outside_dir" && env -u QUICKSILVER_LIB -u QPK_RUNTIME_LIB "$qpk" runtime which)
+test "$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' "$which_out")" = \
+     "$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' "$installed/lib/$lib_name")"
+# (e) Inside `qpk run` (exports QPK_RUNTIME_LIB from runtime.resolve) with QUICKSILVER_LIB unset:
 run_proj="$work/run_proj"
 mkdir -p "$run_proj"
 cat > "$run_proj/quickpack.yaml" <<YAML
@@ -142,23 +146,29 @@ package:
   license: MIT
 scripts:
   check-py: python3 check_lib.py
+  check-none: python3 -c 'import os; assert "QPK_RUNTIME_LIB" not in os.environ, os.environ.get("QPK_RUNTIME_LIB")'
 YAML
 cat > "$run_proj/check_lib.py" <<'PY'
-import os, sys
+import os
 from pathlib import Path
 import quicksilver as qs
 want = Path(os.environ["QPK_TEST_WANT_LIB"]).resolve()
 found = Path(qs.find_library()).resolve()
 assert found == want, f"expected {want}, got {found}"
-assert os.environ.get("QUICKSILVER_HOME"), "QUICKSILVER_HOME not exported by qpk run"
+qpk_rt = os.environ.get("QPK_RUNTIME_LIB")
+assert qpk_rt, "QPK_RUNTIME_LIB not exported by qpk run"
+assert Path(qpk_rt).resolve() == want, f"QPK_RUNTIME_LIB mismatch: {qpk_rt} vs {want}"
 if os.environ.get("QPK_TEST_LOAD_REAL") == "1":
     lib = qs.load_lib()
     assert int(lib.qs_abi_version()) == qs.QUICKSILVER_ABI_VERSION
 PY
-(cd "$run_proj" && env -u QUICKSILVER_LIB -u QUICKSILVER_HOME \
+(cd "$run_proj" && env -u QUICKSILVER_LIB QPK_RUNTIME_LIB="/nonexistent/stale.dylib" \
   QPK_TEST_WANT_LIB="$installed/lib/$lib_name" QPK_TEST_LOAD_REAL="$load_real" \
-  PYTHONPATH="$repo_root/bindings/python" "$qpk" run check-py)
-echo 'PASS #502 Python binding finds qpk-installed runtime library'
+  PYTHONPATH="$site_pkg" "$qpk" run check-py)
+# (f) No runtime installed -> `qpk run` exports no QPK_RUNTIME_LIB and still runs child (D6):
+(cd "$run_proj" && env -u QUICKSILVER_LIB QPK_RUNTIME_LIB="/nonexistent/stale.dylib" \
+  QUICKPACK_HOME="$work/empty_home" "$qpk" run check-none)
+echo 'PASS #502 / py-runtime: Python binding and qpk run resolve runtime library identically'
 
 # R24: hf deps without immutable commit/sha256 pins fail closed before fetch/build.
 r24_dir="$work/r24"
@@ -236,6 +246,16 @@ rt_hist=$QUICKPACK_HOME/toolchains/quicksilver/.history/latest
 fault crash:runtime-exchanged "${update[@]}"
 test -f "$rt_hist/pending"
 test -f "$rt_hist/journal"
+# D7(b): `qpk run` refuses to start a child while a recovery is pending and never runs recovery.
+if (cd "$run_proj" && env -u QUICKSILVER_LIB "$qpk" run check-none) >"$work/pending_run.log" 2>&1; then
+  cat "$work/pending_run.log" >&2
+  echo "ERROR: qpk run succeeded while runtime recovery was pending!" >&2
+  exit 1
+fi
+grep -q "recovery is pending" "$work/pending_run.log"
+test -f "$rt_hist/pending"
+test -f "$rt_hist/journal"
+echo 'PASS D7(b) qpk run refuses while recovery is pending without running recovery'
 echo corrupted > "$installed/bin/qpk"
 fault crash:runtime-locked "${update[@]}"
 check prior
