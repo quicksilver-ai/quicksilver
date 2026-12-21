@@ -2252,10 +2252,10 @@ test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, 
 
     const want_hdr =
         "{\"__metadata__\":{\"format\":\"qs_test\",\"version\":\"1\"}," ++
-        "\"a\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[0,4]}," ++
-        "\"b\":{\"dtype\":\"I32\",\"shape\":[2],\"data_offsets\":[4,12]}," ++
-        "\"m\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[12,16]}," ++
-        "\"z\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[16,40]}}";
+        "\"a\":{\"data_offsets\":[0,4],\"dtype\":\"I32\",\"shape\":[1]}," ++
+        "\"b\":{\"data_offsets\":[4,12],\"dtype\":\"I32\",\"shape\":[2]}," ++
+        "\"m\":{\"data_offsets\":[12,16],\"dtype\":\"F32\",\"shape\":[1]}," ++
+        "\"z\":{\"data_offsets\":[16,40],\"dtype\":\"F32\",\"shape\":[2,3]}}";
     // Unpadded header is not a multiple of 8 (268 B -> 4 padding spaces to 272 B).
     try std.testing.expect((want_hdr.len & 7) != 0);
     const pad_len = hdr_json.len - want_hdr.len;
@@ -2290,17 +2290,20 @@ test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, 
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(zmap, "c", c_arr));
         const zpath_z = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/empty.safetensors", .{&tmp.sub_path}, 0);
         defer std.testing.allocator.free(zpath_z);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(zpath_z.ptr, zmap, .{}));
+        const zmeta = m.mlx_map_string_to_string_new();
+        defer _ = m.mlx_map_string_to_string_free(zmeta);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(zpath_z.ptr, zmap, zmeta));
 
         const zraw = try tmp.dir.readFileAlloc(std.testing.io, "empty.safetensors", std.testing.allocator, .limited(1024 * 1024));
         defer std.testing.allocator.free(zraw);
         const zhdr_end: usize = @intCast(8 + std.mem.readInt(u64, zraw[0..8], .little));
         const want_zhdr =
-            "{\"a\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}," ++
-            "\"b\":{\"dtype\":\"F32\",\"shape\":[0,3],\"data_offsets\":[0,0]}," ++
-            "\"c\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}," ++
-            "\"d\":{\"dtype\":\"F32\",\"shape\":[3,0],\"data_offsets\":[8,8]}," ++
-            "\"e\":{\"dtype\":\"F32\",\"shape\":[2,0,4],\"data_offsets\":[8,8]}}";
+            "{\"__metadata__\":null," ++
+            "\"a\":{\"data_offsets\":[0,0],\"dtype\":\"F32\",\"shape\":[0]}," ++
+            "\"b\":{\"data_offsets\":[0,0],\"dtype\":\"F32\",\"shape\":[0,3]}," ++
+            "\"c\":{\"data_offsets\":[0,8],\"dtype\":\"F32\",\"shape\":[2]}," ++
+            "\"d\":{\"data_offsets\":[8,8],\"dtype\":\"F32\",\"shape\":[3,0]}," ++
+            "\"e\":{\"data_offsets\":[8,8],\"dtype\":\"F32\",\"shape\":[2,0,4]}}";
         try std.testing.expectEqualStrings(want_zhdr, zraw[8..][0..want_zhdr.len]);
         for (zraw[8 + want_zhdr.len .. zhdr_end]) |ch| try std.testing.expectEqual(@as(u8, 0x20), ch);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&c_vals), zraw[zhdr_end..]);
@@ -2315,7 +2318,7 @@ test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, 
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(emap, "uninit", uninit_arr));
     const epath_z = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/uninit.safetensors", .{&tmp.sub_path}, 0);
     defer std.testing.allocator.free(epath_z);
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_save_safetensors(epath_z.ptr, emap, mmap));
+    try std.testing.expectEqual(@as(c_int, 1), m.mlx_save_safetensors(epath_z.ptr, emap, mmap));
     {
         var ebuf: [128]u8 = undefined;
         try std.testing.expectEqualStrings("mlx_save_safetensors: InvalidArray", m.takeError(&ebuf) orelse "");

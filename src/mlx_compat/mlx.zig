@@ -158,17 +158,21 @@ var g_latch_fault_rem: u64 = 0;
 var g_latch_fault_fired: bool = false;
 
 fn recordError(msg: []const u8) void {
+    var cur_buf: [512]u8 = undefined;
+    const cur_n = @min(msg.len, cur_buf.len - 1);
+    @memcpy(cur_buf[0..cur_n], msg[0..cur_n]);
+    cur_buf[cur_n] = 0;
+
     _ = std.c.pthread_mutex_lock(&g_err_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_err_mu);
     if (!g_err_latched.load(.acquire)) {
-        const n = @min(msg.len, g_err_buf.len - 1);
-        @memcpy(g_err_buf[0..n], msg[0..n]);
-        g_err_buf[n] = 0;
-        g_err_len = n;
+        @memcpy(g_err_buf[0..cur_n], cur_buf[0..cur_n]);
+        g_err_buf[cur_n] = 0;
+        g_err_len = cur_n;
         g_err_latched.store(true, .release);
     }
     if (g_err_handler) |h| {
-        h(@ptrCast(&g_err_buf), g_err_handler_data);
+        h(@ptrCast(&cur_buf), g_err_handler_data);
     }
 }
 
@@ -2097,6 +2101,7 @@ pub const ArrayBox = struct {
     tensor: ext.Tensor = .{},
     strides_u: [ext.types.MAX_DIMS]usize = @splat(0),
     storage: Storage = .empty,
+    unsupported_dtype: ?mlx_dtype = null,
 
     fn rootBox(self: *ArrayBox) *ArrayBox {
         var cur = self;
@@ -4563,13 +4568,35 @@ pub fn mlx_array_new_data(
     dtype: mlx_dtype,
 ) callconv(.c) mlx_array {
     if (dim < 0 or dim > ext.types.MAX_DIMS) return .{ .ctx = null };
-    const dt = toQsDType(dtype) catch return .{ .ctx = null };
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     const nd: usize = @intCast(dim);
     if (nd > 0) {
         const sp = shape orelse return .{ .ctx = null };
-        for (0..nd) |i| dims[i] = @intCast(sp[i]);
+        for (0..nd) |i| {
+            if (sp[i] < 0) return .{ .ctx = null };
+            dims[i] = @intCast(sp[i]);
+        }
     }
+    const dt = toQsDType(dtype) catch {
+        // Preserve non-NULL array handle for stock-accepted host dtypes (e.g. float64/complex64)
+        // so downstream ops like `mlx_save_safetensors` report stock's InvalidDType error instead
+        // of mistaking the array for NULL / uninitialized.
+        var elems: usize = 1;
+        for (0..nd) |i| {
+            elems = std.math.mul(usize, elems, @intCast(dims[i])) catch return .{ .ctx = null };
+        }
+        if (elems > 0 and data == null) return .{ .ctx = null };
+        const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
+        box.* = .{
+            .tensor = .{
+                .ndim = @intCast(nd),
+                .shape = dims,
+            },
+            .storage = .empty,
+            .unsupported_dtype = dtype,
+        };
+        return arrFromBox(box);
+    };
 
     const tmp_t = ext.Tensor.initContiguous(null, 0, null, dims[0..nd], dt) catch return .{ .ctx = null };
     const nb = tmp_t.nbytes();
@@ -4803,6 +4830,7 @@ pub fn qsArrayAllocUninitialized(
 
 pub fn mlx_array_dtype(arr: mlx_array) callconv(.c) mlx_dtype {
     const box = boxFromArr(arr) orelse return .float32;
+    if (box.unsupported_dtype) |udt| return udt;
     return fromQsDType(box.tensor.dtype);
 }
 
@@ -4819,6 +4847,7 @@ pub fn mlx_array_size(arr: mlx_array) callconv(.c) usize {
 
 pub fn mlx_array_itemsize(arr: mlx_array) callconv(.c) usize {
     const box = boxFromArr(arr) orelse return 0;
+    if (box.unsupported_dtype) |udt| return mlx_dtype_size(udt);
     return box.tensor.dtype.byteSize();
 }
 
@@ -5359,10 +5388,14 @@ const SafetensorsTensorEntry = struct {
     key: []const u8,
     arr: mlx_array,
     cbox: ?*ArrayBox = null,
+    itemsize: usize = 0,
     start: u64 = 0,
     end: u64 = 0,
 
-    fn lessThan(_: void, a: SafetensorsTensorEntry, b: SafetensorsTensorEntry) bool {
+    // Stock packs tensor payloads by descending element size, then ascending key (safetensors.cpp:227-235),
+    // keeping each tensor aligned to its element size.
+    fn dataOrderLessThan(_: void, a: SafetensorsTensorEntry, b: SafetensorsTensorEntry) bool {
+        if (a.itemsize != b.itemsize) return a.itemsize > b.itemsize;
         return std.mem.lessThan(u8, a.key, b.key);
     }
 };
@@ -5376,8 +5409,22 @@ const SafetensorsMetaEntry = struct {
     }
 };
 
-fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: ?*MapStrStrBox) !void {
-    if (file[0] == 0) return error.InvalidPath;
+fn appendSafetensorsMetadata(alloc: std.mem.Allocator, hdr: *std.ArrayListUnmanaged(u8), metas: []const SafetensorsMetaEntry) !void {
+    if (metas.len == 0) {
+        try hdr.appendSlice(alloc, "\"__metadata__\":null");
+        return;
+    }
+    try hdr.appendSlice(alloc, "\"__metadata__\":{");
+    for (metas, 0..) |m_entry, i| {
+        if (i > 0) try hdr.append(alloc, ',');
+        try appendJsonEscaped(alloc, hdr, m_entry.key);
+        try hdr.append(alloc, ':');
+        try appendJsonEscaped(alloc, hdr, m_entry.val);
+    }
+    try hdr.append(alloc, '}');
+}
+
+fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: *MapStrStrBox) !void {
     const alloc = std.heap.c_allocator;
 
     const n_tensors = pm.entries.count();
@@ -5390,43 +5437,51 @@ fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: ?*MapStrStrBo
         alloc.free(tensors);
     }
 
+    var has_metadata_tensor = false;
     var t_idx: usize = 0;
     var t_it = pm.entries.iterator();
     while (t_it.next()) |kv| {
-        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) return error.ReservedTensorName;
+        if (!std.unicode.utf8ValidateSlice(kv.key_ptr.*)) return error.InvalidUtf8;
+        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) has_metadata_tensor = true;
         tensors[t_idx] = .{
             .key = kv.key_ptr.*,
             .arr = kv.value_ptr.*,
         };
         t_idx += 1;
     }
-    std.mem.sort(SafetensorsTensorEntry, tensors, {}, SafetensorsTensorEntry.lessThan);
 
-    const n_meta: usize = if (mm) |m| m.entries.count() else 0;
+    const n_meta: usize = if (has_metadata_tensor) 0 else mm.entries.count();
     var empty_metas: [0]SafetensorsMetaEntry = .{};
     const metas: []SafetensorsMetaEntry = if (n_meta > 0) try alloc.alloc(SafetensorsMetaEntry, n_meta) else &empty_metas;
     defer if (metas.len > 0) alloc.free(metas);
 
-    if (mm) |m| {
-        if (n_meta > 0) {
-            var m_idx: usize = 0;
-            var m_it = m.entries.iterator();
-            while (m_it.next()) |kv| {
-                metas[m_idx] = .{
-                    .key = kv.key_ptr.*,
-                    .val = kv.value_ptr.*,
-                };
-                m_idx += 1;
+    if (n_meta > 0) {
+        var m_idx: usize = 0;
+        var m_it = mm.entries.iterator();
+        while (m_it.next()) |kv| {
+            if (!std.unicode.utf8ValidateSlice(kv.key_ptr.*) or !std.unicode.utf8ValidateSlice(kv.value_ptr.*)) {
+                return error.InvalidUtf8;
             }
-            std.mem.sort(SafetensorsMetaEntry, metas, {}, SafetensorsMetaEntry.lessThan);
+            metas[m_idx] = .{
+                .key = kv.key_ptr.*,
+                .val = kv.value_ptr.*,
+            };
+            m_idx += 1;
         }
+        std.mem.sort(SafetensorsMetaEntry, metas, {}, SafetensorsMetaEntry.lessThan);
     }
 
     for (tensors) |*t| {
         const box = boxFromArr(t.arr) orelse return error.InvalidArray;
+        if (box.unsupported_dtype != null) return error.InvalidDType;
         if (box.storage == .empty) return error.InvalidArray;
-        t.cbox = try ensureContiguousBox(box);
+        const cb = try ensureContiguousBox(box);
+        t.cbox = cb;
+        t.itemsize = cb.tensor.dtype.byteSize();
     }
+
+    // Pack data in descending element-size, then ascending key order (safetensors.cpp:227-235).
+    std.mem.sort(SafetensorsTensorEntry, tensors, {}, SafetensorsTensorEntry.dataOrderLessThan);
 
     var cur_off: u64 = 0;
     for (tensors) |*t| {
@@ -5443,40 +5498,54 @@ fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: ?*MapStrStrBo
         cur_off = next_off;
     }
 
+    // Top-level JSON header keys follow bytewise std::map order, including "__metadata__".
+    var empty_order: [0]usize = .{};
+    const hdr_order: []usize = if (n_tensors > 0) try alloc.alloc(usize, n_tensors) else &empty_order;
+    defer if (hdr_order.len > 0) alloc.free(hdr_order);
+    for (hdr_order, 0..) |*slot, i| slot.* = i;
+    const HeaderOrderCtx = struct {
+        entries: []const SafetensorsTensorEntry,
+        fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            return std.mem.lessThan(u8, ctx.entries[a].key, ctx.entries[b].key);
+        }
+    };
+    std.mem.sort(usize, hdr_order, HeaderOrderCtx{ .entries = tensors }, HeaderOrderCtx.lessThan);
+
     var hdr: std.ArrayListUnmanaged(u8) = .empty;
     defer hdr.deinit(alloc);
 
     try hdr.append(alloc, '{');
     var first = true;
-    if (metas.len > 0) {
-        try hdr.appendSlice(alloc, "\"__metadata__\":{");
-        for (metas, 0..) |m_entry, i| {
-            if (i > 0) try hdr.append(alloc, ',');
-            try appendJsonEscaped(alloc, &hdr, m_entry.key);
-            try hdr.append(alloc, ':');
-            try appendJsonEscaped(alloc, &hdr, m_entry.val);
-        }
-        try hdr.append(alloc, '}');
-        first = false;
-    }
+    var meta_emitted = has_metadata_tensor;
 
-    for (tensors) |t| {
+    for (hdr_order) |idx| {
+        const t = tensors[idx];
+        if (!meta_emitted and std.mem.lessThan(u8, "__metadata__", t.key)) {
+            if (!first) try hdr.append(alloc, ',');
+            first = false;
+            try appendSafetensorsMetadata(alloc, &hdr, metas);
+            meta_emitted = true;
+        }
         const cb = t.cbox.?;
         if (!first) try hdr.append(alloc, ',');
         first = false;
         try appendJsonEscaped(alloc, &hdr, t.key);
-        try hdr.appendSlice(alloc, ":{\"dtype\":\"");
+        try hdr.appendSlice(alloc, ":{\"data_offsets\":[");
+        try appendDecU64(alloc, &hdr, t.start);
+        try hdr.append(alloc, ',');
+        try appendDecU64(alloc, &hdr, t.end);
+        try hdr.appendSlice(alloc, "],\"dtype\":\"");
         try hdr.appendSlice(alloc, safetensorsDTypeName(cb.tensor.dtype));
         try hdr.appendSlice(alloc, "\",\"shape\":[");
         for (0..cb.tensor.ndim) |d| {
             if (d > 0) try hdr.append(alloc, ',');
             try appendDecI32(alloc, &hdr, cb.tensor.shape[d]);
         }
-        try hdr.appendSlice(alloc, "],\"data_offsets\":[");
-        try appendDecU64(alloc, &hdr, t.start);
-        try hdr.append(alloc, ',');
-        try appendDecU64(alloc, &hdr, t.end);
         try hdr.appendSlice(alloc, "]}");
+    }
+    if (!meta_emitted) {
+        if (!first) try hdr.append(alloc, ',');
+        try appendSafetensorsMetadata(alloc, &hdr, metas);
     }
     try hdr.append(alloc, '}');
 
@@ -5500,7 +5569,8 @@ fn saveSafetensorsImpl(file: [*:0]const u8, pm: *MapStrArrBox, mm: ?*MapStrStrBo
         chunks.appendAssumeCapacity(ptr[0..nb]);
     }
 
-    // Stock appends ".safetensors" when the name does not end in it (io/safetensors.cpp:299-302).
+    // Stock appends ".safetensors" when the name does not end in it (io/safetensors.cpp:299-302),
+    // including empty path "" -> ".safetensors".
     const name = std.mem.span(file);
     const suffix = ".safetensors";
     const path = if (std.mem.endsWith(u8, name, suffix)) name else try std.mem.concat(alloc, u8, &.{ name, suffix });
@@ -5516,12 +5586,23 @@ pub fn mlx_save_safetensors(
     param: mlx_map_string_to_array,
     metadata: mlx_map_string_to_string,
 ) callconv(.c) c_int {
-    const pm: *MapStrArrBox = @ptrCast(@alignCast(param.ctx orelse return failErr("mlx_save_safetensors: null param map")));
-    const mm: ?*MapStrStrBox = if (metadata.ctx) |p| @ptrCast(@alignCast(p)) else null;
+    const pm: *MapStrArrBox = @ptrCast(@alignCast(param.ctx orelse {
+        recordError("expected a non-empty mlx_map_string_to_array");
+        return 1;
+    }));
+    const mm: *MapStrStrBox = @ptrCast(@alignCast(metadata.ctx orelse {
+        recordError("expected a non-empty mlx_map_string_to_string");
+        return 1;
+    }));
     saveSafetensorsImpl(file, pm, mm) catch |err| {
+        if (err == error.InvalidDType) {
+            recordError("[save_safetensors] received invalid dtype.");
+            return 1;
+        }
         var msg_buf: [128]u8 = undefined;
         const msg = std.fmt.bufPrint(&msg_buf, "mlx_save_safetensors: {s}", .{@errorName(err)}) catch "mlx_save_safetensors failed";
-        return failErr(msg);
+        recordError(msg);
+        return 1;
     };
     return 0;
 }
