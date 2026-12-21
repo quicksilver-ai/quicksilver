@@ -146,6 +146,16 @@ pub fn dtypeToTag(self: DType) qf.DTypeTag {
     };
 }
 
+/// Half-open host virtual byte interval `[lo, hi)` (`lo < hi`) for overlap-aware alias tracking.
+pub const HostByteRange = struct {
+    lo: usize,
+    hi: usize,
+
+    pub inline fn overlaps(self: HostByteRange, other: HostByteRange) bool {
+        return self.lo < other.hi and other.lo < self.hi;
+    }
+};
+
 /// Lightweight non-owning view of a Metal buffer (or small inline bytes `<= 4096 B`) + tensor metadata.
 /// Copying a `Tensor` is O(1) with zero allocation and zero reference-count traffic.
 pub const Tensor = struct {
@@ -221,6 +231,38 @@ pub const Tensor = struct {
 
     pub fn nbytes(self: Tensor) usize {
         return self.elemCount() * self.dtype.byteSize();
+    }
+
+    /// Physical host virtual byte interval `[lo, hi)` (`lo < hi`) spanned by all addressable
+    /// elements of `self` (handling contiguous, strided, broadcast stride-0, 0-D scalar, and
+    /// negative-stride views). Returns `null` if `host_ptr == null` or the tensor has 0 elements.
+    pub fn hostByteSpan(self: Tensor) ?HostByteRange {
+        const hp = self.host_ptr orelse return null;
+        if (self.ndim > MAX_DIMS) return null;
+        const base: usize = @intFromPtr(hp);
+        const elem_bytes = self.dtype.byteSize();
+        if (elem_bytes == 0) return null;
+        var min_neg_elems: u64 = 0;
+        var max_pos_elems: u64 = 0;
+        for (0..self.ndim) |i| {
+            const dim_len: i64 = self.shape[i];
+            if (dim_len <= 0) return null;
+            if (dim_len == 1) continue;
+            const span: i128 = @as(i128, dim_len - 1) * @as(i128, self.strides[i]);
+            if (span >= 0) {
+                const u: u64 = std.math.cast(u64, span) orelse return .{ .lo = 0, .hi = std.math.maxInt(usize) };
+                max_pos_elems = max_pos_elems +| u;
+            } else {
+                const u: u64 = std.math.cast(u64, -span) orelse return .{ .lo = 0, .hi = std.math.maxInt(usize) };
+                min_neg_elems = min_neg_elems +| u;
+            }
+        }
+        const neg_bytes: usize = std.math.cast(usize, min_neg_elems *| @as(u64, elem_bytes)) orelse std.math.maxInt(usize);
+        const pos_bytes: usize = std.math.cast(usize, (max_pos_elems +| 1) *| @as(u64, elem_bytes)) orelse std.math.maxInt(usize);
+        const lo = base -| neg_bytes;
+        const hi = base +| pos_bytes;
+        if (hi <= lo) return null;
+        return .{ .lo = lo, .hi = hi };
     }
 
     pub fn shapeSlice(self: *const Tensor) []const i32 {
