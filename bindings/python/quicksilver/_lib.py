@@ -295,7 +295,7 @@ def _lib_filenames() -> tuple[str, ...]:
     if sys.platform == "darwin":
         return ("libquicksilver.dylib",)
     if sys.platform == "win32":
-        return ("quicksilver.dll", "libquicksilver.dll")
+        return ("quicksilver.dll",)
     return ("libquicksilver.so",)
 
 
@@ -396,7 +396,7 @@ def find_library(explicit_path: str | os.PathLike[str] | None = None) -> str:
         p = Path(explicit_path)
         if not p.is_file():
             raise FileNotFoundError(f"Quicksilver library not found at {p}")
-        return str(p)
+        return str(p.resolve())
 
     # 1. QPK_RUNTIME_LIB (set only by `qpk run`).
     qpk_rt = os.environ.get("QPK_RUNTIME_LIB")
@@ -404,7 +404,7 @@ def find_library(explicit_path: str | os.PathLike[str] | None = None) -> str:
         p = Path(qpk_rt)
         if not p.is_file():
             raise FileNotFoundError(f"QPK_RUNTIME_LIB points to missing file: {p}")
-        return str(p)
+        return str(p.resolve())
 
     # 2. Explicit QUICKSILVER_LIB.
     env_path = os.environ.get("QUICKSILVER_LIB")
@@ -412,7 +412,7 @@ def find_library(explicit_path: str | os.PathLike[str] | None = None) -> str:
         p = Path(env_path)
         if not p.is_file():
             raise FileNotFoundError(f"QUICKSILVER_LIB points to missing file: {p}")
-        return str(p)
+        return str(p.resolve())
 
     # 3. Project pin in current directory only (no parent walk).
     project_pin = Path.cwd() / ".quickpack" / "runtime"

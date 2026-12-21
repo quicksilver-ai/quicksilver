@@ -168,6 +168,73 @@ PY
 # (f) No runtime installed -> `qpk run` exports no QPK_RUNTIME_LIB and still runs child (D6):
 (cd "$run_proj" && env -u QUICKSILVER_LIB QPK_RUNTIME_LIB="/nonexistent/stale.dylib" \
   QUICKPACK_HOME="$work/empty_home" "$qpk" run check-none)
+# (g) Relative QUICKSILVER_LIB exports an absolute canonical QPK_RUNTIME_LIB (B1 / P2):
+mkdir -p "$run_proj/rel_lib" "$run_proj/child_sub"
+cp "$installed/lib/$lib_name" "$run_proj/rel_lib/$lib_name"
+cat > "$run_proj/check_abs.py" <<'PY'
+import os
+from pathlib import Path
+import quicksilver as qs
+qpk_rt = os.environ.get("QPK_RUNTIME_LIB", "")
+assert qpk_rt.startswith("/"), f"QPK_RUNTIME_LIB must be absolute, got {qpk_rt!r}"
+os.chdir("child_sub")
+want = Path(os.environ["QPK_TEST_WANT_LIB"]).resolve()
+found = Path(qs.find_library()).resolve()
+assert found == want, f"after chdir expected {want}, got {found}"
+PY
+cat > "$run_proj/quickpack.yaml" <<YAML
+package:
+  name: py-runtime-run
+  version: 0.1.0
+  license: MIT
+scripts:
+  check-py: python3 check_lib.py
+  check-none: python3 -c 'import os; assert "QPK_RUNTIME_LIB" not in os.environ, os.environ.get("QPK_RUNTIME_LIB")'
+  check-abs: python3 check_abs.py
+YAML
+(cd "$run_proj" && env QUICKSILVER_LIB="rel_lib/$lib_name" \
+  QPK_TEST_WANT_LIB="$run_proj/rel_lib/$lib_name" \
+  PYTHONPATH="$site_pkg" "$qpk" run check-abs)
+# (h) Pinned project A != current B: `qpk run` and `qpk runtime which` both select pin A (O10 / P3):
+rt_b="$QUICKPACK_HOME/toolchains/quicksilver/vB"
+cp -R "$installed" "$rt_b"
+ln -sfn "$rt_b" "$QUICKPACK_HOME/current"
+mkdir -p "$run_proj/.quickpack"
+ln -sfn "$installed" "$run_proj/.quickpack/runtime"
+which_pin=$(cd "$run_proj" && env -u QUICKSILVER_LIB -u QPK_RUNTIME_LIB "$qpk" runtime which)
+test "$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' "$which_pin")" = \
+     "$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' "$installed/lib/$lib_name")"
+(cd "$run_proj" && env -u QUICKSILVER_LIB \
+  QPK_TEST_WANT_LIB="$installed/lib/$lib_name" QPK_TEST_LOAD_REAL="$load_real" \
+  PYTHONPATH="$site_pkg" "$qpk" run check-py)
+ln -sfn "$installed" "$QUICKPACK_HOME/current"
+rm -rf "$rt_b" "$run_proj/.quickpack/runtime"
+# (i) Manifest toolchain.quicksilver mismatch refused BEFORE build or current re-link (M5 / N3 / kills M6):
+tc_proj="$work/tc_proj"
+mkdir -p "$tc_proj"
+cat > "$tc_proj/quickpack.yaml" <<'YAML'
+package:
+  name: tc-pinned
+  version: 0.1.0
+  license: MIT
+toolchain:
+  quicksilver: v-pinned-only
+  repo: https://github.com/fixture/quicksilver.git
+YAML
+if (cd "$tc_proj" && "$qpk" runtime use latest) >"$work/tc_use.log" 2>&1; then
+  cat "$work/tc_use.log" >&2
+  echo "ERROR: runtime use ignored manifest toolchain.quicksilver!" >&2
+  exit 1
+fi
+grep -q "disagrees with quickpack.yaml toolchain.quicksilver" "$work/tc_use.log"
+rm -f "$marker"
+if (cd "$tc_proj" && "$qpk" runtime install latest --repo "$url" --commit "$prior_sha" --allow-builds) >"$work/tc_inst.log" 2>&1; then
+  cat "$work/tc_inst.log" >&2
+  echo "ERROR: runtime install ignored manifest toolchain.quicksilver!" >&2
+  exit 1
+fi
+grep -q "disagrees with quickpack.yaml toolchain.quicksilver" "$work/tc_inst.log"
+test ! -e "$marker"
 echo 'PASS #502 / py-runtime: Python binding and qpk run resolve runtime library identically'
 
 # R24: hf deps without immutable commit/sha256 pins fail closed before fetch/build.
@@ -253,9 +320,14 @@ if (cd "$run_proj" && env -u QUICKSILVER_LIB "$qpk" run check-none) >"$work/pend
   exit 1
 fi
 grep -q "recovery is pending" "$work/pending_run.log"
+if "$qpk" runtime use latest >"$work/pending_use.log" 2>&1; then
+  cat "$work/pending_use.log" >&2
+  echo "ERROR: qpk runtime use succeeded while runtime recovery was pending!" >&2
+  exit 1
+fi
 test -f "$rt_hist/pending"
 test -f "$rt_hist/journal"
-echo 'PASS D7(b) qpk run refuses while recovery is pending without running recovery'
+echo 'PASS D7(b) qpk run and runtime use refuse while recovery is pending without running recovery'
 echo corrupted > "$installed/bin/qpk"
 fault crash:runtime-locked "${update[@]}"
 check prior

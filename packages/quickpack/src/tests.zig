@@ -9552,6 +9552,16 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
                 try cwd.writeFile(io_arg, .{ .sub_path = marker_path, .data = rec });
             } else if (std.mem.eql(u8, marker_kind, "no_marker")) {
                 // Intentionally omit `.qpk-runtime`.
+            } else if (std.mem.eql(u8, marker_kind, "no_lib_file")) {
+                // Valid marker hashing bin/qpk and lib/other.txt, but missing libquicksilver.<ext>.
+                cwd.deleteFile(io_arg, lib_file) catch {};
+                const other_file = try std.fmt.allocPrint(a, "{s}/other.txt", .{lib_dir});
+                defer a.free(other_file);
+                try cwd.writeFile(io_arg, .{ .sub_path = other_file, .data = "not-the-lib\n" });
+                const other_lib_sha = try fetcher.sha256Path(a, lib_dir);
+                const rec = try runtime_mod.formatRuntimeRecord(a, "v1", "0000000000000000000000000000000000000000", 1, bin_sha, other_lib_sha);
+                defer a.free(rec);
+                try cwd.writeFile(io_arg, .{ .sub_path = marker_path, .data = rec });
             } else {
                 return error.InvalidMarkerKind;
             }
@@ -9566,6 +9576,7 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
             qp_home: []const u8,
             user_home: []const u8,
             ex_lib: []const u8,
+            ex_rel_lib: []const u8,
             missing_lib: []const u8,
             slot_a: []const u8,
             slot_b_lib: []const u8,
@@ -9573,6 +9584,7 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
             const pairs = [_]struct { k: []const u8, v: []const u8 }{
                 .{ .k = "$QP_HOME", .v = qp_home },
                 .{ .k = "$USER_HOME", .v = user_home },
+                .{ .k = "$EX_REL_LIB", .v = ex_rel_lib },
                 .{ .k = "$EX_LIB", .v = ex_lib },
                 .{ .k = "$MISSING_LIB", .v = missing_lib },
                 .{ .k = "$SLOT_A", .v = slot_a },
@@ -9624,6 +9636,7 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
         var slot_dirs: std.StringHashMapUnmanaged([]const u8) = .empty;
         var expected_libs: std.StringHashMapUnmanaged([]const u8) = .empty;
         const ex_lib = try std.fmt.allocPrint(a, "{s}/explicit/{s}", .{ root, runtime_mod.libFilename() });
+        const ex_rel_lib = try std.fmt.allocPrint(a, "../explicit/{s}", .{runtime_mod.libFilename()});
         const missing_lib = try std.fmt.allocPrint(a, "{s}/missing/{s}", .{ root, runtime_mod.libFilename() });
 
         if (!std.mem.eql(u8, setup_spec, "-")) {
@@ -9654,6 +9667,56 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
                     const sdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
                     try slot_dirs.put(a, name, sdir);
                     try expected_libs.put(a, name, try makeSlot(a, io, sdir, "no_marker"));
+                } else if (std.mem.startsWith(u8, item, "slot_no_lib_file:")) {
+                    const name = item["slot_no_lib_file:".len..];
+                    const sdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "no_lib_file"));
+                } else if (std.mem.startsWith(u8, item, "slot_alt_in_home:")) {
+                    const name = item["slot_alt_in_home:".len..];
+                    const sdir = try std.fmt.allocPrint(a, "{s}/alt/{s}", .{ qp_home, name });
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "normal"));
+                } else if (std.mem.startsWith(u8, item, "current_alt:")) {
+                    const name = item["current_alt:".len..];
+                    try activation.link(a, io, qp_home, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
+                } else if (std.mem.startsWith(u8, item, "tc_symlink_slot:")) {
+                    const name = item["tc_symlink_slot:".len..];
+                    const tc_real = try std.fmt.allocPrint(a, "{s}/tc_real", .{qp_home});
+                    const sdir = try std.fmt.allocPrint(a, "{s}/quicksilver/{s}", .{ tc_real, name });
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "normal"));
+                    try activation.link(a, io, qp_home, tc_real, try std.fmt.allocPrint(a, "{s}/toolchains", .{qp_home}));
+                } else if (std.mem.startsWith(u8, item, "current_tc_symlink:")) {
+                    const name = item["current_tc_symlink:".len..];
+                    const sym_slot = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
+                    try activation.link(a, io, qp_home, sym_slot, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
+                } else if (std.mem.startsWith(u8, item, "pending_tc_symlink:")) {
+                    const name = item["pending_tc_symlink:".len..];
+                    const hdir = try std.fmt.allocPrint(a, "{s}/tc_real/quicksilver/.history/{s}", .{ qp_home, name });
+                    try cwd_dir.createDirPath(io, hdir);
+                    try cwd_dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/pending", .{hdir}), .data = "v1\n" });
+                } else if (std.mem.startsWith(u8, item, "pin_real_dir:")) {
+                    const name = item["pin_real_dir:".len..];
+                    const pin_d = try std.fmt.allocPrint(a, "{s}/.quickpack/runtime", .{proj});
+                    try slot_dirs.put(a, name, pin_d);
+                    try expected_libs.put(a, name, try makeSlot(a, io, pin_d, "normal"));
+                } else if (std.mem.startsWith(u8, item, "store_symlink_to_pin:")) {
+                    const name = item["store_symlink_to_pin:".len..];
+                    const real_store = try std.fmt.allocPrint(a, "{s}/real_store", .{root});
+                    try cwd_dir.createDirPath(io, real_store);
+                    try activation.link(a, io, real_store, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/runtime", .{real_store}));
+                    try activation.link(a, io, proj, real_store, try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj}));
+                } else if (std.mem.startsWith(u8, item, "pin_relative:")) {
+                    const name = item["pin_relative:".len..];
+                    const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
+                    try cwd_dir.createDirPath(io, store_d);
+                    const rel_target = try std.fmt.allocPrint(a, "../../qp_home/toolchains/quicksilver/{s}", .{name});
+                    try activation.link(a, io, store_d, rel_target, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                } else if (std.mem.startsWith(u8, item, "pin_to_file:")) {
+                    const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
+                    try cwd_dir.createDirPath(io, store_d);
+                    try activation.link(a, io, store_d, ex_lib, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.startsWith(u8, item, "home_slot:")) {
                     const name = item["home_slot:".len..];
                     const key = try std.fmt.allocPrint(a, "HOME_{s}", .{name});
@@ -9733,7 +9796,7 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
             while (kvs.next()) |kv| {
                 const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return error.MalformedEnv;
                 const k = kv[0..eq];
-                const v = try expandTokens(a, kv[eq + 1 ..], qp_home, user_home, ex_lib, missing_lib, slot_a, slot_b_lib);
+                const v = try expandTokens(a, kv[eq + 1 ..], qp_home, user_home, ex_lib, ex_rel_lib, missing_lib, slot_a, slot_b_lib);
                 if (std.mem.eql(u8, k, declaration.QUICKSILVER_LIB_VAR)) {
                     qs_lib = v;
                 } else if (std.mem.eql(u8, k, declaration.QUICKPACK_HOME_VAR)) {
@@ -9762,6 +9825,8 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
             const want_path = expected_libs.get(want_key) orelse return error.MissingExpectedKey;
             switch (res) {
                 .selected => |sel| {
+                    // Exported library path must always be absolute (B1 / design §5.3).
+                    try std.testing.expect(sel.lib_path.len > 0 and sel.lib_path[0] == '/');
                     const got_canon = try fsopen.canonicalPath(a, sel.lib_path);
                     const want_canon = try fsopen.canonicalPath(a, want_path);
                     try std.testing.expectEqualStrings(want_canon, got_canon);

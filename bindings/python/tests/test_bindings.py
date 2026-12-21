@@ -864,6 +864,9 @@ class TestRuntimeDiscovery(unittest.TestCase):
                 )
             elif marker_kind == "no_marker":
                 pass
+            elif marker_kind == "no_lib_file":
+                lib_file.unlink()
+                (slot_dir / "lib" / "other.txt").write_text("not-the-lib\n", encoding="utf-8")
             return lib_file
 
         for row_id, setup_spec, env_spec, cwd_rel, _qpk_exp, py_exp in rows:
@@ -882,6 +885,7 @@ class TestRuntimeDiscovery(unittest.TestCase):
                     expected_libs: dict[str, Path] = {}
                     slot_dirs: dict[str, Path] = {}
                     ex_lib = tmp / "explicit" / lib_name
+                    ex_rel_lib = f"../explicit/{lib_name}"
                     missing_lib = tmp / "missing" / lib_name
 
                     if setup_spec != "-":
@@ -911,6 +915,54 @@ class TestRuntimeDiscovery(unittest.TestCase):
                                 sdir = qp_home / "toolchains" / "quicksilver" / name
                                 slot_dirs[name] = sdir
                                 expected_libs[name] = make_slot(sdir, "no_marker")
+                            elif item.startswith("slot_no_lib_file:"):
+                                name = item.split(":", 1)[1]
+                                sdir = qp_home / "toolchains" / "quicksilver" / name
+                                slot_dirs[name] = sdir
+                                expected_libs[name] = make_slot(sdir, "no_lib_file")
+                            elif item.startswith("slot_alt_in_home:"):
+                                name = item.split(":", 1)[1]
+                                sdir = qp_home / "alt" / name
+                                slot_dirs[name] = sdir
+                                expected_libs[name] = make_slot(sdir, "normal")
+                            elif item.startswith("current_alt:"):
+                                name = item.split(":", 1)[1]
+                                (qp_home / "current").symlink_to(slot_dirs[name])
+                            elif item.startswith("tc_symlink_slot:"):
+                                name = item.split(":", 1)[1]
+                                tc_real = qp_home / "tc_real"
+                                sdir = tc_real / "quicksilver" / name
+                                slot_dirs[name] = sdir
+                                expected_libs[name] = make_slot(sdir, "normal")
+                                (qp_home / "toolchains").symlink_to(tc_real)
+                            elif item.startswith("current_tc_symlink:"):
+                                name = item.split(":", 1)[1]
+                                (qp_home / "current").symlink_to(qp_home / "toolchains" / "quicksilver" / name)
+                            elif item.startswith("pending_tc_symlink:"):
+                                name = item.split(":", 1)[1]
+                                hdir = qp_home / "tc_real" / "quicksilver" / ".history" / name
+                                hdir.mkdir(parents=True, exist_ok=True)
+                                (hdir / "pending").write_text("v1\n", encoding="utf-8")
+                            elif item.startswith("pin_real_dir:"):
+                                name = item.split(":", 1)[1]
+                                pin_d = proj / ".quickpack" / "runtime"
+                                slot_dirs[name] = pin_d
+                                expected_libs[name] = make_slot(pin_d, "normal")
+                            elif item.startswith("store_symlink_to_pin:"):
+                                name = item.split(":", 1)[1]
+                                real_store = tmp / "real_store"
+                                real_store.mkdir(parents=True, exist_ok=True)
+                                (real_store / "runtime").symlink_to(slot_dirs[name])
+                                (proj / ".quickpack").symlink_to(real_store)
+                            elif item.startswith("pin_relative:"):
+                                name = item.split(":", 1)[1]
+                                (proj / ".quickpack").mkdir(parents=True, exist_ok=True)
+                                (proj / ".quickpack" / "runtime").symlink_to(
+                                    f"../../qp_home/toolchains/quicksilver/{name}"
+                                )
+                            elif item.startswith("pin_to_file:"):
+                                (proj / ".quickpack").mkdir(parents=True, exist_ok=True)
+                                (proj / ".quickpack" / "runtime").symlink_to(ex_lib)
                             elif item.startswith("home_slot:"):
                                 name = item.split(":", 1)[1]
                                 sdir = user_home / ".quickpack" / "toolchains" / "quicksilver" / name
@@ -969,6 +1021,7 @@ class TestRuntimeDiscovery(unittest.TestCase):
                     tokens = {
                         "$QP_HOME": str(qp_home),
                         "$USER_HOME": str(user_home),
+                        "$EX_REL_LIB": ex_rel_lib,
                         "$EX_LIB": str(ex_lib),
                         "$MISSING_LIB": str(missing_lib),
                         "$SLOT_A": str(slot_dirs.get("A", qp_home / "toolchains" / "quicksilver" / "A")),
@@ -986,11 +1039,14 @@ class TestRuntimeDiscovery(unittest.TestCase):
                     proc = self._run_discovery(str(cwd_dir), row_env, pythonpath=str(site_pkg), load_real=False)
                     if py_exp == "error":
                         self.assertNotEqual(proc.returncode, 0, f"{row_id}: expected error, got stdout={proc.stdout!r}")
+                        self.assertIn("FileNotFoundError", proc.stderr, f"{row_id}: expected FileNotFoundError, got {proc.stderr!r}")
                     elif py_exp.startswith("selected:"):
                         want_key = py_exp.split(":", 1)[1]
                         self.assertEqual(proc.returncode, 0, f"{row_id}: unexpected failure: {proc.stderr}")
+                        got_path = Path(proc.stdout.strip())
+                        self.assertTrue(got_path.is_absolute(), f"{row_id}: expected absolute path, got {got_path!r}")
                         self.assertEqual(
-                            Path(proc.stdout.strip()).resolve(),
+                            got_path.resolve(),
                             expected_libs[want_key].resolve(),
                             f"{row_id}: wrong resolved library",
                         )
@@ -1048,6 +1104,12 @@ class TestRuntimeDiscovery(unittest.TestCase):
             proc_cur = self._run_discovery(str(outside), {"QUICKPACK_HOME": str(qpk_home)}, pythonpath=str(site_pkg))
             self.assertEqual(proc_cur.returncode, 0, proc_cur.stderr)
             self.assertEqual(Path(proc_cur.stdout.strip()).resolve(), (rt_b / "lib" / lib_name).resolve())
+
+            # 4. Empty HOME + empty QUICKPACK_HOME returns None from _home_runtime_root (kills M8).
+            from unittest.mock import patch
+
+            with patch.dict(os.environ, {"QUICKPACK_HOME": "", "HOME": ""}, clear=True):
+                self.assertIsNone(qs._lib._home_runtime_root())
 
 
 class TestCtypesBoundaryValidation(unittest.TestCase):

@@ -2100,7 +2100,9 @@ fn cmdRuntimeWhich(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdRuntimeUse(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const ver = parsed.positional(0).?;
-    var m_opt: ?manifest.Manifest = readManifest(ctx.gpa, ctx.io) catch null;
+    var gen = try fetcher.openGeneration(ctx.gpa, ctx.io);
+    defer gen.deinit();
+    var m_opt: ?manifest.Manifest = try parseOptionalManifest(ctx.gpa, &gen);
     defer if (m_opt) |*m| m.deinit();
     if (m_opt) |m| {
         if (m.toolchain) |tc| {

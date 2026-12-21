@@ -6,7 +6,7 @@
 # pending-recovery refusal in qpk, one-hop D8 target under QUICKPACK_HOME).
 #
 # Format: id<TAB>setup<TAB>env<TAB>cwd_rel<TAB>qpk_expect<TAB>py_expect
-#   Tokens in env: $QP_HOME, $USER_HOME, $EX_LIB, $MISSING_LIB, $SLOT_A
+#   Tokens in env: $QP_HOME, $USER_HOME, $EX_LIB, $EX_REL_LIB, $MISSING_LIB, $SLOT_A, $SLOT_B_LIB
 #   Empty value `KEY=` sets KEY to "" in the process environment.
 
 V01_pin_beats_current	slot:A,slot:B,pin:A,current:B	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:A	selected:A
@@ -29,3 +29,13 @@ V17_no_runtime_none	-	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	none	error
 V18_inherited_quicksilver_home_ignored	slot:A	QUICKSILVER_HOME=$SLOT_A,QUICKPACK_HOME=,HOME=	outside	none	error
 V19_no_parent_walk	slot:A,pin:A,subdir:proj/child	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj/child	none	error
 V20_no_intree_zig_out_fallback	intree_zigout	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	none	error
+V21_relative_quicksilver_lib_exports_abs	explicit:EX	QUICKSILVER_LIB=$EX_REL_LIB,QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:EX	selected:EX
+V22_current_outside_toolchains_layout	slot_alt_in_home:ALT,current_alt:ALT	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	invalid:target_outside_home	selected:ALT
+V23_symlinked_toolchains_dir_rejected	tc_symlink_slot:A,current_tc_symlink:A,pending_tc_symlink:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	invalid:target_outside_home	selected:A
+V24_pin_real_dir_rejected	pin_real_dir:DIR	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:not_a_symlink	selected:DIR
+V25_store_dir_symlink_rejected	slot:A,store_symlink_to_pin:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:pin_symlink_escape	selected:A
+V26_slot_missing_lib_file	slot_no_lib_file:A,current:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	outside	invalid:missing_library	error
+V27_empty_quicksilver_lib_uses_pin	slot:A,pin:A	QUICKSILVER_LIB=,QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:A	selected:A
+V28_relative_pin_symlink	slot:A,pin_relative:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:A	selected:A
+V29_quicksilver_lib_is_dir	slot:A,pin:A	QUICKSILVER_LIB=$SLOT_A,QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:missing_library	error
+V30_pin_to_file_not_dir	explicit:EX,pin_to_file:EX	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:not_a_directory	error
