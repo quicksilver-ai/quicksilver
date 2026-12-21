@@ -597,6 +597,43 @@ static void f_random_normal_affine(const row *r) {
     RUN(mlx_random_normal(&y,r->dims,r->rank,r->dt,-1.25f,2.5f,key,s));
     release(key);
 }
+static void f_random_normal_loc_scale(const row *r) {
+    static const float cases[][2]={{.25f,1},{0,1.5f},{-2,.3f}};
+    mlx_array key=key_of(r->seeds[0]);
+    RUN(mlx_random_normal(&y,r->dims,r->rank,r->dt,cases[r->param][0],cases[r->param][1],key,s));
+    release(key);
+}
+static void f_random_normal_broadcast(const row *r) {
+    mlx_array key=key_of(r->seeds[0]),loc=mlx_array_new(),scale=mlx_array_new();
+    switch(r->param){
+        case 1: release(loc); loc=mlx_array_new_float(.25f); break;
+        case 2: release(scale); scale=mlx_array_new_float(1.5f); break;
+        case 3: release(loc); release(scale);
+                loc=make(r->dt,&r->dims[1],1,r->seeds[1]); scale=mlx_array_new_float(.3f); break;
+        case 4: { release(loc); release(scale);
+                  scale=make(r->dt,(int[]){r->dims[0],1},2,r->seeds[1]);
+                  uint16_t bits=bf16_bits(-2.f);
+                  loc=mlx_array_new_data(&bits,(int[]){1},0,MLX_BFLOAT16); break; }
+    }
+    RUN(mlx_random_normal_broadcast(&y,r->dims,r->rank,r->dt,loc,scale,key,s));
+    release(key); release(loc); release(scale);
+}
+static void ignore_error(const char *msg,void *data);
+static void f_random_normal_refusals(const row *r) {
+    note_input(r,r->dt); // the requested dtype and shape
+    mlx_array key=key_of(r->seeds[0]),out=mlx_array_new();
+    mlx_array bad_loc=make(r->dt,(int[]){r->dims[1]+1},1,r->seeds[0]);
+    mlx_array bad_scale=make(r->dt,(int[]){1,r->dims[0],r->dims[1]},3,r->seeds[0]);
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t refused[4];
+    refused[0]=mlx_random_normal_broadcast(&out,r->dims,r->rank,r->dt,bad_loc,none,key,s)!=0;
+    refused[1]=mlx_random_normal_broadcast(&out,r->dims,r->rank,r->dt,none,bad_scale,key,s)!=0;
+    refused[2]=mlx_random_normal_broadcast(&out,r->dims,r->rank,MLX_INT32,none,none,key,s)!=0;
+    refused[3]=mlx_random_normal(&out,r->dims,r->rank,MLX_INT32,0,1,key,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,4);
+    release(key); release(out); release(bad_loc); release(bad_scale);
+}
 static void f_random_randint(const row *r) {
     mlx_array key=key_of(r->seeds[0]),low=mlx_array_new_int(0),high=mlx_array_new_int(13);
     RUN(mlx_random_randint(&y,low,high,r->dims,r->rank,r->dt,key,s));
@@ -1361,6 +1398,68 @@ static void f_mxfp_refusals(const row *r) {
     release(pw3); release(sw3); release(b3); release(a3); release(ids);
     release(w1d); release(w1d_q); release(s1d); release(w_u8); release(w_u8_3d);
     release(gs_scalar); release(out); OK(mlx_vector_array_free(qout));
+}
+static const struct { int n; int axes[3]; bool keep; } sum_cases[]={
+    {0,{0},false},{1,{1},true},{2,{0,2},false},{2,{2,0},true},{2,{1,2},false},{3,{0,1,2},true},
+    {2,{-1,-3},false},{2,{0,1},true}};
+static void f_sum_axes(const row *r) {
+    bool fl=r->dt==MLX_FLOAT32||r->dt==MLX_FLOAT16||r->dt==MLX_BFLOAT16;
+    mlx_array x=fl?make_hashed(r):in_hashed(r,0);
+    RUN(mlx_sum_axes(&y,x,sum_cases[r->param].axes,sum_cases[r->param].n,sum_cases[r->param].keep,s));
+    release(x);
+}
+// oMLX's GDN q/k L2 normalize sum: mlx_vlm qwen4_exp language.py:803 and :1771.
+static void f_gdn_sumsq(const row *r) {
+    mlx_array x=make_hashed(r),sq=mlx_array_new();
+    OK(mlx_square(&sq,x,s));
+    RUN(mlx_sum_axis(&y,sq,-1,true,s));
+    release(x); release(sq);
+}
+// Cases 1 and 5 take stock's Split primitive; the others take its slice path.
+static const struct { int n; int idx[12]; int axis; } split_cases[]={
+    {0,{0},0},{2,{2,5},1},{2,{5,2},1},{3,{0,3,9},1},{2,{-3,20},-1},{3,{1,2,3},2},
+    {11,{1,2,3,4,5,6,7,8,9,10,11},1},{3,{2,2,4},0}};
+static mlx_vector_array split_parts(const row *r,mlx_array x) {
+    mlx_vector_array parts=mlx_vector_array_new();
+    OK(mlx_split_sections(&parts,x,split_cases[r->param].idx,split_cases[r->param].n,split_cases[r->param].axis,s));
+    return parts;
+}
+static void f_split_sections(const row *r) {
+    mlx_array x=in(r,0);
+    mlx_vector_array parts=split_parts(r,x);
+    RUN(mlx_concatenate_axis(&y,parts,split_cases[r->param].axis,s));
+    OK(mlx_vector_array_free(parts));
+    release(x);
+}
+static void f_split_sections_shapes(const row *r) {
+    mlx_array x=in(r,0),part=mlx_array_new();
+    mlx_vector_array parts=split_parts(r,x);
+    int32_t out[1+12*3];
+    int n=(int)mlx_vector_array_size(parts),k=1;
+    out[0]=n;
+    for(int i=0;i<n;i++){
+        OK(mlx_vector_array_get(&part,parts,i));
+        for(int d=0;d<3;d++) out[k++]=mlx_array_dim(part,d);
+    }
+    emit_ints(r->id,out,k);
+    OK(mlx_vector_array_free(parts));
+    release(part); release(x);
+}
+static void f_axes_refusals(const row *r) {
+    mlx_array x=in(r,0),out=mlx_array_new();
+    mlx_vector_array parts=mlx_vector_array_new();
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int32_t refused[6];
+    refused[0]=mlx_sum_axes(&out,x,(int[]){1,1},2,false,s)!=0;
+    refused[1]=mlx_sum_axes(&out,x,(int[]){0,-3},2,false,s)!=0;
+    refused[2]=mlx_sum_axes(&out,x,(int[]){0,3},2,false,s)!=0;
+    refused[3]=mlx_sum_axes(&out,x,(int[]){-4,1},2,false,s)!=0;
+    refused[4]=mlx_split_sections(&parts,x,(int[]){1},1,3,s)!=0;
+    refused[5]=mlx_split_sections(&parts,x,(int[]){1},1,-4,s)!=0;
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_ints(r->id,refused,6);
+    OK(mlx_vector_array_free(parts));
+    release(out); release(x);
 }
 
 static void f_device(const row *r) {
