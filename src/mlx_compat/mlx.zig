@@ -2118,6 +2118,7 @@ const Storage = union(enum) {
         dtor: ?*const fn (?*anyopaque) callconv(.c) void,
         wrapped_raw: ?*anyopaque,
         vt: *const ext.backend.VTable,
+        tracked_bytes: usize = 0,
     },
 };
 
@@ -2253,6 +2254,9 @@ pub const ArrayBox = struct {
                 _ = self.hold.ctx.evictSlot(&self.residency_slot);
                 if (m.wrapped_raw) |raw| {
                     m.vt.bufferRelease(raw);
+                }
+                if (m.tracked_bytes > 0) {
+                    noteFreeBytes(m.tracked_bytes);
                 }
                 if (m.dtor) |d| d(m.payload);
             },
@@ -4828,13 +4832,21 @@ pub fn mlx_array_new_data_managed_payload(
         ctx.dev.vt.bufferRelease(raw);
         return .{ .ctx = null };
     };
+    const tracked_bytes = t.nbytes();
     box.* = .{
         .hold = ext.Hold.init(ArrayBox.dropHold, rt.ctx.holdContext()),
         .tensor = t,
-        .storage = .{ .managed_payload = .{ .payload = payload, .dtor = dtor, .wrapped_raw = raw, .vt = ctx.dev.vt } },
+        .storage = .{ .managed_payload = .{
+            .payload = payload,
+            .dtor = dtor,
+            .wrapped_raw = raw,
+            .vt = ctx.dev.vt,
+            .tracked_bytes = tracked_bytes,
+        } },
     };
     box.tensor.owner = &box.hold;
     box.syncStridesU();
+    if (tracked_bytes > 0) noteAllocBytes(tracked_bytes);
     return arrFromBox(box);
 }
 
