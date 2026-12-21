@@ -8,32 +8,23 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qe = @import("quickengine");
+const diag = @import("diag.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Thread-local host-owned copy of the last dynamic engine `open()` refusal reason (Q05),
-/// so `out_verdict.why` always points into host memory and never into plugin storage.
-threadlocal var g_last_open_why_buf: [512]u8 = @splat(0);
+/// Thread-local host-owned copy of the last engine `open()` refusal reason (Q05 / 4 KiB cap),
+/// so `out_verdict.why` always points into host memory and marks truncation with trailing `~`.
+pub const MAX_OPEN_WHY_BYTES: usize = 4096;
+threadlocal var g_last_open_why_buf: [MAX_OPEN_WHY_BYTES]u8 = @splat(0);
 
-fn copyVerdictWhyToHost(v: *qe.Verdict) void {
+pub fn copyVerdictWhyToHost(v: *qe.Verdict) void {
     const src = qe.items(u8, v.why);
     if (src.len == 0) {
         v.why = .{};
         return;
     }
-    const n = @min(src.len, g_last_open_why_buf.len);
-    const buf_start = @intFromPtr(&g_last_open_why_buf);
-    const buf_end = buf_start + g_last_open_why_buf.len;
-    const src_start = @intFromPtr(src.ptr);
-    const src_end = src_start + n;
-    if (src_start < buf_end and src_end > buf_start) {
-        // Source already lives in our thread-local buffer (or overlaps it): keep the
-        // host-owned slice as-is without calling `@memcpy` on aliased ranges (#918).
-        v.why = qe.Str.of(src[0..n]);
-        return;
-    }
-    @memcpy(g_last_open_why_buf[0..n], src[0..n]);
-    v.why = qe.Str.of(g_last_open_why_buf[0..n]);
+    const kept = diag.copyTruncated(&g_last_open_why_buf, src);
+    v.why = qe.Str.of(kept);
 }
 
 test "copyVerdictWhyToHost is idempotent on aliased thread-local slice (#918)" {
@@ -67,12 +58,18 @@ pub const OpenConfig = struct {
     log_fn: ?*const fn (level: u8, msg: []const u8) void = null,
 };
 
+const HostCallbackState = struct {
+    host_cb: qe.Host,
+    opening: std.atomic.Value(bool) = .init(true),
+    log_fn: ?*const fn (level: u8, msg: []const u8) void = null,
+};
+
 pub const EngineHost = struct {
     allocator: Allocator,
     table: *const qe.Engine,
     handle: *anyopaque,
     info: qe.Info,
-    host_cb: *qe.Host,
+    host_state: *HostCallbackState,
     dynlib: ?std.DynLib = null,
     served_name_buf: []u8,
     created_unix: i64,
@@ -85,11 +82,20 @@ pub const EngineHost = struct {
         }
     }
 
-    fn defaultLog(_: *anyopaque, level: u8, msg: qe.Str) callconv(.c) void {
+    fn defaultLog(ctx: *anyopaque, level: u8, msg: qe.Str) callconv(.c) void {
+        const st: *const HostCallbackState = @ptrCast(@alignCast(ctx));
         const text = qe.items(u8, msg);
         if (text.len == 0) return;
+        const is_opening = st.opening.load(.acquire);
+        if (level < 2 and !is_opening) return;
+        if (st.log_fn) |cb| {
+            cb(level, text);
+            return;
+        }
         if (level >= 2) {
             std.log.warn("quickengine: {s}", .{text});
+        } else {
+            std.log.info("quickengine: {s}", .{text});
         }
     }
 
@@ -105,13 +111,17 @@ pub const EngineHost = struct {
     ) OpenError!EngineHost {
         try validateTable(table);
 
-        const host_cb = try allocator.create(qe.Host);
-        errdefer allocator.destroy(host_cb);
-        host_cb.* = .{
-            .ctx = @ptrCast(host_cb),
-            .log = defaultLog,
-            .wake = noopWake,
-            .progress = null,
+        const host_state = try allocator.create(HostCallbackState);
+        errdefer allocator.destroy(host_state);
+        host_state.* = .{
+            .host_cb = .{
+                .ctx = @ptrCast(host_state),
+                .log = defaultLog,
+                .wake = noopWake,
+                .progress = null,
+            },
+            .opening = .init(true),
+            .log_fn = cfg.log_fn,
         };
 
         const open_args: qe.Open = .{
@@ -123,7 +133,7 @@ pub const EngineHost = struct {
             .memory_budget = cfg.memory_budget,
             .settings_json = qe.Str.of(cfg.settings_json),
             .options_json = qe.Str.of(cfg.options_json),
-            .host = host_cb,
+            .host = &host_state.host_cb,
         };
 
         var info: qe.Info = std.mem.zeroes(qe.Info);
@@ -131,9 +141,14 @@ pub const EngineHost = struct {
         var verdict: qe.Verdict = .{};
 
         const handle = table.open(&open_args, &info, &verdict) orelse {
-            if (out_verdict) |ov| ov.* = verdict;
+            host_state.opening.store(false, .release);
+            if (out_verdict) |ov| {
+                ov.* = verdict;
+                copyVerdictWhyToHost(ov);
+            }
             return error.EngineOpenFailed;
         };
+        host_state.opening.store(false, .release);
         errdefer table.close(handle);
 
         if (info.threading != .own_thread) {
@@ -165,7 +180,7 @@ pub const EngineHost = struct {
             .table = table,
             .handle = handle,
             .info = info,
-            .host_cb = host_cb,
+            .host_state = host_state,
             .dynlib = null,
             .served_name_buf = served_name_buf,
             .created_unix = created_unix,
@@ -203,13 +218,8 @@ pub const EngineHost = struct {
 
         // Never `dlclose` once plugin code (`table.open`) has been invoked: loaded plugins may
         // register static state, threads, or async callbacks (process-lifetime residency invariant).
-        // Copy any refusal `verdict.why` into host-owned storage only when the engine wrote it (Q05).
-        var host = open(allocator, table_ptr, cfg, created_unix, out_verdict) catch |err| {
-            if (err == error.EngineOpenFailed) {
-                if (out_verdict) |ov| copyVerdictWhyToHost(ov);
-            }
-            return err;
-        };
+        // `open()` already copies any refusal `verdict.why` into host-owned storage (Q05).
+        var host = try open(allocator, table_ptr, cfg, created_unix, out_verdict);
         host.dynlib = lib;
         return host;
     }
@@ -221,7 +231,7 @@ pub const EngineHost = struct {
     pub fn close(self: *EngineHost) void {
         self.table.close(self.handle);
         self.allocator.free(self.served_name_buf);
-        self.allocator.destroy(self.host_cb);
+        self.allocator.destroy(self.host_state);
         self.* = undefined;
     }
 

@@ -386,6 +386,8 @@ fn mockTokenBytes(_: ?*anyopaque, token: u32) ?[]const u8 {
     return FakeEngineState.tokenBytesLookup(token);
 }
 
+var g_quiet_sink: qs.diag.LogSink = qs.diag.LogSink.discard();
+
 fn makeMockTokenizer() qs.Tokenizer {
     return qs.Tokenizer.initMock(.{
         .encode_fn = mockEncode,
@@ -663,6 +665,7 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
         .host = "127.0.0.1",
         .port = 0,
         .max_body_bytes = 2048,
+        .diag_sink = &g_quiet_sink,
     });
     const port = srv.boundPort();
 
@@ -830,7 +833,7 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
     var tok = makeMockTokenizer();
     defer tok.deinit();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
     defer {
@@ -913,6 +916,7 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
         .host = "127.0.0.1",
         .port = 0,
         .api_key = "top-secret-key",
+        .diag_sink = &g_quiet_sink,
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -1009,6 +1013,7 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
         .host = "127.0.0.1",
         .port = 0,
         .max_connections = 16,
+        .diag_sink = &g_quiet_sink,
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -1088,7 +1093,7 @@ test "http: ring overflow fails closed (500 non-streaming, error finish_reason o
     var tok = makeMockTokenizer();
     defer tok.deinit();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
     defer {
@@ -1132,7 +1137,7 @@ test "http: SSE streaming with logprobs emits token_logprobs and top_logprobs" {
     var tok = makeMockTokenizer();
     defer tok.deinit();
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
     defer {
@@ -1171,6 +1176,7 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
             .host = "127.0.0.1",
             .port = 0,
             .max_connections = 1,
+            .diag_sink = &g_quiet_sink,
         });
         const port = srv.boundPort();
         const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -1215,6 +1221,7 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
             .host = "127.0.0.1",
             .port = 0,
             .max_connections = 4,
+            .diag_sink = &g_quiet_sink,
         });
         const port = srv.boundPort();
         const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -1378,6 +1385,7 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
         .port = 0,
         .api_key = "secret-k",
         .max_body_bytes = 128 * 1024,
+        .diag_sink = &g_quiet_sink,
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -1535,7 +1543,7 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
         defer host0.close();
         var tok0 = makeMockTokenizer();
         defer tok0.deinit();
-        var srv0 = try qs.HttpServer.bind(gpa, io, &host0, &tok0, .{ .host = "127.0.0.1", .port = 0 });
+        var srv0 = try qs.HttpServer.bind(gpa, io, &host0, &tok0, .{ .host = "127.0.0.1", .port = 0, .diag_sink = &g_quiet_sink });
         const port0 = srv0.boundPort();
         const t0 = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv0});
         defer {
@@ -1576,6 +1584,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
             .host = "127.0.0.1",
             .port = 0,
             .chat_template = .unavailable,
+            .diag_sink = &g_quiet_sink,
         });
         const port = srv.boundPort();
         const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -1613,6 +1622,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
             .host = "127.0.0.1",
             .port = 0,
             .chat_template = .not_allowlisted,
+            .diag_sink = &g_quiet_sink,
         });
         const port = srv.boundPort();
         const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -1661,6 +1671,7 @@ test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-str
         .host = "127.0.0.1",
         .port = 0,
         .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &g_quiet_sink,
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -1853,7 +1864,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
         const before_cancel = fake.running_cancel_observed.load(.acquire);
         const before_fin = fake.finished_count.load(.acquire);
 
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0)) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -1886,7 +1897,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
         const before_cancel = fake.running_cancel_observed.load(.acquire);
         const before_fin = fake.finished_count.load(.acquire);
 
-        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0)) {
+        var gen = switch (qs.openai.ActiveGeneration.start(io, gpa, &host, null, &prompt, 32, .{ .stops = &stops }, 0, .{})) {
             .ok => |g| g,
             .err => return error.TestUnexpectedResult,
         };
@@ -1935,6 +1946,7 @@ test "http: SSE client disconnect cancels active generation on /v1/completions a
         .host = "127.0.0.1",
         .port = 0,
         .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &g_quiet_sink,
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -2100,6 +2112,7 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
         .port = 0,
         .sampling_defaults = loaded_defaults,
         .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &g_quiet_sink,
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -2424,6 +2437,7 @@ test "quickserve (#962): sendRawHttp checkAllAllocationFailures has no leak" {
         .host = "127.0.0.1",
         .port = 0,
         .max_body_bytes = 2048,
+        .diag_sink = &g_quiet_sink,
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -2464,6 +2478,7 @@ test "http: /v1/chat/completions maps tools presence to ChatTemplate has_tools" 
         .host = "127.0.0.1",
         .port = 0,
         .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &g_quiet_sink,
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -2513,4 +2528,722 @@ test "http: /v1/chat/completions maps tools presence to ChatTemplate has_tools" 
 
 comptime {
     _ = @import("recipe_tests.zig");
+}
+
+// ── qsrv Basic Diagnostics (Startup Report & Per-Request Line) Tests ────────
+
+const CaptureLogBuf = struct {
+    gpa: Allocator,
+    buf: std.ArrayList(u8) = .empty,
+
+    fn writeCb(ctx: ?*anyopaque, bytes: []const u8) void {
+        const self: *CaptureLogBuf = @ptrCast(@alignCast(ctx.?));
+        self.buf.appendSlice(self.gpa, bytes) catch {};
+    }
+
+    fn sink(self: *CaptureLogBuf) qs.diag.LogSink {
+        return .{
+            .write_ctx = @ptrCast(self),
+            .write_fn = writeCb,
+        };
+    }
+
+    fn deinit(self: *CaptureLogBuf) void {
+        self.buf.deinit(self.gpa);
+    }
+};
+
+const StepClock = struct {
+    times: []const i128,
+    idx: std.atomic.Value(usize) = .init(0),
+
+    fn nowNs(ctx: ?*anyopaque, _: std.Io) i128 {
+        const self: *StepClock = @ptrCast(@alignCast(ctx.?));
+        const i = self.idx.fetchAdd(1, .monotonic);
+        if (i < self.times.len) return self.times[i];
+        return self.times[self.times.len - 1];
+    }
+
+    fn clock(self: *StepClock) qs.diag.Clock {
+        return .{
+            .ctx = @ptrCast(self),
+            .now_ns_fn = nowNs,
+        };
+    }
+};
+
+test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and macOS footprint" {
+    const gpa = std.testing.allocator;
+
+    // 1. copyTruncated: short/exact copies whole; overflow marks final byte with '~'.
+    {
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqualStrings("hello", qs.diag.copyTruncated(&buf, "hello"));
+        try std.testing.expectEqualStrings("12345678", qs.diag.copyTruncated(&buf, "12345678"));
+        try std.testing.expectEqualStrings("1234567~", qs.diag.copyTruncated(&buf, "1234567890"));
+    }
+
+    // 1b. CapturedStats.capture respects `Stats.size` guard for `spec_mode` (Mutant M5).
+    {
+        const short_stats: qe.Stats = .{
+            .size = @offsetOf(qe.Stats, "spec_mode"),
+            .rounds = 5,
+            .drafted = 10,
+            .accepted = 8,
+            .prefill_ns = 100,
+            .decode_ns = 200,
+            .spec_mode = qe.Str.of("dflash2"),
+        };
+        const cap = qs.diag.CapturedStats.capture(&short_stats);
+        try std.testing.expect(cap.present);
+        try std.testing.expectEqual(@as(u64, 5), cap.rounds);
+        try std.testing.expectEqual(@as(u64, 10), cap.drafted);
+        try std.testing.expectEqual(@as(u64, 8), cap.accepted);
+        try std.testing.expectEqualStrings("none", cap.specMode());
+    }
+
+    // 2. Known times + Stats -> exact six columns and all keys in request line,
+    //    AND deep copy through RequestBridge.sink().event(.finished) when engine mutates Stats right after callback.
+    {
+        var st_buf = [_]u8{ 's', 'p', 'e', 'c', 'u', 'l', 'a', 't', 'i', 'v', 'e' };
+        var raw_stats: qe.Stats = .{
+            .rounds = 42,
+            .drafted = 100,
+            .accepted = 47,
+            .prefill_ns = 123,
+            .decode_ns = 456,
+            .spec_mode = qe.Str.of(&st_buf),
+        };
+        var bridge = qs.RequestBridge.init(std.testing.io, null);
+        const s = bridge.sink();
+        const fin_ev: qe.Event = .{
+            .kind = .finished,
+            .reason = .length,
+            .prompt_tokens = 1000,
+            .stats = &raw_stats,
+        };
+        _ = s.event(s.ctx, 7, &fin_ev);
+        // Engine immediately overwrites its Stats struct & spec_mode bytes after callback returns.
+        @memset(&st_buf, 'X');
+        raw_stats.rounds = 9999;
+        raw_stats.drafted = 1;
+        raw_stats.accepted = 0;
+
+        const term = bridge.waitFinished();
+        try std.testing.expectEqualStrings("speculative", term.stats.specMode());
+        try std.testing.expectEqual(@as(u64, 42), term.stats.rounds);
+        try std.testing.expectEqual(@as(u64, 100), term.stats.drafted);
+        try std.testing.expectEqual(@as(u64, 47), term.stats.accepted);
+
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.diag.formatRequestLine(&aw.writer, .{
+            .id = 7,
+            .route = .chat,
+            .stream = true,
+            .prompt_tokens = term.prompt_tokens,
+            .cached_tokens = 0,
+            .completion_tokens = 11,
+            .finish = .length,
+            .t_start_ns = 1_000_000_000,
+            .t_first_ns = 3_000_000_000, // ttft_s = 2.00 -> prefill_tok_s = 500.0
+            .t_last_ns = 5_000_000_000, // decode = (11-1)/2.0 = 5.00, wall_s = 4.00
+            .t_end_ns = 5_500_000_000,
+            .stats = term.stats,
+            .peak_bytes = 123456789,
+        });
+        try std.testing.expectEqualStrings(
+            "qsrv: req id=7 route=chat stream=1 prompt_tokens=1000 cached_tokens=0 completion_tokens=11 finish=length ttft_s=2.00 prefill_tok_s=500.0 decode_tok_s=5.00 wall_s=4.00 spec_mode=speculative rounds=42 drafted=100 accepted=47 hit_pct=47.00 peak_bytes=123456789\n",
+            aw.written(),
+        );
+    }
+
+    // 3. Edge cases: drafted=0 / null stats -> hit_pct=-; 1 token -> decode_tok_s=-; cached_tokens>0 -> prefill_tok_s=-; peak_bytes=null -> -.
+    {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.diag.formatRequestLine(&aw.writer, .{
+            .id = 2,
+            .route = .completions,
+            .stream = false,
+            .prompt_tokens = 50,
+            .cached_tokens = 10,
+            .completion_tokens = 1,
+            .finish = .stop,
+            .t_start_ns = 0,
+            .t_first_ns = 500_000_000,
+            .t_last_ns = 500_000_000,
+            .t_end_ns = 600_000_000,
+            .stats = qs.diag.CapturedStats.capture(null),
+            .peak_bytes = null,
+        });
+        try std.testing.expectEqualStrings(
+            "qsrv: req id=2 route=completions stream=0 prompt_tokens=50 cached_tokens=10 completion_tokens=1 finish=stop ttft_s=0.50 prefill_tok_s=- decode_tok_s=- wall_s=0.50 spec_mode=none rounds=0 drafted=0 accepted=0 hit_pct=- peak_bytes=-\n",
+            aw.written(),
+        );
+    }
+
+    // 4. 40-byte spec_mode prints cut with '~' at byte 32.
+    {
+        const long_mode = "0123456789012345678901234567890123456789"; // 40 bytes
+        const raw_stats: qe.Stats = .{ .rounds = 1, .drafted = 0, .accepted = 0, .spec_mode = qe.Str.of(long_mode) };
+        const cap = qs.diag.CapturedStats.capture(&raw_stats);
+        try std.testing.expectEqual(@as(usize, 32), cap.specMode().len);
+        try std.testing.expectEqual(@as(u8, '~'), cap.specMode()[31]);
+        try std.testing.expectEqualStrings("0123456789012345678901234567890~", cap.specMode());
+    }
+
+    // 5. Startup report formatting, key=value sanitization (spaces in model_dir), & listening ready line.
+    {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.diag.formatStartupReport(&aw.writer, .{
+            .engine = "/path/libengine.dylib",
+            .sha256_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            .abi_version = 1,
+            .name = "demo",
+            .version = "1.0",
+            .model_dir = "/models/my demo",
+            .context_window = 32768,
+            .max_concurrent = 4,
+            .caps = .{ .drafts = true, .logprobs = true },
+            .load_s = 1.25,
+            .footprint_bytes = 4096,
+            .engine_says = "loaded\tok\nnext",
+        });
+        try qs.diag.formatListeningLine(&aw.writer, "127.0.0.1", 8080);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start engine=/path/libengine.dylib sha256=0123456789abcdef") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start model=/models/my_demo context=32768 max_concurrent=4 caps=logprobs,drafts\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start load_s=1.25 footprint_bytes=4096\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start engine_says=loaded ok next\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: start listening=127.0.0.1:8080\n") != null);
+    }
+
+    // 6. macOS footprint reader returns live non-zero current & lifetime peak bytes.
+    if (builtin.os.tag == .macos) {
+        const fp = qs.diag.readFootprint();
+        try std.testing.expect(fp.current_bytes != null and fp.current_bytes.? > 0);
+        try std.testing.expect(fp.peak_bytes != null and fp.peak_bytes.? >= fp.current_bytes.?);
+    }
+}
+
+test "diag: 600-byte open refusal prints whole, 5000-byte refusal prints cut with '~', and D7 open-only info logs" {
+    const gpa = std.testing.allocator;
+
+    const LogCapture = struct {
+        var open_info_seen: std.atomic.Value(u32) = .init(0);
+        var post_info_seen: std.atomic.Value(u32) = .init(0);
+        var post_warn_seen: std.atomic.Value(u32) = .init(0);
+        var saved_host: ?*const qe.Host = null;
+        var refuse_msg: []const u8 = "";
+
+        fn logCb(level: u8, msg: []const u8) void {
+            if (level < 2 and std.mem.eql(u8, msg, "during-open-info")) {
+                _ = open_info_seen.fetchAdd(1, .monotonic);
+            } else if (level < 2 and std.mem.eql(u8, msg, "after-open-info")) {
+                _ = post_info_seen.fetchAdd(1, .monotonic);
+            } else if (level >= 2 and std.mem.eql(u8, msg, "after-open-warn")) {
+                _ = post_warn_seen.fetchAdd(1, .monotonic);
+            }
+        }
+
+        fn openRefuse(o: *const qe.Open, _: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
+            o.host.log(o.host.ctx, 1, qe.Str.of("during-open-info"));
+            out.* = .{ .code = .failed, .why = qe.Str.of(refuse_msg) };
+            return null;
+        }
+
+        fn openOk(o: *const qe.Open, info: *qe.Info, out: *qe.Verdict) callconv(.c) ?*anyopaque {
+            saved_host = o.host;
+            o.host.log(o.host.ctx, 1, qe.Str.of("during-open-info"));
+            info.* = .{
+                .name = qe.Str.of("log-test"),
+                .version = qe.Str.of("1.0"),
+                .caps = .{},
+                .threading = .own_thread,
+                .context_window = 128,
+                .max_concurrent = 1,
+                .embedding_dims = 0,
+                .eos = .{},
+                .startup = qe.Str.of(""),
+                .vocab_size = 16,
+            };
+            out.* = qe.Verdict.ok;
+            return @ptrCast(&saved_host);
+        }
+    };
+
+    // 1. 600-byte refusal preserved whole (larger than old 512B cap).
+    const msg600 = try gpa.alloc(u8, 600);
+    defer gpa.free(msg600);
+    @memset(msg600, 'A');
+    LogCapture.refuse_msg = msg600;
+    var tbl_refuse = fake_engine_table;
+    tbl_refuse.open = LogCapture.openRefuse;
+    var v600: qe.Verdict = .{};
+    try std.testing.expectError(error.EngineOpenFailed, qs.EngineHost.open(gpa, &tbl_refuse, .{ .model_dir = "m", .log_fn = LogCapture.logCb }, 0, &v600));
+    try std.testing.expectEqualStrings(msg600, qe.items(u8, v600.why));
+
+    // 2. 5000-byte refusal cut at 4096 bytes with trailing '~'.
+    const msg5000 = try gpa.alloc(u8, 5000);
+    defer gpa.free(msg5000);
+    @memset(msg5000, 'B');
+    LogCapture.refuse_msg = msg5000;
+    var v5000: qe.Verdict = .{};
+    try std.testing.expectError(error.EngineOpenFailed, qs.EngineHost.open(gpa, &tbl_refuse, .{ .model_dir = "m", .log_fn = LogCapture.logCb }, 0, &v5000));
+    const why5000 = qe.items(u8, v5000.why);
+    try std.testing.expectEqual(@as(usize, qs.engine_host.MAX_OPEN_WHY_BYTES), why5000.len);
+    try std.testing.expectEqual(@as(u8, '~'), why5000[why5000.len - 1]);
+
+    // 3. D7: info log forwarded during open, suppressed after open; warn still forwarded after open.
+    LogCapture.open_info_seen.store(0, .monotonic);
+    LogCapture.post_info_seen.store(0, .monotonic);
+    LogCapture.post_warn_seen.store(0, .monotonic);
+    var tbl_ok = fake_engine_table;
+    tbl_ok.open = LogCapture.openOk;
+    var host = try qs.EngineHost.open(gpa, &tbl_ok, .{ .model_dir = "m", .log_fn = LogCapture.logCb }, 0, null);
+    defer host.close();
+    const hcb = LogCapture.saved_host.?;
+    hcb.log(hcb.ctx, 1, qe.Str.of("after-open-info"));
+    hcb.log(hcb.ctx, 2, qe.Str.of("after-open-warn"));
+    try std.testing.expectEqual(@as(u32, 1), LogCapture.open_info_seen.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), LogCapture.post_info_seen.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), LogCapture.post_warn_seen.load(.monotonic));
+}
+
+test "diag: HTTP request lines for stop, failed, overflow, disconnected, pre-submit refusal (no line), Stats overwrite, and concurrent writes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .normal,
+        .context_window = 128,
+        .vocab_size = 512,
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "diag-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizer();
+    defer tok.deinit();
+
+    var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+    defer log_buf.deinit();
+    var diag_sink = log_buf.sink();
+
+    const fixed_fp = struct {
+        fn read(_: ?*anyopaque) qs.diag.Footprint {
+            return .{ .current_bytes = 1024, .peak_bytes = 2048 };
+        }
+    };
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_footprint = .{ .read_fn = fixed_fp.read },
+        .diag_sink = &diag_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const readLogsLocked = struct {
+        fn snapshot(a: Allocator, io_arg: std.Io, sink_ptr: *qs.diag.LogSink, lb: *CaptureLogBuf) ![]u8 {
+            sink_ptr.mu.lockUncancelable(io_arg);
+            defer sink_ptr.mu.unlock(io_arg);
+            return a.dupe(u8, lb.buf.items);
+        }
+        fn clear(io_arg: std.Io, sink_ptr: *qs.diag.LogSink, lb: *CaptureLogBuf) void {
+            sink_ptr.mu.lockUncancelable(io_arg);
+            defer sink_ptr.mu.unlock(io_arg);
+            lb.buf.clearRetainingCapacity();
+        }
+        fn waitLine(io_arg: std.Io, sink_ptr: *qs.diag.LogSink, lb: *CaptureLogBuf, want_lines: usize) void {
+            var tries: usize = 0;
+            while (tries < 200) : (tries += 1) {
+                sink_ptr.mu.lockUncancelable(io_arg);
+                const count = std.mem.count(u8, lb.buf.items, "\n");
+                sink_ptr.mu.unlock(io_arg);
+                if (count >= want_lines) return;
+                io_arg.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            }
+        }
+    };
+
+    // 1. Request refused before submit (bad model) writes NO line.
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"wrong\",\"prompt\":\"hi\"}", null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 404), r.status);
+        const snap = try readLogsLocked.snapshot(gpa, io, &diag_sink, &log_buf);
+        defer gpa.free(snap);
+        try std.testing.expectEqual(@as(usize, 0), snap.len);
+    }
+
+    // 2. Stop-sequence cancel writes one line with finish=stop.
+    fake.mode = .stop_seq;
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"diag-model\",\"prompt\":\"hi\",\"stop\":[\"END\"]}", null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        readLogsLocked.waitLine(io, &diag_sink, &log_buf, 1);
+        const snap = try readLogsLocked.snapshot(gpa, io, &diag_sink, &log_buf);
+        defer gpa.free(snap);
+        try std.testing.expect(std.mem.indexOf(u8, snap, "finish=stop") != null);
+        try std.testing.expect(std.mem.indexOf(u8, snap, "peak_bytes=2048") != null);
+    }
+
+    // 3. Midstream failure writes one line with finish=failed.
+    readLogsLocked.clear(io, &diag_sink, &log_buf);
+    fake.mode = .fail_midstream;
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"diag-model\",\"prompt\":\"hi\"}", null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 500), r.status);
+        readLogsLocked.waitLine(io, &diag_sink, &log_buf, 1);
+        const snap = try readLogsLocked.snapshot(gpa, io, &diag_sink, &log_buf);
+        defer gpa.free(snap);
+        try std.testing.expect(std.mem.indexOf(u8, snap, "finish=failed") != null);
+    }
+
+    // 4. Ring overflow writes one line with finish=overflow.
+    readLogsLocked.clear(io, &diag_sink, &log_buf);
+    fake.mode = .overflow_burst;
+    {
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"diag-model\",\"prompt\":\"hi\"}", null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 500), r.status);
+        readLogsLocked.waitLine(io, &diag_sink, &log_buf, 1);
+        const snap = try readLogsLocked.snapshot(gpa, io, &diag_sink, &log_buf);
+        defer gpa.free(snap);
+        try std.testing.expect(std.mem.indexOf(u8, snap, "finish=overflow") != null);
+    }
+
+    // 5. Client disconnect mid-SSE writes one line with finish=disconnected.
+    readLogsLocked.clear(io, &diag_sink, &log_buf);
+    fake.mode = .slow_stream;
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .loopback(port) };
+        const st = try addr.connect(io, .{ .mode = .stream });
+        var wbuf: [512]u8 = undefined;
+        var sw = st.writer(io, &wbuf);
+        const req_body = "{\"model\":\"diag-model\",\"prompt\":\"hi\",\"stream\":true}";
+        try sw.interface.print(
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ port, req_body.len, req_body },
+        );
+        try sw.interface.flush();
+        var rbuf: [512]u8 = undefined;
+        var sr = st.reader(io, &rbuf);
+        var chunk: [128]u8 = undefined;
+        var iov = [_][]u8{&chunk};
+        _ = sr.interface.readVec(&iov) catch {};
+        st.close(io);
+        readLogsLocked.waitLine(io, &diag_sink, &log_buf, 1);
+        const snap = try readLogsLocked.snapshot(gpa, io, &diag_sink, &log_buf);
+        defer gpa.free(snap);
+        try std.testing.expect(std.mem.indexOf(u8, snap, "finish=disconnected") != null);
+    }
+
+    // 6. Two concurrent requests write two whole non-interleaved lines.
+    readLogsLocked.clear(io, &diag_sink, &log_buf);
+    fake.mode = .normal;
+    {
+        const Worker = struct {
+            gpa: Allocator,
+            io: std.Io,
+            port: u16,
+            ok: std.atomic.Value(bool) = .init(false),
+            fn run(self: *@This()) void {
+                var r = sendRawHttp(self.gpa, self.io, self.port, "POST", "/v1/completions", "{\"model\":\"diag-model\",\"prompt\":\"hi\"}", null) catch return;
+                defer r.deinit(self.gpa);
+                if (r.status == 200) self.ok.store(true, .release);
+            }
+        };
+        var w1: Worker = .{ .gpa = gpa, .io = io, .port = port };
+        var w2: Worker = .{ .gpa = gpa, .io = io, .port = port };
+        const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
+        const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
+        t1.join();
+        t2.join();
+        try std.testing.expect(w1.ok.load(.acquire));
+        try std.testing.expect(w2.ok.load(.acquire));
+
+        readLogsLocked.waitLine(io, &diag_sink, &log_buf, 2);
+        const snap = try readLogsLocked.snapshot(gpa, io, &diag_sink, &log_buf);
+        defer gpa.free(snap);
+
+        var line_count: usize = 0;
+        var lit = std.mem.splitScalar(u8, snap, '\n');
+        while (lit.next()) |ln| {
+            if (ln.len == 0) continue;
+            try std.testing.expect(std.mem.startsWith(u8, ln, "qsrv: req "));
+            try std.testing.expect(std.mem.indexOf(u8, ln, "peak_bytes=2048") != null);
+            line_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), line_count);
+    }
+}
+
+test "diag: HTTP StepClock verifies exact ttft_s/prefill_tok_s/decode_tok_s/wall_s on non-stream and streamed completion" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .normal,
+        .context_window = 128,
+        .vocab_size = 512,
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "clock-model",
+    }, 1700000000, null);
+    defer host.close();
+    var tok = makeMockTokenizer();
+    defer tok.deinit();
+
+    var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+    defer log_buf.deinit();
+    var diag_sink = log_buf.sink();
+
+    // Ticks per request (4 emitted tokens in `.normal` mode):
+    // 0: t_start=1.0s, 1: tok1=3.0s (ttft=2.00s, prefill=10/2.0=5.0),
+    // 2: tok2=4.0s, 3: tok3=5.0s, 4: tok4=6.0s (decode=(4-1)/3.0=1.00, wall=5.00s),
+    // 5: t_end=6.5s.
+    const ticks = [_]i128{
+        1_000_000_000,
+        3_000_000_000,
+        4_000_000_000,
+        5_000_000_000,
+        6_000_000_000,
+        6_500_000_000,
+    };
+    var step_clock: StepClock = .{ .times = &ticks };
+
+    const fixed_fp = struct {
+        fn read(_: ?*anyopaque) qs.diag.Footprint {
+            return .{ .current_bytes = 2048, .peak_bytes = 4096 };
+        }
+    };
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .diag_clock = step_clock.clock(),
+        .diag_footprint = .{ .read_fn = fixed_fp.read },
+        .diag_sink = &diag_sink,
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const waitAndRead = struct {
+        fn run(a: Allocator, io_arg: std.Io, sink_ptr: *qs.diag.LogSink, lb: *CaptureLogBuf) ![]u8 {
+            var tries: usize = 0;
+            while (tries < 200) : (tries += 1) {
+                sink_ptr.mu.lockUncancelable(io_arg);
+                const has_nl = std.mem.indexOfScalar(u8, lb.buf.items, '\n') != null;
+                if (has_nl) {
+                    const out = try a.dupe(u8, lb.buf.items);
+                    lb.buf.clearRetainingCapacity();
+                    sink_ptr.mu.unlock(io_arg);
+                    return out;
+                }
+                sink_ptr.mu.unlock(io_arg);
+                io_arg.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            }
+            return a.dupe(u8, "");
+        }
+    };
+
+    // 1. Non-streaming completion: exact timing columns + finish=stop.
+    {
+        var r = try sendRawHttp(
+            gpa,
+            io,
+            port,
+            "POST",
+            "/v1/completions",
+            "{\"model\":\"clock-model\",\"prompt\":\"abcdefghij\",\"stream\":false}",
+            null,
+        );
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const line = try waitAndRead.run(gpa, io, &diag_sink, &log_buf);
+        defer gpa.free(line);
+        try std.testing.expect(std.mem.indexOf(u8, line, "route=completions stream=0 prompt_tokens=10 cached_tokens=0 completion_tokens=4 finish=stop ttft_s=2.00 prefill_tok_s=5.0 decode_tok_s=1.00 wall_s=5.00") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "peak_bytes=4096") != null);
+    }
+
+    // 2. Streaming completion to completion (kills Mutant M7): exact timing columns + finish=stop.
+    step_clock.idx.store(0, .monotonic);
+    {
+        var r = try sendRawHttp(
+            gpa,
+            io,
+            port,
+            "POST",
+            "/v1/completions",
+            "{\"model\":\"clock-model\",\"prompt\":\"abcdefghij\",\"stream\":true}",
+            null,
+        );
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const line = try waitAndRead.run(gpa, io, &diag_sink, &log_buf);
+        defer gpa.free(line);
+        try std.testing.expect(std.mem.indexOf(u8, line, "route=completions stream=1 prompt_tokens=10 cached_tokens=0 completion_tokens=4 finish=stop ttft_s=2.00 prefill_tok_s=5.0 decode_tok_s=1.00 wall_s=5.00") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "peak_bytes=4096") != null);
+    }
+}
+
+test "diag: server-side decode errors log finish=failed (never disconnected) for both streamed and non-streamed requests" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .mode = .normal,
+        .context_window = 128,
+        .vocab_size = 512,
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "err-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    const waitAndRead = struct {
+        fn run(a: Allocator, io_arg: std.Io, sink_ptr: *qs.diag.LogSink, lb: *CaptureLogBuf) ![]u8 {
+            var tries: usize = 0;
+            while (tries < 200) : (tries += 1) {
+                sink_ptr.mu.lockUncancelable(io_arg);
+                const has_nl = std.mem.indexOfScalar(u8, lb.buf.items, '\n') != null;
+                if (has_nl) {
+                    const out = try a.dupe(u8, lb.buf.items);
+                    lb.buf.clearRetainingCapacity();
+                    sink_ptr.mu.unlock(io_arg);
+                    return out;
+                }
+                sink_ptr.mu.unlock(io_arg);
+                io_arg.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            }
+            return a.dupe(u8, "");
+        }
+    };
+
+    // 1. Streamed request whose token decode step fails must log finish=failed (NOT disconnected).
+    {
+        const failStep = struct {
+            fn step(_: ?*anyopaque, _: u32) qs.TokenizerError!?[]const u8 {
+                return error.DecodeFailed;
+            }
+        };
+        var tok = qs.Tokenizer.initMock(.{
+            .encode_fn = mockEncode,
+            .token_bytes_fn = mockTokenBytes,
+            .decode_step_fn = failStep.step,
+        });
+        defer tok.deinit();
+
+        var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+        defer log_buf.deinit();
+        var diag_sink = log_buf.sink();
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .diag_sink = &diag_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        var r = sendRawHttp(
+            gpa,
+            io,
+            port,
+            "POST",
+            "/v1/completions",
+            "{\"model\":\"err-model\",\"prompt\":\"hi\",\"stream\":true}",
+            null,
+        ) catch null;
+        if (r) |*resp| resp.deinit(gpa);
+
+        const line = try waitAndRead.run(gpa, io, &diag_sink, &log_buf);
+        defer gpa.free(line);
+        try std.testing.expect(std.mem.indexOf(u8, line, "stream=1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "finish=failed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "finish=disconnected") == null);
+    }
+
+    // 2. Non-streamed request whose decode stream init fails must return 500 and log finish=failed.
+    {
+        var tok = qs.Tokenizer.initMock(.{
+            .encode_fn = mockEncode,
+            .token_bytes_fn = mockTokenBytes,
+            .new_decode_stream_err = error.DecodeFailed,
+        });
+        defer tok.deinit();
+
+        var log_buf: CaptureLogBuf = .{ .gpa = gpa };
+        defer log_buf.deinit();
+        var diag_sink = log_buf.sink();
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .diag_sink = &diag_sink,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        var r = try sendRawHttp(
+            gpa,
+            io,
+            port,
+            "POST",
+            "/v1/completions",
+            "{\"model\":\"err-model\",\"prompt\":\"hi\",\"stream\":false}",
+            null,
+        );
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 500), r.status);
+
+        const line = try waitAndRead.run(gpa, io, &diag_sink, &log_buf);
+        defer gpa.free(line);
+        try std.testing.expect(std.mem.indexOf(u8, line, "stream=0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "finish=failed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "finish=disconnected") == null);
+    }
 }

@@ -250,6 +250,9 @@ pub const Stats = extern struct {
 
 /// Per request: at most one `prefilled`, then zero or more `tokens`, then exactly one `finished`.
 /// A request that ends before prefill finishes (cancelled/failed) receives `finished` alone.
+/// Lifetime: `Event` and all pointers inside it — including `stats` and any `Str` slices on
+/// `Stats` (`spec_mode`, `telemetry_json`) — are valid ONLY for the duration of the `Sink.event`
+/// callback and must be deep-copied if retained after the callback returns.
 pub const Event = extern struct {
     size: u32 = @sizeOf(Event),
     kind: EventKind,
