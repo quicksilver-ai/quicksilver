@@ -46,6 +46,13 @@ fake_inc_dir="$fake_tc_root/usr/metal/current/lib/clang/32023/include"
 fake_sdk="$fake_dev/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
 state="$TMP/state"
 mkdir -p "$fake_dev/usr/bin" "$fake_shim_bin" "$fake_inst_dir" "$fake_inc_dir/metal" "$fake_sdk" "$state"
+# Host tools that `zig build precompile-metallibs` compiles first (qs-fusion-gen, #851) link system frameworks found
+# through `xcrun --show-sdk-path`, which returns this fake SDK. Give it the real SDK's frameworks, libraries and settings so those
+# host links work. The toolchain identity under test still comes only from the fake files and state above.
+real_sdk="$(xcrun --sdk macosx --show-sdk-path)"
+ln -s "$real_sdk/System" "$fake_sdk/System"
+ln -s "$real_sdk/usr" "$fake_sdk/usr"
+ln -s "$real_sdk/SDKSettings.json" "$fake_sdk/SDKSettings.json"
 
 printf '32023.921\n' > "$state/admitted_ver"
 printf '6\n' > "$state/patch_ver"
@@ -65,10 +72,11 @@ exit 99
 SH
 chmod 755 "$poison_bin/xcrun"
 
+# The fake xcrun answers both spellings: qs-aot asks "-sdk macosx", Zig asks "--sdk macosx --show-sdk-path" for host links.
 cat > "$fake_dev/usr/bin/xcrun" <<SH
 #!/bin/sh
 STATE="$state"
-if [ "\$1" = "-sdk" ] && [ "\$2" = "macosx" ]; then
+if { [ "\$1" = "-sdk" ] || [ "\$1" = "--sdk" ]; } && [ "\$2" = "macosx" ]; then
   case "\$3" in
     --find|-f)
       case "\$4" in
