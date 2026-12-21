@@ -377,6 +377,10 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }));
+    } else if (std.mem.eql(u8, case, "link_object_static_path")) {
+        main_mod.addObjectFile(qs_dep.?.path("src/c/qs_metal.m"));
+    } else if (std.mem.eql(u8, case, "link_object_assembly_file")) {
+        main_mod.addAssemblyFile(qs_dep.?.path("src/c/qs_metal.m"));
     }
 
     const obj = b.addObject(.{
@@ -501,9 +505,13 @@ run_case "RED matrix (precompile=false catches branch-only duplicate)" fail "MG-
   -Dcase=precompile_false_only -Dquicksilver=true -Dprecompile-metal=false
 run_case "RED INCOMPLETE: unresolvable LazyPath fails closed" fail "INCOMPLETE:" \
   -Dcase=incomplete_missing_path
+run_case "RED INCOMPLETE: consumer LinkObject static_path (addObjectFile) fails closed" fail "INCOMPLETE:" \
+  -Dcase=link_object_static_path
+run_case "RED INCOMPLETE: consumer LinkObject assembly_file (addAssemblyFile) fails closed" fail "INCOMPLETE:" \
+  -Dcase=link_object_assembly_file
 run_case "RED hijack override: -Dturbonax=<quicksilver-root>" fail "MG-1:" \
   -Dcase=clean_qs_on "-Dturbonax=$ROOT_REAL"
 run_case "RED undeclared override: override_dep_roots bogus dep" fail "MG-1:" \
   -Dcase=undeclared_override "-Dsecond-qs=$SECOND_QS"
 
-echo "PASS MG-1 resolved-graph suite: all 29 cases verified (5 FP/controls + 24 red fixtures)"
+echo "PASS MG-1 resolved-graph suite: all 31 cases verified (5 FP/controls + 26 red fixtures)"
