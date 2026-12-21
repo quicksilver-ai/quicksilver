@@ -22,16 +22,16 @@ const Allocator = std.mem.Allocator;
 pub const MAX_SPEC_MODE_BYTES: usize = 32;
 pub const MAX_ENGINE_HASH_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
-/// Copy `src` into `dst`. When `src.len > dst.len`, copies `dst.len - 1` bytes and sets
-/// the final byte to `'~'` to mark truncation.
+/// Copy `src` into `dst` using overlap-safe `@memmove` (handles exact and partial aliasing, #918).
+/// When `src.len > dst.len`, copies `dst.len - 1` bytes and sets the final byte to `'~'`.
 pub fn copyTruncated(dst: []u8, src: []const u8) []const u8 {
     if (dst.len == 0) return dst[0..0];
     if (src.len <= dst.len) {
-        if (dst.ptr != src.ptr) @memcpy(dst[0..src.len], src);
+        if (src.len > 0) @memmove(dst[0..src.len], src);
         return dst[0..src.len];
     }
     const prefix = dst.len - 1;
-    if (prefix > 0 and dst.ptr != src.ptr) @memcpy(dst[0..prefix], src[0..prefix]);
+    if (prefix > 0) @memmove(dst[0..prefix], src[0..prefix]);
     dst[prefix] = '~';
     return dst;
 }

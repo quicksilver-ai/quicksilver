@@ -27,13 +27,22 @@ pub fn copyVerdictWhyToHost(v: *qe.Verdict) void {
     v.why = qe.Str.of(kept);
 }
 
-test "copyVerdictWhyToHost is idempotent on aliased thread-local slice (#918)" {
+test "copyVerdictWhyToHost is idempotent on exact and partial aliased thread-local slices (#918)" {
     var v = qe.Verdict.refuse(.failed, "plugin-reason");
     copyVerdictWhyToHost(&v);
     try std.testing.expectEqualStrings("plugin-reason", qe.items(u8, v.why));
-    // Second call where `v.why` already points into `g_last_open_why_buf` must not alias-panic.
+    // Exact alias into `g_last_open_why_buf` must not alias-panic.
     copyVerdictWhyToHost(&v);
     try std.testing.expectEqualStrings("plugin-reason", qe.items(u8, v.why));
+    // Partial overlap (`v.why = stored[1..]` and `[3..]`) must copy safely without alias-panic.
+    const stored = qe.items(u8, v.why);
+    v.why = qe.Str.of(stored[1..]);
+    copyVerdictWhyToHost(&v);
+    try std.testing.expectEqualStrings("lugin-reason", qe.items(u8, v.why));
+    const stored2 = qe.items(u8, v.why);
+    v.why = qe.Str.of(stored2[3..]);
+    copyVerdictWhyToHost(&v);
+    try std.testing.expectEqualStrings("in-reason", qe.items(u8, v.why));
 }
 
 pub const OpenError = error{

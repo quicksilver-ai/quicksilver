@@ -2575,12 +2575,25 @@ const StepClock = struct {
 test "diag: columns math, edge cases (-), copyTruncated (~), startup report, and macOS footprint" {
     const gpa = std.testing.allocator;
 
-    // 1. copyTruncated: short/exact copies whole; overflow marks final byte with '~'.
+    // 1. copyTruncated: short/exact copies whole; overflow marks final byte with '~';
+    //    partial overlaps in both directions copy safely via `@memmove` (#918).
     {
         var buf: [8]u8 = undefined;
         try std.testing.expectEqualStrings("hello", qs.diag.copyTruncated(&buf, "hello"));
         try std.testing.expectEqualStrings("12345678", qs.diag.copyTruncated(&buf, "12345678"));
         try std.testing.expectEqualStrings("1234567~", qs.diag.copyTruncated(&buf, "1234567890"));
+
+        // Forward partial overlap (`dst < src`): src = buf[1..6] -> dst = buf[0..8].
+        @memcpy(buf[0..8], "abcdefgh");
+        try std.testing.expectEqualStrings("bcdef", qs.diag.copyTruncated(&buf, buf[1..6]));
+
+        // Backward partial overlap (`dst > src`): src = buf[0..5] -> dst = buf[1..8].
+        @memcpy(buf[0..8], "abcdefgh");
+        try std.testing.expectEqualStrings("abcde", qs.diag.copyTruncated(buf[1..8], buf[0..5]));
+
+        // Partial overlap + truncation (`src.len > dst.len`).
+        @memcpy(buf[0..8], "abcdefgh");
+        try std.testing.expectEqualStrings("bcd~", qs.diag.copyTruncated(buf[0..4], buf[1..7]));
     }
 
     // 1b. CapturedStats.capture respects `Stats.size` guard for `spec_mode` (Mutant M5).
