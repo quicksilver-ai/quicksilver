@@ -399,6 +399,7 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .scan,
         .name = "scan",
+        .flags = &TARGET_FLAGS,
         .positionals = .{ .names = &.{"[path...]"}, .min = 0, .max = null },
         .passthrough = .double_dash_positionals,
         .summary = "Paranoid static supply-chain security + license scan (default: .quickpack)",
@@ -406,26 +407,26 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .licenses,
         .name = "licenses",
-        .flags = &.{
+        .flags = &(TARGET_FLAGS ++ [_]Flag{
             .{ .name = "--write-notices", .value = .optional_eq_only, .value_hint = "path" },
-        },
-        .summary = "Audit SPDX licenses & attribution across all installed packages",
+        }),
+        .summary = "Audit SPDX licenses & attribution across installed packages for the target section",
     },
     .{
         .id = .notices,
         .name = "notices",
-        .flags = &.{
+        .flags = &(TARGET_FLAGS ++ [_]Flag{
             .{ .name = "--write", .value = .optional_eq_only, .value_hint = "path" },
-        },
-        .summary = "Generate deterministic THIRD_PARTY_NOTICES.md attribution bundle",
+        }),
+        .summary = "Generate deterministic THIRD_PARTY_NOTICES.md attribution bundle for the target section",
     },
     .{
         .id = .publish,
         .name = "publish",
-        .flags = &.{
+        .flags = &(TARGET_FLAGS ++ [_]Flag{
             .{ .name = "--check", .value = .none },
             .{ .name = "--apply", .value = .none },
-        },
+        }),
         .conflicts = &.{.{ "--check", "--apply" }},
         .summary = "ODB-validate (or locally tag) all publishable packages at worktree HEAD",
     },

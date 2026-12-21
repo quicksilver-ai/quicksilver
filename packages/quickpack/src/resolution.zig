@@ -2,7 +2,6 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const activation = @import("activation.zig");
-const quickdevice = @import("quickdevice");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
@@ -71,53 +70,26 @@ pub const FingerprintMatch = struct {
 };
 
 /// Shared resolution-fingerprint owner called by `install --frozen`, `verify`, and `run`,
-/// resolving the current machine's Lock v4 section and validating its `"qpk-resolution-v4"`
-/// fingerprint against `m`, `section.key`, build mode, adapter digests, and `section.entries`.
+/// selecting the Lock v4 section for `triple` (`backend/os/arch`) without touching `.quickpack/`
+/// and validating its `"qpk-resolution-v4"` fingerprint (#953).
 pub fn checkFingerprint(
     lf: *const manifest.Lockfile,
     m: *manifest.Manifest,
-    endpoint: []const u8,
-    profile: *const quickdevice.DeviceProfile,
+    triple: manifest.TargetTriple,
     fixed_builds: ?bool,
     command: []const u8,
 ) !FingerprintMatch {
     const a = lf.allocator;
     try lock_reader.requireCurrentVersion(lf, command, manifest.LOCK_FILE);
-    var st_opt = store.Store.openOptional(a, ".", .live) catch |err| {
-        if (err == error.PathEscape) {
-            std.debug.print("{s}: FAIL {s}: store path is a symlink or wrong type\n", .{ command, manifest.STORE_DIR });
-        }
-        return err;
-    };
-    defer if (st_opt) |*s| s.close();
-    const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
 
-    const sec = (lf.resolveActiveSection(a, m, st_ptr, endpoint, profile) catch |err| {
-        if (err == error.PathEscape) {
-            if (st_ptr) |st| {
-                outer: for (lf.sections.items) |*s| {
-                    for (s.entries.items) |*e| {
-                        var pkg = st.openPackage(e.kind, e.name) catch |perr| {
-                            if (perr == error.PathEscape) {
-                                std.debug.print("{s}: FAIL {s}: package folder is a symlink or wrong type\n", .{ command, e.name });
-                                break :outer;
-                            }
-                            continue;
-                        };
-                        pkg.close();
-                    }
-                }
-            }
-        }
-        return err;
-    }) orelse {
-        std.debug.print("{s}: FAIL resolution drift (no lockfile section for endpoint={s}, os={s}, arch={s})\n", .{
+    const sec = lf.sectionFor(triple) orelse {
+        std.debug.print("{s}: no lock section for {s}/{s}/{s}; run `qpk lock`\n", .{
             command,
-            endpoint,
-            manifest.profileOsName(profile),
-            manifest.profileArchName(profile),
+            triple.backend,
+            triple.os,
+            triple.arch,
         });
-        return error.ResolutionDrift;
+        return error.NoSectionForBackend;
     };
     if (sec.resolution == null) {
         std.debug.print("{s}: lock section '{s}' has an incomplete resolution (partial install); run a full qpk install to complete it\n", .{ command, sec.key });
@@ -139,7 +111,7 @@ pub fn checkFingerprint(
     std.debug.print("{s}: FAIL resolution drift for section '{s}' (endpoint={s})\n", .{
         command,
         sec.key,
-        endpoint,
+        triple.backend,
     });
     return error.ResolutionDrift;
 }
@@ -175,14 +147,13 @@ pub const Replay = enum { warm, stage };
 /// Only absence permits a cold install. Check every remaining object and patch
 /// in `sec` before allowing the caller to stage anything, even after the first miss.
 /// On a warm replay, read each installed package manifest from the store and
-/// verify every transitive edge (including `target:` filters) by `bindEdge` rule 2.
+/// verify every transitive edge by `bindEdge` rule 2.
 pub fn preflight(
     io: std.Io,
     lf: *const manifest.Lockfile,
     sec: *const manifest.LockSection,
     m: *const manifest.Manifest,
-    endpoint: []const u8,
-    profile: *const quickdevice.DeviceProfile,
+    triple: manifest.TargetTriple,
     expected: [64]u8,
     offline: bool,
 ) !Replay {
@@ -204,7 +175,7 @@ pub fn preflight(
     const root_from = try manifest.formatRootFromAlloc(a, m.name);
     defer a.free(root_from);
     for (m.deps.items) |*dep| {
-        if (!dep.matchesDevice(endpoint, profile)) continue;
+        if (!dep.matchesEndpoint(triple.backend)) continue;
         const entry = sec.findEntry(dep.name) orelse return error.IncompleteLockfile;
         if (entry.kind != dep.kind or entry.source != dep.source or !entry.hasRequester(root_from))
             return error.ResolutionDrift;
@@ -255,10 +226,8 @@ pub fn preflight(
     }
 
     // Warm replay: verify every transitive edge declared by each installed package manifest
-    // via rule 2 (`bindEdgeReplay`), with zero network access, AND verify matched target set.
+    // via rule 2 (`bindEdgeReplay`), with zero network access.
     if (replay == .warm) {
-        var observed_targets = try manifest.collectDirectMatchedTargetsAlloc(a, m, endpoint, profile);
-        defer observed_targets.deinit(a);
         if (st_opt) |*st| {
             for (sec.entries.items) |*e| {
                 var pkg = st.openPackage(e.kind, e.name) catch return error.StoreMiss;
@@ -270,12 +239,9 @@ pub fn preflight(
                 defer if (child_m_opt) |*cm| cm.deinit();
                 if (child_m_opt) |*child_m| {
                     for (child_m.deps.items) |*child_dep| {
-                        if (!child_dep.matchesDevice(endpoint, profile)) continue;
+                        if (!child_dep.matchesEndpoint(triple.backend)) continue;
                         const base_id = try manifest.baseIdentitySha256(a, child_dep);
                         defer a.free(base_id);
-                        if (child_dep.target != null) {
-                            try manifest.appendUniqueMatchedTarget(a, &observed_targets.matched_targets, child_dep.kind, child_dep.name, base_id);
-                        }
                         var bound = try fetcher.bindEdgeReplay(a, &sec_view, child_dep, base_id, e.name);
                         defer bound.deinit(a);
                         const want_key = manifest.slotKeyDigest(base_id, bound.commit);
@@ -295,15 +261,6 @@ pub fn preflight(
                 }
             }
         }
-        const observed_key = try manifest.formatSectionKeyAlloc(
-            a,
-            sec.backend,
-            sec.os,
-            sec.arch,
-            observed_targets.matched_targets.items,
-        );
-        defer a.free(observed_key);
-        if (!std.mem.eql(u8, observed_key, sec.key)) return error.ResolutionDrift;
     }
     return replay;
 }

@@ -14,10 +14,12 @@ pub const Error = error{
     LockfileUnreadable,
     LockfileMalformed,
     LegacyLockfile,
+    LockFromEarlierQpk,
 };
 
 pub const MissingPolicy = enum { empty, refuse };
 pub const LegacyPolicy = enum { allow, refuse };
+pub const EarlierV4Policy = enum { refuse, rewrite };
 
 pub const Policy = struct {
     command: []const u8,
@@ -25,6 +27,10 @@ pub const Policy = struct {
     missing_hint: []const u8 = "",
     /// Policy for legacy v1/v2/v3 lockfiles (`lf.isLegacy()`).
     legacy_v1: LegacyPolicy,
+    /// Policy for earlier per-device v4 lockfiles (`error.LockFromEarlierQpk`, #953 R1).
+    earlier_v4: EarlierV4Policy = .refuse,
+    /// Optional custom diagnostic when `earlier_v4 == .refuse` rejects a lockfile.
+    earlier_v4_message: ?[]const u8 = null,
 };
 
 pub const Read = struct {
@@ -72,30 +78,60 @@ pub const Command = enum {
     rollback,
 };
 
-/// Single policy table declaring each command's missing-lock policy (D2) and
-/// legacy v1/v2/v3 lockfile policy (D1).
+/// Single policy table declaring each command's missing-lock policy (D2),
+/// legacy v1/v2/v3 lockfile policy (D1), and earlier per-device v4 policy (#953 R1).
 pub fn policyFor(cmd: Command) Policy {
     return switch (cmd) {
-        .install => .{ .command = "qpk install", .missing = .empty, .legacy_v1 = .refuse },
-        .install_locked => .{ .command = "qpk install", .missing = .refuse, .legacy_v1 = .refuse },
-        .approve => .{ .command = "qpk approve", .missing = .empty, .legacy_v1 = .refuse },
-        .lock => .{ .command = "qpk lock", .missing = .empty, .legacy_v1 = .allow },
-        .update => .{ .command = "qpk update", .missing = .refuse, .legacy_v1 = .allow },
-        .add => .{ .command = "qpk add", .missing = .empty, .legacy_v1 = .refuse },
-        .remove => .{ .command = "qpk remove", .missing = .empty, .legacy_v1 = .refuse },
-        .verify => .{ .command = "qpk verify", .missing = .refuse, .missing_hint = " (run `qpk install` first)", .legacy_v1 = .refuse },
-        .scan => .{ .command = "qpk scan", .missing = .empty, .legacy_v1 = .refuse },
-        .publish => .{ .command = "qpk publish", .missing = .empty, .legacy_v1 = .refuse },
-        .run => .{ .command = "qpk run", .missing = .empty, .legacy_v1 = .refuse },
-        .tree => .{ .command = "qpk tree", .missing = .empty, .legacy_v1 = .allow },
-        .why => .{ .command = "qpk why", .missing = .empty, .legacy_v1 = .allow },
-        .path => .{ .command = "qpk path", .missing = .empty, .legacy_v1 = .allow },
-        .list => .{ .command = "qpk list", .missing = .empty, .legacy_v1 = .allow },
-        .licenses => .{ .command = "qpk licenses", .missing = .empty, .legacy_v1 = .allow },
-        .notices => .{ .command = "qpk notices", .missing = .empty, .legacy_v1 = .allow },
-        .patch_edit => .{ .command = "qpk patch edit", .missing = .refuse, .missing_hint = " (install the dependency first)", .legacy_v1 = .refuse },
-        .rollback => .{ .command = "qpk rollback", .missing = .empty, .legacy_v1 = .allow },
+        .install => .{ .command = "qpk install", .missing = .empty, .legacy_v1 = .refuse, .earlier_v4 = .rewrite },
+        .install_locked => .{ .command = "qpk install", .missing = .refuse, .legacy_v1 = .refuse, .earlier_v4 = .refuse },
+        .approve => .{ .command = "qpk approve", .missing = .empty, .legacy_v1 = .refuse, .earlier_v4 = .refuse },
+        .lock => .{ .command = "qpk lock", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .rewrite },
+        .update => .{ .command = "qpk update", .missing = .refuse, .legacy_v1 = .allow, .earlier_v4 = .rewrite },
+        .add => .{ .command = "qpk add", .missing = .empty, .legacy_v1 = .refuse, .earlier_v4 = .rewrite },
+        .remove => .{ .command = "qpk remove", .missing = .empty, .legacy_v1 = .refuse, .earlier_v4 = .rewrite },
+        .verify => .{ .command = "qpk verify", .missing = .refuse, .missing_hint = " (run `qpk install` first)", .legacy_v1 = .refuse, .earlier_v4 = .refuse },
+        .scan => .{ .command = "qpk scan", .missing = .empty, .legacy_v1 = .refuse, .earlier_v4 = .refuse },
+        .publish => .{ .command = "qpk publish", .missing = .empty, .legacy_v1 = .refuse, .earlier_v4 = .refuse },
+        .run => .{ .command = "qpk run", .missing = .empty, .legacy_v1 = .refuse, .earlier_v4 = .refuse },
+        .tree => .{ .command = "qpk tree", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse },
+        .why => .{ .command = "qpk why", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse },
+        .path => .{ .command = "qpk path", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse },
+        .list => .{ .command = "qpk list", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse },
+        .licenses => .{ .command = "qpk licenses", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse },
+        .notices => .{ .command = "qpk notices", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse },
+        .patch_edit => .{ .command = "qpk patch edit", .missing = .refuse, .missing_hint = " (install the dependency first)", .legacy_v1 = .refuse, .earlier_v4 = .refuse },
+        .rollback => .{
+            .command = "qpk rollback",
+            .missing = .empty,
+            .legacy_v1 = .allow,
+            .earlier_v4 = .refuse,
+            .earlier_v4_message = "this history slot holds a lock from an earlier qpk (per-device sections); run `qpk lock` instead of rolling back to it",
+        },
     };
+}
+
+/// Prints the canonical R1 rewrite notice when a writer dropped sections written
+/// by an earlier per-device qpk (#953 R1).
+pub fn printEarlierV4RewriteNotice(lf: *const manifest.Lockfile, current_triple_key: []const u8) void {
+    const dropped = lf.earlier_v4_dropped_sections;
+    if (dropped == 0) return;
+    var other_count: usize = 0;
+    for (lf.earlier_v4_dropped_triples.items) |t| {
+        if (!std.mem.eql(u8, t, current_triple_key)) other_count += 1;
+    }
+    if (other_count > 0) {
+        std.debug.print("rewrote {s}: dropped {d} sections written by an earlier qpk (including ", .{ manifest.LOCK_FILE, dropped });
+        var printed: usize = 0;
+        for (lf.earlier_v4_dropped_triples.items) |t| {
+            if (std.mem.eql(u8, t, current_triple_key)) continue;
+            if (printed > 0) std.debug.print(", ", .{});
+            std.debug.print("{s}", .{t});
+            printed += 1;
+        }
+        std.debug.print("); run `qpk lock --device <profile>` for each other backend you use\n", .{});
+    } else {
+        std.debug.print("rewrote {s}: dropped {d} sections written by an earlier qpk\n", .{ manifest.LOCK_FILE, dropped });
+    }
 }
 
 /// Refuses a legacy v1/v2/v3 `Lockfile` with `error.LegacyLockfile` and the single
@@ -149,13 +185,23 @@ fn mapReadError(
 }
 
 fn parseBytesWithDisplay(a: Allocator, bytes: []const u8, display: []const u8, p: Policy) Error!manifest.Lockfile {
-    var lf = manifest.Lockfile.decodeForReader(a, bytes) catch |err| {
+    var lf = manifest.Lockfile.decodeForReaderPolicy(a, bytes, p.earlier_v4 == .rewrite) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.LegacyLockfile) {
             if (p.command.len > 0) {
                 std.debug.print("{s}: {s}: legacy lockfile encoding; run `qpk lock` to migrate\n", .{ p.command, display });
             }
             return error.LegacyLockfile;
+        }
+        if (err == error.LockFromEarlierQpk) {
+            if (p.command.len > 0) {
+                if (p.earlier_v4_message) |msg| {
+                    std.debug.print("{s}: {s}\n", .{ p.command, msg });
+                } else {
+                    std.debug.print("{s}: {s} was written by an earlier qpk (per-device sections); run `qpk lock` to rewrite it\n", .{ p.command, display });
+                }
+            }
+            return error.LockFromEarlierQpk;
         }
         if (p.command.len > 0) {
             std.debug.print("{s}: malformed {s} ({s})\n", .{ p.command, display, @errorName(err) });
