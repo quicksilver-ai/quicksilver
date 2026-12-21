@@ -1031,25 +1031,45 @@ pub fn readSysfsAttr(allocator: Allocator, path: []const u8) ![]u8 {
     return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = 64 * 1024 });
 }
 
-fn probeLinux(allocator: Allocator) !HostProbe {
-    if (builtin.os.tag != .linux) return .{};
+pub const LinuxProbeRoots = struct {
+    proc_root: []const u8 = "/proc",
+    sys_root: []const u8 = "/sys",
+    allow_non_linux_for_test: bool = false,
+};
 
-    const cpu_txt = fsopen.readAlloc(allocator, fsopen.CWD, "/proc/cpuinfo", .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 }) catch null;
+pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
+    if (builtin.os.tag != .linux and !roots.allow_non_linux_for_test) return .{};
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cpuinfo_path = std.fmt.bufPrint(&path_buf, "{s}/cpuinfo", .{roots.proc_root}) catch "";
+    const cpu_txt = if (cpuinfo_path.len > 0)
+        fsopen.readAlloc(allocator, fsopen.CWD, cpuinfo_path, .{ .source = .typed, .max_bytes = 2 * 1024 * 1024 }) catch null
+    else
+        null;
     defer if (cpu_txt) |t| allocator.free(t);
     const cpu_info = if (cpu_txt) |t| parseProcCpuinfo(t) else CpuInfoParsed{};
 
-    const osrel = fsopen.readAlloc(allocator, fsopen.CWD, "/proc/sys/kernel/osrelease", .{ .source = .typed, .max_bytes = 4096 }) catch null;
+    const osrel_path = std.fmt.bufPrint(&path_buf, "{s}/sys/kernel/osrelease", .{roots.proc_root}) catch "";
+    const osrel = if (osrel_path.len > 0)
+        fsopen.readAlloc(allocator, fsopen.CWD, osrel_path, .{ .source = .typed, .max_bytes = 4096 }) catch null
+    else
+        null;
     defer if (osrel) |t| allocator.free(t);
     const os_ver = if (osrel) |t| std.mem.trim(u8, t, " \t\r\n") else "";
 
-    const nv_ver = fsopen.readAlloc(allocator, fsopen.CWD, "/proc/driver/nvidia/version", .{ .source = .typed, .max_bytes = 4096 }) catch null;
+    const nv_path = std.fmt.bufPrint(&path_buf, "{s}/driver/nvidia/version", .{roots.proc_root}) catch "";
+    const nv_ver = if (nv_path.len > 0)
+        fsopen.readAlloc(allocator, fsopen.CWD, nv_path, .{ .source = .typed, .max_bytes = 4096 }) catch null
+    else
+        null;
     defer if (nv_ver) |t| allocator.free(t);
     const nv_drv = if (nv_ver) |t| std.mem.trim(u8, std.mem.sliceTo(t, '\n'), " \t\r") else "";
 
     // Collect all KFD nodes once so every AMD DRM card can match by `drm_render_minor`.
     var kfd_nodes: std.ArrayListUnmanaged(KfdNodeCandidate) = .empty;
     defer kfd_nodes.deinit(allocator);
-    if (fsopen.openDir(allocator, fsopen.CWD, "/sys/class/kfd/kfd/topology/nodes", .{ .source = .typed, .max_bytes = 0 })) |kfd_val| {
+    const kfd_root_path = std.fmt.bufPrint(&path_buf, "{s}/class/kfd/kfd/topology/nodes", .{roots.sys_root}) catch "";
+    if (if (kfd_root_path.len > 0) fsopen.openDir(allocator, fsopen.CWD, kfd_root_path, .{ .source = .typed, .max_bytes = 0 }) else error.PathTooLong) |kfd_val| {
         var kfd_dir = kfd_val;
         defer kfd_dir.close();
         if (fsopen.iterate(allocator, kfd_dir.fd)) |it_val| {
@@ -1057,7 +1077,7 @@ fn probeLinux(allocator: Allocator) !HostProbe {
             defer kfd_it.deinit();
             while (kfd_it.next() catch null) |ent| {
                 const index = std.fmt.parseInt(u32, ent.name, 10) catch continue;
-                const ppath = try std.fmt.allocPrint(allocator, "/sys/class/kfd/kfd/topology/nodes/{s}/properties", .{ent.name});
+                const ppath = try std.fmt.allocPrint(allocator, "{s}/class/kfd/kfd/topology/nodes/{s}/properties", .{ roots.sys_root, ent.name });
                 defer allocator.free(ppath);
                 const ptxt = readSysfsAttr(allocator, ppath) catch continue;
                 defer allocator.free(ptxt);
@@ -1068,7 +1088,7 @@ fn probeLinux(allocator: Allocator) !HostProbe {
         } else |_| {}
     } else |_| {}
 
-    // Enumerate all `/sys/class/drm/card[0-9]+` GPUs.
+    // Enumerate all `{sys_root}/class/drm/card[0-9]+` GPUs.
     var cards: std.ArrayListUnmanaged(LinuxDrmCard) = .empty;
     var slot_allocs: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
@@ -1076,7 +1096,8 @@ fn probeLinux(allocator: Allocator) !HostProbe {
         slot_allocs.deinit(allocator);
         cards.deinit(allocator);
     }
-    if (fsopen.openDir(allocator, fsopen.CWD, "/sys/class/drm", .{ .source = .typed, .max_bytes = 0 })) |drm_val| {
+    const drm_root_path = std.fmt.bufPrint(&path_buf, "{s}/class/drm", .{roots.sys_root}) catch "";
+    if (if (drm_root_path.len > 0) fsopen.openDir(allocator, fsopen.CWD, drm_root_path, .{ .source = .typed, .max_bytes = 0 }) else error.PathTooLong) |drm_val| {
         var drm_dir = drm_val;
         defer drm_dir.close();
         if (fsopen.iterate(allocator, drm_dir.fd)) |it_val| {
@@ -1086,14 +1107,14 @@ fn probeLinux(allocator: Allocator) !HostProbe {
                 const ename = ent.name;
                 const index = parseDrmCardIndex(ename) orelse continue;
 
-                const vpath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/vendor", .{ename});
+                const vpath = try std.fmt.allocPrint(allocator, "{s}/class/drm/{s}/device/vendor", .{ roots.sys_root, ename });
                 defer allocator.free(vpath);
                 const vtxt = readSysfsAttr(allocator, vpath) catch continue;
                 defer allocator.free(vtxt);
                 const vid = parseHexU16(vtxt) orelse continue;
                 if (vid == 0) continue;
 
-                const dpath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/device", .{ename});
+                const dpath = try std.fmt.allocPrint(allocator, "{s}/class/drm/{s}/device/device", .{ roots.sys_root, ename });
                 defer allocator.free(dpath);
                 var did: u16 = 0;
                 if (readSysfsAttr(allocator, dpath)) |dtxt| {
@@ -1102,7 +1123,7 @@ fn probeLinux(allocator: Allocator) !HostProbe {
                 } else |_| {}
 
                 var vram_gb: u32 = 0;
-                const vrampath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/mem_info_vram_total", .{ename});
+                const vrampath = try std.fmt.allocPrint(allocator, "{s}/class/drm/{s}/device/mem_info_vram_total", .{ roots.sys_root, ename });
                 defer allocator.free(vrampath);
                 if (readSysfsAttr(allocator, vrampath)) |vrtxt| {
                     defer allocator.free(vrtxt);
@@ -1113,13 +1134,14 @@ fn probeLinux(allocator: Allocator) !HostProbe {
                 } else |_| {}
 
                 var pci_slot: []const u8 = "";
-                const upath = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/uevent", .{ename});
+                const upath = try std.fmt.allocPrint(allocator, "{s}/class/drm/{s}/device/uevent", .{ roots.sys_root, ename });
                 defer allocator.free(upath);
                 if (readSysfsAttr(allocator, upath)) |utxt| {
                     defer allocator.free(utxt);
                     if (parsePciSlotFromUevent(utxt)) |slot| {
+                        try slot_allocs.ensureUnusedCapacity(allocator, 1);
                         const dup = try allocator.dupe(u8, slot);
-                        try slot_allocs.append(allocator, dup);
+                        slot_allocs.appendAssumeCapacity(dup);
                         pci_slot = dup;
                     }
                 } else |_| {}
@@ -1130,7 +1152,7 @@ fn probeLinux(allocator: Allocator) !HostProbe {
                     defer matched.deinit(allocator);
                     for (kfd_nodes.items) |cand| {
                         if (cand.props.drm_render_minor == 0) continue;
-                        const render = try std.fmt.allocPrint(allocator, "/sys/class/drm/{s}/device/drm/renderD{d}", .{ ename, cand.props.drm_render_minor });
+                        const render = try std.fmt.allocPrint(allocator, "{s}/class/drm/{s}/device/drm/renderD{d}", .{ roots.sys_root, ename, cand.props.drm_render_minor });
                         defer allocator.free(render);
                         var rdir = fsopen.openDir(allocator, fsopen.CWD, render, .{ .source = .typed, .max_bytes = 0 }) catch continue;
                         rdir.close();
@@ -1326,7 +1348,8 @@ pub fn gpuEndpointsFromProfile(allocator: Allocator, p: *const DeviceProfile) ![
             }
         }
         if (dup) continue;
-        try list.append(allocator, try allocator.dupe(u8, entry.shorthand));
+        try list.ensureUnusedCapacity(allocator, 1);
+        list.appendAssumeCapacity(try allocator.dupe(u8, entry.shorthand));
     }
     return list.toOwnedSlice(allocator);
 }
@@ -1458,14 +1481,21 @@ pub fn buildLinuxHostProbe(
     base.source = .declared;
     try base.checkPresence();
 
-    const host_profile = if (gpus.items.len > 0) blk: {
+    const gpus_owned = try gpus.toOwnedSlice(allocator);
+    errdefer {
+        for (gpus_owned) |*g| g.deinit(allocator);
+        if (gpus_owned.len > 0) allocator.free(gpus_owned);
+    }
+
+    const host_profile = if (gpus_owned.len > 0) blk: {
+        const cloned = try gpus_owned[0].profile.clone(allocator);
         base.deinit(allocator);
-        break :blk try gpus.items[0].profile.clone(allocator);
+        break :blk cloned;
     } else base;
 
     return .{
         .host_profile = host_profile,
-        .gpus = try gpus.toOwnedSlice(allocator),
+        .gpus = gpus_owned,
     };
 }
 
@@ -1549,9 +1579,11 @@ pub fn buildMacOsHostProbe(
         const eps = try gpuEndpointsFromProfile(allocator, &base);
         errdefer prof.freeStrList(allocator, eps);
         if (eps.len > 0) {
-            const p = try base.clone(allocator);
+            try gpus.ensureUnusedCapacity(allocator, 1);
+            var p = try base.clone(allocator);
+            errdefer p.deinit(allocator);
             const id = try std.fmt.allocPrint(allocator, "metal:host-{s}", .{if (base.device_id.len > 0) base.device_id else "default"});
-            try gpus.append(allocator, .{
+            gpus.appendAssumeCapacity(.{
                 .id = id,
                 .profile = p,
                 .endpoints = eps,
@@ -1561,14 +1593,21 @@ pub fn buildMacOsHostProbe(
         }
     }
 
-    const host_profile = if (gpus.items.len > 0) blk: {
+    const gpus_owned = try gpus.toOwnedSlice(allocator);
+    errdefer {
+        for (gpus_owned) |*g| g.deinit(allocator);
+        if (gpus_owned.len > 0) allocator.free(gpus_owned);
+    }
+
+    const host_profile = if (gpus_owned.len > 0) blk: {
+        const cloned = try gpus_owned[0].profile.clone(allocator);
         base.deinit(allocator);
-        break :blk try gpus.items[0].profile.clone(allocator);
+        break :blk cloned;
     } else base;
 
     return .{
         .host_profile = host_profile,
-        .gpus = try gpus.toOwnedSlice(allocator),
+        .gpus = gpus_owned,
     };
 }
 
@@ -1624,7 +1663,7 @@ pub fn probeHostDevices(allocator: Allocator, options: ProbeOptions) !HostProbe 
                 obs_slice,
             );
         },
-        .linux => try probeLinux(allocator),
+        .linux => try probeLinux(allocator, .{}),
         else => blk: {
             var base: DeviceProfile = .{
                 .schema_version = prof.CURRENT_SCHEMA_VERSION,

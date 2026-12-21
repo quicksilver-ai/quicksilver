@@ -655,8 +655,9 @@ pub const Operand = struct {
     pub fn logical(self: *Operand, comptime T: type) Error![]T {
         if (@sizeOf(T) != self.layout.elem_bytes) return Error.UnsupportedDType;
         const n = self.layout.logical_elems;
+        try self.case_ptr.scratch_slices.ensureUnusedCapacity(self.case_ptr.allocator, 1);
         const out_bytes = try self.case_ptr.allocator.alignedAlloc(u8, .fromByteUnits(@alignOf(T)), n * @sizeOf(T));
-        try self.case_ptr.scratch_slices.append(self.case_ptr.allocator, .{
+        self.case_ptr.scratch_slices.appendAssumeCapacity(.{
             .ptr = out_bytes.ptr,
             .len = out_bytes.len,
             .alignment = .fromByteUnits(@alignOf(T)),

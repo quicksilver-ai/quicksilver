@@ -165,8 +165,9 @@ fn collectManifests(
             .file => {
                 // Exact manifest filename matching `packages/quickpack/src/manifest.zig` (`MANIFEST_FILE`).
                 if (std.mem.eql(u8, entry.name, "quickpack.yaml")) {
+                    try out.ensureUnusedCapacity(allocator, 1);
                     const rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, entry.name });
-                    try out.append(allocator, rel);
+                    out.appendAssumeCapacity(rel);
                 }
             },
             .sym_link => {

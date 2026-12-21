@@ -504,6 +504,7 @@ fn sendRawHttp(
         try decodeChunkedBody(gpa, raw_body)
     else
         try gpa.dupe(u8, raw_body);
+    errdefer gpa.free(decoded_body);
 
     return .{
         .status = status,

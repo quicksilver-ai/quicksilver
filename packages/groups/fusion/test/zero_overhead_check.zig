@@ -306,10 +306,11 @@ fn verifyPinnedMetalToolchain(
     if (rc != 0) {
         return .{ .absent = .{ .rc = rc, .stderr = res.stderr } };
     }
-    allocator.free(res.stderr);
 
     const metal_bin = try parseMetalVerifyStdout(res.stdout);
-    return .{ .ok = try allocator.dupe(u8, metal_bin) };
+    const owned = try allocator.dupe(u8, metal_bin);
+    allocator.free(res.stderr);
+    return .{ .ok = owned };
 }
 
 fn compileNvptxIr(

@@ -5108,3 +5108,50 @@ test "quickdevice (#962): recipes loadRecipes and selectChain checkAllAllocation
         try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ &set, &dev });
     }
 }
+
+test "probeLinux (#962): failing allocator across fake sysfs DRM card has no slot_allocs leak" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "proc");
+    try tmp.dir.createDirPath(io, "sys/class/drm/card0/device");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card0/device/vendor", .data = "0x10de\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card0/device/device", .data = "0x2684\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card0/device/uevent", .data = "PCI_SLOT_NAME=0000:01:00.0\n" });
+
+    const proc_root = try std.fmt.allocPrint(a, "{s}/proc", .{root});
+    defer a.free(proc_root);
+    const sys_root = try std.fmt.allocPrint(a, "{s}/sys", .{root});
+    defer a.free(sys_root);
+
+    const roots: qd.probe.LinuxProbeRoots = .{
+        .proc_root = proc_root,
+        .sys_root = sys_root,
+        .allow_non_linux_for_test = true,
+    };
+
+    var fail_index: usize = 0;
+    var saw_oom = false;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        const res = qd.probe.probeLinux(failing.allocator(), roots);
+        if (res) |hp_val| {
+            var hp = hp_val;
+            const gpus_len = hp.gpus.len;
+            hp.deinit(failing.allocator());
+            if (!failing.has_induced_failure) {
+                try std.testing.expectEqual(@as(usize, 1), gpus_len);
+                break;
+            }
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+}

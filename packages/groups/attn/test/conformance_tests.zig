@@ -82,6 +82,8 @@ fn expandKernelMacros(allocator: std.mem.Allocator, raw_src: []const u8) ![]u8 {
     var macros: std.ArrayList(MacroDef) = .empty;
     defer {
         for (macros.items) |m| {
+            allocator.free(m.name);
+            for (m.params) |p| allocator.free(p);
             allocator.free(m.params);
             allocator.free(m.body);
         }
@@ -130,18 +132,28 @@ fn expandKernelMacros(allocator: std.mem.Allocator, raw_src: []const u8) ![]u8 {
                 name_end < def_t.len and def_t[name_end] == '(')
             {
                 const close_p = std.mem.indexOfScalarPos(u8, def_t, name_end + 1, ')') orelse return error.MalformedMacro;
+                try macros.ensureUnusedCapacity(allocator, 1);
                 var params: std.ArrayList([]const u8) = .empty;
-                errdefer params.deinit(allocator);
+                errdefer {
+                    for (params.items) |p| allocator.free(p);
+                    params.deinit(allocator);
+                }
                 var pit = std.mem.splitScalar(u8, def_t[name_end + 1 .. close_p], ',');
                 while (pit.next()) |p| {
                     const pt = trimWs(p);
-                    if (pt.len > 0) try params.append(allocator, try allocator.dupe(u8, pt));
+                    if (pt.len > 0) {
+                        try params.ensureUnusedCapacity(allocator, 1);
+                        params.appendAssumeCapacity(try allocator.dupe(u8, pt));
+                    }
                 }
                 const body = try allocator.dupe(u8, trimWs(def_t[close_p + 1 ..]));
+                errdefer allocator.free(body);
                 const mname_owned = try allocator.dupe(u8, mname);
-                try macros.append(allocator, .{
+                errdefer allocator.free(mname_owned);
+                const params_owned = try params.toOwnedSlice(allocator);
+                macros.appendAssumeCapacity(.{
                     .name = mname_owned,
-                    .params = try params.toOwnedSlice(allocator),
+                    .params = params_owned,
                     .body = body,
                 });
                 continue;
@@ -151,12 +163,6 @@ fn expandKernelMacros(allocator: std.mem.Allocator, raw_src: []const u8) ![]u8 {
         } else {
             try stripped_defs.appendSlice(allocator, clean[line_start..line_end]);
             try stripped_defs.append(allocator, '\n');
-        }
-    }
-    defer {
-        for (macros.items) |m| {
-            allocator.free(m.name);
-            for (m.params) |p| allocator.free(p);
         }
     }
 
@@ -459,7 +465,8 @@ fn auditMslUnit(allocator: std.mem.Allocator, raw_src: []const u8) ParseError![]
 
         if (tgp_bytes > shared.TGP_SRAM_LIMIT_BYTES) return error.TgpSramBudgetExceeded;
 
-        try audits.append(allocator, .{
+        try audits.ensureUnusedCapacity(allocator, 1);
+        audits.appendAssumeCapacity(.{
             .name = try allocator.dupe(u8, kname),
             .tgp_bytes = tgp_bytes,
             .buffer_count = buf_count,
