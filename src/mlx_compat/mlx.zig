@@ -318,6 +318,7 @@ pub const ConstRingCore = struct {
     cursor: usize = 0,
     live: usize = 1,
     closed: bool = false,
+    fallback_resident: bool = false,
     slot_in_use: []bool,
 
     fn create(ctx: *root.Context, slot_bytes: usize, num_slots: usize) ?*ConstRingCore {
@@ -340,19 +341,21 @@ pub const ConstRingCore = struct {
             b.deinit();
             return null;
         };
+        var fallback_res = false;
         if (ctx.holdContext().hasOwnerResidency()) {
             if (b.tryMakeResident()) {
                 ctx.queue.commitResidency();
             }
         } else if (ctx.queue.supportsResidency()) {
             ctx.queue.makeBufferResident(b.raw);
-            b.markResident();
             ctx.queue.commitResidency();
+            fallback_res = true;
         }
         core.* = .{
             .buf = b,
             .slot_bytes = slot_bytes,
             .num_slots = num_slots,
+            .fallback_resident = fallback_res,
             .slot_in_use = slots,
         };
         return core;
@@ -396,14 +399,12 @@ pub const ConstRingCore = struct {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             if (self.buf) |*b| {
-                if (b.isResident()) {
+                if (b.isResident() or self.fallback_resident) {
                     ctx.queue.evictBufferResident(b.raw);
                     ctx.queue.commitResidency();
-                    b.clearResident();
-                    if (ctx.holdContext().hasOwnerResidency()) {
-                        ctx.holdContext().noteOwnerTeardownResidencyEvicted(b.len);
-                    }
+                    self.fallback_resident = false;
                 }
+                b.clearResident();
             }
             self.closed = true;
             std.debug.assert(self.live > 0);
@@ -2110,7 +2111,7 @@ pub const ArrayBox = struct {
     hold: ext.Hold = ext.Hold.initFallback(ArrayBox.dropHold),
     use_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
     write_epochs: [MAX_GPU_STREAMS]std.atomic.Value(u64) = @splat(.init(0)),
-    resident: std.atomic.Value(bool) = .init(false),
+    residency_slot: root.lifecycle.hold.ResidencySlot = .{},
     tensor: ext.Tensor = .{},
     strides_u: [ext.types.MAX_DIMS]usize = @splat(0),
     storage: Storage = .empty,
@@ -2152,30 +2153,30 @@ pub const ArrayBox = struct {
     }
 
     /// Lazily wires `.managed_payload` (mmap'd model weights) buffers into the owning queue's
-    /// `MTLResidencySet` through `HoldContext.addResidentBytes` (owner-gated via `withOwner`, P18,
+    /// `MTLResidencySet` through `HoldContext.admitSlot` (owner-gated via `withOwner`, P18,
     /// and bounded by `#554` `wired_limit` / `recommended_working_set_bytes`) on first GPU touch.
     /// When idle pooled slabs occupy the residency budget, trims idle pool residency once so model
-    /// weights take priority over cached transient slabs.
+    /// weights take priority over cached transient slabs. Denied weights stay tracked in
+    /// `HoldContext` (for automatic re-wiring on `mlx_set_wired_limit` growth) and stamp
+    /// `last_failed_epoch` so subsequent GPU ops skip lock/scan retries until headroom changes.
     fn ensureGpuResident(self: *ArrayBox) void {
-        if (self.resident.load(.acquire)) return;
+        if (self.residency_slot.resident.load(.acquire)) return;
         switch (self.storage) {
             .managed_payload => |m| {
                 const raw = m.wrapped_raw orelse return;
                 const nbytes = self.tensor.nbytes();
                 if (nbytes == 0) return;
-                if (!self.hold.ctx.hasOwnerResidency()) return;
-                if (self.resident.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
-                    var admitted = self.hold.ctx.addResidentBytes(raw, nbytes);
-                    if (!admitted and nbytes <= self.hold.ctx.residencyBudget()) {
-                        if (g_rt) |rt| {
-                            if (rt.ctx.holdContext() == self.hold.ctx) {
-                                rt.pool.trimResidencyFor(nbytes);
-                                admitted = self.hold.ctx.addResidentBytes(raw, nbytes);
-                            }
+                const hc = self.hold.ctx;
+                if (!hc.hasOwnerResidency()) return;
+                const ep = hc.residencyEpoch();
+                if (self.residency_slot.last_failed_epoch.load(.acquire) == ep) return;
+                var admitted = hc.admitSlot(&self.residency_slot, raw, nbytes, true);
+                if (!admitted and nbytes <= hc.residencyBudget()) {
+                    if (g_rt) |rt| {
+                        if (rt.ctx.holdContext() == hc) {
+                            rt.pool.trimResidencyFor(nbytes);
+                            admitted = hc.admitSlot(&self.residency_slot, raw, nbytes, true);
                         }
-                    }
-                    if (!admitted) {
-                        self.resident.store(false, .release);
                     }
                 }
             },
@@ -2235,10 +2236,8 @@ pub const ArrayBox = struct {
             },
             .tiny_const => |tc| tc.ring.releaseSlot(tc.slot_idx),
             .managed_payload => |m| {
+                _ = self.hold.ctx.evictSlot(&self.residency_slot);
                 if (m.wrapped_raw) |raw| {
-                    if (self.resident.swap(false, .acq_rel)) {
-                        _ = self.hold.ctx.evictResidentBytes(raw, self.tensor.nbytes());
-                    }
                     m.vt.bufferRelease(raw);
                 }
                 if (m.dtor) |d| d(m.payload);
@@ -3143,9 +3142,7 @@ pub const NativeGraph = struct {
             cs.in_bufs.deinit(self.allocator);
             cs.allocs.deinit(std.heap.c_allocator);
             if (cs.const_arena) |*ca| {
-                if (ca.buf.ownerHold()) |h| {
-                    _ = h.ctx.evictResident(ca.buf.raw);
-                }
+                _ = ca.buf.evictResidency();
                 ca.deinit();
                 cs.const_arena = null;
             }
@@ -4292,8 +4289,12 @@ pub fn mlx_set_wired_limit(res: *usize, limit: usize) callconv(.c) c_int {
         return failErr("[metal::set_wired_limit] Setting a wired limit larger than the maximum working set size is not allowed.");
     }
     res.* = rt.wired_limit.swap(limit, .acq_rel);
+    // Unwire idle pooled slabs FIRST down to `limit` so live weights and arenas are only
+    // unwired if idle pool residency eviction alone cannot reach the new ceiling; then
+    // update HoldContext's residency budget to unwire any remaining live allocations > limit
+    // or re-wire previously unwired tracked allocations when the limit grows (`#554`).
+    rt.pool.trimResidencyToLimit(limit);
     rt.ctx.holdContext().setResidencyBudget(limit);
-    rt.pool.trimResidencyToBudget();
     return 0;
 }
 
@@ -13590,7 +13591,14 @@ pub fn arrayTensorForTest(arr: mlx_array) ?ext.Tensor {
 pub fn arrayIsResidentForTest(arr: mlx_array) bool {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
     const box = boxFromArr(arr) orelse return false;
-    return box.rootBox().resident.load(.acquire);
+    return box.rootBox().residency_slot.resident.load(.acquire);
+}
+
+/// Test-only helper: reports the active Runtime's tracked `HoldContext.residentBytes()` (`#554`).
+pub fn runtimeResidentBytesForTest() usize {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const rt = g_rt orelse return 0;
+    return rt.ctx.holdContext().residentBytes();
 }
 
 /// Test-only helper: returns the active Runtime's `Stream` (for residency probes).

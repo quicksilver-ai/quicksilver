@@ -9233,6 +9233,7 @@ test "pool: timeline acquireForGpuTimeline prefers open_holds == 0 and falls bac
             .copyH2D = undefined,
             .copyD2H = undefined,
             .kernelCompile = undefined,
+            .kernelCompileFc = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -9371,6 +9372,7 @@ test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLoc
             .copyH2D = undefined,
             .copyD2H = undefined,
             .kernelCompile = undefined,
+            .kernelCompileFc = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -9481,6 +9483,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
             .copyH2D = undefined,
             .copyD2H = undefined,
             .kernelCompile = undefined,
+            .kernelCompileFc = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -9564,16 +9567,28 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
     try std.testing.expectEqual(removes_before_over, FakeRes.removes.load(.acquire));
 
-    // 5. Return pb2 & pb3 to pool, lower residency budget to 0 + trimResidencyToBudget():
-    //    idle resident slabs (pb2) unwire immediately; checked-out pb4 stays resident until release.
+    // 5. Return pb2 & pb3 to pool, trim idle pool residency down to 0 first, then lower
+    //    `hc.setResidencyBudget(0)` (`#554` full resize semantics):
+    //    - `trimResidencyToLimit(0)` unwires idle pb2 first (checked-out pb4 stays resident).
+    //    - `setResidencyBudget(0)` then unwires live checked-out pb4 down to 0.
+    //    - Raising `setResidencyBudget(SLAB)` automatically re-wires live checked-out pb4.
     pool.release(pb2);
     pool.release(pb3);
+    pool.trimResidencyToLimit(0);
+    try std.testing.expectEqual(@as(usize, SLAB), hc.residentBytes());
+    try std.testing.expect(pb4.buf.isResident());
     hc.setResidencyBudget(0);
-    pool.trimResidencyToBudget();
-    try std.testing.expectEqual(@as(usize, SLAB), hc.residentBytes()); // only checked-out pb4 remains
+    try std.testing.expectEqual(@as(usize, 0), hc.residentBytes());
+    try std.testing.expect(!pb4.buf.isResident());
+    hc.setResidencyBudget(SLAB);
+    try std.testing.expectEqual(@as(usize, SLAB), hc.residentBytes());
+    try std.testing.expect(pb4.buf.isResident());
 
-    // 6. `trimForMemoryLimit` evicts cached pooled slabs down to limit without changing cacheLimit().
+    // 6. `trimForMemoryLimit`: `0` means no limit (no-op); non-zero evicts cached pooled slabs
+    //    down to limit without changing cacheLimit().
     const prev_cache_limit = pool.cacheLimit();
+    try std.testing.expectEqual(@as(usize, 3 * SLAB), pool.pooledBytes());
+    pool.trimForMemoryLimit(0);
     try std.testing.expectEqual(@as(usize, 3 * SLAB), pool.pooledBytes());
     pool.trimForMemoryLimit(SLAB);
     try std.testing.expectEqual(@as(usize, SLAB), pool.pooledBytes());

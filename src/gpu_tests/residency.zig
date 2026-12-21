@@ -2081,13 +2081,18 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_memory_limit(&restore_mem, prev_mem_limit));
     try std.testing.expectEqual(@as(usize, 256 * 1024), restore_mem);
 
-    // 2. Verify `mlx_set_wired_limit` enforces `HoldContext` residency budget on Metal:
+    // 2. Verify `mlx_set_wired_limit` enforces `HoldContext` residency budget on Metal
+    //    (full `ResidencySet::resize` semantics — deny, grow/auto-wire, shrink/unwire, regrow/rewire):
     //    - First call returns previous value 0 (MLX parity).
     //    - Under `wired_limit == 0`, a new 2 MiB `.managed_payload` weight is refused residency.
-    //    - Raising `wired_limit` to 64 MiB admits the weight into `MTLResidencySet`.
+    //    - Raising `wired_limit` to 64 MiB automatically wires the tracked weight into `MTLResidencySet`.
+    //    - Lowering `wired_limit` to 1 MiB (below the 2 MiB weight) immediately unwires the weight
+    //      and brings `residentBytes() <= 1 MiB`.
+    //    - Raising `wired_limit` back to 64 MiB automatically re-wires the weight.
     var prev_wired: usize = 999;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired, 0));
     try std.testing.expectEqual(@as(usize, 0), prev_wired);
+    try std.testing.expectEqual(@as(usize, 0), m.runtimeResidentBytesForTest());
 
     const w_bytes: usize = 2 * 1024 * 1024;
     const w_buf = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), w_bytes);
@@ -2100,6 +2105,7 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
     m.makeArrayResident(w_arr);
     m.commitResidency();
     try std.testing.expect(!m.arrayIsResidentForTest(w_arr));
+    try std.testing.expectEqual(@as(usize, 0), m.runtimeResidentBytesForTest());
     if (m.runtimeQueueForTest()) |q| {
         if (m.arrayTensorForTest(w_arr)) |t| {
             if (t.mtl_buf) |raw| {
@@ -2114,11 +2120,39 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired2, 64 * 1024 * 1024));
     try std.testing.expectEqual(@as(usize, 0), prev_wired2);
 
-    m.makeArrayResident(w_arr);
-    m.commitResidency();
     if (m.runtimeQueueForTest()) |q| {
         if (q.supportsResidency()) {
             try std.testing.expect(m.arrayIsResidentForTest(w_arr));
+            try std.testing.expect(m.runtimeResidentBytesForTest() >= w_bytes);
+            if (m.arrayTensorForTest(w_arr)) |t| {
+                if (t.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
+                        try std.testing.expect(contains);
+                    }
+                }
+            }
+
+            // Lower limit below the resident 2 MiB `.managed_payload` weight -> MUST unwire it
+            // and enforce `residentBytes() <= limit` (fails if only idle pool slabs are unwired).
+            var prev_wired3: usize = 999;
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired3, 1024 * 1024));
+            try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), prev_wired3);
+            try std.testing.expect(!m.arrayIsResidentForTest(w_arr));
+            try std.testing.expect(m.runtimeResidentBytesForTest() <= 1024 * 1024);
+            if (m.arrayTensorForTest(w_arr)) |t| {
+                if (t.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
+                        try std.testing.expect(!contains);
+                    }
+                }
+            }
+
+            // Raise limit back to 64 MiB -> MUST automatically re-wire the weight.
+            var prev_wired4: usize = 999;
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired4, 64 * 1024 * 1024));
+            try std.testing.expectEqual(@as(usize, 1024 * 1024), prev_wired4);
+            try std.testing.expect(m.arrayIsResidentForTest(w_arr));
+            try std.testing.expect(m.runtimeResidentBytesForTest() >= w_bytes);
             if (m.arrayTensorForTest(w_arr)) |t| {
                 if (t.mtl_buf) |raw| {
                     if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {

@@ -307,6 +307,21 @@ pub const Hold = struct {
     }
 };
 
+/// Embedded residency membership record owned by a GPU-visible resource (`BufferHold` or
+/// `ArrayBox`) and registered with its `HoldContext`'s residency table (`#554`).
+/// Enables dynamic `setResidencyBudget` shrinking (unwiring live allocations down to the new
+/// limit) and growing (re-wiring tracked allocations when capacity returns) without heap
+/// allocations per entry and with O(1) swap-remove on resource drop.
+pub const ResidencySlot = struct {
+    raw: ?*anyopaque = null,
+    bytes: usize = 0,
+    resident: std.atomic.Value(bool) = .init(false),
+    tracked_atomic: std.atomic.Value(bool) = .init(false),
+    tracked: bool = false,
+    index: usize = 0,
+    last_failed_epoch: std.atomic.Value(u64) = .init(0),
+};
+
 /// Refcounted, pointer-stable per-`Context` synchronization hub for completed handlers,
 /// in-place reuse gates, pool backpressure waiters, and teardown handler drain.
 ///
@@ -337,6 +352,16 @@ pub const HoldContext = struct {
     /// Hard total residency ceiling in bytes (`maxInt` = unbounded unless configured from
     /// `recommended_working_set_bytes` or `mlx_set_wired_limit`).
     residency_budget_bytes: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    /// Monotonic generation bumped whenever budget grows or resident bytes are evicted so
+    /// denied callers skip repeated admission/trim attempts until headroom changes.
+    residency_epoch: std.atomic.Value(u64) = .init(1),
+    /// Leaf mutex protecting `residency_slots` and byte-accounted residency state transitions
+    /// (lock order: `SlabPool.mu -> residency_mu -> hc.mu` via `withOwner` wake path only).
+    residency_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    /// Live tracked `ResidencySlot`s (both currently wired and unwired-awaiting-growth).
+    /// Every slot MUST be removed via `evictSlot` / `clearSlotAfterOwnerTeardown` before its
+    /// owning resource releases `raw` or frees itself.
+    residency_slots: std.ArrayListUnmanaged(*ResidencySlot) = .empty,
     /// Owner queue handle & residency callbacks recorded once at `createForQueue` (Teardown Clause 1a).
     /// Static fallback has `owner_queue_raw == null`.
     owner_queue_raw: ?*anyopaque = null,
@@ -395,6 +420,8 @@ pub const HoldContext = struct {
         const prev = self.refs.fetchSub(1, .acq_rel);
         std.debug.assert(prev > 0);
         if (prev == 1) {
+            self.residency_slots.deinit(std.heap.c_allocator);
+            _ = std.c.pthread_mutex_destroy(&self.residency_mu);
             _ = std.c.pthread_cond_destroy(&self.cv);
             _ = std.c.pthread_mutex_destroy(&self.mu);
             std.heap.c_allocator.destroy(self);
@@ -414,9 +441,63 @@ pub const HoldContext = struct {
         return self.inflight_dead_bytes.load(.acquire);
     }
 
-    /// Set the hard total residency ceiling (bytes) enforced by `addResidentBytes` (`#554`).
+    /// Update the hard total residency ceiling (bytes, `#554` `ResidencySet::resize` semantics):
+    /// - When shrinking (`resident_bytes > budget_bytes`): unwires tracked live allocations in
+    ///   LIFO order until `resident_bytes <= budget_bytes`, keeping them tracked for re-wiring.
+    /// - When growing (`budget_bytes > prev_budget`): re-wires tracked unwired allocations in
+    ///   FIFO order while `resident_bytes + bytes <= budget_bytes`.
+    /// Batches all add/remove mutations into a single `commitResident()` call.
     pub fn setResidencyBudget(self: *HoldContext, budget_bytes: usize) void {
-        self.residency_budget_bytes.store(budget_bytes, .release);
+        _ = std.c.pthread_mutex_lock(&self.residency_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
+
+        const prev_budget = self.residency_budget_bytes.swap(budget_bytes, .acq_rel);
+        var cur = self.resident_bytes.load(.monotonic);
+        var dirty = false;
+        var unwired_any = false;
+
+        if (cur > budget_bytes and self.hasOwnerResidency()) {
+            var i: usize = self.residency_slots.items.len;
+            while (i > 0 and cur > budget_bytes) {
+                i -= 1;
+                const slot = self.residency_slots.items[i];
+                if (!slot.resident.load(.monotonic)) continue;
+                const raw = slot.raw orelse continue;
+                if (!self.removeResidentNoCommit(raw)) break;
+                slot.resident.store(false, .release);
+                std.debug.assert(cur >= slot.bytes);
+                cur -= slot.bytes;
+                dirty = true;
+                unwired_any = true;
+            }
+        }
+
+        if (budget_bytes > prev_budget and self.hasOwnerResidency()) {
+            for (self.residency_slots.items) |slot| {
+                if (slot.resident.load(.monotonic) or slot.bytes == 0) continue;
+                const next = std.math.add(usize, cur, slot.bytes) catch continue;
+                if (next > budget_bytes) continue;
+                const raw = slot.raw orelse continue;
+                if (!self.addResident(raw)) break;
+                slot.resident.store(true, .release);
+                slot.last_failed_epoch.store(0, .release);
+                cur = next;
+                dirty = true;
+            }
+        }
+
+        self.resident_bytes.store(cur, .release);
+        if (dirty) self.commitResident();
+        if (dirty or budget_bytes > prev_budget) {
+            const next_ep = self.residency_epoch.fetchAdd(1, .release) + 1;
+            if (unwired_any) {
+                for (self.residency_slots.items) |slot| {
+                    if (!slot.resident.load(.monotonic)) {
+                        slot.last_failed_epoch.store(next_ep, .release);
+                    }
+                }
+            }
+        }
     }
 
     /// Active total residency ceiling (bytes; `std.math.maxInt(usize)` when unbounded).
@@ -429,30 +510,134 @@ pub const HoldContext = struct {
         return self.resident_bytes.load(.acquire);
     }
 
-    fn tryReserveResidentBytes(self: *HoldContext, bytes: usize) bool {
-        if (bytes == 0) return true;
-        const budget = self.residency_budget_bytes.load(.acquire);
-        var cur = self.resident_bytes.load(.acquire);
-        while (true) {
-            const next = std.math.add(usize, cur, bytes) catch return false;
-            if (next > budget) return false;
-            if (self.resident_bytes.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |observed| {
-                cur = observed;
-                continue;
-            }
-            return true;
-        }
+    /// Monotonic residency epoch bumped on budget growth or eviction (used to skip hot-path
+    /// re-admission probes for allocations already denied under the current headroom).
+    pub fn residencyEpoch(self: *const HoldContext) u64 {
+        return self.residency_epoch.load(.acquire);
     }
 
-    fn releaseResidentBytes(self: *HoldContext, bytes: usize) void {
-        if (bytes == 0) return;
-        const prev = self.resident_bytes.fetchSub(bytes, .acq_rel);
-        std.debug.assert(prev >= bytes);
+    fn trackSlotLocked(self: *HoldContext, slot: *ResidencySlot) bool {
+        if (slot.tracked) return true;
+        const idx = self.residency_slots.items.len;
+        self.residency_slots.append(std.heap.c_allocator, slot) catch return false;
+        slot.index = idx;
+        slot.tracked = true;
+        slot.tracked_atomic.store(true, .release);
+        return true;
+    }
+
+    fn untrackSlotLocked(self: *HoldContext, slot: *ResidencySlot) void {
+        if (!slot.tracked) return;
+        const idx = slot.index;
+        const last_idx = self.residency_slots.items.len - 1;
+        if (idx != last_idx) {
+            const moved = self.residency_slots.items[last_idx];
+            self.residency_slots.items[idx] = moved;
+            moved.index = idx;
+        }
+        self.residency_slots.items.len = last_idx;
+        slot.tracked = false;
+        slot.index = 0;
+        slot.tracked_atomic.store(false, .release);
+    }
+
+    /// Admit `slot` (`raw`, `bytes`) into the owning queue's residency set under the `#554` budget
+    /// and track it in `residency_slots` so `setResidencyBudget` can unwire/rewire it dynamically.
+    /// When `keep_tracked_on_deny` is true (e.g. `.managed_payload` weights), a budget-denied slot
+    /// is still tracked so raising the wired limit later automatically wires it.
+    pub fn admitSlot(
+        self: *HoldContext,
+        slot: *ResidencySlot,
+        raw: *anyopaque,
+        bytes: usize,
+        keep_tracked_on_deny: bool,
+    ) bool {
+        if (bytes == 0 or !self.hasOwnerResidency()) return false;
+        _ = std.c.pthread_mutex_lock(&self.residency_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
+
+        if (slot.resident.load(.monotonic)) return true;
+        const budget = self.residency_budget_bytes.load(.monotonic);
+        const cur = self.resident_bytes.load(.monotonic);
+        const next = std.math.add(usize, cur, bytes) catch std.math.maxInt(usize);
+
+        if (next <= budget) {
+            if (!self.trackSlotLocked(slot)) return false;
+            if (!self.addResident(raw)) {
+                if (!keep_tracked_on_deny) self.untrackSlotLocked(slot);
+                return false;
+            }
+            slot.raw = raw;
+            slot.bytes = bytes;
+            slot.resident.store(true, .release);
+            slot.last_failed_epoch.store(0, .release);
+            self.resident_bytes.store(next, .release);
+            return true;
+        }
+
+        if (keep_tracked_on_deny) {
+            slot.raw = raw;
+            slot.bytes = bytes;
+            _ = self.trackSlotLocked(slot);
+        }
+        slot.last_failed_epoch.store(self.residency_epoch.load(.monotonic), .release);
+        return false;
+    }
+
+    /// Idempotently untrack and evict `slot` from the owning queue's residency set (`#554`).
+    /// MUST be called before releasing `slot.raw` or freeing the struct embedding `slot`.
+    /// Returns `true` iff no eviction was needed or eviction ran while the owner gate was open.
+    pub fn evictSlot(self: *HoldContext, slot: *ResidencySlot) bool {
+        if (!slot.tracked_atomic.load(.acquire) and !slot.resident.load(.acquire)) return true;
+        _ = std.c.pthread_mutex_lock(&self.residency_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
+
+        self.untrackSlotLocked(slot);
+        if (!slot.resident.load(.monotonic)) return true;
+        const raw = slot.raw orelse {
+            slot.resident.store(false, .release);
+            return true;
+        };
+        const bytes = slot.bytes;
+        slot.resident.store(false, .release);
+        const ok = self.evictResident(raw);
+        if (ok) {
+            if (bytes > 0) {
+                const cur = self.resident_bytes.load(.monotonic);
+                std.debug.assert(cur >= bytes);
+                self.resident_bytes.store(cur - bytes, .release);
+            }
+            _ = self.residency_epoch.fetchAdd(1, .release);
+        }
+        return ok;
+    }
+
+    /// Untrack and clear `slot` after owner-teardown eviction (called by `SlabPool.closeAndRelease`
+    /// and `ConstRingCore.closeAndRelease` after `closeOwner()`).
+    pub fn clearSlotAfterOwnerTeardown(self: *HoldContext, slot: *ResidencySlot) void {
+        if (!slot.tracked_atomic.load(.acquire) and !slot.resident.load(.acquire)) return;
+        _ = std.c.pthread_mutex_lock(&self.residency_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
+
+        self.untrackSlotLocked(slot);
+        if (slot.resident.load(.monotonic)) {
+            slot.resident.store(false, .release);
+            if (slot.bytes > 0) {
+                const cur = self.resident_bytes.load(.monotonic);
+                std.debug.assert(cur >= slot.bytes);
+                self.resident_bytes.store(cur - slot.bytes, .release);
+            }
+        }
     }
 
     /// Record direct residency eviction performed by the owner during teardown after `closeOwner()`.
     pub fn noteOwnerTeardownResidencyEvicted(self: *HoldContext, bytes: usize) void {
-        self.releaseResidentBytes(bytes);
+        if (bytes == 0) return;
+        _ = std.c.pthread_mutex_lock(&self.residency_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
+        const cur = self.resident_bytes.load(.monotonic);
+        std.debug.assert(cur >= bytes);
+        self.resident_bytes.store(cur - bytes, .release);
     }
 
     /// Sole entry gate for late paths touching owner state (Teardown Clause 1b, OG-1).
@@ -547,17 +732,31 @@ pub const HoldContext = struct {
     }
 
     /// Budget-enforced residency add (`#554` single owner): reserves `bytes` against
-    /// `residency_budget_bytes` atomically before invoking `addResident(buf_raw)` under `withOwner`.
+    /// `residency_budget_bytes` under `residency_mu` before invoking `addResident(buf_raw)`.
     /// Returns `false` (without calling `owner_residency_add`) if residency is unsupported,
     /// `bytes == 0`, adding `bytes` would exceed the budget, or the owner gate is closed.
     pub fn addResidentBytes(self: *HoldContext, buf_raw: *anyopaque, bytes: usize) bool {
         if (bytes == 0 or !self.hasOwnerResidency()) return false;
-        if (!self.tryReserveResidentBytes(bytes)) return false;
-        if (!self.addResident(buf_raw)) {
-            self.releaseResidentBytes(bytes);
-            return false;
-        }
+        _ = std.c.pthread_mutex_lock(&self.residency_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
+        const cur = self.resident_bytes.load(.monotonic);
+        const next = std.math.add(usize, cur, bytes) catch return false;
+        if (next > self.residency_budget_bytes.load(.monotonic)) return false;
+        if (!self.addResident(buf_raw)) return false;
+        self.resident_bytes.store(next, .release);
         return true;
+    }
+
+    /// Late residency remove without commit (used by `setResidencyBudget` to batch removals).
+    fn removeResidentNoCommit(self: *HoldContext, buf_raw: *anyopaque) bool {
+        if (!self.hasOwnerResidency()) return true;
+        const RmArgs = struct { hc: *HoldContext, buf: *anyopaque };
+        return self.withOwner(RmArgs{ .hc = self, .buf = buf_raw }, struct {
+            fn run(a: RmArgs) void {
+                const q = a.hc.owner_queue_raw.?;
+                a.hc.owner_residency_remove.?(q, a.buf);
+            }
+        }.run);
     }
 
     /// Late residency remove + commit gated by `withOwner` (Teardown Clause 1a/1b).
@@ -578,8 +777,17 @@ pub const HoldContext = struct {
 
     /// Byte-accounted residency eviction paired with `addResidentBytes` (`#554`).
     pub fn evictResidentBytes(self: *HoldContext, buf_raw: *anyopaque, bytes: usize) bool {
+        _ = std.c.pthread_mutex_lock(&self.residency_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
         const ok = self.evictResident(buf_raw);
-        if (ok) self.releaseResidentBytes(bytes);
+        if (ok) {
+            if (bytes > 0) {
+                const cur = self.resident_bytes.load(.monotonic);
+                std.debug.assert(cur >= bytes);
+                self.resident_bytes.store(cur - bytes, .release);
+            }
+            _ = self.residency_epoch.fetchAdd(1, .release);
+        }
         return ok;
     }
 

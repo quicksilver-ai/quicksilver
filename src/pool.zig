@@ -863,7 +863,10 @@ pub const SlabPool = struct {
 
     /// Evict cached pooled slabs to bring `active + inflight_dead + live_pooled <= limit_bytes`
     /// without altering `max_pool_bytes` (`#554` `mlx_set_memory_limit` enforcement).
+    /// `limit_bytes == 0` means no limit (consistent with `overMemoryPressureLocked` and
+    /// `computeMissEvictTargetLocked`).
     pub fn trimForMemoryLimit(self: *SlabPool, limit_bytes: usize) void {
+        if (limit_bytes == 0) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.closed) return;
@@ -875,13 +878,23 @@ pub const SlabPool = struct {
         }
     }
 
-    /// Evict residency (without freeing warm slabs) from idle pooled slabs until
-    /// `alloc_hold_ctx.residentBytes() <= alloc_hold_ctx.residencyBudget()` (`#554`).
+    /// Evict residency (without freeing warm slabs) from idle pooled slabs (`buckets` and
+    /// `wide_idle`) until `alloc_hold_ctx.residentBytes() <= alloc_hold_ctx.residencyBudget()` (`#554`).
     pub fn trimResidencyToBudget(self: *SlabPool) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.closed) return;
-        self.trimIdleResidencyForLocked(0);
+        self.trimIdleResidencyToTargetLocked(self.alloc_hold_ctx.residencyBudget());
+    }
+
+    /// Evict residency from idle pooled slabs (`buckets` and `wide_idle`) down to `target_bytes`
+    /// BEFORE lowering `HoldContext.setResidencyBudget(target_bytes)` so idle cached slabs are
+    /// always unwired before live weights or arenas (`#554`).
+    pub fn trimResidencyToLimit(self: *SlabPool, target_bytes: usize) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.closed) return;
+        self.trimIdleResidencyToTargetLocked(target_bytes);
     }
 
     /// Evict residency from idle pooled slabs to free headroom for an upcoming `extra_bytes`
@@ -1179,16 +1192,21 @@ pub const SlabPool = struct {
     }
 
     /// Evict residency (never freeing buffers or touching busy slabs) from idle pooled slabs in
-    /// huge-first, oldest-LRU order until `residentBytes() + extra_bytes <= residencyBudget()`.
+    /// huge-first (`wide_idle` and `>= slc_exclusive_bytes` buckets), oldest-LRU order until
+    /// `residentBytes() + extra_bytes <= residencyBudget()`.
     fn trimIdleResidencyForLocked(self: *SlabPool, extra_bytes: usize) void {
+        const budget = self.alloc_hold_ctx.residencyBudget();
+        if (extra_bytes > budget) return;
+        self.trimIdleResidencyToTargetLocked(budget - extra_bytes);
+    }
+
+    fn trimIdleResidencyToTargetLocked(self: *SlabPool, target: usize) void {
         const hc = self.alloc_hold_ctx;
         if (!hc.hasOwnerResidency()) return;
-        const budget = hc.residencyBudget();
-        if (extra_bytes > budget) return;
-        const target = budget - extra_bytes;
         const huge_evict_min = self.hugeEvictThresholdLocked();
 
         while (hc.residentBytes() > target) {
+            var best_huge_is_wide = false;
             var best_huge_class: ?usize = null;
             var best_huge_idx: usize = 0;
             var best_huge_lru: u64 = std.math.maxInt(u64);
@@ -1196,6 +1214,18 @@ pub const SlabPool = struct {
             var best_any_class: ?usize = null;
             var best_any_idx: usize = 0;
             var best_any_lru: u64 = std.math.maxInt(u64);
+
+            // Scan `wide_idle` first (all wide-reserve slabs are huge) alongside huge buckets.
+            for (self.wide_idle.items, 0..) |ent, idx| {
+                if (!ent.buf.isResident()) continue;
+                if (!isSlabSoleIdleForFree(&ent.buf)) continue;
+                if (ent.lru_seq < best_huge_lru) {
+                    best_huge_lru = ent.lru_seq;
+                    best_huge_is_wide = true;
+                    best_huge_class = 0;
+                    best_huge_idx = idx;
+                }
+            }
 
             for (&self.buckets, 0..) |*bucket, cidx| {
                 const is_huge = CLASS_SIZES[cidx] >= huge_evict_min;
@@ -1205,6 +1235,7 @@ pub const SlabPool = struct {
                     if (is_huge) {
                         if (ent.lru_seq < best_huge_lru) {
                             best_huge_lru = ent.lru_seq;
+                            best_huge_is_wide = false;
                             best_huge_class = cidx;
                             best_huge_idx = idx;
                         }
@@ -1218,6 +1249,10 @@ pub const SlabPool = struct {
                 }
             }
 
+            if (best_huge_is_wide) {
+                if (!self.wide_idle.items[best_huge_idx].buf.evictResidency()) break;
+                continue;
+            }
             const cidx = best_huge_class orelse (best_any_class orelse break);
             const victim_idx = if (best_huge_class != null) best_huge_idx else best_any_idx;
             if (!self.buckets[cidx].items[victim_idx].buf.evictResidency()) break;
@@ -1226,16 +1261,15 @@ pub const SlabPool = struct {
 
     /// Owner-teardown slab drain (OG-2): evicts + commits residency directly through `self.queue`
     /// BEFORE `deinitSoleIdlePurge()` (preserving Metal's commit-before-purge invariant even after
-    /// `HoldContext.closeOwner()` has run) and clears the resident bit. Busy slabs are never purged
-    /// and defer cleanup to `BufferHold.drop` (Rule 5).
+    /// `HoldContext.closeOwner()` has run) and clears the residency slot (untracking + subtracting
+    /// bytes). Busy slabs are never purged and defer cleanup to `BufferHold.drop` (Rule 5).
     fn deinitBucketSlabLocked(self: *SlabPool, buf: *buffer.Buffer) void {
         if (isSlabSoleIdleForFree(buf)) {
             if (buf.isResident()) {
                 self.queue.evictBufferResident(buf.raw);
                 self.queue.commitResidency();
-                buf.clearResident();
-                self.alloc_hold_ctx.noteOwnerTeardownResidencyEvicted(buf.len);
             }
+            buf.clearResident();
             buf.deinitSoleIdlePurge();
         } else {
             if (buf.ownerHold()) |h| {
