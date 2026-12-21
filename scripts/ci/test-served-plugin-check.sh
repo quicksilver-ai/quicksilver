@@ -370,7 +370,7 @@ rc=0; out="$(/bin/bash "$RUN_TEST" "$CHECK_SCRIPT" \
   --key-os macOS \
   --key-arch ARM64 \
   --output-file "$TMP/res-pr.env" 2>&1)" || rc=$?
-want_kit_key="kit_key=qs-served-plugin-kit-26.12.3-0123456789abcdef0123456789abcdef01234567-macOS-ARM64"
+want_kit_key="kit_key=qs-served-plugin-kit-v2-26.12.3-0123456789abcdef0123456789abcdef01234567-macOS-ARM64"
 if [ "$rc" -eq 0 ] \
    && grep -Fq "pin_sha=$GOOD_SHA" "$TMP/res-pr.env" \
    && grep -Fq "resolved_sha=$GOOD_SHA" "$TMP/res-pr.env" \
@@ -618,6 +618,24 @@ rc=0; out="$(/bin/bash "$RUN_TEST" "$CHECK_SCRIPT" \
   --quicksilver-dir "$QS_DIR" \
   --kit-dir "$KIT_DIR" \
   --zig-global-cache "$SEEDED_ZGC" 2>&1)" || rc=$?
+# Also test --mode seed-deps --stub-kit (Linux dep-seeding path without a built macOS kit)
+# while the local HTTP server is still running, with a .path mlx_serve_kit dep in build.zig.zon.
+cp -R "$TMP/seed-co" "$TMP/seed-co-stub"
+rm -rf "$TMP/seed-co-stub/.kit"
+python3 - "$TMP/seed-co-stub/plugins/qwen4_hint8/build.zig.zon" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+txt = txt.replace(".dependencies = .{", '.dependencies = .{\n        .mlx_serve_kit = .{ .path = "../../.kit/kit", .lazy = true },', 1)
+p.write_text(txt, encoding="utf-8")
+PY
+SEEDED_STUB_ZGC="$TMP/seeded-stub-zgc"
+rc_stub=0; out_stub="$(/bin/bash "$RUN_TEST" "$CHECK_SCRIPT" \
+  --mode seed-deps \
+  --stub-kit \
+  --checkout-dir "$TMP/seed-co-stub" \
+  --quicksilver-dir "$QS_DIR" \
+  --zig-global-cache "$SEEDED_STUB_ZGC" 2>&1)" || rc_stub=$?
 kill "$HTTP_PID" 2>/dev/null || true
 wait "$HTTP_PID" 2>/dev/null || true
 rm -rf "$SRV_DIR"
@@ -643,6 +661,29 @@ if [ "$rc" -eq 0 ]; then
   fi
 else
   fail "S13 seed-deps" "rc=$rc out=$out"
+fi
+if [ "$rc_stub" -eq 0 ] && [ ! -e "$TMP/seed-co-stub/.kit" ]; then
+  rc_stub_off=0; out_stub_off="$(/bin/bash "$RUN_TEST" "$CHECK_SCRIPT" \
+    --mode pr \
+    --repo-url "$BARE" \
+    --pin-file "$PIN" \
+    --quicksilver-dir "$QS_DIR" \
+    --kit-dir "$KIT_DIR" \
+    --zig-global-cache "$SEEDED_STUB_ZGC" 2>&1)" || rc_stub_off=$?
+  rc_combo=0; out_combo="$(/bin/bash "$RUN_TEST" "$CHECK_SCRIPT" \
+    --mode seed-deps \
+    --stub-kit \
+    --kit-dir "$KIT_DIR" \
+    --checkout-dir "$TMP/seed-co-stub" \
+    --quicksilver-dir "$QS_DIR" \
+    --zig-global-cache "$TMP/combo-zgc" 2>&1)" || rc_combo=$?
+  if [ "$rc_stub_off" -eq 0 ] && grep -Fq "PASS served-plugin-check (pr): $URL_DEP_SHA" <<< "$out_stub_off" && [ "$rc_combo" -ne 0 ]; then
+    pass "S13b --mode seed-deps --stub-kit populates offline cache without touching checkout and refuses --kit-dir combo"
+  else
+    fail "S13b stub-kit offline check" "rc_stub_off=$rc_stub_off rc_combo=$rc_combo out_stub_off=$out_stub_off out_combo=$out_combo"
+  fi
+else
+  fail "S13b seed-deps --stub-kit" "rc_stub=$rc_stub kit_exists=$([ -e "$TMP/seed-co-stub/.kit" ] && echo yes || echo no) out_stub=$out_stub"
 fi
 
 echo "Summary: $PASS passed, $FAIL failed"

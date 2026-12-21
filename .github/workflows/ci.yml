@@ -59,22 +59,21 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  seed-served-plugin-kit:
-    name: Seed served plugin kit
-    timeout-minutes: 25
-    runs-on: xcode-27
+  seed-served-plugin-deps:
+    name: Seed served plugin Zig deps
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
     outputs:
-      kit_key: ${{ steps.kit-pin.outputs.kit_key }}
-      deps_key: ${{ steps.kit-pin.outputs.deps_key }}
+      deps_key: ${{ steps.deps-pin.outputs.deps_key }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - name: Resolve pinned served plugin commit and cache keys
-        id: kit-pin
+      - name: Resolve pinned served plugin Zig deps cache key
+        id: deps-pin
         run: |
-          out_file="$RUNNER_TEMP/resolve.env"
+          out_file="$RUNNER_TEMP/deps-resolve.env"
           scripts/ci/run-test scripts/ci/check-served-plugin.sh \
             --mode resolve \
             --repo-url https://github.com/davidtai/plugins \
@@ -85,30 +84,12 @@ jobs:
             --output-file "$out_file"
           cat "$out_file" >> "$GITHUB_OUTPUT"
 
-      - name: Cache served plugin kit and mlx stage
-        id: kit-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/plugins/.kit
-            ${{ runner.temp }}/plugins/.kit-src/lib/mlx
-          key: ${{ steps.kit-pin.outputs.kit_key }}
-
-      - name: Stage served plugin kit via plugin owner script on cache miss
-        if: steps.kit-cache.outputs.cache-hit != 'true'
-        env:
-          MLX_SERVE_KIT_FROM_SOURCE: "1"
-        run: |
-          brew install cmake webp
-          bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
-          "$RUNNER_TEMP/plugins/scripts/fetch-kit.sh"
-
       - name: Cache served plugin Zig package dependencies
         id: deps-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/served-plugin-zgc/p
-          key: ${{ steps.kit-pin.outputs.deps_key }}
+          path: .served-plugin-deps/zgc/p
+          key: ${{ steps.deps-pin.outputs.deps_key }}
 
       - name: Fetch served plugin Zig package graph via zig build --fetch=all on cache miss
         if: steps.deps-cache.outputs.cache-hit != 'true'
@@ -117,43 +98,35 @@ jobs:
           zig_dir="$(mktemp -d "$RUNNER_TEMP/zig-seed.XXXXXX")"
           bash scripts/ci/fetch-pinned.sh zig "$zig_dir/zig.tar.xz"
           tar -xf "$zig_dir/zig.tar.xz" -C "$zig_dir"
-          PATH="$zig_dir/zig-aarch64-macos-${ZIG_VER}:$PATH" \
+          PATH="$zig_dir/zig-x86_64-linux-${ZIG_VER}:$PATH" \
             scripts/ci/run-test scripts/ci/check-served-plugin.sh \
               --mode seed-deps \
+              --stub-kit \
               --checkout-dir "$RUNNER_TEMP/plugins" \
-              --kit-dir "$RUNNER_TEMP/plugins/.kit/kit" \
               --quicksilver-dir "$GITHUB_WORKSPACE" \
-              --zig-global-cache "$RUNNER_TEMP/served-plugin-zgc"
-
-      - name: Upload staged served plugin kit artifact for macOS job
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ${{ steps.kit-pin.outputs.kit_key }}
-          path: ${{ runner.temp }}/plugins/.kit/kit
-          retention-days: 1
-          if-no-files-found: error
+              --zig-global-cache "$PWD/.served-plugin-deps/zgc"
 
       - name: Upload seeded served plugin Zig package cache for macOS job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ steps.kit-pin.outputs.deps_key }}
-          path: ${{ runner.temp }}/served-plugin-zgc/p
+          name: ${{ steps.deps-pin.outputs.deps_key }}
+          path: .served-plugin-deps/zgc/p
           retention-days: 1
           if-no-files-found: error
 
   build-and-test-macos:
-    needs: [route, seed-mlx-wheel, seed-served-plugin-kit]
+    needs: [route, seed-mlx-wheel, seed-served-plugin-deps]
     if: ${{ !cancelled() }}
-    runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && needs.seed-served-plugin-kit.result == 'success' && fromJSON(needs.route.outputs.routes)['build-and-test-macos']) || 'ubuntu-24.04' }}
+    runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && needs.seed-served-plugin-deps.result == 'success' && fromJSON(needs.route.outputs.routes)['build-and-test-macos']) || 'ubuntu-24.04' }}
     steps:
       - name: Verify prerequisite route and seed jobs succeeded
         env:
           ROUTE_RESULT: ${{ needs.route.result }}
           MLX_SEED_RESULT: ${{ needs.seed-mlx-wheel.result }}
-          PLUGIN_SEED_RESULT: ${{ needs.seed-served-plugin-kit.result }}
+          PLUGIN_DEPS_SEED_RESULT: ${{ needs.seed-served-plugin-deps.result }}
         run: |
-          if [ "$ROUTE_RESULT" != "success" ] || [ "$MLX_SEED_RESULT" != "success" ] || [ "$PLUGIN_SEED_RESULT" != "success" ]; then
-            echo "::error::Prerequisite job failed (route=$ROUTE_RESULT, seed-mlx-wheel=$MLX_SEED_RESULT, seed-served-plugin-kit=$PLUGIN_SEED_RESULT)"
+          if [ "$ROUTE_RESULT" != "success" ] || [ "$MLX_SEED_RESULT" != "success" ] || [ "$PLUGIN_DEPS_SEED_RESULT" != "success" ]; then
+            echo "::error::Prerequisite job failed (route=$ROUTE_RESULT, seed-mlx-wheel=$MLX_SEED_RESULT, seed-served-plugin-deps=$PLUGIN_DEPS_SEED_RESULT)"
             exit 1
           fi
 
@@ -220,16 +193,43 @@ jobs:
           scripts/ci/run-test scripts/test-mg1-core-graph.sh
           zig build mg1-graph-audit -Dprecompile-metal=false
 
-      - name: Download seeded served plugin kit artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: Resolve pinned served plugin commit and kit cache key
+        id: served-plugin-pin
+        run: |
+          out_file="$RUNNER_TEMP/served-plugin-resolve.env"
+          scripts/ci/run-test scripts/ci/check-served-plugin.sh \
+            --mode resolve \
+            --repo-url https://github.com/davidtai/plugins \
+            --pin-file tests/consumer/served-plugin.pin \
+            --checkout-dir "$PWD/.zig-cache/served-plugin/plugins" \
+            --key-os "$RUNNER_OS" \
+            --key-arch "$RUNNER_ARCH" \
+            --output-file "$out_file"
+          cat "$out_file" >> "$GITHUB_OUTPUT"
+
+      - name: Cache served plugin kit and mlx stage
+        id: served-plugin-kit-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          name: ${{ needs.seed-served-plugin-kit.outputs.kit_key }}
-          path: ${{ runner.temp }}/served-plugin-kit
+          path: |
+            .zig-cache/served-plugin/plugins/.kit
+            .zig-cache/served-plugin/plugins/.kit-src/lib/mlx
+          key: ${{ steps.served-plugin-pin.outputs.kit_key }}
+
+      - name: Stage served plugin kit via plugin owner script on cache miss
+        if: steps.served-plugin-kit-cache.outputs.cache-hit != 'true'
+        env:
+          MLX_SERVE_KIT_FROM_SOURCE: "1"
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v cwebp >/dev/null 2>&1; then
+            brew install cmake webp
+          fi
+          "$PWD/.zig-cache/served-plugin/plugins/scripts/fetch-kit.sh"
 
       - name: Download seeded served plugin Zig package cache
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: ${{ needs.seed-served-plugin-kit.outputs.deps_key }}
+          name: ${{ needs.seed-served-plugin-deps.outputs.deps_key }}
           path: ${{ runner.temp }}/served-plugin-zgc/p
 
       - name: Served plugin compatibility check (`served-plugin-check`)
@@ -240,7 +240,8 @@ jobs:
               --mode pr \
               --repo-url https://github.com/davidtai/plugins \
               --pin-file tests/consumer/served-plugin.pin \
-              --kit-dir "$RUNNER_TEMP/served-plugin-kit"
+              --checkout-dir "$PWD/.zig-cache/served-plugin/plugins" \
+              --kit-dir "$PWD/.zig-cache/served-plugin/plugins/.kit/kit"
 
       - name: Quickengine registry ThreadSanitizer race tests (`zig build quickengine-tsan-test`)
         run: zig build quickengine-tsan-test
@@ -433,7 +434,7 @@ jobs:
             --repo-url https://github.com/davidtai/plugins \
             --served-branch feat/quicksilver-metal \
             --pin-file tests/consumer/served-plugin.pin \
-            --checkout-dir "$RUNNER_TEMP/plugins" \
+            --checkout-dir "$PWD/.zig-cache/served-plugin/plugins" \
             --key-os "$RUNNER_OS" \
             --key-arch "$RUNNER_ARCH" \
             --output-file "$out_file" \
@@ -451,8 +452,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ${{ runner.temp }}/plugins/.kit
-            ${{ runner.temp }}/plugins/.kit-src/lib/mlx
+            .zig-cache/served-plugin/plugins/.kit
+            .zig-cache/served-plugin/plugins/.kit-src/lib/mlx
           key: ${{ steps.drift-resolve.outputs.kit_key }}
 
       - name: Stage served plugin kit via plugin owner script on cache miss (report-only)
@@ -467,7 +468,7 @@ jobs:
           {
             brew install cmake webp \
               && bash scripts/ci/fetch-pinned.sh --verify metal-toolchain \
-              && "$RUNNER_TEMP/plugins/scripts/fetch-kit.sh"
+              && "$PWD/.zig-cache/served-plugin/plugins/scripts/fetch-kit.sh"
           } >"$stage_log" 2>&1 || rc=$?
           cat "$stage_log"
           echo "stage_rc=${rc}" >> "$GITHUB_OUTPUT"
@@ -491,8 +492,8 @@ jobs:
             --repo-url https://github.com/davidtai/plugins \
             --served-branch feat/quicksilver-metal \
             --pin-file tests/consumer/served-plugin.pin \
-            --checkout-dir "$RUNNER_TEMP/plugins" \
-            --kit-dir "$RUNNER_TEMP/plugins/.kit/kit" \
+            --checkout-dir "$PWD/.zig-cache/served-plugin/plugins" \
+            --kit-dir "$PWD/.zig-cache/served-plugin/plugins/.kit/kit" \
             --report-file "$report" || rc=$?
           echo "drift_rc=${rc}" >> "$GITHUB_OUTPUT"
           if [ "$rc" -ne 0 ]; then

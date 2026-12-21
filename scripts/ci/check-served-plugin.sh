@@ -21,6 +21,7 @@ KEY_ARCH=""
 OUTPUT_FILE=""
 REPORT_FILE=""
 ZIG_GLOBAL_CACHE_OVERRIDE=""
+STUB_KIT=0
 
 usage() {
   cat >&2 <<'EOF'
@@ -40,6 +41,7 @@ Options:
   --output-file <path>       Write key=value outputs (for --mode resolve)
   --report-file <path>       Write markdown status/error report (for drift/resolve)
   --zig-global-cache <path>  Override ZIG_GLOBAL_CACHE_DIR (used by seed-deps/pr/drift)
+  --stub-kit                 For --mode seed-deps only: use a scratch placeholder kit manifest so Linux seed jobs can fetch remote URL deps without building the macOS kit
 EOF
 }
 
@@ -59,6 +61,7 @@ while [ "$#" -gt 0 ]; do
     --output-file) OUTPUT_FILE="${2:?missing value for --output-file}"; shift 2 ;;
     --report-file) REPORT_FILE="${2:?missing value for --report-file}"; shift 2 ;;
     --zig-global-cache) ZIG_GLOBAL_CACHE_OVERRIDE="${2:?missing value for --zig-global-cache}"; shift 2 ;;
+    --stub-kit) STUB_KIT=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "FAIL: unknown option: $1" >&2; usage; exit 2 ;;
   esac
@@ -291,20 +294,49 @@ if [ "$MODE" = "seed-deps" ]; then
   if [ ! -f "$plugin_build_dir/build.zig" ] || [ ! -f "$plugin_build_dir/build.zig.zon" ]; then
     fail_with_report "missing $PLUGIN_SUBDIR/build.zig or build.zig.zon in $CHECKOUT_DIR"
   fi
-  kit_dir="$(stage_kit_for_checkout "$CHECKOUT_DIR")"
-  rel_qs="$(relpath_py "$QS_DIR" "$plugin_build_dir")"
-  # Clear local zig-pkg so Zig always populates $GLOBAL_CACHE/p/ with the verified package archives.
-  rm -rf "$plugin_build_dir/zig-pkg"
-  (
-    cd "$plugin_build_dir"
-    ZIG_GLOBAL_CACHE_DIR="$GLOBAL_CACHE" \
-      zig build --fetch=all \
-        --fork="$rel_qs" \
-        -Dquicksilver=true \
-        -Dprecompile-metal=false \
-        -Dmlx-serve-kit="$kit_dir" \
-        --cache-dir "$TMP/cache-fetch"
-  )
+  if [ "$STUB_KIT" -eq 1 ]; then
+    if [ -n "$KIT_DIR_OVERRIDE" ]; then
+      fail_with_report "--stub-kit cannot be combined with --kit-dir"
+    fi
+    seed_checkout="$TMP/seed-stub-checkout"
+    mkdir -p "$seed_checkout"
+    tar -C "$CHECKOUT_DIR" --exclude='.git' --exclude='.kit' --exclude='.kit-src' -cf - . \
+      | tar -C "$seed_checkout" -xf -
+    mkdir -p "$seed_checkout/.kit/kit"
+    cat > "$seed_checkout/.kit/kit/build.zig.zon" <<'ZON'
+.{
+    .name = .mlx_serve_kit,
+    .version = "0.0.0",
+    .fingerprint = 0xf5cd6b8ad76ae75f,
+    .paths = .{""},
+}
+ZON
+    seed_build_dir="$seed_checkout/$PLUGIN_SUBDIR"
+    rel_qs="$(relpath_py "$QS_DIR" "$seed_build_dir")"
+    rm -rf "$seed_build_dir/zig-pkg"
+    (
+      cd "$seed_build_dir"
+      ZIG_GLOBAL_CACHE_DIR="$GLOBAL_CACHE" \
+        zig build --fetch=all \
+          --fork="$rel_qs" \
+          --cache-dir "$TMP/cache-fetch"
+    )
+  else
+    kit_dir="$(stage_kit_for_checkout "$CHECKOUT_DIR")"
+    rel_qs="$(relpath_py "$QS_DIR" "$plugin_build_dir")"
+    # Clear local zig-pkg so Zig always populates $GLOBAL_CACHE/p/ with the verified package archives.
+    rm -rf "$plugin_build_dir/zig-pkg"
+    (
+      cd "$plugin_build_dir"
+      ZIG_GLOBAL_CACHE_DIR="$GLOBAL_CACHE" \
+        zig build --fetch=all \
+          --fork="$rel_qs" \
+          -Dquicksilver=true \
+          -Dprecompile-metal=false \
+          -Dmlx-serve-kit="$kit_dir" \
+          --cache-dir "$TMP/cache-fetch"
+    )
+  fi
   echo "PASS served-plugin-seed-deps: populated $GLOBAL_CACHE/p via zig build --fetch=all"
 elif [ "$MODE" = "resolve" ]; then
   if [ -z "$REPO_URL" ]; then
@@ -345,7 +377,7 @@ elif [ "$MODE" = "resolve" ]; then
     fail_with_report "resolved commit $RESOLVED_SHA has invalid KIT_VERSION ('$kit_ver') or MLX_SERVE_REF ('$kit_ref')"
   fi
   zon_sha="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()[:16])' "$CHECKOUT_DIR/$PLUGIN_SUBDIR/build.zig.zon")"
-  kit_key="qs-served-plugin-kit-${kit_ver}-${kit_ref}-${KEY_OS}-${KEY_ARCH}"
+  kit_key="qs-served-plugin-kit-v2-${kit_ver}-${kit_ref}-${KEY_OS}-${KEY_ARCH}"
   deps_key="qs-served-plugin-zgc-${zon_sha}-${KEY_OS}-${KEY_ARCH}"
 
   kv_out="$(printf 'pin_sha=%s\nresolved_sha=%s\nkit_key=%s\ndeps_key=%s\n' "$PIN_SHA" "$RESOLVED_SHA" "$kit_key" "$deps_key")"
