@@ -117,6 +117,8 @@ QS_HIDDEN void* qs_pipeline_compile(
     int math_mode,
     uint32_t jit_math_mode,
     uint32_t macro_mask,
+    const QsBackendFnConstant* constants,
+    uint32_t n_constants,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width);
 QS_HIDDEN void* qs_pipeline_compile_metallib(
@@ -124,6 +126,8 @@ QS_HIDDEN void* qs_pipeline_compile_metallib(
     const void* metallib_bytes,
     size_t metallib_len,
     const char* fn_name,
+    const QsBackendFnConstant* constants,
+    uint32_t n_constants,
     uint32_t* out_max_tg_threads,
     uint32_t* out_simd_width);
 QS_HIDDEN uint32_t qs_pipeline_static_tg_memory_length(void* pso);

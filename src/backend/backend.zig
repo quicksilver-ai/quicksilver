@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 pub const catalog = @import("backend_catalog");
 pub const quickdevice = @import("quickdevice");
 const qs_config = @import("../config.zig");
+const capability = @import("capability");
 const types = @import("../types.zig");
 const Error = types.Error;
 const MathMode = types.MathMode;
@@ -124,8 +125,11 @@ pub const DeviceInfo = struct {
     backend: BackendKind = .metal,
     name_buf: [128]u8 = @splat(0),
     name_len: usize = 0,
+    arch_name_buf: [64]u8 = @splat(0),
+    arch_name_len: usize = 0,
     max_buffer_bytes: u64 = 0,
     recommended_working_set_bytes: u64 = 0,
+    memory_size_bytes: u64 = 0,
     /// Optional static chip SLC exclusive budget (bytes; `0` = unset), populated once from
     /// `quickdevice`'s resolved `DeviceProfile.slc_exclusive_bytes` (#483 Rev 2.8 §4.4).
     slc_exclusive_bytes: u64 = 0,
@@ -133,11 +137,48 @@ pub const DeviceInfo = struct {
     max_threads_per_block: u32 = 0,
     warp_size: u32 = 0,
     api_version: u32 = 0,
+    resource_limit: u32 = 0,
+    gpu_core_count: u32 = 0,
     has_unified_memory: bool = false,
     matrix_accel: MatrixAccel = .none,
+    /// Raw Metal hardware and host OS observation (populated for Metal backends; zeroed for non-Metal).
+    observation: capability.QdObservation = .{},
+
+    /// Single-owner pure derivation of Metal `DeviceInfo` from a `QdObservation` via `capability.zig`.
+    /// Shared by both the built-in Metal backend (`metal.zig`) and host-side Metal plugin derivation (`registry.zig`).
+    pub fn fromMetalObservation(obs: capability.QdObservation) DeviceInfo {
+        var info: DeviceInfo = .{
+            .backend = .metal,
+            .max_buffer_bytes = obs.max_buffer_length,
+            .recommended_working_set_bytes = obs.recommended_working_set_size,
+            .memory_size_bytes = obs.memory_size_bytes,
+            .shared_mem_per_block_bytes = obs.max_threadgroup_memory_length,
+            .max_threads_per_block = obs.max_threads_per_threadgroup,
+            .warp_size = 32,
+            .api_version = capability.metalLanguageVersion(obs),
+            .resource_limit = capability.resourceLimit(obs),
+            .gpu_core_count = obs.gpu_cores,
+            .has_unified_memory = obs.has_unified_memory != 0,
+            .matrix_accel = if (capability.naxEligible(obs)) .apple_nax else .apple_simdgroup,
+            .observation = obs,
+        };
+        const span = obs.nameSlice();
+        const n = @min(span.len, info.name_buf.len);
+        @memcpy(info.name_buf[0..n], span[0..n]);
+        info.name_len = n;
+        const arch_span = obs.archNameSlice();
+        const an = @min(arch_span.len, info.arch_name_buf.len);
+        @memcpy(info.arch_name_buf[0..an], arch_span[0..an]);
+        info.arch_name_len = an;
+        return info;
+    }
 
     pub fn name(self: *const DeviceInfo) []const u8 {
         return self.name_buf[0..self.name_len];
+    }
+
+    pub fn archName(self: *const DeviceInfo) []const u8 {
+        return self.arch_name_buf[0..self.arch_name_len];
     }
 
     pub fn apiMajor(self: DeviceInfo) u16 {
@@ -161,6 +202,59 @@ pub const CompiledKernel = struct {
     /// or `null` when unavailable (e.g. backends or C ABI v2 plugins that do not report it).
     /// Callers enforcing an SRAM ceiling MUST treat `null` as fail-closed.
     static_tg_memory_bytes: ?u32,
+};
+
+pub const FnConstantKind = enum(u8) {
+    bool = 0,
+    int32 = 1,
+    uint32 = 2,
+};
+
+/// One Metal function-constant value (`[[function_constant(index)]]`). A bool holds 0 or 1.
+pub const FnConstant = extern struct {
+    index: u16,
+    kind: FnConstantKind,
+    _pad: u8 = 0,
+    value: u32,
+};
+
+/// Function-constant values for one pipeline, kept sorted by index with no duplicates, so equal
+/// sets have equal bytes. The empty set compiles exactly as `kernelCompile` does.
+pub const FnConstants = struct {
+    pub const capacity = 8;
+    pub const none: FnConstants = .{};
+
+    items: [capacity]FnConstant = undefined,
+    len: u8 = 0,
+
+    pub fn slice(self: *const FnConstants) []const FnConstant {
+        return self.items[0..self.len];
+    }
+
+    pub fn putBool(self: *FnConstants, index: u16, value: bool) Error!void {
+        return self.put(.{ .index = index, .kind = .bool, .value = @intFromBool(value) });
+    }
+
+    pub fn putInt32(self: *FnConstants, index: u16, value: i32) Error!void {
+        return self.put(.{ .index = index, .kind = .int32, .value = @bitCast(value) });
+    }
+
+    pub fn putUint32(self: *FnConstants, index: u16, value: u32) Error!void {
+        return self.put(.{ .index = index, .kind = .uint32, .value = value });
+    }
+
+    /// The one validator for a constant set: refuses a full set, a repeated index and a bool
+    /// that isn't 0 or 1.
+    pub fn put(self: *FnConstants, c: FnConstant) Error!void {
+        if (self.len == capacity) return Error.PipelineCompileFailed;
+        if (c.kind == .bool and c.value > 1) return Error.PipelineCompileFailed;
+        var at: usize = self.len;
+        while (at > 0 and self.items[at - 1].index > c.index) : (at -= 1) {}
+        if (at > 0 and self.items[at - 1].index == c.index) return Error.PipelineCompileFailed;
+        std.mem.copyBackwards(FnConstant, self.items[at + 1 .. self.len + 1], self.items[at..self.len]);
+        self.items[at] = .{ .index = c.index, .kind = c.kind, .value = c.value };
+        self.len += 1;
+    }
 };
 
 pub const RawBuffer = struct {
@@ -196,6 +290,7 @@ pub const BACKEND_CONFIG_FLAG_EAGER_V2: u32 = 1 << 0;
 
 pub const BackendConfig = extern struct {
     flags: u32 = 0,
+    metal_language_version: u32 = 0,
 };
 
 /// Single validator for `BackendConfig.flags` across all built-in backends.
@@ -259,8 +354,8 @@ pub const VTable = struct {
     bufferRetain: *const fn (buf: *anyopaque) ?*anyopaque,
     bufferPurge: ?*const fn (buf: *anyopaque) void,
     bufferRelease: *const fn (buf: *anyopaque) void,
-    copyH2D: *const fn (stream: *anyopaque, dst_buf: *anyopaque, dst_off: usize, src: []const u8) Error!void,
-    copyD2H: *const fn (stream: *anyopaque, dst: []u8, src_buf: *anyopaque, src_off: usize) Error!void,
+    copyH2D: *const fn (stream: *anyopaque, dst_buf: *anyopaque, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usize, src: []const u8) Error!void,
+    copyD2H: *const fn (stream: *anyopaque, dst: []u8, src_buf: *anyopaque, src_host_ptr: ?[*]const u8, src_len: usize, src_off: usize) Error!void,
 
     // Kernel compilation (MSL / NVRTC-PTX / hipRTC-HSACO)
     kernelCompile: *const fn (
@@ -269,6 +364,15 @@ pub const VTable = struct {
         source: []const u8,
         fn_name_z: [:0]const u8,
         math_mode: MathMode,
+    ) Error!CompiledKernel,
+    // Optional: compile with validated function-constant values (`FnConstants.put` owns set form).
+    kernelCompileFc: ?*const fn (
+        dev: *anyopaque,
+        lang: KernelLanguage,
+        source: []const u8,
+        fn_name_z: [:0]const u8,
+        math_mode: MathMode,
+        fc: *const FnConstants,
     ) Error!CompiledKernel,
     kernelRelease: *const fn (kernel: *anyopaque) void,
 
@@ -650,10 +754,10 @@ pub fn stubVTable(kind: BackendKind) VTable {
             return null;
         }
         fn bufferRelease(_: *anyopaque) void {}
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {
             return Error.UnsupportedOperation;
         }
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {
             return Error.UnsupportedOperation;
         }
         fn kernelCompile(_: *anyopaque, _: KernelLanguage, _: []const u8, _: [:0]const u8, _: MathMode) Error!CompiledKernel {
@@ -721,6 +825,7 @@ pub fn stubVTable(kind: BackendKind) VTable {
         .copyH2D = &Stub.copyH2D,
         .copyD2H = &Stub.copyD2H,
         .kernelCompile = &Stub.kernelCompile,
+        .kernelCompileFc = null,
         .kernelRelease = &Stub.kernelRelease,
         .eventCreate = &Stub.eventCreate,
         .eventRelease = &Stub.eventRelease,

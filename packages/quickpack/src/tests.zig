@@ -302,7 +302,7 @@ test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and
     try std.testing.expect(std.mem.indexOf(u8, d_metal_def.build_cmd.?, "zig build quickmetal -Doptimize=ReleaseFast") != null);
     const ep_metal = d_metal_def.resolveEntrypoint("metal").?;
     try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.dylib", ep_metal.library);
-    try std.testing.expectEqualStrings("qs_backend_plugin_init", ep_metal.symbol.?);
+    try std.testing.expectEqualStrings("qs_backend_plugin_init_v3", ep_metal.symbol.?);
     try std.testing.expectEqual(manifest.metal_backend_files.len, d_metal_def.files.items.len);
     for (d_metal_def.files.items) |f| {
         try std.testing.expect(!std.mem.eql(u8, f, "packages/quickpack"));
@@ -408,7 +408,7 @@ test "quickpack.manifest: path traversal, git argument-injection, endpoint, and 
     try std.testing.expect(!manifest.isSafeEndpointName(""));
 
     // C symbol identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
-    try std.testing.expect(manifest.isSafeCIdent("qs_backend_plugin_init"));
+    try std.testing.expect(manifest.isSafeCIdent("qs_backend_plugin_init_v3"));
     try std.testing.expect(manifest.isSafeCIdent("_qs_init_rdna4"));
     try std.testing.expect(!manifest.isSafeCIdent(""));
     try std.testing.expect(!manifest.isSafeCIdent("0init"));
@@ -8145,7 +8145,7 @@ test "#775: backend:* shorthands refuse non-backend kinds and allow YAML files/e
             \\    entrypoints:
             \\      metal:
             \\        library: zig-out/lib/custom_metal.dylib
-            \\        symbol: qs_backend_plugin_init
+            \\        symbol: qs_backend_plugin_init_v3
             \\
         );
         defer m.deinit();
@@ -8171,7 +8171,7 @@ test "#775: backend:* shorthands refuse non-backend kinds and allow YAML files/e
             \\    endpoint_overrides:
             \\      metal:
             \\        library: zig-out/lib/override_metal.dylib
-            \\        symbol: qs_backend_plugin_init
+            \\        symbol: qs_backend_plugin_init_v3
             \\
         );
         defer m_eo.deinit();
@@ -8191,11 +8191,11 @@ test "#775: backend:* shorthands refuse non-backend kinds and allow YAML files/e
         \\    entrypoints:
         \\      metal:
         \\        library: zig-out/lib/a.dylib
-        \\        symbol: qs_backend_plugin_init
+        \\        symbol: qs_backend_plugin_init_v3
         \\    endpoint_overrides:
         \\      metal:
         \\        library: zig-out/lib/b.dylib
-        \\        symbol: qs_backend_plugin_init
+        \\        symbol: qs_backend_plugin_init_v3
         \\
     ));
 }
@@ -9486,6 +9486,436 @@ test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with 
     });
 
     try std.testing.expectError(error.LockfileMalformed, fetcher.rollback(alloc, io));
+}
+
+test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/runtime-resolve.tsv)" {
+    const runtime_mod = @import("runtime.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tsv_bytes = fsopen.readAlloc(alloc, fsopen.CWD, "packages/quickpack/testdata/runtime-resolve.tsv", .{
+        .source = .typed,
+        .max_bytes = 256 * 1024,
+    }) catch try fsopen.readAlloc(alloc, fsopen.CWD, "testdata/runtime-resolve.tsv", .{
+        .source = .typed,
+        .max_bytes = 256 * 1024,
+    });
+    defer alloc.free(tsv_bytes);
+
+    const makeSlot = struct {
+        fn run(a: std.mem.Allocator, io_arg: std.Io, slot_dir: []const u8, marker_kind: []const u8) ![]u8 {
+            const cwd = std.Io.Dir.cwd();
+            const bin_dir = try std.fmt.allocPrint(a, "{s}/bin", .{slot_dir});
+            defer a.free(bin_dir);
+            const lib_dir = try std.fmt.allocPrint(a, "{s}/lib", .{slot_dir});
+            defer a.free(lib_dir);
+            try cwd.createDirPath(io_arg, bin_dir);
+            try cwd.createDirPath(io_arg, lib_dir);
+
+            const bin_file = try std.fmt.allocPrint(a, "{s}/qpk", .{bin_dir});
+            defer a.free(bin_file);
+            try cwd.writeFile(io_arg, .{ .sub_path = bin_file, .data = "qpk-stub\n" });
+
+            const lib_file = try std.fmt.allocPrint(a, "{s}/{s}", .{ lib_dir, runtime_mod.libFilename() });
+            errdefer a.free(lib_file);
+            try cwd.writeFile(io_arg, .{ .sub_path = lib_file, .data = "lib-stub\n" });
+
+            const bin_sha = try fetcher.sha256File(a, bin_file);
+            const lib_sha = try fetcher.sha256Path(a, lib_dir);
+            const marker_path = try std.fmt.allocPrint(a, "{s}/.qpk-runtime", .{slot_dir});
+            defer a.free(marker_path);
+
+            if (std.mem.eql(u8, marker_kind, "normal")) {
+                const rec = try runtime_mod.formatRuntimeRecord(a, "v1", "0000000000000000000000000000000000000000", bin_sha, lib_sha);
+                defer a.free(rec);
+                try cwd.writeFile(io_arg, .{ .sub_path = marker_path, .data = rec });
+            } else if (std.mem.eql(u8, marker_kind, "pre502")) {
+                const rec = try std.fmt.allocPrint(
+                    a,
+                    "v1\nversion=v1\ncommit=0000000000000000000000000000000000000000\nepoch=1\nbin_sha256={s}\nlib_sha256={s}\n",
+                    .{ &bin_sha, &lib_sha },
+                );
+                defer a.free(rec);
+                try cwd.writeFile(io_arg, .{ .sub_path = marker_path, .data = rec });
+            } else if (std.mem.eql(u8, marker_kind, "bad_marker")) {
+                const rec = try std.fmt.allocPrint(
+                    a,
+                    "v1\nversion=v1\ncommit=0000000000000000000000000000000000000000\nepoch=1\nlib_dir=.git\nbin_sha256={s}\nlib_sha256={s}\n",
+                    .{ &bin_sha, &lib_sha },
+                );
+                defer a.free(rec);
+                try cwd.writeFile(io_arg, .{ .sub_path = marker_path, .data = rec });
+            } else if (std.mem.eql(u8, marker_kind, "corrupt_hash")) {
+                const bad_sha: [64]u8 = @splat('0');
+                const rec = try runtime_mod.formatRuntimeRecord(a, "v1", "0000000000000000000000000000000000000000", bin_sha, bad_sha);
+                defer a.free(rec);
+                try cwd.writeFile(io_arg, .{ .sub_path = marker_path, .data = rec });
+            } else if (std.mem.eql(u8, marker_kind, "no_marker")) {
+                // Intentionally omit `.qpk-runtime`.
+            } else if (std.mem.eql(u8, marker_kind, "no_lib_file")) {
+                // Valid marker hashing bin/qpk and lib/other.txt, but missing libquicksilver.<ext>.
+                cwd.deleteFile(io_arg, lib_file) catch {};
+                const other_file = try std.fmt.allocPrint(a, "{s}/other.txt", .{lib_dir});
+                defer a.free(other_file);
+                try cwd.writeFile(io_arg, .{ .sub_path = other_file, .data = "not-the-lib\n" });
+                const other_lib_sha = try fetcher.sha256Path(a, lib_dir);
+                const rec = try runtime_mod.formatRuntimeRecord(a, "v1", "0000000000000000000000000000000000000000", bin_sha, other_lib_sha);
+                defer a.free(rec);
+                try cwd.writeFile(io_arg, .{ .sub_path = marker_path, .data = rec });
+            } else {
+                return error.InvalidMarkerKind;
+            }
+            return lib_file;
+        }
+    }.run;
+
+    const expandTokens = struct {
+        fn run(
+            a: std.mem.Allocator,
+            raw: []const u8,
+            qp_home: []const u8,
+            user_home: []const u8,
+            ex_lib: []const u8,
+            ex_rel_lib: []const u8,
+            missing_lib: []const u8,
+            slot_a: []const u8,
+            slot_b_lib: []const u8,
+        ) ![]u8 {
+            const pairs = [_]struct { k: []const u8, v: []const u8 }{
+                .{ .k = "$QP_HOME", .v = qp_home },
+                .{ .k = "$USER_HOME", .v = user_home },
+                .{ .k = "$EX_REL_LIB", .v = ex_rel_lib },
+                .{ .k = "$EX_LIB", .v = ex_lib },
+                .{ .k = "$MISSING_LIB", .v = missing_lib },
+                .{ .k = "$SLOT_A", .v = slot_a },
+                .{ .k = "$SLOT_B_LIB", .v = slot_b_lib },
+            };
+            var cur = try a.dupe(u8, raw);
+            for (pairs) |p| {
+                const next = try std.mem.replaceOwned(u8, a, cur, p.k, p.v);
+                a.free(cur);
+                cur = next;
+            }
+            return cur;
+        }
+    }.run;
+
+    var row_count: usize = 0;
+    var lines = std.mem.splitScalar(u8, tsv_bytes, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        row_count += 1;
+
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const row_id = cols.next() orelse return error.MalformedRow;
+        const setup_spec = cols.next() orelse return error.MalformedRow;
+        const env_spec = cols.next() orelse return error.MalformedRow;
+        const cwd_rel = cols.next() orelse return error.MalformedRow;
+        const qpk_exp = cols.next() orelse return error.MalformedRow;
+        _ = cols.next() orelse return error.MalformedRow; // py_expect (verified by test_bindings.py)
+
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const rel_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        const root = try fsopen.canonicalPath(a, rel_root);
+
+        const qp_home = try std.fmt.allocPrint(a, "{s}/qp_home", .{root});
+        const user_home = try std.fmt.allocPrint(a, "{s}/user_home", .{root});
+        const proj = try std.fmt.allocPrint(a, "{s}/proj", .{root});
+        const outside = try std.fmt.allocPrint(a, "{s}/outside", .{root});
+        const cwd_dir = std.Io.Dir.cwd();
+        for ([_][]const u8{ qp_home, user_home, proj, outside }) |d| {
+            try cwd_dir.createDirPath(io, d);
+        }
+
+        var slot_dirs: std.StringHashMapUnmanaged([]const u8) = .empty;
+        var expected_libs: std.StringHashMapUnmanaged([]const u8) = .empty;
+        const ex_lib = try std.fmt.allocPrint(a, "{s}/explicit/{s}", .{ root, runtime_mod.libFilename() });
+        const ex_rel_lib = try std.fmt.allocPrint(a, "../explicit/{s}", .{runtime_mod.libFilename()});
+        const missing_lib = try std.fmt.allocPrint(a, "{s}/missing/{s}", .{ root, runtime_mod.libFilename() });
+
+        if (!std.mem.eql(u8, setup_spec, "-")) {
+            var items = std.mem.splitScalar(u8, setup_spec, ',');
+            while (items.next()) |item| {
+                if (std.mem.startsWith(u8, item, "slot:")) {
+                    const name = item["slot:".len..];
+                    const sdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "normal"));
+                } else if (std.mem.startsWith(u8, item, "slot_pre502:")) {
+                    const name = item["slot_pre502:".len..];
+                    const sdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "pre502"));
+                } else if (std.mem.startsWith(u8, item, "slot_bad_marker:")) {
+                    const name = item["slot_bad_marker:".len..];
+                    const sdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "bad_marker"));
+                } else if (std.mem.startsWith(u8, item, "slot_corrupt_hash:")) {
+                    const name = item["slot_corrupt_hash:".len..];
+                    const sdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "corrupt_hash"));
+                } else if (std.mem.startsWith(u8, item, "slot_no_marker:")) {
+                    const name = item["slot_no_marker:".len..];
+                    const sdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "no_marker"));
+                } else if (std.mem.startsWith(u8, item, "slot_no_lib_file:")) {
+                    const name = item["slot_no_lib_file:".len..];
+                    const sdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "no_lib_file"));
+                } else if (std.mem.startsWith(u8, item, "slot_alt_in_home:")) {
+                    const name = item["slot_alt_in_home:".len..];
+                    const sdir = try std.fmt.allocPrint(a, "{s}/alt/{s}", .{ qp_home, name });
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "normal"));
+                } else if (std.mem.startsWith(u8, item, "current_alt:")) {
+                    const name = item["current_alt:".len..];
+                    try activation.link(a, io, qp_home, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
+                } else if (std.mem.startsWith(u8, item, "tc_symlink_slot:")) {
+                    const name = item["tc_symlink_slot:".len..];
+                    const tc_real = try std.fmt.allocPrint(a, "{s}/tc_real", .{qp_home});
+                    const sdir = try std.fmt.allocPrint(a, "{s}/quicksilver/{s}", .{ tc_real, name });
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "normal"));
+                    try activation.link(a, io, qp_home, tc_real, try std.fmt.allocPrint(a, "{s}/toolchains", .{qp_home}));
+                } else if (std.mem.startsWith(u8, item, "current_tc_symlink:")) {
+                    const name = item["current_tc_symlink:".len..];
+                    const sym_slot = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
+                    try activation.link(a, io, qp_home, sym_slot, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
+                } else if (std.mem.startsWith(u8, item, "pending_tc_symlink:")) {
+                    const name = item["pending_tc_symlink:".len..];
+                    const hdir = try std.fmt.allocPrint(a, "{s}/tc_real/quicksilver/.history/{s}", .{ qp_home, name });
+                    try cwd_dir.createDirPath(io, hdir);
+                    try cwd_dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/pending", .{hdir}), .data = "v1\n" });
+                } else if (std.mem.startsWith(u8, item, "pin_real_dir:")) {
+                    const name = item["pin_real_dir:".len..];
+                    const pin_d = try std.fmt.allocPrint(a, "{s}/.quickpack/runtime", .{proj});
+                    try slot_dirs.put(a, name, pin_d);
+                    try expected_libs.put(a, name, try makeSlot(a, io, pin_d, "normal"));
+                } else if (std.mem.startsWith(u8, item, "store_symlink_to_pin:")) {
+                    const name = item["store_symlink_to_pin:".len..];
+                    const real_store = try std.fmt.allocPrint(a, "{s}/real_store", .{root});
+                    try cwd_dir.createDirPath(io, real_store);
+                    try activation.link(a, io, real_store, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/runtime", .{real_store}));
+                    try activation.link(a, io, proj, real_store, try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj}));
+                } else if (std.mem.startsWith(u8, item, "pin_relative:")) {
+                    const name = item["pin_relative:".len..];
+                    const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
+                    try cwd_dir.createDirPath(io, store_d);
+                    const rel_target = try std.fmt.allocPrint(a, "../../qp_home/toolchains/quicksilver/{s}", .{name});
+                    try activation.link(a, io, store_d, rel_target, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                } else if (std.mem.startsWith(u8, item, "pin_to_file:")) {
+                    const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
+                    try cwd_dir.createDirPath(io, store_d);
+                    try activation.link(a, io, store_d, ex_lib, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                } else if (std.mem.startsWith(u8, item, "home_slot:")) {
+                    const name = item["home_slot:".len..];
+                    const key = try std.fmt.allocPrint(a, "HOME_{s}", .{name});
+                    const sdir = try std.fmt.allocPrint(a, "{s}/.quickpack/toolchains/quicksilver/{s}", .{ user_home, name });
+                    try slot_dirs.put(a, key, sdir);
+                    try expected_libs.put(a, key, try makeSlot(a, io, sdir, "normal"));
+                } else if (std.mem.startsWith(u8, item, "slot_outside:")) {
+                    const name = item["slot_outside:".len..];
+                    const sdir = try std.fmt.allocPrint(a, "{s}/outside_slot", .{root});
+                    try slot_dirs.put(a, name, sdir);
+                    try expected_libs.put(a, name, try makeSlot(a, io, sdir, "normal"));
+                } else if (std.mem.startsWith(u8, item, "pin:")) {
+                    const name = item["pin:".len..];
+                    const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
+                    try cwd_dir.createDirPath(io, store_d);
+                    try activation.link(a, io, store_d, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                } else if (std.mem.eql(u8, item, "pin_dangling")) {
+                    const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
+                    try cwd_dir.createDirPath(io, store_d);
+                    const bogus = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/nonexistent", .{qp_home});
+                    try activation.link(a, io, store_d, bogus, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                } else if (std.mem.eql(u8, item, "pin_outside")) {
+                    const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
+                    try cwd_dir.createDirPath(io, store_d);
+                    try activation.link(a, io, store_d, try std.fmt.allocPrint(a, "{s}/outside_slot", .{root}), try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                } else if (std.mem.startsWith(u8, item, "pin_chained:")) {
+                    const name = item["pin_chained:".len..];
+                    const hop = try std.fmt.allocPrint(a, "{s}/link_hop", .{qp_home});
+                    try activation.link(a, io, qp_home, slot_dirs.get(name).?, hop);
+                    const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
+                    try cwd_dir.createDirPath(io, store_d);
+                    try activation.link(a, io, store_d, hop, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                } else if (std.mem.startsWith(u8, item, "current:")) {
+                    const name = item["current:".len..];
+                    try activation.link(a, io, qp_home, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
+                } else if (std.mem.startsWith(u8, item, "home_current:")) {
+                    const name = item["home_current:".len..];
+                    const key = try std.fmt.allocPrint(a, "HOME_{s}", .{name});
+                    const uh_qp = try std.fmt.allocPrint(a, "{s}/.quickpack", .{user_home});
+                    try activation.link(a, io, uh_qp, slot_dirs.get(key).?, try std.fmt.allocPrint(a, "{s}/current", .{uh_qp}));
+                } else if (std.mem.startsWith(u8, item, "pending:")) {
+                    const name = item["pending:".len..];
+                    const hdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/.history/{s}", .{ qp_home, name });
+                    try cwd_dir.createDirPath(io, hdir);
+                    try cwd_dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/pending", .{hdir}), .data = "v1\n" });
+                } else if (std.mem.startsWith(u8, item, "journal:")) {
+                    const name = item["journal:".len..];
+                    const hdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/.history/{s}", .{ qp_home, name });
+                    try cwd_dir.createDirPath(io, hdir);
+                    try cwd_dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/journal", .{hdir}), .data = "stage=x\n" });
+                } else if (std.mem.startsWith(u8, item, "explicit:")) {
+                    const name = item["explicit:".len..];
+                    try cwd_dir.createDirPath(io, try std.fmt.allocPrint(a, "{s}/explicit", .{root}));
+                    try cwd_dir.writeFile(io, .{ .sub_path = ex_lib, .data = "explicit-stub\n" });
+                    try expected_libs.put(a, name, ex_lib);
+                } else if (std.mem.eql(u8, item, "intree_zigout")) {
+                    const zd = try std.fmt.allocPrint(a, "{s}/zig-out/lib", .{proj});
+                    try cwd_dir.createDirPath(io, zd);
+                    try cwd_dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ zd, runtime_mod.libFilename() }), .data = "intree-stub\n" });
+                } else if (std.mem.startsWith(u8, item, "subdir:")) {
+                    try cwd_dir.createDirPath(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ root, item["subdir:".len..] }));
+                } else {
+                    std.debug.print("unknown setup token '{s}' in {s}\n", .{ item, row_id });
+                    return error.UnknownSetupToken;
+                }
+            }
+        }
+
+        const slot_a = slot_dirs.get("A") orelse try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/A", .{qp_home});
+        const slot_b_lib = expected_libs.get("B") orelse try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/B/lib/{s}", .{ qp_home, runtime_mod.libFilename() });
+
+        var qs_lib: ?[]const u8 = null;
+        var qp_home_val: ?[]const u8 = null;
+        var home_val: ?[]const u8 = null;
+        if (!std.mem.eql(u8, env_spec, "-")) {
+            var kvs = std.mem.splitScalar(u8, env_spec, ',');
+            while (kvs.next()) |kv| {
+                const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return error.MalformedEnv;
+                const k = kv[0..eq];
+                const v = try expandTokens(a, kv[eq + 1 ..], qp_home, user_home, ex_lib, ex_rel_lib, missing_lib, slot_a, slot_b_lib);
+                if (std.mem.eql(u8, k, declaration.QUICKSILVER_LIB_VAR)) {
+                    qs_lib = v;
+                } else if (std.mem.eql(u8, k, declaration.QUICKPACK_HOME_VAR)) {
+                    qp_home_val = v;
+                } else if (std.mem.eql(u8, k, declaration.HOME_VAR)) {
+                    home_val = v;
+                }
+            }
+        }
+
+        const row_cwd = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, cwd_rel });
+        var invalid_cand: ?[]u8 = null;
+        defer if (invalid_cand) |c| alloc.free(c);
+        const res_or_err = runtime_mod.resolve(alloc, io, .{
+            .quicksilver_lib = qs_lib,
+            .home = .{ .quickpack_home = qp_home_val, .home = home_val },
+            .cwd = row_cwd,
+        }, &invalid_cand);
+
+        if (std.mem.eql(u8, qpk_exp, "none")) {
+            var sel_opt = res_or_err catch |err| {
+                std.debug.print("{s}: expected none, got error.{s} ({s})\n", .{ row_id, @errorName(err), invalid_cand orelse "" });
+                return error.TestExpectedEqual;
+            };
+            defer if (sel_opt) |*s| s.deinit(alloc);
+            if (sel_opt != null) {
+                std.debug.print("{s}: expected none, got selected\n", .{row_id});
+                return error.TestExpectedEqual;
+            }
+        } else if (std.mem.startsWith(u8, qpk_exp, "selected:")) {
+            const want_key = qpk_exp["selected:".len..];
+            const want_path = expected_libs.get(want_key) orelse return error.MissingExpectedKey;
+            var sel_opt = res_or_err catch |err| {
+                std.debug.print("{s}: expected selected({s}), got error.{s} ({s})\n", .{ row_id, want_key, @errorName(err), invalid_cand orelse "" });
+                return error.TestExpectedEqual;
+            };
+            defer if (sel_opt) |*s| s.deinit(alloc);
+            const sel = sel_opt orelse {
+                std.debug.print("{s}: expected selected({s}), got none\n", .{ row_id, want_key });
+                return error.TestExpectedEqual;
+            };
+            // Exported library path must always be absolute (B1 / design §5.3).
+            try std.testing.expect(sel.lib_path.len > 0 and sel.lib_path[0] == '/');
+            const got_canon = try fsopen.canonicalPath(a, sel.lib_path);
+            const want_canon = try fsopen.canonicalPath(a, want_path);
+            try std.testing.expectEqualStrings(want_canon, got_canon);
+        } else if (std.mem.startsWith(u8, qpk_exp, "invalid:")) {
+            const want_reason = qpk_exp["invalid:".len..];
+            if (res_or_err) |sel_opt_val| {
+                var sel_opt = sel_opt_val;
+                defer if (sel_opt) |*s| s.deinit(alloc);
+                std.debug.print("{s}: expected invalid({s}), got {s}\n", .{ row_id, want_reason, if (sel_opt != null) "selected" else "none" });
+                return error.TestExpectedEqual;
+            } else |err| {
+                const reason = runtime_mod.InvalidReason.fromError(err) orelse return err;
+                try std.testing.expectEqualStrings(want_reason, reason.tag());
+                try std.testing.expect(invalid_cand != null);
+            }
+        } else {
+            return error.UnknownExpect;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 32), row_count);
+}
+
+test "runtime.resolve: checkAllAllocationFailures on V29 directory QUICKSILVER_LIB has no double-free or leak" {
+    const runtime_mod = @import("runtime.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, io_arg: std.Io, dir_path: []const u8) !void {
+            var invalid_cand: ?[]u8 = null;
+            defer if (invalid_cand) |c| alloc.free(c);
+            const res_or_err = runtime_mod.resolve(alloc, io_arg, .{
+                .quicksilver_lib = dir_path,
+                .home = .{ .quickpack_home = null, .home = null },
+                .cwd = dir_path,
+            }, &invalid_cand);
+            if (res_or_err) |sel_opt_val| {
+                var sel_opt = sel_opt_val;
+                defer if (sel_opt) |*s| s.deinit(alloc);
+                return error.TestExpectedEqual;
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try std.testing.expectEqual(error.MissingLibrary, err);
+                try std.testing.expect(invalid_cand != null);
+            }
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        Scenario.run,
+        .{ io, root },
+    );
+}
+
+test "runtime: checkToolchainPin enforces manifest toolchain.quicksilver before build/link (M5/N3)" {
+    const runtime_mod = @import("runtime.zig");
+    try runtime_mod.checkToolchainPin(null, "0.2.0");
+    try runtime_mod.checkToolchainPin("", "0.2.0");
+    try runtime_mod.checkToolchainPin("0.2.0", "0.2.0");
+    try std.testing.expectError(
+        error.ToolchainVersionMismatch,
+        runtime_mod.checkToolchainPin("0.1.0", "0.2.0"),
+    );
+}
+
+test "declaration: QPK_RUNTIME_LIB is reserved against recipe env overrides (R4/D5)" {
+    try std.testing.expect(declaration.isReservedKey(declaration.QPK_RUNTIME_LIB_VAR));
+    try std.testing.expectError(
+        error.ReservedOutputKey,
+        declaration.checkNotReservedKey(declaration.QPK_RUNTIME_LIB_VAR, "adapter env", "test.yaml"),
+    );
 }
 
 test {

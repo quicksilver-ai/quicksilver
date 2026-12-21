@@ -46,7 +46,11 @@ static uint32_t read_gpu_core_count_matching(CFMutableDictionaryRef match) {
 
 static uint32_t read_gpu_core_count(uint64_t registry_id) {
     if (registry_id == 0u) return 0u;
-    return read_gpu_core_count_matching(IORegistryEntryIDMatching(registry_id));
+    uint32_t cores = read_gpu_core_count_matching(IORegistryEntryIDMatching(registry_id));
+    if (cores == 0u) {
+        cores = read_gpu_core_count_matching(IOServiceMatching("AGXAccelerator"));
+    }
+    return cores;
 }
 
 static int parse_u32_component(const char** p, uint32_t* out_val) {
@@ -110,12 +114,32 @@ static void read_os_version_triple(uint32_t* out_major, uint32_t* out_minor, uin
     qd_observe_parse_os_version(buf, out_major, out_minor, out_patch);
 }
 
+static uint64_t read_host_memory_size_bytes(void) {
+    uint64_t memsize = 0;
+    size_t len = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) != 0 || len != sizeof(memsize)) {
+        return 0;
+    }
+    return memsize;
+}
+
+static uint32_t read_iogpu_resource_limit_raw(void) {
+    uint64_t rsrc_limit = 0;
+    size_t len = sizeof(rsrc_limit);
+    if (sysctlbyname("iogpu.rsrc_limit", &rsrc_limit, &len, NULL, 0) != 0) {
+        return 0;
+    }
+    return (rsrc_limit > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)rsrc_limit;
+}
+
 QD_OBSERVE_HIDDEN int qd_observe_device(void* dev, QdObservation* out_obs) {
     if (dev == NULL || out_obs == NULL) {
         return -1;
     }
     memset(out_obs, 0, sizeof(*out_obs));
     read_os_version_triple(&out_obs->os_major, &out_obs->os_minor, &out_obs->os_patch);
+    out_obs->memory_size_bytes = read_host_memory_size_bytes();
+    out_obs->iogpu_resource_limit = read_iogpu_resource_limit_raw();
     @autoreleasepool {
         id<MTLDevice> d = (__bridge id<MTLDevice>)dev;
         const char* nm = (d.name != nil && d.name.UTF8String != NULL)

@@ -359,68 +359,134 @@ test "KernelLanguage matches translated include/quicksilver_backend.h QsKernelLa
     try std.testing.expectEqual(zig_names.len, c_lang_count);
 }
 
-fn comptimeAssertCompatibleCAbiType(comptime Z: type, comptime C: type, comptime context: []const u8) void {
+fn checkSameCFnSig(comptime ZFn: type, comptime CFn: type) ?[]const u8 {
+    const zf = @typeInfo(ZFn).@"fn";
+    const cf = @typeInfo(CFn).@"fn";
+    if (!std.meta.eql(zf.attrs.@"callconv", cf.attrs.@"callconv")) return "calling convention mismatch";
+    if (zf.attrs.varargs != cf.attrs.varargs) return "varargs mismatch";
+    if (zf.param_types.len != cf.param_types.len) return "param count mismatch";
+    if (checkCompatibleCAbiType(zf.return_type.?, cf.return_type.?)) |r| return r;
+    inline for (zf.param_types, cf.param_types) |zp, cp| {
+        if (checkCompatibleCAbiType(zp.?, cp.?)) |r| return r;
+    }
+    return null;
+}
+
+/// Stricter C-ABI type compatibility check (§8.1):
+/// - Matching primitive classes (`void`, `int` bits+signedness, `float` bits, `array` len+elem, `opaque`).
+/// - Matching optionality/nullability on both sides (`?*T`, `?[*]T`, `?[*:0]T`, and C `[*c]T` are nullable;
+///   non-optional `*T` / `[*]T` are non-nullable).
+/// - Pointer pairs always compare `is_const`, `is_allowzero` (when neither side is `[*c]`),
+///   `sentinel` (exact on non-`[*c]` pairs; against `[*c]`, only `null` or `0` on `u8` is accepted),
+///   and recurse on the pointee (including `opaque`, `int`, `pointer`, `optional`, `array`, `struct`, `fn`).
+fn checkCompatibleCAbiType(comptime Z: type, comptime C: type) ?[]const u8 {
     const zi = @typeInfo(Z);
     const ci = @typeInfo(C);
-    if (zi == .void and ci == .void) return;
+    if (zi == .void and ci == .void) return null;
+    if (zi == .@"opaque" and ci == .@"opaque") return null;
     if (zi == .int and ci == .int) {
         if (zi.int.bits != ci.int.bits or zi.int.signedness != ci.int.signedness) {
-            @compileError("C ABI int mismatch at " ++ context ++ ": " ++ @typeName(Z) ++ " vs " ++ @typeName(C));
+            return "int width or signedness mismatch";
         }
-        return;
+        return null;
     }
     if (zi == .float and ci == .float) {
-        if (zi.float.bits != ci.float.bits) {
-            @compileError("C ABI float mismatch at " ++ context ++ ": " ++ @typeName(Z) ++ " vs " ++ @typeName(C));
-        }
-        return;
+        if (zi.float.bits != ci.float.bits) return "float width mismatch";
+        return null;
     }
-    // Unwrap optional pointer vs C pointer (`[*c]` / `?*T` / `*T`).
+    if (zi == .array and ci == .array) {
+        if (zi.array.len != ci.array.len) return "array length mismatch";
+        return checkCompatibleCAbiType(zi.array.child, ci.array.child);
+    }
+    if (zi == .@"fn" and ci == .@"fn") {
+        return checkSameCFnSig(Z, C);
+    }
+    if (zi == .@"struct" and ci == .@"struct") {
+        if (@sizeOf(Z) != @sizeOf(C) or @alignOf(Z) != @alignOf(C)) return "struct size/align mismatch";
+        const z_fields = zi.@"struct".field_names;
+        const c_fields = ci.@"struct".field_names;
+        if (z_fields.len != c_fields.len) return "struct field count mismatch";
+        inline for (z_fields, c_fields) |zf, cf| {
+            if (!std.mem.eql(u8, zf, cf)) return "struct field name mismatch";
+        }
+        return null;
+    }
+
+    const z_is_nullable = (zi == .optional) or (zi == .pointer and zi.pointer.size == .c);
+    const c_is_nullable = (ci == .optional) or (ci == .pointer and ci.pointer.size == .c);
+
     const zp = switch (zi) {
         .pointer => |p| p,
         .optional => |o| switch (@typeInfo(o.child)) {
             .pointer => |p| p,
-            else => @compileError("C ABI unexpected optional at " ++ context ++ ": " ++ @typeName(Z)),
+            else => return "unexpected non-pointer optional on Zig side",
         },
-        else => @compileError("C ABI type class mismatch at " ++ context ++ ": " ++ @typeName(Z) ++ " vs " ++ @typeName(C)),
+        else => return "type class mismatch",
     };
     const cp = switch (ci) {
         .pointer => |p| p,
         .optional => |o| switch (@typeInfo(o.child)) {
             .pointer => |p| p,
-            else => @compileError("C ABI unexpected optional at " ++ context ++ ": " ++ @typeName(C)),
+            else => return "unexpected non-pointer optional on C side",
         },
-        else => @compileError("C ABI pointer class mismatch at " ++ context ++ ": " ++ @typeName(Z) ++ " vs " ++ @typeName(C)),
+        else => return "pointer class mismatch",
     };
-    // Both are pointers: verify function-pointer or struct pointees when non-opaque.
-    const zci = @typeInfo(zp.child);
-    const cci = @typeInfo(cp.child);
-    if (zci == .@"fn" and cci == .@"fn") {
-        comptimeAssertSameCFnSig(zp.child, cp.child, context);
-        return;
+
+    if (z_is_nullable != c_is_nullable) return "pointer optionality mismatch";
+    if (zp.attrs.@"const" != cp.attrs.@"const") return "pointer constness mismatch";
+
+    const either_c_ptr = (zp.size == .c) or (cp.size == .c);
+    if (!either_c_ptr) {
+        if (zp.attrs.@"allowzero" != cp.attrs.@"allowzero") return "pointer allowzero mismatch";
+        if (zp.sentinel_ptr != cp.sentinel_ptr) {
+            const zs = zp.sentinel();
+            const cs = cp.sentinel();
+            if (zs == null or cs == null or !std.meta.eql(zs.?, cs.?)) {
+                return "pointer sentinel mismatch";
+            }
+        }
+    } else {
+        // C pointers (`[*c]T`) cannot carry a sentinel in C syntax; accept either no sentinel
+        // or a NUL (`0`) sentinel on `u8` (C `const char*` / `char*` strings).
+        const non_c = if (zp.size == .c) cp else zp;
+        if (non_c.sentinel_ptr != null) {
+            if (non_c.child != u8 or non_c.sentinel().? != 0) {
+                return "unsupported sentinel against C pointer";
+            }
+        }
     }
-    if (zci == .@"struct" and cci == .@"struct") {
-        qs.backend.metal.comptimeAssertSameLayout(zp.child, cp.child);
-        return;
-    }
+
+    return checkCompatibleCAbiType(zp.child, cp.child);
 }
 
-fn comptimeAssertSameCFnSig(comptime ZFn: type, comptime CFn: type, comptime context: []const u8) void {
-    const zf = @typeInfo(ZFn).@"fn";
-    const cf = @typeInfo(CFn).@"fn";
-    if (!std.meta.eql(zf.attrs.@"callconv", cf.attrs.@"callconv")) {
-        @compileError("C ABI calling convention mismatch at " ++ context);
+fn comptimeAssertCompatibleCAbiType(comptime Z: type, comptime C: type, comptime context: []const u8) void {
+    if (comptime checkCompatibleCAbiType(Z, C)) |reason| {
+        @compileError("C ABI mismatch at " ++ context ++ " (" ++ @typeName(Z) ++ " vs " ++ @typeName(C) ++ "): " ++ reason);
     }
-    if (zf.attrs.varargs != cf.attrs.varargs) {
-        @compileError("C ABI varargs mismatch at " ++ context);
-    }
-    if (zf.param_types.len != cf.param_types.len) {
-        @compileError("C ABI param count mismatch at " ++ context);
-    }
-    comptimeAssertCompatibleCAbiType(zf.return_type.?, cf.return_type.?, context ++ " return");
-    inline for (zf.param_types, cf.param_types) |zp, cp| {
-        comptimeAssertCompatibleCAbiType(zp.?, cp.?, context ++ " param");
-    }
+    // For struct pointees, also run the full field-by-field layout assertion.
+    const zi = @typeInfo(Z);
+    const ci = @typeInfo(C);
+    const zp_opt: ?std.builtin.Type.Pointer = switch (zi) {
+        .pointer => |p| p,
+        .optional => |o| switch (@typeInfo(o.child)) {
+            .pointer => |p| p,
+            else => null,
+        },
+        else => null,
+    };
+    const cp_opt: ?std.builtin.Type.Pointer = switch (ci) {
+        .pointer => |p| p,
+        .optional => |o| switch (@typeInfo(o.child)) {
+            .pointer => |p| p,
+            else => null,
+        },
+        else => null,
+    };
+    if (zp_opt) |zp| if (cp_opt) |cp| {
+        if (@typeInfo(zp.child) == .@"struct" and @typeInfo(cp.child) == .@"struct") {
+            qs.backend.metal.comptimeAssertSameLayout(zp.child, cp.child);
+        }
+    };
 }
 
 fn comptimeAssertSameVTableSignatures(comptime ZVt: type, comptime CVt: type) void {
@@ -433,18 +499,89 @@ fn comptimeAssertSameVTableSignatures(comptime ZVt: type, comptime CVt: type) vo
     }
 }
 
-test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated include/quicksilver_backend.h" {
+fn expectEnumCDeclSweep(
+    comptime E: type,
+    comptime prefix: []const u8,
+    comptime exclude_prefixes: []const []const u8,
+    comptime cOrdinal: fn (E) i64,
+) !void {
+    const enum_info = @typeInfo(E).@"enum";
+    const c_decls: []const [:0]const u8 = @typeInfo(c_backend).@"struct".decl_names;
+    const zig_names: []const [:0]const u8 = enum_info.field_names;
+
+    // Direction 1 (Zig -> C): every Zig variant matches its literal `c_backend.*` ordinal.
+    inline for (enum_info.field_values) |fval| {
+        const variant: E = @fromBackingInt(@intCast(fval));
+        try std.testing.expectEqual(@as(i64, @intCast(fval)), cOrdinal(variant));
+    }
+
+    // Direction 2 (C -> Zig): every C declaration under `prefix` (outside excluded sub-prefixes)
+    // maps to a Zig variant, with exact 1-to-1 count.
+    var c_count: usize = 0;
+    outer: for (c_decls) |decl_name| {
+        if (!std.mem.startsWith(u8, decl_name, prefix)) continue;
+        for (exclude_prefixes) |ex| {
+            if (std.mem.startsWith(u8, decl_name, ex)) continue :outer;
+        }
+        c_count += 1;
+        const suffix = decl_name[prefix.len..];
+        var found_zig = false;
+        for (zig_names) |fname| {
+            if (std.ascii.eqlIgnoreCase(fname, suffix)) {
+                found_zig = true;
+                break;
+            }
+        }
+        if (!found_zig) {
+            std.debug.print("abi-facts FAIL: C constant '{s}' has no matching {s} variant\n", .{ decl_name, @typeName(E) });
+            try std.testing.expect(false);
+        }
+    }
+    try std.testing.expectEqual(zig_names.len, c_count);
+}
+
+fn expectNamedCConstantsMatchPrefix(
+    comptime prefix: []const u8,
+    comptime expected: []const struct { suffix: []const u8, host_val: i64, c_val: i64 },
+) !void {
+    inline for (expected) |row| {
+        try std.testing.expectEqual(row.host_val, row.c_val);
+    }
+    const c_decls: []const [:0]const u8 = @typeInfo(c_backend).@"struct".decl_names;
+    var c_count: usize = 0;
+    for (c_decls) |decl_name| {
+        if (!std.mem.startsWith(u8, decl_name, prefix)) continue;
+        c_count += 1;
+        const suffix = decl_name[prefix.len..];
+        var found = false;
+        for (expected) |row| {
+            if (std.mem.eql(u8, row.suffix, suffix)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std.debug.print("abi-facts FAIL: C constant '{s}' is not covered by host constant sweep\n", .{decl_name});
+            try std.testing.expect(false);
+        }
+    }
+    try std.testing.expectEqual(expected.len, c_count);
+}
+
+test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI structs/constants match include/quicksilver_backend.h" {
     const reg = qs.BackendRegistry;
     const hal = qs.backend;
     const assertSameLayout = qs.backend.metal.comptimeAssertSameLayout;
 
     comptime {
-        @setEvalBranchQuota(100_000);
+        @setEvalBranchQuota(200_000);
         // Struct layout parity against translated `include/quicksilver_backend.h`.
         assertSameLayout(reg.QsBackendConfig, c_backend.QsBackendConfig);
         assertSameLayout(reg.QsBackendDeviceInfo, c_backend.QsBackendDeviceInfo);
         assertSameLayout(reg.QsBackendRawBuffer, c_backend.QsBackendRawBuffer);
         assertSameLayout(reg.QsBackendCompiledKernel, c_backend.QsBackendCompiledKernel);
+        assertSameLayout(reg.QsBackendFnConstant, c_backend.QsBackendFnConstant);
+        assertSameLayout(hal.FnConstant, c_backend.QsBackendFnConstant);
         assertSameLayout(reg.QsBackendTiming, c_backend.QsBackendTiming);
         assertSameLayout(hal.ReplayCmd, c_backend.QsBackendReplayCmd);
         assertSameLayout(hal.ReplayBind, c_backend.QsBackendReplayBind);
@@ -452,43 +589,144 @@ test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated
         assertSameLayout(reg.QsBackendVTable, c_backend.QsBackendVTable);
         // Function-pointer signature parity (calling convention, return type, and every param type).
         comptimeAssertSameVTableSignatures(reg.QsBackendVTable, c_backend.QsBackendVTable);
+        // §8.1: pin single `QsBackendPluginInitFn` against translated header typedef.
+        comptimeAssertCompatibleCAbiType(?reg.QsBackendPluginInitFn, c_backend.QsBackendPluginInitFn, "QsBackendPluginInitFn");
+        // §8.1: `NUM_KINDS` is derived from `BackendKind`.
+        if (reg.NUM_KINDS != @typeInfo(qs.BackendKind).@"enum".field_names.len) {
+            @compileError("NUM_KINDS must equal BackendKind variant count");
+        }
 
-        // ABI version, config flag, init return codes, replay return codes, and barrier modes.
+        // ABI version, config flag, and command-status constants.
         if (reg.QS_BACKEND_ABI_VERSION != c_backend.QS_BACKEND_ABI_VERSION) {
             @compileError("QS_BACKEND_ABI_VERSION mismatch between registry.zig and quicksilver_backend.h");
         }
         if (reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2 != c_backend.QS_BACKEND_CONFIG_FLAG_EAGER_V2) {
             @compileError("QS_BACKEND_CONFIG_FLAG_EAGER_V2 mismatch");
         }
-        if (reg.QS_BACKEND_INIT_OK != c_backend.QS_BACKEND_INIT_OK or
-            reg.QS_BACKEND_INIT_ERR_NO_DEVICE != c_backend.QS_BACKEND_INIT_ERR_NO_DEVICE or
-            reg.QS_BACKEND_INIT_ERR_DEVICE_INFO != c_backend.QS_BACKEND_INIT_ERR_DEVICE_INFO or
-            reg.QS_BACKEND_INIT_ERR_CONFIG != c_backend.QS_BACKEND_INIT_ERR_CONFIG or
-            reg.QS_BACKEND_INIT_ERR_UNSUPPORTED != c_backend.QS_BACKEND_INIT_ERR_UNSUPPORTED)
-        {
-            @compileError("QsBackendInitRc mismatch between registry.zig and quicksilver_backend.h");
-        }
-        if (reg.QS_BACKEND_RC_OK != c_backend.QS_BACKEND_RC_OK or
-            reg.QS_BACKEND_RC_BAD_ARG != c_backend.QS_BACKEND_RC_BAD_ARG or
-            reg.QS_BACKEND_RC_SLOT_OVERFLOW != c_backend.QS_BACKEND_RC_SLOT_OVERFLOW or
-            reg.QS_BACKEND_RC_BAD_SHAPE != c_backend.QS_BACKEND_RC_BAD_SHAPE)
-        {
-            @compileError("QsBackendReplayRc mismatch between registry.zig and quicksilver_backend.h");
-        }
-        if (reg.QS_BACKEND_BARRIER_SCHEDULED != c_backend.QS_BACKEND_BARRIER_SCHEDULED or
-            reg.QS_BACKEND_BARRIER_NONE != c_backend.QS_BACKEND_BARRIER_NONE or
-            reg.QS_BACKEND_BARRIER_ALL != c_backend.QS_BACKEND_BARRIER_ALL)
-        {
-            @compileError("QsBackendBarrierMode mismatch between registry.zig and quicksilver_backend.h");
-        }
         if (hal.CMD_STATUS_NOT_TERMINAL != c_backend.QS_BACKEND_CMD_STATUS_NOT_TERMINAL) {
             @compileError("QS_BACKEND_CMD_STATUS_NOT_TERMINAL mismatch between backend.zig and quicksilver_backend.h");
         }
     }
 
-    try std.testing.expectEqual(@as(u32, 2), reg.QS_BACKEND_ABI_VERSION);
+    // §8.1 bidirectional enum parity sweeps (fail on any new/drifted C enumerator).
+    const Ord = struct {
+        fn kind(k: qs.BackendKind) i64 {
+            return switch (k) {
+                .metal => c_backend.QS_BACKEND_METAL,
+                .cuda => c_backend.QS_BACKEND_CUDA,
+                .hip => c_backend.QS_BACKEND_HIP,
+                .rdna4_hsa => c_backend.QS_BACKEND_RDNA4_HSA,
+            };
+        }
+        fn accel(a: hal.MatrixAccel) i64 {
+            return switch (a) {
+                .none => c_backend.QS_ACCEL_NONE,
+                .apple_simdgroup => c_backend.QS_ACCEL_APPLE_SIMDGROUP,
+                .apple_nax => c_backend.QS_ACCEL_APPLE_NAX,
+                .nvidia_wmma => c_backend.QS_ACCEL_NVIDIA_WMMA,
+                .amd_rdna4_wmma => c_backend.QS_ACCEL_AMD_RDNA4_WMMA,
+                .amd_mfma => c_backend.QS_ACCEL_AMD_MFMA,
+            };
+        }
+        fn domain(d: hal.MemoryDomain) i64 {
+            return switch (d) {
+                .unified_shared => c_backend.QS_MEM_UNIFIED_SHARED,
+                .device_local => c_backend.QS_MEM_DEVICE_LOCAL,
+                .host_pinned => c_backend.QS_MEM_HOST_PINNED,
+            };
+        }
+        fn fnConstKind(fk: hal.FnConstantKind) i64 {
+            return switch (fk) {
+                .bool => c_backend.QS_BACKEND_FN_CONSTANT_BOOL,
+                .int32 => c_backend.QS_BACKEND_FN_CONSTANT_INT32,
+                .uint32 => c_backend.QS_BACKEND_FN_CONSTANT_UINT32,
+            };
+        }
+    };
+    try expectEnumCDeclSweep(qs.BackendKind, "QS_BACKEND_", &.{
+        "QS_BACKEND_ABI_",
+        "QS_BACKEND_CONFIG_",
+        "QS_BACKEND_INIT_",
+        "QS_BACKEND_RC_",
+        "QS_BACKEND_BARRIER_",
+        "QS_BACKEND_CMD_",
+        "QS_BACKEND_FN_",
+        "QS_BACKEND_KIND_DEFINED",
+    }, Ord.kind);
+    try expectEnumCDeclSweep(hal.MatrixAccel, "QS_ACCEL_", &.{}, Ord.accel);
+    try expectEnumCDeclSweep(hal.MemoryDomain, "QS_MEM_", &.{}, Ord.domain);
+    try expectEnumCDeclSweep(hal.FnConstantKind, "QS_BACKEND_FN_CONSTANT_", &.{}, Ord.fnConstKind);
+
+    try expectNamedCConstantsMatchPrefix("QS_BACKEND_INIT_", &.{
+        .{ .suffix = "OK", .host_val = reg.QS_BACKEND_INIT_OK, .c_val = c_backend.QS_BACKEND_INIT_OK },
+        .{ .suffix = "ERR_NO_DEVICE", .host_val = reg.QS_BACKEND_INIT_ERR_NO_DEVICE, .c_val = c_backend.QS_BACKEND_INIT_ERR_NO_DEVICE },
+        .{ .suffix = "ERR_DEVICE_INFO", .host_val = reg.QS_BACKEND_INIT_ERR_DEVICE_INFO, .c_val = c_backend.QS_BACKEND_INIT_ERR_DEVICE_INFO },
+        .{ .suffix = "ERR_CONFIG", .host_val = reg.QS_BACKEND_INIT_ERR_CONFIG, .c_val = c_backend.QS_BACKEND_INIT_ERR_CONFIG },
+        .{ .suffix = "ERR_UNSUPPORTED", .host_val = reg.QS_BACKEND_INIT_ERR_UNSUPPORTED, .c_val = c_backend.QS_BACKEND_INIT_ERR_UNSUPPORTED },
+    });
+    try expectNamedCConstantsMatchPrefix("QS_BACKEND_RC_", &.{
+        .{ .suffix = "OK", .host_val = reg.QS_BACKEND_RC_OK, .c_val = c_backend.QS_BACKEND_RC_OK },
+        .{ .suffix = "BAD_ARG", .host_val = reg.QS_BACKEND_RC_BAD_ARG, .c_val = c_backend.QS_BACKEND_RC_BAD_ARG },
+        .{ .suffix = "SLOT_OVERFLOW", .host_val = reg.QS_BACKEND_RC_SLOT_OVERFLOW, .c_val = c_backend.QS_BACKEND_RC_SLOT_OVERFLOW },
+        .{ .suffix = "BAD_SHAPE", .host_val = reg.QS_BACKEND_RC_BAD_SHAPE, .c_val = c_backend.QS_BACKEND_RC_BAD_SHAPE },
+    });
+    try expectNamedCConstantsMatchPrefix("QS_BACKEND_BARRIER_", &.{
+        .{ .suffix = "SCHEDULED", .host_val = reg.QS_BACKEND_BARRIER_SCHEDULED, .c_val = c_backend.QS_BACKEND_BARRIER_SCHEDULED },
+        .{ .suffix = "NONE", .host_val = reg.QS_BACKEND_BARRIER_NONE, .c_val = c_backend.QS_BACKEND_BARRIER_NONE },
+        .{ .suffix = "ALL", .host_val = reg.QS_BACKEND_BARRIER_ALL, .c_val = c_backend.QS_BACKEND_BARRIER_ALL },
+    });
+
+    try std.testing.expectEqual(@as(u32, 3), reg.QS_BACKEND_ABI_VERSION);
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
-    try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, @sizeOf(u32)));
+    try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, 2 * @sizeOf(u32)));
+}
+
+test "§8.1: stricter C ABI signature checker rejects optionality, const, allowzero, sentinel, array, and pointee drift" {
+    const reg = qs.BackendRegistry;
+    comptime {
+        // Optionality mismatch (dropped `?` on `QsBackendTiming*` and on `void*`).
+        if (checkCompatibleCAbiType(*reg.QsBackendTiming, [*c]c_backend.QsBackendTiming) == null) {
+            @compileError("must reject non-optional *QsBackendTiming vs [*c]QsBackendTiming");
+        }
+        if (checkCompatibleCAbiType(*anyopaque, ?*anyopaque) == null) {
+            @compileError("must reject non-optional *anyopaque vs ?*anyopaque");
+        }
+        // Constness mismatch (including opaque pointees).
+        if (checkCompatibleCAbiType(?[*]u8, [*c]const u8) == null) {
+            @compileError("must reject mutable ?[*]u8 vs [*c]const u8");
+        }
+        if (checkCompatibleCAbiType(?*anyopaque, ?*const anyopaque) == null) {
+            @compileError("must reject mutable ?*anyopaque vs ?*const anyopaque");
+        }
+        // Allowzero mismatch on non-C pointers.
+        if (checkCompatibleCAbiType(*allowzero u8, *u8) == null) {
+            @compileError("must reject allowzero mismatch");
+        }
+        // Sentinel mismatch.
+        if (checkCompatibleCAbiType(?[*:0]const u8, ?[*]const u8) == null) {
+            @compileError("must reject sentinel mismatch between non-C pointers");
+        }
+        if (checkCompatibleCAbiType(?[*:1]const u8, [*c]const u8) == null) {
+            @compileError("must reject non-NUL sentinel against C pointer");
+        }
+        // Pointee type mismatch (opaque vs struct, u8 vs u32, array length).
+        if (checkCompatibleCAbiType(?*anyopaque, [*c]c_backend.QsBackendTiming) == null) {
+            @compileError("must reject opaque vs struct pointee");
+        }
+        if (checkCompatibleCAbiType(?[*]u8, [*c]u32) == null) {
+            @compileError("must reject u8 vs u32 pointee");
+        }
+        if (checkCompatibleCAbiType([32]u8, [64]u8) == null) {
+            @compileError("must reject inline array length mismatch");
+        }
+        // Positive sanity checks.
+        if (checkCompatibleCAbiType(?*reg.QsBackendTiming, [*c]c_backend.QsBackendTiming) != null) {
+            @compileError("must accept ?*QsBackendTiming vs [*c]QsBackendTiming");
+        }
+        if (checkCompatibleCAbiType(?[*:0]const u8, [*c]const u8) != null) {
+            @compileError("must accept ?[*:0]const u8 vs [*c]const u8");
+        }
+    }
 }
 
 fn expectManifestScript(
@@ -600,7 +838,7 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
         .{ .vt = &qs.backend.rdna4_hsa.vtable, .kind = .rdna4_hsa },
     }) |pair| {
         const exp = reg.exportZigVTable(pair.vt, "0.0.0");
-        try std.testing.expectEqualStrings(catalog.byKind(pair.kind).lib_name, std.mem.span(exp.name.?));
+        try std.testing.expectEqualStrings(catalog.byKind(pair.kind).lib_name, std.mem.sliceTo(&exp.name, 0));
     }
 
     // Generic `libquickrdna.so` remains explicitly rejected.

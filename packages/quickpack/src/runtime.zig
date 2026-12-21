@@ -5,6 +5,7 @@
 //! `.quickpack/runtime` for per-project `toolchain: quicksilver:` pinning.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const activation = @import("activation.zig");
 const approval = @import("approval.zig");
@@ -21,6 +22,31 @@ const Allocator = std.mem.Allocator;
 pub const BIN_SUBDIR = "bin";
 pub const LIB_SUBDIR = "lib";
 pub const STATE_MARKER = ".qpk-runtime";
+pub const TOOLCHAINS_SUBDIR = "toolchains/quicksilver";
+
+/// Build `<qp_home>/toolchains/quicksilver` from an already-resolved quickpack home path.
+pub fn toolchainsRootFromHome(allocator: Allocator, qp_home: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ qp_home, TOOLCHAINS_SUBDIR });
+}
+
+/// Build `.history/<version>` relative to a toolchains root.
+pub fn runtimeHistoryRel(allocator: Allocator, version: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, ".history/{s}", .{version});
+}
+
+/// Build `<toolchains_root>/.history/<version>` from an already-resolved toolchains root.
+pub fn runtimeHistoryDir(allocator: Allocator, tc_root: []const u8, version: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/.history/{s}", .{ tc_root, version });
+}
+
+/// Platform shared library filename for `libquicksilver`.
+pub fn libFilename() []const u8 {
+    return switch (builtin.os.tag) {
+        .macos => "libquicksilver.dylib",
+        .windows => "quicksilver.dll",
+        else => "libquicksilver.so",
+    };
+}
 
 /// Typed home/path environment resolved once at CLI startup via `qsenv`.
 pub const HomeEnv = struct {
@@ -28,19 +54,403 @@ pub const HomeEnv = struct {
     home: ?[]const u8 = null,
 };
 
-pub fn quickpackHome(allocator: Allocator, env: HomeEnv) ![]u8 {
-    if (env.quickpack_home) |h| {
-        if (h.len > 0) return allocator.dupe(u8, h);
+/// Typed inputs to `runtime.resolve` — the single decider for which `libquicksilver`
+/// library a process loads (`py-runtime-class` design rev 2.2, D1-D6, D7(b), one-hop D8).
+pub const ResolveEnv = struct {
+    quicksilver_lib: ?[]const u8 = null,
+    home: HomeEnv = .{},
+    cwd: []const u8,
+};
+
+pub const ResolveSource = enum {
+    quicksilver_lib,
+    project_pin,
+    home_current,
+};
+
+pub const ResolveError = error{
+    MissingLibrary,
+    PinSymlinkEscape,
+    NotASymlink,
+    MissingTarget,
+    ChainedSymlink,
+    NotADirectory,
+    TargetOutsideHome,
+    RecoveryPending,
+    MissingMarker,
+    InvalidMarker,
+    HashMismatch,
+};
+
+pub const InvalidReason = enum {
+    missing_library,
+    pin_symlink_escape,
+    not_a_symlink,
+    missing_target,
+    chained_symlink,
+    not_a_directory,
+    target_outside_home,
+    recovery_pending,
+    missing_marker,
+    invalid_marker,
+    hash_mismatch,
+
+    pub fn fromError(err: anyerror) ?InvalidReason {
+        return switch (err) {
+            error.MissingLibrary => .missing_library,
+            error.PinSymlinkEscape => .pin_symlink_escape,
+            error.NotASymlink => .not_a_symlink,
+            error.MissingTarget => .missing_target,
+            error.ChainedSymlink => .chained_symlink,
+            error.NotADirectory => .not_a_directory,
+            error.TargetOutsideHome => .target_outside_home,
+            error.RecoveryPending => .recovery_pending,
+            error.MissingMarker => .missing_marker,
+            error.InvalidMarker => .invalid_marker,
+            error.HashMismatch => .hash_mismatch,
+            else => null,
+        };
     }
-    const home = env.home orelse return error.HomeNotSet;
-    if (home.len == 0) return error.HomeNotSet;
-    return std.fmt.allocPrint(allocator, "{s}/.quickpack", .{home});
+
+    pub fn tag(self: InvalidReason) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn describe(self: InvalidReason) []const u8 {
+        return switch (self) {
+            .missing_library => "library file is missing or not a regular file",
+            .pin_symlink_escape => ".quickpack directory must not be a symlink",
+            .not_a_symlink => "runtime pointer must be a symlink",
+            .missing_target => "runtime symlink target does not exist",
+            .chained_symlink => "runtime symlink target must not be a symlink (one hop only)",
+            .not_a_directory => "runtime symlink target is not a directory",
+            .target_outside_home => "runtime symlink target must sit under QUICKPACK_HOME",
+            .recovery_pending => "runtime update recovery is pending; run `qpk runtime update` or `qpk runtime rollback` first",
+            .missing_marker => "runtime slot is missing .qpk-runtime state marker",
+            .invalid_marker => "runtime .qpk-runtime state marker is invalid",
+            .hash_mismatch => "runtime payload failed SHA-256 verification",
+        };
+    }
+};
+
+pub const SelectedRuntime = struct {
+    lib_path: []u8,
+    bin_dir: ?[]u8,
+    source: ResolveSource,
+
+    pub fn deinit(self: *SelectedRuntime, allocator: Allocator) void {
+        allocator.free(self.lib_path);
+        if (self.bin_dir) |b| allocator.free(b);
+    }
+};
+
+fn recordCandidate(allocator: Allocator, out: ?*?[]u8, path: []const u8) Allocator.Error!void {
+    if (out) |slot| {
+        if (slot.*) |prev| allocator.free(prev);
+        slot.* = null;
+        slot.* = try allocator.dupe(u8, path);
+    }
+}
+
+/// Checks `requested_ver` against a manifest's declared `toolchain.quicksilver` version (M5/N3).
+/// Runs before building or re-linking `current`; skipped when the manifest has no `toolchain:` block.
+pub fn checkToolchainPin(manifest_toolchain_ver: ?[]const u8, requested_ver: []const u8) error{ToolchainVersionMismatch}!void {
+    const want = manifest_toolchain_ver orelse return;
+    if (want.len == 0) return;
+    if (!std.mem.eql(u8, want, requested_ver)) {
+        std.debug.print(
+            "qpk runtime: requested version '{s}' disagrees with quickpack.yaml toolchain.quicksilver '{s}'\n",
+            .{ requested_ver, want },
+        );
+        return error.ToolchainVersionMismatch;
+    }
+}
+
+fn isStrictlyUnder(path: []const u8, dir: []const u8) bool {
+    if (std.mem.eql(u8, dir, "/")) return path.len > 1 and path[0] == '/';
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+}
+
+fn verifySlotDir(allocator: Allocator, io: std.Io, slot_dir: []const u8) (ResolveError || Allocator.Error)!void {
+    var dir = store.Dir.openPath(allocator, slot_dir) catch return error.MissingTarget;
+    defer dir.close();
+
+    const payload = (fsopen.readOptional(allocator, dir.fd, STATE_MARKER, .{
+        .source = .project,
+        .max_bytes = 4096,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidMarker,
+    }) orelse return error.MissingMarker;
+    defer allocator.free(payload);
+
+    verifyRuntimePayload(allocator, io, slot_dir, payload) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidSnapshot => return error.InvalidMarker,
+        error.HashMismatch => return error.HashMismatch,
+        else => return error.InvalidMarker,
+    };
+
+    var lib_dir = fsopen.openDirBeneath(allocator, dir.fd, LIB_SUBDIR) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MissingLibrary,
+    };
+    defer lib_dir.close();
+    const lib_st = (fsopen.statOptional(allocator, lib_dir.fd, libFilename(), .{
+        .source = .walk,
+        .max_bytes = 0,
+    }, .file) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MissingLibrary,
+    }) orelse return error.MissingLibrary;
+    _ = lib_st;
+}
+
+fn resolveLinkSlot(
+    allocator: Allocator,
+    io: std.Io,
+    home_env: HomeEnv,
+    parent_fd: fsopen.Fd,
+    parent_path: []const u8,
+    link_name: []const u8,
+    full_link_path: []const u8,
+    source: ResolveSource,
+    invalid_candidate: ?*?[]u8,
+) (ResolveError || Allocator.Error)!SelectedRuntime {
+    const link_st = fsopen.statNoFollow(allocator, parent_fd, link_name) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.MissingTarget;
+    };
+    if (link_st.kind != .symlink) {
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.NotASymlink;
+    }
+
+    const raw_target = fsopen.readLinkAt(allocator, parent_fd, link_name) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.MissingTarget;
+    };
+    defer allocator.free(raw_target);
+
+    const target_path = if (raw_target.len > 0 and raw_target[0] == '/')
+        try allocator.dupe(u8, raw_target)
+    else blk: {
+        const canon_parent = fsopen.canonicalPath(allocator, parent_path) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try recordCandidate(allocator, invalid_candidate, full_link_path);
+            return error.MissingTarget;
+        };
+        defer allocator.free(canon_parent);
+        break :blk try std.fs.path.resolve(allocator, &.{ canon_parent, raw_target });
+    };
+    defer allocator.free(target_path);
+
+    // Strictly one hop (D8): the target itself must be a real directory, never another symlink.
+    const target_st = fsopen.statNoFollow(allocator, fsopen.CWD, target_path) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.MissingTarget;
+    };
+    if (target_st.kind == .symlink) {
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.ChainedSymlink;
+    }
+    if (target_st.kind != .directory) {
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.NotADirectory;
+    }
+
+    // D8 + D7(b) deny-by-default: target must sit at `<canon_home>/toolchains/quicksilver/<safe_ver>`
+    // with no intermediate symlink under `<canon_home>`, so the pending-recovery check can never be skipped.
+    const qp_home = (try quickpackHomeOptional(allocator, home_env)) orelse {
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
+    };
+    defer allocator.free(qp_home);
+    const canon_home = fsopen.canonicalPath(allocator, qp_home) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
+    };
+    defer allocator.free(canon_home);
+    const expected_tc_root = try toolchainsRootFromHome(allocator, canon_home);
+    defer allocator.free(expected_tc_root);
+    const canon_tc_root = fsopen.canonicalPath(allocator, expected_tc_root) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
+    };
+    defer allocator.free(canon_tc_root);
+    if (!std.mem.eql(u8, canon_tc_root, expected_tc_root)) {
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
+    }
+    const canon_target = fsopen.canonicalPath(allocator, target_path) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.MissingTarget;
+    };
+    defer allocator.free(canon_target);
+
+    if (!isStrictlyUnder(canon_target, canon_tc_root)) {
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
+    }
+    const ver_part = canon_target[canon_tc_root.len + 1 ..];
+    if (ver_part.len == 0 or ver_part[0] == '.' or std.mem.indexOfScalar(u8, ver_part, '/') != null or !manifest.isSafeName(ver_part)) {
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
+    }
+
+    // D7(b): unconditionally check pending recovery without ever executing recovery.
+    var tc_dir = store.Dir.openPath(allocator, canon_tc_root) catch {
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.TargetOutsideHome;
+    };
+    defer tc_dir.close();
+    const history_rel = try runtimeHistoryRel(allocator, ver_part);
+    defer allocator.free(history_rel);
+    if (activation.hasPendingRecovery(allocator, tc_dir.fd, history_rel)) {
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return error.RecoveryPending;
+    }
+
+    verifySlotDir(allocator, io, canon_target) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, full_link_path);
+        return err;
+    };
+
+    const lib_path = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ canon_target, LIB_SUBDIR, libFilename() });
+    errdefer allocator.free(lib_path);
+    const bin_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ canon_target, BIN_SUBDIR });
+    return .{
+        .lib_path = lib_path,
+        .bin_dir = bin_dir,
+        .source = source,
+    };
+}
+
+/// Single decider for which `libquicksilver` a process loads (`QUICKSILVER_LIB` >
+/// `<cwd>/.quickpack/runtime` > `<home>/current`). Returns `SelectedRuntime` on hit,
+/// `null` when no runtime is selected, or a typed `ResolveError` on an invalid selected
+/// runtime (recording the offending candidate into `invalid_candidate` when non-null).
+/// Never runs recovery and never falls through past an invalid selected runtime.
+pub fn resolve(
+    allocator: Allocator,
+    io: std.Io,
+    env: ResolveEnv,
+    invalid_candidate: ?*?[]u8,
+) (ResolveError || Allocator.Error)!?SelectedRuntime {
+    // 1. Explicit user override: QUICKSILVER_LIB (empty counts as unset).
+    //    Exports canonical absolute path so children that change cwd still load the exact file.
+    if (env.quicksilver_lib) |explicit| {
+        if (explicit.len > 0) {
+            const explicit_abs = if (explicit[0] == '/')
+                try allocator.dupe(u8, explicit)
+            else
+                try std.fs.path.resolve(allocator, &.{ env.cwd, explicit });
+            defer allocator.free(explicit_abs);
+            const canon = fsopen.canonicalPath(allocator, explicit_abs) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try recordCandidate(allocator, invalid_candidate, explicit);
+                return error.MissingLibrary;
+            };
+            var canon_owned = true;
+            defer if (canon_owned) allocator.free(canon);
+            const st = fsopen.statNoFollow(allocator, fsopen.CWD, canon) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try recordCandidate(allocator, invalid_candidate, explicit);
+                return error.MissingLibrary;
+            };
+            if (st.kind != .file) {
+                try recordCandidate(allocator, invalid_candidate, explicit);
+                return error.MissingLibrary;
+            }
+            canon_owned = false;
+            return .{
+                .lib_path = canon,
+                .bin_dir = null,
+                .source = .quicksilver_lib,
+            };
+        }
+    }
+
+    // 2. Project pin: `<cwd>/.quickpack/runtime` (current folder only, no parent walk).
+    const store_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ env.cwd, manifest.STORE_DIR });
+    defer allocator.free(store_path);
+    var store_opt = store.Store.openOptional(allocator, env.cwd, .live) catch {
+        try recordCandidate(allocator, invalid_candidate, store_path);
+        return error.PinSymlinkEscape;
+    };
+    defer if (store_opt) |*s| s.close();
+    if (store_opt) |s| {
+        const pin_st_opt = fsopen.statAnyOptional(allocator, s.fd, "runtime", .{
+            .source = .walk,
+            .max_bytes = 0,
+        }) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try recordCandidate(allocator, invalid_candidate, store_path);
+            return error.PinSymlinkEscape;
+        };
+        if (pin_st_opt != null) {
+            const pin_path = try std.fmt.allocPrint(allocator, "{s}/runtime", .{store_path});
+            defer allocator.free(pin_path);
+            return try resolveLinkSlot(allocator, io, env.home, s.fd, store_path, "runtime", pin_path, .project_pin, invalid_candidate);
+        }
+    }
+
+    // 3. Global active runtime: `<home>/current` (empty QUICKPACK_HOME falls back to HOME;
+    //    unset or empty HOME yields `null`). Only a missing home directory maps to `null`;
+    //    unreadable or non-directory home paths fail closed as `error.MissingTarget`.
+    const qp_home = (try quickpackHomeOptional(allocator, env.home)) orelse return null;
+    defer allocator.free(qp_home);
+    const canon_home = (fsopen.canonicalPathOptional(allocator, qp_home) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, qp_home);
+        return error.MissingTarget;
+    }) orelse return null;
+    defer allocator.free(canon_home);
+    var home_dir = store.Dir.openPath(allocator, canon_home) catch {
+        try recordCandidate(allocator, invalid_candidate, qp_home);
+        return error.MissingTarget;
+    };
+    defer home_dir.close();
+
+    const cur_st_opt = fsopen.statAnyOptional(allocator, home_dir.fd, "current", .{
+        .source = .walk,
+        .max_bytes = 0,
+    }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try recordCandidate(allocator, invalid_candidate, qp_home);
+        return error.MissingTarget;
+    };
+    if (cur_st_opt == null) return null;
+
+    const current_path = try std.fmt.allocPrint(allocator, "{s}/current", .{qp_home});
+    defer allocator.free(current_path);
+    return try resolveLinkSlot(allocator, io, env.home, home_dir.fd, qp_home, "current", current_path, .home_current, invalid_candidate);
+}
+
+pub fn quickpackHomeOptional(allocator: Allocator, env: HomeEnv) Allocator.Error!?[]u8 {
+    if (env.quickpack_home) |h| {
+        if (h.len > 0) return try allocator.dupe(u8, h);
+    }
+    const home = env.home orelse return null;
+    if (home.len == 0) return null;
+    return try std.fmt.allocPrint(allocator, "{s}/.quickpack", .{home});
+}
+
+pub fn quickpackHome(allocator: Allocator, env: HomeEnv) ![]u8 {
+    return (try quickpackHomeOptional(allocator, env)) orelse return error.HomeNotSet;
 }
 
 pub fn toolchainsRoot(allocator: Allocator, env: HomeEnv) ![]u8 {
     const h = try quickpackHome(allocator, env);
     defer allocator.free(h);
-    return std.fmt.allocPrint(allocator, "{s}/toolchains/quicksilver", .{h});
+    return toolchainsRootFromHome(allocator, h);
 }
 
 pub fn activeRuntimeDir(allocator: Allocator, env: HomeEnv) ![]u8 {
@@ -191,7 +601,7 @@ fn verifyRuntimePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
             lib_sha = line["lib_sha256=".len..];
         } else if (std.mem.startsWith(u8, line, "lib_dir=")) {
             const val = line["lib_dir=".len..];
-            if (lib_dir_seen != null or !manifest.isSafeName(val)) return error.InvalidSnapshot;
+            if (lib_dir_seen != null or !manifest.isSafeName(val) or !std.mem.eql(u8, val, LIB_SUBDIR)) return error.InvalidSnapshot;
             lib_dir_seen = val;
         }
     }
@@ -241,7 +651,7 @@ pub fn installVersion(
     }
     const qp_home = try quickpackHome(allocator, home_env);
     defer allocator.free(qp_home);
-    const root = try std.fmt.allocPrint(allocator, "{s}/toolchains/quicksilver", .{qp_home});
+    const root = try toolchainsRootFromHome(allocator, qp_home);
     defer allocator.free(root);
     const installed = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, version }, 0);
     defer allocator.free(installed);
@@ -249,9 +659,9 @@ pub fn installVersion(
     errdefer allocator.free(result);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, root);
-    const history_rel = try std.fmt.allocPrint(allocator, ".history/{s}", .{version});
+    const history_rel = try runtimeHistoryRel(allocator, version);
     defer allocator.free(history_rel);
-    const versions = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, history_rel });
+    const versions = try runtimeHistoryDir(allocator, root, version);
     defer allocator.free(versions);
     try cwd.createDirPath(io, versions);
     var anchor = try openRuntimeAnchor(allocator, io, root);
@@ -430,7 +840,7 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
     if (!manifest.isSafeName(version) or version[0] == '.') return error.InvalidArgs;
     const root = try toolchainsRoot(allocator, home_env);
     defer allocator.free(root);
-    const history_rel = try std.fmt.allocPrint(allocator, ".history/{s}", .{version});
+    const history_rel = try runtimeHistoryRel(allocator, version);
     defer allocator.free(history_rel);
     const target = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, version });
     defer allocator.free(target);
@@ -455,7 +865,13 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
         .max_bytes = 0,
     }, .directory);
     if (ver_stat == null) return error.VersionNotInstalled;
-
+    verifySlotDir(allocator, io, target) catch |err| {
+        if (InvalidReason.fromError(err)) |reason| {
+            std.debug.print("qpk runtime use: version '{s}' is invalid ({s})\n", .{ version, reason.describe() });
+            return error.InvalidRuntime;
+        }
+        return err;
+    };
     const home = try quickpackHome(allocator, home_env);
     defer allocator.free(home);
     try activation.link(allocator, io, home, target, current_link);
@@ -509,8 +925,8 @@ pub fn rollbackVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, vers
     const cwd = std.Io.Dir.cwd();
     const root = try toolchainsRoot(a, home_env);
     try cwd.createDirPath(io, root);
-    const history_rel = try std.fmt.allocPrint(a, ".history/{s}", .{version});
-    const versions = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, history_rel });
+    const history_rel = try runtimeHistoryRel(a, version);
+    const versions = try runtimeHistoryDir(a, root, version);
     var anchor = try openRuntimeAnchor(a, io, root);
     defer anchor.close(a);
     var gen = try activation.Generation.open(

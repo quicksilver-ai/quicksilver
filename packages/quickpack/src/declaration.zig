@@ -24,7 +24,9 @@ pub const DEVICE_ID_VAR: [:0]const u8 = qsenv.name(.qpk_device_id);
 pub const OUTPUT_ENDPOINT_VAR: [:0]const u8 = qsenv.name(.qpk_endpoint);
 pub const QUICKPACK_ROOT_VAR: [:0]const u8 = qsenv.name(.quickpack_root);
 pub const QUICKPACK_HOME_VAR: [:0]const u8 = qsenv.name(.quickpack_home);
-pub const QUICKSILVER_HOME_VAR: [:0]const u8 = qsenv.name(.quicksilver_home);
+pub const QPK_RUNTIME_LIB_VAR: [:0]const u8 = qsenv.name(.qpk_runtime_lib);
+pub const QUICKSILVER_LIB_VAR: [:0]const u8 = qsenv.name(.quicksilver_lib);
+pub const HOME_VAR: [:0]const u8 = qsenv.name(.home);
 pub const QUICKSILVER_BACKEND_PATH_VAR: [:0]const u8 = qsenv.name(.backend_path);
 pub const OUTPUT_KEYS_VAR: [:0]const u8 = qsenv.name(.qpk_output_keys);
 pub const HF_TOKEN_VAR: [:0]const u8 = qsenv.name(.hf_token);
@@ -45,7 +47,7 @@ pub const RESERVED_KEYS = [_][:0]const u8{
     OUTPUT_ENDPOINT_VAR,
     QUICKPACK_ROOT_VAR,
     QUICKPACK_HOME_VAR,
-    QUICKSILVER_HOME_VAR,
+    QPK_RUNTIME_LIB_VAR,
     QUICKSILVER_BACKEND_PATH_VAR,
     OUTPUT_KEYS_VAR,
 };
@@ -504,7 +506,7 @@ test "declaration (D1 name parity): TARGET_VARS, RESERVED_KEYS, and output keys 
         DEVICE_ID_VAR,
         OUTPUT_ENDPOINT_VAR,
         QUICKPACK_ROOT_VAR,
-        QUICKSILVER_HOME_VAR,
+        QPK_RUNTIME_LIB_VAR,
         OUTPUT_KEYS_VAR,
     }) |k| {
         try checkInExportedTable(k);

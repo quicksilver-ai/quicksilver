@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Diagnostics, timing columns, process physical footprint reader, startup report, and
+//! per-request `qsrv: req` line formatting for `quickserve`.
+//!
+//! Single owners in this file:
+//! - `copyTruncated`: single truncation helper marking cut values with a trailing `~`.
+//! - `computeColumns`: single definition of the six standard columns (`ttft_s`, `prefill_tok_s`,
+//!   `decode_tok_s`, `wall_s`, `hit_pct`, `peak_bytes`) shared by the HTTP request line and
+//!   future `qsrv bench`.
+//! - `readFootprint`: macOS `proc_pid_rusage(RUSAGE_INFO_V4)` physical footprint reader
+//!   (`ri_phys_footprint` and `ri_lifetime_max_phys_footprint`, matching `/usr/bin/time -l`).
+//! - `LogSink`: mutex-serialized single-write stderr sink so concurrent requests never interleave.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const fsopen = @import("fsopen");
+const qe = @import("quickengine");
+
+const Allocator = std.mem.Allocator;
+
+pub const MAX_SPEC_MODE_BYTES: usize = 32;
+pub const MAX_ENGINE_HASH_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Copy `src` into `dst` using overlap-safe `@memmove` (handles exact and partial aliasing, #918).
+/// When `src.len > dst.len`, copies `dst.len - 1` bytes and sets the final byte to `'~'`.
+pub fn copyTruncated(dst: []u8, src: []const u8) []const u8 {
+    if (dst.len == 0) return dst[0..0];
+    if (src.len <= dst.len) {
+        if (src.len > 0) @memmove(dst[0..src.len], src);
+        return dst[0..src.len];
+    }
+    const prefix = dst.len - 1;
+    if (prefix > 0) @memmove(dst[0..prefix], src[0..prefix]);
+    dst[prefix] = '~';
+    return dst;
+}
+
+/// Sanitize a single-line key=value token value (replacing ASCII whitespace / control bytes
+/// with `_`) into `dst`, marking truncation with `'~'`.
+pub fn sanitizeTokenValue(dst: []u8, src: []const u8) []const u8 {
+    const out = copyTruncated(dst, src);
+    for (dst[0..out.len]) |*c| {
+        if (c.* <= ' ' or c.* == 0x7f) c.* = '_';
+    }
+    return dst[0..out.len];
+}
+
+/// Injectable monotonic clock (nanoseconds).
+pub const Clock = struct {
+    ctx: ?*anyopaque = null,
+    now_ns_fn: *const fn (ctx: ?*anyopaque, io: std.Io) i128 = defaultMonotonicNs,
+
+    pub fn monotonic() Clock {
+        return .{};
+    }
+
+    pub fn nowNs(self: Clock, io: std.Io) i128 {
+        return self.now_ns_fn(self.ctx, io);
+    }
+
+    fn defaultMonotonicNs(_: ?*anyopaque, io: std.Io) i128 {
+        return std.Io.Clock.awake.now(io).nanoseconds;
+    }
+};
+
+pub const Footprint = struct {
+    current_bytes: ?u64 = null,
+    peak_bytes: ?u64 = null,
+};
+
+pub const FootprintReader = struct {
+    ctx: ?*anyopaque = null,
+    read_fn: *const fn (ctx: ?*anyopaque) Footprint = defaultReadFootprint,
+
+    pub fn system() FootprintReader {
+        return .{};
+    }
+
+    pub fn read(self: FootprintReader) Footprint {
+        return self.read_fn(self.ctx);
+    }
+
+    fn defaultReadFootprint(_: ?*anyopaque) Footprint {
+        return readFootprint();
+    }
+};
+
+/// Exact macOS `struct rusage_info_v4` (`<sys/resource.h>`, flavor `RUSAGE_INFO_V4 = 4`).
+const RusageInfoV4 = extern struct {
+    ri_uuid: [16]u8 = @splat(0),
+    ri_user_time: u64 = 0,
+    ri_system_time: u64 = 0,
+    ri_pkg_idle_wkups: u64 = 0,
+    ri_interrupt_wkups: u64 = 0,
+    ri_pageins: u64 = 0,
+    ri_wired_size: u64 = 0,
+    ri_resident_size: u64 = 0,
+    ri_phys_footprint: u64 = 0,
+    ri_proc_start_abstime: u64 = 0,
+    ri_proc_exit_abstime: u64 = 0,
+    ri_child_user_time: u64 = 0,
+    ri_child_system_time: u64 = 0,
+    ri_child_pkg_idle_wkups: u64 = 0,
+    ri_child_interrupt_wkups: u64 = 0,
+    ri_child_pageins: u64 = 0,
+    ri_child_elapsed_abstime: u64 = 0,
+    ri_diskio_bytesread: u64 = 0,
+    ri_diskio_byteswritten: u64 = 0,
+    ri_cpu_time_qos_default: u64 = 0,
+    ri_cpu_time_qos_maintenance: u64 = 0,
+    ri_cpu_time_qos_background: u64 = 0,
+    ri_cpu_time_qos_utility: u64 = 0,
+    ri_cpu_time_qos_legacy: u64 = 0,
+    ri_cpu_time_qos_user_initiated: u64 = 0,
+    ri_cpu_time_qos_user_interactive: u64 = 0,
+    ri_billed_system_time: u64 = 0,
+    ri_serviced_system_time: u64 = 0,
+    ri_logical_writes: u64 = 0,
+    ri_lifetime_max_phys_footprint: u64 = 0,
+    ri_instructions: u64 = 0,
+    ri_cycles: u64 = 0,
+    ri_billed_energy: u64 = 0,
+    ri_serviced_energy: u64 = 0,
+    ri_interval_max_phys_footprint: u64 = 0,
+    ri_runnable_time: u64 = 0,
+};
+
+comptime {
+    if (@sizeOf(RusageInfoV4) != 16 + 35 * 8) {
+        @compileError("RusageInfoV4 size must match macOS <sys/resource.h> (296 bytes)");
+    }
+    if (@offsetOf(RusageInfoV4, "ri_phys_footprint") != 16 + 7 * 8) {
+        @compileError("RusageInfoV4.ri_phys_footprint offset mismatch");
+    }
+    if (@offsetOf(RusageInfoV4, "ri_lifetime_max_phys_footprint") != 16 + 28 * 8) {
+        @compileError("RusageInfoV4.ri_lifetime_max_phys_footprint offset mismatch");
+    }
+}
+
+const RUSAGE_INFO_V4: c_int = 4;
+
+extern "c" fn proc_pid_rusage(pid: std.c.pid_t, flavor: c_int, buffer: *anyopaque) c_int;
+
+/// Read the current process physical footprint and lifetime peak physical footprint.
+/// On macOS uses `proc_pid_rusage(getpid(), RUSAGE_INFO_V4, ...)`.
+/// Off macOS returns nulls (formatted as `-`).
+pub fn readFootprint() Footprint {
+    if (builtin.os.tag != .macos) return .{};
+    var info: RusageInfoV4 = .{};
+    const rc = proc_pid_rusage(std.c.getpid(), RUSAGE_INFO_V4, @ptrCast(&info));
+    if (rc != 0) return .{};
+    return .{
+        .current_bytes = info.ri_phys_footprint,
+        .peak_bytes = info.ri_lifetime_max_phys_footprint,
+    };
+}
+
+/// Deep-copied engine `Stats` captured inside `Sink.event(.finished)` (zero allocation).
+pub const CapturedStats = struct {
+    present: bool = false,
+    rounds: u64 = 0,
+    drafted: u64 = 0,
+    accepted: u64 = 0,
+    prefill_ns: u64 = 0,
+    decode_ns: u64 = 0,
+    spec_mode_buf: [MAX_SPEC_MODE_BYTES]u8 = @splat(0),
+    spec_mode_len: u8 = 0,
+
+    pub fn specMode(self: *const CapturedStats) []const u8 {
+        if (!self.present or self.spec_mode_len == 0) return "none";
+        return self.spec_mode_buf[0..self.spec_mode_len];
+    }
+
+    /// Copy fields present within `stats.size` into a self-contained `CapturedStats`.
+    pub fn capture(stats_ptr: ?*const qe.Stats) CapturedStats {
+        const s = stats_ptr orelse return .{};
+        if (s.size < @offsetOf(qe.Stats, "size") + @sizeOf(u32)) return .{};
+
+        var out: CapturedStats = .{ .present = true };
+        if (s.size >= @offsetOf(qe.Stats, "rounds") + @sizeOf(u64)) out.rounds = s.rounds;
+        if (s.size >= @offsetOf(qe.Stats, "drafted") + @sizeOf(u64)) out.drafted = s.drafted;
+        if (s.size >= @offsetOf(qe.Stats, "accepted") + @sizeOf(u64)) out.accepted = s.accepted;
+        if (s.size >= @offsetOf(qe.Stats, "prefill_ns") + @sizeOf(u64)) out.prefill_ns = s.prefill_ns;
+        if (s.size >= @offsetOf(qe.Stats, "decode_ns") + @sizeOf(u64)) out.decode_ns = s.decode_ns;
+        if (s.size >= @offsetOf(qe.Stats, "spec_mode") + @sizeOf(qe.Str)) {
+            const raw = qe.items(u8, s.spec_mode);
+            if (raw.len > 0) {
+                const kept = sanitizeTokenValue(&out.spec_mode_buf, raw);
+                out.spec_mode_len = @intCast(kept.len);
+            }
+        }
+        return out;
+    }
+};
+
+pub const Route = enum {
+    chat,
+    completions,
+    bench,
+
+    pub fn label(self: Route) []const u8 {
+        return switch (self) {
+            .chat => "chat",
+            .completions => "completions",
+            .bench => "bench",
+        };
+    }
+};
+
+pub const FinishKind = enum {
+    stop,
+    length,
+    failed,
+    cancelled,
+    overflow,
+    disconnected,
+
+    pub fn label(self: FinishKind) []const u8 {
+        return switch (self) {
+            .stop => "stop",
+            .length => "length",
+            .failed => "failed",
+            .cancelled => "cancelled",
+            .overflow => "overflow",
+            .disconnected => "disconnected",
+        };
+    }
+};
+
+pub const ColumnsInput = struct {
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    completion_tokens: u32,
+    t_start_ns: i128,
+    t_first_ns: ?i128,
+    t_last_ns: ?i128,
+    t_end_ns: i128,
+    stats: CapturedStats,
+    peak_bytes: ?u64,
+};
+
+pub const Columns = struct {
+    ttft_s: ?f64,
+    prefill_tok_s: ?f64,
+    decode_tok_s: ?f64,
+    wall_s: ?f64,
+    hit_pct: ?f64,
+    peak_bytes: ?u64,
+};
+
+/// Single-owner computation of the six standard columns.
+pub fn computeColumns(in: ColumnsInput) Columns {
+    const ttft_s: ?f64 = blk: {
+        if (in.completion_tokens == 0) break :blk null;
+        const tf = in.t_first_ns orelse break :blk null;
+        if (tf < in.t_start_ns) break :blk null;
+        break :blk @as(f64, @floatFromInt(tf - in.t_start_ns)) / 1_000_000_000.0;
+    };
+
+    const prefill_tok_s: ?f64 = blk: {
+        if (in.cached_tokens > 0) break :blk null;
+        const ttft = ttft_s orelse break :blk null;
+        if (ttft <= 0.0) break :blk null;
+        break :blk @as(f64, @floatFromInt(in.prompt_tokens)) / ttft;
+    };
+
+    const decode_tok_s: ?f64 = blk: {
+        if (in.completion_tokens < 2) break :blk null;
+        const tf = in.t_first_ns orelse break :blk null;
+        const tl = in.t_last_ns orelse break :blk null;
+        if (tl <= tf) break :blk null;
+        const dt_s = @as(f64, @floatFromInt(tl - tf)) / 1_000_000_000.0;
+        if (dt_s <= 0.0) break :blk null;
+        break :blk @as(f64, @floatFromInt(in.completion_tokens - 1)) / dt_s;
+    };
+
+    const wall_s: ?f64 = blk: {
+        const end_t = if (in.completion_tokens > 0) (in.t_last_ns orelse in.t_end_ns) else in.t_end_ns;
+        if (end_t < in.t_start_ns) break :blk null;
+        break :blk @as(f64, @floatFromInt(end_t - in.t_start_ns)) / 1_000_000_000.0;
+    };
+
+    const hit_pct: ?f64 = blk: {
+        if (!in.stats.present or in.stats.drafted == 0) break :blk null;
+        break :blk 100.0 * @as(f64, @floatFromInt(in.stats.accepted)) / @as(f64, @floatFromInt(in.stats.drafted));
+    };
+
+    return .{
+        .ttft_s = ttft_s,
+        .prefill_tok_s = prefill_tok_s,
+        .decode_tok_s = decode_tok_s,
+        .wall_s = wall_s,
+        .hit_pct = hit_pct,
+        .peak_bytes = in.peak_bytes,
+    };
+}
+
+pub const RequestRecord = struct {
+    id: u64,
+    route: Route,
+    stream: bool,
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    completion_tokens: u32,
+    finish: FinishKind,
+    t_start_ns: i128,
+    t_first_ns: ?i128,
+    t_last_ns: ?i128,
+    t_end_ns: i128,
+    stats: CapturedStats,
+    peak_bytes: ?u64,
+};
+
+fn writeOptFloat2(w: *std.Io.Writer, v: ?f64) !void {
+    if (v) |x| {
+        try w.print("{d:.2}", .{x});
+    } else {
+        try w.writeByte('-');
+    }
+}
+
+fn writeOptFloat1(w: *std.Io.Writer, v: ?f64) !void {
+    if (v) |x| {
+        try w.print("{d:.1}", .{x});
+    } else {
+        try w.writeByte('-');
+    }
+}
+
+fn writeOptU64(w: *std.Io.Writer, v: ?u64) !void {
+    if (v) |x| {
+        try w.print("{d}", .{x});
+    } else {
+        try w.writeByte('-');
+    }
+}
+
+/// Format one `qsrv: req ...` line (including trailing `\n`).
+pub fn formatRequestLine(w: *std.Io.Writer, rec: RequestRecord) !void {
+    const cols = computeColumns(.{
+        .prompt_tokens = rec.prompt_tokens,
+        .cached_tokens = rec.cached_tokens,
+        .completion_tokens = rec.completion_tokens,
+        .t_start_ns = rec.t_start_ns,
+        .t_first_ns = rec.t_first_ns,
+        .t_last_ns = rec.t_last_ns,
+        .t_end_ns = rec.t_end_ns,
+        .stats = rec.stats,
+        .peak_bytes = rec.peak_bytes,
+    });
+
+    try w.print(
+        "qsrv: req id={d} route={s} stream={d} prompt_tokens={d} cached_tokens={d} completion_tokens={d} finish={s} ttft_s=",
+        .{
+            rec.id,
+            rec.route.label(),
+            @as(u8, if (rec.stream) 1 else 0),
+            rec.prompt_tokens,
+            rec.cached_tokens,
+            rec.completion_tokens,
+            rec.finish.label(),
+        },
+    );
+    try writeOptFloat2(w, cols.ttft_s);
+    try w.writeAll(" prefill_tok_s=");
+    try writeOptFloat1(w, cols.prefill_tok_s);
+    try w.writeAll(" decode_tok_s=");
+    try writeOptFloat2(w, cols.decode_tok_s);
+    try w.writeAll(" wall_s=");
+    try writeOptFloat2(w, cols.wall_s);
+    try w.print(
+        " spec_mode={s} rounds={d} drafted={d} accepted={d} hit_pct=",
+        .{
+            rec.stats.specMode(),
+            if (rec.stats.present) rec.stats.rounds else 0,
+            if (rec.stats.present) rec.stats.drafted else 0,
+            if (rec.stats.present) rec.stats.accepted else 0,
+        },
+    );
+    try writeOptFloat2(w, cols.hit_pct);
+    try w.writeAll(" peak_bytes=");
+    try writeOptU64(w, cols.peak_bytes);
+    try w.writeByte('\n');
+}
+
+pub const StartupInfo = struct {
+    engine: []const u8,
+    sha256_hex: ?[]const u8 = null,
+    abi_version: u32,
+    name: []const u8,
+    version: []const u8,
+    model_dir: []const u8,
+    context_window: u32,
+    max_concurrent: u32,
+    caps: qe.Caps,
+    load_s: f64,
+    footprint_bytes: ?u64,
+    engine_says: []const u8 = "",
+};
+
+pub fn writeCapsList(w: *std.Io.Writer, caps: qe.Caps) !void {
+    const Flag = struct { name: []const u8, on: bool };
+    const flags = [_]Flag{
+        .{ .name = "penalties", .on = caps.penalties },
+        .{ .name = "logit_bias", .on = caps.logit_bias },
+        .{ .name = "logprobs", .on = caps.logprobs },
+        .{ .name = "grammar", .on = caps.grammar },
+        .{ .name = "think_budget", .on = caps.think_budget },
+        .{ .name = "tool_gate", .on = caps.tool_gate },
+        .{ .name = "images", .on = caps.images },
+        .{ .name = "video", .on = caps.video },
+        .{ .name = "audio", .on = caps.audio },
+        .{ .name = "embed", .on = caps.embed },
+        .{ .name = "decide", .on = caps.decide },
+        .{ .name = "owns_tokenizer", .on = caps.owns_tokenizer },
+        .{ .name = "owns_template", .on = caps.owns_template },
+        .{ .name = "batches", .on = caps.batches },
+        .{ .name = "drafts", .on = caps.drafts },
+        .{ .name = "prefix_cache", .on = caps.prefix_cache },
+        .{ .name = "distributed", .on = caps.distributed },
+        .{ .name = "prompt_logprobs", .on = caps.prompt_logprobs },
+    };
+    var count: usize = 0;
+    for (flags) |f| {
+        if (!f.on) continue;
+        if (count > 0) try w.writeByte(',');
+        try w.writeAll(f.name);
+        count += 1;
+    }
+    if (count == 0) try w.writeAll("none");
+}
+
+/// Format the multi-line `qsrv: start ...` startup report (without the `listening=` ready line).
+pub fn formatStartupReport(w: *std.Io.Writer, info: StartupInfo) !void {
+    const sha = info.sha256_hex orelse "-";
+    var engine_buf: [512]u8 = undefined;
+    var name_buf: [128]u8 = undefined;
+    var ver_buf: [128]u8 = undefined;
+    var model_buf: [1024]u8 = undefined;
+
+    const engine_tok = if (info.engine.len > 0) sanitizeTokenValue(&engine_buf, info.engine) else "-";
+    const name_tok = if (info.name.len > 0) sanitizeTokenValue(&name_buf, info.name) else "-";
+    const ver_tok = if (info.version.len > 0) sanitizeTokenValue(&ver_buf, info.version) else "-";
+    const model_tok = if (info.model_dir.len > 0) sanitizeTokenValue(&model_buf, info.model_dir) else "-";
+
+    try w.print(
+        "qsrv: start engine={s} sha256={s} abi={d} name={s} version={s}\n",
+        .{ engine_tok, sha, info.abi_version, name_tok, ver_tok },
+    );
+    try w.print(
+        "qsrv: start model={s} context={d} max_concurrent={d} caps=",
+        .{ model_tok, info.context_window, info.max_concurrent },
+    );
+    try writeCapsList(w, info.caps);
+    try w.writeByte('\n');
+
+    try w.print("qsrv: start load_s={d:.2} footprint_bytes=", .{info.load_s});
+    try writeOptU64(w, info.footprint_bytes);
+    try w.writeByte('\n');
+
+    if (info.engine_says.len > 0) {
+        var says_buf: [4096]u8 = undefined;
+        const kept = copyTruncated(&says_buf, info.engine_says);
+        try w.writeAll("qsrv: start engine_says=");
+        for (kept) |c| {
+            try w.writeByte(if (c < ' ' or c == 0x7f) ' ' else c);
+        }
+        try w.writeByte('\n');
+    }
+}
+
+/// Format the `qsrv: start listening=<host>:<port>` ready line.
+pub fn formatListeningLine(w: *std.Io.Writer, host: []const u8, port: u16) !void {
+    var host_buf: [128]u8 = undefined;
+    const host_tok = if (host.len > 0) sanitizeTokenValue(&host_buf, host) else "-";
+    try w.print("qsrv: start listening={s}:{d}\n", .{ host_tok, port });
+}
+
+/// Stream-hash a binary/library file via `fsopen` into 64 lowercase hex digits.
+pub fn hashBinaryFileSha256Hex(allocator: Allocator, path: []const u8) ?[64]u8 {
+    var file = fsopen.openFile(allocator, fsopen.CWD, path, .{
+        .source = .typed,
+        .max_bytes = MAX_ENGINE_HASH_BYTES,
+    }) catch return null;
+    defer file.close();
+    return fsopen.sha256StreamHex(&file) catch null;
+}
+
+/// Hash the `qsrv` executable for the built-in engine: if `argv0` contains `/`, hashes it
+/// directly; if `argv0` is a bare command name launched from `PATH`, resolves it along
+/// `path_env` via `hashBinaryFileSha256Hex`.
+pub fn hashExecutableSha256Hex(allocator: Allocator, argv0: []const u8, path_env: ?[]const u8) ?[64]u8 {
+    if (argv0.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, argv0, '/') != null) {
+        return hashBinaryFileSha256Hex(allocator, argv0);
+    }
+    if (path_env) |penv| {
+        var it = std.mem.splitScalar(u8, penv, ':');
+        while (it.next()) |dir| {
+            if (dir.len == 0) continue;
+            const cand = std.fs.path.join(allocator, &.{ dir, argv0 }) catch continue;
+            defer allocator.free(cand);
+            if (hashBinaryFileSha256Hex(allocator, cand)) |hex| return hex;
+        }
+    }
+    return hashBinaryFileSha256Hex(allocator, argv0);
+}
+
+/// Thread-safe, single-write diagnostic line sink (defaults to `STDERR_FILENO`).
+pub const LogSink = struct {
+    mu: std.Io.Mutex = .init,
+    write_ctx: ?*anyopaque = null,
+    write_fn: *const fn (ctx: ?*anyopaque, bytes: []const u8) void = defaultStderrWrite,
+
+    pub fn stderr() LogSink {
+        return .{};
+    }
+
+    /// Silent sink for unit tests that are not asserting stderr output (production default is `stderr()`).
+    pub fn discard() LogSink {
+        return .{ .write_fn = noopWrite };
+    }
+
+    fn noopWrite(_: ?*anyopaque, _: []const u8) void {}
+
+    pub fn writeAllLocked(self: *LogSink, io: std.Io, bytes: []const u8) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.write_fn(self.write_ctx, bytes);
+    }
+
+    fn finishTruncated(buf: []u8, written_len: usize) []const u8 {
+        if (buf.len < 2) return buf[0..0];
+        const keep = @min(written_len, buf.len - 2);
+        buf[keep] = '~';
+        buf[keep + 1] = '\n';
+        return buf[0 .. keep + 2];
+    }
+
+    pub fn writeRequestLine(self: *LogSink, io: std.Io, rec: RequestRecord) void {
+        var buf: [1024]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        const bytes = if (formatRequestLine(&w, rec))
+            w.buffered()
+        else |_|
+            finishTruncated(&buf, w.buffered().len);
+        self.writeAllLocked(io, bytes);
+    }
+
+    pub fn writeStartupReport(self: *LogSink, io: std.Io, info: StartupInfo) void {
+        var buf: [8192]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        const bytes = if (formatStartupReport(&w, info))
+            w.buffered()
+        else |_|
+            finishTruncated(&buf, w.buffered().len);
+        self.writeAllLocked(io, bytes);
+    }
+
+    pub fn writeListeningLine(self: *LogSink, io: std.Io, host: []const u8, port: u16) void {
+        var buf: [256]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        const bytes = if (formatListeningLine(&w, host, port))
+            w.buffered()
+        else |_|
+            finishTruncated(&buf, w.buffered().len);
+        self.writeAllLocked(io, bytes);
+    }
+
+    fn defaultStderrWrite(_: ?*anyopaque, bytes: []const u8) void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const rc = std.c.write(std.posix.STDERR_FILENO, bytes.ptr + off, bytes.len - off);
+            if (rc > 0) {
+                off += @intCast(rc);
+                continue;
+            }
+            if (rc == 0) break;
+            if (std.posix.errno(rc) == .INTR) continue;
+            break;
+        }
+    }
+};

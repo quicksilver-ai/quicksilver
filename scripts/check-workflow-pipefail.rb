@@ -5,6 +5,7 @@
 
 require "fileutils"
 require "open3"
+require "set"
 require "shellwords"
 require "tmpdir"
 require "yaml"
@@ -213,6 +214,95 @@ def check_uses(file, key_path, value, level, names, errs)
   end
   return if ALLOWED_REMOTE_USES.match?(value)
   errs << "#{file}: #{key_path}.uses: not an allowlisted uses (got #{value.inspect})"
+end
+
+CACHE_ACTION_RE = /\Aactions\/cache(?:\/(?:restore|save))?@/
+ALLOWED_STATIC_CACHE_PATHS = %w[
+  ~/.cargo/registry/index
+  ~/.cargo/registry/cache
+  packages/quicktok/rust/target
+].freeze
+ALLOWED_QUICKTOK_HF_RE = /\A\$\{\{\s*runner\.temp\s*\}\}\/hf-cache\z/
+STEP_OUTPUT_RE = /\A\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}\z/
+FETCH_PINNED_CACHE_DIR_CMD_RE = /\A(?:bash\s+)?(?:"\$GITHUB_WORKSPACE\/"|\$GITHUB_WORKSPACE\/)?scripts\/ci\/fetch-pinned\.sh(?:\s+--host\s+\S+)?\s+--cache-dir\s+[A-Za-z0-9_.-]+\z/
+SHELL_VAR_ASSIGN_RE = /\A([A-Za-z_][A-Za-z0-9_]*)=(.*)\z/
+GITHUB_OUTPUT_ECHO_RE = /\Aecho\s+"([A-Za-z0-9_-]+)=(.+)"\s+>>\s+"\$GITHUB_OUTPUT"\z/
+
+# Collects step outputs ("<step_id>.<output_name>") proven to be assigned directly
+# from `scripts/ci/fetch-pinned.sh --cache-dir <name>` without subsequent reassignment.
+def collect_pinned_cache_dir_outputs(step, pinned_outputs)
+  return if step["continue-on-error"]
+  step_id = step["id"]
+  run_str = step["run"]
+  return unless step_id.is_a?(String) && !step_id.empty? && run_str.is_a?(String)
+  cache_dir_vars = Set.new
+  run_str.each_line do |raw_line|
+    line = raw_line.strip
+    next if line.empty? || line.start_with?("#")
+    if (m = GITHUB_OUTPUT_ECHO_RE.match(line))
+      out_name = m[1]
+      rhs = m[2].strip
+      key = "#{step_id}.#{out_name}"
+      if (vm = /\A\$\{([A-Za-z_][A-Za-z0-9_]*)\}\z|\A\$([A-Za-z_][A-Za-z0-9_]*)\z/.match(rhs))
+        var_name = vm[1] || vm[2]
+        if cache_dir_vars.include?(var_name)
+          pinned_outputs.add(key)
+        else
+          pinned_outputs.delete(key)
+        end
+      elsif (cm = /\A\$\((.+)\)\z/.match(rhs)) && FETCH_PINNED_CACHE_DIR_CMD_RE.match?(cm[1].strip)
+        pinned_outputs.add(key)
+      else
+        pinned_outputs.delete(key)
+      end
+    elsif (am = SHELL_VAR_ASSIGN_RE.match(line))
+      var_name = am[1]
+      rhs = am[2].strip
+      rhs = rhs[1..-2] if rhs.length >= 2 && rhs.start_with?('"') && rhs.end_with?('"')
+      if (cm = /\A\$\((.+)\)\z/.match(rhs)) && FETCH_PINNED_CACHE_DIR_CMD_RE.match?(cm[1].strip)
+        cache_dir_vars.add(var_name)
+      else
+        cache_dir_vars.delete(var_name)
+      end
+    end
+  end
+end
+
+# Enforces the #624 / #973 rule deny-by-default: every actions/cache path entry must be
+# either (a) a step output proven to come from `fetch-pinned.sh --cache-dir`, or (b) one
+# of the explicit quicktok Cargo/HF cache paths. Every Zig cache path (`.zig-cache`, `o/`,
+# `~/.cache/zig`, `~/.cache/zig/p`), glob, broad root, or unbacked step output is refused.
+def check_cache_paths(file, key_path, step, pinned_outputs, errs)
+  uses = step["uses"]
+  return unless uses.is_a?(String) && CACHE_ACTION_RE.match?(uses)
+  with_map = step["with"]
+  path_val = with_map.is_a?(Hash) ? with_map["path"] : nil
+  unless path_val.is_a?(String) && !path_val.strip.empty?
+    errs << "#{file}: #{key_path}.with.path: must be a non-empty string for actions/cache"
+    return
+  end
+  entries = path_val.lines.map(&:strip).reject(&:empty?)
+  if entries.empty?
+    errs << "#{file}: #{key_path}.with.path: must list at least one cache path"
+    return
+  end
+  entries.each do |raw|
+    if raw.start_with?("!") || raw.match?(/[*?\[\]]/) || raw.include?("..")
+      errs << "#{file}: #{key_path}.with.path: cache path is not allowlisted (#{raw.inspect})"
+      next
+    end
+    norm = raw.tr("\\", "/").sub(%r{/+\z}, "")
+    allowed =
+      if (sm = STEP_OUTPUT_RE.match(norm))
+        pinned_outputs.include?("#{sm[1]}.#{sm[2]}")
+      else
+        ALLOWED_STATIC_CACHE_PATHS.include?(norm) ||
+          ALLOWED_QUICKTOK_HF_RE.match?(norm)
+      end
+    unless allowed
+      errs << "#{file}: #{key_path}.with.path: cache path is not allowlisted (#{raw.inspect}); only fetch-pinned --cache-dir outputs or explicitly allowlisted paths are permitted"
+    end
+  end
 end
 
 def check_mapping_keys(file, key_path, value, allowed, errs)
@@ -464,6 +554,7 @@ def check_workflow(file, doc, names, pins, errs)
         errs << "#{file}: #{jp}.steps: must be a list"
         next
       end
+      pinned_cache_dir_outputs = Set.new
       steps.each_with_index do |step, idx|
         unless step.is_a?(Hash)
           errs << "#{file}: #{jp}.steps[#{idx}]: must be a mapping"
@@ -473,9 +564,11 @@ def check_workflow(file, doc, names, pins, errs)
         sp = "#{jp}.steps[#{label}]"
         check_env_map(file, sp, step["env"], errs) if step.key?("env")
         check_uses(file, sp, step["uses"], :step, names, errs) if step.key?("uses")
+        check_cache_paths(file, sp, step, pinned_cache_dir_outputs, errs) if step.key?("uses")
         if step.key?("run")
           check_step_shell(file, sp, step, job_run, wf_run, jp, errs)
           check_fetch_pinned_calls(file, sp, step["run"], job_host, pins, errs)
+          collect_pinned_cache_dir_outputs(step, pinned_cache_dir_outputs)
         elsif step.key?("shell")
           errs << "#{file}: #{sp}.shell: shell on a step without run"
         end

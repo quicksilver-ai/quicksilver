@@ -279,10 +279,10 @@ const FakeGpuBackend = struct {
         return buf;
     }
     fn bufferRelease(_: *anyopaque) void {}
-    fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) ext.Error!void {
+    fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) ext.Error!void {
         return ext.Error.UnsupportedOperation;
     }
-    fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) ext.Error!void {
+    fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) ext.Error!void {
         return ext.Error.UnsupportedOperation;
     }
     fn kernelCompile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: ext.types.MathMode) ext.Error!hal.CompiledKernel {
@@ -471,6 +471,7 @@ const FakeGpuBackend = struct {
         .copyH2D = copyH2D,
         .copyD2H = copyD2H,
         .kernelCompile = kernelCompile,
+        .kernelCompileFc = null,
         .kernelRelease = kernelRelease,
         .eventCreate = eventCreate,
         .eventRelease = eventRelease,

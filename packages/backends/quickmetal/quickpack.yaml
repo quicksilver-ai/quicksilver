@@ -12,11 +12,11 @@ toolchain:
 entrypoints:
   default:
     library: zig-out/lib/libquickmetal.dylib
-    symbol: qs_backend_plugin_init
+    symbol: qs_backend_plugin_init_v3
     build: zig build quickmetal -Doptimize=ReleaseFast
   metal:
     library: zig-out/lib/libquickmetal.dylib
-    symbol: qs_backend_plugin_init
+    symbol: qs_backend_plugin_init_v3
     build: zig build quickmetal -Doptimize=ReleaseFast
     target: apple-silicon
 

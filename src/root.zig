@@ -35,6 +35,7 @@ pub const kernel_groups = struct {
 pub const mlx = @import("mlx_compat/mlx.zig");
 pub const metal_units = @import("metal_units");
 pub const op_contract = @import("op_contract");
+pub const plugin_boundary = @import("plugin_boundary.zig");
 pub const types = @import("types.zig");
 pub const device = @import("device.zig");
 pub const buffer = @import("buffer.zig");
@@ -79,6 +80,7 @@ pub const MatrixAccel = backend.MatrixAccel;
 pub const MemoryDomain = backend.MemoryDomain;
 pub const KernelLanguage = backend.KernelLanguage;
 pub const KernelBundle = backend.KernelBundle;
+pub const FnConstants = backend.FnConstants;
 
 pub const Error = types.Error;
 pub const DType = types.DType;
@@ -240,6 +242,7 @@ pub const Context = struct {
 };
 
 test {
+    _ = plugin_boundary;
     _ = mlx_nax_qmm;
     _ = mlx_nax_gemm;
     _ = ops;

@@ -62,13 +62,36 @@ const HandlerPayload = struct {
     next: ?*HandlerPayload = null,
 };
 
-/// Bounded lock-protected intrusive freelist for `HandlerPayload` so decode commits and Metal
-/// completion handlers reuse payload nodes without cross-thread `malloc`/`free` churn.
+/// Bounded lock-protected freelist + host-owned generational completion-ID table (B18).
+/// Plugins never receive a raw `*HandlerPayload` host pointer; they receive an opaque host-owned
+/// generational integer ID (`(gen << IDX_BITS) | idx`) cast through `void* ctx`. Any forged,
+/// stale, unready, or duplicate `ctx` value is rejected by table lookup without dereferencing
+/// `ctx` as a pointer, and fails closed in all build modes (including ReleaseFast).
+///
+/// Process-wide capacity is `TABLE_CAP = 2048` simultaneous in-flight command buffers (matching
+/// Metal's `maxCommandBufferCount:2048`, while each `HoldContext` limits itself to at most
+/// `MAX_INFLIGHT_CBS` pending handlers). Past 2048 concurrent in-flight CBs process-wide,
+/// `commitAsync` fails cleanly with `Error.OutOfMemory` instead of overflowing the table.
 const PayloadPool = struct {
     const MAX_CACHED: usize = 64;
+    const TABLE_CAP: usize = 2048;
+    const IDX_BITS: u6 = 11;
+    const IDX_MASK: usize = TABLE_CAP - 1;
+    const NONE_IDX: u16 = 0xFFFF;
+
+    const Slot = struct {
+        active_id: std.atomic.Value(usize) = .init(0),
+        gen: usize = 0,
+        payload: ?*HandlerPayload = null,
+        next_free: u16 = NONE_IDX,
+    };
+
     locked: std.atomic.Value(u32) = .init(0),
     head: ?*HandlerPayload = null,
     count: usize = 0,
+    slots: [TABLE_CAP]Slot = @splat(.{}),
+    next_fresh: u16 = 0,
+    free_slot_head: u16 = NONE_IDX,
 
     inline fn lock(self: *PayloadPool) void {
         while (self.locked.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
@@ -106,6 +129,51 @@ const PayloadPool = struct {
         }
         self.unlock();
         std.heap.c_allocator.destroy(node);
+    }
+
+    /// Registers `payload` in the host-owned completion table and returns a non-zero opaque ID.
+    /// `payload.ready` MUST already be stored with `.release` before calling.
+    fn registerId(self: *PayloadPool, payload: *HandlerPayload) Error!usize {
+        self.lock();
+        const idx: u16 = if (self.free_slot_head != NONE_IDX) blk: {
+            const popped = self.free_slot_head;
+            self.free_slot_head = self.slots[popped].next_free;
+            self.slots[popped].next_free = NONE_IDX;
+            break :blk popped;
+        } else if (self.next_fresh < TABLE_CAP) blk: {
+            const fresh = self.next_fresh;
+            self.next_fresh += 1;
+            break :blk fresh;
+        } else {
+            self.unlock();
+            return Error.OutOfMemory;
+        };
+        var next_gen = self.slots[idx].gen +% 1;
+        if (next_gen == 0) next_gen = 1;
+        self.slots[idx].gen = next_gen;
+        const id: usize = (next_gen << IDX_BITS) | @as(usize, idx);
+        self.slots[idx].payload = payload;
+        self.slots[idx].active_id.store(id, .release);
+        self.unlock();
+        return id;
+    }
+
+    /// Atomically claims and removes `id` from the host-owned table. Returns `null` if `id`
+    /// is zero, out-of-range, forged, cancelled, or already claimed.
+    fn takeById(self: *PayloadPool, id: usize) ?*HandlerPayload {
+        if (id == 0) return null;
+        if ((id >> IDX_BITS) == 0) return null;
+        const idx: usize = id & IDX_MASK;
+        if (self.slots[idx].active_id.cmpxchgStrong(id, 0, .acq_rel, .acquire) != null) {
+            return null;
+        }
+        const payload = self.slots[idx].payload;
+        self.lock();
+        self.slots[idx].payload = null;
+        self.slots[idx].next_free = self.free_slot_head;
+        self.free_slot_head = @intCast(idx);
+        self.unlock();
+        return payload;
     }
 };
 
@@ -176,8 +244,11 @@ fn runCompletionSequence(
 }
 
 fn onCmdBufCompletedTrampoline(ctx_raw: ?*anyopaque, status: c_int) callconv(.c) void {
-    const payload: *HandlerPayload = @ptrCast(@alignCast(ctx_raw orelse return));
-    // B18: enforce ready == 1 and single-fire atomically in ALL build modes (including ReleaseFast).
+    // B18: recover host-owned generational ID without dereferencing plugin-returned `ctx_raw`.
+    // Enforced in ALL build modes (including ReleaseFast): forged, unready, or duplicate calls panic.
+    const id: usize = if (ctx_raw) |p| @intFromPtr(p) else 0;
+    const payload = g_payload_pool.takeById(id) orelse
+        @panic("quicksilver: completion trampoline fired before payload ready, with invalid host id, or twice");
     const r = payload.ready.swap(0, .acq_rel);
     if (r != 1) @panic("quicksilver: completion trampoline fired before payload ready or twice");
     const hc = payload.hold_ctx;
@@ -610,8 +681,16 @@ pub const CommandBuffer = struct {
         defer if (need_cap_wait) hc.unref();
 
         payload.ready.store(1, .release);
+        const host_id = g_payload_pool.registerId(payload) catch |e| {
+            payload.holds.releaseAllGpu(hc);
+            payload.ready.store(0, .monotonic);
+            g_payload_pool.release(payload);
+            return e;
+        };
+        const host_cookie: ?*anyopaque = @ptrFromInt(host_id);
 
-        self.vt.cmdAddCompletedHandler(raw, onCmdBufCompletedTrampoline, payload) catch |e| {
+        self.vt.cmdAddCompletedHandler(raw, onCmdBufCompletedTrampoline, host_cookie) catch |e| {
+            _ = g_payload_pool.takeById(host_id);
             payload.holds.releaseAllGpu(hc);
             payload.ready.store(0, .monotonic);
             g_payload_pool.release(payload);
@@ -623,7 +702,9 @@ pub const CommandBuffer = struct {
         }
 
         self.vt.cmdCommitAsync(raw) catch |e| {
-            // Backend refused commit; handler will never execute. Drop holds & end handler cleanly.
+            // Backend refused commit; handler will never execute. Unregister host ID first so
+            // any illegal late callback fails closed without touching released payload memory.
+            _ = g_payload_pool.takeById(host_id);
             payload.holds.releaseAllGpu(hc);
             payload.ready.store(0, .monotonic);
             g_payload_pool.release(payload);

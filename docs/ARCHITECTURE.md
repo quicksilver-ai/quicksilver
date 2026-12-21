@@ -23,7 +23,7 @@ flowchart TD
     ABI["Compatibility and Extension APIs\nquicksilver.mlx | quicksilver.ext | libquicksilver C ABI"]
     OPS["High-Level Compute Ops\nsrc/ops.zig (36 ops) | src/ext/llm.zig (8 fused LLM ops)"]
     RT["Zero-Overhead Execution Runtime\nContext | SlabPool | Arena | Encoder | ReplayGraph | WrapCache"]
-    HAL["Backend HAL (src/backend/backend.zig)\nQsBackendVTable (QS_BACKEND_ABI_VERSION = 2)"]
+    HAL["Backend HAL (src/backend/backend.zig)\nQsBackendVTable (QS_BACKEND_ABI_VERSION = 3)"]
     B1["quickmetal (live, built in or libquickmetal.dylib)\nApple Metal 3.2 / 4.x NAX"]
     B2["quickcuda (VTable stub)\nNVIDIA CUDA / NVRTC"]
     B3["quickrdna4 (VTable stub)\nAMD GFX12 HSA-AQL"]
@@ -51,23 +51,24 @@ Four backend kinds exist (`BackendKind`):
 
 #### Backend plugins
 
-A backend plugin is a shared library (`libquickmetal.dylib`, `libquickcuda.so`, `libquickrdna4.so`, `libquickhip.so`) that exports `qs_backend_plugin_init`. The function returns a `QsBackendVTable` and the ABI version that the plugin was built for. [`include/quicksilver_backend.h`](../include/quicksilver_backend.h) is the contract. It defines every slot, which slots are mandatory, the return codes, and the call rules, such as the exactly-once completion handler.
+A backend plugin is a shared library (`libquickmetal.dylib`, `libquickcuda.so`, `libquickrdna4.so`, `libquickhip.so`) that exports `qs_backend_plugin_init_v3`. The function copies a `QsBackendVTable` into a host-owned buffer and writes the byte count and ABI version that the plugin was built for. [`include/quicksilver_backend.h`](../include/quicksilver_backend.h) is the contract. It defines every slot, which slots are mandatory, the return codes, and the call rules, such as the exactly-once completion handler.
 
-**ABI version rule.** `QS_BACKEND_ABI_VERSION` is `2`. Any change to the invocation contract in `include/quicksilver_backend.h` must bump `QS_BACKEND_ABI_VERSION` in the same PR. The invocation contract includes the call rules, such as who frees what and how often a callback runs, not only the struct layout. The `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
+**ABI version rule.** `QS_BACKEND_ABI_VERSION` is `3`. Any change to the invocation contract in `include/quicksilver_backend.h` must bump `QS_BACKEND_ABI_VERSION` in the same PR. The invocation contract includes the call rules, such as who frees what and how often a callback runs, not only the struct layout. The `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
 
 **Discovery.** The runtime looks for plugins once per process, the first time it resolves a backend. It scans each directory in `QUICKSILVER_BACKEND_PATH` (colon-separated) and then `.quickpack/backends/` in the working directory. It loads only the known file names for each kind, in name order. For Metal these are `libquickmetal`, `quickmetal`, and `libquicksilver_backend_metal`, with `.dylib`. The other kinds use the same three patterns. The first plugin that loads for a kind wins. A later plugin for the same kind is skipped with `AlreadyLoaded`.
 
-**Load checks.** If `dlopen` fails or the library does not export `qs_backend_plugin_init`, the load fails with `PluginLoadFailed`. The loader refuses a plugin with `PluginAbiMismatch` when any of these is true:
-- `qs_backend_plugin_init` returns non-zero, or returns a null vtable.
+**Load checks.** If `dlopen` fails or the library exports neither `qs_backend_plugin_init_v3` nor the legacy `qs_backend_plugin_init`, the load fails with `PluginLoadFailed`. The loader refuses a plugin with `PluginAbiMismatch` when any of these is true (among other checks):
+- Only the legacy unversioned `qs_backend_plugin_init` symbol is present (refused without calling it).
+- `qs_backend_plugin_init_v3` fails `acceptCode`, returns non-zero, or writes `out_written != sizeof(QsBackendVTable)`.
 - The reported ABI version is not `QS_BACKEND_ABI_VERSION`.
-- `struct_size` is not the host's `sizeof(QsBackendVTable)`.
-- The kind is unknown, or a mandatory slot is null. A Metal plugin must fill every slot. For every kind, the three residency slots are all-or-none.
+- `struct_size` is not the host's `sizeof(QsBackendVTable)`, or inline `name`/`version` is empty or lacks a NUL terminator.
+- The kind is unknown or disagrees with the expected kind, a mandatory slot is null, or any non-null slot fails `acceptCode`. A Metal plugin must fill every slot. For every kind, the three residency slots are all-or-none.
 
-The loader never calls `dlclose` on a plugin after `qs_backend_plugin_init` has run, even when it refuses the plugin.
+The loader never calls `dlclose` on a plugin after `qs_backend_plugin_init_v3` has run, even when it refuses the plugin.
 
 **Selection.** For each kind, the runtime uses the loaded plugin if there is one. Otherwise it uses the built-in vtable for that kind. If a plugin for a kind failed to load and no other plugin of that kind loaded, the kind is poisoned. `getVTable` and `defaultVTable` then return the recorded error. The runtime never falls back to the built-in backend in that case. To recover, rebuild the plugin or remove it. `qs_backend_load`, `qs_backend_discover`, `qs_backend_is_loaded`, and `qs_backend_name` expose the same loader to C callers.
 
-**Device configuration.** `Device.initWithVTable` (`src/device.zig`) passes a `BackendConfig` to the backend's `deviceInitDefault`. A plugin receives it as the C `QsBackendConfig` in `device_init_default`. The only flag is `QS_BACKEND_CONFIG_FLAG_EAGER_V2`, which comes from `QS_EAGER_V2`. The backend refuses unknown flags. It records the flag for the process only after the device exists, so a failed device creation leaves no setting behind.
+**Device configuration.** `Device.initWithVTable` (`src/device.zig`) passes a `BackendConfig` to the backend's `deviceInitDefault`. A plugin receives it as the C `QsBackendConfig` in `device_init_default`. The only flag is `QS_BACKEND_CONFIG_FLAG_EAGER_V2`, which comes from `QS_EAGER_V2`. The backend refuses unknown flags. It records the flag for the process only after the device exists, so a failed device creation leaves no setting behind. `QsBackendConfig` also carries `metal_language_version`: the host fills it for Metal from its own host observation (`0` lets the backend compute it, and a host-vs-plugin version mismatch fails with `PluginAbiMismatch`), while non-Metal backends receive `0`.
 
 #### One image, one set of C globals
 
@@ -81,7 +82,7 @@ The native API and the MLX-compatible API both follow this rule. Each runtime ob
 
 | Row | Why | Rule | Owners |
 | --- | --- | --- | --- |
-| `PLG-DLOPEN` | Only the loaders open libraries, so no plugin skips the load checks. | Only the owners may name `dlopen`, `dlsym`, `dlvsym`, `dlclose`, or `DynLib`. The check covers all non-test Zig sources in the repository. `src/registry_lifecycle_tests.zig` has listed exceptions. | `src/backend/registry.zig`, `src/backend/cuda_api.zig`, `src/ext/plugin_registry.zig` |
+| `PLG-DLOPEN` | Only the loaders open libraries, so no plugin skips the load checks. | Only the owners may name `dlopen`, `dlsym`, `dlvsym`, `dlclose`, `dladdr`, `dlinfo`, `dl_iterate_phdr`, `_dyld_*`, or `DynLib`. The check covers all non-test Zig sources in the repository. `src/registry_lifecycle_tests.zig` has listed exceptions. | `src/plugin_boundary.zig`, `src/backend/cuda_api.zig` |
 | `PLG-METAL-C` | Only three files reach the Metal C code directly, so all other code goes through a vtable. | Only the owners may name `qs_metal_c` or a path that ends in `metal.zig`. The check covers non-test Zig sources in `src/` and `packages/`. The row has no exceptions. | `src/backend/backend.zig`, `src/backend/metal.zig`, `packages/backends/quickmetal/src/plugin.zig` |
 
 Extension op plugins get opaque handles. `include/quicksilver_ext.h` states that `encoder_raw`, `arena_raw`, and `replay_graph_raw` are private to the host image. Another image must not cast or dereference them.
@@ -160,7 +161,7 @@ This command builds `zig-out/lib/libquicksilver.dylib` on macOS or `zig-out/lib/
 ### Exported Symbols
 
 1. **Always-Exported Quicksilver C ABI (`include/quicksilver.h`, owned by `exported_symbols` and `mlx_helper_symbols` in `src/mlx_compat/c_abi.zig`, audited by `ext-cabi-audit` and `src/ext_cabi_tests.zig`):**
-   - Version metadata: `qs_abi_version`, `qs_version_string` (`QUICKSILVER_ABI_VERSION = 2`).
+   - Version metadata: `qs_abi_version`, `qs_version_string` (`QUICKSILVER_ABI_VERSION = 2`; this is the host/MLX C ABI version, separate from `QS_BACKEND_ABI_VERSION`).
    - Backend loader (`include/quicksilver_backend.h`): `qs_backend_load`, `qs_backend_discover`, `qs_backend_is_loaded`, `qs_backend_name`.
    - Runtime and extensions (`include/quicksilver_ext.h`): `qs_ext_init_backend`, `qs_ext_shutdown` (closes the global registry first and shuts down the active backend only on success; returns 0, or -1 while readers are live leaving the runtime untouched, or if already closed), `qs_ext_last_error`, `qs_ext_set_math_order`, `qs_ext_get_math_order`, `qs_ext_arena_*`, `qs_ext_graph_*`, `qs_ext_register_op`, `qs_ext_freeze`, `qs_ext_has_op`, `qs_ext_invoke_op`, `qs_ext_list_ops` (returns 0/-1 and copies names into a caller buffer), `qs_ext_op_count`. Ops cannot be unregistered, overridden, or unloaded; dynamic `qs_plugin_init` plugin loading is removed; only `Registry.shutdown` / `qs_ext_shutdown` tears down registry contents (leaving both heap and global registries permanently `Closed`) and infallible `Registry.deinit` frees a heap registry struct after threads join.
    - `DType` note: `QS_DTYPE_BFLOAT16` equals `11` in `include/quicksilver_ext.h`, while `mlx_dtype` assigns `12` to `bfloat16`. The compatibility layer maps between them automatically.

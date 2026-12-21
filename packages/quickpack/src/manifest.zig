@@ -1740,7 +1740,7 @@ pub fn parseShorthandSpec(
             errdefer a.free(ep);
             const lib = try std.fmt.allocPrint(a, "zig-out/lib/{s}.dylib", .{entry.lib_stem});
             errdefer a.free(lib);
-            const symbol = try a.dupe(u8, "qs_backend_plugin_init");
+            const symbol = try a.dupe(u8, "qs_backend_plugin_init_v3");
             errdefer a.free(symbol);
             // Keep compiler caches out of the installed package and its scan.
             dep.build_cmd = try std.fmt.allocPrint(a, "zig build {s} -Doptimize=ReleaseFast --cache-dir \"$TMPDIR/zig\"", .{entry.lib_name});

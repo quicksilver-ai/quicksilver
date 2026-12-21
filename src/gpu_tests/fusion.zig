@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const requireNax = common.requireNax;
 const randUniform = common.randUniform;
@@ -611,8 +612,11 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         }
     }
 
-    // ── 6: LIN-03 W8A16 NAX GEMV/GEMM (16x64x256 NSG=4 CB=2 KS=2, bf16 x_rot x int8 w_q -> bf16, M=24, N=192, K=1024) ──
+    // ── 6: LIN-03 W8A16 NAX GEMV/GEMM (16x64x256 NSG=4 CB=2 KS=2, bf16 x_rot x int8 w_q -> bf16, M=24, N=204 partial-32 tail, K=1024) ──
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3601 });
+        defer case.deinit();
+
         const pso_w8a16 = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.nax_w8a16_b256f_bf16_metal_fn,
             .msl_source = fusion_gen.nax_w8a16_b256f_bf16_metal_msl,
@@ -625,42 +629,38 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         try std.testing.expect(pso_w8a16.max_tg_threads >= 128);
         try std.testing.expectEqual(qs.types.MathMode.mlx_safe, pso_w8a16.math_mode);
 
-        const M: usize = 24;
-        const N: usize = 192;
-        const K: usize = 1024;
-        const FG: usize = 256;
-        const NB: usize = K / FG;
+        // N=204 leaves a 12-column partial 32-col tail (204 = 6*32 + 12) so `NaxW8a16Core`
+        // `(N - col0 < 32) ? (N - col0) : 32` is exercised and checked against output pads.
+        const d = try case.dims(.{ .M = 24, .N = 204, .K = 1024, .FG = 256, .NB = 4 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const FG: usize = @intCast(d.FG);
+        const NB: usize = @intCast(d.NB);
 
-        var bx_rot = try qs.Buffer.alloc(ctx.dev, M * K * 2);
-        defer bx_rot.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, N * K);
-        defer bw_q.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
-        defer bw_s.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, M * N * 2);
-        defer by_out.deinit();
-
-        const xrot = bx_rot.sliceAs(u16, M * K).?;
-        const wq = bw_q.sliceAs(i8, N * K).?;
-        const ws = bw_s.sliceAs(f32, NB * N).?;
-        for (xrot) |*v| v.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
-        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
-
-        const tx_rot = try bx_rot.asTensor(&.{ @intCast(M), @intCast(K) }, .bfloat16);
-        const tw_q = try bw_q.asTensor(&.{ @intCast(N), @intCast(K) }, .int8);
-        const tw_s = try bw_s.asTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
-        const ty_out = try by_out.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        // Raw fusion-gen Metal kernel binds row-major packed buffers (no op_contract).
+        const x_rot = try case.input("x_rot", .bfloat16, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_q = try case.input("w_q", .int8, &.{ d.N, d.K }, .{ .layout = .packed_no_contract });
+        var s_rng = test_operands.Rng.init(0x5d9a_3602);
+        const ws_host = try std.testing.allocator.alloc(f32, NB * N);
+        defer std.testing.allocator.free(ws_host);
+        for (ws_host) |*v| v.* = 0.002 + (s_rng.nextUnitF32() + 1.0) * 0.019;
+        const w_s = try case.input("w_s", .float32, &.{ d.NB, d.N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws_host },
+        });
+        const y_out = try case.output("y_out", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y_out_ks4 = try case.output("y_out_ks4", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
 
         const tt = qs.op_contract.mintTestTicket();
         const pw: g.NaxW8a16B256fBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_w8a16);
-        try enc.setTensorReadOnly(tx_rot, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "x_rot"));
-        try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "w_q"));
-        try enc.setTensorReadOnly(tw_s, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "w_s"));
-        try enc.setTensor(ty_out, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "y_out"));
+        try enc.setTensorReadOnly(x_rot.tensor, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "x_rot"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "w_s"));
+        try enc.setTensor(y_out.tensor, fusionBufSlot(g.graph_nax_w8a16_b256f_bf16.single, "y_out"));
         try enc.setValue(g.NaxW8a16B256fBf16Params, &pw, fusionParamsSlot(g.graph_nax_w8a16_b256f_bf16.single));
         try enc.launchThreadgroups(tt, .{ @intCast((N + 63) / 64), @intCast((M + 15) / 16), 1 }, .{ 128, 1, 1 });
 
@@ -675,47 +675,60 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         try std.testing.expectEqual(@as(u32, 32), pso_w8a16_ks4.simd_width);
         try std.testing.expect(pso_w8a16_ks4.max_tg_threads >= 128);
         try std.testing.expectEqual(qs.types.MathMode.mlx_safe, pso_w8a16_ks4.math_mode);
-        var by_out_ks4 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
-        defer by_out_ks4.deinit();
-        const ty_out_ks4 = try by_out_ks4.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
         const pw4: g.NaxW8a16B256fBn32Ks4Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         try enc.bindPipeline(tt, pso_w8a16_ks4);
-        try enc.setTensorReadOnly(tx_rot, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "x_rot"));
-        try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "w_q"));
-        try enc.setTensorReadOnly(tw_s, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "w_s"));
-        try enc.setTensor(ty_out_ks4, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "y_out"));
+        try enc.setTensorReadOnly(x_rot.tensor, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "x_rot"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "w_s"));
+        try enc.setTensor(y_out_ks4.tensor, fusionBufSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single, "y_out"));
         try enc.setValue(g.NaxW8a16B256fBn32Ks4Bf16Params, &pw4, fusionParamsSlot(g.graph_nax_w8a16_b256f_bn32_ks4_bf16.single));
         try enc.launchThreadgroups(tt, .{ @intCast((N + 31) / 32), @intCast((M + 15) / 16), 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        const got_w = by_out.sliceAs(u16, M * N).?;
-        const got_w4 = by_out_ks4.sliceAs(u16, M * N).?;
+        const xrot = try x_rot.logical(u16);
+        const wq = try w_q.logical(i8);
+        const ref_w = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(ref_w);
+        const w_floors = try std.testing.allocator.alloc(f32, M * N);
+        defer std.testing.allocator.free(w_floors);
+        const gamma_fg: f64 = test_operands.fp32Gamma(FG);
+        const gamma_nb: f64 = test_operands.fp32Gamma(NB);
         for (0..M) |m| {
             for (0..N) |n| {
                 var acc0: f32 = 0.0;
                 var acc1: f32 = 0.0;
+                var abs_blk_err: f64 = 0.0;
+                var abs_total: f64 = 0.0;
                 for (0..NB) |blk| {
                     var dot: f64 = 0.0;
+                    var dot_abs: f64 = 0.0;
                     const k0 = blk * FG;
                     for (0..FG) |kk| {
-                        dot += @as(f64, qs.bf16ToF32(xrot[m * K + k0 + kk])) * @as(f64, @floatFromInt(wq[n * K + k0 + kk]));
+                        const term = @as(f64, qs.bf16ToF32(xrot[m * K + k0 + kk])) * @as(f64, @floatFromInt(wq[n * K + k0 + kk]));
+                        dot += term;
+                        dot_abs += @abs(term);
                     }
+                    const ws_val: f64 = ws_host[blk * N + n];
+                    // Every int8 value in [-128, 127] is exact in bf16 and every bf16*bf16 product
+                    // is exact in fp32, so the per-block NAX accumulation error is bounded by
+                    // fp32Gamma(FG) * dot_abs * |ws_val|.
+                    abs_blk_err += gamma_fg * dot_abs * @abs(ws_val);
+                    abs_total += @abs(dot * ws_val);
                     const dot_f: f32 = @floatCast(dot);
                     if (blk < NB / 2) {
-                        acc0 = @mulAdd(f32, dot_f, ws[blk * N + n], acc0);
+                        acc0 = @mulAdd(f32, dot_f, ws_host[blk * N + n], acc0);
                     } else {
-                        acc1 = @mulAdd(f32, dot_f, ws[blk * N + n], acc1);
+                        acc1 = @mulAdd(f32, dot_f, ws_host[blk * N + n], acc1);
                     }
                 }
-                const ref = qs.bf16ToF32(qs.f32ToBf16(acc0 + acc1));
-                const got = qs.bf16ToF32(got_w[m * N + n]);
-                const got4 = qs.bf16ToF32(got_w4[m * N + n]);
-                const tol = @max(@as(f32, 0.05), @abs(ref) * 0.02);
-                try std.testing.expect(@abs(got - ref) <= tol);
-                try std.testing.expect(@abs(got4 - ref) <= tol);
+                ref_w[m * N + n] = qs.f32ToBf16(acc0 + acc1);
+                w_floors[m * N + n] = @floatCast(abs_blk_err + gamma_nb * abs_total);
             }
         }
+        try y_out.expectBf16Floors(ref_w, w_floors, test_operands.BF16_1ULP_REL);
+        try y_out_ks4.expectBf16Floors(ref_w, w_floors, test_operands.BF16_1ULP_REL);
+        try case.finish();
     }
 }
 

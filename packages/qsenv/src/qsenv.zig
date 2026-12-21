@@ -23,6 +23,7 @@ pub const Image = enum {
     libquicksilver,
     quickdevice,
     qpk,
+    qsrv,
     python_binding,
 };
 
@@ -30,6 +31,7 @@ pub const ImageMask = struct {
     libquicksilver: bool = false,
     quickdevice: bool = false,
     qpk: bool = false,
+    qsrv: bool = false,
     python_binding: bool = false,
 
     pub fn contains(self: ImageMask, img: Image) bool {
@@ -37,6 +39,7 @@ pub const ImageMask = struct {
             .libquicksilver => self.libquicksilver,
             .quickdevice => self.quickdevice,
             .qpk => self.qpk,
+            .qsrv => self.qsrv,
             .python_binding => self.python_binding,
         };
     }
@@ -116,8 +119,11 @@ pub const VarId = enum(usize) {
     qpk_device_id = 16,
     qpk_endpoint = 17,
     quickpack_root = 18,
-    quicksilver_home = 19,
+    qpk_runtime_lib = 19,
     qpk_output_keys = 20,
+
+    // ── qsrv CLI ─────────────────────────────────────────────────────────────
+    qsrv_recipe = 21,
 };
 
 pub const VarSpec = struct {
@@ -241,20 +247,20 @@ pub const TABLE = [_]VarSpec{
         .name = "HOME",
         .kind = .path,
         .os_standard = true,
-        .images = .{ .quickdevice = true, .qpk = true },
+        .images = .{ .quickdevice = true, .qpk = true, .qsrv = true, .python_binding = true },
         .default_path = null,
         .grammar_hint = "non-empty path",
-        .consumer = "quickdevice (c_abi/CLI) + qpk CLI",
+        .consumer = "quickdevice (c_abi/CLI) + qpk/qsrv CLIs + bindings/python",
         .doc = "User home directory for `~/.quickdevice/device.yaml`, `~/.quickpack`, and `~/.agents/skills/quickpack`. The Python binding (`bindings/python`) also reads `HOME` directly for `~/.quickpack/current`.",
     },
     .{
         .id = .quickdevice_file,
         .name = "QUICKDEVICE_FILE",
         .kind = .path,
-        .images = .{ .quickdevice = true },
+        .images = .{ .quickdevice = true, .qsrv = true },
         .default_path = null,
         .grammar_hint = "non-empty path",
-        .consumer = "quickdevice (c_abi + CLI)",
+        .consumer = "quickdevice (c_abi + CLI) + qsrv CLI",
         .doc = "Optional declared YAML device overlay file loaded by `quickdevice` after `./quickdevice.yaml`.",
     },
     .{
@@ -273,22 +279,22 @@ pub const TABLE = [_]VarSpec{
         .name = "QUICKSILVER_ENDPOINT",
         .kind = .path,
         .direction = .read_export,
-        .images = .{ .libquicksilver = true, .quickdevice = true, .qpk = true },
+        .images = .{ .libquicksilver = true, .quickdevice = true, .qpk = true, .qsrv = true },
         .default_path = null,
         .grammar_hint = "endpoint name",
-        .consumer = "src/backend/backend.zig, packages/quickdevice/src/main.zig, packages/quickpack/src/declaration.zig",
-        .doc = "Default backend endpoint for `libquicksilver`, `quickdevice`, and `qpk`. Common values: `metal`, `metal4`, `cuda`, `rdna4`, `rdna4-gfx1201`, `hip`, `cpu`. `qpk` trims and lowercases the name; an unsafe name fails with `InvalidEndpoint`.",
+        .consumer = "src/backend/backend.zig, packages/quickdevice/src/main.zig, packages/quickpack/src/declaration.zig, packages/quickserve/src/main.zig",
+        .doc = "Default backend endpoint for `libquicksilver`, `quickdevice`, `qpk`, and `qsrv`. Common values: `metal`, `metal4`, `cuda`, `rdna4`, `rdna4-gfx1201`, `hip`, `cpu`. `qpk` trims and lowercases the name; an unsafe name fails with `InvalidEndpoint`.",
     },
     .{
         .id = .quickpack_home,
         .name = "QUICKPACK_HOME",
         .kind = .path,
         .direction = .read_export,
-        .images = .{ .qpk = true },
+        .images = .{ .qpk = true, .python_binding = true },
         .default_path = null,
         .grammar_hint = "non-empty path",
-        .consumer = "packages/quickpack/src/main.zig (runtime store) + declaration.zig",
-        .doc = "Override the `qpk` home directory (toolchains, active runtime, and build permits); unset resolves to `$HOME/.quickpack`. Also read directly by the Python binding (`bindings/python`).",
+        .consumer = "packages/quickpack/src/main.zig (runtime store) + declaration.zig + bindings/python",
+        .doc = "Override the `qpk` home directory (toolchains, active runtime, and build permits); unset or empty resolves to `$HOME/.quickpack`. Read by both `qpk` and the Python binding (`bindings/python`).",
     },
     .{
         .id = .hf_token,
@@ -315,11 +321,11 @@ pub const TABLE = [_]VarSpec{
         .id = .quicksilver_lib,
         .name = "QUICKSILVER_LIB",
         .kind = .path,
-        .images = .{ .python_binding = true },
+        .images = .{ .python_binding = true, .qpk = true },
         .default_path = null,
         .grammar_hint = "non-empty path",
-        .consumer = "bindings/python (host binding loader)",
-        .doc = "Explicit path to `libquicksilver.{dylib,so}` loaded by the Python binding (`bindings/python`).",
+        .consumer = "packages/quickpack/src/runtime.zig + bindings/python",
+        .doc = "Explicit path to `libquicksilver.{dylib,so}` (explicit user override for `qpk runtime.resolve` and the Python binding; below `QPK_RUNTIME_LIB` there).",
     },
     .{
         .id = .qpk_device_id,
@@ -355,15 +361,15 @@ pub const TABLE = [_]VarSpec{
         .doc = "Project `.quickpack` store directory exported to child processes by `qpk run`.",
     },
     .{
-        .id = .quicksilver_home,
-        .name = "QUICKSILVER_HOME",
+        .id = .qpk_runtime_lib,
+        .name = "QPK_RUNTIME_LIB",
         .kind = .path,
         .direction = .@"export",
-        .images = .{ .qpk = true },
+        .images = .{ .qpk = true, .python_binding = true },
         .default_path = null,
-        .grammar_hint = "managed toolchain directory path",
-        .consumer = "child processes of qpk run",
-        .doc = "Active managed Quicksilver toolchain directory exported to child processes by `qpk run` (also read directly by the Python binding (`bindings/python`)).",
+        .grammar_hint = "resolved libquicksilver path",
+        .consumer = "child processes of qpk run + bindings/python",
+        .doc = "Resolved `libquicksilver.{dylib,so}` path exported to child processes by `qpk run` (highest priority in `bindings/python`; reserved: no env or adapter override).",
     },
     .{
         .id = .qpk_output_keys,
@@ -375,6 +381,16 @@ pub const TABLE = [_]VarSpec{
         .grammar_hint = "comma-separated env key list",
         .consumer = "child processes of qpk run",
         .doc = "Comma-separated list of non-target runner output keys scrubbed on nested `qpk run` invocations.",
+    },
+    .{
+        .id = .qsrv_recipe,
+        .name = "QSRV_RECIPE",
+        .kind = .path,
+        .images = .{ .qsrv = true },
+        .default_path = null,
+        .grammar_hint = "recipe name",
+        .consumer = "packages/quickserve/src/main.zig",
+        .doc = "Forced recipe name for `qsrv` (same semantics as `--recipe`; CLI flag takes precedence).",
     },
 };
 
@@ -393,7 +409,7 @@ comptime {
         if (row.doc.len == 0) {
             @compileError("qsenv.TABLE rows must declare a non-empty doc description");
         }
-        if (!row.images.libquicksilver and !row.images.quickdevice and !row.images.qpk and !row.images.python_binding) {
+        if (!row.images.libquicksilver and !row.images.quickdevice and !row.images.qpk and !row.images.qsrv and !row.images.python_binding) {
             @compileError("qsenv.TABLE rows must name at least one owning image");
         }
         if (row.step_uint == 0) {
@@ -547,6 +563,7 @@ pub const Config = struct {
     hf_token: ?[]const u8 = defaultValue(.hf_token),
     path: []const u8 = defaultValue(.path),
     quicksilver_lib: ?[]const u8 = defaultValue(.quicksilver_lib),
+    qsrv_recipe: ?[]const u8 = defaultValue(.qsrv_recipe),
 
     /// Compile-time default config (equivalent to every variable unset or empty).
     pub const defaults: Config = .{};
@@ -649,7 +666,8 @@ pub const Config = struct {
             .hf_token => cfg.hf_token = parsed,
             .path => cfg.path = parsed,
             .quicksilver_lib => cfg.quicksilver_lib = parsed,
-            .qpk_device_id, .qpk_endpoint, .quickpack_root, .quicksilver_home, .qpk_output_keys => comptime unreachable,
+            .qpk_device_id, .qpk_endpoint, .quickpack_root, .qpk_runtime_lib, .qpk_output_keys => comptime unreachable,
+            .qsrv_recipe => cfg.qsrv_recipe = parsed,
         }
     }
 
@@ -677,7 +695,8 @@ pub const Config = struct {
             .hf_token => self.hf_token,
             .path => self.path,
             .quicksilver_lib => self.quicksilver_lib,
-            .qpk_device_id, .qpk_endpoint, .quickpack_root, .quicksilver_home, .qpk_output_keys => comptime unreachable,
+            .qpk_device_id, .qpk_endpoint, .quickpack_root, .qpk_runtime_lib, .qpk_output_keys => comptime unreachable,
+            .qsrv_recipe => self.qsrv_recipe,
         };
     }
 
@@ -706,7 +725,8 @@ pub const Config = struct {
             .hf_token => next.hf_token = val,
             .path => next.path = val,
             .quicksilver_lib => next.quicksilver_lib = val,
-            .qpk_device_id, .qpk_endpoint, .quickpack_root, .quicksilver_home, .qpk_output_keys => comptime unreachable,
+            .qpk_device_id, .qpk_endpoint, .quickpack_root, .qpk_runtime_lib, .qpk_output_keys => comptime unreachable,
+            .qsrv_recipe => next.qsrv_recipe = val,
         }
         return next;
     }
@@ -718,6 +738,7 @@ fn formatImageMask(comptime mask: ImageMask) []const u8 {
         if (mask.libquicksilver) out = if (out.len == 0) "`libquicksilver`" else out ++ ", `libquicksilver`";
         if (mask.quickdevice) out = if (out.len == 0) "`quickdevice`" else out ++ ", `quickdevice`";
         if (mask.qpk) out = if (out.len == 0) "`qpk`" else out ++ ", `qpk`";
+        if (mask.qsrv) out = if (out.len == 0) "`qsrv`" else out ++ ", `qsrv`";
         if (mask.python_binding) out = if (out.len == 0) "Python binding (`bindings/python`)" else out ++ ", Python binding (`bindings/python`)";
         return out;
     }
@@ -745,9 +766,9 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
         \\
         \\Reference page. This page lists each environment variable that `qsenv` owns, with its grammar, default and reader. `zig build update-env-docs` generates it from the table in `packages/qsenv/src/qsenv.zig`; do not edit it by hand.
         \\
-        \\An image is a shipped binary that reads its own subset of this table: `libquicksilver`, `qpk`, `quickdevice`, or the Python binding (`bindings/python`).
+        \\An image is a shipped binary that reads its own subset of this table: `libquicksilver`, `qpk`, `qsrv`, `quickdevice`, or the Python binding (`bindings/python`).
         \\
-        \\Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped image reads the readable variables it owns at most once into an immutable `qsenv.Config`: `libquicksilver` on first configuration use, `qpk` and `quickdevice` at process start, and `quickdevice` C ABI on first probe. The Python binding (`bindings/python`) reads `QUICKSILVER_LIB`, `QUICKPACK_HOME`, `QUICKSILVER_HOME`, and `HOME` from the process environment directly. Rows with direction `export` are written to child processes by `qpk run` (outputs, not settings).
+        \\Single-owner environment table (`packages/qsenv/src/qsenv.zig`). Each shipped image reads the readable variables it owns at most once into an immutable `qsenv.Config`: `libquicksilver` on first configuration use, `qpk`, `qsrv`, and `quickdevice` at process start, and `quickdevice` C ABI on first probe. The Python binding (`bindings/python`) reads `QPK_RUNTIME_LIB`, `QUICKSILVER_LIB`, `QUICKPACK_HOME`, and `HOME` from the process environment directly. Rows with direction `export` are written to child processes by `qpk run` (outputs, not settings).
         \\
         \\## Grammar
         \\
@@ -756,7 +777,7 @@ pub fn formatDocs(allocator: std.mem.Allocator) ![]u8 {
         \\- **Unsigned integer**: ASCII decimal digits only, within `[min, max]` (no trimming, no clamping, no overflow). Used only by `QUICKSILVER_WARM_POOL_MB` (MiB, `0`..`4294967295`).
         \\- **Enum**: exact lowercase token from the documented set.
         \\- **Path / string / formula**: any non-empty string. `libquicksilver` also validates `QPK_SETTING_CUDA_RMS_THREADS` as a chip-independent RMS thread formula on the first configuration load.
-        \\- Malformed non-empty values fail closed. `libquicksilver` returns `Error.InvalidEnvValue` with a diagnostic naming the variable; `qpk` and `quickdevice` print the variable name and expected grammar, then exit with status 2. Path values that pass `qsenv` parsing can still fail at use (for example `ConflictingDeviceProfile` or `InvalidEndpoint`).
+        \\- Malformed non-empty values fail closed. `libquicksilver` returns `Error.InvalidEnvValue` with a diagnostic naming the variable; `qpk`, `qsrv`, and `quickdevice` print the variable name and expected grammar, then exit with status 2. Path values that pass `qsenv` parsing can still fail at use (for example `ConflictingDeviceProfile` or `InvalidEndpoint`).
         \\
         \\## Runtime Variables
         \\

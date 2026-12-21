@@ -13,7 +13,7 @@
 //! Zig module embedding them (never committed to git).
 
 const std = @import("std");
-const kg_common = @import("quickgroup_common");
+const kg_common = @import("quickgroup_common_header");
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
 const tree = fusion.tree;
@@ -203,6 +203,7 @@ const KernelModuleEntry = struct {
     math_order: c.MathOrder,
     group: c.KernelGroup,
     has_params: bool,
+    is_metal4: bool,
 };
 
 const ManifestUnitEntry = struct {
@@ -370,6 +371,45 @@ fn emitManifestTsv(
     return allocator.dupe(u8, buf.written());
 }
 
+fn emitFusionMetalUnitsModule(
+    allocator: std.mem.Allocator,
+    entries: []const KernelModuleEntry,
+) ![]u8 {
+    var zig_mod: std.Io.Writer.Allocating = .init(allocator);
+    defer zig_mod.deinit();
+    const zw = &zig_mod.writer;
+    try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
+    try zw.writeAll("// AUTO-GENERATED build-time table of generated Metal fusion units (never committed).\n");
+    try zw.writeAll("// Consumed by `src/metal_units.zig` so AOT precompilation and runtime use one single list (#851).\n\n");
+    try zw.writeAll("pub const MathMode = enum { fast, precise, relaxed, mlx_safe };\n");
+    try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n\n");
+    try zw.writeAll("pub const UnitSpec = struct {\n");
+    try zw.writeAll("    name: []const u8,\n");
+    try zw.writeAll("    fn_name: [:0]const u8,\n");
+    try zw.writeAll("    source: []const u8,\n");
+    try zw.writeAll("    modes: []const MathMode,\n");
+    try zw.writeAll("    metal_std: MetalStd,\n");
+    try zw.writeAll("};\n\n");
+    try zw.writeAll("pub const units = [_]UnitSpec{\n");
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.be_name, "metal")) continue;
+        const mode = c.pipelineMathMode(entry.math_order, entry.group);
+        const std_tag: []const u8 = if (entry.is_metal4) "metal4_0" else "metal3_2";
+        try zw.print(
+            "    .{{\n" ++
+                "        .name = \"{s}\",\n" ++
+                "        .fn_name = \"qs_fus__{s}\",\n" ++
+                "        .source = @embedFile(\"{s}\"),\n" ++
+                "        .modes = &.{{.{s}}},\n" ++
+                "        .metal_std = .{s},\n" ++
+                "    }},\n",
+            .{ entry.flat_fname, entry.rid, entry.flat_fname, @tagName(mode), std_tag },
+        );
+    }
+    try zw.writeAll("};\n");
+    return allocator.dupe(u8, zig_mod.written());
+}
+
 fn emitFusionKernelsModule(
     allocator: std.mem.Allocator,
     entries: []const KernelModuleEntry,
@@ -379,9 +419,17 @@ fn emitFusionKernelsModule(
     const zw = &zig_mod.writer;
     try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
     try zw.writeAll("// AUTO-GENERATED build-time module of assembled portable fusion kernels (never committed).\n\n");
-    try zw.writeAll("const fusion = @import(\"quickgroup_fusion\");\n\n");
+    try zw.writeAll("const fusion = @import(\"quickgroup_fusion\");\n");
+    try zw.writeAll("const fusion_metal_units = @import(\"quickgroup_fusion_msl\");\n\n");
+    try zw.writeAll("pub const metal_units = fusion_metal_units.units;\n\n");
+    var metal_idx: usize = 0;
     for (entries) |entry| {
-        try zw.print("pub const {s}_{s}_msl: []const u8 = @embedFile(\"{s}\");\n", .{ entry.rid, entry.be_name, entry.flat_fname });
+        if (std.mem.eql(u8, entry.be_name, "metal")) {
+            try zw.print("pub const {s}_{s}_msl: []const u8 = fusion_metal_units.units[{d}].source;\n", .{ entry.rid, entry.be_name, metal_idx });
+            metal_idx += 1;
+        } else {
+            try zw.print("pub const {s}_{s}_msl: []const u8 = @embedFile(\"{s}\");\n", .{ entry.rid, entry.be_name, entry.flat_fname });
+        }
         try zw.print("pub const {s}_{s}_fn: [:0]const u8 = \"qs_fus__{s}\";\n", .{ entry.rid, entry.be_name, entry.rid });
         try zw.print("pub const {s}_{s}_math_order: fusion.contract.MathOrder = .{s};\n", .{ entry.rid, entry.be_name, @tagName(entry.math_order) });
         try zw.print("pub const {s}_{s}_group: fusion.contract.KernelGroup = .{s};\n", .{ entry.rid, entry.be_name, @tagName(entry.group) });
@@ -496,22 +544,133 @@ fn emitDeviceRootMsl(
     const flat_fname = try std.fmt.allocPrint(allocator, "{s}_{s}.metal", .{ rid, be_name });
     errdefer allocator.free(flat_fname);
 
-    try outputs.append(allocator, .{ .fname = flat_fname, .data = flat_src });
-    try mod_entries.append(allocator, .{
+    try outputs.ensureUnusedCapacity(allocator, 1);
+    try mod_entries.ensureUnusedCapacity(allocator, 1);
+    try manifest_units.ensureUnusedCapacity(allocator, 1);
+
+    outputs.appendAssumeCapacity(.{ .fname = flat_fname, .data = flat_src });
+    mod_entries.appendAssumeCapacity(.{
         .rid = rid,
         .be_name = be_name,
         .flat_fname = flat_fname,
         .math_order = order,
         .group = group,
         .has_params = abi.hasParamsBinding(),
+        .is_metal4 = is_metal4,
     });
-    try manifest_units.append(allocator, .{
+    manifest_units.appendAssumeCapacity(.{
         .path = flat_fname,
         .rid = rid,
         .backends = avail_backends,
         .metal_std = metal_std,
         .math_modes = math_modes,
     });
+}
+
+fn emitDeviceHorizontalMsl(
+    allocator: std.mem.Allocator,
+    disk_units: []const kg_common.PortableUnit,
+    outputs: *std.ArrayList(GeneratedFile),
+    mod_entries: *std.ArrayList(KernelModuleEntry),
+    manifest_units: *std.ArrayList(ManifestUnitEntry),
+    manifest_headers: *std.ArrayList(ManifestHeaderEntry),
+    comptime h: tree.Horizontal,
+    comptime avail_backends: c.BackendMask,
+    comptime order: c.MathOrder,
+    comptime backend: c.BackendKind,
+    comptime group: c.KernelGroup,
+) !void {
+    const hid = h.id;
+    const be_name = backend.endpointName();
+    const habi = comptime params.deriveHorizontalAbiLayout(h, backend);
+
+    var units: std.ArrayList(kg_common.PortableUnit) = .empty;
+    defer units.deinit(allocator);
+    var br_bufs: [h.branches.len * 2]?[]u8 = @splat(null);
+    defer {
+        for (br_bufs) |maybe_buf| {
+            if (maybe_buf) |buf| allocator.free(buf);
+        }
+    }
+
+    try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
+
+    inline for (h.branches, 0..) |br, bi| {
+        const br_abi = comptime params.deriveRootAbiLayout(br.root, backend);
+        const br_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ br.root.id(), be_name });
+        br_bufs[bi * 2] = br_hdr_name;
+        const br_hdr_body = try codegen.emitRootHeaderBody(allocator, br.root, br_abi, order, backend);
+        br_bufs[bi * 2 + 1] = br_hdr_body;
+        try units.append(allocator, .{ .name = br_hdr_name, .source = br_hdr_body });
+    }
+
+    const h_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ hid, be_name });
+    defer allocator.free(h_hdr_name);
+    const h_hdr_body = try codegen.emitHorizontalHeaderBody(allocator, h, habi, order, backend, false);
+    defer allocator.free(h_hdr_body);
+    try units.append(allocator, .{ .name = h_hdr_name, .source = h_hdr_body });
+
+    const is_metal4: bool = comptime blk: {
+        for (h.branches) |br| {
+            if (br.root == .matmul) break :blk true;
+        }
+        break :blk false;
+    };
+    const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
+    const h_math_modes = MathModeMask.fromMode(comptime c.pipelineMathMode(order, group));
+
+    const req_headers = try codegen.collectUniqueHeadersForHorizontal(allocator, h);
+    defer allocator.free(req_headers);
+    for (req_headers) |hdr_name| {
+        const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
+        try units.append(allocator, disk_unit);
+        try recordHeaderManifest(allocator, manifest_headers, hdr_name, hid, avail_backends, is_metal4, h_math_modes);
+    }
+
+    const dev_qk_name = try std.fmt.allocPrint(allocator, "{s}_{s}.qk.hpp", .{ hid, be_name });
+    defer allocator.free(dev_qk_name);
+    const dev_body = try codegen.emitHorizontalDeviceKernelBody(allocator, h, habi, order, backend);
+    defer allocator.free(dev_body);
+    try units.append(allocator, .{ .name = dev_qk_name, .source = dev_body });
+
+    const flat_src = try kg_common.assemblePortableUnits(allocator, units.items);
+    errdefer allocator.free(flat_src);
+    const flat_fname = try std.fmt.allocPrint(allocator, "{s}_{s}.metal", .{ hid, be_name });
+    errdefer allocator.free(flat_fname);
+
+    try outputs.ensureUnusedCapacity(allocator, 1);
+    try mod_entries.ensureUnusedCapacity(allocator, 1);
+    try manifest_units.ensureUnusedCapacity(allocator, 1);
+
+    outputs.appendAssumeCapacity(.{ .fname = flat_fname, .data = flat_src });
+    mod_entries.appendAssumeCapacity(.{
+        .rid = hid,
+        .be_name = be_name,
+        .flat_fname = flat_fname,
+        .math_order = order,
+        .group = group,
+        .has_params = habi.hasParamsBinding(),
+        .is_metal4 = is_metal4,
+    });
+    manifest_units.appendAssumeCapacity(.{
+        .path = flat_fname,
+        .rid = hid,
+        .backends = avail_backends,
+        .metal_std = metal_std,
+        .math_modes = h_math_modes,
+    });
+}
+
+fn appendMetalUnitsOutput(
+    allocator: std.mem.Allocator,
+    outputs: *std.ArrayList(GeneratedFile),
+    mod_entries: []const KernelModuleEntry,
+) !void {
+    const metal_units_src = try emitFusionMetalUnitsModule(allocator, mod_entries);
+    errdefer allocator.free(metal_units_src);
+    const metal_units_fname = try allocator.dupe(u8, "fusion_metal_units.zig");
+    errdefer allocator.free(metal_units_fname);
+    try outputs.append(allocator, .{ .fname = metal_units_fname, .data = metal_units_src });
 }
 
 fn emitDeviceMslBundle(
@@ -563,82 +722,11 @@ fn emitDeviceMslBundle(
                 try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage1, avail_backends, entry.math_order, entry.backend, entry.group);
                 try emitDeviceRootMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, ts.stage2, avail_backends, entry.math_order, entry.backend, entry.group);
             },
-            .horizontal => |h| {
-                const hid = h.id;
-                const be_name = entry.backend.endpointName();
-                const habi = comptime params.deriveHorizontalAbiLayout(h, entry.backend);
-
-                var units: std.ArrayList(kg_common.PortableUnit) = .empty;
-                defer units.deinit(allocator);
-                var owned_bufs: std.ArrayList([]u8) = .empty;
-                defer {
-                    for (owned_bufs.items) |buf| allocator.free(buf);
-                    owned_bufs.deinit(allocator);
-                }
-
-                try units.append(allocator, .{ .name = "qs_kernel.h", .source = kg_common.QS_KERNEL_HEADER });
-
-                inline for (h.branches) |br| {
-                    const br_abi = comptime params.deriveRootAbiLayout(br.root, entry.backend);
-                    const br_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ br.root.id(), be_name });
-                    try owned_bufs.append(allocator, br_hdr_name);
-                    const br_hdr_body = try codegen.emitRootHeaderBody(allocator, br.root, br_abi, entry.math_order, entry.backend);
-                    try owned_bufs.append(allocator, br_hdr_body);
-                    try units.append(allocator, .{ .name = br_hdr_name, .source = br_hdr_body });
-                }
-
-                const h_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ hid, be_name });
-                try owned_bufs.append(allocator, h_hdr_name);
-                const h_hdr_body = try codegen.emitHorizontalHeaderBody(allocator, h, habi, entry.math_order, entry.backend, false);
-                try owned_bufs.append(allocator, h_hdr_body);
-                try units.append(allocator, .{ .name = h_hdr_name, .source = h_hdr_body });
-
-                const is_metal4: bool = comptime blk: {
-                    for (h.branches) |br| {
-                        if (br.root == .matmul) break :blk true;
-                    }
-                    break :blk false;
-                };
-                const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
-                const h_math_modes = MathModeMask.fromMode(comptime c.pipelineMathMode(entry.math_order, entry.group));
-
-                const req_headers = try codegen.collectUniqueHeadersForHorizontal(allocator, h);
-                defer allocator.free(req_headers);
-                for (req_headers) |hdr_name| {
-                    const disk_unit = lookupDiskUnit(disk_units, hdr_name) orelse return error.MissingKernelHeader;
-                    try units.append(allocator, disk_unit);
-                    try recordHeaderManifest(allocator, &manifest_headers, hdr_name, hid, avail_backends, is_metal4, h_math_modes);
-                }
-
-                const dev_qk_name = try std.fmt.allocPrint(allocator, "{s}_{s}.qk.hpp", .{ hid, be_name });
-                try owned_bufs.append(allocator, dev_qk_name);
-                const dev_body = try codegen.emitHorizontalDeviceKernelBody(allocator, h, habi, entry.math_order, entry.backend);
-                try owned_bufs.append(allocator, dev_body);
-                try units.append(allocator, .{ .name = dev_qk_name, .source = dev_body });
-
-                const flat_src = try kg_common.assemblePortableUnits(allocator, units.items);
-                errdefer allocator.free(flat_src);
-                const flat_fname = try std.fmt.allocPrint(allocator, "{s}_{s}.metal", .{ hid, be_name });
-                errdefer allocator.free(flat_fname);
-                try outputs.append(allocator, .{ .fname = flat_fname, .data = flat_src });
-                try mod_entries.append(allocator, .{
-                    .rid = hid,
-                    .be_name = be_name,
-                    .flat_fname = flat_fname,
-                    .math_order = entry.math_order,
-                    .group = entry.group,
-                    .has_params = habi.hasParamsBinding(),
-                });
-                try manifest_units.append(allocator, .{
-                    .path = flat_fname,
-                    .rid = hid,
-                    .backends = avail_backends,
-                    .metal_std = metal_std,
-                    .math_modes = h_math_modes,
-                });
-            },
+            .horizontal => |h| try emitDeviceHorizontalMsl(allocator, disk_units, &outputs, &mod_entries, &manifest_units, &manifest_headers, h, avail_backends, entry.math_order, entry.backend, entry.group),
         }
     }
+
+    try appendMetalUnitsOutput(allocator, &outputs, mod_entries.items);
 
     const zig_mod_src = try emitFusionKernelsModule(allocator, mod_entries.items);
     defer allocator.free(zig_mod_src);
@@ -741,6 +829,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .math_order = .mlx,
             .group = .smoke,
             .has_params = true,
+            .is_metal4 = false,
         },
         .{
             .rid = "synthetic_fast",
@@ -749,6 +838,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .math_order = .fast_lossless,
             .group = .smoke,
             .has_params = true,
+            .is_metal4 = false,
         },
         .{
             .rid = "synthetic_qwen4_d4",
@@ -757,10 +847,21 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .math_order = .fast_lossless,
             .group = .qwen4,
             .has_params = false,
+            .is_metal4 = true,
         },
     };
     const emitted = try emitFusionKernelsModule(a, &entries);
     defer a.free(emitted);
+    const mu_emitted = try emitFusionMetalUnitsModule(a, &entries);
+    defer a.free(mu_emitted);
+
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "pub const synthetic_mlx_metal_msl: []const u8 = fusion_metal_units.units[0].source;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "pub const synthetic_qwen4_d4_metal_msl: []const u8 = fusion_metal_units.units[2].source;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".name = \"synthetic_mlx_metal.metal\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".modes = &.{.precise}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".modes = &.{.fast}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".modes = &.{.mlx_safe}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".metal_std = .metal4_0") != null);
 
     try std.testing.expect(std.mem.indexOf(
         u8,
@@ -1049,8 +1150,8 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     }
     try std.testing.expectEqual(@as(usize, 66), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 17), dev_smoke);
-    try std.testing.expectEqual(@as(usize, 27), dev_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 22), dev_nax_int8);
+    try std.testing.expectEqual(@as(usize, 31), dev_nax_bf16);
+    try std.testing.expectEqual(@as(usize, 26), dev_nax_int8);
     try std.testing.expectEqual(ALL_DEVICE_SMOKE_GRAPHS.len, dev_qwen4 + dev_smoke + dev_nax_bf16 + dev_nax_int8);
 
     var aot_qwen4: usize = 0;
@@ -1067,7 +1168,247 @@ test "gen_main: aggregate AOT and device matrices preserve exact per-group count
     }
     try std.testing.expectEqual(@as(usize, 66), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
-    try std.testing.expectEqual(@as(usize, 27), aot_nax_bf16);
-    try std.testing.expectEqual(@as(usize, 22), aot_nax_int8);
+    try std.testing.expectEqual(@as(usize, 31), aot_nax_bf16);
+    try std.testing.expectEqual(@as(usize, 26), aot_nax_int8);
     try std.testing.expectEqual(ALL_PHASE1_AOT_MATRIX.len, aot_qwen4 + aot_smoke + aot_nax_bf16 + aot_nax_int8);
+}
+
+test "gen_main (#962): emitDeviceRootMsl failing allocator has no double-free or leak" {
+    const a = std.testing.allocator;
+    const graph = graphs.graph_smoke_map_identity;
+    const req_hdrs = try codegen.collectUniqueHeaders(a, graph.single);
+    defer a.free(req_hdrs);
+
+    const disk_units = try a.alloc(kg_common.PortableUnit, req_hdrs.len);
+    defer a.free(disk_units);
+    for (req_hdrs, 0..) |hdr, idx| {
+        disk_units[idx] = .{ .name = hdr, .source = "// stub\n" };
+    }
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, units: []const kg_common.PortableUnit, pre_reserve_mod: bool) !void {
+            var outputs: std.ArrayList(GeneratedFile) = .empty;
+            defer {
+                for (outputs.items) |f| {
+                    alloc.free(f.fname);
+                    alloc.free(f.data);
+                }
+                outputs.deinit(alloc);
+            }
+            var mod_entries: std.ArrayList(KernelModuleEntry) = .empty;
+            defer mod_entries.deinit(alloc);
+            var manifest_units: std.ArrayList(ManifestUnitEntry) = .empty;
+            defer manifest_units.deinit(alloc);
+            var manifest_headers: std.ArrayList(ManifestHeaderEntry) = .empty;
+            defer {
+                for (manifest_headers.items) |*mh| mh.deinit(alloc);
+                manifest_headers.deinit(alloc);
+            }
+
+            if (pre_reserve_mod) {
+                try outputs.ensureTotalCapacityPrecise(alloc, 1);
+                try mod_entries.ensureTotalCapacityPrecise(alloc, 1);
+            }
+
+            emitDeviceRootMsl(
+                alloc,
+                units,
+                &outputs,
+                &mod_entries,
+                &manifest_units,
+                &manifest_headers,
+                graph.single,
+                comptime graphBackendMask(graph),
+                .fast_lossless,
+                .metal,
+                .smoke,
+            ) catch |err| switch (err) {
+                // std.Io.Writer.Allocating maps allocator OOM to error.WriteFailed.
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            };
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ disk_units, false });
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ disk_units, true });
+}
+
+test "gen_main (#962): emitDeviceHorizontalMsl failing allocator has no double-free or leak" {
+    const a = std.testing.allocator;
+    const graph = graphs.graph_x3_horizontal_sibling;
+    const req_hdrs = try codegen.collectUniqueHeadersForHorizontal(a, graph.horizontal);
+    defer a.free(req_hdrs);
+
+    const disk_units = try a.alloc(kg_common.PortableUnit, req_hdrs.len);
+    defer a.free(disk_units);
+    for (req_hdrs, 0..) |hdr, idx| {
+        disk_units[idx] = .{ .name = hdr, .source = "// stub\n" };
+    }
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, units: []const kg_common.PortableUnit, pre_reserve_mod: bool) !void {
+            var outputs: std.ArrayList(GeneratedFile) = .empty;
+            defer {
+                for (outputs.items) |f| {
+                    alloc.free(f.fname);
+                    alloc.free(f.data);
+                }
+                outputs.deinit(alloc);
+            }
+            var mod_entries: std.ArrayList(KernelModuleEntry) = .empty;
+            defer mod_entries.deinit(alloc);
+            var manifest_units: std.ArrayList(ManifestUnitEntry) = .empty;
+            defer manifest_units.deinit(alloc);
+            var manifest_headers: std.ArrayList(ManifestHeaderEntry) = .empty;
+            defer {
+                for (manifest_headers.items) |*mh| mh.deinit(alloc);
+                manifest_headers.deinit(alloc);
+            }
+
+            if (pre_reserve_mod) {
+                try outputs.ensureTotalCapacityPrecise(alloc, 1);
+                try mod_entries.ensureTotalCapacityPrecise(alloc, 1);
+            }
+
+            emitDeviceHorizontalMsl(
+                alloc,
+                units,
+                &outputs,
+                &mod_entries,
+                &manifest_units,
+                &manifest_headers,
+                graph.horizontal,
+                comptime graphBackendMask(graph),
+                .fast_lossless,
+                .metal,
+                .smoke,
+            ) catch |err| switch (err) {
+                // std.Io.Writer.Allocating maps allocator OOM to error.WriteFailed.
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            };
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ disk_units, false });
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{ disk_units, true });
+}
+
+test "gen_main (#962): emitDeviceMslBundle createDirPath failure has no double-free or leak" {
+    @setEvalBranchQuota(400_000);
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(tmp_abs);
+
+    var seen_names: std.ArrayList([]const u8) = .empty;
+    defer seen_names.deinit(a);
+    var stub_paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (stub_paths.items) |p| a.free(p);
+        stub_paths.deinit(a);
+    }
+
+    const addHeader = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            io_ctx: std.Io,
+            dir: std.Io.Dir,
+            base_abs: []const u8,
+            seen: *std.ArrayList([]const u8),
+            paths: *std.ArrayList([]u8),
+            hdr: []const u8,
+        ) !void {
+            for (seen.items) |prev| {
+                if (std.mem.eql(u8, prev, hdr)) return;
+            }
+            try seen.append(alloc, hdr);
+            const slash = std.mem.indexOfScalar(u8, hdr, '/') orelse return error.InvalidHeaderName;
+            const pkg = hdr[0..slash];
+            const fname = hdr[slash + 1 ..];
+            const rel_dir = try std.fmt.allocPrint(alloc, "packages/groups/{s}/kernels", .{pkg});
+            defer alloc.free(rel_dir);
+            try dir.createDirPath(io_ctx, rel_dir);
+            const rel_file = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ rel_dir, fname });
+            defer alloc.free(rel_file);
+            try dir.writeFile(io_ctx, .{ .sub_path = rel_file, .data = "// stub\n" });
+            const abs_file = try std.fs.path.join(alloc, &.{ base_abs, rel_file });
+            errdefer alloc.free(abs_file);
+            try paths.append(alloc, abs_file);
+        }
+    }.run;
+
+    inline for (ALL_DEVICE_SMOKE_GRAPHS) |entry| {
+        switch (entry.graph) {
+            .single => |root| {
+                const hdrs = try codegen.collectUniqueHeaders(a, root);
+                defer a.free(hdrs);
+                for (hdrs) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+            },
+            .two_stage => |ts| {
+                const h1 = try codegen.collectUniqueHeaders(a, ts.stage1);
+                defer a.free(h1);
+                for (h1) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+                const h2 = try codegen.collectUniqueHeaders(a, ts.stage2);
+                defer a.free(h2);
+                for (h2) |h| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, h);
+            },
+            .horizontal => |h| {
+                const hh = try codegen.collectUniqueHeadersForHorizontal(a, h);
+                defer a.free(hh);
+                for (hh) |hdr| try addHeader(a, io, tmp.dir, tmp_abs, &seen_names, &stub_paths, hdr);
+            },
+        }
+    }
+
+    // Create a regular file at `not_a_dir` so createDirPath fails after metal_units_* are appended to outputs.
+    try tmp.dir.writeFile(io, .{ .sub_path = "not_a_dir", .data = "blocker\n" });
+    const bad_out_dir = try std.fs.path.join(a, &.{ tmp_abs, "not_a_dir", "out_dev" });
+    defer a.free(bad_out_dir);
+
+    try std.testing.expectError(
+        error.NotDir,
+        emitDeviceMslBundle(a, io, bad_out_dir, stub_paths.items),
+    );
+}
+
+test "gen_main (#962): appendMetalUnitsOutput failing allocator has no double-free or leak" {
+    const a = std.testing.allocator;
+    const mod_entries = [_]KernelModuleEntry{
+        .{
+            .rid = "synthetic",
+            .be_name = "metal",
+            .flat_fname = "synthetic_metal.metal",
+            .math_order = .fast_lossless,
+            .group = .smoke,
+            .has_params = false,
+            .is_metal4 = false,
+        },
+    };
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, mods: []const KernelModuleEntry) !void {
+            var outputs: std.ArrayList(GeneratedFile) = .empty;
+            defer {
+                for (outputs.items) |f| {
+                    alloc.free(f.fname);
+                    alloc.free(f.data);
+                }
+                outputs.deinit(alloc);
+            }
+            appendMetalUnitsOutput(alloc, &outputs, mods) catch |err| switch (err) {
+                // std.Io.Writer.Allocating maps allocator OOM to error.WriteFailed.
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            };
+            try std.testing.expectEqual(@as(usize, 1), outputs.items.len);
+            try std.testing.expectEqualStrings("fusion_metal_units.zig", outputs.items[0].fname);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(a, Scenario.run, .{&mod_entries});
 }

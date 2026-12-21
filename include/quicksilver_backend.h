@@ -1,12 +1,19 @@
-// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 2`).
+// Quicksilver Dynamic Backend Extension C ABI (`QS_BACKEND_ABI_VERSION = 3`).
 //
 // Every GPU engine backend (`quickmetal`, `quickcuda`, `quickrdna4`,
 // `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
 // by `quickpack` (`qpk`) into `.quickpack/backends/` and discovered via `QUICKSILVER_BACKEND_PATH`.
 //
-// A backend extension exports a single C symbol:
-//   int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi_version);
-// Returning 0 registers the backend's VTable into Quicksilver's BackendRegistry.
+// A backend extension exports a single versioned C symbol:
+//   int qs_backend_plugin_init_v3(
+//       QsBackendVTable* out_vt,
+//       uint32_t out_cap,
+//       uint32_t* out_written,
+//       uint32_t* out_abi_version);
+// Returning 0 copies the backend's VTable into the host-owned buffer and registers it into
+// Quicksilver's BackendRegistry. The host never reads a vtable pointer into plugin memory,
+// and never calls the legacy unversioned `qs_backend_plugin_init` symbol (refusing ABI-2
+// plugins with PluginAbiMismatch by symbol presence alone).
 //
 // All backend kinds (Metal, CUDA, RDNA4, HIP) load under QS_BACKEND_ABI_VERSION
 // when struct_size matches and every mandatory vtable slot for that kind is non-null.
@@ -24,7 +31,7 @@ extern "C" {
 #endif
 
 // Bump QS_BACKEND_ABI_VERSION in the same PR for any change to the invocation contract or layout.
-#define QS_BACKEND_ABI_VERSION 2u
+#define QS_BACKEND_ABI_VERSION 3u
 
 // Configuration flags passed to `device_init_default`.
 // Unknown/reserved bits MUST be refused with `QS_BACKEND_INIT_ERR_CONFIG`.
@@ -32,6 +39,10 @@ extern "C" {
 
 typedef struct QsBackendConfig {
     uint32_t flags;
+    // Metal language version computed by the host from `capability.metalLanguageVersion(obs)`
+    // (encoded as `(major << 16) | minor`; 0 lets the backend observe/compute its default).
+    // Non-Metal backends ignore this field (0).
+    uint32_t metal_language_version;
 } QsBackendConfig;
 
 // Typed return codes for `device_init_default`.
@@ -95,14 +106,31 @@ typedef enum QsKernelLang {
 typedef struct QsBackendDeviceInfo {
     uint8_t backend;
     char name[128];
+    char arch_name[64];
     uint64_t max_buffer_bytes;
     uint64_t recommended_working_set_bytes;
+    uint64_t memory_size_bytes;
     uint32_t shared_mem_per_block_bytes;
     uint32_t max_threads_per_block;
     uint32_t warp_size;
     uint32_t api_version;
+    uint32_t iogpu_resource_limit;
+    uint32_t gpu_core_count;
+    uint32_t os_major;
+    uint32_t os_minor;
+    uint32_t os_patch;
     uint8_t has_unified_memory;
     uint8_t matrix_accel;
+    uint8_t supports_apple7;
+    uint8_t supports_apple8;
+    uint8_t supports_apple9;
+    uint8_t supports_apple10;
+    uint8_t supports_metal3;
+    uint8_t supports_residency_sets;
+    uint8_t os_at_least_macos_15;
+    uint8_t os_at_least_macos_26;
+    uint8_t os_at_least_macos_26_2;
+    uint8_t os_at_least_macos_27;
 } QsBackendDeviceInfo;
 
 typedef struct QsBackendRawBuffer {
@@ -117,6 +145,20 @@ typedef struct QsBackendCompiledKernel {
     uint32_t max_threads_per_block;
     uint32_t warp_size;
 } QsBackendCompiledKernel;
+
+typedef enum QsBackendFnConstantKind {
+    QS_BACKEND_FN_CONSTANT_BOOL = 0,
+    QS_BACKEND_FN_CONSTANT_INT32 = 1,
+    QS_BACKEND_FN_CONSTANT_UINT32 = 2,
+} QsBackendFnConstantKind;
+
+// One Metal `[[function_constant(index)]]` value. A bool holds 0 or 1.
+typedef struct QsBackendFnConstant {
+    uint16_t index;
+    uint8_t kind; // QsBackendFnConstantKind
+    uint8_t _pad;
+    uint32_t value;
+} QsBackendFnConstant;
 
 typedef struct QsBackendTiming {
     double start_s;
@@ -176,8 +218,8 @@ typedef void (*QsBackendCmdCompletedFn)(void* ctx, int status);
 typedef struct QsBackendVTable {
     uint32_t struct_size;
     uint8_t kind;          // QsBackendKind
-    const char* name;      // e.g. "quickmetal", "quickcuda", "quickrdna4", "quickhip"
-    const char* version;   // e.g. "0.1.0"
+    char name[64];         // NUL-terminated inline name, e.g. "quickmetal", "quickcuda"
+    char version[32];      // NUL-terminated inline version, e.g. "0.1.0"
 
     // Device & Stream lifecycle (returns QsBackendInitRc / 0 on success, non-zero on error).
     // `device_init_default` validates `cfg->flags` (refusing unknown bits with
@@ -205,8 +247,22 @@ typedef struct QsBackendVTable {
     // Optional (mandatory for QS_BACKEND_METAL, NULL if unused): mark buffer purgeable/empty.
     void (*buffer_purge)(void* buf);
     void (*buffer_release)(void* buf);
-    int (*copy_h2d)(void* stream, void* dst_buf, size_t dst_off, const uint8_t* src, size_t len);
-    int (*copy_d2h)(void* stream, uint8_t* dst, size_t len, void* src_buf, size_t src_off);
+    int (*copy_h2d)(
+        void* stream,
+        void* dst_buf,
+        uint8_t* dst_host_ptr,
+        size_t dst_len,
+        size_t dst_off,
+        const uint8_t* src,
+        size_t len);
+    int (*copy_d2h)(
+        void* stream,
+        uint8_t* dst,
+        size_t len,
+        void* src_buf,
+        const uint8_t* src_host_ptr,
+        size_t src_len,
+        size_t src_off);
 
     // Kernels
     int (*kernel_compile)(
@@ -216,6 +272,19 @@ typedef struct QsBackendVTable {
         size_t source_len,
         const char* fn_name_z,
         int32_t math_mode,
+        QsBackendCompiledKernel* out_kernel);
+    // Optional (mandatory for QS_BACKEND_METAL, NULL if unused): `kernel_compile` with
+    // function-constant values. `constants` holds `n_constants` >= 1 entries (at most 8),
+    // with no index repeated.
+    int (*kernel_compile_fc)(
+        void* dev,
+        uint8_t lang,
+        const char* source,
+        size_t source_len,
+        const char* fn_name_z,
+        int32_t math_mode,
+        const QsBackendFnConstant* constants,
+        uint32_t n_constants,
         QsBackendCompiledKernel* out_kernel);
     void (*kernel_release)(void* kernel);
 
@@ -268,17 +337,23 @@ typedef struct QsBackendVTable {
     int (*cmd_commit_and_wait)(void* cmd, QsBackendTiming* out_timing);
     void (*cmd_release)(void* cmd);
 
-    const char* (*last_error)(void);
+    // Copy-out last error string into host-owned `buf` of capacity `cap`.
+    // Always NUL-terminates `buf` when `cap > 0` and returns the message length excluding NUL.
+    size_t (*last_error)(char* buf, size_t cap);
 } QsBackendVTable;
 
-// Backend plugins are trusted native code loaded via `dlopen`/`dlsym`.
-// The exported symbol `"qs_backend_plugin_init"` MUST be a function matching
-// `QsBackendPluginInitFn` (never a data symbol, because POSIX `dlsym` cannot
-// portably distinguish data symbols from function symbols).
-// On return 0 with `*out_abi_version == QS_BACKEND_ABI_VERSION`, `*out_vt`
-// must be a valid, naturally aligned (`alignof(QsBackendVTable)`) pointer to
-// a `QsBackendVTable` that remains valid for the lifetime of the process.
-typedef int (*QsBackendPluginInitFn)(const QsBackendVTable** out_vt, uint32_t* out_abi_version);
+// Exported symbol `"qs_backend_plugin_init_v3"` MUST be a code symbol inside the plugin image
+// (verified via `acceptCode` before calling) matching `QsBackendPluginInitFn`.
+// Legacy ABI-2 plugins exporting only `"qs_backend_plugin_init"` are refused with
+// `PluginAbiMismatch` without ever calling the old symbol.
+// The host passes a zeroed host buffer (`out_vt`, `out_cap = sizeof(QsBackendVTable)`).
+// On return 0, the plugin writes `*out_written = sizeof(QsBackendVTable)`,
+// `*out_abi_version = QS_BACKEND_ABI_VERSION`, and copies its `QsBackendVTable` into `*out_vt`.
+typedef int (*QsBackendPluginInitFn)(
+    QsBackendVTable* out_vt,
+    uint32_t out_cap,
+    uint32_t* out_written,
+    uint32_t* out_abi_version);
 
 // Core runtime C ABI for loading & querying backend extensions.
 int qs_backend_load(const char* path_z);

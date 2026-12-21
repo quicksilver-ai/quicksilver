@@ -204,13 +204,13 @@ pub const Buffer = struct {
     /// Portable host-to-device copy (direct memcpy on unified memory; DMA copy on CUDA/HIP discrete VRAM).
     pub fn copyFromHost(self: Buffer, stream: device.Stream, dst_offset: usize, src: []const u8) Error!void {
         if (stream.vt != self.vt) return Error.UnsupportedOperation;
-        return self.vt.copyH2D(stream.raw, self.raw, dst_offset, src);
+        return self.vt.copyH2D(stream.raw, self.raw, self.ptr, self.len, dst_offset, src);
     }
 
     /// Portable device-to-host copy (direct memcpy on unified memory; DMA copy on CUDA/HIP discrete VRAM).
     pub fn copyToHost(self: Buffer, stream: device.Stream, dst: []u8, src_offset: usize) Error!void {
         if (stream.vt != self.vt) return Error.UnsupportedOperation;
-        return self.vt.copyD2H(stream.raw, dst, self.raw, src_offset);
+        return self.vt.copyD2H(stream.raw, dst, self.raw, self.ptr, self.len, src_offset);
     }
 
     pub fn asTensor(self: Buffer, dims: []const i32, dtype: DType) Error!Tensor {

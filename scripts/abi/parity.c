@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "trace.inc"
 #define OK(call) do { if ((call)!=0) {fprintf(stderr,"%s failed\n",#call); exit(2);} } while(0)
 static mlx_stream s;
@@ -972,6 +973,301 @@ static void f_mxfp_gather_qmm(const row *r) {
     release(pw); release(sw);
 }
 static void ignore_error(const char *msg,void *data) { (void)msg; (void)data; }
+typedef struct { int calls; char last[256]; } err_capture;
+static void noop_dtor(void *data) { (void)data; }
+static void capture_error(const char *msg,void *data) {
+    err_capture *c=(err_capture *)data;
+    ++c->calls;
+    if(msg) { snprintf(c->last,sizeof c->last,"%s",msg); } else { c->last[0]=0; }
+}
+static void emit_saved_file(const char *id,int rc,const char *path) {
+    uint8_t buf[4096];
+    buf[0]=(uint8_t)(rc & 0xff);
+    FILE *fp=fopen(path,"rb");
+    size_t len=2;
+    if(fp) {
+        buf[1]=1;
+        size_t n=fread(buf+2,1,sizeof(buf)-2,fp);
+        fclose(fp);
+        remove(path);
+        len=2+n;
+    } else {
+        buf[1]=0;
+    }
+    int d=(int)len;
+    mlx_array a=mlx_array_new_data(buf,&d,1,MLX_UINT8);
+    emit(id,a);
+    release(a);
+}
+// mlx_save_safetensors' file name rule, read back from the file system: x saved to <dir>/out and to
+// <dir>/w.safetensors in a fresh directory; 1 where <dir>/out, <dir>/out.safetensors,
+// <dir>/w.safetensors and <dir>/w.safetensors.safetensors exist.
+static void f_save_safetensors_suffix(const row *r) {
+    char dir[]="/tmp/qs-parity-save-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    mlx_array x=in(r,0);
+    mlx_map_string_to_array m=mlx_map_string_to_array_new();
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(m,"x",x));
+    char out[96],w[96];
+    snprintf(out,sizeof out,"%s/out",dir);
+    snprintf(w,sizeof w,"%s/w.safetensors",dir);
+    OK(mlx_save_safetensors(out,m,meta));
+    OK(mlx_save_safetensors(w,m,meta));
+    static const char *names[4]={"out","out.safetensors","w.safetensors","w.safetensors.safetensors"};
+    int32_t exists[4];
+    for(int i=0;i<4;i++){
+        char p[128];
+        snprintf(p,sizeof p,"%s/%s",dir,names[i]);
+        exists[i]=access(p,F_OK)==0;
+        remove(p);
+    }
+    rmdir(dir);
+    emit_ints(r->id,exists,4);
+    OK(mlx_map_string_to_string_free(meta));
+    OK(mlx_map_string_to_array_free(m));
+    release(x);
+}
+// P02: empty path "" becomes ".safetensors" in cwd and saves with rc 0.
+static void f_save_safetensors_empty_path(const row *r) {
+    char old_cwd[1024];
+    if(!getcwd(old_cwd,sizeof old_cwd)) exit(2);
+    char dir[]="/tmp/qs-parity-p02-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    if(chdir(dir)!=0) exit(2);
+    mlx_array x=in(r,0);
+    mlx_map_string_to_array m=mlx_map_string_to_array_new();
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(m,"x",x));
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int rc=mlx_save_safetensors("",m,meta);
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_saved_file(r->id,rc,".safetensors");
+    if(chdir(old_cwd)!=0) exit(2);
+    rmdir(dir);
+    OK(mlx_map_string_to_string_free(meta));
+    OK(mlx_map_string_to_array_free(m));
+    release(x);
+}
+// H01: top-level header keys in bytewise order, with "__metadata__" sorted among tensor keys ("A" < "__metadata__" < "a").
+static void f_save_safetensors_header_key_order(const row *r) {
+    char dir[]="/tmp/qs-parity-h01-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    char out[128];
+    snprintf(out,sizeof out,"%s/out.safetensors",dir);
+    mlx_array x=in(r,0);
+    mlx_map_string_to_array m=mlx_map_string_to_array_new();
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(m,"a",x));
+    OK(mlx_map_string_to_array_insert(m,"A",x));
+    OK(mlx_map_string_to_string_insert(meta,"k","v"));
+    int rc=mlx_save_safetensors(out,m,meta);
+    emit_saved_file(r->id,rc,out);
+    rmdir(dir);
+    OK(mlx_map_string_to_string_free(meta));
+    OK(mlx_map_string_to_array_free(m));
+    release(x);
+}
+// H02: tensor entry fields in alphabetical order: data_offsets, dtype, shape.
+static void f_save_safetensors_entry_field_order(const row *r) {
+    char dir[]="/tmp/qs-parity-h02-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    char out[128];
+    snprintf(out,sizeof out,"%s/out.safetensors",dir);
+    mlx_array x=in(r,0);
+    mlx_map_string_to_array m=mlx_map_string_to_array_new();
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(m,"a",x));
+    OK(mlx_map_string_to_string_insert(meta,"k","v"));
+    int rc=mlx_save_safetensors(out,m,meta);
+    emit_saved_file(r->id,rc,out);
+    rmdir(dir);
+    OK(mlx_map_string_to_string_free(meta));
+    OK(mlx_map_string_to_array_free(m));
+    release(x);
+}
+// H03: empty metadata map writes "__metadata__":null.
+static void f_save_safetensors_empty_metadata(const row *r) {
+    char dir[]="/tmp/qs-parity-h03-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    char out[128];
+    snprintf(out,sizeof out,"%s/out.safetensors",dir);
+    mlx_array x=in(r,0);
+    mlx_map_string_to_array m=mlx_map_string_to_array_new();
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(m,"a",x));
+    int rc=mlx_save_safetensors(out,m,meta);
+    emit_saved_file(r->id,rc,out);
+    rmdir(dir);
+    OK(mlx_map_string_to_string_free(meta));
+    OK(mlx_map_string_to_array_free(m));
+    release(x);
+}
+// H04: null metadata map fails with rc 1 and leaves no file.
+static void f_save_safetensors_null_metadata(const row *r) {
+    char dir[]="/tmp/qs-parity-h04-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    char out[128];
+    snprintf(out,sizeof out,"%s/out.safetensors",dir);
+    mlx_array x=in(r,0);
+    mlx_map_string_to_array m=mlx_map_string_to_array_new();
+    OK(mlx_map_string_to_array_insert(m,"a",x));
+    mlx_map_string_to_string null_meta={NULL};
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int rc=mlx_save_safetensors(out,m,null_meta);
+    mlx_set_error_handler(report_error,NULL,NULL);
+    int32_t res[2]={rc,access(out,F_OK)==0};
+    remove(out);
+    rmdir(dir);
+    emit_ints(r->id,res,2);
+    OK(mlx_map_string_to_array_free(m));
+    release(x);
+}
+// H11: mlx_array_new_data for float64 returns non-NULL; saving float64 fails with "received invalid dtype", rc 1, no file.
+static void f_save_safetensors_float64(const row *r) {
+    char dir[]="/tmp/qs-parity-h11-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    char out[128];
+    snprintf(out,sizeof out,"%s/out.safetensors",dir);
+    mlx_device prev=mlx_device_new(),cpu=mlx_device_new_type(MLX_CPU,0);
+    OK(mlx_get_default_device(&prev));
+    OK(mlx_set_default_device(cpu));
+    double vals[2]={1.0,2.0};
+    int dims[1]={2};
+    mlx_array f64=mlx_array_new_data(vals,dims,1,MLX_FLOAT64);
+    mlx_map_string_to_array m=mlx_map_string_to_array_new();
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(m,"f",f64));
+    err_capture cap={0,{0}};
+    mlx_set_error_handler(capture_error,&cap,noop_dtor);
+    int rc=mlx_save_safetensors(out,m,meta);
+    mlx_set_error_handler(report_error,NULL,NULL);
+    OK(mlx_set_default_device(prev));
+    OK(mlx_device_free(cpu));
+    OK(mlx_device_free(prev));
+    int32_t res[4]={f64.ctx!=NULL,rc,access(out,F_OK)==0,strstr(cap.last,"received invalid dtype")!=NULL};
+    remove(out);
+    rmdir(dir);
+    emit_ints(r->id,res,4);
+    OK(mlx_map_string_to_string_free(meta));
+    OK(mlx_map_string_to_array_free(m));
+    release(f64);
+}
+// H12: pack tensor data by descending element size, then name, so larger dtypes stay aligned.
+static void f_save_safetensors_data_order(const row *r) {
+    char dir[]="/tmp/qs-parity-h12-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    char out[128];
+    snprintf(out,sizeof out,"%s/out.safetensors",dir);
+    mlx_array f32=in(r,0);
+    uint8_t u8v[3]={1,2,3};
+    int u8d[1]={3};
+    mlx_array u8=mlx_array_new_data(u8v,u8d,1,MLX_UINT8);
+    mlx_map_string_to_array m=mlx_map_string_to_array_new();
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(m,"a",u8));
+    OK(mlx_map_string_to_array_insert(m,"b",f32));
+    int rc=mlx_save_safetensors(out,m,meta);
+    emit_saved_file(r->id,rc,out);
+    rmdir(dir);
+    OK(mlx_map_string_to_string_free(meta));
+    OK(mlx_map_string_to_array_free(m));
+    release(u8);
+    release(f32);
+}
+// H19: invalid UTF-8 in tensor key, metadata key, or metadata value fails with rc 1 and leaves no file.
+static void f_save_safetensors_invalid_utf8(const row *r) {
+    char dir[]="/tmp/qs-parity-h19-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    char p1[128],p2[128],p3[128];
+    snprintf(p1,sizeof p1,"%s/k.safetensors",dir);
+    snprintf(p2,sizeof p2,"%s/mv.safetensors",dir);
+    snprintf(p3,sizeof p3,"%s/mk.safetensors",dir);
+    mlx_array x=in(r,0);
+    mlx_map_string_to_array m1=mlx_map_string_to_array_new();
+    mlx_map_string_to_array m2=mlx_map_string_to_array_new();
+    mlx_map_string_to_string empty_meta=mlx_map_string_to_string_new();
+    mlx_map_string_to_string bad_mv=mlx_map_string_to_string_new();
+    mlx_map_string_to_string bad_mk=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(m1,"\xff",x));
+    OK(mlx_map_string_to_array_insert(m2,"a",x));
+    OK(mlx_map_string_to_string_insert(bad_mv,"k","\xfe"));
+    OK(mlx_map_string_to_string_insert(bad_mk,"\xfe","v"));
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int rc1=mlx_save_safetensors(p1,m1,empty_meta);
+    int rc2=mlx_save_safetensors(p2,m2,bad_mv);
+    int rc3=mlx_save_safetensors(p3,m2,bad_mk);
+    mlx_set_error_handler(report_error,NULL,NULL);
+    int32_t res[6]={rc1,access(p1,F_OK)==0,rc2,access(p2,F_OK)==0,rc3,access(p3,F_OK)==0};
+    remove(p1); remove(p2); remove(p3);
+    rmdir(dir);
+    emit_ints(r->id,res,6);
+    OK(mlx_map_string_to_string_free(empty_meta));
+    OK(mlx_map_string_to_string_free(bad_mv));
+    OK(mlx_map_string_to_string_free(bad_mk));
+    OK(mlx_map_string_to_array_free(m1));
+    OK(mlx_map_string_to_array_free(m2));
+    release(x);
+}
+// H20: tensor named "__metadata__" overwrites the metadata entry with rc 0.
+static void f_save_safetensors_metadata_tensor_name(const row *r) {
+    char dir[]="/tmp/qs-parity-h20-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    char out[128];
+    snprintf(out,sizeof out,"%s/out.safetensors",dir);
+    mlx_array x=in(r,0);
+    mlx_map_string_to_array m=mlx_map_string_to_array_new();
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    OK(mlx_map_string_to_array_insert(m,"__metadata__",x));
+    OK(mlx_map_string_to_string_insert(meta,"k","v"));
+    mlx_set_error_handler(ignore_error,NULL,NULL);
+    int rc=mlx_save_safetensors(out,m,meta);
+    mlx_set_error_handler(report_error,NULL,NULL);
+    emit_saved_file(r->id,rc,out);
+    rmdir(dir);
+    OK(mlx_map_string_to_string_free(meta));
+    OK(mlx_map_string_to_array_free(m));
+    release(x);
+}
+// D09: empty tensor map writes stock's 32-byte file ({"__metadata__":null} padded to 24 bytes).
+static void f_save_safetensors_empty_map(const row *r) {
+    char dir[]="/tmp/qs-parity-d09-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    char out[128];
+    snprintf(out,sizeof out,"%s/out.safetensors",dir);
+    mlx_map_string_to_array m=mlx_map_string_to_array_new();
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    int rc=mlx_save_safetensors(out,m,meta);
+    emit_saved_file(r->id,rc,out);
+    rmdir(dir);
+    OK(mlx_map_string_to_string_free(meta));
+    OK(mlx_map_string_to_array_free(m));
+}
+// E04: error handler receives the current error's message, not an older latched message.
+static void f_save_safetensors_error_handler_current(const row *r) {
+    char dir[]="/tmp/qs-parity-e04-XXXXXX";
+    if(!mkdtemp(dir)) exit(2);
+    char out[128];
+    snprintf(out,sizeof out,"%s/out.safetensors",dir);
+    mlx_array x=in(r,0),tmp_out=mlx_array_new();
+    mlx_map_string_to_array null_m={NULL};
+    mlx_map_string_to_string meta=mlx_map_string_to_string_new();
+    err_capture cap={0,{0}};
+    char msg1[256]={0},msg2[256]={0};
+    mlx_set_error_handler(capture_error,&cap,noop_dtor);
+    (void)mlx_bitwise_and(&tmp_out,x,x,s);
+    snprintf(msg1,sizeof msg1,"%s",cap.last);
+    (void)mlx_save_safetensors(out,null_m,meta);
+    snprintf(msg2,sizeof msg2,"%s",cap.last);
+    mlx_set_error_handler(report_error,NULL,NULL);
+    remove(out);
+    rmdir(dir);
+    int32_t res[4]={cap.calls==2,msg1[0]!=0,msg2[0]!=0,strcmp(msg1,msg2)!=0};
+    emit_ints(r->id,res,4);
+    OK(mlx_map_string_to_string_free(meta));
+    release(tmp_out);
+    release(x);
+}
 static void f_mxfp_refusals(const row *r) {
     mlx_array packed,scales;
     mxfp_quantize_pair(r,2,&packed,&scales);

@@ -42,9 +42,8 @@ extern "c" fn pipe(fds: *[2]std.c.fd_t) c_int;
 extern "c" fn _exit(status: c_int) noreturn;
 extern "c" fn usleep(usec: c_uint) c_int;
 
-const RTLD_NOW: c_int = 0x2;
-const RTLD_LOCAL: c_int = if (builtin.os.tag == .macos) 0x4 else 0x0;
-const RTLD_NOLOAD: c_int = if (builtin.os.tag == .macos) 0x10 else 0x4;
+const rtld_open_mode: c_int = qs.plugin_boundary.rtld_open_mode;
+const rtld_noload_mode: c_int = qs.plugin_boundary.rtld_noload_mode;
 
 fn childExitedCleanly(status: c_int) bool {
     const ustatus: u32 = @bitCast(status);
@@ -65,13 +64,14 @@ fn dylibSuffix() []const u8 {
     return if (builtin.os.tag == .macos) ".dylib" else ".so";
 }
 
-fn compileSharedCWithFilename(
+fn compileSharedCExtra(
     allocator: std.mem.Allocator,
     tmp: *std.testing.TmpDir,
     root: []const u8,
     src_rel: []const u8,
     out_rel: []const u8,
     c_src: []const u8,
+    extra_args: []const []const u8,
 ) ![:0]u8 {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = src_rel, .data = c_src });
 
@@ -80,8 +80,14 @@ fn compileSharedCWithFilename(
     const out_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, out_rel }, 0);
     errdefer allocator.free(out_path);
 
+    var cmd_args: std.ArrayList([]const u8) = .empty;
+    defer cmd_args.deinit(allocator);
+    try cmd_args.appendSlice(allocator, &.{ "cc", "-shared", "-fPIC", "-O2", "-pthread", "-Iinclude", src_path });
+    try cmd_args.appendSlice(allocator, extra_args);
+    try cmd_args.appendSlice(allocator, &.{ "-o", out_path });
+
     const res = try std.process.run(allocator, std.testing.io, .{
-        .argv = &.{ "cc", "-shared", "-fPIC", "-O2", "-pthread", "-Iinclude", src_path, "-o", out_path },
+        .argv = cmd_args.items,
     });
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
@@ -94,6 +100,17 @@ fn compileSharedCWithFilename(
         return error.CompileFailed;
     }
     return out_path;
+}
+
+fn compileSharedCWithFilename(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    root: []const u8,
+    src_rel: []const u8,
+    out_rel: []const u8,
+    c_src: []const u8,
+) ![:0]u8 {
+    return compileSharedCExtra(allocator, tmp, root, src_rel, out_rel, c_src, &.{});
 }
 
 fn compileSharedC(
@@ -117,8 +134,8 @@ const FAKE_CORE_C_DEFS =
     \\static int s_buf_alloc(void* d, size_t l, uint8_t dom, QsBackendRawBuffer* o) { (void)d; (void)l; (void)dom; (void)o; return -1; }
     \\static int s_buf_wrap(void* d, void* p, size_t l, void** o) { (void)d; (void)p; (void)l; (void)o; return -1; }
     \\static void* s_buf_ret(void* b) { return b; }
-    \\static int s_h2d(void* s, void* b, size_t o, const uint8_t* p, size_t l) { (void)s; (void)b; (void)o; (void)p; (void)l; return -1; }
-    \\static int s_d2h(void* s, uint8_t* p, size_t l, void* b, size_t o) { (void)s; (void)p; (void)l; (void)b; (void)o; return -1; }
+    \\static int s_h2d(void* s, void* b, uint8_t* hp, size_t bl, size_t o, const uint8_t* p, size_t l) { (void)s; (void)b; (void)hp; (void)bl; (void)o; (void)p; (void)l; return -1; }
+    \\static int s_d2h(void* s, uint8_t* p, size_t l, void* b, const uint8_t* hp, size_t bl, size_t o) { (void)s; (void)p; (void)l; (void)b; (void)hp; (void)bl; (void)o; return -1; }
     \\static int s_kcomp(void* d, uint8_t lg, const char* sr, size_t sl, const char* fn, int32_t mm, QsBackendCompiledKernel* o) { (void)d; (void)lg; (void)sr; (void)sl; (void)fn; (void)mm; (void)o; return -1; }
     \\static uint64_t s_ev_val(void* e) { (void)e; return 0; }
     \\static void s_ev_sig(void* e, uint64_t v) { (void)e; (void)v; }
@@ -132,8 +149,18 @@ const FAKE_CORE_C_DEFS =
     \\static int s_cmd_add_handler(void* c, QsBackendCmdCompletedFn f, void* ctx) { (void)c; (void)f; (void)ctx; return -1; }
     \\static int s_cmd_commit(void* c) { (void)c; return -1; }
     \\static int s_cmd_wait(void* c, QsBackendTiming* t) { (void)c; (void)t; return -1; }
-    \\static const char* dummy_err(void) { return ""; }
+    \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
     \\
+;
+
+const FAKE_COPYOUT_INIT =
+    \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+    \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+    \\    *out_vt = g_vt;
+    \\    *out_written = sizeof(QsBackendVTable);
+    \\    *out_abi = QS_BACKEND_ABI_VERSION;
+    \\    return 0;
+    \\}
 ;
 
 const FAKE_CORE_C_FIELDS =
@@ -750,7 +777,7 @@ test "registry_lifecycle: Rev 4 exclusive image claim at registration, P03 RTLD_
     const foreign_path = try compileSharedC(allocator, &tmp, root, "fake_foreign_claim", foreign_src);
     defer allocator.free(foreign_path);
 
-    const h = dlopen(foreign_path.ptr, RTLD_NOW | RTLD_LOCAL).?;
+    const h = dlopen(foreign_path.ptr, rtld_open_mode).?;
     const invoke_fn: ext.plugin_registry.QsOpInvokeFn = @ptrCast(@alignCast(dlsym(h, "qs_foreign_invoke").?));
     const get_calls: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(dlsym(h, "qs_foreign_calls").?));
 
@@ -779,7 +806,7 @@ test "registry_lifecycle: Rev 4 exclusive image claim at registration, P03 RTLD_
     // P03: Host closes its own dlopen handle. If reg_a did not take an RTLD_NOLOAD reference, the
     // image unmaps here and the RTLD_NOLOAD probe below returns null!
     try std.testing.expectEqual(@as(c_int, 0), dlclose(h));
-    const still_mapped = dlopen(foreign_path.ptr, RTLD_NOLOAD | RTLD_LOCAL);
+    const still_mapped = dlopen(foreign_path.ptr, rtld_noload_mode);
     try std.testing.expect(still_mapped != null);
     _ = dlclose(still_mapped.?);
 
@@ -864,12 +891,8 @@ test "registry_lifecycle: P38 write-once backend plugin slot returns AlreadyLoad
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = &g_vt;
-        \\    *out_abi = QS_BACKEND_ABI_VERSION;
-        \\    return 0;
-        \\}
-    ;
+        \\
+    ++ FAKE_COPYOUT_INIT;
 
     const backend_b_src =
         \\#include <stddef.h>
@@ -884,12 +907,8 @@ test "registry_lifecycle: P38 write-once backend plugin slot returns AlreadyLoad
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = &g_vt;
-        \\    *out_abi = QS_BACKEND_ABI_VERSION;
-        \\    return 0;
-        \\}
-    ;
+        \\
+    ++ FAKE_COPYOUT_INIT;
 
     const path_a = try compileSharedC(allocator, &tmp, root, "fake_backend_hip_a", backend_a_src);
     defer allocator.free(path_a);
@@ -930,12 +949,8 @@ test "registry_lifecycle: scanBackendDir loads backend extensions in lexicograph
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = &g_vt;
-        \\    *out_abi = QS_BACKEND_ABI_VERSION;
-        \\    return 0;
-        \\}
-    ;
+        \\
+    ++ FAKE_COPYOUT_INIT;
     const first_src =
         \\#include <stddef.h>
         \\#include "quicksilver_backend.h"
@@ -949,12 +964,8 @@ test "registry_lifecycle: scanBackendDir loads backend extensions in lexicograph
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = &g_vt;
-        \\    *out_abi = QS_BACKEND_ABI_VERSION;
-        \\    return 0;
-        \\}
-    ;
+        \\
+    ++ FAKE_COPYOUT_INIT;
 
     // Write `quickrdna4` FIRST on disk, then `libquickrdna4` SECOND; lexicographical order
     // ("libquickrdna4" < "quickrdna4") must load `fake_rdna4_first` and skip `fake_rdna4_second`.
@@ -1006,12 +1017,8 @@ test "registry_lifecycle (#427): real dlopen loadBackendPluginRecorded supersede
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = &g_vt;
-        \\    *out_abi = QS_BACKEND_ABI_VERSION;
-        \\    return 0;
-        \\}
-    ;
+        \\
+    ++ FAKE_COPYOUT_INIT;
     const path = try compileSharedC(allocator, &tmp, root, "fake_backend_cuda_427", cuda_src);
     defer allocator.free(path);
 
@@ -1306,10 +1313,10 @@ test "fsopen (C07, C08): loadBackendPlugin and scanBackendDir refuse bare/@ name
     try std.testing.expect(!wctx.rescued.load(.acquire));
 }
 
-test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI/bad-size Metal plugins fail loudly with PluginAbiMismatch; CUDA unaffected" {
+test "PG-V3 (#531): Metal plugins load under versioned ABI-3; incomplete/bad-ABI/bad-size Metal plugins fail loudly with PluginAbiMismatch; CUDA unaffected" {
     const Probe = struct {
         fn expectImageRemainsMapped(path: [:0]const u8) !void {
-            const still_mapped = dlopen(path.ptr, RTLD_NOLOAD | RTLD_LOCAL);
+            const still_mapped = dlopen(path.ptr, rtld_noload_mode);
             try std.testing.expect(still_mapped != null);
             try std.testing.expectEqual(@as(c_int, 0), dlclose(still_mapped.?));
         }
@@ -1334,7 +1341,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
 
         const metal_incomplete_src =
             \\#include "quicksilver_backend.h"
-            \\static const char* dummy_err(void) { return ""; }
+            \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
             \\static const QsBackendVTable g_vt = {
             \\    .struct_size = sizeof(QsBackendVTable),
             \\    .kind = QS_BACKEND_METAL,
@@ -1342,12 +1349,8 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
             \\    .version = "0.1.0",
             \\    .last_error = dummy_err,
             \\};
-            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-            \\    *out_vt = &g_vt;
-            \\    *out_abi = QS_BACKEND_ABI_VERSION;
-            \\    return 0;
-            \\}
-        ;
+            \\
+        ++ FAKE_COPYOUT_INIT;
 
         const out_rel = try std.fmt.allocPrint(allocator, "pg3_metal_dir/libquickmetal{s}", .{dylibSuffix()});
         defer allocator.free(out_rel);
@@ -1390,7 +1393,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
     {
         const metal_bad_abi_src =
             \\#include "quicksilver_backend.h"
-            \\static const char* dummy_err(void) { return ""; }
+            \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
             \\static const QsBackendVTable g_vt = {
             \\    .struct_size = sizeof(QsBackendVTable),
             \\    .kind = QS_BACKEND_METAL,
@@ -1398,8 +1401,10 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
             \\    .version = "0.1.0",
             \\    .last_error = dummy_err,
             \\};
-            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-            \\    *out_vt = &g_vt;
+            \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+            \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+            \\    *out_vt = g_vt;
+            \\    *out_written = sizeof(QsBackendVTable);
             \\    *out_abi = 99;
             \\    return 0;
             \\}
@@ -1416,7 +1421,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
 
         const metal_bad_size_src =
             \\#include "quicksilver_backend.h"
-            \\static const char* dummy_err(void) { return ""; }
+            \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
             \\static const QsBackendVTable g_vt = {
             \\    .struct_size = (uint32_t)(sizeof(QsBackendVTable) - 8),
             \\    .kind = QS_BACKEND_METAL,
@@ -1424,12 +1429,8 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
             \\    .version = "0.1.0",
             \\    .last_error = dummy_err,
             \\};
-            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-            \\    *out_vt = &g_vt;
-            \\    *out_abi = QS_BACKEND_ABI_VERSION;
-            \\    return 0;
-            \\}
-        ;
+            \\
+        ++ FAKE_COPYOUT_INIT;
         const metal_bad_size_path = try compileSharedC(allocator, &tmp, root, "opaque_metal_bad_size", metal_bad_size_src);
         defer allocator.free(metal_bad_size_path);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(metal_bad_size_path));
@@ -1439,7 +1440,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
 
         const metal_bad_rc_src =
             \\#include "quicksilver_backend.h"
-            \\static const char* dummy_err(void) { return ""; }
+            \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
             \\static const QsBackendVTable g_vt = {
             \\    .struct_size = sizeof(QsBackendVTable),
             \\    .kind = QS_BACKEND_METAL,
@@ -1447,9 +1448,9 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
             \\    .version = "0.1.0",
             \\    .last_error = dummy_err,
             \\};
-            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-            \\    *out_vt = &g_vt;
-            \\    *out_abi = QS_BACKEND_ABI_VERSION;
+            \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+            \\    (void)out_vt; (void)out_cap; (void)out_written;
+            \\    if (out_abi) *out_abi = QS_BACKEND_ABI_VERSION;
             \\    return -1;
             \\}
         ;
@@ -1469,7 +1470,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
     {
         const bad_abi_src =
             \\#include "quicksilver_backend.h"
-            \\static const char* dummy_err(void) { return ""; }
+            \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
             \\static const QsBackendVTable g_vt = {
             \\    .struct_size = sizeof(QsBackendVTable),
             \\    .kind = QS_BACKEND_CUDA,
@@ -1477,8 +1478,10 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
             \\    .version = "1.2.3",
             \\    .last_error = dummy_err,
             \\};
-            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-            \\    *out_vt = &g_vt;
+            \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+            \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+            \\    *out_vt = g_vt;
+            \\    *out_written = sizeof(QsBackendVTable);
             \\    *out_abi = 99;
             \\    return 0;
             \\}
@@ -1489,10 +1492,9 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
         const cuda_loaded_before = reg.isDynamicallyLoaded(.cuda);
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(bad_abi_path));
         const diag = reg.lastDiscoveryError();
-        // Pre-ABI mismatch must NOT dereference untrusted `c_vt.*` (#776) and must NOT fabricate
-        // a `plugin_size=0` value; diagnostic names reported ABI, host ABI, host_size, and path.
+        // Pre-ABI mismatch checks abi_ver in the host-owned copy without fabricating plugin_size=0.
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_abi=99") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag, "host_abi=3") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "plugin_size=") == null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "host_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "pg0_bad_abi") != null);
@@ -1500,38 +1502,40 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
         if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "wrong_abi_plugin"));
         reg.clearDiscoveryFailuresForTest();
 
-        // Explicit ABI-1 plugin reporting the full current struct_size must be refused on ABI 2.
-        const abi1_src =
+        // Explicit legacy ABI-2 plugin reporting the full current struct_size must be refused on ABI 3.
+        const abi2_src =
             \\#include "quicksilver_backend.h"
-            \\static const char* dummy_err(void) { return ""; }
+            \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
             \\static const QsBackendVTable g_vt = {
             \\    .struct_size = sizeof(QsBackendVTable),
             \\    .kind = QS_BACKEND_CUDA,
-            \\    .name = "legacy_abi1_plugin",
-            \\    .version = "1.0.0",
+            \\    .name = "legacy_abi2_plugin",
+            \\    .version = "2.0.0",
             \\    .last_error = dummy_err,
             \\};
-            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-            \\    *out_vt = &g_vt;
-            \\    *out_abi = 1;
+            \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+            \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+            \\    *out_vt = g_vt;
+            \\    *out_written = sizeof(QsBackendVTable);
+            \\    *out_abi = 2;
             \\    return 0;
             \\}
         ;
-        const abi1_path = try compileSharedC(allocator, &tmp, root, "pg_v1_legacy_abi1", abi1_src);
-        defer allocator.free(abi1_path);
+        const abi2_path = try compileSharedC(allocator, &tmp, root, "pg_v1_legacy_abi2", abi2_src);
+        defer allocator.free(abi2_path);
 
-        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(abi1_path));
-        const abi1_diag = reg.lastDiscoveryError();
-        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "plugin_abi=1") != null);
-        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "host_abi=2") != null);
-        try std.testing.expect(std.mem.indexOf(u8, abi1_diag, "pg_v1_legacy_abi1") != null);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(abi2_path));
+        const abi2_diag = reg.lastDiscoveryError();
+        try std.testing.expect(std.mem.indexOf(u8, abi2_diag, "plugin_abi=2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi2_diag, "host_abi=3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, abi2_diag, "pg_v1_legacy_abi2") != null);
         try std.testing.expectEqual(cuda_loaded_before, reg.isDynamicallyLoaded(.cuda));
-        if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "legacy_abi1_plugin"));
+        if (reg.loadedBackendName(.cuda)) |nm| try std.testing.expect(!std.mem.eql(u8, nm, "legacy_abi2_plugin"));
         reg.clearDiscoveryFailuresForTest();
 
         const bad_size_src =
             \\#include "quicksilver_backend.h"
-            \\static const char* dummy_err(void) { return ""; }
+            \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
             \\static const QsBackendVTable g_vt = {
             \\    .struct_size = (uint32_t)(sizeof(QsBackendVTable) - 8),
             \\    .kind = QS_BACKEND_CUDA,
@@ -1539,25 +1543,20 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
             \\    .version = "2.3.4",
             \\    .last_error = dummy_err,
             \\};
-            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-            \\    *out_vt = &g_vt;
-            \\    *out_abi = QS_BACKEND_ABI_VERSION;
-            \\    return 0;
-            \\}
-        ;
+            \\
+        ++ FAKE_COPYOUT_INIT;
         const bad_size_path = try compileSharedC(allocator, &tmp, root, "pg0_bad_size", bad_size_src);
         defer allocator.free(bad_size_path);
 
         try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPluginRecorded(bad_size_path));
         const sdiag = reg.lastDiscoveryError();
-        // B05: struct_size mismatch refuses before spanning plugin name/version pointers.
         try std.testing.expect(std.mem.indexOf(u8, sdiag, "plugin_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, sdiag, "host_size=") != null);
         try std.testing.expect(std.mem.indexOf(u8, sdiag, "pg0_bad_size") != null);
         reg.clearDiscoveryFailuresForTest();
     }
 
-    // T0e: ABI-2 CUDA plugin with all mandatory core slots loads cleanly (or AlreadyLoaded if
+    // T0e: ABI-3 CUDA plugin with all mandatory core slots loads cleanly (or AlreadyLoaded if
     // an earlier test in this process already loaded a CUDA plugin — never PluginAbiMismatch).
     {
         try tmp.dir.createDirPath(std.testing.io, "pg0_cuda_dir");
@@ -1575,12 +1574,8 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-2; incomplete/bad-ABI
             \\
         ++ FAKE_CORE_C_FIELDS ++
             \\};
-            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-            \\    *out_vt = &g_vt;
-            \\    *out_abi = QS_BACKEND_ABI_VERSION;
-            \\    return 0;
-            \\}
-        ;
+            \\
+        ++ FAKE_COPYOUT_INIT;
         const cuda_rel = try std.fmt.allocPrint(allocator, "pg0_cuda_dir/libquickcuda{s}", .{dylibSuffix()});
         defer allocator.free(cuda_rel);
         const cuda_path = try compileSharedCWithFilename(allocator, &tmp, root, "pg0_cuda.c", cuda_rel, cuda_src);
@@ -1616,9 +1611,16 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
         try std.testing.expect(std.mem.indexOf(u8, diag, "quickmetal") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "0.2.0") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "metal") != null);
+
+        // ABI-3 Metal plugin missing `kernel_compile_fc` is refused at load naming `kernel_compile_fc`.
+        var metal_no_fc = reg.exportZigVTable(&qs.backend.metal.vtable, "0.2.0");
+        metal_no_fc.kernel_compile_fc = null;
+        diag_buf = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&metal_no_fc, .metal, &diag_buf));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag_buf, 0), "kernel_compile_fc") != null);
     }
 
-    // T2b: Real compiled C CUDA plugin at ABI 2 with one mandatory core slot (`cmd_begin`)
+    // T2b: Real compiled C CUDA plugin at ABI 3 with one mandatory core slot (`cmd_begin`)
     // left NULL is refused by `loadBackendPlugin` with `PluginAbiMismatch` naming `cmd_begin`.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1669,12 +1671,8 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
         \\    .cmd_release = s_rel,
         \\    .last_error = dummy_err,
         \\};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = &g_vt;
-        \\    *out_abi = QS_BACKEND_ABI_VERSION;
-        \\    return 0;
-        \\}
-    ;
+        \\
+    ++ FAKE_COPYOUT_INIT;
     const missing_path = try compileSharedC(allocator, &tmp, root, "pgv1_t2_missing_slot", missing_slot_src);
     defer allocator.free(missing_path);
 
@@ -1685,7 +1683,7 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
     try std.testing.expect(std.mem.indexOf(u8, ldiag, "0.3.0") != null);
     try std.testing.expect(std.mem.indexOf(u8, ldiag, "pgv1_t2_missing_slot") != null);
 
-    // T2c (Residency rev 2.7 D3): Real compiled C CUDA plugin at ABI 2 with ONLY
+    // T2c (Residency rev 2.7 D3): Real compiled C CUDA plugin at ABI 3 with ONLY
     // `cmd_add_completed_handler` left NULL is refused by `loadBackendPlugin` with
     // `PluginAbiMismatch` naming `cmd_add_completed_handler`.
     const hookless_src =
@@ -1732,12 +1730,8 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
         \\    .cmd_release = s_rel,
         \\    .last_error = dummy_err,
         \\};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = &g_vt;
-        \\    *out_abi = QS_BACKEND_ABI_VERSION;
-        \\    return 0;
-        \\}
-    ;
+        \\
+    ++ FAKE_COPYOUT_INIT;
     const hookless_path = try compileSharedC(allocator, &tmp, root, "pgv1_t2_hookless", hookless_src);
     defer allocator.free(hookless_path);
 
@@ -2456,21 +2450,38 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
     );
 }
 
-test "#776: dynamic C bridge handles NULL last_error, 1024B error buffer, and NULL C-ABI args cleanly" {
+test "#776 / B16: dynamic C bridge copy-out last_error, 1024B error buffer, and NULL C-ABI args cleanly" {
     const reg = qs.BackendRegistry;
     const hal = qs.backend;
 
-    const NullErrBridge = struct {
-        fn lastErrNull() callconv(.c) ?[*:0]const u8 {
-            return null;
+    const EmptyAndUntermErrBridge = struct {
+        fn lastErrEmpty(buf: ?[*]u8, cap: usize) callconv(.c) usize {
+            if (buf) |b| if (cap > 0) {
+                b[0] = 0;
+            };
+            return 0;
+        }
+        fn lastErrOverrun(buf: ?[*]u8, cap: usize) callconv(.c) usize {
+            // Deliberately fill entire buffer without NUL and claim a huge length.
+            if (buf) |b| {
+                @memset(b[0..cap], 'Z');
+            }
+            return cap + 9999;
         }
     };
-    var c_vt_null_err = reg.exportZigVTable(&hal.cuda.vtable, "0.1.0");
-    c_vt_null_err.last_error = &NullErrBridge.lastErrNull;
-    reg.registerCBridgeForTest(.cuda, &c_vt_null_err);
+    var c_vt_err = reg.exportZigVTable(&hal.cuda.vtable, "0.1.0");
+    c_vt_err.last_error = &EmptyAndUntermErrBridge.lastErrEmpty;
+    reg.registerCBridgeForTest(.cuda, &c_vt_err);
     defer reg.registerCBridgeForTest(.cuda, null);
     const dyn_cuda = try hal.getVTableChecked(.cuda);
     try std.testing.expectEqualStrings("", dyn_cuda.lastError());
+
+    c_vt_err.last_error = &EmptyAndUntermErrBridge.lastErrOverrun;
+    reg.registerCBridgeForTest(.cuda, &c_vt_err);
+    const clamped = dyn_cuda.lastError();
+    try std.testing.expectEqual(@as(usize, 1023), clamped.len);
+    try std.testing.expectEqual(@as(u8, 'Z'), clamped[0]);
+    try std.testing.expectEqual(@as(u8, 'Z'), clamped[clamped.len - 1]);
 
     const LongErrStub = struct {
         const long_msg: [600]u8 = @splat('E');
@@ -2489,17 +2500,21 @@ test "#776: dynamic C bridge handles NULL last_error, 1024B error buffer, and NU
         };
     };
     const exp_vt = reg.exportZigVTable(&LongErrStub.vt, "0.1.0");
-    const got_err_z = exp_vt.last_error.?() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 600), std.mem.span(got_err_z).len);
+    var err_buf: [1024]u8 = @splat(0xaa);
+    const got_len = exp_vt.last_error.?(&err_buf, err_buf.len);
+    try std.testing.expectEqual(@as(usize, 600), got_len);
+    try std.testing.expectEqual(@as(u8, 0), err_buf[600]);
+    try std.testing.expectEqual(@as(u8, 'E'), err_buf[0]);
+    try std.testing.expectEqual(@as(u8, 'E'), err_buf[599]);
     var dummy_h: u8 = 0;
     try std.testing.expectEqual(@as(c_int, 0), exp_vt.cmd_wait.?(@ptrCast(&dummy_h), null));
-    try std.testing.expectEqual(@as(c_int, 0), exp_vt.copy_h2d.?(@ptrCast(&dummy_h), @ptrCast(&dummy_h), 0, null, 0));
-    try std.testing.expectEqual(@as(c_int, 0), exp_vt.copy_d2h.?(@ptrCast(&dummy_h), null, 0, @ptrCast(&dummy_h), 0));
+    try std.testing.expectEqual(@as(c_int, 0), exp_vt.copy_h2d.?(@ptrCast(&dummy_h), @ptrCast(&dummy_h), null, 0, 0, null, 0));
+    try std.testing.expectEqual(@as(c_int, 0), exp_vt.copy_d2h.?(@ptrCast(&dummy_h), null, 0, @ptrCast(&dummy_h), null, 0, 0));
     try std.testing.expectEqual(@as(c_int, -1), exp_vt.cmd_add_completed_handler.?(@ptrCast(&dummy_h), null, null));
     try std.testing.expectEqual(@as(c_int, reg.QS_BACKEND_INIT_ERR_CONFIG), exp_vt.device_init_default.?(null, null, null));
 }
 
-test "#776: loadBackendPlugin never derefs c_vt before abi_ver check, scanBackendDir enforces expected_kind, and qs.loadBackendPlugin records failures" {
+test "#776: loadBackendPlugin checks abi_ver before struct validation, scanBackendDir enforces expected_kind, and qs.loadBackendPlugin records failures" {
     const allocator = std.testing.allocator;
     const reg = qs.BackendRegistry;
     const hal = qs.backend;
@@ -2515,14 +2530,14 @@ test "#776: loadBackendPlugin never derefs c_vt before abi_ver check, scanBacken
     reg.clearDiscoveryFailuresForTest();
     defer reg.clearDiscoveryFailuresForTest();
 
-    // 1. ABI-1 plugin returning an unmapped pointer in *out_vt must NOT crash (never dereferenced pre-ABI check),
-    //    and public `qs.loadBackendPlugin` must record the failure on `.metal` (fail-closed, no built-in fallback).
+    // 1. Legacy ABI-1 plugin must be refused with PluginAbiMismatch and recorded on `.metal`.
     const poison_abi1_src =
         \\#include "quicksilver_backend.h"
         \\#include <stdint.h>
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = (const QsBackendVTable*)(uintptr_t)0x1000u;
-        \\    *out_abi = 1u;
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    (void)out_vt; (void)out_cap;
+        \\    if (out_written) *out_written = sizeof(QsBackendVTable);
+        \\    if (out_abi) *out_abi = 1u;
         \\    return 0;
         \\}
     ;
@@ -2545,7 +2560,7 @@ test "#776: loadBackendPlugin never derefs c_vt before abi_ver check, scanBacken
         try std.testing.expect(std.mem.indexOf(u8, qs.lastError(), "libquickmetal") != null);
     }
 
-    // 3. scanBackendDir rejects a valid ABI-2 `libquickmetal` whose c_vt.kind == QS_BACKEND_CUDA,
+    // 3. scanBackendDir rejects a valid `libquickmetal` whose c_vt.kind == QS_BACKEND_CUDA,
     //    poisoning `.metal` without registering `.cuda`.
     reg.clearDiscoveryFailuresForTest();
     reg.registerCBridgeForTest(.cuda, null);
@@ -2563,12 +2578,8 @@ test "#776: loadBackendPlugin never derefs c_vt before abi_ver check, scanBacken
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = &g_vt;
-        \\    *out_abi = QS_BACKEND_ABI_VERSION;
-        \\    return 0;
-        \\}
-    ;
+        \\
+    ++ FAKE_COPYOUT_INIT;
     const spoof_out = try std.fmt.allocPrint(allocator, "spoof_dir/libquickmetal{s}", .{dylibSuffix()});
     defer allocator.free(spoof_out);
     const spoof_path = try compileSharedCWithFilename(allocator, &tmp, root, "spoof_cuda.c", spoof_out, spoof_src);
@@ -2582,7 +2593,7 @@ test "#776: loadBackendPlugin never derefs c_vt before abi_ver check, scanBacken
     try std.testing.expect(!reg.hasLoadFailure(.cuda));
 }
 
-test "#816: loadBackendPlugin rejects misaligned and page-zero *out_vt pointers with PluginAbiMismatch" {
+test "plugin-vtable §8 (B03/B05/B06/B08): copy-out out_written mismatch, unterminated inline strings, and host-copy immunity" {
     const allocator = std.testing.allocator;
     const reg = qs.BackendRegistry;
 
@@ -2590,127 +2601,422 @@ test "#816: loadBackendPlugin rejects misaligned and page-zero *out_vt pointers 
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer allocator.free(root);
-    try tmp.dir.createDirPath(std.testing.io, "misalign_dir");
-    try tmp.dir.createDirPath(std.testing.io, "pagezero_dir");
+    try tmp.dir.createDirPath(std.testing.io, "b03_short_dir");
+    try tmp.dir.createDirPath(std.testing.io, "b03_over_dir");
+    try tmp.dir.createDirPath(std.testing.io, "b05_nonul_name_dir");
+    try tmp.dir.createDirPath(std.testing.io, "b05_nonul_ver_dir");
+    try tmp.dir.createDirPath(std.testing.io, "b08_mutate_dir");
 
     reg.clearDiscoveryFailuresForTest();
     defer reg.clearDiscoveryFailuresForTest();
 
-    // 1. Readable but unaligned pointer ((const char*)&g_vt + 1) must be rejected before deref.
-    const misalign_src =
-        \\#include <stddef.h>
-        \\#include <stdint.h>
+    // 1. Copy-out `out_written != sizeof(QsBackendVTable)` (short write & over-report) refused.
+    const short_written_src =
         \\#include "quicksilver_backend.h"
-        \\static _Alignas(QsBackendVTable) const unsigned char g_buf[sizeof(QsBackendVTable) + 16] = {0};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = (const QsBackendVTable*)(const void*)(g_buf + 1);
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    (void)out_vt; (void)out_cap;
+        \\    *out_written = (uint32_t)(sizeof(QsBackendVTable) - 8);
         \\    *out_abi = QS_BACKEND_ABI_VERSION;
         \\    return 0;
         \\}
     ;
-    const misalign_out = try std.fmt.allocPrint(allocator, "misalign_dir/libquickmetal{s}", .{dylibSuffix()});
-    defer allocator.free(misalign_out);
-    const misalign_path = try compileSharedCWithFilename(allocator, &tmp, root, "misalign_vt.c", misalign_out, misalign_src);
-    defer allocator.free(misalign_path);
-
-    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(misalign_path));
+    const short_out = try std.fmt.allocPrint(allocator, "b03_short_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(short_out);
+    const short_path = try compileSharedCWithFilename(allocator, &tmp, root, "b03_short.c", short_out, short_written_src);
+    defer allocator.free(short_path);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(short_path));
     try std.testing.expect(reg.hasLoadFailure(.metal));
-    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "misaligned") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "out_written=") != null);
 
-    // 2. Page-zero aligned pointer (0x10) must be rejected before deref (no SIGSEGV).
     reg.clearDiscoveryFailuresForTest();
-    const pagezero_src =
-        \\#include <stdint.h>
+    const over_written_src =
         \\#include "quicksilver_backend.h"
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = (const QsBackendVTable*)(uintptr_t)0x10u;
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    (void)out_vt; (void)out_cap;
+        \\    *out_written = (uint32_t)(sizeof(QsBackendVTable) + 8);
         \\    *out_abi = QS_BACKEND_ABI_VERSION;
         \\    return 0;
         \\}
     ;
-    const pagezero_out = try std.fmt.allocPrint(allocator, "pagezero_dir/libquickmetal{s}", .{dylibSuffix()});
-    defer allocator.free(pagezero_out);
-    const pagezero_path = try compileSharedCWithFilename(allocator, &tmp, root, "pagezero_vt.c", pagezero_out, pagezero_src);
-    defer allocator.free(pagezero_path);
-
-    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(pagezero_path));
+    const over_out = try std.fmt.allocPrint(allocator, "b03_over_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(over_out);
+    const over_path = try compileSharedCWithFilename(allocator, &tmp, root, "b03_over.c", over_out, over_written_src);
+    defer allocator.free(over_path);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(over_path));
     try std.testing.expect(reg.hasLoadFailure(.metal));
-    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "0x10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "out_written=") != null);
+
+    // 2. B05: inline `name[64]` and `version[32]` with NO NUL terminator refused naming field.
+    reg.clearDiscoveryFailuresForTest();
+    const nonul_name_src =
+        \\#include <string.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "ok",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+        \\    *out_vt = g_vt;
+        \\    memset(out_vt->name, 'A', sizeof(out_vt->name));
+        \\    *out_written = sizeof(QsBackendVTable);
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const nonul_name_out = try std.fmt.allocPrint(allocator, "b05_nonul_name_dir/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(nonul_name_out);
+    const nonul_name_path = try compileSharedCWithFilename(allocator, &tmp, root, "b05_nonul_name.c", nonul_name_out, nonul_name_src);
+    defer allocator.free(nonul_name_path);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(nonul_name_path));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "'name'") != null);
+
+    reg.clearDiscoveryFailuresForTest();
+    const nonul_ver_src =
+        \\#include <string.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "cuda_nonul_ver",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+        \\    *out_vt = g_vt;
+        \\    memset(out_vt->version, '9', sizeof(out_vt->version));
+        \\    *out_written = sizeof(QsBackendVTable);
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const nonul_ver_out = try std.fmt.allocPrint(allocator, "b05_nonul_ver_dir/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(nonul_ver_out);
+    const nonul_ver_path = try compileSharedCWithFilename(allocator, &tmp, root, "b05_nonul_ver.c", nonul_ver_out, nonul_ver_src);
+    defer allocator.free(nonul_ver_path);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(nonul_ver_path));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "'version'") != null);
+
+    // 3. B08: plugin mutating its own static vtable after init cannot alter the host's copy.
+    const b08_src =
+        \\#include <string.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "b08_original",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+        \\    *out_vt = g_vt;
+        \\    /* Clobber plugin's own static copy immediately after copy-out. */
+        \\    memset(&g_vt, 0xCC, sizeof(g_vt));
+        \\    *out_written = sizeof(QsBackendVTable);
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const b08_out = try std.fmt.allocPrint(allocator, "b08_mutate_dir/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(b08_out);
+    const b08_path = try compileSharedCWithFilename(allocator, &tmp, root, "b08_mutate.c", b08_out, b08_src);
+    defer allocator.free(b08_path);
+
+    const pid = fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        reg.clearDiscoveryFailuresForTest();
+        const k = reg.loadBackendPlugin(b08_path) catch _exit(2);
+        if (k != .cuda) _exit(3);
+        const nm = reg.loadedBackendName(.cuda) orelse _exit(4);
+        if (!std.mem.eql(u8, nm, "b08_original")) _exit(5);
+        _exit(0);
+    }
+    var st: c_int = 0;
+    _ = std.c.waitpid(pid, &st, 0);
+    try std.testing.expect(childExitedCleanly(st));
 }
 
-test "#859: loadBackendPlugin rejects vtable pointers below host page size (0x1000..0x3fff on 16 KiB pages) with PluginAbiMismatch" {
+test "plugin-vtable §8 (B01): init symbol resolved from a dependent library is refused by acceptCode" {
     const allocator = std.testing.allocator;
     const reg = qs.BackendRegistry;
-    const page_size: usize = std.heap.pageSize();
-    const vt_align: usize = @alignOf(reg.QsBackendVTable);
-    const sub_page_hi: usize = page_size - vt_align;
-
-    // On macOS arm64 (16 KiB pages), verify we actually test inside 0x1000..0x3fff.
-    if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
-        try std.testing.expectEqual(@as(usize, 16384), page_size);
-        try std.testing.expect(sub_page_hi >= 0x1000 and sub_page_hi <= 0x3fff);
-    }
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer allocator.free(root);
-    try tmp.dir.createDirPath(std.testing.io, "subpage_hi_dir");
+    try tmp.dir.createDirPath(std.testing.io, "b01_dep_dir");
+    const dep_dir = try std.fmt.allocPrint(allocator, "{s}/b01_dep_dir", .{root});
+    defer allocator.free(dep_dir);
+
+    // Dependent library exports `qs_backend_plugin_init_v3` and a marker symbol `dep_anchor`.
+    const dep_src =
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "dep_reexported_init",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\int dep_anchor(void) { return 42; }
+        \\
+    ++ FAKE_COPYOUT_INIT;
+    const dep_out = try std.fmt.allocPrint(allocator, "b01_dep_dir/libdep_init{s}", .{dylibSuffix()});
+    defer allocator.free(dep_out);
+    const dep_install_name = try std.fmt.allocPrint(allocator, "@rpath/libdep_init{s}", .{dylibSuffix()});
+    defer allocator.free(dep_install_name);
+    const dep_extra: []const []const u8 = if (builtin.os.tag == .macos)
+        &.{ "-install_name", dep_install_name }
+    else
+        &.{};
+    const dep_path = try compileSharedCExtra(allocator, &tmp, root, "b01_dep.c", dep_out, dep_src, dep_extra);
+    defer allocator.free(dep_path);
+
+    // Plugin itself defines NO `qs_backend_plugin_init_v3`, but links against `libdep_init` so
+    // `dlsym(plugin_handle, "qs_backend_plugin_init_v3")` resolves into `libdep_init` (different dli_fbase).
+    const wrapper_src =
+        \\extern int dep_anchor(void);
+        \\int plugin_dummy(void) { return dep_anchor(); }
+    ;
+    const link_L = try std.fmt.allocPrint(allocator, "-L{s}", .{dep_dir});
+    defer allocator.free(link_L);
+    const link_rpath = try std.fmt.allocPrint(allocator, "-Wl,-rpath,{s}", .{dep_dir});
+    defer allocator.free(link_rpath);
+    const wrapper_out = try std.fmt.allocPrint(allocator, "b01_dep_dir/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(wrapper_out);
+    const wrapper_extra: []const []const u8 = if (builtin.os.tag == .macos)
+        &.{ link_L, "-ldep_init", link_rpath }
+    else
+        &.{ link_L, "-Wl,--no-as-needed", "-ldep_init", link_rpath };
+    const wrapper_path = try compileSharedCExtra(allocator, &tmp, root, "b01_wrapper.c", wrapper_out, wrapper_src, wrapper_extra);
+    defer allocator.free(wrapper_path);
 
     reg.clearDiscoveryFailuresForTest();
     defer reg.clearDiscoveryFailuresForTest();
 
-    // Highest aligned address still inside page zero (0x3ff8 on macOS arm64, 0x0ff8 on 4 KiB).
-    const hi_src = try std.fmt.allocPrint(allocator,
+    // First verify `dlsym` really resolves `qs_backend_plugin_init_v3` through the dependent library
+    // (if the linker dropped the dep, the test would pass vacuously on missing symbol!).
+    const raw_h = dlopen(wrapper_path.ptr, rtld_open_mode) orelse return error.TestUnexpectedResult;
+    defer _ = dlclose(raw_h);
+    try std.testing.expect(dlsym(raw_h, "qs_backend_plugin_init_v3") != null);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(wrapper_path));
+    try std.testing.expect(reg.hasLoadFailure(.cuda));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "failed acceptCode") != null);
+}
+
+test "plugin-vtable §5.1 B03 (B1): legacy 2-arg ABI-2 qs_backend_plugin_init is refused without calling it; missing both yields PluginLoadFailed" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "b1_legacy_abi2_dir");
+    try tmp.dir.createDirPath(std.testing.io, "b1_no_symbol_dir");
+
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    // 1. Exact 2-arg ABI-2 signature from origin/main:include/quicksilver_backend.h, exporting ONLY
+    //    unversioned `qs_backend_plugin_init` (no `_v3`). If the ABI-3 host ever called it with
+    //    4 args (`out_vt, out_cap=sizeof, out_written, out_abi`), writing `*out_abi = 2` would
+    //    dereference `out_cap` (~0x1c0) and SIGSEGV.
+    const legacy_abi2_src =
         \\#include <stdint.h>
+        \\typedef struct LegacyVTable {
+        \\    uint32_t struct_size;
+        \\    uint8_t kind;
+        \\    const char* name;
+        \\    const char* version;
+        \\} LegacyVTable;
+        \\static const LegacyVTable g_vt = {
+        \\    .struct_size = sizeof(LegacyVTable),
+        \\    .kind = 0,
+        \\    .name = "legacy_real_abi2",
+        \\    .version = "2.0.0",
+        \\};
+        \\int qs_backend_plugin_init(const LegacyVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = 2u;
+        \\    return 0;
+        \\}
+    ;
+    const legacy_out = try std.fmt.allocPrint(allocator, "b1_legacy_abi2_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(legacy_out);
+    const legacy_path = try compileSharedCWithFilename(allocator, &tmp, root, "b1_legacy_abi2.c", legacy_out, legacy_abi2_src);
+    defer allocator.free(legacy_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(legacy_path));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 3") != null);
+
+    // 2. Shared library with NEITHER `qs_backend_plugin_init_v3` nor `qs_backend_plugin_init`
+    //    must keep existing `PluginLoadFailed` behavior (not `PluginAbiMismatch`).
+    reg.clearDiscoveryFailuresForTest();
+    const nosym_out = try std.fmt.allocPrint(allocator, "b1_no_symbol_dir/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(nosym_out);
+    const nosym_path = try compileSharedCWithFilename(allocator, &tmp, root, "b1_no_symbol.c", nosym_out, "int unrelated_fn(void) { return 7; }\n");
+    defer allocator.free(nosym_path);
+
+    try std.testing.expectError(qs.Error.PluginLoadFailed, qs.loadBackendPlugin(nosym_path));
+    try std.testing.expect(reg.hasLoadFailure(.cuda));
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginLoadFailed), reg.loadFailureError(.cuda));
+}
+
+test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, libc puts, or (macOS) static const is refused" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    // 1. Writable static data address in plugin (deterministic on both macOS and Linux).
+    const data_slot_src =
         \\#include "quicksilver_backend.h"
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {{
-        \\    *out_vt = (const QsBackendVTable*)(uintptr_t)0x{x}u;
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static unsigned char g_writable_var[64] = { 0xC3 };
+        \\static QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "b09_data_slot",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+        \\    *out_vt = g_vt;
+        \\    out_vt->device_release = (void(*)(void*))(void*)g_writable_var;
+        \\    *out_written = sizeof(QsBackendVTable);
         \\    *out_abi = QS_BACKEND_ABI_VERSION;
         \\    return 0;
-        \\}}
-    , .{sub_page_hi});
-    defer allocator.free(hi_src);
-    const hi_out = try std.fmt.allocPrint(allocator, "subpage_hi_dir/libquickmetal{s}", .{dylibSuffix()});
-    defer allocator.free(hi_out);
-    const hi_path = try compileSharedCWithFilename(allocator, &tmp, root, "subpage_hi_vt.c", hi_out, hi_src);
-    defer allocator.free(hi_path);
+        \\}
+    ;
+    const data_path = try compileSharedC(allocator, &tmp, root, "b09_data_slot", data_slot_src);
+    defer allocator.free(data_path);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(data_path));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "device_release") != null);
 
-    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(hi_path));
-    try std.testing.expect(reg.hasLoadFailure(.metal));
-    const hi_hex = try std.fmt.allocPrint(allocator, "0x{x}", .{sub_page_hi});
-    defer allocator.free(hi_hex);
-    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), hi_hex) != null);
-    const min_hex = try std.fmt.allocPrint(allocator, "min_valid_addr=0x{x}", .{page_size});
-    defer allocator.free(min_hex);
-    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), min_hex) != null);
+    // 2. Unmapped address (mmap + munmap inside init).
+    const unmapped_slot_src =
+        \\#include <sys/mman.h>
+        \\#include <unistd.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "b09_unmapped_slot",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+        \\    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+        \\    void* p = mmap(NULL, ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        \\    if (p == MAP_FAILED) return -1;
+        \\    munmap(p, ps);
+        \\    *out_vt = g_vt;
+        \\    out_vt->stream_release = (void(*)(void*))p;
+        \\    *out_written = sizeof(QsBackendVTable);
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const unmapped_path = try compileSharedC(allocator, &tmp, root, "b09_unmapped_slot", unmapped_slot_src);
+    defer allocator.free(unmapped_path);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(unmapped_path));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "stream_release") != null);
 
-    // On systems with >4 KiB pages (e.g., 16 KiB macOS arm64, 64 KiB Linux arm64), also verify
-    // the exact old hardcoded 4096 boundary (0x1000) is refused before deref.
-    if (page_size > 4096) {
-        try tmp.dir.createDirPath(std.testing.io, "subpage_4k_dir");
-        reg.clearDiscoveryFailuresForTest();
-        const lo_src =
-            \\#include <stdint.h>
+    // 3. Foreign image code pointer (libc `puts`, valid executable code in another image -> dli_fbase mismatch).
+    const puts_slot_src =
+        \\#include <stdio.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "b09_puts_slot",
+        \\    .version = "0.1.0",
+        \\
+    ++ FAKE_CORE_C_FIELDS ++
+        \\};
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+        \\    *out_vt = g_vt;
+        \\    out_vt->kernel_release = (void(*)(void*))(void*)&puts;
+        \\    *out_written = sizeof(QsBackendVTable);
+        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\    return 0;
+        \\}
+    ;
+    const puts_path = try compileSharedC(allocator, &tmp, root, "b09_puts_slot", puts_slot_src);
+    defer allocator.free(puts_path);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(puts_path));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "kernel_release") != null);
+
+    // 4. macOS only: `static const` table lives in `__TEXT,__const` (inside the executable `__TEXT`
+    //    segment, but lacks `S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS`) -> refused!
+    if (comptime builtin.os.tag == .macos) {
+        const ro_slot_src =
             \\#include "quicksilver_backend.h"
-            \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-            \\    *out_vt = (const QsBackendVTable*)(uintptr_t)0x1000u;
+            \\
+        ++ FAKE_CORE_C_DEFS ++
+            \\static const unsigned char g_ro_table[64] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+            \\static QsBackendVTable g_vt = {
+            \\    .struct_size = sizeof(QsBackendVTable),
+            \\    .kind = QS_BACKEND_CUDA,
+            \\    .name = "b09_ro_const_slot",
+            \\    .version = "0.1.0",
+            \\
+        ++ FAKE_CORE_C_FIELDS ++
+            \\};
+            \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+            \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
+            \\    *out_vt = g_vt;
+            \\    out_vt->event_release = (void(*)(void*))(const void*)g_ro_table;
+            \\    *out_written = sizeof(QsBackendVTable);
             \\    *out_abi = QS_BACKEND_ABI_VERSION;
             \\    return 0;
             \\}
         ;
-        const lo_out = try std.fmt.allocPrint(allocator, "subpage_4k_dir/libquickmetal{s}", .{dylibSuffix()});
-        defer allocator.free(lo_out);
-        const lo_path = try compileSharedCWithFilename(allocator, &tmp, root, "subpage_4k_vt.c", lo_out, lo_src);
-        defer allocator.free(lo_path);
-
-        try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(lo_path));
-        try std.testing.expect(reg.hasLoadFailure(.metal));
-        try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "0x1000") != null);
+        const ro_path = try compileSharedC(allocator, &tmp, root, "b09_ro_slot", ro_slot_src);
+        defer allocator.free(ro_path);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.loadBackendPlugin(ro_path));
+        try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "event_release") != null);
     }
 }
 
-test "B05: validatePluginVTable checks struct_size before spanning plugin name/version pointers" {
+test "plugin-vtable §8 (B13) & §8.1: buffer_alloc and device_init_default return validation refuses bad values without leaking" {
     const allocator = std.testing.allocator;
     const reg = qs.BackendRegistry;
 
@@ -2718,37 +3024,197 @@ test "B05: validatePluginVTable checks struct_size before spanning plugin name/v
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer allocator.free(root);
-    try tmp.dir.createDirPath(std.testing.io, "b05_trunc_dir");
 
-    reg.clearDiscoveryFailuresForTest();
-    defer reg.clearDiscoveryFailuresForTest();
-
-    // Wrong-size vtable (>= header_min_size, != host_size) with unmapped page-zero pointers in
-    // name/version: on unpatched main, validatePluginVTable calls pluginIdentity(c_vt) before
-    // checking struct_size and SIGSEGVs inside std.mem.span(c_vt.name).
-    const trunc_src =
+    // Fake CUDA plugin whose `device_init_default` and `buffer_alloc` cycle through adversarial
+    // return values, while counting `device_release` and `buffer_release` invocations (reported via
+    // `event_value` so the test can assert zero handle leaks!).
+    const adv_src =
+        \\#include <string.h>
         \\#include <stdint.h>
         \\#include "quicksilver_backend.h"
-        \\static const QsBackendVTable g_vt = {
-        \\    .struct_size = 64u,
-        \\    .kind = QS_BACKEND_METAL,
-        \\    .name = (const char*)(uintptr_t)0x10u,
-        \\    .version = (const char*)(uintptr_t)0x20u,
-        \\};
-        \\int qs_backend_plugin_init(const QsBackendVTable** out_vt, uint32_t* out_abi) {
-        \\    *out_vt = &g_vt;
-        \\    *out_abi = QS_BACKEND_ABI_VERSION;
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static int g_dev_mode = 0;
+        \\static int g_buf_mode = 0;
+        \\static uint64_t g_dev_releases = 0;
+        \\static uint64_t g_buf_releases = 0;
+        \\static int g_dummy_dev = 1;
+        \\static int g_dummy_buf = 2;
+        \\static _Alignas(64) uint8_t g_host_backing[4096];
+        \\
+        \\static void adv_dev_rel(void* p) { if (p == &g_dummy_dev) g_dev_releases++; }
+        \\static void adv_buf_rel(void* p) { if (p == &g_dummy_buf) g_buf_releases++; }
+        \\static uint64_t adv_ev_val(void* e) {
+        \\    uintptr_t tag = (uintptr_t)e;
+        \\    return tag == 1 ? g_dev_releases : g_buf_releases;
+        \\}
+        \\static int adv_dev_init(const QsBackendConfig* c, QsBackendDeviceInfo* i, void** d) {
+        \\    (void)c;
+        \\    memset(i, 0, sizeof(*i));
+        \\    i->backend = QS_BACKEND_CUDA;
+        \\    strcpy(i->name, "adv_cuda");
+        \\    int m = g_dev_mode++;
+        \\    if (m == 0) return -99; // §8.1 unknown negative rc
+        \\    if (m == 1) return 7;   // §8.1 unknown positive rc
+        \\    if (m == 2) { *d = NULL; return QS_BACKEND_INIT_OK; } // §8.1 OK + null handle
+        \\    if (m == 3) {
+        \\        i->matrix_accel = 99; // invalid MatrixAccel enum -> must refuse AND call device_release
+        \\        *d = &g_dummy_dev;
+        \\        return QS_BACKEND_INIT_OK;
+        \\    }
+        \\    i->matrix_accel = QS_ACCEL_NVIDIA_WMMA;
+        \\    *d = &g_dummy_dev;
+        \\    return QS_BACKEND_INIT_OK;
+        \\}
+        \\static int adv_buf_alloc(void* d, size_t len, uint8_t dom, QsBackendRawBuffer* o) {
+        \\    (void)d; (void)dom;
+        \\    int m = g_buf_mode++;
+        \\    o->raw = &g_dummy_buf;
+        \\    if (m == 0) { // B13: rb.len smaller than requested
+        \\        o->len = len - 1;
+        \\        o->domain = QS_MEM_UNIFIED_SHARED;
+        \\        o->host_ptr = g_host_backing;
+        \\        return 0;
+        \\    }
+        \\    if (m == 1) { // B13: invalid domain enum
+        \\        o->len = len;
+        \\        o->domain = 99;
+        \\        o->host_ptr = NULL;
+        \\        return 0;
+        \\    }
+        \\    if (m == 2) { // B13: non-null host_ptr for device_local
+        \\        o->len = len;
+        \\        o->domain = QS_MEM_DEVICE_LOCAL;
+        \\        o->host_ptr = g_host_backing;
+        \\        return 0;
+        \\    }
+        \\    if (m == 3) { // B13: null host_ptr for unified_shared
+        \\        o->len = len;
+        \\        o->domain = QS_MEM_UNIFIED_SHARED;
+        \\        o->host_ptr = NULL;
+        \\        return 0;
+        \\    }
+        \\    if (m == 4) { // B13: misaligned host_ptr for unified_shared
+        \\        o->len = len;
+        \\        o->domain = QS_MEM_UNIFIED_SHARED;
+        \\        o->host_ptr = g_host_backing + 1;
+        \\        return 0;
+        \\    }
+        \\    // Valid device_local buffer
+        \\    o->len = len;
+        \\    o->domain = QS_MEM_DEVICE_LOCAL;
+        \\    o->host_ptr = NULL;
         \\    return 0;
         \\}
-    ;
-    const trunc_out = try std.fmt.allocPrint(allocator, "b05_trunc_dir/libquickmetal{s}", .{dylibSuffix()});
-    defer allocator.free(trunc_out);
-    const trunc_path = try compileSharedCWithFilename(allocator, &tmp, root, "b05_trunc_vt.c", trunc_out, trunc_src);
-    defer allocator.free(trunc_path);
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "adv_b13_s81",
+        \\    .version = "0.1.0",
+        \\    .device_init_default = adv_dev_init,
+        \\    .device_release = adv_dev_rel,
+        \\    .stream_create = s_out1,
+        \\    .stream_release = s_rel,
+        \\    .buffer_alloc = adv_buf_alloc,
+        \\    .buffer_wrap_host_nocopy = s_buf_wrap,
+        \\    .buffer_retain = s_buf_ret,
+        \\    .buffer_release = adv_buf_rel,
+        \\    .copy_h2d = s_h2d,
+        \\    .copy_d2h = s_d2h,
+        \\    .kernel_compile = s_kcomp,
+        \\    .kernel_release = s_rel,
+        \\    .event_create = s_out1,
+        \\    .event_release = s_rel,
+        \\    .event_value = adv_ev_val,
+        \\    .event_signal_cpu = s_ev_sig,
+        \\    .cmd_begin = s_cmd_begin,
+        \\    .cmd_wait_event = s_cmd_ev,
+        \\    .cmd_signal_event = s_cmd_ev,
+        \\    .cmd_begin_compute = s_out1,
+        \\    .enc_set_kernel = s_enc_k,
+        \\    .enc_set_buffer = s_enc_b,
+        \\    .enc_set_bytes = s_enc_by,
+        \\    .enc_set_shared_mem = s_enc_sm,
+        \\    .enc_barrier = s_rel,
+        \\    .enc_launch_blocks = s_enc_l,
+        \\    .enc_launch_threads = s_enc_l,
+        \\    .enc_end = s_rel,
+        \\    .cmd_add_completed_handler = s_cmd_add_handler,
+        \\    .cmd_commit_async = s_cmd_commit,
+        \\    .cmd_wait = s_cmd_wait,
+        \\    .cmd_commit_and_wait = s_cmd_wait,
+        \\    .cmd_release = s_rel,
+        \\    .last_error = dummy_err,
+        \\};
+        \\
+    ++ FAKE_COPYOUT_INIT;
+    const adv_path = try compileSharedC(allocator, &tmp, root, "adv_b13_s81", adv_src);
+    defer allocator.free(adv_path);
 
-    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(trunc_path));
-    try std.testing.expect(reg.hasLoadFailure(.metal));
-    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "plugin_size=64") != null);
+    const pid = fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        const Run = struct {
+            fn go(p: [:0]const u8) !void {
+                reg.clearDiscoveryFailuresForTest();
+                _ = try reg.loadBackendPlugin(p);
+                const vt = (try reg.lookupRegistered(.cuda)) orelse return error.MissingVt;
+
+                var info: qs.backend.DeviceInfo = .{};
+                // m=0: unknown rc=-99 -> PluginAbiMismatch naming -99 (NOT NoMetalDevice)
+                if (vt.deviceInitDefault(.{}, &info)) |_| return error.ExpectedFail0 else |err| {
+                    if (err != qs.Error.PluginAbiMismatch) return error.WrongErr0;
+                }
+                if (std.mem.indexOf(u8, reg.lastLoadError(), "-99") == null) return error.MissingRcDiag0;
+
+                // m=1: unknown rc=+7 -> PluginAbiMismatch naming 7
+                if (vt.deviceInitDefault(.{}, &info)) |_| return error.ExpectedFail1 else |err| {
+                    if (err != qs.Error.PluginAbiMismatch) return error.WrongErr1;
+                }
+                if (std.mem.indexOf(u8, reg.lastLoadError(), "7") == null) return error.MissingRcDiag1;
+
+                // m=2: OK with null device handle -> PluginAbiMismatch
+                if (vt.deviceInitDefault(.{}, &info)) |_| return error.ExpectedFail2 else |err| {
+                    if (err != qs.Error.PluginAbiMismatch) return error.WrongErr2;
+                }
+
+                // m=3: invalid matrix_accel enum -> PluginAbiMismatch AND device_release called!
+                if (vt.deviceInitDefault(.{}, &info)) |_| return error.ExpectedFail3 else |err| {
+                    if (err != qs.Error.PluginAbiMismatch) return error.WrongErr3;
+                }
+                if (vt.eventValue(@ptrFromInt(1)) != 1) return error.LeakedDevOnBadEnum;
+
+                // m=4: valid device init
+                const dev = try vt.deviceInitDefault(.{}, &info);
+                defer vt.deviceRelease(dev);
+
+                // B13 modes 0..4: all 5 bad buffer_alloc returns must fail with PluginAbiMismatch
+                // and call buffer_release each time (5 releases total).
+                for (0..5) |_| {
+                    if (vt.bufferAlloc(dev, 256, .unified_shared)) |_| return error.ExpectedBufFail else |err| {
+                        if (err != qs.Error.PluginAbiMismatch) return error.WrongBufErr;
+                    }
+                }
+                if (vt.eventValue(@ptrFromInt(2)) != 5) return error.LeakedBufOnRefusal;
+
+                // Mode 5: valid device_local buffer succeeds.
+                const ok_buf = try vt.bufferAlloc(dev, 256, .device_local);
+                if (ok_buf.len != 256 or ok_buf.domain != .device_local or ok_buf.host_ptr != null) {
+                    return error.BadValidBuf;
+                }
+                vt.bufferRelease(ok_buf.raw);
+                if (vt.eventValue(@ptrFromInt(2)) != 6) return error.ReleaseNotCalled;
+            }
+        };
+        Run.go(adv_path) catch |err| {
+            std.debug.print("B13/§8.1 child failed: {s}\n", .{@errorName(err)});
+            _exit(2);
+        };
+        _exit(0);
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    try std.testing.expect(childExitedCleanly(status));
 }
 
 test "#826 S1 (REPEAT): runtime backend resolution diagnoses exact resolved kind and refuses multi-GPU without override" {
@@ -2886,4 +3352,353 @@ test "#826 S1 (REPEAT): runtime backend resolution diagnoses exact resolved kind
         try std.testing.expectEqual(@as(u32, 1), hal.defaultProbeCallCountForTest());
         try std.testing.expectEqual(@as(?hal.BackendKind, .rdna4_hsa), hal.lastResolvedKindForTest());
     }
+}
+
+test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts, passes metal_language_version, leaves CUDA untouched" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "nax_pr2_metal_dir");
+    try tmp.dir.createDirPath(std.testing.io, "nax_pr2_cuda_dir");
+
+    // Fake Metal plugin:
+    // - Call 1: reports M5 Max on macOS 26.2 raw facts, but deliberately sets matrix_accel=QS_ACCEL_NONE
+    //   and api_version=0x00010001 and iogpu_resource_limit=0 (must derive apple_nax, 4.0, 499000).
+    // - Call 2: reports M5 Max on macOS 26.1 raw facts, but deliberately spoofs matrix_accel=QS_ACCEL_APPLE_NAX
+    //   and iogpu_resource_limit=777000 (must derive apple_simdgroup, 4.0, 777000).
+    // - Stores received cfg->metal_language_version in out_info->warp_size so the host test can assert
+    //   propagation without adding a test-only slot.
+    const metal_src =
+        \\#include <string.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static int g_call = 0;
+        \\static int g_dummy_dev = 1;
+        \\static uint32_t g_last_lang_ver = 0;
+        \\static uint64_t g_dev_releases = 0;
+        \\static void m_dev_rel(void* d) { if (d == &g_dummy_dev) g_dev_releases++; }
+        \\static uint64_t m_ev_val(void* e) {
+        \\    uintptr_t tag = (uintptr_t)e;
+        \\    return tag == 1 ? (uint64_t)g_last_lang_ver : g_dev_releases;
+        \\}
+        \\static int m_dev_init(const QsBackendConfig* c, QsBackendDeviceInfo* i, void** d) {
+        \\    if (!c || !i || !d) return QS_BACKEND_INIT_ERR_CONFIG;
+        \\    memset(i, 0, sizeof(*i));
+        \\    i->backend = QS_BACKEND_METAL;
+        \\    strcpy(i->name, "Apple M5 Max");
+        \\    strcpy(i->arch_name, "applegpu_g17s");
+        \\    i->max_buffer_bytes = 64ULL << 30;
+        \\    i->recommended_working_set_bytes = 96ULL << 30;
+        \\    i->memory_size_bytes = 128ULL << 30;
+        \\    i->shared_mem_per_block_bytes = 32768u;
+        \\    i->max_threads_per_block = 1024u;
+        \\    i->warp_size = 999u; // Host derives Metal warp_size=32; must ignore plugin value
+        \\    g_last_lang_ver = c->metal_language_version;
+        \\    i->gpu_core_count = 40u;
+        \\    i->has_unified_memory = 1u;
+        \\    i->supports_apple7 = 1u;
+        \\    i->supports_apple8 = 1u;
+        \\    i->supports_apple9 = 1u;
+        \\    i->supports_apple10 = 1u;
+        \\    i->supports_metal3 = 1u;
+        \\    i->os_major = 26u;
+        \\    i->os_at_least_macos_15 = 1u;
+        \\    i->os_at_least_macos_26 = 1u;
+        \\    int call_idx = g_call++;
+        \\    if (call_idx == 0) {
+        \\        i->os_minor = 2u;
+        \\        i->os_at_least_macos_26_2 = 1u;
+        \\        i->iogpu_resource_limit = 0u;
+        \\        /* Plugin-side bogus answers that host MUST ignore for Metal: */
+        \\        i->matrix_accel = QS_ACCEL_NONE;
+        \\        i->api_version = 0x00010001u;
+        \\    } else {
+        \\        i->os_minor = 1u;
+        \\        i->os_at_least_macos_26_2 = 0u;
+        \\        i->iogpu_resource_limit = 777000u;
+        \\        /* Plugin-side spoofed NAX answer that host MUST ignore for Metal: */
+        \\        i->matrix_accel = QS_ACCEL_APPLE_NAX;
+        \\        i->api_version = 0x00090009u;
+        \\    }
+        \\    *d = &g_dummy_dev;
+        \\    return QS_BACKEND_INIT_OK;
+        \\}
+        \\static int m_arch_name(void* d, char* out, size_t cap) {
+        \\    (void)d;
+        \\    if (!out || cap < 14) return -1;
+        \\    strcpy(out, "applegpu_g17s");
+        \\    return 13;
+        \\}
+        \\static void m_res(void* s, void* b) { (void)s; (void)b; }
+        \\static int m_set_bufs(void* e, void* const* b, const size_t* o, uint32_t s, uint32_t n) { (void)e; (void)b; (void)o; (void)s; (void)n; return 0; }
+        \\static int m_kcomp_fc(void* d, uint8_t lg, const char* sr, size_t sl, const char* fn, int32_t mm, const QsBackendFnConstant* cs, uint32_t ncs, QsBackendCompiledKernel* o) { (void)d;(void)lg;(void)sr;(void)sl;(void)fn;(void)mm;(void)cs;(void)ncs;(void)o; return -1; }
+        \\static int m_replay(void* e, const QsBackendReplayCmd* c, uint32_t nc, const QsBackendReplayBind* b, uint32_t nb, const uint8_t* bp, size_t bpl, const QsBackendReplayPatchTensor* p, uint32_t np, uint8_t bm) { (void)e;(void)c;(void)nc;(void)b;(void)nb;(void)bp;(void)bpl;(void)p;(void)np;(void)bm; return 0; }
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_METAL,
+        \\    .name = "fake_metal_raw_facts",
+        \\    .version = "0.1.0",
+        \\    .device_init_default = m_dev_init,
+        \\    .device_release = m_dev_rel,
+        \\    .device_arch_name = m_arch_name,
+        \\    .stream_create = s_out1,
+        \\    .stream_release = s_rel,
+        \\    .residency_add = m_res,
+        \\    .residency_remove = m_res,
+        \\    .residency_commit = s_rel,
+        \\    .buffer_alloc = s_buf_alloc,
+        \\    .buffer_wrap_host_nocopy = s_buf_wrap,
+        \\    .buffer_retain = s_buf_ret,
+        \\    .buffer_purge = s_rel,
+        \\    .buffer_release = s_rel,
+        \\    .copy_h2d = s_h2d,
+        \\    .copy_d2h = s_d2h,
+        \\    .kernel_compile = s_kcomp,
+        \\    .kernel_compile_fc = m_kcomp_fc,
+        \\    .kernel_release = s_rel,
+        \\    .event_create = s_out1,
+        \\    .event_release = s_rel,
+        \\    .event_value = m_ev_val,
+        \\    .event_signal_cpu = s_ev_sig,
+        \\    .cmd_begin = s_cmd_begin,
+        \\    .cmd_wait_event = s_cmd_ev,
+        \\    .cmd_signal_event = s_cmd_ev,
+        \\    .cmd_begin_compute = s_out1,
+        \\    .cmd_begin_compute_concurrent = s_out1,
+        \\    .enc_set_kernel = s_enc_k,
+        \\    .enc_set_buffer = s_enc_b,
+        \\    .enc_set_buffers = m_set_bufs,
+        \\    .enc_replay_batch = m_replay,
+        \\    .enc_set_bytes = s_enc_by,
+        \\    .enc_set_shared_mem = s_enc_sm,
+        \\    .enc_barrier = s_rel,
+        \\    .enc_launch_blocks = s_enc_l,
+        \\    .enc_launch_threads = s_enc_l,
+        \\    .enc_end = s_rel,
+        \\    .cmd_add_completed_handler = s_cmd_add_handler,
+        \\    .cmd_commit_async = s_cmd_commit,
+        \\    .cmd_wait = s_cmd_wait,
+        \\    .cmd_commit_and_wait = s_cmd_wait,
+        \\    .cmd_release = s_rel,
+        \\    .last_error = dummy_err,
+        \\};
+        \\
+    ++ FAKE_COPYOUT_INIT;
+    const metal_out = try std.fmt.allocPrint(allocator, "nax_pr2_metal_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(metal_out);
+    const metal_path = try compileSharedCWithFilename(allocator, &tmp, root, "nax_pr2_metal.c", metal_out, metal_src);
+    defer allocator.free(metal_path);
+
+    // Fake CUDA plugin: host MUST keep CUDA's matrix_accel and api_version untouched (N5).
+    const cuda_src =
+        \\#include <string.h>
+        \\#include "quicksilver_backend.h"
+        \\
+    ++ FAKE_CORE_C_DEFS ++
+        \\static int g_cuda_dev = 1;
+        \\static int c_dev_init(const QsBackendConfig* c, QsBackendDeviceInfo* i, void** d) {
+        \\    if (!c || !i || !d) return QS_BACKEND_INIT_ERR_CONFIG;
+        \\    memset(i, 0, sizeof(*i));
+        \\    i->backend = QS_BACKEND_CUDA;
+        \\    strcpy(i->name, "NVIDIA H100");
+        \\    strcpy(i->arch_name, "sm_90");
+        \\    i->api_version = (12u << 16) | 6u;
+        \\    i->matrix_accel = QS_ACCEL_NVIDIA_WMMA;
+        \\    i->warp_size = 32u;
+        \\    i->gpu_core_count = 132u;
+        \\    /* Non-Metal backend receives metal_language_version == 0 when caller passes 0. */
+        \\    if (c->metal_language_version != 0u) return QS_BACKEND_INIT_ERR_CONFIG;
+        \\    *d = &g_cuda_dev;
+        \\    return QS_BACKEND_INIT_OK;
+        \\}
+        \\static const QsBackendVTable g_vt = {
+        \\    .struct_size = sizeof(QsBackendVTable),
+        \\    .kind = QS_BACKEND_CUDA,
+        \\    .name = "fake_cuda_preserve",
+        \\    .version = "0.1.0",
+        \\    .device_init_default = c_dev_init,
+        \\    .device_release = s_rel,
+        \\    .stream_create = s_out1,
+        \\    .stream_release = s_rel,
+        \\    .buffer_alloc = s_buf_alloc,
+        \\    .buffer_wrap_host_nocopy = s_buf_wrap,
+        \\    .buffer_retain = s_buf_ret,
+        \\    .buffer_release = s_rel,
+        \\    .copy_h2d = s_h2d,
+        \\    .copy_d2h = s_d2h,
+        \\    .kernel_compile = s_kcomp,
+        \\    .kernel_release = s_rel,
+        \\    .event_create = s_out1,
+        \\    .event_release = s_rel,
+        \\    .event_value = s_ev_val,
+        \\    .event_signal_cpu = s_ev_sig,
+        \\    .cmd_begin = s_cmd_begin,
+        \\    .cmd_wait_event = s_cmd_ev,
+        \\    .cmd_signal_event = s_cmd_ev,
+        \\    .cmd_begin_compute = s_out1,
+        \\    .enc_set_kernel = s_enc_k,
+        \\    .enc_set_buffer = s_enc_b,
+        \\    .enc_set_bytes = s_enc_by,
+        \\    .enc_set_shared_mem = s_enc_sm,
+        \\    .enc_barrier = s_rel,
+        \\    .enc_launch_blocks = s_enc_l,
+        \\    .enc_launch_threads = s_enc_l,
+        \\    .enc_end = s_rel,
+        \\    .cmd_add_completed_handler = s_cmd_add_handler,
+        \\    .cmd_commit_async = s_cmd_commit,
+        \\    .cmd_wait = s_cmd_wait,
+        \\    .cmd_commit_and_wait = s_cmd_wait,
+        \\    .cmd_release = s_rel,
+        \\    .last_error = dummy_err,
+        \\};
+        \\
+    ++ FAKE_COPYOUT_INIT;
+    const cuda_out = try std.fmt.allocPrint(allocator, "nax_pr2_cuda_dir/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(cuda_out);
+    const cuda_path = try compileSharedCWithFilename(allocator, &tmp, root, "nax_pr2_cuda.c", cuda_out, cuda_src);
+    defer allocator.free(cuda_path);
+
+    // Run inside a forked child so the write-once metal/cuda plugin slots stay clean for sibling tests.
+    const pid = fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        const Run = struct {
+            fn go(m_path: [:0]const u8, c_path: [:0]const u8) !void {
+                reg.clearDiscoveryFailuresForTest();
+                _ = try reg.loadBackendPlugin(m_path);
+                const mvt = (try reg.lookupRegistered(.metal)) orelse return error.MissingMetalVTable;
+
+                var info1: qs.backend.DeviceInfo = .{};
+                const d1 = try mvt.deviceInitDefault(.{ .flags = 0, .metal_language_version = (4 << 16) | 1 }, &info1);
+                mvt.deviceRelease(d1);
+                // Plugin reported QS_ACCEL_NONE & api_version=1.1, but raw obs is M5 Max macOS 26.2 -> apple_nax & 4.0!
+                if (info1.matrix_accel != .apple_nax) return error.WrongMetalAccel1;
+                if (info1.api_version != (4 << 16)) return error.WrongMetalApi1;
+                if (info1.resource_limit != 499_000) return error.WrongResourceLimitFallback;
+                if (info1.memory_size_bytes != (@as(u64, 128) << 30)) return error.WrongMemorySize;
+                if (info1.gpu_core_count != 40) return error.WrongCoreCount;
+                if (!std.mem.eql(u8, info1.archName(), "applegpu_g17s")) return error.WrongArchName;
+                if (info1.warp_size != 32) return error.WrongMetalWarpSize;
+                if (mvt.eventValue(@ptrFromInt(1)) != ((4 << 16) | 1)) return error.LangVerNotPropagated;
+
+                var info2: qs.backend.DeviceInfo = .{};
+                const d2 = try mvt.deviceInitDefault(.{ .flags = 0, .metal_language_version = (3 << 16) | 2 }, &info2);
+                mvt.deviceRelease(d2);
+                // Plugin spoofed QS_ACCEL_APPLE_NAX, but raw obs is macOS 26.1 -> apple_simdgroup!
+                if (info2.matrix_accel != .apple_simdgroup) return error.WrongMetalAccel2;
+                if (info2.api_version != (4 << 16)) return error.WrongMetalApi2;
+                if (info2.resource_limit != 777_000) return error.WrongResourceLimitPassthrough;
+                if (info2.warp_size != 32) return error.WrongMetalWarpSize2;
+                if (mvt.eventValue(@ptrFromInt(1)) != ((3 << 16) | 2)) return error.LangVerNotPropagated2;
+
+                // CUDA plugin keeps its own matrix_accel and api_version untouched (N5).
+                _ = try reg.loadBackendPlugin(c_path);
+                const cvt = (try reg.lookupRegistered(.cuda)) orelse return error.MissingCudaVTable;
+                var cinfo: qs.backend.DeviceInfo = .{};
+                const cd = try cvt.deviceInitDefault(.{ .flags = 0, .metal_language_version = 0 }, &cinfo);
+                cvt.deviceRelease(cd);
+                if (cinfo.matrix_accel != .nvidia_wmma) return error.WrongCudaAccel;
+                if (cinfo.api_version != ((12 << 16) | 6)) return error.WrongCudaApi;
+                if (cinfo.gpu_core_count != 132) return error.WrongCudaCores;
+                if (!std.mem.eql(u8, cinfo.archName(), "sm_90")) return error.WrongCudaArch;
+            }
+        };
+        Run.go(metal_path, cuda_path) catch |err| {
+            std.debug.print("NAX PR2 child failed: {s}\n", .{@errorName(err)});
+            _exit(2);
+        };
+        _exit(0);
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    try std.testing.expect(childExitedCleanly(status));
+}
+
+test "NAX PR2 B3 (#858): production cfg.metal_language_version == 0 computes host version and rejects mismatch" {
+    const reg = qs.BackendRegistry;
+    // Runs in-process (no fork before MTLCreateSystemDefaultDevice) via registerCBridgeForTest.
+    const host_obs = qs.qd_observe.observeDefault() orelse return;
+    const expected_lv = qs.capability.metalLanguageVersion(host_obs);
+    try std.testing.expect(expected_lv != 0);
+
+    const MockB3 = struct {
+        var last_lang_ver: u32 = 0;
+        var releases: usize = 0;
+        var force_mismatch: bool = false;
+        var dummy_dev: u8 = 0;
+
+        fn devInit(
+            cfg_opt: ?*const reg.QsBackendConfig,
+            out_info_opt: ?*reg.QsBackendDeviceInfo,
+            out_dev_opt: ?*?*anyopaque,
+        ) callconv(.c) c_int {
+            const cfg = cfg_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            const info = out_info_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            const dp = out_dev_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            last_lang_ver = cfg.metal_language_version;
+            info.backend = @intFromEnum(qs.BackendKind.metal);
+            if (!force_mismatch) {
+                if (cfg.metal_language_version >= ((4 << 16) | 1)) {
+                    info.os_at_least_macos_27 = 1;
+                    info.os_at_least_macos_26 = 1;
+                    info.os_at_least_macos_15 = 1;
+                } else if (cfg.metal_language_version >= (4 << 16)) {
+                    info.os_at_least_macos_26 = 1;
+                    info.os_at_least_macos_15 = 1;
+                } else if (cfg.metal_language_version >= ((3 << 16) | 2)) {
+                    info.os_at_least_macos_15 = 1;
+                }
+            } else {
+                // Report raw OS flags that derive a DIFFERENT Metal language version than host_obs.
+                if (cfg.metal_language_version == ((3 << 16) | 1)) {
+                    info.os_at_least_macos_26 = 1;
+                    info.os_at_least_macos_15 = 1;
+                } else {
+                    info.os_at_least_macos_27 = 0;
+                    info.os_at_least_macos_26 = 0;
+                    info.os_at_least_macos_15 = 0;
+                }
+            }
+            dp.* = @ptrCast(&dummy_dev);
+            return reg.QS_BACKEND_INIT_OK;
+        }
+        fn devRel(_: ?*anyopaque) callconv(.c) void {
+            releases += 1;
+        }
+    };
+    MockB3.last_lang_ver = 0;
+    MockB3.releases = 0;
+    MockB3.force_mismatch = false;
+
+    var c_vt = reg.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
+    c_vt.device_init_default = MockB3.devInit;
+    c_vt.device_release = MockB3.devRel;
+    reg.registerCBridgeForTest(.metal, &c_vt);
+    defer reg.registerCBridgeForTest(.metal, null);
+
+    const vt = try qs.backend.getVTable(.metal);
+
+    // Matching raw observation: host passes metalLanguageVersion(observeDefault()) and accepts.
+    var info_ok: qs.backend.DeviceInfo = .{};
+    const dev_ok = try vt.deviceInitDefault(.{ .flags = 0, .metal_language_version = 0 }, &info_ok);
+    vt.deviceRelease(dev_ok);
+    try std.testing.expectEqual(expected_lv, MockB3.last_lang_ver);
+    try std.testing.expectEqual(expected_lv, info_ok.api_version);
+    try std.testing.expectEqual(@as(usize, 1), MockB3.releases);
+
+    // Disagreeing raw observation: host refuses with PluginAbiMismatch, names both versions, and releases handle.
+    MockB3.force_mismatch = true;
+    var info_bad: qs.backend.DeviceInfo = .{};
+    try std.testing.expectError(
+        qs.Error.PluginAbiMismatch,
+        vt.deviceInitDefault(.{ .flags = 0, .metal_language_version = 0 }, &info_bad),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "host_lang_ver=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "plugin_api_version=") != null);
+    try std.testing.expectEqual(@as(usize, 2), MockB3.releases);
 }

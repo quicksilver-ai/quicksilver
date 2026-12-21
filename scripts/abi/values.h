@@ -2,6 +2,7 @@
 #include <mlx/c/mlx.h>
 #include <assert.h>
 
+#include <stdio.h>
 #include <string.h>
 #include <stdint.h>
 
@@ -54,6 +55,21 @@ static void scalar_and_container_checks(void) {
     mlx_vector_string names=mlx_vector_string_new_data((const char*[]){"a","b"},2);
     assert(names.ctx != NULL && mlx_vector_string_free(names)==0);
     mlx_map_string_to_string props=mlx_map_string_to_string_new();
+    assert(mlx_map_string_to_string_insert(props,"k","v")==0);
+    const char *pv=NULL;
+    assert(mlx_map_string_to_string_get(&pv,props,"k")==0 && pv && !strcmp(pv,"v"));
+    {
+        mlx_map_string_to_array st_arr=mlx_map_string_to_array_new();
+        mlx_array st_val=mlx_array_new_float32(3.5f);
+        assert(mlx_map_string_to_array_insert(st_arr,"w",st_val)==0);
+        char path[128];
+        int pn=snprintf(path,sizeof(path),"/tmp/qs_abi_st_%p.safetensors",(void *)&st_arr);
+        assert(pn>0 && (size_t)pn<sizeof(path));
+        assert(mlx_save_safetensors(path,st_arr,props)==0);
+        assert(remove(path)==0);
+        assert(mlx_map_string_to_array_free(st_arr)==0);
+        assert(mlx_array_free(st_val)==0);
+    }
     assert(mlx_map_string_to_string_free(props)==0);
 }
 
