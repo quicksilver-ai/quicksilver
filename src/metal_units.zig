@@ -139,6 +139,9 @@ pub const UnitId = enum {
     qs_mlx_nax_qmm,
     qs_mlx_nax_sdpa,
     qs_mlx_nax_gemm_thin,
+    qs_mlx_nax_gemm_splitk,
+    qs_mlx_nax_gemm_fused,
+    qs_mlx_nax_splitk_accum,
     kg_elem_unary_binary,
     kg_elem_movement,
     kg_elem_reduce_tile,
@@ -180,10 +183,134 @@ pub fn llmUnitMathMode(is_metal: bool, declared: kg_llm.UnitMathMode) MathMode {
     };
 }
 
+/// Single-owner tile geometry for NAX BF16 split-K and fused GEMM specializations
+/// (shared with `src/mlx_nax_gemm.zig` so AOT unit instantiation and runtime dispatch cannot drift).
+pub const NaxGemmTile = struct {
+    bm: u32,
+    bn: u32,
+    bk: u32,
+    wm: u32,
+    wn: u32,
+};
+
+pub const nax_splitk_tiles = [_]NaxGemmTile{
+    .{ .bm = 64, .bn = 64, .bk = 256, .wm = 2, .wn = 2 },
+    .{ .bm = 128, .bn = 64, .bk = 512, .wm = 4, .wn = 2 },
+    .{ .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4 },
+    .{ .bm = 128, .bn = 128, .bk = 512, .wm = 4, .wn = 4 },
+};
+
+pub const nax_fused_tiles = [_]NaxGemmTile{
+    .{ .bm = 128, .bn = 128, .bk = 512, .wm = 4, .wn = 4 },
+    .{ .bm = 128, .bn = 64, .bk = 512, .wm = 4, .wn = 2 },
+    .{ .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4 },
+    .{ .bm = 64, .bn = 128, .bk = 256, .wm = 2, .wn = 4 },
+    .{ .bm = 64, .bn = 128, .bk = 64, .wm = 2, .wn = 4 },
+};
+
+/// Single-owner comptime kernel symbol name for collapsed NAX split-K and fused GEMM entries.
+pub fn naxGemmFnName(
+    comptime prefix: []const u8,
+    comptime t: NaxGemmTile,
+    comptime tb: bool,
+    comptime am: bool,
+    comptime an: bool,
+) [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        return std.fmt.comptimePrint("{s}{s}_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}_{s}_{s}_bf16", .{
+            prefix,
+            if (tb) "nt" else "nn",
+            t.bm,
+            t.bn,
+            t.bk,
+            t.wm,
+            t.wn,
+            if (am) "am1" else "am0",
+            if (an) "an1" else "an0",
+        });
+    }
+}
+
+fn buildCollapsedNaxUnit(
+    comptime body: []const u8,
+    comptime prefix: []const u8,
+    comptime impl_fn: []const u8,
+    comptime tiles: []const NaxGemmTile,
+) []const u8 {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        var out: []const u8 = kg_nax.GEMM_COMMON_MSL ++ "\n" ++ body ++ "\n";
+        for (tiles) |t| {
+            const args = std.fmt.comptimePrint("{d}, {d}, {d}, {d}, {d}", .{ t.bm, t.bn, t.bk, t.wm, t.wn });
+            for ([_]bool{ false, true }) |tb| {
+                for ([_]bool{ false, true }) |am| {
+                    for ([_]bool{ false, true }) |an| {
+                        const fn_name = naxGemmFnName(prefix, t, tb, am, an);
+                        out = out ++ "QS_INSTANTIATE_KERNEL(\"" ++ fn_name ++ "\", " ++ impl_fn ++ ", bfloat, " ++ args ++ ", false, " ++
+                            (if (tb) "true" else "false") ++ ", " ++
+                            (if (am) "true" else "false") ++ ", " ++
+                            (if (an) "true" else "false") ++ ", float)\n";
+                    }
+                }
+            }
+        }
+        return out;
+    }
+}
+
+const nax_gemm_splitk_all_msl = buildCollapsedNaxUnit(
+    kg_nax.GEMM_SPLITK_MSL,
+    "qs_mlx_gemm_splitk_nax_",
+    "qs_mlx_gemm_splitk_nax_impl",
+    &nax_splitk_tiles,
+);
+
+const nax_gemm_fused_all_msl = buildCollapsedNaxUnit(
+    kg_nax.GEMM_FUSED_MSL,
+    "qs_mlx_gemm_fused_nax_",
+    "qs_mlx_gemm_fused_nax_impl",
+    &nax_fused_tiles,
+);
+
+const nax_splitk_accum_msl: []const u8 =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\
+    \\struct QsMlxSplitKAccumParams {
+    \\  int k_partitions;
+    \\  int partition_stride;
+    \\  int ldd;
+    \\  int M;
+    \\};
+    \\
+    \\kernel void qs_mlx_gemm_splitk_accum_bf16_f32(
+    \\    const device float* C_split [[buffer(0)]],
+    \\    device bfloat* D [[buffer(1)]],
+    \\    const constant QsMlxSplitKAccumParams& p [[buffer(2)]],
+    \\    uint2 gid [[thread_position_in_grid]]) {
+    \\  if (int(gid.x) >= p.ldd || int(gid.y) >= p.M) {
+    \\    return;
+    \\  }
+    \\  const size_t base = size_t(gid.x) + size_t(gid.y) * size_t(p.ldd);
+    \\  D += base;
+    \\  C_split += base;
+    \\
+    \\  size_t offset = 0;
+    \\  float out = 0.0f;
+    \\  for (int i = 0; i < p.k_partitions; i++) {
+    \\    out += C_split[offset];
+    \\    offset += size_t(p.partition_stride);
+    \\  }
+    \\  D[0] = static_cast<bfloat>(out);
+    \\}
+    \\
+;
+
 /// Single authoritative table of all static Metal compilation units.
-/// Slice 2 adds `.fast` precompilation for all 5 dual-mode units and registers all 5
-/// `quickgroup_elem` units (28 entries total across 23 units including `quickgroup_attn`),
-/// routing all static production call sites through this table.
+/// Slice 3 (Tier 2) collapses all 32 NAX split-K and 40 NAX fused specializations into
+/// 2 precompiled units plus `qs_mlx_nax_splitk_accum` (34 entries total across 26 units;
+/// zero mid-stream NAX JIT compile stalls).
 pub const units = [_]Unit{
     .{
         .id = .qs_nax_ops,
@@ -212,6 +339,27 @@ pub const units = [_]Unit{
         .source = kg_nax.GEMM_THIN_MSL,
         .modes = &.{ .precise, .fast },
         .metal_std = .metal4_0,
+    },
+    .{
+        .id = .qs_mlx_nax_gemm_splitk,
+        .name = "qs_mlx_nax_gemm_splitk.metal",
+        .source = nax_gemm_splitk_all_msl,
+        .modes = &.{ .precise, .fast },
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .qs_mlx_nax_gemm_fused,
+        .name = "qs_mlx_nax_gemm_fused.metal",
+        .source = nax_gemm_fused_all_msl,
+        .modes = &.{ .precise, .fast },
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .qs_mlx_nax_splitk_accum,
+        .name = "qs_mlx_nax_splitk_accum.metal",
+        .source = nax_splitk_accum_msl,
+        .modes = &.{ .precise, .fast },
+        .metal_std = .metal3_2,
     },
     .{
         .id = .kg_elem_unary_binary,

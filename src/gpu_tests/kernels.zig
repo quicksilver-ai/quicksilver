@@ -756,14 +756,35 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     ));
     checks_run += 1;
 
-    // 4. Metal 4 NAX units in BOTH precise and fast modes (L03/L04, L08, L09, L10, B-T6).
-    var expected_checks: usize = ops_checks.len + 4 + 1;
+    // 4. Metal 4 NAX units + Tier 2 collapsed split-K/fused/accum in BOTH precise and fast modes (L03/L04, L08-L10, C01, C02, I01, B-T6).
+    var expected_checks: usize = ops_checks.len + 4 + 2 + 1;
+    for ([_]qs.types.MathMode{ .precise, .fast }) |mode| {
+        const accum_src = qs.mlx_nax_gemm.SPLITK_ACCUM_SOURCE;
+        _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_mlx_gemm_splitk_accum_bf16_f32",
+            .msl_source = accum_src,
+            .math_mode = mode,
+        });
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            ctx.dev.raw,
+            accum_src.ptr,
+            accum_src.len,
+            ctx.dev.info.api_version,
+            @intFromEnum(mode),
+        ));
+        checks_run += 1;
+    }
+
     if (try checkOptionalNaxSection(ctx.dev.info, "metal_units precompiled Metal 4 NAX metallibs")) {
         const nax_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
             .{ .src = qs.ops.NAX_OPS_MSL, .fn_z = "qs_bf16_gemm_nt_nax" },
             .{ .src = qs.mlx_nax_qmm.SOURCE, .fn_z = "qs_q4_g64_mlx_qmv_fast_bf16" },
             .{ .src = qs.mlx_nax_sdpa.SOURCE, .fn_z = "qs_mlx_attn_split_nax_bf16_d256" },
             .{ .src = qs.mlx_nax_gemm.THIN_SOURCE, .fn_z = "qs_mlx_gemm_thin_nax_nt_sn1_bf16" },
+            .{ .src = qs.mlx_nax_gemm.SPLITK_SOURCE, .fn_z = "qs_mlx_gemm_splitk_nax_nt_bm128_bn128_bk512_wm4_wn4_am0_an0_bf16" },
+            .{ .src = qs.mlx_nax_gemm.SPLITK_SOURCE, .fn_z = "qs_mlx_gemm_splitk_nax_nn_bm64_bn64_bk256_wm2_wn2_am1_an1_bf16" },
+            .{ .src = qs.mlx_nax_gemm.FUSED_SOURCE, .fn_z = "qs_mlx_gemm_fused_nax_nt_bm128_bn128_bk512_wm4_wn4_am0_an0_bf16" },
+            .{ .src = qs.mlx_nax_gemm.FUSED_SOURCE, .fn_z = "qs_mlx_gemm_fused_nax_nn_bm64_bn128_bk64_wm2_wn4_am1_an1_bf16" },
         };
         expected_checks += nax_checks.len * 2;
         for (nax_checks) |chk| {

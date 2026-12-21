@@ -7959,7 +7959,7 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
 
     // Single-owner table entry count holds regardless of -Dprecompile-metal.
-    try std.testing.expectEqual(@as(usize, 28), mu.expectedPrecompiledEntryCount());
+    try std.testing.expectEqual(@as(usize, 34), mu.expectedPrecompiledEntryCount());
 
     // When precompilation is active (macOS default build), every precompiled unit embeds valid MTLB bytes.
     if (qs.backend.metal.precompiledMetallibBytes(mu.units[0].name) != null) {
@@ -7983,6 +7983,12 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_copy).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .mlx_safe));
     try std.testing.expect(!mu.expectsPrecompiled(mu.get(.kg_llm_transcendental).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_splitk).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_splitk).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_fused).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_gemm_fused).source, .fast));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_splitk_accum).source, .precise));
+    try std.testing.expect(mu.expectsPrecompiled(mu.get(.qs_mlx_nax_splitk_accum).source, .fast));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .precise));
     try std.testing.expect(mu.expectsPrecompiled(mu.get(.kg_ops_matmul).source, .fast));
     try std.testing.expect(!mu.expectsPrecompiled("kernel void inline_only() {}", .precise));
