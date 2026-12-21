@@ -17,7 +17,7 @@ const test_operands = @import("qs_test_operands");
 const build_opts = @import("qwen4_build_opts");
 pub const expected_keys = @import("expected_keys.zig");
 
-/// Per-GPU-family control-fidelity golden table (260 keys per verified family).
+/// Per-GPU-family control-fidelity golden table (276 keys per verified family).
 /// Any update to `reference/CTRL_FIDELITY.tsv` requires a fresh `#16` bespoke receipt proving
 /// the updated control wrappers match upstream bespoke kernels on identical inputs.
 pub const CTRL_FIDELITY_TSV = @embedFile("../reference/CTRL_FIDELITY.tsv");
@@ -402,7 +402,7 @@ pub fn validateControlFidelityTable(tsv: []const u8) !usize {
         return error.InvalidControlFidelityHeader;
     }
 
-    // Collect distinct families (up to 16) and validate every family covers all 260 expected keys.
+    // Collect distinct families (up to 16) and validate every family covers all 276 expected keys.
     var families: [16][]const u8 = undefined;
     var fam_count: usize = 0;
     var row_total: usize = 0;
@@ -621,20 +621,10 @@ pub const makeU64 = test_operands.makeU64;
 pub const makeU32 = test_operands.makeU32;
 pub const makeU32Mod = test_operands.makeU32Mod;
 pub const makeI32Mod = test_operands.makeI32Mod;
-
-pub fn makeF32Fill(dev: qs.Device, shape: []const i32, val: f32) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .float32);
-    const dst = ot.tensor.hostSlice(f32).?;
-    for (dst) |*v| v.* = val;
-    return ot;
-}
-
-pub fn makeI32Seq(dev: qs.Device, len: i32, start: i32, step: i32) !OwnedTensor {
-    var ot = try allocOut(dev, &.{len}, .int32);
-    const dst = ot.tensor.hostSlice(i32).?;
-    for (dst, 0..) |*v, i| v.* = start + @as(i32, @intCast(i)) * step;
-    return ot;
-}
+pub const makeI32Positions = test_operands.makeI32Positions;
+pub const makeI32UniqueRange = test_operands.makeI32UniqueRange;
+pub const makeF32Range = test_operands.makeF32Range;
+pub const metadataTensor = test_operands.metadataTensor;
 
 pub const makeI32Slice = test_operands.makeI32Slice;
 pub const makeF32Slice = test_operands.makeF32Slice;
@@ -969,7 +959,7 @@ test "qwen4_fus_unit: Rng and fillBf16/fillF32 match pinned #16 golden values" {
 }
 
 test "qwen4_fus_unit: RowKeyTracker enforces exact per-row normal+wide key sets" {
-    // Structural check on EXPECTED_ROW_KEYS: 24 rows (21 class-A + LIN-02/LIN-04/MOE-11), 260 keys, every row balanced norm+wide.
+    // Structural check on EXPECTED_ROW_KEYS: 24 rows (21 class-A + LIN-02/LIN-04/MOE-11), 276 keys, every row balanced norm+wide.
     try std.testing.expectEqual(@as(usize, 24), expected_keys.EXPECTED_ROW_KEYS.len);
     var total_keys: usize = 0;
     for (expected_keys.EXPECTED_ROW_KEYS) |entry| {
@@ -984,7 +974,7 @@ test "qwen4_fus_unit: RowKeyTracker enforces exact per-row normal+wide key sets"
         try std.testing.expectEqual(entry.keys.len, norm_n + wide_n);
         total_keys += entry.keys.len;
     }
-    try std.testing.expectEqual(@as(usize, 260), total_keys);
+    try std.testing.expectEqual(@as(usize, 276), total_keys);
 
     const drf04 = expected_keys.expectedKeysForRow("DRF-04").?;
     // Recording without begin() fails closed with RowNotStarted.
@@ -1099,10 +1089,10 @@ test "qwen4_fus_unit: RanIdTracker refuses duplicate and unknown row ids" {
     try std.testing.expectError(error.UnknownRowId, ids.record("NO-SUCH-ROW"));
 }
 
-test "qwen4_fus_unit: CTRL_FIDELITY.tsv golden table validates 260 keys and per-family check" {
-    // 1. Embedded CTRL_FIDELITY.tsv covers all 260 canonical keys with valid 64-hex SHA-256s.
+test "qwen4_fus_unit: CTRL_FIDELITY.tsv golden table validates 276 keys and per-family check" {
+    // 1. Embedded CTRL_FIDELITY.tsv covers all 276 canonical keys with valid 64-hex SHA-256s.
     const total_rows = try validateControlFidelityTable(CTRL_FIDELITY_TSV);
-    try std.testing.expect(total_rows >= 260 and (total_rows % 260) == 0);
+    try std.testing.expect(total_rows >= 276 and (total_rows % 276) == 0);
 
     // 2. Family formatting helper extracts macOS major cleanly.
     var fbuf: [128]u8 = undefined;
