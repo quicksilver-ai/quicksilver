@@ -177,21 +177,14 @@ pub fn open(path_z: [:0]const u8) Error!Image {
     };
     f.close();
 
-    const canon = fsopen.canonicalPath(std.heap.c_allocator, path) catch return Error.PluginLoadFailed;
-    defer std.heap.c_allocator.free(canon);
-    const canon_z = std.heap.c_allocator.dupeSentinel(u8, canon, 0) catch return Error.PluginLoadFailed;
-    defer std.heap.c_allocator.free(canon_z);
+    const handle = dlopen(path_z.ptr, rtld_open_mode) orelse return Error.PluginLoadFailed;
 
-    const handle = dlopen(canon_z.ptr, rtld_open_mode) orelse return Error.PluginLoadFailed;
-
-    var resolved_fname: ?[*:0]const u8 = path_z.ptr;
     const base: usize = if (comptime builtin.os.tag == .macos)
-        resolveOpenedImageBaseDarwin(canon, target_stat)
+        resolveOpenedImageBaseDarwin(path, target_stat)
     else if (comptime builtin.os.tag == .linux) blk: {
         var lm: ?*linux_dl.LinkMap = null;
         if (linux_dl.dlinfo(handle, linux_dl.RTLD_DI_LINKMAP, @ptrCast(&lm)) != 0) break :blk 0;
         const map = lm orelse break :blk 0;
-        if (map.l_name) |ln| resolved_fname = ln;
         break :blk map.l_addr;
     } else 0;
 
@@ -202,7 +195,7 @@ pub fn open(path_z: [:0]const u8) Error!Image {
     return .{
         .handle = handle,
         .base = base,
-        .fname = resolved_fname,
+        .fname = path_z.ptr,
     };
 }
 

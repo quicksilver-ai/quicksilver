@@ -3641,7 +3641,7 @@ test "NAX PR2 B3 (#858): production cfg.metal_language_version == 0 computes hos
             const info = out_info_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             const dp = out_dev_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             last_lang_ver = cfg.metal_language_version;
-            info.backend = @backingInt(qs.BackendKind.metal);
+            info.backend = @intFromEnum(qs.BackendKind.metal);
             if (!force_mismatch) {
                 if (cfg.metal_language_version >= ((4 << 16) | 1)) {
                     info.os_at_least_macos_27 = 1;
