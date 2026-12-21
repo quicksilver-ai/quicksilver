@@ -690,6 +690,42 @@ def selfcheck(pkg):
             assert c[0] == 9 and y[0].item() == 0, "the copy shares the array's buffer"
     accepted("np.array(x) copy is writable", copy_writable)
 
+    class DLTensor(ctypes.Structure):
+        _fields_ = [("data", ctypes.c_void_p), ("device_type", ctypes.c_int32),
+                    ("device_id", ctypes.c_int32), ("ndim", ctypes.c_int32),
+                    ("dtype", ctypes.c_uint8 * 4), ("shape", ctypes.c_void_p),
+                    ("strides", ctypes.c_void_p), ("byte_offset", ctypes.c_uint64)]
+
+    def dlpack_copy_writable(src):
+        """__dlpack__(copy=True) owns its storage, so it is writable, as stock's is. The capsule
+        is legacy DLPack, which has no read-only flag (numpy imports every legacy capsule
+        read-only), so the check writes through the capsule's data pointer."""
+        def check():
+            before = np.array(src)
+            cap = src.__dlpack__(copy=True)
+            get = ctypes.pythonapi.PyCapsule_GetPointer
+            get.restype, get.argtypes = ctypes.c_void_p, [ctypes.py_object, ctypes.c_char_p]
+            t = DLTensor.from_address(get(cap, b"dltensor"))
+            shape = [ctypes.cast(t.shape, ctypes.POINTER(ctypes.c_int64))[i] for i in range(t.ndim)]
+            if t.strides:
+                strides = [ctypes.cast(t.strides, ctypes.POINTER(ctypes.c_int64))[i]
+                           for i in range(t.ndim)]
+            else:
+                strides = [int(np.prod(shape[i + 1:])) for i in range(t.ndim)]
+            out = ctypes.cast(t.data + t.byte_offset, ctypes.POINTER(ctypes.c_float))
+            got = np.array([out[int(np.dot(i, strides))] for i in np.ndindex(*shape)])
+            assert shape == list(before.shape) and (got == before.ravel()).all(), "wrong values"
+            out[0] = 9.0
+            assert out[0] == 9.0, "the copy did not take the write"
+            assert (np.array(src) == before).all(), "the write reached the source array"
+        return check
+    accepted("x.__dlpack__(copy=True) is writable",
+             dlpack_copy_writable(mx.arange(4, dtype=mx.float32)))
+    accepted("x.T.__dlpack__(copy=True) is writable",
+             dlpack_copy_writable(mx.arange(6, dtype=mx.float32).reshape(2, 3).T))
+    accepted("x[::-1].__dlpack__(copy=True) is writable",
+             dlpack_copy_writable(mx.arange(5, dtype=mx.float32)[::-2]))
+
     # A loaded array: on Quicksilver, a view of a read-only file mapping.
     p = os.path.join(tempfile.mkdtemp(), "w.safetensors")
     write_safetensors(p, {"w": ("F32", (4,), np.arange(4, dtype=np.float32).tobytes())},
@@ -703,6 +739,7 @@ def selfcheck(pkg):
     else:
         read_only("np.array(loaded, copy=False)", lambda: np.array(w, copy=False), set0)
         read_only("memoryview(loaded)", lambda: memoryview(w), set0)
+        accepted("loaded.__dlpack__(copy=True) is writable", dlpack_copy_writable(w))
     print(f"selfcheck: {mx.__file__}")
     for label, ok, detail in checks:
         print(f"{'skip' if ok is None else 'pass' if ok else 'FAIL':5} {label}: {detail}")
