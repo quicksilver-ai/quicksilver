@@ -9372,3 +9372,458 @@ test "plugin-vtable B1: legacy qs_backend_plugin_init is only presence-checked v
     try std.testing.expect(std.mem.indexOf(u8, src, "plugin_boundary.lookupSymbol(image, LEGACY_INIT_SYMBOL_V2) != null") != null);
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, src, "LEGACY_INIT_SYMBOL_V2) orelse"));
 }
+
+test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-Metal and refuses dual-handle mutable aliasing on Metal" {
+    const FakeVt = struct {
+        fn makeVt(comptime kind: qs.backend.BackendKind) qs.backend.VTable {
+            return .{
+                .kind = kind,
+                .deviceInitDefault = undefined,
+                .deviceRelease = undefined,
+                .deviceArchName = null,
+                .streamCreate = undefined,
+                .streamRelease = undefined,
+                .residencyAdd = null,
+                .residencyRemove = null,
+                .residencyCommit = null,
+                .bufferAlloc = undefined,
+                .bufferWrapHostNoCopy = undefined,
+                .bufferRetain = undefined,
+                .bufferPurge = null,
+                .bufferRelease = undefined,
+                .copyH2D = undefined,
+                .copyD2H = undefined,
+                .kernelCompile = undefined,
+                .kernelCompileFc = null,
+                .kernelRelease = undefined,
+                .eventCreate = undefined,
+                .eventRelease = undefined,
+                .eventValue = undefined,
+                .eventSignalCpu = undefined,
+                .cmdBegin = undefined,
+                .cmdWaitEvent = undefined,
+                .cmdSignalEvent = undefined,
+                .cmdBeginCompute = undefined,
+                .cmdBeginComputeConcurrent = null,
+                .encSetKernel = undefined,
+                .encSetBuffer = undefined,
+                .encSetBuffers = null,
+                .encReplayBatch = null,
+                .encSetBytes = undefined,
+                .encSetSharedMem = undefined,
+                .encBarrier = undefined,
+                .encLaunchBlocks = undefined,
+                .encLaunchThreads = undefined,
+                .encEnd = undefined,
+                .cmdAddCompletedHandler = undefined,
+                .cmdCommitAsync = undefined,
+                .cmdWait = undefined,
+                .cmdCommitAndWait = undefined,
+                .cmdRelease = undefined,
+                .lastError = undefined,
+            };
+        }
+        const cuda_vt = makeVt(.cuda);
+        const metal_vt = makeVt(.metal);
+    };
+
+    var cap_sentinel: u64 = 1;
+    var h_whole_sentinel: u64 = 2;
+    var h_slice_sentinel: u64 = 3;
+    var h_disjoint_sentinel: u64 = 4;
+    var h_weight_sentinel: u64 = 5;
+    const cap_raw: *anyopaque = @ptrCast(&cap_sentinel);
+    const h_whole: *anyopaque = @ptrCast(&h_whole_sentinel);
+    const h_slice: *anyopaque = @ptrCast(&h_slice_sentinel);
+    const h_disjoint: *anyopaque = @ptrCast(&h_disjoint_sentinel);
+    const h_weight: *anyopaque = @ptrCast(&h_weight_sentinel);
+
+    // One contiguous host allocation (8192 bytes):
+    // - whole KV span: [0, 4096) with distinct GPU handle `h_whole`
+    // - inner slice:   [1024, 2048) with distinct GPU handle `h_slice`
+    // - adjacent span: [4096, 5120) with distinct GPU handle `h_disjoint` (half-open boundary, non-overlapping)
+    var backing: [8192]u8 align(16) = @splat(0);
+    var weight_backing: [1024]u8 align(16) = @splat(0);
+
+    const t_whole = try qs.Tensor.initContiguous(h_whole, 0, backing[0..4096].ptr, &.{1024}, .float32);
+    const t_slice = try qs.Tensor.initContiguous(h_slice, 0, backing[1024..2048].ptr, &.{256}, .float32);
+    const t_disjoint = try qs.Tensor.initContiguous(h_disjoint, 0, backing[4096..5120].ptr, &.{256}, .float32);
+    const t_weight = try qs.Tensor.initContiguous(h_weight, 0, weight_backing[0..1024].ptr, &.{256}, .float32);
+
+    const pso: qs.Pipeline = .{
+        .vt = &FakeVt.cuda_vt,
+        .raw = cap_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = 0,
+    };
+    const metal_pso: qs.Pipeline = .{
+        .vt = &FakeVt.metal_vt,
+        .raw = cap_raw,
+        .max_tg_threads = 256,
+        .simd_width = 32,
+        .static_tg_memory_bytes = null,
+        .math_mode = .fast,
+        .kernel_id = 0,
+    };
+
+    const allocs = [_]qs.ext.replay.ArenaAlloc{
+        .{ .old_off = 0, .size = 256 },
+        .{ .old_off = 256, .size = 256 },
+        .{ .old_off = 512, .size = 256 },
+        .{ .old_off = 768, .size = 256 },
+    };
+
+    const ticket = qs.op_contract.mintReplayTicket();
+
+    // Direction A (non-Metal): writer on whole cache (`h_whole`, [0, 4096)) -> reader on sub-slice (`h_slice`, [1024, 2048)),
+    // plus independent reader on adjacent non-overlapping span (`h_disjoint`, [4096, 5120)) and RO weight.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+        const out2 = try qs.Tensor.initContiguous(cap_raw, 512, null, &.{64}, .float32);
+        const out3 = try qs.Tensor.initContiguous(cap_raw, 768, null, &.{64}, .float32);
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_whole, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(t_slice, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(t_disjoint, 0);
+        try enc.setTensor(out2, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(t_weight, 0);
+        try enc.setTensor(out3, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(@as(u32, 2), sched.n_waves);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1 }, sched.cmd_waves);
+        try std.testing.expect(!graph.cmds.items[0].barrier_before);
+        try std.testing.expect(!graph.cmds.items[1].barrier_before);
+        try std.testing.expect(!graph.cmds.items[2].barrier_before);
+        try std.testing.expect(graph.cmds.items[3].barrier_before);
+    }
+
+    // Direction B (reverse, non-Metal): write slice -> read whole -> write slice (RAW + WAR + WAW).
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+        const out2 = try qs.Tensor.initContiguous(cap_raw, 512, null, &.{64}, .float32);
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_slice, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(t_whole, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_slice, 0);
+        try enc.setTensor(out2, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(@as(u32, 3), sched.n_waves);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, sched.cmd_waves);
+        try std.testing.expect(!graph.cmds.items[0].barrier_before);
+        try std.testing.expect(graph.cmds.items[1].barrier_before);
+        try std.testing.expect(graph.cmds.items[2].barrier_before);
+    }
+
+    // Direction C (WAW across distinct overlapping handles, non-Metal): write whole -> write slice -> write whole.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+        const out2 = try qs.Tensor.initContiguous(cap_raw, 512, null, &.{64}, .float32);
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_whole, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_slice, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensor(t_whole, 0);
+        try enc.setTensor(out2, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(@as(u32, 3), sched.n_waves);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, sched.cmd_waves);
+        try std.testing.expect(!graph.cmds.items[0].barrier_before);
+        try std.testing.expect(graph.cmds.items[1].barrier_before);
+        try std.testing.expect(graph.cmds.items[2].barrier_before);
+    }
+
+    // Direction D (live patch alias guard): if a compiled graph captured two disjoint patch inputs
+    // (one written, one read) and replay is later called with two live patch tensors over
+    // overlapping host spans (even with distinct GPU handles), `hasUnmodeledPatchAlias` returns true.
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.cuda_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        var p0_cap = t_whole;
+        p0_cap.patch_id = 0;
+        var p1_cap = t_disjoint;
+        p1_cap.patch_id = 1;
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(pso);
+        try enc.setTensor(p0_cap, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(p1_cap, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        const patch_bufs = [_]?*anyopaque{ h_whole, h_disjoint };
+        var sched = try graph.scheduleConcurrentGraphWithPatchBufs(&allocs, cap_raw, 2, &patch_bufs, true);
+        defer sched.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 1), sched.n_waves);
+
+        try std.testing.expect(!graph.hasUnmodeledPatchAlias(&.{ t_whole, t_disjoint }));
+        try std.testing.expect(graph.hasUnmodeledPatchAlias(&.{ t_whole, t_slice }));
+    }
+
+    // Direction E (Option X Metal refusal): on `.metal`, two distinct `mtl_buf` handles over
+    // overlapping host ranges with a write MUST fail closed (`Error.UnsupportedOperation`) in BOTH
+    // concurrent AND serial modes, populating `last_alias_conflict` naming both bindings; read-only
+    // overlapping handles remain allowed (wave 0, zero barriers).
+    {
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensor(t_whole, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensorReadOnly(t_slice, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        try std.testing.expectError(qs.Error.UnsupportedOperation, graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true));
+        const c1 = graph.last_alias_conflict orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u32, 0), c1.a.cmd_index);
+        try std.testing.expectEqual(@as(u8, 0), c1.a.slot);
+        try std.testing.expectEqual(@as(?*anyopaque, h_whole), c1.a.mtl_buf);
+        try std.testing.expect(c1.a.is_write);
+        try std.testing.expectEqual(@as(u32, 1), c1.b.cmd_index);
+        try std.testing.expectEqual(@as(u8, 0), c1.b.slot);
+        try std.testing.expectEqual(@as(?*anyopaque, h_slice), c1.b.mtl_buf);
+        try std.testing.expect(!c1.b.is_write);
+
+        // Even serial scheduling (`enable_concurrent = false`) must refuse on `.metal` (probe B).
+        try std.testing.expectError(qs.Error.UnsupportedOperation, graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, false));
+        try std.testing.expect(graph.last_alias_conflict != null);
+    }
+    {
+        // Pure read-only overlapping handles on `.metal` stay allowed and barrier-free.
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensorReadOnly(t_whole, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensorReadOnly(t_slice, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 1), sched.n_waves);
+        try std.testing.expect(graph.last_alias_conflict == null);
+    }
+}
+
+test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence" {
+    const FakeWrap = struct {
+        var next_id: usize = 0x10000;
+        var wrap_calls: usize = 0;
+        var release_calls: usize = 0;
+
+        fn reset() void {
+            next_id = 0x10000;
+            wrap_calls = 0;
+            release_calls = 0;
+        }
+        fn wrapNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+            wrap_calls += 1;
+            const id = next_id;
+            next_id += 0x100;
+            return @ptrFromInt(id);
+        }
+        fn releaseBuf(_: *anyopaque) void {
+            release_calls += 1;
+        }
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = undefined,
+            .bufferWrapHostNoCopy = wrapNoCopy,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = releaseBuf,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    FakeWrap.reset();
+    var wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &FakeWrap.vt);
+    defer wraps.deinit();
+    var dev_sentinel: u64 = 1;
+    const dev: qs.Device = .{
+        .vt = &FakeWrap.vt,
+        .raw = @ptrCast(&dev_sentinel),
+        .info = .{ .backend = .metal },
+        .env = try qs.config.snapshot(),
+    };
+
+    const TOTAL: usize = 64 * 1024;
+    const SLICE_OFF: usize = 16 * 1024;
+    const SLICE_LEN: usize = 16 * 1024;
+    const buf_a = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL);
+    defer std.testing.allocator.free(buf_a);
+    const buf_b = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL);
+    defer std.testing.allocator.free(buf_b);
+
+    // 1. Whole wrapped first -> inner slice reuses exact same handle with `byte_offset = SLICE_OFF`.
+    const v_whole = try wraps.wrapExternal(dev, buf_a.ptr, TOTAL);
+    const v_slice = try wraps.wrapExternal(dev, buf_a.ptr + SLICE_OFF, SLICE_LEN);
+    try std.testing.expectEqual(@as(usize, 1), FakeWrap.wrap_calls);
+    try std.testing.expectEqual(v_whole.mtl_buf, v_slice.mtl_buf);
+    try std.testing.expectEqual(SLICE_OFF, v_slice.byte_offset);
+    try std.testing.expectEqual(@as(usize, 1), wraps.count());
+
+    const hit_slice = wraps.lookupExternal(buf_a.ptr + SLICE_OFF + 128, 1024) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(v_whole.mtl_buf, hit_slice.mtl_buf);
+    try std.testing.expectEqual(SLICE_OFF + 128, hit_slice.byte_offset);
+
+    // 2. Reverse order: slice wrapped BEFORE whole -> whole evicts old slice (while in-flight
+    //    Hold keeps old buffer alive) and subsequent wraps/lookups converge onto `whole.mtl_buf`.
+    const v_slice_old = try wraps.wrapExternal(dev, buf_b.ptr + SLICE_OFF, SLICE_LEN);
+    try std.testing.expectEqual(@as(usize, 2), FakeWrap.wrap_calls);
+    try std.testing.expectEqual(@as(usize, 2), wraps.count());
+
+    // Simulate an in-flight CB retaining the old slice's Hold.
+    const old_hold = v_slice_old.owner.?;
+    old_hold.retain();
+
+    const v_whole_b = try wraps.wrapExternal(dev, buf_b.ptr, TOTAL);
+    try std.testing.expectEqual(@as(usize, 3), FakeWrap.wrap_calls);
+    try std.testing.expect(v_whole_b.mtl_buf != v_slice_old.mtl_buf);
+    // Old slice evicted from cache map (`count` stays 2: `buf_a` + `buf_b` whole),
+    // but NOT released yet because the in-flight Hold still retains it.
+    try std.testing.expectEqual(@as(usize, 2), wraps.count());
+    try std.testing.expectEqual(@as(usize, 0), FakeWrap.release_calls);
+
+    const v_slice_new = try wraps.wrapExternal(dev, buf_b.ptr + SLICE_OFF, SLICE_LEN);
+    try std.testing.expectEqual(@as(usize, 3), FakeWrap.wrap_calls);
+    try std.testing.expectEqual(v_whole_b.mtl_buf, v_slice_new.mtl_buf);
+    try std.testing.expectEqual(SLICE_OFF, v_slice_new.byte_offset);
+
+    // Releasing the simulated in-flight CB hold now drops and releases the superseded slice buffer.
+    old_hold.release();
+    try std.testing.expectEqual(@as(usize, 1), FakeWrap.release_calls);
+
+    // 3. Invalidating `buf_a` leaves `buf_b` intact.
+    wraps.invalidateRange(buf_a.ptr, TOTAL, false);
+    try std.testing.expectEqual(@as(usize, 1), wraps.count());
+    try std.testing.expectEqual(@as(usize, 2), FakeWrap.release_calls);
+    try std.testing.expect(wraps.lookupExternal(buf_a.ptr, SLICE_LEN) == null);
+    try std.testing.expect(wraps.lookupExternal(buf_b.ptr + SLICE_OFF, SLICE_LEN) != null);
+}

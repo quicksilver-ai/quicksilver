@@ -1388,3 +1388,279 @@ test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late G
     _ = try cb2.wait();
     ctx.waitForInflightHandlers();
 }
+
+test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const TOTAL_BYTES: usize = 64 * 1024;
+    const SLICE_OFF: usize = 16 * 1024;
+    const SLICE_BYTES: usize = 16 * 1024;
+    const N_WHOLE: usize = TOTAL_BYTES / @sizeOf(f32);
+    const N_SLICE: usize = SLICE_BYTES / @sizeOf(f32);
+    const SLICE_ELEM_OFF: usize = SLICE_OFF / @sizeOf(f32);
+
+    const backing = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL_BYTES);
+    defer std.testing.allocator.free(backing);
+    const backing_f32: [*]f32 = @ptrCast(@alignCast(backing.ptr));
+
+    // (a) Wrap whole [0, 64 KiB) then inner slice [16 KiB, 32 KiB) through `WrapCache`.
+    // Single-owner `WrapCache` reuses the enclosing `MTLBuffer` with `byte_offset == SLICE_OFF`,
+    // avoiding Metal's GPU-VA-tagged L2 incoherency across two `newBufferWithBytesNoCopy` handles.
+    const v_whole = try ctx.wraps.wrapExternal(ctx.dev, backing.ptr, TOTAL_BYTES);
+    const v_slice = try ctx.wraps.wrapExternal(ctx.dev, backing.ptr + SLICE_OFF, SLICE_BYTES);
+    try std.testing.expectEqual(v_whole.mtl_buf, v_slice.mtl_buf);
+    try std.testing.expectEqual(SLICE_OFF, v_slice.byte_offset);
+
+    var t_whole = try qs.Tensor.initContiguous(v_whole.mtl_buf, v_whole.byte_offset, backing.ptr, &.{@intCast(N_WHOLE)}, .float32);
+    t_whole.owner = v_whole.owner;
+    var t_slice = try qs.Tensor.initContiguous(v_slice.mtl_buf, v_slice.byte_offset, backing.ptr + SLICE_OFF, &.{@intCast(N_SLICE)}, .float32);
+    t_slice.owner = v_slice.owner;
+
+    const msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_k1022_fill(
+        \\    device float* dst [[buffer(0)]],
+        \\    constant float& val [[buffer(1)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    dst[tid] = val;
+        \\}
+        \\kernel void qs_k1022_copy(
+        \\    const device float* src [[buffer(0)]],
+        \\    device float* out [[buffer(1)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    out[tid] = src[tid];
+        \\}
+    ;
+    const pso_fill = try ctx.pipelines.getOrCompile(ctx.dev, msl, "qs_k1022_fill", .fast);
+    const pso_copy = try ctx.pipelines.getOrCompile(ctx.dev, msl, "qs_k1022_copy", .fast);
+
+    var cap_arena = try ctx.createArena(2 * 1024 * 1024);
+    defer cap_arena.deinit();
+    var exec_arena = try ctx.createArena(2 * 1024 * 1024);
+    defer exec_arena.deinit();
+
+    const ticket = qs.op_contract.mintReplayTicket();
+
+    // Case (a1): write WHOLE (42.5) -> read SLICE in one concurrent ReplayGraph.
+    {
+        @memset(backing_f32[0..N_WHOLE], -1.0);
+        try cap_arena.reset();
+        const out_t = try cap_arena.allocTensor(&.{@intCast(N_SLICE)}, .float32);
+        var allocs = [_]qs.ext.replay.ArenaAlloc{
+            .{ .old_off = out_t.byte_offset, .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
+        };
+        var out_specs = [_]qs.Tensor{out_t};
+
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const fill_val: f32 = 42.5;
+        enc.setPipeline(pso_fill);
+        try enc.setTensor(t_whole, 0);
+        try enc.setValue(f32, &fill_val, 1);
+        try enc.launchThreads(ticket, .{ @intCast(N_WHOLE), 1, 1 }, .{ 256, 1, 1 });
+
+        enc.setPipeline(pso_copy);
+        try enc.setTensorReadOnly(t_slice, 0);
+        try enc.setTensor(out_t, 1);
+        try enc.launchThreads(ticket, .{ @intCast(N_SLICE), 1, 1 }, .{ 256, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_arena.buf.raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 2), sched.n_waves);
+        try std.testing.expect(graph.cmds.items[1].barrier_before);
+
+        _ = try graph.compactGraphArena(&out_specs, &allocs, sched.cmd_waves, cap_arena.buf.raw, &exec_arena);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        errdefer cb.release();
+        var live_enc = try cb.beginComputeConcurrent();
+        try live_enc.addHoldForBuf(v_whole.owner.?, v_whole.mtl_buf);
+        try live_enc.addHoldForBuf(exec_arena.buf.ownerHold().?, exec_arena.buf.raw);
+        try graph.replay(&live_enc, &.{});
+        live_enc.end();
+        _ = try cb.commitAndWait();
+
+        const got: [*]const f32 = @ptrCast(@alignCast(out_specs[0].host_ptr.?));
+        for (0..N_SLICE) |i| try std.testing.expectEqual(fill_val, got[i]);
+    }
+
+    // Case (a2) (reverse + WAW): write WHOLE (11.0) -> write SLICE (99.25) -> read WHOLE in one concurrent ReplayGraph.
+    {
+        @memset(backing_f32[0..N_WHOLE], -1.0);
+        try cap_arena.reset();
+        const out_t = try cap_arena.allocTensor(&.{@intCast(N_WHOLE)}, .float32);
+        var allocs = [_]qs.ext.replay.ArenaAlloc{
+            .{ .old_off = out_t.byte_offset, .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
+        };
+        var out_specs = [_]qs.Tensor{out_t};
+
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const v1: f32 = 11.0;
+        const v2: f32 = 99.25;
+        enc.setPipeline(pso_fill);
+        try enc.setTensor(t_whole, 0);
+        try enc.setValue(f32, &v1, 1);
+        try enc.launchThreads(ticket, .{ @intCast(N_WHOLE), 1, 1 }, .{ 256, 1, 1 });
+
+        enc.setPipeline(pso_fill);
+        try enc.setTensor(t_slice, 0);
+        try enc.setValue(f32, &v2, 1);
+        try enc.launchThreads(ticket, .{ @intCast(N_SLICE), 1, 1 }, .{ 256, 1, 1 });
+
+        enc.setPipeline(pso_copy);
+        try enc.setTensorReadOnly(t_whole, 0);
+        try enc.setTensor(out_t, 1);
+        try enc.launchThreads(ticket, .{ @intCast(N_WHOLE), 1, 1 }, .{ 256, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_arena.buf.raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 3), sched.n_waves);
+        try std.testing.expect(graph.cmds.items[1].barrier_before);
+        try std.testing.expect(graph.cmds.items[2].barrier_before);
+
+        _ = try graph.compactGraphArena(&out_specs, &allocs, sched.cmd_waves, cap_arena.buf.raw, &exec_arena);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        errdefer cb.release();
+        var live_enc = try cb.beginComputeConcurrent();
+        try live_enc.addHoldForBuf(v_whole.owner.?, v_whole.mtl_buf);
+        try live_enc.addHoldForBuf(exec_arena.buf.ownerHold().?, exec_arena.buf.raw);
+        try graph.replay(&live_enc, &.{});
+        live_enc.end();
+        _ = try cb.commitAndWait();
+
+        const got: [*]const f32 = @ptrCast(@alignCast(out_specs[0].host_ptr.?));
+        for (0..N_WHOLE) |i| {
+            const want: f32 = if (i >= SLICE_ELEM_OFF and i < SLICE_ELEM_OFF + N_SLICE) v2 else v1;
+            try std.testing.expectEqual(want, got[i]);
+        }
+    }
+
+    // (b) Reverse wrap order: slice wrapped BEFORE whole through `WrapCache` converges to one
+    // handle, and executing write-slice -> read-whole on the converged pair produces exact bits.
+    {
+        const backing_b = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL_BYTES);
+        defer std.testing.allocator.free(backing_b);
+        defer ctx.wraps.invalidateRange(backing_b.ptr, TOTAL_BYTES, false);
+        const b_f32: [*]f32 = @ptrCast(@alignCast(backing_b.ptr));
+        @memset(b_f32[0..N_WHOLE], -2.0);
+
+        const vb_slice_old = try ctx.wraps.wrapExternal(ctx.dev, backing_b.ptr + SLICE_OFF, SLICE_BYTES);
+        const vb_whole = try ctx.wraps.wrapExternal(ctx.dev, backing_b.ptr, TOTAL_BYTES);
+        try std.testing.expect(vb_whole.mtl_buf != vb_slice_old.mtl_buf);
+
+        const vb_slice = try ctx.wraps.wrapExternal(ctx.dev, backing_b.ptr + SLICE_OFF, SLICE_BYTES);
+        try std.testing.expectEqual(vb_whole.mtl_buf, vb_slice.mtl_buf);
+        try std.testing.expectEqual(SLICE_OFF, vb_slice.byte_offset);
+        const hit_b = ctx.wraps.lookupExternal(backing_b.ptr + SLICE_OFF, SLICE_BYTES) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(vb_whole.mtl_buf, hit_b.mtl_buf);
+        try std.testing.expectEqual(SLICE_OFF, hit_b.byte_offset);
+
+        var tb_whole = try qs.Tensor.initContiguous(vb_whole.mtl_buf, vb_whole.byte_offset, backing_b.ptr, &.{@intCast(N_WHOLE)}, .float32);
+        tb_whole.owner = vb_whole.owner;
+        var tb_slice = try qs.Tensor.initContiguous(vb_slice.mtl_buf, vb_slice.byte_offset, backing_b.ptr + SLICE_OFF, &.{@intCast(N_SLICE)}, .float32);
+        tb_slice.owner = vb_slice.owner;
+
+        try cap_arena.reset();
+        const out_t = try cap_arena.allocTensor(&.{@intCast(N_WHOLE)}, .float32);
+        var allocs = [_]qs.ext.replay.ArenaAlloc{
+            .{ .old_off = out_t.byte_offset, .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
+        };
+        var out_specs = [_]qs.Tensor{out_t};
+
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const slice_val: f32 = 73.75;
+        enc.setPipeline(pso_fill);
+        try enc.setTensor(tb_slice, 0);
+        try enc.setValue(f32, &slice_val, 1);
+        try enc.launchThreads(ticket, .{ @intCast(N_SLICE), 1, 1 }, .{ 256, 1, 1 });
+
+        enc.setPipeline(pso_copy);
+        try enc.setTensorReadOnly(tb_whole, 0);
+        try enc.setTensor(out_t, 1);
+        try enc.launchThreads(ticket, .{ @intCast(N_WHOLE), 1, 1 }, .{ 256, 1, 1 });
+
+        var sched = try graph.scheduleConcurrentGraph(&allocs, cap_arena.buf.raw, 0, true);
+        defer sched.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 2), sched.n_waves);
+        try std.testing.expect(graph.cmds.items[1].barrier_before);
+
+        _ = try graph.compactGraphArena(&out_specs, &allocs, sched.cmd_waves, cap_arena.buf.raw, &exec_arena);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        errdefer cb.release();
+        var live_enc = try cb.beginComputeConcurrent();
+        try live_enc.addHoldForBuf(vb_whole.owner.?, vb_whole.mtl_buf);
+        try live_enc.addHoldForBuf(exec_arena.buf.ownerHold().?, exec_arena.buf.raw);
+        try graph.replay(&live_enc, &.{});
+        live_enc.end();
+        _ = try cb.commitAndWait();
+
+        const got: [*]const f32 = @ptrCast(@alignCast(out_specs[0].host_ptr.?));
+        for (0..N_WHOLE) |i| {
+            const want: f32 = if (i >= SLICE_ELEM_OFF and i < SLICE_ELEM_OFF + N_SLICE) slice_val else -2.0;
+            try std.testing.expectEqual(want, got[i]);
+        }
+    }
+
+    // (c) Two raw handles bypassing `WrapCache` (`Buffer.wrapExternalNoCopy`) MUST be refused
+    // by `ReplayGraph` with `Error.UnsupportedOperation` (naming both bindings) rather than
+    // silently reading stale data across incoherent Apple Silicon GPU-VA L2 lines.
+    {
+        const raw_whole = try qs.Buffer.wrapExternalNoCopy(ctx.dev, backing.ptr, TOTAL_BYTES);
+        defer qs.Buffer.releaseRaw(ctx.dev.vt, raw_whole.mtl_buf);
+        const raw_slice = try qs.Buffer.wrapExternalNoCopy(ctx.dev, backing.ptr + SLICE_OFF, SLICE_BYTES);
+        defer qs.Buffer.releaseRaw(ctx.dev.vt, raw_slice.mtl_buf);
+        try std.testing.expect(raw_whole.mtl_buf != raw_slice.mtl_buf);
+
+        const tr_whole = try qs.Tensor.initContiguous(raw_whole.mtl_buf, raw_whole.byte_offset, backing.ptr, &.{@intCast(N_WHOLE)}, .float32);
+        const tr_slice = try qs.Tensor.initContiguous(raw_slice.mtl_buf, raw_slice.byte_offset, backing.ptr + SLICE_OFF, &.{@intCast(N_SLICE)}, .float32);
+
+        try cap_arena.reset();
+        const out_t = try cap_arena.allocTensor(&.{@intCast(N_SLICE)}, .float32);
+        var allocs = [_]qs.ext.replay.ArenaAlloc{
+            .{ .old_off = out_t.byte_offset, .size = qs.types.alignUp(@max(out_t.nbytes(), 16), qs.arena.ARENA_ALIGN) },
+        };
+
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        const fill_val: f32 = 42.5;
+        enc.setPipeline(pso_fill);
+        try enc.setTensor(tr_whole, 0);
+        try enc.setValue(f32, &fill_val, 1);
+        try enc.launchThreads(ticket, .{ @intCast(N_WHOLE), 1, 1 }, .{ 256, 1, 1 });
+
+        enc.setPipeline(pso_copy);
+        try enc.setTensorReadOnly(tr_slice, 0);
+        try enc.setTensor(out_t, 1);
+        try enc.launchThreads(ticket, .{ @intCast(N_SLICE), 1, 1 }, .{ 256, 1, 1 });
+
+        try std.testing.expectError(qs.Error.UnsupportedOperation, graph.scheduleConcurrentGraph(&allocs, cap_arena.buf.raw, 0, true));
+        const conflict = graph.last_alias_conflict orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u32, 0), conflict.a.cmd_index);
+        try std.testing.expectEqual(@as(u8, 0), conflict.a.slot);
+        try std.testing.expectEqual(@as(?*anyopaque, raw_whole.mtl_buf), conflict.a.mtl_buf);
+        try std.testing.expectEqual(@as(u32, 1), conflict.b.cmd_index);
+        try std.testing.expectEqual(@as(u8, 0), conflict.b.slot);
+        try std.testing.expectEqual(@as(?*anyopaque, raw_slice.mtl_buf), conflict.b.mtl_buf);
+
+        try std.testing.expectError(qs.Error.UnsupportedOperation, graph.scheduleConcurrentGraph(&allocs, cap_arena.buf.raw, 0, false));
+    }
+}
