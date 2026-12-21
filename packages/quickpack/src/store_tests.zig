@@ -72,7 +72,7 @@ test "store: parser refuses every non-canonical install_path" {
     defer a.free(good);
     var lf = try manifest.Lockfile.decodeForReader(a, good);
     defer lf.deinit();
-    try std.testing.expectEqual(@as(usize, 1), lf.defaultEntries().len);
+    try std.testing.expectEqual(@as(usize, 1), lf.sections.items[0].entries.items.len);
     const out = try lf.serialize(a);
     defer a.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "        install_path: .quickpack/libs/demo\n") != null);

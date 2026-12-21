@@ -288,7 +288,7 @@ libs:
 YAML
 expect_ok "B07-lock" "$p/sub" "$qpk" lock
 expect_ok "B07-install" "$p/sub" "$qpk" install
-expect_fail "B07-nested-verify" "ResolutionDrift" "$p" "$qpk" run --device "$work/spark.yaml" --endpoint cuda ci
+expect_fail "B07-nested-verify" "NoSectionForBackend" "$p" "$qpk" run --device "$work/spark.yaml" --endpoint cuda ci
 
 # ── B10 & B11: --device file travels via QPK_DEVICE + QPK_DEVICE_ID ──────────
 p="$work/b10"

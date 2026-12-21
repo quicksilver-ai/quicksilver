@@ -8,6 +8,7 @@ const smoke_msl = @import("quickgroup_common_smoke_msl");
 
 pub const metal_verify_record = @import("metal_verify_record");
 pub const validators = @import("validators.zig");
+pub const hsaco_validator = @import("hsaco_validator.zig");
 pub const backends_tsv = common_header.backends_tsv;
 
 pub const QS_KERNEL_HEADER = common_header.QS_KERNEL_HEADER;
@@ -145,6 +146,7 @@ test "quickgroup-common: assemblePortableUnits concatenates with #line and fails
 test {
     _ = backends_tsv;
     _ = validators;
+    _ = hsaco_validator;
     _ = @import("validate_cli.zig");
 }
 

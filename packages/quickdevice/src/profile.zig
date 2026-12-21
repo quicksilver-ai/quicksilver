@@ -16,27 +16,9 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 /// Single owner shared by `quickdevice` and `quickpack` (`devmatch` re-exports it).
 /// Note: `default` is accepted here because manifests use `default` as an entrypoint key;
 /// complete device profiles refuse `default` and `unknown` separately in `validateCompleteProfile`.
-pub fn isSafeEndpointName(s: []const u8) bool {
-    if (s.len == 0 or s.len > 64) return false;
-    if (s[0] == '-') return false;
-    for (s) |c| {
-        const is_lower_alpha = c >= 'a' and c <= 'z';
-        const is_digit = c >= '0' and c <= '9';
-        if (!(is_lower_alpha or is_digit or c == '_' or c == '-')) return false;
-    }
-    return true;
-}
+pub const isSafeEndpointName = @import("backend_catalog").isSafeEndpointName;
 
-/// Validates safe C symbol / environment variable identifiers (`[A-Za-z_][A-Za-z0-9_]*`, `<= 128` chars).
-/// Single owner shared by `quickdevice` and `quickpack`.
-pub fn isSafeCIdent(s: []const u8) bool {
-    if (s.len == 0 or s.len > 128) return false;
-    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
-    for (s[1..]) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
-    }
-    return true;
-}
+pub const isSafeCIdent = @import("backend_catalog").isSafeCIdent;
 
 /// Validates safe environment variable / override values: refuses NUL, CR, and LF.
 /// Single owner shared by `quickdevice` and `quickpack`.

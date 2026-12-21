@@ -91,7 +91,7 @@ qpk_for_endpoint() {
 
 snapshot() {
   qpk_for_endpoint "$endpoint" verify
-  "$qpk" notices --write
+  qpk_for_endpoint "$endpoint" notices --write
   grep -q "$name" THIRD_PARTY_NOTICES.md
   if ! "$external"; then
     grep -q "$(shasum -a 256 replacement.txt | cut -d ' ' -f1)" quickpack.lock

@@ -45,11 +45,11 @@ libs:
     path: ../libs/mit
 YAML
 "$qpk" install --endpoint metal --device apple-m4 --no-build >"$logs/install.log" 2>&1 || fail "$logs/install.log"
-"$qpk" licenses >"$logs/licenses.log" 2>&1 || fail "$logs/licenses.log"
+"$qpk" licenses --endpoint metal --device apple-m4 >"$logs/licenses.log" 2>&1 || fail "$logs/licenses.log"
 grep -Fq '[libs] mit (direct): spdx=MIT' "$logs/licenses.log" || fail "$logs/licenses.log"
 grep -Fq -- '-> OK' "$logs/licenses.log" || fail "$logs/licenses.log"
 test ! -e THIRD_PARTY_NOTICES.md
-"$qpk" licenses --write-notices >"$logs/notices.log" 2>&1 || fail "$logs/notices.log"
+"$qpk" licenses --endpoint metal --device apple-m4 --write-notices >"$logs/notices.log" 2>&1 || fail "$logs/notices.log"
 grep -Fq "wrote attribution notices to 'THIRD_PARTY_NOTICES.md'" "$logs/notices.log" || fail "$logs/notices.log"
 grep -Fq '# Third-Party Software Notices' THIRD_PARTY_NOTICES.md || fail THIRD_PARTY_NOTICES.md
 
@@ -84,7 +84,7 @@ libs:
     path: ../libs/gpl
 YAML
 rc=0
-"$qpk" licenses >"$logs/licenses.log" 2>&1 || rc=$?
+"$qpk" licenses --endpoint metal --device apple-m4 >"$logs/licenses.log" 2>&1 || rc=$?
 test "$rc" -eq 2 || fail "$logs/licenses.log"
 grep -Fq 'BLOCKED' "$logs/licenses.log" || fail "$logs/licenses.log"
 grep -Fq 'FAIL (1 package(s) blocked by license policy)' "$logs/licenses.log" || fail "$logs/licenses.log"
@@ -160,7 +160,32 @@ printf 'pub const value = 1;\n' > .quickpack/libs/gpl/lib.zig
 printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
 GPL_SHA="5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 RES_SHA="0000000000000000000000000000000000000000000000000000000000000000"
-TREE_SHA="sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+TREE_SHA=$(python3 - .quickpack/libs/gpl <<'PY'
+import hashlib, os, stat, sys
+root = sys.argv[1]
+entries = []
+for dp, dns, fns in os.walk(root):
+    dns.sort()
+    fns.sort()
+    for d in dns:
+        p = os.path.join(dp, d)
+        rel = os.path.relpath(p, root).replace(os.sep, "/")
+        entries.append((rel, "D", os.lstat(p).st_mode & 0o7757, p))
+    for f in fns:
+        p = os.path.join(dp, f)
+        rel = os.path.relpath(p, root).replace(os.sep, "/")
+        entries.append((rel, "F", os.lstat(p).st_mode & 0o7757, p))
+entries.sort(key=lambda e: e[0])
+h = hashlib.sha256()
+for rel, kind, mode, p in entries:
+    if kind == "F":
+        fh = hashlib.sha256(open(p, "rb").read()).hexdigest()
+        h.update(f"F\0{rel}\0{mode:o}\0{fh}\n".encode())
+    else:
+        h.update(f"D\0{rel}\0{mode:o}\n".encode())
+print("sha256-tree-v2:" + h.hexdigest())
+PY
+)
 cat > quickpack.yaml <<YAML
 package:
   name: locked-app
@@ -205,7 +230,7 @@ YAML
 git_fixture . add quickpack.yaml quickpack.lock LICENSE .quickpack/libs/gpl
 git_fixture . commit -qm init
 rc=0
-publish_qpk publish --apply >"$logs/locked.log" 2>&1 || rc=$?
+publish_qpk publish --apply --endpoint metal --device apple-m4 >"$logs/locked.log" 2>&1 || rc=$?
 test "$rc" -ne 0 || fail "$logs/locked.log"
 grep -Fq 'LICENSE BLOCKED' "$logs/locked.log" || fail "$logs/locked.log"
 grep -Fq "gpl" "$logs/locked.log" || fail "$logs/locked.log"

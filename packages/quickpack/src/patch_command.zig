@@ -1,18 +1,42 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const activation = @import("activation.zig");
+const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const patcher = @import("patcher.zig");
 const patchsrc = @import("patchsrc.zig");
 const fetcher = @import("fetcher.zig");
 const store = @import("store.zig");
+const target_context = @import("target_context.zig");
 const eq = std.mem.eql;
 
-fn capture(a: std.mem.Allocator, gen: *const activation.Generation, name: []const u8, target: []const u8, path: []const u8) !void {
-    var lock = try lock_reader.readFromGeneration(a, gen, lock_reader.policyFor(.patch_edit));
+fn capture(
+    a: std.mem.Allocator,
+    io: std.Io,
+    gen: *const activation.Generation,
+    m: *const manifest.Manifest,
+    target_env: declaration.EnvInput,
+    name: []const u8,
+    target: []const u8,
+    path: []const u8,
+) !void {
+    const policy = lock_reader.policyFor(.patch_edit);
+    var lock = try lock_reader.readFromGeneration(a, gen, policy);
     defer lock.deinit();
-    const entry = lock.findEntry(name) orelse return error.InstallDependencyFirst;
+    var ot = try target_context.resolveTriple(a, io, target_env, m, null, null);
+    defer ot.deinit(a);
+    const triple = ot.triple();
+    const sec = lock.sectionFor(triple) orelse {
+        std.debug.print("{s}: no lock section for {s}/{s}/{s}; run `qpk lock`\n", .{
+            policy.command,
+            triple.backend,
+            triple.os,
+            triple.arch,
+        });
+        return error.NoSectionForBackend;
+    };
+    const entry = sec.findEntry(name) orelse return error.InstallDependencyFirst;
     if (!patcher.isSafePatchTargetRel(target)) return error.InvalidPath;
     const expected_hex = try manifest.validateLockedPin(entry);
     var st = store.Store.open(a, ".", .live) catch |err| switch (err) {
@@ -68,8 +92,7 @@ fn capture(a: std.mem.Allocator, gen: *const activation.Generation, name: []cons
 pub const Op = enum { list, edit, add, remove };
 
 // Returns true only for manifest mutations. Neither the store nor upstream is edited.
-pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, m: *manifest.Manifest, op: Op, name: []const u8, target_or_path: ?[]const u8) !bool {
-    _ = io;
+pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, m: *manifest.Manifest, op: Op, name: []const u8, target_or_path: ?[]const u8, target_env: declaration.EnvInput) !bool {
     if (!manifest.isSafeName(name)) return error.InvalidArgs;
     const dep = m.findDep(name) orelse return error.UnknownDependency;
     const refs = &dep.patches;
@@ -96,7 +119,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, 
     if (remove) return error.UnknownPatch;
     try patcher.validateTargetContained(a, ".", path);
     if (edit) {
-        try capture(a, gen, name, arg_path, path);
+        try capture(a, io, gen, m, target_env, name, arg_path, path);
         std.debug.print("Edit {s}, then run qpk install {s}\n", .{ path, name });
     } else {
         var src = try patchsrc.read(a, fsopen.CWD, path);

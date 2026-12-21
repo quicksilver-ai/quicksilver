@@ -15,10 +15,10 @@ const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
 const runtime_mod = @import("runtime.zig");
-const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
 const resolution = @import("resolution.zig");
+const target_context = @import("target_context.zig");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
@@ -63,7 +63,7 @@ fn runShellCommand(
 
 /// Typed environment values resolved once at CLI startup via `qsenv` and forwarded to `runner`.
 pub const RunEnv = struct {
-    target: recipe.TargetEnv = .{},
+    target: declaration.EnvInput = .{},
     home: runtime_mod.HomeEnv = .{},
     quicksilver_lib: ?[]const u8 = null,
     build_path: ?[]const u8 = null,
@@ -86,7 +86,7 @@ const LockCheck = struct {
     manifest: *manifest.Manifest,
 };
 
-/// Runs `script_name` with a pre-classified `Declaration` and resolved target,
+/// Runs `script_name` with a pre-resolved `TargetContext`,
 /// enforcing `quickpack.lock`'s resolution fingerprint before executing any hook or script.
 pub fn runScriptWithDeclaration(
     allocator: Allocator,
@@ -96,8 +96,7 @@ pub fn runScriptWithDeclaration(
     m: *manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
-    decl: *const declaration.Declaration,
-    target: *const recipe.OwnedHostProbe,
+    tc: *const target_context.TargetContext,
 ) !u8 {
     return runScriptImpl(
         allocator,
@@ -107,8 +106,7 @@ pub fn runScriptWithDeclaration(
         m,
         script_name,
         extra_args,
-        decl,
-        target,
+        tc,
         .{ .manifest = m },
     );
 }
@@ -126,15 +124,8 @@ pub fn runScriptWithOverrides(
     explicit_endpoint: ?[]const u8,
     explicit_device: ?[]const u8,
 ) !u8 {
-    const cwd_path = try std.process.currentPathAlloc(io, allocator);
-    defer allocator.free(cwd_path);
-    var decl = try declaration.classify(allocator, .{
-        .endpoint = explicit_endpoint,
-        .device = explicit_device,
-    }, run_env.target, cwd_path);
-    defer decl.deinit(allocator);
-    var target = try recipe.resolveDeclarationWithEnvAlloc(allocator, io, &decl, run_env.home.home, m);
-    defer target.deinit(allocator);
+    var tc = try target_context.resolveTargetContext(allocator, io, run_env.target, m, explicit_endpoint, explicit_device);
+    defer tc.deinit(allocator);
     return runScriptImpl(
         allocator,
         io,
@@ -143,8 +134,7 @@ pub fn runScriptWithOverrides(
         m,
         script_name,
         extra_args,
-        &decl,
-        &target,
+        &tc,
         null,
     );
 }
@@ -157,8 +147,7 @@ fn runScriptImpl(
     m: *const manifest.Manifest,
     script_name: []const u8,
     extra_args: []const []const u8,
-    decl: *const declaration.Declaration,
-    target: *const recipe.OwnedHostProbe,
+    tc: *const target_context.TargetContext,
     lock_check: ?LockCheck,
 ) !u8 {
     const main_cmd = m.findScript(script_name) orelse return error.ScriptNotFound;
@@ -224,11 +213,12 @@ fn runScriptImpl(
     defer allocator.free(new_path);
     try env.put("PATH", new_path);
 
-    const active_endpoint = target.endpoint;
+    const triple = tc.triple();
+    const active_endpoint = triple.backend;
     try env.put(declaration.OUTPUT_ENDPOINT_VAR, active_endpoint);
 
-    // Export the user's declaration losslessly (and QPK_DEVICE_ID when a device was declared).
-    try decl.exportTo(allocator, &env, target.device_id orelse target.device);
+    // Export the user's declaration losslessly (and QPK_DEVICE_ID when a device was declared, R4).
+    try tc.decl.exportTo(allocator, &env, tc.probe.device_id orelse tc.probe.device);
 
     var output_keys: declaration.OutputKeys = .{};
     defer output_keys.deinit(allocator);
@@ -236,9 +226,9 @@ fn runScriptImpl(
     var dep_store_opt = try store.Store.openOptional(allocator, ".", .live);
     defer if (dep_store_opt) |*s| s.close();
     for (m.deps.items) |*d| {
-        // Dependencies excluded by the active endpoint or `target:` filter are not installed for it,
+        // Dependencies excluded by `endpoints:` are not installed for this backend,
         // so their env vars and entrypoints must not be exported either.
-        if (!d.matchesDevice(active_endpoint, &target.device_profile)) continue;
+        if (!d.matchesEndpoint(active_endpoint)) continue;
         const up = try toEnvIdent(allocator, d.name);
         defer allocator.free(up);
         const key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ d.kind.envPrefix(), up });
@@ -293,8 +283,7 @@ fn runScriptImpl(
             const fm = try resolution.checkFingerprint(
                 &lf,
                 lc.manifest,
-                active_endpoint,
-                &target.device_profile,
+                triple,
                 null,
                 "qpk run",
             );

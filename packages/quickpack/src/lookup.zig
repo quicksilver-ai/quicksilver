@@ -12,16 +12,21 @@
 //!   `qpk-resolution-v4` fingerprint checks to the single owner in `manifest.zig` (#822).
 
 const std = @import("std");
-const quickdevice = @import("quickdevice");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
+const target_triple = @import("target_triple.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const DepKind = manifest.DepKind;
 pub const Dir = store.Dir;
+pub const TargetTriple = manifest.TargetTriple;
+
+/// Builds a `TargetTriple` from caller-supplied `(backend, os_opt, arch_opt)`, delegating
+/// to the single host OS/arch owner in `target_triple.zig` (#953 R5).
+pub const tripleFor = target_triple.tripleFor;
 
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LOCKFILE_BYTES: usize = manifest.lock_max_bytes;
@@ -41,13 +46,15 @@ pub const LookupError = error{
     LockfileMissing,
     /// `quickpack.lock` is legacy v1/v2/v3 -> run `qpk lock && qpk install`.
     LegacyLockfile,
+    /// `quickpack.lock` was written by an earlier per-device v4 qpk -> run `qpk lock`.
+    LockFromEarlierQpk,
     /// `quickpack.lock` is unreadable, non-regular, or malformed YAML.
     LockfileMalformed,
     /// `quickpack.yaml` is missing, unreadable, non-regular, or malformed YAML.
     ManifestMalformed,
-    /// `quickpack.lock` v4 has no section matching the resolved device/backend -> run `qpk lock && qpk install`.
+    /// `quickpack.lock` v4 has no section matching the resolved `(backend, os, arch)` triple -> run `qpk lock && qpk install`.
     LockSectionMissing,
-    /// Project manifest (`quickpack.yaml`, `target:` predicates, patches, or adapters) drifted from lock -> run `qpk lock && qpk install`.
+    /// Project manifest (`quickpack.yaml`, patches, or adapters) drifted from lock -> run `qpk lock && qpk install`.
     ResolutionDrift,
     IoFailed,
     FileTooBig,
@@ -107,6 +114,7 @@ pub fn errorHint(err: anyerror) []const u8 {
         error.NotInstalled,
         error.EntrypointNotFound,
         => "run `qpk install`",
+        error.LockFromEarlierQpk => "run `qpk lock`",
         error.LockfileMissing,
         error.LegacyLockfile,
         error.LockSectionMissing,
@@ -186,9 +194,11 @@ fn readLockfileV4(a: Allocator, proj_dir: *const store.Dir) LookupError!manifest
         .command = "",
         .missing = .refuse,
         .legacy_v1 = .refuse,
+        .earlier_v4 = .refuse,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.LegacyLockfile => return error.LegacyLockfile,
+        error.LockFromEarlierQpk => return error.LockFromEarlierQpk,
         else => return error.LockfileMalformed,
     };
 }
@@ -339,23 +349,23 @@ pub fn lockProvidedBackends(
     return lf.providedBackendsUnionAlloc(a);
 }
 
-/// Validates `<project_dir>/quickpack.lock` (v4) against `<project_dir>/quickpack.yaml`,
-/// `backend`, and `profile` without mutating disk or consulting process CWD:
-/// - Refuses missing (`LockfileMissing`), legacy v1/v2/v3 (`LegacyLockfile`), and malformed
-///   (`LockfileMalformed`) lockfiles.
-/// - Selects the active section via the single owner `manifest.Lockfile.resolveActiveSection`
-///   (direct + installed transitive `target:` deps and attested features).
+/// Validates `<project_dir>/quickpack.lock` (v4) against `<project_dir>/quickpack.yaml`
+/// and `triple` (`backend/os/arch`) without mutating disk, reading `.quickpack/`, or
+/// consulting process CWD (#953):
+/// - Refuses missing (`LockfileMissing`), legacy v1/v2/v3 (`LegacyLockfile`), earlier
+///   per-device v4 (`LockFromEarlierQpk`), and malformed (`LockfileMalformed`) lockfiles.
+/// - Selects the active section via the single owner `manifest.Lockfile.sectionFor(triple)`.
 /// - Verifies the per-section `"qpk-resolution-v4"` fingerprint via `LockSection.checkFingerprintInDir`
 ///   anchored on `proj_dir.fd`.
 pub fn checkLock(
     a: Allocator,
     io: std.Io,
     project_dir: []const u8,
-    backend: []const u8,
-    profile: *const quickdevice.DeviceProfile,
+    triple: TargetTriple,
 ) LookupError!LockCheckResult {
     _ = io;
-    if (!manifest.isSafeEndpointName(backend)) return error.InvalidName;
+    if (!manifest.isSafeEndpointName(triple.backend)) return error.InvalidName;
+    if (triple.os.len == 0 or triple.arch.len == 0) return error.InvalidName;
 
     var proj_dir = try openProjectDir(a, project_dir, error.LockfileMissing);
     defer proj_dir.close();
@@ -366,11 +376,7 @@ pub fn checkLock(
     var m = (try readOptionalProjectManifest(a, &proj_dir)) orelse return error.ManifestMalformed;
     defer m.deinit();
 
-    var st_opt = store.Store.openOptional(a, project_dir, .live) catch |err| return mapStoreOpenErr(err);
-    defer if (st_opt) |*s| s.close();
-    const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
-
-    const sec = (try lf.resolveActiveSection(a, &m, st_ptr, backend, profile)) orelse return error.LockSectionMissing;
+    const sec = lf.sectionFor(triple) orelse return error.LockSectionMissing;
 
     if (sec.resolution == null) return error.ResolutionDrift;
     for (sec.entries.items) |*e| {
@@ -422,20 +428,14 @@ fn testMakeSection(
     os_str: []const u8,
     arch_str: []const u8,
     provided: []const []const u8,
-    attested: []const []const u8,
-    matched: []const struct { kind: DepKind, name: []const u8, slot: []const u8 },
     entries: []const manifest.LockEntry,
     set_resolution: bool,
 ) !manifest.LockSection {
     var sec = try manifest.LockSection.initCopy(a, "", backend, os_str, arch_str);
     errdefer sec.deinit(a);
     for (provided) |p| try sec.provided_backends.append(a, try a.dupe(u8, p));
-    for (attested) |f| try sec.attested_features.append(a, try a.dupe(u8, f));
-    for (matched) |mt| {
-        try manifest.appendUniqueMatchedTarget(a, &sec.matched_targets, mt.kind, mt.name, mt.slot);
-    }
     for (entries) |*e| try sec.entries.append(a, try e.clone(a));
-    const new_key = try manifest.formatSectionKeyAlloc(a, backend, os_str, arch_str, sec.matched_targets.items);
+    const new_key = try manifest.formatSectionKeyAlloc(a, backend, os_str, arch_str);
     a.free(sec.key);
     sec.key = new_key;
     if (set_resolution) {
@@ -484,12 +484,13 @@ test "quickpack_lookup: backendSearchDir normalizes project_dir and delegates to
     try std.testing.expectEqualStrings("relative/proj/.quickpack/backends", p3);
 }
 
-test "quickpack_lookup: errorHint maps install vs lock+install errors" {
+test "quickpack_lookup: errorHint maps install vs lock+install vs earlier-v4 errors" {
     try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.StoreMissing));
     try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.NotInstalled));
     try std.testing.expectEqualStrings("run `qpk install`", errorHint(error.EntrypointNotFound));
     try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LockfileMissing));
     try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LegacyLockfile));
+    try std.testing.expectEqualStrings("run `qpk lock`", errorHint(error.LockFromEarlierQpk));
     try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.LockSectionMissing));
     try std.testing.expectEqualStrings("run `qpk lock && qpk install`", errorHint(error.ResolutionDrift));
 }
@@ -637,14 +638,14 @@ test "quickpack_lookup: resolveEntrypoint #839 precedence, missing library, dire
     try tmp.dir.writeFile(io, .{
         .sub_path = "proj_nodefault/.quickpack/backends/metal_only/quickpack.yaml",
         .data =
-            \\package:
-            \\  name: metal_only
-            \\  version: 0.1.0
-            \\entrypoints:
-            \\  metal:
-            \\    library: lib/libm.dylib
-            \\    symbol: m_init
-            \\
+        \\package:
+        \\  name: metal_only
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  metal:
+        \\    library: lib/libm.dylib
+        \\    symbol: m_init
+        \\
         ,
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "proj_nodefault/.quickpack/backends/metal_only/lib/libm.dylib", .data = "macho" });
@@ -662,7 +663,7 @@ test "quickpack_lookup: resolveEntrypoint #839 precedence, missing library, dire
     try std.testing.expectError(error.StoreMissing, resolveEntrypoint(a, io, proj_empty, "metal_only", "metal"));
 }
 
-test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, drift, legacy, and CWD isolation" {
+test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, drift, legacy, earlier-v4, and CWD isolation" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -672,26 +673,19 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
     defer a.free(proj);
     try tmp.dir.createDirPath(io, "proj_v4/adapters");
 
+    const metal_triple = try tripleFor("metal", "macos", "arm64");
+    const cuda_triple = try tripleFor("cuda", "linux", "x86_64");
+    const rdna_triple = try tripleFor("rdna4", "linux", "x86_64");
+
+    // Total tripleFor refuses empty or "unknown" components (no host fallback).
+    try std.testing.expectError(error.UnknownTargetTriple, tripleFor("cuda", "unknown", "x86_64"));
+    try std.testing.expectError(error.UnknownTargetTriple, tripleFor("cuda", "linux", "unknown"));
+    try std.testing.expectError(error.UnknownTargetTriple, tripleFor("cuda", "", "x86_64"));
+    try std.testing.expectError(error.UnknownTargetTriple, tripleFor("", "linux", "x86_64"));
+
     // 1) Missing lockfile -> LockfileMissing.
-    var p_nax: quickdevice.DeviceProfile = .{};
-    defer p_nax.deinit(a);
-    try p_nax.setField(a, .os, .macos, .host);
-    try p_nax.setField(a, .arch, .arm64, .host);
-    try p_nax.setField(a, .vendor, .apple, .metal);
-    try p_nax.setField(a, .gpu_family, "apple10", .metal);
-    try p_nax.addFeatureWithOrigin(a, "nax_int8", .metal);
-
-    var p_m4: quickdevice.DeviceProfile = .{};
-    defer p_m4.deinit(a);
-    try p_m4.setField(a, .os, .macos, .host);
-    try p_m4.setField(a, .arch, .arm64, .host);
-    try p_m4.setField(a, .vendor, .apple, .metal);
-    try p_m4.setField(a, .gpu_family, "apple9", .metal);
-    // Declared-only nax_int8 must NEVER satisfy an attested NAX lock section.
-    try p_m4.addFeatureWithOrigin(a, "nax_int8", .declared);
-
     try std.testing.expectError(error.LockfileMissing, lockProvidedBackends(a, io, proj));
-    try std.testing.expectError(error.LockfileMissing, checkLock(a, io, proj, "metal", &p_nax));
+    try std.testing.expectError(error.LockfileMissing, checkLock(a, io, proj, metal_triple));
 
     // 2) Legacy v3 lockfile -> LegacyLockfile.
     try tmp.dir.writeFile(io, .{
@@ -699,36 +693,37 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
         .data = "version: 3\nresolution: null\npackages: {}\n",
     });
     try std.testing.expectError(error.LegacyLockfile, lockProvidedBackends(a, io, proj));
-    try std.testing.expectError(error.LegacyLockfile, checkLock(a, io, proj, "metal", &p_nax));
+    try std.testing.expectError(error.LegacyLockfile, checkLock(a, io, proj, metal_triple));
 
     // 3) Malformed Lock v4 (including forbidden legacy `license:` field per D2(a)) -> LockfileMalformed.
     try tmp.dir.writeFile(io, .{
         .sub_path = "proj_v4/quickpack.lock",
         .data =
-            \\version: 4
-            \\sections:
-            \\  metal/macos/arm64:
-            \\    backend: metal
-            \\    os: macos
-            \\    arch: arm64
-            \\    packages:
-            \\      demo:
-            \\        kind: lib
-            \\        source: path
-            \\        path: ./demo
-            \\        license: MIT
-            \\        sha256: sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-            \\        base_identity_sha256: qpk-base-inputs-v1:1111111111111111111111111111111111111111111111111111111111111111
-            \\        from:
-            \\          - from: root:app
-            \\            want: path
-            \\
+        \\version: 4
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    packages:
+        \\      demo:
+        \\        kind: lib
+        \\        source: path
+        \\        path: ./demo
+        \\        license: MIT
+        \\        sha256: sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        \\        base_identity_sha256: qpk-base-inputs-v1:1111111111111111111111111111111111111111111111111111111111111111
+        \\        from:
+        \\          - from: root:app
+        \\            want: path
+        \\
         ,
     });
     try std.testing.expectError(error.LockfileMalformed, lockProvidedBackends(a, io, proj));
-    try std.testing.expectError(error.LockfileMalformed, checkLock(a, io, proj, "metal", &p_nax));
+    try std.testing.expectError(error.LockfileMalformed, checkLock(a, io, proj, metal_triple));
 
-    // 4) Build a real multi-section Lock v4 with an adapter_recipe relative to `proj_v4` (NOT process CWD).
+    // 4) Build a real multi-section Lock v4 with an adapter_recipe relative to `proj_v4` (NOT process CWD),
+    //    with NO `.quickpack/` directory present (#953 §7 test 4).
     const adapter_yaml =
         \\schema: 1
         \\adapter:
@@ -754,9 +749,7 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
         \\  nax_kern:
         \\    source: path
         \\    path: ./vendor/nax_kern
-        \\    target:
-        \\      gpu_family: apple10
-        \\      required_features: [nax_int8]
+        \\    endpoints: [metal]
         \\
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/quickpack.yaml", .data = manifest_yaml });
@@ -780,7 +773,7 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
 
     var lf = manifest.Lockfile.init(a);
     defer lf.deinit();
-    const sec_nax = try testMakeSection(
+    const sec_metal = try testMakeSection(
         a,
         &m,
         proj_dir.fd,
@@ -788,26 +781,10 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
         "macos",
         "arm64",
         &.{ "metal", "cpu" },
-        &.{"nax_int8"},
-        &.{.{ .kind = .lib, .name = "nax_kern", .slot = nax_id }},
         &.{ e_base, e_nax },
         true,
     );
-    try lf.upsertSection(sec_nax);
-    const sec_plain = try testMakeSection(
-        a,
-        &m,
-        proj_dir.fd,
-        "metal",
-        "macos",
-        "arm64",
-        &.{"metal"},
-        &.{},
-        &.{},
-        &.{e_base},
-        true,
-    );
-    try lf.upsertSection(sec_plain);
+    try lf.upsertSection(sec_metal);
     const sec_cuda = try testMakeSection(
         a,
         &m,
@@ -816,8 +793,6 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
         "linux",
         "x86_64",
         &.{ "cuda", "cpu" },
-        &.{},
-        &.{},
         &.{e_base},
         true,
     );
@@ -835,29 +810,29 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
     try std.testing.expectEqualStrings("cuda", prov[1]);
     try std.testing.expectEqualStrings("metal", prov[2]);
 
-    // 4b) NAX Mac selects NAX section and passes fingerprint check (with adapter_recipe resolved via proj_dir.fd).
-    var res_nax = try checkLock(a, io, proj, "metal", &p_nax);
-    defer res_nax.deinit(a);
-    try std.testing.expect(std.mem.indexOf(u8, res_nax.section_key, "+libs:nax_kern@") != null);
-    try std.testing.expectEqualStrings("metal", res_nax.backend);
-    try std.testing.expectEqual(@as(usize, 2), res_nax.provided_backends.len);
+    // 4b) Metal triple selects metal/macos/arm64 without .quickpack/ and passes fingerprint check.
+    var res_metal = try checkLock(a, io, proj, metal_triple);
+    defer res_metal.deinit(a);
+    try std.testing.expectEqualStrings("metal/macos/arm64", res_metal.section_key);
+    try std.testing.expectEqualStrings("metal", res_metal.backend);
+    try std.testing.expectEqual(@as(usize, 2), res_metal.provided_backends.len);
 
-    // 4c) Non-NAX Mac (even with declared nax_int8) selects plain section, never the attested NAX section.
-    var res_m4 = try checkLock(a, io, proj, "metal", &p_m4);
-    defer res_m4.deinit(a);
-    try std.testing.expectEqualStrings("metal/macos/arm64", res_m4.section_key);
-    try std.testing.expectEqual(@as(usize, 1), res_m4.provided_backends.len);
-    try std.testing.expectEqualStrings("metal", res_m4.provided_backends[0]);
+    // 4c) CUDA triple selects cuda/linux/x86_64 without .quickpack/.
+    var res_cuda = try checkLock(a, io, proj, cuda_triple);
+    defer res_cuda.deinit(a);
+    try std.testing.expectEqualStrings("cuda/linux/x86_64", res_cuda.section_key);
+    try std.testing.expectEqualStrings("cuda", res_cuda.backend);
 
-    // 4d) Unmatched backend/OS -> LockSectionMissing.
-    try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, "rdna4", &p_m4));
+    // 4d) Unmatched triple -> LockSectionMissing.
+    try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, rdna_triple));
+    try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, try tripleFor("metal", "macos", "x86_64")));
 
     // 4e) Adapter edit (without re-locking) -> ResolutionDrift.
     try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/adapters/base.yaml", .data = adapter_yaml ++ "# drift\n" });
-    try std.testing.expectError(error.ResolutionDrift, checkLock(a, io, proj, "metal", &p_nax));
+    try std.testing.expectError(error.ResolutionDrift, checkLock(a, io, proj, metal_triple));
     try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/adapters/base.yaml", .data = adapter_yaml });
 
-    // 4f) Manifest `target:` predicate edit (without re-locking) -> ResolutionDrift.
+    // 4f) Manifest edit (without re-locking) -> ResolutionDrift.
     const drifted_manifest =
         \\package:
         \\  name: app_v4
@@ -870,13 +845,11 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
         \\  nax_kern:
         \\    source: path
         \\    path: ./vendor/nax_kern
-        \\    target:
-        \\      gpu_family: apple10
-        \\      required_features: [nax_int8]
+        \\    endpoints: [metal]
         \\
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/quickpack.yaml", .data = drifted_manifest });
-    try std.testing.expectError(error.ResolutionDrift, checkLock(a, io, proj, "metal", &p_nax));
+    try std.testing.expectError(error.ResolutionDrift, checkLock(a, io, proj, metal_triple));
     try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/quickpack.yaml", .data = manifest_yaml });
 
     // 4g) Incomplete section (`resolution: null`) -> ResolutionDrift.
@@ -891,172 +864,87 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
             "macos",
             "arm64",
             &.{"metal"},
-            &.{},
-            &.{},
             &.{e_base},
             false,
         ));
         const inc_yaml = try lf_inc.serialize(a);
         defer a.free(inc_yaml);
         try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/quickpack.lock", .data = inc_yaml });
-        try std.testing.expectError(error.ResolutionDrift, checkLock(a, io, proj, "metal", &p_m4));
+        try std.testing.expectError(error.ResolutionDrift, checkLock(a, io, proj, metal_triple));
     }
 }
 
-test "quickpack_lookup: checkLock enforces installed transitive target: dependencies" {
+test "quickpack_lookup: checkLock and lockProvidedBackends refuse earlier-v4 per-device locks with LockFromEarlierQpk" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj_trans", .{&tmp.sub_path});
+    const proj = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/proj_earlier", .{&tmp.sub_path});
     defer a.free(proj);
-    try tmp.dir.createDirPath(io, "proj_trans/.quickpack/libs/mid_pkg");
-    try tmp.dir.createDirPath(io, "proj_trans/.quickpack/libs/sub_a10");
+    try tmp.dir.createDirPath(io, "proj_earlier");
 
-    const root_yaml =
-        \\package:
-        \\  name: trans_app
-        \\  version: 0.1.0
-        \\libs:
-        \\  mid_pkg:
-        \\    source: path
-        \\    path: ./vendor/mid_pkg
+    const cases = [_][]const u8{
+        // `+` target suffix in section key
+        \\version: 4
+        \\sections:
+        \\  metal/macos/arm64+libs:nax_kern@111111111111:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    packages: {}
         \\
-    ;
-    const mid_yaml =
-        \\package:
-        \\  name: mid_pkg
-        \\  version: 0.1.0
-        \\libs:
-        \\  sub_a10:
-        \\    source: path
-        \\    path: ./vendor/sub_a10
-        \\    target:
-        \\      gpu_family: apple10
+        ,
+        // `gpu_family` field
+        \\version: 4
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    gpu_family: apple10
+        \\    packages: {}
         \\
-    ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "proj_trans/quickpack.yaml", .data = root_yaml });
-    try tmp.dir.writeFile(io, .{ .sub_path = "proj_trans/.quickpack/libs/mid_pkg/quickpack.yaml", .data = mid_yaml });
+        ,
+        // `chip` field
+        \\version: 4
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    chip: Apple M5
+        \\    packages: {}
+        \\
+        ,
+        // `attested_features` field
+        \\version: 4
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    attested_features: [nax_int8]
+        \\    packages: {}
+        \\
+        ,
+        // `matched_targets` field
+        \\version: 4
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    matched_targets: []
+        \\    packages: {}
+        \\
+        ,
+    };
 
-    var m_root = try manifest.Manifest.parseFromYaml(a, root_yaml);
-    defer m_root.deinit();
-    var m_mid = try manifest.Manifest.parseFromYaml(a, mid_yaml);
-    defer m_mid.deinit();
-
-    const mid_id = try manifest.baseIdentitySha256(a, m_root.findDepConst("mid_pkg").?);
-    defer a.free(mid_id);
-    const sub_id = try manifest.baseIdentitySha256(a, m_mid.findDepConst("sub_a10").?);
-    defer a.free(sub_id);
-
-    var e_mid = try testMakePathEntry(a, .lib, "mid_pkg", "./vendor/mid_pkg", "root:trans_app", mid_id);
-    defer e_mid.deinit(a);
-    var e_sub = try testMakePathEntry(a, .lib, "sub_a10", "./vendor/sub_a10", "mid_pkg", sub_id);
-    defer e_sub.deinit(a);
-
-    var proj_dir = try store.Dir.openPath(a, proj);
-    defer proj_dir.close();
-
-    var p_a10: quickdevice.DeviceProfile = .{};
-    defer p_a10.deinit(a);
-    try p_a10.setField(a, .os, .macos, .host);
-    try p_a10.setField(a, .arch, .arm64, .host);
-    try p_a10.setField(a, .gpu_family, "apple10", .metal);
-
-    var p_a9: quickdevice.DeviceProfile = .{};
-    defer p_a9.deinit(a);
-    try p_a9.setField(a, .os, .macos, .host);
-    try p_a9.setField(a, .arch, .arm64, .host);
-    try p_a9.setField(a, .gpu_family, "apple9", .metal);
-
-    // 1) Multi-section lockfile with both transitive-matched (apple10) and plain (apple9) sections.
-    {
-        var lf = manifest.Lockfile.init(a);
-        defer lf.deinit();
-        try lf.upsertSection(try testMakeSection(
-            a,
-            &m_root,
-            proj_dir.fd,
-            "metal",
-            "macos",
-            "arm64",
-            &.{"metal"},
-            &.{},
-            &.{.{ .kind = .lib, .name = "sub_a10", .slot = sub_id }},
-            &.{ e_mid, e_sub },
-            true,
-        ));
-        try lf.upsertSection(try testMakeSection(
-            a,
-            &m_root,
-            proj_dir.fd,
-            "metal",
-            "macos",
-            "arm64",
-            &.{"metal"},
-            &.{},
-            &.{},
-            &.{e_mid},
-            true,
-        ));
-        const y = try lf.serialize(a);
-        defer a.free(y);
-        try tmp.dir.writeFile(io, .{ .sub_path = "proj_trans/quickpack.lock", .data = y });
-
-        var r10 = try checkLock(a, io, proj, "metal", &p_a10);
-        defer r10.deinit(a);
-        try std.testing.expect(std.mem.indexOf(u8, r10.section_key, "+libs:sub_a10@") != null);
-
-        var r9 = try checkLock(a, io, proj, "metal", &p_a9);
-        defer r9.deinit(a);
-        try std.testing.expectEqualStrings("metal/macos/arm64", r9.section_key);
-    }
-
-    // 2) Lockfile with ONLY the plain section fails closed on apple10 (missing transitive target match).
-    {
-        var lf = manifest.Lockfile.init(a);
-        defer lf.deinit();
-        try lf.upsertSection(try testMakeSection(
-            a,
-            &m_root,
-            proj_dir.fd,
-            "metal",
-            "macos",
-            "arm64",
-            &.{"metal"},
-            &.{},
-            &.{},
-            &.{e_mid},
-            true,
-        ));
-        const y = try lf.serialize(a);
-        defer a.free(y);
-        try tmp.dir.writeFile(io, .{ .sub_path = "proj_trans/quickpack.lock", .data = y });
-
-        try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, "metal", &p_a10));
-    }
-
-    // 3) Lockfile with ONLY the apple10 section fails closed on apple9 (unmatched transitive target present).
-    {
-        var lf = manifest.Lockfile.init(a);
-        defer lf.deinit();
-        try lf.upsertSection(try testMakeSection(
-            a,
-            &m_root,
-            proj_dir.fd,
-            "metal",
-            "macos",
-            "arm64",
-            &.{"metal"},
-            &.{},
-            &.{.{ .kind = .lib, .name = "sub_a10", .slot = sub_id }},
-            &.{ e_mid, e_sub },
-            true,
-        ));
-        const y = try lf.serialize(a);
-        defer a.free(y);
-        try tmp.dir.writeFile(io, .{ .sub_path = "proj_trans/quickpack.lock", .data = y });
-
-        try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, "metal", &p_a9));
+    const metal_triple = try tripleFor("metal", "macos", "arm64");
+    for (cases) |lock_text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "proj_earlier/quickpack.lock", .data = lock_text });
+        try std.testing.expectError(error.LockFromEarlierQpk, lockProvidedBackends(a, io, proj));
+        try std.testing.expectError(error.LockFromEarlierQpk, checkLock(a, io, proj, metal_triple));
     }
 }

@@ -2429,3 +2429,187 @@ test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, 
     }
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "uninit.safetensors", .{ .follow_symlinks = false }));
 }
+
+test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes and releases on drop" {
+    const m = qs.mlx;
+    const gs = m.gpuStream();
+    defer m.shutdown();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Build a multi-tensor .safetensors shard with:
+    //   - `a`: 64 KiB (4 OS pages) — interior pages exist regardless of header offset
+    //   - `b`: 48 KiB (3 OS pages) — adjacent multi-page sibling in the same shard
+    //   - `c`: 128 B — small sibling sharing a boundary page with `a`/`b`
+    const a_bytes: usize = 64 * 1024;
+    const b_bytes: usize = 48 * 1024;
+    const c_bytes: usize = 128;
+
+    const a_host = try std.testing.allocator.alloc(u8, a_bytes);
+    defer std.testing.allocator.free(a_host);
+    const b_host = try std.testing.allocator.alloc(u8, b_bytes);
+    defer std.testing.allocator.free(b_host);
+    var c_host: [c_bytes]u8 = undefined;
+    for (a_host, 0..) |*v, i| v.* = @truncate((i *% 31) +% 7);
+    for (b_host, 0..) |*v, i| v.* = @truncate((i *% 17) +% 53);
+    for (&c_host, 0..) |*v, i| v.* = @truncate((i *% 13) +% 97);
+
+    const a_src = m.mlx_array_new_data(a_host.ptr, &[_]c_int{@intCast(a_bytes)}, 1, .uint8);
+    defer _ = m.mlx_array_free(a_src);
+    const b_src = m.mlx_array_new_data(b_host.ptr, &[_]c_int{@intCast(b_bytes)}, 1, .uint8);
+    defer _ = m.mlx_array_free(b_src);
+    const c_src = m.mlx_array_new_data(&c_host, &[_]c_int{@intCast(c_bytes)}, 1, .uint8);
+    defer _ = m.mlx_array_free(c_src);
+
+    const smap = m.mlx_map_string_to_array_new();
+    defer _ = m.mlx_map_string_to_array_free(smap);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(smap, "a", a_src));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(smap, "b", b_src));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(smap, "c", c_src));
+    const meta = m.mlx_map_string_to_string_new();
+    defer _ = m.mlx_map_string_to_string_free(meta);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_string_insert(meta, "format", "pt"));
+
+    const path_z = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/shard.safetensors", .{&tmp.sub_path}, 0);
+    defer std.testing.allocator.free(path_z);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(path_z.ptr, smap, meta));
+
+    // Map the saved safetensors shard read-only (`mmap(PROT_READ, MAP_PRIVATE)`) under a
+    // refcounted owner mirroring `LoadMapping` (one ref per live managed array).
+    const ShardOwner = struct {
+        sf: qs.weights.SafetensorsFile,
+        refs: std.atomic.Value(usize) = .init(1),
+        unmapped: std.atomic.Value(bool) = .init(false),
+
+        fn retain(self: *@This()) void {
+            _ = self.refs.fetchAdd(1, .monotonic);
+        }
+        fn release(self: *@This()) void {
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            self.sf.deinit(null);
+            self.unmapped.store(true, .release);
+        }
+        fn dtor(ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
+            self.release();
+        }
+    };
+
+    var owner: ShardOwner = .{
+        .sf = try qs.weights.SafetensorsFile.openHostReadOnly(std.testing.allocator, path_z),
+    };
+    defer if (!owner.unmapped.load(.acquire)) owner.sf.deinit(null);
+
+    const a_slice = owner.sf.getBytes("a") orelse return error.TestUnexpectedResult;
+    const b_slice = owner.sf.getBytes("b") orelse return error.TestUnexpectedResult;
+    const c_slice = owner.sf.getBytes("c") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(a_bytes, a_slice.len);
+    try std.testing.expectEqual(b_bytes, b_slice.len);
+    try std.testing.expectEqual(c_bytes, c_slice.len);
+
+    var active_before: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_before));
+
+    owner.retain();
+    const arr_a = m.mlx_array_new_data_managed_payload(@ptrCast(@constCast(a_slice.ptr)), &[_]c_int{@intCast(a_bytes)}, 1, .uint8, &owner, ShardOwner.dtor);
+    try std.testing.expect(arr_a.ctx != null);
+    owner.retain();
+    const arr_b = m.mlx_array_new_data_managed_payload(@ptrCast(@constCast(b_slice.ptr)), &[_]c_int{@intCast(b_bytes)}, 1, .uint8, &owner, ShardOwner.dtor);
+    try std.testing.expect(arr_b.ctx != null);
+    owner.retain();
+    const arr_c = m.mlx_array_new_data_managed_payload(@ptrCast(@constCast(c_slice.ptr)), &[_]c_int{@intCast(c_bytes)}, 1, .uint8, &owner, ShardOwner.dtor);
+    try std.testing.expect(arr_c.ctx != null);
+    // Drop loader's initial ref: 3 managed arrays now own the mapping.
+    owner.release();
+    try std.testing.expectEqual(@as(usize, 3), owner.refs.load(.acquire));
+
+    // 1. Active memory after loading all 3 safetensors arrays must equal the exact tensor byte
+    //    sum (matching stock MLX 0.33.0's active_memory accounting for loaded weights).
+    const total_bytes = a_bytes + b_bytes + c_bytes;
+    var active_loaded: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_loaded));
+    try std.testing.expectEqual(active_before + total_bytes, active_loaded);
+
+    // 2. Creating a `.view_of` slice of `arr_a` must NOT double-count active memory, and freeing
+    //    `arr_a` while the view is still alive must keep both the mapping ref and active bytes live.
+    var view_a = m.mlx_array_new();
+    const starts = [_]c_int{16};
+    const stops = [_]c_int{272};
+    const strides = [_]c_int{1};
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice(&view_a, arr_a, &starts, 1, &stops, 1, &strides, 1, gs));
+    var active_with_view: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_with_view));
+    try std.testing.expectEqual(active_loaded, active_with_view);
+
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(arr_a));
+    try std.testing.expectEqual(@as(usize, 3), owner.refs.load(.acquire));
+    var active_after_root_drop: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_after_root_drop));
+    try std.testing.expectEqual(active_loaded, active_after_root_drop);
+    try std.testing.expectEqualSlices(u8, a_host[16..272], m.mlx_array_data_uint8(view_a).?[0..256]);
+
+    // 3. Dropping the last view of `arr_a` runs `ArrayBox.dropHold`: decrements active memory by
+    //    exactly `a_bytes`, drops `owner.refs` to 2 (shard stays mapped), and leaves sibling
+    //    tensors `b` and `c` readable with identical bits on CPU + GPU.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(view_a));
+    try std.testing.expectEqual(@as(usize, 2), owner.refs.load(.acquire));
+    try std.testing.expect(!owner.unmapped.load(.acquire));
+    var active_after_a: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_after_a));
+    try std.testing.expectEqual(active_before + b_bytes + c_bytes, active_after_a);
+
+    try std.testing.expectEqualSlices(u8, b_host, m.mlx_array_data_uint8(arr_b).?[0..b_bytes]);
+    try std.testing.expectEqualSlices(u8, &c_host, m.mlx_array_data_uint8(arr_c).?[0..c_bytes]);
+
+    // Verify GPU reads of siblings `b` and `c` remain bit-exact after `a`'s interior madvise.
+    {
+        var b_copy = m.mlx_array_new();
+        defer _ = m.mlx_array_free(b_copy);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&b_copy, arr_b, gs));
+        var c_copy = m.mlx_array_new();
+        defer _ = m.mlx_array_free(c_copy);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&c_copy, arr_c, gs));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        try std.testing.expectEqualSlices(u8, b_host, m.mlx_array_data_uint8(b_copy).?[0..b_bytes]);
+        try std.testing.expectEqualSlices(u8, &c_host, m.mlx_array_data_uint8(c_copy).?[0..c_bytes]);
+    }
+
+    // 4. Drop small sibling `c`: active memory drops by `c_bytes` and `b` stays intact.
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(arr_c));
+    try std.testing.expectEqual(@as(usize, 1), owner.refs.load(.acquire));
+    var active_after_c: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_after_c));
+    try std.testing.expectEqual(active_before + b_bytes, active_after_c);
+    try std.testing.expectEqualSlices(u8, b_host, m.mlx_array_data_uint8(arr_b).?[0..b_bytes]);
+
+    // 5. Free `arr_b` while a GPU copy from `arr_b` is in flight: active memory and mapping ref
+    //    drop cleanly on completion and `b_inflight` gets bit-exact bytes.
+    var b_inflight = m.mlx_array_new();
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_copy(&b_inflight, arr_b, gs));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(arr_b));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+    try std.testing.expectEqual(@as(usize, 0), owner.refs.load(.acquire));
+    try std.testing.expect(owner.unmapped.load(.acquire));
+    try std.testing.expectEqualSlices(u8, b_host, m.mlx_array_data_uint8(b_inflight).?[0..b_bytes]);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(b_inflight));
+    var active_after_all: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_after_all));
+    try std.testing.expectEqual(active_before, active_after_all);
+
+    // 6. Borrowed `.managed_payload` (`dtor == null`): counts active memory on create/free
+    //    and leaves caller buffer untouched.
+    const borrowed = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), 32768);
+    defer std.testing.allocator.free(borrowed);
+    for (borrowed, 0..) |*v, i| v.* = @truncate(i ^ 0x5A);
+    const borrow_arr = m.mlx_array_new_data_managed_payload(borrowed.ptr, &[_]c_int{32768}, 1, .uint8, null, null);
+    try std.testing.expect(borrow_arr.ctx != null);
+    var active_borrowed: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_borrowed));
+    try std.testing.expectEqual(active_before + 32768, active_borrowed);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_free(borrow_arr));
+    var active_post_borrow: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_active_memory(&active_post_borrow));
+    try std.testing.expectEqual(active_before, active_post_borrow);
+    for (borrowed, 0..) |v, i| try std.testing.expectEqual(@as(u8, @truncate(i ^ 0x5A)), v);
+}
