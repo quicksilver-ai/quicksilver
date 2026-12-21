@@ -31,10 +31,16 @@ test "quickgroup-nax: all 65 static NAX entries, manifests, templates, and host 
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_sdpa.metal\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_nax.BACKENDS_MANIFEST, "kernels/qs_mlx_nax_qmm.metal\tmetal\tprecise") != null);
 
-    // Host modules embed the exact single-owner bytes from quickgroup-nax.
+    // Host modules embed the exact single-owner bytes from quickgroup-nax / metal_units.
     try std.testing.expectEqualStrings(kg_nax.NAX_OPS_MSL, qs.ops.NAX_OPS_MSL);
-    try std.testing.expectEqualStrings(kg_nax.GEMM_COMMON_MSL, qs.mlx_nax_gemm.SOURCE);
     try std.testing.expectEqualStrings(kg_nax.GEMM_THIN_MSL, qs.mlx_nax_gemm.THIN_SOURCE);
+    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_gemm_splitk).source, qs.mlx_nax_gemm.SPLITK_SOURCE);
+    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_gemm_fused).source, qs.mlx_nax_gemm.FUSED_SOURCE);
+    try std.testing.expectEqualStrings(qs.metal_units.get(.qs_mlx_nax_splitk_accum).source, qs.mlx_nax_gemm.SPLITK_ACCUM_SOURCE);
+    try std.testing.expect(std.mem.startsWith(u8, qs.mlx_nax_gemm.SPLITK_SOURCE, kg_nax.GEMM_COMMON_MSL));
+    try std.testing.expect(std.mem.indexOf(u8, qs.mlx_nax_gemm.SPLITK_SOURCE, kg_nax.GEMM_SPLITK_MSL) != null);
+    try std.testing.expect(std.mem.startsWith(u8, qs.mlx_nax_gemm.FUSED_SOURCE, kg_nax.GEMM_COMMON_MSL));
+    try std.testing.expect(std.mem.indexOf(u8, qs.mlx_nax_gemm.FUSED_SOURCE, kg_nax.GEMM_FUSED_MSL) != null);
     try std.testing.expectEqualStrings(kg_nax.SDPA_MSL, qs.mlx_nax_sdpa.SOURCE);
     try std.testing.expectEqualStrings(kg_nax.QMM_MSL, qs.mlx_nax_qmm.SOURCE);
 
