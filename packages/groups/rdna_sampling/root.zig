@@ -56,118 +56,17 @@ comptime {
     if (@offsetOf(QsaSampTopkKernarg, "batch_size") != 0x14) @compileError("batch_size offset mismatch");
 }
 
-/// Declared binary contract for `k_qsa_samp_topk` on `gfx1151`.
-pub const QSA_SAMP_TOPK_GFX1151_CONTRACT: hsaco.AsmKernelContract = .{
-    .rel_path = "kernels/gfx1151/qsa_samp_topk.s",
-    .chip = "gfx1151",
-    .entry = "k_qsa_samp_topk",
-    .lds_bytes = 17920,
-    .kernarg_bytes = @sizeOf(QsaSampTopkKernarg),
-    .vgpr_count = 80,
-    .wave_size = 32,
-    .fp_mode = .{
-        .round_mode_32 = 0,
-        .round_mode_16_64 = 0,
-        .denorm_mode_32 = 3,
-        .denorm_mode_16_64 = 3,
-        .ieee_mode = false,
-        .dx10_clamp = false,
-    },
-};
+/// Hardware binary contract for `k_qsa_samp_topk` on `gfx1151`, derived at comptime from
+/// the single-owner `asm_contracts.tsv` through `common.hsaco_validator.lookupAsmContractComptime`.
+pub const QSA_SAMP_TOPK_GFX1151_CONTRACT: hsaco.AsmKernelContract =
+    hsaco.lookupAsmContractComptime(ASM_CONTRACTS_MANIFEST, "kernels/gfx1151/qsa_samp_topk.s");
 
-pub const PROVENANCE_HEADER = "local_path\tsource_repo\tcommit_sha\tsource_path\tlicense\tsha256";
-
-pub const ProvenanceBlob = struct {
-    local_path: []const u8,
-    bytes: []const u8,
-};
-
-pub const ProvenancePin = struct {
-    source_repo: []const u8,
-    commit_sha: []const u8,
-};
-
-pub const ProvenanceError = error{
-    MalformedProvenance,
-    DuplicateProvenanceRow,
-    UnknownProvenancePin,
-    ProvenanceSha256Mismatch,
-    UnprovenancedAssemblyFile,
-    OrphanProvenanceRow,
-};
-
-/// Verify `PROVENANCE.tsv` pins every embedded assembly blob 1-to-1 with an exact
-/// lowercase SHA-256 digest and an approved `(source_repo, commit_sha)` pin.
-pub fn verifyProvenanceTsv(
-    blobs: []const ProvenanceBlob,
-    allowed_pins: []const ProvenancePin,
-    tsv_bytes: []const u8,
-) ProvenanceError!void {
-    if (blobs.len > 256) return ProvenanceError.MalformedProvenance;
-    var matched: [256]bool = @splat(false);
-    var saw_header = false;
-    var row_count: usize = 0;
-
-    var lines = std.mem.splitScalar(u8, tsv_bytes, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        if (!saw_header) {
-            if (!std.mem.eql(u8, line, PROVENANCE_HEADER)) return ProvenanceError.MalformedProvenance;
-            saw_header = true;
-            continue;
-        }
-        var cols = std.mem.splitScalar(u8, line, '\t');
-        const local_path = cols.next() orelse return ProvenanceError.MalformedProvenance;
-        const source_repo = cols.next() orelse return ProvenanceError.MalformedProvenance;
-        const commit_sha = cols.next() orelse return ProvenanceError.MalformedProvenance;
-        const source_path = cols.next() orelse return ProvenanceError.MalformedProvenance;
-        const license = cols.next() orelse return ProvenanceError.MalformedProvenance;
-        const sha_hex = cols.next() orelse return ProvenanceError.MalformedProvenance;
-        if (cols.next() != null) return ProvenanceError.MalformedProvenance;
-        if (local_path.len == 0 or source_repo.len == 0 or commit_sha.len != 40 or
-            source_path.len == 0 or sha_hex.len != 64 or license.len == 0)
-        {
-            return ProvenanceError.MalformedProvenance;
-        }
-        for (sha_hex) |ch| {
-            const is_lower_hex = (ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f');
-            if (!is_lower_hex) return ProvenanceError.MalformedProvenance;
-        }
-
-        var pin_ok = false;
-        for (allowed_pins) |pin| {
-            if (std.mem.eql(u8, pin.source_repo, source_repo) and
-                std.mem.eql(u8, pin.commit_sha, commit_sha))
-            {
-                pin_ok = true;
-                break;
-            }
-        }
-        if (!pin_ok) return ProvenanceError.UnknownProvenancePin;
-
-        var blob_idx: ?usize = null;
-        for (blobs, 0..) |b, i| {
-            if (std.mem.eql(u8, b.local_path, local_path)) {
-                blob_idx = i;
-                break;
-            }
-        }
-        const bi = blob_idx orelse return ProvenanceError.OrphanProvenanceRow;
-        if (matched[bi]) return ProvenanceError.DuplicateProvenanceRow;
-
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(blobs[bi].bytes, &digest, .{});
-        const actual_hex = std.fmt.bytesToHex(digest, .lower);
-        if (!std.mem.eql(u8, &actual_hex, sha_hex)) return ProvenanceError.ProvenanceSha256Mismatch;
-
-        matched[bi] = true;
-        row_count += 1;
+comptime {
+    if (QSA_SAMP_TOPK_GFX1151_CONTRACT.kernarg_bytes != @sizeOf(QsaSampTopkKernarg)) {
+        @compileError("asm_contracts.tsv kernarg_bytes disagrees with QsaSampTopkKernarg");
     }
-
-    if (!saw_header or row_count == 0) return ProvenanceError.MalformedProvenance;
-    for (0..blobs.len) |i| {
-        if (!matched[i]) return ProvenanceError.UnprovenancedAssemblyFile;
+    if (!QSA_SAMP_TOPK_GFX1151_CONTRACT.fp_mode.isPreciseCompatible()) {
+        @compileError("asm_contracts.tsv fp_mode is not precise-compatible");
     }
 }
 
@@ -398,43 +297,55 @@ test "rdna_sampling: manifest, backends.tsv, asm_contracts.tsv, and PROVENANCE.t
     try std.testing.expect(QSA_SAMP_TOPK_GFX1151_CONTRACT.fp_mode.eql(c_rows[0].fp_mode));
     try std.testing.expect(c_rows[0].fp_mode.isPreciseCompatible());
 
-    // PROVENANCE.tsv SHA-256 verification (positive + red-first tampered blob, bad pin, orphan, missing mutants).
-    const blobs = [_]ProvenanceBlob{
+    // PROVENANCE.tsv SHA-256 verification via the single owner in `common.hsaco_validator`
+    // (positive + red-first tampered byte, appended byte, wrong pin, unlisted file, orphan row mutants).
+    const blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/qsa_samp_topk.s", .bytes = QSA_SAMP_TOPK_GFX1151_ASM },
     };
-    const pins = [_]ProvenancePin{
+    const pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = PIN_PLASM_PR104 },
     };
-    try verifyProvenanceTsv(&blobs, &pins, PROVENANCE_MANIFEST);
+    try hsaco.verifyProvenanceTsv(&blobs, &pins, PROVENANCE_MANIFEST);
 
     var mutated = try a.dupe(u8, QSA_SAMP_TOPK_GFX1151_ASM);
     defer a.free(mutated);
     mutated[0] ^= 0x01;
-    const bad_blobs = [_]ProvenanceBlob{
+    const bad_blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/qsa_samp_topk.s", .bytes = mutated },
     };
     try std.testing.expectError(
-        ProvenanceError.ProvenanceSha256Mismatch,
-        verifyProvenanceTsv(&bad_blobs, &pins, PROVENANCE_MANIFEST),
+        hsaco.ProvenanceError.ProvenanceSha256Mismatch,
+        hsaco.verifyProvenanceTsv(&bad_blobs, &pins, PROVENANCE_MANIFEST),
     );
-    const bad_pins = [_]ProvenancePin{
+    var appended = try a.alloc(u8, QSA_SAMP_TOPK_GFX1151_ASM.len + 1);
+    defer a.free(appended);
+    @memcpy(appended[0..QSA_SAMP_TOPK_GFX1151_ASM.len], QSA_SAMP_TOPK_GFX1151_ASM);
+    appended[QSA_SAMP_TOPK_GFX1151_ASM.len] = '\n';
+    const appended_blobs = [_]hsaco.ProvenanceBlob{
+        .{ .local_path = "kernels/gfx1151/qsa_samp_topk.s", .bytes = appended },
+    };
+    try std.testing.expectError(
+        hsaco.ProvenanceError.ProvenanceSha256Mismatch,
+        hsaco.verifyProvenanceTsv(&appended_blobs, &pins, PROVENANCE_MANIFEST),
+    );
+    const bad_pins = [_]hsaco.ProvenancePin{
         .{ .source_repo = "ROCm/plasm", .commit_sha = "0000000000000000000000000000000000000000" },
     };
     try std.testing.expectError(
-        ProvenanceError.UnknownProvenancePin,
-        verifyProvenanceTsv(&blobs, &bad_pins, PROVENANCE_MANIFEST),
+        hsaco.ProvenanceError.UnknownProvenancePin,
+        hsaco.verifyProvenanceTsv(&blobs, &bad_pins, PROVENANCE_MANIFEST),
     );
-    const extra_blobs = [_]ProvenanceBlob{
+    const extra_blobs = [_]hsaco.ProvenanceBlob{
         .{ .local_path = "kernels/gfx1151/qsa_samp_topk.s", .bytes = QSA_SAMP_TOPK_GFX1151_ASM },
         .{ .local_path = "kernels/gfx1151/unlisted.s", .bytes = "s_endpgm\n" },
     };
     try std.testing.expectError(
-        ProvenanceError.UnprovenancedAssemblyFile,
-        verifyProvenanceTsv(&extra_blobs, &pins, PROVENANCE_MANIFEST),
+        hsaco.ProvenanceError.UnprovenancedAssemblyFile,
+        hsaco.verifyProvenanceTsv(&extra_blobs, &pins, PROVENANCE_MANIFEST),
     );
     try std.testing.expectError(
-        ProvenanceError.OrphanProvenanceRow,
-        verifyProvenanceTsv(&.{}, &pins, PROVENANCE_MANIFEST),
+        hsaco.ProvenanceError.OrphanProvenanceRow,
+        hsaco.verifyProvenanceTsv(&.{}, &pins, PROVENANCE_MANIFEST),
     );
 }
 

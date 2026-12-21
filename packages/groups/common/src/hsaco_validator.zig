@@ -293,6 +293,146 @@ pub fn lookupAsmContract(
     return HsacoError.ContractNotFound;
 }
 
+/// Comptime single-owner lookup into an embedded `asm_contracts.tsv`, sharing `ASM_CONTRACTS_HEADER`
+/// and `parseAsmContractRow` with runtime callers so Zig modules derive their contract directly from
+/// `asm_contracts.tsv` without repeating any field literals.
+pub fn lookupAsmContractComptime(
+    comptime tsv_bytes: []const u8,
+    comptime target_rel_path: []const u8,
+) AsmKernelContract {
+    @setEvalBranchQuota(100_000);
+    comptime {
+        var seen: [256][]const u8 = undefined;
+        var seen_count: usize = 0;
+        var found: ?AsmKernelContract = null;
+        var saw_header = false;
+        var lines = std.mem.splitScalar(u8, tsv_bytes, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            if (!saw_header) {
+                if (!std.mem.eql(u8, line, ASM_CONTRACTS_HEADER)) {
+                    @compileError("asm_contracts.tsv header mismatch");
+                }
+                saw_header = true;
+                continue;
+            }
+            const row = parseAsmContractRow(line) catch |err| {
+                @compileError("malformed asm_contracts.tsv row: " ++ @errorName(err));
+            };
+            for (seen[0..seen_count]) |prev| {
+                if (std.mem.eql(u8, prev, row.rel_path)) {
+                    @compileError("duplicate rel_path in asm_contracts.tsv");
+                }
+            }
+            seen[seen_count] = row.rel_path;
+            seen_count += 1;
+            if (std.mem.eql(u8, row.rel_path, target_rel_path)) {
+                found = row;
+            }
+        }
+        if (!saw_header or seen_count == 0) @compileError("empty or headerless asm_contracts.tsv");
+        return found orelse @compileError("target rel_path not found in asm_contracts.tsv: " ++ target_rel_path);
+    }
+}
+
+pub const PROVENANCE_HEADER = "local_path\tsource_repo\tcommit_sha\tsource_path\tlicense\tsha256";
+
+pub const ProvenanceBlob = struct {
+    local_path: []const u8,
+    bytes: []const u8,
+};
+
+pub const ProvenancePin = struct {
+    source_repo: []const u8,
+    commit_sha: []const u8,
+};
+
+pub const ProvenanceError = error{
+    MalformedProvenance,
+    DuplicateProvenanceRow,
+    UnknownProvenancePin,
+    ProvenanceSha256Mismatch,
+    UnprovenancedAssemblyFile,
+    OrphanProvenanceRow,
+};
+
+/// Single-owner `PROVENANCE.tsv` verifier for RDNA assembly kernel groups: verifies that
+/// `tsv_bytes` pins every embedded assembly blob 1-to-1 with an exact lowercase SHA-256
+/// digest and an approved `(source_repo, commit_sha)` pin.
+pub fn verifyProvenanceTsv(
+    blobs: []const ProvenanceBlob,
+    allowed_pins: []const ProvenancePin,
+    tsv_bytes: []const u8,
+) ProvenanceError!void {
+    if (blobs.len > 256) return ProvenanceError.MalformedProvenance;
+    var matched: [256]bool = @splat(false);
+    var saw_header = false;
+    var row_count: usize = 0;
+
+    var lines = std.mem.splitScalar(u8, tsv_bytes, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (!saw_header) {
+            if (!std.mem.eql(u8, line, PROVENANCE_HEADER)) return ProvenanceError.MalformedProvenance;
+            saw_header = true;
+            continue;
+        }
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const local_path = cols.next() orelse return ProvenanceError.MalformedProvenance;
+        const source_repo = cols.next() orelse return ProvenanceError.MalformedProvenance;
+        const commit_sha = cols.next() orelse return ProvenanceError.MalformedProvenance;
+        const source_path = cols.next() orelse return ProvenanceError.MalformedProvenance;
+        const license = cols.next() orelse return ProvenanceError.MalformedProvenance;
+        const sha_hex = cols.next() orelse return ProvenanceError.MalformedProvenance;
+        if (cols.next() != null) return ProvenanceError.MalformedProvenance;
+        if (local_path.len == 0 or source_repo.len == 0 or commit_sha.len != 40 or
+            source_path.len == 0 or license.len == 0 or sha_hex.len != 64)
+        {
+            return ProvenanceError.MalformedProvenance;
+        }
+        for (sha_hex) |ch| {
+            const is_lower_hex = (ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f');
+            if (!is_lower_hex) return ProvenanceError.MalformedProvenance;
+        }
+
+        var pin_ok = false;
+        for (allowed_pins) |pin| {
+            if (std.mem.eql(u8, pin.source_repo, source_repo) and
+                std.mem.eql(u8, pin.commit_sha, commit_sha))
+            {
+                pin_ok = true;
+                break;
+            }
+        }
+        if (!pin_ok) return ProvenanceError.UnknownProvenancePin;
+
+        var blob_idx: ?usize = null;
+        for (blobs, 0..) |b, i| {
+            if (std.mem.eql(u8, b.local_path, local_path)) {
+                blob_idx = i;
+                break;
+            }
+        }
+        const bi = blob_idx orelse return ProvenanceError.OrphanProvenanceRow;
+        if (matched[bi]) return ProvenanceError.DuplicateProvenanceRow;
+
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(blobs[bi].bytes, &digest, .{});
+        const actual_hex = std.fmt.bytesToHex(digest, .lower);
+        if (!std.mem.eql(u8, &actual_hex, sha_hex)) return ProvenanceError.ProvenanceSha256Mismatch;
+
+        matched[bi] = true;
+        row_count += 1;
+    }
+
+    if (!saw_header or row_count == 0) return ProvenanceError.MalformedProvenance;
+    for (0..blobs.len) |i| {
+        if (!matched[i]) return ProvenanceError.UnprovenancedAssemblyFile;
+    }
+}
+
 /// Decode a 64-byte `amdhsa_kernel_descriptor_t` (AMDGPU HSA Code Object v3/v4/v5/v6 layout).
 pub fn decodeKernelDescriptor(chip: []const u8, bytes: *const [KERNEL_DESCRIPTOR_BYTES]u8) HsacoError!DecodedKernelDescriptor {
     const group_seg = std.mem.readInt(u32, bytes[0x00..0x04], .little);
