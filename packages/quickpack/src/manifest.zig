@@ -1512,7 +1512,7 @@ fn parseDepFromMap(
     }
     if (entries.get("target")) |t_val| {
         const t_map = t_val.asMap("target", null) catch return error.InvalidTarget;
-        var parsed_target = devmatch.parseTargetMap(a, t_map, false, null) catch |err| switch (err) {
+        var parsed_target = devmatch.parseTargetMap(a, t_map) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 std.debug.print("qpk: dependency '{s}' has invalid target: ({s})\n", .{ name, @errorName(err) });
@@ -1672,6 +1672,7 @@ pub const metal_backend_files = [_][]const u8{
     "packages/qsyaml",
     "packages/quickdevice",
     "packages/quickformats",
+    "packages/quickterm",
     "scripts/build_graph_audit.zig",
     "scripts/qs_aot.zig",
     "scripts/ci/fetch-pinned.sh",

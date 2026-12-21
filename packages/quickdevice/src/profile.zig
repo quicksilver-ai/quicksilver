@@ -227,12 +227,35 @@ pub const Provenance = struct {
     os_version: Origin = .missing,
 };
 
-/// Enum of the 18 scalar fields owned by `Provenance` (in `Provenance` declaration order).
+/// Enum of the 19 scalar fields owned by `Provenance` (in `Provenance` declaration order).
 pub const ScalarField = std.meta.FieldEnum(Provenance);
 
 /// Field value type for a scalar field `f` in `DeviceProfile`.
 pub fn ScalarFieldType(comptime f: ScalarField) type {
     return @FieldType(DeviceProfile, @tagName(f));
+}
+
+/// Single-owner identity-group classification over every `ScalarField` (#826 S1c).
+/// Exhaustive switch (no `else`) so adding a new scalar field to `Provenance` forces an
+/// explicit compile-time decision on whether it travels with the device-identity group.
+pub fn isIdentityField(comptime f: ScalarField) bool {
+    return switch (f) {
+        .name, .device_id, .vendor, .chip, .gpu_family => true,
+        .runtime_abi,
+        .arch,
+        .os,
+        .gpu_cores,
+        .cpu_cores,
+        .vram_gb,
+        .unified_memory,
+        .memory_bandwidth_gbs,
+        .shared_mem_kb,
+        .slc_exclusive_bytes,
+        .max_threads_per_group,
+        .driver_version,
+        .os_version,
+        => false,
+    };
 }
 
 /// Single string-unset rule shared by `quickdevice`, `devmatch`, and `quickpack`:

@@ -22,6 +22,7 @@ pub const QdObservation = extern struct {
     recommended_working_set_size: u64 = 0,
     max_threadgroup_memory_length: u32 = 0,
     max_threads_per_threadgroup: u32 = 0,
+    gpu_cores: u32 = 0,
     os_major: u32 = 0,
     os_minor: u32 = 0,
     os_patch: u32 = 0,
@@ -37,6 +38,7 @@ pub const QdObservation = extern struct {
     os_at_least_macos_26_2: u8 = 0,
     os_at_least_macos_27: u8 = 0,
     _pad0: u8 = 0,
+    _pad1: u32 = 0,
 
     pub fn nameSlice(self: *const QdObservation) []const u8 {
         return std.mem.sliceTo(&self.name, 0);
@@ -147,6 +149,7 @@ comptime {
         @offsetOf(ZigT, "recommended_working_set_size") != @offsetOf(CT, "recommended_working_set_size") or
         @offsetOf(ZigT, "max_threadgroup_memory_length") != @offsetOf(CT, "max_threadgroup_memory_length") or
         @offsetOf(ZigT, "max_threads_per_threadgroup") != @offsetOf(CT, "max_threads_per_threadgroup") or
+        @offsetOf(ZigT, "gpu_cores") != @offsetOf(CT, "gpu_cores") or
         @offsetOf(ZigT, "os_major") != @offsetOf(CT, "os_major") or
         @offsetOf(ZigT, "os_minor") != @offsetOf(CT, "os_minor") or
         @offsetOf(ZigT, "os_patch") != @offsetOf(CT, "os_patch") or
@@ -161,7 +164,8 @@ comptime {
         @offsetOf(ZigT, "os_at_least_macos_26") != @offsetOf(CT, "os_at_least_macos_26") or
         @offsetOf(ZigT, "os_at_least_macos_26_2") != @offsetOf(CT, "os_at_least_macos_26_2") or
         @offsetOf(ZigT, "os_at_least_macos_27") != @offsetOf(CT, "os_at_least_macos_27") or
-        @offsetOf(ZigT, "_pad0") != @offsetOf(CT, "_pad0"))
+        @offsetOf(ZigT, "_pad0") != @offsetOf(CT, "_pad0") or
+        @offsetOf(ZigT, "_pad1") != @offsetOf(CT, "_pad1"))
     {
         @compileError("QdObservation field offset mismatch with qd_observe.h");
     }

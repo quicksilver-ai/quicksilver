@@ -5,7 +5,9 @@
 // - Strictly lazy: never runs at library load time.
 // - Compiled with `-include qs_no_env.h` (no `NSProcessInfo` / `getenv`), WITHOUT `qs_no_observe.h`.
 
+#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 
 #include "qd_observe.h"
@@ -13,6 +15,39 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
+
+static uint32_t read_gpu_core_count_matching(CFMutableDictionaryRef match) {
+    if (match == NULL) return 0;
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) {
+        return 0;
+    }
+    uint32_t cores = 0;
+    io_object_t entry = IOIteratorNext(iter);
+    while (entry != 0) {
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(
+            entry, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        if (prop != NULL) {
+            if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+                int64_t v = 0;
+                if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &v) && v > 0 && v <= 0xFFFFFFFFLL) {
+                    cores = (uint32_t)v;
+                }
+            }
+            CFRelease(prop);
+        }
+        IOObjectRelease(entry);
+        if (cores > 0) break;
+        entry = IOIteratorNext(iter);
+    }
+    IOObjectRelease(iter);
+    return cores;
+}
+
+static uint32_t read_gpu_core_count(uint64_t registry_id) {
+    if (registry_id == 0u) return 0u;
+    return read_gpu_core_count_matching(IORegistryEntryIDMatching(registry_id));
+}
 
 static int parse_u32_component(const char** p, uint32_t* out_val) {
     const char* s = *p;
@@ -93,6 +128,7 @@ QD_OBSERVE_HIDDEN int qd_observe_device(void* dev, QdObservation* out_obs) {
             }
         }
         out_obs->registry_id = (uint64_t)d.registryID;
+        out_obs->gpu_cores = read_gpu_core_count(out_obs->registry_id);
         out_obs->max_buffer_length = (uint64_t)d.maxBufferLength;
         out_obs->recommended_working_set_size = (uint64_t)d.recommendedMaxWorkingSetSize;
         out_obs->max_threadgroup_memory_length = (uint32_t)d.maxThreadgroupMemoryLength;

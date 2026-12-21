@@ -5311,3 +5311,78 @@ test "ast.collectNameTokens (#962): checkAllAllocationFailures has no leak acros
         try std.testing.checkAllAllocationFailures(a, Scenario.run, .{&tree});
     }
 }
+
+test "live rows QD-RECIPE-1 and QD-RECIPE-2 (#826): single recipe YAML parser owner in recipes.zig" {
+    const a = std.testing.allocator;
+    const qd_r1 = findLiveRow("QD-RECIPE-1") orelse return error.MissingRow;
+    const qd_r2 = findLiveRow("QD-RECIPE-2") orelse return error.MissingRow;
+
+    // QD-RECIPE-1: refuses recipe/target parser helpers outside recipes.zig/devmatch.zig
+    // (including inside c_abi.zig:implMatchYaml for anything other than parseMatchYamlBuffer).
+    {
+        const single = [_]zc.Row{qd_r1};
+        const cases = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "packages/quickdevice/src/c_abi.zig", .src = "fn implMatchYaml(a: anytype, s: []const u8) !void { _ = try matcher.parseTargetSpecFromYaml(a, s); }\n" },
+            .{ .path = "packages/quickdevice/src/c_abi.zig", .src = "fn implMatchYaml(a: anytype, s: []const u8) !void { _ = try devmatch.parseTargetYaml(a, s); }\n" },
+            .{ .path = "packages/quickdevice/src/matcher.zig", .src = "pub fn parseTargetSpecFromYaml(a: anytype, s: []const u8) !void { _ = a; _ = s; }\n" },
+            .{ .path = "packages/quickserve/src/recipes.zig", .src = "pub fn bad(a: anytype, s: []const u8) !void { _ = try devmatch.parseTargetMap(a, s); }\n" },
+            .{ .path = "src/server.zig", .src = "pub fn bad(a: anytype, s: []const u8) !void { _ = try recipes.parseSchema2RecipeBytes(a, s, null, 0, null); }\n" },
+        };
+        for (cases) |tc| {
+            var r_bad = try zc.checkSource(a, tc.path, tc.src, &single, NO_ALLOW);
+            defer r_bad.deinit(a);
+            try std.testing.expect(hasFindingId(&r_bad, "QD-RECIPE-1"));
+        }
+
+        // Allowed: c_abi.zig:implMatchYaml calling recipes_mod.parseMatchYamlBuffer once.
+        var r_cabi_ok = try zc.checkSource(
+            a,
+            "packages/quickdevice/src/c_abi.zig",
+            "fn implMatchYaml(a: anytype, s: []const u8) !void { _ = try recipes_mod.parseMatchYamlBuffer(a, s); }\n",
+            &single,
+            NO_ALLOW,
+        );
+        defer r_cabi_ok.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_cabi_ok, "QD-RECIPE-1"));
+
+        // Allowed: packages/quickdevice/src/recipes.zig owner.
+        var r_own = try zc.checkSource(
+            a,
+            "packages/quickdevice/src/recipes.zig",
+            "pub fn ok(a: anytype, m: anytype) !void { _ = try devmatch.parseTargetMap(a, m); }\n",
+            &single,
+            NO_ALLOW,
+        );
+        defer r_own.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_own, "QD-RECIPE-1"));
+    }
+
+    // QD-RECIPE-2: refuses planting a brand-new YAML recipe parser (reading `recipe` / `recipe:` /
+    // `recipe.schema` / `recipe.extends` / `recipe.name`) anywhere outside recipes.zig.
+    {
+        const single = [_]zc.Row{qd_r2};
+        const bad_sources = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "packages/quickserve/src/rogue_recipe.zig", .src = "pub fn parse(root: anytype) bool { return root.get(\"recipe\") != null; }\n" },
+            .{ .path = "packages/quickdevice/src/c_abi.zig", .src = "pub fn scan(raw: []const u8) bool { return std.mem.indexOf(u8, raw, \"recipe:\") != null; }\n" },
+            .{ .path = "src/rogue_recipe.zig", .src = "pub fn check(v: anytype) !i64 { return v.asInt(i64, \"recipe.schema\", null); }\n" },
+            .{ .path = "packages/quickpack/src/rogue.zig", .src = "pub fn ext(v: anytype) ![]const u8 { return v.asString(\"recipe.extends\", null); }\n" },
+            .{ .path = "packages/quickdevice/src/matcher.zig", .src = "pub fn nm(v: anytype) ![]const u8 { return v.asString(\"recipe.name\", null); }\n" },
+        };
+        for (bad_sources) |tc| {
+            var r_bad = try zc.checkSource(a, tc.path, tc.src, &single, NO_ALLOW);
+            defer r_bad.deinit(a);
+            try std.testing.expect(hasFindingId(&r_bad, "QD-RECIPE-2"));
+        }
+
+        // Allowed inside owner packages/quickdevice/src/recipes.zig.
+        var r_own = try zc.checkSource(
+            a,
+            "packages/quickdevice/src/recipes.zig",
+            "pub fn ok(root: anytype) bool { return root.get(\"recipe\") != null; }\n",
+            &single,
+            NO_ALLOW,
+        );
+        defer r_own.deinit(a);
+        try std.testing.expect(!hasFindingId(&r_own, "QD-RECIPE-2"));
+    }
+}

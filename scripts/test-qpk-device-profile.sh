@@ -54,40 +54,42 @@ print(f"{vendor} {1 if has_nax else 0}")
 ')
 read -r live_vendor live_has_nax <<< "$probe_facts"
 
-# #442: Passing a lone inheriting recipe to `quickdevice check` refuses with a clear
-# missing-fallback diagnostic (not "conflicts with"), and passing the full chain succeeds.
-if env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" check --file "$fixtures/apple10.yaml" --recipe "$qd/recipes/apple-nax.yaml" >qd-mf.log 2>&1; then
+# #442 + #826 S1c B1: `quickdevice check` loads schema-2 recipes via `recipes.zig` (path-derived
+# identity `<backend>/<stem>`, `extends:`, refusing `recipe.name`). Passing a lone inheriting recipe
+# refuses with a clear missing-fallback diagnostic (not "conflicts with"), and passing the full chain succeeds.
+v2_recipes="$fixtures/recipes"
+if env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" check --file "$fixtures/apple10.yaml" --recipe "$v2_recipes/metal/apple-nax.yaml" >qd-mf.log 2>&1; then
   echo "Unexpected success for quickdevice check with missing fallback" >&2
   exit 1
 fi
-grep -Fq "MissingFallback: 'apple-nax' requires fallback 'apple-metal', which is missing from the recipe set" qd-mf.log || { cat qd-mf.log >&2; exit 1; }
+grep -Fq "MissingFallback: 'metal/apple-nax' requires fallback 'metal/apple-metal', which is missing from the recipe set" qd-mf.log || { cat qd-mf.log >&2; exit 1; }
 if grep -Fq "conflicts with" qd-mf.log; then
   echo "quickdevice MissingFallback still says 'conflicts with'" >&2
   cat qd-mf.log >&2
   exit 1
 fi
-env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" check --file "$fixtures/apple10.yaml" --recipe "$qd/recipes/apple-metal.yaml" --recipe "$qd/recipes/apple-nax.yaml" >qd-chain.log 2>&1 || { cat qd-chain.log >&2; exit 1; }
+env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" check --file "$fixtures/apple10.yaml" --recipe "$v2_recipes/metal/apple-metal.yaml" --recipe "$v2_recipes/metal/apple-nax.yaml" >qd-chain.log 2>&1 || { cat qd-chain.log >&2; exit 1; }
 grep -Fq "SELECTED MATCH" qd-chain.log || { cat qd-chain.log >&2; exit 1; }
 if [[ "$live_has_nax" = "1" ]]; then
-  grep -Fq "name=apple-nax" qd-chain.log || { cat qd-chain.log >&2; exit 1; }
+  grep -Fq "name=metal/apple-nax" qd-chain.log || { cat qd-chain.log >&2; exit 1; }
   # #826 Acceptance: on a NAX Mac with NO flags, a NAX recipe chain matches.
-  env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" check --recipe "$qd/recipes/apple-metal.yaml" --recipe "$qd/recipes/apple-nax.yaml" >qd-live-nax.log 2>&1 || { cat qd-live-nax.log >&2; exit 1; }
+  env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" check --recipe "$v2_recipes/metal/apple-metal.yaml" --recipe "$v2_recipes/metal/apple-nax.yaml" >qd-live-nax.log 2>&1 || { cat qd-live-nax.log >&2; exit 1; }
   grep -Fq "SELECTED MATCH" qd-live-nax.log || { cat qd-live-nax.log >&2; exit 1; }
-  grep -Fq "name=apple-nax" qd-live-nax.log || { cat qd-live-nax.log >&2; exit 1; }
+  grep -Fq "name=metal/apple-nax" qd-live-nax.log || { cat qd-live-nax.log >&2; exit 1; }
 else
-  if ! grep -Fq "SELECTED MATCH" qd-chain.log || ! grep -Fq "name=apple-metal" qd-chain.log; then
+  if ! grep -Fq "SELECTED MATCH" qd-chain.log || ! grep -Fq "name=metal/apple-metal" qd-chain.log; then
     cat qd-chain.log >&2
     exit 1
   fi
-  if grep -Eq "SELECTED MATCH.*name=apple-nax" qd-chain.log; then
-    echo "apple10.yaml unexpectedly selected apple-nax on non-NAX hardware" >&2
+  if grep -Eq "SELECTED MATCH.*name=metal/apple-nax" qd-chain.log; then
+    echo "apple10.yaml unexpectedly selected metal/apple-nax on non-NAX hardware" >&2
     exit 1
   fi
 fi
-# #826 Acceptance: with --no-metal (no live NAX attestation), declared apple10.yaml NEVER selects apple-nax.
-env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" check --no-metal --file "$fixtures/apple10.yaml" --recipe "$qd/recipes/apple-metal.yaml" --recipe "$qd/recipes/apple-nax.yaml" >qd-nomtl.log 2>&1 || { cat qd-nomtl.log >&2; exit 1; }
-grep -Fq "SELECTED MATCH device=apple-m5 recipe=$qd/recipes/apple-metal.yaml name=apple-metal" qd-nomtl.log || { cat qd-nomtl.log >&2; exit 1; }
-grep -Fq "MISMATCH device=apple-m5 recipe=$qd/recipes/apple-nax.yaml" qd-nomtl.log || { cat qd-nomtl.log >&2; exit 1; }
+# #826 Acceptance: with --no-metal (no live NAX attestation), declared apple10.yaml NEVER selects metal/apple-nax.
+env -i HOME="$work/home" PATH="$PATH" "$quickdevice_bin" check --no-metal --file "$fixtures/apple10.yaml" --recipe "$v2_recipes/metal/apple-metal.yaml" --recipe "$v2_recipes/metal/apple-nax.yaml" >qd-nomtl.log 2>&1 || { cat qd-nomtl.log >&2; exit 1; }
+grep -Fq "SELECTED MATCH device=apple-m5 recipe=$v2_recipes/metal/apple-metal.yaml name=metal/apple-metal" qd-nomtl.log || { cat qd-nomtl.log >&2; exit 1; }
+grep -Fq "MISMATCH device=apple-m5 recipe=$v2_recipes/metal/apple-nax.yaml" qd-nomtl.log || { cat qd-nomtl.log >&2; exit 1; }
 
 case "$(uname -s)" in
   Darwin) default_ep=metal ;;
@@ -154,12 +156,13 @@ YAML
 (cd obs-t3 && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" "$qpk" run ci >t3-ci.log 2>&1) || { cat obs-t3/t3-ci.log >&2; exit 1; }
 
 # Parity & validation checks across quickdevice CLI and qpk device profile loader (#620, #503, #532, #415, #826).
-python3 - "$qpk" "$quickdevice_bin" "$work" "$qd" "$repo" <<'PY'
+python3 - "$qpk" "$quickdevice_bin" "$work" "$qd" "$repo" "$live_has_nax" <<'PY'
 import json, os, re, subprocess, sys
 
-qpk, qd_bin, work, qd, repo = sys.argv[1:6]
+qpk, qd_bin, work, qd, repo, live_has_nax = sys.argv[1:7]
 fixtures = os.path.join(qd, 'src', 'fixtures')
 profile_apple10 = os.path.join(fixtures, 'apple10.yaml')
+env = {'HOME': os.path.join(work, 'home'), 'PATH': os.environ['PATH']}
 
 
 def write(name, text):
@@ -169,6 +172,113 @@ def write(name, text):
     return path
 
 
+def run_quickdevice(profile, endpoint, recipes):
+    args = [qd_bin, 'check', '--file', profile, '--json']
+    if endpoint:
+        args += ['--endpoint', endpoint]
+    for r in recipes:
+        args += ['--recipe', r]
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    decisions = None
+    if p.stdout.strip():
+        try:
+            decisions = json.loads(p.stdout)
+        except Exception:
+            decisions = None
+    if isinstance(decisions, dict):
+        decisions = [decisions]
+    return p.returncode, decisions, p.stderr.decode()
+
+
+profile_m5u = os.path.join(fixtures, 'apple-m5-ultra-512.yaml')
+v2_dir = os.path.join(fixtures, 'recipes', 'metal')
+apple_chain_v2 = [os.path.join(v2_dir, 'apple-metal.yaml'),
+                  os.path.join(v2_dir, 'apple-nax.yaml'),
+                  os.path.join(v2_dir, 'm5-ultra-512.yaml')]
+import itertools
+for order in itertools.permutations(apple_chain_v2):
+    q_rc, decisions, q_err = run_quickdevice(profile_m5u, None, list(order))
+    assert q_rc == 0, ('chain_order_v2', q_rc, q_err)
+    qd_chain = [(d['name'], d['recipe']) for d in decisions if d['matched']]
+    if live_has_nax == '1':
+        assert qd_chain == [('metal/apple-metal', apple_chain_v2[0]),
+                            ('metal/apple-nax', apple_chain_v2[1]),
+                            ('metal/m5-ultra-512', apple_chain_v2[2])], qd_chain
+    else:
+        assert qd_chain == [('metal/apple-metal', apple_chain_v2[0])], qd_chain
+
+profile_apple10 = os.path.join(fixtures, 'apple10.yaml')
+
+# #826 S1c B1: quickdevice check uses single schema-2 grammar (path-derived identity, refuses
+# recipe.name, top-level name, and fallback).
+s2_metal = os.path.join(work, 'recipes', 'metal')
+os.makedirs(s2_metal, exist_ok=True)
+s2_root = os.path.join(s2_metal, 'default.yaml')
+with open(s2_root, 'w') as f:
+    f.write('recipe:\n  schema: 2\ntarget:\n  vendor: apple\n')
+s2_child = os.path.join(s2_metal, 'apple10.yaml')
+with open(s2_child, 'w') as f:
+    f.write('recipe:\n  schema: 2\n  extends: default\ntarget:\n  vendor: apple\n  gpu_family: apple10\n')
+q_rc, decisions, q_err = run_quickdevice(profile_apple10, None, [s2_child, s2_root])
+assert q_rc == 0, (q_rc, q_err)
+assert [(d['name'], d['recipe']) for d in decisions if d['matched']] == [
+    ('metal/default', s2_root), ('metal/apple10', s2_child)
+], decisions
+
+bad_named_v2 = write('s2-has-name.yaml', 'recipe:\n  name: bad\n  schema: 2\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+q_rc, _, q_err = run_quickdevice(profile_apple10, None, [bad_named_v2])
+assert q_rc != 0 and 'UnexpectedRecipeName' in q_err, (q_rc, q_err)
+
+targetless_v2 = write('s2-targetless.yaml', 'recipe:\n  schema: 2\n')
+q_rc, _, q_err = run_quickdevice(profile_apple10, None, [targetless_v2])
+assert q_rc != 0 and 'MissingTarget' in q_err, (q_rc, q_err)
+
+# YAML-class R03/R04/R08: inline `recipe:` flow map or scalar refused, `recipe: # comment`
+# accepted, inline `target: {...}` refused with the inline-target message.
+flow_recipe = write('s2-recipe-flow.yaml', 'recipe: {schema: 2}\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+q_rc, _, q_err = run_quickdevice(profile_apple10, None, [flow_recipe])
+assert q_rc != 0 and 'InvalidYaml' in q_err, (q_rc, q_err)
+scalar_recipe = write('s2-recipe-scalar.yaml', 'recipe: kid\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+q_rc, _, q_err = run_quickdevice(profile_apple10, None, [scalar_recipe])
+assert q_rc != 0 and 'InvalidYaml' in q_err, (q_rc, q_err)
+comment_recipe = write('s2-recipe-comment.yaml', 'recipe: # comment\n  schema: 2\ntarget:\n  vendor: apple\n  endpoint: metal\n')
+q_rc, decisions, q_err = run_quickdevice(profile_apple10, None, [comment_recipe])
+assert q_rc == 0, (q_rc, q_err)
+assert [(d['name'], d['recipe']) for d in decisions if d['matched']] == [('metal/s2-recipe-comment', comment_recipe)], decisions
+flow_target = write('s2-target-flow.yaml', 'recipe:\n  schema: 2\ntarget: {vendor: apple, gpu_family: apple10}\n')
+q_rc, _, q_err = run_quickdevice(profile_apple10, None, [flow_target])
+assert q_rc != 0 and 'MissingTarget' in q_err and 'inline target maps are not supported' in q_err, (q_rc, q_err)
+
+for idx, cap in enumerate(('capabilities: [nax_int8]\n',
+                           'capabilities: {nax_int8: true}\n',
+                           'capabilities:\n  nax_int8: true\n')):
+    cap_profile = write(f'parity-capabilities-{idx}.yaml',
+                        'schema_version: 1\nvendor: apple\nendpoints: [metal]\nfeatures: [nax_int8]\n' + cap)
+    q_rc, _, _ = run_quickdevice(cap_profile, None, [apple_chain_v2[0]])
+    kp = subprocess.run([qpk, 'list', '--device', cap_profile], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=work, env=env)
+    assert q_rc != 0 and kp.returncode != 0, (idx, q_rc, kp.returncode)
+
+agree_a = write('s2-agree-a.yaml', 'recipe:\n  schema: 2\ntarget:\n  vendor: apple\n  os: macos\n')
+agree_b = write('s2-agree-b.yaml', 'recipe:\n  schema: 2\ntarget:\n  vendor: apple\n  arch: arm64\n')
+q_rc, _, q_err = run_quickdevice(profile_apple10, None, [agree_a, agree_b])
+assert q_rc != 0 and 'AmbiguousOffChain' in q_err and 's2-agree-a' in q_err and 's2-agree-b' in q_err, (q_rc, q_err)
+
+dup_d1 = os.path.join(work, 'dup1', 'metal')
+dup_d2 = os.path.join(work, 'dup2', 'metal')
+os.makedirs(dup_d1, exist_ok=True)
+os.makedirs(dup_d2, exist_ok=True)
+dup_a = os.path.join(dup_d1, 'same.yaml')
+dup_b = os.path.join(dup_d2, 'same.yaml')
+with open(dup_a, 'w') as f:
+    f.write('recipe:\n  schema: 2\ntarget:\n  vendor: apple\n')
+with open(dup_b, 'w') as f:
+    f.write('recipe:\n  schema: 2\ntarget:\n  vendor: amd\n')
+q_rc, _, q_err = run_quickdevice(profile_apple10, None, [dup_a, dup_b])
+assert q_rc != 0 and 'DuplicateEntry' in q_err and 'metal/same' in q_err, (q_rc, q_err)
+
+metal_only = write('s2-metal-only.yaml', 'recipe:\n  schema: 2\ntarget:\n  endpoint: metal\n')
+q_rc, decisions, q_err = run_quickdevice(profile_apple10, 'cpu', [metal_only])
+assert q_rc == 0 and [d for d in decisions if d['matched']] == [], (q_rc, decisions, q_err)
 # fsopen (#368, #425, D03-D06): quickdevice CLI refuses FIFOs without hanging,
 # refuses symlinked ./quickdevice.yaml, and declare never overwrites an oversize file.
 fs_dir = os.path.join(work, 'qd-fsopen')
@@ -492,6 +602,7 @@ err_text = p.stdout + p.stderr
 assert p.returncode != 0, (p.returncode, err_text)
 assert f"endpoint '{foreign_ep}' is not supported by this host's devices" in err_text, err_text
 assert '--device <profile.yaml>' in err_text, err_text
+assert 'Specify --endpoint' not in err_text, err_text
 
 # #826 S1: packages/backends/quickcuda (`default:` + `cuda:`) provides ONLY `cuda`.
 quickcuda_dir = os.path.join(repo, 'packages', 'backends', 'quickcuda')
@@ -528,13 +639,133 @@ assert p_cpu_qpk.returncode == 0, (p_cpu_qpk.returncode, p_cpu_qpk.stdout, p_cpu
 assert 'endpoint: cpu' in p_cpu_qpk.stdout, p_cpu_qpk.stdout
 assert 'no usable GPU backend; using cpu' in p_cpu_qpk.stderr, p_cpu_qpk.stderr
 
-cpu_rec = write('cpu_fallback_recipe.yaml', 'schema: 2\nname: cpu-only\ntarget:\n  endpoint: cpu\n')
+cpu_rec = write('cpu_fallback_recipe.yaml', 'recipe:\n  schema: 2\ntarget:\n  endpoint: cpu\n')
 p_cpu_qd = subprocess.run(
     [qd_bin, 'check', '--recipe', cpu_rec],
     cwd=cpu_app, env=clean_env, capture_output=True, text=True, timeout=10,
 )
 assert p_cpu_qd.returncode == 0, (p_cpu_qd.returncode, p_cpu_qd.stdout, p_cpu_qd.stderr)
 assert 'no usable GPU backend; using cpu' in p_cpu_qd.stderr, p_cpu_qd.stderr
+
+# ── #366 / #687 / #826 S1c Proof Tests 1-8, 10 & README quickstart ──────────
+ov_base = os.path.join(work, 's1c-overlay-tests')
+ov_home = os.path.join(ov_base, 'home')
+os.makedirs(ov_home, exist_ok=True)
+ov_env = {'HOME': ov_home, 'PATH': os.environ['PATH']}
+
+# Proof Test 1 (W11): init --out nope/../quickdevice.yaml writes template; probe exits 0.
+t1_dir = os.path.join(ov_base, 't1')
+os.makedirs(t1_dir, exist_ok=True)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'nope/../quickdevice.yaml'], cwd=t1_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t1_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+# Proof Test 2 (W12 & W05): symlink leaf refused with "symlink" and target unchanged.
+t2_dir = os.path.join(ov_base, 't2')
+os.makedirs(t2_dir, exist_ok=True)
+t2_target = os.path.join(t2_dir, 'quickdevice.yaml')
+with open(t2_target, 'w') as fh:
+    fh.write('schema_version: 1\noverrides: {}\n')
+os.symlink('quickdevice.yaml', os.path.join(t2_dir, 'alias.yaml'))
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'alias.yaml'], cwd=t2_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'symlink' in (p.stdout + p.stderr).lower(), (p.returncode, p.stdout, p.stderr)
+assert open(t2_target).read() == 'schema_version: 1\noverrides: {}\n'
+
+t2_home = os.path.join(ov_base, 't2-home')
+os.makedirs(os.path.join(t2_home, '.quickdevice'), exist_ok=True)
+os.symlink(t2_target, os.path.join(t2_home, '.quickdevice', 'device.yaml'))
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--force'], cwd=t2_dir, env={'HOME': t2_home, 'PATH': os.environ['PATH']}, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'symlink' in (p.stdout + p.stderr).lower(), (p.returncode, p.stdout, p.stderr)
+assert open(t2_target).read() == 'schema_version: 1\noverrides: {}\n'
+
+# Proof Test 3 (W20): init --out other/quickdevice.yaml writes template; probe in other/ exits 0.
+t3_dir = os.path.join(ov_base, 't3')
+os.makedirs(t3_dir, exist_ok=True)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'other/quickdevice.yaml'], cwd=t3_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=os.path.join(t3_dir, 'other'), env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+# Proof Test 4 (W09): init --out "$PWD/quickdevice.yaml" writes template; probe exits 0.
+t4_dir = os.path.join(ov_base, 't4')
+os.makedirs(t4_dir, exist_ok=True)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', os.path.join(t4_dir, 'quickdevice.yaml')], cwd=t4_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t4_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+# Proof Test 5 (D01): declare without --file writes $HOME/.quickdevice/device.yaml, leaves ./quickdevice.yaml absent.
+t5_dir = os.path.join(ov_base, 't5')
+t5_home = os.path.join(ov_base, 't5-home')
+os.makedirs(t5_dir, exist_ok=True)
+os.makedirs(t5_home, exist_ok=True)
+p = subprocess.run([qd_bin, 'declare', '--no-metal', '--tag', 'custom-box'], cwd=t5_dir, env={'HOME': t5_home, 'PATH': os.environ['PATH']}, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+assert os.path.isfile(os.path.join(t5_home, '.quickdevice', 'device.yaml'))
+assert not os.path.exists(os.path.join(t5_dir, 'quickdevice.yaml'))
+
+# Proof Test 6 (D05): declare --file quickdevice.yaml and QuickDevice.yaml both refused.
+for bad_name in ('quickdevice.yaml', 'QuickDevice.yaml'):
+    p = subprocess.run([qd_bin, 'declare', '--no-metal', '--file', bad_name, '--tag', 'x'], cwd=t5_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+    assert p.returncode != 0 and 'project overlay' in (p.stdout + p.stderr).lower(), (bad_name, p.returncode, p.stdout, p.stderr)
+
+# Proof Test 7 (W04): relative HOME=. -> init refuses and asks for --out; probe ignores ./.quickdevice/device.yaml.
+t7_dir = os.path.join(ov_base, 't7')
+os.makedirs(os.path.join(t7_dir, '.quickdevice'), exist_ok=True)
+with open(os.path.join(t7_dir, '.quickdevice', 'device.yaml'), 'w') as fh:
+    fh.write('schema_version: 1\nadd_tags: [smuggled-rel-home]\n')
+rel_env = {'HOME': '.', 'PATH': os.environ['PATH']}
+p = subprocess.run([qd_bin, 'init', '--no-metal'], cwd=t7_dir, env=rel_env, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and '--out' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qd_bin, 'probe', '--no-metal', '--json'], cwd=t7_dir, env=rel_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0 and 'smuggled-rel-home' not in p.stdout, (p.returncode, p.stdout, p.stderr)
+
+# Proof Test 8 (L10 & Q01) & Proof Test 10 (show --file / check --file):
+# template in ./quickdevice.yaml refused by QUICKDEVICE_FILE, qpk --device, QPK_DEVICE, show --file, check --file.
+t8_dir = os.path.join(ov_base, 't8')
+os.makedirs(t8_dir, exist_ok=True)
+with open(os.path.join(t8_dir, 'quickpack.yaml'), 'w') as fh:
+    fh.write('package:\n  name: t8\n  version: 0.1.0\n')
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+env_l10 = dict(ov_env, QUICKDEVICE_FILE='quickdevice.yaml')
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t8_dir, env=env_l10, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+
+p = subprocess.run([qpk, 'list', '--device', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+
+env_q01 = dict(ov_env, QPK_DEVICE='./quickdevice.yaml')
+p = subprocess.run([qpk, 'list'], cwd=t8_dir, env=env_q01, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+
+p = subprocess.run([qd_bin, 'show', '--no-metal', '--file', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+
+p = subprocess.run([qd_bin, 'check', '--no-metal', '--file', 'quickdevice.yaml', '--recipe', cpu_rec], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+
+# README quickstart + qpk overlay note (#826 S1c F3):
+qs_dir = os.path.join(ov_base, 'quickstart')
+qs_home = os.path.join(ov_base, 'quickstart-home')
+os.makedirs(qs_dir, exist_ok=True)
+os.makedirs(qs_home, exist_ok=True)
+qs_env = {'HOME': qs_home, 'PATH': os.environ['PATH']}
+p = subprocess.run([qd_bin, 'init'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qpk, 'init', 'my-llm-app'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qpk, 'install'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+# Narrowing ./quickdevice.yaml overlay causes qpk status line to name the overlay.
+with open(os.path.join(qs_dir, 'quickdevice.yaml'), 'w') as fh:
+    fh.write('schema_version: 1\nremove_features: [metal4]\noverrides:\n  CUSTOM_OV_NOTE: "1"\n')
+p = subprocess.run([qpk, 'install'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+assert 'project overlay ./quickdevice.yaml' in p.stderr, (p.stdout, p.stderr)
 
 print('qpk/quickdevice parity checks passed')
 PY

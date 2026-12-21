@@ -128,6 +128,10 @@ const PACKAGE_SPECS = [_]PackageSpec{
         .manifest_rel = "packages/quickstream/quickpack.yaml",
         .source = .{ .exempt = "no package semver constant in code" },
     },
+    .{
+        .manifest_rel = "packages/quickterm/quickpack.yaml",
+        .source = .{ .exempt = "no package semver constant in code" },
+    },
 };
 
 fn isIgnoredWalkDir(name: []const u8) bool {

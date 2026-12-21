@@ -1,0 +1,13 @@
+.{
+    .name = .quickterm,
+    .version = "0.1.0",
+    .fingerprint = 0x1f8656c32eb01414,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "quickpack.yaml",
+    },
+    .dependencies = .{},
+}

@@ -130,9 +130,11 @@ int qs_device_has_tag(const QsDeviceHandle* handle, const char* tag_ptr, size_t 
 /* Populate a POD summary struct for fast FFI inspection without parsing YAML/JSON. */
 int qs_device_get_summary(const QsDeviceHandle* handle, QsDeviceSummary* out_summary);
 
-/* Match a profile against a single recipe YAML (or target-spec YAML) using exact match on
- * detected values. `specificity_score` is always 0 (deprecated); to choose among recipes use
- * qs_device_select_yaml().
+/* Match a profile against a single schema-2 recipe YAML (or pure target-spec YAML) using
+ * exact match on detected values. Recipe documents use the same schema-2 grammar as
+ * qs_device_select_yaml() (`recipe.schema: 2`, no `recipe.name`, no `fallback`, no
+ * path-less `extends:`). `specificity_score` is always 0 (deprecated); to choose among
+ * recipes use qs_device_select_yaml().
  * Returns QS_DEVICE_OK (0) on successful evaluation (check out_result->matched),
  * or a negative QsDeviceStatus code on invalid args / parse error.
  */
@@ -143,16 +145,17 @@ int qs_device_match_yaml(
     QsDeviceMatchResult* out_result
 );
 
-/* Seal and select among `n` recipe YAML documents using the exact-match fallback chain.
- * Each recipe document may declare `fallback: <recipe-name>`.
+/* Seal and select among `n` in-memory schema-2 recipe YAML documents using exact match.
+ * Each path-less buffer receives identity `buffer/<index>` (0-based), requires
+ * `recipe.schema: 2`, and refuses `recipe.name`, `fallback`, and path-less `extends:`
+ * (for inheritance chains, load recipes from files via quickdevice.loadRecipes()).
  * - On a match: returns QS_DEVICE_OK, sets *out_index to the winning recipe index and
  *   sets *out_reason to NULL.
  * - On no match: returns QS_DEVICE_OK, sets *out_index to SIZE_MAX and sets *out_reason to a
  *   heap-allocated NUL-terminated summary of the detected profile (free with
  *   qs_device_free_string()).
- * - On a seal conflict (missing fallback, cycle, child violating parent, ambiguous off-chain
- *   entries) returns QS_DEVICE_ERR_INVALID_ARG and sets *out_reason (free with
- *   qs_device_free_string()) naming both conflicting entries.
+ * - On a seal conflict (ambiguous overlapping entries) returns QS_DEVICE_ERR_INVALID_ARG
+ *   and sets *out_reason (free with qs_device_free_string()) naming both conflicting entries.
  * `out_reason` may be NULL when the caller does not need diagnostics.
  */
 int qs_device_select_yaml(

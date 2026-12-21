@@ -392,6 +392,18 @@ test "fsopen: replaceFile preserves mode, refuses project symlinks/FIFOs/dirs, f
     const link_st = try fsopen.statNoFollow(a, proj.fd, "link.txt");
     try std.testing.expectEqual(fsopen.Kind.symlink, link_st.kind);
 
+    // 4b. `.output` replaceFile follows parent symlinks / `..` like `.typed`, but refuses a
+    //     symlink leaf with `Error.IsSymlink` and leaves the target untouched (#366 / #687).
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.replaceFile(a, proj.fd, "link.txt", "output-bad", .{ .source = .output, .max_bytes = 0 }));
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.replaceFile(a, proj.fd, "inside_link.txt", "output-bad", .{ .source = .output, .max_bytes = 0 }));
+    const victim_after_out = try fsopen.readAlloc(a, fsopen.CWD, out_victim, .{ .source = .typed, .max_bytes = 1024 });
+    defer a.free(victim_after_out);
+    try std.testing.expectEqualStrings("typed-update", victim_after_out);
+    try fsopen.replaceFile(a, proj.fd, "dirlink/via_output.txt", "output-ok", .{ .source = .output, .max_bytes = 0 });
+    const via_out = try fsopen.readAlloc(a, proj.fd, "dirlink/via_output.txt", .{ .source = .typed, .max_bytes = 1024 });
+    defer a.free(via_out);
+    try std.testing.expectEqualStrings("output-ok", via_out);
+
     // 5. removeStaleTemps cleans `.<name>.fsopen-*` without touching other files.
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/.quickpack.yaml.fsopen-123456", .data = "stale" });
     try tmp.dir.writeFile(io, .{ .sub_path = "proj/.other.fsopen-123456", .data = "keep" });

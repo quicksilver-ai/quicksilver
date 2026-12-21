@@ -63,11 +63,6 @@ pub fn match(device: *const DeviceProfile, target: *const TargetSpec) MatchResul
     return matchView(&view, target);
 }
 
-/// Parses a recipe or standalone target document with `devmatch.parseTargetYaml`.
-pub fn parseTargetSpecFromYaml(allocator: Allocator, yaml_text: []const u8) ParseError!ParsedTarget {
-    return devmatch.parseTargetYaml(allocator, yaml_text);
-}
-
 pub fn seal(entries: []const Entry, conflict_out: ?*SealConflict) SealError!SealedSet {
     return devmatch.seal(entries, conflict_out);
 }

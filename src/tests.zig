@@ -4677,6 +4677,38 @@ test "#858 single observer: metal.zig derives DeviceInfo from qd_observe.QdObser
         try std.testing.expectEqual(row.expected_api, rt_info.api_version);
         try std.testing.expectEqual(qs.capability.metalLanguageVersion(obs), rt_info.api_version);
         try std.testing.expectEqualStrings(row.name, rt_info.name());
+
+        // #826 S1c F5: engine NAX eligibility and quickdevice NAX recipe selection share one owner.
+        const os_ver_str = try std.fmt.allocPrint(std.testing.allocator, "{d}.{d}", .{ row.os_major, row.os_minor });
+        defer std.testing.allocator.free(os_ver_str);
+        var host_probe = try qs.quickdevice.probe.buildMacOsHostProbe(
+            std.testing.allocator,
+            row.name,
+            16,
+            96 * 1024 * 1024 * 1024,
+            os_ver_str,
+            .arm64,
+            &.{obs},
+        );
+        defer host_probe.deinit(std.testing.allocator);
+        try std.testing.expectEqual(rt_info.supportsNax(), host_probe.host_profile.hasProbedFeature("nax_int8"));
+        try std.testing.expectEqual(rt_info.supportsNax(), host_probe.host_profile.hasProbedFeature("nax_bf16"));
+
+        const nax_recipe_doc =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\  endpoint: metal
+            \\  gpu_family: apple10
+            \\  required_features: [metal4, nax_int8, nax_bf16]
+            \\
+        ;
+        var rset = try qs.quickdevice.recipes.loadRecipesFromBuffers(std.testing.allocator, &.{nax_recipe_doc}, null);
+        defer rset.deinit(std.testing.allocator);
+        var rsel = try qs.quickdevice.selectChain(std.testing.allocator, &rset, &host_probe.host_profile, "metal", null, null, null);
+        defer rsel.deinit(std.testing.allocator);
+        try std.testing.expectEqual(rt_info.supportsNax(), rsel.rule == .matched);
     }
 }
 

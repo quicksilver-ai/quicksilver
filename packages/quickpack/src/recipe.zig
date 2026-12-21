@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const quickdevice = @import("quickdevice");
+const quickterm = @import("quickterm");
 const backend_catalog = @import("backend_catalog");
 const devmatch = quickdevice.devmatch;
 const declaration = @import("declaration.zig");
@@ -75,6 +76,7 @@ pub const OwnedHostProbe = struct {
     device_profile: quickdevice.DeviceProfile = .{},
     /// `"probed"` or `"declared"` for concise one-line command diagnostics.
     origin_label: []const u8 = "probed",
+    overlay_note: ?[]u8 = null,
 
     pub fn deinit(self: *OwnedHostProbe, a: Allocator) void {
         if (self.name) |v| a.free(v);
@@ -98,6 +100,7 @@ pub const OwnedHostProbe = struct {
         self.tags.deinit(a);
         if (self.profile_path) |pp| a.free(pp);
         self.device_profile.deinit(a);
+        if (self.overlay_note) |on| a.free(on);
     }
 
     pub fn asProbe(self: *const OwnedHostProbe) HostProbe {
@@ -389,15 +392,32 @@ pub fn loadDeviceProfileFile(
     allow_endpoint_override: bool,
     provided_opt: ?[]const []const u8,
 ) !void {
-    const text = fsopen.readAlloc(allocator, fsopen.CWD, file_path, .{
-        .source = .typed,
-        .max_bytes = devmatch.yaml.COMPLETE_PROFILE_MAX_BYTES,
-    }) catch |err| switch (err) {
+    var diag: quickdevice.ProfileDiagnostic = .{};
+    var dp = quickdevice.readCompleteProfileFile(allocator, file_path, &diag) catch |err| switch (err) {
+        error.ProjectOverlayNotCompleteProfile => {
+            std.debug.print("qpk: {s}\n", .{quickdevice.probe.project_overlay_not_complete_profile_msg});
+            return error.InvalidDeviceProfile;
+        },
         fsopen.Error.NotFound => return error.DeviceProfileNotFound,
-        else => return err,
+        fsopen.Error.IsSymlink,
+        fsopen.Error.PathEscape,
+        fsopen.Error.NotRegular,
+        fsopen.Error.NotDir,
+        fsopen.Error.TooLarge,
+        fsopen.Error.Changed,
+        fsopen.Error.AccessDenied,
+        fsopen.Error.Io,
+        => return err,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            if (diag.hasMessage()) {
+                std.debug.print("qpk: invalid device profile '{s}' (key '{s}'): {s}\n", .{ file_path, diag.key(), diag.reason() });
+            } else {
+                std.debug.print("qpk: invalid device profile '{s}': {s}\n", .{ file_path, @errorName(err) });
+            }
+            return error.InvalidDeviceProfile;
+        },
     };
-    defer allocator.free(text);
-    var dp = try parseCompleteProfileFileDiag(allocator, text, file_path);
     defer dp.deinit(allocator);
 
     var owned_provided: ?[]const []const u8 = null;
@@ -456,6 +476,148 @@ pub fn resolveDeclarationWithIoAlloc(
     return resolveDeclarationWithEnvAlloc(allocator, io_opt, decl, null, null);
 }
 
+pub const BackendPick = struct {
+    device_id: []const u8,
+    backend: []const u8,
+};
+
+/// Renders and reads a numbered multi-GPU backend choice through the shared `quickterm` UI (#826 S1d).
+pub fn promptBackendChoice(
+    allocator: Allocator,
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    choices: []const quickdevice.DeviceChoice,
+    is_tty: bool,
+) !BackendPick {
+    var sections = try allocator.alloc(quickterm.ChoiceSection, choices.len);
+    defer allocator.free(sections);
+    var headings = try allocator.alloc([]u8, choices.len);
+    var headings_filled: usize = 0;
+    defer {
+        for (headings[0..headings_filled]) |h| allocator.free(h);
+        allocator.free(headings);
+    }
+    var item_slices = try allocator.alloc([]quickterm.ChoiceItem, choices.len);
+    var items_filled: usize = 0;
+    defer {
+        for (item_slices[0..items_filled]) |sl| allocator.free(sl);
+        allocator.free(item_slices);
+    }
+    var detail_strs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (detail_strs.items) |d| allocator.free(d);
+        detail_strs.deinit(allocator);
+    }
+
+    for (choices, 0..) |c, ci| {
+        const id = if (c.device_id.len > 0) c.device_id else "cpu";
+        headings[ci] = if (c.chip.len > 0)
+            try std.fmt.allocPrint(allocator, "{s} ({s})", .{ id, c.chip })
+        else
+            try allocator.dupe(u8, id);
+        headings_filled = ci + 1;
+
+        const items = try allocator.alloc(quickterm.ChoiceItem, c.backends.len);
+        item_slices[ci] = items;
+        items_filled = ci + 1;
+        for (c.backends, 0..) |b, bi| {
+            const det = try std.fmt.allocPrint(allocator, "device {s}", .{headings[ci]});
+            try detail_strs.append(allocator, det);
+            items[bi] = .{
+                .label = b,
+                .detail = det,
+                .selectable = true,
+            };
+        }
+        sections[ci] = .{
+            .heading = headings[ci],
+            .items = items,
+        };
+    }
+
+    const sel = try quickterm.readChoice(reader, writer, "Choose a device and backend", sections, 0, is_tty);
+    return .{
+        .device_id = choices[sel.section_index].device_id,
+        .backend = choices[sel.section_index].backends[sel.item_index],
+    };
+}
+
+/// Formats `qpk`'s device/backend status line through the shared `quickterm` UI (#826 S1c/S1d).
+pub fn formatQpkStatusLineAlloc(
+    allocator: Allocator,
+    res: *const quickdevice.DeviceResolution,
+    declared_origin: bool,
+) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const fam = if (devmatch.isKnown(res.profile.gpu_family))
+        res.profile.gpu_family
+    else if (devmatch.isKnown(res.profile.device_id))
+        res.profile.device_id
+    else
+        "cpu";
+    try quickterm.formatStatusLine(&aw.writer, .{
+        .tool = "qpk",
+        .device = res.profile.device_id,
+        .gpu_family = fam,
+        .chip = if (devmatch.isKnown(res.profile.chip)) res.profile.chip else "",
+        .origin = if (declared_origin) "declared" else "probed",
+        .backend = res.backend,
+        .overlay_note = res.overlay_note,
+        .detail = if (res.rule == .cpu_fallback) CPU_FALLBACK_NOTICE else "",
+    });
+    return aw.toOwnedSlice();
+}
+
+/// Resolves the active device/backend through `quickdevice.resolveDevice`, showing the shared
+/// `quickterm` interactive numbered picker on `error.BackendChoiceNeeded` when `is_tty` is true
+/// and `reader`/`writer` are provided. Preserves the exact picked `(device_id, backend)` for the
+/// current run via `ResolveOptions.selected_choice` even if persisting under `HOME` fails, and
+/// writes a warning to `writer` when saving fails (#826 S1d).
+pub fn resolveDeviceInteractiveAlloc(
+    allocator: Allocator,
+    io_opt: ?std.Io,
+    base_opts: quickdevice.ResolveOptions,
+    reader_opt: ?*std.Io.Reader,
+    writer_opt: ?*std.Io.Writer,
+    is_tty: bool,
+    choice_out: *quickdevice.BackendChoicePrompt,
+) !quickdevice.DeviceResolution {
+    return quickdevice.resolveDevice(allocator, io_opt, base_opts, choice_out) catch |err| {
+        if (err == error.BackendChoiceNeeded and is_tty and choice_out.choices.len > 0) {
+            if (reader_opt) |r| {
+                if (writer_opt) |w| {
+                    if (promptBackendChoice(allocator, r, w, choice_out.choices, true)) |pick| {
+                        const proj_dir = base_opts.project_dir orelse ".";
+                        if (base_opts.home_dir) |h| {
+                            if (h.len > 0 and h[0] == '/') {
+                                quickdevice.saveBackendChoice(allocator, io_opt, h, proj_dir, pick.device_id, pick.backend) catch |save_err| {
+                                    w.print("qpk: warning: could not save backend choice ({s})\n", .{@errorName(save_err)}) catch {};
+                                    w.flush() catch {};
+                                };
+                            } else {
+                                w.writeAll("qpk: warning: could not save backend choice (HOME must be an absolute path)\n") catch {};
+                                w.flush() catch {};
+                            }
+                        } else {
+                            w.writeAll("qpk: warning: could not save backend choice (HOME is not set)\n") catch {};
+                            w.flush() catch {};
+                        }
+                        var picked_opts = base_opts;
+                        picked_opts.selected_choice = .{
+                            .project_dir = proj_dir,
+                            .device_id = pick.device_id,
+                            .backend = pick.backend,
+                        };
+                        return quickdevice.resolveDevice(allocator, io_opt, picked_opts, null);
+                    } else |_| {}
+                }
+            }
+        }
+        return err;
+    };
+}
+
 pub fn resolveDeclarationWithEnvAlloc(
     allocator: Allocator,
     io_opt: ?std.Io,
@@ -481,7 +643,12 @@ pub fn resolveDeclarationWithEnvAlloc(
     var choice: quickdevice.BackendChoicePrompt = .{};
     defer choice.deinit(allocator);
     const catalog_id: ?[]const u8 = if (decl.device == .id) decl.device.id else null;
-    var res = quickdevice.resolveDevice(allocator, io_opt, .{
+    const probe_opts: quickdevice.ProbeOptions = .{
+        .query_metal = (builtin.os.tag == .macos),
+        .load_overlays = (catalog_id == null),
+        .home = home_dir,
+    };
+    const base_opts: quickdevice.ResolveOptions = .{
         .explicit_endpoint = decl.endpoint,
         .declared_profile = null,
         .declared_device_id = catalog_id,
@@ -489,29 +656,66 @@ pub fn resolveDeclarationWithEnvAlloc(
         .home_dir = home_dir,
         .provided = provided,
         .warn_malformed_choice = true,
-        .probe_options = .{
-            .query_metal = (builtin.os.tag == .macos),
-            .load_overlays = false,
-        },
-    }, &choice) catch |err| switch (err) {
-        error.BackendChoiceNeeded, error.UnsupportedEndpoint, error.InvalidEndpoint, error.NoUsableBackend, error.UnknownDeviceId => {
-            if (choice.formatRefusal(allocator)) |msg| {
-                defer allocator.free(msg);
-                std.debug.print("qpk: {s}\n", .{msg});
-            } else |_| {}
-            return err;
-        },
-        else => return err,
+        .probe_options = probe_opts,
+    };
+    const is_tty = quickterm.stdinIsTty();
+    var in_buf: [256]u8 = undefined;
+    var out_buf: [1024]u8 = undefined;
+    var res = (if (is_tty and io_opt != null) blk_tty: {
+        var stdin_r = std.Io.File.stdin().reader(io_opt.?, &in_buf);
+        var stderr_w = std.Io.File.stderr().writer(io_opt.?, &out_buf);
+        break :blk_tty resolveDeviceInteractiveAlloc(
+            allocator,
+            io_opt,
+            base_opts,
+            &stdin_r.interface,
+            &stderr_w.interface,
+            true,
+            &choice,
+        );
+    } else resolveDeviceInteractiveAlloc(
+        allocator,
+        io_opt,
+        base_opts,
+        null,
+        null,
+        is_tty,
+        &choice,
+    )) catch |err| {
+        switch (err) {
+            error.BackendChoiceNeeded, error.UnsupportedEndpoint, error.InvalidEndpoint, error.NoUsableBackend, error.UnknownDeviceId => {
+                if (choice.formatRefusal(allocator)) |msg| {
+                    defer allocator.free(msg);
+                    std.debug.print("qpk: {s}\n", .{msg});
+                } else |_| {}
+                return err;
+            },
+            error.UntrustedOverlayElevation => {
+                std.debug.print("qpk: UntrustedOverlayElevation\n", .{});
+                if (quickdevice.probe.projectOverlayRepairHint(allocator)) |hint| {
+                    defer allocator.free(hint);
+                    std.debug.print("qpk: {s}\n", .{hint});
+                } else |_| {}
+                return err;
+            },
+            else => return err,
+        }
     };
     defer res.deinit(allocator);
-    if (res.rule == .cpu_fallback) {
-        std.debug.print("qpk: {s}\n", .{CPU_FALLBACK_NOTICE});
+    if (res.overlay_note.len > 0 or res.rule == .cpu_fallback) {
+        if (formatQpkStatusLineAlloc(allocator, &res, catalog_id != null)) |line| {
+            defer allocator.free(line);
+            std.debug.print("{s}", .{line});
+        } else |_| {}
     }
 
     var out = try ownedHostProbeFromDeviceProfile(allocator, &res.profile, null, res.backend);
     errdefer out.deinit(allocator);
     if (catalog_id != null) {
         out.origin_label = "declared";
+    }
+    if (res.overlay_note.len > 0) {
+        out.overlay_note = try allocator.dupe(u8, res.overlay_note);
     }
     return out;
 }

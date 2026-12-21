@@ -2674,9 +2674,9 @@ test "quickpack.device: quickdevice.yaml capability schema, attested features, a
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    // 1. Full `quickdevice.yaml` capability profile loaded via `--device <path/to/quickdevice.yaml>`.
+    // 1. Full device capability profile loaded via `--device <path/to/device.yaml>` (`quickdevice.yaml` is reserved for project overlays, #366).
     try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "quickdevice.yaml",
+        .sub_path = "device.yaml",
         .data =
             \\device_id: apple-m5-ultra-80c-512gb
             \\chip: "Apple M5 Ultra"
@@ -2693,7 +2693,7 @@ test "quickpack.device: quickdevice.yaml capability schema, attested features, a
             \\
         ,
     });
-    const qd_path = try std.fmt.allocPrint(alloc, "{s}/quickdevice.yaml", .{root});
+    const qd_path = try std.fmt.allocPrint(alloc, "{s}/device.yaml", .{root});
     defer alloc.free(qd_path);
 
     var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, qd_path, .{});
@@ -2785,7 +2785,7 @@ test "quickpack.device: quickdevice.yaml capability schema, attested features, a
     , &probe, true));
 }
 
-test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_features" {
+test "VL-E1 R21 + #366/#826 S1c/S1d: elevating ./quickdevice.yaml refused, narrowing overlay applies with note, --device quickdevice.yaml refused, and quickterm picker" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2807,8 +2807,6 @@ test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_
         ,
     });
 
-    // Point cwd at the project directory that ships ./quickdevice.yaml, and give the
-    // host probe an empty home so no user overlay can interfere.
     const orig_cwd = try std.process.currentPathAlloc(std.testing.io, alloc);
     defer alloc.free(orig_cwd);
     const root_z = try alloc.dupeSentinel(u8, root, 0);
@@ -2816,14 +2814,156 @@ test "VL-E1 R21: qpk ignores project ./quickdevice.yaml and rejects overlay add_
     try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
     defer _ = std.c.chdir(orig_cwd.ptr);
 
+    // 1. Elevating ./quickdevice.yaml is refused by quickdevice's project-overlay guard (cannot smuggle nax).
+    try std.testing.expectError(error.UntrustedOverlayElevation, recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{}));
+
+    // 2. Narrowing ./quickdevice.yaml succeeds and records overlay_note when it modifies the probed record.
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "quickdevice.yaml",
+        .data =
+            \\schema_version: 1
+            \\remove_features: [metal4]
+            \\overrides:
+            \\  QS_TEST_NOTE: "narrowed"
+            \\
+        ,
+    });
     var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{});
     defer probe.deinit(alloc);
     for (probe.features.items) |f| {
-        try std.testing.expect(!std.ascii.eqlIgnoreCase(f, "nax"));
+        try std.testing.expect(!std.ascii.eqlIgnoreCase(f, "metal4"));
     }
+    try std.testing.expect(probe.overlay_note != null);
+    try std.testing.expect(std.mem.indexOf(u8, probe.overlay_note.?, "project overlay ./quickdevice.yaml") != null);
 
-    // A profile passed explicitly via --device must not carry overlay-only elevation keys.
+    // 3. Passing --device quickdevice.yaml is always refused (Invariant 3 / Q01).
     try std.testing.expectError(error.InvalidDeviceProfile, recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, "quickdevice.yaml", .{}));
+
+    // 4. S1d: qpk's multi-GPU backend picker delegates to quickterm (numbered sections + selection).
+    {
+        const qd = @import("quickdevice");
+        const b0 = [_][]const u8{"cuda"};
+        const b1 = [_][]const u8{ "rdna4", "hip" };
+        const choices = [_]qd.DeviceChoice{
+            .{ .device_id = "0000:01:00.0", .chip = "NVIDIA GeForce RTX 3090", .backends = &b0 },
+            .{ .device_id = "0000:02:00.0", .chip = "AMD Radeon RX 9070 XT", .backends = &b1 },
+        };
+        var r = std.Io.Reader.fixed("2\n");
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        const pick = try recipe.promptBackendChoice(alloc, &r, &aw.writer, &choices, true);
+        try std.testing.expectEqualStrings("0000:02:00.0", pick.device_id);
+        try std.testing.expectEqualStrings("rdna4", pick.backend);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "[1] cuda (default)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "[2] rdna4") != null);
+
+        // 5. #955 B2: two GPUs sharing one backend ("cuda") — picking the second GPU must
+        //    resolve THIS run to the second GPU both when HOME is unset (with a save warning)
+        //    and when HOME is set (persisting for subsequent non-TTY runs).
+        const ep_cuda = [_][]const u8{"cuda"};
+        const prov_cuda = [_][]const u8{"cuda"};
+        var g0 = qd.DeviceProfile{
+            .device_id = "0000:01:00.0",
+            .chip = "NVIDIA GeForce RTX 3090",
+            .vendor = .nvidia,
+            .gpu_family = "sm86",
+            .endpoints = &ep_cuda,
+        };
+        g0.provenance.device_id = .host;
+        g0.provenance.chip = .host;
+        g0.provenance.vendor = .host;
+        g0.provenance.gpu_family = .host;
+        var g1 = qd.DeviceProfile{
+            .device_id = "0000:02:00.0",
+            .chip = "NVIDIA GeForce RTX 5090",
+            .vendor = .nvidia,
+            .gpu_family = "sm120",
+            .endpoints = &ep_cuda,
+        };
+        g1.provenance.device_id = .host;
+        g1.provenance.chip = .host;
+        g1.provenance.vendor = .host;
+        g1.provenance.gpu_family = .host;
+        var gpus = [_]qd.probe.ProbedGpu{
+            .{ .id = "0000:01:00.0", .profile = g0, .endpoints = &ep_cuda },
+            .{ .id = "0000:02:00.0", .profile = g1, .endpoints = &ep_cuda },
+        };
+        const synth_host: qd.probe.HostProbe = .{ .gpus = &gpus };
+
+        // 5a. HOME unset: warns about save failure, still resolves to the 2nd GPU.
+        {
+            var r_pick = std.Io.Reader.fixed("2\n");
+            var w_pick: std.Io.Writer.Allocating = .init(alloc);
+            defer w_pick.deinit();
+            var ch: qd.BackendChoicePrompt = .{};
+            defer ch.deinit(alloc);
+            var res = try recipe.resolveDeviceInteractiveAlloc(alloc, std.testing.io, .{
+                .project_dir = ".",
+                .home_dir = null,
+                .provided = &prov_cuda,
+                .synthetic_host = &synth_host,
+            }, &r_pick, &w_pick.writer, true, &ch);
+            defer res.deinit(alloc);
+            try std.testing.expectEqualStrings("0000:02:00.0", res.device_id);
+            try std.testing.expectEqualStrings("NVIDIA GeForce RTX 5090", res.profile.chip);
+            try std.testing.expectEqualStrings("cuda", res.backend);
+            try std.testing.expect(std.mem.indexOf(u8, w_pick.written(), "warning: could not save backend choice") != null);
+        }
+
+        // 5b. HOME set: saves choice without warning, resolves THIS run AND next non-TTY run to 2nd GPU.
+        {
+            var home_tmp = std.testing.tmpDir(.{});
+            defer home_tmp.cleanup();
+            const home_abs = try home_tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+            defer alloc.free(home_abs);
+
+            var r_pick = std.Io.Reader.fixed("2\n");
+            var w_pick: std.Io.Writer.Allocating = .init(alloc);
+            defer w_pick.deinit();
+            var ch: qd.BackendChoicePrompt = .{};
+            defer ch.deinit(alloc);
+            var res = try recipe.resolveDeviceInteractiveAlloc(alloc, std.testing.io, .{
+                .project_dir = ".",
+                .home_dir = home_abs,
+                .provided = &prov_cuda,
+                .synthetic_host = &synth_host,
+            }, &r_pick, &w_pick.writer, true, &ch);
+            defer res.deinit(alloc);
+            try std.testing.expectEqualStrings("0000:02:00.0", res.device_id);
+            try std.testing.expectEqualStrings("NVIDIA GeForce RTX 5090", res.profile.chip);
+            try std.testing.expectEqualStrings("cuda", res.backend);
+            try std.testing.expect(std.mem.indexOf(u8, w_pick.written(), "warning: could not save backend choice") == null);
+
+            // Subsequent non-TTY run uses the persisted choice for the 2nd GPU.
+            var ch2: qd.BackendChoicePrompt = .{};
+            defer ch2.deinit(alloc);
+            var res2 = try recipe.resolveDeviceInteractiveAlloc(alloc, std.testing.io, .{
+                .project_dir = ".",
+                .home_dir = home_abs,
+                .provided = &prov_cuda,
+                .synthetic_host = &synth_host,
+            }, null, null, false, &ch2);
+            defer res2.deinit(alloc);
+            try std.testing.expectEqualStrings("0000:02:00.0", res2.device_id);
+            try std.testing.expectEqualStrings("NVIDIA GeForce RTX 5090", res2.profile.chip);
+            try std.testing.expectEqualStrings("cuda", res2.backend);
+        }
+
+        // 5c. EOF on TTY must refuse with BackendChoiceNeeded (never silently pick).
+        {
+            var r_eof = std.Io.Reader.fixed("");
+            var w_eof: std.Io.Writer.Allocating = .init(alloc);
+            defer w_eof.deinit();
+            var ch: qd.BackendChoicePrompt = .{};
+            defer ch.deinit(alloc);
+            try std.testing.expectError(error.BackendChoiceNeeded, recipe.resolveDeviceInteractiveAlloc(alloc, std.testing.io, .{
+                .project_dir = ".",
+                .home_dir = null,
+                .provided = &prov_cuda,
+                .synthetic_host = &synth_host,
+            }, &r_eof, &w_eof.writer, true, &ch));
+        }
+    }
 }
 
 test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lockfile round-trip & verify" {

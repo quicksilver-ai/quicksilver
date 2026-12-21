@@ -49,6 +49,8 @@ pub const Source = enum {
     walk,
     /// User home configuration (`~/.quickdevice/device.yaml`).
     home_config,
+    /// CLI output file path: follows parent directories like `.typed`, refuses symlink leaf (`Error.IsSymlink`).
+    output,
 };
 
 /// Required open/write policy. Neither field has a default so every call site states its
@@ -340,7 +342,7 @@ pub fn statFollow(allocator: Allocator, dir_fd: Fd, path: []const u8) Error!Stat
 
 fn allowsFollowDirs(source: Source) bool {
     return switch (source) {
-        .typed, .home_config => true,
+        .typed, .home_config, .output => true,
         .project, .field, .entry, .walk => false,
     };
 }
@@ -348,7 +350,7 @@ fn allowsFollowDirs(source: Source) bool {
 fn allowsFollowLeaf(source: Source) bool {
     return switch (source) {
         .typed, .home_config, .entry => true,
-        .project, .field, .walk => false,
+        .project, .field, .walk, .output => false,
     };
 }
 
@@ -427,7 +429,7 @@ fn walkNoFollowDirAllowDot(allocator: Allocator, anchor_fd: Fd, rel: []const u8)
 pub fn openDir(allocator: Allocator, anchor_fd: Fd, path: []const u8, policy: Policy) Error!Dir {
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return Error.PathEscape;
     switch (policy.source) {
-        .typed, .home_config => {
+        .typed, .home_config, .output => {
             const z = try allocator.dupeSentinel(u8, path, 0);
             defer allocator.free(z);
             const st = try statAtZ(anchor_fd, z.ptr, true);
@@ -659,7 +661,7 @@ fn resolveParentForOpen(
             const dir = try walkNoFollowDirAllowDot(allocator, anchor_fd, parts.parent);
             return .{ .fd = dir.fd, .owns = true, .leaf = parts.leaf, .parent_slice = parts.parent };
         },
-        .typed, .home_config => {
+        .typed, .home_config, .output => {
             const parts = try splitParentLeaf(path, true);
             if (parts.parent.len == 0) {
                 return .{ .fd = anchor_fd, .owns = false, .leaf = parts.leaf, .parent_slice = "" };
