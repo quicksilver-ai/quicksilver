@@ -9526,7 +9526,7 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
             defer a.free(marker_path);
 
             if (std.mem.eql(u8, marker_kind, "normal")) {
-                const rec = try runtime_mod.formatRuntimeRecord(a, "v1", "0000000000000000000000000000000000000000", 1, bin_sha, lib_sha);
+                const rec = try runtime_mod.formatRuntimeRecord(a, "v1", "0000000000000000000000000000000000000000", bin_sha, lib_sha);
                 defer a.free(rec);
                 try cwd.writeFile(io_arg, .{ .sub_path = marker_path, .data = rec });
             } else if (std.mem.eql(u8, marker_kind, "pre502")) {
@@ -9547,7 +9547,7 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
                 try cwd.writeFile(io_arg, .{ .sub_path = marker_path, .data = rec });
             } else if (std.mem.eql(u8, marker_kind, "corrupt_hash")) {
                 const bad_sha: [64]u8 = @splat('0');
-                const rec = try runtime_mod.formatRuntimeRecord(a, "v1", "0000000000000000000000000000000000000000", 1, bin_sha, bad_sha);
+                const rec = try runtime_mod.formatRuntimeRecord(a, "v1", "0000000000000000000000000000000000000000", bin_sha, bad_sha);
                 defer a.free(rec);
                 try cwd.writeFile(io_arg, .{ .sub_path = marker_path, .data = rec });
             } else if (std.mem.eql(u8, marker_kind, "no_marker")) {
@@ -9559,7 +9559,7 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
                 defer a.free(other_file);
                 try cwd.writeFile(io_arg, .{ .sub_path = other_file, .data = "not-the-lib\n" });
                 const other_lib_sha = try fetcher.sha256Path(a, lib_dir);
-                const rec = try runtime_mod.formatRuntimeRecord(a, "v1", "0000000000000000000000000000000000000000", 1, bin_sha, other_lib_sha);
+                const rec = try runtime_mod.formatRuntimeRecord(a, "v1", "0000000000000000000000000000000000000000", bin_sha, other_lib_sha);
                 defer a.free(rec);
                 try cwd.writeFile(io_arg, .{ .sub_path = marker_path, .data = rec });
             } else {

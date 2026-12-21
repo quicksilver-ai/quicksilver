@@ -155,7 +155,7 @@ fn isStrictlyUnder(path: []const u8, dir: []const u8) bool {
     return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
 }
 
-fn verifySlotDir(allocator: Allocator, slot_dir: []const u8) ?InvalidReason {
+fn verifySlotDir(allocator: Allocator, io: std.Io, slot_dir: []const u8) ?InvalidReason {
     var dir = store.Dir.openPath(allocator, slot_dir) catch return .missing_target;
     defer dir.close();
 
@@ -168,8 +168,7 @@ fn verifySlotDir(allocator: Allocator, slot_dir: []const u8) ?InvalidReason {
     };
     defer allocator.free(payload);
 
-    var alloc = allocator;
-    verifyRuntimePayload(@ptrCast(&alloc), slot_dir, payload) catch |err| switch (err) {
+    verifyRuntimePayload(allocator, io, slot_dir, payload) catch |err| switch (err) {
         error.InvalidSnapshot => return .invalid_marker,
         error.HashMismatch => return .hash_mismatch,
         error.FileNotFound, fsopen.Error.NotFound => return .missing_library,
@@ -265,7 +264,6 @@ fn resolveLinkSlot(
     }
 
     // D7(b): unconditionally check pending recovery without ever executing recovery.
-    _ = io;
     var tc_dir = store.Dir.openPath(allocator, canon_tc_root) catch {
         return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .target_outside_home } };
     };
@@ -276,7 +274,7 @@ fn resolveLinkSlot(
         return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = .recovery_pending } };
     }
 
-    if (verifySlotDir(allocator, canon_target)) |reason| {
+    if (verifySlotDir(allocator, io, canon_target)) |reason| {
         return .{ .invalid = .{ .candidate = try allocator.dupe(u8, full_link_path), .reason = reason } };
     }
 
@@ -827,7 +825,7 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
         .max_bytes = 0,
     }, .directory);
     if (ver_stat == null) return error.VersionNotInstalled;
-    if (verifySlotDir(allocator, target)) |reason| {
+    if (verifySlotDir(allocator, io, target)) |reason| {
         std.debug.print("qpk runtime use: version '{s}' is invalid ({s})\n", .{ version, reason.describe() });
         return error.InvalidRuntime;
     }

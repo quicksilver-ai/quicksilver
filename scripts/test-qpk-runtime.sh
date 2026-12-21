@@ -118,25 +118,19 @@ if os.environ.get("QPK_TEST_LOAD_REAL") == "1":
 '
 load_real=0
 if [ -f "$real_lib" ]; then load_real=1; fi
-# Copy the Python binding out of the repo tree to simulate an installed package (no repo zig-out/lib).
 site_pkg="$work/site_packages"
 mkdir -p "$site_pkg"
 cp -R "$repo_root/bindings/python/quicksilver" "$site_pkg/quicksilver"
-# (a) Out-of-tree installed package with QUICKPACK_HOME set and QUICKSILVER_LIB unset:
 (cd "$outside_dir" && env -u QUICKSILVER_LIB -u QPK_RUNTIME_LIB QPK_TEST_LOAD_REAL="$load_real" \
   PYTHONPATH="$site_pkg" python3 -c "$py_check" "$installed/lib/$lib_name")
-# (b) Inside project dir (.quickpack/runtime) with QUICKPACK_HOME and QUICKSILVER_LIB unset:
 (cd "$work" && env -u QUICKSILVER_LIB -u QPK_RUNTIME_LIB -u QUICKPACK_HOME QPK_TEST_LOAD_REAL="$load_real" \
   PYTHONPATH="$site_pkg" python3 -c "$py_check" "$installed/lib/$lib_name")
-# (c) Via QPK_RUNTIME_LIB (as exported by `qpk run`) with QUICKPACK_HOME and QUICKSILVER_LIB unset:
 (cd "$outside_dir" && env -u QUICKSILVER_LIB -u QUICKPACK_HOME QPK_RUNTIME_LIB="$installed/lib/$lib_name" \
   QPK_TEST_LOAD_REAL="$load_real" PYTHONPATH="$site_pkg" \
   python3 -c "$py_check" "$installed/lib/$lib_name")
-# (d) `qpk runtime which` prints the resolved lib path on stdout:
 which_out=$(cd "$outside_dir" && env -u QUICKSILVER_LIB -u QPK_RUNTIME_LIB "$qpk" runtime which)
 test "$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' "$which_out")" = \
      "$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' "$installed/lib/$lib_name")"
-# (e) Inside `qpk run` (exports QPK_RUNTIME_LIB from runtime.resolve) with QUICKSILVER_LIB unset:
 run_proj="$work/run_proj"
 mkdir -p "$run_proj"
 cat > "$run_proj/quickpack.yaml" <<YAML
@@ -329,21 +323,22 @@ rt_hist=$QUICKPACK_HOME/toolchains/quicksilver/.history/latest
 fault crash:runtime-exchanged "${update[@]}"
 test -f "$rt_hist/pending"
 test -f "$rt_hist/journal"
-# D7(b): `qpk run` refuses to start a child while a recovery is pending and never runs recovery.
+# D7(b): `qpk run` and `qpk runtime which` refuse while a recovery is pending and never run recovery.
 if (cd "$run_proj" && env -u QUICKSILVER_LIB "$qpk" run check-none) >"$work/pending_run.log" 2>&1; then
   cat "$work/pending_run.log" >&2
   echo "ERROR: qpk run succeeded while runtime recovery was pending!" >&2
   exit 1
 fi
 grep -q "recovery is pending" "$work/pending_run.log"
-if "$qpk" runtime use latest >"$work/pending_use.log" 2>&1; then
-  cat "$work/pending_use.log" >&2
-  echo "ERROR: qpk runtime use succeeded while runtime recovery was pending!" >&2
+if (cd "$run_proj" && env -u QUICKSILVER_LIB "$qpk" runtime which) >"$work/pending_which.log" 2>&1; then
+  cat "$work/pending_which.log" >&2
+  echo "ERROR: qpk runtime which succeeded while runtime recovery was pending!" >&2
   exit 1
 fi
+grep -q "recovery is pending" "$work/pending_which.log"
 test -f "$rt_hist/pending"
 test -f "$rt_hist/journal"
-echo 'PASS D7(b) qpk run and runtime use refuse while recovery is pending without running recovery'
+echo 'PASS D7(b) qpk run and runtime which refuse while recovery is pending without running recovery'
 echo corrupted > "$installed/bin/qpk"
 fault crash:runtime-locked "${update[@]}"
 check prior
