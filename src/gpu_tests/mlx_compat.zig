@@ -593,6 +593,9 @@ test "gpu: #505 mlx_remainder int64 and uint64 floor-mod semantics" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
+    const ctx = try m.getContext();
+    var case = try test_operands.Case.init(ctx, std.testing.allocator, .{ .seed = 0x5d9a_5051 });
+    defer case.deinit();
 
     // 1. int64: all four sign combinations, exact multiple, zero numerator, 64-bit extremes,
     //    INT64_MIN % -1, and a zero divisor. Stock's kernel has no guard: on the GPU, x % 0 is x
@@ -612,16 +615,14 @@ test "gpu: #505 mlx_remainder int64 and uint64 floor-mod semantics" {
         };
         const b_vals = [_]i64{ 3, 3, -3, -3, 3, 5, 3, 3, -1, 0 };
         const want = [_]i64{ 1, 2, -2, -1, 0, 0, 1, 1, 0, 7 };
-        const shape = [_]c_int{@intCast(a_vals.len)};
+        const d1 = try case.dims(.{ .N1 = @as(i32, @intCast(a_vals.len)) });
 
-        const a = m.mlx_array_new_data(@ptrCast(&a_vals), &shape, 1, .int64);
-        defer _ = m.mlx_array_free(a);
-        const b = m.mlx_array_new_data(@ptrCast(&b_vals), &shape, 1, .int64);
-        defer _ = m.mlx_array_free(b);
+        const a = try case.mlxInput("i64_a", .int64, &.{d1.N1}, .{ .layout = .packed_no_contract, .set = .{ .literal_i64 = &a_vals } });
+        const b = try case.mlxInput("i64_b", .int64, &.{d1.N1}, .{ .layout = .packed_no_contract, .set = .{ .literal_i64 = &b_vals } });
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a, b, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a.mlx_arr.?, b.mlx_arr.?, s));
         const got = m.mlx_array_data_int64(out).?;
         try std.testing.expectEqualSlices(i64, &want, got[0..want.len]);
     }
@@ -631,39 +632,76 @@ test "gpu: #505 mlx_remainder int64 and uint64 floor-mod semantics" {
         const a_vals = [_]u64{ 7, 10, 0, std.math.maxInt(u64), 1_000_000_000_007, 7 };
         const b_vals = [_]u64{ 3, 5, 7, 10, 1_000_000_000_000, 0 };
         const want = [_]u64{ 1, 0, 0, 5, 7, 7 };
-        const shape = [_]c_int{@intCast(a_vals.len)};
+        const d2 = try case.dims(.{ .N2 = @as(i32, @intCast(a_vals.len)) });
 
-        const a = m.mlx_array_new_data(@ptrCast(&a_vals), &shape, 1, .uint64);
-        defer _ = m.mlx_array_free(a);
-        const b = m.mlx_array_new_data(@ptrCast(&b_vals), &shape, 1, .uint64);
-        defer _ = m.mlx_array_free(b);
+        const a = try case.mlxInput("u64_a", .uint64, &.{d2.N2}, .{ .layout = .packed_no_contract, .set = .{ .literal_u64 = &a_vals } });
+        const b = try case.mlxInput("u64_b", .uint64, &.{d2.N2}, .{ .layout = .packed_no_contract, .set = .{ .literal_u64 = &b_vals } });
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a, b, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a.mlx_arr.?, b.mlx_arr.?, s));
         const got = m.mlx_array_data_uint64(out).?;
         try std.testing.expectEqualSlices(u64, &want, got[0..want.len]);
     }
 
-    // 3. Broadcasted int64 control: [2, 2] % [2].
+    // 3. Strided + broadcast int64 & uint64: padded `.default_inner_unit` [3, 5] % [5]
+    //    (non-contiguous `a` pins `oa += int64_t(idx) * p.a_strides[d]` in `qs_elem_unary_binary.qk.hpp:410`).
     {
-        const a_vals = [_]i64{ 7, -7, 11, -11 };
-        const b_vals = [_]i64{ 3, 4 };
-        const want = [_]i64{ 1, 1, 2, 1 };
-        const a_shape = [_]c_int{ 2, 2 };
-        const b_shape = [_]c_int{2};
-
-        const a = m.mlx_array_new_data(@ptrCast(&a_vals), &a_shape, 2, .int64);
-        defer _ = m.mlx_array_free(a);
-        const b = m.mlx_array_new_data(@ptrCast(&b_vals), &b_shape, 1, .int64);
-        defer _ = m.mlx_array_free(b);
+        const d3 = try case.dims(.{ .R = 3, .C = 5 });
+        const a_i64 = [_]i64{
+            7,   -7,   11,  -11, 25,
+            -19, 31,   -37, 43,  -53,
+            61,  -67,  71,  -73, 89,
+        };
+        const b_i64 = [_]i64{ 3, 4, -5, -7, 6 };
+        const a = try case.mlxInput("i64_strided_a", .int64, &.{ d3.R, d3.C }, .{
+            .layout = .default_inner_unit,
+            .set = .{ .literal_i64 = &a_i64 },
+        });
+        const b = try case.mlxInput("i64_bcast_b", .int64, &.{d3.C}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i64 = &b_i64 },
+        });
 
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a, b, s));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out, a.mlx_arr.?, b.mlx_arr.?, s));
         const got = m.mlx_array_data_int64(out).?;
-        try std.testing.expectEqualSlices(i64, &want, got[0..want.len]);
+        for (0..3) |r| {
+            for (0..5) |c| {
+                const av = a_i64[r * 5 + c];
+                const bv = b_i64[c];
+                const rem = @rem(av, bv);
+                const want_v = if (rem != 0 and ((rem < 0) != (bv < 0))) rem + bv else rem;
+                try std.testing.expectEqual(want_v, got[r * 5 + c]);
+            }
+        }
+
+        const a_u64 = [_]u64{
+            17, 29, 41, 53, 67,
+            71, 83, 97, 109, 127,
+            131, 149, 163, 179, 191,
+        };
+        const b_u64 = [_]u64{ 5, 7, 11, 13, 17 };
+        const au = try case.mlxInput("u64_strided_a", .uint64, &.{ d3.R, d3.C }, .{
+            .layout = .default_inner_unit,
+            .set = .{ .literal_u64 = &a_u64 },
+        });
+        const bu = try case.mlxInput("u64_bcast_b", .uint64, &.{d3.C}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u64 = &b_u64 },
+        });
+        var out_u = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_u);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_remainder(&out_u, au.mlx_arr.?, bu.mlx_arr.?, s));
+        const got_u = m.mlx_array_data_uint64(out_u).?;
+        for (0..3) |r| {
+            for (0..5) |c| {
+                try std.testing.expectEqual(a_u64[r * 5 + c] % b_u64[c], got_u[r * 5 + c]);
+            }
+        }
     }
+    try case.finish();
 }
 
 test "gpu: #505 mlx bitwise and shift ops refuse float dtypes before dispatch" {

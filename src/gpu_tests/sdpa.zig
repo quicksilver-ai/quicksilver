@@ -639,12 +639,16 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    // 1. Decode (SQ=1, B=3, HQ=16, HKV=2, SK=67, D=256): non-causal and causal with non-trivial offset.
-    {
-        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x0568_0101 });
+    // 1. Decode (SQ=1, B=3, HQ=16, HKV=2, SK in {67, 512}, D=256): non-causal and causal with non-trivial offset,
+    //    covering both short-SK and long-SK (SK=512) decode branches against the independent CPU f64 reference.
+    for ([_]struct { sk: i32, seed: u64 }{
+        .{ .sk = 67, .seed = 0x0568_0101 },
+        .{ .sk = 512, .seed = 0x0568_0102 },
+    }) |dc| {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = dc.seed });
         defer case.deinit();
 
-        const d = try case.dimsAllow(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 1, .SK = 67, .D = 256 }, .{ .one = &.{.SQ} });
+        const d = try case.dimsAllow(.{ .B = 3, .HQ = 16, .HKV = 2, .SQ = 1, .SK = dc.sk, .D = 256 }, .{ .one = &.{.SQ} });
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
         const causal_off: u32 = @intCast(try case.offset("causal_off", 11, d.SK - 10));
 
@@ -708,20 +712,22 @@ test "gpu: #568 ops.sdpa fast_lossless decode & prefill bit-exact vs MathOrder.m
         try case.finish();
     }
 
-    // 2. NAX prefill (D in {64, 128, 256}, aligned and unaligned SQ/SK):
+    // 2. NAX prefill (D in {64, 128, 256}, aligned and unaligned SQ/SK, plus long multi-Q-tile
+    //    SQ=260 / SK=268 with GQA ratio 8 HQ=16 / HKV=2 for the D=256 dsplit schedule):
     //    native `ops.sdpa` / `ops.flashSdpaPrefillBf16` matches `mlx_nax_sdpa.fullSdpaMlxNax`
     //    bit-for-bit under the same `MathOrder`, AND matches the independent CPU f64 reference.
     if (try checkOptionalNaxSection(ctx.dev.info, "#568 ops.sdpa NAX prefill")) {
-        for ([_]struct { sq: i32, sk: i32, d: i32, seed: u64 }{
-            .{ .sq = 67, .sk = 131, .d = 256, .seed = 0x0568_0201 },
-            .{ .sq = 37, .sk = 53, .d = 256, .seed = 0x0568_0202 },
-            .{ .sq = 32, .sk = 67, .d = 128, .seed = 0x0568_0203 },
-            .{ .sq = 32, .sk = 67, .d = 64, .seed = 0x0568_0204 },
+        for ([_]struct { b: i32, hkv: i32, sq: i32, sk: i32, d: i32, seed: u64 }{
+            .{ .b = 2, .hkv = 4, .sq = 67, .sk = 131, .d = 256, .seed = 0x0568_0201 },
+            .{ .b = 2, .hkv = 4, .sq = 37, .sk = 53, .d = 256, .seed = 0x0568_0202 },
+            .{ .b = 2, .hkv = 4, .sq = 32, .sk = 67, .d = 128, .seed = 0x0568_0203 },
+            .{ .b = 2, .hkv = 4, .sq = 32, .sk = 67, .d = 64, .seed = 0x0568_0204 },
+            .{ .b = 3, .hkv = 2, .sq = 260, .sk = 268, .d = 256, .seed = 0x0568_0205 },
         }) |cs| {
             var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = cs.seed });
             defer case.deinit();
 
-            const d = try case.dims(.{ .B = 2, .HQ = 16, .HKV = 4, .SQ = cs.sq, .SK = cs.sk, .D = cs.d });
+            const d = try case.dims(.{ .B = cs.b, .HQ = 16, .HKV = cs.hkv, .SQ = cs.sq, .SK = cs.sk, .D = cs.d });
             const off: u32 = @intCast(d.SK - d.SQ);
             const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(d.D)));
 

@@ -471,7 +471,8 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
             const pad_hi = [_]c_int{4};
             var padded = m.mlx_array_new();
             defer _ = m.mlx_array_free(padded);
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&padded, filled, &pad_axes, 1, &pad_lo, 1, &pad_hi, 1, pad_val, "constant", st));
+            // Pad non-uniform `xa` (not constant `filled`) so `src[off]` indexing in `qs_pad` is pinned.
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_pad(&padded, xa, &pad_axes, 1, &pad_lo, 1, &pad_hi, 1, pad_val, "constant", st));
 
             // 6. Mid-session host readback (`ensureHostReadable` must flush+wait cleanly and reopen CB!).
             const mid_ptr = m.mlx_array_data_bfloat16(joined).?;
@@ -533,12 +534,11 @@ test "gpu: Wave 3B ConcurrentBarrierTracker RAW/WAW/WAR + concatAxis vec16 + mlx
     }
     try cat_case.finish();
 
-    // Verify `mlx_pad` values directly (`-0.5` border, `0.75` interior).
+    // Verify `mlx_pad` values directly (`-0.5` border, seeded `x_host` interior).
     const exp_pad = qs.f32ToBf16(-0.5);
-    const exp_fill = qs.f32ToBf16(0.75);
     for (0..4) |r| {
         for (0..72) |c| {
-            const want = if (c < 4 or c >= 68) exp_pad else exp_fill;
+            const want = if (c < 4 or c >= 68) exp_pad else x_host[r * 64 + (c - 4)];
             try std.testing.expectEqual(want, got_conc.padded[r * 72 + c]);
         }
     }
@@ -1357,9 +1357,20 @@ test "gpu: #392 slice A Metal status mapping and wrapping-vtable error handler p
 test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late GPU drop (Rev 2.8 §3.3)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_5801 });
+    defer case.deinit();
+    const LS = test_operands.LayoutSpec;
 
-    // 1. Healthy CommandBuffer producer: GPU fills Readback(f32), commitAsync, read() awaits + returns 0-ULP slice.
-    var rb = try qs.Readback(f32).init(&ctx, 16);
+    // Non-multiple-of-4 count (19 = 4*4 + 3) exercises the scalar tail in `qs_fill_f32_vec4`
+    // (`min(4ul, cnt - base)` at qs_ops_copy.qk.hpp:331); `fill_tail`'s output guard catches tail overrun.
+    const d = try case.dims(.{ .N = 19 });
+    const N: usize = @intCast(d.N);
+    const fill_tail = try case.output("fill_tail", .float32, &.{d.N}, .{
+        .layout = LS.fromContract(qs.ops.fill_f32_contract, .out, .vec4),
+    });
+
+    // 1. Healthy CommandBuffer producer: GPU fills Readback(f32) + guarded output, commitAsync, read() awaits + returns 0-ULP slice.
+    var rb = try qs.Readback(f32).init(&ctx, N);
     defer rb.deinit();
     const rb_t = try rb.tensor();
 
@@ -1367,16 +1378,20 @@ test "gpu: Readback(f32) over landed Hold with CommandBuffer producer and late G
     errdefer cb.release();
     var enc = try cb.beginCompute();
     try qs.ops.fillAny(ctx.dev, &ctx.pipelines, &enc, rb_t, 3.25);
+    try qs.ops.fillAny(ctx.dev, &ctx.pipelines, &enc, fill_tail.tensor, 3.25);
     rb.attachProducer(.{ .command_buffer = &cb });
     enc.end();
     try cb.commitAsync();
 
     const vals = try rb.read();
-    try std.testing.expectEqual(@as(usize, 16), vals.len);
-    for (vals) |v| try std.testing.expectEqual(@as(f32, 3.25), v);
+    try std.testing.expectEqual(N, vals.len);
+    const want: [19]f32 = @splat(3.25);
+    try std.testing.expectEqualSlices(f32, &want, vals);
+    try fill_tail.expectEqual(f32, &want);
+    try case.finish();
 
     // 2. Dropping Readback while CB is in flight keeps GPU buffer alive until completion handler finishes.
-    var rb2 = try qs.Readback(f32).init(&ctx, 16);
+    var rb2 = try qs.Readback(f32).init(&ctx, N);
     const rb2_t = try rb2.tensor();
     var cb2 = try ctx.beginCommandBuffer(true);
     errdefer cb2.release();
