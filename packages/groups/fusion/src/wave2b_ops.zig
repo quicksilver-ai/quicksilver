@@ -417,7 +417,7 @@ pub const cpu_ref = struct {
         }
     }
 
-    // ── Family 5 CPU Reference Oracles (4 graphs) ────────────────────────────
+    // ── Family 5 CPU Reference Oracles (5 graphs) ────────────────────────────
 
     pub fn q4MoeTopkCsrPack(
         probs: []const u16,
@@ -426,6 +426,8 @@ pub const cpu_ref = struct {
         down_token_indices: []u32,
         scatter_indices: []u32,
         route_weights: []f32,
+        tok_sorted_slots: []u32,
+        tok_route_weights: []f32,
         m_rows: usize,
         num_experts: usize,
         top_k: usize,
@@ -507,9 +509,12 @@ pub const cpu_ref = struct {
                 cursors[e] = pos + 1;
                 const pr = qs.bf16ToF32(probs[m * num_experts + e]);
                 const clean = if (std.math.isNan(pr)) 0.0 else pr;
+                const wt = clean * inv_sum;
                 token_indices[pos] = @intCast(m);
                 scatter_indices[pos] = @intCast(m);
-                route_weights[pos] = clean * inv_sum;
+                route_weights[pos] = wt;
+                tok_sorted_slots[m * top_k + ki] = pos;
+                tok_route_weights[m * top_k + ki] = wt;
             }
         }
         for (0..running) |r| down_token_indices[r] = @intCast(r);
@@ -534,6 +539,8 @@ pub const cpu_ref = struct {
         id_indices: []u32,
         scatter_indices: []u32,
         route_weights: []f32,
+        tok_sorted_slots: []u32,
+        tok_route_weights: []f32,
         m_rows: usize,
         num_experts: usize,
         top_k: usize,
@@ -696,7 +703,10 @@ pub const cpu_ref = struct {
                 token_indices[pos] = @intCast(tok);
                 scatter_indices[pos] = @intCast(tok);
                 const pr = probs[e];
-                route_weights[pos] = ((if (std.math.isNan(pr)) 0.0 else pr) / denom) * routed_scaling_factor;
+                const wt = ((if (std.math.isNan(pr)) 0.0 else pr) / denom) * routed_scaling_factor;
+                route_weights[pos] = wt;
+                tok_sorted_slots[tok * top_k + k] = pos;
+                tok_route_weights[tok * top_k + k] = wt;
             }
         }
         for (0..m_rows * top_k) |i| id_indices[i] = @intCast(i);
@@ -749,6 +759,33 @@ pub const cpu_ref = struct {
                     }
                     o_lora[(m * og + g) * ol + l_idx] = qs.f32ToBf16(simd32ButterflySum(&lanes));
                 }
+            }
+        }
+    }
+
+    pub fn moeWeightedGatherReduce(
+        moe_down_out: []const u16,
+        tok_sorted_slots: []const u32,
+        tok_route_weights: []const f32,
+        out_bf16: []u16,
+        m_rows: usize,
+        d_dim: usize,
+        top_k: usize,
+        total_assign: usize,
+    ) void {
+        for (0..m_rows) |m| {
+            const tok_base = m * top_k;
+            for (0..d_dim) |h| {
+                var acc: f32 = 0.0;
+                for (0..top_k) |ki| {
+                    const slot = tok_sorted_slots[tok_base + ki];
+                    const wt = tok_route_weights[tok_base + ki];
+                    if (slot < total_assign) {
+                        const val = qs.bf16ToF32(moe_down_out[@as(usize, slot) * d_dim + h]);
+                        acc = @mulAdd(f32, wt, val, acc);
+                    }
+                }
+                out_bf16[m * d_dim + h] = qs.f32ToBf16(acc);
             }
         }
     }
@@ -1144,7 +1181,7 @@ pub const cpu_ref = struct {
     }
 };
 
-/// Typed CBC runtime dispatcher parameterized by build-generated `qs_fusion_generated` for all 22 Wave 2B graphs.
+/// Typed CBC runtime dispatcher parameterized by build-generated `qs_fusion_generated` for all 23 Wave 2B graphs.
 pub fn Dispatcher(comptime fusion_gen: type) type {
     return struct {
         pub const GraphId = enum(u8) {
@@ -1163,6 +1200,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             ds41_moe_router_csr,
             ds41_weighted_scatter_add,
             ds41_grouped_woa,
+            moe_weighted_gather_reduce,
             gdn_causal_conv1d_silu,
             qsa_mean_pool,
             ds41_compress2x_mean,
@@ -1189,6 +1227,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
                 .ds41_moe_router_csr => .{ .fn_name_z = fusion_gen.wave2_ds41_moe_router_csr_metal_fn, .msl_source = fusion_gen.wave2_ds41_moe_router_csr_metal_msl, .math_mode = fusion_gen.wave2_ds41_moe_router_csr_metal_math_mode },
                 .ds41_weighted_scatter_add => .{ .fn_name_z = fusion_gen.wave2_ds41_weighted_scatter_add_metal_fn, .msl_source = fusion_gen.wave2_ds41_weighted_scatter_add_metal_msl, .math_mode = fusion_gen.wave2_ds41_weighted_scatter_add_metal_math_mode },
                 .ds41_grouped_woa => .{ .fn_name_z = fusion_gen.wave2_ds41_grouped_woa_metal_fn, .msl_source = fusion_gen.wave2_ds41_grouped_woa_metal_msl, .math_mode = fusion_gen.wave2_ds41_grouped_woa_metal_math_mode },
+                .moe_weighted_gather_reduce => .{ .fn_name_z = fusion_gen.wave2_moe_weighted_gather_reduce_metal_fn, .msl_source = fusion_gen.wave2_moe_weighted_gather_reduce_metal_msl, .math_mode = fusion_gen.wave2_moe_weighted_gather_reduce_metal_math_mode },
                 .gdn_causal_conv1d_silu => .{ .fn_name_z = fusion_gen.wave2_gdn_causal_conv1d_silu_metal_fn, .msl_source = fusion_gen.wave2_gdn_causal_conv1d_silu_metal_msl, .math_mode = fusion_gen.wave2_gdn_causal_conv1d_silu_metal_math_mode },
                 .qsa_mean_pool => .{ .fn_name_z = fusion_gen.wave2_qsa_mean_pool_metal_fn, .msl_source = fusion_gen.wave2_qsa_mean_pool_metal_msl, .math_mode = fusion_gen.wave2_qsa_mean_pool_metal_math_mode },
                 .ds41_compress2x_mean => .{ .fn_name_z = fusion_gen.wave2_ds41_compress2x_mean_metal_fn, .msl_source = fusion_gen.wave2_ds41_compress2x_mean_metal_msl, .math_mode = fusion_gen.wave2_ds41_compress2x_mean_metal_math_mode },
@@ -1570,7 +1609,7 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.dispatchThreadgroups(.{ ceilDiv(half_dr, 64), 1, m_rows }, .{ 64, 1, 1 });
         }
 
-        // ── Family 5: MoE Router / CSR / Scatter / Grouped-Linear (4 graphs) ─
+        // ── Family 5: MoE Router / CSR / Scatter / Grouped-Linear / Weighted Gather-Reduce (5 graphs) ─
 
         pub fn encodeQ4MoeTopkCsrPack(
             ctx: *qs.Context,
@@ -1581,6 +1620,8 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             down_token_indices: qs.Tensor,
             scatter_indices: qs.Tensor,
             route_weights: qs.Tensor,
+            tok_sorted_slots: qs.Tensor,
+            tok_route_weights: qs.Tensor,
             m_rows: u32,
             num_experts: u32,
             top_k: u32,
@@ -1600,6 +1641,8 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensor(down_token_indices, bufSlot(root, "id_indices"));
             try enc.setTensor(scatter_indices, bufSlot(root, "scatter_indices"));
             try enc.setTensor(route_weights, bufSlot(root, "route_weights"));
+            try enc.setTensor(tok_sorted_slots, bufSlot(root, "tok_sorted_slots"));
+            try enc.setTensor(tok_route_weights, bufSlot(root, "tok_route_weights"));
             try enc.setValue(w2b.Wave2Q4MoeTopkCsrPackParams, &p, paramsSlot(root));
             try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
         }
@@ -1614,6 +1657,8 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             id_indices: qs.Tensor,
             scatter_indices: qs.Tensor,
             route_weights: qs.Tensor,
+            tok_sorted_slots: qs.Tensor,
+            tok_route_weights: qs.Tensor,
             m_rows: u32,
             num_experts: u32,
             top_k: u32,
@@ -1647,6 +1692,8 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensor(id_indices, bufSlot(root, "id_indices"));
             try enc.setTensor(scatter_indices, bufSlot(root, "scatter_indices"));
             try enc.setTensor(route_weights, bufSlot(root, "route_weights"));
+            try enc.setTensor(tok_sorted_slots, bufSlot(root, "tok_sorted_slots"));
+            try enc.setTensor(tok_route_weights, bufSlot(root, "tok_route_weights"));
             try enc.setValue(w2b.Wave2Ds41MoeRouterCsrParams, &p, paramsSlot(root));
             try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 1, 1, 1 });
         }
@@ -1705,6 +1752,36 @@ pub fn Dispatcher(comptime fusion_gen: type) type {
             try enc.setTensor(o_lora, bufSlot(root, "o_lora"));
             try enc.setValue(w2b.Wave2Ds41GroupedWoaParams, &p, paramsSlot(root));
             try enc.dispatchThreadgroups(.{ ol, og, m_rows }, .{ 32, 1, 1 });
+        }
+
+        pub fn encodeMoeWeightedGatherReduce(
+            ctx: *qs.Context,
+            enc: *qs.Encoder,
+            moe_down_out: qs.Tensor,
+            tok_sorted_slots: qs.Tensor,
+            tok_route_weights: qs.Tensor,
+            out_bf16: qs.Tensor,
+            m_rows: u32,
+            d_dim: u32,
+            top_k: u32,
+            total_assign: u32,
+        ) qs.Error!void {
+            if (m_rows == 0 or d_dim == 0) return;
+            const root = w2b.graph_wave2_moe_weighted_gather_reduce.single;
+            const pso = try compileGraph(ctx, .moe_weighted_gather_reduce);
+            const p: w2b.Wave2MoeWeightedGatherReduceParams = .{
+                .m_rows = m_rows,
+                .d_dim = d_dim,
+                .top_k = top_k,
+                .total_assign = total_assign,
+            };
+            enc.setPipeline(pso);
+            try enc.setTensorReadOnly(tok_sorted_slots, bufSlot(root, "tok_sorted_slots"));
+            try enc.setTensorReadOnly(tok_route_weights, bufSlot(root, "tok_route_weights"));
+            try enc.setTensorReadOnly(moe_down_out, bufSlot(root, "moe_down_out"));
+            try enc.setTensor(out_bf16, bufSlot(root, "out_bf16"));
+            try enc.setValue(w2b.Wave2MoeWeightedGatherReduceParams, &p, paramsSlot(root));
+            try enc.dispatchThreadgroups(.{ ceilDiv(d_dim, 256), m_rows, 1 }, .{ 256, 1, 1 });
         }
 
         // ── Family 6: Seq Conv / Block-Pool / Attention (6 graphs) ───────────

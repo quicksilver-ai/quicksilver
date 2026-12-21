@@ -1162,7 +1162,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .nax_int8 => dev_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 99), dev_qwen4);
+    try std.testing.expectEqual(@as(usize, 100), dev_qwen4);
     try std.testing.expectEqual(@as(usize, 17), dev_smoke);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), dev_nax_int8);
@@ -1186,7 +1186,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .nax_int8 => aot_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 197), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 200), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_int8);
@@ -1696,13 +1696,13 @@ test "fusion Wave 2A: CPU reference oracle self-checks (involution, roundtrips, 
     try std.testing.expectEqualSlices(u16, &h_src, &h_col);
 }
 
-test "fusion Wave 2B: all 22 remaining KGDAG model-op graphs validate across Metal/CUDA/HIP/RDNA4 (52/52 = 100% coverage)" {
+test "fusion Wave 2B: all 23 remaining KGDAG model-op graphs validate across Metal/CUDA/HIP/RDNA4 (50 Wave 2 graphs)" {
     const a = std.testing.allocator;
     const w2 = graphs.wave2;
     const w2b = graphs.wave2b;
-    try std.testing.expectEqual(@as(usize, 22), w2b.ALL_WAVE2B_GRAPHS.len);
-    // 27 Wave 2A graphs (30 legacy helpers) + 22 Wave 2B graphs (22 legacy helpers) = 49 graphs covering 52/52 helpers!
-    try std.testing.expectEqual(@as(usize, 49), w2.ALL_WAVE2_GRAPHS.len + w2b.ALL_WAVE2B_GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 23), w2b.ALL_WAVE2B_GRAPHS.len);
+    // 27 Wave 2A graphs + 23 Wave 2B graphs = 50 graphs covering 52/52 legacy helpers + deterministic zero-atomic MoE gather-reduce!
+    try std.testing.expectEqual(@as(usize, 50), w2.ALL_WAVE2_GRAPHS.len + w2b.ALL_WAVE2B_GRAPHS.len);
 
     inline for (w2b.ALL_WAVE2B_GRAPHS) |g| {
         // 1. Validate on all 4 backends (portable C++14 cores + swappable hooks, zero standalone kernels).
@@ -1802,7 +1802,8 @@ test "fusion Wave 2B: CPU reference oracle self-checks (MLA pack/unpack roundtri
     try std.testing.expect(std.math.isFinite(sp_neg) and sp_neg > 0.0);
     try std.testing.expectApproxEqRel(sp_neg_exact, sp_neg, 1e-6);
 
-    // 3. Q4 MoE router CSR offsets sum to M * K with normalized weights summing to 1.0 per token.
+    // 3. Q4 MoE router CSR offsets sum to M * K with normalized weights summing to 1.0 per token,
+    //    and token-major `tok_sorted_slots` + `tok_route_weights` feed `moeWeightedGatherReduce` deterministically.
     const probs = [_]u16{
         qs.f32ToBf16(0.1), qs.f32ToBf16(0.5), qs.f32ToBf16(0.3), qs.f32ToBf16(0.5),
         qs.f32ToBf16(0.2), qs.f32ToBf16(0.2), qs.f32ToBf16(0.2), qs.f32ToBf16(0.2),
@@ -1812,8 +1813,30 @@ test "fusion Wave 2B: CPU reference oracle self-checks (MLA pack/unpack roundtri
     var di: [4]u32 = undefined;
     var si: [4]u32 = undefined;
     var rw: [4]f32 = undefined;
-    refb.q4MoeTopkCsrPack(&probs, &eo, &ti, &di, &si, &rw, 2, 4, 2);
+    var tss: [4]u32 = undefined;
+    var trw: [4]f32 = undefined;
+    refb.q4MoeTopkCsrPack(&probs, &eo, &ti, &di, &si, &rw, &tss, &trw, 2, 4, 2);
     try std.testing.expectEqual(@as(u32, 0), eo[0]);
     try std.testing.expectEqual(@as(u32, 4), eo[4]);
     try std.testing.expectEqualSlices(u32, &ti, &si);
+    for (0..2) |m| {
+        for (0..2) |ki| {
+            const slot = tss[m * 2 + ki];
+            try std.testing.expectEqual(@as(u32, @intCast(m)), ti[slot]);
+            try std.testing.expectEqual(rw[slot], trw[m * 2 + ki]);
+        }
+    }
+    const down_out = [_]u16{
+        qs.f32ToBf16(1.0), qs.f32ToBf16(-2.0),
+        qs.f32ToBf16(3.0), qs.f32ToBf16(4.0),
+        qs.f32ToBf16(-5.0), qs.f32ToBf16(6.0),
+        qs.f32ToBf16(7.0), qs.f32ToBf16(-8.0),
+    };
+    var gathered: [4]u16 = undefined;
+    refb.moeWeightedGatherReduce(&down_out, &tss, &trw, &gathered, 2, 2, 2, 4);
+    var scattered_f32: [4]f32 = undefined;
+    refb.ds41WeightedScatterAdd(&down_out, &si, &rw, &scattered_f32, 2, 2, 4);
+    for (0..4) |idx| {
+        try std.testing.expectEqual(qs.f32ToBf16(scattered_f32[idx]), gathered[idx]);
+    }
 }

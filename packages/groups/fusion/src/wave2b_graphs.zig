@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Wave 2B Composable KGDAG Graphs — Remaining 22 Qwen4 + DeepSeek-V4.1 Model Ops.
+//! Wave 2B Composable KGDAG Graphs — Remaining 23 Qwen4 + DeepSeek-V4.1 Model Ops.
 //!
-//! Completes 100% (52/52) legacy `gpu_ops.zig` helper coverage with ZERO standalone kernels:
+//! Completes 100% (52/52) legacy `gpu_ops.zig` helper coverage plus deterministic zero-atomic
+//! `MoeWeightedGatherReduce` (50 total Wave 2 graphs) with ZERO standalone kernels:
 //! - Family 4 (11 graphs): Split / Norm / RoPE / MLA-Pack (`StridedLayoutCore`, `RowNormQuantCore`, `RopeSplitCore`)
-//! - Family 5 (4 graphs): MoE Router / CSR Pack / Weighted Scatter / Grouped-Linear (`MoeRouterScatterCore`)
+//! - Family 5 (5 graphs): MoE Router / CSR Pack / Weighted Scatter / Grouped-Linear / Weighted Gather-Reduce (`MoeRouterScatterCore`)
 //! - Family 6 (6 graphs): Causal Conv1D / Block-Pool / 2x Compress / Masked SDPA / Chunked MLA (`SeqPoolConvAttnCore`)
 //! - Family 7 (1 graph): Table Gather & Quantized Lookup-Gate (`TableLookupGateCore` + HINT4XL loader)
 //! Every node & core uses `tree.KernelNode.init` / `tree.MapCore.initMinimalMetal` with zero
@@ -252,6 +253,18 @@ const CTX_SCATTER_LOAD: c.ContextMask = .{
     .head_idx = false,
 };
 
+const CTX_MOE_CSR_STORE: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = true,
+    .batch_idx = false,
+    .group_idx = true,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
+
 const CTX_CONV_LOAD: c.ContextMask = .{
     .row_idx = false,
     .col_idx = true,
@@ -458,6 +471,7 @@ pub const MOE_Q4_ROUTER_CORE_CONTRACT: c.NodeContract = .{
         .{ .name = "token_indices", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
         .{ .name = "id_indices", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
         .{ .name = "scatter_indices", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        .{ .name = "tok_sorted_slots", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
         .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
         .{ .name = "num_experts", .spec = .scalar_u32, .required = true },
         .{ .name = "top_k", .spec = .scalar_u32, .required = true },
@@ -484,6 +498,7 @@ pub const MOE_DS41_ROUTER_CORE_CONTRACT: c.NodeContract = .{
         .{ .name = "token_indices", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
         .{ .name = "id_indices", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
         .{ .name = "scatter_indices", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        .{ .name = "tok_sorted_slots", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
         .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
         .{ .name = "num_experts", .spec = .scalar_u32, .required = true },
         .{ .name = "top_k", .spec = .scalar_u32, .required = true },
@@ -539,6 +554,31 @@ pub const MOE_WOA_CORE_CONTRACT: c.NodeContract = .{
         .{ .name = "og", .spec = .scalar_u32, .required = true },
         .{ .name = "ol", .spec = .scalar_u32, .required = true },
         .{ .name = "group_in", .spec = .scalar_u32, .required = true },
+    },
+    .needs_context = c.ContextMask.empty,
+    .load_schedule = .default,
+    .block_m = 1,
+    .block_k = 1,
+    .cpp_symbol = "MoeRouterScatterCore",
+    .cpp_header = MOE_HDR,
+};
+
+pub const MOE_GATHER_REDUCE_CORE_CONTRACT: c.NodeContract = .{
+    .role = .core_map,
+    .in_arity = 1,
+    .out_arity = 1,
+    .granularity = .element,
+    .supported_tiles = &TILE_1x64x16,
+    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+    .width_ratio = RATIO_1_1,
+    .output_transform = .none,
+    .operands = &.{
+        .{ .name = "tok_sorted_slots", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        .{ .name = "tok_route_weights", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+        .{ .name = "d_dim", .spec = .scalar_u32, .required = true },
+        .{ .name = "top_k", .spec = .scalar_u32, .required = true },
+        .{ .name = "total_assign", .spec = .scalar_u32, .required = true },
     },
     .needs_context = c.ContextMask.empty,
     .load_schedule = .default,
@@ -1252,14 +1292,15 @@ pub fn build(
 
         pub const node_wave2_moe_csr_store_hook: tree.KernelNode = makeNode(
             "wave2_moe_csr_store_hook",
-            .hook_epilogue,
+            .tee_store,
             1,
-            1,
+            2,
             .{ .in = VT_U32, .out = VT_F32 },
             &.{
                 .{ .name = "route_weights", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+                .{ .name = "tok_route_weights", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
             },
-            CTX_COL_ONLY,
+            CTX_MOE_CSR_STORE,
             "Wave2MoeCsrStoreHook",
             MOE_HDR,
             null,
@@ -1326,6 +1367,36 @@ pub fn build(
             null,
         );
 
+        pub const node_wave2_moe_weighted_gather_load_f32: tree.KernelNode = makeNode(
+            "wave2_moe_weighted_gather_load_f32",
+            .source_loader,
+            0,
+            1,
+            .{ .in = VT_BF16, .out = VT_F32 },
+            &.{
+                .{ .name = "moe_down_out", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            },
+            CTX_SCATTER_LOAD,
+            "Wave2MoeWeightedGatherLoadF32",
+            MOE_HDR,
+            null,
+        );
+
+        pub const node_wave2_moe_weighted_gather_store_bf16: tree.KernelNode = makeNode(
+            "wave2_moe_weighted_gather_store_bf16",
+            .hook_epilogue,
+            1,
+            1,
+            .{ .in = VT_F32, .out = VT_BF16 },
+            &.{
+                .{ .name = "out_bf16", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            },
+            CTX_ROW_COL_LEN,
+            "Wave2MoeWeightedGatherStoreBf16",
+            MOE_HDR,
+            null,
+        );
+
         pub const graph_wave2_q4_moe_topk_csr_pack = makeF32Graph(
             "wave2_q4_moe_topk_csr_pack",
             MOE_Q4_ROUTER_CORE_CONTRACT,
@@ -1353,6 +1424,13 @@ pub fn build(
             0,
             &node_wave2_grouped_woa_load_f32,
             &node_wave2_grouped_woa_store_bf16,
+        );
+        pub const graph_wave2_moe_weighted_gather_reduce = makeF32Graph(
+            "wave2_moe_weighted_gather_reduce",
+            MOE_GATHER_REDUCE_CORE_CONTRACT,
+            0,
+            &node_wave2_moe_weighted_gather_load_f32,
+            &node_wave2_moe_weighted_gather_store_bf16,
         );
 
         // ── Family 6: Seq Conv / Block-Pool / Attention (`SeqPoolConvAttnCore`, 6 graphs) ──
@@ -1623,7 +1701,7 @@ pub fn build(
             &node_wave2_table_lookup_gate_store_bf16,
         );
 
-        /// Complete ordered table of all 22 Wave 2B KGDAG graphs (bringing Wave 2A + 2B to 49 graphs covering 52/52 legacy helpers).
+        /// Complete ordered table of all 23 Wave 2B KGDAG graphs (bringing Wave 2A + 2B to 50 graphs covering 52/52 legacy helpers + deterministic zero-atomic MoE gather-reduce).
         pub const ALL_WAVE2B_GRAPHS = [_]tree.Graph{
             // Family 4: Split / Norm / RoPE / MLA-Pack (11 graphs)
             graph_wave2_ds41_split_kv,
@@ -1637,11 +1715,12 @@ pub fn build(
             graph_wave2_ple_hf_gate_norm,
             graph_wave2_ds41_split_q_yarn_rope,
             graph_wave2_ds41_yarn_rope_1h,
-            // Family 5: MoE Router / CSR / Scatter / Grouped-Linear (4 graphs)
+            // Family 5: MoE Router / CSR / Scatter / Grouped-Linear / Weighted Gather-Reduce (5 graphs)
             graph_wave2_q4_moe_topk_csr_pack,
             graph_wave2_ds41_moe_router_csr,
             graph_wave2_ds41_weighted_scatter_add,
             graph_wave2_ds41_grouped_woa,
+            graph_wave2_moe_weighted_gather_reduce,
             // Family 6: Seq Conv / Block-Pool / Attention (6 graphs)
             graph_wave2_gdn_causal_conv1d_silu,
             graph_wave2_qsa_mean_pool,
@@ -1669,6 +1748,7 @@ pub fn build(
         pub const Wave2Ds41MoeRouterCsrParams = params.HostParamsType(graph_wave2_ds41_moe_router_csr.single);
         pub const Wave2Ds41WeightedScatterAddParams = params.HostParamsType(graph_wave2_ds41_weighted_scatter_add.single);
         pub const Wave2Ds41GroupedWoaParams = params.HostParamsType(graph_wave2_ds41_grouped_woa.single);
+        pub const Wave2MoeWeightedGatherReduceParams = params.HostParamsType(graph_wave2_moe_weighted_gather_reduce.single);
         pub const Wave2GdnCausalConv1dSiluParams = params.HostParamsType(graph_wave2_gdn_causal_conv1d_silu.single);
         pub const Wave2QsaMeanPoolParams = params.HostParamsType(graph_wave2_qsa_mean_pool.single);
         pub const Wave2Ds41Compress2xMeanParams = params.HostParamsType(graph_wave2_ds41_compress2x_mean.single);

@@ -2,7 +2,8 @@
 // Portable C++14 Wave 2B MoE Router / CSR Pack / Weighted Scatter / Grouped-Linear KGDAG Core
 // (`MoeRouterScatterCore`) plus swappable scoring, scatter, and grouped-linear hooks
 // (Metal MSL, CUDA/NVPTX, AMD HIP, Host).
-// Covers `q4_moe_topk_csr_pack`, `ds41_moe_router_csr`, `ds41_weighted_scatter_add`, `ds41_grouped_woa`.
+// Covers `q4_moe_topk_csr_pack`, `ds41_moe_router_csr`, `ds41_weighted_scatter_add`, `ds41_grouped_woa`,
+// and deterministic zero-atomic `moe_weighted_gather_reduce`.
 // Assembled after `qs_kernel.h` and the generated ABI header via `assemblePortableUnits`.
 
 namespace qs_cores {
@@ -289,8 +290,11 @@ struct MoeRouterScatterDispatch<0u> {
                 write_pos[e] = pos + 1u;
                 b.qs__op_token_indices[pos] = tok;
                 b.qs__op_scatter_indices[pos] = tok;
+                b.qs__op_tok_sorted_slots[(qs_u64)tok * (qs_u64)K + (qs_u64)k] = pos;
                 const float wt = MoeRouterScorePolicy<InNode::kRouterMode>::route_weight(probs[e], w_sum, K, p);
+                coord.row_idx = tok;
                 coord.col_idx = pos;
+                coord.k_idx = k;
                 (void)Binding::eval_store(qs_f32_to_bits(wt), b, p, coord);
             }
         }
@@ -396,6 +400,55 @@ struct MoeRouterScatterDispatch<2u> {
     }
 };
 
+// OpKind 3: Deterministic atomic-free fixed-order weighted gather-reduce (`moe_weighted_gather_reduce`).
+// Computes `out[m, h] = bfloat(sum_{ki=0..top_k-1} tok_route_weights[m, ki] * float(moe_down_out[tok_sorted_slots[m, ki], h]))`
+// in strict rank order `ki = 0..top_k-1` in FP32 with ZERO float atomics, rounding once to BF16.
+// Grid: (ceil(d_dim / 256), m_rows, 1), TG: (256, 1, 1), zero smem.
+template <>
+struct MoeRouterScatterDispatch<3u> {
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p,
+        QS_SHARED_PTR(qs_u8) smem
+        QS_METAL_MIN_ATTRS
+    ) {
+        (void)smem;
+        const qs_u32 tid = QS_HW_WARP_ID() * QS_HW_WARP_SIZE + QS_HW_LANE_ID();
+        const qs_u32 h = QS_BLOCK_IDX_X() * 256u + tid;
+        const qs_u32 m = QS_BLOCK_IDX_Y();
+        const qs_u32 m_rows = p.qs__op_m_rows;
+        const qs_u32 d_dim = p.qs__op_d_dim;
+        const qs_u32 top_k = p.qs__op_top_k;
+        const qs_u32 total_assign = p.qs__op_total_assign;
+        if (h >= d_dim || m >= m_rows) return;
+
+        typename Binding::Coord coord;
+        coord.row_idx = m;
+        coord.col_idx = h;
+        coord.k_idx = 0u;
+        coord.batch_idx = m_rows;
+        coord.group_idx = top_k;
+        coord.lane_idx = tid & 31u;
+        coord.warp_idx = tid >> 5u;
+        coord.row_len = d_dim;
+        coord.head_idx = 0u;
+
+        const qs_u64 tok_base = (qs_u64)m * (qs_u64)top_k;
+        float acc = 0.0f;
+        for (qs_u32 ki = 0u; ki < top_k; ++ki) {
+            const qs_u32 slot = b.qs__op_tok_sorted_slots[tok_base + (qs_u64)ki];
+            const float wt = b.qs__op_tok_route_weights[tok_base + (qs_u64)ki];
+            if (slot < total_assign) {
+                coord.k_idx = slot;
+                const float val = Binding::eval_in(b, p, coord);
+                acc = qs_fma(wt, val, acc);
+            }
+        }
+        (void)Binding::eval_store(acc, b, p, coord);
+    }
+};
+
 struct MoeRouterScatterCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -464,6 +517,8 @@ struct Wave2MoeCsrStoreHook {
     static QS_DEVICE QS_FORCEINLINE float apply(qs_u32 wt_bits, QS_CONST_REF(CtxT) ctx) {
         const float wt = qs_bits_to_f32(wt_bits);
         ctx.qs__op_route_weights[ctx.col_idx] = wt;
+        const qs_u64 tok_slot = (qs_u64)ctx.row_idx * (qs_u64)ctx.group_idx + (qs_u64)ctx.k_idx;
+        ctx.qs__op_tok_route_weights[tok_slot] = wt;
         return wt;
     }
 };
@@ -502,6 +557,23 @@ struct Wave2GroupedWoaStoreBf16 {
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float acc, QS_CONST_REF(CtxT) ctx) {
         const qs_bf16 out = qs_f32_to_bf16_rne(acc);
         ctx.qs__op_o_lora[((qs_u64)ctx.row_idx * (qs_u64)ctx.batch_idx + (qs_u64)ctx.head_idx) * (qs_u64)ctx.group_idx + (qs_u64)ctx.col_idx] = out;
+        return out;
+    }
+};
+
+struct Wave2MoeWeightedGatherLoadF32 {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return qs_bf16_to_f32(ctx.qs__op_moe_down_out[(qs_u64)ctx.k_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx]);
+    }
+};
+
+struct Wave2MoeWeightedGatherStoreBf16 {
+    enum { kMoeOp = 3u };
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float acc, QS_CONST_REF(CtxT) ctx) {
+        const qs_bf16 out = qs_f32_to_bf16_rne(acc);
+        ctx.qs__op_out_bf16[(qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx] = out;
         return out;
     }
 };

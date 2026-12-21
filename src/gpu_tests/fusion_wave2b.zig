@@ -1,8 +1,9 @@
 //! Live Apple Silicon Metal + NAX GPU parity tests for Wave 2B composable KGDAG model ops.
-//! Covers ALL remaining 22 Wave 2B KGDAG graphs across 4 families (bringing Wave 2A + 2B to
-//! 49 graphs covering 52/52 = 100% of legacy `gpu_ops.zig` helpers with ZERO standalone kernels):
+//! Covers ALL remaining 23 Wave 2B KGDAG graphs across 4 families (bringing Wave 2A + 2B to
+//! 50 graphs covering 52/52 = 100% of legacy `gpu_ops.zig` helpers plus deterministic zero-atomic
+//! `MoeWeightedGatherReduce` with ZERO standalone kernels):
 //! - Family 4: Split / Norm / RoPE / MLA-Pack (`StridedLayoutCore`, `RowNormQuantCore`, `RopeSplitCore` — 11 graphs)
-//! - Family 5: MoE Router / CSR Pack / Weighted Scatter / Grouped-Linear (`MoeRouterScatterCore` — 4 graphs)
+//! - Family 5: MoE Router / CSR Pack / Weighted Scatter / Grouped-Linear / Weighted Gather-Reduce (`MoeRouterScatterCore` — 5 graphs)
 //! - Family 6: Causal Conv1D / Block-Pool / 2x Compress / Masked SDPA / Chunked MLA (`SeqPoolConvAttnCore` — 6 graphs)
 //! - Family 7: Table Gather & Quantized Lookup-Gate (`TableLookupGateCore` + HINT4XL — 1 graph)
 
@@ -63,7 +64,7 @@ test "gpu: wave2 family4 Split/Norm/RoPE/MLA-Pack parity (11 KGDAG graphs)" {
     defer ctx.deinit();
     try requireNax(ctx.dev.info, "wave2 family4 Split/Norm/RoPE/MLA-Pack parity");
 
-    // Precompile all 22 Wave 2B generated pipelines cleanly up front (verifies zero JIT errors).
+    // Precompile all 23 Wave 2B generated pipelines cleanly up front (verifies zero JIT errors).
     try wave2b.precompileAll(&ctx);
 
     var st: u64 = 0x2B04_F404;
@@ -449,7 +450,7 @@ test "gpu: wave2 family4 Split/Norm/RoPE/MLA-Pack parity (11 KGDAG graphs)" {
     }
 }
 
-test "gpu: wave2 family5 MoeRouterScatterCore parity (4 KGDAG graphs)" {
+test "gpu: wave2 family5 MoeRouterScatterCore parity (5 KGDAG graphs + 20/20 zero-atomic determinism)" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     try requireNax(ctx.dev.info, "wave2 family5 MoeRouterScatterCore parity");
@@ -485,10 +486,14 @@ test "gpu: wave2 family5 MoeRouterScatterCore parity (4 KGDAG graphs)" {
         defer out_si.deinit();
         var out_rw = try GuardedOutTensor.init(&ctx, &.{@intCast(tot_assign)}, .float32);
         defer out_rw.deinit();
+        var out_tss = try GuardedOutTensor.init(&ctx, &.{ @intCast(m_rows), @intCast(top_k) }, .uint32);
+        defer out_tss.deinit();
+        var out_trw = try GuardedOutTensor.init(&ctx, &.{ @intCast(m_rows), @intCast(top_k) }, .float32);
+        defer out_trw.deinit();
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try wave2b.encodeQ4MoeTopkCsrPack(&ctx, &enc, t_probs, out_eo.tensor, out_ti.tensor, out_di.tensor, out_si.tensor, out_rw.tensor, @intCast(m_rows), @intCast(n_exp), @intCast(top_k));
+        try wave2b.encodeQ4MoeTopkCsrPack(&ctx, &enc, t_probs, out_eo.tensor, out_ti.tensor, out_di.tensor, out_si.tensor, out_rw.tensor, out_tss.tensor, out_trw.tensor, @intCast(m_rows), @intCast(n_exp), @intCast(top_k));
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -497,6 +502,8 @@ test "gpu: wave2 family5 MoeRouterScatterCore parity (4 KGDAG graphs)" {
         try out_di.expectGuardIntact();
         try out_si.expectGuardIntact();
         try out_rw.expectGuardIntact();
+        try out_tss.expectGuardIntact();
+        try out_trw.expectGuardIntact();
 
         const want_eo = try a.alloc(u32, n_exp + 1);
         defer a.free(want_eo);
@@ -508,13 +515,19 @@ test "gpu: wave2 family5 MoeRouterScatterCore parity (4 KGDAG graphs)" {
         defer a.free(want_si);
         const want_rw = try a.alloc(f32, tot_assign);
         defer a.free(want_rw);
+        const want_tss = try a.alloc(u32, tot_assign);
+        defer a.free(want_tss);
+        const want_trw = try a.alloc(f32, tot_assign);
+        defer a.free(want_trw);
 
-        ref.q4MoeTopkCsrPack(p_sl, want_eo, want_ti, want_di, want_si, want_rw, m_rows, n_exp, top_k);
+        ref.q4MoeTopkCsrPack(p_sl, want_eo, want_ti, want_di, want_si, want_rw, want_tss, want_trw, m_rows, n_exp, top_k);
         try std.testing.expectEqualSlices(u32, want_eo, out_eo.buf.sliceAs(u32, n_exp + 1).?);
         try std.testing.expectEqualSlices(u32, want_ti, out_ti.buf.sliceAs(u32, tot_assign).?);
         try std.testing.expectEqualSlices(u32, want_di, out_di.buf.sliceAs(u32, tot_assign).?);
         try std.testing.expectEqualSlices(u32, want_si, out_si.buf.sliceAs(u32, tot_assign).?);
         try expectF32Close(want_rw, out_rw.buf.sliceAs(f32, tot_assign).?, 1e-6, 1e-6);
+        try std.testing.expectEqualSlices(u32, want_tss, out_tss.buf.sliceAs(u32, tot_assign).?);
+        try expectF32Close(want_trw, out_trw.buf.sliceAs(f32, tot_assign).?, 1e-6, 1e-6);
     }
 
     // 13. ds41_moe_router_csr (ALL 3 scoring modes: sigmoid=0, softmax=1, sqrtsoftplus=2 + bias + group-top-K + NaN guard).
@@ -550,6 +563,10 @@ test "gpu: wave2 family5 MoeRouterScatterCore parity (4 KGDAG graphs)" {
         defer a.free(want_si);
         const want_rw = try a.alloc(f32, tot_assign);
         defer a.free(want_rw);
+        const want_tss = try a.alloc(u32, tot_assign);
+        defer a.free(want_tss);
+        const want_trw = try a.alloc(f32, tot_assign);
+        defer a.free(want_trw);
 
         inline for ([_]u32{ 0, 1, 2 }) |sf| {
             var out_eo = try GuardedOutTensor.init(&ctx, &.{@intCast(n_exp + 1)}, .uint32);
@@ -562,6 +579,10 @@ test "gpu: wave2 family5 MoeRouterScatterCore parity (4 KGDAG graphs)" {
             defer out_si.deinit();
             var out_rw = try GuardedOutTensor.init(&ctx, &.{@intCast(tot_assign)}, .float32);
             defer out_rw.deinit();
+            var out_tss = try GuardedOutTensor.init(&ctx, &.{ @intCast(m_rows), @intCast(top_k) }, .uint32);
+            defer out_tss.deinit();
+            var out_trw = try GuardedOutTensor.init(&ctx, &.{ @intCast(m_rows), @intCast(top_k) }, .float32);
+            defer out_trw.deinit();
 
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
@@ -575,6 +596,8 @@ test "gpu: wave2 family5 MoeRouterScatterCore parity (4 KGDAG graphs)" {
                 out_di.tensor,
                 out_si.tensor,
                 out_rw.tensor,
+                out_tss.tensor,
+                out_trw.tensor,
                 @intCast(m_rows),
                 @intCast(n_exp),
                 @intCast(top_k),
@@ -593,13 +616,17 @@ test "gpu: wave2 family5 MoeRouterScatterCore parity (4 KGDAG graphs)" {
             try out_di.expectGuardIntact();
             try out_si.expectGuardIntact();
             try out_rw.expectGuardIntact();
+            try out_tss.expectGuardIntact();
+            try out_trw.expectGuardIntact();
 
-            ref.ds41MoeRouterCsr(l_sl, b_bias.sliceAs(f32, n_exp).?, want_eo, want_ti, want_di, want_si, want_rw, m_rows, n_exp, top_k, n_group, topk_group, sf, true, rsf);
+            ref.ds41MoeRouterCsr(l_sl, b_bias.sliceAs(f32, n_exp).?, want_eo, want_ti, want_di, want_si, want_rw, want_tss, want_trw, m_rows, n_exp, top_k, n_group, topk_group, sf, true, rsf);
             try std.testing.expectEqualSlices(u32, want_eo, out_eo.buf.sliceAs(u32, n_exp + 1).?);
             try std.testing.expectEqualSlices(u32, want_ti, out_ti.buf.sliceAs(u32, tot_assign).?);
             try std.testing.expectEqualSlices(u32, want_di, out_di.buf.sliceAs(u32, tot_assign).?);
             try std.testing.expectEqualSlices(u32, want_si, out_si.buf.sliceAs(u32, tot_assign).?);
             try expectF32Close(want_rw, out_rw.buf.sliceAs(f32, tot_assign).?, 1e-5, 1e-6);
+            try std.testing.expectEqualSlices(u32, want_tss, out_tss.buf.sliceAs(u32, tot_assign).?);
+            try expectF32Close(want_trw, out_trw.buf.sliceAs(f32, tot_assign).?, 1e-5, 1e-6);
         }
     }
 
@@ -658,6 +685,87 @@ test "gpu: wave2 family5 MoeRouterScatterCore parity (4 KGDAG graphs)" {
         defer a.free(want_lora);
         ref.ds41GroupedWoa(b_oh.sliceAs(u16, m_rows * og * group_in).?, b_woa.sliceAs(u16, og * ol * group_in).?, want_lora, m_rows, og, ol, group_in);
         try std.testing.expectEqualSlices(u16, want_lora, out_lora.buf.sliceAs(u16, m_rows * og * ol).?);
+    }
+
+    // 15b (graph #50): moe_weighted_gather_reduce — deterministic zero-atomic fixed-order rank reduction.
+    // Proves 0.00e0 (0-ULP) CPU/GPU parity, end-to-end compatibility with CSR router `tok_sorted_slots` +
+    // `tok_route_weights`, and 20/20 0-ULP repeat determinism on Metal.
+    {
+        const m_rows: usize = 7;
+        const n_exp: usize = 32;
+        const top_k: usize = 8;
+        const d_dim: usize = 311;
+        const tot_assign = m_rows * top_k;
+
+        var b_probs = try ctx.allocBuffer(m_rows * n_exp * 2);
+        defer b_probs.deinit();
+        fillRandBf16(b_probs.sliceAs(u16, m_rows * n_exp).?, &st, 0.05, 0.95);
+        const t_probs = try b_probs.asTensor(&.{ @intCast(m_rows), @intCast(n_exp) }, .bfloat16);
+
+        var out_eo = try GuardedOutTensor.init(&ctx, &.{@intCast(n_exp + 1)}, .uint32);
+        defer out_eo.deinit();
+        var out_ti = try GuardedOutTensor.init(&ctx, &.{@intCast(tot_assign)}, .uint32);
+        defer out_ti.deinit();
+        var out_di = try GuardedOutTensor.init(&ctx, &.{@intCast(tot_assign)}, .uint32);
+        defer out_di.deinit();
+        var out_si = try GuardedOutTensor.init(&ctx, &.{@intCast(tot_assign)}, .uint32);
+        defer out_si.deinit();
+        var out_rw = try GuardedOutTensor.init(&ctx, &.{@intCast(tot_assign)}, .float32);
+        defer out_rw.deinit();
+        var out_tss = try GuardedOutTensor.init(&ctx, &.{ @intCast(m_rows), @intCast(top_k) }, .uint32);
+        defer out_tss.deinit();
+        var out_trw = try GuardedOutTensor.init(&ctx, &.{ @intCast(m_rows), @intCast(top_k) }, .float32);
+        defer out_trw.deinit();
+
+        var b_down = try ctx.allocBuffer(tot_assign * d_dim * 2);
+        defer b_down.deinit();
+        fillRandBf16(b_down.sliceAs(u16, tot_assign * d_dim).?, &st, -4.0, 4.0);
+        const t_down = try b_down.asTensor(&.{ @intCast(tot_assign), @intCast(d_dim) }, .bfloat16);
+
+        var out_gather = try GuardedOutTensor.init(&ctx, &.{ @intCast(m_rows), @intCast(d_dim) }, .bfloat16);
+        defer out_gather.deinit();
+
+        // First run router CSR pack -> tok_sorted_slots + tok_route_weights, then gather-reduce.
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try wave2b.encodeQ4MoeTopkCsrPack(&ctx, &enc, t_probs, out_eo.tensor, out_ti.tensor, out_di.tensor, out_si.tensor, out_rw.tensor, out_tss.tensor, out_trw.tensor, @intCast(m_rows), @intCast(n_exp), @intCast(top_k));
+            try wave2b.encodeMoeWeightedGatherReduce(&ctx, &enc, t_down, out_tss.tensor, out_trw.tensor, out_gather.tensor, @intCast(m_rows), @intCast(d_dim), @intCast(top_k), @intCast(tot_assign));
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try out_tss.expectGuardIntact();
+        try out_trw.expectGuardIntact();
+        try out_gather.expectGuardIntact();
+
+        const want_gather = try a.alloc(u16, m_rows * d_dim);
+        defer a.free(want_gather);
+        ref.moeWeightedGatherReduce(
+            b_down.sliceAs(u16, tot_assign * d_dim).?,
+            out_tss.buf.sliceAs(u32, tot_assign).?,
+            out_trw.buf.sliceAs(f32, tot_assign).?,
+            want_gather,
+            m_rows,
+            d_dim,
+            top_k,
+            tot_assign,
+        );
+        const baseline = try a.dupe(u16, out_gather.buf.sliceAs(u16, m_rows * d_dim).?);
+        defer a.free(baseline);
+        // Exact 0.00e0 (0-ULP) parity with CPU oracle.
+        try std.testing.expectEqualSlices(u16, want_gather, baseline);
+
+        // 20/20 repeat determinism: every run must match baseline bit-for-bit (0-ULP).
+        for (0..20) |_| {
+            @memset(out_gather.buf.sliceAs(u16, m_rows * d_dim).?, 0xDEAD);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try wave2b.encodeMoeWeightedGatherReduce(&ctx, &enc, t_down, out_tss.tensor, out_trw.tensor, out_gather.tensor, @intCast(m_rows), @intCast(d_dim), @intCast(top_k), @intCast(tot_assign));
+            enc.end();
+            _ = try cb.commitAndWait();
+            try out_gather.expectGuardIntact();
+            try std.testing.expectEqualSlices(u16, baseline, out_gather.buf.sliceAs(u16, m_rows * d_dim).?);
+        }
     }
 }
 

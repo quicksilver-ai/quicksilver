@@ -2716,7 +2716,7 @@ pub const DEVICE_SMOKE_GRAPHS_TAIL = [_]AotMatrixEntry{
     .{ .graph = wave2.graph_wave2_hc4_collapse_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2.graph_wave2_hc_group_norm_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2.graph_wave2_hc_dynamic_mix_bf16, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
-    // Wave 2B shared Qwen4 + DS41 composable KGDAG model ops (22 graphs -> 49 graphs covering 52/52 legacy helpers)
+    // Wave 2B shared Qwen4 + DS41 composable KGDAG model ops (23 graphs -> 50 graphs covering 52/52 legacy helpers + deterministic zero-atomic MoE gather-reduce)
     .{ .graph = wave2b.graph_wave2_ds41_split_kv, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_pack_q_mla, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_pack_kv_mla, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
@@ -2732,6 +2732,7 @@ pub const DEVICE_SMOKE_GRAPHS_TAIL = [_]AotMatrixEntry{
     .{ .graph = wave2b.graph_wave2_ds41_moe_router_csr, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_weighted_scatter_add, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_grouped_woa, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = wave2b.graph_wave2_moe_weighted_gather_reduce, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_gdn_causal_conv1d_silu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_qsa_mean_pool, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_compress2x_mean, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
@@ -2970,6 +2971,9 @@ pub const PHASE1_AOT_MATRIX_TAIL = [_]AotMatrixEntry{
     .{ .graph = wave2b.graph_wave2_ds41_grouped_woa, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_grouped_woa, .math_order = .fast_lossless, .backend = .cuda, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_ds41_grouped_woa, .math_order = .fast_lossless, .backend = .hip, .group = .qwen4 },
+    .{ .graph = wave2b.graph_wave2_moe_weighted_gather_reduce, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
+    .{ .graph = wave2b.graph_wave2_moe_weighted_gather_reduce, .math_order = .fast_lossless, .backend = .cuda, .group = .qwen4 },
+    .{ .graph = wave2b.graph_wave2_moe_weighted_gather_reduce, .math_order = .fast_lossless, .backend = .hip, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_gdn_causal_conv1d_silu, .math_order = .fast_lossless, .backend = .metal, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_gdn_causal_conv1d_silu, .math_order = .fast_lossless, .backend = .cuda, .group = .qwen4 },
     .{ .graph = wave2b.graph_wave2_gdn_causal_conv1d_silu, .math_order = .fast_lossless, .backend = .hip, .group = .qwen4 },

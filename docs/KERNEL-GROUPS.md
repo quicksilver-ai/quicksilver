@@ -58,7 +58,7 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | Group | Package name | What it holds | `endpoints` | Status on main |
 |---|---|---|---|---|
 | `common` | `quickgroup-common` | The portable C++14 kernel header `include/qs_kernel.h`, smoke kernels, source assembly and kernel validators. | metal, cuda, rdna4, hip | Imported by the runtime; smoke kernel precompiled |
-| `fusion` | `quickgroup-fusion` | The graph model, the generator, every node, graph and build matrix (`src/graphs.zig`), and the smoke, extension and Qwen4 candidate cores and hooks in `kernels/` (listed in `units.zig`). | metal, cuda, rdna4, hip | Precompiled; GPU tests and Qwen4 suites only |
+| `fusion` | `quickgroup-fusion` | The graph model, the generator, every fusion-owned node, graph and build matrix (`src/graphs.zig`, `src/wave2_graphs.zig`, `src/wave2b_graphs.zig`), typed model-op dispatchers and CPU reference oracles (`src/wave2_ops.zig`, `src/wave2b_ops.zig`), and the smoke, extension, Qwen4 candidate, and Wave 2 model-op cores and hooks in `kernels/` (listed in `units.zig`). | metal, cuda, rdna4, hip | Precompiled; GPU tests and Qwen4 suites only |
 | `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders, store hooks, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests only |
 | `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds, store hooks, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests and Qwen4 suites only |
 | `attn` | `quickgroup-attn` | Attention kernels in `shared` and `bf16` parts. The `int8` part has contract types only (`src/int8.zig`). | metal | Precompiled; GPU tests only |
@@ -189,8 +189,8 @@ A rule failure names the parent, child, slot, rule and reason. A missing backend
 
 A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `graphs.zig`). There are two matrices:
 
-- `PHASE1_AOT_MATRIX` drives the C++14 host headers. Its rows for CUDA, HIP and RDNA 4 all carry the `smoke` tag. No fused kernel runs on those backends.
-- `DEVICE_SMOKE_GRAPHS` drives the Metal device sources. Despite its name, it holds every graph with complete device code, including the Qwen4 and NAX graphs. A `comptime` block requires each of its entries to also be in `PHASE1_AOT_MATRIX`, with the same tag.
+- `PHASE1_AOT_MATRIX` drives the C++14 host headers. Portable model-op graphs (such as the Wave 2 model-op modules in `fusion/src/wave2_graphs.zig` and `fusion/src/wave2b_graphs.zig`) register multi-backend rows alongside the `smoke` rows; non-Metal execution remains gated on the corresponding backend bring-up.
+- `DEVICE_SMOKE_GRAPHS` drives the Metal device sources. Despite its name, it holds every graph with complete device code, including the Qwen4, Wave 2 model-op, and NAX graphs. A `comptime` block requires each of its entries to also be in `PHASE1_AOT_MATRIX`, with the same tag.
 
 `contract.pipelineMathMode` sets the math mode of each generated kernel:
 
@@ -229,7 +229,7 @@ flowchart TD
   graphs -.-> zc
 ```
 
-1. Run the rules. `qs-fusion-gen` (`fusion/src/gen_main.zig`) imports `graphs.zig`. The Zig compiler runs the six rules on every matrix graph while it builds the generator. An invalid graph means no generator binary.
+1. Run the rules. `qs-fusion-gen` (`packages/groups/fusion_gen_main.zig`) imports `fusion/src/graphs.zig` alongside the NAX group graph modules. The Zig compiler runs the six rules on every matrix graph while it builds the generator. An invalid graph means no generator binary.
 2. Derive the parameters. `params.HostParamsType` builds the host `Params` struct from the graph, and `params.deriveRootAbiLayout` computes its layout and buffer bindings. The C++ side never declares its own copy.
 3. Write host headers. `qs-fusion-gen --all` writes a C++14 header for each `PHASE1_AOT_MATRIX` row. `fusion/test/gen_verify.cpp` compiles all headers with `-Werror`. Negative tests show that a wrong hook signature does not compile.
 4. Write Metal sources and precompile. `qs-fusion-gen --device-msl` writes a Metal source for each `DEVICE_SMOKE_GRAPHS` row, `fusion_metal_units.zig`, and `fusion_kernels.zig` (imported as `qs_fusion_generated`). `src/metal_units.zig` ingests `fusion_metal_units.zig` into the same single `units` table as the static units, and `qs-aot` precompiles every generated unit for its declared math mode(s) into the embedded `.metallib` table.
