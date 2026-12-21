@@ -30,11 +30,11 @@ reject_code() {
 fail_escape_reader() {
     reject "$qpk" verify --endpoint cpu --device apple-m4
     grep -Fq "qpk verify: $1" log
-    reject "$qpk" licenses
+    reject "$qpk" licenses --endpoint cpu --device apple-m4
     grep -Fq "qpk licenses: $1" log
-    reject "$qpk" notices
+    reject "$qpk" notices --endpoint cpu --device apple-m4
     grep -Fq "qpk notices: $2" log
-    reject "$qpk" path fixture
+    QPK_DEVICE=apple-m4 reject "$qpk" path fixture
     grep -Fq "qpk path: $3" log
     if grep -q OUTSIDE-MARKER log; then
         echo "reader leaked outside text" >&2
@@ -90,13 +90,13 @@ cp -Rp .quickpack/libs/fixture "$work/saved-fixture"
 rm -rf .quickpack/libs
 ln -s "$work/outside/libs" .quickpack/libs
 fail_escape_reader "FAIL fixture: package folder is a symlink or wrong type" "package folder for 'fixture' is not accessible (symlink or wrong type)" "package folder for 'fixture' is a symlink or wrong type"
-reject "$qpk" notices --write="$work/notices-a.md"
+reject "$qpk" notices --endpoint cpu --device apple-m4 --write="$work/notices-a.md"
 test ! -e "$work/notices-a.md"
-reject "$qpk" licenses --write-notices="$work/notices-b.md"
+reject "$qpk" licenses --endpoint cpu --device apple-m4 --write-notices="$work/notices-b.md"
 test ! -e "$work/notices-b.md"
-reject_code 2 "$qpk" scan .quickpack
+reject_code 2 "$qpk" scan --endpoint cpu --device apple-m4 .quickpack
 grep -Fq "path-escape" log
-reject "$qpk" patch edit fixture data
+QPK_DEVICE=apple-m4 reject "$qpk" patch edit fixture data
 grep -q InvalidPath log
 reject "$qpk" install --frozen --offline --endpoint cpu --device apple-m4
 if grep -q OUTSIDE-MARKER log; then
@@ -119,9 +119,9 @@ if grep -q RAN-HELLO log || grep -q OUTSIDE-MARKER log; then
     echo "qpk run executed or leaked on symlinked package folder" >&2
     exit 1
 fi
-reject "$qpk" patch edit fixture data
+QPK_DEVICE=apple-m4 reject "$qpk" patch edit fixture data
 grep -q InvalidPath log
-reject_code 2 "$qpk" scan .quickpack
+reject_code 2 "$qpk" scan --endpoint cpu --device apple-m4 .quickpack
 grep -Fq "path-escape" log
 rm .quickpack/libs/fixture
 cp -Rp "$work/saved-fixture" .quickpack/libs/fixture
@@ -267,22 +267,22 @@ make_v3_github_lock pubmiss fixture quicksilver-ai/quicksilver 5576a7e4a1b0c6f0d
 git -C "$work/pub_missing" init -q -b main
 git -C "$work/pub_missing" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
 git -C "$work/pub_missing" -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
-(cd "$work/pub_missing" && reject "$qpk" publish --check)
+(cd "$work/pub_missing" && reject "$qpk" publish --check --endpoint metal --device apple-m4)
 mv "$work/pub_missing/log" log
 grep -Fq "qpk publish: package 'fixture' not installed" log
-reject "$qpk" patch edit fixture data
-reject "$qpk" path fixture
+QPK_DEVICE=apple-m4 reject "$qpk" patch edit fixture data
+QPK_DEVICE=apple-m4 reject "$qpk" path fixture
 grep -Fq "qpk path: package 'fixture' is not installed" log
-reject_code 2 "$qpk" licenses
+reject_code 2 "$qpk" licenses --endpoint cpu --device apple-m4
 grep -Fq "NOT INSTALLED" log
-reject_code 1 "$qpk" licenses --write-notices="$work/notices-c.md"
+reject_code 1 "$qpk" licenses --endpoint cpu --device apple-m4 --write-notices="$work/notices-c.md"
 grep -Fq "packages not installed: fixture" log
 test ! -e "$work/notices-c.md"
-reject "$qpk" notices
+reject "$qpk" notices --endpoint cpu --device apple-m4
 grep -Fq "packages not installed: fixture" log
-reject "$qpk" notices --write="$work/notices-d.md"
+reject "$qpk" notices --endpoint cpu --device apple-m4 --write="$work/notices-d.md"
 test ! -e "$work/notices-d.md"
-reject_code 2 "$qpk" scan .quickpack
+reject_code 2 "$qpk" scan --endpoint cpu --device apple-m4 .quickpack
 grep -Fq "package-missing" log
 reject "$qpk" install --offline --frozen --endpoint cpu --device apple-m4
 grep -Fq "StoreMiss" log
@@ -351,11 +351,34 @@ libs:
     repo: quicksilver-ai/quicksilver
     rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
-make_v3_github_lock subapp subdep quicksilver-ai/quicksilver 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8 sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > packages/sub/quickpack.lock
+subdep_tree_sha=$(python3 - packages/sub/.quickpack/libs/subdep <<'PY'
+import hashlib, os, sys
+root = sys.argv[1]
+entries = []
+for dp, dns, fns in os.walk(root):
+    dns.sort(); fns.sort()
+    for d in dns:
+        p = os.path.join(dp, d)
+        entries.append((os.path.relpath(p, root).replace(os.sep, "/"), "D", os.lstat(p).st_mode & 0o7757, p))
+    for f in fns:
+        p = os.path.join(dp, f)
+        entries.append((os.path.relpath(p, root).replace(os.sep, "/"), "F", os.lstat(p).st_mode & 0o7757, p))
+entries.sort(key=lambda e: e[0])
+h = hashlib.sha256()
+for rel, kind, mode, p in entries:
+    if kind == "F":
+        fh = hashlib.sha256(open(p, "rb").read()).hexdigest()
+        h.update(f"F\0{rel}\0{mode:o}\0{fh}\n".encode())
+    else:
+        h.update(f"D\0{rel}\0{mode:o}\n".encode())
+print("sha256-tree-v2:" + h.hexdigest())
+PY
+)
+make_v3_github_lock subapp subdep quicksilver-ai/quicksilver 5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8 "$subdep_tree_sha" > packages/sub/quickpack.lock
 git init -q -b main
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add -A
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm init
-"$qpk" publish --check >log 2>&1
+"$qpk" publish --check --endpoint metal --device apple-m4 >log 2>&1
 grep -Fq "ok subapp@0.1.0 (packages/sub)" log
 if grep -q BLOCKED log; then
     echo "publish of sub read the cwd store instead of the package store" >&2
@@ -364,7 +387,7 @@ fi
 printf 'version: 4\nsections: {}\n' > packages/sub/quickpack.lock
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture add packages/sub/quickpack.lock
 git -c commit.gpgsign=false -c user.name=fixture -c user.email=fixture commit -qm empty-sub-lock
-reject "$qpk" publish --check
+reject "$qpk" publish --check --endpoint metal --device apple-m4
 grep -Fq "missing entry for required dependency 'subdep'" log
 
 # Oversize `qpk patch edit` target (> 16 MiB) fails closed with FileTooBig,
@@ -387,7 +410,7 @@ libs:
 YAML
 "$qpk" install --endpoint cpu --device apple-m4
 cp quickpack.yaml quickpack.yaml.before
-reject "$qpk" patch edit fixture bigdata
+QPK_DEVICE=apple-m4 reject "$qpk" patch edit fixture bigdata
 grep -q FileTooBig log
 test ! -e patches/fixture/bigdata
 cmp -s quickpack.yaml quickpack.yaml.before
@@ -758,9 +781,9 @@ for sp in ".quickpack/libs/p" "./.quickpack/libs/p" "$proj_real/.quickpack/libs/
     grep -Fq "$want_obj" log
     grep -Fq "unexpected-native-binary" log
 done
-(cd .quickpack && reject_code 2 "$qpk" scan libs/p && grep -Fq "$want_obj" log && grep -Fq "unexpected-native-binary" log)
-(cd .quickpack/libs && reject_code 2 "$qpk" scan p && grep -Fq "$want_obj" log && grep -Fq "unexpected-native-binary" log)
-(cd .quickpack/libs/p && reject_code 2 "$qpk" scan . && grep -Fq "$want_obj" log && grep -Fq "unexpected-native-binary" log)
+(cd .quickpack && reject_code 2 "$qpk" scan libs/p && grep -Fq "$want_obj" log && grep -Fq "unexpected-native-binary" log && rm -f log)
+(cd .quickpack/libs && reject_code 2 "$qpk" scan p && grep -Fq "$want_obj" log && grep -Fq "unexpected-native-binary" log && rm -f log)
+(cd .quickpack/libs/p && reject_code 2 "$qpk" scan . && grep -Fq "$want_obj" log && grep -Fq "unexpected-native-binary" log && rm -f log)
 reject_code 2 "$qpk" scan
 grep -Fq "$want_obj" log
 (cd src && reject_code 2 "$qpk" scan && grep -Fq "$want_obj" log)
@@ -896,8 +919,8 @@ cd "$work/scan692_lock"
 lock_proj_real=$(pwd -P)
 "$qpk" install --endpoint cpu --device apple-m4
 cp quickpack.lock good.lock
-"$qpk" scan .quickpack >log 2>&1
-"$qpk" scan . >log 2>&1
+"$qpk" scan --endpoint cpu --device apple-m4 .quickpack >log 2>&1
+"$qpk" scan --endpoint cpu --device apple-m4 . >log 2>&1
 
 for bad_kind in yaml slot; do
     if [ "$bad_kind" = "yaml" ]; then
@@ -907,22 +930,22 @@ for bad_kind in yaml slot; do
     fi
     for sp in "" ".quickpack" "./.quickpack" "$lock_proj_real/.quickpack" "."; do
         if [ -z "$sp" ]; then
-            reject_code 1 "$qpk" scan
+            reject_code 1 "$qpk" scan --endpoint cpu --device apple-m4
         else
-            reject_code 1 "$qpk" scan "$sp"
+            reject_code 1 "$qpk" scan --endpoint cpu --device apple-m4 "$sp"
         fi
         grep -Fq "malformed quickpack.lock" log
     done
 done
 cp good.lock quickpack.lock
-"$qpk" scan .quickpack >log 2>&1
-"$qpk" scan . >log 2>&1
+"$qpk" scan --endpoint cpu --device apple-m4 .quickpack >log 2>&1
+"$qpk" scan --endpoint cpu --device apple-m4 . >log 2>&1
 
 # (i) Project-root scan (`qpk scan .`) does NOT run the store-wide license/package-missing check.
 rm -rf .quickpack/libs/p
-reject_code 2 "$qpk" scan .quickpack
+reject_code 2 "$qpk" scan --endpoint cpu --device apple-m4 .quickpack
 grep -Fq "package-missing" log
-"$qpk" scan . >log 2>&1
+"$qpk" scan --endpoint cpu --device apple-m4 . >log 2>&1
 if grep -Fq "package-missing" log; then
     echo "#692(i): project-root scan must not run store-wide package-missing check" >&2
     exit 1

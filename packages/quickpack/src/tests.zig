@@ -2310,9 +2310,9 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     // Deterministic `THIRD_PARTY_NOTICES.md` generation (identical across repeated runs, preserves copyright + NOTICE + LICENSE).
     var st = try store_mod.Store.openRoot(alloc, store);
     defer st.close();
-    const notices1 = try lf.generateNotices(alloc, std.testing.io, &st, m.name, m.version);
+    const notices1 = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &st, m.name, m.version);
     defer alloc.free(notices1);
-    const notices2 = try lf.generateNotices(alloc, std.testing.io, &st, m.name, m.version);
+    const notices2 = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &st, m.name, m.version);
     defer alloc.free(notices2);
     try std.testing.expectEqualStrings(notices1, notices2);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "# Third-Party Software Notices") != null);
@@ -2487,7 +2487,7 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     // `THIRD_PARTY_NOTICES.md` includes the adapted package with its post-adapter license.
     var st_adapt = try store_mod.Store.openRoot(alloc, store);
     defer st_adapt.close();
-    const notices_md = try lf.generateNotices(alloc, std.testing.io, &st_adapt, m.name, m.version);
+    const notices_md = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &st_adapt, m.name, m.version);
     defer alloc.free(notices_md);
     try std.testing.expect(std.mem.indexOf(u8, notices_md, "adapted_apache") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices_md, "| `adapted_apache` | `1.0.0` | `Apache-2.0` | direct |") != null);
@@ -9071,11 +9071,6 @@ test "#953: dep target: refused, triple-only Lock v4 sections, earlier-v4 policy
     defer lf_rt.deinit();
     try std.testing.expectEqual(@as(usize, 2), lf_rt.sections.items.len);
 
-    // allEntriesAlloc (R3) covers all sections deduplicated by (kind, name).
-    const all_entries = try lf_rt.allEntriesAlloc(alloc);
-    defer alloc.free(all_entries);
-    try std.testing.expectEqual(@as(usize, 4), all_entries.len);
-
     // providedBackendsUnionAlloc returns deduplicated sorted union across sections.
     const pb_union = try lf_rt.providedBackendsUnionAlloc(alloc);
     defer {
@@ -9935,82 +9930,6 @@ test "#306 slice A: qpk local overlay enforces narrow-only capacities while --de
         try std.testing.expectEqual(orig_ws_origin, narrowed.device_profile.getOrigin(.recommended_working_set_bytes));
         try std.testing.expectEqual(qd.Origin.project, narrowed.device_profile.narrowed_by.recommended_working_set_bytes);
     }
-}
-
-test "#953 R3: allEntriesAlloc dedupes on (kind, name, sha256) ignoring resolved and preserves differing digests" {
-    const alloc = std.testing.allocator;
-    const base_id = manifest.BASE_INPUTS_PREFIX ++ "3333333333333333333333333333333333333333333333333333333333333333";
-    const sha_a = manifest.TREE_DIGEST_PREFIX ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const sha_b = manifest.TREE_DIGEST_PREFIX ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    var lf = manifest.Lockfile.init(alloc);
-    defer lf.deinit();
-
-    // Section 1: cuda/linux/x86_64 locks common_lib (sha_a) and same_sha_diff_resolved (sha_a, ./src_cuda).
-    {
-        var sec = try manifest.LockSection.initCopy(alloc, "cuda/linux/x86_64", "cuda", "linux", "x86_64");
-        errdefer sec.deinit(alloc);
-        try sec.entries.append(alloc, .{
-            .name = try alloc.dupe(u8, "common_lib"),
-            .kind = .lib,
-            .source = .path,
-            .resolved = try alloc.dupe(u8, "./common_cuda"),
-            .base_identity_sha256 = try alloc.dupe(u8, base_id),
-            .sha256 = try alloc.dupe(u8, sha_a),
-        });
-        try sec.entries.append(alloc, .{
-            .name = try alloc.dupe(u8, "same_sha_diff_resolved"),
-            .kind = .kernel,
-            .source = .path,
-            .resolved = try alloc.dupe(u8, "./mirror_a"),
-            .base_identity_sha256 = try alloc.dupe(u8, base_id),
-            .sha256 = try alloc.dupe(u8, sha_a),
-        });
-        try lf.upsertSection(sec);
-    }
-    // Section 2: metal/macos/arm64 locks common_lib (sha_b, DIFFERENT digest) and same_sha_diff_resolved
-    // with the SAME sha_a but DIFFERENT `resolved` (`./mirror_b`) -> MUST dedupe to 1 so scan's
-    // collectKindWiringMap never hits RuntimeLibraryConflict.
-    {
-        var sec = try manifest.LockSection.initCopy(alloc, "metal/macos/arm64", "metal", "macos", "arm64");
-        errdefer sec.deinit(alloc);
-        try sec.entries.append(alloc, .{
-            .name = try alloc.dupe(u8, "common_lib"),
-            .kind = .lib,
-            .source = .path,
-            .resolved = try alloc.dupe(u8, "./common_metal"),
-            .base_identity_sha256 = try alloc.dupe(u8, base_id),
-            .sha256 = try alloc.dupe(u8, sha_b),
-        });
-        try sec.entries.append(alloc, .{
-            .name = try alloc.dupe(u8, "same_sha_diff_resolved"),
-            .kind = .kernel,
-            .source = .path,
-            .resolved = try alloc.dupe(u8, "./mirror_b"),
-            .base_identity_sha256 = try alloc.dupe(u8, base_id),
-            .sha256 = try alloc.dupe(u8, sha_a),
-        });
-        try lf.upsertSection(sec);
-    }
-
-    const all = try lf.allEntriesAlloc(alloc);
-    defer alloc.free(all);
-    // 2 differing common_lib pins + 1 deduplicated same_sha_diff_resolved pin = 3 entries (NOT 4).
-    try std.testing.expectEqual(@as(usize, 3), all.len);
-    var saw_a = false;
-    var saw_b = false;
-    var shared_count: usize = 0;
-    for (all) |e| {
-        if (std.mem.eql(u8, e.name, "common_lib")) {
-            if (std.mem.eql(u8, e.sha256, sha_a)) saw_a = true;
-            if (std.mem.eql(u8, e.sha256, sha_b)) saw_b = true;
-        } else if (std.mem.eql(u8, e.name, "same_sha_diff_resolved")) {
-            shared_count += 1;
-        }
-    }
-    try std.testing.expect(saw_a);
-    try std.testing.expect(saw_b);
-    try std.testing.expectEqual(@as(usize, 1), shared_count);
 }
 
 test "#953 R5: profileOsName and profileArchName refuse .unknown without host fallback" {

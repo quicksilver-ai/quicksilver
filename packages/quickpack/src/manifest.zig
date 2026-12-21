@@ -3247,34 +3247,6 @@ pub const Lockfile = struct {
         return null;
     }
 
-    /// Collects the deduplicated union of entries across all v4 sections (or legacy `entries`).
-    /// Used by supply-chain commands (publish, scan, licenses, notices) per #953 R3.
-    /// Returned pointers borrow from `self`; caller frees only the outer slice.
-    pub fn allEntriesAlloc(self: *const Lockfile, a: Allocator) Allocator.Error![]LockEntry {
-        var out: std.ArrayListUnmanaged(LockEntry) = .empty;
-        errdefer out.deinit(a);
-        if (self.isLegacy() or self.entries.items.len > 0) {
-            try out.appendSlice(a, self.entries.items);
-            return out.toOwnedSlice(a);
-        }
-        for (self.sections.items) |*sec| {
-            for (sec.entries.items) |e| {
-                var dup = false;
-                for (out.items) |existing| {
-                    if (existing.kind == e.kind and
-                        std.mem.eql(u8, existing.name, e.name) and
-                        std.mem.eql(u8, existing.sha256, e.sha256))
-                    {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) try out.append(a, e);
-            }
-        }
-        return out.toOwnedSlice(a);
-    }
-
     /// Returns the working/legacy entries slice only; never falls back to an arbitrary v4 section (#953 §4).
     pub fn defaultEntries(self: *const Lockfile) []const LockEntry {
         return self.entries.items;
@@ -3493,9 +3465,7 @@ pub const Lockfile = struct {
         project_name: []const u8,
         project_version: []const u8,
     ) ![]u8 {
-        const all = try self.allEntriesAlloc(allocator);
-        defer allocator.free(all);
-        return generateNoticesForEntries(allocator, io, st, project_name, project_version, all);
+        return generateNoticesForEntries(allocator, io, st, project_name, project_version, self.defaultEntries());
     }
 
     pub fn generateNoticesEmpty(

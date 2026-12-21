@@ -2145,6 +2145,19 @@ fn validatePublishSection(
     }
 }
 
+/// Validates a single selected target section's lock entries against the manifest for `qpk publish`.
+pub fn validatePublishLockSection(
+    allocator: Allocator,
+    m: *const manifest.Manifest,
+    lf: *const manifest.Lockfile,
+    entries: []const manifest.LockEntry,
+) FetchError!void {
+    lock_reader.requireCurrentVersion(lf, "qpk publish", manifest.LOCK_FILE) catch return FetchError.LegacyLockfile;
+    const root_from = try manifest.formatRootFromAlloc(allocator, m.name);
+    defer allocator.free(root_from);
+    try validatePublishSection(allocator, m, entries, root_from);
+}
+
 /// 2. Every lock entry passes `manifest.validateLockedPin`.
 /// 3. Calls `bindEdgeReplay` per root dependency, refusing `head`, moving `rev:`, or `.path` roots (M27).
 /// 4. Every manifest dependency without an `endpoints:` filter has a lock entry at its name with matching slot key.
@@ -5057,11 +5070,12 @@ fn childPath(a: Allocator, root: []const u8, name: []const u8) ![:0]u8 {
     return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, name }, 0);
 }
 
-fn verifyStoreHasNoExtraPackages(
+fn storeHasExtraPackages(
     a: Allocator,
     st: *const store.Store,
     entries: []const manifest.LockEntry,
-) !void {
+    report_unexpected: bool,
+) !bool {
     const suffix = builtin.target.dynamicLibSuffix();
 
     for (manifest.DepKind.ALL) |kind| {
@@ -5077,14 +5091,18 @@ fn verifyStoreHasNoExtraPackages(
             // verified strictly against `entries` by `runtimeLibrariesEntries`.
             if (kind == .backend and ent.kind != .directory) {
                 if (!std.mem.endsWith(u8, ent.name, suffix)) {
-                    std.debug.print("qpk: unexpected store entry '{s}/{s}' outside locked section\n", .{ prefix, ent.name });
-                    return error.HashMismatch;
+                    if (report_unexpected) {
+                        std.debug.print("qpk: unexpected store entry '{s}/{s}' outside locked section\n", .{ prefix, ent.name });
+                    }
+                    return true;
                 }
                 continue;
             }
             if (ent.kind != .directory) {
-                std.debug.print("qpk: unexpected store entry '{s}/{s}' outside locked section\n", .{ prefix, ent.name });
-                return error.HashMismatch;
+                if (report_unexpected) {
+                    std.debug.print("qpk: unexpected store entry '{s}/{s}' outside locked section\n", .{ prefix, ent.name });
+                }
+                return true;
             }
             var found = false;
             for (entries) |e| {
@@ -5094,11 +5112,56 @@ fn verifyStoreHasNoExtraPackages(
                 }
             }
             if (!found) {
-                std.debug.print("qpk: unexpected store entry '{s}/{s}' outside locked section\n", .{ prefix, ent.name });
-                return error.HashMismatch;
+                if (report_unexpected) {
+                    std.debug.print("qpk: unexpected store entry '{s}/{s}' outside locked section\n", .{ prefix, ent.name });
+                }
+                return true;
             }
         }
     }
+    return false;
+}
+
+fn verifyStoreHasNoExtraPackages(
+    a: Allocator,
+    st: *const store.Store,
+    entries: []const manifest.LockEntry,
+    report_unexpected: bool,
+) !void {
+    if (try storeHasExtraPackages(a, st, entries, report_unexpected)) {
+        return error.HashMismatch;
+    }
+}
+
+/// Returns true iff the live `.quickpack` store matches `entries` (no packages outside
+/// `entries`, and every entry in `entries` is present with matching tree digest). Used by
+/// `installTransactional` so a filtered write (`add`/`update`/`remove`) targeting another
+/// backend starts from a clean stage and does a full walk keeping the target section's
+/// pins instead of copying another backend's store into `stage` (#953 R3).
+fn liveStoreMatchesTargetSection(
+    a: Allocator,
+    entries: []const manifest.LockEntry,
+) !bool {
+    var live_st_opt = try store.Store.openOptional(a, ".", .live);
+    defer if (live_st_opt) |*st| st.close();
+    const live_st = if (live_st_opt) |*st| st else return entries.len == 0;
+    if (try storeHasExtraPackages(a, live_st, entries, false)) return false;
+    for (entries) |*e| {
+        if (!manifest.isSafeName(e.name) or std.mem.indexOfScalar(u8, e.name, '/') != null) {
+            return error.PathEscape;
+        }
+        const rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ e.kind.sectionPrefix(), e.name });
+        defer a.free(rel);
+        if ((try fsopen.statOptional(a, live_st.fd, rel, .{ .source = .project, .max_bytes = 0 }, .directory)) == null) {
+            return false;
+        }
+        const expected_hex = try manifest.validateLockedPin(e);
+        var pkg = try live_st.openPackage(e.kind, e.name);
+        defer pkg.close();
+        const digest = try hashTreeFd(a, pkg.fd);
+        if (!std.ascii.eqlIgnoreCase(&digest, expected_hex)) return false;
+    }
+    return true;
 }
 
 /// #953 R2: a lock section verifies against `root` iff every declared entry verifies,
@@ -5108,9 +5171,30 @@ fn verifySectionAgainstStore(
     a: Allocator,
     root: []const u8,
     entries: []const manifest.LockEntry,
+    report_unexpected: bool,
 ) !void {
-    try verifyGenerationEntries(a, root, entries, null);
+    try verifyGenerationEntries(a, root, entries, &manifest.DepKind.ALL);
+    if ((try fsopen.statOptional(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 }, .directory)) != null) {
+        var st = try store.Store.openRoot(a, root);
+        defer st.close();
+        try verifyStoreHasNoExtraPackages(a, &st, entries, report_unexpected);
+    }
     try runtimeLibrariesEntries(a, root, entries, null, null);
+}
+
+/// Prints any unexpected store entries against the first section when multi-section
+/// recovery/rollback fails to match any section, without emitting false lines while probing.
+fn reportUnexpectedOnTotalFailure(
+    a: Allocator,
+    root: []const u8,
+    sections: []const manifest.LockSection,
+) !void {
+    if (sections.len == 0) return;
+    if ((try fsopen.statOptional(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 }, .directory)) != null) {
+        var st = try store.Store.openRoot(a, root);
+        defer st.close();
+        _ = try storeHasExtraPackages(a, &st, sections[0].entries.items, true);
+    }
 }
 
 fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: []const u8) anyerror!void {
@@ -5122,12 +5206,17 @@ fn verifyPackagePayload(a: Allocator, _: std.Io, live_dir: []const u8, payload: 
     });
     defer lf.deinit();
     if (lf.isLegacy()) {
-        try verifySectionAgainstStore(a, live_dir, lf.entries.items);
+        try verifySectionAgainstStore(a, live_dir, lf.entries.items, true);
         return;
     }
+    const report_unexpected = lf.sections.items.len <= 1;
     for (lf.sections.items) |*sec| {
-        verifySectionAgainstStore(a, live_dir, sec.entries.items) catch continue;
+        verifySectionAgainstStore(a, live_dir, sec.entries.items, report_unexpected) catch continue;
         return;
+    }
+    if (!report_unexpected) {
+        try reportUnexpectedOnTotalFailure(a, live_dir, lf.sections.items);
+        std.debug.print("qpk: installed store does not match any locked section in {s}\n", .{manifest.LOCK_FILE});
     }
     return error.HashMismatch;
 }
@@ -5496,7 +5585,7 @@ pub fn verifyGenerationKinds(
         if (!std.ascii.eqlIgnoreCase(&digest, expected_hex)) return error.HashMismatch;
     }
     if (kinds == null) {
-        try verifyStoreHasNoExtraPackages(a, st, entries);
+        try verifyStoreHasNoExtraPackages(a, st, entries, true);
     }
 }
 
@@ -5619,15 +5708,22 @@ pub fn installTransactional(
 
     // Migrating a legacy v1/v2/v3 lock or rewriting an earlier per-device v4 lock
     // always runs as a clean full walk from scratch (#953 R1).
+    // When the live store holds packages outside the target section (or misses/differs
+    // from the target section's entries), a filtered write (`add`/`update`/`remove`)
+    // also starts from a clean stage and does a full walk keeping the target section's
+    // pins (#953 R3).
     const full_rewrite = lf.isLegacy() or lf.earlier_v4_dropped_sections > 0;
-    const effective_filter: []const []const u8 = if (full_rewrite and options.remove_root == null) &.{} else filter;
+    const cross_section_store = (filter.len != 0 or options.remove_root != null) and
+        !try liveStoreMatchesTargetSection(a, working_lock.entries.items);
+    const use_clean_remove = options.remove_root != null and cross_section_store;
+    const effective_filter: []const []const u8 = if ((full_rewrite or cross_section_store) and options.remove_root == null) &.{} else filter;
     const is_partial = effective_filter.len != 0 and options.remove_root == null;
 
     // Start from pristine sources on every full install, including local
     // dependencies whose patches have already been applied in the live tree.
     const live_runtime = try std.fmt.allocPrint(a, "{s}/runtime", .{live});
     defer a.free(live_runtime);
-    if (is_partial or options.remove_root != null) {
+    if (is_partial or (options.remove_root != null and !use_clean_remove)) {
         try tools.runVoid(a, io, .copy_fs, .{
             .copy_mode = .recursive_no_deref,
             .copy_src = live,
@@ -5653,10 +5749,10 @@ pub fn installTransactional(
 
     var did_full_walk = !is_partial;
 
-    const count = if (options.remove_root) |name|
-        try pruneStore(a, io, &working_lock, m.name, &.{name}, stage)
+    const count = if (options.remove_root != null and !use_clean_remove)
+        try pruneStore(a, io, &working_lock, m.name, &.{options.remove_root.?}, stage)
     else blk_run: {
-        const upd_filter: []const []const u8 = if (opts.allow_update) filter else &.{};
+        const upd_filter: []const []const u8 = if (opts.allow_update and options.remove_root == null) filter else &.{};
         const res = try runGraphResolution(allocator, io, m, &working_lock, effective_filter, upd_filter, endpoint, opts);
         if (!res.escalate) break :blk_run res.installed_count;
         // Partial run escalated to a full run: reset stage to clean and walk all roots,
@@ -5834,17 +5930,24 @@ pub fn rollback(allocator: Allocator, io: std.Io) !void {
     const actual = try sha256Path(allocator, stage);
     if (!std.ascii.eqlIgnoreCase(expected_hex, &actual)) return error.HashMismatch;
     if (slot_lock.lock.isLegacy()) {
-        try verifySectionAgainstStore(allocator, stage, slot_lock.lock.entries.items);
+        try verifySectionAgainstStore(allocator, stage, slot_lock.lock.entries.items, true);
     } else {
         // #953 R2: a section passes only if every entry verifies AND the store holds no
         // package outside that section (so a zero-entry section passes only for an empty store).
+        const report_unexpected = slot_lock.lock.sections.items.len <= 1;
         var matched = false;
         for (slot_lock.lock.sections.items) |*sec| {
-            verifySectionAgainstStore(allocator, stage, sec.entries.items) catch continue;
+            verifySectionAgainstStore(allocator, stage, sec.entries.items, report_unexpected) catch continue;
             matched = true;
             break;
         }
-        if (!matched) return error.HashMismatch;
+        if (!matched) {
+            if (!report_unexpected) {
+                try reportUnexpectedOnTotalFailure(allocator, stage, slot_lock.lock.sections.items);
+                std.debug.print("qpk rollback: history slot store does not match any locked section\n", .{});
+            }
+            return error.HashMismatch;
+        }
     }
     const pub_res = gen.publishWithHooks(
         stage,

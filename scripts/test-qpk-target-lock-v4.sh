@@ -672,9 +672,47 @@ YAML
 )
 echo "PASS T12: qpk remove of other-backend dep updates current triple's resolution fingerprint"
 
-# ── Test 13 (#953 R3 ruling a): multi-section lock with uninstalled triple fails closed naming missing triples ──
-mkdir -p "$work/t13-r3-missing-triple"
-cat > "$work/t13-r3-missing-triple/quickpack.yaml" <<YAML
+# ── Test 13 (#953 R3 target-section-only): licenses, notices, scan, and publish check target section only ──
+# Helper: compute canonical `sha256-tree-v2:<hex>` for a directory matching `fetcher.hashTreeFd`.
+tree_sha256() {
+  python3 - "$1" <<'PY'
+import hashlib, os, sys
+root = sys.argv[1]
+entries = []
+for dp, dns, fns in os.walk(root):
+    dns.sort(); fns.sort()
+    for d in dns:
+        p = os.path.join(dp, d)
+        entries.append((os.path.relpath(p, root).replace(os.sep, "/"), "D", os.lstat(p).st_mode & 0o7757, p))
+    for f in fns:
+        p = os.path.join(dp, f)
+        entries.append((os.path.relpath(p, root).replace(os.sep, "/"), "F", os.lstat(p).st_mode & 0o7757, p))
+entries.sort(key=lambda e: e[0])
+h = hashlib.sha256()
+for rel, kind, mode, p in entries:
+    if kind == "F":
+        fh = hashlib.sha256(open(p, "rb").read()).hexdigest()
+        h.update(f"F\0{rel}\0{mode:o}\0{fh}\n".encode())
+    else:
+        h.update(f"D\0{rel}\0{mode:o}\n".encode())
+print("sha256-tree-v2:" + h.hexdigest())
+PY
+}
+
+cat > "$work/profiles/cpu-macos.yaml" <<'YAML'
+schema_version: 1
+device_id: cpu-macos-arm64
+vendor: apple
+os: macos
+arch: arm64
+endpoints: [cpu]
+YAML
+
+# T13a: metal+cuda lock with metal installed passes licenses, notices, scan (., .quickpack),
+# and publish --check for metal, and names cuda/linux/x86_64 as not covered; missing cpu
+# section is refused with NoSectionForBackend across all four commands.
+mkdir -p "$work/t13-r3-target-only"
+cat > "$work/t13-r3-target-only/quickpack.yaml" <<YAML
 package:
   name: r3-multi-section
   version: 0.1.0
@@ -694,26 +732,43 @@ kernels:
     endpoints: [cuda]
 YAML
 (
-  cd "$work/t13-r3-missing-triple"
+  cd "$work/t13-r3-target-only"
   printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
   "$qpk" lock --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
   "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >/dev/null 2>&1
   "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
 
-  for cmd in "licenses" "notices" "scan ."; do
-    # shellcheck disable=SC2086
-    expect_fail "$qpk" $cmd
-    grep -Fq "LockedSectionsNotInstalled" "$work/cmd.log"
-    grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
-    grep -Fq "a store holds one section; run publish/licenses per triple, or remove the section" "$work/cmd.log"
-  done
+  # Target metal section passes all commands and prints cuda/linux/x86_64 as uncovered.
+  "$qpk" licenses --device "$work/profiles/apple9.yaml" >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  "$qpk" notices --device "$work/profiles/apple9.yaml" >"$work/notices.md" 2>"$work/cmd.log"
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  grep -Fq "metal_kernel" "$work/notices.md"
+  if grep -Fq "cuda_kernel" "$work/notices.md"; then
+    echo "FAIL T13a: metal notices unexpectedly included cuda_kernel" >&2; exit 1
+  fi
+  "$qpk" scan --device "$work/profiles/apple9.yaml" . >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  "$qpk" scan --device "$work/profiles/apple9.yaml" .quickpack >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+
+  # Missing target section (cpu/macos/arm64) is refused with NoSectionForBackend.
+  expect_fail "$qpk" licenses --device "$work/profiles/cpu-macos.yaml"
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
+  expect_fail "$qpk" notices --device "$work/profiles/cpu-macos.yaml"
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
+  expect_fail "$qpk" scan --device "$work/profiles/cpu-macos.yaml" .
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
+  expect_fail "$qpk" scan --device "$work/profiles/cpu-macos.yaml" .quickpack
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
 )
-# T13b (#953 R3): same package present on disk, but cuda section locks a DIFFERENT sha256 than metal ->
-# per-section digest check MUST refuse naming cuda/linux/x86_64.
-mkdir -p "$work/t13b-digest-conflict"
-cat > "$work/t13b-digest-conflict/quickpack.yaml" <<YAML
+
+# T13b: package with DIFFERENT digests per section is checked against the target's digest:
+# metal passes (matching installed digest & naming cuda uncovered), cuda fails with HashMismatch.
+mkdir -p "$work/t13b-digest-per-section"
+cat > "$work/t13b-digest-per-section/quickpack.yaml" <<YAML
 package:
-  name: r3-digest-conflict
+  name: r3-digest-per-section
   version: 0.1.0
   license: Apache-2.0
 libs:
@@ -722,13 +777,13 @@ libs:
     path: $work/pkgs/common_lib
 YAML
 (
-  cd "$work/t13b-digest-conflict"
+  cd "$work/t13b-digest-per-section"
   printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
   "$qpk" lock --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
   "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >/dev/null 2>&1
   "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
   # Mutate ONLY the cuda/linux/x86_64 section's sha256 for common_lib so both sections list
-  # libs/common_lib (which IS present in .quickpack/libs/common_lib), but with differing digests.
+  # libs/common_lib with different digests while metal's tree is installed on disk.
   python3 - <<'PY'
 import pathlib, re
 p = pathlib.Path("quickpack.lock")
@@ -744,46 +799,71 @@ tail2, n = re.subn(
 assert n == 1, tail
 p.write_text(head + tail2)
 PY
-  for cmd in "licenses" "notices" "scan ."; do
-    # shellcheck disable=SC2086
-    expect_fail "$qpk" $cmd
-    grep -Fq "LockedSectionsNotInstalled" "$work/cmd.log"
-    grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
-    grep -Fq "a store holds one section; run publish/licenses per triple, or remove the section" "$work/cmd.log"
-  done
+
+  # Target metal matches installed digest -> passes and names cuda uncovered.
+  "$qpk" licenses --device "$work/profiles/apple9.yaml" >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  "$qpk" notices --device "$work/profiles/apple9.yaml" >/dev/null 2>"$work/cmd.log"
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  "$qpk" scan --device "$work/profiles/apple9.yaml" . >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  "$qpk" scan --device "$work/profiles/apple9.yaml" .quickpack >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+
+  # Target cuda has a different digest -> all four refuse against the target's digest.
+  expect_fail "$qpk" licenses --device "$work/profiles/cuda-sm86.yaml"
+  grep -Fq "HashMismatch" "$work/cmd.log"
+  grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+  expect_fail "$qpk" notices --device "$work/profiles/cuda-sm86.yaml"
+  grep -Fq "HashMismatch" "$work/cmd.log"
+  grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+  expect_fail "$qpk" scan --device "$work/profiles/cuda-sm86.yaml" .
+  grep -Fq "HashMismatch" "$work/cmd.log"
+  grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+  expect_fail "$qpk" scan --device "$work/profiles/cuda-sm86.yaml" .quickpack
+  grep -Fq "HashMismatch" "$work/cmd.log"
+  grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
 )
-# Also verify `qpk publish --check` on a pinned multi-section git fixture refuses the missing triple.
-mkdir -p "$work/t13-r3-publish/.quickpack/kernels/metal_kernel"
+
+# T13c: `qpk publish --check` on a pinned multi-section git fixture:
+# - passes for metal when metal is installed and names cuda/linux/x86_64 as uncovered;
+# - fails with HashMismatch when cuda pins a different digest for shared common_lib;
+# - fails with NoSectionForBackend when targeting a missing cpu section.
+mkdir -p "$work/t13-r3-publish/.quickpack/libs/common_lib" "$work/t13-r3-publish/.quickpack/kernels/metal_kernel"
 (
   cd "$work/t13-r3-publish"
   printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
+  printf 'Apache License\nVersion 2.0, January 2004\n' > .quickpack/libs/common_lib/LICENSE
   printf 'Apache License\nVersion 2.0, January 2004\n' > .quickpack/kernels/metal_kernel/LICENSE
   PIN_SHA="5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
   RES_SHA="0000000000000000000000000000000000000000000000000000000000000000"
-  TREE_SHA="sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-  METAL_BASE_ID=$(python3 - <<'PY'
-import hashlib, struct
+  COMMON_TREE_SHA=$(tree_sha256 .quickpack/libs/common_lib)
+  METAL_TREE_SHA=$(tree_sha256 .quickpack/kernels/metal_kernel)
+  OTHER_TREE_SHA="sha256-tree-v2:9999999999999999999999999999999999999999999999999999999999999999"
+  base_id_for() {
+    python3 - "$1" "$2" <<'PY'
+import hashlib, struct, sys
+name, kind = sys.argv[1:3]
 h = hashlib.sha256()
-for s in ("qpk-base-inputs-v1", "name", "metal_kernel", "kind", "kernels", "source", "github", "repo", "quicksilver-ai/quicksilver"):
+for s in ("qpk-base-inputs-v1", "name", name, "kind", kind, "source", "github", "repo", "quicksilver-ai/quicksilver"):
     b = s.encode()
     h.update(struct.pack("<Q", len(b)) + b)
 print("qpk-base-inputs-v1:" + h.hexdigest())
 PY
-  )
-  CUDA_BASE_ID=$(python3 - <<'PY'
-import hashlib, struct
-h = hashlib.sha256()
-for s in ("qpk-base-inputs-v1", "name", "cuda_kernel", "kind", "kernels", "source", "github", "repo", "quicksilver-ai/quicksilver"):
-    b = s.encode()
-    h.update(struct.pack("<Q", len(b)) + b)
-print("qpk-base-inputs-v1:" + h.hexdigest())
-PY
-  )
+  }
+  COMMON_BASE_ID=$(base_id_for common_lib libs)
+  METAL_BASE_ID=$(base_id_for metal_kernel kernels)
+  CUDA_BASE_ID=$(base_id_for cuda_kernel kernels)
   cat > quickpack.yaml <<YAML
 package:
   name: r3-publish-multi
   version: 1.0.0
   license: Apache-2.0
+libs:
+  common_lib:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "${PIN_SHA}"
 kernels:
   metal_kernel:
     source: github
@@ -805,6 +885,17 @@ sections:
     arch: arm64
     resolution: "${RES_SHA}"
     packages:
+      common_lib:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: "${COMMON_BASE_ID}"
+        commit: ${PIN_SHA}
+        install_path: .quickpack/libs/common_lib
+        sha256: ${COMMON_TREE_SHA}
+        edges:
+          - from: "root:r3-publish-multi"
+            want: "rev:${PIN_SHA}"
       metal_kernel:
         kind: kernels
         source: github
@@ -812,7 +903,7 @@ sections:
         base_identity_sha256: "${METAL_BASE_ID}"
         commit: ${PIN_SHA}
         install_path: .quickpack/kernels/metal_kernel
-        sha256: ${TREE_SHA}
+        sha256: ${METAL_TREE_SHA}
         edges:
           - from: "root:r3-publish-multi"
             want: "rev:${PIN_SHA}"
@@ -822,6 +913,17 @@ sections:
     arch: x86_64
     resolution: "${RES_SHA}"
     packages:
+      common_lib:
+        kind: libs
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: "${COMMON_BASE_ID}"
+        commit: ${PIN_SHA}
+        install_path: .quickpack/libs/common_lib
+        sha256: ${OTHER_TREE_SHA}
+        edges:
+          - from: "root:r3-publish-multi"
+            want: "rev:${PIN_SHA}"
       cuda_kernel:
         kind: kernels
         source: github
@@ -829,20 +931,169 @@ sections:
         base_identity_sha256: "${CUDA_BASE_ID}"
         commit: ${PIN_SHA}
         install_path: .quickpack/kernels/cuda_kernel
-        sha256: ${TREE_SHA}
+        sha256: ${OTHER_TREE_SHA}
         edges:
           - from: "root:r3-publish-multi"
             want: "rev:${PIN_SHA}"
 YAML
   git init -q .
-  git -c user.name=fixture -c user.email=fixture@example.invalid add quickpack.yaml quickpack.lock LICENSE .quickpack/kernels/metal_kernel/LICENSE
+  git -c user.name=fixture -c user.email=fixture@example.invalid add quickpack.yaml quickpack.lock LICENSE .quickpack/libs/common_lib/LICENSE .quickpack/kernels/metal_kernel/LICENSE
   git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm init
 
-  expect_fail "$qpk" publish --check
-  grep -Fq "LockedSectionsNotInstalled" "$work/cmd.log"
+  "$qpk" publish --check --device "$work/profiles/apple9.yaml" >"$work/cmd.log" 2>&1
+  grep -Fq "sections not covered: cuda/linux/x86_64" "$work/cmd.log"
+  grep -Fq "ok v1.0.0 (.)" "$work/cmd.log"
+
+  expect_fail "$qpk" publish --check --device "$work/profiles/cuda-sm86.yaml"
+  grep -Fq "HashMismatch" "$work/cmd.log"
   grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
-  grep -Fq "a store holds one section; run publish/licenses per triple, or remove the section" "$work/cmd.log"
+
+  expect_fail "$qpk" publish --check --device "$work/profiles/cpu-macos.yaml"
+  grep -Fq "NoSectionForBackend" "$work/cmd.log"
 )
-echo "PASS T13: R3 store-backed commands fail closed naming uninstalled or digest-mismatched multi-section triples"
+echo "PASS T13: R3 target-section-only licenses/notices/scan/publish pass metal + name cuda uncovered, check target digests, and refuse missing sections"
+
+# ── Test 14 (#953 R3 cross-endpoint add/update clean stage keeping target pins) ──
+mkdir -p "$work/t14-git/pinned_dep" "$work/t14-git/extra_dep" "$work/t14-cross-stage"
+(
+  cd "$work/t14-git/pinned_dep"
+  git init -q .
+  printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > LICENSE
+  printf 'pub const ver = 100;\n' > lib.zig
+  git -c user.name=fixture -c user.email=fixture@example.invalid add LICENSE lib.zig
+  git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.0.0
+  git tag v1.0.0
+)
+PINNED_V100=$(git -C "$work/t14-git/pinned_dep" rev-parse HEAD)
+(
+  cd "$work/t14-git/extra_dep"
+  git init -q .
+  printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > LICENSE
+  printf 'pub const extra = 100;\n' > lib.zig
+  git -c user.name=fixture -c user.email=fixture@example.invalid add LICENSE lib.zig
+  git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.0.0
+  git tag v1.0.0
+)
+EXTRA_V100=$(git -C "$work/t14-git/extra_dep" rev-parse HEAD)
+
+cat > "$work/t14-cross-stage/quickpack.yaml" <<YAML
+package:
+  name: r3-cross-stage
+  version: 0.1.0
+  license: MIT
+libs:
+  pinned_dep:
+    source: github
+    repo: fixture/pinned_dep
+    version: "^1.0.0"
+kernels:
+  metal_kernel:
+    source: path
+    path: $work/pkgs/metal_kernel
+    endpoints: [metal]
+  cpu_kernel:
+    source: path
+    path: $work/pkgs/common_lib
+    endpoints: [cpu]
+YAML
+(
+  cd "$work/t14-cross-stage"
+  export GIT_ALLOW_PROTOCOL=file
+  export GIT_CONFIG_COUNT=2
+  export GIT_CONFIG_KEY_0="url.file://$work/t14-git/pinned_dep.insteadOf"
+  export GIT_CONFIG_VALUE_0="https://github.com/fixture/pinned_dep.git"
+  export GIT_CONFIG_KEY_1="url.file://$work/t14-git/extra_dep.insteadOf"
+  export GIT_CONFIG_VALUE_1="https://github.com/fixture/extra_dep.git"
+  "$qpk" lock --endpoint metal --device apple-m4 >/dev/null 2>&1
+  "$qpk" lock --endpoint cpu --device apple-m4 >/dev/null 2>&1
+
+  # Publish v1.1.0 of pinned_dep AFTER both sections locked v1.0.0.
+  (
+    cd "$work/t14-git/pinned_dep"
+    printf 'pub const ver = 110;\n' > lib.zig
+    git -c user.name=fixture -c user.email=fixture@example.invalid add lib.zig
+    git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.1.0
+    git tag v1.1.0
+  )
+
+  # Live store currently holds metal (contains kernels/metal_kernel, NOT kernels/cpu_kernel).
+  "$qpk" install --frozen --endpoint metal --device apple-m4 >/dev/null 2>&1
+  test -d .quickpack/kernels/metal_kernel
+
+  # T14a: `qpk add extra_dep --endpoint cpu` with metal installed MUST start from a clean
+  # stage, succeed without HashMismatch, replace metal_kernel with cpu_kernel, and KEEP
+  # cpu/macos/arm64's existing pin on pinned_dep at v1.0.0 (NOT v1.1.0).
+  QPK_DEVICE="apple-m4" \
+    "$qpk" add "github:fixture/extra_dep@^1.0.0" --name extra_dep --kind lib --endpoint cpu >/dev/null 2>&1
+  test ! -e .quickpack/kernels/metal_kernel
+  test -d .quickpack/kernels/cpu_kernel
+  test -d .quickpack/libs/extra_dep
+  "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  python3 - "$PINNED_V100" "$EXTRA_V100" <<'PY'
+import pathlib, sys
+pinned_v100, extra_v100 = sys.argv[1:3]
+txt = pathlib.Path("quickpack.lock").read_text()
+cpu_start = txt.index("cpu/macos/arm64:")
+metal_idx = txt.find("metal/macos/arm64:")
+cpu_sec = txt[cpu_start:metal_idx] if metal_idx > cpu_start else txt[cpu_start:]
+assert f"commit: {pinned_v100}" in cpu_sec, f"cpu section drifted pinned_dep off v1.0.0:\n{cpu_sec}"
+assert f"commit: {extra_v100}" in cpu_sec, f"cpu section missing extra_dep v1.0.0:\n{cpu_sec}"
+PY
+
+  # T14b: `qpk update extra_dep --endpoint cpu` while metal is installed MUST start from a
+  # clean stage, update ONLY extra_dep to v1.2.0, and KEEP pinned_dep pinned at v1.0.0.
+  (
+    cd "$work/t14-git/extra_dep"
+    printf 'pub const extra = 120;\n' > lib.zig
+    git -c user.name=fixture -c user.email=fixture@example.invalid add lib.zig
+    git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm v1.2.0
+    git tag v1.2.0
+  )
+  EXTRA_V120=$(git -C "$work/t14-git/extra_dep" rev-parse HEAD)
+  # Put metal back in the live store first.
+  "$qpk" lock --endpoint metal --device apple-m4 >/dev/null 2>&1
+  "$qpk" install --frozen --endpoint metal --device apple-m4 >/dev/null 2>&1
+  test -d .quickpack/kernels/metal_kernel
+
+  "$qpk" update extra_dep --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  test ! -e .quickpack/kernels/metal_kernel
+  test -d .quickpack/kernels/cpu_kernel
+  "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  python3 - "$PINNED_V100" "$EXTRA_V120" <<'PY'
+import pathlib, sys
+pinned_v100, extra_v120 = sys.argv[1:3]
+txt = pathlib.Path("quickpack.lock").read_text()
+cpu_start = txt.index("cpu/macos/arm64:")
+metal_idx = txt.find("metal/macos/arm64:")
+cpu_sec = txt[cpu_start:metal_idx] if metal_idx > cpu_start else txt[cpu_start:]
+assert f"commit: {pinned_v100}" in cpu_sec, f"update drifted pinned_dep off v1.0.0:\n{cpu_sec}"
+assert f"commit: {extra_v120}" in cpu_sec, f"update did not advance extra_dep to v1.2.0:\n{cpu_sec}"
+PY
+
+  # T14c: `qpk remove cpu_kernel --endpoint cpu` while metal is installed MUST take the
+  # clean-stage remove path (`use_clean_remove`), drop cpu_kernel from the cpu section,
+  # keep existing pins (pinned_dep @ v1.0.0, extra_dep @ v1.2.0), and pass `qpk verify`.
+  "$qpk" install --frozen --endpoint metal --device apple-m4 >/dev/null 2>&1
+  test -d .quickpack/kernels/metal_kernel
+
+  "$qpk" remove cpu_kernel --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  test ! -e .quickpack/kernels/metal_kernel
+  test ! -e .quickpack/kernels/cpu_kernel
+  test -d .quickpack/libs/pinned_dep
+  test -d .quickpack/libs/extra_dep
+  "$qpk" verify --endpoint cpu --device apple-m4 >/dev/null 2>&1
+  python3 - "$PINNED_V100" "$EXTRA_V120" <<'PY'
+import pathlib, sys
+pinned_v100, extra_v120 = sys.argv[1:3]
+txt = pathlib.Path("quickpack.lock").read_text()
+cpu_start = txt.index("cpu/macos/arm64:")
+metal_idx = txt.find("metal/macos/arm64:")
+cpu_sec = txt[cpu_start:metal_idx] if metal_idx > cpu_start else txt[cpu_start:]
+assert "cpu_kernel:" not in cpu_sec, f"remove left cpu_kernel in cpu section:\n{cpu_sec}"
+assert f"commit: {pinned_v100}" in cpu_sec, f"remove drifted pinned_dep off v1.0.0:\n{cpu_sec}"
+assert f"commit: {extra_v120}" in cpu_sec, f"remove drifted extra_dep off v1.2.0:\n{cpu_sec}"
+PY
+)
+echo "PASS T14: cross-endpoint qpk add, update, and remove start from clean stage and keep target section pins"
 
 echo "ALL LOCK V4 TRIPLE-SECTION ACCEPTANCE TESTS PASSED"

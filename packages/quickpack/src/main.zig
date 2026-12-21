@@ -974,88 +974,115 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{ok});
 }
 
-/// Returns all locked entries across every section of `lf` (#953 R3: publish, scan,
-/// licenses, and notices describe the package rather than a single device triple).
-/// Caller frees the returned slice (the entry payloads remain owned by `lf`).
-fn activeLockEntries(
-    allocator: std.mem.Allocator,
-    lf: *const manifest.Lockfile,
-) ![]manifest.LockEntry {
-    return lf.allEntriesAlloc(allocator);
-}
+const SelectedLockSection = struct {
+    entries: []const manifest.LockEntry,
+    section_key: ?[]const u8 = null,
+};
 
-/// Fail-closed multi-section store guard (#953 R3 ruling a):
-/// When a Lock v4 file declares multiple `(backend, os, arch)` sections, every section's
-/// locked entries must be installed in the live store (and any `(kind, name)` pinned with
-/// differing digests across sections must match on disk). Missing or mismatched sections
-/// fail closed with the missing triples named instead of surfacing raw `NotInstalled` or
-/// per-library `HIGH` scan findings.
-fn requireAllSectionsInStore(
+/// Selects the target triple's lock section for `qpk licenses`, `notices`, `publish`,
+/// and `scan` (#953 R3: target section only). Refuses with `NoSectionForBackend` when
+/// a non-empty v4 lock has no section for the target, and prints any other sections in
+/// the lock that were not covered.
+fn selectTargetLockSection(
     allocator: std.mem.Allocator,
+    io: std.Io,
+    target_env: declaration.EnvInput,
+    m_opt: ?*const manifest.Manifest,
+    explicit_ep: ?[]const u8,
+    explicit_dev: ?[]const u8,
+    lf: *const manifest.Lockfile,
     cmd: []const u8,
-    lf: *const manifest.Lockfile,
-    st_opt: ?*const store.Store,
-) !void {
-    if (lf.isLegacy() or lf.sections.items.len <= 1) return;
-    var missing: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer missing.deinit(allocator);
-
-    for (lf.sections.items) |*sec| {
-        if (sec.entries.items.len == 0) continue;
-        const st = st_opt orelse {
-            try missing.append(allocator, sec.key);
-            continue;
-        };
-        var sec_ok = true;
-        for (sec.entries.items) |*e| {
-            if (!manifest.isSafeName(e.name) or std.mem.indexOfScalar(u8, e.name, '/') != null) {
-                return error.PathEscape;
-            }
-            const rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ e.kind.sectionPrefix(), e.name });
-            defer allocator.free(rel);
-            const stat_opt = try fsopen.statOptional(allocator, st.fd, rel, .{ .source = .project, .max_bytes = 0 }, .directory);
-            if (stat_opt == null) {
-                sec_ok = false;
-                break;
-            }
-
-            var digest_conflict = false;
-            for (lf.sections.items) |*other_sec| {
-                if (other_sec == sec) continue;
-                for (other_sec.entries.items) |*oe| {
-                    if (oe.kind == e.kind and std.mem.eql(u8, oe.name, e.name) and
-                        !std.mem.eql(u8, oe.sha256, e.sha256))
-                    {
-                        digest_conflict = true;
-                        break;
-                    }
-                }
-                if (digest_conflict) break;
-            }
-            if (digest_conflict) {
-                var pkg = try st.openPackage(e.kind, e.name);
-                defer pkg.close();
-                const expected_hex = try manifest.validateLockedPin(e);
-                const actual_hex = try fetcher.hashTreeFd(allocator, pkg.fd);
-                if (!std.ascii.eqlIgnoreCase(&actual_hex, expected_hex)) {
-                    sec_ok = false;
-                    break;
-                }
+    emit_uncovered: bool,
+) !SelectedLockSection {
+    if (lf.isLegacy() or lf.sections.items.len == 0) {
+        return .{ .entries = lf.defaultEntries(), .section_key = null };
+    }
+    var tc = try target_context.resolveTargetContext(
+        allocator,
+        io,
+        target_env,
+        m_opt,
+        explicit_ep,
+        explicit_dev,
+    );
+    defer tc.deinit(allocator);
+    const triple = tc.triple();
+    const sec = lf.sectionFor(triple) orelse {
+        std.debug.print("{s}: no lock section for {s}/{s}/{s}; run `qpk lock` (or pass --endpoint/--device)\n", .{
+            cmd,
+            triple.backend,
+            triple.os,
+            triple.arch,
+        });
+        return error.NoSectionForBackend;
+    };
+    if (emit_uncovered and lf.sections.items.len > 1) {
+        var uncovered: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer uncovered.deinit(allocator);
+        for (lf.sections.items) |*other| {
+            if (!std.mem.eql(u8, other.key, sec.key)) {
+                try uncovered.append(allocator, other.key);
             }
         }
-        if (!sec_ok) {
-            try missing.append(allocator, sec.key);
+        if (uncovered.items.len > 0) {
+            std.mem.sort([]const u8, uncovered.items, {}, struct {
+                fn less(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.less);
+            std.debug.print("{s}: checked section {s}; sections not covered: ", .{ cmd, sec.key });
+            for (uncovered.items, 0..) |k, i| {
+                if (i > 0) std.debug.print(", ", .{});
+                std.debug.print("{s}", .{k});
+            }
+            std.debug.print("\n", .{});
         }
     }
+    return .{ .entries = sec.entries.items, .section_key = sec.key };
+}
 
-    if (missing.items.len > 0) {
-        std.debug.print("{s}: lockfile has sections not installed in this store (", .{cmd});
-        for (missing.items, 0..) |k, i| {
-            if (i > 0) std.debug.print(", ", .{});
-            std.debug.print("{s}", .{k});
+fn entryDigestMatches(
+    allocator: std.mem.Allocator,
+    cmd: []const u8,
+    section_key: ?[]const u8,
+    e: *const manifest.LockEntry,
+    pkg_fd: std.posix.fd_t,
+) !bool {
+    const expected_hex = try manifest.validateLockedPin(e);
+    const actual_hex = try fetcher.hashTreeFd(allocator, pkg_fd);
+    if (!std.ascii.eqlIgnoreCase(&actual_hex, expected_hex)) {
+        if (section_key) |sk| {
+            std.debug.print("{s}: FAIL {s}: installed package does not match locked digest for section {s} (expected {s}, got {s}{s})\n", .{
+                cmd,
+                e.name,
+                sk,
+                e.sha256,
+                manifest.TREE_DIGEST_PREFIX,
+                actual_hex,
+            });
+        } else {
+            std.debug.print("{s}: FAIL {s}: installed package does not match locked digest (expected {s}, got {s}{s})\n", .{
+                cmd,
+                e.name,
+                e.sha256,
+                manifest.TREE_DIGEST_PREFIX,
+                actual_hex,
+            });
         }
-        std.debug.print("); a store holds one section; run publish/licenses per triple, or remove the section\n", .{});
-        return error.LockedSectionsNotInstalled;
+        return false;
+    }
+    return true;
+}
+
+fn verifyEntryDigest(
+    allocator: std.mem.Allocator,
+    cmd: []const u8,
+    section_key: ?[]const u8,
+    e: *const manifest.LockEntry,
+    pkg_fd: std.posix.fd_t,
+) !void {
+    if (!try entryDigestMatches(allocator, cmd, section_key, e, pkg_fd)) {
+        return error.HashMismatch;
     }
 }
 
@@ -1112,6 +1139,8 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const io = ctx.io;
     const write_notices = parsed.has("--write-notices");
     const notices_path = parsed.get("--write-notices") orelse "THIRD_PARTY_NOTICES.md";
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
 
     var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
@@ -1126,8 +1155,18 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.licenses));
     defer lf.deinit();
 
-    const entries = try activeLockEntries(allocator, &lf);
-    defer allocator.free(entries);
+    const sel = try selectTargetLockSection(
+        allocator,
+        io,
+        ctx.cli_env.targetEnv(),
+        if (m_opt) |*m| m else null,
+        explicit_ep,
+        explicit_dev,
+        &lf,
+        "qpk licenses",
+        true,
+    );
+    const entries = sel.entries;
     std.debug.print("License Compliance & Attribution Audit ({d} locked package(s)):\n", .{entries.len});
     var blocked_count: usize = 0;
     var missing_count: usize = 0;
@@ -1140,7 +1179,6 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         error.NotInstalled => null,
     };
     defer if (st_opt) |*s| s.close();
-    try requireAllSectionsInStore(allocator, "qpk licenses", &lf, if (st_opt) |*s| s else null);
     for (entries) |*e| {
         var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
             error.NotInstalled => {
@@ -1159,6 +1197,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             error.IoFailed => return error.IoFailed,
         };
         defer pkg.close();
+        try verifyEntryDigest(allocator, "qpk licenses", sel.section_key, e, pkg.fd);
         const is_code = e.kind == .backend or e.kind == .kernel or e.kind == .lib;
         var rep = try license.checkPackageLicense(allocator, io, &pkg, is_code, policy_opt);
         defer rep.deinit();
@@ -1211,6 +1250,8 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const io = ctx.io;
     const write_file = parsed.has("--write");
     const out_path = parsed.get("--write") orelse "THIRD_PARTY_NOTICES.md";
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
 
     var gen = try fetcher.openGeneration(allocator, io);
     defer gen.deinit();
@@ -1219,6 +1260,19 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer if (m_opt) |*m| m.deinit();
     var lf = try lock_reader.readFromGeneration(allocator, &gen, lock_reader.policyFor(.notices));
     defer lf.deinit();
+
+    const sel = try selectTargetLockSection(
+        allocator,
+        io,
+        ctx.cli_env.targetEnv(),
+        if (m_opt) |*m| m else null,
+        explicit_ep,
+        explicit_dev,
+        &lf,
+        "qpk notices",
+        true,
+    );
+    const entries = sel.entries;
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
     const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
@@ -1234,11 +1288,13 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         error.IoFailed => return error.IoFailed,
     };
     defer st.close();
-    try requireAllSectionsInStore(allocator, "qpk notices", &lf, &st);
-    const entries = try activeLockEntries(allocator, &lf);
-    defer allocator.free(entries);
     const notices_md = try manifest.generateNoticesForEntries(allocator, io, &st, proj_name, proj_ver, entries);
     defer allocator.free(notices_md);
+    for (entries) |*e| {
+        var pkg = try st.openPackage(e.kind, e.name);
+        defer pkg.close();
+        try verifyEntryDigest(allocator, "qpk notices", sel.section_key, e, pkg.fd);
+    }
 
     if (write_file) {
         try fetcher.writeNoticesFile(allocator, out_path, notices_md);
@@ -1502,6 +1558,9 @@ const PublishValidation = struct {
 fn validatePublishPackage(
     allocator: std.mem.Allocator,
     io: std.Io,
+    target_env: declaration.EnvInput,
+    explicit_ep: ?[]const u8,
+    explicit_dev: ?[]const u8,
     validate_dir: []const u8,
     is_subdir: bool,
     is_monorepo_root: bool,
@@ -1593,7 +1652,19 @@ fn validatePublishPackage(
     const resolution = @import("resolution.zig");
     var lf = try resolution.loadReader(allocator, io, lock_path, lock_reader.policyFor(.publish));
     defer lf.deinit();
-    try fetcher.validatePublishLock(allocator, &m, &lf);
+    const sel = try selectTargetLockSection(
+        allocator,
+        io,
+        target_env,
+        &m,
+        explicit_ep,
+        explicit_dev,
+        &lf,
+        "qpk publish",
+        true,
+    );
+    const pub_entries = sel.entries;
+    try fetcher.validatePublishLockSection(allocator, &m, &lf, pub_entries);
 
     var pst: ?store.Store = store.Store.openOptional(allocator, validate_dir, .live) catch |err| switch (err) {
         error.PathEscape => {
@@ -1604,9 +1675,6 @@ fn validatePublishPackage(
         error.NotInstalled => null,
     };
     defer if (pst) |*s| s.close();
-    try requireAllSectionsInStore(allocator, "qpk publish", &lf, if (pst) |*s| s else null);
-    const pub_entries = try activeLockEntries(allocator, &lf);
-    defer allocator.free(pub_entries);
     if (pst == null and pub_entries.len > 0) {
         std.debug.print("qpk publish: package store not installed\n", .{});
         return error.NotInstalled;
@@ -1629,6 +1697,7 @@ fn validatePublishPackage(
             error.IoFailed => return error.IoFailed,
         };
         defer pkg.close();
+        try verifyEntryDigest(allocator, "qpk publish", sel.section_key, e, pkg.fd);
         const is_code = e.kind == .backend or e.kind == .kernel or e.kind == .lib;
         var rep = try license.checkPackageLicense(allocator, io, &pkg, is_code, policy_opt);
         defer rep.deinit();
@@ -1765,6 +1834,8 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const env_map = ctx.env;
     const has_check = parsed.has("--check");
     const has_apply = parsed.has("--apply");
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
     if (!has_check and !has_apply) {
         std.debug.print("qpk publish: expected exactly one mode flag (--check or --apply)\n", .{});
         cli_args.printUsage(allocator, parsed.parent, parsed.spec);
@@ -1828,7 +1899,16 @@ fn cmdPublish(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         const is_sub = !std.mem.eql(u8, rel, ".");
         const is_mroot = !is_sub and is_monorepo;
 
-        var vres = validatePublishPackage(allocator, io, pkg_path, is_sub, is_mroot) catch |err| {
+        var vres = validatePublishPackage(
+            allocator,
+            io,
+            ctx.cli_env.targetEnv(),
+            explicit_ep,
+            explicit_dev,
+            pkg_path,
+            is_sub,
+            is_mroot,
+        ) catch |err| {
             std.debug.print("error: {s}: qpk publish validation failed ({s})\n", .{ rel, @errorName(err) });
             had_errors = true;
             continue;
@@ -2306,6 +2386,10 @@ const ScanStoreTrust = struct {
     view: ?activation.ScanView = null,
     lockfile: ?manifest.Lockfile = null,
     trusted_files: std.StringHashMapUnmanaged(void) = .empty,
+    selected_entries: []const manifest.LockEntry = &.{},
+    selected_section_key: ?[]const u8 = null,
+    store_accessible: bool = false,
+    verify_io_failed: bool = false,
 
     fn deinit(self: *ScanStoreTrust, gpa: std.mem.Allocator) void {
         clearTrustedSet(gpa, &self.trusted_files);
@@ -2334,8 +2418,13 @@ fn verifyStoreTrusted(
 fn buildScanTrust(
     gpa: std.mem.Allocator,
     io: std.Io,
+    target_env: declaration.EnvInput,
+    m_opt: ?*const manifest.Manifest,
+    explicit_ep: ?[]const u8,
+    explicit_dev: ?[]const u8,
     store_root_path: []const u8,
     shared_view: ?*const activation.ScanView,
+    emit_uncovered: bool,
 ) !ScanStoreTrust {
     var out: ScanStoreTrust = .{};
     errdefer out.deinit(gpa);
@@ -2355,6 +2444,7 @@ fn buildScanTrust(
         std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{label});
         store_accessible = false;
     };
+    out.store_accessible = store_accessible;
 
     var lock_read = try lock_reader.readFromGenerationWithBytes(gpa, active_view, lock_reader.policyFor(.scan));
     if (lock_read.bytes == null) {
@@ -2366,21 +2456,28 @@ fn buildScanTrust(
     if (!store_accessible) return out;
 
     const lf = &out.lockfile.?;
-    if (lf.sections.items.len > 1) {
-        var scan_st = try store.Store.openOptional(gpa, ".", .live);
-        defer if (scan_st) |*s| s.close();
-        try requireAllSectionsInStore(gpa, "qpk scan", lf, if (scan_st) |*s| s else null);
-    }
-    const scan_entries = try activeLockEntries(gpa, lf);
-    defer gpa.free(scan_entries);
-    if (scan_entries.len == 0) {
+    const sel = try selectTargetLockSection(
+        gpa,
+        io,
+        target_env,
+        m_opt,
+        explicit_ep,
+        explicit_dev,
+        lf,
+        "qpk scan",
+        emit_uncovered,
+    );
+    out.selected_entries = sel.entries;
+    out.selected_section_key = sel.section_key;
+    if (sel.entries.len == 0) {
         std.debug.print("qpk scan: store has no wired libraries\n", .{});
         return out;
     }
 
     const verify_ok = blk_v: {
-        verifyStoreTrusted(gpa, store_root_path, scan_entries, &out.trusted_files) catch |err| {
+        verifyStoreTrusted(gpa, store_root_path, sel.entries, &out.trusted_files) catch |err| {
             if (err == error.OutOfMemory) return err;
+            if (err == error.IoFailed) out.verify_io_failed = true;
             clearTrustedSet(gpa, &out.trusted_files);
             std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
             break :blk_v false;
@@ -2397,6 +2494,8 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     const gpa = ctx.gpa;
     const io = ctx.io;
     const targets = parsed.positionals.items;
+    const explicit_ep = parsed.get("--endpoint");
+    const explicit_dev = parsed.get("--device");
     const cwd_real = try fetcher.realpathAlloc(gpa, ".");
     defer gpa.free(cwd_real);
 
@@ -2441,6 +2540,7 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var total_high: usize = 0;
     var total_medium: usize = 0;
     var had_error = false;
+    var printed_uncovered = false;
 
     for (resolved_targets.items) |rt| {
         const is_project_root = proj.found and !rt.is_symlink and std.mem.eql(u8, rt.path, proj.root);
@@ -2449,10 +2549,23 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         const needs_trust = is_store_root or is_project_root;
 
         var scan_trust: ScanStoreTrust = if (needs_trust)
-            try buildScanTrust(gpa, io, store_root_path, if (proj_view_opt) |*pv| pv else null)
+            try buildScanTrust(
+                gpa,
+                io,
+                ctx.cli_env.targetEnv(),
+                if (root_m_opt) |*rm| rm else null,
+                explicit_ep,
+                explicit_dev,
+                store_root_path,
+                if (proj_view_opt) |*pv| pv else null,
+                !printed_uncovered,
+            )
         else
             .{};
         defer scan_trust.deinit(gpa);
+        if (needs_trust and scan_trust.selected_section_key != null) {
+            printed_uncovered = true;
+        }
 
         const trust: scanner.NativeTrust = .{
             .trusted_files = if (needs_trust and scan_trust.trusted_files.count() > 0) &scan_trust.trusted_files else null,
@@ -2478,14 +2591,11 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         total_high += rep.high_count;
         total_medium += rep.medium_count;
 
-        // Fail-closed license compliance check: store-wide when targeting the store root;
-        // single-folder otherwise (including project-root scans).
+        // Fail-closed store digest + license compliance check for the target section:
+        // store-wide when targeting the store root; present-package digest check + single-folder
+        // license check for project-root scans (preserving #692(i) on missing packages).
         if (is_store_root) {
-            var empty_lf = manifest.Lockfile.init(gpa);
-            defer empty_lf.deinit();
-            const lf = if (scan_trust.lockfile) |*lf_ptr| lf_ptr else &empty_lf;
-            const store_entries = try activeLockEntries(gpa, lf);
-            defer gpa.free(store_entries);
+            const store_entries = scan_trust.selected_entries;
             var st = store.Store.open(gpa, ".", .live) catch |err| switch (err) {
                 error.NotInstalled => {
                     if (store_entries.len > 0) {
@@ -2531,6 +2641,14 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                     },
                 };
                 defer pkg.close();
+                if (!scan_trust.verify_io_failed) {
+                    if (!try entryDigestMatches(gpa, "qpk scan", scan_trust.selected_section_key, le, pkg.fd)) {
+                        const rel = try store.lockInstallPath(gpa, le.kind, le.name);
+                        defer gpa.free(rel);
+                        std.debug.print("[HIGH] {s} (digest-mismatch): HashMismatch against locked target section\n", .{rel});
+                        total_high += 1;
+                    }
+                }
                 var lrep = try license.checkPackageLicense(gpa, io, &pkg, true, policy_opt);
                 defer lrep.deinit();
                 if (lrep.blocked) {
@@ -2543,6 +2661,27 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 }
             }
         } else if (!rt.is_symlink) {
+            if (is_project_root and scan_trust.store_accessible and !scan_trust.verify_io_failed and scan_trust.selected_entries.len > 0) {
+                var st_opt = try store.Store.openOptional(gpa, ".", .live);
+                defer if (st_opt) |*s| s.close();
+                if (st_opt) |*st| {
+                    for (scan_trust.selected_entries) |*le| {
+                        const pkg_rel = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ le.kind.sectionPrefix(), le.name });
+                        defer gpa.free(pkg_rel);
+                        if ((try fsopen.statOptional(gpa, st.fd, pkg_rel, .{ .source = .project, .max_bytes = 0 }, .directory)) == null) {
+                            continue;
+                        }
+                        var pkg = try st.openPackage(le.kind, le.name);
+                        defer pkg.close();
+                        if (!try entryDigestMatches(gpa, "qpk scan", scan_trust.selected_section_key, le, pkg.fd)) {
+                            const rel = try store.lockInstallPath(gpa, le.kind, le.name);
+                            defer gpa.free(rel);
+                            std.debug.print("[HIGH] {s} (digest-mismatch): HashMismatch against locked target section\n", .{rel});
+                            total_high += 1;
+                        }
+                    }
+                }
+            }
             const is_dir = if (fsopen.statNoFollow(gpa, fsopen.CWD, rt.path)) |st|
                 st.kind == .directory
             else |_|
