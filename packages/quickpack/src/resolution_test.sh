@@ -469,7 +469,7 @@ rm quickpack.lock
 "$qpk" install --endpoint cpu --device apple-m4
 "$qpk" verify --endpoint cpu --device apple-m4
 reject "$qpk" verify --endpoint metal --device apple-m4
-grep -q ResolutionDrift log
+grep -q NoSectionForBackend log
 
 # R23: nested .git, planted symlink, and mode change inside installed package fail verify and frozen preflight.
 mkdir -p .quickpack/libs/fixture/vendor/.git/hooks
@@ -563,22 +563,22 @@ rm -f ran.marker
 QUICKSILVER_ENDPOINT="cpu" QPK_DEVICE="profiles/dev-a.yaml" "$qpk" probe
 test -f ran.marker
 
-# #412: env-only QPK_DEVICE / QUICKSILVER_ENDPOINT (no CLI flags) must be enforced by verify.
+# #412/#953: env-only QPK_DEVICE / QUICKSILVER_ENDPOINT (no CLI flags) must be enforced by verify.
 QPK_DEVICE="profiles/dev-a.yaml" "$qpk" verify
 reject env QPK_DEVICE="profiles/dev-b.yaml" "$qpk" verify
-grep -q ResolutionDrift log
+grep -q NoSectionForBackend log
 reject env QPK_DEVICE="apple-m5" "$qpk" verify
-grep -q ResolutionDrift log
+grep -q NoSectionForBackend log
 reject env QUICKSILVER_ENDPOINT="metal" QPK_DEVICE="profiles/dev-a.yaml" "$qpk" verify
-grep -q ResolutionDrift log
+grep -q NoSectionForBackend log
 
-# #413: qpk run and qpk <script> must refuse resolution drift before running any script.
+# #413/#953: qpk run and qpk <script> must refuse missing section for triple before running any script.
 rm -f ran.marker
 reject "$qpk" run --endpoint cpu --device profiles/dev-b.yaml probe
-grep -q ResolutionDrift log
+grep -q NoSectionForBackend log
 test ! -e ran.marker
 reject env QUICKSILVER_ENDPOINT="metal" QPK_DEVICE="profiles/dev-a.yaml" "$qpk" probe
-grep -q ResolutionDrift log
+grep -q NoSectionForBackend log
 test ! -e ran.marker
 
 # ── lockreader-class matrix: all 14 lock-reading commands x all 9 inputs + R18 recovery ──

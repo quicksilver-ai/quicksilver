@@ -4,8 +4,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
-const quickdevice = @import("quickdevice");
-const devmatch = quickdevice.devmatch;
 const backend_catalog = @import("backend_catalog");
 const qsyaml = @import("qsyaml");
 const qpk_build_opts = @import("qpk_build_opts");
@@ -47,11 +45,11 @@ pub const LOCK_V2_ROOT_KEYS = [_][]const u8{ "version", "resolution", "packages"
 pub const LOCK_V3_ROOT_KEYS = [_][]const u8{ "version", "resolution", "packages" };
 pub const LOCK_V4_ROOT_KEYS = [_][]const u8{ "version", "sections" };
 pub const LOCK_V4_SECTION_KEYS = [_][]const u8{
-    "backend",           "os",                "arch",            "gpu_family",
-    "chip",              "attested_features", "provided_backends", "matched_targets",
-    "resolution",        "packages",
+    "backend", "os", "arch", "provided_backends", "resolution", "packages",
 };
-pub const LOCK_MATCHED_TARGET_KEYS = [_][]const u8{ "kind", "name", "slot" };
+pub const EARLIER_V4_SECTION_KEYS = [_][]const u8{
+    "gpu_family", "chip", "attested_features", "matched_targets",
+};
 pub const LOCK_V1_V2_ENTRY_KEYS = [_][]const u8{
     "kind",          "source",        "resolved",        "subdir",
     "version",       "identity_sha256", "request_sha256", "git_ref",
@@ -181,12 +179,12 @@ pub fn isSafeName(s: []const u8) bool {
 
 /// Validates safe lowercase endpoint identifiers (`default`, `metal`, `rdna4`, `rdna4-gfx1201`, `cuda`, `hip`, `cpu`):
 /// non-empty, `<= 64` chars, lowercase ASCII `[a-z0-9_-]`, not starting with `-`.
-/// Re-exported from `quickdevice` (`profile.zig`), the single validator owner (#620).
-pub const isSafeEndpointName = devmatch.isSafeEndpointName;
+/// Re-exported from `backend_catalog`, the single validator owner (#620 / #953).
+pub const isSafeEndpointName = backend_catalog.isSafeEndpointName;
 
 /// Validates safe C symbol identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
-/// Re-exported from `quickdevice` (`profile.zig`), the single validator owner (#620).
-pub const isSafeCIdent = devmatch.isSafeCIdent;
+/// Re-exported from `backend_catalog`, the single validator owner (#620 / #953).
+pub const isSafeCIdent = backend_catalog.isSafeCIdent;
 
 /// Validates a resolved patch source file path (either safe relative path or clean absolute path
 /// produced by resolving a relative patch path against an external `--recipe /abs/path/recipe.yaml`).
@@ -637,66 +635,6 @@ fn writeConstStringListSorted(w: *std.Io.Writer, allocator: Allocator, items: []
     }
 }
 
-/// Canonically serializes a dependency `target:` predicate in sorted key and list order
-/// so editing any predicate changes `Manifest.serializeOrder` bytes and triggers `ResolutionDrift`.
-fn writeCanonicalTarget(w: *std.Io.Writer, allocator: Allocator, t: *const quickdevice.TargetSpec) !void {
-    if (t.isEmpty()) return;
-    try w.writeAll("    target:\n");
-    if (t.arch) |ar| {
-        try w.writeAll("      arch: ");
-        try qsyaml.writeScalar(w, ar.asString());
-        try w.writeByte('\n');
-    }
-    if (t.chip) |c| {
-        try w.writeAll("      chip: ");
-        try qsyaml.writeScalar(w, c);
-        try w.writeByte('\n');
-    }
-    if (t.cpu_cores) |n| try w.print("      cpu_cores: {d}\n", .{n});
-    if (t.device_id) |d| {
-        try w.writeAll("      device_id: ");
-        try qsyaml.writeScalar(w, d);
-        try w.writeByte('\n');
-    }
-    if (t.driver_version) |dv| {
-        try w.writeAll("      driver_version: ");
-        try qsyaml.writeScalar(w, dv);
-        try w.writeByte('\n');
-    }
-    if (t.gpu_cores) |n| try w.print("      gpu_cores: {d}\n", .{n});
-    if (t.gpu_family) |gf| {
-        try w.writeAll("      gpu_family: ");
-        try qsyaml.writeScalar(w, gf);
-        try w.writeByte('\n');
-    }
-    if (t.memory_gb) |n| try w.print("      memory_gb: {d}\n", .{n});
-    if (t.os) |o| {
-        try w.writeAll("      os: ");
-        try qsyaml.writeScalar(w, o.asString());
-        try w.writeByte('\n');
-    }
-    if (t.features.len > 0) {
-        try w.writeAll("      required_features:\n");
-        try writeConstStringListSorted(w, allocator, t.features, "        ");
-    }
-    if (t.tags.len > 0) {
-        try w.writeAll("      required_tags:\n");
-        try writeConstStringListSorted(w, allocator, t.tags, "        ");
-    }
-    if (t.runtime_abi) |ra| {
-        try w.writeAll("      runtime_abi: ");
-        try qsyaml.writeScalar(w, ra);
-        try w.writeByte('\n');
-    }
-    if (t.shared_mem_kb) |n| try w.print("      shared_mem_kb: {d}\n", .{n});
-    if (t.unified_memory) |um| try w.print("      unified_memory: {s}\n", .{if (um) "true" else "false"});
-    if (t.vendor) |v| {
-        try w.writeAll("      vendor: ");
-        try qsyaml.writeScalar(w, v.asString());
-        try w.writeByte('\n');
-    }
-}
-
 // ── Manifest Schema ──────────────────────────────────────────────────────────
 
 pub const PatchRef = struct {
@@ -797,7 +735,6 @@ pub const DepSpec = struct {
     build_cmd: ?[]u8 = null,
     archive_limits: ?DepLimits = null,
     endpoints: std.ArrayListUnmanaged([]u8) = .empty,
-    target: ?quickdevice.TargetSpec = null,
     adapter_recipe: ?[]u8 = null,
     adapter_overlay: ?adapter.AdapterOverlay = null,
     patches: std.ArrayListUnmanaged(PatchRef) = .empty,
@@ -816,7 +753,6 @@ pub const DepSpec = struct {
         if (self.build_cmd) |s| a.free(s);
         for (self.endpoints.items) |ep| a.free(ep);
         self.endpoints.deinit(a);
-        if (self.target) |*t| t.deinit(a);
         if (self.adapter_recipe) |r| a.free(r);
         if (self.adapter_overlay) |*ov| ov.deinit(a);
         for (self.patches.items) |*p| p.deinit(a);
@@ -848,7 +784,6 @@ pub const DepSpec = struct {
             errdefer a.free(d);
             try out.endpoints.append(a, d);
         }
-        if (self.target) |*t| out.target = try t.clone(a);
         if (self.adapter_recipe) |r| out.adapter_recipe = try a.dupe(u8, r);
         if (self.adapter_overlay) |*ov| out.adapter_overlay = try ov.clone(a);
         for (self.patches.items) |*p| {
@@ -891,18 +826,6 @@ pub const DepSpec = struct {
             }
         }
         return false;
-    }
-
-    /// Single device-matching predicate for a dependency: enforces `endpoints:` AND
-    /// optional `target:` through `quickdevice.devmatch.accepts` (strictly checking
-    /// `.metal`/`.host` attested origins for attested features such as `nax_int8`).
-    pub fn matchesDevice(self: *const DepSpec, endpoint: []const u8, profile: *const quickdevice.DeviceProfile) bool {
-        if (!self.matchesEndpoint(endpoint)) return false;
-        if (self.target) |*t| {
-            const view = devmatch.MatchProfile.fromDeviceProfile(profile);
-            return devmatch.accepts(&view, t).matched;
-        }
-        return true;
     }
 
     /// The single effective adapter view applied by both the installer and
@@ -994,9 +917,9 @@ pub const Manifest = struct {
     }
 
     fn appendCanonicalBackendUnique(a: Allocator, list: *std.ArrayListUnmanaged([]u8), raw: []const u8) Allocator.Error!void {
-        const canon_opt: ?[]const u8 = quickdevice.canonicalBackendName(raw) orelse blk_pfx: {
+        const canon_opt: ?[]const u8 = backend_catalog.canonicalBackendName(raw) orelse blk_pfx: {
             if (std.mem.indexOfScalar(u8, raw, '-')) |dash| {
-                break :blk_pfx quickdevice.canonicalBackendName(raw[0..dash]);
+                break :blk_pfx backend_catalog.canonicalBackendName(raw[0..dash]);
             }
             if (backend_catalog.byLibStem(raw)) |entry| break :blk_pfx entry.shorthand;
             break :blk_pfx null;
@@ -1365,9 +1288,6 @@ pub const Manifest = struct {
                     try w.writeAll("    endpoints:\n");
                     try writeStringList(w, allocator, d.endpoints.items, sort_lists);
                 }
-                if (d.target) |*t| {
-                    try writeCanonicalTarget(w, allocator, t);
-                }
                 if (d.adapter_recipe) |rec| {
                     try w.writeAll("    adapter: ");
                     try qsyaml.writeScalar(w, rec);
@@ -1510,21 +1430,12 @@ fn parseDepFromMap(
             try dep.endpoints.append(a, ep_dup);
         }
     }
-    if (entries.get("target")) |t_val| {
-        const t_map = t_val.asMap("target", null) catch return error.InvalidTarget;
-        var parsed_target = devmatch.parseTargetMap(a, t_map) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                std.debug.print("qpk: dependency '{s}' has invalid target: ({s})\n", .{ name, @errorName(err) });
-                return error.InvalidTarget;
-            },
-        };
-        errdefer parsed_target.deinit(a);
-        if (parsed_target.endpoint != null) {
-            std.debug.print("qpk: dependency '{s}' target: must not contain 'endpoint:' (use 'endpoints:' instead)\n", .{name});
-            return error.EndpointInDepTarget;
-        }
-        dep.target = parsed_target;
+    if (entries.get("target") != null) {
+        std.debug.print(
+            "qpk: dependency '{s}': `target:` on a dependency is not supported: qpk installs every dependency for the backend; put device-specific choices in a recipe (`recipes/<backend>/<device>.yaml`)\n",
+            .{name},
+        );
+        return error.DependencyTargetUnsupported;
     }
     if (entries.get("adapter")) |ad_val| {
         switch (ad_val.*) {
@@ -2574,58 +2485,15 @@ fn validateLockEdge(a: Allocator, edge: *const LockEdge) error{ InvalidLockfile,
     }
 }
 
-pub const MatchedTargetRef = struct {
-    kind: DepKind,
-    name: []u8,
-    slot: []u8, // base_identity_sha256
+pub const TargetTriple = struct {
+    backend: []const u8,
+    os: []const u8,
+    arch: []const u8,
 
-    pub fn deinit(self: *MatchedTargetRef, a: Allocator) void {
-        a.free(self.name);
-        a.free(self.slot);
-    }
-
-    pub fn clone(self: *const MatchedTargetRef, a: Allocator) Allocator.Error!MatchedTargetRef {
-        const name_d = try a.dupe(u8, self.name);
-        errdefer a.free(name_d);
-        const slot_d = try a.dupe(u8, self.slot);
-        return .{ .kind = self.kind, .name = name_d, .slot = slot_d };
-    }
-
-    pub fn eql(self: *const MatchedTargetRef, other: *const MatchedTargetRef) bool {
-        return self.kind == other.kind and
-            std.mem.eql(u8, self.name, other.name) and
-            std.mem.eql(u8, self.slot, other.slot);
+    pub fn formatKeyAlloc(self: TargetTriple, a: Allocator) Allocator.Error![]u8 {
+        return formatSectionKeyAlloc(a, self.backend, self.os, self.arch);
     }
 };
-
-pub fn sortMatchedTargets(items: []MatchedTargetRef) void {
-    std.mem.sort(MatchedTargetRef, items, {}, struct {
-        fn less(_: void, x: MatchedTargetRef, y: MatchedTargetRef) bool {
-            const c1 = std.mem.order(u8, x.kind.sectionPrefix(), y.kind.sectionPrefix());
-            if (c1 != .eq) return c1 == .lt;
-            const c2 = std.mem.order(u8, x.name, y.name);
-            if (c2 != .eq) return c2 == .lt;
-            return std.mem.lessThan(u8, x.slot, y.slot);
-        }
-    }.less);
-}
-
-pub fn appendUniqueMatchedTarget(
-    a: Allocator,
-    list: *std.ArrayListUnmanaged(MatchedTargetRef),
-    kind: DepKind,
-    name: []const u8,
-    slot: []const u8,
-) Allocator.Error!void {
-    for (list.items) |existing| {
-        if (existing.kind == kind and std.mem.eql(u8, existing.name, name) and std.mem.eql(u8, existing.slot, slot)) return;
-    }
-    const name_d = try a.dupe(u8, name);
-    errdefer a.free(name_d);
-    const slot_d = try a.dupe(u8, slot);
-    errdefer a.free(slot_d);
-    try list.append(a, .{ .kind = kind, .name = name_d, .slot = slot_d });
-}
 
 pub fn appendUniqueOwnedStr(a: Allocator, list: *std.ArrayListUnmanaged([]u8), value: []const u8) Allocator.Error!void {
     for (list.items) |existing| {
@@ -2642,109 +2510,25 @@ pub fn sortOwnedStrings(items: [][]u8) void {
     }.less);
 }
 
-/// Extracts the 12-hex short digest from `base_identity_sha256` (`"qpk-base-inputs-v1:<64-hex>"`
-/// or bare hex), so Lock v4 section keys carry a unique 12-character slot identifier.
-pub fn slotShortHash(slot: []const u8) []const u8 {
-    if (std.mem.indexOfScalar(u8, slot, ':')) |colon| {
-        const hex = slot[colon + 1 ..];
-        return hex[0..@min(hex.len, 12)];
-    }
-    return slot[0..@min(slot.len, 12)];
-}
-
-pub fn profileOsName(profile: *const quickdevice.DeviceProfile) []const u8 {
-    if (profile.os != .unknown) return profile.os.asString();
-    return switch (builtin.os.tag) {
-        .macos => "macos",
-        .linux => "linux",
-        .windows => "windows",
-        else => "unknown",
-    };
-}
-
-pub fn profileArchName(profile: *const quickdevice.DeviceProfile) []const u8 {
-    if (profile.arch != .unknown) return profile.arch.asString();
-    return switch (builtin.cpu.arch) {
-        .aarch64 => "arm64",
-        .x86_64 => "x86_64",
-        else => "unknown",
-    };
-}
-
-/// Formats a canonical Lock v4 section key:
-/// - `<backend>/<os>/<arch>` when `matched_targets` is empty
-/// - `<backend>/<os>/<arch>+<kind>:<name>@<slot[0..12]>,...` (sorted by `(kind, name, slot)`) when non-empty
+/// Formats the canonical Lock v4 section key: `<backend>/<os>/<arch>` (#953).
 pub fn formatSectionKeyAlloc(
     a: Allocator,
     backend: []const u8,
     os: []const u8,
     arch: []const u8,
-    matched_targets: []const MatchedTargetRef,
 ) Allocator.Error![]u8 {
-    if (matched_targets.len == 0) {
-        return std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ backend, os, arch });
-    }
-    const order = try a.alloc(usize, matched_targets.len);
-    defer a.free(order);
-    for (order, 0..) |*slot, i| slot.* = i;
-    std.mem.sort(usize, order, matched_targets, struct {
-        fn less(all: []const MatchedTargetRef, x: usize, y: usize) bool {
-            const c1 = std.mem.order(u8, all[x].kind.sectionPrefix(), all[y].kind.sectionPrefix());
-            if (c1 != .eq) return c1 == .lt;
-            const c2 = std.mem.order(u8, all[x].name, all[y].name);
-            if (c2 != .eq) return c2 == .lt;
-            return std.mem.lessThan(u8, all[x].slot, all[y].slot);
-        }
-    }.less);
-
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(a);
-    try buf.print(a, "{s}/{s}/{s}+", .{ backend, os, arch });
-    for (order, 0..) |idx, i| {
-        if (i > 0) try buf.append(a, ',');
-        const ref = &matched_targets[idx];
-        try buf.print(a, "{s}:{s}@{s}", .{ ref.kind.sectionPrefix(), ref.name, slotShortHash(ref.slot) });
-    }
-    return buf.toOwnedSlice(a);
+    return std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ backend, os, arch });
 }
 
-pub const DirectTargetSummary = struct {
-    matched_targets: std.ArrayListUnmanaged(MatchedTargetRef) = .empty,
-    attested_features: std.ArrayListUnmanaged([]u8) = .empty,
+pub const EarlierV4Info = struct {
+    section_count: usize = 0,
+    triples: std.ArrayListUnmanaged([]u8) = .empty,
 
-    pub fn deinit(self: *DirectTargetSummary, a: Allocator) void {
-        for (self.matched_targets.items) |*mt| mt.deinit(a);
-        self.matched_targets.deinit(a);
-        for (self.attested_features.items) |f| a.free(f);
-        self.attested_features.deinit(a);
+    pub fn deinit(self: *EarlierV4Info, a: Allocator) void {
+        for (self.triples.items) |t| a.free(t);
+        self.triples.deinit(a);
     }
 };
-
-/// Collects direct matched `target:` dependencies and the attested features they require.
-pub fn collectDirectMatchedTargetsAlloc(
-    a: Allocator,
-    m: *const Manifest,
-    endpoint: []const u8,
-    profile: *const quickdevice.DeviceProfile,
-) Allocator.Error!DirectTargetSummary {
-    var out: DirectTargetSummary = .{};
-    errdefer out.deinit(a);
-    for (m.deps.items) |*d| {
-        const t = d.target orelse continue;
-        if (!d.matchesDevice(endpoint, profile)) continue;
-        const base_id = try baseIdentitySha256(a, d);
-        defer a.free(base_id);
-        try appendUniqueMatchedTarget(a, &out.matched_targets, d.kind, d.name, base_id);
-        for (t.features) |feat| {
-            if (quickdevice.isAttestedFeature(feat)) {
-                try appendUniqueOwnedStr(a, &out.attested_features, feat);
-            }
-        }
-    }
-    sortMatchedTargets(out.matched_targets.items);
-    sortOwnedStrings(out.attested_features.items);
-    return out;
-}
 
 pub fn validateLockEntries(a: Allocator, entries: []const LockEntry, strict: bool) !void {
     var slots: std.StringArrayHashMapUnmanaged(u8) = .empty;
@@ -3155,11 +2939,7 @@ pub const LockSection = struct {
     backend: []u8,
     os: []u8,
     arch: []u8,
-    gpu_family: ?[]u8 = null,
-    chip: ?[]u8 = null,
-    attested_features: std.ArrayListUnmanaged([]u8) = .empty,
     provided_backends: std.ArrayListUnmanaged([]u8) = .empty,
-    matched_targets: std.ArrayListUnmanaged(MatchedTargetRef) = .empty,
     resolution: ?[64]u8 = null,
     entries: std.ArrayListUnmanaged(LockEntry) = .empty,
 
@@ -3168,14 +2948,8 @@ pub const LockSection = struct {
         a.free(self.backend);
         a.free(self.os);
         a.free(self.arch);
-        if (self.gpu_family) |gf| a.free(gf);
-        if (self.chip) |c| a.free(c);
-        for (self.attested_features.items) |f| a.free(f);
-        self.attested_features.deinit(a);
         for (self.provided_backends.items) |b| a.free(b);
         self.provided_backends.deinit(a);
-        for (self.matched_targets.items) |*mt| mt.deinit(a);
-        self.matched_targets.deinit(a);
         for (self.entries.items) |*e| e.deinit(a);
         self.entries.deinit(a);
     }
@@ -3206,11 +2980,7 @@ pub const LockSection = struct {
         var out = try initCopy(a, self.key, self.backend, self.os, self.arch);
         out.resolution = self.resolution;
         errdefer out.deinit(a);
-        if (self.gpu_family) |gf| out.gpu_family = try a.dupe(u8, gf);
-        if (self.chip) |c| out.chip = try a.dupe(u8, c);
-        for (self.attested_features.items) |f| try out.attested_features.append(a, try a.dupe(u8, f));
         for (self.provided_backends.items) |b| try out.provided_backends.append(a, try a.dupe(u8, b));
-        for (self.matched_targets.items) |*mt| try out.matched_targets.append(a, try mt.clone(a));
         for (self.entries.items) |*e| try out.entries.append(a, try e.clone(a));
         return out;
     }
@@ -3342,13 +3112,9 @@ pub const LockSection = struct {
             if (!validDigest(&digest)) return error.InvalidLockfile;
         }
         for (self.provided_backends.items) |b| {
-            if (quickdevice.canonicalBackendName(b) == null) return error.InvalidLockfile;
+            if (backend_catalog.canonicalBackendName(b) == null) return error.InvalidLockfile;
         }
-        for (self.matched_targets.items) |*mt| {
-            if (!isSafeName(mt.name)) return error.InvalidLockfile;
-            _ = try parseBaseIdentity(mt.slot);
-        }
-        const expected_key = try formatSectionKeyAlloc(a, self.backend, self.os, self.arch, self.matched_targets.items);
+        const expected_key = try formatSectionKeyAlloc(a, self.backend, self.os, self.arch);
         defer a.free(expected_key);
         if (!std.mem.eql(u8, self.key, expected_key)) return error.InvalidLockfile;
         try validateLockEntries(a, self.entries.items, true);
@@ -3388,6 +3154,9 @@ pub const Lockfile = struct {
     resolution: ?[64]u8 = null,
     /// Set to `1`, `2`, or `3` when parsed from a legacy lockfile; `null` for v4.
     legacy_version: ?u8 = null,
+    /// Set by `lock_reader` `.rewrite` when dropping sections from an earlier per-device v4 lock.
+    earlier_v4_dropped_sections: usize = 0,
+    earlier_v4_dropped_triples: std.ArrayListUnmanaged([]u8) = .empty,
 
     pub fn isLegacy(self: *const Lockfile) bool {
         return self.legacy_version != null;
@@ -3402,6 +3171,8 @@ pub const Lockfile = struct {
         self.sections.deinit(self.allocator);
         for (self.entries.items) |*e| e.deinit(self.allocator);
         self.entries.deinit(self.allocator);
+        for (self.earlier_v4_dropped_triples.items) |t| self.allocator.free(t);
+        self.earlier_v4_dropped_triples.deinit(self.allocator);
     }
 
     pub fn clone(self: *const Lockfile, a: Allocator) Allocator.Error!Lockfile {
@@ -3409,6 +3180,10 @@ pub const Lockfile = struct {
         errdefer out.deinit();
         out.resolution = self.resolution;
         out.legacy_version = self.legacy_version;
+        out.earlier_v4_dropped_sections = self.earlier_v4_dropped_sections;
+        for (self.earlier_v4_dropped_triples.items) |t| {
+            try out.earlier_v4_dropped_triples.append(a, try a.dupe(u8, t));
+        }
         for (self.sections.items) |*s| {
             try out.sections.append(a, try s.clone(a));
         }
@@ -3460,161 +3235,47 @@ pub const Lockfile = struct {
         return list.toOwnedSlice(a);
     }
 
-    pub const ResolveSectionError = error{
-        OutOfMemory,
-        FileTooBig,
-        PathEscape,
-        IoFailed,
-        ManifestMalformed,
-    };
-
-    fn sectionMatchesInstalledTransitiveTargets(
-        a: Allocator,
-        st_opt: ?*const store.Store,
-        sec: *const LockSection,
-        backend: []const u8,
-        profile: *const quickdevice.DeviceProfile,
-    ) ResolveSectionError!bool {
-        const st = st_opt orelse return true;
-        for (sec.entries.items) |*ent| {
-            var pkg_dir = st.openPackage(ent.kind, ent.name) catch |err| switch (err) {
-                error.NotInstalled => continue,
-                error.PathEscape => return error.PathEscape,
-                error.IoFailed => return error.IoFailed,
-            };
-            defer pkg_dir.close();
-
-            var dep_m_opt = dep_manifest.loadDepManifestNoIo(a, &pkg_dir) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.FileTooBig => return error.FileTooBig,
-                error.PathEscape => return error.PathEscape,
-                error.NotInstalled => continue,
-                error.IoFailed => return error.IoFailed,
-                else => return error.ManifestMalformed,
-            };
-            defer if (dep_m_opt) |*dm| dm.deinit();
-            const dep_m = if (dep_m_opt) |*dm| dm else continue;
-
-            for (dep_m.deps.items) |*td| {
-                if (td.target == null) continue;
-                const base_id = try baseIdentitySha256(a, td);
-                defer a.free(base_id);
-                const matches = td.matchesDevice(backend, profile);
-                if (matches) {
-                    var found_mt = false;
-                    for (sec.matched_targets.items) |*mt| {
-                        if (mt.kind == td.kind and std.mem.eql(u8, mt.name, td.name) and std.mem.eql(u8, mt.slot, base_id)) {
-                            found_mt = true;
-                            break;
-                        }
-                    }
-                    if (!found_mt) return false;
-                } else {
-                    for (sec.entries.items) |*cand| {
-                        if (cand.kind != td.kind) continue;
-                        if (!std.mem.eql(u8, packageBaseName(cand.name), td.name)) continue;
-                        if (cand.hasRequester(ent.name)) return false;
-                    }
-                }
+    /// Single selector for Lock v4 sections: exact `(backend, os, arch)` triple match (#953).
+    pub fn sectionFor(self: *const Lockfile, triple: TargetTriple) ?*const LockSection {
+        for (self.sections.items) |*sec| {
+            if (std.ascii.eqlIgnoreCase(sec.backend, triple.backend) and
+                std.mem.eql(u8, sec.os, triple.os) and
+                std.mem.eql(u8, sec.arch, triple.arch))
+            {
+                return sec;
             }
         }
-        return true;
+        return null;
     }
 
-    /// Single owner for selecting the active Lock v4 section matching `(backend, profile)` for
-    /// `m_opt` (when provided) and `st_opt` (when an installed store is available).
-    /// Enforces that all direct matched `target:` deps are present, no unmatched direct `target:`
-    /// dep is present as a root entry, every `attested_features` token in the section is attested
-    /// on `profile`, and every installed transitive `target:` dep agrees with `profile`.
-    pub fn resolveActiveSection(
-        self: *const Lockfile,
-        a: Allocator,
-        m_opt: ?*const Manifest,
-        st_opt: ?*const store.Store,
-        backend: []const u8,
-        profile: *const quickdevice.DeviceProfile,
-    ) ResolveSectionError!?*const LockSection {
-        const os_str = profileOsName(profile);
-        const arch_str = profileArchName(profile);
-
-        var direct: DirectTargetSummary = .{};
-        defer direct.deinit(a);
-        if (m_opt) |m| {
-            direct = try collectDirectMatchedTargetsAlloc(a, m, backend, profile);
+    /// Collects the deduplicated union of entries across all v4 sections (or legacy `entries`).
+    /// Used by supply-chain commands (publish, scan, licenses, notices) per #953 R3.
+    /// Returned pointers borrow from `self`; caller frees only the outer slice.
+    pub fn allEntriesAlloc(self: *const Lockfile, a: Allocator) Allocator.Error![]LockEntry {
+        var out: std.ArrayListUnmanaged(LockEntry) = .empty;
+        errdefer out.deinit(a);
+        if (self.isLegacy() or self.entries.items.len > 0) {
+            try out.appendSlice(a, self.entries.items);
+            return out.toOwnedSlice(a);
         }
-        const direct_key = try formatSectionKeyAlloc(a, backend, os_str, arch_str, direct.matched_targets.items);
-        defer a.free(direct_key);
-
-        const view = devmatch.MatchProfile.fromDeviceProfile(profile);
-        var best: ?*const LockSection = null;
-        var best_matched_count: usize = 0;
-
         for (self.sections.items) |*sec| {
-            if (!std.ascii.eqlIgnoreCase(sec.backend, backend)) continue;
-            if (!std.mem.eql(u8, sec.os, os_str)) continue;
-            if (!std.mem.eql(u8, sec.arch, arch_str)) continue;
-
-            // Every attested feature required by this section must be attested on `profile`.
-            if (sec.attested_features.items.len > 0) {
-                const feats_const: []const []const u8 = @ptrCast(sec.attested_features.items);
-                const feat_target: devmatch.Target = .{ .features = feats_const };
-                if (!devmatch.accepts(&view, &feat_target).matched) continue;
-            }
-
-            // Every direct matched target must be present in `sec.matched_targets`.
-            var all_direct_present = true;
-            for (direct.matched_targets.items) |*dm| {
-                var found = false;
-                for (sec.matched_targets.items) |*sm| {
-                    if (dm.eql(sm)) {
-                        found = true;
+            for (sec.entries.items) |e| {
+                var dup = false;
+                for (out.items) |existing| {
+                    if (existing.kind == e.kind and std.mem.eql(u8, existing.name, e.name)) {
+                        dup = true;
                         break;
                     }
                 }
-                if (!found) {
-                    all_direct_present = false;
-                    break;
-                }
-            }
-            if (!all_direct_present) continue;
-
-            // No direct dep with `target:` that failed `matchesDevice` may be present as a root entry.
-            if (m_opt) |m| {
-                const root_from = try formatRootFromAlloc(a, m.name);
-                defer a.free(root_from);
-                var has_forbidden_root = false;
-                for (m.deps.items) |*d| {
-                    if (d.target == null) continue;
-                    if (d.matchesDevice(backend, profile)) continue;
-                    if (sec.findEntry(d.name)) |ent| {
-                        if (ent.hasRequester(root_from)) {
-                            has_forbidden_root = true;
-                            break;
-                        }
-                    }
-                }
-                if (has_forbidden_root) continue;
-            }
-
-            // Every installed transitive `target:` dep must match `profile` consistently with `sec`.
-            if (!try sectionMatchesInstalledTransitiveTargets(a, st_opt, sec, backend, profile)) continue;
-
-            // Prefer the candidate with the most matched targets (covering transitive `target:` deps).
-            if (best == null or sec.matched_targets.items.len > best_matched_count) {
-                best = sec;
-                best_matched_count = sec.matched_targets.items.len;
+                if (!dup) try out.append(a, e);
             }
         }
-        return best;
+        return out.toOwnedSlice(a);
     }
 
-    /// Returns the single-section entries slice for callers operating on an active/working lock:
-    /// `self.entries` if populated (working graph or legacy v1/v2/v3), else `sections[0].entries`
-    /// when a v4 lock holds exactly one section.
+    /// Returns the working/legacy entries slice only; never falls back to an arbitrary v4 section (#953 §4).
     pub fn defaultEntries(self: *const Lockfile) []const LockEntry {
-        if (self.entries.items.len > 0 or self.isLegacy()) return self.entries.items;
-        if (self.sections.items.len == 1) return self.sections.items[0].entries.items;
-        return &.{};
+        return self.entries.items;
     }
 
     pub fn pruneUnvisited(self: *Lockfile) void {
@@ -3632,18 +3293,12 @@ pub const Lockfile = struct {
         for (self.entries.items) |*e| {
             if (std.mem.eql(u8, e.name, name)) return e;
         }
-        if (self.sections.items.len == 1) {
-            return self.sections.items[0].findEntry(name);
-        }
         return null;
     }
 
     pub fn findEntryMut(self: *Lockfile, name: []const u8) ?*LockEntry {
         for (self.entries.items) |*e| {
             if (std.mem.eql(u8, e.name, name)) return e;
-        }
-        if (self.sections.items.len == 1) {
-            return self.sections.items[0].findEntryMut(name);
         }
         return null;
     }
@@ -3660,6 +3315,10 @@ pub const Lockfile = struct {
     }
 
     pub fn decodeForReader(allocator: Allocator, text: []const u8) !Lockfile {
+        return decodeForReaderPolicy(allocator, text, false);
+    }
+
+    pub fn decodeForReaderPolicy(allocator: Allocator, text: []const u8, rewrite_earlier_v4: bool) !Lockfile {
         var doc = qsyaml.parse(allocator, text, .{ .max_bytes = lock_max_bytes }) catch |err| {
             return if (err == error.EmptyDocument) error.InvalidLockfile else err;
         };
@@ -3675,6 +3334,43 @@ pub const Lockfile = struct {
             root_map.expectOnly(&LOCK_V4_ROOT_KEYS, null) catch return error.InvalidLockfile;
             const secs_map = root_map.getMap("sections", null) catch return error.InvalidLockfile;
 
+            // Detect earlier per-device v4 locks before `expectOnly` so callers receive
+            // `LockFromEarlierQpk` instead of `LockfileMalformed` (#953 §2 / R1).
+            var is_earlier_v4 = false;
+            var pre_it = secs_map.entries.iterator();
+            while (pre_it.next()) |skv| {
+                const sec_key = skv.key_ptr.*;
+                if (std.mem.indexOfScalar(u8, sec_key, '+') != null) {
+                    is_earlier_v4 = true;
+                    break;
+                }
+                const stbl = skv.value_ptr.asMap(sec_key, null) catch return error.InvalidLockfile;
+                for (EARLIER_V4_SECTION_KEYS) |old_key| {
+                    if (stbl.get(old_key) != null) {
+                        is_earlier_v4 = true;
+                        break;
+                    }
+                }
+                if (is_earlier_v4) break;
+            }
+            if (is_earlier_v4) {
+                if (!rewrite_earlier_v4) return error.LockFromEarlierQpk;
+                var count_it = secs_map.entries.iterator();
+                while (count_it.next()) |skv| {
+                    lf.earlier_v4_dropped_sections += 1;
+                    const sec_key = skv.key_ptr.*;
+                    const triple_slice = if (std.mem.indexOfScalar(u8, sec_key, '+')) |plus|
+                        sec_key[0..plus]
+                    else
+                        sec_key;
+                    if (triple_slice.len > 0) {
+                        try appendUniqueOwnedStr(allocator, &lf.earlier_v4_dropped_triples, triple_slice);
+                    }
+                }
+                sortOwnedStrings(lf.earlier_v4_dropped_triples.items);
+                return lf;
+            }
+
             var sit = secs_map.entries.iterator();
             while (sit.next()) |skv| {
                 const sec_key = skv.key_ptr.*;
@@ -3689,37 +3385,11 @@ pub const Lockfile = struct {
                 var sec = try LockSection.initCopy(allocator, sec_key, backend_s, os_s, arch_s);
                 errdefer sec.deinit(allocator);
 
-                if (stbl.getOptionalString("gpu_family", null) catch return error.InvalidLockfile) |gf| {
-                    sec.gpu_family = try allocator.dupe(u8, gf);
-                }
-                if (stbl.getOptionalString("chip", null) catch return error.InvalidLockfile) |ch| {
-                    sec.chip = try allocator.dupe(u8, ch);
-                }
-                if (stbl.getOptionalList("attested_features", null) catch return error.InvalidLockfile) |arr| {
-                    for (arr) |item| {
-                        const fs = item.asString("attested_features", null) catch return error.InvalidLockfile;
-                        if (fs.len == 0) return error.InvalidLockfile;
-                        try appendUniqueOwnedStr(allocator, &sec.attested_features, fs);
-                    }
-                }
                 if (stbl.getOptionalList("provided_backends", null) catch return error.InvalidLockfile) |arr| {
                     for (arr) |item| {
                         const bs = item.asString("provided_backends", null) catch return error.InvalidLockfile;
-                        if (quickdevice.canonicalBackendName(bs) == null) return error.InvalidLockfile;
+                        if (backend_catalog.canonicalBackendName(bs) == null) return error.InvalidLockfile;
                         try appendUniqueOwnedStr(allocator, &sec.provided_backends, bs);
-                    }
-                }
-                if (stbl.getOptionalList("matched_targets", null) catch return error.InvalidLockfile) |arr| {
-                    for (arr) |item| {
-                        const mm = item.asMap("matched_targets", null) catch return error.InvalidLockfile;
-                        mm.expectOnly(&LOCK_MATCHED_TARGET_KEYS, null) catch return error.InvalidLockfile;
-                        const kind_s = mm.getString("kind", null) catch return error.InvalidLockfile;
-                        const kind = DepKind.fromString(kind_s) orelse return error.InvalidLockfile;
-                        const name_s = mm.getString("name", null) catch return error.InvalidLockfile;
-                        if (!isSafeName(name_s)) return error.InvalidLockfile;
-                        const slot_s = mm.getString("slot", null) catch return error.InvalidLockfile;
-                        _ = try parseBaseIdentity(slot_s);
-                        try appendUniqueMatchedTarget(allocator, &sec.matched_targets, kind, name_s, slot_s);
                     }
                 }
                 if (stbl.getNullableString("resolution", null) catch return error.InvalidLockfile) |digest| {
@@ -3799,48 +3469,9 @@ pub const Lockfile = struct {
             try w.writeAll("\n    arch: ");
             try qsyaml.writeScalar(w, sec.arch);
             try w.writeByte('\n');
-            if (sec.gpu_family) |gf| {
-                try w.writeAll("    gpu_family: ");
-                try qsyaml.writeScalar(w, gf);
-                try w.writeByte('\n');
-            }
-            if (sec.chip) |ch| {
-                try w.writeAll("    chip: ");
-                try qsyaml.writeScalar(w, ch);
-                try w.writeByte('\n');
-            }
-            if (sec.attested_features.items.len > 0) {
-                try w.writeAll("    attested_features:\n");
-                try writeStringList(w, allocator, sec.attested_features.items, true);
-            }
             if (sec.provided_backends.items.len > 0) {
                 try w.writeAll("    provided_backends:\n");
                 try writeStringList(w, allocator, sec.provided_backends.items, true);
-            }
-            if (sec.matched_targets.items.len > 0) {
-                const mt_order = try allocator.alloc(usize, sec.matched_targets.items.len);
-                defer allocator.free(mt_order);
-                for (mt_order, 0..) |*slot, i| slot.* = i;
-                std.mem.sort(usize, mt_order, sec.matched_targets.items, struct {
-                    fn less(items: []const MatchedTargetRef, x: usize, y: usize) bool {
-                        const c1 = std.mem.order(u8, items[x].kind.sectionPrefix(), items[y].kind.sectionPrefix());
-                        if (c1 != .eq) return c1 == .lt;
-                        const c2 = std.mem.order(u8, items[x].name, items[y].name);
-                        if (c2 != .eq) return c2 == .lt;
-                        return std.mem.lessThan(u8, items[x].slot, items[y].slot);
-                    }
-                }.less);
-                try w.writeAll("    matched_targets:\n");
-                for (mt_order) |mi| {
-                    const mt = &sec.matched_targets.items[mi];
-                    try w.writeAll("      - kind: ");
-                    try qsyaml.writeScalar(w, mt.kind.sectionPrefix());
-                    try w.writeAll("\n        name: ");
-                    try qsyaml.writeScalar(w, mt.name);
-                    try w.writeAll("\n        slot: ");
-                    try qsyaml.writeScalar(w, mt.slot);
-                    try w.writeByte('\n');
-                }
             }
             if (sec.resolution) |res| {
                 try w.print("    resolution: \"{s}\"\n", .{&res});
@@ -3860,7 +3491,9 @@ pub const Lockfile = struct {
         project_name: []const u8,
         project_version: []const u8,
     ) ![]u8 {
-        return generateNoticesForEntries(allocator, io, st, project_name, project_version, self.defaultEntries());
+        const all = try self.allEntriesAlloc(allocator);
+        defer allocator.free(all);
+        return generateNoticesForEntries(allocator, io, st, project_name, project_version, all);
     }
 
     pub fn generateNoticesEmpty(
@@ -3871,7 +3504,16 @@ pub const Lockfile = struct {
         project_version: []const u8,
     ) ![]u8 {
         _ = io;
-        if (self.defaultEntries().len != 0) return error.NotInstalled;
+        var has_entries = self.entries.items.len != 0;
+        if (!has_entries) {
+            for (self.sections.items) |*sec| {
+                if (sec.entries.items.len != 0) {
+                    has_entries = true;
+                    break;
+                }
+            }
+        }
+        if (has_entries) return error.NotInstalled;
         return license.generateNoticesEmpty(allocator, project_name, project_version);
     }
 };
@@ -3994,7 +3636,7 @@ test "Q1 optional source and prepared digests round trip and reject malformed va
         defer a.free(bytes);
         var parsed = try Lockfile.decodeForReader(a, bytes);
         defer parsed.deinit();
-        const entry = parsed.findEntry("demo").?;
+        const entry = parsed.sections.items[0].findEntry("demo").?;
         try std.testing.expectEqualStrings(if (i == 1 or i == 3) want_src else "", entry.source_sha256 orelse "");
         try std.testing.expectEqualStrings(if (i > 1) want_prep else "", entry.prepared_sha256 orelse "");
         const again = try parsed.serialize(a);

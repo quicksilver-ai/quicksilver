@@ -5835,13 +5835,6 @@ pub const rows = [_]Row{
                 .reason = "C ABI qs_device_match_yaml routes exclusively through recipes.parseMatchYamlBuffer",
                 .remover = "none: C ABI single-owner entry",
             },
-            .{
-                .site = .{ .path = "packages/quickpack/src/manifest.zig", .decl = "parseDepFromMap" },
-                .name = "parseTargetMap",
-                .count = 1,
-                .reason = "quickpack.yaml dependency target: filter predicates (not a recipe parser)",
-                .remover = "none: manifest dependency target predicate owner",
-            },
         },
         .include_tests = false,
         .rule = .{
@@ -6422,12 +6415,124 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "packages/quickpack/src/lock_reader.zig" },
             .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.decodeForReader" },
+            .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.decodeForReaderPolicy" },
         },
         .include_tests = false,
         .rule = .{
             .names_only_in_owners = .{
                 .names = &.{
                     .{ .exact = "decodeForReader" },
+                    .{ .exact = "decodeForReaderPolicy" },
+                },
+            },
+        },
+    },
+    // #953 R5: target triple calculation and host-probe entry points are confined to
+    // `target_context.zig` (and their underlying definitions in `recipe.zig`).
+    .{
+        .id = "QPK-TARGET-1",
+        .added_by = "lock-section-select-953",
+        .scope = &.{"packages/quickpack/src/"},
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/target_context.zig" },
+            .{ .path = "packages/quickpack/src/recipe.zig" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "resolveDeclarationWithEnvAlloc" },
+                    .{ .exact = "detectHostProbeAlloc" },
+                    .{ .exact = "detectHostProbeWithIoAlloc" },
+                    .{ .exact = "detectHostProbeForManifestAlloc" },
+                    .{ .exact = "detectHostProbeWithManifestAlloc" },
+                    .{ .exact = "profileOsName" },
+                    .{ .exact = "profileArchName" },
+                },
+            },
+        },
+    },
+    // #953 R6: lock parsing/serialization and section selection receive only `(backend, os, arch)`
+    // triples — never a `DeviceProfile`, `OwnedHostProbe`, `MatchProfile`, or device predicate call.
+    .{
+        .id = "QPK-LOCK-1",
+        .added_by = "lock-section-select-953",
+        .scope = &.{
+            "packages/quickpack/src/manifest.zig",
+            "packages/quickpack/src/lock_reader.zig",
+            "packages/quickpack/src/patch_command.zig",
+            "packages/quickpack/src/fetcher.zig",
+            "packages/quickpack/src/resolution.zig",
+            "packages/quickpack/src/graph.zig",
+            "packages/quickpack/src/lookup.zig",
+        },
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "DeviceProfile" },
+                    .{ .exact = "MatchProfile" },
+                    .{ .exact = "matchesDevice" },
+                    .{ .exact = "device_profile" },
+                    .{ .exact = "OwnedHostProbe" },
+                    .{ .exact = "HostProbe" },
+                    .{ .exact = "fromDeviceProfile" },
+                    .{ .exact = "accepts" },
+                    .{ .exact = "acceptsWithEndpoint" },
+                    .{ .exact = "isAttestedFeature" },
+                    .{ .exact = "profileOsName" },
+                    .{ .exact = "profileArchName" },
+                    .{ .exact = "gpu_family" },
+                    .{ .exact = "attested_features" },
+                    .{ .exact = "matched_targets" },
+                },
+            },
+        },
+    },
+    // #953 R6: lock and selection files must not import `quickdevice` or `recipe.zig`.
+    .{
+        .id = "QPK-LOCK-2",
+        .added_by = "lock-section-select-953",
+        .scope = &.{
+            "packages/quickpack/src/manifest.zig",
+            "packages/quickpack/src/lock_reader.zig",
+            "packages/quickpack/src/patch_command.zig",
+            "packages/quickpack/src/fetcher.zig",
+            "packages/quickpack/src/resolution.zig",
+            "packages/quickpack/src/graph.zig",
+            "packages/quickpack/src/lookup.zig",
+        },
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{
+            .strings_only_in_owners = &.{
+                "quickdevice",
+                "recipe.zig",
+            },
+        },
+    },
+    // #953 R6: even `recipe.zig` (which bridges host probes for the status line and `QPK_DEVICE_ID`)
+    // may never evaluate dependency target predicates or compute lock-section triples.
+    .{
+        .id = "QPK-LOCK-3",
+        .added_by = "lock-section-select-953",
+        .scope = &.{"packages/quickpack/src/recipe.zig"},
+        .owners = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "MatchProfile" },
+                    .{ .exact = "matchesDevice" },
+                    .{ .exact = "fromDeviceProfile" },
+                    .{ .exact = "accepts" },
+                    .{ .exact = "acceptsWithEndpoint" },
+                    .{ .exact = "isAttestedFeature" },
+                    .{ .exact = "profileOsName" },
+                    .{ .exact = "profileArchName" },
+                    .{ .exact = "attested_features" },
+                    .{ .exact = "matched_targets" },
                 },
             },
         },
@@ -6757,13 +6862,6 @@ pub const rows = [_]Row{
                 .remover = "none: fetcher adapter error mapping",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installManifestDeps" },
-                .name = "NotInstalled",
-                .count = 1,
-                .reason = "treats absent store (NotInstalled) as no prior store before first install",
-                .remover = "none: optional prior-store open on install",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installTransactional" },
                 .name = "NotDir",
                 .count = 2,
@@ -7091,13 +7189,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "returns error.NotInstalled when non-empty lockfile has no installed store",
                 .remover = "none: notices preflight check",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.sectionMatchesInstalledTransitiveTargets" },
-                .name = "NotInstalled",
-                .count = 2,
-                .reason = "treats NotInstalled package during section matching as non-matching candidate",
-                .remover = "none: active section matcher",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/patch_command.zig", .decl = "capture" },
@@ -7598,13 +7689,6 @@ pub const rows = [_]Row{
                 .remover = "none: resolver cache reuse filter",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "collectStageMatchedTargets" },
-                .name = "catch",
-                .count = 3,
-                .reason = "skips unreadable or uninstalled entries while collecting stage target diagnostics",
-                .remover = "optional-read follow-up: audit stage target collector",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "fetchAndDetachRef" },
                 .name = "else_err",
                 .count = 1,
@@ -7645,13 +7729,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "ignores non-SemVer version string when recording optional package version",
                 .remover = "none: optional version metadata extraction",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "installManifestDeps" },
-                .name = "switch_arm",
-                .count = 1,
-                .reason = "treats absent prior store (NotInstalled) as null before initial install",
-                .remover = "none: optional prior-store open",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "isBoundedVersionRange" },
@@ -7768,15 +7845,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/graph.zig", .decl = "run" },
                 .name = "catch",
-                .count = 3,
+                .count = 2,
                 .reason = "best-effort optional manifest and store open for graph display",
-                .remover = "optional-read follow-up: audit graph command optional opens",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/graph.zig", .decl = "run" },
-                .name = "else_err",
-                .count = 1,
-                .reason = "best-effort device profile probe for graph display",
                 .remover = "optional-read follow-up: audit graph command optional opens",
             },
             .{
@@ -7906,20 +7976,6 @@ pub const rows = [_]Row{
                 .remover = "none: multi-kind store probe",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "activeLockEntries" },
-                .name = "catch",
-                .count = 2,
-                .reason = "best-effort store/section resolution for CLI lock-entry listing",
-                .remover = "optional-read follow-up: audit CLI listing helpers",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "activeLockEntries" },
-                .name = "else_err",
-                .count = 1,
-                .reason = "ignores device probe failure when choosing active lock section for display",
-                .remover = "optional-read follow-up: audit CLI listing helpers",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "buildScanTrust" },
                 .name = "catch",
                 .count = 2,
@@ -7943,8 +7999,8 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdList" },
                 .name = "catch",
-                .count = 2,
-                .reason = "best-effort store/display-version lookup for qpk list output",
+                .count = 1,
+                .reason = "best-effort display-version lookup for qpk list output",
                 .remover = "optional-read follow-up: audit CLI listing helpers",
             },
             .{
@@ -7981,13 +8037,6 @@ pub const rows = [_]Row{
                 .count = 6,
                 .reason = "records per-package scan error and continues loop before exiting non-zero",
                 .remover = "none: aggregate scan reporting loop",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdVerify" },
-                .name = "catch",
-                .count = 1,
-                .reason = "falls back to null store path for diagnostic formatting when path lookup fails",
-                .remover = "none: verify diagnostic formatting",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "cmdVerify" },
@@ -8051,13 +8100,6 @@ pub const rows = [_]Row{
                 .count = 4,
                 .reason = "best-effort display version lookup returns null when installed manifest is unavailable",
                 .remover = "none: CLI display-only version helper",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.sectionMatchesInstalledTransitiveTargets" },
-                .name = "switch_arm",
-                .count = 2,
-                .reason = "skips uninstalled package entry while probing whether a lockfile section matches installed targets",
-                .remover = "none: active section matcher",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/patch_command.zig", .decl = "capture" },
@@ -8144,13 +8186,6 @@ pub const rows = [_]Row{
                 .remover = "none: optional endpoint normalization",
             },
             .{
-                .site = .{ .path = "packages/quickpack/src/recipe.zig", .decl = "printDeviceSummaryLine" },
-                .name = "catch",
-                .count = 2,
-                .reason = "best-effort list append in void CLI device summary printer",
-                .remover = "none: void CLI display printer",
-            },
-            .{
                 .site = .{ .path = "packages/quickpack/src/recipe.zig", .decl = "resolveDeclarationWithEnvAlloc" },
                 .name = "else_err",
                 .count = 3,
@@ -8170,13 +8205,6 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "falls through to return original resolveDevice error when interactive prompt fails",
                 .remover = "none: interactive CLI prompt fallback",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "checkFingerprint" },
-                .name = "catch",
-                .count = 2,
-                .reason = "records fingerprint mismatch and breaks/continues section loop instead of aborting early",
-                .remover = "none: fingerprint mismatch collector",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "loadReader" },

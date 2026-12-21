@@ -779,65 +779,23 @@ pub fn detectHostProbeWithManifestAlloc(
 }
 
 /// Emits one concise stderr line summarizing the resolved device, backend, and
-/// `target:`-filtered dependencies for commands that resolve the device/deps.
+/// canonical `(backend, os, arch)` lock-section triple (#953 §5 / R4 / R7).
 pub fn printDeviceSummaryLine(
-    allocator: Allocator,
-    m_opt: ?*const manifest.Manifest,
+    triple: manifest.TargetTriple,
     probe: *const OwnedHostProbe,
 ) void {
     const id_label = probe.gpu_family orelse probe.device_id orelse probe.device orelse "cpu";
     const chip_label = probe.chip orelse "unknown";
 
-    var matched: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer matched.deinit(allocator);
-    var skipped: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer skipped.deinit(allocator);
-
-    if (m_opt) |m| {
-        for (m.deps.items) |*d| {
-            if (d.target == null) continue;
-            if (d.matchesDevice(probe.endpoint, &probe.device_profile)) {
-                matched.append(allocator, d.name) catch {};
-            } else {
-                skipped.append(allocator, d.name) catch {};
-            }
-        }
-        std.mem.sort([]const u8, matched.items, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
-        std.mem.sort([]const u8, skipped.items, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
-    }
-
-    std.debug.print("qpk: device {s} \"{s}\" ({s}), backend {s}; targets matched=[", .{
+    std.debug.print("qpk: device {s} \"{s}\" ({s}), backend {s}; target {s}/{s}/{s}\n", .{
         id_label,
         chip_label,
         probe.origin_label,
         probe.endpoint,
+        triple.backend,
+        triple.os,
+        triple.arch,
     });
-    if (matched.items.len == 0) {
-        std.debug.print("none", .{});
-    } else {
-        for (matched.items, 0..) |name, idx| {
-            if (idx > 0) std.debug.print(",", .{});
-            std.debug.print("{s}", .{name});
-        }
-    }
-    std.debug.print("] skipped=[", .{});
-    if (skipped.items.len == 0) {
-        std.debug.print("none", .{});
-    } else {
-        for (skipped.items, 0..) |name, idx| {
-            if (idx > 0) std.debug.print(",", .{});
-            std.debug.print("{s}", .{name});
-        }
-    }
-    std.debug.print("]\n", .{});
 }
 
 test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfile, and qpk OwnedHostProbe" {

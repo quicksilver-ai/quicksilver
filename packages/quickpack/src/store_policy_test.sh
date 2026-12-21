@@ -9,6 +9,7 @@ qpk=${1:?absolute qpk executable}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 unset QPK_RECIPES
+export QUICKSILVER_ENDPOINT=cpu
 reject() {
     if "$@" >log 2>&1; then
         echo "unexpected success $*" >&2

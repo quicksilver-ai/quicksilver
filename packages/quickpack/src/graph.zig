@@ -2,11 +2,12 @@
 //! edges even for diamonds and cycles.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const declaration = @import("declaration.zig");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
-const recipe = @import("recipe.zig");
 const store = @import("store.zig");
+const target_context = @import("target_context.zig");
 
 fn matches(slot: []const u8, name: []const u8) bool {
     return std.mem.eql(u8, slot, name) or
@@ -15,7 +16,7 @@ fn matches(slot: []const u8, name: []const u8) bool {
 
 pub const Mode = enum { tree, why, path };
 
-pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u8, from_parent: ?[]const u8, target_env: recipe.TargetEnv) !void {
+pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u8, from_parent: ?[]const u8, target_env: declaration.EnvInput) !void {
     const tree = mode == .tree;
     const path = mode == .path;
     if ((tree and target_name != null) or (!tree and target_name == null)) return error.InvalidArgs;
@@ -27,13 +28,13 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
         .why => .why,
         .path => .path,
     };
-    var lf = try lock_reader.readFromGeneration(a, &gen, lock_reader.policyFor(cmd));
+    const policy = lock_reader.policyFor(cmd);
+    var lf = try lock_reader.readFromGeneration(a, &gen, policy);
     defer lf.deinit();
 
     const entries: []const manifest.LockEntry = blk_ent: {
         if (lf.isLegacy() or lf.entries.items.len > 0) break :blk_ent lf.entries.items;
         if (lf.sections.items.len == 0) break :blk_ent &.{};
-        if (lf.sections.items.len == 1) break :blk_ent lf.sections.items[0].entries.items;
         var m_opt: ?manifest.Manifest = blk_m: {
             const mtxt = fsopen.readAlloc(a, fsopen.CWD, manifest.MANIFEST_FILE, .{
                 .source = .project,
@@ -43,17 +44,19 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
             break :blk_m manifest.Manifest.parseFromYaml(a, mtxt) catch null;
         };
         defer if (m_opt) |*m| m.deinit();
-        if (recipe.detectHostProbeForManifestAlloc(a, io, if (m_opt) |*m| m else null, null, null, target_env)) |probe_val| {
-            var probe = probe_val;
-            defer probe.deinit(a);
-            var sec_st_opt: ?store.Store = store.Store.openOptional(a, ".", .live) catch null;
-            defer if (sec_st_opt) |*s| s.close();
-            const sec_st_ptr: ?*const store.Store = if (sec_st_opt) |*s| s else null;
-            if (try lf.resolveActiveSection(a, if (m_opt) |*m| m else null, sec_st_ptr, probe.endpoint, &probe.device_profile)) |sec| {
-                break :blk_ent sec.entries.items;
-            }
-        } else |_| {}
-        break :blk_ent lf.sections.items[0].entries.items;
+        var tc = try target_context.resolveTargetContext(a, io, target_env, if (m_opt) |*m| m else null, null, null);
+        defer tc.deinit(a);
+        const triple = tc.triple();
+        const sec = lf.sectionFor(triple) orelse {
+            std.debug.print("{s}: no lock section for {s}/{s}/{s}; run `qpk lock`\n", .{
+                policy.command,
+                triple.backend,
+                triple.os,
+                triple.arch,
+            });
+            return error.NoSectionForBackend;
+        };
+        break :blk_ent sec.entries.items;
     };
 
     var pending: std.StringArrayHashMapUnmanaged(void) = .empty;

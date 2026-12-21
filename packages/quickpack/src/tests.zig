@@ -683,7 +683,7 @@ test "quickpack.monorepo: subdir and version in quickpack.yaml and quickpack.loc
     defer alloc.free(lf_txt);
     var lf2 = try manifest.Lockfile.decodeForReader(alloc, lf_txt);
     defer lf2.deinit();
-    const locked = lf2.findEntry("quickmetal").?;
+    const locked = lf2.sections.items[0].findEntry("quickmetal").?;
     try std.testing.expectEqualStrings("packages/backends/quickmetal", locked.subdir.?);
     const disp_ver = (try locked.displayVersionAlloc(alloc, null)).?;
     defer alloc.free(disp_ver);
@@ -1148,8 +1148,8 @@ test "quickpack.monorepo: default archive limits install repositories above 4096
     defer alloc.free(lock_text);
     var parsed = try manifest.Lockfile.decodeForReader(alloc, lock_text);
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(?u64, 5000), parsed.findEntry("many").?.limits.?.entries);
-    try std.testing.expectEqual(@as(?u64, 1024 * 1024), parsed.findEntry("many").?.limits.?.bytes);
+    try std.testing.expectEqual(@as(?u64, 5000), parsed.sections.items[0].findEntry("many").?.limits.?.entries);
+    try std.testing.expectEqual(@as(?u64, 1024 * 1024), parsed.sections.items[0].findEntry("many").?.limits.?.bytes);
 }
 
 test "quickpack.semver: SemVer 2.0 parsing, precedence, and npm-style version ranges" {
@@ -1428,14 +1428,14 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
         .store_root = store1,
     });
     try std.testing.expectEqual(@as(usize, 3), n1);
-    try std.testing.expectEqual(@as(usize, 3), lf1.defaultEntries().len);
+    try std.testing.expectEqual(@as(usize, 3), lf1.sections.items[0].entries.items.len);
 
-    const le_a = lf1.findEntry("pkg_a").?;
+    const le_a = lf1.sections.items[0].findEntry("pkg_a").?;
     try std.testing.expect(!le_a.isTransitive());
     try std.testing.expectEqual(@as(usize, 1), le_a.edges.items.len);
     try std.testing.expectEqualStrings("root:app", le_a.edges.items[0].from);
 
-    const le_b = lf1.findEntry("pkg_b").?;
+    const le_b = lf1.sections.items[0].findEntry("pkg_b").?;
     try std.testing.expect(le_b.isTransitive());
     try std.testing.expectEqual(@as(usize, 2), le_b.edges.items.len);
     try std.testing.expectEqualStrings("pkg_a", le_b.edges.items[0].from);
@@ -1453,7 +1453,7 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
     try std.testing.expect(std.mem.indexOf(u8, lock_yaml1, "edges:\n") != null);
     var lf1_rt = try manifest.Lockfile.decodeForReader(alloc, lock_yaml1);
     defer lf1_rt.deinit();
-    const le_b_rt = lf1_rt.findEntry("pkg_b").?;
+    const le_b_rt = lf1_rt.sections.items[0].findEntry("pkg_b").?;
     try std.testing.expect(le_b_rt.isTransitive());
     try std.testing.expectEqual(@as(usize, 2), le_b_rt.edges.items.len);
     try std.testing.expectEqualStrings("pkg_a", le_b_rt.edges.items[0].from);
@@ -1504,13 +1504,13 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
     });
     try std.testing.expectEqual(@as(usize, 2), n3);
 
-    const le_ca = lf3.findEntry("cyc_a").?;
+    const le_ca = lf3.sections.items[0].findEntry("cyc_a").?;
     try std.testing.expect(!le_ca.isTransitive());
     try std.testing.expectEqual(@as(usize, 2), le_ca.edges.items.len);
     try std.testing.expectEqualStrings("cyc_b", le_ca.edges.items[0].from);
     try std.testing.expectEqualStrings("root:app_cycle", le_ca.edges.items[1].from);
 
-    const le_cb = lf3.findEntry("cyc_b").?;
+    const le_cb = lf3.sections.items[0].findEntry("cyc_b").?;
     try std.testing.expect(le_cb.isTransitive());
     try std.testing.expectEqual(@as(usize, 1), le_cb.edges.items.len);
     try std.testing.expectEqualStrings("cyc_a", le_cb.edges.items[0].from);
@@ -1747,7 +1747,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     });
     // `cmake_math` skipped on `metal`; 5 installed (`rust_tok`, `zig_ops`, `rust_custom`, `extra_helper`, `hf_weights`).
     try std.testing.expectEqual(@as(usize, 5), n_metal);
-    try std.testing.expect(lf.findEntry("cmake_math") == null);
+    try std.testing.expect(lf.sections.items[0].findEntry("cmake_math") == null);
 
     // An explicit request for `cmake_math` on `metal` fails with `UnsupportedEndpoint`.
     const store_metal_filtered = try std.fmt.allocPrint(alloc, "{s}/store_metal_filtered", .{root});
@@ -1785,7 +1785,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     );
 
     // Rust auto-detection + `.quickpack-adapted.yaml` entrypoint resolution (`qpk resolve` path).
-    const le_rust = lf.findEntry("rust_tok").?;
+    const le_rust = lf.sections.items[0].findEntry("rust_tok").?;
     try std.testing.expectEqualStrings("cargo", le_rust.adapter.?);
     var st = try store_mod.Store.openRoot(alloc, store_metal);
     defer st.close();
@@ -1803,7 +1803,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     try std.testing.expectEqualStrings("cargo build --release", ep_rust.build.?);
 
     // Zig auto-detection + entrypoint resolution.
-    const le_zig = lf.findEntry("zig_ops").?;
+    const le_zig = lf.sections.items[0].findEntry("zig_ops").?;
     try std.testing.expectEqualStrings("zig_pkg", le_zig.adapter.?);
     const zig_ver = (try le_zig.displayVersionAlloc(alloc, &st)).?;
     defer alloc.free(zig_ver);
@@ -1815,14 +1815,14 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     try std.testing.expectEqualStrings("zig build -Doptimize=ReleaseFast", ep_zig.build.?);
 
     // HF model auto-detection (no build, no entrypoint).
-    const le_hf = lf.findEntry("hf_weights").?;
+    const le_hf = lf.sections.items[0].findEntry("hf_weights").?;
     try std.testing.expectEqualStrings("hf_model", le_hf.adapter.?);
     var pkg_hf = try st.openPackage(.weight, "hf_weights");
     defer pkg_hf.close();
     try std.testing.expect((try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("hf_weights"), &pkg_hf, "metal")) == null);
 
     // Explicit overlay override (`rust_custom`), shim copy, and synthetic transitive `extra_helper`.
-    const le_custom = lf.findEntry("rust_custom").?;
+    const le_custom = lf.sections.items[0].findEntry("rust_custom").?;
     try std.testing.expectEqualStrings("overlay", le_custom.adapter.?);
     var pkg_custom = try st.openPackage(.lib, "rust_custom");
     defer pkg_custom.close();
@@ -1834,7 +1834,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     defer alloc.free(shim_check);
     _ = try std.Io.Dir.cwd().statFile(std.testing.io, shim_check, .{});
 
-    const le_extra = lf.findEntry("extra_helper").?;
+    const le_extra = lf.sections.items[0].findEntry("extra_helper").?;
     try std.testing.expect(le_extra.isTransitive());
     try std.testing.expectEqual(@as(usize, 1), le_extra.edges.items.len);
     try std.testing.expectEqualStrings("rust_custom", le_extra.edges.items[0].from);
@@ -1848,7 +1848,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     try std.testing.expect(std.mem.indexOf(u8, lf_txt1, "adapter: hf_model\n") != null);
     var lf_rt = try manifest.Lockfile.decodeForReader(alloc, lf_txt1);
     defer lf_rt.deinit();
-    try std.testing.expectEqualStrings("cargo", lf_rt.findEntry("rust_tok").?.adapter.?);
+    try std.testing.expectEqualStrings("cargo", lf_rt.sections.items[0].findEntry("rust_tok").?.adapter.?);
     const lf_txt2 = try lf_rt.serialize(alloc);
     defer alloc.free(lf_txt2);
     try std.testing.expectEqualStrings(lf_txt1, lf_txt2);
@@ -1863,7 +1863,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
         .run_builds = false,
     });
     try std.testing.expectEqual(@as(usize, 1), n_rdna4);
-    const le_cmake = lf_rdna4.findEntry("cmake_math").?;
+    const le_cmake = lf_rdna4.sections.items[0].findEntry("cmake_math").?;
     try std.testing.expectEqualStrings("cmake", le_cmake.adapter.?);
     var st_rdna4 = try store_mod.Store.openRoot(alloc, store_rdna4);
     defer st_rdna4.close();
@@ -2290,8 +2290,8 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
         .run_builds = false,
     });
     try std.testing.expectEqual(@as(usize, 2), n);
-    try std.testing.expect(lf.findEntry("apache_pkg") != null);
-    try std.testing.expect(lf.findEntry("mit_pkg") != null);
+    try std.testing.expect(lf.sections.items[0].findEntry("apache_pkg") != null);
+    try std.testing.expect(lf.sections.items[0].findEntry("mit_pkg") != null);
 
     // Deterministic `THIRD_PARTY_NOTICES.md` generation (identical across repeated runs, preserves copyright + NOTICE + LICENSE).
     var st = try store_mod.Store.openRoot(alloc, store);
@@ -2457,7 +2457,7 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
         .run_builds = false,
     });
     try std.testing.expectEqual(@as(usize, 1), n);
-    const le = lf.findEntry("adapted_apache").?;
+    const le = lf.sections.items[0].findEntry("adapted_apache").?;
     try std.testing.expectEqualStrings("overlay", le.adapter.?);
     const shim_installed = try std.fmt.allocPrint(alloc, "{s}/libs/adapted_apache/.quickpack-shim/apache_shim.c", .{store});
     defer alloc.free(shim_installed);
@@ -3052,7 +3052,7 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
     try std.testing.expectEqualStrings("m5-ultra-512gb\n", tune_out);
 
     // Post-patch SHA-256 differs from unpatched upstream and matches installed tree bit-for-bit!
-    const le = lf.findEntry("turbonax").?;
+    const le = lf.sections.items[0].findEntry("turbonax").?;
     const le_hex = try manifest.requireTreeDigestV2(le.sha256, le.name);
     try std.testing.expect(!std.mem.eql(u8, &pre_patch_sha, le_hex));
     const pkg_installed = try std.fmt.allocPrint(alloc, "{s}/kernels/turbonax", .{store});
@@ -3066,7 +3066,7 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
     defer alloc.free(lf_yaml);
     var lf2 = try manifest.Lockfile.decodeForReader(alloc, lf_yaml);
     defer lf2.deinit();
-    const le2 = lf2.findEntry("turbonax").?;
+    const le2 = lf2.sections.items[0].findEntry("turbonax").?;
     try std.testing.expectEqual(@as(usize, 2), le2.patches.items.len);
     for (le2.patches.items) |lp| {
         const disk_patch_sha = try fetcher.sha256File(alloc, lp.path);
@@ -4261,11 +4261,11 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
         lf_branch.sections.items[0].entries.items[0].commit = try alloc.dupe(u8, "main");
         try std.testing.expectError(error.UnpinnedLockEntry, manifest.validateLockedPin(&lf_branch.sections.items[0].entries.items[0]));
 
-        const r24_prof: quickdevice.DeviceProfile = .{ .os = .macos, .arch = .arm64 };
         // `resolution.preflight` refuses the locked entry without a full commit SHA.
+        const r24_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
         try std.testing.expectError(
             error.UnpinnedLockEntry,
-            resolution.preflight(io, &lf_branch, &lf_branch.sections.items[0], &m_locked, "metal", &r24_prof, sha64[0..64].*, false),
+            resolution.preflight(io, &lf_branch, &lf_branch.sections.items[0], &m_locked, r24_triple, sha64[0..64].*, false),
         );
         // `fetcher.bindEdgeReplay` and `fetcher.installManifestDeps` refuse the bad locked entry
         // instead of falling back to `rev: main`.
@@ -4278,7 +4278,7 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
             fetcher.FetchError.UnpinnedLockEntry,
             fetcher.installManifestDeps(alloc, io, &m_locked, &lf_branch, &.{}, "metal", .{
                 .allow_resolution = false,
-                .device_profile = &r24_prof,
+                .target_triple = r24_triple,
             }),
         );
     }
@@ -4510,7 +4510,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
             .hf_api_base = base_url,
             .allow_resolution = true,
         });
-        const locked_entry = snap_lf.findEntry("locked_hf").?;
+        const locked_entry = snap_lf.sections.items[0].findEntry("locked_hf").?;
         try std.testing.expectEqualStrings(commit_a, locked_entry.commit.?);
         const locked_sha = try alloc.dupe(u8, locked_entry.sha256);
         defer alloc.free(locked_sha);
@@ -4532,7 +4532,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
             .hf_api_base = base_url,
             .allow_resolution = false,
         });
-        const replayed = replay_lf.findEntry("locked_hf").?;
+        const replayed = replay_lf.sections.items[0].findEntry("locked_hf").?;
         try std.testing.expectEqualStrings(commit_a, replayed.commit.?);
         try std.testing.expectEqualStrings(locked_sha, replayed.sha256);
 
@@ -4547,7 +4547,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
             .allow_update = true,
             .allow_resolution = true,
         });
-        const updated = update_lf.findEntry("locked_hf").?;
+        const updated = update_lf.sections.items[0].findEntry("locked_hf").?;
         try std.testing.expectEqualStrings(commit_b, updated.commit.?);
         try std.testing.expect(!std.mem.eql(u8, locked_sha, updated.sha256));
     }
@@ -4993,22 +4993,14 @@ test "qsyaml: lockfile golden key parity (v1, v2 & v3) and N1 null/absent/value 
     defer lf.deinit();
     {
         var sec: manifest.LockSection = .{
-            .key = try alloc.dupe(u8, "metal/macos/arm64+kernels:fullpkg@444444444444"),
+            .key = try alloc.dupe(u8, "metal/macos/arm64"),
             .backend = try alloc.dupe(u8, "metal"),
             .os = try alloc.dupe(u8, "macos"),
             .arch = try alloc.dupe(u8, "arm64"),
-            .gpu_family = try alloc.dupe(u8, "apple10"),
-            .chip = try alloc.dupe(u8, "Apple M5 Ultra"),
             .resolution = h1.*,
         };
         errdefer sec.deinit(alloc);
-        try sec.attested_features.append(alloc, try alloc.dupe(u8, "nax_int8"));
         try sec.provided_backends.append(alloc, try alloc.dupe(u8, "metal"));
-        try sec.matched_targets.append(alloc, .{
-            .kind = .kernel,
-            .name = try alloc.dupe(u8, "fullpkg"),
-            .slot = try alloc.dupe(u8, manifest.BASE_INPUTS_PREFIX ++ h4),
-        });
 
         var entry: manifest.LockEntry = .{
             .name = try alloc.dupe(u8, "fullpkg"),
@@ -5049,15 +5041,9 @@ test "qsyaml: lockfile golden key parity (v1, v2 & v3) and N1 null/absent/value 
     try std.testing.expectEqual(manifest.LOCK_V4_ROOT_KEYS.len, root_map.entries.count());
 
     const secs_map = try root_map.getMap("sections", null);
-    const sec_map = try secs_map.getMap("metal/macos/arm64+kernels:fullpkg@444444444444", null);
+    const sec_map = try secs_map.getMap("metal/macos/arm64", null);
     try sec_map.expectOnly(&manifest.LOCK_V4_SECTION_KEYS, null);
     try std.testing.expectEqual(manifest.LOCK_V4_SECTION_KEYS.len, sec_map.entries.count());
-
-    const mt_list = try sec_map.getList("matched_targets", null);
-    try std.testing.expectEqual(@as(usize, 1), mt_list.len);
-    const mt_map = try mt_list[0].asMap("matched_targets", null);
-    try mt_map.expectOnly(&manifest.LOCK_MATCHED_TARGET_KEYS, null);
-    try std.testing.expectEqual(manifest.LOCK_MATCHED_TARGET_KEYS.len, mt_map.entries.count());
 
     const pkgs_map = try sec_map.getMap("packages", null);
     const ent_map = try pkgs_map.getMap("fullpkg", null);
@@ -6647,8 +6633,8 @@ test "#412/#413: resolution.checkFingerprint validates section fingerprint and d
 
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
-    const prof_a: quickdevice.DeviceProfile = .{ .os = .macos, .arch = .arm64 };
-    const prof_b: quickdevice.DeviceProfile = .{ .os = .linux, .arch = .x86_64 };
+    const triple_a: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
+    const triple_b: manifest.TargetTriple = .{ .backend = "cpu", .os = "linux", .arch = "x86_64" };
     try lf.upsertSection(.{
         .key = try alloc.dupe(u8, "cpu/macos/arm64"),
         .backend = try alloc.dupe(u8, "cpu"),
@@ -6659,15 +6645,15 @@ test "#412/#413: resolution.checkFingerprint validates section fingerprint and d
 
     const inputs = try resolution.prepare(&m);
     sec.resolution = try sec.fingerprint(alloc, &m, false, inputs);
-    const hit = try resolution.checkFingerprint(&lf, &m, "cpu", &prof_a, null, "qpk verify");
+    const hit = try resolution.checkFingerprint(&lf, &m, triple_a, null, "qpk verify");
     try std.testing.expect(hit.sort_lists);
     try std.testing.expectError(
-        error.ResolutionDrift,
-        resolution.checkFingerprint(&lf, &m, "cpu", &prof_b, null, "qpk verify"),
+        error.NoSectionForBackend,
+        resolution.checkFingerprint(&lf, &m, triple_b, null, "qpk verify"),
     );
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprint(&lf, &m, "cpu", &prof_a, true, "qpk"),
+        resolution.checkFingerprint(&lf, &m, triple_a, true, "qpk"),
     );
 
     // Env target detection for verify (#412/#695: single reader declaration.classify).
@@ -7954,7 +7940,6 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
 
     // Replay preflight refuses v2 lock with LegacyLockfile.
     const resolution = @import("resolution.zig");
-    const dummy_prof: quickdevice.DeviceProfile = .{ .os = .macos, .arch = .arm64 };
     var dummy_sec: manifest.LockSection = .{
         .key = try alloc.dupe(u8, "metal/macos/arm64"),
         .backend = try alloc.dupe(u8, "metal"),
@@ -7962,9 +7947,10 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
         .arch = try alloc.dupe(u8, "arm64"),
     };
     defer dummy_sec.deinit(alloc);
+    const dummy_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
     try std.testing.expectError(
         error.LegacyLockfile,
-        resolution.preflight(io, &lf, &dummy_sec, &m, "metal", &dummy_prof, "0000000000000000000000000000000000000000000000000000000000000000".*, false),
+        resolution.preflight(io, &lf, &dummy_sec, &m, dummy_triple, "0000000000000000000000000000000000000000000000000000000000000000".*, false),
     );
 
     // Resolution (`qpk lock`) migrates v2 -> v4 and preserves the full-SHA hf pin.
@@ -7974,11 +7960,11 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
         .store_root = store_dir,
         .hf_api_base = base_url,
         .allow_resolution = true,
-        .device_profile = &dummy_prof,
+        .target_triple = dummy_triple,
     });
     try std.testing.expectEqual(@as(usize, 1), n);
     try std.testing.expect(!lf.isLegacy());
-    const entry = lf.findEntry("hf_w").?;
+    const entry = lf.sections.items[0].findEntry("hf_w").?;
     try std.testing.expectEqualStrings(commit_a, entry.commit.?);
     try std.testing.expectEqualStrings("hf://org/mig", entry.resolved);
     try std.testing.expectEqual(@as(usize, 1), entry.edges.items.len);
@@ -7990,7 +7976,7 @@ test "slot-identity PR2 Group 6: full-SHA hf pin survives v2->v3 migration via l
     try std.testing.expect(std.mem.indexOf(u8, v4_bytes, "version: 4\n") != null);
     var lf_rt = try manifest.Lockfile.decodeForReader(alloc, v4_bytes);
     defer lf_rt.deinit();
-    try std.testing.expectEqualStrings(commit_a, lf_rt.findEntry("hf_w").?.commit.?);
+    try std.testing.expectEqualStrings(commit_a, lf_rt.sections.items[0].findEntry("hf_w").?.commit.?);
 }
 
 test "baseIdentityDigest matches installer effectiveAdapter precedence and extra_deps total order" {
@@ -8604,10 +8590,10 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     try base_env.put("HOME", root);
     const run_env: runner.RunEnv = .{ .home = .{ .home = root } };
 
-    var decl = try declaration.classify(alloc, .{ .endpoint = "cpu" }, .{}, root);
-    defer decl.deinit(alloc);
-    var target = try recipe.resolveDeclarationWithIoAlloc(alloc, io, &decl);
-    defer target.deinit(alloc);
+    const target_context = @import("target_context.zig");
+    var tc = try target_context.resolveTargetContext(alloc, io, .{}, &m, "cpu", null);
+    defer tc.deinit(alloc);
+    const triple = tc.triple();
 
     // 1. Empty legacy v1 lockfile -> fails closed with LegacyLockfile without running script.
     try std.Io.Dir.cwd().writeFile(io, .{
@@ -8616,7 +8602,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     });
     try std.testing.expectError(
         error.LegacyLockfile,
-        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target),
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &tc),
     );
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
 
@@ -8627,7 +8613,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     });
     try std.testing.expectError(
         error.LegacyLockfile,
-        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target),
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &tc),
     );
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
 
@@ -8638,7 +8624,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     });
     try std.testing.expectError(
         error.LegacyLockfile,
-        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target),
+        runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &tc),
     );
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "ran.txt", .{}));
 
@@ -8648,19 +8634,18 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     const inputs = try resolution.prepare(&m);
     const sec_key = try manifest.formatSectionKeyAlloc(
         alloc,
-        target.endpoint,
-        manifest.profileOsName(&target.device_profile),
-        manifest.profileArchName(&target.device_profile),
-        &.{},
+        triple.backend,
+        triple.os,
+        triple.arch,
     );
     defer alloc.free(sec_key);
     {
         var sec = try manifest.LockSection.initCopy(
             alloc,
             sec_key,
-            target.endpoint,
-            manifest.profileOsName(&target.device_profile),
-            manifest.profileArchName(&target.device_profile),
+            triple.backend,
+            triple.os,
+            triple.arch,
         );
         errdefer sec.deinit(alloc);
         sec.resolution = try sec.fingerprint(alloc, &m, false, inputs);
@@ -8670,7 +8655,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
     defer alloc.free(v4_yaml);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest.LOCK_FILE, .data = v4_yaml });
     {
-        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target);
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &tc);
         try std.testing.expectEqual(@as(u8, 0), rc);
         const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
         defer alloc.free(out);
@@ -8684,7 +8669,7 @@ test "#741: qpk run fails closed with LegacyLockfile on empty v1/v2 quickpack.lo
         .data = "version: 4\nsections: {}\n",
     });
     {
-        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &decl, &target);
+        const rc = try runner.runScriptWithDeclaration(alloc, io, &base_env, run_env, &m, "touch_out", &.{}, &tc);
         try std.testing.expectEqual(@as(u8, 0), rc);
         const out = try std.Io.Dir.cwd().readFileAlloc(io, "ran.txt", alloc, .limited(64));
         defer alloc.free(out);
@@ -8884,24 +8869,25 @@ test "#390: subdir SemVer resolution accepts only package-scoped tags and ignore
     try std.testing.expectEqualStrings("0.1.3", root_m.version);
 }
 
-test "S2a (#822): dep target: filter, attested origin enforcement, transitive target, Lock v4 sections, drift, and qpk-build-v3 permits" {
+test "#953: dep target: refused, triple-only Lock v4 sections, earlier-v4 policy, drift, permits, and F4/D2(a) guards" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const approval = @import("approval.zig");
     const resolution = @import("resolution.zig");
+    const lock_reader = @import("lock_reader.zig");
 
-    // 1. Refuse endpoint: inside dependency target: (EndpointInDepTarget).
-    try std.testing.expectError(error.EndpointInDepTarget, manifest.Manifest.parseFromYaml(alloc,
+    // 1. #953 §1 / §7.1: any dependency `target:` fails with DependencyTargetUnsupported (NOT InvalidManifest).
+    try std.testing.expectError(error.DependencyTargetUnsupported, manifest.Manifest.parseFromYaml(alloc,
         \\package:
-        \\  name: bad-ep-target
+        \\  name: bad-dep-target
         \\  version: 0.1.0
         \\kernels:
         \\  turbonax:
         \\    source: path
         \\    path: ./tn
         \\    target:
-        \\      vendor: apple
-        \\      endpoint: metal
+        \\      gpu_family: apple10
+        \\      required_features: [nax_int8]
         \\
     ));
 
@@ -8937,7 +8923,7 @@ test "S2a (#822): dep target: filter, attested origin enforcement, transitive ta
         try std.testing.expectEqualStrings("metal", prov[2]);
     }
 
-    // 3. Build local fixture packages including a parent with a transitive target: dep.
+    // 3. Multi-section Lock v4 with one section per (backend, os, arch) triple (no per-device fields).
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
@@ -8946,7 +8932,7 @@ test "S2a (#822): dep target: filter, attested origin enforcement, transitive ta
     const cwd = std.Io.Dir.cwd();
     const pkgs_root = try std.fmt.allocPrint(alloc, "{s}/pkgs", .{root});
     defer alloc.free(pkgs_root);
-    for ([_][]const u8{ "turbonax", "trans_nax", "common", "parent" }) |pkg_name| {
+    for ([_][]const u8{ "turbonax", "trans_metal", "common", "parent" }) |pkg_name| {
         const pdir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ pkgs_root, pkg_name });
         defer alloc.free(pdir);
         try cwd.createDirPath(io, pdir);
@@ -8963,11 +8949,10 @@ test "S2a (#822): dep target: filter, attested origin enforcement, transitive ta
         \\  version: 1.0.0
         \\  license: MIT
         \\kernels:
-        \\  trans_nax:
+        \\  trans_metal:
         \\    source: path
-        \\    path: {s}/trans_nax
+        \\    path: {s}/trans_metal
         \\    endpoints: [metal]
-        \\    target: {{ required_features: [nax_int8] }}
         \\
     , .{pkgs_root});
     defer alloc.free(parent_yaml);
@@ -8996,108 +8981,66 @@ test "S2a (#822): dep target: filter, attested origin enforcement, transitive ta
         \\    source: path
         \\    path: {s}/turbonax
         \\    endpoints: [metal]
-        \\    target: {{ required_features: [nax_int8] }}
         \\
     , .{ pkgs_root, pkgs_root, pkgs_root });
     defer alloc.free(app_yaml);
     var m = try manifest.Manifest.parseFromYaml(alloc, app_yaml);
     defer m.deinit();
 
-    // Clone DepSpec preserves target: cleanly.
-    var cloned_dep = try m.findDepConst("turbonax").?.clone(alloc);
-    defer cloned_dep.deinit(alloc);
-    try std.testing.expect(cloned_dep.target != null);
-    try std.testing.expectEqualStrings("nax_int8", cloned_dep.target.?.features[0]);
+    const metal_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
+    const cuda_triple: manifest.TargetTriple = .{ .backend = "cuda", .os = "linux", .arch = "x86_64" };
+    const cpu_triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
 
-    // Build three profiles:
-    // A: Metal-attested NAX Mac (origin = .metal)
-    // B: Non-NAX Mac (no nax_int8)
-    // C: Spoofed declared-only profile claiming nax_int8 with .declared origin (MUST NOT match!)
-    const feats_nax = [_][]const u8{ "metal4", "nax_int8", "simdgroup_matrix" };
-    var prof_nax: quickdevice.DeviceProfile = .{
-        .vendor = .apple,
-        .os = .macos,
-        .arch = .arm64,
-        .chip = "Apple M5 Ultra",
-        .gpu_family = "apple10",
-        .features = &feats_nax,
-    };
-    try prof_nax.features_origins.appendSlice(alloc, &.{ .metal, .metal, .metal });
-    defer prof_nax.features_origins.deinit(alloc);
-
-    const feats_m2 = [_][]const u8{"simdgroup_matrix"};
-    var prof_m2: quickdevice.DeviceProfile = .{
-        .vendor = .apple,
-        .os = .macos,
-        .arch = .arm64,
-        .chip = "Apple M2 Max",
-        .gpu_family = "apple8",
-        .features = &feats_m2,
-    };
-    try prof_m2.features_origins.appendSlice(alloc, &.{.metal});
-    defer prof_m2.features_origins.deinit(alloc);
-
-    var prof_spoof: quickdevice.DeviceProfile = .{
-        .vendor = .apple,
-        .os = .macos,
-        .arch = .arm64,
-        .chip = "Apple M5 Spoof",
-        .gpu_family = "apple10",
-        .features = &feats_nax,
-    };
-    try prof_spoof.features_origins.appendSlice(alloc, &.{ .declared, .declared, .declared });
-    defer prof_spoof.features_origins.deinit(alloc);
-
-    const turbonax_dep = m.findDepConst("turbonax").?;
-    try std.testing.expect(turbonax_dep.matchesDevice("metal", &prof_nax));
-    try std.testing.expect(!turbonax_dep.matchesDevice("metal", &prof_m2));
-    try std.testing.expect(!turbonax_dep.matchesDevice("metal", &prof_spoof));
-
-    // Install on NAX Mac (Section A) -> installs common, parent, turbonax, AND transitive trans_nax!
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
-    const store_a = try std.fmt.allocPrint(alloc, "{s}/store_a", .{root});
-    defer alloc.free(store_a);
-    const n_a = try fetcher.installManifestDeps(alloc, io, &m, &lf, &.{}, "metal", .{
-        .store_root = store_a,
-        .device_profile = &prof_nax,
+    const store_m = try std.fmt.allocPrint(alloc, "{s}/store_m", .{root});
+    defer alloc.free(store_m);
+    const n_m = try fetcher.installManifestDeps(alloc, io, &m, &lf, &.{}, "metal", .{
+        .store_root = store_m,
+        .target_triple = metal_triple,
     });
-    try std.testing.expectEqual(@as(usize, 4), n_a);
+    try std.testing.expectEqual(@as(usize, 4), n_m);
     try std.testing.expectEqual(@as(usize, 1), lf.sections.items.len);
-    const sec_a = &lf.sections.items[0];
-    try std.testing.expect(std.mem.indexOf(u8, sec_a.key, "metal/macos/arm64+") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sec_a.key, "kernels:trans_nax@") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sec_a.key, "kernels:turbonax@") != null);
-    try std.testing.expectEqual(@as(usize, 1), sec_a.attested_features.items.len);
-    try std.testing.expectEqualStrings("nax_int8", sec_a.attested_features.items[0]);
-    try std.testing.expectEqual(@as(usize, 2), sec_a.provided_backends.items.len);
+    const sec_m = lf.findSectionMut("metal/macos/arm64").?;
+    try std.testing.expectEqual(@as(usize, 2), sec_m.provided_backends.items.len);
     const empty_recipes = try resolution.prepare(&m);
-    sec_a.resolution = try sec_a.fingerprint(alloc, &m, false, empty_recipes);
+    sec_m.resolution = try sec_m.fingerprint(alloc, &m, false, empty_recipes);
 
-    // Refresh on non-NAX Mac (Section B) -> installs ONLY common + parent, preserves Section A verbatim!
-    const store_b = try std.fmt.allocPrint(alloc, "{s}/store_b", .{root});
-    defer alloc.free(store_b);
-    const n_b = try fetcher.installManifestDeps(alloc, io, &m, &lf, &.{}, "metal", .{
-        .store_root = store_b,
-        .device_profile = &prof_m2,
+    // Add cuda/linux/x86_64 section -> preserves metal/macos/arm64 verbatim (R8).
+    const store_c = try std.fmt.allocPrint(alloc, "{s}/store_c", .{root});
+    defer alloc.free(store_c);
+    const n_c = try fetcher.installManifestDeps(alloc, io, &m, &lf, &.{}, "cuda", .{
+        .store_root = store_c,
+        .target_triple = cuda_triple,
     });
-    try std.testing.expectEqual(@as(usize, 2), n_b);
+    try std.testing.expectEqual(@as(usize, 2), n_c);
     try std.testing.expectEqual(@as(usize, 2), lf.sections.items.len);
-    const sec_b = lf.findSectionMut("metal/macos/arm64").?;
-    try std.testing.expect(sec_b.findEntry("turbonax") == null);
-    try std.testing.expect(sec_b.findEntry("trans_nax") == null);
-    try std.testing.expect(sec_b.findEntry("common") != null);
-    try std.testing.expect(sec_b.findEntry("parent") != null);
-    sec_b.resolution = try sec_b.fingerprint(alloc, &m, false, empty_recipes);
+    const sec_c = lf.findSectionMut("cuda/linux/x86_64").?;
+    try std.testing.expect(sec_c.findEntry("turbonax") == null);
+    try std.testing.expect(sec_c.findEntry("trans_metal") == null);
+    try std.testing.expect(sec_c.findEntry("common") != null);
+    try std.testing.expect(sec_c.findEntry("parent") != null);
+    sec_c.resolution = try sec_c.fingerprint(alloc, &m, false, empty_recipes);
 
-    // Round-trip dual-section Lock v4 YAML and verify both sections check with 0 drift!
+    // Serialized v4 omits all removed per-device fields and `license:`.
     const dual_yaml = try lf.serialize(alloc);
     defer alloc.free(dual_yaml);
     try std.testing.expect(std.mem.indexOf(u8, dual_yaml, "device_id:") == null);
     try std.testing.expect(std.mem.indexOf(u8, dual_yaml, "device_origin:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dual_yaml, "gpu_family:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dual_yaml, "chip:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dual_yaml, "matched_targets:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dual_yaml, "attested_features:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dual_yaml, "license:") == null);
+
     var lf_rt = try manifest.Lockfile.decodeForReader(alloc, dual_yaml);
     defer lf_rt.deinit();
     try std.testing.expectEqual(@as(usize, 2), lf_rt.sections.items.len);
+
+    // allEntriesAlloc (R3) covers all sections deduplicated by (kind, name).
+    const all_entries = try lf_rt.allEntriesAlloc(alloc);
+    defer alloc.free(all_entries);
+    try std.testing.expectEqual(@as(usize, 4), all_entries.len);
 
     // providedBackendsUnionAlloc returns deduplicated sorted union across sections.
     const pb_union = try lf_rt.providedBackendsUnionAlloc(alloc);
@@ -9109,85 +9052,83 @@ test "S2a (#822): dep target: filter, attested origin enforcement, transitive ta
     try std.testing.expectEqualStrings("cuda", pb_union[0]);
     try std.testing.expectEqualStrings("metal", pb_union[1]);
 
-    // Check fingerprint on NAX Mac, non-NAX Mac, and spoofed profile (spoof resolves to non-NAX section!).
-    const fm_nax = try resolution.checkFingerprint(&lf_rt, &m, "metal", &prof_nax, false, "qpk verify");
-    try std.testing.expectEqual(@as(usize, 4), fm_nax.section.entries.items.len);
-    const fm_m2 = try resolution.checkFingerprint(&lf_rt, &m, "metal", &prof_m2, false, "qpk verify");
-    try std.testing.expectEqual(@as(usize, 2), fm_m2.section.entries.items.len);
-    const fm_spoof = try resolution.checkFingerprint(&lf_rt, &m, "metal", &prof_spoof, false, "qpk verify");
-    try std.testing.expectEqualStrings("metal/macos/arm64", fm_spoof.section.key);
+    // Check fingerprint on metal and cuda triples; missing cpu triple fails with NoSectionForBackend.
+    const fm_m = try resolution.checkFingerprint(&lf_rt, &m, metal_triple, false, "qpk verify");
+    try std.testing.expectEqual(@as(usize, 4), fm_m.section.entries.items.len);
+    const fm_c = try resolution.checkFingerprint(&lf_rt, &m, cuda_triple, false, "qpk verify");
+    try std.testing.expectEqual(@as(usize, 2), fm_c.section.entries.items.len);
+    try std.testing.expectError(
+        error.NoSectionForBackend,
+        resolution.checkFingerprint(&lf_rt, &m, cpu_triple, false, "qpk verify"),
+    );
 
-    // 4. Editing a target: predicate in quickpack.yaml triggers ResolutionDrift!
-    const edited_yaml = try std.fmt.allocPrint(alloc,
-        \\package:
-        \\  name: s2a-app
-        \\  version: 0.1.0
-        \\entrypoints:
-        \\  metal:
-        \\    library: lib/m.dylib
-        \\  cuda:
-        \\    library: lib/c.so
-        \\libs:
-        \\  common:
-        \\    source: path
-        \\    path: {s}/common
-        \\  parent:
-        \\    source: path
-        \\    path: {s}/parent
-        \\kernels:
-        \\  turbonax:
-        \\    source: path
-        \\    path: {s}/turbonax
-        \\    endpoints: [metal]
-        \\    target:
-        \\      vendor: apple
-        \\      required_features: [nax_int8]
-        \\
-    , .{ pkgs_root, pkgs_root, pkgs_root });
+    // 4. Editing quickpack.yaml triggers ResolutionDrift.
+    const edited_yaml = try std.mem.replaceOwned(u8, alloc, app_yaml, "version: 0.1.0", "version: 0.1.1");
     defer alloc.free(edited_yaml);
     var m_edited = try manifest.Manifest.parseFromYaml(alloc, edited_yaml);
     defer m_edited.deinit();
     try std.testing.expectError(
         error.ResolutionDrift,
-        resolution.checkFingerprint(&lf_rt, &m_edited, "metal", &prof_nax, false, "qpk verify"),
+        resolution.checkFingerprint(&lf_rt, &m_edited, metal_triple, false, "qpk verify"),
     );
 
-    // 5. Legacy v3 lockfile fails closed with LegacyLockfile.
+    // 5. Legacy v3 lockfile fails closed with LegacyLockfile; earlier-v4 lock fails with LockFromEarlierQpk on readers
+    //    and drops all old sections on writers (R1).
     var lf_v3 = try manifest.Lockfile.decodeForReader(alloc, "version: 3\nresolution: null\npackages: {}\n");
     defer lf_v3.deinit();
     try std.testing.expectEqual(@as(?u8, 3), lf_v3.legacy_version);
     try std.testing.expectError(
         error.LegacyLockfile,
-        resolution.checkFingerprint(&lf_v3, &m, "metal", &prof_nax, false, "qpk verify"),
+        resolution.checkFingerprint(&lf_v3, &m, metal_triple, false, "qpk verify"),
     );
+    const earlier_v4_yaml =
+        \\version: 4
+        \\sections:
+        \\  metal/macos/arm64+kernels:turbonax@111111111111:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    gpu_family: apple10
+        \\    packages: {}
+        \\  cuda/linux/x86_64:
+        \\    backend: cuda
+        \\    os: linux
+        \\    arch: x86_64
+        \\    packages: {}
+        \\
+    ;
+    try std.testing.expectError(
+        error.LockFromEarlierQpk,
+        lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.verify)),
+    );
+    try std.testing.expectError(
+        error.LockFromEarlierQpk,
+        lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.install_locked)),
+    );
+    var rw_lf = try lock_reader.parseBytes(alloc, earlier_v4_yaml, lock_reader.policyFor(.lock));
+    defer rw_lf.deinit();
+    try std.testing.expectEqual(@as(usize, 0), rw_lf.sections.items.len);
+    try std.testing.expectEqual(@as(usize, 2), rw_lf.earlier_v4_dropped_sections);
+    try std.testing.expectEqual(@as(usize, 2), rw_lf.earlier_v4_dropped_triples.items.len);
 
-    // 6. Build permit qpk-build-v3 binds section_key + identity (changing either invalidates permit).
+    // 6. Build permit qpk-build-v3 binds triple section_key + identity + build_cmd (§7.9).
     const no_patches: []const manifest.LockedPatch = &.{};
     const no_overlay: ?*const adapter.AdapterOverlay = null;
     const p1 = approval.digest("/usr/bin:/bin", "/proj", "pkg", "zig build", "src1", "prep1", "id-commit-1", "metal", "metal/macos/arm64", no_overlay, no_patches);
-    const p2 = approval.digest("/usr/bin:/bin", "/proj", "pkg", "zig build", "src1", "prep1", "id-commit-1", "metal", "metal/macos/arm64+kernels:turbonax@123456789abc", no_overlay, no_patches);
+    const p2 = approval.digest("/usr/bin:/bin", "/proj", "pkg", "zig build", "src1", "prep1", "id-commit-1", "cuda", "cuda/linux/x86_64", no_overlay, no_patches);
     const p3 = approval.digest("/usr/bin:/bin", "/proj", "pkg", "zig build", "src1", "prep1", "id-commit-2", "metal", "metal/macos/arm64", no_overlay, no_patches);
+    const p4 = approval.digest("/usr/bin:/bin", "/proj", "pkg", "zig build -Dopt=1", "src1", "prep1", "id-commit-1", "metal", "metal/macos/arm64", no_overlay, no_patches);
     try std.testing.expect(!std.mem.eql(u8, &p1, &p2));
     try std.testing.expect(!std.mem.eql(u8, &p1, &p3));
+    try std.testing.expect(!std.mem.eql(u8, &p1, &p4));
 
-    // 7. F4: endpoint/device parameters and wrapper shims are retired from fingerprintOrder;
-    // changing device_id/hostname does NOT alter the section fingerprint.
+    // 7. F4: wrapper shims remain retired; D2(a) refuses `license:` in v4.
     comptime {
         const expected_fp_sig: *const fn (*const manifest.LockSection, std.mem.Allocator, *const manifest.Manifest, bool, [32]u8, bool) anyerror![64]u8 = &manifest.LockSection.fingerprintOrder;
         _ = expected_fp_sig;
         if (@hasDecl(manifest.Lockfile, "fingerprintOrder")) @compileError("Lockfile.fingerprintOrder wrapper shim must be retired");
         if (@hasDecl(manifest.Lockfile, "fingerprintSectionOrder")) @compileError("Lockfile.fingerprintSectionOrder wrapper shim must be retired");
     }
-    var prof_m2_host_b = try prof_m2.clone(alloc);
-    defer prof_m2_host_b.deinit(alloc);
-    if (prof_m2_host_b.device_id.len > 0) alloc.free(prof_m2_host_b.device_id);
-    prof_m2_host_b.device_id = try alloc.dupe(u8, "other-workstation-hostname");
-    const fm_m2_host_b = try resolution.checkFingerprint(&lf_rt, &m, "metal", &prof_m2_host_b, false, "qpk verify");
-    try std.testing.expectEqualStrings(fm_m2.section.key, fm_m2_host_b.section.key);
-    try std.testing.expectEqualStrings(&fm_m2.expected, &fm_m2_host_b.expected);
-
-    // 8. D2(a): Lock v4 drops `license:` completely — never serialized and refused on parse.
-    try std.testing.expect(std.mem.indexOf(u8, dual_yaml, "license:") == null);
     {
         const bad_v4_lic = try std.mem.replaceOwned(u8, alloc, dual_yaml, "        kind: libs\n", "        kind: libs\n        license: MIT\n");
         defer alloc.free(bad_v4_lic);
@@ -9195,9 +9136,11 @@ test "S2a (#822): dep target: filter, attested origin enforcement, transitive ta
     }
 }
 
-test "#822: Lockfile.resolveActiveSection is single decider for transitive target: deps in qpk and quickpack_lookup" {
+test "#953 §7.4 & §7.10: sectionFor selects triple without .quickpack/, and rollback works on multi-section metal+cpu locks" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    const resolution = @import("resolution.zig");
+    const lookup = @import("lookup.zig");
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9213,46 +9156,27 @@ test "#822: Lockfile.resolveActiveSection is single decider for transitive targe
     try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(tmp_abs_z.ptr));
     defer _ = std.c.chdir(old_cwd_z.ptr);
 
-    try tmp.dir.createDirPath(io, "pkgs/leaf10");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "pkgs/leaf10/LICENSE",
-        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "pkgs/leaf10/quickpack.yaml",
-        .data = "package:\n  name: leaf10\n  version: 1.0.0\n  license: MIT\n",
-    });
-    try tmp.dir.createDirPath(io, "pkgs/parent");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "pkgs/parent/LICENSE",
-        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "pkgs/parent/quickpack.yaml",
-        .data =
-            \\package:
-            \\  name: parent
-            \\  version: 1.0.0
-            \\  license: MIT
-            \\kernels:
-            \\  leaf10:
-            \\    source: path
-            \\    path: pkgs/leaf10
-            \\    target:
-            \\      gpu_family: apple10
-            \\
-        ,
-    });
+    try tmp.dir.createDirPath(io, "pkgs/metal_only");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkgs/metal_only/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkgs/metal_only/data.txt", .data = "v1\n" });
+    try tmp.dir.createDirPath(io, "pkgs/common_pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkgs/common_pkg/LICENSE", .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkgs/common_pkg/data.txt", .data = "common-v1\n" });
     try tmp.dir.writeFile(io, .{
         .sub_path = "quickpack.yaml",
         .data =
             \\package:
-            \\  name: trans-app
+            \\  name: triple-app
             \\  version: 0.1.0
             \\libs:
-            \\  parent:
+            \\  common_pkg:
             \\    source: path
-            \\    path: pkgs/parent
+            \\    path: pkgs/common_pkg
+            \\kernels:
+            \\  metal_only:
+            \\    source: path
+            \\    path: pkgs/metal_only
+            \\    endpoints: [metal]
             \\
         ,
     });
@@ -9262,75 +9186,59 @@ test "#822: Lockfile.resolveActiveSection is single decider for transitive targe
     var m = try manifest.Manifest.parseFromYaml(alloc, m_txt);
     defer m.deinit();
 
-    const prof10: quickdevice.DeviceProfile = .{
-        .vendor = .apple,
-        .os = .macos,
-        .arch = .arm64,
-        .gpu_family = "apple10",
-        .chip = "Apple M5",
-    };
+    const metal_triple: manifest.TargetTriple = .{ .backend = "metal", .os = "macos", .arch = "arm64" };
+    const cpu_triple: manifest.TargetTriple = .{ .backend = "cpu", .os = "macos", .arch = "arm64" };
+    const cuda_triple: manifest.TargetTriple = .{ .backend = "cuda", .os = "linux", .arch = "x86_64" };
 
-    const prof9: quickdevice.DeviceProfile = .{
-        .vendor = .apple,
-        .os = .macos,
-        .arch = .arm64,
-        .gpu_family = "apple9",
-        .chip = "Apple M4",
-    };
-
-    const resolution = @import("resolution.zig");
-    const lookup = @import("lookup.zig");
-
-    // 1. Install on apple10: creates a single apple10 section with parent + leaf10.
+    // 1. Install metal then cpu -> dual-section lock with metal/macos/arm64 + cpu/macos/arm64.
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
     const inputs = try resolution.prepare(&m);
     _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "metal", .{
         .allow_resolution = true,
-        .device_profile = &prof10,
+        .target_triple = metal_triple,
         .inputs_digest = inputs,
     });
-    try std.testing.expectEqual(@as(usize, 1), lf.sections.items.len);
-    const sec10_key = try alloc.dupe(u8, lf.sections.items[0].key);
-    defer alloc.free(sec10_key);
-    try std.testing.expect(std.mem.indexOf(u8, sec10_key, "+kernels:leaf10@") != null);
-
-    // On apple10: qpk resolution.checkFingerprint AND quickpack_lookup.checkLock both accept sec10.
-    const fm10 = try resolution.checkFingerprint(&lf, &m, "metal", &prof10, null, "qpk verify");
-    try std.testing.expectEqualStrings(sec10_key, fm10.section.key);
-    var lk10 = try lookup.checkLock(alloc, io, ".", "metal", &prof10);
-    defer lk10.deinit(alloc);
-    try std.testing.expectEqualStrings(sec10_key, lk10.section_key);
-
-    // On apple9 with ONLY apple10 section: BOTH qpk and quickpack_lookup MUST refuse!
-    try std.testing.expectError(
-        error.ResolutionDrift,
-        resolution.checkFingerprint(&lf, &m, "metal", &prof9, null, "qpk verify"),
-    );
-    try std.testing.expectError(
-        error.LockSectionMissing,
-        lookup.checkLock(alloc, io, ".", "metal", &prof9),
-    );
-
-    // 2. Add apple9 section (R8 preserves apple10 section): BOTH pick apple9 on apple9 and apple10 on apple10!
-    _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "metal", .{
+    _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{
         .allow_resolution = true,
-        .device_profile = &prof9,
+        .target_triple = cpu_triple,
         .inputs_digest = inputs,
     });
     try std.testing.expectEqual(@as(usize, 2), lf.sections.items.len);
 
-    const fm9 = try resolution.checkFingerprint(&lf, &m, "metal", &prof9, null, "qpk verify");
-    try std.testing.expectEqualStrings("metal/macos/arm64", fm9.section.key);
-    var lk9 = try lookup.checkLock(alloc, io, ".", "metal", &prof9);
-    defer lk9.deinit(alloc);
-    try std.testing.expectEqualStrings("metal/macos/arm64", lk9.section_key);
+    // 2. Rollback from cpu back to previous metal generation succeeds on multi-section lock (§7.10).
+    try fetcher.rollback(alloc, io);
+    _ = try std.Io.Dir.cwd().statFile(io, ".quickpack/kernels/metal_only/data.txt", .{});
 
-    const fm10_dual = try resolution.checkFingerprint(&lf, &m, "metal", &prof10, null, "qpk verify");
-    try std.testing.expectEqualStrings(sec10_key, fm10_dual.section.key);
-    var lk10_dual = try lookup.checkLock(alloc, io, ".", "metal", &prof10);
-    defer lk10_dual.deinit(alloc);
-    try std.testing.expectEqualStrings(sec10_key, lk10_dual.section_key);
+    // 3. Re-install cpu so dual lock is on disk, then delete `.quickpack/` and verify BOTH
+    //    `resolution.checkFingerprint` AND `lookup.checkLock` select by triple WITHOUT `.quickpack/` (§7.4).
+    _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{
+        .allow_resolution = true,
+        .target_triple = cpu_triple,
+        .inputs_digest = inputs,
+    });
+    try std.Io.Dir.cwd().deleteTree(io, ".quickpack");
+
+    const fm_m = try resolution.checkFingerprint(&lf, &m, metal_triple, null, "qpk verify");
+    try std.testing.expectEqualStrings("metal/macos/arm64", fm_m.section.key);
+    var lk_m = try lookup.checkLock(alloc, io, ".", metal_triple);
+    defer lk_m.deinit(alloc);
+    try std.testing.expectEqualStrings("metal/macos/arm64", lk_m.section_key);
+
+    const fm_c = try resolution.checkFingerprint(&lf, &m, cpu_triple, null, "qpk verify");
+    try std.testing.expectEqualStrings("cpu/macos/arm64", fm_c.section.key);
+    var lk_c = try lookup.checkLock(alloc, io, ".", cpu_triple);
+    defer lk_c.deinit(alloc);
+    try std.testing.expectEqualStrings("cpu/macos/arm64", lk_c.section_key);
+
+    try std.testing.expectError(
+        error.NoSectionForBackend,
+        resolution.checkFingerprint(&lf, &m, cuda_triple, null, "qpk verify"),
+    );
+    try std.testing.expectError(
+        error.LockSectionMissing,
+        lookup.checkLock(alloc, io, ".", cuda_triple),
+    );
 }
 
 test "#822: declared profile without endpoints: settles to cpu when provided and refuses before staging otherwise" {

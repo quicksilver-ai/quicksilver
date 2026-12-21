@@ -366,7 +366,7 @@ The maintainers plan a static choice: a package dependency or a kernel pin decid
 <summary>The mechanisms in short</summary>
 
 - A device profile reports features such as `nax_int8` and `nax_bf16` in its `features` list (`packages/quickdevice`). An Apple10 NAX device reports both. A feature match therefore says only that a tier is available.
-- `qpk` can filter a package dependency by device. A dependency's `target:` map in `quickpack.yaml` can require features such as `nax_int8`. `qpk` then installs the dependency only on matching devices. The map is `DepSpec.target` in `packages/quickpack/src/manifest.zig` (#822). No `quickpack.yaml` in the repository uses it yet.
+- `qpk` installs every dependency for the active backend (one Lock v4 section per `(backend, os, arch)` triple; dependency `target:` filters were removed in #953). Device-specific choices belong in serving recipes (`recipes/<backend>/<device>.yaml`) and runtime capability checks via `quickdevice`.
 - The registry can pin one registered entry for an operation (`KernelPin`, `kernel_pins` in `src/kernel_groups/registry.zig`).
 
 </details>

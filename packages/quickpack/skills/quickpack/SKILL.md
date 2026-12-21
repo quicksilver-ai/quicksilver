@@ -109,9 +109,9 @@ Environment variables automatically injected by `qpk run`:
 - `QPK_DEVICE_ID=<resolved_device_id>` (output for scripts when a device id or profile with an id was declared)
 - `QPK_OUTPUT_KEYS=<colon_separated_keys>` (tracks non-target runner outputs so a nested `qpk run` strips stale parent outputs)
 
-### Device Target Filters & Safe Dependency Patching
+### Device Profiles & Safe Dependency Patching
 
-- **Device capability matching (`device.yaml`)**: `--device <path/to/device.yaml>` (or `QPK_DEVICE`, or `--device <name>`) evaluates dependency `target:` filters in `quickpack.yaml` using exact-match predicates (`vendor`, `device_id`, `chip`, `gpu_family`, `memory_gb`, `gpu_cores`, `cpu_cores`, `shared_mem_kb`, `os`, `arch`, `runtime_abi`, `driver_version`, `unified_memory`, `required_features`, and `required_tags`). `quickdevice.yaml` is reserved for the narrowing project overlay and is refused by `--device` / `QPK_DEVICE`; capability overlays (`./quickdevice.yaml`, `~/.quickdevice/device.yaml`) are owned and enforced by `quickdevice`, and serving recipes are owned by `qsrv`.
+- **Device profiles (`--device` / `QPK_DEVICE`)**: `--device <path/to/device.yaml>` (or `QPK_DEVICE`, or `--device <name>`) selects the active `(backend, os, arch)` lock section (for example, locking `cuda/linux/x86_64` from a macOS host). `qpk` installs every dependency whose `endpoints:` includes the active backend (`target:` on a dependency is not supported — put device-specific choices in a serving recipe under `recipes/<backend>/<device>.yaml`). `quickdevice.yaml` is reserved for the narrowing project overlay and is refused by `--device` / `QPK_DEVICE`; capability overlays (`./quickdevice.yaml`, `~/.quickdevice/device.yaml`) are owned and enforced by `quickdevice`, and serving recipes are owned by `qsrv`.
 - **Safe dependency patching (`patches:`)**: Supports pure-Zig unified diff `.patch` files (strict context matching, create/modify/delete, zero shell invocation) and file overlays (`{ replace: target/file.c, path: patches/file.c }`). Fail-closed security invariants:
   1. Rejects path traversal (`..`, leading `/`, `.git/`, symlink escape via `lstat`/`realpath`).
   2. Runs the paranoid security scanner on every `.patch` / overlay file **before** applying.
