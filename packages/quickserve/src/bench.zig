@@ -332,7 +332,6 @@ pub const BenchRow = struct {
 pub const BenchReport = struct {
     rows: []BenchRow,
     final_peak_bytes: ?u64,
-    all_ok: bool,
 
     pub fn deinit(self: *BenchReport, allocator: Allocator) void {
         for (self.rows) |*r| r.deinit(allocator);
@@ -497,10 +496,8 @@ pub fn runBench(
         rows.deinit(gpa);
     }
 
-    var all_ok = true;
     for (workloads.items) |*item| {
         const row = try runSinglePrompt(io, gpa, host, tok, chat_template, item, opts, false, diag_out);
-        if (row.finish != .stop and row.finish != .length) all_ok = false;
         try rows.append(gpa, row);
     }
 
@@ -508,7 +505,6 @@ pub fn runBench(
     return .{
         .rows = try rows.toOwnedSlice(gpa),
         .final_peak_bytes = final_fp.peak_bytes,
-        .all_ok = all_ok,
     };
 }
 

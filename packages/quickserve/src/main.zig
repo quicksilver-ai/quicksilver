@@ -518,7 +518,6 @@ pub fn main(init: std.process.Init) !void {
 
                 try qs.bench.formatBenchTable(&stdout_writer.interface, &report);
                 try stdout_writer.interface.flush();
-                if (!report.all_ok) std.process.exit(1);
                 return;
             }
 

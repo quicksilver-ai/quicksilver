@@ -19,6 +19,7 @@ const FakeEngineMode = enum {
     slow_stream,
     disconnect_stream,
     fail_midstream,
+    cancel_finish,
     overflow_burst,
 };
 
@@ -258,6 +259,9 @@ const FakeEngineState = struct {
         }
         if (emitted >= job.max_tokens and emitted < seq.len) {
             reason = .length;
+        }
+        if (self.mode == .cancel_finish) {
+            reason = .cancelled;
         }
 
         const fin: qe.Event = .{
@@ -3325,6 +3329,48 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
     try std.testing.expectEqual(@as(usize, 2097152), ok.bench.serve.max_body_bytes);
     try std.testing.expect(ok.bench.serve.use_generation_config);
 
+    // Every non-HTTP serve flag parses identically under both serve and `qsrv bench` (single parser).
+    const shared_flags = [_][]const u8{
+        "--model",
+        "/models/qwen",
+        "--engine",
+        "/engines/libq.dylib",
+        "--served-model-name",
+        "qwen-served",
+        "--context",
+        "16384",
+        "--max-concurrent",
+        "2",
+        "--memory-budget-mb",
+        "8192",
+        "--engine-options",
+        "{\"draft\":true}",
+        "--defaults",
+        "{\"temperature\":0}",
+        "--recipe",
+        "fast",
+        "--variant",
+        "int8",
+        "--max-body-bytes",
+        "2097152",
+        "--chat-template",
+        "/tpl/chat.jinja",
+        "--quicktok-lib",
+        "/lib/libquicktok.dylib",
+        "--use-generation-config",
+    };
+    const serve_cmd = try qs.cli.parseCommand(&shared_flags);
+    try std.testing.expect(serve_cmd == .serve);
+    try std.testing.expectEqualDeep(serve_cmd.serve, ok.bench.serve);
+
+    // Also verify --chat-template-variant parses identically under serve and bench.
+    const serve_var = try qs.cli.parseCommand(&.{ "--model", "/m", "--chat-template-variant", "tool_use" });
+    const bench_var = try qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--chat-template-variant", "tool_use" });
+    try std.testing.expectEqualDeep(serve_var.serve, bench_var.bench.serve);
+
+    // --workloads is rejected in serve mode.
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "--model", "/m", "--workloads", "/w" }));
+
     // Help works without required flags.
     const help = try qs.cli.parseCommand(&.{ "bench", "--help" });
     try std.testing.expect(help == .bench and help.bench.help);
@@ -3442,8 +3488,18 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
     }, 1700000000, null);
     defer host.close();
 
+    const EncodeCapture = struct {
+        last_opts: ?qs.EncodeOptions = null,
+        fn encode(ctx: ?*anyopaque, allocator: Allocator, text: []const u8, opts: qs.EncodeOptions) qs.TokenizerError![]u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.last_opts = opts;
+            return mockEncode(null, allocator, text, opts);
+        }
+    };
+    var enc_cap: EncodeCapture = .{};
     var tok = qs.Tokenizer.initMock(.{
-        .encode_fn = mockEncode,
+        .ctx = &enc_cap,
+        .encode_fn = EncodeCapture.encode,
         .token_bytes_fn = mockTokenBytes,
     });
     defer tok.deinit();
@@ -3562,7 +3618,7 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
     try std.testing.expect(std.mem.indexOf(u8, log_text, "peak_bytes=2147483648") != null);
 
     // Output hash must match `sha256("\x00Hello, world!")` (harness formula with empty reasoning).
-    try std.testing.expect(report.all_ok);
+    try std.testing.expectEqual(qs.tokenizer.CHAT_ENCODE_OPTS, enc_cap.last_opts.?);
     try std.testing.expectEqual(@as(usize, 1), report.rows.len);
     const expected_hash = "5b46949aadbedb396264fe3eed80cfe647906f1bab038e49ab9c1ebb85cfff15";
     try std.testing.expectEqualStrings(expected_hash, &qs.bench.outputTextSha256Hex("Hello, world!"));
@@ -3605,4 +3661,16 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
             .footprint = .{ .read_fn = FixedFootprint.read },
         }, &rdiag),
     );
+
+    // 5. Abnormal finish (`cancelled`) must fail closed with error.AbnormalFinish (kills finish check mutant).
+    fake.mode = .cancel_finish;
+    try std.testing.expectError(
+        error.AbnormalFinish,
+        qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
+            .warmup = false,
+            .clock = qs.diag.Clock.monotonic(),
+            .footprint = .{ .read_fn = FixedFootprint.read },
+        }, &rdiag),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, rdiag.message(), "finished with 'cancelled'") != null);
 }
