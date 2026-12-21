@@ -6326,6 +6326,23 @@ pub const rows = [_]Row{
         },
     },
     .{
+        .id = "QPK-4",
+        .added_by = "lockreader-class",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/lock_reader.zig" },
+            .{ .path = "packages/quickpack/src/manifest.zig", .decl = "Lockfile.decodeForReader" },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "decodeForReader" },
+                },
+            },
+        },
+    },
+    .{
         .id = "QPK-ARGV-1",
         .added_by = "qpk-argv",
         .scope = &.{"packages/quickpack/src/"},
@@ -6709,13 +6726,6 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/graph.zig", .decl = "run" },
-                .name = "LockfileNotFound",
-                .count = 1,
-                .reason = "emits domain LockfileNotFound when gen.lock() returns null",
-                .remover = "none: domain absent error producer",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/graph.zig", .decl = "run" },
                 .name = "NotInstalled",
                 .count = 4,
                 .reason = "handles absent package store (NotInstalled) and propagates NotInstalled for missing locked package",
@@ -6761,6 +6771,41 @@ pub const rows = [_]Row{
                 .name = "PackageNotInstalled",
                 .count = 1,
                 .reason = "emits domain PackageNotInstalled when package dir is absent",
+                .remover = "none: domain absent error producer",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/lock_reader.zig", .decl = "Error" },
+                .name = "LockfileNotFound",
+                .count = 1,
+                .reason = "declares lock_reader.Error.LockfileNotFound error-set member",
+                .remover = "none: domain absent error definition",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/lock_reader.zig", .decl = "handleParentOpenError" },
+                .name = "LockfileNotFound",
+                .count = 1,
+                .reason = "emits domain LockfileNotFound when lockfile parent dir is absent and policy refuses missing lock",
+                .remover = "none: domain absent error producer",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/lock_reader.zig", .decl = "handleParentOpenError" },
+                .name = "NotFound",
+                .count = 1,
+                .reason = "maps fsopen.Error.NotFound on lockfile parent dir open to empty lockfile or LockfileNotFound",
+                .remover = "none: single lock reader parent-dir error mapper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/lock_reader.zig", .decl = "read" },
+                .name = "LockfileNotFound",
+                .count = 1,
+                .reason = "emits domain LockfileNotFound when readOptional returns null and policy refuses missing lock",
+                .remover = "none: domain absent error producer",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/lock_reader.zig", .decl = "readFromGenerationWithBytes" },
+                .name = "LockfileNotFound",
+                .count = 1,
+                .reason = "emits domain LockfileNotFound when gen.lock() returns null and policy refuses missing lock",
                 .remover = "none: domain absent error producer",
             },
             .{
@@ -6948,7 +6993,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/patch_command.zig", .decl = "capture" },
                 .name = "NotDir",
-                .count = 3,
+                .count = 2,
                 .reason = "maps fsopen.Error.NotDir on patch target/output path to InvalidPath",
                 .remover = "none: patch capture error mapping",
             },
@@ -7048,34 +7093,6 @@ pub const rows = [_]Row{
                 .name = "DeviceProfileNotFound",
                 .count = 1,
                 .reason = "emits domain DeviceProfileNotFound when device profile file cannot be loaded without Io",
-                .remover = "none: domain absent error producer",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "loadReader" },
-                .name = "LockfileNotFound",
-                .count = 1,
-                .reason = "emits domain LockfileNotFound when quickpack.lock is absent and allow_missing is false",
-                .remover = "none: domain absent error producer",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "loadReader" },
-                .name = "NotFound",
-                .count = 1,
-                .reason = "maps fsopen.Error.NotFound on lockfile open to empty lockfile (if allow_missing) or LockfileNotFound",
-                .remover = "optional-read follow-up: migrate to fsopen.readOptional",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "loadReaderInDir" },
-                .name = "LockfileNotFound",
-                .count = 1,
-                .reason = "emits domain LockfileNotFound when readOptional returns null and allow_missing is false",
-                .remover = "none: domain absent error producer",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "parseFromGeneration" },
-                .name = "LockfileNotFound",
-                .count = 1,
-                .reason = "emits domain LockfileNotFound when gen.lock() returns null and allow_missing is false",
                 .remover = "none: domain absent error producer",
             },
             .{
@@ -7281,6 +7298,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "maps any statOptional error to Presence.unknown so recovery fails closed with RecoveryRequired",
                 .remover = "none: recovery fail-closed unknown sentinel",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "commitExternal" },
+                .name = "else_err",
+                .count = 1,
+                .reason = "best-effort directory stat for PublishFailed diagnostic before returning the original PublishFailed error",
+                .remover = "none: diagnostic classification before error return",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/activation.zig", .decl = "dirInodeState" },
@@ -7745,6 +7769,13 @@ pub const rows = [_]Row{
                 .remover = "license-gate PR",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/lock_reader.zig", .decl = "mapReadError" },
+                .name = "catch",
+                .count = 1,
+                .reason = "best-effort directory stat check to distinguish LockfileIsDirectory from LockfileUnreadable",
+                .remover = "none: error-classification refinement",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "openProjectDir" },
                 .name = "switch_arm",
                 .count = 1,
@@ -8040,17 +8071,10 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "loadReader" },
-                .name = "switch_arm",
-                .count = 1,
-                .reason = "returns empty Lockfile only when allow_missing is true and file is NotFound",
-                .remover = "optional-read follow-up: migrate to fsopen.readOptional",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "mapLockReadError" },
                 .name = "catch",
                 .count = 1,
-                .reason = "best-effort directory stat check to distinguish LockfileIsDirectory from LockfileUnreadable",
-                .remover = "none: error-classification refinement",
+                .reason = "delegates parent-dir open error to lock_reader.handleParentOpenError which returns empty Lockfile only on NotFound with .empty policy",
+                .remover = "none: single lock reader parent-dir delegation",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/resolution.zig", .decl = "preflight" },
