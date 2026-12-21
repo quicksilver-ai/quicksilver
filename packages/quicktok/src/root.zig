@@ -616,6 +616,60 @@ pub const Template = struct {
         return open(lib, raw, special_tokens_json);
     }
 
+    /// Open a caller-supplied template file (`--chat-template <path>`) with special-token
+    /// globals loaded from `<model_dir>` (`special_tokens_map.json` overlaid by
+    /// `tokenizer_config.json`), enforcing the D4 SHA-256 allowlist.
+    pub fn openFileForModelDir(
+        allocator: Allocator,
+        lib: *const Library,
+        template_path: []const u8,
+        model_dir: []const u8,
+    ) !Template {
+        var dir = try fsopen.openDir(allocator, fsopen.CWD, model_dir, .{
+            .source = .typed,
+            .max_bytes = 0,
+        });
+        defer dir.close();
+
+        const cfg_bytes = try readOptionalEntry(allocator, dir.fd, "tokenizer_config.json", MAX_CONFIG_JSON_BYTES);
+        defer if (cfg_bytes) |b| allocator.free(b);
+
+        const sp_bytes = try readOptionalEntry(allocator, dir.fd, "special_tokens_map.json", MAX_CONFIG_JSON_BYTES);
+        defer if (sp_bytes) |b| allocator.free(b);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+
+        var specials: std.json.ObjectMap = .empty;
+        if (sp_bytes) |raw| {
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch
+                return error.InvalidTokenizerConfig;
+            if (parsed != .object) return error.InvalidTokenizerConfig;
+            try copySpecialTokensFromObject(aa, &specials, parsed.object);
+        }
+        if (cfg_bytes) |raw| {
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch
+                return error.InvalidTokenizerConfig;
+            if (parsed != .object) return error.InvalidTokenizerConfig;
+            try copySpecialTokensFromObject(aa, &specials, parsed.object);
+        }
+
+        const sp_json: ?[]u8 = if (specials.count() > 0)
+            try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = specials }, .{})
+        else
+            null;
+        defer if (sp_json) |j| allocator.free(j);
+
+        const tpl_bytes = try fsopen.readAlloc(allocator, fsopen.CWD, template_path, .{
+            .source = .typed,
+            .max_bytes = MAX_TEMPLATE_BYTES,
+        });
+        defer allocator.free(tpl_bytes);
+
+        return open(lib, tpl_bytes, sp_json);
+    }
+
     /// Discover and open a model directory's chat template via `fsopen` (`.typed` dir anchor
     /// + `.entry` single-component reads).
     /// - When `variant_name` is `null` or `"default"`, checks `chat_template.jinja` first,

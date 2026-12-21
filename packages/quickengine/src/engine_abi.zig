@@ -73,7 +73,9 @@ pub const Caps = packed struct(u64) {
     audio: bool = false,
     embed: bool = false,
     decide: bool = false,
+    /// Deprecated/reserved under D7: host (`quickserve`) owns tokenization via `packages/quicktok`.
     owns_tokenizer: bool = false,
+    /// Deprecated/reserved under D7: host (`quickserve`) owns chat templates via `packages/quicktok`.
     owns_template: bool = false,
     batches: bool = false,
     drafts: bool = false,
@@ -355,14 +357,17 @@ pub const Engine = extern struct {
     media_rows: ?*const fn (e: *anyopaque, m: *const Media) callconv(.c) u32,
     embed: ?*const fn (e: *anyopaque, inputs: Span(Span(u32)), out: [*]f32) callconv(.c) Verdict,
     decide: ?*const fn (e: *anyopaque, request_json: Str, out_json: *Str) callconv(.c) Verdict,
+    /// Deprecated/reserved for ABI layout parity (D7): hosts encode text via `packages/quicktok`
+    /// and submit token IDs only.
     tokenize: ?*const fn (e: *anyopaque, text: Str, specials: bool, out: [*]u32, cap: usize) callconv(.c) usize,
+    /// Deprecated/reserved for ABI layout parity (D7): hosts decode IDs via `packages/quicktok`
+    /// stateful `DecodeStream`.
     token_bytes: ?*const fn (e: *anyopaque, token: u32) callconv(.c) Str,
+    /// Deprecated/reserved for ABI layout parity (D7): hosts load and allowlist chat templates via
+    /// `packages/quicktok`.
     chat_template: ?*const fn (e: *anyopaque) callconv(.c) Str,
-    /// Render a normalized chat-template input JSON object into prompt token IDs.
-    /// `chat_json` is a JSON object:
-    ///   {"messages":[{"role":"...","content":"..."|null,...},...],"add_generation_prompt":true,"tools":[...],"chat_template_kwargs":{...}}
-    /// `messages` has text-part arrays flattened to a single string and omitted `content`
-    /// defaulted to `""`; `tools` and `chat_template_kwargs` are omitted when not supplied.
+    /// Deprecated/reserved for ABI layout parity (D7): hosts normalize and render chat templates
+    /// via `packages/quicktok` rather than calling engine text hooks.
     render: ?*const fn (e: *anyopaque, chat_json: Str, out: [*]u32, cap: usize) callconv(.c) usize,
 
     // host_gpu_thread admission (null for own_thread engines)

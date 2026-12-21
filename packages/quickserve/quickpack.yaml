@@ -24,3 +24,8 @@ libs:
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickstream
     version: "^0.1.0"
+  quicktok:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quicktok
+    version: "^0.1.0"

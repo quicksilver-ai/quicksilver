@@ -32,6 +32,15 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
         },
     });
+    const qt_mod = b.createModule(.{
+        .root_source_file = b.path("../quicktok/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+        },
+    });
 
     const qs_serve_mod = b.addModule("quickserve", .{
         .root_source_file = b.path("src/root.zig"),
@@ -42,6 +51,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quickengine", .module = qe_mod },
             .{ .name = "quickstream", .module = qst_mod },
+            .{ .name = "quicktok", .module = qt_mod },
         },
     });
 
@@ -54,6 +64,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickserve", .module = qs_serve_mod },
             .{ .name = "quickengine", .module = qe_mod },
             .{ .name = "quickstream", .module = qst_mod },
+            .{ .name = "quicktok", .module = qt_mod },
         },
     });
     const exe = b.addExecutable(.{
@@ -110,6 +121,16 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = tsan_fsopen_mod },
         },
     });
+    const tsan_qt_mod = b.createModule(.{
+        .root_source_file = b.path("../quicktok/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = tsan_fsopen_mod },
+        },
+    });
     const tsan_serve_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -120,6 +141,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = tsan_fsopen_mod },
             .{ .name = "quickengine", .module = tsan_qe_mod },
             .{ .name = "quickstream", .module = tsan_qst_mod },
+            .{ .name = "quicktok", .module = tsan_qt_mod },
         },
     });
     const tsan_suite_mod = b.createModule(.{
@@ -132,6 +154,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickserve", .module = tsan_serve_mod },
             .{ .name = "quickengine", .module = tsan_qe_mod },
             .{ .name = "quickstream", .module = tsan_qst_mod },
+            .{ .name = "quicktok", .module = tsan_qt_mod },
         },
     });
     const tsan_tests = b.addTest(.{
@@ -139,4 +162,57 @@ pub fn build(b: *std.Build) void {
         .root_module = tsan_suite_mod,
     });
     b.step("tsan-test", "Run quickserve concurrency tests under ThreadSanitizer").dependOn(&b.addRunArtifact(tsan_tests).step);
+
+    const quicktok_lib_opt = b.option([]const u8, "quicktok-lib", "Path to built libquicktok.{dylib,so} (required for quicktok-test / quicktok-tsan-test)");
+    const qt_test_step = b.step("quicktok-test", "Run quickserve HTTP tests backed by real libquicktok (requires -Dquicktok-lib)");
+    const qt_tsan_step = b.step("quicktok-tsan-test", "Run quickserve HTTP tests backed by real libquicktok under ThreadSanitizer (requires -Dquicktok-lib)");
+    if (quicktok_lib_opt) |lib_path| {
+        const opts = b.addOptions();
+        opts.addOption([]const u8, "quicktok_lib_path", lib_path);
+        const opts_mod = opts.createModule();
+
+        const qt_suite_mod = b.createModule(.{
+            .root_source_file = b.path("src/quicktok_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quickserve", .module = qs_serve_mod },
+                .{ .name = "quickengine", .module = qe_mod },
+                .{ .name = "quicktok", .module = qt_mod },
+                .{ .name = "quicktok_dylib_opts", .module = opts_mod },
+            },
+        });
+        const qt_tests = b.addTest(.{
+            .name = "quickserve-quicktok-test",
+            .root_module = qt_suite_mod,
+        });
+        const run_qt = b.addRunArtifact(qt_tests);
+        run_qt.has_side_effects = true;
+        qt_test_step.dependOn(&run_qt.step);
+
+        const qt_tsan_suite_mod = b.createModule(.{
+            .root_source_file = b.path("src/quicktok_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "quickserve", .module = tsan_serve_mod },
+                .{ .name = "quickengine", .module = tsan_qe_mod },
+                .{ .name = "quicktok", .module = tsan_qt_mod },
+                .{ .name = "quicktok_dylib_opts", .module = opts_mod },
+            },
+        });
+        const qt_tsan_tests = b.addTest(.{
+            .name = "quickserve-quicktok-tsan-test",
+            .root_module = qt_tsan_suite_mod,
+        });
+        const run_qt_tsan = b.addRunArtifact(qt_tsan_tests);
+        run_qt_tsan.has_side_effects = true;
+        qt_tsan_step.dependOn(&run_qt_tsan.step);
+    } else {
+        qt_test_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-test").step);
+        qt_tsan_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-tsan-test").step);
+    }
 }
