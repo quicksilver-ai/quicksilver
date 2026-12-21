@@ -42,3 +42,14 @@ gpu_tests.residency.test.gpu: residency rev3.0 T13 (#668): failed NativeGraph.fi
 # (owning issue: #667, introduced in #854; removed once the fp32-precise/contraction option-A PR
 # lands and qs_qq_* parity runs against stock MLX 0.33.0 on the same runner, #544):
 gpu_tests.matmul.test.gpu: #667 qs_elem_matmul qs_qq_groups and qs_qq_dot nvfp4/mxfp4/mxfp8 + gather 0-ULP
+
+# #1009 Wave 2 KGDAG model ops: every test calls requireNax (NAX=false on the paravirtual runner).
+gpu_tests.fusion_wave2.test.gpu: wave2 family1 elementwise/gating MapCore parity (9 KGDAG graphs, 10 legacy helpers)
+gpu_tests.fusion_wave2.test.gpu: wave2 family2 StridedLayoutCore ND layout/transpose/ring-write parity (11 KGDAG graphs, 13 legacy helpers)
+gpu_tests.fusion_wave2.test.gpu: wave2 family3 RowNormQuantCore norm/FWHT/quant/HC parity (7 KGDAG graphs, 7 legacy helpers)
+gpu_tests.fusion_wave2.test.gpu: wave2 families 1-3 fail-closed InvalidShape probes (MapCore, StridedLayoutCore, RowNormQuantCore)
+gpu_tests.fusion_wave2b.test.gpu: wave2 family4 Split/Norm/RoPE/MLA-Pack parity (11 KGDAG graphs)
+gpu_tests.fusion_wave2b.test.gpu: wave2 family5 MoeRouterScatterCore parity (5 KGDAG graphs + 20/20 zero-atomic determinism)
+gpu_tests.fusion_wave2b.test.gpu: wave2 family6 SeqPoolConvAttnCore parity (6 KGDAG graphs)
+gpu_tests.fusion_wave2b.test.gpu: wave2 family7 TableLookupGateCore HINT4XL lookup+gate parity (1 KGDAG graph)
+gpu_tests.fusion_wave2b.test.gpu: wave2b families 4-7 fail-closed InvalidShape probes (PROBE-A, PROBE-B, all kernel family limits)
