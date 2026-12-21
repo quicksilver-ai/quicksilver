@@ -584,6 +584,45 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         try std.testing.expectEqual(fds_before, fds_after);
     }
 
+    // R05 cumulative sum boundary: budget >= max(s1, s2) but < s1 + s2 MUST refuse with
+    // MemoryBudgetExceeded, 0 mmaps, 0 fd leaks, and 0 ledger bytes reserved (kills single-shard admit mutant).
+    {
+        const max_shard: u64 = @max(buf_small.len, buf_b.len);
+        const sum_shards: u64 = @as(u64, buf_small.len) + @as(u64, buf_b.len);
+        const between_budget: u64 = sum_shards - 1;
+        try std.testing.expect(between_budget >= max_shard);
+        try std.testing.expect(between_budget < sum_shards);
+
+        var prof_between = try makeProfile(alloc, page, 64 * 1024 * 1024, between_budget);
+        defer prof_between.deinit(alloc);
+        const facts_between = try qs.device_facts.initForTest(&prof_between);
+        defer qs.device_facts.deinitForTest(facts_between);
+        const dev_between: qs.Device = .{ .vt = &vt, .raw = @ptrCast(&dummy), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_between };
+
+        MapCounter.calls = 0;
+        qs.weights.setTestHooks(.{ .map_fn = MapCounter.mapFn });
+        const fds_before = try countOpenFds();
+        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, dev_between, sharded_dir));
+        const fds_after = try countOpenFds();
+        try std.testing.expectEqual(@as(usize, 0), MapCounter.calls);
+        try std.testing.expectEqual(fds_before, fds_after);
+        try std.testing.expectEqual(@as(u64, 0), (try dev_between.ledger()).snapshot().reserved);
+
+        // Positive control at exact cumulative sum: succeeds, reserves sum_shards, releases on deinit.
+        var prof_exact = try makeProfile(alloc, page, 64 * 1024 * 1024, sum_shards);
+        defer prof_exact.deinit(alloc);
+        const facts_exact = try qs.device_facts.initForTest(&prof_exact);
+        defer qs.device_facts.deinitForTest(facts_exact);
+        const dev_exact: qs.Device = .{ .vt = &vt, .raw = @ptrCast(&dummy), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_exact };
+
+        MapCounter.calls = 0;
+        var sharded = try qs.ShardedSafetensors.openDir(alloc, dev_exact, sharded_dir);
+        try std.testing.expectEqual(@as(usize, 2), MapCounter.calls);
+        try std.testing.expectEqual(sum_shards, (try dev_exact.ledger()).snapshot().reserved);
+        sharded.deinit();
+        try std.testing.expectEqual(@as(u64, 0), (try dev_exact.ledger()).snapshot().reserved);
+    }
+
     // R06: overflowing shard sizes are refused before any map.
     {
         try std.testing.expectError(
