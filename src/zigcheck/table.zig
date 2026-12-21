@@ -104,6 +104,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "Io.File.stderr", .kind = .member },
     .{ .path = "Io.File.Kind", .kind = .constant },
     .{ .path = "Io.File.Permissions", .kind = .constant },
+    .{ .path = "Io.File.OpenError", .kind = .constant },
     .{ .path = "Io.Dir.Entry", .kind = .constant },
 
     // std.debug (mixed root: print/assert/panic/runtime_safety allowed; SelfInfo/DWARF stays denied).
