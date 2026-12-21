@@ -1186,7 +1186,7 @@ test "D4/D5 single-owner pipelineMathMode: derived from KernelGroup table across
             .nax_int8 => aot_nax_int8 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 200), aot_qwen4);
+    try std.testing.expectEqual(@as(usize, 100), aot_qwen4);
     try std.testing.expectEqual(@as(usize, 38), aot_smoke);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_bf16);
     try std.testing.expectEqual(@as(usize, 0), aot_nax_int8);
@@ -1557,43 +1557,41 @@ test "fusion: GemvCore refuses mismatched weight loader even when slot contract 
     }
 }
 
-test "fusion Wave 2A: all 27 KGDAG model-op graphs validate across Metal/CUDA/HIP/RDNA4 and emit clean C++14" {
+test "fusion Wave 2A: all 27 KGDAG model-op graphs validate on Metal and emit clean C++14" {
     const a = std.testing.allocator;
     const w2 = graphs.wave2;
     try std.testing.expectEqual(@as(usize, 27), w2.ALL_WAVE2_GRAPHS.len);
 
     inline for (w2.ALL_WAVE2_GRAPHS) |g| {
-        // 1. Validate on all 4 backends (portable C++14 cores + swappable hooks, zero standalone kernels).
-        inline for ([_]contract.BackendKind{ .metal, .cuda, .hip, .rdna4_hsa }) |be| {
-            switch (tree.validateGraph(g, .fast_lossless, be)) {
-                .ok => |summary| {
-                    try std.testing.expect(summary.available_backends.metal);
-                    try std.testing.expect(summary.available_backends.cuda);
-                    try std.testing.expect(summary.available_backends.hip);
-                    try std.testing.expect(summary.available_backends.rdna4_hsa);
-                    try std.testing.expect(summary.node_count >= 3);
-                },
-                .err => |f| {
-                    std.debug.print("Wave 2A validation failed for {s}: {s} -> {s} ({s})\n", .{
-                        g.id(),
-                        f.parent,
-                        f.child,
-                        f.reason,
-                    });
-                    return error.UnexpectedValidationFailure;
-                },
-            }
+        // 1. Validate on Metal (METAL_ONLY_BACKEND until freestanding NVPTX/AMDGCN math-library bring-up).
+        switch (tree.validateGraph(g, .fast_lossless, .metal)) {
+            .ok => |summary| {
+                try std.testing.expect(summary.available_backends.metal);
+                try std.testing.expect(!summary.available_backends.cuda);
+                try std.testing.expect(!summary.available_backends.hip);
+                try std.testing.expect(!summary.available_backends.rdna4_hsa);
+                try std.testing.expect(summary.node_count >= 3);
+            },
+            .err => |f| {
+                std.debug.print("Wave 2A validation failed for {s}: {s} -> {s} ({s})\n", .{
+                    g.id(),
+                    f.parent,
+                    f.child,
+                    f.reason,
+                });
+                return error.UnexpectedValidationFailure;
+            },
         }
 
         // 2. Verify KernelGroup.qwen4 (.mlx_safe) registration in single-source graphGroup table.
         try std.testing.expectEqual(contract.KernelGroup.qwen4, graphs.graphGroup(g.id()));
 
-        // 3. Emit C++14 host ABI header + device kernel body across Metal, CUDA, and HIP.
-        inline for ([_]contract.BackendKind{ .metal, .cuda, .hip }) |be| {
-            const abi = comptime params.deriveRootAbiLayout(g.single, be);
-            const hdr = try codegen.emitRootHeader(a, g.single, abi, .fast_lossless, be);
+        // 3. Emit C++14 host ABI header + Metal device kernel body.
+        {
+            const abi = comptime params.deriveRootAbiLayout(g.single, .metal);
+            const hdr = try codegen.emitRootHeader(a, g.single, abi, .fast_lossless, .metal);
             defer a.free(hdr);
-            const dev = try codegen.emitDeviceKernelBody(a, g.single, abi, .fast_lossless, be);
+            const dev = try codegen.emitDeviceKernelBody(a, g.single, abi, .fast_lossless, .metal);
             defer a.free(dev);
             try std.testing.expect(std.mem.indexOf(u8, hdr, "struct Params") != null);
             try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_ASSERT") != null);
@@ -1696,7 +1694,7 @@ test "fusion Wave 2A: CPU reference oracle self-checks (involution, roundtrips, 
     try std.testing.expectEqualSlices(u16, &h_src, &h_col);
 }
 
-test "fusion Wave 2B: all 23 remaining KGDAG model-op graphs validate across Metal/CUDA/HIP/RDNA4 (50 Wave 2 graphs)" {
+test "fusion Wave 2B: all 23 remaining KGDAG model-op graphs validate on Metal (50 Wave 2 graphs)" {
     const a = std.testing.allocator;
     const w2 = graphs.wave2;
     const w2b = graphs.wave2b;
@@ -1705,37 +1703,35 @@ test "fusion Wave 2B: all 23 remaining KGDAG model-op graphs validate across Met
     try std.testing.expectEqual(@as(usize, 50), w2.ALL_WAVE2_GRAPHS.len + w2b.ALL_WAVE2B_GRAPHS.len);
 
     inline for (w2b.ALL_WAVE2B_GRAPHS) |g| {
-        // 1. Validate on all 4 backends (portable C++14 cores + swappable hooks, zero standalone kernels).
-        inline for ([_]contract.BackendKind{ .metal, .cuda, .hip, .rdna4_hsa }) |be| {
-            switch (tree.validateGraph(g, .fast_lossless, be)) {
-                .ok => |summary| {
-                    try std.testing.expect(summary.available_backends.metal);
-                    try std.testing.expect(summary.available_backends.cuda);
-                    try std.testing.expect(summary.available_backends.hip);
-                    try std.testing.expect(summary.available_backends.rdna4_hsa);
-                    try std.testing.expect(summary.node_count >= 3);
-                },
-                .err => |f| {
-                    std.debug.print("Wave 2B validation failed for {s}: {s} -> {s} ({s})\n", .{
-                        g.id(),
-                        f.parent,
-                        f.child,
-                        f.reason,
-                    });
-                    return error.UnexpectedValidationFailure;
-                },
-            }
+        // 1. Validate on Metal (METAL_ONLY_BACKEND until freestanding NVPTX/AMDGCN math-library bring-up).
+        switch (tree.validateGraph(g, .fast_lossless, .metal)) {
+            .ok => |summary| {
+                try std.testing.expect(summary.available_backends.metal);
+                try std.testing.expect(!summary.available_backends.cuda);
+                try std.testing.expect(!summary.available_backends.hip);
+                try std.testing.expect(!summary.available_backends.rdna4_hsa);
+                try std.testing.expect(summary.node_count >= 3);
+            },
+            .err => |f| {
+                std.debug.print("Wave 2B validation failed for {s}: {s} -> {s} ({s})\n", .{
+                    g.id(),
+                    f.parent,
+                    f.child,
+                    f.reason,
+                });
+                return error.UnexpectedValidationFailure;
+            },
         }
 
         // 2. Verify KernelGroup.qwen4 (.mlx_safe) registration in single-source graphGroup table.
         try std.testing.expectEqual(contract.KernelGroup.qwen4, graphs.graphGroup(g.id()));
 
-        // 3. Emit C++14 host ABI header + device kernel body across Metal, CUDA, and HIP.
-        inline for ([_]contract.BackendKind{ .metal, .cuda, .hip }) |be| {
-            const abi = comptime params.deriveRootAbiLayout(g.single, be);
-            const hdr = try codegen.emitRootHeader(a, g.single, abi, .fast_lossless, be);
+        // 3. Emit C++14 host ABI header + Metal device kernel body.
+        {
+            const abi = comptime params.deriveRootAbiLayout(g.single, .metal);
+            const hdr = try codegen.emitRootHeader(a, g.single, abi, .fast_lossless, .metal);
             defer a.free(hdr);
-            const dev = try codegen.emitDeviceKernelBody(a, g.single, abi, .fast_lossless, be);
+            const dev = try codegen.emitDeviceKernelBody(a, g.single, abi, .fast_lossless, .metal);
             defer a.free(dev);
             try std.testing.expect(std.mem.indexOf(u8, hdr, "struct Params") != null);
             try std.testing.expect(std.mem.indexOf(u8, hdr, "QS_STATIC_ASSERT") != null);
@@ -1827,10 +1823,10 @@ test "fusion Wave 2B: CPU reference oracle self-checks (MLA pack/unpack roundtri
         }
     }
     const down_out = [_]u16{
-        qs.f32ToBf16(1.0), qs.f32ToBf16(-2.0),
-        qs.f32ToBf16(3.0), qs.f32ToBf16(4.0),
+        qs.f32ToBf16(1.0),  qs.f32ToBf16(-2.0),
+        qs.f32ToBf16(3.0),  qs.f32ToBf16(4.0),
         qs.f32ToBf16(-5.0), qs.f32ToBf16(6.0),
-        qs.f32ToBf16(7.0), qs.f32ToBf16(-8.0),
+        qs.f32ToBf16(7.0),  qs.f32ToBf16(-8.0),
     };
     var gathered: [4]u16 = undefined;
     refb.moeWeightedGatherReduce(&down_out, &tss, &trw, &gathered, 2, 2, 2, 4);

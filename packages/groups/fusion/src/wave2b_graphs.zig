@@ -8,18 +8,19 @@
 //! - Family 6 (6 graphs): Causal Conv1D / Block-Pool / 2x Compress / Masked SDPA / Chunked MLA (`SeqPoolConvAttnCore`)
 //! - Family 7 (1 graph): Table Gather & Quantized Lookup-Gate (`TableLookupGateCore` + HINT4XL loader)
 //! Every node & core uses `tree.KernelNode.init` / `tree.MapCore.initMinimalMetal` with zero
-//! default field values and full portable `ALL_BACKENDS` (Metal/CUDA/HIP/RDNA4).
+//! default field values and `METAL_ONLY_BACKEND` (hooks call `qs_kernel.h` transcendentals
+//! deleted in freestanding NVPTX/AMDGCN until math-library bring-up).
 
 const c = @import("contract.zig");
 const tree = @import("tree.zig");
 const params = @import("params.zig");
 const w2_mod = @import("wave2_graphs.zig");
 
-const ALL_BACKENDS: c.BackendImpls = .{
+const METAL_ONLY_BACKEND: c.BackendImpls = .{
     .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
-    .cuda = .{ .entry_symbol = "qs_fusion_cuda", .source_file = "fusion_cuda.qk.hpp" },
-    .hip = .{ .entry_symbol = "qs_fusion_hip", .source_file = "fusion_hip.qk.hpp" },
-    .rdna4_hsa = .{ .entry_symbol = "qs_fusion_rdna4", .source_file = "fusion_rdna4.qk.hpp" },
+    .cuda = null,
+    .hip = null,
+    .rdna4_hsa = null,
 };
 
 const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .uint8, .uint32, .int32, .uint64 };
@@ -797,7 +798,7 @@ fn makeNode(
             .cpp_header = cpp_header,
         },
         refWave2bTrace(id),
-        ALL_BACKENDS,
+        METAL_ONLY_BACKEND,
         pro,
         null,
     );
@@ -817,7 +818,7 @@ pub fn build(
                         ROOT_OPERAND_CONSTRAINTS,
                         0,
                         refWave2bTrace(id),
-                        ALL_BACKENDS,
+                        METAL_ONLY_BACKEND,
                         .{ .in = in_node, .store = store_node },
                         .{ .in = WAVE2B_LAYOUT_IN_SLOT, .store = WAVE2B_LAYOUT_STORE_SLOT },
                     ),
@@ -840,7 +841,7 @@ pub fn build(
                         ROOT_OPERAND_CONSTRAINTS,
                         smem_bytes,
                         refWave2bTrace(id),
-                        ALL_BACKENDS,
+                        METAL_ONLY_BACKEND,
                         .{ .in = in_node, .store = store_node },
                         .{ .in = WAVE2B_F32_IN_SLOT, .store = WAVE2B_F32_STORE_SLOT },
                     ),

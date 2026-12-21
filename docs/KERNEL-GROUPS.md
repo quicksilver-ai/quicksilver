@@ -189,7 +189,7 @@ A rule failure names the parent, child, slot, rule and reason. A missing backend
 
 A graph compiles only through an entry in a build matrix (`AotMatrixEntry` in `graphs.zig`). There are two matrices:
 
-- `PHASE1_AOT_MATRIX` drives the C++14 host headers. Portable model-op graphs (such as the Wave 2 model-op modules in `fusion/src/wave2_graphs.zig` and `fusion/src/wave2b_graphs.zig`) register CUDA and HIP rows alongside the Metal `qwen4` rows and the `smoke` rows; non-Metal execution remains gated on the corresponding backend bring-up.
+- `PHASE1_AOT_MATRIX` drives the C++14 host headers. The `qwen4` rows (including the Wave 2 model-op modules in `fusion/src/wave2_graphs.zig` and `fusion/src/wave2b_graphs.zig`, whose hooks call `qs_kernel.h` transcendentals deleted in freestanding NVPTX/AMDGCN) and `x8..x16` rows are Metal-only until CUDA/HIP math-library and runtime bring-up; the `smoke` and `x1..x5` rows also cover CUDA, HIP, and RDNA 4.
 - `DEVICE_SMOKE_GRAPHS` drives the Metal device sources. Despite its name, it holds every graph with complete device code, including the Qwen4, Wave 2 model-op, and NAX graphs. A `comptime` block requires each of its entries to also be in `PHASE1_AOT_MATRIX`, with the same tag.
 
 `contract.pipelineMathMode` sets the math mode of each generated kernel:
