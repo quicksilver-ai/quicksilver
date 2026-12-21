@@ -14,6 +14,7 @@ const qe = @import("quickengine");
 const qst = @import("quickstream");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
+const diag = @import("diag.zig");
 const tokenizer = @import("tokenizer.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1016,10 +1017,32 @@ pub fn finishReasonToString(reason: qe.Reason, stopped_by_sequence: bool, overfl
 
 // ── Shared Generation Lifecycle & Drain Helpers (Single Owner) ──────────────
 
+pub const DiagContext = struct {
+    route: diag.Route = .completions,
+    stream: bool = false,
+    t_start_ns: i128 = 0,
+    clock: diag.Clock = diag.Clock.monotonic(),
+    footprint: diag.FootprintReader = diag.FootprintReader.system(),
+    sink: ?*diag.LogSink = null,
+};
+
+fn finishKindFromTerminal(term: stream_bridge.TerminalState, stopped_by_seq: bool) diag.FinishKind {
+    if (term.overflowed and !stopped_by_seq) return .overflow;
+    if (stopped_by_seq) return .stop;
+    return switch (term.reason) {
+        .stop => .stop,
+        .length => .length,
+        .cancelled => .cancelled,
+        .failed => .failed,
+    };
+}
+
 /// Owns one submitted `quickengine` request's `RequestBridge`, optional logprob ring,
-/// and `InflightTracker` registration. `deinit()` always cancels, drains `waitFinished()`,
+/// `InflightTracker` registration, and per-request diagnostic timing/counters.
+/// `deinit()` always cancels, drains `waitFinished()`, emits one `qsrv: req` line,
 /// unregisters, and frees in strict order so the engine never touches freed `Sink.ctx`.
 pub const ActiveGeneration = struct {
+    io: std.Io,
     gpa: Allocator,
     host: *engine_host.EngineHost,
     tracker: ?InflightTracker,
@@ -1027,6 +1050,12 @@ pub const ActiveGeneration = struct {
     bridge: *stream_bridge.RequestBridge,
     lp_ring: ?*stream_bridge.SpscLogprobRing(stream_bridge.RING_CAPACITY),
     prompt_len: u32,
+    diag_ctx: DiagContext = .{},
+    t_first_ns: ?i128 = null,
+    t_last_ns: ?i128 = null,
+    completion_tokens: u32 = 0,
+    finish: diag.FinishKind = .disconnected,
+    final_terminal: ?stream_bridge.TerminalState = null,
 
     pub const StartResult = union(enum) {
         ok: ActiveGeneration,
@@ -1042,6 +1071,7 @@ pub const ActiveGeneration = struct {
         max_tokens: u32,
         sampling: SamplingParams,
         req_logprobs: u8,
+        diag_ctx: DiagContext,
     ) StartResult {
         const prompt_len: u32 = std.math.cast(u32, prompt_tokens.len) orelse return .{ .err = .{
             .status = .bad_request,
@@ -1117,6 +1147,7 @@ pub const ActiveGeneration = struct {
         }
 
         return .{ .ok = .{
+            .io = io,
             .gpa = gpa,
             .host = host,
             .tracker = tracker,
@@ -1124,7 +1155,20 @@ pub const ActiveGeneration = struct {
             .bridge = bridge,
             .lp_ring = lp_ring_opt,
             .prompt_len = prompt_len,
+            .diag_ctx = diag_ctx,
         } };
+    }
+
+    pub fn recordToken(self: *ActiveGeneration) void {
+        const now = self.diag_ctx.clock.nowNs(self.io);
+        if (self.t_first_ns == null) self.t_first_ns = now;
+        self.t_last_ns = now;
+        self.completion_tokens += 1;
+    }
+
+    pub fn setFinish(self: *ActiveGeneration, kind: diag.FinishKind, term: stream_bridge.TerminalState) void {
+        self.finish = kind;
+        self.final_terminal = term;
     }
 
     pub fn cancelAndDrain(self: *ActiveGeneration) stream_bridge.TerminalState {
@@ -1136,7 +1180,28 @@ pub const ActiveGeneration = struct {
     pub fn deinit(self: *ActiveGeneration) void {
         self.bridge.requestCancel();
         self.host.cancel(self.req_id);
-        _ = self.bridge.waitFinished();
+        const drained = self.bridge.waitFinished();
+        const term = self.final_terminal orelse drained;
+        if (self.diag_ctx.sink) |sink| {
+            const t_end_ns = self.diag_ctx.clock.nowNs(self.io);
+            const fp = self.diag_ctx.footprint.read();
+            const pt = if (term.prompt_tokens > 0) term.prompt_tokens else self.prompt_len;
+            sink.writeRequestLine(self.io, .{
+                .id = self.req_id,
+                .route = self.diag_ctx.route,
+                .stream = self.diag_ctx.stream,
+                .prompt_tokens = pt,
+                .cached_tokens = term.cached_tokens,
+                .completion_tokens = self.completion_tokens,
+                .finish = self.finish,
+                .t_start_ns = self.diag_ctx.t_start_ns,
+                .t_first_ns = self.t_first_ns,
+                .t_last_ns = self.t_last_ns,
+                .t_end_ns = t_end_ns,
+                .stats = term.stats,
+                .peak_bytes = fp.peak_bytes,
+            });
+        }
         if (self.tracker) |t| t.unregister(self.req_id);
         self.gpa.destroy(self.bridge);
         if (self.lp_ring) |r| self.gpa.destroy(r);
@@ -1167,6 +1232,10 @@ pub fn collectNonStreaming(
     stops: []const []const u8,
     prefix_text: []const u8,
 ) CollectResult {
+    // A non-streamed request cannot detect client disconnect during generation; every early
+    // server-side error (decode init, stop-matcher init, OOM) logs `finish=failed`.
+    gen.finish = .failed;
+
     const oom_err: ErrorResponse = .{
         .status = .internal_server_error,
         .message = "out of memory",
@@ -1198,6 +1267,7 @@ pub fn collectNonStreaming(
     while (true) {
         switch (gen.bridge.next()) {
             .token => |tok_ev| {
+                gen.recordToken();
                 completion_tokens += 1;
                 if (tok_ev.logprob) |lp| {
                     lp_offsets.append(arena, out_text.items.len) catch return .{ .err = oom_err };
@@ -1233,6 +1303,7 @@ pub fn collectNonStreaming(
     }
 
     if (decode_failed) {
+        gen.setFinish(.failed, terminal);
         return .{ .err = .{
             .status = .internal_server_error,
             .message = "failed to decode output token",
@@ -1242,6 +1313,7 @@ pub fn collectNonStreaming(
     }
 
     if (terminal.overflowed and !stopped_by_seq) {
+        gen.setFinish(.overflow, terminal);
         return .{ .err = .{
             .status = .internal_server_error,
             .message = "output stream buffer overflowed",
@@ -1251,6 +1323,7 @@ pub fn collectNonStreaming(
     }
 
     if (terminal.reason == .failed and !stopped_by_seq) {
+        gen.setFinish(.failed, terminal);
         return .{ .err = mapVerdictError(terminal.verdict) };
     }
 
@@ -1272,6 +1345,7 @@ pub fn collectNonStreaming(
         }
     }
 
+    gen.setFinish(finishKindFromTerminal(terminal, stopped_by_seq), terminal);
     const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else gen.prompt_len;
     const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
     return .{ .ok = .{
@@ -1301,6 +1375,10 @@ pub fn drainStream(
     initial_emitted_bytes: usize,
     emitter: anytype,
 ) !StreamSummary {
+    // Only failed client writes (`emitter.emit`) log `finish=disconnected`; server-side errors
+    // (decode failure, stop-matcher init, OOM) log `finish=failed`.
+    gen.finish = .failed;
+
     var decode_stream = try tok.newDecodeStream(true);
     defer decode_stream.deinit();
 
@@ -1315,11 +1393,15 @@ pub fn drainStream(
     while (true) {
         switch (gen.bridge.next()) {
             .token => |tok_ev| {
+                gen.recordToken();
                 completion_tokens += 1;
                 const raw = (try decode_stream.step(tok_ev.ev.token_id)) orelse "";
                 if (raw.len == 0) {
                     if (tok_ev.logprob) |lp| {
-                        try emitter.emit("", lp, emitted_bytes);
+                        emitter.emit("", lp, emitted_bytes) catch |err| {
+                            gen.finish = .disconnected;
+                            return err;
+                        };
                     }
                     continue;
                 }
@@ -1327,7 +1409,10 @@ pub fn drainStream(
                 const valid_utf8 = try utf8_buf.push(raw);
                 if (valid_utf8.len == 0) {
                     if (tok_ev.logprob) |lp| {
-                        try emitter.emit("", lp, emitted_bytes);
+                        emitter.emit("", lp, emitted_bytes) catch |err| {
+                            gen.finish = .disconnected;
+                            return err;
+                        };
                     }
                     continue;
                 }
@@ -1336,7 +1421,10 @@ pub fn drainStream(
                 defer chk.deinit();
 
                 if (chk.emit.len > 0 or tok_ev.logprob != null) {
-                    try emitter.emit(chk.emit, tok_ev.logprob, emitted_bytes);
+                    emitter.emit(chk.emit, tok_ev.logprob, emitted_bytes) catch |err| {
+                        gen.finish = .disconnected;
+                        return err;
+                    };
                     emitted_bytes += chk.emit.len;
                 }
                 if (chk.matched_stop != null) {
@@ -1358,7 +1446,10 @@ pub fn drainStream(
             var chk = try stop_matcher.checkAndHold(rem_utf8);
             defer chk.deinit();
             if (chk.emit.len > 0) {
-                try emitter.emit(chk.emit, null, emitted_bytes);
+                emitter.emit(chk.emit, null, emitted_bytes) catch |err| {
+                    gen.finish = .disconnected;
+                    return err;
+                };
                 emitted_bytes += chk.emit.len;
             }
             if (chk.matched_stop != null) stopped_by_seq = true;
@@ -1366,12 +1457,16 @@ pub fn drainStream(
         if (!stopped_by_seq) {
             const rem_stop = try stop_matcher.flush();
             if (rem_stop.len > 0) {
-                try emitter.emit(rem_stop, null, emitted_bytes);
+                emitter.emit(rem_stop, null, emitted_bytes) catch |err| {
+                    gen.finish = .disconnected;
+                    return err;
+                };
                 emitted_bytes += rem_stop.len;
             }
         }
     }
 
+    gen.setFinish(finishKindFromTerminal(terminal, stopped_by_seq), terminal);
     const pt = if (terminal.prompt_tokens > 0) terminal.prompt_tokens else gen.prompt_len;
     const fr = finishReasonToString(terminal.reason, stopped_by_seq, terminal.overflowed);
     return .{
@@ -1510,6 +1605,7 @@ pub fn handleCompletions(
     body: []const u8,
     defaults: SamplingDefaults,
     tracker: ?InflightTracker,
+    diag_ctx: DiagContext,
 ) void {
     const parsed_res = parseCompletionRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
         respondError(req, arena, .{
@@ -1589,6 +1685,9 @@ pub fn handleCompletions(
         },
     };
 
+    var req_diag = diag_ctx;
+    req_diag.route = .completions;
+    req_diag.stream = comp_req.stream;
     var gen = switch (ActiveGeneration.start(
         io,
         gpa,
@@ -1598,6 +1697,7 @@ pub fn handleCompletions(
         max_tokens,
         comp_req.sampling,
         comp_req.logprobs,
+        req_diag,
     )) {
         .ok => |g| g,
         .err => |e| {
@@ -1640,12 +1740,24 @@ pub fn handleCompletions(
         };
         const summary = drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, emitter) catch return;
 
-        writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, "", null, summary.emitted_bytes, summary.finish_reason) catch return;
+        writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, "", null, summary.emitted_bytes, summary.finish_reason) catch {
+            gen.finish = .disconnected;
+            return;
+        };
         if (comp_req.include_usage) {
-            writeCompletionUsageSseChunk(&bw, cmpl_id, created, comp_req.model, summary.prompt_tokens, summary.completion_tokens) catch return;
+            writeCompletionUsageSseChunk(&bw, cmpl_id, created, comp_req.model, summary.prompt_tokens, summary.completion_tokens) catch {
+                gen.finish = .disconnected;
+                return;
+            };
         }
-        bw.writer.writeAll("data: [DONE]\n\n") catch return;
-        bw.end() catch return;
+        bw.writer.writeAll("data: [DONE]\n\n") catch {
+            gen.finish = .disconnected;
+            return;
+        };
+        bw.end() catch {
+            gen.finish = .disconnected;
+            return;
+        };
         return;
     }
 

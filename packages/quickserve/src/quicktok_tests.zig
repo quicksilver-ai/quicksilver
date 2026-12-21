@@ -369,10 +369,12 @@ test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D4/D10 /v1/cha
     defer tok.deinit();
     const chat_tpl = qs.ChatTemplate.initQuicktok(&qt_tpl, null);
 
+    var quiet_sink = qs.diag.LogSink.discard();
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = "127.0.0.1",
         .port = 0,
         .chat_template = .{ .available = &chat_tpl },
+        .diag_sink = &quiet_sink,
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -461,6 +463,7 @@ test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D4/D10 /v1/cha
             .host = "127.0.0.1",
             .port = 0,
             .chat_template = .{ .available = &dual_tpl },
+            .diag_sink = &quiet_sink,
         });
         const dual_port = dual_srv.boundPort();
         const dual_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&dual_srv});
@@ -539,9 +542,11 @@ test "quickserve+quicktok: P6 stateful DecodeStream strips Metaspace leading spa
     var tok = qs.Tokenizer.initQuicktok(&qt_tok);
     defer tok.deinit();
 
+    var quiet_sink = qs.diag.LogSink.discard();
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = "127.0.0.1",
         .port = 0,
+        .diag_sink = &quiet_sink,
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
