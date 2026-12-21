@@ -14,6 +14,7 @@ const std = @import("std");
 
 pub const MAX_EXTRA_ENTRIES: usize = 64;
 pub const KERNEL_DESCRIPTOR_BYTES: usize = 64;
+pub const MAX_VGPR_COUNT: u32 = 512;
 
 pub const HsacoError = error{
     EmptyInput,
@@ -237,6 +238,15 @@ fn isValidContractRelPathForChip(rel_path: []const u8, chip: []const u8) bool {
     return true;
 }
 
+fn isValidKernelEntryName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (!(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
+    for (name[1..]) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
+    }
+    return true;
+}
+
 /// Parse one non-comment data row from `asm_contracts.tsv`.
 pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContract {
     var cols = std.mem.splitScalar(u8, trimmed_line, '\t');
@@ -249,7 +259,7 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     const wave_s = cols.next() orelse return HsacoError.MalformedContract;
     const fp_s = cols.next() orelse return HsacoError.MalformedContract;
     if (cols.next() != null) return HsacoError.MalformedContract;
-    if (rel_path.len == 0 or entry.len == 0) return HsacoError.MalformedContract;
+    if (rel_path.len == 0 or !isValidKernelEntryName(entry)) return HsacoError.MalformedContract;
 
     _ = try expectedMachFlagForChip(chip);
     if (!isValidContractRelPathForChip(rel_path, chip)) return HsacoError.MalformedContract;
@@ -258,7 +268,7 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     const vgpr_count = std.fmt.parseInt(u32, vgpr_s, 10) catch return HsacoError.MalformedContract;
     const wave_size = std.fmt.parseInt(u32, wave_s, 10) catch return HsacoError.MalformedContract;
     if (wave_size != 32 and wave_size != 64) return HsacoError.UnsupportedWaveSize;
-    if (vgpr_count == 0) return HsacoError.MalformedContract;
+    if (vgpr_count == 0 or vgpr_count > MAX_VGPR_COUNT) return HsacoError.MalformedContract;
     const fp_mode = try parseFpModeSpec(fp_s);
 
     return .{
@@ -822,6 +832,7 @@ pub fn validateHsacoJson(
     if (kd.enable_wavefront_size32 != (contract.wave_size == 32)) return HsacoError.WaveSizeMismatch;
 
     const step = try vgprGranuleStep(contract.chip, contract.wave_size);
+    if (contract.vgpr_count == 0 or contract.vgpr_count > MAX_VGPR_COUNT) return HsacoError.VgprCountMismatch;
     const expected_vgpr_hw = std.mem.alignForward(u32, contract.vgpr_count, step);
     if (kd.vgpr_count_hw != expected_vgpr_hw) return HsacoError.VgprCountMismatch;
 
@@ -960,10 +971,12 @@ test "hsaco_validator: rejects mutants of every checked descriptor, header, and 
     c.kernarg_bytes = 40;
     try std.testing.expectError(HsacoError.KernargSizeMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
 
-    // VGPR mismatch.
-    c = FIXTURE_CONTRACT;
-    c.vgpr_count = 24;
-    try std.testing.expectError(HsacoError.VgprCountMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
+    // VGPR mismatch and upper-bound overflow guard (no alignForward u32 panic).
+    for ([_]u32{ 0, 24, MAX_VGPR_COUNT + 1, 4294967289, 4294967292, std.math.maxInt(u32) }) |bad_vgpr| {
+        c = FIXTURE_CONTRACT;
+        c.vgpr_count = bad_vgpr;
+        try std.testing.expectError(HsacoError.VgprCountMismatch, validateHsacoJson(a, FIXTURE_ASM_HSACO_JSON, c, true, &.{}));
+    }
 
     // Wave size mismatch.
     c = FIXTURE_CONTRACT;
@@ -1047,11 +1060,13 @@ test "hsaco_validator: parseFpModeSpec, parseAsmContractsAlloc, and lookupAsmCon
         "kernels/gfx1201/a.s\tgfx1201\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
     try std.testing.expectError(HsacoError.UnknownChip, parseAsmContractsAlloc(a, bad_chip_tsv));
 
-    // Path traversal, dir-vs-chip mismatch, and leading-dash filename all fail closed in the single owner.
+    // Path traversal, dir-vs-chip mismatch, leading-dash filename, space in entry, and vgpr overflow all fail closed.
     for ([_][]const u8{
         ASM_CONTRACTS_HEADER ++ "\n../../etc/x.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
         ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1201/a.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
         ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/-bad.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
+        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\ta b\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
+        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t4294967295\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
     }) |bad_path_tsv| {
         try std.testing.expectError(HsacoError.MalformedContract, parseAsmContractsAlloc(a, bad_path_tsv));
     }
