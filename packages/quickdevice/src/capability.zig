@@ -18,22 +18,57 @@ pub const SkuTier = enum {
     ultra,
 };
 
+/// Default Metal resource limit matching stock MLX (`device_info.cpp:39-42`) when
+/// `sysctlbyname("iogpu.rsrc_limit")` returns 0 or is unavailable on the host.
+pub const DEFAULT_RESOURCE_LIMIT: u32 = 499_000;
+
+/// Single authoritative Metal resource limit rule: observed `iogpu.rsrc_limit` when non-zero,
+/// otherwise stock MLX's `499000` fallback.
+pub fn resourceLimit(obs: QdObservation) u32 {
+    return if (obs.iogpu_resource_limit != 0) obs.iogpu_resource_limit else DEFAULT_RESOURCE_LIMIT;
+}
+
+const ParsedArch = struct {
+    gen: u32,
+    suffix: u8,
+};
+
+fn parseArchName(arch_name: []const u8) ?ParsedArch {
+    if (arch_name.len < 3) return null;
+    const tens_c = arch_name[arch_name.len - 3];
+    const ones_c = arch_name[arch_name.len - 2];
+    const suffix = arch_name[arch_name.len - 1];
+    if (tens_c < '0' or tens_c > '9' or ones_c < '0' or ones_c > '9') return null;
+    const is_ascii_alpha = (suffix >= 'a' and suffix <= 'z') or (suffix >= 'A' and suffix <= 'Z');
+    if (!is_ascii_alpha) return null;
+    return .{
+        .gen = @as(u32, tens_c - '0') * 10 + @as(u32, ones_c - '0'),
+        .suffix = suffix,
+    };
+}
+
+/// Single authoritative Apple GPU architecture generation parsed from `MTLDevice.architecture.name`
+/// (e.g. `"applegpu_g17s"` -> `17`). Returns `0` when absent or malformed.
+pub fn archGen(obs: QdObservation) u32 {
+    const parsed = parseArchName(obs.archNameSlice()) orelse return 0;
+    return parsed.gen;
+}
+
+/// Single authoritative Apple GPU architecture suffix parsed from `MTLDevice.architecture.name`
+/// (e.g. `"applegpu_g17s"` -> `'s'`). Returns `0` when absent or malformed.
+pub fn archSuffix(obs: QdObservation) u8 {
+    const parsed = parseArchName(obs.archNameSlice()) orelse return 0;
+    return parsed.suffix;
+}
+
 /// Single authoritative NAX eligibility rule (D1a, matching MLX `is_nax_available`):
 /// `@available(macOS 26.2, *)` (`obs.os_at_least_macos_26_2 != 0`) AND observed
 /// `MTLDevice.architecture.name` generation >= 17 (>= 18 for phone suffix `'p'`).
 pub fn naxEligible(obs: QdObservation) bool {
     if (obs.os_at_least_macos_26_2 == 0) return false;
-    const arch_name = obs.archNameSlice();
-    if (arch_name.len < 3) return false;
-    const tens_c = arch_name[arch_name.len - 3];
-    const ones_c = arch_name[arch_name.len - 2];
-    const suffix = arch_name[arch_name.len - 1];
-    if (tens_c < '0' or tens_c > '9' or ones_c < '0' or ones_c > '9') return false;
-    const is_ascii_alpha = (suffix >= 'a' and suffix <= 'z') or (suffix >= 'A' and suffix <= 'Z');
-    if (!is_ascii_alpha) return false;
-    const gen: u32 = @as(u32, tens_c - '0') * 10 + @as(u32, ones_c - '0');
-    const min_gen: u32 = if (suffix == 'p') 18 else 17;
-    return gen >= min_gen;
+    const parsed = parseArchName(obs.archNameSlice()) orelse return false;
+    const min_gen: u32 = if (parsed.suffix == 'p') 18 else 17;
+    return parsed.gen >= min_gen;
 }
 
 /// Single authoritative Metal language version ladder (`major << 16 | minor`), derived from
@@ -230,4 +265,30 @@ test "capability: naxEligible and metalLanguageVersion key on @available flags, 
     compat_denied.os_at_least_macos_27 = 0;
     try std.testing.expect(!naxEligible(compat_denied));
     try std.testing.expectEqual(@as(u32, (3 << 16) | 1), metalLanguageVersion(compat_denied));
+}
+
+test "capability.resourceLimit: 0 falls back to 499000, non-zero passes through" {
+    var obs = makeTestObs(26, 2, 0, "Apple M5 Max", "applegpu_g17s", 10);
+    obs.iogpu_resource_limit = 0;
+    try std.testing.expectEqual(@as(u32, 499_000), resourceLimit(obs));
+
+    obs.iogpu_resource_limit = 750_000;
+    try std.testing.expectEqual(@as(u32, 750_000), resourceLimit(obs));
+
+    obs.iogpu_resource_limit = 1;
+    try std.testing.expectEqual(@as(u32, 1), resourceLimit(obs));
+}
+
+test "capability.archGen and capability.archSuffix: parse valid arch names and return 0 on malformed" {
+    const m5_max = makeTestObs(26, 2, 0, "Apple M5 Max", "applegpu_g17s", 10);
+    try std.testing.expectEqual(@as(u32, 17), archGen(m5_max));
+    try std.testing.expectEqual(@as(u8, 's'), archSuffix(m5_max));
+
+    const phone = makeTestObs(26, 2, 0, "Apple A19", "applegpu_g18p", 10);
+    try std.testing.expectEqual(@as(u32, 18), archGen(phone));
+    try std.testing.expectEqual(@as(u8, 'p'), archSuffix(phone));
+
+    const bad = makeTestObs(26, 2, 0, "Apple Paravirtual device", "paravirtual", 0);
+    try std.testing.expectEqual(@as(u32, 0), archGen(bad));
+    try std.testing.expectEqual(@as(u8, 0), archSuffix(bad));
 }

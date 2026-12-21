@@ -777,7 +777,7 @@ test "backend.registry: QsBackendVTable C ABI exporter and dynamic registration"
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.cuda)), cuda_c.kind);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.rdna4_hsa)), rdna4_c.kind);
     try std.testing.expectEqual(@as(u8, @intFromEnum(qs.BackendKind.hip)), hip_c.kind);
-    try std.testing.expectEqualStrings("quickrdna4", std.mem.span(rdna4_c.name.?));
+    try std.testing.expectEqualStrings("quickrdna4", std.mem.sliceTo(&rdna4_c.name, 0));
 
     // Backend filename discovery accepts quickrdna4 and rejects generic quickrdna.
     try std.testing.expect(reg.isBackendLibFilename("libquickrdna4.dylib", ".dylib"));
@@ -821,8 +821,8 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             return buf;
         }
         fn bufferRelease(_: *anyopaque) void {}
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
         fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, mm: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
             last_math_mode = mm;
             return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
@@ -884,6 +884,7 @@ test "VL-E1 R11: C ABI trampoline rejects unknown math mode and memory domain" {
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
+            .kernelCompileFc = null,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,
@@ -953,10 +954,10 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             return null;
         }
         fn bufferRelease(_: *anyopaque) void {}
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
         fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
@@ -1025,6 +1026,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
+            .kernelCompileFc = null,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,
@@ -1071,7 +1073,7 @@ test "VL-E1 R13: dynamic backend deviceInit preserves unknown warp_size 0" {
             out_dev.* = @ptrFromInt(0x700);
             return 0;
         }
-        fn kernelCompile(_: *anyopaque, _: u8, _: ?[*]const u8, _: usize, _: ?[*:0]const u8, _: i32, out_k_opt: ?*reg.QsBackendCompiledKernel) callconv(.c) c_int {
+        fn kernelCompile(_: ?*anyopaque, _: u8, _: ?[*]const u8, _: usize, _: ?[*:0]const u8, _: i32, out_k_opt: ?*reg.QsBackendCompiledKernel) callconv(.c) c_int {
             const out_k = out_k_opt orelse return -1;
             out_k.raw = @ptrFromInt(0x710);
             out_k.max_threads_per_block = 1024;
@@ -1292,10 +1294,21 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             dev_init_flags = cfg.flags;
             if ((cfg.flags & ~reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return reg.QS_BACKEND_INIT_ERR_CONFIG;
             out_info.backend = @intFromEnum(qs.BackendKind.metal);
+            if (cfg.metal_language_version >= ((4 << 16) | 1)) {
+                out_info.os_at_least_macos_27 = 1;
+                out_info.os_at_least_macos_26 = 1;
+                out_info.os_at_least_macos_15 = 1;
+            } else if (cfg.metal_language_version >= (4 << 16)) {
+                out_info.os_at_least_macos_26 = 1;
+                out_info.os_at_least_macos_15 = 1;
+            } else if (cfg.metal_language_version >= ((3 << 16) | 2)) {
+                out_info.os_at_least_macos_15 = 1;
+            }
             out_dev.* = @ptrFromInt(0x1010);
             return reg.QS_BACKEND_INIT_OK;
         }
-        fn archName(_: *anyopaque, out_buf_opt: ?[*]u8, cap: usize) callconv(.c) c_int {
+        fn devRel(_: ?*anyopaque) callconv(.c) void {}
+        fn archName(_: ?*anyopaque, out_buf_opt: ?[*]u8, cap: usize) callconv(.c) c_int {
             const out_buf = out_buf_opt orelse return -1;
             arch_calls += 1;
             const s = "applegpu_g17g";
@@ -1304,38 +1317,38 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             out_buf[s.len] = 0;
             return @intCast(s.len);
         }
-        fn resAdd(s: *anyopaque, b: *anyopaque) callconv(.c) void {
+        fn resAdd(s: ?*anyopaque, b: ?*anyopaque) callconv(.c) void {
             res_add_calls += 1;
             res_add_stream = @intFromPtr(s);
             res_add_buf = @intFromPtr(b);
         }
-        fn resRem(s: *anyopaque, b: *anyopaque) callconv(.c) void {
+        fn resRem(s: ?*anyopaque, b: ?*anyopaque) callconv(.c) void {
             res_rem_calls += 1;
             res_rem_stream = @intFromPtr(s);
             res_rem_buf = @intFromPtr(b);
         }
-        fn resCommit(s: *anyopaque) callconv(.c) void {
+        fn resCommit(s: ?*anyopaque) callconv(.c) void {
             res_commit_calls += 1;
             res_commit_stream = @intFromPtr(s);
         }
-        fn bufPurge(b: *anyopaque) callconv(.c) void {
+        fn bufPurge(b: ?*anyopaque) callconv(.c) void {
             purge_calls += 1;
             purge_buf = @intFromPtr(b);
         }
-        fn beginConc(_: *anyopaque, out_enc_opt: ?*?*anyopaque) callconv(.c) c_int {
+        fn beginConc(_: ?*anyopaque, out_enc_opt: ?*?*anyopaque) callconv(.c) c_int {
             const out_enc = out_enc_opt orelse return -1;
             conc_calls += 1;
             out_enc.* = @ptrFromInt(0x6060);
             return 0;
         }
-        fn setBufs(_: *anyopaque, _: ?[*]const *anyopaque, _: ?[*]const usize, start_slot: u32, count: u32) callconv(.c) c_int {
+        fn setBufs(_: ?*anyopaque, _: ?[*]const ?*anyopaque, _: ?[*]const usize, start_slot: u32, count: u32) callconv(.c) c_int {
             set_bufs_calls += 1;
             set_bufs_start = start_slot;
             set_bufs_count = count;
             return set_bufs_rc;
         }
         fn replayBatch(
-            _: *anyopaque,
+            _: ?*anyopaque,
             _: ?[*]const hal.ReplayCmd,
             n_cmds: u32,
             _: ?[*]const hal.ReplayBind,
@@ -1352,7 +1365,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             replay_barrier = barrier_mode;
             return replay_rc;
         }
-        fn addCompleted(_: *anyopaque, fn_opt: ?hal.CmdCompletedFn, ctx: ?*anyopaque) callconv(.c) c_int {
+        fn addCompleted(_: ?*anyopaque, fn_opt: ?hal.CmdCompletedFn, ctx: ?*anyopaque) callconv(.c) c_int {
             const fn_ptr = fn_opt orelse return -1;
             completed_calls += 1;
             completed_ctx = ctx;
@@ -1364,6 +1377,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     var rec_c = reg.exportZigVTable(&hal.metal.vtable, "0.2.0");
     rec_c.device_init_default = Rec.devInit;
+    rec_c.device_release = Rec.devRel;
     rec_c.device_arch_name = Rec.archName;
     rec_c.residency_add = Rec.resAdd;
     rec_c.residency_remove = Rec.resRem;
@@ -1374,19 +1388,31 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
     rec_c.enc_replay_batch = Rec.replayBatch;
     rec_c.cmd_add_completed_handler = Rec.addCompleted;
 
-    // Complete Metal table passes `validatePluginVTable`; null header strings are refused naming field.
+    // Complete Metal table passes `validatePluginVTable`; empty or unterminated inline header strings are refused naming field.
     try std.testing.expectEqual(qs.BackendKind.metal, try reg.validatePluginVTable(&rec_c, .metal, null));
     {
-        var null_name = rec_c;
-        null_name.name = null;
+        var empty_name = rec_c;
+        empty_name.name = @splat(0);
         var diag_buf: [reg.MAX_DISCOVERY_DIAG_BYTES]u8 = @splat(0);
-        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&null_name, .metal, &diag_buf));
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&empty_name, .metal, &diag_buf));
         try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag_buf, 0), "'name'") != null);
 
-        var null_ver = rec_c;
-        null_ver.version = null;
+        var unterm_name = rec_c;
+        unterm_name.name = @splat('x');
         diag_buf = @splat(0);
-        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&null_ver, .metal, &diag_buf));
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&unterm_name, .metal, &diag_buf));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag_buf, 0), "'name'") != null);
+
+        var empty_ver = rec_c;
+        empty_ver.version = @splat(0);
+        diag_buf = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&empty_ver, .metal, &diag_buf));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag_buf, 0), "'version'") != null);
+
+        var unterm_ver = rec_c;
+        unterm_ver.version = @splat('v');
+        diag_buf = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&unterm_ver, .metal, &diag_buf));
         try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag_buf, 0), "'version'") != null);
     }
 
@@ -1620,8 +1646,8 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         fn bufRelease(_: *anyopaque) void {
             release_calls += 1;
         }
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
         fn kCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!hal.CompiledKernel {
             return qs.Error.UnsupportedOperation;
         }
@@ -1675,6 +1701,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kCompile,
+            .kernelCompileFc = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -1989,8 +2016,8 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
         fn bufRetain(b: *anyopaque) *anyopaque {
             return b;
         }
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
         fn kCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!hal.CompiledKernel {
             return qs.Error.UnsupportedOperation;
         }
@@ -2037,6 +2064,7 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kCompile,
+            .kernelCompileFc = null,
             .kernelRelease = noop1,
             .eventCreate = create1,
             .eventRelease = noop1,
@@ -2219,9 +2247,12 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
         fn bufRet(_: *anyopaque) ?*anyopaque {
             return null;
         }
-        fn cpH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
-        fn cpD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn cpH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn cpD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
         fn kComp(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!hal.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn kCompFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const hal.FnConstants) qs.Error!hal.CompiledKernel {
             return qs.Error.UnsupportedOperation;
         }
         fn evVal(_: *anyopaque) u64 {
@@ -2265,6 +2296,7 @@ test "PG-V2a (#531): validatePluginVTable refuses every mandatory SLOT_MAP slot 
             .copyH2D = cpH2D,
             .copyD2H = cpD2H,
             .kernelCompile = kComp,
+            .kernelCompileFc = kCompFc,
             .kernelRelease = noop1,
             .eventCreate = create1,
             .eventRelease = noop1,
@@ -2815,8 +2847,8 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             return buf;
         }
         fn bufferRelease(_: *anyopaque) void {}
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
         fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
             return .{ .raw = @ptrFromInt(0x1200), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
@@ -2895,6 +2927,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
+            .kernelCompileFc = null,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,
@@ -4408,10 +4441,10 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
         fn bufRetain(_: *anyopaque) ?*anyopaque {
             return null;
         }
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {
             return qs.Error.UnsupportedOperation;
         }
         fn kCompile(_: *anyopaque, lang: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
@@ -4472,6 +4505,7 @@ test "hal.KernelBundle: sourceFor precedence, preflight fail-loudly, prebuilt pr
                 .copyH2D = copyH2D,
                 .copyD2H = copyD2H,
                 .kernelCompile = kCompile,
+                .kernelCompileFc = null,
                 .kernelRelease = noopRel,
                 .eventCreate = evCreate,
                 .eventRelease = noopRel,
@@ -4671,7 +4705,7 @@ test "#858 single observer: metal.zig derives DeviceInfo from qd_observe.QdObser
         obs.setName(row.name);
         obs.setArchName(row.arch_name);
 
-        const rt_info = qs.backend.metal.deviceInfoFromObservationForTest(obs);
+        const rt_info = qs.backend.metal.deviceInfoFromObservation(obs);
         try std.testing.expectEqual(row.expected_nax, rt_info.supportsNax());
         try std.testing.expectEqual(qs.capability.naxEligible(obs), rt_info.supportsNax());
         try std.testing.expectEqual(row.expected_api, rt_info.api_version);
@@ -4780,8 +4814,8 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
         fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
             return qs.Error.UnsupportedOperation;
         }
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
         fn kernCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: []const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
             return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
@@ -4927,6 +4961,7 @@ test "Area 4 Slice B (#392 K01-K07): CommandBuffer full state-event table, zero 
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
+            .kernelCompileFc = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -5326,8 +5361,8 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
         fn bufRetain(raw: *anyopaque) ?*anyopaque {
             return raw;
         }
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
         fn kernCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: []const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
             return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
@@ -5412,6 +5447,7 @@ test "K01-K06 (#392): old-API lifecycle regression tests (compile and fail on ma
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
+            .kernelCompileFc = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -6649,8 +6685,8 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
         fn bufWrap(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
             return qs.Error.UnsupportedOperation;
         }
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
         fn kernCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, fn_name_z: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
             if (fail_next_compile) {
                 fail_next_compile = false;
@@ -6743,6 +6779,7 @@ test "llm_fusion: headless Step recording, deferral, flush order, OOM safety, an
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernCompile,
+            .kernelCompileFc = null,
             .kernelRelease = noop1,
             .eventCreate = evCreate,
             .eventRelease = noop1,
@@ -8283,6 +8320,7 @@ test "encoder: live XOR recording refuses attachRecorder on live encoder and ver
             .copyH2D = undefined,
             .copyD2H = undefined,
             .kernelCompile = undefined,
+            .kernelCompileFc = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -8419,6 +8457,7 @@ test "readback: discrete VRAM guard, unbound refusal, stream_epoch fault propaga
             .copyH2D = undefined,
             .copyD2H = undefined,
             .kernelCompile = undefined,
+            .kernelCompileFc = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -8843,6 +8882,7 @@ test "pool: setSlcBudget stores static chip SLC budget without quickdevice impor
             .copyH2D = undefined,
             .copyD2H = undefined,
             .kernelCompile = undefined,
+            .kernelCompileFc = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -8936,6 +8976,7 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
             .copyH2D = undefined,
             .copyD2H = undefined,
             .kernelCompile = undefined,
+            .kernelCompileFc = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -9103,4 +9144,181 @@ test "config + Hold: QUICKSILVER_STRICT_COW single-owner routing and Hold.cpuRef
     _ = h.release();
     try std.testing.expectEqual(@as(u32, 1), h.cpuRefCount());
     _ = h.release();
+}
+
+test "FnConstants: sorted canonical bytes, validation, and PipelineCache static key parity" {
+    var a: qs.FnConstants = .{};
+    try a.putBool(202, true);
+    try a.putBool(10, false);
+    try a.putBool(200, true);
+    var b: qs.FnConstants = .{};
+    try b.putBool(10, false);
+    try b.putBool(200, true);
+    try b.putBool(202, true);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a.slice()), std.mem.sliceAsBytes(b.slice()));
+    try std.testing.expectEqual(@as(u16, 10), a.slice()[0].index);
+    try std.testing.expectEqual(@as(u16, 202), a.slice()[2].index);
+
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, a.putBool(200, false));
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, a.put(.{ .index = 7, .kind = .bool, .value = 2 }));
+    var full: qs.FnConstants = .{};
+    for (0..qs.FnConstants.capacity) |i| try full.putUint32(@intCast(i), 1);
+    try std.testing.expectError(qs.Error.PipelineCompileFailed, full.putUint32(99, 1));
+
+    const src: []const u8 = "kernel source";
+    var h = std.hash.Wyhash.init(0x5153_5053_4f53_0001);
+    const meta: [3]u8 = .{ @backingInt(qs.BackendKind.metal), @backingInt(qs.KernelLanguage.msl), @intCast(@backingInt(qs.MathMode.precise)) };
+    h.update(&meta);
+    const src_id: [2]u64 = .{ @intFromPtr(src.ptr), src.len };
+    h.update(std.mem.asBytes(&src_id));
+    const fn_len: u64 = 2;
+    h.update(std.mem.asBytes(&fn_len));
+    h.update("fn");
+    const today = h.final();
+
+    const PC = qs.PipelineCache;
+    try std.testing.expectEqual(today, PC.hashStaticKey(.metal, .msl, src, "fn", .precise));
+    try std.testing.expectEqual(today, PC.hashStaticKeyFc(.metal, .msl, src, "fn", .precise, &.none));
+
+    const ka = PC.hashStaticKeyFc(.metal, .msl, src, "fn", .precise, &a);
+    try std.testing.expectEqual(ka, PC.hashStaticKeyFc(.metal, .msl, src, "fn", .precise, &b));
+    try std.testing.expect(ka != today);
+    var c: qs.FnConstants = .{};
+    try c.putBool(10, false);
+    try c.putBool(200, true);
+    try c.putBool(202, false);
+    try std.testing.expect(PC.hashStaticKeyFc(.metal, .msl, src, "fn", .precise, &c) != ka);
+    var d: qs.FnConstants = .{};
+    try d.putBool(10, false);
+    try d.putBool(201, true);
+    try d.putBool(202, true);
+    try std.testing.expect(PC.hashStaticKeyFc(.metal, .msl, src, "fn", .precise, &d) != ka);
+}
+
+test "FnConstants: Device and C exporter route validated *const FnConstants through kernelCompileFc" {
+    const reg = qs.BackendRegistry;
+    const Rec = struct {
+        var plain: u32 = 0;
+        var with_fc: u32 = 0;
+        var seen: qs.FnConstants = .{};
+        fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            plain += 1;
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
+        }
+        fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, fc: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            with_fc += 1;
+            seen = fc.*;
+            return .{ .raw = @ptrFromInt(0x410), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
+        }
+        fn vtable(comptime fc_slot: bool) qs.backend.VTable {
+            var v = qs.backend.cuda.vtable;
+            v.kernelCompile = compile;
+            v.kernelCompileFc = if (fc_slot) compileFc else null;
+            return v;
+        }
+        const without_fc = vtable(false);
+        const with_fc_vt = vtable(true);
+    };
+    const env_snap = try qs.config.snapshot();
+    const dev: qs.Device = .{ .vt = &Rec.without_fc, .raw = @ptrFromInt(0x100), .info = .{}, .env = env_snap };
+    const dev_fc: qs.Device = .{ .vt = &Rec.with_fc_vt, .raw = @ptrFromInt(0x100), .info = .{}, .env = env_snap };
+    var fc: qs.FnConstants = .{};
+    try fc.putBool(10, true);
+    try fc.putUint32(201, 64);
+
+    // Without the slot a non-empty set is refused and never compiled unspecialized.
+    try std.testing.expectError(qs.Error.UnsupportedOperation, dev.compileKernelFc(.msl, "s", "k", .precise, &fc));
+    try std.testing.expectEqual(@as(u32, 0), Rec.plain);
+    try std.testing.expect(reg.exportZigVTable(&Rec.without_fc, "0.1.0").kernel_compile_fc == null);
+    _ = try dev.compileKernelFc(.msl, "s", "k", .precise, &.none);
+    try std.testing.expectEqual(@as(u32, 1), Rec.plain);
+
+    const p = try dev_fc.compileKernelFc(.msl, "s", "k", .precise, &fc);
+    try std.testing.expectEqual(@as(usize, 0x410), @intFromPtr(p.raw));
+    try std.testing.expectEqual(@as(u32, 1), Rec.plain);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fc.slice()), std.mem.sliceAsBytes(Rec.seen.slice()));
+
+    // The C exporter validates raw entries through FnConstants.put and hands the HAL a sorted *const FnConstants.
+    const c_vt = reg.exportZigVTable(&Rec.with_fc_vt, "0.1.0");
+    const compile_fc = c_vt.kernel_compile_fc.?;
+    const lang: u8 = @backingInt(qs.KernelLanguage.msl);
+    const mm: i32 = @backingInt(qs.MathMode.precise);
+    var ck: reg.QsBackendCompiledKernel = .{};
+    const unsorted = [_]reg.QsBackendFnConstant{
+        .{ .index = 201, .kind = @backingInt(qs.backend.FnConstantKind.uint32), .value = 64 },
+        .{ .index = 10, .kind = @backingInt(qs.backend.FnConstantKind.bool), .value = 1 },
+    };
+    try std.testing.expectEqual(@as(c_int, 0), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &unsorted, 2, &ck));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fc.slice()), std.mem.sliceAsBytes(Rec.seen.slice()));
+    const calls = Rec.with_fc;
+    const bad_kind = [_]reg.QsBackendFnConstant{.{ .index = 1, .kind = 9, .value = 0 }};
+    const bad_bool = [_]reg.QsBackendFnConstant{.{ .index = 1, .kind = @backingInt(qs.backend.FnConstantKind.bool), .value = 2 }};
+    const repeated = [_]reg.QsBackendFnConstant{ .{ .index = 3, .kind = 1, .value = 0 }, .{ .index = 3, .kind = 1, .value = 1 } };
+    try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &bad_kind, 1, &ck));
+    try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &bad_bool, 1, &ck));
+    try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &repeated, 2, &ck));
+    try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, &unsorted, 0, &ck));
+    try std.testing.expectEqual(@as(c_int, -1), compile_fc(dev.raw, lang, "s".ptr, 1, "k", mm, null, 1, &ck));
+    try std.testing.expectEqual(calls, Rec.with_fc);
+}
+
+test "plugin_boundary: acceptStruct, acceptStr, acceptLen, selfImage, and acceptCode" {
+    const pb = qs.plugin_boundary;
+    const Dummy = extern struct { a: u32, b: u32 };
+    try pb.acceptStruct(Dummy, @sizeOf(Dummy), 3, 3);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, pb.acceptStruct(Dummy, @sizeOf(Dummy) - 1, 3, 3));
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, pb.acceptStruct(Dummy, @sizeOf(Dummy), 2, 3));
+
+    const ok_str = [8]u8{ 'q', 's', 0, 0, 0, 0, 0, 0 };
+    try std.testing.expectEqualStrings("qs", try pb.acceptStr(&ok_str));
+    const bad_str: [8]u8 = @splat('x');
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, pb.acceptStr(&bad_str));
+
+    try pb.acceptLen(256, 256);
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, pb.acceptLen(256, 128));
+
+    const S = struct {
+        fn selfProbeFn() callconv(.c) void {}
+    };
+    const self_imgs = pb.selfImage();
+    const probed = try pb.imageOf(@intFromPtr(&S.selfProbeFn));
+    try std.testing.expect(probed.base == self_imgs.self_base or probed.base == self_imgs.main_base);
+    try std.testing.expect(pb.acceptCode(probed, @intFromPtr(&S.selfProbeFn)));
+    var stack_var: u64 = 0x1234;
+    try std.testing.expect(!pb.acceptCode(probed, @intFromPtr(&stack_var)));
+    try std.testing.expect(!pb.acceptCode(probed, 0));
+}
+
+test "metal copyH2D/copyD2H uses host_ptr directly without dereferencing raw Metal buffer" {
+    if (comptime @import("builtin").os.tag != .macos) return;
+    const vt = qs.backend.metal.vtable;
+    // Unmapped sentinel handles: if copyH2D/copyD2H called qs_buffer_contents/qs_buffer_length,
+    // it would fault immediately on `0xdead0000`.
+    const sentinel_stream: *anyopaque = @ptrFromInt(0xdead1000);
+    const sentinel_buf: *anyopaque = @ptrFromInt(0xdead2000);
+    var backing: [32]u8 = @splat(0);
+    const payload = "host-ptr-h2d-d2h";
+    try vt.copyH2D(sentinel_stream, sentinel_buf, &backing, backing.len, 4, payload);
+    try std.testing.expectEqualStrings(payload, backing[4 .. 4 + payload.len]);
+
+    var readback: [payload.len]u8 = @splat(0);
+    try vt.copyD2H(sentinel_stream, &readback, sentinel_buf, &backing, backing.len, 4);
+    try std.testing.expectEqualStrings(payload, &readback);
+
+    // Null host_ptr returns BufferAllocFailed; out-of-bounds offset/length returns InvalidShape.
+    try std.testing.expectError(qs.Error.BufferAllocFailed, vt.copyH2D(sentinel_stream, sentinel_buf, null, backing.len, 0, payload));
+    try std.testing.expectError(qs.Error.InvalidShape, vt.copyH2D(sentinel_stream, sentinel_buf, &backing, 8, 4, payload));
+    try std.testing.expectError(qs.Error.BufferAllocFailed, vt.copyD2H(sentinel_stream, &readback, sentinel_buf, null, backing.len, 0));
+    try std.testing.expectError(qs.Error.InvalidShape, vt.copyD2H(sentinel_stream, &readback, sentinel_buf, &backing, 8, 4));
+}
+
+test "plugin-vtable B1: legacy qs_backend_plugin_init is only presence-checked via lookupSymbol and never called" {
+    const src = @embedFile("backend/registry.zig");
+    // Ensure the legacy unversioned string literal appears at most once (its constant decl)
+    // and is only passed to `plugin_boundary.lookupSymbol(...) != null`.
+    const needle = "\"qs_backend_plugin_init\"";
+    const first = std.mem.indexOf(u8, src, needle) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfPos(u8, src, first + needle.len, needle));
+    try std.testing.expect(std.mem.indexOf(u8, src, "plugin_boundary.lookupSymbol(image, LEGACY_INIT_SYMBOL_V2) != null") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, src, "LEGACY_INIT_SYMBOL_V2) orelse"));
 }

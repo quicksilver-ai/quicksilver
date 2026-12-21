@@ -921,3 +921,150 @@ test "gpu: metal_units production getters hit precompiled metallibs under defaul
 
     try std.testing.expectEqual(misses_before, mc.qs_library_precompiled_miss_count());
 }
+
+test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, metallib, and precompiled cache" {
+    const fc_probe_metallib = @import("fc_probe_metallib");
+    const fc_probe_msl: []const u8 = @embedFile("fixtures/fc_probe.metal");
+
+    var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
+    defer ctx.deinit();
+
+    var out_buf = try ctx.allocBuffer(64);
+    defer out_buf.deinit();
+    const out_u32 = out_buf.sliceAs(u32, 1).?;
+    const tt = qs.op_contract.mintTestTicket();
+
+    const RunOne = struct {
+        fn exec(c: *qs.Context, pso: qs.Pipeline, buf: *qs.Buffer, out: []u32, ticket: qs.op_contract.DispatchTicket) !u32 {
+            out[0] = 0xdeadbeef;
+            var cb = try c.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            try enc.bindPipeline(ticket, pso);
+            try enc.setBufferHeld(buf.raw, buf.ownerHold().?, 0, 0);
+            try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+            return out[0];
+        }
+    };
+
+    // #700 core specialization: separate cached pipelines per constant set + required/undeclared refusal.
+    var fc_a: qs.FnConstants = .{};
+    try fc_a.putBool(0, true);
+    try fc_a.putUint32(1, 5);
+    try fc_a.putUint32(2, 7);
+    var fc_b: qs.FnConstants = .{};
+    try fc_b.putUint32(1, 5);
+    try fc_b.putBool(0, false);
+    try fc_b.putUint32(2, 7);
+
+    const before_cnt = ctx.pipelines.count();
+    const pa = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_shared_a_k", .precise, &fc_a);
+    const pb = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_shared_a_k", .precise, &fc_b);
+    const pa_again = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_shared_a_k", .precise, &fc_a);
+    try std.testing.expect(pa.raw != pb.raw);
+    try std.testing.expectEqual(pa.raw, pa_again.raw);
+    try std.testing.expectEqual(before_cnt + 2, ctx.pipelines.count());
+    try std.testing.expectEqual(@as(u32, 22), try RunOne.exec(&ctx, pa, &out_buf, out_u32, tt));
+    try std.testing.expectEqual(@as(u32, 13), try RunOne.exec(&ctx, pb, &out_buf, out_u32, tt));
+
+    // Signed int32 function constant (`fc_signed_k`, MTLDataTypeInt bitcast check).
+    var fc_signed: qs.FnConstants = .{};
+    try fc_signed.putInt32(3, -7);
+    const p_signed = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_signed_k", .precise, &fc_signed);
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFF9), try RunOne.exec(&ctx, p_signed, &out_buf, out_u32, tt));
+
+    // Required constant missing on MSL -> PipelineCompileFailed naming the missing constant.
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fc_probe_msl, "fc_u_k", .precise),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, ctx.dev.vt.lastError(), "fc_mul") != null);
+
+    // Undeclared constant index refused strictly (D5) naming the library kind.
+    var fc_undecl: qs.FnConstants = .{};
+    try fc_undecl.putBool(0, true);
+    try fc_undecl.putUint32(1, 5);
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_shared_b_k", .precise, &fc_undecl),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, ctx.dev.vt.lastError(), "index 1") != null);
+
+    // T1 (P04): MSL function with ONLY optional constants (`fc_opt_k`), called with NO values:
+    // compiles via `newFunctionWithName:constantValues:` (never aborts), `is_function_constant_defined` is false.
+    const p_t1 = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .precise);
+    try std.testing.expectEqual(@as(u32, 15), try RunOne.exec(&ctx, p_t1, &out_buf, out_u32, tt));
+
+    // T2: Same `fc_opt_k` with optional value `fc_add = 100`: kernel sees 100 -> 15 + 100 = 115.
+    var fc_opt100: qs.FnConstants = .{};
+    try fc_opt100.putUint32(5, 100);
+    const p_t2 = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .precise, &fc_opt100);
+    try std.testing.expectEqual(@as(u32, 115), try RunOne.exec(&ctx, p_t2, &out_buf, out_u32, tt));
+
+    // T3-T5 require the precompiled `.metallib` fixture built via `qs-aot --test-unit`.
+    try std.testing.expect(fc_probe_metallib.precompile_enabled);
+    try std.testing.expectEqual(@as(usize, 1), fc_probe_metallib.entries.len);
+    const probe_entry = fc_probe_metallib.entries[0];
+    try std.testing.expect(std.mem.startsWith(u8, probe_entry.metallib, "MTLB"));
+
+    // T3 (P08): `.metallib` function with ONLY optional constants (`fc_opt_k`), called with NO values
+    // (must specialize with empty values, never abort), AND specialized with `fc_add = 100`.
+    var p_t3_empty = try ctx.dev.compileKernel(.metallib, probe_entry.metallib, "fc_opt_k", .fast);
+    defer p_t3_empty.deinit();
+    try std.testing.expectEqual(@as(u32, 15), try RunOne.exec(&ctx, p_t3_empty, &out_buf, out_u32, tt));
+
+    var p_t3_val = try ctx.dev.compileKernelFc(.metallib, probe_entry.metallib, "fc_opt_k", .fast, &fc_opt100);
+    defer p_t3_val.deinit();
+    try std.testing.expectEqual(@as(u32, 115), try RunOne.exec(&ctx, p_t3_val, &out_buf, out_u32, tt));
+
+    // `.metallib` with `.precise` or `.mlx_safe` stays refused even through `compileKernelFc`.
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.dev.compileKernelFc(.metallib, probe_entry.metallib, "fc_opt_k", .precise, &fc_opt100),
+    );
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.dev.compileKernelFc(.metallib, probe_entry.metallib, "fc_opt_k", .mlx_safe, &fc_opt100),
+    );
+
+    // T4 (P08): `.metallib` function with a required constant (`fc_u_k`), called with NO values:
+    // refused cleanly with `PipelineCompileFailed` naming `fc_mul` (never aborts).
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.dev.compileKernel(.metallib, probe_entry.metallib, "fc_u_k", .fast),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, ctx.dev.vt.lastError(), "fc_mul") != null);
+
+    // T5 (P07): Precompiled library registered for `(fc_probe_msl, .fast)`; request a function name
+    // that exists in NEITHER library -> `qs_library_is_precompiled` MUST stay 1 (cache not replaced).
+    try std.testing.expectEqual(@as(c_int, 0), qs.backend.metal.c.qs_library_register_precompiled(
+        &probe_entry.source_sha256,
+        probe_entry.lang_ver,
+        probe_entry.math_mode,
+        probe_entry.metallib.ptr,
+        probe_entry.metallib.len,
+    ));
+    const p_pre = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .fast);
+    try std.testing.expectEqual(@as(u32, 15), try RunOne.exec(&ctx, p_pre, &out_buf, out_u32, tt));
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+        ctx.dev.raw,
+        fc_probe_msl.ptr,
+        fc_probe_msl.len,
+        ctx.dev.info.api_version,
+        @intFromEnum(qs.MathMode.fast),
+    ));
+
+    try std.testing.expectError(
+        qs.Error.PipelineCompileFailed,
+        ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fc_probe_msl, "fc_nonexistent_in_either_lib", .fast),
+    );
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
+        ctx.dev.raw,
+        fc_probe_msl.ptr,
+        fc_probe_msl.len,
+        ctx.dev.info.api_version,
+        @intFromEnum(qs.MathMode.fast),
+    ));
+}

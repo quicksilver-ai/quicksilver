@@ -8,15 +8,13 @@ const version = @import("version.zig");
 
 const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.cuda.vtable, version.VERSION);
 
-pub export fn qs_backend_plugin_init(
-    out_vt_opt: ?*?*const reg.QsBackendVTable,
+pub export fn qs_backend_plugin_init_v3(
+    out_vt_opt: ?*reg.QsBackendVTable,
+    out_cap: u32,
+    out_written_opt: ?*u32,
     out_abi_version_opt: ?*u32,
 ) callconv(.c) c_int {
-    const out_vt = out_vt_opt orelse return -1;
-    const out_abi_version = out_abi_version_opt orelse return -1;
-    out_vt.* = &c_vtable;
-    out_abi_version.* = reg.QS_BACKEND_ABI_VERSION;
-    return 0;
+    return reg.copyOutPluginInit(&c_vtable, out_vt_opt, out_cap, out_written_opt, out_abi_version_opt);
 }
 
 /// Borrowed NUL-terminated NVRTC source, valid until plugin unload.

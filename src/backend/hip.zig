@@ -44,10 +44,10 @@ fn unimplWrap(_: *anyopaque, _: *anyopaque, _: usize) Error!*anyopaque {
 fn nullRetain(_: *anyopaque) ?*anyopaque {
     return null;
 }
-fn unimplCopyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {
+fn unimplCopyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {
     return Error.UnsupportedOperation;
 }
-fn unimplCopyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {
+fn unimplCopyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {
     return Error.UnsupportedOperation;
 }
 fn unimplCompile(_: *anyopaque, lang: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: MathMode) Error!hal.CompiledKernel {
@@ -108,6 +108,7 @@ pub const vtable: hal.VTable = .{
     .copyH2D = unimplCopyH2D,
     .copyD2H = unimplCopyD2H,
     .kernelCompile = unimplCompile,
+    .kernelCompileFc = null,
     .kernelRelease = noopRelease,
     .eventCreate = unimplEvent,
     .eventRelease = noopRelease,

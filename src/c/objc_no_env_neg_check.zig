@@ -247,5 +247,46 @@ pub fn main(init: std.process.Init) !void {
         "poisoned",
     );
 
+    // Negative fixtures (fc-specialize): poisoning Metal function lookup and pipeline creation
+    // after `qs_specialize` / `qs_make_pipeline` in `qs_metal.m` must fail compilation with
+    // clang's `poisoned` diagnostic.
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "bad_fc_new_function_poison",
+        \\#import <Foundation/Foundation.h>
+        \\#import <Metal/Metal.h>
+        \\#pragma GCC poison newFunctionWithName newFunctionWithDescriptor newComputePipelineStateWithDescriptor newComputePipelineStateWithFunction
+        \\id<MTLFunction> qs_fc_bad_fn(id<MTLLibrary> lib, NSString* name) {
+        \\    return [lib newFunctionWithName:name];
+        \\}
+        \\
+    ,
+        "poisoned",
+    );
+
+    try runFixture(
+        allocator,
+        init.io,
+        zig_exe,
+        include_dir,
+        objc_flags,
+        work_dir,
+        "bad_fc_new_pipeline_poison",
+        \\#import <Foundation/Foundation.h>
+        \\#import <Metal/Metal.h>
+        \\#pragma GCC poison newFunctionWithName newFunctionWithDescriptor newComputePipelineStateWithDescriptor newComputePipelineStateWithFunction
+        \\id<MTLComputePipelineState> qs_fc_bad_pso(id<MTLDevice> dev, MTLComputePipelineDescriptor* desc, NSError** err) {
+        \\    return [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:err];
+        \\}
+        \\
+    ,
+        "poisoned",
+    );
+
     try cwd.writeFile(init.io, .{ .sub_path = stamp_out, .data = "ok\n" });
 }

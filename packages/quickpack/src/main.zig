@@ -82,10 +82,10 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\# entrypoints:
     \\#   default:
     \\#     library: zig-out/lib/libmybackend.dylib
-    \\#     symbol: qs_backend_plugin_init
+    \\#     symbol: qs_backend_plugin_init_v3
     \\#   metal:
     \\#     library: zig-out/lib/libmybackend.dylib
-    \\#     symbol: qs_backend_plugin_init
+    \\#     symbol: qs_backend_plugin_init_v3
     \\#     build: zig build -Doptimize=ReleaseFast
     \\
 ;

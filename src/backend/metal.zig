@@ -88,6 +88,8 @@ const c_impl = struct {
         math_mode: c_int,
         jit_math_mode: u32,
         macro_mask: u32,
+        constants: ?[*]const hal.FnConstant,
+        n_constants: u32,
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
     ) ?*anyopaque;
@@ -96,6 +98,8 @@ const c_impl = struct {
         metallib_bytes: [*]const u8,
         metallib_len: usize,
         fn_name: [*:0]const u8,
+        constants: ?[*]const hal.FnConstant,
+        n_constants: u32,
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
     ) ?*anyopaque;
@@ -226,23 +230,9 @@ pub fn precompiledMetallibBytes(name: []const u8) ?[]const u8 {
 }
 
 /// Pure derivation of Metal `DeviceInfo` from a single `qd_observe.QdObservation` via `capability.zig`.
-fn deviceInfoFromObservation(obs: qd_observe.QdObservation) hal.DeviceInfo {
-    var info: hal.DeviceInfo = .{
-        .backend = .metal,
-        .max_buffer_bytes = obs.max_buffer_length,
-        .recommended_working_set_bytes = obs.recommended_working_set_size,
-        .shared_mem_per_block_bytes = obs.max_threadgroup_memory_length,
-        .max_threads_per_block = obs.max_threads_per_threadgroup,
-        .warp_size = 32,
-        .api_version = capability.metalLanguageVersion(obs),
-        .has_unified_memory = obs.has_unified_memory != 0,
-        .matrix_accel = if (capability.naxEligible(obs)) .apple_nax else .apple_simdgroup,
-    };
-    const span = obs.nameSlice();
-    const n = @min(span.len, info.name_buf.len);
-    @memcpy(info.name_buf[0..n], span[0..n]);
-    info.name_len = n;
-    return info;
+/// Delegates to `hal.DeviceInfo.fromMetalObservation` (single owner shared with `registry.zig`).
+pub fn deviceInfoFromObservation(obs: qd_observe.QdObservation) hal.DeviceInfo {
+    return hal.DeviceInfo.fromMetalObservation(obs);
 }
 
 fn resolveMetalLangVer(dev: *anyopaque) Error!u32 {
@@ -252,14 +242,6 @@ fn resolveMetalLangVer(dev: *anyopaque) Error!u32 {
     const lang_ver = capability.metalLanguageVersion(obs);
     g_metal_lang_ver.store(lang_ver, .release);
     return lang_ver;
-}
-
-/// Test-only access to pure Metal `DeviceInfo` derivation from `QdObservation` (single-observer parity test).
-pub fn deviceInfoFromObservationForTest(obs: qd_observe.QdObservation) hal.DeviceInfo {
-    comptime {
-        if (!builtin.is_test) @compileError("deviceInfoFromObservationForTest is test-only");
-    }
-    return deviceInfoFromObservation(obs);
 }
 
 fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
@@ -277,7 +259,8 @@ fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*a
         return Error.InvalidEnvValue;
     }
     const info = deviceInfoFromObservation(obs);
-    g_metal_lang_ver.store(info.api_version, .release);
+    const effective_lang_ver = if (cfg.metal_language_version != 0) cfg.metal_language_version else info.api_version;
+    g_metal_lang_ver.store(effective_lang_ver, .release);
     out_info.* = info;
     return raw;
 }
@@ -477,19 +460,23 @@ fn bufferRelease(buf: *anyopaque) void {
     c_impl.qs_buffer_release(buf);
 }
 
-fn copyH2D(_: *anyopaque, dst_buf: *anyopaque, dst_off: usize, src: []const u8) Error!void {
-    const contents = c_impl.qs_buffer_contents(dst_buf) orelse return Error.BufferAllocFailed;
-    const total_len = c_impl.qs_buffer_length(dst_buf);
-    if (dst_off > total_len or src.len > total_len - dst_off) return Error.InvalidShape;
-    const dst_ptr: [*]u8 = @ptrCast(contents);
+fn copyH2D(_: *anyopaque, _: *anyopaque, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usize, src: []const u8) Error!void {
+    if (src.len == 0) {
+        if (dst_off > dst_len) return Error.InvalidShape;
+        return;
+    }
+    const dst_ptr = dst_host_ptr orelse return Error.BufferAllocFailed;
+    if (dst_off > dst_len or src.len > dst_len - dst_off) return Error.InvalidShape;
     @memcpy(dst_ptr[dst_off .. dst_off + src.len], src);
 }
 
-fn copyD2H(_: *anyopaque, dst: []u8, src_buf: *anyopaque, src_off: usize) Error!void {
-    const contents = c_impl.qs_buffer_contents(src_buf) orelse return Error.BufferAllocFailed;
-    const total_len = c_impl.qs_buffer_length(src_buf);
-    if (src_off > total_len or dst.len > total_len - src_off) return Error.InvalidShape;
-    const src_ptr: [*]const u8 = @ptrCast(contents);
+fn copyD2H(_: *anyopaque, dst: []u8, _: *anyopaque, src_host_ptr: ?[*]const u8, src_len: usize, src_off: usize) Error!void {
+    if (dst.len == 0) {
+        if (src_off > src_len) return Error.InvalidShape;
+        return;
+    }
+    const src_ptr = src_host_ptr orelse return Error.BufferAllocFailed;
+    if (src_off > src_len or dst.len > src_len - src_off) return Error.InvalidShape;
     @memcpy(dst, src_ptr[src_off .. src_off + dst.len]);
 }
 
@@ -519,39 +506,74 @@ fn checkPrecompiledHitOrMiss(
     return true;
 }
 
-fn kernelCompile(
+fn compileMslWith(
+    comptime compile_fn: anytype,
+    dev: *anyopaque,
+    source: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: MathMode,
+    constants: []const hal.FnConstant,
+    out_max_tg: *u32,
+    out_simd_w: *u32,
+) Error!?*anyopaque {
+    registerPrecompiledLibraries();
+    const lang_ver = try resolveMetalLangVer(dev);
+    const mu_mode: metal_units.MathMode = switch (math_mode) {
+        .fast => .fast,
+        .precise => .precise,
+        .relaxed => .relaxed,
+        .mlx_safe => .mlx_safe,
+    };
+    const co = metal_units.compileOptions(mu_mode, .metal3_2);
+    const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
+    return compile_fn(
+        dev,
+        source.ptr,
+        source.len,
+        fn_name_z.ptr,
+        lang_ver,
+        @intFromEnum(math_mode),
+        @intFromEnum(co.jit_math_mode),
+        co.macro_mask,
+        cs_ptr,
+        @intCast(constants.len),
+        out_max_tg,
+        out_simd_w,
+    );
+}
+
+fn compileWithConstants(
     dev: *anyopaque,
     lang: hal.KernelLanguage,
     source: []const u8,
     fn_name_z: [:0]const u8,
     math_mode: MathMode,
+    fc: *const hal.FnConstants,
 ) Error!hal.CompiledKernel {
+    const constants = fc.slice();
+    const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
     var max_tg: u32 = 0;
     var simd_w: u32 = 0;
     const pso = switch (lang) {
         .msl => blk: {
-            registerPrecompiledLibraries();
-            const lang_ver = try resolveMetalLangVer(dev);
-            const mu_mode: metal_units.MathMode = switch (math_mode) {
-                .fast => .fast,
-                .precise => .precise,
-                .relaxed => .relaxed,
-                .mlx_safe => .mlx_safe,
-            };
-            const co = metal_units.compileOptions(mu_mode, .metal3_2);
-            const compiled = c_impl.qs_pipeline_compile(
+            const compiled = try compileMslWith(
+                c_impl.qs_pipeline_compile,
                 dev,
-                source.ptr,
-                source.len,
-                fn_name_z.ptr,
-                lang_ver,
-                @intFromEnum(math_mode),
-                @intFromEnum(co.jit_math_mode),
-                co.macro_mask,
+                source,
+                fn_name_z,
+                math_mode,
+                constants,
                 &max_tg,
                 &simd_w,
             );
             if (compiled != null and comptime precompiled_metallibs.precompile_enabled) {
+                const lang_ver = try resolveMetalLangVer(dev);
+                const mu_mode: metal_units.MathMode = switch (math_mode) {
+                    .fast => .fast,
+                    .precise => .precise,
+                    .relaxed => .relaxed,
+                    .mlx_safe => .mlx_safe,
+                };
                 const hit = c_impl.qs_library_is_precompiled(dev, source.ptr, source.len, lang_ver, @intFromEnum(math_mode)) == 1;
                 _ = checkPrecompiledHitOrMiss(true, source, mu_mode, hit, fn_name_z, comptime builtin.mode == .debug);
             }
@@ -564,6 +586,8 @@ fn kernelCompile(
                 source.ptr,
                 source.len,
                 fn_name_z.ptr,
+                cs_ptr,
+                @intCast(constants.len),
                 &max_tg,
                 &simd_w,
             );
@@ -577,6 +601,27 @@ fn kernelCompile(
         .warp_size = simd_w,
         .static_tg_memory_bytes = static_tg_bytes,
     };
+}
+
+fn kernelCompile(
+    dev: *anyopaque,
+    lang: hal.KernelLanguage,
+    source: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: MathMode,
+) Error!hal.CompiledKernel {
+    return compileWithConstants(dev, lang, source, fn_name_z, math_mode, &.none);
+}
+
+fn kernelCompileFc(
+    dev: *anyopaque,
+    lang: hal.KernelLanguage,
+    source: []const u8,
+    fn_name_z: [:0]const u8,
+    math_mode: MathMode,
+    fc: *const hal.FnConstants,
+) Error!hal.CompiledKernel {
+    return compileWithConstants(dev, lang, source, fn_name_z, math_mode, fc);
 }
 
 fn kernelRelease(kernel: *anyopaque) void {
@@ -853,6 +898,7 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .copyH2D = copyH2D,
     .copyD2H = copyD2H,
     .kernelCompile = kernelCompile,
+    .kernelCompileFc = kernelCompileFc,
     .kernelRelease = kernelRelease,
     .eventCreate = eventCreate,
     .eventRelease = eventRelease,
@@ -898,10 +944,10 @@ fn stubWrap(_: *anyopaque, _: *anyopaque, _: usize) Error!*anyopaque {
 fn stubRetain(_: *anyopaque) ?*anyopaque {
     return null;
 }
-fn stubCopyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {
+fn stubCopyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {
     return Error.UnsupportedOperation;
 }
-fn stubCopyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {
+fn stubCopyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {
     return Error.UnsupportedOperation;
 }
 fn stubCompile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: MathMode) Error!hal.CompiledKernel {
@@ -960,6 +1006,7 @@ const stub_vtable: hal.VTable = .{
     .copyH2D = stubCopyH2D,
     .copyD2H = stubCopyD2H,
     .kernelCompile = stubCompile,
+    .kernelCompileFc = null,
     .kernelRelease = stubRelease,
     .eventCreate = stubEvent,
     .eventRelease = stubRelease,
@@ -996,7 +1043,7 @@ const PERMANENT_PUB_DECLS = [_][]const u8{
     "comptimeAssertSameLayout",
     "c",
     "precompiledMetallibBytes",
-    "deviceInfoFromObservationForTest",
+    "deviceInfoFromObservation",
     "latchEagerV2ForTest",
     "ResidencyStats",
     "setResidencyRefreshMsOverrideForTest",
@@ -1046,8 +1093,11 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
     var obs_m5_261: qd_observe.QdObservation = .{
         .max_buffer_length = 64 * 1024 * 1024 * 1024,
         .recommended_working_set_size = 96 * 1024 * 1024 * 1024,
+        .memory_size_bytes = 128 * 1024 * 1024 * 1024,
         .max_threadgroup_memory_length = 32768,
         .max_threads_per_threadgroup = 1024,
+        .iogpu_resource_limit = 0,
+        .gpu_cores = 40,
         .os_major = 26,
         .os_minor = 1,
         .os_patch = 0,
@@ -1068,6 +1118,10 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
     const info_261 = deviceInfoFromObservation(obs_m5_261);
     try std.testing.expectEqual(hal.BackendKind.metal, info_261.backend);
     try std.testing.expectEqualStrings("Apple M5 Max", info_261.name());
+    try std.testing.expectEqualStrings("applegpu_g17s", info_261.archName());
+    try std.testing.expectEqual(@as(u64, 128 * 1024 * 1024 * 1024), info_261.memory_size_bytes);
+    try std.testing.expectEqual(@as(u32, 499_000), info_261.resource_limit);
+    try std.testing.expectEqual(@as(u32, 40), info_261.gpu_core_count);
     try std.testing.expectEqual(@as(u32, 4 << 16), info_261.api_version);
     try std.testing.expectEqual(hal.MatrixAccel.apple_simdgroup, info_261.matrix_accel);
     try std.testing.expect(!info_261.supportsNax());
@@ -1075,8 +1129,10 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
     var obs_m5_262 = obs_m5_261;
     obs_m5_262.os_minor = 2;
     obs_m5_262.os_at_least_macos_26_2 = 1;
+    obs_m5_262.iogpu_resource_limit = 888_000;
     const info_262 = deviceInfoFromObservation(obs_m5_262);
     try std.testing.expectEqual(@as(u32, 4 << 16), info_262.api_version);
+    try std.testing.expectEqual(@as(u32, 888_000), info_262.resource_limit);
     try std.testing.expectEqual(hal.MatrixAccel.apple_nax, info_262.matrix_accel);
     try std.testing.expect(info_262.supportsNax());
 
@@ -1087,4 +1143,91 @@ test "metal.deviceInfoFromObservation: shares QdObservation and capability.zig r
     const info_m4 = deviceInfoFromObservation(obs_m4_262);
     try std.testing.expectEqual(hal.MatrixAccel.apple_simdgroup, info_m4.matrix_accel);
     try std.testing.expect(!info_m4.supportsNax());
+}
+
+test "metal.compileMslWith: forwards latched metal language version to C compile entry point" {
+    const Spy = struct {
+        var captured_lang_ver: u32 = 0;
+        var captured_math_mode: c_int = -1;
+        var dummy_pso: u8 = 0;
+
+        fn compile(
+            _: ?*anyopaque,
+            _: [*]const u8,
+            _: usize,
+            _: [*:0]const u8,
+            lang_ver: u32,
+            math_mode: c_int,
+            _: u32,
+            _: u32,
+            _: ?[*]const hal.FnConstant,
+            _: u32,
+            out_max_tg: ?*u32,
+            out_simd_w: ?*u32,
+        ) ?*anyopaque {
+            captured_lang_ver = lang_ver;
+            captured_math_mode = math_mode;
+            if (out_max_tg) |p| p.* = 1024;
+            if (out_simd_w) |p| p.* = 32;
+            return @ptrCast(&dummy_pso);
+        }
+    };
+
+    const prev_lang_ver = g_metal_lang_ver.swap((4 << 16) | 1, .acq_rel);
+    defer g_metal_lang_ver.store(prev_lang_ver, .release);
+
+    var dummy_dev: u8 = 0;
+    var max_tg: u32 = 0;
+    var simd_w: u32 = 0;
+    const pso = try compileMslWith(
+        Spy.compile,
+        @ptrCast(&dummy_dev),
+        "kernel void noop() {}",
+        "noop",
+        .precise,
+        &.{},
+        &max_tg,
+        &simd_w,
+    );
+    try std.testing.expect(pso != null);
+    try std.testing.expectEqual(@as(u32, (4 << 16) | 1), Spy.captured_lang_ver);
+    try std.testing.expectEqual(@as(c_int, @intFromEnum(MathMode.precise)), Spy.captured_math_mode);
+    try std.testing.expectEqual(@as(u32, 1024), max_tg);
+    try std.testing.expectEqual(@as(u32, 32), simd_w);
+
+    // Also verify a distinct non-4.0 version (Metal 3.2) propagates identically.
+    g_metal_lang_ver.store((3 << 16) | 2, .release);
+    _ = try compileMslWith(
+        Spy.compile,
+        @ptrCast(&dummy_dev),
+        "kernel void noop() {}",
+        "noop",
+        .fast,
+        &.{},
+        &max_tg,
+        &simd_w,
+    );
+    try std.testing.expectEqual(@as(u32, (3 << 16) | 2), Spy.captured_lang_ver);
+}
+
+test "metal.copyH2D and copyD2H: reuse host_ptr and dst_len with zero qs_buffer_contents calls" {
+    var backing: [64]u8 align(16) = @splat(0);
+    // Sentinel non-Metal pointers prove `copyH2D`/`copyD2H` never invoke `qs_buffer_contents`
+    // or `qs_buffer_length` on the buffer handle (which would immediately fault on 0xdead2000).
+    const fake_stream: *anyopaque = @ptrFromInt(0xdead_1000);
+    const fake_buf: *anyopaque = @ptrFromInt(0xdead_2000);
+    const payload = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+
+    try copyH2D(fake_stream, fake_buf, &backing, backing.len, 8, &payload);
+    try std.testing.expectEqualSlices(u8, &payload, backing[8..16]);
+
+    var readback: [8]u8 = @splat(0);
+    try copyD2H(fake_stream, &readback, fake_buf, &backing, backing.len, 8);
+    try std.testing.expectEqualSlices(u8, &payload, &readback);
+
+    // Out-of-bounds offset/length and null host_ptr fail closed.
+    try std.testing.expectError(Error.InvalidShape, copyH2D(fake_stream, fake_buf, &backing, backing.len, 60, &payload));
+    try std.testing.expectError(Error.InvalidShape, copyD2H(fake_stream, &readback, fake_buf, &backing, backing.len, 60));
+    try std.testing.expectError(Error.BufferAllocFailed, copyH2D(fake_stream, fake_buf, null, backing.len, 0, &payload));
+    try std.testing.expectError(Error.BufferAllocFailed, copyD2H(fake_stream, &readback, fake_buf, null, backing.len, 0));
 }

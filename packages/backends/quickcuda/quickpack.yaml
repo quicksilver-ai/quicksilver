@@ -12,11 +12,11 @@ toolchain:
 entrypoints:
   default:
     library: zig-out/lib/libquickcuda.so
-    symbol: qs_backend_plugin_init
+    symbol: qs_backend_plugin_init_v3
     build: zig build quickcuda -Doptimize=ReleaseFast
   cuda:
     library: zig-out/lib/libquickcuda.so
-    symbol: qs_backend_plugin_init
+    symbol: qs_backend_plugin_init_v3
     build: zig build quickcuda -Doptimize=ReleaseFast
     target: nvidia-cuda
 

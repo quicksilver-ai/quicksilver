@@ -9,7 +9,7 @@ See the [Qwen4 port](docs/QWEN4-PORT.md) for the architecture diagram, execution
 ## Core Runtime and MLX-Compatible ABI
 
 - **`quicksilver`** (`src/root.zig`, `libquicksilver`):
-  - **Multi-Backend Hardware Abstraction Layer (HAL, `src/backend/`)**: Portable `QsBackendVTable` (`QS_BACKEND_ABI_VERSION = 2`) with dynamic discovery of backend plugins. See [backend plugins](docs/ARCHITECTURE.md#backend-plugins).
+  - **Multi-Backend Hardware Abstraction Layer (HAL, `src/backend/`)**: Portable `QsBackendVTable` (`QS_BACKEND_ABI_VERSION = 3`) with dynamic discovery of backend plugins. See [backend plugins](docs/ARCHITECTURE.md#backend-plugins).
   - **Zero-Overhead Execution**: `SlabPool`, 256-byte-aligned `Arena`, 16 KB zero-copy `WrapCache`, `Encoder`, `ReplayGraph`, `custom_kernel` (`KernelDesc`/`GeneratedKernel`), `KernelBundle`, and zero-copy `mmap` Safetensors loaders (`SafetensorsFile`, `ShardedSafetensors`).
   - **High-Level Ops**: 36 tensor ops (`src/ops.zig`) plus 8 fused LLM primitives (`src/ext/llm.zig`: `rmsNormResidual`, `fusedGateUp`, `ropePagedKvAppend`, `pagedGqaAttention`, `moeRouteTopK`, `greedyArgmax`, `gdnStep`, `quantLinear`).
   - **MLX-Compatible ABI**:

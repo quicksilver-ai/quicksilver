@@ -302,7 +302,7 @@ test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and
     try std.testing.expect(std.mem.indexOf(u8, d_metal_def.build_cmd.?, "zig build quickmetal -Doptimize=ReleaseFast") != null);
     const ep_metal = d_metal_def.resolveEntrypoint("metal").?;
     try std.testing.expectEqualStrings("zig-out/lib/libquickmetal.dylib", ep_metal.library);
-    try std.testing.expectEqualStrings("qs_backend_plugin_init", ep_metal.symbol.?);
+    try std.testing.expectEqualStrings("qs_backend_plugin_init_v3", ep_metal.symbol.?);
     try std.testing.expectEqual(manifest.metal_backend_files.len, d_metal_def.files.items.len);
     for (d_metal_def.files.items) |f| {
         try std.testing.expect(!std.mem.eql(u8, f, "packages/quickpack"));
@@ -408,7 +408,7 @@ test "quickpack.manifest: path traversal, git argument-injection, endpoint, and 
     try std.testing.expect(!manifest.isSafeEndpointName(""));
 
     // C symbol identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
-    try std.testing.expect(manifest.isSafeCIdent("qs_backend_plugin_init"));
+    try std.testing.expect(manifest.isSafeCIdent("qs_backend_plugin_init_v3"));
     try std.testing.expect(manifest.isSafeCIdent("_qs_init_rdna4"));
     try std.testing.expect(!manifest.isSafeCIdent(""));
     try std.testing.expect(!manifest.isSafeCIdent("0init"));
@@ -8145,7 +8145,7 @@ test "#775: backend:* shorthands refuse non-backend kinds and allow YAML files/e
             \\    entrypoints:
             \\      metal:
             \\        library: zig-out/lib/custom_metal.dylib
-            \\        symbol: qs_backend_plugin_init
+            \\        symbol: qs_backend_plugin_init_v3
             \\
         );
         defer m.deinit();
@@ -8171,7 +8171,7 @@ test "#775: backend:* shorthands refuse non-backend kinds and allow YAML files/e
             \\    endpoint_overrides:
             \\      metal:
             \\        library: zig-out/lib/override_metal.dylib
-            \\        symbol: qs_backend_plugin_init
+            \\        symbol: qs_backend_plugin_init_v3
             \\
         );
         defer m_eo.deinit();
@@ -8191,11 +8191,11 @@ test "#775: backend:* shorthands refuse non-backend kinds and allow YAML files/e
         \\    entrypoints:
         \\      metal:
         \\        library: zig-out/lib/a.dylib
-        \\        symbol: qs_backend_plugin_init
+        \\        symbol: qs_backend_plugin_init_v3
         \\    endpoint_overrides:
         \\      metal:
         \\        library: zig-out/lib/b.dylib
-        \\        symbol: qs_backend_plugin_init
+        \\        symbol: qs_backend_plugin_init_v3
         \\
     ));
 }
