@@ -146,6 +146,7 @@ test "gpu: negative refuses bool and bitwise_invert refuses floats, as stock's o
     defer _ = m.mlx_array_free(out);
     try expectQuantRefused(&err_buf, m.mlx_negative, .{ &out, b, s });
     try expectQuantRefused(&err_buf, m.mlx_bitwise_invert, .{ &out, f, s });
+    try expectQuantRefused(&err_buf, m.mlx_bitwise_or, .{ &out, f, f, s });
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_bitwise_invert(&out, b, s));
     try std.testing.expectEqual(m.mlx_dtype.bool_, m.mlx_array_dtype(out));
 }

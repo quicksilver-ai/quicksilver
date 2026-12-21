@@ -66,6 +66,8 @@ FORMS = {
     'unary': (1, ANY, None), 'binary': (2, ANY, None), 'flag': (1, ANY, None),
     'unary_hashed': (1, ANY, None), 'binary_hashed': (2, ANY, None),
     'unary_special': (1, (1, 1), None), 'binary_special': (2, (1, 1), None),
+    'zeros_like': (1, ANY, None), 'zeros_like_dtype': (1, ANY, 'dtype'),
+    'linspace': (0, (1, 1), (0, 1, 2, 3, 4)), 'thread_local_stream': (1, ANY, None),
     'axis': (1, (2, 6), None), 'axis_keepdims': (1, (2, 6), None),
     'device': (0, (0, 0), None), 'nax': (0, (0, 0), None), 'limits': (0, (0, 0), None),
     'error_handler': (1, ANY, None), 'compile_closure': (1, ANY, None), 'custom_kernel': (0, (1, 1), None),

@@ -457,6 +457,30 @@ static mlx_array in_special(const row *r,int k) {
     free(data);
     return a;
 }
+X_FORM(f_zeros_like,mlx_zeros_like(&y,x,s))
+X_FORM(f_zeros_like_dtype,mlx_zeros_like_dtype(&y,x,(mlx_dtype)r->param,s))
+// Case 2 is the mel-filter call in mlx_audio dsp.py.
+static void f_linspace(const row *r) {
+    static const double cases[][3]={{0,1,1},{-3.5,7.25,0},{0,8000,1},{2.5,-1,1},{1e-3,0.1,0}};
+    const double *c=cases[r->param];
+    note_input(r,r->dt);
+    if(r->param==0) RUN(mlx_linspace(&y,c[0],c[1],r->dims[0],r->dt,s));
+    else RUN(mlx_linspace_endpoint(&y,c[0],c[1],r->dims[0],c[2]!=0,r->dt,s));
+}
+static void f_thread_local_stream(const row *r) {
+    mlx_device dev=mlx_device_new_type(MLX_GPU,0);
+    mlx_stream_thread_local tls=mlx_stream_thread_local_new(dev),copy=mlx_stream_thread_local_new(dev);
+    OK(mlx_stream_thread_local_set(&copy,tls));
+    mlx_stream ts=mlx_stream_new();
+    OK(mlx_stream_from_thread_local(&ts,copy));
+    mlx_array x=in(r,0);
+    RUN(mlx_add(&y,x,x,ts));
+    release(x);
+    OK(mlx_stream_free(ts));
+    OK(mlx_stream_thread_local_free(copy));
+    OK(mlx_stream_thread_local_free(tls));
+    OK(mlx_device_free(dev));
+}
 // Integer edges, both inputs in the row's dtype: element i pairs x = xs[i/10%8] with b = bs[i%10],
 // written as the dtype's low bits, so a row of 80 elements holds every pair once.
 static mlx_array make_edges(const row *r,bool second) {
