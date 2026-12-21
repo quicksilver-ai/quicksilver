@@ -34,8 +34,10 @@ pub const ROW_OUT_BYTES: usize = 4096;
 /// final row's 128-bit vector load cannot read past the end of the buffer.
 pub const LOGITS_VEC_ALIGN_ELEMS: usize = 4;
 
-/// Maximum vocabulary size guaranteed not to wrap the kernel's packed u16x2 histogram
-/// (`HIST[256][16]`: 16 lane-pairs x 65535 per u16 half-bin = 1,048,560).
+/// Conservative upper bound on vocabulary size guaranteed not to wrap the kernel's
+/// packed u16x2 histogram (`HIST[256][16]` = 32 u16 counters per bin, where each lane
+/// `(lane & 15, lane >= 16)` accumulates ~`V / 32` elements across the 32 waves -> hardware
+/// wrap limit is ~`32 * 65535`; `16 * 65535 = 1,048,560` keeps 2x headroom).
 pub const MAX_VOCAB_SIZE: u32 = 16 * 65535;
 
 /// 32-byte kernarg ABI for `k_qsa_samp_topk` (`kernels/gfx1151/qsa_samp_topk.s`).
@@ -74,6 +76,7 @@ pub const DispatchError = error{
     ZeroVocab,
     ZeroBatch,
     VocabExceedsHistogramLimit,
+    RowOffsetOverflow,
     UnpaddedLogitsBuffer,
     OutputTooSmall,
     OutOfMemory,
@@ -104,6 +107,15 @@ pub fn validateDispatch(
     if (V == 0) return DispatchError.ZeroVocab;
     if (B == 0) return DispatchError.ZeroBatch;
     if (V > MAX_VOCAB_SIZE) return DispatchError.VocabExceedsHistogramLimit;
+    // `qsa_samp_topk.s:125-131` computes both `row * V * 4` (`logits`) and `row * 4096` (`out_buf`)
+    // in 32-bit unsigned arithmetic before adding into the 64-bit base pointer; refuse any `(V, B)`
+    // whose last-row byte offset exceeds `u32` max.
+    const last_row: u64 = @as(u64, B) - 1;
+    const last_logits_byte_off: u64 = last_row * @as(u64, V) * @sizeOf(f32);
+    const last_out_byte_off: u64 = last_row * ROW_OUT_BYTES;
+    if (last_logits_byte_off > std.math.maxInt(u32) or last_out_byte_off > std.math.maxInt(u32)) {
+        return DispatchError.RowOffsetOverflow;
+    }
     if (logits_len < requiredLogitsElems(V, B)) return DispatchError.UnpaddedLogitsBuffer;
     const min_out = @as(usize, B) * TOPK;
     if (out_idx_len < min_out or out_val_len < min_out) return DispatchError.OutputTooSmall;
@@ -347,9 +359,21 @@ test "rdna_sampling: manifest, backends.tsv, asm_contracts.tsv, and PROVENANCE.t
         hsaco.ProvenanceError.OrphanProvenanceRow,
         hsaco.verifyProvenanceTsv(&.{}, &pins, PROVENANCE_MANIFEST),
     );
+    // Duplicate provenance row fails closed (kills `matched[bi]` guard mutant).
+    const dup_prov = try std.fmt.allocPrint(
+        a,
+        "{s}\nkernels/gfx1151/qsa_samp_topk.s\tROCm/plasm\t{s}\tarch/gfx1151/engines/qwen4ctx/qsa_samp_topk.s\tMIT\t64d9e74d18468b3190d9044f0b58e035af14a43e16762c6b450173137636d544\n",
+        .{ std.mem.trimEnd(u8, PROVENANCE_MANIFEST, "\r\n"), PIN_PLASM_PR104 },
+    );
+    defer a.free(dup_prov);
+    try std.testing.expectError(
+        hsaco.ProvenanceError.DuplicateProvenanceRow,
+        hsaco.verifyProvenanceTsv(&blobs, &pins, dup_prov),
+    );
 }
 
-test "rdna_sampling: validateDispatch refuses unpadded V%4!=0 buffers and bad shapes" {
+test "rdna_sampling: validateDispatch refuses unpadded V%4!=0 buffers, 32-bit row-offset overflow, and bad shapes" {
+    try std.testing.expectEqual(@as(u32, 1_048_560), MAX_VOCAB_SIZE);
     try std.testing.expectEqual(@as(usize, 516), requiredLogitsElems(513, 1));
     try std.testing.expectEqual(@as(usize, 513 + 516), requiredLogitsElems(513, 2));
     try std.testing.expectEqual(@as(usize, 1024), requiredLogitsElems(512, 2));
@@ -371,6 +395,33 @@ test "rdna_sampling: validateDispatch refuses unpadded V%4!=0 buffers and bad sh
     try std.testing.expectError(DispatchError.ZeroBatch, validateDispatch(512, 0, 512, TOPK, TOPK));
     try std.testing.expectError(DispatchError.VocabExceedsHistogramLimit, validateDispatch(MAX_VOCAB_SIZE + 1, 1, MAX_VOCAB_SIZE + 4, TOPK, TOPK));
     try std.testing.expectError(DispatchError.OutputTooSmall, validateDispatch(512, 1, 512, 511, TOPK));
+
+    // 32-bit row byte-offset overflow in `qsa_samp_topk.s:125-131`:
+    //   1) logits offset `(B - 1) * V * 4 >= 2^32` (V=MAX_VOCAB_SIZE, B=1100 -> 4.61 GiB)
+    try std.testing.expectError(
+        DispatchError.RowOffsetOverflow,
+        validateDispatch(MAX_VOCAB_SIZE, 1100, requiredLogitsElems(MAX_VOCAB_SIZE, 1100), 1100 * TOPK, 1100 * TOPK),
+    );
+    //   2) exact boundary: V=MAX_VOCAB_SIZE, B=1025 -> 1024 * 1_048_560 * 4 = 4,294,901,760 <= u32 max (valid);
+    //      B=1026 -> 1025 * 1_048_560 * 4 = 4,299,096,000 > u32 max (refused).
+    try std.testing.expectEqual(
+        @as(usize, TOPK),
+        try validateDispatch(MAX_VOCAB_SIZE, 1025, requiredLogitsElems(MAX_VOCAB_SIZE, 1025), 1025 * TOPK, 1025 * TOPK),
+    );
+    try std.testing.expectError(
+        DispatchError.RowOffsetOverflow,
+        validateDispatch(MAX_VOCAB_SIZE, 1026, requiredLogitsElems(MAX_VOCAB_SIZE, 1026), 1026 * TOPK, 1026 * TOPK),
+    );
+    //   3) out_buf offset `(B - 1) * 4096 >= 2^32` (V=1, B=1_048_577 -> 4 GiB).
+    const max_out_b: u32 = 1_048_576;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try validateDispatch(1, max_out_b, requiredLogitsElems(1, max_out_b), @as(usize, max_out_b) * TOPK, @as(usize, max_out_b) * TOPK),
+    );
+    try std.testing.expectError(
+        DispatchError.RowOffsetOverflow,
+        validateDispatch(1, max_out_b + 1, requiredLogitsElems(1, max_out_b + 1), @as(usize, max_out_b + 1) * TOPK, @as(usize, max_out_b + 1) * TOPK),
+    );
 }
 
 test "rdna_sampling: qsaSampTopkRef matches naive sort oracle across ties, +/-0, NaN, +/-inf, subnormals, and short rows" {
