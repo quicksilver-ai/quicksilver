@@ -1,4 +1,3 @@
-# Dated planning output of scripts/abi/scope.py (2026-12-15, plugin c6c09604-dirty, TurboNAX aa0091957f28c48d1923234ad29e6eeda053dca2). Not kept current. src/mlx_compat/exports.zig owns which names Quicksilver exports.
 symbol	action	sdk_direct	sdk_rejects_zero_mode	qwen_files	turbonax_files
 mlx_abs	protect-qwen	1	0	src/dflash2.zig,src/model.zig,src/mtp.zig,src/ple.zig	src/attention/lane_attn.zig,src/attention/nax_attention.zig,src/dit/int8_attn.zig,src/gather/gather.zig,src/qmm/lane_qmm.zig,src/qwen4/ple.zig
 mlx_add	protect-qwen	1	0	src/dflash2.zig,src/gdn.zig,src/hc.zig,src/hint8_moe.zig,src/load.zig,src/model.zig,src/mtp.zig,src/native_blocks.zig,src/ple.zig	src/attention/nax_attention.zig,src/attention/qsa.zig,src/dit/int8_attn.zig,src/dit/int8_attn_f64.zig,src/gather/gather.zig,src/hint4l/moe.zig,src/qmm/qmm_int8.zig,src/qwen4/hc.zig,src/qwen4/ple.zig,src/w8a8/hint8_moe_fused.zig

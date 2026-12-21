@@ -75,8 +75,8 @@ def action(name):
 if len(headers) != 676 or not native <= headers or not qwen or not turbo:
     raise SystemExit('Unexpected inventory inputs')
 plugin_rev = subprocess.check_output(['git', '-C', str(plugin), 'describe', '--always', '--dirty'], text=True).strip()
-print(f'# Dated planning output of scripts/abi/scope.py ({date.today()}, plugin {plugin_rev}, TurboNAX {pin}). '
-      'Not kept current. src/mlx_compat/exports.zig owns which names Quicksilver exports.')
+print(f'Dated planning output ({date.today()}, plugin {plugin_rev}, TurboNAX {pin}); record these in '
+      'docs/METAL-API.md. src/mlx_compat/exports.zig owns which names Quicksilver exports.', file=sys.stderr)
 print('symbol\taction\tsdk_direct\tsdk_rejects_zero_mode\tqwen_files\tturbonax_files')
 for name in sorted(headers):
     print(name, action(name), int(name in delegates), int(name in rejects),
