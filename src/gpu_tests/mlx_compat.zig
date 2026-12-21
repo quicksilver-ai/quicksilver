@@ -2270,20 +2270,40 @@ test "gpu: mlx_save_safetensors + mlx_map_string_to_string roundtrip, key sort, 
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&m_vals), payload[12..16]);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&z_vals), payload[16..40]);
 
-    // Verify zero-byte tensor refusal (matching stock MLX parity).
-    const z_sh = [_]c_int{ 0, 4 };
-    var z_arr = m.mlx_array_new();
-    defer _ = m.mlx_array_free(z_arr);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&z_arr, &z_sh, 2, .float32, m.gpuStream()));
-    const zmap = m.mlx_map_string_to_array_new();
-    defer _ = m.mlx_map_string_to_array_free(zmap);
-    try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(zmap, "empty", z_arr));
-    const zpath_z = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/empty.safetensors", .{&tmp.sub_path}, 0);
-    defer std.testing.allocator.free(zpath_z);
-    try std.testing.expectEqual(@as(c_int, -1), m.mlx_save_safetensors(zpath_z.ptr, zmap, mmap));
+    // Zero-byte tensors are written as empty spans, equal offsets and no bytes, as stock's
+    // safetensors.cpp does (its test_load.py round-trips (0,), (0,3), (3,0) and (2,0,4)), before
+    // and after a tensor with bytes.
     {
-        var ebuf: [128]u8 = undefined;
-        try std.testing.expectEqualStrings("mlx_save_safetensors: EmptyTensor", m.takeError(&ebuf) orelse "");
+        const zmap = m.mlx_map_string_to_array_new();
+        defer _ = m.mlx_map_string_to_array_free(zmap);
+        const shapes = [_][]const c_int{ &.{0}, &.{ 0, 3 }, &.{ 3, 0 }, &.{ 2, 0, 4 } };
+        const names = [_][:0]const u8{ "a", "b", "d", "e" };
+        for (shapes, names) |shp, name| {
+            var z = m.mlx_array_new();
+            defer _ = m.mlx_array_free(z);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&z, shp.ptr, shp.len, .float32, m.gpuStream()));
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(zmap, name, z));
+        }
+        const c_vals = [_]f32{ 1.5, -2.0 };
+        const c_arr = m.mlx_array_new_data(&c_vals, &[_]c_int{2}, 1, .float32);
+        defer _ = m.mlx_array_free(c_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_map_string_to_array_insert(zmap, "c", c_arr));
+        const zpath_z = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/empty.safetensors", .{&tmp.sub_path}, 0);
+        defer std.testing.allocator.free(zpath_z);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_save_safetensors(zpath_z.ptr, zmap, .{}));
+
+        const zraw = try tmp.dir.readFileAlloc(std.testing.io, "empty.safetensors", std.testing.allocator, .limited(1024 * 1024));
+        defer std.testing.allocator.free(zraw);
+        const zhdr_end: usize = @intCast(8 + std.mem.readInt(u64, zraw[0..8], .little));
+        const want_zhdr =
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}," ++
+            "\"b\":{\"dtype\":\"F32\",\"shape\":[0,3],\"data_offsets\":[0,0]}," ++
+            "\"c\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}," ++
+            "\"d\":{\"dtype\":\"F32\",\"shape\":[3,0],\"data_offsets\":[8,8]}," ++
+            "\"e\":{\"dtype\":\"F32\",\"shape\":[2,0,4],\"data_offsets\":[8,8]}}";
+        try std.testing.expectEqualStrings(want_zhdr, zraw[8..][0..want_zhdr.len]);
+        for (zraw[8 + want_zhdr.len .. zhdr_end]) |ch| try std.testing.expectEqual(@as(u8, 0x20), ch);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&c_vals), zraw[zhdr_end..]);
     }
 
     // Verify uninitialized empty-storage array (`mlx_array_new()`) refusal (`InvalidArray`,
