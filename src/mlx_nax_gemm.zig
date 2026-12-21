@@ -275,12 +275,13 @@ pub fn selectFusedTile(dev_class: DeviceClass, M: u32, N: u32, K: u32) FusedTile
     return fusedTileInfo(cfg);
 }
 
-/// Classify Apple Silicon SKU matching MLX `d.get_architecture().back()` (`'d'` vs `'s'/'c'` vs `'g'`).
+/// Classify Apple Silicon SKU via the single-owner `capability.skuTier` (`DeviceInfo.skuTier`).
 pub fn detectDeviceClassFromInfo(info: device.DeviceInfo) DeviceClass {
-    const nm = info.name();
-    if (std.mem.indexOf(u8, nm, "Ultra") != null) return .ultra;
-    if (std.mem.indexOf(u8, nm, "Max") != null or std.mem.indexOf(u8, nm, "Pro") != null) return .max_or_pro;
-    return .base;
+    return switch (info.skuTier()) {
+        .ultra => .ultra,
+        .max, .pro => .max_or_pro,
+        .base => .base,
+    };
 }
 
 pub fn detectDeviceClass(dev: Device) DeviceClass {

@@ -92,15 +92,11 @@ pub fn getPsoForTest(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8
 /// Matches upstream `scaled_dot_product_attention.cpp:1024,1041-1043`:
 /// NAX target threadgroups = 320 on Pro/Max/Ultra (`devc == 'c' || 's' || 'd'`),
 /// halved to 160 only on base GPUs (`devc == 'g' || devc == 'p'`).
-fn targetTgsForInfo(info: device.DeviceInfo) u32 {
-    const nm = info.name();
-    if (std.mem.indexOf(u8, nm, "Pro") != null or
-        std.mem.indexOf(u8, nm, "Max") != null or
-        std.mem.indexOf(u8, nm, "Ultra") != null)
-    {
-        return 320;
-    }
-    return 160;
+pub fn targetTgsForInfo(info: device.DeviceInfo) u32 {
+    return switch (info.skuTier()) {
+        .pro, .max, .ultra => 320,
+        .base => 160,
+    };
 }
 
 /// Returns true for head dimensions implemented by the exact MLX NAX full/split kernels.

@@ -6545,6 +6545,20 @@ pub const rows = [_]Row{
         },
     },
     .{
+        .id = "CAP-3",
+        .added_by = "nax-eligibility-pr3",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickdevice/src/capability.zig" },
+            .{ .path = "src/zigcheck/table.zig", .decl = "rows" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .strings_only_in_owners = &.{"Ultra"},
+        },
+    },
+    .{
         .id = "CAP-2",
         .added_by = "nax-eligibility-pr1",
         .scope = &.{ "src/", "packages/" },

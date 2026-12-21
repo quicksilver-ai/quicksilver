@@ -11320,41 +11320,45 @@ fn runUnfusedSdpaMlxBf16(
     return mlx_array_set(res, out_arr);
 }
 
-fn shouldUseMlxSdpa2Pass(dev_nm: []const u8, hq: u32, hkv: u32, sk: u32) bool {
-    const is_max_or_ultra = std.mem.indexOf(u8, dev_nm, "Ultra") != null or std.mem.indexOf(u8, dev_nm, "Max") != null;
+pub fn shouldUseMlxSdpa2Pass(info: root.DeviceInfo, hq: u32, hkv: u32, sk: u32) bool {
+    const sku = info.skuTier();
+    const is_max_or_ultra = sku == .ultra or sku == .max;
     return (is_max_or_ultra and sk >= 1024) or (hkv < hq and sk >= 4096);
 }
 
-fn mlxSdpa2PassBlocks(dev_nm: []const u8, gqa_factor: u32, sq: u32, sk: u32) u32 {
+pub fn mlxSdpa2PassBlocks(info: root.DeviceInfo, gqa_factor: u32, sq: u32, sk: u32) u32 {
     const n_simds: u32 = gqa_factor * sq;
-    if (std.mem.indexOf(u8, dev_nm, "Ultra") != null) {
-        var b_cnt: u32 = 128;
-        if (n_simds <= 2 and sk > 8192) {
-            b_cnt = 256;
-        } else if (n_simds >= 6) {
-            if (sk >= 16384 and sk < 65536) {
-                b_cnt = 512;
-            } else if (sk >= 65536) {
-                b_cnt = 1024;
-            }
-        }
-        return b_cnt;
-    } else if (std.mem.indexOf(u8, dev_nm, "Max") != null) {
-        var b_cnt: u32 = 64;
-        if (sk > 1024 and n_simds > 4) {
-            if (sk <= 8192) {
-                b_cnt = 128;
-            } else if (sk <= 32768) {
+    switch (info.skuTier()) {
+        .ultra => {
+            var b_cnt: u32 = 128;
+            if (n_simds <= 2 and sk > 8192) {
                 b_cnt = 256;
-            } else if (sk <= 65536) {
-                b_cnt = 512;
-            } else {
-                b_cnt = 1024;
+            } else if (n_simds >= 6) {
+                if (sk >= 16384 and sk < 65536) {
+                    b_cnt = 512;
+                } else if (sk >= 65536) {
+                    b_cnt = 1024;
+                }
             }
-        }
-        return b_cnt;
+            return b_cnt;
+        },
+        .max => {
+            var b_cnt: u32 = 64;
+            if (sk > 1024 and n_simds > 4) {
+                if (sk <= 8192) {
+                    b_cnt = 128;
+                } else if (sk <= 32768) {
+                    b_cnt = 256;
+                } else if (sk <= 65536) {
+                    b_cnt = 512;
+                } else {
+                    b_cnt = 1024;
+                }
+            }
+            return b_cnt;
+        },
+        .pro, .base => return if (n_simds >= 4) 64 else 32,
     }
-    return if (n_simds >= 4) 64 else 32;
 }
 
 pub fn mlx_fast_scaled_dot_product_attention(
@@ -11504,10 +11508,10 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
                 }
             };
             break :blk_fn encodeOpAlloc1(&.{ qb, kb, vb }, sdpa_spec, RunnerFullNax.run, .{ qb.tensor, kb.tensor, vb.tensor, scale, is_causal }) catch return -1;
-        } else if (mlx_order and SQ <= 8 and shouldUseMlxSdpa2Pass(rt.ctx.dev.info.name(), HQ, HKV, SK)) blk_2p: {
+        } else if (mlx_order and SQ <= 8 and shouldUseMlxSdpa2Pass(rt.ctx.dev.info, HQ, HKV, SK)) blk_2p: {
             // Match Stock MLX `scaled_dot_product_attention.cpp:833-870` exact block count
             // (Ultra='d', Max='s', Base/Pro=else) for 0-ULP parity and full 80-core occupancy!
-            const blocks = mlxSdpa2PassBlocks(rt.ctx.dev.info.name(), gqa_factor, SQ, SK);
+            const blocks = mlxSdpa2PassBlocks(rt.ctx.dev.info, gqa_factor, SQ, SK);
             const pm_dims = [_]i32{ @intCast(B * HQ), @intCast(SQ), @intCast(blocks) };
             const po_dims = [_]i32{ @intCast(B * HQ), @intCast(SQ), @intCast(blocks), @intCast(D) };
             const RunnerMlx2P = struct {
@@ -11639,9 +11643,9 @@ pub fn mlx_fast_scaled_dot_product_attention_window(
     // Match Stock MLX `scaled_dot_product_attention.cpp:1934-1936`: use 2-pass vector attention
     // for masked/sinks BF16 SDPA when `SQ <= 8` and `SK >= 1024` (Max/Ultra) or `HKV < HQ && SK >= 4096`.
     const rt_m = getRuntime() catch return -1;
-    const out: *ArrayBox = if (work_dt == .bfloat16 and use_mlx_masked and SQ <= 8 and shouldUseMlxSdpa2Pass(rt_m.ctx.dev.info.name(), HQ, HKV, SK)) blk_m2p: {
+    const out: *ArrayBox = if (work_dt == .bfloat16 and use_mlx_masked and SQ <= 8 and shouldUseMlxSdpa2Pass(rt_m.ctx.dev.info, HQ, HKV, SK)) blk_m2p: {
         const gqa_factor: u32 = HQ / HKV;
-        const blocks = mlxSdpa2PassBlocks(rt_m.ctx.dev.info.name(), gqa_factor, SQ, SK);
+        const blocks = mlxSdpa2PassBlocks(rt_m.ctx.dev.info, gqa_factor, SQ, SK);
         var params_2p = params;
         params_2p.n_splits = blocks;
         const pm_dims = [_]i32{ @intCast(B * HQ), @intCast(SQ), @intCast(blocks) };

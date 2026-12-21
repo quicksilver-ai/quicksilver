@@ -498,6 +498,11 @@ pub fn launchGemvH8PreRotatedServed(
 //   N <= 4096 -> bn=32, ks=4; else -> bn=64, ks=2 (bm=16 default).
 // Grid: (ceil(N/bn) * (bn/32)*ks*32, ceil(M/16), 1), TG: ((bn/32)*ks*32, 1, 1).
 
+/// Single NAX capability guard for all MPP `matmul2d` launches in `controls.zig` (#858 D3).
+fn requireNaxDevice(dev: qs.Device) qs.Error!void {
+    if (!dev.info.supportsNax()) return qs.Error.UnsupportedOperation;
+}
+
 pub fn launchGemvW8a16B256PreRotated(
     allocator: std.mem.Allocator,
     dev: qs.Device,
@@ -510,6 +515,7 @@ pub fn launchGemvW8a16B256PreRotated(
     m: i32,
     n: i32,
 ) !void {
+    try requireNaxDevice(dev);
     const bn: i32 = if (n <= 4096) 32 else 64;
     const ks: i32 = if (n <= 4096) 4 else 2;
     const bm: i32 = 16;
@@ -1661,6 +1667,7 @@ pub fn launchGemmI8Block(
     k: i32,
     variant: Lin04Variant,
 ) !void {
+    try requireNaxDevice(dev);
     const bm: i32 = if (variant == .b256f_128x64_swz3) 128 else 64;
     const bn: i32 = if (variant == .b256f_128x64_swz3) 64 else 128;
     const ntgs: i32 = @divTrunc(m + bm - 1, bm) * @divTrunc(n + bn - 1, bn);
@@ -1733,6 +1740,7 @@ pub fn launchGemmI8BlockSplitK2(
     n: i32,
     k: i32,
 ) !void {
+    try requireNaxDevice(dev);
     const ntgs: i32 = @divTrunc(m + 63, 64) * @divTrunc(n + 127, 128) * 2;
     const desc_s1: ck.KernelDesc = .{
         .name = "tnx_gemm_i8_b256f_splitk2_s1",
@@ -1815,6 +1823,7 @@ pub fn launchGemmI8NarrowB256F(
     n: i32,
     xs_blk_major: bool,
 ) !void {
+    try requireNaxDevice(dev);
     const bn: i32 = if (n <= 2048) 32 else 64;
     const tm: i32 = @divTrunc(m + 15, 16);
     const tn: i32 = @divExact(n, bn);
@@ -1881,6 +1890,7 @@ pub fn launchGemmI8BlockSwigluQuant(
     inter: i32,
     k: i32,
 ) !void {
+    try requireNaxDevice(dev);
     const ntgs: i32 = @divTrunc(m + 31, 32) * @divExact(inter, 256);
     const desc: ck.KernelDesc = .{
         .name = "tnx_gemm_i8_swiglu_fwht_quant",
@@ -2069,6 +2079,7 @@ pub fn launchDagLin02(
     xs_blk_major: bool,
 ) !void {
     try validateNaxKDim(k);
+    try requireNaxDevice(dev);
     const g = kg_nax_int8.graphs;
     const bn: u32 = if (n <= 2048) 32 else 64;
     const ntgs: u32 = ((m + 15) / 16) * (n / bn);
@@ -2150,6 +2161,7 @@ pub fn launchDagLin03(
     k: u32,
 ) !void {
     try validateNaxKDim(k);
+    try requireNaxDevice(dev);
     const g = kg_nax_int8.graphs;
     if (n <= 4096) {
         const pso = try cache.getOrCompileBundle(dev, .{
@@ -2197,6 +2209,7 @@ pub fn launchDagLin04(
     variant: Lin04Variant,
 ) !void {
     try validateNaxKDim(k);
+    try requireNaxDevice(dev);
     const g = kg_nax_int8.graphs;
     switch (variant) {
         .b256f_128x64_swz3 => {
@@ -2316,6 +2329,7 @@ pub fn launchDagLin04SplitK2(
     k: u32,
 ) !void {
     try validateNaxKDim(k);
+    try requireNaxDevice(dev);
     const g = kg_nax_int8.graphs;
     const s1 = g.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage1;
     const s2 = g.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage2;
@@ -2363,6 +2377,7 @@ pub fn launchDagMoe11(
 ) !void {
     try validateNaxKDim(k);
     try kg_fusion.contract.validateNaxBlock256Inter(inter);
+    try requireNaxDevice(dev);
     const g = kg_nax_int8.graphs;
     if (inter == 1024 and k == 2048) {
         const pso = try cache.getOrCompileBundle(dev, .{
@@ -2488,4 +2503,76 @@ test "qwen4_fus_unit: clearDispatchCache forces lookup miss after prior cached e
     clearDispatchCache();
     try std.testing.expectEqual(@as(usize, 0), dispatch_cache_len);
     try std.testing.expect(lookupDispatchCache(h1, h2, dev_ptr, cache_ptr, 1) == null);
+}
+
+test "qwen4_fus_unit: (#858 N16 D3) all 10 NAX launches refuse non-NAX DeviceInfo with UnsupportedOperation and zero compiles" {
+    const alloc = std.testing.allocator;
+    const Spy = struct {
+        var compile_calls: usize = 0;
+        fn compileFail(
+            _: *anyopaque,
+            _: qs.KernelLanguage,
+            _: []const u8,
+            _: [:0]const u8,
+            _: qs.MathMode,
+        ) qs.Error!qs.backend.CompiledKernel {
+            compile_calls += 1;
+            return qs.Error.PipelineCompileFailed;
+        }
+    };
+    Spy.compile_calls = 0;
+    var vt = qs.backend.stubVTable(.metal);
+    vt.kernelCompile = Spy.compileFail;
+
+    // Non-NAX Apple10 on macOS 26.1 (must be refused by capability.naxEligible -> supportsNax() == false).
+    var obs_no_nax: qs.qd_observe.QdObservation = .{
+        .os_major = 26,
+        .os_minor = 1,
+        .has_unified_memory = 1,
+        .supports_apple10 = 1,
+        .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+        .os_at_least_macos_26 = 1,
+        .os_at_least_macos_26_2 = 0,
+    };
+    obs_no_nax.setName("Apple M5 Max");
+    obs_no_nax.setArchName("applegpu_g17s");
+    const info_no_nax = qs.DeviceInfo.fromMetalObservation(obs_no_nax);
+    try std.testing.expect(!info_no_nax.supportsNax());
+
+    var dummy_dev: u8 = 0;
+    var dummy_enc: u8 = 0;
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&dummy_dev),
+        .info = info_no_nax,
+        .env = try qs.config.snapshot(),
+    };
+    var cache = qs.PipelineCache.init(alloc);
+    defer cache.deinit();
+    var enc: qs.Encoder = .{
+        .vt = &vt,
+        .raw = @ptrCast(&dummy_enc),
+    };
+
+    const t_i8 = try qs.Tensor.initContiguous(null, 0, null, &.{ 16, 256 }, .int8);
+    const t_bf16 = try qs.Tensor.initContiguous(null, 0, null, &.{ 16, 256 }, .bfloat16);
+    const t_f32 = try qs.Tensor.initContiguous(null, 0, null, &.{ 1, 256 }, .float32);
+
+    // Bespoke NAX MPP launches (5):
+    try std.testing.expectError(qs.Error.UnsupportedOperation, launchGemvW8a16B256PreRotated(alloc, dev, &cache, &enc, t_bf16, t_i8, t_f32, t_bf16, 16, 256));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, launchGemmI8Block(alloc, dev, &cache, &enc, t_i8, t_i8, t_f32, t_f32, t_bf16, 16, 256, 256, .b256f_128x64_swz3));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, launchGemmI8BlockSplitK2(alloc, dev, &cache, &enc, t_i8, t_i8, t_f32, t_f32, t_f32, t_bf16, 16, 256, 256));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, launchGemmI8NarrowB256F(alloc, dev, &cache, &enc, t_i8, t_i8, t_f32, t_f32, t_bf16, 16, 256, false));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, launchGemmI8BlockSwigluQuant(alloc, dev, &cache, &enc, t_i8, t_i8, t_f32, t_f32, t_i8, t_f32, 32, 256, 256));
+
+    // Generated DAG NAX launches (5):
+    try std.testing.expectError(qs.Error.UnsupportedOperation, launchDagLin02(dev, &cache, &enc, t_i8, t_i8, t_f32, t_f32, t_bf16, 16, 256, 256, false));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, launchDagLin03(dev, &cache, &enc, t_bf16, t_i8, t_f32, t_bf16, 16, 256, 256));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, launchDagLin04(dev, &cache, &enc, t_i8, t_i8, t_f32, t_f32, t_bf16, 16, 256, 256, .b256f_128x64_swz3));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, launchDagLin04SplitK2(dev, &cache, &enc, t_i8, t_i8, t_f32, t_f32, t_f32, t_bf16, 16, 256, 256));
+    try std.testing.expectError(qs.Error.UnsupportedOperation, launchDagMoe11(dev, &cache, &enc, t_i8, t_i8, t_f32, t_f32, t_i8, t_f32, 32, 256, 256));
+
+    // Zero shader compilations attempted on non-NAX hardware.
+    try std.testing.expectEqual(@as(usize, 0), Spy.compile_calls);
 }

@@ -121,13 +121,14 @@ comptime {
 
 const ceilDiv = types.ceilDiv;
 
-/// Classify Apple Silicon SKU matching MLX `d.get_architecture().back()` (`'d'`, `'s'`, `'c'`, `'g'`).
+/// Classify Apple Silicon SKU via the single-owner `capability.skuTier` (`DeviceInfo.skuTier`).
 pub fn detectDeviceClassFromInfo(info: device.DeviceInfo) DeviceClass {
-    const nm = info.name();
-    if (std.mem.indexOf(u8, nm, "Ultra") != null) return .ultra;
-    if (std.mem.indexOf(u8, nm, "Max") != null) return .max;
-    if (std.mem.indexOf(u8, nm, "Pro") != null) return .pro;
-    return .base;
+    return switch (info.skuTier()) {
+        .ultra => .ultra,
+        .max => .max,
+        .pro => .pro,
+        .base => .base,
+    };
 }
 
 pub fn detectDeviceClass(dev: Device) DeviceClass {
