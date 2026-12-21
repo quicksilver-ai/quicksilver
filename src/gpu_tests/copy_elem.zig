@@ -1404,6 +1404,18 @@ test "gpu: #667 qs_elem_slice1 isfinite (bf16, f16) contiguous + strided exact" 
     }
 }
 
+// Stock binary_ops.h Remainder for floats: fmod, then + b when the result is nonzero and differs
+// from b in sign.
+fn stockRemainder(a: f32, b: f32) f32 {
+    const r = @rem(a, b);
+    return if (r != 0 and (r < 0) != (b < 0)) r + b else r;
+}
+// float16 uses Metal's half fmod, which returns +0 when a nonzero x has a zero remainder (-3.5 % -0.5).
+fn stockRemainderF16(a: f32, b: f32) f32 {
+    const r = stockRemainder(a, b);
+    return if (r == 0 and a != 0) 0 else r;
+}
+
 test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16, qs_bin_u32) exact" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -1450,10 +1462,10 @@ test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16,
                 .sub => a - b,
                 .mul => a * b,
                 .div => a / b,
-                .fdiv => @floor(a / b),
+                .fdiv => @floor(qs.bf16ToF32(qs.f32ToBf16(a / b))),
                 .max => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @max(a, b),
                 .min => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @min(a, b),
-                .rem => a - @floor(a / b) * b,
+                .rem => stockRemainder(a, b),
             };
             const got_u = got[r * 7 + c];
             if (std.math.isNan(ref_f)) {
@@ -1557,10 +1569,10 @@ test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16,
                 .sub => a - b,
                 .mul => a * b,
                 .div => a / b,
-                .fdiv => @floor(a / b),
+                .fdiv => @floor(@as(f32, @as(f16, @floatCast(a / b)))),
                 .max => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @max(a, b),
                 .min => if (std.math.isNan(a) or std.math.isNan(b)) std.math.nan(f32) else @min(a, b),
-                .rem => a - @floor(a / b) * b,
+                .rem => stockRemainderF16(a, b),
             };
             const got_h = got[r * 7 + c];
             if (std.math.isNan(ref_f)) {
@@ -1608,7 +1620,10 @@ test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16,
     }
 
     // 3. qs_bin_u32: broadcast [3, 1] x [1, 7] -> [3, 7] and contiguous [7] with >2^31 values
-    //    (catches signed bugs), y == 0 (div/rem-by-zero -> 0 guard), and shift counts >= 32 (& 31u mask).
+    //    (catches signed bugs), y == 0, and shift counts >= 32. Stock's kernel has no guards: a
+    //    shift count outside [0, 32) gives 0, and x / 0 and x % 0 are whatever the GPU's division
+    //    gives, so those cells are not checked here (the binary.* parity rows compare them with
+    //    stock bit for bit).
     const u32_a_host = [_]u32{ 0, 0x8000_0005, 0xFEDC_BA98 };
     const u32_b_host = [_]u32{ 0, 1, 3, 7, 33, 0x8000_0001, 0x0F0F_0F0F };
     const u32_a = m.mlx_array_new_data(@ptrCast(&u32_a_host), &sh3x1, 2, .uint32);
@@ -1638,18 +1653,19 @@ test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16,
         for (0..3) |r| for (0..7) |c| {
             const x = u32_a_host[r];
             const y = u32_b_host[c];
+            if (y == 0 and (uop == .fdiv or uop == .rem)) continue;
             const ref_u: u32 = switch (uop) {
                 .add => x +% y,
                 .sub => x -% y,
                 .mul => x *% y,
-                .fdiv => if (y != 0) x / y else 0,
+                .fdiv => x / y,
                 .max => @max(x, y),
                 .min => @min(x, y),
-                .rem => if (y != 0) x % y else 0,
+                .rem => x % y,
                 .band => x & y,
                 .bxor => x ^ y,
-                .lsh => x << @as(u5, @truncate(y)),
-                .rsh => x >> @as(u5, @truncate(y)),
+                .lsh => if (y < 32) x << @as(u5, @intCast(y)) else 0,
+                .rsh => if (y < 32) x >> @as(u5, @intCast(y)) else 0,
             };
             try std.testing.expectEqual(ref_u, got[r * 7 + c]);
         };

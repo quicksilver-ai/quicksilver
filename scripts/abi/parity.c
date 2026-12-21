@@ -3,6 +3,7 @@
 // stderr so every traced export is attributed to its row.
 #include <mlx/c/mlx.h>
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -242,6 +243,105 @@ static void f_concat_mixed(const row *r) {
     OK(mlx_vector_array_free(parts));
     release(parts_data[0]); release(parts_data[1]);
 }
+// The `hashed_int` input set for integer and bool dtypes: a 64-bit mix of (i, seed), written as the
+// dtype's low bits, so sums and products wrap and signed values go negative. One element in four
+// is a small value in -3..4 and one in four is in 0..63, so divisors, exponents and shift counts
+// also take 0, -1, in-range and out-of-range values.
+static uint64_t hashed_bits(int i,int seed) {
+    uint64_t z=(uint64_t)i*0x9e3779b97f4a7c15ull+(uint64_t)seed*0xd1b54a32d192ed03ull+1;
+    z=(z^(z>>30))*0xbf58476d1ce4e5b9ull;
+    z=(z^(z>>27))*0x94d049bb133111ebull;
+    z^=z>>31;
+    if((z&3)==0) return (uint64_t)((int64_t)((z>>8)&7)-3);
+    if((z&3)==1) return (z>>8)&63;
+    return z;
+}
+static mlx_array make_hashed_int(mlx_dtype dt,const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=dims[i];
+    unsigned char *data=malloc(n*8);
+    for(size_t i=0;i<n;i++){
+        uint64_t v=hashed_bits((int)i,seed);
+        switch(dt){
+#define HOST(tag,type,expr) case MLX_##tag: ((type*)data)[i]=(expr); break
+            HOST(BOOL,bool,v&1); HOST(UINT8,uint8_t,(uint8_t)v); HOST(UINT16,uint16_t,(uint16_t)v);
+            HOST(UINT32,uint32_t,(uint32_t)v); HOST(UINT64,uint64_t,v); HOST(INT8,int8_t,(int8_t)v);
+            HOST(INT16,int16_t,(int16_t)v); HOST(INT32,int32_t,(int32_t)v); HOST(INT64,int64_t,(int64_t)v);
+#undef HOST
+            default: fprintf(stderr,"no hashed bits for dtype %d\n",dt); exit(3);
+        }
+    }
+    mlx_array x=mlx_array_new_data(data,dims,rank,dt);
+    free(data);
+    return x;
+}
+// Mixed-dtype binary forms: x is hashed_int in the row's dtype and b in the param dtype, so the
+// output dtype is the op's own rule and the bits are the op computed in that dtype.
+#define MIXED_FORM(name,call) static void name(const row *r){ note_input(r,r->dt); \
+    mlx_array x=make_hashed_int(r->dt,r->dims,r->rank,r->seeds[0]),b=make_hashed_int((mlx_dtype)r->param,r->dims,r->rank,r->seeds[1]); \
+    RUN(call); release(x); release(b); }
+MIXED_FORM(f_mixed_add,mlx_add(&y,x,b,s))
+MIXED_FORM(f_mixed_multiply,mlx_multiply(&y,x,b,s))
+MIXED_FORM(f_mixed_floor_divide,mlx_floor_divide(&y,x,b,s))
+MIXED_FORM(f_mixed_remainder,mlx_remainder(&y,x,b,s))
+MIXED_FORM(f_mixed_power,mlx_power(&y,x,b,s))
+MIXED_FORM(f_mixed_left_shift,mlx_left_shift(&y,x,b,s))
+MIXED_FORM(f_mixed_right_shift,mlx_right_shift(&y,x,b,s))
+// Integer edges, both inputs in the row's dtype: element i pairs x = xs[i/10%8] with b = bs[i%10],
+// written as the dtype's low bits, so a row of 80 elements holds every pair once.
+static mlx_array make_edges(const row *r,bool second) {
+    mlx_dtype dt=r->dt;
+    int bits=dt==MLX_UINT8||dt==MLX_INT8?8:dt==MLX_UINT16||dt==MLX_INT16?16:dt==MLX_UINT32||dt==MLX_INT32?32:64;
+    bool sign=dt==MLX_INT8||dt==MLX_INT16||dt==MLX_INT32||dt==MLX_INT64;
+    int64_t max=(int64_t)(~0ull>>(64-bits+sign)),min=sign?-max-1:0;
+    const int64_t xs[]={min,min+1,-7,-1,0,1,7,max},bs[]={0,-1,1,3,bits-1,bits,bits+1,2*bits,max,min};
+    int n=r->dims[0];
+    unsigned char *data=malloc((size_t)n*8);
+    for(int i=0;i<n;i++){
+        int64_t v=second?bs[i%10]:xs[i/10%8];
+        switch(dt){
+#define HOST(tag,type) case MLX_##tag: ((type*)data)[i]=(type)v; break
+            HOST(UINT8,uint8_t); HOST(UINT16,uint16_t); HOST(UINT32,uint32_t); HOST(UINT64,uint64_t);
+            HOST(INT8,int8_t); HOST(INT16,int16_t); HOST(INT32,int32_t); HOST(INT64,int64_t);
+#undef HOST
+            default: fprintf(stderr,"no edge bits for dtype %d\n",dt); exit(3);
+        }
+    }
+    mlx_array a=mlx_array_new_data(data,r->dims,1,dt);
+    free(data);
+    return a;
+}
+// Float pairs that tell stock's remainder (fmod, then + b when r and b differ in sign) and
+// floor_divide (the floor of the quotient rounded to the dtype) from other formulas.
+static const float fedge[][2]={
+    {1e20f,3},{-1e20f,3},{-7.5f,2},{7.5f,-2},{-7.5f,-2},{7.5f,2},{-6,3},{6,-3},{-0.f,2},{0.f,-2},
+    {1e30f,1e-30f},{-1e-30f,1e30f},{2,INFINITY},{-2,INFINITY},{5,0},{INFINITY,2},{60000,1e-4f},
+    {65504,3},{5.3f,.1f},{-5.5f,2},{255,.9921875f},{1501,1.0009765625f},{1,3},{-1,3}};
+static mlx_array make_fedges(const row *r,int k) {
+    int n=r->dims[0];
+    unsigned char *data=malloc((size_t)n*4);
+    for(int i=0;i<n;i++){
+        float v=fedge[i%(int)(sizeof fedge/sizeof fedge[0])][k];
+        switch(r->dt){
+            case MLX_FLOAT32: ((float*)data)[i]=v; break;
+            case MLX_FLOAT16: ((_Float16*)data)[i]=(_Float16)v; break;
+            case MLX_BFLOAT16: ((uint16_t*)data)[i]=bf16_bits(v); break;
+            default: fprintf(stderr,"no float edges for dtype %d\n",r->dt); exit(3);
+        }
+    }
+    mlx_array a=mlx_array_new_data(data,r->dims,1,r->dt);
+    free(data);
+    return a;
+}
+#define EDGE_FORM(name,make,call) static void name(const row *r){ note_input(r,r->dt); \
+    mlx_array x=make(r,0),b=make(r,1); RUN(call); release(x); release(b); }
+EDGE_FORM(f_edges_floor_divide,make_edges,mlx_floor_divide(&y,x,b,s))
+EDGE_FORM(f_edges_remainder,make_edges,mlx_remainder(&y,x,b,s))
+EDGE_FORM(f_edges_power,make_edges,mlx_power(&y,x,b,s))
+EDGE_FORM(f_edges_left_shift,make_edges,mlx_left_shift(&y,x,b,s))
+EDGE_FORM(f_edges_right_shift,make_edges,mlx_right_shift(&y,x,b,s))
+EDGE_FORM(f_fedges_floor_divide,make_fedges,mlx_floor_divide(&y,x,b,s))
+EDGE_FORM(f_fedges_remainder,make_fedges,mlx_remainder(&y,x,b,s))
 static void f_split_stack(const row *r) { split_form(r,true); }
 static void f_pad(const row *r) {
     mlx_array x=in(r,0),low=mlx_array_new_float(.25f);

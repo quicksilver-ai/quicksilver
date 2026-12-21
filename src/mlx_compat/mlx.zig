@@ -7630,12 +7630,14 @@ fn runBinaryOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float
     const bb_raw = boxFromArr(b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
 
+    // The result dtype is stock's per-op rule (mlx/ops.cpp): promote_types; at_least_float for
+    // divide and logaddexp (force_float); uint8 for shifts of bools. The kernel computes in it.
     var dt = dtype_rules.promote(ab_raw.tensor.dtype, bb_raw.tensor.dtype);
     if (force_float and !isFloatDType(dt)) dt = .float32;
     checkBinaryOpDType(op, dt) catch {
         return failErr("mlx binary bitwise/shift op is unsupported for floating-point dtype");
     };
-    if (dt == .bool_ or dt == .uint8 or dt == .int8 or dt == .uint16 or dt == .int16) dt = .int32;
+    if ((op == 12 or op == 13) and dt == .bool_) dt = .uint8;
 
     const ab = castBox(ab_raw, dt) catch return -1;
     defer ab.release();
@@ -7727,11 +7729,15 @@ fn runBinaryOp(res: *mlx_array, a: mlx_array, b: mlx_array, op: u32, force_float
         .bfloat16 => "qs_bin_bf16",
         .float32 => "qs_bin_f32",
         .float16 => "qs_bin_f16",
+        .bool_ => "qs_bin_bool",
+        .uint8 => "qs_bin_u8",
+        .int8 => "qs_bin_i8",
+        .uint16 => "qs_bin_u16",
+        .int16 => "qs_bin_i16",
         .int32 => "qs_bin_i32",
         .uint32 => "qs_bin_u32",
         .int64 => "qs_bin_i64",
         .uint64 => "qs_bin_u64",
-        else => return -1,
     };
     var shp = bc.shape;
     var ast = bc.a_strides;
@@ -7781,7 +7787,7 @@ pub fn mlx_floor_divide(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stre
 pub fn mlx_maximum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 5, false, s); }
 pub fn mlx_minimum(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 6, false, s); }
 pub fn mlx_logaddexp(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 7, true, s); }
-pub fn mlx_power(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 8, true, s); }
+pub fn mlx_power(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 8, false, s); }
 pub fn mlx_remainder(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 9, false, s); }
 pub fn mlx_bitwise_and(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 10, false, s); }
 pub fn mlx_bitwise_xor(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 11, false, s); }

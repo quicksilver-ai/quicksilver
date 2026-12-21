@@ -146,6 +146,66 @@ test "gpu: rms_norm returns result_type(x, weight), as stock's fast.cpp does" {
     try std.testing.expectEqual(m.mlx_dtype.float32, m.mlx_array_dtype(out));
 }
 
+test "gpu: binary ops' result dtype is stock's rule on every pair of stored dtypes" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    var err_buf: [512]u8 = undefined;
+    defer _ = m.takeError(&err_buf);
+    // Stock mlx/ops.cpp: add .. power and the bitwise ops keep promote_types; divide and logaddexp
+    // take at_least_float of it; bitwise ops refuse floats; shifts also turn bool into uint8.
+    const Rule = enum { promote, at_least_float, bitwise, shift };
+    const BinFn = *const fn (*m.mlx_array, m.mlx_array, m.mlx_array, m.mlx_stream) callconv(.c) c_int;
+    const ops = [_]struct { name: []const u8, f: BinFn, rule: Rule }{
+        .{ .name = "add", .f = m.mlx_add, .rule = .promote },
+        .{ .name = "subtract", .f = m.mlx_subtract, .rule = .promote },
+        .{ .name = "multiply", .f = m.mlx_multiply, .rule = .promote },
+        .{ .name = "floor_divide", .f = m.mlx_floor_divide, .rule = .promote },
+        .{ .name = "remainder", .f = m.mlx_remainder, .rule = .promote },
+        .{ .name = "maximum", .f = m.mlx_maximum, .rule = .promote },
+        .{ .name = "minimum", .f = m.mlx_minimum, .rule = .promote },
+        .{ .name = "power", .f = m.mlx_power, .rule = .promote },
+        .{ .name = "divide", .f = m.mlx_divide, .rule = .at_least_float },
+        .{ .name = "logaddexp", .f = m.mlx_logaddexp, .rule = .at_least_float },
+        .{ .name = "bitwise_and", .f = m.mlx_bitwise_and, .rule = .bitwise },
+        .{ .name = "bitwise_xor", .f = m.mlx_bitwise_xor, .rule = .bitwise },
+        .{ .name = "left_shift", .f = m.mlx_left_shift, .rule = .shift },
+        .{ .name = "right_shift", .f = m.mlx_right_shift, .rule = .shift },
+    };
+    const ones: [8]u8 = .{ 1, 0, 0, 0, 0, 0, 0, 0 };
+    const shape = [_]c_int{1};
+    var wrong: usize = 0;
+    for (ops) |op| for (std.enums.values(qs.ext.DType)) |a| for (std.enums.values(qs.ext.DType)) |b| {
+        const p = m.dtype_rules.promote(a, b);
+        const is_float = p == .float16 or p == .float32 or p == .bfloat16;
+        const want: ?qs.ext.DType = switch (op.rule) {
+            .promote => p,
+            .at_least_float => if (is_float) p else .float32,
+            .bitwise => if (is_float) null else p,
+            .shift => if (is_float) null else if (p == .bool_) .uint8 else p,
+        };
+        const x = m.mlx_array_new_data(@ptrCast(&ones), &shape, 1, m.fromQsDType(a));
+        defer _ = m.mlx_array_free(x);
+        const y = m.mlx_array_new_data(@ptrCast(&ones), &shape, 1, m.fromQsDType(b));
+        defer _ = m.mlx_array_free(y);
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        const rc = op.f(&out, x, y, s);
+        _ = m.takeError(&err_buf);
+        const got: ?qs.ext.DType = if (rc == 0) m.toQsDType(m.mlx_array_dtype(out)) catch unreachable else null;
+        if (got != want) {
+            const name = struct {
+                fn of(dt: ?qs.ext.DType) []const u8 {
+                    return if (dt) |d| @tagName(d) else "refused";
+                }
+            }.of;
+            if (wrong < 40) std.debug.print("{s}({s}, {s}): want {s}, got {s}\n", .{ op.name, @tagName(a), @tagName(b), name(want), name(got) });
+            wrong += 1;
+        }
+    };
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
 test "gpu: #579 quantized_matmul refuses x whose last dim is not w.shape[-1] * 32 / bits" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -489,7 +549,8 @@ test "gpu: #505 mlx_remainder int64 and uint64 floor-mod semantics" {
     defer _ = m.mlx_stream_free(s);
 
     // 1. int64: all four sign combinations, exact multiple, zero numerator, 64-bit extremes,
-    //    INT64_MIN % -1 (no overflow UB), and divide-by-zero guard.
+    //    INT64_MIN % -1, and a zero divisor. Stock's kernel has no guard: on the GPU, x % 0 is x
+    //    (the binary.remainder parity rows compare it with stock bit for bit).
     {
         const a_vals = [_]i64{
             7,
@@ -504,7 +565,7 @@ test "gpu: #505 mlx_remainder int64 and uint64 floor-mod semantics" {
             7,
         };
         const b_vals = [_]i64{ 3, 3, -3, -3, 3, 5, 3, 3, -1, 0 };
-        const want = [_]i64{ 1, 2, -2, -1, 0, 0, 1, 1, 0, 0 };
+        const want = [_]i64{ 1, 2, -2, -1, 0, 0, 1, 1, 0, 7 };
         const shape = [_]c_int{@intCast(a_vals.len)};
 
         const a = m.mlx_array_new_data(@ptrCast(&a_vals), &shape, 1, .int64);
@@ -519,11 +580,11 @@ test "gpu: #505 mlx_remainder int64 and uint64 floor-mod semantics" {
         try std.testing.expectEqualSlices(i64, &want, got[0..want.len]);
     }
 
-    // 2. uint64: standard values, > 32-bit values, UINT64_MAX, and divide-by-zero guard.
+    // 2. uint64: standard values, > 32-bit values, UINT64_MAX, and a zero divisor (x % 0 is x, as stock).
     {
         const a_vals = [_]u64{ 7, 10, 0, std.math.maxInt(u64), 1_000_000_000_007, 7 };
         const b_vals = [_]u64{ 3, 5, 7, 10, 1_000_000_000_000, 0 };
-        const want = [_]u64{ 1, 0, 0, 5, 7, 0 };
+        const want = [_]u64{ 1, 0, 0, 5, 7, 7 };
         const shape = [_]c_int{@intCast(a_vals.len)};
 
         const a = m.mlx_array_new_data(@ptrCast(&a_vals), &shape, 1, .uint64);

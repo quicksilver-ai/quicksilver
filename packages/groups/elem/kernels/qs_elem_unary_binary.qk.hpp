@@ -374,18 +374,38 @@ struct QsBinaryParams {
     int64_t b_strides[8];
 };
 
+// Stock calls fmod in the dtype: half has Metal's own half fmod (-6 % 3 is +0 there), bfloat16 and
+// float use the float one.
+template <typename T>
+inline float qs_fmod(float a, float b) {
+    return metal::precise::fmod(a, b);
+}
+template <>
+inline float qs_fmod<half>(float a, float b) {
+    return float(metal::fmod(half(a), half(b)));
+}
+// Float ops computed in float for an output stored as T. Stock's floor_divide is floor(divide(a, b)),
+// so the quotient rounds to T before the floor. Remainder is stock binary_ops.h Remainder: fmod, then
+// + b when the result is nonzero and differs from b in sign.
+template <typename T>
 inline float qs_apply_bin_f(float a, float b, uint op) {
     switch (op) {
         case 0u: return a + b;
         case 1u: return a - b;
         case 2u: return a * b;
         case 3u: return a / b;
-        case 4u: return metal::floor(a / b);
+        case 4u: return metal::floor(float(T(a / b)));
         case 5u: return (metal::isnan(a) || metal::isnan(b)) ? NAN : metal::fmax(a, b);
         case 6u: return (metal::isnan(a) || metal::isnan(b)) ? NAN : metal::fmin(a, b);
         case 7u: return qs_logaddexp(a, b);
         case 8u: return metal::precise::pow(a, b);
-        case 9u: return a - metal::floor(a / b) * b;
+        case 9u: {
+            float r = qs_fmod<T>(a, b);
+            if (r != 0 && (r < 0) != (b < 0)) {
+                r += b;
+            }
+            return r;
+        }
         default: return NAN;
     }
 }
@@ -424,7 +444,7 @@ kernel void qs_bin_bf16(
     if (p.op == 7u) {
         out[tid] = qs_logaddexp_bf16(a[oa], b[ob]);
     } else {
-        out[tid] = bfloat16_t(qs_apply_bin_f(float(a[oa]), float(b[ob]), p.op));
+        out[tid] = bfloat16_t(qs_apply_bin_f<bfloat16_t>(float(a[oa]), float(b[ob]), p.op));
     }
 }
 
@@ -492,8 +512,8 @@ kernel void qs_bin_bf16_bcast_v8(
     } else {
         #pragma clang loop unroll(full)
         for (uint i = 0u; i < 4u; ++i) {
-            r0[i] = bfloat16_t(qs_apply_bin_f(float(a0[i]), float(b0[i]), p.op));
-            r1[i] = bfloat16_t(qs_apply_bin_f(float(a1[i]), float(b1[i]), p.op));
+            r0[i] = bfloat16_t(qs_apply_bin_f<bfloat16_t>(float(a0[i]), float(b0[i]), p.op));
+            r1[i] = bfloat16_t(qs_apply_bin_f<bfloat16_t>(float(a1[i]), float(b1[i]), p.op));
         }
     }
     const uint64_t out_off = (uint64_t(row) * uint64_t(p.cols_v8) + uint64_t(col_v8)) * 8ul;
@@ -510,7 +530,7 @@ kernel void qs_bin_f32(
     if (tid >= p.total) return;
     int64_t oa, ob;
     qs_decode_bcast2(tid, p, oa, ob);
-    out[tid] = qs_apply_bin_f(a[oa], b[ob], p.op);
+    out[tid] = qs_apply_bin_f<float>(a[oa], b[ob], p.op);
 }
 
 kernel void qs_bin_f16(
@@ -522,158 +542,94 @@ kernel void qs_bin_f16(
     if (tid >= p.total) return;
     int64_t oa, ob;
     qs_decode_bcast2(tid, p, oa, ob);
-    out[tid] = half(qs_apply_bin_f(float(a[oa]), float(b[ob]), p.op));
+    out[tid] = half(qs_apply_bin_f<half>(float(a[oa]), float(b[ob]), p.op));
 }
 
-kernel void qs_bin_i32(
-    const device int* a        [[buffer(0)]],
-    const device int* b        [[buffer(1)]],
-    device int* out            [[buffer(2)]],
-    constant QsBinaryParams& p [[buffer(3)]],
-    uint tid                   [[thread_position_in_grid]]) {
+// Integer and bool binary ops: stock MLX's binary_ops.h functors, computed in the output dtype T.
+// The expressions are stock's, with no guards of our own, so a divisor of 0, INT_MIN / -1, an
+// overflowing power and a shift count outside [0, bits) give stock's bits on the same GPU. Op codes
+// follow runBinaryOp; divide (3) and logaddexp (7) never come here, their result is a float.
+template <typename T>
+inline metal::enable_if_t<metal::is_signed_v<T>, T> qs_int_floor_divide(T x, T y) {
+    auto q = x / y;
+    if (x % y != 0 && (x < 0) != (y < 0)) {
+        q -= 1;
+    }
+    return q;
+}
+template <typename T>
+inline metal::enable_if_t<!metal::is_signed_v<T>, T> qs_int_floor_divide(T x, T y) {
+    return x / y;
+}
+template <typename T>
+inline metal::enable_if_t<metal::is_signed_v<T>, T> qs_int_remainder(T x, T y) {
+    auto r = x % y;
+    if (r != 0 && (r < 0 != y < 0)) {
+        r += y;
+    }
+    return r;
+}
+template <typename T>
+inline metal::enable_if_t<!metal::is_signed_v<T>, T> qs_int_remainder(T x, T y) {
+    return x % y;
+}
+template <typename T>
+inline T qs_int_power(T base, T exp) {
+    T res = 1;
+    // Stock: undefined to raise an integer to a negative power; it returns 0.
+    if (exp < 0) {
+        return 0;
+    }
+    while (exp) {
+        if (exp & 1) {
+            res *= base;
+        }
+        exp >>= 1;
+        base *= base;
+    }
+    return res;
+}
+template <typename T>
+inline T qs_apply_bin_int(T x, T y, uint op) {
+    switch (op) {
+        case 0u: return x + y;
+        case 1u: return x - y;
+        case 2u: return x * y;
+        case 4u: return qs_int_floor_divide(x, y);
+        case 5u: return metal::max(x, y);
+        case 6u: return metal::min(x, y);
+        case 8u: return qs_int_power(x, y);
+        case 9u: return qs_int_remainder(x, y);
+        case 10u: return x & y;
+        case 11u: return x ^ y;
+        case 12u: {
+            auto valid = y >= 0 && y < static_cast<T>(sizeof(T) * 8);
+            return valid ? x << y : T(0);
+        }
+        case 13u: {
+            auto valid = y >= 0 && y < static_cast<T>(sizeof(T) * 8);
+            return valid ? x >> y : (x < 0) ? T(-1) : T(0);
+        }
+        case 14u: return x | y;
+        default: return T(0);
+    }
+}
+template <typename T>
+inline void qs_bin_int(const device T* a, const device T* b, device T* out, constant QsBinaryParams& p, uint tid) {
     if (tid >= p.total) return;
     int64_t oa, ob;
     qs_decode_bcast2(tid, p, oa, ob);
-    const int x = a[oa];
-    const int y = b[ob];
-    int r = 0;
-    switch (p.op) {
-        case 0u: r = x + y; break;
-        case 1u: r = x - y; break;
-        case 2u: r = x * y; break;
-        case 3u: r = (y != 0) ? (x / y) : 0; break;
-        case 4u: {
-            if (y == 0) { r = 0; break; }
-            int q = x / y;
-            int rem = x % y;
-            if (rem != 0 && ((rem < 0) != (y < 0))) q -= 1;
-            r = q;
-            break;
-        }
-        case 5u: r = (x > y) ? x : y; break;
-        case 6u: r = (x < y) ? x : y; break;
-        case 9u: {
-            if (y == 0) { r = 0; break; }
-            int rem = x % y;
-            if (rem != 0 && ((rem < 0) != (y < 0))) rem += y;
-            r = rem;
-            break;
-        }
-        case 10u: r = x & y; break;
-        case 11u: r = x ^ y; break;
-        case 12u: r = x << (uint(y) & 31u); break;
-        case 13u: r = x >> (uint(y) & 31u); break;
-        case 14u: r = x | y; break;
-        default: r = x + y; break;
-    }
-    out[tid] = r;
+    out[tid] = qs_apply_bin_int(a[oa], b[ob], p.op);
 }
-
-kernel void qs_bin_u32(
-    const device uint* a       [[buffer(0)]],
-    const device uint* b       [[buffer(1)]],
-    device uint* out           [[buffer(2)]],
-    constant QsBinaryParams& p [[buffer(3)]],
-    uint tid                   [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t oa, ob;
-    qs_decode_bcast2(tid, p, oa, ob);
-    const uint x = a[oa];
-    const uint y = b[ob];
-    uint r = 0u;
-    switch (p.op) {
-        case 0u: r = x + y; break;
-        case 1u: r = x - y; break;
-        case 2u: r = x * y; break;
-        case 3u:
-        case 4u: r = (y != 0u) ? (x / y) : 0u; break;
-        case 5u: r = (x > y) ? x : y; break;
-        case 6u: r = (x < y) ? x : y; break;
-        case 9u: r = (y != 0u) ? (x % y) : 0u; break;
-        case 10u: r = x & y; break;
-        case 11u: r = x ^ y; break;
-        case 12u: r = x << (y & 31u); break;
-        case 13u: r = x >> (y & 31u); break;
-        case 14u: r = x | y; break;
-        default: r = x + y; break;
-    }
-    out[tid] = r;
-}
-
-kernel void qs_bin_i64(
-    const device int64_t* a    [[buffer(0)]],
-    const device int64_t* b    [[buffer(1)]],
-    device int64_t* out        [[buffer(2)]],
-    constant QsBinaryParams& p [[buffer(3)]],
-    uint tid                   [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t oa, ob;
-    qs_decode_bcast2(tid, p, oa, ob);
-    const int64_t x = a[oa];
-    const int64_t y = b[ob];
-    int64_t r = 0;
-    switch (p.op) {
-        case 0u: r = x + y; break;
-        case 1u: r = x - y; break;
-        case 2u: r = x * y; break;
-        case 3u: r = (y != 0) ? (x / y) : 0; break;
-        case 4u: {
-            if (y == 0) { r = 0; break; }
-            int64_t q = x / y;
-            int64_t rem = x % y;
-            if (rem != 0 && ((rem < 0) != (y < 0))) q -= 1;
-            r = q;
-            break;
-        }
-        case 5u: r = (x > y) ? x : y; break;
-        case 6u: r = (x < y) ? x : y; break;
-        case 9u: {
-            if (y == 0 || y == -1) { r = 0; break; }
-            int64_t rem = x % y;
-            if (rem != 0 && ((rem < 0) != (y < 0))) rem += y;
-            r = rem;
-            break;
-        }
-        case 10u: r = x & y; break;
-        case 11u: r = x ^ y; break;
-        case 12u: r = x << (uint(y) & 63u); break;
-        case 13u: r = x >> (uint(y) & 63u); break;
-        case 14u: r = x | y; break;
-        default: r = 0; break;
-    }
-    out[tid] = r;
-}
-
-kernel void qs_bin_u64(
-    const device uint64_t* a   [[buffer(0)]],
-    const device uint64_t* b   [[buffer(1)]],
-    device uint64_t* out       [[buffer(2)]],
-    constant QsBinaryParams& p [[buffer(3)]],
-    uint tid                   [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    int64_t oa, ob;
-    qs_decode_bcast2(tid, p, oa, ob);
-    const uint64_t x = a[oa];
-    const uint64_t y = b[ob];
-    uint64_t r = 0;
-    switch (p.op) {
-        case 0u: r = x + y; break;
-        case 1u: r = x - y; break;
-        case 2u: r = x * y; break;
-        case 3u:
-        case 4u: r = (y != 0) ? (x / y) : 0; break;
-        case 5u: r = (x > y) ? x : y; break;
-        case 6u: r = (x < y) ? x : y; break;
-        case 9u: r = (y != 0) ? (x % y) : 0; break;
-        case 10u: r = x & y; break;
-        case 11u: r = x ^ y; break;
-        case 12u: r = x << (uint(y) & 63u); break;
-        case 13u: r = x >> (uint(y) & 63u); break;
-        case 14u: r = x | y; break;
-        default: r = 0; break;
-    }
-    out[tid] = r;
-}
+kernel void qs_bin_bool(const device bool* a [[buffer(0)]], const device bool* b [[buffer(1)]], device bool* out [[buffer(2)]], constant QsBinaryParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) { qs_bin_int(a, b, out, p, tid); }
+kernel void qs_bin_u8(const device uchar* a [[buffer(0)]], const device uchar* b [[buffer(1)]], device uchar* out [[buffer(2)]], constant QsBinaryParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) { qs_bin_int(a, b, out, p, tid); }
+kernel void qs_bin_i8(const device char* a [[buffer(0)]], const device char* b [[buffer(1)]], device char* out [[buffer(2)]], constant QsBinaryParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) { qs_bin_int(a, b, out, p, tid); }
+kernel void qs_bin_u16(const device ushort* a [[buffer(0)]], const device ushort* b [[buffer(1)]], device ushort* out [[buffer(2)]], constant QsBinaryParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) { qs_bin_int(a, b, out, p, tid); }
+kernel void qs_bin_i16(const device short* a [[buffer(0)]], const device short* b [[buffer(1)]], device short* out [[buffer(2)]], constant QsBinaryParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) { qs_bin_int(a, b, out, p, tid); }
+kernel void qs_bin_i32(const device int* a [[buffer(0)]], const device int* b [[buffer(1)]], device int* out [[buffer(2)]], constant QsBinaryParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) { qs_bin_int(a, b, out, p, tid); }
+kernel void qs_bin_u32(const device uint* a [[buffer(0)]], const device uint* b [[buffer(1)]], device uint* out [[buffer(2)]], constant QsBinaryParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) { qs_bin_int(a, b, out, p, tid); }
+kernel void qs_bin_i64(const device long* a [[buffer(0)]], const device long* b [[buffer(1)]], device long* out [[buffer(2)]], constant QsBinaryParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) { qs_bin_int(a, b, out, p, tid); }
+kernel void qs_bin_u64(const device ulong* a [[buffer(0)]], const device ulong* b [[buffer(1)]], device ulong* out [[buffer(2)]], constant QsBinaryParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) { qs_bin_int(a, b, out, p, tid); }
 
 inline bool qs_apply_cmp_f(float a, float b, uint op) {
     switch (op) {
