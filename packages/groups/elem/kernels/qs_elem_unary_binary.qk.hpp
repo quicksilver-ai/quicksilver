@@ -218,13 +218,12 @@ inline float qs_erf(float a) {
   return r;
 }
 
-// MLX erf.h erfinv (stock 0.33.0 kernels/erf.h:42), covered by the license above. Stock's ErfInv
-// (unary_ops.h:170) computes it in float for every float dtype and casts back. Stock builds with
-// -fno-fast-math (kernels/CMakeLists.txt:18), where erf.h's metal::log is the precise log; in this
-// unit metal::log is not, so the log is written as metal::precise::log (parity row erfinv.grid).
+// Stock 0.33.0 kernels/erf.h:42, verbatim, under the license above; ErfInv computes it in float.
+// Its metal::log is precise only under stock's -fno-fast-math, which #919's .mlx_stock binds;
+// until then erfinv.grid.float32 is known red (#556).
 inline float qs_erfinv(float a) {
   auto t = metal::fma(a, 0.0f - a, 1.0f);
-  t = metal::precise::log(t);
+  t = metal::log(t);
   float p;
   if (metal::abs(t) > 6.125f) { // maximum ulp error = 2.35793
     p = 3.03697567e-10f; //  0x1.4deb44p-32
