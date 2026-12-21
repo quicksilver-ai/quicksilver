@@ -6068,3 +6068,35 @@ test "live row QD-OVERLAY-1 (#366 / #826 Proof Test 9): confine project overlay 
         try std.testing.expect(!hasFindingId(&r_ok, "QD-OVERLAY-1"));
     }
 }
+
+test "FS-N (#965): raw std.c.madvise, std.c.MADV, and std.posix.MADV are forbidden outside packages/fsopen" {
+    const a = std.testing.allocator;
+    var fsn = findLiveRow("FS-N") orelse return error.MissingFsNRow;
+    fsn.allow = &.{};
+
+    const red_cases = [_][]const u8{
+        "const std = @import(\"std\");\npub fn f(p: *anyopaque) void { _ = std.c.madvise(p, 4096, 0); }\n",
+        "const std = @import(\"std\");\npub fn f() c_int { return std.c.MADV.DONTNEED; }\n",
+        "const std = @import(\"std\");\npub fn f() u32 { return std.posix.MADV.WILLNEED; }\n",
+    };
+    for (red_cases) |src| {
+        try expectCleanParse(a, src);
+        var r = try runFsRowFixture(a, fsn, "src/madvise_probe.zig", src);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("FS-N", r.findings.items[0].row_id);
+    }
+
+    // Owner packages/fsopen/src/fsopen.zig may still use std.posix.madvise / std.posix.MADV.
+    const owner_src =
+        \\const std = @import("std");
+        \\pub fn f(p: []align(4096) u8) void {
+        \\    std.posix.madvise(p.ptr, p.len, std.posix.MADV.DONTNEED) catch {};
+        \\}
+        \\
+    ;
+    try expectCleanParse(a, owner_src);
+    var r_ok = try runFsRowFixture(a, fsn, "packages/fsopen/src/fsopen.zig", owner_src);
+    defer r_ok.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+}
