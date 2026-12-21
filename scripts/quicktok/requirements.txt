@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Pinned Python reference environment for `scripts/quicktok/gen_golden.py` (D1-D10).
+tokenizers==0.22.1
+transformers==4.57.3
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+coverage==7.6.12
+huggingface_hub==0.36.2

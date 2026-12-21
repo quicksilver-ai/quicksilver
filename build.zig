@@ -2099,6 +2099,37 @@ pub fn build(b: *std.Build) void {
         quicktok_dylib_tsan_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-tsan-test").step);
     }
 
+    const quicktok_golden_manifest_opt = b.option([]const u8, "quicktok-golden-manifest", "Path to golden_manifest.json produced by scripts/quicktok/gen_golden.py (required for quicktok-golden-test)");
+    const quicktok_golden_step = b.step("quicktok-golden-test", "Replay real-model golden_manifest.json through Zig quicktok wrapper (requires -Dquicktok-lib and -Dquicktok-golden-manifest)");
+    if (quicktok_lib_opt != null and quicktok_golden_manifest_opt != null) {
+        const quicktok_golden_opts = b.addOptions();
+        quicktok_golden_opts.addOption([]const u8, "quicktok_lib_path", quicktok_lib_opt.?);
+        quicktok_golden_opts.addOption([]const u8, "golden_manifest_path", quicktok_golden_manifest_opt.?);
+        const quicktok_golden_test_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quicktok/src/golden_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core.fsopen },
+                .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quicktok_golden_opts", .module = quicktok_golden_opts.createModule() },
+            },
+        });
+        quicktok_golden_test_mod.addAnonymousImport("allowlist_rs", .{
+            .root_source_file = b.path("packages/quicktok/rust/src/allowlist.rs"),
+        });
+        const quicktok_golden_tests = b.addTest(.{
+            .name = "quicktok-golden-test",
+            .root_module = quicktok_golden_test_mod,
+        });
+        const run_quicktok_golden = b.addRunArtifact(quicktok_golden_tests);
+        run_quicktok_golden.has_side_effects = true;
+        quicktok_golden_step.dependOn(&run_quicktok_golden.step);
+    } else {
+        quicktok_golden_step.dependOn(&b.addFail("-Dquicktok-lib=<path> and -Dquicktok-golden-manifest=<path> are required for quicktok-golden-test").step);
+    }
+
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
     qdev_test_step.dependOn(&b.addRunArtifact(cabi_error_unit_tests).step);
     {

@@ -450,8 +450,6 @@ const InflightCb = struct {
     cb: ?ext.CommandBuffer = null,
 };
 
-const WEIGHT_RESIDENCY_MAX_BYTES: usize = 8 * 1024 * 1024 * 1024; // 8 GiB cap (wires GPU weights/shards, never 38 GiB CPU tables)
-
 inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.BufferRef {
     const is_inline = (b.tensor.mtl_buf == null and (b.tensor.inline_ptr != null or b.tensor.elemCount() == 0));
     const is_managed = (b.rootBoxConst().storage == .managed_payload);
@@ -463,7 +461,7 @@ fn wavePrepareOp(
     enc: *ext.Encoder,
     inputs: []const *ArrayBox,
     outputs: []const *ArrayBox,
-    write_in_mask: u32,
+    write_set: ?ext.custom_kernel.WriteSet,
 ) void {
     if (!we.enabled) return;
     const total = inputs.len + outputs.len;
@@ -487,7 +485,8 @@ fn wavePrepareOp(
 
     var idx: usize = 0;
     for (inputs, 0..) |ib, i| {
-        refs[idx] = boxToWaveRef(ib, root.op_contract.isWriteInputSlot(write_in_mask, i));
+        const is_write = if (write_set) |ws| ws.isWritten(i) else false;
+        refs[idx] = boxToWaveRef(ib, is_write);
         idx += 1;
     }
     for (outputs) |ob| {
@@ -495,8 +494,7 @@ fn wavePrepareOp(
         idx += 1;
     }
 
-    const conservative_all_inputs = (write_in_mask == 0xFFFF_FFFF and inputs.len > 0);
-    if (we.prepareOp(refs, conservative_all_inputs)) {
+    if (we.prepareOp(refs)) {
         enc.memoryBarrierBuffers();
     }
 }
@@ -2127,7 +2125,7 @@ pub const ArrayBox = struct {
         switch (self.storage) {
             .managed_payload => |m| {
                 const raw = m.wrapped_raw orelse return;
-                if (self.tensor.nbytes() == 0 or self.tensor.nbytes() > WEIGHT_RESIDENCY_MAX_BYTES) return;
+                if (self.tensor.nbytes() == 0) return;
                 if (!self.hold.ctx.hasOwnerResidency()) return;
                 if (self.resident.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
                     if (!self.hold.ctx.addResident(raw)) {
@@ -2377,7 +2375,12 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
     return allocFreshPooledBox(rt, dims, dt, gpu_only);
 }
 
-fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox, write_mask: u32) void {
+fn recordCapturedExternalBoxes(
+    sess: *ActiveSession,
+    boxes: []const *ArrayBox,
+    write_set: ?ext.custom_kernel.WriteSet,
+    all_written: bool,
+) void {
     const ret_list = sess.capture_retained orelse return;
     for (boxes, 0..) |b, idx| {
         if (b.tensor.patch_id != null) continue;
@@ -2387,7 +2390,8 @@ fn recordCapturedExternalBoxes(sess: *ActiveSession, boxes: []const *ArrayBox, w
             .tiny_const, .pooled_buf, .managed_payload => {
                 if (rb.storage == .managed_payload) {
                     sess.capture_saw_managed_read = true;
-                    if (root.op_contract.isWriteInputSlot(write_mask, idx)) {
+                    const is_written = all_written or if (write_set) |ws| ws.isWritten(idx) else false;
+                    if (is_written) {
                         sess.capture_saw_managed_write = true;
                     }
                 }
@@ -2515,10 +2519,10 @@ fn encodeOpImpl(
         }
         const eff_outputs: []const *ArrayBox = if (comptime has_alloc) alloc_out else outputs;
         if (sess.record_only) {
-            recordCapturedExternalBoxes(sess, inputs, 0);
-            recordCapturedExternalBoxes(sess, eff_outputs, 0xFFFF_FFFF);
+            recordCapturedExternalBoxes(sess, inputs, null, false);
+            recordCapturedExternalBoxes(sess, eff_outputs, null, true);
         } else if (sess.wave_engine) |we| {
-            wavePrepareOp(we, sess.enc, inputs, eff_outputs, 0);
+            wavePrepareOp(we, sess.enc, inputs, eff_outputs, null);
         }
         const sess_ep = sess.currentEpoch();
         if (sess_ep != EPOCH_NONE) {
@@ -2579,7 +2583,7 @@ fn encodeOpImpl(
         }
     }
     const enc = st.activeEncoderLocked();
-    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, 0);
+    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, null);
     const before = enc.dispatch_count;
     if (comptime has_alloc) {
         try @call(.auto, body, .{ &rt.ctx, enc, eff_outputs } ++ args);
@@ -2601,7 +2605,7 @@ fn encodeCustomOp(
     inputs: []const *ArrayBox,
     out_specs: []const OutputSpec,
     alloc_out: []*ArrayBox,
-    write_in_mask: u32,
+    write_set: ext.custom_kernel.WriteSet,
     comptime body: anytype,
     args: anytype,
 ) ext.Error!void {
@@ -2616,17 +2620,15 @@ fn encodeCustomOp(
         }
         const eff_outputs: []const *ArrayBox = alloc_out;
         if (sess.record_only) {
-            recordCapturedExternalBoxes(sess, inputs, write_in_mask);
-            recordCapturedExternalBoxes(sess, eff_outputs, 0xFFFF_FFFF);
+            recordCapturedExternalBoxes(sess, inputs, write_set, false);
+            recordCapturedExternalBoxes(sess, eff_outputs, null, true);
         } else if (sess.wave_engine) |we| {
-            wavePrepareOp(we, sess.enc, inputs, eff_outputs, write_in_mask);
+            wavePrepareOp(we, sess.enc, inputs, eff_outputs, write_set);
         }
         const sess_ep = sess.currentEpoch();
         if (sess_ep != EPOCH_NONE) {
             for (inputs, 0..) |ib, idx| {
-                const is_in_write = root.op_contract.isWriteInputSlot(write_in_mask, idx);
-                const rb = ib.rootBox();
-                if (is_in_write and rb.storage != .managed_payload) {
+                if (write_set.isWritten(idx)) {
                     ib.markWritten(sess_ep);
                 } else {
                     ib.markUsed(sess_ep);
@@ -2670,9 +2672,7 @@ fn encodeCustomOp(
     try st.openEagerLocked();
     const ep = st.openEpochLocked();
     for (inputs, 0..) |ib, idx| {
-        const is_in_write = root.op_contract.isWriteInputSlot(write_in_mask, idx);
-        const rb = ib.rootBox();
-        if (is_in_write and rb.storage != .managed_payload) {
+        if (write_set.isWritten(idx)) {
             ib.markWritten(ep);
         } else {
             ib.markUsed(ep);
@@ -2685,7 +2685,7 @@ fn encodeCustomOp(
         }
     }
     const enc = st.activeEncoderLocked();
-    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, write_in_mask);
+    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, write_set);
     const before = enc.dispatch_count;
     try @call(.auto, body, .{ &rt.ctx, enc, eff_outputs } ++ args);
     const added = enc.dispatch_count -| before;
@@ -4305,8 +4305,8 @@ pub export fn qs_mlx_prewarm_pool(budget_bytes: usize) callconv(.c) usize {
 }
 
 /// Eagerly register an array's underlying `.managed_payload` GPU buffer into Metal's
-/// `MTLResidencySet` (respecting `WEIGHT_RESIDENCY_MAX_BYTES`), without waiting for first GPU
-/// dispatch. Follow with `commitResidency()` once after registering model weights.
+/// `MTLResidencySet`, without waiting for first GPU dispatch. Follow with `commitResidency()`
+/// once after registering model weights.
 pub fn makeArrayResident(arr: mlx_array) void {
     const box = boxFromArr(arr) orelse return;
     if (box.storage == .empty) return;
@@ -11269,7 +11269,8 @@ const KernelBox = struct {
     header: []u8,
     ensure_row_contiguous: bool,
     atomic_outputs: bool,
-    write_in_mask: u32 = 0xFFFF_FFFF,
+    declared_write_inputs: ?u32 = null,
+    applied: bool = false,
     shape_infos: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.ShapeInfo = @splat(.{}),
     pso_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     pso_cache: std.AutoHashMapUnmanaged(u64, *const KernelPsoEntry) = .empty,
@@ -11378,35 +11379,56 @@ pub fn mlx_fast_metal_kernel_new(
     const n_in_info = @min(in_names.len, in_const.len);
     for (in_names[0..n_in_info], 0..) |s, i| in_const[i] = s;
     ext.custom_kernel.computeShapeInfosWithHeader(hdr, src, in_const[0..n_in_info], kb.shape_infos[0..n_in_info]);
-    kb.write_in_mask = ext.custom_kernel.computeWriteInMaskDesc(.{
-        .name = nm,
-        .input_names = in_const[0..n_in_info],
-        .output_names = &.{},
-        .source = src,
-        .header = hdr,
-        .atomic_outputs = atomic_outputs,
-    });
     return .{ .ctx = @ptrCast(kb) };
 }
 
-/// Explicitly set the writable-input bitmask on a `mlx_fast_metal_kernel` handle (`KernelBox`),
-/// overriding the source-text `computeWriteInMaskDesc` heuristic.
-/// Accepts `0` (all inputs read-only), `0xFFFF_FFFF` (conservative all-inputs-writable), or any
-/// bitmask using slots `0..30` (`(mask & 0x8000_0000) == 0`).
+/// Explicitly declare the writable-input bitmask on a `mlx_fast_metal_kernel` handle (`KernelBox`).
+/// - `0xFFFF_FFFF` clears the declaration (undeclared: `WriteSet.resolve` treats every mutable
+///   buffer-bound input as potentially written, exempting `.managed_payload` and `.tiny_const`).
+/// - Otherwise every set bit must be `< input_names.len` and `< MAX_METAL_BUFFERS` (bit 31 is
+///   always refused).
+/// - Refuses calls after the kernel has been applied (`Error.UnsupportedOperation`).
 pub fn setFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) ext.Error!void {
     const raw = kernel_ctx orelse return ext.Error.InvalidShape;
-    if (write_in_mask != 0xFFFF_FFFF and (write_in_mask & 0x8000_0000) != 0) {
-        return ext.Error.InvalidShape;
-    }
     const kb: *KernelBox = @ptrCast(@alignCast(raw));
-    kb.write_in_mask = write_in_mask;
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+    if (kb.applied) return ext.Error.UnsupportedOperation;
+    if (write_in_mask == 0xFFFF_FFFF) {
+        kb.declared_write_inputs = null;
+        return;
+    }
+    try ext.custom_kernel.WriteSet.checkDeclared(write_in_mask, kb.input_names.len);
+    kb.declared_write_inputs = write_in_mask;
 }
 
-/// Read the active writable-input bitmask on a `mlx_fast_metal_kernel` handle (for unit tests).
+/// Read the declared writable-input bitmask on a `mlx_fast_metal_kernel` handle (`0xFFFF_FFFF`
+/// when undeclared; for unit tests).
 pub fn getFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque) ext.Error!u32 {
     const raw = kernel_ctx orelse return ext.Error.InvalidShape;
-    const kb: *const KernelBox = @ptrCast(@alignCast(raw));
-    return kb.write_in_mask;
+    const kb: *KernelBox = @ptrCast(@alignCast(raw));
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+    return kb.declared_write_inputs orelse 0xFFFF_FFFF;
+}
+
+/// Read the optional declared writable-input mask (`null` = undeclared; for unit tests).
+pub fn getFastMetalKernelDeclaredWriteInputs(kernel_ctx: ?*anyopaque) ext.Error!?u32 {
+    const raw = kernel_ctx orelse return ext.Error.InvalidShape;
+    const kb: *KernelBox = @ptrCast(@alignCast(raw));
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+    return kb.declared_write_inputs;
+}
+
+/// Test-only helper: mark a `KernelBox` as applied to exercise post-apply declaration refusal
+/// without requiring a Metal GPU device.
+pub fn markFastMetalKernelAppliedForTest(kernel_ctx: ?*anyopaque) ext.Error!void {
+    const raw = kernel_ctx orelse return ext.Error.InvalidShape;
+    const kb: *KernelBox = @ptrCast(@alignCast(raw));
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+    kb.applied = true;
 }
 
 pub fn mlx_fast_metal_kernel_free(k: mlx_fast_metal_kernel) callconv(.c) c_int {
@@ -11570,6 +11592,27 @@ pub fn mlx_fast_metal_kernel_apply(
     for (kb.output_names, 0..) |nm, i| out_name_slices[i] = nm;
 
     const rt_ck = getRuntime() catch return -1;
+    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+    kb.applied = true;
+    const declared_write_inputs = kb.declared_write_inputs;
+    _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+
+    // Decision 3(a): on the MLX-compat path, `.managed_payload` (mmap'd weights) and
+    // `.tiny_const` (shared small host-created constant ring) are immutable for undeclared kernels.
+    var immutable_inputs: u32 = 0;
+    for (in_boxes[0..n_in], 0..) |ib, i| {
+        const rb = ib.rootBoxConst();
+        if (rb.storage == .managed_payload or rb.storage == .tiny_const) {
+            immutable_inputs |= (@as(u32, 1) << @as(u5, @intCast(i)));
+        }
+    }
+    // Single WriteSet resolution per apply so encoder binding, barriers, epochs, and capture agree.
+    const write_set = ext.custom_kernel.WriteSet.resolve(
+        declared_write_inputs,
+        in_tensors[0..n_in],
+        immutable_inputs,
+    );
+
     const desc: ext.custom_kernel.KernelDesc = .{
         .name = kb.name,
         .input_names = in_name_slices[0..kb.input_names.len],
@@ -11578,6 +11621,7 @@ pub fn mlx_fast_metal_kernel_apply(
         .header = kb.header,
         .atomic_outputs = kb.atomic_outputs,
         .math_mode = if (rt_ck.ctx.dev.isMlxMathOrder()) .precise else .fast,
+        .write_inputs = declared_write_inputs,
     };
 
     // Fast O(1) specialization cache on KernelBox: skips 30 KB MSL source generation & scanning on hit!
@@ -11627,6 +11671,7 @@ pub fn mlx_fast_metal_kernel_apply(
             grid: [3]u32,
             tg: [3]u32,
             init_v: ?f32,
+            ws: ext.custom_kernel.WriteSet,
         ) ext.Error!void {
             var out_ts: [16]ext.Tensor = undefined;
             for (out_bs, 0..) |ob, i| out_ts[i] = ob.tensor;
@@ -11694,12 +11739,12 @@ pub fn mlx_fast_metal_kernel_apply(
                 grid,
                 tg,
                 init_v,
-                kbox.write_in_mask,
+                ws,
             );
         }
     };
 
-    encodeCustomOp(in_boxes[0..n_in], out_specs[0..n_alloc], out_boxes[0..n_alloc], kb.write_in_mask, Runner.run, .{
+    encodeCustomOp(in_boxes[0..n_in], out_specs[0..n_alloc], out_boxes[0..n_alloc], write_set, Runner.run, .{
         kb,
         spec_key,
         desc,
@@ -11708,6 +11753,7 @@ pub fn mlx_fast_metal_kernel_apply(
         cfg.grid,
         cfg.tg,
         cfg.init_value,
+        write_set,
     }) catch return -1;
 
     var out_arrs: [16]mlx_array = undefined;

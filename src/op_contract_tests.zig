@@ -1227,14 +1227,16 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
     }
 
-    // Fails on main: non-custom-kernel pipelines (built-in, arbitrary, synthetic kernel_id=0)
-    // must be refused by custom_kernel.dispatchPsoRw / dispatchPso with 0 vtable calls,
+    const ro_ws = qs.custom_kernel.WriteSet.resolve(0, &.{in0}, 0);
+
+    // Non-custom-kernel pipelines (built-in, arbitrary, synthetic kernel_id=0)
+    // must be refused by custom_kernel.dispatchPsoRw with 0 vtable calls,
     // even when init_value != null.
     for ([_]qs.Pipeline{ pso_builtin, pso_other, pso_zero }) |bad_pso| {
         CountingMock.resetCounts();
         try testing.expectError(
             Error.UnvalidatedDispatch,
-            qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, bad_pso, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0, 0),
+            qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, bad_pso, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, 0.0, ro_ws),
         );
         try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
         try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
@@ -1244,28 +1246,77 @@ test "op_contract T1R: custom_kernel enforces family kernel_id and refuses non-f
     CountingMock.resetCounts();
     try testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0),
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
     try testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &.{}, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0),
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &.{}, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
     try testing.expectError(
         Error.InvalidShape,
-        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 0, 1, 1 }, .{ 16, 1, 1 }, null, 0),
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 0, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
     try testing.expectError(
         Error.UnsupportedOperation,
-        qs.custom_kernel.dispatchPsoRw(cuda_dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0),
+        qs.custom_kernel.dispatchPsoRw(cuda_dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
     );
     try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
     try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     // Valid custom_kernel pipeline succeeds via dispatchPsoRw and dispatch.
     CountingMock.resetCounts();
-    try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, 0);
+    try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{in0}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws);
     try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
     try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    // 64-bit lookup-table input (> u32::max elements, e.g. 56.85 GB uint8 [13_880_000, 4096])
+    // succeeds for custom Metal kernels that use 64-bit `ulong` byte indexing, while malformed
+    // per-dimension values (>= 2^31 wrapped to i32 / negative) and u64 byte-span overflows still
+    // fail closed with zero dispatches.
+    const big_in = makeBufTensor(0x30000, 0, &.{ 13_880_000, 4096 }, .uint8);
+    const big_span = try op_contract.computeSpanWithLimit(big_in.facts(), std.math.maxInt(u64));
+    try testing.expectEqual(@as(u64, 13_880_000 * 4096), big_span.elems);
+    try testing.expectEqual(@as(u64, 13_880_000 * 4096), big_span.byte_hi);
+    try testing.expectError(Error.InvalidShape, op_contract.computeSpan(big_in.facts()));
+
+    CountingMock.resetCounts();
+    try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws);
+    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    // Per-dimension boundary: maxInt(i32) (2^31 - 1) x 3 exceeds u32::max total elements but
+    // every dimension fits in signed 32-bit `const constant int* <name>_shape`, so it succeeds.
+    const max_i32_dim_in = makeBufTensor(0x30000, 0, &.{ std.math.maxInt(i32), 3 }, .uint8);
+    CountingMock.resetCounts();
+    try qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{max_i32_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws);
+    try testing.expectEqual(@as(usize, 1), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 1), CountingMock.dispatch_calls);
+
+    // Negative dimension (e.g. a 2^31 value wrapped into signed 32-bit `i32` shape storage)
+    // must be refused with InvalidShape and zero dispatches.
+    const dim_neg_wrap: i32 = @bitCast(@as(u32, 1 << 31));
+    var bad_dim_in = big_in;
+    bad_dim_in.shape[0] = dim_neg_wrap;
+    bad_dim_in.shape[1] = 1;
+    bad_dim_in.strides[0] = 1;
+    bad_dim_in.strides[1] = 1;
+    CountingMock.resetCounts();
+    try testing.expectError(
+        Error.InvalidShape,
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_dim_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
+    );
+    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
+
+    var bad_big_in = big_in;
+    bad_big_in.byte_offset = std.math.maxInt(u64) - 16;
+    CountingMock.resetCounts();
+    try testing.expectError(
+        Error.InvalidShape,
+        qs.custom_kernel.dispatchPsoRw(dev, &cache, &enc, pso_ck, &shape_infos, &.{bad_big_in}, &.{out0}, .{ 16, 1, 1 }, .{ 16, 1, 1 }, null, ro_ws),
+    );
+    try testing.expectEqual(@as(usize, 0), CountingMock.set_kernel_calls);
+    try testing.expectEqual(@as(usize, 0), CountingMock.dispatch_calls);
 
     CountingMock.resetCounts();
     try qs.custom_kernel.dispatch(

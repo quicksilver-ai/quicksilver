@@ -106,12 +106,9 @@ pub const WaveEngine = struct {
 
     /// Evaluate RAW/WAR/WAW hazards for one eager op and update tracked sets.
     /// Returns `true` iff the caller must emit `memoryBarrierBuffers()` before dispatching the op.
-    /// When `conservative_all_inputs` is `true` (e.g. `write_in_mask == 0xFFFF_FFFF` with non-empty
-    /// inputs), forces a barrier whenever prior activity exists in the open wave.
     pub fn prepareOp(
         self: *WaveEngine,
         refs: []const BufferRef,
-        conservative_all_inputs: bool,
     ) bool {
         if (!self.enabled) return false;
 
@@ -119,37 +116,31 @@ pub const WaveEngine = struct {
         const dirty_slice = self.dirty_writes[0..self.dirty_len];
         const reads_slice = self.recent_reads[0..self.reads_len];
 
-        if (conservative_all_inputs and self.hasPendingActivity()) {
-            need_barrier = true;
-        }
-
-        if (!need_barrier) {
-            for (refs) |r| {
-                if (r.buf_raw == 0) {
-                    if (r.is_inline) continue;
-                    // Unexpected non-inline null handle: force conservative barrier if any prior wave activity.
-                    if (self.hasPendingActivity()) {
-                        need_barrier = true;
-                        break;
-                    }
-                    continue;
-                }
-                if (r.is_managed and !r.is_write) {
-                    // Immutable weight-read fast path: skip O(N) scan when no managed buffer was written.
-                    if (self.dirty_has_managed and containsRaw(dirty_slice, r.buf_raw)) {
-                        need_barrier = true;
-                        break;
-                    }
-                    continue;
-                }
-                if (containsRaw(dirty_slice, r.buf_raw)) {
+        for (refs) |r| {
+            if (r.buf_raw == 0) {
+                if (r.is_inline) continue;
+                // Unexpected non-inline null handle: force conservative barrier if any prior wave activity.
+                if (self.hasPendingActivity()) {
                     need_barrier = true;
                     break;
                 }
-                if (r.is_write and ((r.is_managed and self.read_any_managed) or containsRaw(reads_slice, r.buf_raw))) {
+                continue;
+            }
+            if (r.is_managed and !r.is_write) {
+                // Immutable weight-read fast path: skip O(N) scan when no managed buffer was written.
+                if (self.dirty_has_managed and containsRaw(dirty_slice, r.buf_raw)) {
                     need_barrier = true;
                     break;
                 }
+                continue;
+            }
+            if (containsRaw(dirty_slice, r.buf_raw)) {
+                need_barrier = true;
+                break;
+            }
+            if (r.is_write and ((r.is_managed and self.read_any_managed) or containsRaw(reads_slice, r.buf_raw))) {
+                need_barrier = true;
+                break;
             }
         }
 
