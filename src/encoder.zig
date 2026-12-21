@@ -67,10 +67,15 @@ const HandlerPayload = struct {
 /// generational integer ID (`(gen << IDX_BITS) | idx`) cast through `void* ctx`. Any forged,
 /// stale, unready, or duplicate `ctx` value is rejected by table lookup without dereferencing
 /// `ctx` as a pointer, and fails closed in all build modes (including ReleaseFast).
+///
+/// Process-wide capacity is `TABLE_CAP = 2048` simultaneous in-flight command buffers (matching
+/// Metal's `maxCommandBufferCount:2048`, while each `HoldContext` limits itself to at most
+/// `MAX_INFLIGHT_CBS` pending handlers). Past 2048 concurrent in-flight CBs process-wide,
+/// `commitAsync` fails cleanly with `Error.OutOfMemory` instead of overflowing the table.
 const PayloadPool = struct {
     const MAX_CACHED: usize = 64;
-    const TABLE_CAP: usize = 1024;
-    const IDX_BITS: u6 = 10;
+    const TABLE_CAP: usize = 2048;
+    const IDX_BITS: u6 = 11;
     const IDX_MASK: usize = TABLE_CAP - 1;
     const NONE_IDX: u16 = 0xFFFF;
 

@@ -421,10 +421,16 @@ fn validatePluginVTableWithImage(
     return kind;
 }
 
-/// Single authoritative C ABI declaration for `"qs_backend_plugin_init"` (copy-out, §5.1 / §8.1).
+/// Versioned C ABI entry-point symbol exported by every ABI-3 backend plugin.
+pub const INIT_SYMBOL_V3: [:0]const u8 = "qs_backend_plugin_init_v3";
+/// Legacy ABI-2 unversioned entry-point symbol: checked ONLY for presence (never cast or called)
+/// so pre-v3 plugins fail cleanly with `PluginAbiMismatch` instead of crashing on the old 2-arg ABI.
+const LEGACY_INIT_SYMBOL_V2: [:0]const u8 = "qs_backend_plugin_init";
+
+/// Single authoritative C ABI declaration for `"qs_backend_plugin_init_v3"` (copy-out, §5.1 / §8.1).
 pub const QsBackendPluginInitFn = *const fn (?*QsBackendVTable, u32, ?*u32, ?*u32) callconv(.c) c_int;
 
-/// Single helper used by all four in-tree backend plugins to implement copy-out `qs_backend_plugin_init`.
+/// Single helper used by all four in-tree backend plugins to implement copy-out `qs_backend_plugin_init_v3`.
 pub fn copyOutPluginInit(
     src: *const QsBackendVTable,
     out_vt_opt: ?*QsBackendVTable,
@@ -781,8 +787,20 @@ fn dynSlotAdapter(comptime kind: BackendKind, comptime row: SlotMapping) @FieldT
                 };
                 obs.name[obs.name.len - 1] = 0;
                 obs.arch_name[obs.arch_name.len - 1] = 0;
-                var info = DeviceInfo.fromMetalObservation(obs);
-                if (ci.warp_size != 0) info.warp_size = ci.warp_size;
+                const info = DeviceInfo.fromMetalObservation(obs);
+                // When the host computed `lang_ver` from its own observation (`cfg.metal_language_version == 0`),
+                // verify the plugin's reported raw observation derives the same Metal language version.
+                if (cfg.metal_language_version == 0 and lang_ver != 0 and info.api_version != lang_ver) {
+                    if (c.device_release) |rel| rel(dev_handle);
+                    var pbuf: [256]u8 = undefined;
+                    const msg = std.fmt.bufPrint(
+                        &pbuf,
+                        "backend plugin Metal language version mismatch (PluginAbiMismatch, host_lang_ver=0x{x} plugin_api_version=0x{x})",
+                        .{ lang_ver, info.api_version },
+                    ) catch "backend plugin Metal language version mismatch (PluginAbiMismatch)";
+                    _ = setLastLoadDiag(kind, msg, "");
+                    return Error.PluginAbiMismatch;
+                }
                 out_info.* = info;
             } else {
                 const decoded_accel = std.enums.fromInt(hal.MatrixAccel, ci.matrix_accel) orelse {
@@ -1471,14 +1489,16 @@ pub fn inferBackendKindFromPath(path: []const u8) ?BackendKind {
 }
 
 /// Dynamically load a backend extension shared library (`.dylib` / `.so`) exporting
-/// `qs_backend_plugin_init` and register its host-copied `QsBackendVTable` into the active registry.
+/// `qs_backend_plugin_init_v3` and register its host-copied `QsBackendVTable` into the active registry.
 ///
 /// Plugin boundary contract (#896):
 /// 1. Opens and pins image base via `plugin_boundary.open(path_z)`.
-/// 2. Validates the `qs_backend_plugin_init` symbol via `plugin_boundary.acceptCode` BEFORE calling (B01).
-/// 3. Invokes copy-out `qs_backend_plugin_init(&vt_copy, sizeof, &written, &abi_ver)` into a zeroed
+/// 2. Looks up ONLY `qs_backend_plugin_init_v3`. If absent but legacy `qs_backend_plugin_init` is
+///    present, refuses immediately with `PluginAbiMismatch` without ever calling the legacy symbol.
+/// 3. Validates `qs_backend_plugin_init_v3` via `plugin_boundary.acceptCode` BEFORE calling (B01).
+/// 4. Invokes copy-out `qs_backend_plugin_init_v3(&vt_copy, sizeof, &written, &abi_ver)` into a zeroed
 ///    host buffer so the host never reads plugin-owned vtable or string pointers (B03/B05/B06/B08/B15).
-/// 4. Validates `written`, `abi_ver`, `struct_size`, inline NUL-terminated `name`/`version`, fallible
+/// 5. Validates `written`, `abi_ver`, `struct_size`, inline NUL-terminated `name`/`version`, fallible
 ///    `kind` enum, mandatory slots, and `plugin_boundary.acceptCode` on every non-null function slot (B09).
 pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     clearLastLoadDiag();
@@ -1487,11 +1507,21 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     const pre_abi_kind = expected_kind orelse inferred_kind;
 
     const image = plugin_boundary.open(path_z) catch return Error.PluginLoadFailed;
-    const sym = plugin_boundary.lookupSymbol(image, "qs_backend_plugin_init") orelse {
+    const sym = plugin_boundary.lookupSymbol(image, INIT_SYMBOL_V3) orelse {
+        // Presence check only: never cast or call the legacy 2-arg ABI-2 init symbol.
+        const has_legacy = plugin_boundary.lookupSymbol(image, LEGACY_INIT_SYMBOL_V2) != null;
         plugin_boundary.closeUnused(image);
+        if (has_legacy) {
+            _ = setLastLoadDiag(
+                pre_abi_kind,
+                "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 3 (PluginAbiMismatch): ",
+                path_z,
+            );
+            return Error.PluginAbiMismatch;
+        }
         return Error.PluginLoadFailed;
     };
-    // B01: verify `qs_backend_plugin_init` is executable code inside THIS opened image (never a
+    // B01: verify `qs_backend_plugin_init_v3` is executable code inside THIS opened image (never a
     // dependent library or data symbol) strictly BEFORE calling it.
     if (!plugin_boundary.acceptCode(image, @intFromPtr(sym))) {
         plugin_boundary.closeUnused(image);
@@ -1512,7 +1542,7 @@ pub fn loadBackendPlugin(path_z: [:0]const u8) Error!BackendKind {
     var abi_ver: u32 = 0;
     const init_rc = init_fn(&vt_copy, host_size, &written, &abi_ver);
 
-    // Never `dlclose` after `qs_backend_plugin_init` has run (process-lifetime residency invariant).
+    // Never `dlclose` after `qs_backend_plugin_init_v3` has run (process-lifetime residency invariant).
     if (init_rc != 0) {
         var pbuf: [320]u8 = undefined;
         const prefix = std.fmt.bufPrint(

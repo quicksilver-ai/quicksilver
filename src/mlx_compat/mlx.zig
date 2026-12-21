@@ -4653,7 +4653,12 @@ pub fn mlx_array_new_data(
                 box.release();
                 return .{ .ctx = null };
             };
-            ctx.dev.vt.copyH2D(ctx.queue.raw, box.tensor.mtl_buf.?, null, box.tensor.byte_offset + nb, box.tensor.byte_offset, src_bytes[0..nb]) catch {
+            const dst_len: usize = switch (box.storage) {
+                .pooled_buf => |entry| entry.pb.buf.len,
+                .arena_ref => if (tls_session) |sess| if (sess.arena) |ar| ar.buf.len else 0 else 0,
+                else => 0,
+            };
+            ctx.dev.vt.copyH2D(ctx.queue.raw, box.tensor.mtl_buf.?, null, dst_len, box.tensor.byte_offset, src_bytes[0..nb]) catch {
                 box.release();
                 return .{ .ctx = null };
             };

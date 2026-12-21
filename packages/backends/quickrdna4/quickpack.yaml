@@ -12,11 +12,11 @@ toolchain:
 entrypoints:
   default:
     library: zig-out/lib/libquickrdna4.so
-    symbol: qs_backend_plugin_init
+    symbol: qs_backend_plugin_init_v3
     build: zig build quickrdna4 -Doptimize=ReleaseFast
   rdna4:
     library: zig-out/lib/libquickrdna4.so
-    symbol: qs_backend_plugin_init
+    symbol: qs_backend_plugin_init_v3
     build: zig build quickrdna4 -Doptimize=ReleaseFast
     target: amdgcn-amdhsa
     arch: gfx1201

@@ -8,7 +8,7 @@ const version = @import("version.zig");
 
 const c_vtable: reg.QsBackendVTable = reg.exportZigVTable(&qs.backend.cuda.vtable, version.VERSION);
 
-pub export fn qs_backend_plugin_init(
+pub export fn qs_backend_plugin_init_v3(
     out_vt_opt: ?*reg.QsBackendVTable,
     out_cap: u32,
     out_written_opt: ?*u32,

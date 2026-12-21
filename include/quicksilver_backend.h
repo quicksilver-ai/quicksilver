@@ -4,14 +4,16 @@
 // `quickhip`) compiles as an independent shared library (`.dylib` / `.so`) installed
 // by `quickpack` (`qpk`) into `.quickpack/backends/` and discovered via `QUICKSILVER_BACKEND_PATH`.
 //
-// A backend extension exports a single C symbol:
-//   int qs_backend_plugin_init(
+// A backend extension exports a single versioned C symbol:
+//   int qs_backend_plugin_init_v3(
 //       QsBackendVTable* out_vt,
 //       uint32_t out_cap,
 //       uint32_t* out_written,
 //       uint32_t* out_abi_version);
 // Returning 0 copies the backend's VTable into the host-owned buffer and registers it into
-// Quicksilver's BackendRegistry. The host never reads a vtable pointer into plugin memory.
+// Quicksilver's BackendRegistry. The host never reads a vtable pointer into plugin memory,
+// and never calls the legacy unversioned `qs_backend_plugin_init` symbol (refusing ABI-2
+// plugins with PluginAbiMismatch by symbol presence alone).
 //
 // All backend kinds (Metal, CUDA, RDNA4, HIP) load under QS_BACKEND_ABI_VERSION
 // when struct_size matches and every mandatory vtable slot for that kind is non-null.
@@ -340,8 +342,10 @@ typedef struct QsBackendVTable {
     size_t (*last_error)(char* buf, size_t cap);
 } QsBackendVTable;
 
-// Exported symbol `"qs_backend_plugin_init"` MUST be a code symbol inside the plugin image
+// Exported symbol `"qs_backend_plugin_init_v3"` MUST be a code symbol inside the plugin image
 // (verified via `acceptCode` before calling) matching `QsBackendPluginInitFn`.
+// Legacy ABI-2 plugins exporting only `"qs_backend_plugin_init"` are refused with
+// `PluginAbiMismatch` without ever calling the old symbol.
 // The host passes a zeroed host buffer (`out_vt`, `out_cap = sizeof(QsBackendVTable)`).
 // On return 0, the plugin writes `*out_written = sizeof(QsBackendVTable)`,
 // `*out_abi_version = QS_BACKEND_ABI_VERSION`, and copies its `QsBackendVTable` into `*out_vt`.

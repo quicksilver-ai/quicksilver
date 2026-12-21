@@ -615,7 +615,7 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
         \\    .version = "0.1.0",
         \\    .last_error = dummy_err,
         \\};
-        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
         \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
         \\    *out_vt = g_vt;
         \\    *out_written = sizeof(QsBackendVTable);
@@ -688,7 +688,7 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
         \\    .cmd_release = s_rel,
         \\    .last_error = dummy_err,
         \\};
-        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
         \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
         \\    *out_vt = g_vt;
         \\    *out_written = sizeof(QsBackendVTable);

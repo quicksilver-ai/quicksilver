@@ -58,15 +58,7 @@ const linux_dl = if (builtin.os.tag == .linux) struct {
         l_next: ?*LinkMap,
         l_prev: ?*LinkMap,
     };
-    const DlPhdrInfo = extern struct {
-        dlpi_addr: usize,
-        dlpi_name: ?[*:0]const u8,
-        dlpi_phdr: ?[*]const std.elf.Elf64_Phdr,
-        dlpi_phnum: u16,
-    };
-    const PhdrCallback = *const fn (info: *DlPhdrInfo, size: usize, data: ?*anyopaque) callconv(.c) c_int;
     extern "c" fn dlinfo(handle: ?*anyopaque, request: c_int, info: *anyopaque) c_int;
-    extern "c" fn dl_iterate_phdr(cb: PhdrCallback, data: ?*anyopaque) c_int;
 } else struct {};
 
 var g_self_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
@@ -206,8 +198,10 @@ pub fn lookupSymbol(image: Image, sym_z: [:0]const u8) ?*anyopaque {
     return dlsym(h, sym_z.ptr);
 }
 
-/// Closes an opened image handle ONLY when no plugin code has executed in the process.
-/// Once any plugin function has been invoked, the image stays resident for process lifetime.
+/// Closes an opened image handle before any plugin init symbol has been invoked
+/// (e.g. missing symbol, legacy ABI-2 refusal, or `acceptCode` refusal on init).
+/// Note that `dlopen` itself may already have executed shared-library constructors;
+/// once `qs_backend_plugin_init_v3` is invoked, the image stays resident for process lifetime.
 pub fn closeUnused(image: Image) void {
     if (image.handle) |h| {
         _ = dlclose(h);
@@ -307,15 +301,14 @@ fn linuxAddressInExecPtLoad(image_base: usize, fp: usize) bool {
         matched: bool = false,
     };
     const Cb = struct {
-        fn visit(info: *linux_dl.DlPhdrInfo, _: usize, data: ?*anyopaque) callconv(.c) c_int {
+        fn visit(info: *std.c.dl_phdr_info, _: usize, data: ?*anyopaque) callconv(.c) c_int {
             const ctx: *Ctx = @ptrCast(@alignCast(data orelse return 0));
-            if (info.dlpi_addr != ctx.base) return 0;
-            const phdrs = info.dlpi_phdr orelse return 1;
-            for (phdrs[0..info.dlpi_phnum]) |ph| {
-                if (ph.p_type != std.elf.PT_LOAD) continue;
-                if ((ph.p_flags & std.elf.PF_X) == 0) continue;
-                const seg_start = info.dlpi_addr +% ph.p_vaddr;
-                const seg_end = seg_start +% ph.p_memsz;
+            if (info.addr != ctx.base) return 0;
+            for (info.phdr[0..info.phnum]) |ph| {
+                if (ph.type != .LOAD) continue;
+                if (!ph.flags.X) continue;
+                const seg_start = info.addr +% ph.vaddr;
+                const seg_end = seg_start +% ph.memsz;
                 if (seg_end < seg_start) continue;
                 if (ctx.fp >= seg_start and ctx.fp < seg_end) {
                     ctx.matched = true;
@@ -326,7 +319,7 @@ fn linuxAddressInExecPtLoad(image_base: usize, fp: usize) bool {
         }
     };
     var ctx: Ctx = .{ .base = image_base, .fp = fp };
-    _ = linux_dl.dl_iterate_phdr(Cb.visit, &ctx);
+    _ = std.c.dl_iterate_phdr(Cb.visit, &ctx);
     return ctx.matched;
 }
 

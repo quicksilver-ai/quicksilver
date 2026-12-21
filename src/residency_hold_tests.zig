@@ -4643,3 +4643,63 @@ test "B18: completion trampoline refuses forged/unmapped ctx_raw via host ID tab
     try std.testing.expect(std.mem.indexOf(u8, stderr_text, "B18_BEFORE_FORGED") != null);
     try std.testing.expect(std.mem.indexOf(u8, stderr_text, "completion trampoline") != null);
 }
+
+test "B18: completion-ID table exhaustion at 2048 in-flight CBs returns OutOfMemory cleanly and recovers on completion" {
+    const posix = struct {
+        extern "c" fn fork() std.c.pid_t;
+        extern "c" fn _exit(status: c_int) noreturn;
+    };
+
+    const pid = posix.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        const Run = struct {
+            fn go() !void {
+                FakeBackend.reset();
+                const stream: qs.Stream = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x2000) };
+                // Create enough HoldContexts (each supports up to MAX_INFLIGHT_CBS=10) to fill
+                // all 2048 slots in the process-wide PayloadPool completion-ID table.
+                const NUM_CTXS = 256;
+                var hcs: [NUM_CTXS]*qs.HoldContext = undefined;
+                for (0..NUM_CTXS) |i| {
+                    hcs[i] = try createQueueHc(stream);
+                }
+
+                var first_cb: ?*FakeCb = null;
+                var count: usize = 0;
+                while (count < 2048) : (count += 1) {
+                    const hc = hcs[count / 8];
+                    var cb = try qs.CommandBuffer.beginWithHoldContext(stream, false, hc);
+                    const raw_cb = FakeBackend.g_last_cb.load(.acquire) orelse return error.MissingRawCb;
+                    if (first_cb == null) first_cb = raw_cb;
+                    try cb.commitAsync();
+                }
+
+                // 2049th in-flight CB must fail cleanly with Error.OutOfMemory (never panic or overflow).
+                var cb_over = try qs.CommandBuffer.beginWithHoldContext(stream, false, hcs[NUM_CTXS - 1]);
+                if (cb_over.commitAsync()) |_| {
+                    return error.ExpectedTableFullOom;
+                } else |err| {
+                    if (err != qs.Error.OutOfMemory) return error.WrongTableFullErr;
+                }
+                cb_over.release();
+
+                // Completing one CB frees its slot so the next commitAsync succeeds.
+                const fcb = first_cb.?;
+                fcb.handler_fn.?(fcb.handler_ctx, 0);
+                var cb_after = try qs.CommandBuffer.beginWithHoldContext(stream, false, hcs[NUM_CTXS - 1]);
+                try cb_after.commitAsync();
+            }
+        };
+        Run.go() catch |err| {
+            std.debug.print("B18 table exhaustion child failed: {s}\n", .{@errorName(err)});
+            posix._exit(2);
+        };
+        posix._exit(0);
+    }
+
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    const ustatus: u32 = @bitCast(status);
+    try std.testing.expect(std.c.W.IFEXITED(ustatus) and std.c.W.EXITSTATUS(ustatus) == 0);
+}

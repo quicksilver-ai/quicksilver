@@ -3366,12 +3366,12 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369) + 6 production raw path-op FS-N entries (#909).
     try std.testing.expectEqual(@as(usize, 12), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (40 allow rows, 12 follow-up #909 rows, 2 owner rows).
+    // FS-N5 whole-repo extern gate invariants (38 allow rows after plugin_boundary consolidation, 12 follow-up #909 rows, 2 owner rows).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
     try std.testing.expectEqual(@as(usize, 2), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 40), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 38), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);
@@ -3988,7 +3988,7 @@ test "FS-N std_path_gate: deny-by-default std paths, N1-N3, B1/B2, O2, and rev 2
             defer r2.deinit(a);
             try std.testing.expectEqual(@as(usize, 0), r2.findings.items.len);
 
-            var r3 = try runCombo(a, &combo, "src/backend/registry.zig", "const std = @import(\"std\");\npub fn f() void { _ = std.c.dlopen(\"a\", .{}); }\n");
+            var r3 = try runCombo(a, &combo, "src/plugin_boundary.zig", "const std = @import(\"std\");\npub fn f() void { _ = std.c.dlopen(\"a\", .{}); }\n");
             defer r3.deinit(a);
             try std.testing.expectEqual(@as(usize, 0), r3.findings.items.len);
         }
@@ -4522,7 +4522,7 @@ fn runExternGateFixture(
         .{ .path = "src/backend/registry.zig", .src = "pub const X = 0;\n" },
         .{ .path = "src/backend/backend.zig", .src = "pub const X = 0;\n" },
         .{ .path = "src/backend/metal.zig", .src = "pub extern \"c\" fn qs_buffer_create() void;\n" },
-        .{ .path = "src/ext/plugin_registry.zig", .src = "extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n" },
+        .{ .path = "src/plugin_boundary.zig", .src = "extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n" },
     };
 
     for (default_stubs) |stub| {
@@ -4714,11 +4714,11 @@ test "FS-N5 extern_gate & FS-N6 no_inline_asm: catches all extern/asm forms, enf
         }
     }
 
-    // Owner row with `allow_pub = false` (plugin_registry.zig) rejects `pub extern "c" fn dlopen`.
+    // Owner row with `allow_pub = false` (plugin_boundary.zig) rejects `pub extern "c" fn dlopen`.
     {
         const pub_dlopen = "pub extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n";
         try expectCleanParse(a, pub_dlopen);
-        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "src/ext/plugin_registry.zig", .src = pub_dlopen }}, NO_ALLOW);
+        var r = try runExternGateFixture(a, fsn5, &.{.{ .path = "src/plugin_boundary.zig", .src = pub_dlopen }}, NO_ALLOW);
         defer r.deinit(a);
         try std.testing.expect(hasFindingId(&r, "FS-N5"));
     }

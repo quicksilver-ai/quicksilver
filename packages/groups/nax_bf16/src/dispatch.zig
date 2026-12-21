@@ -2107,15 +2107,27 @@ test "nax_bf16 dispatch: C-plugin compile with unreported static TG memory fails
         var compile_calls: usize = 0;
         var reported_static_tg: ?u32 = 20480;
 
-        fn deviceInitDefault(_: qs.backend.BackendConfig, out_info: *qs.DeviceInfo) qs.Error!*anyopaque {
-            out_info.* = .{
-                .backend = .metal,
-                .max_threads_per_block = 1024,
-                .warp_size = 32,
-                .shared_mem_per_block_bytes = 32768,
-                .has_unified_memory = true,
-                .matrix_accel = .apple_nax,
+        fn deviceInitDefault(cfg: qs.backend.BackendConfig, out_info: *qs.DeviceInfo) qs.Error!*anyopaque {
+            var obs: qs.qd_observe.QdObservation = .{
+                .max_threadgroup_memory_length = 32768,
+                .max_threads_per_threadgroup = 1024,
+                .has_unified_memory = 1,
+                .supports_apple10 = 1,
+                .os_at_least_macos_26_2 = 1,
             };
+            const arch = "applegpu_g17s";
+            @memcpy(obs.arch_name[0..arch.len], arch);
+            if (cfg.metal_language_version >= ((4 << 16) | 1)) {
+                obs.os_at_least_macos_27 = 1;
+                obs.os_at_least_macos_26 = 1;
+                obs.os_at_least_macos_15 = 1;
+            } else if (cfg.metal_language_version >= (4 << 16)) {
+                obs.os_at_least_macos_26 = 1;
+                obs.os_at_least_macos_15 = 1;
+            } else if (cfg.metal_language_version >= ((3 << 16) | 2)) {
+                obs.os_at_least_macos_15 = 1;
+            }
+            out_info.* = qs.DeviceInfo.fromMetalObservation(obs);
             return @ptrFromInt(0x1000);
         }
         fn deviceRelease(_: *anyopaque) void {}
@@ -2133,8 +2145,8 @@ test "nax_bf16 dispatch: C-plugin compile with unreported static TG memory fails
             return b;
         }
         fn bufferRelease(_: *anyopaque) void {}
-        fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) qs.Error!void {}
-        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) qs.Error!void {}
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
         fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
             compile_calls += 1;
             return .{
@@ -2208,6 +2220,7 @@ test "nax_bf16 dispatch: C-plugin compile with unreported static TG memory fails
             .copyH2D = copyH2D,
             .copyD2H = copyD2H,
             .kernelCompile = kernelCompile,
+            .kernelCompileFc = null,
             .kernelRelease = kernelRelease,
             .eventCreate = eventCreate,
             .eventRelease = eventRelease,

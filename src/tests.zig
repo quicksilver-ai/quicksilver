@@ -1294,9 +1294,20 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
             dev_init_flags = cfg.flags;
             if ((cfg.flags & ~reg.QS_BACKEND_CONFIG_FLAG_EAGER_V2) != 0) return reg.QS_BACKEND_INIT_ERR_CONFIG;
             out_info.backend = @intFromEnum(qs.BackendKind.metal);
+            if (cfg.metal_language_version >= ((4 << 16) | 1)) {
+                out_info.os_at_least_macos_27 = 1;
+                out_info.os_at_least_macos_26 = 1;
+                out_info.os_at_least_macos_15 = 1;
+            } else if (cfg.metal_language_version >= (4 << 16)) {
+                out_info.os_at_least_macos_26 = 1;
+                out_info.os_at_least_macos_15 = 1;
+            } else if (cfg.metal_language_version >= ((3 << 16) | 2)) {
+                out_info.os_at_least_macos_15 = 1;
+            }
             out_dev.* = @ptrFromInt(0x1010);
             return reg.QS_BACKEND_INIT_OK;
         }
+        fn devRel(_: ?*anyopaque) callconv(.c) void {}
         fn archName(_: ?*anyopaque, out_buf_opt: ?[*]u8, cap: usize) callconv(.c) c_int {
             const out_buf = out_buf_opt orelse return -1;
             arch_calls += 1;
@@ -1366,6 +1377,7 @@ test "PG-V1 T1/T3/T4 (#531): recording C vtable forwards all 8 new slots, config
 
     var rec_c = reg.exportZigVTable(&hal.metal.vtable, "0.2.0");
     rec_c.device_init_default = Rec.devInit;
+    rec_c.device_release = Rec.devRel;
     rec_c.device_arch_name = Rec.archName;
     rec_c.residency_add = Rec.resAdd;
     rec_c.residency_remove = Rec.resRem;
@@ -8870,6 +8882,7 @@ test "pool: setSlcBudget stores static chip SLC budget without quickdevice impor
             .copyH2D = undefined,
             .copyD2H = undefined,
             .kernelCompile = undefined,
+            .kernelCompileFc = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -8963,6 +8976,7 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
             .copyH2D = undefined,
             .copyD2H = undefined,
             .kernelCompile = undefined,
+            .kernelCompileFc = null,
             .kernelRelease = undefined,
             .eventCreate = undefined,
             .eventRelease = undefined,
@@ -9189,12 +9203,12 @@ test "FnConstants: Device and C exporter route validated *const FnConstants thro
         var seen: qs.FnConstants = .{};
         fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
             plain += 1;
-            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x400), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, fc: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
             with_fc += 1;
             seen = fc.*;
-            return .{ .raw = @ptrFromInt(0x410), .max_threads_per_block = 1024, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x410), .max_threads_per_block = 1024, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn vtable(comptime fc_slot: bool) qs.backend.VTable {
             var v = qs.backend.cuda.vtable;
@@ -9296,4 +9310,15 @@ test "metal copyH2D/copyD2H uses host_ptr directly without dereferencing raw Met
     try std.testing.expectError(qs.Error.InvalidShape, vt.copyH2D(sentinel_stream, sentinel_buf, &backing, 8, 4, payload));
     try std.testing.expectError(qs.Error.BufferAllocFailed, vt.copyD2H(sentinel_stream, &readback, sentinel_buf, null, backing.len, 0));
     try std.testing.expectError(qs.Error.InvalidShape, vt.copyD2H(sentinel_stream, &readback, sentinel_buf, &backing, 8, 4));
+}
+
+test "plugin-vtable B1: legacy qs_backend_plugin_init is only presence-checked via lookupSymbol and never called" {
+    const src = @embedFile("backend/registry.zig");
+    // Ensure the legacy unversioned string literal appears at most once (its constant decl)
+    // and is only passed to `plugin_boundary.lookupSymbol(...) != null`.
+    const needle = "\"qs_backend_plugin_init\"";
+    const first = std.mem.indexOf(u8, src, needle) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfPos(u8, src, first + needle.len, needle));
+    try std.testing.expect(std.mem.indexOf(u8, src, "plugin_boundary.lookupSymbol(image, LEGACY_INIT_SYMBOL_V2) != null") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, src, "LEGACY_INIT_SYMBOL_V2) orelse"));
 }

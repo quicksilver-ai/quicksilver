@@ -51,19 +51,20 @@ Four backend kinds exist (`BackendKind`):
 
 #### Backend plugins
 
-A backend plugin is a shared library (`libquickmetal.dylib`, `libquickcuda.so`, `libquickrdna4.so`, `libquickhip.so`) that exports `qs_backend_plugin_init`. The function returns a `QsBackendVTable` and the ABI version that the plugin was built for. [`include/quicksilver_backend.h`](../include/quicksilver_backend.h) is the contract. It defines every slot, which slots are mandatory, the return codes, and the call rules, such as the exactly-once completion handler.
+A backend plugin is a shared library (`libquickmetal.dylib`, `libquickcuda.so`, `libquickrdna4.so`, `libquickhip.so`) that exports `qs_backend_plugin_init_v3`. The function copies a `QsBackendVTable` into a host-owned buffer and writes the byte count and ABI version that the plugin was built for. [`include/quicksilver_backend.h`](../include/quicksilver_backend.h) is the contract. It defines every slot, which slots are mandatory, the return codes, and the call rules, such as the exactly-once completion handler.
 
 **ABI version rule.** `QS_BACKEND_ABI_VERSION` is `3`. Any change to the invocation contract in `include/quicksilver_backend.h` must bump `QS_BACKEND_ABI_VERSION` in the same PR. The invocation contract includes the call rules, such as who frees what and how often a callback runs, not only the struct layout. The `abi-facts-test` build step checks only that the Zig and C layouts and constants agree. Reviewers enforce the bump for call-rule changes.
 
 **Discovery.** The runtime looks for plugins once per process, the first time it resolves a backend. It scans each directory in `QUICKSILVER_BACKEND_PATH` (colon-separated) and then `.quickpack/backends/` in the working directory. It loads only the known file names for each kind, in name order. For Metal these are `libquickmetal`, `quickmetal`, and `libquicksilver_backend_metal`, with `.dylib`. The other kinds use the same three patterns. The first plugin that loads for a kind wins. A later plugin for the same kind is skipped with `AlreadyLoaded`.
 
-**Load checks.** If `dlopen` fails or the library does not export `qs_backend_plugin_init`, the load fails with `PluginLoadFailed`. The loader refuses a plugin with `PluginAbiMismatch` when any of these is true:
-- `qs_backend_plugin_init` returns non-zero, or returns a null vtable.
+**Load checks.** If `dlopen` fails or the library exports neither `qs_backend_plugin_init_v3` nor the legacy `qs_backend_plugin_init`, the load fails with `PluginLoadFailed`. The loader refuses a plugin with `PluginAbiMismatch` when any of these is true:
+- Only the legacy unversioned `qs_backend_plugin_init` symbol is present (refused without calling it).
+- `qs_backend_plugin_init_v3` fails `acceptCode`, returns non-zero, or writes `out_written != sizeof(QsBackendVTable)`.
 - The reported ABI version is not `QS_BACKEND_ABI_VERSION`.
-- `struct_size` is not the host's `sizeof(QsBackendVTable)`.
-- The kind is unknown, or a mandatory slot is null. A Metal plugin must fill every slot. For every kind, the three residency slots are all-or-none.
+- `struct_size` is not the host's `sizeof(QsBackendVTable)`, or inline `name`/`version` lacks a NUL terminator.
+- The kind is unknown, a mandatory slot is null, or any non-null slot fails `acceptCode`. A Metal plugin must fill every slot. For every kind, the three residency slots are all-or-none.
 
-The loader never calls `dlclose` on a plugin after `qs_backend_plugin_init` has run, even when it refuses the plugin.
+The loader never calls `dlclose` on a plugin after `qs_backend_plugin_init_v3` has run, even when it refuses the plugin.
 
 **Selection.** For each kind, the runtime uses the loaded plugin if there is one. Otherwise it uses the built-in vtable for that kind. If a plugin for a kind failed to load and no other plugin of that kind loaded, the kind is poisoned. `getVTable` and `defaultVTable` then return the recorded error. The runtime never falls back to the built-in backend in that case. To recover, rebuild the plugin or remove it. `qs_backend_load`, `qs_backend_discover`, `qs_backend_is_loaded`, and `qs_backend_name` expose the same loader to C callers.
 

@@ -969,6 +969,12 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
     try std.testing.expectEqual(@as(u32, 22), try RunOne.exec(&ctx, pa, &out_buf, out_u32, tt));
     try std.testing.expectEqual(@as(u32, 13), try RunOne.exec(&ctx, pb, &out_buf, out_u32, tt));
 
+    // Signed int32 function constant (`fc_signed_k`, MTLDataTypeInt bitcast check).
+    var fc_signed: qs.FnConstants = .{};
+    try fc_signed.putInt32(3, -7);
+    const p_signed = try ctx.pipelines.getOrCompileStaticFc(ctx.dev, .msl, fc_probe_msl, "fc_signed_k", .precise, &fc_signed);
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFF9), try RunOne.exec(&ctx, p_signed, &out_buf, out_u32, tt));
+
     // Required constant missing on MSL -> PipelineCompileFailed naming the missing constant.
     try std.testing.expectError(
         qs.Error.PipelineCompileFailed,
@@ -1042,7 +1048,7 @@ test "gpu: fc-specialize T1-T5 and function-constant specialization across MSL, 
     ));
     const p_pre = try ctx.pipelines.getOrCompileStatic(ctx.dev, .msl, fc_probe_msl, "fc_opt_k", .fast);
     try std.testing.expectEqual(@as(u32, 15), try RunOne.exec(&ctx, p_pre, &out_buf, out_u32, tt));
-    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.test_probes.qs_library_is_precompiled(
+    try std.testing.expectEqual(@as(c_int, 1), qs.backend.metal.c.qs_library_is_precompiled(
         ctx.dev.raw,
         fc_probe_msl.ptr,
         fc_probe_msl.len,

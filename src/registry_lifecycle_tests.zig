@@ -155,7 +155,7 @@ const FAKE_CORE_C_DEFS =
 ;
 
 const FAKE_COPYOUT_INIT =
-    \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+    \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
     \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
     \\    *out_vt = g_vt;
     \\    *out_written = sizeof(QsBackendVTable);
@@ -1402,7 +1402,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-3; incomplete/bad-ABI
             \\    .version = "0.1.0",
             \\    .last_error = dummy_err,
             \\};
-            \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+            \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
             \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
             \\    *out_vt = g_vt;
             \\    *out_written = sizeof(QsBackendVTable);
@@ -1449,7 +1449,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-3; incomplete/bad-ABI
             \\    .version = "0.1.0",
             \\    .last_error = dummy_err,
             \\};
-            \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+            \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
             \\    (void)out_vt; (void)out_cap; (void)out_written;
             \\    if (out_abi) *out_abi = QS_BACKEND_ABI_VERSION;
             \\    return -1;
@@ -1479,7 +1479,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-3; incomplete/bad-ABI
             \\    .version = "1.2.3",
             \\    .last_error = dummy_err,
             \\};
-            \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+            \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
             \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
             \\    *out_vt = g_vt;
             \\    *out_written = sizeof(QsBackendVTable);
@@ -1514,7 +1514,7 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-3; incomplete/bad-ABI
             \\    .version = "2.0.0",
             \\    .last_error = dummy_err,
             \\};
-            \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+            \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
             \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
             \\    *out_vt = g_vt;
             \\    *out_written = sizeof(QsBackendVTable);
@@ -1612,6 +1612,13 @@ test "PG-V1 T2 (#531): missing mandatory C slot refused with PluginAbiMismatch n
         try std.testing.expect(std.mem.indexOf(u8, diag, "quickmetal") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "0.2.0") != null);
         try std.testing.expect(std.mem.indexOf(u8, diag, "metal") != null);
+
+        // ABI-3 Metal plugin missing `kernel_compile_fc` is refused at load naming `kernel_compile_fc`.
+        var metal_no_fc = reg.exportZigVTable(&qs.backend.metal.vtable, "0.2.0");
+        metal_no_fc.kernel_compile_fc = null;
+        diag_buf = @splat(0);
+        try std.testing.expectError(qs.Error.PluginAbiMismatch, reg.validatePluginVTable(&metal_no_fc, .metal, &diag_buf));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag_buf, 0), "kernel_compile_fc") != null);
     }
 
     // T2b: Real compiled C CUDA plugin at ABI 3 with one mandatory core slot (`cmd_begin`)
@@ -2528,7 +2535,7 @@ test "#776: loadBackendPlugin checks abi_ver before struct validation, scanBacke
     const poison_abi1_src =
         \\#include "quicksilver_backend.h"
         \\#include <stdint.h>
-        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
         \\    (void)out_vt; (void)out_cap;
         \\    if (out_written) *out_written = sizeof(QsBackendVTable);
         \\    if (out_abi) *out_abi = 1u;
@@ -2607,7 +2614,7 @@ test "plugin-vtable §8 (B03/B05/B06/B08): copy-out out_written mismatch, unterm
     // 1. Copy-out `out_written != sizeof(QsBackendVTable)` (short write & over-report) refused.
     const short_written_src =
         \\#include "quicksilver_backend.h"
-        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
         \\    (void)out_vt; (void)out_cap;
         \\    *out_written = (uint32_t)(sizeof(QsBackendVTable) - 8);
         \\    *out_abi = QS_BACKEND_ABI_VERSION;
@@ -2625,7 +2632,7 @@ test "plugin-vtable §8 (B03/B05/B06/B08): copy-out out_written mismatch, unterm
     reg.clearDiscoveryFailuresForTest();
     const over_written_src =
         \\#include "quicksilver_backend.h"
-        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
         \\    (void)out_vt; (void)out_cap;
         \\    *out_written = (uint32_t)(sizeof(QsBackendVTable) + 8);
         \\    *out_abi = QS_BACKEND_ABI_VERSION;
@@ -2655,7 +2662,7 @@ test "plugin-vtable §8 (B03/B05/B06/B08): copy-out out_written mismatch, unterm
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
         \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
         \\    *out_vt = g_vt;
         \\    memset(out_vt->name, 'A', sizeof(out_vt->name));
@@ -2685,7 +2692,7 @@ test "plugin-vtable §8 (B03/B05/B06/B08): copy-out out_written mismatch, unterm
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
         \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
         \\    *out_vt = g_vt;
         \\    memset(out_vt->version, '9', sizeof(out_vt->version));
@@ -2715,7 +2722,7 @@ test "plugin-vtable §8 (B03/B05/B06/B08): copy-out out_written mismatch, unterm
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
         \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
         \\    *out_vt = g_vt;
         \\    /* Clobber plugin's own static copy immediately after copy-out. */
@@ -2757,7 +2764,7 @@ test "plugin-vtable §8 (B01): init symbol resolved from a dependent library is 
     const dep_dir = try std.fmt.allocPrint(allocator, "{s}/b01_dep_dir", .{root});
     defer allocator.free(dep_dir);
 
-    // Dependent library exports `qs_backend_plugin_init` and a marker symbol `dep_anchor`.
+    // Dependent library exports `qs_backend_plugin_init_v3` and a marker symbol `dep_anchor`.
     const dep_src =
         \\#include "quicksilver_backend.h"
         \\
@@ -2784,8 +2791,8 @@ test "plugin-vtable §8 (B01): init symbol resolved from a dependent library is 
     const dep_path = try compileSharedCExtra(allocator, &tmp, root, "b01_dep.c", dep_out, dep_src, dep_extra);
     defer allocator.free(dep_path);
 
-    // Plugin itself defines NO `qs_backend_plugin_init`, but links against `libdep_init` so
-    // `dlsym(plugin_handle, "qs_backend_plugin_init")` resolves into `libdep_init` (different dli_fbase).
+    // Plugin itself defines NO `qs_backend_plugin_init_v3`, but links against `libdep_init` so
+    // `dlsym(plugin_handle, "qs_backend_plugin_init_v3")` resolves into `libdep_init` (different dli_fbase).
     const wrapper_src =
         \\extern int dep_anchor(void);
         \\int plugin_dummy(void) { return dep_anchor(); }
@@ -2806,15 +2813,75 @@ test "plugin-vtable §8 (B01): init symbol resolved from a dependent library is 
     reg.clearDiscoveryFailuresForTest();
     defer reg.clearDiscoveryFailuresForTest();
 
-    // First verify `dlsym` really resolves `qs_backend_plugin_init` through the dependent library
+    // First verify `dlsym` really resolves `qs_backend_plugin_init_v3` through the dependent library
     // (if the linker dropped the dep, the test would pass vacuously on missing symbol!).
     const raw_h = dlopen(wrapper_path.ptr, RTLD_NOW | RTLD_LOCAL) orelse return error.TestUnexpectedResult;
     defer _ = dlclose(raw_h);
-    try std.testing.expect(dlsym(raw_h, "qs_backend_plugin_init") != null);
+    try std.testing.expect(dlsym(raw_h, "qs_backend_plugin_init_v3") != null);
 
     try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(wrapper_path));
     try std.testing.expect(reg.hasLoadFailure(.cuda));
     try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "failed acceptCode") != null);
+}
+
+test "plugin-vtable §5.1 B03 (B1): legacy 2-arg ABI-2 qs_backend_plugin_init is refused without calling it; missing both yields PluginLoadFailed" {
+    const allocator = std.testing.allocator;
+    const reg = qs.BackendRegistry;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, "b1_legacy_abi2_dir");
+    try tmp.dir.createDirPath(std.testing.io, "b1_no_symbol_dir");
+
+    reg.clearDiscoveryFailuresForTest();
+    defer reg.clearDiscoveryFailuresForTest();
+
+    // 1. Exact 2-arg ABI-2 signature from origin/main:include/quicksilver_backend.h, exporting ONLY
+    //    unversioned `qs_backend_plugin_init` (no `_v3`). If the ABI-3 host ever called it with
+    //    4 args (`out_vt, out_cap=sizeof, out_written, out_abi`), writing `*out_abi = 2` would
+    //    dereference `out_cap` (~0x1c0) and SIGSEGV.
+    const legacy_abi2_src =
+        \\#include <stdint.h>
+        \\typedef struct LegacyVTable {
+        \\    uint32_t struct_size;
+        \\    uint8_t kind;
+        \\    const char* name;
+        \\    const char* version;
+        \\} LegacyVTable;
+        \\static const LegacyVTable g_vt = {
+        \\    .struct_size = sizeof(LegacyVTable),
+        \\    .kind = 0,
+        \\    .name = "legacy_real_abi2",
+        \\    .version = "2.0.0",
+        \\};
+        \\int qs_backend_plugin_init(const LegacyVTable** out_vt, uint32_t* out_abi) {
+        \\    *out_vt = &g_vt;
+        \\    *out_abi = 2u;
+        \\    return 0;
+        \\}
+    ;
+    const legacy_out = try std.fmt.allocPrint(allocator, "b1_legacy_abi2_dir/libquickmetal{s}", .{dylibSuffix()});
+    defer allocator.free(legacy_out);
+    const legacy_path = try compileSharedCWithFilename(allocator, &tmp, root, "b1_legacy_abi2.c", legacy_out, legacy_abi2_src);
+    defer allocator.free(legacy_path);
+
+    try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.loadBackendPlugin(legacy_path));
+    try std.testing.expect(reg.hasLoadFailure(.metal));
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "ABI 2 plugin: rebuild against QS_BACKEND_ABI_VERSION 3") != null);
+
+    // 2. Shared library with NEITHER `qs_backend_plugin_init_v3` nor `qs_backend_plugin_init`
+    //    must keep existing `PluginLoadFailed` behavior (not `PluginAbiMismatch`).
+    reg.clearDiscoveryFailuresForTest();
+    const nosym_out = try std.fmt.allocPrint(allocator, "b1_no_symbol_dir/libquickcuda{s}", .{dylibSuffix()});
+    defer allocator.free(nosym_out);
+    const nosym_path = try compileSharedCWithFilename(allocator, &tmp, root, "b1_no_symbol.c", nosym_out, "int unrelated_fn(void) { return 7; }\n");
+    defer allocator.free(nosym_path);
+
+    try std.testing.expectError(qs.Error.PluginLoadFailed, qs.loadBackendPlugin(nosym_path));
+    try std.testing.expect(reg.hasLoadFailure(.cuda));
+    try std.testing.expectEqual(@as(?qs.Error, qs.Error.PluginLoadFailed), reg.loadFailureError(.cuda));
 }
 
 test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, libc puts, or (macOS) static const is refused" {
@@ -2843,7 +2910,7 @@ test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, li
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
         \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
         \\    *out_vt = g_vt;
         \\    out_vt->device_release = (void(*)(void*))(void*)g_writable_var;
@@ -2872,7 +2939,7 @@ test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, li
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
         \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
         \\    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
         \\    void* p = mmap(NULL, ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -2904,7 +2971,7 @@ test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, li
         \\
     ++ FAKE_CORE_C_FIELDS ++
         \\};
-        \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+        \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
         \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
         \\    *out_vt = g_vt;
         \\    out_vt->kernel_release = (void(*)(void*))(void*)&puts;
@@ -2934,7 +3001,7 @@ test "plugin-vtable §8 (B09): slot pointing at writable data, unmapped page, li
             \\
         ++ FAKE_CORE_C_FIELDS ++
             \\};
-            \\int qs_backend_plugin_init(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
+            \\int qs_backend_plugin_init_v3(QsBackendVTable* out_vt, uint32_t out_cap, uint32_t* out_written, uint32_t* out_abi) {
             \\    if (!out_vt || !out_written || !out_abi || out_cap < sizeof(QsBackendVTable)) return -1;
             \\    *out_vt = g_vt;
             \\    out_vt->event_release = (void(*)(void*))(const void*)g_ro_table;
@@ -3313,6 +3380,13 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
     ++ FAKE_CORE_C_DEFS ++
         \\static int g_call = 0;
         \\static int g_dummy_dev = 1;
+        \\static uint32_t g_last_lang_ver = 0;
+        \\static uint64_t g_dev_releases = 0;
+        \\static void m_dev_rel(void* d) { if (d == &g_dummy_dev) g_dev_releases++; }
+        \\static uint64_t m_ev_val(void* e) {
+        \\    uintptr_t tag = (uintptr_t)e;
+        \\    return tag == 1 ? (uint64_t)g_last_lang_ver : g_dev_releases;
+        \\}
         \\static int m_dev_init(const QsBackendConfig* c, QsBackendDeviceInfo* i, void** d) {
         \\    if (!c || !i || !d) return QS_BACKEND_INIT_ERR_CONFIG;
         \\    memset(i, 0, sizeof(*i));
@@ -3324,8 +3398,8 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
         \\    i->memory_size_bytes = 128ULL << 30;
         \\    i->shared_mem_per_block_bytes = 32768u;
         \\    i->max_threads_per_block = 1024u;
-        \\    /* Echo cfg->metal_language_version through warp_size so the caller can verify it. */
-        \\    i->warp_size = c->metal_language_version;
+        \\    i->warp_size = 999u; // Host derives Metal warp_size=32; must ignore plugin value
+        \\    g_last_lang_ver = c->metal_language_version;
         \\    i->gpu_core_count = 40u;
         \\    i->has_unified_memory = 1u;
         \\    i->supports_apple7 = 1u;
@@ -3336,7 +3410,8 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
         \\    i->os_major = 26u;
         \\    i->os_at_least_macos_15 = 1u;
         \\    i->os_at_least_macos_26 = 1u;
-        \\    if (g_call++ == 0) {
+        \\    int call_idx = g_call++;
+        \\    if (call_idx == 0) {
         \\        i->os_minor = 2u;
         \\        i->os_at_least_macos_26_2 = 1u;
         \\        i->iogpu_resource_limit = 0u;
@@ -3370,7 +3445,7 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
         \\    .name = "fake_metal_raw_facts",
         \\    .version = "0.1.0",
         \\    .device_init_default = m_dev_init,
-        \\    .device_release = s_rel,
+        \\    .device_release = m_dev_rel,
         \\    .device_arch_name = m_arch_name,
         \\    .stream_create = s_out1,
         \\    .stream_release = s_rel,
@@ -3389,7 +3464,7 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
         \\    .kernel_release = s_rel,
         \\    .event_create = s_out1,
         \\    .event_release = s_rel,
-        \\    .event_value = s_ev_val,
+        \\    .event_value = m_ev_val,
         \\    .event_signal_cpu = s_ev_sig,
         \\    .cmd_begin = s_cmd_begin,
         \\    .cmd_wait_event = s_cmd_ev,
@@ -3509,8 +3584,8 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
                 if (info1.memory_size_bytes != (@as(u64, 128) << 30)) return error.WrongMemorySize;
                 if (info1.gpu_core_count != 40) return error.WrongCoreCount;
                 if (!std.mem.eql(u8, info1.archName(), "applegpu_g17s")) return error.WrongArchName;
-                // Plugin echoed cfg->metal_language_version through warp_size.
-                if (info1.warp_size != ((4 << 16) | 1)) return error.LangVerNotPropagated;
+                if (info1.warp_size != 32) return error.WrongMetalWarpSize;
+                if (mvt.eventValue(@ptrFromInt(1)) != ((4 << 16) | 1)) return error.LangVerNotPropagated;
 
                 var info2: qs.backend.DeviceInfo = .{};
                 const d2 = try mvt.deviceInitDefault(.{ .flags = 0, .metal_language_version = (3 << 16) | 2 }, &info2);
@@ -3519,7 +3594,8 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
                 if (info2.matrix_accel != .apple_simdgroup) return error.WrongMetalAccel2;
                 if (info2.api_version != (4 << 16)) return error.WrongMetalApi2;
                 if (info2.resource_limit != 777_000) return error.WrongResourceLimitPassthrough;
-                if (info2.warp_size != ((3 << 16) | 2)) return error.LangVerNotPropagated2;
+                if (info2.warp_size != 32) return error.WrongMetalWarpSize2;
+                if (mvt.eventValue(@ptrFromInt(1)) != ((3 << 16) | 2)) return error.LangVerNotPropagated2;
 
                 // CUDA plugin keeps its own matrix_accel and api_version untouched (N5).
                 _ = try reg.loadBackendPlugin(c_path);
@@ -3542,4 +3618,88 @@ test "NAX PR2 (#858/#579): host derives Metal capabilities from raw plugin facts
     var status: c_int = 0;
     _ = std.c.waitpid(pid, &status, 0);
     try std.testing.expect(childExitedCleanly(status));
+}
+
+test "NAX PR2 B3 (#858): production cfg.metal_language_version == 0 computes host version and rejects mismatch" {
+    const reg = qs.BackendRegistry;
+    // Runs in-process (no fork before MTLCreateSystemDefaultDevice) via registerCBridgeForTest.
+    const host_obs = qs.qd_observe.observeDefault() orelse return;
+    const expected_lv = qs.capability.metalLanguageVersion(host_obs);
+    try std.testing.expect(expected_lv != 0);
+
+    const MockB3 = struct {
+        var last_lang_ver: u32 = 0;
+        var releases: usize = 0;
+        var force_mismatch: bool = false;
+        var dummy_dev: u8 = 0;
+
+        fn devInit(
+            cfg_opt: ?*const reg.QsBackendConfig,
+            out_info_opt: ?*reg.QsBackendDeviceInfo,
+            out_dev_opt: ?*?*anyopaque,
+        ) callconv(.c) c_int {
+            const cfg = cfg_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            const info = out_info_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            const dp = out_dev_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
+            last_lang_ver = cfg.metal_language_version;
+            info.backend = @intFromEnum(qs.BackendKind.metal);
+            if (!force_mismatch) {
+                if (cfg.metal_language_version >= ((4 << 16) | 1)) {
+                    info.os_at_least_macos_27 = 1;
+                    info.os_at_least_macos_26 = 1;
+                    info.os_at_least_macos_15 = 1;
+                } else if (cfg.metal_language_version >= (4 << 16)) {
+                    info.os_at_least_macos_26 = 1;
+                    info.os_at_least_macos_15 = 1;
+                } else if (cfg.metal_language_version >= ((3 << 16) | 2)) {
+                    info.os_at_least_macos_15 = 1;
+                }
+            } else {
+                // Report raw OS flags that derive a DIFFERENT Metal language version than host_obs.
+                if (cfg.metal_language_version == ((3 << 16) | 1)) {
+                    info.os_at_least_macos_26 = 1;
+                    info.os_at_least_macos_15 = 1;
+                } else {
+                    info.os_at_least_macos_27 = 0;
+                    info.os_at_least_macos_26 = 0;
+                    info.os_at_least_macos_15 = 0;
+                }
+            }
+            dp.* = @ptrCast(&dummy_dev);
+            return reg.QS_BACKEND_INIT_OK;
+        }
+        fn devRel(_: ?*anyopaque) callconv(.c) void {
+            releases += 1;
+        }
+    };
+    MockB3.last_lang_ver = 0;
+    MockB3.releases = 0;
+    MockB3.force_mismatch = false;
+
+    var c_vt = reg.exportZigVTable(&qs.backend.metal.vtable, "0.1.0");
+    c_vt.device_init_default = MockB3.devInit;
+    c_vt.device_release = MockB3.devRel;
+    reg.registerCBridgeForTest(.metal, &c_vt);
+    defer reg.registerCBridgeForTest(.metal, null);
+
+    const vt = try qs.backend.getVTable(.metal);
+
+    // Matching raw observation: host passes metalLanguageVersion(observeDefault()) and accepts.
+    var info_ok: qs.backend.DeviceInfo = .{};
+    const dev_ok = try vt.deviceInitDefault(.{ .flags = 0, .metal_language_version = 0 }, &info_ok);
+    vt.deviceRelease(dev_ok);
+    try std.testing.expectEqual(expected_lv, MockB3.last_lang_ver);
+    try std.testing.expectEqual(expected_lv, info_ok.api_version);
+    try std.testing.expectEqual(@as(usize, 1), MockB3.releases);
+
+    // Disagreeing raw observation: host refuses with PluginAbiMismatch, names both versions, and releases handle.
+    MockB3.force_mismatch = true;
+    var info_bad: qs.backend.DeviceInfo = .{};
+    try std.testing.expectError(
+        qs.Error.PluginAbiMismatch,
+        vt.deviceInitDefault(.{ .flags = 0, .metal_language_version = 0 }, &info_bad),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "host_lang_ver=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reg.lastLoadError(), "plugin_api_version=") != null);
+    try std.testing.expectEqual(@as(usize, 2), MockB3.releases);
 }
