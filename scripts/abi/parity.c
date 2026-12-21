@@ -242,6 +242,50 @@ static void f_concat_mixed(const row *r) {
     OK(mlx_vector_array_free(parts));
     release(parts_data[0]); release(parts_data[1]);
 }
+// The `hashed_int` input set for integer and bool dtypes: a 64-bit mix of (i, seed), written as the
+// dtype's low bits, so sums and products wrap and signed values go negative. One element in four
+// is a small value in -3..4 and one in four is in 0..63, so divisors, exponents and shift counts
+// also take 0, -1, in-range and out-of-range values.
+static uint64_t hashed_bits(int i,int seed) {
+    uint64_t z=(uint64_t)i*0x9e3779b97f4a7c15ull+(uint64_t)seed*0xd1b54a32d192ed03ull+1;
+    z=(z^(z>>30))*0xbf58476d1ce4e5b9ull;
+    z=(z^(z>>27))*0x94d049bb133111ebull;
+    z^=z>>31;
+    if((z&3)==0) return (uint64_t)((int64_t)((z>>8)&7)-3);
+    if((z&3)==1) return (z>>8)&63;
+    return z;
+}
+static mlx_array make_hashed_int(mlx_dtype dt,const int *dims,int rank,int seed) {
+    size_t n=1;
+    for(int i=0;i<rank;i++) n*=dims[i];
+    unsigned char *data=malloc(n*8);
+    for(size_t i=0;i<n;i++){
+        uint64_t v=hashed_bits((int)i,seed);
+        switch(dt){
+#define HOST(tag,type,expr) case MLX_##tag: ((type*)data)[i]=(expr); break
+            HOST(BOOL,bool,v&1); HOST(UINT8,uint8_t,(uint8_t)v); HOST(UINT16,uint16_t,(uint16_t)v);
+            HOST(UINT32,uint32_t,(uint32_t)v); HOST(UINT64,uint64_t,v); HOST(INT8,int8_t,(int8_t)v);
+            HOST(INT16,int16_t,(int16_t)v); HOST(INT32,int32_t,(int32_t)v); HOST(INT64,int64_t,(int64_t)v);
+#undef HOST
+            default: fprintf(stderr,"no hashed bits for dtype %d\n",dt); exit(3);
+        }
+    }
+    mlx_array x=mlx_array_new_data(data,dims,rank,dt);
+    free(data);
+    return x;
+}
+// Mixed-dtype binary forms: x is hashed_int in the row's dtype and b in the param dtype, so the
+// output dtype is the op's own rule and the bits are the op computed in that dtype.
+#define MIXED_FORM(name,call) static void name(const row *r){ note_input(r,r->dt); \
+    mlx_array x=make_hashed_int(r->dt,r->dims,r->rank,r->seeds[0]),b=make_hashed_int((mlx_dtype)r->param,r->dims,r->rank,r->seeds[1]); \
+    RUN(call); release(x); release(b); }
+MIXED_FORM(f_mixed_add,mlx_add(&y,x,b,s))
+MIXED_FORM(f_mixed_multiply,mlx_multiply(&y,x,b,s))
+MIXED_FORM(f_mixed_floor_divide,mlx_floor_divide(&y,x,b,s))
+MIXED_FORM(f_mixed_remainder,mlx_remainder(&y,x,b,s))
+MIXED_FORM(f_mixed_power,mlx_power(&y,x,b,s))
+MIXED_FORM(f_mixed_left_shift,mlx_left_shift(&y,x,b,s))
+MIXED_FORM(f_mixed_right_shift,mlx_right_shift(&y,x,b,s))
 static void f_split_stack(const row *r) { split_form(r,true); }
 static void f_pad(const row *r) {
     mlx_array x=in(r,0),low=mlx_array_new_float(.25f);

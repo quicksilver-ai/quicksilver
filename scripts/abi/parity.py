@@ -77,6 +77,8 @@ FORMS = {
     'astype': (1, ANY, 'dtype'), 'layer_norm': (1, ANY, None), 'topk': (1, ANY, None),
     'topk_axis': (1, (2, 2), None), 'split_concat': (1, ANY, None), 'split_stack': (1, ANY, None),
     'concat_mixed': (2, ANY, 'dtype'),
+    **{f'mixed_{op}': (2, ANY, 'dtype') for op in ('add', 'multiply', 'floor_divide', 'remainder', 'power',
+                                                  'left_shift', 'right_shift')},
     'view': (1, ANY, None), 'pad': (1, (2, 2), None), 'argpartition_axis': (1, ANY, None),
     'put_along_axis': (2, (2, 2), None), 'scatter_add_axis': (2, (2, 2), None),
     'slice_update_dynamic': (2, (2, 2), None),
@@ -125,7 +127,7 @@ def load_table():
         fail('the header must be: ' + '\t'.join(COLUMNS))
     source = (here/'parity.c').read_text()
     defined = set(re.findall(r'^static void f_(\w+)\(const row \*r\)', source, re.M))
-    defined |= set(re.findall(r'^X?B?_FORM\(f_(\w+),', source, re.M))
+    defined |= set(re.findall(r'^(?:X?B?|MIXED)_FORM\(f_(\w+),', source, re.M))
     if defined | set(GENERIC) != set(FORMS):
         fail(f'FORMS and the forms of parity.c differ: {sorted(set(FORMS) ^ (defined | set(GENERIC)))}')
     rows = []

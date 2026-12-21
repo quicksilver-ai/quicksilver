@@ -1608,7 +1608,10 @@ test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16,
     }
 
     // 3. qs_bin_u32: broadcast [3, 1] x [1, 7] -> [3, 7] and contiguous [7] with >2^31 values
-    //    (catches signed bugs), y == 0 (div/rem-by-zero -> 0 guard), and shift counts >= 32 (& 31u mask).
+    //    (catches signed bugs), y == 0, and shift counts >= 32. Stock's kernel has no guards: a
+    //    shift count outside [0, 32) gives 0, and x / 0 and x % 0 are whatever the GPU's division
+    //    gives, so those cells are not checked here (the binary.* parity rows compare them with
+    //    stock bit for bit).
     const u32_a_host = [_]u32{ 0, 0x8000_0005, 0xFEDC_BA98 };
     const u32_b_host = [_]u32{ 0, 1, 3, 7, 33, 0x8000_0001, 0x0F0F_0F0F };
     const u32_a = m.mlx_array_new_data(@ptrCast(&u32_a_host), &sh3x1, 2, .uint32);
@@ -1638,18 +1641,19 @@ test "gpu: #667 qs_elem_slice1 binary (qs_bin_bf16 unaligned/non-v8, qs_bin_f16,
         for (0..3) |r| for (0..7) |c| {
             const x = u32_a_host[r];
             const y = u32_b_host[c];
+            if (y == 0 and (uop == .fdiv or uop == .rem)) continue;
             const ref_u: u32 = switch (uop) {
                 .add => x +% y,
                 .sub => x -% y,
                 .mul => x *% y,
-                .fdiv => if (y != 0) x / y else 0,
+                .fdiv => x / y,
                 .max => @max(x, y),
                 .min => @min(x, y),
-                .rem => if (y != 0) x % y else 0,
+                .rem => x % y,
                 .band => x & y,
                 .bxor => x ^ y,
-                .lsh => x << @as(u5, @truncate(y)),
-                .rsh => x >> @as(u5, @truncate(y)),
+                .lsh => if (y < 32) x << @as(u5, @intCast(y)) else 0,
+                .rsh => if (y < 32) x >> @as(u5, @intCast(y)) else 0,
             };
             try std.testing.expectEqual(ref_u, got[r * 7 + c]);
         };
