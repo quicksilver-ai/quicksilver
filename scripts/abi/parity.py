@@ -28,7 +28,6 @@ TABLE = here/'parity-cases.tsv'
 COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
 HOST_DEPENDENT = here/'parity-host-dependent.tsv'
 HOST_DEPENDENT_COLUMNS = ['id','device','remover']
-KNOWN_RED_LEDGER = here/'parity-known-red.tsv'
 # Closed set of the 8 #919 host-dependent rows; #919 removes parity-host-dependent.tsv and this guard.
 ALLOWED_HOST_DEPENDENT_IDS = frozenset({
     'mlx_cos', 'mlx_sin', 'mlx_log2', 'mlx_logaddexp',
@@ -213,29 +212,11 @@ def inventory(rows):
     return '\n'.join(lines)+'\n'
 
 
-def known_red_row_ids(path=KNOWN_RED_LEDGER):
-    """Row ids listed in #897's parity-known-red.tsv ledger, if present in this checkout."""
-    if not path.exists() and not path.is_symlink():
-        return frozenset()
-    fail = lambda msg: sys.exit(f'{path.name}: {msg}')
-    if path.is_symlink() or not path.is_file():
-        fail('must be a regular file, not a symlink')
-    lines = [line for line in path.read_bytes().decode().splitlines() if not line.startswith('#')]
-    if not lines or lines[0].split('\t') != ['id', 'issue', 'quicksilver_sha256']:
-        fail('the header must be: id\tissue\tquicksilver_sha256')
-    out = set()
-    for line in lines[1:]:
-        cols = line.split('\t')
-        if len(cols) != 3 or not cols[0]:
-            fail(f'expected 3 columns: {line!r}')
-        out.add(cols[0])
-    return frozenset(out)
-
-
-def load_host_dependent(valid_ids, path=HOST_DEPENDENT, known_red_ids=None):
+def load_host_dependent(valid_ids, path=HOST_DEPENDENT, *, known_red_ids):
     """Temporary allow-list for the 8 #919 host-dependent rows on Apple Paravirtual runners.
     Refuses any row id outside ALLOWED_HOST_DEPENDENT_IDS, any remover other than #919, and any
-    row also listed in parity-known-red.tsv. #919 deletes parity-host-dependent.tsv and this guard."""
+    row also listed in the known-red ledger (`known_red_ids`: parse_ledger's ids, the ledger's
+    one parser). #919 deletes parity-host-dependent.tsv and this guard."""
     fail = lambda msg: sys.exit(f'{path.name}: {msg}')
     if path.is_symlink() or not path.is_file():
         fail('must be a regular file, not a symlink or missing')
@@ -245,8 +226,6 @@ def load_host_dependent(valid_ids, path=HOST_DEPENDENT, known_red_ids=None):
     lines = [line for line in text[:-1].split('\n') if not line.startswith('#')]
     if not lines or lines[0].split('\t') != HOST_DEPENDENT_COLUMNS:
         fail('the header must be: ' + '\t'.join(HOST_DEPENDENT_COLUMNS))
-    if known_red_ids is None:
-        known_red_ids = known_red_row_ids()
     entries = {}
     for line in lines[1:]:
         parts = line.split('\t')
@@ -258,7 +237,7 @@ def load_host_dependent(valid_ids, path=HOST_DEPENDENT, known_red_ids=None):
         if rid not in ALLOWED_HOST_DEPENDENT_IDS:
             fail(f'{rid}: outside the 8 temporary #919 rows; no other PR may add to {path.name}')
         if rid in known_red_ids:
-            fail(f'{rid}: also listed in {KNOWN_RED_LEDGER.name}; a row cannot appear in both tables')
+            fail(f'{rid}: also listed in {LEDGER.name}; a row cannot appear in both tables')
         if device != device.strip() or any(c in device for c in '*?[]'):
             fail(f'{rid}: device must be an exact name without surrounding spaces or wildcards: {device!r}')
         if remover != HOST_DEPENDENT_REMOVER:
@@ -276,7 +255,11 @@ LEDGER_COLUMNS = ['id', 'issue', 'quicksilver_sha256']
 def parse_ledger(lines, ids):
     """The rows known red on main: id -> (owning issue, quicksilver's output digest). Exactly one
     digest per row: a row whose quicksilver bytes differ by host is not deterministic, so it stays
-    a real failure and cannot be listed. Lines starting with '#' are comments."""
+    a real failure and cannot be listed. Lines starting with '#' are comments. This is the one
+    parser of the ledger; load_ledger() adds the file rules."""
+    for line in lines:
+        if '\r' in line or not line:
+            sys.exit(f'{LEDGER.name}: lines end in \\n, with no \\r and no blank line')
     lines = [line for line in lines if not line.startswith('#')]
     if not lines or lines[0].split('\t') != LEDGER_COLUMNS:
         sys.exit(f'{LEDGER.name}: the header must be: ' + '\t'.join(LEDGER_COLUMNS))
@@ -292,6 +275,16 @@ def parse_ledger(lines, ids):
     if set(ledger) - set(ids):
         sys.exit(f'{LEDGER.name}: ids not in the table: {sorted(set(ledger) - set(ids))}')
     return ledger
+
+
+def load_ledger(ids, path=LEDGER):
+    """parse_ledger() on the ledger file: a regular file (not a symlink), every line ending in \\n."""
+    if path.is_symlink() or not path.is_file():
+        sys.exit(f'{path.name}: must be a regular file, not a symlink or missing')
+    text = path.read_bytes().decode()
+    if not text.endswith('\n'):
+        sys.exit(f'{path.name}: lines end in \\n, with no \\r and no blank line')
+    return parse_ledger(text[:-1].split('\n'), ids)
 
 
 def digest(output):
@@ -321,10 +314,27 @@ def apply_ledger(failed, actual, ledger):
     return known, problems
 
 
+def verdict(failed, host_known, actual, ledger):
+    """The run's report lines and exit status. compare() already set the host-dependent rows apart
+    (`host_known`); the ledger judges every row that still fails. Identical, known red and
+    host-dependent rows are counted apart, and only a problem fails the run."""
+    known, problems = apply_ledger(failed, actual, ledger)
+    lines = [f'{name} known red ({issue}), bytes as recorded' for name, issue in known]
+    lines += [f'{name} {message}' for name, message in problems]
+    counts = f'{len(known)} known red; {len(problems)} problems'
+    identical = len(ids) - len(failed)
+    # Host-dependent rows (#937): #919 deletes this block with the table.
+    lines = [f'{name} {message}' for name, message in host_known] + lines
+    identical -= len(host_known)
+    counts += f'; {len(host_known)} known host-dependent' if host_known else ''
+    # End of the host-dependent block.
+    return lines + [f'{identical} of {len(ids)} identical cases; {counts}'], bool(problems)
+
+
 rows = load_table()
 ids = [r['id'] for r in rows]
-host_dependent = load_host_dependent(set(ids))
-ledger = parse_ledger(LEDGER.read_text().splitlines(), ids)
+ledger = load_ledger(ids)
+host_dependent = load_host_dependent(set(ids), known_red_ids=frozenset(ledger))
 test_map = root/'docs/METAL-TESTS.tsv'
 if sys.argv[1:] == ['--write']:
     test_map.write_text(inventory(rows))
@@ -562,7 +572,7 @@ def selftest():
         print(f'selftest {label}: caught')
 
     # Verify every checked-in host-dependent entry through compare()'s default allow-list.
-    if host_dependent != load_host_dependent(set(ids)):
+    if host_dependent != load_host_dependent(set(ids), known_red_ids=frozenset(ledger)):
         sys.exit('selftest checked-in host-dependent table was not loaded')
     if host_dependent:
         by_dev = {}
@@ -606,15 +616,15 @@ def selftest():
             sys.exit('selftest empty host-dependent table: expected {}')
         print('selftest empty host-dependent table: pass')
 
-        # Known-red ledger overlap must be refused (both via known_red_row_ids and direct set).
+        # Known-red ledger overlap must be refused, with the ids from the ledger's one parser.
         ledger_p = td/'parity-known-red.tsv'
         ledger_p.write_bytes(
             ('# Known red\nid\tissue\tquicksilver_sha256\n'
              f'{allowed_row}\t#919\t' + '0' * 64 + '\n').encode()
         )
-        parsed_ledger_ids = known_red_row_ids(ledger_p)
+        parsed_ledger_ids = frozenset(load_ledger(ids, ledger_p))
         if parsed_ledger_ids != frozenset({allowed_row}):
-            sys.exit(f'selftest known_red_row_ids: unexpected {parsed_ledger_ids!r}')
+            sys.exit(f'selftest load_ledger ids: unexpected {parsed_ledger_ids!r}')
         overlap_p = td/'overlap.tsv'
         overlap_p.write_bytes((hdr + f'{allowed_row}\tApple Paravirtual device\t#919\n').encode())
         try:
@@ -689,6 +699,28 @@ def ledger_selftest():
         if 'one digest per row' not in str(exit):
             sys.exit(f'selftest a host-dependent row: expected the one-digest refusal, got {exit}')
         print(f'selftest a host-dependent row: caught: {exit}')
+    for name, lines in [('a CR in the ledger', [header + '\r']), ('a blank ledger line', [header, ''])]:
+        try:
+            parse_ledger(lines, ids)
+            sys.exit(f'selftest {name}: accepted')
+        except SystemExit as exit:
+            if 'no \\r and no blank line' not in str(exit):
+                sys.exit(f'selftest {name}: expected the line-rule refusal, got {exit}')
+            print(f'selftest {name}: caught: {exit}')
+    # A ledger row and a host-dependent row in one run: counted apart, and only a new red row fails.
+    c = ids[2]
+    actual[c] = ('10,2', b'\x05\x06')
+    host = [(b, 'known host-dependent (#919)')]
+    for name, failed, fail, tail in [
+        ('a ledger row and a host-dependent row', [(a, 'differs')], False,
+         f'{len(ids) - 2} of {len(ids)} identical cases; 1 known red; 0 problems; 1 known host-dependent'),
+        ('both, plus a new red row', [(a, 'differs'), (c, 'differs')], True,
+         f'{len(ids) - 3} of {len(ids)} identical cases; 1 known red; 1 problems; 1 known host-dependent'),
+    ]:
+        lines, got_fail = verdict(failed, host, actual, entry)
+        if got_fail != fail or lines[-1] != tail:
+            sys.exit(f'selftest {name}: expected fail={fail} and {tail!r}, got fail={got_fail} and {lines[-1]!r}')
+        print(f'selftest {name}: ' + ('caught: ' if fail else 'pass: ') + lines[-1])
 
 
 if sys.argv[1:] == ['--selftest']:
@@ -732,16 +764,7 @@ with tempfile.TemporaryDirectory() as path:
               if 'stock comparison' in line.split('\t')[1]} & native
     if mapped != both:
         sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    # compare() already set the host-dependent rows (#937, removed by #919) apart; the ledger
-    # judges every row that still fails.
-    host_known = known
-    known, problems = apply_ledger(failed, actual, ledger)
-    for name, message in host_known:
-        print(name, message)
-    for name, issue in known:
-        print(name, f'known red ({issue}), bytes as recorded')
-    for name, message in problems:
-        print(name, message)
-    host = f' ({len(host_known)} known host-dependent)' if host_known else ''
-    print(len(ids)-len(failed)-len(host_known),'of',len(ids),f'identical cases{host};',len(known),'known red;',len(problems),'problems')
-    sys.exit(bool(problems))
+    lines_out, fail = verdict(failed, known, actual, ledger)
+    for line in lines_out:
+        print(line)
+    sys.exit(fail)
