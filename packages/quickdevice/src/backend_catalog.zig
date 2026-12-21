@@ -89,6 +89,18 @@ pub const ENTRIES = [_]Entry{
     ),
 };
 
+/// Canonical non-GPU fallback backend token (single owner shared by `quickdevice`, `build.zig`, and `quickserve`).
+pub const CPU_SHORTHAND: []const u8 = "cpu";
+
+/// All canonical recipe/backend folder shorthands: every modular GPU backend in `ENTRIES`
+/// followed by `CPU_SHORTHAND`.
+pub const ALL_BACKEND_SHORTHANDS: [ENTRIES.len + 1][]const u8 = blk: {
+    var out: [ENTRIES.len + 1][]const u8 = undefined;
+    for (ENTRIES, 0..) |e, i| out[i] = e.shorthand;
+    out[ENTRIES.len] = CPU_SHORTHAND;
+    break :blk out;
+};
+
 fn eql(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |ca, cb| {

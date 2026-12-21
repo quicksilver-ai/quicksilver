@@ -17,6 +17,7 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
+const backend_catalog = @import("backend_catalog");
 const prof = @import("profile.zig");
 const devmatch = @import("devmatch.zig");
 const resolve = @import("resolve.zig");
@@ -46,6 +47,27 @@ pub const SelectError = error{
     AttestedFeatureNotObserved,
 } || Allocator.Error;
 
+pub const RecipeSource = enum {
+    package,
+    project,
+};
+
+pub const SkippedEntry = struct {
+    path: []const u8,
+    reason: []const u8,
+
+    pub fn deinit(self: *SkippedEntry, allocator: Allocator) void {
+        prof.freeStr(allocator, self.path);
+        prof.freeStr(allocator, self.reason);
+        self.* = undefined;
+    }
+};
+
+pub const RecipeBuffer = struct {
+    path: []const u8,
+    bytes: []const u8,
+};
+
 pub const LoadedRecipe = struct {
     name: []const u8 = "",
     extends: ?[]const u8 = null,
@@ -56,6 +78,8 @@ pub const LoadedRecipe = struct {
     sha256: [64]u8 = @splat('0'),
     /// Unparsed raw bytes of the `<payload_key>:` top-level YAML block (empty if omitted).
     payload_raw: []const u8 = "",
+    /// Origin layer (`package` = embedded/engine package, `project` = local project `./recipes`).
+    source: RecipeSource = .project,
 
     pub fn deinit(self: *LoadedRecipe, allocator: Allocator) void {
         prof.freeStr(allocator, self.name);
@@ -72,11 +96,15 @@ pub const RecipeSet = struct {
     recipes: []LoadedRecipe = &.{},
     match_entries: []devmatch.Entry = &.{},
     sealed: devmatch.SealedSet = .{ .entries = &.{} },
+    /// Non-backend files/subdirectories encountered under a `recipes/` root and skipped per R11.
+    skipped: []SkippedEntry = &.{},
 
     pub fn deinit(self: *RecipeSet, allocator: Allocator) void {
         for (self.recipes) |*r| r.deinit(allocator);
         if (self.recipes.len > 0) allocator.free(self.recipes);
         if (self.match_entries.len > 0) allocator.free(self.match_entries);
+        for (self.skipped) |*sk| sk.deinit(allocator);
+        if (self.skipped.len > 0) allocator.free(self.skipped);
         self.* = .{};
     }
 };
@@ -380,7 +408,22 @@ pub fn loadRecipes(
     payload_key: ?[]const u8,
     conflict_out: ?*devmatch.SealConflict,
 ) LoadError!RecipeSet {
-    return loadRecipesWithDetail(allocator, io, paths, payload_key, conflict_out, null, null);
+    return loadRecipesWithBuffersAndDetail(allocator, io, &.{}, paths, payload_key, conflict_out, null, null);
+}
+
+/// Loads and seals named in-memory schema-2 recipe buffers (e.g. build-time embedded package
+/// recipes) combined with optional on-disk `paths` (e.g. `./recipes`) through the single
+/// schema-2 parser (`parseSchema2RecipeBytes`), preserving path identity `<backend>/<stem>[@variant]`
+/// and allowing on-disk project recipes to `extends:` embedded package recipes (#824/#826).
+pub fn loadRecipesWithBuffers(
+    allocator: Allocator,
+    io: std.Io,
+    embedded: []const RecipeBuffer,
+    paths: []const []const u8,
+    payload_key: ?[]const u8,
+    conflict_out: ?*devmatch.SealConflict,
+) LoadError!RecipeSet {
+    return loadRecipesWithBuffersAndDetail(allocator, io, embedded, paths, payload_key, conflict_out, null, null);
 }
 
 /// Same as `loadRecipes`, additionally capturing an owned human-readable seal conflict detail
@@ -394,78 +437,97 @@ pub fn loadRecipesWithDetail(
     seal_detail_out: ?*?[]u8,
     failed_path_out: ?*?[]u8,
 ) LoadError!RecipeSet {
+    return loadRecipesWithBuffersAndDetail(allocator, io, &.{}, paths, payload_key, conflict_out, seal_detail_out, failed_path_out);
+}
+
+pub fn loadRecipesWithBuffersAndDetail(
+    allocator: Allocator,
+    io: std.Io,
+    embedded: []const RecipeBuffer,
+    paths: []const []const u8,
+    payload_key: ?[]const u8,
+    conflict_out: ?*devmatch.SealConflict,
+    seal_detail_out: ?*?[]u8,
+    failed_path_out: ?*?[]u8,
+) LoadError!RecipeSet {
+    return loadRecipesLayered(allocator, io, embedded, &.{}, paths, payload_key, conflict_out, seal_detail_out, failed_path_out);
+}
+
+fn isBackendFolderName(name: []const u8) bool {
+    for (backend_catalog.ALL_BACKEND_SHORTHANDS) |be| {
+        if (std.mem.eql(u8, name, be)) return true;
+    }
+    return false;
+}
+
+fn formatSkippedDisplayPath(allocator: Allocator, trimmed_dir: []const u8, name: []const u8, is_dir: bool) Allocator.Error![]u8 {
+    var base = trimmed_dir;
+    while (std.mem.startsWith(u8, base, "./")) base = base[2..];
+    if (base.len == 0 or std.mem.eql(u8, base, ".")) {
+        return if (is_dir)
+            std.fmt.allocPrint(allocator, "{s}/", .{name})
+        else
+            allocator.dupe(u8, name);
+    }
+    return if (is_dir)
+        std.fmt.allocPrint(allocator, "{s}/{s}/", .{ base, name })
+    else
+        std.fmt.allocPrint(allocator, "{s}/{s}", .{ base, name });
+}
+
+fn skippedLess(_: void, a: SkippedEntry, b: SkippedEntry) bool {
+    return std.mem.order(u8, a.path, b.path) == .lt;
+}
+
+fn appendSkipped(
+    allocator: Allocator,
+    skipped: *std.ArrayListUnmanaged(SkippedEntry),
+    display_path: []const u8,
+    reason: []const u8,
+) Allocator.Error!void {
+    try skipped.ensureUnusedCapacity(allocator, 1);
+    const p = try allocator.dupe(u8, display_path);
+    errdefer allocator.free(p);
+    const r = try allocator.dupe(u8, reason);
+    errdefer allocator.free(r);
+    skipped.appendAssumeCapacity(.{ .path = p, .reason = r });
+}
+
+/// Single-owner R11 layered schema-2 recipe loader (`#826` / `#824`):
+/// - Walks ONLY `<dir>/<backend>/*.{yaml,yml}` (for `<backend>` in `ALL_BACKEND_SHORTHANDS`),
+///   recording skipped loose files and non-backend folders in `RecipeSet.skipped`.
+/// - Loads `embedded` buffers + `package_paths` as `.package`, then `project_paths` as `.project`.
+/// - When a `.project` recipe has the same identity (`<backend>/<stem>[@variant]`) as a `.package`
+///   recipe, the project recipe overrides the package recipe (identical bytes or not).
+/// - Duplicate identities within the same layer still fail closed with `error.DuplicateEntry`.
+pub fn loadRecipesLayered(
+    allocator: Allocator,
+    io: std.Io,
+    embedded: []const RecipeBuffer,
+    package_paths: []const []const u8,
+    project_paths: []const []const u8,
+    payload_key: ?[]const u8,
+    conflict_out: ?*devmatch.SealConflict,
+    seal_detail_out: ?*?[]u8,
+    failed_path_out: ?*?[]u8,
+) LoadError!RecipeSet {
     _ = io;
     if (seal_detail_out) |slot| slot.* = null;
     if (failed_path_out) |slot| slot.* = null;
-    var file_paths: std.ArrayListUnmanaged([]u8) = .empty;
-    defer {
-        for (file_paths.items) |p| allocator.free(p);
-        file_paths.deinit(allocator);
-    }
-    var dir_queue: std.ArrayListUnmanaged([]u8) = .empty;
-    defer {
-        for (dir_queue.items) |p| allocator.free(p);
-        dir_queue.deinit(allocator);
-    }
 
-    for (paths) |p| {
-        const st = fsopen.statNoFollow(allocator, fsopen.CWD, p) catch |err| switch (err) {
-            fsopen.Error.NotFound => {
-                // Missing `recipes/` folder counts as empty (R11); explicit `.yaml` file is an error.
-                if (isYamlFileName(p)) {
-                    if (failed_path_out) |slot| slot.* = allocator.dupe(u8, p) catch null;
-                    return err;
-                }
-                continue;
-            },
-            else => {
-                if (failed_path_out) |slot| slot.* = allocator.dupe(u8, p) catch null;
-                return err;
-            },
-        };
-        if (st.kind == .directory) {
-            try dir_queue.ensureUnusedCapacity(allocator, 1);
-            dir_queue.appendAssumeCapacity(try allocator.dupe(u8, p));
-        } else {
-            try file_paths.ensureUnusedCapacity(allocator, 1);
-            file_paths.appendAssumeCapacity(try allocator.dupe(u8, p));
-        }
+    const NOT_IN_BACKEND_REASON = "not in a backend folder";
+    const DirWork = struct { path: []u8, is_backend: bool };
+    const LayerSpec = struct { paths: []const []const u8, source: RecipeSource };
+    const layers = [_]LayerSpec{
+        .{ .paths = package_paths, .source = .package },
+        .{ .paths = project_paths, .source = .project },
+    };
+
+    var skipped_list: std.ArrayListUnmanaged(SkippedEntry) = .empty;
+    errdefer {
+        for (skipped_list.items) |*sk| sk.deinit(allocator);
+        skipped_list.deinit(allocator);
     }
-
-    var qi: usize = 0;
-    while (qi < dir_queue.items.len) : (qi += 1) {
-        const dir_path = dir_queue.items[qi];
-        var d = fsopen.openDir(allocator, fsopen.CWD, dir_path, .{ .source = .typed, .max_bytes = 0 }) catch |err| switch (err) {
-            fsopen.Error.NotFound => continue,
-            else => {
-                if (failed_path_out) |slot| slot.* = allocator.dupe(u8, dir_path) catch null;
-                return err;
-            },
-        };
-        defer d.close();
-
-        var it = try fsopen.iterate(allocator, d.fd);
-        defer it.deinit();
-        const trimmed_dir = std.mem.trimEnd(u8, dir_path, "/");
-        while (try it.next()) |ent| {
-            if (ent.name.len == 0 or ent.name[0] == '.') continue;
-            const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed_dir, ent.name });
-            errdefer allocator.free(full);
-
-            const st = fsopen.statNoFollow(allocator, fsopen.CWD, full) catch {
-                allocator.free(full);
-                continue;
-            };
-            if (st.kind == .directory) {
-                try dir_queue.append(allocator, full);
-            } else if (st.kind == .file and isYamlFileName(ent.name)) {
-                try file_paths.append(allocator, full);
-            } else {
-                allocator.free(full);
-            }
-        }
-    }
-    std.mem.sort([]u8, file_paths.items, {}, strLess);
 
     var loaded: std.ArrayListUnmanaged(LoadedRecipe) = .empty;
     errdefer {
@@ -473,25 +535,146 @@ pub fn loadRecipesWithDetail(
         loaded.deinit(allocator);
     }
 
-    for (file_paths.items) |fpath| {
-        const raw = fsopen.readAlloc(allocator, fsopen.CWD, fpath, .{
-            .source = .typed,
-            .max_bytes = MAX_RECIPE_FILE_BYTES,
-        }) catch |err| {
-            if (failed_path_out) |slot| slot.* = allocator.dupe(u8, fpath) catch null;
-            return err;
-        };
-        defer allocator.free(raw);
+    // 1. Embedded package recipes (`source = .package`).
+    for (embedded) |buf| {
         try loaded.ensureUnusedCapacity(allocator, 1);
-        const rec = parseSchema2RecipeBytes(allocator, raw, fpath, null, payload_key) catch |err| {
-            if (failed_path_out) |slot| slot.* = allocator.dupe(u8, fpath) catch null;
+        var rec = parseSchema2RecipeBytes(allocator, buf.bytes, buf.path, null, payload_key) catch |err| {
+            if (failed_path_out) |slot| slot.* = allocator.dupe(u8, buf.path) catch null;
             return err;
         };
+        rec.source = .package;
         loaded.appendAssumeCapacity(rec);
     }
 
-    const recipes = try loaded.toOwnedSlice(allocator);
-    return sealLoadedRecipes(allocator, recipes, conflict_out, seal_detail_out);
+    // 2. On-disk layers (`.package` then `.project`), single R11 walk + read.
+    for (layers) |layer| {
+        var file_paths: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (file_paths.items) |p| allocator.free(p);
+            file_paths.deinit(allocator);
+        }
+        var dir_queue: std.ArrayListUnmanaged(DirWork) = .empty;
+        defer {
+            for (dir_queue.items) |dw| allocator.free(dw.path);
+            dir_queue.deinit(allocator);
+        }
+
+        for (layer.paths) |p| {
+            const st = fsopen.statNoFollow(allocator, fsopen.CWD, p) catch |err| switch (err) {
+                fsopen.Error.NotFound => {
+                    // Missing `recipes/` folder counts as empty (R11); explicit `.yaml` file is an error.
+                    if (isYamlFileName(p)) {
+                        if (failed_path_out) |slot| slot.* = allocator.dupe(u8, p) catch null;
+                        return err;
+                    }
+                    continue;
+                },
+                else => {
+                    if (failed_path_out) |slot| slot.* = allocator.dupe(u8, p) catch null;
+                    return err;
+                },
+            };
+            if (st.kind != .directory) {
+                try file_paths.ensureUnusedCapacity(allocator, 1);
+                file_paths.appendAssumeCapacity(try allocator.dupe(u8, p));
+            } else {
+                const trimmed = std.mem.trimEnd(u8, p, "/");
+                const is_be = isBackendFolderName(std.fs.path.basename(trimmed));
+                try dir_queue.ensureUnusedCapacity(allocator, 1);
+                dir_queue.appendAssumeCapacity(.{ .path = try allocator.dupe(u8, trimmed), .is_backend = is_be });
+            }
+        }
+
+        var qi: usize = 0;
+        while (qi < dir_queue.items.len) : (qi += 1) {
+            const dw = dir_queue.items[qi];
+            var d = fsopen.openDir(allocator, fsopen.CWD, dw.path, .{ .source = .typed, .max_bytes = 0 }) catch |err| switch (err) {
+                fsopen.Error.NotFound => continue,
+                else => {
+                    if (failed_path_out) |slot| slot.* = allocator.dupe(u8, dw.path) catch null;
+                    return err;
+                },
+            };
+            defer d.close();
+
+            var it = try fsopen.iterate(allocator, d.fd);
+            defer it.deinit();
+            while (try it.next()) |ent| {
+                if (ent.name.len == 0 or ent.name[0] == '.') continue;
+                const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dw.path, ent.name });
+                var full_owned = true;
+                defer if (full_owned) allocator.free(full);
+
+                const est = fsopen.statNoFollow(allocator, fsopen.CWD, full) catch continue;
+                if (dw.is_backend) {
+                    if (est.kind == .file and isYamlFileName(ent.name)) {
+                        try file_paths.append(allocator, full);
+                        full_owned = false;
+                    } else if (est.kind == .directory) {
+                        const disp = try formatSkippedDisplayPath(allocator, dw.path, ent.name, true);
+                        defer allocator.free(disp);
+                        try appendSkipped(allocator, &skipped_list, disp, NOT_IN_BACKEND_REASON);
+                    }
+                } else {
+                    if (est.kind == .directory and isBackendFolderName(ent.name)) {
+                        try dir_queue.append(allocator, .{ .path = full, .is_backend = true });
+                        full_owned = false;
+                    } else {
+                        const disp = try formatSkippedDisplayPath(allocator, dw.path, ent.name, est.kind == .directory);
+                        defer allocator.free(disp);
+                        try appendSkipped(allocator, &skipped_list, disp, NOT_IN_BACKEND_REASON);
+                    }
+                }
+            }
+        }
+
+        std.mem.sort([]u8, file_paths.items, {}, strLess);
+
+        for (file_paths.items) |fpath| {
+            const raw = fsopen.readAlloc(allocator, fsopen.CWD, fpath, .{
+                .source = .typed,
+                .max_bytes = MAX_RECIPE_FILE_BYTES,
+            }) catch |err| {
+                if (failed_path_out) |slot| slot.* = allocator.dupe(u8, fpath) catch null;
+                return err;
+            };
+            defer allocator.free(raw);
+            try loaded.ensureUnusedCapacity(allocator, 1);
+            var rec = parseSchema2RecipeBytes(allocator, raw, fpath, null, payload_key) catch |err| {
+                if (failed_path_out) |slot| slot.* = allocator.dupe(u8, fpath) catch null;
+                return err;
+            };
+            rec.source = layer.source;
+
+            var replaced_pkg = false;
+            if (layer.source == .project) {
+                for (loaded.items) |*existing| {
+                    if (std.mem.eql(u8, existing.name, rec.name)) {
+                        if (existing.source == .package) {
+                            existing.deinit(allocator);
+                            existing.* = rec;
+                            replaced_pkg = true;
+                        }
+                        // Intra-project duplicate stays unreplaced so `sealLoadedRecipes` refuses it.
+                        break;
+                    }
+                }
+            }
+            if (!replaced_pkg) {
+                loaded.appendAssumeCapacity(rec);
+            }
+        }
+    }
+
+    std.mem.sort(SkippedEntry, skipped_list.items, {}, skippedLess);
+
+    const skipped = try skipped_list.toOwnedSlice(allocator);
+    const recipes = loaded.toOwnedSlice(allocator) catch |err| {
+        for (skipped) |*sk| sk.deinit(allocator);
+        if (skipped.len > 0) allocator.free(skipped);
+        return err;
+    };
+    return sealLoadedRecipesWithSkipped(allocator, recipes, skipped, conflict_out, seal_detail_out);
 }
 
 fn sealLoadedRecipes(
@@ -500,9 +683,21 @@ fn sealLoadedRecipes(
     conflict_out: ?*devmatch.SealConflict,
     seal_detail_out: ?*?[]u8,
 ) LoadError!RecipeSet {
+    return sealLoadedRecipesWithSkipped(allocator, recipes, &.{}, conflict_out, seal_detail_out);
+}
+
+fn sealLoadedRecipesWithSkipped(
+    allocator: Allocator,
+    recipes: []LoadedRecipe,
+    skipped: []SkippedEntry,
+    conflict_out: ?*devmatch.SealConflict,
+    seal_detail_out: ?*?[]u8,
+) LoadError!RecipeSet {
     errdefer {
         for (recipes) |*r| r.deinit(allocator);
-        allocator.free(recipes);
+        if (recipes.len > 0) allocator.free(recipes);
+        for (skipped) |*sk| sk.deinit(allocator);
+        if (skipped.len > 0) allocator.free(skipped);
     }
 
     const match_entries = try allocator.alloc(devmatch.Entry, recipes.len);
@@ -529,6 +724,7 @@ fn sealLoadedRecipes(
         .recipes = recipes,
         .match_entries = match_entries,
         .sealed = sealed,
+        .skipped = skipped,
     };
 }
 

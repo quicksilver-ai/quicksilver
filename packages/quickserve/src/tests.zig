@@ -2510,3 +2510,7 @@ test "http: /v1/chat/completions maps tools presence to ChatTemplate has_tools" 
         try std.testing.expectEqual(@as(?bool, c.want_has_tools), got);
     }
 }
+
+comptime {
+    _ = @import("recipe_tests.zig");
+}

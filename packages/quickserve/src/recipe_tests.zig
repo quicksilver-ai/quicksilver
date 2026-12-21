@@ -1,0 +1,1499 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! S4 (#824) Recipes acceptance tests for `quickserve` (`qsrv`): T1–T10 mapped 1-to-1
+//! to `#824` acceptance criteria, using `#955` path-derived recipe identity
+//! (`<backend>/<stem>[@variant]`, no `recipe.name`), `quickterm` shared terminal UI,
+//! `selected_choice` multi-GPU picking, and `QSRV_RECIPE` override.
+
+const std = @import("std");
+const qd = @import("quickdevice");
+const qterm = @import("quickterm");
+const qs = @import("quickserve");
+
+const Allocator = std.mem.Allocator;
+
+fn makeApple10Profile(gpa: Allocator, with_nax: bool) !qd.DeviceProfile {
+    return qd.testProfile(gpa, .{
+        .name = "apple-m5-ultra-512",
+        .vendor = qd.Vendor.apple,
+        .arch = qd.Arch.arm64,
+        .os = qd.Os.macos,
+        .gpu_family = "apple10",
+        .vram_gb = @as(u32, 512),
+        .endpoints = @as([]const []const u8, &.{"metal"}),
+        .features = if (with_nax)
+            @as([]const []const u8, &.{ "fp16", "nax_bf16" })
+        else
+            @as([]const []const u8, &.{"fp16"}),
+    }, .host);
+}
+
+fn makeCudaSm90Profile(gpa: Allocator) !qd.DeviceProfile {
+    return qd.testProfile(gpa, .{
+        .name = "nvidia-h100",
+        .vendor = qd.Vendor.nvidia,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .gpu_family = "sm90",
+        .vram_gb = @as(u32, 80),
+        .endpoints = @as([]const []const u8, &.{"cuda"}),
+        .features = @as([]const []const u8, &.{"tensor_cores"}),
+    }, .host);
+}
+
+const METAL_DEFAULT_YAML =
+    \\recipe:
+    \\  schema: 2
+    \\target:
+    \\  endpoint: metal
+    \\serve:
+    \\  context: 8192
+    \\  max_concurrent: 4
+    \\  defaults:
+    \\    temperature: 0.7
+    \\
+;
+
+const METAL_APPLE10_YAML =
+    \\recipe:
+    \\  schema: 2
+    \\  extends: default
+    \\target:
+    \\  endpoint: metal
+    \\  gpu_family: apple10
+    \\serve:
+    \\  context: 32768
+    \\  memory_budget_mb: 65536
+    \\  engine_options:
+    \\    kv_quant: q8
+    \\
+;
+
+const METAL_APPLE10_LONG_YAML =
+    \\recipe:
+    \\  schema: 2
+    \\  extends: apple10
+    \\target:
+    \\  endpoint: metal
+    \\  gpu_family: apple10
+    \\serve:
+    \\  context: 131072
+    \\  max_concurrent: 2
+    \\
+;
+
+const METAL_APPLE10_NAX_YAML =
+    \\recipe:
+    \\  schema: 2
+    \\  extends: apple10
+    \\target:
+    \\  endpoint: metal
+    \\  gpu_family: apple10
+    \\  features: [nax_bf16]
+    \\serve:
+    \\  context: 65536
+    \\
+;
+
+const CUDA_SM90_YAML =
+    \\recipe:
+    \\  schema: 2
+    \\target:
+    \\  endpoint: cuda
+    \\  gpu_family: sm90
+    \\serve:
+    \\  context: 16384
+    \\
+;
+
+test "S4 T1 & T2 & T9: recipe sets context on matching device only, flags beat recipe, settings_json stays empty, R6 no-match root mismatches, canonical startup line lists variants" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+    try tmp.dir.createDirPath(io, "pkg/recipes/cuda");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/default.yaml", .data = METAL_DEFAULT_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/apple10.yaml", .data = METAL_APPLE10_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/apple10@long-context.yaml", .data = METAL_APPLE10_LONG_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/cuda/sm90.yaml", .data = CUDA_SM90_YAML });
+
+    const pkg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_dir);
+
+    var rset = try qs.recipes.loadServeRecipeSet(gpa, io, pkg_dir, null, null);
+    defer rset.deinit(gpa);
+
+    // T1: Apple10 matches metal/default -> metal/apple10 (context=32768); CUDA SM90 gets 16384; unmatched device gets 0 + R6 root mismatches.
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+    var res_apple = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &apple10,
+        .backend = "metal",
+        .overlay_note = "project overlay ./quickdevice.yaml removed metal4",
+        .set = &rset,
+    }, null);
+    defer res_apple.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u32, 32768), res_apple.context);
+    try std.testing.expectEqual(@as(u32, 4), res_apple.max_concurrent);
+    try std.testing.expectEqual(@as(u64, 65536), res_apple.memory_budget_mb);
+    try std.testing.expectEqual(@as(u64, 65536 * 1024 * 1024), res_apple.memoryBudgetBytes());
+    try std.testing.expectEqualStrings("{\"kv_quant\":\"q8\"}", res_apple.options_json);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), res_apple.sampling_defaults.temperature, 1e-5);
+    try std.testing.expectEqual(@as(usize, 2), res_apple.chain.len);
+    try std.testing.expectEqualStrings("metal/default", res_apple.chain[0].name);
+    try std.testing.expectEqualStrings("metal/apple10", res_apple.chain[1].name);
+
+    // T9: Canonical #826 S1d startup line names device, backend, overlay_note, chosen path-identity chain, and variants.
+    {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.recipes.formatStartupLine(gpa, &aw.writer, &res_apple);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "qsrv: device apple10 \"apple-m5-ultra-512\" (host), backend metal (project overlay ./quickdevice.yaml removed metal4); chain=metal/default -> metal/apple10") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "variants available: long-context (--variant long-context)") != null);
+    }
+
+    // Other device (CUDA SM90) does not get Apple10's 32768.
+    var sm90 = try makeCudaSm90Profile(gpa);
+    defer sm90.deinit(gpa);
+    var res_cuda = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &sm90,
+        .backend = "cuda",
+        .set = &rset,
+    }, null);
+    defer res_cuda.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 16384), res_cuda.context);
+
+    // Unmatched device (rdna4) -> context stays 0 and R6 startup line prints first mismatch of each root recipe.
+    var rdna4 = try qd.testProfile(gpa, .{
+        .name = "amd-rx9070",
+        .vendor = qd.Vendor.amd,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .gpu_family = "gfx1201",
+        .endpoints = @as([]const []const u8, &.{"rdna4"}),
+    }, .host);
+    defer rdna4.deinit(gpa);
+    var res_none = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &rdna4,
+        .backend = "rdna4",
+        .set = &rset,
+    }, null);
+    defer res_none.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 0), res_none.context);
+    try std.testing.expectEqual(@as(usize, 0), res_none.chain.len);
+    try std.testing.expect(res_none.root_mismatches.len >= 2);
+    {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.recipes.formatStartupLine(gpa, &aw.writer, &res_none);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "chain=none") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "root recipe 'metal/default' did not match:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "root recipe 'cuda/sm90' did not match:") != null);
+    }
+
+    // T2: CLI flags beat recipe values.
+    var res_flags = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &apple10,
+        .backend = "metal",
+        .set = &rset,
+        .flags = .{
+            .context = 4096,
+            .max_concurrent = 1,
+            .memory_budget_mb = 16384,
+            .engine_options_json = "{\"kv_quant\":\"fp16\",\"flash\":true}",
+            .defaults_json = "{\"temperature\":0.2}",
+        },
+    }, null);
+    defer res_flags.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 4096), res_flags.context);
+    try std.testing.expectEqual(@as(u32, 1), res_flags.max_concurrent);
+    try std.testing.expectEqual(@as(u64, 16384), res_flags.memory_budget_mb);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), res_flags.sampling_defaults.temperature, 1e-5);
+    try std.testing.expect(std.mem.indexOf(u8, res_flags.options_json, "\"kv_quant\":\"fp16\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res_flags.options_json, "\"flash\":true") != null);
+}
+
+test "S4 T3: unknown serve key, api_key, engine_settings, settings_json, recipe.name, folder/endpoint mismatch, and missing R4 relative path are refused" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const bad_blocks = [_][]const u8{
+        "serve:\n  unknown_knob: 1\n",
+        "serve:\n  api_key: secret\n",
+        "serve:\n  engine_settings:\n    a: 1\n",
+        "serve:\n  settings_json: \"{}\"\n",
+        "serve:\n  host: 0.0.0.0\n",
+        "serve:\n  port: 9000\n",
+        "serve:\n  model: /tmp/m\n",
+        "serve:\n  defaults:\n    bogus: 1\n",
+    };
+    for (bad_blocks) |blk| {
+        var diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.UnknownServeKey, qs.recipes.parseServeBlock(gpa, blk, "", &diag));
+        try std.testing.expect(diag.message().len > 0);
+    }
+
+    // Schema-2 refuses explicit `recipe.name:` (identity is strictly path-derived `<backend>/<stem>[@variant]`).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "pkg/recipes/metal/named.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\  name: forbidden-name
+            \\target:
+            \\  endpoint: metal
+            \\serve:
+            \\  context: 4096
+            \\
+            ,
+        });
+        const pkg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+        defer gpa.free(pkg_dir);
+        try std.testing.expectError(error.UnexpectedRecipeName, qs.recipes.loadServeRecipeSet(gpa, io, pkg_dir, null, null));
+    }
+
+    // Folder/endpoint disagreement refused by quickdevice.loadRecipes.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "pkg/recipes/cuda");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "pkg/recipes/cuda/bad.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  endpoint: metal
+            \\serve:
+            \\  context: 4096
+            \\
+            ,
+        });
+        const pkg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+        defer gpa.free(pkg_dir);
+        try std.testing.expectError(error.FolderEndpointMismatch, qs.recipes.loadServeRecipeSet(gpa, io, pkg_dir, null, null));
+    }
+
+    // R4: relative path inside serve.engine_options missing file is refused; existing file resolves cleanly.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+        const recipe_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg/recipes/metal/r.yaml", .{&tmp.sub_path});
+        defer gpa.free(recipe_path);
+
+        const missing_yaml = "serve:\n  engine_options:\n    draft_path: ./missing_draft.bin\n";
+        try std.testing.expectError(error.RelativePathMissing, qs.recipes.parseServeBlock(gpa, missing_yaml, recipe_path, null));
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/present_draft.bin", .data = "ok" });
+        const present_yaml = "serve:\n  engine_options:\n    draft_path: ./present_draft.bin\n";
+        var ov = try qs.recipes.parseServeBlock(gpa, present_yaml, recipe_path, null);
+        defer ov.deinit(gpa);
+        try std.testing.expect(std.mem.indexOf(u8, ov.engine_options_json.?, "present_draft.bin") != null);
+    }
+}
+
+test "S4 T4 & T5 & T6: --variant long-context, VariantNotFound lists variants, project extends package recipe, path identity --recipe/QSRV_RECIPE + AmbiguousRecipeName, and qsrv recipe show --json" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+    try tmp.dir.createDirPath(io, "pkg/recipes/cuda");
+    try tmp.dir.createDirPath(io, "proj/recipes/metal");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/default.yaml", .data = METAL_DEFAULT_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/apple10.yaml", .data = METAL_APPLE10_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/apple10@long-context.yaml", .data = METAL_APPLE10_LONG_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/cuda/default.yaml", .data = CUDA_SM90_YAML });
+    // T5: Project recipe overrides context via `extends:` package recipe (bare stem or canonical `<backend>/<stem>`).
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/recipes/metal/apple10-local.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: metal/apple10
+        \\target:
+        \\  endpoint: metal
+        \\  gpu_family: apple10
+        \\  memory_gb: 512
+        \\serve:
+        \\  context: 49152
+        \\
+        ,
+    });
+
+    const pkg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_dir);
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+
+    var rset = try qs.recipes.loadServeRecipeSet(gpa, io, pkg_dir, proj_dir, null);
+    defer rset.deinit(gpa);
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    // T5: Without --variant, deepest plain recipe (project override) wins.
+    var res_plain = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &apple10,
+        .backend = "metal",
+        .backend_rule = "single_gpu",
+        .set = &rset,
+    }, null);
+    defer res_plain.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 49152), res_plain.context);
+    try std.testing.expectEqual(@as(u32, 4), res_plain.max_concurrent);
+
+    // Path identity resolution:
+    // - Canonical `<backend>/<stem>` (`metal/apple10`) resolves cleanly.
+    {
+        var res_canon = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .forced_recipe = "metal/apple10",
+        }, null);
+        defer res_canon.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 32768), res_canon.context);
+        try std.testing.expectEqualStrings("metal/apple10", res_canon.chain[res_canon.chain.len - 1].name);
+    }
+    // - Unique bare stem (`apple10`) resolves cleanly.
+    {
+        var res_bare = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .forced_recipe = "apple10",
+        }, null);
+        defer res_bare.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 32768), res_bare.context);
+        try std.testing.expectEqualStrings("metal/apple10", res_bare.chain[res_bare.chain.len - 1].name);
+    }
+    // - Ambiguous bare stem (`default` exists under both `metal/default` and `cuda/default`) fails with AmbiguousRecipeName listing both matches.
+    {
+        var amb_diag: qs.recipes.Diagnostic = .{};
+        try std.testing.expectError(error.AmbiguousRecipeName, qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .forced_recipe = "default",
+        }, &amb_diag));
+        try std.testing.expect(std.mem.indexOf(u8, amb_diag.message(), "metal/default") != null);
+        try std.testing.expect(std.mem.indexOf(u8, amb_diag.message(), "cuda/default") != null);
+    }
+
+    // T4: --variant long-context selects <device>@long-context.yaml.
+    var res_var = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &apple10,
+        .backend = "metal",
+        .set = &rset,
+        .variant = "long-context",
+    }, null);
+    defer res_var.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 131072), res_var.context);
+    try std.testing.expectEqual(@as(u32, 2), res_var.max_concurrent);
+
+    // T4: Unknown --variant fails with VariantNotFound listing available variants.
+    var diag: qs.recipes.Diagnostic = .{};
+    try std.testing.expectError(error.VariantNotFound, qs.recipes.resolveServeConfig(gpa, .{
+        .device = &apple10,
+        .backend = "metal",
+        .set = &rset,
+        .variant = "does-not-exist",
+    }, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "long-context") != null);
+
+    // T6: `qsrv recipe show --json` dispatches before serve flags and lists every value with its canonical path-identity recipe source.
+    const cmd = try qs.cli.parseCommand(&.{ "recipe", "show", "--json" });
+    try std.testing.expect(cmd == .recipe_show);
+    try std.testing.expect(cmd.recipe_show.json);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try qs.recipes.formatRecipeShow(gpa, &aw.writer, &apple10, &res_plain, true);
+    const parsed_json = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+    defer parsed_json.deinit();
+    const values = parsed_json.value.object.get("values").?.array.items;
+    var saw_context_source = false;
+    var saw_mc_source = false;
+    for (values) |entry| {
+        const k = entry.object.get("key").?.string;
+        const v = entry.object.get("value").?.string;
+        const src = entry.object.get("source").?.string;
+        if (std.mem.eql(u8, k, "context")) {
+            try std.testing.expectEqualStrings("49152", v);
+            try std.testing.expectEqualStrings("metal/apple10-local", src);
+            saw_context_source = true;
+        } else if (std.mem.eql(u8, k, "max_concurrent")) {
+            try std.testing.expectEqualStrings("4", v);
+            try std.testing.expectEqualStrings("metal/default", src);
+            saw_mc_source = true;
+        }
+    }
+    try std.testing.expect(saw_context_source);
+    try std.testing.expect(saw_mc_source);
+
+    // Missing recipe folder counts as empty (no error).
+    const missing_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/no_such_dir", .{&tmp.sub_path});
+    defer gpa.free(missing_dir);
+    var empty_set = try qs.recipes.loadServeRecipeSet(gpa, io, missing_dir, null, null);
+    defer empty_set.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), empty_set.recipes.len);
+}
+
+test "S4 T7 & T8: forced recipe enforces attested nax, interactive 2-section picker asks every time with compatible first and incompatible second, and non-TTY auto-selects without blocking" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/recipes/metal");
+    try tmp.dir.createDirPath(io, "pkg/recipes/cuda");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/default.yaml", .data = METAL_DEFAULT_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/apple10.yaml", .data = METAL_APPLE10_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/apple10@long-context.yaml", .data = METAL_APPLE10_LONG_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/metal/apple10-nax.yaml", .data = METAL_APPLE10_NAX_YAML });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/recipes/cuda/sm90.yaml", .data = CUDA_SM90_YAML });
+
+    const pkg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/pkg", .{&tmp.sub_path});
+    defer gpa.free(pkg_dir);
+
+    var rset = try qs.recipes.loadServeRecipeSet(gpa, io, pkg_dir, null, null);
+    defer rset.deinit(gpa);
+
+    var apple10_no_nax = try makeApple10Profile(gpa, false);
+    defer apple10_no_nax.deinit(gpa);
+    var apple10_with_nax = try makeApple10Profile(gpa, true);
+    defer apple10_with_nax.deinit(gpa);
+
+    // T7: Forcing a recipe requiring attested `nax_bf16` fails when hardware lacks `nax_bf16`, succeeds when probed.
+    var diag: qs.recipes.Diagnostic = .{};
+    try std.testing.expectError(error.AttestedFeatureNotObserved, qs.recipes.resolveServeConfig(gpa, .{
+        .device = &apple10_no_nax,
+        .backend = "metal",
+        .set = &rset,
+        .forced_recipe = "metal/apple10-nax",
+    }, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "nax_bf16") != null);
+
+    var res_nax_ok = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &apple10_with_nax,
+        .backend = "metal",
+        .set = &rset,
+        .forced_recipe = "metal/apple10-nax",
+    }, null);
+    defer res_nax_ok.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 65536), res_nax_ok.context);
+
+    // T8a: Non-TTY with >1 recipe auto-selects deepest plain match without reading or blocking.
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10_no_nax,
+            .backend = "metal",
+            .set = &rset,
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = false },
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 32768), res.context);
+        try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+    }
+
+    // T8b: TTY shows Section 1 (Compatible recipes: plain default + @long-context) first and Section 2
+    // (Incompatible recipes: cuda/sm90 with first mismatch + metal/apple10-nax marked unavailable with reason);
+    // selecting choice 2 picks @long-context. Calling a second time asks again (never persists recipe choice).
+    for (0..2) |_| {
+        var r = std.Io.Reader.fixed("2\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10_no_nax,
+            .backend = "metal",
+            .set = &rset,
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 131072), res.context);
+        const menu = aw.written();
+        const compat_pos = std.mem.indexOf(u8, menu, "Compatible recipes:") orelse return error.TestUnexpectedResult;
+        const incompat_pos = std.mem.indexOf(u8, menu, "Incompatible recipes:") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(compat_pos < incompat_pos);
+        try std.testing.expect(std.mem.indexOf(u8, menu, "[1] metal/apple10 (default)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, menu, "[2] metal/apple10@long-context") != null);
+        try std.testing.expect(std.mem.indexOf(u8, menu, "cuda/sm90") != null);
+        try std.testing.expect(std.mem.indexOf(u8, menu, "[-] metal/apple10-nax [unavailable:") != null);
+    }
+
+    // T8c: Picking a selectable incompatible recipe (cuda/sm90) behaves like `--recipe cuda/sm90`
+    // while unavailable choice 4 (missing attested nax) is rejected and re-prompted.
+    {
+        var r = std.Io.Reader.fixed("4\n3\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10_no_nax,
+            .backend = "metal",
+            .set = &rset,
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 16384), res.context);
+        try std.testing.expectEqual(qd.ChainRule.forced, res.chain_rule);
+    }
+}
+
+test "S4 T10: resolveProjectBackend falls back to builtin backends outside qpk project, prompts+saves on BackendChoiceNeeded, and preserves chosen device_id on 2 same-backend GPUs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.createDirPath(io, "home");
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+    const home_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/home", .{&tmp.sub_path});
+    defer gpa.free(home_dir);
+
+    var gpu0 = try makeCudaSm90Profile(gpa);
+    defer gpu0.deinit(gpa);
+    var gpu1 = try qd.testProfile(gpa, .{
+        .name = "gpu-amd",
+        .vendor = qd.Vendor.amd,
+        .arch = qd.Arch.x86_64,
+        .os = qd.Os.linux,
+        .gpu_family = "gfx1201",
+        .endpoints = @as([]const []const u8, &.{"rdna4"}),
+    }, .host);
+    defer gpu1.deinit(gpa);
+
+    var gpus = [_]qd.ProbedGpu{
+        .{ .id = "0000:01:00.0", .profile = gpu0, .endpoints = &.{"cuda"} },
+        .{ .id = "0000:02:00.0", .profile = gpu1, .endpoints = &.{"rdna4"} },
+    };
+    const host: qd.HostProbe = .{
+        .host_profile = gpu0,
+        .gpus = &gpus,
+    };
+
+    // Non-TTY fails closed with BackendChoiceNeeded.
+    try std.testing.expectError(error.BackendChoiceNeeded, qs.recipes.resolveProjectBackend(gpa, io, .{
+        .project_dir = proj_dir,
+        .home_dir = home_dir,
+        .engine_arg = "builtin",
+        .builtin_backends = &.{ "cuda", "rdna4" },
+        .synthetic_host = &host,
+    }));
+
+    // TTY prompts via quickterm, picks choice 2 (rdna4), saves via quickdevice.saveBackendChoice,
+    // and subsequent non-TTY call reuses the saved choice automatically!
+    {
+        var r = std.Io.Reader.fixed("2\n");
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .home_dir = home_dir,
+            .engine_arg = "builtin",
+            .builtin_backends = &.{ "cuda", "rdna4" },
+            .synthetic_host = &host,
+            .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+        });
+        defer res.deinit(gpa);
+        try std.testing.expect(!res.in_qpk_project);
+        try std.testing.expectEqualStrings("rdna4", res.resolution.backend);
+        try std.testing.expectEqualStrings("0000:02:00.0", res.resolution.device_id);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Available backends:") != null);
+    }
+
+    // Saved choice is reused without prompting!
+    {
+        var res2 = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .home_dir = home_dir,
+            .engine_arg = "builtin",
+            .builtin_backends = &.{ "cuda", "rdna4" },
+            .synthetic_host = &host,
+        });
+        defer res2.deinit(gpa);
+        try std.testing.expectEqualStrings("rdna4", res2.resolution.backend);
+        try std.testing.expectEqualStrings("0000:02:00.0", res2.resolution.device_id);
+    }
+
+    // Two GPUs sharing the same backend (`cuda`): picking GPU #2 MUST resolve to GPU #2
+    // (not GPU #1), both with `home_dir = null` and with `home_dir` set!
+    {
+        try tmp.dir.createDirPath(io, "proj2");
+        const proj2_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj2", .{&tmp.sub_path});
+        defer gpa.free(proj2_dir);
+
+        var gpu_b = try qd.testProfile(gpa, .{
+            .name = "nvidia-h100-slot2",
+            .vendor = qd.Vendor.nvidia,
+            .arch = qd.Arch.x86_64,
+            .os = qd.Os.linux,
+            .gpu_family = "sm90",
+            .vram_gb = @as(u32, 80),
+            .endpoints = @as([]const []const u8, &.{"cuda"}),
+        }, .host);
+        defer gpu_b.deinit(gpa);
+
+        var same_gpus = [_]qd.ProbedGpu{
+            .{ .id = "0000:01:00.0", .profile = gpu0, .endpoints = &.{"cuda"} },
+            .{ .id = "0000:02:00.0", .profile = gpu_b, .endpoints = &.{"cuda"} },
+        };
+        const same_host: qd.HostProbe = .{
+            .host_profile = gpu0,
+            .gpus = &same_gpus,
+        };
+
+        // (a) HOME unset: selected_choice still resolves GPU #2 cleanly.
+        {
+            var r = std.Io.Reader.fixed("2\n");
+            var aw: std.Io.Writer.Allocating = .init(gpa);
+            defer aw.deinit();
+            var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj2_dir,
+                .home_dir = null,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{"cuda"},
+                .synthetic_host = &same_host,
+                .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            });
+            defer res.deinit(gpa);
+            try std.testing.expectEqualStrings("0000:02:00.0", res.resolution.device_id);
+            try std.testing.expectEqualStrings("cuda", res.resolution.backend);
+        }
+
+        // (b) HOME set: selected_choice resolves GPU #2 AND persists it for next run.
+        {
+            var r = std.Io.Reader.fixed("2\n");
+            var aw: std.Io.Writer.Allocating = .init(gpa);
+            defer aw.deinit();
+            var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+                .project_dir = proj2_dir,
+                .home_dir = home_dir,
+                .engine_arg = "builtin",
+                .builtin_backends = &.{"cuda"},
+                .synthetic_host = &same_host,
+                .picker = .{ .reader = &r, .writer = &aw.writer, .is_tty = true },
+            });
+            defer res.deinit(gpa);
+            try std.testing.expectEqualStrings("0000:02:00.0", res.resolution.device_id);
+            try std.testing.expectEqualStrings("cuda", res.resolution.backend);
+        }
+    }
+}
+
+test "S4 B1b: every build-time embedded builtin recipe loads through quickdevice.loadRecipesWithBuffers and validates serve: cleanly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const embedded = qs.recipes.builtinRecipeBuffers();
+    var rset = try qd.loadRecipesWithBuffers(gpa, io, embedded, &.{}, "serve", null);
+    defer rset.deinit(gpa);
+    try std.testing.expectEqual(embedded.len, rset.recipes.len);
+    for (rset.recipes) |r| {
+        var ov = try qs.recipes.parseServeBlock(gpa, r.payload_raw, r.path, null);
+        ov.deinit(gpa);
+    }
+}
+
+test "S4 B1: builtin engine loads embedded Quicksilver recipes from an empty temp dir (no ./recipes), and project ./recipes still overrides" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Ensure the build-time embedded table symbol is wired cleanly.
+    _ = qs.recipes.builtinRecipeBuffers();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "empty_cwd");
+    const empty_cwd = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/empty_cwd", .{&tmp.sub_path});
+    defer gpa.free(empty_cwd);
+
+    const embedded = [_]qd.RecipeBuffer{
+        .{ .path = "recipes/metal/default.yaml", .bytes = METAL_DEFAULT_YAML },
+        .{ .path = "recipes/metal/apple10.yaml", .bytes = METAL_APPLE10_YAML },
+    };
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    // 1. From a temp dir with NO `./recipes`, builtin picks the embedded `metal/apple10` recipe.
+    {
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, empty_cwd, null);
+        defer rset.deinit(gpa);
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 32768), res.context);
+        try std.testing.expectEqual(@as(usize, 2), res.chain.len);
+        try std.testing.expectEqualStrings("metal/default", res.chain[0].name);
+        try std.testing.expectEqualStrings("metal/apple10", res.chain[1].name);
+    }
+
+    // 2. Project `./recipes/metal/apple10-local.yaml` extending embedded `metal/apple10` overrides it.
+    {
+        try tmp.dir.createDirPath(io, "empty_cwd/recipes/metal");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "empty_cwd/recipes/metal/apple10-local.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\  extends: metal/apple10
+            \\target:
+            \\  endpoint: metal
+            \\  gpu_family: apple10
+            \\  memory_gb: 512
+            \\serve:
+            \\  context: 49152
+            \\
+            ,
+        });
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, empty_cwd, null);
+        defer rset.deinit(gpa);
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 49152), res.context);
+        try std.testing.expectEqual(@as(usize, 3), res.chain.len);
+        try std.testing.expectEqualStrings("metal/apple10-local", res.chain[2].name);
+    }
+}
+
+test "S4 B2: recipe show tracks engine_options provenance per top-level key across recipe chain and --engine-options flag" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const def_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  endpoint: metal
+        \\serve:
+        \\  engine_options:
+        \\    a: 1
+        \\
+    ;
+    const child_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\  extends: default
+        \\target:
+        \\  endpoint: metal
+        \\  gpu_family: apple10
+        \\serve:
+        \\  engine_options:
+        \\    b: 2
+        \\
+    ;
+    const embedded = [_]qd.RecipeBuffer{
+        .{ .path = "recipes/metal/default.yaml", .bytes = def_yaml },
+        .{ .path = "recipes/metal/apple10.yaml", .bytes = child_yaml },
+    };
+
+    var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, null, null);
+    defer rset.deinit(gpa);
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    // 1. Without flag: `a` comes from `metal/default`, `b` comes from `metal/apple10`.
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &aw.writer, &apple10, &res, true);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+        defer parsed.deinit();
+
+        var saw_a = false;
+        var saw_b = false;
+        for (parsed.value.object.get("values").?.array.items) |entry| {
+            const k = entry.object.get("key").?.string;
+            const v = entry.object.get("value").?.string;
+            const src = entry.object.get("source").?.string;
+            if (std.mem.eql(u8, k, "engine_options.a")) {
+                try std.testing.expectEqualStrings("1", v);
+                try std.testing.expectEqualStrings("metal/default", src);
+                saw_a = true;
+            } else if (std.mem.eql(u8, k, "engine_options.b")) {
+                try std.testing.expectEqualStrings("2", v);
+                try std.testing.expectEqualStrings("metal/apple10", src);
+                saw_b = true;
+            }
+        }
+        try std.testing.expect(saw_a and saw_b);
+    }
+
+    // 2. With `--engine-options '{"b":3}'`: `a` STILL reports `metal/default`, while `b` reports `flag`.
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .flags = .{ .engine_options_json = "{\"b\":3}" },
+        }, null);
+        defer res.deinit(gpa);
+
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &aw.writer, &apple10, &res, true);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+        defer parsed.deinit();
+
+        var saw_a = false;
+        var saw_b = false;
+        for (parsed.value.object.get("values").?.array.items) |entry| {
+            const k = entry.object.get("key").?.string;
+            const v = entry.object.get("value").?.string;
+            const src = entry.object.get("source").?.string;
+            if (std.mem.eql(u8, k, "engine_options.a")) {
+                try std.testing.expectEqualStrings("1", v);
+                try std.testing.expectEqualStrings("metal/default", src);
+                saw_a = true;
+            } else if (std.mem.eql(u8, k, "engine_options.b")) {
+                try std.testing.expectEqualStrings("3", v);
+                try std.testing.expectEqualStrings("flag", src);
+                saw_b = true;
+            }
+        }
+        try std.testing.expect(saw_a and saw_b);
+    }
+}
+
+test "S4 B3: --use-generation-config layers per-field default < generation_config < recipe < flag and reports exact sources" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // CLI dispatch accepts --use-generation-config + --model on `qsrv recipe show` and fails closed without --model.
+    try std.testing.expectError(error.MissingModel, qs.cli.parseCommand(&.{ "recipe", "show", "--use-generation-config" }));
+    const show_cmd = try qs.cli.parseCommand(&.{ "recipe", "show", "--model", "/tmp/m", "--use-generation-config", "--json" });
+    try std.testing.expect(show_cmd == .recipe_show);
+    try std.testing.expect(show_cmd.recipe_show.use_generation_config);
+    try std.testing.expectEqualStrings("/tmp/m", show_cmd.recipe_show.model_dir);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "generation_config.json",
+        .data = "{\"temperature\": 0.9, \"top_p\": 0.85, \"top_k\": 40}",
+    });
+    const model_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(model_dir);
+
+    const gc_partial = try qs.openai.loadGenerationConfigPartial(gpa, model_dir, 0, null);
+
+    const recipe_yaml =
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  endpoint: metal
+        \\serve:
+        \\  defaults:
+        \\    top_k: 20
+        \\
+    ;
+    const embedded = [_]qd.RecipeBuffer{
+        .{ .path = "recipes/metal/default.yaml", .bytes = recipe_yaml },
+    };
+    var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, null, null);
+    defer rset.deinit(gpa);
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    var res = try qs.recipes.resolveServeConfig(gpa, .{
+        .device = &apple10,
+        .backend = "metal",
+        .set = &rset,
+        .generation_config_defaults = gc_partial,
+        .flags = .{ .defaults_json = "{\"temperature\":0.2}" },
+    }, null);
+    defer res.deinit(gpa);
+
+    // Effective sampling defaults: temperature from flag (0.2), top_k from recipe (20), top_p from generation_config (0.85), min_p default (0.0).
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), res.sampling_defaults.temperature, 1e-5);
+    try std.testing.expectEqual(@as(u32, 20), res.sampling_defaults.top_k);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.85), res.sampling_defaults.top_p, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), res.sampling_defaults.min_p, 1e-5);
+
+    // `recipe show --json` reports exact per-field sources (`flag`, `metal/default`, `generation_config`, `default`).
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try qs.recipes.formatRecipeShow(gpa, &aw.writer, &apple10, &res, true);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+    defer parsed.deinit();
+
+    var saw_temp = false;
+    var saw_topp = false;
+    var saw_topk = false;
+    var saw_minp = false;
+    for (parsed.value.object.get("values").?.array.items) |entry| {
+        const k = entry.object.get("key").?.string;
+        const src = entry.object.get("source").?.string;
+        if (std.mem.eql(u8, k, "defaults.temperature")) {
+            try std.testing.expectEqualStrings("flag", src);
+            saw_temp = true;
+        } else if (std.mem.eql(u8, k, "defaults.top_p")) {
+            try std.testing.expectEqualStrings("generation_config", src);
+            saw_topp = true;
+        } else if (std.mem.eql(u8, k, "defaults.top_k")) {
+            try std.testing.expectEqualStrings("metal/default", src);
+            saw_topk = true;
+        } else if (std.mem.eql(u8, k, "defaults.min_p")) {
+            try std.testing.expectEqualStrings("default", src);
+            saw_minp = true;
+        }
+    }
+    try std.testing.expect(saw_temp and saw_topp and saw_topk and saw_minp);
+}
+
+test "S4 R4-dir: relative *_dir path accepts existing directory and refuses missing directory or symlink" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "recipes/metal/cachedir");
+    try tmp.dir.symLink(io, "cachedir", "recipes/metal/linkdir", .{ .is_directory = true });
+
+    const recipe_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/recipes/metal/apple10.yaml", .{&tmp.sub_path});
+    defer gpa.free(recipe_path);
+
+    // Existing directory (with and without trailing slash) passes.
+    {
+        var ov = try qs.recipes.parseServeBlock(gpa, "serve:\n  engine_options:\n    cache_dir: ./cachedir\n", recipe_path, null);
+        defer ov.deinit(gpa);
+        try std.testing.expect(ov.engine_options_json != null);
+        try std.testing.expect(std.mem.indexOf(u8, ov.engine_options_json.?, "cachedir") != null);
+    }
+    {
+        var ov = try qs.recipes.parseServeBlock(gpa, "serve:\n  engine_options:\n    cache_dir: ./cachedir/\n", recipe_path, null);
+        defer ov.deinit(gpa);
+        try std.testing.expect(ov.engine_options_json != null);
+    }
+
+    // Missing directory fails with RelativePathMissing.
+    try std.testing.expectError(
+        error.RelativePathMissing,
+        qs.recipes.parseServeBlock(gpa, "serve:\n  engine_options:\n    cache_dir: ./nope_dir\n", recipe_path, null),
+    );
+
+    // Symlink fails closed with RelativePathMissing.
+    try std.testing.expectError(
+        error.RelativePathMissing,
+        qs.recipes.parseServeBlock(gpa, "serve:\n  engine_options:\n    cache_dir: ./linkdir\n", recipe_path, null),
+    );
+}
+
+test "S4 forced+variant: --recipe / QSRV_RECIPE combined with --variant fails closed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const embedded = [_]qd.RecipeBuffer{
+        .{ .path = "recipes/metal/default.yaml", .bytes = METAL_DEFAULT_YAML },
+        .{ .path = "recipes/metal/apple10.yaml", .bytes = METAL_APPLE10_YAML },
+        .{ .path = "recipes/metal/apple10@long-context.yaml", .bytes = METAL_APPLE10_LONG_YAML },
+    };
+    var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, null, null);
+    defer rset.deinit(gpa);
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    var diag: qs.recipes.Diagnostic = .{};
+    try std.testing.expectError(
+        error.ConflictingRecipeAndVariant,
+        qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .forced_recipe = "metal/apple10",
+            .variant = "long-context",
+        }, &diag),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "@long-context") != null);
+}
+
+test "S4 vocab-bound: validateResolvedAgainstVocab refuses resolved top_k above model vocab_size with exact source" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "generation_config.json",
+        .data = "{\"top_k\": 500}",
+    });
+    const model_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(model_dir);
+
+    const gc_partial = try qs.openai.loadGenerationConfigPartial(gpa, model_dir, 0, null);
+
+    const embedded = [_]qd.RecipeBuffer{
+        .{ .path = "recipes/metal/default.yaml", .bytes = METAL_DEFAULT_YAML },
+    };
+    var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, null, null);
+    defer rset.deinit(gpa);
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    // 1. generation_config top_k=500 exceeds vocab_size=128 -> refused with source="generation_config".
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .generation_config_defaults = gc_partial,
+        }, null);
+        defer res.deinit(gpa);
+
+        const vb = qs.recipes.validateResolvedAgainstVocab(&res, 128) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("defaults.top_k", vb.field);
+        try std.testing.expectEqualStrings("generation_config", vb.source);
+        try std.testing.expectEqual(@as(u32, 500), vb.value);
+        try std.testing.expectEqual(@as(u32, 128), vb.vocab_size);
+        // Within vocab_size=1000 or unknown vocab_size=0 -> accepted.
+        try std.testing.expect(qs.recipes.validateResolvedAgainstVocab(&res, 1000) == null);
+        try std.testing.expect(qs.recipes.validateResolvedAgainstVocab(&res, 0) == null);
+    }
+
+    // 2. CLI --defaults top_k=256 exceeds vocab_size=128 -> refused with source="flag".
+    {
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .flags = .{ .defaults_json = "{\"top_k\": 256}" },
+        }, null);
+        defer res.deinit(gpa);
+
+        const vb = qs.recipes.validateResolvedAgainstVocab(&res, 128) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("defaults.top_k", vb.field);
+        try std.testing.expectEqualStrings("flag", vb.source);
+        try std.testing.expectEqual(@as(u32, 256), vb.value);
+        try std.testing.expectEqual(@as(u32, 128), vb.vocab_size);
+    }
+
+    // 3. Recipe top_k=300 exceeds vocab_size=128 -> refused with source="metal/default".
+    {
+        const recipe_topk =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  endpoint: metal
+            \\serve:
+            \\  defaults:
+            \\    top_k: 300
+            \\
+        ;
+        const r_embedded = [_]qd.RecipeBuffer{
+            .{ .path = "recipes/metal/default.yaml", .bytes = recipe_topk },
+        };
+        var rset2 = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &r_embedded, null, null, null);
+        defer rset2.deinit(gpa);
+
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset2,
+        }, null);
+        defer res.deinit(gpa);
+
+        const vb = qs.recipes.validateResolvedAgainstVocab(&res, 128) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("defaults.top_k", vb.field);
+        try std.testing.expectEqualStrings("metal/default", vb.source);
+        try std.testing.expectEqual(@as(u32, 300), vb.value);
+        try std.testing.expectEqual(@as(u32, 128), vb.vocab_size);
+    }
+}
+
+test "S4 probe-options: resolveProjectBackend forwards probe_options (overlay_path and home ~/.quickdevice/device.yaml)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.createDirPath(io, "home/.quickdevice");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.quickdevice/device.yaml",
+        .data =
+        \\device:
+        \\  schema: 2
+        \\  memory_bandwidth_gbs: 555
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "env-overlay.yaml",
+        .data =
+        \\device:
+        \\  schema: 2
+        \\  memory_bandwidth_gbs: 777
+        \\
+        ,
+    });
+
+    const proj_dir = try tmp.dir.realPathFileAlloc(io, "proj", gpa);
+    defer gpa.free(proj_dir);
+    const home_dir = try tmp.dir.realPathFileAlloc(io, "home", gpa);
+    defer gpa.free(home_dir);
+    const overlay_path = try tmp.dir.realPathFileAlloc(io, "env-overlay.yaml", gpa);
+    defer gpa.free(overlay_path);
+
+    // 1. QUICKDEVICE_FILE (`overlay_path`) is applied through resolveProjectBackend -> resolveDevice.
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .home_dir = home_dir,
+            .explicit_endpoint = "cpu",
+            .probe_options = .{
+                .query_metal = false,
+                .load_overlays = true,
+                .home = home_dir,
+                .overlay_path = overlay_path,
+            },
+        });
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 777), res.resolution.profile.memory_bandwidth_gbs);
+        try std.testing.expectEqual(.environment, res.resolution.profile.provenance.memory_bandwidth_gbs);
+    }
+
+    // 2. `~/.quickdevice/device.yaml` (`home`) is applied when `overlay_path` is unset.
+    {
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .home_dir = home_dir,
+            .explicit_endpoint = "cpu",
+            .probe_options = .{
+                .query_metal = false,
+                .load_overlays = true,
+                .home = home_dir,
+                .overlay_path = null,
+            },
+        });
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 555), res.resolution.profile.memory_bandwidth_gbs);
+        try std.testing.expectEqual(.user, res.resolution.profile.provenance.memory_bandwidth_gbs);
+    }
+
+    // 3. Retry after BackendChoiceNeeded + picker ALSO forwards `probe_options` (`overlay_path`).
+    {
+        const RetryHook = struct {
+            const ChoiceElem = std.meta.Elem(@FieldType(qd.BackendChoicePrompt, "choices"));
+            fn resolve(
+                alloc: Allocator,
+                io_opt: ?std.Io,
+                ropts: qd.ResolveOptions,
+                choice_out: ?*qd.BackendChoicePrompt,
+            ) @typeInfo(@TypeOf(qd.resolveDevice)).@"fn".return_type.? {
+                if (ropts.selected_choice == null) {
+                    if (choice_out) |co| {
+                        var backends = try alloc.alloc([]const u8, 2);
+                        backends[0] = try alloc.dupe(u8, "cuda");
+                        backends[1] = try alloc.dupe(u8, "hip");
+                        var choices = try alloc.alloc(ChoiceElem, 1);
+                        choices[0] = .{
+                            .device_id = try alloc.dupe(u8, "0000:01:00.0"),
+                            .chip = try alloc.dupe(u8, "test-gpu"),
+                            .backends = backends,
+                        };
+                        co.choices = choices;
+                    }
+                    return error.BackendChoiceNeeded;
+                }
+                var live_opts = ropts;
+                live_opts.selected_choice = null;
+                live_opts.explicit_endpoint = "cpu";
+                return qd.resolveDevice(alloc, io_opt, live_opts, choice_out);
+            }
+        };
+
+        var in_r = std.Io.Reader.fixed("1\n");
+        var out_w: std.Io.Writer.Allocating = .init(gpa);
+        defer out_w.deinit();
+
+        var res = try qs.recipes.resolveProjectBackend(gpa, io, .{
+            .project_dir = proj_dir,
+            .home_dir = home_dir,
+            .probe_options = .{
+                .query_metal = false,
+                .load_overlays = true,
+                .home = home_dir,
+                .overlay_path = overlay_path,
+            },
+            .picker = .{
+                .reader = &in_r,
+                .writer = &out_w.writer,
+                .is_tty = true,
+            },
+            .resolve_device_fn = RetryHook.resolve,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 777), res.resolution.profile.memory_bandwidth_gbs);
+        try std.testing.expectEqual(.environment, res.resolution.profile.provenance.memory_bandwidth_gbs);
+    }
+}
+
+test "S4 double-free guard: malformed --engine-options and --defaults with matching @variant fail cleanly without double free" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const embedded = [_]qd.RecipeBuffer{
+        .{ .path = "recipes/metal/default.yaml", .bytes = METAL_DEFAULT_YAML },
+        .{ .path = "recipes/metal/apple10.yaml", .bytes = METAL_APPLE10_YAML },
+        .{ .path = "recipes/metal/apple10@long-context.yaml", .bytes = METAL_APPLE10_LONG_YAML },
+    };
+    var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, null, null);
+    defer rset.deinit(gpa);
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    try std.testing.expectError(
+        error.InvalidEngineOptions,
+        qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .flags = .{ .engine_options_json = "not-json" },
+        }, null),
+    );
+
+    try std.testing.expectError(
+        error.InvalidDefaults,
+        qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+            .flags = .{ .defaults_json = "not-json" },
+        }, null),
+    );
+}
+
+test "S4 R11-layout: quickdevice loader reads only recipes/<backend>/, skips loose schema-1 files & non-backend dirs, and reports skips in recipe show (text and --json)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj/recipes/adapters");
+    try tmp.dir.createDirPath(io, "proj/recipes/metl"); // typo folder -> visible in skipped list
+
+    // Legacy top-level schema-1 file (must NOT be read; reported as skipped).
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/recipes/m5-ultra-512.yaml",
+        .data =
+        \\name: m5-ultra-512
+        \\legacy_root_key: true
+        \\
+        ,
+    });
+    // Non-backend subfolder `recipes/adapters/` (must NOT be read; reported as skipped).
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj/recipes/adapters/mlx-serve-primitives.yaml",
+        .data =
+        \\adapter:
+        \\  name: mlx-serve-primitives
+        \\
+        ,
+    });
+
+    const proj_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/proj", .{&tmp.sub_path});
+    defer gpa.free(proj_dir);
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    // 1. Repo-root layout (only loose schema-1 files + adapters/ + typo metl/): loads with 0 serving recipes and lists all 3 skips.
+    {
+        var rset = try qs.recipes.loadServeRecipeSet(gpa, io, null, proj_dir, null);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), rset.recipes.len);
+        try std.testing.expectEqual(@as(usize, 3), rset.skipped.len);
+
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), res.chain.len);
+        try std.testing.expectEqual(@as(usize, 3), res.skipped.len);
+
+        // Text `recipe show` lists every skipped entry with reason.
+        var txt: std.Io.Writer.Allocating = .init(gpa);
+        defer txt.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &txt.writer, &apple10, &res, false);
+        try std.testing.expect(std.mem.indexOf(u8, txt.written(), "m5-ultra-512.yaml (not in a backend folder)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt.written(), "adapters/ (not in a backend folder)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt.written(), "metl/ (not in a backend folder)") != null);
+
+        // JSON `recipe show --json` includes `"skipped":[...]`.
+        var js: std.Io.Writer.Allocating = .init(gpa);
+        defer js.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &js.writer, &apple10, &res, true);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, js.written(), .{});
+        defer parsed.deinit();
+        const sk_arr = parsed.value.object.get("skipped").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), sk_arr.len);
+        for (sk_arr) |entry| {
+            try std.testing.expectEqualStrings("not in a backend folder", entry.object.get("reason").?.string);
+        }
+    }
+
+    // 2. Adding a valid R11 recipe under `recipes/metal/x.yaml`: loads `metal/x` and still reports the 3 skips.
+    {
+        try tmp.dir.createDirPath(io, "proj/recipes/metal");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "proj/recipes/metal/x.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  endpoint: metal
+            \\serve:
+            \\  context: 12345
+            \\
+            ,
+        });
+
+        var rset = try qs.recipes.loadServeRecipeSet(gpa, io, null, proj_dir, null);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), rset.recipes.len);
+        try std.testing.expectEqualStrings("metal/x", rset.recipes[0].name);
+        try std.testing.expectEqual(qd.RecipeSource.project, rset.recipes[0].source);
+        try std.testing.expectEqual(@as(usize, 3), rset.skipped.len);
+
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 12345), res.context);
+    }
+}
+
+test "S4 project-overrides-package: project file overrides package/embedded recipe (same or different bytes), startup & show name source, intra-project dup stays DuplicateEntry" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/recipes/metal");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/recipes/metal/apple10.yaml",
+        .data = METAL_APPLE10_YAML,
+    });
+
+    const repo_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/repo", .{&tmp.sub_path});
+    defer gpa.free(repo_dir);
+
+    const embedded = [_]qd.RecipeBuffer{
+        .{ .path = "recipes/metal/default.yaml", .bytes = METAL_DEFAULT_YAML },
+        .{ .path = "recipes/metal/apple10.yaml", .bytes = METAL_APPLE10_YAML },
+    };
+
+    var apple10 = try makeApple10Profile(gpa, false);
+    defer apple10.deinit(gpa);
+
+    // 1. Same identity with IDENTICAL bytes: project overrides package cleanly, naming both sources.
+    {
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, repo_dir, null);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), rset.recipes.len);
+
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), res.chain.len);
+        try std.testing.expectEqual(qd.RecipeSource.package, res.chain[0].source);
+        try std.testing.expectEqual(qd.RecipeSource.project, res.chain[1].source);
+
+        var line: std.Io.Writer.Allocating = .init(gpa);
+        defer line.deinit();
+        try qs.recipes.formatStartupLine(gpa, &line.writer, &res);
+        try std.testing.expect(std.mem.indexOf(u8, line.written(), "source=project") != null);
+
+        var js: std.Io.Writer.Allocating = .init(gpa);
+        defer js.deinit();
+        try qs.recipes.formatRecipeShow(gpa, &js.writer, &apple10, &res, true);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, js.written(), .{});
+        defer parsed.deinit();
+        const ch = parsed.value.object.get("chain").?.array.items;
+        try std.testing.expectEqualStrings("package", ch[0].object.get("source").?.string);
+        try std.testing.expectEqualStrings("project", ch[1].object.get("source").?.string);
+    }
+
+    // 2. Same identity with DIFFERENT bytes: project overrides package with new serve values.
+    {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "repo/recipes/metal/apple10.yaml",
+            .data =
+            \\recipe:
+            \\  schema: 2
+            \\  extends: default
+            \\target:
+            \\  endpoint: metal
+            \\  gpu_family: apple10
+            \\serve:
+            \\  context: 99999
+            \\
+            ,
+        });
+        var rset = try qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, repo_dir, null);
+        defer rset.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), rset.recipes.len);
+
+        var res = try qs.recipes.resolveServeConfig(gpa, .{
+            .device = &apple10,
+            .backend = "metal",
+            .set = &rset,
+        }, null);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 99999), res.context);
+        try std.testing.expectEqual(qd.RecipeSource.project, res.chain[1].source);
+    }
+
+    // 3. Intra-project duplicate (`apple10.yaml` + `apple10.yml`) STILL fails closed with DuplicateEntry.
+    {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "repo/recipes/metal/apple10.yml",
+            .data = METAL_APPLE10_YAML,
+        });
+        try std.testing.expectError(
+            error.DuplicateEntry,
+            qs.recipes.loadServeRecipeSetWithEmbedded(gpa, io, &embedded, null, repo_dir, null),
+        );
+    }
+}
