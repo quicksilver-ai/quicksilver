@@ -126,6 +126,7 @@ YAML
   cd "$work/t1-dep-target"
   expect_fail "$qpk" lock --device "$work/profiles/apple10.yaml"
   grep -Fq 'DependencyTargetUnsupported' "$work/cmd.log"
+  # shellcheck disable=SC2016
   grep -Fq '`target:` on a dependency is not supported' "$work/cmd.log"
   grep -Fq 'recipes/<backend>/<device>.yaml' "$work/cmd.log"
 )
@@ -154,6 +155,7 @@ YAML
   cd "$work/t1-trans-target"
   expect_fail "$qpk" lock --device "$work/profiles/apple10.yaml"
   grep -Fq 'InvalidTransitiveManifest' "$work/cmd.log"
+  # shellcheck disable=SC2016
   grep -Fq '`target:` on a dependency is not supported' "$work/cmd.log"
 )
 echo "PASS T1: direct and transitive dependency target: refused with §1 message"
@@ -374,7 +376,44 @@ YAML
   "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
   "$qpk" verify --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
 )
-echo "PASS T4: earlier-v4 lock refused by readers/--frozen and rewritten by qpk lock with R1 notice"
+# T4b (#953 R1 lane B1): filtered writer (`qpk add`) on an earlier-v4 lock MUST perform a full
+# walk from scratch (including pre-existing roots) and write a complete section with resolution.
+make_pkg "$work/pkgs/extra_lib" "extra_lib" ""
+mkdir -p "$work/t4b-add-earlier-v4"
+cat > "$work/t4b-add-earlier-v4/quickpack.yaml" <<YAML
+package:
+  name: earlier-v4-add-app
+  version: 0.1.0
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+YAML
+(
+  cd "$work/t4b-add-earlier-v4"
+  cat > quickpack.lock <<'YAML'
+version: 4
+sections:
+  metal/macos/arm64+kernels:old@111111111111:
+    backend: metal
+    os: macos
+    arch: arm64
+    gpu_family: apple10
+    packages: {}
+YAML
+  env QPK_DEVICE="$work/profiles/apple9.yaml" "$qpk" add "$work/pkgs/extra_lib" --kind lib --name extra_lib >"$work/t4b-add.log" 2>&1 || { cat "$work/t4b-add.log" >&2; exit 1; }
+  grep -Fq "rewrote quickpack.lock: dropped 1 sections written by an earlier qpk" "$work/t4b-add.log"
+  grep -Fq "common_lib:" quickpack.lock
+  grep -Fq "extra_lib:" quickpack.lock
+  if grep -Eq 'resolution:[[:space:]]*null' quickpack.lock; then
+    echo "FAIL T4b: qpk add on earlier-v4 lock wrote incomplete section (resolution: null)" >&2
+    cat quickpack.lock >&2
+    exit 1
+  fi
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" verify --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+)
+echo "PASS T4: earlier-v4 lock refused by readers/--frozen and rewritten cleanly by qpk lock and qpk add"
 
 # ── Test 5: Legacy v1, v2, and v3 lockfiles fail closed with LegacyLockfile ──
 mkdir -p "$work/t5-legacy"
@@ -556,6 +595,8 @@ echo "PASS T10: Lock v4 omits license: and refuses license: in v4"
 # ── Test 11 (#822): Declared profile without endpoints: settles to cpu when provided and refuses otherwise ──
 cat > "$work/profiles/no-endpoints.yaml" <<'YAML'
 schema_version: 1
+os: macos
+arch: arm64
 YAML
 
 mkdir -p "$work/t11-no-endpoints"
@@ -598,5 +639,210 @@ YAML
   test ! -e quickpack.lock
 )
 echo "PASS T11: declared profile without endpoints: falls back to cpu when provided and refuses before staging otherwise"
+
+# ── Test 12 (#953 liaison item 2): qpk remove of another backend's dep refreshes current triple's fingerprint ──
+mkdir -p "$work/t12-remove-other-backend"
+cat > "$work/t12-remove-other-backend/quickpack.yaml" <<YAML
+package:
+  name: remove-other-backend
+  version: 0.1.0
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+kernels:
+  metal_kernel:
+    source: path
+    path: $work/pkgs/metal_kernel
+    endpoints: [metal]
+  cuda_kernel:
+    source: path
+    path: $work/pkgs/cuda_kernel
+    endpoints: [cuda]
+YAML
+(
+  cd "$work/t12-remove-other-backend"
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >/dev/null 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  # Remove cuda-only dep while on metal triple: manifest changes, so metal section fingerprint must refresh.
+  "$qpk" remove cuda_kernel --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" verify --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+)
+echo "PASS T12: qpk remove of other-backend dep updates current triple's resolution fingerprint"
+
+# ── Test 13 (#953 R3 ruling a): multi-section lock with uninstalled triple fails closed naming missing triples ──
+mkdir -p "$work/t13-r3-missing-triple"
+cat > "$work/t13-r3-missing-triple/quickpack.yaml" <<YAML
+package:
+  name: r3-multi-section
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+kernels:
+  metal_kernel:
+    source: path
+    path: $work/pkgs/metal_kernel
+    endpoints: [metal]
+  cuda_kernel:
+    source: path
+    path: $work/pkgs/cuda_kernel
+    endpoints: [cuda]
+YAML
+(
+  cd "$work/t13-r3-missing-triple"
+  printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >/dev/null 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+
+  for cmd in "licenses" "notices" "scan ."; do
+    # shellcheck disable=SC2086
+    expect_fail "$qpk" $cmd
+    grep -Fq "LockedSectionsNotInstalled" "$work/cmd.log"
+    grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+    grep -Fq "a store holds one section; run publish/licenses per triple, or remove the section" "$work/cmd.log"
+  done
+)
+# T13b (#953 R3): same package present on disk, but cuda section locks a DIFFERENT sha256 than metal ->
+# per-section digest check MUST refuse naming cuda/linux/x86_64.
+mkdir -p "$work/t13b-digest-conflict"
+cat > "$work/t13b-digest-conflict/quickpack.yaml" <<YAML
+package:
+  name: r3-digest-conflict
+  version: 0.1.0
+  license: Apache-2.0
+libs:
+  common_lib:
+    source: path
+    path: $work/pkgs/common_lib
+YAML
+(
+  cd "$work/t13b-digest-conflict"
+  printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
+  "$qpk" lock --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  "$qpk" lock --device "$work/profiles/cuda-sm86.yaml" >/dev/null 2>&1
+  "$qpk" install --frozen --device "$work/profiles/apple9.yaml" >/dev/null 2>&1
+  # Mutate ONLY the cuda/linux/x86_64 section's sha256 for common_lib so both sections list
+  # libs/common_lib (which IS present in .quickpack/libs/common_lib), but with differing digests.
+  python3 - <<'PY'
+import pathlib, re
+p = pathlib.Path("quickpack.lock")
+txt = p.read_text()
+idx = txt.index("cuda/linux/x86_64:")
+head, tail = txt[:idx], txt[idx:]
+tail2, n = re.subn(
+    r"sha256: sha256-tree-v2:[0-9a-f]{64}",
+    "sha256: sha256-tree-v2:" + "9" * 64,
+    tail,
+    count=1,
+)
+assert n == 1, tail
+p.write_text(head + tail2)
+PY
+  for cmd in "licenses" "notices" "scan ."; do
+    # shellcheck disable=SC2086
+    expect_fail "$qpk" $cmd
+    grep -Fq "LockedSectionsNotInstalled" "$work/cmd.log"
+    grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+    grep -Fq "a store holds one section; run publish/licenses per triple, or remove the section" "$work/cmd.log"
+  done
+)
+# Also verify `qpk publish --check` on a pinned multi-section git fixture refuses the missing triple.
+mkdir -p "$work/t13-r3-publish/.quickpack/kernels/metal_kernel"
+(
+  cd "$work/t13-r3-publish"
+  printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
+  printf 'Apache License\nVersion 2.0, January 2004\n' > .quickpack/kernels/metal_kernel/LICENSE
+  PIN_SHA="5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
+  RES_SHA="0000000000000000000000000000000000000000000000000000000000000000"
+  TREE_SHA="sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  METAL_BASE_ID=$(python3 - <<'PY'
+import hashlib, struct
+h = hashlib.sha256()
+for s in ("qpk-base-inputs-v1", "name", "metal_kernel", "kind", "kernels", "source", "github", "repo", "quicksilver-ai/quicksilver"):
+    b = s.encode()
+    h.update(struct.pack("<Q", len(b)) + b)
+print("qpk-base-inputs-v1:" + h.hexdigest())
+PY
+  )
+  CUDA_BASE_ID=$(python3 - <<'PY'
+import hashlib, struct
+h = hashlib.sha256()
+for s in ("qpk-base-inputs-v1", "name", "cuda_kernel", "kind", "kernels", "source", "github", "repo", "quicksilver-ai/quicksilver"):
+    b = s.encode()
+    h.update(struct.pack("<Q", len(b)) + b)
+print("qpk-base-inputs-v1:" + h.hexdigest())
+PY
+  )
+  cat > quickpack.yaml <<YAML
+package:
+  name: r3-publish-multi
+  version: 1.0.0
+  license: Apache-2.0
+kernels:
+  metal_kernel:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "${PIN_SHA}"
+    endpoints: [metal]
+  cuda_kernel:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    rev: "${PIN_SHA}"
+    endpoints: [cuda]
+YAML
+  cat > quickpack.lock <<YAML
+version: 4
+sections:
+  metal/macos/arm64:
+    backend: metal
+    os: macos
+    arch: arm64
+    resolution: "${RES_SHA}"
+    packages:
+      metal_kernel:
+        kind: kernels
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: "${METAL_BASE_ID}"
+        commit: ${PIN_SHA}
+        install_path: .quickpack/kernels/metal_kernel
+        sha256: ${TREE_SHA}
+        edges:
+          - from: "root:r3-publish-multi"
+            want: "rev:${PIN_SHA}"
+  cuda/linux/x86_64:
+    backend: cuda
+    os: linux
+    arch: x86_64
+    resolution: "${RES_SHA}"
+    packages:
+      cuda_kernel:
+        kind: kernels
+        source: github
+        resolved: git+https://github.com/quicksilver-ai/quicksilver.git
+        base_identity_sha256: "${CUDA_BASE_ID}"
+        commit: ${PIN_SHA}
+        install_path: .quickpack/kernels/cuda_kernel
+        sha256: ${TREE_SHA}
+        edges:
+          - from: "root:r3-publish-multi"
+            want: "rev:${PIN_SHA}"
+YAML
+  git init -q .
+  git -c user.name=fixture -c user.email=fixture@example.invalid add quickpack.yaml quickpack.lock LICENSE .quickpack/kernels/metal_kernel/LICENSE
+  git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm init
+
+  expect_fail "$qpk" publish --check
+  grep -Fq "LockedSectionsNotInstalled" "$work/cmd.log"
+  grep -Fq "cuda/linux/x86_64" "$work/cmd.log"
+  grep -Fq "a store holds one section; run publish/licenses per triple, or remove the section" "$work/cmd.log"
+)
+echo "PASS T13: R3 store-backed commands fail closed naming uninstalled or digest-mismatched multi-section triples"
 
 echo "ALL LOCK V4 TRIPLE-SECTION ACCEPTANCE TESTS PASSED"

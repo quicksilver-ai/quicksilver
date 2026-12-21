@@ -16,7 +16,7 @@ Native filesystem, Git, lock, selection, rollback and subprocess behavior is cov
 
 ## [Q1](https://github.com/quicksilver-ai/quicksilver/issues/40) · Define reproducibility
 
-Version the manifest, lock and installation record. Write per-target version 4 locks keyed by backend, OS, architecture and matched target filters. Specify migrations, target-specific dependency graphs, transitive conflicts and explicit update semantics. Freeze immutable source revisions, subdirectories, digests, adapters, patches and build inputs. Mark mutable local paths as development inputs unless snapshotted.
+Version the manifest, lock and installation record. Write version 4 locks with one section per `(backend, os, arch)` triple. Specify migrations, backend-specific dependency graphs, transitive conflicts and explicit update semantics. Freeze immutable source revisions, subdirectories, digests, adapters, patches and build inputs. Mark mutable local paths as development inputs unless snapshotted.
 
 **Exit** Two clean workspaces resolve the same pinned inputs to byte-identical canonical locks. Frozen mode refuses drift without rewriting files. Offline installation with a warm store makes zero network requests. A missing object reports its digest and dependency chain. A previous-version project has an explicit migration fixture.
 

@@ -360,7 +360,7 @@ On main, only tests run the resolve and dispatch steps. Outside tests, only `reg
 
 ### How a model will get one tier or the other
 
-The maintainers plan a static choice: a package dependency or a kernel pin decides it, not a flag that a running kernel reads. #791 owns these mechanisms. No ruling yet says which of them picks the tier for a model, and on main nothing picks it (see [Gaps](#gaps)).
+The maintainers plan a static choice: a serving recipe or a kernel pin decides it, not a flag that a running kernel reads. #791 owns these mechanisms. No ruling yet says which of them picks the tier for a model, and on main nothing picks it (see [Gaps](#gaps)).
 
 <details>
 <summary>The mechanisms in short</summary>
@@ -399,7 +399,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | Gap | What closes it |
 |---|---|
 | No runtime path selects or calls a fused kernel. Both NAX groups have a dispatch API, but only GPU tests call it. No code registers fused kernels, and no load path resolves a `DispatchTable`. | Registration and load-time selection in #221 ("Registration"), and a runtime caller of the dispatch APIs. |
-| Nothing picks the tier for a model. The `qpk` dependency `target:` filter exists, but no package uses it to choose a tier, and no ruling says which mechanism will. | A ruling under #791, then a package that uses the `target:` filter or a kernel pin to choose the tier. |
+| Nothing picks the tier for a model. No package or dependency chooses a tier, and no ruling says which mechanism will. | A ruling under #791, then a serving recipe or a kernel pin to choose the tier. |
 | The Fast 8-bit tier has no attention kernels. The `int8` part of `attn` has types only. | INT8 attention kernels in `packages/groups/attn` (#221). |
 
 <details>

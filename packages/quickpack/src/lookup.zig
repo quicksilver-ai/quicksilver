@@ -12,11 +12,11 @@
 //!   `qpk-resolution-v4` fingerprint checks to the single owner in `manifest.zig` (#822).
 
 const std = @import("std");
-const builtin = @import("builtin");
 const lock_reader = @import("lock_reader.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
 const dep_manifest = @import("dep_manifest.zig");
+const target_triple = @import("target_triple.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -24,36 +24,9 @@ pub const DepKind = manifest.DepKind;
 pub const Dir = store.Dir;
 pub const TargetTriple = manifest.TargetTriple;
 
-/// Builds a `TargetTriple` from caller-supplied `(backend, os_opt, arch_opt)`, falling back
-/// to the host OS/arch when `os_opt`/`arch_opt` is null, empty, or `"unknown"`.
-pub fn tripleFor(backend: []const u8, os_opt: ?[]const u8, arch_opt: ?[]const u8) TargetTriple {
-    const os_str: []const u8 = if (os_opt) |o|
-        (if (o.len > 0 and !std.ascii.eqlIgnoreCase(o, "unknown")) o else hostOsName())
-    else
-        hostOsName();
-    const arch_str: []const u8 = if (arch_opt) |ar|
-        (if (ar.len > 0 and !std.ascii.eqlIgnoreCase(ar, "unknown")) ar else hostArchName())
-    else
-        hostArchName();
-    return .{ .backend = backend, .os = os_str, .arch = arch_str };
-}
-
-fn hostOsName() []const u8 {
-    return switch (builtin.os.tag) {
-        .macos => "macos",
-        .linux => "linux",
-        .windows => "windows",
-        else => "unknown",
-    };
-}
-
-fn hostArchName() []const u8 {
-    return switch (builtin.cpu.arch) {
-        .aarch64 => "arm64",
-        .x86_64 => "x86_64",
-        else => "unknown",
-    };
-}
+/// Builds a `TargetTriple` from caller-supplied `(backend, os_opt, arch_opt)`, delegating
+/// to the single host OS/arch owner in `target_triple.zig` (#953 R5).
+pub const tripleFor = target_triple.tripleFor;
 
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LOCKFILE_BYTES: usize = manifest.lock_max_bytes;
@@ -665,14 +638,14 @@ test "quickpack_lookup: resolveEntrypoint #839 precedence, missing library, dire
     try tmp.dir.writeFile(io, .{
         .sub_path = "proj_nodefault/.quickpack/backends/metal_only/quickpack.yaml",
         .data =
-            \\package:
-            \\  name: metal_only
-            \\  version: 0.1.0
-            \\entrypoints:
-            \\  metal:
-            \\    library: lib/libm.dylib
-            \\    symbol: m_init
-            \\
+        \\package:
+        \\  name: metal_only
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  metal:
+        \\    library: lib/libm.dylib
+        \\    symbol: m_init
+        \\
         ,
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "proj_nodefault/.quickpack/backends/metal_only/lib/libm.dylib", .data = "macho" });
@@ -700,9 +673,15 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
     defer a.free(proj);
     try tmp.dir.createDirPath(io, "proj_v4/adapters");
 
-    const metal_triple = tripleFor("metal", "macos", "arm64");
-    const cuda_triple = tripleFor("cuda", "linux", "x86_64");
-    const rdna_triple = tripleFor("rdna4", "linux", "x86_64");
+    const metal_triple = try tripleFor("metal", "macos", "arm64");
+    const cuda_triple = try tripleFor("cuda", "linux", "x86_64");
+    const rdna_triple = try tripleFor("rdna4", "linux", "x86_64");
+
+    // Total tripleFor refuses empty or "unknown" components (no host fallback).
+    try std.testing.expectError(error.UnknownTargetTriple, tripleFor("cuda", "unknown", "x86_64"));
+    try std.testing.expectError(error.UnknownTargetTriple, tripleFor("cuda", "linux", "unknown"));
+    try std.testing.expectError(error.UnknownTargetTriple, tripleFor("cuda", "", "x86_64"));
+    try std.testing.expectError(error.UnknownTargetTriple, tripleFor("", "linux", "x86_64"));
 
     // 1) Missing lockfile -> LockfileMissing.
     try std.testing.expectError(error.LockfileMissing, lockProvidedBackends(a, io, proj));
@@ -720,24 +699,24 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
     try tmp.dir.writeFile(io, .{
         .sub_path = "proj_v4/quickpack.lock",
         .data =
-            \\version: 4
-            \\sections:
-            \\  metal/macos/arm64:
-            \\    backend: metal
-            \\    os: macos
-            \\    arch: arm64
-            \\    packages:
-            \\      demo:
-            \\        kind: lib
-            \\        source: path
-            \\        path: ./demo
-            \\        license: MIT
-            \\        sha256: sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-            \\        base_identity_sha256: qpk-base-inputs-v1:1111111111111111111111111111111111111111111111111111111111111111
-            \\        from:
-            \\          - from: root:app
-            \\            want: path
-            \\
+        \\version: 4
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    packages:
+        \\      demo:
+        \\        kind: lib
+        \\        source: path
+        \\        path: ./demo
+        \\        license: MIT
+        \\        sha256: sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        \\        base_identity_sha256: qpk-base-inputs-v1:1111111111111111111111111111111111111111111111111111111111111111
+        \\        from:
+        \\          - from: root:app
+        \\            want: path
+        \\
         ,
     });
     try std.testing.expectError(error.LockfileMalformed, lockProvidedBackends(a, io, proj));
@@ -846,7 +825,7 @@ test "quickpack_lookup: lockProvidedBackends and checkLock multi-section v4, dri
 
     // 4d) Unmatched triple -> LockSectionMissing.
     try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, rdna_triple));
-    try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, tripleFor("metal", "macos", "x86_64")));
+    try std.testing.expectError(error.LockSectionMissing, checkLock(a, io, proj, try tripleFor("metal", "macos", "x86_64")));
 
     // 4e) Adapter edit (without re-locking) -> ResolutionDrift.
     try tmp.dir.writeFile(io, .{ .sub_path = "proj_v4/adapters/base.yaml", .data = adapter_yaml ++ "# drift\n" });
@@ -962,7 +941,7 @@ test "quickpack_lookup: checkLock and lockProvidedBackends refuse earlier-v4 per
         ,
     };
 
-    const metal_triple = tripleFor("metal", "macos", "arm64");
+    const metal_triple = try tripleFor("metal", "macos", "arm64");
     for (cases) |lock_text| {
         try tmp.dir.writeFile(io, .{ .sub_path = "proj_earlier/quickpack.lock", .data = lock_text });
         try std.testing.expectError(error.LockFromEarlierQpk, lockProvidedBackends(a, io, proj));

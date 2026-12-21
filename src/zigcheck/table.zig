@@ -6428,13 +6428,16 @@ pub const rows = [_]Row{
         },
     },
     // #953 R5: target triple calculation and host-probe entry points are confined to
-    // `target_context.zig` (and their underlying definitions in `recipe.zig`).
+    // `target_context.zig`, `target_triple.zig`, `lookup.zig:tripleFor` (re-export for
+    // `quickserve`), and `recipe.zig`.
     .{
         .id = "QPK-TARGET-1",
         .added_by = "lock-section-select-953",
         .scope = &.{"packages/quickpack/src/"},
         .owners = &.{
             .{ .path = "packages/quickpack/src/target_context.zig" },
+            .{ .path = "packages/quickpack/src/target_triple.zig" },
+            .{ .path = "packages/quickpack/src/lookup.zig", .decl = "tripleFor" },
             .{ .path = "packages/quickpack/src/recipe.zig" },
         },
         .include_tests = false,
@@ -6448,12 +6451,17 @@ pub const rows = [_]Row{
                     .{ .exact = "detectHostProbeWithManifestAlloc" },
                     .{ .exact = "profileOsName" },
                     .{ .exact = "profileArchName" },
+                    .{ .exact = "hostOsName" },
+                    .{ .exact = "hostArchName" },
+                    .{ .exact = "effectiveTriple" },
+                    .{ .exact = "tripleFor" },
                 },
             },
         },
     },
     // #953 R6: lock parsing/serialization and section selection receive only `(backend, os, arch)`
-    // triples — never a `DeviceProfile`, `OwnedHostProbe`, `MatchProfile`, or device predicate call.
+    // triples — never a `DeviceProfile`, `OwnedHostProbe`, `TargetContext`, `MatchProfile`,
+    // profile field, or device predicate call.
     .{
         .id = "QPK-LOCK-1",
         .added_by = "lock-section-select-953",
@@ -6477,6 +6485,9 @@ pub const rows = [_]Row{
                     .{ .exact = "device_profile" },
                     .{ .exact = "OwnedHostProbe" },
                     .{ .exact = "HostProbe" },
+                    .{ .exact = "TargetContext" },
+                    .{ .exact = "resolveTargetContext" },
+                    .{ .exact = "probe" },
                     .{ .exact = "fromDeviceProfile" },
                     .{ .exact = "accepts" },
                     .{ .exact = "acceptsWithEndpoint" },
@@ -6484,13 +6495,19 @@ pub const rows = [_]Row{
                     .{ .exact = "profileOsName" },
                     .{ .exact = "profileArchName" },
                     .{ .exact = "gpu_family" },
+                    .{ .exact = "chip" },
+                    .{ .exact = "features" },
+                    .{ .exact = "tags" },
+                    .{ .exact = "device_id" },
+                    .{ .exact = "vendor" },
+                    .{ .exact = "memory_gib" },
                     .{ .exact = "attested_features" },
                     .{ .exact = "matched_targets" },
                 },
             },
         },
     },
-    // #953 R6: lock and selection files must not import `quickdevice` or `recipe.zig`.
+    // #953 R6: lock, selection, and host-triple files must not import `quickdevice` or `recipe.zig`.
     .{
         .id = "QPK-LOCK-2",
         .added_by = "lock-section-select-953",
@@ -6502,6 +6519,7 @@ pub const rows = [_]Row{
             "packages/quickpack/src/resolution.zig",
             "packages/quickpack/src/graph.zig",
             "packages/quickpack/src/lookup.zig",
+            "packages/quickpack/src/target_triple.zig",
         },
         .owners = &.{},
         .include_tests = false,
@@ -7775,7 +7793,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "rollback" },
                 .name = "catch",
-                .count = 2,
+                .count = 1,
                 .reason = "skips non-matching lockfile sections while probing rollback slot verification",
                 .remover = "none: multi-section rollback probe",
             },
@@ -7817,7 +7835,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickpack/src/fetcher.zig", .decl = "verifyPackagePayload" },
                 .name = "catch",
-                .count = 2,
+                .count = 1,
                 .reason = "probes candidate lockfile sections during payload verification and skips non-matching ones",
                 .remover = "none: multi-section verification probe",
             },

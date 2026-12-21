@@ -44,9 +44,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
             break :blk_m manifest.Manifest.parseFromYaml(a, mtxt) catch null;
         };
         defer if (m_opt) |*m| m.deinit();
-        var tc = try target_context.resolveTargetContext(a, io, target_env, if (m_opt) |*m| m else null, null, null);
-        defer tc.deinit(a);
-        const triple = tc.triple();
+        var ot = try target_context.resolveTriple(a, io, target_env, if (m_opt) |*m| m else null, null, null);
+        defer ot.deinit(a);
+        const triple = ot.triple();
         const sec = lf.sectionFor(triple) orelse {
             std.debug.print("{s}: no lock section for {s}/{s}/{s}; run `qpk lock`\n", .{
                 policy.command,

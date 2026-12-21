@@ -1425,6 +1425,7 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
     defer lf1.deinit();
 
     const n1 = try fetcher.installManifestDeps(alloc, std.testing.io, &app_m, &lf1, &.{}, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .store_root = store1,
     });
     try std.testing.expectEqual(@as(usize, 3), n1);
@@ -1480,6 +1481,7 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
     try std.testing.expectError(
         error.DependencyVersionConflict,
         fetcher.installManifestDeps(alloc, std.testing.io, &conflict_m, &lf2, &.{}, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store2,
         }),
     );
@@ -1500,6 +1502,7 @@ test "quickpack.transitive: 3-package DAG, diamond match, diamond conflict, 2-no
     defer lf3.deinit();
 
     const n3 = try fetcher.installManifestDeps(alloc, std.testing.io, &cycle_m, &lf3, &.{}, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .store_root = store3,
     });
     try std.testing.expectEqual(@as(usize, 2), n3);
@@ -1742,6 +1745,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
 
     // Install on `metal` with `run_builds = false` (no external cargo/cmake required!).
     const n_metal = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{}, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .store_root = store_metal,
         .run_builds = false,
     });
@@ -1757,6 +1761,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     try std.testing.expectError(
         fetcher.FetchError.UnsupportedEndpoint,
         fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf_filtered, &.{"cmake_math"}, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store_metal_filtered,
             .run_builds = false,
         }),
@@ -1779,6 +1784,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     try std.testing.expectError(
         fetcher.FetchError.UnsupportedEndpoint,
         fetcher.installManifestDeps(alloc, std.testing.io, &m_only, &lf_only, &.{}, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store_only,
             .run_builds = false,
         }),
@@ -1859,6 +1865,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var lf_rdna4 = manifest.Lockfile.init(alloc);
     defer lf_rdna4.deinit();
     const n_rdna4 = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf_rdna4, &.{"cmake_math"}, "rdna4-gfx1201", .{
+        .target_triple = manifest.TargetTriple{ .backend = "rdna4-gfx1201", .os = "macos", .arch = "arm64" },
         .store_root = store_rdna4,
         .run_builds = false,
     });
@@ -1875,6 +1882,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     const store_env = try std.fmt.allocPrint(alloc, "{s}/store_env", .{root});
     defer alloc.free(store_env);
     var le_built = try fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("rust_custom").?, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .store_root = store_env,
         .run_builds = true,
     });
@@ -2020,6 +2028,7 @@ test "quickpack.adapter: paranoid scanner blocks hostile Cargo build.rs, CMakeLi
     try std.testing.expectError(
         fetcher.FetchError.SecurityScanFailed,
         fetcher.installDepWithOptions(alloc, std.testing.io, &dep_rs, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store_sec,
             .run_builds = false,
         }),
@@ -2035,6 +2044,7 @@ test "quickpack.adapter: paranoid scanner blocks hostile Cargo build.rs, CMakeLi
     try std.testing.expectError(
         fetcher.FetchError.SecurityScanFailed,
         fetcher.installDepWithOptions(alloc, std.testing.io, &dep_cm, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store_sec,
             .run_builds = false,
         }),
@@ -2117,7 +2127,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/mit_pkg", .{root}),
     };
     defer dep_mit.deinit(alloc);
-    var le_mit = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_mit, "metal", .{ .store_root = store, .run_builds = false });
+    var le_mit = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_mit, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false });
     defer le_mit.deinit(alloc);
 
     var dep_ap: manifest.DepSpec = .{
@@ -2127,7 +2137,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/apache_pkg", .{root}),
     };
     defer dep_ap.deinit(alloc);
-    var le_ap = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_ap, "metal", .{ .store_root = store, .run_builds = false });
+    var le_ap = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_ap, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false });
     defer le_ap.deinit(alloc);
 
     // B. GPL-3.0 and AGPL-3.0 are BLOCKED fail-closed (`error.LicenseCheckFailed`).
@@ -2140,7 +2150,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     defer dep_gpl.deinit(alloc);
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{ .store_root = store, .run_builds = false }),
+        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
     );
 
     var dep_agpl: manifest.DepSpec = .{
@@ -2152,7 +2162,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     defer dep_agpl.deinit(alloc);
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_agpl, "metal", .{ .store_root = store, .run_builds = false }),
+        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_agpl, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
     );
 
     // C. MIT repo containing hidden `SPDX-License-Identifier: GPL-3.0-only` source file is BLOCKED!
@@ -2165,7 +2175,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     defer dep_mixed.deinit(alloc);
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_mixed, "metal", .{ .store_root = store, .run_builds = false }),
+        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_mixed, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
     );
 
     // D. Missing-license code package is BLOCKED fail-closed by default!
@@ -2178,7 +2188,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     defer dep_unlic.deinit(alloc);
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_unlic, "metal", .{ .store_root = store, .run_builds = false }),
+        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_unlic, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
     );
 
     // E. Explicit `license_policy.allow: [LGPL-3.0]` override permits LGPL-3.0 deterministically (and blocks GPL-3.0).
@@ -2192,7 +2202,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     // Blocked by default...
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_lgpl, "metal", .{ .store_root = store, .run_builds = false }),
+        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_lgpl, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
     );
     // ...allowed when `license_policy.allow: [LGPL-3.0]` is parsed from `quickpack.yaml`!
     var m_lgpl = try manifest.Manifest.parseFromYaml(alloc,
@@ -2205,6 +2215,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     );
     defer m_lgpl.deinit();
     var le_lgpl = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_lgpl, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .store_root = store,
         .run_builds = false,
         .license_policy = &m_lgpl.license_policy.?,
@@ -2214,6 +2225,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
         fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store,
             .run_builds = false,
             .license_policy = &m_lgpl.license_policy.?,
@@ -2231,6 +2243,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     );
     defer m_nocheck.deinit();
     var le_gpl_nc = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .store_root = store,
         .run_builds = false,
         .license_policy = &m_nocheck.license_policy.?,
@@ -2286,6 +2299,7 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
     const n = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{}, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .store_root = store,
         .run_builds = false,
     });
@@ -2407,6 +2421,7 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
         fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("shim_gpl").?, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store,
             .run_builds = false,
         }),
@@ -2416,6 +2431,7 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
         fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("adapted_missing").?, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store,
             .run_builds = false,
         }),
@@ -2425,6 +2441,7 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
         fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("cargo_gpl").?, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store,
             .run_builds = false,
         }),
@@ -2453,6 +2470,7 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
     const n = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{"adapted_apache"}, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .store_root = store,
         .run_builds = false,
     });
@@ -2678,19 +2696,19 @@ test "quickpack.device: quickdevice.yaml capability schema, attested features, a
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "device.yaml",
         .data =
-            \\device_id: apple-m5-ultra-80c-512gb
-            \\chip: "Apple M5 Ultra"
-            \\vendor: apple
-            \\arch: arm64
-            \\os: macos
-            \\endpoints: [metal, metal4]
-            \\gpu_family: apple10
-            \\vram_gb: 512
-            \\gpu_cores: 80
-            \\unified_memory: true
-            \\features: [nax_int8, nax_bf16, metal4]
-            \\tags: [qualification-host, m5-ultra]
-            \\
+        \\device_id: apple-m5-ultra-80c-512gb
+        \\chip: "Apple M5 Ultra"
+        \\vendor: apple
+        \\arch: arm64
+        \\os: macos
+        \\endpoints: [metal, metal4]
+        \\gpu_family: apple10
+        \\vram_gb: 512
+        \\gpu_cores: 80
+        \\unified_memory: true
+        \\features: [nax_int8, nax_bf16, metal4]
+        \\tags: [qualification-host, m5-ultra]
+        \\
         ,
     });
     const qd_path = try std.fmt.allocPrint(alloc, "{s}/device.yaml", .{root});
@@ -2821,11 +2839,11 @@ test "VL-E1 R21 + #366/#826 S1c/S1d: elevating ./quickdevice.yaml refused, narro
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "quickdevice.yaml",
         .data =
-            \\schema_version: 1
-            \\remove_features: [metal4]
-            \\overrides:
-            \\  QS_TEST_NOTE: "narrowed"
-            \\
+        \\schema_version: 1
+        \\remove_features: [metal4]
+        \\overrides:
+        \\  QS_TEST_NOTE: "narrowed"
+        \\
         ,
     });
     var probe = try recipe.detectHostProbeWithIoAlloc(alloc, std.testing.io, null, null, .{});
@@ -3033,6 +3051,7 @@ test "quickpack.patcher: unified diff + replace overlay, post-patch SHA-256 lock
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
     const installed = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{}, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .store_root = store,
         .run_builds = false,
     });
@@ -3146,6 +3165,7 @@ test "quickpack.patcher: fail-closed rejection of path traversal, hostile shell 
     try std.testing.expectError(
         fetcher.FetchError.SecurityScanFailed,
         fetcher.installDepWithOptions(alloc, std.testing.io, &dep_curl, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store,
             .run_builds = false,
         }),
@@ -3180,6 +3200,7 @@ test "quickpack.patcher: fail-closed rejection of path traversal, hostile shell 
     try std.testing.expectError(
         fetcher.FetchError.LicenseCheckFailed,
         fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store,
             .run_builds = false,
         }),
@@ -3534,7 +3555,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
     {
         var lf = manifest.Lockfile.init(alloc);
         defer lf.deinit();
-        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{});
+        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } });
     }
 
     const Hooks = struct {
@@ -3558,7 +3579,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
         defer activation.test_post_move_hook = null;
         try std.testing.expectError(
             error.SyncFailed,
-            fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{}),
+            fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } }),
         );
     }
     const prev_p04 = try cwd.readFileAlloc(io, ".quickpack/.qpk-previous", alloc, .limited(128));
@@ -3587,6 +3608,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
         try std.testing.expectError(
             error.SyncFailed,
             fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{
+                .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
                 .expected_fingerprint = exp_fp,
                 .expected_section_key = exp_sec_key,
             }),
@@ -3625,7 +3647,7 @@ test "quickpack.generation: P04 and P05 retain displaced history slot after post
         defer activation.test_dir_inode_override = null;
         try std.testing.expectError(
             error.SyncFailed,
-            fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{}),
+            fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } }),
         );
     }
     // Pending, journal, and the displaced history slot MUST all still exist before recovery.
@@ -4025,7 +4047,7 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
             try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.requireContentPin(d));
             try std.testing.expectError(
                 fetcher.FetchError.UnboundEdge,
-                fetcher.installDepWithOptions(alloc, io, d, "metal", .{}),
+                fetcher.installDepWithOptions(alloc, io, d, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" } }),
             );
         }
     }
@@ -4093,7 +4115,7 @@ test "quickpack.fetcher: R24 single-owner pin rule refuses moving refs, unpinned
             try std.testing.expectError(fetcher.FetchError.UnpinnedDependency, fetcher.requireContentPin(d));
             try std.testing.expectError(
                 fetcher.FetchError.UnboundEdge,
-                fetcher.installDepWithOptions(alloc, io, d, "metal", .{}),
+                fetcher.installDepWithOptions(alloc, io, d, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" } }),
             );
         }
     }
@@ -4421,6 +4443,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         };
         defer dep.deinit(alloc);
         var le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store,
             .hf_api_base = base_url,
         });
@@ -4442,6 +4465,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         try std.testing.expectError(
             fetcher.FetchError.HashMismatch,
             fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
                 .store_root = store,
                 .hf_api_base = base_url,
             }),
@@ -4461,6 +4485,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         try std.testing.expectError(
             fetcher.FetchError.HashMismatch,
             fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
                 .store_root = store,
                 .hf_api_base = base_url,
             }),
@@ -4480,6 +4505,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         try std.testing.expectError(
             fetcher.FetchError.IoFailed,
             fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
                 .store_root = store,
                 .hf_api_base = base_url,
             }),
@@ -4506,6 +4532,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         var snap_lf = manifest.Lockfile.init(alloc);
         defer snap_lf.deinit();
         _ = try fetcher.installManifestDeps(alloc, io, &m_hf, &snap_lf, &.{}, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store,
             .hf_api_base = base_url,
             .allow_resolution = true,
@@ -4528,6 +4555,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         var replay_lf = try snap_lf.clone(alloc);
         defer replay_lf.deinit();
         _ = try fetcher.installManifestDeps(alloc, io, &m_hf, &replay_lf, &.{}, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store2,
             .hf_api_base = base_url,
             .allow_resolution = false,
@@ -4542,6 +4570,7 @@ test "quickpack.fetcher: R24 hf LFS oid verification, empty-tree refusal, commit
         var update_lf = try snap_lf.clone(alloc);
         defer update_lf.deinit();
         _ = try fetcher.installManifestDeps(alloc, io, &m_hf, &update_lf, &.{}, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store3,
             .hf_api_base = base_url,
             .allow_update = true,
@@ -6305,8 +6334,7 @@ test "PG-0Q (#587): no shipped consumer quickpack.yaml declares quickmetal backe
 
     // Comment-only mention of quickmetal is not a dependency (field-scoped check).
     {
-        var m_comment = try manifest.Manifest.parseFromYaml(
-            alloc,
+        var m_comment = try manifest.Manifest.parseFromYaml(alloc,
             \\# Note: quickmetal is optional; Apple Silicon uses the built-in Metal backend by default.
             \\package:
             \\  name: consumer_comment_only
@@ -6712,30 +6740,30 @@ test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field
         .{
             .name = "full_flat",
             .yaml =
-                \\schema_version: 1
-                \\name: "Apple M5 Ultra"
-                \\device_id: apple-m5-ultra-80c
-                \\chip: "Apple M5 Ultra"
-                \\vendor: apple
-                \\arch: arm64
-                \\os: macos
-                \\gpu_family: apple10
-                \\endpoints: [metal, cpu]
-                \\cpu_cores: 32
-                \\gpu_cores: 80
-                \\vram_gb: 512
-                \\unified_memory: true
-                \\memory_bandwidth_gbs: 800
-                \\shared_mem_kb: 32
-                \\max_threads_per_group: 1024
-                \\os_version: "26.2"
-                \\driver_version: "26.2"
-                \\runtime_abi: "metal4"
-                \\features: [metal4, nax_fp16]
-                \\tags: [lab, fast]
-                \\overrides:
-                \\  TILE_M: "64"
-                \\
+            \\schema_version: 1
+            \\name: "Apple M5 Ultra"
+            \\device_id: apple-m5-ultra-80c
+            \\chip: "Apple M5 Ultra"
+            \\vendor: apple
+            \\arch: arm64
+            \\os: macos
+            \\gpu_family: apple10
+            \\endpoints: [metal, cpu]
+            \\cpu_cores: 32
+            \\gpu_cores: 80
+            \\vram_gb: 512
+            \\unified_memory: true
+            \\memory_bandwidth_gbs: 800
+            \\shared_mem_kb: 32
+            \\max_threads_per_group: 1024
+            \\os_version: "26.2"
+            \\driver_version: "26.2"
+            \\runtime_abi: "metal4"
+            \\features: [metal4, nax_fp16]
+            \\tags: [lab, fast]
+            \\overrides:
+            \\  TILE_M: "64"
+            \\
             ,
             .want_unified = true,
             .want_device_id = "apple-m5-ultra-80c",
@@ -6743,11 +6771,11 @@ test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field
         .{
             .name = "name_only_derived_id",
             .yaml =
-                \\schema_version: 1
-                \\name: "Lab Box M4"
-                \\vendor: apple
-                \\endpoints: [metal]
-                \\
+            \\schema_version: 1
+            \\name: "Lab Box M4"
+            \\vendor: apple
+            \\endpoints: [metal]
+            \\
             ,
             .want_unified = null,
             .want_device_id = "lab-box-m4",
@@ -6755,12 +6783,12 @@ test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field
         .{
             .name = "chip_only_derived_id",
             .yaml =
-                \\schema_version: 1
-                \\chip: "Apple M4 Max"
-                \\vendor: apple
-                \\endpoints: [metal]
-                \\unified_memory: false
-                \\
+            \\schema_version: 1
+            \\chip: "Apple M4 Max"
+            \\vendor: apple
+            \\endpoints: [metal]
+            \\unified_memory: false
+            \\
             ,
             .want_unified = false,
             .want_device_id = "apple-m4-max",
@@ -6768,24 +6796,24 @@ test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field
         .{
             .name = "literal_unknown_and_zero_counts",
             .yaml =
-                \\schema_version: 1
-                \\device_id: unknown
-                \\chip: unknown
-                \\vendor: unknown
-                \\arch: unknown
-                \\os: unknown
-                \\gpu_family: unknown
-                \\driver_version: unknown
-                \\runtime_abi: unknown
-                \\cpu_cores: 0
-                \\gpu_cores: 0
-                \\vram_gb: 0
-                \\memory_bandwidth_gbs: 0
-                \\shared_mem_kb: 0
-                \\max_threads_per_group: 0
-                \\endpoints: [metal]
-                \\overrides: null
-                \\
+            \\schema_version: 1
+            \\device_id: unknown
+            \\chip: unknown
+            \\vendor: unknown
+            \\arch: unknown
+            \\os: unknown
+            \\gpu_family: unknown
+            \\driver_version: unknown
+            \\runtime_abi: unknown
+            \\cpu_cores: 0
+            \\gpu_cores: 0
+            \\vram_gb: 0
+            \\memory_bandwidth_gbs: 0
+            \\shared_mem_kb: 0
+            \\max_threads_per_group: 0
+            \\endpoints: [metal]
+            \\overrides: null
+            \\
             ,
             .want_unified = null,
             .want_device_id = null,
@@ -6793,13 +6821,13 @@ test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field
         .{
             .name = "device_wrapper_and_unknown_scalar",
             .yaml =
-                \\device:
-                \\  schema_version: 1
-                \\  device_id: wrapped-m5
-                \\  vendor: apple
-                \\  endpoints: [metal]
-                \\  slc_exclusive_bytes: 67108864
-                \\
+            \\device:
+            \\  schema_version: 1
+            \\  device_id: wrapped-m5
+            \\  vendor: apple
+            \\  endpoints: [metal]
+            \\  slc_exclusive_bytes: 67108864
+            \\
             ,
             .want_unified = null,
             .want_device_id = "wrapped-m5",
@@ -7517,6 +7545,7 @@ test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with R
         try std.testing.expectError(
             fetcher.FetchError.RevNotCommit,
             fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+                .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
                 .allow_resolution = true,
                 .store_root = store_dir,
                 .tool_env = tools_mod.EnvLookup.fromMap(&env_map),
@@ -7535,6 +7564,7 @@ test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with R
         };
         defer dep.deinit(alloc);
         var entry = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .allow_resolution = true,
             .store_root = store_dir,
             .tool_env = tools_mod.EnvLookup.fromMap(&env_map),
@@ -8404,6 +8434,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     // 1. Request and grant approval for the build selected on endpoint `metal`.
     var req: approval.Request = .{ .name = "ep786_be" };
     var pre_le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .run_builds = false,
         .request = &req,
         .enforce_approval = true,
@@ -8416,6 +8447,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     // 2. Run approved install: build produces `libb.<ext>`, and install scan must expect `libb.<ext>`
     //    (package `metal`), NOT `liba.<ext>` (consumer `default`).
     var le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .run_builds = true,
         .enforce_approval = true,
         .home_env = .{ .quickpack_home = qpk_home },
@@ -8522,6 +8554,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
 
     var req: approval.Request = .{ .name = "ep786_ov" };
     var pre_le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .run_builds = false,
         .request = &req,
         .enforce_approval = true,
@@ -8534,6 +8567,7 @@ test "quickpack.entrypoints (#786): consumer specific override with dep.build_cm
     // Approved install must execute `dep.build_cmd` (creating `liba.<ext>`), NOT package `metal.build`
     // (which would create `libb.<ext>` and trip the install scan expecting `liba.<ext>`).
     var le = try fetcher.installDepWithOptions(alloc, io, dep, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .run_builds = true,
         .enforce_approval = true,
         .home_env = .{ .quickpack_home = qpk_home },
@@ -9165,19 +9199,19 @@ test "#953 §7.4 & §7.10: sectionFor selects triple without .quickpack/, and ro
     try tmp.dir.writeFile(io, .{
         .sub_path = "quickpack.yaml",
         .data =
-            \\package:
-            \\  name: triple-app
-            \\  version: 0.1.0
-            \\libs:
-            \\  common_pkg:
-            \\    source: path
-            \\    path: pkgs/common_pkg
-            \\kernels:
-            \\  metal_only:
-            \\    source: path
-            \\    path: pkgs/metal_only
-            \\    endpoints: [metal]
-            \\
+        \\package:
+        \\  name: triple-app
+        \\  version: 0.1.0
+        \\libs:
+        \\  common_pkg:
+        \\    source: path
+        \\    path: pkgs/common_pkg
+        \\kernels:
+        \\  metal_only:
+        \\    source: path
+        \\    path: pkgs/metal_only
+        \\    endpoints: [metal]
+        \\
         ,
     });
 
@@ -9327,7 +9361,7 @@ test "lockreader-class DRIFT: installTransactional refuses malformed quickpack.l
     defer lf.deinit();
     try std.testing.expectError(
         error.LockfileMalformed,
-        fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{}),
+        fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } }),
     );
 }
 
@@ -9374,13 +9408,13 @@ test "lockreader-class DRIFT: rollback refuses malformed history-slot lock with 
     {
         var lf = manifest.Lockfile.init(alloc);
         defer lf.deinit();
-        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{});
+        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } });
     }
     try cwd.writeFile(io, .{ .sub_path = "upstream/data", .data = "v2\n" });
     {
         var lf = manifest.Lockfile.init(alloc);
         defer lf.deinit();
-        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{});
+        _ = try fetcher.installTransactional(alloc, io, &m, &lf, &.{}, "cpu", .{ .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" } });
     }
 
     // Corrupt the history slot's lockfile so rollback must fail closed with LockfileMalformed.
@@ -9901,6 +9935,111 @@ test "#306 slice A: qpk local overlay enforces narrow-only capacities while --de
         try std.testing.expectEqual(orig_ws_origin, narrowed.device_profile.getOrigin(.recommended_working_set_bytes));
         try std.testing.expectEqual(qd.Origin.project, narrowed.device_profile.narrowed_by.recommended_working_set_bytes);
     }
+}
+
+test "#953 R3: allEntriesAlloc dedupes on (kind, name, sha256) ignoring resolved and preserves differing digests" {
+    const alloc = std.testing.allocator;
+    const base_id = manifest.BASE_INPUTS_PREFIX ++ "3333333333333333333333333333333333333333333333333333333333333333";
+    const sha_a = manifest.TREE_DIGEST_PREFIX ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const sha_b = manifest.TREE_DIGEST_PREFIX ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    var lf = manifest.Lockfile.init(alloc);
+    defer lf.deinit();
+
+    // Section 1: cuda/linux/x86_64 locks common_lib (sha_a) and same_sha_diff_resolved (sha_a, ./src_cuda).
+    {
+        var sec = try manifest.LockSection.initCopy(alloc, "cuda/linux/x86_64", "cuda", "linux", "x86_64");
+        errdefer sec.deinit(alloc);
+        try sec.entries.append(alloc, .{
+            .name = try alloc.dupe(u8, "common_lib"),
+            .kind = .lib,
+            .source = .path,
+            .resolved = try alloc.dupe(u8, "./common_cuda"),
+            .base_identity_sha256 = try alloc.dupe(u8, base_id),
+            .sha256 = try alloc.dupe(u8, sha_a),
+        });
+        try sec.entries.append(alloc, .{
+            .name = try alloc.dupe(u8, "same_sha_diff_resolved"),
+            .kind = .kernel,
+            .source = .path,
+            .resolved = try alloc.dupe(u8, "./mirror_a"),
+            .base_identity_sha256 = try alloc.dupe(u8, base_id),
+            .sha256 = try alloc.dupe(u8, sha_a),
+        });
+        try lf.upsertSection(sec);
+    }
+    // Section 2: metal/macos/arm64 locks common_lib (sha_b, DIFFERENT digest) and same_sha_diff_resolved
+    // with the SAME sha_a but DIFFERENT `resolved` (`./mirror_b`) -> MUST dedupe to 1 so scan's
+    // collectKindWiringMap never hits RuntimeLibraryConflict.
+    {
+        var sec = try manifest.LockSection.initCopy(alloc, "metal/macos/arm64", "metal", "macos", "arm64");
+        errdefer sec.deinit(alloc);
+        try sec.entries.append(alloc, .{
+            .name = try alloc.dupe(u8, "common_lib"),
+            .kind = .lib,
+            .source = .path,
+            .resolved = try alloc.dupe(u8, "./common_metal"),
+            .base_identity_sha256 = try alloc.dupe(u8, base_id),
+            .sha256 = try alloc.dupe(u8, sha_b),
+        });
+        try sec.entries.append(alloc, .{
+            .name = try alloc.dupe(u8, "same_sha_diff_resolved"),
+            .kind = .kernel,
+            .source = .path,
+            .resolved = try alloc.dupe(u8, "./mirror_b"),
+            .base_identity_sha256 = try alloc.dupe(u8, base_id),
+            .sha256 = try alloc.dupe(u8, sha_a),
+        });
+        try lf.upsertSection(sec);
+    }
+
+    const all = try lf.allEntriesAlloc(alloc);
+    defer alloc.free(all);
+    // 2 differing common_lib pins + 1 deduplicated same_sha_diff_resolved pin = 3 entries (NOT 4).
+    try std.testing.expectEqual(@as(usize, 3), all.len);
+    var saw_a = false;
+    var saw_b = false;
+    var shared_count: usize = 0;
+    for (all) |e| {
+        if (std.mem.eql(u8, e.name, "common_lib")) {
+            if (std.mem.eql(u8, e.sha256, sha_a)) saw_a = true;
+            if (std.mem.eql(u8, e.sha256, sha_b)) saw_b = true;
+        } else if (std.mem.eql(u8, e.name, "same_sha_diff_resolved")) {
+            shared_count += 1;
+        }
+    }
+    try std.testing.expect(saw_a);
+    try std.testing.expect(saw_b);
+    try std.testing.expectEqual(@as(usize, 1), shared_count);
+}
+
+test "#953 R5: profileOsName and profileArchName refuse .unknown without host fallback" {
+    const target_context = @import("target_context.zig");
+    var p: quickdevice.DeviceProfile = .{};
+    try std.testing.expectError(error.UnknownTargetTriple, target_context.profileOsName(&p));
+    try std.testing.expectError(error.UnknownTargetTriple, target_context.profileArchName(&p));
+    p.os = .linux;
+    p.arch = .x86_64;
+    try std.testing.expectEqualStrings("linux", try target_context.profileOsName(&p));
+    try std.testing.expectEqualStrings("x86_64", try target_context.profileArchName(&p));
+}
+
+test "#953 §1: DependencyTargetUnsupported fires directly after expectOnly even with invalid kind" {
+    const alloc = std.testing.allocator;
+    const bad_yaml =
+        \\package:
+        \\  name: bad-target-and-kind
+        \\  version: 0.1.0
+        \\libs:
+        \\  foo:
+        \\    kind: bogus_kind_value
+        \\    source: path
+        \\    path: ./foo
+        \\    target:
+        \\      gpu_family: apple10
+        \\
+    ;
+    try std.testing.expectError(error.DependencyTargetUnsupported, manifest.Manifest.parseFromYaml(alloc, bad_yaml));
 }
 
 test {

@@ -29,6 +29,8 @@ pub const Policy = struct {
     legacy_v1: LegacyPolicy,
     /// Policy for earlier per-device v4 lockfiles (`error.LockFromEarlierQpk`, #953 R1).
     earlier_v4: EarlierV4Policy = .refuse,
+    /// Optional custom diagnostic when `earlier_v4 == .refuse` rejects a lockfile.
+    earlier_v4_message: ?[]const u8 = null,
 };
 
 pub const Read = struct {
@@ -98,7 +100,13 @@ pub fn policyFor(cmd: Command) Policy {
         .licenses => .{ .command = "qpk licenses", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse },
         .notices => .{ .command = "qpk notices", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .refuse },
         .patch_edit => .{ .command = "qpk patch edit", .missing = .refuse, .missing_hint = " (install the dependency first)", .legacy_v1 = .refuse, .earlier_v4 = .refuse },
-        .rollback => .{ .command = "qpk rollback", .missing = .empty, .legacy_v1 = .allow, .earlier_v4 = .rewrite },
+        .rollback => .{
+            .command = "qpk rollback",
+            .missing = .empty,
+            .legacy_v1 = .allow,
+            .earlier_v4 = .refuse,
+            .earlier_v4_message = "this history slot holds a lock from an earlier qpk (per-device sections); run `qpk lock` instead of rolling back to it",
+        },
     };
 }
 
@@ -187,7 +195,11 @@ fn parseBytesWithDisplay(a: Allocator, bytes: []const u8, display: []const u8, p
         }
         if (err == error.LockFromEarlierQpk) {
             if (p.command.len > 0) {
-                std.debug.print("{s}: {s} was written by an earlier qpk (per-device sections); run `qpk lock` to rewrite it\n", .{ p.command, display });
+                if (p.earlier_v4_message) |msg| {
+                    std.debug.print("{s}: {s}\n", .{ p.command, msg });
+                } else {
+                    std.debug.print("{s}: {s} was written by an earlier qpk (per-device sections); run `qpk lock` to rewrite it\n", .{ p.command, display });
+                }
             }
             return error.LockFromEarlierQpk;
         }

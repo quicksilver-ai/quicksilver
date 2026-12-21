@@ -24,9 +24,9 @@ fn capture(
     const policy = lock_reader.policyFor(.patch_edit);
     var lock = try lock_reader.readFromGeneration(a, gen, policy);
     defer lock.deinit();
-    var tc = try target_context.resolveTargetContext(a, io, target_env, m, null, null);
-    defer tc.deinit(a);
-    const triple = tc.triple();
+    var ot = try target_context.resolveTriple(a, io, target_env, m, null, null);
+    defer ot.deinit(a);
+    const triple = ot.triple();
     const sec = lock.sectionFor(triple) orelse {
         std.debug.print("{s}: no lock section for {s}/{s}/{s}; run `qpk lock`\n", .{
             policy.command,

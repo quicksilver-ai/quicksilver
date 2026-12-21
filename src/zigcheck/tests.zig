@@ -6230,95 +6230,29 @@ test "live rows QPK-LOCK-1/2/3, QPK-TARGET-1, QD-RECIPE-1 (#953 R5/R6): ban devi
     const qpk_lock_2 = findLiveRow("QPK-LOCK-2") orelse return error.MissingRow;
     const qpk_lock_3 = findLiveRow("QPK-LOCK-3") orelse return error.MissingRow;
     const qpk_target_1 = findLiveRow("QPK-TARGET-1") orelse return error.MissingRow;
-    const qd_recipe_1 = findLiveRow("QD-RECIPE-1") orelse return error.MissingRow;
+    var qd_recipe_1 = findLiveRow("QD-RECIPE-1") orelse return error.MissingRow;
 
     // #953 B4: manifest.zig:parseDepFromMap allow row is gone from QD-RECIPE-1.
     for (qd_recipe_1.allow) |al| {
         try std.testing.expect(!std.mem.eql(u8, al.site.path, "packages/quickpack/src/manifest.zig"));
     }
+    for (qd_recipe_1.owners) |ow| {
+        try std.testing.expect(!std.mem.eql(u8, ow.path, "packages/quickpack/src/manifest.zig"));
+    }
+    qd_recipe_1.owners = &.{};
+    qd_recipe_1.allow = &.{};
     {
         const single = [_]zc.Row{qd_recipe_1};
         const planted = "pub fn parseDepFromMap(a: anytype, m: anytype) !void { _ = try parseTargetMap(a, m); }\n";
+        try expectCleanParse(a, planted);
         var r = try zc.checkSource(a, "packages/quickpack/src/manifest.zig", planted, &single, NO_ALLOW);
         defer r.deinit(a);
-        try std.testing.expect(hasFindingId(&r, "QD-RECIPE-1"));
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("QD-RECIPE-1", r.findings.items[0].row_id);
+        try std.testing.expectEqualStrings("packages/quickpack/src/manifest.zig", r.findings.items[0].path);
     }
 
-    const lock_rows = [_]zc.Row{ qpk_lock_1, qpk_lock_2, qpk_lock_3 };
-
-    // R6: one planted case per route across the lock/selection files + recipe.zig.
-    const bad_cases = [_]struct { path: []const u8, row: []const u8, src: []const u8 }{
-        // 1. Parameter route (DeviceProfile)
-        .{
-            .path = "packages/quickpack/src/resolution.zig",
-            .row = "QPK-LOCK-1",
-            .src = "pub fn pick(p: *const DeviceProfile) void { _ = p; }\n",
-        },
-        // 2. Struct field route (device_profile / gpu_family)
-        .{
-            .path = "packages/quickpack/src/fetcher.zig",
-            .row = "QPK-LOCK-1",
-            .src = "pub const Opts = struct { device_profile: usize = 0 };\n",
-        },
-        // 3. Type alias route
-        .{
-            .path = "packages/quickpack/src/lookup.zig",
-            .row = "QPK-LOCK-1",
-            .src = "const DP = DeviceProfile;\npub fn f(x: DP) void { _ = x; }\n",
-        },
-        // 4. `anytype` route accessing profile field / predicate method
-        .{
-            .path = "packages/quickpack/src/graph.zig",
-            .row = "QPK-LOCK-1",
-            .src = "pub fn f(dep: anytype, p: anytype) bool { return dep.matchesDevice(\"metal\", p.device_profile); }\n",
-        },
-        // 5. Direct `devmatch.accepts` call in selection file
-        .{
-            .path = "packages/quickpack/src/patch_command.zig",
-            .row = "QPK-LOCK-1",
-            .src = "pub fn f(t: anytype, p: anytype) bool { return devmatch.accepts(t, p); }\n",
-        },
-        // 6. Direct `devmatch.accepts` call even inside `recipe.zig`
-        .{
-            .path = "packages/quickpack/src/recipe.zig",
-            .row = "QPK-LOCK-3",
-            .src = "pub fn f(t: anytype, p: anytype) bool { return devmatch.accepts(t, p); }\n",
-        },
-        // 7. Forbidden `@import("quickdevice")` in lock_reader.zig
-        .{
-            .path = "packages/quickpack/src/lock_reader.zig",
-            .row = "QPK-LOCK-2",
-            .src = "const quickdevice = @import(\"quickdevice\");\npub const x = quickdevice;\n",
-        },
-        // 8. Forbidden `@import("recipe.zig")` in resolution.zig
-        .{
-            .path = "packages/quickpack/src/resolution.zig",
-            .row = "QPK-LOCK-2",
-            .src = "const recipe = @import(\"recipe.zig\");\npub const x = recipe;\n",
-        },
-        // 9. OwnedHostProbe / HostProbe in manifest.zig
-        .{
-            .path = "packages/quickpack/src/manifest.zig",
-            .row = "QPK-LOCK-1",
-            .src = "pub fn f(p: *const OwnedHostProbe) void { _ = p; }\n",
-        },
-    };
-    for (bad_cases) |tc| {
-        try expectCleanParse(a, tc.src);
-        var r_bad = try zc.checkSource(a, tc.path, tc.src, &lock_rows, NO_ALLOW);
-        defer r_bad.deinit(a);
-        try std.testing.expect(hasFindingId(&r_bad, tc.row));
-    }
-
-    // R6: clean triple-only selection code produces zero findings across all lock/selection files.
-    const clean_src =
-        \\pub fn select(lf: anytype, backend: []const u8, os: []const u8, arch: []const u8) ?usize {
-        \\    return lf.sectionFor(.{ .backend = backend, .os = os, .arch = arch });
-        \\}
-        \\
-    ;
-    try expectCleanParse(a, clean_src);
-    for ([_][]const u8{
+    const lock1_scope = [_][]const u8{
         "packages/quickpack/src/manifest.zig",
         "packages/quickpack/src/lock_reader.zig",
         "packages/quickpack/src/patch_command.zig",
@@ -6326,25 +6260,224 @@ test "live rows QPK-LOCK-1/2/3, QPK-TARGET-1, QD-RECIPE-1 (#953 R5/R6): ban devi
         "packages/quickpack/src/resolution.zig",
         "packages/quickpack/src/graph.zig",
         "packages/quickpack/src/lookup.zig",
-        "packages/quickpack/src/recipe.zig",
-    }) |p| {
-        var r_ok = try zc.checkSource(a, p, clean_src, &lock_rows, NO_ALLOW);
-        defer r_ok.deinit(a);
-        try std.testing.expect(!hasFindingId(&r_ok, "QPK-LOCK-1"));
-        try std.testing.expect(!hasFindingId(&r_ok, "QPK-LOCK-2"));
-        try std.testing.expect(!hasFindingId(&r_ok, "QPK-LOCK-3"));
+    };
+
+    // R6 negative-run matrix: every single QPK-LOCK-1 banned name must fire alone (findings.len == 1).
+    const lock1_names = [_][]const u8{
+        "DeviceProfile",
+        "MatchProfile",
+        "matchesDevice",
+        "device_profile",
+        "OwnedHostProbe",
+        "HostProbe",
+        "TargetContext",
+        "resolveTargetContext",
+        "probe",
+        "fromDeviceProfile",
+        "accepts",
+        "acceptsWithEndpoint",
+        "isAttestedFeature",
+        "profileOsName",
+        "profileArchName",
+        "gpu_family",
+        "chip",
+        "features",
+        "tags",
+        "device_id",
+        "vendor",
+        "memory_gib",
+        "attested_features",
+        "matched_targets",
+    };
+    {
+        const single = [_]zc.Row{qpk_lock_1};
+        for (lock1_names) |name| {
+            const planted = try std.fmt.allocPrint(a, "pub fn f(x: anytype) usize {{ return @intFromPtr(&x.{s}); }}\n", .{name});
+            defer a.free(planted);
+            try expectCleanParse(a, planted);
+            var r = try zc.checkSource(a, "packages/quickpack/src/resolution.zig", planted, &single, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-LOCK-1", r.findings.items[0].row_id);
+            try std.testing.expectEqualStrings("packages/quickpack/src/resolution.zig", r.findings.items[0].path);
+        }
+        // Every single file in QPK-LOCK-1 scope must fire on a single banned token.
+        for (lock1_scope) |scope_path| {
+            const planted = "pub fn f(x: anytype) usize { return x.features.len; }\n";
+            try expectCleanParse(a, planted);
+            var r = try zc.checkSource(a, scope_path, planted, &single, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-LOCK-1", r.findings.items[0].row_id);
+            try std.testing.expectEqualStrings(scope_path, r.findings.items[0].path);
+        }
+        // Explicit route shapes (parameter, struct field, type alias, anytype field access, direct call):
+        // each carries exactly ONE banned token and asserts findings.len == 1.
+        const route_cases = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "packages/quickpack/src/resolution.zig", .src = "pub fn pick(p: *const DeviceProfile) void { _ = p; }\n" },
+            .{ .path = "packages/quickpack/src/fetcher.zig", .src = "pub const Opts = struct { device_profile: usize = 0 };\n" },
+            .{ .path = "packages/quickpack/src/lookup.zig", .src = "const DP = ext.DeviceProfile;\npub fn f(x: DP) void { _ = x; }\n" },
+            .{ .path = "packages/quickpack/src/graph.zig", .src = "pub fn f(p: anytype) bool { return p.features.len > 0; }\n" },
+            .{ .path = "packages/quickpack/src/patch_command.zig", .src = "pub fn f(t: anytype, p: anytype) bool { return devmatch.accepts(t, p); }\n" },
+            .{ .path = "packages/quickpack/src/lock_reader.zig", .src = "pub fn f(p: *const OwnedHostProbe) void { _ = p; }\n" },
+            .{ .path = "packages/quickpack/src/manifest.zig", .src = "pub fn f(x: anytype) []const u8 { return x.chip; }\n" },
+        };
+        for (route_cases) |tc| {
+            try expectCleanParse(a, tc.src);
+            var r = try zc.checkSource(a, tc.path, tc.src, &single, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-LOCK-1", r.findings.items[0].row_id);
+            try std.testing.expectEqualStrings(tc.path, r.findings.items[0].path);
+        }
     }
 
-    // R5: QPK-TARGET-1 forbids direct probe/profileOsName outside target_context.zig and recipe.zig.
+    // R6 negative-run matrix: QPK-LOCK-2 fires on BOTH forbidden import strings across EVERY scope file.
+    {
+        const single = [_]zc.Row{qpk_lock_2};
+        const lock2_scope = [_][]const u8{
+            "packages/quickpack/src/manifest.zig",
+            "packages/quickpack/src/lock_reader.zig",
+            "packages/quickpack/src/patch_command.zig",
+            "packages/quickpack/src/fetcher.zig",
+            "packages/quickpack/src/resolution.zig",
+            "packages/quickpack/src/graph.zig",
+            "packages/quickpack/src/lookup.zig",
+            "packages/quickpack/src/target_triple.zig",
+        };
+        const lock2_strings = [_][]const u8{ "quickdevice", "recipe.zig" };
+        for (lock2_scope) |scope_path| {
+            for (lock2_strings) |imp| {
+                const planted = try std.fmt.allocPrint(a, "const mod = @import(\"{s}\");\npub const x = mod;\n", .{imp});
+                defer a.free(planted);
+                try expectCleanParse(a, planted);
+                var r = try zc.checkSource(a, scope_path, planted, &single, NO_ALLOW);
+                defer r.deinit(a);
+                try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+                try std.testing.expectEqualStrings("QPK-LOCK-2", r.findings.items[0].row_id);
+                try std.testing.expectEqualStrings(scope_path, r.findings.items[0].path);
+            }
+        }
+    }
+
+    // R6 negative-run matrix: every single QPK-LOCK-3 banned name fires alone in recipe.zig.
+    {
+        const single = [_]zc.Row{qpk_lock_3};
+        const lock3_names = [_][]const u8{
+            "MatchProfile",
+            "matchesDevice",
+            "fromDeviceProfile",
+            "accepts",
+            "acceptsWithEndpoint",
+            "isAttestedFeature",
+            "profileOsName",
+            "profileArchName",
+            "attested_features",
+            "matched_targets",
+        };
+        for (lock3_names) |name| {
+            const planted = try std.fmt.allocPrint(a, "pub fn f(x: anytype) usize {{ return @intFromPtr(&x.{s}); }}\n", .{name});
+            defer a.free(planted);
+            try expectCleanParse(a, planted);
+            var r = try zc.checkSource(a, "packages/quickpack/src/recipe.zig", planted, &single, NO_ALLOW);
+            defer r.deinit(a);
+            try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-LOCK-3", r.findings.items[0].row_id);
+            try std.testing.expectEqualStrings("packages/quickpack/src/recipe.zig", r.findings.items[0].path);
+        }
+    }
+
+    // R6: clean triple-only selection code produces zero findings across all lock/selection files + recipe.zig.
+    const lock_rows = [_]zc.Row{ qpk_lock_1, qpk_lock_2, qpk_lock_3 };
+    const clean_src =
+        \\pub fn select(lf: anytype, backend: []const u8, os: []const u8, arch: []const u8) ?usize {
+        \\    return lf.sectionFor(.{ .backend = backend, .os = os, .arch = arch });
+        \\}
+        \\
+    ;
+    try expectCleanParse(a, clean_src);
+    {
+        var rep_ok: zc.Report = .{};
+        defer rep_ok.deinit(a);
+        var st_ok = try zc.rules.RunState.init(a, &lock_rows, NO_ALLOW);
+        defer st_ok.deinit(a);
+        for ([_][]const u8{
+            "packages/quickpack/src/manifest.zig",
+            "packages/quickpack/src/lock_reader.zig",
+            "packages/quickpack/src/patch_command.zig",
+            "packages/quickpack/src/fetcher.zig",
+            "packages/quickpack/src/resolution.zig",
+            "packages/quickpack/src/graph.zig",
+            "packages/quickpack/src/lookup.zig",
+            "packages/quickpack/src/target_triple.zig",
+            "packages/quickpack/src/recipe.zig",
+        }) |p| {
+            try zc.rules.checkBytes(a, p, clean_src, &lock_rows, NO_ALLOW, &st_ok, &rep_ok);
+        }
+        try st_ok.finalize(a, &lock_rows, NO_ALLOW, &rep_ok);
+        try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
+    }
+
+    // R5 negative-run matrix: every QPK-TARGET-1 banned name fires alone outside owners and passes inside owners.
     {
         const target_rows = [_]zc.Row{qpk_target_1};
-        const bad_caller = "pub fn f(a: anytype, d: anytype) !void { _ = try recipe.resolveDeclarationWithEnvAlloc(a, null, d, null, null); }\n";
-        var r_bad = try zc.checkSource(a, "packages/quickpack/src/main.zig", bad_caller, &target_rows, NO_ALLOW);
-        defer r_bad.deinit(a);
-        try std.testing.expect(hasFindingId(&r_bad, "QPK-TARGET-1"));
+        const target_names = [_][]const u8{
+            "resolveDeclarationWithEnvAlloc",
+            "detectHostProbeAlloc",
+            "detectHostProbeWithIoAlloc",
+            "detectHostProbeForManifestAlloc",
+            "detectHostProbeWithManifestAlloc",
+            "profileOsName",
+            "profileArchName",
+            "hostOsName",
+            "hostArchName",
+            "effectiveTriple",
+            "tripleFor",
+        };
+        const whole_file_owners = [_][]const u8{
+            "packages/quickpack/src/target_context.zig",
+            "packages/quickpack/src/target_triple.zig",
+            "packages/quickpack/src/recipe.zig",
+        };
+        // 3 whole-file owners + 1 narrow decl owner (`lookup.zig:tripleFor`).
+        try std.testing.expectEqual(@as(usize, 4), qpk_target_1.owners.len);
+        const lookup_owner_src = "pub const tripleFor = target_triple.tripleFor;\n";
+        try expectCleanParse(a, lookup_owner_src);
+        for (target_names) |name| {
+            const planted = try std.fmt.allocPrint(a, "pub fn f(x: anytype) usize {{ return @intFromPtr(&x.{s}); }}\n", .{name});
+            defer a.free(planted);
+            try expectCleanParse(a, planted);
 
-        var r_ok = try zc.checkSource(a, "packages/quickpack/src/target_context.zig", bad_caller, &target_rows, NO_ALLOW);
-        defer r_ok.deinit(a);
-        try std.testing.expect(!hasFindingId(&r_ok, "QPK-TARGET-1"));
+            var rep: zc.Report = .{};
+            defer rep.deinit(a);
+            var st = try zc.rules.RunState.init(a, &target_rows, NO_ALLOW);
+            defer st.deinit(a);
+            for (whole_file_owners) |owner_path| {
+                try zc.rules.checkBytes(a, owner_path, planted, &target_rows, NO_ALLOW, &st, &rep);
+            }
+            try zc.rules.checkBytes(a, "packages/quickpack/src/lookup.zig", lookup_owner_src, &target_rows, NO_ALLOW, &st, &rep);
+            try zc.rules.checkBytes(a, "packages/quickpack/src/main.zig", planted, &target_rows, NO_ALLOW, &st, &rep);
+            try st.finalize(a, &target_rows, NO_ALLOW, &rep);
+            try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-TARGET-1", rep.findings.items[0].row_id);
+            try std.testing.expectEqualStrings("packages/quickpack/src/main.zig", rep.findings.items[0].path);
+        }
+        // Calling `tripleFor` from a non-owner decl inside `lookup.zig` also fires QPK-TARGET-1.
+        {
+            const bad_lookup = "pub const tripleFor = target_triple.tripleFor;\npub fn other(x: anytype) usize { return @intFromPtr(&x.tripleFor); }\n";
+            try expectCleanParse(a, bad_lookup);
+            var rep: zc.Report = .{};
+            defer rep.deinit(a);
+            var st = try zc.rules.RunState.init(a, &target_rows, NO_ALLOW);
+            defer st.deinit(a);
+            for (whole_file_owners) |owner_path| {
+                try zc.rules.checkBytes(a, owner_path, "pub fn ok() void {}\n", &target_rows, NO_ALLOW, &st, &rep);
+            }
+            try zc.rules.checkBytes(a, "packages/quickpack/src/lookup.zig", bad_lookup, &target_rows, NO_ALLOW, &st, &rep);
+            try st.finalize(a, &target_rows, NO_ALLOW, &rep);
+            try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+            try std.testing.expectEqualStrings("QPK-TARGET-1", rep.findings.items[0].row_id);
+            try std.testing.expectEqualStrings("packages/quickpack/src/lookup.zig", rep.findings.items[0].path);
+        }
     }
 }

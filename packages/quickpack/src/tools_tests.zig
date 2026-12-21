@@ -176,6 +176,7 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
     defer dep.deinit(alloc);
 
     var le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .store_root = store_root,
         .allow_resolution = true,
         .tool_env = tools.EnvLookup.fromMap(&env_map),
@@ -251,6 +252,7 @@ test "tools (T1, T2, #504): HF fetch passes HF_TOKEN only via -K - stdin, never 
         try std.testing.expectError(
             fetcher.FetchError.InsecureUrl,
             fetcher.installDepWithOptions(alloc, io, &http_dep, "metal", .{
+                .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
                 .store_root = store_root,
                 .tool_env = tools.EnvLookup.fromMap(&env_map),
             }),
@@ -431,6 +433,7 @@ test "tools (#504): real curl sends HF_TOKEN via -K - stdin to loopback HTTP ser
     defer dep.deinit(alloc);
 
     var le = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
         .store_root = store_root,
         .hf_api_base = base_url,
         .allow_resolution = true,
@@ -570,7 +573,7 @@ test "tools (T5, T7): Exited(3), Signaled(SIGTERM), ToolNotFound, OutputTooLarge
         .env_lookup = tools.EnvLookup.fromMap(&env_map),
         .out_status = &st_sig,
     }));
-    try std.testing.expectEqual(tools.Status{ .signaled = @intFromEnum(std.posix.SIG.TERM) }, st_sig);
+    try std.testing.expectEqual(tools.Status{ .signaled = @backingInt(std.posix.SIG.TERM) }, st_sig);
 
     // 3. ToolNotFound (empty PATH)
     const empty_path = try std.fmt.allocPrint(alloc, "{s}/emptybin", .{abs_root});
@@ -1052,8 +1055,7 @@ test "tools (TL-2 T8): runner maps signals to 128+sig and script_env is refused 
     );
 
     // End-to-end through `runner.runScript`: signal -> 128+15 (143), exit 7 -> 7, ok -> 0.
-    var m = try manifest.Manifest.parseFromYaml(
-        alloc,
+    var m = try manifest.Manifest.parseFromYaml(alloc,
         \\package:
         \\  name: sig-test
         \\  version: 0.1.0
@@ -1247,19 +1249,32 @@ test "tools (TL-2): git_publish hardening and openBatch truncated/garbled refusa
     // Assert the FULL publish hardening flag list in exact order (kills any single-flag mutation).
     const expected_publish_prefix = [_][]const u8{
         "--no-replace-objects",
-        "-c", "core.hooksPath=/dev/null",
-        "-c", "core.attributesFile=/dev/null",
-        "-c", "init.templateDir=",
-        "-c", "core.fsmonitor=false",
-        "-c", "core.autocrlf=false",
-        "-c", "safe.bareRepository=explicit",
-        "-c", "filter.lfs.smudge=",
-        "-c", "filter.lfs.process=",
-        "-c", "filter.lfs.clean=",
-        "-c", "filter.lfs.required=false",
-        "-c", "tag.gpgSign=false",
-        "-c", "gpg.program=",
-        "-C", abs_root,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.attributesFile=/dev/null",
+        "-c",
+        "init.templateDir=",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "safe.bareRepository=explicit",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        "filter.lfs.clean=",
+        "-c",
+        "filter.lfs.required=false",
+        "-c",
+        "tag.gpgSign=false",
+        "-c",
+        "gpg.program=",
+        "-C",
+        abs_root,
     };
     {
         var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, mk_argv, "\n"), '\n');

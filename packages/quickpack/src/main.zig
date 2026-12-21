@@ -304,26 +304,28 @@ fn cmdRemove(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     defer allocator.free(proposed);
     const resolution = @import("resolution.zig");
     const lock_policy = lock_reader.policyFor(.remove);
-    var lock = try lock_reader.readFromGeneration(allocator, &gen, lock_policy);
-    defer lock.deinit();
+    var lock_read = try lock_reader.readFromGenerationWithBytes(allocator, &gen, lock_policy);
+    defer lock_read.deinit();
+    var lock = &lock_read.lock;
     var rc = try target_context.resolveTargetContext(allocator, io, ctx.cli_env.targetEnv(), &m, explicit_ep, explicit_dev);
     defer rc.deinit(allocator);
     const triple = rc.triple();
     const rewriting_earlier_v4 = lock.earlier_v4_dropped_sections > 0;
     const sec_opt = lock.sectionFor(triple);
-    const has_dep_in_lock = rewriting_earlier_v4 or
-        lock.findEntry(dep_name) != null or
-        (sec_opt != null and sec_opt.?.findEntry(dep_name) != null);
-    if (has_dep_in_lock) {
+    const dep_in_current = !rewriting_earlier_v4 and (lock.findEntry(dep_name) != null or
+        (sec_opt != null and sec_opt.?.findEntry(dep_name) != null));
+    // Whenever a lockfile exists and `quickpack.yaml` changes, re-resolve (or create) the
+    // current triple's section so its manifest fingerprint cannot go stale (#953).
+    if (lock_read.bytes != null) {
         const inputs = try resolution.prepare(&m);
         const provided_backends = try m.providedBackendsAlloc(allocator);
         defer {
             for (provided_backends) |pb| allocator.free(pb);
             if (provided_backends.len > 0) allocator.free(provided_backends);
         }
-        _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, &lock, &.{}, triple.backend, .{
-            .remove_root = if (rewriting_earlier_v4) null else dep_name,
-            .allow_resolution = rewriting_earlier_v4,
+        _ = try fetcher.installTransactionalWithGen(allocator, io, &gen, &m, lock, &.{}, triple.backend, .{
+            .remove_root = if (dep_in_current) dep_name else null,
+            .allow_resolution = rewriting_earlier_v4 or !dep_in_current,
             .target_triple = triple,
             .earlier_v4 = lock_policy.earlier_v4,
             .provided_backends = @ptrCast(provided_backends),
@@ -982,6 +984,81 @@ fn activeLockEntries(
     return lf.allEntriesAlloc(allocator);
 }
 
+/// Fail-closed multi-section store guard (#953 R3 ruling a):
+/// When a Lock v4 file declares multiple `(backend, os, arch)` sections, every section's
+/// locked entries must be installed in the live store (and any `(kind, name)` pinned with
+/// differing digests across sections must match on disk). Missing or mismatched sections
+/// fail closed with the missing triples named instead of surfacing raw `NotInstalled` or
+/// per-library `HIGH` scan findings.
+fn requireAllSectionsInStore(
+    allocator: std.mem.Allocator,
+    cmd: []const u8,
+    lf: *const manifest.Lockfile,
+    st_opt: ?*const store.Store,
+) !void {
+    if (lf.isLegacy() or lf.sections.items.len <= 1) return;
+    var missing: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer missing.deinit(allocator);
+
+    for (lf.sections.items) |*sec| {
+        if (sec.entries.items.len == 0) continue;
+        const st = st_opt orelse {
+            try missing.append(allocator, sec.key);
+            continue;
+        };
+        var sec_ok = true;
+        for (sec.entries.items) |*e| {
+            if (!manifest.isSafeName(e.name) or std.mem.indexOfScalar(u8, e.name, '/') != null) {
+                return error.PathEscape;
+            }
+            const rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ e.kind.sectionPrefix(), e.name });
+            defer allocator.free(rel);
+            const stat_opt = try fsopen.statOptional(allocator, st.fd, rel, .{ .source = .project, .max_bytes = 0 }, .directory);
+            if (stat_opt == null) {
+                sec_ok = false;
+                break;
+            }
+
+            var digest_conflict = false;
+            for (lf.sections.items) |*other_sec| {
+                if (other_sec == sec) continue;
+                for (other_sec.entries.items) |*oe| {
+                    if (oe.kind == e.kind and std.mem.eql(u8, oe.name, e.name) and
+                        !std.mem.eql(u8, oe.sha256, e.sha256))
+                    {
+                        digest_conflict = true;
+                        break;
+                    }
+                }
+                if (digest_conflict) break;
+            }
+            if (digest_conflict) {
+                var pkg = try st.openPackage(e.kind, e.name);
+                defer pkg.close();
+                const expected_hex = try manifest.validateLockedPin(e);
+                const actual_hex = try fetcher.hashTreeFd(allocator, pkg.fd);
+                if (!std.ascii.eqlIgnoreCase(&actual_hex, expected_hex)) {
+                    sec_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!sec_ok) {
+            try missing.append(allocator, sec.key);
+        }
+    }
+
+    if (missing.items.len > 0) {
+        std.debug.print("{s}: lockfile has sections not installed in this store (", .{cmd});
+        for (missing.items, 0..) |k, i| {
+            if (i > 0) std.debug.print(", ", .{});
+            std.debug.print("{s}", .{k});
+        }
+        std.debug.print("); a store holds one section; run publish/licenses per triple, or remove the section\n", .{});
+        return error.LockedSectionsNotInstalled;
+    }
+}
+
 fn printTransitiveTree(
     allocator: std.mem.Allocator,
     entries: []const manifest.LockEntry,
@@ -1063,6 +1140,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         error.NotInstalled => null,
     };
     defer if (st_opt) |*s| s.close();
+    try requireAllSectionsInStore(allocator, "qpk licenses", &lf, if (st_opt) |*s| s else null);
     for (entries) |*e| {
         var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
             error.NotInstalled => {
@@ -1156,6 +1234,7 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         error.IoFailed => return error.IoFailed,
     };
     defer st.close();
+    try requireAllSectionsInStore(allocator, "qpk notices", &lf, &st);
     const entries = try activeLockEntries(allocator, &lf);
     defer allocator.free(entries);
     const notices_md = try manifest.generateNoticesForEntries(allocator, io, &st, proj_name, proj_ver, entries);
@@ -1525,6 +1604,7 @@ fn validatePublishPackage(
         error.NotInstalled => null,
     };
     defer if (pst) |*s| s.close();
+    try requireAllSectionsInStore(allocator, "qpk publish", &lf, if (pst) |*s| s else null);
     const pub_entries = try activeLockEntries(allocator, &lf);
     defer allocator.free(pub_entries);
     if (pst == null and pub_entries.len > 0) {
@@ -2286,6 +2366,11 @@ fn buildScanTrust(
     if (!store_accessible) return out;
 
     const lf = &out.lockfile.?;
+    if (lf.sections.items.len > 1) {
+        var scan_st = try store.Store.openOptional(gpa, ".", .live);
+        defer if (scan_st) |*s| s.close();
+        try requireAllSectionsInStore(gpa, "qpk scan", lf, if (scan_st) |*s| s else null);
+    }
     const scan_entries = try activeLockEntries(gpa, lf);
     defer gpa.free(scan_entries);
     if (scan_entries.len == 0) {

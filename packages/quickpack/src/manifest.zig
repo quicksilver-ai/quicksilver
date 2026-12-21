@@ -22,9 +22,9 @@ pub const MANIFEST_SCHEMA_VERSION: i64 = 1;
 pub const LOCK_MAX_VERSION: i64 = 4;
 
 pub const MANIFEST_ROOT_KEYS = [_][]const u8{
-    "schema",         "package",      "name",         "version",  "description",
-    "license",        "publish",      "licenses",     "license_policy", "toolchain", "endpoints",
-    "entrypoints",    "scripts",
+    "schema",    "package",     "name",     "version",        "description",
+    "license",   "publish",     "licenses", "license_policy", "toolchain",
+    "endpoints", "entrypoints", "scripts",
 } ++ DepKind.SECTION_KEYS ++ [_][]const u8{"dependencies"};
 pub const PACKAGE_KEYS = [_][]const u8{
     "name", "version", "description", "license", "publish", "kind", "header", "language", "cli",
@@ -32,10 +32,10 @@ pub const PACKAGE_KEYS = [_][]const u8{
 pub const TOOLCHAIN_KEYS = [_][]const u8{ "quicksilver", "repo", "sha256" };
 pub const ENTRYPOINT_KEYS = [_][]const u8{ "library", "symbol", "shutdown_symbol", "build", "target", "arch" };
 pub const DEP_KEYS = [_][]const u8{
-    "kind",       "source",      "repo",        "url",                "path",
-    "subdir",     "version",     "tag",         "rev",                "sha256",
-    "build",      "limits",      "endpoints",   "target",             "adapter",
-    "patches",    "files",       "entrypoints", "endpoint_overrides",
+    "kind",    "source",  "repo",        "url",                "path",
+    "subdir",  "version", "tag",         "rev",                "sha256",
+    "build",   "limits",  "endpoints",   "target",             "adapter",
+    "patches", "files",   "entrypoints", "endpoint_overrides",
 };
 pub const PATCH_MAP_KEYS = [_][]const u8{ "path", "src", "replace" };
 pub const LIMITS_KEYS = [_][]const u8{ "entries", "bytes" };
@@ -51,23 +51,23 @@ pub const EARLIER_V4_SECTION_KEYS = [_][]const u8{
     "gpu_family", "chip", "attested_features", "matched_targets",
 };
 pub const LOCK_V1_V2_ENTRY_KEYS = [_][]const u8{
-    "kind",          "source",        "resolved",        "subdir",
+    "kind",          "source",          "resolved",       "subdir",
     "version",       "identity_sha256", "request_sha256", "git_ref",
-    "commit",        "adapter",       "license",         "recipe",
-    "patches",       "limits",        "install_path",    "sha256",
-    "source_sha256", "prepared_sha256", "transitive",    "required_by",
+    "commit",        "adapter",         "license",        "recipe",
+    "patches",       "limits",          "install_path",   "sha256",
+    "source_sha256", "prepared_sha256", "transitive",     "required_by",
 };
 pub const LOCK_V3_ENTRY_KEYS = [_][]const u8{
-    "kind",                 "source",        "resolved",      "subdir",
-    "base_identity_sha256", "commit",        "adapter",       "license",
-    "recipe",               "patches",       "limits",        "install_path",
+    "kind",                 "source",        "resolved",        "subdir",
+    "base_identity_sha256", "commit",        "adapter",         "license",
+    "recipe",               "patches",       "limits",          "install_path",
     "sha256",               "source_sha256", "prepared_sha256", "edges",
 };
 /// Lock v4 drops `license:` (license-gate rev 3 D2(a)) and `recipe:` (Recipes S3, #823).
 pub const LOCK_V4_ENTRY_KEYS = [_][]const u8{
-    "kind",                 "source",        "resolved",      "subdir",
-    "base_identity_sha256", "commit",        "adapter",       "patches",
-    "limits",               "install_path",  "sha256",        "source_sha256",
+    "kind",                 "source",       "resolved", "subdir",
+    "base_identity_sha256", "commit",       "adapter",  "patches",
+    "limits",               "install_path", "sha256",   "source_sha256",
     "prepared_sha256",      "edges",
 };
 pub const LOCK_EDGE_KEYS = [_][]const u8{ "from", "want", "tag", "request_sha256" };
@@ -270,8 +270,8 @@ fn decodeFilePath(a: Allocator, path: []const u8) ![]u8 {
     while (i < path.len) : (i += 1) {
         var c = path[i];
         if (c == '%') {
-            if (i + 2 >= path.len or !std.ascii.isHex(path[i+1]) or !std.ascii.isHex(path[i+2])) return error.InvalidSpec;
-            c = std.fmt.parseInt(u8, path[i+1..i+3], 16) catch return error.InvalidSpec;
+            if (i + 2 >= path.len or !std.ascii.isHex(path[i + 1]) or !std.ascii.isHex(path[i + 2])) return error.InvalidSpec;
+            c = std.fmt.parseInt(u8, path[i + 1 .. i + 3], 16) catch return error.InvalidSpec;
             if (c == '/') return error.InvalidSpec;
             i += 2;
         }
@@ -1325,7 +1325,6 @@ pub const Manifest = struct {
 
         return aw.toOwnedSlice();
     }
-
 };
 
 fn setOptDup(a: Allocator, slot: *?[]u8, value: []const u8) !void {
@@ -1346,6 +1345,13 @@ fn parseDepFromMap(
     }
     if (!isSafeName(name)) return error.InvalidName;
     entries.expectOnly(&DEP_KEYS, null) catch return error.InvalidManifest;
+    if (entries.get("target") != null) {
+        std.debug.print(
+            "qpk: dependency '{s}': `target:` on a dependency is not supported: qpk installs every dependency for the backend; put device-specific choices in a recipe (`recipes/<backend>/<device>.yaml`)\n",
+            .{name},
+        );
+        return error.DependencyTargetUnsupported;
+    }
 
     var kind = default_kind;
     if (entries.getOptionalString("kind", null) catch return error.InvalidManifest) |ks| {
@@ -1429,13 +1435,6 @@ fn parseDepFromMap(
             errdefer a.free(ep_dup);
             try dep.endpoints.append(a, ep_dup);
         }
-    }
-    if (entries.get("target") != null) {
-        std.debug.print(
-            "qpk: dependency '{s}': `target:` on a dependency is not supported: qpk installs every dependency for the backend; put device-specific choices in a recipe (`recipes/<backend>/<device>.yaml`)\n",
-            .{name},
-        );
-        return error.DependencyTargetUnsupported;
     }
     if (entries.get("adapter")) |ad_val| {
         switch (ad_val.*) {
@@ -3262,7 +3261,10 @@ pub const Lockfile = struct {
             for (sec.entries.items) |e| {
                 var dup = false;
                 for (out.items) |existing| {
-                    if (existing.kind == e.kind and std.mem.eql(u8, existing.name, e.name)) {
+                    if (existing.kind == e.kind and
+                        std.mem.eql(u8, existing.name, e.name) and
+                        std.mem.eql(u8, existing.sha256, e.sha256))
+                    {
                         dup = true;
                         break;
                     }
