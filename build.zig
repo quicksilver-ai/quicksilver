@@ -1296,38 +1296,55 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
         },
     });
-    const quickserve_mod = b.addModule("quickserve", .{
-        .root_source_file = b.path("packages/quickserve/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = fsopen_mod },
-            .{ .name = "quickengine", .module = qe_mod },
-            .{ .name = "quickstream", .module = qst_serve_mod },
-            .{ .name = "quicktok", .module = quicktok_mod },
-        },
-    });
-    const quickserve_exe_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickserve/src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "quickserve", .module = quickserve_mod },
-            .{ .name = "quickengine", .module = qe_mod },
-            .{ .name = "quickstream", .module = qst_serve_mod },
-            .{ .name = "quicktok", .module = quicktok_mod },
-        },
-    });
-    const quickserve_exe = b.addExecutable(.{
-        .name = "qsrv",
-        .root_module = quickserve_exe_mod,
-    });
-    const install_quickserve = b.addInstallArtifact(quickserve_exe, .{});
-    b.step("qsrv", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
-    b.step("quickserve", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_quickserve.step);
+    const quickterm_mod = b.modules.get("quickterm").?;
     const qdev_mod = core.quickdevice;
+    const builtin_recipes_mod = addBuiltinRecipesModule(b, target, optimize);
+    const qpk_lookup_mod_opt: ?*std.Build.Module = if (qpk_dep_opt) |qpk_dep| qpk_dep.module("quickpack_lookup") else null;
+
+    const quickserve_mod_opt: ?*std.Build.Module = if (qpk_lookup_mod_opt) |qpl_mod| blk: {
+        const m = b.addModule("quickserve", .{
+            .root_source_file = b.path("packages/quickserve/src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = fsopen_mod },
+                .{ .name = "qsyaml", .module = core.qsyaml },
+                .{ .name = "qsenv", .module = core.qsenv },
+                .{ .name = "quickengine", .module = qe_mod },
+                .{ .name = "quickstream", .module = qst_serve_mod },
+                .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quickdevice", .module = qdev_mod },
+                .{ .name = "quickpack_lookup", .module = qpl_mod },
+                .{ .name = "quickterm", .module = quickterm_mod },
+                .{ .name = "builtin_recipes", .module = builtin_recipes_mod },
+            },
+        });
+        const exe_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quickserve/src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quickserve", .module = m },
+                .{ .name = "quickengine", .module = qe_mod },
+                .{ .name = "quickstream", .module = qst_serve_mod },
+                .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quickdevice", .module = qdev_mod },
+                .{ .name = "quickpack_lookup", .module = qpl_mod },
+                .{ .name = "quickterm", .module = quickterm_mod },
+                .{ .name = "qsenv", .module = core.qsenv },
+            },
+        });
+        const exe = b.addExecutable(.{
+            .name = "qsrv",
+            .root_module = exe_mod,
+        });
+        const install_qsrv = b.addInstallArtifact(exe, .{});
+        b.step("qsrv", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_qsrv.step);
+        b.step("quickserve", "Build and install the qsrv (quickserve) OpenAI-compatible HTTP server binary").dependOn(&install_qsrv.step);
+        break :blk m;
+    } else null;
 
     // Headless unit tests (never call MTLCreateSystemDefaultDevice): core + quickdraft + quickbatch + quickformats + quickquant + quickpack + quickstream + quickengine + quickdevice.
     const test_step = b.step("test", "Run headless CPU unit tests for quicksilver, quickdraft, quickbatch, quickformats, quickquant, quickpack, quickstream, quickengine, and quickdevice");
@@ -2025,41 +2042,6 @@ pub fn build(b: *std.Build) void {
     const qe_tsan_step = b.step("quickengine-tsan-test", "Run quickengine ModelRegistry lifecycle tests under ThreadSanitizer");
     qe_tsan_step.dependOn(&b.addRunArtifact(qe_tsan_tests).step);
 
-    const qs_serve_unit_tests = b.addTest(.{
-        .name = "quickserve-unit-test",
-        .root_module = quickserve_mod,
-    });
-    const qs_serve_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickserve/src/tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "quickserve", .module = quickserve_mod },
-            .{ .name = "quickengine", .module = qe_mod },
-            .{ .name = "quickstream", .module = qst_serve_mod },
-            .{ .name = "quicktok", .module = quicktok_mod },
-        },
-    });
-    const qs_serve_tests = b.addTest(.{
-        .name = "quickserve-test",
-        .root_module = qs_serve_test_mod,
-    });
-    const qs_serve_test_step = b.step("quickserve-test", "Run headless CPU unit and loopback HTTP tests for quickserve");
-    qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_unit_tests).step);
-    qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_tests).step);
-    test_step.dependOn(qs_serve_test_step);
-
-    const qs_serve_tsan_qst_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickstream/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = core_tsan.fsopen },
-        },
-    });
     const quicktok_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/quicktok/src/root.zig"),
         .target = target,
@@ -2070,37 +2052,90 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = core_tsan.fsopen },
         },
     });
-    const qs_serve_tsan_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickserve/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "fsopen", .module = core_tsan.fsopen },
-            .{ .name = "quickengine", .module = qe_tsan_mod },
-            .{ .name = "quickstream", .module = qs_serve_tsan_qst_mod },
-            .{ .name = "quicktok", .module = quicktok_tsan_mod },
-        },
-    });
-    const qs_serve_tsan_test_mod = b.createModule(.{
-        .root_source_file = b.path("packages/quickserve/src/tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .sanitize_thread = true,
-        .imports = &.{
-            .{ .name = "quickserve", .module = qs_serve_tsan_mod },
-            .{ .name = "quickengine", .module = qe_tsan_mod },
-            .{ .name = "quickstream", .module = qs_serve_tsan_qst_mod },
-            .{ .name = "quicktok", .module = quicktok_tsan_mod },
-        },
-    });
-    const qs_serve_tsan_tests = b.addTest(.{
-        .name = "quickserve-tsan-test",
-        .root_module = qs_serve_tsan_test_mod,
-    });
-    b.step("quickserve-tsan-test", "Run quickserve concurrency tests under ThreadSanitizer").dependOn(&b.addRunArtifact(qs_serve_tsan_tests).step);
+    const qs_serve_test_step = b.step("quickserve-test", "Run headless CPU unit and loopback HTTP tests for quickserve");
+    const qs_serve_tsan_step = b.step("quickserve-tsan-test", "Run quickserve concurrency tests under ThreadSanitizer");
+    var qs_serve_tsan_mod_opt: ?*std.Build.Module = null;
+    if (quickserve_mod_opt) |quickserve_mod| {
+        const qpl_mod = qpk_lookup_mod_opt.?;
+        const qs_serve_unit_tests = b.addTest(.{
+            .name = "quickserve-unit-test",
+            .root_module = quickserve_mod,
+        });
+        const qs_serve_test_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quickserve/src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "quickserve", .module = quickserve_mod },
+                .{ .name = "quickengine", .module = qe_mod },
+                .{ .name = "quickstream", .module = qst_serve_mod },
+                .{ .name = "quicktok", .module = quicktok_mod },
+                .{ .name = "quickdevice", .module = qdev_mod },
+                .{ .name = "quickpack_lookup", .module = qpl_mod },
+                .{ .name = "quickterm", .module = quickterm_mod },
+            },
+        });
+        const qs_serve_tests = b.addTest(.{
+            .name = "quickserve-test",
+            .root_module = qs_serve_test_mod,
+        });
+        qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_unit_tests).step);
+        qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_tests).step);
+        test_step.dependOn(qs_serve_test_step);
+
+        const qs_serve_tsan_qst_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quickstream/src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core_tsan.fsopen },
+            },
+        });
+        const qs_serve_tsan_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quickserve/src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "fsopen", .module = core_tsan.fsopen },
+                .{ .name = "qsyaml", .module = core.qsyaml },
+                .{ .name = "qsenv", .module = core.qsenv },
+                .{ .name = "quickengine", .module = qe_tsan_mod },
+                .{ .name = "quickstream", .module = qs_serve_tsan_qst_mod },
+                .{ .name = "quicktok", .module = quicktok_tsan_mod },
+                .{ .name = "quickdevice", .module = qdev_mod },
+                .{ .name = "quickpack_lookup", .module = qpl_mod },
+                .{ .name = "quickterm", .module = quickterm_mod },
+                .{ .name = "builtin_recipes", .module = builtin_recipes_mod },
+            },
+        });
+        qs_serve_tsan_mod_opt = qs_serve_tsan_mod;
+        const qs_serve_tsan_test_mod = b.createModule(.{
+            .root_source_file = b.path("packages/quickserve/src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .sanitize_thread = true,
+            .imports = &.{
+                .{ .name = "quickserve", .module = qs_serve_tsan_mod },
+                .{ .name = "quickengine", .module = qe_tsan_mod },
+                .{ .name = "quickstream", .module = qs_serve_tsan_qst_mod },
+                .{ .name = "quicktok", .module = quicktok_tsan_mod },
+                .{ .name = "quickdevice", .module = qdev_mod },
+                .{ .name = "quickpack_lookup", .module = qpl_mod },
+                .{ .name = "quickterm", .module = quickterm_mod },
+            },
+        });
+        const qs_serve_tsan_tests = b.addTest(.{
+            .name = "quickserve-tsan-test",
+            .root_module = qs_serve_tsan_test_mod,
+        });
+        qs_serve_tsan_step.dependOn(&b.addRunArtifact(qs_serve_tsan_tests).step);
+    }
 
     const quicktok_lib_opt = b.option([]const u8, "quicktok-lib", "Path to built libquicktok.{dylib,so} (required for quicktok-dylib-test / quickserve-quicktok-test)");
 
@@ -2167,46 +2202,50 @@ pub fn build(b: *std.Build) void {
         run_quicktok_dylib_tsan.has_side_effects = true;
         quicktok_dylib_tsan_step.dependOn(&run_quicktok_dylib_tsan.step);
 
-        const qs_serve_qt_test_mod = b.createModule(.{
-            .root_source_file = b.path("packages/quickserve/src/quicktok_tests.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "quickserve", .module = quickserve_mod },
-                .{ .name = "quickengine", .module = qe_mod },
-                .{ .name = "quicktok", .module = quicktok_mod },
-                .{ .name = "quicktok_dylib_opts", .module = quicktok_dylib_opts_mod },
-            },
-        });
-        const qs_serve_qt_tests = b.addTest(.{
-            .name = "quickserve-quicktok-test",
-            .root_module = qs_serve_qt_test_mod,
-        });
-        const run_qs_serve_qt = b.addRunArtifact(qs_serve_qt_tests);
-        run_qs_serve_qt.has_side_effects = true;
-        quickserve_quicktok_step.dependOn(&run_qs_serve_qt.step);
+        if (quickserve_mod_opt) |quickserve_mod| {
+            const qs_serve_qt_test_mod = b.createModule(.{
+                .root_source_file = b.path("packages/quickserve/src/quicktok_tests.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "quickserve", .module = quickserve_mod },
+                    .{ .name = "quickengine", .module = qe_mod },
+                    .{ .name = "quicktok", .module = quicktok_mod },
+                    .{ .name = "quicktok_dylib_opts", .module = quicktok_dylib_opts_mod },
+                },
+            });
+            const qs_serve_qt_tests = b.addTest(.{
+                .name = "quickserve-quicktok-test",
+                .root_module = qs_serve_qt_test_mod,
+            });
+            const run_qs_serve_qt = b.addRunArtifact(qs_serve_qt_tests);
+            run_qs_serve_qt.has_side_effects = true;
+            quickserve_quicktok_step.dependOn(&run_qs_serve_qt.step);
+        }
 
-        const qs_serve_qt_tsan_mod = b.createModule(.{
-            .root_source_file = b.path("packages/quickserve/src/quicktok_tests.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .sanitize_thread = true,
-            .imports = &.{
-                .{ .name = "quickserve", .module = qs_serve_tsan_mod },
-                .{ .name = "quickengine", .module = qe_tsan_mod },
-                .{ .name = "quicktok", .module = quicktok_tsan_mod },
-                .{ .name = "quicktok_dylib_opts", .module = quicktok_dylib_opts_mod },
-            },
-        });
-        const qs_serve_qt_tsan_tests = b.addTest(.{
-            .name = "quickserve-quicktok-tsan-test",
-            .root_module = qs_serve_qt_tsan_mod,
-        });
-        const run_qs_serve_qt_tsan = b.addRunArtifact(qs_serve_qt_tsan_tests);
-        run_qs_serve_qt_tsan.has_side_effects = true;
-        quickserve_quicktok_tsan_step.dependOn(&run_qs_serve_qt_tsan.step);
+        if (qs_serve_tsan_mod_opt) |qs_serve_tsan_mod| {
+            const qs_serve_qt_tsan_mod = b.createModule(.{
+                .root_source_file = b.path("packages/quickserve/src/quicktok_tests.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .sanitize_thread = true,
+                .imports = &.{
+                    .{ .name = "quickserve", .module = qs_serve_tsan_mod },
+                    .{ .name = "quickengine", .module = qe_tsan_mod },
+                    .{ .name = "quicktok", .module = quicktok_tsan_mod },
+                    .{ .name = "quicktok_dylib_opts", .module = quicktok_dylib_opts_mod },
+                },
+            });
+            const qs_serve_qt_tsan_tests = b.addTest(.{
+                .name = "quickserve-quicktok-tsan-test",
+                .root_module = qs_serve_qt_tsan_mod,
+            });
+            const run_qs_serve_qt_tsan = b.addRunArtifact(qs_serve_qt_tsan_tests);
+            run_qs_serve_qt_tsan.has_side_effects = true;
+            quickserve_quicktok_tsan_step.dependOn(&run_qs_serve_qt_tsan.step);
+        }
     } else {
         quicktok_dylib_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-test").step);
         quicktok_dylib_tsan_step.dependOn(&b.addFail("-Dquicktok-lib=<path> is required for quicktok-dylib-tsan-test").step);
@@ -3862,4 +3901,61 @@ pub fn build(b: *std.Build) void {
         zc_step.dependOn(graph_audit);
         test_step.dependOn(graph_audit);
     }
+}
+
+/// Embeds schema-2 serving recipes under top-level `recipes/<backend>/*.{yaml,yml}`
+/// into a generated Zig module so `qsrv` with `--engine builtin` finds Quicksilver's
+/// own package recipes even when invoked outside a source checkout (#824).
+fn addBuiltinRecipesModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const backends = quickdevice_build.backend_catalog.ALL_BACKEND_SHORTHANDS;
+    const wf = b.addWriteFiles();
+    var paths: std.ArrayList([]const u8) = .empty;
+
+    for (backends) |be| {
+        const sub = b.fmt("recipes/{s}", .{be});
+        var dir = b.root.root_dir.handle.openDir(b.graph.io, sub, .{ .iterate = true }) catch continue;
+        defer dir.close(b.graph.io);
+
+        var it = dir.iterate();
+        while (it.next(b.graph.io) catch null) |ent| {
+            if (ent.kind != .file) continue;
+            if (!std.mem.endsWith(u8, ent.name, ".yaml") and !std.mem.endsWith(u8, ent.name, ".yml")) continue;
+            const rel = b.fmt("recipes/{s}/{s}", .{ be, ent.name });
+            _ = wf.addCopyFile(b.path(rel), rel);
+            paths.append(b.allocator, rel) catch @panic("OOM");
+        }
+    }
+
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn less(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.less);
+
+    var src: std.ArrayList(u8) = .empty;
+    src.appendSlice(b.allocator,
+        \\// Auto-generated by build.zig: embedded schema-2 recipes for `qsrv --engine builtin`.
+        \\pub const Entry = struct {
+        \\    path: []const u8,
+        \\    bytes: []const u8,
+        \\};
+        \\pub const entries: []const Entry = &.{
+        \\
+    ) catch @panic("OOM");
+    for (paths.items) |rel| {
+        const line = b.fmt("    .{{ .path = \"{s}\", .bytes = @embedFile(\"{s}\") }},\n", .{ rel, rel });
+        src.appendSlice(b.allocator, line) catch @panic("OOM");
+    }
+    src.appendSlice(b.allocator, "};\n") catch @panic("OOM");
+
+    const gen_file = wf.add("builtin_recipes.zig", src.items);
+    return b.createModule(.{
+        .root_source_file = gen_file,
+        .target = target,
+        .optimize = optimize,
+    });
 }

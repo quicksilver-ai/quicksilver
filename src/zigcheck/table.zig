@@ -929,6 +929,7 @@ pub const rows = [_]Row{
             .{ .path = "packages/quickdevice/src/main.zig" },
             .{ .path = "packages/quickpack/src/declaration.zig" },
             .{ .path = "packages/quickpack/src/main.zig" },
+            .{ .path = "packages/quickserve/src/main.zig" },
         },
         .allow = &.{
             .{
@@ -2043,7 +2044,7 @@ pub const rows = [_]Row{
                 .remover = "none: audited home_config choice read",
             },
             .{
-                .site = .{ .path = "packages/quickdevice/src/recipes.zig", .decl = "loadRecipesWithDetail" },
+                .site = .{ .path = "packages/quickdevice/src/recipes.zig", .decl = "loadRecipesLayered" },
                 .name = "typed",
                 .count = 2,
                 .reason = "caller-supplied recipe directories and YAML files (#826)",
@@ -2141,14 +2142,14 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfig" },
+                .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfigPartial" },
                 .name = "typed",
                 .count = 1,
                 .reason = "CLI --model directory anchor for --use-generation-config",
                 .remover = "none: audited typed source",
             },
             .{
-                .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfig" },
+                .site = .{ .path = "packages/quickserve/src/openai.zig", .decl = "loadGenerationConfigPartial" },
                 .name = "entry",
                 .count = 1,
                 .reason = "single-component generation_config.json inside CLI --model directory (supports HF Hub snapshot blob symlinks)",
@@ -2202,6 +2203,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "single-component chat_template.jinja / tokenizer_config.json / special_tokens_map.json inside model directory (supports HF Hub snapshot blob symlinks)",
                 .remover = "none: audited entry source",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/recipes.zig", .decl = "dirExists" },
+                .name = "typed",
+                .count = 1,
+                .reason = "probe optional engine-package or project recipes/ directory before passing to quickdevice.loadRecipes",
+                .remover = "none: audited typed source",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/patch_probe.zig", .decl = "main" },
@@ -5814,6 +5822,13 @@ pub const rows = [_]Row{
                 .count = 1,
                 .reason = "fuzz-oracle synthetic YAML key corpus (not a recipe parser)",
                 .remover = "none: qsyaml oracle test corpus",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/cli.zig", .decl = "parseCommand" },
+                .name = "rec" ++ "ipe",
+                .count = 1,
+                .reason = "CLI subcommand token for `qsrv recipe show` (not a YAML recipe parser)",
+                .remover = "none: qsrv CLI subcommand",
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/adapter.zig", .decl = "AdapterOverlay.parseFromYamlAt" },
