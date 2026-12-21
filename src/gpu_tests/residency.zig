@@ -2056,7 +2056,9 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
     const m = qs.mlx;
     defer m.shutdown();
 
-    // 1. Verify `mlx_set_memory_limit` trims cached pooled buffers without changing behavior on reuse.
+    // 1. Verify `Runtime.initInPlace` initializes `HoldContext.residencyBudget()` to
+    //    `DeviceInfo.recommended_working_set_bytes` (before any `mlx_set_wired_limit` call) and
+    //    `mlx_set_memory_limit` trims cached pooled buffers without changing behavior on reuse.
     const gs = m.gpuStream();
     const one_mib_elems: c_int = 256 * 1024; // 1 MiB f32
     const sh1 = [_]c_int{one_mib_elems};
@@ -2065,6 +2067,10 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&a, &sh1, 1, .float32, gs));
         try std.testing.expect(a.ctx != null);
         _ = m.mlx_array_free(a);
+    }
+    const rec_ws = m.runtimeRecommendedWorkingSetForTest();
+    if (rec_ws > 0) {
+        try std.testing.expectEqual(rec_ws, m.runtimeResidencyBudgetForTest());
     }
     var cached_before: usize = 0;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cached_before));
@@ -2154,6 +2160,41 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
             try std.testing.expect(m.arrayIsResidentForTest(w_arr));
             try std.testing.expect(m.runtimeResidentBytesForTest() >= w_bytes);
             if (m.arrayTensorForTest(w_arr)) |t| {
+                if (t.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
+                        try std.testing.expect(contains);
+                    }
+                }
+            }
+
+            // 3. Weights win residency over idle pooled slabs (`ArrayBox.ensureGpuResident`
+            //    `trimResidencyFor` retry): fill the exact budget with an idle resident 2 MiB
+            //    pooled slab, then touch a fresh 2 MiB `.managed_payload` weight; the weight MUST
+            //    evict idle slab residency and become resident within the tight budget.
+            const two_mib_elems: c_int = 512 * 1024; // 2 MiB f32
+            const sh2 = [_]c_int{two_mib_elems};
+            {
+                var tmp = m.mlx_array_new();
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&tmp, &sh2, 1, .float32, gs));
+                try std.testing.expect(tmp.ctx != null);
+                _ = m.mlx_array_free(tmp); // sits idle & resident in SlabPool
+            }
+            const tight_budget = m.runtimeResidentBytesForTest();
+            try std.testing.expect(tight_budget >= 2 * w_bytes);
+            var prev_wired5: usize = 0;
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired5, tight_budget));
+
+            const w2_buf = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), w_bytes);
+            defer std.testing.allocator.free(w2_buf);
+            @memset(w2_buf, 0x5A);
+            const w2_arr = m.mlx_array_new_data_managed_payload(w2_buf.ptr, &w_sh, 1, .uint8, null, null);
+            defer _ = m.mlx_array_free(w2_arr);
+
+            m.makeArrayResident(w2_arr);
+            m.commitResidency();
+            try std.testing.expect(m.arrayIsResidentForTest(w2_arr));
+            try std.testing.expect(m.runtimeResidentBytesForTest() <= tight_budget);
+            if (m.arrayTensorForTest(w2_arr)) |t| {
                 if (t.mtl_buf) |raw| {
                     if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
                         try std.testing.expect(contains);

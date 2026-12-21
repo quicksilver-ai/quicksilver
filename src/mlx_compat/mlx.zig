@@ -13601,6 +13601,20 @@ pub fn runtimeResidentBytesForTest() usize {
     return rt.ctx.holdContext().residentBytes();
 }
 
+/// Test-only helper: reports the active Runtime's `HoldContext.residencyBudget()` (`#554`).
+pub fn runtimeResidencyBudgetForTest() usize {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const rt = g_rt orelse return 0;
+    return rt.ctx.holdContext().residencyBudget();
+}
+
+/// Test-only helper: reports the active Runtime's `DeviceInfo.recommended_working_set_bytes` (`#554`).
+pub fn runtimeRecommendedWorkingSetForTest() usize {
+    if (comptime !@import("builtin").is_test) @compileError("test-only");
+    const rt = g_rt orelse return 0;
+    return rt.ctx.dev.info.recommended_working_set_bytes;
+}
+
 /// Test-only helper: returns the active Runtime's `Stream` (for residency probes).
 pub fn runtimeQueueForTest() ?ext.Stream {
     if (comptime !@import("builtin").is_test) @compileError("test-only");

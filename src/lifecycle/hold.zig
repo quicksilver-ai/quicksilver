@@ -630,16 +630,6 @@ pub const HoldContext = struct {
         }
     }
 
-    /// Record direct residency eviction performed by the owner during teardown after `closeOwner()`.
-    pub fn noteOwnerTeardownResidencyEvicted(self: *HoldContext, bytes: usize) void {
-        if (bytes == 0) return;
-        _ = std.c.pthread_mutex_lock(&self.residency_mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
-        const cur = self.resident_bytes.load(.monotonic);
-        std.debug.assert(cur >= bytes);
-        self.resident_bytes.store(cur - bytes, .release);
-    }
-
     /// Sole entry gate for late paths touching owner state (Teardown Clause 1b, OG-1).
     /// Increments `owner_users` via CAS while `OWNER_CLOSED` is clear, runs `f(ctx)`, and
     /// decrements (waking `closeOwner` if closing and count hits 0). Returns `false` if closed.
@@ -731,22 +721,6 @@ pub const HoldContext = struct {
         }.run);
     }
 
-    /// Budget-enforced residency add (`#554` single owner): reserves `bytes` against
-    /// `residency_budget_bytes` under `residency_mu` before invoking `addResident(buf_raw)`.
-    /// Returns `false` (without calling `owner_residency_add`) if residency is unsupported,
-    /// `bytes == 0`, adding `bytes` would exceed the budget, or the owner gate is closed.
-    pub fn addResidentBytes(self: *HoldContext, buf_raw: *anyopaque, bytes: usize) bool {
-        if (bytes == 0 or !self.hasOwnerResidency()) return false;
-        _ = std.c.pthread_mutex_lock(&self.residency_mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
-        const cur = self.resident_bytes.load(.monotonic);
-        const next = std.math.add(usize, cur, bytes) catch return false;
-        if (next > self.residency_budget_bytes.load(.monotonic)) return false;
-        if (!self.addResident(buf_raw)) return false;
-        self.resident_bytes.store(next, .release);
-        return true;
-    }
-
     /// Late residency remove without commit (used by `setResidencyBudget` to batch removals).
     fn removeResidentNoCommit(self: *HoldContext, buf_raw: *anyopaque) bool {
         if (!self.hasOwnerResidency()) return true;
@@ -773,22 +747,6 @@ pub const HoldContext = struct {
                 a.hc.owner_residency_commit.?(q);
             }
         }.run);
-    }
-
-    /// Byte-accounted residency eviction paired with `addResidentBytes` (`#554`).
-    pub fn evictResidentBytes(self: *HoldContext, buf_raw: *anyopaque, bytes: usize) bool {
-        _ = std.c.pthread_mutex_lock(&self.residency_mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.residency_mu);
-        const ok = self.evictResident(buf_raw);
-        if (ok) {
-            if (bytes > 0) {
-                const cur = self.resident_bytes.load(.monotonic);
-                std.debug.assert(cur >= bytes);
-                self.resident_bytes.store(cur - bytes, .release);
-            }
-            _ = self.residency_epoch.fetchAdd(1, .release);
-        }
-        return ok;
     }
 
     pub fn destroy(self: *HoldContext) void {

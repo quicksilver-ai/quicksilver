@@ -9594,7 +9594,44 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     try std.testing.expectEqual(@as(usize, SLAB), pool.pooledBytes());
     try std.testing.expectEqual(prev_cache_limit, pool.cacheLimit());
 
-    // 7. Release remaining buffers + teardown drains `hc.residentBytes()` cleanly to 0.
+    // 7. `computeMissEvictTargetLocked` honors `memory_limit` on cache misses even when
+    //    `max_pool_bytes` has abundant headroom (`#554` miss-trim enforcement).
+    var active_mem: std.atomic.Value(usize) = .init(0);
+    var mem_limit: std.atomic.Value(usize) = .init(2 * SLAB);
+    pool.setBackpressure(&active_mem, &mem_limit, null, null);
+    defer pool.setBackpressure(null, null, null, null);
+    try std.testing.expectEqual(@as(usize, SLAB), pool.pooledBytes());
+    // Miss on a larger size class (2 * SLAB = 128 KiB): `active (0) + miss (2*SLAB) == mem_limit`
+    // so `mem_target == 0`, forcing the cached 64 KiB slab to be evicted on miss even though
+    // `max_pool_bytes` is 16 GiB.
+    const pb_miss = try pool.acquireForGpu(2 * SLAB);
+    defer std.heap.c_allocator.free(pb_miss.buf.ptr.?[0..pb_miss.buf.len]);
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+
+    // 8. `trimIdleResidencyToTargetLocked` sole-idle guard: a pooled slab with an active open
+    //    hold MUST NOT be unwired by idle residency trimming, while a sole-idle slab IS unwired.
+    hc.setResidencyBudget(4 * SLAB);
+    const pb_busy = try pool.acquireExactIdle(SLAB);
+    defer std.heap.c_allocator.free(pb_busy.buf.ptr.?[0..pb_busy.buf.len]);
+    try std.testing.expect(pb_busy.buf.isResident());
+    const busy_hold = pb_busy.buf.ownerHold().?;
+    var busy_hl: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
+    errdefer busy_hl.releaseAllOpen();
+    try busy_hl.appendOpen(busy_hold);
+    pool.release(pb_busy); // back in bucket, but still has open_holds == 1 (not sole-idle)
+    const pb_idle_victim = try pool.acquireExactIdle(SLAB);
+    defer std.heap.c_allocator.free(pb_idle_victim.buf.ptr.?[0..pb_idle_victim.buf.len]);
+    try std.testing.expect(pb_idle_victim.buf.isResident());
+    pool.release(pb_idle_victim); // sole-idle in bucket
+
+    pool.trimResidencyToLimit(0);
+    // Only the sole-idle slab unwired; busy pooled slab (`SLAB`) and checked-out `pb4` (`SLAB`) remain resident.
+    try std.testing.expect(pb_busy.buf.isResident());
+    try std.testing.expect(!pb_idle_victim.buf.isResident());
+    busy_hl.releaseAllOpen();
+
+    // 9. Release remaining buffers + teardown drains `hc.residentBytes()` cleanly to 0.
+    pool.release(pb_miss);
     pool.release(pb4);
     pool.release(pb_over);
     pool.deinit();
