@@ -38,6 +38,15 @@ const RTLD_NOW: c_int = 0x2;
 const RTLD_LOCAL: c_int = if (builtin.os.tag == .macos) 0x4 else 0x0;
 const RTLD_NOLOAD: c_int = if (builtin.os.tag == .macos) 0x10 else 0x4;
 
+/// Single-owner `dlopen` mode for opening plugin images.
+pub const rtld_open_mode: c_int = RTLD_NOW | RTLD_LOCAL;
+
+/// Single-owner `dlopen` mode for `RTLD_NOLOAD` image pinning and residency probes.
+/// POSIX `dlopen(3)` and Linux glibc require one of `RTLD_LAZY` or `RTLD_NOW` on every
+/// `dlopen` call including `RTLD_NOLOAD`; omitting the binding mode fails on glibc with
+/// `EINVAL` ("invalid mode for dlopen()").
+pub const rtld_noload_mode: c_int = RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL;
+
 extern "c" fn dlopen(path: ?[*:0]const u8, mode: c_int) ?*anyopaque;
 extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn dlclose(handle: ?*anyopaque) c_int;
@@ -168,15 +177,21 @@ pub fn open(path_z: [:0]const u8) Error!Image {
     };
     f.close();
 
-    const mode: c_int = if (comptime builtin.os.tag == .linux) RTLD_NOW else (RTLD_NOW | RTLD_LOCAL);
-    const handle = dlopen(path_z.ptr, mode) orelse return Error.PluginLoadFailed;
+    const canon = fsopen.canonicalPath(std.heap.c_allocator, path) catch return Error.PluginLoadFailed;
+    defer std.heap.c_allocator.free(canon);
+    const canon_z = std.heap.c_allocator.dupeSentinel(u8, canon, 0) catch return Error.PluginLoadFailed;
+    defer std.heap.c_allocator.free(canon_z);
 
+    const handle = dlopen(canon_z.ptr, rtld_open_mode) orelse return Error.PluginLoadFailed;
+
+    var resolved_fname: ?[*:0]const u8 = path_z.ptr;
     const base: usize = if (comptime builtin.os.tag == .macos)
-        resolveOpenedImageBaseDarwin(path, target_stat)
+        resolveOpenedImageBaseDarwin(canon, target_stat)
     else if (comptime builtin.os.tag == .linux) blk: {
         var lm: ?*linux_dl.LinkMap = null;
         if (linux_dl.dlinfo(handle, linux_dl.RTLD_DI_LINKMAP, @ptrCast(&lm)) != 0) break :blk 0;
         const map = lm orelse break :blk 0;
+        if (map.l_name) |ln| resolved_fname = ln;
         break :blk map.l_addr;
     } else 0;
 
@@ -187,7 +202,7 @@ pub fn open(path_z: [:0]const u8) Error!Image {
     return .{
         .handle = handle,
         .base = base,
-        .fname = path_z.ptr,
+        .fname = resolved_fname,
     };
 }
 
@@ -225,11 +240,11 @@ pub fn imageOf(fp: usize) Error!Image {
     };
 }
 
-/// Pins a foreign image resolved by `imageOf` via `dlopen(RTLD_NOLOAD | RTLD_LOCAL)` so it
+/// Pins a foreign image resolved by `imageOf` via `dlopen(rtld_noload_mode)` so it
 /// cannot be unloaded while registered callbacks exist.
 pub fn pinImage(image: Image) Error!void {
     const fname = image.fname orelse return Error.PluginLoadFailed;
-    if (dlopen(fname, RTLD_NOLOAD | RTLD_LOCAL) == null) {
+    if (dlopen(fname, rtld_noload_mode) == null) {
         return Error.PluginLoadFailed;
     }
 }
@@ -390,6 +405,10 @@ test "plugin_boundary: acceptStr, acceptStruct, acceptLen, and self acceptCode" 
     const self_img = try imageOf(self_fn_addr);
     try std.testing.expect(acceptCode(self_img, self_fn_addr));
     try std.testing.expect(!acceptCode(self_img, 0));
+
+    // RTLD_NOLOAD mode must include a binding flag (RTLD_NOW) for POSIX / Linux glibc (#997).
+    try std.testing.expect((rtld_noload_mode & RTLD_NOW) != 0);
+    try std.testing.expect((rtld_noload_mode & RTLD_NOLOAD) != 0);
 
     // Writable data variable in our own image MUST be refused by acceptCode.
     const DataHolder = struct {

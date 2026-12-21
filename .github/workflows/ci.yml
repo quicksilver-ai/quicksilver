@@ -340,6 +340,11 @@ jobs:
           (cd packages/fsopen && zig build test)
           zig build quickdevice-test
 
+      - name: Run registry lifecycle Linux unit tests (`registry-test`)
+        run: |
+          test "$(zig version)" = 0.17.1
+          zig build registry-test
+
       - name: ShellCheck and shell test runner checks (Linux)
         run: |
           sc_dir="$(mktemp -d "$RUNNER_TEMP/shellcheck.XXXXXX")"

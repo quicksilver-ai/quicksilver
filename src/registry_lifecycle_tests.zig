@@ -42,9 +42,8 @@ extern "c" fn pipe(fds: *[2]std.c.fd_t) c_int;
 extern "c" fn _exit(status: c_int) noreturn;
 extern "c" fn usleep(usec: c_uint) c_int;
 
-const RTLD_NOW: c_int = 0x2;
-const RTLD_LOCAL: c_int = if (builtin.os.tag == .macos) 0x4 else 0x0;
-const RTLD_NOLOAD: c_int = if (builtin.os.tag == .macos) 0x10 else 0x4;
+const rtld_open_mode: c_int = qs.plugin_boundary.rtld_open_mode;
+const rtld_noload_mode: c_int = qs.plugin_boundary.rtld_noload_mode;
 
 fn childExitedCleanly(status: c_int) bool {
     const ustatus: u32 = @bitCast(status);
@@ -778,7 +777,7 @@ test "registry_lifecycle: Rev 4 exclusive image claim at registration, P03 RTLD_
     const foreign_path = try compileSharedC(allocator, &tmp, root, "fake_foreign_claim", foreign_src);
     defer allocator.free(foreign_path);
 
-    const h = dlopen(foreign_path.ptr, RTLD_NOW | RTLD_LOCAL).?;
+    const h = dlopen(foreign_path.ptr, rtld_open_mode).?;
     const invoke_fn: ext.plugin_registry.QsOpInvokeFn = @ptrCast(@alignCast(dlsym(h, "qs_foreign_invoke").?));
     const get_calls: *const fn () callconv(.c) c_int = @ptrCast(@alignCast(dlsym(h, "qs_foreign_calls").?));
 
@@ -807,7 +806,7 @@ test "registry_lifecycle: Rev 4 exclusive image claim at registration, P03 RTLD_
     // P03: Host closes its own dlopen handle. If reg_a did not take an RTLD_NOLOAD reference, the
     // image unmaps here and the RTLD_NOLOAD probe below returns null!
     try std.testing.expectEqual(@as(c_int, 0), dlclose(h));
-    const still_mapped = dlopen(foreign_path.ptr, RTLD_NOLOAD | RTLD_LOCAL);
+    const still_mapped = dlopen(foreign_path.ptr, rtld_noload_mode);
     try std.testing.expect(still_mapped != null);
     _ = dlclose(still_mapped.?);
 
@@ -1317,7 +1316,7 @@ test "fsopen (C07, C08): loadBackendPlugin and scanBackendDir refuse bare/@ name
 test "PG-V3 (#531): Metal plugins load under versioned ABI-3; incomplete/bad-ABI/bad-size Metal plugins fail loudly with PluginAbiMismatch; CUDA unaffected" {
     const Probe = struct {
         fn expectImageRemainsMapped(path: [:0]const u8) !void {
-            const still_mapped = dlopen(path.ptr, RTLD_NOLOAD | RTLD_LOCAL);
+            const still_mapped = dlopen(path.ptr, rtld_noload_mode);
             try std.testing.expect(still_mapped != null);
             try std.testing.expectEqual(@as(c_int, 0), dlclose(still_mapped.?));
         }
@@ -2815,7 +2814,7 @@ test "plugin-vtable §8 (B01): init symbol resolved from a dependent library is 
 
     // First verify `dlsym` really resolves `qs_backend_plugin_init_v3` through the dependent library
     // (if the linker dropped the dep, the test would pass vacuously on missing symbol!).
-    const raw_h = dlopen(wrapper_path.ptr, RTLD_NOW | RTLD_LOCAL) orelse return error.TestUnexpectedResult;
+    const raw_h = dlopen(wrapper_path.ptr, rtld_open_mode) orelse return error.TestUnexpectedResult;
     defer _ = dlclose(raw_h);
     try std.testing.expect(dlsym(raw_h, "qs_backend_plugin_init_v3") != null);
 
@@ -3642,7 +3641,7 @@ test "NAX PR2 B3 (#858): production cfg.metal_language_version == 0 computes hos
             const info = out_info_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             const dp = out_dev_opt orelse return reg.QS_BACKEND_INIT_ERR_CONFIG;
             last_lang_ver = cfg.metal_language_version;
-            info.backend = @intFromEnum(qs.BackendKind.metal);
+            info.backend = @backingInt(qs.BackendKind.metal);
             if (!force_mismatch) {
                 if (cfg.metal_language_version >= ((4 << 16) | 1)) {
                     info.os_at_least_macos_27 = 1;
