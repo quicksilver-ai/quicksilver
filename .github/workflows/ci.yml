@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -15,6 +20,7 @@ defaults:
 
 jobs:
   route:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -24,6 +30,7 @@ jobs:
 
   seed-mlx-wheel:
     name: Seed pinned stock MLX wheel
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
@@ -61,6 +68,7 @@ jobs:
 
   build-and-test-macos:
     needs: [route, seed-mlx-wheel]
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ${{ fromJSON(needs.route.outputs.routes)['build-and-test-macos'] }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

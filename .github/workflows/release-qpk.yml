@@ -1,6 +1,7 @@
 name: Release Quickpack
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'build.zig'
       - 'build.zig.zon'
@@ -19,6 +20,10 @@ on:
     tags: ['qpk-v*']
   workflow_dispatch: {} # rehearsal only
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -28,6 +33,7 @@ defaults:
 
 jobs:
   route:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -36,6 +42,7 @@ jobs:
         linux-arm64 linux_arm64 ubuntu-24.04-arm
 
   stage:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     needs: route
     timeout-minutes: 45
     # Zig 0.17.1 distribution pins live in scripts/ci/pins.tsv
@@ -106,6 +113,7 @@ jobs:
           if-no-files-found: error
 
   qualify:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     needs: stage
     runs-on: ubuntu-24.04
     steps:
