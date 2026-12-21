@@ -4302,3 +4302,41 @@ test "live rows CAP-1 and CAP-2: confine capability rules and qd_observe to decl
         try std.testing.expect(!hasFindingId(&r_ok, "CAP-2"));
     }
 }
+
+test "live row WS-1 (#875): confines WriteSetWitness/_ws_witness and deleted scanner names to src/custom_kernel.zig" {
+    const a = std.testing.allocator;
+    const ws1 = findLiveRow("WS-1") orelse return error.MissingWs1Row;
+    const single = [_]zc.Row{ws1};
+
+    // Owner (`src/custom_kernel.zig`) may construct WriteSet with `_ws_witness`.
+    const owner_src =
+        \\pub const WriteSetWitness = struct {};
+        \\pub fn resolve() struct { _ws_witness: WriteSetWitness } { return .{ ._ws_witness = .{} }; }
+        \\
+    ;
+    var r_ok = try zc.checkSource(a, "src/custom_kernel.zig", owner_src, &single, NO_ALLOW);
+    defer r_ok.deinit(a);
+    try std.testing.expect(!hasFindingId(&r_ok, "WS-1"));
+
+    // Non-owner attempting to forge `_ws_witness` is refused.
+    var r_forge = try zc.checkSource(
+        a,
+        "src/mlx_compat/mlx.zig",
+        "pub fn forge() void { const x = .{ ._ws_witness = .{} }; _ = x; }\n",
+        &single,
+        NO_ALLOW,
+    );
+    defer r_forge.deinit(a);
+    try std.testing.expect(hasFindingId(&r_forge, "WS-1"));
+
+    // Non-owner referencing deleted scanner name is refused.
+    var r_scan = try zc.checkSource(
+        a,
+        "src/wave_engine.zig",
+        "pub fn bad() u32 { return computeWriteInMaskDesc(); }\n",
+        &single,
+        NO_ALLOW,
+    );
+    defer r_scan.deinit(a);
+    try std.testing.expect(hasFindingId(&r_scan, "WS-1"));
+}

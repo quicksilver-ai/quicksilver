@@ -5365,4 +5365,23 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        .id = "WS-1",
+        .added_by = "write-set-875",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/custom_kernel.zig" },
+        },
+        .include_tests = true,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "_ws_witness" },
+                    .{ .exact = "WriteSetWitness" },
+                    .{ .exact = "computeWriteInMaskDesc" },
+                    .{ .exact = "effectiveWriteInMask" },
+                },
+            },
+        },
+    },
 };
