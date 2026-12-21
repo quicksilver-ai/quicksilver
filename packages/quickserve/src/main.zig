@@ -211,6 +211,10 @@ pub fn main(init: std.process.Init) !void {
                 .bench => |b| b.workloads_dir,
                 else => null,
             };
+            const bench_warmup: qs.bench.WarmupMode = switch (cmd) {
+                .bench => |b| b.warmup,
+                else => .full,
+            };
             const show_help: bool = switch (cmd) {
                 .serve => |s| s.help,
                 .bench => |b| b.help,
@@ -504,10 +508,11 @@ pub fn main(init: std.process.Init) !void {
                     &workloads_opt.?,
                     .{
                         .sampling_defaults = sampling_defaults,
-                        .warmup = true,
+                        .warmup = bench_warmup,
                         .clock = diag_clock,
                         .footprint = qs.diag.FootprintReader.system(),
                         .diag_sink = &diag_sink,
+                        .out_writer = &stdout_writer.interface,
                     },
                     &run_diag,
                 ) catch |err| {
@@ -515,9 +520,6 @@ pub fn main(init: std.process.Init) !void {
                     std.process.exit(1);
                 };
                 defer report.deinit(gpa);
-
-                try qs.bench.formatBenchTable(&stdout_writer.interface, &report);
-                try stdout_writer.interface.flush();
                 return;
             }
 
