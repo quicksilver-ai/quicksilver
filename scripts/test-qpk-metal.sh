@@ -60,7 +60,7 @@ if [ "$os_name" = "Darwin" ]; then
     # 2. Approve and build `libquickmetal.dylib` with AOT precompilation from the filtered `dep.files` subset.
     "$qpk" approve quickmetal --endpoint metal --device apple-m4
     "$qpk" install --endpoint metal --device apple-m4 --allow-builds
-    "$qpk" verify
+    "$qpk" verify --endpoint metal --device apple-m4
 
     built_lib=".quickpack/backends/quickmetal/zig-out/lib/libquickmetal.dylib"
     test -f "$built_lib"
@@ -130,7 +130,7 @@ if [ "$unknown_rc" -ne 2 ] || ! grep -Fq "unknown option" <<< "$unknown_err"; th
 fi
 
 # 5. Remove cleans the installed plugin copy and package directory.
-"$qpk" remove quickmetal
+QPK_DEVICE=apple-m4 "$qpk" remove quickmetal --endpoint metal
 test ! -e "$active_lib"
 test ! -e .quickpack/backends/quickmetal
 

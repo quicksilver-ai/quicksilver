@@ -307,12 +307,33 @@ pub fn loadWorkloads(
     return .{ .items = try items.toOwnedSlice(allocator) };
 }
 
+pub const WarmupMode = enum {
+    full,
+    short,
+    none,
+
+    pub fn parse(raw: []const u8) ?WarmupMode {
+        if (std.mem.eql(u8, raw, "full")) return .full;
+        if (std.mem.eql(u8, raw, "short")) return .short;
+        if (std.mem.eql(u8, raw, "none")) return .none;
+        return null;
+    }
+};
+
+/// Maximum completion tokens decoded during `--warmup short` on the first workload.
+pub const SHORT_WARMUP_MAX_TOKENS: u32 = 16;
+
 pub const BenchOptions = struct {
     sampling_defaults: openai.SamplingDefaults = .{},
-    warmup: bool = true,
+    warmup: WarmupMode = .full,
     clock: diag.Clock = diag.Clock.monotonic(),
     footprint: diag.FootprintReader = diag.FootprintReader.system(),
     diag_sink: ?*diag.LogSink = null,
+    /// Optional streaming output writer. When non-null, `runBench` writes and flushes
+    /// the table header before the measured pass, each completed row immediately as its
+    /// prompt finishes, and the `final_peak_bytes=` footer at the end (byte-identical to
+    /// `formatBenchTable`).
+    out_writer: ?*std.Io.Writer = null,
 };
 
 pub const BenchRow = struct {
@@ -346,6 +367,7 @@ pub const RunError = error{
     GenerationFailed,
     CacheHitOnColdBench,
     AbnormalFinish,
+    WriteFailed,
     OutOfMemory,
 };
 
@@ -365,6 +387,7 @@ fn runSinglePrompt(
     item: *const WorkloadItem,
     opts: BenchOptions,
     is_warmup: bool,
+    max_tokens_cap: ?u32,
     diag_out: ?*LoadDiagnostic,
 ) RunError!BenchRow {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -393,6 +416,11 @@ fn runSinglePrompt(
         return error.NonGreedyWorkload;
     }
 
+    const effective_max_tokens: u32 = if (max_tokens_cap) |cap|
+        @min(prepared.max_tokens, cap)
+    else
+        prepared.max_tokens;
+
     const req_diag: openai.DiagContext = .{
         .route = .bench,
         .stream = false,
@@ -408,7 +436,7 @@ fn runSinglePrompt(
         host,
         null,
         prepared.prompt_tokens,
-        prepared.max_tokens,
+        effective_max_tokens,
         prepared.chat_req.sampling,
         0,
         COLD_CACHE_HINT,
@@ -483,11 +511,31 @@ pub fn runBench(
     opts: BenchOptions,
     diag_out: ?*LoadDiagnostic,
 ) RunError!BenchReport {
-    if (opts.warmup) {
-        for (workloads.items) |*item| {
-            var warm_row = try runSinglePrompt(io, gpa, host, tok, chat_template, item, opts, true, diag_out);
-            warm_row.deinit(gpa);
-        }
+    switch (opts.warmup) {
+        .full => {
+            for (workloads.items) |*item| {
+                var warm_row = try runSinglePrompt(io, gpa, host, tok, chat_template, item, opts, true, null, diag_out);
+                warm_row.deinit(gpa);
+            }
+        },
+        .short => {
+            if (workloads.items.len > 0) {
+                var warm_row = try runSinglePrompt(io, gpa, host, tok, chat_template, &workloads.items[0], opts, true, SHORT_WARMUP_MAX_TOKENS, diag_out);
+                warm_row.deinit(gpa);
+            }
+        },
+        .none => {},
+    }
+
+    if (opts.out_writer) |w| {
+        writeBenchHeader(w) catch |err| {
+            if (diag_out) |d| d.set("failed to write bench header ({s})", .{@errorName(err)});
+            return error.WriteFailed;
+        };
+        w.flush() catch |err| {
+            if (diag_out) |d| d.set("failed to flush bench header ({s})", .{@errorName(err)});
+            return error.WriteFailed;
+        };
     }
 
     var rows: std.ArrayList(BenchRow) = .empty;
@@ -497,11 +545,33 @@ pub fn runBench(
     }
 
     for (workloads.items) |*item| {
-        const row = try runSinglePrompt(io, gpa, host, tok, chat_template, item, opts, false, diag_out);
-        try rows.append(gpa, row);
+        try rows.ensureUnusedCapacity(gpa, 1);
+        const row = try runSinglePrompt(io, gpa, host, tok, chat_template, item, opts, false, null, diag_out);
+        rows.appendAssumeCapacity(row);
+        if (opts.out_writer) |w| {
+            writeBenchRow(w, &rows.items[rows.items.len - 1]) catch |err| {
+                if (diag_out) |d| d.set("failed to write bench row for '{s}' ({s})", .{ item.prompt_id, @errorName(err) });
+                return error.WriteFailed;
+            };
+            w.flush() catch |err| {
+                if (diag_out) |d| d.set("failed to flush bench row for '{s}' ({s})", .{ item.prompt_id, @errorName(err) });
+                return error.WriteFailed;
+            };
+        }
     }
 
     const final_fp = opts.footprint.read();
+    if (opts.out_writer) |w| {
+        writeBenchFooter(w, final_fp.peak_bytes) catch |err| {
+            if (diag_out) |d| d.set("failed to write bench footer ({s})", .{@errorName(err)});
+            return error.WriteFailed;
+        };
+        w.flush() catch |err| {
+            if (diag_out) |d| d.set("failed to flush bench footer ({s})", .{@errorName(err)});
+            return error.WriteFailed;
+        };
+    }
+
     return .{
         .rows = try rows.toOwnedSlice(gpa),
         .final_peak_bytes = final_fp.peak_bytes,
@@ -532,32 +602,42 @@ fn writeOptGib(w: *std.Io.Writer, bytes: ?u64) !void {
     }
 }
 
-/// Format the stdout Markdown benchmark table and final peak bytes line.
-pub fn formatBenchTable(w: *std.Io.Writer, report: *const BenchReport) !void {
+pub fn writeBenchHeader(w: *std.Io.Writer) !void {
     try w.writeAll("qsrv bench, in-process, one process\n\n");
     try w.writeAll("| Prompt | Prompt tokens | Completion tokens | Prefill tok/s | Decode tok/s | TTFT (s) | Wall time (s) | Spec-decode hit rate (%) | Peak memory so far (GiB) | text_sha256 |\n");
     try w.writeAll("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n");
+}
 
-    for (report.rows) |row| {
-        try w.print("| {s} | {d} | {d} | ", .{ row.prompt_id, row.prompt_tokens, row.completion_tokens });
-        try writeOptF1(w, row.columns.prefill_tok_s);
-        try w.writeAll(" | ");
-        try writeOptF2(w, row.columns.decode_tok_s);
-        try w.writeAll(" | ");
-        try writeOptF2(w, row.columns.ttft_s);
-        try w.writeAll(" | ");
-        try writeOptF2(w, row.columns.wall_s);
-        try w.writeAll(" | ");
-        try writeOptF2(w, row.columns.hit_pct);
-        try w.writeAll(" | ");
-        try writeOptGib(w, row.columns.peak_bytes);
-        try w.print(" | {s} |\n", .{row.text_sha256[0..]});
-    }
+pub fn writeBenchRow(w: *std.Io.Writer, row: *const BenchRow) !void {
+    try w.print("| {s} | {d} | {d} | ", .{ row.prompt_id, row.prompt_tokens, row.completion_tokens });
+    try writeOptF1(w, row.columns.prefill_tok_s);
+    try w.writeAll(" | ");
+    try writeOptF2(w, row.columns.decode_tok_s);
+    try w.writeAll(" | ");
+    try writeOptF2(w, row.columns.ttft_s);
+    try w.writeAll(" | ");
+    try writeOptF2(w, row.columns.wall_s);
+    try w.writeAll(" | ");
+    try writeOptF2(w, row.columns.hit_pct);
+    try w.writeAll(" | ");
+    try writeOptGib(w, row.columns.peak_bytes);
+    try w.print(" | {s} |\n", .{row.text_sha256[0..]});
+}
 
+pub fn writeBenchFooter(w: *std.Io.Writer, final_peak_bytes: ?u64) !void {
     try w.writeAll("\nfinal_peak_bytes=");
-    if (report.final_peak_bytes) |b| {
+    if (final_peak_bytes) |b| {
         try w.print("{d}\n", .{b});
     } else {
         try w.writeAll("-\n");
     }
+}
+
+/// Format the stdout Markdown benchmark table and final peak bytes line.
+pub fn formatBenchTable(w: *std.Io.Writer, report: *const BenchReport) !void {
+    try writeBenchHeader(w);
+    for (report.rows) |*row| {
+        try writeBenchRow(w, row);
+    }
+    try writeBenchFooter(w, report.final_peak_bytes);
 }

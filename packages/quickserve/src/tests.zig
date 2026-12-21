@@ -66,6 +66,8 @@ const FakeEngineState = struct {
     last_prompt_tokens: ?[]u32 = null,
     forced_cached_tokens: u32 = 0,
     submit_count: std.atomic.Value(u32) = .init(0),
+    on_submit_ctx: ?*anyopaque = null,
+    on_submit_fn: ?*const fn (ctx: *anyopaque, submit_idx: u32, prompt_len: u32, max_tokens: u32) ?qe.Verdict = null,
     last_render_json: ?[]u8 = null,
     last_render_has_tools: ?bool = null,
     cancel_count: std.atomic.Value(u32) = .init(0),
@@ -359,7 +361,12 @@ fn fakeSubmit(e: *anyopaque, id: u64, r: *const qe.Request, sink: qe.Sink) callc
     if (st.last_prompt_tokens) |prev| st.gpa.free(prev);
     const prompt_slice = qe.items(u32, r.prompt);
     st.last_prompt_tokens = st.gpa.dupe(u32, prompt_slice) catch null;
-    _ = st.submit_count.fetchAdd(1, .acq_rel);
+    const submit_idx = st.submit_count.fetchAdd(1, .acq_rel);
+    if (st.on_submit_fn) |cb| {
+        if (cb(st.on_submit_ctx.?, submit_idx, @intCast(r.prompt.len), r.max_tokens)) |refusal| {
+            return refusal;
+        }
+    }
 
     st.jobs.append(st.gpa, .{
         .id = id,
@@ -3328,6 +3335,21 @@ test "cli: parseCommand dispatches qsrv bench flags and rejects missing/HTTP-onl
     try std.testing.expectEqual(@as(?u64, 8192), ok.bench.serve.memory_budget_mb);
     try std.testing.expectEqual(@as(usize, 2097152), ok.bench.serve.max_body_bytes);
     try std.testing.expect(ok.bench.serve.use_generation_config);
+    try std.testing.expectEqual(qs.bench.WarmupMode.full, ok.bench.warmup);
+
+    // `--warmup full|short|none` accepted on `qsrv bench`, rejected on serve or invalid/duplicate values.
+    const w_full = try qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "full" });
+    try std.testing.expectEqual(qs.bench.WarmupMode.full, w_full.bench.warmup);
+    const w_short = try qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "short" });
+    try std.testing.expectEqual(qs.bench.WarmupMode.short, w_short.bench.warmup);
+    const w_none = try qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "none" });
+    try std.testing.expectEqual(qs.bench.WarmupMode.none, w_none.bench.warmup);
+
+    try std.testing.expectError(error.InvalidValue, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "bogus" }));
+    try std.testing.expectError(error.InvalidValue, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "" }));
+    try std.testing.expectError(error.MissingValue, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup" }));
+    try std.testing.expectError(error.DuplicateFlag, qs.cli.parseCommand(&.{ "bench", "--model", "/m", "--workloads", "/w", "--warmup", "short", "--warmup", "none" }));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseCommand(&.{ "--model", "/m", "--warmup", "short" }));
 
     // Every non-HTTP serve flag parses identically under both serve and `qsrv bench` (single parser).
     const shared_flags = [_][]const u8{
@@ -3596,7 +3618,7 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
     var diag_sink = log_buf.sink();
 
     var report = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-        .warmup = true,
+        .warmup = .full,
         .clock = step_clock.clock(),
         .footprint = .{ .read_fn = FixedFootprint.read },
         .diag_sink = &diag_sink,
@@ -3642,7 +3664,7 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
     try std.testing.expectError(
         error.CacheHitOnColdBench,
         qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-            .warmup = false,
+            .warmup = .none,
             .clock = qs.diag.Clock.monotonic(),
             .footprint = .{ .read_fn = FixedFootprint.read },
         }, &rdiag),
@@ -3656,7 +3678,7 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
     try std.testing.expectError(
         error.GenerationFailed,
         qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-            .warmup = false,
+            .warmup = .none,
             .clock = qs.diag.Clock.monotonic(),
             .footprint = .{ .read_fn = FixedFootprint.read },
         }, &rdiag),
@@ -3667,10 +3689,314 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
     try std.testing.expectError(
         error.AbnormalFinish,
         qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
-            .warmup = false,
+            .warmup = .none,
             .clock = qs.diag.Clock.monotonic(),
             .footprint = .{ .read_fn = FixedFootprint.read },
         }, &rdiag),
     );
     try std.testing.expect(std.mem.indexOf(u8, rdiag.message(), "finished with 'cancelled'") != null);
+}
+
+test "bench.runBench: --warmup full|short|none and incremental streaming row flush with text_sha256" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{
+        .gpa = gpa,
+        .io = io,
+        .context_window = 512,
+        .caps = .{ .owns_tokenizer = false, .owns_template = false },
+    };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var verdict: qe.Verdict = .{};
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "/models/fake", .served_model_name = "fake" }, 1_700_000_000, &verdict);
+    defer host.close();
+
+    var tok = qs.Tokenizer.initMock(.{
+        .encode_fn = mockEncode,
+        .token_bytes_fn = mockTokenBytes,
+    });
+    defer tok.deinit();
+
+    const MockTpl = struct {
+        fn render(_: ?*anyopaque, allocator: std.mem.Allocator, chat_json: []const u8, _: bool) qs.tokenizer.TemplateRenderError![]u8 {
+            return std.fmt.allocPrint(allocator, "PROMPT:{s}", .{chat_json}) catch return error.OutOfMemory;
+        }
+    };
+    const chat_tpl = qs.ChatTemplate.initMock(.{ .render_fn = MockTpl.render });
+
+    // Buffered writer that only copies into `flushed` when `drain` runs (via `flush()`),
+    // proving each header, row, and footer is explicitly flushed at the right moment.
+    const FlushCaptureWriter = struct {
+        allocator: std.mem.Allocator,
+        flushed: std.ArrayList(u8) = .empty,
+        flush_calls: usize = 0,
+        fail_writes: bool = false,
+        buf: [4096]u8 = undefined,
+        interface: std.Io.Writer = undefined,
+
+        fn init(self: *@This(), allocator: std.mem.Allocator) void {
+            self.* = .{ .allocator = allocator };
+            self.interface = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = &self.buf,
+            };
+        }
+
+        fn deinit(self: *@This()) void {
+            self.flushed.deinit(self.allocator);
+        }
+
+        fn reset(self: *@This()) void {
+            self.flushed.clearRetainingCapacity();
+            self.flush_calls = 0;
+            self.fail_writes = false;
+            self.interface.end = 0;
+        }
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("interface", w);
+            if (self.fail_writes) return error.WriteFailed;
+            self.flush_calls += 1;
+            const buffered = w.buffered();
+            if (buffered.len > 0) {
+                self.flushed.appendSlice(self.allocator, buffered) catch return error.WriteFailed;
+                w.end = 0;
+            }
+            var written: usize = 0;
+            if (data.len > 0) {
+                for (data[0 .. data.len - 1]) |chunk| {
+                    self.flushed.appendSlice(self.allocator, chunk) catch return error.WriteFailed;
+                    written += chunk.len;
+                }
+                const last = data[data.len - 1];
+                for (0..splat) |_| {
+                    self.flushed.appendSlice(self.allocator, last) catch return error.WriteFailed;
+                    written += last.len;
+                }
+            }
+            return written;
+        }
+    };
+
+    const SubmitRecorder = struct {
+        allocator: std.mem.Allocator,
+        max_tokens: std.ArrayList(u32) = .empty,
+        prompt_lens: std.ArrayList(u32) = .empty,
+        writer: ?*FlushCaptureWriter = null,
+        flushed_lens_at_submit: std.ArrayList(usize) = .empty,
+        saw_header_at_submit1: bool = false,
+        saw_p01_row_at_submit2: bool = false,
+        saw_p02_row_at_submit2: bool = false,
+        saw_footer_at_submit2: bool = false,
+        refuse_at_submit: ?u32 = null,
+
+        fn deinit(self: *@This()) void {
+            self.max_tokens.deinit(self.allocator);
+            self.prompt_lens.deinit(self.allocator);
+            self.flushed_lens_at_submit.deinit(self.allocator);
+        }
+
+        fn reset(self: *@This()) void {
+            self.max_tokens.clearRetainingCapacity();
+            self.prompt_lens.clearRetainingCapacity();
+            self.flushed_lens_at_submit.clearRetainingCapacity();
+            self.saw_header_at_submit1 = false;
+            self.saw_p01_row_at_submit2 = false;
+            self.saw_p02_row_at_submit2 = false;
+            self.saw_footer_at_submit2 = false;
+            self.refuse_at_submit = null;
+        }
+
+        fn onSubmit(ctx: *anyopaque, submit_idx: u32, prompt_len: u32, max_tokens: u32) ?qe.Verdict {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.max_tokens.append(self.allocator, max_tokens) catch {};
+            self.prompt_lens.append(self.allocator, prompt_len) catch {};
+            if (self.writer) |w| {
+                const text = w.flushed.items;
+                self.flushed_lens_at_submit.append(self.allocator, text.len) catch {};
+                if (submit_idx == 1) {
+                    self.saw_header_at_submit1 = std.mem.indexOf(u8, text, "| Prompt | Prompt tokens |") != null and
+                        std.mem.indexOf(u8, text, "| p01 |") == null;
+                } else if (submit_idx == 2) {
+                    self.saw_p01_row_at_submit2 = std.mem.indexOf(u8, text, "| p01 |") != null and
+                        std.mem.indexOf(u8, text, "5b46949aadbedb396264fe3eed80cfe647906f1bab038e49ab9c1ebb85cfff15") != null;
+                    self.saw_p02_row_at_submit2 = std.mem.indexOf(u8, text, "| p02 |") != null;
+                    self.saw_footer_at_submit2 = std.mem.indexOf(u8, text, "final_peak_bytes=") != null;
+                }
+            }
+            if (self.refuse_at_submit) |target| {
+                if (submit_idx == target) {
+                    return qe.Verdict.refuse(.failed, "simulated mid-bench failure");
+                }
+            }
+            return null;
+        }
+    };
+
+    const FixedFootprint = struct {
+        fn read(_: ?*anyopaque) qs.diag.Footprint {
+            return .{ .current_bytes = 1073741824, .peak_bytes = 2147483648 };
+        }
+    };
+
+    // Two distinct workloads with different lengths and max_tokens (p01: 64, p02: 32).
+    const body1 = "{\"model\":\"fake\",\"messages\":[{\"role\":\"user\",\"content\":\"first\"}],\"temperature\":0,\"max_tokens\":64}";
+    const body2 = "{\"model\":\"fake\",\"messages\":[{\"role\":\"user\",\"content\":\"second longer prompt\"}],\"temperature\":0,\"max_tokens\":32}";
+    var wl_items = [_]qs.bench.WorkloadItem{
+        .{
+            .filename = try gpa.dupe(u8, "p01.json"),
+            .prompt_id = try gpa.dupe(u8, "p01"),
+            .body = try gpa.dupe(u8, body1),
+            .body_sha256 = @splat('0'),
+        },
+        .{
+            .filename = try gpa.dupe(u8, "p02.json"),
+            .prompt_id = try gpa.dupe(u8, "p02"),
+            .body = try gpa.dupe(u8, body2),
+            .body_sha256 = @splat('1'),
+        },
+    };
+    defer for (&wl_items) |*item| item.deinit(gpa);
+    const workloads: qs.bench.WorkloadSet = .{ .items = &wl_items };
+
+    var cap_writer: FlushCaptureWriter = undefined;
+    cap_writer.init(gpa);
+    defer cap_writer.deinit();
+
+    var rec: SubmitRecorder = .{ .allocator = gpa, .writer = &cap_writer };
+    defer rec.deinit();
+    fake.on_submit_ctx = &rec;
+    fake.on_submit_fn = SubmitRecorder.onSubmit;
+    defer {
+        fake.on_submit_ctx = null;
+        fake.on_submit_fn = null;
+    }
+
+    var discard_sink = qs.diag.LogSink.discard();
+
+    // 1. `--warmup short` + streaming flush:
+    //    - 1 warm-up on p01 capped to SHORT_WARMUP_MAX_TOKENS (16), then measured p01 (64) and p02 (32).
+    //    - Before warm-up (submit 0): flushed stdout is empty (0 bytes).
+    //    - Before measured p01 (submit 1): header already flushed, no p01 row yet.
+    //    - Before measured p02 (submit 2): p01 row (with text_sha256) already flushed, no p02 row or footer yet.
+    //    - Clean exit: streamed stdout is byte-identical to `formatBenchTable(&report)`.
+    fake.submit_count.store(0, .release);
+    var rep_short = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
+        .warmup = .short,
+        .footprint = .{ .read_fn = FixedFootprint.read },
+        .diag_sink = &discard_sink,
+        .out_writer = &cap_writer.interface,
+    }, null);
+    defer rep_short.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 3), rec.max_tokens.items.len);
+    try std.testing.expectEqual(qs.bench.SHORT_WARMUP_MAX_TOKENS, rec.max_tokens.items[0]);
+    try std.testing.expectEqual(@as(u32, 64), rec.max_tokens.items[1]);
+    try std.testing.expectEqual(@as(u32, 32), rec.max_tokens.items[2]);
+    // Warm-up ran workloads[0] (p01), matching measured p01 prompt length.
+    try std.testing.expectEqual(rec.prompt_lens.items[1], rec.prompt_lens.items[0]);
+
+    // Incremental flush timeline assertions:
+    try std.testing.expectEqual(@as(usize, 0), rec.flushed_lens_at_submit.items[0]);
+    try std.testing.expect(rec.saw_header_at_submit1);
+    try std.testing.expect(rec.saw_p01_row_at_submit2);
+    try std.testing.expect(!rec.saw_p02_row_at_submit2);
+    try std.testing.expect(!rec.saw_footer_at_submit2);
+    // Header + p01 + p02 + footer = 4 explicit flushes.
+    try std.testing.expectEqual(@as(usize, 4), cap_writer.flush_calls);
+
+    // Byte-for-byte parity between streamed output and `formatBenchTable`.
+    var aw_ref: std.Io.Writer.Allocating = .init(gpa);
+    defer aw_ref.deinit();
+    try qs.bench.formatBenchTable(&aw_ref.writer, &rep_short);
+    try std.testing.expectEqualStrings(aw_ref.written(), cap_writer.flushed.items);
+
+    // 2. `--warmup full`: warms ALL workloads with their full max_tokens (4 submissions: 64, 32, 64, 32).
+    fake.submit_count.store(0, .release);
+    rec.reset();
+    cap_writer.reset();
+    var rep_full = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
+        .warmup = .full,
+        .footprint = .{ .read_fn = FixedFootprint.read },
+        .diag_sink = &discard_sink,
+        .out_writer = &cap_writer.interface,
+    }, null);
+    defer rep_full.deinit(gpa);
+    try std.testing.expectEqualSlices(u32, &.{ 64, 32, 64, 32 }, rec.max_tokens.items);
+
+    // 3. `--warmup none`: zero warm-up submissions (only measured p01=64 and p02=32).
+    fake.submit_count.store(0, .release);
+    rec.reset();
+    cap_writer.reset();
+    var rep_none = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
+        .warmup = .none,
+        .footprint = .{ .read_fn = FixedFootprint.read },
+        .diag_sink = &discard_sink,
+        .out_writer = &cap_writer.interface,
+    }, null);
+    defer rep_none.deinit(gpa);
+    try std.testing.expectEqualSlices(u32, &.{ 64, 32 }, rec.max_tokens.items);
+
+    // 4. `--warmup short` respects a smaller workload `max_tokens` (4 < 16 stays 4, never raised to 16).
+    const body_tiny = "{\"model\":\"fake\",\"messages\":[{\"role\":\"user\",\"content\":\"tiny\"}],\"temperature\":0,\"max_tokens\":4}";
+    var tiny_items = [_]qs.bench.WorkloadItem{.{
+        .filename = try gpa.dupe(u8, "tiny.json"),
+        .prompt_id = try gpa.dupe(u8, "tiny"),
+        .body = try gpa.dupe(u8, body_tiny),
+        .body_sha256 = @splat('2'),
+    }};
+    defer tiny_items[0].deinit(gpa);
+    const tiny_wl: qs.bench.WorkloadSet = .{ .items = &tiny_items };
+    fake.submit_count.store(0, .release);
+    rec.reset();
+    cap_writer.reset();
+    var rep_tiny = try qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &tiny_wl, .{
+        .warmup = .short,
+        .footprint = .{ .read_fn = FixedFootprint.read },
+        .diag_sink = &discard_sink,
+    }, null);
+    defer rep_tiny.deinit(gpa);
+    try std.testing.expectEqualSlices(u32, &.{ 4, 4 }, rec.max_tokens.items);
+
+    // 5. Mid-bench failure preserves already-flushed header + completed prompt row (with text_sha256),
+    //    without emitting `final_peak_bytes=`.
+    fake.submit_count.store(0, .release);
+    rec.reset();
+    cap_writer.reset();
+    rec.refuse_at_submit = 1; // p01 succeeds (submit 0), p02 fails (submit 1) under warmup=none.
+    var mid_diag: qs.bench.LoadDiagnostic = .{};
+    try std.testing.expectError(
+        error.SubmitFailed,
+        qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
+            .warmup = .none,
+            .footprint = .{ .read_fn = FixedFootprint.read },
+            .diag_sink = &discard_sink,
+            .out_writer = &cap_writer.interface,
+        }, &mid_diag),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, cap_writer.flushed.items, "qsrv bench, in-process, one process") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap_writer.flushed.items, "| p01 |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap_writer.flushed.items, "5b46949aadbedb396264fe3eed80cfe647906f1bab038e49ab9c1ebb85cfff15") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap_writer.flushed.items, "| p02 |") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cap_writer.flushed.items, "final_peak_bytes=") == null);
+
+    // 6. Write failure on `out_writer` fails closed with `error.WriteFailed`.
+    fake.submit_count.store(0, .release);
+    rec.reset();
+    cap_writer.reset();
+    cap_writer.fail_writes = true;
+    var wfail_diag: qs.bench.LoadDiagnostic = .{};
+    try std.testing.expectError(
+        error.WriteFailed,
+        qs.bench.runBench(io, gpa, &host, &tok, &chat_tpl, &workloads, .{
+            .warmup = .none,
+            .footprint = .{ .read_fn = FixedFootprint.read },
+            .diag_sink = &discard_sink,
+            .out_writer = &cap_writer.interface,
+        }, &wfail_diag),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, wfail_diag.message(), "bench header") != null);
 }
