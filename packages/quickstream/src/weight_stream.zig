@@ -1,6 +1,6 @@
 //! Weight Streaming Primitives for `quickstream`:
 //! - `ShardIndex`: Hugging Face `model.safetensors.index.json` parser & tensor-to-shard map.
-//! - `LayerPrefetchPlan`: per-layer byte-range table + page-aligned `std.c.madvise` hints.
+//! - `LayerPrefetchPlan`: per-layer byte-range table + page-aligned `fsopen` `madvise` hints.
 //! - `WindowStreamer`: deterministic sliding-window prefetch/eviction state machine bounded by `max_resident_bytes`.
 //! - `HotSlabCache`: deterministic LRU cache with ref-counted pinning for MoE expert / PLE n-gram slabs.
 
@@ -14,10 +14,7 @@ pub const IndexError = error{
     OutOfMemory,
 };
 
-pub const MadviseError = error{
-    Overflow,
-    MadviseFailed,
-};
+pub const MadviseError = fsopen.MadviseError;
 
 pub const PlanError = error{
     DuplicateLayer,
@@ -162,48 +159,8 @@ pub const LayerRange = struct {
     len: usize,
 };
 
-pub const AlignedRange = struct {
-    start: usize,
-    len: usize,
-};
-
-/// Compute the page-aligned byte range for `madvise`:
-/// - `inward = false` (`MADV_WILLNEED`): outward page-alignment covering all touched pages.
-/// - `inward = true` (`MADV_DONTNEED`): strictly inward page-alignment so adjacent layers
-///   sharing boundary pages are never evicted or zeroed (`null` when no full page fits inside).
-pub fn computeMadviseRange(raw_start: usize, len: usize, page_sz: usize, inward: bool) MadviseError!?AlignedRange {
-    if (len == 0) return null;
-    std.debug.assert(page_sz > 0 and std.math.isPowerOfTwo(page_sz));
-    const raw_end = std.math.add(usize, raw_start, len) catch return error.Overflow;
-
-    if (inward) {
-        if (raw_start > std.math.maxInt(usize) - (page_sz - 1)) return null;
-        const start = std.mem.alignForward(usize, raw_start, page_sz);
-        const end = std.mem.alignBackward(usize, raw_end, page_sz);
-        if (start >= end) return null;
-        return .{ .start = start, .len = end - start };
-    } else {
-        const start = std.mem.alignBackward(usize, raw_start, page_sz);
-        if (start == 0) return error.MadviseFailed;
-        if (raw_end > std.math.maxInt(usize) - (page_sz - 1)) return error.Overflow;
-        const end = std.mem.alignForward(usize, raw_end, page_sz);
-        return .{ .start = start, .len = end - start };
-    }
-}
-
-fn issueMadvise(base_ptr: [*]const u8, offset: usize, len: usize, advice: u32) MadviseError!void {
-    if (len == 0) return;
-
-    const page_sz = std.heap.pageSize();
-    const raw_start = std.math.add(usize, @intFromPtr(base_ptr), offset) catch return error.Overflow;
-    const inward = (advice == std.posix.MADV.DONTNEED);
-    const range = (try computeMadviseRange(raw_start, len, page_sz, inward)) orelse return;
-    if (range.start == 0) return error.MadviseFailed;
-
-    const aligned_ptr: *align(std.heap.page_size_min) anyopaque = @ptrFromInt(range.start);
-    const rc = std.c.madvise(aligned_ptr, range.len, advice);
-    if (rc != 0) return error.MadviseFailed;
-}
+pub const AlignedRange = fsopen.AlignedRange;
+pub const computeMadviseRange = fsopen.computeMadviseRange;
 
 /// Per-layer byte-range plan and OS page-cache advisory helper for mmap-backed weight files.
 pub const LayerPrefetchPlan = struct {
@@ -252,25 +209,25 @@ pub const LayerPrefetchPlan = struct {
     /// Issue a page-aligned `MADV_WILLNEED` hint for `[base_ptr + offset, base_ptr + offset + len)`.
     /// Safe no-op when `len == 0`.
     pub fn adviseWillNeed(base_ptr: [*]const u8, offset: usize, len: usize) MadviseError!void {
-        return issueMadvise(base_ptr, offset, len, std.posix.MADV.WILLNEED);
+        return fsopen.adviseWillNeed(base_ptr, offset, len);
     }
 
     /// Issue a page-aligned `MADV_DONTNEED` hint for `[base_ptr + offset, base_ptr + offset + len)`.
     /// Safe no-op when `len == 0`.
     pub fn adviseDontNeed(base_ptr: [*]const u8, offset: usize, len: usize) MadviseError!void {
-        return issueMadvise(base_ptr, offset, len, std.posix.MADV.DONTNEED);
+        return fsopen.adviseDontNeed(base_ptr, offset, len);
     }
 
     /// Issue `MADV_WILLNEED` for a registered `layer_id` (no-op if unregistered or zero-length).
     pub fn adviseLayerWillNeed(self: *const LayerPrefetchPlan, base_ptr: [*]const u8, layer_id: u32) MadviseError!void {
         const r = self.rangeForLayer(layer_id) orelse return;
-        return issueMadvise(base_ptr, r.offset, r.len, std.posix.MADV.WILLNEED);
+        return fsopen.adviseWillNeed(base_ptr, r.offset, r.len);
     }
 
     /// Issue `MADV_DONTNEED` for a registered `layer_id` (no-op if unregistered or zero-length).
     pub fn adviseLayerDontNeed(self: *const LayerPrefetchPlan, base_ptr: [*]const u8, layer_id: u32) MadviseError!void {
         const r = self.rangeForLayer(layer_id) orelse return;
-        return issueMadvise(base_ptr, r.offset, r.len, std.posix.MADV.DONTNEED);
+        return fsopen.adviseDontNeed(base_ptr, r.offset, r.len);
     }
 };
 
