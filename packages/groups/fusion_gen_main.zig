@@ -6,11 +6,14 @@
 //!   qs-fusion-gen --device-msl <output_dir> <kernel.qkh.hpp...>
 //!   qs-fusion-gen <graph_id> <backend> <output_header_path>
 //!
-//! `--all <output_dir>` walks `graphs.PHASE1_AOT_MATRIX` directly, emits `<graph_id>_<backend>.hpp`
-//! for every row, and emits `all_matrix_headers.hpp` plus `QS_FUSION_VERIFY_ALL_MATRIX_ROWS()`.
-//! `--device-msl <output_dir> <kernel.qkh.hpp...>` emits self-contained portable device `.metal`
-//! sources via `quickgroup_common.assemblePortableUnits` plus a build-time `fusion_kernels.zig`
-//! Zig module embedding them (never committed to git).
+//! `--all <output_dir>` walks `ALL_PHASE1_AOT_MATRIX` (joining `fusion`, `nax_int8`, and
+//! `nax_bf16` matrices), emits `<root_id>_<endpoint>.hpp` for every root (using
+//! `backend.endpointName()`, plus `<horizontal_id>_<endpoint>.hpp` for horizontal graphs),
+//! and emits `all_matrix_headers.hpp` plus `QS_FUSION_VERIFY_ALL_MATRIX_ROWS()`.
+//! `--device-msl <output_dir> <kernel.qkh.hpp...>` walks `ALL_DEVICE_SMOKE_GRAPHS` and emits
+//! self-contained portable device `.metal` sources via `quickgroup_common.assemblePortableUnits`
+//! plus build-time `fusion_metal_units.zig`, `fusion_kernels.zig`, and `manifest.tsv`
+//! (never committed to git).
 
 const std = @import("std");
 const kg_common = @import("quickgroup_common_header");
@@ -138,7 +141,7 @@ fn emitAllMatrixHeaders(
     const uw = &umbrella.writer;
 
     try uw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
-    try uw.writeAll("// AUTO-GENERATED umbrella header for EVERY row of graphs.PHASE1_AOT_MATRIX.\n");
+    try uw.writeAll("// AUTO-GENERATED umbrella header for EVERY row of ALL_PHASE1_AOT_MATRIX.\n");
     try uw.writeAll("#pragma once\n");
     try uw.writeAll("#ifndef QS_HOST_ABI_CHECK\n#error \"Generated fusion ABI umbrella header is host-check only; define QS_HOST_ABI_CHECK\"\n#endif\n");
     try uw.writeAll("#include \"qs_kernel.h\"\n\n");
