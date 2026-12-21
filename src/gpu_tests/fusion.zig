@@ -6,9 +6,40 @@ const qs = @import("quicksilver");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const requireNax = common.requireNax;
-const randUniform = common.randUniform;
 const fusionBufSlot = common.fusionBufSlot;
 const fusionParamsSlot = common.fusionParamsSlot;
+
+fn fwht256Ref(v: *[256]f32) void {
+    var step: usize = 1;
+    while (step < 256) : (step <<= 1) {
+        var i: usize = 0;
+        while (i < 256) : (i += step * 2) {
+            for (0..step) |j| {
+                const a = v[i + j];
+                const b = v[i + j + step];
+                v[i + j] = a + b;
+                v[i + j + step] = a - b;
+            }
+        }
+    }
+    const inv: f32 = @bitCast(@as(u32, 0x3D800000));
+    for (v) |*x| x.* *= inv;
+}
+
+fn rneClampI8(x: f32) i8 {
+    const lower = @floor(x);
+    const frac = x - lower;
+    const base_i: i32 = @intFromFloat(lower);
+    const rne_i: i32 = if (frac > 0.5 or (frac == 0.5 and (@mod(base_i, 2) != 0))) base_i + 1 else base_i;
+    return @intCast(std.math.clamp(rne_i, -127, 127));
+}
+
+fn bf16MidpointSlack(v_f32: f32, err_f32: f64) f64 {
+    const rounded: f64 = qs.bf16ToF32(qs.f32ToBf16(v_f32));
+    const half_ulp: f64 = 0.5 * @as(f64, test_operands.BF16_1ULP_REL) * @abs(rounded);
+    const dist_to_mid: f64 = @abs(half_ulp - @abs(@as(f64, v_f32) - rounded));
+    return if (dist_to_mid <= err_f32) @as(f64, test_operands.BF16_1ULP_REL) * @abs(rounded) else 0.0;
+}
 
 test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCore empty slot)" {
     const kg_fusion = @import("quickgroup_fusion");
@@ -17,6 +48,8 @@ test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCo
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xF052_1A00 });
+    defer case.deinit();
 
     // Math mode comes directly from each generated matrix entry (`pipelineMathMode(math_order, group)`).
     const pso_id = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -39,32 +72,28 @@ test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCo
     try std.testing.expectEqual(qs.types.MathMode.fast, pso_rope.math_mode);
 
     // Non-multiple-of-64 count exercises threadgroup tail predication (`idx >= total_elems`).
-    const n: usize = 1000;
-    var bx = try qs.Buffer.alloc(ctx.dev, n * 2);
-    defer bx.deinit();
-    var by_id = try qs.Buffer.alloc(ctx.dev, n * 2);
-    defer by_id.deinit();
-    var by_sc = try qs.Buffer.alloc(ctx.dev, n * 2);
-    defer by_sc.deinit();
-    var by_rope = try qs.Buffer.alloc(ctx.dev, n * 2);
-    defer by_rope.deinit();
-
-    const x_u16 = bx.sliceAs(u16, n).?;
-    var st: u64 = 0xF052_1A00;
-    for (x_u16, 0..) |*v, i| {
+    const d = try case.dims(.{ .N = 1000 });
+    const n: usize = @intCast(d.N);
+    var rng = test_operands.Rng.init(0xF052_1A01);
+    const x_host = try std.testing.allocator.alloc(u16, n);
+    defer std.testing.allocator.free(x_host);
+    for (x_host, 0..) |*v, i| {
         v.* = switch (i) {
             0 => 0x0000, // +0.0
             1 => 0x8000, // -0.0 (preserved by identity; tests signed-zero fidelity)
             2 => 0x0001, // smallest positive bf16 subnormal (FP32 FTZ on Apple GPU mul)
             3 => 0x8001, // smallest negative bf16 subnormal (FP32 FTZ on Apple GPU mul)
-            else => qs.f32ToBf16(randUniform(&st, -16.0, 16.0)),
+            else => qs.f32ToBf16(rng.nextUnitF32() * 16.0),
         };
     }
 
-    const tx = try bx.asTensor(&.{@intCast(n)}, .bfloat16);
-    const ty_id = try by_id.asTensor(&.{@intCast(n)}, .bfloat16);
-    const ty_sc = try by_sc.asTensor(&.{@intCast(n)}, .bfloat16);
-    const ty_rope = try by_rope.asTensor(&.{@intCast(n)}, .bfloat16);
+    const x_op = try case.input("x_in", .bfloat16, &.{d.N}, .{
+        .layout = .packed_no_contract,
+        .set = .{ .literal_u16 = x_host },
+    });
+    const y_id = try case.output("y_id", .bfloat16, &.{d.N}, .{ .layout = .packed_no_contract });
+    const y_sc = try case.output("y_sc", .bfloat16, &.{d.N}, .{ .layout = .packed_no_contract });
+    const y_rope = try case.output("y_rope", .bfloat16, &.{d.N}, .{ .layout = .packed_no_contract });
 
     const p_id: g.SmokeMapIdentityParams = .{ .total_elems = @intCast(n) };
     const scale: f32 = 1.75;
@@ -77,22 +106,22 @@ test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCo
 
     // 1. Identity MapCore (empty chains): buffer & Params slots derived from RootAbiLayout.
     try enc.bindPipeline(tt, pso_id);
-    try enc.setTensorReadOnly(tx, fusionBufSlot(g.graph_smoke_map_identity.single, "x_in"));
-    try enc.setTensor(ty_id, fusionBufSlot(g.graph_smoke_map_identity.single, "out_buf"));
+    try enc.setTensorReadOnly(x_op.tensor, fusionBufSlot(g.graph_smoke_map_identity.single, "x_in"));
+    try enc.setTensor(y_id.tensor, fusionBufSlot(g.graph_smoke_map_identity.single, "out_buf"));
     try enc.setValue(g.SmokeMapIdentityParams, &p_id, fusionParamsSlot(g.graph_smoke_map_identity.single));
     try enc.launchThreadgroups(tt, .{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
 
     // 2. Chained ScaleF32Hook <- Bf16ElemLoader MapCore.
     try enc.bindPipeline(tt, pso_sc);
-    try enc.setTensorReadOnly(tx, fusionBufSlot(g.graph_smoke_map_scaled.single, "x_in"));
-    try enc.setTensor(ty_sc, fusionBufSlot(g.graph_smoke_map_scaled.single, "out_buf"));
+    try enc.setTensorReadOnly(x_op.tensor, fusionBufSlot(g.graph_smoke_map_scaled.single, "x_in"));
+    try enc.setTensor(y_sc.tensor, fusionBufSlot(g.graph_smoke_map_scaled.single, "out_buf"));
     try enc.setValue(g.SmokeMapScaledParams, &p_sc, fusionParamsSlot(g.graph_smoke_map_scaled.single));
     try enc.launchThreadgroups(tt, .{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
 
     // 3. RopeCore with empty optional `.epilogue = null` slot.
     try enc.bindPipeline(tt, pso_rope);
-    try enc.setTensorReadOnly(tx, fusionBufSlot(g.graph_smoke_rope_empty.single, "q_in"));
-    try enc.setTensor(ty_rope, fusionBufSlot(g.graph_smoke_rope_empty.single, "q_out"));
+    try enc.setTensorReadOnly(x_op.tensor, fusionBufSlot(g.graph_smoke_rope_empty.single, "q_in"));
+    try enc.setTensor(y_rope.tensor, fusionBufSlot(g.graph_smoke_rope_empty.single, "q_out"));
     try enc.setValue(g.SmokeRopeEmptyParams, &p_rope, fusionParamsSlot(g.graph_smoke_rope_empty.single));
     try enc.launchThreadgroups(tt, .{ @intCast((n + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
 
@@ -100,51 +129,27 @@ test "gpu: quickgroup-fusion device-mode smoke (MapCore identity/scaled + RopeCo
     _ = try cb.commitAndWait();
 
     // Verify 0-ULP bit-for-bit parity on all three generated kernels.
-    const got_id = by_id.sliceAs(u16, n).?;
-    const got_sc = by_sc.sliceAs(u16, n).?;
-    const got_rope = by_rope.sliceAs(u16, n).?;
-    try std.testing.expectEqualSlices(u16, x_u16, got_id);
-    try std.testing.expectEqualSlices(u16, x_u16, got_rope);
+    try y_id.expectEqual(u16, x_host);
+    try y_rope.expectEqual(u16, x_host);
 
     // Normal values (indices >= 4) and +/-0.0 match CPU RNE bit-for-bit.
     // Inputs 2 and 3 are BF16 subnormals whose FP32 multiply reflects Apple GPU flush-to-zero (MSL §7.4).
+    const want_sc = try std.testing.allocator.alloc(u16, n);
+    defer std.testing.allocator.free(want_sc);
     for (0..n) |i| {
-        const xf = qs.bf16ToF32(x_u16[i]);
-        const expected = if (i == 2 or i == 3)
-            qs.f32ToBf16(0.0 * scale)
+        want_sc[i] = if (i == 2 or i == 3)
+            0x0000
         else
-            qs.f32ToBf16(xf * scale);
-        if (i == 3) {
-            try std.testing.expect(got_sc[i] == 0x8000 or got_sc[i] == 0x0000);
-        } else {
-            try std.testing.expectEqual(expected, got_sc[i]);
-        }
+            qs.f32ToBf16(qs.bf16ToF32(x_host[i]) * scale);
     }
-}
-
-fn splitmixSignNeg(k: u64) bool {
-    var z: u64 = k +% 0x9E3779B97F4A7C15;
-    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
-    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
-    z = z ^ (z >> 31);
-    return (z & 1) != 0;
-}
-
-fn fwht256CpuRef(v: *[256]f32) void {
-    var bit: usize = 1;
-    while (bit < 256) : (bit <<= 1) {
-        var i: usize = 0;
-        while (i < 256) : (i += 1) {
-            if ((i & bit) == 0) {
-                const a = v[i];
-                const b = v[i | bit];
-                v[i] = a + b;
-                v[i | bit] = a - b;
-            }
-        }
-    }
-    const inv_s256: f32 = @bitCast(@as(u32, 0x3D800000));
-    for (v) |*x| x.* *= inv_s256;
+    try y_sc.expectUlp(u16, want_sc, 0);
+    // Exact signed-zero check on indices 0..2 and normal elements 4..n.
+    const got_sc = try y_sc.logical(u16);
+    try std.testing.expectEqual(@as(u16, 0x0000), got_sc[0]);
+    try std.testing.expectEqual(@as(u16, 0x8000), got_sc[1]);
+    try std.testing.expectEqual(@as(u16, 0x0000), got_sc[2]);
+    try std.testing.expectEqualSlices(u16, want_sc[4..], got_sc[4..]);
+    try case.finish();
 }
 
 test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE-11 SwiGLU/FWHT256/Quant)" {
@@ -224,95 +229,93 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
     try std.testing.expect(pso_moe11.max_tg_threads >= 256);
     try std.testing.expectEqual(qs.types.MathMode.mlx_safe, pso_moe11.math_mode);
 
-    var st: u64 = 0xF054_0A11;
-
     // ── 1 & 2: LIN-04 B256F (WROW=0) and B/R (WROW=1) with non-tile-multiple M=96, N=192, K=1024 ──
     {
-        const M: usize = 96;
-        const N: usize = 192;
-        const K: usize = 1024;
-        const FG: usize = 256;
-        const NB: usize = K / FG;
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xF054_0A11 });
+        defer case.deinit();
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
-        defer bx_q.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, N * K);
-        defer bw_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, NB * M * 4);
-        defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
-        defer bw_s.deinit();
-        var bw_sr = try qs.Buffer.alloc(ctx.dev, N * 4);
-        defer bw_sr.deinit();
-        var by_b256f = try qs.Buffer.alloc(ctx.dev, M * N * 2);
-        defer by_b256f.deinit();
-        var by_b256f_128x64 = try qs.Buffer.alloc(ctx.dev, M * N * 2);
-        defer by_b256f_128x64.deinit();
-        var by_br = try qs.Buffer.alloc(ctx.dev, M * N * 2);
-        defer by_br.deinit();
+        const d = try case.dims(.{ .M = 96, .N = 192, .K = 1024, .FG = 256, .NB = 4 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const FG: usize = @intCast(d.FG);
+        const NB: usize = @intCast(d.NB);
 
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wq = bw_q.sliceAs(i8, N * K).?;
-        const xs = bx_s.sliceAs(f32, NB * M).?;
-        const ws = bw_s.sliceAs(f32, NB * N).?;
-        const wsr = bw_sr.sliceAs(f32, N).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (wsr) |*v| v.* = randUniform(&st, 0.002, 0.04);
+        const x_q = try case.input("x_q", .int8, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_q = try case.input("w_q", .int8, &.{ d.N, d.K }, .{ .layout = .packed_no_contract });
 
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_q = try bw_q.asTensor(&.{ @intCast(N), @intCast(K) }, .int8);
-        const tx_s = try bx_s.asTensor(&.{ @intCast(NB), @intCast(M) }, .float32);
-        const tw_s = try bw_s.asTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
-        const tw_sr = try bw_sr.asTensor(&.{@intCast(N)}, .float32);
-        const ty_b256f = try by_b256f.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const ty_br = try by_br.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        var s_rng = test_operands.Rng.init(0xF054_0A12);
+        const xs_host = try std.testing.allocator.alloc(f32, NB * M);
+        defer std.testing.allocator.free(xs_host);
+        for (xs_host) |*v| v.* = 0.002 + (s_rng.nextUnitF32() + 1.0) * 0.019;
+        const ws_host = try std.testing.allocator.alloc(f32, NB * N);
+        defer std.testing.allocator.free(ws_host);
+        for (ws_host) |*v| v.* = 0.002 + (s_rng.nextUnitF32() + 1.0) * 0.019;
+        const wsr_host = try std.testing.allocator.alloc(f32, N);
+        defer std.testing.allocator.free(wsr_host);
+        for (wsr_host) |*v| v.* = 0.002 + (s_rng.nextUnitF32() + 1.0) * 0.019;
+
+        const x_s = try case.input("x_s", .float32, &.{ d.NB, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_host },
+        });
+        const w_s = try case.input("w_s", .float32, &.{ d.NB, d.N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws_host },
+        });
+        const w_sr = try case.input("w_sr", .float32, &.{d.N}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = wsr_host },
+        });
+        const y_b256f = try case.output("y_b256f", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y_b256f_128x64 = try case.output("y_b256f_128x64", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
+        const y_br = try case.output("y_br", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
 
         const p1: g.NaxGemmI8B256fBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
+        const p1_128x64: g.NaxGemmI8B256f128x64Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         const p2: g.NaxGemmI8BrBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
 
         const tt = qs.op_contract.mintTestTicket();
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_b256f);
-        try enc.setTensorReadOnly(tx_q, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_q"));
-        try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "w_q"));
-        try enc.setTensorReadOnly(tx_s, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_s"));
-        try enc.setTensorReadOnly(tw_s, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "w_s"));
-        try enc.setTensor(ty_b256f, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "y_out"));
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "w_s"));
+        try enc.setTensor(y_b256f.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_bf16.single, "y_out"));
         try enc.setValue(g.NaxGemmI8B256fBf16Params, &p1, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_bf16.single));
         const lin04_tiles = ((M + 63) / 64) * ((N + 127) / 128);
         try enc.launchThreadgroups(tt, .{ @intCast(lin04_tiles), 1, 1 }, .{ 256, 1, 1 });
 
-        const ty_b256f_128x64 = try by_b256f_128x64.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
-        const p1_128x64: g.NaxGemmI8B256f128x64Bf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         try enc.bindPipeline(tt, pso_b256f_128x64);
-        try enc.setTensorReadOnly(tx_q, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_q"));
-        try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "w_q"));
-        try enc.setTensorReadOnly(tx_s, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_s"));
-        try enc.setTensorReadOnly(tw_s, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "w_s"));
-        try enc.setTensor(ty_b256f_128x64, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "y_out"));
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "w_s"));
+        try enc.setTensor(y_b256f_128x64.tensor, fusionBufSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single, "y_out"));
         try enc.setValue(g.NaxGemmI8B256f128x64Bf16Params, &p1_128x64, fusionParamsSlot(g.graph_nax_gemm_i8_b256f_128x64_bf16.single));
         const lin04_128x64_tiles = ((M + 127) / 128) * ((N + 63) / 64);
         try enc.launchThreadgroups(tt, .{ @intCast(lin04_128x64_tiles), 1, 1 }, .{ 256, 1, 1 });
 
         try enc.bindPipeline(tt, pso_br);
-        try enc.setTensorReadOnly(tx_q, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_q"));
-        try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_q"));
-        try enc.setTensorReadOnly(tx_s, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_s"));
-        try enc.setTensorReadOnly(tw_sr, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_s"));
-        try enc.setTensor(ty_br, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "y_out"));
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_sr.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "w_s"));
+        try enc.setTensor(y_br.tensor, fusionBufSlot(g.graph_nax_gemm_i8_br_bf16.single, "y_out"));
         try enc.setValue(g.NaxGemmI8BrBf16Params, &p2, fusionParamsSlot(g.graph_nax_gemm_i8_br_bf16.single));
         try enc.launchThreadgroups(tt, .{ @intCast(lin04_tiles), 1, 1 }, .{ 256, 1, 1 });
 
         enc.end();
         _ = try cb.commitAndWait();
 
-        const got_b256f = by_b256f.sliceAs(u16, M * N).?;
-        const got_b256f_128x64 = by_b256f_128x64.sliceAs(u16, M * N).?;
-        const got_br = by_br.sliceAs(u16, M * N).?;
+        const xq = try x_q.logical(i8);
+        const wq = try w_q.logical(i8);
+        const want_b256f = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(want_b256f);
+        const want_br = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(want_br);
         for (0..M) |m| {
             for (0..N) |n| {
                 var acc_b256f: f32 = 0.0;
@@ -324,54 +327,54 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
                         dot += @as(i32, xq[m * K + k0 + kk]) * @as(i32, wq[n * K + k0 + kk]);
                     }
                     const dot_f: f32 = @floatFromInt(dot);
-                    acc_b256f = @mulAdd(f32, dot_f, xs[blk * M + m] * ws[blk * N + n], acc_b256f);
-                    acc_br = @mulAdd(f32, dot_f, xs[blk * M + m], acc_br);
+                    acc_b256f = @mulAdd(f32, dot_f, xs_host[blk * M + m] * ws_host[blk * N + n], acc_b256f);
+                    acc_br = @mulAdd(f32, dot_f, xs_host[blk * M + m], acc_br);
                 }
-                try std.testing.expectEqual(qs.f32ToBf16(acc_b256f), got_b256f[m * N + n]);
-                try std.testing.expectEqual(got_b256f[m * N + n], got_b256f_128x64[m * N + n]);
-                try std.testing.expectEqual(qs.f32ToBf16(acc_br * wsr[n]), got_br[m * N + n]);
+                want_b256f[m * N + n] = qs.f32ToBf16(acc_b256f);
+                want_br[m * N + n] = qs.f32ToBf16(acc_br * wsr_host[n]);
             }
         }
+        try y_b256f.expectEqual(u16, want_b256f);
+        try y_b256f_128x64.expectSameAs(u16, y_b256f);
+        try y_b256f_128x64.expectEqual(u16, want_b256f);
+        try y_br.expectEqual(u16, want_br);
+        try case.finish();
     }
 
     // ── 3: LIN-04 X7 TwoStage Split-K=2 (M=96, N=192, K=2048 -> Stage 1 partials -> Stage 2 reduce) ──
     {
-        const M: usize = 96;
-        const N: usize = 192;
-        const K: usize = 2048;
-        const FG: usize = 256;
-        const SPLIT: usize = 2;
-        const NB: usize = K / FG;
-        const NB_S: usize = NB / SPLIT;
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xF054_0B11 });
+        defer case.deinit();
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
-        defer bx_q.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, N * K);
-        defer bw_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, NB * M * 4);
-        defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, NB * N * 4);
-        defer bw_s.deinit();
-        var by_part = try qs.Buffer.alloc(ctx.dev, SPLIT * M * N * 4);
-        defer by_part.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, M * N * 2);
-        defer by_out.deinit();
+        const d = try case.dims(.{ .M = 96, .N = 192, .K = 2048, .FG = 256, .SPLIT = 2, .NB = 8, .NB_S = 4 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const FG: usize = @intCast(d.FG);
+        const SPLIT: usize = @intCast(d.SPLIT);
+        const NB: usize = @intCast(d.NB);
+        const NB_S: usize = @intCast(d.NB_S);
 
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wq = bw_q.sliceAs(i8, N * K).?;
-        const xs = bx_s.sliceAs(f32, NB * M).?;
-        const ws = bw_s.sliceAs(f32, NB * N).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
+        const x_q = try case.input("x_q", .int8, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_q = try case.input("w_q", .int8, &.{ d.N, d.K }, .{ .layout = .packed_no_contract });
+        var s_rng = test_operands.Rng.init(0xF054_0B12);
+        const xs_host = try std.testing.allocator.alloc(f32, NB * M);
+        defer std.testing.allocator.free(xs_host);
+        for (xs_host) |*v| v.* = 0.002 + (s_rng.nextUnitF32() + 1.0) * 0.019;
+        const ws_host = try std.testing.allocator.alloc(f32, NB * N);
+        defer std.testing.allocator.free(ws_host);
+        for (ws_host) |*v| v.* = 0.002 + (s_rng.nextUnitF32() + 1.0) * 0.019;
 
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_q = try bw_q.asTensor(&.{ @intCast(N), @intCast(K) }, .int8);
-        const tx_s = try bx_s.asTensor(&.{ @intCast(NB), @intCast(M) }, .float32);
-        const tw_s = try bw_s.asTensor(&.{ @intCast(NB), @intCast(N) }, .float32);
-        const ty_part = try by_part.asTensor(&.{ @intCast(SPLIT * M), @intCast(N) }, .float32);
-        const ty_out = try by_out.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        const x_s = try case.input("x_s", .float32, &.{ d.NB, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_host },
+        });
+        const w_s = try case.input("w_s", .float32, &.{ d.NB, d.N }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws_host },
+        });
+        const y_part = try case.output("y_part", .float32, &.{ @intCast(SPLIT * M), d.N }, .{ .layout = .packed_no_contract });
+        const y_out = try case.output("y_out", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
 
         const s1 = g.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage1;
         const s2 = g.graph_nax_gemm_i8_b256f_splitk2.two_stage.stage2;
@@ -382,25 +385,30 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_sk1);
-        try enc.setTensorReadOnly(tx_q, fusionBufSlot(s1, "x_q"));
-        try enc.setTensorReadOnly(tw_q, fusionBufSlot(s1, "w_q"));
-        try enc.setTensorReadOnly(tx_s, fusionBufSlot(s1, "x_s"));
-        try enc.setTensorReadOnly(tw_s, fusionBufSlot(s1, "w_s"));
-        try enc.setTensor(ty_part, fusionBufSlot(s1, "y_part"));
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(s1, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(s1, "w_q"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(s1, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(s1, "w_s"));
+        try enc.setTensor(y_part.tensor, fusionBufSlot(s1, "y_part"));
         try enc.setValue(g.NaxGemmI8B256fSplitK2S1Params, &ps1, fusionParamsSlot(s1));
         const sk_tiles = ((M + 63) / 64) * ((N + 127) / 128) * SPLIT;
         try enc.launchThreadgroups(tt, .{ @intCast(sk_tiles), 1, 1 }, .{ 256, 1, 1 });
 
         try enc.bindPipeline(tt, pso_sk2);
-        try enc.setTensorReadOnly(ty_part, fusionBufSlot(s2, "part_in"));
-        try enc.setTensor(ty_out, fusionBufSlot(s2, "out_buf"));
+        try enc.setTensorReadOnly(y_part.tensor, fusionBufSlot(s2, "part_in"));
+        try enc.setTensor(y_out.tensor, fusionBufSlot(s2, "out_buf"));
         try enc.setValue(g.NaxGemmI8B256fSplitK2S2Params, &ps2, fusionParamsSlot(s2));
         try enc.launchThreadgroups(tt, .{ @intCast((M * N + 63) / 64), 1, 1 }, .{ 64, 1, 1 });
 
         enc.end();
         _ = try cb.commitAndWait();
 
-        const got_sk = by_out.sliceAs(u16, M * N).?;
+        const xq = try x_q.logical(i8);
+        const wq = try w_q.logical(i8);
+        const want_part = try std.testing.allocator.alloc(f32, SPLIT * M * N);
+        defer std.testing.allocator.free(want_part);
+        const want_sk = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(want_sk);
         for (0..M) |m| {
             for (0..N) |n| {
                 var p0: f32 = 0.0;
@@ -414,52 +422,53 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
                         d0 += @as(i32, xq[m * K + k0 + kk]) * @as(i32, wq[n * K + k0 + kk]);
                         d1 += @as(i32, xq[m * K + k1 + kk]) * @as(i32, wq[n * K + k1 + kk]);
                     }
-                    p0 = @mulAdd(f32, @as(f32, @floatFromInt(d0)), xs[blk * M + m] * ws[blk * N + n], p0);
-                    p1_acc = @mulAdd(f32, @as(f32, @floatFromInt(d1)), xs[(NB_S + blk) * M + m] * ws[(NB_S + blk) * N + n], p1_acc);
+                    p0 = @mulAdd(f32, @as(f32, @floatFromInt(d0)), xs_host[blk * M + m] * ws_host[blk * N + n], p0);
+                    p1_acc = @mulAdd(f32, @as(f32, @floatFromInt(d1)), xs_host[(NB_S + blk) * M + m] * ws_host[(NB_S + blk) * N + n], p1_acc);
                 }
-                try std.testing.expectEqual(qs.f32ToBf16(p0 + p1_acc), got_sk[m * N + n]);
+                want_part[0 * M * N + m * N + n] = p0;
+                want_part[1 * M * N + m * N + n] = p1_acc;
+                want_sk[m * N + n] = qs.f32ToBf16(p0 + p1_acc);
             }
         }
+        try y_part.expectEqual(f32, want_part);
+        try y_out.expectEqual(u16, want_sk);
+        try case.finish();
     }
 
     // ── 4: MOE-11 Paired Gate/Up + B256F fold + SwiGLU + Splitmix64 + FWHT256 + INT8 Quant ──
     {
-        const M: usize = 40; // partial second row tile (BM=32 -> 32 + 8)
-        const INTER: usize = 512; // 2 blocks of 256
-        const K: usize = 1024;
-        const FG: usize = 256;
-        const KG: usize = K / FG;
-        const NB_I: usize = INTER / 256;
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xF054_0C11 });
+        defer case.deinit();
+
+        const d = try case.dims(.{ .M = 40, .INTER = 512, .K = 1024, .FG = 256, .KG = 4, .NB_I = 2 });
+        const M: usize = @intCast(d.M);
+        const INTER: usize = @intCast(d.INTER);
+        const K: usize = @intCast(d.K);
+        const FG: usize = @intCast(d.FG);
+        const KG: usize = @intCast(d.KG);
+        const NB_I: usize = @intCast(d.NB_I);
         const floor_s: f32 = 1e-12;
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
-        defer bx_q.deinit();
-        var bw_gu = try qs.Buffer.alloc(ctx.dev, 2 * INTER * K);
-        defer bw_gu.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, KG * M * 4);
-        defer bx_s.deinit();
-        var bws_gu = try qs.Buffer.alloc(ctx.dev, KG * 2 * INTER * 4);
-        defer bws_gu.deinit();
-        var bact_s = try qs.Buffer.alloc(ctx.dev, NB_I * M * 4);
-        defer bact_s.deinit();
-        var bact_q = try qs.Buffer.alloc(ctx.dev, M * INTER);
-        defer bact_q.deinit();
+        const x_q = try case.input("x_q", .int8, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_gu = try case.input("w_gu", .int8, &.{ @intCast(2 * INTER), d.K }, .{ .layout = .packed_no_contract });
+        var s_rng = test_operands.Rng.init(0xF054_0C12);
+        const xs_host = try std.testing.allocator.alloc(f32, KG * M);
+        defer std.testing.allocator.free(xs_host);
+        for (xs_host) |*v| v.* = 0.002 + (s_rng.nextUnitF32() + 1.0) * 0.009;
+        const wsgu_host = try std.testing.allocator.alloc(f32, KG * 2 * INTER);
+        defer std.testing.allocator.free(wsgu_host);
+        for (wsgu_host) |*v| v.* = 0.002 + (s_rng.nextUnitF32() + 1.0) * 0.009;
 
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wgu = bw_gu.sliceAs(i8, 2 * INTER * K).?;
-        const xs = bx_s.sliceAs(f32, KG * M).?;
-        const wsgu = bws_gu.sliceAs(f32, KG * 2 * INTER).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (wgu) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.02);
-        for (wsgu) |*v| v.* = randUniform(&st, 0.002, 0.02);
-
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_gu = try bw_gu.asTensor(&.{ @intCast(2 * INTER), @intCast(K) }, .int8);
-        const tx_s = try bx_s.asTensor(&.{ @intCast(KG), @intCast(M) }, .float32);
-        const tws_gu = try bws_gu.asTensor(&.{ @intCast(KG), @intCast(2 * INTER) }, .float32);
-        const tact_s = try bact_s.asTensor(&.{ @intCast(NB_I), @intCast(M) }, .float32);
-        const tact_q = try bact_q.asTensor(&.{ @intCast(M), @intCast(INTER) }, .int8);
+        const x_s = try case.input("x_s", .float32, &.{ d.KG, d.M }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_host },
+        });
+        const ws_gu = try case.input("ws_gu", .float32, &.{ d.KG, @intCast(2 * INTER) }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = wsgu_host },
+        });
+        const act_s = try case.output("act_s", .float32, &.{ d.NB_I, d.M }, .{ .layout = .packed_no_contract });
+        const act_q = try case.output("act_q", .int8, &.{ d.M, d.INTER }, .{ .layout = .packed_no_contract });
 
         const pm: g.NaxGemmI8SwigluFwhtQuantParams = .{
             .m_dim = @intCast(M),
@@ -472,20 +481,24 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_moe11);
-        try enc.setTensorReadOnly(tx_q, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_q"));
-        try enc.setTensorReadOnly(tw_gu, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "w_gu"));
-        try enc.setTensorReadOnly(tx_s, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_s"));
-        try enc.setTensorReadOnly(tws_gu, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "ws_gu"));
-        try enc.setTensor(tact_s, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "act_s"));
-        try enc.setTensor(tact_q, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "act_q"));
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_q"));
+        try enc.setTensorReadOnly(w_gu.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "w_gu"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "x_s"));
+        try enc.setTensorReadOnly(ws_gu.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "ws_gu"));
+        try enc.setTensor(act_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "act_s"));
+        try enc.setTensor(act_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single, "act_q"));
         try enc.setValue(g.NaxGemmI8SwigluFwhtQuantParams, &pm, fusionParamsSlot(g.graph_nax_gemm_i8_swiglu_fwht_quant.single));
         const grid_x = ((M + 31) / 32) * NB_I;
         try enc.launchThreadgroups(tt, .{ @intCast(grid_x), 1, 1 }, .{ 256, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        const got_s = bact_s.sliceAs(f32, NB_I * M).?;
-        const got_q = bact_q.sliceAs(i8, M * INTER).?;
+        const xq = try x_q.logical(i8);
+        const wgu = try w_gu.logical(i8);
+        const want_s = try std.testing.allocator.alloc(f32, NB_I * M);
+        defer std.testing.allocator.free(want_s);
+        const want_q = try std.testing.allocator.alloc(i8, M * INTER);
+        defer std.testing.allocator.free(want_q);
         for (0..M) |m| {
             for (0..NB_I) |bi| {
                 const n_base = bi * 256;
@@ -503,39 +516,37 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
                             dg += xv * @as(i32, wgu[col * K + k0 + kk]);
                             du += xv * @as(i32, wgu[(INTER + col) * K + k0 + kk]);
                         }
-                        const s_x = xs[blk * M + m];
-                        const s_wg = wsgu[blk * (2 * INTER) + col];
-                        const s_wu = wsgu[blk * (2 * INTER) + INTER + col];
+                        const s_x = xs_host[blk * M + m];
+                        const s_wg = wsgu_host[blk * (2 * INTER) + col];
+                        const s_wu = wsgu_host[blk * (2 * INTER) + INTER + col];
                         ag = @mulAdd(f32, @as(f32, @floatFromInt(dg)), s_x * s_wg, ag);
                         au = @mulAdd(f32, @as(f32, @floatFromInt(du)), s_x * s_wu, au);
                     }
                     const sw = (ag / (1.0 + @exp(-ag))) * au;
-                    vec[c_idx] = if (splitmixSignNeg(@intCast(col))) -sw else sw;
+                    vec[c_idx] = sw * @import("quickgroup_fusion").graphs.splitmix64Sign(@intCast(col));
                 }
-                fwht256CpuRef(&vec);
+                fwht256Ref(&vec);
                 var amax: f32 = 0.0;
                 for (vec) |v| amax = @max(amax, @abs(v));
                 const ref_sv = @max(amax / 127.0, floor_s);
-                const got_sv = got_s[bi * M + m];
-                // Allow <= 2 ULP on act_s for metal::exp vs host @exp; verify exact quantization parity.
-                const ref_bits: u32 = @bitCast(ref_sv);
-                const got_bits: u32 = @bitCast(got_sv);
-                const ulp_diff = if (ref_bits > got_bits) ref_bits - got_bits else got_bits - ref_bits;
-                try std.testing.expect(ulp_diff <= 2);
-
-                const inv_sv = 1.0 / got_sv;
+                want_s[bi * M + m] = ref_sv;
+                const inv_sv = 1.0 / ref_sv;
                 for (0..256) |c_idx| {
-                    const q_ref: i8 = @intFromFloat(std.math.clamp(@round(vec[c_idx] * inv_sv), -127.0, 127.0));
-                    const q_got = got_q[m * INTER + n_base + c_idx];
-                    const q_diff = @abs(@as(i32, q_got) - @as(i32, q_ref));
-                    try std.testing.expect(q_diff <= 1);
+                    want_q[m * INTER + n_base + c_idx] = rneClampI8(vec[c_idx] * inv_sv);
                 }
             }
         }
+        // Allow <= 2 ULP on act_s for metal::exp vs host @exp; <= 1 quantization bin at ties on act_q.
+        try act_s.expectUlp(f32, want_s, 2);
+        try act_q.expectI8Tol(want_q, 1);
+        try case.finish();
     }
 
     // ── 5: LIN-02 Narrow NAX INT8 B256F (32x64x256 NSG=4, row-major [M, K/256] scales, M=24, N=192, K=1024) ──
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xF054_0D11 });
+        defer case.deinit();
+
         const pso_narrow = ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fusion_gen.nax_gemm_i8_narrow_b256f_bf16_metal_fn,
             .msl_source = fusion_gen.nax_gemm_i8_narrow_b256f_bf16_metal_msl,
@@ -548,54 +559,52 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
         try std.testing.expect(pso_narrow.max_tg_threads >= 128);
         try std.testing.expectEqual(qs.types.MathMode.mlx_safe, pso_narrow.math_mode);
 
-        const M: usize = 24; // decode verify batch M in 16..32, partial BM=32 tile
-        const N: usize = 192;
-        const K: usize = 1024;
-        const FG: usize = 256;
-        const NB: usize = K / FG;
+        const d = try case.dims(.{ .M = 24, .N = 192, .K = 1024, .FG = 256, .NB = 4 });
+        const M: usize = @intCast(d.M);
+        const N: usize = @intCast(d.N);
+        const K: usize = @intCast(d.K);
+        const FG: usize = @intCast(d.FG);
+        const NB: usize = @intCast(d.NB);
 
-        var bx_q = try qs.Buffer.alloc(ctx.dev, M * K);
-        defer bx_q.deinit();
-        var bw_q = try qs.Buffer.alloc(ctx.dev, N * K);
-        defer bw_q.deinit();
-        var bx_s = try qs.Buffer.alloc(ctx.dev, M * NB * 4);
-        defer bx_s.deinit();
-        var bw_s = try qs.Buffer.alloc(ctx.dev, N * NB * 4);
-        defer bw_s.deinit();
-        var by_out = try qs.Buffer.alloc(ctx.dev, M * N * 2);
-        defer by_out.deinit();
+        const x_q = try case.input("x_q", .int8, &.{ d.M, d.K }, .{ .layout = .packed_no_contract });
+        const w_q = try case.input("w_q", .int8, &.{ d.N, d.K }, .{ .layout = .packed_no_contract });
+        var s_rng = test_operands.Rng.init(0xF054_0D12);
+        const xs_host = try std.testing.allocator.alloc(f32, M * NB);
+        defer std.testing.allocator.free(xs_host);
+        for (xs_host) |*v| v.* = 0.002 + (s_rng.nextUnitF32() + 1.0) * 0.019;
+        const ws_host = try std.testing.allocator.alloc(f32, N * NB);
+        defer std.testing.allocator.free(ws_host);
+        for (ws_host) |*v| v.* = 0.002 + (s_rng.nextUnitF32() + 1.0) * 0.019;
 
-        const xq = bx_q.sliceAs(i8, M * K).?;
-        const wq = bw_q.sliceAs(i8, N * K).?;
-        const xs = bx_s.sliceAs(f32, M * NB).?;
-        const ws = bw_s.sliceAs(f32, N * NB).?;
-        for (xq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (wq) |*v| v.* = @intCast(@as(i32, @intFromFloat(randUniform(&st, -127.0, 127.0))));
-        for (xs) |*v| v.* = randUniform(&st, 0.002, 0.04);
-        for (ws) |*v| v.* = randUniform(&st, 0.002, 0.04);
-
-        const tx_q = try bx_q.asTensor(&.{ @intCast(M), @intCast(K) }, .int8);
-        const tw_q = try bw_q.asTensor(&.{ @intCast(N), @intCast(K) }, .int8);
-        const tx_s = try bx_s.asTensor(&.{ @intCast(M), @intCast(NB) }, .float32);
-        const tw_s = try bw_s.asTensor(&.{ @intCast(N), @intCast(NB) }, .float32);
-        const ty_out = try by_out.asTensor(&.{ @intCast(M), @intCast(N) }, .bfloat16);
+        const x_s = try case.input("x_s", .float32, &.{ d.M, d.NB }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = xs_host },
+        });
+        const w_s = try case.input("w_s", .float32, &.{ d.N, d.NB }, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_f32 = ws_host },
+        });
+        const y_out = try case.output("y_out", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
 
         const tt = qs.op_contract.mintTestTicket();
         const pn: g.NaxGemmI8NarrowB256fBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try enc.bindPipeline(tt, pso_narrow);
-        try enc.setTensorReadOnly(tx_q, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "x_q"));
-        try enc.setTensorReadOnly(tw_q, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "w_q"));
-        try enc.setTensorReadOnly(tx_s, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "x_s"));
-        try enc.setTensorReadOnly(tw_s, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "w_s"));
-        try enc.setTensor(ty_out, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "y_out"));
+        try enc.setTensorReadOnly(x_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "x_q"));
+        try enc.setTensorReadOnly(w_q.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "w_q"));
+        try enc.setTensorReadOnly(x_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "x_s"));
+        try enc.setTensorReadOnly(w_s.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "w_s"));
+        try enc.setTensor(y_out.tensor, fusionBufSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single, "y_out"));
         try enc.setValue(g.NaxGemmI8NarrowB256fBf16Params, &pn, fusionParamsSlot(g.graph_nax_gemm_i8_narrow_b256f_bf16.single));
         try enc.launchThreadgroups(tt, .{ @intCast((N + 63) / 64), @intCast((M + 31) / 32), 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        const got_n = by_out.sliceAs(u16, M * N).?;
+        const xq = try x_q.logical(i8);
+        const wq = try w_q.logical(i8);
+        const want_n = try std.testing.allocator.alloc(u16, M * N);
+        defer std.testing.allocator.free(want_n);
         for (0..M) |m| {
             for (0..N) |n| {
                 var acc: f32 = 0.0;
@@ -605,11 +614,13 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
                     for (0..FG) |kk| {
                         dot += @as(i32, xq[m * K + k0 + kk]) * @as(i32, wq[n * K + k0 + kk]);
                     }
-                    acc = @mulAdd(f32, @as(f32, @floatFromInt(dot)), xs[m * NB + blk] * ws[n * NB + blk], acc);
+                    acc = @mulAdd(f32, @as(f32, @floatFromInt(dot)), xs_host[m * NB + blk] * ws_host[n * NB + blk], acc);
                 }
-                try std.testing.expectEqual(qs.f32ToBf16(acc), got_n[m * N + n]);
+                want_n[m * N + n] = qs.f32ToBf16(acc);
             }
         }
+        try y_out.expectEqual(u16, want_n);
+        try case.finish();
     }
 
     // ── 6: LIN-03 W8A16 NAX GEMV/GEMM (16x64x256 NSG=4 CB=2 KS=2, bf16 x_rot x int8 w_q -> bf16, M=24, N=204 partial-32 tail, K=1024) ──
@@ -732,31 +743,6 @@ test "gpu: quickgroup-fusion NAX fused GEMMs (LIN-04 B256F, B/R, Split-K=2 + MOE
     }
 }
 
-fn splitmixSignRef(k: u64) f32 {
-    var z: u64 = k +% 0x9E3779B97F4A7C15;
-    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
-    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
-    z = z ^ (z >> 31);
-    return if ((z & 1) == 0) 1.0 else -1.0;
-}
-
-fn fwht256Ref(v: *[256]f32) void {
-    var step: usize = 1;
-    while (step < 256) : (step <<= 1) {
-        var i: usize = 0;
-        while (i < 256) : (i += step * 2) {
-            for (0..step) |j| {
-                const a = v[i + j];
-                const b = v[i + j + step];
-                v[i + j] = a + b;
-                v[i + j + step] = a - b;
-            }
-        }
-    }
-    const inv: f32 = @bitCast(@as(u32, 0x3D800000));
-    for (v) |*x| x.* *= inv;
-}
-
 test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI-01)" {
     const kg_fusion = @import("quickgroup_fusion");
     const g = kg_fusion.graphs;
@@ -765,68 +751,75 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    var st: u64 = 0xF052_1B00;
-
     // ── 1. DRF-04: SwiGLU on split gate/up BF16 ──
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xF052_1B01 });
+        defer case.deinit();
+
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fgen.drf04_swiglu_metal_fn,
             .msl_source = fgen.drf04_swiglu_metal_msl,
             .math_mode = fgen.drf04_swiglu_metal_math_mode,
         });
-        const b_tok: usize = 2;
-        const inter: usize = 6144;
+        const d = try case.dims(.{ .B = 3, .INTER = 6144 });
+        const b_tok: usize = @intCast(d.B);
+        const inter: usize = @intCast(d.INTER);
         const total = b_tok * inter;
-        var b_gu = try qs.Buffer.alloc(ctx.dev, b_tok * 2 * inter * 2);
-        defer b_gu.deinit();
-        var b_act = try qs.Buffer.alloc(ctx.dev, total * 2);
-        defer b_act.deinit();
-        const gu_s = b_gu.sliceAs(u16, b_tok * 2 * inter).?;
-        for (gu_s) |*x| x.* = qs.f32ToBf16(randUniform(&st, -4.0, 4.0));
+
+        var rng = test_operands.Rng.init(0xF052_1B02);
+        const gu_host = try std.testing.allocator.alloc(u16, b_tok * 2 * inter);
+        defer std.testing.allocator.free(gu_host);
+        for (gu_host) |*x| x.* = qs.f32ToBf16(rng.nextUnitF32() * 4.0);
+
+        const gu_op = try case.input("gu", .bfloat16, &.{@intCast(b_tok * 2 * inter)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = gu_host },
+        });
+        const act_op = try case.output("act", .bfloat16, &.{@intCast(total)}, .{ .layout = .packed_no_contract });
 
         const p: g.Drf04SwigluParams = .{ .total_elems = @intCast(total), .inter = @intCast(inter) };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
-        try enc.setTensorReadOnly(try b_gu.asTensor(&.{@intCast(b_tok * 2 * inter)}, .bfloat16), fusionBufSlot(g.graph_drf04_swiglu.single, "gu"));
-        try enc.setTensor(try b_act.asTensor(&.{@intCast(total)}, .bfloat16), fusionBufSlot(g.graph_drf04_swiglu.single, "act"));
+        try enc.setTensorReadOnly(gu_op.tensor, fusionBufSlot(g.graph_drf04_swiglu.single, "gu"));
+        try enc.setTensor(act_op.tensor, fusionBufSlot(g.graph_drf04_swiglu.single, "act"));
         try enc.setValue(g.Drf04SwigluParams, &p, fusionParamsSlot(g.graph_drf04_swiglu.single));
         try enc.dispatchThreadgroups(.{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        const got = b_act.sliceAs(u16, total).?;
+        const want = try std.testing.allocator.alloc(u16, total);
+        defer std.testing.allocator.free(want);
         for (0..b_tok) |t| {
             for (0..inter) |c_i| {
-                const gv = qs.bf16ToF32(gu_s[t * 2 * inter + c_i]);
-                const uv = qs.bf16ToF32(gu_s[t * 2 * inter + inter + c_i]);
-                const ref = (gv / (1.0 + @exp(-gv))) * uv;
-                const got_f = qs.bf16ToF32(got[t * inter + c_i]);
-                try std.testing.expect(@abs(got_f - ref) <= @max(1e-2, 2e-2 * @abs(ref)));
+                const gv = qs.bf16ToF32(gu_host[t * 2 * inter + c_i]);
+                const uv = qs.bf16ToF32(gu_host[t * 2 * inter + inter + c_i]);
+                want[t * inter + c_i] = qs.f32ToBf16((gv / (1.0 + @exp(-gv))) * uv);
             }
         }
+        try act_op.expectUlp(u16, want, 1);
+        try case.finish();
     }
 
     // ── 2. EPI-01: attnGateMulRot (Fwht256Core + TransposedAttnGateLoader -> SplitmixSignHook + StoreBf16RowElem) ──
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xF052_1B11 });
+        defer case.deinit();
+
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fgen.epi01_attn_gate_mul_rot_metal_fn,
             .msl_source = fgen.epi01_attn_gate_mul_rot_metal_msl,
             .math_mode = fgen.epi01_attn_gate_mul_rot_metal_math_mode,
         });
-        const h_count: usize = 4;
-        const m_rows: usize = 4;
+        // Distinct m_rows != h_count catches k_idx/group_idx dim swaps in Fwht256Core (P110).
+        const d = try case.dims(.{ .m_rows = 3, .h_count = 5, .D = 256 });
+        const m_rows: usize = @intCast(d.m_rows);
+        const h_count: usize = @intCast(d.h_count);
         const q_stride: usize = h_count * 512 + 128;
-        var b_attn = try qs.Buffer.alloc(ctx.dev, h_count * m_rows * 256 * 2);
-        defer b_attn.deinit();
-        var b_qp = try qs.Buffer.alloc(ctx.dev, m_rows * q_stride * 2);
-        defer b_qp.deinit();
-        var b_out = try qs.Buffer.alloc(ctx.dev, m_rows * h_count * 256 * 2);
-        defer b_out.deinit();
-        const attn_s = b_attn.sliceAs(u16, h_count * m_rows * 256).?;
-        const qp_s = b_qp.sliceAs(u16, m_rows * q_stride).?;
-        for (attn_s) |*x| x.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
-        for (qp_s) |*x| x.* = qs.f32ToBf16(randUniform(&st, -3.0, 3.0));
+
+        const attn_op = try case.input("attn_out", .bfloat16, &.{@intCast(h_count * m_rows * 256)}, .{ .layout = .packed_no_contract });
+        const qp_op = try case.input("q_proj", .bfloat16, &.{@intCast(m_rows * q_stride)}, .{ .layout = .packed_no_contract });
+        const out_op = try case.output("x_rot", .bfloat16, &.{@intCast(m_rows * h_count * 256)}, .{ .layout = .packed_no_contract });
 
         const p: g.Epi01AttnGateMulRotParams = .{
             .m_rows = @intCast(m_rows),
@@ -836,104 +829,127 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
-        try enc.setTensorReadOnly(try b_attn.asTensor(&.{@intCast(attn_s.len)}, .bfloat16), fusionBufSlot(g.graph_epi01_attn_gate_mul_rot.single, "attn_out"));
-        try enc.setTensorReadOnly(try b_qp.asTensor(&.{@intCast(qp_s.len)}, .bfloat16), fusionBufSlot(g.graph_epi01_attn_gate_mul_rot.single, "q_proj"));
-        try enc.setTensor(try b_out.asTensor(&.{@intCast(m_rows * h_count * 256)}, .bfloat16), fusionBufSlot(g.graph_epi01_attn_gate_mul_rot.single, "x_rot"));
+        try enc.setTensorReadOnly(attn_op.tensor, fusionBufSlot(g.graph_epi01_attn_gate_mul_rot.single, "attn_out"));
+        try enc.setTensorReadOnly(qp_op.tensor, fusionBufSlot(g.graph_epi01_attn_gate_mul_rot.single, "q_proj"));
+        try enc.setTensor(out_op.tensor, fusionBufSlot(g.graph_epi01_attn_gate_mul_rot.single, "x_rot"));
         try enc.setValue(g.Epi01AttnGateMulRotParams, &p, fusionParamsSlot(g.graph_epi01_attn_gate_mul_rot.single));
         try enc.dispatchThreadgroups(.{ @intCast(h_count), @intCast(m_rows), 1 }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        const got = b_out.sliceAs(u16, m_rows * h_count * 256).?;
+        const attn_s = try attn_op.logical(u16);
+        const qp_s = try qp_op.logical(u16);
+        const want = try std.testing.allocator.alloc(u16, m_rows * h_count * 256);
+        defer std.testing.allocator.free(want);
+        const floors = try std.testing.allocator.alloc(f32, m_rows * h_count * 256);
+        defer std.testing.allocator.free(floors);
+        const fwht_factor: f64 = (@as(f64, test_operands.fp32Gamma(8)) + 16.0 * test_operands.FP32_U) / 16.0;
         for (0..m_rows) |m| {
             for (0..h_count) |h| {
                 var blk: [256]f32 = undefined;
+                var sum_abs: f64 = 0.0;
                 for (0..256) |k| {
                     const a = qs.bf16ToF32(attn_s[(h * m_rows + m) * 256 + k]);
                     const gv = qs.bf16ToF32(qp_s[m * q_stride + h * 512 + 256 + k]);
                     const sig = 1.0 / (1.0 + @exp(-gv));
-                    blk[k] = a * sig * splitmixSignRef(@intCast(h * 256 + k));
+                    blk[k] = a * sig * g.splitmix64Sign(@intCast(h * 256 + k));
+                    sum_abs += @abs(@as(f64, blk[k]));
                 }
                 fwht256Ref(&blk);
+                const blk_floor: f32 = @floatCast(fwht_factor * sum_abs);
                 for (0..256) |k| {
-                    const got_f = qs.bf16ToF32(got[m * h_count * 256 + h * 256 + k]);
-                    try std.testing.expect(@abs(got_f - blk[k]) <= @max(2e-2, 2e-2 * @abs(blk[k])));
+                    want[m * h_count * 256 + h * 256 + k] = qs.f32ToBf16(blk[k]);
+                    floors[m * h_count * 256 + h * 256 + k] = blk_floor;
                 }
             }
         }
+        try out_op.expectBf16Floors(want, floors, test_operands.BF16_1ULP_REL);
+        try case.finish();
     }
 
     // ── 3. ATT-04: RowQuantCore (out=f32, scales) + StoreQuantI8 (out=i8, q_out) ──
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xF052_1B21 });
+        defer case.deinit();
+
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fgen.att04_row_quant_i8_metal_fn,
             .msl_source = fgen.att04_row_quant_i8_metal_msl,
             .math_mode = fgen.att04_row_quant_i8_metal_math_mode,
         });
-        const num_rows: usize = 32;
-        var b_x = try qs.Buffer.alloc(ctx.dev, num_rows * 128 * 2);
-        defer b_x.deinit();
-        var b_q = try qs.Buffer.alloc(ctx.dev, num_rows * 128);
-        defer b_q.deinit();
-        var b_sc = try qs.Buffer.alloc(ctx.dev, num_rows * 4);
-        defer b_sc.deinit();
-        const x_s = b_x.sliceAs(u16, num_rows * 128).?;
-        for (x_s) |*x| x.* = qs.f32ToBf16(randUniform(&st, -10.0, 10.0));
+        // Non-multiple of 4 TG rows exercises row-tail predication; include an all-zero row for eps floor.
+        const d = try case.dims(.{ .num_rows = 29, .D = 128 });
+        const num_rows: usize = @intCast(d.num_rows);
+        var rng = test_operands.Rng.init(0xF052_1B22);
+        const x_host = try std.testing.allocator.alloc(u16, num_rows * 128);
+        defer std.testing.allocator.free(x_host);
+        for (0..num_rows) |r| {
+            for (0..128) |c_i| {
+                x_host[r * 128 + c_i] = if (r == num_rows - 1) 0x0000 else qs.f32ToBf16(rng.nextUnitF32() * 10.0);
+            }
+        }
+
+        const x_op = try case.input("x_in", .bfloat16, &.{@intCast(num_rows * 128)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = x_host },
+        });
+        const sc_op = try case.output("scales", .float32, &.{d.num_rows}, .{ .layout = .packed_no_contract });
+        const q_op = try case.output("q_out", .int8, &.{@intCast(num_rows * 128)}, .{ .layout = .packed_no_contract });
 
         const eps: f32 = 1e-20;
         const p: g.Att04RowQuantI8Params = .{ .num_rows = @intCast(num_rows), .use_divide = 1, .eps = eps };
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         enc.setPipeline(pso);
-        try enc.setTensor(try b_sc.asTensor(&.{@intCast(num_rows)}, .float32), fusionBufSlot(g.graph_att04_row_quant_i8.single, "scales"));
-        try enc.setTensorReadOnly(try b_x.asTensor(&.{@intCast(x_s.len)}, .bfloat16), fusionBufSlot(g.graph_att04_row_quant_i8.single, "x_in"));
-        try enc.setTensor(try b_q.asTensor(&.{@intCast(num_rows * 128)}, .int8), fusionBufSlot(g.graph_att04_row_quant_i8.single, "q_out"));
+        try enc.setTensor(sc_op.tensor, fusionBufSlot(g.graph_att04_row_quant_i8.single, "scales"));
+        try enc.setTensorReadOnly(x_op.tensor, fusionBufSlot(g.graph_att04_row_quant_i8.single, "x_in"));
+        try enc.setTensor(q_op.tensor, fusionBufSlot(g.graph_att04_row_quant_i8.single, "q_out"));
         try enc.setValue(g.Att04RowQuantI8Params, &p, fusionParamsSlot(g.graph_att04_row_quant_i8.single));
         try enc.dispatchThreadgroups(.{ @intCast((num_rows + 3) / 4), 1, 1 }, .{ 128, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        const got_q = b_q.sliceAs(i8, num_rows * 128).?;
-        const got_sc = b_sc.sliceAs(f32, num_rows).?;
+        const want_sc = try std.testing.allocator.alloc(f32, num_rows);
+        defer std.testing.allocator.free(want_sc);
+        const want_q = try std.testing.allocator.alloc(i8, num_rows * 128);
+        defer std.testing.allocator.free(want_q);
         for (0..num_rows) |r| {
             var amax: f32 = 0.0;
-            for (0..128) |c_i| amax = @max(amax, @abs(qs.bf16ToF32(x_s[r * 128 + c_i])));
+            for (0..128) |c_i| amax = @max(amax, @abs(qs.bf16ToF32(x_host[r * 128 + c_i])));
             const sc = @max(amax, eps) / 127.0;
-            try std.testing.expectEqual(@as(u32, @bitCast(sc)), @as(u32, @bitCast(got_sc[r])));
+            want_sc[r] = sc;
             for (0..128) |c_i| {
-                const v = qs.bf16ToF32(x_s[r * 128 + c_i]) / sc;
-                const rq = std.math.clamp(@as(i32, @intFromFloat(@round(v))), -127, 127);
-                try std.testing.expect(@abs(@as(i32, got_q[r * 128 + c_i]) - rq) <= 1);
+                want_q[r * 128 + c_i] = rneClampI8(qs.bf16ToF32(x_host[r * 128 + c_i]) / sc);
             }
         }
+        try sc_op.expectEqual(f32, want_sc);
+        try q_op.expectI8Tol(want_q, 1);
+        try case.finish();
     }
 
     // ── 4. ATT-02: IdxQNormRopeCore (posarr + offset modes, partial RoPE=64, intermediate bf16 round) ──
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xF052_1B31 });
+        defer case.deinit();
+
         const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fgen.att02_idx_q_norm_rope_metal_fn,
             .msl_source = fgen.att02_idx_q_norm_rope_metal_msl,
             .math_mode = fgen.att02_idx_q_norm_rope_metal_math_mode,
         });
-        const n_q: usize = 8;
-        const qk_stride: usize = 1024;
-        var b_qk = try qs.Buffer.alloc(ctx.dev, n_q * qk_stride * 2);
-        defer b_qk.deinit();
-        var b_qn = try qs.Buffer.alloc(ctx.dev, 128 * 2);
-        defer b_qn.deinit();
-        var b_pos = try qs.Buffer.alloc(ctx.dev, n_q * 4);
-        defer b_pos.deinit();
-        var b_out = try qs.Buffer.alloc(ctx.dev, 4 * n_q * 128 * 2);
-        defer b_out.deinit();
-        const qk_s = b_qk.sliceAs(u16, n_q * qk_stride).?;
-        const qn_s = b_qn.sliceAs(u16, 128).?;
-        const pos_s = b_pos.sliceAs(i32, n_q).?;
-        for (qk_s) |*x| x.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
-        for (qn_s) |*x| x.* = qs.f32ToBf16(randUniform(&st, 0.5, 1.5));
-        for (pos_s, 0..) |*x, i| x.* = @intCast(100 + i * 3);
+        const d = try case.dims(.{ .n_q = 7, .H = 4, .D = 128, .qk_stride = 1024 });
+        const n_q: usize = @intCast(d.n_q);
+        const qk_stride: usize = @intCast(d.qk_stride);
+
+        const qk_op = try case.input("qk_in", .bfloat16, &.{@intCast(n_q * qk_stride)}, .{ .layout = .packed_no_contract });
+        const qn_op = try case.input("q_norm", .bfloat16, &.{d.D}, .{ .layout = .packed_no_contract });
+        const pos_op = try case.indices("pos_arr", &.{d.n_q}, .{ .lo = 10, .hi = 500, .layout = .packed_no_contract });
+        const out_pos = try case.output("idx_q_out_pos", .bfloat16, &.{@intCast(4 * n_q * 128)}, .{ .layout = .packed_no_contract });
+        const out_off = try case.output("idx_q_out_off", .bfloat16, &.{@intCast(4 * n_q * 128)}, .{ .layout = .packed_no_contract });
 
         const eps: f32 = 1e-6;
         const theta: f32 = 10_000_000.0;
+        const rope_off: usize = @intCast(try case.offset("rope_off", 257, 512));
         const p: g.Att02IdxQNormRopeParams = .{
             .n_q = @intCast(n_q),
             .rope_dims = 64,
@@ -943,99 +959,105 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
             .eps = eps,
             .qk_stride = @intCast(qk_stride),
         };
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        enc.setPipeline(pso);
-        try enc.setTensorReadOnly(try b_qn.asTensor(&.{128}, .bfloat16), fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "q_norm"));
-        try enc.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(n_q)}, .int32), fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "pos_arr"));
-        try enc.setTensorReadOnly(try b_qk.asTensor(&.{@intCast(qk_s.len)}, .bfloat16), fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "qk_in"));
-        try enc.setTensor(try b_out.asTensor(&.{@intCast(4 * n_q * 128)}, .bfloat16), fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "idx_q_out"));
-        try enc.setValue(g.Att02IdxQNormRopeParams, &p, fusionParamsSlot(g.graph_att02_idx_q_norm_rope.single));
-        try enc.dispatchThreadgroups(.{ @intCast(n_q), 1, 1 }, .{ 128, 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        const got = b_out.sliceAs(u16, 4 * n_q * 128).?;
-        for (0..n_q) |r| {
-            for (0..4) |h| {
-                var vals: [128]f32 = undefined;
-                var ss: f32 = 0.0;
-                for (0..128) |d| {
-                    vals[d] = qs.bf16ToF32(qk_s[r * qk_stride + h * 128 + d]);
-                    ss += vals[d] * vals[d];
-                }
-                const inv_rms = 1.0 / @sqrt(ss * (1.0 / 128.0) + eps);
-                for (0..128) |d| {
-                    vals[d] = qs.bf16ToF32(qs.f32ToBf16((vals[d] * inv_rms) * qs.bf16ToF32(qn_s[d])));
-                }
-                for (0..32) |lane| {
-                    const inv_freq = std.math.exp2((-@as(f32, @floatFromInt(2 * lane)) / 64.0) * @log2(theta));
-                    const ang = @as(f32, @floatFromInt(pos_s[r])) * inv_freq;
-                    const cs = @cos(ang);
-                    const sn = @sin(ang);
-                    const r0 = vals[lane] * cs - vals[lane + 32] * sn;
-                    const r1 = vals[lane] * sn + vals[lane + 32] * cs;
-                    vals[lane] = r0;
-                    vals[lane + 32] = r1;
-                }
-                for (0..128) |d| {
-                    const got_f = qs.bf16ToF32(got[(h * n_q + r) * 128 + d]);
-                    try std.testing.expect(@abs(got_f - vals[d]) <= @max(2e-2, 2e-2 * @abs(vals[d])));
-                }
-            }
-        }
-        // Also verify ATT-02 offset mode (`use_offset = 1`, `offset = 256`).
         const p_off: g.Att02IdxQNormRopeParams = .{
             .n_q = @intCast(n_q),
             .rope_dims = 64,
             .use_offset = 1,
-            .offset = 256,
+            .offset = @intCast(rope_off),
             .rope_theta = theta,
             .eps = eps,
             .qk_stride = @intCast(qk_stride),
         };
-        var cb_off = try ctx.beginCommandBuffer(true);
-        var enc_off = try cb_off.beginCompute();
-        enc_off.setPipeline(pso);
-        try enc_off.setTensorReadOnly(try b_qn.asTensor(&.{128}, .bfloat16), fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "q_norm"));
-        try enc_off.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(n_q)}, .int32), fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "pos_arr"));
-        try enc_off.setTensorReadOnly(try b_qk.asTensor(&.{@intCast(qk_s.len)}, .bfloat16), fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "qk_in"));
-        try enc_off.setTensor(try b_out.asTensor(&.{@intCast(4 * n_q * 128)}, .bfloat16), fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "idx_q_out"));
-        try enc_off.setValue(g.Att02IdxQNormRopeParams, &p_off, fusionParamsSlot(g.graph_att02_idx_q_norm_rope.single));
-        try enc_off.dispatchThreadgroups(.{ @intCast(n_q), 1, 1 }, .{ 128, 1, 1 });
-        enc_off.end();
-        _ = try cb_off.commitAndWait();
-        const got_off = b_out.sliceAs(u16, 4 * n_q * 128).?;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setTensorReadOnly(qn_op.tensor, fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "q_norm"));
+        try enc.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "pos_arr"));
+        try enc.setTensorReadOnly(qk_op.tensor, fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "qk_in"));
+        try enc.setTensor(out_pos.tensor, fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "idx_q_out"));
+        try enc.setValue(g.Att02IdxQNormRopeParams, &p, fusionParamsSlot(g.graph_att02_idx_q_norm_rope.single));
+        try enc.dispatchThreadgroups(.{ @intCast(n_q), 1, 1 }, .{ 128, 1, 1 });
+
+        try enc.setTensor(out_off.tensor, fusionBufSlot(g.graph_att02_idx_q_norm_rope.single, "idx_q_out"));
+        try enc.setValue(g.Att02IdxQNormRopeParams, &p_off, fusionParamsSlot(g.graph_att02_idx_q_norm_rope.single));
+        try enc.dispatchThreadgroups(.{ @intCast(n_q), 1, 1 }, .{ 128, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const qk_s = try qk_op.logical(u16);
+        const qn_s = try qn_op.logical(u16);
+        const pos_s = try pos_op.logical(i32);
+
+        const want_pos = try std.testing.allocator.alloc(u16, 4 * n_q * 128);
+        defer std.testing.allocator.free(want_pos);
+        const floors_pos = try std.testing.allocator.alloc(f32, 4 * n_q * 128);
+        defer std.testing.allocator.free(floors_pos);
+        const want_off = try std.testing.allocator.alloc(u16, 4 * n_q * 128);
+        defer std.testing.allocator.free(want_off);
+        const floors_off = try std.testing.allocator.alloc(f32, 4 * n_q * 128);
+        defer std.testing.allocator.free(floors_off);
+
         for (0..n_q) |r| {
             for (0..4) |h| {
-                var vals: [128]f32 = undefined;
+                var vals_base: [128]f32 = undefined;
+                var inter_err: [128]f64 = undefined;
                 var ss: f32 = 0.0;
-                for (0..128) |d| {
-                    vals[d] = qs.bf16ToF32(qk_s[r * qk_stride + h * 128 + d]);
-                    ss += vals[d] * vals[d];
+                for (0..128) |di| {
+                    vals_base[di] = qs.bf16ToF32(qk_s[r * qk_stride + h * 128 + di]);
+                    ss += vals_base[di] * vals_base[di];
                 }
                 const inv_rms = 1.0 / @sqrt(ss * (1.0 / 128.0) + eps);
-                for (0..128) |d| vals[d] = qs.bf16ToF32(qs.f32ToBf16((vals[d] * inv_rms) * qs.bf16ToF32(qn_s[d])));
-                for (0..32) |lane| {
-                    const inv_freq = std.math.exp2((-@as(f32, @floatFromInt(2 * lane)) / 64.0) * @log2(theta));
-                    const ang = @as(f32, @floatFromInt(256 + r)) * inv_freq;
-                    const cs = @cos(ang);
-                    const sn = @sin(ang);
-                    const r0 = vals[lane] * cs - vals[lane + 32] * sn;
-                    const r1 = vals[lane] * sn + vals[lane + 32] * cs;
-                    vals[lane] = r0;
-                    vals[lane + 32] = r1;
+                for (0..128) |di| {
+                    const pre_bf = (vals_base[di] * inv_rms) * qs.bf16ToF32(qn_s[di]);
+                    const norm_e: f64 = test_operands.rmsNormFloor(128, pre_bf);
+                    inter_err[di] = bf16MidpointSlack(pre_bf, norm_e);
+                    vals_base[di] = qs.bf16ToF32(qs.f32ToBf16(pre_bf));
                 }
-                for (0..128) |d| {
-                    const got_f = qs.bf16ToF32(got_off[(h * n_q + r) * 128 + d]);
-                    try std.testing.expect(@abs(got_f - vals[d]) <= @max(2e-2, 2e-2 * @abs(vals[d])));
+
+                for (0..2) |mode_idx| {
+                    var vals = vals_base;
+                    var row_floors: [128]f32 = undefined;
+                    for (0..128) |di| row_floors[di] = @floatCast(inter_err[di]);
+                    const pos_f: f32 = if (mode_idx == 0)
+                        @floatFromInt(pos_s[r])
+                    else
+                        @floatFromInt(rope_off + r);
+                    for (0..32) |lane| {
+                        const inv_freq = std.math.exp2((-@as(f32, @floatFromInt(2 * lane)) / 64.0) * @log2(theta));
+                        const ang = pos_f * inv_freq;
+                        const cs = @cos(ang);
+                        const sn = @sin(ang);
+                        const v0 = vals[lane];
+                        const v1 = vals[lane + 32];
+                        vals[lane] = v0 * cs - v1 * sn;
+                        vals[lane + 32] = v0 * sn + v1 * cs;
+                        const e0 = inter_err[lane] * @abs(@as(f64, cs)) + inter_err[lane + 32] * @abs(@as(f64, sn)) +
+                            @as(f64, test_operands.ropePairFloor(v0, v1, @abs(@as(f64, ang))));
+                        const e1 = inter_err[lane] * @abs(@as(f64, sn)) + inter_err[lane + 32] * @abs(@as(f64, cs)) +
+                            @as(f64, test_operands.ropePairFloor(v1, v0, @abs(@as(f64, ang))));
+                        row_floors[lane] = @floatCast(e0);
+                        row_floors[lane + 32] = @floatCast(e1);
+                    }
+                    const dst_w = if (mode_idx == 0) want_pos else want_off;
+                    const dst_f = if (mode_idx == 0) floors_pos else floors_off;
+                    for (0..128) |di| {
+                        dst_w[(h * n_q + r) * 128 + di] = qs.f32ToBf16(vals[di]);
+                        dst_f[(h * n_q + r) * 128 + di] = row_floors[di];
+                    }
                 }
             }
         }
+        try out_pos.expectBf16Floors(want_pos, floors_pos, test_operands.BF16_1ULP_REL);
+        try out_off.expectBf16Floors(want_off, floors_off, test_operands.BF16_1ULP_REL);
+        try case.finish();
     }
 
-    // ── 5 & 6. DRF-05 (QKV split batch) & DRF-06 (KV split, unified, ring) ──
+    // ── 5 & 6. DRF-05 (QKV split batch) & DRF-06 (KV split, unified, ring + OOB guards) ──
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xF052_1B41 });
+        defer case.deinit();
+
         const pso_qkv = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fgen.drf05_qkv_norm_rope_metal_fn,
             .msl_source = fgen.drf05_qkv_norm_rope_metal_msl,
@@ -1057,36 +1079,44 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
             .math_mode = fgen.drf06_kv_norm_rope_ring_metal_math_mode,
         });
 
-        const batch: usize = 2;
-        const seq_len: usize = 4;
-        const hq: usize = 16;
-        const hkv: usize = 2;
-        const d_dim: usize = 128;
+        const d = try case.dims(.{ .B = 3, .seq_len = 4, .hq = 16, .hkv = 2, .D = 128, .ring_cap = 11 });
+        const batch: usize = @intCast(d.B);
+        const seq_len: usize = @intCast(d.seq_len);
+        const hq: usize = @intCast(d.hq);
+        const hkv: usize = @intCast(d.hkv);
+        const d_dim: usize = @intCast(d.D);
+        const ring_cap: usize = @intCast(d.ring_cap);
         const nh = hq + 2 * hkv;
-        var b_in = try qs.Buffer.alloc(ctx.dev, batch * seq_len * nh * d_dim * 2);
-        defer b_in.deinit();
-        var b_qn = try qs.Buffer.alloc(ctx.dev, d_dim * 2);
-        defer b_qn.deinit();
-        var b_kn = try qs.Buffer.alloc(ctx.dev, d_dim * 2);
-        defer b_kn.deinit();
-        var b_pos = try qs.Buffer.alloc(ctx.dev, seq_len * 4);
-        defer b_pos.deinit();
-        var b_qo = try qs.Buffer.alloc(ctx.dev, batch * hq * seq_len * d_dim * 2);
-        defer b_qo.deinit();
-        var b_ko = try qs.Buffer.alloc(ctx.dev, batch * hkv * seq_len * d_dim * 2);
-        defer b_ko.deinit();
-        var b_vo = try qs.Buffer.alloc(ctx.dev, batch * hkv * seq_len * d_dim * 2);
-        defer b_vo.deinit();
+        const ring_head_wrap: usize = 9; // wraps 9, 10, 0, 1 mod 11
 
-        const in_s = b_in.sliceAs(u16, batch * seq_len * nh * d_dim).?;
-        const qn_s = b_qn.sliceAs(u16, d_dim).?;
-        const kn_s = b_kn.sliceAs(u16, d_dim).?;
-        const pos_s = b_pos.sliceAs(i32, seq_len).?;
-        for (in_s) |*x| x.* = qs.f32ToBf16(randUniform(&st, -2.0, 2.0));
-        for (qn_s) |*x| x.* = qs.f32ToBf16(randUniform(&st, 0.5, 1.5));
-        for (kn_s) |*x| x.* = qs.f32ToBf16(randUniform(&st, 0.5, 1.5));
-        for (pos_s, 0..) |*x, i| x.* = @intCast(10 + i * 5);
+        const in_op = try case.input("packed_in", .bfloat16, &.{@intCast(batch * seq_len * nh * d_dim)}, .{ .layout = .packed_no_contract });
+        const kv_in_op = try case.input("kv_packed_in", .bfloat16, &.{@intCast(seq_len * 2 * hkv * d_dim)}, .{ .layout = .packed_no_contract });
+        const qn_op = try case.input("q_norm", .bfloat16, &.{d.D}, .{ .layout = .packed_no_contract });
+        const kn_op = try case.input("k_norm", .bfloat16, &.{d.D}, .{ .layout = .packed_no_contract });
+        const pos_op = try case.indices("pos_arr", &.{d.seq_len}, .{ .lo = 10, .hi = 200, .layout = .packed_no_contract });
 
+        const qo_op = try case.output("q_out", .bfloat16, &.{@intCast(batch * hq * seq_len * d_dim)}, .{ .layout = .packed_no_contract });
+        const ko_op = try case.output("k_out", .bfloat16, &.{@intCast(batch * hkv * seq_len * d_dim)}, .{ .layout = .packed_no_contract });
+        const vo_op = try case.output("v_out", .bfloat16, &.{@intCast(batch * hkv * seq_len * d_dim)}, .{ .layout = .packed_no_contract });
+
+        const kvs_k_op = try case.output("kvs_k", .bfloat16, &.{@intCast(hkv * seq_len * d_dim)}, .{ .layout = .packed_no_contract });
+        const kvs_v_op = try case.output("kvs_v", .bfloat16, &.{@intCast(hkv * seq_len * d_dim)}, .{ .layout = .packed_no_contract });
+        const kvu_op = try case.output("kv_unified", .bfloat16, &.{@intCast(2 * hkv * seq_len * d_dim)}, .{ .layout = .packed_no_contract });
+        const ring_elems: usize = 2 * hkv * ring_cap * d_dim;
+        const beef_init = try std.testing.allocator.alloc(u16, ring_elems);
+        defer std.testing.allocator.free(beef_init);
+        @memset(beef_init, 0xBEEF);
+        const kvr_op = try case.inout("kv_ring", .bfloat16, &.{@intCast(ring_elems)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = beef_init },
+        });
+        const rmeta_wrap = [_]i32{ @intCast(ring_head_wrap), @intCast(seq_len), @intCast(ring_cap) };
+        const rmeta_op = try case.input("ring_meta", .int32, &.{3}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i32 = &rmeta_wrap },
+        });
+
+        const log_theta = @log(@as(f32, 1_000_000.0));
         const p5: g.Drf05QkvNormRopeParams = .{
             .hq = @intCast(hq),
             .hkv = @intCast(hkv),
@@ -1095,38 +1125,8 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
             .pos_is_array = 0,
             .trad = 0,
             .eps = 1e-6,
-            .log_theta = @log(@as(f32, 1_000_000.0)),
+            .log_theta = log_theta,
         };
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        enc.setPipeline(pso_qkv);
-        try enc.setTensorReadOnly(try b_qn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "q_norm"));
-        try enc.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "k_norm"));
-        try enc.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "pos_arr"));
-        try enc.setTensorReadOnly(try b_in.asTensor(&.{@intCast(in_s.len)}, .bfloat16), fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "packed_in"));
-        try enc.setTensor(try b_qo.asTensor(&.{@intCast(batch * hq * seq_len * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "q_out"));
-        try enc.setTensor(try b_ko.asTensor(&.{@intCast(batch * hkv * seq_len * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "k_out"));
-        try enc.setTensor(try b_vo.asTensor(&.{@intCast(batch * hkv * seq_len * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "v_out"));
-        try enc.setValue(g.Drf05QkvNormRopeParams, &p5, fusionParamsSlot(g.graph_drf05_qkv_norm_rope.single));
-        try enc.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(batch * nh) }, .{ 32, 1, 1 });
-
-        // DRF-06 split + unified + ring (wrapping at ring_cap = 8 with ring_head = 6, seq_len = 4).
-        const ring_cap: usize = 8;
-        var b_kvs_k = try qs.Buffer.alloc(ctx.dev, hkv * seq_len * d_dim * 2);
-        defer b_kvs_k.deinit();
-        var b_kvs_v = try qs.Buffer.alloc(ctx.dev, hkv * seq_len * d_dim * 2);
-        defer b_kvs_v.deinit();
-        var b_kvu = try qs.Buffer.alloc(ctx.dev, 2 * hkv * seq_len * d_dim * 2);
-        defer b_kvu.deinit();
-        var b_kvr = try qs.Buffer.alloc(ctx.dev, 2 * hkv * ring_cap * d_dim * 2);
-        defer b_kvr.deinit();
-        var b_rmeta = try qs.Buffer.alloc(ctx.dev, 3 * 4);
-        defer b_rmeta.deinit();
-        const rmeta_s = b_rmeta.sliceAs(i32, 3).?;
-        rmeta_s[0] = 6; // ring_head
-        rmeta_s[1] = @intCast(seq_len);
-        rmeta_s[2] = @intCast(ring_cap);
-
         const p6: g.Drf06KvNormRopeUnifiedParams = .{
             .hq = 0,
             .hkv = @intCast(hkv),
@@ -1135,212 +1135,296 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
             .pos_is_array = 1,
             .trad = 0,
             .eps = 1e-6,
-            .log_theta = @log(@as(f32, 1_000_000.0)),
+            .log_theta = log_theta,
         };
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso_qkv);
+        try enc.setTensorReadOnly(qn_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "q_norm"));
+        try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "k_norm"));
+        try enc.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "pos_arr"));
+        try enc.setTensorReadOnly(in_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "packed_in"));
+        try enc.setTensor(qo_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "q_out"));
+        try enc.setTensor(ko_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "k_out"));
+        try enc.setTensor(vo_op.tensor, fusionBufSlot(g.graph_drf05_qkv_norm_rope.single, "v_out"));
+        try enc.setValue(g.Drf05QkvNormRopeParams, &p5, fusionParamsSlot(g.graph_drf05_qkv_norm_rope.single));
+        try enc.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(batch * nh) }, .{ 32, 1, 1 });
+
         enc.setPipeline(pso_kv_s);
-        try enc.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "q_norm"));
-        try enc.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "k_norm"));
-        try enc.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "pos_arr"));
-        try enc.setTensorReadOnly(try b_in.asTensor(&.{@intCast(seq_len * 2 * hkv * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "packed_in"));
-        try enc.setTensor(try b_kvs_k.asTensor(&.{@intCast(hkv * seq_len * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "k_out"));
-        try enc.setTensor(try b_kvs_v.asTensor(&.{@intCast(hkv * seq_len * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "v_out"));
+        try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "q_norm"));
+        try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "k_norm"));
+        try enc.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "pos_arr"));
+        try enc.setTensorReadOnly(kv_in_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "packed_in"));
+        try enc.setTensor(kvs_k_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "k_out"));
+        try enc.setTensor(kvs_v_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_split.single, "v_out"));
         try enc.setValue(g.Drf06KvNormRopeSplitParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_split.single));
         try enc.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
 
         enc.setPipeline(pso_kv_u);
-        try enc.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "q_norm"));
-        try enc.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "k_norm"));
-        try enc.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "pos_arr"));
-        try enc.setTensorReadOnly(try b_in.asTensor(&.{@intCast(seq_len * 2 * hkv * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "packed_in"));
-        try enc.setTensor(try b_kvu.asTensor(&.{@intCast(2 * hkv * seq_len * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "kv_out"));
+        try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "q_norm"));
+        try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "k_norm"));
+        try enc.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "pos_arr"));
+        try enc.setTensorReadOnly(kv_in_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "packed_in"));
+        try enc.setTensor(kvu_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_unified.single, "kv_out"));
         try enc.setValue(g.Drf06KvNormRopeUnifiedParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_unified.single));
         try enc.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
 
         enc.setPipeline(pso_kv_r);
-        try enc.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
-        try enc.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
-        try enc.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
-        try enc.setTensorReadOnly(try b_in.asTensor(&.{@intCast(seq_len * 2 * hkv * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "packed_in"));
-        try enc.setTensorReadOnly(try b_rmeta.asTensor(&.{3}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
-        try enc.setTensor(try b_kvr.asTensor(&.{@intCast(2 * hkv * ring_cap * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
+        try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
+        try enc.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
+        try enc.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
+        try enc.setTensorReadOnly(kv_in_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "packed_in"));
+        try enc.setTensorReadOnly(rmeta_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
+        try enc.setTensor(kvr_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
         try enc.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
         try enc.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
         enc.end();
         _ = try cb.commitAndWait();
 
-        // V pass-through in DRF-05 must be 0-ULP bit-identical!
-        const got_v = b_vo.sliceAs(u16, batch * hkv * seq_len * d_dim).?;
+        const in_s = try in_op.logical(u16);
+        const kv_in_s = try kv_in_op.logical(u16);
+        const qn_s = try qn_op.logical(u16);
+        const kn_s = try kn_op.logical(u16);
+        const pos_s = try pos_op.logical(i32);
+
+        // V pass-through in DRF-05 must be 0-ULP bit-identical.
+        const want_v = try std.testing.allocator.alloc(u16, batch * hkv * seq_len * d_dim);
+        defer std.testing.allocator.free(want_v);
         for (0..batch) |bi| {
             for (0..hkv) |vh| {
                 for (0..seq_len) |t| {
-                    for (0..d_dim) |d| {
-                        const src_off = ((bi * seq_len + t) * nh + (hq + hkv + vh)) * d_dim + d;
-                        const dst_off = ((bi * hkv + vh) * seq_len + t) * d_dim + d;
-                        try std.testing.expectEqual(in_s[src_off], got_v[dst_off]);
+                    for (0..d_dim) |di| {
+                        const src_off = ((bi * seq_len + t) * nh + (hq + hkv + vh)) * d_dim + di;
+                        const dst_off = ((bi * hkv + vh) * seq_len + t) * d_dim + di;
+                        want_v[dst_off] = in_s[src_off];
                     }
                 }
             }
         }
-        // DRF-05 Q/K CPU reference parity check.
-        const got_q = b_qo.sliceAs(u16, batch * hq * seq_len * d_dim).?;
-        const got_k = b_ko.sliceAs(u16, batch * hkv * seq_len * d_dim).?;
+        try vo_op.expectEqual(u16, want_v);
+
+        // DRF-05 Q/K analytical host reference.
+        const want_q = try std.testing.allocator.alloc(u16, batch * hq * seq_len * d_dim);
+        defer std.testing.allocator.free(want_q);
+        const floors_q = try std.testing.allocator.alloc(f32, batch * hq * seq_len * d_dim);
+        defer std.testing.allocator.free(floors_q);
+        const want_k = try std.testing.allocator.alloc(u16, batch * hkv * seq_len * d_dim);
+        defer std.testing.allocator.free(want_k);
+        const floors_k = try std.testing.allocator.alloc(f32, batch * hkv * seq_len * d_dim);
+        defer std.testing.allocator.free(floors_k);
+        const half_d = d_dim / 2;
         for (0..batch) |bi| {
             for (0..hq + hkv) |gh| {
                 const is_q = gh < hq;
                 const nw = if (is_q) qn_s else kn_s;
+                const dst_w = if (is_q) want_q else want_k;
+                const dst_f = if (is_q) floors_q else floors_k;
+                const h_local = if (is_q) gh else (gh - hq);
+                const h_cnt = if (is_q) hq else hkv;
                 for (0..seq_len) |t| {
                     var ss: f32 = 0.0;
-                    for (0..d_dim) |d| {
-                        const v = qs.bf16ToF32(in_s[((bi * seq_len + t) * nh + gh) * d_dim + d]);
+                    for (0..d_dim) |di| {
+                        const v = qs.bf16ToF32(in_s[((bi * seq_len + t) * nh + gh) * d_dim + di]);
                         ss += v * v;
                     }
                     const inv = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(d_dim)) + 1e-6);
                     const pos: f32 = @floatFromInt(pos_s[bi] + @as(i32, @intCast(t)));
-                    const half_d = d_dim / 2;
+                    const base_o = ((bi * h_cnt + h_local) * seq_len + t) * d_dim;
                     for (0..half_d) |i| {
                         const a = qs.bf16ToF32(in_s[((bi * seq_len + t) * nh + gh) * d_dim + i]) * inv * qs.bf16ToF32(nw[i]);
                         const bv = qs.bf16ToF32(in_s[((bi * seq_len + t) * nh + gh) * d_dim + i + half_d]) * inv * qs.bf16ToF32(nw[i + half_d]);
-                        const freq = @exp(-@log(@as(f32, 1_000_000.0)) * (2.0 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(d_dim))));
+                        const freq = @exp(-log_theta * (2.0 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(d_dim))));
                         const ang = pos * freq;
                         const ca = @cos(ang);
                         const sa = @sin(ang);
-                        const r0 = a * ca - bv * sa;
-                        const r1 = bv * ca + a * sa;
-                        const out_slice = if (is_q) got_q else got_k;
-                        const h_local = if (is_q) gh else (gh - hq);
-                        const h_cnt = if (is_q) hq else hkv;
-                        const base_o = ((bi * h_cnt + h_local) * seq_len + t) * d_dim;
-                        try std.testing.expect(@abs(qs.bf16ToF32(out_slice[base_o + i]) - r0) <= @max(2e-2, 2e-2 * @abs(r0)));
-                        try std.testing.expect(@abs(qs.bf16ToF32(out_slice[base_o + i + half_d]) - r1) <= @max(2e-2, 2e-2 * @abs(r1)));
+                        const ea: f64 = test_operands.rmsNormFloor(d_dim, a);
+                        const eb: f64 = test_operands.rmsNormFloor(d_dim, bv);
+                        dst_w[base_o + i] = qs.f32ToBf16(a * ca - bv * sa);
+                        dst_w[base_o + i + half_d] = qs.f32ToBf16(bv * ca + a * sa);
+                        dst_f[base_o + i] = @floatCast(ea * @abs(@as(f64, ca)) + eb * @abs(@as(f64, sa)) +
+                            @as(f64, test_operands.ropePairFloor(a, bv, @abs(@as(f64, ang)))));
+                        dst_f[base_o + i + half_d] = @floatCast(eb * @abs(@as(f64, ca)) + ea * @abs(@as(f64, sa)) +
+                            @as(f64, test_operands.ropePairFloor(bv, a, @abs(@as(f64, ang)))));
                     }
                 }
             }
         }
-        // DRF-06 split and ring-write must match DRF-06 unified 0-ULP bit-for-bit!
-        const got_sk = b_kvs_k.sliceAs(u16, hkv * seq_len * d_dim).?;
-        const got_sv = b_kvs_v.sliceAs(u16, hkv * seq_len * d_dim).?;
-        const got_u = b_kvu.sliceAs(u16, 2 * hkv * seq_len * d_dim).?;
-        const got_r = b_kvr.sliceAs(u16, 2 * hkv * ring_cap * d_dim).?;
-        try std.testing.expectEqualSlices(u16, got_u[0 .. hkv * seq_len * d_dim], got_sk);
-        try std.testing.expectEqualSlices(u16, got_u[hkv * seq_len * d_dim ..], got_sv);
-        for (0..2 * hkv) |gh| {
+        try qo_op.expectBf16Floors(want_q, floors_q, test_operands.BF16_1ULP_REL);
+        try ko_op.expectBf16Floors(want_k, floors_k, test_operands.BF16_1ULP_REL);
+
+        // DRF-06 unified full host reference, plus bit-exact parity of split and ring against unified.
+        const want_kvu = try std.testing.allocator.alloc(u16, 2 * hkv * seq_len * d_dim);
+        defer std.testing.allocator.free(want_kvu);
+        const floors_kvu = try std.testing.allocator.alloc(f32, 2 * hkv * seq_len * d_dim);
+        defer std.testing.allocator.free(floors_kvu);
+        for (0..hkv) |kh| {
             for (0..seq_len) |t| {
-                const rpos = (6 + t) % ring_cap;
-                for (0..d_dim) |d| {
-                    try std.testing.expectEqual(
-                        got_u[(gh * seq_len + t) * d_dim + d],
-                        got_r[(gh * ring_cap + rpos) * d_dim + d],
-                    );
+                var ss: f32 = 0.0;
+                for (0..d_dim) |di| {
+                    const v = qs.bf16ToF32(kv_in_s[(t * (2 * hkv) + kh) * d_dim + di]);
+                    ss += v * v;
+                }
+                const inv = 1.0 / @sqrt(ss / @as(f32, @floatFromInt(d_dim)) + 1e-6);
+                const pos: f32 = @floatFromInt(pos_s[t]);
+                const base_k = (kh * seq_len + t) * d_dim;
+                const base_v = ((hkv + kh) * seq_len + t) * d_dim;
+                for (0..half_d) |i| {
+                    const a = qs.bf16ToF32(kv_in_s[(t * (2 * hkv) + kh) * d_dim + i]) * inv * qs.bf16ToF32(kn_s[i]);
+                    const bv = qs.bf16ToF32(kv_in_s[(t * (2 * hkv) + kh) * d_dim + i + half_d]) * inv * qs.bf16ToF32(kn_s[i + half_d]);
+                    const freq = @exp(-log_theta * (2.0 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(d_dim))));
+                    const ang = pos * freq;
+                    const ca = @cos(ang);
+                    const sa = @sin(ang);
+                    const ea: f64 = test_operands.rmsNormFloor(d_dim, a);
+                    const eb: f64 = test_operands.rmsNormFloor(d_dim, bv);
+                    want_kvu[base_k + i] = qs.f32ToBf16(a * ca - bv * sa);
+                    want_kvu[base_k + i + half_d] = qs.f32ToBf16(bv * ca + a * sa);
+                    floors_kvu[base_k + i] = @floatCast(ea * @abs(@as(f64, ca)) + eb * @abs(@as(f64, sa)) +
+                        @as(f64, test_operands.ropePairFloor(a, bv, @abs(@as(f64, ang)))));
+                    floors_kvu[base_k + i + half_d] = @floatCast(eb * @abs(@as(f64, ca)) + ea * @abs(@as(f64, sa)) +
+                        @as(f64, test_operands.ropePairFloor(bv, a, @abs(@as(f64, ang)))));
+                }
+                for (0..d_dim) |di| {
+                    want_kvu[base_v + di] = kv_in_s[(t * (2 * hkv) + (hkv + kh)) * d_dim + di];
+                    floors_kvu[base_v + di] = 0.0;
                 }
             }
         }
+        try kvu_op.expectBf16Floors(want_kvu, floors_kvu, test_operands.BF16_1ULP_REL);
 
-        // KvRingStore OOB guard regression: matches served RingCopyCore mode 3 (`qs_ring_dst_pos`).
-        {
-            const guard_elems: usize = 512;
-            const ring_elems: usize = 2 * hkv * ring_cap * d_dim;
-            var b_kvr_g = try qs.Buffer.alloc(ctx.dev, (ring_elems + guard_elems) * 2);
-            defer b_kvr_g.deinit();
-            const g_slice = b_kvr_g.sliceAs(u16, ring_elems + guard_elems).?;
+        // Verify DRF-06 split against the pure host reference AND 0-ULP GPU parity against unified.
+        const got_u = try kvu_op.logical(u16);
+        try kvs_k_op.expectBf16Floors(want_kvu[0 .. hkv * seq_len * d_dim], floors_kvu[0 .. hkv * seq_len * d_dim], test_operands.BF16_1ULP_REL);
+        try kvs_v_op.expectEqual(u16, want_kvu[hkv * seq_len * d_dim ..]);
+        try std.testing.expectEqualSlices(u16, got_u[0 .. hkv * seq_len * d_dim], try kvs_k_op.logical(u16));
+        try std.testing.expectEqualSlices(u16, got_u[hkv * seq_len * d_dim ..], try kvs_v_op.logical(u16));
 
-            // Case A: ring_head = -1, seq_len = 4, ring_cap = 8 -> row 0 (pos = -1) is skipped,
-            // rows 1..3 wrap to positions 0..2 bit-identically to got_u, slots 3..7 and trailing guard stay 0xBEEF.
-            @memset(g_slice, 0xBEEF);
-            const rmeta_g = b_rmeta.sliceAs(i32, 3).?;
-            rmeta_g[0] = -1;
-            rmeta_g[1] = @intCast(seq_len);
-            rmeta_g[2] = @intCast(ring_cap);
-            var cb_neg = try ctx.beginCommandBuffer(true);
-            var enc_neg = try cb_neg.beginCompute();
-            enc_neg.setPipeline(pso_kv_r);
-            try enc_neg.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
-            try enc_neg.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
-            try enc_neg.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
-            try enc_neg.setTensorReadOnly(try b_in.asTensor(&.{@intCast(seq_len * 2 * hkv * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "packed_in"));
-            try enc_neg.setTensorReadOnly(try b_rmeta.asTensor(&.{3}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
-            try enc_neg.setTensor(try b_kvr_g.asTensor(&.{@intCast(ring_elems + guard_elems)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
-            try enc_neg.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
-            try enc_neg.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
-            enc_neg.end();
-            _ = try cb_neg.commitAndWait();
-            for (0..2 * hkv) |gh| {
-                for (1..seq_len) |t| {
-                    const rpos = t - 1;
-                    for (0..d_dim) |d| {
-                        try std.testing.expectEqual(
-                            got_u[(gh * seq_len + t) * d_dim + d],
-                            g_slice[(gh * ring_cap + rpos) * d_dim + d],
+        const want_ring_ref = try std.testing.allocator.alloc(u16, ring_elems);
+        defer std.testing.allocator.free(want_ring_ref);
+        const floors_ring = try std.testing.allocator.alloc(f32, ring_elems);
+        defer std.testing.allocator.free(floors_ring);
+        @memset(want_ring_ref, 0xBEEF);
+        @memset(floors_ring, 0.0);
+        for (0..2 * hkv) |gh| {
+            for (0..seq_len) |t| {
+                const rpos = (ring_head_wrap + t) % ring_cap;
+                @memcpy(
+                    want_ring_ref[(gh * ring_cap + rpos) * d_dim ..][0..d_dim],
+                    want_kvu[(gh * seq_len + t) * d_dim ..][0..d_dim],
+                );
+                @memcpy(
+                    floors_ring[(gh * ring_cap + rpos) * d_dim ..][0..d_dim],
+                    floors_kvu[(gh * seq_len + t) * d_dim ..][0..d_dim],
+                );
+            }
+        }
+        try kvr_op.expectBf16Floors(want_ring_ref, floors_ring, test_operands.BF16_1ULP_REL);
+        const got_r = try kvr_op.logical(u16);
+        for (0..2 * hkv) |gh| {
+            for (0..seq_len) |t| {
+                const rpos = (ring_head_wrap + t) % ring_cap;
+                try std.testing.expectEqualSlices(
+                    u16,
+                    got_u[(gh * seq_len + t) * d_dim ..][0..d_dim],
+                    got_r[(gh * ring_cap + rpos) * d_dim ..][0..d_dim],
+                );
+            }
+        }
+
+        // KvRingStore OOB guard regressions (Case A: ring_head=-1; Case B: 2*ring_cap-1; Case C: ring_cap=0).
+        const oob_cases = [_]struct { name: []const u8, meta: [3]i32 }{
+            .{ .name = "ring_neg", .meta = .{ -1, @intCast(seq_len), @intCast(ring_cap) } },
+            .{ .name = "ring_ovf", .meta = .{ @intCast(2 * ring_cap - 1), @intCast(seq_len), @intCast(ring_cap) } },
+            .{ .name = "ring_zero", .meta = .{ 0, @intCast(seq_len), 0 } },
+        };
+        for (oob_cases, 0..) |oc, ci| {
+            const g_ring = try case.inout(oc.name, .bfloat16, &.{@intCast(ring_elems)}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_u16 = beef_init },
+            });
+            const m_op = try case.input("rmeta_oob", .int32, &.{3}, .{
+                .layout = .packed_no_contract,
+                .set = .{ .literal_i32 = &oc.meta },
+            });
+            var cb_g = try ctx.beginCommandBuffer(true);
+            var enc_g = try cb_g.beginCompute();
+            enc_g.setPipeline(pso_kv_r);
+            try enc_g.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
+            try enc_g.setTensorReadOnly(kn_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
+            try enc_g.setTensorReadOnly(pos_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
+            try enc_g.setTensorReadOnly(kv_in_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "packed_in"));
+            try enc_g.setTensorReadOnly(m_op.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
+            try enc_g.setTensor(g_ring.tensor, fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
+            try enc_g.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
+            try enc_g.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
+            enc_g.end();
+            _ = try cb_g.commitAndWait();
+
+            @memset(want_ring_ref, 0xBEEF);
+            @memset(floors_ring, 0.0);
+            if (ci == 0) {
+                for (0..2 * hkv) |gh| {
+                    for (1..seq_len) |t| {
+                        @memcpy(
+                            want_ring_ref[(gh * ring_cap + (t - 1)) * d_dim ..][0..d_dim],
+                            want_kvu[(gh * seq_len + t) * d_dim ..][0..d_dim],
+                        );
+                        @memcpy(
+                            floors_ring[(gh * ring_cap + (t - 1)) * d_dim ..][0..d_dim],
+                            floors_kvu[(gh * seq_len + t) * d_dim ..][0..d_dim],
                         );
                     }
                 }
-                for (seq_len - 1..ring_cap) |rpos| {
-                    for (0..d_dim) |d| {
-                        try std.testing.expectEqual(@as(u16, 0xBEEF), g_slice[(gh * ring_cap + rpos) * d_dim + d]);
+                try g_ring.expectBf16Floors(want_ring_ref, floors_ring, test_operands.BF16_1ULP_REL);
+                const got_g = try g_ring.logical(u16);
+                for (0..2 * hkv) |gh| {
+                    for (1..seq_len) |t| {
+                        try std.testing.expectEqualSlices(
+                            u16,
+                            got_u[(gh * seq_len + t) * d_dim ..][0..d_dim],
+                            got_g[(gh * ring_cap + (t - 1)) * d_dim ..][0..d_dim],
+                        );
+                    }
+                    for (seq_len - 1..ring_cap) |rpos| {
+                        for (0..d_dim) |di| try std.testing.expectEqual(@as(u16, 0xBEEF), got_g[(gh * ring_cap + rpos) * d_dim + di]);
                     }
                 }
-            }
-            for (g_slice[ring_elems..]) |v| try std.testing.expectEqual(@as(u16, 0xBEEF), v);
-
-            // Case B: ring_head = 2*ring_cap - 1 (15) -> row 0 lands at slot 7; rows 1..3 overflow past
-            // ring_cap and must not touch trailing guard sentinels or the next head's leading slots.
-            @memset(g_slice, 0xBEEF);
-            rmeta_g[0] = @intCast(2 * ring_cap - 1);
-            rmeta_g[1] = @intCast(seq_len);
-            rmeta_g[2] = @intCast(ring_cap);
-            var cb_ov = try ctx.beginCommandBuffer(true);
-            var enc_ov = try cb_ov.beginCompute();
-            enc_ov.setPipeline(pso_kv_r);
-            try enc_ov.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
-            try enc_ov.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
-            try enc_ov.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
-            try enc_ov.setTensorReadOnly(try b_in.asTensor(&.{@intCast(seq_len * 2 * hkv * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "packed_in"));
-            try enc_ov.setTensorReadOnly(try b_rmeta.asTensor(&.{3}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
-            try enc_ov.setTensor(try b_kvr_g.asTensor(&.{@intCast(ring_elems + guard_elems)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
-            try enc_ov.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
-            try enc_ov.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
-            enc_ov.end();
-            _ = try cb_ov.commitAndWait();
-            for (0..2 * hkv) |gh| {
-                // Slots 0..ring_cap-2 must remain untouched sentinel (catches head gh-1 overflowing into head gh slots 0..2).
-                for (0..ring_cap - 1) |rpos| {
-                    for (0..d_dim) |d| {
-                        try std.testing.expectEqual(@as(u16, 0xBEEF), g_slice[(gh * ring_cap + rpos) * d_dim + d]);
-                    }
-                }
-                // Row 0 wraps once from 15 to slot 7.
-                for (0..d_dim) |d| {
-                    try std.testing.expectEqual(
-                        got_u[(gh * seq_len + 0) * d_dim + d],
-                        g_slice[(gh * ring_cap + (ring_cap - 1)) * d_dim + d],
+            } else if (ci == 1) {
+                for (0..2 * hkv) |gh| {
+                    @memcpy(
+                        want_ring_ref[(gh * ring_cap + (ring_cap - 1)) * d_dim ..][0..d_dim],
+                        want_kvu[(gh * seq_len + 0) * d_dim ..][0..d_dim],
+                    );
+                    @memcpy(
+                        floors_ring[(gh * ring_cap + (ring_cap - 1)) * d_dim ..][0..d_dim],
+                        floors_kvu[(gh * seq_len + 0) * d_dim ..][0..d_dim],
                     );
                 }
+                try g_ring.expectBf16Floors(want_ring_ref, floors_ring, test_operands.BF16_1ULP_REL);
+                const got_g = try g_ring.logical(u16);
+                for (0..2 * hkv) |gh| {
+                    for (0..ring_cap - 1) |rpos| {
+                        for (0..d_dim) |di| try std.testing.expectEqual(@as(u16, 0xBEEF), got_g[(gh * ring_cap + rpos) * d_dim + di]);
+                    }
+                    try std.testing.expectEqualSlices(
+                        u16,
+                        got_u[(gh * seq_len + 0) * d_dim ..][0..d_dim],
+                        got_g[(gh * ring_cap + (ring_cap - 1)) * d_dim ..][0..d_dim],
+                    );
+                }
+            } else {
+                try g_ring.expectEqual(u16, want_ring_ref);
             }
-            for (g_slice[ring_elems..]) |v| try std.testing.expectEqual(@as(u16, 0xBEEF), v);
-
-            // Case C: ring_cap = 0 -> must write nothing anywhere.
-            @memset(g_slice, 0xBEEF);
-            rmeta_g[0] = 0;
-            rmeta_g[1] = @intCast(seq_len);
-            rmeta_g[2] = 0;
-            var cb_z = try ctx.beginCommandBuffer(true);
-            var enc_z = try cb_z.beginCompute();
-            enc_z.setPipeline(pso_kv_r);
-            try enc_z.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "q_norm"));
-            try enc_z.setTensorReadOnly(try b_kn.asTensor(&.{@intCast(d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "k_norm"));
-            try enc_z.setTensorReadOnly(try b_pos.asTensor(&.{@intCast(seq_len)}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "pos_arr"));
-            try enc_z.setTensorReadOnly(try b_in.asTensor(&.{@intCast(seq_len * 2 * hkv * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "packed_in"));
-            try enc_z.setTensorReadOnly(try b_rmeta.asTensor(&.{3}, .int32), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "ring_meta"));
-            try enc_z.setTensor(try b_kvr_g.asTensor(&.{@intCast(ring_elems + guard_elems)}, .bfloat16), fusionBufSlot(g.graph_drf06_kv_norm_rope_ring.single, "kv_ring"));
-            try enc_z.setValue(g.Drf06KvNormRopeRingParams, &p6, fusionParamsSlot(g.graph_drf06_kv_norm_rope_ring.single));
-            try enc_z.dispatchThreadgroups(.{ 1, @intCast(seq_len), @intCast(2 * hkv) }, .{ 32, 1, 1 });
-            enc_z.end();
-            _ = try cb_z.commitAndWait();
-            for (g_slice) |v| try std.testing.expectEqual(@as(u16, 0xBEEF), v);
         }
+        try case.finish();
     }
 
-    // ── 7. DRF-07: RingCopyCore (ring_write_batch + dep sync + pool_export_row zero-fill) ──
+    // ── 7. DRF-07: RingCopyCore (ring_write_batch + dep sync + pool_export_row + pool_import_row P116) ──
     {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0xF052_1B51 });
+        defer case.deinit();
+
         const pso_sync = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = fgen.drf07_ring_copy_sync_metal_fn,
             .msl_source = fgen.drf07_ring_copy_sync_metal_msl,
@@ -1351,50 +1435,70 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
             .msl_source = fgen.drf07_ring_export_metal_msl,
             .math_mode = fgen.drf07_ring_export_metal_math_mode,
         });
-        const cap: usize = 2;
-        const hkv: usize = 2;
-        const ring_cap: usize = 8;
-        const d_dim: usize = 128;
-        const m_acc: usize = 4;
+        const pso_imp = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = fgen.drf07_pool_import_metal_fn,
+            .msl_source = fgen.drf07_pool_import_metal_msl,
+            .math_mode = fgen.drf07_pool_import_metal_math_mode,
+        });
 
-        var b_src = try qs.Buffer.alloc(ctx.dev, 2 * hkv * m_acc * d_dim * 2);
-        defer b_src.deinit();
-        var b_pool = try qs.Buffer.alloc(ctx.dev, cap * 2 * hkv * ring_cap * d_dim * 2);
-        defer b_pool.deinit();
-        var b_exp = try qs.Buffer.alloc(ctx.dev, 2 * hkv * ring_cap * d_dim * 2);
-        defer b_exp.deinit();
-        var b_wmeta = try qs.Buffer.alloc(ctx.dev, m_acc * 2 * 4);
-        defer b_wmeta.deinit();
-        var b_emeta = try qs.Buffer.alloc(ctx.dev, 4 * 4);
-        defer b_emeta.deinit();
-        var b_dep = try qs.Buffer.alloc(ctx.dev, 4);
-        defer b_dep.deinit();
-        var b_sync = try qs.Buffer.alloc(ctx.dev, 4);
-        defer b_sync.deinit();
+        // Distinct cap=3, hkv=2, m_acc=4, src_cap=9 != ring_cap=13, d_dim=128 exercises all DRF-07 strides (P116).
+        const d = try case.dimsAllow(.{ .cap = 3, .hkv = 2, .m_acc = 4, .src_cap = 9, .ring_cap = 13, .d_dim = 128, .ONE = 1 }, .{ .one = &.{.ONE} });
+        const cap: usize = @intCast(d.cap);
+        const hkv: usize = @intCast(d.hkv);
+        const m_acc: usize = @intCast(d.m_acc);
+        const src_cap: usize = @intCast(d.src_cap);
+        const ring_cap: usize = @intCast(d.ring_cap);
+        const d_dim: usize = @intCast(d.d_dim);
 
-        const src_s = b_src.sliceAs(u16, 2 * hkv * m_acc * d_dim).?;
-        const pool_s = b_pool.sliceAs(u16, cap * 2 * hkv * ring_cap * d_dim).?;
-        for (src_s, 0..) |*x, i| x.* = @intCast((i % 997) + 1);
-        @memset(pool_s, 0x3C00);
-        const wmeta = b_wmeta.sliceAs(i32, m_acc * 2).?;
-        // Row 0 -> (pool=1, pos=6), Row 1 -> (pool=1, pos=7), Row 2 -> (pool=1, pos=0), Row 3 -> tombstone (-1, 0).
-        wmeta[0] = 1;
-        wmeta[1] = 6;
-        wmeta[2] = 1;
-        wmeta[3] = 7;
-        wmeta[4] = 1;
-        wmeta[5] = 0;
-        wmeta[6] = -1;
-        wmeta[7] = 0;
-        b_dep.sliceAs(i32, 1).?[0] = 41;
-        b_sync.sliceAs(i32, 1).?[0] = 0;
+        const src_op = try case.input("src_kv", .bfloat16, &.{@intCast(2 * hkv * m_acc * d_dim)}, .{ .layout = .packed_no_contract });
+        const imp_src_op = try case.input("imp_src_kv", .bfloat16, &.{@intCast(2 * hkv * src_cap * d_dim)}, .{ .layout = .packed_no_contract });
+        const pool_elems = cap * 2 * hkv * ring_cap * d_dim;
+        const pool_init = try std.testing.allocator.alloc(u16, pool_elems);
+        defer std.testing.allocator.free(pool_init);
+        @memset(pool_init, 0x3C00);
+        const pool_op = try case.inout("dst_pool", .bfloat16, &.{@intCast(pool_elems)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_u16 = pool_init },
+        });
+        const exp_op = try case.output("exp_kv", .bfloat16, &.{@intCast(2 * hkv * ring_cap * d_dim)}, .{ .layout = .packed_no_contract });
 
-        // Export pool row 1 starting at head=6, len=3, ring_cap=8 -> slots 0..2 match src 0..2, slots 3..7 are 0!
-        const emeta = b_emeta.sliceAs(i32, 4).?;
-        emeta[0] = 1;
-        emeta[1] = 6;
-        emeta[2] = 3;
-        emeta[3] = @intCast(ring_cap);
+        // Row 0 -> (pool=1, pos=11), Row 1 -> (pool=1, pos=12), Row 2 -> (pool=1, pos=0), Row 3 -> tombstone (-1, 0).
+        const wmeta_lit = [_]i32{ 1, 11, 1, 12, 1, 0, -1, 0 };
+        const wmeta_op = try case.input("wmeta", .int32, &.{@intCast(m_acc * 2)}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i32 = &wmeta_lit },
+        });
+        // Export pool row 1 starting at head=11, len=3, ring_cap=13 -> slots 0..2 match src 0..2, slots 3..12 are 0.
+        const emeta_lit = [_]i32{ 1, 11, 3, @intCast(ring_cap) };
+        const emeta_op = try case.input("emeta", .int32, &.{4}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i32 = &emeta_lit },
+        });
+        // Mode 1 (pool_import_row, P116): non-zero dst_row=2, wrapped src_head=6, src_len=5, src_cap=9 != ring_cap=13.
+        const imp_dst_row: usize = 2;
+        const imp_src_head: usize = 6;
+        const imp_src_len: usize = 5;
+        const imeta_lit = [_]i32{
+            @intCast(imp_dst_row),
+            @intCast(imp_src_head),
+            @intCast(imp_src_len),
+            @intCast(src_cap),
+            @intCast(ring_cap),
+        };
+        const imeta_op = try case.input("imeta", .int32, &.{5}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i32 = &imeta_lit },
+        });
+        const dep_init = [_]i32{41};
+        const sync_init = [_]i32{0};
+        const dep_op = try case.inout("dep", .int32, &.{d.ONE}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i32 = &dep_init },
+        });
+        const sync_op = try case.inout("sync_out", .int32, &.{d.ONE}, .{
+            .layout = .packed_no_contract,
+            .set = .{ .literal_i32 = &sync_init },
+        });
 
         const pw: g.Drf07RingCopySyncParams = .{
             .d_dim = @intCast(d_dim),
@@ -1410,57 +1514,6 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
             .ring_cap = @intCast(ring_cap),
             .mode = 2,
         };
-
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        enc.setPipeline(pso_sync);
-        try enc.setTensorReadOnly(try b_wmeta.asTensor(&.{@intCast(m_acc * 2)}, .int32), fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "ring_meta"));
-        try enc.setTensorReadOnly(try b_src.asTensor(&.{@intCast(src_s.len)}, .bfloat16), fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "src_kv"));
-        try enc.setTensor(try b_pool.asTensor(&.{@intCast(pool_s.len)}, .bfloat16), fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "dst_kv"));
-        try enc.setTensorReadOnly(try b_dep.asTensor(&.{1}, .int32), fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "dep"));
-        try enc.setTensor(try b_sync.asTensor(&.{1}, .int32), fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "sync_out"));
-        try enc.setValue(g.Drf07RingCopySyncParams, &pw, fusionParamsSlot(g.graph_drf07_ring_copy_sync.single));
-        try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(m_acc) }, .{ @intCast(d_dim), 1, 1 });
-
-        enc.setPipeline(pso_exp);
-        try enc.setTensorReadOnly(try b_emeta.asTensor(&.{4}, .int32), fusionBufSlot(g.graph_drf07_ring_export.single, "ring_meta"));
-        try enc.setTensorReadOnly(try b_pool.asTensor(&.{@intCast(pool_s.len)}, .bfloat16), fusionBufSlot(g.graph_drf07_ring_export.single, "src_kv"));
-        try enc.setTensor(try b_exp.asTensor(&.{@intCast(2 * hkv * ring_cap * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf07_ring_export.single, "dst_kv"));
-        try enc.setValue(g.Drf07RingExportParams, &pe, fusionParamsSlot(g.graph_drf07_ring_export.single));
-        try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(d_dim), 1, 1 });
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        // DepSyncEpilogue (out=i32) must have bumped 41 -> 42!
-        try std.testing.expectEqual(@as(i32, 42), b_sync.sliceAs(i32, 1).?[0]);
-        const got_exp = b_exp.sliceAs(u16, 2 * hkv * ring_cap * d_dim).?;
-        for (0..2 * hkv) |kh| {
-            for (0..ring_cap) |t| {
-                for (0..d_dim) |d| {
-                    const got_bits = got_exp[(kh * ring_cap + t) * d_dim + d];
-                    if (t < 3) {
-                        const exp_bits = src_s[(kh * m_acc + t) * d_dim + d];
-                        try std.testing.expectEqual(exp_bits, got_bits);
-                    } else {
-                        try std.testing.expectEqual(@as(u16, 0), got_bits);
-                    }
-                }
-            }
-        }
-        // Also verify DRF-07 mode=1 (`pool_import_row`): import 3 wrapped rows from b_exp (src_head=0, src_len=3, src_cap=8) into pool row 0.
-        var b_imeta = try qs.Buffer.alloc(ctx.dev, 5 * 4);
-        defer b_imeta.deinit();
-        const imeta = b_imeta.sliceAs(i32, 5).?;
-        imeta[0] = 0; // dst_row
-        imeta[1] = 0; // src_head
-        imeta[2] = 3; // src_len
-        imeta[3] = @intCast(ring_cap); // src_cap
-        imeta[4] = @intCast(ring_cap); // ring_cap
-        const pso_imp = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
-            .fn_name_z = fgen.drf07_pool_import_metal_fn,
-            .msl_source = fgen.drf07_pool_import_metal_msl,
-            .math_mode = fgen.drf07_pool_import_metal_math_mode,
-        });
         const pi: g.Drf07PoolImportParams = .{
             .d_dim = @intCast(d_dim),
             .hkv = @intCast(hkv),
@@ -1468,29 +1521,76 @@ test "gpu: quickgroup-fusion PR 1b class-A rows (DRF-04..07, ATT-02, ATT-04, EPI
             .ring_cap = @intCast(ring_cap),
             .mode = 1,
         };
-        var cb_imp = try ctx.beginCommandBuffer(true);
-        var enc_imp = try cb_imp.beginCompute();
-        enc_imp.setPipeline(pso_imp);
-        try enc_imp.setTensorReadOnly(try b_imeta.asTensor(&.{5}, .int32), fusionBufSlot(g.graph_drf07_pool_import.single, "ring_meta"));
-        try enc_imp.setTensorReadOnly(try b_exp.asTensor(&.{@intCast(2 * hkv * ring_cap * d_dim)}, .bfloat16), fusionBufSlot(g.graph_drf07_pool_import.single, "src_kv"));
-        try enc_imp.setTensor(try b_pool.asTensor(&.{@intCast(pool_s.len)}, .bfloat16), fusionBufSlot(g.graph_drf07_pool_import.single, "dst_kv"));
-        try enc_imp.setTensorReadOnly(try b_sync.asTensor(&.{1}, .int32), fusionBufSlot(g.graph_drf07_pool_import.single, "dep"));
-        try enc_imp.setTensor(try b_dep.asTensor(&.{1}, .int32), fusionBufSlot(g.graph_drf07_pool_import.single, "sync_out"));
-        try enc_imp.setValue(g.Drf07PoolImportParams, &pi, fusionParamsSlot(g.graph_drf07_pool_import.single));
-        try enc_imp.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(d_dim), 1, 1 });
-        enc_imp.end();
-        _ = try cb_imp.commitAndWait();
 
-        try std.testing.expectEqual(@as(i32, 43), b_dep.sliceAs(i32, 1).?[0]);
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso_sync);
+        try enc.setTensorReadOnly(wmeta_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "ring_meta"));
+        try enc.setTensorReadOnly(src_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "src_kv"));
+        try enc.setTensor(pool_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "dst_kv"));
+        try enc.setTensorReadOnly(dep_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "dep"));
+        try enc.setTensor(sync_op.tensor, fusionBufSlot(g.graph_drf07_ring_copy_sync.single, "sync_out"));
+        try enc.setValue(g.Drf07RingCopySyncParams, &pw, fusionParamsSlot(g.graph_drf07_ring_copy_sync.single));
+        try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(m_acc) }, .{ @intCast(d_dim), 1, 1 });
+
+        enc.setPipeline(pso_exp);
+        try enc.setTensorReadOnly(emeta_op.tensor, fusionBufSlot(g.graph_drf07_ring_export.single, "ring_meta"));
+        try enc.setTensorReadOnly(pool_op.tensor, fusionBufSlot(g.graph_drf07_ring_export.single, "src_kv"));
+        try enc.setTensor(exp_op.tensor, fusionBufSlot(g.graph_drf07_ring_export.single, "dst_kv"));
+        try enc.setValue(g.Drf07RingExportParams, &pe, fusionParamsSlot(g.graph_drf07_ring_export.single));
+        try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(d_dim), 1, 1 });
+
+        enc.setPipeline(pso_imp);
+        try enc.setTensorReadOnly(imeta_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "ring_meta"));
+        try enc.setTensorReadOnly(imp_src_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "src_kv"));
+        try enc.setTensor(pool_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "dst_kv"));
+        try enc.setTensorReadOnly(sync_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "dep"));
+        try enc.setTensor(dep_op.tensor, fusionBufSlot(g.graph_drf07_pool_import.single, "sync_out"));
+        try enc.setValue(g.Drf07PoolImportParams, &pi, fusionParamsSlot(g.graph_drf07_pool_import.single));
+        try enc.dispatchThreadgroups(.{ 1, @intCast(2 * hkv), @intCast(ring_cap) }, .{ @intCast(d_dim), 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try sync_op.expectEqual(i32, &.{42});
+        try dep_op.expectEqual(i32, &.{43});
+
+        const src_s = try src_op.logical(u16);
+        const imp_src_s = try imp_src_op.logical(u16);
+        const want_exp = try std.testing.allocator.alloc(u16, 2 * hkv * ring_cap * d_dim);
+        defer std.testing.allocator.free(want_exp);
+        @memset(want_exp, 0);
         for (0..2 * hkv) |kh| {
             for (0..3) |t| {
-                for (0..d_dim) |d| {
-                    try std.testing.expectEqual(
-                        src_s[(kh * m_acc + t) * d_dim + d],
-                        pool_s[((0 * 2 * hkv + kh) * ring_cap + t) * d_dim + d],
-                    );
-                }
+                @memcpy(
+                    want_exp[(kh * ring_cap + t) * d_dim ..][0..d_dim],
+                    src_s[(kh * m_acc + t) * d_dim ..][0..d_dim],
+                );
             }
         }
+        try exp_op.expectEqual(u16, want_exp);
+
+        const want_pool = try std.testing.allocator.alloc(u16, pool_elems);
+        defer std.testing.allocator.free(want_pool);
+        @memset(want_pool, 0x3C00);
+        // Mode 0 writes into pool row 1 at positions 11, 12, 0.
+        const w_pos = [_]usize{ 11, 12, 0 };
+        for (0..2 * hkv) |kh| {
+            for (w_pos, 0..) |pos_dst, t| {
+                @memcpy(
+                    want_pool[((1 * 2 * hkv + kh) * ring_cap + pos_dst) * d_dim ..][0..d_dim],
+                    src_s[(kh * m_acc + t) * d_dim ..][0..d_dim],
+                );
+            }
+            // Mode 1 imports wrapped rows (6, 7, 8, 0, 1 mod src_cap=9) into pool row 2 slots 0..4.
+            for (0..imp_src_len) |t| {
+                const sp = (imp_src_head + t) % src_cap;
+                @memcpy(
+                    want_pool[((imp_dst_row * 2 * hkv + kh) * ring_cap + t) * d_dim ..][0..d_dim],
+                    imp_src_s[(kh * src_cap + sp) * d_dim ..][0..d_dim],
+                );
+            }
+        }
+        try pool_op.expectEqual(u16, want_pool);
+        try case.finish();
     }
 }

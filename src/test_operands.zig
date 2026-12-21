@@ -1130,6 +1130,57 @@ pub const Operand = struct {
         self.checked = true;
     }
 
+    /// Bounded integer quantization check for `int8` outputs (`|got - want| <= max_abs_diff`),
+    /// plus full pad check. Marks `self` as checked for `case.finish()`.
+    pub fn expectI8Tol(self: *Operand, want: []const i8, max_abs_diff: i32) Error!void {
+        if (self.dtype != .int8) return Error.UnsupportedDType;
+        if (want.len != self.layout.logical_elems) return Error.LengthMismatch;
+        const raw = self.rawBytes();
+        for (want, 0..) |w, i| {
+            const off = self.logicalByteOffset(i);
+            const got: i8 = @bitCast(raw[off]);
+            const diff: i32 = @intCast(@abs(@as(i32, got) - @as(i32, w)));
+            if (diff > max_abs_diff) {
+                std.debug.print(
+                    "[qs_test_operands] '{s}' i8 mismatch at {d}: got={d} want={d} (max_diff={d})\n",
+                    .{ self.name, i, got, w, max_abs_diff },
+                );
+                return Error.ValueMismatch;
+            }
+        }
+        try self.checkPads();
+        self.checked = true;
+    }
+
+    /// Verify every logical element of a `bfloat16` or `float32` output is NaN, plus pad check.
+    /// Marks `self` as checked for `case.finish()`.
+    pub fn expectAllNan(self: *Operand) Error!void {
+        if (self.dtype != .bfloat16 and self.dtype != .float32) return Error.UnsupportedDType;
+        const raw = self.rawBytes();
+        for (0..self.layout.logical_elems) |i| {
+            const off = self.logicalByteOffset(i);
+            const is_nan = switch (self.dtype) {
+                .bfloat16 => blk: {
+                    var bits: u16 = undefined;
+                    @memcpy(std.mem.asBytes(&bits), raw[off .. off + 2]);
+                    break :blk std.math.isNan(qs.bf16ToF32(bits));
+                },
+                .float32 => blk: {
+                    var val: f32 = undefined;
+                    @memcpy(std.mem.asBytes(&val), raw[off .. off + 4]);
+                    break :blk std.math.isNan(val);
+                },
+                else => unreachable,
+            };
+            if (!is_nan) {
+                std.debug.print("[qs_test_operands] '{s}' expected NaN at logical index {d}\n", .{ self.name, i });
+                return Error.ValueMismatch;
+            }
+        }
+        try self.checkPads();
+        self.checked = true;
+    }
+
     /// Determinism / self-parity check against another GPU operand.
     /// Intentionally does NOT mark `self` as checked (PD2: self-parity alone is insufficient).
     pub fn expectSameAs(self: *const Operand, comptime T: type, other: *const Operand) Error!void {
@@ -1869,13 +1920,22 @@ test "qs_test_operands: finish enforces full host-reference check, pad integrity
         try std.testing.expectError(Error.UncheckedOutput, case.finish());
     }
 
-    // 2. expectSameAs alone does NOT satisfy finish().
+    // 2. expectSameAs alone does NOT satisfy finish(), even when `other` IS checked by expectEqual.
     {
         var case = try Case.init(null, std.testing.allocator, .{ .seed = 0x5d9a_0004 });
         defer case.deinit();
         const o1 = try case.output("o1", .uint32, &.{ 2, 3 }, .{});
         const o2 = try case.output("o2", .uint32, &.{ 2, 3 }, .{});
+        const want = [_]u32{ 11, 22, 33, 44, 55, 66 };
+        for (want, 0..) |w, i| {
+            const off1 = o1.logicalByteOffset(i);
+            const off2 = o2.logicalByteOffset(i);
+            @memcpy(o1.rawBytes()[off1 .. off1 + 4], std.mem.asBytes(&w));
+            @memcpy(o2.rawBytes()[off2 .. off2 + 4], std.mem.asBytes(&w));
+        }
         try o1.expectSameAs(u32, o2);
+        try o2.expectEqual(u32, &want);
+        try std.testing.expect(!o1.checked);
         try std.testing.expectError(Error.UncheckedOutput, case.finish());
     }
 
@@ -2044,6 +2104,32 @@ test "qs_test_operands: expectEqual, expectUlp, expectNear, and expectSameAs rej
     try of32.expectF32Rel(&base_f32, MOE_ROUTE_F32_REL);
     of32.checked = false;
 
+    // 6. expectI8Tol and expectAllNan reject mismatches and pass valid operands.
+    const oi8 = try case.output("oi8", .int8, &.{ 2, 3 }, .{});
+    const base_i8 = [_]i8{ -127, -5, 0, 7, 42, 127 };
+    for (base_i8, 0..) |v, i| {
+        const off = oi8.logicalByteOffset(i);
+        oi8.rawBytes()[off] = @bitCast(v);
+    }
+    var bad_i8 = base_i8;
+    bad_i8[5] = 125;
+    try std.testing.expectError(Error.ValueMismatch, oi8.expectI8Tol(&bad_i8, 1));
+    var near_i8 = base_i8;
+    near_i8[5] = 126;
+    try oi8.expectI8Tol(&near_i8, 1);
+
+    const onan = try case.output("onan", .bfloat16, &.{ 2, 3 }, .{});
+    for (0..6) |i| {
+        const off = onan.logicalByteOffset(i);
+        const bits: u16 = if (i == 5) qs.f32ToBf16(1.0) else 0x7FC0;
+        @memcpy(onan.rawBytes()[off .. off + 2], std.mem.asBytes(&bits));
+    }
+    try std.testing.expectError(Error.ValueMismatch, onan.expectAllNan());
+    const nan_bits: u16 = 0x7FC0;
+    const off_nan5 = onan.logicalByteOffset(5);
+    @memcpy(onan.rawBytes()[off_nan5 .. off_nan5 + 2], std.mem.asBytes(&nan_bits));
+    try onan.expectAllNan();
+
     // Mark all outputs checked with their true values and finish cleanly.
     try std.testing.expect(rmsNormFloor(2048, 2.0) > 0.0 and rmsNormFloor(2048, 2.0) < 1e-3);
     try of32.expectEqual(f32, &base_f32);
@@ -2071,4 +2157,86 @@ test "qs_test_operands (#962): Operand.logical checkAllAllocationFailures has no
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
+}
+
+test "qs_test_operands: every expect* method rejects corrupted pad bytes" {
+    var case = try Case.init(null, std.testing.allocator, .{ .seed = 0x5d9a_0008 });
+    defer case.deinit();
+
+    const zero_floors = [_]f32{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+
+    // Padded f32 outputs for expectEqual, expectUlp, expectNear, expectF32Floors, expectF32Rel, expectSameAs.
+    const of32 = try case.output("pad_f32", .float32, &.{ 2, 3 }, .{});
+    const of32_b = try case.output("pad_f32_b", .float32, &.{ 2, 3 }, .{});
+    const base_f32 = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 };
+    for (base_f32, 0..) |v, i| {
+        const oa = of32.logicalByteOffset(i);
+        const ob = of32_b.logicalByteOffset(i);
+        @memcpy(of32.rawBytes()[oa .. oa + 4], std.mem.asBytes(&v));
+        @memcpy(of32_b.rawBytes()[ob .. ob + 4], std.mem.asBytes(&v));
+    }
+    const saved_f32 = of32.rawBytes()[0];
+    of32.rawBytes()[0] ^= 0xFF;
+    try std.testing.expectError(Error.PadCorrupted, of32.expectEqual(f32, &base_f32));
+    try std.testing.expectError(Error.PadCorrupted, of32.expectUlp(f32, &base_f32, 1));
+    try std.testing.expectError(Error.PadCorrupted, of32.expectNear(f32, &base_f32, 1e-3, 1e-3));
+    try std.testing.expectError(Error.PadCorrupted, of32.expectF32Floors(&base_f32, &zero_floors, MOE_ROUTE_F32_REL));
+    try std.testing.expectError(Error.PadCorrupted, of32.expectF32Rel(&base_f32, MOE_ROUTE_F32_REL));
+    try std.testing.expectError(Error.PadCorrupted, of32.expectSameAs(f32, of32_b));
+    try std.testing.expect(!of32.checked);
+    of32.rawBytes()[0] = saved_f32;
+    // Also verify expectSameAs checks `other`'s pads.
+    const saved_f32_b = of32_b.rawBytes()[0];
+    of32_b.rawBytes()[0] ^= 0xFF;
+    try std.testing.expectError(Error.PadCorrupted, of32.expectSameAs(f32, of32_b));
+    of32_b.rawBytes()[0] = saved_f32_b;
+    try of32.expectEqual(f32, &base_f32);
+    try of32_b.expectEqual(f32, &base_f32);
+
+    // Padded bf16 output for expectUlp, expectNear, expectBf16Floors, expectBf16Rel.
+    const obf = try case.output("pad_bf16", .bfloat16, &.{ 2, 3 }, .{});
+    const base_bf = [_]u16{
+        qs.f32ToBf16(1.0), qs.f32ToBf16(2.0), qs.f32ToBf16(3.0),
+        qs.f32ToBf16(4.0), qs.f32ToBf16(5.0), qs.f32ToBf16(6.0),
+    };
+    for (base_bf, 0..) |v, i| {
+        const off = obf.logicalByteOffset(i);
+        @memcpy(obf.rawBytes()[off .. off + 2], std.mem.asBytes(&v));
+    }
+    const saved_bf = obf.rawBytes()[0];
+    obf.rawBytes()[0] ^= 0xFF;
+    try std.testing.expectError(Error.PadCorrupted, obf.expectUlp(u16, &base_bf, 1));
+    try std.testing.expectError(Error.PadCorrupted, obf.expectNear(u16, &base_bf, 1e-3, 1e-3));
+    try std.testing.expectError(Error.PadCorrupted, obf.expectBf16Floors(&base_bf, &zero_floors, BF16_1ULP_REL));
+    try std.testing.expectError(Error.PadCorrupted, obf.expectBf16Rel(&base_bf, BF16_1ULP_REL));
+    try std.testing.expect(!obf.checked);
+    obf.rawBytes()[0] = saved_bf;
+    try obf.expectEqual(u16, &base_bf);
+
+    // Padded i8 output for expectI8Tol.
+    const oi8 = try case.output("pad_i8", .int8, &.{ 2, 3 }, .{});
+    const base_i8 = [_]i8{ -127, -5, 0, 7, 42, 127 };
+    for (base_i8, 0..) |v, i| oi8.rawBytes()[oi8.logicalByteOffset(i)] = @bitCast(v);
+    const saved_i8 = oi8.rawBytes()[0];
+    oi8.rawBytes()[0] ^= 0xFF;
+    try std.testing.expectError(Error.PadCorrupted, oi8.expectI8Tol(&base_i8, 1));
+    try std.testing.expect(!oi8.checked);
+    oi8.rawBytes()[0] = saved_i8;
+    try oi8.expectI8Tol(&base_i8, 0);
+
+    // Padded NaN output for expectAllNan.
+    const onan = try case.output("pad_nan", .bfloat16, &.{ 2, 3 }, .{});
+    const nan_bits: u16 = 0x7FC0;
+    for (0..6) |i| {
+        const off = onan.logicalByteOffset(i);
+        @memcpy(onan.rawBytes()[off .. off + 2], std.mem.asBytes(&nan_bits));
+    }
+    const saved_nan = onan.rawBytes()[0];
+    onan.rawBytes()[0] ^= 0xFF;
+    try std.testing.expectError(Error.PadCorrupted, onan.expectAllNan());
+    try std.testing.expect(!onan.checked);
+    onan.rawBytes()[0] = saved_nan;
+    try onan.expectAllNan();
+
+    try case.finish();
 }

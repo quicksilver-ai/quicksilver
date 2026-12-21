@@ -2924,14 +2924,24 @@ pub fn splitmix64Sign(k_global: u64) f32 {
     return if ((z & 1) == 0) 1.0 else -1.0;
 }
 
+/// Apply device-identical X1 SplitMix64 block sign flips in place (`SplitmixBlockSignHook`:
+/// `blk_in_row = (blocks_per_row != 0) ? (blk % blocks_per_row) : 0`, `k_in_row = blk_in_row * 256 + k_idx`).
+pub fn applyX1SplitmixBlockSign(values: []f32, blocks_per_row: u32) void {
+    for (values, 0..) |*v, i| {
+        const blk: u32 = @intCast(i / 256);
+        const k_idx: u32 = @intCast(i % 256);
+        const blk_in_row: u32 = if (blocks_per_row != 0) (blk % blocks_per_row) else 0;
+        const k_in_row: u64 = @as(u64, blk_in_row) * 256 + @as(u64, k_idx);
+        v.* *= splitmix64Sign(k_in_row);
+    }
+}
+
 fn refX1SplitmixSign(ctx: *tree.CpuRefContext) anyerror!void {
     try ctx.record("x1_splitmix_block_sign");
     const row_stride: usize = if (ctx.cols > 0) ctx.cols else ctx.values.len;
     if (row_stride == 0) return;
-    for (ctx.values, 0..) |*v, i| {
-        const k_col: u64 = @intCast(i % row_stride);
-        v.* *= splitmix64Sign(k_col);
-    }
+    const blocks_per_row: u32 = @intCast(row_stride / 256);
+    applyX1SplitmixBlockSign(ctx.values, blocks_per_row);
 }
 
 fn refX1Fwht256Block(ctx: *tree.CpuRefContext) anyerror!void {
