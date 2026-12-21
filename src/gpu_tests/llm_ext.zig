@@ -1514,74 +1514,115 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
     const ref = qs.llm_ref;
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var data = try ctx.createArena(4 * 1024 * 1024);
-    defer data.deinit();
-    var scratch = try ctx.createArena(4 * 1024 * 1024);
+    const LS = test_operands.LayoutSpec;
+
+    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x6677_8899 });
+    defer case.deinit();
+    var scratch = try case.stepScratch(8 * 1024 * 1024);
     defer scratch.deinit();
-    var rng: u64 = 0x6677_8899_aabb_ccdd;
-    const B: usize = 1;
-    const H: usize = 2;
-    const S: usize = 3;
-    const D: usize = 72; // tail + partial rope dims
+
+    // Multi-batch, distinct dims (B=2, H=3, S=5, D=72 tail + partial rope dims).
+    const d = try case.dims(.{ .B = 2, .H = 3, .S = 5, .D = 72 });
+    const B: usize = @intCast(d.B);
+    const H: usize = @intCast(d.H);
+    const S: usize = @intCast(d.S);
+    const D: usize = @intCast(d.D);
+    const total = B * H * S * D;
+    const log_theta: f64 = @log(@as(f64, 10000.0));
+
+    const ref_y = try std.testing.allocator.alloc(u16, total);
+    defer std.testing.allocator.free(ref_y);
+    const fl_bf = try std.testing.allocator.alloc(f32, total);
+    defer std.testing.allocator.free(fl_bf);
+
     for ([_]bool{ false, true }) |traditional| {
         for ([_]u32{ 64, 32 }) |dims| {
-            const x = try data.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(S), @intCast(D) }, .bfloat16);
-            for (x.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(randUniform(&rng, -2.0, 2.0));
+            // 1. Dense Step.rope path.
+            const x = try case.input("x_bf", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{ .layout = .packed_no_contract });
             var step = try qs.llm.Step.begin(&ctx, &scratch);
-            const y = try step.rope(x, .{ .dims = dims, .offset = 5, .traditional = traditional });
+            const y = try step.rope(x.tensor, .{ .dims = dims, .offset = 5, .traditional = traditional });
             try step.submit();
             _ = try step.wait();
-            const ref_y = try std.testing.allocator.alloc(u16, B * H * S * D);
-            defer std.testing.allocator.free(ref_y);
-            try ref.rope(u16, x.hostSlice(u16).?, ref_y, B, H, S, D, .{ .dims = dims, .offset = 5, .traditional = traditional });
-            // Per-element floor from ropeDimsFloor (exp2/cos/sin fast-math vs oracle exp/cos/sin);
-            // pass-through dims have no trig; plus 2 BF16 ULP for output rounding.
-            const log_theta: f64 = @log(@as(f64, 10000.0));
+
+            // 2. Direct ops.rope on padded `.inner_unit` x (pins b*x_sb + h*x_sh + s*x_ss at qs_ops_norm_reduce.qk.hpp:595).
+            const x_pad = try case.input("x_bf_pad", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
+                .layout = LS.fromContract(qs.ops.rope_contract, .x, .metal_fast_bf16),
+                .set = .{ .literal_u16 = try x.logical(u16) },
+            });
+            const y_pad = try case.output("y_bf_pad", .bfloat16, &.{ d.B, d.H, d.S, d.D }, .{
+                .layout = LS.fromContract(qs.ops.rope_contract, .out, .metal_fast_bf16),
+            });
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_pad.tensor, y_pad.tensor, dims, traditional, 10000.0, 1.0, 5);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const x_l = try x.logical(u16);
+            try ref.rope(u16, x_l, ref_y, B, H, S, D, .{ .dims = dims, .offset = 5, .traditional = traditional });
             for (0..B * H) |bh| {
                 for (0..S) |si| {
-                    const src = x.hostSlice(u16).?[(bh * S + si) * D ..][0..D];
+                    const src = x_l[(bh * S + si) * D ..][0..D];
                     const pos_f: f64 = 5.0 + @as(f64, @floatFromInt(si));
-                    const dst = ref_y[(bh * S + si) * D ..][0..D];
                     for (0..D) |dd| {
-                        const floor = ropeDimsFloor(src, null, dd, dims, traditional, pos_f, log_theta);
-                        try expectBf16Near(dst[dd], y.hostSlice(u16).?[(bh * S + si) * D + dd], floor, BF16_2ULP_REL);
+                        fl_bf[(bh * S + si) * D + dd] = ropeDimsFloor(src, null, dd, dims, traditional, pos_f, log_theta);
                     }
                 }
             }
+            try y_pad.expectBf16Floors(ref_y, fl_bf, test_operands.BF16_2ULP_REL);
+            // Step.rope output must be 0-ULP identical to direct ops.rope on the same logical values.
+            try std.testing.expectEqualSlices(u16, try y_pad.logical(u16), y.hostSlice(u16).?[0..total]);
         }
     }
-    // f32 rope: per-element absolute floor is 8u·(1+|angle|)·(|x0|+|x1|) for rotated dims and 0
-    // for pass-through dims (dd >= 32); the relative bound 4u·(1+|angle|) covers F32 rounding of
-    // the rotated sum and the cos/sin argument error.
-    const xf = try data.allocTensor(&.{ @intCast(B), @intCast(H), @intCast(S), @intCast(D) }, .float32);
-    for (xf.hostSlice(f32).?) |*v| v.* = randUniform(&rng, -2.0, 2.0);
+
+    // f32 rope: both dense Step.rope and direct padded ops.rope (pins qs_ops_norm_reduce.qk.hpp:613).
+    const xf = try case.input("x_f32", .float32, &.{ d.B, d.H, d.S, d.D }, .{ .layout = .packed_no_contract });
     var sf = try qs.llm.Step.begin(&ctx, &scratch);
-    const yf = try sf.rope(xf, .{ .dims = 32, .offset = 7, .traditional = false });
+    const yf = try sf.rope(xf.tensor, .{ .dims = 32, .offset = 7, .traditional = false });
     try sf.submit();
     _ = try sf.wait();
-    const ref_yf = try std.testing.allocator.alloc(f32, B * H * S * D);
+
+    const xf_pad = try case.input("x_f32_pad", .float32, &.{ d.B, d.H, d.S, d.D }, .{
+        .layout = LS.fromContract(qs.ops.rope_contract, .x, .metal_f32),
+        .set = .{ .literal_f32 = try xf.logical(f32) },
+    });
+    const yf_pad = try case.output("y_f32_pad", .float32, &.{ d.B, d.H, d.S, d.D }, .{
+        .layout = LS.fromContract(qs.ops.rope_contract, .out, .metal_f32),
+    });
+    var cbf = try ctx.beginCommandBuffer(true);
+    var encf = try cbf.beginCompute();
+    try qs.ops.rope(ctx.dev, &ctx.pipelines, &encf, xf_pad.tensor, yf_pad.tensor, 32, false, 10000.0, 1.0, 7);
+    encf.end();
+    _ = try cbf.commitAndWait();
+
+    const xf_l = try xf.logical(f32);
+    const ref_yf = try std.testing.allocator.alloc(f32, total);
     defer std.testing.allocator.free(ref_yf);
-    try ref.rope(f32, xf.hostSlice(f32).?, ref_yf, B, H, S, D, .{ .dims = 32, .offset = 7, .traditional = false });
-    {
-        const log_theta: f64 = @log(@as(f64, 10000.0));
-        for (0..B * H) |bh| {
-            for (0..S) |si| {
-                const pos_f: f64 = 7.0 + @as(f64, @floatFromInt(si));
-                for (0..D) |dd| {
-                    // Convert the BF16 helper's formula to the f32 row directly.
-                    const row_off = (bh * S + si) * D;
-                    const xr = xf.hostSlice(f32).?[row_off + dd];
-                    const pair_dd: usize = if (dd >= 32) dd else if (dd < 16) dd else dd - 16;
-                    const d0 = pair_dd;
-                    const d1 = pair_dd + 16;
+    const fl_f32 = try std.testing.allocator.alloc(f32, total);
+    defer std.testing.allocator.free(fl_f32);
+    try ref.rope(f32, xf_l, ref_yf, B, H, S, D, .{ .dims = 32, .offset = 7, .traditional = false });
+    for (0..B * H) |bh| {
+        for (0..S) |si| {
+            const pos_f: f64 = 7.0 + @as(f64, @floatFromInt(si));
+            const row_off = (bh * S + si) * D;
+            for (0..D) |dd| {
+                if (dd >= 32) {
+                    fl_f32[row_off + dd] = 0.0;
+                } else {
+                    const pair_dd: usize = if (dd < 16) dd else dd - 16;
                     const ang: f64 = @abs(pos_f) * @exp(-log_theta * @as(f64, @floatFromInt(2 * pair_dd)) / 32.0);
-                    const n0: f64 = if (dd >= 32) @as(f64, xr) else @abs(@as(f64, xf.hostSlice(f32).?[row_off + d0])) + @abs(@as(f64, xf.hostSlice(f32).?[row_off + d1]));
-                    const floor: f32 = if (dd >= 32) 0 else @floatCast(8.0 * FP32_U * (1.0 + ang) * n0);
-                    try expectF32Near(ref_yf[row_off + dd], yf.hostSlice(f32).?[row_off + dd], floor, 4.0 * @as(f32, @floatCast(FP32_U)) * (1.0 + @as(f32, @floatCast(ang))));
+                    fl_f32[row_off + dd] = test_operands.ropePairFloor(
+                        xf_l[row_off + pair_dd],
+                        xf_l[row_off + pair_dd + 16],
+                        ang,
+                    );
                 }
             }
         }
     }
+    try yf_pad.expectF32Floors(ref_yf, fl_f32, test_operands.MOE_ROUTE_F32_REL);
+    try std.testing.expectEqualSlices(f32, try yf_pad.logical(f32), yf.hostSlice(f32).?[0..total]);
+    try case.finish();
 }
 
 test "gpu: L1.4 qs.llm.Step.appendKV and attention parity vs llm_ref" {
