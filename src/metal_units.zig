@@ -13,6 +13,7 @@ const kg_nax = @import("quickgroup_nax");
 const kg_formats_msl = @import("quickgroup_formats_msl");
 const kg_common_smoke_msl = @import("quickgroup_common_smoke_msl");
 const kg_attn_msl = @import("quickgroup_attn_msl");
+const kg_fusion_msl = @import("quickgroup_fusion_msl");
 
 /// Metal language standard declared per unit.
 pub const MetalStd = enum {
@@ -165,13 +166,15 @@ pub const UnitId = enum {
 };
 
 pub const Unit = struct {
-    id: UnitId,
+    id: ?UnitId = null,
     name: []const u8,
+    fn_name: ?[:0]const u8 = null,
     source: []const u8,
     modes: []const MathMode,
     metal_std: MetalStd,
     aot: AotPolicy = .precompiled,
     jit_reason: ?[]const u8 = null,
+    is_generated: bool = false,
 };
 
 /// Single-owner mapping from `quickgroup_llm.UnitMathMode` to `MathMode`.
@@ -276,11 +279,9 @@ const nax_gemm_fused_all_msl = buildCollapsedNaxUnit(
 
 const nax_splitk_accum_msl: []const u8 = kg_nax.SPLITK_ACCUM_MSL;
 
-/// Single authoritative table of all static Metal compilation units.
-/// Slice 3 (Tier 2) collapses all 32 NAX split-K and 40 NAX fused specializations into
-/// 2 precompiled units plus `qs_mlx_nax_splitk_accum` and `qs_mxfp` (36 entries total across 27 units),
-/// eliminating mid-stream NAX JIT compile stalls when precompilation is enabled.
-pub const units = [_]Unit{
+/// Static Metal compilation units (36 entries across 27 units, including Tier 2 collapsed
+/// NAX split-K and fused specializations, `qs_mlx_nax_splitk_accum`, and `qs_mxfp`).
+pub const static_units = [_]Unit{
     .{
         .id = .qs_nax_ops,
         .name = "qs_nax_ops.metal",
@@ -472,6 +473,59 @@ pub const units = [_]Unit{
     },
 };
 
+fn fusionMathMode(m: kg_fusion_msl.MathMode) MathMode {
+    return switch (m) {
+        .fast => .fast,
+        .precise => .precise,
+        .relaxed => .relaxed,
+        .mlx_safe => .mlx_safe,
+    };
+}
+
+fn fusionMetalStd(s: kg_fusion_msl.MetalStd) MetalStd {
+    return switch (s) {
+        .metal3_2 => .metal3_2,
+        .metal4_0 => .metal4_0,
+    };
+}
+
+fn fusionModesSlice(comptime src_modes: []const kg_fusion_msl.MathMode) []const MathMode {
+    comptime {
+        var arr: [src_modes.len]MathMode = undefined;
+        for (src_modes, 0..) |m, i| {
+            arr[i] = fusionMathMode(m);
+        }
+        const final = arr;
+        return &final;
+    }
+}
+
+pub const generated_fusion_unit_count: usize = kg_fusion_msl.units.len;
+
+/// Single authoritative table of ALL Metal compilation units — static kernel groups AND
+/// generated fusion units (`qs-fusion-gen --device-msl`, #851). No second list exists:
+/// both `scripts/qs_aot.zig` (AOT precompile) and runtime `expectsPrecompiled` consume this table.
+pub const units: [static_units.len + kg_fusion_msl.units.len]Unit = blk: {
+    @setEvalBranchQuota(500_000);
+    var all: [static_units.len + kg_fusion_msl.units.len]Unit = undefined;
+    for (static_units, 0..) |u, i| {
+        all[i] = u;
+    }
+    for (kg_fusion_msl.units, 0..) |fu, i| {
+        all[static_units.len + i] = .{
+            .id = null,
+            .name = fu.name,
+            .fn_name = fu.fn_name,
+            .source = fu.source,
+            .modes = fusionModesSlice(fu.modes),
+            .metal_std = fusionMetalStd(fu.metal_std),
+            .aot = .precompiled,
+            .is_generated = true,
+        };
+    }
+    break :blk all;
+};
+
 /// Single authoritative list of Metal/kernel source file suffixes owned by `metal_units`.
 /// `zigcheck` rule `MU-1` imports this list directly so non-Metal `@embedFile` targets
 /// (such as `.tsv`, `.cu`, `.md`) pass without allow rows and no second suffix list exists.
@@ -483,7 +537,9 @@ pub const METAL_SOURCE_SUFFIXES = [_][]const u8{
 };
 
 comptime {
-    for (units) |u| {
+    @setEvalBranchQuota(500_000);
+    for (units, 0..) |u, idx| {
+        if (u.modes.len == 0) @compileError("metal_units: unit '" ++ u.name ++ "' has empty modes list");
         var matched = false;
         for (METAL_SOURCE_SUFFIXES) |suf| {
             if (std.mem.endsWith(u8, u.name, suf)) {
@@ -492,14 +548,39 @@ comptime {
             }
         }
         if (!matched) @compileError("metal_units: unit '" ++ u.name ++ "' suffix missing from METAL_SOURCE_SUFFIXES");
+        for (units[0..idx]) |prev| {
+            if (std.mem.eql(u8, prev.name, u.name)) {
+                @compileError("metal_units: duplicate unit name '" ++ u.name ++ "'");
+            }
+        }
     }
 }
 
 pub fn get(id: UnitId) Unit {
-    for (units) |u| {
+    for (static_units) |u| {
         if (u.id == id) return u;
     }
     unreachable;
+}
+
+pub fn expectedStaticPrecompiledEntryCount() usize {
+    var total: usize = 0;
+    for (static_units) |u| {
+        if (u.aot == .precompiled) {
+            total += u.modes.len;
+        }
+    }
+    return total;
+}
+
+pub fn expectedGeneratedPrecompiledEntryCount() usize {
+    var total: usize = 0;
+    for (units) |u| {
+        if (u.is_generated and u.aot == .precompiled) {
+            total += u.modes.len;
+        }
+    }
+    return total;
 }
 
 pub fn expectedPrecompiledEntryCount() usize {
@@ -518,15 +599,22 @@ pub fn sourceSha256(src: []const u8) [32]u8 {
     return digest;
 }
 
-/// Returns true iff `source` matches a `.precompiled` static unit in `units` that declares `mode`.
-/// Checks pointer+length fast path first (covers all `.rodata` slices), then exact byte match
-/// (covers runtime-assembled copies such as `assembleFormatsMsl` / `assembleSmokeMsl`).
+pub fn unitSupportsMode(u: Unit, mode: MathMode) bool {
+    for (u.modes) |m| {
+        if (m == mode) return true;
+    }
+    return false;
+}
+
+/// Returns true iff `source` matches a `.precompiled` unit (static or generated fusion) in `units`
+/// that declares `mode`. Checks pointer+length fast path first (covers all `.rodata` slices), then
+/// exact byte match (covers runtime-assembled copies such as `assembleFormatsMsl` / `assembleSmokeMsl`).
 pub fn expectsPrecompiled(source: []const u8, mode: MathMode) bool {
     for (units) |u| {
         if (u.aot != .precompiled) continue;
         if (source.len == u.source.len) {
             if (source.ptr == u.source.ptr or std.mem.eql(u8, source, u.source)) {
-                return supportsMode(u.id, mode);
+                return unitSupportsMode(u, mode);
             }
         }
     }
@@ -535,9 +623,5 @@ pub fn expectsPrecompiled(source: []const u8, mode: MathMode) bool {
 
 /// Returns true iff `mode` is declared in `unit.modes` for `id`.
 pub fn supportsMode(id: UnitId, mode: MathMode) bool {
-    const u = get(id);
-    for (u.modes) |m| {
-        if (m == mode) return true;
-    }
-    return false;
+    return unitSupportsMode(get(id), mode);
 }

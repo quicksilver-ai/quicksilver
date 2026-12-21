@@ -648,6 +648,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     const kg_elem = @import("quickgroup_elem");
     const kg_formats = @import("quickgroup_formats");
     const kg_ops = @import("quickgroup_ops");
+    const fusion_gen = @import("qs_fusion_generated");
     const precompiled_metallibs = @import("precompiled_metallibs");
 
     // Skip explicitly ONLY when built with -Dprecompile-metal=false; never silently pass on missing metallibs.
@@ -775,7 +776,8 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         checks_run += 1;
     }
 
-    if (try checkOptionalNaxSection(ctx.dev.info, "metal_units precompiled Metal 4 NAX metallibs")) {
+    const has_nax = try checkOptionalNaxSection(ctx.dev.info, "metal_units precompiled Metal 4 NAX metallibs");
+    if (has_nax) {
         const nax_checks = [_]struct { src: []const u8, fn_z: [:0]const u8 }{
             .{ .src = qs.ops.NAX_OPS_MSL, .fn_z = "qs_bf16_gemm_nt_nax" },
             .{ .src = qs.mlx_nax_qmm.SOURCE, .fn_z = "qs_q4_g64_mlx_qmv_fast_bf16" },
@@ -804,6 +806,71 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
                 checks_run += 1;
             }
         }
+    }
+
+    // 4b. Generated fusion units (#851): every Metal 3.2 unit (and every Metal 4.0 unit on NAX)
+    // in the single `metal_units.units` list must load from the precompiled metallib with zero JIT.
+    var generated_checked: usize = 0;
+    for (qs.metal_units.units) |u| {
+        if (!u.is_generated or u.aot != .precompiled) continue;
+        if (u.metal_std == .metal4_0 and !has_nax) continue;
+        const fn_z = u.fn_name orelse return error.MissingGeneratedFnName;
+        for (u.modes) |mu_mode| {
+            const rt_mode: qs.types.MathMode = switch (mu_mode) {
+                .fast => .fast,
+                .precise => .precise,
+                .relaxed => .relaxed,
+                .mlx_safe => .mlx_safe,
+            };
+            _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+                .fn_name_z = fn_z,
+                .msl_source = u.source,
+                .math_mode = rt_mode,
+            });
+            try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+                ctx.dev.raw,
+                u.source.ptr,
+                u.source.len,
+                ctx.dev.info.api_version,
+                @intFromEnum(rt_mode),
+            ));
+            checks_run += 1;
+            expected_checks += 1;
+            generated_checked += 1;
+        }
+    }
+    try std.testing.expect(generated_checked > 0);
+
+    // Verify `qs_fusion_generated` caller surface hits the exact same precompiled entries.
+    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        ctx.dev.raw,
+        fusion_gen.smoke_map_identity_metal_msl.ptr,
+        fusion_gen.smoke_map_identity_metal_msl.len,
+        ctx.dev.info.api_version,
+        @intFromEnum(fusion_gen.smoke_map_identity_metal_math_mode),
+    ));
+    if (has_nax) {
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            ctx.dev.raw,
+            fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.ptr,
+            fusion_gen.nax_gemm_i8_b256f_bf16_metal_msl.len,
+            ctx.dev.info.api_version,
+            @intFromEnum(fusion_gen.nax_gemm_i8_b256f_bf16_metal_math_mode),
+        ));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            ctx.dev.raw,
+            fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.ptr,
+            fusion_gen.nax_bf16_gemm_nt_bf16_metal_msl.len,
+            ctx.dev.info.api_version,
+            @intFromEnum(fusion_gen.nax_bf16_gemm_nt_bf16_metal_math_mode),
+        ));
+        try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+            ctx.dev.raw,
+            fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.ptr,
+            fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_msl.len,
+            ctx.dev.info.api_version,
+            @intFromEnum(fusion_gen.nax_int8_gemm_hint4l_g16_bf16_metal_math_mode),
+        ));
     }
 
     // Zero precompiled misses across every declared unit and mode.

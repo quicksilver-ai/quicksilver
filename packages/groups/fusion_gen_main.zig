@@ -13,7 +13,7 @@
 //! Zig module embedding them (never committed to git).
 
 const std = @import("std");
-const kg_common = @import("quickgroup_common");
+const kg_common = @import("quickgroup_common_header");
 const fusion = @import("quickgroup_fusion");
 const c = fusion.contract;
 const tree = fusion.tree;
@@ -203,6 +203,7 @@ const KernelModuleEntry = struct {
     math_order: c.MathOrder,
     group: c.KernelGroup,
     has_params: bool,
+    is_metal4: bool,
 };
 
 const ManifestUnitEntry = struct {
@@ -370,6 +371,45 @@ fn emitManifestTsv(
     return allocator.dupe(u8, buf.written());
 }
 
+fn emitFusionMetalUnitsModule(
+    allocator: std.mem.Allocator,
+    entries: []const KernelModuleEntry,
+) ![]u8 {
+    var zig_mod: std.Io.Writer.Allocating = .init(allocator);
+    defer zig_mod.deinit();
+    const zw = &zig_mod.writer;
+    try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
+    try zw.writeAll("// AUTO-GENERATED build-time table of generated Metal fusion units (never committed).\n");
+    try zw.writeAll("// Consumed by `src/metal_units.zig` so AOT precompilation and runtime use one single list (#851).\n\n");
+    try zw.writeAll("pub const MathMode = enum { fast, precise, relaxed, mlx_safe };\n");
+    try zw.writeAll("pub const MetalStd = enum { metal3_2, metal4_0 };\n\n");
+    try zw.writeAll("pub const UnitSpec = struct {\n");
+    try zw.writeAll("    name: []const u8,\n");
+    try zw.writeAll("    fn_name: [:0]const u8,\n");
+    try zw.writeAll("    source: []const u8,\n");
+    try zw.writeAll("    modes: []const MathMode,\n");
+    try zw.writeAll("    metal_std: MetalStd,\n");
+    try zw.writeAll("};\n\n");
+    try zw.writeAll("pub const units = [_]UnitSpec{\n");
+    for (entries) |entry| {
+        if (!std.mem.eql(u8, entry.be_name, "metal")) continue;
+        const mode = c.pipelineMathMode(entry.math_order, entry.group);
+        const std_tag: []const u8 = if (entry.is_metal4) "metal4_0" else "metal3_2";
+        try zw.print(
+            "    .{{\n" ++
+                "        .name = \"{s}\",\n" ++
+                "        .fn_name = \"qs_fus__{s}\",\n" ++
+                "        .source = @embedFile(\"{s}\"),\n" ++
+                "        .modes = &.{{.{s}}},\n" ++
+                "        .metal_std = .{s},\n" ++
+                "    }},\n",
+            .{ entry.flat_fname, entry.rid, entry.flat_fname, @tagName(mode), std_tag },
+        );
+    }
+    try zw.writeAll("};\n");
+    return allocator.dupe(u8, zig_mod.written());
+}
+
 fn emitFusionKernelsModule(
     allocator: std.mem.Allocator,
     entries: []const KernelModuleEntry,
@@ -379,9 +419,17 @@ fn emitFusionKernelsModule(
     const zw = &zig_mod.writer;
     try zw.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
     try zw.writeAll("// AUTO-GENERATED build-time module of assembled portable fusion kernels (never committed).\n\n");
-    try zw.writeAll("const fusion = @import(\"quickgroup_fusion\");\n\n");
+    try zw.writeAll("const fusion = @import(\"quickgroup_fusion\");\n");
+    try zw.writeAll("const fusion_metal_units = @import(\"quickgroup_fusion_msl\");\n\n");
+    try zw.writeAll("pub const metal_units = fusion_metal_units.units;\n\n");
+    var metal_idx: usize = 0;
     for (entries) |entry| {
-        try zw.print("pub const {s}_{s}_msl: []const u8 = @embedFile(\"{s}\");\n", .{ entry.rid, entry.be_name, entry.flat_fname });
+        if (std.mem.eql(u8, entry.be_name, "metal")) {
+            try zw.print("pub const {s}_{s}_msl: []const u8 = fusion_metal_units.units[{d}].source;\n", .{ entry.rid, entry.be_name, metal_idx });
+            metal_idx += 1;
+        } else {
+            try zw.print("pub const {s}_{s}_msl: []const u8 = @embedFile(\"{s}\");\n", .{ entry.rid, entry.be_name, entry.flat_fname });
+        }
         try zw.print("pub const {s}_{s}_fn: [:0]const u8 = \"qs_fus__{s}\";\n", .{ entry.rid, entry.be_name, entry.rid });
         try zw.print("pub const {s}_{s}_math_order: fusion.contract.MathOrder = .{s};\n", .{ entry.rid, entry.be_name, @tagName(entry.math_order) });
         try zw.print("pub const {s}_{s}_group: fusion.contract.KernelGroup = .{s};\n", .{ entry.rid, entry.be_name, @tagName(entry.group) });
@@ -504,6 +552,7 @@ fn emitDeviceRootMsl(
         .math_order = order,
         .group = group,
         .has_params = abi.hasParamsBinding(),
+        .is_metal4 = is_metal4,
     });
     try manifest_units.append(allocator, .{
         .path = flat_fname,
@@ -628,6 +677,7 @@ fn emitDeviceMslBundle(
                     .math_order = entry.math_order,
                     .group = entry.group,
                     .has_params = habi.hasParamsBinding(),
+                    .is_metal4 = is_metal4,
                 });
                 try manifest_units.append(allocator, .{
                     .path = flat_fname,
@@ -639,6 +689,12 @@ fn emitDeviceMslBundle(
             },
         }
     }
+
+    const metal_units_src = try emitFusionMetalUnitsModule(allocator, mod_entries.items);
+    errdefer allocator.free(metal_units_src);
+    const metal_units_fname = try allocator.dupe(u8, "fusion_metal_units.zig");
+    errdefer allocator.free(metal_units_fname);
+    try outputs.append(allocator, .{ .fname = metal_units_fname, .data = metal_units_src });
 
     const zig_mod_src = try emitFusionKernelsModule(allocator, mod_entries.items);
     defer allocator.free(zig_mod_src);
@@ -741,6 +797,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .math_order = .mlx,
             .group = .smoke,
             .has_params = true,
+            .is_metal4 = false,
         },
         .{
             .rid = "synthetic_fast",
@@ -749,6 +806,7 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .math_order = .fast_lossless,
             .group = .smoke,
             .has_params = true,
+            .is_metal4 = false,
         },
         .{
             .rid = "synthetic_qwen4_d4",
@@ -757,10 +815,21 @@ test "gen_main: emitFusionKernelsModule preserves per-row MathOrder (.mlx and .f
             .math_order = .fast_lossless,
             .group = .qwen4,
             .has_params = false,
+            .is_metal4 = true,
         },
     };
     const emitted = try emitFusionKernelsModule(a, &entries);
     defer a.free(emitted);
+    const mu_emitted = try emitFusionMetalUnitsModule(a, &entries);
+    defer a.free(mu_emitted);
+
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "pub const synthetic_mlx_metal_msl: []const u8 = fusion_metal_units.units[0].source;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted, "pub const synthetic_qwen4_d4_metal_msl: []const u8 = fusion_metal_units.units[2].source;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".name = \"synthetic_mlx_metal.metal\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".modes = &.{.precise}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".modes = &.{.fast}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".modes = &.{.mlx_safe}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mu_emitted, ".metal_std = .metal4_0") != null);
 
     try std.testing.expect(std.mem.indexOf(
         u8,
