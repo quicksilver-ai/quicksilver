@@ -217,6 +217,26 @@ pub fn parseFpModeSpec(spec: []const u8) HsacoError!FpModeContract {
     };
 }
 
+/// Validate that `rel_path` matches `kernels/<chip>/<name>.s` with safe filename characters
+/// (no traversal `..`, no leading `.` or `-`) and that the directory `<chip>` matches `chip`.
+fn isValidContractRelPathForChip(rel_path: []const u8, chip: []const u8) bool {
+    const prefix = "kernels/";
+    if (!std.mem.startsWith(u8, rel_path, prefix)) return false;
+    if (!std.mem.endsWith(u8, rel_path, ".s")) return false;
+    const after_kernels = rel_path[prefix.len..];
+    const slash = std.mem.indexOfScalar(u8, after_kernels, '/') orelse return false;
+    const dir_chip = after_kernels[0..slash];
+    const file = after_kernels[slash + 1 ..];
+    if (!std.mem.eql(u8, dir_chip, chip)) return false;
+    if (file.len <= ".s".len or file[0] == '.' or file[0] == '-' or std.mem.indexOfScalar(u8, file, '/') != null) return false;
+    if (std.mem.indexOf(u8, file, "..") != null) return false;
+    for (file) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-' or ch == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 /// Parse one non-comment data row from `asm_contracts.tsv`.
 pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContract {
     var cols = std.mem.splitScalar(u8, trimmed_line, '\t');
@@ -232,6 +252,7 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     if (rel_path.len == 0 or entry.len == 0) return HsacoError.MalformedContract;
 
     _ = try expectedMachFlagForChip(chip);
+    if (!isValidContractRelPathForChip(rel_path, chip)) return HsacoError.MalformedContract;
     const lds_bytes = std.fmt.parseInt(u32, lds_s, 10) catch return HsacoError.MalformedContract;
     const kernarg_bytes = std.fmt.parseInt(u32, ka_s, 10) catch return HsacoError.MalformedContract;
     const vgpr_count = std.fmt.parseInt(u32, vgpr_s, 10) catch return HsacoError.MalformedContract;
@@ -1025,6 +1046,15 @@ test "hsaco_validator: parseFpModeSpec, parseAsmContractsAlloc, and lookupAsmCon
         ASM_CONTRACTS_HEADER ++ "\n" ++
         "kernels/gfx1201/a.s\tgfx1201\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n";
     try std.testing.expectError(HsacoError.UnknownChip, parseAsmContractsAlloc(a, bad_chip_tsv));
+
+    // Path traversal, dir-vs-chip mismatch, and leading-dash filename all fail closed in the single owner.
+    for ([_][]const u8{
+        ASM_CONTRACTS_HEADER ++ "\n../../etc/x.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
+        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1201/a.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
+        ASM_CONTRACTS_HEADER ++ "\nkernels/gfx1151/-bad.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\n",
+    }) |bad_path_tsv| {
+        try std.testing.expectError(HsacoError.MalformedContract, parseAsmContractsAlloc(a, bad_path_tsv));
+    }
 }
 
 fn replaceFirstAlloc(allocator: std.mem.Allocator, haystack: []const u8, needle: []const u8, replacement: []const u8) ![]u8 {
@@ -1035,6 +1065,161 @@ fn replaceFirstAlloc(allocator: std.mem.Allocator, haystack: []const u8, needle:
     try out.appendSlice(allocator, replacement);
     try out.appendSlice(allocator, haystack[idx + needle.len ..]);
     return out.toOwnedSlice(allocator);
+}
+
+fn replaceAfterAnchorAlloc(
+    allocator: std.mem.Allocator,
+    haystack: []const u8,
+    anchor: []const u8,
+    needle: []const u8,
+    replacement: []const u8,
+) ![]u8 {
+    const a_idx = std.mem.indexOf(u8, haystack, anchor) orelse return error.TestAnchorNotFound;
+    const rel_idx = std.mem.indexOf(u8, haystack[a_idx..], needle) orelse return error.TestNeedleNotFound;
+    const idx = a_idx + rel_idx;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, haystack[0..idx]);
+    try out.appendSlice(allocator, replacement);
+    try out.appendSlice(allocator, haystack[idx + needle.len ..]);
+    return out.toOwnedSlice(allocator);
+}
+
+test "hsaco_validator: kills e_flags chip-mismatch and duplicate-mach-flag mutants" {
+    const a = std.testing.allocator;
+
+    // Wrong EF_AMDGPU_MACH_* flag in binary fails ChipMismatch (both HSACO and ET_REL).
+    const wrong_flag_hsaco = try replaceFirstAlloc(
+        a,
+        FIXTURE_ASM_HSACO_JSON,
+        "\"EF_AMDGPU_MACH_AMDGCN_GFX1151\"",
+        "\"EF_AMDGPU_MACH_AMDGCN_GFX1201\"",
+    );
+    defer a.free(wrong_flag_hsaco);
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        validateHsacoJson(a, wrong_flag_hsaco, FIXTURE_CONTRACT, true, &.{}),
+    );
+
+    const wrong_flag_rel = try replaceFirstAlloc(
+        a,
+        FIXTURE_SMOKE_ET_REL_JSON,
+        "\"EF_AMDGPU_MACH_AMDGCN_GFX1151\"",
+        "\"EF_AMDGPU_MACH_AMDGCN_GFX1201\"",
+    );
+    defer a.free(wrong_flag_rel);
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        validateRelocatableObjectJson(a, wrong_flag_rel, "gfx1151"),
+    );
+
+    // Duplicate EF_AMDGPU_MACH_* flags in Flags array fails ChipMismatch.
+    const dup_flag_hsaco = try replaceFirstAlloc(
+        a,
+        FIXTURE_ASM_HSACO_JSON,
+        "{\"Name\":\"EF_AMDGPU_MACH_AMDGCN_GFX1151\",\"Value\":74}",
+        "{\"Name\":\"EF_AMDGPU_MACH_AMDGCN_GFX1151\",\"Value\":74},{\"Name\":\"EF_AMDGPU_MACH_AMDGCN_GFX1151\",\"Value\":74}",
+    );
+    defer a.free(dup_flag_hsaco);
+    try std.testing.expectError(
+        HsacoError.ChipMismatch,
+        validateHsacoJson(a, dup_flag_hsaco, FIXTURE_CONTRACT, true, &.{}),
+    );
+}
+
+test "hsaco_validator: kills primary and extra symbol shape, kd size, duplicate-primary, and entry-offset reloc mutants" {
+    const a = std.testing.allocator;
+
+    // 1. Primary function symbol shape/size mutants -> InvalidEntrySymbol.
+    const primary_fn_anchor = "\"Name\":\"qs_asm_fixture_noop\"";
+    for ([_]struct { old: []const u8, new: []const u8 }{
+        .{ .old = "\"Binding\":{\"Name\":\"Global\"", .new = "\"Binding\":{\"Name\":\"Local\"" },
+        .{ .old = "\"Type\":{\"Name\":\"Function\"", .new = "\"Type\":{\"Name\":\"Object\"" },
+        .{ .old = "\"Section\":{\"Name\":\".text\"", .new = "\"Section\":{\"Name\":\".rodata\"" },
+        .{ .old = "\"Size\":4,", .new = "\"Size\":0," },
+    }) |m| {
+        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_ASM_HSACO_JSON, primary_fn_anchor, m.old, m.new);
+        defer a.free(mut);
+        try std.testing.expectError(
+            HsacoError.InvalidEntrySymbol,
+            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &.{}),
+        );
+    }
+
+    // 2. Primary `.kd` descriptor symbol shape/size mutants -> InvalidDescriptorSymbol.
+    const primary_kd_anchor = "\"Name\":\"qs_asm_fixture_noop.kd\"";
+    for ([_]struct { old: []const u8, new: []const u8 }{
+        .{ .old = "\"Binding\":{\"Name\":\"Global\"", .new = "\"Binding\":{\"Name\":\"Local\"" },
+        .{ .old = "\"Type\":{\"Name\":\"Object\"", .new = "\"Type\":{\"Name\":\"Function\"" },
+        .{ .old = "\"Section\":{\"Name\":\".rodata\"", .new = "\"Section\":{\"Name\":\".text\"" },
+        .{ .old = "\"Size\":64,", .new = "\"Size\":32," },
+    }) |m| {
+        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_ASM_HSACO_JSON, primary_kd_anchor, m.old, m.new);
+        defer a.free(mut);
+        try std.testing.expectError(
+            HsacoError.InvalidDescriptorSymbol,
+            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &.{}),
+        );
+    }
+
+    // 3. Primary `.kd -> fn` entry-offset relocation mutant -> EntryOffsetMismatch.
+    {
+        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_ASM_HSACO_JSON, primary_fn_anchor, "\"Value\":4864,", "\"Value\":4868,");
+        defer a.free(mut);
+        try std.testing.expectError(
+            HsacoError.EntryOffsetMismatch,
+            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &.{}),
+        );
+    }
+
+    // 4. Extra entry duplicating `contract.entry` -> DuplicateEntrySymbol.
+    try std.testing.expectError(
+        HsacoError.DuplicateEntrySymbol,
+        validateHsacoJson(a, FIXTURE_COMBINED_HSACO_JSON, FIXTURE_CONTRACT, true, &.{"qs_asm_fixture_noop"}),
+    );
+
+    // 5. Extra function symbol shape/size mutants -> MissingExtraEntrySymbol.
+    const extra_entries = [_][]const u8{"qs_common_smoke_bf16"};
+    const extra_fn_anchor = "\"Name\":\"qs_common_smoke_bf16\"";
+    for ([_]struct { old: []const u8, new: []const u8 }{
+        .{ .old = "\"Binding\":{\"Name\":\"Global\"", .new = "\"Binding\":{\"Name\":\"Local\"" },
+        .{ .old = "\"Type\":{\"Name\":\"Function\"", .new = "\"Type\":{\"Name\":\"Object\"" },
+        .{ .old = "\"Section\":{\"Name\":\".text\"", .new = "\"Section\":{\"Name\":\".rodata\"" },
+        .{ .old = "\"Size\":1520,", .new = "\"Size\":0," },
+    }) |m| {
+        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_COMBINED_HSACO_JSON, extra_fn_anchor, m.old, m.new);
+        defer a.free(mut);
+        try std.testing.expectError(
+            HsacoError.MissingExtraEntrySymbol,
+            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &extra_entries),
+        );
+    }
+
+    // 6. Extra `.kd` descriptor symbol shape/size mutants -> MissingExtraEntrySymbol.
+    const extra_kd_anchor = "\"Name\":\"qs_common_smoke_bf16.kd\"";
+    for ([_]struct { old: []const u8, new: []const u8 }{
+        .{ .old = "\"Binding\":{\"Name\":\"Global\"", .new = "\"Binding\":{\"Name\":\"Local\"" },
+        .{ .old = "\"Type\":{\"Name\":\"Object\"", .new = "\"Type\":{\"Name\":\"Function\"" },
+        .{ .old = "\"Section\":{\"Name\":\".rodata\"", .new = "\"Section\":{\"Name\":\".text\"" },
+        .{ .old = "\"Size\":64,", .new = "\"Size\":32," },
+    }) |m| {
+        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_COMBINED_HSACO_JSON, extra_kd_anchor, m.old, m.new);
+        defer a.free(mut);
+        try std.testing.expectError(
+            HsacoError.MissingExtraEntrySymbol,
+            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &extra_entries),
+        );
+    }
+
+    // 7. Extra `.kd -> fn` entry-offset relocation mutant -> EntryOffsetMismatch.
+    {
+        const mut = try replaceAfterAnchorAlloc(a, FIXTURE_COMBINED_HSACO_JSON, extra_fn_anchor, "\"Value\":9984,", "\"Value\":9988,");
+        defer a.free(mut);
+        try std.testing.expectError(
+            HsacoError.EntryOffsetMismatch,
+            validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, &extra_entries),
+        );
+    }
 }
 
 test "hsaco_validator: NT_AMDGPU_METADATA cross-check passes on real C++ entry and kills per-field mutants" {

@@ -2390,10 +2390,12 @@ test "kernel-groups-check: R2 rejects .qkh.hpp in backends.tsv, missing standalo
         try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/kernels/gfx1151/qsa_samp_topk.s", "// asm\n");
         try runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST);
 
-        // Mutate backend to metal,hip and rdna4_hsa -> both must fail InvalidAssemblyBackend.
+        // Mutate backend to metal,hip, cuda,hip, rdna4_hsa, and rdna4_hsa,hip -> all must fail InvalidAssemblyBackend.
         for ([_][]const u8{
             "kernels/gfx1151/qsa_samp_topk.s\tmetal,hip\tprecise\n",
+            "kernels/gfx1151/qsa_samp_topk.s\tcuda,hip\tprecise\n",
             "kernels/gfx1151/qsa_samp_topk.s\trdna4_hsa\tprecise\n",
+            "kernels/gfx1151/qsa_samp_topk.s\trdna4_hsa,hip\tprecise\n",
         }) |bad_btsv| {
             try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/rdna_sampling/backends.tsv", bad_btsv);
             try std.testing.expectError(
