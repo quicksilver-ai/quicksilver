@@ -479,3 +479,31 @@ test "fsopen: replaceFile and removeStaleTemps handle 255-byte leaf names" {
     defer a.free(still_there);
     try testing.expectEqualStrings("long-v2", still_there);
 }
+
+test "fsopen: canonicalPath resolves symlinks and relative paths and refuses invalid inputs" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "real_proj");
+    const real_path = try std.fmt.allocPrint(a, "{s}/real_proj", .{root});
+    defer a.free(real_path);
+    const link_path = try std.fmt.allocPrint(a, "{s}/link_proj", .{root});
+    defer a.free(link_path);
+    try symlinkPath(a, "real_proj", link_path);
+
+    const c_real = try fsopen.canonicalPath(a, real_path);
+    defer a.free(c_real);
+    const c_link = try fsopen.canonicalPath(a, link_path);
+    defer a.free(c_link);
+    try testing.expectEqualStrings(c_real, c_link);
+
+    const missing = try std.fmt.allocPrint(a, "{s}/does-not-exist", .{root});
+    defer a.free(missing);
+    try testing.expectError(fsopen.Error.NotFound, fsopen.canonicalPath(a, missing));
+    try testing.expectError(fsopen.Error.PathEscape, fsopen.canonicalPath(a, ""));
+    try testing.expectError(fsopen.Error.PathEscape, fsopen.canonicalPath(a, "bad\x00path"));
+}

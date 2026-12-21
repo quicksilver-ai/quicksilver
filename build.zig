@@ -431,7 +431,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "capability", .module = capability_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
-            .{ .name = "devmatch", .module = devmatch_mod },
+            .{ .name = "quickdevice", .module = qdev_mod },
             .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
@@ -491,7 +491,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "capability", .module = capability_mod },
                 .{ .name = "op_contract", .module = op_contract_mod },
                 .{ .name = "lifecycle_handle", .module = lifecycle_handle_mod },
-                .{ .name = "devmatch", .module = devmatch_mod },
+                .{ .name = "quickdevice", .module = qdev_mod },
                 .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
                 .{ .name = "quickgroup_elem", .module = kg_elem_mod },
                 .{ .name = "quickgroup_llm", .module = kg_llm_mod },
@@ -2765,6 +2765,27 @@ pub fn build(b: *std.Build) void {
     kg_attn_step.dependOn(&run_kg_attn.step);
     test_step.dependOn(kg_attn_step);
 
+    // Test-only single owner for GPU kernel test operands, SplitMix seeding, layouts, and checks.
+    // Wired ONLY into test artifacts (never imported by `src/root.zig` or served builds).
+    const qs_test_operands_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_operands.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "op_contract", .module = op_contract_mod },
+        },
+    });
+    const qs_test_operands_tests = b.addTest(.{
+        .filters = filters,
+        .name = "test-operands-test",
+        .root_module = qs_test_operands_mod,
+    });
+    const run_qs_test_operands = b.addRunArtifact(qs_test_operands_tests);
+    const qs_test_operands_step = b.step("test-operands-test", "Run qs_test_operands headless CPU self-tests (PD1/PD2/PD3)");
+    qs_test_operands_step.dependOn(&run_qs_test_operands.step);
+    test_step.dependOn(qs_test_operands_step);
+
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
         .root_source_file = b.path("src/gpu_tests.zig"),
@@ -2773,6 +2794,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
@@ -2843,6 +2865,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
             .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
         },
@@ -2917,6 +2940,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .imports = &.{
                     .{ .name = "quicksilver", .module = qs_test_mod },
+                    .{ .name = "qs_test_operands", .module = qs_test_operands_mod },
                     .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
                     .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
                     .{ .name = "microbench_core", .module = mb_core_mod },

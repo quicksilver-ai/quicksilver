@@ -44,7 +44,7 @@ libs:
     source: path
     path: ../libs/mit
 YAML
-"$qpk" install --endpoint metal --no-build >"$logs/install.log" 2>&1 || fail "$logs/install.log"
+"$qpk" install --endpoint metal --device apple-m4 --no-build >"$logs/install.log" 2>&1 || fail "$logs/install.log"
 "$qpk" licenses >"$logs/licenses.log" 2>&1 || fail "$logs/licenses.log"
 grep -Fq '[libs] mit (direct): spdx=MIT' "$logs/licenses.log" || fail "$logs/licenses.log"
 grep -Fq -- '-> OK' "$logs/licenses.log" || fail "$logs/licenses.log"
@@ -68,7 +68,7 @@ libs:
     source: path
     path: ../libs/gpl
 YAML
-"$qpk" install --endpoint metal --no-build >"$logs/install.log" 2>&1 || fail "$logs/install.log"
+"$qpk" install --endpoint metal --device apple-m4 --no-build >"$logs/install.log" 2>&1 || fail "$logs/install.log"
 grep -Fq 'license: GPL-3.0' quickpack.lock || fail quickpack.lock
 cat > quickpack.yaml <<'YAML'
 package:

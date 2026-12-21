@@ -303,3 +303,58 @@ test "qsenv.formatNames emits every TABLE row name one per line" {
     }
     try std.testing.expectEqual(qsenv.TABLE.len, count);
 }
+
+test "qsenv.Config QUICKSILVER_ENDPOINT is owned across libquicksilver, quickdevice, and qpk (#826)" {
+    var diag: qsenv.ParseDiagnostic = .{};
+
+    inline for (.{ qsenv.Image.libquicksilver, qsenv.Image.quickdevice, qsenv.Image.qpk }) |img| {
+        const unset_cfg = try qsenv.Config.initForImageFromLookup(
+            img,
+            SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = null },
+            SingleVarLookup.lookup,
+            &diag,
+        );
+        try std.testing.expectEqual(@as(?[]const u8, null), unset_cfg.get(.endpoint));
+
+        const empty_cfg = try qsenv.Config.initForImageFromLookup(
+            img,
+            SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = "" },
+            SingleVarLookup.lookup,
+            &diag,
+        );
+        try std.testing.expectEqual(@as(?[]const u8, null), empty_cfg.get(.endpoint));
+
+        const set_cfg = try qsenv.Config.initForImageFromLookup(
+            img,
+            SingleVarLookup{ .key = "QUICKSILVER_ENDPOINT", .val = "rdna4" },
+            SingleVarLookup.lookup,
+            &diag,
+        );
+        try std.testing.expectEqualStrings("rdna4", set_cfg.get(.endpoint).?);
+    }
+}
+
+test "qsenv.Config.initForImageFromLookup(.qpk) looks up every readable row and zero export-only rows" {
+    const Counter = struct {
+        total: usize = 0,
+        export_only_hits: usize = 0,
+        fn lookup(self: *@This(), key: [:0]const u8) ?[]const u8 {
+            self.total += 1;
+            for (qsenv.TABLE) |row| {
+                if (std.mem.eql(u8, row.name, key) and row.direction == .@"export") {
+                    self.export_only_hits += 1;
+                }
+            }
+            return null;
+        }
+    };
+    var expected_readable: usize = 0;
+    for (qsenv.TABLE) |row| {
+        if (row.images.qpk and row.direction.isReadable()) expected_readable += 1;
+    }
+    var counter: Counter = .{};
+    var diag: qsenv.ParseDiagnostic = .{};
+    _ = try qsenv.Config.initForImageFromLookup(.qpk, &counter, Counter.lookup, &diag);
+    try std.testing.expectEqual(expected_readable, counter.total);
+    try std.testing.expectEqual(@as(usize, 0), counter.export_only_hits);
+}

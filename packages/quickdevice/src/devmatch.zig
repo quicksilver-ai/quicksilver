@@ -24,6 +24,8 @@
 
 const std = @import("std");
 const qsyaml = @import("qsyaml");
+const backend_catalog = @import("backend_catalog");
+const qsenv = @import("qsenv");
 pub const profile = @import("profile.zig");
 pub const yaml = @import("yaml.zig");
 
@@ -63,6 +65,7 @@ pub const SealError = ValidateError || error{
     MissingFallback,
     FallbackCycle,
     ChildViolatesParent,
+    InvalidVariantExtends,
     AmbiguousOffChain,
 };
 
@@ -111,14 +114,28 @@ fn validateCount(val: ?u32) ValidateError!void {
 /// Single recipe-name rule shared by `quickdevice check`, `qpk`, and `qs_device_select_yaml`:
 /// non-empty, no surrounding whitespace, no wildcards, `<= 128` chars, and identifier-safe
 /// `[A-Za-z0-9_.-]` with no leading `-` and no `..`.
+fn validateRecipeSegment(seg: []const u8) ParseError!void {
+    try validateExactValue(seg);
+    if (seg[0] == '-' or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.InvalidName;
+    if (std.mem.indexOf(u8, seg, "..") != null) return error.InvalidName;
+    for (seg) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return error.InvalidName;
+    }
+}
+
 pub fn validateRecipeName(raw: []const u8) ParseError!void {
     try validateExactValue(raw);
     if (raw.len > 128) return error.InvalidName;
-    if (raw[0] == '-' or std.mem.eql(u8, raw, ".") or std.mem.eql(u8, raw, "..")) return error.InvalidName;
-    if (std.mem.indexOf(u8, raw, "..") != null) return error.InvalidName;
-    for (raw) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return error.InvalidName;
+    if (std.mem.indexOfScalar(u8, raw, '@')) |at| {
+        const base = raw[0..at];
+        const variant = raw[at + 1 ..];
+        if (base.len == 0 or variant.len == 0) return error.InvalidName;
+        if (std.mem.indexOfScalar(u8, variant, '@') != null) return error.InvalidName;
+        try validateRecipeSegment(base);
+        try validateRecipeSegment(variant);
+        return;
     }
+    try validateRecipeSegment(raw);
 }
 
 /// Single entry-name rule for a parsed recipe: the declared name (`recipe.name` or top-level
@@ -134,11 +151,15 @@ pub fn resolveEntryName(allocator: Allocator, parsed: *const ParsedTarget, yaml_
     return std.fmt.allocPrint(allocator, "unnamed-{s}", .{hex[0..]});
 }
 
-fn tokenListHas(tokens: []const []const u8, want: []const u8) bool {
-    for (tokens) |tok| {
-        if (isKnown(tok) and std.ascii.eqlIgnoreCase(tok, want)) return true;
+fn tokenListIndex(tokens: []const []const u8, want: []const u8) ?usize {
+    for (tokens, 0..) |tok, idx| {
+        if (isKnown(tok) and std.ascii.eqlIgnoreCase(tok, want)) return idx;
     }
-    return false;
+    return null;
+}
+
+fn tokenListHas(tokens: []const []const u8, want: []const u8) bool {
+    return tokenListIndex(tokens, want) != null;
 }
 
 // ── Unified Device Record (MatchProfile) ─────────────────────────────────────
@@ -166,6 +187,8 @@ pub const MatchProfile = struct {
     runtime_abi: []const u8 = "",
     driver_version: []const u8 = "",
     features: []const []const u8 = &.{},
+    /// Parallel per-feature origins matching `features` (empty means all features unattested).
+    features_origins: []const profile.Origin = &.{},
     tags: []const []const u8 = &.{},
 
     pub fn fromDeviceProfile(p: *const DeviceProfile) MatchProfile {
@@ -187,19 +210,20 @@ pub const MatchProfile = struct {
             .runtime_abi = if (profile.isUnsetString(p.runtime_abi)) "" else p.runtime_abi,
             .driver_version = if (profile.isUnsetString(p.driver_version)) "" else p.driver_version,
             .features = p.features,
+            .features_origins = p.features_origins.items,
             .tags = p.tags,
         };
     }
 
     pub fn withEndpoint(self: MatchProfile, explicit_endpoint: ?[]const u8) MatchProfile {
         var copy = self;
-        copy.endpoint = resolveDeviceEndpoint(explicit_endpoint, &self);
+        copy.endpoint = effectiveMatchEndpoint(explicit_endpoint, &self);
         return copy;
     }
 
     /// Formats the detected profile summary for no-match diagnostics.
     pub fn formatSummary(self: *const MatchProfile, allocator: Allocator) Allocator.Error![]u8 {
-        const ep = resolveDeviceEndpoint(null, self);
+        const ep = effectiveMatchEndpoint(null, self);
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         errdefer buf.deinit(allocator);
 
@@ -217,9 +241,9 @@ pub const MatchProfile = struct {
     }
 };
 
-/// Canonical device endpoint rule shared across `quickdevice` and `qpk`:
-/// `--endpoint` override, else `profile.endpoint`, else `profile.endpoints[0]`, else `""`.
-pub fn resolveDeviceEndpoint(explicit_endpoint: ?[]const u8, p: *const MatchProfile) []const u8 {
+/// Internal target-predicate endpoint view: prefers `explicit_endpoint`, else `p.endpoint`,
+/// else `p.endpoints[0]`, else `""`. Host backend selection is owned solely by `resolveBackend` (#826).
+fn effectiveMatchEndpoint(explicit_endpoint: ?[]const u8, p: *const MatchProfile) []const u8 {
     if (explicit_endpoint) |ep| {
         const trimmed = std.mem.trim(u8, ep, " \t\r\n");
         if (isKnown(trimmed)) return trimmed;
@@ -231,6 +255,563 @@ pub fn resolveDeviceEndpoint(explicit_endpoint: ?[]const u8, p: *const MatchProf
         if (isKnown(first)) return first;
     }
     return "";
+}
+
+// ── Single-Owner Backend & Device Resolution Core (R7 / R7a, #826) ──────────
+
+pub const SelectionRule = enum {
+    explicit_flag,
+    env_var,
+    saved_choice,
+    single_device,
+    cpu_fallback,
+    declared_file,
+
+    pub fn asString(self: SelectionRule) []const u8 {
+        return switch (self) {
+            .explicit_flag => "--endpoint",
+            .env_var => qsenv.name(.endpoint),
+            .saved_choice => "saved choice",
+            .single_device => "single GPU device",
+            .cpu_fallback => "cpu fallback",
+            .declared_file => "declared device file",
+        };
+    }
+};
+
+/// Per-device list of backends defined by recipes (for R7a multi-GPU prompting).
+pub const DeviceBackends = struct {
+    device_id: []const u8,
+    backends: []const []const u8,
+};
+
+pub const DeviceChoice = struct {
+    device_id: []const u8 = "",
+    chip: []const u8 = "",
+    backends: []const []const u8 = &.{},
+
+    pub fn deinit(self: *DeviceChoice, allocator: Allocator) void {
+        profile.freeStr(allocator, self.device_id);
+        profile.freeStr(allocator, self.chip);
+        profile.freeStrList(allocator, self.backends);
+        self.* = .{};
+    }
+};
+
+/// Structured detail populated when `resolveBackend` returns `error.BackendChoiceNeeded`,
+/// `error.UnsupportedEndpoint`, or `error.NoUsableBackend`.
+pub const BackendChoicePrompt = struct {
+    choices: []DeviceChoice = &.{},
+    message: []u8 = &.{},
+
+    pub fn formatRefusal(self: *const BackendChoicePrompt, allocator: Allocator) ![]u8 {
+        if (self.message.len > 0) return allocator.dupe(u8, self.message);
+        return formatChoiceMessage(allocator, "backend choice required:", self.choices);
+    }
+
+    pub fn deinit(self: *BackendChoicePrompt, allocator: Allocator) void {
+        for (self.choices) |*c| c.deinit(allocator);
+        if (self.choices.len > 0) allocator.free(self.choices);
+        if (self.message.len > 0) allocator.free(self.message);
+        self.* = .{};
+    }
+};
+
+pub const SavedChoice = struct {
+    project_dir: []const u8 = "",
+    device_id: []const u8 = "",
+    backend: []const u8 = "",
+
+    pub fn deinit(self: *SavedChoice, allocator: Allocator) void {
+        profile.freeStr(allocator, self.project_dir);
+        profile.freeStr(allocator, self.device_id);
+        profile.freeStr(allocator, self.backend);
+        self.* = .{};
+    }
+};
+
+pub const ProbeDeviceView = struct {
+    id: []const u8,
+    chip: []const u8,
+    endpoints: []const []const u8,
+
+    pub fn supportsBackend(self: ProbeDeviceView, backend: []const u8) bool {
+        for (self.endpoints) |ep| {
+            if (std.ascii.eqlIgnoreCase(ep, backend)) return true;
+        }
+        return false;
+    }
+};
+
+pub const HostProbeView = struct {
+    host_chip: []const u8 = "",
+    gpus: []const ProbeDeviceView = &.{},
+
+    pub fn findGpuIndexById(self: HostProbeView, id: []const u8) ?usize {
+        for (self.gpus, 0..) |g, i| {
+            if (std.ascii.eqlIgnoreCase(g.id, id)) return i;
+        }
+        return null;
+    }
+};
+
+pub const PureResolveOptions = struct {
+    explicit_endpoint: ?[]const u8 = null,
+    env_endpoint: ?[]const u8 = null,
+    /// Backends the package/engine/runtime provides (each validated against `backend_catalog` + `"cpu"`).
+    /// `null` means "caller has no package view" (permitted only for explicit override / declared file;
+    /// step 3 and 0-GPU refuse with `error.NoUsableBackend` when `provided == null`).
+    provided: ?[]const []const u8 = null,
+    /// Optional per-device recipe-defined backends (R7a multi-GPU filter).
+    device_defined_backends: ?[]const DeviceBackends = null,
+};
+
+pub const PureResolution = struct {
+    /// Index into `HostProbeView.gpus` if a probed GPU was chosen, or `null` for CPU / declared file.
+    gpu_index: ?usize = null,
+    /// Canonical backend shorthand (`"metal"`, `"cuda"`, `"rdna4"`, `"hip"`, `"cpu"`).
+    backend: []const u8 = "",
+    rule: SelectionRule = .single_device,
+};
+
+pub const BackendResolveError = error{
+    BackendChoiceNeeded,
+    UnsupportedEndpoint,
+    NoUsableBackend,
+    InvalidEndpoint,
+} || Allocator.Error;
+
+/// True iff `ep` is a recognized canonical backend shorthand (`metal`, `cuda`, `rdna4`, `hip`, `cpu`).
+pub fn isKnownBackendName(ep: []const u8) bool {
+    return canonicalBackendName(ep) != null;
+}
+
+/// Normalizes a backend shorthand to canonical lowercase (`"metal"`, `"cuda"`, `"rdna4"`, `"hip"`, `"cpu"`).
+pub fn canonicalBackendName(raw: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(trimmed, "cpu")) return "cpu";
+    if (backend_catalog.byShorthand(trimmed)) |entry| return entry.shorthand;
+    return null;
+}
+
+fn strListContains(list: []const []const u8, needle: []const u8) bool {
+    for (list) |item| {
+        if (std.ascii.eqlIgnoreCase(item, needle)) return true;
+    }
+    return false;
+}
+
+fn validateBackendList(list: []const []const u8) error{InvalidEndpoint}!void {
+    for (list) |item| {
+        if (canonicalBackendName(item) == null) return error.InvalidEndpoint;
+    }
+}
+
+fn filterBackendsForGpu(
+    allocator: Allocator,
+    gpu: ProbeDeviceView,
+    provided: ?[]const []const u8,
+    device_defined: ?[]const DeviceBackends,
+) Allocator.Error![]const []const u8 {
+    var allowed_by_recipes: ?[]const []const u8 = null;
+    if (device_defined) |defs| {
+        for (defs) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.device_id, gpu.id)) {
+                allowed_by_recipes = entry.backends;
+                break;
+            }
+        }
+    }
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (out.items) |s| allocator.free(s);
+        out.deinit(allocator);
+    }
+    for (gpu.endpoints) |ep| {
+        const canon = canonicalBackendName(ep) orelse continue;
+        if (provided) |prov| {
+            if (!strListContains(prov, canon)) continue;
+        }
+        if (allowed_by_recipes) |defs| {
+            if (!strListContains(defs, canon)) continue;
+        }
+        if (!strListContains(out.items, canon)) {
+            try out.append(allocator, try allocator.dupe(u8, canon));
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn buildChoiceList(
+    allocator: Allocator,
+    host: HostProbeView,
+    opts: PureResolveOptions,
+) Allocator.Error![]DeviceChoice {
+    var list: std.ArrayListUnmanaged(DeviceChoice) = .empty;
+    errdefer {
+        for (list.items) |*c| c.deinit(allocator);
+        list.deinit(allocator);
+    }
+    if (host.gpus.len > 0) {
+        // Multi-GPU / GPU-present list: ONLY devices with >= 1 usable backend (Candidate rule A, #826).
+        for (host.gpus) |g| {
+            const eps = try filterBackendsForGpu(allocator, g, opts.provided, opts.device_defined_backends);
+            if (eps.len == 0) {
+                allocator.free(eps);
+                continue;
+            }
+            errdefer profile.freeStrList(allocator, eps);
+            const id_copy = try profile.dupStr(allocator, g.id);
+            errdefer profile.freeStr(allocator, id_copy);
+            const chip_copy = try profile.dupStr(allocator, g.chip);
+            errdefer profile.freeStr(allocator, chip_copy);
+            try list.append(allocator, .{
+                .device_id = id_copy,
+                .chip = chip_copy,
+                .backends = eps,
+            });
+        }
+    } else if (opts.provided) |prov| {
+        // 0-GPU list: ONLY runnable CPU backend (never offer GPU backends when no GPU exists, #826).
+        if (strListContains(prov, "cpu")) {
+            const eps = try allocator.alloc([]const u8, 1);
+            errdefer allocator.free(eps);
+            eps[0] = try allocator.dupe(u8, "cpu");
+            errdefer allocator.free(eps[0]);
+            const id_copy = try profile.dupStr(allocator, "cpu");
+            errdefer profile.freeStr(allocator, id_copy);
+            const chip_copy = try profile.dupStr(allocator, host.host_chip);
+            errdefer profile.freeStr(allocator, chip_copy);
+            try list.append(allocator, .{
+                .device_id = id_copy,
+                .chip = chip_copy,
+                .backends = eps,
+            });
+        }
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn formatHostBackendsList(allocator: Allocator, host: HostProbeView) Allocator.Error![]u8 {
+    var seen: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer seen.deinit(allocator);
+    for (host.gpus) |g| {
+        for (g.endpoints) |ep| {
+            const canon = canonicalBackendName(ep) orelse continue;
+            if (!strListContains(seen.items, canon)) try seen.append(allocator, canon);
+        }
+    }
+    if (seen.items.len == 0) return allocator.dupe(u8, "none");
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    for (seen.items, 0..) |b, i| {
+        if (i > 0) try buf.appendSlice(allocator, ", ");
+        try buf.appendSlice(allocator, b);
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
+fn formatChoiceMessage(
+    allocator: Allocator,
+    header: []const u8,
+    choices: []const DeviceChoice,
+) Allocator.Error![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.appendSlice(allocator, header);
+    for (choices, 0..) |c, idx| {
+        try buf.print(allocator, "\n  {d}. {s}", .{ idx + 1, if (c.device_id.len > 0) c.device_id else "cpu" });
+        if (c.chip.len > 0) try buf.print(allocator, " ({s})", .{c.chip});
+        try buf.appendSlice(allocator, ": [");
+        for (c.backends, 0..) |b, bi| {
+            if (bi > 0) try buf.appendSlice(allocator, ", ");
+            try buf.appendSlice(allocator, b);
+        }
+        try buf.appendSlice(allocator, "]");
+    }
+    try buf.appendSlice(allocator, "\nSpecify --endpoint <backend> or set QUICKSILVER_ENDPOINT=<backend>.");
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Pure, zero-I/O single-owner backend & device decider (R7 / R7a, #826).
+/// Every tool (`qpk`, `qsr`, `quickdevice`, and the Quicksilver runtime) routes here.
+pub fn resolveBackend(
+    allocator: Allocator,
+    host: HostProbeView,
+    saved: ?*const SavedChoice,
+    declared: ?*const DeviceProfile,
+    opts: PureResolveOptions,
+    choice_out: ?*BackendChoicePrompt,
+) BackendResolveError!PureResolution {
+    if (choice_out) |co| co.deinit(allocator);
+
+    // Validate every provided / recipe-defined backend against `backend_catalog` + `"cpu"`.
+    if (opts.provided) |prov| try validateBackendList(prov);
+    if (opts.device_defined_backends) |defs| {
+        for (defs) |d| try validateBackendList(d.backends);
+    }
+
+    // Step 1: `--endpoint`, else `QUICKSILVER_ENDPOINT`.
+    var explicit_raw: ?[]const u8 = null;
+    var explicit_rule: SelectionRule = .explicit_flag;
+    if (opts.explicit_endpoint) |ep| {
+        const t = std.mem.trim(u8, ep, " \t\r\n");
+        if (t.len > 0) {
+            explicit_raw = t;
+            explicit_rule = .explicit_flag;
+        }
+    }
+    if (explicit_raw == null) {
+        if (opts.env_endpoint) |ep| {
+            const t = std.mem.trim(u8, ep, " \t\r\n");
+            if (t.len > 0) {
+                explicit_raw = t;
+                explicit_rule = .env_var;
+            }
+        }
+    }
+
+    if (explicit_raw) |raw_ep| {
+        const canon = canonicalBackendName(raw_ep) orelse {
+            if (choice_out) |co| {
+                co.choices = try buildChoiceList(allocator, host, opts);
+                const hdr = try std.fmt.allocPrint(allocator, "unsupported backend '{s}'; available devices/backends:", .{raw_ep});
+                defer allocator.free(hdr);
+                co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+            }
+            return error.UnsupportedEndpoint;
+        };
+        if (opts.provided) |prov| {
+            if (!strListContains(prov, canon)) {
+                if (choice_out) |co| {
+                    co.choices = try buildChoiceList(allocator, host, opts);
+                    const hdr = try std.fmt.allocPrint(allocator, "backend '{s}' is not provided by this package or its recipes; available:", .{canon});
+                    defer allocator.free(hdr);
+                    co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+                }
+                return error.UnsupportedEndpoint;
+            }
+        }
+        if (declared) |dp| {
+            if (dp.endpoints.len > 0 and !dp.hasEndpoint(canon)) {
+                if (choice_out) |co| {
+                    co.choices = try buildChoiceList(allocator, host, opts);
+                    const hdr = try std.fmt.allocPrint(allocator, "backend '{s}' is not supported by declared device '{s}'; available:", .{ canon, dp.device_id });
+                    defer allocator.free(hdr);
+                    co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+                }
+                return error.UnsupportedEndpoint;
+            }
+            return .{ .gpu_index = null, .backend = canon, .rule = explicit_rule };
+        }
+        if (std.mem.eql(u8, canon, "cpu")) {
+            return .{ .gpu_index = null, .backend = "cpu", .rule = explicit_rule };
+        }
+        for (host.gpus, 0..) |g, gi| {
+            if (!g.supportsBackend(canon)) continue;
+            if (opts.device_defined_backends) |defs| {
+                var allowed = true;
+                for (defs) |d| {
+                    if (std.ascii.eqlIgnoreCase(d.device_id, g.id)) {
+                        allowed = strListContains(d.backends, canon);
+                        break;
+                    }
+                }
+                if (!allowed) continue;
+            }
+            return .{ .gpu_index = gi, .backend = canon, .rule = explicit_rule };
+        }
+        if (choice_out) |co| {
+            co.choices = try buildChoiceList(allocator, host, opts);
+            const host_backends = try formatHostBackendsList(allocator, host);
+            defer allocator.free(host_backends);
+            const hdr = try std.fmt.allocPrint(
+                allocator,
+                "endpoint '{s}' is not supported by this host's devices [{s}]; to resolve for another device, pass --device <profile.yaml>",
+                .{ canon, host_backends },
+            );
+            defer allocator.free(hdr);
+            co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+        }
+        return error.UnsupportedEndpoint;
+    }
+
+    // Declared device file with no explicit override.
+    if (declared) |dp| {
+        if (dp.getOverride(qsenv.name(.endpoint))) |ov| {
+            const canon = canonicalBackendName(ov) orelse return error.InvalidEndpoint;
+            if (dp.endpoints.len > 0 and !dp.hasEndpoint(canon)) return error.UnsupportedEndpoint;
+            if (opts.provided) |prov| {
+                if (!strListContains(prov, canon)) return error.UnsupportedEndpoint;
+            }
+            return .{ .gpu_index = null, .backend = canon, .rule = .declared_file };
+        }
+        if (dp.endpoints.len == 0) {
+            return .{ .gpu_index = null, .backend = "", .rule = .declared_file };
+        }
+        for (dp.endpoints) |ep| {
+            const canon = canonicalBackendName(ep) orelse continue;
+            if (opts.provided) |prov| {
+                if (!strListContains(prov, canon)) continue;
+            }
+            return .{ .gpu_index = null, .backend = canon, .rule = .declared_file };
+        }
+        if (choice_out) |co| {
+            const hdr = try std.fmt.allocPrint(
+                allocator,
+                "no usable backend is provided for declared device '{s}'; to resolve for another device, pass --device <profile.yaml>",
+                .{dp.device_id},
+            );
+            defer allocator.free(hdr);
+            co.message = try formatChoiceMessage(allocator, hdr, &.{});
+        }
+        return error.NoUsableBackend;
+    }
+
+    // Step 2: Saved choice (`~/.quickdevice/choices/<hash>.yaml`), if that device is still present.
+    if (saved) |sc| {
+        if (canonicalBackendName(sc.backend)) |canon| {
+            const prov_ok = if (opts.provided) |prov| strListContains(prov, canon) else false;
+            if (prov_ok) {
+                if (std.ascii.eqlIgnoreCase(sc.device_id, "cpu") and std.mem.eql(u8, canon, "cpu") and host.gpus.len == 0) {
+                    return .{ .gpu_index = null, .backend = "cpu", .rule = .saved_choice };
+                }
+                if (host.findGpuIndexById(sc.device_id)) |gi| {
+                    const g = host.gpus[gi];
+                    if (g.supportsBackend(canon)) {
+                        var def_ok = true;
+                        if (opts.device_defined_backends) |defs| {
+                            for (defs) |d| {
+                                if (std.ascii.eqlIgnoreCase(d.device_id, g.id)) {
+                                    def_ok = strListContains(d.backends, canon);
+                                    break;
+                                }
+                            }
+                        }
+                        if (def_ok) {
+                            return .{ .gpu_index = gi, .backend = canon, .rule = .saved_choice };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // `provided == null` means "caller has no package view": step 3 and 0-GPU refuse fail-closed.
+    const prov = opts.provided orelse {
+        if (choice_out) |co| {
+            co.choices = try buildChoiceList(allocator, host, opts);
+            co.message = try formatChoiceMessage(allocator, "no provided backends supplied; specify an explicit backend:", co.choices);
+        }
+        return error.NoUsableBackend;
+    };
+
+    // Step 3: Exactly one GPU device -> its first endpoint in preference order that is provided (R7a).
+    // If the package provides only `cpu` (no GPU backend overlap), resolve `cpu` with no prompt.
+    if (host.gpus.len == 1) {
+        const g = host.gpus[0];
+        const allowed = try filterBackendsForGpu(allocator, g, prov, opts.device_defined_backends);
+        defer profile.freeStrList(allocator, allowed);
+        if (allowed.len > 0) {
+            return .{
+                .gpu_index = 0,
+                .backend = canonicalBackendName(allowed[0]).?,
+                .rule = .single_device,
+            };
+        }
+        if (strListContains(prov, "cpu")) {
+            return .{
+                .gpu_index = null,
+                .backend = "cpu",
+                .rule = .cpu_fallback,
+            };
+        }
+        if (choice_out) |co| {
+            co.choices = try buildChoiceList(allocator, host, opts);
+            const host_backends = try formatHostBackendsList(allocator, host);
+            defer allocator.free(host_backends);
+            const hdr = try std.fmt.allocPrint(
+                allocator,
+                "no usable backend is provided for this host's devices [{s}]; to resolve for another device, pass --device <profile.yaml>",
+                .{host_backends},
+            );
+            defer allocator.free(hdr);
+            co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+        }
+        return error.NoUsableBackend;
+    }
+
+    // Step 3b (no-GPU ruling, #826): on a 0-GPU host, the runnable candidates are the provided
+    // backends this host can actually execute (only `cpu`; GPU backends with no device are
+    // never offered). Exactly one runnable candidate (`cpu`) resolves automatically with no
+    // prompt; zero runnable candidates are refused with the `--device <profile.yaml>` hint.
+    if (host.gpus.len == 0) {
+        if (strListContains(prov, "cpu")) {
+            return .{
+                .gpu_index = null,
+                .backend = "cpu",
+                .rule = .cpu_fallback,
+            };
+        }
+        if (choice_out) |co| {
+            co.choices = try buildChoiceList(allocator, host, opts);
+            const hdr = "no GPU device detected [none] and none of the provided backends can run on CPU; to resolve for another device, pass --device <profile.yaml>";
+            co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+        }
+        return error.NoUsableBackend;
+    }
+
+    // Step 4: Several GPU devices (Candidate rule A, #826):
+    // - 1 candidate GPU with a provided backend -> use it with NO prompt.
+    // - 0 candidate GPUs -> cpu_fallback if `cpu` is provided, else NoUsableBackend with hint.
+    // - 2+ candidate GPUs -> BackendChoiceNeeded listing only candidate devices.
+    var candidate_count: usize = 0;
+    var single_gpu_idx: usize = 0;
+    var single_backend: []const u8 = "";
+    for (host.gpus, 0..) |g, idx| {
+        const eps = try filterBackendsForGpu(allocator, g, prov, opts.device_defined_backends);
+        defer profile.freeStrList(allocator, eps);
+        if (eps.len > 0) {
+            candidate_count += 1;
+            single_gpu_idx = idx;
+            single_backend = canonicalBackendName(eps[0]).?;
+        }
+    }
+    if (candidate_count == 1) {
+        return .{
+            .gpu_index = single_gpu_idx,
+            .backend = single_backend,
+            .rule = .single_device,
+        };
+    }
+    if (candidate_count == 0) {
+        if (strListContains(prov, "cpu")) {
+            return .{
+                .gpu_index = null,
+                .backend = "cpu",
+                .rule = .cpu_fallback,
+            };
+        }
+        if (choice_out) |co| {
+            const host_backends = try formatHostBackendsList(allocator, host);
+            defer allocator.free(host_backends);
+            const hdr = try std.fmt.allocPrint(
+                allocator,
+                "no usable backend is available for detected hardware [{s}]; to resolve for another device, pass --device <profile.yaml>",
+                .{host_backends},
+            );
+            defer allocator.free(hdr);
+            co.message = try formatChoiceMessage(allocator, hdr, &.{});
+        }
+        return error.NoUsableBackend;
+    }
+
+    if (choice_out) |co| {
+        const choices = try buildChoiceList(allocator, host, opts);
+        co.choices = choices;
+        co.message = try formatChoiceMessage(allocator, "multiple GPU devices detected; choose a device and backend:", choices);
+    }
+    return error.BackendChoiceNeeded;
 }
 
 // ── Exact Target Predicate & Evaluation ──────────────────────────────────────
@@ -338,6 +919,18 @@ pub const MatchOutcome = struct {
     mismatch_predicate: ?[:0]const u8 = null,
     mismatch_reason: ?[:0]const u8 = null,
     mismatch_detail: ?[]const u8 = null,
+    /// Origin of an unattested feature rejected by the attested-feature rule (F8, #826),
+    /// e.g. `.declared`, `.project`, `.user`, `.environment`, `.explicit`.
+    mismatch_origin: ?profile.Origin = null,
+
+    /// Formats `mismatch_detail` with its provenance origin when present, e.g. `"nax_int8 (declared)"` (F8).
+    pub fn formatDetail(self: *const MatchOutcome, buf: []u8) ?[]const u8 {
+        const det = self.mismatch_detail orelse return null;
+        if (self.mismatch_origin) |orig| {
+            return std.fmt.bufPrint(buf, "{s} ({s})", .{ det, @tagName(orig) }) catch det;
+        }
+        return det;
+    }
 };
 
 fn reject(predicate: [:0]const u8, reason: [:0]const u8, detail: ?[]const u8) MatchOutcome {
@@ -349,12 +942,12 @@ fn reject(predicate: [:0]const u8, reason: [:0]const u8, detail: ?[]const u8) Ma
     };
 }
 
-/// Evaluates `device` against `target` using `resolveDeviceEndpoint(null, device)` with zero allocation.
+/// Evaluates `device` against `target` with zero allocation (no explicit endpoint override).
 pub fn accepts(device: *const MatchProfile, target: *const Target) MatchOutcome {
     return acceptsWithEndpoint(device, null, target);
 }
 
-/// Evaluates `device` against `target` using `resolveDeviceEndpoint(explicit_endpoint, device)`.
+/// Evaluates `device` against `target`, checking `explicit_endpoint` (or `device.endpoints`) against `target.endpoint`.
 pub fn acceptsWithEndpoint(
     device: *const MatchProfile,
     explicit_endpoint: ?[]const u8,
@@ -413,7 +1006,7 @@ pub fn acceptsWithEndpoint(
     }
 
     if (target.endpoint) |want| {
-        const active_ep = resolveDeviceEndpoint(explicit_endpoint, device);
+        const active_ep = effectiveMatchEndpoint(explicit_endpoint, device);
         if (!isKnown(active_ep) or !std.ascii.eqlIgnoreCase(want, active_ep)) {
             return reject("endpoint", "endpoint mismatch", want);
         }
@@ -445,8 +1038,23 @@ pub fn acceptsWithEndpoint(
     }
 
     for (target.features) |need_feat| {
-        if (!tokenListHas(device.features, need_feat)) {
+        const feat_idx = tokenListIndex(device.features, need_feat) orelse {
             return reject("features", "missing required feature", need_feat);
+        };
+        if (profile.isAttestedFeature(need_feat)) {
+            const orig: profile.Origin = if (feat_idx < device.features_origins.len)
+                device.features_origins[feat_idx]
+            else
+                .missing;
+            if (!orig.isProbed()) {
+                return .{
+                    .matched = false,
+                    .mismatch_predicate = "features",
+                    .mismatch_reason = "attested feature not observed by host/metal probe",
+                    .mismatch_detail = need_feat,
+                    .mismatch_origin = orig,
+                };
+            }
         }
     }
 
@@ -592,6 +1200,9 @@ pub fn differsOnPinnedField(a: *const Target, b: *const Target) bool {
 pub const Entry = struct {
     name: []const u8,
     fallback: ?[]const u8 = null,
+    /// Optional `@<variant>` namespace parsed from `<device>@<variant>.yaml` (R11, #826).
+    /// `null` means a plain recipe.
+    variant: ?[]const u8 = null,
     target: Target,
 };
 
@@ -601,6 +1212,7 @@ pub const ConflictKind = enum {
     missing_fallback,
     fallback_cycle,
     child_violates_parent,
+    invalid_variant_extends,
     ambiguous_off_chain,
 };
 
@@ -687,6 +1299,14 @@ fn isAncestorInSlice(entries: []const Entry, ancestor: usize, descendant: usize)
         cur = parentIndexInSlice(entries, c);
     }
     return false;
+}
+
+fn sameVariant(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a) |va| {
+        if (b) |vb| return std.mem.eql(u8, va, vb);
+        return false;
+    }
+    return b == null;
 }
 
 /// Whole-set seal check (zero heap allocation). Runs once per set at load or `resolve`.
@@ -798,10 +1418,26 @@ pub fn seal(entries: []const Entry, conflict_out: ?*SealConflict) SealError!Seal
         }
     }
 
-    // 2. Rule 2: every child repeats all parent fields with equal values.
+    // 2. Rule 2: every child repeats all parent fields with equal values, and variant
+    // inheritance is restricted to plain->plain, variant->plain, or variant->same-variant.
     for (entries, 0..) |*child, i| {
         const p_idx = parentIndexInSlice(entries, i) orelse continue;
         const parent = &entries[p_idx];
+        const bad_variant_extends = if (parent.variant) |pv|
+            (if (child.variant) |cv| !std.mem.eql(u8, cv, pv) else true)
+        else
+            false;
+        if (bad_variant_extends) {
+            if (conflict_out) |out| out.* = .{
+                .kind = .invalid_variant_extends,
+                .first_index = i,
+                .second_index = p_idx,
+                .first_name = child.name,
+                .second_name = parent.name,
+                .field = "variant",
+            };
+            return error.InvalidVariantExtends;
+        }
         var bad_field: ?[:0]const u8 = null;
         if (!childRefinesParent(&child.target, &parent.target, &bad_field)) {
             if (conflict_out) |out| out.* = .{
@@ -816,10 +1452,13 @@ pub fn seal(entries: []const Entry, conflict_out: ?*SealConflict) SealError!Seal
         }
     }
 
-    // 3. Rule 3: any two entries not on one chain must differ on a scalar field both pin.
+    // 3. Rule 3: any two entries in the same variant namespace not on one chain must differ
+    // on a scalar field both pin. Plain vs `@variant` and distinct `@v1` vs `@v2` namespaces
+    // are selected independently (R11, #826).
     for (entries, 0..) |*a, i| {
         var j: usize = i + 1;
         while (j < entries.len) : (j += 1) {
+            if (!sameVariant(a.variant, entries[j].variant)) continue;
             if (isAncestorInSlice(entries, i, j) or isAncestorInSlice(entries, j, i)) continue;
             const b = &entries[j];
             if (!differsOnPinnedField(&a.target, &b.target)) {
@@ -838,16 +1477,18 @@ pub fn seal(entries: []const Entry, conflict_out: ?*SealConflict) SealError!Seal
     return .{ .entries = entries };
 }
 
-fn deepestMatching(
+fn deepestMatchingVariant(
     sealed: SealedSet,
     device: *const MatchProfile,
     explicit_endpoint: ?[]const u8,
+    variant: ?[]const u8,
 ) ?usize {
     const view = device.withEndpoint(explicit_endpoint);
     var best: ?usize = null;
     var best_depth: usize = 0;
 
     for (sealed.entries, 0..) |*e, idx| {
+        if (!sameVariant(e.variant, variant)) continue;
         if (!accepts(&view, &e.target).matched) continue;
         const d = sealed.depthOf(idx);
         if (best == null or d > best_depth) {
@@ -858,18 +1499,37 @@ fn deepestMatching(
     return best;
 }
 
-/// Selects the unique deepest matching entry index for `device`, or `null` if none match.
-pub fn select(sealed: SealedSet, device: *const MatchProfile) ?usize {
-    return deepestMatching(sealed, device, null);
+fn deepestMatching(
+    sealed: SealedSet,
+    device: *const MatchProfile,
+    explicit_endpoint: ?[]const u8,
+) ?usize {
+    return deepestMatchingVariant(sealed, device, explicit_endpoint, null);
 }
 
-/// Selects the unique deepest matching entry index using `resolveDeviceEndpoint(explicit_endpoint, device)`.
+/// Selects the unique deepest matching entry index for `device`, or `null` if none match.
+pub fn select(sealed: SealedSet, device: *const MatchProfile) ?usize {
+    return deepestMatchingVariant(sealed, device, null, null);
+}
+
+/// Selects the unique deepest matching entry index for `device`, constrained by `explicit_endpoint` when non-null.
 pub fn selectWithEndpoint(
     sealed: SealedSet,
     device: *const MatchProfile,
     explicit_endpoint: ?[]const u8,
 ) ?usize {
-    return deepestMatching(sealed, device, explicit_endpoint);
+    return deepestMatchingVariant(sealed, device, explicit_endpoint, null);
+}
+
+/// Selects the unique deepest matching entry index in the requested `variant` namespace
+/// (`null` = plain recipes only; non-null = recipes tagged with that `@<variant>` only).
+pub fn selectWithVariant(
+    sealed: SealedSet,
+    device: *const MatchProfile,
+    explicit_endpoint: ?[]const u8,
+    variant: ?[]const u8,
+) ?usize {
+    return deepestMatchingVariant(sealed, device, explicit_endpoint, variant);
 }
 
 /// Selects the deepest entry on the matching root path that passes `filter_fn(ctx, entry_idx)`.
@@ -922,18 +1582,40 @@ pub fn chain(
     return chainWithEndpoint(allocator, sealed, device, null);
 }
 
-/// Allocates and returns the matching root-to-deepest entry indices using `explicit_endpoint`.
+/// Allocates and returns the matching root-to-deepest entry indices using `explicit_endpoint`
+/// (plain recipes only).
 pub fn chainWithEndpoint(
     allocator: Allocator,
     sealed: SealedSet,
     device: *const MatchProfile,
     explicit_endpoint: ?[]const u8,
 ) Allocator.Error![]usize {
-    const deepest = deepestMatching(sealed, device, explicit_endpoint) orelse return &.{};
+    return chainWithVariant(allocator, sealed, device, explicit_endpoint, null);
+}
+
+/// Allocates and returns the matching root-to-deepest entry indices for the requested `variant`
+/// namespace (`null` = plain recipes only; non-null = recipes tagged with `@<variant>` only,
+/// walking `extends:` through any plain ancestors to the root).
+pub fn chainWithVariant(
+    allocator: Allocator,
+    sealed: SealedSet,
+    device: *const MatchProfile,
+    explicit_endpoint: ?[]const u8,
+    variant: ?[]const u8,
+) Allocator.Error![]usize {
+    const deepest = deepestMatchingVariant(sealed, device, explicit_endpoint, variant) orelse return &.{};
     const len = sealed.depthOf(deepest) + 1;
     const out = try allocator.alloc(usize, len);
     errdefer allocator.free(out);
-    return chainBuf(sealed, device, explicit_endpoint, out) catch unreachable;
+    var cur: ?usize = deepest;
+    var pos: usize = len;
+    while (cur) |idx| {
+        pos -= 1;
+        out[pos] = idx;
+        cur = sealed.parentOf(idx);
+    }
+    std.debug.assert(pos == 0);
+    return out;
 }
 
 // ── YAML Target Parser (Rev 3 Exact Match + Fallback) ────────────────────────
@@ -1082,6 +1764,139 @@ fn parsePositiveCountNode(node: *const qsyaml.Node) ParseError!u32 {
 /// - a full recipe YAML (extracting `recipe.name`, optional `fallback:`, and `target:`/`match:`), OR
 /// - a standalone target YAML document.
 ///
+/// Parses a pre-parsed `target:` `qsyaml.Map` into an exact `Target` predicate (#826).
+/// Single owner shared by `parseTargetYaml` and `recipes.loadRecipes`.
+pub fn parseTargetMap(
+    allocator: Allocator,
+    target_map: *const qsyaml.Map,
+    allow_fallback_key: bool,
+    fallback_out: ?*?[]const u8,
+) ParseError!Target {
+    var target: Target = .{};
+    errdefer target.deinit(allocator);
+    var seen: SeenFields = .{};
+    if (fallback_out) |fb_ptr| {
+        if (fb_ptr.* != null) seen.fallback = true;
+    }
+
+    var tit = target_map.entries.iterator();
+    while (tit.next()) |kv| {
+        const key = kv.key_ptr.*;
+        const val = kv.value_ptr;
+
+        if (std.mem.startsWith(u8, key, "min_") or std.mem.startsWith(u8, key, "max_")) {
+            return error.RangeNotAllowed;
+        }
+        if (isUnsupportedDisjunctionKey(key)) {
+            return error.UnsupportedPredicate;
+        }
+
+        if (std.mem.eql(u8, key, "fallback")) {
+            if (!allow_fallback_key) return error.UnknownPredicateKey;
+            if (seen.fallback) return error.DuplicateConstraint;
+            seen.fallback = true;
+            const u = try parseExactStringNode(val);
+            try validateExactValue(u);
+            if (fallback_out) |fb_ptr| fb_ptr.* = try profile.dupStr(allocator, u);
+        } else if (std.mem.eql(u8, key, "vendor")) {
+            if (seen.vendor) return error.DuplicateConstraint;
+            seen.vendor = true;
+            const u = try parseExactStringNode(val);
+            try validateEnumToken(u);
+            const v = Vendor.parse(u) orelse return error.InvalidEnumValue;
+            if (v == .unknown) return error.InvalidEnumValue;
+            target.vendor = v;
+        } else if (std.mem.eql(u8, key, "device_id")) {
+            if (seen.device_id) return error.DuplicateConstraint;
+            seen.device_id = true;
+            const u = try parseExactStringNode(val);
+            try validateExactValue(u);
+            target.device_id = try profile.dupStr(allocator, u);
+        } else if (std.mem.eql(u8, key, "chip")) {
+            if (seen.chip) return error.DuplicateConstraint;
+            seen.chip = true;
+            const u = try parseExactStringNode(val);
+            try validateExactValue(u);
+            target.chip = try profile.dupStr(allocator, u);
+        } else if (std.mem.eql(u8, key, "gpu_family")) {
+            if (seen.gpu_family) return error.DuplicateConstraint;
+            seen.gpu_family = true;
+            const u = try parseExactStringNode(val);
+            try validateExactValue(u);
+            target.gpu_family = try profile.dupStr(allocator, u);
+        } else if (std.mem.eql(u8, key, "memory_gb") or std.mem.eql(u8, key, "vram_gb")) {
+            if (seen.memory_gb) return error.DuplicateConstraint;
+            seen.memory_gb = true;
+            target.memory_gb = try parsePositiveCountNode(val);
+        } else if (std.mem.eql(u8, key, "gpu_cores")) {
+            if (seen.gpu_cores) return error.DuplicateConstraint;
+            seen.gpu_cores = true;
+            target.gpu_cores = try parsePositiveCountNode(val);
+        } else if (std.mem.eql(u8, key, "cpu_cores")) {
+            if (seen.cpu_cores) return error.DuplicateConstraint;
+            seen.cpu_cores = true;
+            target.cpu_cores = try parsePositiveCountNode(val);
+        } else if (std.mem.eql(u8, key, "shared_mem_kb")) {
+            if (seen.shared_mem_kb) return error.DuplicateConstraint;
+            seen.shared_mem_kb = true;
+            target.shared_mem_kb = try parsePositiveCountNode(val);
+        } else if (std.mem.eql(u8, key, "os")) {
+            if (seen.os) return error.DuplicateConstraint;
+            seen.os = true;
+            const u = try parseExactStringNode(val);
+            try validateEnumToken(u);
+            const o = Os.parse(u) orelse return error.InvalidEnumValue;
+            if (o == .unknown) return error.InvalidEnumValue;
+            target.os = o;
+        } else if (std.mem.eql(u8, key, "arch")) {
+            if (seen.arch) return error.DuplicateConstraint;
+            seen.arch = true;
+            const u = try parseExactStringNode(val);
+            try validateEnumToken(u);
+            const a = Arch.parse(u) orelse return error.InvalidEnumValue;
+            if (a == .unknown) return error.InvalidEnumValue;
+            target.arch = a;
+        } else if (std.mem.eql(u8, key, "endpoint")) {
+            if (seen.endpoint) return error.DuplicateConstraint;
+            seen.endpoint = true;
+            const u = try parseExactStringNode(val);
+            try validateEndpointValue(u);
+            target.endpoint = try profile.dupStr(allocator, u);
+        } else if (std.mem.eql(u8, key, "runtime_abi")) {
+            if (seen.runtime_abi) return error.DuplicateConstraint;
+            seen.runtime_abi = true;
+            const u = try parseExactStringNode(val);
+            try validateExactValue(u);
+            target.runtime_abi = try profile.dupStr(allocator, u);
+        } else if (std.mem.eql(u8, key, "driver_version")) {
+            if (seen.driver_version) return error.DuplicateConstraint;
+            seen.driver_version = true;
+            const u = try parseExactStringNode(val);
+            try validateExactValue(u);
+            target.driver_version = try profile.dupStr(allocator, u);
+        } else if (std.mem.eql(u8, key, "unified_memory")) {
+            if (seen.unified_memory) return error.DuplicateConstraint;
+            seen.unified_memory = true;
+            if (val.isNull()) return error.EmptyValue;
+            target.unified_memory = val.asBool(key, null) catch |e| return mapQsyamlTargetError(e);
+        } else if (std.mem.eql(u8, key, "required_features") or std.mem.eql(u8, key, "features")) {
+            if (seen.features) return error.DuplicateConstraint;
+            seen.features = true;
+            try parseTokenListNode(allocator, &target, val, .features);
+        } else if (std.mem.eql(u8, key, "required_tags") or std.mem.eql(u8, key, "tags")) {
+            if (seen.tags) return error.DuplicateConstraint;
+            seen.tags = true;
+            try parseTokenListNode(allocator, &target, val, .tags);
+        } else {
+            return error.UnknownPredicateKey;
+        }
+    }
+
+    if (target.isEmpty()) return error.EmptyTarget;
+    try target.validate();
+    return target;
+}
+
 /// Uses the single strict-subset YAML owner (`qsyaml.parse`).
 /// Refuses `*`, `?`, any `min_*`/`max_*` range key, `devices`/`devices_any` and plural
 /// disjunction keys, empty values, `0` counts, duplicate keys, unknown keys, and empty targets.
@@ -1130,7 +1945,8 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
         has_recipe_section = true;
     }
 
-    var seen: SeenFields = .{};
+    var seen_name = false;
+    var seen_fallback = false;
     const target_map: *const qsyaml.Map = if (target_key) |tk| blk: {
         const tn = root_map.get(tk).?;
         const tkey_line = findKeyLine(root_map, tk) orelse 0;
@@ -1152,28 +1968,28 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
     // Extract top-level and direct `recipe:` `name` and `fallback` (only when a `target:`/`match:` wrapper exists).
     if (target_key != null) {
         if (root_map.get("name")) |n| {
-            seen.name = true;
+            seen_name = true;
             const s = try parseExactStringNode(n);
             try validateRecipeName(s);
             out.name = try profile.dupStr(allocator, s);
         }
         if (root_map.get("fallback")) |fb| {
-            seen.fallback = true;
+            seen_fallback = true;
             const s = try parseExactStringNode(fb);
             try validateExactValue(s);
             out.fallback = try profile.dupStr(allocator, s);
         }
         if (recipe_map_opt) |rm| {
             if (rm.get("name")) |n| {
-                if (seen.name) return error.DuplicateConstraint;
-                seen.name = true;
+                if (seen_name) return error.DuplicateConstraint;
+                seen_name = true;
                 const s = try parseExactStringNode(n);
                 try validateRecipeName(s);
                 out.name = try profile.dupStr(allocator, s);
             }
             if (rm.get("fallback")) |fb| {
-                if (seen.fallback) return error.DuplicateConstraint;
-                seen.fallback = true;
+                if (seen_fallback) return error.DuplicateConstraint;
+                seen_fallback = true;
                 const s = try parseExactStringNode(fb);
                 try validateExactValue(s);
                 out.fallback = try profile.dupStr(allocator, s);
@@ -1181,120 +1997,7 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
         }
     }
 
-    var tit = target_map.entries.iterator();
-    while (tit.next()) |kv| {
-        const key = kv.key_ptr.*;
-        const val = kv.value_ptr;
-
-        if (std.mem.startsWith(u8, key, "min_") or std.mem.startsWith(u8, key, "max_")) {
-            return error.RangeNotAllowed;
-        }
-        if (isUnsupportedDisjunctionKey(key)) {
-            return error.UnsupportedPredicate;
-        }
-
-        if (std.mem.eql(u8, key, "fallback")) {
-            if (seen.fallback) return error.DuplicateConstraint;
-            seen.fallback = true;
-            const u = try parseExactStringNode(val);
-            try validateExactValue(u);
-            out.fallback = try profile.dupStr(allocator, u);
-        } else if (std.mem.eql(u8, key, "vendor")) {
-            if (seen.vendor) return error.DuplicateConstraint;
-            seen.vendor = true;
-            const u = try parseExactStringNode(val);
-            try validateEnumToken(u);
-            const v = Vendor.parse(u) orelse return error.InvalidEnumValue;
-            if (v == .unknown) return error.InvalidEnumValue;
-            out.target.vendor = v;
-        } else if (std.mem.eql(u8, key, "device_id")) {
-            if (seen.device_id) return error.DuplicateConstraint;
-            seen.device_id = true;
-            const u = try parseExactStringNode(val);
-            try validateExactValue(u);
-            out.target.device_id = try profile.dupStr(allocator, u);
-        } else if (std.mem.eql(u8, key, "chip")) {
-            if (seen.chip) return error.DuplicateConstraint;
-            seen.chip = true;
-            const u = try parseExactStringNode(val);
-            try validateExactValue(u);
-            out.target.chip = try profile.dupStr(allocator, u);
-        } else if (std.mem.eql(u8, key, "gpu_family")) {
-            if (seen.gpu_family) return error.DuplicateConstraint;
-            seen.gpu_family = true;
-            const u = try parseExactStringNode(val);
-            try validateExactValue(u);
-            out.target.gpu_family = try profile.dupStr(allocator, u);
-        } else if (std.mem.eql(u8, key, "memory_gb") or std.mem.eql(u8, key, "vram_gb")) {
-            if (seen.memory_gb) return error.DuplicateConstraint;
-            seen.memory_gb = true;
-            out.target.memory_gb = try parsePositiveCountNode(val);
-        } else if (std.mem.eql(u8, key, "gpu_cores")) {
-            if (seen.gpu_cores) return error.DuplicateConstraint;
-            seen.gpu_cores = true;
-            out.target.gpu_cores = try parsePositiveCountNode(val);
-        } else if (std.mem.eql(u8, key, "cpu_cores")) {
-            if (seen.cpu_cores) return error.DuplicateConstraint;
-            seen.cpu_cores = true;
-            out.target.cpu_cores = try parsePositiveCountNode(val);
-        } else if (std.mem.eql(u8, key, "shared_mem_kb")) {
-            if (seen.shared_mem_kb) return error.DuplicateConstraint;
-            seen.shared_mem_kb = true;
-            out.target.shared_mem_kb = try parsePositiveCountNode(val);
-        } else if (std.mem.eql(u8, key, "os")) {
-            if (seen.os) return error.DuplicateConstraint;
-            seen.os = true;
-            const u = try parseExactStringNode(val);
-            try validateEnumToken(u);
-            const o = Os.parse(u) orelse return error.InvalidEnumValue;
-            if (o == .unknown) return error.InvalidEnumValue;
-            out.target.os = o;
-        } else if (std.mem.eql(u8, key, "arch")) {
-            if (seen.arch) return error.DuplicateConstraint;
-            seen.arch = true;
-            const u = try parseExactStringNode(val);
-            try validateEnumToken(u);
-            const a = Arch.parse(u) orelse return error.InvalidEnumValue;
-            if (a == .unknown) return error.InvalidEnumValue;
-            out.target.arch = a;
-        } else if (std.mem.eql(u8, key, "endpoint")) {
-            if (seen.endpoint) return error.DuplicateConstraint;
-            seen.endpoint = true;
-            const u = try parseExactStringNode(val);
-            try validateEndpointValue(u);
-            out.target.endpoint = try profile.dupStr(allocator, u);
-        } else if (std.mem.eql(u8, key, "runtime_abi")) {
-            if (seen.runtime_abi) return error.DuplicateConstraint;
-            seen.runtime_abi = true;
-            const u = try parseExactStringNode(val);
-            try validateExactValue(u);
-            out.target.runtime_abi = try profile.dupStr(allocator, u);
-        } else if (std.mem.eql(u8, key, "driver_version")) {
-            if (seen.driver_version) return error.DuplicateConstraint;
-            seen.driver_version = true;
-            const u = try parseExactStringNode(val);
-            try validateExactValue(u);
-            out.target.driver_version = try profile.dupStr(allocator, u);
-        } else if (std.mem.eql(u8, key, "unified_memory")) {
-            if (seen.unified_memory) return error.DuplicateConstraint;
-            seen.unified_memory = true;
-            if (val.isNull()) return error.EmptyValue;
-            out.target.unified_memory = val.asBool(key, null) catch |e| return mapQsyamlTargetError(e);
-        } else if (std.mem.eql(u8, key, "required_features") or std.mem.eql(u8, key, "features")) {
-            if (seen.features) return error.DuplicateConstraint;
-            seen.features = true;
-            try parseTokenListNode(allocator, &out.target, val, .features);
-        } else if (std.mem.eql(u8, key, "required_tags") or std.mem.eql(u8, key, "tags")) {
-            if (seen.tags) return error.DuplicateConstraint;
-            seen.tags = true;
-            try parseTokenListNode(allocator, &out.target, val, .tags);
-        } else {
-            return error.UnknownPredicateKey;
-        }
-    }
-
-    if (out.target.isEmpty()) return error.EmptyTarget;
-    try out.target.validate();
+    out.target = try parseTargetMap(allocator, target_map, true, &out.fallback);
     return out;
 }
 
@@ -1352,6 +2055,7 @@ test "devmatch rev 3 pure-zig smoke" {
         .gpu_cores = 80,
         .unified_memory = true,
         .features = &.{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" },
+        .features_origins = &.{ .metal, .metal, .metal, .metal },
     };
     try testing.expectEqual(@as(?usize, 2), select(sealed, &dev));
     var buf: [4]usize = undefined;

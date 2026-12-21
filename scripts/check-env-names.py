@@ -79,7 +79,10 @@ NON_TABLE_EXACT = {
     "QPK_KERNEL_FIXTURE",
     "QPK_VENDOR",
     "QS_AOT",
+    "QS_BROKEN",
+    "QS_DIR",
     "QS_EP",
+    "QS_HASH",
     "QS_LANES",
     "QS_METAL_TESTS",
 }
@@ -130,12 +133,13 @@ def iter_non_zig_files(repo_root: Path) -> list[tuple[Path, str]]:
     out: list[tuple[Path, str]] = []
     for single in SCAN_SINGLE_FILES:
         p = repo_root / single
-        if p.is_file():
-            out.append((p, single))
+        if not p.is_file():
+            raise FileNotFoundError(f"missing scan file: {single}")
+        out.append((p, single))
     for sub in SCAN_DIRS:
         base = repo_root / sub
         if not base.is_dir():
-            continue
+            raise FileNotFoundError(f"missing scan dir: {sub}")
         for dirpath, dirnames, filenames in os.walk(base):
             dirnames[:] = sorted(
                 d for d in dirnames if d not in (".git", ".zig-cache", "__pycache__", ".build")
@@ -185,7 +189,12 @@ def main() -> int:
 
     repo_root = Path(args.repo_root).resolve()
     findings: list[str] = []
-    for path, rel in iter_non_zig_files(repo_root):
+    try:
+        files_to_scan = iter_non_zig_files(repo_root)
+    except FileNotFoundError as exc:
+        print(f"check-env-names: FAIL ({exc})", file=sys.stderr)
+        return 1
+    for path, rel in files_to_scan:
         findings.extend(scan_file(path, rel, table_names))
 
     if findings:
