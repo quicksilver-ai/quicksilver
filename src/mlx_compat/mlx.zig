@@ -2907,9 +2907,9 @@ fn allocHostBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
 }
 
 /// Allocates an exact-sized `.owned_buf` (bypassing `SlabPool` power-of-two/half-step rounding)
-/// for large long-lived weight banks built via CPU `mlx_stack_axis` (e.g. DeepSeek-V4.1's 120 ×
-/// 960 MiB routed expert banks, avoiding ~20 GiB of slab rounding waste). Lazily wired into the
-/// bounded multi-set `MTLResidencySet` on first GPU touch via `ArrayBox.ensureGpuResident()`.
+/// for large long-lived weight banks (e.g. DeepSeek-V4.1's routed expert banks and >=64 KiB
+/// dense/HINT8 weights). Unconditionally registered into the bounded multi-set `MTLResidencySet`
+/// at creation via `ArrayBox.ensureGpuResident()` so weights are tracked before first GPU touch.
 fn allocExactOwnedBox(dims: []const i32, dt: ext.DType) ext.Error!*ArrayBox {
     const rt = try getRuntime();
     const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
@@ -5259,9 +5259,9 @@ pub export fn qs_mlx_prewarm_pool(budget_bytes: usize) callconv(.c) usize {
     return prewarmPool(budget_bytes);
 }
 
-/// Eagerly register an array's underlying `.managed_payload` or `.owned_buf` GPU buffer into
-/// Metal's `MTLResidencySet` (respecting `WEIGHT_RESIDENCY_MAX_BYTES`), without waiting for
-/// first GPU dispatch. Follow with `commitResidency()` once after registering model weights.
+/// Register an array's underlying `.managed_payload` or `.owned_buf` GPU buffer into Metal's
+/// `MTLResidencySet` (bounded by `wired_limit_bytes`), without waiting for first GPU dispatch.
+/// Follow with `commitResidency()` once after registering model weights.
 pub fn makeArrayResident(arr: mlx_array) void {
     const box = boxFromArr(arr) orelse return;
     if (box.storage == .empty) return;
@@ -5639,10 +5639,8 @@ pub fn qsArrayFromSharedBuffer(
     };
     if (nb > 0) noteAllocBytes(nb);
     box.syncStridesU();
-    // Unconditional registration at wrap time (matches Stock MLX mlx-metal-wire-user-buffers.patch):
-    // held no-copy GPU buffers (e.g. 113.7 GB Engram tables) are tracked in MTLResidencySet from
-    // creation, independent of warmup/spec-decode.
-    box.ensureGpuResident();
+    // Shared file-backed mmap shard views intentionally keep `.wrapped_raw = null` (they are not
+    // auto-wired here and `qsReleaseHostBuffer` does not evict residency).
     return arrFromBox(box);
 }
 

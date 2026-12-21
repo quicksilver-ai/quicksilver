@@ -5816,7 +5816,7 @@ test "unconditional residency: owned_buf + managed_payload registered at creatio
     const m = qs.mlx;
     try m.initBackend(.metal);
     const ctx = try m.getContext();
-    if (ctx.dev.info.backend != .metal or ctx.residencySetCount() == 0) return error.SkipZigTest;
+    if (ctx.dev.info.backend != .metal or ctx.residencySetCount() == 0 or ctx.wiredLimitBytes() == 0) return error.SkipZigTest;
 
     const mib: usize = 1024 * 1024;
     const base_res = ctx.residentBytes();
@@ -5878,9 +5878,15 @@ test "unconditional residency: owned_buf + managed_payload registered at creatio
 
     // Cap wired limit tightly so a 2 MiB transient + 2 MiB second buffer forces second into QS_NO_SET.
     const tight_lim = after_managed_res + 2 * mib + page;
+    if (tight_lim > orig_lim) return error.SkipZigTest;
     _ = try ctx.setWiredLimit(tight_lim);
     var b_tmp = try ctx.allocBuffer(2 * mib);
+    var b_tmp_alive = true;
     ctx.makeBufferResident(b_tmp.raw);
+    defer if (b_tmp_alive) {
+        ctx.evictBufferResident(b_tmp.raw);
+        b_tmp.deinit();
+    };
     var b_overflow = try ctx.allocBuffer(2 * mib);
     defer {
         ctx.evictBufferResident(b_overflow.raw);
@@ -5893,6 +5899,7 @@ test "unconditional residency: owned_buf + managed_payload registered at creatio
     // Free b_tmp so room opens up, then re-apply the EXACT SAME wired limit.
     ctx.evictBufferResident(b_tmp.raw);
     b_tmp.deinit();
+    b_tmp_alive = false;
     _ = try ctx.setWiredLimit(tight_lim);
     // b_overflow must now be promoted and residentBytes == trackedBytes!
     try std.testing.expectEqual(ctx.trackedBytes(), ctx.residentBytes());

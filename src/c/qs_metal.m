@@ -312,7 +312,7 @@ static long resolve_residency_refresh_ms(void) {
     char* end = NULL;
     long v = strtol(s, &end, 10);
     if (end == s) return 1000;
-    if (v <= 0) return 0;
+    if (v <= 0) return 1000; // Unconditional residency refresh: 0/negative never disables periodic requestResidency.
     return v > 86400000L ? 86400000L : v;
 }
 
@@ -857,6 +857,8 @@ QS_HIDDEN void qs_queue_release(void* queue) {
     atomic_store_explicit(&st->num_sets_pub, 0, memory_order_release);
     atomic_store_explicit(&st->any_dirty, 0, memory_order_release);
     st->resident_bytes = 0;
+    st->tracked_bytes = 0;
+    st->res_count = 0;
     primary_ref = st->primary;
     st->primary = NULL;
     pthread_mutex_unlock(&st->mu);
