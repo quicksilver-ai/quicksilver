@@ -9859,7 +9859,7 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
             return error.UnknownExpect;
         }
     }
-    try std.testing.expect(row_count >= 15);
+    try std.testing.expectEqual(@as(usize, 32), row_count);
 }
 
 test "runtime.resolve: checkAllAllocationFailures on V29 directory QUICKSILVER_LIB has no double-free or leak" {

@@ -325,7 +325,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "non-empty path",
         .consumer = "packages/quickpack/src/runtime.zig + bindings/python",
-        .doc = "Explicit path to `libquicksilver.{dylib,so}` (highest-priority user override for `qpk runtime.resolve` and the Python binding).",
+        .doc = "Explicit path to `libquicksilver.{dylib,so}` (explicit user override for `qpk runtime.resolve` and the Python binding; below `QPK_RUNTIME_LIB` there).",
     },
     .{
         .id = .qpk_device_id,
@@ -369,7 +369,7 @@ pub const TABLE = [_]VarSpec{
         .default_path = null,
         .grammar_hint = "resolved libquicksilver path",
         .consumer = "child processes of qpk run + bindings/python",
-        .doc = "Resolved `libquicksilver.{dylib,so}` path exported to child processes by `qpk run` (highest priority in `bindings/python`; reserved against recipe overrides).",
+        .doc = "Resolved `libquicksilver.{dylib,so}` path exported to child processes by `qpk run` (highest priority in `bindings/python`; reserved: no env or adapter override).",
     },
     .{
         .id = .qpk_output_keys,

@@ -39,3 +39,5 @@ V27_empty_quicksilver_lib_uses_pin	slot:A,pin:A	QUICKSILVER_LIB=,QUICKPACK_HOME=
 V28_relative_pin_symlink	slot:A,pin_relative:A	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	selected:A	selected:A
 V29_quicksilver_lib_is_dir	slot:A,pin:A	QUICKSILVER_LIB=$SLOT_A,QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:missing_library	error
 V30_pin_to_file_not_dir	explicit:EX,pin_to_file:EX	QUICKPACK_HOME=$QP_HOME,HOME=$USER_HOME	proj	invalid:not_a_directory	error
+V31_quickpack_home_is_file	explicit:EX	QUICKPACK_HOME=$EX_LIB,HOME=$USER_HOME	outside	invalid:missing_target	error
+V32_home_is_file	explicit:EX	QUICKPACK_HOME=,HOME=$EX_LIB	outside	invalid:missing_target	error

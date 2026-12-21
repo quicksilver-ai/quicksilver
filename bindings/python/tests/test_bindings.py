@@ -833,7 +833,7 @@ class TestRuntimeDiscovery(unittest.TestCase):
             parts = line.split("\t")
             self.assertEqual(len(parts), 6, f"malformed vector row: {line!r}")
             rows.append((parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]))
-        self.assertGreaterEqual(len(rows), 15)
+        self.assertEqual(len(rows), 32)
 
         def make_slot(slot_dir: Path, marker_kind: str) -> Path:
             (slot_dir / "bin").mkdir(parents=True, exist_ok=True)
