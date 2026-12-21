@@ -1,28 +1,38 @@
 # Quicksilver engineering tracks
 
-These tracks ship independently. Each design describes proposed behavior. The [architecture guide](ARCHITECTURE.md) describes the implementation surface.
+**Status:** roadmap page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21.
+
+Each track ships on its own schedule. Each track page describes proposed behavior. The [architecture guide](ARCHITECTURE.md) describes the implementation on main. Quickpack is the package manager, and `qpk` is its command-line tool. It resolves and installs artifacts for a target. Quickdevice probes a host and writes its device profile. mlx-serve is the MLX serving host that loads the Qwen4 plugin ([Qwen4 port](QWEN4-PORT.md)).
 
 | Track | Start here | Release decision |
 |---|---|---|
-| Quicksilver Metal | [Epic](METAL-EPIC.md) · [Design](METAL-DESIGN.md) · [Baseline history](DESIGN.md) | Can stock mlx-serve run the workload correctly, safely and within the measured budgets? |
+| Quicksilver Metal | [Epic](METAL-EPIC.md) · [Design](METAL-DESIGN.md) · [Design history](DESIGN.md) | Can unpatched (stock) mlx-serve run the workload correctly and safely, with bounded memory and repeatable outputs ([Metal outcome](METAL-EPIC.md#outcome-and-evidence-status))? |
 | Quickpack and Quickdevice | [Epic](QUICKPACK-EPIC.md) · [Design](QUICKPACK-DESIGN.md) | Can a clean host reproduce a trusted installation and recover from an interrupted upgrade? |
 
-The [Qwen4 architecture diagram](QWEN4-PORT.md) maps the Metal port to the serving plugin and its runtime modes.
+Both release decisions are open. Each track epic lists the gates that would answer its question.
+
+The [Qwen4 port page](QWEN4-PORT.md) and its architecture diagram map the Metal port to the serving plugin and its three execution paths.
 
 ## Shared boundary
 
-Quickdevice reports observed capabilities and unknowns. Quickpack resolves a target and installs immutable artifacts. The runtime validates the actual device and ABI before loading or scheduling work. It owns kernel selection and live memory admission. A recipe cannot grant a missing hardware capability. Running a model must never trigger a package download or build.
+Every backend implements one table of functions, `backend.VTable` (`src/backend/backend.zig`). A backend plugin is built for one backend ABI version, the version of that C interface (`QS_BACKEND_ABI_VERSION` in `src/backend/registry.zig`). An endpoint is a backend name that a device profile lists, such as `metal`, `cuda`, `hip` or `rdna4`. A recipe tunes the runtime for one device ([engine workflows](ENGINE-WORKFLOWS.md)). The base configuration is a run with no recipe, so the runtime uses its default settings.
 
-The proposed installation record carries the target OS and architecture, endpoint, artifact digest, backend ABI range, required features, recipe digest and schema version. Keep volatile observations such as free memory out of package identity. A local source build can provide the same metadata without requiring qpk on the inference path.
+Quickdevice reports observed capabilities and unknowns. Quickpack resolves a target and installs immutable artifacts. The runtime checks the actual device and backend ABI before it loads or schedules work, and the runtime owns kernel selection. Memory admission belongs to the quickbatch scheduler (`packages/quickbatch/src/scheduler.zig`), and `SlabPool` applies memory backpressure (`src/pool.zig`). A recipe cannot grant a missing hardware capability. Running a model must not trigger a package download or build.
 
-| Integration fixture | Expected outcome |
+A proposed installation record would carry the target OS and architecture, endpoint, artifact digest, backend ABI range, required features, recipe digest and schema version. No code defines this record yet. Quickpack's Q1 epic ([issue #40](https://github.com/quicksilver-ai/quicksilver/issues/40), [QUICKPACK-EPIC.md](QUICKPACK-EPIC.md)) plans to version it. Today the lockfile holds per-package digests (`LockEntry`), and its resolution fingerprint covers the recipe digests (`LockSection.fingerprint`, both in `packages/quickpack/src/manifest.zig`). Volatile observations, such as free memory, must stay out of package identity. The design also requires that a local source build can give the same metadata, so that the inference path does not need qpk. No code path does this yet.
+
+The table gives target outcomes for four integration fixtures. No fixture in the repository runs them end to end yet. The closest existing checks are `scripts/test-qpk-device-profile.sh` and the kernel-group device-match tests in `src/tests.zig`. NAX is the Neural Accelerator matrix unit in Apple M5 GPUs.
+
+| Integration fixture | Target outcome |
 |---|---|
 | Compatible Metal artifact and matching host | Resolve offline, open the backend, execute a known operation and report the selected variant |
-| NAX recipe on a host without NAX | Reject that variant before dispatch. Use a compatible locked variant only if policy permits it |
+| NAX recipe on a host without NAX | Reject that variant before dispatch. Use another locked variant only if the recipe set declares it as the fallback |
 | ABI mismatch or unknown required capability | Identify the failed requirement, keep the previous installation active and submit no work |
-| Upgrade during in-flight decode | Existing sessions retain the old generation. New sessions see the complete new generation after activation |
+| Upgrade during in-flight decode | Existing sessions keep the old installed version. New sessions see the complete new version after activation |
 
 Each track owns its half of these fixtures. Use saved device profiles for resolver checks and actual hardware for execution claims. A stub endpoint can pass resolution checks without qualifying for runtime support.
+
+The same evidence rules apply to every engine and backend track. A claim that a criterion passes links the tested commit and the device profile (`DeviceProfile` in `packages/quickdevice/src/profile.zig`). It also links the recipe digest, the input fixtures and the reference output. A claim about hardware behavior needs a test that ran on that hardware. [Issue #11](https://github.com/quicksilver-ai/quicksilver/issues/11) tracks the shared multi-backend architecture.
 
 ## Engine and backend roadmap
 

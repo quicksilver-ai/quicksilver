@@ -1,14 +1,16 @@
 # CUDA execution backend
 
-Run Quicksilver operations on NVIDIA hardware through the existing Device, Encoder and KernelBundle interfaces. Start on striker-noir under WSL with the RTX 3090. Track #107 and #109. A CUDA-compatible client API is separate.
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21. Epic: [issue #110](https://github.com/quicksilver-ai/quicksilver/issues/110).
+
+This track runs Quicksilver operations on NVIDIA GPUs through the shared [`backend.VTable`](EPIC.md#shared-boundary). On main, `src/backend/cuda.zig` (64-bit Linux and WSL only) loads the CUDA driver when a device opens, and NVRTC, NVIDIA's runtime compiler, when a kernel compiles. Device setup, buffer allocation, copies and NVRTC compiles work in the opt-in hardware test `src/cuda_driver_test.zig`. The backend refuses to submit commands until it has a completion hook, a callback that tells the runtime when GPU work is done. So no CUDA kernel runs through the runtime today.
+
+Issue #110 starts on the RTX 3090 ([design PR #109](https://github.com/quicksilver-ai/quicksilver/pull/109), [RMSNorm PR #107](https://github.com/quicksilver-ai/quicksilver/pull/107)). The runtime epic for CUDA and RDNA ([issue #295](https://github.com/quicksilver-ai/quicksilver/issues/295)) sets NVIDIA GB10 first and discrete GPUs later. This page is one of the [delivery tracks](ENGINE-WORKFLOWS.md#delivery-tracks). Evidence for each criterion follows the [shared boundary rules](EPIC.md#shared-boundary). A CUDA client API for existing CUDA programs is a separate track ([CUDA client compatibility](CUDA-COMPAT-EPIC.md)).
 
 ## Acceptance criteria
 
-- [ ] Load the driver and NVRTC lazily. Verify device identity, streams, memory domains, bounds, copies and teardown with and without a driver.
-- [ ] Validate launch arguments, failure propagation, event epochs, asynchronous readback and cache ownership. Compare FP32 RMSNorm with optional weights, tails and zero rows through both engine entrypoints.
-- [ ] Add embeddings, Q2_0 projections, positional encoding, attention, recurrent updates, KV state and logits as required by a pinned Bonsai graph. Inventory missing operators before claiming decode support.
-- [ ] Run generic and tuned recipes on the same GPU. Record exact profile, driver, kernel identity and launch shape. Compare token IDs and logits against the pinned reference and repeat with offline replay. Gate timing on correctness.
+None of the four criteria is met on main. Parts of criteria 1, 2 and 4 are in place.
 
-## Evidence
-
-Link the tested commit, host profile, recipe digest, input fixtures and reference output. Hardware behavior requires executed tests. Track shared architecture in #11.
+- [ ] Load the driver and NVRTC lazily. Verify device identity, streams, memory domains, bounds, copies and teardown, with and without a driver. The memory domains are device memory (`device_local`) and managed memory that the host can also map (`unified_shared`). Today the loading is lazy, and `src/cuda_driver_test.zig` checks both domains, a bounds error and a copy round trip on a host with a driver. No test covers a Linux host without a driver.
+- [ ] Validate launch arguments, failure propagation and event epochs, the counter values that events signal. Validate asynchronous readback and ownership of the compiled-kernel cache (`PipelineCache`). Compare FP32 RMSNorm with optional weights, tails and zero rows through both engine entrypoints ([engine workflows](ENGINE-WORKFLOWS.md)). Today the backend checks argument sizes against the kernel's parameter list, and readback waits for the stream. The RMSNorm tests for both entrypoints (`src/cuda_ops_test.zig`, `src/cuda_mlx_test.zig`) need command submission first.
+- [ ] Add the operations that a pinned Bonsai model graph needs: embeddings, Q2_0 projections, positional encoding, attention, recurrent updates, KV state and logits. Bonsai is the GGUF model with Q2_0 quantized weights that the [CUDA design spec](specs/2026-12-16-cuda-backend-design.md) names. List the missing operators before any claim of decode support. Today CUDA kernels exist only for RMSNorm (`src/ops.zig`) and the fused gate-up activation (`src/ext/llm.zig`).
+- [ ] Run the [base configuration (no recipe)](EPIC.md#shared-boundary) and a tuned recipe on the same GPU. Record the exact device profile, driver, kernel name and launch shape. Compare token IDs and logits against the pinned reference, then repeat the run offline from the locked installation. Report timing only after correctness passes. Today the tuned recipe is `recipes/rtx-3090.yaml`. It sets the RMSNorm threads per row width (`cuda_rms_threads`), and the base configuration uses 256 threads.
