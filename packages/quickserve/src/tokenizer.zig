@@ -1,28 +1,110 @@
-//! Single-owner tokenizer bridge for `quickserve` (QS-2, #782).
+// SPDX-License-Identifier: Apache-2.0
+
+//! Single-owner host tokenizer and chat-template bridge for `quickserve` (D4/D5/D6/D7/D10).
 //!
-//! Delegates directly to the opened `EngineHost` when `host.ownsTokenizer()`
-//! (`info.caps.owns_tokenizer` + `tokenize` + `token_bytes`) is declared, and fails
-//! closed with `error.TokenizerUnavailable` when the engine does not own a tokenizer.
+//! Production serving (`qsrv`) always runs through `packages/quicktok`:
+//! - Tokenization (`Tokenizer.initQuicktok`) enforces explicit `EncodeOptions`
+//!   (`add_special_tokens`, `encode_special_tokens`) with no silent defaults (D5/D6).
+//! - Output decoding (`DecodeStream`) uses `quicktok`'s stateful `DecodeStream` for both
+//!   streaming and non-streaming responses (P6).
+//! - Chat prompt rendering (`ChatTemplate.initQuicktok`) routes raw OpenAI request JSON
+//!   through `quicktok`'s single-owner D10 normalizer and D4 SHA-256 allowlisted `minijinja`
+//!   renderer, selecting `tool_use` when non-empty `tools` are provided and a `tool_use`
+//!   variant is present.
+//! - Engine text hooks (`tokenize`, `token_bytes`, `render`) are never called (D7).
+//!
+//! Headless CPU unit tests may construct `.mock` adapters via `Tokenizer.initMock` /
+//! `ChatTemplate.initMock` so `quickserve-test` and `quickserve-tsan-test` run without
+//! building Rust `libquicktok`.
 
 const std = @import("std");
-const engine_host = @import("engine_host.zig");
+const qt = @import("quicktok");
 
 const Allocator = std.mem.Allocator;
 
-pub const TokenizerError = error{
-    TokenizerUnavailable,
+pub const EncodeOptions = qt.EncodeOptions;
+
+/// Explicit encoding policy for `POST /v1/completions` (D5/D6):
+/// - `add_special_tokens = true`: follow `tokenizer.json`'s post-processor (e.g. BOS).
+/// - `encode_special_tokens = true`: raw user prompt text cannot inject control token IDs.
+pub const COMPLETIONS_ENCODE_OPTS: EncodeOptions = .{
+    .add_special_tokens = true,
+    .encode_special_tokens = true,
 };
 
-pub const Tokenizer = struct {
-    engine: *const engine_host.EngineHost,
+/// Explicit encoding policy for `POST /v1/chat/completions` after template rendering (D5/D6):
+/// - `add_special_tokens = false`: template already emitted exact BOS (prevents double-BOS).
+/// - `encode_special_tokens = false`: recognize template-emitted control tokens as special IDs.
+pub const CHAT_ENCODE_OPTS: EncodeOptions = .{
+    .add_special_tokens = false,
+    .encode_special_tokens = false,
+};
 
-    /// Resolve the single active tokenizer from `host`.
-    /// Fails closed with `error.TokenizerUnavailable` if `host.ownsTokenizer()` is false.
-    pub fn init(host: *const engine_host.EngineHost) TokenizerError!Tokenizer {
-        if (!host.ownsTokenizer()) {
-            return error.TokenizerUnavailable;
+pub const TokenizerError = error{
+    TokenizerUnavailable,
+    TokenizerOverflow,
+    EncodeFailed,
+    DecodeFailed,
+    InvalidUtf8,
+    InvalidArg,
+    DylibPanic,
+    OutOfMemory,
+};
+
+pub const MockTokenizer = struct {
+    ctx: ?*anyopaque = null,
+    encode_fn: *const fn (ctx: ?*anyopaque, allocator: Allocator, text: []const u8, opts: EncodeOptions) TokenizerError![]u32,
+    token_bytes_fn: *const fn (ctx: ?*anyopaque, token_id: u32) ?[]const u8,
+};
+
+pub const DecodeStream = union(enum) {
+    quicktok: qt.DecodeStream,
+    mock: MockTokenizer,
+
+    /// Step the stateful decoder by one token ID.
+    /// Returns `null` while buffering (e.g. incomplete multi-byte UTF-8 / ByteFallback or
+    /// skipped special token), or a borrowed UTF-8 slice valid until the next `step()` / `deinit()`.
+    pub fn step(self: *DecodeStream, id: u32) TokenizerError!?[]const u8 {
+        return switch (self.*) {
+            .quicktok => |*ds| ds.step(id) catch |err| mapQuicktokErr(err),
+            .mock => |m| blk: {
+                const s = m.token_bytes_fn(m.ctx, id) orelse break :blk null;
+                break :blk if (s.len > 0) s else null;
+            },
+        };
+    }
+
+    pub fn deinit(self: *DecodeStream) void {
+        switch (self.*) {
+            .quicktok => |*ds| ds.deinit(),
+            .mock => {},
         }
-        return .{ .engine = host };
+        self.* = undefined;
+    }
+};
+
+fn mapQuicktokErr(err: qt.Error) TokenizerError {
+    return switch (err) {
+        error.InvalidUtf8 => error.InvalidUtf8,
+        error.InvalidArg => error.InvalidArg,
+        error.DylibPanic => error.DylibPanic,
+        error.DecodeFailed => error.DecodeFailed,
+        else => error.EncodeFailed,
+    };
+}
+
+pub const Tokenizer = union(enum) {
+    quicktok: *const qt.Tokenizer,
+    mock: MockTokenizer,
+
+    /// Production single-owner tokenizer backed by `packages/quicktok` (D7).
+    pub fn initQuicktok(tok: *const qt.Tokenizer) Tokenizer {
+        return .{ .quicktok = tok };
+    }
+
+    /// Headless unit-test adapter (no `libquicktok` dylib required).
+    pub fn initMock(mock: MockTokenizer) Tokenizer {
+        return .{ .mock = mock };
     }
 
     pub fn deinit(self: *Tokenizer) void {
@@ -33,12 +115,136 @@ pub const Tokenizer = struct {
         self: *const Tokenizer,
         allocator: Allocator,
         text: []const u8,
-        specials: bool,
-    ) ![]u32 {
-        return self.engine.tokenizeAlloc(allocator, text, specials);
+        opts: EncodeOptions,
+    ) TokenizerError![]u32 {
+        return switch (self.*) {
+            .quicktok => |q| q.encodeAlloc(allocator, text, opts) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => |e| mapQuicktokErr(e),
+            },
+            .mock => |m| m.encode_fn(m.ctx, allocator, text, opts),
+        };
     }
 
-    pub fn tokenBytes(self: *const Tokenizer, token_id: u32) ?[]const u8 {
-        return self.engine.tokenBytes(token_id);
+    pub fn newDecodeStream(self: *const Tokenizer, skip_special_tokens: bool) TokenizerError!DecodeStream {
+        return switch (self.*) {
+            .quicktok => |q| .{
+                .quicktok = q.newDecodeStream(skip_special_tokens) catch |err| return mapQuicktokErr(err),
+            },
+            .mock => |m| .{ .mock = m },
+        };
     }
+
+    /// Decode a single token ID for OpenAI `logprobs` display.
+    /// Caller owns the returned slice (allocated from `allocator`).
+    pub fn tokenBytesAlloc(
+        self: *const Tokenizer,
+        allocator: Allocator,
+        token_id: u32,
+    ) Allocator.Error![]u8 {
+        return switch (self.*) {
+            .quicktok => |q| blk: {
+                const ids = [_]u32{token_id};
+                if (q.decodeAlloc(allocator, &ids, false)) |decoded| {
+                    if (decoded.len > 0) break :blk decoded;
+                    allocator.free(decoded);
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {},
+                }
+                if (q.idToTokenAlloc(allocator, token_id)) |maybe_tok| {
+                    if (maybe_tok) |t| break :blk t;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {},
+                }
+                break :blk allocator.alloc(u8, 0);
+            },
+            .mock => |m| allocator.dupe(u8, m.token_bytes_fn(m.ctx, token_id) orelse ""),
+        };
+    }
+};
+
+pub const TemplateRenderError = error{
+    InvalidArg,
+    InvalidUtf8,
+    TemplateError,
+    UnsupportedFeature,
+    UnsupportedContentPart,
+    DylibPanic,
+    OutOfMemory,
+};
+
+pub const MockChatTemplate = struct {
+    ctx: ?*anyopaque = null,
+    /// Render normalized or raw chat request JSON into prompt text (encoded with `CHAT_ENCODE_OPTS`).
+    render_fn: *const fn (ctx: ?*anyopaque, allocator: Allocator, raw_json: []const u8, has_tools: bool) TemplateRenderError![]u8,
+};
+
+pub const QuicktokTemplateSet = struct {
+    default_tpl: *const qt.Template,
+    tool_use_tpl: ?*const qt.Template = null,
+};
+
+pub const ChatTemplate = union(enum) {
+    quicktok: QuicktokTemplateSet,
+    mock: MockChatTemplate,
+
+    pub fn initQuicktok(default_tpl: *const qt.Template, tool_use_tpl: ?*const qt.Template) ChatTemplate {
+        return .{ .quicktok = .{
+            .default_tpl = default_tpl,
+            .tool_use_tpl = tool_use_tpl,
+        } };
+    }
+
+    pub fn initMock(mock: MockChatTemplate) ChatTemplate {
+        return .{ .mock = mock };
+    }
+
+    /// Normalize (D10) and render an OpenAI `/v1/chat/completions` JSON request body into
+    /// exact prompt text ready for `Tokenizer.encodeAlloc(..., CHAT_ENCODE_OPTS)`.
+    pub fn renderAlloc(
+        self: *const ChatTemplate,
+        allocator: Allocator,
+        raw_req_json: []const u8,
+        now_unix_secs: ?i64,
+        has_tools: bool,
+    ) TemplateRenderError![]u8 {
+        return switch (self.*) {
+            .quicktok => |set| blk: {
+                const tpl = if (has_tools and set.tool_use_tpl != null) set.tool_use_tpl.? else set.default_tpl;
+                break :blk tpl.renderAlloc(allocator, raw_req_json, now_unix_secs) catch |err| switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.InvalidArg => error.InvalidArg,
+                    error.InvalidUtf8 => error.InvalidUtf8,
+                    error.UnsupportedFeature => error.UnsupportedFeature,
+                    error.UnsupportedContentPart => error.UnsupportedContentPart,
+                    error.DylibPanic => error.DylibPanic,
+                    else => error.TemplateError,
+                };
+            },
+            .mock => |m| m.render_fn(m.ctx, allocator, raw_req_json, has_tools),
+        };
+    }
+
+    /// Return the last FFI diagnostic message for the current thread (if backed by `quicktok`).
+    pub fn lastErrorAlloc(self: *const ChatTemplate, allocator: Allocator) Allocator.Error!?[]u8 {
+        return switch (self.*) {
+            .quicktok => |set| blk: {
+                const msg = try set.default_tpl.lib.lastErrorAlloc(allocator);
+                if (msg.len == 0) {
+                    allocator.free(msg);
+                    break :blk null;
+                }
+                break :blk msg;
+            },
+            .mock => null,
+        };
+    }
+};
+
+pub const TemplateStatus = union(enum) {
+    available: *const ChatTemplate,
+    unavailable,
+    not_allowlisted,
 };

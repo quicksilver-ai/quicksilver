@@ -1089,9 +1089,9 @@ pub const CollectResult = union(enum) {
     err: ErrorResponse,
 };
 
-/// Single-owner non-streaming drain loop: decodes tokens via `tok.tokenBytes`, buffers split
-/// UTF-8, enforces stop sequences (with engine cancel+drain), and fails closed on ring overflow
-/// or engine failure.
+/// Single-owner non-streaming drain loop: decodes tokens via stateful `DecodeStream` (P6),
+/// buffers split UTF-8, enforces stop sequences (with engine cancel+drain), and fails closed
+/// on ring overflow, decode failure, or engine failure.
 pub fn collectNonStreaming(
     arena: Allocator,
     gen: *ActiveGeneration,
@@ -1105,6 +1105,13 @@ pub fn collectNonStreaming(
         .err_type = "server_error",
     };
 
+    var decode_stream = tok.newDecodeStream(true) catch return .{ .err = .{
+        .status = .internal_server_error,
+        .message = "failed to initialize decode stream",
+        .err_type = "server_error",
+    } };
+    defer decode_stream.deinit();
+
     var utf8_buf = qst.Utf8StreamBuffer.init(arena);
     var stop_matcher = qst.StopSequenceMatcher.init(arena, stops) catch return .{ .err = oom_err };
 
@@ -1117,6 +1124,7 @@ pub fn collectNonStreaming(
     var lp_offsets: std.ArrayList(usize) = .empty;
     var completion_tokens: u32 = 0;
     var stopped_by_seq = false;
+    var decode_failed = false;
     var terminal: stream_bridge.TerminalState = .{};
 
     while (true) {
@@ -1127,7 +1135,11 @@ pub fn collectNonStreaming(
                     lp_offsets.append(arena, out_text.items.len) catch return .{ .err = oom_err };
                     lp_snaps.append(arena, lp) catch return .{ .err = oom_err };
                 }
-                const raw = tok.tokenBytes(tok_ev.ev.token_id) orelse "";
+                const raw = (decode_stream.step(tok_ev.ev.token_id) catch {
+                    decode_failed = true;
+                    terminal = gen.cancelAndDrain();
+                    break;
+                }) orelse "";
                 if (raw.len == 0) continue;
 
                 const valid_utf8 = utf8_buf.push(raw) catch return .{ .err = oom_err };
@@ -1150,6 +1162,15 @@ pub fn collectNonStreaming(
                 break;
             },
         }
+    }
+
+    if (decode_failed) {
+        return .{ .err = .{
+            .status = .internal_server_error,
+            .message = "failed to decode output token",
+            .err_type = "server_error",
+            .code = "decode_error",
+        } };
     }
 
     if (terminal.overflowed and !stopped_by_seq) {
@@ -1212,6 +1233,9 @@ pub fn drainStream(
     initial_emitted_bytes: usize,
     emitter: anytype,
 ) !StreamSummary {
+    var decode_stream = try tok.newDecodeStream(true);
+    defer decode_stream.deinit();
+
     var utf8_buf = qst.Utf8StreamBuffer.init(arena);
     var stop_matcher = try qst.StopSequenceMatcher.init(arena, stops);
 
@@ -1224,7 +1248,7 @@ pub fn drainStream(
         switch (gen.bridge.next()) {
             .token => |tok_ev| {
                 completion_tokens += 1;
-                const raw = tok.tokenBytes(tok_ev.ev.token_id) orelse "";
+                const raw = (try decode_stream.step(tok_ev.ev.token_id)) orelse "";
                 if (raw.len == 0) {
                     if (tok_ev.logprob) |lp| {
                         try emitter.emit("", lp, emitted_bytes);
@@ -1293,6 +1317,7 @@ pub fn drainStream(
 // ── POST /v1/completions Formatting & Handler ───────────────────────────────
 
 fn writeCompletionLogprobsJson(
+    arena: Allocator,
     w: *std.Io.Writer,
     tok: *const tokenizer.Tokenizer,
     snaps: []const stream_bridge.LogprobSnapshot,
@@ -1301,7 +1326,7 @@ fn writeCompletionLogprobsJson(
     try w.writeAll("{\"tokens\":[");
     for (snaps, 0..) |s, i| {
         if (i > 0) try w.writeByte(',');
-        const piece = tok.tokenBytes(s.token) orelse "";
+        const piece = try tok.tokenBytesAlloc(arena, s.token);
         try std.json.Stringify.encodeJsonString(piece, .{}, w);
     }
     try w.writeAll("],\"token_logprobs\":[");
@@ -1315,7 +1340,7 @@ fn writeCompletionLogprobsJson(
         try w.writeByte('{');
         for (0..s.top_count) |j| {
             if (j > 0) try w.writeByte(',');
-            const piece = tok.tokenBytes(s.top[j].token) orelse "";
+            const piece = try tok.tokenBytesAlloc(arena, s.top[j].token);
             try std.json.Stringify.encodeJsonString(piece, .{}, w);
             try w.print(":{d}", .{s.top[j].logprob});
         }
@@ -1330,6 +1355,7 @@ fn writeCompletionLogprobsJson(
 }
 
 fn writeCompletionSseChunk(
+    arena: Allocator,
     bw: *std.http.BodyWriter,
     tok: *const tokenizer.Tokenizer,
     id: []const u8,
@@ -1351,7 +1377,7 @@ fn writeCompletionSseChunk(
     if (logprob) |lp| {
         const snaps = [_]stream_bridge.LogprobSnapshot{lp};
         const offs = [_]usize{text_offset};
-        try writeCompletionLogprobsJson(w, tok, &snaps, &offs);
+        try writeCompletionLogprobsJson(arena, w, tok, &snaps, &offs);
     } else {
         try w.writeAll("null");
     }
@@ -1388,6 +1414,7 @@ fn writeCompletionUsageSseChunk(
 }
 
 const CompletionSseEmitter = struct {
+    arena: Allocator,
     bw: *std.http.BodyWriter,
     tok: *const tokenizer.Tokenizer,
     id: []const u8,
@@ -1400,7 +1427,7 @@ const CompletionSseEmitter = struct {
         logprob: ?stream_bridge.LogprobSnapshot,
         text_offset: usize,
     ) !void {
-        try writeCompletionSseChunk(self.bw, self.tok, self.id, self.created, self.model, text, logprob, text_offset, null);
+        try writeCompletionSseChunk(self.arena, self.bw, self.tok, self.id, self.created, self.model, text, logprob, text_offset, null);
     }
 };
 
@@ -1432,8 +1459,10 @@ pub fn handleCompletions(
         },
     };
 
-    // Tokenize raw completion prompt without special-token parsing (specials=false).
-    const prompt_tokens = tok.encodeAlloc(arena, comp_req.prompt, false) catch |err| {
+    // Tokenize raw completion prompt with explicit D5/D6 policy:
+    // add_special_tokens=true (follow tokenizer.json post-processor),
+    // encode_special_tokens=true (raw prompt cannot inject special control tokens).
+    const prompt_tokens = tok.encodeAlloc(arena, comp_req.prompt, tokenizer.COMPLETIONS_ENCODE_OPTS) catch |err| {
         switch (err) {
             error.TokenizerOverflow => respondError(req, arena, .{
                 .status = .bad_request,
@@ -1441,6 +1470,12 @@ pub fn handleCompletions(
                 .err_type = "invalid_request_error",
                 .param = "prompt",
                 .code = "context_length_exceeded",
+            }),
+            error.InvalidUtf8 => respondError(req, arena, .{
+                .status = .bad_request,
+                .message = "prompt must be valid UTF-8",
+                .err_type = "invalid_request_error",
+                .param = "prompt",
             }),
             error.TokenizerUnavailable => respondError(req, arena, .{
                 .status = .bad_request,
@@ -1523,11 +1558,12 @@ pub fn handleCompletions(
 
         var initial_emitted: usize = 0;
         if (comp_req.echo) {
-            writeCompletionSseChunk(&bw, tok, cmpl_id, created, comp_req.model, comp_req.prompt, null, 0, null) catch return;
+            writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, comp_req.prompt, null, 0, null) catch return;
             initial_emitted += comp_req.prompt.len;
         }
 
         const emitter: CompletionSseEmitter = .{
+            .arena = arena,
             .bw = &bw,
             .tok = tok,
             .id = cmpl_id,
@@ -1536,7 +1572,7 @@ pub fn handleCompletions(
         };
         const summary = drainStream(arena, &gen, tok, comp_req.sampling.stops, initial_emitted, emitter) catch return;
 
-        writeCompletionSseChunk(&bw, tok, cmpl_id, created, comp_req.model, "", null, summary.emitted_bytes, summary.finish_reason) catch return;
+        writeCompletionSseChunk(arena, &bw, tok, cmpl_id, created, comp_req.model, "", null, summary.emitted_bytes, summary.finish_reason) catch return;
         if (comp_req.include_usage) {
             writeCompletionUsageSseChunk(&bw, cmpl_id, created, comp_req.model, summary.prompt_tokens, summary.completion_tokens) catch return;
         }
@@ -1565,7 +1601,7 @@ pub fn handleCompletions(
         std.json.Stringify.encodeJsonString(collected.text, .{}, w) catch break :blk false;
         w.writeAll(",\"index\":0,\"logprobs\":") catch break :blk false;
         if (comp_req.logprobs > 0) {
-            writeCompletionLogprobsJson(w, tok, collected.logprobs, collected.offsets) catch break :blk false;
+            writeCompletionLogprobsJson(arena, w, tok, collected.logprobs, collected.offsets) catch break :blk false;
         } else {
             w.writeAll("null") catch break :blk false;
         }

@@ -372,21 +372,57 @@ fn fakeMemory(_: *anyopaque, out: *qe.Memory) callconv(.c) void {
     out.* = .{};
 }
 
-fn fakeTokenize(_: *anyopaque, text: qe.Str, _: bool, out: [*]u32, cap: usize) callconv(.c) usize {
-    const bytes = qe.items(u8, text);
-    const n = bytes.len;
-    if (n <= cap) {
-        for (bytes, 0..) |b, i| {
-            out[i] = @as(u32, b & 0x7f);
-        }
+fn mockEncode(_: ?*anyopaque, allocator: Allocator, text: []const u8, _: qs.EncodeOptions) qs.TokenizerError![]u32 {
+    if (text.len >= 65536) return error.TokenizerOverflow;
+    const out = try allocator.alloc(u32, text.len);
+    for (text, 0..) |b, i| {
+        out[i] = @as(u32, b & 0x7f);
     }
-    return n;
+    return out;
 }
 
-fn fakeTokenBytes(_: *anyopaque, token: u32) callconv(.c) qe.Str {
-    return qe.Str.of(FakeEngineState.tokenBytesLookup(token));
+fn mockTokenBytes(_: ?*anyopaque, token: u32) ?[]const u8 {
+    return FakeEngineState.tokenBytesLookup(token);
 }
 
+fn makeMockTokenizer() qs.Tokenizer {
+    return qs.Tokenizer.initMock(.{
+        .encode_fn = mockEncode,
+        .token_bytes_fn = mockTokenBytes,
+    });
+}
+
+fn mockChatRender(ctx: ?*anyopaque, allocator: Allocator, raw_json: []const u8, _: bool) qs.tokenizer.TemplateRenderError![]u8 {
+    const st: *FakeEngineState = @ptrCast(@alignCast(ctx.?));
+
+    st.mu.lockUncancelable(st.io);
+    if (st.last_render_json) |prev| st.gpa.free(prev);
+    st.last_render_json = st.gpa.dupe(u8, raw_json) catch null;
+    st.mu.unlock(st.io);
+
+    if (std.mem.indexOf(u8, raw_json, "\"image_url\"") != null) {
+        return error.UnsupportedContentPart;
+    }
+    if (std.mem.indexOf(u8, raw_json, "__FAIL_RENDER__") != null) {
+        return allocator.alloc(u8, 0);
+    }
+    if (std.mem.indexOf(u8, raw_json, "__OVERFLOW_RENDER__") != null) {
+        const big = try allocator.alloc(u8, 70_000);
+        @memset(big, 'x');
+        return big;
+    }
+    return allocator.dupe(u8, "abc");
+}
+
+fn makeMockChatTemplate(fake: *FakeEngineState) qs.ChatTemplate {
+    return qs.ChatTemplate.initMock(.{
+        .ctx = @ptrCast(fake),
+        .render_fn = mockChatRender,
+    });
+}
+
+/// Fake engine table intentionally leaves `tokenize`, `token_bytes`, `chat_template`, and `render`
+/// null to prove `quickserve` never calls engine text hooks (D7).
 const fake_engine_table: qe.Engine = .{
     .probe = fakeProbe,
     .load_bytes = fakeLoadBytes,
@@ -402,8 +438,8 @@ const fake_engine_table: qe.Engine = .{
     .media_rows = null,
     .embed = null,
     .decide = null,
-    .tokenize = fakeTokenize,
-    .token_bytes = fakeTokenBytes,
+    .tokenize = null,
+    .token_bytes = null,
     .chat_template = null,
     .render = null,
     .admission = null,
@@ -525,8 +561,10 @@ test "cli: parses valid flags and rejects invalid/duplicate/missing flags" {
         "--context",           "4096",
         "--max-concurrent",    "4",
         "--max-connections",   "16",
-        "--max-body-bytes",    "1048576",
-        "--api-key",           "secret",
+        "--max-body-bytes",        "1048576",
+        "--chat-template",         "/tmp/chat.jinja",
+        "--quicktok-lib",          "/tmp/libquicktok.dylib",
+        "--api-key",               "secret",
     });
     try std.testing.expect(!ok.help);
     try std.testing.expectEqualStrings("/tmp/m", ok.model_dir);
@@ -535,7 +573,18 @@ test "cli: parses valid flags and rejects invalid/duplicate/missing flags" {
     try std.testing.expectEqual(@as(u32, 4096), ok.context);
     try std.testing.expectEqual(@as(u32, 16), ok.max_connections);
     try std.testing.expectEqual(@as(usize, 1048576), ok.max_body_bytes);
+    try std.testing.expectEqualStrings("/tmp/chat.jinja", ok.chat_template_path.?);
+    try std.testing.expect(ok.chat_template_variant == null);
+    try std.testing.expectEqualStrings("/tmp/libquicktok.dylib", ok.quicktok_lib_path.?);
     try std.testing.expectEqualStrings("secret", ok.api_key.?);
+
+    const with_variant = try qs.cli.parseArgs(&.{ "--model", "/tmp/m", "--chat-template-variant", "tool_use" });
+    try std.testing.expectEqualStrings("tool_use", with_variant.chat_template_variant.?);
+    try std.testing.expectError(error.ConflictingFlags, qs.cli.parseArgs(&.{
+        "--model",                 "/tmp/m",
+        "--chat-template",         "/tmp/chat.jinja",
+        "--chat-template-variant", "tool_use",
+    }));
 
     const help = try qs.cli.parseArgs(&.{"--help"});
     try std.testing.expect(help.help);
@@ -605,7 +654,7 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -776,7 +825,7 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
@@ -855,7 +904,7 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -951,7 +1000,7 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -1034,7 +1083,7 @@ test "http: ring overflow fails closed (500 non-streaming, error finish_reason o
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
@@ -1078,7 +1127,7 @@ test "http: SSE streaming with logprobs emits token_logprobs and top_logprobs" {
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
@@ -1111,7 +1160,7 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
 
     // 1. max_connections=1 rejects 2nd connection with 503 AND idle keep-alive unblocks on stop()
@@ -1238,22 +1287,17 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
     }
 }
 
-test "engine_host: tokenizeAlloc returns TokenizerOverflow cleanly without double-free" {
+test "tokenizer: encodeAlloc returns TokenizerOverflow cleanly without double-free" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
 
-    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .context_window = 128 };
-    g_fake_state = &fake;
-    defer g_fake_state = null;
-
-    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 0, null);
-    defer host.close();
+    var tok = makeMockTokenizer();
+    defer tok.deinit();
 
     const oversized = try gpa.alloc(u8, 70_000);
     defer gpa.free(oversized);
     @memset(oversized, 'a');
 
-    try std.testing.expectError(error.TokenizerOverflow, host.tokenizeAlloc(gpa, oversized, false));
+    try std.testing.expectError(error.TokenizerOverflow, tok.encodeAlloc(gpa, oversized, qs.tokenizer.COMPLETIONS_ENCODE_OPTS));
 }
 
 test "stream_bridge: requestCancel causes Sink.event to return .stop" {
@@ -1267,39 +1311,41 @@ test "stream_bridge: requestCancel causes Sink.event to return .stop" {
 
 // ── QS-2 Single-Owner Tokenizer Bridge Tests ─────────────────────────────────
 
-test "tokenizer: Caps.owns_tokenizer delegates to engine and fails closed when false" {
+test "tokenizer: host owns encode policy (D5/D6), DecodeStream (P6), and EngineHost exposes no text hooks (D7)" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
 
-    // 1. Caps.owns_tokenizer == true delegates directly to EngineHost.
-    {
-        var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .caps = .{ .owns_tokenizer = true } };
-        g_fake_state = &fake;
-        defer g_fake_state = null;
-
-        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "/definitely/missing/dir" }, 0, null);
-        defer host.close();
-
-        var tok = try qs.Tokenizer.init(&host);
-        defer tok.deinit();
-
-        const ids = try tok.encodeAlloc(gpa, "Hi", true);
-        defer gpa.free(ids);
-        try std.testing.expectEqualSlices(u32, &.{ 'H', 'i' }, ids);
-        try std.testing.expectEqualStrings("Hello", tok.tokenBytes(200).?);
+    // D7 compile-time check: EngineHost must not expose engine text hooks.
+    comptime {
+        if (@hasDecl(qs.EngineHost, "ownsTokenizer") or
+            @hasDecl(qs.EngineHost, "ownsTemplate") or
+            @hasDecl(qs.EngineHost, "tokenizeAlloc") or
+            @hasDecl(qs.EngineHost, "tokenBytes") or
+            @hasDecl(qs.EngineHost, "chatTemplate"))
+        {
+            @compileError("EngineHost must not expose engine-owned text hooks under D7");
+        }
     }
 
-    // 2. Caps.owns_tokenizer == false fails closed with error.TokenizerUnavailable.
-    {
-        var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .caps = .{ .owns_tokenizer = false } };
-        g_fake_state = &fake;
-        defer g_fake_state = null;
+    // D5/D6 explicit endpoint policies.
+    try std.testing.expect(qs.tokenizer.COMPLETIONS_ENCODE_OPTS.add_special_tokens);
+    try std.testing.expect(qs.tokenizer.COMPLETIONS_ENCODE_OPTS.encode_special_tokens);
+    try std.testing.expect(!qs.tokenizer.CHAT_ENCODE_OPTS.add_special_tokens);
+    try std.testing.expect(!qs.tokenizer.CHAT_ENCODE_OPTS.encode_special_tokens);
 
-        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 0, null);
-        defer host.close();
+    var tok = makeMockTokenizer();
+    defer tok.deinit();
 
-        try std.testing.expectError(error.TokenizerUnavailable, qs.Tokenizer.init(&host));
-    }
+    const ids = try tok.encodeAlloc(gpa, "Hi", qs.tokenizer.COMPLETIONS_ENCODE_OPTS);
+    defer gpa.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 'H', 'i' }, ids);
+
+    var ds = try tok.newDecodeStream(true);
+    defer ds.deinit();
+    try std.testing.expectEqualStrings("Hello", (try ds.step(200)).?);
+
+    const piece = try tok.tokenBytesAlloc(gpa, 200);
+    defer gpa.free(piece);
+    try std.testing.expectEqualStrings("Hello", piece);
 }
 
 test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, seed u64, bounds, TokenizerOverflow 400)" {
@@ -1322,7 +1368,7 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
@@ -1485,7 +1531,7 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
 
         var host0 = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m", .served_model_name = "ctx0-model" }, 1700000000, null);
         defer host0.close();
-        var tok0 = try qs.Tokenizer.init(&host0);
+        var tok0 = makeMockTokenizer();
         defer tok0.deinit();
         var srv0 = try qs.HttpServer.bind(gpa, io, &host0, &tok0, .{ .host = "127.0.0.1", .port = 0 });
         const port0 = srv0.boundPort();
@@ -1502,87 +1548,16 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
     }
 }
 
-fn fakeRender(e: *anyopaque, chat_json: qe.Str, out: [*]u32, cap: usize) callconv(.c) usize {
-    const st: *FakeEngineState = @ptrCast(@alignCast(e));
-    const slice = qe.items(u8, chat_json);
-
-    // Record the exact JSON delivered to `Engine.render` under mutex.
-    st.mu.lockUncancelable(st.io);
-    if (st.last_render_json) |prev| st.gpa.free(prev);
-    st.last_render_json = st.gpa.dupe(u8, slice) catch null;
-    st.mu.unlock(st.io);
-
-    // Strictly validate the `Engine.render` ABI contract:
-    // {"messages":[{"role":"...","content":"..."|null,...},...],"add_generation_prompt":true,"tools"?:...,"chat_template_kwargs"?:...}
-    // Reject raw request fields or un-normalized text-part arrays.
-    var arena_state = std.heap.ArenaAllocator.init(st.gpa);
-    defer arena_state.deinit();
-    const parsed = std.json.parseFromSlice(std.json.Value, arena_state.allocator(), slice, .{}) catch return 0;
-    const root = switch (parsed.value) {
-        .object => |obj| obj,
-        else => return 0,
-    };
-    const agp = root.get("add_generation_prompt") orelse return 0;
-    if (agp != .bool or !agp.bool) return 0;
-    const forbidden_keys = [_][]const u8{
-        "model",
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
-        "max_tokens",
-        "max_completion_tokens",
-        "stream",
-        "logit_bias",
-        "seed",
-        "stop",
-        "logprobs",
-    };
-    for (forbidden_keys) |k| {
-        if (root.contains(k)) return 0;
-    }
-    const msgs = root.get("messages") orelse return 0;
-    const arr = switch (msgs) {
-        .array => |a| a,
-        else => return 0,
-    };
-    if (arr.items.len == 0) return 0;
-    for (arr.items) |m| {
-        const mobj = switch (m) {
-            .object => |o| o,
-            else => return 0,
-        };
-        const role = mobj.get("role") orelse return 0;
-        if (role != .string or role.string.len == 0) return 0;
-        const content = mobj.get("content") orelse return 0;
-        if (content != .string and content != .null) return 0;
-    }
-
-    if (std.mem.indexOf(u8, slice, "__FAIL_RENDER__") != null) return 0;
-    if (std.mem.indexOf(u8, slice, "__OVERFLOW_RENDER__") != null) return 70_000;
-    const toks = [_]u32{ 10, 20, 30 };
-    if (cap < toks.len) return toks.len;
-    @memcpy(out[0..toks.len], &toks);
-    return toks.len;
-}
-
-const fake_engine_table_with_render: qe.Engine = blk: {
-    var t = fake_engine_table;
-    t.render = fakeRender;
-    break :blk t;
-};
-
-test "http: /v1/chat/completions delegates to Caps.owns_template (normalized render JSON, sampling, SSE, non-streaming stop/overflow/fail, 501 fail-closed)" {
+test "http: /v1/chat/completions host-owned ChatTemplate (sampling, SSE, non-streaming stop/overflow/fail, 501 unavailable & not_allowlisted)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Caps.owns_template == false fails closed with 501 template_engine_unavailable.
+    // 1a. TemplateStatus.unavailable fails closed with 501 template_engine_unavailable.
     {
         var fake_no_tmpl: FakeEngineState = .{
             .gpa = gpa,
             .io = io,
             .mode = .normal,
-            .caps = .{ .owns_tokenizer = true, .owns_template = false },
         };
         g_fake_state = &fake_no_tmpl;
         defer g_fake_state = null;
@@ -1592,10 +1567,14 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
             .served_model_name = "no-tmpl-model",
         }, 1700000000, null);
         defer host.close();
-        var tok = try qs.Tokenizer.init(&host);
+        var tok = makeMockTokenizer();
         defer tok.deinit();
 
-        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .unavailable,
+        });
         const port = srv.boundPort();
         const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
         defer {
@@ -1610,7 +1589,48 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
         try std.testing.expect(std.mem.indexOf(u8, r.body, "template_engine_unavailable") != null);
     }
 
-    // 2. Caps.owns_template == true with render hook serves full OpenAI /v1/chat/completions.
+    // 1b. TemplateStatus.not_allowlisted fails closed with 501 template_not_allowlisted while /v1/completions still works.
+    {
+        var fake_unlisted: FakeEngineState = .{
+            .gpa = gpa,
+            .io = io,
+            .mode = .normal,
+        };
+        g_fake_state = &fake_unlisted;
+        defer g_fake_state = null;
+
+        var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+            .model_dir = "m",
+            .served_model_name = "unlisted-model",
+        }, 1700000000, null);
+        defer host.close();
+        var tok = makeMockTokenizer();
+        defer tok.deinit();
+
+        var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .not_allowlisted,
+        });
+        const port = srv.boundPort();
+        const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+        defer {
+            srv.stop();
+            srv_thread.join();
+            srv.deinit();
+        }
+
+        var r_chat = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"unlisted-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", null);
+        defer r_chat.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 501), r_chat.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_chat.body, "template_not_allowlisted") != null);
+
+        var r_comp = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"unlisted-model\",\"prompt\":\"hi\"}", null);
+        defer r_comp.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r_comp.status);
+    }
+
+    // 2. Host-owned ChatTemplate serves full OpenAI /v1/chat/completions without calling engine text hooks (D7).
     var fake: FakeEngineState = .{
         .gpa = gpa,
         .io = io,
@@ -1621,22 +1641,25 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
             .penalties = true,
             .logit_bias = true,
             .logprobs = true,
-            .owns_tokenizer = true,
-            .owns_template = true,
         },
     };
     g_fake_state = &fake;
     defer g_fake_state = null;
 
-    var host = try qs.EngineHost.open(gpa, &fake_engine_table_with_render, .{
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
         .model_dir = "m",
         .served_model_name = "chat-model",
     }, 1700000000, null);
     defer host.close();
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
+    const chat_tpl = makeMockChatTemplate(&fake);
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+    });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
     defer {
@@ -1645,8 +1668,7 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
         srv.deinit();
     }
 
-    // 2a. Non-streaming chat completion: asserts normalized render JSON (joined text-part array,
-    // defaulted empty content, add_generation_prompt, tools, chat_template_kwargs, no raw request fields),
+    // 2a. Non-streaming chat completion: asserts raw JSON reaches single-owner ChatTemplate,
     // max_completion_tokens precedence over max_tokens, and ALL forwarded sampling parameters.
     {
         const req_json =
@@ -1663,18 +1685,12 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"completion_tokens\":4") != null);
         try std.testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[{\"token\":\"Hello\"") != null);
 
-        // Verify normalized JSON passed to `Engine.render`
+        // Verify raw JSON passed to single-owner ChatTemplate (D10 normalizer runs inside quicktok)
         fake.mu.lockUncancelable(io);
         defer fake.mu.unlock(io);
         const render_json = fake.last_render_json orelse return error.TestUnexpectedResult;
-        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"add_generation_prompt\":true") != null);
-        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"content\":\"Hi there\"") != null);
-        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"content\":\"\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, render_json, "\"tools\":[{\"type\":\"function\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, render_json, "\"chat_template_kwargs\":{\"enable_thinking\":false}") != null);
-        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"temperature\"") == null);
-        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"max_tokens\"") == null);
-        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"logit_bias\"") == null);
 
         // Verify max_completion_tokens precedence & ALL sampling parameters forwarded to `qe.Request`
         try std.testing.expectEqual(@as(u32, 10), fake.last_max_tokens);
@@ -1821,7 +1837,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
 
     var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 1700000000, null);
     defer host.close();
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
 
     const prompt = [_]u32{ 10, 20 };
@@ -1904,15 +1920,20 @@ test "http: SSE client disconnect cancels active generation on /v1/completions a
     g_fake_state = &fake;
     defer g_fake_state = null;
 
-    var host = try qs.EngineHost.open(gpa, &fake_engine_table_with_render, .{
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
         .model_dir = "m",
         .served_model_name = "dc-model",
     }, 1700000000, null);
     defer host.close();
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
+    const chat_tpl = makeMockChatTemplate(&fake);
 
-    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{ .host = "127.0.0.1", .port = 0 });
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+    });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
     defer {
@@ -2063,18 +2084,20 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
     g_fake_state = &fake;
     defer g_fake_state = null;
 
-    var host = try qs.EngineHost.open(gpa, &fake_engine_table_with_render, .{
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
         .model_dir = dir_path,
         .served_model_name = "gc-model",
     }, 1700000000, null);
     defer host.close();
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
+    const chat_tpl = makeMockChatTemplate(&fake);
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
         .host = "127.0.0.1",
         .port = 0,
         .sampling_defaults = loaded_defaults,
+        .chat_template = .{ .available = &chat_tpl },
     });
     const port = srv.boundPort();
     const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
@@ -2392,7 +2415,7 @@ test "quickserve (#962): sendRawHttp checkAllAllocationFailures has no leak" {
     }, 1700000000, null);
     defer host.close();
 
-    var tok = try qs.Tokenizer.init(&host);
+    var tok = makeMockTokenizer();
     defer tok.deinit();
 
     var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{

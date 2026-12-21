@@ -29,6 +29,7 @@ pub const ServerConfig = struct {
     max_body_bytes: usize = DEFAULT_MAX_BODY_BYTES,
     api_key: ?[]const u8 = null,
     sampling_defaults: openai.SamplingDefaults = .{},
+    chat_template: tokenizer.TemplateStatus = .unavailable,
 };
 
 const InflightEntry = struct {
@@ -382,7 +383,7 @@ pub const HttpServer = struct {
             return;
         }
 
-        // POST /v1/chat/completions (delegates to engine when Caps.owns_template; fails closed with 501 otherwise)
+        // POST /v1/chat/completions (host-owned via packages/quicktok; fails closed with 501 if unavailable or unallowlisted)
         if (std.mem.eql(u8, path, "/v1/chat/completions")) {
             if (method != .POST) {
                 openai.respondError(req, arena, .{
@@ -392,17 +393,29 @@ pub const HttpServer = struct {
                 });
                 return;
             }
-            if (!self.host.ownsTemplate()) {
-                openai.respondError(req, arena, .{
-                    .status = .not_implemented,
-                    .message = "engine does not own a chat template renderer (Caps.owns_template=false); use /v1/completions",
-                    .err_type = "invalid_request_error",
-                    .code = "template_engine_unavailable",
-                });
-                return;
-            }
+            const chat_tpl = switch (self.config.chat_template) {
+                .available => |tpl| tpl,
+                .unavailable => {
+                    openai.respondError(req, arena, .{
+                        .status = .not_implemented,
+                        .message = "no chat template is available for this model; use /v1/completions",
+                        .err_type = "invalid_request_error",
+                        .code = "template_engine_unavailable",
+                    });
+                    return;
+                },
+                .not_allowlisted => {
+                    openai.respondError(req, arena, .{
+                        .status = .not_implemented,
+                        .message = "model chat template is not on the verified SHA-256 allowlist; use /v1/completions",
+                        .err_type = "invalid_request_error",
+                        .code = "template_not_allowlisted",
+                    });
+                    return;
+                },
+            };
             const body = readBodyOrRespond(req, arena, content_length, self.config.max_body_bytes) orelse return;
-            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, body, self.config.sampling_defaults, self.tracker());
+            chat_completions.handleChatCompletions(req, self.io, arena, self.allocator, self.host, self.tok, chat_tpl, body, self.config.sampling_defaults, self.tracker());
             return;
         }
 

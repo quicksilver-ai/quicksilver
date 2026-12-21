@@ -2253,6 +2253,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.openFileForModelDir" },
+                .name = "typed",
+                .count = 2,
+                .reason = "caller-supplied --chat-template file and model directory anchor for special tokens (allowlist-verified at load)",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "packages/quicktok/src/root.zig", .decl = "Template.openModelDir" },
                 .name = "typed",
                 .count = 1,
@@ -3352,6 +3359,14 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "sendRawHttp" },
+                .name = "std.Io.net.IpAddress",
+                .count = 1,
+                .allow_type = true,
+                .reason = "test helper outside test block in test suite file",
+                .remover = "none: test-only helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/quicktok_tests.zig", .decl = "postJson" },
                 .name = "std.Io.net.IpAddress",
                 .count = 1,
                 .allow_type = true,

@@ -19,7 +19,9 @@ pub const USAGE =
     \\  --max-concurrent <u32>      Max concurrent sequences (0 = engine default)
     \\  --max-connections <u32>     Max concurrent HTTP connections (default: 32)
     \\  --max-body-bytes <usize>    Max HTTP request body bytes (default: 4194304)
-    \\  --chat-template <path>      Optional Jinja chat template file override
+    \\  --chat-template <path>      Optional allowlisted Jinja chat template file override
+    \\  --chat-template-variant <n> Optional named chat template variant (e.g. tool_use)
+    \\  --quicktok-lib <path>       Path to libquicktok.{dylib,so} (default: sibling of qsrv)
     \\  --use-generation-config     Load default sampling params from <model>/generation_config.json
     \\  --api-key <secret>          Optional Bearer API key required on /v1/* routes
     \\  -h, --help                  Show this help and exit 0
@@ -37,6 +39,8 @@ pub const CliArgs = struct {
     max_connections: u32 = http_server.DEFAULT_MAX_CONNECTIONS,
     max_body_bytes: usize = http_server.DEFAULT_MAX_BODY_BYTES,
     chat_template_path: ?[]const u8 = null,
+    chat_template_variant: ?[]const u8 = null,
+    quicktok_lib_path: ?[]const u8 = null,
     use_generation_config: bool = false,
     api_key: ?[]const u8 = null,
     help: bool = false,
@@ -49,6 +53,7 @@ pub const ParseError = error{
     MissingModel,
     UnexpectedPositional,
     DuplicateFlag,
+    ConflictingFlags,
 };
 
 pub fn parseArgs(args: []const []const u8) ParseError!CliArgs {
@@ -63,6 +68,8 @@ pub fn parseArgs(args: []const []const u8) ParseError!CliArgs {
     var seen_max_conn = false;
     var seen_max_body = false;
     var seen_template = false;
+    var seen_template_variant = false;
+    var seen_quicktok_lib = false;
     var seen_gen_config = false;
     var seen_api_key = false;
 
@@ -138,6 +145,16 @@ pub fn parseArgs(args: []const []const u8) ParseError!CliArgs {
             if (next_val.len == 0) return error.InvalidValue;
             seen_template = true;
             out.chat_template_path = next_val;
+        } else if (std.mem.eql(u8, arg, "--chat-template-variant")) {
+            if (seen_template_variant) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_template_variant = true;
+            out.chat_template_variant = next_val;
+        } else if (std.mem.eql(u8, arg, "--quicktok-lib")) {
+            if (seen_quicktok_lib) return error.DuplicateFlag;
+            if (next_val.len == 0) return error.InvalidValue;
+            seen_quicktok_lib = true;
+            out.quicktok_lib_path = next_val;
         } else if (std.mem.eql(u8, arg, "--api-key")) {
             if (seen_api_key) return error.DuplicateFlag;
             if (next_val.len == 0) return error.InvalidValue;
@@ -149,5 +166,6 @@ pub fn parseArgs(args: []const []const u8) ParseError!CliArgs {
     }
 
     if (!seen_model) return error.MissingModel;
+    if (seen_template and seen_template_variant) return error.ConflictingFlags;
     return out;
 }
