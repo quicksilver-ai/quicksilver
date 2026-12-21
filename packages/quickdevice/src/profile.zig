@@ -235,6 +235,28 @@ pub fn ScalarFieldType(comptime f: ScalarField) type {
     return @FieldType(DeviceProfile, @tagName(f));
 }
 
+/// Single-owner identity-group classification over every `ScalarField` (#826 S1c).
+/// Exhaustive switch (no `else`) so adding a new scalar field to `Provenance` forces an
+/// explicit compile-time decision on whether it travels with the device-identity group.
+pub fn isIdentityField(comptime f: ScalarField) bool {
+    return switch (f) {
+        .name, .device_id, .vendor, .chip, .gpu_family => true,
+        .runtime_abi,
+        .arch,
+        .os,
+        .gpu_cores,
+        .cpu_cores,
+        .vram_gb,
+        .unified_memory,
+        .memory_bandwidth_gbs,
+        .shared_mem_kb,
+        .max_threads_per_group,
+        .driver_version,
+        .os_version,
+        => false,
+    };
+}
+
 /// Single string-unset rule shared by `quickdevice`, `devmatch`, and `quickpack`:
 /// empty string `""` or `"unknown"` in any ASCII case means absent.
 pub fn isUnsetString(s: []const u8) bool {

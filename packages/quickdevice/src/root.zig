@@ -52,8 +52,15 @@ pub const parseOverlayYaml = yaml.parseOverlayYaml;
 pub const mergeDeclared = yaml.mergeDeclared;
 pub const mergeDeclaredYaml = yaml.mergeDeclaredYaml;
 pub const serializeYaml = yaml.serializeYaml;
+pub const serializeProjectOverlayTemplate = yaml.serializeProjectOverlayTemplate;
 pub const toJson = yaml.toJson;
 
+pub const project_overlay_name = probe.project_overlay_name;
+pub const WriteTargetKind = probe.WriteTargetKind;
+pub const isProjectOverlayName = probe.isProjectOverlayName;
+pub const writeTarget = probe.writeTarget;
+pub const userOverlayPath = probe.userOverlayPath;
+pub const readCompleteProfileFile = probe.readCompleteProfileFile;
 pub const ProbeOptions = probe.ProbeOptions;
 pub const CatalogEntry = probe.CatalogEntry;
 pub const CATALOG = &probe.CATALOG;

@@ -2015,13 +2015,6 @@ pub const rows = [_]Row{
         },
         .allow = &.{
             .{
-                .site = .{ .path = "packages/quickdevice/src/c_abi.zig", .decl = "implLoadFile" },
-                .name = "typed",
-                .count = 1,
-                .reason = "C ABI caller-supplied profile file path",
-                .remover = "none: audited typed source",
-            },
-            .{
                 .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdCheck" },
                 .name = "typed",
                 .count = 1,
@@ -2030,30 +2023,23 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdDeclare" },
-                .name = "typed",
-                .count = 2,
-                .reason = "CLI explicit output/existing profile path",
-                .remover = "none: audited typed source",
+                .name = "output",
+                .count = 1,
+                .reason = "CLI explicit output profile/overlay write (follows parent dirs, refuses symlink leaf, #366/#687)",
+                .remover = "none: audited output source",
             },
             .{
                 .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdInit" },
-                .name = "statFollow",
+                .name = "output",
                 .count = 1,
-                .reason = "CLI explicit -o output path existence check",
-                .remover = "none: audited explicit output statFollow",
+                .reason = "CLI explicit -o output profile/overlay write (follows parent dirs, refuses symlink leaf, #366/#687)",
+                .remover = "none: audited output source",
             },
             .{
-                .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "cmdInit" },
+                .site = .{ .path = "packages/quickdevice/src/probe.zig", .decl = "readCompleteProfileFile" },
                 .name = "typed",
                 .count = 1,
-                .reason = "CLI explicit -o output profile path",
-                .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "packages/quickdevice/src/main.zig", .decl = "loadProfileFromFile" },
-                .name = "typed",
-                .count = 1,
-                .reason = "CLI profile file path argument",
+                .reason = "single-owner complete-profile file reader refusing quickdevice.yaml (#366/#687)",
                 .remover = "none: audited typed source",
             },
             .{
@@ -2292,13 +2278,6 @@ pub const rows = [_]Row{
                 .name = "typed",
                 .count = 2,
                 .reason = "CLI/env overlay parent directory and file path",
-                .remover = "none: audited typed source",
-            },
-            .{
-                .site = .{ .path = "packages/quickpack/src/recipe.zig", .decl = "loadDeviceProfileFile" },
-                .name = "typed",
-                .count = 1,
-                .reason = "CLI --device profile file path",
                 .remover = "none: audited typed source",
             },
             .{

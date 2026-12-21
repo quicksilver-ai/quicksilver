@@ -4237,7 +4237,6 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
 
     const base_yaml =
         \\recipe:
-        \\  name: apple-metal
         \\  schema: 2
         \\target:
         \\  vendor: apple
@@ -4249,9 +4248,8 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
     ;
     const nax_yaml =
         \\recipe:
-        \\  name: apple-nax
         \\  schema: 2
-        \\  extends: apple-metal
+        \\  extends: default
         \\target:
         \\  vendor: apple
         \\  os: macos
@@ -4263,8 +4261,8 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
         \\  nax: true
         \\
     ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/metal/base.yaml", .data = base_yaml });
-    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/metal/nax.yaml", .data = nax_yaml });
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/metal/default.yaml", .data = base_yaml });
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipes/metal/apple10.yaml", .data = nax_yaml });
     const recipes_dir = try std.fmt.allocPrint(a, "{s}/recipes/metal", .{root});
     defer a.free(recipes_dir);
 
@@ -4280,7 +4278,7 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
         for (r.sha256) |ch| try std.testing.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
     }
 
-    // NAX Mac with no flags matches the full chain [apple-metal, apple-nax].
+    // NAX Mac with no flags matches the full chain [metal/default, metal/apple10].
     {
         var res = try qd.resolveDevice(a, io, .{
             .provided = &.{ "metal", "cpu" },
@@ -4292,11 +4290,11 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
         defer sel.deinit(a);
         try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
         try std.testing.expectEqual(@as(usize, 2), sel.chain.len);
-        try std.testing.expectEqualStrings("apple-metal", set.recipes[sel.chain[0]].name);
-        try std.testing.expectEqualStrings("apple-nax", set.recipes[sel.chain[1]].name);
+        try std.testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
+        try std.testing.expectEqualStrings("metal/apple10", set.recipes[sel.chain[1]].name);
     }
 
-    // Non-NAX Mac + declared fixtures/apple10.yaml claiming nax_int8 does NOT match apple-nax.
+    // Non-NAX Mac + declared fixtures/apple10.yaml claiming nax_int8 does NOT match metal/apple10.
     {
         var declared_a10 = try qd.parseProfileYaml(a, @embedFile("fixtures/apple10.yaml"));
         defer declared_a10.deinit(a);
@@ -4310,18 +4308,18 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
         defer sel.deinit(a);
         try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
         try std.testing.expectEqual(@as(usize, 1), sel.chain.len);
-        try std.testing.expectEqualStrings("apple-metal", set.recipes[sel.chain[0]].name);
+        try std.testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
         try std.testing.expectEqual(@as(usize, 1), sel.mismatches.len);
-        try std.testing.expectEqualStrings("apple-nax", sel.mismatches[0].name);
+        try std.testing.expectEqualStrings("metal/apple10", sel.mismatches[0].name);
 
-        // Even forcing `apple-nax` on non-NAX hardware is refused by attested-feature check,
-        // naming the recipe and missing observed features (F6).
+        // Even forcing `apple10` (bare stem or `metal/apple10`) on non-NAX hardware is refused
+        // by attested-feature check, naming the recipe identity and missing observed features (F6).
         var diag: qd.SelectDiagnostic = .{};
         try std.testing.expectError(
             error.AttestedFeatureNotObserved,
-            qd.selectChain(a, &set, &res.profile, res.backend, "apple-nax", null, &diag),
+            qd.selectChain(a, &set, &res.profile, res.backend, "apple10", null, &diag),
         );
-        try std.testing.expectEqualStrings("recipe 'apple-nax' requires observed metal4, nax_int8, nax_bf16", diag.message());
+        try std.testing.expectEqualStrings("recipe 'metal/apple10' requires observed metal4, nax_int8, nax_bf16", diag.message());
         // F8: mismatch detail names the feature and its origin ("metal4 (declared)").
         var det_buf: [128]u8 = undefined;
         const det = sel.mismatches[0].outcome.formatDetail(&det_buf).?;
@@ -4329,12 +4327,27 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
         try std.testing.expectEqual(qd.Origin.declared, sel.mismatches[0].outcome.mismatch_origin.?);
     }
 
+    // Schema 2 refuses `recipe.name:` (identity comes from path `<backend>/<stem>`, #826 S1c).
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/metal/named.yaml",
+        .data =
+            \\recipe:
+            \\  name: explicit-name
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    const bad_name_path = try std.fmt.allocPrint(a, "{s}/recipes/metal/named.yaml", .{root});
+    defer a.free(bad_name_path);
+    try testing.expectError(error.UnexpectedRecipeName, qd.loadRecipes(a, io, &.{bad_name_path}, "serve", null));
+
     // Folder endpoint disagreement refused (recipes/cuda/ file declaring target.endpoint: metal).
     try tmp.dir.writeFile(io, .{
         .sub_path = "recipes/cuda/mismatch.yaml",
         .data =
             \\recipe:
-            \\  name: bad-folder
             \\  schema: 2
             \\target:
             \\  endpoint: metal
@@ -4350,7 +4363,6 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
         .sub_path = "recipes/metal/bad-root.yaml",
         .data =
             \\recipe:
-            \\  name: bad-root
             \\  schema: 2
             \\target:
             \\  vendor: apple
@@ -4367,7 +4379,6 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
         .sub_path = "recipes/metal/bad-schema.yaml",
         .data =
             \\recipe:
-            \\  name: bad-schema
             \\  schema: 1
             \\target:
             \\  vendor: apple
@@ -4404,7 +4415,6 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         .sub_path = "vrecipes/metal/default.yaml",
         .data =
             \\recipe:
-            \\  name: default
             \\  schema: 2
             \\target:
             \\  vendor: apple
@@ -4417,7 +4427,6 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         .sub_path = "vrecipes/metal/apple10.yaml",
         .data =
             \\recipe:
-            \\  name: apple10
             \\  schema: 2
             \\  extends: default
             \\target:
@@ -4434,7 +4443,6 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         .sub_path = "vrecipes/metal/apple10@long-context.yaml",
         .data =
             \\recipe:
-            \\  name: apple10@long-context
             \\  schema: 2
             \\  extends: apple10
             \\target:
@@ -4451,7 +4459,6 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         .sub_path = "vrecipes/metal/apple10@low-mem.yaml",
         .data =
             \\recipe:
-            \\  name: apple10@low-mem
             \\  schema: 2
             \\  extends: default
             \\target:
@@ -4492,14 +4499,14 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
     }, null);
     defer res.deinit(a);
 
-    // Without --variant: plain wins ([default, apple10]), NOT @long-context.
+    // Without --variant: plain wins ([metal/default, metal/apple10]), NOT @long-context.
     {
         var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, null, null);
         defer sel.deinit(a);
         try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
         try std.testing.expectEqual(@as(usize, 2), sel.chain.len);
-        try std.testing.expectEqualStrings("default", set.recipes[sel.chain[0]].name);
-        try std.testing.expectEqualStrings("apple10", set.recipes[sel.chain[1]].name);
+        try std.testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
+        try std.testing.expectEqualStrings("metal/apple10", set.recipes[sel.chain[1]].name);
     }
 
     // With --variant long-context: selects full chain including plain ancestors.
@@ -4508,20 +4515,20 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         defer sel.deinit(a);
         try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
         try std.testing.expectEqual(@as(usize, 3), sel.chain.len);
-        try std.testing.expectEqualStrings("default", set.recipes[sel.chain[0]].name);
-        try std.testing.expectEqualStrings("apple10", set.recipes[sel.chain[1]].name);
-        try std.testing.expectEqualStrings("apple10@long-context", set.recipes[sel.chain[2]].name);
+        try std.testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
+        try std.testing.expectEqualStrings("metal/apple10", set.recipes[sel.chain[1]].name);
+        try std.testing.expectEqualStrings("metal/apple10@long-context", set.recipes[sel.chain[2]].name);
         try std.testing.expectEqualStrings("long-context", set.recipes[sel.chain[2]].variant.?);
     }
 
-    // With --variant low-mem: selects [default, apple10@low-mem].
+    // With --variant low-mem: selects [metal/default, metal/apple10@low-mem].
     {
         var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, "low-mem", null);
         defer sel.deinit(a);
         try std.testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
         try std.testing.expectEqual(@as(usize, 2), sel.chain.len);
-        try std.testing.expectEqualStrings("default", set.recipes[sel.chain[0]].name);
-        try std.testing.expectEqualStrings("apple10@low-mem", set.recipes[sel.chain[1]].name);
+        try std.testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
+        try std.testing.expectEqualStrings("metal/apple10@low-mem", set.recipes[sel.chain[1]].name);
     }
 
     // Unknown/typo variant fails closed with error.VariantNotFound (never falls back to plain).
@@ -4530,13 +4537,20 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         qd.selectChain(a, &set, &res.profile, res.backend, null, "long-contxt", null),
     );
 
-    // Forced exact name works for @variant recipes too.
+    // Forced exact `<backend>/<stem>@<variant>` and unique bare `<stem>@<variant>` both work.
+    {
+        var sel = try qd.selectChain(a, &set, &res.profile, res.backend, "metal/apple10@long-context", null, null);
+        defer sel.deinit(a);
+        try testing.expectEqual(qd.recipes.ChainRule.forced, sel.rule);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("metal/apple10@long-context", set.recipes[sel.chain[2]].name);
+    }
     {
         var sel = try qd.selectChain(a, &set, &res.profile, res.backend, "apple10@long-context", null, null);
         defer sel.deinit(a);
         try std.testing.expectEqual(qd.recipes.ChainRule.forced, sel.rule);
         try std.testing.expectEqual(@as(usize, 3), sel.chain.len);
-        try std.testing.expectEqualStrings("apple10@long-context", set.recipes[sel.chain[2]].name);
+        try std.testing.expectEqualStrings("metal/apple10@long-context", set.recipes[sel.chain[2]].name);
     }
 
     // 3. Same-variant off-chain overlap is still refused by seal (AmbiguousOffChain).
@@ -4545,7 +4559,6 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         .sub_path = "voverlap/metal/a@dup.yaml",
         .data =
             \\recipe:
-            \\  name: a@dup
             \\  schema: 2
             \\target:
             \\  vendor: apple
@@ -4556,7 +4569,6 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         .sub_path = "voverlap/metal/b@dup.yaml",
         .data =
             \\recipe:
-            \\  name: b@dup
             \\  schema: 2
             \\target:
             \\  vendor: apple
@@ -4573,7 +4585,6 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         .sub_path = "vbadext/metal/a@v1.yaml",
         .data =
             \\recipe:
-            \\  name: a@v1
             \\  schema: 2
             \\target:
             \\  vendor: apple
@@ -4584,7 +4595,6 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         .sub_path = "vbadext/metal/plain.yaml",
         .data =
             \\recipe:
-            \\  name: plain
             \\  schema: 2
             \\  extends: a@v1
             \\target:
@@ -4601,7 +4611,6 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         .sub_path = "vcross/metal/a@v1.yaml",
         .data =
             \\recipe:
-            \\  name: a@v1
             \\  schema: 2
             \\target:
             \\  vendor: apple
@@ -4612,7 +4621,6 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         .sub_path = "vcross/metal/b@v2.yaml",
         .data =
             \\recipe:
-            \\  name: b@v2
             \\  schema: 2
             \\  extends: a@v1
             \\target:
@@ -4630,7 +4638,6 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
         .sub_path = "vbadname/metal/bad@.yaml",
         .data =
             \\recipe:
-            \\  name: bad
             \\  schema: 2
             \\target:
             \\  vendor: apple
@@ -4640,6 +4647,46 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
     const badname_dir = try std.fmt.allocPrint(a, "{s}/vbadname", .{root});
     defer a.free(badname_dir);
     try std.testing.expectError(error.InvalidName, qd.loadRecipes(a, io, &.{badname_dir}, "serve", null));
+
+    // 6. Ambiguous bare stem across two backends is refused listing all matches (#826 S1c).
+    try tmp.dir.createDirPath(io, "vambig/metal");
+    try tmp.dir.createDirPath(io, "vambig/cuda");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vambig/metal/default.yaml",
+        .data =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "vambig/cuda/default.yaml",
+        .data =
+            \\recipe:
+            \\  schema: 2
+            \\target:
+            \\  vendor: nvidia
+            \\
+        ,
+    });
+    const ambig_dir = try std.fmt.allocPrint(a, "{s}/vambig", .{root});
+    defer a.free(ambig_dir);
+    var aset = try qd.loadRecipes(a, io, &.{ambig_dir}, "serve", null);
+    defer aset.deinit(a);
+    var adiag: qd.SelectDiagnostic = .{};
+    try std.testing.expectError(
+        error.AmbiguousRecipeName,
+        qd.selectChain(a, &aset, &res.profile, res.backend, "default", null, &adiag),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, adiag.message(), "cuda/default") != null);
+    try std.testing.expect(std.mem.indexOf(u8, adiag.message(), "metal/default") != null);
+    // Qualifying with `<backend>/<stem>` disambiguates cleanly.
+    var sel_ok = try qd.selectChain(a, &aset, &res.profile, res.backend, "metal/default", null, &adiag);
+    defer sel_ok.deinit(a);
+    try std.testing.expectEqual(qd.recipes.ChainRule.forced, sel_ok.rule);
+    try std.testing.expectEqualStrings("metal/default", aset.recipes[sel_ok.chain[0]].name);
 }
 
 test "#826 S1 F6/F7/F8: forced refusal diagnostic, --device file overlay + catalog id, mismatch origin" {
@@ -4838,7 +4885,6 @@ test "#826 S1 F6/F7/F8: forced refusal diagnostic, --device file overlay + catal
         .sub_path = "f6/metal/m5-ultra-512.yaml",
         .data =
             \\recipe:
-            \\  name: m5-ultra-512
             \\  schema: 2
             \\target:
             \\  vendor: apple
@@ -4886,7 +4932,7 @@ test "#826 S1 F6/F7/F8: forced refusal diagnostic, --device file overlay + catal
             error.AttestedFeatureNotObserved,
             qd.selectChain(a, &set, &res.profile, res.backend, "m5-ultra-512", null, &diag),
         );
-        try std.testing.expectEqualStrings("recipe 'm5-ultra-512' requires observed nax_int8, nax_bf16", diag.message());
+        try std.testing.expectEqualStrings("recipe 'metal/m5-ultra-512' requires observed nax_int8, nax_bf16", diag.message());
 
         // Normal (non-forced) selectChain reports mismatch with `"nax_int8 (declared)"` (F8).
         var sel = try qd.selectChain(a, &set, &res.profile, res.backend, null, null, null);
@@ -5154,4 +5200,233 @@ test "probeLinux (#962): failing allocator across fake sysfs DRM card has no slo
         }
     }
     try std.testing.expect(saw_oom);
+}
+
+test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI selectChain, and refusal wording" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    // 1. F1: macOS probe fills gpu_cores from live QdObservation (.host origin), matching shipped
+    //    `recipes/m5-ultra-512.yaml` target requirements against a probe-shaped profile (not a declared fixture).
+    {
+        var ultra_obs: qd.probe.QdObservation = .{
+            .registry_id = 0x100000512,
+            .recommended_working_set_size = 512 * 1024 * 1024 * 1024,
+            .max_threadgroup_memory_length = 32 * 1024,
+            .max_threads_per_threadgroup = 1024,
+            .gpu_cores = 80,
+            .os_major = 26,
+            .os_minor = 2,
+            .has_unified_memory = 1,
+            .supports_apple7 = 1,
+            .supports_apple8 = 1,
+            .supports_apple9 = 1,
+            .supports_apple10 = 1,
+            .supports_metal3 = 1,
+            .os_at_least_macos_15 = 1,
+            .os_at_least_macos_26 = 1,
+            .os_at_least_macos_26_2 = 1,
+        };
+        ultra_obs.setName("Apple M5 Ultra");
+        ultra_obs.setArchName("applegpu_g17d");
+        var ultra_host = try qd.probe.buildMacOsHostProbe(
+            a,
+            "Apple M5 Ultra",
+            32,
+            512 * 1024 * 1024 * 1024,
+            "26.2",
+            .arm64,
+            &.{ultra_obs},
+        );
+        defer ultra_host.deinit(a);
+        try testing.expectEqual(@as(u32, 80), ultra_host.host_profile.gpu_cores);
+        try testing.expectEqual(qd.Origin.host, ultra_host.host_profile.getOrigin(.gpu_cores));
+
+        const shipped_m5_ultra_target =
+            \\recipe:
+            \\  name: m5-ultra-512
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\  os: macos
+            \\  arch: arm64
+            \\  gpu_family: apple10
+            \\  endpoint: metal
+            \\  memory_gb: 512
+            \\  gpu_cores: 80
+            \\  unified_memory: true
+            \\  required_features: [metal4, nax_int8, nax_bf16]
+            \\
+        ;
+        var set = try qd.recipes.loadRecipesFromBuffers(a, &.{shipped_m5_ultra_target}, null);
+        defer set.deinit(a);
+        var sel = try qd.selectChain(a, &set, &ultra_host.host_profile, "metal", null, null, null);
+        defer sel.deinit(a);
+        try testing.expectEqual(qd.recipes.ChainRule.matched, sel.rule);
+        try testing.expectEqual(@as(usize, 1), sel.chain.len);
+        try testing.expectEqualStrings("m5-ultra-512", set.recipes[sel.chain[0]].name);
+
+        // With 40 GPU cores (M5 Max), the 80-core M5 Ultra target does NOT match.
+        ultra_obs.gpu_cores = 40;
+        var max_host = try qd.probe.buildMacOsHostProbe(
+            a,
+            "Apple M5 Max",
+            16,
+            512 * 1024 * 1024 * 1024,
+            "26.2",
+            .arm64,
+            &.{ultra_obs},
+        );
+        defer max_host.deinit(a);
+        try testing.expectEqual(@as(u32, 40), max_host.host_profile.gpu_cores);
+        var sel_max = try qd.selectChain(a, &set, &max_host.host_profile, "metal", null, null, null);
+        defer sel_max.deinit(a);
+        try testing.expectEqual(qd.recipes.ChainRule.none, sel_max.rule);
+    }
+
+    // 2. F4: C ABI `qs_device_select_yaml` routes through `loadRecipesFromBuffers` + `selectChain`,
+    //    supporting schema-2 `extends:` chains and refusing unattested NAX features on declared profiles.
+    {
+        const declared_m5 =
+            \\schema_version: 1
+            \\device_id: apple-m5
+            \\vendor: apple
+            \\os: macos
+            \\arch: arm64
+            \\gpu_family: apple10
+            \\endpoints: [metal]
+            \\features: [metal4, nax_int8, simdgroup_matrix]
+            \\
+        ;
+        const h = qd.c_abi.qs_device_load_yaml(declared_m5.ptr, declared_m5.len).?;
+        defer qd.c_abi.qs_device_free(h);
+
+        const base_v2 =
+            \\recipe:
+            \\  name: apple-metal
+            \\  schema: 2
+            \\target:
+            \\  vendor: apple
+            \\  endpoint: metal
+            \\
+        ;
+        const child_v2 =
+            \\recipe:
+            \\  name: apple-simd
+            \\  schema: 2
+            \\  extends: apple-metal
+            \\target:
+            \\  vendor: apple
+            \\  endpoint: metal
+            \\  gpu_family: apple10
+            \\  required_features: [simdgroup_matrix]
+            \\
+        ;
+        const nax_v2 =
+            \\recipe:
+            \\  name: apple-nax
+            \\  schema: 2
+            \\  extends: apple-simd
+            \\target:
+            \\  vendor: apple
+            \\  endpoint: metal
+            \\  gpu_family: apple10
+            \\  required_features: [simdgroup_matrix, metal4, nax_int8]
+            \\
+        ;
+        const docs = [_][*]const u8{ base_v2.ptr, child_v2.ptr, nax_v2.ptr };
+        const lens = [_]usize{ base_v2.len, child_v2.len, nax_v2.len };
+        var idx: usize = 0;
+        var reason: ?[*:0]u8 = null;
+        try testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_select_yaml(h, &docs, &lens, docs.len, &idx, &reason));
+        defer if (reason != null) qd.c_abi.qs_device_free_string(reason);
+        // `apple-nax` (index 2) is rejected because `nax_int8`/`metal4` are declared, not probed;
+        // `apple-simd` (index 1) wins via `extends:` chain.
+        try testing.expectEqual(@as(usize, 1), idx);
+        try testing.expect(reason == null);
+    }
+
+    // 3. UnsupportedEndpoint vs BackendChoiceNeeded refusal wording (#826 S1c).
+    {
+        var m4_obs: qd.probe.QdObservation = .{
+            .registry_id = 0x100000100,
+            .recommended_working_set_size = 32 * 1024 * 1024 * 1024,
+            .has_unified_memory = 1,
+            .supports_apple9 = 1,
+            .supports_metal3 = 1,
+            .os_at_least_macos_15 = 1,
+        };
+        m4_obs.setName("Apple M4");
+        m4_obs.setArchName("applegpu_g16g");
+        var mac_host = try qd.probe.buildMacOsHostProbe(a, "Apple M4", 10, 32 * 1024 * 1024 * 1024, "15.4", .arm64, &.{m4_obs});
+        defer mac_host.deinit(a);
+
+        // UnsupportedEndpoint prints the `--device` hint and list, NEVER "Specify --endpoint".
+        var prompt_u: qd.BackendChoicePrompt = .{};
+        defer prompt_u.deinit(a);
+        try testing.expectError(
+            error.UnsupportedEndpoint,
+            qd.resolveDevice(a, io, .{
+                .explicit_endpoint = "cuda",
+                .provided = &.{ "metal", "cuda" },
+                .synthetic_host = &mac_host,
+            }, &prompt_u),
+        );
+        const msg_u = try prompt_u.formatRefusal(a);
+        defer a.free(msg_u);
+        try testing.expect(std.mem.indexOf(u8, msg_u, "pass --device <profile.yaml>") != null);
+        try testing.expect(std.mem.indexOf(u8, msg_u, "Specify --endpoint") == null);
+
+        // BackendChoiceNeeded (2 GPU devices) keeps the "Specify --endpoint" line.
+        const cpu: qd.probe.CpuInfoParsed = .{ .model_name = "AMD EPYC", .cpu_cores = 16 };
+        const cards = [_]qd.probe.LinuxDrmCard{
+            .{ .card_index = 0, .pci_vendor = 0x10de, .pci_device = 0x2204, .vram_gb = 24, .pci_slot = "0000:01:00.0" },
+            .{ .card_index = 1, .pci_vendor = 0x1002, .pci_device = 0x7550, .vram_gb = 16, .pci_slot = "0000:02:00.0" },
+        };
+        var multi = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "", .x86_64, &cards);
+        defer multi.deinit(a);
+        var prompt_c: qd.BackendChoicePrompt = .{};
+        defer prompt_c.deinit(a);
+        try testing.expectError(
+            error.BackendChoiceNeeded,
+            qd.resolveDevice(a, io, .{
+                .provided = &.{ "cuda", "rdna4", "hip" },
+                .synthetic_host = &multi,
+            }, &prompt_c),
+        );
+        const msg_c = try prompt_c.formatRefusal(a);
+        defer a.free(msg_c);
+        try testing.expect(std.mem.indexOf(u8, msg_c, "Specify --endpoint") != null);
+    }
+
+    // 4. #366/#687 Proof Test 11: C ABI qs_device_load_file refuses any path ending in quickdevice.yaml
+    //    (case-insensitive), even when holding the narrowing template.
+    {
+        var tmp_ov = testing.tmpDir(.{});
+        defer tmp_ov.cleanup();
+        const ov_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp_ov.sub_path});
+        defer a.free(ov_root);
+        try tmp_ov.dir.writeFile(io, .{
+            .sub_path = "quickdevice.yaml",
+            .data = "schema_version: 1\noverrides: {}\n",
+        });
+        const ov_path = try std.fmt.allocPrint(a, "{s}/quickdevice.yaml", .{ov_root});
+        defer a.free(ov_path);
+        const ov_path_z = try a.dupeSentinel(u8, ov_path, 0);
+        defer a.free(ov_path_z);
+
+        try testing.expect(qd.c_abi.qs_device_load_file(ov_path_z.ptr) == null);
+        const err_str = std.mem.span(qd.c_abi.qs_device_last_error());
+        try testing.expect(std.mem.indexOf(u8, err_str, "narrowing project overlay") != null);
+
+        // Also check isProjectOverlayName case-insensitivity and userOverlayPath absolute HOME guard.
+        try testing.expect(qd.isProjectOverlayName("quickdevice.yaml"));
+        try testing.expect(qd.isProjectOverlayName("sub/QuickDevice.YAML"));
+        try testing.expect(!qd.isProjectOverlayName("device.yaml"));
+        try testing.expect((try qd.userOverlayPath(a, ".")) == null);
+        try testing.expect((try qd.userOverlayPath(a, "relative/home")) == null);
+        const abs_u = (try qd.userOverlayPath(a, "/tmp/h")).?;
+        defer a.free(abs_u);
+        try testing.expectEqualStrings("/tmp/h/.quickdevice/device.yaml", abs_u);
+    }
 }

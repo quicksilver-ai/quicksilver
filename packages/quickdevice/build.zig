@@ -83,6 +83,8 @@ fn attachObserverMetal(b: *std.Build, mod: *std.Build.Module, target: std.Build.
         });
         mod.linkFramework("Metal", .{});
         mod.linkFramework("Foundation", .{});
+        mod.linkFramework("IOKit", .{});
+        mod.linkFramework("CoreFoundation", .{});
     }
 }
 

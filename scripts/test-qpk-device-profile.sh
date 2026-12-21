@@ -492,6 +492,7 @@ err_text = p.stdout + p.stderr
 assert p.returncode != 0, (p.returncode, err_text)
 assert f"endpoint '{foreign_ep}' is not supported by this host's devices" in err_text, err_text
 assert '--device <profile.yaml>' in err_text, err_text
+assert 'Specify --endpoint' not in err_text, err_text
 
 # #826 S1: packages/backends/quickcuda (`default:` + `cuda:`) provides ONLY `cuda`.
 quickcuda_dir = os.path.join(repo, 'packages', 'backends', 'quickcuda')
@@ -535,6 +536,126 @@ p_cpu_qd = subprocess.run(
 )
 assert p_cpu_qd.returncode == 0, (p_cpu_qd.returncode, p_cpu_qd.stdout, p_cpu_qd.stderr)
 assert 'no usable GPU backend; using cpu' in p_cpu_qd.stderr, p_cpu_qd.stderr
+
+# ── #366 / #687 / #826 S1c Proof Tests 1-8, 10 & README quickstart ──────────
+ov_base = os.path.join(work, 's1c-overlay-tests')
+ov_home = os.path.join(ov_base, 'home')
+os.makedirs(ov_home, exist_ok=True)
+ov_env = {'HOME': ov_home, 'PATH': os.environ['PATH']}
+
+# Proof Test 1 (W11): init --out nope/../quickdevice.yaml writes template; probe exits 0.
+t1_dir = os.path.join(ov_base, 't1')
+os.makedirs(t1_dir, exist_ok=True)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'nope/../quickdevice.yaml'], cwd=t1_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t1_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+# Proof Test 2 (W12 & W05): symlink leaf refused with "symlink" and target unchanged.
+t2_dir = os.path.join(ov_base, 't2')
+os.makedirs(t2_dir, exist_ok=True)
+t2_target = os.path.join(t2_dir, 'quickdevice.yaml')
+with open(t2_target, 'w') as fh:
+    fh.write('schema_version: 1\noverrides: {}\n')
+os.symlink('quickdevice.yaml', os.path.join(t2_dir, 'alias.yaml'))
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'alias.yaml'], cwd=t2_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'symlink' in (p.stdout + p.stderr).lower(), (p.returncode, p.stdout, p.stderr)
+assert open(t2_target).read() == 'schema_version: 1\noverrides: {}\n'
+
+t2_home = os.path.join(ov_base, 't2-home')
+os.makedirs(os.path.join(t2_home, '.quickdevice'), exist_ok=True)
+os.symlink(t2_target, os.path.join(t2_home, '.quickdevice', 'device.yaml'))
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--force'], cwd=t2_dir, env={'HOME': t2_home, 'PATH': os.environ['PATH']}, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'symlink' in (p.stdout + p.stderr).lower(), (p.returncode, p.stdout, p.stderr)
+assert open(t2_target).read() == 'schema_version: 1\noverrides: {}\n'
+
+# Proof Test 3 (W20): init --out other/quickdevice.yaml writes template; probe in other/ exits 0.
+t3_dir = os.path.join(ov_base, 't3')
+os.makedirs(t3_dir, exist_ok=True)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'other/quickdevice.yaml'], cwd=t3_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=os.path.join(t3_dir, 'other'), env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+# Proof Test 4 (W09): init --out "$PWD/quickdevice.yaml" writes template; probe exits 0.
+t4_dir = os.path.join(ov_base, 't4')
+os.makedirs(t4_dir, exist_ok=True)
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', os.path.join(t4_dir, 'quickdevice.yaml')], cwd=t4_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t4_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+# Proof Test 5 (D01): declare without --file writes $HOME/.quickdevice/device.yaml, leaves ./quickdevice.yaml absent.
+t5_dir = os.path.join(ov_base, 't5')
+t5_home = os.path.join(ov_base, 't5-home')
+os.makedirs(t5_dir, exist_ok=True)
+os.makedirs(t5_home, exist_ok=True)
+p = subprocess.run([qd_bin, 'declare', '--no-metal', '--tag', 'custom-box'], cwd=t5_dir, env={'HOME': t5_home, 'PATH': os.environ['PATH']}, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+assert os.path.isfile(os.path.join(t5_home, '.quickdevice', 'device.yaml'))
+assert not os.path.exists(os.path.join(t5_dir, 'quickdevice.yaml'))
+
+# Proof Test 6 (D05): declare --file quickdevice.yaml and QuickDevice.yaml both refused.
+for bad_name in ('quickdevice.yaml', 'QuickDevice.yaml'):
+    p = subprocess.run([qd_bin, 'declare', '--no-metal', '--file', bad_name, '--tag', 'x'], cwd=t5_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+    assert p.returncode != 0 and 'project overlay' in (p.stdout + p.stderr).lower(), (bad_name, p.returncode, p.stdout, p.stderr)
+
+# Proof Test 7 (W04): relative HOME=. -> init refuses and asks for --out; probe ignores ./.quickdevice/device.yaml.
+t7_dir = os.path.join(ov_base, 't7')
+os.makedirs(os.path.join(t7_dir, '.quickdevice'), exist_ok=True)
+with open(os.path.join(t7_dir, '.quickdevice', 'device.yaml'), 'w') as fh:
+    fh.write('schema_version: 1\nadd_tags: [smuggled-rel-home]\n')
+rel_env = {'HOME': '.', 'PATH': os.environ['PATH']}
+p = subprocess.run([qd_bin, 'init', '--no-metal'], cwd=t7_dir, env=rel_env, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and '--out' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qd_bin, 'probe', '--no-metal', '--json'], cwd=t7_dir, env=rel_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0 and 'smuggled-rel-home' not in p.stdout, (p.returncode, p.stdout, p.stderr)
+
+# Proof Test 8 (L10 & Q01) & Proof Test 10 (show --file / check --file):
+# template in ./quickdevice.yaml refused by QUICKDEVICE_FILE, qpk --device, QPK_DEVICE, show --file, check --file.
+t8_dir = os.path.join(ov_base, 't8')
+os.makedirs(t8_dir, exist_ok=True)
+with open(os.path.join(t8_dir, 'quickpack.yaml'), 'w') as fh:
+    fh.write('package:\n  name: t8\n  version: 0.1.0\n')
+p = subprocess.run([qd_bin, 'init', '--no-metal', '--out', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+env_l10 = dict(ov_env, QUICKDEVICE_FILE='quickdevice.yaml')
+p = subprocess.run([qd_bin, 'probe', '--no-metal'], cwd=t8_dir, env=env_l10, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+
+p = subprocess.run([qpk, 'list', '--device', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+
+env_q01 = dict(ov_env, QPK_DEVICE='./quickdevice.yaml')
+p = subprocess.run([qpk, 'list'], cwd=t8_dir, env=env_q01, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+
+p = subprocess.run([qd_bin, 'show', '--no-metal', '--file', 'quickdevice.yaml'], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+
+p = subprocess.run([qd_bin, 'check', '--no-metal', '--file', 'quickdevice.yaml', '--recipe', cpu_rec], cwd=t8_dir, env=ov_env, capture_output=True, text=True, timeout=10)
+assert p.returncode != 0 and 'narrowing project overlay' in (p.stdout + p.stderr), (p.returncode, p.stdout, p.stderr)
+
+# README quickstart + qpk overlay note (#826 S1c F3):
+qs_dir = os.path.join(ov_base, 'quickstart')
+qs_home = os.path.join(ov_base, 'quickstart-home')
+os.makedirs(qs_dir, exist_ok=True)
+os.makedirs(qs_home, exist_ok=True)
+qs_env = {'HOME': qs_home, 'PATH': os.environ['PATH']}
+p = subprocess.run([qd_bin, 'init'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qpk, 'init', 'my-llm-app'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+p = subprocess.run([qpk, 'install'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+
+# Narrowing ./quickdevice.yaml overlay causes qpk status line to name the overlay.
+with open(os.path.join(qs_dir, 'quickdevice.yaml'), 'w') as fh:
+    fh.write('schema_version: 1\nremove_features: [metal4]\noverrides:\n  CUSTOM_OV_NOTE: "1"\n')
+p = subprocess.run([qpk, 'install'], cwd=qs_dir, env=qs_env, capture_output=True, text=True, timeout=10)
+assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+assert 'project overlay ./quickdevice.yaml' in p.stderr, (p.stdout, p.stderr)
 
 print('qpk/quickdevice parity checks passed')
 PY

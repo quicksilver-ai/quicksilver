@@ -4,8 +4,9 @@
 //! `quickdevice` owns:
 //! - Reading each recipe YAML file ONCE with a single size cap (`MAX_RECIPE_FILE_BYTES`).
 //! - Allowing ONLY root keys `recipe:`, `target:`, and the caller's `payload_key` (e.g. `"serve"`).
-//! - Parsing `recipe:` (`name`, `schema: 2`, optional `extends:`, optional `description:`) and
-//!   `target:` (via `devmatch.parseTargetMap`).
+//! - Parsing `recipe:` (`schema: 2`, optional `extends:`, optional `description:`, refusing `name`
+//!   because identity is derived from `<backend>/<stem>[@variant]`) and `target:` (via
+//!   `devmatch.parseTargetMap`).
 //! - Enforcing the backend folder rule (`recipes/<backend>/*.yaml` sets `target.endpoint`; a
 //!   file whose explicit `target.endpoint` disagrees with its folder is refused).
 //! - Sealing the full set via `devmatch.seal` (duplicate names, missing parents, cycles, overlaps).
@@ -28,7 +29,7 @@ pub const MAX_RECIPE_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const LoadError = error{
     UnknownRootKey,
     MissingRecipeSection,
-    MissingRecipeName,
+    UnexpectedRecipeName,
     MissingRecipeSchema,
     UnsupportedRecipeSchema,
     UnknownRecipeKey,
@@ -39,6 +40,7 @@ pub const LoadError = error{
 
 pub const SelectError = error{
     RecipeNotFound,
+    AmbiguousRecipeName,
     VariantNotFound,
     AttestedFeatureNotObserved,
 } || Allocator.Error;
@@ -213,7 +215,6 @@ fn parseOneRecipeBytes(
         else => return error.InvalidYaml,
     };
 
-    var name_opt: ?[]const u8 = null;
     var schema_opt: ?i64 = null;
     var extends_opt: ?[]const u8 = null;
 
@@ -222,14 +223,13 @@ fn parseOneRecipeBytes(
         const k = kv.key_ptr.*;
         const v = kv.value_ptr;
         if (std.mem.eql(u8, k, "name")) {
-            const s = v.asString("recipe.name", null) catch return error.InvalidYaml;
-            try devmatch.validateRecipeName(s);
-            name_opt = s;
+            // Schema 2 derives identity from path `<backend>/<stem>[@variant]` (#826 S1c).
+            return error.UnexpectedRecipeName;
         } else if (std.mem.eql(u8, k, "schema")) {
             schema_opt = v.asInt(i64, "recipe.schema", null) catch return error.InvalidYaml;
         } else if (std.mem.eql(u8, k, "extends")) {
             const s = v.asString("recipe.extends", null) catch return error.InvalidYaml;
-            try devmatch.validateExactValue(s);
+            try devmatch.validateRecipeName(s);
             extends_opt = s;
         } else if (std.mem.eql(u8, k, "description")) {
             _ = v.asString("recipe.description", null) catch return error.InvalidYaml;
@@ -238,7 +238,6 @@ fn parseOneRecipeBytes(
         }
     }
 
-    const name_str = name_opt orelse return error.MissingRecipeName;
     const schema_ver = schema_opt orelse return error.MissingRecipeSchema;
     if (schema_ver != RECIPE_SCHEMA_VERSION) return error.UnsupportedRecipeSchema;
 
@@ -267,6 +266,23 @@ fn parseOneRecipeBytes(
         }
     }
 
+    // Derive recipe identity from path: `<backend>/<stem>[@variant]` (or `<stem>[@variant]`
+    // when neither folder backend nor `target.endpoint` is set).
+    const base_name = std.fs.path.basename(path);
+    const stem = if (std.mem.endsWith(u8, base_name, ".yaml"))
+        base_name[0 .. base_name.len - 5]
+    else if (std.mem.endsWith(u8, base_name, ".yml"))
+        base_name[0 .. base_name.len - 4]
+    else
+        base_name;
+    if (std.mem.indexOfScalar(u8, stem, '/') != null) return error.InvalidName;
+    try devmatch.validateRecipeName(stem);
+
+    const backend_prefix: ?[]const u8 = folder_ep orelse if (target.endpoint) |ep|
+        resolve.canonicalBackendName(ep)
+    else
+        null;
+
     const payload_raw: []const u8 = if (payload_key) |pk| blk: {
         if (root_map.get(pk) != null) {
             if (extractTopLevelBlockRaw(raw, pk)) |slice| {
@@ -290,8 +306,19 @@ fn parseOneRecipeBytes(
         if (out.variant) |v| prof.freeStr(allocator, v);
         prof.freeStr(allocator, out.path);
     }
-    out.name = try prof.dupStr(allocator, name_str);
-    out.extends = if (extends_opt) |e| try prof.dupStr(allocator, e) else null;
+    out.name = if (backend_prefix) |bp|
+        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ bp, stem })
+    else
+        try prof.dupStr(allocator, stem);
+    out.extends = if (extends_opt) |e| blk_ext: {
+        if (std.mem.indexOfScalar(u8, e, '/') != null) {
+            break :blk_ext try prof.dupStr(allocator, e);
+        } else if (backend_prefix) |bp| {
+            break :blk_ext try std.fmt.allocPrint(allocator, "{s}/{s}", .{ bp, e });
+        } else {
+            break :blk_ext try prof.dupStr(allocator, e);
+        }
+    } else null;
     out.variant = if (variant_opt) |v| try prof.dupStr(allocator, v) else null;
     out.path = try prof.dupStr(allocator, path);
     return out;
@@ -387,6 +414,15 @@ pub fn loadRecipes(
     }
 
     const recipes = try loaded.toOwnedSlice(allocator);
+    return sealLoadedRecipes(allocator, recipes, conflict_out, null);
+}
+
+fn sealLoadedRecipes(
+    allocator: Allocator,
+    recipes: []LoadedRecipe,
+    conflict_out: ?*devmatch.SealConflict,
+    seal_detail_out: ?*?[]u8,
+) LoadError!RecipeSet {
     errdefer {
         for (recipes) |*r| r.deinit(allocator);
         allocator.free(recipes);
@@ -403,12 +439,64 @@ pub fn loadRecipes(
         };
     }
 
-    const sealed = try devmatch.seal(match_entries, conflict_out);
+    var local_conflict: devmatch.SealConflict = undefined;
+    const sealed = devmatch.seal(match_entries, &local_conflict) catch |err| {
+        if (conflict_out) |co| co.* = local_conflict;
+        if (seal_detail_out) |detail_slot| {
+            // Format while `recipes` (holding `first_name`/`second_name` slices) is still alive.
+            detail_slot.* = devmatch.describeSealConflict(allocator, local_conflict) catch null;
+        }
+        return err;
+    };
     return .{
         .recipes = recipes,
         .match_entries = match_entries,
         .sealed = sealed,
     };
+}
+
+/// Loads and seals in-memory YAML recipe buffers (supporting both schema-2 `recipe:`/`extends:`
+/// and target-only YAML buffers) into a `RecipeSet` for `selectChain` (used by C ABI
+/// `qs_device_select_yaml`, #826 S1c F4).
+pub fn loadRecipesFromBuffers(
+    allocator: Allocator,
+    docs: []const []const u8,
+    seal_detail_out: ?*?[]u8,
+) LoadError!RecipeSet {
+    if (seal_detail_out) |slot| slot.* = null;
+    var loaded: std.ArrayListUnmanaged(LoadedRecipe) = .empty;
+    errdefer {
+        for (loaded.items) |*r| r.deinit(allocator);
+        loaded.deinit(allocator);
+    }
+
+    for (docs) |raw| {
+        var parsed = try devmatch.parseTargetYaml(allocator, raw);
+        errdefer parsed.deinit(allocator);
+
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+        const sha_hex = std.fmt.bytesToHex(digest, .lower);
+
+        const name = try devmatch.resolveEntryName(allocator, &parsed, raw);
+        errdefer allocator.free(name);
+        const extends_copy: ?[]const u8 = if (parsed.fallback) |fb| try prof.dupStr(allocator, fb) else null;
+        errdefer if (extends_copy) |e| prof.freeStr(allocator, e);
+
+        const target = parsed.target;
+        parsed.target = .{};
+        parsed.deinit(allocator);
+
+        try loaded.append(allocator, .{
+            .name = name,
+            .extends = extends_copy,
+            .target = target,
+            .sha256 = sha_hex,
+        });
+    }
+
+    const recipes = try loaded.toOwnedSlice(allocator);
+    return sealLoadedRecipes(allocator, recipes, null, seal_detail_out);
 }
 
 fn mismatchLess(_: void, a: RecipeMismatch, b: RecipeMismatch) bool {
@@ -451,7 +539,40 @@ pub fn selectChain(
     var rule: ChainRule = .none;
 
     if (forced_name) |fname| {
-        const winner = set.sealed.findByName(fname) orelse {
+        const winner: usize = blk_find: {
+            if (set.sealed.findByName(fname)) |idx| break :blk_find idx;
+            // Bare `<stem>[@variant]` matches when unique across backends (#826 S1c).
+            if (std.mem.indexOfScalar(u8, fname, '/') == null) {
+                var matches: std.ArrayListUnmanaged(usize) = .empty;
+                defer matches.deinit(allocator);
+                for (set.recipes, 0..) |r, idx| {
+                    const slash = std.mem.indexOfScalar(u8, r.name, '/') orelse continue;
+                    const suffix = r.name[slash + 1 ..];
+                    if (std.ascii.eqlIgnoreCase(suffix, fname)) {
+                        try matches.append(allocator, idx);
+                    }
+                }
+                if (matches.items.len == 1) break :blk_find matches.items[0];
+                if (matches.items.len > 1) {
+                    if (diag_out) |d| {
+                        var pos: usize = 0;
+                        const prefix = std.fmt.bufPrint(d.buf[pos..], "recipe '{s}' is ambiguous; matches: ", .{fname}) catch "";
+                        pos += prefix.len;
+                        for (matches.items, 0..) |mi, fi| {
+                            if (fi > 0 and pos + 2 <= d.buf.len) {
+                                @memcpy(d.buf[pos .. pos + 2], ", ");
+                                pos += 2;
+                            }
+                            const nm = set.recipes[mi].name;
+                            const n = @min(nm.len, d.buf.len - pos);
+                            @memcpy(d.buf[pos .. pos + n], nm[0..n]);
+                            pos += n;
+                        }
+                        d.len = pos;
+                    }
+                    return error.AmbiguousRecipeName;
+                }
+            }
             if (diag_out) |d| {
                 const s = std.fmt.bufPrint(&d.buf, "recipe '{s}' not found", .{fname}) catch d.buf[0..0];
                 d.len = s.len;

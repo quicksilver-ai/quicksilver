@@ -126,16 +126,24 @@ fn validateRecipeSegment(seg: []const u8) ParseError!void {
 pub fn validateRecipeName(raw: []const u8) ParseError!void {
     try validateExactValue(raw);
     if (raw.len > 128) return error.InvalidName;
-    if (std.mem.indexOfScalar(u8, raw, '@')) |at| {
-        const base = raw[0..at];
-        const variant = raw[at + 1 ..];
+    var rest = raw;
+    if (std.mem.indexOfScalar(u8, raw, '/')) |slash| {
+        const backend = raw[0..slash];
+        rest = raw[slash + 1 ..];
+        if (backend.len == 0 or rest.len == 0) return error.InvalidName;
+        if (std.mem.indexOfScalar(u8, rest, '/') != null) return error.InvalidName;
+        try validateRecipeSegment(backend);
+    }
+    if (std.mem.indexOfScalar(u8, rest, '@')) |at| {
+        const base = rest[0..at];
+        const variant = rest[at + 1 ..];
         if (base.len == 0 or variant.len == 0) return error.InvalidName;
         if (std.mem.indexOfScalar(u8, variant, '@') != null) return error.InvalidName;
         try validateRecipeSegment(base);
         try validateRecipeSegment(variant);
         return;
     }
-    try validateRecipeSegment(raw);
+    try validateRecipeSegment(rest);
 }
 
 /// Single entry-name rule for a parsed recipe: the declared name (`recipe.name` or top-level
@@ -306,7 +314,7 @@ pub const BackendChoicePrompt = struct {
 
     pub fn formatRefusal(self: *const BackendChoicePrompt, allocator: Allocator) ![]u8 {
         if (self.message.len > 0) return allocator.dupe(u8, self.message);
-        return formatChoiceMessage(allocator, "backend choice required:", self.choices);
+        return formatChoiceMessage(allocator, "backend choice required:", self.choices, true);
     }
 
     pub fn deinit(self: *BackendChoicePrompt, allocator: Allocator) void {
@@ -516,6 +524,7 @@ fn formatChoiceMessage(
     allocator: Allocator,
     header: []const u8,
     choices: []const DeviceChoice,
+    include_endpoint_hint: bool,
 ) Allocator.Error![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
@@ -530,7 +539,9 @@ fn formatChoiceMessage(
         }
         try buf.appendSlice(allocator, "]");
     }
-    try buf.appendSlice(allocator, "\nSpecify --endpoint <backend> or set QUICKSILVER_ENDPOINT=<backend>.");
+    if (include_endpoint_hint) {
+        try buf.appendSlice(allocator, "\nSpecify --endpoint <backend> or set QUICKSILVER_ENDPOINT=<backend>.");
+    }
     return buf.toOwnedSlice(allocator);
 }
 
@@ -578,7 +589,7 @@ pub fn resolveBackend(
                 co.choices = try buildChoiceList(allocator, host, opts);
                 const hdr = try std.fmt.allocPrint(allocator, "unsupported backend '{s}'; available devices/backends:", .{raw_ep});
                 defer allocator.free(hdr);
-                co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+                co.message = try formatChoiceMessage(allocator, hdr, co.choices, false);
             }
             return error.UnsupportedEndpoint;
         };
@@ -588,7 +599,7 @@ pub fn resolveBackend(
                     co.choices = try buildChoiceList(allocator, host, opts);
                     const hdr = try std.fmt.allocPrint(allocator, "backend '{s}' is not provided by this package or its recipes; available:", .{canon});
                     defer allocator.free(hdr);
-                    co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+                    co.message = try formatChoiceMessage(allocator, hdr, co.choices, false);
                 }
                 return error.UnsupportedEndpoint;
             }
@@ -599,7 +610,7 @@ pub fn resolveBackend(
                     co.choices = try buildChoiceList(allocator, host, opts);
                     const hdr = try std.fmt.allocPrint(allocator, "backend '{s}' is not supported by declared device '{s}'; available:", .{ canon, dp.device_id });
                     defer allocator.free(hdr);
-                    co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+                    co.message = try formatChoiceMessage(allocator, hdr, co.choices, false);
                 }
                 return error.UnsupportedEndpoint;
             }
@@ -632,7 +643,7 @@ pub fn resolveBackend(
                 .{ canon, host_backends },
             );
             defer allocator.free(hdr);
-            co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+            co.message = try formatChoiceMessage(allocator, hdr, co.choices, false);
         }
         return error.UnsupportedEndpoint;
     }
@@ -678,7 +689,7 @@ pub fn resolveBackend(
                 .{dp.device_id},
             );
             defer allocator.free(hdr);
-            co.message = try formatChoiceMessage(allocator, hdr, &.{});
+            co.message = try formatChoiceMessage(allocator, hdr, &.{}, false);
         }
         return error.NoUsableBackend;
     }
@@ -716,7 +727,7 @@ pub fn resolveBackend(
     const prov = opts.provided orelse {
         if (choice_out) |co| {
             co.choices = try buildChoiceList(allocator, host, opts);
-            co.message = try formatChoiceMessage(allocator, "no provided backends supplied; specify an explicit backend:", co.choices);
+            co.message = try formatChoiceMessage(allocator, "no provided backends supplied; specify an explicit backend:", co.choices, true);
         }
         return error.NoUsableBackend;
     };
@@ -751,7 +762,7 @@ pub fn resolveBackend(
                 .{host_backends},
             );
             defer allocator.free(hdr);
-            co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+            co.message = try formatChoiceMessage(allocator, hdr, co.choices, false);
         }
         return error.NoUsableBackend;
     }
@@ -771,7 +782,7 @@ pub fn resolveBackend(
         if (choice_out) |co| {
             co.choices = try buildChoiceList(allocator, host, opts);
             const hdr = "no GPU device detected [none] and none of the provided backends can run on CPU; to resolve for another device, pass --device <profile.yaml>";
-            co.message = try formatChoiceMessage(allocator, hdr, co.choices);
+            co.message = try formatChoiceMessage(allocator, hdr, co.choices, false);
         }
         return error.NoUsableBackend;
     }
@@ -816,7 +827,7 @@ pub fn resolveBackend(
                 .{host_backends},
             );
             defer allocator.free(hdr);
-            co.message = try formatChoiceMessage(allocator, hdr, &.{});
+            co.message = try formatChoiceMessage(allocator, hdr, &.{}, false);
         }
         return error.NoUsableBackend;
     }
@@ -824,7 +835,7 @@ pub fn resolveBackend(
     if (choice_out) |co| {
         const choices = try buildChoiceList(allocator, host, opts);
         co.choices = choices;
-        co.message = try formatChoiceMessage(allocator, "multiple GPU devices detected; choose a device and backend:", choices);
+        co.message = try formatChoiceMessage(allocator, "multiple GPU devices detected; choose a device and backend:", choices, true);
     }
     return error.BackendChoiceNeeded;
 }
@@ -2006,6 +2017,13 @@ pub fn parseTargetYaml(allocator: Allocator, yaml_text: []const u8) ParseError!P
                 if (seen_fallback) return error.DuplicateConstraint;
                 seen_fallback = true;
                 const s = try parseExactStringNode(fb);
+                try validateExactValue(s);
+                out.fallback = try profile.dupStr(allocator, s);
+            }
+            if (rm.get("extends")) |ext| {
+                if (seen_fallback) return error.DuplicateConstraint;
+                seen_fallback = true;
+                const s = try parseExactStringNode(ext);
                 try validateExactValue(s);
                 out.fallback = try profile.dupStr(allocator, s);
             }

@@ -11,6 +11,7 @@ on:
       - 'packages/qsyaml/**'
       - 'packages/fsopen/**'
       - 'packages/qsenv/**'
+      - 'packages/quickterm/**'
       - 'scripts/*qpk*'
       - 'scripts/test-adapters.sh'
       - 'recipes/adapters/**'

@@ -210,6 +210,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         b.modules.put(b.allocator, b.dupe("qsenv"), qsenv_mod) catch @panic("OOM");
     }
 
+    const quickterm_dep = b.dependency("quickterm", .{
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
+    const quickterm_mod = quickterm_dep.module("quickterm");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("quickterm"), quickterm_mod) catch @panic("OOM");
+    }
+
     const qf_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("packages/quickformats/src/root.zig"),
         .target = opts.target,
@@ -1799,6 +1808,21 @@ pub fn build(b: *std.Build) void {
     const qsenv_test_step = b.step("qsenv-test", "Run qsenv leaf environment owner unit tests");
     qsenv_test_step.dependOn(&run_qsenv.step);
     test_step.dependOn(qsenv_test_step);
+
+    const quickterm_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/quickterm/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "quickterm", .module = b.modules.get("quickterm").? }},
+    });
+    const quickterm_tests = b.addTest(.{
+        .name = "quickterm-test",
+        .root_module = quickterm_test_mod,
+    });
+    const quickterm_test_step = b.step("quickterm-test", "Run quickterm shared terminal UI unit tests");
+    quickterm_test_step.dependOn(&b.addRunArtifact(quickterm_tests).step);
+    test_step.dependOn(quickterm_test_step);
 
     const qsenv_gen_docs_mod = b.createModule(.{
         .root_source_file = b.path("packages/qsenv/src/gen_docs.zig"),

@@ -1672,6 +1672,7 @@ pub const metal_backend_files = [_][]const u8{
     "packages/qsyaml",
     "packages/quickdevice",
     "packages/quickformats",
+    "packages/quickterm",
     "scripts/build_graph_audit.zig",
     "scripts/qs_aot.zig",
     "scripts/ci/fetch-pinned.sh",

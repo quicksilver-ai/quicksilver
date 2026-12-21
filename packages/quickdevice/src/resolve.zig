@@ -71,6 +71,8 @@ pub const DeviceResolution = struct {
     backend: []const u8 = "",
     /// Rule that chose `backend`.
     rule: SelectionRule = .single_device,
+    /// Non-empty summary when a loaded overlay modified the probed device record (#826 S1c).
+    overlay_note: []const u8 = "",
 
     pub fn deinit(self: *DeviceResolution, allocator: Allocator) void {
         self.profile.deinit(allocator);
@@ -78,11 +80,12 @@ pub const DeviceResolution = struct {
         if (self.devices.len > 0) allocator.free(self.devices);
         prof.freeStr(allocator, self.device_id);
         prof.freeStr(allocator, self.backend);
+        prof.freeStr(allocator, self.overlay_note);
         self.* = .{};
     }
 };
 
-pub const ResolveError = devmatch.BackendResolveError || yaml.OverlayError || fsopen.Error || std.Io.File.OpenError || error{UnknownDeviceId};
+pub const ResolveError = devmatch.BackendResolveError || yaml.OverlayError || fsopen.Error || std.Io.File.OpenError || error{ UnknownDeviceId, ProjectOverlayNotCompleteProfile };
 
 fn cloneDevices(allocator: Allocator, src: []const probe.ProbedGpu) ![]probe.ProbedGpu {
     if (src.len == 0) return &.{};
@@ -312,6 +315,9 @@ pub fn resolveDevice(
     res.devices = try cloneDevices(allocator, host.gpus);
     res.backend = try prof.dupStr(allocator, pure.backend);
     res.rule = pure.rule;
+    if (host.overlay_note.len > 0) {
+        res.overlay_note = try prof.dupStr(allocator, host.overlay_note);
+    }
 
     if (declared_prof) |dp| {
         const live_prof: *const DeviceProfile = if (pure.gpu_index) |gi| &host.gpus[gi].profile else &host.host_profile;

@@ -754,12 +754,14 @@ pub fn mergeDeclaredProfile(
 ) OverlayError!DeviceProfile {
     var ov: ProfileOverlay = .{ .schema_version = declared.schema_version };
     var any_set = false;
+    var declared_sets_identity = false;
 
     inline for (std.enums.values(prof.ScalarField)) |f| {
         const orig = declared.getOrigin(f);
         const val = declared.getField(f);
         const is_set = (orig != .missing) or (@TypeOf(val) != bool and !prof.isUnset(f, val));
         if (is_set) {
+            if (comptime prof.isIdentityField(f)) declared_sets_identity = true;
             switch (f) {
                 .runtime_abi => ov.runtime_abi = val,
                 .name => ov.name = val,
@@ -811,26 +813,20 @@ pub fn mergeDeclaredProfile(
     const same_vendor = (declared.vendor == .unknown) or (probed.vendor != .unknown and declared.vendor == probed.vendor);
     const same_os = (declared.os == .unknown) or (probed.os != .unknown and declared.os == probed.os);
     const same_hw_platform = same_vendor and same_os;
-    const declared_sets_identity =
-        ov.device_id != null or ov.vendor != null or ov.chip != null or ov.gpu_family != null;
 
     if (same_hw_platform) {
         if (!declared_sets_identity) {
             return mergeFrom(allocator, probed, &ov, .declared);
         }
-        // Identity fields (`device_id`, `vendor`, `chip`, `gpu_family` — plus derived `name`)
-        // travel as one group: if the declared file sets any of them, drop all probed identity
-        // fields before applying the overlay so live and declared identities never mix.
+        // Identity fields (classified by `prof.isIdentityField`) travel as one group: if the
+        // declared file sets any of them, drop all probed identity fields before applying the
+        // overlay so live and declared identities never mix.
         var base = try probed.clone(allocator);
         defer base.deinit(allocator);
-        inline for (.{
-            prof.ScalarField.device_id,
-            prof.ScalarField.vendor,
-            prof.ScalarField.chip,
-            prof.ScalarField.gpu_family,
-            prof.ScalarField.name,
-        }) |idf| {
-            try base.setField(allocator, idf, prof.canonicalUnset(idf), .missing);
+        inline for (std.enums.values(prof.ScalarField)) |idf| {
+            if (comptime prof.isIdentityField(idf)) {
+                try base.setField(allocator, idf, prof.canonicalUnset(idf), .missing);
+            }
         }
         return mergeFrom(allocator, &base, &ov, .declared);
     }
@@ -863,7 +859,7 @@ fn writeYamlListField(
     }
 }
 
-/// Deterministic `quickdevice.yaml` serializer using the single repo-wide scalar
+/// Deterministic complete device profile YAML serializer using the single repo-wide scalar
 /// quoting rule (`qsyaml.writeScalar`) and the single `Provenance` presence table.
 pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
     try p.checkPresence();
@@ -909,6 +905,27 @@ pub fn serializeYaml(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
         }
     }
 
+    return aw.toOwnedSlice();
+}
+
+/// Renders a narrowing project-local overlay template accepted by `probeHost` (`.project` slot,
+/// #366 / #687). Emits `name` only when present and never sets identity or hardware capacity keys.
+pub fn serializeProjectOverlayTemplate(allocator: Allocator, p: *const DeviceProfile) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+
+    try w.writeAll("# Project-local quickdevice overlay (narrowing only).\n");
+    try w.writeAll("# Identity and hardware capacities come from the live probe.\n");
+    try w.print("schema_version: {d}\n", .{prof.CURRENT_SCHEMA_VERSION});
+    if (p.present(.name) and !prof.isUnsetString(p.name)) {
+        try w.writeAll("name: ");
+        try qsyaml.writeScalar(w, p.name);
+        try w.writeByte('\n');
+    }
+    try w.writeAll("# remove_features: []\n");
+    try w.writeAll("# remove_endpoints: []\n");
+    try w.writeAll("overrides: {}\n");
     return aw.toOwnedSlice();
 }
 

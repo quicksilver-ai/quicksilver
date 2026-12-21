@@ -39,6 +39,7 @@ typedef struct QdObservation {
     uint64_t recommended_working_set_size;
     uint32_t max_threadgroup_memory_length;
     uint32_t max_threads_per_threadgroup;
+    uint32_t gpu_cores;
     uint32_t os_major;
     uint32_t os_minor;
     uint32_t os_patch;
@@ -55,6 +56,7 @@ typedef struct QdObservation {
     uint8_t os_at_least_macos_26_2;
     uint8_t os_at_least_macos_27;
     uint8_t _pad0;
+    uint32_t _pad1;
 } QdObservation;
 
 /* Lazily observes MTLCreateSystemDefaultDevice() and host OS version. Returns 0 on success, -1 if unavailable. */

@@ -816,6 +816,9 @@ pub fn applyMetalProbe(allocator: Allocator, profile: *DeviceProfile, obs: QdObs
     if (obs.max_threads_per_threadgroup > 0) {
         try profile.setField(allocator, .max_threads_per_group, obs.max_threads_per_threadgroup, .metal);
     }
+    if (obs.gpu_cores > 0) {
+        try profile.setField(allocator, .gpu_cores, obs.gpu_cores, .host);
+    }
     const family = capability.appleFamily(obs);
     if (family >= 7) {
         try profile.setField(allocator, .vendor, .apple, .metal);
@@ -1176,6 +1179,84 @@ pub fn probeLinux(allocator: Allocator, roots: LinuxProbeRoots) !HostProbe {
     return buildLinuxHostProbe(allocator, cpu_info, os_ver, nv_drv, Arch.fromBuiltin(), cards.items);
 }
 
+// ── Overlay Slot Naming, Classification & Complete-Profile Reader (#366/#687) ─
+
+/// Single source of truth for the narrowing project overlay filename.
+pub const project_overlay_name = "quickdevice.yaml";
+
+pub const WriteTargetKind = enum {
+    project_overlay,
+    profile,
+};
+
+pub const CompleteProfileError = error{
+    ProjectOverlayNotCompleteProfile,
+} || fsopen.Error || yaml.OverlayError || Allocator.Error;
+
+/// Returns true iff `path`'s leaf name equals `project_overlay_name` ignoring ASCII case.
+pub fn isProjectOverlayName(path: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0) return false;
+    const base = std.fs.path.basename(trimmed);
+    return std.ascii.eqlIgnoreCase(base, project_overlay_name);
+}
+
+/// Classifies an output path by leaf name alone: `project_overlay` iff `isProjectOverlayName`.
+pub fn writeTarget(path: []const u8) WriteTargetKind {
+    return if (isProjectOverlayName(path)) .project_overlay else .profile;
+}
+
+/// Returns `$HOME/.quickdevice/device.yaml` iff `home` is an absolute path (`home[0] == '/'`),
+/// else `null` (relative or empty `HOME` has no user overlay slot, #366/#687 Invariant 4).
+pub fn userOverlayPath(allocator: Allocator, home: ?[]const u8) Allocator.Error!?[]u8 {
+    const h = home orelse return null;
+    if (h.len == 0 or h[0] != '/') return null;
+    const trimmed = std.mem.trimEnd(u8, h, "/");
+    const prefix = if (trimmed.len == 0) "" else trimmed;
+    return try std.fmt.allocPrint(allocator, "{s}/.quickdevice/device.yaml", .{prefix});
+}
+
+/// Single-owner reader for complete device profile files (`show --file`, `check --file`,
+/// `qs_device_load_file`, `qpk --device`, `QPK_DEVICE_FILE`, path-form `QPK_DEVICE`, #366/#687).
+/// Refuses any path whose leaf name is the narrowing project overlay (`project_overlay_name`).
+pub fn readCompleteProfileFile(
+    allocator: Allocator,
+    path: []const u8,
+    diag: ?*yaml.ProfileDiagnostic,
+) CompleteProfileError!DeviceProfile {
+    if (isProjectOverlayName(path)) return error.ProjectOverlayNotCompleteProfile;
+    const raw = try fsopen.readAlloc(allocator, fsopen.CWD, path, .{
+        .source = .typed,
+        .max_bytes = yaml.COMPLETE_PROFILE_MAX_BYTES,
+    });
+    defer allocator.free(raw);
+    return yaml.parseCompleteProfile(allocator, raw, diag);
+}
+
+pub fn projectOverlayNotCompleteProfileMsg(allocator: Allocator) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{s} is a narrowing project overlay, not a complete device profile; pass a profile under another name (for example device.yaml)",
+        .{project_overlay_name},
+    );
+}
+
+pub fn projectOverlayRepairHint(allocator: Allocator) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "./{s} holds a full profile; move it to ~/.quickdevice/device.yaml, or pass it with --file under another name",
+        .{project_overlay_name},
+    );
+}
+
+pub fn declareProjectOverlayRefusalMsg(allocator: Allocator) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{s} is the project overlay, which may only narrow the probe; declare writes a full profile",
+        .{project_overlay_name},
+    );
+}
+
 // ── Overlay Discovery & Unified `probeHost` Entry Point ──────────────────────
 
 fn loadOverlayWithSource(allocator: Allocator, path: []const u8, origin: prof.Origin) !?yaml.ProfileOverlay {
@@ -1196,13 +1277,122 @@ pub fn loadOverlayFileIfExists(allocator: Allocator, path: []const u8) !?yaml.Pr
     return loadOverlayWithSource(allocator, path, .explicit);
 }
 
-fn applyOverlayPathIfExists(allocator: Allocator, profile: *DeviceProfile, path: []const u8, source: prof.Origin) !void {
+fn summarizeOverlayDelta(
+    allocator: Allocator,
+    before: *const DeviceProfile,
+    after: *const DeviceProfile,
+    path: []const u8,
+    source: prof.Origin,
+) Allocator.Error!?[]u8 {
+    var parts: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (parts.items) |s| allocator.free(s);
+        parts.deinit(allocator);
+    }
+
+    // Features removed or added.
+    var removed_feats: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer removed_feats.deinit(allocator);
+    for (before.features) |f| {
+        if (!after.hasFeature(f)) try removed_feats.append(allocator, f);
+    }
+    if (removed_feats.items.len > 0) {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(allocator);
+        try buf.appendSlice(allocator, "removed ");
+        for (removed_feats.items, 0..) |f, i| {
+            if (i > 0) try buf.appendSlice(allocator, ", ");
+            try buf.appendSlice(allocator, f);
+        }
+        try parts.append(allocator, try buf.toOwnedSlice(allocator));
+    }
+
+    var removed_eps: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer removed_eps.deinit(allocator);
+    for (before.endpoints) |ep| {
+        if (!after.hasEndpoint(ep)) try removed_eps.append(allocator, ep);
+    }
+    if (removed_eps.items.len > 0) {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(allocator);
+        try buf.appendSlice(allocator, "removed endpoint ");
+        for (removed_eps.items, 0..) |ep, i| {
+            if (i > 0) try buf.appendSlice(allocator, ", ");
+            try buf.appendSlice(allocator, ep);
+        }
+        try parts.append(allocator, try buf.toOwnedSlice(allocator));
+    }
+
+    // Overrides or scalar changes (only when value actually differs).
+    var changed_other = false;
+    inline for (std.enums.values(prof.ScalarField)) |f| {
+        const bval = before.getField(f);
+        const aval = after.getField(f);
+        const T = prof.ScalarFieldType(f);
+        const differs = switch (T) {
+            []const u8 => !std.mem.eql(u8, bval, aval),
+            else => bval != aval,
+        };
+        if (differs) changed_other = true;
+    }
+    if (before.overrides.len != after.overrides.len or before.tags.len != after.tags.len) {
+        changed_other = true;
+    } else {
+        for (after.overrides) |kv| {
+            const prev = before.getOverride(kv.key);
+            if (prev == null or !std.mem.eql(u8, prev.?, kv.value)) {
+                changed_other = true;
+                break;
+            }
+        }
+    }
+    if (parts.items.len == 0 and !changed_other) return null;
+    if (parts.items.len == 0 and changed_other) {
+        try parts.append(allocator, try allocator.dupe(u8, "updated device fields"));
+    }
+
+    const slot_label = switch (source) {
+        .project => "project overlay",
+        .user => "user overlay",
+        .environment => "env overlay",
+        .explicit => "overlay",
+        else => "overlay",
+    };
+    const display_path = if (source == .project and std.mem.eql(u8, path, project_overlay_name))
+        "./" ++ project_overlay_name
+    else
+        path;
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "{s} {s} ", .{ slot_label, display_path });
+    for (parts.items, 0..) |p, i| {
+        if (i > 0) try out.appendSlice(allocator, "; ");
+        try out.appendSlice(allocator, p);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn applyOverlayPathIfExists(
+    allocator: Allocator,
+    profile: *DeviceProfile,
+    path: []const u8,
+    source: prof.Origin,
+    note_out: ?*std.ArrayListUnmanaged(u8),
+) !void {
     const ov_opt = try loadOverlayWithSource(allocator, path, source);
     if (ov_opt == null and (source == .environment or source == .explicit)) return error.FileNotFound;
     if (ov_opt) |ov_val| {
         var ov = ov_val;
         defer ov.deinit(allocator);
         const merged = try yaml.mergeFrom(allocator, profile, &ov, source);
+        if (note_out) |notes| {
+            if (try summarizeOverlayDelta(allocator, profile, &merged, path, source)) |delta| {
+                defer allocator.free(delta);
+                if (notes.items.len > 0) try notes.appendSlice(allocator, "; ");
+                try notes.appendSlice(allocator, delta);
+            }
+        }
         profile.deinit(allocator);
         profile.* = merged;
     }
@@ -1210,15 +1400,16 @@ fn applyOverlayPathIfExists(allocator: Allocator, profile: *DeviceProfile, path:
 
 /// Probes the current machine's hardware and optionally merges declared YAML overlays:
 /// 1. Live OS/CPU/GPU probe + built-in catalog enrichment
-/// 2. `~/.quickdevice/device.yaml` (if present)
+/// 2. `~/.quickdevice/device.yaml` (if HOME is absolute and file present)
 /// 3. `./quickdevice.yaml` (if present)
-/// 4. `$QUICKDEVICE_FILE` (if set and present)
+/// 4. `$QUICKDEVICE_FILE` (if set and present; refused if leaf name is `quickdevice.yaml`)
 /// 5. `options.explicit_overlay_path` (if provided)
 pub fn probeHost(allocator: Allocator, options: ProbeOptions) !DeviceProfile {
     const hp = try probeHostDevices(allocator, options);
     defer {
         for (hp.gpus) |*g| g.deinit(allocator);
         if (hp.gpus.len > 0) allocator.free(hp.gpus);
+        prof.freeStr(allocator, hp.overlay_note);
     }
     return hp.host_profile;
 }
@@ -1279,11 +1470,14 @@ pub const HostProbe = struct {
     host_profile: DeviceProfile = .{},
     /// Every discovered GPU in deterministic preference order.
     gpus: []ProbedGpu = &.{},
+    /// Non-empty summary when a loaded overlay modified the probed device record (#826 S1c).
+    overlay_note: []const u8 = "",
 
     pub fn deinit(self: *HostProbe, allocator: Allocator) void {
         self.host_profile.deinit(allocator);
         for (self.gpus) |*g| g.deinit(allocator);
         if (self.gpus.len > 0) allocator.free(self.gpus);
+        prof.freeStr(allocator, self.overlay_note);
         self.* = .{};
     }
 
@@ -1611,27 +1805,37 @@ pub fn buildMacOsHostProbe(
     };
 }
 
-fn applyOverlaysToProfile(allocator: Allocator, profile: *DeviceProfile, options: ProbeOptions) !void {
+fn applyOverlaysToProfile(
+    allocator: Allocator,
+    profile: *DeviceProfile,
+    options: ProbeOptions,
+    note_out: ?*std.ArrayListUnmanaged(u8),
+) !void {
     if (options.load_overlays) {
-        if (options.home) |home| {
-            if (home.len > 0) {
-                const user_path = try std.fmt.allocPrint(allocator, "{s}/.quickdevice/device.yaml", .{home});
-                defer allocator.free(user_path);
-                try applyOverlayPathIfExists(allocator, profile, user_path, .user);
+        // Check `QUICKDEVICE_FILE` leaf name BEFORE loading any overlay (#366/#687 Nit 3) so
+        // `QUICKDEVICE_FILE=quickdevice.yaml` gets the overlay refusal rather than UntrustedOverlayElevation.
+        if (options.overlay_path) |env_path| {
+            const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
+            if (trimmed.len > 0 and isProjectOverlayName(trimmed)) {
+                return error.ProjectOverlayNotCompleteProfile;
             }
         }
-        try applyOverlayPathIfExists(allocator, profile, "quickdevice.yaml", .project);
+        if (try userOverlayPath(allocator, options.home)) |user_path| {
+            defer allocator.free(user_path);
+            try applyOverlayPathIfExists(allocator, profile, user_path, .user, note_out);
+        }
+        try applyOverlayPathIfExists(allocator, profile, project_overlay_name, .project, note_out);
 
         if (options.overlay_path) |env_path| {
             const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
             if (trimmed.len > 0) {
-                try applyOverlayPathIfExists(allocator, profile, trimmed, .environment);
+                try applyOverlayPathIfExists(allocator, profile, trimmed, .environment, note_out);
             }
         }
     }
 
     if (options.explicit_overlay_path) |exp_path| {
-        try applyOverlayPathIfExists(allocator, profile, exp_path, .explicit);
+        try applyOverlayPathIfExists(allocator, profile, exp_path, .explicit, note_out);
     }
     try profile.checkPresence();
 }
@@ -1681,9 +1885,14 @@ pub fn probeHostDevices(allocator: Allocator, options: ProbeOptions) !HostProbe 
     };
     errdefer result.deinit(allocator);
 
-    try applyOverlaysToProfile(allocator, &result.host_profile, options);
+    var overlay_notes: std.ArrayListUnmanaged(u8) = .empty;
+    defer overlay_notes.deinit(allocator);
+    try applyOverlaysToProfile(allocator, &result.host_profile, options, &overlay_notes);
+    if (overlay_notes.items.len > 0) {
+        result.overlay_note = try prof.dupStr(allocator, overlay_notes.items);
+    }
     for (result.gpus) |*g| {
-        try applyOverlaysToProfile(allocator, &g.profile, options);
+        try applyOverlaysToProfile(allocator, &g.profile, options, null);
         const updated_eps = try gpuEndpointsFromProfile(allocator, &g.profile);
         prof.freeStrList(allocator, g.endpoints);
         g.endpoints = updated_eps;
