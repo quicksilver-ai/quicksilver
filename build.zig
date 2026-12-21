@@ -2995,6 +2995,26 @@ pub fn build(b: *std.Build) void {
     kg_formats_step.dependOn(&run_kg_formats.step);
     test_step.dependOn(kg_formats_step);
 
+    // Native AMD RDNA assembly sampling group (#207).
+    const kg_rdna_sampling_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_sampling/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+        },
+    });
+    const kg_rdna_sampling_tests = b.addTest(.{
+        .filters = filters,
+        .name = "quickgroup-rdna-sampling-test",
+        .root_module = kg_rdna_sampling_mod,
+    });
+    const run_kg_rdna_sampling = b.addRunArtifact(kg_rdna_sampling_tests);
+    const kg_rdna_sampling_step = b.step("quickgroup-rdna-sampling-test", "Run quickgroup-rdna-sampling provenance, ABI, and CPU reference tests");
+    kg_rdna_sampling_step.dependOn(&run_kg_rdna_sampling.step);
+    test_step.dependOn(kg_rdna_sampling_step);
+
     // Host AOT Metal precompiler CLI (`zig-out/bin/qs-aot`), also exercised by scripts/test-vl-d-c-gates.sh.
     const qs_aot_exe_shared = core.qs_aot_exe.?;
     const qs_aot_install = b.addInstallArtifact(qs_aot_exe_shared, .{});
