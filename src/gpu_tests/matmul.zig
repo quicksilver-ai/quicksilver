@@ -1258,102 +1258,135 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         for (y_bad.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
     }
 
-    // 6. ext.llm.rmsNormResidual & ext.llm.gdnStep live GPU strided-view regression checks.
+    // 6. ext.llm.rmsNormResidual & ext.llm.gdnStep live GPU strided-view regression checks + full CPU-ref controls.
     {
-        const M: i32 = 2;
-        const H: i32 = 8;
-        const x = try arena.allocTensor(&.{ M, H }, .bfloat16);
-        const res = try arena.allocTensor(&.{ M, H }, .bfloat16);
-        const w_backing = try arena.allocTensor(&.{ H * 2 }, .bfloat16);
-        const w_contig = try arena.allocTensor(&.{H}, .bfloat16);
-        const x_out = try arena.allocTensor(&.{ M, H }, .bfloat16);
-        const normed = try arena.allocTensor(&.{ M, H }, .bfloat16);
-        for (x.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 1)) * 0.25);
-        for (res.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(i + 2)) * 0.125);
-        for (w_backing.hostSlice(u16).?, 0..) |*v, i| v.* = qs.f32ToBf16(1.0 + @as(f32, @floatFromInt(i)) * 0.05);
-        for (w_contig.hostSlice(u16).?, 0..) |*v, i| v.* = w_backing.hostSlice(u16).?[i * 2];
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_2c01 });
+        defer case.deinit();
+        const LS = test_operands.LayoutSpec;
 
-        var w_strided = w_backing;
-        w_strided.shape[0] = H;
-        w_strided.strides[0] = 2;
+        const d = try case.dims(.{ .M = 3, .H = 16 });
+        const x = try case.input("x", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x, .metal) });
+        const res = try case.input("res", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .residual, .metal) });
+        const w_strided_backing = try case.input("w_strided", .bfloat16, &.{d.H * 2}, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .weight, .metal) });
+        var w_strided_t = w_strided_backing.tensor;
+        w_strided_t.shape[0] = d.H;
+        w_strided_t.strides[0] = 2;
+        const w_contig = try case.input("w_contig", .bfloat16, &.{d.H}, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .weight, .metal) });
+        const x_out = try case.output("x_out", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .x_out, .metal) });
+        const normed = try case.output("normed", .bfloat16, &.{ d.M, d.H }, .{ .layout = LS.fromContract(qs.ext.llm.rms_norm_residual_contract, .normed, .metal) });
 
-        @memset(x_out.hostSlice(u16).?, sentinel);
-        @memset(normed.hostSlice(u16).?, sentinel);
         var cb_bad = try ctx.beginCommandBuffer(true);
         var enc_bad = try cb_bad.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_bad, x, res, w_strided, x_out, normed, 1e-5),
+            qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_bad, x.tensor, res.tensor, w_strided_t, x_out.tensor, normed.tensor, 1e-5),
         );
         enc_bad.end();
         _ = try cb_bad.commitAndWait();
-        for (x_out.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
-        for (normed.hostSlice(u16).?) |v| try std.testing.expectEqual(sentinel, v);
+        for (x_out.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
+        for (normed.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
 
-        // Contiguous control executes cleanly.
+        // Contiguous control executes cleanly and matches `qs.llm_ref.rmsNormResidual` on every row & element.
         var cb_ok = try ctx.beginCommandBuffer(true);
         var enc_ok = try cb_ok.beginCompute();
-        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_ok, x, res, w_contig, x_out, normed, 1e-5);
+        try qs.ext.llm.rmsNormResidual(ctx.dev, &ctx.pipelines, &enc_ok, x.tensor, res.tensor, w_contig.tensor, x_out.tensor, normed.tensor, 1e-5);
         enc_ok.end();
         _ = try cb_ok.commitAndWait();
-        try std.testing.expect(normed.hostSlice(u16).?[0] != sentinel);
+
+        const M_u: usize = @intCast(d.M);
+        const H_u: usize = @intCast(d.H);
+        const ref_xout = try std.testing.allocator.alloc(u16, M_u * H_u);
+        defer std.testing.allocator.free(ref_xout);
+        const ref_normed = try std.testing.allocator.alloc(u16, M_u * H_u);
+        defer std.testing.allocator.free(ref_normed);
+        try qs.llm_ref.rmsNormResidual(try x.logical(u16), try res.logical(u16), try w_contig.logical(u16), ref_xout, ref_normed, M_u, H_u, 1e-5);
+        try x_out.expectEqual(u16, ref_xout);
+        try normed.expectBf16Rel(ref_normed, test_operands.BF16_2ULP_REL);
+        try case.finish();
     }
     {
-        const q = try arena.allocTensor(&.{ 1, 2, 8 }, .bfloat16);
-        const k = try arena.allocTensor(&.{ 1, 2, 8 }, .bfloat16);
-        const v = try arena.allocTensor(&.{ 1, 2, 4 }, .bfloat16);
-        const d_backing = try arena.allocTensor(&.{ 1, 4 }, .float32);
-        const b_backing = try arena.allocTensor(&.{ 1, 4 }, .float32);
-        const d_contig = try arena.allocTensor(&.{ 1, 2 }, .float32);
-        const b_contig = try arena.allocTensor(&.{ 1, 2 }, .float32);
-        const state = try arena.allocTensor(&.{ 1, 2, 4, 8 }, .float32);
-        const out = try arena.allocTensor(&.{ 1, 2, 4 }, .bfloat16);
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_2c02 });
+        defer case.deinit();
+        const LS = test_operands.LayoutSpec;
 
-        for (q.hostSlice(u16).?) |*e| e.* = qs.f32ToBf16(0.25);
-        for (k.hostSlice(u16).?) |*e| e.* = qs.f32ToBf16(0.5);
-        for (v.hostSlice(u16).?) |*e| e.* = qs.f32ToBf16(1.0);
-        for (d_backing.hostSlice(f32).?) |*e| e.* = 0.9;
-        for (b_backing.hostSlice(f32).?) |*e| e.* = 0.5;
-        for (d_contig.hostSlice(f32).?) |*e| e.* = 0.9;
-        for (b_contig.hostSlice(f32).?) |*e| e.* = 0.5;
-
-        var d_strided = d_backing;
-        d_strided.shape[1] = 2;
-        d_strided.strides[0] = 4;
-        d_strided.strides[1] = 2;
-
-        var b_strided = b_backing;
-        b_strided.shape[1] = 2;
-        b_strided.strides[0] = 4;
-        b_strided.strides[1] = 2;
-
-        const state_sentinel: f32 = -42.5;
-        @memset(state.hostSlice(f32).?, state_sentinel);
-        @memset(out.hostSlice(u16).?, sentinel);
+        const d = try case.dims(.{ .B = 2, .H = 3, .DK = 8, .DV = 4 });
+        const q = try case.input("q", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .q, .metal) });
+        const k = try case.input("k", .bfloat16, &.{ d.B, d.H, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .k, .metal) });
+        const v = try case.input("v", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .v, .metal) });
+        // Padded outer-stride 2D views (`.default_inner_unit` -> strides[0] > d.H) rejected by `gdn_step_contract`.
+        const d_strided = try case.input("d_strided", .float32, &.{ d.B, d.H }, .{
+            .layout = .default_inner_unit,
+        });
+        const b_strided = try case.input("b_strided", .float32, &.{ d.B, d.H }, .{
+            .layout = .default_inner_unit,
+        });
+        var srng = test_operands.Rng.init(0x5d9a_2c03);
+        var d_vals: [6]f32 = undefined;
+        var b_vals: [6]f32 = undefined;
+        for (&d_vals, &b_vals) |*dv, *bv| {
+            dv.* = 0.30 + (srng.nextUnitF32() + 1.0) * 0.325;
+            bv.* = 0.15 + (srng.nextUnitF32() + 1.0) * 0.35;
+        }
+        const d_contig = try case.input("d_contig", .float32, &.{ d.B, d.H }, .{
+            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .decay, .metal),
+            .set = .{ .literal_f32 = &d_vals },
+        });
+        const b_contig = try case.input("b_contig", .float32, &.{ d.B, d.H }, .{
+            .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .beta, .metal),
+            .set = .{ .literal_f32 = &b_vals },
+        });
+        const state = try case.inout("state", .float32, &.{ d.B, d.H, d.DV, d.DK }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .state, .metal) });
+        const state_before = try std.testing.allocator.dupe(f32, try state.logical(f32));
+        defer std.testing.allocator.free(state_before);
+        const out = try case.output("out", .bfloat16, &.{ d.B, d.H, d.DV }, .{ .layout = LS.fromContract(qs.ext.llm.gdn_step_contract, .out, .metal) });
 
         var cb_bad = try ctx.beginCommandBuffer(true);
         var enc_bad = try cb_bad.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q, k, v, d_strided, b_contig, state, out),
+            qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q.tensor, k.tensor, v.tensor, d_strided.tensor, b_contig.tensor, state.tensor, out.tensor),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q, k, v, d_contig, b_strided, state, out),
+            qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_bad, q.tensor, k.tensor, v.tensor, d_contig.tensor, b_strided.tensor, state.tensor, out.tensor),
         );
         enc_bad.end();
         _ = try cb_bad.commitAndWait();
-        for (state.hostSlice(f32).?) |e| try std.testing.expectEqual(state_sentinel, e);
-        for (out.hostSlice(u16).?) |e| try std.testing.expectEqual(sentinel, e);
+        try std.testing.expectEqualSlices(f32, state_before, try state.logical(f32));
+        for (out.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
 
-        // Contiguous control executes cleanly.
-        @memset(state.hostSlice(f32).?, 0.0);
+        // Contiguous control executes cleanly and matches `qs.llm_ref.gdnStep` on every element of `out` and `state`.
         var cb_ok = try ctx.beginCommandBuffer(true);
         var enc_ok = try cb_ok.beginCompute();
-        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_ok, q, k, v, d_contig, b_contig, state, out);
+        try qs.ext.llm.gdnStep(ctx.dev, &ctx.pipelines, &enc_ok, q.tensor, k.tensor, v.tensor, d_contig.tensor, b_contig.tensor, state.tensor, out.tensor);
         enc_ok.end();
         _ = try cb_ok.commitAndWait();
-        try std.testing.expect(out.hostSlice(u16).?[0] != sentinel);
+
+        const B_u: usize = @intCast(d.B);
+        const H_u: usize = @intCast(d.H);
+        const DK_u: usize = @intCast(d.DK);
+        const DV_u: usize = @intCast(d.DV);
+        const pre_state = try std.testing.allocator.dupe(f32, state_before);
+        defer std.testing.allocator.free(pre_state);
+        const q_l = try q.logical(u16);
+        const k_l = try k.logical(u16);
+        const v_l = try v.logical(u16);
+        const d_l = try d_contig.logical(f32);
+        const b_l = try b_contig.logical(f32);
+        const ref_out = try std.testing.allocator.alloc(u16, B_u * H_u * DV_u);
+        defer std.testing.allocator.free(ref_out);
+        try qs.llm_ref.gdnStep(q_l, k_l, v_l, d_l, b_l, state_before, ref_out, B_u, H_u, DK_u, DV_u);
+        const gdn_err = try std.testing.allocator.alloc(f64, B_u * H_u * DV_u * DK_u);
+        defer std.testing.allocator.free(gdn_err);
+        @memset(gdn_err, 0.0);
+        const out_floors = try std.testing.allocator.alloc(f32, B_u * H_u * DV_u);
+        defer std.testing.allocator.free(out_floors);
+        const state_floors = try std.testing.allocator.alloc(f32, B_u * H_u * DV_u * DK_u);
+        defer std.testing.allocator.free(state_floors);
+        test_operands.gdnStepFloors(q_l, k_l, v_l, d_l, b_l, pre_state, gdn_err, out_floors, state_floors, B_u, H_u, DK_u, DV_u);
+        try out.expectBf16Floors(ref_out, out_floors, test_operands.BF16_1ULP_REL);
+        try state.expectF32Floors(state_before, state_floors, 0.0);
+        try case.finish();
     }
 }
 
