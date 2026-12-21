@@ -41,9 +41,9 @@ pub fn main(init: std.process.Init) !void {
     while (it.next()) |a| try arg_list.append(gpa, a);
 
     const args = arg_list.items;
-    if (args.len != 7) {
+    if (args.len != 7 and !(args.len == 8 and std.mem.eql(u8, args[7], "--mlx-abi"))) {
         std.debug.print(
-            "usage: ext-cabi-audit <lib_path> <c_abi_zig> <quicksilver_h> <quicksilver_ext_h> <quicksilver_backend_h> <ext_src_dir>\n",
+            "usage: ext-cabi-audit <lib_path> <c_abi_zig> <quicksilver_h> <quicksilver_ext_h> <quicksilver_backend_h> <ext_src_dir> [--mlx-abi]\n",
             .{},
         );
         std.process.exit(1);
@@ -54,6 +54,7 @@ pub fn main(init: std.process.Init) !void {
     const ext_h = args[4];
     const backend_h = args[5];
     const ext_src_dir = args[6];
+    const allow_mlx_abi = args.len == 8;
 
     // 1. Audit `src/mlx_compat/c_abi.zig` exports and infallible allowlist.
     // Note: `forbid_at_export` is false solely because `c_abi.zig` conditionally `@export`s the
@@ -151,11 +152,25 @@ pub fn main(init: std.process.Init) !void {
     }
     // Ruled temporary allowlist (#396, Part of #296): `c_abi.mlx_helper_symbols` covers the three
     // `qs_mlx_*` exports defined in `src/mlx_compat/mlx.zig` until the mlx.zig lane adopts `cabi_error`.
+    // When `--mlx-abi` is passed, audit the `-Dexport-mlx-abi=true` artifact: every defined global
+    // symbol (text OR data) must be an expected `qs_*` export or an `mlx_*` export, so linker
+    // artifacts such as `___dso_handle` / `__mh_dylib_header` or stray exports fail closed (#863).
     var offending: []const u8 = "";
+    const mlx_prefixes = [_][]const u8{"mlx_"};
+    const required_mlx_sentinels = [_][]const u8{ "mlx_empty", "mlx_slice_update_inplace", "mlx_add" };
+    const expected_syms: []const []const u8 = if (allow_mlx_abi) blk: {
+        var combined = try gpa.alloc([]const u8, c_abi.exported_symbols.len + required_mlx_sentinels.len);
+        @memcpy(combined[0..c_abi.exported_symbols.len], &c_abi.exported_symbols);
+        @memcpy(combined[c_abi.exported_symbols.len..], &required_mlx_sentinels);
+        break :blk combined;
+    } else &c_abi.exported_symbols;
+    defer if (allow_mlx_abi) gpa.free(expected_syms);
+
     _ = cabi_error.auditNmPortableOutput(gpa, nm_res.stdout, .{
         .strip_leading_underscore = (builtin.os.tag == .macos),
-        .expected_exports = &c_abi.exported_symbols,
+        .expected_exports = expected_syms,
         .allowed_extra_symbols = &c_abi.mlx_helper_symbols,
+        .allowed_prefixes = if (allow_mlx_abi) &mlx_prefixes else &.{},
         .out_offending_symbol = &offending,
     }) catch |err| {
         std.debug.print("ext-cabi-audit FAIL ({s}): artifact symbol table mismatch ({s}: '{s}')\n", .{

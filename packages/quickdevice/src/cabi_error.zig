@@ -288,12 +288,17 @@ pub const AuditReport = struct {
 pub const NmAuditConfig = struct {
     /// Strip a single leading `_` on Mach-O (macOS) symbols before matching.
     strip_leading_underscore: bool = false,
-    /// Exact set of exported C function symbols expected in the built shared library.
+    /// Exact set of exported C symbols expected in the built shared library.
     expected_exports: []const []const u8,
-    /// Optional extra defined text symbols allowed in the artifact (for example ELF CRT
+    /// Optional extra defined global symbols allowed in the artifact (for example ELF CRT
     /// `_init`/`_fini` and weak `__ubsan_*` runtime handlers are always ignored; `ext` may
     /// list `qs_mlx_*` helpers if separate).
     allowed_extra_symbols: []const []const u8 = &.{},
+    /// Optional symbol-name prefixes allowed in addition to `expected_exports` (e.g. `"mlx_"`
+    /// when auditing the `-Dexport-mlx-abi=true` artifact). Every defined global symbol (text
+    /// or data) not matching `expected_exports`, `allowed_extra_symbols`, or `allowed_prefixes`
+    /// fails closed with `error.UnexpectedArtifactSymbol`.
+    allowed_prefixes: []const []const u8 = &.{},
     /// Optional diagnostic output filled with the offending unexpected or missing symbol name.
     out_offending_symbol: ?*[]const u8 = null,
 };
@@ -720,8 +725,9 @@ pub fn auditHeaderDeclarations(
 }
 
 /// Parses POSIX portable `nm -gP` output for a built shared library and verifies that every
-/// defined global text symbol (`T` or `W`, excluding ELF `_init`/`_fini` and `allowed_extra_symbols`)
-/// matches `config.expected_exports` 1-to-1.
+/// defined global symbol (text AND data: any uppercase type except `'U'`, excluding ELF
+/// `_init`/`_fini`, weak `__ubsan_*`, `allowed_extra_symbols`, and `allowed_prefixes`) matches
+/// `config.expected_exports` 1-to-1.
 pub fn auditNmPortableOutput(
     allocator: std.mem.Allocator,
     nm_stdout: []const u8,
@@ -740,7 +746,9 @@ pub fn auditNmPortableOutput(
         const sym_raw = fields.next() orelse continue;
         const sym_type = fields.next() orelse continue;
         if (sym_type.len != 1) continue;
-        if (sym_type[0] != 'T' and sym_type[0] != 'W') continue;
+        // Audit EVERY defined global symbol (T, W, D, S, B, R, C, A, V, G, I, etc.).
+        // Ignore only undefined imports ('U') and non-global (lowercase) symbols.
+        if (!std.ascii.isUpper(sym_type[0]) or sym_type[0] == 'U') continue;
 
         // Ignore standard ELF runtime init/fini stubs.
         if (std.mem.eql(u8, sym_raw, "_init") or std.mem.eql(u8, sym_raw, "_fini")) continue;
@@ -756,14 +764,25 @@ pub fn auditNmPortableOutput(
 
         if (indexInList(config.allowed_extra_symbols, sym) != null) continue;
 
-        const idx = indexInList(config.expected_exports, sym) orelse {
-            if (config.out_offending_symbol) |out| out.* = sym;
-            return error.UnexpectedArtifactSymbol;
-        };
-        if (!seen[idx]) {
-            seen[idx] = true;
-            matched_count += 1;
+        if (indexInList(config.expected_exports, sym)) |idx| {
+            if (!seen[idx]) {
+                seen[idx] = true;
+                matched_count += 1;
+            }
+            continue;
         }
+
+        var prefix_ok = false;
+        for (config.allowed_prefixes) |pfx| {
+            if (std.mem.startsWith(u8, sym, pfx)) {
+                prefix_ok = true;
+                break;
+            }
+        }
+        if (prefix_ok) continue;
+
+        if (config.out_offending_symbol) |out| out.* = sym;
+        return error.UnexpectedArtifactSymbol;
     }
 
     for (seen, 0..) |was_seen, idx| {
@@ -1264,16 +1283,62 @@ test "cabi_error: auditNonExportModule, auditHeaderDeclarations, and auditNmPort
         \\const char* qs_demo_last_error(void);
     , "qs_demo_", &expected));
 
-    // auditNmPortableOutput checks Mach-O and ELF symbol tables against expected exports.
+    // auditNmPortableOutput checks Mach-O and ELF symbol tables against expected exports
+    // (including defined data symbols like ___dso_handle / __mh_dylib_header, #863).
     const macho_nm =
         \\_abort U 0 0
-        \\___dso_handle D 1d3380 0
         \\_qs_demo_last_error T 100 0
         \\_qs_demo_open T 200 0
     ;
     try std.testing.expectEqual(@as(usize, 2), try auditNmPortableOutput(a, macho_nm, .{
         .strip_leading_underscore = true,
         .expected_exports = &expected,
+    }));
+
+    // Exported data symbols such as ___dso_handle or __mh_dylib_header MUST fail closed (#863).
+    var offending_data: []const u8 = "";
+    try std.testing.expectError(error.UnexpectedArtifactSymbol, auditNmPortableOutput(a,
+        \\_abort U 0 0
+        \\___dso_handle D 1d3380 0
+        \\_qs_demo_last_error T 100 0
+        \\_qs_demo_open T 200 0
+    , .{
+        .strip_leading_underscore = true,
+        .expected_exports = &expected,
+        .out_offending_symbol = &offending_data,
+    }));
+    try std.testing.expectEqualStrings("__dso_handle", offending_data);
+
+    try std.testing.expectError(error.UnexpectedArtifactSymbol, auditNmPortableOutput(a,
+        \\__mh_dylib_header D 1d3380 0
+        \\_qs_demo_last_error T 100 0
+        \\_qs_demo_open T 200 0
+    , .{
+        .strip_leading_underscore = true,
+        .expected_exports = &expected,
+        .out_offending_symbol = &offending_data,
+    }));
+    try std.testing.expectEqualStrings("_mh_dylib_header", offending_data);
+
+    // allowed_prefixes permits matching prefixes (e.g. mlx_*) while still refusing non-matching data/text exports.
+    try std.testing.expectEqual(@as(usize, 2), try auditNmPortableOutput(a,
+        \\_qs_demo_last_error T 100 0
+        \\_qs_demo_open T 200 0
+        \\_mlx_empty T 300 0
+    , .{
+        .strip_leading_underscore = true,
+        .expected_exports = &expected,
+        .allowed_prefixes = &.{"mlx_"},
+    }));
+    try std.testing.expectError(error.UnexpectedArtifactSymbol, auditNmPortableOutput(a,
+        \\_qs_demo_last_error T 100 0
+        \\_qs_demo_open T 200 0
+        \\_mlx_empty T 300 0
+        \\___dso_handle D 1d3380 0
+    , .{
+        .strip_leading_underscore = true,
+        .expected_exports = &expected,
+        .allowed_prefixes = &.{"mlx_"},
     }));
 
     const elf_nm =
