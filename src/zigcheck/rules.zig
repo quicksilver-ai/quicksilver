@@ -17,6 +17,26 @@ const ast = @import("ast.zig");
 pub const decodeIdent = ast.decodeIdent;
 pub const decodeStringNode = ast.decodeStringNode;
 
+fn stringsMatchSpec(spec: root.StringsMatchOnlyInOwners, decoded: []const u8) bool {
+    for (spec.exact) |want| {
+        if (spec.ignore_case) {
+            if (std.ascii.eqlIgnoreCase(decoded, want)) return true;
+        } else {
+            if (std.mem.eql(u8, decoded, want)) return true;
+        }
+    }
+    for (spec.suffixes) |suf| {
+        if (decoded.len < suf.len) continue;
+        const tail = decoded[decoded.len - suf.len ..];
+        if (spec.ignore_case) {
+            if (std.ascii.eqlIgnoreCase(tail, suf)) return true;
+        } else {
+            if (std.mem.eql(u8, tail, suf)) return true;
+        }
+    }
+    return false;
+}
+
 fn ruleTargetDecls(rule: root.Rule) []const []const u8 {
     return switch (rule) {
         .forbid_names_in_decls => |s| s.decls,
@@ -831,7 +851,7 @@ const Walker = struct {
                                     }
                                 }
                             },
-                            .names_only_in_owners, .strings_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
+                            .names_only_in_owners, .strings_only_in_owners, .strings_match_only_in_owners, .no_binop_on_field, .fn_requires, .forbid_names_in_decls, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
                         }
                     }
                 }
@@ -887,6 +907,13 @@ const Walker = struct {
                             switch (row.rule) {
                                 .strings_only_in_owners => |list| {
                                     if (listContains(list, decoded)) {
+                                        const msg = try std.fmt.allocPrint(self.allocator, "forbidden string literal '{s}' outside owner", .{decoded});
+                                        defer self.allocator.free(msg);
+                                        try self.emitRowHit(ri, main_tok, decoded, msg);
+                                    }
+                                },
+                                .strings_match_only_in_owners => |spec| {
+                                    if (stringsMatchSpec(spec, decoded)) {
                                         const msg = try std.fmt.allocPrint(self.allocator, "forbidden string literal '{s}' outside owner", .{decoded});
                                         defer self.allocator.free(msg);
                                         try self.emitRowHit(ri, main_tok, decoded, msg);
@@ -965,7 +992,7 @@ const Walker = struct {
                             try self.emitRowHitAtDecl(ri, nt.tok, cur_decl, nt.name, msg);
                         }
                     },
-                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
+                    .no_builtin, .no_embed_suffixes, .strings_only_in_owners, .strings_match_only_in_owners, .fn_requires, .no_self_after_rmw, .untrusted_git_subcommands, .receiver_aware_calls, .literal_arg, .std_path_gate, .extern_gate, .no_inline_asm, .no_error_dropping_handlers => {},
                 }
             }
         }
@@ -4039,7 +4066,7 @@ pub fn checkBytes(
                 has_name_rule = true;
                 has_decl_owners = true;
             },
-            .strings_only_in_owners => has_string_rule = true,
+            .strings_only_in_owners, .strings_match_only_in_owners => has_string_rule = true,
             .no_binop_on_field => {
                 has_name_rule = true;
                 has_position_rule = true;

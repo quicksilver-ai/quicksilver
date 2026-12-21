@@ -5713,9 +5713,10 @@ pub const rows = [_]Row{
             },
         },
     },
-    // Proof Test 9 (#366 / #826): confine the project-overlay filename literal to
-    // `probe.project_overlay_name`. Boundary: `strings_only_in_owners` inspects single
-    // string-literal tokens (split comptime concatenations like `"a" ++ "b"` are not folded).
+    // Proof Test 9 (#366 / #826): confine any string literal equal to `quickdevice.yaml` or
+    // ending in `/quickdevice.yaml` (ASCII case-insensitive, matching `isProjectOverlayName`)
+    // to `probe.project_overlay_name`. Boundary: inspects single string-literal tokens (split
+    // comptime concatenations like `"a" ++ "b"` are not folded).
     .{
         .id = "QD-OVERLAY-1",
         .added_by = "recipes-s1-366-gate",
@@ -5726,9 +5727,10 @@ pub const rows = [_]Row{
         .allow = &.{},
         .include_tests = false,
         .rule = .{
-            .strings_only_in_owners = &.{
-                "quickdevice." ++ "yaml",
-                "./quickdevice." ++ "yaml",
+            .strings_match_only_in_owners = .{
+                .exact = &.{"quickdevice." ++ "yaml"},
+                .suffixes = &.{"/quickdevice." ++ "yaml"},
+                .ignore_case = true,
             },
         },
     },
