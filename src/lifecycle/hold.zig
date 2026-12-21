@@ -332,6 +332,11 @@ pub const HoldContext = struct {
     /// Bytes of MemPool-evicted/unpooled slabs still kept alive by in-flight CB holds
     /// (added before pool drop when `Hold.counted` is set, subtracted in `BufferHold.drop`).
     inflight_dead_bytes: std.atomic.Value(usize) = .init(0),
+    /// Total bytes currently registered in the owning queue's residency set (`#554` single owner).
+    resident_bytes: std.atomic.Value(usize) = .init(0),
+    /// Hard total residency ceiling in bytes (`maxInt` = unbounded unless configured from
+    /// `recommended_working_set_bytes` or `mlx_set_wired_limit`).
+    residency_budget_bytes: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     /// Owner queue handle & residency callbacks recorded once at `createForQueue` (Teardown Clause 1a).
     /// Static fallback has `owner_queue_raw == null`.
     owner_queue_raw: ?*anyopaque = null,
@@ -407,6 +412,47 @@ pub const HoldContext = struct {
 
     pub fn inflightDeadBytes(self: *const HoldContext) usize {
         return self.inflight_dead_bytes.load(.acquire);
+    }
+
+    /// Set the hard total residency ceiling (bytes) enforced by `addResidentBytes` (`#554`).
+    pub fn setResidencyBudget(self: *HoldContext, budget_bytes: usize) void {
+        self.residency_budget_bytes.store(budget_bytes, .release);
+    }
+
+    /// Active total residency ceiling (bytes; `std.math.maxInt(usize)` when unbounded).
+    pub fn residencyBudget(self: *const HoldContext) usize {
+        return self.residency_budget_bytes.load(.acquire);
+    }
+
+    /// Exact total bytes currently registered in this context's residency set.
+    pub fn residentBytes(self: *const HoldContext) usize {
+        return self.resident_bytes.load(.acquire);
+    }
+
+    fn tryReserveResidentBytes(self: *HoldContext, bytes: usize) bool {
+        if (bytes == 0) return true;
+        const budget = self.residency_budget_bytes.load(.acquire);
+        var cur = self.resident_bytes.load(.acquire);
+        while (true) {
+            const next = std.math.add(usize, cur, bytes) catch return false;
+            if (next > budget) return false;
+            if (self.resident_bytes.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |observed| {
+                cur = observed;
+                continue;
+            }
+            return true;
+        }
+    }
+
+    fn releaseResidentBytes(self: *HoldContext, bytes: usize) void {
+        if (bytes == 0) return;
+        const prev = self.resident_bytes.fetchSub(bytes, .acq_rel);
+        std.debug.assert(prev >= bytes);
+    }
+
+    /// Record direct residency eviction performed by the owner during teardown after `closeOwner()`.
+    pub fn noteOwnerTeardownResidencyEvicted(self: *HoldContext, bytes: usize) void {
+        self.releaseResidentBytes(bytes);
     }
 
     /// Sole entry gate for late paths touching owner state (Teardown Clause 1b, OG-1).
@@ -500,6 +546,20 @@ pub const HoldContext = struct {
         }.run);
     }
 
+    /// Budget-enforced residency add (`#554` single owner): reserves `bytes` against
+    /// `residency_budget_bytes` atomically before invoking `addResident(buf_raw)` under `withOwner`.
+    /// Returns `false` (without calling `owner_residency_add`) if residency is unsupported,
+    /// `bytes == 0`, adding `bytes` would exceed the budget, or the owner gate is closed.
+    pub fn addResidentBytes(self: *HoldContext, buf_raw: *anyopaque, bytes: usize) bool {
+        if (bytes == 0 or !self.hasOwnerResidency()) return false;
+        if (!self.tryReserveResidentBytes(bytes)) return false;
+        if (!self.addResident(buf_raw)) {
+            self.releaseResidentBytes(bytes);
+            return false;
+        }
+        return true;
+    }
+
     /// Late residency remove + commit gated by `withOwner` (Teardown Clause 1a/1b).
     /// Returns `true` if no residency eviction was needed or eviction ran while the owner gate was
     /// open; returns `false` if the owner gate was already `OWNER_CLOSED` (so callers like
@@ -514,6 +574,13 @@ pub const HoldContext = struct {
                 a.hc.owner_residency_commit.?(q);
             }
         }.run);
+    }
+
+    /// Byte-accounted residency eviction paired with `addResidentBytes` (`#554`).
+    pub fn evictResidentBytes(self: *HoldContext, buf_raw: *anyopaque, bytes: usize) bool {
+        const ok = self.evictResident(buf_raw);
+        if (ok) self.releaseResidentBytes(bytes);
+        return ok;
     }
 
     pub fn destroy(self: *HoldContext) void {

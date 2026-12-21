@@ -2050,3 +2050,82 @@ test "gpu: custom_kernel declared write_in_mask enforces immutable-storage and Q
         try std.testing.expectEqual(@as(f32, 42.0), weight_buf[0]);
     }
 }
+
+test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency budget and cache trim on Metal" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const m = qs.mlx;
+    defer m.shutdown();
+
+    // 1. Verify `mlx_set_memory_limit` trims cached pooled buffers without changing behavior on reuse.
+    const gs = m.gpuStream();
+    const one_mib_elems: c_int = 256 * 1024; // 1 MiB f32
+    const sh1 = [_]c_int{one_mib_elems};
+    {
+        var a = m.mlx_array_new();
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&a, &sh1, 1, .float32, gs));
+        try std.testing.expect(a.ctx != null);
+        _ = m.mlx_array_free(a);
+    }
+    var cached_before: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cached_before));
+    try std.testing.expect(cached_before >= 1024 * 1024);
+
+    var prev_mem_limit: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_memory_limit(&prev_mem_limit, 256 * 1024));
+    try std.testing.expect(prev_mem_limit > 0);
+    var cached_after: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cached_after));
+    try std.testing.expect(cached_after <= 256 * 1024);
+
+    var restore_mem: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_memory_limit(&restore_mem, prev_mem_limit));
+    try std.testing.expectEqual(@as(usize, 256 * 1024), restore_mem);
+
+    // 2. Verify `mlx_set_wired_limit` enforces `HoldContext` residency budget on Metal:
+    //    - First call returns previous value 0 (MLX parity).
+    //    - Under `wired_limit == 0`, a new 2 MiB `.managed_payload` weight is refused residency.
+    //    - Raising `wired_limit` to 64 MiB admits the weight into `MTLResidencySet`.
+    var prev_wired: usize = 999;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired, 0));
+    try std.testing.expectEqual(@as(usize, 0), prev_wired);
+
+    const w_bytes: usize = 2 * 1024 * 1024;
+    const w_buf = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), w_bytes);
+    defer std.testing.allocator.free(w_buf);
+    @memset(w_buf, 0x3C);
+    const w_sh = [_]c_int{@intCast(w_bytes)};
+    const w_arr = m.mlx_array_new_data_managed_payload(w_buf.ptr, &w_sh, 1, .uint8, null, null);
+    defer _ = m.mlx_array_free(w_arr);
+
+    m.makeArrayResident(w_arr);
+    m.commitResidency();
+    try std.testing.expect(!m.arrayIsResidentForTest(w_arr));
+    if (m.runtimeQueueForTest()) |q| {
+        if (m.arrayTensorForTest(w_arr)) |t| {
+            if (t.mtl_buf) |raw| {
+                if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
+                    try std.testing.expect(!contains);
+                }
+            }
+        }
+    }
+
+    var prev_wired2: usize = 999;
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired2, 64 * 1024 * 1024));
+    try std.testing.expectEqual(@as(usize, 0), prev_wired2);
+
+    m.makeArrayResident(w_arr);
+    m.commitResidency();
+    if (m.runtimeQueueForTest()) |q| {
+        if (q.supportsResidency()) {
+            try std.testing.expect(m.arrayIsResidentForTest(w_arr));
+            if (m.arrayTensorForTest(w_arr)) |t| {
+                if (t.mtl_buf) |raw| {
+                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
+                        try std.testing.expect(contains);
+                    }
+                }
+            }
+        }
+    }
+}

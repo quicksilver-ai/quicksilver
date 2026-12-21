@@ -28,13 +28,13 @@ pub const BufferHold = struct {
     len: usize = 0,
     resident: bool = false,
 
-    /// Single owner of late buffer residency eviction (routed through `HoldContext.evictResident`
+    /// Single owner of late buffer residency eviction (routed through `HoldContext.evictResidentBytes`
     /// inside `withOwner`). Idempotent: clears `resident` so a buffer is evicted at most once.
     /// Returns `true` iff no eviction was needed or eviction ran while the owner gate was open.
     fn evictResidencyOnce(self: *BufferHold) bool {
         if (self.resident) {
             self.resident = false;
-            return self.hold.ctx.evictResident(self.raw);
+            return self.hold.ctx.evictResidentBytes(self.raw, self.len);
         }
         return true;
     }
@@ -110,8 +110,29 @@ pub const Buffer = struct {
         return if (self.hold) |h| &h.hold else null;
     }
 
+    /// Register this buffer in its owning `HoldContext`'s residency set under the `#554` total
+    /// residency budget. Idempotent: returns `true` if already resident or newly admitted; returns
+    /// `false` if residency is unsupported, `len == 0`, over budget, or the owner gate is closed.
+    pub fn tryMakeResident(self: *Buffer) bool {
+        const bh = self.hold orelse return false;
+        if (bh.resident) return true;
+        if (bh.len == 0) return false;
+        if (bh.hold.ctx.addResidentBytes(bh.raw, bh.len)) {
+            bh.resident = true;
+            return true;
+        }
+        return false;
+    }
+
+    /// Idempotently evict this buffer from its owning `HoldContext`'s residency set (`#554`).
+    /// Returns `true` iff no eviction was needed or eviction ran while the owner gate was open.
+    pub fn evictResidency(self: *Buffer) bool {
+        const bh = self.hold orelse return true;
+        return bh.evictResidencyOnce();
+    }
+
     /// Mark this buffer as registered in its owning `HoldContext`'s residency set so late drop
-    /// or sole-idle free evicts it through `HoldContext.evictResident`.
+    /// or sole-idle free evicts it through `HoldContext.evictResidentBytes`.
     pub fn markResident(self: *Buffer) void {
         if (self.hold) |bh| {
             bh.resident = true;
