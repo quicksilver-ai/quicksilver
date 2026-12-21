@@ -811,3 +811,90 @@ test "Slice B (P1-1): synthetic cuda:plugin-0 join never inherits another vendor
         try std.testing.expect(!joined.profile.unified_memory);
     }
 }
+
+test "Slice B Track B (#306): MemoryLedger updates active and peak across admit, draw excess, and release" {
+    var led = qs.MemoryLedger.init(1024 * 1024);
+    defer led.deinit();
+
+    const s0 = led.snapshot();
+    try std.testing.expectEqual(@as(u64, 0), s0.reserved);
+    try std.testing.expectEqual(@as(u64, 0), s0.active);
+    try std.testing.expectEqual(@as(u64, 0), s0.peak);
+
+    var r1 = try led.admit(4096);
+    errdefer r1.release();
+    const s1 = led.snapshot();
+    try std.testing.expectEqual(@as(u64, 4096), s1.reserved);
+    try std.testing.expectEqual(@as(u64, 4096), s1.active);
+    try std.testing.expectEqual(@as(u64, 4096), s1.peak);
+
+    var r2 = try led.admit(8192);
+    errdefer r2.release();
+    const s2 = led.snapshot();
+    try std.testing.expectEqual(@as(u64, 12288), s2.reserved);
+    try std.testing.expectEqual(@as(u64, 12288), s2.active);
+    try std.testing.expectEqual(@as(u64, 12288), s2.peak);
+
+    // Backend rounding excess during draw must raise both active and peak.
+    var charge = try r2.draw(8192, 8192 + 2048);
+    errdefer charge.release();
+    const s3 = led.snapshot();
+    try std.testing.expectEqual(@as(u64, 14336), s3.reserved);
+    try std.testing.expectEqual(@as(u64, 14336), s3.active);
+    try std.testing.expectEqual(@as(u64, 14336), s3.peak);
+
+    // Releasing r1 drops reserved and active while preserving high-water peak.
+    r1.release();
+    const s4 = led.snapshot();
+    try std.testing.expectEqual(@as(u64, 10240), s4.reserved);
+    try std.testing.expectEqual(@as(u64, 10240), s4.active);
+    try std.testing.expectEqual(@as(u64, 14336), s4.peak);
+
+    // Releasing remaining charge drops reserved and active to 0 while peak stays at high-water mark.
+    charge.release();
+    r2.release();
+    const s5 = led.snapshot();
+    try std.testing.expectEqual(@as(u64, 0), s5.reserved);
+    try std.testing.expectEqual(@as(u64, 0), s5.active);
+    try std.testing.expectEqual(@as(u64, 14336), s5.peak);
+}
+
+test "Slice B Track B (#306): wrapHostRange .exact checks maxBufferBytes without requiring pageSize" {
+    const alloc = std.testing.allocator;
+    const Mock = struct {
+        last_base: usize = 0,
+        last_len: usize = 0,
+        fn wrapNoCopy(dev_raw: *anyopaque, host_ptr: *const anyopaque, len: usize) Error!*anyopaque {
+            const st: *@This() = @ptrCast(@alignCast(dev_raw));
+            st.last_base = @intFromPtr(host_ptr);
+            st.last_len = len;
+            return @ptrFromInt(0xCAFE0000);
+        }
+    };
+    var st: Mock = .{};
+    var vt = hal.stubVTable(.metal);
+    vt.bufferWrapHostNoCopy = Mock.wrapNoCopy;
+
+    // Profile with max_buffer_bytes present, page_size missing.
+    var prof = try makeProfile(alloc, null, 64 * 1024, 128 * 1024);
+    defer prof.deinit(alloc);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&st),
+        .info = .{},
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+
+    var buf_mem: [128]u8 align(std.heap.page_size_min) = @splat(0);
+    // .round_out still refuses missing page_size.
+    try std.testing.expectError(Error.DeviceProfileMismatch, qs.buffer.wrapHostRange(dev, &buf_mem, 128, .round_out));
+    // .exact succeeds without querying page_size and enforces max_buffer_bytes.
+    const view = try qs.buffer.wrapHostRange(dev, &buf_mem, 128, .exact);
+    try std.testing.expectEqual(@intFromPtr(&buf_mem), st.last_base);
+    try std.testing.expectEqual(@as(usize, 128), st.last_len);
+    try std.testing.expectEqual(@as(usize, 0), view.byte_offset);
+    try std.testing.expectError(Error.BufferWrapFailed, qs.buffer.wrapHostRange(dev, &buf_mem, 64 * 1024 + 1, .exact));
+}

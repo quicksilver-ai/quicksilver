@@ -53,17 +53,28 @@ test "types: IEEE-754 RNE f32 <-> bf16 round-trip" {
     try std.testing.expectEqual(@as(u16, 0x3f82), qs.f32ToBf16(tie_odd));
 }
 
-test "buffer: WrapCache 16KB page boundary math" {
-    const b1 = qs.WrapCache.computePageBounds(0x10004000, 32768);
+test "buffer: computePageBoundsWithPage 4 KiB / 16 KiB / 64 KiB page boundary math" {
+    const b1 = qs.buffer.computePageBoundsWithPage(0x10004000, 32768, 16384).?;
     try std.testing.expectEqual(@as(usize, 0x10004000), b1.base);
     try std.testing.expectEqual(@as(usize, 0), b1.off);
     try std.testing.expectEqual(@as(usize, 32768), b1.len);
 
-    // Unaligned pointer crossing page boundary
-    const b2 = qs.WrapCache.computePageBounds(0x10003f00, 512);
+    // Unaligned pointer crossing 16 KiB page boundary
+    const b2 = qs.buffer.computePageBoundsWithPage(0x10003f00, 512, 16384).?;
     try std.testing.expectEqual(@as(usize, 0x10000000), b2.base);
     try std.testing.expectEqual(@as(usize, 0x3f00), b2.off);
     try std.testing.expectEqual(@as(usize, 32768), b2.len);
+
+    // 4 KiB and 64 KiB page sizes
+    const b4 = qs.buffer.computePageBoundsWithPage(0x10001f00, 512, 4096).?;
+    try std.testing.expectEqual(@as(usize, 0x10001000), b4.base);
+    try std.testing.expectEqual(@as(usize, 0xf00), b4.off);
+    try std.testing.expectEqual(@as(usize, 8192), b4.len);
+
+    const b64 = qs.buffer.computePageBoundsWithPage(0x1000ff00, 512, 65536).?;
+    try std.testing.expectEqual(@as(usize, 0x10000000), b64.base);
+    try std.testing.expectEqual(@as(usize, 0xff00), b64.off);
+    try std.testing.expectEqual(@as(usize, 131072), b64.len);
 }
 
 test "types: alignUpChecked rounds up, rejects invalid alignments and overflow" {

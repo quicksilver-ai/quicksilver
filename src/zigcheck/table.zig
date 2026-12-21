@@ -8385,15 +8385,7 @@ pub const rows = [_]Row{
         .owners = &.{
             .{ .path = "src/types.zig" },
         },
-        .allow = &.{
-            .{
-                .site = .{ .path = "src/buffer.zig", .decl = "WrapCache.computePageBounds" },
-                .name = "APPLE_PAGE_SIZE",
-                .count = 2,
-                .reason = "legacy 16 KiB helper kept only for MLX client-wrap path until #306 Slice C",
-                .remover = "#306 Slice C deletes WrapCache.computePageBounds and APPLE_PAGE_SIZE",
-            },
-        },
+        .allow = &.{},
         .include_tests = false,
         .rule = .{
             .names_only_in_owners = .{
@@ -8417,13 +8409,6 @@ pub const rows = [_]Row{
             .{ .path = "src/backend/registry.zig" },
         },
         .allow = &.{
-            .{
-                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mlx_array_new_data_managed_payload" },
-                .name = "bufferWrapHostNoCopy",
-                .count = 1,
-                .reason = "MLX client-wrap path deferred to #306 Slice C",
-                .remover = "#306 Slice C routes mlx_array_new_data_managed_payload through wrapHostRange",
-            },
             .{
                 .site = .{ .path = "src/op_contract_tests.zig", .decl = "CountingMock.bufferWrapHostNoCopy" },
                 .name = "bufferWrapHostNoCopy",
