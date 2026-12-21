@@ -2,7 +2,7 @@
 //! Single owner for reading, hashing, verifying, and resolving project-relative patch
 //! and adapter source files (`lockpath` PR 2, #336, #346, #416, #682, #823).
 //!
-//! All callers — install (`patcher.applyPatchRef`, `adapter.loadRecipeFile`,
+//! All callers — install (`patcher.applyPatchRef`, `adapter.loadOverlayFile`,
 //! `fetcher` adapter `shim:` read), verify (`main.cmdVerify`), frozen/offline preflight
 //! (`resolution.preflight`, `resolution.prepare`), and `patch_command.zig` (`qpk patch add`)
 //! — go through this module.

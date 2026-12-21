@@ -1,11 +1,8 @@
 recipe:
-  name: apple-metal
-  version: 1
+  schema: 2
+  description: "Default Apple Silicon Metal serving recipe"
 target:
   vendor: apple
   os: macos
   arch: arm64
-  endpoint: metal
   required_features: [simdgroup_matrix]
-settings:
-  nax: "0"

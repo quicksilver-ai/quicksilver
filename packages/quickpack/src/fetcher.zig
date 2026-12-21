@@ -2572,8 +2572,8 @@ pub fn installDepWithOptions(
     const overlay_ptr: ?*const adapter.AdapterOverlay = switch (dep.effectiveAdapter()) {
         .none => null,
         .overlay => |ov| ov,
-        .recipe_path => |recipe_path| blk_rec: {
-            loaded_recipe_overlay = adapter.AdapterOverlay.loadRecipeFile(allocator, io, recipe_path) catch |err| switch (err) {
+        .recipe_path => |overlay_path| blk_rec: {
+            loaded_recipe_overlay = adapter.AdapterOverlay.loadOverlayFile(allocator, io, overlay_path) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.GitMetadataPath => return FetchError.GitMetadataPath,
                 error.PathEscape => return FetchError.PathEscape,

@@ -6100,3 +6100,20 @@ test "FS-N (#965): raw std.c.madvise, std.c.MADV, and std.posix.MADV are forbidd
     defer r_ok.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
 }
+
+test "CAP-3 (#858 PR 3): Apple Silicon SKU substring literal 'Ultra' is confined to capability.zig" {
+    const a = std.testing.allocator;
+    var cap3 = findLiveRow("CAP-3") orelse return error.MissingCap3Row;
+    cap3.owners = &.{.{ .path = "packages/quickdevice/src/capability.zig" }};
+    const single = [_]zc.Row{cap3};
+
+    const bad = "const std = @import(\"std\");\npub fn tier(nm: []const u8) bool { return std.mem.indexOf(u8, nm, \"Ultra\") != null; }\n";
+    try expectCleanParse(a, bad);
+    var r_bad = try zc.checkSource(a, "src/mlx_nax_gemm.zig", bad, &single, NO_ALLOW);
+    defer r_bad.deinit(a);
+    try std.testing.expect(hasFindingId(&r_bad, "CAP-3"));
+
+    var r_ok = try zc.checkSource(a, "packages/quickdevice/src/capability.zig", bad, &single, NO_ALLOW);
+    defer r_ok.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+}

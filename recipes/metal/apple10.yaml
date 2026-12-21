@@ -1,13 +1,10 @@
 recipe:
-  name: apple-nax
-  version: 1
-  fallback: apple-metal
+  schema: 2
+  extends: default
+  description: "Apple10 (Metal 4 NAX) serving recipe"
 target:
   vendor: apple
   os: macos
   arch: arm64
-  endpoint: metal
   gpu_family: apple10
   required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
-settings:
-  nax: "1"

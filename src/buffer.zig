@@ -26,17 +26,14 @@ pub const BufferHold = struct {
     vt: *const hal.VTable,
     raw: *anyopaque,
     len: usize = 0,
-    resident: bool = false,
+    residency_slot: hold_mod.ResidencySlot = .{},
 
-    /// Single owner of late buffer residency eviction (routed through `HoldContext.evictResident`
-    /// inside `withOwner`). Idempotent: clears `resident` so a buffer is evicted at most once.
+    /// Single owner of late buffer residency eviction (routed through `HoldContext.evictSlot`
+    /// inside `withOwner`). Idempotent: untracks and clears `resident` so a buffer is evicted at
+    /// most once and removed from `residency_slots` strictly before `bufferRelease`/`destroy`.
     /// Returns `true` iff no eviction was needed or eviction ran while the owner gate was open.
     fn evictResidencyOnce(self: *BufferHold) bool {
-        if (self.resident) {
-            self.resident = false;
-            return self.hold.ctx.evictResident(self.raw);
-        }
-        return true;
+        return self.hold.ctx.evictSlot(&self.residency_slot);
     }
 
     fn drop(h: *Hold) void {
@@ -110,24 +107,43 @@ pub const Buffer = struct {
         return if (self.hold) |h| &h.hold else null;
     }
 
-    /// Mark this buffer as registered in its owning `HoldContext`'s residency set so late drop
-    /// or sole-idle free evicts it through `HoldContext.evictResident`.
+    /// Register this buffer in its owning `HoldContext`'s residency set under the `#554` total
+    /// residency budget. Idempotent: returns `true` if already resident or newly admitted; returns
+    /// `false` if residency is unsupported, `len == 0`, over budget, or the owner gate is closed.
+    pub fn tryMakeResident(self: *Buffer) bool {
+        const bh = self.hold orelse return false;
+        if (bh.residency_slot.resident.load(.acquire)) return true;
+        if (bh.len == 0) return false;
+        return bh.hold.ctx.admitSlot(&bh.residency_slot, bh.raw, bh.len, false);
+    }
+
+    /// Idempotently evict this buffer from its owning `HoldContext`'s residency set (`#554`).
+    /// Returns `true` iff no eviction was needed or eviction ran while the owner gate was open.
+    pub fn evictResidency(self: *Buffer) bool {
+        const bh = self.hold orelse return true;
+        return bh.evictResidencyOnce();
+    }
+
+    /// Mark this buffer as registered in its owning `HoldContext`'s residency set without
+    /// reserving bytes (used by teardown-gate tests exercising post-`closeOwner` eviction refusal).
     pub fn markResident(self: *Buffer) void {
         if (self.hold) |bh| {
-            bh.resident = true;
+            bh.residency_slot.raw = bh.raw;
+            bh.residency_slot.bytes = 0;
+            bh.residency_slot.resident.store(true, .release);
         }
     }
 
-    /// Clear the resident flag after owner-teardown eviction (used by `SlabPool.closeAndRelease`
-    /// after `closeOwner()` when evicting directly through its own queue).
+    /// Clear and untrack the residency slot after owner-teardown eviction (used by
+    /// `SlabPool.closeAndRelease` and `ConstRingCore.closeAndRelease` after `closeOwner()`).
     pub fn clearResident(self: *Buffer) void {
         if (self.hold) |bh| {
-            bh.resident = false;
+            bh.hold.ctx.clearSlotAfterOwnerTeardown(&bh.residency_slot);
         }
     }
 
     pub fn isResident(self: *const Buffer) bool {
-        return if (self.hold) |bh| bh.resident else false;
+        return if (self.hold) |bh| bh.residency_slot.resident.load(.acquire) else false;
     }
 
     pub fn deinit(self: *Buffer) void {

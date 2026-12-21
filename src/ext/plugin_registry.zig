@@ -406,7 +406,7 @@ const KernelState = struct {
             const sealed_set = grp.sealed_set;
 
             var pin_name: ?[]const u8 = null;
-            for (request.recipe_pins) |pin| {
+            for (request.kernel_pins) |pin| {
                 if (std.mem.eql(u8, pin.op_id, req.op_id)) {
                     pin_name = pin.entry_name;
                     break;
@@ -417,7 +417,7 @@ const KernelState = struct {
             const chosen_idx: usize = if (pin_name) |wanted| blk: {
                 const idx = sealed_set.findByName(wanted) orelse {
                     ErrSlot.setFmt(
-                        "resolveDispatchTable: unknown recipe pin '{s}' for op '{s}' ({s} v{d})",
+                        "resolveDispatchTable: unknown kernel pin '{s}' for op '{s}' ({s} v{d})",
                         .{ wanted, req.op_id, req.backend.endpointName(), req.min_contract.major },
                     );
                     return Error.FunctionNotFound;
@@ -426,7 +426,7 @@ const KernelState = struct {
                 const outcome = dm.acceptsWithEndpoint(request.device, request.explicit_endpoint, &cand.target);
                 if (!outcome.matched) {
                     ErrSlot.setFmt(
-                        "resolveDispatchTable: recipe pin '{s}' for op '{s}' does not match device ({s})",
+                        "resolveDispatchTable: kernel pin '{s}' for op '{s}' does not match device ({s})",
                         .{ wanted, req.op_id, outcome.mismatch_reason orelse "target mismatch" },
                     );
                     return Error.UnsupportedOperation;
@@ -435,14 +435,14 @@ const KernelState = struct {
                     .ok => break :blk idx,
                     .not_dispatchable => {
                         ErrSlot.setFmt(
-                            "resolveDispatchTable: recipe pin '{s}' for op '{s}' is capability_only and not dispatchable",
+                            "resolveDispatchTable: kernel pin '{s}' for op '{s}' is capability_only and not dispatchable",
                             .{ wanted, req.op_id },
                         );
                         return Error.UnsupportedOperation;
                     },
                     .contract_mismatch => {
                         ErrSlot.setFmt(
-                            "resolveDispatchTable: recipe pin '{s}' for op '{s}' contract v{d}.{d} < required v{d}.{d}",
+                            "resolveDispatchTable: kernel pin '{s}' for op '{s}' contract v{d}.{d} < required v{d}.{d}",
                             .{
                                 wanted,
                                 req.op_id,
@@ -456,7 +456,7 @@ const KernelState = struct {
                     },
                     .preflight_failed => |err| {
                         ErrSlot.setFmt(
-                            "resolveDispatchTable: recipe pin '{s}' for op '{s}' failed preflight ({s})",
+                            "resolveDispatchTable: kernel pin '{s}' for op '{s}' failed preflight ({s})",
                             .{ wanted, req.op_id, @errorName(err) },
                         );
                         return err;

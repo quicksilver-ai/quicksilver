@@ -1,7 +1,7 @@
 {
   "fixtures": {
     "mirrored_checkout_metal": {
-      "adapter_overlay": "recipes/adapters/mlx-serve-primitives.yaml",
+      "adapter_overlay": "adapters/mlx-serve-primitives.yaml",
       "endpoint": "metal",
       "inventory_entries": 4,
       "inventory_sha256": "3c7abfdcc11e19d9e945ddcf9012b6ce170ded82406fde18fc4bc9165306daec",
@@ -19,7 +19,7 @@
       "preview_sha256": "15367c9e57f0aff6e92c5027fb53d5887a5eeb653c4d307413964b9dc6a1884b"
     },
     "synthetic_metal": {
-      "adapter_overlay": "recipes/adapters/mlx-serve-primitives.yaml",
+      "adapter_overlay": "adapters/mlx-serve-primitives.yaml",
       "endpoint": "metal",
       "inventory_entries": 4,
       "inventory_sha256": "196013f5a6e1cf58809f253d81d7ade02916f0589360212827ac56dab29ca07d",
@@ -43,7 +43,7 @@
   },
   "manual_gpu_command": "RUN_METAL_GPU=1 QPK_KEEP_EVIDENCE=1 scripts/ci/run-test scripts/test-adapters.sh --checkout metal \"$MLX_SERVE_DIR\"",
   "pinned_upstream": {
-    "adapter": "recipes/adapters/mlx-serve-primitives.yaml",
+    "adapter": "adapters/mlx-serve-primitives.yaml",
     "commit": "f988e354617dee7682d27f78a4eb4d4155428f89",
     "repository": "ddalcu/mlx-serve",
     "selection": [

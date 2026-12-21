@@ -477,13 +477,19 @@ pub const exported_symbols = [_][]const u8{
     "qs_mlx_fast_metal_kernel_set_write_mask",
 };
 
-/// Subset of `exported_symbols` declared with prefix `qs_ext_` in `include/quicksilver_ext.h`.
+/// Exhaustive list of `qs_*` prototypes declared in `include/quicksilver_ext.h`
+/// (all `qs_ext_*` exports plus the 4 `qs_mlx_*` helpers). Verified 1-to-1 both ways
+/// against `exported_symbols ∪ mlx_helper_symbols` below and by `ext-cabi-audit`.
 pub const ext_header_symbols = [_][]const u8{
     "qs_ext_init_backend",
     "qs_ext_shutdown",
     "qs_ext_last_error",
     "qs_ext_set_math_order",
     "qs_ext_get_math_order",
+    "qs_mlx_prewarm_pool",
+    "qs_mlx_commit_residency",
+    "qs_mlx_set_stream_cb_dispatches",
+    "qs_mlx_fast_metal_kernel_set_write_mask",
     "qs_ext_arena_create",
     "qs_ext_arena_destroy",
     "qs_ext_arena_reset",
@@ -499,6 +505,45 @@ pub const ext_header_symbols = [_][]const u8{
     "qs_ext_list_ops",
     "qs_ext_op_count",
 };
+
+comptime {
+    @setEvalBranchQuota(50_000);
+    const contains = struct {
+        fn has(list: []const []const u8, target: []const u8) bool {
+            for (list) |s| {
+                if (std.mem.eql(u8, s, target)) return true;
+            }
+            return false;
+        }
+    }.has;
+
+    // Every `ext_header_symbols` entry must belong to `exported_symbols ∪ mlx_helper_symbols`,
+    // with no duplicates.
+    for (ext_header_symbols, 0..) |sym, i| {
+        for (ext_header_symbols[0..i]) |prev| {
+            if (std.mem.eql(u8, prev, sym)) {
+                @compileError("duplicate entry in ext_header_symbols: " ++ sym);
+            }
+        }
+        if (!contains(&exported_symbols, sym) and !contains(&mlx_helper_symbols, sym)) {
+            @compileError("ext_header_symbols entry not in exported_symbols U mlx_helper_symbols: " ++ sym);
+        }
+    }
+    // Every `qs_ext_*` / `qs_mlx_*` symbol in `exported_symbols ∪ mlx_helper_symbols` must be
+    // declared in `ext_header_symbols`.
+    for (exported_symbols) |sym| {
+        if (std.mem.startsWith(u8, sym, "qs_ext_") or std.mem.startsWith(u8, sym, "qs_mlx_")) {
+            if (!contains(&ext_header_symbols, sym)) {
+                @compileError("exported symbol missing from ext_header_symbols: " ++ sym);
+            }
+        }
+    }
+    for (mlx_helper_symbols) |sym| {
+        if (!contains(&ext_header_symbols, sym)) {
+            @compileError("mlx_helper_symbols entry missing from ext_header_symbols: " ++ sym);
+        }
+    }
+}
 
 /// Subset of `exported_symbols` declared with prefix `qs_backend_` in `include/quicksilver_backend.h`.
 pub const backend_header_symbols = [_][]const u8{

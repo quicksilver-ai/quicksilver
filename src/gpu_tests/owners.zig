@@ -9,6 +9,7 @@ const qs = @import("quicksilver");
 const qf = @import("quickformats");
 const kg_common = @import("quickgroup_common");
 const test_operands = @import("qs_test_operands");
+const common = @import("common.zig");
 
 const OwnerProbeParams = extern struct {
     count: u32,
@@ -135,6 +136,16 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         }
     }
 
+    // Hardware `bfloat(float)` subnormal FTZ and NaN canonicalization (`qs_bf16_from_f32_hw`)
+    // depend on native Apple Silicon BF16 ALU support. Paravirtual / pre-NAX GPUs software-emulate
+    // `bfloat(float)` without FP32 subnormal FTZ (`0x0000_9700 -> 0x0001`), so gate only the `bf_hw`
+    // sub-check on NAX while keeping all 6 portable software owners unconditionally verified on
+    // both Lane A and Lane B.
+    const run_bf_hw = try common.checkOptionalNaxSection(
+        ctx.dev.info,
+        "#922 PR 0 owners.zig bf_hw (native bfloat hardware)",
+    );
+
     for (modes, 0..) |mode, mi| {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x9220_0100 + @as(u64, mi) });
         defer case.deinit();
@@ -154,11 +165,11 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
         });
-        const pso_bf_hw = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        const pso_bf_hw = if (run_bf_hw) try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = "qs_probe_f32_to_bf16_hw",
             .msl_source = kg_common.OWNER_PROBE_MSL,
             .math_mode = mode,
-        });
+        }) else null;
         const pso_ord = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
             .fn_name_z = "qs_probe_f32_to_ord",
             .msl_source = kg_common.OWNER_PROBE_MSL,
@@ -183,7 +194,7 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
 
         const in_edge = try case.input("edge_f32", .uint32, &.{edge_f32.len}, .{ .layout = .packed_no_contract, .set = .{ .literal_u32 = &edge_f32 } });
         const out_bf_rne = try case.output("bf_rne", .uint16, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
-        const out_bf_hw = try case.output("bf_hw", .uint16, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
+        const out_bf_hw = if (run_bf_hw) try case.output("bf_hw", .uint16, &.{edge_f32.len}, .{ .layout = .packed_no_contract }) else null;
         const out_ord = try case.output("ord", .uint32, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
         const out_i8r = try case.output("i8_round", .int8, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
         const out_i8q = try case.output("i8_quant", .int8, &.{edge_f32.len}, .{ .layout = .packed_no_contract });
@@ -213,11 +224,13 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         try enc.setValue(OwnerProbeParams, &pedge, 2);
         try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
 
-        enc.setPipeline(pso_bf_hw);
-        try enc.setTensorReadOnly(in_edge.tensor, 0);
-        try enc.setTensor(out_bf_hw.tensor, 1);
-        try enc.setValue(OwnerProbeParams, &pedge, 2);
-        try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        if (pso_bf_hw) |pso| {
+            enc.setPipeline(pso);
+            try enc.setTensorReadOnly(in_edge.tensor, 0);
+            try enc.setTensor(out_bf_hw.?.tensor, 1);
+            try enc.setValue(OwnerProbeParams, &pedge, 2);
+            try enc.dispatchThreadgroups(.{ 1, 1, 1 }, .{ 32, 1, 1 });
+        }
 
         enc.setPipeline(pso_ord);
         try enc.setTensorReadOnly(in_edge.tensor, 0);
@@ -243,7 +256,7 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         try out_fp8.expectEqual(u32, &want_fp8);
         try out_f16.expectEqual(u32, want_f16);
         try out_bf_rne.expectEqual(u16, &want_bf_rne);
-        try out_bf_hw.expectEqual(u16, &want_bf_hw);
+        if (out_bf_hw) |op| try op.expectEqual(u16, &want_bf_hw);
         try out_ord.expectEqual(u32, &want_ord);
         try out_i8r.expectEqual(i8, &want_i8_round);
         try out_i8q.expectEqual(i8, &want_i8_quant);

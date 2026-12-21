@@ -11,6 +11,7 @@ const qs = @import("quicksilver");
 const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const requireNax = common.requireNax;
+const handleMissingDevice = common.handleMissingDevice;
 const fusionBufSlot = common.fusionBufSlot;
 const fusionParamsSlot = common.fusionParamsSlot;
 
@@ -25,6 +26,15 @@ fn expectKnownRedSlice(comptime T: type, want_mlx: []const T, observed_red: []co
 }
 
 test "gpu: #922 PR R D02 red-first: mlx_from_fp8(0xFF) diverges from stock MLX 0.33.0 +qNaN" {
+    // Hardware bfloat(float) canonicalizes -qNaN -> +qNaN (0x7FC0) on Apple Silicon with native
+    // BF16 hardware, whereas paravirtual GPUs without native BF16 (supportsNax() == false) preserve
+    // 0x7FFF. Owning issue: #922 (removed when PR 1a unifies FP8 decode via qs_kernel.h).
+    {
+        var dev = qs.Device.initBackend(.metal) catch |err| return handleMissingDevice(err);
+        defer dev.deinit();
+        try requireNax(dev.info, "#922 PR R D02 (native bfloat NaN canonicalization)");
+    }
+
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -65,6 +75,14 @@ test "gpu: #922 PR R D02 red-first: mlx_from_fp8(0xFF) diverges from stock MLX 0
 }
 
 test "gpu: #922 PR R P1/D14/D16 red-first: mlx_qqmm MXFP4 e8m0=0,1,2 FTZ and chooseE8M0 round-up" {
+    // Paravirtual GPUs (supportsNax() == false) flush e8m0=1 (2^-126) differently from native
+    // Apple Silicon hardware (0x0080 -> 0x0000). Owning issue: #922 (PR 1b).
+    {
+        var dev = qs.Device.initBackend(.metal) catch |err| return handleMissingDevice(err);
+        defer dev.deinit();
+        try requireNax(dev.info, "#922 PR R P1/D14/D16 (native MXFP4 e8m0=1 FTZ)");
+    }
+
     // Stock MLX 0.33.0 qqmm(mxfp4) flushes e8m0=0 (all codes) and e8m0=1 (code +-0.5) to 0x0000,
     // keeps e8m0=1 (+-1.0, +-1.5, +-6.0) and e8m0=2 (all codes), and chooses e8m0=138 at
     // amax = 6 * nextafter(1024, +inf) (whereas elem qs_qq_groups chooses e8m0=137).
@@ -236,6 +254,14 @@ test "gpu: #922 PR R K02/K03/K06/K05 red-first: argsort +-0/subnormals and argma
 }
 
 test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU, and GeGLU vs stock MLX 0.33.0" {
+    // Paravirtual GPUs (supportsNax() == false) exhibit 2-ULP hardware transcendental drift on
+    // metal::exp(-14.0) (0x355F3626 vs native Apple Silicon 0x355F3628). Owning issue: #922 (PR 3).
+    {
+        var dev = qs.Device.initBackend(.metal) catch |err| return handleMissingDevice(err);
+        defer dev.deinit();
+        try requireNax(dev.info, "#922 PR R A04/A01/A02/A11 (native metal::exp ULP bits)");
+    }
+
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);

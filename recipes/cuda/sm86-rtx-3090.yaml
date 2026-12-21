@@ -1,0 +1,7 @@
+recipe:
+  schema: 2
+  description: "NVIDIA GeForce RTX 3090 (sm86) serving recipe"
+target:
+  vendor: nvidia
+  chip: "NVIDIA GeForce RTX 3090"
+  gpu_family: sm86

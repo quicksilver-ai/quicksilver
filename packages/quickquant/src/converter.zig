@@ -1,4 +1,4 @@
-//! End-to-end Safetensors / GGUF model inspection, recipe planning, and streaming quantization
+//! End-to-end Safetensors / GGUF model inspection, quantization planning, and streaming quantization
 //! converter across ALL 27 `quickquant` formats.
 
 const std = @import("std");
@@ -7,7 +7,7 @@ const qf = @import("quickformats");
 const gguf = qf.gguf;
 const eval_metrics = @import("metrics.zig");
 const st_writer = @import("safetensors_writer.zig");
-const recipes = @import("recipes.zig");
+const plans = @import("plans.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -19,7 +19,7 @@ pub const InspectSummary = struct {
     kept_non2d_bytes: u64 = 0,
 
     pub fn estimateBytes(self: InspectSummary, fmt: qf.QuantFormat) u64 {
-        return self.kept_non2d_bytes +| recipes.estimateTensorBytes(fmt, self.quantizable_2d_params);
+        return self.kept_non2d_bytes +| plans.estimateTensorBytes(fmt, self.quantizable_2d_params);
     }
 };
 
@@ -48,13 +48,13 @@ pub fn inspectSafetensors(st: *const qs.SafetensorsFile) InspectSummary {
     return sum;
 }
 
-/// Build a deterministic per-tensor quantization plan for a `SafetensorsFile` under `recipe`.
-pub fn buildRecipePlan(
+/// Build a deterministic per-tensor quantization plan for a `SafetensorsFile` under `plan`.
+pub fn buildQuantPlan(
     allocator: Allocator,
     st: *const qs.SafetensorsFile,
-    recipe: recipes.QuantRecipe,
-) ![]recipes.PlanEntry {
-    var list: std.ArrayListUnmanaged(recipes.PlanEntry) = .empty;
+    plan: plans.QuantPlan,
+) ![]plans.PlanEntry {
+    var list: std.ArrayListUnmanaged(plans.PlanEntry) = .empty;
     errdefer list.deinit(allocator);
 
     var it = st.entries.valueIterator();
@@ -66,10 +66,10 @@ pub fn buildRecipePlan(
         const src_bytes: u64 = @intCast(m.data_end - m.data_start);
         const is_float_wt = isFloatDType(m.dtype);
         const dec = if (is_float_wt)
-            recipes.resolveTensorFormat(recipe, m.name, m.ndim, last_dim)
+            plans.resolveTensorFormat(plan, m.name, m.ndim, last_dim)
         else
-            recipes.TensorDecision{ .format = .bf16, .use_gptq = false, .use_awq = false };
-        const dst_bytes = if (is_float_wt) recipes.estimateTensorBytes(dec.format, elems) else src_bytes;
+            plans.TensorDecision{ .format = .bf16, .use_gptq = false, .use_awq = false };
+        const dst_bytes = if (is_float_wt) plans.estimateTensorBytes(dec.format, elems) else src_bytes;
 
         try list.append(allocator, .{
             .name = m.name,
@@ -84,11 +84,11 @@ pub fn buildRecipePlan(
     }
 
     const lessThan = struct {
-        fn cmp(_: void, a: recipes.PlanEntry, b: recipes.PlanEntry) bool {
+        fn cmp(_: void, a: plans.PlanEntry, b: plans.PlanEntry) bool {
             return std.mem.order(u8, a.name, b.name) == .lt;
         }
     }.cmp;
-    std.mem.sort(recipes.PlanEntry, list.items, {}, lessThan);
+    std.mem.sort(plans.PlanEntry, list.items, {}, lessThan);
     return list.toOwnedSlice(allocator);
 }
 
@@ -377,20 +377,20 @@ pub fn convertSafetensorsToGgufBytes(
     return .{ .bytes = bytes, .report = rep };
 }
 
-/// Convert a mapped `SafetensorsFile` into a quantized Safetensors v1 binary buffer under `recipe`
+/// Convert a mapped `SafetensorsFile` into a quantized Safetensors v1 binary buffer under `plan`
 /// (or a single uniform `override_fmt`). Quantized 2D tensors are emitted as `U8` packed blocks
 /// (`[rows, row_bytes]`) with format metadata recorded in `"__metadata__"`.
 pub fn convertSafetensorsBytes(
     allocator: Allocator,
     st: *const qs.SafetensorsFile,
-    recipe: ?recipes.QuantRecipe,
+    plan: ?plans.QuantPlan,
     override_fmt: ?qf.QuantFormat,
 ) !struct { bytes: []u8, report: ConvertReport } {
     var sw = st_writer.SafetensorsWriter.init(allocator);
     defer sw.deinit();
     try sw.addMetadata("format", "quicksilver");
     try sw.addMetadata("quantized_by", "quickquant");
-    if (recipe) |r| try sw.addMetadata("recipe", r.name);
+    if (plan) |p| try sw.addMetadata("plan", p.name);
     if (override_fmt) |f| try sw.addMetadata("format_override", f.name());
 
     var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
@@ -418,8 +418,8 @@ pub fn convertSafetensorsBytes(
         const is_float = (dt == .bfloat16 or dt == .float16 or dt == .float32);
         const chosen_fmt: qf.QuantFormat = if (override_fmt) |f|
             f
-        else if (recipe) |r|
-            recipes.resolveTensorFormat(r, m.name, m.ndim, if (m.ndim > 0) shape_u[m.ndim - 1] else 0).format
+        else if (plan) |p|
+            plans.resolveTensorFormat(p, m.name, m.ndim, if (m.ndim > 0) shape_u[m.ndim - 1] else 0).format
         else
             .bf16;
 

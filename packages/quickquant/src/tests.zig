@@ -4,7 +4,7 @@
 //! - `WeightPlan.fromSafetensors` integration with `quicksilver.SafetensorsFile`
 //! - `ActivationStats`, `HessianAccumulator`, Cholesky inverse, GPTQ vs RTN, AWQ & SmoothQuant
 //! - Logit KLD/JSD/top-1/top-5 & Perplexity evaluators
-//! - All 9 built-in production recipes, glob matching, JSON plan export & end-to-end converters
+//! - All 9 built-in production quantization plans, glob matching, JSON plan export & end-to-end converters
 //! - Sensitivity-driven mixed-precision bit-budget allocation
 //!
 //! Format-specific codec, transform, container, and row-decoder tests live in `packages/quickformats/src/tests.zig`.
@@ -66,8 +66,8 @@ test "quickquant.io: Safetensors v1 writer round-trip + end-to-end GGUF and Safe
     defer gf2.deinit();
     try std.testing.expectEqual(@as(usize, 2), gf2.tensorCount());
 
-    const r_hint4l = qq.builtinRecipe("hint4l-rp").?;
-    const s_conv = try qq.converter.convertSafetensorsBytes(std.testing.allocator, &sf, r_hint4l, null);
+    const p_hint4l = qq.builtinPlan("hint4l-rp").?;
+    const s_conv = try qq.converter.convertSafetensorsBytes(std.testing.allocator, &sf, p_hint4l, null);
     defer std.testing.allocator.free(s_conv.bytes);
     try std.testing.expectEqual(@as(usize, 1), s_conv.report.tensors_converted);
     try std.testing.expectEqual(@as(usize, 1), s_conv.report.tensors_copied);
@@ -129,7 +129,7 @@ test "quickquant.gptq_awq: Hessian Cholesky GPTQ and AWQ scale search improve ou
     for (sq_s) |sv| try std.testing.expect(std.math.isFinite(sv) and sv > 0.0);
 }
 
-test "quickquant.metrics_recipes: KLD/JSD/Perplexity evaluators and all 9 recipes" {
+test "quickquant.metrics_plans: KLD/JSD/Perplexity evaluators and all 9 plans" {
     const ref = [_]f32{ 1.0, 4.0, 2.0, -1.0, 0.5, 3.0, 0.1, -2.0, 5.0, 1.5, 0.0, -0.5 };
     const identical = try qq.evalLogitKld(std.testing.allocator, &ref, &ref, 6);
     try std.testing.expectEqual(@as(usize, 2), identical.num_tokens);
@@ -149,13 +149,13 @@ test "quickquant.metrics_recipes: KLD/JSD/Perplexity evaluators and all 9 recipe
     try std.testing.expectEqual(@as(usize, 2), ppl.num_tokens);
     try std.testing.expect(ppl.perplexity >= 1.0 and ppl.perplexity < 4.0);
 
-    for (qq.recipes.ALL_RECIPES) |r| {
-        try std.testing.expect(qq.builtinRecipe(r.name) != null);
-        const norm_d = qq.resolveTensorFormat(r, "model.layers.0.input_layernorm.weight", 1, 2048);
+    for (qq.plans.ALL_PLANS) |p| {
+        try std.testing.expect(qq.builtinPlan(p.name) != null);
+        const norm_d = qq.resolveTensorFormat(p, "model.layers.0.input_layernorm.weight", 1, 2048);
         try std.testing.expectEqual(qq.QuantFormat.bf16, norm_d.format);
     }
-    const r_h4 = qq.builtinRecipe("hint4l-rp").?;
-    const exp_d = qq.resolveTensorFormat(r_h4, "model.layers.5.mlp.experts.12.gate_proj.weight", 2, 2048);
+    const p_h4 = qq.builtinPlan("hint4l-rp").?;
+    const exp_d = qq.resolveTensorFormat(p_h4, "model.layers.5.mlp.experts.12.gate_proj.weight", 2, 2048);
     try std.testing.expectEqual(qq.QuantFormat.hint4l_g16_h256, exp_d.format);
     try std.testing.expect(exp_d.use_gptq);
 
@@ -170,6 +170,7 @@ test "quickquant.metrics_recipes: KLD/JSD/Perplexity evaluators and all 9 recipe
     }};
     const json = try qq.serializePlanJson(std.testing.allocator, "hint4l-rp", &entries);
     defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"plan\": \"hint4l-rp\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"hint4l_g16_h256\"") != null);
 }
 
@@ -233,7 +234,7 @@ test "quickquant.converter: FP8 and F64 Safetensors tensors are rejected, never 
     try std.testing.expectError(error.UnsupportedDType, qq.WeightPlan.fromSafetensors(&sf, "f64.weight"));
     try std.testing.expectError(error.UnsupportedDType, qq.converter.convertSafetensorsToGgufBytes(a, &sf, .gguf_q4_k, "demo"));
     try std.testing.expectError(error.UnsupportedDType, qq.converter.convertSafetensorsBytes(a, &sf, null, null));
-    try std.testing.expectError(error.UnsupportedDType, qq.converter.buildRecipePlan(a, &sf, qq.builtinRecipe("hint4l-rp").?));
+    try std.testing.expectError(error.UnsupportedDType, qq.converter.buildQuantPlan(a, &sf, qq.builtinPlan("hint4l-rp").?));
 }
 
 fn convertSingleTensorToGguf(
@@ -327,7 +328,7 @@ test "quickquant.json: std.json.Stringify.encodeJsonString matches legacy escape
     try std.testing.expectEqualStrings("\"a\\\"b\\\\c\"", mixed_aw.written());
 }
 
-test "quickquant.converter: InspectSummary.estimateBytes delegates to recipes.estimateTensorBytes" {
+test "quickquant.converter: InspectSummary.estimateBytes delegates to plans.estimateTensorBytes" {
     const samples = [_]struct { kept: u64, q2d: u64 }{
         .{ .kept = 0, .q2d = 0 },
         .{ .kept = 1024, .q2d = 1 },
@@ -341,7 +342,7 @@ test "quickquant.converter: InspectSummary.estimateBytes delegates to recipes.es
             .quantizable_2d_params = s.q2d,
         };
         for (std.meta.tags(qq.formats.QuantFormat)) |fmt| {
-            const expected = s.kept +| qq.recipes.estimateTensorBytes(fmt, s.q2d);
+            const expected = s.kept +| qq.plans.estimateTensorBytes(fmt, s.q2d);
             try std.testing.expectEqual(expected, sum.estimateBytes(fmt));
         }
     }

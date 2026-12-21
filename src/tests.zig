@@ -5906,7 +5906,7 @@ test "kernel_groups: Registry phase guards (NotFrozen, Frozen, Closed)" {
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
 
@@ -5949,7 +5949,7 @@ test "kernel_groups: Registry phase guards (NotFrozen, Frozen, Closed)" {
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
 }
 
@@ -5983,7 +5983,7 @@ test "kernel_groups: DispatchTable reader lease (Busy, AlreadyReleased, zero lea
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     });
     defer table.deinit();
 
@@ -6066,7 +6066,7 @@ test "kernel_groups: deep copies isolate Registry and DispatchTable from caller 
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     });
     defer table.deinit();
 
@@ -6262,7 +6262,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         });
         defer table.deinit();
 
@@ -6296,7 +6296,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v12,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     });
     defer fb_table.deinit();
     try std.testing.expectEqualStrings("apple-metal", (try fb_table.get(0)).entry_name);
@@ -6310,7 +6310,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "apple-metal" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "apple-metal" }},
     });
     defer pin_ok.deinit();
     const pinned_k = try pin_ok.get(0);
@@ -6323,35 +6323,35 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "does-not-exist" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "does-not-exist" }},
     }));
     // Non-matching device recipe pin fails closed (UnsupportedOperation).
     try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "nvidia-only" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "nvidia-only" }},
     }));
     // Pin with incompatible contract (child is v1.0, req asks v1.2) fails closed (UnsupportedOperation).
     try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v12,
-        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "apple-m5-nax" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "apple-m5-nax" }},
     }));
     // Pin targeting unrequested op fails closed (FunctionNotFound).
     try std.testing.expectError(qs.Error.FunctionNotFound, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{.{ .op_id = "qwen4.other", .entry_name = "apple-metal" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.other", .entry_name = "apple-metal" }},
     }));
     // Duplicate recipe pin fails closed (InvalidShape).
     try std.testing.expectError(qs.Error.InvalidShape, reg.resolveDispatchTable(alloc, .{
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{
+        .kernel_pins = &.{
             .{ .op_id = "qwen4.moe_gate", .entry_name = "apple-metal" },
             .{ .op_id = "qwen4.moe_gate", .entry_name = "apple-m5-nax" },
         },
@@ -6361,7 +6361,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "bad pin name!" }},
+        .kernel_pins = &.{.{ .op_id = "qwen4.moe_gate", .entry_name = "bad pin name!" }},
     }));
     // Duplicate requirement op_id fails closed (InvalidShape).
     const dup_reqs = [_]kg.OpRequirement{
@@ -6372,7 +6372,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &dup_reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     // Contract mismatch with no candidate left (v1.9 > max v1.2) fails closed (UnsupportedOperation).
     const req_v19 = [_]kg.OpRequirement{
@@ -6382,7 +6382,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_v19,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     // No group registered for op/major/backend fails closed (FunctionNotFound).
     const req_missing = [_]kg.OpRequirement{
@@ -6392,7 +6392,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &req_missing,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     // No device match (AMD profile against Apple + NVIDIA entries) fails closed (FunctionNotFound).
     const amd_prof: kg.devmatch.MatchProfile = .{
@@ -6403,7 +6403,7 @@ test "kernel_groups: devmatch.selectFiltered deepest match, 6/6 permutation inva
         .device = &amd_prof,
         .explicit_endpoint = null,
         .requirements = &req_v10,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
 
     try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
@@ -6437,7 +6437,7 @@ test "kernel_groups: KernelBundle.preflight vetoes empty/missing/invalid-prebuil
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         }));
         try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
         try reg.shutdown();
@@ -6465,14 +6465,14 @@ test "kernel_groups: KernelBundle.preflight vetoes empty/missing/invalid-prebuil
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         }));
         // Explicit pin to preflight-failing candidate also fails closed with the preflight error.
         try std.testing.expectError(qs.Error.UnsupportedOperation, reg.resolveDispatchTable(alloc, .{
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{.{ .op_id = "qwen4.missing_msl", .entry_name = "apple-no-msl" }},
+            .kernel_pins = &.{.{ .op_id = "qwen4.missing_msl", .entry_name = "apple-no-msl" }},
         }));
         try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
         try reg.shutdown();
@@ -6519,7 +6519,7 @@ test "kernel_groups: KernelBundle.preflight vetoes empty/missing/invalid-prebuil
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         });
         defer table.deinit();
         const k = try table.get(0);
@@ -6576,7 +6576,7 @@ test "kernel_groups: resolveDispatchTable OOM partway leaks zero memory and zero
             .device = &prof,
             .explicit_endpoint = null,
             .requirements = &reqs,
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         });
         if (res) |table| {
             table.deinit();
@@ -6627,7 +6627,7 @@ test "kernel_groups: O(1) DispatchTable.get, out-of-bounds refusal, and 1-stage 
         .device = &prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     });
     defer table.deinit();
 
@@ -7329,13 +7329,13 @@ test "llm preflight: capability_only built-ins never resolve as dispatchable ker
         .device = &metal_prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     try std.testing.expectError(qs.Error.UnsupportedOperation, reg_builtins.resolveDispatchTable(alloc, .{
         .device = &metal_prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{.{ .op_id = llm.opId(.rms_norm), .entry_name = "metal.llm.rms_norm" }},
+        .kernel_pins = &.{.{ .op_id = llm.opId(.rms_norm), .entry_name = "metal.llm.rms_norm" }},
     }));
     // lastRegistryError was populated by the failed resolve; read-only preflight queries must preserve it.
     const saved_err_len = qs.ext.lastRegistryError().len;
@@ -7375,7 +7375,7 @@ test "llm preflight: capability_only built-ins never resolve as dispatchable ker
         .device = &apple_prof,
         .explicit_endpoint = null,
         .requirements = &reqs,
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     });
     defer table.deinit();
     try std.testing.expectEqualStrings("plugin.metal.rms_norm", (try table.get(0)).entry_name);
@@ -7895,7 +7895,7 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
             .device = &metal_profile,
             .explicit_endpoint = null,
             .requirements = &.{req_rms_v10},
-            .recipe_pins = &.{},
+            .kernel_pins = &.{},
         });
         defer tbl_rms.deinit();
         const resolved_rms = try tbl_rms.get(0);
@@ -7919,7 +7919,7 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
         .device = &metal_profile,
         .explicit_endpoint = null,
         .requirements = &.{req_rms_v12},
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     const res_cap = (try reg.probeKernel(&metal_profile, null, req_rms_v12)) orelse
         return error.ExpectedCapabilityFallbackHit;
@@ -7937,7 +7937,7 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
         .device = &metal_profile,
         .explicit_endpoint = null,
         .requirements = &.{req_cast},
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     const res_preflight_fb = (try reg.probeKernel(&metal_profile, null, req_cast)) orelse
         return error.ExpectedPreflightFallbackHit;
@@ -7954,7 +7954,7 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
         .device = &metal_profile,
         .explicit_endpoint = null,
         .requirements = &.{req_add},
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     const res_add = (try reg.probeKernel(&metal_profile, null, req_add)) orelse
         return error.ExpectedCapOnlyProbeHit;
@@ -7972,7 +7972,7 @@ test "probeKernel selects dispatchable entries ahead of capability_only entries 
         .device = &metal_profile,
         .explicit_endpoint = null,
         .requirements = &.{req_rms_v13},
-        .recipe_pins = &.{},
+        .kernel_pins = &.{},
     }));
     try std.testing.expect((try reg.probeKernel(&metal_profile, null, req_rms_v13)) == null);
     try std.testing.expectEqual(@as(u64, 0), reg.activeReaderCount());
@@ -9132,6 +9132,7 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
     pool.release(pb2);
 
     // ── Test 2 (under tight memory limit): >= 16 MiB miss enters backpressure wait & wakes cleanly ──
+    pool.clearCache();
     const BIG_BYTES: usize = 16 * 1024 * 1024;
     active_bytes.store(BIG_BYTES, .release);
     memory_limit.store(BIG_BYTES, .release); // active + BIG_BYTES > limit -> over pressure!
@@ -9194,6 +9195,447 @@ test "config + Hold: QUICKSILVER_STRICT_COW single-owner routing and Hold.cpuRef
     _ = h.release();
     try std.testing.expectEqual(@as(u32, 1), h.cpuRefCount());
     _ = h.release();
+}
+
+test "pool: timeline acquireForGpuTimeline prefers open_holds == 0 and falls back to FIFO without avoid lists (#483)" {
+    const FakeTimeline = struct {
+        var dev_raw: u8 = 0;
+        var queue_raw: u8 = 0;
+        var alloc_count: std.atomic.Value(usize) = .init(0);
+
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            _ = alloc_count.fetchAdd(1, .monotonic);
+            const slice = std.heap.c_allocator.alloc(u8, len) catch return qs.Error.OutOfMemory;
+            @memset(slice, 0);
+            return .{
+                .raw = @ptrCast(slice.ptr),
+                .host_ptr = slice.ptr,
+                .len = len,
+                .domain = domain,
+            };
+        }
+        fn bufRelease(_: *anyopaque) void {}
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+    FakeTimeline.alloc_count.store(0, .release);
+
+    const dev: qs.Device = .{
+        .vt = &FakeTimeline.vt,
+        .raw = @ptrCast(&FakeTimeline.dev_raw),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .matrix_accel = .none },
+        .env = try qs.config.snapshot(),
+    };
+    const queue: qs.Stream = .{ .vt = &FakeTimeline.vt, .raw = @ptrCast(&FakeTimeline.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    defer pool.deinit();
+
+    const SLAB: usize = 64 * 1024;
+    const pb1 = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
+    const pb2 = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
+    const raw1 = pb1.buf.raw;
+    const raw2 = pb2.buf.raw;
+    try std.testing.expectEqual(@as(usize, 2), FakeTimeline.alloc_count.load(.acquire));
+
+    // Mark pb1 as bound in an open timeline CB (`open_holds == 1, foreign_holds == 0`).
+    const h1 = pb1.buf.ownerHold().?;
+    var tl_holds: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
+    try tl_holds.appendOpen(h1);
+    defer tl_holds.releaseAllOpen();
+
+    // Release pb1 first (oldest in FIFO bucket), then pb2 (`open_holds == 0`).
+    pool.release(pb1);
+    pool.release(pb2);
+
+    // 1. Timeline acquire MUST prefer pb2 (`open_holds == 0`) over older pb1 (`open_holds == 1`)
+    //    to avoid a false concurrent barrier without any avoid_a/avoid_b snapshot.
+    const got1 = try pool.acquireForGpuTimeline(SLAB);
+    try std.testing.expect(got1.from_pool);
+    try std.testing.expectEqual(raw2, got1.buf.raw);
+
+    // 2. When only open-held pb1 remains in the bucket, timeline acquire MUST fall back to
+    //    oldest FIFO reuse (zero HAZARD_FRESH_MAX_BYTES fresh-alloc bloat).
+    const got2 = try pool.acquireForGpuTimeline(SLAB);
+    try std.testing.expect(got2.from_pool);
+    try std.testing.expectEqual(raw1, got2.buf.raw);
+    try std.testing.expectEqual(@as(usize, 2), FakeTimeline.alloc_count.load(.acquire));
+
+    pool.release(got1);
+    pool.release(got2);
+}
+
+test "pool + backend: quickdevice slc_exclusive_bytes wiring and evictToLimitLocked SLC protection (#483 §4.4)" {
+    const qd = qs.backend.quickdevice;
+    const allocator = std.testing.allocator;
+
+    // 1. Single reader in `backend.zig:resolveDefaultKindUncached` propagates
+    //    `DeviceProfile.slc_exclusive_bytes` into `defaultResolvedSlcExclusiveBytes()`.
+    {
+        var host: qd.HostProbe = .{};
+        defer host.deinit(allocator);
+        var prof: qd.profile.DeviceProfile = .{
+            .slc_exclusive_bytes = 96 * 1024 * 1024,
+        };
+        prof.provenance.slc_exclusive_bytes = .declared;
+        const eps = try allocator.alloc([]const u8, 1);
+        eps[0] = try allocator.dupe(u8, "metal");
+        const gpus = try allocator.alloc(qd.probe.ProbedGpu, 1);
+        gpus[0] = .{
+            .id = try allocator.dupe(u8, "apple-m5-test"),
+            .profile = prof,
+            .endpoints = eps,
+        };
+        host.gpus = gpus;
+
+        qs.backend.resetDefaultResolutionCacheForTest();
+        defer qs.backend.resetDefaultResolutionCacheForTest();
+
+        _ = qs.backend.resolveDefaultCachedWithProbeForTest(&host, null, &.{"metal"}) catch {};
+        try std.testing.expectEqual(@as(u64, 96 * 1024 * 1024), qs.backend.defaultResolvedSlcExclusiveBytes());
+    }
+
+    // 2. `SlabPool` initializes `slc_exclusive_bytes` from `DeviceInfo` (zero quickdevice import
+    //    in `src/pool.zig`) and `evictToLimitLocked` evicts `>= slc_exclusive_bytes` slabs BEFORE
+    //    older `< slc_exclusive_bytes` hot slabs.
+    const FakeSlcEvict = struct {
+        var dev_raw: u8 = 0;
+        var queue_raw: u8 = 0;
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            const slice = std.heap.c_allocator.alloc(u8, len) catch return qs.Error.OutOfMemory;
+            return .{ .raw = @ptrCast(slice.ptr), .host_ptr = slice.ptr, .len = len, .domain = domain };
+        }
+        fn bufRelease(_: *anyopaque) void {}
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = null,
+            .residencyRemove = null,
+            .residencyCommit = null,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+
+    const SLC_BUDGET: usize = 256 * 1024;
+    const dev: qs.Device = .{
+        .vt = &FakeSlcEvict.vt,
+        .raw = @ptrCast(&FakeSlcEvict.dev_raw),
+        .info = .{
+            .backend = .metal,
+            .has_unified_memory = true,
+            .matrix_accel = .none,
+            .slc_exclusive_bytes = SLC_BUDGET,
+        },
+        .env = try qs.config.snapshot(),
+    };
+    const queue: qs.Stream = .{ .vt = &FakeSlcEvict.vt, .raw = @ptrCast(&FakeSlcEvict.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, null, null, null);
+    defer hc.destroy();
+
+    var pool = try qs.SlabPool.initWithHoldContext(allocator, dev, queue, hc);
+    defer pool.deinit();
+    try std.testing.expectEqual(SLC_BUDGET, pool.slcBudget());
+
+    // Pool an OLDER hot slab (64 KiB < 256 KiB SLC budget) and a NEWER large slab (256 KiB >= budget).
+    const pb_hot = try pool.acquireForGpu(64 * 1024);
+    defer std.heap.c_allocator.free(pb_hot.buf.ptr.?[0..pb_hot.buf.len]);
+    const pb_big = try pool.acquireForGpu(SLC_BUDGET);
+    defer std.heap.c_allocator.free(pb_big.buf.ptr.?[0..pb_big.buf.len]);
+    pool.release(pb_hot); // lru_seq = 1 (older)
+    pool.release(pb_big); // lru_seq = 2 (newer)
+    try std.testing.expectEqual(@as(usize, 64 * 1024 + SLC_BUDGET), pool.pooledBytes());
+
+    // Trim pool to 64 KiB: MUST evict the newer 256 KiB slab (>= slc_exclusive_bytes) and KEEP
+    // the older 64 KiB SLC-fitting slab! (A mutant ignoring `slc_exclusive_bytes` keeps the 64 MiB
+    // default threshold and evicts the older 64 KiB slab first.)
+    _ = pool.setCacheLimit(64 * 1024);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), pool.pooledBytes());
+
+    const re_hot = try pool.acquireForGpu(64 * 1024);
+    try std.testing.expect(re_hot.from_pool);
+    try std.testing.expectEqual(pb_hot.buf.raw, re_hot.buf.raw);
+    pool.release(re_hot);
+}
+
+test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memory_limit trim, and teardown zero" {
+    const FakeRes = struct {
+        var dev_raw: u8 = 0;
+        var queue_raw: u8 = 0;
+        var adds: std.atomic.Value(usize) = .init(0);
+        var removes: std.atomic.Value(usize) = .init(0);
+        var commits: std.atomic.Value(usize) = .init(0);
+
+        fn resAdd(_: *anyopaque, _: *anyopaque) void {
+            _ = adds.fetchAdd(1, .monotonic);
+        }
+        fn resRemove(_: *anyopaque, _: *anyopaque) void {
+            _ = removes.fetchAdd(1, .monotonic);
+        }
+        fn resCommit(_: *anyopaque) void {
+            _ = commits.fetchAdd(1, .monotonic);
+        }
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            const slice = std.heap.c_allocator.alloc(u8, len) catch return qs.Error.OutOfMemory;
+            return .{ .raw = @ptrCast(slice.ptr), .host_ptr = slice.ptr, .len = len, .domain = domain };
+        }
+        fn bufRelease(_: *anyopaque) void {}
+        const vt: qs.backend.VTable = .{
+            .kind = .metal,
+            .deviceInitDefault = undefined,
+            .deviceRelease = undefined,
+            .deviceArchName = null,
+            .streamCreate = undefined,
+            .streamRelease = undefined,
+            .residencyAdd = resAdd,
+            .residencyRemove = resRemove,
+            .residencyCommit = resCommit,
+            .bufferAlloc = bufAlloc,
+            .bufferWrapHostNoCopy = undefined,
+            .bufferRetain = undefined,
+            .bufferPurge = null,
+            .bufferRelease = bufRelease,
+            .copyH2D = undefined,
+            .copyD2H = undefined,
+            .kernelCompile = undefined,
+            .kernelCompileFc = null,
+            .kernelRelease = undefined,
+            .eventCreate = undefined,
+            .eventRelease = undefined,
+            .eventValue = undefined,
+            .eventSignalCpu = undefined,
+            .cmdBegin = undefined,
+            .cmdWaitEvent = undefined,
+            .cmdSignalEvent = undefined,
+            .cmdBeginCompute = undefined,
+            .cmdBeginComputeConcurrent = null,
+            .encSetKernel = undefined,
+            .encSetBuffer = undefined,
+            .encSetBuffers = null,
+            .encReplayBatch = null,
+            .encSetBytes = undefined,
+            .encSetSharedMem = undefined,
+            .encBarrier = undefined,
+            .encLaunchBlocks = undefined,
+            .encLaunchThreads = undefined,
+            .encEnd = undefined,
+            .cmdAddCompletedHandler = undefined,
+            .cmdCommitAsync = undefined,
+            .cmdWait = undefined,
+            .cmdCommitAndWait = undefined,
+            .cmdRelease = undefined,
+            .lastError = undefined,
+        };
+    };
+    FakeRes.adds.store(0, .release);
+    FakeRes.removes.store(0, .release);
+    FakeRes.commits.store(0, .release);
+
+    const dev: qs.Device = .{
+        .vt = &FakeRes.vt,
+        .raw = @ptrCast(&FakeRes.dev_raw),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .matrix_accel = .none },
+        .env = try qs.config.snapshot(),
+    };
+    const queue: qs.Stream = .{ .vt = &FakeRes.vt, .raw = @ptrCast(&FakeRes.queue_raw) };
+    const hc = try qs.HoldContext.createForQueue(queue.raw, FakeRes.resAdd, FakeRes.resRemove, FakeRes.resCommit);
+    defer hc.destroy();
+
+    const SLAB: usize = 64 * 1024;
+    hc.setResidencyBudget(2 * SLAB); // 128 KiB total budget
+
+    var pool = try qs.SlabPool.initWithHoldContext(std.testing.allocator, dev, queue, hc);
+    var active_bytes = std.atomic.Value(usize).init(0);
+    var memory_limit = std.atomic.Value(usize).init(16 * 1024 * 1024);
+    pool.setBackpressure(&active_bytes, &memory_limit, null, null);
+
+    // 1. First two 64 KiB slabs fit within 128 KiB residency budget.
+    const pb1 = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
+    const pb2 = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
+    try std.testing.expect(pb1.buf.isResident());
+    try std.testing.expect(pb2.buf.isResident());
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+
+    // 2. While both are checked out (no idle cached slabs to unwire), a 3rd 64 KiB slab allocates
+    //    cleanly but stays non-resident so total resident bytes NEVER exceed budget.
+    const pb3 = try pool.acquireForGpu(SLAB);
+    defer std.heap.c_allocator.free(pb3.buf.ptr.?[0..pb3.buf.len]);
+    try std.testing.expect(!pb3.buf.isResident());
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+
+    // 3. Return pb1 to the pool (now idle). Acquiring a new exact 64 KiB slab MUST automatically
+    //    unwire idle pb1 and admit pb4 within the 128 KiB budget.
+    pool.release(pb1);
+    const pb4 = try pool.acquireExactIdle(SLAB);
+    defer std.heap.c_allocator.free(pb4.buf.ptr.?[0..pb4.buf.len]);
+    try std.testing.expect(pb4.buf.isResident());
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+    try std.testing.expect(FakeRes.removes.load(.acquire) >= 1);
+
+    // 4. Oversized allocation (> budget) MUST NOT thrash/unwire existing resident slabs.
+    const removes_before_over = FakeRes.removes.load(.acquire);
+    const pb_over = try pool.acquireExactIdle(4 * SLAB);
+    defer std.heap.c_allocator.free(pb_over.buf.ptr.?[0..pb_over.buf.len]);
+    try std.testing.expect(!pb_over.buf.isResident());
+    try std.testing.expectEqual(@as(usize, 2 * SLAB), hc.residentBytes());
+    try std.testing.expectEqual(removes_before_over, FakeRes.removes.load(.acquire));
+
+    // 5. Return pb2 & pb3 to pool, trim idle pool residency down to 0 first, then lower
+    //    `hc.setResidencyBudget(0)` (`#554` full resize semantics):
+    //    - `trimResidencyToLimit(0)` unwires idle pb2 first (checked-out pb4 stays resident).
+    //    - `setResidencyBudget(0)` then unwires live checked-out pb4 down to 0.
+    //    - Raising `setResidencyBudget(SLAB)` automatically re-wires live checked-out pb4.
+    pool.release(pb2);
+    pool.release(pb3);
+    pool.trimResidencyToLimit(0);
+    try std.testing.expectEqual(@as(usize, SLAB), hc.residentBytes());
+    try std.testing.expect(pb4.buf.isResident());
+    hc.setResidencyBudget(0);
+    try std.testing.expectEqual(@as(usize, 0), hc.residentBytes());
+    try std.testing.expect(!pb4.buf.isResident());
+    hc.setResidencyBudget(SLAB);
+    try std.testing.expectEqual(@as(usize, SLAB), hc.residentBytes());
+    try std.testing.expect(pb4.buf.isResident());
+
+    // 6. `trimForMemoryLimit`: `0` means no limit (no-op); non-zero evicts cached pooled slabs
+    //    down to limit without changing cacheLimit().
+    const prev_cache_limit = pool.cacheLimit();
+    try std.testing.expectEqual(@as(usize, 3 * SLAB), pool.pooledBytes());
+    pool.trimForMemoryLimit(0);
+    try std.testing.expectEqual(@as(usize, 3 * SLAB), pool.pooledBytes());
+    pool.trimForMemoryLimit(SLAB);
+    try std.testing.expectEqual(@as(usize, SLAB), pool.pooledBytes());
+    try std.testing.expectEqual(prev_cache_limit, pool.cacheLimit());
+
+    // 7. `computeMissEvictTargetLocked` honors `memory_limit` on cache misses even when
+    //    `max_pool_bytes` has abundant headroom (`#554` miss-trim enforcement).
+    var active_mem: std.atomic.Value(usize) = .init(0);
+    var mem_limit: std.atomic.Value(usize) = .init(2 * SLAB);
+    pool.setBackpressure(&active_mem, &mem_limit, null, null);
+    defer pool.setBackpressure(null, null, null, null);
+    try std.testing.expectEqual(@as(usize, SLAB), pool.pooledBytes());
+    // Miss on a larger size class (2 * SLAB = 128 KiB): `active (0) + miss (2*SLAB) == mem_limit`
+    // so `mem_target == 0`, forcing the cached 64 KiB slab to be evicted on miss even though
+    // `max_pool_bytes` is 16 GiB.
+    const pb_miss = try pool.acquireForGpu(2 * SLAB);
+    defer std.heap.c_allocator.free(pb_miss.buf.ptr.?[0..pb_miss.buf.len]);
+    try std.testing.expectEqual(@as(usize, 0), pool.pooledBytes());
+
+    // 8. `trimIdleResidencyToTargetLocked` sole-idle guard: a pooled slab with an active open
+    //    hold MUST NOT be unwired by idle residency trimming, while a sole-idle slab IS unwired.
+    hc.setResidencyBudget(4 * SLAB);
+    const pb_busy = try pool.acquireExactIdle(SLAB);
+    defer std.heap.c_allocator.free(pb_busy.buf.ptr.?[0..pb_busy.buf.len]);
+    try std.testing.expect(pb_busy.buf.isResident());
+    const busy_hold = pb_busy.buf.ownerHold().?;
+    var busy_hl: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
+    errdefer busy_hl.releaseAllOpen();
+    try busy_hl.appendOpen(busy_hold);
+    pool.release(pb_busy); // back in bucket, but still has open_holds == 1 (not sole-idle)
+    const pb_idle_victim = try pool.acquireExactIdle(SLAB);
+    defer std.heap.c_allocator.free(pb_idle_victim.buf.ptr.?[0..pb_idle_victim.buf.len]);
+    try std.testing.expect(pb_idle_victim.buf.isResident());
+    pool.release(pb_idle_victim); // sole-idle in bucket
+
+    pool.trimResidencyToLimit(0);
+    // Only the sole-idle slab unwired; busy pooled slab (`SLAB`) and checked-out `pb4` (`SLAB`) remain resident.
+    try std.testing.expect(pb_busy.buf.isResident());
+    try std.testing.expect(!pb_idle_victim.buf.isResident());
+    busy_hl.releaseAllOpen();
+
+    // 9. Release remaining buffers + teardown drains `hc.residentBytes()` cleanly to 0.
+    pool.release(pb_miss);
+    pool.release(pb4);
+    pool.release(pb_over);
+    pool.deinit();
+    try std.testing.expectEqual(@as(usize, 0), hc.residentBytes());
 }
 
 test "FnConstants: sorted canonical bytes, validation, and PipelineCache static key parity" {
@@ -9721,6 +10163,74 @@ test "ReplayGraph: K3 host-address-range overlap orders distinct handles on non-
         );
         try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
     }
+    {
+        // B5 (written patch slot vs read-only external `.buffer` binding — kills `any_patch_written`
+        // filter mutant in `ExternalAliasMap.build`): capture 1 written patch input (`t_disjoint`)
+        // alongside 1 static read-only external binding (`t_slice`). Because `any_patch_written` is
+        // true, the RO external binding stays in `sched_ext_entries`, so replaying with a live patch
+        // that overlaps `t_slice` MUST return `UnsupportedOperation` in `.scheduled` (same or
+        // distinct handle) AND on Metal in `.every_cmd` when the live handle differs (`h_whole != h_slice`).
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var enc: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try enc.attachRecorder(&graph);
+
+        var p0_cap = t_disjoint;
+        p0_cap.patch_id = 0;
+        const out0 = try qs.Tensor.initContiguous(cap_raw, 0, null, &.{64}, .float32);
+        const out1 = try qs.Tensor.initContiguous(cap_raw, 256, null, &.{64}, .float32);
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensor(p0_cap, 0);
+        try enc.setTensor(out0, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        enc.setPipeline(metal_pso);
+        try enc.setTensorReadOnly(t_slice, 0);
+        try enc.setTensor(out1, 1);
+        try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+
+        const patch_bufs = [_]?*anyopaque{h_disjoint};
+        var sched = try graph.scheduleConcurrentGraphWithPatchBufs(&allocs, cap_raw, 1, &patch_bufs, true);
+        defer sched.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 1), sched.n_waves);
+
+        var sink_metal = qs.ReplayGraph.init(std.testing.allocator);
+        defer sink_metal.deinit();
+        var live_metal: qs.Encoder = .{ .vt = &FakeVt.metal_vt, .raw = null };
+        try live_metal.attachRecorder(&sink_metal);
+
+        // Control: disjoint live patch replays cleanly.
+        try std.testing.expect(!graph.hasUnmodeledPatchAlias(&.{t_disjoint}));
+        try graph.replayWithMode(&live_metal, &.{t_disjoint}, .scheduled);
+        try std.testing.expectEqual(@as(usize, 2), sink_metal.cmdCount());
+
+        // Same-handle overlap against RO external (`t_slice`): `.scheduled` refuses, `.every_cmd` succeeds.
+        sink_metal.clear();
+        try std.testing.expect(graph.hasUnmodeledPatchAlias(&.{t_slice}));
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_metal, &.{t_slice}, .scheduled),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
+        try graph.replayWithMode(&live_metal, &.{t_slice}, .every_cmd);
+        try std.testing.expectEqual(@as(usize, 2), sink_metal.cmdCount());
+
+        // Distinct-handle overlapping span (`t_whole`, `h_whole != h_slice`) against RO external (`t_slice`):
+        // MUST refuse in BOTH `.scheduled` AND `.every_cmd` on Metal!
+        sink_metal.clear();
+        try std.testing.expect(graph.hasUnmodeledPatchAlias(&.{t_whole}));
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_metal, &.{t_whole}, .scheduled),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
+        try std.testing.expectError(
+            qs.Error.UnsupportedOperation,
+            graph.replayWithMode(&live_metal, &.{t_whole}, .every_cmd),
+        );
+        try std.testing.expectEqual(@as(usize, 0), sink_metal.cmdCount());
+    }
 
     // Direction E (Option X Metal refusal): on `.metal`, two distinct `mtl_buf` handles over
     // overlapping host ranges with a write MUST fail closed (`Error.UnsupportedOperation`) in BOTH
@@ -9937,4 +10447,46 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
     try std.testing.expect(wraps.lookupExternal(buf_b.ptr + SLICE_OFF, SLICE_LEN) == null);
     try std.testing.expect(wraps.lookupExternal(buf_a.ptr, SLICE_LEN) != null);
     try std.testing.expect(wraps.lookupExternal(buf_c.ptr, 2 * PG) != null);
+}
+
+test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_sdpa, and mlx SDPA 2-pass" {
+    const Case = struct {
+        name: []const u8,
+        want_sku: qs.capability.SkuTier,
+        want_gemm: qs.mlx_nax_gemm.DeviceClass,
+        want_qmm: qs.mlx_nax_qmm.DeviceClass,
+        want_sdpa_tgs: u32,
+        want_2pass_1024: bool,
+        want_2pass_blocks_16k: u32,
+    };
+    const cases = [_]Case{
+        .{ .name = "Apple M5 Ultra", .want_sku = .ultra, .want_gemm = .ultra, .want_qmm = .ultra, .want_sdpa_tgs = 320, .want_2pass_1024 = true, .want_2pass_blocks_16k = 512 },
+        .{ .name = "Apple M5 Max", .want_sku = .max, .want_gemm = .max_or_pro, .want_qmm = .max, .want_sdpa_tgs = 320, .want_2pass_1024 = true, .want_2pass_blocks_16k = 256 },
+        .{ .name = "Apple M4 Pro", .want_sku = .pro, .want_gemm = .max_or_pro, .want_qmm = .pro, .want_sdpa_tgs = 320, .want_2pass_1024 = false, .want_2pass_blocks_16k = 64 },
+        .{ .name = "Apple M4", .want_sku = .base, .want_gemm = .base, .want_qmm = .base, .want_sdpa_tgs = 160, .want_2pass_1024 = false, .want_2pass_blocks_16k = 64 },
+    };
+
+    for (cases) |tc| {
+        // 1. Observation-backed DeviceInfo (real Metal & plugin path).
+        var obs: qs.qd_observe.QdObservation = .{};
+        obs.setName(tc.name);
+        const info_obs = qs.DeviceInfo.fromMetalObservation(obs);
+        try std.testing.expectEqual(tc.want_sku, info_obs.skuTier());
+        try std.testing.expectEqual(tc.want_gemm, qs.mlx_nax_gemm.detectDeviceClassFromInfo(info_obs));
+        try std.testing.expectEqual(tc.want_qmm, qs.mlx_nax_qmm.detectDeviceClassFromInfo(info_obs));
+        try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_nax_sdpa.targetTgsForInfo(info_obs));
+        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx.shouldUseMlxSdpa2Pass(info_obs, 8, 8, 1024));
+        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx.mlxSdpa2PassBlocks(info_obs, 8, 1, 16384));
+
+        // 2. Name-only DeviceInfo fallback (headless mock path) agrees identically.
+        var info_nm: qs.DeviceInfo = .{ .backend = .metal };
+        @memcpy(info_nm.name_buf[0..tc.name.len], tc.name);
+        info_nm.name_len = tc.name.len;
+        try std.testing.expectEqual(tc.want_sku, info_nm.skuTier());
+        try std.testing.expectEqual(tc.want_gemm, qs.mlx_nax_gemm.detectDeviceClassFromInfo(info_nm));
+        try std.testing.expectEqual(tc.want_qmm, qs.mlx_nax_qmm.detectDeviceClassFromInfo(info_nm));
+        try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_nax_sdpa.targetTgsForInfo(info_nm));
+        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx.shouldUseMlxSdpa2Pass(info_nm, 8, 8, 1024));
+        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx.mlxSdpa2PassBlocks(info_nm, 8, 1, 16384));
+    }
 }

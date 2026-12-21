@@ -390,7 +390,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, arg
             }
             std.process.exit(1);
         },
-        error.UntrustedOverlayElevation, error.ProjectOverlayNotCompleteProfile => printProbeErrorAndExit(allocator, "check", err),
+        error.UntrustedOverlayElevation, error.ProjectOverlayNotCompleteProfile, error.OverlayPageSizeMismatch, error.OverlayCapacityElevation => printProbeErrorAndExit(allocator, "check", err),
         else => return err,
     };
     defer if (resolved_opt) |*r| r.deinit(allocator);

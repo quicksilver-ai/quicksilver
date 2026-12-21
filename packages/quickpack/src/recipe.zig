@@ -698,6 +698,14 @@ pub fn resolveDeclarationWithEnvAlloc(
                 } else |_| {}
                 return err;
             },
+            error.OverlayPageSizeMismatch => {
+                std.debug.print("qpk: OverlayPageSizeMismatch (overlay page_size disagrees with probed host page size)\n", .{});
+                return err;
+            },
+            error.OverlayCapacityElevation => {
+                std.debug.print("qpk: OverlayCapacityElevation (overlay cannot widen or fabricate probed memory capacities)\n", .{});
+                return err;
+            },
             else => return err,
         }
     };
@@ -865,7 +873,7 @@ test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfil
                     .driver_version => hp.driver_version != null,
                     .runtime_abi => hp.runtime_abi != null,
                     .os_version => hp.os_version != null,
-                    .slc_exclusive_bytes => null,
+                    .slc_exclusive_bytes, .page_size, .total_memory_bytes, .max_buffer_bytes, .recommended_working_set_bytes => null,
                 };
                 if (qpk_present) |qp| {
                     try std.testing.expectEqual(qd_present, qp);
@@ -885,7 +893,7 @@ test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfil
                     .cpu_cores => mp.cpu_cores != null,
                     .shared_mem_kb => mp.shared_mem_kb != null,
                     .unified_memory => mp.unified_memory != null,
-                    .name, .memory_bandwidth_gbs, .slc_exclusive_bytes, .max_threads_per_group, .os_version => null,
+                    .name, .memory_bandwidth_gbs, .slc_exclusive_bytes, .max_threads_per_group, .os_version, .page_size, .total_memory_bytes, .max_buffer_bytes, .recommended_working_set_bytes => null,
                 };
                 if (dm_present) |dp_m| {
                     try std.testing.expectEqual(qd_present, dp_m);
@@ -907,6 +915,11 @@ test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfil
                 "schema_version: 1\n" ++ fname ++ ": \"\"\n",
                 "schema_version: 1\n" ++ fname ++ ": unknown\n",
                 "schema_version: 1\n" ++ fname ++ ": UNKNOWN\n",
+            }
+        else if (f == .page_size)
+            &.{
+                "schema_version: 1\n" ++ fname ++ ": 4096\n",
+                "schema_version: 1\n" ++ fname ++ ": 0\n",
             }
         else if (FT == u32 or FT == u64)
             &.{

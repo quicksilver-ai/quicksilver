@@ -3519,6 +3519,11 @@ pub fn build(b: *std.Build) void {
     else
         lib_builder.buildShared(b, "quicksilver_mlx_audit_obj", mlx_cabi_audit_mod, target, optimize, true);
 
+    const ext_h_tc = b.addTranslateC(.{
+        .root_source_file = b.path("include/quicksilver_ext.h"),
+        .target = target,
+        .optimize = optimize,
+    });
     const ext_cabi_audit_tool_mod = b.createModule(.{
         .root_source_file = b.path("src/mlx_compat/cabi_audit_tool.zig"),
         .target = target,
@@ -3527,12 +3532,20 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "c_abi", .module = ext_cabi_audit_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quicksilver_ext_c", .module = ext_h_tc.createModule() },
         },
     });
     const ext_cabi_audit_exe = b.addExecutable(.{
         .name = "ext-cabi-audit",
         .root_module = ext_cabi_audit_tool_mod,
     });
+    const ext_cabi_audit_unit_tests = b.addTest(.{
+        .name = "ext-cabi-audit-test",
+        .root_module = ext_cabi_audit_tool_mod,
+    });
+    const run_ext_cabi_audit_unit_tests = b.addRunArtifact(ext_cabi_audit_unit_tests);
+    test_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     const run_ext_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
     run_ext_cabi_audit.addFileArg(ext_audit_lib_path);
     run_ext_cabi_audit.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
@@ -3554,6 +3567,7 @@ pub fn build(b: *std.Build) void {
     run_mlx_cabi_audit.addArg("--mlx-abi");
     test_step.dependOn(&run_mlx_cabi_audit.step);
     const cabi_audit_step = b.step("cabi-audit", "Audit libquicksilver (default and -Dexport-mlx-abi=true) exported symbols");
+    cabi_audit_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     cabi_audit_step.dependOn(&run_ext_cabi_audit.step);
     cabi_audit_step.dependOn(&run_mlx_cabi_audit.step);
 
@@ -3613,6 +3627,63 @@ pub fn build(b: *std.Build) void {
     run_mlx_cabi_audit_neg.expectStdErrMatch("UnexpectedArtifactSymbol");
     test_step.dependOn(&run_mlx_cabi_audit_neg.step);
     cabi_audit_step.dependOn(&run_mlx_cabi_audit_neg.step);
+
+    // Header parity negative fixtures (#337): stale `qs_mlx_*` prototype and missing `qs_mlx_*`
+    // prototype in `quicksilver_ext.h` must each make `ext-cabi-audit` exit 1.
+    const ext_hdr_neg_wf = b.addWriteFiles();
+    const stale_qs_mlx_h = ext_hdr_neg_wf.add(
+        "quicksilver_ext_stale.h",
+        "int qs_ext_init_backend(int backend_kind);\nvoid qs_mlx_stale_prototype(void);\n",
+    );
+    const run_ext_hdr_stale_neg = b.addRunArtifact(ext_cabi_audit_exe);
+    run_ext_hdr_stale_neg.addFileArg(ext_audit_lib_path);
+    run_ext_hdr_stale_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
+    run_ext_hdr_stale_neg.addFileArg(b.path("include/quicksilver.h"));
+    run_ext_hdr_stale_neg.addFileArg(stale_qs_mlx_h);
+    run_ext_hdr_stale_neg.addFileArg(b.path("include/quicksilver_backend.h"));
+    run_ext_hdr_stale_neg.addDirectoryArg(b.path("src/ext"));
+    run_ext_hdr_stale_neg.expectExitCode(1);
+    run_ext_hdr_stale_neg.expectStdErrMatch("UnexpectedHeaderExport");
+    test_step.dependOn(&run_ext_hdr_stale_neg.step);
+    cabi_audit_step.dependOn(&run_ext_hdr_stale_neg.step);
+
+    const missing_qs_mlx_h = ext_hdr_neg_wf.add(
+        "quicksilver_ext_missing.h",
+        \\int qs_ext_init_backend(int backend_kind);
+        \\int qs_ext_shutdown(void);
+        \\const char* qs_ext_last_error(void);
+        \\int qs_ext_set_math_order(int math_order);
+        \\int qs_ext_get_math_order(void);
+        \\size_t qs_mlx_prewarm_pool(size_t budget_bytes);
+        \\uint32_t qs_mlx_set_stream_cb_dispatches(uint32_t max_dispatches);
+        \\int qs_mlx_fast_metal_kernel_set_write_mask(void* kernel_ctx, uint32_t write_in_mask);
+        \\void* qs_ext_arena_create(size_t capacity_bytes);
+        \\void qs_ext_arena_destroy(void* arena);
+        \\void qs_ext_arena_reset(void* arena);
+        \\size_t qs_ext_arena_used(void* arena);
+        \\size_t qs_ext_arena_high_water(void* arena);
+        \\void* qs_ext_graph_create(void);
+        \\void qs_ext_graph_destroy(void* graph);
+        \\size_t qs_ext_graph_cmd_count(void* graph);
+        \\int qs_ext_register_op(const void* desc);
+        \\int qs_ext_freeze(void);
+        \\int qs_ext_has_op(const char* name);
+        \\int qs_ext_invoke_op(const char* name, void* ctx);
+        \\int qs_ext_list_ops(char* out_buf, size_t buf_cap, size_t* out_count, size_t* out_required_bytes);
+        \\int qs_ext_op_count(size_t* out_count);
+        \\
+    );
+    const run_ext_hdr_missing_neg = b.addRunArtifact(ext_cabi_audit_exe);
+    run_ext_hdr_missing_neg.addFileArg(ext_audit_lib_path);
+    run_ext_hdr_missing_neg.addFileArg(b.path("src/mlx_compat/c_abi.zig"));
+    run_ext_hdr_missing_neg.addFileArg(b.path("include/quicksilver.h"));
+    run_ext_hdr_missing_neg.addFileArg(missing_qs_mlx_h);
+    run_ext_hdr_missing_neg.addFileArg(b.path("include/quicksilver_backend.h"));
+    run_ext_hdr_missing_neg.addDirectoryArg(b.path("src/ext"));
+    run_ext_hdr_missing_neg.expectExitCode(1);
+    run_ext_hdr_missing_neg.expectStdErrMatch("MissingHeaderExport");
+    test_step.dependOn(&run_ext_hdr_missing_neg.step);
+    cabi_audit_step.dependOn(&run_ext_hdr_missing_neg.step);
 
     // macOS deployment-target minos check (#863): proves `buildExportControlledSharedLib` honours
     // `-Dtarget=aarch64-macos.15.0` (required by `scripts/package-qpk.sh` / `test-package-qpk.sh`)

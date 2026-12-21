@@ -71,15 +71,8 @@ pub const SealError = ValidateError || error{
 
 // ── Memory Rounding Rule ─────────────────────────────────────────────────────
 
-/// Single-source rounding rule for `memory_gb`: detected bytes converted to nearest GiB
-/// (round half-up: `(bytes + 512 MiB) / 1 GiB`), clamped to `u32`. Returns `0` for `0` bytes.
-pub fn bytesToMemoryGb(bytes: u64) u32 {
-    if (bytes == 0) return 0;
-    const half_gib: u64 = 512 * 1024 * 1024;
-    const one_gib: u64 = 1024 * 1024 * 1024;
-    const gib = (bytes +| half_gib) / one_gib;
-    return @intCast(@min(gib, std.math.maxInt(u32)));
-}
+/// Single-source rounding rule for `memory_gb` (re-exported from `profile.bytesToMemoryGb`).
+pub const bytesToMemoryGb = profile.bytesToMemoryGb;
 
 // ── Scalar Validation & Comparison Helpers ───────────────────────────────────
 

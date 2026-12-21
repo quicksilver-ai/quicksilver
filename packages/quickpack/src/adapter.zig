@@ -6,7 +6,7 @@
 //!
 //! 3-Tier Adaptation Pipeline (`detectAndSynthesize`):
 //! - Tier 1: Native `quickpack.yaml` inside the package (when no forced overlay is provided) -> `.native_quickpack`
-//! - Tier 2: Explicit `AdapterOverlay` (inline `adapter:` YAML map in `quickpack.yaml` or external recipe YAML)
+//! - Tier 2: Explicit `AdapterOverlay` (inline `adapter:` YAML map in `quickpack.yaml` or external adapter overlay YAML)
 //! - Tier 3: Zero-config auto-detection (`Cargo.toml`, `CMakeLists.txt`, `build.zig`/`build.zig.zon`,
 //!           `Makefile`, HF `config.json` + weights/tokenizer, or `.raw_asset` fallback)
 
@@ -356,7 +356,7 @@ fn parseExtraDepFromMap(a: Allocator, dep_name: []const u8, dmap: *const qsyaml.
     return ed;
 }
 
-// ── AdapterOverlay (Inline YAML Map or External Recipe File) ─────────────────
+// ── AdapterOverlay (Inline YAML Map or External Overlay File) ────────────────
 
 pub const AdapterOverlay = struct {
     kind: ?[]u8 = null,
@@ -612,17 +612,17 @@ pub const AdapterOverlay = struct {
         }
     }
 
-    /// Loads a content-derived adapter file (`adapter: <path>` in `quickpack.yaml`)
+    /// Loads a content-derived adapter overlay file (`adapter: <path>` in `quickpack.yaml`)
     /// through `patchsrc` using `.field` semantics.
-    pub fn loadRecipeFile(a: Allocator, io: std.Io, recipe_path: []const u8) !AdapterOverlay {
+    pub fn loadOverlayFile(a: Allocator, io: std.Io, overlay_path: []const u8) !AdapterOverlay {
         _ = io;
-        var src = patchsrc.readWithMax(a, fsopen.CWD, recipe_path, adapter_max_bytes) catch |err| switch (err) {
+        var src = patchsrc.readWithMax(a, fsopen.CWD, overlay_path, adapter_max_bytes) catch |err| switch (err) {
             patchsrc.Error.OutOfMemory => return error.OutOfMemory,
             patchsrc.Error.PathEscape => return error.PathEscape,
             else => return error.InvalidAdapter,
         };
         defer src.deinit(a);
-        return parseFromYamlAt(a, src.bytes, recipe_path);
+        return parseFromYamlAt(a, src.bytes, overlay_path);
     }
 
     /// Loads an operator-typed `--overlay <path>` CLI argument via `.typed`
@@ -1415,11 +1415,11 @@ test "loadTypedOverlayFile allows /abs, ../, and symlinks while enforcing .field
         try std.testing.expectEqualStrings("shims/good.c", ov.shim.?);
     }
 
-    // 2. Content-derived `loadRecipeFile` (`.field`) STILL refuses `/abs`, `..`, and symlinks.
-    try std.testing.expectError(error.InvalidAdapter, AdapterOverlay.loadRecipeFile(a, io, abs_ok));
-    try std.testing.expectError(error.InvalidAdapter, AdapterOverlay.loadRecipeFile(a, io, dotdot_ok));
-    try std.testing.expectError(error.PathEscape, AdapterOverlay.loadRecipeFile(a, io, leaf_sym_ok));
-    try std.testing.expectError(error.PathEscape, AdapterOverlay.loadRecipeFile(a, io, dir_sym_ok));
+    // 2. Content-derived `loadOverlayFile` (`.field`) STILL refuses `/abs`, `..`, and symlinks.
+    try std.testing.expectError(error.InvalidAdapter, AdapterOverlay.loadOverlayFile(a, io, abs_ok));
+    try std.testing.expectError(error.InvalidAdapter, AdapterOverlay.loadOverlayFile(a, io, dotdot_ok));
+    try std.testing.expectError(error.PathEscape, AdapterOverlay.loadOverlayFile(a, io, leaf_sym_ok));
+    try std.testing.expectError(error.PathEscape, AdapterOverlay.loadOverlayFile(a, io, dir_sym_ok));
 
     // 3. Content-derived `shim:` lexical traversal (`..`) is still refused at parse time,
     //    while unread symlinks at `shim:` inside the overlay directory do not falsely refuse

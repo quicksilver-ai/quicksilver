@@ -3505,6 +3505,8 @@ test "#415 (Test 1): round-trip presence over every field in Provenance" {
             defer p.deinit(a);
             if (FT == []const u8) {
                 try p.setField(a, f, "real-value", .declared);
+            } else if (f == .page_size) {
+                try p.setField(a, f, 4096, .declared);
             } else if (FT == u32 or FT == u64) {
                 try p.setField(a, f, 42, .declared);
             } else if (FT == qd.Vendor) {
@@ -3816,7 +3818,7 @@ test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-
         .pci_slot = "0000:03:00.0",
         .pci_vendor = 0x1002,
         .pci_device = 0x7550,
-        .vram_gb = 16,
+        .vram_bytes = 16 * 1024 * 1024 * 1024,
         .kfd = .{
             .gfx_target_version = 120001,
             .simd_count = 128,
@@ -3832,7 +3834,7 @@ test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-
         .pci_slot = "0000:00:02.0",
         .pci_vendor = 0x1234, // unbacked virtual/simpledrm device
         .pci_device = 0x1111,
-        .vram_gb = 0,
+        .vram_bytes = 0,
     };
     {
         var host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "", .x86_64, &.{ simpledrm_card, gfx12_card });
@@ -3853,13 +3855,13 @@ test "#826 S1: multi-device probe, simpledrm exclusion, RTX 3090 catalog, and 2-
         try std.testing.expectEqual(qd.SelectionRule.single_device, res.rule);
     }
 
-    // 3. RTX 3090 catalog entry: gpu_family=sm86, chip="NVIDIA GeForce RTX 3090", matches recipes/rtx-3090.yaml.
+    // 3. RTX 3090 catalog entry: gpu_family=sm86, chip="NVIDIA GeForce RTX 3090", matches recipes/cuda/sm86-rtx-3090.yaml.
     const rtx3090_card: qd.probe.LinuxDrmCard = .{
         .card_index = 0,
         .pci_slot = "0000:01:00.0",
         .pci_vendor = 0x10de,
         .pci_device = 0x2204,
-        .vram_gb = 24,
+        .vram_bytes = 24 * 1024 * 1024 * 1024,
     };
     {
         var host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "570.124", .x86_64, &.{rtx3090_card});
@@ -4060,13 +4062,13 @@ test "#826 S1: step-1 refusal, 0-GPU cpu choice, provided validation, and saved 
     defer a.free(proj_link);
     try tmp.dir.symLink(io, "proj", "proj-link", .{ .is_directory = true });
 
-    const rtx_card: qd.probe.LinuxDrmCard = .{ .card_index = 0, .pci_slot = "0000:01:00.0", .pci_vendor = 0x10de, .pci_device = 0x2204, .vram_gb = 24 };
+    const rtx_card: qd.probe.LinuxDrmCard = .{ .card_index = 0, .pci_slot = "0000:01:00.0", .pci_vendor = 0x10de, .pci_device = 0x2204, .vram_bytes = 24 * 1024 * 1024 * 1024 };
     const amd_card: qd.probe.LinuxDrmCard = .{
         .card_index = 1,
         .pci_slot = "0000:03:00.0",
         .pci_vendor = 0x1002,
         .pci_device = 0x7550,
-        .vram_gb = 16,
+        .vram_bytes = 16 * 1024 * 1024 * 1024,
         .kfd = .{ .gfx_target_version = 120001, .simd_count = 128, .simd_per_cu = 2, .drm_render_minor = 128 },
     };
     var dual_host = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "570", .x86_64, &.{ rtx_card, amd_card });
@@ -4993,7 +4995,7 @@ test "quickdevice (#962): probe builders checkAllAllocationFailures have no leak
                 .pci_slot = "0000:01:00.0",
                 .pci_vendor = 0x10de,
                 .pci_device = 0x2900,
-                .vram_gb = 192,
+                .vram_bytes = 192 * 1024 * 1024 * 1024,
             },
         };
         const cpu_info: qd.probe.CpuInfoParsed = .{
@@ -5144,7 +5146,7 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
     const io = std.testing.io;
 
     // 1. F1: macOS probe fills gpu_cores from live QdObservation (.host origin), matching shipped
-    //    `recipes/m5-ultra-512.yaml` target requirements against a probe-shaped profile (not a declared fixture).
+    //    `recipes/metal/apple10-m5-ultra-512.yaml` target requirements against a probe-shaped profile (not a declared fixture).
     {
         var ultra_obs: qd.probe.QdObservation = .{
             .registry_id = 0x100000512,
@@ -5315,8 +5317,8 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         // BackendChoiceNeeded (2 GPU devices) keeps the "Specify --endpoint" line.
         const cpu: qd.probe.CpuInfoParsed = .{ .model_name = "AMD EPYC", .cpu_cores = 16 };
         const cards = [_]qd.probe.LinuxDrmCard{
-            .{ .card_index = 0, .pci_vendor = 0x10de, .pci_device = 0x2204, .vram_gb = 24, .pci_slot = "0000:01:00.0" },
-            .{ .card_index = 1, .pci_vendor = 0x1002, .pci_device = 0x7550, .vram_gb = 16, .pci_slot = "0000:02:00.0" },
+            .{ .card_index = 0, .pci_vendor = 0x10de, .pci_device = 0x2204, .vram_bytes = 24 * 1024 * 1024 * 1024, .pci_slot = "0000:01:00.0" },
+            .{ .card_index = 1, .pci_vendor = 0x1002, .pci_device = 0x7550, .vram_bytes = 16 * 1024 * 1024 * 1024, .pci_slot = "0000:02:00.0" },
         };
         var multi = try qd.probe.buildLinuxHostProbe(a, cpu, "6.12", "", .x86_64, &cards);
         defer multi.deinit(a);
@@ -5364,4 +5366,466 @@ test "#826 S1c: macOS probe gpu_cores matches shipped m5-ultra-512 target, C ABI
         defer a.free(abs_u);
         try std.testing.expectEqualStrings("/tmp/h/.quickdevice/device.yaml", abs_u);
     }
+}
+
+test "#306 slice A (P55/M32): discrete Metal vram_gb derives from total memory, never working set" {
+    const a = std.testing.allocator;
+    var p: qd.DeviceProfile = .{ .source = .host };
+    defer p.deinit(a);
+
+    var obs: qd.probe.QdObservation = .{
+        .memory_size_bytes = 64 * 1024 * 1024 * 1024,
+        .recommended_working_set_size = 48 * 1024 * 1024 * 1024,
+        .max_buffer_length = 32 * 1024 * 1024 * 1024,
+        .has_unified_memory = 0,
+        .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+    };
+    obs.setName("Discrete Metal GPU");
+    try qd.probe.applyMetalProbe(a, &p, obs);
+
+    // P55/M32: vram_gb must be derived from total addressable memory (64 GiB),
+    // never from recommended_working_set_size (48 GiB).
+    try std.testing.expectEqual(@as(u32, 64), p.vram_gb);
+    try std.testing.expectEqual(qd.Origin.derived, p.getOrigin(.vram_gb));
+    try std.testing.expectEqual(@as(u64, 64 * 1024 * 1024 * 1024), p.total_memory_bytes);
+    try std.testing.expectEqual(qd.Origin.host, p.getOrigin(.total_memory_bytes));
+    try std.testing.expectEqual(@as(u64, 48 * 1024 * 1024 * 1024), p.recommended_working_set_bytes);
+    try std.testing.expectEqual(qd.Origin.metal, p.getOrigin(.recommended_working_set_bytes));
+    try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024 * 1024), p.max_buffer_bytes);
+    try std.testing.expectEqual(qd.Origin.metal, p.getOrigin(.max_buffer_bytes));
+    try std.testing.expect(!p.standalone);
+    try p.checkPresence();
+}
+
+test "#306 slice A: macOS + Linux (KFD APU vs discrete DRM) single-source page & memory facts" {
+    const a = std.testing.allocator;
+    const gib: u64 = 1024 * 1024 * 1024;
+
+    // Single-owner page-size validation and derivedWorkingSet (7/8 of total).
+    try std.testing.expect(qd.isValidPageSize(4096));
+    try std.testing.expect(qd.isValidPageSize(16384));
+    try std.testing.expect(qd.isValidPageSize(65536));
+    try std.testing.expect(!qd.isValidPageSize(0));
+    try std.testing.expect(!qd.isValidPageSize(2048));
+    try std.testing.expect(!qd.isValidPageSize(12288));
+    try std.testing.expect(!qd.isValidPageSize(131072));
+    try std.testing.expect(qd.isValidPageSize(qd.hostPageSize()));
+    try std.testing.expectEqual(@as(u64, 0), qd.derivedWorkingSet(0));
+    try std.testing.expectEqual(@as(u64, 14 * gib), qd.derivedWorkingSet(16 * gib));
+    try std.testing.expectEqual(@as(u64, 112 * gib), qd.derivedWorkingSet(128 * gib));
+
+    // macOS unified probe stamps page_size, total_memory_bytes, max_buffer_bytes, recommended_working_set_bytes.
+    var mac_obs: qd.probe.QdObservation = .{
+        .registry_id = 0x100000123,
+        .memory_size_bytes = 128 * gib,
+        .max_buffer_length = 96 * gib,
+        .recommended_working_set_size = 104 * gib,
+        .has_unified_memory = 1,
+        .supports_apple10 = 1,
+        .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+        .os_at_least_macos_26 = 1,
+        .os_at_least_macos_26_2 = 1,
+    };
+    mac_obs.setName("Apple M5 Max");
+    mac_obs.setArchName("applegpu_g17s");
+    var mac_host = try qd.probe.buildMacOsHostProbe(a, "Apple M5 Max", 16, 128 * gib, "26.2", .arm64, &.{mac_obs});
+    defer mac_host.deinit(a);
+    try std.testing.expectEqual(qd.hostPageSize(), mac_host.host_profile.page_size);
+    try std.testing.expectEqual(qd.Origin.host, mac_host.host_profile.getOrigin(.page_size));
+    try std.testing.expectEqual(@as(u64, 128 * gib), mac_host.host_profile.total_memory_bytes);
+    try std.testing.expectEqual(qd.Origin.host, mac_host.host_profile.getOrigin(.total_memory_bytes));
+    try std.testing.expectEqual(@as(u32, 128), mac_host.host_profile.vram_gb);
+    try std.testing.expectEqual(qd.Origin.derived, mac_host.host_profile.getOrigin(.vram_gb));
+    try std.testing.expectEqual(@as(u64, 96 * gib), mac_host.host_profile.max_buffer_bytes);
+    try std.testing.expectEqual(qd.Origin.metal, mac_host.host_profile.getOrigin(.max_buffer_bytes));
+    try std.testing.expectEqual(@as(u64, 104 * gib), mac_host.host_profile.recommended_working_set_bytes);
+    try std.testing.expectEqual(qd.Origin.metal, mac_host.host_profile.getOrigin(.recommended_working_set_bytes));
+    try std.testing.expect(!mac_host.host_profile.standalone);
+
+    // Linux KFD APU uses /proc/meminfo MemTotal (128 GiB), NOT the 512 MiB UMA carveout in DRM.
+    const kfd_apu_props = qd.probe.parseKfdProperties(
+        \\drm_render_minor 128
+        \\gfx_target_version 110501
+        \\cpu_cores_count 16
+        \\simd_count 160
+        \\simd_per_cu 4
+        \\lds_size_in_kb 64
+        \\
+    );
+    try std.testing.expect(kfd_apu_props.isApu());
+    const mem_bytes = qd.parseProcMeminfoBytes("MemTotal:       134217728 kB\nMemFree:        100000000 kB\n");
+    try std.testing.expectEqual(@as(u64, 128 * gib), mem_bytes);
+    var apu_host = try qd.buildLinuxHostProbeWithMem(
+        a,
+        .{ .cpu_cores = 16, .model_name = "AMD Ryzen AI Max" },
+        "6.14.0",
+        "",
+        .x86_64,
+        mem_bytes,
+        &.{.{
+            .card_index = 0,
+            .pci_slot = "0000:c4:00.0",
+            .pci_vendor = 0x1002,
+            .pci_device = 0x1586,
+            .vram_bytes = 512 * 1024 * 1024, // 512 MiB BIOS carveout must be ignored for APU
+            .kfd = kfd_apu_props,
+        }},
+    );
+    defer apu_host.deinit(a);
+    try std.testing.expectEqual(qd.hostPageSize(), apu_host.host_profile.page_size);
+    try std.testing.expect(apu_host.host_profile.unified_memory);
+    try std.testing.expectEqual(@as(u64, 128 * gib), apu_host.host_profile.total_memory_bytes);
+    try std.testing.expectEqual(@as(u32, 128), apu_host.host_profile.vram_gb);
+    try std.testing.expectEqual(@as(u64, 128 * gib), apu_host.host_profile.max_buffer_bytes);
+    try std.testing.expectEqual(qd.Origin.derived, apu_host.host_profile.getOrigin(.max_buffer_bytes));
+    try std.testing.expectEqual(@as(u64, 112 * gib), apu_host.host_profile.recommended_working_set_bytes);
+    try std.testing.expectEqual(qd.Origin.derived, apu_host.host_profile.getOrigin(.recommended_working_set_bytes));
+    try std.testing.expect(!apu_host.host_profile.standalone);
+
+    // Linux discrete AMD DRM uses DRM mem_info_vram_total (16 GiB), NOT host MemTotal (64 GiB).
+    const kfd_disc_props = qd.probe.parseKfdProperties(
+        \\drm_render_minor 128
+        \\gfx_target_version 120001
+        \\cpu_cores_count 0
+        \\simd_count 256
+        \\simd_per_cu 4
+        \\lds_size_in_kb 64
+        \\
+    );
+    try std.testing.expect(!kfd_disc_props.isApu());
+    var disc_host = try qd.buildLinuxHostProbeWithMem(
+        a,
+        .{ .cpu_cores = 16, .model_name = "AMD Ryzen 9" },
+        "6.14.0",
+        "",
+        .x86_64,
+        64 * gib,
+        &.{.{
+            .card_index = 0,
+            .pci_slot = "0000:01:00.0",
+            .pci_vendor = 0x1002,
+            .pci_device = 0x7550,
+            .vram_bytes = 16 * gib,
+            .kfd = kfd_disc_props,
+        }},
+    );
+    defer disc_host.deinit(a);
+    try std.testing.expect(!disc_host.host_profile.unified_memory);
+    try std.testing.expectEqual(@as(u64, 16 * gib), disc_host.host_profile.total_memory_bytes);
+    try std.testing.expectEqual(@as(u32, 16), disc_host.host_profile.vram_gb);
+    try std.testing.expectEqual(@as(u64, 16 * gib), disc_host.host_profile.max_buffer_bytes);
+    try std.testing.expectEqual(@as(u64, 14 * gib), disc_host.host_profile.recommended_working_set_bytes);
+
+    // Unknown capacity facts stay `.missing` (never filled from catalog), and a KFD APU whose
+    // /proc/meminfo MemTotal is 0 leaves vram_gb missing instead of falling back to the 512 MiB
+    // DRM UMA carveout.
+    var unknown_cap = try qd.buildLinuxHostProbeWithMem(
+        a,
+        .{ .cpu_cores = 8, .model_name = "CPU" },
+        "6.14.0",
+        "",
+        .x86_64,
+        0,
+        &.{.{
+            .card_index = 0,
+            .pci_slot = "0000:01:00.0",
+            .pci_vendor = 0x1002,
+            .pci_device = 0x7550,
+            .vram_bytes = 0,
+            .kfd = kfd_disc_props,
+        }},
+    );
+    defer unknown_cap.deinit(a);
+    try std.testing.expect(!unknown_cap.host_profile.present(.total_memory_bytes));
+    try std.testing.expect(!unknown_cap.host_profile.present(.vram_gb));
+    try std.testing.expect(!unknown_cap.host_profile.present(.max_buffer_bytes));
+    try std.testing.expect(!unknown_cap.host_profile.present(.recommended_working_set_bytes));
+
+    var apu_no_meminfo = try qd.buildLinuxHostProbeWithMem(
+        a,
+        .{ .cpu_cores = 16, .model_name = "AMD Ryzen AI Max" },
+        "6.14.0",
+        "",
+        .x86_64,
+        0,
+        &.{.{
+            .card_index = 0,
+            .pci_slot = "0000:c4:00.0",
+            .pci_vendor = 0x1002,
+            .pci_device = 0x1586,
+            .vram_bytes = 512 * 1024 * 1024,
+            .kfd = kfd_apu_props,
+        }},
+    );
+    defer apu_no_meminfo.deinit(a);
+    try std.testing.expect(!apu_no_meminfo.host_profile.present(.total_memory_bytes));
+    try std.testing.expect(!apu_no_meminfo.host_profile.present(.vram_gb));
+    try std.testing.expectEqual(@as(u32, 0), apu_no_meminfo.host_profile.vram_gb);
+    try std.testing.expect(!apu_no_meminfo.host_profile.present(.max_buffer_bytes));
+    try std.testing.expect(!apu_no_meminfo.host_profile.present(.recommended_working_set_bytes));
+}
+
+test "#306 slice A: overlay rules (page_size never overridden, narrow-only capacities keep probe origin + narrowed_by, standalone flag)" {
+    const a = std.testing.allocator;
+    const gib: u64 = 1024 * 1024 * 1024;
+
+    var probed: qd.DeviceProfile = .{ .source = .host };
+    defer probed.deinit(a);
+    try probed.setField(a, .vendor, .apple, .host);
+    try probed.setField(a, .os, .macos, .host);
+    try probed.setField(a, .arch, .arm64, .host);
+    try probed.setField(a, .page_size, 16384, .host);
+    try probed.setField(a, .total_memory_bytes, 128 * gib, .host);
+    try probed.setField(a, .vram_gb, 128, .derived);
+    try probed.setField(a, .max_buffer_bytes, 64 * gib, .metal);
+    try probed.setField(a, .recommended_working_set_bytes, 96 * gib, .metal);
+    try probed.addEndpointWithOrigin(a, "metal", .metal);
+
+    // 1. Differing page_size fails on user/env/explicit/declared overlays; invalid page_size fails at parse.
+    for ([_]qd.Origin{ .user, .environment, .explicit, .declared }) |orig| {
+        var ov_bad_ps = try qd.parseOverlayYaml(a, "page_size: 4096\n");
+        defer ov_bad_ps.deinit(a);
+        try std.testing.expectError(error.OverlayPageSizeMismatch, qd.yaml.mergeFrom(a, &probed, &ov_bad_ps, orig));
+    }
+    try std.testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "page_size: 2048\n"));
+    try std.testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "page_size: 12288\n"));
+    try std.testing.expectError(error.InvalidValue, qd.parseOverlayYaml(a, "page_size: 131072\n"));
+    {
+        var ov_proj_ps = try qd.parseOverlayYaml(a, "page_size: 4096\n");
+        defer ov_proj_ps.deinit(a);
+        try std.testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &probed, &ov_proj_ps, .project));
+    }
+    // Equal page_size is a no-op keeping `.host` origin.
+    {
+        var ov_same_ps = try qd.parseOverlayYaml(a, "page_size: 16384\n");
+        defer ov_same_ps.deinit(a);
+        var m = try qd.yaml.mergeFrom(a, &probed, &ov_same_ps, .user);
+        defer m.deinit(a);
+        try std.testing.expectEqual(@as(u64, 16384), m.page_size);
+        try std.testing.expectEqual(qd.Origin.host, m.getOrigin(.page_size));
+    }
+
+    // 2. total_memory_bytes can never be changed (higher or lower) by overlay, and vram_gb on
+    //    a non-standalone base with total_memory_bytes must match bytesToMemoryGb(total).
+    {
+        var ov_hi = try qd.parseOverlayYaml(a, "total_memory_bytes: 274877906944\n");
+        defer ov_hi.deinit(a);
+        try std.testing.expectError(error.OverlayCapacityElevation, qd.yaml.mergeFrom(a, &probed, &ov_hi, .user));
+        var ov_lo = try qd.parseOverlayYaml(a, "total_memory_bytes: 68719476736\n");
+        defer ov_lo.deinit(a);
+        try std.testing.expectError(error.OverlayCapacityElevation, qd.yaml.mergeFrom(a, &probed, &ov_lo, .user));
+
+        var ov_vram_hi = try qd.parseOverlayYaml(a, "vram_gb: 512\n");
+        defer ov_vram_hi.deinit(a);
+        try std.testing.expectError(error.OverlayCapacityElevation, qd.yaml.mergeFrom(a, &probed, &ov_vram_hi, .user));
+        var ov_vram_lo = try qd.parseOverlayYaml(a, "vram_gb: 64\n");
+        defer ov_vram_lo.deinit(a);
+        try std.testing.expectError(error.OverlayCapacityElevation, qd.yaml.mergeFrom(a, &probed, &ov_vram_lo, .environment));
+
+        var ov_vram_eq = try qd.parseOverlayYaml(a, "vram_gb: 128\n");
+        defer ov_vram_eq.deinit(a);
+        var m_vram = try qd.yaml.mergeFrom(a, &probed, &ov_vram_eq, .user);
+        defer m_vram.deinit(a);
+        try std.testing.expectEqual(@as(u32, 128), m_vram.vram_gb);
+        try std.testing.expectEqual(qd.Origin.derived, m_vram.getOrigin(.vram_gb));
+    }
+
+    // 3. Narrowing max_buffer_bytes & recommended_working_set_bytes keeps probe origin and records `narrowed_by` (R1).
+    {
+        var ov_user = try qd.parseOverlayYaml(a,
+            \\max_buffer_bytes: 34359738368
+            \\recommended_working_set_bytes: 68719476736
+            \\
+        );
+        defer ov_user.deinit(a);
+        var after_user = try qd.yaml.mergeFrom(a, &probed, &ov_user, .user);
+        defer after_user.deinit(a);
+        try std.testing.expectEqual(@as(u64, 32 * gib), after_user.max_buffer_bytes);
+        try std.testing.expectEqual(qd.Origin.metal, after_user.getOrigin(.max_buffer_bytes));
+        try std.testing.expectEqual(qd.Origin.user, after_user.narrowed_by.max_buffer_bytes);
+        try std.testing.expectEqual(@as(u64, 64 * gib), after_user.recommended_working_set_bytes);
+        try std.testing.expectEqual(qd.Origin.metal, after_user.getOrigin(.recommended_working_set_bytes));
+        try std.testing.expectEqual(qd.Origin.user, after_user.narrowed_by.recommended_working_set_bytes);
+        try std.testing.expect(!after_user.standalone);
+        try after_user.checkPresence();
+
+        // Project overlay may further narrow (32G -> 16G), never widen back to 48G.
+        var ov_proj_narrow = try qd.parseOverlayYaml(a, "max_buffer_bytes: 17179869184\n");
+        defer ov_proj_narrow.deinit(a);
+        var after_proj = try qd.yaml.mergeFrom(a, &after_user, &ov_proj_narrow, .project);
+        defer after_proj.deinit(a);
+        try std.testing.expectEqual(@as(u64, 16 * gib), after_proj.max_buffer_bytes);
+        try std.testing.expectEqual(qd.Origin.metal, after_proj.getOrigin(.max_buffer_bytes));
+        try std.testing.expectEqual(qd.Origin.project, after_proj.narrowed_by.max_buffer_bytes);
+
+        var ov_proj_widen = try qd.parseOverlayYaml(a, "max_buffer_bytes: 51539607552\n");
+        defer ov_proj_widen.deinit(a);
+        try std.testing.expectError(error.UntrustedOverlayElevation, qd.yaml.mergeFrom(a, &after_user, &ov_proj_widen, .project));
+    }
+
+    // 4. Widening on operator overlay refuses with OverlayCapacityElevation.
+    {
+        var ov_widen_mb = try qd.parseOverlayYaml(a, "max_buffer_bytes: 137438953472\n");
+        defer ov_widen_mb.deinit(a);
+        try std.testing.expectError(error.OverlayCapacityElevation, qd.yaml.mergeFrom(a, &probed, &ov_widen_mb, .user));
+        var ov_widen_ws = try qd.parseOverlayYaml(a, "recommended_working_set_bytes: 137438953472\n");
+        defer ov_widen_ws.deinit(a);
+        try std.testing.expectError(error.OverlayCapacityElevation, qd.yaml.mergeFrom(a, &probed, &ov_widen_ws, .environment));
+    }
+
+    // 5. Overlay cannot fill missing capacity facts on a probed profile.
+    {
+        var partial: qd.DeviceProfile = .{ .source = .host };
+        defer partial.deinit(a);
+        try partial.setField(a, .vendor, .apple, .host);
+        try partial.setField(a, .os, .macos, .host);
+
+        var ov_ps = try qd.parseOverlayYaml(a, "page_size: 16384\n");
+        defer ov_ps.deinit(a);
+        try std.testing.expectError(error.OverlayCapacityElevation, qd.yaml.mergeFrom(a, &partial, &ov_ps, .user));
+
+        var ov_tm = try qd.parseOverlayYaml(a, "total_memory_bytes: 68719476736\n");
+        defer ov_tm.deinit(a);
+        try std.testing.expectError(error.OverlayCapacityElevation, qd.yaml.mergeFrom(a, &partial, &ov_tm, .user));
+
+        var ov_mb = try qd.parseOverlayYaml(a, "max_buffer_bytes: 34359738368\n");
+        defer ov_mb.deinit(a);
+        try std.testing.expectError(error.OverlayCapacityElevation, qd.yaml.mergeFrom(a, &partial, &ov_mb, .user));
+
+        var ov_ws = try qd.parseOverlayYaml(a, "recommended_working_set_bytes: 34359738368\n");
+        defer ov_ws.deinit(a);
+        try std.testing.expectError(error.OverlayCapacityElevation, qd.yaml.mergeFrom(a, &partial, &ov_ws, .user));
+    }
+
+    // 6. Standalone declared profiles are marked `standalone = true`, round-trip YAML/JSON, and catalogEntryToProfile sets standalone.
+    {
+        const standalone_yaml =
+            \\schema_version: 1
+            \\device_id: offline-m5-ultra
+            \\vendor: apple
+            \\os: macos
+            \\arch: arm64
+            \\page_size: 16384
+            \\total_memory_bytes: 549755813888
+            \\max_buffer_bytes: 412316860416
+            \\recommended_working_set_bytes: 481036337152
+            \\endpoints: [metal]
+            \\
+        ;
+        var sp = try qd.parseCompleteProfile(a, standalone_yaml, null);
+        defer sp.deinit(a);
+        try std.testing.expect(sp.standalone);
+        try std.testing.expectEqual(@as(u64, 16384), sp.page_size);
+        try std.testing.expectEqual(@as(u64, 512 * gib), sp.total_memory_bytes);
+        try std.testing.expectEqual(@as(u64, 384 * gib), sp.max_buffer_bytes);
+        try std.testing.expectEqual(@as(u64, 448 * gib), sp.recommended_working_set_bytes);
+
+        const emitted = try qd.serializeYaml(a, &sp);
+        defer a.free(emitted);
+        var reparsed = try qd.parseCompleteProfile(a, emitted, null);
+        defer reparsed.deinit(a);
+        try std.testing.expect(reparsed.standalone);
+        try std.testing.expectEqual(sp.page_size, reparsed.page_size);
+        try std.testing.expectEqual(sp.total_memory_bytes, reparsed.total_memory_bytes);
+        try std.testing.expectEqual(sp.max_buffer_bytes, reparsed.max_buffer_bytes);
+        try std.testing.expectEqual(sp.recommended_working_set_bytes, reparsed.recommended_working_set_bytes);
+
+        const json = try qd.toJson(a, &sp);
+        defer a.free(json);
+        try std.testing.expect(std.mem.indexOf(u8, json, "\"page_size\": 16384") != null);
+        try std.testing.expect(std.mem.indexOf(u8, json, "\"standalone\": true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, json, "\"narrowed_by\":") != null);
+
+        // Merging a standalone identity-changing profile onto a live probe preserves planning and marks standalone.
+        var planned = try qd.yaml.mergeDeclaredProfile(a, &probed, &sp);
+        defer planned.deinit(a);
+        try std.testing.expect(planned.standalone);
+        try std.testing.expectEqualStrings("offline-m5-ultra", planned.device_id);
+        try std.testing.expectEqual(@as(u64, 512 * gib), planned.total_memory_bytes);
+
+        // Catalog entry profiles are standalone.
+        var cat_prof = try qd.catalogEntryToProfile(a, &qd.CATALOG[0]);
+        defer cat_prof.deinit(a);
+        try std.testing.expect(cat_prof.standalone);
+    }
+
+    // 7. checkPresence refuses invalid page_size or dangling narrowed_by.
+    {
+        var bad_ps: qd.DeviceProfile = .{};
+        bad_ps.page_size = 12345;
+        bad_ps.provenance.page_size = .host;
+        try std.testing.expectError(error.InconsistentProfile, bad_ps.checkPresence());
+
+        var bad_nb: qd.DeviceProfile = .{};
+        bad_nb.narrowed_by.max_buffer_bytes = .user;
+        try std.testing.expectError(error.InconsistentProfile, bad_nb.checkPresence());
+    }
+}
+
+test "#306 slice A: probeLinux reads /proc/meminfo for KFD APU and mem_info_vram_total for discrete DRM" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const gib: u64 = 1024 * 1024 * 1024;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "proc/sys/kernel");
+    try tmp.dir.createDirPath(io, "sys/class/kfd/kfd/topology/nodes/1");
+    try tmp.dir.createDirPath(io, "sys/class/kfd/kfd/topology/nodes/2");
+    try tmp.dir.createDirPath(io, "sys/class/drm/card0/device/drm/renderD128");
+    try tmp.dir.createDirPath(io, "sys/class/drm/card1/device/drm/renderD129");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "proc/cpuinfo", .data = "processor : 0\nmodel name : AMD Ryzen\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proc/sys/kernel/osrelease", .data = "6.14.0\n" });
+    // 128 GiB host MemTotal
+    try tmp.dir.writeFile(io, .{ .sub_path = "proc/meminfo", .data = "MemTotal:       134217728 kB\n" });
+
+    // card0: KFD APU node 1 (cpu_cores_count=16) with 512 MiB UMA carveout in DRM
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card0/device/vendor", .data = "0x1002\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card0/device/device", .data = "0x1586\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card0/device/mem_info_vram_total", .data = "536870912\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card0/device/uevent", .data = "PCI_SLOT_NAME=0000:c4:00.0\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sys/class/kfd/kfd/topology/nodes/1/properties",
+        .data = "drm_render_minor 128\ngfx_target_version 110501\ncpu_cores_count 16\nsimd_count 160\nsimd_per_cu 4\n",
+    });
+
+    // card1: discrete AMD GPU node 2 (cpu_cores_count=0) with 16 GiB VRAM in DRM
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card1/device/vendor", .data = "0x1002\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card1/device/device", .data = "0x7550\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card1/device/mem_info_vram_total", .data = "17179869184\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/class/drm/card1/device/uevent", .data = "PCI_SLOT_NAME=0000:01:00.0\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sys/class/kfd/kfd/topology/nodes/2/properties",
+        .data = "drm_render_minor 129\ngfx_target_version 120001\ncpu_cores_count 0\nsimd_count 256\nsimd_per_cu 4\n",
+    });
+
+    const proc_root = try std.fmt.allocPrint(a, "{s}/proc", .{root});
+    defer a.free(proc_root);
+    const sys_root = try std.fmt.allocPrint(a, "{s}/sys", .{root});
+    defer a.free(sys_root);
+
+    var hp = try qd.probe.probeLinux(a, .{
+        .proc_root = proc_root,
+        .sys_root = sys_root,
+        .allow_non_linux_for_test = true,
+    });
+    defer hp.deinit(a);
+
+    const apu = hp.findGpuById("0000:c4:00.0").?;
+    try std.testing.expectEqual(@as(u64, 128 * gib), apu.profile.total_memory_bytes);
+    try std.testing.expectEqual(@as(u64, 128 * gib), apu.profile.max_buffer_bytes);
+    try std.testing.expectEqual(@as(u64, 112 * gib), apu.profile.recommended_working_set_bytes);
+    try std.testing.expectEqual(@as(u32, 128), apu.profile.vram_gb);
+
+    const disc = hp.findGpuById("0000:01:00.0").?;
+    try std.testing.expectEqual(@as(u64, 16 * gib), disc.profile.total_memory_bytes);
+    try std.testing.expectEqual(@as(u64, 16 * gib), disc.profile.max_buffer_bytes);
+    try std.testing.expectEqual(@as(u64, 14 * gib), disc.profile.recommended_working_set_bytes);
+    try std.testing.expectEqual(@as(u32, 16), disc.profile.vram_gb);
 }

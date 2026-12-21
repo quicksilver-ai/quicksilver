@@ -2016,7 +2016,7 @@ pub const rows = [_]Row{
             .{
                 .site = .{ .path = "packages/quickdevice/src/probe.zig", .decl = "probeLinux" },
                 .name = "typed",
-                .count = 6,
+                .count = 7,
                 .reason = "fixed Linux /proc and /sys hardware probe paths",
                 .remover = "none: audited fixed system paths",
             },
@@ -2158,6 +2158,13 @@ pub const rows = [_]Row{
                 .name = "typed",
                 .count = 1,
                 .reason = "stream-hash engine shared library or qsrv binary for startup diagnostic report",
+                .remover = "none: audited typed source",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/bench.zig", .decl = "loadWorkloads" },
+                .name = "typed",
+                .count = 1,
+                .reason = "CLI --workloads directory anchor for qsrv bench",
                 .remover = "none: audited typed source",
             },
             .{
@@ -5907,13 +5914,6 @@ pub const rows = [_]Row{
                 .reason = "legacy lockfile entry recipe string read-compat",
                 .remover = "none: lockfile backward-compat reader",
             },
-            .{
-                .site = .{ .path = "packages/quickquant/src/converter.zig", .decl = "convertSafetensorsBytes" },
-                .name = "rec" ++ "ipe",
-                .count = 1,
-                .reason = "safetensors quant-recipe metadata key (not a device recipe YAML parser)",
-                .remover = "none: safetensors metadata header key",
-            },
         },
         .include_tests = false,
         .rule = .{
@@ -6549,6 +6549,20 @@ pub const rows = [_]Row{
                     .{ .exact = "archSuffix" },
                 },
             },
+        },
+    },
+    .{
+        .id = "CAP-3",
+        .added_by = "nax-eligibility-pr3",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "packages/quickdevice/src/capability.zig" },
+            .{ .path = "src/zigcheck/table.zig", .decl = "rows" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .strings_only_in_owners = &.{"Ultra"},
         },
     },
     .{

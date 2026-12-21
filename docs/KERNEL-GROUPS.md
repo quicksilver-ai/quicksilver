@@ -58,7 +58,7 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | Group | Package name | What it holds | `endpoints` | Status on main |
 |---|---|---|---|---|
 | `common` | `quickgroup-common` | The portable C++14 kernel header `include/qs_kernel.h`, smoke kernels, source assembly and kernel validators. | metal, cuda, rdna4, hip | Imported by the runtime; smoke kernel precompiled |
-| `fusion` | `quickgroup-fusion` | The graph model (`src/tree.zig`) and the generator library (`src/params.zig`, `src/codegen.zig`). The smoke, extension and Qwen4 candidate nodes, graphs and build matrices (`src/graphs.zig`). Their cores and hooks in `kernels/` (listed in `units.zig`). | metal, cuda, rdna4, hip | Precompiled; GPU tests and Qwen4 suites only |
+| `fusion` | `quickgroup-fusion` | The graph model (`src/tree.zig`) and the generator library (`src/params.zig`, `src/codegen.zig`). The smoke, extension, Qwen4 candidate, and Wave 2 model-op nodes, graphs, and build matrices (`src/graphs.zig`, `src/wave2_graphs.zig`, `src/wave2b_graphs.zig`), typed model-op dispatchers and CPU reference oracles (`src/wave2_ops.zig`, `src/wave2b_ops.zig`), and their cores and hooks in `kernels/` (listed in `units.zig`). | metal, cuda, rdna4, hip | Precompiled; GPU tests and Qwen4 suites only |
 | `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests only |
 | `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests and Qwen4 suites only |
 | `attn` | `quickgroup-attn` | Attention kernels in `shared` and `bf16` parts. The `int8` part has contract types only (`src/int8.zig`). | metal | Precompiled; GPU tests only |
@@ -366,7 +366,7 @@ The maintainers plan a static choice: a package dependency or a kernel pin decid
 
 - A device profile reports features such as `nax_int8` and `nax_bf16` in its `features` list (`packages/quickdevice`). An Apple10 NAX device reports both. A feature match therefore says only that a tier is available.
 - `qpk` can filter a package dependency by device. A dependency's `target:` map in `quickpack.yaml` can require features such as `nax_int8`. `qpk` then installs the dependency only on matching devices. The map is `DepSpec.target` in `packages/quickpack/src/manifest.zig` (#822). No `quickpack.yaml` in the repository uses it yet.
-- The registry can already pin one registered entry for an operation (`RecipePin`). #791 renames these pins to "kernel pins".
+- The registry can pin one registered entry for an operation (`KernelPin`, `kernel_pins` in `src/kernel_groups/registry.zig`).
 
 </details>
 

@@ -2021,7 +2021,7 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
                 .device = &prof,
                 .explicit_endpoint = null,
                 .requirements = &reqs,
-                .recipe_pins = &.{},
+                .kernel_pins = &.{},
             }) catch @panic("initial resolveDispatchTable failed before shutdown");
             _ = s.ready_leases.fetchAdd(1, .acq_rel);
             while (!s.release_initial.load(.acquire)) {
@@ -2042,7 +2042,7 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
                     .device = &prof,
                     .explicit_endpoint = null,
                     .requirements = &reqs,
-                    .recipe_pins = &.{},
+                    .kernel_pins = &.{},
                 }) catch |err| {
                     if (err == qs.Error.Closed) {
                         _ = s.saw_closed.fetchAdd(1, .acq_rel);
@@ -2076,7 +2076,7 @@ test "kernel_groups TSan: concurrent DispatchTable reader leases race shutdown()
                 .device = &prof,
                 .explicit_endpoint = null,
                 .requirements = &reqs,
-                .recipe_pins = &.{},
+                .kernel_pins = &.{},
             });
             if (res) |_| {
                 @panic("resolveDispatchTable succeeded after registry shutdown");
@@ -2237,7 +2237,7 @@ test "kernel groups: checkAllAllocationFailures across registerKernel, freeze, a
                 .device = &prof,
                 .explicit_endpoint = null,
                 .requirements = &reqs,
-                .recipe_pins = &.{},
+                .kernel_pins = &.{},
             });
             defer table.deinit();
 
@@ -3269,7 +3269,7 @@ test "#826 S1 (REPEAT): runtime backend resolution diagnoses exact resolved kind
         .pci_slot = "0000:03:00.0",
         .pci_vendor = 0x1002,
         .pci_device = 0x7550,
-        .vram_gb = 16,
+        .vram_bytes = 16 * 1024 * 1024 * 1024,
         .kfd = .{ .gfx_target_version = 120001, .simd_count = 128, .simd_per_cu = 2, .drm_render_minor = 128 },
     };
     const rtx_card: qd.probe.LinuxDrmCard = .{
@@ -3277,7 +3277,7 @@ test "#826 S1 (REPEAT): runtime backend resolution diagnoses exact resolved kind
         .pci_slot = "0000:01:00.0",
         .pci_vendor = 0x10de,
         .pci_device = 0x2204,
-        .vram_gb = 24,
+        .vram_bytes = 24 * 1024 * 1024 * 1024,
     };
 
     // 1. Single gfx12 card resolves `.rdna4_hsa`: MUST fail with PluginAbiMismatch and

@@ -1532,8 +1532,6 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
 
     const ref_y = try std.testing.allocator.alloc(u16, total);
     defer std.testing.allocator.free(ref_y);
-    const fl_bf = try std.testing.allocator.alloc(f32, total);
-    defer std.testing.allocator.free(fl_bf);
 
     for ([_]bool{ false, true }) |traditional| {
         for ([_]u32{ 64, 32 }) |dims| {
@@ -1560,16 +1558,8 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
 
             const x_l = try x.logical(u16);
             try ref.rope(u16, x_l, ref_y, B, H, S, D, .{ .dims = dims, .offset = 5, .traditional = traditional });
-            for (0..B * H) |bh| {
-                for (0..S) |si| {
-                    const src = x_l[(bh * S + si) * D ..][0..D];
-                    const pos_f: f64 = 5.0 + @as(f64, @floatFromInt(si));
-                    for (0..D) |dd| {
-                        fl_bf[(bh * S + si) * D + dd] = ropeDimsFloor(src, null, dd, dims, traditional, pos_f, log_theta);
-                    }
-                }
-            }
-            try y_pad.expectBf16Floors(ref_y, fl_bf, test_operands.BF16_2ULP_REL);
+            // Exact 0-ULP bit compare against the matching f32 host reference (kills truncating bf16 store mutants).
+            try y_pad.expectEqual(u16, ref_y);
             // Step.rope output must be 0-ULP identical to direct ops.rope on the same logical values.
             try std.testing.expectEqualSlices(u16, try y_pad.logical(u16), y.hostSlice(u16).?[0..total]);
         }

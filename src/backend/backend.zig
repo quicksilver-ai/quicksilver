@@ -130,6 +130,9 @@ pub const DeviceInfo = struct {
     max_buffer_bytes: u64 = 0,
     recommended_working_set_bytes: u64 = 0,
     memory_size_bytes: u64 = 0,
+    /// Optional static chip SLC exclusive budget (bytes; `0` = unset), populated once from
+    /// `quickdevice`'s resolved `DeviceProfile.slc_exclusive_bytes` (#483 Rev 2.8 §4.4).
+    slc_exclusive_bytes: u64 = 0,
     shared_mem_per_block_bytes: u32 = 0,
     max_threads_per_block: u32 = 0,
     warp_size: u32 = 0,
@@ -188,6 +191,15 @@ pub const DeviceInfo = struct {
 
     pub fn supportsNax(self: DeviceInfo) bool {
         return self.matrix_accel == .apple_nax;
+    }
+
+    /// Single-owner Apple Silicon SKU tier classifier delegating strictly to `capability.skuTier`.
+    pub fn skuTier(self: DeviceInfo) capability.SkuTier {
+        var obs = self.observation;
+        if (obs.nameSlice().len == 0 and self.name_len > 0) {
+            obs.setName(self.name());
+        }
+        return capability.skuTier(obs);
     }
 };
 
@@ -467,6 +479,7 @@ threadlocal var tl_last_resolve: LastResolveDiag = .{};
 const DefaultResolveCache = struct {
     state: enum(u8) { uninit, ok, err } = .uninit,
     kind: BackendKind = .metal,
+    slc_exclusive_bytes: u64 = 0,
     err_val: Error = Error.BackendUnavailable,
     msg_buf: [512]u8 = @splat(0),
     msg_len: usize = 0,
@@ -496,6 +509,7 @@ fn collectProcessUsableBackends(buf: *[catalog.ENTRIES.len][]const u8) []const [
 
 const ResolvedKindOutcome = struct {
     kind: ?BackendKind = null,
+    slc_exclusive_bytes: u64 = 0,
     err_val: Error = Error.BackendUnavailable,
     msg_buf: [512]u8 = @splat(0),
     msg_len: usize = 0,
@@ -569,7 +583,10 @@ fn resolveDefaultKindUncached(
         ) catch "backend resolution selected a non-GPU backend";
         return ResolvedKindOutcome.fail(Error.BackendUnavailable, msg);
     };
-    return .{ .kind = kind };
+    return .{
+        .kind = kind,
+        .slc_exclusive_bytes = res.profile.slc_exclusive_bytes,
+    };
 }
 
 fn finishDefaultResolution(outcome: ResolvedKindOutcome) Error!*const VTable {
@@ -605,16 +622,21 @@ fn resolveDefaultVTableCached(
             } else if (computed.kind) |k| {
                 g_default_resolve_cache.state = .ok;
                 g_default_resolve_cache.kind = k;
+                g_default_resolve_cache.slc_exclusive_bytes = computed.slc_exclusive_bytes;
                 g_default_resolve_cache.msg_len = 0;
             } else {
                 g_default_resolve_cache.state = .err;
+                g_default_resolve_cache.slc_exclusive_bytes = 0;
                 g_default_resolve_cache.err_val = computed.err_val;
                 g_default_resolve_cache.msg_buf = computed.msg_buf;
                 g_default_resolve_cache.msg_len = computed.msg_len;
             }
         }
         if (g_default_resolve_cache.state == .ok) {
-            outcome = .{ .kind = g_default_resolve_cache.kind };
+            outcome = .{
+                .kind = g_default_resolve_cache.kind,
+                .slc_exclusive_bytes = g_default_resolve_cache.slc_exclusive_bytes,
+            };
         } else if (g_default_resolve_cache.state == .err) {
             outcome = .{
                 .kind = null,
@@ -633,6 +655,16 @@ fn resolveDefaultVTableCached(
 /// hot per-op callers never re-probe hardware or re-discover plugins.
 pub fn defaultVTableChecked() Error!*const VTable {
     return resolveDefaultVTableCached(null, null, false, null);
+}
+
+/// Returns the cached `slc_exclusive_bytes` (`0` = unset) observed by the single
+/// `quickdevice.resolveDevice` reader (`resolveDefaultKindUncached`) during default backend
+/// resolution (#483 Rev 2.8 §4.4).
+pub fn defaultResolvedSlcExclusiveBytes() u64 {
+    _ = std.c.pthread_mutex_lock(&g_default_resolve_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_default_resolve_mu);
+    if (g_default_resolve_cache.state != .ok) return 0;
+    return g_default_resolve_cache.slc_exclusive_bytes;
 }
 
 /// Diagnostic for the most recent `defaultVTableChecked()` failure:

@@ -5141,7 +5141,7 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
         "packages/backends/quickcuda/quickpack.yaml",
         "packages/backends/quickhip/quickpack.yaml",
         "packages/backends/quickrdna4/quickpack.yaml",
-        "recipes/adapters/pinned-example.yaml",
+        "adapters/pinned-example.yaml",
     };
     for (shipped_manifests) |p| {
         const full = try std.fmt.allocPrint(alloc, "{s}{s}", .{ root_prefix, p });
@@ -5154,7 +5154,7 @@ test "qsyaml: all shipped manifests, recipes, adapters, and locks decode cleanly
     }
 
     {
-        const full = try std.fmt.allocPrint(alloc, "{s}recipes/adapters/mlx-serve-primitives.yaml", .{root_prefix});
+        const full = try std.fmt.allocPrint(alloc, "{s}adapters/mlx-serve-primitives.yaml", .{root_prefix});
         defer alloc.free(full);
         const txt = try std.Io.Dir.cwd().readFileAlloc(io, full, alloc, .limited(adapter.adapter_max_bytes));
         defer alloc.free(txt);
@@ -9916,6 +9916,83 @@ test "declaration: QPK_RUNTIME_LIB is reserved against recipe env overrides (R4/
         error.ReservedOutputKey,
         declaration.checkNotReservedKey(declaration.QPK_RUNTIME_LIB_VAR, "adapter env", "test.yaml"),
     );
+}
+
+test "#306 slice A: qpk local overlay enforces narrow-only capacities while --device preserves profile_path planning" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const qd = @import("quickdevice");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // 1. Offline --device <file> planning preserves profile_path and marks standalone = true (N7/N8).
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "plan-target.yaml",
+        .data =
+        \\schema_version: 1
+        \\device_id: offline-rtx-5090
+        \\vendor: nvidia
+        \\arch: x86_64
+        \\os: linux
+        \\gpu_family: sm_100
+        \\page_size: 4096
+        \\total_memory_bytes: 34359738368
+        \\max_buffer_bytes: 34359738368
+        \\recommended_working_set_bytes: 30064771072
+        \\vram_gb: 32
+        \\endpoints: [cuda, cpu]
+        \\
+        ,
+    });
+    const plan_path = try std.fmt.allocPrint(alloc, "{s}/plan-target.yaml", .{root});
+    defer alloc.free(plan_path);
+
+    var planned: recipe.OwnedHostProbe = .{ .endpoint = try alloc.dupe(u8, "default") };
+    defer planned.deinit(alloc);
+    try recipe.loadDeviceProfileFile(alloc, io, plan_path, &planned, true, &.{ "cuda", "cpu" });
+    try std.testing.expectEqualStrings(plan_path, planned.profile_path.?);
+    try std.testing.expect(planned.device_profile.standalone);
+    try std.testing.expectEqual(@as(u64, 4096), planned.device_profile.page_size);
+    try std.testing.expectEqual(@as(u64, 34359738368), planned.device_profile.total_memory_bytes);
+    try std.testing.expectEqual(@as(u64, 30064771072), planned.device_profile.recommended_working_set_bytes);
+
+    // 2. Local ./quickdevice.yaml overlay: widening working set or overriding page_size fails;
+    //    strictly narrowing recommended_working_set_bytes keeps probe origin and records narrowed_by.
+    const orig_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(orig_cwd);
+    const root_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(root_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(root_z.ptr));
+    defer _ = std.c.chdir(orig_cwd.ptr);
+
+    var base = try recipe.detectHostProbeWithIoAlloc(alloc, io, null, null, .{});
+    defer base.deinit(alloc);
+    try std.testing.expect(!base.device_profile.standalone);
+    try std.testing.expectEqual(qd.hostPageSize(), base.device_profile.page_size);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickdevice.yaml",
+        .data = "schema_version: 1\nrecommended_working_set_bytes: 999999999999999\n",
+    });
+    try std.testing.expectError(error.UntrustedOverlayElevation, recipe.detectHostProbeWithIoAlloc(alloc, io, null, null, .{}));
+
+    if (base.device_profile.present(.recommended_working_set_bytes) and base.device_profile.recommended_working_set_bytes > 4096) {
+        const half_ws = base.device_profile.recommended_working_set_bytes / 2;
+        const orig_ws_origin = base.device_profile.getOrigin(.recommended_working_set_bytes);
+        const narrow_yaml = try std.fmt.allocPrint(alloc, "schema_version: 1\nrecommended_working_set_bytes: {d}\n", .{half_ws});
+        defer alloc.free(narrow_yaml);
+        try tmp.dir.writeFile(io, .{ .sub_path = "quickdevice.yaml", .data = narrow_yaml });
+
+        var narrowed = try recipe.detectHostProbeWithIoAlloc(alloc, io, null, null, .{});
+        defer narrowed.deinit(alloc);
+        try std.testing.expect(!narrowed.device_profile.standalone);
+        try std.testing.expectEqual(half_ws, narrowed.device_profile.recommended_working_set_bytes);
+        try std.testing.expectEqual(orig_ws_origin, narrowed.device_profile.getOrigin(.recommended_working_set_bytes));
+        try std.testing.expectEqual(qd.Origin.project, narrowed.device_profile.narrowed_by.recommended_working_set_bytes);
+    }
 }
 
 test {

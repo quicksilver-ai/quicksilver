@@ -311,6 +311,143 @@ const ChatSseEmitter = struct {
     }
 };
 
+pub const PreparedChat = struct {
+    chat_req: ChatRequest,
+    created: i64,
+    prompt_tokens: []const u32,
+    max_tokens: u32,
+};
+
+pub const PrepareChatResult = union(enum) {
+    ok: PreparedChat,
+    err: openai.ErrorResponse,
+};
+
+/// Single-owner chat prompt preparation shared by `POST /v1/chat/completions` and `qsrv bench`:
+/// parses parameters, runs D10 normalization + D4 allowlisted Jinja2 rendering via `quicktok`,
+/// encodes with `tokenizer.CHAT_ENCODE_OPTS`, and resolves `max_tokens`.
+pub fn prepareChat(
+    io: std.Io,
+    arena: Allocator,
+    host: *const engine_host.EngineHost,
+    tok: *const tokenizer.Tokenizer,
+    chat_template: *const tokenizer.ChatTemplate,
+    body: []const u8,
+    defaults: openai.SamplingDefaults,
+) PrepareChatResult {
+    const parsed_res = parseChatRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
+        return .{ .err = .{
+            .status = .internal_server_error,
+            .message = "out of memory parsing chat request",
+            .err_type = "server_error",
+        } };
+    };
+    const chat_req = switch (parsed_res) {
+        .ok => |r| r,
+        .err => |e| return .{ .err = e },
+    };
+
+    const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+
+    // Single-owner D10 normalization + D4 allowlisted template render.
+    const rendered_prompt = chat_template.renderAlloc(arena, body, created, chat_req.has_tools) catch |err| {
+        const detail = (chat_template.lastErrorAlloc(arena) catch null);
+        return .{ .err = switch (err) {
+            error.OutOfMemory => .{
+                .status = .internal_server_error,
+                .message = "out of memory rendering chat messages",
+                .err_type = "server_error",
+            },
+            error.UnsupportedContentPart => .{
+                .status = .bad_request,
+                .message = detail orelse "only text content parts are supported in v1",
+                .err_type = "invalid_request_error",
+                .param = "messages",
+                .code = "unsupported_content_part",
+            },
+            error.UnsupportedFeature => .{
+                .status = .bad_request,
+                .message = detail orelse "requested chat feature is not supported",
+                .err_type = "invalid_request_error",
+                .code = "unsupported_capability",
+            },
+            error.InvalidArg, error.InvalidUtf8 => .{
+                .status = .bad_request,
+                .message = detail orelse "invalid chat completion request",
+                .err_type = "invalid_request_error",
+                .param = "messages",
+            },
+            error.TemplateError => .{
+                .status = .bad_request,
+                .message = detail orelse "chat template render error",
+                .err_type = "invalid_request_error",
+                .param = "messages",
+                .code = "template_error",
+            },
+            error.DylibPanic => .{
+                .status = .internal_server_error,
+                .message = detail orelse "chat template runtime error",
+                .err_type = "server_error",
+            },
+        } };
+    };
+
+    // Encode rendered chat prompt with explicit D5/D6 policy:
+    // add_special_tokens=false (prevent double-BOS), encode_special_tokens=false (match control tokens).
+    const prompt_tokens = tok.encodeAlloc(arena, rendered_prompt, tokenizer.CHAT_ENCODE_OPTS) catch |err| {
+        return .{ .err = switch (err) {
+            error.OutOfMemory => .{
+                .status = .internal_server_error,
+                .message = "out of memory encoding chat prompt",
+                .err_type = "server_error",
+            },
+            error.TokenizerOverflow => .{
+                .status = .bad_request,
+                .message = "rendered messages exceed maximum token length",
+                .err_type = "invalid_request_error",
+                .param = "messages",
+                .code = "context_length_exceeded",
+            },
+            else => .{
+                .status = .internal_server_error,
+                .message = "failed to encode rendered chat prompt",
+                .err_type = "server_error",
+            },
+        } };
+    };
+
+    if (prompt_tokens.len == 0) {
+        return .{ .err = .{
+            .status = .bad_request,
+            .message = "rendered chat prompt tokenized to zero tokens",
+            .err_type = "invalid_request_error",
+            .param = "messages",
+        } };
+    }
+
+    const prompt_len_u32: u32 = std.math.cast(u32, prompt_tokens.len) orelse {
+        return .{ .err = .{
+            .status = .bad_request,
+            .message = "prompt exceeds maximum token length",
+            .err_type = "invalid_request_error",
+            .param = "messages",
+            .code = "context_length_exceeded",
+        } };
+    };
+
+    const max_tokens = switch (openai.resolveMaxTokens(host.info.context_window, prompt_len_u32, chat_req.max_tokens, "messages")) {
+        .ok => |mt| mt,
+        .err => |e| return .{ .err = e },
+    };
+
+    return .{ .ok = .{
+        .chat_req = chat_req,
+        .created = created,
+        .prompt_tokens = prompt_tokens,
+        .max_tokens = max_tokens,
+    } };
+}
+
 /// Handle `POST /v1/chat/completions` end-to-end.
 /// Caller (`http_server.zig`) gates `chat_template` availability before reading the request body.
 pub fn handleChatCompletions(
@@ -326,121 +463,17 @@ pub fn handleChatCompletions(
     tracker: ?openai.InflightTracker,
     diag_ctx: openai.DiagContext,
 ) void {
-    const parsed_res = parseChatRequest(arena, body, host.servedModelName(), host.info.vocab_size, defaults) catch {
-        openai.respondError(req, arena, .{
-            .status = .internal_server_error,
-            .message = "out of memory parsing chat request",
-            .err_type = "server_error",
-        });
-        return;
-    };
-    const chat_req = switch (parsed_res) {
-        .ok => |r| r,
+    const prepared = switch (prepareChat(io, arena, host, tok, chat_template, body, defaults)) {
+        .ok => |p| p,
         .err => |e| {
             openai.respondError(req, arena, e);
             return;
         },
     };
-
-    const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
-
-    // Single-owner D10 normalization + D4 allowlisted template render.
-    const rendered_prompt = chat_template.renderAlloc(arena, body, created, chat_req.has_tools) catch |err| {
-        const detail = (chat_template.lastErrorAlloc(arena) catch null);
-        switch (err) {
-            error.OutOfMemory => openai.respondError(req, arena, .{
-                .status = .internal_server_error,
-                .message = "out of memory rendering chat messages",
-                .err_type = "server_error",
-            }),
-            error.UnsupportedContentPart => openai.respondError(req, arena, .{
-                .status = .bad_request,
-                .message = detail orelse "only text content parts are supported in v1",
-                .err_type = "invalid_request_error",
-                .param = "messages",
-                .code = "unsupported_content_part",
-            }),
-            error.UnsupportedFeature => openai.respondError(req, arena, .{
-                .status = .bad_request,
-                .message = detail orelse "requested chat feature is not supported",
-                .err_type = "invalid_request_error",
-                .code = "unsupported_capability",
-            }),
-            error.InvalidArg, error.InvalidUtf8 => openai.respondError(req, arena, .{
-                .status = .bad_request,
-                .message = detail orelse "invalid chat completion request",
-                .err_type = "invalid_request_error",
-                .param = "messages",
-            }),
-            error.TemplateError => openai.respondError(req, arena, .{
-                .status = .bad_request,
-                .message = detail orelse "chat template render error",
-                .err_type = "invalid_request_error",
-                .param = "messages",
-                .code = "template_error",
-            }),
-            error.DylibPanic => openai.respondError(req, arena, .{
-                .status = .internal_server_error,
-                .message = detail orelse "chat template runtime error",
-                .err_type = "server_error",
-            }),
-        }
-        return;
-    };
-
-    // Encode rendered chat prompt with explicit D5/D6 policy:
-    // add_special_tokens=false (prevent double-BOS), encode_special_tokens=false (match control tokens).
-    const prompt_tokens = tok.encodeAlloc(arena, rendered_prompt, tokenizer.CHAT_ENCODE_OPTS) catch |err| {
-        switch (err) {
-            error.OutOfMemory => openai.respondError(req, arena, .{
-                .status = .internal_server_error,
-                .message = "out of memory encoding chat prompt",
-                .err_type = "server_error",
-            }),
-            error.TokenizerOverflow => openai.respondError(req, arena, .{
-                .status = .bad_request,
-                .message = "rendered messages exceed maximum token length",
-                .err_type = "invalid_request_error",
-                .param = "messages",
-                .code = "context_length_exceeded",
-            }),
-            else => openai.respondError(req, arena, .{
-                .status = .internal_server_error,
-                .message = "failed to encode rendered chat prompt",
-                .err_type = "server_error",
-            }),
-        }
-        return;
-    };
-
-    if (prompt_tokens.len == 0) {
-        openai.respondError(req, arena, .{
-            .status = .bad_request,
-            .message = "rendered chat prompt tokenized to zero tokens",
-            .err_type = "invalid_request_error",
-            .param = "messages",
-        });
-        return;
-    }
-
-    const prompt_len_u32: u32 = std.math.cast(u32, prompt_tokens.len) orelse {
-        openai.respondError(req, arena, .{
-            .status = .bad_request,
-            .message = "prompt exceeds maximum token length",
-            .err_type = "invalid_request_error",
-            .param = "messages",
-            .code = "context_length_exceeded",
-        });
-        return;
-    };
-
-    const max_tokens = switch (openai.resolveMaxTokens(host.info.context_window, prompt_len_u32, chat_req.max_tokens, "messages")) {
-        .ok => |mt| mt,
-        .err => |e| {
-            openai.respondError(req, arena, e);
-            return;
-        },
-    };
+    const chat_req = prepared.chat_req;
+    const created = prepared.created;
+    const prompt_tokens = prepared.prompt_tokens;
+    const max_tokens = prepared.max_tokens;
 
     const req_logprobs: u8 = if (chat_req.logprobs) @max(chat_req.top_logprobs, 1) else 0;
     var req_diag = diag_ctx;

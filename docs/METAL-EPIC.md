@@ -1,6 +1,6 @@
 # Quicksilver Metal epic
 
-**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main, checked against 300a6b5e on 2026-12-21.
+**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21.
 
 [Roadmap](EPIC.md) · [Execution design proposal](METAL-DESIGN.md) · [Design history](DESIGN.md) · [Migration history](METAL-MIGRATION-HISTORY.md)
 
@@ -13,7 +13,7 @@ The outcome is to run the Qwen4 model ([Qwen4 port](QWEN4-PORT.md)) on stock, un
 Today, GPU tests run in two CI lanes:
 
 - The macOS CI job (`build-and-test-macos` in [ci.yml](../.github/workflows/ci.yml)) runs them on `merge_group` and on pushes to `main`.
-- On pull requests and pushes to `main`, [gpu-nax-trigger.yml](../.github/workflows/gpu-nax-trigger.yml) queues the `quicksilver/gpu-nax` status check, which runs them on NAX hardware. It skips the run when every changed path is in [gpu-nax-paths.txt](../scripts/ci/gpu-nax-paths.txt).
+- On pull requests, [gpu-nax-trigger.yml](../.github/workflows/gpu-nax-trigger.yml) queues the `quicksilver/gpu-nax` status check, which runs them on NAX hardware. It skips the run when every changed path is in [gpu-nax-paths.txt](../scripts/ci/gpu-nax-paths.txt). A pull request from a fork fails this check. Every push to `main` queues the `quicksilver/gpu-nax-main` check, with no path filter ([gpu-nax-trigger.py](../scripts/ci/gpu-nax-trigger.py)).
 
 ## Promotion gates
 
@@ -90,10 +90,10 @@ These rules come from the [risk register](METAL-MIGRATION-HISTORY.md#4-risk-regi
 
 | Risk | What the code does |
 |---|---|
-| Small host buffers that are not page-aligned fail `newBufferWithBytesNoCopy` | Inputs of 4,096 bytes or less bind inline through `setBytes` (`MAX_INLINE_BYTES`, [types.zig](../src/types.zig)). `WrapCache` wraps larger host pointers on 16 KB page boundaries ([buffer.zig](../src/buffer.zig)). |
+| Small host buffers that are not page-aligned fail `newBufferWithBytesNoCopy` | A tensor binds inline through `setBytes` when it has no Metal buffer and its `inline_ptr` is set ([encoder.zig](../src/encoder.zig)). `wrapReadOnlyInline` ([buffer.zig](../src/buffer.zig)) and `Tensor.initInline` ([types.zig](../src/types.zig)) set `inline_ptr` for a read-only input of 1 to 4,096 bytes (`MAX_INLINE_BYTES`). `WrapCache` wraps every other host pointer, of any size, on 16 KB page boundaries ([buffer.zig](../src/buffer.zig)). |
 | Metal has a limit of 31 buffer arguments | The encoder returns `Error.BufferSlotOverflow` when the slot index is 31 or more ([encoder.zig](../src/encoder.zig)). |
 | Autorelease objects pile up on long-running server threads | Shim functions in [qs_metal.m](../src/c/qs_metal.m) drain an `@autoreleasepool`. Some skip it when `QS_EAGER_V2=1` ([ENVIRONMENT.md](ENVIRONMENT.md)). |
-| An unretained command buffer outlives its buffers | Command buffers are retained by default. A caller opts in to unretained references when it passes `unretained=1` to `qs_cmdbuf_begin` ([qs_metal.h](../src/c/qs_metal.h)). The MLX `ActiveStream` does so only when `QUICKSILVER_UNRETAINED_CB=1`. Hold tracking ([hold.zig](../src/lifecycle/hold.zig)) then keeps the buffers alive. |
+| An unretained command buffer outlives its buffers | Command buffers are retained by default. A caller opts in to unretained references when it passes `unretained=1` to `qs_cmdbuf_begin` ([qs_metal.h](../src/c/qs_metal.h)). The MLX `ActiveStream` does so for its normal command buffers when `QUICKSILVER_UNRETAINED_CB=1`. Its signal-only abort buffer is always unretained (`commitSignalOnlyAbortLocked` in [mlx.zig](../src/mlx_compat/mlx.zig)). Hold tracking ([hold.zig](../src/lifecycle/hold.zig)) then keeps the buffers alive. |
 | Headless CI fails if Metal starts at load time | The shim calls `MTLCreateSystemDefaultDevice` only on first use ([qs_metal.m](../src/c/qs_metal.m)). |
 | A KV pool resize leaves cached buffer wraps stale | `WrapCache` keys entries by `(page_base, page_len)`. `invalidateRange` and `invalidatePtr` evict overlapping entries ([buffer.zig](../src/buffer.zig)). |
 

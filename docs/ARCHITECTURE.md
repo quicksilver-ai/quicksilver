@@ -220,8 +220,9 @@ Quicksilver organizes companion packages under `packages/`. Monorepo packages re
 
 | Package | Path | Role |
 | :--- | :--- | :--- |
-| **`quickpack` (`qpk`)** | `packages/quickpack/` | YAML package manager (`quickpack.yaml`, `quickpack.lock`) with monorepo `subdir:` support, SemVer tag resolution, per-endpoint `entrypoints:`, script runner, scanner (`qpk scan`), agent skill (`qpk skill install`), and GPU backend installer (`qpk add backend:metal`, see the [QuickMetal README](../packages/backends/quickmetal/README.md)). |
-| **`quickdevice`** | `packages/quickdevice/` | Probes hardware (macOS Metal + `sysctl`, Linux DRM/KFD and NVIDIA PCI), writes `quickdevice.yaml`, matches recipes deterministically, and exposes a C11 ABI (`packages/quickdevice/include/quickdevice.h`). |
+| **`quickpack` (`qpk`)** | `packages/quickpack/` | YAML package manager (`quickpack.yaml`, `quickpack.lock` v4) with monorepo `subdir:` support, SemVer tag resolution, per-endpoint `entrypoints:`, script runner, scanner (`qpk scan`), agent skill (`qpk skill install`), and GPU backend installer (`qpk add backend:metal`, see the [QuickMetal README](../packages/backends/quickmetal/README.md)). |
+| **`quickserve` (`qsrv`)** | `packages/quickserve/` | OpenAI-compatible HTTP server. Selects serving recipes under `recipes/`, verifies `quickpack.lock` v4 pins, and provides `qsrv recipe show`. |
+| **`quickdevice`** | `packages/quickdevice/` | Probes hardware (macOS Metal + `sysctl`, Linux DRM/KFD and NVIDIA PCI), writes `~/.quickdevice/device.yaml`, matches recipes (see [Quickdevice README](../packages/quickdevice/README.md)), and exposes a C11 ABI (`packages/quickdevice/include/quickdevice.h`). |
 | **`quickengine`** | `packages/quickengine/` | Standalone `mlx_serve_engine_v1` and `qs_engine_v1` C-ABI engine (`Threading.own_thread`, zero `libmlx` or `mlx-serve-kit` dependency) with `QsModelVtable` and deterministic sampling. |
 | **`quickdraft`** | `packages/quickdraft/` | Speculative and tree drafting (`SpecTree`, up to 512 nodes via `[8]u64` ancestor bitsets, RoPE and attention masks, greedy and speculative verify). |
 | **`quickbatch`** | `packages/quickbatch/` | Continuous `BatchScheduler` (chunked prefill and batched decode) and pinned Least Recently Used (LRU) `RadixPrefixCache`. |
@@ -232,9 +233,9 @@ Quicksilver organizes companion packages under `packages/`. Monorepo packages re
 
 `packages/quickpack` provides four features for managing real deployments:
 
-1. **Package Adapter Layer (`packages/quickpack/src/adapter.zig`)**: Fetches non-Quicksilver repositories (such as `ddalcu/mlx-serve`, `davidtai/turbonax`, or `ROCm/plasm`) from `quickpack.yaml`. Supported `adapter.kind` values are `native_quickpack` (`native`), `overlay` (`custom`), `cargo` (`rust`), `cmake` (`cpp`), `zig_pkg` (`zig`), `make`, `hf_model` (`hf`), and `raw_asset` (`raw`).
+1. **Package Adapter Layer (`packages/quickpack/src/adapter.zig` and `adapters/*.yaml`)**: Fetches non-Quicksilver repositories (such as `ddalcu/mlx-serve` or `davidtai/turbonax`) from `quickpack.yaml`. Supported `adapter.kind` values are `native_quickpack` (`native`), `overlay` (`custom`), `cargo` (`rust`), `cmake` (`cpp`), `zig_pkg` (`zig`), `make`, `hf_model` (`hf`), and `raw_asset` (`raw`).
 2. **License Policy and Attribution (`packages/quickpack/src/license.zig`)**: Applies a root `licenses:` policy (`check`, `allow`, `deny`) across direct and adapted dependencies. Setting `check: false` disables policy blocking while keeping attribution active. Run `qpk notices --write` to generate `THIRD_PARTY_NOTICES.md`, and `qpk publish --check | --apply` (or `scripts/tag-qpk-packages.sh --check | --apply`) to ODB-validate and locally tag publishable packages at worktree `HEAD` (`qpk publish` invokes `git` from the caller's `PATH`, which is trusted).
-3. **External Device Recipes (`packages/quickpack/src/recipe.zig` and `recipes/*.yaml`)**: Recipe files sit outside `quickpack.yaml`. They override dependency revisions, environment variables, and settings when a host's `quickdevice.yaml` matches `target:` rules (for example, `recipes/m5-ultra-512.yaml` or `recipes/rdna4-gfx1201.yaml`).
+3. **Per-Target Lock v4 and Serving Recipes (`packages/quickpack/src/manifest.zig`, `packages/quickserve/`, [`recipes/`](../recipes/))**: `quickpack.lock` v4 stores per-target sections and fingerprints verified by `qpk` and `qsrv`. Serving recipes live in [`recipes/`](../recipes/). They are selected by `quickdevice` and `qsrv` rather than `qpk`; see [Quickdevice README](../packages/quickdevice/README.md#decisions) for path identity and inheritance rules.
 4. **Dependency Patcher (`packages/quickpack/src/patcher.zig`)**: Applies fail-closed unified diff `.patch` files and file replacements to fetched dependencies before compilation. `quickpack.lock` records SHA-256 digests for verification.
 
 ---
@@ -287,6 +288,7 @@ zig build quickmetal -Doptimize=ReleaseFast      # Build libquickmetal.dylib onl
 zig build metal-plugin-gpu-test                  # Live GPU test through a loaded libquickmetal.dylib
 zig build zigcheck                               # Source owner rules, including PLG-DLOPEN and PLG-METAL-C
 zig build qpk -Doptimize=ReleaseFast             # Build Quickpack CLI
+zig build qsrv -Doptimize=ReleaseFast            # Build Quickserve CLI
 zig build qquant -Doptimize=ReleaseFast          # Build Quickquant CLI
 zig build quickdevice -Doptimize=ReleaseFast     # Build Quickdevice CLI
 zig build quickdevice-lib -Doptimize=ReleaseFast # Build libquickdevice + zig-out/include/quickdevice.h
