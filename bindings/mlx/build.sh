@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
     --python) python=$2; shift 2 ;;
     --qs) qs=$2; shift 2 ;;
     --stock) stock=$2; shift 2 ;;
-    --out) out=$2; shift 2 ;;
+    --out) out=$2; [[ -n $out ]] || { echo "build.sh: --out must not be empty" >&2; exit 2; }; shift 2 ;;
     --dtype-rules) rules=$2; shift 2 ;;
     --jobs) jobs=$2; shift 2 ;;
     *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
@@ -140,7 +140,7 @@ clang++ -bundle -o "$core" "${objs[@]}" -Wl,@"$nb/cmake/darwin-ld-cpython.sym"
 package() {
   local backend=$1 version=$2 libdir=$3; shift 3
   local pkg="$out/$backend/mlx"
-  rm -rf "$out/$backend"
+  rm -rf "${out:?}/${backend:?}"
   mkdir -p "$pkg/lib"
   cp -R "$here/vendor/python/mlx/." "$pkg/"
   find "$pkg" -name __pycache__ -prune -exec rm -rf {} +
