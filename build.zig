@@ -3145,26 +3145,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         });
-    } else blk: {
-        const wf = b.addWriteFiles();
-        const stub = wf.add("precompiled_metallibs.zig",
-            \\pub const Entry = struct {
-            \\    name: []const u8,
-            \\    source_sha256: [32]u8,
-            \\    lang_ver: u32,
-            \\    math_mode: c_int,
-            \\    metallib: []const u8,
-            \\};
-            \\pub const precompile_enabled: bool = false;
-            \\pub const entries: []const Entry = &.{};
-            \\
-        );
-        break :blk b.createModule(.{
-            .root_source_file = stub,
-            .target = target,
-            .optimize = optimize,
-        });
-    };
+    } else core.precompiled_metallibs; // same empty stub; a second byte-identical copy is one file in two modules
 
     // Remote Apple Silicon GPU verification suite (Metal + Metal 4.0 NAX MPP).
     const gpu_test_mod = b.createModule(.{
