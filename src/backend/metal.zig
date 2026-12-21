@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const qs_image_opts = @import("qs_image_opts");
 const qs_metal_c = @import("qs_metal_c");
 const qd_observe = @import("qd_observe");
 const capability = @import("capability");
@@ -59,6 +60,7 @@ const c_impl = struct {
     pub extern "c" fn qs_buffer_release(buf: ?*anyopaque) void;
     pub extern "c" fn qs_buffer_contents(buf: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_buffer_length(buf: ?*anyopaque) usize;
+    pub extern "c" fn qs_buffer_copy_to_host(queue: ?*anyopaque, buf: ?*anyopaque, dst: ?*anyopaque, len: usize) c_int;
 
     pub extern "c" fn qs_library_register_precompiled(
         source_sha256: *const [32]u8,
@@ -92,6 +94,8 @@ const c_impl = struct {
         n_constants: u32,
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
+        out_written_slots: ?*u32,
+        out_has_written_slots: ?*u8,
     ) ?*anyopaque;
     pub extern "c" fn qs_pipeline_compile_metallib(
         dev: ?*anyopaque,
@@ -102,6 +106,8 @@ const c_impl = struct {
         n_constants: u32,
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
+        out_written_slots: ?*u32,
+        out_has_written_slots: ?*u8,
     ) ?*anyopaque;
     pub extern "c" fn qs_pipeline_static_tg_memory_length(pso: ?*anyopaque) u32;
     pub extern "c" fn qs_pipeline_release(pso: ?*anyopaque) void;
@@ -163,12 +169,41 @@ const c_impl = struct {
     pub extern "c" fn qs_cmdbuf_commit_and_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
     pub extern "c" fn qs_cmdbuf_release(cb: ?*anyopaque) void;
     pub const checkPrecompiledHitOrMissForTest = checkPrecompiledHitOrMiss;
+    pub const bufferViewForVerify = verify_c_impl.bufferViewForVerify;
+    pub const copyBufferToHostForVerify = verify_c_impl.copyBufferToHostForVerify;
 };
 
-/// Test-only access to raw Metal C symbols (PG-V1 / F8): non-test callers MUST go through
-/// `hal.VTable` so host C never dereferences handles created by a dynamically loaded plugin.
+const verify_c_impl = struct {
+    /// Read-only buffer view helper for `-Dverify-readonly-inputs` (#875): returns the direct
+    /// host pointer (or `null` for `MTLStorageModePrivate`) and total backing byte length.
+    pub fn bufferViewForVerify(buf: *anyopaque) struct { ptr: ?[*]const u8, len: usize } {
+        if (comptime !is_macos) return .{ .ptr = null, .len = 0 };
+        const p = c_impl.qs_buffer_contents(buf);
+        const len = c_impl.qs_buffer_length(buf);
+        return .{
+            .ptr = if (p) |raw| @ptrCast(raw) else null,
+            .len = len,
+        };
+    }
+
+    /// Copy a Metal buffer (including `MTLStorageModePrivate` via a shared staging blit on `queue`)
+    /// into `dst` for `-Dverify-readonly-inputs` hashing (#875).
+    pub fn copyBufferToHostForVerify(queue: *anyopaque, buf: *anyopaque, dst: []u8) Error!void {
+        if (comptime !is_macos) return Error.UnsupportedOperation;
+        if (dst.len == 0) return;
+        if (c_impl.qs_buffer_copy_to_host(queue, buf, dst.ptr, dst.len) != 0) {
+            return Error.CommandBufferExecutionFailed;
+        }
+    }
+};
+
+/// Test-only (and `-Dverify-readonly-inputs` buffer-inspection) access to raw Metal C helpers
+/// (PG-V1 / F8): non-test production callers MUST go through `hal.VTable` so host C never
+/// dereferences handles created by a dynamically loaded plugin.
 pub const c = if (builtin.is_test)
     c_impl
+else if (qs_image_opts.verify_readonly_inputs)
+    verify_c_impl
 else
     @compileError("backend.metal.c is test-only; route Metal calls through hal.VTable");
 
@@ -515,6 +550,8 @@ fn compileMslWith(
     constants: []const hal.FnConstant,
     out_max_tg: *u32,
     out_simd_w: *u32,
+    out_written_slots: *u32,
+    out_has_written_slots: *u8,
 ) Error!?*anyopaque {
     registerPrecompiledLibraries();
     const lang_ver = try resolveMetalLangVer(dev);
@@ -539,6 +576,8 @@ fn compileMslWith(
         @intCast(constants.len),
         out_max_tg,
         out_simd_w,
+        out_written_slots,
+        out_has_written_slots,
     );
 }
 
@@ -554,6 +593,8 @@ fn compileWithConstants(
     const cs_ptr: ?[*]const hal.FnConstant = if (constants.len == 0) null else constants.ptr;
     var max_tg: u32 = 0;
     var simd_w: u32 = 0;
+    var written_slots: u32 = 0;
+    var has_written_slots: u8 = 0;
     const pso = switch (lang) {
         .msl => blk: {
             const compiled = try compileMslWith(
@@ -565,6 +606,8 @@ fn compileWithConstants(
                 constants,
                 &max_tg,
                 &simd_w,
+                &written_slots,
+                &has_written_slots,
             );
             if (compiled != null and comptime precompiled_metallibs.precompile_enabled) {
                 const lang_ver = try resolveMetalLangVer(dev);
@@ -590,6 +633,8 @@ fn compileWithConstants(
                 @intCast(constants.len),
                 &max_tg,
                 &simd_w,
+                &written_slots,
+                &has_written_slots,
             );
         },
         else => return Error.UnsupportedOperation,
@@ -600,6 +645,7 @@ fn compileWithConstants(
         .max_threads_per_block = max_tg,
         .warp_size = simd_w,
         .static_tg_memory_bytes = static_tg_bytes,
+        .written_slots = if (has_written_slots != 0) written_slots else null,
     };
 }
 
@@ -1164,11 +1210,15 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
             _: u32,
             out_max_tg: ?*u32,
             out_simd_w: ?*u32,
+            out_written: ?*u32,
+            out_has_written: ?*u8,
         ) ?*anyopaque {
             captured_lang_ver = lang_ver;
             captured_math_mode = math_mode;
             if (out_max_tg) |p| p.* = 1024;
             if (out_simd_w) |p| p.* = 32;
+            if (out_written) |p| p.* = 0;
+            if (out_has_written) |p| p.* = 1;
             return @ptrCast(&dummy_pso);
         }
     };
@@ -1179,6 +1229,8 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
     var dummy_dev: u8 = 0;
     var max_tg: u32 = 0;
     var simd_w: u32 = 0;
+    var written: u32 = 0;
+    var has_written: u8 = 0;
     const pso = try compileMslWith(
         Spy.compile,
         @ptrCast(&dummy_dev),
@@ -1188,12 +1240,15 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
         &.{},
         &max_tg,
         &simd_w,
+        &written,
+        &has_written,
     );
     try std.testing.expect(pso != null);
     try std.testing.expectEqual(@as(u32, (4 << 16) | 1), Spy.captured_lang_ver);
     try std.testing.expectEqual(@as(c_int, @intFromEnum(MathMode.precise)), Spy.captured_math_mode);
     try std.testing.expectEqual(@as(u32, 1024), max_tg);
     try std.testing.expectEqual(@as(u32, 32), simd_w);
+    try std.testing.expectEqual(@as(u8, 1), has_written);
 
     // Also verify a distinct non-4.0 version (Metal 3.2) propagates identically.
     g_metal_lang_ver.store((3 << 16) | 2, .release);
@@ -1206,6 +1261,8 @@ test "metal.compileMslWith: forwards latched metal language version to C compile
         &.{},
         &max_tg,
         &simd_w,
+        &written,
+        &has_written,
     );
     try std.testing.expectEqual(@as(u32, (3 << 16) | 2), Spy.captured_lang_ver);
 }

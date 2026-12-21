@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const qs_image_opts = @import("qs_image_opts");
 const op_contract = @import("op_contract");
 const quickdevice = @import("quickdevice");
 const types = @import("types.zig");
@@ -242,6 +243,7 @@ pub const Device = struct {
             .max_tg_threads = ck.max_threads_per_block,
             .simd_width = ck.warp_size,
             .static_tg_memory_bytes = ck.static_tg_memory_bytes,
+            .written_slots = ck.written_slots,
             .math_mode = math_mode,
             .kernel_id = op_contract.pipelineKernelId(fn_name_z),
         };
@@ -292,6 +294,11 @@ pub const Stream = struct {
         if (!self.supportsResidency()) return;
         self.vt.residencyCommit.?(self.raw);
     }
+
+    /// Flush dirty residency registrations before an isolated `-Dverify-readonly-inputs` commit (#875).
+    pub fn flushResidencyForVerify(vt: *const hal.VTable, queue_raw: *anyopaque) void {
+        if (vt.residencyCommit) |rc| rc(queue_raw);
+    }
 };
 
 pub const Queue = Stream;
@@ -340,6 +347,12 @@ pub const Pipeline = struct {
     simd_width: u32,
     /// Static threadgroup memory length reported by the backend, or `null` when unavailable.
     static_tg_memory_bytes: ?u32,
+    /// Bitmask of buffer binding slots (`0..30`) with write access reported by Metal reflection
+    /// (`MTLPipelineOptionBindingInfo`), or `null` when reflection is unavailable.
+    written_slots: ?u32 = null,
+    /// Optional kernel entry name populated by `PipelineCache` when `-Dverify-readonly-inputs`
+    /// is enabled so read-only violation diagnostics name the offending kernel (#875).
+    verify_name: []const u8 = "",
     math_mode: MathMode,
     kernel_id: u64 = 0,
 
@@ -374,6 +387,7 @@ pub const PipelineCache = struct {
     const CacheEntry = struct {
         key: u64,
         pipe: Pipeline,
+        verify_name_owned: ?[]u8 = null,
     };
 
     const FastSet = struct {
@@ -400,6 +414,7 @@ pub const PipelineCache = struct {
         while (it.next()) |entry_ptr| {
             const entry = entry_ptr.*;
             entry.pipe.deinit();
+            if (entry.verify_name_owned) |nm| self.allocator.free(nm);
             self.allocator.destroy(entry);
         }
         self.map.deinit(self.allocator);
@@ -525,11 +540,22 @@ pub const PipelineCache = struct {
             compiled.deinit();
             return Error.OutOfMemory;
         };
+        const owned_name: ?[]u8 = if (comptime qs_image_opts.verify_readonly_inputs)
+            self.allocator.dupe(u8, fn_name_z) catch {
+                self.allocator.destroy(entry);
+                compiled.deinit();
+                return Error.OutOfMemory;
+            }
+        else
+            null;
+        if (owned_name) |nm| compiled.verify_name = nm;
         entry.* = .{
             .key = key,
             .pipe = compiled,
+            .verify_name_owned = owned_name,
         };
         self.map.put(self.allocator, key, entry) catch {
+            if (owned_name) |nm| self.allocator.free(nm);
             self.allocator.destroy(entry);
             compiled.deinit();
             return Error.OutOfMemory;

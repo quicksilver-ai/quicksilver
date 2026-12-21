@@ -39,7 +39,55 @@ test "gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayG
     defer ev.deinit();
 
     // Direct CustomKernel dispatch with SharedEvent signal (value 1).
-    {
+    // Under `-Dverify-readonly-inputs`, direct dispatch on a caller-owned live encoder is refused;
+    // exercise that refusal and record into a ReplayGraph for verified execution.
+    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        {
+            var cb_refuse = try ctx.beginCommandBuffer(true);
+            defer cb_refuse.release();
+            var enc_refuse = try cb_refuse.beginCompute();
+            try std.testing.expectError(
+                qs.Error.UnsupportedOperation,
+                qs.custom_kernel.dispatch(
+                    std.testing.allocator,
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc_refuse,
+                    desc,
+                    &.{ a, b },
+                    &.{out1},
+                    &.{.{ .name = "SCALE_INT", .value = .{ .int = 3 } }},
+                    .{ 256, 1, 1 },
+                    .{ 64, 1, 1 },
+                ),
+            );
+            enc_refuse.end();
+        }
+        var g1 = qs.ReplayGraph.init(std.testing.allocator);
+        defer g1.deinit();
+        var rec: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try rec.attachRecorder(&g1);
+        try qs.custom_kernel.dispatch(
+            std.testing.allocator,
+            ctx.dev,
+            &ctx.pipelines,
+            &rec,
+            desc,
+            &.{ a, b },
+            &.{out1},
+            &.{.{ .name = "SCALE_INT", .value = .{ .int = 3 } }},
+            .{ 256, 1, 1 },
+            .{ 64, 1, 1 },
+        );
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        if (a.owner) |own| try cb.addGraphHold(own);
+        var enc = try cb.beginCompute();
+        try g1.replay(&enc, &.{});
+        enc.end();
+        try cb.signalSharedEvent(ev, 1);
+        _ = try cb.commitAndWait();
+    } else {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         try qs.custom_kernel.dispatch(
@@ -1805,5 +1853,138 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
         try std.testing.expectEqual(@as(?*anyopaque, raw_slice.mtl_buf), conflict.b.mtl_buf);
 
         try std.testing.expectError(qs.Error.UnsupportedOperation, graph.scheduleConcurrentGraph(&allocs, cap_arena.buf.raw, 0, false));
+    }
+}
+
+test "gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    // 1. MTLPipelineOptionBindingInfo reflection across:
+    //   slot 0: const device float*        (read-only -> bit 0 clear)
+    //   slot 1: const constant float&      (read-only -> bit 1 clear)
+    //   slot 2: device float*              (written -> bit 2 set)
+    //   slot 3: device atomic<uint>*       (atomic write -> bit 3 set)
+    //   slot 4: device float*              (read-only body, declared device -> bit 4 set)
+    //   slot 5: const device float*        (cast-away const write -> bit 5 clear; caught by verify mode)
+    const refl_msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void qs_p875_refl(
+        \\    const device float* ro_dev [[buffer(0)]],
+        \\    const constant float& ro_const [[buffer(1)]],
+        \\    device float* rw_dev [[buffer(2)]],
+        \\    device atomic<uint>* rw_atom [[buffer(3)]],
+        \\    device float* dev_only_read [[buffer(4)]],
+        \\    const device float* cast_write [[buffer(5)]],
+        \\    uint tid [[thread_position_in_grid]]) {
+        \\    float v = ro_dev[tid] + ro_const + dev_only_read[tid];
+        \\    rw_dev[tid] = v;
+        \\    atomic_fetch_add_explicit(&rw_atom[0], 1u, memory_order_relaxed);
+        \\    ((device float*)cast_write)[tid] = v;
+        \\}
+    ;
+    const pso_refl = try ctx.pipelines.getOrCompile(ctx.dev, refl_msl, "qs_p875_refl", .fast);
+    const mask = pso_refl.written_slots orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, (1 << 2) | (1 << 3) | (1 << 4)), mask);
+
+    // 2. Compiler-checked signature: a plain write to an undeclared input fails compilation,
+    //    while declaring `write_inputs = 1 << 0` emits `device float*` and reflects slot 0 written.
+    var arena = try qs.Arena.init(ctx.dev, 64 * 1024);
+    defer arena.deinit();
+    const x_t = try arena.allocTensor(&.{16}, .float32);
+    const y_t = try arena.allocTensor(&.{16}, .float32);
+    @memset(x_t.hostSlice(f32).?, 1.0);
+    @memset(y_t.hostSlice(f32).?, 0.0);
+
+    const plain_write_ro: qs.custom_kernel.KernelDesc = .{
+        .name = "cbc_plain_write_ro",
+        .input_names = &.{"x"},
+        .output_names = &.{"y"},
+        .source = "uint i = thread_position_in_grid.x; if (i < 16u) { x[i] = 2.0f; y[i] = x[i]; }",
+        .write_inputs = 0,
+    };
+    {
+        var gen_bad = try qs.custom_kernel.generateSource(std.testing.allocator, plain_write_ro, &.{x_t}, &.{y_t}, &.{});
+        defer gen_bad.deinit(std.testing.allocator);
+        try std.testing.expectError(
+            qs.Error.PipelineCompileFailed,
+            ctx.pipelines.getOrCompile(ctx.dev, gen_bad.source, gen_bad.fn_name_z, .fast),
+        );
+    }
+    var plain_write_rw = plain_write_ro;
+    plain_write_rw.name = "cbc_plain_write_rw";
+    plain_write_rw.write_inputs = 1 << 0;
+    {
+        var gen_ok = try qs.custom_kernel.generateSource(std.testing.allocator, plain_write_rw, &.{x_t}, &.{y_t}, &.{});
+        defer gen_ok.deinit(std.testing.allocator);
+        const pso_ok = try ctx.pipelines.getOrCompile(ctx.dev, gen_ok.source, gen_ok.fn_name_z, .fast);
+        const ok_ws = pso_ok.written_slots orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1)), ok_ws);
+        try std.testing.expectEqual(
+            @as(u32, 1 << 0),
+            try qs.custom_kernel.writtenInputsFromPipeline(pso_ok, &.{x_t}, gen_ok.shape_infos),
+        );
+    }
+
+    // 3. Under `-Dverify-readonly-inputs`:
+    //    (a) ReplayGraph catches a cast-away write to an undeclared read-only input (`ImmutableBuffer`).
+    //    (b) ReplayGraph passes when a shared backing buffer (`arena`) has a declared-written input
+    //        mutated in place while the read-only input on the same backing buffer is untouched.
+    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        const ro_shared = try arena.allocTensor(&.{16}, .float32);
+        const rw_shared = try arena.allocTensor(&.{16}, .float32);
+        const out_shared = try arena.allocTensor(&.{16}, .float32);
+        @memset(ro_shared.hostSlice(f32).?, 3.0);
+        @memset(rw_shared.hostSlice(f32).?, 4.0);
+        @memset(out_shared.hostSlice(f32).?, 0.0);
+
+        // (a) Undeclared cast-away write on `ro_shared` MUST fail verify with ImmutableBuffer.
+        const cast_desc: qs.custom_kernel.KernelDesc = .{
+            .name = "cbc_replay_cast_escape",
+            .input_names = &.{"ro_in"},
+            .output_names = &.{"out"},
+            .source = "uint i = thread_position_in_grid.x; if (i < 16u) { ((device float*)ro_in)[i] = 99.0f; out[i] = 1.0f; }",
+            .write_inputs = 0,
+        };
+        var g_bad = qs.ReplayGraph.init(std.testing.allocator);
+        defer g_bad.deinit();
+        var rec_bad: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try rec_bad.attachRecorder(&g_bad);
+        try qs.custom_kernel.dispatch(std.testing.allocator, ctx.dev, &ctx.pipelines, &rec_bad, cast_desc, &.{ro_shared}, &.{out_shared}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 });
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginCompute();
+            try std.testing.expectError(qs.Error.ImmutableBuffer, g_bad.replay(&enc, &.{}));
+            enc.end();
+        }
+
+        // (b) Shared backing buffer: declared-written `rw_shared` mutated while `ro_shared` untouched -> PASS.
+        @memset(ro_shared.hostSlice(f32).?, 3.0);
+        const good_shared_desc: qs.custom_kernel.KernelDesc = .{
+            .name = "cbc_replay_shared_backing_ok",
+            .input_names = &.{ "ro_in", "rw_in" },
+            .output_names = &.{"out"},
+            .source = "uint i = thread_position_in_grid.x; if (i < 16u) { rw_in[i] = ro_in[i] + 10.0f; out[i] = rw_in[i]; }",
+            .write_inputs = 1 << 1,
+        };
+        var g_ok = qs.ReplayGraph.init(std.testing.allocator);
+        defer g_ok.deinit();
+        var rec_ok: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try rec_ok.attachRecorder(&g_ok);
+        try qs.custom_kernel.dispatch(std.testing.allocator, ctx.dev, &ctx.pipelines, &rec_ok, good_shared_desc, &.{ ro_shared, rw_shared }, &.{out_shared}, &.{}, .{ 16, 1, 1 }, .{ 16, 1, 1 });
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            if (ro_shared.owner) |own| try cb.addGraphHold(own);
+            var enc = try cb.beginCompute();
+            try g_ok.replay(&enc, &.{});
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(@as(f32, 13.0), rw_shared.hostSlice(f32).?[0]);
+        try std.testing.expectEqual(@as(f32, 13.0), out_shared.hostSlice(f32).?[0]);
     }
 }

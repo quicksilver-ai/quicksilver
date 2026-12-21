@@ -476,12 +476,27 @@ inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.Buff
     return root.wave_engine.BufferRef.fromPtr(b.tensor.mtl_buf, is_inline, is_managed, is_write);
 }
 
+/// Explicit input write-access tag for `wavePrepareOp` and `recordCapturedExternalBoxes`:
+/// built-in ops pass `.read_only`, while custom Metal kernels pass `.custom_reflected` populated
+/// from the compiled pipeline's Metal reflection (`writtenInputsFromPipeline`, #875).
+const InputWriteAccess = union(enum) {
+    read_only,
+    custom_reflected: u32,
+
+    inline fn isWritten(self: InputWriteAccess, idx: usize) bool {
+        return switch (self) {
+            .read_only => false,
+            .custom_reflected => |mask| root.op_contract.isWriteInputSlot(mask, idx),
+        };
+    }
+};
+
 fn wavePrepareOp(
     we: *root.WaveEngine,
     enc: *ext.Encoder,
     inputs: []const *ArrayBox,
     outputs: []const *ArrayBox,
-    write_set: ?ext.custom_kernel.WriteSet,
+    input_access: InputWriteAccess,
 ) void {
     if (!we.enabled) return;
     const total = inputs.len + outputs.len;
@@ -505,8 +520,7 @@ fn wavePrepareOp(
 
     var idx: usize = 0;
     for (inputs, 0..) |ib, i| {
-        const is_write = if (write_set) |ws| ws.isWritten(i) else false;
-        refs[idx] = boxToWaveRef(ib, is_write);
+        refs[idx] = boxToWaveRef(ib, input_access.isWritten(i));
         idx += 1;
     }
     for (outputs) |ob| {
@@ -2370,7 +2384,7 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
 fn recordCapturedExternalBoxes(
     sess: *ActiveSession,
     boxes: []const *ArrayBox,
-    write_set: ?ext.custom_kernel.WriteSet,
+    input_access: InputWriteAccess,
     all_written: bool,
 ) void {
     const ret_list = sess.capture_retained orelse return;
@@ -2382,7 +2396,7 @@ fn recordCapturedExternalBoxes(
             .tiny_const, .pooled_buf, .managed_payload => {
                 if (rb.storage == .managed_payload) {
                     sess.capture_saw_managed_read = true;
-                    const is_written = all_written or if (write_set) |ws| ws.isWritten(idx) else false;
+                    const is_written = all_written or input_access.isWritten(idx);
                     if (is_written) {
                         sess.capture_saw_managed_write = true;
                     }
@@ -2518,10 +2532,10 @@ fn encodeOpImpl(
         }
         const eff_outputs: []const *ArrayBox = if (comptime has_alloc) alloc_out else outputs;
         if (sess.record_only) {
-            recordCapturedExternalBoxes(sess, inputs, null, false);
-            recordCapturedExternalBoxes(sess, eff_outputs, null, true);
+            recordCapturedExternalBoxes(sess, inputs, .read_only, false);
+            recordCapturedExternalBoxes(sess, eff_outputs, .read_only, true);
         } else if (sess.wave_engine) |we| {
-            wavePrepareOp(we, sess.enc, inputs, eff_outputs, null);
+            wavePrepareOp(we, sess.enc, inputs, eff_outputs, .read_only);
         }
         const sess_ep = sess.currentEpoch();
         if (sess_ep != EPOCH_NONE) {
@@ -2572,7 +2586,7 @@ fn encodeOpImpl(
         }
     }
     const enc = st.activeEncoderLocked();
-    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, null);
+    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, .read_only);
     const before = enc.dispatch_count;
     if (comptime has_alloc) {
         try @call(.auto, body, .{ &rt.ctx, enc, eff_outputs } ++ args);
@@ -2599,27 +2613,28 @@ fn boxIsCaptureRetained(box: *const ArrayBox) bool {
 }
 
 /// Validate explicitly declared `write_inputs` custom-kernel inputs before allocating outputs,
-/// copying non-contiguous inputs, or mutating session/wave-engine state (#813).
-///
-/// Applies ONLY when the kernel has a declared write mask (`declared_write_inputs != null`);
-/// undeclared kernels never trigger these guards (following #875's `WriteSet` design).
+/// copying non-contiguous inputs, or mutating session/wave-engine state (#813, #875).
 ///
 /// 1. Always fail closed (`Error.ImmutableBuffer`) when a declared writable slot targets
-///    immutable storage (`.managed_payload` or `.tiny_const`, matching #875).
-/// 2. Under `QUICKSILVER_STRICT_COW=1` (`root.types.resolveStrictCowForCustomWrites`), fail closed
+///    immutable storage (`.managed_payload` or `.tiny_const`).
+/// 2. Always fail closed (`Error.UnsupportedOperation`) when a declared writable slot targets
+///    an inline-only tensor (`mtl_buf == null and inline_ptr != null`).
+/// 3. Under `QUICKSILVER_STRICT_COW=1` (`root.types.resolveStrictCowForCustomWrites`), fail closed
 ///    (`Error.SharedBufferAlias`) when a declared writable slot or any ancestor along its
 ///    `.view_of` chain has another live CPU owner (via tear-free `Hold.cpuRefCount()`).
 fn validateCustomWriteInputs(
     inputs: []const *ArrayBox,
-    declared_write_inputs: ?u32,
+    write_in_mask: u32,
     caller_retained_inputs: bool,
     strict_cow_env_default: bool,
 ) ext.Error!void {
-    const write_in_mask = declared_write_inputs orelse return;
     if (write_in_mask == 0) return;
     const strict_cow = root.types.resolveStrictCowForCustomWrites(strict_cow_env_default);
     for (inputs, 0..) |ib, idx| {
         if (!root.op_contract.isWriteInputSlot(write_in_mask, idx)) continue;
+        if (ib.tensor.mtl_buf == null and ib.tensor.inline_ptr != null) {
+            return ext.Error.UnsupportedOperation;
+        }
         const rb = ib.rootBox();
         if (rb.storage == .managed_payload or rb.storage == .tiny_const) {
             return ext.Error.ImmutableBuffer;
@@ -2658,19 +2673,61 @@ fn validateCustomWriteInputs(
     }
 }
 
+fn buildVerifyBindingsForCustomOp(
+    inputs: []const *ArrayBox,
+    outputs: []const *ArrayBox,
+    reflected_write_inputs: u32,
+    input_names: []const []const u8,
+    out: *[ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.VerifyBinding,
+) usize {
+    var n: usize = 0;
+    for (inputs, 0..) |ib, idx| {
+        const mb = ib.tensor.mtl_buf orelse continue;
+        if (n >= out.len) break;
+        const is_w = root.op_contract.isWriteInputSlot(reflected_write_inputs, idx);
+        const nm: []const u8 = if (idx < input_names.len) input_names[idx] else "";
+        out[n] = .{
+            .mtl_buf = mb,
+            .span_start = ib.tensor.byte_offset,
+            .span_end = ib.tensor.byte_offset +| ib.tensor.nbytes(),
+            .is_write = is_w,
+            .slot = @intCast(idx),
+            .name = nm,
+        };
+        n += 1;
+    }
+    for (outputs, 0..) |ob, oi| {
+        const mb = ob.tensor.mtl_buf orelse continue;
+        if (n >= out.len) break;
+        out[n] = .{
+            .mtl_buf = mb,
+            .span_start = ob.tensor.byte_offset,
+            .span_end = ob.tensor.byte_offset +| ob.tensor.nbytes(),
+            .is_write = true,
+            .slot = @intCast(inputs.len + oi),
+            .name = "",
+        };
+        n += 1;
+    }
+    return n;
+}
+
 /// Allocates custom-kernel outputs (using `.timeline` when encoding into stream 0's timeline CB,
 /// or `.idle`/arena in sessions) and encodes the custom Metal kernel in the same call.
 fn encodeCustomOp(
     inputs: []const *ArrayBox,
     out_specs: []const OutputSpec,
     alloc_out: []*ArrayBox,
-    write_set: ext.custom_kernel.WriteSet,
+    reflected_write_inputs: u32,
+    kernel_name: []const u8,
+    input_names: []const []const u8,
     comptime body: anytype,
     args: anytype,
 ) ext.Error!void {
     std.debug.assert(out_specs.len == alloc_out.len);
     var n_alloc: usize = 0;
     errdefer for (alloc_out[0..n_alloc]) |ob| ob.release();
+    const input_access: InputWriteAccess = .{ .custom_reflected = reflected_write_inputs };
 
     if (tls_session) |sess| {
         for (out_specs, 0..) |spec, i| {
@@ -2679,12 +2736,12 @@ fn encodeCustomOp(
         }
         const eff_outputs: []const *ArrayBox = alloc_out;
         if (sess.record_only) {
-            recordCapturedExternalBoxes(sess, inputs, write_set, false);
-            recordCapturedExternalBoxes(sess, eff_outputs, null, true);
-            if (write_set.basis == .declared and write_set.may_write != 0) {
+            recordCapturedExternalBoxes(sess, inputs, input_access, false);
+            recordCapturedExternalBoxes(sess, eff_outputs, .read_only, true);
+            if (reflected_write_inputs != 0) {
                 if (sess.capture_in_specs) |in_specs| {
                     for (inputs, 0..) |ib, idx| {
-                        if (!write_set.isWritten(idx)) continue;
+                        if (!input_access.isWritten(idx)) continue;
                         if (ib.tensor.patch_id) |pid| {
                             if (pid < in_specs.items.len) {
                                 in_specs.items[pid].explicit_custom_write = true;
@@ -2693,13 +2750,31 @@ fn encodeCustomOp(
                     }
                 }
             }
+        } else if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+            for (inputs) |ib| ib.rootBox().ensureGpuResident();
+            for (eff_outputs) |ob| ob.rootBox().ensureGpuResident();
+            ext.device.Stream.flushResidencyForVerify(sess.ctx.queue.vt, sess.ctx.queue.raw);
+            const vctx = try sess.enc.verifyFlushQueueForCustom();
+            defer sess.enc.verifyReopenAfterCustom(vctx.queue_raw) catch {};
+            var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.VerifyBinding = undefined;
+            const n_vb = buildVerifyBindingsForCustomOp(inputs, eff_outputs, reflected_write_inputs, input_names, &vbinds);
+            var before_hashes: [ext.types.MAX_METAL_BUFFERS]u64 = undefined;
+            try ext.custom_kernel.snapshotReadOnlyHashes(vctx.queue_raw, vbinds[0..n_vb], &before_hashes);
+            var iso_cb = try sess.ctx.beginCommandBuffer(false);
+            defer iso_cb.release();
+            var iso_enc = try iso_cb.beginCompute();
+            try @call(.auto, body, .{ sess.ctx, &iso_enc, eff_outputs } ++ args);
+            iso_enc.end();
+            _ = try iso_cb.commitAndWait();
+            try ext.custom_kernel.checkReadOnlyHashes(vctx.queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
+            return;
         } else if (sess.wave_engine) |we| {
-            wavePrepareOp(we, sess.enc, inputs, eff_outputs, write_set);
+            wavePrepareOp(we, sess.enc, inputs, eff_outputs, input_access);
         }
         const sess_ep = sess.currentEpoch();
         if (sess_ep != EPOCH_NONE) {
             for (inputs, 0..) |ib, idx| {
-                if (write_set.isWritten(idx)) {
+                if (input_access.isWritten(idx)) {
                     ib.markWritten(sess_ep);
                 } else {
                     ib.markUsed(sess_ep);
@@ -2730,10 +2805,41 @@ fn encodeCustomOp(
     const st = &rt.streams[0];
     _ = std.c.pthread_mutex_lock(&st.mu);
     defer _ = std.c.pthread_mutex_unlock(&st.mu);
+
+    if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+        if (st.isEagerOpenLocked()) {
+            try st.flushEagerLocked();
+        }
+        for (inputs) |ib| ib.rootBox().ensureGpuResident();
+        for (eff_outputs) |ob| ob.rootBox().ensureGpuResident();
+        ext.device.Stream.flushResidencyForVerify(rt.ctx.queue.vt, rt.ctx.queue.raw);
+        // Wait for all prior work on stream 0's FIFO Metal queue before hashing read-only inputs.
+        {
+            var fence_cb = try rt.ctx.beginCommandBuffer(false);
+            defer fence_cb.release();
+            _ = try fence_cb.commitAndWait();
+        }
+        const queue_raw = rt.ctx.queue.raw;
+        var vbinds: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.VerifyBinding = undefined;
+        const n_vb = buildVerifyBindingsForCustomOp(inputs, eff_outputs, reflected_write_inputs, input_names, &vbinds);
+        var before_hashes: [ext.types.MAX_METAL_BUFFERS]u64 = undefined;
+        try ext.custom_kernel.snapshotReadOnlyHashes(queue_raw, vbinds[0..n_vb], &before_hashes);
+        {
+            var iso_cb = try rt.ctx.beginCommandBuffer(false);
+            defer iso_cb.release();
+            var iso_enc = try iso_cb.beginCompute();
+            try @call(.auto, body, .{ &rt.ctx, &iso_enc, eff_outputs } ++ args);
+            iso_enc.end();
+            _ = try iso_cb.commitAndWait();
+        }
+        try ext.custom_kernel.checkReadOnlyHashes(queue_raw, kernel_name, vbinds[0..n_vb], &before_hashes);
+        return;
+    }
+
     try st.openEagerLocked();
     const ep = st.openEpochLocked();
     for (inputs, 0..) |ib, idx| {
-        if (write_set.isWritten(idx)) {
+        if (input_access.isWritten(idx)) {
             ib.markWritten(ep);
         } else {
             ib.markUsed(ep);
@@ -2746,7 +2852,7 @@ fn encodeCustomOp(
         }
     }
     const enc = st.activeEncoderLocked();
-    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, write_set);
+    wavePrepareOp(&st.wave_engine, enc, inputs, eff_outputs, input_access);
     const before = enc.dispatch_count;
     try @call(.auto, body, .{ &rt.ctx, enc, eff_outputs } ++ args);
     const added = enc.dispatch_count -| before;
@@ -3659,6 +3765,13 @@ pub const NativeGraph = struct {
                 .scheduled;
 
             const before = enc.dispatch_count;
+            if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+                for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
+                for (fresh_outs) |opt_fb| {
+                    if (opt_fb) |fb| fb.rootBox().ensureGpuResident();
+                }
+                ext.device.Stream.flushResidencyForVerify(rt.ctx.queue.vt, rt.ctx.queue.raw);
+            }
             self.graph.replayWithMode(enc, pts, barrier_mode) catch |e| {
                 if (bt_enabled) {
                     enc.memoryBarrierBuffers();
@@ -3853,6 +3966,13 @@ pub const NativeGraph = struct {
                 .scheduled
             else
                 .none;
+            if (comptime ext.custom_kernel.VERIFY_READONLY_INPUTS) {
+                for (in_boxes) |ib| ib.rootBox().ensureGpuResident();
+                for (fresh_outs) |opt_fb| {
+                    if (opt_fb) |fb| fb.rootBox().ensureGpuResident();
+                }
+                ext.device.Stream.flushResidencyForVerify(rt.ctx.queue.vt, rt.ctx.queue.raw);
+            }
             try self.graph.replayWithMode(enc, pts, barrier_mode);
             if (any_copy_out) {
                 // Single barrier after final graph wave so all output copies run concurrently in 1 wave.
@@ -12063,7 +12183,7 @@ const KernelBox = struct {
     header: []u8,
     ensure_row_contiguous: bool,
     atomic_outputs: bool,
-    declared_write_inputs: ?u32 = null,
+    write_inputs: u32 = 0,
     applied: bool = false,
     shape_infos: [ext.types.MAX_METAL_BUFFERS]ext.custom_kernel.ShapeInfo = @splat(.{}),
     pso_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -12177,8 +12297,7 @@ pub fn mlx_fast_metal_kernel_new(
 }
 
 /// Explicitly declare the writable-input bitmask on a `mlx_fast_metal_kernel` handle (`KernelBox`).
-/// - `0xFFFF_FFFF` clears the declaration (undeclared: `WriteSet.resolve` treats every mutable
-///   buffer-bound input as potentially written, exempting `.managed_payload` and `.tiny_const`).
+/// - `0xFFFF_FFFF` maps to `0` ("writes no inputs", matching undeclared MLX semantics).
 /// - Otherwise every set bit must be `< input_names.len` and `< MAX_METAL_BUFFERS` (bit 31 is
 ///   always refused).
 /// - Refuses calls after the kernel has been applied (`Error.UnsupportedOperation`).
@@ -12189,30 +12308,26 @@ pub fn setFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque, write_in_mask: u32) 
     defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
     if (kb.applied) return ext.Error.UnsupportedOperation;
     if (write_in_mask == 0xFFFF_FFFF) {
-        kb.declared_write_inputs = null;
+        kb.write_inputs = 0;
         return;
     }
-    try ext.custom_kernel.WriteSet.checkDeclared(write_in_mask, kb.input_names.len);
-    kb.declared_write_inputs = write_in_mask;
+    try ext.custom_kernel.checkDeclaredWriteInputs(write_in_mask, kb.input_names.len);
+    kb.write_inputs = write_in_mask;
 }
 
-/// Read the declared writable-input bitmask on a `mlx_fast_metal_kernel` handle (`0xFFFF_FFFF`
-/// when undeclared; for unit tests).
+/// Read the declared writable-input bitmask on a `mlx_fast_metal_kernel` handle (`0` when
+/// undeclared; for unit tests).
 pub fn getFastMetalKernelWriteMask(kernel_ctx: ?*anyopaque) ext.Error!u32 {
     const raw = kernel_ctx orelse return ext.Error.InvalidShape;
     const kb: *KernelBox = @ptrCast(@alignCast(raw));
     _ = std.c.pthread_mutex_lock(&kb.pso_mu);
     defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
-    return kb.declared_write_inputs orelse 0xFFFF_FFFF;
+    return kb.write_inputs;
 }
 
-/// Read the optional declared writable-input mask (`null` = undeclared; for unit tests).
-pub fn getFastMetalKernelDeclaredWriteInputs(kernel_ctx: ?*anyopaque) ext.Error!?u32 {
-    const raw = kernel_ctx orelse return ext.Error.InvalidShape;
-    const kb: *KernelBox = @ptrCast(@alignCast(raw));
-    _ = std.c.pthread_mutex_lock(&kb.pso_mu);
-    defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
-    return kb.declared_write_inputs;
+/// Read the declared writable-input mask (`0` = writes no inputs; for unit tests).
+pub fn getFastMetalKernelDeclaredWriteInputs(kernel_ctx: ?*anyopaque) ext.Error!u32 {
+    return getFastMetalKernelWriteMask(kernel_ctx);
 }
 
 /// Test-only helper: mark a `KernelBox` as applied to exercise post-apply declaration refusal
@@ -12371,13 +12486,13 @@ pub fn mlx_fast_metal_kernel_apply(
     const rt_ck = getRuntime() catch return -1;
     _ = std.c.pthread_mutex_lock(&kb.pso_mu);
     kb.applied = true;
-    const declared_write_inputs = kb.declared_write_inputs;
+    const write_inputs = kb.write_inputs;
     _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
 
-    // Validate original inputs ONCE before any `copyBoxContiguous` copy or output allocation (#813).
-    // Only declared masks trigger `ImmutableBuffer` / `SharedBufferAlias`; `iv.items` holds one
-    // retained ref per element for the call duration, so pass `true`.
-    validateCustomWriteInputs(orig_boxes[0..n_orig], declared_write_inputs, true, rt_ck.ctx.dev.env.strict_cow) catch |e| {
+    // Validate original inputs ONCE before any `copyBoxContiguous` copy or output allocation (#813, #875).
+    // Refuses declared writes to `.managed_payload`, `.tiny_const`, inline-only inputs, and
+    // (under `QUICKSILVER_STRICT_COW=1`) shared CPU-owned inputs.
+    validateCustomWriteInputs(orig_boxes[0..n_orig], write_inputs, true, rt_ck.ctx.dev.env.strict_cow) catch |e| {
         recordError(@errorName(e));
         return -1;
     };
@@ -12404,8 +12519,13 @@ pub fn mlx_fast_metal_kernel_apply(
     }
 
     const n_alloc = cfg.outputs.items.len;
+    var dummy_out_tensors: [16]ext.Tensor = undefined;
     for (cfg.outputs.items, 0..) |*spec, i| {
         out_specs[i] = .{ .dims = spec.shape[0..spec.ndim], .dt = spec.dtype };
+        dummy_out_tensors[i] = ext.Tensor.initContiguous(null, 0, null, spec.shape[0..spec.ndim], spec.dtype) catch |e| {
+            recordError(@errorName(e));
+            return -1;
+        };
     }
 
     var in_name_slices: [ext.types.MAX_METAL_BUFFERS][]const u8 = undefined;
@@ -12413,21 +12533,6 @@ pub fn mlx_fast_metal_kernel_apply(
     for (kb.input_names, 0..) |nm, i| in_name_slices[i] = nm;
     for (kb.output_names, 0..) |nm, i| out_name_slices[i] = nm;
 
-    // Decision 3(a): on the MLX-compat path, `.managed_payload` (mmap'd weights) and
-    // `.tiny_const` (shared small host-created constant ring) are immutable for undeclared kernels.
-    var immutable_inputs: u32 = 0;
-    for (in_boxes[0..n_in], 0..) |ib, i| {
-        const rb = ib.rootBoxConst();
-        if (rb.storage == .managed_payload or rb.storage == .tiny_const) {
-            immutable_inputs |= (@as(u32, 1) << @as(u5, @intCast(i)));
-        }
-    }
-    // Single WriteSet resolution per apply so encoder binding, barriers, epochs, and capture agree.
-    const write_set = ext.custom_kernel.WriteSet.resolve(
-        declared_write_inputs,
-        in_tensors[0..n_in],
-        immutable_inputs,
-    );
     const desc: ext.custom_kernel.KernelDesc = .{
         .name = kb.name,
         .input_names = in_name_slices[0..kb.input_names.len],
@@ -12436,7 +12541,7 @@ pub fn mlx_fast_metal_kernel_apply(
         .header = kb.header,
         .atomic_outputs = kb.atomic_outputs,
         .math_mode = if (rt_ck.ctx.dev.isMlxMathOrder()) .precise else .fast,
-        .write_inputs = declared_write_inputs,
+        .write_inputs = write_inputs,
     };
 
     // Fast O(1) specialization cache on KernelBox: skips 30 KB MSL source generation & scanning on hit!
@@ -12461,9 +12566,10 @@ pub fn mlx_fast_metal_kernel_apply(
             },
         }
     }
-    for (in_tensors[0..n_in]) |in_t| {
+    for (in_tensors[0..n_in], 0..) |in_t, i| {
+        const is_w = root.op_contract.isWriteInputSlot(write_inputs, i);
         const flags: u8 = (@as(u8, @intFromBool(in_t.ndim == 0)) << 1) |
-            @as(u8, @intFromBool(in_t.ndim > 0 and in_t.elemCount() < ext.custom_kernel.MAX_CONSTANT_ARRAY_SIZE));
+            @as(u8, @intFromBool(!is_w and in_t.ndim > 0 and in_t.elemCount() < ext.custom_kernel.MAX_CONSTANT_ARRAY_SIZE));
         const b2 = [_]u8{ @intFromEnum(in_t.dtype), flags };
         h.update(&b2);
     }
@@ -12473,103 +12579,110 @@ pub fn mlx_fast_metal_kernel_apply(
     }
     const spec_key = h.final();
 
+    // Fetch/compile the pipeline BEFORE `encodeCustomOp` so epoch marks, wave barriers, capture
+    // flags, and verify-mode hashing read the compiled pipeline's Metal reflection (`written_slots`).
+    const pso_ctx: *root.Context = if (tls_session) |sess| sess.ctx else &rt_ck.ctx;
+    const pso: ext.device.Pipeline = blk_pso: {
+        if (kb.fast_pso.load(.acquire)) |fe| {
+            if (fe.key == spec_key) break :blk_pso fe.pipe;
+        }
+        _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+        const cached_opt = kb.pso_cache.get(spec_key);
+        _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+        if (cached_opt) |ep| {
+            kb.fast_pso.store(ep, .release);
+            break :blk_pso ep.pipe;
+        }
+        var gen = ext.custom_kernel.generateSource(
+            std.heap.c_allocator,
+            desc,
+            in_tensors[0..n_in],
+            dummy_out_tensors[0..n_alloc],
+            cfg.templates.items,
+        ) catch |e| {
+            recordError(@errorName(e));
+            return -1;
+        };
+        defer gen.deinit(std.heap.c_allocator);
+        const compiled = pso_ctx.pipelines.getOrCompile(pso_ctx.dev, gen.source, gen.fn_name_z, desc.math_mode) catch |e| {
+            recordError(@errorName(e));
+            return -1;
+        };
+        _ = std.c.pthread_mutex_lock(&kb.pso_mu);
+        defer _ = std.c.pthread_mutex_unlock(&kb.pso_mu);
+        if (kb.pso_cache.get(spec_key)) |existing| {
+            kb.fast_pso.store(existing, .release);
+            break :blk_pso existing.pipe;
+        }
+        const entry = std.heap.c_allocator.create(KernelPsoEntry) catch break :blk_pso compiled;
+        entry.* = .{ .key = spec_key, .pipe = compiled };
+        kb.pso_cache.put(std.heap.c_allocator, spec_key, entry) catch {
+            std.heap.c_allocator.destroy(entry);
+            break :blk_pso compiled;
+        };
+        kb.fast_pso.store(entry, .release);
+        break :blk_pso compiled;
+    };
+
+    const reflected_write_inputs = ext.custom_kernel.writtenInputsFromPipeline(
+        pso,
+        in_tensors[0..n_in],
+        kb.shape_infos[0..n_in],
+    ) catch |e| {
+        recordError(@errorName(e));
+        return -1;
+    };
+
     const Runner = struct {
         fn run(
             ctx: *root.Context,
             enc: *ext.Encoder,
             out_bs: []const *ArrayBox,
             kbox: *KernelBox,
-            key: u64,
-            d: ext.custom_kernel.KernelDesc,
+            compiled_pso: ext.device.Pipeline,
             ins: []const ext.Tensor,
-            tmpls: []const ext.custom_kernel.TemplateBinding,
+            in_names: []const []const u8,
             grid: [3]u32,
             tg: [3]u32,
             init_v: ?f32,
-            ws: ext.custom_kernel.WriteSet,
         ) ext.Error!void {
             var out_ts: [16]ext.Tensor = undefined;
             for (out_bs, 0..) |ob, i| out_ts[i] = ob.tensor;
             const outs = out_ts[0..out_bs.len];
-            const pso: ext.device.Pipeline = if (kbox.fast_pso.load(.acquire)) |fe| blk_fast: {
-                if (fe.key == key) break :blk_fast fe.pipe;
-                _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
-                const cached_opt = kbox.pso_cache.get(key);
-                _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
-                if (cached_opt) |ep| {
-                    kbox.fast_pso.store(ep, .release);
-                    break :blk_fast ep.pipe;
-                }
-                var gen = try ext.custom_kernel.generateSource(std.heap.c_allocator, d, ins, outs, tmpls);
-                defer gen.deinit(std.heap.c_allocator);
-                const compiled = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, d.math_mode);
-                _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
-                defer _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
-                if (kbox.pso_cache.get(key)) |existing| {
-                    kbox.fast_pso.store(existing, .release);
-                    break :blk_fast existing.pipe;
-                }
-                const entry = std.heap.c_allocator.create(KernelPsoEntry) catch break :blk_fast compiled;
-                entry.* = .{ .key = key, .pipe = compiled };
-                kbox.pso_cache.put(std.heap.c_allocator, key, entry) catch {
-                    std.heap.c_allocator.destroy(entry);
-                    break :blk_fast compiled;
-                };
-                kbox.fast_pso.store(entry, .release);
-                break :blk_fast compiled;
-            } else blk_miss: {
-                _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
-                const cached_opt = kbox.pso_cache.get(key);
-                _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
-                if (cached_opt) |ep| {
-                    kbox.fast_pso.store(ep, .release);
-                    break :blk_miss ep.pipe;
-                }
-                var gen = try ext.custom_kernel.generateSource(std.heap.c_allocator, d, ins, outs, tmpls);
-                defer gen.deinit(std.heap.c_allocator);
-                const compiled = try ctx.pipelines.getOrCompile(ctx.dev, gen.source, gen.fn_name_z, d.math_mode);
-                _ = std.c.pthread_mutex_lock(&kbox.pso_mu);
-                defer _ = std.c.pthread_mutex_unlock(&kbox.pso_mu);
-                if (kbox.pso_cache.get(key)) |existing| {
-                    kbox.fast_pso.store(existing, .release);
-                    break :blk_miss existing.pipe;
-                }
-                const entry = std.heap.c_allocator.create(KernelPsoEntry) catch break :blk_miss compiled;
-                entry.* = .{ .key = key, .pipe = compiled };
-                kbox.pso_cache.put(std.heap.c_allocator, key, entry) catch {
-                    std.heap.c_allocator.destroy(entry);
-                    break :blk_miss compiled;
-                };
-                kbox.fast_pso.store(entry, .release);
-                break :blk_miss compiled;
-            };
-            return ext.custom_kernel.dispatchPsoRw(
+            return ext.custom_kernel.dispatchPsoRwVerified(
                 ctx.dev,
                 &ctx.pipelines,
                 enc,
-                pso,
+                compiled_pso,
                 kbox.shape_infos[0..ins.len],
                 ins,
                 outs,
                 grid,
                 tg,
                 init_v,
-                ws,
+                in_names,
             );
         }
     };
 
-    encodeCustomOp(in_boxes[0..n_in], out_specs[0..n_alloc], out_boxes[0..n_alloc], write_set, Runner.run, .{
-        kb,
-        spec_key,
-        desc,
-        in_tensors[0..n_in],
-        cfg.templates.items,
-        cfg.grid,
-        cfg.tg,
-        cfg.init_value,
-        write_set,
-    }) catch |e| {
+    encodeCustomOp(
+        in_boxes[0..n_in],
+        out_specs[0..n_alloc],
+        out_boxes[0..n_alloc],
+        reflected_write_inputs,
+        kb.name,
+        in_name_slices[0..n_in],
+        Runner.run,
+        .{
+            kb,
+            pso,
+            in_tensors[0..n_in],
+            in_name_slices[0..n_in],
+            cfg.grid,
+            cfg.tg,
+            cfg.init_value,
+        },
+    ) catch |e| {
         recordError(@errorName(e));
         return -1;
     };
@@ -13647,7 +13760,7 @@ pub fn tinyConstSlotIdxForTest(arr: mlx_array) ?u16 {
 /// immutable-buffer and strict-COW guards (`#813`).
 pub fn validateCustomWriteInputsForTest(
     arrs: []const mlx_array,
-    declared_write_inputs: ?u32,
+    write_inputs: u32,
     caller_retained_inputs: bool,
 ) ext.Error!void {
     if (comptime !@import("builtin").is_test) @compileError("test-only");
@@ -13658,7 +13771,7 @@ pub fn validateCustomWriteInputsForTest(
         boxes[i] = b;
     }
     const env_default = if (g_rt) |rt| rt.ctx.dev.env.strict_cow else (try root.config.strictCowCustomWrites());
-    return validateCustomWriteInputs(boxes[0..arrs.len], declared_write_inputs, caller_retained_inputs, env_default);
+    return validateCustomWriteInputs(boxes[0..arrs.len], write_inputs, caller_retained_inputs, env_default);
 }
 
 /// Test-only helper: reports whether a `TinyConstRing` slot is currently pinned in use.

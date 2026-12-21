@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const qs_image_opts = @import("qs_image_opts");
 const op_contract = @import("op_contract");
 const types = @import("types.zig");
 const device = @import("device.zig");
@@ -33,6 +34,13 @@ const Tensor = types.Tensor;
 const Pipeline = device.Pipeline;
 const Event = device.Event;
 const ReplayGraph = replay_mod.ReplayGraph;
+
+const VERIFY_READONLY_INPUTS: bool = qs_image_opts.verify_readonly_inputs;
+const CUSTOM_KERNEL_ID: u64 = op_contract.kernelId(op_contract.CUSTOM_KERNEL_FAMILY_NAME);
+
+inline fn isCustomKernelId(kid: u64) bool {
+    return kid == CUSTOM_KERNEL_ID;
+}
 const Handle = handle_mod.Handle;
 const SlotTable = handle_mod.SlotTable;
 const Hold = hold_mod.Hold;
@@ -275,6 +283,14 @@ const CmdState = struct {
     debug_held_bufs: if (DEBUG_VERIFY_HOLDS) std.ArrayListUnmanaged(*anyopaque) else void =
         if (DEBUG_VERIFY_HOLDS) .empty else {},
     debug_has_graph_hold: bool = false,
+    verify_queue_raw: if (VERIFY_READONLY_INPUTS) ?*anyopaque else void =
+        if (VERIFY_READONLY_INPUTS) null else {},
+    verify_cb_raw: if (VERIFY_READONLY_INPUTS) ?*anyopaque else void =
+        if (VERIFY_READONLY_INPUTS) null else {},
+    verify_unretained: if (VERIFY_READONLY_INPUTS) bool else void =
+        if (VERIFY_READONLY_INPUTS) false else {},
+    verify_concurrent: if (VERIFY_READONLY_INPUTS) bool else void =
+        if (VERIFY_READONLY_INPUTS) false else {},
 
     fn deinitDebug(self: *CmdState) void {
         if (comptime DEBUG_VERIFY_HOLDS) {
@@ -403,8 +419,50 @@ pub const CommandBuffer = struct {
             .phase = .recording,
             .hold_ctx = hold_ctx,
             .holds = .{ .is_timeline = is_timeline },
+            .verify_queue_raw = if (VERIFY_READONLY_INPUTS) stream.raw else {},
+            .verify_cb_raw = if (VERIFY_READONLY_INPUTS) raw else {},
+            .verify_unretained = if (VERIFY_READONLY_INPUTS) unretained else {},
         }) catch return Error.OutOfMemory;
         return .{ .vt = stream.vt, .raw = raw, .handle = handle };
+    }
+
+    /// `-Dverify-readonly-inputs` only: wrap an already-encoded raw command buffer handle for
+    /// synchronous commit+wait through `CommandBuffer.commitAndWait` (honoring `OG-3` and the
+    /// mandatory completion handler). The caller's outer `CommandBuffer` retains all holds across
+    /// the synchronous wait.
+    pub fn adoptRawForVerify(vt: *const hal.VTable, queue_raw: *anyopaque, raw: *anyopaque, hold_ctx: *HoldContext) Error!CommandBuffer {
+        if (comptime !VERIFY_READONLY_INPUTS) return Error.UnsupportedOperation;
+        hold_ctx.retain();
+        errdefer hold_ctx.unref();
+        const handle = g_cmd_states.acquire(std.heap.page_allocator, .{
+            .phase = .recording,
+            .hold_ctx = hold_ctx,
+            .debug_has_graph_hold = true,
+            .verify_queue_raw = if (VERIFY_READONLY_INPUTS) queue_raw else {},
+            .verify_cb_raw = if (VERIFY_READONLY_INPUTS) raw else {},
+            .verify_unretained = if (VERIFY_READONLY_INPUTS) false else {},
+        }) catch return Error.OutOfMemory;
+        return .{ .vt = vt, .raw = raw, .handle = handle };
+    }
+
+    /// `-Dverify-readonly-inputs` only: begin an isolated command buffer on `(vt, queue_raw)`
+    /// using the outer CB's `HoldContext` (all buffer holds remain pinned on the outer CB).
+    pub fn beginIsolatedForVerify(vt: *const hal.VTable, queue_raw: *anyopaque, hold_ctx: *HoldContext) Error!CommandBuffer {
+        if (comptime !VERIFY_READONLY_INPUTS) return Error.UnsupportedOperation;
+        const raw = try vt.cmdBegin(queue_raw, false);
+        errdefer vt.cmdRelease(raw);
+        return adoptRawForVerify(vt, queue_raw, raw, hold_ctx);
+    }
+
+    fn readVerifyCbRawLocked(st: *CmdState, _: void) ?*anyopaque {
+        if (comptime !VERIFY_READONLY_INPUTS) return null;
+        return st.verify_cb_raw;
+    }
+
+    inline fn currentRaw(self: CommandBuffer) ?*anyopaque {
+        if (comptime !VERIFY_READONLY_INPUTS) return self.raw;
+        if (self.raw == null) return null;
+        return (g_cmd_states.withLocked(self.handle, {}, readVerifyCbRawLocked) orelse return self.raw) orelse self.raw;
     }
 
     /// Attach a resource `Hold` directly to this recording/encoding command buffer.
@@ -475,7 +533,7 @@ pub const CommandBuffer = struct {
     /// Encoding a wait on an event that only a later commit on the same thread would signal can
     /// deadlock once `MAX_INFLIGHT_CBS` command buffers are in flight.
     pub fn waitSharedEvent(self: CommandBuffer, ev: Event, value: u64) Error!void {
-        const raw = self.raw orelse return Error.CommandBufferBeginFailed;
+        const raw = self.currentRaw() orelse return Error.CommandBufferBeginFailed;
         if (ev.vt != self.vt) return Error.UnsupportedOperation;
         const p = g_cmd_states.withLocked(self.handle, {}, readPhase) orelse return Error.UnsupportedOperation;
         return switch (p) {
@@ -486,7 +544,7 @@ pub const CommandBuffer = struct {
     }
 
     pub fn signalSharedEvent(self: CommandBuffer, ev: Event, value: u64) Error!void {
-        const raw = self.raw orelse return Error.CommandBufferBeginFailed;
+        const raw = self.currentRaw() orelse return Error.CommandBufferBeginFailed;
         if (ev.vt != self.vt) return Error.UnsupportedOperation;
         const p = g_cmd_states.withLocked(self.handle, {}, readPhase) orelse return Error.UnsupportedOperation;
         return switch (p) {
@@ -504,11 +562,12 @@ pub const CommandBuffer = struct {
         return st.phase == .committed;
     }
 
-    fn claimEncoding(st: *CmdState, _: void) bool {
+    fn claimEncoding(st: *CmdState, concurrent: bool) bool {
         if (st.phase != .recording) return false;
         st.phase = .encoding;
         st.active_enc = Handle.invalid;
         st.pipeline_set = false;
+        if (comptime VERIFY_READONLY_INPUTS) st.verify_concurrent = concurrent;
         return true;
     }
 
@@ -524,8 +583,8 @@ pub const CommandBuffer = struct {
     }
 
     fn beginComputeImpl(self: CommandBuffer, concurrent: bool) Error!Encoder {
-        const raw = self.raw orelse return Error.CommandBufferBeginFailed;
-        const claimed = g_cmd_states.withLocked(self.handle, {}, claimEncoding) orelse return Error.UnsupportedOperation;
+        const raw = self.currentRaw() orelse return Error.CommandBufferBeginFailed;
+        const claimed = g_cmd_states.withLocked(self.handle, concurrent, claimEncoding) orelse return Error.UnsupportedOperation;
         if (!claimed) return Error.EncoderBeginFailed;
         const enc = (if (concurrent) blk: {
             if (self.vt.cmdBeginComputeConcurrent) |f| break :blk f(raw);
@@ -645,7 +704,7 @@ pub const CommandBuffer = struct {
     }
 
     pub fn commitAsync(self: CommandBuffer) Error!void {
-        const raw = self.raw orelse return Error.CommandBufferCommitFailed;
+        const raw = self.currentRaw() orelse return Error.CommandBufferCommitFailed;
 
         if (comptime builtin.is_test) {
             if (g_test_before_begin_handler_hook.load(.acquire)) |hook| hook();
@@ -721,7 +780,7 @@ pub const CommandBuffer = struct {
     }
 
     pub fn wait(self: *CommandBuffer) Error!GpuTiming {
-        const raw = self.raw orelse return Error.CommandBufferExecutionFailed;
+        const orig_raw = self.raw orelse return Error.CommandBufferExecutionFailed;
         const h = self.handle;
         switch (g_cmd_states.retireTakeIf(h, isCommitted)) {
             .stale => return Error.UnsupportedOperation,
@@ -732,6 +791,7 @@ pub const CommandBuffer = struct {
                 self.raw = null;
                 self.handle = Handle.invalid;
                 st.deinitDebug();
+                const raw = if (comptime VERIFY_READONLY_INPUTS) (st.verify_cb_raw orelse orig_raw) else orig_raw;
                 return self.vt.cmdWait(raw);
             },
         }
@@ -747,7 +807,7 @@ pub const CommandBuffer = struct {
     }
 
     pub fn release(self: *CommandBuffer) void {
-        const raw = self.raw orelse {
+        const orig_raw = self.raw orelse {
             self.handle = Handle.invalid;
             return;
         };
@@ -766,7 +826,11 @@ pub const CommandBuffer = struct {
             // Uncommitted CB: release open holds immediately without waiting on the GPU.
             st.holds.releaseAllOpen();
         }
-        self.vt.cmdRelease(raw);
+        if (comptime VERIFY_READONLY_INPUTS) {
+            if (st.verify_cb_raw) |cb_raw| self.vt.cmdRelease(cb_raw);
+        } else {
+            self.vt.cmdRelease(orig_raw);
+        }
     }
 };
 
@@ -780,6 +844,9 @@ const StagedSlot = struct {
     bytes_pool_off: u32 = 0,
     host_lo: usize = 0,
     host_hi: usize = 0,
+    verify_span_bytes: usize = 0,
+    verify_name_off: u32 = 0,
+    verify_name_len: u16 = 0,
 };
 
 /// Compute command encoder wrapper.
@@ -797,6 +864,8 @@ pub const Encoder = struct {
     // Per-encoder caches (always fresh on `beginCompute*`; never carried across encoders).
     last_pso_raw: ?*anyopaque = null,
     bound_kernel_id: u64 = 0,
+    bound_written_slots: ?u32 = null,
+    bound_inline_mask: u32 = 0,
     bound_tgmem_mask: u32 = 0,
     dispatch_tgmem_mask: u32 = 0,
     /// Direct-mapped repeat-bind cache + cached `CmdState.holds` pointer (populated only when
@@ -894,11 +963,15 @@ pub const Encoder = struct {
         }
         self.last_pso_raw = null;
         self.bound_kernel_id = 0;
+        self.bound_written_slots = null;
+        self.bound_inline_mask = 0;
     }
 
     pub fn invalidateCachedState(self: *Encoder) void {
         self.last_pso_raw = null;
         self.bound_kernel_id = 0;
+        self.bound_written_slots = null;
+        self.bound_inline_mask = 0;
         self.bound_tgmem_mask = 0;
         self.dispatch_tgmem_mask = 0;
     }
@@ -951,8 +1024,32 @@ pub const Encoder = struct {
         }
         self.current_max_tg = pso.max_tg_threads;
         self.bound_kernel_id = pso.kernel_id;
+        self.bound_written_slots = pso.written_slots;
         if (self.recorder != null) {
             self.staged_pso = pso;
+        }
+    }
+
+    /// Check that an inline bind (`setBytes` / `inline_ptr`) does not target a reflected written
+    /// slot on a `qs_ck_*` custom-kernel pipeline (and refuse `qs_ck_*` pipelines without
+    /// reflection metadata).
+    inline fn checkInlineSlotAllowed(self: *const Encoder, index: u32) Error!void {
+        if (isCustomKernelId(self.bound_kernel_id)) {
+            const ws = self.bound_written_slots orelse return Error.UnsupportedOperation;
+            if ((ws & (@as(u32, 1) << @as(u5, @intCast(index)))) != 0) {
+                return Error.UnsupportedOperation;
+            }
+        }
+    }
+
+    /// Check at dispatch time that any bound `qs_ck_*` pipeline has reflection metadata and no
+    /// reflected written slot is currently bound via inline bytes.
+    inline fn checkCustomKernelDispatchAllowed(self: *const Encoder) Error!void {
+        if (isCustomKernelId(self.bound_kernel_id)) {
+            const ws = self.bound_written_slots orelse return Error.UnsupportedOperation;
+            if ((ws & self.bound_inline_mask) != 0) {
+                return Error.UnsupportedOperation;
+            }
         }
     }
 
@@ -1034,6 +1131,7 @@ pub const Encoder = struct {
     pub fn setBufferFromReplay(self: *Encoder, buf_handle: *anyopaque, offset: usize, index: u32) Error!void {
         try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
+        self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
         if (self.raw) |raw| {
             if (comptime DEBUG_VERIFY_HOLDS) {
                 if (!self.hasGraphHoldForDebug()) {
@@ -1055,6 +1153,7 @@ pub const Encoder = struct {
     pub fn setBufferHeld(self: *Encoder, buf_handle: *anyopaque, owner_hold: *Hold, offset: usize, index: u32) Error!void {
         try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
+        self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
         if (self.raw) |raw| {
             try self.addHoldFast(owner_hold, buf_handle);
             self.vt.encSetBuffer(raw, buf_handle, offset, index);
@@ -1072,6 +1171,7 @@ pub const Encoder = struct {
     pub fn setBuffer(self: *Encoder, buf_handle: *anyopaque, offset: usize, index: u32) Error!void {
         try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
+        self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
         if (self.raw) |raw| {
             if (comptime DEBUG_VERIFY_HOLDS) {
                 _ = g_cmd_states.withLocked(self.handle, buf_handle, CommandBuffer.recordUnboundBufLocked);
@@ -1092,6 +1192,8 @@ pub const Encoder = struct {
         try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (len == 0 or len > types.MAX_INLINE_BYTES) return Error.InvalidShape;
+        try self.checkInlineSlotAllowed(index);
+        self.bound_inline_mask |= (@as(u32, 1) << @as(u5, @intCast(index)));
         if (self.raw) |raw| self.vt.encSetBytes(raw, ptr, len, index);
         if (self.recorder) |graph| {
             const bytes: [*]const u8 = @ptrCast(ptr);
@@ -1111,17 +1213,23 @@ pub const Encoder = struct {
     }
 
     pub fn setTensor(self: *Encoder, tensor: Tensor, index: u32) Error!void {
-        return self.setTensorAccess(tensor, index, true);
+        return self.setTensorAccess(tensor, index, true, "");
     }
 
     pub fn setTensorReadOnly(self: *Encoder, tensor: Tensor, index: u32) Error!void {
-        return self.setTensorAccess(tensor, index, false);
+        return self.setTensorAccess(tensor, index, false, "");
     }
 
-    fn setTensorAccess(self: *Encoder, tensor: Tensor, index: u32, is_write: bool) Error!void {
+    pub fn setTensorReadOnlyNamed(self: *Encoder, tensor: Tensor, index: u32, name: []const u8) Error!void {
+        return self.setTensorAccess(tensor, index, false, name);
+    }
+
+    fn setTensorAccess(self: *Encoder, tensor: Tensor, index: u32, is_write: bool, verify_name: []const u8) Error!void {
         try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
+        const span_bytes: usize = if (comptime VERIFY_READONLY_INPUTS) tensor.nbytes() else 0;
         if (tensor.mtl_buf) |b| {
+            self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
             if (self.raw) |raw| {
                 if (tensor.owner) |own| {
                     try self.addHoldFast(own, b);
@@ -1130,10 +1238,20 @@ pub const Encoder = struct {
                 }
                 self.vt.encSetBuffer(raw, b, tensor.byte_offset, index);
             }
-            if (self.recorder != null) {
+            if (self.recorder) |graph| {
                 const hrange = tensor.hostByteSpan();
                 const host_lo: usize = if (hrange) |hr| hr.lo else 0;
                 const host_hi: usize = if (hrange) |hr| hr.hi else 0;
+                var name_off: u32 = 0;
+                var name_len: u16 = 0;
+                if (comptime VERIFY_READONLY_INPUTS) {
+                    if (verify_name.len > 0) {
+                        const clen = @min(verify_name.len, std.math.maxInt(u16));
+                        name_off = @intCast(graph.bytes_pool.items.len);
+                        graph.bytes_pool.appendSlice(graph.allocator, verify_name[0..clen]) catch return Error.OutOfMemory;
+                        name_len = @intCast(clen);
+                    }
+                }
                 if (tensor.patch_id) |pid| {
                     self.staged_slots[index] = .{
                         .active = true,
@@ -1143,6 +1261,9 @@ pub const Encoder = struct {
                         .offset_or_len = tensor.patch_rel_offset,
                         .host_lo = host_lo,
                         .host_hi = host_hi,
+                        .verify_span_bytes = span_bytes,
+                        .verify_name_off = name_off,
+                        .verify_name_len = name_len,
                     };
                 } else {
                     self.staged_slots[index] = .{
@@ -1153,12 +1274,17 @@ pub const Encoder = struct {
                         .offset_or_len = tensor.byte_offset,
                         .host_lo = host_lo,
                         .host_hi = host_hi,
+                        .verify_span_bytes = span_bytes,
+                        .verify_name_off = name_off,
+                        .verify_name_len = name_len,
                     };
                 }
             }
         } else if (tensor.inline_ptr) |p| {
             const nb = tensor.nbytes();
             if (nb == 0 or nb > types.MAX_INLINE_BYTES) return Error.InvalidShape;
+            try self.checkInlineSlotAllowed(index);
+            self.bound_inline_mask |= (@as(u32, 1) << @as(u5, @intCast(index)));
             if (self.raw) |raw| self.vt.encSetBytes(raw, p, nb, index);
             if (self.recorder) |graph| {
                 if (tensor.patch_id) |pid| {
@@ -1168,6 +1294,7 @@ pub const Encoder = struct {
                         .is_write = is_write,
                         .patch_id = pid,
                         .offset_or_len = tensor.patch_rel_offset,
+                        .verify_span_bytes = span_bytes,
                     };
                 } else {
                     const bytes: [*]const u8 = @ptrCast(p);
@@ -1220,21 +1347,39 @@ pub const Encoder = struct {
     fn flushRecordedCmd(self: *Encoder, grid: [3]u32, tg: [3]u32, use_threadgroups: bool) Error!void {
         const graph = self.recorder orelse return;
         const pso = self.staged_pso orelse return Error.EncoderBeginFailed;
+        const custom_ws: ?u32 = if (isCustomKernelId(pso.kernel_id))
+            (pso.written_slots orelse return Error.UnsupportedOperation)
+        else
+            null;
+        if (custom_ws) |ws| {
+            for (self.staged_slots, 0..) |s, idx| {
+                if (!s.active) continue;
+                const reflected_write = (ws & (@as(u32, 1) << @as(u5, @intCast(idx)))) != 0;
+                if (s.kind == .inline_bytes and reflected_write) return Error.UnsupportedOperation;
+            }
+        }
         const binding_start: u32 = @intCast(graph.bindings.items.len);
         graph.baked_valid = false;
         var binding_count: u8 = 0;
         for (self.staged_slots, 0..) |s, idx| {
             if (!s.active) continue;
+            const reflected_write = if (custom_ws) |ws|
+                ((ws & (@as(u32, 1) << @as(u5, @intCast(idx)))) != 0)
+            else
+                false;
             graph.bindings.append(graph.allocator, .{
                 .slot = @intCast(idx),
                 .kind = s.kind,
-                .is_write = s.is_write,
+                .is_write = s.is_write or reflected_write,
                 .mtl_buf = s.mtl_buf,
                 .offset_or_len = s.offset_or_len,
                 .bytes_pool_off = s.bytes_pool_off,
                 .patch_id = s.patch_id,
                 .host_lo = s.host_lo,
                 .host_hi = s.host_hi,
+                .verify_span_bytes = s.verify_span_bytes,
+                .verify_name_off = s.verify_name_off,
+                .verify_name_len = s.verify_name_len,
             }) catch return Error.OutOfMemory;
             binding_count += 1;
         }
@@ -1255,6 +1400,88 @@ pub const Encoder = struct {
         self.staged_slots = @splat(.{});
     }
 
+    pub const VerifyQueueCtx = struct {
+        queue_raw: *anyopaque,
+        hold_ctx: *HoldContext,
+    };
+
+    const VerifyFlushInfo = struct {
+        queue_raw: *anyopaque,
+        cb_raw: *anyopaque,
+        hold_ctx: *HoldContext,
+    };
+
+    fn takeVerifyCbLocked(st: *CmdState, _: void) ?VerifyFlushInfo {
+        if (comptime !VERIFY_READONLY_INPUTS) return null;
+        const q = st.verify_queue_raw orelse return null;
+        const cb = st.verify_cb_raw orelse return null;
+        st.verify_cb_raw = null;
+        st.pipeline_set = false;
+        return .{ .queue_raw = q, .cb_raw = cb, .hold_ctx = st.hold_ctx };
+    }
+
+    const VerifyReopenInfo = struct {
+        unretained: bool,
+        concurrent: bool,
+    };
+
+    fn readVerifyReopenLocked(st: *CmdState, _: void) VerifyReopenInfo {
+        if (comptime !VERIFY_READONLY_INPUTS) return .{ .unretained = false, .concurrent = false };
+        return .{ .unretained = st.verify_unretained, .concurrent = st.verify_concurrent };
+    }
+
+    fn installVerifyCbLocked(st: *CmdState, next_cb: *anyopaque) void {
+        if (comptime !VERIFY_READONLY_INPUTS) return;
+        st.verify_cb_raw = next_cb;
+        st.pipeline_set = false;
+    }
+
+    fn installVerifyEncLocked(es: *EncState, next_enc: *anyopaque) void {
+        es.raw = next_enc;
+        es.pipeline_set.store(false, .release);
+    }
+
+    /// `-Dverify-readonly-inputs` only: ends the active compute encoder, commits and waits on the
+    /// current command buffer through `CommandBuffer.commitAndWait` so all prior GPU writes on
+    /// the queue are visible to CPU hashing, and returns the owning queue + `HoldContext`.
+    /// Caller MUST pair with `verifyReopenAfterCustom`.
+    pub fn verifyFlushQueueForCustom(self: *Encoder) Error!VerifyQueueCtx {
+        if (comptime !VERIFY_READONLY_INPUTS) return Error.UnsupportedOperation;
+        try self.verifyLive(false);
+        const old_enc = self.raw orelse return Error.EncoderBeginFailed;
+        const info = (g_cmd_states.withLocked(self.handle, {}, takeVerifyCbLocked) orelse
+            return Error.UnsupportedOperation) orelse return Error.UnsupportedOperation;
+        self.vt.encEnd(old_enc);
+        self.raw = null;
+        self.invalidateCachedState();
+        var tmp_cb = CommandBuffer.adoptRawForVerify(self.vt, info.queue_raw, info.cb_raw, info.hold_ctx) catch |e| {
+            self.vt.cmdRelease(info.cb_raw);
+            return e;
+        };
+        defer tmp_cb.release();
+        _ = try tmp_cb.commitAndWait();
+        return .{ .queue_raw = info.queue_raw, .hold_ctx = info.hold_ctx };
+    }
+
+    /// `-Dverify-readonly-inputs` only: opens a fresh command buffer and compute encoder on
+    /// `queue_raw` so subsequent commands and the caller's `enc.end()` / `cb.commit*()` proceed
+    /// seamlessly after an isolated verified custom-kernel dispatch.
+    pub fn verifyReopenAfterCustom(self: *Encoder, queue_raw: *anyopaque) Error!void {
+        if (comptime !VERIFY_READONLY_INPUTS) return Error.UnsupportedOperation;
+        const cfg = g_cmd_states.withLocked(self.handle, {}, readVerifyReopenLocked) orelse
+            return Error.UnsupportedOperation;
+        const next_cb = try self.vt.cmdBegin(queue_raw, cfg.unretained);
+        errdefer self.vt.cmdRelease(next_cb);
+        const next_enc = if (cfg.concurrent) blk: {
+            if (self.vt.cmdBeginComputeConcurrent) |f| break :blk try f(next_cb);
+            break :blk try self.vt.cmdBeginCompute(next_cb);
+        } else try self.vt.cmdBeginCompute(next_cb);
+        _ = g_cmd_states.withLocked(self.handle, next_cb, installVerifyCbLocked);
+        _ = g_enc_states.withLocked(self.enc_handle, next_enc, installVerifyEncLocked);
+        self.raw = next_enc;
+        self.invalidateCachedState();
+    }
+
     /// Dispatches threadgroups authorized by `ticket`, verifying the currently bound kernel ID
     /// before any backend vtable call.
     pub fn launchThreadgroups(
@@ -1273,6 +1500,7 @@ pub const Encoder = struct {
         tg_threads: [3]u32,
     ) Error!void {
         try self.verifyLive(true);
+        try self.checkCustomKernelDispatchAllowed();
         if (grid_tg[0] == 0 or grid_tg[1] == 0 or grid_tg[2] == 0) return Error.InvalidShape;
         const tg_total: u64 = @as(u64, tg_threads[0]) *| @as(u64, tg_threads[1]) *| @as(u64, tg_threads[2]);
         if (tg_total == 0 or tg_total > self.current_max_tg) return Error.ThreadgroupSizeExceeded;
@@ -1281,6 +1509,7 @@ pub const Encoder = struct {
             self.dispatch_tgmem_mask = 0;
         }
         try self.flushRecordedCmd(grid_tg, tg_threads, true);
+        self.bound_inline_mask = 0;
         self.dispatch_count += 1;
     }
 
@@ -1302,6 +1531,7 @@ pub const Encoder = struct {
         tg_threads: [3]u32,
     ) Error!void {
         try self.verifyLive(true);
+        try self.checkCustomKernelDispatchAllowed();
         if (grid_threads[0] == 0 or grid_threads[1] == 0 or grid_threads[2] == 0) return Error.InvalidShape;
         const cx = @min(tg_threads[0], grid_threads[0]);
         const cy = @min(tg_threads[1], grid_threads[1]);
@@ -1314,6 +1544,7 @@ pub const Encoder = struct {
             self.dispatch_tgmem_mask = 0;
         }
         try self.flushRecordedCmd(grid_threads, clamped_tg, false);
+        self.bound_inline_mask = 0;
         self.dispatch_count += 1;
     }
 
@@ -1327,6 +1558,8 @@ pub const Encoder = struct {
 
     pub fn end(self: *Encoder) void {
         self.bound_kernel_id = 0;
+        self.bound_written_slots = null;
+        self.bound_inline_mask = 0;
         self.cmd_holds = null;
         const raw = self.raw orelse {
             self.handle = Handle.invalid;
