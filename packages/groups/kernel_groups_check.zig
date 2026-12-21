@@ -1624,6 +1624,23 @@ pub fn checkTree(
         defer if (manifest_masks) |mm| a.free(mm);
 
         if (manifest_masks) |mm| {
+            for (mm) |gm| {
+                var found_pkg = false;
+                for (packages.items) |pkg| {
+                    if (std.mem.eql(u8, pkg.dir_name, gm.group)) {
+                        found_pkg = true;
+                        break;
+                    }
+                }
+                if (!found_pkg) {
+                    logFail(
+                        q,
+                        "[kernel-groups-check] R3 FAIL packages/groups/{s}: KERNEL_GROUPS entry has no quickpack.yaml package\n",
+                        .{gm.group},
+                    );
+                    recordErr(&first_err, error.MissingGroupManifest);
+                }
+            }
             for (packages.items) |pkg| {
                 var has_units = pkg.standalone_units.items.len > 0;
                 var expected: btsv.BackendMask = .{};
