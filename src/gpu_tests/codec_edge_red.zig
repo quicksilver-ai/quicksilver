@@ -257,7 +257,7 @@ test "gpu: #922 PR R A04/A01/A02/A11 red-first: sigmoid f16/strided-f32, SwiGLU,
         }
     }
 
-    // A04 part 2: strided f32 mlx_sigmoid(-14.0) routes to elem op 17 qs_safe_sigmoid (0x355f362c vs MLX 0x355f362b).
+    // A04 part 2: strided f32 mlx_sigmoid(-14.0) routes to elem op 17 qs_safe_sigmoid (0x355F3628 vs MLX 0x355F362B).
     {
         const mat = [_]f32{ -14.0, -13.72, -13.44, -13.23 };
         const sh2 = [_]c_int{ 2, 2 };
@@ -391,7 +391,7 @@ test "gpu: #922 PR R D12 red-first: nax_int8 MXFP4 e8m0=254 yields finite instea
     const y_out = try case.output("y_out", .bfloat16, &.{ d.M, d.N }, .{ .layout = .packed_no_contract });
 
     // With x_scale = 2^-120, e8m0=254 gives +inf on MLX/CPU (inf * 2^-120 = inf), whereas nax_int8
-    // maps e8m0=254 to FLT_MAX (approx 2^128) and multiplies 12 * 2^-122 * FLT_MAX -> 1536.0 (0x44C0) finite!
+    // maps e8m0=254 to FLT_MAX (~2^128) and multiplies 12 * 2^-122 * FLT_MAX -> 768.0 (0x4440) finite!
     var xs_small: [8 * 2]f32 = @splat(@as(f32, @floatCast(std.math.ldexp(@as(f64, 1.0), -120))));
     const x_s_small = try case.input("x_scale_small", .float32, &.{ d.M, d.NB }, .{
         .layout = .packed_no_contract,
@@ -412,10 +412,11 @@ test "gpu: #922 PR R D12 red-first: nax_int8 MXFP4 e8m0=254 yields finite instea
     _ = try cb.commitAndWait();
 
     const got = try y_out.logical(u16);
-    // Stock MLX and ocp_mx CPU twin produce +inf (0x7F80); nax_int8 produces finite 0x44C0 (768*2 = 1536, or exact observed bf16).
-    // Pin exact observed bf16 bits from FLT_MAX * 0.25 * 2^-120 * 12 = 768.0 (0x4440) or 1536.0 (0x44C0):
+    // Stock MLX and ocp_mx CPU twin produce +inf (0x7F80); nax_int8 produces finite 768.0 (0x4440)
+    // from FLT_MAX * 0.25 * 2^-120 * 12 = FLT_MAX * 2^-122 * 12.
     const flt_max_f64: f64 = @as(f64, std.math.floatMax(f32));
     const obs_d12: u16 = qs.f32ToBf16(@floatCast(flt_max_f64 * std.math.ldexp(@as(f64, 1.0), -122) * 12.0));
+    try std.testing.expectEqual(@as(u16, 0x4440), obs_d12);
     try expectKnownRed(u16, 0x7F80, obs_d12, got[0]);
     try y_out.checkPads();
     y_out.checked = true;

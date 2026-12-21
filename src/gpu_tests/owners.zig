@@ -85,8 +85,10 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
         0xBFC0_0000, // -1.5 (RNE -> -2)
         0x4020_0000, // +2.5 (RNE -> 2)
         0x42FE_0000, // +127.0
+        0x42FF_0000, // +127.5 (RNE tie at clamp edge -> 128 -> clamp 127)
         0x4300_0000, // +128.0 (clamp 127)
         0xC2FE_0000, // -127.0
+        0xC2FF_0000, // -127.5 (RNE tie at clamp edge -> -128 -> clamp -127)
         0xC300_0000, // -128.0 (clamp -127)
         0x7F80_0000, // +inf
         0xFF80_0000, // -inf
@@ -122,13 +124,11 @@ test "gpu: #922 PR 0 owners.zig: qs_kernel.h device owners bit-exact across prec
             want_i8_round[i] = -127;
             want_i8_quant[i] = -127;
         } else {
-            const r = @round(f);
             // Ties-to-even for exact half-integers.
             const fl = @floor(f);
             const frac = f - fl;
             const bi: i32 = @intFromFloat(fl);
             const rne_i: i32 = if (frac > 0.5 or (frac == 0.5 and (@mod(bi, 2) != 0))) bi + 1 else bi;
-            _ = r;
             const clamped: i8 = @intCast(std.math.clamp(rne_i, -127, 127));
             want_i8_round[i] = clamped;
             want_i8_quant[i] = clamped;

@@ -20,11 +20,23 @@ test "#922 PR R D01/D02 CPU control: decodeFp8E4M3 0x7F and 0xFF return positive
     try std.testing.expectEqual(pos_qnan, @as(u32, @bitCast(qf.codecs.float_fp8.decodeFp8E4M3(0xFF))));
 }
 
-test "#922 PR R D03 CPU red-first: encodeFp8E4M3 subnormal tie RNE (2.5/512) and -NaN sign" {
-    // Stock MLX 0.33.0 to_fp8 (fp8.h:5-29): 2.5/512 -> 0x02 (RNE), -NaN -> 0xFF.
+test "#922 PR R D03 CPU red-first: encodeFp8E4M3 subnormal tie RNE (0.5/512, 2.5/512, 4.5/512) and -NaN sign" {
+    // Stock MLX 0.33.0 to_fp8 (fp8.h:5-29):
+    // subnormal ties-to-even: 0.5/512 -> 0x00, 1.5/512 -> 0x02, 2.5/512 -> 0x02, 3.5/512 -> 0x04, 4.5/512 -> 0x04;
+    // sign/specials: -0.0 -> 0x80, +NaN -> 0x7F, -NaN -> 0xFF, +inf -> 0x7E.
+    try expectKnownRed(u8, 0x00, 0x01, qf.codecs.float_fp8.encodeFp8E4M3(0.5 / 512.0));
     try expectKnownRed(u8, 0x02, 0x03, qf.codecs.float_fp8.encodeFp8E4M3(2.5 / 512.0));
+    try expectKnownRed(u8, 0x04, 0x05, qf.codecs.float_fp8.encodeFp8E4M3(4.5 / 512.0));
     const neg_nan: f32 = @bitCast(@as(u32, 0xFFC0_0000));
     try expectKnownRed(u8, 0xFF, 0x7F, qf.codecs.float_fp8.encodeFp8E4M3(neg_nan));
+    // Controls that already match Stock MLX 0.33.0:
+    try std.testing.expectEqual(@as(u8, 0x02), qf.codecs.float_fp8.encodeFp8E4M3(1.5 / 512.0));
+    try std.testing.expectEqual(@as(u8, 0x04), qf.codecs.float_fp8.encodeFp8E4M3(3.5 / 512.0));
+    const neg_zero: f32 = @bitCast(@as(u32, 0x8000_0000));
+    try std.testing.expectEqual(@as(u8, 0x80), qf.codecs.float_fp8.encodeFp8E4M3(neg_zero));
+    const pos_nan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
+    try std.testing.expectEqual(@as(u8, 0x7F), qf.codecs.float_fp8.encodeFp8E4M3(pos_nan));
+    try std.testing.expectEqual(@as(u8, 0x7E), qf.codecs.float_fp8.encodeFp8E4M3(std.math.inf(f32)));
 }
 
 test "#922 PR R D16 CPU red-first: encodeE2M1 tie-to-even (2.5), -0.0 sign, and +-NaN -> 0x7" {
