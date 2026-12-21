@@ -56,6 +56,7 @@ pub const graph_moe_mxfp4_bf16 = fusion.graphs.graph_nax_bf16_moe_mxfp4_bf16;
 pub const graph_moe_mxfp4_scatter_f32 = fusion.graphs.graph_nax_bf16_moe_mxfp4_scatter_f32;
 pub const NaxBf16GemmParams = fusion.graphs.NaxBf16GemmParams;
 pub const NaxBf16MoeParams = fusion.graphs.NaxBf16MoeParams;
+pub const dispatch = @import("dispatch.zig");
 
 /// Single-owner Metal dispatch geometry for `NaxBf16MatmulCore` (zero defaults).
 pub const LaunchGeometry = struct {
@@ -565,4 +566,8 @@ test "quickgroup-nax-bf16: FP8-Block128, narrow BM=16 decode, and MoE grouped-GE
         try std.testing.expect(std.mem.indexOf(u8, hdr, "NaxBf16ActLoader") != null);
         try std.testing.expect(std.mem.indexOf(u8, hdr, entry[3]) != null);
     }
+}
+
+test {
+    _ = dispatch;
 }

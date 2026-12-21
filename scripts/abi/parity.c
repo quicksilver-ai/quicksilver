@@ -16,7 +16,9 @@ typedef struct { const char *id; mlx_dtype dt; int rank; int dims[6]; int seeds[
 
 // The `ramp` input set: ((i*seed+7)%61+1)/32, written on the host as the target dtype's bits, so
 // both processes get the same bytes and no provider op runs to build an input.
-static float ramp_value(int i,int seed) { return (((int64_t)i*seed+7)%61+1)/32.f; }
+static float ramp_value(size_t i,int seed) { return (((int64_t)i*seed+7)%61+1)/32.f; }
+// Mixed-sign values in [-2,2] in steps of 1/24; bfloat16 rounds most of them.
+static float signed_value(size_t i,int seed) { return (float)(((int64_t)i*seed+13)%97-48)/24.f; }
 static uint16_t bf16_bits(float v) {
     uint32_t u;
     memcpy(&u,&v,4);
@@ -43,12 +45,12 @@ static void host_bit_checks(void) {
         assert(bf16_bits(f)==v[i].bf16 && h==v[i].f16);
     }
 }
-static mlx_array make(mlx_dtype dt,const int *dims,int rank,int seed) {
+static mlx_array make_with(mlx_dtype dt,const int *dims,int rank,int seed,float (*value)(size_t,int)) {
     size_t n=1;
     for(int i=0;i<rank;i++) n*=dims[i];
     unsigned char *data=malloc(n*8);
     for(size_t i=0;i<n;i++){
-        float v=ramp_value((int)i,seed);
+        float v=value(i,seed);
         switch(dt){
 #define HOST(tag,type,expr) case MLX_##tag: ((type*)data)[i]=(expr); break
             HOST(BOOL,bool,v!=0); HOST(UINT8,uint8_t,(uint8_t)v); HOST(UINT16,uint16_t,(uint16_t)v);
@@ -64,6 +66,7 @@ static mlx_array make(mlx_dtype dt,const int *dims,int rank,int seed) {
     free(data);
     return x;
 }
+static mlx_array make(mlx_dtype dt,const int *dims,int rank,int seed) { return make_with(dt,dims,rank,seed,ramp_value); }
 #define RAMP(dt,seed,...) make(dt,(int[]){__VA_ARGS__},sizeof((int[]){__VA_ARGS__})/sizeof(int),seed)
 // Every table input prints an INPUT line, which parity.py checks against the dtype and shape cells.
 static void note_input(const row *r,mlx_dtype dt) {
@@ -93,8 +96,16 @@ static void emit(const char *name,mlx_array out){
         default: exit(3);
     }
     if(!raw) exit(4);
-    for(size_t i=0;i<mlx_array_nbytes(dense);i++) printf(" %02x",raw[i]);
-    puts("");
+    size_t n=mlx_array_nbytes(dense);
+    char *text=malloc(n*3+2);
+    for(size_t i=0;i<n;i++) {
+        text[3*i]=' ';
+        text[3*i+1]="0123456789abcdef"[raw[i]>>4];
+        text[3*i+2]="0123456789abcdef"[raw[i]&15];
+    }
+    text[3*n]='\n';
+    fwrite(text,1,3*n+1,stdout);
+    free(text);
     release(dense);
 }
 static void emit_ints(const char *name,const int32_t *values,int n){
@@ -408,34 +419,27 @@ static void f_rms_norm(const row *r) {
     release(x); release(w);
 }
 // Non-dyadic, mixed-sign, multi-scale host values sensitive to f32 accumulation and w*(x*inv_rms) reassociation.
-static mlx_array make_rms_sensitive(mlx_dtype dt,const int *dims,int rank,int seed) {
-    size_t n=1;
-    for(int i=0;i<rank;i++) n*=(size_t)dims[i];
-    float *data=malloc(n*sizeof(float));
-    for(size_t i=0;i<n;i++) {
-        float sign=((i+(size_t)seed)&1u) ? -1.f : 1.f;
-        float mant=1.f+(float)(((int64_t)i*seed+13)%97)/37.f;
-        float scale=(float)(1u<<(((unsigned)i*3u+(unsigned)seed)%7u))/8.f;
-        data[i]=sign*mant*scale;
-    }
-    mlx_array x=mlx_array_new_data(data,dims,rank,dt);
-    free(data);
-    return x;
+static float rms_sensitive_value(size_t i,int seed) {
+    float sign=((i+(size_t)seed)&1u) ? -1.f : 1.f;
+    float mant=1.f+(float)(((int64_t)i*seed+13)%97)/37.f;
+    float scale=(float)(1u<<(((unsigned)i*3u+(unsigned)seed)%7u))/8.f;
+    return sign*mant*scale;
 }
-static void f_rms_norm_mlx_w(const row *r) {
+// The rms_norm_mlx forms take eps = 10^-param.
+static float rms_eps(const row *r) { return r->param==6 ? 1e-6f : 1e-5f; }
+// x: the row (seeds[0]); weight: (last dim) of dtype wdt (seeds[1]) when weighted, else none.
+static void rms_mlx(const row *r,bool weighted,mlx_dtype wdt) {
     note_input(r,r->dt);
-    mlx_array x=make_rms_sensitive(r->dt,r->dims,r->rank,r->seeds[0]);
+    mlx_array x=make_with(r->dt,r->dims,r->rank,r->seeds[0],rms_sensitive_value),w=none;
     int h=r->dims[r->rank-1];
-    mlx_array w=make_rms_sensitive(r->dt,&h,1,r->seeds[1]);
-    RUN(mlx_fast_rms_norm(&y,x,w,1e-5f,s));
-    release(x); release(w);
-}
-static void f_rms_norm_mlx_nw(const row *r) {
-    note_input(r,r->dt);
-    mlx_array x=make_rms_sensitive(r->dt,r->dims,r->rank,r->seeds[0]);
-    RUN(mlx_fast_rms_norm(&y,x,none,1e-5f,s));
+    if(weighted) w=make_with(wdt,&h,1,r->seeds[1],rms_sensitive_value);
+    RUN(mlx_fast_rms_norm(&y,x,w,rms_eps(r),s));
     release(x);
+    if(weighted) release(w);
 }
+static void f_rms_norm_mlx_w(const row *r) { rms_mlx(r,true,r->dt); }
+static void f_rms_norm_mlx_nw(const row *r) { rms_mlx(r,false,r->dt); }
+static void f_rms_norm_w32(const row *r) { rms_mlx(r,true,MLX_FLOAT32); }
 static const mlx_optional_float rope_base={10000,true};
 X_FORM(f_rope,mlx_fast_rope(&y,x,r->dims[3],false,rope_base,1,13,none,s))
 static void f_rope_dynamic(const row *r) {
@@ -725,6 +729,166 @@ static void f_compile_closure(const row *r) {
     OK(mlx_vector_array_free(outputs));
     OK(mlx_closure_free(compiled));
     release(x);
+}
+
+// Compiled closures from the oMLX path. Stock fuses each one with mx.compile; each closure here
+// repeats its Python source op for op, so the two providers run the same graph.
+typedef struct { mlx_array a[64]; int n; } pool;
+static void keep(pool *p,mlx_array a) { assert(p->n<64); p->a[p->n++]=a; }
+static void drain(pool *p) { while(p->n) release(p->a[--p->n]); }
+#define ARG(name,k) mlx_array name=mlx_array_new(); OK(mlx_vector_array_get(&name,in,k)); keep(&p,name)
+#define OP(name,fn,...) mlx_array name=mlx_array_new(); OK(fn(&name,__VA_ARGS__,s)); keep(&p,name)
+#define YIELD(a) outs[count++]=(a)
+// Stock passes an empty handle for the outputs and Quicksilver the caller's vector: replace either.
+#define CLOSURE(name) static int name(mlx_vector_array *out,const mlx_vector_array in,void *payload) { \
+    (void)payload; pool p={0}; mlx_array outs[2]; size_t count=0;
+#define CLOSURE_END if(out->ctx) OK(mlx_vector_array_free(*out)); \
+    *out=mlx_vector_array_new_data(outs,count); drain(&p); return 0; }
+// A Python scalar operand: the binding makes it an array of the other operand's dtype.
+static mlx_array scalar_of(mlx_dtype dt,float v) {
+    uint16_t bf=bf16_bits(v);
+    _Float16 half=(_Float16)v;
+    assert(dt==MLX_BFLOAT16 || dt==MLX_FLOAT16 || dt==MLX_FLOAT32);
+    return mlx_array_new_data(dt==MLX_BFLOAT16 ? (void*)&bf : dt==MLX_FLOAT16 ? (void*)&half : (void*)&v,NULL,0,dt);
+}
+#define PY_SCALAR(name,like,v) mlx_array name=scalar_of(mlx_array_dtype(like),v); keep(&p,name)
+// mlx nn.silu (activations.py:140-147): x * sigmoid(x).
+static mlx_array silu(pool *pp,mlx_array x) {
+    pool p={0};
+    OP(sg,mlx_sigmoid,x);
+    mlx_array o=mlx_array_new();
+    OK(mlx_multiply(&o,x,sg,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+// qwen4_exp hc_fused.py:1072-1078 (_act): silu(y / 4).
+CLOSURE(hc_act)
+    ARG(yv,0);
+    PY_SCALAR(four,yv,4);
+    OP(t,mlx_divide,yv,four);
+    YIELD(silu(&p,t));
+CLOSURE_END
+// qwen4_exp hc_fused.py:1081-1096 (_tail, not shapeless): gate = sigmoid(up);
+// acc = gate[..., :H] * normed[..., :H]; acc = acc + gate[..., jH:(j+1)H] * normed[..., jH:(j+1)H]
+// for j = 1..3; return acc * (1.0 / 4).
+CLOSURE(hc_tail)
+    ARG(up,0); ARG(n,1);
+    OP(g,mlx_sigmoid,up);
+    int rows=mlx_array_dim(up,0),h=mlx_array_dim(up,1)/4;
+    mlx_array acc={0};
+    for(int j=0;j<4;j++) {
+        const int start[]={0,j*h},stop[]={rows,(j+1)*h},step[]={1,1};
+        OP(gj,mlx_slice,g,start,2,stop,2,step,2);
+        OP(nj,mlx_slice,n,start,2,stop,2,step,2);
+        OP(prod,mlx_multiply,gj,nj);
+        if(j==0) { acc=prod; continue; }
+        OP(sum,mlx_add,acc,prod);
+        acc=sum;
+    }
+    PY_SCALAR(quarter,acc,.25f);
+    OP(o,mlx_multiply,acc,quarter);
+    YIELD(o);
+CLOSURE_END
+// mlx nn.softplus (activations.py:98-104): logaddexp(x, 0).
+static mlx_array softplus(pool *pp,mlx_array x) {
+    pool p={0};
+    PY_SCALAR(zero,x,0);
+    mlx_array o=mlx_array_new();
+    OK(mlx_logaddexp(&o,x,zero,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+// mlx-vlm qwen3_5/gated_delta.py:407-409 (compute_g): exp(-exp(A_log.astype(f32)) * softplus(a + dt_bias)).
+static mlx_array compute_g(pool *pp,mlx_array a_log,mlx_array a,mlx_array dt_bias) {
+    pool p={0};
+    OP(a32,mlx_astype,a_log,MLX_FLOAT32);
+    OP(e,mlx_exp,a32);
+    OP(ne,mlx_negative,e);
+    OP(x,mlx_add,a,dt_bias);
+    OP(prod,mlx_multiply,ne,softplus(&p,x));
+    mlx_array o=mlx_array_new();
+    OK(mlx_exp(&o,prod,s));
+    keep(pp,o);
+    drain(&p);
+    return o;
+}
+// Arguments in the Python order: compute_g(A_log, a, dt_bias).
+CLOSURE(gdn_g)
+    ARG(a_log,0); ARG(a,1); ARG(dt_bias,2);
+    YIELD(compute_g(&p,a_log,a,dt_bias));
+CLOSURE_END
+// gated_delta.py:412-414 (_compute_g_beta(A_log, a, b, dt_bias)): compute_g(...), sigmoid(b).
+CLOSURE(gdn_g_beta)
+    ARG(a_log,0); ARG(a,1); ARG(b,2); ARG(dt_bias,3);
+    YIELD(compute_g(&p,a_log,a,dt_bias));
+    OP(beta,mlx_sigmoid,b);
+    YIELD(beta);
+CLOSURE_END
+// mlx-vlm activations.py:7-9 (swiglu(gate, x)): silu(gate) * x.
+CLOSURE(swiglu)
+    ARG(gate,0); ARG(x,1);
+    OP(o,mlx_multiply,silu(&p,gate),x);
+    YIELD(o);
+CLOSURE_END
+CLOSURE(silu_closure)
+    ARG(x,0);
+    YIELD(silu(&p,x));
+CLOSURE_END
+CLOSURE(softplus_closure)
+    ARG(x,0);
+    YIELD(softplus(&p,x));
+CLOSURE_END
+#undef ARG
+#undef OP
+#undef YIELD
+#undef CLOSURE
+#undef CLOSURE_END
+#undef PY_SCALAR
+// Compile fn (shapeless as at its Python site), apply it to args and emit output `which`.
+static void run_compiled(const row *r,int (*fn)(mlx_vector_array*,const mlx_vector_array,void*),
+                         bool shapeless,const mlx_array *args,int count,int which) {
+    mlx_closure eager=mlx_closure_new_func_payload(fn,NULL,NULL),compiled={0};
+    OK(mlx_compile(&compiled,eager,shapeless));
+    OK(mlx_closure_free(eager));
+    mlx_vector_array inputs=mlx_vector_array_new_data(args,count),outputs=mlx_vector_array_new();
+    OK(mlx_closure_apply(&outputs,compiled,inputs));
+    RUN(mlx_vector_array_get(&y,outputs,which));
+    OK(mlx_vector_array_free(inputs));
+    OK(mlx_vector_array_free(outputs));
+    OK(mlx_closure_free(compiled));
+    for(int k=0;k<count;k++) release(args[k]);
+}
+// Mixed-sign table inputs of the row's shape (seeds[k]), and per-head vectors of its last dim.
+static mlx_array signed_in(const row *r,int k) {
+    note_input(r,r->dt);
+    return make_with(r->dt,r->dims,r->rank,r->seeds[k],signed_value);
+}
+static mlx_array signed_heads(const row *r,int k) {
+    return make_with(r->dt,&r->dims[r->rank-1],1,r->seeds[k],signed_value);
+}
+static void f_compile_hc_act(const row *r) { run_compiled(r,hc_act,true,(mlx_array[]){signed_in(r,0)},1,0); }
+// up: seeds[0], normed: seeds[1], both (rows, 4 x hidden).
+static void f_compile_hc_tail(const row *r) {
+    run_compiled(r,hc_tail,false,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
+}
+// a: the row (seeds[0]); A_log, dt_bias: (heads) seeds[1], seeds[2].
+static void f_compile_gdn_g(const row *r) {
+    run_compiled(r,gdn_g,true,(mlx_array[]){signed_heads(r,1),signed_in(r,0),signed_heads(r,2)},3,0);
+}
+// a, b: the row (seeds[0], seeds[1]); A_log, dt_bias: (heads) seeds[2], seeds[3]. param: 0 = g, 1 = beta.
+static void f_compile_gdn_g_beta(const row *r) {
+    mlx_array a=signed_in(r,0),b=signed_in(r,1);
+    run_compiled(r,gdn_g_beta,true,(mlx_array[]){signed_heads(r,2),a,b,signed_heads(r,3)},4,r->param);
+}
+// gate: seeds[0], x: seeds[1].
+static void f_compile_swiglu(const row *r) {
+    run_compiled(r,swiglu,true,(mlx_array[]){signed_in(r,0),signed_in(r,1)},2,0);
+}
+static void f_compile_silu(const row *r) { run_compiled(r,silu_closure,true,(mlx_array[]){signed_in(r,0)},1,0); }
+static void f_compile_softplus(const row *r) {
+    run_compiled(r,softplus_closure,true,(mlx_array[]){signed_in(r,0)},1,0);
 }
 
 #include "values.h"

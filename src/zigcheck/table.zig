@@ -165,6 +165,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "c.AT", .kind = .constant },
     .{ .path = "c.S", .kind = .constant },
     .{ .path = "c.W", .kind = .constant },
+    .{ .path = "c.MADV", .kind = .constant },
     .{ .path = "c.X_OK", .kind = .constant },
     .{ .path = "c.close", .kind = .member },
     .{ .path = "c.read", .kind = .member },

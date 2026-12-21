@@ -25,7 +25,7 @@ use tokenizers::{DecodeStream, Tokenizer};
 use crate::normalize::NormalizeError;
 use crate::template::{QtTemplate, RenderError, TemplateOpenError};
 
-pub const QT_ABI_VERSION: u32 = 2;
+pub const QT_ABI_VERSION: u32 = 3;
 static TOKENIZERS_VERSION_CSTR: &[u8] = concat!(env!("QT_TOKENIZERS_VERSION"), "\0").as_bytes();
 static MINIJINJA_VERSION_CSTR: &[u8] = concat!(env!("QT_MINIJINJA_VERSION"), "\0").as_bytes();
 static REGEX_BACKEND_CSTR: &[u8] = concat!(env!("QT_REGEX_BACKEND"), "\0").as_bytes();
@@ -609,6 +609,48 @@ pub unsafe extern "C" fn qt_normalize_chat_request(
 }
 
 // ── D4 Allowlisted Chat Template Renderer ───────────────────────────────────
+
+/// Return the number of entries in the compiled-in chat-template SHA-256 allowlist (D4).
+#[no_mangle]
+pub extern "C" fn qt_tpl_allowlist_count() -> usize {
+    allowlist::ALLOWLIST.len()
+}
+
+/// Copy the 64 lowercase ASCII hex SHA-256 digits of compiled-in allowlist entry `index`
+/// into `out_sha256_hex`. Returns `QT_ERR_NOT_FOUND` if `index >= qt_tpl_allowlist_count()`.
+///
+/// # Safety
+/// `out_sha256_hex` must be valid for writes of at least 64 bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn qt_tpl_allowlist_sha256(
+    index: usize,
+    out_sha256_hex: *mut u8,
+) -> QtStatus {
+    ffi_guard(|| {
+        if out_sha256_hex.is_null() {
+            set_last_error("qt_tpl_allowlist_sha256: null output pointer");
+            return QtStatus::InvalidArg;
+        }
+        let Some(entry) = allowlist::ALLOWLIST.get(index) else {
+            set_last_error(format!(
+                "qt_tpl_allowlist_sha256: index {index} out of range (count={})",
+                allowlist::ALLOWLIST.len()
+            ));
+            return QtStatus::NotFound;
+        };
+        let bytes = entry.sha256_hex.as_bytes();
+        if !allowlist::is_valid_sha256_hex(bytes) {
+            set_last_error(format!(
+                "qt_tpl_allowlist_sha256: entry {index} has invalid sha256_hex"
+            ));
+            return QtStatus::LoadFailed;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out_sha256_hex, 64);
+        }
+        QtStatus::Ok
+    })
+}
 
 /// Check whether `tpl_bytes` has a SHA-256 on the compiled-in allowlist.
 /// When `out_sha256_hex` is non-null, writes the 64 lowercase ASCII hex digits.

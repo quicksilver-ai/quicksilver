@@ -19,7 +19,7 @@ const fsopen = @import("fsopen");
 
 const Allocator = std.mem.Allocator;
 
-pub const ABI_REV: u32 = 2;
+pub const ABI_REV: u32 = 3;
 pub const PINNED_TOKENIZERS_CRATE: []const u8 = "0.22.1";
 pub const PINNED_MINIJINJA_CRATE: []const u8 = "2.24.0";
 pub const PINNED_REGEX_BACKEND: []const u8 = "onig";
@@ -111,6 +111,8 @@ pub const VTable = struct {
     decode_stream_free: *const fn (?*RawDecodeStream) callconv(.c) void,
 
     normalize_chat_request: *const fn (?[*]const u8, usize, *?[*]u8, *usize) callconv(.c) Status,
+    tpl_allowlist_count: *const fn () callconv(.c) usize,
+    tpl_allowlist_sha256: *const fn (usize, ?[*]u8) callconv(.c) Status,
     tpl_is_allowlisted: *const fn (?[*]const u8, usize, ?[*]u8) callconv(.c) bool,
     tpl_open: *const fn (?[*]const u8, usize, ?[*]const u8, usize, *?*RawTemplate) callconv(.c) Status,
     tpl_render: *const fn (
@@ -154,6 +156,21 @@ pub const TemplateLoadError = Error || Allocator.Error || error{
     TemplateNotFound,
     InvalidTokenizerConfig,
 };
+
+pub const AllowlistError = Error || Allocator.Error || error{
+    EmptyAllowlist,
+    InvalidAllowlistSha,
+    DuplicateAllowlistSha,
+};
+
+pub fn isHex64(s: []const u8) bool {
+    if (s.len != 64) return false;
+    for (s) |c| {
+        const ok = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
+        if (!ok) return false;
+    }
+    return true;
+}
 
 /// Explicit encoding flags (D5/D6): no defaults so every endpoint states its policy.
 pub const EncodeOptions = struct {
@@ -211,6 +228,8 @@ pub const Library = struct {
             .decode_stream_step = dl.lookup(*const fn (*RawDecodeStream, u32, *?[*]const u8, *usize) callconv(.c) Status, "qt_decode_stream_step") orelse return error.MissingSymbol,
             .decode_stream_free = dl.lookup(*const fn (?*RawDecodeStream) callconv(.c) void, "qt_decode_stream_free") orelse return error.MissingSymbol,
             .normalize_chat_request = dl.lookup(*const fn (?[*]const u8, usize, *?[*]u8, *usize) callconv(.c) Status, "qt_normalize_chat_request") orelse return error.MissingSymbol,
+            .tpl_allowlist_count = dl.lookup(*const fn () callconv(.c) usize, "qt_tpl_allowlist_count") orelse return error.MissingSymbol,
+            .tpl_allowlist_sha256 = dl.lookup(*const fn (usize, ?[*]u8) callconv(.c) Status, "qt_tpl_allowlist_sha256") orelse return error.MissingSymbol,
             .tpl_is_allowlisted = dl.lookup(*const fn (?[*]const u8, usize, ?[*]u8) callconv(.c) bool, "qt_tpl_is_allowlisted") orelse return error.MissingSymbol,
             .tpl_open = dl.lookup(*const fn (?[*]const u8, usize, ?[*]const u8, usize, *?*RawTemplate) callconv(.c) Status, "qt_tpl_open") orelse return error.MissingSymbol,
             .tpl_render = dl.lookup(*const fn (*const RawTemplate, ?[*]const u8, usize, i64, bool, *?[*]u8, *usize) callconv(.c) Status, "qt_tpl_render") orelse return error.MissingSymbol,
@@ -293,6 +312,25 @@ pub const Library = struct {
         if (raw_len == 0) return allocator.alloc(u8, 0);
         const slice = (raw_ptr orelse return error.InvalidArg)[0..raw_len];
         return allocator.dupe(u8, slice);
+    }
+
+    /// Return the exact compiled-in chat-template SHA-256 allowlist exported by `libquicktok` (D4).
+    /// Fails closed if the allowlist is empty, contains a non-64-lowercase-hex entry, or has duplicates.
+    pub fn allowlistShasAlloc(self: *const Library, allocator: Allocator) AllowlistError![][64]u8 {
+        const count = self.vt.tpl_allowlist_count();
+        if (count == 0) return error.EmptyAllowlist;
+
+        const out = try allocator.alloc([64]u8, count);
+        errdefer allocator.free(out);
+
+        for (0..count) |i| {
+            try mapStatus(self.vt.tpl_allowlist_sha256(i, &out[i]));
+            if (!isHex64(&out[i])) return error.InvalidAllowlistSha;
+            for (out[0..i]) |prev| {
+                if (std.mem.eql(u8, &prev, &out[i])) return error.DuplicateAllowlistSha;
+            }
+        }
+        return out;
     }
 
     /// Return true iff `tpl_bytes` has a SHA-256 on the compiled-in allowlist (D4).

@@ -29,9 +29,7 @@ import os
 import re
 import sys
 import tempfile
-from collections import Counter
 from datetime import datetime, timezone
-from pathlib import Path
 
 import coverage
 import huggingface_hub
@@ -44,7 +42,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 EXPECTED_TOKENIZERS_VER = "0.22.1"
 EXPECTED_MINIJINJA_VER = "2.24.0"
 EXPECTED_REGEX_BACKEND = "onig"
-EXPECTED_ABI_REV = 2
+EXPECTED_ABI_REV = 3
 EXPECTED_JINJA2_VER = "3.1.6"
 EXPECTED_MARKUPSAFE_VER = "3.0.4"
 EXPECTED_TRANSFORMERS_VER = "4.57.3"
@@ -53,6 +51,7 @@ EXPECTED_HF_HUB_VER = "0.36.2"
 
 QT_OK = 0
 QT_ERR_INVALID_ARG = 1
+QT_ERR_NOT_FOUND = 6
 QT_ERR_TEMPLATE_ERROR = 10
 QT_ERR_UNSUPPORTED_FEATURE = 11
 QT_ERR_UNSUPPORTED_CONTENT_PART = 12
@@ -69,13 +68,44 @@ MODELS = [
         "injection_token": "<|im_end|>",
         "injection_token_id": 151645,
         "expected_error_cases": frozenset({"tool_call_with_content_and_args_dict"}),
-        # Exact (stripped_compiled_line, missing_arc_count) -> occurrence count.
-        # Both unexpected unreached arcs AND stale excuses (a branch becoming reachable) fail the gate:
-        # - Jinja2 compiler Namespace guard (`isinstance(..., Namespace)`)
+        # Exact (compiled_line_no, stripped_compiled_line, sorted_missing_target_lines) under pinned
+        # Jinja2==3.1.6 and coverage==7.6.12. Both unexpected unreached arcs AND stale excuses fail closed:
+        # - Jinja2 compiler Namespace guards (`isinstance(..., Namespace)`)
         # - `tool_call.arguments is string` (D10 normalizer always parses JSON string arguments to objects)
-        "expected_unreached": Counter({
-            ("if not isinstance(l_0_ns, Namespace):", 1): 2,
-            ("if t_5(environment.getattr(l_2_tool_call, 'arguments')):", 1): 1,
+        "expected_missing_branches": frozenset({
+            (78, "if not isinstance(l_0_ns, Namespace):", (79,)),
+            (81, "if not isinstance(l_0_ns, Namespace):", (82,)),
+            (145, "if t_5(environment.getattr(l_2_tool_call, 'arguments')):", (146,)),
+        }),
+        # Exact (compiled_line_no, stripped_compiled_line) from `analysis.missing` (unexecuted statements):
+        # - Jinja2 compiler filter/test KeyError guards (lines 18..45)
+        # - Jinja2 compiler Namespace guards (lines 79, 82)
+        # - D10-unreachable string-arguments body (lines 146, 147)
+        "expected_missing_lines": frozenset({
+            (18, "except KeyError:"),
+            (19, "@internalcode"),
+            (20, "def t_1(*unused):"),
+            (21, 'raise TemplateRuntimeError("No filter named \'length\' found.")'),
+            (24, "except KeyError:"),
+            (25, "@internalcode"),
+            (26, "def t_2(*unused):"),
+            (27, 'raise TemplateRuntimeError("No filter named \'tojson\' found.")'),
+            (30, "except KeyError:"),
+            (31, "@internalcode"),
+            (32, "def t_3(*unused):"),
+            (33, 'raise TemplateRuntimeError("No test named \'defined\' found.")'),
+            (36, "except KeyError:"),
+            (37, "@internalcode"),
+            (38, "def t_4(*unused):"),
+            (39, 'raise TemplateRuntimeError("No test named \'false\' found.")'),
+            (42, "except KeyError:"),
+            (43, "@internalcode"),
+            (44, "def t_5(*unused):"),
+            (45, 'raise TemplateRuntimeError("No test named \'string\' found.")'),
+            (79, 'raise TemplateRuntimeError("cannot assign attribute on non-namespace object")'),
+            (82, 'raise TemplateRuntimeError("cannot assign attribute on non-namespace object")'),
+            (146, "pass"),
+            (147, "yield str(environment.getattr(l_2_tool_call, 'arguments'))"),
         }),
     },
     {
@@ -88,27 +118,140 @@ MODELS = [
         "injection_token": "<|im_end|>",
         "injection_token_id": 248046,
         "expected_error_cases": frozenset({"mid_system", "no_user_query", "developer_role"}),
-        # Exact (stripped_compiled_line, missing_arc_count) -> occurrence count under D10:
+        # Exact (compiled_line_no, stripped_compiled_line, sorted_missing_target_lines) under D10:
         # - Jinja2 compiler macro-arg & Namespace guards
         # - Multimodal list content (`render_content` list/image/video/text-item loop): D10 flattens
         #   text-part arrays to string and refuses non-text parts (QT_ERR_UNSUPPORTED_CONTENT_PART)
         # - Non-string/non-null/non-list content & empty messages: refused by D10 (QT_ERR_INVALID_ARG)
-        "expected_unreached": Counter({
-            ("elif ('text' in l_2_item):", 2): 1,
-            ("elif (('video' in l_2_item) or (environment.getattr(l_2_item, 'type') == 'video')):", 2): 1,
-            ("elif (t_10(l_1_content) or t_14(l_1_content)):", 1): 1,
-            ("elif (t_8(l_1_content) and (not t_9(l_1_content))):", 1): 1,
-            ("for l_2_item in l_1_content:", 2): 1,
-            ("if ((('image' in l_2_item) or ('image_url' in l_2_item)) or (environment.getattr(l_2_item, 'type') == 'image')):", 2): 1,
-            ("if (not (undefined(name='messages') if l_0_messages is missing else l_0_messages)):", 1): 1,
-            ("if (undefined(name='add_vision_id') if l_2_add_vision_id is missing else l_2_add_vision_id):", 2): 2,
-            ("if l_1_content is missing:", 1): 1,
-            ("if l_1_do_vision_count is missing:", 1): 1,
-            ("if l_1_do_vision_count:", 2): 2,
-            ("if l_1_is_system_content:", 2): 2,
-            ("if not isinstance(l_0_image_count, Namespace):", 2): 1,
-            ("if not isinstance(l_0_ns, Namespace):", 1): 2,
-            ("if not isinstance(l_0_video_count, Namespace):", 2): 1,
+        "expected_missing_branches": frozenset({
+            (111, "if l_1_content is missing:", (112,)),
+            (113, "if l_1_do_vision_count is missing:", (114,)),
+            (123, "elif (t_8(l_1_content) and (not t_9(l_1_content))):", (124,)),
+            (125, "for l_2_item in l_1_content:", (126, 179)),
+            (129, "if ((('image' in l_2_item) or ('image_url' in l_2_item)) or (environment.getattr(l_2_item, 'type') == 'image')):", (130, 149)),
+            (131, "if l_1_is_system_content:", (132, 136)),
+            (136, "if l_1_do_vision_count:", (137, 141)),
+            (138, "if not isinstance(l_0_image_count, Namespace):", (139, 140)),
+            (141, "if (undefined(name='add_vision_id') if l_2_add_vision_id is missing else l_2_add_vision_id):", (142, 146)),
+            (149, "elif (('video' in l_2_item) or (environment.getattr(l_2_item, 'type') == 'video')):", (150, 169)),
+            (151, "if l_1_is_system_content:", (152, 156)),
+            (156, "if l_1_do_vision_count:", (157, 161)),
+            (158, "if not isinstance(l_0_video_count, Namespace):", (159, 160)),
+            (161, "if (undefined(name='add_vision_id') if l_2_add_vision_id is missing else l_2_add_vision_id):", (162, 166)),
+            (169, "elif ('text' in l_2_item):", (170, 175)),
+            (180, "elif (t_10(l_1_content) or t_14(l_1_content)):", (186,)),
+            (193, "if (not (undefined(name='messages') if l_0_messages is missing else l_0_messages)):", (194,)),
+            (240, "if not isinstance(l_0_ns, Namespace):", (241,)),
+            (243, "if not isinstance(l_0_ns, Namespace):", (244,)),
+        }),
+        # Exact (compiled_line_no, stripped_compiled_line) from `analysis.missing`:
+        # - Jinja2 compiler filter/test KeyError guards (lines 20..101)
+        # - Jinja2 compiler macro-arg & Namespace guards (lines 112, 114, 139, 159, 241, 244)
+        # - D10-unreachable multimodal list body (lines 124..179), invalid content else (186..187),
+        #   and empty messages raise_exception (194..195)
+        "expected_missing_lines": frozenset({
+            (20, "except KeyError:"),
+            (21, "@internalcode"),
+            (22, "def t_1(*unused):"),
+            (23, 'raise TemplateRuntimeError("No filter named \'items\' found.")'),
+            (26, "except KeyError:"),
+            (27, "@internalcode"),
+            (28, "def t_2(*unused):"),
+            (29, 'raise TemplateRuntimeError("No filter named \'length\' found.")'),
+            (32, "except KeyError:"),
+            (33, "@internalcode"),
+            (34, "def t_3(*unused):"),
+            (35, 'raise TemplateRuntimeError("No filter named \'safe\' found.")'),
+            (38, "except KeyError:"),
+            (39, "@internalcode"),
+            (40, "def t_4(*unused):"),
+            (41, 'raise TemplateRuntimeError("No filter named \'string\' found.")'),
+            (44, "except KeyError:"),
+            (45, "@internalcode"),
+            (46, "def t_5(*unused):"),
+            (47, 'raise TemplateRuntimeError("No filter named \'tojson\' found.")'),
+            (50, "except KeyError:"),
+            (51, "@internalcode"),
+            (52, "def t_6(*unused):"),
+            (53, 'raise TemplateRuntimeError("No filter named \'trim\' found.")'),
+            (56, "except KeyError:"),
+            (57, "@internalcode"),
+            (58, "def t_7(*unused):"),
+            (59, 'raise TemplateRuntimeError("No test named \'defined\' found.")'),
+            (62, "except KeyError:"),
+            (63, "@internalcode"),
+            (64, "def t_8(*unused):"),
+            (65, 'raise TemplateRuntimeError("No test named \'iterable\' found.")'),
+            (68, "except KeyError:"),
+            (69, "@internalcode"),
+            (70, "def t_9(*unused):"),
+            (71, 'raise TemplateRuntimeError("No test named \'mapping\' found.")'),
+            (74, "except KeyError:"),
+            (75, "@internalcode"),
+            (76, "def t_10(*unused):"),
+            (77, 'raise TemplateRuntimeError("No test named \'none\' found.")'),
+            (80, "except KeyError:"),
+            (81, "@internalcode"),
+            (82, "def t_11(*unused):"),
+            (83, 'raise TemplateRuntimeError("No test named \'sequence\' found.")'),
+            (86, "except KeyError:"),
+            (87, "@internalcode"),
+            (88, "def t_12(*unused):"),
+            (89, 'raise TemplateRuntimeError("No test named \'string\' found.")'),
+            (92, "except KeyError:"),
+            (93, "@internalcode"),
+            (94, "def t_13(*unused):"),
+            (95, 'raise TemplateRuntimeError("No test named \'true\' found.")'),
+            (98, "except KeyError:"),
+            (99, "@internalcode"),
+            (100, "def t_14(*unused):"),
+            (101, 'raise TemplateRuntimeError("No test named \'undefined\' found.")'),
+            (112, 'l_1_content = undefined("parameter \'content\' was not provided", name=\'content\')'),
+            (114, 'l_1_do_vision_count = undefined("parameter \'do_vision_count\' was not provided", name=\'do_vision_count\')'),
+            (124, "pass"),
+            (125, "for l_2_item in l_1_content:"),
+            (126, "l_2_add_vision_id = resolve('add_vision_id')"),
+            (127, "_loop_vars = {}"),
+            (128, "pass"),
+            (129, "if ((('image' in l_2_item) or ('image_url' in l_2_item)) or (environment.getattr(l_2_item, 'type') == 'image')):"),
+            (130, "pass"),
+            (131, "if l_1_is_system_content:"),
+            (132, "pass"),
+            (133, "t_15.append("),
+            (136, "if l_1_do_vision_count:"),
+            (137, "pass"),
+            (138, "if not isinstance(l_0_image_count, Namespace):"),
+            (139, 'raise TemplateRuntimeError("cannot assign attribute on non-namespace object")'),
+            (140, "l_0_image_count['value'] = (environment.getattr((undefined(name='image_count') if l_0_image_count is missing else l_0_image_count), 'value') + 1)"),
+            (141, "if (undefined(name='add_vision_id') if l_2_add_vision_id is missing else l_2_add_vision_id):"),
+            (142, "pass"),
+            (146, "t_15.append("),
+            (149, "elif (('video' in l_2_item) or (environment.getattr(l_2_item, 'type') == 'video')):"),
+            (150, "pass"),
+            (151, "if l_1_is_system_content:"),
+            (152, "pass"),
+            (153, "t_15.append("),
+            (156, "if l_1_do_vision_count:"),
+            (157, "pass"),
+            (158, "if not isinstance(l_0_video_count, Namespace):"),
+            (159, 'raise TemplateRuntimeError("cannot assign attribute on non-namespace object")'),
+            (160, "l_0_video_count['value'] = (environment.getattr((undefined(name='video_count') if l_0_video_count is missing else l_0_video_count), 'value') + 1)"),
+            (161, "if (undefined(name='add_vision_id') if l_2_add_vision_id is missing else l_2_add_vision_id):"),
+            (162, "pass"),
+            (163, "t_15.append("),
+            (166, "t_15.append("),
+            (169, "elif ('text' in l_2_item):"),
+            (170, "pass"),
+            (171, "t_15.append("),
+            (175, "pass"),
+            (176, "t_15.append("),
+            (179, "l_2_item = l_2_add_vision_id = missing"),
+            (186, "pass"),
+            (187, "t_15.append("),
+            (194, "pass"),
+            (195, "yield str(environment.call(context, (undefined(name='raise_exception') if l_0_raise_exception is missing else l_0_raise_exception), 'No messages provided.'))"),
+            (241, 'raise TemplateRuntimeError("cannot assign attribute on non-namespace object")'),
+            (244, 'raise TemplateRuntimeError("cannot assign attribute on non-namespace object")'),
         }),
     },
     {
@@ -121,7 +264,8 @@ MODELS = [
         "injection_token": "<|im_end|>",
         "injection_token_id": 2,
         "expected_error_cases": frozenset({"tool_call_null_content_and_reasoning"}),
-        "expected_unreached": Counter(),
+        "expected_missing_branches": frozenset(),
+        "expected_missing_lines": frozenset(),
     },
     {
         "name": "tinyllama-1.1b",
@@ -133,7 +277,8 @@ MODELS = [
         "injection_token": "</s>",
         "injection_token_id": 2,
         "expected_error_cases": frozenset({"tool_call_null_content_and_reasoning"}),
-        "expected_unreached": Counter(),
+        "expected_missing_branches": frozenset(),
+        "expected_missing_lines": frozenset(),
     },
 ]
 
@@ -199,6 +344,10 @@ class QtLib:
             ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)), ctypes.POINTER(ctypes.c_size_t),
         ]
         self.lib.qt_normalize_chat_request.restype = ctypes.c_uint32
+        self.lib.qt_tpl_allowlist_count.argtypes = []
+        self.lib.qt_tpl_allowlist_count.restype = ctypes.c_size_t
+        self.lib.qt_tpl_allowlist_sha256.argtypes = [ctypes.c_size_t, ctypes.c_char_p]
+        self.lib.qt_tpl_allowlist_sha256.restype = ctypes.c_uint32
         self.lib.qt_tpl_is_allowlisted.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
         self.lib.qt_tpl_is_allowlisted.restype = ctypes.c_bool
         self.lib.qt_tpl_open.argtypes = [
@@ -295,6 +444,30 @@ class QtLib:
             raise RuntimeError(f"qt_normalize_chat_request rc={rc}: {out}")
         return out
 
+    def allowlist_shas(self) -> list[str]:
+        count = self.lib.qt_tpl_allowlist_count()
+        if count == 0:
+            raise AssertionError("compiled libquicktok allowlist is empty")
+        shas: list[str] = []
+        seen: set[str] = set()
+        for i in range(count):
+            hex_buf = ctypes.create_string_buffer(65)
+            rc = self.lib.qt_tpl_allowlist_sha256(i, hex_buf)
+            if rc != QT_OK:
+                raise RuntimeError(f"qt_tpl_allowlist_sha256({i}) rc={rc}: {self.last_error()}")
+            s = hex_buf.raw[:64].decode("ascii")
+            if not re.fullmatch(r"[0-9a-f]{64}", s):
+                raise AssertionError(f"invalid allowlist sha256 at index {i}: {s!r}")
+            if s in seen:
+                raise AssertionError(f"duplicate allowlist sha256 at index {i}: {s}")
+            seen.add(s)
+            shas.append(s)
+        oob_buf = ctypes.create_string_buffer(65)
+        oob_rc = self.lib.qt_tpl_allowlist_sha256(count, oob_buf)
+        if oob_rc != QT_ERR_NOT_FOUND:
+            raise AssertionError(f"qt_tpl_allowlist_sha256({count}) expected QT_ERR_NOT_FOUND, got {oob_rc}")
+        return shas
+
     def is_allowlisted(self, tpl_str: str) -> tuple[bool, str]:
         tb = tpl_str.encode("utf-8")
         hex_buf = ctypes.create_string_buffer(65)
@@ -342,27 +515,19 @@ def verify_python_versions() -> None:
             raise RuntimeError(f"pinned wheel mismatch for {name}: got {actual}, expected {expected}")
 
 
-def verify_allowlist_bijection() -> None:
-    """Prove every SHA-256 in `packages/quicktok/rust/src/allowlist.rs` has a golden entry here."""
-    allowlist_rs = Path(__file__).resolve().parents[2] / "packages/quicktok/rust/src/allowlist.rs"
-    if not allowlist_rs.is_file():
-        raise FileNotFoundError(f"allowlist source not found at {allowlist_rs}")
-    src = allowlist_rs.read_text(encoding="utf-8")
-    found = re.findall(r'sha256_hex:\s*"([0-9a-f]{64})"', src)
-    if not found:
-        raise AssertionError(f"no sha256_hex entries parsed from {allowlist_rs}")
-    if len(found) != len(set(found)):
-        raise AssertionError(f"duplicate sha256_hex entries in {allowlist_rs}")
+def verify_allowlist_bijection(qt: QtLib) -> None:
+    """Prove every SHA-256 in the compiled `libquicktok` allowlist has a golden entry here."""
+    found = qt.allowlist_shas()
     rust_set = set(found)
     golden_set = {m["sha256"] for m in MODELS}
     if rust_set != golden_set:
         missing_goldens = sorted(rust_set - golden_set)
         missing_rust = sorted(golden_set - rust_set)
         raise AssertionError(
-            f"allowlist.rs <-> MODELS sha256 mismatch: "
+            f"compiled allowlist <-> MODELS sha256 mismatch: "
             f"unverified_in_allowlist={missing_goldens}, absent_from_allowlist={missing_rust}"
         )
-    print(f"[PASS] allowlist.rs <-> golden MODELS bijection ({len(rust_set)}/{len(rust_set)} sha256 entries)")
+    print(f"[PASS] compiled allowlist <-> golden MODELS bijection ({len(rust_set)}/{len(rust_set)} sha256 entries)")
 
 
 def verify_d10_request_refusals(qt: QtLib) -> None:
@@ -558,8 +723,8 @@ def main() -> int:
     args = ap.parse_args()
 
     verify_python_versions()
-    verify_allowlist_bijection()
     qt = QtLib(args.lib)
+    verify_allowlist_bijection(qt)
     verify_d10_request_refusals(qt)
 
     unicode_chunks = build_unicode_chunks()
@@ -796,24 +961,44 @@ def main() -> int:
                     cov.stop()
                     analysis = cov._analyze(py_file)
                     py_lines = py_src.splitlines()
-                    missing_branches = sorted(analysis.missing_branch_arcs().items())
-                    observed_unreached = Counter(
-                        (py_lines[ln - 1].strip() if 0 < ln <= len(py_lines) else "", len(arcs))
-                        for ln, arcs in missing_branches
+                    observed_missing_branches = frozenset(
+                        (
+                            ln,
+                            py_lines[ln - 1].strip() if 0 < ln <= len(py_lines) else "",
+                            tuple(sorted(arcs)),
+                        )
+                        for ln, arcs in analysis.missing_branch_arcs().items()
                     )
-                    expected_unreached = m["expected_unreached"]
-                    if observed_unreached != expected_unreached:
-                        extra = observed_unreached - expected_unreached
-                        stale = expected_unreached - observed_unreached
+                    expected_missing_branches = m["expected_missing_branches"]
+                    if observed_missing_branches != expected_missing_branches:
+                        extra = sorted(observed_missing_branches - expected_missing_branches)
+                        stale = sorted(expected_missing_branches - observed_missing_branches)
                         raise AssertionError(
                             f"{m['name']} branch coverage mismatch:\n"
-                            f"  unreached_not_excused={dict(extra)}\n"
-                            f"  stale_excuses_now_reached={dict(stale)}"
+                            f"  unreached_not_excused={extra}\n"
+                            f"  stale_excuses_now_reached={stale}"
+                        )
+                    observed_missing_lines = frozenset(
+                        (
+                            ln,
+                            py_lines[ln - 1].strip() if 0 < ln <= len(py_lines) else "",
+                        )
+                        for ln in analysis.missing
+                    )
+                    expected_missing_lines = m["expected_missing_lines"]
+                    if observed_missing_lines != expected_missing_lines:
+                        extra = sorted(observed_missing_lines - expected_missing_lines)
+                        stale = sorted(expected_missing_lines - observed_missing_lines)
+                        raise AssertionError(
+                            f"{m['name']} line coverage mismatch:\n"
+                            f"  unexecuted_not_excused={extra}\n"
+                            f"  stale_line_excuses_now_executed={stale}"
                         )
                     print(
                         f"  [PASS] {len(chat_cases)}/{len(chat_cases)} transformers.apply_chat_template byte-exact + "
                         f"coverage render parity + double-BOS 0 diffs + exact error set ({len(actual_error_cases)}) + "
-                        f"100% reachable branch coverage ({sum(observed_unreached.values())} exact compiler/D10 guards)"
+                        f"100% reachable branch+line coverage "
+                        f"({len(observed_missing_branches)} exact branch guards, {len(observed_missing_lines)} exact line guards)"
                     )
             finally:
                 qt.lib.qt_tpl_free(qt_tpl)
