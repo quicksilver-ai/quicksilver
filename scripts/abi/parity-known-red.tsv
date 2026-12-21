@@ -1,0 +1,4 @@
+# Rows red on main on purpose: red-first rows whose fix is another PR. One sha256 per row of
+# quicksilver's output (dtype and shape included); a row whose bytes differ by host cannot be listed
+# and stays a real failure. The PR that turns a row green deletes its line.
+id	issue	quicksilver_sha256

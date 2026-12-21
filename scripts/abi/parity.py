@@ -3,12 +3,16 @@
 scripts/abi/parity-cases.tsv is the one case table. Each row is one compared output. This script
 renders the table into cases.inc for parity.c, compiles parity.c once per provider against that
 provider's headers, runs each in its own process and compares every row's bytes.
+scripts/abi/parity-known-red.tsv lists the rows known red on main, each with its owning issue and
+quicksilver's output digest: the run fails if any other row differs, or if a listed row passes or
+changes bytes.
 
   parity.py <mlx-c checkout> <oracle stage>  run both providers (scripts/abi/oracle.sh) and compare
   parity.py --compile <mlx-c checkout>       syntax-check parity.c with the rendered table
   parity.py --check                          check the table and the test map (no GPU)
   parity.py --write                          rewrite docs/METAL-TESTS.tsv
 """
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -24,7 +28,6 @@ TABLE = here/'parity-cases.tsv'
 COLUMNS = ['id','exports','form','param','dtype','shape','seeds']
 HOST_DEPENDENT = here/'parity-host-dependent.tsv'
 HOST_DEPENDENT_COLUMNS = ['id','device','remover']
-KNOWN_RED_LEDGER = here/'parity-known-red.tsv'
 # Closed set of the 8 #919 host-dependent rows; #919 removes parity-host-dependent.tsv and this guard.
 ALLOWED_HOST_DEPENDENT_IDS = frozenset({
     'mlx_cos', 'mlx_sin', 'mlx_log2', 'mlx_logaddexp',
@@ -224,29 +227,11 @@ def inventory(rows):
     return '\n'.join(lines)+'\n'
 
 
-def known_red_row_ids(path=KNOWN_RED_LEDGER):
-    """Row ids listed in #897's parity-known-red.tsv ledger, if present in this checkout."""
-    if not path.exists() and not path.is_symlink():
-        return frozenset()
-    fail = lambda msg: sys.exit(f'{path.name}: {msg}')
-    if path.is_symlink() or not path.is_file():
-        fail('must be a regular file, not a symlink')
-    lines = [line for line in path.read_bytes().decode().splitlines() if not line.startswith('#')]
-    if not lines or lines[0].split('\t') != ['id', 'issue', 'quicksilver_sha256']:
-        fail('the header must be: id\tissue\tquicksilver_sha256')
-    out = set()
-    for line in lines[1:]:
-        cols = line.split('\t')
-        if len(cols) != 3 or not cols[0]:
-            fail(f'expected 3 columns: {line!r}')
-        out.add(cols[0])
-    return frozenset(out)
-
-
-def load_host_dependent(valid_ids, path=HOST_DEPENDENT, known_red_ids=None):
+def load_host_dependent(valid_ids, path=HOST_DEPENDENT, *, known_red_ids):
     """Temporary allow-list for the 8 #919 host-dependent rows on Apple Paravirtual runners.
     Refuses any row id outside ALLOWED_HOST_DEPENDENT_IDS, any remover other than #919, and any
-    row also listed in parity-known-red.tsv. #919 deletes parity-host-dependent.tsv and this guard."""
+    row also listed in the known-red ledger (`known_red_ids`: parse_ledger's ids, the ledger's
+    one parser). #919 deletes parity-host-dependent.tsv and this guard."""
     fail = lambda msg: sys.exit(f'{path.name}: {msg}')
     if path.is_symlink() or not path.is_file():
         fail('must be a regular file, not a symlink or missing')
@@ -256,8 +241,6 @@ def load_host_dependent(valid_ids, path=HOST_DEPENDENT, known_red_ids=None):
     lines = [line for line in text[:-1].split('\n') if not line.startswith('#')]
     if not lines or lines[0].split('\t') != HOST_DEPENDENT_COLUMNS:
         fail('the header must be: ' + '\t'.join(HOST_DEPENDENT_COLUMNS))
-    if known_red_ids is None:
-        known_red_ids = known_red_row_ids()
     entries = {}
     for line in lines[1:]:
         parts = line.split('\t')
@@ -269,7 +252,7 @@ def load_host_dependent(valid_ids, path=HOST_DEPENDENT, known_red_ids=None):
         if rid not in ALLOWED_HOST_DEPENDENT_IDS:
             fail(f'{rid}: outside the 8 temporary #919 rows; no other PR may add to {path.name}')
         if rid in known_red_ids:
-            fail(f'{rid}: also listed in {KNOWN_RED_LEDGER.name}; a row cannot appear in both tables')
+            fail(f'{rid}: also listed in {LEDGER.name}; a row cannot appear in both tables')
         if device != device.strip() or any(c in device for c in '*?[]'):
             fail(f'{rid}: device must be an exact name without surrounding spaces or wildcards: {device!r}')
         if remover != HOST_DEPENDENT_REMOVER:
@@ -280,9 +263,93 @@ def load_host_dependent(valid_ids, path=HOST_DEPENDENT, known_red_ids=None):
     return entries
 
 
+LEDGER = here/'parity-known-red.tsv'
+LEDGER_COLUMNS = ['id', 'issue', 'quicksilver_sha256']
+
+
+def parse_ledger(lines, ids):
+    """The rows known red on main: id -> (owning issue, quicksilver's output digest). Exactly one
+    digest per row: a row whose quicksilver bytes differ by host is not deterministic, so it stays
+    a real failure and cannot be listed. Lines starting with '#' are comments. This is the one
+    parser of the ledger; load_ledger() adds the file rules."""
+    for line in lines:
+        if '\r' in line or not line:
+            sys.exit(f'{LEDGER.name}: lines end in \\n, with no \\r and no blank line')
+    lines = [line for line in lines if not line.startswith('#')]
+    if not lines or lines[0].split('\t') != LEDGER_COLUMNS:
+        sys.exit(f'{LEDGER.name}: the header must be: ' + '\t'.join(LEDGER_COLUMNS))
+    ledger = {}
+    for line in lines[1:]:
+        cols = line.split('\t')
+        if len(cols) == 3 and ',' in cols[2]:
+            sys.exit(f'{LEDGER.name}: one digest per row; a host-dependent row cannot be listed: {line!r}')
+        if (len(cols) != 3 or cols[0] in ledger or not re.fullmatch(r'#[1-9][0-9]*', cols[1])
+                or not re.fullmatch(r'[0-9a-f]{64}', cols[2])):
+            sys.exit(f'{LEDGER.name}: expected a new id, an issue #N and one sha256 digest: {line!r}')
+        ledger[cols[0]] = (cols[1], cols[2])
+    if set(ledger) - set(ids):
+        sys.exit(f'{LEDGER.name}: ids not in the table: {sorted(set(ledger) - set(ids))}')
+    return ledger
+
+
+def load_ledger(ids, path=LEDGER):
+    """parse_ledger() on the ledger file: a regular file (not a symlink), every line ending in \\n."""
+    if path.is_symlink() or not path.is_file():
+        sys.exit(f'{path.name}: must be a regular file, not a symlink or missing')
+    text = path.read_bytes().decode()
+    if not text.endswith('\n'):
+        sys.exit(f'{path.name}: lines end in \\n, with no \\r and no blank line')
+    return parse_ledger(text[:-1].split('\n'), ids)
+
+
+def digest(output):
+    """A provider's output for one row, metadata included, as a sha256 hex digest."""
+    meta, data = output
+    return hashlib.sha256(meta.encode() + b'\0' + data).hexdigest()
+
+
+def apply_ledger(failed, actual, ledger):
+    """The run's verdict after the ledger: (known red rows, problems). A ledger row must fail with
+    its recorded quicksilver digest; it may not pass or change bytes, and no other row may fail.
+    The fix that turns a row green deletes its entry in the same PR."""
+    known, problems = [], []
+    failing = dict(failed)
+    for name, message in failed:
+        got = digest(actual[name])
+        if name not in ledger:
+            problems.append((name, f'{message} (quicksilver sha256 {got})'))
+        elif got != ledger[name][1]:
+            problems.append((name, f'known red ({ledger[name][0]}) but its bytes changed: {message} '
+                                   f'(quicksilver sha256 {got})'))
+        else:
+            known.append((name, ledger[name][0]))
+    for name, (issue, _) in ledger.items():
+        if name not in failing:
+            problems.append((name, f'known red ({issue}) but identical now: delete its ledger entry'))
+    return known, problems
+
+
+def run_verdict(failed, host_known, actual, ledger):
+    """The run's report lines and exit status. compare() already set the host-dependent rows apart
+    (`host_known`); the ledger judges every row that still fails. Identical, known red and
+    host-dependent rows are counted apart, and only a problem fails the run."""
+    known, problems = apply_ledger(failed, actual, ledger)
+    lines = [f'{name} known red ({issue}), bytes as recorded' for name, issue in known]
+    lines += [f'{name} {message}' for name, message in problems]
+    counts = f'{len(known)} known red; {len(problems)} problems'
+    identical = len(ids) - len(failed)
+    # Host-dependent rows (#937): #919 deletes this block with the table.
+    lines = [f'{name} {message}' for name, message in host_known] + lines
+    identical -= len(host_known)
+    counts += f'; {len(host_known)} known host-dependent' if host_known else ''
+    # End of the host-dependent block.
+    return lines + [f'{identical} of {len(ids)} identical cases; {counts}'], bool(problems)
+
+
 rows = load_table()
 ids = [r['id'] for r in rows]
-host_dependent = load_host_dependent(set(ids))
+ledger = load_ledger(ids)
+host_dependent = load_host_dependent(set(ids), known_red_ids=frozenset(ledger))
 test_map = root/'docs/METAL-TESTS.tsv'
 if sys.argv[1:] == ['--write']:
     test_map.write_text(inventory(rows))
@@ -406,17 +473,6 @@ def compare(ref, actual, stock_device, native_device, allowed=None):
     return failed, known
 
 
-def summarize(failed, known):
-    lines = [f'{name} {message}' for name, message in known]
-    lines += [f'{name} {message}' for name, message in failed]
-    identical = len(ids) - len(failed) - len(known)
-    if known:
-        lines.append(f'{identical} of {len(ids)} identical cases ({len(known)} known host-dependent)')
-    else:
-        lines.append(f'{identical} of {len(ids)} identical cases')
-    return lines, bool(failed)
-
-
 def selftest():
     """Every guard of parse(), compare() and load_host_dependent() on fabricated provider output,
     so each one is tested without a GPU: each broken run must fail with that guard's message."""
@@ -480,33 +536,49 @@ def selftest():
 
     # Allow-listed row byte diff on matching device -> non-blocking, prints known host-dependent (#919).
     f_list, k_list = check_compare(pv, (swap(pv[0], line0, f'{first} {meta0} 00 02'), pv[1]), syn_allowed)
-    lines_out, should_fail = summarize(f_list, k_list)
-    if should_fail or f_list or len(k_list) != 1 or 'known host-dependent (#919)' not in lines_out[0]:
-        sys.exit(f'selftest allow-listed row on matching device: got fail={should_fail}, lines={lines_out!r}')
+    if f_list or len(k_list) != 1 or 'known host-dependent (#919)' not in k_list[0][1]:
+        sys.exit(f'selftest allow-listed row on matching device: got failed={f_list!r}, known={k_list!r}')
     print('selftest allow-listed row on matching device: pass')
 
     # Same allow-listed row byte diff on a stable device -> MUST still fail.
     stable = fake(device='Apple M5 Max')
     f_list, k_list = check_compare(stable, (swap(stable[0], line0, f'{first} {meta0} 00 02'), stable[1]), syn_allowed)
-    _, should_fail = summarize(f_list, k_list)
-    if not should_fail or len(f_list) != 1 or k_list:
+    if len(f_list) != 1 or k_list:
         sys.exit(f'selftest allow-listed row on stable device: expected fail, got failed={f_list!r}, known={k_list!r}')
     print('selftest allow-listed row on stable device: caught')
 
     # Host-independent row byte diff on paravirtual device -> MUST still fail.
     f_list, k_list = check_compare(pv, (swap(pv[0], line1, f'{second} {meta1} 00 02'), pv[1]), syn_allowed)
-    _, should_fail = summarize(f_list, k_list)
-    if not should_fail or len(f_list) != 1 or k_list:
+    if len(f_list) != 1 or k_list:
         sys.exit(f'selftest host-independent row on paravirtual device: expected fail, got failed={f_list!r}, known={k_list!r}')
     print('selftest host-independent row on paravirtual device: caught')
 
     # Both an allow-listed row and a host-independent row differ -> MUST still fail.
     both_diff = swap(swap(pv[0], line0, f'{first} {meta0} 00 02'), line1, f'{second} {meta1} 00 02')
     f_list, k_list = check_compare(pv, (both_diff, pv[1]), syn_allowed)
-    _, should_fail = summarize(f_list, k_list)
-    if not should_fail or len(f_list) != 1 or len(k_list) != 1:
+    if len(f_list) != 1 or len(k_list) != 1:
         sys.exit(f'selftest mixed known + failed: expected fail, got failed={f_list!r}, known={k_list!r}')
     print('selftest mixed known + failed: caught')
+
+    # A host-dependent row and a known-red ledger row in one paravirtual run, through compare()
+    # and run_verdict(): counted apart and passing; one more differing row fails the run.
+    third, line2 = rows[2]['id'], good[0][2]
+    meta2 = line2.split()[1]
+    r, _, rdev = parse('mlxc', records(pv[0]), '\n'.join(pv[1]))
+    for label, run_lines, fail, tail in [
+        ('a host-dependent row and a ledger row', both_diff, False, '1 known red; 0 problems; 1 known host-dependent'),
+        ('both, plus a new red row', swap(both_diff, line2, f'{third} {meta2} 00 02'), True,
+         '1 known red; 1 problems; 1 known host-dependent'),
+    ]:
+        g, _, gdev = parse('quicksilver', records(run_lines), '\n'.join(pv[1]))
+        book = {second: ('#1', digest(g[second]))}
+        f_list, k_list = compare(r, g, rdev, gdev, allowed=syn_allowed)
+        lines_out, got_fail = run_verdict(f_list, k_list, g, book)
+        identical = len(ids) - (3 if fail else 2)
+        expect = f'{identical} of {len(ids)} identical cases; {tail}'
+        if got_fail != fail or lines_out[-1] != expect:
+            sys.exit(f'selftest {label}: expected fail={fail} and {expect!r}, got fail={got_fail} and {lines_out[-1]!r}')
+        print(f'selftest {label}: ' + ('caught: ' if fail else 'pass: ') + lines_out[-1])
 
     # Metadata/length mismatch on an allow-listed row -> MUST still fail (only byte diffs allowed).
     for label, mutated in [
@@ -514,13 +586,12 @@ def selftest():
         ('allow-listed row length mismatch', swap(pv[0], line0, line0 + ' 02')),
     ]:
         f_list, k_list = check_compare(pv, (mutated, pv[1]), syn_allowed)
-        _, should_fail = summarize(f_list, k_list)
-        if not should_fail or len(f_list) != 1 or k_list or 'metadata mismatch' not in f_list[0][1]:
+        if len(f_list) != 1 or k_list or 'metadata mismatch' not in f_list[0][1]:
             sys.exit(f'selftest {label}: expected metadata fail, got failed={f_list!r}, known={k_list!r}')
         print(f'selftest {label}: caught')
 
     # Verify every checked-in host-dependent entry through compare()'s default allow-list.
-    if host_dependent != load_host_dependent(set(ids)):
+    if host_dependent != load_host_dependent(set(ids), known_red_ids=frozenset(ledger)):
         sys.exit('selftest checked-in host-dependent table was not loaded')
     if host_dependent:
         by_dev = {}
@@ -533,9 +604,8 @@ def selftest():
                 rline = next(l for l in dev_lines if l.startswith(f'{rid} '))
                 dev_lines = swap(dev_lines, rline, rline[:-2] + '02')
             f_list, k_list = check_compare(dev_base, (dev_lines, dev_base[1]), None)
-            lines_out, should_fail = summarize(f_list, k_list)
-            if should_fail or f_list or len(k_list) != len(items):
-                sys.exit(f'selftest checked-in entries on {dev}: got fail={should_fail}, failed={f_list!r}, known={k_list!r}')
+            if f_list or len(k_list) != len(items):
+                sys.exit(f'selftest checked-in entries on {dev}: got failed={f_list!r}, known={k_list!r}')
             known_by_id = dict(k_list)
             if set(known_by_id) != {rid for rid, _ in items}:
                 sys.exit(f'selftest checked-in entries on {dev}: ids mismatch {sorted(known_by_id)!r}')
@@ -564,15 +634,15 @@ def selftest():
             sys.exit('selftest empty host-dependent table: expected {}')
         print('selftest empty host-dependent table: pass')
 
-        # Known-red ledger overlap must be refused (both via known_red_row_ids and direct set).
+        # Known-red ledger overlap must be refused, with the ids from the ledger's one parser.
         ledger_p = td/'parity-known-red.tsv'
         ledger_p.write_bytes(
             ('# Known red\nid\tissue\tquicksilver_sha256\n'
              f'{allowed_row}\t#919\t' + '0' * 64 + '\n').encode()
         )
-        parsed_ledger_ids = known_red_row_ids(ledger_p)
+        parsed_ledger_ids = frozenset(load_ledger(ids, ledger_p))
         if parsed_ledger_ids != frozenset({allowed_row}):
-            sys.exit(f'selftest known_red_row_ids: unexpected {parsed_ledger_ids!r}')
+            sys.exit(f'selftest load_ledger ids: unexpected {parsed_ledger_ids!r}')
         overlap_p = td/'overlap.tsv'
         overlap_p.write_bytes((hdr + f'{allowed_row}\tApple Paravirtual device\t#919\n').encode())
         try:
@@ -622,8 +692,62 @@ def selftest():
                 sys.exit(f'selftest parser {label}: accepted {label}')
 
 
+def ledger_selftest():
+    """Each ledger failure mode on fabricated results, without a GPU."""
+    a, b = ids[0], ids[1]
+    actual = {a: ('10,2', b'\x01\x02'), b: ('10,2', b'\x03\x04')}
+    red, other = digest(actual[a]), digest(('10,2', b'\x09\x09'))
+    entry = {a: ('#1', red)}
+    for name, failed, book, known, message in [
+        ('a known red row as recorded', [(a, 'differs')], entry, 1, ''),
+        ('a known red row turned green', [], entry, 0, 'identical now: delete its ledger entry'),
+        ('a known red row whose bytes changed', [(a, 'differs')], {a: ('#1', other)}, 0, 'its bytes changed'),
+        ('a new red row', [(a, 'differs'), (b, 'differs')], entry, 1, f'quicksilver sha256 {digest(actual[b])}'),
+    ]:
+        got_known, problems = apply_ledger(failed, actual, book)
+        result = ' '.join(message for _, message in problems)
+        if len(got_known) != known or message not in result or not message and result:
+            sys.exit(f'selftest {name}: expected {message!r} and {known} known, got {result!r} and {len(got_known)}')
+        print(f'selftest {name}: ' + (f'caught: {result}' if message else 'pass'))
+    header = '\t'.join(LEDGER_COLUMNS)
+    try:
+        parse_ledger([header, f'{a}\t#1\t{red},{other}'], ids)
+        sys.exit('selftest a host-dependent row: two digests were accepted')
+    except SystemExit as exit:
+        if 'one digest per row' not in str(exit):
+            sys.exit(f'selftest a host-dependent row: expected the one-digest refusal, got {exit}')
+        print(f'selftest a host-dependent row: caught: {exit}')
+    for name, lines in [('a CR in the ledger', [header + '\r']), ('a blank ledger line', [header, ''])]:
+        try:
+            parse_ledger(lines, ids)
+            sys.exit(f'selftest {name}: accepted')
+        except SystemExit as exit:
+            if 'no \\r and no blank line' not in str(exit):
+                sys.exit(f'selftest {name}: expected the line-rule refusal, got {exit}')
+            print(f'selftest {name}: caught: {exit}')
+    # The file rules of load_ledger(): a symlink and a missing final newline are refused.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        td = Path(tmpdir)
+        good_p, no_nl, link = td/'good.tsv', td/'no_newline.tsv', td/'link.tsv'
+        good_p.write_text(header + '\n')
+        no_nl.write_text(header)
+        link.symlink_to(good_p)
+        if load_ledger(ids, good_p) != {}:
+            sys.exit('selftest an empty ledger file: expected no rows')
+        for name, path, message in [('a ledger symlink', link, 'not a symlink'),
+                                    ('a ledger without a final newline', no_nl, 'lines end in \\n')]:
+            try:
+                load_ledger(ids, path)
+                sys.exit(f'selftest {name}: accepted')
+            except SystemExit as exit:
+                if message not in str(exit):
+                    sys.exit(f'selftest {name}: expected {message!r}, got {exit}')
+                print(f'selftest {name}: caught: {exit}')
+
+
 if sys.argv[1:] == ['--selftest']:
     selftest()
+    ledger_selftest()
     sys.exit(0)
 
 with tempfile.TemporaryDirectory() as path:
@@ -662,7 +786,7 @@ with tempfile.TemporaryDirectory() as path:
               if 'stock comparison' in line.split('\t')[1]} & native
     if mapped != both:
         sys.exit(f'Execution and coverage map disagree: {sorted(mapped ^ both)}')
-    lines_out, should_fail = summarize(failed, known)
+    lines_out, fail = run_verdict(failed, known, actual, ledger)
     for line in lines_out:
         print(line)
-    sys.exit(should_fail)
+    sys.exit(fail)
