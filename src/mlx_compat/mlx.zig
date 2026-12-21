@@ -5919,8 +5919,6 @@ const QsRandomParams = extern struct {
     mode: u32,
     dt: u32,
     flags: u32,
-    loc: f32 = 0,
-    scale: f32 = 1,
 };
 
 const QsCatParams = extern struct {
@@ -7356,6 +7354,37 @@ pub fn mlx_stack_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s:
         if (mlx_vector_array_append_value(expanded, e) != 0) return -1;
     }
     return mlx_concatenate_axis(res, expanded, axis, s);
+}
+
+/// Stock's split at indices (ops.cpp): part i runs from the previous index to indices[i] along
+/// the axis, the last to the end, each a slice (so indices are normalized as slices are); no
+/// indices give the input alone.
+pub fn mlx_split_sections(res: *mlx_vector_array, a: mlx_array, indices: ?[*]const c_int, indices_num: usize, axis: c_int, s: mlx_stream) callconv(.c) c_int {
+    const src = boxFromArr(a) orelse return -1;
+    if (src.storage == .empty) return failErr("[split] the array handle is empty");
+    const nd: usize = src.tensor.ndim;
+    const ax = normAxis(axis, nd) orelse return failErr("[split] axis out of bounds");
+    const ip: [*]const c_int = if (indices_num > 0) (indices orelse return failErr("[split] the indices pointer is null")) else undefined;
+    const out_vec = mlx_vector_array_new();
+    if (out_vec.ctx == null) return -1;
+    var starts: [ext.types.MAX_DIMS]c_int = @splat(0);
+    var stops: [ext.types.MAX_DIMS]c_int = @splat(0);
+    const steps: [ext.types.MAX_DIMS]c_int = @splat(1);
+    for (0..nd) |d| stops[d] = @intCast(src.tensor.shape[d]);
+    for (0..indices_num + 1) |i| {
+        stops[ax] = if (i < indices_num) ip[i] else @intCast(src.tensor.shape[ax]);
+        var part = mlx_array_new();
+        defer _ = mlx_array_free(part);
+        const ok = if (indices_num == 0) mlx_array_set(&part, a) == 0 else mlx_slice(&part, a, &starts, nd, &stops, nd, &steps, nd, s) == 0;
+        if (!ok or mlx_vector_array_append_value(out_vec, part) != 0) {
+            _ = mlx_vector_array_free(out_vec);
+            return -1;
+        }
+        starts[ax] = stops[ax];
+    }
+    if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+    res.* = out_vec;
+    return 0;
 }
 
 pub fn mlx_split(res: *mlx_vector_array, a: mlx_array, num_splits: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int {
@@ -8887,6 +8916,60 @@ pub fn mlx_max_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, 
 pub fn mlx_min_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return runReduceAxisOnStream(res, a, axis, keepdims, 3, s); }
 pub fn mlx_logsumexp_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return runReduceAxisOnStream(res, a, axis, keepdims, 4, s); }
 pub fn mlx_sum(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return runReduceAll(res, a, keepdims, 0, s); }
+
+/// Stock's sum over a set of axes is one reduction. One axis is mlx_sum_axis, every axis is
+/// mlx_sum; otherwise the reduced axes move to the end in order, merge into one, and are summed
+/// once, so each output element is one accumulation as in stock.
+pub fn mlx_sum_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, keepdims: bool, s: mlx_stream) callconv(.c) c_int {
+    const src = boxFromArr(a) orelse return -1;
+    if (src.storage == .empty) return failErr("[sum] the array handle is empty");
+    const nd: usize = src.tensor.ndim;
+    if (axes_num == 0) return mlx_array_set(res, a); // stock returns the input unchanged
+    const ap = axes orelse return failErr("[sum] the axes pointer is null");
+    var reduced: [ext.types.MAX_DIMS]bool = @splat(false);
+    for (ap[0..axes_num]) |axis| {
+        const ax = normAxis(axis, nd) orelse return failErr("[sum] axis out of bounds");
+        if (reduced[ax]) return failErr("[sum] received duplicate axes");
+        reduced[ax] = true;
+    }
+    if (axes_num == 1) return mlx_sum_axis(res, a, @intCast(normAxis(ap[0], nd).?), keepdims, s);
+    if (axes_num == nd) return mlx_sum(res, a, keepdims, s);
+    var perm: [ext.types.MAX_DIMS]c_int = undefined;
+    var merged: [ext.types.MAX_DIMS]c_int = undefined;
+    var kept_shape: [ext.types.MAX_DIMS]c_int = undefined;
+    var n_kept: usize = 0;
+    var red_size: c_int = 1;
+    for (0..nd) |d| if (!reduced[d]) {
+        perm[n_kept] = @intCast(d);
+        merged[n_kept] = src.tensor.shape[d];
+        kept_shape[n_kept] = src.tensor.shape[d];
+        n_kept += 1;
+    };
+    var p = n_kept;
+    for (0..nd) |d| if (reduced[d]) {
+        perm[p] = @intCast(d);
+        p += 1;
+        red_size *= src.tensor.shape[d];
+    };
+    merged[n_kept] = red_size;
+    var moved = mlx_array_new();
+    defer _ = mlx_array_free(moved);
+    if (mlx_transpose_axes(&moved, a, &perm, nd, s) != 0) return -1;
+    var flat = mlx_array_new();
+    defer _ = mlx_array_free(flat);
+    if (mlx_reshape(&flat, moved, &merged, n_kept + 1, s) != 0) return -1;
+    if (!keepdims) return mlx_sum_axis(res, flat, @intCast(n_kept), false, s);
+    var summed = mlx_array_new();
+    defer _ = mlx_array_free(summed);
+    if (mlx_sum_axis(&summed, flat, @intCast(n_kept), false, s) != 0) return -1;
+    var keep: [ext.types.MAX_DIMS]c_int = undefined;
+    var k: usize = 0;
+    for (0..nd) |d| {
+        keep[d] = if (reduced[d]) 1 else kept_shape[k];
+        if (!reduced[d]) k += 1;
+    }
+    return mlx_reshape(res, summed, &keep, nd, s);
+}
 pub fn mlx_mean(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return runReduceAll(res, a, keepdims, 1, s); }
 pub fn mlx_max(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return runReduceAll(res, a, keepdims, 2, s); }
 pub fn mlx_all(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int { return runReduceAll(res, a, keepdims, 5, s); }
@@ -12217,6 +12300,123 @@ pub fn mlx_random_uniform(
     return 0;
 }
 
+/// Stock normal's float32 samples: erfinv(uniform(nextafter(-1, 0), 1, shape, float32, key)).
+fn normalSamplesF32(res: *mlx_array, dims: []const i32, key: mlx_array) c_int {
+    const kb = resolveRandomKey(key) catch return -1;
+    defer kb.release();
+    const out_tmp = ext.Tensor.initContiguous(null, 0, null, dims, .float32) catch return -1;
+    const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
+    const out: *ArrayBox = if (total > 0) blk: {
+        const params: QsRandomParams = .{ .total = total, .mode = 2, .dt = @intFromEnum(ext.DType.float32), .flags = 0, .loc = 0.0, .scale = 1.0 };
+        const Runner = struct {
+            fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, p: QsRandomParams) ext.Error!void {
+                const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_threefry_gen");
+                enc.setPipeline(pso);
+                try enc.setTensorReadOnly(kt, 0);
+                try enc.setTensorReadOnly(kt, 1);
+                try enc.setTensorReadOnly(kt, 2);
+                try enc.setTensor(outs[0].tensor, 3);
+                try enc.setValue(QsRandomParams, &p, 4);
+                try enc.dispatchThreads(.{ p.total, 1, 1 }, .{ @min(p.total, 256), 1, 1 });
+            }
+        };
+        break :blk encodeOpAlloc1(&.{kb}, .{ .dims = dims, .dt = .float32 }, Runner.run, .{ kb.tensor, params }) catch return -1;
+    } else allocOutputBox(dims, .float32) catch return -1;
+    assignResult(res, out);
+    return 0;
+}
+
+/// A 0-d array of v in a float dtype, rounded as stock's array(v, dtype) rounds (bfloat16 through
+/// float32).
+fn floatScalar(v: f64, dt: ext.DType) mlx_array {
+    const empty_sh = [_]c_int{};
+    return switch (dt) {
+        .bfloat16 => blk: {
+            const bits: u16 = ext.types.f32ToBf16(@floatCast(v));
+            break :blk mlx_array_new_data(@ptrCast(&bits), &empty_sh, 0, .bfloat16);
+        },
+        .float16 => blk: {
+            const h: f16 = @floatCast(v);
+            break :blk mlx_array_new_data(@ptrCast(&h), &empty_sh, 0, .float16);
+        },
+        else => blk: {
+            const f: f32 = @floatCast(v);
+            break :blk mlx_array_new_data(@ptrCast(&f), &empty_sh, 0, .float32);
+        },
+    };
+}
+
+/// stock's broadcast_shapes(shape, b) == shape: b has no more dimensions than shape, and each of
+/// its dimensions, aligned right, is 1 or equal.
+fn broadcastsInto(b: *const ArrayBox, dims: []const i32) bool {
+    const bn: usize = b.tensor.ndim;
+    if (bn > dims.len) return false;
+    for (0..bn) |i| {
+        const d = b.tensor.shape[bn - 1 - i];
+        if (d != 1 and d != dims[dims.len - 1 - i]) return false;
+    }
+    return true;
+}
+
+/// Stock's normal (random.cpp), the one owner of normal sampling: the float32 samples cast to
+/// dtype, times sqrt(2) in dtype (times scale cast to dtype, when given), plus loc cast to dtype
+/// (when given). Each step is one op rounding to dtype, as in stock. loc and scale must broadcast
+/// into shape.
+pub fn mlx_random_normal_broadcast(
+    res: *mlx_array,
+    shape: ?[*]const c_int,
+    shape_num: usize,
+    dtype: mlx_dtype,
+    loc: mlx_array,
+    scale: mlx_array,
+    key: mlx_array,
+    s: mlx_stream,
+) callconv(.c) c_int {
+    if (shape_num > ext.types.MAX_DIMS) return failErr("[normal] the shape has too many dimensions");
+    const dt = toQsDType(dtype) catch return failErr("[normal] float64 and complex64 samples are not supported on the GPU");
+    if (!isFloatDType(dt)) return failErr("[normal] Only floating point and complex64 types are supported.");
+    var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
+    if (shape_num > 0) {
+        const sp = shape orelse return failErr("[normal] the shape pointer is null");
+        for (0..shape_num) |i| {
+            if (sp[i] < 0) return failErr("[normal] the shape has a negative dimension");
+            dims[i] = sp[i];
+        }
+    }
+    const loc_box: ?*ArrayBox = if (boxFromArr(loc)) |b| (if (b.storage == .empty) null else b) else null;
+    const scale_box: ?*ArrayBox = if (boxFromArr(scale)) |b| (if (b.storage == .empty) null else b) else null;
+    if (loc_box) |b| if (!broadcastsInto(b, dims[0..shape_num])) return failErr("[normal] Cannot generate random values of the shape from the broadcasted shape of loc");
+    if (scale_box) |b| if (!broadcastsInto(b, dims[0..shape_num])) return failErr("[normal] Cannot generate random values of the shape from the broadcasted shape of scale");
+
+    var raw = mlx_array_new();
+    defer _ = mlx_array_free(raw);
+    if (normalSamplesF32(&raw, dims[0..shape_num], key) != 0) return -1;
+    var samples = mlx_array_new();
+    defer _ = mlx_array_free(samples);
+    if (mlx_astype(&samples, raw, dtype, s) != 0) return -1;
+    var applied = floatScalar(std.math.sqrt2, dt);
+    if (applied.ctx == null) return -1;
+    defer _ = mlx_array_free(applied);
+    if (scale_box != null) {
+        var sc = mlx_array_new();
+        defer _ = mlx_array_free(sc);
+        if (mlx_astype(&sc, scale, dtype, s) != 0) return -1;
+        var prod = mlx_array_new();
+        defer _ = mlx_array_free(prod);
+        if (mlx_multiply(&prod, applied, sc, s) != 0) return -1;
+        if (mlx_array_set(&applied, prod) != 0) return -1;
+    }
+    if (loc_box == null) return mlx_multiply(res, applied, samples, s);
+    var scaled = mlx_array_new();
+    defer _ = mlx_array_free(scaled);
+    if (mlx_multiply(&scaled, applied, samples, s) != 0) return -1;
+    var lc = mlx_array_new();
+    defer _ = mlx_array_free(lc);
+    if (mlx_astype(&lc, loc, dtype, s) != 0) return -1;
+    return mlx_add(res, lc, scaled, s);
+}
+
+/// Stock's float overload (random.h): loc 0 and scale 1 are absent, others are 0-d arrays in dtype.
 pub fn mlx_random_normal(
     res: *mlx_array,
     shape: ?[*]const c_int,
@@ -12227,14 +12427,14 @@ pub fn mlx_random_normal(
     key: mlx_array,
     _: mlx_stream,
 ) callconv(.c) c_int {
-    if (shape_num > ext.types.MAX_DIMS) return -1;
-    const dt = toQsDType(dtype) catch return -1;
-    if (!isFloatDType(dt)) return -1;
+    if (shape_num > ext.types.MAX_DIMS) return failErr("[normal] the shape has too many dimensions");
+    const dt = toQsDType(dtype) catch return failErr("[normal] float64 and complex64 samples are not supported on the GPU");
+    if (!isFloatDType(dt)) return failErr("[normal] Only floating point and complex64 types are supported.");
     var dims: [ext.types.MAX_DIMS]i32 = @splat(0);
     if (shape_num > 0) {
-        const sp = shape orelse return -1;
+        const sp = shape orelse return failErr("[normal] the shape pointer is null");
         for (0..shape_num) |i| {
-            if (sp[i] < 0) return -1;
+            if (sp[i] < 0) return failErr("[normal] the shape has a negative dimension");
             dims[i] = sp[i];
         }
     }
