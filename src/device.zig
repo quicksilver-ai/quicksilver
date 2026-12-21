@@ -248,7 +248,7 @@ pub const Pipeline = struct {
     max_tg_threads: u32,
     simd_width: u32,
     /// Static threadgroup memory length reported by the backend, or `null` when unavailable.
-    static_tg_memory_bytes: ?u32 = null,
+    static_tg_memory_bytes: ?u32,
     math_mode: MathMode,
     kernel_id: u64 = 0,
 

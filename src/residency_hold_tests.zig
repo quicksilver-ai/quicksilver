@@ -246,7 +246,7 @@ const FakeBackend = struct {
     fn copyH2D(_: *anyopaque, _: *anyopaque, _: usize, _: []const u8) Error!void {}
     fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: usize) Error!void {}
     fn kernelCompile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) Error!hal.CompiledKernel {
-        return .{ .raw = @ptrFromInt(0x3000), .max_threads_per_block = 256, .warp_size = 32 };
+        return .{ .raw = @ptrFromInt(0x3000), .max_threads_per_block = 256, .warp_size = 32, .static_tg_memory_bytes = null };
     }
     fn kernelRelease(_: *anyopaque) void {}
     fn eventCreate(_: *anyopaque) Error!*anyopaque {
@@ -816,6 +816,7 @@ test "residency #528: Debug verify_graph refuses unheld buffer at commit and acc
             .raw = @ptrFromInt(0x7777),
             .max_tg_threads = 256,
             .simd_width = 32,
+            .static_tg_memory_bytes = null,
             .math_mode = .fast,
         };
         var cmd = graph.beginCmd();
@@ -1113,7 +1114,7 @@ test "residency #528: Context.deinit waits for pending handler before freeing wr
             noteFree(&kernel_freed);
         }
         fn kernelCompile(_: *anyopaque, _: hal.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.types.MathMode) Error!hal.CompiledKernel {
-            return .{ .raw = @ptrFromInt(0x7001), .max_threads_per_block = 256, .warp_size = 32 };
+            return .{ .raw = @ptrFromInt(0x7001), .max_threads_per_block = 256, .warp_size = 32, .static_tg_memory_bytes = null };
         }
         fn cmdBegin(_: *anyopaque, _: bool) Error!*anyopaque {
             const fcb = std.heap.c_allocator.create(FakeCb) catch return Error.OutOfMemory;

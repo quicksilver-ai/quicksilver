@@ -2787,27 +2787,44 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(kg_nax_int8_step);
 
     // Composable Apple Metal 4.0 NAX BF16 MatmulCore kernel group.
-    const kg_nax_bf16_mod = b.createModule(.{
+    const kg_nax_bf16_mod = b.addModule("quickgroup_nax_bf16", .{
         .root_source_file = b.path("packages/groups/nax_bf16/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
-            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_pkg_mod },
         },
     });
-    inline for (nax_bf16_units.KERNEL_UNITS) |unit| {
-        kg_nax_bf16_mod.addAnonymousImport(unit, .{
-            .root_source_file = b.path("packages/groups/nax_bf16/kernels/" ++ unit),
+    const kg_nax_bf16_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/nax_bf16/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+            .{ .name = "quickgroup_fusion", .module = kg_fusion_test_pkg_mod },
+            .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
+        },
+    });
+    for ([_]*std.Build.Module{ kg_nax_bf16_mod, kg_nax_bf16_test_mod }) |m| {
+        inline for (nax_bf16_units.KERNEL_UNITS) |unit| {
+            m.addAnonymousImport(unit, .{
+                .root_source_file = b.path("packages/groups/nax_bf16/kernels/" ++ unit),
+            });
+        }
+        m.addAnonymousImport("backends.tsv", .{
+            .root_source_file = b.path("packages/groups/nax_bf16/backends.tsv"),
         });
     }
-    kg_nax_bf16_mod.addAnonymousImport("backends.tsv", .{
-        .root_source_file = b.path("packages/groups/nax_bf16/backends.tsv"),
-    });
     const kg_nax_bf16_tests = b.addTest(.{
         .filters = filters,
         .name = "quickgroup-nax-bf16-test",
-        .root_module = kg_nax_bf16_mod,
+        .root_module = kg_nax_bf16_test_mod,
     });
     const run_kg_nax_bf16 = b.addRunArtifact(kg_nax_bf16_tests);
     const kg_nax_bf16_step = b.step("quickgroup-nax-bf16-test", "Run quickgroup-nax-bf16 composable NAX BF16 MatmulCore contract and ABI tests");
@@ -2888,7 +2905,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
             .{ .name = "quickgroup_attn", .module = kg_attn_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
-            .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_mod },
+            .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_test_mod },
             .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
