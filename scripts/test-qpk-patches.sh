@@ -272,11 +272,11 @@ libs:
     source: path
     path: upstream
 YAML
-"$qpk" install --endpoint metal --recipe "$root/ext-recipes/r.yaml"
+"$qpk" install --endpoint metal --device apple-m4 --recipe "$root/ext-recipes/r.yaml"
 grep -qx recipe-overlay .quickpack/libs/demo/src/value.txt
-"$qpk" verify --endpoint metal --recipe "$root/ext-recipes/r.yaml"
-QPK_RECIPES="$root/ext-recipes/r.yaml" "$qpk" verify --endpoint metal
-"$qpk" install --frozen --offline --endpoint metal --recipe "$root/ext-recipes/r.yaml"
+"$qpk" verify --endpoint metal --device apple-m4 --recipe "$root/ext-recipes/r.yaml"
+QPK_RECIPES="$root/ext-recipes/r.yaml" "$qpk" verify --endpoint metal --device apple-m4
+"$qpk" install --frozen --offline --endpoint metal --device apple-m4 --recipe "$root/ext-recipes/r.yaml"
 
 # Plain verify without recipe refuses with the L1 message + hint.
 reject_fast env -u QUICKSILVER_ENDPOINT "$qpk" verify
@@ -285,8 +285,8 @@ grep -Fq "pass the recipe that declares this patch" unexpected.log
 
 # Wrong recipe directory refuses: with --recipe or QPK_RECIPES (resolution drift on v3 lock,
 # and LegacyLockfile on a v1 lock).
-reject_fast "$qpk" verify --endpoint metal --recipe "$root/other-recipes/other.yaml"
-reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify --endpoint metal
+reject_fast "$qpk" verify --endpoint metal --device apple-m4 --recipe "$root/other-recipes/other.yaml"
+reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify --endpoint metal --device apple-m4
 grep -Fq "FAIL resolution drift" unexpected.log || { cat unexpected.log >&2; exit 1; }
 cp quickpack.lock abs-orig.lock
 python3 - <<'PY'
@@ -298,15 +298,15 @@ text = re.sub(r"^    (?:base_identity_sha256|source_sha256|prepared_sha256): .*\
 text = re.sub(r"^    edges:\n(?:      .*\n)+", "    required_by:\n      - lp2\n", text, flags=re.M)
 pathlib.Path("quickpack.lock").write_text(text, "ascii")
 PY
-reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify --endpoint metal
+reject_fast env QPK_RECIPES="$root/other-recipes/other.yaml" "$qpk" verify --endpoint metal --device apple-m4
 grep -Fq "legacy v1 lockfile; run \`qpk lock\` to migrate" unexpected.log || { cat unexpected.log >&2; exit 1; }
 mv abs-orig.lock quickpack.lock
 
 # Leaf symlink under the recipe directory is refused by verify and install.
 mv "$root/ext-recipes/patches/ov.txt" "$root/ext-recipes/patches/ov-target.txt"
 ln -s ov-target.txt "$root/ext-recipes/patches/ov.txt"
-reject_fast "$qpk" verify --endpoint metal --recipe "$root/ext-recipes/r.yaml"
-reject_fast "$qpk" install --endpoint metal --recipe "$root/ext-recipes/r.yaml"
+reject_fast "$qpk" verify --endpoint metal --device apple-m4 --recipe "$root/ext-recipes/r.yaml"
+reject_fast "$qpk" install --endpoint metal --device apple-m4 --recipe "$root/ext-recipes/r.yaml"
 unlink "$root/ext-recipes/patches/ov.txt"
 mv "$root/ext-recipes/patches/ov-target.txt" "$root/ext-recipes/patches/ov.txt"
 

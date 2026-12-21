@@ -232,7 +232,7 @@ fn loadPtxModule(d: *Device, ptx: [*:0]const u8, name: [:0]const u8) Error!hal.C
         k.argc += 1;
     }
     retain(d);
-    return .{ .raw = k, .max_threads_per_block = @intCast(max_threads), .warp_size = d.warp };
+    return .{ .raw = k, .max_threads_per_block = @intCast(max_threads), .warp_size = d.warp, .static_tg_memory_bytes = null };
 }
 
 fn compile(p: H, lang: hal.KernelLanguage, source: []const u8, name: [:0]const u8, mode: types.MathMode) Error!hal.CompiledKernel {

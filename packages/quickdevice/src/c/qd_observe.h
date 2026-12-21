@@ -13,6 +13,7 @@
 #ifndef QUICKDEVICE_OBSERVE_H
 #define QUICKDEVICE_OBSERVE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -33,6 +34,7 @@ extern "C" {
 typedef struct QdObservation {
     char name[128];
     char arch_name[64];
+    uint64_t registry_id;
     uint64_t max_buffer_length;
     uint64_t recommended_working_set_size;
     uint32_t max_threadgroup_memory_length;
@@ -60,6 +62,10 @@ QD_OBSERVE_HIDDEN int qd_observe(QdObservation* out_obs);
 
 /* Observes an already-retained `id<MTLDevice>` handle and host OS version. Returns 0 on success, -1 on null arg. */
 QD_OBSERVE_HIDDEN int qd_observe_device(void* dev, QdObservation* out_obs);
+
+/* Enumerates all Metal GPUs on macOS via MTLCopyAllDevices() into out_obs[0..max_obs].
+ * Writes the number of populated entries to *out_count and returns 0 on success, -1 on invalid args. */
+QD_OBSERVE_HIDDEN int qd_observe_all(QdObservation* out_obs, size_t max_obs, size_t* out_count);
 
 /* Parses a dotted OS product version string ("26.2.1", "26.2", "15") into (major, minor, patch). */
 QD_OBSERVE_HIDDEN void qd_observe_parse_os_version(

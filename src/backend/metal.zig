@@ -98,6 +98,7 @@ const c_impl = struct {
         out_max_tg_threads: ?*u32,
         out_simd_width: ?*u32,
     ) ?*anyopaque;
+    pub extern "c" fn qs_pipeline_static_tg_memory_length(pso: ?*anyopaque) u32;
     pub extern "c" fn qs_pipeline_release(pso: ?*anyopaque) void;
 
     pub extern "c" fn qs_shared_event_create(dev: ?*anyopaque) ?*anyopaque;
@@ -567,10 +568,12 @@ fn kernelCompile(
         },
         else => return Error.UnsupportedOperation,
     } orelse return Error.PipelineCompileFailed;
+    const static_tg_bytes = c_impl.qs_pipeline_static_tg_memory_length(pso);
     return .{
         .raw = pso,
         .max_threads_per_block = max_tg,
         .warp_size = simd_w,
+        .static_tg_memory_bytes = static_tg_bytes,
     };
 }
 

@@ -7,7 +7,8 @@ The stage comes from scripts/abi/oracle.sh. dtype-rules.cpp is compiled against 
 headers and linked to the stage's libmlx.dylib, so the table is what the parity oracle computes.
 The table records that library's SHA-256. Its sections, each opened by a header row naming it:
 promote (promote_types), issubdtype (dtype x category), issubcategory (category x category),
-kind (kind letter and size), finfo and iinfo.
+issubdtype_dtype (dtype x dtype), issubdtype_category_dtype (category x dtype), kind (kind letter
+and size), finfo (with the dtype finfo reports) and iinfo.
 """
 import hashlib
 from pathlib import Path

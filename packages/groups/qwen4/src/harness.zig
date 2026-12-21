@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const test_operands = @import("qs_test_operands");
 const build_opts = @import("qwen4_build_opts");
 pub const expected_keys = @import("expected_keys.zig");
 
@@ -595,212 +596,31 @@ fn verifyProvenanceWithLog(blobs: []const RefBlob, provenance_tsv: []const u8, l
     }
 }
 
-// ── Deterministic RNG & operand builders on Quicksilver Buffer/Tensor ────────
+// ── Deterministic RNG & operand builders (owned by `qs_test_operands`, PD3) ──
 
-pub const Dist = enum {
-    normal,
-    wide,
-
-    pub fn tag(self: Dist) []const u8 {
-        return switch (self) {
-            .normal => "norm",
-            .wide => "wide",
-        };
-    }
-};
-
-pub const Rng = struct {
-    s: u64,
-
-    pub fn init(seed: u64) Rng {
-        return .{ .s = if (seed == 0) 0x9E37_79B9_7F4A_7C15 else seed };
-    }
-
-    pub fn nextU64(self: *Rng) u64 {
-        self.s +%= 0x9E37_79B9_7F4A_7C15;
-        var z = self.s;
-        z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
-        z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
-        return z ^ (z >> 31);
-    }
-
-    pub fn nextUnitF32(self: *Rng) f32 {
-        const bits = self.nextU64() >> 40; // 24-bit mantissa
-        const u: f32 = @as(f32, @floatFromInt(bits)) / @as(f32, @floatFromInt(@as(u32, 1) << 24));
-        return u * 2.0 - 1.0;
-    }
-
-    /// Deterministic float matching `llm-test-infra#16` (`470993c`): Irwin-Hall normal or wide [1e-4..1e2].
-    pub fn nextF32(self: *Rng, dist: Dist) f32 {
-        return switch (dist) {
-            .normal => (self.nextUnitF32() + self.nextUnitF32() + self.nextUnitF32()) * 0.85,
-            .wide => blk: {
-                const exp_pick: u32 = @intCast(self.nextU64() % 7);
-                const scales = [_]f32{ 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0 };
-                break :blk self.nextUnitF32() * scales[exp_pick];
-            },
-        };
-    }
-};
-
-pub fn numElems(shape: []const i32) usize {
-    var n: usize = 1;
-    for (shape) |d| {
-        std.debug.assert(d > 0);
-        n *= @intCast(d);
-    }
-    return n;
-}
-
-pub const OwnedTensor = struct {
-    buf: qs.Buffer,
-    tensor: qs.Tensor,
-
-    pub fn deinit(self: *OwnedTensor) void {
-        self.buf.deinit();
-        self.* = undefined;
-    }
-
-    pub fn byteLen(self: OwnedTensor) usize {
-        return self.tensor.nbytes();
-    }
-
-    pub fn bytes(self: OwnedTensor) []const u8 {
-        const n = self.tensor.nbytes();
-        if (n == 0) return &.{};
-        return self.buf.sliceAs(u8, n).?;
-    }
-
-    pub fn bytesMut(self: OwnedTensor) []u8 {
-        const n = self.tensor.nbytes();
-        if (n == 0) return &.{};
-        return self.buf.sliceAs(u8, n).?;
-    }
-};
-
-pub fn allocOut(dev: qs.Device, shape: []const i32, dt: qs.DType) !OwnedTensor {
-    const n = numElems(shape);
-    const nbytes = @max(@as(usize, 16), n * dt.byteSize());
-    var buf = try qs.Buffer.alloc(dev, nbytes);
-    errdefer buf.deinit();
-    const t = try qs.Tensor.initContiguous(buf.raw, 0, buf.ptr, shape, dt);
-    return .{ .buf = buf, .tensor = t };
-}
-
-pub fn allocZeroOut(dev: qs.Device, shape: []const i32, dt: qs.DType) !OwnedTensor {
-    var ot = try allocOut(dev, shape, dt);
-    @memset(ot.bytesMut(), 0);
-    return ot;
-}
-
-pub fn fillBf16(dst: []u16, seed: u64, dist: Dist) void {
-    var rng = Rng.init(seed);
-    for (dst) |*v| v.* = qs.f32ToBf16(rng.nextF32(dist));
-}
-
-pub fn makeBf16(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .bfloat16);
-    fillBf16(ot.tensor.hostSlice(u16).?, seed, dist);
-    return ot;
-}
-
-pub fn fillF32(dst: []f32, seed: u64, dist: Dist) void {
-    var rng = Rng.init(seed);
-    for (dst) |*v| v.* = rng.nextF32(dist);
-}
-
-pub fn makeF32(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .float32);
-    fillF32(ot.tensor.hostSlice(f32).?, seed, dist);
-    return ot;
-}
-
-/// Pinned CPU-deterministic golden values from `davidtai/llm-test-infra#16@470993c`'s generator
-/// (seed `0xE010011`; 16 wide samples cover all 7 scale buckets 1e-4..1e2).
-pub const GOLDEN_SEED: u64 = 0xE01_0011;
-pub const GOLDEN_SEED0_FIRST_NORM_BITS: u32 = 0xbdf7bce4;
-pub const GOLDEN_NORM_F32_BITS = [_]u32{
-    0xbf2c87ab, 0x3e535adc, 0x3c94dfe0, 0xbe8e3862,
-    0xbe301d47, 0x3fa2a0e0, 0xbeb5ab8d, 0x3e939aa5,
-};
-pub const GOLDEN_NORM_BF16 = [_]u16{
-    0xbf2d, 0x3e53, 0x3c95, 0xbe8e,
-    0xbe30, 0x3fa3, 0xbeb6, 0x3e94,
-};
-pub const GOLDEN_WIDE_F32_BITS = [_]u32{
-    0x40f5a322, 0xb92432b9, 0x4019702d, 0xb840bc9f,
-    0xc00eb174, 0x3b106b8f, 0xbdbdc900, 0x3ee203dc,
-    0x3f553fb6, 0x38000021, 0xbda2660a, 0x38bf830a,
-    0x3e9e4af8, 0x42aebf47, 0x4242073e, 0x3ef69da8,
-};
-pub const GOLDEN_WIDE_BF16 = [_]u16{
-    0x40f6, 0xb924, 0x4019, 0xb841,
-    0xc00f, 0x3b10, 0xbdbe, 0x3ee2,
-    0x3f55, 0x3800, 0xbda2, 0x38c0,
-    0x3e9e, 0x42af, 0x4242, 0x3ef7,
-};
-
-pub fn makePositiveScaleF32(dev: qs.Device, shape: []const i32, seed: u64, dist: Dist) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .float32);
-    var rng = Rng.init(seed);
-    const dst = ot.tensor.hostSlice(f32).?;
-    for (dst) |*v| {
-        const mag = @abs(rng.nextF32(dist));
-        v.* = @max(mag * 0.05, 1e-4);
-    }
-    return ot;
-}
-
-pub fn makeInt8(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .int8);
-    var rng = Rng.init(seed);
-    const dst = ot.tensor.hostSlice(i8).?;
-    for (dst) |*v| {
-        const r: i32 = @intCast(rng.nextU64() % 255);
-        v.* = @intCast(r - 127);
-    }
-    return ot;
-}
-
-pub fn makeU8(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .uint8);
-    var rng = Rng.init(seed);
-    const dst = ot.tensor.hostSlice(u8).?;
-    for (dst) |*v| v.* = @truncate(rng.nextU64());
-    return ot;
-}
-
-pub fn makeU64(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .uint64);
-    var rng = Rng.init(seed);
-    const dst = ot.tensor.hostSlice(u64).?;
-    for (dst) |*v| v.* = rng.nextU64();
-    return ot;
-}
-
-pub fn makeU32(dev: qs.Device, shape: []const i32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .uint32);
-    var rng = Rng.init(seed);
-    const dst = ot.tensor.hostSlice(u32).?;
-    for (dst) |*v| v.* = @truncate(rng.nextU64());
-    return ot;
-}
-
-pub fn makeU32Mod(dev: qs.Device, shape: []const i32, mod: u32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .uint32);
-    var rng = Rng.init(seed);
-    const dst = ot.tensor.hostSlice(u32).?;
-    for (dst) |*v| v.* = @intCast(rng.nextU64() % mod);
-    return ot;
-}
-
-pub fn makeI32Mod(dev: qs.Device, shape: []const i32, mod: u32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .int32);
-    var rng = Rng.init(seed);
-    const dst = ot.tensor.hostSlice(i32).?;
-    for (dst) |*v| v.* = @intCast(rng.nextU64() % mod);
-    return ot;
-}
+pub const Dist = test_operands.Dist;
+pub const Rng = test_operands.Rng;
+pub const numElems = test_operands.numElems;
+pub const OwnedTensor = test_operands.OwnedTensor;
+pub const allocOut = test_operands.allocOut;
+pub const allocZeroOut = test_operands.allocZeroOut;
+pub const fillBf16 = test_operands.fillBf16;
+pub const makeBf16 = test_operands.makeBf16;
+pub const fillF32 = test_operands.fillF32;
+pub const makeF32 = test_operands.makeF32;
+pub const GOLDEN_SEED = test_operands.GOLDEN_SEED;
+pub const GOLDEN_SEED0_FIRST_NORM_BITS = test_operands.GOLDEN_SEED0_FIRST_NORM_BITS;
+pub const GOLDEN_NORM_F32_BITS = test_operands.GOLDEN_NORM_F32_BITS;
+pub const GOLDEN_NORM_BF16 = test_operands.GOLDEN_NORM_BF16;
+pub const GOLDEN_WIDE_F32_BITS = test_operands.GOLDEN_WIDE_F32_BITS;
+pub const GOLDEN_WIDE_BF16 = test_operands.GOLDEN_WIDE_BF16;
+pub const makePositiveScaleF32 = test_operands.makePositiveScaleF32;
+pub const makeInt8 = test_operands.makeInt8;
+pub const makeU8 = test_operands.makeU8;
+pub const makeU64 = test_operands.makeU64;
+pub const makeU32 = test_operands.makeU32;
+pub const makeU32Mod = test_operands.makeU32Mod;
+pub const makeI32Mod = test_operands.makeI32Mod;
 
 pub fn makeF32Fill(dev: qs.Device, shape: []const i32, val: f32) !OwnedTensor {
     var ot = try allocOut(dev, shape, .float32);
@@ -816,29 +636,9 @@ pub fn makeI32Seq(dev: qs.Device, len: i32, start: i32, step: i32) !OwnedTensor 
     return ot;
 }
 
-pub fn makeI32Slice(dev: qs.Device, shape: []const i32, vals: []const i32) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .int32);
-    const dst = ot.tensor.hostSlice(i32).?;
-    std.debug.assert(dst.len == vals.len);
-    @memcpy(dst, vals);
-    return ot;
-}
-
-pub fn makeF32Slice(dev: qs.Device, shape: []const i32, vals: []const f32) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .float32);
-    const dst = ot.tensor.hostSlice(f32).?;
-    std.debug.assert(dst.len == vals.len);
-    @memcpy(dst, vals);
-    return ot;
-}
-
-pub fn makeU32Slice(dev: qs.Device, shape: []const i32, vals: []const u32) !OwnedTensor {
-    var ot = try allocOut(dev, shape, .uint32);
-    const dst = ot.tensor.hostSlice(u32).?;
-    std.debug.assert(dst.len == vals.len);
-    @memcpy(dst, vals);
-    return ot;
-}
+pub const makeI32Slice = test_operands.makeI32Slice;
+pub const makeF32Slice = test_operands.makeF32Slice;
+pub const makeU32Slice = test_operands.makeU32Slice;
 
 pub fn makeF32Scalar(dev: qs.Device, val: f32) !OwnedTensor {
     return makeF32Slice(dev, &.{1}, &.{val});

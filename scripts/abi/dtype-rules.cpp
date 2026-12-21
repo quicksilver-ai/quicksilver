@@ -54,6 +54,20 @@ int main() {
     for (int c = 0; c < 8; c++) std::printf("\t%d", issubdtype(categories[a], categories[c]) ? 1 : 0);
     std::printf("\n");
   }
+  // issubdtype(row dtype, column dtype), 1 or 0.
+  header("issubdtype_dtype", names, 14);
+  for (int a = 0; a < 14; a++) {
+    std::printf("%s", names[a]);
+    for (int b = 0; b < 14; b++) std::printf("\t%d", issubdtype(all[a], all[b]) ? 1 : 0);
+    std::printf("\n");
+  }
+  // issubdtype(row category, column dtype), 1 or 0.
+  header("issubdtype_category_dtype", names, 14);
+  for (int a = 0; a < 8; a++) {
+    std::printf("%s", category_names[a]);
+    for (int b = 0; b < 14; b++) std::printf("\t%d", issubdtype(categories[a], all[b]) ? 1 : 0);
+    std::printf("\n");
+  }
   // kindof(dtype) as numpy's kind letter, and the size in bytes.
   static const char* kind_cols[] = {"kind", "size"};
   header("kind", kind_cols, 2);
@@ -69,23 +83,22 @@ int main() {
     }
     std::printf("%s\t%s\t%d\n", names[a], kind, (int)all[a].size());
   }
-  // finfo and iinfo for each dtype MLX gives them; %.17g round-trips a double.
-  static const char* finfo_cols[] = {"bits", "min", "max", "eps", "smallest_normal"};
-  header("finfo", finfo_cols, 5);
+  // finfo for the inexact dtypes and iinfo for the integer ones, the dtypes stock gives them (any
+  // other failure throws and fails the run). finfo's dtype column is the dtype finfo reports.
+  // %.17g round-trips a double.
+  static const char* finfo_cols[] = {"dtype", "bits", "min", "max", "eps", "smallest_normal"};
+  header("finfo", finfo_cols, 6);
   for (int a = 0; a < 14; a++) {
-    try {
-      finfo f(all[a]);
-      std::printf("%s\t%d\t%.17g\t%.17g\t%.17g\t%.17g\n", names[a], f.bits, f.min, f.max, f.eps, f.smallest_normal);
-    } catch (const std::exception&) {
-    }
+    if (!issubdtype(all[a], C::inexact)) continue;
+    finfo f(all[a]);
+    std::printf("%s\t%s\t%d\t%.17g\t%.17g\t%.17g\t%.17g\n", names[a], name_of(f.dtype), f.bits, f.min, f.max, f.eps,
+                f.smallest_normal);
   }
   static const char* iinfo_cols[] = {"bits", "min", "max"};
   header("iinfo", iinfo_cols, 3);
   for (int a = 0; a < 14; a++) {
-    try {
-      iinfo i(all[a]);
-      std::printf("%s\t%d\t%lld\t%llu\n", names[a], i.bits, (long long)i.min, (unsigned long long)i.max);
-    } catch (const std::exception&) {
-    }
+    if (!issubdtype(all[a], C::integer)) continue;
+    iinfo i(all[a]);
+    std::printf("%s\t%d\t%lld\t%llu\n", names[a], i.bits, (long long)i.min, (unsigned long long)i.max);
   }
 }

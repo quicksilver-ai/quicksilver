@@ -185,6 +185,15 @@ static void f_broadcast_to(const row *r) {
     release(low);
 }
 static void f_arange(const row *r) { RUN(mlx_arange(&y,0,r->dims[0],1,r->dt,s)); }
+// Stock casts start and start+step to the output dtype and steps by their difference in that
+// dtype. Each (start, step) pair is inexact in some dtype; stop gives a length of dims[0].
+static void f_arange_step(const row *r) {
+    static const double pairs[][2]={{-7.0234375,1.37890625},{.5,.75},{9.005859375,-1.37548828125},
+                                    {4294967301.0,3},{.1,.2},{256,1.5},{-1.5,.33},{.1,.013},
+                                    {3e9,1},{5e9,1}};
+    double start=pairs[r->param][0],step=pairs[r->param][1];
+    RUN(mlx_arange(&y,start,start+(r->dims[0]-.5)*step,step,r->dt,s));
+}
 static void f_full(const row *r) {
     mlx_array low=mlx_array_new_float(.25f);
     RUN(mlx_full(&y,r->dims,r->rank,low,r->dt,s));

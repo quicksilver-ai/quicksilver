@@ -118,6 +118,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "backend_catalog", .module = backend_catalog_mod },
         },
     });
 
@@ -179,15 +180,25 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const qd_cabi_mod = b.createModule(.{
+        .root_source_file = b.path("src/c_abi_lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickdevice", .module = qd_mod },
+        },
+    });
+
     const shared_lib = b.addLibrary(.{
         .name = "quickdevice",
         .linkage = .dynamic,
-        .root_module = qd_mod,
+        .root_module = qd_cabi_mod,
     });
     const static_lib = b.addLibrary(.{
         .name = "quickdevice",
         .linkage = .static,
-        .root_module = qd_mod,
+        .root_module = qd_cabi_mod,
     });
 
     const cli_mod = b.createModule(.{
