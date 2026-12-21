@@ -189,6 +189,15 @@ pub const DeviceInfo = struct {
     pub fn supportsNax(self: DeviceInfo) bool {
         return self.matrix_accel == .apple_nax;
     }
+
+    /// Single-owner Apple Silicon SKU tier classifier delegating strictly to `capability.skuTier`.
+    pub fn skuTier(self: DeviceInfo) capability.SkuTier {
+        var obs = self.observation;
+        if (obs.nameSlice().len == 0 and self.name_len > 0) {
+            obs.setName(self.name());
+        }
+        return capability.skuTier(obs);
+    }
 };
 
 pub const CompiledKernel = struct {

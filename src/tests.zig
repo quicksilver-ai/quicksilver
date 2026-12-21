@@ -9372,3 +9372,45 @@ test "plugin-vtable B1: legacy qs_backend_plugin_init is only presence-checked v
     try std.testing.expect(std.mem.indexOf(u8, src, "plugin_boundary.lookupSymbol(image, LEGACY_INIT_SYMBOL_V2) != null") != null);
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, src, "LEGACY_INIT_SYMBOL_V2) orelse"));
 }
+
+test "#858 PR 3: DeviceInfo.skuTier unifies mlx_nax_gemm, mlx_nax_qmm, mlx_nax_sdpa, and mlx SDPA 2-pass" {
+    const Case = struct {
+        name: []const u8,
+        want_sku: qs.capability.SkuTier,
+        want_gemm: qs.mlx_nax_gemm.DeviceClass,
+        want_qmm: qs.mlx_nax_qmm.DeviceClass,
+        want_sdpa_tgs: u32,
+        want_2pass_1024: bool,
+        want_2pass_blocks_16k: u32,
+    };
+    const cases = [_]Case{
+        .{ .name = "Apple M5 Ultra", .want_sku = .ultra, .want_gemm = .ultra, .want_qmm = .ultra, .want_sdpa_tgs = 320, .want_2pass_1024 = true, .want_2pass_blocks_16k = 512 },
+        .{ .name = "Apple M5 Max", .want_sku = .max, .want_gemm = .max_or_pro, .want_qmm = .max, .want_sdpa_tgs = 320, .want_2pass_1024 = true, .want_2pass_blocks_16k = 256 },
+        .{ .name = "Apple M4 Pro", .want_sku = .pro, .want_gemm = .max_or_pro, .want_qmm = .pro, .want_sdpa_tgs = 320, .want_2pass_1024 = false, .want_2pass_blocks_16k = 64 },
+        .{ .name = "Apple M4", .want_sku = .base, .want_gemm = .base, .want_qmm = .base, .want_sdpa_tgs = 160, .want_2pass_1024 = false, .want_2pass_blocks_16k = 64 },
+    };
+
+    for (cases) |tc| {
+        // 1. Observation-backed DeviceInfo (real Metal & plugin path).
+        var obs: qs.qd_observe.QdObservation = .{};
+        obs.setName(tc.name);
+        const info_obs = qs.DeviceInfo.fromMetalObservation(obs);
+        try std.testing.expectEqual(tc.want_sku, info_obs.skuTier());
+        try std.testing.expectEqual(tc.want_gemm, qs.mlx_nax_gemm.detectDeviceClassFromInfo(info_obs));
+        try std.testing.expectEqual(tc.want_qmm, qs.mlx_nax_qmm.detectDeviceClassFromInfo(info_obs));
+        try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_nax_sdpa.targetTgsForInfo(info_obs));
+        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx.shouldUseMlxSdpa2Pass(info_obs, 8, 8, 1024));
+        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx.mlxSdpa2PassBlocks(info_obs, 8, 1, 16384));
+
+        // 2. Name-only DeviceInfo fallback (headless mock path) agrees identically.
+        var info_nm: qs.DeviceInfo = .{ .backend = .metal };
+        @memcpy(info_nm.name_buf[0..tc.name.len], tc.name);
+        info_nm.name_len = tc.name.len;
+        try std.testing.expectEqual(tc.want_sku, info_nm.skuTier());
+        try std.testing.expectEqual(tc.want_gemm, qs.mlx_nax_gemm.detectDeviceClassFromInfo(info_nm));
+        try std.testing.expectEqual(tc.want_qmm, qs.mlx_nax_qmm.detectDeviceClassFromInfo(info_nm));
+        try std.testing.expectEqual(tc.want_sdpa_tgs, qs.mlx_nax_sdpa.targetTgsForInfo(info_nm));
+        try std.testing.expectEqual(tc.want_2pass_1024, qs.mlx.shouldUseMlxSdpa2Pass(info_nm, 8, 8, 1024));
+        try std.testing.expectEqual(tc.want_2pass_blocks_16k, qs.mlx.mlxSdpa2PassBlocks(info_nm, 8, 1, 16384));
+    }
+}
