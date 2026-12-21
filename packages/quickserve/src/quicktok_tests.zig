@@ -447,20 +447,68 @@ test "quickserve+quicktok: D5/D6 /v1/completions injection guard, D4/D10 /v1/cha
         try std.testing.expectEqual(@as(u16, 400), r_empty.status);
     }
 
-    // 4. Named `tool_use` template variant selection: non-empty `tools` selects `tool_use_tpl`,
-    //    while omitted or empty `tools` selects `default_tpl`.
+    // 4. Named `tool_use` template variant selection over live HTTP `/v1/chat/completions`:
+    //    default=SmolLM2 (emits `<|im_start|>`, never `<|user|>`=4 / `</s>`=3 / `<|assistant|>`=5),
+    //    tool_use=TinyLlama (emits `<|user|>`=4, `</s>`=3, `<|assistant|>`=5).
+    //    Non-empty `tools` selects `tool_use`; `tools: []`, `tools: null`, and omitted `tools`
+    //    all select `default`.
     {
         var smol_tpl = try qt.Template.open(&lib, SMOLLM2_TEMPLATE, null);
         defer smol_tpl.deinit();
         const dual_tpl = qs.ChatTemplate.initQuicktok(&smol_tpl, &qt_tpl);
 
-        const r_default = try dual_tpl.renderAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}", null, false);
-        defer gpa.free(r_default);
-        try std.testing.expect(std.mem.indexOf(u8, r_default, "<|im_start|>user") != null);
+        var dual_srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .chat_template = .{ .available = &dual_tpl },
+        });
+        const dual_port = dual_srv.boundPort();
+        const dual_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&dual_srv});
+        defer {
+            dual_srv.stop();
+            dual_thread.join();
+            dual_srv.deinit();
+        }
 
-        const r_tools = try dual_tpl.renderAlloc(gpa, "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}", null, true);
-        defer gpa.free(r_tools);
-        try std.testing.expect(std.mem.indexOf(u8, r_tools, "<|user|>") != null);
+        const cases = [_]struct {
+            body: []const u8,
+            want_tool_use_tpl: bool,
+        }{
+            .{
+                .body = "{\"model\":\"qt-test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}",
+                .want_tool_use_tpl = true,
+            },
+            .{
+                .body = "{\"model\":\"qt-test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[]}",
+                .want_tool_use_tpl = false,
+            },
+            .{
+                .body = "{\"model\":\"qt-test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":null}",
+                .want_tool_use_tpl = false,
+            },
+            .{
+                .body = "{\"model\":\"qt-test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
+                .want_tool_use_tpl = false,
+            },
+        };
+
+        for (cases) |c| {
+            cap_state.mu.lockUncancelable(io);
+            if (cap_state.last_prompt) |prev| gpa.free(prev);
+            cap_state.last_prompt = null;
+            cap_state.mu.unlock(io);
+
+            var r = try postJson(gpa, io, dual_port, "/v1/chat/completions", c.body);
+            defer r.deinit(gpa);
+            try std.testing.expectEqual(@as(u16, 200), r.status);
+
+            cap_state.mu.lockUncancelable(io);
+            defer cap_state.mu.unlock(io);
+            const prompt = cap_state.last_prompt orelse return error.TestUnexpectedResult;
+            const rendered_tinyllama = std.mem.indexOfScalar(u32, prompt, 4) != null and
+                std.mem.indexOfScalar(u32, prompt, 5) != null;
+            try std.testing.expectEqual(c.want_tool_use_tpl, rendered_tinyllama);
+        }
     }
 }
 

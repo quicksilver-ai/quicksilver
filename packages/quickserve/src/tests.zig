@@ -61,6 +61,7 @@ const FakeEngineState = struct {
     last_max_tokens: u32 = 0,
     last_logprobs: u8 = 0,
     last_render_json: ?[]u8 = null,
+    last_render_has_tools: ?bool = null,
     cancel_count: std.atomic.Value(u32) = .init(0),
     running_cancel_observed: std.atomic.Value(u32) = .init(0),
     finished_count: std.atomic.Value(u32) = .init(0),
@@ -392,12 +393,13 @@ fn makeMockTokenizer() qs.Tokenizer {
     });
 }
 
-fn mockChatRender(ctx: ?*anyopaque, allocator: Allocator, raw_json: []const u8, _: bool) qs.tokenizer.TemplateRenderError![]u8 {
+fn mockChatRender(ctx: ?*anyopaque, allocator: Allocator, raw_json: []const u8, has_tools: bool) qs.tokenizer.TemplateRenderError![]u8 {
     const st: *FakeEngineState = @ptrCast(@alignCast(ctx.?));
 
     st.mu.lockUncancelable(st.io);
     if (st.last_render_json) |prev| st.gpa.free(prev);
     st.last_render_json = st.gpa.dupe(u8, raw_json) catch null;
+    st.last_render_has_tools = has_tools;
     st.mu.unlock(st.io);
 
     if (std.mem.indexOf(u8, raw_json, "\"image_url\"") != null) {
@@ -2438,4 +2440,73 @@ test "quickserve (#962): sendRawHttp checkAllAllocationFailures has no leak" {
         }
     };
     try std.testing.checkAllAllocationFailures(gpa, Scenario.run, .{ io, port });
+}
+
+test "http: /v1/chat/completions maps tools presence to ChatTemplate has_tools" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal };
+    g_fake_state = &fake;
+    defer g_fake_state = null;
+
+    var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{
+        .model_dir = "m",
+        .served_model_name = "chat-tools-model",
+    }, 1700000000, null);
+    defer host.close();
+
+    var tok = makeMockTokenizer();
+    defer tok.deinit();
+    const chat_tpl = makeMockChatTemplate(&fake);
+
+    var srv = try qs.HttpServer.bind(gpa, io, &host, &tok, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .chat_template = .{ .available = &chat_tpl },
+    });
+    const port = srv.boundPort();
+    const srv_thread = try std.Thread.spawn(.{}, qs.HttpServer.serve, .{&srv});
+    defer {
+        srv.stop();
+        srv_thread.join();
+        srv.deinit();
+    }
+
+    const cases = [_]struct {
+        body: []const u8,
+        want_has_tools: bool,
+    }{
+        .{
+            .body = "{\"model\":\"chat-tools-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}]}",
+            .want_has_tools = true,
+        },
+        .{
+            .body = "{\"model\":\"chat-tools-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[]}",
+            .want_has_tools = false,
+        },
+        .{
+            .body = "{\"model\":\"chat-tools-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":null}",
+            .want_has_tools = false,
+        },
+        .{
+            .body = "{\"model\":\"chat-tools-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            .want_has_tools = false,
+        },
+    };
+
+    for (cases) |c| {
+        fake.mu.lockUncancelable(io);
+        fake.last_render_has_tools = null;
+        fake.mu.unlock(io);
+
+        var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", c.body, null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+
+        fake.mu.lockUncancelable(io);
+        const got = fake.last_render_has_tools;
+        fake.mu.unlock(io);
+        try std.testing.expectEqual(@as(?bool, c.want_has_tools), got);
+    }
 }
