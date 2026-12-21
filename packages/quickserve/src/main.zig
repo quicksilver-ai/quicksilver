@@ -200,11 +200,40 @@ pub fn main(init: std.process.Init) !void {
             try stdout_writer.interface.flush();
             return;
         },
-        .serve => |parsed| {
-            if (parsed.help) {
+        .serve, .bench => {
+            const is_bench = (cmd == .bench);
+            const parsed: qs.cli.CliArgs = switch (cmd) {
+                .serve => |s| s,
+                .bench => |b| b.serve,
+                .recipe_show => unreachable,
+            };
+            const bench_workloads_dir: ?[]const u8 = switch (cmd) {
+                .bench => |b| b.workloads_dir,
+                else => null,
+            };
+            const show_help: bool = switch (cmd) {
+                .serve => |s| s.help,
+                .bench => |b| b.help,
+                .recipe_show => unreachable,
+            };
+            if (show_help) {
                 std.debug.print("{s}", .{qs.cli.USAGE});
                 return;
             }
+
+            // Fail fast on malformed/mismatched/non-greedy workloads before loading the engine.
+            var workloads_opt: ?qs.bench.WorkloadSet = if (bench_workloads_dir) |wdir| blk: {
+                var wdiag: qs.bench.LoadDiagnostic = .{};
+                break :blk qs.bench.loadWorkloads(gpa, wdir, parsed.max_body_bytes, &wdiag) catch |err| {
+                    std.debug.print("qsrv bench: failed to load workloads from '{s}' ({s}): {s}\n", .{
+                        wdir,
+                        @errorName(err),
+                        wdiag.message(),
+                    });
+                    std.process.exit(1);
+                };
+            } else null;
+            defer if (workloads_opt) |*ws| ws.deinit(gpa);
 
             var backend_res = qs.recipes.resolveProjectBackend(gpa, io, .{
                 .project_dir = ".",
@@ -374,6 +403,11 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
 
+            if (is_bench and template_status != .available) {
+                std.debug.print("qsrv bench: an allowlisted chat template is required (status={s}); pass --chat-template <path>\n", .{@tagName(template_status)});
+                std.process.exit(1);
+            }
+
             const created: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
             const open_cfg: qs.OpenConfig = .{
                 .model_dir = parsed.model_dir,
@@ -453,6 +487,38 @@ pub fn main(init: std.process.Init) !void {
             if (qs.openai.checkDefaultsAgainstCaps(host.info.caps, sampling_defaults)) |cap_verdict| {
                 std.debug.print("qsrv: resolved sampling defaults require unsupported engine capability: {s}\n", .{qe.items(u8, cap_verdict.why)});
                 std.process.exit(1);
+            }
+
+            if (is_bench) {
+                const bench_tpl = switch (template_status) {
+                    .available => |t| t,
+                    else => unreachable,
+                };
+                var run_diag: qs.bench.LoadDiagnostic = .{};
+                var report = qs.bench.runBench(
+                    io,
+                    gpa,
+                    &host,
+                    &tok,
+                    bench_tpl,
+                    &workloads_opt.?,
+                    .{
+                        .sampling_defaults = sampling_defaults,
+                        .warmup = true,
+                        .clock = diag_clock,
+                        .footprint = qs.diag.FootprintReader.system(),
+                        .diag_sink = &diag_sink,
+                    },
+                    &run_diag,
+                ) catch |err| {
+                    std.debug.print("qsrv bench: failed ({s}): {s}\n", .{ @errorName(err), run_diag.message() });
+                    std.process.exit(1);
+                };
+                defer report.deinit(gpa);
+
+                try qs.bench.formatBenchTable(&stdout_writer.interface, &report);
+                try stdout_writer.interface.flush();
+                return;
             }
 
             var server = qs.HttpServer.bind(gpa, io, &host, &tok, .{
