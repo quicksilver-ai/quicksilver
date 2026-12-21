@@ -469,6 +469,9 @@ pub const Ledger = struct {
             for (0..i) |prev| {
                 if (items[prev].seq.eql(item.seq)) return Error.DuplicateSequence;
             }
+            // Area 6 ruling (Rev 2.8 §4.2): refuse a writing bind on a sequence while that
+            // sequence has any non-terminal tail lease (open or submitted), for any holder.
+            if (item.append > 0 and seq.open_leases.items.len > 0) return Error.ActiveLease;
             if (item.tokens.len != 0 and item.tokens.len != item.append) return Error.InvalidArgument;
 
             const start_pos: u32 = seq.pending_len;

@@ -1458,7 +1458,7 @@ test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfil
 
             inline for (std.enums.values(ScalarField)) |f| {
                 const qd_present = dp.present(f);
-                const qpk_present = switch (f) {
+                const qpk_present: ?bool = switch (f) {
                     .name => hp.name != null,
                     .device_id => hp.device_id != null,
                     .chip => hp.chip != null,
@@ -1476,8 +1476,11 @@ test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfil
                     .driver_version => hp.driver_version != null,
                     .runtime_abi => hp.runtime_abi != null,
                     .os_version => hp.os_version != null,
+                    .slc_exclusive_bytes => null,
                 };
-                try std.testing.expectEqual(qd_present, qpk_present);
+                if (qpk_present) |qp| {
+                    try std.testing.expectEqual(qd_present, qp);
+                }
 
                 const dm_present: ?bool = switch (f) {
                     .device_id => devmatch.isKnown(mp.device_id),
@@ -1493,7 +1496,7 @@ test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfil
                     .cpu_cores => mp.cpu_cores != null,
                     .shared_mem_kb => mp.shared_mem_kb != null,
                     .unified_memory => mp.unified_memory != null,
-                    .name, .memory_bandwidth_gbs, .max_threads_per_group, .os_version => null,
+                    .name, .memory_bandwidth_gbs, .slc_exclusive_bytes, .max_threads_per_group, .os_version => null,
                 };
                 if (dm_present) |dp_m| {
                     try std.testing.expectEqual(qd_present, dp_m);
@@ -1516,7 +1519,7 @@ test "#415 (Test 5): presence agreement across quickdevice, devmatch.MatchProfil
                 "schema_version: 1\n" ++ fname ++ ": unknown\n",
                 "schema_version: 1\n" ++ fname ++ ": UNKNOWN\n",
             }
-        else if (FT == u32)
+        else if (FT == u32 or FT == u64)
             &.{
                 "schema_version: 1\n" ++ fname ++ ": 16\n",
                 "schema_version: 1\n" ++ fname ++ ": 0\n",

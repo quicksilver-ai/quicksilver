@@ -182,7 +182,6 @@ pub const SlabPool = struct {
     allocator: std.mem.Allocator,
     dev: device.Device,
     queue: device.Stream,
-    event: device.Event,
     /// Owning `HoldContext` for all slabs allocated by this MemPool (Rule 6 / Clause 1a: bound
     /// at init to the same `Context` as `dev` and `queue`, never defaulted to the static fallback).
     alloc_hold_ctx: *hold.HoldContext,
@@ -199,6 +198,9 @@ pub const SlabPool = struct {
     closed: bool = false,
     is_heap_core: bool = false,
     max_pool_bytes: usize = DEFAULT_MAX_POOL_BYTES,
+    /// Optional static chip SLC exclusive budget (bytes; 0 = unset). Configured by callers via
+    /// `setSlcBudget(bytes)` (core `SlabPool` never imports `quickdevice` or reads `QUICKSILVER_SLC_*`).
+    slc_exclusive_bytes: usize = 0,
     live_pooled_bytes: usize = 0,
     backpressure_wait_count: u64 = 0,
     lru_counter: u64 = 0,
@@ -231,14 +233,11 @@ pub const SlabPool = struct {
         alloc_hc: *hold.HoldContext,
     ) types.Error!*SlabPool {
         if (!alloc_hc.matchesQueue(queue.raw)) return types.Error.UnsupportedOperation;
-        var ev = try dev.createEvent();
-        errdefer ev.deinit();
         const core = std.heap.c_allocator.create(SlabPool) catch return types.Error.OutOfMemory;
         core.* = .{
             .allocator = allocator,
             .dev = dev,
             .queue = queue,
-            .event = ev,
             .alloc_hold_ctx = alloc_hc,
             .is_heap_core = true,
             .max_pool_bytes = DEFAULT_MAX_POOL_BYTES,
@@ -260,15 +259,29 @@ pub const SlabPool = struct {
             }
         }
         if (!alloc_hc.matchesQueue(queue.raw)) return types.Error.UnsupportedOperation;
-        const ev = try dev.createEvent();
         return .{
             .allocator = allocator,
             .dev = dev,
             .queue = queue,
-            .event = ev,
             .alloc_hold_ctx = alloc_hc,
             .max_pool_bytes = DEFAULT_MAX_POOL_BYTES,
         };
+    }
+
+    /// Set the static chip SLC exclusive budget (bytes; `0` = unset).
+    /// Core budget seam for #483 (callers pass the `quickdevice` `slc_exclusive_bytes` field in
+    /// the subsequent memory-budgeting milestone; `SlabPool` never imports `quickdevice`).
+    pub fn setSlcBudget(self: *SlabPool, bytes: usize) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.slc_exclusive_bytes = bytes;
+    }
+
+    /// Read the active static chip SLC exclusive budget (bytes; `0` = unset).
+    pub fn slcBudget(self: *SlabPool) usize {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.slc_exclusive_bytes;
     }
 
     /// Test-only heap constructor for headless core-lifetime tests (H7).
@@ -372,7 +385,6 @@ pub const SlabPool = struct {
             self.memory_limit_ptr = null;
             self.flush_ctx = null;
             self.flush_fn = null;
-            self.event.deinit();
             self.closed = true;
             destroy_now = self.is_heap_core and (self.checked_out == 0);
         }
@@ -405,7 +417,6 @@ pub const SlabPool = struct {
         self.wide_idle_bytes = 0;
         self.live_pooled_bytes = 0;
         self.closed = true;
-        self.event.deinit();
         _ = std.c.pthread_mutex_unlock(&self.mu);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
@@ -456,19 +467,9 @@ pub const SlabPool = struct {
     }
 
     /// Acquire a GPU-idle buffer for non-timeline callers (sessions, `mlx_empty`, `NativeGraph.replay`,
-    /// `llm.Step`, scheduler — condition (b)).
+    /// `llm.Step`, scheduler — condition (b): `open_holds == 0 and gpu_holds == 0`).
     pub fn acquireForGpu(self: *SlabPool, min_bytes: usize) types.Error!PooledBuf {
         return self.acquireImpl(min_bytes, .idle, &.{}, &.{});
-    }
-
-    /// Barrier-aware idle GPU acquire for non-timeline callers (condition (b)).
-    pub fn acquireForGpuAvoiding(
-        self: *SlabPool,
-        min_bytes: usize,
-        avoid_a: []const *anyopaque,
-        avoid_b: []const *anyopaque,
-    ) types.Error!PooledBuf {
-        return self.acquireImpl(min_bytes, .idle, avoid_a, avoid_b);
     }
 
     /// Queue-order FIFO GPU acquire for timeline ops encoding into `ActiveStream`'s open CB in the

@@ -451,6 +451,10 @@ const InflightCb = struct {
     cb: ?ext.CommandBuffer = null,
 };
 
+/// Single minimum-slab-size helper (Epic #464 Rev 2.8 §4.5.3 `N1`).
+inline fn pooledMinBytes(nbytes: usize) usize {
+    return @max(nbytes, 16);
+}
 inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.BufferRef {
     const is_inline = (b.tensor.mtl_buf == null and (b.tensor.inline_ptr != null or b.tensor.elemCount() == 0));
     const is_managed = (b.rootBoxConst().storage == .managed_payload);
@@ -679,6 +683,7 @@ const ActiveStream = struct {
     residency_stream: ?ext.Stream = null,
     event: ext.Event = undefined,
     hold_ctx: *ext.HoldContext = undefined,
+    owns_event: bool = false,
     owns_test_hold_ctx: bool = false,
     next_epoch_counter: std.atomic.Value(u64) = .init(EPOCH_NONE),
     open: OpenSlot = .none,
@@ -728,6 +733,7 @@ const ActiveStream = struct {
         self.event = event;
         self.unretained_cb = unretained_cb;
         self.hold_ctx = hold_ctx;
+        self.owns_event = false;
         self.owns_test_hold_ctx = false;
         self.next_epoch_counter = .init(EPOCH_NONE);
         self.open = .none;
@@ -779,6 +785,10 @@ const ActiveStream = struct {
         std.debug.assert(self.handled_through.load(.acquire) >= self.submitted_epoch.load(.acquire));
         std.debug.assert(self.hold_ctx.inflightHandlers() == 0);
 
+        if (self.owns_event) {
+            self.event.deinit();
+            self.owns_event = false;
+        }
         self.failed_epochs.deinit(std.heap.c_allocator);
         _ = std.c.pthread_cond_destroy(&self.handler_cv);
         _ = std.c.pthread_mutex_destroy(&self.handler_mu);
@@ -1754,13 +1764,16 @@ const Runtime = struct {
         self.wired_limit = .init(0);
         // MLX's default cache limit is its memory limit (max_pool_size_ = block_limit_).
         _ = self.pool.setCacheLimit(memory_default);
+        var stream_ev = try self.ctx.dev.createEvent();
+        errdefer stream_ev.deinit();
         self.streams[0].initInPlace(
             self.ctx.queue,
             self.ctx.queue,
-            self.pool.event,
+            stream_ev,
             self.ctx.dev.env.unretained_cb,
             self.ctx.holdContext(),
         );
+        self.streams[0].owns_event = true;
         self.pool.setBackpressure(
             &g_active_bytes,
             &self.memory_limit,
@@ -2316,54 +2329,13 @@ fn snapshotTimelineAvoid(
     return .{ .n_dirty = n_dirty, .n_reads = n_reads, .has_open = true };
 }
 
-fn allocFreshPooledBoxWithAvoid(
-    rt: *Runtime,
-    dims: []const i32,
-    dt: ext.DType,
-    avoid_dirty: []const *anyopaque,
-    avoid_reads: []const *anyopaque,
-) ext.Error!*ArrayBox {
-    const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
-    const need_bytes = @max(tmp_t.nbytes(), 16);
-    const pb = try rt.pool.acquireForGpuAvoiding(need_bytes, avoid_dirty, avoid_reads);
-    return wrapPooledBox(rt, pb, dims, dt);
-}
-
 fn allocFreshPooledBox(rt: *Runtime, dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Error!*ArrayBox {
     const tmp_t = try ext.Tensor.initContiguous(null, 0, null, dims, dt);
-    const need_bytes = @max(tmp_t.nbytes(), 16);
+    const need_bytes = pooledMinBytes(tmp_t.nbytes());
     const pb: root.pool.PooledBuf = if (!gpu_only)
         try rt.pool.acquire(need_bytes)
-    else if (tls_session) |sess| blk: {
-        if (!sess.record_only) {
-            if (sess.wave_engine) |we| {
-                if (we.enabled and (we.dirty_len > 0 or we.reads_len > 0)) {
-                    var avoid_dirty: [BARRIER_TRACK_CAP]*anyopaque = undefined;
-                    var avoid_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined;
-                    const n_dirty = we.copyDirtyPtrs(&avoid_dirty);
-                    const n_reads = we.copyReadPtrs(&avoid_reads);
-                    break :blk try rt.pool.acquireForGpuAvoiding(
-                        need_bytes,
-                        avoid_dirty[0..n_dirty],
-                        avoid_reads[0..n_reads],
-                    );
-                }
-            }
-        }
-        break :blk try rt.pool.acquireForGpu(need_bytes);
-    } else blk: {
-        var avoid_dirty: [BARRIER_TRACK_CAP]*anyopaque = undefined;
-        var avoid_reads: [BARRIER_TRACK_CAP]*anyopaque = undefined;
-        const snap = snapshotTimelineAvoid(rt, &avoid_dirty, &avoid_reads);
-        if (snap.has_open) {
-            break :blk try rt.pool.acquireForGpuAvoiding(
-                need_bytes,
-                avoid_dirty[0..snap.n_dirty],
-                avoid_reads[0..snap.n_reads],
-            );
-        }
-        break :blk try rt.pool.acquireForGpu(need_bytes);
-    };
+    else
+        try rt.pool.acquireForGpu(need_bytes);
     return wrapPooledBox(rt, pb, dims, dt);
 }
 
@@ -2571,7 +2543,7 @@ fn encodeOpImpl(
             const snap = snapshotTimelineAvoid(rt, &avoid_dirty, &avoid_reads);
             for (alloc_specs, 0..) |spec, i| {
                 const tmp_t = try ext.Tensor.initContiguous(null, 0, null, spec.dims, spec.dt);
-                const need_bytes = @max(tmp_t.nbytes(), 16);
+                const need_bytes = pooledMinBytes(tmp_t.nbytes());
                 const pb = if (snap.has_open)
                     try rt.pool.acquireForGpuAvoidingTimeline(
                         need_bytes,
@@ -2673,7 +2645,7 @@ fn encodeCustomOp(
         const snap = snapshotTimelineAvoid(rt, &avoid_dirty, &avoid_reads);
         for (out_specs, 0..) |spec, i| {
             const tmp_t = try ext.Tensor.initContiguous(null, 0, null, spec.dims, spec.dt);
-            const need_bytes = @max(tmp_t.nbytes(), 16);
+            const need_bytes = pooledMinBytes(tmp_t.nbytes());
             const pb = if (snap.has_open)
                 try rt.pool.acquireForGpuAvoidingTimeline(
                     need_bytes,
@@ -3554,7 +3526,7 @@ pub const NativeGraph = struct {
         for (self.out_specs.items, 0..) |*os, i| {
             if (self.out_patch_ids.items[i] == null) {
                 const tmp_t = try ext.Tensor.initContiguous(null, 0, null, os.shapeSlice(), os.dtype);
-                const need_bytes = @max(tmp_t.nbytes(), 16);
+                const need_bytes = pooledMinBytes(tmp_t.nbytes());
                 const pb = if (on_timeline)
                     try rt.pool.acquireForGpuAvoidingTimeline(
                         need_bytes,
@@ -3562,11 +3534,7 @@ pub const NativeGraph = struct {
                         avoid_reads[0..n_reads],
                     )
                 else
-                    try rt.pool.acquireForGpuAvoiding(
-                        need_bytes,
-                        avoid_dirty[0..n_dirty],
-                        avoid_reads[0..n_reads],
-                    );
+                    try rt.pool.acquireForGpu(need_bytes);
                 const fb = try wrapPooledBox(rt, pb, os.shapeSlice(), os.dtype);
                 fresh_outs[i] = fb;
                 if (self.out_direct_patch_ids.items[i]) |dpid| {
@@ -3789,12 +3757,11 @@ pub const NativeGraph = struct {
         var any_copy_out = false;
         for (self.out_specs.items, 0..) |*os, i| {
             if (self.out_patch_ids.items[i] == null) {
-                const fb = try allocFreshPooledBoxWithAvoid(
+                const fb = try allocFreshPooledBox(
                     rt,
                     os.shapeSlice(),
                     os.dtype,
-                    &.{},
-                    &.{},
+                    true,
                 );
                 fresh_outs[i] = fb;
                 if (self.out_direct_patch_ids.items[i]) |dpid| {
@@ -6965,6 +6932,13 @@ fn allocFillBoxConstant(dims: []const i32, dt: ext.DType, val_f64: f64, raw_bits
 /// Allocate an uninitialized pooled array with zero GPU fill dispatch.
 /// Callers MUST overwrite every read element before exposing slices to consumers
 /// (e.g. KV cache growth where `[0..stored]` is copied immediately and `[stored..cap]` is never read).
+///
+/// Option 0 host-writable staging contract (Epic #464 Rev 2.8 §4.5):
+/// Outside a Zig `tls_session`, `mlx_empty` acquires a GPU-idle pooled slab (condition (b):
+/// `open_holds == 0 and gpu_holds == 0`). Host scatter callers MUST obtain the writable pointer
+/// via `mlx_array_data_raw` (which calls `ensureHostWritable` -> `Hold.waitForReuse()`) and MUST
+/// NEVER cast a read-only typed accessor such as `mlx_array_data_uint8`. Warm bucket hits return
+/// previous bytes verbatim (unspecified contents); callers must write every byte later read by GPU.
 pub fn mlx_empty(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     _ = s;
     if (shape_num > ext.types.MAX_DIMS) return -1;
