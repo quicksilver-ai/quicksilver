@@ -14,7 +14,6 @@ const qt = @import("quicktok");
 const opts = @import("quicktok_golden_opts");
 
 const allowlist_rs_src = @embedFile("allowlist_rs");
-const testing = std.testing;
 
 const EncodeCase = struct {
     text: []const u8,
@@ -89,7 +88,7 @@ fn parseAllowlistShas(allocator: std.mem.Allocator) ![]const []const u8 {
 }
 
 test "quicktok golden: allowlist bijection and replay of real HF models through Zig Tokenizer, DecodeStream, normalizer, and Template" {
-    const gpa = testing.allocator;
+    const gpa = std.testing.allocator;
 
     const allowlist_shas = try parseAllowlistShas(gpa);
     defer gpa.free(allowlist_shas);
@@ -107,23 +106,23 @@ test "quicktok golden: allowlist bijection and replay of real HF models through 
 
     // Enforce exact 1-to-1 bijection between `allowlist.rs` and `golden_manifest.json`:
     // an extra unverified allowlist entry or duplicate/missing manifest entry fails closed.
-    try testing.expectEqual(allowlist_shas.len, parsed.value.models.len);
+    try std.testing.expectEqual(allowlist_shas.len, parsed.value.models.len);
     for (allowlist_shas) |expected_sha| {
         var count: usize = 0;
         for (parsed.value.models) |m| {
             if (std.mem.eql(u8, m.sha256, expected_sha)) count += 1;
         }
-        try testing.expectEqual(@as(usize, 1), count);
+        try std.testing.expectEqual(@as(usize, 1), count);
     }
 
     var lib = try qt.Library.open(opts.quicktok_lib_path);
     defer lib.close();
 
     for (parsed.value.models) |m| {
-        try testing.expect(isHex64(m.sha256));
-        try testing.expect(m.encode_cases.len > 0);
-        try testing.expect(m.decode_stream_cases.len > 0);
-        try testing.expect(m.chat_cases.len > 0);
+        try std.testing.expect(isHex64(m.sha256));
+        try std.testing.expect(m.encode_cases.len > 0);
+        try std.testing.expect(m.decode_stream_cases.len > 0);
+        try std.testing.expect(m.chat_cases.len > 0);
 
         var tok = try qt.Tokenizer.openModelDir(gpa, &lib, m.model_dir);
         defer tok.deinit();
@@ -138,18 +137,18 @@ test "quicktok golden: allowlist bijection and replay of real HF models through 
                 .encode_special_tokens = ec.encode_special_tokens,
             });
             defer gpa.free(got_ids);
-            try testing.expectEqualSlices(u32, ec.ids, got_ids);
+            try std.testing.expectEqualSlices(u32, ec.ids, got_ids);
         }
 
         // 2. Replay all DecodeStream step-by-step goldens.
         for (m.decode_stream_cases) |dc| {
-            try testing.expectEqual(dc.ids.len, dc.deltas.len);
+            try std.testing.expectEqual(dc.ids.len, dc.deltas.len);
             var stream = try tok.newDecodeStream(dc.skip_special_tokens);
             defer stream.deinit();
             for (dc.ids, dc.deltas) |tid, expected_delta| {
                 const got_opt = try stream.step(tid);
                 const got = got_opt orelse "";
-                try testing.expectEqualStrings(expected_delta, got);
+                try std.testing.expectEqualStrings(expected_delta, got);
             }
         }
 
@@ -159,12 +158,12 @@ test "quicktok golden: allowlist bijection and replay of real HF models through 
             defer gpa.free(norm);
 
             if (cc.expect_error) {
-                try testing.expectError(error.TemplateError, tpl.renderAlloc(gpa, norm, m.now_unix));
+                try std.testing.expectError(error.TemplateError, tpl.renderAlloc(gpa, norm, m.now_unix));
             } else {
                 const rendered = try tpl.renderAlloc(gpa, norm, m.now_unix);
                 defer gpa.free(rendered);
                 const expected_rendered = cc.rendered orelse return error.TestUnexpectedResult;
-                try testing.expectEqualStrings(expected_rendered, rendered);
+                try std.testing.expectEqualStrings(expected_rendered, rendered);
 
                 const expected_ids = cc.token_ids orelse return error.TestUnexpectedResult;
                 const e2e_ids = try tok.encodeAlloc(gpa, rendered, .{
@@ -172,7 +171,7 @@ test "quicktok golden: allowlist bijection and replay of real HF models through 
                     .encode_special_tokens = false,
                 });
                 defer gpa.free(e2e_ids);
-                try testing.expectEqualSlices(u32, expected_ids, e2e_ids);
+                try std.testing.expectEqualSlices(u32, expected_ids, e2e_ids);
             }
         }
     }

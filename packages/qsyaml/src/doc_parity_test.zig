@@ -3,8 +3,7 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const qsyaml = @import("qsyaml");
 
-const testing = std.testing;
-const alloc = testing.allocator;
+const alloc = std.testing.allocator;
 
 const qsyaml_src = @embedFile("qsyaml.zig");
 const yaml_subset_doc_rel = "docs/YAML-SUBSET.md";
@@ -77,16 +76,16 @@ fn validateTableShape(table: []const u8) !usize {
     var it = std.mem.splitScalar(u8, table, '\n');
     const hdr = it.next() orelse return error.MissingTable;
     const sep = it.next() orelse return error.MissingTable;
-    try testing.expectEqualStrings(expected_header, hdr);
-    try testing.expectEqualStrings(expected_separator, sep);
+    try std.testing.expectEqualStrings(expected_header, hdr);
+    try std.testing.expectEqualStrings(expected_separator, sep);
 
     var data_rows: usize = 0;
     while (it.next()) |row| {
-        try testing.expect(row.len >= 2);
-        try testing.expectEqual(@as(u8, '|'), row[0]);
-        try testing.expectEqual(@as(u8, '|'), row[row.len - 1]);
+        try std.testing.expect(row.len >= 2);
+        try std.testing.expectEqual(@as(u8, '|'), row[0]);
+        try std.testing.expectEqual(@as(u8, '|'), row[row.len - 1]);
         // Every 3-column GFM row must have exactly 4 unescaped `|` delimiters.
-        try testing.expectEqual(@as(usize, 4), countUnescapedPipes(row));
+        try std.testing.expectEqual(@as(usize, 4), countUnescapedPipes(row));
         data_rows += 1;
     }
     return data_rows;
@@ -105,36 +104,36 @@ test "qsyaml (A9): Normative Subset Table in qsyaml.zig and docs/YAML-SUBSET.md 
     const doc_table = try extractNormativeSubsetTable(alloc, yaml_subset_doc, false);
     defer alloc.free(doc_table);
 
-    try testing.expectEqualStrings(code_table, doc_table);
+    try std.testing.expectEqualStrings(code_table, doc_table);
 
     const code_rows = try validateTableShape(code_table);
-    try testing.expectEqual(@as(usize, 15), code_rows);
+    try std.testing.expectEqual(@as(usize, 15), code_rows);
 }
 
 test "qsyaml (A9): parser matches reconciled Normative Subset Table behaviors" {
     // Plain scalars: trailing `:` is refused (`qsyaml.zig` validatePlainScalar).
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "key: trailing:\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "key: trailing:\n", .{}));
 
     // Documents: lone `---` with optional trailing `#` comment is accepted; non-comment text refused.
     {
         var d = try qsyaml.parse(alloc, "--- # leading doc marker comment\na: ok\n", .{});
         defer d.deinit();
-        try testing.expectEqualStrings("ok", try (try d.asMap(null)).getString("a", null));
+        try std.testing.expectEqualStrings("ok", try (try d.asMap(null)).getString("a", null));
     }
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "--- a: 1\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "--- a: 1\n", .{}));
 
     // Flow keys: quoted `"k":v` accepted; plain `k:v` refused; plain `k:` before `,` or `}` produces Null.
     {
         var d = try qsyaml.parse(alloc, "m: {\"k\":v, a:, b:}\n", .{});
         defer d.deinit();
         const m = try (try d.asMap(null)).getMap("m", null);
-        try testing.expectEqualStrings("v", try m.getString("k", null));
-        try testing.expectEqual(@as(?[]const u8, null), try m.getNullableString("a", null));
-        try testing.expectEqual(@as(?[]const u8, null), try m.getNullableString("b", null));
+        try std.testing.expectEqualStrings("v", try m.getString("k", null));
+        try std.testing.expectEqual(@as(?[]const u8, null), try m.getNullableString("a", null));
+        try std.testing.expectEqual(@as(?[]const u8, null), try m.getNullableString("b", null));
     }
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "m: {k:v}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "m: {k:v}\n", .{}));
 
     // Tabs / block scalars: tabs anywhere in a block scalar (indentation or body) are refused.
-    try testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "s: |\n  a\tb\n", .{}));
-    try testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "s: |\n\tab\n", .{}));
+    try std.testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "s: |\n  a\tb\n", .{}));
+    try std.testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "s: |\n\tab\n", .{}));
 }

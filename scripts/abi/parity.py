@@ -90,8 +90,11 @@ FORMS = {
     'matmul_mlx_nt': (2, (2, 2), (3, 7, 17, 37, 64, 128, 4103)),
     'matmul_mlx_nn': (2, (2, 2), (1, 3, 37, 67, 515, 2048, 2051, 4096)),
     'addmm': (2, (2, 2), None),
-    'rms_norm': (2, (4, 4), None), 'rms_norm_mlx_w': (2, (2, 4), None),
-    'rms_norm_mlx_nw': (1, (2, 4), None),
+    'rms_norm': (2, (4, 4), None), 'rms_norm_mlx_w': (2, (2, 4), (5, 6)),
+    'rms_norm_mlx_nw': (1, (2, 4), (5, 6)), 'rms_norm_w32': (2, (2, 4), (5, 6)),
+    'compile_hc_act': (1, (2, 2), None), 'compile_hc_tail': (2, (2, 2), None),
+    'compile_gdn_g': (3, (3, 3), None), 'compile_gdn_g_beta': (4, (3, 3), (0, 1)),
+    'compile_swiglu': (2, ANY, None), 'compile_silu': (1, ANY, None), 'compile_softplus': (1, ANY, None),
     'rope': (1, (4, 4), None), 'rope_dynamic': (1, (4, 4), None),
     'rope_partial': (1, (4, 4), (0, 1)), 'rope_dynamic_partial': (1, (4, 4), (0, 1, 2, 3)),
     'reduce_mlx_bf16': (0, (2, 3), (0, 1, 2, 3)),
@@ -285,13 +288,20 @@ if sys.argv[1:] == ['--check']:
     sys.exit(0)
 
 
+def records(lines):
+    """Each stdout line as (row id, dtype and shape, output bytes)."""
+    for line in lines:
+        name, meta, *data = line.split(maxsplit=2)
+        yield name, meta, bytes.fromhex(data[0] if data else '')
+
+
 def parse(provider, stdout, stderr):
-    """One provider's run: its output per row, the exports it reached and its device. Exits on a
-    broken run: other than one device, rows missing, extra or out of table order, a row that
-    reaches other exports than it lists, or a row whose cells differ from what it used."""
+    """One provider's run: its output per row, the exports it reached and its device. stdout is
+    its records(). Exits on a broken run: other than one device, rows missing, extra or out of
+    table order, a row that reaches other exports than it lists, or a row whose cells differ from
+    what it used."""
     outputs={}
-    for line in stdout.splitlines():
-        name,meta,*data=line.split()
+    for name,meta,data in stdout:
         if name in outputs:
             sys.exit(f'{provider}: {name} has two outputs')
         outputs[name]=(meta,data)
@@ -336,10 +346,16 @@ def run(tmp,inc,lib,provider):
     old='window_size' not in (inc/'mlx/c/fast.h').read_text()
     subprocess.run(['clang','-std=c11',*(['-DOLD_SDPA'] if old else []),'-I'+str(inc),'-I'+str(tmp),
                     str(here/'parity.c'),'-L'+str(lib),'-l'+provider,'-Wl,-rpath,'+str(lib),'-o',str(binary)],check=True)
-    p=subprocess.run([binary],env=child_env,capture_output=True,text=True)
+    # At served shapes the outputs are hundreds of MB of hex, so each stdout line becomes bytes as
+    # it arrives; stderr goes to a file so neither pipe blocks the other.
+    with tempfile.TemporaryFile('w+') as err:
+        with subprocess.Popen([binary],env=child_env,stdout=subprocess.PIPE,stderr=err,text=True) as p:
+            out = list(records(p.stdout))
+        err.seek(0)
+        stderr = err.read()
     if p.returncode:
-        sys.exit(provider+' failed: '+p.stderr[-700:])
-    return parse(provider, p.stdout, p.stderr)
+        sys.exit(provider+' failed: '+stderr[-700:])
+    return parse(provider, out, stderr)
 
 
 def first_diff(meta, ref, got):
@@ -347,7 +363,7 @@ def first_diff(meta, ref, got):
     one hex word), so a reader can decode the two values."""
     size = ITEM_BYTES[int(meta.split(',')[0])]
     i = next(k for k,(a,b) in enumerate(zip(ref,got)) if a!=b) // size
-    word = lambda data: ''.join(reversed(data[i*size:(i+1)*size]))
+    word = lambda data: data[i*size:(i+1)*size][::-1].hex()
     return f'element {i}: mlx 0x{word(ref)} quicksilver 0x{word(got)}'
 
 
@@ -400,8 +416,8 @@ def selftest():
     good = fake()
     def verdict(native, base=good, allowed=None):
         try:
-            ref, _, ref_device = parse('mlxc', '\n'.join(base[0]), '\n'.join(base[1]))
-            got, _, got_device = parse('quicksilver', '\n'.join(native[0]), '\n'.join(native[1]))
+            ref, _, ref_device = parse('mlxc', records(base[0]), '\n'.join(base[1]))
+            got, _, got_device = parse('quicksilver', records(native[0]), '\n'.join(native[1]))
             failed, _ = compare(ref, got, ref_device, got_device, allowed=allowed)
             return ' '.join(message for _, message in failed)
         except SystemExit as exit:
@@ -443,8 +459,8 @@ def selftest():
     syn_allowed = {(first, 'Apple Paravirtual device'): '#919'}
 
     def check_compare(base_run, native_run, allowed_map):
-        r, _, rdev = parse('mlxc', '\n'.join(base_run[0]), '\n'.join(base_run[1]))
-        g, _, gdev = parse('quicksilver', '\n'.join(native_run[0]), '\n'.join(native_run[1]))
+        r, _, rdev = parse('mlxc', records(base_run[0]), '\n'.join(base_run[1]))
+        g, _, gdev = parse('quicksilver', records(native_run[0]), '\n'.join(native_run[1]))
         return compare(r, g, rdev, gdev, allowed=allowed_map)
 
     # Allow-listed row byte diff on matching device -> non-blocking, prints known host-dependent (#919).

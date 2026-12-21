@@ -3,10 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Single owner of the Quickpack (qpk) release source-archive path list.
-# Called by .github/workflows/release-qpk.yml, scripts/test-qpk-installer.sh,
-# and scripts/test-qpk-source-build.sh (--prefix, --print-packages, --check-workflow)
-# so every release archive, workflow trigger filter, and isolation check uses the
-# exact same package closure.
+# Called by .github/workflows/release-qpk.yml and scripts/test-qpk-installer.sh
+# (--prefix, --print-packages, --check-workflow) so every release archive,
+# workflow trigger filter, and isolation check uses the exact same package closure.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)

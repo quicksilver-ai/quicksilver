@@ -7,7 +7,6 @@ const qe = @import("quickengine");
 const qst = @import("quickstream");
 const qs = @import("quickserve");
 
-const testing = std.testing;
 const Allocator = std.mem.Allocator;
 
 // ── Deterministic Fake `quickengine.Engine` (Threading.own_thread) ──────────
@@ -528,45 +527,45 @@ test "cli: parses valid flags and rejects invalid/duplicate/missing flags" {
         "--max-body-bytes",    "1048576",
         "--api-key",           "secret",
     });
-    try testing.expect(!ok.help);
-    try testing.expectEqualStrings("/tmp/m", ok.model_dir);
-    try testing.expectEqual(@as(u16, 9090), ok.port);
-    try testing.expectEqualStrings("demo", ok.served_model_name.?);
-    try testing.expectEqual(@as(u32, 4096), ok.context);
-    try testing.expectEqual(@as(u32, 16), ok.max_connections);
-    try testing.expectEqual(@as(usize, 1048576), ok.max_body_bytes);
-    try testing.expectEqualStrings("secret", ok.api_key.?);
+    try std.testing.expect(!ok.help);
+    try std.testing.expectEqualStrings("/tmp/m", ok.model_dir);
+    try std.testing.expectEqual(@as(u16, 9090), ok.port);
+    try std.testing.expectEqualStrings("demo", ok.served_model_name.?);
+    try std.testing.expectEqual(@as(u32, 4096), ok.context);
+    try std.testing.expectEqual(@as(u32, 16), ok.max_connections);
+    try std.testing.expectEqual(@as(usize, 1048576), ok.max_body_bytes);
+    try std.testing.expectEqualStrings("secret", ok.api_key.?);
 
     const help = try qs.cli.parseArgs(&.{"--help"});
-    try testing.expect(help.help);
+    try std.testing.expect(help.help);
 
-    try testing.expectError(error.MissingModel, qs.cli.parseArgs(&.{}));
-    try testing.expectError(error.UnknownFlag, qs.cli.parseArgs(&.{ "--model", "m", "--bogus", "1" }));
-    try testing.expectError(error.MissingValue, qs.cli.parseArgs(&.{"--model"}));
-    try testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--model", "m", "--port", "abc" }));
-    try testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--model", "m", "--max-connections", "0" }));
-    try testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&.{ "--model", "a", "--model", "b" }));
-    try testing.expectError(error.UnexpectedPositional, qs.cli.parseArgs(&.{"pos"}));
+    try std.testing.expectError(error.MissingModel, qs.cli.parseArgs(&.{}));
+    try std.testing.expectError(error.UnknownFlag, qs.cli.parseArgs(&.{ "--model", "m", "--bogus", "1" }));
+    try std.testing.expectError(error.MissingValue, qs.cli.parseArgs(&.{"--model"}));
+    try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--model", "m", "--port", "abc" }));
+    try std.testing.expectError(error.InvalidValue, qs.cli.parseArgs(&.{ "--model", "m", "--max-connections", "0" }));
+    try std.testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&.{ "--model", "a", "--model", "b" }));
+    try std.testing.expectError(error.UnexpectedPositional, qs.cli.parseArgs(&.{"pos"}));
 }
 
 test "engine_host: rejects invalid ABI version and size" {
     var bad_ver = fake_engine_table;
     bad_ver.version = 99;
-    try testing.expectError(
+    try std.testing.expectError(
         error.InvalidEngineAbi,
-        qs.EngineHost.open(testing.allocator, &bad_ver, .{ .model_dir = "x" }, 0, null),
+        qs.EngineHost.open(std.testing.allocator, &bad_ver, .{ .model_dir = "x" }, 0, null),
     );
 
     var bad_sz = fake_engine_table;
     bad_sz.size = 8;
-    try testing.expectError(
+    try std.testing.expectError(
         error.InvalidEngineAbi,
-        qs.EngineHost.open(testing.allocator, &bad_sz, .{ .model_dir = "x" }, 0, null),
+        qs.EngineHost.open(std.testing.allocator, &bad_sz, .{ .model_dir = "x" }, 0, null),
     );
 }
 
 test "stream_bridge: ring overflow returns Action.stop without blocking" {
-    var bridge = qs.RequestBridge.init(testing.io, null);
+    var bridge = qs.RequestBridge.init(std.testing.io, null);
     const s = bridge.sink();
 
     // Fill the ring past RING_CAPACITY without popping -> must return .stop and set overflowed.
@@ -580,20 +579,20 @@ test "stream_bridge: ring overflow returns Action.stop without blocking" {
             break;
         }
     }
-    try testing.expect(stopped);
-    try testing.expect(bridge.overflowed.load(.acquire));
+    try std.testing.expect(stopped);
+    try std.testing.expect(bridge.overflowed.load(.acquire));
 
     const fin: qe.Event = .{ .kind = .finished, .reason = .stop };
     _ = s.event(s.ctx, 1, &fin);
     const term = bridge.waitFinished();
-    try testing.expect(term.overflowed);
+    try std.testing.expect(term.overflowed);
 }
 
 // ── Loopback HTTP Integration Tests ──────────────────────────────────────────
 
 test "http: /health, /v1/models, /v1/completions non-streaming, sampling params, echo, logprobs" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal };
     g_fake_state = &fake;
@@ -626,25 +625,25 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
     {
         var r = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"status\":\"ok\"") != null);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"status\":\"ok\"") != null);
     }
 
     // 2. GET /v1/models and /v1/models/{id}
     {
         var r = try sendRawHttp(gpa, io, port, "GET", "/v1/models", null, null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"id\":\"test-model\"") != null);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"id\":\"test-model\"") != null);
 
         var r2 = try sendRawHttp(gpa, io, port, "GET", "/v1/models/test-model", null, null);
         defer r2.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r2.status);
-        try testing.expect(std.mem.indexOf(u8, r2.body, "\"object\":\"model\"") != null);
+        try std.testing.expectEqual(@as(u16, 200), r2.status);
+        try std.testing.expect(std.mem.indexOf(u8, r2.body, "\"object\":\"model\"") != null);
 
         var r3 = try sendRawHttp(gpa, io, port, "GET", "/v1/models/missing", null, null);
         defer r3.deinit(gpa);
-        try testing.expectEqual(@as(u16, 404), r3.status);
+        try std.testing.expectEqual(@as(u16, 404), r3.status);
     }
 
     // 3. POST /v1/completions with sampling settings, echo, and logprobs
@@ -654,26 +653,26 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
         ;
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", req_json, null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"Hi:Hello, world!\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"token_logprobs\":[-0.25") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"prompt_tokens\":3") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"completion_tokens\":4") != null);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"Hi:Hello, world!\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"token_logprobs\":[-0.25") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"prompt_tokens\":3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"completion_tokens\":4") != null);
 
         // Confirm parameters crossed the ABI accurately.
-        try testing.expectApproxEqAbs(@as(f32, 0.25), fake.last_temp, 1e-5);
-        try testing.expectApproxEqAbs(@as(f32, 0.9), fake.last_top_p, 1e-5);
-        try testing.expectEqual(@as(u32, 40), fake.last_top_k);
-        try testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
-        try testing.expect(fake.last_seeded);
-        try testing.expectEqual(@as(u64, 42), fake.last_seed);
-        try testing.expectApproxEqAbs(@as(f32, 0.5), fake.last_pres_penalty, 1e-5);
-        try testing.expectApproxEqAbs(@as(f32, 0.25), fake.last_freq_penalty, 1e-5);
-        try testing.expectApproxEqAbs(@as(f32, 1.1), fake.last_repeat_penalty, 1e-5);
-        try testing.expectEqual(@as(usize, 1), fake.last_bias_count);
-        try testing.expectEqual(@as(usize, 1), fake.last_eos_count);
-        try testing.expectEqual(@as(u8, 1), fake.last_logprobs);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.25), fake.last_temp, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.9), fake.last_top_p, 1e-5);
+        try std.testing.expectEqual(@as(u32, 40), fake.last_top_k);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
+        try std.testing.expect(fake.last_seeded);
+        try std.testing.expectEqual(@as(u64, 42), fake.last_seed);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), fake.last_pres_penalty, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.25), fake.last_freq_penalty, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.1), fake.last_repeat_penalty, 1e-5);
+        try std.testing.expectEqual(@as(usize, 1), fake.last_bias_count);
+        try std.testing.expectEqual(@as(usize, 1), fake.last_eos_count);
+        try std.testing.expectEqual(@as(u8, 1), fake.last_logprobs);
     }
 
     // 4. Validation & fail-closed error paths
@@ -681,23 +680,23 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
         // Wrong model -> 404
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"wrong\",\"prompt\":\"a\"}", null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 404), r.status);
+        try std.testing.expectEqual(@as(u16, 404), r.status);
 
         // Invalid temperature -> 400
         var r2 = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"a\",\"temperature\":-0.1}", null);
         defer r2.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r2.status);
+        try std.testing.expectEqual(@as(u16, 400), r2.status);
 
         // n != 1 -> 400
         var r3 = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"a\",\"n\":2}", null);
         defer r3.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r3.status);
+        try std.testing.expectEqual(@as(u16, 400), r3.status);
 
         // Context length exceeded -> 400 context_length_exceeded
         var r4 = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"abcd\",\"max_tokens\":200}", null);
         defer r4.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r4.status);
-        try testing.expect(std.mem.indexOf(u8, r4.body, "context_length_exceeded") != null);
+        try std.testing.expectEqual(@as(u16, 400), r4.status);
+        try std.testing.expect(std.mem.indexOf(u8, r4.body, "context_length_exceeded") != null);
 
         // Oversized body (> 2048 bytes) via Content-Length -> 413
         const big_body = try gpa.alloc(u8, 3000);
@@ -705,7 +704,7 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
         @memset(big_body, 'a');
         var r5 = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", big_body, null);
         defer r5.deinit(gpa);
-        try testing.expectEqual(@as(u16, 413), r5.status);
+        try std.testing.expectEqual(@as(u16, 413), r5.status);
 
         // Oversized chunked body (> 2048 bytes) without Content-Length -> 413
         {
@@ -730,41 +729,41 @@ test "http: /health, /v1/models, /v1/completions non-streaming, sampling params,
                 if (rn == 0) break;
                 try resp_bytes.appendSlice(gpa, tmp_chunk[0..rn]);
             }
-            try testing.expect(std.mem.indexOf(u8, resp_bytes.items, "413 Payload Too Large") != null);
+            try std.testing.expect(std.mem.indexOf(u8, resp_bytes.items, "413 Payload Too Large") != null);
         }
 
         // Stop sequence bounds: >4 stops and empty stop strings -> 400
         var r_stop_many = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"a\",\"stop\":[\"1\",\"2\",\"3\",\"4\",\"5\"]}", null);
         defer r_stop_many.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r_stop_many.status);
+        try std.testing.expectEqual(@as(u16, 400), r_stop_many.status);
 
         var r_stop_empty_str = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"a\",\"stop\":\"\"}", null);
         defer r_stop_empty_str.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r_stop_empty_str.status);
+        try std.testing.expectEqual(@as(u16, 400), r_stop_empty_str.status);
 
         var r_stop_empty_arr = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"a\",\"stop\":[\"\"]}", null);
         defer r_stop_empty_arr.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r_stop_empty_arr.status);
+        try std.testing.expectEqual(@as(u16, 400), r_stop_empty_arr.status);
 
         // Unknown route -> 404, wrong method -> 405
         var r6 = try sendRawHttp(gpa, io, port, "GET", "/v1/nope", null, null);
         defer r6.deinit(gpa);
-        try testing.expectEqual(@as(u16, 404), r6.status);
+        try std.testing.expectEqual(@as(u16, 404), r6.status);
 
         var r7 = try sendRawHttp(gpa, io, port, "GET", "/v1/completions", null, null);
         defer r7.deinit(gpa);
-        try testing.expectEqual(@as(u16, 405), r7.status);
+        try std.testing.expectEqual(@as(u16, 405), r7.status);
 
         // /v1/chat/completions fails closed in QS-1 -> 501
         var r8 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{}", null);
         defer r8.deinit(gpa);
-        try testing.expectEqual(@as(u16, 501), r8.status);
+        try std.testing.expectEqual(@as(u16, 501), r8.status);
     }
 }
 
 test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.include_usage" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .split_utf8 };
     g_fake_state = &fake;
@@ -795,13 +794,13 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
         ;
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", req_json, null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expect(containsIgnoreCase(r.headers, "text/event-stream"));
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(containsIgnoreCase(r.headers, "text/event-stream"));
         // Must contain intact UTF-8 emoji U+1F600 and zero replacement chars.
-        try testing.expect(std.mem.indexOf(u8, r.body, "\xF0\x9F\x98\x80") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\xEF\xBF\xBD") == null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"completion_tokens\":4") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\xF0\x9F\x98\x80") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\xEF\xBF\xBD") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"completion_tokens\":4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
     }
 
     // 2. Stop sequence halts output cleanly before "END", omits "TAIL", and cancels the engine (SSE + non-streaming)
@@ -813,13 +812,13 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
         ;
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", req_json, null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "Hello") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "END") == null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "TAIL") == null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
-        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "Hello") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "END") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "TAIL") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
+        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before);
     }
     {
         const cancel_before = fake.running_cancel_observed.load(.acquire);
@@ -828,18 +827,18 @@ test "http: SSE streaming with split UTF-8, stop sequence, and stream_options.in
         ;
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", req_json, null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"Hello, \"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "END") == null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "TAIL") == null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
-        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"Hello, \"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "END") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "TAIL") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
+        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before);
     }
 }
 
 test "http: capability refusal, busy 429, and Bearer api-key auth" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var fake: FakeEngineState = .{
         .gpa = gpa,
@@ -875,37 +874,37 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
     {
         var r = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
     }
     // /v1/models requires auth
     {
         var r = try sendRawHttp(gpa, io, port, "GET", "/v1/models", null, null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 401), r.status);
+        try std.testing.expectEqual(@as(u16, 401), r.status);
 
         var r_bad = try sendRawHttp(gpa, io, port, "GET", "/v1/models", null, "wrong-key");
         defer r_bad.deinit(gpa);
-        try testing.expectEqual(@as(u16, 401), r_bad.status);
+        try std.testing.expectEqual(@as(u16, 401), r_bad.status);
 
         var r_ok = try sendRawHttp(gpa, io, port, "GET", "/v1/models", null, "top-secret-key");
         defer r_ok.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r_ok.status);
+        try std.testing.expectEqual(@as(u16, 200), r_ok.status);
     }
 
     // Capability refusal: penalties unsupported -> 400
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"presence_penalty\":0.5}", "top-secret-key");
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
     }
 
     // Capability refusal: logprobs unsupported -> 400
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"logprobs\":1}", "top-secret-key");
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "unsupported_capability") != null);
     }
 
     // Engine busy -> 429
@@ -913,8 +912,8 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\"}", "top-secret-key");
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 429), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "engine_busy") != null);
+        try std.testing.expectEqual(@as(u16, 429), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "engine_busy") != null);
     }
 
     // Engine mid-stream failure -> 500 on non-streaming
@@ -922,8 +921,8 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\"}", "top-secret-key");
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 500), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "engine_failed") != null);
+        try std.testing.expectEqual(@as(u16, 500), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "engine_failed") != null);
     }
 
     // max_tokens truncation -> finish_reason == "length"
@@ -931,15 +930,15 @@ test "http: capability refusal, busy 429, and Bearer api-key auth" {
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gated-model\",\"prompt\":\"hi\",\"max_tokens\":2}", "top-secret-key");
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"Hello, \"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"length\"") != null);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"text\":\"Hello, \"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"length\"") != null);
     }
 }
 
 test "http: concurrent streaming requests and mid-stream disconnect cancellation (TSan-safe)" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .slow_stream };
     g_fake_state = &fake;
@@ -1009,15 +1008,15 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
     srv_thread.join();
     srv.deinit();
 
-    try testing.expectEqual(@as(u32, 2), ok_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), ok_count.load(.acquire));
     // All 4 submitted jobs must deliver `finished`, and disconnect paths must invoke cancel.
-    try testing.expectEqual(@as(u32, 4), fake.finished_count.load(.acquire));
-    try testing.expect(fake.cancel_count.load(.acquire) >= 4);
+    try std.testing.expectEqual(@as(u32, 4), fake.finished_count.load(.acquire));
+    try std.testing.expect(fake.cancel_count.load(.acquire) >= 4);
 }
 
 test "http: ring overflow fails closed (500 non-streaming, error finish_reason on SSE)" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var fake: FakeEngineState = .{
         .gpa = gpa,
@@ -1050,23 +1049,23 @@ test "http: ring overflow fails closed (500 non-streaming, error finish_reason o
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"ovf-model\",\"prompt\":\"go\",\"max_tokens\":2000}", null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 500), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "stream_overflow") != null);
+        try std.testing.expectEqual(@as(u16, 500), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "stream_overflow") != null);
     }
 
     // Streaming SSE must emit finish_reason:"error" (never finish_reason:"stop").
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"ovf-model\",\"prompt\":\"go\",\"max_tokens\":2000,\"stream\":true}", null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"error\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") == null);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"error\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") == null);
     }
 }
 
 test "http: SSE streaming with logprobs emits token_logprobs and top_logprobs" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .normal };
     g_fake_state = &fake;
@@ -1092,14 +1091,14 @@ test "http: SSE streaming with logprobs emits token_logprobs and top_logprobs" {
 
     var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"lp-model\",\"prompt\":\"hi\",\"stream\":true,\"logprobs\":2}", null);
     defer r.deinit(gpa);
-    try testing.expectEqual(@as(u16, 200), r.status);
-    try testing.expect(std.mem.indexOf(u8, r.body, "\"token_logprobs\":[-0.25]") != null);
-    try testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[{\"Hello\":-0.25}]") != null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"token_logprobs\":[-0.25]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[{\"Hello\":-0.25}]") != null);
 }
 
 test "http: max_connections returns 503, idle keep-alive and in-flight shutdown drain cleanly, 431 valid JSON" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .mode = .slow_stream };
     g_fake_state = &fake;
@@ -1142,13 +1141,13 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
         var rbuf: [512]u8 = undefined;
         var sr = ka_stream.reader(io, &rbuf);
         const got = try sr.interface.peekGreedy(12);
-        try testing.expect(std.mem.indexOf(u8, got, "200 OK") != null);
+        try std.testing.expect(std.mem.indexOf(u8, got, "200 OK") != null);
 
         // Client 2 while Client 1 holds the sole slot -> must receive 503 server_busy.
         var r503 = try sendRawHttp(gpa, io, port, "GET", "/health", null, null);
         defer r503.deinit(gpa);
-        try testing.expectEqual(@as(u16, 503), r503.status);
-        try testing.expect(std.mem.indexOf(u8, r503.body, "server_busy") != null);
+        try std.testing.expectEqual(@as(u16, 503), r503.status);
+        try std.testing.expect(std.mem.indexOf(u8, r503.body, "server_busy") != null);
 
         // Explicitly stop and drain BEFORE `ka_stream.close(io)` runs, proving an open
         // idle keep-alive socket unblocks promptly on shutdown.
@@ -1199,16 +1198,16 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
                 if (rn == 0) break;
                 try all.appendSlice(gpa, chunk[0..rn]);
             }
-            try testing.expect(std.mem.indexOf(u8, all.items, "431 Request Header Fields Too Large") != null);
+            try std.testing.expect(std.mem.indexOf(u8, all.items, "431 Request Header Fields Too Large") != null);
             const sep = std.mem.indexOf(u8, all.items, "\r\n\r\n") orelse return error.MalformedResponse;
             const hdrs_431 = all.items[0..sep];
             const json_body = all.items[sep + 4 ..];
             var expected_cl_buf: [64]u8 = undefined;
             const expected_cl = try std.fmt.bufPrint(&expected_cl_buf, "content-length: {d}", .{json_body.len});
-            try testing.expect(std.mem.endsWith(u8, hdrs_431, expected_cl));
+            try std.testing.expect(std.mem.endsWith(u8, hdrs_431, expected_cl));
             const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_body, .{});
             defer parsed.deinit();
-            try testing.expect(parsed.value == .object);
+            try std.testing.expect(parsed.value == .object);
         }
 
         // Start in-flight slow streaming request, read initial bytes, then call srv.stop().
@@ -1227,20 +1226,20 @@ test "http: max_connections returns 503, idle keep-alive and in-flight shutdown 
         var rbuf: [512]u8 = undefined;
         var sr = st.reader(io, &rbuf);
         const first = try sr.interface.peekGreedy(1);
-        try testing.expect(first.len > 0);
+        try std.testing.expect(first.len > 0);
 
         srv.stop();
         srv_thread.join();
         srv.deinit();
         srv2_cleaned = true;
-        try testing.expectEqual(@as(u32, 1), fake.finished_count.load(.acquire));
-        try testing.expect(fake.running_cancel_observed.load(.acquire) >= 1);
+        try std.testing.expectEqual(@as(u32, 1), fake.finished_count.load(.acquire));
+        try std.testing.expect(fake.running_cancel_observed.load(.acquire) >= 1);
     }
 }
 
 test "engine_host: tokenizeAlloc returns TokenizerOverflow cleanly without double-free" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var fake: FakeEngineState = .{ .gpa = gpa, .io = io, .context_window = 128 };
     g_fake_state = &fake;
@@ -1253,23 +1252,23 @@ test "engine_host: tokenizeAlloc returns TokenizerOverflow cleanly without doubl
     defer gpa.free(oversized);
     @memset(oversized, 'a');
 
-    try testing.expectError(error.TokenizerOverflow, host.tokenizeAlloc(gpa, oversized, false));
+    try std.testing.expectError(error.TokenizerOverflow, host.tokenizeAlloc(gpa, oversized, false));
 }
 
 test "stream_bridge: requestCancel causes Sink.event to return .stop" {
-    var bridge = qs.stream_bridge.RequestBridge.init(testing.io, null);
+    var bridge = qs.stream_bridge.RequestBridge.init(std.testing.io, null);
     bridge.requestCancel();
     const s = bridge.sink();
     const toks = [_]u32{200};
     const ev: qe.Event = .{ .kind = .tokens, .tokens = qe.span(u32, &toks) };
-    try testing.expectEqual(qe.Action.stop, s.event(s.ctx, 1, &ev));
+    try std.testing.expectEqual(qe.Action.stop, s.event(s.ctx, 1, &ev));
 }
 
 // ── QS-2 Single-Owner Tokenizer Bridge Tests ─────────────────────────────────
 
 test "tokenizer: Caps.owns_tokenizer delegates to engine and fails closed when false" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     // 1. Caps.owns_tokenizer == true delegates directly to EngineHost.
     {
@@ -1285,8 +1284,8 @@ test "tokenizer: Caps.owns_tokenizer delegates to engine and fails closed when f
 
         const ids = try tok.encodeAlloc(gpa, "Hi", true);
         defer gpa.free(ids);
-        try testing.expectEqualSlices(u32, &.{ 'H', 'i' }, ids);
-        try testing.expectEqualStrings("Hello", tok.tokenBytes(200).?);
+        try std.testing.expectEqualSlices(u32, &.{ 'H', 'i' }, ids);
+        try std.testing.expectEqualStrings("Hello", tok.tokenBytes(200).?);
     }
 
     // 2. Caps.owns_tokenizer == false fails closed with error.TokenizerUnavailable.
@@ -1298,13 +1297,13 @@ test "tokenizer: Caps.owns_tokenizer delegates to engine and fails closed when f
         var host = try qs.EngineHost.open(gpa, &fake_engine_table, .{ .model_dir = "m" }, 0, null);
         defer host.close();
 
-        try testing.expectError(error.TokenizerUnavailable, qs.Tokenizer.init(&host));
+        try std.testing.expectError(error.TokenizerUnavailable, qs.Tokenizer.init(&host));
     }
 }
 
 test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, seed u64, bounds, TokenizerOverflow 400)" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var fake: FakeEngineState = .{
         .gpa = gpa,
@@ -1365,8 +1364,8 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
             if (rn == 0) break;
             try all.appendSlice(gpa, ch[0..rn]);
         }
-        try testing.expect(std.mem.indexOf(u8, all.items, "400 Bad Request") != null);
-        try testing.expectEqual(before_fin, fake.finished_count.load(.acquire));
+        try std.testing.expect(std.mem.indexOf(u8, all.items, "400 Bad Request") != null);
+        try std.testing.expectEqual(before_fin, fake.finished_count.load(.acquire));
     }
 
     // 2. Expect: bogus -> 417 Expectation Failed (non-empty JSON body)
@@ -1393,8 +1392,8 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
             if (rn == 0) break;
             try all.appendSlice(gpa, ch[0..rn]);
         }
-        try testing.expect(std.mem.indexOf(u8, all.items, "417 Expectation Failed") != null);
-        try testing.expect(std.mem.indexOf(u8, all.items, "unsupported Expect header") != null);
+        try std.testing.expect(std.mem.indexOf(u8, all.items, "417 Expectation Failed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, all.items, "unsupported Expect header") != null);
     }
 
     // 3. Duplicate Authorization headers -> 401 (both good-first AND bad-first orders)
@@ -1423,30 +1422,30 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
             if (rn == 0) break;
             try all.appendSlice(gpa, ch[0..rn]);
         }
-        try testing.expect(std.mem.indexOf(u8, all.items, "401 Unauthorized") != null);
+        try std.testing.expect(std.mem.indexOf(u8, all.items, "401 Unauthorized") != null);
     }
 
     // 4. Seed: -1 rejected (400), maxInt(u64) accepted (200) with exact value
     {
         var r_neg = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"seed\":-1}", "secret-k");
         defer r_neg.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r_neg.status);
+        try std.testing.expectEqual(@as(u16, 400), r_neg.status);
 
         var r_max = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"seed\":18446744073709551615}", "secret-k");
         defer r_max.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r_max.status);
-        try testing.expectEqual(std.math.maxInt(u64), fake.last_seed);
+        try std.testing.expectEqual(@as(u16, 200), r_max.status);
+        try std.testing.expectEqual(std.math.maxInt(u64), fake.last_seed);
     }
 
     // 5. Bounds: top_k > vocab_size -> 400, repetition_penalty > 100 -> 400
     {
         var r_tk = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"top_k\":513}", "secret-k");
         defer r_tk.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r_tk.status);
+        try std.testing.expectEqual(@as(u16, 400), r_tk.status);
 
         var r_rp = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"l1-model\",\"prompt\":\"a\",\"repetition_penalty\":100.5}", "secret-k");
         defer r_rp.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r_rp.status);
+        try std.testing.expectEqual(@as(u16, 400), r_rp.status);
     }
 
     // 6. TokenizerOverflow -> 400 context_length_exceeded (never 500)
@@ -1459,8 +1458,8 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
         try big_req.appendSlice(gpa, "\"}");
         var r_ovf = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", big_req.items, "secret-k");
         defer r_ovf.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r_ovf.status);
-        try testing.expect(std.mem.indexOf(u8, r_ovf.body, "context_length_exceeded") != null);
+        try std.testing.expectEqual(@as(u16, 400), r_ovf.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_ovf.body, "context_length_exceeded") != null);
     }
 
     // 7. Parser-level checks: vocab_size==0 rejects logit_bias & enforces MAX_TOP_K_FALLBACK
@@ -1468,12 +1467,12 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
         var pa = std.heap.ArenaAllocator.init(gpa);
         defer pa.deinit();
         const res = try qs.openai.parseCompletionRequest(pa.allocator(), "{\"model\":\"m\",\"prompt\":\"a\",\"logit_bias\":{\"1\":1.0}}", "m", 0, .{});
-        try testing.expect(res == .err);
-        try testing.expectEqual(std.http.Status.bad_request, res.err.status);
+        try std.testing.expect(res == .err);
+        try std.testing.expectEqual(std.http.Status.bad_request, res.err.status);
 
         const res_tk = try qs.openai.parseCompletionRequest(pa.allocator(), "{\"model\":\"m\",\"prompt\":\"a\",\"top_k\":1000001}", "m", 0, .{});
-        try testing.expect(res_tk == .err);
-        try testing.expectEqual(std.http.Status.bad_request, res_tk.err.status);
+        try std.testing.expect(res_tk == .err);
+        try std.testing.expectEqual(std.http.Status.bad_request, res_tk.err.status);
     }
 
     // 8. context_window == 0 enforces MAX_UNBOUNDED_TOKENS on HTTP /v1/completions
@@ -1497,8 +1496,8 @@ test "http: L1 edge cases (short Content-Length, Expect 417, duplicate Auth, see
         }
         var r_big = try sendRawHttp(gpa, io, port0, "POST", "/v1/completions", "{\"model\":\"ctx0-model\",\"prompt\":\"a\",\"max_tokens\":2000000}", null);
         defer r_big.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r_big.status);
-        try testing.expect(std.mem.indexOf(u8, r_big.body, "context_length_exceeded") != null);
+        try std.testing.expectEqual(@as(u16, 400), r_big.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_big.body, "context_length_exceeded") != null);
     }
 }
 
@@ -1573,8 +1572,8 @@ const fake_engine_table_with_render: qe.Engine = blk: {
 };
 
 test "http: /v1/chat/completions delegates to Caps.owns_template (normalized render JSON, sampling, SSE, non-streaming stop/overflow/fail, 501 fail-closed)" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     // 1. Caps.owns_template == false fails closed with 501 template_engine_unavailable.
     {
@@ -1606,8 +1605,8 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
 
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"no-tmpl-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 501), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "template_engine_unavailable") != null);
+        try std.testing.expectEqual(@as(u16, 501), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "template_engine_unavailable") != null);
     }
 
     // 2. Caps.owns_template == true with render hook serves full OpenAI /v1/chat/completions.
@@ -1654,42 +1653,42 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
         ;
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_json, null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"object\":\"chat.completion\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"role\":\"assistant\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"content\":\"Hello, world!\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"prompt_tokens\":3") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"completion_tokens\":4") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[{\"token\":\"Hello\"") != null);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"object\":\"chat.completion\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"role\":\"assistant\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"content\":\"Hello, world!\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"finish_reason\":\"stop\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"prompt_tokens\":3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"completion_tokens\":4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"top_logprobs\":[{\"token\":\"Hello\"") != null);
 
         // Verify normalized JSON passed to `Engine.render`
         fake.mu.lockUncancelable(io);
         defer fake.mu.unlock(io);
         const render_json = fake.last_render_json orelse return error.TestUnexpectedResult;
-        try testing.expect(std.mem.indexOf(u8, render_json, "\"add_generation_prompt\":true") != null);
-        try testing.expect(std.mem.indexOf(u8, render_json, "\"content\":\"Hi there\"") != null);
-        try testing.expect(std.mem.indexOf(u8, render_json, "\"content\":\"\"") != null);
-        try testing.expect(std.mem.indexOf(u8, render_json, "\"tools\":[{\"type\":\"function\"") != null);
-        try testing.expect(std.mem.indexOf(u8, render_json, "\"chat_template_kwargs\":{\"enable_thinking\":false}") != null);
-        try testing.expect(std.mem.indexOf(u8, render_json, "\"temperature\"") == null);
-        try testing.expect(std.mem.indexOf(u8, render_json, "\"max_tokens\"") == null);
-        try testing.expect(std.mem.indexOf(u8, render_json, "\"logit_bias\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"add_generation_prompt\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"content\":\"Hi there\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"content\":\"\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"tools\":[{\"type\":\"function\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"chat_template_kwargs\":{\"enable_thinking\":false}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"temperature\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"max_tokens\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, render_json, "\"logit_bias\"") == null);
 
         // Verify max_completion_tokens precedence & ALL sampling parameters forwarded to `qe.Request`
-        try testing.expectEqual(@as(u32, 10), fake.last_max_tokens);
-        try testing.expectApproxEqAbs(@as(f32, 0.4), fake.last_temp, 1e-5);
-        try testing.expectApproxEqAbs(@as(f32, 0.85), fake.last_top_p, 1e-5);
-        try testing.expectEqual(@as(u32, 32), fake.last_top_k);
-        try testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
-        try testing.expect(fake.last_seeded);
-        try testing.expectEqual(std.math.maxInt(u64), fake.last_seed);
-        try testing.expectApproxEqAbs(@as(f32, 0.3), fake.last_pres_penalty, 1e-5);
-        try testing.expectApproxEqAbs(@as(f32, -0.2), fake.last_freq_penalty, 1e-5);
-        try testing.expectApproxEqAbs(@as(f32, 1.15), fake.last_repeat_penalty, 1e-5);
-        try testing.expectEqual(@as(usize, 1), fake.last_bias_count);
-        try testing.expectEqual(@as(usize, 1), fake.last_eos_count);
-        try testing.expectEqual(@as(u8, 3), fake.last_logprobs);
+        try std.testing.expectEqual(@as(u32, 10), fake.last_max_tokens);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.4), fake.last_temp, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.85), fake.last_top_p, 1e-5);
+        try std.testing.expectEqual(@as(u32, 32), fake.last_top_k);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
+        try std.testing.expect(fake.last_seeded);
+        try std.testing.expectEqual(std.math.maxInt(u64), fake.last_seed);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.3), fake.last_pres_penalty, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, -0.2), fake.last_freq_penalty, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.15), fake.last_repeat_penalty, 1e-5);
+        try std.testing.expectEqual(@as(usize, 1), fake.last_bias_count);
+        try std.testing.expectEqual(@as(usize, 1), fake.last_eos_count);
+        try std.testing.expectEqual(@as(u8, 3), fake.last_logprobs);
     }
 
     // 2b. SSE streaming chat completion with initial role delta, logprobs, stream_options.include_usage, [DONE]
@@ -1699,13 +1698,13 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
         ;
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_json, null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expect(containsIgnoreCase(r.headers, "text/event-stream"));
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"object\":\"chat.completion.chunk\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"delta\":{\"role\":\"assistant\",\"content\":\"\"}") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"content\":\"Hello\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}") != null);
-        try testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(containsIgnoreCase(r.headers, "text/event-stream"));
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"object\":\"chat.completion.chunk\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"delta\":{\"role\":\"assistant\",\"content\":\"\"}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"content\":\"Hello\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.body, "data: [DONE]\n\n") != null);
     }
 
     // 2c. Stop sequence halts BOTH SSE AND non-streaming chat cleanly, omits tail, and cancels engine
@@ -1717,12 +1716,12 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
         ;
         var r_sse = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_sse, null);
         defer r_sse.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r_sse.status);
-        try testing.expect(std.mem.indexOf(u8, r_sse.body, "Hello") != null);
-        try testing.expect(std.mem.indexOf(u8, r_sse.body, "END") == null);
-        try testing.expect(std.mem.indexOf(u8, r_sse.body, "TAIL") == null);
-        try testing.expect(std.mem.indexOf(u8, r_sse.body, "\"finish_reason\":\"stop\"") != null);
-        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before_sse);
+        try std.testing.expectEqual(@as(u16, 200), r_sse.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_sse.body, "Hello") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_sse.body, "END") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r_sse.body, "TAIL") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r_sse.body, "\"finish_reason\":\"stop\"") != null);
+        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before_sse);
 
         const cancel_before_ns = fake.running_cancel_observed.load(.acquire);
         const req_ns =
@@ -1730,12 +1729,12 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
         ;
         var r_ns = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", req_ns, null);
         defer r_ns.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r_ns.status);
-        try testing.expect(std.mem.indexOf(u8, r_ns.body, "\"content\":\"Hello, \"") != null);
-        try testing.expect(std.mem.indexOf(u8, r_ns.body, "END") == null);
-        try testing.expect(std.mem.indexOf(u8, r_ns.body, "TAIL") == null);
-        try testing.expect(std.mem.indexOf(u8, r_ns.body, "\"finish_reason\":\"stop\"") != null);
-        try testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before_ns);
+        try std.testing.expectEqual(@as(u16, 200), r_ns.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_ns.body, "\"content\":\"Hello, \"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_ns.body, "END") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r_ns.body, "TAIL") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r_ns.body, "\"finish_reason\":\"stop\"") != null);
+        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > cancel_before_ns);
     }
 
     // 2d. Ring overflow fails closed: non-streaming -> 500 stream_overflow, SSE -> finish_reason:"error"
@@ -1743,15 +1742,15 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
     {
         var r_ovf_ns = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}", null);
         defer r_ovf_ns.deinit(gpa);
-        try testing.expectEqual(@as(u16, 500), r_ovf_ns.status);
-        try testing.expect(std.mem.indexOf(u8, r_ovf_ns.body, "stream_overflow") != null);
+        try std.testing.expectEqual(@as(u16, 500), r_ovf_ns.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_ovf_ns.body, "stream_overflow") != null);
 
         var r_ovf_sse = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"stream\":true}", null);
         defer r_ovf_sse.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r_ovf_sse.status);
-        try testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "\"finish_reason\":\"error\"") != null);
-        try testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "\"finish_reason\":\"stop\"") == null);
-        try testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "data: [DONE]\n\n") != null);
+        try std.testing.expectEqual(@as(u16, 200), r_ovf_sse.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "\"finish_reason\":\"error\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "\"finish_reason\":\"stop\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r_ovf_sse.body, "data: [DONE]\n\n") != null);
     }
 
     // 2e. Midstream engine failure fails closed: non-streaming -> 500 engine_failed
@@ -1759,8 +1758,8 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
     {
         var r_fail = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}", null);
         defer r_fail.deinit(gpa);
-        try testing.expectEqual(@as(u16, 500), r_fail.status);
-        try testing.expect(std.mem.indexOf(u8, r_fail.body, "engine_failed") != null);
+        try std.testing.expectEqual(@as(u16, 500), r_fail.status);
+        try std.testing.expect(std.mem.indexOf(u8, r_fail.body, "engine_failed") != null);
     }
 
     // 2f. Validation & fail-closed error paths
@@ -1769,45 +1768,45 @@ test "http: /v1/chat/completions delegates to Caps.owns_template (normalized ren
         // Multimodal content part rejected with 400 unsupported_content_part
         var r1 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.com/a.png\"}}]}]}", null);
         defer r1.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r1.status);
-        try testing.expect(std.mem.indexOf(u8, r1.body, "unsupported_content_part") != null);
+        try std.testing.expectEqual(@as(u16, 400), r1.status);
+        try std.testing.expect(std.mem.indexOf(u8, r1.body, "unsupported_content_part") != null);
 
         // top_logprobs without logprobs:true -> 400
         var r2 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_logprobs\":2}", null);
         defer r2.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r2.status);
+        try std.testing.expectEqual(@as(u16, 400), r2.status);
 
         // Shared parameter bounds match /v1/completions (top_k > vocab_size, repetition_penalty > 100)
         var r_tk = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_k\":513}", null);
         defer r_tk.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r_tk.status);
+        try std.testing.expectEqual(@as(u16, 400), r_tk.status);
 
         var r_rp = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"repetition_penalty\":100.5}", null);
         defer r_rp.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r_rp.status);
+        try std.testing.expectEqual(@as(u16, 400), r_rp.status);
 
         // Engine render returning 0 tokens -> 400
         var r3 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"__FAIL_RENDER__\"}]}", null);
         defer r3.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r3.status);
+        try std.testing.expectEqual(@as(u16, 400), r3.status);
 
         // Engine render overflowing max token cap -> 400 context_length_exceeded
         var r4 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"__OVERFLOW_RENDER__\"}]}", null);
         defer r4.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r4.status);
-        try testing.expect(std.mem.indexOf(u8, r4.body, "context_length_exceeded") != null);
+        try std.testing.expectEqual(@as(u16, 400), r4.status);
+        try std.testing.expect(std.mem.indexOf(u8, r4.body, "context_length_exceeded") != null);
 
         // Structured response_format -> 400 unsupported_capability
         var r5 = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"chat-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":{\"type\":\"json_object\"}}", null);
         defer r5.deinit(gpa);
-        try testing.expectEqual(@as(u16, 400), r5.status);
-        try testing.expect(std.mem.indexOf(u8, r5.body, "unsupported_capability") != null);
+        try std.testing.expectEqual(@as(u16, 400), r5.status);
+        try std.testing.expect(std.mem.indexOf(u8, r5.body, "unsupported_capability") != null);
     }
 }
 
 test "stop: collectNonStreaming and drainStream cancel and drain engine before ActiveGeneration.deinit" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var fake: FakeEngineState = .{
         .gpa = gpa,
@@ -1845,11 +1844,11 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
             .ok => |c| c,
             .err => return error.TestUnexpectedResult,
         };
-        try testing.expectEqualStrings("Hello, ", collected.text);
-        try testing.expectEqualStrings("stop", collected.finish_reason);
+        try std.testing.expectEqualStrings("Hello, ", collected.text);
+        try std.testing.expectEqualStrings("stop", collected.finish_reason);
         // Assert cancel+drain already completed BEFORE `gen.deinit()` runs.
-        try testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
-        try testing.expect(fake.finished_count.load(.acquire) > before_fin);
+        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
+        try std.testing.expect(fake.finished_count.load(.acquire) > before_fin);
     }
 
     // 2. drainStream must cancel and drain while `gen` is still alive (before `gen.deinit()`).
@@ -1878,17 +1877,17 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
             .arena = arena_state.allocator(),
             .buf = &emitted,
         });
-        try testing.expectEqualStrings("Hello, ", emitted.items);
-        try testing.expectEqualStrings("stop", summary.finish_reason);
+        try std.testing.expectEqualStrings("Hello, ", emitted.items);
+        try std.testing.expectEqualStrings("stop", summary.finish_reason);
         // Assert cancel+drain already completed BEFORE `gen.deinit()` runs.
-        try testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
-        try testing.expect(fake.finished_count.load(.acquire) > before_fin);
+        try std.testing.expect(fake.running_cancel_observed.load(.acquire) > before_cancel);
+        try std.testing.expect(fake.finished_count.load(.acquire) > before_fin);
     }
 }
 
 test "http: SSE client disconnect cancels active generation on /v1/completions and /v1/chat/completions" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     var fake: FakeEngineState = .{
         .gpa = gpa,
@@ -1945,7 +1944,7 @@ test "http: SSE client disconnect cancels active generation on /v1/completions a
         var sr = st.reader(io, &rbuf);
         var chunk: [256]u8 = undefined;
         const n = try sr.interface.readSliceShort(&chunk);
-        try testing.expect(n > 0);
+        try std.testing.expect(n > 0);
         st.close(io);
 
         // Wait bounded time for the server to detect disconnect, cancel the engine, and drain `finished`.
@@ -1959,22 +1958,22 @@ test "http: SSE client disconnect cancels active generation on /v1/completions a
             }
             io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
         }
-        try testing.expect(observed);
+        try std.testing.expect(observed);
     }
 }
 
 test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds, do_sample=false, and HTTP defaults/override" {
-    const gpa = testing.allocator;
-    const io = testing.io;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
 
     // 1. CLI flag parsing (accepted + duplicate rejected)
     {
         const args_ok = [_][]const u8{ "--model", "/tmp/m", "--use-generation-config" };
         const parsed = try qs.cli.parseArgs(&args_ok);
-        try testing.expect(parsed.use_generation_config);
+        try std.testing.expect(parsed.use_generation_config);
 
         const args_dup = [_][]const u8{ "--model", "/tmp/m", "--use-generation-config", "--use-generation-config" };
-        try testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&args_dup));
+        try std.testing.expectError(error.DuplicateFlag, qs.cli.parseArgs(&args_dup));
     }
 
     // 2. Pure parser: do_sample=false forces temperature=0.0; invalid values fail closed & report field name;
@@ -1990,45 +1989,45 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
             512,
             &bad_param,
         );
-        try testing.expectApproxEqAbs(@as(f32, 0.0), greedy.temperature, 1e-6);
-        try testing.expectApproxEqAbs(@as(f32, 0.9), greedy.top_p, 1e-6);
-        try testing.expect(bad_param == null);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), greedy.temperature, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.9), greedy.top_p, 1e-6);
+        try std.testing.expect(bad_param == null);
 
-        try testing.expectError(error.InvalidJson, qs.openai.parseGenerationConfigJson(pa.allocator(), "{not-json", 512, &bad_param));
-        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"temperature\":-0.1}", 512, &bad_param));
-        try testing.expectEqualStrings("temperature", bad_param.?);
-        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"top_k\":513}", 512, &bad_param));
-        try testing.expectEqualStrings("top_k", bad_param.?);
-        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"repetition_penalty\":101.0}", 512, &bad_param));
-        try testing.expectEqualStrings("repetition_penalty", bad_param.?);
-        try testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"do_sample\":\"yes\"}", 512, &bad_param));
-        try testing.expectEqualStrings("do_sample", bad_param.?);
+        try std.testing.expectError(error.InvalidJson, qs.openai.parseGenerationConfigJson(pa.allocator(), "{not-json", 512, &bad_param));
+        try std.testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"temperature\":-0.1}", 512, &bad_param));
+        try std.testing.expectEqualStrings("temperature", bad_param.?);
+        try std.testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"top_k\":513}", 512, &bad_param));
+        try std.testing.expectEqualStrings("top_k", bad_param.?);
+        try std.testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"repetition_penalty\":101.0}", 512, &bad_param));
+        try std.testing.expectEqualStrings("repetition_penalty", bad_param.?);
+        try std.testing.expectError(error.InvalidValue, qs.openai.parseGenerationConfigJson(pa.allocator(), "{\"do_sample\":\"yes\"}", 512, &bad_param));
+        try std.testing.expectEqualStrings("do_sample", bad_param.?);
 
         // Capability check against engine Caps
-        try testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .repetition_penalty = 1.1 }) != null);
-        try testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = true }, .{ .repetition_penalty = 1.1 }) == null);
+        try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = false }, .{ .repetition_penalty = 1.1 }) != null);
+        try std.testing.expect(qs.openai.checkDefaultsAgainstCaps(.{ .penalties = true }, .{ .repetition_penalty = 1.1 }) == null);
     }
 
     // 3. fsopen loader from temp model directory (valid, missing, symlink, dangling symlink)
-    var tmp = testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     const dir_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer gpa.free(dir_path);
 
     // Missing generation_config.json fails closed.
-    try testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512, null));
+    try std.testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512, null));
 
     // Symlinked generation_config.json (as in HuggingFace Hub snapshot caches) loads cleanly,
     // while a dangling symlink fails closed.
     try tmp.dir.writeFile(io, .{ .sub_path = "real_gen.json", .data = "{\"temperature\":0.5}\n" });
     try tmp.dir.symLink(io, "real_gen.json", "generation_config.json", .{});
     const sym_defaults = try qs.openai.loadGenerationConfig(gpa, dir_path, 512, null);
-    try testing.expectApproxEqAbs(@as(f32, 0.5), sym_defaults.temperature, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), sym_defaults.temperature, 1e-5);
     try tmp.dir.deleteFile(io, "generation_config.json");
 
     try tmp.dir.symLink(io, "does_not_exist.json", "generation_config.json", .{});
-    try testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512, null));
+    try std.testing.expectError(error.NotFound, qs.openai.loadGenerationConfig(gpa, dir_path, 512, null));
     try tmp.dir.deleteFile(io, "generation_config.json");
 
     // Regular generation_config.json loads cleanly and applies to both /v1/completions and /v1/chat/completions.
@@ -2039,13 +2038,13 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
         ,
     });
     const loaded_defaults = try qs.openai.loadGenerationConfig(gpa, dir_path, 512, null);
-    try testing.expectApproxEqAbs(@as(f32, 0.6), loaded_defaults.temperature, 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 0.9), loaded_defaults.top_p, 1e-5);
-    try testing.expectEqual(@as(u32, 40), loaded_defaults.top_k);
-    try testing.expectApproxEqAbs(@as(f32, 0.05), loaded_defaults.min_p, 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 1.1), loaded_defaults.repetition_penalty, 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 0.2), loaded_defaults.presence_penalty, 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, -0.1), loaded_defaults.frequency_penalty, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), loaded_defaults.temperature, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), loaded_defaults.top_p, 1e-5);
+    try std.testing.expectEqual(@as(u32, 40), loaded_defaults.top_k);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), loaded_defaults.min_p, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.1), loaded_defaults.repetition_penalty, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), loaded_defaults.presence_penalty, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.1), loaded_defaults.frequency_penalty, 1e-5);
 
     // 4. HTTP server with sampling_defaults: omitted fields inherit defaults, explicit fields override.
     var fake: FakeEngineState = .{
@@ -2088,25 +2087,25 @@ test "generation_config: --use-generation-config CLI flag, fsopen loader, bounds
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/completions", "{\"model\":\"gc-model\",\"prompt\":\"hi\"}", null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expectApproxEqAbs(@as(f32, 0.6), fake.last_temp, 1e-5);
-        try testing.expectApproxEqAbs(@as(f32, 0.9), fake.last_top_p, 1e-5);
-        try testing.expectEqual(@as(u32, 40), fake.last_top_k);
-        try testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
-        try testing.expectApproxEqAbs(@as(f32, 1.1), fake.last_repeat_penalty, 1e-5);
-        try testing.expectApproxEqAbs(@as(f32, 0.2), fake.last_pres_penalty, 1e-5);
-        try testing.expectApproxEqAbs(@as(f32, -0.1), fake.last_freq_penalty, 1e-5);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.6), fake.last_temp, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.9), fake.last_top_p, 1e-5);
+        try std.testing.expectEqual(@as(u32, 40), fake.last_top_k);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.1), fake.last_repeat_penalty, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.2), fake.last_pres_penalty, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, -0.1), fake.last_freq_penalty, 1e-5);
     }
 
     // /v1/chat/completions overrides explicit fields while preserving remaining defaults
     {
         var r = try sendRawHttp(gpa, io, port, "POST", "/v1/chat/completions", "{\"model\":\"gc-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0.25,\"top_k\":8}", null);
         defer r.deinit(gpa);
-        try testing.expectEqual(@as(u16, 200), r.status);
-        try testing.expectApproxEqAbs(@as(f32, 0.25), fake.last_temp, 1e-5);
-        try testing.expectEqual(@as(u32, 8), fake.last_top_k);
-        try testing.expectApproxEqAbs(@as(f32, 0.9), fake.last_top_p, 1e-5);
-        try testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.25), fake.last_temp, 1e-5);
+        try std.testing.expectEqual(@as(u32, 8), fake.last_top_k);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.9), fake.last_top_p, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.05), fake.last_min_p, 1e-5);
     }
 }
 
@@ -2145,7 +2144,7 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
         }
     };
 
-    const gpa = testing.allocator;
+    const gpa = std.testing.allocator;
     const suffix = if (builtin.os.tag == .macos) ".dylib" else ".so";
 
     var tmp = std.testing.tmpDir(.{});
@@ -2226,18 +2225,78 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
     defer gpa.free(fail_path);
 
     var verdict: qe.Verdict = .{};
-    try testing.expectError(
+    try std.testing.expectError(
         error.EngineOpenFailed,
         qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
     );
-    try testing.expectEqualStrings("fake-engine-refused", qe.items(u8, verdict.why));
+    try std.testing.expectEqualStrings("fake-engine-refused", qe.items(u8, verdict.why));
     // Verify verdict.why was copied into host memory (not pointing at plugin's g_why).
     const addr_txt = try tmp.dir.readFileAlloc(std.testing.io, "fail_dir/why_addr", gpa, .limited(64));
     defer gpa.free(addr_txt);
     const plugin_why_addr = try std.fmt.parseInt(usize, std.mem.trim(u8, addr_txt, " \t\r\n"), 10);
-    try testing.expect(@intFromPtr(verdict.why.ptr) != plugin_why_addr);
+    try std.testing.expect(@intFromPtr(verdict.why.ptr) != plugin_why_addr);
     // Verify openDynamic did not unload the plugin after running its code.
-    try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "fail_dir/unloaded", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "fail_dir/unloaded", .{}));
+
+    // 1b. #918: second openDynamic on the same thread reusing the same `verdict` against an engine
+    //     that fails before `table.open` (bad table version -> InvalidEngineAbi, or EngineLoadFailed /
+    //     EngineSymbolNotFound) must clear `verdict` and NEVER panic on an aliased `@memcpy`.
+    const bad_abi_src = try std.fmt.allocPrint(gpa,
+        \\#include <stdint.h>
+        \\typedef struct {{
+        \\    uint32_t size;
+        \\    uint32_t version;
+        \\    void* slots[24];
+        \\}} FakeEngine;
+        \\const FakeEngine qs_engine_v1 = {{
+        \\    .size = {d}u,
+        \\    .version = {d}u,
+        \\    .slots = {{0}},
+        \\}};
+    , .{ @sizeOf(qe.Engine), qe.version + 99 });
+    defer gpa.free(bad_abi_src);
+    const bad_abi_out = try std.fmt.allocPrint(gpa, "libfake_bad_abi_engine{s}", .{suffix});
+    defer gpa.free(bad_abi_out);
+    const bad_abi_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_bad_abi_engine.c", bad_abi_out, bad_abi_src);
+    defer gpa.free(bad_abi_path);
+
+    // Reusing `verdict` (whose `why` points into thread-local `g_last_open_why_buf` from step 1):
+    try std.testing.expectError(
+        error.InvalidEngineAbi,
+        qs.EngineHost.openDynamic(gpa, bad_abi_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
+    try std.testing.expectEqual(@as(usize, 0), qe.items(u8, verdict.why).len);
+
+    // Re-populate verdict from fail_path, then fail pre-dlopen (EngineLoadFailed) and missing symbol
+    // (EngineSymbolNotFound): verdict must clear in both cases.
+    try std.testing.expectError(
+        error.EngineOpenFailed,
+        qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try std.testing.expectEqualStrings("fake-engine-refused", qe.items(u8, verdict.why));
+    try std.testing.expectError(
+        error.EngineLoadFailed,
+        qs.EngineHost.openDynamic(gpa, "@rpath/libfake.dylib", .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
+    try std.testing.expectEqual(@as(usize, 0), qe.items(u8, verdict.why).len);
+
+    const nosym_out = try std.fmt.allocPrint(gpa, "libfake_nosym_engine{s}", .{suffix});
+    defer gpa.free(nosym_out);
+    const nosym_path = try cc_helper.compileFakeEngineDylib(gpa, &tmp, root, "fake_nosym_engine.c", nosym_out, "int unrelated_sym(void) { return 0; }\n");
+    defer gpa.free(nosym_path);
+    try std.testing.expectError(
+        error.EngineOpenFailed,
+        qs.EngineHost.openDynamic(gpa, fail_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try std.testing.expectEqualStrings("fake-engine-refused", qe.items(u8, verdict.why));
+    try std.testing.expectError(
+        error.EngineSymbolNotFound,
+        qs.EngineHost.openDynamic(gpa, nosym_path, .{ .model_dir = fail_dir }, 0, &verdict),
+    );
+    try std.testing.expectEqual(qe.Verdict.ok.code, verdict.code);
+    try std.testing.expectEqual(@as(usize, 0), qe.items(u8, verdict.why).len);
 
     // 2. Successful openDynamic + close() must NOT dlclose the plugin (process-lifetime residency)
     //    and openDynamic must refuse symlinks / @rpath via fsopen.checkLoadable.
@@ -2304,16 +2363,16 @@ test "Q05 + engine_host: openDynamic copies verdict.why into host memory, prefli
     const mkfifo_fn = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     }.mkfifo;
-    try testing.expectEqual(@as(c_int, 0), mkfifo_fn(fifo_path.ptr, 0o600));
-    try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, fifo_path, .{ .model_dir = ok_dir }, 0, null));
-    try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, ok_dir, .{ .model_dir = ok_dir }, 0, null));
-    try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, "@rpath/libfake.dylib", .{ .model_dir = ok_dir }, 0, null));
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo_fn(fifo_path.ptr, 0o600));
+    try std.testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, fifo_path, .{ .model_dir = ok_dir }, 0, null));
+    try std.testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, ok_dir, .{ .model_dir = ok_dir }, 0, null));
+    try std.testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, "@rpath/libfake.dylib", .{ .model_dir = ok_dir }, 0, null));
     if (builtin.os.tag == .macos) {
-        try testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, "libSystem.B.dylib", .{ .model_dir = ok_dir }, 0, null));
+        try std.testing.expectError(error.EngineLoadFailed, qs.EngineHost.openDynamic(gpa, "libSystem.B.dylib", .{ .model_dir = ok_dir }, 0, null));
     }
 
     // Real regular path loads cleanly, and host.close() does NOT unload the library.
     var host = try qs.EngineHost.openDynamic(gpa, ok_path, .{ .model_dir = ok_dir }, 0, null);
     host.close();
-    try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "ok_dir/unloaded", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "ok_dir/unloaded", .{}));
 }

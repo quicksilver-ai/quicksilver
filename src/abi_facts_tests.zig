@@ -23,7 +23,6 @@ const quickhip_version = @import("quickhip_version");
 const quickmetal_version = @import("quickmetal_version");
 const quickrdna4_version = @import("quickrdna4_version");
 
-const testing = std.testing;
 
 const VersionSource = union(enum) {
     quickbatch_live,
@@ -215,8 +214,8 @@ fn readManifestVersion(allocator: std.mem.Allocator, io: std.Io, rel_path: []con
 }
 
 test "package versions agree with quickpack.yaml" {
-    const a = testing.allocator;
-    const io = testing.io;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
 
     var pkgs_dir = try std.Io.Dir.cwd().openDir(io, "packages", .{ .iterate = true });
     defer pkgs_dir.close(io);
@@ -227,7 +226,7 @@ test "package versions agree with quickpack.yaml" {
         found.deinit(a);
     }
     try collectManifests(a, io, pkgs_dir, "packages", &found);
-    try testing.expect(found.items.len > 0);
+    try std.testing.expect(found.items.len > 0);
 
     var seen: [PACKAGE_SPECS.len]bool = @splat(false);
     var mismatches: usize = 0;
@@ -254,7 +253,7 @@ test "package versions agree with quickpack.yaml" {
             .quickbatch_live => {
                 var ver: qb.c_abi.QbVersion = undefined;
                 const abi_v = qb.c_abi.qb_version(&ver);
-                try testing.expectEqual(qb.c_abi.QB_ABI_VERSION, abi_v);
+                try std.testing.expectEqual(qb.c_abi.QB_ABI_VERSION, abi_v);
                 const numeric_str = try std.fmt.allocPrint(a, "{d}.{d}.{d}", .{ ver.major, ver.minor, ver.patch });
                 defer a.free(numeric_str);
                 const exported_str = std.mem.span(qb.c_abi.qb_version_string());
@@ -292,7 +291,7 @@ test "package versions agree with quickpack.yaml" {
                 }
             },
             .exempt => |reason| {
-                try testing.expect(reason.len > 0);
+                try std.testing.expect(reason.len > 0);
             },
         }
     }
@@ -304,7 +303,7 @@ test "package versions agree with quickpack.yaml" {
         }
     }
 
-    try testing.expectEqual(@as(usize, 0), mismatches);
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
 }
 
 fn cLangOrdinal(lang: qs.KernelLanguage) u32 {
@@ -326,7 +325,7 @@ test "KernelLanguage matches translated include/quicksilver_backend.h QsKernelLa
     // Direction 1 (Zig -> C): every `KernelLanguage` variant matches its `QS_LANG_*` ordinal.
     inline for (enum_info.field_values) |val| {
         const lang: qs.KernelLanguage = @fromBackingInt(@intCast(val));
-        try testing.expectEqual(@as(u32, @intCast(val)), cLangOrdinal(lang));
+        try std.testing.expectEqual(@as(u32, @intCast(val)), cLangOrdinal(lang));
     }
 
     // Direction 2 (C -> Zig): every `QS_LANG_*` declaration in translated `quicksilver_backend.h`
@@ -348,11 +347,11 @@ test "KernelLanguage matches translated include/quicksilver_backend.h QsKernelLa
             }
             if (!found_zig) {
                 std.debug.print("abi-facts FAIL: C constant '{s}' has no matching KernelLanguage variant\n", .{decl_name});
-                try testing.expect(false);
+                try std.testing.expect(false);
             }
         }
     }
-    try testing.expectEqual(zig_names.len, c_lang_count);
+    try std.testing.expectEqual(zig_names.len, c_lang_count);
 }
 
 fn comptimeAssertCompatibleCAbiType(comptime Z: type, comptime C: type, comptime context: []const u8) void {
@@ -482,9 +481,9 @@ test "PG-V1 (#531): QsBackendVTable and C ABI structs/constants match translated
         }
     }
 
-    try testing.expectEqual(@as(u32, 2), reg.QS_BACKEND_ABI_VERSION);
-    try testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
-    try testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, @sizeOf(u32)));
+    try std.testing.expectEqual(@as(u32, 2), reg.QS_BACKEND_ABI_VERSION);
+    try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
+    try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, @sizeOf(u32)));
 }
 
 fn expectManifestScript(
@@ -504,13 +503,13 @@ fn expectManifestScript(
     const scripts_map = (try root_map.getOptionalMap("scripts", null)) orelse return error.MissingScriptsSection;
     for (expected) |entry| {
         const got = (try scripts_map.getOptionalString(entry.key, null)) orelse return error.MissingScriptEntry;
-        try testing.expectEqualStrings(entry.cmd, got);
+        try std.testing.expectEqualStrings(entry.cmd, got);
     }
 }
 
 test "qpk run scripts in root and quickpack manifests match zig build steps" {
-    const allocator = testing.allocator;
-    const io = testing.io;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
 
     try expectManifestScript(allocator, io, "quickpack.yaml", &.{
         .{ .key = "build", .cmd = "zig build lib -Doptimize=ReleaseFast" },
@@ -527,27 +526,27 @@ test "qpk run scripts in root and quickpack manifests match zig build steps" {
 }
 
 test "backend_catalog (#787): single-owner backend names match manifests, plugins, and registry" {
-    const allocator = testing.allocator;
-    const io = testing.io;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
     const catalog = qs.backend.catalog;
     const reg = qs.BackendRegistry;
 
-    try testing.expectEqual(@as(usize, 4), catalog.ENTRIES.len);
+    try std.testing.expectEqual(@as(usize, 4), catalog.ENTRIES.len);
     for (catalog.ENTRIES) |entry| {
         // 1. BackendKind enum values, endpointName(), and fromEndpointName() round-trip 1:1 with catalog.Kind.
         const bk = qs.BackendKind.fromCatalogKind(entry.kind);
-        try testing.expectEqual(@intFromEnum(entry.kind), @intFromEnum(bk));
-        try testing.expectEqualStrings(entry.shorthand, bk.endpointName());
-        try testing.expectEqual(@as(?qs.BackendKind, bk), qs.BackendKind.fromEndpointName(bk.endpointName()));
-        try testing.expectEqualStrings(entry.lib_name, catalog.byShorthand(entry.shorthand).?.lib_name);
+        try std.testing.expectEqual(@intFromEnum(entry.kind), @intFromEnum(bk));
+        try std.testing.expectEqualStrings(entry.shorthand, bk.endpointName());
+        try std.testing.expectEqual(@as(?qs.BackendKind, bk), qs.BackendKind.fromEndpointName(bk.endpointName()));
+        try std.testing.expectEqualStrings(entry.lib_name, catalog.byShorthand(entry.shorthand).?.lib_name);
 
         // 2. Registry filename stem resolution agrees for canonical, bare, and legacy stems.
         for ([_][]const u8{ ".dylib", ".so" }) |ext| {
             for ([_][]const u8{ entry.lib_stem, entry.lib_name, entry.legacy_stem }) |stem| {
                 const fname = try std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, ext });
                 defer allocator.free(fname);
-                try testing.expectEqual(bk, reg.backendKindForLibFilename(fname, ext).?);
+                try std.testing.expectEqual(bk, reg.backendKindForLibFilename(fname, ext).?);
             }
         }
 
@@ -560,7 +559,7 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
         const root_map = try doc.asMap(null);
         const pkg_map = (try root_map.getOptionalMap("package", null)) orelse return error.MissingPackageSection;
         const pkg_name = (try pkg_map.getOptionalString("name", null)) orelse return error.MissingPackageName;
-        try testing.expectEqualStrings(entry.lib_name, pkg_name);
+        try std.testing.expectEqualStrings(entry.lib_name, pkg_name);
 
         const expected_build = try std.fmt.allocPrint(allocator, "zig build {s} -Doptimize=ReleaseFast", .{entry.lib_name});
         defer allocator.free(expected_build);
@@ -576,12 +575,12 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
             ep_count += 1;
             const ep_tbl = try kv.value_ptr.asMap(kv.key_ptr.*, null);
             const lib_path = (try ep_tbl.getOptionalString("library", null)) orelse return error.MissingLibrary;
-            try testing.expect(std.mem.eql(u8, lib_path, expected_dylib) or std.mem.eql(u8, lib_path, expected_so));
+            try std.testing.expect(std.mem.eql(u8, lib_path, expected_dylib) or std.mem.eql(u8, lib_path, expected_so));
             if (try ep_tbl.getOptionalString("build", null)) |bcmd| {
-                try testing.expectEqualStrings(expected_build, bcmd);
+                try std.testing.expectEqualStrings(expected_build, bcmd);
             }
         }
-        try testing.expect(ep_count >= 1);
+        try std.testing.expect(ep_count >= 1);
 
         // 4. `plugin.zig` exists at the catalog-derived path (exported vtable name is derived
         //    from `vt.kind` inside `exportZigVTable` by construction).
@@ -596,9 +595,9 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
         .{ .vt = &qs.backend.rdna4_hsa.vtable, .kind = .rdna4_hsa },
     }) |pair| {
         const exp = reg.exportZigVTable(pair.vt, "0.0.0");
-        try testing.expectEqualStrings(catalog.byKind(pair.kind).lib_name, std.mem.span(exp.name.?));
+        try std.testing.expectEqualStrings(catalog.byKind(pair.kind).lib_name, std.mem.span(exp.name.?));
     }
 
     // Generic `libquickrdna.so` remains explicitly rejected.
-    try testing.expectEqual(@as(?qs.BackendKind, null), reg.backendKindForLibFilename("libquickrdna.so", ".so"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.backendKindForLibFilename("libquickrdna.so", ".so"));
 }

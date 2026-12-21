@@ -1,107 +1,106 @@
 const std = @import("std");
 const qsyaml = @import("qsyaml");
 
-const testing = std.testing;
-const alloc = testing.allocator;
+const alloc = std.testing.allocator;
 
 // ── Section 2 Normative Subset & review.md D1 Probe Table ────────────────────
 
 test "qsyaml: review.md D1 probe table — promoted gaps closed" {
     // 1. JSON surrogate pair "\uD83D\uDE00" refused (libyaml refuses; old qpk accepted).
-    try testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"\\uD83D\\uDE00\"\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"\\uD800\"\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"\\uDC00\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"\\uD83D\\uDE00\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"\\uD800\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"\\uDC00\"\n", .{}));
 
     // 2. Plain scalar with `: ` inside refused (`de: mo`).
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: de: mo\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: trailing:\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: de: mo\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: trailing:\n", .{}));
 
     // 3. NEL (U+0085), U+2028, U+2029, lone CR refused (raw and escaped).
-    try testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "name: demo\xC2\x85x: y\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\u0085b\"\n", .{}));
-    try testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "name: demo\xE2\x80\xA8x\n", .{}));
-    try testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "name: demo\xE2\x80\xA9x\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\u2028b\"\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\u2029b\"\n", .{}));
-    try testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "name: de\rmo\n", .{}));
+    try std.testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "name: demo\xC2\x85x: y\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\u0085b\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "name: demo\xE2\x80\xA8x\n", .{}));
+    try std.testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "name: demo\xE2\x80\xA9x\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\u2028b\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\u2029b\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "name: de\rmo\n", .{}));
 
     // 4. NUL raw and escaped (\u0000 and \0) refused.
-    try testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "name: a\x00b\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\u0000b\"\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\0b\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "name: a\x00b\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\u0000b\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\0b\"\n", .{}));
 
     // 5. Flow implicit map / colon in flow plain scalar `[a:1]` and `[a: 1]` refused.
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: [a:1]\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: [a: 1]\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: {a:1}\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: {a: b:c}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: [a:1]\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: [a: 1]\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: {a:1}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: {a: b:c}\n", .{}));
 
     // 6. Tab outside quotes refused (indentation, after `:`, before `#`, in plain scalar).
-    try testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "name: demo\t#c\n", .{}));
-    try testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "a:\n\tb: 1\n", .{}));
-    try testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "a:\t1\n", .{}));
-    try testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "a: x\ty\n", .{}));
+    try std.testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "name: demo\t#c\n", .{}));
+    try std.testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "a:\n\tb: 1\n", .{}));
+    try std.testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "a:\t1\n", .{}));
+    try std.testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "a: x\ty\n", .{}));
     // Tabs inside quoted scalars stay accepted.
     var tab_doc = try qsyaml.parse(alloc, "a: \"x\ty\"\nb: 'p\tq'\n", .{});
     defer tab_doc.deinit();
     const tm = try tab_doc.asMap(null);
-    try testing.expectEqualStrings("x\ty", try tm.getString("a", null));
-    try testing.expectEqualStrings("p\tq", try tm.getString("b", null));
+    try std.testing.expectEqualStrings("x\ty", try tm.getString("a", null));
+    try std.testing.expectEqualStrings("p\tq", try tm.getString("b", null));
 
     // 7. Empty / blank-only / comment-only / `---`-only refused.
-    try testing.expectError(qsyaml.Error.EmptyDocument, qsyaml.parse(alloc, "", .{}));
-    try testing.expectError(qsyaml.Error.EmptyDocument, qsyaml.parse(alloc, "   \n\n  \n", .{}));
-    try testing.expectError(qsyaml.Error.EmptyDocument, qsyaml.parse(alloc, "# only comment\n", .{}));
-    try testing.expectError(qsyaml.Error.EmptyDocument, qsyaml.parse(alloc, "# lead\n---\n", .{}));
+    try std.testing.expectError(qsyaml.Error.EmptyDocument, qsyaml.parse(alloc, "", .{}));
+    try std.testing.expectError(qsyaml.Error.EmptyDocument, qsyaml.parse(alloc, "   \n\n  \n", .{}));
+    try std.testing.expectError(qsyaml.Error.EmptyDocument, qsyaml.parse(alloc, "# only comment\n", .{}));
+    try std.testing.expectError(qsyaml.Error.EmptyDocument, qsyaml.parse(alloc, "# lead\n---\n", .{}));
 }
 
 test "qsyaml: paths.tsv rows P01-P19, R07-R17, M01-M13 grammar & typing" {
     // P01/R09: escaped closing double quote refused.
-    try testing.expectError(qsyaml.Error.UnterminatedString, qsyaml.parse(alloc, "name: \"abc\\\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.UnterminatedString, qsyaml.parse(alloc, "name: \"abc\\\"\n", .{}));
     // P02: escaped closing single quote refused.
-    try testing.expectError(qsyaml.Error.UnterminatedString, qsyaml.parse(alloc, "name: 'abc''\n", .{}));
+    try std.testing.expectError(qsyaml.Error.UnterminatedString, qsyaml.parse(alloc, "name: 'abc''\n", .{}));
     // P03/P17/R16/M06: duplicate keys refused (block & flow, after unquoting).
-    try testing.expectError(qsyaml.Error.DuplicateKey, qsyaml.parse(alloc, "endpoints: [metal]\nendpoints: [cpu]\n", .{}));
-    try testing.expectError(qsyaml.Error.DuplicateKey, qsyaml.parse(alloc, "\"a\": 1\na: 2\n", .{}));
-    try testing.expectError(qsyaml.Error.DuplicateKey, qsyaml.parse(alloc, "{a: 1, \"a\": 2}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.DuplicateKey, qsyaml.parse(alloc, "endpoints: [metal]\nendpoints: [cpu]\n", .{}));
+    try std.testing.expectError(qsyaml.Error.DuplicateKey, qsyaml.parse(alloc, "\"a\": 1\na: 2\n", .{}));
+    try std.testing.expectError(qsyaml.Error.DuplicateKey, qsyaml.parse(alloc, "{a: 1, \"a\": 2}\n", .{}));
     // P06/R10/M01: `...` document end marker refused.
-    try testing.expectError(qsyaml.Error.MultipleDocuments, qsyaml.parse(alloc, "a: 1\n...\nb: 2\n", .{}));
-    try testing.expectError(qsyaml.Error.MultipleDocuments, qsyaml.parse(alloc, "...\na: 1\n", .{}));
+    try std.testing.expectError(qsyaml.Error.MultipleDocuments, qsyaml.parse(alloc, "a: 1\n...\nb: 2\n", .{}));
+    try std.testing.expectError(qsyaml.Error.MultipleDocuments, qsyaml.parse(alloc, "...\na: 1\n", .{}));
     // P11/R11: empty flow items & trailing commas refused.
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "features: [metal4,, nax]\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "features: [metal4,]\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "m: {a: 1,}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "features: [metal4,, nax]\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "features: [metal4,]\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "m: {a: 1,}\n", .{}));
     // P12/R15: non-subset escapes (\x41) refused.
-    try testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\x41\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidEscape, qsyaml.parse(alloc, "name: \"a\\x41\"\n", .{}));
     // P13: trailing text after closing quote refused.
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: \"a\"b\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "name: \"a\"b\"\n", .{}));
     // P18: anchors, aliases, tags refused.
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "chip: &a M5\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "chip: *a\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "chip: !str M5\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "chip: &a M5\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "chip: *a\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "chip: !str M5\n", .{}));
     // P19: second `---` document refused; single leading `---` after comments accepted; content after `---` refused.
-    try testing.expectError(qsyaml.Error.MultipleDocuments, qsyaml.parse(alloc, "a: 1\n---\nb: 2\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "--- {a: 1}\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "%YAML 1.2\n---\na: 1\n", .{}));
+    try std.testing.expectError(qsyaml.Error.MultipleDocuments, qsyaml.parse(alloc, "a: 1\n---\nb: 2\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "--- {a: 1}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "%YAML 1.2\n---\na: 1\n", .{}));
     {
         var d = try qsyaml.parse(alloc, "# header comment\n---\na: ok\n", .{});
         defer d.deinit();
-        try testing.expectEqualStrings("ok", try (try d.asMap(null)).getString("a", null));
+        try std.testing.expectEqualStrings("ok", try (try d.asMap(null)).getString("a", null));
     }
 
     // Multi-line flow refused.
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "a: [\n  1,\n  2\n]\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "{\n  \"a\": 1\n}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "a: [\n  1,\n  2\n]\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "{\n  \"a\": 1\n}\n", .{}));
 
     // BOM only at byte 0; mid-file BOM refused.
     {
         var d = try qsyaml.parse(alloc, "\xEF\xBB\xBFa: hello\r\nb: world\r\n", .{});
         defer d.deinit();
         const m = try d.asMap(null);
-        try testing.expectEqualStrings("hello", try m.getString("a", null));
-        try testing.expectEqualStrings("world", try m.getString("b", null));
+        try std.testing.expectEqualStrings("hello", try m.getString("a", null));
+        try std.testing.expectEqualStrings("world", try m.getString("b", null));
     }
-    try testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "a: \xEF\xBB\xBFhello\n", .{}));
+    try std.testing.expectError(qsyaml.Error.ForbiddenCharacter, qsyaml.parse(alloc, "a: \xEF\xBB\xBFhello\n", .{}));
 
     // P04/P05/P14/R12/R13/M05/M13: D2 scalar typing rules.
     {
@@ -132,37 +131,37 @@ test "qsyaml: paths.tsv rows P01-P19, R07-R17, M01-M13 grammar & typing" {
         defer d.deinit();
         const m = try d.asMap(null);
 
-        try testing.expectEqual(true, try m.getBool("bool_ok", null));
-        try testing.expectEqual(false, try m.getBool("bool_no", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getBool("bool_yes", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getBool("bool_cap", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getString("bool_yes", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getString("bool_cap", null));
+        try std.testing.expectEqual(true, try m.getBool("bool_ok", null));
+        try std.testing.expectEqual(false, try m.getBool("bool_no", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getBool("bool_yes", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getBool("bool_cap", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getString("bool_yes", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getString("bool_cap", null));
 
-        try testing.expectEqual(@as(u32, 42), try m.getInt(u32, "int_ok", null));
-        try testing.expectEqual(@as(u32, 0), try m.getInt(u32, "int_zero", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getInt(u32, "int_oct", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getInt(u32, "int_hex", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getInt(u32, "int_us", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getInt(i64, "int_neg", null));
+        try std.testing.expectEqual(@as(u32, 42), try m.getInt(u32, "int_ok", null));
+        try std.testing.expectEqual(@as(u32, 0), try m.getInt(u32, "int_zero", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getInt(u32, "int_oct", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getInt(u32, "int_hex", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getInt(u32, "int_us", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getInt(i64, "int_neg", null));
 
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_num_plain", null));
-        try testing.expectEqualStrings("7900", try m.getString("str_num_quoted", null));
-        try testing.expectEqualStrings("0.6.0", try m.getString("str_semver", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_float", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_ts", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_sex", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_y", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_n", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_num_plain", null));
+        try std.testing.expectEqualStrings("7900", try m.getString("str_num_quoted", null));
+        try std.testing.expectEqualStrings("0.6.0", try m.getString("str_semver", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_float", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_ts", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_sex", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_y", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getString("str_n", null));
 
         // N1 three-state getters: absent vs present null vs value
-        try testing.expectError(qsyaml.Error.UnexpectedNull, m.getString("null_plain", null));
-        try testing.expectError(qsyaml.Error.UnexpectedNull, m.getOptionalString("null_plain", null));
-        try testing.expectEqual(@as(?[]const u8, null), try m.getNullableString("null_plain", null));
-        try testing.expectEqual(@as(?[]const u8, null), try m.getNullableString("null_tilde", null));
-        try testing.expectEqual(@as(?[]const u8, null), try m.getNullableString("null_empty", null));
-        try testing.expectError(qsyaml.Error.MissingKey, m.getNullableString("absent_key", null));
-        try testing.expectEqual(@as(?[]const u8, null), try m.getOptionalString("absent_key", null));
+        try std.testing.expectError(qsyaml.Error.UnexpectedNull, m.getString("null_plain", null));
+        try std.testing.expectError(qsyaml.Error.UnexpectedNull, m.getOptionalString("null_plain", null));
+        try std.testing.expectEqual(@as(?[]const u8, null), try m.getNullableString("null_plain", null));
+        try std.testing.expectEqual(@as(?[]const u8, null), try m.getNullableString("null_tilde", null));
+        try std.testing.expectEqual(@as(?[]const u8, null), try m.getNullableString("null_empty", null));
+        try std.testing.expectError(qsyaml.Error.MissingKey, m.getNullableString("absent_key", null));
+        try std.testing.expectEqual(@as(?[]const u8, null), try m.getOptionalString("absent_key", null));
     }
 
     // Oracle-discovered regressions saved as permanent fixtures:
@@ -171,28 +170,28 @@ test "qsyaml: paths.tsv rows P01-P19, R07-R17, M01-M13 grammar & typing" {
         var d_comma = try qsyaml.parse(alloc, "a: 378,,1\nb: 1,000\nc: \"1,000\"\n", .{});
         defer d_comma.deinit();
         const mc = try d_comma.asMap(null);
-        try testing.expectError(qsyaml.Error.TypeMismatch, mc.getString("a", null));
-        try testing.expectError(qsyaml.Error.TypeMismatch, mc.getString("b", null));
-        try testing.expectEqualStrings("1,000", try mc.getString("c", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, mc.getString("a", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, mc.getString("b", null));
+        try std.testing.expectEqualStrings("1,000", try mc.getString("c", null));
     }
     // 2. Quote character inside a plain scalar does not suppress trailing ` #` comment.
     {
         var d_quote = try qsyaml.parse(alloc, "k: b\" # tail\n", .{});
         defer d_quote.deinit();
         const mq = try d_quote.asMap(null);
-        try testing.expectEqualStrings("b\"", try mq.getString("k", null));
+        try std.testing.expectEqualStrings("b\"", try mq.getString("k", null));
     }
 
     // N2: typed plain keys refused, quoted forms accepted.
     for ([_][]const u8{ "on: 1\n", "yes: 1\n", "1: a\n", "null: a\n", "<<: a\n", "=: a\n", "2024-01-01: a\n" }) |bad_key| {
-        try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, bad_key, .{}));
+        try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, bad_key, .{}));
     }
     {
         var d = try qsyaml.parse(alloc, "\"on\":\n  push: true\n", .{});
         defer d.deinit();
         const m = try d.asMap(null);
         const on_map = try m.getMap("on", null);
-        try testing.expectEqual(true, try on_map.getBool("push", null));
+        try std.testing.expectEqual(true, try on_map.getBool("push", null));
     }
 }
 
@@ -212,9 +211,9 @@ test "qsyaml: rev 2.2 block scalars (| and > with -/+ chomping) and R07/M11 safe
     defer d.deinit();
     const root = try d.asMap(null);
     const rec = try root.getMap("recipe", null);
-    try testing.expectEqualStrings("kid", try rec.getString("name", null));
-    try testing.expectEqualStrings("name: injected\nfallback: evil\n", try rec.getString("description", null));
-    try testing.expect(!rec.contains("fallback"));
+    try std.testing.expectEqualStrings("kid", try rec.getString("name", null));
+    try std.testing.expectEqualStrings("name: injected\nfallback: evil\n", try rec.getString("description", null));
+    try std.testing.expect(!rec.contains("fallback"));
 
     // Strip, clip, keep and folded `>` / `>-` / `>+`.
     const blk =
@@ -243,20 +242,20 @@ test "qsyaml: rev 2.2 block scalars (| and > with -/+ chomping) and R07/M11 safe
     var d2 = try qsyaml.parse(alloc, blk, .{});
     defer d2.deinit();
     const m2 = try d2.asMap(null);
-    try testing.expectEqualStrings("line 1\nline 2\n", try m2.getString("lit_clip", null));
-    try testing.expectEqualStrings("a\nb", try m2.getString("lit_strip", null));
-    try testing.expectEqualStrings("x\n\n", try m2.getString("lit_keep", null));
-    try testing.expectEqualStrings("hello world\npara 2", try m2.getString("fold_strip", null));
-    try testing.expectEqualStrings("first\n  indented\nlast\n", try m2.getString("fold_more", null));
+    try std.testing.expectEqualStrings("line 1\nline 2\n", try m2.getString("lit_clip", null));
+    try std.testing.expectEqualStrings("a\nb", try m2.getString("lit_strip", null));
+    try std.testing.expectEqualStrings("x\n\n", try m2.getString("lit_keep", null));
+    try std.testing.expectEqualStrings("hello world\npara 2", try m2.getString("fold_strip", null));
+    try std.testing.expectEqualStrings("first\n  indented\nlast\n", try m2.getString("fold_more", null));
     // Block scalars are string-only (refused as int/bool).
     var d3 = try qsyaml.parse(alloc, "num: |-\n  42\nflag: |-\n  true\n", .{});
     defer d3.deinit();
     const m3 = try d3.asMap(null);
-    try testing.expectEqualStrings("42", try m3.getString("num", null));
-    try testing.expectError(qsyaml.Error.TypeMismatch, m3.getInt(u32, "num", null));
-    try testing.expectError(qsyaml.Error.TypeMismatch, m3.getBool("flag", null));
+    try std.testing.expectEqualStrings("42", try m3.getString("num", null));
+    try std.testing.expectError(qsyaml.Error.TypeMismatch, m3.getInt(u32, "num", null));
+    try std.testing.expectError(qsyaml.Error.TypeMismatch, m3.getBool("flag", null));
     // Explicit indentation indicator `|2` refused.
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "a: |2\n  hi\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "a: |2\n  hi\n", .{}));
 }
 
 test "qsyaml: Map.expectOnly, Diagnostic line/col/key, and size/depth limits" {
@@ -264,31 +263,31 @@ test "qsyaml: Map.expectOnly, Diagnostic line/col/key, and size/depth limits" {
     var d = try qsyaml.parseWithDiag(alloc, "a: ok\nunknown_field: yes\n", .{}, &diag);
     defer d.deinit();
     const m = try d.asMap(&diag);
-    try testing.expectError(qsyaml.Error.UnknownKey, m.expectOnly(&.{"a"}, &diag));
-    try testing.expectEqual(@as(usize, 2), diag.line);
-    try testing.expectEqual(@as(usize, 1), diag.col);
-    try testing.expectEqualStrings("unknown_field", diag.keyName().?);
+    try std.testing.expectError(qsyaml.Error.UnknownKey, m.expectOnly(&.{"a"}, &diag));
+    try std.testing.expectEqual(@as(usize, 2), diag.line);
+    try std.testing.expectEqual(@as(usize, 1), diag.col);
+    try std.testing.expectEqualStrings("unknown_field", diag.keyName().?);
 
     // DuplicateKey in block and flow maps must keep an owned key copy after the parser
     // frees its temporary key allocation (regression test against Diagnostic.key UAF).
     var dup_block: qsyaml.Diagnostic = .{};
-    try testing.expectError(
+    try std.testing.expectError(
         qsyaml.Error.DuplicateKey,
         qsyaml.parseWithDiag(alloc, "alpha_key: 1\nalpha_key: 2\n", .{}, &dup_block),
     );
-    try testing.expectEqual(@as(usize, 2), dup_block.line);
-    try testing.expectEqualStrings("alpha_key", dup_block.keyName().?);
+    try std.testing.expectEqual(@as(usize, 2), dup_block.line);
+    try std.testing.expectEqualStrings("alpha_key", dup_block.keyName().?);
 
     var dup_flow: qsyaml.Diagnostic = .{};
-    try testing.expectError(
+    try std.testing.expectError(
         qsyaml.Error.DuplicateKey,
         qsyaml.parseWithDiag(alloc, "m: {beta_key: 1, beta_key: 2}\n", .{}, &dup_flow),
     );
-    try testing.expectEqual(@as(usize, 1), dup_flow.line);
-    try testing.expectEqualStrings("beta_key", dup_flow.keyName().?);
+    try std.testing.expectEqual(@as(usize, 1), dup_flow.line);
+    try std.testing.expectEqualStrings("beta_key", dup_flow.keyName().?);
 
     // max_bytes enforced directly inside parse().
-    try testing.expectError(qsyaml.Error.MaxBytesExceeded, qsyaml.parse(alloc, "a: 1234567890\n", .{ .max_bytes = 8 }));
+    try std.testing.expectError(qsyaml.Error.MaxBytesExceeded, qsyaml.parse(alloc, "a: 1234567890\n", .{ .max_bytes = 8 }));
 
     // Combined block + flow depth limit enforced (MAX_DEPTH = 32).
     var deep: std.ArrayListUnmanaged(u8) = .empty;
@@ -300,7 +299,7 @@ test "qsyaml: Map.expectOnly, Diagnostic line/col/key, and size/depth limits" {
     i = 0;
     while (i < 33) : (i += 1) try deep.append(alloc, ']');
     try deep.append(alloc, '\n');
-    try testing.expectError(qsyaml.Error.MaxDepthExceeded, qsyaml.parse(alloc, deep.items, .{}));
+    try std.testing.expectError(qsyaml.Error.MaxDepthExceeded, qsyaml.parse(alloc, deep.items, .{}));
 }
 
 test "qsyaml: writeScalar round-trip on every Section 4 typed scalar and special string" {
@@ -383,7 +382,7 @@ test "qsyaml: writeScalar round-trip on every Section 4 typed scalar and special
         defer doc.deinit();
         const m = try doc.asMap(null);
         const got = try m.getString(s, null);
-        try testing.expectEqualStrings(s, got);
+        try std.testing.expectEqualStrings(s, got);
     }
 }
 
@@ -404,11 +403,11 @@ test "qsyaml: fuzz arbitrary and adversarial bytes never crash, leak, or exceed 
             }
         }
         var doc = qsyaml.parse(alloc, buf[0..len], .{ .max_bytes = 200, .max_depth = 16 }) catch |err| {
-            if (len > 200) try testing.expectEqual(qsyaml.Error.MaxBytesExceeded, err);
+            if (len > 200) try std.testing.expectEqual(qsyaml.Error.MaxBytesExceeded, err);
             continue;
         };
         defer doc.deinit();
-        try testing.expect(len <= 200);
+        try std.testing.expect(len <= 200);
     }
 }
 
@@ -428,26 +427,26 @@ test "qsyaml: Psych ScalarScanner separator-stripped ints, symbols, and timestam
         "2024-01-01T00:00:00-530",
     };
     for (typed_cases) |tok| {
-        try testing.expect(qsyaml.isTypedPlainScalar(tok));
+        try std.testing.expect(qsyaml.isTypedPlainScalar(tok));
         const val_doc = try std.fmt.allocPrint(alloc, "sub_0: {s}\n", .{tok});
         defer alloc.free(val_doc);
         var d = try qsyaml.parse(alloc, val_doc, .{});
         defer d.deinit();
         const m = try d.asMap(null);
-        try testing.expectError(qsyaml.Error.TypeMismatch, m.getString("sub_0", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, m.getString("sub_0", null));
 
         const key_doc = try std.fmt.allocPrint(alloc, "{s}: ok\n", .{tok});
         defer alloc.free(key_doc);
-        try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, key_doc, .{}));
+        try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, key_doc, .{}));
     }
 
     // Leading `,` / `:` scalars are also classified typed (so writeScalar quotes them)
     // and refused in plain form by the subset grammar.
     for ([_][]const u8{ ",123", ":foo", ":1" }) |tok| {
-        try testing.expect(qsyaml.isTypedPlainScalar(tok));
+        try std.testing.expect(qsyaml.isTypedPlainScalar(tok));
         const val_doc = try std.fmt.allocPrint(alloc, "sub_0: {s}\n", .{tok});
         defer alloc.free(val_doc);
-        try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, val_doc, .{}));
+        try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, val_doc, .{}));
     }
 
     // Positive controls that Psych tokenizes as String must remain untyped plain strings.
@@ -462,13 +461,13 @@ test "qsyaml: Psych ScalarScanner separator-stripped ints, symbols, and timestam
         "-2024-01-01",
     };
     for (plain_strings) |tok| {
-        try testing.expect(!qsyaml.isTypedPlainScalar(tok));
+        try std.testing.expect(!qsyaml.isTypedPlainScalar(tok));
         const doc_bytes = try std.fmt.allocPrint(alloc, "{s}: {s}\n", .{ tok, tok });
         defer alloc.free(doc_bytes);
         var d = try qsyaml.parse(alloc, doc_bytes, .{});
         defer d.deinit();
         const m = try d.asMap(null);
-        try testing.expectEqualStrings(tok, try m.getString(tok, null));
+        try std.testing.expectEqualStrings(tok, try m.getString(tok, null));
     }
 }
 
@@ -476,9 +475,9 @@ fn checkWriteParseRoundTrip(s: []const u8) !bool {
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();
     qsyaml.writeScalar(&aw.writer, s) catch |err| {
-        try testing.expectEqual(qsyaml.Error.UnrepresentableScalar, err);
+        try std.testing.expectEqual(qsyaml.Error.UnrepresentableScalar, err);
         // Must write zero bytes when refusing an unrepresentable scalar.
-        try testing.expectEqual(@as(usize, 0), aw.written().len);
+        try std.testing.expectEqual(@as(usize, 0), aw.written().len);
         return false;
     };
     const scalar_bytes = aw.written();
@@ -494,7 +493,7 @@ fn checkWriteParseRoundTrip(s: []const u8) !bool {
     var dv = try qsyaml.parse(alloc, val_doc, .{});
     defer dv.deinit();
     const mv = try dv.asMap(null);
-    try testing.expectEqualStrings(s, try mv.getString("k", null));
+    try std.testing.expectEqualStrings(s, try mv.getString("k", null));
 
     // 2. As a mapping key: `<writeScalar(s)>: ok\n`
     {
@@ -503,7 +502,7 @@ fn checkWriteParseRoundTrip(s: []const u8) !bool {
         var dk = try qsyaml.parse(alloc, key_doc, .{});
         defer dk.deinit();
         const mk = try dk.asMap(null);
-        try testing.expectEqualStrings("ok", try mk.getString(s, null));
+        try std.testing.expectEqualStrings("ok", try mk.getString(s, null));
     }
 
     // 3. As a block sequence item: `- <writeScalar(s)>\n`
@@ -513,8 +512,8 @@ fn checkWriteParseRoundTrip(s: []const u8) !bool {
         var ds = try qsyaml.parse(alloc, seq_doc, .{});
         defer ds.deinit();
         const ls = try ds.root.asList(null, null);
-        try testing.expectEqual(@as(usize, 1), ls.len);
-        try testing.expectEqualStrings(s, try ls[0].asString(null, null));
+        try std.testing.expectEqual(@as(usize, 1), ls.len);
+        try std.testing.expectEqualStrings(s, try ls[0].asString(null, null));
     }
 
     // 4. As a root scalar: `<writeScalar(s)>\n`
@@ -523,7 +522,7 @@ fn checkWriteParseRoundTrip(s: []const u8) !bool {
         defer alloc.free(root_doc);
         var dr = try qsyaml.parse(alloc, root_doc, .{});
         defer dr.deinit();
-        try testing.expectEqualStrings(s, try dr.root.asString(null, null));
+        try std.testing.expectEqualStrings(s, try dr.root.asString(null, null));
     }
 
     // 5. Explicit writeQuotedString as value: `k: <writeQuotedString(s)>\n`
@@ -532,7 +531,7 @@ fn checkWriteParseRoundTrip(s: []const u8) !bool {
     var dq = try qsyaml.parse(alloc, q_doc, .{});
     defer dq.deinit();
     const mq = try dq.asMap(null);
-    try testing.expectEqualStrings(s, try mq.getString("k", null));
+    try std.testing.expectEqualStrings(s, try mq.getString("k", null));
 
     return true;
 }
@@ -546,9 +545,9 @@ test "qsyaml (#530): writeScalar/writeQuotedString only emit what parse accepts 
         const expect_ok = (b >= 0x20 and b <= 0x7E) or b == '\t' or b == '\n' or b == '\r' or b == 0x08 or b == 0x0C;
 
         const single_ok = try checkWriteParseRoundTrip(&single);
-        try testing.expectEqual(expect_ok, single_ok);
+        try std.testing.expectEqual(expect_ok, single_ok);
         const emb_ok = try checkWriteParseRoundTrip(&embedded);
-        try testing.expectEqual(expect_ok, emb_ok);
+        try std.testing.expectEqual(expect_ok, emb_ok);
     }
 
     // 2. Every C1 control (U+0080..U+009F incl. NEL U+0085), LS (U+2028), PS (U+2029), BOM (U+FEFF).
@@ -558,16 +557,16 @@ test "qsyaml (#530): writeScalar/writeQuotedString only emit what parse accepts 
         const n = try std.unicode.utf8Encode(cp, &utf8_buf);
         const emb = try std.fmt.allocPrint(alloc, "x{s}y", .{utf8_buf[0..n]});
         defer alloc.free(emb);
-        try testing.expect(!(try checkWriteParseRoundTrip(utf8_buf[0..n])));
-        try testing.expect(!(try checkWriteParseRoundTrip(emb)));
+        try std.testing.expect(!(try checkWriteParseRoundTrip(utf8_buf[0..n])));
+        try std.testing.expect(!(try checkWriteParseRoundTrip(emb)));
     }
     for ([_]u21{ 0x2028, 0x2029, 0xFEFF }) |bad_cp| {
         var utf8_buf: [4]u8 = undefined;
         const n = try std.unicode.utf8Encode(bad_cp, &utf8_buf);
         const emb = try std.fmt.allocPrint(alloc, "x{s}y", .{utf8_buf[0..n]});
         defer alloc.free(emb);
-        try testing.expect(!(try checkWriteParseRoundTrip(utf8_buf[0..n])));
-        try testing.expect(!(try checkWriteParseRoundTrip(emb)));
+        try std.testing.expect(!(try checkWriteParseRoundTrip(utf8_buf[0..n])));
+        try std.testing.expect(!(try checkWriteParseRoundTrip(emb)));
     }
 
     // 3. Invalid UTF-8 sequences (overlong, truncated, encoded surrogate, >U+10FFFF).
@@ -580,11 +579,11 @@ test "qsyaml (#530): writeScalar/writeQuotedString only emit what parse accepts 
         "\xf4\x90\x80\x80", // > U+10FFFF
     };
     for (bad_utf8) |bad| {
-        try testing.expect(!(try checkWriteParseRoundTrip(bad)));
+        try std.testing.expect(!(try checkWriteParseRoundTrip(bad)));
         var qw: std.Io.Writer.Allocating = .init(alloc);
         defer qw.deinit();
-        try testing.expectError(qsyaml.Error.UnrepresentableScalar, qsyaml.writeQuotedString(&qw.writer, bad));
-        try testing.expectEqual(@as(usize, 0), qw.written().len);
+        try std.testing.expectError(qsyaml.Error.UnrepresentableScalar, qsyaml.writeQuotedString(&qw.writer, bad));
+        try std.testing.expectEqual(@as(usize, 0), qw.written().len);
     }
 
     // 4. Valid non-ASCII UTF-8 and document-marker-prefix scalars round-trip identically.
@@ -602,7 +601,7 @@ test "qsyaml (#530): writeScalar/writeQuotedString only emit what parse accepts 
         "\xef\xbf\xbd",
     };
     for (valid_utf8) |ok| {
-        try testing.expect(try checkWriteParseRoundTrip(ok));
+        try std.testing.expect(try checkWriteParseRoundTrip(ok));
     }
 
     // 5. Seeded property test over random strings (representable & unrepresentable).
@@ -621,11 +620,11 @@ test "qsyaml (#530): writeScalar/writeQuotedString only emit what parse accepts 
 
 test "qsyaml (#496 M9): oracle_runner uses the pinned fixed seed list only and never reads QSYAML_ORACLE_SEED or env" {
     const src = @embedFile("oracle_runner.zig");
-    try testing.expect(std.mem.indexOf(u8, src, "QSYAML_ORACLE_SEED") == null);
-    try testing.expect(std.mem.indexOf(u8, src, "getenv") == null);
-    try testing.expect(std.mem.indexOf(u8, src, "environ") == null);
-    try testing.expect(std.mem.indexOf(u8, src, "0x5153_5941_4D4C_0001") != null);
-    try testing.expect(std.mem.indexOf(u8, src, "0x86c5_3954_2b7f_ea05") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "QSYAML_ORACLE_SEED") == null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "getenv") == null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "environ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "0x5153_5941_4D4C_0001") != null);
+    try std.testing.expect(std.mem.indexOf(u8, src, "0x86c5_3954_2b7f_ea05") != null);
 }
 
 test "qsyaml (#701): inline ' #' comments terminate plain map keys and block colon search (Psych parity)" {
@@ -635,43 +634,43 @@ test "qsyaml (#701): inline ' #' comments terminate plain map keys and block col
         var d = try qsyaml.parse(alloc, "overrides:\n  FOO #BAR: \"1\"\n", .{});
         defer d.deinit();
         const root = try d.asMap(null);
-        try testing.expectError(qsyaml.Error.TypeMismatch, root.getMap("overrides", null));
-        try testing.expectEqualStrings("FOO", try root.getString("overrides", null));
+        try std.testing.expectError(qsyaml.Error.TypeMismatch, root.getMap("overrides", null));
+        try std.testing.expectEqualStrings("FOO", try root.getString("overrides", null));
     }
     // Sibling block map entries where one line has ` #` before `:` must be refused (matches Psych).
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "overrides:\n  A: \"0\"\n  FOO #BAR: \"1\"\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidIndentation, qsyaml.parse(alloc, "overrides:\n  FOO #BAR: \"1\"\n  A: \"0\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "overrides:\n  A: \"0\"\n  FOO #BAR: \"1\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidIndentation, qsyaml.parse(alloc, "overrides:\n  FOO #BAR: \"1\"\n  A: \"0\"\n", .{}));
     // Compact sequence item with ` #` before `:` is a plain scalar `"FOO"`, not a map.
     {
         var d = try qsyaml.parse(alloc, "- FOO #BAR: \"1\"\n", .{});
         defer d.deinit();
         const items = try d.root.asList(null, null);
-        try testing.expectEqual(@as(usize, 1), items.len);
-        try testing.expectEqualStrings("FOO", try items[0].asString(null, null));
+        try std.testing.expectEqual(@as(usize, 1), items.len);
+        try std.testing.expectEqualStrings("FOO", try items[0].asString(null, null));
     }
 
     // 2. Flow map keys with ` #` before `:` are refused (comment eats the rest of the line,
     //    so `:` / `}` is unreachable, matching Psych SyntaxError).
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "overrides: {FOO #X: \"1\"}\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "x: {a #b: c}\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "k: {a: 1, b # c: 2}\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "k: {a: 1 # c}\n", .{}));
-    try testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "k: {a: 1 # c\n}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "overrides: {FOO #X: \"1\"}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "x: {a #b: c}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "k: {a: 1, b # c: 2}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "k: {a: 1 # c}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.InvalidYaml, qsyaml.parse(alloc, "k: {a: 1 # c\n}\n", .{}));
     // Tabs inside the comment tail after a plain key or flow key remain TabForbidden.
-    try testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "FOO #BAR\t: \"1\"\n", .{}));
-    try testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "overrides: {FOO #X\t: \"1\"}\n", .{}));
+    try std.testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "FOO #BAR\t: \"1\"\n", .{}));
+    try std.testing.expectError(qsyaml.Error.TabForbidden, qsyaml.parse(alloc, "overrides: {FOO #X\t: \"1\"}\n", .{}));
 
     // 3. Root plain scalar whose trailing comment contains `: ` parses as a root scalar,
     //    NOT a root mapping (matches Psych).
     {
         var d = try qsyaml.parse(alloc, "just a comment text # with: colon\n", .{});
         defer d.deinit();
-        try testing.expectEqualStrings("just a comment text", try d.root.asString(null, null));
+        try std.testing.expectEqualStrings("just a comment text", try d.root.asString(null, null));
     }
     {
         var d = try qsyaml.parse(alloc, "a:b # comment: 1\n", .{});
         defer d.deinit();
-        try testing.expectEqualStrings("a:b", try d.root.asString(null, null));
+        try std.testing.expectEqualStrings("a:b", try d.root.asString(null, null));
     }
 
     // 4. Positive controls: quoted keys with ` #`, plain keys with non-whitespace `#`,
@@ -697,28 +696,28 @@ test "qsyaml (#701): inline ' #' comments terminate plain map keys and block col
         defer d.deinit();
         const root = try d.asMap(null);
         const ov = try root.getMap("overrides", null);
-        try testing.expectEqualStrings("1", try ov.getString("FOO #BAR", null));
-        try testing.expectEqualStrings("2", try ov.getString("BAZ #QUX", null));
-        try testing.expectEqualStrings("3", try ov.getString("FOO#BAR", null));
-        try testing.expectEqualStrings("4", try ov.getString("https://a#b", null));
-        try testing.expectEqualStrings("5", try ov.getString("a:#b", null));
-        try testing.expectEqualStrings("bar", try ov.getString("FOO", null));
-        try testing.expectEqualStrings("b#c", try ov.getString("HASHVAL", null));
+        try std.testing.expectEqualStrings("1", try ov.getString("FOO #BAR", null));
+        try std.testing.expectEqualStrings("2", try ov.getString("BAZ #QUX", null));
+        try std.testing.expectEqualStrings("3", try ov.getString("FOO#BAR", null));
+        try std.testing.expectEqualStrings("4", try ov.getString("https://a#b", null));
+        try std.testing.expectEqualStrings("5", try ov.getString("a:#b", null));
+        try std.testing.expectEqualStrings("bar", try ov.getString("FOO", null));
+        try std.testing.expectEqualStrings("b#c", try ov.getString("HASHVAL", null));
 
         const fdq = try root.getMap("flow_dq", null);
-        try testing.expectEqualStrings("1", try fdq.getString("FOO #X", null));
+        try std.testing.expectEqualStrings("1", try fdq.getString("FOO #X", null));
         const fsq = try root.getMap("flow_sq", null);
-        try testing.expectEqualStrings("2", try fsq.getString("FOO #X", null));
+        try std.testing.expectEqualStrings("2", try fsq.getString("FOO #X", null));
         const fph = try root.getMap("flow_plain_hash", null);
-        try testing.expectEqualStrings("3", try fph.getString("FOO#X", null));
+        try std.testing.expectEqualStrings("3", try fph.getString("FOO#X", null));
         const fca = try root.getMap("flow_comment_after", null);
-        try testing.expectEqual(@as(u32, 1), try fca.getInt(u32, "a", null));
+        try std.testing.expectEqual(@as(u32, 1), try fca.getInt(u32, "a", null));
     }
     // Quoted value containing a literal tab after a plain key still parses cleanly.
     {
         var d = try qsyaml.parse(alloc, "TABVAL: \"x\ty\" # comment\n", .{});
         defer d.deinit();
         const root = try d.asMap(null);
-        try testing.expectEqualStrings("x\ty", try root.getString("TABVAL", null));
+        try std.testing.expectEqualStrings("x\ty", try root.getString("TABVAL", null));
     }
 }

@@ -38,7 +38,6 @@ class GpuNaxTriggerTests(unittest.TestCase):
             ".github/workflows/release-qpk.yml",
             "./.github/workflows/darkbloom-route.yml",
             ".github/workflows/quickcuda.yml",
-            ".github/workflows/quickdevice.yml",
             "scripts/ci/run-test",
             "scripts/ci/test-run-test.sh",
             "scripts/ci/test-lib.sh",
