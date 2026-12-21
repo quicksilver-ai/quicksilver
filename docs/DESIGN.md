@@ -1,215 +1,174 @@
-# Quicksilver: A Portable Drop-In MLX Alternative for LLM Inference
+# Quicksilver design history: the first MLX alternative design (2026-12-14)
 
-**Date:** 2026-12-14 | **Source:** `davidtai/quicksilver` (`main` @ `cd55bc4` + HAL & MLX-ABI working tree) | **Authors:** OpensourceWTF / CommunityServe engineering team | **Status:** Design document and Phase 1 reference
+**Status:** history page for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21. It records the design as of commit [2bf2b0f2](https://github.com/quicksilver-ai/quicksilver/commit/2bf2b0f245aca0b9360aa24b2119a8b31ac2a2a1) (2026-12-14). It does not describe current state. "We" is the Quicksilver engineering team that wrote the original design.
 
----
+## Where current state lives
 
-## Reading guide
+This history page keeps the original reasons for the design. Do not use it as a reference for the code today. These pages and files own the current facts.
 
-This document preserves the original Metal migration rationale and benchmark context. For new work use the [engineering roadmap](EPIC.md), [Metal execution design](METAL-DESIGN.md) and [Quickpack installation design](QUICKPACK-DESIGN.md). The execution design governs asynchronous lifetime and replay safety where the original walkthrough omits details.
+| Topic | Owner |
+|---|---|
+| Runtime layers, backend plugins, the C ABI, build targets | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| The exported `mlx_*` symbol set | `src/mlx_compat/exports.zig` and the two local exports in `src/mlx_compat/c_abi.zig`, checked by `scripts/check-mlx-abi.sh` |
+| Kernel groups, the kernel registry and kernel gaps | [KERNEL-GROUPS.md](KERNEL-GROUPS.md) |
+| Metal milestones and GPU test evidence | [METAL-EPIC.md](METAL-EPIC.md) |
+| The original speed targets and baselines (December 2026) | [METAL-MIGRATION-HISTORY.md](METAL-MIGRATION-HISTORY.md) |
+| Metal submission, replay and arena reuse rules | [METAL-DESIGN.md](METAL-DESIGN.md) |
+| Metal API scope after the Qwen4 port | [METAL-API.md](METAL-API.md) |
+| The Qwen4 port and its fallback policy | [QWEN4-PORT.md](QWEN4-PORT.md) |
+| CUDA, HIP, ROCm, RDNA and Vulkan work | [ENGINE-WORKFLOWS.md](ENGINE-WORKFLOWS.md) and the epics it links |
+| Environment variables | [ENVIRONMENT.md](ENVIRONMENT.md) |
+
+This rewrite removed the status, baseline and gap sections that earlier versions of this page had. [METAL-EPIC.md](METAL-EPIC.md) owns GPU verification status. [METAL-MIGRATION-HISTORY.md](METAL-MIGRATION-HISTORY.md) keeps the original speed targets. [KERNEL-GROUPS.md](KERNEL-GROUPS.md), [METAL-EPIC.md](METAL-EPIC.md) and the epics under [ENGINE-WORKFLOWS.md](ENGINE-WORKFLOWS.md) own the open gaps.
 
 ## Summary
 
-Quicksilver is a standalone Zig GPU compute runtime built as a drop-in alternative to MLX for large language model (LLM) inference. MLX rebuilds a C++ computation graph and allocates scratch buffers on every decode step, which adds CPU dispatch overhead during high-batch serving. Quicksilver removes the lazy graph layer and encodes compute dispatches directly into GPU streams using static scratch arenas and a replayable command list. It exposes two public namespaces: `quicksilver.mlx` matches the `mlx-c` C ABI for easy swapping, while `quicksilver.ext` adds static arenas, graph replay, GPU events, and fused LLM ops. A hardware abstraction layer (`backend.VTable`) separates high-level code from vendor runtimes so the same engine can target Apple Metal, NVIDIA CUDA, AMD HIP, and direct AMD RDNA 4 (GFX12) HSA-AQL queues. We have built the Phase 1 core runtime, 22 deterministic GPU kernels, 56 drop-in `mlx_*` C ABI functions, and unit and GPU test suites. Remote Apple M5 Ultra GPU verification, full model migration (Phases 2 through 4), and live CUDA/AMD backends remain pending.
+At 2bf2b0f2, Quicksilver was a Zig GPU compute runtime for large language model (LLM) inference. We designed it as a drop-in alternative to MLX. MLX built a computation graph and allocated scratch buffers on every decode step, which cost CPU time in high-batch serving. Quicksilver encoded GPU dispatches directly. It used static scratch arenas and a command list that it recorded once and replayed.
 
----
+At 2bf2b0f2 the design had two public namespaces. `quicksilver.mlx` copied the `mlx-c` C ABI so that existing engines could swap libraries. `quicksilver.ext` added the features MLX lacks. A hardware abstraction layer (HAL) separated engine code from vendor runtimes. Apple Metal was the only working backend. CUDA, HIP and direct AMD HSA backends were stubs.
 
-## 1. Context: Why Build an MLX Alternative Instead of Patching MLX
+## 1. Why build an MLX alternative
 
-MLX is an array framework built for general machine learning research on Apple Silicon. Its lazy engine records operations into a directed acyclic graph (DAG), sorts nodes, allocates buffers through a dynamic cache, and submits command buffers on demand. That design suits training scripts and prototypes where tensor shapes change often.
+MLX is an array framework for machine learning research on Apple Silicon. Its lazy engine records operations into a directed acyclic graph (DAG), sorts the nodes, allocates buffers from a dynamic cache and submits command buffers on demand. That design suits research code where tensor shapes change often.
 
-Production LLM serving repeats the same fixed layer stack thousands of times per second across steady batch sizes. During our Qwen4-35B-A3B serving work on an 80-core Apple M5 Ultra (512 GB unified memory), custom Metal kernels in our `turbonax` kernel library and `qwen4_hint8` model plugin replaced nearly all decode compute. Even so, MLX graph construction and buffer allocation still added large CPU overhead at batch size 64 (`B=64`).
+LLM serving repeats the same layer stack thousands of times per second at steady batch sizes. We served Qwen4-35B-A3B on an 80-core Apple M5 Ultra with 512 GB of unified memory. Custom Metal kernels from the `turbonax` kernel library and the `qwen4_hint8` model plugin did almost all decode compute. MLX graph construction and buffer allocation still cost large CPU time at batch size 64 (`B=64`).
 
-We built a C++ `PrecompiledGraph` patch in `mlx` and `mlx-c` inside `mlx-serve` (our HTTP LLM server, `ddalcu/mlx-serve` pull request 1785) to bypass MLX graph overhead. That patch reached 5,049 tokens per second (tok/s) on a 64-stream web-app code generation decode workload (`B=64`, speculative draft width `W=5`) and 99.04 percent GPU compute utilization measured with Apple `xctrace`. Maintaining a C++ fork of `mlx` and `mlx-c` creates three ongoing costs:
+We first patched MLX. A C++ `PrecompiledGraph` patch to `mlx` and `mlx-c` inside `mlx-serve` (our HTTP LLM server, pull request 1785 in `ddalcu/mlx-serve`) skipped the graph rebuild. That patch's measured speeds became the targets in [METAL-MIGRATION-HISTORY.md](METAL-MIGRATION-HISTORY.md). Those numbers are local receipts, not in this repository, measured on 2026-12-14 on that M5 Ultra. A private fork of `mlx` and `mlx-c` had three costs:
 
-- Every upstream MLX release forces a rebase of private C++ hooks against `metal-cpp` internals.
-- Downstream deployments must ship a custom `mlx-serve` binary instead of running on stock unpatched `mlx-serve`.
-- MLX still controls weight buffers, command-buffer splitting, and memory caching, which limits control over 1-million-token key-value (KV) pools and non-Apple GPUs.
+- Every MLX release forced a rebase of private C++ hooks against `metal-cpp` internals.
+- Deployments had to ship a custom `mlx-serve` binary instead of stock `mlx-serve`.
+- MLX still controlled weight buffers, command-buffer splits and memory caching. That limited our control of 1-million-token key-value (KV) pools and of non-Apple GPUs.
 
-Quicksilver solves the root cause by providing an `mlx-c` ABI-compatible compute runtime (`quicksilver.mlx` and `libquicksilver.dylib`) plus modern serving extensions (`quicksilver.ext`). Model plugins can swap in Quicksilver inside stock unpatched `mlx-serve` or run completely standalone without `mlx-serve`. We will keep pull request 1785 open until Quicksilver matches or beats its speed and bit-for-bit outputs on M5 Ultra.
+Quicksilver was designed to remove the cause. It gave an `mlx-c`-compatible runtime (`quicksilver.mlx` and `libquicksilver.dylib`) plus serving extensions (`quicksilver.ext`). A model plugin could use Quicksilver inside stock `mlx-serve` or run without `mlx-serve`. The plan was to keep pull request 1785 open until Quicksilver matched its speed and its bit-for-bit outputs. GitHub records that the pull request closed on 2026-12-16 without a merge.
 
----
+## 2. Architecture at 2bf2b0f2
 
-## 2. System Architecture, Drop-In MLX ABI, and Multi-Backend HAL
-
-Quicksilver organizes its stack into four software layers, a pluggable hardware abstraction layer (HAL), and two public API namespaces (`quicksilver.mlx` and `quicksilver.ext`).
+The design had four layers, a pluggable HAL and two public namespaces.
 
 ![Quicksilver four-layer portable GPU architecture](diagrams/01_architecture.png)
 
-### Public API Namespaces: `quicksilver.mlx` and `quicksilver.ext`
+*Diagram 01 (historical, 2026-12-14). It shows the design at 2bf2b0f2. Its counts come from that commit. The diagram says 56 `mlx_*` symbols; the library exported 55.*
 
-Separating compatibility from modern features shrinks downstream model code. Existing Zig or C engines written for `mlx-c` swap to `quicksilver.mlx` (or link `libquicksilver.dylib` built with `-Dexport-mlx-abi=true`) without rewriting model math. Modern LLM serving features that MLX lacks live cleanly under `quicksilver.ext` (`qs_ext_*` in C): static scratch `Arena`, `ReplayGraph`, `Event`, `WrapCache`, multi-backend `BackendKind` selection, and fused ops such as `embedTakeTile` and row-invariant `q4G64Gemm`.
+### Public namespaces
 
-### Layer 1: Multi-Backend Hardware Abstraction Layer (`src/backend/`)
+The split kept compatibility code apart from new features. An engine written for `mlx-c` could switch to `quicksilver.mlx` without new model math. It could also link `libquicksilver.dylib` built with `zig build lib -Dexport-mlx-abi=true`. `quicksilver.ext` (`src/ext/root.zig`) was a Zig namespace. It re-exported `Arena`, `ReplayGraph`, `Event`, `WrapCache`, `BackendKind`, `KernelBundle` and `PipelineCache`. It also re-exported the fused ops in `src/ops.zig`, such as `embedTakeTile` and the row-invariant `q4G64Gemm`. The C library exported a smaller set of `qs_ext_*` functions: backend init and shutdown, the last error, arena handles and graph handles. A C caller could create a graph and count its commands, but could not record or replay it.
 
-This layer runs on the host CPU and maps one portable `VTable` (`src/backend/backend.zig`) onto four GPU targets, covering core device/memory/compute encoding hooks plus optional residency, purge, concurrent-compute, and flat replay-batch hooks.
+### Layer 1: hardware abstraction layer (`src/backend/`)
 
-| Backend | Target Hardware | Native Runtime and Graph Replay | Status |
+This layer ran on the host CPU. One `VTable` (`src/backend/backend.zig`) mapped device, buffer, kernel compile, event and command-encoding calls onto four backends. The `VTable` also had three optional graph hooks (`graphInstantiate`, `graphLaunch`, `graphRelease`). No backend filled them in.
+
+| Backend | Target hardware | Planned native runtime | State at 2bf2b0f2 |
 |---|---|---|---|
-| **Apple Metal** (`metal.zig`, `qs_metal.{h,m}`) | Apple Silicon M1–M5 Ultra (unified memory) | Public `Metal.framework` and `Foundation.framework`; flat CPU replay into 1 `MTLCommandBuffer` | Phase 1 built |
-| **NVIDIA CUDA** (`cuda.zig`) | NVIDIA RTX, Hopper, Blackwell | `libcuda` Driver API, NVRTC (`PTX`), and `CUgraph` (Phase 4 `VTable` hook) | Contract built; live impl Phase 4 |
-| **Direct AMD RDNA 4 HSA-AQL** (`rdna4_hsa.zig`, `quickrdna4`) | AMD RDNA 4 (GFX12: `gfx1200`/`gfx1201`) | `/dev/kfd` or `libhsa-runtime64` AQL packet ring and LLVM `HSACO` binaries (`-mcpu=gfx1201`, Wave32, 64 KiB LDS/CU, RDNA 4 WMMA v2, dynamic VGPR; zero ROCm userspace bloat; Phase 4 `VTable` hook) | Contract built; live impl Phase 4 |
-| **AMD ROCm / HIP** (`hip.zig`, `quickhip`) | Existing ROCm servers (CDNA MI300X and RDNA) | `libamdhip64` Driver API, `hipRTC` (`HSACO`), and `hipGraph_t` (Phase 4 `VTable` hook) | Contract built; live impl Phase 4 |
+| Apple Metal (`metal.zig`, `src/c/qs_metal.{h,m}`) | Apple Silicon with unified memory | Public `Metal.framework`; the CPU replayed a flat command list into one compute encoder | Working |
+| NVIDIA CUDA (`cuda.zig`) | NVIDIA RTX, Hopper, Blackwell | `libcuda` Driver API, NVRTC, `CUgraph` | Stub: every call returned `UnsupportedOperation` |
+| Direct AMD HSA (`rdna_hsa.zig`) | AMD RDNA and CDNA over `/dev/kfd` | AQL packet ring and LLVM `HSACO` binaries, no ROCm user-space stack | Stub |
+| AMD ROCm / HIP (`hip.zig`) | ROCm servers (CDNA MI300X and RDNA) | `libamdhip64`, hipRTC, `hipGraph_t` | Stub |
 
-RDNA 4 (GFX12: `gfx1200`/`gfx1201`) is AMD's Wave32 GPU architecture with RDNA 4 WMMA v2 (FP8/BF16/FP16/INT8), 64 KiB LDS/CU, and dynamic VGPR allocation, while ROCm/HIP is AMD's general userspace stack. Supporting `rdna4_hsa` (`quickrdna4`) alongside `hip` lets Quicksilver drive RDNA 4 AQL queues directly without heavy ROCm dependencies while preserving `hip` for CDNA and older RDNA ROCm servers.
+The direct HSA backend was for AMD GPUs without the ROCm user-space stack. The HIP backend kept existing ROCm servers in scope.
 
-### Layer 2: Core Zig Runtime (`src/types.zig`, `src/device.zig`, `src/buffer.zig`, `src/arena.zig`, `src/encoder.zig`)
+### Layer 2: core runtime (`src/types.zig`, `src/device.zig`, `src/buffer.zig`, `src/arena.zig`, `src/encoder.zig`)
 
-This layer runs on the host CPU and handles tensors, memory domains, and command encoding with zero heap allocation during steady-state decode.
+This layer ran on the host CPU. It did not allocate heap memory during steady-state decode.
 
-- `Tensor` is a value view with a backend buffer handle, byte offset, optional host pointer, scalar `DType`, and up to 8 dimensions. It also carries an optional inline pointer for read-only metadata up to 4,096 bytes. View ops (`reshape`, `sliceDim0`) copy zero bytes.
-- `Buffer` manages GPU memory across three domains (`unified_shared`, `device_local`, `host_pinned`). On unified memory (Apple Silicon and AMD Strix Halo), `copyFromHost` and `copyToHost` run direct `memcpy`. On discrete VRAM (NVIDIA and AMD CDNA), they invoke stream DMA copies.
-- `Arena` owns one pre-allocated GPU `Buffer` and serves 256-byte-aligned scratch tensors via a bump pointer (`allocTensor`, `mark`, `restore`, `reset`).
-- `WrapCache` wraps external unified-memory allocations (memory-mapped weight files or MLX arrays) into 16 KB page-aligned handles on unified-memory GPUs. Discrete-VRAM backends allocate `device_local` `Buffer` objects and transfer weights via `copyFromHost`.
-- `Encoder` binds arguments and dispatches kernels. It returns checked Zig errors when a slot reaches Metal's 31-buffer limit, when `setBytes` is 0 or over 4,096 bytes, or when a grid or threadgroup size is invalid.
+- `Tensor` was a view: a buffer handle, a byte offset, an optional host pointer, a `DType` and up to 8 dimensions. Views such as `reshape` copied no bytes.
+- `Buffer` had three memory domains: `unified_shared`, `device_local` and `host_pinned`. On unified memory, `copyFromHost` and `copyToHost` were plain `memcpy` calls. Discrete GPUs would use stream copies.
+- `Arena` owned one GPU buffer and gave out 256-byte-aligned scratch tensors from a bump pointer (`allocTensor`, `mark`, `restore`, `reset`).
+- `WrapCache` wrapped external unified-memory allocations, such as memory-mapped weight files or MLX arrays, as 16 KB page-aligned GPU buffers. The design said discrete GPUs would copy weights into `device_local` buffers. No weight loader existed at that commit.
+- `Encoder` bound arguments and dispatched kernels. It returned a Zig error for a buffer slot index of 31 or higher, because Metal allows 31 slots. It also returned an error when inline bytes were 0 or more than 4,096, or when a grid dimension was 0.
 
-### Layer 3: Kernel Compilation and Graph Replay (`src/device.zig`, `src/custom_kernel.zig`, `src/replay.zig`)
+### Layer 3: kernel compile and replay (`src/device.zig`, `src/custom_kernel.zig`, `src/replay.zig`)
 
-This layer runs on the host CPU to compile multi-target kernels and replay recorded command lists.
+This layer ran on the host CPU.
 
-- `PipelineCache` (`src/device.zig`) compiles `KernelBundle` sources (`.msl`, `.cuda_c`, `.hip_c`, or `.hsaco`) inside a thread-safe Wyhash map. On macOS, `qs_metal.m` picks Metal 4.1 on macOS 27+, Metal 4.0 on macOS 26+, Metal 3.2 on macOS 15, and Metal 3.1 otherwise.
-- `custom_kernel` (`src/custom_kernel.zig`) generates MLX-compatible Metal Shading Language (MSL) wrappers (`bfloat16_t`, `float16_t`, `Limits<T>`, `elem_to_loc`, identifier-bounded shape/stride params, and 20 Metal attributes). It also handles MLX's `set_init_value` pre-fill via `dispatchWithInit` so `turbonax` and `qwen4_hint8` kernel bodies run without MSL rewrites.
-- `ReplayGraph` (`src/replay.zig`) stores a flat array of `DispatchCmd` records with static buffer slots, inline constants, shared memory sizes, and patchable I/O slot IDs. Under the `live XOR recording` encoder invariant, calling `try rec_enc.attachRecorder(&graph)` on a record-only encoder (`raw == null`) captures dispatches without executing on live buffers, and `graph.replay()` encodes execution steps with zero allocations.
+- `PipelineCache` compiled `KernelBundle` sources into a thread-safe map. The map key was a Wyhash of the backend, kernel language, source, function name and math mode. On macOS, `qs_metal.m` picked Metal 4.1 on macOS 27, Metal 4.0 on macOS 26, Metal 3.2 on macOS 15 and Metal 3.1 otherwise.
+- `custom_kernel` wrapped kernel bodies in MLX-compatible Metal Shading Language (MSL) headers. `dispatchWithInit` copied the MLX `set_init_value` pre-fill. Kernel bodies from `turbonax` and `qwen4_hint8` could run without changes.
+- `ReplayGraph` stored a flat array of `DispatchCmd` records: pipeline, buffer slots, inline constants, shared memory sizes and patchable input and output slots. `enc.attachRecorder(&graph)` recorded each dispatch while the encoder also ran it. `graph.replay()` later encoded the same list with no heap allocation.
 
-- `quicksilver.ext.llm` (`src/ext/llm.zig`, `packages/groups/llm/`), `KvPool` (`src/ext/kv_pool.zig`), and `DoubleBufferedScheduler` (`src/ext/scheduler.zig`) add 8 LLM-specific fused GPU kernels and managers: fused residual-add RMSNorm, fused SwiGLU/GeGLU, fused QK-RMSNorm + RoPE + in-place Paged KV append, deterministic Paged GQA FlashAttention (causal, sliding window, softcap), deterministic Softmax/Sigmoid MoE Top-K router, parallel lowest-index greedy argmax, GDN/DeltaNet recurrent step, paged KV block allocator, and ping-pong async round overlap.
+### Layer 4: GPU kernels (`src/metal/qs_ops.metal`, `src/ops.zig`)
 
-### Layer 4: Deterministic Compute Primitives (`src/metal/qs_ops.metal`, `packages/groups/llm/`, `src/ops.zig`, `src/ext/llm.zig`)
+This layer ran on the GPU. `src/metal/qs_ops.metal` held 22 kernels, and `src/ops.zig` had 18 typed Zig wrappers. They covered embedding gather with row tiling, RMSNorm, BF16 matrix multiply (GEMM), and a row-invariant 4-bit GEMM with group size 64 (Q4-G64). They also covered strided slice copy, two-input concat, elementwise ops, fills, casts, sigmoid, tiling, strided copy, and causal or full grouped-query attention (GQA). These kernels were written to replace the stock MLX ops that the plugin still called in decode (see "Stock MLX ops left in decode" below).
 
-This layer runs on the GPU. `src/metal/qs_ops.metal` defines 22 deterministic kernels across 8 op groups, exposed through 18 typed Zig wrappers in `src/ops.zig`. The set covers embedding gather with stream replication, root-mean-square normalization (`RMSNorm`), BF16 general matrix multiplication (`GEMM`), and row-invariant 4-bit quantized GEMM (`Q4-G64`, group size 64). It also provides strided 3D slice copy, two-input axis concatenation, elementwise ops, casts, sigmoid, tiling, strided copy, buffer fills, and causal or full Grouped Query Attention (GQA) scaled dot-product attention (`SDPA`).
+## 3. Design rules
 
----
+Six rules shaped the design.
 
-## 3. Core Design Reasoning
+1. Direct encoding plus `ReplayGraph` removed the per-step graph build. On Metal, `ReplayGraph` looped over its command list on the CPU and encoded into the caller's encoder. Through the graph hooks, the plan mapped the same list to `CUgraph` on CUDA and `hipGraph_t` on HIP. On direct HSA it would use a pre-built AQL ring.
+2. Static scratch arenas removed per-step allocation. Layer activations lived in an `Arena`, so every layer reused the same GPU pages without allocator locks.
+3. Writable wraps and read-only inline data took separate paths. `wrapTensor` always gave a writable `MTLBuffer`. `wrapReadOnlyInline` bound read-only metadata of 1 to 4,096 bytes through `setBytes`, which avoided faults on guard pages next to small heap allocations.
+4. Deterministic math prevented decode drift. The reductions in `qs_ops.metal` used FP32 accumulation, a fixed loop order and no floating-point atomics. GEMM kernels reduced with `simd_shuffle_xor`, and RMSNorm and attention used `simd_sum`. `qs_q4_g64_gemm_bf16` gave the same row result at every batch size.
+5. GPU timeline events allowed step-by-step adoption. Stock `mlx-serve` gave plugins an `MTLSharedEvent` through `HostGpu.event_metal`. `Event.fromExternal` wrapped that handle, so MLX and Quicksilver work could wait on each other on the GPU without a CPU stall.
+6. Kernels read hardware facts from `DeviceInfo`. `DeviceInfo` reported `warp_size` (32 on Metal, CUDA and RDNA; 64 on CDNA), `has_unified_memory` and `matrix_accel`. `matrix_accel` was one of `none`, `apple_simdgroup`, `apple_nax`, `nvidia_wmma`, `amd_wmma` or `amd_mfma`.
 
-Six engineering rules make Quicksilver suitable as a portable LLM inference runtime across Apple, NVIDIA, and AMD GPUs.
+## 4. Decode flow
 
-1. Direct encoding plus `ReplayGraph` removes runtime DAG overhead. Today, `ReplayGraph` loops over a flat command slice on the CPU into one `MTLCommandBuffer` on Metal. In Phase 4, the optional `VTable` graph hooks map that same recorded list to `CUgraph` on CUDA, `hipGraph_t` on HIP, and a pre-baked AQL ring on RDNA 4 HSA.
-2. Static scratch arenas eliminate per-step allocator churn. Placing transient layer activations in `Arena` reuses the same physical GPU pages across every transformer layer with zero allocator locks.
-3. Separate writable wrap and read-only inline paths prevent silent faults. On Apple Silicon, `wrapTensor` always produces a writable `MTLBuffer`, while `wrapReadOnlyInline` binds immutable 1 to 4,096 byte metadata through `setBytes` to avoid guard-page faults.
-4. Deterministic math prevents decode drift. Every reduction kernel in `qs_ops.metal` accumulates in FP32 with fixed loop order and zero floating-point atomics. GEMM kernels reduce with `simd_shuffle_xor` butterfly trees, `RMSNorm` and `SDPA` use `simd_sum`, and `qs_q4_g64_gemm_bf16` is strictly row-invariant across batch sizes.
-5. Hardware timeline events allow zero-stall incremental adoption. Stock unpatched `mlx-serve` provides `HostGpu.event_metal(ctx, start, &ev)` (returning an `id<MTLSharedEvent>` in `Event.object`) alongside `HostGpu.wait` and `HostGpu.signal`. Quicksilver bridges that handle via `Event.fromExternal` so MLX and Quicksilver synchronize on the GPU timeline without stalling the CPU. On stream 0, `ActiveStream` owns the single open command buffer and epoch timeline: holding a `NativeDirectSession` or `NativeGraph` replay holds stream 0 exclusively (with no timeout), so a session holder must not wait for another thread's `mlx_*` call while holding the stream; failed or aborted epochs are recorded per stream: `mlx_array_eval`, scalar item reads, and `mlx_array_data_*` stay refused (`non-zero` / `NULL`) for every subsequent read of arrays written in that epoch, and `mlx_synchronize` returns non-zero the first time it covers that epoch.
-6. Kernels query hardware capabilities from `DeviceInfo` instead of hardcoding them. `DeviceInfo` reports `warp_size` (32 on Metal, CUDA, and RDNA 4; 64 on CDNA), `has_unified_memory`, and `matrix_accel` (`apple_nax`, `nvidia_wmma`, `amd_rdna4_wmma`, `amd_mfma`).
-
----
-
-## 4. Step-by-Step Decode Flow
-
-The diagram and numbered steps below use matching step numbers to trace one decode round on Quicksilver.
+The steps below trace one decode round. The diagram uses the same step numbers.
 
 ![Quicksilver step-by-step decode execution and ReplayGraph flow](diagrams/02_execution_flow.png)
 
-1. The engine binds inputs on the CPU. Persistent weights and KV pools stay resident in `Buffer` objects or cached `WrapCache` entries, while small read-only step inputs (1 to 4,096 bytes) bind inline via `wrapReadOnlyInline`.
-2. The engine opens one command buffer with `ctx.beginCommandBuffer(true)`. If prior MLX or prefill work is still running, `cb.waitSharedEvent(ev, v)` orders the GPU queues without blocking the CPU. The engine then opens one compute encoder with `cb.beginCompute()`.
-3. On the first step for a `(batch_size, query_len, context_bucket)` shape, the engine creates a record-only `Encoder` (`raw = null`), attaches `rec_enc.attachRecorder(&graph)`, and runs the layer loop once against static `Arena` scratch offsets (compiles missing shaders into `PipelineCache` and appends each `DispatchCmd` to `graph` without encoding onto a live Metal command encoder), then replays `graph` onto the live `enc` to execute step 1 on the GPU.
-4. On repeat steps for the same shape, the engine skips both the layer loop and `Arena` bump allocation. It calls `graph.replay(&enc, patch_tensors)` to patch dynamic I/O slots and encode every kernel directly onto the reused `Arena` offsets.
-5. The engine closes the encoder with `enc.end()`, optionally encodes `cb.signalSharedEvent(ev, v + 1)`, and submits work via `cb.commitAsync()` (pipelined overlap) or `cb.commitAndWait()` (synchronous finish).
-6. On unified memory, the host reads token IDs or logits directly via `tensor.hostSlice(...)`, or returns a zero-copy array to stock `mlx-serve` via `mlx_array_new_data_managed_payload`. On discrete GPUs, the host calls `Buffer.copyToHost`. The engine calls `arena.reset()` when switching to a different shape so that new shapes reuse the scratch buffer from offset 0.
+*Diagram 02 (historical, 2026-12-14). This PNG shows the 2bf2b0f2 design. Commit 5b6ec437 later edited `02_execution_flow.svg` to show the record-only capture in step 3, but did not render a new PNG. The SVG source therefore shows the later step 3. In the PNG, step 6 says `arena.reset()` runs every round; the design reset only on a shape change (step 6 below). "GPU test queued" was the state on 2026-12-14.*
 
----
+1. The engine bound inputs on the CPU. Weights and KV pools stayed in `Buffer` objects or `WrapCache` entries. Small read-only inputs of 1 to 4,096 bytes bound inline through `wrapReadOnlyInline`.
+2. The engine opened one command buffer with `ctx.beginCommandBuffer(true)`. If earlier MLX work was still running, `cb.waitSharedEvent(ev, v)` ordered the GPU work without a CPU wait. The engine then opened one compute encoder with `cb.beginCompute()`.
+3. On the first step for a `(batch_size, query_len, context_bucket)` shape, the engine called `enc.attachRecorder(&graph)`. It then ran the layer loop once against fixed `Arena` offsets. Each dispatch compiled any missing shader into `PipelineCache`, encoded onto `enc` and appended its `DispatchCmd` to `graph`. Commit 5b6ec437 later replaced this record-while-encoding step with a record-only encoder.
+4. On later steps with the same shape, the engine skipped the layer loop and the `Arena` allocations. `graph.replay(&enc, patch_tensors)` patched the input and output slots and encoded every kernel onto the same `Arena` offsets.
+5. The engine closed the encoder with `enc.end()`. It could encode `cb.signalSharedEvent(ev, v + 1)`. It submitted with `cb.commitAsync()` for overlap or `cb.commitAndWait()` to wait.
+6. On unified memory, the host read token IDs or logits through `tensor.hostSlice(...)`. A plugin in stock `mlx-serve` returned a zero-copy array through `mlx_array_new_data_managed_payload`. Discrete GPUs would use `Buffer.copyToHost`. The engine called `arena.reset()` only when it switched to a shape with a different scratch layout.
 
-## 5. Hardware and Software Requirements
+At 2bf2b0f2, `arena.reset()` only set the bump offset to 0. It did not wait for GPU work that still used the arena. [METAL-DESIGN.md](METAL-DESIGN.md) owns the current reuse rule.
 
-The shipping Metal backend targets Apple Silicon Macs with unified memory. Intel Macs do not qualify because they lack unified Apple GPUs and Apple matrix units.
+## 5. The plan at 2bf2b0f2
 
-| Requirement | Apple Metal Baseline | Apple Metal NAX Tier (Primary) | Planned CUDA / AMD Tier |
-|---|---|---|---|
-| **Hardware** | Apple M1 (Apple7), M2 (Apple8), M3/M4 (Apple9) | Apple M5, M5 Max, M5 Ultra (Apple10, GPU gen >= 17) | NVIDIA RTX/Hopper/Blackwell; AMD RDNA 4 (GFX12) or CDNA (HIP) |
-| **OS / Driver** | macOS 15+ (Metal 3.2); macOS 26+ (Metal 4.0 MPP simdgroup on Apple9) | macOS 26.2+ (Metal 4.0/4.1 hardware NAX) | Linux/Windows `libcuda`; Linux `/dev/kfd` HSA (RDNA 4) or ROCm |
-| **Matrix Ops** | `simdgroup_matrix` (and MPP simdgroup on Apple9) | `MetalPerformancePrimitives` hardware NAX `matmul2d` | Tensor Cores (`WMMA`/`WGMMA`); RDNA 4 `WMMA v2` / CDNA `MFMA` |
-| **Toolchain** | Zig 0.17.1 + public `Metal` and `Foundation` | Zig 0.17.1 + macOS 26 SDK | Zig 0.17.1 + NVRTC / LLVM AMDGPU (`HSACO`) |
+The design targeted Apple Silicon Macs with unified memory and Zig 0.17.1. Intel Macs did not qualify, because they have no unified Apple GPU. The Neural Accelerator (NAX) path targeted Apple M5 GPUs. CUDA and AMD hardware were later targets.
 
----
+The plan had four phases:
 
-## 6. Current Status and Target Baselines
+1. Phase 1: the core runtime, the HAL, the `mlx-c`-compatible layer and the base kernels.
+2. Phase 2: move the DFlash2 speculative drafter onto Quicksilver.
+3. Phase 3: move the Qwen4 trunk decode onto Quicksilver inside stock `mlx-serve`.
+4. Phase 4: prefill, C, Swift and Python bindings, and working CUDA, direct HSA and HIP backends.
 
-Quicksilver Phase 1 is written and statically audited (`0` `zig_shadow.py` lint hits), and its live Apple M5 Ultra GPU verification is queued. Target speeds below match or beat our 2026-12-14 Qwen4-35B-A3B baselines measured on an 80-core Apple M5 Ultra (512 GB) against the `oMLX 0.8.5 · oQ4e-mtp` control engine.
+[METAL-EPIC.md](METAL-EPIC.md) and [ENGINE-WORKFLOWS.md](ENGINE-WORKFLOWS.md) own the roadmap now.
 
-| Comparable Workload | Control (`oMLX 0.8.5 · oQ4e-mtp`) | Current Patched Target (`PR 1785`) | Quicksilver Target (Stock `mlx-serve`) | Quicksilver Measured |
-|---|---|---|---|---|
-| **B=64 Web-App Code Decode (`W=5`)** | Not measured | 5,049 tok/s (`qwen4_hint4l.env`) | >= 5,049 tok/s (Phase 3) | Not measured |
-| **B=1 16K Decode (Greedy)** | 245.1 tok/s | 278.2 tok/s | >= 278.2 tok/s (Phase 3) | Not measured |
-| **16K Prefill (Greedy)** | 9,199 tok/s | 20,409 tok/s | >= 20,409 tok/s (Phase 4) | Not measured |
-| **Bit-for-Bit Repeat Gate** | Not applicable | `identical=yes` (257t & 8,192t) | 0-ULP vs `PR 1785` & `identical=yes` | Not measured |
+## Engineering details
 
----
+<details>
+<summary>Stock MLX ops left in decode (Qwen4-35B-A3B, 2026-12-14)</summary>
 
-## 7. Roadmap, Main Gaps, and Remedies
+We audited the `qwen4_hint8` plugin and the `turbonax` library. Both are outside this repository. Their custom Metal kernels already ran almost all decode compute. A few stock MLX ops were left:
 
-Six gaps separate today's Phase 1 runtime from production serving across Apple, NVIDIA, and AMD GPUs. Quicksilver ships in four phases. Phase 1 delivers the core runtime, HAL, drop-in MLX-ABI layer, 22 base kernels, and 8 LLM-specific fused primitives. Phase 2 bridges the DFlash2 speculative drafter. Phase 3 moves 40-layer Qwen4 trunk decode onto Quicksilver inside stock `mlx-serve`. Phase 4 adds prefill, C/Swift/Python bindings, and live CUDA, Direct RDNA 4 (GFX12) HSA-AQL, and HIP backends.
+- The DFlash2 drafter still called embedding gather, RMSNorm, BF16 matrix multiply, Q4-G64 quantized matrix multiply and one 3D strided slice copy.
+- Batched trunk decode (`B=2` to `B=64`) still called `mlx_take_axis` and `mlx_tile` once each. One `qs_embed_take_bf16` dispatch (`ops.embedTakeTile`) was written to replace both.
+- Single-stream trunk decode (`B=1`) also called a two-input concat and a dense attention fallback for contexts under 2,048 tokens.
 
-| Gap | Impact | Concrete Remedy |
+[QWEN4-PORT.md](QWEN4-PORT.md) owns the current port.
+
+</details>
+
+<details>
+<summary>Metal shim rules at 2bf2b0f2 (`src/c/qs_metal.h`, `src/c/qs_metal.m`)</summary>
+
+1. C functions that create objects, release objects or touch command buffers wrapped their bodies in `@autoreleasepool`, so that worker threads did not leak Metal objects. Getters and hot encoder calls did not, to avoid a cost per dispatch. Later change: some of these functions skip the pool when `QS_EAGER_V2=1` (see [ENVIRONMENT.md](ENVIRONMENT.md) and the comments in `src/c/qs_metal.m`).
+2. Every C shim function had hidden visibility (`QS_HIDDEN`), so that a plugin library could not collide with the host binary. There were 34 such functions at 2bf2b0f2.
+3. Quicksilver created a GPU device only when a caller created a `Device` or `Context`. Unit tests therefore ran without a GPU.
+4. `qs_metal.m` set `supports_nax` when the Metal language version was 4.0 or later (macOS 26) and the device supported `MTLGPUFamilyApple9`. Later change: NAX now needs macOS 26.2 and a GPU architecture generation of 17 or higher. The generation must be 18 or higher when the architecture name ends in `p`, the suffix for phone GPUs. `packages/quickdevice/src/capability.zig` owns that rule.
+
+</details>
+
+<details>
+<summary>What changed after 2bf2b0f2</summary>
+
+These changes make parts of this page out of date. Each row names the page or file that owns the topic now.
+
+| Topic at 2bf2b0f2 | Change | Owner now |
 |---|---|---|
-| **Remote M5 Ultra GPU test not yet run** | Phase 1 Metal, NAX, and `quicksilver.mlx` tests are only statically audited so far. | Execute the queued M5 Ultra `zig build test`, `zig build lib -Dexport-mlx-abi=true`, and `zig build gpu-test` suite (Issue 2). |
-| **No on-disk `MTLBinaryArchive` PSO cache** | Cold server restarts recompile MSL shaders, raising first-request time to first token (TTFT). | Add `MTLBinaryArchive` disk caching in `qs_metal.m` keyed by device, OS build, and source hash (Issue 3). |
-| **No high-M tiled NAX BF16 or Q4-G64 GEMM** | Current GEMM kernels use 1 row per threadgroup, underutilizing NAX units at `M = 64..4096`. | Add Metal 4.0 NAX `matmul2d` tiled BF16 and Q4-G64 kernels for `M > 16` in `qs_ops.metal` (Issue 3). |
-| **Plugin session bridge not yet GPU-verified** | `quicksilver_bridge.zig` is written and lint-clean on `feat/quicksilver-metal`, but needs live M5 Ultra parity testing. | Run DFlash2 (Phase 2) and 40-layer trunk decode (Phase 3) 0-ULP parity and live throughput tests on stock `mlx-serve` (Issues 4 and 5). |
-| **CUDA, Direct RDNA 4 HSA-AQL, and HIP backends are stubs** | Only Apple Metal executes live GPU kernels today. | Implement `cuda.zig`, `rdna4_hsa.zig`, and `hip.zig` (including `VTable` native graph hooks) on target Linux GPUs (Issue 11). |
-| **Complete C/Swift/Python bindings pending** | `libquicksilver.dylib` exports 11 `qs_ext_*` and 55 `mlx_*` C symbols, but lacks Swift and Python packages. | Finish `include/quicksilver_ext.h` coverage and add thin Swift and Python zero-copy wrappers (Issue 9). |
-
----
-
-## Engineering Details (Collapsible Reference)
-
-<details>
-<summary>1. Extended M5 Ultra Baseline Table and Run Log IDs</summary>
-
-Additional 2026-12-14 baselines measured on an 80-core Apple M5 Ultra (512 GB):
-
-| Comparable Workload | Control (`oMLX 0.8.5 · oQ4e-mtp`) | Current Patched Target (`PR 1785`) | Quicksilver Target | Source Run IDs |
-|---|---|---|---|---|
-| **B=64 Web-App Code Decode (pub sweep)** | Pending (`000000883`) | 4,969.8 tok/s | >= 4,969.8 tok/s | `000000875` |
-| **B=64 Hard TUI Decode** | Pending (`000000883`) | 3,140 tok/s (`qwen4_hint4l.env`); 3,054.5 tok/s (`875`) | >= 3,140 tok/s | `000000875` |
-| **B=1 Short-Context Web Decode** | 354.0 tok/s | 427 tok/s (`qwen4_hint4l.env`) | >= 427 tok/s | `000000877` |
-| **1M (`1,032,192`) Prefill (Greedy)** | 5,734 tok/s | 12,764 tok/s | >= 12,764 tok/s | `000000874`, `000000882` |
-| **1M (`1,032,192`) Decode (Greedy)** | 83.8 tok/s | 223.9 tok/s | >= 223.9 tok/s | `000000874`, `000000882` |
-| **GPU Compute Util (`B=64`)** | Not measured | 99.04% (`xctrace`) | >= 99.0% | `qwen4_hint4l.env` |
-
-</details>
-
-<details>
-<summary>2. Exact Stock-MLX Op Elimination Inventory (Qwen4-35B-A3B)</summary>
-
-Auditing `qwen4_hint8` (`opt-wave23-stacked`) and `turbonax` (`opt-gdn-inplace`) identified every remaining stock MLX compute op in decode:
-
-- DFlash2 drafter (`B=1` and `B=2..64`, 5 layers): 5 stock MLX compute ops remain (`mlx_take_axis`, `mlx_fast_rms_norm`, `mlx_matmul` BF16 for conv and selector projections, `mlx_quantized_matmul` Q4-G64, and one 3D strided slice copy). All 9 custom `msv_q4dflash2_*` and TurboNAX stages (`dyn_conv_v2`, `dyn_conv_finish_rmsnorm_v2`, `qkv_norm_rope`, `attn_pool`, `swiglu`, Q2+HINT8 LM head, `greedy_select_fork_batch`, `gather_taps5`, `ring_write_batch`) already run as custom Metal kernels.
-- Batched 40-layer trunk decode (`B=2..64` with `MLX_SERVE_QWEN4_GROUP_KV_POOL=1`, `MLX_SERVE_QWEN4_BPG_INPLACE_GDN=1`, `TNX_GDN_EPI11_INPLACE=1`, `MLX_SERVE_QWEN4_QSA_SCORE_POOLED=1`, `MLX_SERVE_QWEN4_PLE_GPU_GATHER=1`, `MLX_SERVE_QWEN4_MOE_H4L_REGDIRECT=1`, and `MLX_SERVE_QWEN4_HC_SMALLM_NAX=1`): only 2 stock MLX compute ops remain across all 40 layers (`mlx_take_axis` plus `mlx_tile` at Segment 0), which fuse into 1 `qs_embed_take_bf16` (`tile_copies=4`, `ops.embedTakeTile`) dispatch. All Hyper-Connection (HC), Per-Layer Embedding (PLE), Gated DeltaNet (GDN), MoE, Query-Sparse Attention (QSA), and LM head ops are already custom Metal.
-- Solo 40-layer trunk decode (`B=1`): 3 stock MLX compute ops remain: Segment 0 `embedTakeTile`, PLE `conv_cat` (`qs_concat2_bf16`), and short-context `< 2048` dense QSA fallback (`qs_dense_sdpa_mlx_bf16`).
-
-</details>
-
-<details>
-<summary>3. Complete Phase 1 Source File Map and Metal Shim Rules</summary>
-
-Apple Metal shim safety rules (`src/c/qs_metal.h`, `src/c/qs_metal.m`):
-1. Object-creating, object-releasing, and command-buffer C functions wrap their bodies in `@autoreleasepool` so background threads do not leak Metal objects. Lightweight getters and hot encoder calls omit it to avoid per-dispatch cost.
-2. All 34 C shim functions carry hidden visibility (`QS_HIDDEN`) so plugin dynamic libraries never collide with the host binary.
-3. Quicksilver initializes a GPU device only when callers create a `Device` or `Context`, so headless unit tests pass without a GPU.
-4. `qs_metal.m` enables `supports_nax` on macOS 26+ devices supporting `MTLGPUFamilyApple9` (covering Apple9 MPP simdgroup execution and Apple10 hardware NAX).
-
-| File | Responsibility |
-|---|---|
-| `build.zig`, `build.zig.zon` | Zig 0.17.1 package exporting `quicksilver`, `test`, `gpu-test`, and `lib` (`-Dexport-mlx-abi=true`). Links `Metal` and `Foundation` on macOS only. |
-| `src/root.zig` | Public library root re-exporting `ext`, `mlx`, `backend`, and `Context`. |
-| `src/ext/root.zig` | Public `quicksilver.ext` namespace exposing modern LLM serving extensions beyond MLX. |
-| `src/mlx_compat/mlx.zig`, `c_abi.zig`, `include/quicksilver_ext.h` | Drop-in `mlx-c` ABI layer (56 `callconv(.c)` `mlx_*` functions) and exportable `qs_ext_*` C ABI. |
-| `src/backend/backend.zig`, `metal.zig`, `cuda.zig`, `hip.zig`, `rdna4_hsa.zig` | Multi-backend `VTable` (including optional native graph hooks), macOS-gated Metal implementation, and CUDA / HIP / Direct RDNA 4 (GFX12) HSA-AQL contracts. |
-| `src/c/qs_metal.h`, `src/c/qs_metal.m` | 34 hidden-visibility Obj-C ARC functions over public `<Metal/Metal.h>`. |
-| `src/metal/qs_prelude.h`, `src/metal/qs_ops.metal` | MLX-compatible MSL prelude and 22 deterministic GPU kernels across 8 op groups (`embed_take`, `rms_norm`, `bf16_gemm`, `q4_g64_gemm`, `strided_slice`, `concat2`, `elemwise/fill/cast/sigmoid/tile/copy_strided`, `dense_sdpa`). |
-| `src/types.zig` | Scalar `DType` (packed formats travel as raw `uint32`/`uint8`/`int8` buffers), `Tensor` (`patch_id`, `patch_rel_offset`), and IEEE-754 round-to-nearest-even conversion between float32 and bfloat16. |
-| `src/device.zig`, `src/buffer.zig`, `src/arena.zig`, `src/encoder.zig` | `Device`, `Stream`, `Event`, `PipelineCache` (length-prefixed Wyhash), `Buffer` (`copyFromHost`/`copyToHost`), `WrapCache` (`wrapTensor`, `wrapReadOnlyInline`, draining `invalidateRange`), `Arena`, and `Encoder` (with `attachRecorder`). |
-| `src/custom_kernel.zig`, `src/ops.zig`, `src/replay.zig` | MLX-compatible MSL wrapper (`dispatchWithInit`), 18 typed `ops` wrappers over `KernelBundle`, and zero-allocation `ReplayGraph`. |
-| `src/tests.zig`, `src/gpu_tests.zig`, `src/gpu_tests/*.zig` | Headless CPU unit suite and live Apple Silicon Metal + NAX + `quicksilver.mlx` parity suite. New GPU tests go in the matching `src/gpu_tests/<area>.zig` file. |
-
-</details>
-
-<details>
-<summary>4. Smaller Gaps and Target LLM Architecture Coverage</summary>
-
-- Supported architectures (Phase 4 target): Dense and GQA Transformers (Llama, Qwen, Gemma, Mistral), Mixture-of-Experts (Qwen4, DeepSeek, Mixtral), Hybrid Linear Attention / State Space Models (GDN, Mamba, KDA), and Speculative Decoding (DFlash2, Multi-Token Prediction / MTP, Eagle) with Rotary Position Embedding (RoPE) and SwiGLU activations.
-- FP16 and INT8 kernel variants in `qs_ops.metal`: add `half` instantiations alongside `bfloat16_t` (Issue 8).
-- Per-dispatch GPU profiling: add optional `MTLCounterSampleBuffer` timestamp capture (Issue 10).
-- `PipelineCache` memory cap: add an LRU eviction bound and `clear()` hook on model unload (Issue 10).
-- Zero-copy `safetensors` loader: add `src/weights.zig` to map 16 KB page-aligned weight files straight into `WrapCache` (Issue 7).
+| `src/metal/qs_ops.metal` and its 22 kernels | Commit 04748813 moved the kernels into kernel groups and deleted the file | [KERNEL-GROUPS.md](KERNEL-GROUPS.md) |
+| `VTable` graph hooks | Commit 71214e71 removed them | [ARCHITECTURE.md](ARCHITECTURE.md), `src/backend/backend.zig` |
+| `rdna_hsa.zig` | Commit 66cfb12e renamed it `rdna4_hsa.zig` for RDNA 4 | [RDNA-COMPAT-EPIC.md](RDNA-COMPAT-EPIC.md) |
+| hipRTC in the HIP plan | `src/backend/hip.zig` now refuses run-time source compile | [HIP-COMPAT-EPIC.md](HIP-COMPAT-EPIC.md) |
+| CUDA stub | Later commits added part of the CUDA backend | [CUDA-BACKEND-EPIC.md](CUDA-BACKEND-EPIC.md) |
+| Record while encoding (decode step 3) | Commit 5b6ec437 changed capture to a record-only encoder | [METAL-DESIGN.md](METAL-DESIGN.md) |
+| The `mlx_*` export set | The set grew | `src/mlx_compat/exports.zig`, the two local exports in `src/mlx_compat/c_abi.zig`, `scripts/check-mlx-abi.sh` |
+| Swift and Python bindings | Added in `bindings/swift/` and `bindings/python/` | [ARCHITECTURE.md](ARCHITECTURE.md) |
 
 </details>
 
@@ -217,29 +176,20 @@ Apple Metal shim safety rules (`src/c/qs_metal.h`, `src/c/qs_metal.m`):
 
 ## Terms
 
-| Term | Plain Definition |
+| Term | Meaning |
 |---|---|
-| **AQL Packet** | Hardware dispatch packet queued directly to an AMD GPU ring buffer via `/dev/kfd` HSA without ROCm/HIP overhead. |
-| **Arena** | One pre-allocated GPU memory block handed out sequentially via a bump pointer and reset between steps. |
-| **DAG** | Directed Acyclic Graph of pending tensor operations built by lazy frameworks like MLX before GPU execution. |
-| **DFlash2** | Five-layer speculative drafter model that proposes candidate token trees for Qwen4 verification. |
-| **GDN** | Gated DeltaNet linear-attention recurrent layer used in 30 of Qwen4-35B-A3B's 40 layers. |
-| **HSACO** | AMD GPU compiled ELF code object generated by LLVM for RDNA or CDNA execution. |
-| **HINT4L / HINT8** | Hadamard-rotated 4-bit and 8-bit quantized weight formats accelerated by `turbonax`. |
-| **MSL** | Apple's C++-based Metal Shading Language compiled to GPU binaries by Metal. |
-| **NAX** | Neural Accelerator matrix units on Apple M5 (Apple10) GPUs accessed via Metal 4.0 `MetalPerformancePrimitives`. |
-| **PSO** | Compiled GPU compute pipeline binary (`MTLComputePipelineState` on Metal, `CUfunction` on CUDA). |
-| **QSA** | Query-Sparse Attention layer used in 10 of Qwen4-35B-A3B's 40 layers. |
-| **`ReplayGraph`** | Flat recorded list of GPU dispatches and patchable I/O slots that replays with zero heap allocations. |
-| **0-ULP** | Zero Units in the Last Place: bit-for-bit identical floating-point output across implementations or repeated runs. |
-
----
+| AQL packet | A dispatch packet that the host writes to an AMD GPU queue through HSA. |
+| Arena | One GPU memory block that gives out scratch space from a bump pointer. |
+| DAG | Directed acyclic graph of pending tensor operations in a lazy framework such as MLX. |
+| DFlash2 | The speculative drafter model that proposes candidate tokens for Qwen4 to verify. |
+| HSACO | An AMD GPU code object that LLVM builds for RDNA or CDNA. |
+| MSL | Metal Shading Language, Apple's C++-based GPU language. |
+| NAX | The Neural Accelerator matrix units in Apple M5 GPUs, used through Metal 4 `MetalPerformancePrimitives`. |
+| `ReplayGraph` | A recorded list of GPU dispatches with patchable input and output slots, replayed without heap allocation. |
 
 ## Sources
 
-- Quicksilver repository and issues: https://github.com/davidtai/quicksilver (Issues 1 through 11)
-- Local Quicksilver tree: a local Quicksilver checkout
-- `qwen4_hint8` plugin (`opt-wave23-stacked` & `feat/quicksilver-metal`): `plugins/qwen4_hint8/` in a local Quicksilver checkout
-- `turbonax` kernel library (`opt-gdn-inplace`): a local `turbonax` checkout on the `opt-gdn-inplace` branch
-- Precedent Obj-C Metal shim in CI: `plugins/turboexl3_glm53f/build.zig` and `plugins/turboexl3_glm53f/src/csrc/glm53f_gpu_warm.m`
-- M5 Ultra 512 GB baseline runs (2026-12-14): external benchmark receipts (not committed in this repository)
+- This repository at commit 2bf2b0f2: https://github.com/quicksilver-ai/quicksilver/commit/2bf2b0f245aca0b9360aa24b2119a8b31ac2a2a1
+- The `qwen4_hint8` model plugin and the `turbonax` kernel library: not in this repository.
+- Pull request 1785 in `ddalcu/mlx-serve`: not in this repository.
+- The M5 Ultra baseline runs of 2026-12-14: local receipts, not in this repository.

@@ -1,14 +1,16 @@
 # CUDA client compatibility
 
-Scope a future compatibility frontend for existing CUDA callers. The native CUDA execution backend can ship independently.
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21. Epic: [issue #113](https://github.com/quicksilver-ai/quicksilver/issues/113).
+
+This track scopes a future compatibility frontend. The frontend would be a library that exports the CUDA API symbols that existing CUDA programs import, so that those programs could run on Quicksilver without source changes. An engine that calls the CUDA API directly can use neither of today's two entrypoints ([engine workflows](ENGINE-WORKFLOWS.md)). Nothing of this frontend exists on main. No source file exports a symbol of the CUDA runtime API (`libcudart`) or of cuBLAS, NVIDIA's linear algebra library. Quicksilver's own [CUDA execution backend](CUDA-BACKEND-EPIC.md) calls only the CUDA driver API (`libcuda`) and NVRTC, and this track does not block it.
+
+This page is one of the [delivery tracks](ENGINE-WORKFLOWS.md#delivery-tracks). Evidence for each criterion follows the [shared boundary rules](EPIC.md#shared-boundary).
 
 ## Acceptance criteria
 
-- [ ] Capture a representative engine call trace and pin header versions. Separate runtime and driver API symbol requirements, including versioned exports.
-- [ ] Map device, allocation, transfer, stream and event semantics onto the shared backend. Specify context ownership and error propagation.
-- [ ] Inventory kernel launches and libraries separately. Allow only explicitly supported modules. Do not promise PTX translation or cuBLAS coverage implicitly.
-- [ ] Compile and link a client fixture, compare execution order and results against the vendor runtime, and reject unknown binaries before launch.
+None of the four criteria is met on main.
 
-## Evidence
-
-Link the tested commit, host profile, recipe digest, input fixtures and reference output. Hardware behavior requires executed tests. Track shared architecture in #11.
+- [ ] Capture a call trace from a representative engine and pin the CUDA header versions. List the runtime API and driver API symbols that the engine needs as separate sets, including versioned exports (for example `cuMemAlloc_v2`).
+- [ ] Map device, allocation, transfer, stream and event semantics onto the shared [`backend.VTable`](EPIC.md#shared-boundary). Specify context ownership and error propagation.
+- [ ] List kernel launches and library calls separately. Load only code objects (CUDA modules) that are on an explicit allow-list. Do not promise translation of PTX, NVIDIA's virtual instruction set. Do not promise cuBLAS coverage.
+- [ ] Compile and link a client fixture. Compare its execution order and results against NVIDIA's own driver and runtime on the same host. Reject code objects that are not on the allow-list before the driver loads them.

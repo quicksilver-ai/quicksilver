@@ -1,14 +1,16 @@
 # RDNA device and kernel compatibility
 
-Qualify RDNA 3.5 and RDNA 4 as hardware targets behind the existing backend. Track adapter #56. Keep AMD implementation changes in their own PRs.
+**Status:** track epic page for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21. Epic: [issue #118](https://github.com/quicksilver-ai/quicksilver/issues/118).
+
+This track would qualify AMD RDNA 3.5 and RDNA 4 GPUs as hardware targets behind the existing backends. On main, both AMD backends are stubs: [`hip`](HIP-COMPAT-EPIC.md) and `rdna4_hsa` (`src/backend/rdna4_hsa.zig`). The `rdna4_hsa` backend would drive RDNA 4 (gfx12) GPUs through HSA queues, AMD's low-level dispatch interface. Quickdevice's built-in catalog (`packages/quickdevice/src/probe.zig`) has entries for RDNA 4 cards and the CDNA 3 MI300X, but none for RDNA 3.5. Two RDNA 4 recipes (`recipes/rdna4-gfx1200.yaml`, `recipes/rdna4-gfx1201.yaml`) pull ROCm/plasm, an external AMD kernel repository. [Issue #56](https://github.com/quicksilver-ai/quicksilver/issues/56) tracks their validation.
+
+This page is one of the [delivery tracks](ENGINE-WORKFLOWS.md#delivery-tracks). Evidence for each criterion follows the [shared boundary rules](EPIC.md#shared-boundary). The runtime epic for CUDA and RDNA ([issue #295](https://github.com/quicksilver-ai/quicksilver/issues/295)) sets Strix Halo (gfx1151, RDNA 3.5) as the first RDNA target, with discrete GPUs later.
 
 ## Acceptance criteria
 
-- [ ] Map measured gfx identifiers, wave size, memory topology and capabilities to exact profiles. Reject ambiguous matches.
-- [ ] Pin external shim commits and selected files, audit adapter inputs and assign separate recipes to supported targets.
+None of the four criteria is met on main. Part of the first is in place.
+
+- [ ] Map the measured gfx identifiers, wave size, memory topology and capabilities of each GPU to an exact device profile. Reject ambiguous matches. Today the probe reads the gfx target from KFD, the Linux AMD GPU kernel driver interface. It matches a catalog entry by PCI device ID first and by gfx family second.
+- [ ] Pin each external kernel source, such as ROCm/plasm, to a commit and to the selected files. Audit the inputs of its [Quickpack adapter](QUICKPACK-ADAPTERS.md), which builds a repository that has no Quickpack manifest. Give each supported target its own recipe. Today both RDNA 4 recipes take ROCm/plasm at `rev: main`, which is not a pinned commit.
 - [ ] Verify code object compatibility, launch geometry, memory operations, queue fences and failure behavior on each physical target.
-- [ ] Run generic and specialized kernels against numerical fixtures, then replay an offline install. Record separate evidence per chip before enabling distribution.
-
-## Evidence
-
-Link the tested commit, host profile, recipe digest, input fixtures and reference output. Hardware behavior requires executed tests. Track shared architecture in #11.
+- [ ] Run the base kernels and the specialized kernels against numerical fixtures, then replay an offline install. Record separate evidence for each chip before distribution is enabled.

@@ -1,39 +1,91 @@
 # Quicksilver Metal execution design
 
-**Proposal.** This refines the decode flow in [DESIGN.md](DESIGN.md) for Apple Silicon. Keep direct Zig encoding, flat CPU replay and the existing MLX boundary. Put lifetime and validation decisions in one submission layer shared by eager execution and replay. The types below describe proposed internal contracts.
+**Status:** proposal page (not implemented) for quicksilver-ai/quicksilver main, checked against cf5e3755 on 2026-12-21.
 
-See the [Qwen4 port](QWEN4-PORT.md) for the implementation map and Metal-only fallback policy.
+This proposal refines the [decode flow](DESIGN.md#4-decode-flow) of the first design (commit 2bf2b0f2) for Apple Silicon. It would keep direct Zig encoding, the existing replay path and the existing MLX boundary. It would put lifetime and validation decisions in one submission layer, shared by eager execution and replay. No submission layer exists today. Each section below states the proposal and then names the nearest code that exists today.
 
-Today [CommandBuffer and Encoder](../src/encoder.zig) call the backend only through the vtable of the stream that created them. A submission layer built on them serves both the built-in Metal backend and the `libquickmetal.dylib` plugin. [ARCHITECTURE.md](ARCHITECTURE.md#backend-plugins) describes the vtable and the plugin rules.
+See the [Qwen4 port](QWEN4-PORT.md) for the implementation map and the Metal-only fallback policy.
+
+Today [CommandBuffer and Encoder](../src/encoder.zig) call the backend only through the vtable of the stream that created them. A submission layer built on them would serve both the built-in Metal backend and the `libquickmetal.dylib` plugin. [ARCHITECTURE.md](ARCHITECTURE.md#backend-plugins) describes the vtable and the plugin rules.
+
+## Terms
+
+| Term | Meaning in this proposal |
+|---|---|
+| Submission slot | One entry in a stream's fixed ring. It would hold a command buffer, a scratch arena, a completion record and preallocated resource references. |
+| Ticket | The value that a submission would return: stream, submission slot and slot generation. A slot generation counts the reuses of one submission slot. |
+| Capture | Recording dispatches into a `ReplayGraph` through a record-only encoder. |
+| Binding schema | The fixed list of buffer and byte bindings that a captured graph expects. |
+| Patch ID | The index of a caller tensor that replaces a captured binding at replay time. |
+| Legal mismatch | An input that passes validation but does not match the binding schema, for example a new shape bucket. |
+| Wave | A group of dispatches with no conflicting memory access, so no barrier is needed between them. |
+| Model generation | A counter that would change each time a model is loaded or reloaded. |
+| Device epoch | A counter that would change each time a failed device context is recreated. |
 
 ## Submission and ownership
 
-A stream owns a bounded ring of submission slots. Each slot holds a command buffer, scratch arena, completion record and preallocated resource references. Reserve a free slot before encoding. If all slots are busy, return backpressure or wait for the oldest submission according to caller policy. Never reset a busy arena on a shape change.
+The proposal would give each stream a bounded ring of submission slots. A caller would reserve a free submission slot before encoding. If all submission slots are busy, the stream would return backpressure or wait for the oldest submission, by caller policy. A busy arena would never be reset on a shape change.
 
-1. **Recording.** Acquire strong references to the model generation, graph, pipelines, events, backing allocations and owners of wrapped host memory. Freeze input ranges against host writes. Use retained Metal references by default. Allow the unretained path in [qs_metal.m](../src/c/qs_metal.m) only when the slot owns every referenced object. Abort an incomplete recording without committing it.
-2. **Submitted.** End encoding and call [CommandBuffer.commitAsync](../src/encoder.zig). Transfer exclusive command buffer ownership to a stream worker that calls `wait` once. Return a ticket containing stream, slot and generation. Keep ticket results independently reference counted so slot reuse cannot change an earlier result.
-3. **Terminal.** Publish success or GPU error to all waiters. Permit host reads only after successful completion and any required coherence operation. Exported arrays retain independent backing storage through their final release. Copy scratch outputs before retirement. Release pins and recycle the slot only after confirmed completion. A caller timeout leaves ownership intact.
+1. **Recording.** The submission layer would take strong references to the model generation, graph, pipelines, events, backing allocations and owners of wrapped host memory. It would freeze input ranges against host writes. The submission layer would use retained Metal references by default. It would allow the unretained path in [qs_metal.m](../src/c/qs_metal.m) only when the submission slot owns every referenced object. It would abort an incomplete recording without a commit.
+2. **Submitted.** The submission layer would end encoding and call [CommandBuffer.commitAsync](../src/encoder.zig). A stream worker would take exclusive ownership of the command buffer and wait on it once. The caller would get a ticket. The submission layer would give ticket results their own reference count, so slot reuse cannot change an earlier result.
+3. **Terminal.** The submission layer would publish success or the GPU error to all waiters. It would allow host reads only after successful completion and any required coherence operation. It would copy scratch outputs out before the submission slot is retired. It would release pins, and recycle the submission slot, only after confirmed completion. If a caller's wait times out, the submission layer would keep ownership unchanged.
 
-Charge live allocations once per device, including persistent weights, state, scratch, exports and cached resources. Cap both bytes and slots. Under pressure evict idle graphs and buffers, then retry allocation once. Report requested and available bytes on failure. Unload closes admission, invalidates lookup entries and drains outstanding work before destroying resources.
+**Code today:** [DoubleBufferedScheduler](../src/ext/scheduler.zig) has a fixed pair of slots, and its `RoundTicket` is the nearest ticket. The MLX `ActiveStream` ([mlx.zig](../src/mlx_compat/mlx.zig)) has a fixed ring of in-flight command buffers (`INFLIGHT_RING_LEN`). `CommandBuffer.commitAsync` returns no ticket, and completion runs on the Metal completed-handler thread, not on a stream worker. The [Metal safety rules](METAL-EPIC.md#metal-safety-rules-in-the-code-today) say when the code uses unretained command buffers today.
+
+## Memory limits and unload
+
+The submission layer would charge live allocations once per device: persistent weights, state, scratch, exports and cached resources. It would cap both bytes and submission slots. Under pressure it would evict idle graphs and buffers, then retry the allocation once. On failure it would report the requested and available bytes. Unload would close admission, invalidate lookup entries and drain outstanding work before it destroys resources.
+
+**Code today:** [SlabPool.setBackpressure](../src/pool.zig) applies hold-based backpressure against a memory limit for large cache misses. In [hold.zig](../src/lifecycle/hold.zig), `HoldContext.closeOwner` closes the owner gate and waits until active owner sections exit. `HoldContext.waitForInflightHandlers` waits until every in-flight completion handler has finished. `Arena.reset` and `Arena.restore` ([arena.zig](../src/arena.zig)) call `Hold.waitForReuse` first, so a busy arena is not reused. No per-device charge across all allocation kinds and no eviction of idle graphs exist.
 
 ## Replay validity and ordering
 
-Extend [ReplayGraph](../src/replay.zig) with an immutable binding schema. Capture through `Encoder.attachRecorder` on a record-only encoder (`raw == null`, enforcing `live XOR recording`) and publish only after capture completes cleanly. Key by device, model and pipeline generations, math order, specialization, quantization, shapes or validated buckets, layouts, state pool generation and speculative mode. Include baked constants. Compare full descriptors on hash hits. Bind arena offsets relative to the acquired slot or restrict a graph with absolute scratch addresses to its original arena generation.
+Today, `Encoder.attachRecorder` captures into a [ReplayGraph](../src/replay.zig) on a record-only encoder (`raw == null`). It rejects an encoder with both a graph and a live handle, which keeps the `live XOR recording` rule ([encoder.zig](../src/encoder.zig)). The proposal would extend `ReplayGraph` with an immutable binding schema. The submission layer would publish a graph only after its capture completes cleanly.
 
-Before encoding any dispatch, validate every patch ID, device, dtype, shape, stride, alignment, access mode and byte range using checked arithmetic including relative offsets. Compare actual overlap against captured alias groups, including external buffers, following [MLX capture](../src/mlx_compat/mlx.zig). Reject malformed inputs. For legal mismatches, encode eagerly and recapture. Never replay a partially submitted state update.
+The graph key would include these parts:
 
-Default to serial encoding. Concurrent waves require proven independence across backing ranges, including scratch after compaction. Separate conflicting reads and writes with barriers. Unknown access forces serial execution. Across queues use monotonic shared events per producer for ordering. For fallible dependencies defer consumer submission until producer success so a failed signal cannot strand a queue.
+- the device epoch, the model generation and the pipeline generations;
+- the math order, specialization, quantization and baked constants;
+- the shapes or validated shape buckets and the layouts;
+- the state pool generation and the speculative mode.
 
-## Inference state and recovery
+On a hash hit, the submission layer would compare the full descriptors. It would bind arena offsets relative to the acquired submission slot. It would limit a graph with absolute scratch addresses to its original arena.
 
-Give each request a generation, committed token position and exclusive writer. Reserve KV pages and stage recurrent updates privately. Share immutable prefix pages by reference and copy before writing. Publish accepted tokens, KV mappings and matching recurrent state together only on success with a live generation. For partial speculative acceptance restore the accepted checkpoint or recompute from the committed state. Cancellation closes publication immediately and defers reclamation until retirement.
+Before it encodes a dispatch, the submission layer would validate each patch ID, device, dtype, shape, stride, alignment, access mode and byte range. It would use checked arithmetic, also for relative offsets. It would compare actual overlap against the captured alias groups, including external buffers. It would reject malformed inputs. For a legal mismatch, it would encode eagerly and capture again. It would never replay a partially submitted state update.
 
-On GPU failure discard staged writes, fail dependent tickets and invalidate affected captures. Quarantine resources if completion is uncertain. Recreate a failed device context under a new generation before admitting work. Record stream, generation, failing operation when known, Metal error, memory high-water mark and replay decision.
+For ordering, the submission layer would run concurrent waves only after it proves independence across backing ranges, including scratch after compaction. Barriers would separate conflicting reads and writes. Across queues, each producer would use its own monotonic shared event. For a dependency that can fail, the submission layer would submit the consumer only after the producer succeeds, so a failed signal cannot block a queue.
+
+**Code today:** callers capture once per `(B, Q, seq_bucket)`: the batch size, the tokens per request and a sequence-length bucket (header of [replay.zig](../src/replay.zig)). `ReplayGraph` has no key, schema or generation field. `bakeReplayBatch` builds a baked table. `replayWithMode` uses that table in one backend call (`VTable.encReplayBatch`) when these conditions hold:
+
+- the table is valid and was baked for the same backend vtable;
+- the encoder is live and not recording;
+- every patch tensor has a buffer, and the patch count is within the fast-path limit.
+
+Otherwise `replayWithMode` encodes each command in a loop. That loop checks only the pipeline vtable, the patch ID and slot bounds and the inline byte length. `replay` uses `BarrierMode.scheduled` by default, and `BarrierMode.every_cmd` is the conservative mode for unmodeled aliasing. `scheduleConcurrentGraph` builds the waves, and `compactGraphArena` compacts the scratch arena.
+
+## Inference state
+
+The KV and recurrent-state rules have one owner, the [KV ownership spec](specs/kv-ownership.md) (`src/kv/ledger.zig`). It covers request generations, copy-on-write prefix pages, leases and rewind. The submission layer would add only one rule. It would publish accepted tokens, KV mappings and the matching recurrent state ([recurrent_slot.zig](../src/kv/recurrent_slot.zig)) together, and only when the submission succeeds.
+
+## Recovery
+
+On a GPU failure, the submission layer would discard staged writes, fail dependent tickets and invalidate affected captures. It would quarantine resources if completion is uncertain. It would recreate a failed device context under a new device epoch before it admits work.
+
+The submission layer would also write a failure record with these fields: the stream, the device epoch, the failing operation when known, the Metal error and the memory high-water mark. The record would also give the replay decision: replay, eager encode or capture again.
+
+**Code today:** `HoldContext.faulted` ([hold.zig](../src/lifecycle/hold.zig)) is one-way. A completion sets it only when the backend cannot prove that the GPU stopped. Recovery means destroying and recreating the `Context`. The [scheduler.zig](../src/ext/scheduler.zig) header gives the scheduler's poison and reset rules. No failure record exists.
 
 ## Compatibility and verification
 
-Keep ticket mechanics behind existing synchronous MLX calls. Document each supported C symbol against a pinned MLX revision with ownership, stream, dtype, broadcasting, view and error semantics. Reject unsupported options explicitly. Check device features and pipeline limits before dispatch. Use a compatible serial kernel when available or return an unsupported-operation error.
+The submission layer would keep ticket mechanics behind the existing synchronous MLX calls. It would reject unsupported options explicitly. It would check device features and pipeline limits before dispatch. If a kernel needs a feature that the device lacks, the layer would use a fallback kernel that does not need that feature. If no fallback kernel exists, it would return an unsupported-operation error.
 
-- Compare eager, captured and concurrent results with fixed inputs. Require bitwise repeatability within a fixed configuration. Check designated exact operations against MLX in `mlx` order. Publish per-operation tolerances and model-level logit, KLD and greedy agreement limits before promoting `fast_lossless`.
-- Exercise delayed completion, slot wraparound, held exports, unload, allocation failure, changed aliases, stale generations and cancellation at every state transition. Require bounded memory, no stale reads and identical committed state to serial decoding.
-- Gate timing on targeted and full tests passing. Record hardware, OS, model digest, precision, corpus, context and warmup. Report 16-lane client wall throughput, first-token and inter-token latency percentiles, cold start, peak bytes and replay misses separately from GPU timing.
+**Code today:** [METAL-API.md](METAL-API.md#symbol-tables) owns the per-symbol scope. No document gives per-symbol ownership, stream, dtype, broadcasting, view and error semantics. `MathOrder` ([types.zig](../src/types.zig)) has the values `fast_lossless` (the default) and `mlx` (the MLX-matching reduction order).
+
+The proposal would add these checks:
+
+- Compare eager, captured and concurrent results with fixed inputs, and require bitwise repeatability within a fixed configuration.
+- Check the designated exact operations against MLX in `mlx` order.
+- Before `fast_lossless` is qualified for parity claims, publish per-operation tolerances and model-level limits for logits, KLD and greedy agreement. No such table exists today.
+- Exercise delayed completion, slot wraparound, held exports, unload, allocation failure, changed aliases, stale generations and cancellation at every state transition.
+
+Performance evidence follows the one reporting list in [the Metal epic](METAL-EPIC.md#evidence-for-every-performance-decision).
