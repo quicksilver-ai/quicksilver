@@ -241,6 +241,7 @@ inline float qs_apply_unary_f(float x, uint op, float aux_f, int aux_i) {
         case 16u: return metal::log2(x);
         case 17u: return qs_safe_sigmoid(x);
         case 18u: return qs_erf(x);
+        case 19u: return qs_expm1f(x);
         default: return x;
     }
 }
@@ -289,36 +290,40 @@ kernel void qs_unary_f16(
     out[tid] = half(qs_apply_unary_f(float(x[off]), p.op, p.aux_f, p.aux_i));
 }
 
-kernel void qs_unary_i32(
-    const device int* x       [[buffer(0)]],
-    device int* out           [[buffer(1)]],
-    constant QsUnaryParams& p [[buffer(2)]],
-    uint tid                  [[thread_position_in_grid]]) {
+// Stock's unary_ops.h Abs, Sign, Negative, Square and BitwiseInvert in T; codes follow runUnaryOp.
+template <typename T>
+inline metal::enable_if_t<metal::is_signed_v<T>, T> qs_int_abs(T x) {
+    return metal::abs(x);
+}
+template <typename T>
+inline metal::enable_if_t<!metal::is_signed_v<T>, T> qs_int_abs(T x) {
+    return x;
+}
+template <typename T>
+inline T qs_apply_unary_int(T x, uint op) {
+    switch (op) {
+        case 4u: return qs_int_abs(x);
+        case 7u: return (x > T(0)) - (x < T(0));
+        case 8u: return -x;
+        case 11u: return x * x;
+        case 20u: return ~x;
+        default: return x;
+    }
+}
+template <typename T>
+inline void qs_unary_int(const device T* x, device T* out, constant QsUnaryParams& p, uint tid) {
     if (tid >= p.total) return;
     const int64_t off = (p.is_contig != 0u) ? int64_t(tid) : qs_elem_offset(tid, p.ndim, p.shape, p.strides);
-    const int v = x[off];
-    int r = v;
-    if (p.op == 4u) r = (v < 0) ? -v : v;
-    else if (p.op == 7u) r = (v > 0) ? 1 : ((v < 0) ? -1 : 0);
-    else if (p.op == 8u) r = -v;
-    else if (p.op == 11u) r = v * v;
-    out[tid] = r;
+    out[tid] = qs_apply_unary_int(x[off], p.op);
 }
-
-kernel void qs_unary_u32(
-    const device uint* x      [[buffer(0)]],
-    device uint* out          [[buffer(1)]],
-    constant QsUnaryParams& p [[buffer(2)]],
-    uint tid                  [[thread_position_in_grid]]) {
-    if (tid >= p.total) return;
-    const int64_t off = (p.is_contig != 0u) ? int64_t(tid) : qs_elem_offset(tid, p.ndim, p.shape, p.strides);
-    const uint v = x[off];
-    uint r = v;
-    if (p.op == 7u) r = (v > 0u) ? 1u : 0u;
-    else if (p.op == 8u) r = 0u - v;
-    else if (p.op == 11u) r = v * v;
-    out[tid] = r;
-}
+kernel void qs_unary_u8(const device uchar* x [[buffer(0)]], device uchar* out [[buffer(1)]], constant QsUnaryParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) { qs_unary_int(x, out, p, tid); }
+kernel void qs_unary_i8(const device char* x [[buffer(0)]], device char* out [[buffer(1)]], constant QsUnaryParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) { qs_unary_int(x, out, p, tid); }
+kernel void qs_unary_u16(const device ushort* x [[buffer(0)]], device ushort* out [[buffer(1)]], constant QsUnaryParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) { qs_unary_int(x, out, p, tid); }
+kernel void qs_unary_i16(const device short* x [[buffer(0)]], device short* out [[buffer(1)]], constant QsUnaryParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) { qs_unary_int(x, out, p, tid); }
+kernel void qs_unary_i32(const device int* x [[buffer(0)]], device int* out [[buffer(1)]], constant QsUnaryParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) { qs_unary_int(x, out, p, tid); }
+kernel void qs_unary_u32(const device uint* x [[buffer(0)]], device uint* out [[buffer(1)]], constant QsUnaryParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) { qs_unary_int(x, out, p, tid); }
+kernel void qs_unary_i64(const device long* x [[buffer(0)]], device long* out [[buffer(1)]], constant QsUnaryParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) { qs_unary_int(x, out, p, tid); }
+kernel void qs_unary_u64(const device ulong* x [[buffer(0)]], device ulong* out [[buffer(1)]], constant QsUnaryParams& p [[buffer(2)]], uint tid [[thread_position_in_grid]]) { qs_unary_int(x, out, p, tid); }
 
 kernel void qs_unary_bool(
     const device uchar* x     [[buffer(0)]],

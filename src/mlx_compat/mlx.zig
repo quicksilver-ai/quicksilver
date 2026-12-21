@@ -8014,10 +8014,15 @@ fn runUnaryOp(res: *mlx_array, a: mlx_array, op: u32, aux_f: f32, aux_i: i32, re
         .bfloat16 => "qs_unary_bf16",
         .float32 => "qs_unary_f32",
         .float16 => "qs_unary_f16",
+        .uint8 => "qs_unary_u8",
+        .int8 => "qs_unary_i8",
+        .uint16 => "qs_unary_u16",
+        .int16 => "qs_unary_i16",
         .int32 => "qs_unary_i32",
         .uint32 => "qs_unary_u32",
+        .int64 => "qs_unary_i64",
+        .uint64 => "qs_unary_u64",
         .bool_ => "qs_unary_bool",
-        else => return -1,
     };
     var shp = ab.tensor.shape;
     var str = ab.tensor.strides;
@@ -8065,7 +8070,11 @@ pub fn mlx_abs(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int 
 pub fn mlx_sqrt(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 5, 0, 0, true, s); }
 pub fn mlx_rsqrt(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 6, 0, 0, true, s); }
 pub fn mlx_sign(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 7, 0, 0, false, s); }
-pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 8, 0, 0, false, s); }
+pub fn mlx_negative(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const ab = boxFromArr(a) orelse return -1;
+    if (ab.storage != .empty and ab.tensor.dtype == .bool_) return failErr("[negative] Not supported for bool, use logical_not instead.");
+    return runUnaryOpOnStream(res, a, 8, 0, 0, false, s);
+}
 pub fn mlx_cos(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 9, 0, 0, true, s); }
 pub fn mlx_sin(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 10, 0, 0, true, s); }
 pub fn mlx_square(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 11, 0, 0, false, s); }
@@ -8073,6 +8082,38 @@ pub fn mlx_floor(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_in
 pub fn mlx_ceil(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 13, 0, 0, true, s); }
 pub fn mlx_log2(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 16, 0, 0, true, s); }
 pub fn mlx_erf(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 18, 0, 0, true, s); }
+pub fn mlx_expm1(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int { return runUnaryOpOnStream(res, a, 19, 0, 0, true, s); }
+
+/// Stock's bitwise_invert: integers are inverted in their own dtype, bool is logical_not, and
+/// floats are refused.
+pub fn mlx_bitwise_invert(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const ab = boxFromArr(a) orelse return -1;
+    if (ab.storage == .empty) return -1;
+    if (isFloatDType(ab.tensor.dtype)) return failErr("[bitwise_invert] Bitwise inverse only allowed on integer types.");
+    if (ab.tensor.dtype == .bool_) return mlx_logical_not(res, a, s);
+    return runUnaryOpOnStream(res, a, 20, 0, 0, false, s);
+}
+
+/// Stock's isnan: false everywhere for integer and bool inputs, otherwise not_equal(a, a).
+pub fn mlx_isnan(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const ab = boxFromArr(a) orelse return -1;
+    if (ab.storage == .empty) return -1;
+    if (!isFloatDType(ab.tensor.dtype)) {
+        var dims: [ext.types.MAX_DIMS]c_int = undefined;
+        for (ab.tensor.shapeSlice(), 0..) |d, i| dims[i] = d;
+        return mlx_zeros(res, &dims, ab.tensor.ndim, .bool_, s);
+    }
+    return mlx_not_equal(res, a, a, s);
+}
+
+/// Stock's stop_gradient: the same values, dtype and shape; the result shares the input's data.
+pub fn mlx_stop_gradient(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+    const src = boxFromArr(a) orelse return -1;
+    if (src.storage == .empty) return -1;
+    const view = makeViewBox(src, src.tensor) catch return -1;
+    assignResult(res, view);
+    return 0;
+}
 
 pub fn mlx_round(res: *mlx_array, a: mlx_array, decimals: c_int, s: mlx_stream) callconv(.c) c_int {
     const scale: f32 = if (decimals == 0) 1.0 else std.math.pow(f32, 10.0, @floatFromInt(decimals));
@@ -8414,6 +8455,7 @@ pub fn mlx_greater(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) c
 pub fn mlx_greater_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp(res, a, b, 2); }
 pub fn mlx_less(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp(res, a, b, 3); }
 pub fn mlx_less_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp(res, a, b, 4); }
+pub fn mlx_not_equal(res: *mlx_array, a: mlx_array, b: mlx_array, _: mlx_stream) callconv(.c) c_int { return runCompareOp(res, a, b, 5); }
 
 pub fn mlx_array_equal(res: *mlx_array, a: mlx_array, b: mlx_array, equal_nan: bool, s: mlx_stream) callconv(.c) c_int {
     const ab = boxFromArr(a) orelse return -1;

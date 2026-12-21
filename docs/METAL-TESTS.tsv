@@ -1,5 +1,5 @@
 symbol	test_sources	parity_cases
-mlx_abs	stock comparison	mlx_abs
+mlx_abs	stock comparison	mlx_abs,unary.abs.uint8,unary.abs.int8,unary.abs.uint16,unary.abs.int16,unary.abs.uint32,unary.abs.int32,unary.abs.uint64,unary.abs.int64
 mlx_add	stock comparison	mlx_add,transpose.add,binary.add.bool.bool,binary.add.bool.uint8,binary.add.bool.int8,binary.add.bool.uint16,binary.add.bool.int16,binary.add.uint8.uint8,binary.add.uint8.int8,binary.add.uint8.uint16,binary.add.uint8.int16,binary.add.int8.int8,binary.add.int8.uint16,binary.add.int8.int16,binary.add.uint16.uint16,binary.add.uint16.int16,binary.add.int16.int16,binary.add.bool.uint32,binary.add.bool.int32,binary.add.bool.uint64,binary.add.bool.int64,binary.add.uint8.uint32,binary.add.uint8.int32,binary.add.uint8.uint64,binary.add.uint8.int64,binary.add.int8.uint32,binary.add.int8.int32,binary.add.int8.uint64,binary.add.int8.int64,binary.add.uint16.uint32,binary.add.uint16.int32,binary.add.uint16.uint64,binary.add.uint16.int64,binary.add.int16.uint32,binary.add.int16.int32,binary.add.int16.uint64,binary.add.int16.int64,omlx.compile.hc_tail.prefill,omlx.compile.hc_tail.last_r17,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill
 mlx_addmm	stock comparison	addmm.f32,addmm.bf16
 mlx_all	stock comparison	mlx_all
@@ -62,6 +62,7 @@ mlx_as_strided	stock comparison	mlx_as_strided
 mlx_astype	stock comparison	half,bfloat,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill
 mlx_async_eval	stock comparison, Metal checks	-
 mlx_bitwise_and	stock comparison	mlx_bitwise_and,runtime.error_handler,save_safetensors.error_handler_current.float32.2x3
+mlx_bitwise_invert	stock comparison	unary.bitwise_invert.uint8,unary.bitwise_invert.int8,unary.bitwise_invert.uint16,unary.bitwise_invert.int16,unary.bitwise_invert.uint32,unary.bitwise_invert.int32,unary.bitwise_invert.uint64,unary.bitwise_invert.int64,unary.bitwise_invert.bool
 mlx_bitwise_xor	stock comparison	mlx_bitwise_xor
 mlx_block_masked_mm	stock comparison, Metal checks	mlx_block_masked_mm
 mlx_broadcast_arrays	stock comparison	mlx_broadcast_arrays,broadcast_arrays.out1,broadcast_arrays.out2,broadcast_arrays.out3,broadcast_arrays.out4,broadcast_arrays.strides0,broadcast_arrays.strides1,broadcast_arrays.strides2,broadcast_arrays.strides3,broadcast_arrays.strides4
@@ -108,6 +109,7 @@ mlx_eval	stock comparison, Metal checks	-
 mlx_exp	stock comparison	mlx_exp,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill
 mlx_expand_dims	stock comparison	mlx_expand_dims
 mlx_expand_dims_axes	stock comparison	mlx_expand_dims_axes,expand_dims_axes.rank3,expand_dims_axes.strides,expand_dims_axes.strides_rank3,expand_dims_axes.strides_transposed
+mlx_expm1	stock comparison	unary.expm1.special.float32,unary.expm1.special.float16,unary.expm1.special.bfloat16,unary.expm1.ramp.float32,unary.expm1.int32,unary.expm1.int8,unary.expm1.bool
 mlx_fast_gated_delta_update	stock comparison, Metal checks	gated.output,gated.state
 mlx_fast_layer_norm	stock comparison, Metal checks	mlx_fast_layer_norm
 mlx_fast_metal_kernel_apply	stock comparison, Metal checks	custom.add
@@ -142,6 +144,7 @@ mlx_get_peak_memory	stock comparison, Metal checks	-
 mlx_greater	stock comparison	mlx_greater
 mlx_greater_equal	stock comparison	mlx_greater_equal
 mlx_isfinite	stock comparison	mlx_isfinite
+mlx_isnan	stock comparison	unary.isnan.special.float32,unary.isnan.special.float16,unary.isnan.special.bfloat16,unary.isnan.int32,unary.isnan.uint8,unary.isnan.bool
 mlx_left_shift	stock comparison	mlx_left_shift,binary.left_shift.bool.bool,binary.left_shift.bool.uint8,binary.left_shift.bool.int8,binary.left_shift.bool.uint16,binary.left_shift.bool.int16,binary.left_shift.uint8.uint8,binary.left_shift.uint8.int8,binary.left_shift.uint8.uint16,binary.left_shift.uint8.int16,binary.left_shift.int8.int8,binary.left_shift.int8.uint16,binary.left_shift.int8.int16,binary.left_shift.uint16.uint16,binary.left_shift.uint16.int16,binary.left_shift.int16.int16,binary.left_shift.bool.uint32,binary.left_shift.bool.int32,binary.left_shift.bool.uint64,binary.left_shift.bool.int64,binary.left_shift.uint8.uint32,binary.left_shift.uint8.int32,binary.left_shift.uint8.uint64,binary.left_shift.uint8.int64,binary.left_shift.int8.uint32,binary.left_shift.int8.int32,binary.left_shift.int8.int64,binary.left_shift.uint16.uint32,binary.left_shift.uint16.int32,binary.left_shift.uint16.uint64,binary.left_shift.uint16.int64,binary.left_shift.int16.uint32,binary.left_shift.int16.int32,binary.left_shift.int16.int64,binary.edges.left_shift.uint8,binary.edges.left_shift.int8,binary.edges.left_shift.uint16,binary.edges.left_shift.int16,binary.edges.left_shift.uint32,binary.edges.left_shift.int32,binary.edges.left_shift.uint64,binary.edges.left_shift.int64
 mlx_less	stock comparison	mlx_less
 mlx_less_equal	stock comparison	mlx_less_equal
@@ -173,7 +176,8 @@ mlx_metal_is_nax_available	stock comparison, Metal checks	runtime.nax
 mlx_min_axis	stock comparison	mlx_min_axis
 mlx_minimum	stock comparison	mlx_minimum
 mlx_multiply	stock comparison	mlx_multiply,binary.multiply.bool.bool,binary.multiply.bool.uint8,binary.multiply.bool.int8,binary.multiply.bool.uint16,binary.multiply.bool.int16,binary.multiply.uint8.uint8,binary.multiply.uint8.int8,binary.multiply.uint8.uint16,binary.multiply.uint8.int16,binary.multiply.int8.int8,binary.multiply.int8.uint16,binary.multiply.int8.int16,binary.multiply.uint16.uint16,binary.multiply.uint16.int16,binary.multiply.int16.int16,binary.multiply.bool.uint32,binary.multiply.bool.int32,binary.multiply.bool.uint64,binary.multiply.bool.int64,binary.multiply.uint8.uint32,binary.multiply.uint8.int32,binary.multiply.uint8.uint64,binary.multiply.uint8.int64,binary.multiply.int8.uint32,binary.multiply.int8.int32,binary.multiply.int8.uint64,binary.multiply.int8.int64,binary.multiply.uint16.uint32,binary.multiply.uint16.int32,binary.multiply.uint16.uint64,binary.multiply.uint16.int64,binary.multiply.int16.uint32,binary.multiply.int16.int32,binary.multiply.int16.uint64,binary.multiply.int16.int64,omlx.compile.hc_act.prefill,omlx.compile.hc_act.last_r17,omlx.compile.hc_tail.prefill,omlx.compile.hc_tail.last_r17,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill,omlx.compile.swiglu.shared_prefill,omlx.compile.swiglu.shared_last_r2,omlx.compile.swiglu.routed_sorted_r8,omlx.compile.swiglu.routed_unsorted_r2,omlx.compile.nax_ref_swiglu,omlx.compile.nn_silu.ple_prefill,omlx.compile.nn_silu.ple_decode,omlx.compile.nn_silu.hc_r129
-mlx_negative	stock comparison	mlx_negative,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill
+mlx_negative	stock comparison	mlx_negative,unary.negative.uint8,unary.negative.int8,unary.negative.uint16,unary.negative.int16,unary.negative.uint32,unary.negative.int32,unary.negative.uint64,unary.negative.int64,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.gdn_g.prefill
+mlx_not_equal	stock comparison	binary.not_equal.special.same.float32,binary.not_equal.special.shift.float32,binary.not_equal.special.same.float16,binary.not_equal.special.shift.float16,binary.not_equal.special.same.bfloat16,binary.not_equal.special.shift.bfloat16,binary.not_equal.int8,binary.not_equal.uint16,binary.not_equal.int64,binary.not_equal.bool
 mlx_ones	stock comparison	mlx_ones
 mlx_pad	stock comparison	mlx_pad
 mlx_power	stock comparison	mlx_power,binary.power.bool.bool,binary.power.bool.uint8,binary.power.bool.int8,binary.power.bool.uint16,binary.power.bool.int16,binary.power.uint8.uint8,binary.power.uint8.int8,binary.power.uint8.uint16,binary.power.uint8.int16,binary.power.int8.int8,binary.power.int8.uint16,binary.power.int8.int16,binary.power.uint16.uint16,binary.power.uint16.int16,binary.power.int16.int16,binary.power.bool.uint32,binary.power.bool.int32,binary.power.bool.uint64,binary.power.bool.int64,binary.power.uint8.uint32,binary.power.uint8.int32,binary.power.uint8.uint64,binary.power.uint8.int64,binary.power.int8.uint32,binary.power.int8.int32,binary.power.int8.uint64,binary.power.int8.int64,binary.power.uint16.uint32,binary.power.uint16.int32,binary.power.uint16.uint64,binary.power.uint16.int64,binary.power.int16.uint32,binary.power.int16.int32,binary.power.int16.uint64,binary.power.int16.int64,binary.edges.power.uint8,binary.edges.power.int8,binary.edges.power.uint16,binary.edges.power.int16,binary.edges.power.uint32,binary.edges.power.int32,binary.edges.power.uint64,binary.edges.power.int64
@@ -208,7 +212,7 @@ mlx_set_error_handler	stock comparison, Metal checks	runtime.error_handler,mxfp.
 mlx_set_memory_limit	stock comparison, Metal checks	runtime.limits
 mlx_set_wired_limit	stock comparison, Metal checks	runtime.limits
 mlx_sigmoid	stock comparison	mlx_sigmoid,omlx.compile.hc_act.prefill,omlx.compile.hc_act.last_r17,omlx.compile.hc_tail.prefill,omlx.compile.hc_tail.last_r17,omlx.compile.gdn_g_beta.prefill.g,omlx.compile.gdn_g_beta.prefill.beta,omlx.compile.gdn_g_beta.last_r2.g,omlx.compile.gdn_g_beta.last_r2.beta,omlx.compile.swiglu.shared_prefill,omlx.compile.swiglu.shared_last_r2,omlx.compile.swiglu.routed_sorted_r8,omlx.compile.swiglu.routed_unsorted_r2,omlx.compile.nax_ref_swiglu,omlx.compile.nn_silu.ple_prefill,omlx.compile.nn_silu.ple_decode,omlx.compile.nn_silu.hc_r129
-mlx_sign	stock comparison	mlx_sign
+mlx_sign	stock comparison	mlx_sign,unary.sign.uint8,unary.sign.int8,unary.sign.uint16,unary.sign.int16,unary.sign.uint32,unary.sign.int32,unary.sign.uint64,unary.sign.int64
 mlx_sin	stock comparison	mlx_sin,unary.fedges.sin.float32,unary.fedges.sin.float16,unary.fedges.sin.bfloat16,unary.edges.sin.int32
 mlx_slice	stock comparison	mlx_slice,omlx.compile.hc_tail.prefill,omlx.compile.hc_tail.last_r17
 mlx_slice_update	stock comparison	mlx_slice_update
@@ -220,11 +224,12 @@ mlx_softmax_axis	stock comparison	mlx_softmax_axis,softmax.f32,softmax.bf16,soft
 mlx_sort_axis	stock comparison	mlx_sort_axis
 mlx_split	stock comparison	split.concat,split.stack
 mlx_sqrt	stock comparison	mlx_sqrt
-mlx_square	stock comparison	mlx_square
+mlx_square	stock comparison	mlx_square,unary.square.uint8,unary.square.int8,unary.square.uint16,unary.square.int16,unary.square.uint32,unary.square.int32,unary.square.uint64,unary.square.int64
 mlx_squeeze	stock comparison	mlx_squeeze
 mlx_squeeze_axes	stock comparison	mlx_squeeze_axes,squeeze_axes.none,squeeze_axes.negative,squeeze_axes.strides,squeeze_axes.strides_transposed
 mlx_squeeze_axis	stock comparison	mlx_squeeze_axis,squeeze_axis.first
 mlx_stack_axis	stock comparison	split.stack
+mlx_stop_gradient	stock comparison	unary.stop_gradient.float32,unary.stop_gradient.bfloat16,unary.stop_gradient.int8
 mlx_stream_equal	stock comparison, Metal checks	runtime.default_stream
 mlx_stream_free	stock comparison, Metal checks	runtime.default_stream
 mlx_stream_get_device	stock comparison, Metal checks	-
