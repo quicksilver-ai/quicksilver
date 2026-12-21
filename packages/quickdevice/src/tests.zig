@@ -4899,7 +4899,7 @@ test "#826 S1 F6/F7/F8: forced refusal diagnostic, --device file overlay + catal
     }
 }
 
-test "quickdevice: slc_exclusive_bytes optional u64 parsing, 0-omission, round-trip, and negative refusals (Lane Q / #483)" {
+test "quickdevice: slc_exclusive_bytes optional u64 parsing, 0-omission, round-trip, and negative refusals (#483)" {
     const a = testing.allocator;
 
     // 1. Default profile has slc_exclusive_bytes == 0 and provenance == .missing; serializer omits key.

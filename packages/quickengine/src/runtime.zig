@@ -1321,9 +1321,9 @@ pub const EngineRuntime = struct {
         }
     }
 
-    /// Single verdict owner for speculative draft+verify rounds on `lanes.items[idx]`
-    /// (Area 6 Rev 2.8 §4.2: replaces `trySpeculativeRound`; zero coexisting verdict paths).
-    /// Returns `true` if handled (including completion/failure); `false` to fall back to plain decode.
+    /// Runs one speculative draft+verify round on `lanes.items[idx]` and commits its verdict
+    /// (renamed from `trySpeculativeRound`; returns `true` if handled including completion/failure,
+    /// `false` to fall back to plain decode).
     fn applyVerdict(
         self: *EngineRuntime,
         lanes: *std.ArrayListUnmanaged(ActiveLane),

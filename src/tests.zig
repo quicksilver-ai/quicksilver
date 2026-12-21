@@ -8447,8 +8447,284 @@ test "lifecycle.hold: non-test process exit emits zero stderr diagnostic noise" 
     try std.testing.expectEqualStrings("", res.stderr);
 }
 
-comptime {
-    _ = qs.kv.recurrent_slot;
+fn applyInPlaceRecurrentStepForTest(state: []u8, tok: u32) void {
+    var carry: u32 = tok *% 0x9E37_79B1 +% 0x85EB_CA6B;
+    for (state, 0..) |*b, idx| {
+        const cur: u32 = b.*;
+        const mixed = ((cur *% 33) ^ carry ^ @as(u32, @intCast(idx * 17))) +% (tok & 0xFF);
+        b.* = @truncate(mixed ^ (mixed >> 8));
+        carry = (carry *% 1664525) +% 1013904223 ^ @as(u32, b.*);
+    }
+}
+
+test "RecurrentStateSlot: enforces non-aliasing, backing storage, and matching sizes" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    var b0: [32]u8 = @splat(0x11);
+    var b1: [32]u8 = @splat(0x22);
+    var b_small: [16]u8 = @splat(0x33);
+
+    try std.testing.expectError(qs.kv.Error.InvalidConfig, RecurrentStateSlot.init(a, &.{}));
+
+    try std.testing.expectError(
+        qs.kv.Error.InvalidArgument,
+        RecurrentStateSlot.init(a, &.{.{
+            StateBuffer.fromHostSlice(&b0, 1),
+            StateBuffer.fromHostSlice(&b_small, 2),
+        }}),
+    );
+
+    try std.testing.expectError(
+        qs.kv.Error.InvalidArgument,
+        RecurrentStateSlot.init(a, &.{.{ .{ .nbytes = 0 }, .{ .nbytes = 0 } }}),
+    );
+
+    try std.testing.expectError(
+        qs.kv.Error.InvalidArgument,
+        RecurrentStateSlot.init(a, &.{.{
+            StateBuffer.fromHostSlice(&b0, 1),
+            StateBuffer.fromHostSlice(&b0, 2),
+        }}),
+    );
+    try std.testing.expectError(
+        qs.kv.Error.InvalidArgument,
+        RecurrentStateSlot.init(a, &.{.{
+            StateBuffer.fromHostSlice(&b0, 7),
+            StateBuffer.fromHostSlice(&b1, 7),
+        }}),
+    );
+
+    var b2: [32]u8 = @splat(0x44);
+    try std.testing.expectError(
+        qs.kv.Error.InvalidArgument,
+        RecurrentStateSlot.init(a, &.{
+            .{ StateBuffer.fromHostSlice(&b0, 1), StateBuffer.fromHostSlice(&b1, 2) },
+            .{ StateBuffer.fromHostSlice(&b2, 3), StateBuffer.fromHostSlice(&b1, 4) },
+        }),
+    );
+
+    var slot = try RecurrentStateSlot.init(a, &.{
+        .{ StateBuffer.fromHostSlice(&b0, 1), StateBuffer.fromHostSlice(&b1, 2) },
+    });
+    defer slot.deinit();
+    try std.testing.expectEqual(@as(usize, 1), slot.laneCount());
+}
+
+test "RecurrentStateSlot: reject restores committed state bit-for-bit" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    var b0: [64]u8 = undefined;
+    var b1: [64]u8 = @splat(0xEE);
+    for (&b0, 0..) |*byte, i| byte.* = @truncate(i * 7 + 3);
+    const initial_snapshot = b0;
+
+    var slot = try RecurrentStateSlot.init(a, &.{
+        .{ StateBuffer.fromHostSlice(&b0, 10), StateBuffer.fromHostSlice(&b1, 11) },
+    });
+    defer slot.deinit();
+
+    try slot.beginRound(0, 1);
+    const prov = try slot.prepareProvisional(0, null);
+    try std.testing.expectEqualSlices(u8, &initial_snapshot, prov.host_bytes.?);
+
+    applyInPlaceRecurrentStepForTest(prov.host_bytes.?, 999);
+    try std.testing.expect(!std.mem.eql(u8, &initial_snapshot, prov.host_bytes.?));
+
+    try slot.applyVerdict(0, 1, false);
+    try std.testing.expectEqual(@as(u1, 0), try slot.committedIndex(0));
+    try std.testing.expectEqual(@as(?u64, null), try slot.pendingRound(0));
+    try std.testing.expect(!(try slot.isProvisionalSeeded(0)));
+    try std.testing.expectEqualSlices(u8, &initial_snapshot, (try slot.committedBuffer(0)).host_bytes.?);
+}
+
+test "RecurrentStateSlot: partial accept recomputes j accepted tokens from committed into provisional and matches plain decode bit-for-bit" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    var ref_state: [64]u8 = undefined;
+    for (&ref_state, 0..) |*byte, i| byte.* = @truncate((i * 19 + 11) ^ 0x5A);
+
+    var buf_a: [64]u8 = ref_state;
+    var buf_b: [64]u8 = @splat(0xCC);
+
+    var slot = try RecurrentStateSlot.init(a, &.{
+        .{ StateBuffer.fromHostSlice(&buf_a, 200), StateBuffer.fromHostSlice(&buf_b, 201) },
+    });
+    defer slot.deinit();
+
+    const drafted = [_]u32{ 101, 202, 303, 404 };
+    const accepted_count: usize = 2;
+
+    // Plain reference advances ONLY through the 2 accepted tokens.
+    for (drafted[0..accepted_count]) |tok| {
+        applyInPlaceRecurrentStepForTest(&ref_state, tok);
+    }
+
+    // Speculative draft advances provisional through ALL 4 drafted tokens (diverging on tokens 3 & 4).
+    try slot.beginRound(0, 7);
+    const prov = try slot.prepareProvisional(0, null);
+    for (drafted) |tok| {
+        applyInPlaceRecurrentStepForTest(prov.host_bytes.?, tok);
+    }
+    try std.testing.expect(!std.mem.eql(u8, &ref_state, prov.host_bytes.?));
+
+    const RecomputeCtx = struct {
+        tokens: []const u32,
+        fail: bool = false,
+        fn run(ctx: *anyopaque, _: usize, dst: StateBuffer, n_acc: usize) qs.kv.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return qs.kv.Error.InvalidState;
+            for (self.tokens[0..n_acc]) |tok| {
+                applyInPlaceRecurrentStepForTest(dst.host_bytes.?, tok);
+            }
+        }
+    };
+
+    // Failure during recompute leaves committed intact, round pending, and provisional_seeded cleared.
+    var fail_ctx: RecomputeCtx = .{ .tokens = &drafted, .fail = true };
+    try std.testing.expectError(
+        qs.kv.Error.InvalidState,
+        slot.recomputePartialAccept(0, 7, accepted_count, null, .{
+            .ctx = @ptrCast(&fail_ctx),
+            .recomputeFn = RecomputeCtx.run,
+        }),
+    );
+    try std.testing.expectEqual(@as(u1, 0), try slot.committedIndex(0));
+    try std.testing.expectEqual(@as(?u64, 7), try slot.pendingRound(0));
+    try std.testing.expect(!(try slot.isProvisionalSeeded(0)));
+    // Unseeded full-accept is now refused after failed recompute.
+    try std.testing.expectError(qs.kv.Error.InvalidState, slot.applyVerdict(0, 7, true));
+
+    // Succeeding partial-accept recomputes 2 accepted tokens from committed into provisional and flips.
+    var ok_ctx: RecomputeCtx = .{ .tokens = &drafted, .fail = false };
+    try slot.recomputePartialAccept(0, 7, accepted_count, null, .{
+        .ctx = @ptrCast(&ok_ctx),
+        .recomputeFn = RecomputeCtx.run,
+    });
+    try std.testing.expectEqual(@as(u1, 1), try slot.committedIndex(0));
+    try std.testing.expectEqual(@as(?u64, null), try slot.pendingRound(0));
+    try std.testing.expectEqualSlices(u8, &ref_state, (try slot.committedBuffer(0)).host_bytes.?);
+}
+
+test "RecurrentStateSlot: reject then accept across four rounds matches plain decode bit-for-bit" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    var ref_state: [64]u8 = undefined;
+    for (&ref_state, 0..) |*byte, i| byte.* = @truncate((i * 13 + 5) ^ 0xA5);
+
+    var buf_a: [64]u8 = ref_state;
+    var buf_b: [64]u8 = @splat(0xDE);
+
+    var slot = try RecurrentStateSlot.init(a, &.{
+        .{ StateBuffer.fromHostSlice(&buf_a, 100), StateBuffer.fromHostSlice(&buf_b, 101) },
+    });
+    defer slot.deinit();
+
+    try slot.beginRound(0, 1);
+    const prov1_a = try slot.prepareProvisional(0, null);
+    applyInPlaceRecurrentStepForTest(prov1_a.host_bytes.?, 42);
+    const prov1_b = try slot.prepareProvisional(0, null);
+    try std.testing.expectEqual(prov1_a.buffer_id, prov1_b.buffer_id);
+    applyInPlaceRecurrentStepForTest(prov1_b.host_bytes.?, 77);
+    try slot.applyVerdict(0, 1, false);
+    try std.testing.expectEqual(@as(u1, 0), try slot.committedIndex(0));
+    try std.testing.expectEqualSlices(u8, &ref_state, (try slot.committedBuffer(0)).host_bytes.?);
+
+    applyInPlaceRecurrentStepForTest(&ref_state, 314);
+    try slot.beginRound(0, 2);
+    const prov2 = try slot.prepareProvisional(0, null);
+    applyInPlaceRecurrentStepForTest(prov2.host_bytes.?, 314);
+    try slot.applyVerdict(0, 2, true);
+    try std.testing.expectEqual(@as(u1, 1), try slot.committedIndex(0));
+    try std.testing.expectEqualSlices(u8, &ref_state, (try slot.committedBuffer(0)).host_bytes.?);
+
+    try slot.beginRound(0, 3);
+    const prov3 = try slot.prepareProvisional(0, null);
+    applyInPlaceRecurrentStepForTest(prov3.host_bytes.?, 8888);
+    try slot.applyVerdict(0, 3, false);
+    try std.testing.expectEqual(@as(u1, 1), try slot.committedIndex(0));
+    try std.testing.expectEqualSlices(u8, &ref_state, (try slot.committedBuffer(0)).host_bytes.?);
+
+    applyInPlaceRecurrentStepForTest(&ref_state, 271);
+    try slot.beginRound(0, 4);
+    const prov4 = try slot.prepareProvisional(0, null);
+    applyInPlaceRecurrentStepForTest(prov4.host_bytes.?, 271);
+    try slot.applyVerdict(0, 4, true);
+    try std.testing.expectEqual(@as(u1, 0), try slot.committedIndex(0));
+    try std.testing.expectEqualSlices(u8, &ref_state, (try slot.committedBuffer(0)).host_bytes.?);
+}
+
+test "RecurrentStateSlot: per-lane independence in batch of 2 and depth=1 ActiveLease guard" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    var l0_a: [32]u8 = @splat(0x10);
+    var l0_b: [32]u8 = @splat(0xAA);
+    var l1_a: [32]u8 = @splat(0x20);
+    var l1_b: [32]u8 = @splat(0xBB);
+
+    var expected_l0: [32]u8 = l0_a;
+    applyInPlaceRecurrentStepForTest(&expected_l0, 55);
+    const expected_l1: [32]u8 = l1_a;
+
+    var slot = try RecurrentStateSlot.init(a, &.{
+        .{ StateBuffer.fromHostSlice(&l0_a, 1), StateBuffer.fromHostSlice(&l0_b, 2) },
+        .{ StateBuffer.fromHostSlice(&l1_a, 3), StateBuffer.fromHostSlice(&l1_b, 4) },
+    });
+    defer slot.deinit();
+
+    try slot.beginRound(0, 10);
+    try std.testing.expectError(qs.kv.Error.ActiveLease, slot.beginRound(0, 11));
+    try slot.beginRound(1, 10);
+    const p0 = try slot.prepareProvisional(0, null);
+    const p1 = try slot.prepareProvisional(1, null);
+    applyInPlaceRecurrentStepForTest(p0.host_bytes.?, 55);
+    applyInPlaceRecurrentStepForTest(p1.host_bytes.?, 66);
+
+    try std.testing.expectError(qs.kv.Error.InvalidArgument, slot.applyBatchVerdicts(10, &.{
+        .{ .lane = 0, .accepted = true },
+        .{ .lane = 0, .accepted = false },
+    }));
+    try slot.applyBatchVerdicts(10, &.{
+        .{ .lane = 0, .accepted = true },
+        .{ .lane = 1, .accepted = false },
+    });
+
+    try std.testing.expectEqual(@as(u1, 1), try slot.committedIndex(0));
+    try std.testing.expectEqual(@as(u1, 0), try slot.committedIndex(1));
+    try std.testing.expectEqualSlices(u8, &expected_l0, (try slot.committedBuffer(0)).host_bytes.?);
+    try std.testing.expectEqualSlices(u8, &expected_l1, (try slot.committedBuffer(1)).host_bytes.?);
+}
+
+test "RecurrentStateSlot: single copy callback idempotency, unbacked/offset guards, and unseeded accept refusal" {
+    const a = std.testing.allocator;
+    const RecurrentStateSlot = qs.kv.RecurrentStateSlot;
+    const StateBuffer = qs.kv.StateBuffer;
+    const unbacked: StateBuffer = .{ .nbytes = 64 };
+    try std.testing.expectError(qs.kv.Error.InvalidArgument, unbacked.validate());
+
+    var slab: [128]u8 = @splat(0x7A);
+    const raw_buf: *anyopaque = @ptrFromInt(0x9000);
+    const t_c = try qs.types.Tensor.initContiguous(raw_buf, 0, slab[0..64].ptr, &.{16}, .float32);
+    const t_p_ok = try qs.types.Tensor.initContiguous(raw_buf, 64, slab[64..128].ptr, &.{16}, .float32);
+    const t_p_bad = try qs.types.Tensor.initContiguous(raw_buf, 32, slab[32..96].ptr, &.{16}, .float32);
+
+    const sb_c = try StateBuffer.fromTensor(t_c, .{ .slot = 1, .generation = 1 }, 500);
+    const sb_p_ok = try StateBuffer.fromTensor(t_p_ok, .{ .slot = 1, .generation = 1 }, 500);
+    const sb_p_bad = try StateBuffer.fromTensor(t_p_bad, .{ .slot = 1, .generation = 1 }, 500);
+    try std.testing.expect(!StateBuffer.aliases(sb_c, sb_p_ok));
+    try std.testing.expect(StateBuffer.aliases(sb_c, sb_p_bad));
+    try std.testing.expectError(qs.kv.Error.InvalidArgument, RecurrentStateSlot.init(a, &.{.{ sb_c, sb_p_bad }}));
+
+    var slot = try RecurrentStateSlot.init(a, &.{.{ sb_c, sb_p_ok }});
+    defer slot.deinit();
+    try slot.beginRound(0, 1);
+    try std.testing.expectError(qs.kv.Error.InvalidState, slot.applyVerdict(0, 1, true));
+    try slot.abortRound(0, 1);
+    try std.testing.expect(!slot.hasAnyPendingRound());
 }
 
 test "pool: setSlcBudget stores static chip SLC budget without quickdevice import (Rev 2.8 §4.4)" {
@@ -8675,16 +8951,20 @@ test "pool option 0 (§4.5.4 Tests 1 & 2): non-blocking parallel CPU scatter und
     active_bytes.store(BIG_BYTES, .release);
     memory_limit.store(BIG_BYTES, .release); // active + BIG_BYTES > limit -> over pressure!
     _ = hc.beginHandler() orelse return error.TestUnexpectedResult;
+    const refs_before_wait = hc.refCountForTest();
 
     const Releaser = struct {
-        extern "c" fn usleep(usec: c_uint) c_int;
-        fn run(ctx_hc: *qs.HoldContext, act: *std.atomic.Value(usize)) void {
-            _ = usleep(5_000);
+        fn run(ctx_hc: *qs.HoldContext, act: *std.atomic.Value(usize), wait_refs: u32) void {
+            // Deterministically wait until `SlabPool.acquireImpl` has snapshotted `dropEpoch()`
+            // and retained `ctx_hc` (`refs == wait_refs + 1`) before calling `waitForDropAfter`.
+            while (ctx_hc.refCountForTest() <= wait_refs) {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
             act.store(0, .release);
             ctx_hc.endHandler();
         }
     };
-    const rel_t = try std.Thread.spawn(.{}, Releaser.run, .{ hc, &active_bytes });
+    const rel_t = try std.Thread.spawn(.{}, Releaser.run, .{ hc, &active_bytes, refs_before_wait });
     defer rel_t.join();
 
     const pb_big = try pool.acquireForGpu(BIG_BYTES);

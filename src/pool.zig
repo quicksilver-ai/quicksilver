@@ -242,7 +242,8 @@ pub const SlabPool = struct {
     }
 
     /// Set the static chip SLC exclusive budget (bytes; `0` = unset).
-    /// Sole core reader of `quickdevice`'s `slc_exclusive_bytes` (`src/pool.zig:SlabPool.setSlcBudget`).
+    /// Core budget seam for #483 (callers pass the `quickdevice` `slc_exclusive_bytes` field in
+    /// the subsequent memory-budgeting milestone; `SlabPool` never imports `quickdevice`).
     pub fn setSlcBudget(self: *SlabPool, bytes: usize) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);

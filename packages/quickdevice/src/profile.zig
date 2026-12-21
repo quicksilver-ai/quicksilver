@@ -460,7 +460,7 @@ pub const DeviceProfile = struct {
     memory_bandwidth_gbs: u32 = 0,
     shared_mem_kb: u32 = 0,
     /// Optional static chip SLC exclusive budget (bytes; 0 = unset / `.missing`).
-    /// Schema v1 optional field (Lane Q ruling: uncited SKUs remain 0; `QsDeviceSummary` untouched).
+    /// Schema v1 optional field (#483: uncited SKUs remain 0; `QsDeviceSummary` untouched).
     slc_exclusive_bytes: u64 = 0,
     max_threads_per_group: u32 = 0,
     driver_version: []const u8 = "",
