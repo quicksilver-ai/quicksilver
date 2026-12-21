@@ -303,27 +303,29 @@ pub fn resolve(allocator: Allocator, io: std.Io, env: ResolveEnv) !ResolveResult
             else
                 try std.fs.path.resolve(allocator, &.{ env.cwd, explicit });
             defer allocator.free(explicit_abs);
-            const canon = fsopen.canonicalPath(allocator, explicit_abs) catch {
+            const canon = fsopen.canonicalPath(allocator, explicit_abs) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 return .{ .invalid = .{
                     .candidate = try allocator.dupe(u8, explicit),
                     .reason = .missing_library,
                 } };
             };
-            errdefer allocator.free(canon);
-            const st = fsopen.statNoFollow(allocator, fsopen.CWD, canon) catch {
-                allocator.free(canon);
+            var canon_owned = true;
+            defer if (canon_owned) allocator.free(canon);
+            const st = fsopen.statNoFollow(allocator, fsopen.CWD, canon) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 return .{ .invalid = .{
                     .candidate = try allocator.dupe(u8, explicit),
                     .reason = .missing_library,
                 } };
             };
             if (st.kind != .file) {
-                allocator.free(canon);
                 return .{ .invalid = .{
                     .candidate = try allocator.dupe(u8, explicit),
                     .reason = .missing_library,
                 } };
             }
+            canon_owned = false;
             return .{ .selected = .{
                 .lib_path = canon,
                 .bin_dir = null,

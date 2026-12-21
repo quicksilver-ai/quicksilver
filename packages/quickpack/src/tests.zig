@@ -9858,6 +9858,37 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
     try std.testing.expect(row_count >= 15);
 }
 
+test "runtime.resolve: checkAllAllocationFailures on V29 directory QUICKSILVER_LIB has no double-free or leak" {
+    const runtime_mod = @import("runtime.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator, io_arg: std.Io, dir_path: []const u8) !void {
+            var res = try runtime_mod.resolve(alloc, io_arg, .{
+                .quicksilver_lib = dir_path,
+                .home = .{ .quickpack_home = null, .home = null },
+                .cwd = dir_path,
+            });
+            defer res.deinit(alloc);
+            switch (res) {
+                .invalid => |inv| try std.testing.expectEqual(runtime_mod.InvalidReason.missing_library, inv.reason),
+                else => return error.TestExpectedEqual,
+            }
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        Scenario.run,
+        .{ io, root },
+    );
+}
+
 test "runtime: checkToolchainPin enforces manifest toolchain.quicksilver before build/link (M5/N3)" {
     const runtime_mod = @import("runtime.zig");
     try runtime_mod.checkToolchainPin(null, "0.2.0");

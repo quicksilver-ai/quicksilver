@@ -235,6 +235,22 @@ if (cd "$tc_proj" && "$qpk" runtime install latest --repo "$url" --commit "$prio
 fi
 grep -q "disagrees with quickpack.yaml toolchain.quicksilver" "$work/tc_inst.log"
 test ! -e "$marker"
+# (j) Malformed quickpack.yaml fails closed in `qpk runtime use` and `qpk runtime install`:
+bad_tc_proj="$work/bad_tc_proj"
+mkdir -p "$bad_tc_proj"
+printf 'package:\n  name: [unterminated\n' > "$bad_tc_proj/quickpack.yaml"
+if (cd "$bad_tc_proj" && "$qpk" runtime use latest) >"$work/bad_tc_use.log" 2>&1; then
+  cat "$work/bad_tc_use.log" >&2
+  echo "ERROR: runtime use ignored malformed quickpack.yaml!" >&2
+  exit 1
+fi
+rm -f "$marker"
+if (cd "$bad_tc_proj" && "$qpk" runtime install latest --repo "$url" --commit "$prior_sha" --allow-builds) >"$work/bad_tc_inst.log" 2>&1; then
+  cat "$work/bad_tc_inst.log" >&2
+  echo "ERROR: runtime install ignored malformed quickpack.yaml!" >&2
+  exit 1
+fi
+test ! -e "$marker"
 echo 'PASS #502 / py-runtime: Python binding and qpk run resolve runtime library identically'
 
 # R24: hf deps without immutable commit/sha256 pins fail closed before fetch/build.
