@@ -85,6 +85,23 @@ def dtype_facts(mx, np):
             "arange_promote": mx.arange(0, 5, 1.5), "broadcast": mx.broadcast_shapes((2, 1), (3,))}
 
 
+DTYPES = ("bool_", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64",
+          "float16", "float32", "float64", "bfloat16", "complex64")
+
+
+@case("arrays")
+def dtype_pairs(mx, np):
+    # Every cell of the promotion table (src/dtype_bridge.cpp promote_types, from Quicksilver's
+    # dtype_rules table), through mx.result_type and mx.can_cast on each ordered dtype pair.
+    out = {}
+    for a in DTYPES:
+        for b in DTYPES:
+            ta, tb = getattr(mx, a), getattr(mx, b)
+            out[f"result_type({a},{b})"] = str(mx.result_type(ta, tb))
+            out[f"can_cast({a},{b})"] = mx.can_cast(ta, tb)
+    return out
+
+
 @case("arrays")
 def astype_and_weak_scalars(mx, np):
     a = mx.array([1, 2, 3], dtype=mx.int8)
@@ -221,6 +238,26 @@ def fast_metal_kernel(mx, np):
     out = kernel(inputs=[a], template=[("T", mx.float32), ("OFFSET", 2)], grid=(16, 1, 1),
                  threadgroup=(16, 1, 1), output_shapes=[a.shape], output_dtypes=[a.dtype])
     return {"out": out[0]}
+
+
+@case("fast")
+def fast_metal_kernel_cpu_stream(mx, np):
+    # MLX 0.33.0 runs a metal_kernel call that names no stream on the GPU's default stream, also
+    # inside `with mx.stream(mx.cpu)` (src/kernels.cpp resolves the stream); the op after it
+    # runs on the CPU.
+    source = """
+        uint elem = thread_position_in_grid.x;
+        out[elem] = inp[elem] * T(3) - T(1);
+    """
+    kernel = mx.fast.metal_kernel(name="smoke_cpu_stream", input_names=["inp"],
+                                  output_names=["out"], source=source)
+    a = mx.arange(16, dtype=mx.float32) / 4
+    with mx.stream(mx.cpu):
+        out = kernel(inputs=[a], template=[("T", mx.float32)], grid=(16, 1, 1),
+                     threadgroup=(16, 1, 1), output_shapes=[a.shape], output_dtypes=[a.dtype])
+        after = out[0] + 1
+        device = str(mx.default_device())
+    return {"out": out[0], "after": after, "device": device}
 
 
 # --- random -----------------------------------------------------------------
@@ -595,8 +632,12 @@ def compare(argv):
 
 def selfcheck(pkg):
     """Binding-only checks with no stock reference: each must hold on every build. The config
-    refusal (src/config.cpp) accepts only oMLX's (MLX_SDPA_PAD_HEAD_DIM, 1)."""
+    refusal (src/config.cpp) accepts only oMLX's (MLX_SDPA_PAD_HEAD_DIM, 1). Host buffers are
+    read-only (vendor/python/src/buffer.h, convert.cpp): stock MLX's are writable, but mlx-c hands
+    out const data pointers and Quicksilver maps loaded weights read-only."""
     sys.path.insert(0, os.path.abspath(pkg))
+    import ctypes
+    import numpy as np
     import mlx.core as mx
     checks = []
 
@@ -619,11 +660,92 @@ def selfcheck(pkg):
     raises("update(MLX_SDPA_PAD_HEAD_DIM, 2)", lambda: mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 2))
     raises("update(SOME_OTHER_KEY, 1)", lambda: mx.config.update("SOME_OTHER_KEY", 1))
     accepted("update(MLX_SDPA_PAD_HEAD_DIM, 1)", lambda: mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 1))
+
+    def read_only(label, view, write):
+        """A view of an mx.array's host buffer refuses a write, as numpy does for read-only
+        buffers; a refused export of a writable buffer counts too."""
+        try:
+            write(view())
+        except (ValueError, TypeError, BufferError) as e:
+            checks.append((label, True, f"raised {type(e).__name__}"))
+        else:
+            checks.append((label, False, "written, should be read-only"))
+
+    def set0(v):
+        v[0] = 9
+
+    x = mx.arange(4, dtype=mx.float32)
+    read_only("memoryview(x)", lambda: memoryview(x), set0)
+    read_only("np.array(x, copy=False)", lambda: np.array(x, copy=False), set0)
+    read_only("np.asarray(x)", lambda: np.asarray(x), set0)
+    read_only("x.__array__()", lambda: x.__array__(), set0)
+    read_only("x.__getstate__()", lambda: x.__getstate__()[0], set0)
+    read_only("np.from_dlpack(x, device='cpu')", lambda: np.from_dlpack(x, device="cpu"), set0)
+    read_only("ctypes from_buffer(x)", lambda: (ctypes.c_float * 4).from_buffer(x), set0)
+
+    def copy_writable():
+        y = mx.arange(4, dtype=mx.float32)
+        for c in (np.array(y), np.array(y, copy=True)):
+            c[0] = 9
+            assert c[0] == 9 and y[0].item() == 0, "the copy shares the array's buffer"
+    accepted("np.array(x) copy is writable", copy_writable)
+
+    class DLTensor(ctypes.Structure):
+        _fields_ = [("data", ctypes.c_void_p), ("device_type", ctypes.c_int32),
+                    ("device_id", ctypes.c_int32), ("ndim", ctypes.c_int32),
+                    ("dtype", ctypes.c_uint8 * 4), ("shape", ctypes.c_void_p),
+                    ("strides", ctypes.c_void_p), ("byte_offset", ctypes.c_uint64)]
+
+    def dlpack_copy_writable(src):
+        """__dlpack__(copy=True) owns its storage, so it is writable, as stock's is. The capsule
+        is legacy DLPack, which has no read-only flag (numpy imports every legacy capsule
+        read-only), so the check writes through the capsule's data pointer."""
+        def check():
+            before = np.array(src)
+            cap = src.__dlpack__(copy=True)
+            get = ctypes.pythonapi.PyCapsule_GetPointer
+            get.restype, get.argtypes = ctypes.c_void_p, [ctypes.py_object, ctypes.c_char_p]
+            t = DLTensor.from_address(get(cap, b"dltensor"))
+            shape = [ctypes.cast(t.shape, ctypes.POINTER(ctypes.c_int64))[i] for i in range(t.ndim)]
+            if t.strides:
+                strides = [ctypes.cast(t.strides, ctypes.POINTER(ctypes.c_int64))[i]
+                           for i in range(t.ndim)]
+            else:
+                strides = [int(np.prod(shape[i + 1:])) for i in range(t.ndim)]
+            out = ctypes.cast(t.data + t.byte_offset, ctypes.POINTER(ctypes.c_float))
+            got = np.array([out[int(np.dot(i, strides))] for i in np.ndindex(*shape)])
+            assert shape == list(before.shape) and (got == before.ravel()).all(), "wrong values"
+            out[0] = 9.0
+            assert out[0] == 9.0, "the copy did not take the write"
+            assert (np.array(src) == before).all(), "the write reached the source array"
+        return check
+    accepted("x.__dlpack__(copy=True) is writable",
+             dlpack_copy_writable(mx.arange(4, dtype=mx.float32)))
+    accepted("x.T.__dlpack__(copy=True) is writable",
+             dlpack_copy_writable(mx.arange(6, dtype=mx.float32).reshape(2, 3).T))
+    accepted("x[::-1].__dlpack__(copy=True) is writable",
+             dlpack_copy_writable(mx.arange(5, dtype=mx.float32)[::-2]))
+
+    # A loaded array: on Quicksilver, a view of a read-only file mapping.
+    p = os.path.join(tempfile.mkdtemp(), "w.safetensors")
+    write_safetensors(p, {"w": ("F32", (4,), np.arange(4, dtype=np.float32).tobytes())},
+                      {"format": "mlx"})
+    try:
+        w = mx.load(p)["w"]
+    except RuntimeError as e:
+        if "not exported by libquicksilver" not in str(e):
+            raise
+        checks.append(("loaded arrays", None, str(e)))
+    else:
+        read_only("np.array(loaded, copy=False)", lambda: np.array(w, copy=False), set0)
+        read_only("memoryview(loaded)", lambda: memoryview(w), set0)
+        accepted("loaded.__dlpack__(copy=True) is writable", dlpack_copy_writable(w))
     print(f"selfcheck: {mx.__file__}")
     for label, ok, detail in checks:
-        print(f"{'pass' if ok else 'FAIL':5} {label}: {detail}")
-    bad = sum(1 for _, ok, _ in checks if not ok)
-    print(f"\n{len(checks) - bad} pass, {bad} fail")
+        print(f"{'skip' if ok is None else 'pass' if ok else 'FAIL':5} {label}: {detail}")
+    bad = sum(1 for _, ok, _ in checks if ok is False)
+    skipped = sum(1 for _, ok, _ in checks if ok is None)
+    print(f"\n{len(checks) - bad - skipped} pass, {bad} fail, {skipped} skip")
     return 1 if bad else 0
 
 

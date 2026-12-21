@@ -18,7 +18,7 @@ struct ArrayHandle {
   Strides strides;
   array::Flags flags{true, true, true};
   size_t data_size{0};
-  void* data{nullptr};
+  const void* data{nullptr};
 
   explicit ArrayHandle(void* ctx) : a{ctx} {
     size_t nd = MLXC_FN(mlx_array_ndim)(a);
@@ -77,7 +77,7 @@ struct ArrayHandle {
     flags.row_contiguous = row;
     flags.col_contiguous = col;
     flags.contiguous = row || col || (size > 0 && no_broadcast == span);
-    data = const_cast<uint8_t*>(MLXC_FN(mlx_array_data_uint8)(a));
+    data = MLXC_FN(mlx_array_data_uint8)(a);
     if (data == nullptr && size > 0) {
       bridge::raise("mlx_array_data_uint8");
     }
@@ -165,7 +165,7 @@ void array::eval() {
   h_->eval();
 }
 
-void* array::raw_data() {
+const void* array::raw_data() const {
   h_->eval();
   return h_->data;
 }
