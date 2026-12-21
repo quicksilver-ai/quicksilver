@@ -5443,6 +5443,53 @@ test "QP-OR-1: catches every errno-level and domain absent marker in packages/qu
         try expectSingleFinding(&r, "QP-OR-1", 2, 22, "probe");
     }
 
+    // String-literal error-name comparison bypasses (e.g. `@errorName(err)` vs `"NotFound"`) are caught by QP-OR-1S.
+    {
+        const qpor1s = findLiveRow("QP-OR-1S") orelse return error.MissingQpOr1SRow;
+        try std.testing.expectEqual(@as(usize, 1), qpor1s.scope.len);
+        try std.testing.expectEqualStrings("packages/quickpack/src/", qpor1s.scope[0]);
+        try std.testing.expect(!qpor1s.include_tests);
+        try std.testing.expectEqual(@as(usize, 0), qpor1s.allow.len);
+        const s_single = [_]zc.Row{qpor1s};
+
+        const exact_bypass =
+            "const std = @import(\"std\");\n" ++
+            "pub fn probeD(err: anyerror) bool {\n" ++
+            "    return std.mem.eql(u8, @errorName(err), \"NotFound\");\n" ++
+            "}\n";
+        try expectCleanParse(a, exact_bypass);
+        var r_exact = try zc.checkSource(a, "packages/quickpack/src/probe_fixture.zig", exact_bypass, &s_single, NO_ALLOW);
+        defer r_exact.deinit(a);
+        try expectSingleFinding(&r_exact, "QP-OR-1S", 3, 45, "probeD");
+
+        for (markers) |marker| {
+            const src = try std.fmt.allocPrint(
+                a,
+                "const std = @import(\"std\");\npub fn probeS(err: anyerror) bool {{\n    return std.mem.eql(u8, @errorName(err), \"{s}\");\n}}\n",
+                .{marker},
+            );
+            defer a.free(src);
+            try expectCleanParse(a, src);
+            var r = try zc.checkSource(a, "packages/quickpack/src/probe_fixture.zig", src, &s_single, NO_ALLOW);
+            defer r.deinit(a);
+            try expectSingleFinding(&r, "QP-OR-1S", 3, 45, "probeS");
+        }
+
+        // Test blocks are skipped (`include_tests = false`), and unrelated strings pass.
+        const s_green =
+            "const std = @import(\"std\");\n" ++
+            "pub fn ok(err: anyerror) bool {\n" ++
+            "    return std.mem.eql(u8, @errorName(err), \"OtherError\");\n" ++
+            "}\n" ++
+            "test \"string ok in test\" {\n" ++
+            "    _ = \"NotFound\";\n" ++
+            "}\n";
+        try expectCleanParse(a, s_green);
+        var r_g = try zc.checkSource(a, "packages/quickpack/src/probe_fixture.zig", s_green, &s_single, NO_ALLOW);
+        defer r_g.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_g.findings.items.len);
+    }
+
     // Green fixture: legitimate fsopen.readOptional / statOptional callers produce 0 findings.
     {
         const green =
