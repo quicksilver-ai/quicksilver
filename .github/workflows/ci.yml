@@ -324,6 +324,27 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Resolve pinned Linux tool cache keys
+        id: linux-pins
+        run: |
+          test "$(uname -s)-$(uname -m)" = "Linux-aarch64"
+          zig_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 zig)
+          zig_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir zig)
+          sc_sha=$(bash scripts/ci/fetch-pinned.sh --sha256 shellcheck)
+          sc_cache_dir=$(bash scripts/ci/fetch-pinned.sh --cache-dir shellcheck)
+          echo "zig_sha=${zig_sha}" >> "$GITHUB_OUTPUT"
+          echo "zig_cache_dir=${zig_cache_dir}" >> "$GITHUB_OUTPUT"
+          echo "sc_sha=${sc_sha}" >> "$GITHUB_OUTPUT"
+          echo "sc_cache_dir=${sc_cache_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Zig and ShellCheck downloads (Linux-aarch64)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.linux-pins.outputs.zig_cache_dir }}
+            ${{ steps.linux-pins.outputs.sc_cache_dir }}
+          key: qs-linux-arm64-tools-${{ steps.linux-pins.outputs.zig_sha }}-${{ steps.linux-pins.outputs.sc_sha }}
+
       - name: Install pinned Zig 0.17.1
         run: |
           test "$(uname -s)-$(uname -m)" = "Linux-aarch64"
