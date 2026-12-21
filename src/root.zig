@@ -187,6 +187,7 @@ pub const Context = struct {
             stream.vt.residencyAdd,
             stream.vt.residencyRemove,
             stream.vt.residencyCommit,
+            try dev.ledger(),
         );
         return .{
             .allocator = allocator,
@@ -243,20 +244,12 @@ pub const Context = struct {
         return SlabPool.createForContext(allocator, self);
     }
 
-    pub fn makeBufferResident(self: *Context, buf_raw: *anyopaque) void {
-        self.queue.makeBufferResident(buf_raw);
-    }
-
-    pub fn evictBufferResident(self: *Context, buf_raw: *anyopaque) void {
-        self.queue.evictBufferResident(buf_raw);
-    }
-
     pub fn commitResidency(self: *Context) void {
         self.queue.commitResidency();
     }
 
     pub fn invalidateExternalRange(self: *Context, ptr: *const anyopaque, nbytes: usize) void {
-        self.wraps.invalidateRange(ptr, nbytes, self.queue.supportsResidency());
+        self.wraps.invalidateRange(ptr, nbytes);
     }
 
     pub fn allocBuffer(self: *Context, length: usize) Error!Buffer {

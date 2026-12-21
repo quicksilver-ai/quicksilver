@@ -1156,29 +1156,31 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const st_before_workers = qs.backend.metal.residencyStatsForTest(q_primary.raw) orelse return error.MissingResidencySet;
     try std.testing.expectEqual(@as(u32, 1), st_before_workers.refs);
 
-    var b1 = try qs.Buffer.alloc(dev, 4096);
+    const hc_primary = try qs.HoldContext.createForQueue(q_primary.raw, q_primary.vt.residencyAdd, q_primary.vt.residencyRemove, q_primary.vt.residencyCommit, try dev.ledger());
+    defer hc_primary.destroy();
+    var b1 = try qs.Buffer.allocWithHoldContext(dev, 4096, hc_primary);
     defer b1.deinit();
-    var b2 = try qs.Buffer.alloc(dev, 4096);
+    var b2 = try qs.Buffer.allocWithHoldContext(dev, 4096, hc_primary);
     defer b2.deinit();
 
     // Concurrent make/evict/commit on one queue's QsResidencyState.
     const WorkerCtx = struct {
         q: qs.Stream,
-        buf: *anyopaque,
+        buf: *qs.Buffer,
     };
     const worker_fn = struct {
         fn run(wctx: WorkerCtx) void {
             for (0..64) |_| {
-                wctx.q.makeBufferResident(wctx.buf);
+                _ = wctx.buf.tryMakeResident();
                 wctx.q.commitResidency();
-                wctx.q.evictBufferResident(wctx.buf);
+                _ = wctx.buf.evictResidency();
                 wctx.q.commitResidency();
             }
         }
     }.run;
 
-    const t1 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = b1.raw }});
-    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = b2.raw }});
+    const t1 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = &b1 }});
+    const t2 = try std.Thread.spawn(.{}, worker_fn, .{WorkerCtx{ .q = q_primary, .buf = &b2 }});
     t1.join();
     t2.join();
 
@@ -1203,7 +1205,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const out_u32 = b2.sliceAs(u32, 4).?;
     out_u32[0] = 0;
 
-    q_primary.makeBufferResident(b2.raw);
+    try std.testing.expect(b2.tryMakeResident());
     const st_dirty = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
     try std.testing.expect(st_dirty.dirty);
     const commits_before = st_dirty.commits;
@@ -1250,7 +1252,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
         var out_buf = try ctx_two.allocBuffer(4096);
         const out2_u32 = out_buf.sliceAs(u32, 4).?;
         out2_u32[0] = 0;
-        ctx_two.makeBufferResident(out_buf.raw);
+        try std.testing.expect(out_buf.tryMakeResident());
 
         const pso_two = try ctx_two.pipelines.getOrCompile(ctx_two.dev, msl, "rset_write_k", .precise);
         var gate_ev = try ctx_two.dev.createSharedEvent();
@@ -1594,7 +1596,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
 
     const backing = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL_BYTES);
     defer std.testing.allocator.free(backing);
-    defer ctx.wraps.invalidateRange(backing.ptr, TOTAL_BYTES, false);
+    defer ctx.wraps.invalidateRange(backing.ptr, TOTAL_BYTES);
     const backing_f32: [*]f32 = @ptrCast(@alignCast(backing.ptr));
 
     // (a) Wrap whole [0, 64 KiB) then inner slice [16 KiB, 32 KiB) through `WrapCache`.
@@ -1743,7 +1745,7 @@ test "gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse con
     {
         const backing_b = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), TOTAL_BYTES);
         defer std.testing.allocator.free(backing_b);
-        defer ctx.wraps.invalidateRange(backing_b.ptr, TOTAL_BYTES, false);
+        defer ctx.wraps.invalidateRange(backing_b.ptr, TOTAL_BYTES);
         const b_f32: [*]f32 = @ptrCast(@alignCast(backing_b.ptr));
         @memset(b_f32[0..N_WHOLE], -2.0);
 

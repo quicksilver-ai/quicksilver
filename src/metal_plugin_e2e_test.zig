@@ -110,8 +110,10 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     const out_u32 = out_buf.sliceAs(u32, 64).?;
     @memset(out_u32, 0);
 
-    ctx.makeBufferResident(out_buf.raw);
-    ctx.commitResidency();
+    if (ctx.queue.supportsResidency()) {
+        try std.testing.expect(out_buf.tryMakeResident());
+        ctx.commitResidency();
+    }
 
     const test_ticket = qs.op_contract.mintTestTicket();
     {
@@ -164,8 +166,10 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
         try std.testing.expectEqual(@as(u32, 0x2000 + @as(u32, @intCast(i))), out_u32[i]);
     }
 
-    ctx.evictBufferResident(out_buf.raw);
-    ctx.commitResidency();
+    if (ctx.queue.supportsResidency()) {
+        try std.testing.expect(out_buf.evictResidency());
+        ctx.commitResidency();
+    }
 
     // 6. `lastError()` comes from the plugin image on compile failure (`P001` closed).
     try std.testing.expectError(

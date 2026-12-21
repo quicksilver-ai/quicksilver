@@ -879,17 +879,17 @@ pub const SlabPool = struct {
     }
 
     /// Evict residency (without freeing warm slabs) from idle pooled slabs (`buckets` and
-    /// `wide_idle`) until `alloc_hold_ctx.residentBytes() <= alloc_hold_ctx.residencyBudget()` (`#554`).
+    /// `wide_idle`) until `alloc_hold_ctx.wiredBytes() <= alloc_hold_ctx.wiredLimit()` (`#554`, `#1056`).
     pub fn trimResidencyToBudget(self: *SlabPool) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.closed) return;
-        self.trimIdleResidencyToTargetLocked(self.alloc_hold_ctx.residencyBudget());
+        self.trimIdleResidencyToTargetLocked(std.math.lossyCast(usize, self.alloc_hold_ctx.wiredLimit()));
     }
 
     /// Evict residency from idle pooled slabs (`buckets` and `wide_idle`) down to `target_bytes`
-    /// BEFORE lowering `HoldContext.setResidencyBudget(target_bytes)` so idle cached slabs are
-    /// always unwired before live weights or arenas (`#554`).
+    /// BEFORE lowering `MemoryLedger.setWiredLimit(target_bytes)` + `syncWiredToLedger()` so idle
+    /// cached slabs are always unwired before live weights or arenas (`#554`, `#1056`).
     pub fn trimResidencyToLimit(self: *SlabPool, target_bytes: usize) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -1172,10 +1172,14 @@ pub const SlabPool = struct {
         return if (self.slc_exclusive_bytes > 0) self.slc_exclusive_bytes else DEFAULT_HUGE_EVICT_MIN_BYTES;
     }
 
+    fn canEverFitUnreservedWired(hc: *const hold.HoldContext, extra_bytes: usize) bool {
+        return @as(u64, @intCast(extra_bytes)) <= hc.wiredUnreservedCap();
+    }
+
     fn tryRegisterSlabResidency(self: *SlabPool, buf: *buffer.Buffer) bool {
         if (buf.tryMakeResident()) return true;
         if (!self.queue.supportsResidency() or buf.len == 0) return false;
-        if (buf.len > self.alloc_hold_ctx.residencyBudget()) return false;
+        if (!canEverFitUnreservedWired(self.alloc_hold_ctx, buf.len)) return false;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.closed) return false;
@@ -1186,76 +1190,86 @@ pub const SlabPool = struct {
     fn tryRegisterSlabResidencyLocked(self: *SlabPool, buf: *buffer.Buffer) bool {
         if (buf.tryMakeResident()) return true;
         if (!self.queue.supportsResidency() or buf.len == 0) return false;
-        if (buf.len > self.alloc_hold_ctx.residencyBudget()) return false;
+        if (!canEverFitUnreservedWired(self.alloc_hold_ctx, buf.len)) return false;
         self.trimIdleResidencyForLocked(buf.len);
         return buf.tryMakeResident();
     }
 
+    /// Evict one idle pooled slab's residency (never freeing the buffer or touching busy slabs)
+    /// in huge-first (`wide_idle` and `>= slc_exclusive_bytes` buckets), oldest-LRU order.
+    fn evictOneIdleResidencyLocked(self: *SlabPool, huge_evict_min: usize) bool {
+        var best_huge_is_wide = false;
+        var best_huge_class: ?usize = null;
+        var best_huge_idx: usize = 0;
+        var best_huge_lru: u64 = std.math.maxInt(u64);
+
+        var best_any_class: ?usize = null;
+        var best_any_idx: usize = 0;
+        var best_any_lru: u64 = std.math.maxInt(u64);
+
+        // Scan `wide_idle` first (all wide-reserve slabs are huge) alongside huge buckets.
+        for (self.wide_idle.items, 0..) |ent, idx| {
+            if (!ent.buf.isResident()) continue;
+            if (!isSlabSoleIdleForFree(&ent.buf)) continue;
+            if (ent.lru_seq < best_huge_lru) {
+                best_huge_lru = ent.lru_seq;
+                best_huge_is_wide = true;
+                best_huge_class = 0;
+                best_huge_idx = idx;
+            }
+        }
+
+        for (&self.buckets, 0..) |*bucket, cidx| {
+            const is_huge = CLASS_SIZES[cidx] >= huge_evict_min;
+            for (bucket.items, 0..) |ent, idx| {
+                if (!ent.buf.isResident()) continue;
+                if (!isSlabSoleIdleForFree(&ent.buf)) continue;
+                if (is_huge) {
+                    if (ent.lru_seq < best_huge_lru) {
+                        best_huge_lru = ent.lru_seq;
+                        best_huge_is_wide = false;
+                        best_huge_class = cidx;
+                        best_huge_idx = idx;
+                    }
+                } else if (best_huge_class == null) {
+                    if (ent.lru_seq < best_any_lru) {
+                        best_any_lru = ent.lru_seq;
+                        best_any_class = cidx;
+                        best_any_idx = idx;
+                    }
+                }
+            }
+        }
+
+        if (best_huge_is_wide) {
+            return self.wide_idle.items[best_huge_idx].buf.evictResidency();
+        }
+        const cidx = best_huge_class orelse (best_any_class orelse return false);
+        const victim_idx = if (best_huge_class != null) best_huge_idx else best_any_idx;
+        return self.buckets[cidx].items[victim_idx].buf.evictResidency();
+    }
+
     /// Evict residency (never freeing buffers or touching busy slabs) from idle pooled slabs in
     /// huge-first (`wide_idle` and `>= slc_exclusive_bytes` buckets), oldest-LRU order until
-    /// `residentBytes() + extra_bytes <= residencyBudget()`.
+    /// `wiredHeadroom() >= extra_bytes` (or no idle resident slabs remain).
     fn trimIdleResidencyForLocked(self: *SlabPool, extra_bytes: usize) void {
-        const budget = self.alloc_hold_ctx.residencyBudget();
-        if (extra_bytes > budget) return;
-        self.trimIdleResidencyToTargetLocked(budget - extra_bytes);
+        const hc = self.alloc_hold_ctx;
+        if (!hc.hasOwnerResidency()) return;
+        if (!canEverFitUnreservedWired(hc, extra_bytes)) return;
+        const extra_u64: u64 = @intCast(extra_bytes);
+        const huge_evict_min = self.hugeEvictThresholdLocked();
+        while (hc.wiredHeadroom() < extra_u64) {
+            if (!self.evictOneIdleResidencyLocked(huge_evict_min)) break;
+        }
     }
 
     fn trimIdleResidencyToTargetLocked(self: *SlabPool, target: usize) void {
         const hc = self.alloc_hold_ctx;
         if (!hc.hasOwnerResidency()) return;
+        const target_u64: u64 = @intCast(target);
         const huge_evict_min = self.hugeEvictThresholdLocked();
-
-        while (hc.residentBytes() > target) {
-            var best_huge_is_wide = false;
-            var best_huge_class: ?usize = null;
-            var best_huge_idx: usize = 0;
-            var best_huge_lru: u64 = std.math.maxInt(u64);
-
-            var best_any_class: ?usize = null;
-            var best_any_idx: usize = 0;
-            var best_any_lru: u64 = std.math.maxInt(u64);
-
-            // Scan `wide_idle` first (all wide-reserve slabs are huge) alongside huge buckets.
-            for (self.wide_idle.items, 0..) |ent, idx| {
-                if (!ent.buf.isResident()) continue;
-                if (!isSlabSoleIdleForFree(&ent.buf)) continue;
-                if (ent.lru_seq < best_huge_lru) {
-                    best_huge_lru = ent.lru_seq;
-                    best_huge_is_wide = true;
-                    best_huge_class = 0;
-                    best_huge_idx = idx;
-                }
-            }
-
-            for (&self.buckets, 0..) |*bucket, cidx| {
-                const is_huge = CLASS_SIZES[cidx] >= huge_evict_min;
-                for (bucket.items, 0..) |ent, idx| {
-                    if (!ent.buf.isResident()) continue;
-                    if (!isSlabSoleIdleForFree(&ent.buf)) continue;
-                    if (is_huge) {
-                        if (ent.lru_seq < best_huge_lru) {
-                            best_huge_lru = ent.lru_seq;
-                            best_huge_is_wide = false;
-                            best_huge_class = cidx;
-                            best_huge_idx = idx;
-                        }
-                    } else if (best_huge_class == null) {
-                        if (ent.lru_seq < best_any_lru) {
-                            best_any_lru = ent.lru_seq;
-                            best_any_class = cidx;
-                            best_any_idx = idx;
-                        }
-                    }
-                }
-            }
-
-            if (best_huge_is_wide) {
-                if (!self.wide_idle.items[best_huge_idx].buf.evictResidency()) break;
-                continue;
-            }
-            const cidx = best_huge_class orelse (best_any_class orelse break);
-            const victim_idx = if (best_huge_class != null) best_huge_idx else best_any_idx;
-            if (!self.buckets[cidx].items[victim_idx].buf.evictResidency()) break;
+        while (hc.wiredBytes() > target_u64) {
+            if (!self.evictOneIdleResidencyLocked(huge_evict_min)) break;
         }
     }
 

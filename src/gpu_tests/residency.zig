@@ -650,7 +650,7 @@ test "gpu: residency #528 Metal handler runs on queue-released CB with residency
 
         fn onDrop(h: *qs.Hold) void {
             const self: *@This() = @fieldParentPtr("hold", h);
-            self.q_res.evictBufferResident(self.buf.raw);
+            _ = self.buf.evictResidency();
             self.q_res.commitResidency();
             self.buf.deinit();
             self.ran.store(true, .release);
@@ -662,13 +662,15 @@ test "gpu: residency #528 Metal handler runs on queue-released CB with residency
     // is released BEFORE the CB finishes.
     var q_primary = try dev.createStream();
     defer q_primary.deinit();
+    const hc_primary = try qs.HoldContext.createForQueue(q_primary.raw, q_primary.vt.residencyAdd, q_primary.vt.residencyRemove, q_primary.vt.residencyCommit, try dev.ledger());
+    defer hc_primary.destroy();
     var q_cb = try dev.createStream();
 
-    const hc = try qs.HoldContext.createForQueue(q_cb.raw, q_cb.vt.residencyAdd, q_cb.vt.residencyRemove, q_cb.vt.residencyCommit);
+    const hc = try qs.HoldContext.createForQueue(q_cb.raw, q_cb.vt.residencyAdd, q_cb.vt.residencyRemove, q_cb.vt.residencyCommit, try dev.ledger());
     defer hc.destroy();
 
-    const buf = try qs.Buffer.alloc(dev, 4096);
-    q_primary.makeBufferResident(buf.raw);
+    var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc_primary);
+    _ = buf.tryMakeResident();
 
     var handler_ran: std.atomic.Value(bool) = .init(false);
     const ph = try std.heap.c_allocator.create(ProbeHold);
@@ -987,13 +989,15 @@ test "gpu: residency rev3.0 T13 (#668): failed NativeGraph.finalizeCapture evict
     {
         var dev = try qs.Device.initBackend(.metal);
         defer dev.deinit();
-        var buf = try qs.Buffer.alloc(dev, 4096);
+        const hc_probe = try qs.HoldContext.createForQueue(q_stream.raw, q_stream.vt.residencyAdd, q_stream.vt.residencyRemove, q_stream.vt.residencyCommit, try dev.ledger());
+        defer hc_probe.destroy();
+        var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc_probe);
         defer buf.deinit();
-        q_stream.makeBufferResident(buf.raw);
+        try std.testing.expect(buf.tryMakeResident());
         q_stream.commitResidency();
         const contains_after_add = qs.backend.metal.residencyContainsForTest(q_raw, buf.raw) orelse return error.MissingResidencyProbe;
         try std.testing.expect(contains_after_add);
-        q_stream.evictBufferResident(buf.raw);
+        try std.testing.expect(buf.evictResidency());
         q_stream.commitResidency();
         const contains_after_evict = qs.backend.metal.residencyContainsForTest(q_raw, buf.raw) orelse return error.MissingResidencyProbe;
         try std.testing.expect(!contains_after_evict);
@@ -2085,6 +2089,18 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
     const rec_ws = m.runtimeRecommendedWorkingSetForTest();
     if (rec_ws > 0) {
         try std.testing.expectEqual(rec_ws, m.runtimeResidencyBudgetForTest());
+        // #1056 N2: maxRecommendedWorkingSet() reports ledger.budgetBytes() so setting
+        // wired_limit to max_recommended_working_set_size succeeds and +4096 fails.
+        try std.testing.expectEqual(rec_ws, m.maxRecommendedWorkingSet());
+        var prev_w_max: usize = 999;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_w_max, rec_ws));
+        try std.testing.expectEqual(@as(usize, 0), prev_w_max);
+        var prev_w_over: usize = 999;
+        try std.testing.expect(m.mlx_set_wired_limit(&prev_w_over, rec_ws +| 4096) != 0);
+        // Restore tracked wired_limit to 0 so section 2 observes the clean baseline.
+        var prev_w_reset: usize = 999;
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_w_reset, 0));
+        try std.testing.expectEqual(rec_ws, prev_w_reset);
     }
     var cached_before: usize = 0;
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_get_cache_memory(&cached_before));
