@@ -663,7 +663,7 @@ pub fn resolveDeclarationWithEnvAlloc(
     var out_buf: [1024]u8 = undefined;
     var res = (if (is_tty and io_opt != null) blk_tty: {
         var stdin_r = std.Io.File.stdin().reader(io_opt.?, &in_buf);
-        var stderr_w = std.Io.File.stderr().writer(io_opt.?, &out_buf);
+        var stderr_w = std.Io.File.stderr().writerStreaming(io_opt.?, &out_buf);
         break :blk_tty resolveDeviceInteractiveAlloc(
             allocator,
             io_opt,

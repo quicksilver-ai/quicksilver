@@ -8618,4 +8618,18 @@ pub const rows = [_]Row{
             },
         },
     },
+    .{
+        .id = "STDIO-1",
+        .added_by = "issue-1075",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = true,
+        .rule = .{
+            .no_method_on_call_result = .{
+                .factory_callees = &.{ "stdout", "stderr" },
+                .forbidden_methods = &.{ "writer", "writePositional", "writePositionalAll" },
+            },
+        },
+    },
 };
