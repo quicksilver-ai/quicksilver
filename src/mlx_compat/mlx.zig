@@ -4188,6 +4188,29 @@ pub fn mlx_stream_free(_: mlx_stream) callconv(.c) c_int {
     return 0;
 }
 
+pub const mlx_stream_thread_local = extern struct { ctx: ?*anyopaque = null };
+
+/// Stock makes a distinct stream per thread. Quicksilver has one stream per device, so a
+/// thread-local stream is that device's stream on every thread, as mlx_stream_new_device returns.
+pub fn mlx_stream_thread_local_new(dev: mlx_device) callconv(.c) mlx_stream_thread_local {
+    return .{ .ctx = mlx_stream_new_device(dev).ctx };
+}
+
+pub fn mlx_stream_thread_local_set(tls: *mlx_stream_thread_local, src: mlx_stream_thread_local) callconv(.c) c_int {
+    tls.* = src;
+    return 0;
+}
+
+pub fn mlx_stream_thread_local_free(_: mlx_stream_thread_local) callconv(.c) c_int {
+    return 0;
+}
+
+pub fn mlx_stream_from_thread_local(res: *mlx_stream, tls: mlx_stream_thread_local) callconv(.c) c_int {
+    if (tls.ctx == null) return failErr("[stream_from_thread_local] the thread-local stream handle is empty");
+    res.* = .{ .ctx = tls.ctx };
+    return 0;
+}
+
 pub fn noGpuBackend() bool {
     var avail: bool = false;
     _ = mlx_metal_is_available(&avail);
@@ -7647,6 +7670,66 @@ pub fn mlx_zeros(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtyp
     return 0;
 }
 
+/// Stock's zeros_like(a, dtype): zeros of a's shape in `dtype`.
+pub fn mlx_zeros_like_dtype(res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
+    const ab = boxFromArr(a) orelse return -1;
+    if (ab.storage == .empty) return failErr("[zeros_like] the array handle is empty");
+    var dims: [ext.types.MAX_DIMS]c_int = undefined;
+    for (ab.tensor.shapeSlice(), 0..) |d, i| dims[i] = d;
+    return mlx_zeros(res, &dims, ab.tensor.ndim, dtype, s);
+}
+
+pub fn mlx_zeros_like(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const ab = boxFromArr(a) orelse return -1;
+    if (ab.storage == .empty) return failErr("[zeros_like] the array handle is empty");
+    return mlx_zeros_like_dtype(res, a, fromQsDType(ab.tensor.dtype), s);
+}
+
+/// Stock's linspace (ops.cpp): one sample is start cast to `dtype`; otherwise, in float32,
+/// t = arange(num) / (endpoint ? num - 1 : num), and the result is astype((1 - t) * start + t * stop).
+pub fn mlx_linspace_endpoint(res: *mlx_array, start: f64, stop: f64, num: c_int, endpoint: bool, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
+    if (num < 0) return failErr("[linspace] number of samples must be non-negative.");
+    const start_f: f32 = @floatCast(start);
+    if (num == 1) {
+        const one = mlx_array_new_data(@ptrCast(&start_f), &[_]c_int{1}, 1, .float32);
+        defer _ = mlx_array_free(one);
+        return mlx_astype(res, one, dtype, s);
+    }
+    var tmp: [4]mlx_array = @splat(.{});
+    defer for (tmp) |t| {
+        _ = mlx_array_free(t);
+    };
+    const denom: f32 = @floatFromInt(if (endpoint) num - 1 else num);
+    const stop_f: f32 = @floatCast(stop);
+    tmp[0] = mlx_array_new_float(denom);
+    tmp[1] = mlx_array_new_float(1.0);
+    tmp[2] = mlx_array_new_float(start_f);
+    tmp[3] = mlx_array_new_float(stop_f);
+    var ar = mlx_array_new();
+    defer _ = mlx_array_free(ar);
+    if (mlx_arange(&ar, 0, @floatFromInt(num), 1, .float32, s) != 0) return -1;
+    var t = mlx_array_new();
+    defer _ = mlx_array_free(t);
+    if (mlx_divide(&t, ar, tmp[0], s) != 0) return -1;
+    var t_bar = mlx_array_new();
+    defer _ = mlx_array_free(t_bar);
+    if (mlx_subtract(&t_bar, tmp[1], t, s) != 0) return -1;
+    var lo = mlx_array_new();
+    defer _ = mlx_array_free(lo);
+    if (mlx_multiply(&lo, t_bar, tmp[2], s) != 0) return -1;
+    var hi = mlx_array_new();
+    defer _ = mlx_array_free(hi);
+    if (mlx_multiply(&hi, t, tmp[3], s) != 0) return -1;
+    var sum = mlx_array_new();
+    defer _ = mlx_array_free(sum);
+    if (mlx_add(&sum, lo, hi, s) != 0) return -1;
+    return mlx_astype(res, sum, dtype, s);
+}
+
+pub fn mlx_linspace(res: *mlx_array, start: f64, stop: f64, num: c_int, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
+    return mlx_linspace_endpoint(res, start, stop, num, true, dtype, s);
+}
+
 pub fn mlx_ones(res: *mlx_array, shape: ?[*]const c_int, shape_num: usize, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int {
     _ = s;
     if (shape_num > ext.types.MAX_DIMS) return -1;
@@ -8380,6 +8463,7 @@ pub fn mlx_power(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) cal
 pub fn mlx_remainder(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 9, false, s); }
 pub fn mlx_bitwise_and(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 10, false, s); }
 pub fn mlx_bitwise_xor(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 11, false, s); }
+pub fn mlx_bitwise_or(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 14, false, s); }
 pub fn mlx_left_shift(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 12, false, s); }
 pub fn mlx_right_shift(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int { return runBinaryOpOnStream(res, a, b, 13, false, s); }
 
