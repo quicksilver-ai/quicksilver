@@ -6,8 +6,9 @@
 Reads the authoritative variable name list from `qsenv-gen-docs --print-names`
 and scans non-Zig repository files (bindings, public C headers, scripts, CI
 workflows) for `QPK_*`, `QUICKSILVER_*`, `QUICKPACK_*`, `QUICKDEVICE_*`, and
-`QS_*` names, failing on any name not present in `qsenv.TABLE` or the explicit
-non-runtime constant/fixture list below.
+`QS_*` names, failing on any name not present in `qsenv.TABLE`, not `#define`d by a
+tracked C/C++/Metal header (those headers own their macro names), or not in the
+explicit non-runtime constant/fixture list below.
 """
 
 from __future__ import annotations
@@ -45,13 +46,8 @@ NON_TABLE_PREFIXES = (
 
 NON_TABLE_EXACT = {
     # Header include guard & Metal shader compile-policy macros
-    "QUICKSILVER_BACKEND_H",
-    "QS_BUF_IN",
-    "QS_BUF_OUT",
     "QS_FAST_MATH",
     "QS_FP_CONTRACT_ON",
-    "QS_KERNEL",
-    "QS_METAL_ATTRS",
     "QS_REQUIRE_PRECISE",
     # Standalone installer & release-qpk.yml packaging variables
     "QPK_ARCHIVE",
@@ -85,6 +81,12 @@ NON_TABLE_EXACT = {
 }
 
 SCAN_DIRS = ("bindings", "scripts", ".github/workflows")
+# Headers that own macro names: a name `#define`d in one of these is a macro, not an env var.
+MACRO_DIRS = ("include", "src", "packages")
+MACRO_SUFFIXES = (".h", ".hpp", ".metal")
+DEFINE_RE = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+((?:QPK|QUICKSILVER|QUICKPACK|QUICKDEVICE|QS)_[A-Z0-9_]+)", re.M
+)
 SCAN_SINGLE_FILES = ("include/quicksilver_backend.h",)
 SKIP_SUFFIXES = (".zig", ".metal", ".metallib", ".air", ".png", ".jpg", ".pdf", ".tar.gz")
 
@@ -102,15 +104,33 @@ def load_table_names(names_exe: str) -> set[str]:
     return names
 
 
-def is_allowed(name: str, table_names: set[str]) -> bool:
-    if name in table_names:
+def load_header_macros(repo_root: Path) -> set[str]:
+    """Macro names `#define`d by tracked headers under MACRO_DIRS (fails closed if git fails)."""
+    out = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "-z", "--", *MACRO_DIRS],
+        capture_output=True, check=True,
+    ).stdout.decode()
+    macros: set[str] = set()
+    for rel in out.split("\0"):
+        if rel.endswith(MACRO_SUFFIXES):
+            text = (repo_root / rel).read_text(encoding="utf-8", errors="ignore")
+            macros.update(DEFINE_RE.findall(text))
+    return macros
+
+
+def is_allowed(name: str, table_names: set[str], macros: frozenset[str] | set[str] = frozenset()) -> bool:
+    if name in table_names or name in macros:
+        return True
+    # A name ending in "_" that is a strict prefix of a header macro is that macro family
+    # (e.g. "QS_GREEDY_ARGMAX_" in scripts that match kernel names by prefix).
+    if name.endswith("_") and any(m.startswith(name) and m != name for m in macros):
         return True
     if name in NON_TABLE_EXACT:
         return True
     return any(name.startswith(prefix) for prefix in NON_TABLE_PREFIXES)
 
 
-def scan_file(path: Path, rel: str, table_names: set[str]) -> list[str]:
+def scan_file(path: Path, rel: str, table_names: set[str], macros: frozenset[str] | set[str] = frozenset()) -> list[str]:
     findings: list[str] = []
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
@@ -119,7 +139,7 @@ def scan_file(path: Path, rel: str, table_names: set[str]) -> list[str]:
     for lineno, line in enumerate(text.splitlines(), 1):
         for match in NAME_RE.finditer(line):
             name = match.group(0)
-            if not is_allowed(name, table_names):
+            if not is_allowed(name, table_names, macros):
                 findings.append(
                     f"{rel}:{lineno}: unknown env name '{name}' (not in qsenv.TABLE)"
                 )
@@ -168,6 +188,21 @@ def run_self_test(table_names: set[str]) -> int:
         if good_findings:
             print(f"FAIL self-test: valid QPK_DEVICE rejected: {good_findings}", file=sys.stderr)
             return 1
+
+        # Header-owned macro names: defined names and their "_"-ending family prefixes pass;
+        # undefined names and non-"_" partial names still fail.
+        macros = {"QS_SELFTEST_MACRO_TG256"}
+        ok_py = root / "ok.py"
+        ok_py.write_text('X = ("QS_SELFTEST_MACRO_TG256", "QS_SELFTEST_MACRO_")\n', encoding="utf-8")
+        if scan_file(ok_py, "ok.py", table_names, macros):
+            print("FAIL self-test: header-defined macro name rejected", file=sys.stderr)
+            return 1
+        bad_py = root / "bad.py"
+        bad_py.write_text('X = ("QS_SELFTEST_UNDEFINED", "QS_SELFTEST_MAC")\n', encoding="utf-8")
+        got = scan_file(bad_py, "bad.py", table_names, macros)
+        if not (any("QS_SELFTEST_UNDEFINED" in f for f in got) and any("'QS_SELFTEST_MAC'" in f for f in got)):
+            print(f"FAIL self-test: undefined or partial macro name accepted: {got}", file=sys.stderr)
+            return 1
     return 0
 
 
@@ -188,11 +223,12 @@ def main() -> int:
     findings: list[str] = []
     try:
         files_to_scan = iter_non_zig_files(repo_root)
-    except FileNotFoundError as exc:
+        macros = load_header_macros(repo_root)
+    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         print(f"check-env-names: FAIL ({exc})", file=sys.stderr)
         return 1
     for path, rel in files_to_scan:
-        findings.extend(scan_file(path, rel, table_names))
+        findings.extend(scan_file(path, rel, table_names, macros))
 
     if findings:
         for line in findings:
