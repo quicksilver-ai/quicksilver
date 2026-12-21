@@ -25,6 +25,7 @@ const ext = @import("../ext/root.zig");
 const root = @import("../root.zig");
 const kg_elem = @import("quickgroup_elem");
 pub const dtype_rules = @import("dtype_rules.zig");
+pub const array_format = @import("array_format.zig");
 
 // ── Exact `mlx-c` ABI Types (matching `include/mlx/c/*.h`) ───────────────────
 
@@ -4513,6 +4514,27 @@ pub fn mlx_version(str: *mlx_string) callconv(.c) c_int {
     return setString(str, "quicksilver-0.1.0");
 }
 
+/// Stock's array text (array_format.zig), read on the host through the view's strides once the
+/// array's pending writes are done.
+pub fn mlx_array_tostring(str: *mlx_string, arr: mlx_array) callconv(.c) c_int {
+    const box = boxFromArr(arr) orelse return -1;
+    if (box.storage == .empty) return failErr("[tostring] the array handle is empty");
+    ensureHostReadable(box) catch return -1;
+    const nothing = [_]u8{0};
+    const base: [*]const u8 = box.tensor.host_ptr orelse if (box.tensor.elemCount() == 0) &nothing else return -1;
+    const gpa = std.heap.c_allocator;
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    defer text.deinit(gpa);
+    array_format.write(&text, gpa, .{
+        .dtype = box.tensor.dtype,
+        .shape = box.tensor.shapeSlice(),
+        .strides = box.tensor.stridesSlice(),
+        .base = base,
+    }) catch return -1;
+    text.append(gpa, 0) catch return -1;
+    return setString(str, text.items[0 .. text.items.len - 1 :0].ptr);
+}
+
 // ── Array Lifecycle & Inspection API ─────────────────────────────────────────
 
 pub fn mlx_array_new() callconv(.c) mlx_array {
@@ -5749,19 +5771,30 @@ pub fn mlx_swapaxes(res: *mlx_array, a: mlx_array, axis1: c_int, axis2: c_int, s
     return mlx_transpose_axes(res, a, &axes, nd, s);
 }
 
-pub fn mlx_expand_dims(res: *mlx_array, a: mlx_array, axis: c_int, _: mlx_stream) callconv(.c) c_int {
+/// The owner of expand_dims. As stock does, each axis is normalized against the result's rank,
+/// the axes must name distinct positions, and each new axis is a size-1 view axis of stride 1.
+pub fn mlx_expand_dims_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, _: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
-    const new_nd: usize = @as(usize, src.tensor.ndim) + 1;
-    if (new_nd > ext.types.MAX_DIMS) return -1;
-    const ax = normAxis(axis, new_nd) orelse return -1;
+    const in_nd: usize = src.tensor.ndim;
+    if (axes_num > ext.types.MAX_DIMS - in_nd) return failErr("[expand_dims] the result has more dimensions than Quicksilver stores");
+    const out_nd: usize = in_nd + axes_num;
+    var inserted: [ext.types.MAX_DIMS]bool = @splat(false);
+    if (axes_num > 0) {
+        const ap = axes orelse return -1;
+        for (ap[0..axes_num]) |axis| {
+            const ax = normAxis(axis, out_nd) orelse return failErr("[expand_dims] axis out of bounds for the result's rank");
+            if (inserted[ax]) return failErr("[expand_dims] received duplicate axes");
+            inserted[ax] = true;
+        }
+    }
     var t = src.tensor;
-    t.ndim = @intCast(new_nd);
+    t.ndim = @intCast(out_nd);
     var si: usize = 0;
-    for (0..new_nd) |i| {
-        if (i == ax) {
+    for (0..out_nd) |i| {
+        if (inserted[i]) {
             t.shape[i] = 1;
-            t.strides[i] = 0;
+            t.strides[i] = 1;
         } else {
             t.shape[i] = src.tensor.shape[si];
             t.strides[i] = src.tensor.strides[si];
@@ -5773,21 +5806,35 @@ pub fn mlx_expand_dims(res: *mlx_array, a: mlx_array, axis: c_int, _: mlx_stream
     return 0;
 }
 
-pub fn mlx_squeeze(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_int {
+pub fn mlx_expand_dims(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
+    return mlx_expand_dims_axes(res, a, &[_]c_int{axis}, 1, s);
+}
+
+/// The owner of squeeze. As stock does, each axis must be in range and of size 1, and no axis may
+/// repeat; the view drops those axes and keeps the strides of the rest.
+pub fn mlx_squeeze_axes(res: *mlx_array, a: mlx_array, axes: ?[*]const c_int, axes_num: usize, _: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return -1;
-    var t = src.tensor;
-    var out_nd: usize = 0;
-    for (0..src.tensor.ndim) |i| {
-        if (src.tensor.shape[i] != 1) {
-            t.shape[out_nd] = src.tensor.shape[i];
-            t.strides[out_nd] = src.tensor.strides[i];
-            out_nd += 1;
+    const nd: usize = src.tensor.ndim;
+    var dropped: [ext.types.MAX_DIMS]bool = @splat(false);
+    if (axes_num > 0) {
+        const ap = axes orelse return -1;
+        for (ap[0..axes_num]) |axis| {
+            const ax = normAxis(axis, nd) orelse return failErr("[squeeze] axis out of bounds");
+            if (src.tensor.shape[ax] != 1) return failErr("[squeeze] cannot squeeze an axis whose size is not 1");
+            if (dropped[ax]) return failErr("[squeeze] received duplicate axes");
+            dropped[ax] = true;
         }
     }
-    for (out_nd..ext.types.MAX_DIMS) |i| {
-        t.shape[i] = 0;
-        t.strides[i] = 0;
+    var t = src.tensor;
+    t.shape = @splat(0);
+    t.strides = @splat(0);
+    var out_nd: usize = 0;
+    for (0..nd) |i| {
+        if (dropped[i]) continue;
+        t.shape[out_nd] = src.tensor.shape[i];
+        t.strides[out_nd] = src.tensor.strides[i];
+        out_nd += 1;
     }
     t.ndim = @intCast(out_nd);
     const view = makeViewBox(src, t) catch return -1;
@@ -5795,6 +5842,26 @@ pub fn mlx_squeeze(res: *mlx_array, a: mlx_array, _: mlx_stream) callconv(.c) c_
     return 0;
 }
 
+pub fn mlx_squeeze_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int {
+    return mlx_squeeze_axes(res, a, &[_]c_int{axis}, 1, s);
+}
+
+/// Squeezes every size-1 axis.
+pub fn mlx_squeeze(res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int {
+    const src = boxFromArr(a) orelse return -1;
+    var axes: [ext.types.MAX_DIMS]c_int = undefined;
+    var n: usize = 0;
+    for (src.tensor.shapeSlice(), 0..) |d, i| {
+        if (d != 1) continue;
+        axes[n] = @intCast(i);
+        n += 1;
+    }
+    return mlx_squeeze_axes(res, a, &axes, n, s);
+}
+
+/// The owner of broadcast views, with stock's layout: a target equal to the input's shape keeps
+/// the input's strides; otherwise every new or size-1 input axis has stride 0 (also where the
+/// target axis is 1), and an empty result has row-major strides.
 pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, shape_num: usize, _: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty or shape_num > ext.types.MAX_DIMS or shape_num < src.tensor.ndim) return -1;
@@ -5802,29 +5869,71 @@ pub fn mlx_broadcast_to(res: *mlx_array, a: mlx_array, shape: ?[*]const c_int, s
     t.ndim = @intCast(shape_num);
     t.shape = @splat(0);
     t.strides = @splat(0);
+    const lead = shape_num - src.tensor.ndim;
     if (shape_num > 0) {
         const sp = shape orelse return -1;
-        for (0..shape_num) |i| {
-            const target_d: i32 = @intCast(sp[i]);
+        for (sp[0..shape_num], 0..) |target_d, i| {
             if (target_d < 0) return -1;
             t.shape[i] = target_d;
-            if (i + src.tensor.ndim >= shape_num) {
-                const si = i + src.tensor.ndim - shape_num;
-                const sd = src.tensor.shape[si];
-                if (sd == target_d) {
-                    t.strides[i] = src.tensor.strides[si];
-                } else if (sd == 1) {
-                    t.strides[i] = 0;
-                } else {
-                    return -1;
-                }
-            } else {
-                t.strides[i] = 0;
-            }
+            if (i < lead) continue;
+            const sd = src.tensor.shape[i - lead];
+            if (sd != target_d and sd != 1) return -1;
+            t.strides[i] = if (sd == 1) 0 else src.tensor.strides[i - lead];
+        }
+    }
+    if (std.mem.eql(i32, t.shapeSlice(), src.tensor.shapeSlice())) {
+        t.strides = src.tensor.strides;
+    } else if (t.elemCount() == 0) {
+        var stride: i64 = 1;
+        var i = shape_num;
+        while (i > 0) {
+            i -= 1;
+            t.strides[i] = stride;
+            stride *= t.shape[i];
         }
     }
     const view = makeViewBox(src, t) catch return -1;
     assignResult(res, view);
+    return 0;
+}
+
+/// Broadcasts every input to the inputs' common shape (computeBroadcast2's rule), each a view
+/// from mlx_broadcast_to. No inputs give no outputs.
+pub fn mlx_broadcast_arrays(res: *mlx_vector_array, inputs: mlx_vector_array, s: mlx_stream) callconv(.c) c_int {
+    const vec: *VecArrayBox = @ptrCast(@alignCast(inputs.ctx orelse return -1));
+    const items = vec.items.items;
+    var common: ?ext.Tensor = null;
+    for (items) |item| {
+        const box = boxFromArr(item) orelse return -1;
+        if (box.storage == .empty) return -1;
+        const acc = common orelse {
+            common = box.tensor;
+            continue;
+        };
+        const info = computeBroadcast2(acc, box.tensor) catch return failErr("[broadcast_arrays] the shapes cannot be broadcast together");
+        var next = acc;
+        next.ndim = @intCast(info.ndim);
+        next.shape = info.shape;
+        common = next;
+    }
+    var dims: [ext.types.MAX_DIMS]c_int = @splat(0);
+    var nd: usize = 0;
+    if (common) |c| {
+        nd = c.ndim;
+        for (c.shape[0..nd], 0..) |d, i| dims[i] = d;
+    }
+    const out_vec = mlx_vector_array_new();
+    if (out_vec.ctx == null) return -1;
+    for (items) |item| {
+        var view = mlx_array_new();
+        defer _ = mlx_array_free(view);
+        if (mlx_broadcast_to(&view, item, &dims, nd, s) != 0 or mlx_vector_array_append_value(out_vec, view) != 0) {
+            _ = mlx_vector_array_free(out_vec);
+            return -1;
+        }
+    }
+    if (res.ctx != null) _ = mlx_vector_array_free(res.*);
+    res.* = out_vec;
     return 0;
 }
 
@@ -12292,6 +12401,17 @@ pub fn mlx_get_default_stream(out: *mlx_stream, device: mlx_device) callconv(.c)
     } else {
         out.* = mlx_default_gpu_stream_new();
     }
+    return 0;
+}
+
+/// Stock makes the stream its device's default. Quicksilver has one stream per device, which
+/// mlx_get_default_stream returns, so setting one checks it: the handle must be one of those
+/// streams, and as in stock a GPU stream needs a GPU backend.
+pub fn mlx_set_default_stream(stream: mlx_stream) callconv(.c) c_int {
+    const cpu: ?*anyopaque = @ptrCast(&g_cpu_stream_token);
+    const gpu: ?*anyopaque = @ptrCast(&g_gpu_stream_token);
+    if (stream.ctx != cpu and stream.ctx != gpu) return failErr("[set_default_stream] not a Quicksilver stream");
+    if (streamOnGpuDevice(stream) and noGpuBackend()) return failErr("[set_default_stream] Cannot set gpu stream without gpu backend.");
     return 0;
 }
 
