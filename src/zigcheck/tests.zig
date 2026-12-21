@@ -6027,3 +6027,36 @@ test "QPK-4: Lockfile.decodeForReader is restricted to lock_reader.zig and its m
         try expectSingleFinding(&r_on, "QPK-4", 1, 76, "mutant");
     }
 }
+
+test "live row QD-OVERLAY-1 (#366 / #826 Proof Test 9): confine project overlay filename to probe.project_overlay_name" {
+    const a = std.testing.allocator;
+    const qd_ov = findLiveRow("QD-OVERLAY-1") orelse return error.MissingRow;
+    try std.testing.expectEqual(@as(usize, 0), qd_ov.allow.len);
+    const single = [_]zc.Row{qd_ov};
+
+    // Refuses bare or ./-prefixed literal anywhere outside probe.zig:project_overlay_name,
+    // including other declarations inside probe.zig itself.
+    const bad_cases = [_]struct { path: []const u8, src: []const u8 }{
+        .{ .path = "packages/quickdevice/src/main.zig", .src = "pub fn bad() []const u8 { return \"quickdevice.yaml\"; }\n" },
+        .{ .path = "packages/quickdevice/src/probe.zig", .src = "pub fn other() []const u8 { return \"quickdevice.yaml\"; }\n" },
+        .{ .path = "packages/quickpack/src/recipe.zig", .src = "pub fn bad() []const u8 { return \"./quickdevice.yaml\"; }\n" },
+        .{ .path = "packages/quickserve/src/main.zig", .src = "pub fn bad() []const u8 { return \"quickdevice.yaml\"; }\n" },
+        .{ .path = "src/device.zig", .src = "pub fn bad() []const u8 { return \"./quickdevice.yaml\"; }\n" },
+    };
+    for (bad_cases) |tc| {
+        var r_bad = try zc.checkSource(a, tc.path, tc.src, &single, NO_ALLOW);
+        defer r_bad.deinit(a);
+        try std.testing.expect(hasFindingId(&r_bad, "QD-OVERLAY-1"));
+    }
+
+    // Allows the single owner declaration `packages/quickdevice/src/probe.zig:project_overlay_name`.
+    var r_own = try zc.checkSource(
+        a,
+        "packages/quickdevice/src/probe.zig",
+        "pub const project_overlay_name = \"quickdevice.yaml\";\n",
+        &single,
+        NO_ALLOW,
+    );
+    defer r_own.deinit(a);
+    try std.testing.expect(!hasFindingId(&r_own, "QD-OVERLAY-1"));
+}
