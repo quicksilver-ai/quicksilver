@@ -96,21 +96,6 @@ package:
 YAML
 }
 
-make_recipe() {
-    local file=$1
-    local rname=$2
-    cat >"$file" <<YAML
-schema: 1
-recipe:
-  name: $rname
-  version: 1
-target:
-  endpoint: cpu
-env:
-  RECIPE_TAG: "$rname"
-YAML
-}
-
 # ============================================================================
 # GROUP 1: 12 DESTRUCTIVE FAIL ROWS (Cl01-Cl06, R02-R04, R06-R08) — FIRST
 # ============================================================================
@@ -285,11 +270,10 @@ test ! -e "$QUICKPACK_HOME/approvals" || note_fail "P06" "approval written on re
 expect_refused "P09" "--no-build" "$qpk" approve pkg_b --no-build || true
 test ! -e "$QUICKPACK_HOME/approvals" || note_fail "P09" "approval written with --no-build"
 
-# --- L07, N06, U04, C07: lock, install, update, recipe apply repeated flags ---
+# --- L07, N06, U04, C07: lock, install, update repeated flags + removed recipe command/flag ---
 inst_proj="$work/inst-proj"
 mkdir -p "$inst_proj"
 make_pkg "$inst_proj/pkg_x" pkg_x
-make_recipe "$inst_proj/r1.yaml" r1
 cat >"$inst_proj/quickpack.yaml" <<'YAML'
 package:
   name: inst-app
@@ -311,9 +295,11 @@ test ! -e quickpack.lock || note_fail "N06" "quickpack.lock written"
 expect_refused "N06-dev" "--device" "$qpk" install --device a --device b || true
 test ! -e quickpack.lock || note_fail "N06-dev" "quickpack.lock written"
 
-# C07: recipe apply repeated --endpoint
-expect_refused "C07" "--endpoint" "$qpk" recipe apply r1.yaml --endpoint cpu --endpoint cpu || true
-test ! -e quickpack.lock || note_fail "C07" "quickpack.lock written"
+# C07 (#823): removed `qpk recipe` command and `--recipe` flag fail closed pointing to qsrv
+expect_refused "C07-recipe-cmd" "qsrv" "$qpk" recipe apply r1.yaml --endpoint cpu || true
+test ! -e quickpack.lock || note_fail "C07-recipe-cmd" "quickpack.lock written"
+expect_refused "C07-recipe-flag" "qsrv" "$qpk" install --recipe r1.yaml --endpoint cpu || true
+test ! -e quickpack.lock || note_fail "C07-recipe-flag" "quickpack.lock written"
 
 # U04: update repeated --endpoint (create lock first so update would otherwise run)
 "$qpk" lock --endpoint cpu >/dev/null 2>&1
@@ -602,7 +588,6 @@ printf 'ok\n' >"$ro_proj/dirA/a.txt"
 printf 'ok\n' >"$ro_proj/dirB/b.txt"
 printf 'ok\n' >"$ro_proj/-weird/w.txt"
 make_pkg "$ro_proj/pkg_ro" pkg_ro
-make_recipe "$ro_proj/r1.yaml" r1
 cat >"$ro_proj/quickpack.yaml" <<'YAML'
 package:
   name: ro-app
@@ -621,8 +606,8 @@ cd "$ro_proj"
 # G04: --version --bogus
 expect_refused "G04" "--bogus" "$qpk" --version --bogus || true
 
-# C14: recipe inspect repeated --endpoint
-expect_refused "C14" "--endpoint" "$qpk" recipe inspect r1.yaml --endpoint cpu --endpoint cpu || true
+# C14 (#823): removed `qpk recipe inspect` fails closed pointing to qsrv
+expect_refused "C14" "qsrv" "$qpk" recipe inspect r1.yaml --endpoint cpu || true
 
 # S04: resolve repeated --endpoint
 expect_refused "S04" "--endpoint" "$qpk" resolve --endpoint cpu --endpoint cpu || true

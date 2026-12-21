@@ -27,7 +27,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | `qpk add git:https://<host>/<repo>.git[//subdir][@ref\|^range]` | Add a custom Git server package (also accepts `git+https://` / `git+ssh://`) |
 | `qpk add https://<host>/<file>[//subdir][#sha256=<hex>]` | Add a direct URL asset or archive/tarball subdir (always pin `#sha256=`) |
 | `qpk add path:<../local-pkg>[//subdir]` | Add a local package directory or monorepo subdir |
-| `qpk approve <name> [--endpoint <ep>] [--recipe <path>]` | Review and record a local permit for that package's exact build inputs (stages inputs, runs no build) |
+| `qpk approve <name> [--endpoint <ep>] [--device <dev>]` | Review and record a local permit for that package's exact build inputs (stages inputs, runs no build) |
 | `qpk install [name\|spec...] [--endpoint <ep>]` / `qpk i` | Fetch dependencies into `.quickpack/` (honoring pinned `quickpack.lock`, sparse-checkout + paranoid scan on subdirs), **deny builds by default** unless `--allow-builds` runs approved builds (`--no-build` skips), and write deterministic YAML `quickpack.lock` |
 | `qpk update [name...] [--endpoint <ep>]` | Re-resolve highest satisfying SemVer tag within manifest range (like `npm update`), run paranoid scan, and refresh `quickpack.lock` (or `qpk update quicksilver` for runtime) |
 | `qpk list` / `qpk ls` / `qpk status` | List entrypoints, dependencies (including `subdir`, SemVer `version` range, and locked version/commit), and scripts |
@@ -105,32 +105,18 @@ Environment variables automatically injected by `qpk run`:
 - `QPK_ENTRY_<UPPER_NAME>_LIB=<cwd>/.quickpack/<kind>/<name>/<resolved_library>` (when resolvable)
 - `QPK_ENTRY_<UPPER_NAME>_SYMBOL=<resolved_symbol>` (when resolvable)
 - `QUICKSILVER_ENDPOINT=<declared_endpoint>` (when explicitly declared via `--endpoint` or `QUICKSILVER_ENDPOINT`)
-- `QPK_DEVICE=<device_id>` (when a bare device id was declared via `--device` or `QPK_DEVICE`)
-- `QPK_DEVICE_FILE=<abs_profile_path>` (when a device profile file was declared via `--device <file>`, `QPK_DEVICE=<file>`, or `QPK_DEVICE_FILE`; never set alongside `QPK_DEVICE`)
+- `QPK_DEVICE=<device_id_or_abs_profile_path>` (when a device id or profile file was declared via `--device` or `QPK_DEVICE`)
 - `QPK_DEVICE_ID=<resolved_device_id>` (output for scripts when a device id or profile with an id was declared)
-- `QPK_RECIPES=<colon_separated_abs_recipe_paths>` (when recipes were declared via `--recipe` or `QPK_RECIPES`)
 - `QPK_OUTPUT_KEYS=<colon_separated_keys>` (tracks non-target runner outputs so a nested `qpk run` strips stale parent outputs)
-- Recipe `env:` variables and `QPK_SETTING_<UPPER_KEY>=<val>` from matched external device recipes
-- `QPK_SETTING_NAX` is owned by `qpk`: inherited values are always stripped, and a truthy recipe `settings.nax` or `env.QPK_SETTING_NAX` is exported only when the live host probe (`quickdevice.observeHostNax`) observes Apple10/Metal 4/NAX hardware (refused with `UnobservedHardwareFeature` otherwise)
 
-### External Device Recipes & Safe Dependency Patching
+### Device Target Filters & Safe Dependency Patching
 
-Keep hardware-specific tuning, dependency overrides, and patches **outside** the repo's base `quickpack.yaml` using external recipe files (e.g. `recipes/m5-ultra-512.yaml`):
-
-```sh
-qpk recipe inspect recipes/m5-ultra-512.yaml --device quickdevice.yaml
-qpk recipe apply recipes/m5-ultra-512.yaml --device quickdevice.yaml
-qpk install --recipe recipes/m5-ultra-512.yaml --device quickdevice.yaml
-qpk run --recipe recipes/m5-ultra-512.yaml --device quickdevice.yaml bench
-qpk verify --recipe recipes/m5-ultra-512.yaml
-```
-
-- **Device capability matching (`quickdevice.yaml`)**: `--device <path/to/quickdevice.yaml>` (or `QPK_DEVICE_FILE`, or `--device <name>`) evaluates exact-match recipe `target:` predicates: `vendor`, `device_id`, `chip`, `gpu_family`, `memory_gb`, `gpu_cores`, `cpu_cores`, `shared_mem_kb`, `os`, `arch`, `endpoint`, `runtime_abi`, `driver_version`, `unified_memory`, `required_features`, and `required_tags` (no globs or ranges). `qpk` never auto-loads a project-local `./quickdevice.yaml` or `~/.quickdevice/device.yaml` and never honors overlay-only keys (`add_features`, `add_tags`, `add_endpoints`) in an explicit profile file; capability overlays are owned by `quickdevice`. Each recipe may name its parent with `fallback: <recipe-name>`; loaded recipes (`QPK_RECIPES` + repeatable `--recipe`) are sealed as one set, so any inheriting recipe requires every fallback in its chain to be passed in the same `--recipe` / `QPK_RECIPES` set (passing a lone inheriting recipe fails closed with `MissingFallback`, whereas `qpk recipe inspect` evaluates a single file without sealing a set). Matching recipes apply root-to-winner regardless of input order without modifying `quickpack.yaml`. A recipe requires an explicit `target:`/`match:` section (target-less recipes are refused). Recipe names come from `recipe.name` or top-level `name:`; the same file passed through both `QPK_RECIPES` and `--recipe` is deduped to one entry, while two distinct loaded recipe files with the same name are refused with `DuplicateEntry`, and unnamed recipes receive a content-derived `unnamed-<hex>` name.
+- **Device capability matching (`quickdevice.yaml`)**: `--device <path/to/quickdevice.yaml>` (or `QPK_DEVICE`, or `--device <name>`) evaluates dependency `target:` filters in `quickpack.yaml` using exact-match predicates (`vendor`, `device_id`, `chip`, `gpu_family`, `memory_gb`, `gpu_cores`, `cpu_cores`, `shared_mem_kb`, `os`, `arch`, `runtime_abi`, `driver_version`, `unified_memory`, `required_features`, and `required_tags`). `qpk` never auto-loads a project-local `./quickdevice.yaml` or `~/.quickdevice/device.yaml` and never honors overlay-only keys (`add_features`, `add_tags`, `add_endpoints`) in an explicit profile file; capability overlays are owned by `quickdevice`, and serving recipes are owned by `qsrv`.
 - **Safe dependency patching (`patches:`)**: Supports pure-Zig unified diff `.patch` files (strict context matching, create/modify/delete, zero shell invocation) and file overlays (`{ replace: target/file.c, path: patches/file.c }`). Fail-closed security invariants:
   1. Rejects path traversal (`..`, leading `/`, `.git/`, symlink escape via `lstat`/`realpath`).
   2. Runs the paranoid security scanner on every `.patch` / overlay file **before** applying.
   3. Re-runs the paranoid security scanner AND fail-closed license compliance check on the **post-patch** dependency tree **after** applying.
-  4. Computes the post-patch SHA-256 and locks `recipe:` + every patch's `{ path, sha256 }` in `quickpack.lock` so `qpk verify` catches tampered patches or modified files bit-for-bit.
+  4. Computes the post-patch SHA-256 and locks every patch's `{ path, sha256 }` in `quickpack.lock` so `qpk verify` catches tampered patches or modified files bit-for-bit.
 
 ---
 
@@ -144,7 +130,7 @@ An agent MUST NEVER blindly download, compile (`build: ...`), `dlopen`, or execu
 - **Pin exact commit SHAs** (`@<40-char-hex>`) or immutable tags, plus `#sha256=<64-hex>` wherever known (e.g. `qpk add github:davidtai/turbonax@9392872688c4f6f79f021165c8f8227e6983b8bc`).
 - Reject unpinned `@main` / `@HEAD` on third-party repos unless the user explicitly approves fetching HEAD for inspection first.
 - **Inspect `quickpack.yaml` BEFORE running `qpk install`**: check every `build:` command (both top-level dependency `build:` and every `entrypoints.<ep>.build:`) and `scripts:` entry for shell injection, piped downloads (`curl ... | sh`), or arbitrary code execution.
-- **Builds are denied by default**: `qpk install` and `qpk update` stage sources and skip all build commands unless `--allow-builds` is passed. Fetch source-only, complete Gates 2–5, then run `qpk approve <slot>` with the same `--endpoint`, `--device` and `--recipe` inputs to grant a local permit (it stages inputs and runs no build). Only then run `qpk install --allow-builds` with the same target and recipes. Direct and transitive packages each require their own permit; any change to the build command, source, patch, prepared files or `PATH` requires fresh approval. A recipe or downloaded lockfile cannot grant permission.
+- **Builds are denied by default**: `qpk install` and `qpk update` stage sources and skip all build commands unless `--allow-builds` is passed. Fetch source-only, complete Gates 2–5, then run `qpk approve <slot>` with the same `--endpoint` and `--device` inputs to grant a local permit (it stages inputs and runs no build). Only then run `qpk install --allow-builds` with the same target. Direct and transitive packages each require their own permit; any change to the build command, source, patch, prepared files or `PATH` requires fresh approval. A downloaded lockfile cannot grant permission.
 
 ### Gate 2 — Run `qpk scan` Immediately After Download (Before Any Build or Load)
 ```sh

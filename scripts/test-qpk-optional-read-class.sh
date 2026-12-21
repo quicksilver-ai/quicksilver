@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Table-driven class guard for qpk optional reads (qpk-optional-read rev 2.2 §9).
-# Covers FAIL ids M02-M10, M12, H02, H04, H05, L01, L02, R03, RT02, A01, LC06,
+# Covers FAIL ids M02-M12, H02, H04, H05, L01, L02, RT02, A01, LC06,
 # plus T3 (#692), T3b, T3c, T6b, T10, and symlinked-HOME runtime anchor.
 # Note: LC02, LC03, and LC04 belong to the license-gate test table and are not copied here.
 set -euo pipefail
@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-unset QPK_RECIPES QPK_DEVICE QPK_DEVICE_FILE QUICKSILVER_ENDPOINT
+unset QPK_DEVICE QPK_DEVICE_FILE QUICKSILVER_ENDPOINT
 
 pass_count=0
 fail_count=0
@@ -85,6 +85,40 @@ run_expect_code() {
             fail_count=$((fail_count + 1))
             return 1
         fi
+    fi
+    echo "PASS [$id]"
+    pass_count=$((pass_count + 1))
+}
+
+run_expect_fail_without() {
+    local id="$1"
+    local dir="$2"
+    local must_have="$3"
+    local must_not_have="$4"
+    shift 4
+    local log="$work/last.log"
+    local rc=0
+    (
+        cd "$dir"
+        "$@"
+    ) >"$log" 2>&1 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+        echo "FAIL [$id]: expected non-zero exit, got 0 for: $*" >&2
+        cat "$log" >&2
+        fail_count=$((fail_count + 1))
+        return 1
+    fi
+    if [[ -n "$must_have" ]] && ! grep -Fq "$must_have" "$log"; then
+        echo "FAIL [$id]: output missing '$must_have' (rc=$rc)" >&2
+        cat "$log" >&2
+        fail_count=$((fail_count + 1))
+        return 1
+    fi
+    if [[ -n "$must_not_have" ]] && grep -Fq "$must_not_have" "$log"; then
+        echo "FAIL [$id]: output unexpectedly contained '$must_not_have' (rc=$rc)" >&2
+        cat "$log" >&2
+        fail_count=$((fail_count + 1))
+        return 1
     fi
     echo "PASS [$id]"
     pass_count=$((pass_count + 1))
@@ -221,6 +255,9 @@ if grep -Fq "unknown command or script" "$work/last.log"; then
     exit 1
 fi
 run_expect_fail "M10-chmod000" "$proj_def" "quickpack.yaml" "$qpk" resolve foo
+run_expect_fail_without "M11-list-chmod000" "$proj_def" "failed to read" "not found" "$qpk" list
+run_expect_fail_without "M11-verify-chmod000" "$proj_def" "failed to read" "not found" "$qpk" verify --endpoint cpu
+run_expect_fail_without "M11-verify-plain-chmod000" "$proj_def" "failed to read" "not found" "$qpk" verify
 chmod 644 "$proj_def/quickpack.yaml"
 
 # Malformed manifest on M04, M05, M06, M09, M10
@@ -366,44 +403,7 @@ run_expect_fail "L01-licenses-dangling-lock" "$proj_lock" "quickpack.lock" "$qpk
 run_expect_fail "L01-run-dangling-lock" "$proj_lock" "quickpack.lock" "$qpk" run hi
 run_expect_fail "L02-scan-dangling-lock" "$proj_lock" "quickpack.lock" "$qpk" scan .
 
-# ── Group 7: Stat (R03, RT02, A01) ───────────────────────────────────────────
-# R03: recipe-relative patch is a dangling symlink while decoy ./fix.patch exists at root.
-proj_r03="$work/proj-r03"
-mkdir -p "$proj_r03/recipes" "$proj_r03/upstream_p"
-printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$proj_r03/upstream_p/LICENSE"
-printf 'orig\n' > "$proj_r03/upstream_p/hello.txt"
-cat > "$proj_r03/quickpack.yaml" <<'YAML'
-package:
-  name: r03-app
-  version: 0.1.0
-  license: MIT
-libs:
-  pdep:
-    source: path
-    path: upstream_p
-YAML
-cat > "$proj_r03/recipes/m5.yaml" <<'YAML'
-version: 1
-name: r03-recipe
-target:
-  endpoint: cpu
-overrides:
-  libs:
-    pdep:
-      patches:
-        - replace: hello.txt
-          path: fix.patch
-YAML
-printf 'DECOY-PATCH\n' > "$proj_r03/fix.patch"
-ln -s missing-target "$proj_r03/recipes/fix.patch"
-run_expect_fail "R03-dangling-recipe-patch" "$proj_r03" "" "$qpk" install --endpoint cpu --recipe recipes/m5.yaml
-if [[ -f "$proj_r03/.quickpack/libs/pdep/hello.txt" ]]; then
-    if grep -Fq "DECOY-PATCH" "$proj_r03/.quickpack/libs/pdep/hello.txt"; then
-        echo "FAIL [R03]: decoy root fix.patch was applied!" >&2
-        exit 1
-    fi
-fi
-
+# ── Group 7: Stat (RT02, A01) ────────────────────────────────────────────────
 # RT02: .quickpack chmod 000 and symlink on `qpk runtime use`
 rt_home="$work/rt-home"
 mkdir -p "$rt_home/toolchains/quicksilver/v1/bin" "$rt_home/toolchains/quicksilver/v1/lib"
@@ -553,16 +553,6 @@ run_expect_code "T10-adapt-no-manifest" "$proj_t10" 0 "adapter=make" "$qpk" adap
 run_expect_code "T10-licenses-no-manifest" "$proj_t10" 0 "0 locked package" "$qpk" licenses
 run_expect_code "T10-runtime-approve-no-manifest" "$proj_t10" 0 "approved runtime" "$qpk" runtime approve --commit 2222222222222222222222222222222222222222
 run_expect_code "T10-runtime-use-no-store" "$proj_t10" 0 "active Quicksilver runtime" env QUICKPACK_HOME="$rt_home" "$qpk" runtime use v1
-# Truly absent recipes/fix.patch falls back to ./fix.patch
-rm -f "$proj_r03/recipes/fix.patch"
-run_expect_code "T10-recipe-fallback-truly-missing" "$proj_r03" 0 "done" "$qpk" install --endpoint cpu --recipe recipes/m5.yaml
-if grep -Fq "DECOY-PATCH" "$proj_r03/.quickpack/libs/pdep/hello.txt"; then
-    echo "PASS [T10-recipe-fallback-applied]"
-    pass_count=$((pass_count + 1))
-else
-    echo "FAIL [T10]: truly missing recipe patch did not fall back to project-root patch" >&2
-    exit 1
-fi
 
 # ── Runtime anchor: symlinked HOME install + rollback work, symlinked toolchains/quicksilver/<v> refused ──
 real_home="$work/real-home"

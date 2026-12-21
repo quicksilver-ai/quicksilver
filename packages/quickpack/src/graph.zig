@@ -4,6 +4,7 @@ const std = @import("std");
 const fsopen = @import("fsopen");
 const manifest = @import("manifest.zig");
 const fetcher = @import("fetcher.zig");
+const recipe = @import("recipe.zig");
 const store = @import("store.zig");
 
 fn matches(slot: []const u8, name: []const u8) bool {
@@ -13,7 +14,7 @@ fn matches(slot: []const u8, name: []const u8) bool {
 
 pub const Mode = enum { tree, why, path };
 
-pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u8, from_parent: ?[]const u8) !void {
+pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u8, from_parent: ?[]const u8, target_env: recipe.TargetEnv) !void {
     const tree = mode == .tree;
     const path = mode == .path;
     if ((tree and target_name != null) or (!tree and target_name == null)) return error.InvalidArgs;
@@ -23,9 +24,36 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
     const bytes = (try gen.lock()) orelse return error.LockfileNotFound;
     var lf = try manifest.Lockfile.parseFromYaml(a, bytes);
     defer lf.deinit();
+
+    const entries: []const manifest.LockEntry = blk_ent: {
+        if (lf.isLegacy() or lf.entries.items.len > 0) break :blk_ent lf.entries.items;
+        if (lf.sections.items.len == 0) break :blk_ent &.{};
+        if (lf.sections.items.len == 1) break :blk_ent lf.sections.items[0].entries.items;
+        var m_opt: ?manifest.Manifest = blk_m: {
+            const mtxt = fsopen.readAlloc(a, fsopen.CWD, manifest.MANIFEST_FILE, .{
+                .source = .project,
+                .max_bytes = manifest.manifest_max_bytes,
+            }) catch break :blk_m null;
+            defer a.free(mtxt);
+            break :blk_m manifest.Manifest.parseFromYaml(a, mtxt) catch null;
+        };
+        defer if (m_opt) |*m| m.deinit();
+        if (recipe.detectHostProbeForManifestAlloc(a, io, if (m_opt) |*m| m else null, null, null, target_env)) |probe_val| {
+            var probe = probe_val;
+            defer probe.deinit(a);
+            var sec_st_opt: ?store.Store = store.Store.openOptional(a, ".", .live) catch null;
+            defer if (sec_st_opt) |*s| s.close();
+            const sec_st_ptr: ?*const store.Store = if (sec_st_opt) |*s| s else null;
+            if (try lf.resolveActiveSection(a, if (m_opt) |*m| m else null, sec_st_ptr, probe.endpoint, &probe.device_profile)) |sec| {
+                break :blk_ent sec.entries.items;
+            }
+        } else |_| {}
+        break :blk_ent lf.sections.items[0].entries.items;
+    };
+
     var pending: std.StringArrayHashMapUnmanaged(void) = .empty;
     defer pending.deinit(a);
-    for (lf.entries.items) |*e| {
+    for (entries) |*e| {
         if (!tree and !matches(e.name, target_name.?)) continue;
         if (path) {
             if (from_parent) |parent| {
@@ -58,7 +86,12 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
     var i: usize = 0;
     while (i < pending.count()) : (i += 1) {
         const name = pending.keys()[i];
-        const e = lf.findEntry(name) orelse continue;
+        const e: *const manifest.LockEntry = blk_find: {
+            for (entries) |*cand| {
+                if (std.mem.eql(u8, cand.name, name)) break :blk_find cand;
+            }
+            continue;
+        };
         const rel_path = try store.lockInstallPath(a, e.kind, e.name);
         defer a.free(rel_path);
         if (path) {

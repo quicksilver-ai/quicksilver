@@ -10,7 +10,6 @@ const activation = @import("activation.zig");
 const approval = @import("approval.zig");
 const fetcher = @import("fetcher.zig");
 const manifest = @import("manifest.zig");
-const patchsrc = @import("patchsrc.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
 
@@ -127,12 +126,13 @@ const RuntimeAnchor = struct {
 /// Opens `toolchainsRoot` once with `.typed` so symlinked ancestors (such as a
 /// symlinked HOME) work, while every read below the returned fd uses no-follow policies.
 fn openRuntimeAnchor(allocator: Allocator, io: std.Io, root: []const u8) !RuntimeAnchor {
+    _ = io;
     var dir = try fsopen.openDir(allocator, fsopen.CWD, root, .{
         .source = .typed,
         .max_bytes = 0,
     });
     errdefer dir.close();
-    const canonical = patchsrc.realPathOfDirFd(allocator, io, dir.fd, root) catch null;
+    const canonical = fsopen.canonicalPath(allocator, root) catch null;
     return .{
         .dir = dir,
         .canonical_path = canonical,

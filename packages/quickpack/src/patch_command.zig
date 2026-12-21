@@ -104,7 +104,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, gen: *const activation.Generation, 
         try capture(a, gen, name, arg_path, path);
         std.debug.print("Edit {s}, then run qpk install {s}\n", .{ path, name });
     } else {
-        var src = try patchsrc.read(a, fsopen.CWD, path, &.{});
+        var src = try patchsrc.read(a, fsopen.CWD, path);
         src.deinit(a);
     }
     const owned = try a.dupe(u8, path);

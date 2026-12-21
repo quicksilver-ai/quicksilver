@@ -647,7 +647,21 @@ pub fn resolveBackend(
             return .{ .gpu_index = null, .backend = canon, .rule = .declared_file };
         }
         if (dp.endpoints.len == 0) {
-            return .{ .gpu_index = null, .backend = "", .rule = .declared_file };
+            if (opts.provided) |prov| {
+                if (strListContains(prov, "cpu")) {
+                    return .{ .gpu_index = null, .backend = "cpu", .rule = .cpu_fallback };
+                }
+            }
+            if (choice_out) |co| {
+                const hdr = try std.fmt.allocPrint(
+                    allocator,
+                    "declared device '{s}' has no `endpoints:` and this package does not provide `cpu`; add `endpoints:` to the profile or pass --endpoint <backend>",
+                    .{if (dp.device_id.len > 0) dp.device_id else "<unnamed>"},
+                );
+                defer allocator.free(hdr);
+                co.message = try formatChoiceMessage(allocator, hdr, &.{});
+            }
+            return error.NoUsableBackend;
         }
         for (dp.endpoints) |ep| {
             const canon = canonicalBackendName(ep) orelse continue;

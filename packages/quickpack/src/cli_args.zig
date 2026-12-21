@@ -67,9 +67,6 @@ pub const CommandId = enum {
     install,
     update,
     update_quicksilver,
-    recipe_group,
-    recipe_inspect,
-    recipe_apply,
     adapt,
     resolve,
     verify,
@@ -115,23 +112,20 @@ pub const Spec = struct {
     show_in_global_help: bool = true,
 };
 
-/// Shared `--endpoint` / `--device` / `--recipe` flags declared once and reused across commands.
-pub const RECIPE_FLAGS = [_]Flag{
+/// Shared `--endpoint` / `--device` flags declared once and reused across commands.
+pub const TARGET_FLAGS = [_]Flag{
     .{ .name = "--endpoint", .value = .required, .value_hint = "<ep>" },
     .{ .name = "--device", .value = .required, .value_hint = "<dev>" },
-    .{ .name = "--recipe", .value = .required, .value_hint = "<file>", .repeatable = true },
 };
 
-const ENDPOINT_DEVICE_FLAGS = RECIPE_FLAGS[0..2];
-
-const INSTALL_FLAGS = RECIPE_FLAGS ++ [_]Flag{
+const INSTALL_FLAGS = TARGET_FLAGS ++ [_]Flag{
     .{ .name = "--frozen", .value = .none },
     .{ .name = "--offline", .value = .none },
     .{ .name = "--allow-builds", .value = .none },
     .{ .name = "--no-build", .value = .none },
 };
 
-const UPDATE_FLAGS = RECIPE_FLAGS ++ [_]Flag{
+const UPDATE_FLAGS = TARGET_FLAGS ++ [_]Flag{
     .{ .name = "--no-build", .value = .none },
 };
 
@@ -191,24 +185,6 @@ const UPDATE_SUBS = [_]Spec{
         .flags = &RUNTIME_INSTALL_FLAGS,
         .positionals = .{ .names = &.{"[ver]"}, .min = 0, .max = 1 },
         .summary = "Update the Quicksilver runtime (alias for `qpk runtime update`)",
-    },
-};
-
-const RECIPE_SUBS = [_]Spec{
-    .{
-        .id = .recipe_inspect,
-        .name = "inspect",
-        .flags = ENDPOINT_DEVICE_FLAGS,
-        .positionals = .{ .names = &.{"<file>"}, .min = 1, .max = 1 },
-        .summary = "Inspect an external device recipe, predicates, overrides, patches & host match",
-    },
-    .{
-        .id = .recipe_apply,
-        .name = "apply",
-        .flags = &INSTALL_FLAGS,
-        .conflicts = &.{.{ "--allow-builds", "--no-build" }},
-        .positionals = .{ .names = &.{ "<file>", "[name...]" }, .min = 1, .max = null },
-        .summary = "Install dependencies with an external device recipe applied",
     },
 };
 
@@ -359,21 +335,21 @@ pub const COMMANDS = [_]Spec{
         .id = .remove,
         .name = "remove",
         .aliases = &.{"rm"},
-        .flags = &RECIPE_FLAGS,
+        .flags = &TARGET_FLAGS,
         .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
         .summary = "Remove dependency from quickpack.yaml",
     },
     .{
         .id = .approve,
         .name = "approve",
-        .flags = &RECIPE_FLAGS,
+        .flags = &TARGET_FLAGS,
         .positionals = .{ .names = &.{"<name>"}, .min = 1, .max = 1 },
         .summary = "Grant a local permit for these exact build inputs",
     },
     .{
         .id = .lock,
         .name = "lock",
-        .flags = &RECIPE_FLAGS,
+        .flags = &TARGET_FLAGS,
         .positionals = .{ .names = &.{"[name...]"}, .min = 0, .max = null },
         .summary = "Resolve manifest refs & SemVer ranges into immutable pins in quickpack.lock",
     },
@@ -396,12 +372,6 @@ pub const COMMANDS = [_]Spec{
         .sub_is_optional = true,
     },
     .{
-        .id = .recipe_group,
-        .name = "recipe",
-        .summary = "Inspect or apply an external device recipe (inspect|apply)",
-        .sub = &RECIPE_SUBS,
-    },
-    .{
         .id = .adapt,
         .name = "adapt",
         .flags = &.{
@@ -416,14 +386,14 @@ pub const COMMANDS = [_]Spec{
     .{
         .id = .resolve,
         .name = "resolve",
-        .flags = &RECIPE_FLAGS,
+        .flags = &TARGET_FLAGS,
         .positionals = .{ .names = &.{"[dep]"}, .min = 0, .max = 1 },
         .summary = "Resolve per-endpoint module entrypoint (library, symbol, build)",
     },
     .{
         .id = .verify,
         .name = "verify",
-        .flags = &RECIPE_FLAGS,
+        .flags = &TARGET_FLAGS,
         .summary = "Verify every installed file & locked patch in .quickpack/ against quickpack.lock",
     },
     .{
@@ -470,16 +440,16 @@ pub const COMMANDS = [_]Spec{
         .id = .list,
         .name = "list",
         .aliases = &.{ "ls", "status" },
-        .flags = &RECIPE_FLAGS,
+        .flags = &TARGET_FLAGS,
         .summary = "List configured entrypoints, dependencies, and scripts",
     },
     .{
         .id = .run,
         .name = "run",
-        .flags = &RECIPE_FLAGS,
+        .flags = &TARGET_FLAGS,
         .positionals = .{ .names = &.{"<script>"}, .min = 1, .max = 1 },
         .passthrough = .after_script,
-        .summary = "Run a `scripts:` entry with .quickpack, endpoint & recipe env injected",
+        .summary = "Run a `scripts:` entry with .quickpack and endpoint env injected",
     },
     .{
         .id = .runtime_group,
@@ -561,6 +531,7 @@ pub const Parsed = struct {
 pub const DiagKind = enum {
     none,
     unknown_flag,
+    removed_recipe_flag,
     missing_value,
     empty_value,
     unexpected_value,
@@ -623,12 +594,23 @@ fn isHelpToken(tok: []const u8) bool {
     return std.mem.eql(u8, tok, "--help") or std.mem.eql(u8, tok, "-h");
 }
 
-/// Returns true when `tok` matches one of qpk's run flags (`--endpoint`, `--device`, `--recipe`)
+pub fn isRemovedRecipeCommand(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "recipe");
+}
+
+pub fn printRemovedRecipeCommandError() void {
+    std.debug.print(
+        "qpk: 'qpk recipe' was removed; recipes now belong to qsrv (use `qsrv recipe show` or `qsrv --recipe <name>`)\n",
+        .{},
+    );
+}
+
+/// Returns true when `tok` matches one of qpk's run flags (`--endpoint`, `--device`)
 /// either verbatim or in `--flag=...` form.
 pub fn isRunFlagToken(tok: []const u8) bool {
     const eq_idx = std.mem.indexOfScalar(u8, tok, '=');
     const head = if (eq_idx) |idx| tok[0..idx] else tok;
-    for (&RECIPE_FLAGS) |f| {
+    for (&TARGET_FLAGS) |f| {
         if (std.mem.eql(u8, head, f.name)) return true;
     }
     return false;
@@ -784,6 +766,10 @@ fn parseWithParent(
             const eq_val: ?[]const u8 = if (eq_idx) |idx| tok[idx + 1 ..] else null;
 
             const fi = lookupFlagIndex(spec, flag_name) orelse {
+                if (std.mem.eql(u8, flag_name, "--recipe")) {
+                    setDiag(diag_opt, .{ .kind = .removed_recipe_flag, .spec = spec, .parent = parent, .token = tok });
+                    return error.InvalidArgs;
+                }
                 setDiag(diag_opt, .{ .kind = .unknown_flag, .spec = spec, .parent = parent, .token = tok });
                 return error.InvalidArgs;
             };
@@ -1045,6 +1031,7 @@ pub fn printDiagnostic(allocator: std.mem.Allocator, diag: Diagnostic) void {
     switch (diag.kind) {
         .none => {},
         .unknown_flag => std.debug.print("{s}: unknown option '{s}'\n", .{ prefix, diag.token }),
+        .removed_recipe_flag => std.debug.print("{s}: '--recipe' was removed from qpk; recipes now belong to qsrv (use `qsrv --recipe <name>` or `qsrv recipe show`)\n", .{prefix}),
         .missing_value => std.debug.print("{s}: option '{s}' requires a value (a value starting with '-' must use {s}=-value)\n", .{ prefix, diag.token, diag.token }),
         .empty_value => std.debug.print("{s}: option '{s}=' requires a non-empty value\n", .{ prefix, diag.token }),
         .unexpected_value => std.debug.print("{s}: option '{s}' does not take a value\n", .{ prefix, diag.token }),
@@ -1249,24 +1236,35 @@ test "cli_args: D2 pass-through rule on run and script shorthand" {
     const alloc = std.testing.allocator;
     const run_spec = lookupCommand("run").?;
 
-    // Valid: qpk flags before script, arbitrary flags after script, qpk flag after `--`.
+    // Valid: qpk flags before script, arbitrary flags (including `--recipe` for qsrv) after script, qpk flag after `--`.
     {
-        var p = try parse(alloc, run_spec, &.{ "--endpoint", "cuda", "--recipe", "a.yaml", "--recipe", "b.yaml", "serve", "--port", "8080", "--", "--device", "0" }, null);
+        var p = try parse(alloc, run_spec, &.{ "--endpoint", "cuda", "serve", "--port", "8080", "--recipe", "m5-ultra-512", "--", "--device", "0" }, null);
         defer p.deinit(alloc);
         try std.testing.expectEqualStrings("cuda", p.get("--endpoint").?);
-        const recs = try p.getAllAlloc(alloc, "--recipe");
-        defer alloc.free(recs);
-        try std.testing.expectEqual(@as(usize, 2), recs.len);
         try std.testing.expectEqualStrings("serve", p.positional(0).?);
-        try std.testing.expectEqual(@as(usize, 4), p.passthrough.items.len);
+        try std.testing.expectEqual(@as(usize, 6), p.passthrough.items.len);
         try std.testing.expectEqualStrings("--port", p.passthrough.items[0]);
         try std.testing.expectEqualStrings("8080", p.passthrough.items[1]);
-        try std.testing.expectEqualStrings("--device", p.passthrough.items[2]);
-        try std.testing.expectEqualStrings("0", p.passthrough.items[3]);
+        try std.testing.expectEqualStrings("--recipe", p.passthrough.items[2]);
+        try std.testing.expectEqualStrings("m5-ultra-512", p.passthrough.items[3]);
+        try std.testing.expectEqualStrings("--device", p.passthrough.items[4]);
+        try std.testing.expectEqualStrings("0", p.passthrough.items[5]);
+    }
+
+    // Refused: removed `--recipe` before script (and on install) points to qsrv.
+    {
+        var diag: Diagnostic = .{};
+        try std.testing.expectError(error.InvalidArgs, parse(alloc, run_spec, &.{ "--recipe", "r.yaml", "serve" }, &diag));
+        try std.testing.expectEqual(DiagKind.removed_recipe_flag, diag.kind);
+
+        const inst_spec = lookupCommand("install").?;
+        var idiag: Diagnostic = .{};
+        try std.testing.expectError(error.InvalidArgs, parse(alloc, inst_spec, &.{ "--recipe", "x" }, &idiag));
+        try std.testing.expectEqual(DiagKind.removed_recipe_flag, idiag.kind);
     }
 
     // Refused: qpk run flag after script without `--`.
-    for ([_][]const u8{ "--endpoint", "--device", "--recipe", "--endpoint=cuda", "--device=0", "--recipe=r.yaml" }) |bad_tok| {
+    for ([_][]const u8{ "--endpoint", "--device", "--endpoint=cuda", "--device=0" }) |bad_tok| {
         var diag: Diagnostic = .{};
         try std.testing.expectError(error.InvalidArgs, parse(alloc, run_spec, &.{ "serve", bad_tok }, &diag));
         try std.testing.expectEqual(DiagKind.misplaced_run_flag, diag.kind);
