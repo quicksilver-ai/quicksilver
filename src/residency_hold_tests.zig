@@ -4778,14 +4778,17 @@ test "#744: HoldList.appendOpen returns Error.Busy at MAX_OPEN / MAX_FOREIGN ins
         try std.testing.expectEqual(@as(u32, Hold.MAX_OPEN + 1), h.refCount());
 
         // Overflow-storage HoldList branch must also fail atomically without mutating overflow.
-        var dummy_holds: [20]Hold = undefined;
+        var dummy_holds: [HoldList.INLINE_CAP + 1]Hold = undefined;
         for (&dummy_holds) |*dh| dh.* = Hold.init(NoopDrop.drop, hc);
         defer for (&dummy_holds) |*dh| dh.release();
         var overflow_list: HoldList = .{};
         defer overflow_list.releaseAllOpen();
         for (&dummy_holds) |*dh| try overflow_list.appendOpen(dh);
+        try std.testing.expectEqual(@as(usize, 1), overflow_list.overflow.items.len);
         const before_overflow = overflow_list.count();
+        const before_overflow_items = overflow_list.overflow.items.len;
         try std.testing.expectError(qs.Error.Busy, overflow_list.appendOpen(&h));
+        try std.testing.expectEqual(before_overflow_items, overflow_list.overflow.items.len);
         try std.testing.expectEqual(before_overflow, overflow_list.count());
         try std.testing.expect(!overflow_list.contains(&h));
 

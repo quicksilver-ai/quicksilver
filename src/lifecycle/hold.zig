@@ -245,10 +245,6 @@ pub const Hold = struct {
         }
     }
 
-    pub fn tryAcquireOpen(self: *Hold) Error!void {
-        return self.tryAcquireOpenWithKind(false);
-    }
-
     pub fn acquireOpen(self: *Hold) void {
         self.tryAcquireOpenWithKind(false) catch @panic("Hold.acquireOpen: open or foreign hold cap exceeded");
     }
