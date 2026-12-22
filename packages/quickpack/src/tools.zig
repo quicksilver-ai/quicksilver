@@ -717,12 +717,10 @@ fn resolveExecutableAlloc(allocator: Allocator, tool: []const u8, path_env: []co
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
         const candidate_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, tool }, 0);
+        defer allocator.free(candidate_z);
         if (isExecutableFile(allocator, candidate_z, candidate_z.ptr)) {
-            const out = try allocator.dupe(u8, candidate_z);
-            allocator.free(candidate_z);
-            return out;
+            return try allocator.dupe(u8, candidate_z);
         }
-        allocator.free(candidate_z);
     }
     return Error.ToolNotFound;
 }
@@ -1168,9 +1166,12 @@ fn spawnAndRun(
         },
     }
 
+    const stdout = try stdout_buf.toOwnedSlice(allocator);
+    errdefer allocator.free(stdout);
+    const stderr = try stderr_tail.toOwnedSlice(allocator);
     return .{
-        .stdout = try stdout_buf.toOwnedSlice(allocator),
-        .stderr = try stderr_tail.toOwnedSlice(allocator),
+        .stdout = stdout,
+        .stderr = stderr,
         .status = status,
     };
 }
@@ -1440,4 +1441,63 @@ pub fn run(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error
 pub fn runVoid(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) Error!void {
     var res = try run(allocator, io, purpose, args);
     res.deinit(allocator);
+}
+
+test "#962: spawnAndRun is OOM-safe across stdout and stderr toOwnedSlice" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+
+    const Helpers = struct {
+        fn runCapture(a: Allocator, io_arg: std.Io, env_map: *const std.process.Environ.Map) !void {
+            var res = spawnAndRun(
+                a,
+                io_arg,
+                "sh",
+                &.{ "sh", "-c", "printf 'out-payload'; printf 'err-payload' >&2" },
+                .inherit,
+                env_map,
+                null,
+                false,
+                false,
+                true,
+                false,
+                .{ .bytes = 1024 },
+                0,
+                10_000,
+                false,
+                null,
+            ) catch |err| switch (err) {
+                Error.OutOfMemory => return error.OutOfMemory,
+                else => return err,
+            };
+            res.deinit(a);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(gpa, Helpers.runCapture, .{ io, &env });
+}
+
+test "#962: resolveExecutableAlloc is OOM-safe across non-matching PATH prefix" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const empty_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(empty_dir);
+    const path_env = try std.fmt.allocPrint(gpa, "{s}:/bin:/usr/bin", .{empty_dir});
+    defer gpa.free(path_env);
+
+    const Helpers = struct {
+        fn call(a: Allocator, pe: []const u8) !void {
+            const resolved = resolveExecutableAlloc(a, "sh", pe) catch |err| switch (err) {
+                Error.OutOfMemory => return error.OutOfMemory,
+                else => return err,
+            };
+            a.free(resolved);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(gpa, Helpers.call, .{path_env});
 }

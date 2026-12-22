@@ -1793,14 +1793,16 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     // Rust auto-detection + `.quickpack-adapted.yaml` entrypoint resolution (`qpk resolve` path).
     const le_rust = lf.sections.items[0].findEntry("rust_tok").?;
     try std.testing.expectEqualStrings("cargo", le_rust.adapter.?);
-    var st = try store_mod.Store.openRoot(alloc, store_metal);
-    defer st.close();
-    const rust_ver = (try le_rust.displayVersionAlloc(alloc, &st)).?;
+    var opened_st = try store_mod.Store.openRoot(alloc, store_metal);
+    defer opened_st.deinit(alloc);
+    const st = &opened_st.ok;
+    const rust_ver = (try le_rust.displayVersionAlloc(alloc, st)).?;
     defer alloc.free(rust_ver);
     try std.testing.expectEqualStrings("0.4.2", rust_ver);
-    var pkg_rust = try st.openPackage(.lib, "rust_tok");
-    defer pkg_rust.close();
-    var ep_rust = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), &pkg_rust, "metal")).?;
+    var opened_pkg_rust = try st.openPackage(.lib, "rust_tok");
+    defer opened_pkg_rust.deinit(alloc);
+    const pkg_rust = &opened_pkg_rust.ok;
+    var ep_rust = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), pkg_rust, "metal")).?;
     defer ep_rust.deinit(alloc);
     const exp_rust_lib = try std.fmt.allocPrint(alloc, "target/release/libfast_tok{s}", .{lib_ext});
     defer alloc.free(exp_rust_lib);
@@ -1811,28 +1813,31 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     // Zig auto-detection + entrypoint resolution.
     const le_zig = lf.sections.items[0].findEntry("zig_ops").?;
     try std.testing.expectEqualStrings("zig_pkg", le_zig.adapter.?);
-    const zig_ver = (try le_zig.displayVersionAlloc(alloc, &st)).?;
+    const zig_ver = (try le_zig.displayVersionAlloc(alloc, st)).?;
     defer alloc.free(zig_ver);
     try std.testing.expectEqualStrings("0.3.1", zig_ver);
-    var pkg_zig = try st.openPackage(.lib, "zig_ops");
-    defer pkg_zig.close();
-    var ep_zig = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("zig_ops"), &pkg_zig, "metal")).?;
+    var opened_pkg_zig = try st.openPackage(.lib, "zig_ops");
+    defer opened_pkg_zig.deinit(alloc);
+    const pkg_zig = &opened_pkg_zig.ok;
+    var ep_zig = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("zig_ops"), pkg_zig, "metal")).?;
     defer ep_zig.deinit(alloc);
     try std.testing.expectEqualStrings("zig build -Doptimize=ReleaseFast", ep_zig.build.?);
 
     // HF model auto-detection (no build, no entrypoint).
     const le_hf = lf.sections.items[0].findEntry("hf_weights").?;
     try std.testing.expectEqualStrings("hf_model", le_hf.adapter.?);
-    var pkg_hf = try st.openPackage(.weight, "hf_weights");
-    defer pkg_hf.close();
-    try std.testing.expect((try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("hf_weights"), &pkg_hf, "metal")) == null);
+    var opened_pkg_hf = try st.openPackage(.weight, "hf_weights");
+    defer opened_pkg_hf.deinit(alloc);
+    const pkg_hf = &opened_pkg_hf.ok;
+    try std.testing.expect((try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("hf_weights"), pkg_hf, "metal")) == null);
 
     // Explicit overlay override (`rust_custom`), shim copy, and synthetic transitive `extra_helper`.
     const le_custom = lf.sections.items[0].findEntry("rust_custom").?;
     try std.testing.expectEqualStrings("overlay", le_custom.adapter.?);
-    var pkg_custom = try st.openPackage(.lib, "rust_custom");
-    defer pkg_custom.close();
-    var ep_custom = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_custom"), &pkg_custom, "metal")).?;
+    var opened_pkg_custom = try st.openPackage(.lib, "rust_custom");
+    defer opened_pkg_custom.deinit(alloc);
+    const pkg_custom = &opened_pkg_custom.ok;
+    var ep_custom = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_custom"), pkg_custom, "metal")).?;
     defer ep_custom.deinit(alloc);
     try std.testing.expectEqualStrings("target/release/libcustom_tok.so", ep_custom.library);
     try std.testing.expectEqualStrings("qs_tok_init", ep_custom.symbol.?);
@@ -1872,9 +1877,9 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     try std.testing.expectEqual(@as(usize, 1), n_rdna4);
     const le_cmake = lf_rdna4.sections.items[0].findEntry("cmake_math").?;
     try std.testing.expectEqualStrings("cmake", le_cmake.adapter.?);
-    var st_rdna4 = try store_mod.Store.openRoot(alloc, store_rdna4);
-    defer st_rdna4.close();
-    const cmake_ver = (try le_cmake.displayVersionAlloc(alloc, &st_rdna4)).?;
+    var opened_rdna4 = try store_mod.Store.openRoot(alloc, store_rdna4);
+    defer opened_rdna4.deinit(alloc);
+    const cmake_ver = (try le_cmake.displayVersionAlloc(alloc, &opened_rdna4.ok)).?;
     defer alloc.free(cmake_ver);
     try std.testing.expectEqualStrings("2.1.0", cmake_ver);
 
@@ -2308,11 +2313,11 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     try std.testing.expect(lf.sections.items[0].findEntry("mit_pkg") != null);
 
     // Deterministic `THIRD_PARTY_NOTICES.md` generation (identical across repeated runs, preserves copyright + NOTICE + LICENSE).
-    var st = try store_mod.Store.openRoot(alloc, store);
-    defer st.close();
-    const notices1 = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &st, m.name, m.version);
+    var opened_st = try store_mod.Store.openRoot(alloc, store);
+    defer opened_st.deinit(alloc);
+    const notices1 = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &opened_st.ok, m.name, m.version);
     defer alloc.free(notices1);
-    const notices2 = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &st, m.name, m.version);
+    const notices2 = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &opened_st.ok, m.name, m.version);
     defer alloc.free(notices2);
     try std.testing.expectEqualStrings(notices1, notices2);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "# Third-Party Software Notices") != null);
@@ -2485,9 +2490,9 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     try std.testing.expect(std.mem.indexOf(u8, lock_yaml, "license:") == null);
 
     // `THIRD_PARTY_NOTICES.md` includes the adapted package with its post-adapter license.
-    var st_adapt = try store_mod.Store.openRoot(alloc, store);
-    defer st_adapt.close();
-    const notices_md = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &st_adapt, m.name, m.version);
+    var opened_st_adapt = try store_mod.Store.openRoot(alloc, store);
+    defer opened_st_adapt.deinit(alloc);
+    const notices_md = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &opened_st_adapt.ok, m.name, m.version);
     defer alloc.free(notices_md);
     try std.testing.expect(std.mem.indexOf(u8, notices_md, "adapted_apache") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices_md, "| `adapted_apache` | `1.0.0` | `Apache-2.0` | direct |") != null);
@@ -2730,7 +2735,7 @@ test "quickpack.device: quickdevice.yaml capability schema, attested features, a
         const qd = @import("quickdevice");
         const yaml_text = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, qd_path, alloc, .limited(64 * 1024));
         defer alloc.free(yaml_text);
-        var dp = try qd.parseProfileYaml(alloc, yaml_text);
+        var dp = try qd.parseCompleteProfile(alloc, yaml_text, null);
         defer dp.deinit(alloc);
 
         var m5_info: qd.probe.QdObservation = .{
@@ -4917,6 +4922,8 @@ test "quickpack.runner: qpk run exports dep env and entrypoints only for depende
         \\schema_version: 1
         \\device_id: test-cuda-gpu
         \\vendor: nvidia
+        \\os: linux
+        \\arch: x86_64
         \\endpoints: [cuda]
         \\
     ;
@@ -6638,9 +6645,9 @@ test "#419: generateNotices summary table shows 16 hex digits after sha256-tree-
         .edges = demo_edges,
     });
 
-    var st = try store_mod.Store.openRoot(alloc, store_path);
-    defer st.close();
-    const notices = try lf.generateNotices(alloc, io, &st, "app", "0.1.0");
+    var opened_st = try store_mod.Store.openRoot(alloc, store_path);
+    defer opened_st.deinit(alloc);
+    const notices = try lf.generateNotices(alloc, io, &opened_st.ok, "app", "0.1.0");
     defer alloc.free(notices);
 
     try std.testing.expect(std.mem.indexOf(u8, notices, "| `demo` | `1.0.0` | `MIT` | direct | `path:../demo` | `7a8b9c0d1e2f3a4b` |") != null);
@@ -7463,6 +7470,13 @@ test "qpk-tag-verify: HEAD is exact-only and never falls back to refs/tags/HEAD 
     }
 }
 
+fn hostPathForTest() ![]const u8 {
+    const qsenv = @import("qsenv");
+    var diag: qsenv.ParseDiagnostic = .{};
+    const cfg = try qsenv.Config.initForImageFromEnv(.qpk, &diag);
+    return cfg.get(.path);
+}
+
 test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with RevNotCommit" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -7521,13 +7535,7 @@ test "qpk-tag-verify: full-SHA rev naming annotated tag object is refused with R
 
     var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer env_map.deinit(alloc);
-    const qsenv = @import("qsenv");
-    const host_path: []const u8 = blk_p: {
-        var diag: qsenv.ParseDiagnostic = .{};
-        const cfg = qsenv.Config.initForImageFromEnv(.qpk, &diag) catch break :blk_p "/usr/bin:/bin";
-        break :blk_p cfg.get(.path);
-    };
-    try env_map.put(alloc, "PATH", host_path);
+    try env_map.put(alloc, "PATH", try hostPathForTest());
     try env_map.put(alloc, "GIT_CONFIG_COUNT", "1");
     try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_key);
     try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/ann.git");
@@ -9943,6 +9951,129 @@ test "#953 R5: profileOsName and profileArchName refuse .unknown without host fa
     try std.testing.expectEqualStrings("x86_64", try target_context.profileArchName(&p));
 }
 
+test "unknown-device prompt: non-TTY refuses with list+commands, TTY picks row 2 without saving, matching precedes unsupported" {
+    const target_context = @import("target_context.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const proj_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(proj_dir);
+
+    // Seed an incompatible CUDA recipe without os/arch (like repo's recipes/cuda/sm86-rtx-3090.yaml).
+    try tmp.dir.createDirPath(io, "recipes/cuda");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "recipes/cuda/sm86-rtx-3090.yaml",
+        .data =
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: nvidia
+        \\  chip: "NVIDIA GeForce RTX 3090"
+        \\  gpu_family: sm86
+        \\
+        ,
+    });
+
+    const h100_entry = quickdevice.probe.findCatalogEntryById("nvidia-h100").?;
+    var h100_prof = try quickdevice.probe.catalogEntryToProfile(alloc, h100_entry);
+    defer h100_prof.deinit(alloc);
+    try std.testing.expectEqual(quickdevice.Os.unknown, h100_prof.os);
+    try std.testing.expectEqual(quickdevice.Arch.unknown, h100_prof.arch);
+
+    var decl_id: declaration.Declaration = .{
+        .device = .{ .id = try alloc.dupe(u8, "nvidia-h100") },
+    };
+    defer decl_id.deinit(alloc);
+
+    // 1. Non-TTY with no lock: returns UnknownTargetTriple, lists platform table rows + sm86 note + exact declare commands.
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        try std.testing.expectError(
+            error.UnknownTargetTriple,
+            target_context.resolveUnknownTripleWithIo(alloc, io, tmp.dir.handle, proj_dir, &decl_id, &h100_prof, "cuda", &r, &aw.writer, false),
+        );
+        const out = aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, out, "cuda/linux/x86_64") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "cuda/linux/arm64") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "no recipe (unsupported)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "recipe: sm86-rtx-3090") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "does not match this device: unsupported") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "quickdevice declare --file nvidia-h100-linux-x86_64.yaml --device-id nvidia-h100 --os linux --arch x86_64") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "quickdevice declare --file nvidia-h100-linux-arm64.yaml --device-id nvidia-h100 --os linux --arch arm64") != null);
+    }
+
+    // 2. TTY: bare Enter repeats prompt without picking row 1; explicit "2" returns cuda/linux/arm64 and saves nothing.
+    {
+        var r1 = std.Io.Reader.fixed("\n2\n");
+        var aw1: std.Io.Writer.Allocating = .init(alloc);
+        defer aw1.deinit();
+        const p1 = try target_context.resolveUnknownTripleWithIo(alloc, io, tmp.dir.handle, proj_dir, &decl_id, &h100_prof, "cuda", &r1, &aw1.writer, true);
+        try std.testing.expectEqualStrings("linux", p1.os);
+        try std.testing.expectEqualStrings("arm64", p1.arch);
+        try std.testing.expect(std.mem.indexOf(u8, aw1.written(), "(default)") == null);
+        try std.testing.expect(std.mem.indexOf(u8, aw1.written(), "Pick [1-2]: ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw1.written(), "Please enter a number between 1 and 2.\n") != null);
+
+        var r2 = std.Io.Reader.fixed("1\n");
+        var aw2: std.Io.Writer.Allocating = .init(alloc);
+        defer aw2.deinit();
+        const p2 = try target_context.resolveUnknownTripleWithIo(alloc, io, tmp.dir.handle, proj_dir, &decl_id, &h100_prof, "cuda", &r2, &aw2.writer, true);
+        try std.testing.expectEqualStrings("linux", p2.os);
+        try std.testing.expectEqualStrings("x86_64", p2.arch);
+        try std.testing.expect(std.mem.indexOf(u8, aw2.written(), "Pick [1-2]: ") != null);
+    }
+
+    // 3. With a lock section for cuda/linux/arm64, that matching row precedes unsupported cuda/linux/x86_64.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.lock",
+        .data =
+        \\version: 4
+        \\sections:
+        \\  cuda/linux/arm64:
+        \\    backend: cuda
+        \\    os: linux
+        \\    arch: arm64
+        \\    provided_backends: [cuda]
+        \\    resolution: null
+        \\    packages: {}
+        \\
+        ,
+    });
+    {
+        var plan = try target_context.buildTargetChoicePlan(alloc, io, tmp.dir.handle, proj_dir, &h100_prof, "cuda");
+        defer plan.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), plan.rows.len);
+        try std.testing.expect(plan.rows[0].matching);
+        try std.testing.expectEqualStrings("cuda/linux/arm64", plan.rows[0].label);
+        try std.testing.expectEqualStrings("in your lock", plan.rows[0].detail);
+        try std.testing.expect(!plan.rows[1].matching);
+        try std.testing.expectEqualStrings("cuda/linux/x86_64", plan.rows[1].label);
+        try std.testing.expectEqualStrings("no recipe (unsupported)", plan.rows[1].detail);
+        try std.testing.expectEqual(@as(usize, 1), plan.notes.len);
+        try std.testing.expectEqualStrings("recipe: sm86-rtx-3090", plan.notes[0].label);
+    }
+
+    // 4. Profile file without os/arch emits --file <path> --os ... --arch ... declare command.
+    var decl_file: declaration.Declaration = .{
+        .device = .{ .file = try alloc.dupe(u8, "my-gpu.yaml") },
+    };
+    defer decl_file.deinit(alloc);
+    {
+        var r = std.Io.Reader.fixed("");
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        try std.testing.expectError(
+            error.UnknownTargetTriple,
+            target_context.resolveUnknownTripleWithIo(alloc, io, tmp.dir.handle, proj_dir, &decl_file, &h100_prof, "cuda", &r, &aw.writer, false),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "quickdevice declare --file my-gpu.yaml --os linux --arch arm64") != null);
+    }
+}
+
 test "#953 §1: DependencyTargetUnsupported fires directly after expectOnly even with invalid kind" {
     const alloc = std.testing.allocator;
     const bad_yaml =
@@ -9959,6 +10090,521 @@ test "#953 §1: DependencyTargetUnsupported fires directly after expectOnly even
         \\
     ;
     try std.testing.expectError(error.DependencyTargetUnsupported, manifest.Manifest.parseFromYaml(alloc, bad_yaml));
+}
+
+test "quickpack.license (#1021): SPDX expression parser honors parens, AND>OR precedence, WITH exceptions, and fails closed" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Exact #1021 repro: `(MIT OR Apache-2.0) AND GPL-3.0-only` MUST classify as strong_copyleft
+    //    and be refused both under default policy and under `deny: [GPL-3.0]`.
+    try std.testing.expectEqual(
+        license.LicenseCategory.strong_copyleft,
+        license.classifySpdx("(MIT OR Apache-2.0) AND GPL-3.0-only"),
+    );
+
+    var m_deny = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: spdx-deny-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  deny: [GPL-3.0]
+        \\
+    );
+    defer m_deny.deinit();
+    const deny_pol = &m_deny.license_policy.?;
+    try std.testing.expect(deny_pol.isExplicitlyDenied("(MIT OR Apache-2.0) AND GPL-3.0-only"));
+    try std.testing.expect(!deny_pol.isExplicitlyDenied("MIT OR (Apache-2.0 AND GPL-3.0-only)"));
+    try std.testing.expect(!deny_pol.isExplicitlyDenied("(MIT AND Apache-2.0) OR GPL-3.0-only"));
+    try std.testing.expect(deny_pol.isExplicitlyDenied("GPL-3.0-only AND (MIT OR Apache-2.0)"));
+
+    // 2. AND binds tighter than OR without parens: `MIT OR Apache-2.0 AND GPL-3.0-only` == `MIT OR (Apache-2.0 AND GPL-3.0-only)`.
+    try std.testing.expectEqual(
+        license.LicenseCategory.permissive,
+        license.classifySpdx("MIT OR Apache-2.0 AND GPL-3.0-only"),
+    );
+    try std.testing.expectEqual(
+        license.LicenseCategory.permissive,
+        license.classifySpdx("GPL-3.0-only AND Apache-2.0 OR MIT"),
+    );
+    try std.testing.expectEqual(
+        license.LicenseCategory.strong_copyleft,
+        license.classifySpdx("MIT AND GPL-3.0-only"),
+    );
+    try std.testing.expectEqual(
+        license.LicenseCategory.permissive,
+        license.classifySpdx("MIT OR GPL-3.0-only"),
+    );
+
+    // 3. Nested parentheses and WITH exceptions.
+    try std.testing.expectEqual(
+        license.LicenseCategory.strong_copyleft,
+        license.classifySpdx("((MIT OR (Apache-2.0 WITH LLVM-exception)) AND (BSD-3-Clause AND GPL-2.0-only WITH Classpath-exception-2.0))"),
+    );
+    try std.testing.expectEqual(
+        license.LicenseCategory.permissive,
+        license.classifySpdx("((MIT OR (Apache-2.0 WITH LLVM-exception)) OR (BSD-3-Clause AND GPL-3.0-only))"),
+    );
+    try std.testing.expect(deny_pol.isExplicitlyDenied("((MIT OR (Apache-2.0 WITH LLVM-exception)) AND (BSD-3-Clause AND GPL-3.0-or-later))"));
+
+    // 4. allow list checks with parens, AND>OR, WITH exceptions, and legacy `/`.
+    var m_allow = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: spdx-allow-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  allow: [MIT, Apache-2.0]
+        \\
+    );
+    defer m_allow.deinit();
+    const allow_pol = &m_allow.license_policy.?;
+    try std.testing.expect(!allow_pol.isExplicitlyAllowed("(MIT OR Apache-2.0) AND GPL-3.0-only"));
+    try std.testing.expect(allow_pol.isExplicitlyAllowed("(MIT OR GPL-3.0-only) AND (Apache-2.0 WITH LLVM-exception)"));
+    try std.testing.expect(allow_pol.isExplicitlyAllowed("MIT/Apache-2.0"));
+    try std.testing.expect(!allow_pol.isExplicitlyAllowed("(MIT/Apache-2.0) AND BSD-3-Clause"));
+
+    // 5. Malformed expressions fail closed (unknown_or_missing, not allowed, denied when deny non-empty).
+    for ([_][]const u8{
+        "",
+        "()",
+        "(MIT OR Apache-2.0",
+        "MIT OR Apache-2.0)",
+        "MIT AND",
+        "OR MIT",
+        "(MIT) GPL-3.0-only",
+        "MIT WITH",
+    }) |bad| {
+        try std.testing.expectEqual(license.LicenseCategory.unknown_or_missing, license.classifySpdx(bad));
+        try std.testing.expect(!allow_pol.isExplicitlyAllowed(bad));
+        try std.testing.expect(deny_pol.isExplicitlyDenied(bad));
+    }
+
+    // 6. End-to-end checkPackageLicense refusal on `(MIT OR Apache-2.0) AND GPL-3.0-only` under default and deny policy.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(io, "pkg_paren_gpl");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg_paren_gpl/quickpack.yaml",
+        .data = "package:\n  name: paren-gpl\n  version: 0.1.0\n  license: \"(MIT OR Apache-2.0) AND GPL-3.0-only\"\n",
+    });
+    const pkg_dir = try std.fmt.allocPrint(alloc, "{s}/pkg_paren_gpl", .{root});
+    defer alloc.free(pkg_dir);
+    var dir_h = try store_mod.Dir.openPath(alloc, pkg_dir);
+    defer dir_h.close();
+    var rep_default = try license.checkPackageLicense(alloc, io, &dir_h, true, null);
+    defer rep_default.deinit();
+    try std.testing.expect(rep_default.blocked);
+    var rep_deny = try license.checkPackageLicense(alloc, io, &dir_h, true, deny_pol);
+    defer rep_deny.deinit();
+    try std.testing.expect(rep_deny.blocked);
+    try std.testing.expect(std.mem.indexOf(u8, rep_deny.block_reason.?, "deny") != null);
+}
+
+test "quickpack.license (#1018): mlx-serve LICENSE+LICENSE-APACHE-2.0+NOTICE fingerprints MIT, synthesizes MIT AND Apache-2.0, and deduplicates Attribution without Apache boilerplate" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const mlx_serve_license =
+        \\MIT License
+        \\
+        \\Copyright (c) 2026 David Dalcu
+        \\
+        \\Permission is hereby granted, free of charge, to any person obtaining a copy
+        \\of this software and associated documentation files (the "Software"), to deal
+        \\in the Software without restriction, including without limitation the rights
+        \\to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        \\copies of the Software, and to permit persons to whom the Software is
+        \\furnished to do so, subject to the following conditions:
+        \\
+        \\The above copyright notice and this permission notice shall be included in all
+        \\copies or substantial portions of the Software.
+        \\
+        \\---
+        \\Third-party components are licensed under the Apache License, Version 2.0
+        \\(see LICENSE-APACHE-2.0 and NOTICE).
+        \\
+    ;
+    const apache_full =
+        \\Apache License
+        \\Version 2.0, January 2004
+        \\http://www.apache.org/licenses/
+        \\
+        \\2. Grant of Copyright License. Subject to the terms and conditions of
+        \\this License, each Contributor hereby grants to You a perpetual license.
+        \\
+        \\APPENDIX: How to apply the Apache License to your work.
+        \\
+        \\   Copyright [yyyy] [name of copyright owner]
+        \\
+        \\   Licensed under the Apache License, Version 2.0 (the "License");
+        \\
+    ;
+    const notice_text =
+        \\mlx-serve
+        \\Copyright (c) 2026 David Dalcu
+        \\
+        \\This product includes software from Apple Inc.:
+        \\Copyright (c) 2023-2025 Apple Inc.
+        \\
+    ;
+
+    // Bug 1: LICENSE starting with MIT License and cross-referencing Apache 2.0 must fingerprint as MIT.
+    try std.testing.expectEqualStrings("MIT", license.fingerprintLicenseText(mlx_serve_license).?);
+    try std.testing.expectEqualStrings("Apache-2.0", license.fingerprintLicenseText(apache_full).?);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(io, "store/libs/mlx_serve_tok");
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/mlx_serve_tok/LICENSE", .data = mlx_serve_license });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/mlx_serve_tok/LICENSE-APACHE-2.0", .data = apache_full });
+    try tmp.dir.writeFile(io, .{ .sub_path = "store/libs/mlx_serve_tok/NOTICE", .data = notice_text });
+
+    const pkg_dir = try std.fmt.allocPrint(alloc, "{s}/store/libs/mlx_serve_tok", .{root});
+    defer alloc.free(pkg_dir);
+    var pkg_h = try store_mod.Dir.openPath(alloc, pkg_dir);
+    defer pkg_h.close();
+
+    // Bug 2: LICENSE (MIT) + LICENSE-APACHE-2.0 (Apache-2.0) + NOTICE is conjunctive `MIT AND Apache-2.0`,
+    // NOT Rust-style dual-licensed `MIT OR Apache-2.0`.
+    var rep = try license.checkPackageLicense(alloc, io, &pkg_h, true, null);
+    defer rep.deinit();
+    try std.testing.expect(!rep.blocked);
+    try std.testing.expectEqualStrings("MIT AND Apache-2.0", rep.primary_license.?);
+    try std.testing.expectEqual(license.LicenseCategory.permissive, rep.primary_category);
+
+    // Bug 3: generateNotices emits ONE deduplicated `- Attribution:` heading per package and
+    // omits Apache-2.0's `Copyright [yyyy] [name of copyright owner]` template and prose lines.
+    const store_path = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
+    defer alloc.free(store_path);
+    var opened_st = try store_mod.Store.openRoot(alloc, store_path);
+    defer opened_st.deinit(alloc);
+    const st = &opened_st.ok;
+    const d0 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const entries = [_]license.NoticeEntryInput{.{
+        .name = "mlx_serve_tok",
+        .kind = "libs",
+        .source = "github",
+        .resolved = "git+https://github.com/ddalcu/mlx-serve.git",
+        .commit = "7b4bd09900000000000000000000000000000000",
+        .sha256 = manifest.TREE_DIGEST_PREFIX ++ d0,
+    }};
+    const md = try license.generateNotices(alloc, io, st, "quicktok", "0.1.0", &entries);
+    defer alloc.free(md);
+
+    try std.testing.expect(std.mem.indexOf(u8, md, "| `mlx_serve_tok` | `-` | `MIT AND Apache-2.0` | direct |") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "- SPDX License: `MIT AND Apache-2.0`") != null);
+
+    // Exactly ONE `- Attribution:` heading in the generated notices.
+    const first_attr = std.mem.indexOf(u8, md, "- Attribution:\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOfPos(u8, md, first_attr + 1, "- Attribution:\n") == null);
+
+    // Attribution section keeps deduplicated real copyrights and drops boilerplate/prose.
+    const notice_heading = std.mem.indexOf(u8, md, "\n### NOTICE") orelse return error.TestUnexpectedResult;
+    const attr_block = md[first_attr..notice_heading];
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "  - Copyright (c) 2026 David Dalcu\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "  - Copyright (c) 2023-2025 Apple Inc.\n") != null);
+    // David Dalcu appears in both LICENSE and NOTICE; must be deduplicated to 1 line.
+    const first_dalcu = std.mem.indexOf(u8, attr_block, "Copyright (c) 2026 David Dalcu").?;
+    try std.testing.expect(std.mem.indexOfPos(u8, attr_block, first_dalcu + 1, "Copyright (c) 2026 David Dalcu") == null);
+    // Apache-2.0 appendix template and license prose clauses must be excluded from Attribution.
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "[yyyy]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "name of copyright owner") == null);
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "above copyright notice") == null);
+    try std.testing.expect(std.mem.indexOf(u8, attr_block, "Grant of Copyright License") == null);
+}
+
+test "quickpack.license (#1021 R2): policy rules parse through SpdxParser (tab-separated WITH matches; compound policy entry refused)" {
+    const alloc = std.testing.allocator;
+
+    // 1. Tab-separated `WITH` in `licenses.deny` must match `GPL-2.0 WITH Classpath-exception-2.0`.
+    var m_tab = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: tab-deny-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  deny: ["GPL-2.0\tWITH\tClasspath-exception-2.0"]
+        \\
+    );
+    defer m_tab.deinit();
+    const tab_pol = &m_tab.license_policy.?;
+    try std.testing.expect(tab_pol.isExplicitlyDenied("GPL-2.0 WITH Classpath-exception-2.0"));
+    try std.testing.expect(!tab_pol.isExplicitlyDenied("GPL-2.0"));
+
+    // 2. Compound allow/deny policy entries must be refused with InvalidLicensePolicy at parse time.
+    try std.testing.expectError(error.InvalidLicensePolicy, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: bad-deny-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  deny: ["GPL-3.0 OR AGPL-3.0"]
+        \\
+    ));
+    try std.testing.expectError(error.InvalidLicensePolicy, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: bad-allow-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  allow: ["MIT AND Apache-2.0"]
+        \\
+    ));
+    try std.testing.expectError(error.InvalidLicensePolicy, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: bad-with-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  deny: ["MIT WITH"]
+        \\
+    ));
+}
+
+test "quickpack.license (R2): Rust crate with LICENSE + LICENSE-MIT + LICENSE-APACHE stays MIT OR Apache-2.0, unparseable deny reason, and (C)/comment copyright attribution" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+
+    // 1. Rust crate layout: generic LICENSE ("either of MIT or Apache-2.0") + LICENSE-MIT + LICENSE-APACHE -> MIT OR Apache-2.0.
+    try tmp.dir.createDirPath(io, "store/libs/rust_dual_with_generic");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/libs/rust_dual_with_generic/LICENSE",
+        .data = "Licensed under either of Apache License, Version 2.0 or MIT license, at your option.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/libs/rust_dual_with_generic/LICENSE-MIT",
+        .data = "MIT License\n\n(C) Copyright 2026 IBM Corp.\n/* Copyright 2025 Acme Labs */\nPermission is hereby granted, free of charge, to any person obtaining a copy.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/libs/rust_dual_with_generic/LICENSE-APACHE",
+        .data = "Apache License\nVersion 2.0, January 2004\nhttp://www.apache.org/licenses/\n",
+    });
+
+    const rust_path = try std.fmt.allocPrint(alloc, "{s}/store/libs/rust_dual_with_generic", .{root});
+    defer alloc.free(rust_path);
+    var rust_rep = try license.checkPackageLicenseAt(alloc, io, rust_path, true, null);
+    defer rust_rep.deinit();
+    try std.testing.expect(!rust_rep.blocked);
+    try std.testing.expectEqualStrings("MIT OR Apache-2.0", rust_rep.primary_license.?);
+
+    // Verify `(C) Copyright` and `/* Copyright` lines are preserved in `- Attribution:`.
+    const store_path = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
+    defer alloc.free(store_path);
+    var opened_st = try store_mod.Store.openRoot(alloc, store_path);
+    defer opened_st.deinit(alloc);
+    const st = &opened_st.ok;
+    const inputs = [_]license.NoticeEntryInput{.{
+        .name = "rust_dual_with_generic",
+        .kind = "libs",
+        .source = "path",
+        .resolved = "path:rust_dual_with_generic",
+        .version = "1.0.0",
+        .license = rust_rep.primary_license,
+        .sha256 = "sha256-tree-v2:0000000000000000000000000000000000000000000000000000000000000000",
+    }};
+    const md = try license.generateNotices(alloc, io, st, "app", "0.1.0", &inputs);
+    defer alloc.free(md);
+    try std.testing.expect(std.mem.indexOf(u8, md, "  - (C) Copyright 2026 IBM Corp.\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "  - /* Copyright 2025 Acme Labs */\n") != null);
+
+    // 2. Unparseable expression with non-empty deny list fails closed with a parse-error reason.
+    try tmp.dir.createDirPath(io, "store/libs/unparseable_pkg");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "store/libs/unparseable_pkg/package.json",
+        .data = "{\"name\":\"unparseable_pkg\",\"license\":\"Apache 2.0\"}\n",
+    });
+    var m_deny = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: deny-app
+        \\  version: 0.1.0
+        \\licenses:
+        \\  deny: [GPL-3.0]
+        \\
+    );
+    defer m_deny.deinit();
+    const bad_path = try std.fmt.allocPrint(alloc, "{s}/store/libs/unparseable_pkg", .{root});
+    defer alloc.free(bad_path);
+    var bad_rep = try license.checkPackageLicenseAt(alloc, io, bad_path, true, &m_deny.license_policy.?);
+    defer bad_rep.deinit();
+    try std.testing.expect(bad_rep.blocked);
+    try std.testing.expect(std.mem.indexOf(u8, bad_rep.block_reason.?, "could not be parsed") != null);
+}
+
+test "#966: prepareClean refuses symlinked .quickpack before touching journal, and discards stuck pending journal on real store" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const old_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(old_cwd);
+    const old_cwd_z = try alloc.dupeSentinel(u8, old_cwd, 0);
+    defer alloc.free(old_cwd_z);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_abs);
+    const tmp_abs_z = try alloc.dupeSentinel(u8, tmp_abs, 0);
+    defer alloc.free(tmp_abs_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(tmp_abs_z.ptr));
+    defer _ = std.c.chdir(old_cwd_z.ptr);
+
+    try cwd.createDirPath(io, ".qpk-history");
+    try cwd.createDirPath(io, ".quickpack-real");
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/pending", .data = "version: 99\n" });
+    try cwd.writeFile(io, .{ .sub_path = ".qpk-history/journal", .data = "v1\nstage=.qpk-history/missing\ninode=1\n" });
+
+    // 1. Symlinked `.quickpack`: prepareClean MUST fail closed BEFORE deleting `.qpk-history/pending` or `journal`.
+    try cwd.symLink(io, ".quickpack-real", ".quickpack", .{ .is_directory = true });
+    try std.testing.expectError(error.RecoveryRequired, fetcher.prepareClean(alloc, io));
+    const pend_st = try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/pending", .{ .source = .project, .max_bytes = 0 }, .file);
+    try std.testing.expect(pend_st != null);
+    const jour_st = try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/journal", .{ .source = .project, .max_bytes = 0 }, .file);
+    try std.testing.expect(jour_st != null);
+
+    // 2. Real `.quickpack` directory: prepareClean discards stuck pending/journal cleanly.
+    try cwd.deleteFile(io, ".quickpack");
+    try cwd.rename(".quickpack-real", cwd, ".quickpack", io);
+    try fetcher.prepareClean(alloc, io);
+    try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/pending", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
+    try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/journal", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
+}
+
+test "#749: files: shape fetches 64-hex rev and symbolic ref from SHA-256 git repo" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const tools_mod = @import("tools.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root_dir);
+    const repo_sha256_dir = try std.fmt.allocPrint(alloc, "{s}/repo_sha256", .{root_dir});
+    defer alloc.free(repo_sha256_dir);
+    const repo_sha1_dir = try std.fmt.allocPrint(alloc, "{s}/repo_sha1", .{root_dir});
+    defer alloc.free(repo_sha1_dir);
+    const store_dir = try std.fmt.allocPrint(alloc, "{s}/store", .{root_dir});
+    defer alloc.free(store_dir);
+
+    try tmp.dir.createDirPath(io, "repo_sha256");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo_sha256/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo_sha256/data.txt", .data = "sha256-payload\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo_sha256/unused.txt", .data = "ignored\n" });
+
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{ "init", "-q", "--object-format=sha256", "-b", "main", repo_sha256_dir },
+        .ceiling_dir = ".",
+    });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_sha256_dir, .git_args = &.{ "add", "." }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha256_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "init sha256" },
+        .ceiling_dir = ".",
+    });
+    var sha256_res = try tools_mod.run(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha256_dir,
+        .git_args = &.{ "rev-parse", "HEAD" },
+        .ceiling_dir = ".",
+    });
+    defer sha256_res.deinit(alloc);
+    const oid64 = std.mem.trim(u8, sha256_res.stdout, " \t\r\n");
+    try std.testing.expectEqual(@as(usize, 64), oid64.len);
+
+    var oid64_upper_buf: [64]u8 = undefined;
+    for (oid64, 0..) |c, i| oid64_upper_buf[i] = std.ascii.toUpper(c);
+
+    // Control SHA-1 repo so we verify SHA-1 files: selection still works.
+    try tmp.dir.createDirPath(io, "repo_sha1");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo_sha1/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo_sha1/data.txt", .data = "sha1-payload\n" });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_args = &.{ "init", "-q", "--object-format=sha1", "-b", "main", repo_sha1_dir },
+        .ceiling_dir = ".",
+    });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{ .git_dir = repo_sha1_dir, .git_args = &.{ "add", "." }, .ceiling_dir = "." });
+    try tools_mod.runVoid(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha1_dir,
+        .git_args = &.{ "-c", "user.email=test@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "init sha1" },
+        .ceiling_dir = ".",
+    });
+    var sha1_res = try tools_mod.run(alloc, io, .git_untrusted_meta, .{
+        .git_dir = repo_sha1_dir,
+        .git_args = &.{ "rev-parse", "HEAD" },
+        .ceiling_dir = ".",
+    });
+    defer sha1_res.deinit(alloc);
+    const oid40 = std.mem.trim(u8, sha1_res.stdout, " \t\r\n");
+    try std.testing.expectEqual(@as(usize, 40), oid40.len);
+
+    const real_sha256 = try std.Io.Dir.cwd().realPathFileAlloc(io, repo_sha256_dir, alloc);
+    defer alloc.free(real_sha256);
+    const real_sha1 = try std.Io.Dir.cwd().realPathFileAlloc(io, repo_sha1_dir, alloc);
+    defer alloc.free(real_sha1);
+    const instead_256 = try std.fmt.allocPrint(alloc, "url.file://{s}.insteadOf", .{real_sha256});
+    defer alloc.free(instead_256);
+    const instead_1 = try std.fmt.allocPrint(alloc, "url.file://{s}.insteadOf", .{real_sha1});
+    defer alloc.free(instead_1);
+
+    var env_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env_map.deinit(alloc);
+    try env_map.put(alloc, "PATH", try hostPathForTest());
+    try env_map.put(alloc, "GIT_CONFIG_COUNT", "2");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_0", instead_256);
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_0", "https://github.com/fixture/sha256repo.git");
+    try env_map.put(alloc, "GIT_CONFIG_KEY_1", instead_1);
+    try env_map.put(alloc, "GIT_CONFIG_VALUE_1", "https://github.com/fixture/sha1repo.git");
+
+    const Case = struct {
+        name: []const u8,
+        repo: []const u8,
+        rev: []const u8,
+        want_commit: []const u8,
+        want_data: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .name = "s256_lower", .repo = "fixture/sha256repo", .rev = oid64, .want_commit = oid64, .want_data = "sha256-payload\n" },
+        .{ .name = "s256_upper", .repo = "fixture/sha256repo", .rev = &oid64_upper_buf, .want_commit = oid64, .want_data = "sha256-payload\n" },
+        .{ .name = "s256_branch", .repo = "fixture/sha256repo", .rev = "main", .want_commit = oid64, .want_data = "sha256-payload\n" },
+        .{ .name = "s1_ctrl", .repo = "fixture/sha1repo", .rev = oid40, .want_commit = oid40, .want_data = "sha1-payload\n" },
+    };
+
+    for (cases) |c| {
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, c.name),
+            .kind = .lib,
+            .source = .github,
+            .repo = try alloc.dupe(u8, c.repo),
+            .rev = try alloc.dupe(u8, c.rev),
+        };
+        defer dep.deinit(alloc);
+        try dep.files.append(alloc, try alloc.dupe(u8, "data.txt"));
+
+        var entry = try fetcher.installDepWithOptions(alloc, io, &dep, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+            .allow_resolution = true,
+            .store_root = store_dir,
+            .tool_env = tools_mod.EnvLookup.fromMap(&env_map),
+        });
+        defer entry.deinit(alloc);
+        try std.testing.expectEqualStrings(c.want_commit, entry.commit.?);
+
+        const installed_path = try std.fmt.allocPrint(alloc, "{s}/libs/{s}/data.txt", .{ store_dir, c.name });
+        defer alloc.free(installed_path);
+        const got_data = try std.Io.Dir.cwd().readFileAlloc(io, installed_path, alloc, .limited(1024));
+        defer alloc.free(got_data);
+        try std.testing.expectEqualStrings(c.want_data, got_data);
+    }
 }
 
 test {

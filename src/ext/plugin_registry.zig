@@ -119,7 +119,9 @@ pub const QsOpDesc = extern struct {
     min_inputs: u32 = 0,
     max_inputs: u32 = MAX_OP_INPUTS,
     num_outputs: u32 = 1,
-    flags: u32 = QS_OP_FLAG_DETERMINISTIC | QS_OP_FLAG_REPLAYABLE,
+    /// Capability flags; default `0` requires explicit opt-in for `QS_OP_FLAG_DETERMINISTIC`
+    /// and `QS_OP_FLAG_REPLAYABLE` (matches C zero-initialization).
+    flags: u32 = 0,
     name: ?[*:0]const u8 = null,
     userdata: ?*anyopaque = null,
     invoke: ?QsOpInvokeFn = null,

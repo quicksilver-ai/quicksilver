@@ -16,6 +16,7 @@ pub const GroupGridKind = enum {
     passthrough_f16,
     passthrough_bf16,
     uniform_int,
+    uniform_int_rne_inv,
     fp8_e4m3,
     fp8_e5m2,
     fp6_e3m2,
@@ -26,6 +27,7 @@ pub const GroupGridKind = enum {
 pub const GroupParam = struct {
     kind: GroupGridKind,
     scale: f32,
+    inv_scale: f32 = 0.0,
     bias: f32,
     qmin: f32,
     qmax: f32,
@@ -40,7 +42,7 @@ pub fn subGroupSize(fmt: QuantFormat) usize {
     return switch (fmt) {
         .fp16, .bf16 => 1,
         .nvfp4, .hint4l_g16_h256, .gguf_q6_k, .gguf_q3_k, .gguf_q2_k => 16,
-        .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4, .hint4m_g32_h256, .mlx_q4_g32, .gguf_q8_0, .gguf_q4_0, .gguf_q5_k, .gguf_q4_k => 32,
+        .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4, .hint4m_g32_h256, .mlx_q4_g32, .gguf_q8_0, .q8_1_f32, .gguf_q4_0, .gguf_q5_k, .gguf_q4_k => 32,
         .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q3_g64, .mlx_q2_g64, .nf4_g64 => 64,
         .fp8_e4m3, .fp8_e5m2, .awq_int4_g128 => 128,
         .hint8_h256, .bitnet_i2_s => 256,
@@ -146,6 +148,25 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
         .gguf_q8_0 => {
             const d = common.roundToF16(common.finiteAmax(blk_src) / 127.0);
             out_params[0] = .{ .kind = .uniform_int, .scale = d, .bias = 0.0, .qmin = -127.0, .qmax = 127.0 };
+        },
+        .q8_1_f32 => {
+            const amax = common.finiteAmax(blk_src);
+            const inv_127: f32 = @bitCast(@as(u32, 0x3C01_0204));
+            const d = amax * inv_127;
+            const inv: f32 = if (amax > 0.0) blk: {
+                const inv_amax = 1.0 / amax;
+                if (!std.math.isFinite(inv_amax)) break :blk 0.0;
+                const prod = inv_amax * 127.0;
+                break :blk if (std.math.isFinite(prod)) prod else 0.0;
+            } else 0.0;
+            out_params[0] = .{
+                .kind = .uniform_int_rne_inv,
+                .scale = d,
+                .inv_scale = inv,
+                .bias = 0.0,
+                .qmin = -127.0,
+                .qmax = 127.0,
+            };
         },
         .gguf_q4_0 => {
             const d = common.roundToF16(common.finiteAmax(blk_src) / 7.0);
@@ -260,6 +281,11 @@ pub fn quantizeScalar(v: f32, param: GroupParam) f32 {
             const diff: f32 = @floatCast(@as(f64, v) - @as(f64, param.bias));
             const q = common.safeDivRoundClamp(diff, param.scale, param.qmin, param.qmax);
             break :blk q * param.scale + param.bias;
+        },
+        .uniform_int_rne_inv => blk: {
+            if (!(param.scale > 0.0) or !(param.inv_scale > 0.0)) break :blk 0.0;
+            const q = std.math.clamp(common.rintEvenF32(v * param.inv_scale), param.qmin, param.qmax);
+            break :blk q * param.scale;
         },
         .fp8_e4m3 => blk: {
             const inv = common.safeInvScale(param.scale);

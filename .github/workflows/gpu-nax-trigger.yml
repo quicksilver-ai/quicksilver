@@ -1,6 +1,6 @@
 name: GPU NAX Trigger (Lane B)
 
-on:
+"on":
   pull_request:
     types: [opened, synchronize, reopened]
     branches: [main]

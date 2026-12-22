@@ -640,6 +640,83 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
             try std.testing.expectEqual(ref_sb[i], out_h[i]);
         }
     }
+
+    // 6. Q8_1 F32 activation quantize (`qs_fmt_quant_q8_1_f32`, 40-byte `{f32 d, f32 s, i8 qs[32]}`)
+    //    bit-exact against `quickformats.quantizeRow(.q8_1_f32, ...)` across random + edge blocks
+    //    (all-zero, constant, half-integer RNE ties, NaN/Inf sanitization).
+    {
+        const quant_msl = try kg_fmt.assembleFormatsQuantMsl(allocator);
+        defer allocator.free(quant_msl);
+
+        const edge_blocks: usize = 5;
+        const total_elems: u32 = n_served + @as(u32, edge_blocks * 32);
+        const q_src = try allocator.alloc(f32, total_elems);
+        defer allocator.free(q_src);
+        @memcpy(q_src[0..n_served], src_f32);
+
+        // Edge block 0: all zeros
+        @memset(q_src[n_served .. n_served + 32], 0.0);
+        // Edge block 1: constant negative
+        @memset(q_src[n_served + 32 .. n_served + 64], -7.25);
+        // Edge block 2: exact half-integer RNE ties (amax = 127.0 -> inv = 1.0 exactly)
+        {
+            const b2 = q_src[n_served + 64 .. n_served + 96];
+            @memset(b2, 0.0);
+            b2[0] = 127.0;
+            b2[1] = 0.5;
+            b2[2] = 1.5;
+            b2[3] = 2.5;
+            b2[4] = 3.5;
+            b2[5] = -0.5;
+            b2[6] = -1.5;
+            b2[7] = -2.5;
+            b2[8] = -3.5;
+            b2[9] = 126.5;
+            b2[10] = -126.5;
+        }
+        // Edge block 3: NaN / +inf / -inf mixed with finite values
+        {
+            const b3 = q_src[n_served + 96 .. n_served + 128];
+            for (0..32) |i| b3[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 16)) * 0.5;
+            b3[0] = std.math.nan(f32);
+            b3[1] = std.math.inf(f32);
+            b3[2] = -std.math.inf(f32);
+        }
+        // Edge block 4: all non-finite (must yield zero block)
+        @memset(q_src[n_served + 128 .. n_served + 160], std.math.nan(f32));
+
+        const out_bytes = try qf.codecs.row_codec.serializedBytes(.q8_1_f32, total_elems);
+        const ref_bytes = try allocator.alloc(u8, out_bytes);
+        defer allocator.free(ref_bytes);
+        _ = try qf.codecs.row_codec.quantizeRow(.q8_1_f32, q_src, ref_bytes);
+
+        var b_in = try qs.Buffer.alloc(ctx.dev, total_elems * @sizeOf(f32));
+        defer b_in.deinit();
+        var b_out = try qs.Buffer.alloc(ctx.dev, out_bytes);
+        defer b_out.deinit();
+        @memcpy(b_in.sliceAs(f32, total_elems).?, q_src);
+        @memset(b_out.sliceAs(u8, out_bytes).?, 0xAA);
+
+        const p: kg_fmt.Q8_1F32QuantParams = .{ .num_elems = total_elems };
+        const geo = kg_fmt.launchGeometryQ8_1F32(total_elems);
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+            .fn_name_z = "qs_fmt_quant_q8_1_f32",
+            .msl_source = quant_msl,
+            .math_mode = .precise,
+        });
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        enc.setPipeline(pso);
+        try enc.setBufferHeld(b_in.raw, b_in.ownerHold().?, 0, 0);
+        try enc.setBufferHeld(b_out.raw, b_out.ownerHold().?, 0, 1);
+        try enc.setValue(kg_fmt.Q8_1F32QuantParams, &p, 2);
+        try enc.dispatchThreadgroups(.{ geo.grid_x, 1, 1 }, .{ geo.tg_x, 1, 1 });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got_bytes = b_out.sliceAs(u8, out_bytes).?;
+        try std.testing.expectEqualSlices(u8, ref_bytes, got_bytes);
+    }
 }
 
 test "gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)" {
@@ -724,7 +801,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     ));
     checks_run += 1;
 
-    // 3. Kernel-group formats (G03) and common smoke (G04) via runtime assemble* helpers.
+    // 3. Kernel-group formats (G03 decode + quant) and common smoke (G04) via runtime assemble* helpers.
     const fmt_msl = try kg_formats.assembleFormatsMsl(allocator);
     defer allocator.free(fmt_msl);
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
@@ -736,6 +813,22 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
         ctx.dev.raw,
         fmt_msl.ptr,
         fmt_msl.len,
+        ctx.dev.info.api_version,
+        @intFromEnum(qs.types.MathMode.precise),
+    ));
+    checks_run += 1;
+
+    const fmt_quant_msl = try kg_formats.assembleFormatsQuantMsl(allocator);
+    defer allocator.free(fmt_quant_msl);
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_fmt_quant_q8_1_f32",
+        .msl_source = fmt_quant_msl,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), mc.qs_library_is_precompiled(
+        ctx.dev.raw,
+        fmt_quant_msl.ptr,
+        fmt_quant_msl.len,
         ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
     ));
@@ -758,7 +851,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     checks_run += 1;
 
     // 4. Metal 4 NAX units + Tier 2 collapsed split-K/fused/accum in BOTH precise and fast modes (L03/L04, L08-L10, C01, C02, I01, B-T6).
-    var expected_checks: usize = ops_checks.len + 4 + 2 + 1;
+    var expected_checks: usize = ops_checks.len + 5 + 2 + 1;
     for ([_]qs.types.MathMode{ .precise, .fast }) |mode| {
         const accum_src = qs.mlx_nax_gemm.SPLITK_ACCUM_SOURCE;
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{

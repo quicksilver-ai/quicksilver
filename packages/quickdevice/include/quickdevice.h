@@ -104,10 +104,13 @@ uint32_t qs_device_abi_version(void);
 /* Probe the current host hardware (and optionally overlay declared quickdevice.yaml). */
 QsDeviceHandle* qs_device_probe(uint32_t flags);
 
-/* Parse a `quickdevice.yaml` document in memory. Returns NULL on parse error or OOM. */
+/* Parse a complete device profile YAML document in memory (schema_version 1, canonical keys;
+ * overlay-only keys and retired aliases are rejected). Returns NULL on parse error or OOM. */
 QsDeviceHandle* qs_device_load_yaml(const char* yaml_ptr, size_t yaml_len);
 
-/* Load a `quickdevice.yaml` file from disk. Returns NULL on I/O or parse error. */
+/* Load a complete device profile YAML file from disk (schema_version 1, canonical keys;
+ * overlay-only keys, retired aliases, and project overlays named `quickdevice.yaml` are
+ * rejected). Returns NULL on I/O or parse error. */
 QsDeviceHandle* qs_device_load_file(const char* path_z);
 
 /* Free a `QsDeviceHandle` returned by `qs_device_probe` or `qs_device_load_*`. */

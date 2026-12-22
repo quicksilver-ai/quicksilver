@@ -16,6 +16,55 @@ const Fd = fsopen.Fd;
 pub const OpenError = error{ NotInstalled, PathEscape, IoFailed };
 pub const ReadError = OpenError || error{ FileTooBig, OutOfMemory };
 
+pub const OpenIssue = struct {
+    /// Store-relative path (canonical `.quickpack/...` or caller root path).
+    path: []u8,
+    /// Human-readable reason (static string).
+    reason: []const u8,
+
+    pub fn deinit(self: *OpenIssue, a: Allocator) void {
+        a.free(self.path);
+    }
+};
+
+pub fn Opened(comptime T: type) type {
+    return union(enum) {
+        ok: T,
+        missing: OpenIssue,
+        wrong_type: OpenIssue,
+        unreadable: OpenIssue,
+
+        pub fn deinit(self: *@This(), a: Allocator) void {
+            switch (self.*) {
+                .ok => |*v| v.close(),
+                .missing => |*issue| issue.deinit(a),
+                .wrong_type => |*issue| issue.deinit(a),
+                .unreadable => |*issue| issue.deinit(a),
+            }
+        }
+    };
+}
+
+fn mapFsOutcome(comptime T: type, a: Allocator, err: fsopen.Error, path: []u8) Allocator.Error!Opened(T) {
+    return switch (err) {
+        fsopen.Error.OutOfMemory => {
+            a.free(path);
+            return error.OutOfMemory;
+        },
+        fsopen.Error.NotFound => .{ .missing = .{ .path = path, .reason = "is not installed" } },
+        fsopen.Error.Changed => .{ .wrong_type = .{ .path = path, .reason = "changed while opening" } },
+        fsopen.Error.IsSymlink,
+        fsopen.Error.NotDir,
+        fsopen.Error.PathEscape,
+        fsopen.Error.NotRegular,
+        => .{ .wrong_type = .{ .path = path, .reason = "is a symlink or wrong type" } },
+        fsopen.Error.AccessDenied,
+        fsopen.Error.Io,
+        fsopen.Error.TooLarge,
+        => .{ .unreadable = .{ .path = path, .reason = "is not readable" } },
+    };
+}
+
 pub const Which = union(enum) {
     live,
     /// Slot directory name under `.qpk-history` (for example `qpk-XXXXXX`).
@@ -283,87 +332,109 @@ pub const Store = struct {
     /// Opens the project folder as given (the user named it; it may pass
     /// through symlinks such as a temp-dir alias), then opens each component
     /// of the store folder below it without following symlinks via `fsopen`.
-    pub fn open(a: Allocator, project: []const u8, which: Which) OpenError!Store {
+    pub fn open(a: Allocator, project: []const u8, which: Which) Allocator.Error!Opened(Store) {
         const trimmed_proj = std.mem.trimEnd(u8, project, "/");
         const proj_named: []const u8 = if (trimmed_proj.len == 0) "." else trimmed_proj;
-        var proj_dir = fsopen.openDir(a, fsopen.CWD, proj_named, .{ .source = .typed, .max_bytes = 0 }) catch |err| return mapFsErr(err);
-        defer proj_dir.close();
         const stage_tail: ?[]u8 = switch (which) {
             .live => null,
             .stage => |slot| blk: {
-                if (!manifest.isSafeName(slot)) return error.PathEscape;
-                break :blk std.fmt.allocPrint(a, ".qpk-history/{s}/store", .{slot}) catch return error.IoFailed;
+                const t = try std.fmt.allocPrint(a, ".qpk-history/{s}/store", .{slot});
+                if (!manifest.isSafeName(slot)) {
+                    defer a.free(t);
+                    const disp = try projectPath(a, project, t);
+                    return .{ .wrong_type = .{ .path = disp, .reason = "has an unsafe name" } };
+                }
+                break :blk t;
             },
         };
         defer if (stage_tail) |t| a.free(t);
         const tail_s: []const u8 = if (stage_tail) |t| t else manifest.STORE_DIR;
-        const fd = try openBeneath(a, proj_dir.fd, tail_s);
-        errdefer _ = std.c.close(fd);
-        const root_path = projectPath(a, project, tail_s) catch return error.IoFailed;
-        return .{ .allocator = a, .fd = fd, .root_path = root_path };
+        const disp_path = try projectPath(a, project, tail_s);
+        var proj_dir = fsopen.openDir(a, fsopen.CWD, proj_named, .{ .source = .typed, .max_bytes = 0 }) catch |err| {
+            return mapFsOutcome(Store, a, err, disp_path);
+        };
+        defer proj_dir.close();
+        const dir = fsopen.openDirBeneath(a, proj_dir.fd, tail_s) catch |err| {
+            return mapFsOutcome(Store, a, err, disp_path);
+        };
+        return .{ .ok = .{ .allocator = a, .fd = dir.fd, .root_path = disp_path } };
     }
 
-    /// Opens the live store if it exists; null when it is not installed.
-    pub fn openOptional(a: Allocator, project: []const u8, which: Which) OpenError!?Store {
-        return Store.open(a, project, which) catch |err| switch (err) {
-            error.NotInstalled => null,
-            else => return err,
-        };
+    /// Opens the live or staged store and returns the typed open outcome.
+    pub fn openOptional(a: Allocator, project: []const u8, which: Which) Allocator.Error!Opened(Store) {
+        return Store.open(a, project, which);
     }
 
     /// Opens a store root given as a filesystem path string that the caller
     /// named: the parent is opened as given, the store leaf is opened without
     /// following a symlink.
-    pub fn openRoot(a: Allocator, root_path: []const u8) OpenError!Store {
+    pub fn openRoot(a: Allocator, root_path: []const u8) Allocator.Error!Opened(Store) {
         const trimmed = std.mem.trimEnd(u8, root_path, "/");
-        if (trimmed.len == 0) return error.IoFailed;
+        if (trimmed.len == 0) {
+            return .{ .unreadable = .{ .path = try a.dupe(u8, root_path), .reason = "is not readable" } };
+        }
         const slash = std.mem.lastIndexOfScalar(u8, trimmed, '/');
         const parent: []const u8 = if (slash) |idx| (if (idx == 0) "/" else trimmed[0..idx]) else ".";
         const base: []const u8 = if (slash) |idx| trimmed[idx + 1 ..] else trimmed;
-        if (base.len == 0) return error.IoFailed;
-        var pdir = fsopen.openDir(a, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 }) catch |err| return mapFsErr(err);
+        if (base.len == 0) {
+            return .{ .unreadable = .{ .path = try a.dupe(u8, trimmed), .reason = "is not readable" } };
+        }
+        const owned = try a.dupe(u8, trimmed);
+        var pdir = fsopen.openDir(a, fsopen.CWD, parent, .{ .source = .typed, .max_bytes = 0 }) catch |err| {
+            return mapFsOutcome(Store, a, err, owned);
+        };
         defer pdir.close();
-        const fd = try openBeneath(a, pdir.fd, base);
-        errdefer _ = std.c.close(fd);
-        const owned = a.dupe(u8, trimmed) catch return error.IoFailed;
-        return .{ .allocator = a, .fd = fd, .root_path = owned };
+        const dir = fsopen.openDirBeneath(a, pdir.fd, base) catch |err| {
+            return mapFsOutcome(Store, a, err, owned);
+        };
+        return .{ .ok = .{ .allocator = a, .fd = dir.fd, .root_path = owned } };
     }
 
-    fn openChildDir(self: *const Store, name: []const u8) OpenError!Dir {
-        const fd = try openBeneath(self.allocator, self.fd, name);
-        errdefer _ = std.c.close(fd);
-        const p = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.root_path, name }) catch return error.IoFailed;
-        return .{ .allocator = self.allocator, .fd = fd, .path = p };
+    fn openChildDir(self: *const Store, name: []const u8) Allocator.Error!Opened(Dir) {
+        const disp = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.root_path, name });
+        const dir = fsopen.openDirBeneath(self.allocator, self.fd, name) catch |err| {
+            return mapFsOutcome(Dir, self.allocator, err, disp);
+        };
+        return .{ .ok = .{ .allocator = self.allocator, .fd = dir.fd, .path = disp } };
     }
 
-    pub fn openKind(self: *const Store, kind: manifest.DepKind) OpenError!Dir {
+    pub fn openKind(self: *const Store, kind: manifest.DepKind) Allocator.Error!Opened(Dir) {
         return self.openChildDir(kind.sectionPrefix());
     }
 
-    pub fn openFlat(self: *const Store, flat: FlatDir) OpenError!Dir {
+    pub fn openFlat(self: *const Store, flat: FlatDir) Allocator.Error!Opened(Dir) {
         return self.openChildDir(flat.name());
     }
 
     /// Opens the package folder named by a lock entry. The display path is
     /// the canonical `.quickpack/<kind>/<name>`.
-    pub fn openPackage(self: *const Store, kind: manifest.DepKind, name: []const u8) OpenError!Dir {
-        if (!manifest.isSafeName(name)) return error.PathEscape;
-        if (std.mem.indexOfScalar(u8, name, '/') != null) return error.PathEscape;
-        const rel = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ kind.sectionPrefix(), name }) catch return error.IoFailed;
-        defer self.allocator.free(rel);
-        const pkg_fd = try openBeneath(self.allocator, self.fd, rel);
-        const disp = lockInstallPath(self.allocator, kind, name) catch {
-            _ = std.c.close(pkg_fd);
-            return error.IoFailed;
+    pub fn openPackage(self: *const Store, kind: manifest.DepKind, name: []const u8) Allocator.Error!Opened(Dir) {
+        const disp = try lockInstallPath(self.allocator, kind, name);
+        if (!manifest.isSafeName(name) or std.mem.indexOfScalar(u8, name, '/') != null) {
+            return .{ .wrong_type = .{ .path = disp, .reason = "has an unsafe name" } };
+        }
+        const rel = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ kind.sectionPrefix(), name }) catch |err| {
+            self.allocator.free(disp);
+            return err;
         };
-        return .{ .allocator = self.allocator, .fd = pkg_fd, .path = disp };
+        defer self.allocator.free(rel);
+        const dir = fsopen.openDirBeneath(self.allocator, self.fd, rel) catch |err| {
+            return mapFsOutcome(Dir, self.allocator, err, disp);
+        };
+        return .{ .ok = .{ .allocator = self.allocator, .fd = dir.fd, .path = disp } };
     }
 
     /// Opens the package folder by its canonical section prefix
     /// (`backends`, `kernels`, ...). Any other spelling is refused.
-    pub fn openPackageSection(self: *const Store, section: []const u8, name: []const u8) OpenError!Dir {
-        const kind = manifest.DepKind.fromString(section) orelse return error.PathEscape;
-        if (!std.mem.eql(u8, kind.sectionPrefix(), section)) return error.PathEscape;
+    pub fn openPackageSection(self: *const Store, section: []const u8, name: []const u8) Allocator.Error!Opened(Dir) {
+        const kind = manifest.DepKind.fromString(section) orelse {
+            const disp = try std.fmt.allocPrint(self.allocator, "{s}/{s}/{s}", .{ manifest.STORE_DIR, section, name });
+            return .{ .wrong_type = .{ .path = disp, .reason = "has an unsafe name" } };
+        };
+        if (!std.mem.eql(u8, kind.sectionPrefix(), section)) {
+            const disp = try std.fmt.allocPrint(self.allocator, "{s}/{s}/{s}", .{ manifest.STORE_DIR, section, name });
+            return .{ .wrong_type = .{ .path = disp, .reason = "has an unsafe name" } };
+        }
         return self.openPackage(kind, name);
     }
 };

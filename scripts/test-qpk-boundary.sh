@@ -114,6 +114,8 @@ cat >"$work/spark.yaml" <<'YAML'
 schema_version: 1
 device_id: spark-1
 vendor: nvidia
+os: linux
+arch: x86_64
 gpu_family: sm121
 endpoints: [cuda]
 features: [fp8]
@@ -123,6 +125,8 @@ cat >"$work/multi.yaml" <<'YAML'
 schema_version: 1
 device_id: multi-box
 vendor: apple
+os: macos
+arch: arm64
 endpoints: [metal, cpu]
 YAML
 
@@ -141,6 +145,8 @@ cat >"$work/m4.yaml" <<'YAML'
 schema_version: 1
 device_id: m4-box
 vendor: apple
+os: macos
+arch: arm64
 gpu_family: apple9
 endpoints: [metal]
 features: [simdgroup_matrix]
@@ -152,12 +158,16 @@ name: foo-box
 chip: foo-chip
 device_id: bar-id
 vendor: nvidia
+os: linux
+arch: x86_64
 endpoints: [cuda]
 YAML
 
 cat >"$work/anon.yaml" <<'YAML'
 schema_version: 1
 vendor: nvidia
+os: linux
+arch: x86_64
 endpoints: [cuda]
 YAML
 
@@ -165,6 +175,8 @@ cat >"$work/acme.yaml" <<'YAML'
 schema_version: 1
 device_id: acme/gpu
 vendor: nvidia
+os: linux
+arch: x86_64
 endpoints: [cuda]
 YAML
 
@@ -172,6 +184,8 @@ cat >"$work/pref-ep.yaml" <<'YAML'
 schema_version: 1
 device_id: pref-box
 vendor: nvidia
+os: linux
+arch: x86_64
 endpoints: [cuda, cpu]
 overrides:
   QUICKSILVER_ENDPOINT: cuda
@@ -338,7 +352,7 @@ else
     note_fail "B11" "QPK_DEVICE=<file> failed round trip: env='$(cat "$p/env.txt" 2>/dev/null || true)'"
 fi
 
-# ── B12: --device nvidia-rtx-3090 replaces stale inherited QPK_DEVICE file ───
+# ── B12: --device apple-m4 replaces stale inherited QPK_DEVICE file ──────────
 p="$work/b12"
 mkdir -p "$p"
 cat >"$p/quickpack.yaml" <<'YAML'
@@ -348,8 +362,8 @@ package:
 scripts:
   ci: 'printf "DEV=%s ID=%s EP=%s\n" "${QPK_DEVICE-unset}" "${QPK_DEVICE_ID-unset}" "${QPK_ENDPOINT-unset}" > env.txt'
 YAML
-if clean_run "$p" QPK_DEVICE="$work/m4.yaml" "$qpk" run --device nvidia-rtx-3090 ci \
-    && grep -Fxq "DEV=nvidia-rtx-3090 ID=nvidia-rtx-3090 EP=cuda" "$p/env.txt"; then
+if clean_run "$p" QPK_DEVICE="$work/spark.yaml" "$qpk" run --device apple-m4 ci \
+    && grep -Fxq "DEV=apple-m4 ID=apple-m4 EP=metal" "$p/env.txt"; then
     note_pass
 else
     note_fail "B12" "stale QPK_DEVICE leaked into child: env='$(cat "$p/env.txt" 2>/dev/null || true)'"
@@ -652,14 +666,14 @@ entrypoints:
     library: libcpu.so
 scripts:
   override_ep: 'QUICKSILVER_ENDPOINT=cpu qpk resolve > resolved.txt'
-  override_dev_flag: 'qpk resolve --device nvidia-rtx-3090 > resolved_dev.txt'
+  override_dev_flag: 'qpk resolve --device apple-m4 > resolved_dev.txt'
 YAML
 if clean_run "$p" "$qpk" run --device "$work/pref-ep.yaml" --endpoint cuda override_ep && grep -Fq "endpoint: cpu" "$p/resolved.txt"; then
     note_pass
 else
     note_fail "D1-script-override-ep" "script override QUICKSILVER_ENDPOINT=cpu did not take effect: $(cat "$p/resolved.txt" 2>/dev/null || true)"
 fi
-if clean_run "$p" "$qpk" run --device "$work/m4.yaml" override_dev_flag && grep -Fq "endpoint: cuda" "$p/resolved_dev.txt"; then
+if clean_run "$p" "$qpk" run --device "$work/spark.yaml" override_dev_flag && grep -Fq "endpoint: metal" "$p/resolved_dev.txt"; then
     note_pass
 else
     note_fail "D2-flag-overrides-env" "nested --device flag did not override inherited QPK_DEVICE: $(cat "$p/resolved_dev.txt" 2>/dev/null || true)"
@@ -676,13 +690,53 @@ scripts:
   outer: 'printf "P_EP=%s P_DEV=%s P_ID=%s\n" "${QPK_ENDPOINT-unset}" "${QPK_DEVICE-unset}" "${QPK_DEVICE_ID-unset}" > parent.txt && qpk list > list.txt 2>&1 && qpk run inner'
   inner: 'printf "C_EP=%s C_DEV=%s C_ID=%s\n" "${QPK_ENDPOINT-unset}" "${QPK_DEVICE-unset}" "${QPK_DEVICE_ID-unset}" > child.txt'
 YAML
-if clean_run "$p" "$qpk" run --device nvidia-rtx-3090 outer \
-    && grep -Fxq "P_EP=cuda P_DEV=nvidia-rtx-3090 P_ID=nvidia-rtx-3090" "$p/parent.txt" \
-    && grep -Fxq "C_EP=cuda C_DEV=nvidia-rtx-3090 C_ID=nvidia-rtx-3090" "$p/child.txt" \
+if clean_run "$p" "$qpk" run --device apple-m4 outer \
+    && grep -Fxq "P_EP=metal P_DEV=apple-m4 P_ID=apple-m4" "$p/parent.txt" \
+    && grep -Fxq "C_EP=metal C_DEV=apple-m4 C_ID=apple-m4" "$p/child.txt" \
     && ! grep -Fq "UnknownDeviceId" "$p/list.txt"; then
     note_pass
 else
     note_fail "F8a-nested-catalog-id" "nested qpk with --device <catalog id> drifted: parent='$(cat "$p/parent.txt" 2>/dev/null || true)' child='$(cat "$p/child.txt" 2>/dev/null || true)' list='$(cat "$p/list.txt" 2>/dev/null || true)'"
+fi
+
+# Non-Apple nested catalog id with QPK_TARGET_OS/ARCH carried through child env only (no prompt, no disk write).
+p="$work/f8-nested-nvidia"
+mkdir -p "$p"
+cat >"$p/quickpack.yaml" <<'YAML'
+package:
+  name: f8-nvidia-app
+  version: 0.1.0
+scripts:
+  outer: 'printf "P_EP=%s P_DEV=%s P_ID=%s P_OS=%s P_ARCH=%s\n" "${QPK_ENDPOINT-unset}" "${QPK_DEVICE-unset}" "${QPK_DEVICE_ID-unset}" "${QPK_TARGET_OS-unset}" "${QPK_TARGET_ARCH-unset}" > parent.txt && qpk list > list.txt 2>&1 && qpk run inner'
+  inner: 'printf "C_EP=%s C_DEV=%s C_ID=%s C_OS=%s C_ARCH=%s\n" "${QPK_ENDPOINT-unset}" "${QPK_DEVICE-unset}" "${QPK_DEVICE_ID-unset}" "${QPK_TARGET_OS-unset}" "${QPK_TARGET_ARCH-unset}" > child.txt'
+YAML
+if clean_run "$p" QPK_DEVICE=nvidia-rtx-3090 QPK_TARGET_OS=linux QPK_TARGET_ARCH=x86_64 "$qpk" run outer \
+    && grep -Fxq "P_EP=cuda P_DEV=nvidia-rtx-3090 P_ID=nvidia-rtx-3090 P_OS=linux P_ARCH=x86_64" "$p/parent.txt" \
+    && grep -Fxq "C_EP=cuda C_DEV=nvidia-rtx-3090 C_ID=nvidia-rtx-3090 C_OS=linux C_ARCH=x86_64" "$p/child.txt" \
+    && ! grep -Fq "UnknownDeviceId" "$p/list.txt"; then
+    note_pass
+else
+    note_fail "F8c-nested-nvidia-env-os-arch" "nested non-Apple qpk with QPK_TARGET_OS/ARCH drifted: parent='$(cat "$p/parent.txt" 2>/dev/null || true)' child='$(cat "$p/child.txt" 2>/dev/null || true)' list='$(cat "$p/list.txt" 2>/dev/null || true)'"
+fi
+
+# Non-Apple nested catalog id with carried QPK_TARGET_OS/QPK_TARGET_ARCH in child env only:
+p="$work/f8-nested-non-apple"
+mkdir -p "$p"
+cat >"$p/quickpack.yaml" <<'YAML'
+package:
+  name: f8-cuda-app
+  version: 0.1.0
+scripts:
+  outer: 'printf "P_EP=%s P_DEV=%s P_ID=%s P_OS=%s P_ARCH=%s\n" "${QPK_ENDPOINT-unset}" "${QPK_DEVICE-unset}" "${QPK_DEVICE_ID-unset}" "${QPK_TARGET_OS-unset}" "${QPK_TARGET_ARCH-unset}" > parent.txt && qpk list > list.txt 2>&1 && qpk run inner'
+  inner: 'printf "C_EP=%s C_DEV=%s C_ID=%s C_OS=%s C_ARCH=%s\n" "${QPK_ENDPOINT-unset}" "${QPK_DEVICE-unset}" "${QPK_DEVICE_ID-unset}" "${QPK_TARGET_OS-unset}" "${QPK_TARGET_ARCH-unset}" > child.txt'
+YAML
+if clean_run "$p" QPK_DEVICE=nvidia-rtx-3090 QPK_TARGET_OS=linux QPK_TARGET_ARCH=x86_64 "$qpk" run outer \
+    && grep -Fxq "P_EP=cuda P_DEV=nvidia-rtx-3090 P_ID=nvidia-rtx-3090 P_OS=linux P_ARCH=x86_64" "$p/parent.txt" \
+    && grep -Fxq "C_EP=cuda C_DEV=nvidia-rtx-3090 C_ID=nvidia-rtx-3090 C_OS=linux C_ARCH=x86_64" "$p/child.txt" \
+    && ! grep -Fq "UnknownDeviceId" "$p/list.txt"; then
+    note_pass
+else
+    note_fail "F8c-nested-non-apple-catalog-id" "nested non-Apple catalog id drifted: parent='$(cat "$p/parent.txt" 2>/dev/null || true)' child='$(cat "$p/child.txt" 2>/dev/null || true)' list='$(cat "$p/list.txt" 2>/dev/null || true)'"
 fi
 
 p="$work/f8-live-no-flags"

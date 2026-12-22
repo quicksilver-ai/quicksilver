@@ -18,6 +18,13 @@ pub const Kind = enum(u8) {
 /// Legacy generic RDNA shorthand explicitly refused with `UnsupportedBackendRdna`.
 pub const UNSUPPORTED_RDNA_ALIAS = "rdna";
 
+/// Canonical `(os, arch)` platform pair supported by a backend (fallback floor when
+/// neither the project lock nor recipes declare target platforms for a device).
+pub const Platform = struct {
+    os: []const u8,
+    arch: []const u8,
+};
+
 pub const Entry = struct {
     kind: Kind,
     /// Short backend token used in `backend:<shorthand>` and legacy `libquicksilver_backend_<shorthand>`.
@@ -36,6 +43,8 @@ pub const Entry = struct {
     desc: []const u8,
     /// Whether `qpk add backend:<shorthand>` is enabled in this release.
     qpk_shorthand_supported: bool,
+    /// Known `(os, arch)` target platforms for this backend.
+    platforms: []const Platform,
 };
 
 fn makeEntry(
@@ -44,6 +53,7 @@ fn makeEntry(
     comptime lib_name: [:0]const u8,
     comptime desc: []const u8,
     comptime qpk_shorthand_supported: bool,
+    comptime platforms: []const Platform,
 ) Entry {
     return .{
         .kind = kind,
@@ -55,8 +65,28 @@ fn makeEntry(
         .manifest_rel = "packages/backends/" ++ lib_name ++ "/quickpack.yaml",
         .desc = desc,
         .qpk_shorthand_supported = qpk_shorthand_supported,
+        .platforms = platforms,
     };
 }
+
+pub const METAL_PLATFORMS = [_]Platform{
+    .{ .os = "macos", .arch = "arm64" },
+};
+
+pub const CUDA_PLATFORMS = [_]Platform{
+    .{ .os = "linux", .arch = "x86_64" },
+    .{ .os = "linux", .arch = "arm64" },
+};
+
+pub const LINUX_X86_PLATFORMS = [_]Platform{
+    .{ .os = "linux", .arch = "x86_64" },
+};
+
+pub const CPU_PLATFORMS = [_]Platform{
+    .{ .os = "macos", .arch = "arm64" },
+    .{ .os = "linux", .arch = "x86_64" },
+    .{ .os = "linux", .arch = "arm64" },
+};
 
 pub const ENTRIES = [_]Entry{
     makeEntry(
@@ -65,6 +95,7 @@ pub const ENTRIES = [_]Entry{
         "quickmetal",
         "Build the standalone Apple Metal + NAX backend extension (libquickmetal)",
         true,
+        &METAL_PLATFORMS,
     ),
     makeEntry(
         .cuda,
@@ -72,6 +103,7 @@ pub const ENTRIES = [_]Entry{
         "quickcuda",
         "Build the standalone NVIDIA CUDA backend extension (libquickcuda)",
         true,
+        &CUDA_PLATFORMS,
     ),
     makeEntry(
         .rdna4_hsa,
@@ -79,6 +111,7 @@ pub const ENTRIES = [_]Entry{
         "quickrdna4",
         "Build the standalone Direct AMD RDNA 4 (GFX12) HSA-AQL backend extension (libquickrdna4)",
         false,
+        &LINUX_X86_PLATFORMS,
     ),
     makeEntry(
         .hip,
@@ -86,8 +119,18 @@ pub const ENTRIES = [_]Entry{
         "quickhip",
         "Build the standalone AMD ROCm/HIP backend extension (libquickhip)",
         false,
+        &LINUX_X86_PLATFORMS,
     ),
 };
+
+/// Returns the known `(os, arch)` platforms for a canonical backend shorthand (`"cpu"` or any catalog backend).
+pub fn platformsForBackend(backend: []const u8) []const Platform {
+    if (eqlIgnoreCase(backend, CPU_SHORTHAND)) return &CPU_PLATFORMS;
+    for (ENTRIES) |e| {
+        if (eqlIgnoreCase(e.shorthand, backend)) return e.platforms;
+    }
+    return &.{};
+}
 
 /// Canonical non-GPU fallback backend token (single owner shared by `quickdevice`, `build.zig`, and `quickserve`).
 pub const CPU_SHORTHAND: []const u8 = "cpu";

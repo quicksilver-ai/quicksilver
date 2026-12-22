@@ -6,11 +6,14 @@ const qs = @import("quicksilver");
 
 pub fn main() !void {
     var dummy_queue: u8 = 0;
+    var ledger = qs.MemoryLedger.init(1024 * 1024);
+    defer ledger.deinit();
     const hc = try qs.lifecycle.hold.HoldContext.createForQueue(
         @ptrCast(&dummy_queue),
         null,
         null,
         null,
+        &ledger,
     );
     defer hc.unref();
     _ = hc.beginHandler() orelse return error.OwnerClosed;

@@ -1,6 +1,6 @@
 # Kernel Groups and DAG Fusion (KGDAG)
 
-Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` on 2026-12-21. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
+Status: living design page for `quicksilver-ai/quicksilver` main, last checked against commit `849042c3` (the `rdna_sampling` rows against `a071a8cf`; the `formats` row and the Cross-backend compile row against `5d048637`) on 2026-12-21. The plan lives in epic [#221](https://github.com/quicksilver-ai/quicksilver/issues/221) (kernel groups) and issue [#223](https://github.com/quicksilver-ai/quicksilver/issues/223) (fusion). This page records what the code does now. The [Gaps](#gaps) section is the one list of what is not done.
 
 Editing rule: this page names the file that owns each set the code grows (cores, loaders, store hooks, graphs, weight formats, counts) and never copies its members. It may list closed enums, such as core kinds, slot names, rule tags and math-mode tags.
 
@@ -62,11 +62,12 @@ Each directory under `packages/groups/` is one group. Each group's `quickpack.ya
 | `nax_bf16` | `quickgroup-nax-bf16` | The Standard BF16 cores, loaders and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests only |
 | `nax_int8` | `quickgroup-nax-int8` | The Fast 8-bit cores, loaders, scale folds and store hooks, their nodes and graphs, zero-overhead proofs, and dispatch API. | metal | Dispatch API; GPU tests and Qwen4 suites only |
 | `attn` | `quickgroup-attn` | Attention kernels in `shared` and `bf16` parts. The `int8` part has contract types only (`src/int8.zig`). | metal | Precompiled; GPU tests only |
-| `formats` | `quickgroup-formats` | Decode kernels from quantized formats to BF16. | metal, cuda, rdna4, hip | Precompiled; GPU tests only |
+| `formats` | `quickgroup-formats` | Kernels that decode quantized formats to BF16, and kernels that quantize F32 activations (`kernels/qs_formats_quant.qk.hpp`). | metal, cuda, rdna4, hip | Precompiled; GPU tests only |
 | `llm` | `quickgroup-llm` | The portable `qs.llm` kernels and their ABI. | metal, cuda, rdna4, hip | Imported by the runtime; precompiled |
 | `ops` | `quickgroup-ops` | Foundation compute kernels, originally moved without change from `src/metal/qs_ops.metal`. | metal | Imported by the runtime; precompiled |
 | `nax` | `quickgroup-nax` | Metal 4.0 NAX GEMM, SDPA and QMM kernels, originally moved without change from `src/metal/`. They are not fusion cores. | metal | Imported by the runtime; precompiled |
 | `elem` | `quickgroup-elem` | Metal elementwise kernels. | metal | Imported by the runtime; precompiled |
+| `rdna_sampling` | `quickgroup-rdna-sampling` | AMD RDNA assembly (`.s`) sampling kernels ported from [ROCm/plasm](https://github.com/ROCm/plasm) for gfx1151, with a CPU reference. `PROVENANCE.tsv` pins each file's source commit and SHA-256. | hip (a package-matching label, not a runtime choice) | Kernel Groups AOT assembles and validates each `.s` file ([Checks](#checks)); `zig build test` runs the provenance, ABI and CPU-reference tests. No runtime backend runs them |
 | `qwen4` | (no manifest) | The Qwen4 parity and benchmark suites (`packages/groups/qwen4/src/candidates_*.zig`). It defines no graphs. | not applicable | Qwen4 suites only |
 
 In the diagram, an arrow points from a module to a module that it imports. The edges come from each manifest's `dependencies:` list and from the module imports in `build.zig`.
@@ -86,6 +87,7 @@ flowchart BT
   ops["ops"]
   nax["nax"]
   elem["elem"]
+  rdna["rdna_sampling<br/>AMD assembly"]
   qwen4["qwen4<br/>parity and benchmark suites"]
   core --> common
   core --> qf
@@ -117,6 +119,7 @@ flowchart BT
   attn --> common
   llm --> common
   nax --> common
+  rdna --> common
   qwen4 --> fusion
   qwen4 --> int8
   qwen4 --> core
@@ -389,7 +392,7 @@ Each group's `quickpack.yaml` names its test command under `scripts.test`. Count
 | GPU execution | `zig build gpu-test` | Fused kernels run on a Metal device against references (`src/gpu_tests/fusion*.zig`), including the NAX dispatch APIs | Yes, in both GPU CI lanes ([METAL-EPIC.md](METAL-EPIC.md#outcome-and-evidence-status) owns when each runs). The macOS job builds the test binary with `gpu-test-build`; NAX sections skip on a device without NAX. |
 | Qwen4 candidate parity | `zig build qwen4-fus-parity` | Candidates with a Metal control must match it bit for bit | No |
 | Qwen4 candidate timing | `zig build qwen4-fus-bench -Dmicrobench=<path>` | Paired A/B timing and bit-exact checks of candidates against their controls, on a GPU | No |
-| Cross-backend compile | `.github/workflows/kernel-groups-aot.yml` | On Linux, group and generated sources compile for CUDA (Clang and NVRTC), AMD RDNA 3.5 (`gfx1151`), RDNA 4 (`gfx1201`), CDNA3 (`gfx942`), and to LLVM IR, plus native `gfx1151` `.s` assembly assemble/link/HSACO validation via `qs-kg-validate`. No job in this workflow compiles Metal. | On pushes to `main` touching `packages/groups/**`, `scripts/check-kernel-groups-aot.sh` or the workflow; on pull requests touching `packages/groups/rdna_*/**`, `packages/groups/**/*.s`, `packages/groups/**/*.S`, `packages/groups/**/asm_contracts.tsv`, `packages/groups/**/backends.tsv`, `packages/groups/common/**`, `packages/groups/kernel_groups_check.zig`, `scripts/check-kernel-groups-aot.sh` or the workflow; and on manual runs. |
+| Cross-backend compile | `.github/workflows/kernel-groups-aot.yml` | On Linux, group and generated sources compile for CUDA (Clang and NVRTC), AMD RDNA 3.5 (`gfx1151`), RDNA 4 (`gfx1201`), CDNA3 (`gfx942`), and to LLVM IR, plus native `gfx1151` `.s` assembly assemble/link/HSACO validation via `qs-kg-validate`. No job in this workflow compiles Metal. | On pushes to `main` and on pull requests that change a listed path, and on manual runs. The [`on:` block](../.github/workflows/kernel-groups-aot.yml) of the workflow lists the paths. The pull-request list is narrower than the push list. |
 | Metal compile | `scripts/check-kernel-groups-aot.sh --metal` | On macOS, group sources and the `qs-fusion-gen --device-msl` sources compile to metallibs with the pinned Metal toolchain. The script deletes the metallibs when it exits. | Yes, in the macOS job in `ci.yml` |
 
 </details>

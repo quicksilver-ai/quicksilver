@@ -680,9 +680,10 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
         .{ .suffix = "ALL", .host_val = reg.QS_BACKEND_BARRIER_ALL, .c_val = c_backend.QS_BACKEND_BARRIER_ALL },
     });
 
-    try std.testing.expectEqual(@as(u32, 3), reg.QS_BACKEND_ABI_VERSION);
+    try std.testing.expectEqual(@as(u32, 4), reg.QS_BACKEND_ABI_VERSION);
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, 2 * @sizeOf(u32)));
+    try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendCompiledKernel)), @as(u32, @sizeOf(c_backend.QsBackendCompiledKernel)));
 }
 
 test "§8.1: stricter C ABI signature checker rejects optionality, const, allowzero, sentinel, array, and pointee drift" {
@@ -793,9 +794,14 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
             for ([_][]const u8{ entry.lib_stem, entry.lib_name, entry.legacy_stem }) |stem| {
                 const fname = try std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, ext });
                 defer allocator.free(fname);
-                try std.testing.expectEqual(bk, reg.backendKindForLibFilename(fname, ext).?);
+                try std.testing.expectEqual(bk, reg.kindOfLibName(fname).?);
+                try std.testing.expect(reg.isBackendLibFilename(fname, ext));
             }
         }
+        const so_ver = try std.fmt.allocPrint(allocator, "{s}.so.1", .{entry.lib_stem});
+        defer allocator.free(so_ver);
+        try std.testing.expectEqual(bk, reg.kindOfLibName(so_ver).?);
+        try std.testing.expect(!reg.isBackendLibFilename(so_ver, ".so"));
 
         // 3. `packages/backends/<lib_name>/quickpack.yaml` matches package.name, library stem,
         //    and build step name from the single-owner catalog.
@@ -846,7 +852,8 @@ test "backend_catalog (#787): single-owner backend names match manifests, plugin
     }
 
     // Generic `libquickrdna.so` remains explicitly rejected.
-    try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.backendKindForLibFilename("libquickrdna.so", ".so"));
+    try std.testing.expectEqual(@as(?qs.BackendKind, null), reg.kindOfLibName("libquickrdna.so"));
+    try std.testing.expect(!reg.isBackendLibFilename("libquickrdna.so", ".so"));
 }
 
 test "abi-facts (#962): collectManifests checkAllAllocationFailures has no leak" {

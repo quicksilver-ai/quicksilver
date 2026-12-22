@@ -223,6 +223,15 @@ typedef struct MlxServeSpanBias {
     size_t len;
 } MlxServeSpanBias;
 
+/*
+ * Validated at the `submit` request boundary (`MLX_SERVE_UNSUPPORTED` on violation):
+ *   - `temperature`: finite and >= 0 (`0` selects deterministic greedy argmax)
+ *   - `top_p`: finite and in `(0, 1]`
+ *   - `min_p`: finite and in `[0, 1]`
+ *   - `repeat_penalty`: finite and > 0 (`1` disables)
+ *   - `frequency_penalty`, `presence_penalty`: finite
+ *   - `logit_bias`: non-null `ptr` whenever `len > 0`; every entry's `bias` must be finite
+ */
 typedef struct MlxServeSampling {
     float temperature;
     float top_p;

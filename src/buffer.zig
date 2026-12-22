@@ -1,4 +1,4 @@
-//! Quicksilver Backend-Agnostic GPU Buffer management + 16 KB page-aligned zero-copy WrapCache.
+//! Quicksilver Backend-Agnostic GPU Buffer management + host page-aligned zero-copy WrapCache.
 //!
 //! Supports both:
 //! - Unified memory (`.unified_shared` on Apple Silicon / Grace Hopper / AMD Strix Halo APU):
@@ -160,21 +160,14 @@ pub const Buffer = struct {
     }
 
     /// Allocate a `Buffer` covered by an admitted `Reservation` (`KvPool.init`, Appendix D).
+    /// Binds `fallbackContext()` so charged buffers never wire into a `HoldContext` residency
+    /// set (`#1056` D2, preventing double-charging between `reserved` and `wired` by construction).
     /// Draws `alignUp(length, page)` from `reservation`; any backend length rounding above that
     /// is charged to the ledger in every build mode (P1-4, R6) and never refused post-alloc.
     pub fn allocCovered(
         dev: device.Device,
         length: usize,
         reservation: *device_facts.Reservation,
-    ) Error!Buffer {
-        return allocCoveredWithHoldContext(dev, length, reservation, hold_mod.fallbackContext());
-    }
-
-    pub fn allocCoveredWithHoldContext(
-        dev: device.Device,
-        length: usize,
-        reservation: *device_facts.Reservation,
-        hold_ctx: *HoldContext,
     ) Error!Buffer {
         const page = try dev.pageSize();
         const covered_usize = types.alignUpChecked(length, page) orelse return Error.InvalidShape;
@@ -185,7 +178,7 @@ pub const Buffer = struct {
         const default_domain: MemoryDomain = if (dev.info.has_unified_memory) .unified_shared else .device_local;
         const rb = try dev.vt.bufferAlloc(dev.raw, length, default_domain);
         errdefer dev.vt.bufferRelease(rb.raw);
-        const bh = try BufferHold.create(dev.vt, rb.raw, rb.len, hold_ctx);
+        const bh = try BufferHold.create(dev.vt, rb.raw, rb.len, hold_mod.fallbackContext());
         errdefer {
             bh.hold.ctx.unref();
             std.heap.c_allocator.destroy(bh);
@@ -205,14 +198,14 @@ pub const Buffer = struct {
         return if (self.hold) |h| &h.hold else null;
     }
 
-    /// Register this buffer in its owning `HoldContext`'s residency set under the `#554` total
-    /// residency budget. Idempotent: returns `true` if already resident or newly admitted; returns
-    /// `false` if residency is unsupported, `len == 0`, over budget, or the owner gate is closed.
+    /// Register this buffer in its owning `HoldContext`'s residency set under the `#1056` single
+    /// device `MemoryLedger` budget. Idempotent: returns `true` if already resident or newly
+    /// admitted; returns `false` if residency is unsupported, `len == 0`, over budget, or closed.
     pub fn tryMakeResident(self: *Buffer) bool {
         const bh = self.hold orelse return false;
         if (bh.residency_slot.resident.load(.acquire)) return true;
         if (bh.len == 0) return false;
-        return bh.hold.ctx.admitSlot(&bh.residency_slot, bh.raw, bh.len, false);
+        return bh.hold.ctx.admitSlot(&bh.residency_slot, bh.raw, bh.len, false, false);
     }
 
     /// Idempotently evict this buffer from its owning `HoldContext`'s residency set (`#554`).
@@ -341,17 +334,18 @@ pub const WrappedView = struct {
 
 /// Refcounted entry in `WrapCache` so invalidation/teardown drops only the cache's CPU ref
 /// while in-flight GPU command buffers retain the wrapped `MTLBuffer` until completion.
+/// Embeds a `ResidencySlot` (`#1056` N1) so wrapped mmapped weight shards wire through
+/// `HoldContext.admitSlot` under `DeviceFacts.ledger` and evict cleanly via `evictSlot`.
 pub const WrapEntry = struct {
     hold: Hold,
     vt: *const hal.VTable,
     raw: *anyopaque,
-    resident: bool = false,
+    len: usize = 0,
+    residency_slot: hold_mod.ResidencySlot = .{},
 
     fn drop(h: *Hold) void {
         const self: *WrapEntry = @fieldParentPtr("hold", h);
-        if (self.resident) {
-            _ = self.hold.ctx.evictResident(self.raw);
-        }
+        _ = self.hold.ctx.evictSlot(&self.residency_slot);
         self.vt.bufferRelease(self.raw);
         std.heap.c_allocator.destroy(self);
     }
@@ -478,12 +472,21 @@ pub const WrapCache = struct {
         return null;
     }
 
-    pub fn wrapExternal(
+    const WrapEntryResult = struct {
+        entry: *WrapEntry,
+        byte_offset: usize,
+    };
+
+    /// Finds or creates the cached `WrapEntry` covering `[data_ptr, data_ptr + nbytes)` and
+    /// retains a temporary hold on `entry` when `retain_ref == true` so callers can safely
+    /// wire `entry.residency_slot` outside `self.mu`.
+    fn wrapExternalEntry(
         self: *WrapCache,
         dev: device.Device,
         data_ptr: *const anyopaque,
         nbytes: usize,
-    ) Error!WrappedView {
+        retain_ref: bool,
+    ) Error!WrapEntryResult {
         if (dev.vt != self.vt) return Error.UnsupportedOperation;
         const page = try dev.pageSize();
         const max_buf = try dev.maxBufferBytes();
@@ -497,10 +500,12 @@ pub const WrapCache = struct {
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
 
         if (self.map.get(key)) |existing| {
-            return .{ .mtl_buf = existing.raw, .byte_offset = bounds.off, .owner = &existing.hold };
+            if (retain_ref) existing.hold.retain();
+            return .{ .entry = existing, .byte_offset = bounds.off };
         }
         if (self.findEnclosingLocked(bounds.base, req_end)) |span| {
-            return .{ .mtl_buf = span.entry.raw, .byte_offset = ptr_addr - span.page_base, .owner = &span.entry.hold };
+            if (retain_ref) span.entry.hold.retain();
+            return .{ .entry = span.entry, .byte_offset = ptr_addr - span.page_base };
         }
 
         // Count strictly-enclosed active sub-spans to retire (partial overlaps stay active and untouched).
@@ -519,6 +524,7 @@ pub const WrapCache = struct {
             .hold = Hold.init(WrapEntry.drop, self.hold_ctx),
             .vt = dev.vt,
             .raw = wrapped,
+            .len = bounds.len,
         };
         errdefer {
             ent.hold.ctx.unref();
@@ -571,7 +577,50 @@ pub const WrapCache = struct {
         };
         self.rebuildPrefixMaxLocked(@min(rebuild_from, ins_idx));
         self.map.putAssumeCapacity(key, ent);
-        return .{ .mtl_buf = ent.raw, .byte_offset = bounds.off, .owner = &ent.hold };
+        if (retain_ref) ent.hold.retain();
+        return .{ .entry = ent, .byte_offset = bounds.off };
+    }
+
+    pub fn wrapExternal(
+        self: *WrapCache,
+        dev: device.Device,
+        data_ptr: *const anyopaque,
+        nbytes: usize,
+    ) Error!WrappedView {
+        const res = try self.wrapExternalEntry(dev, data_ptr, nbytes, false);
+        return .{ .mtl_buf = res.entry.raw, .byte_offset = res.byte_offset, .owner = &res.entry.hold };
+    }
+
+    pub const WrappedResidentView = struct {
+        view: WrappedView,
+        wired: bool,
+    };
+
+    /// Wraps `[data_ptr, data_ptr + nbytes)` and attempts to wire the underlying `WrapEntry` into
+    /// `self.hold_ctx`'s residency set under `DeviceFacts.ledger` (`#1056` N1).
+    /// Pass `charged = true` when the backing memory is already admitted in `ledger.reserved`
+    /// (e.g., an admitted `SafetensorsFile` shard) so wiring checks `wired_limit` without
+    /// double-counting against `reserved`. Caller commits residency once via `hold_ctx.commitResident()`.
+    pub fn wrapExternalResident(
+        self: *WrapCache,
+        dev: device.Device,
+        data_ptr: *const anyopaque,
+        nbytes: usize,
+        charged: bool,
+    ) Error!WrappedResidentView {
+        const res = try self.wrapExternalEntry(dev, data_ptr, nbytes, true);
+        defer res.entry.hold.release();
+        const wired = self.hold_ctx.admitSlot(
+            &res.entry.residency_slot,
+            res.entry.raw,
+            res.entry.len,
+            false,
+            charged,
+        );
+        return .{
+            .view = .{ .mtl_buf = res.entry.raw, .byte_offset = res.byte_offset, .owner = &res.entry.hold },
+            .wired = wired,
+        };
     }
 
     /// Wrap an external contiguous tensor as a real backend `MTLBuffer` (safe for both GPU reads AND GPU writes).
@@ -619,13 +668,12 @@ pub const WrapCache = struct {
     /// Evict and release EVERY cached wrapper (active or retired) whose page span overlaps
     /// `[ptr, ptr + nbytes)`. Drains completely (no 64-entry cap) so multi-page dynamic KV pools
     /// never leave stale wrappers. Entries still held by in-flight GPU CBs stay alive until the
-    /// completed handler drops the last ref; when `evict` is true, `WrapEntry.drop` evicts and
-    /// commits through `self.hold_ctx.evictResident`.
+    /// completed handler drops the last ref; `WrapEntry.drop` unconditionally evicts any wired
+    /// `ResidencySlot` via `self.hold_ctx.evictSlot`.
     pub fn invalidateRange(
         self: *WrapCache,
         ptr: *const anyopaque,
         nbytes: usize,
-        evict: bool,
     ) void {
         const range_start = @intFromPtr(ptr);
         const range_end = range_start +| @max(nbytes, 1);
@@ -643,7 +691,6 @@ pub const WrapCache = struct {
                     if (n_rem < removed.len and sp.page_base < range_end and sp.page_end > range_start) {
                         if (read_idx < first_removed) first_removed = read_idx;
                         _ = self.map.remove(.{ .page_base = sp.page_base, .page_len = sp.page_end - sp.page_base });
-                        sp.entry.resident = evict;
                         removed[n_rem] = sp.entry;
                         n_rem += 1;
                     } else {
@@ -661,7 +708,6 @@ pub const WrapCache = struct {
                     var r_write: usize = 0;
                     for (self.retired.items) |sp| {
                         if (n_rem < removed.len and sp.page_base < range_end and sp.page_end > range_start) {
-                            sp.entry.resident = evict;
                             removed[n_rem] = sp.entry;
                             n_rem += 1;
                         } else {
@@ -680,7 +726,7 @@ pub const WrapCache = struct {
     }
 
     pub fn invalidatePtr(self: *WrapCache, ptr: *const anyopaque) void {
-        self.invalidateRange(ptr, 1, false);
+        self.invalidateRange(ptr, 1);
     }
 
     pub fn count(self: *WrapCache) usize {

@@ -189,8 +189,20 @@ pub fn preflight(
     }
 
     var replay: Replay = .warm;
-    var st_opt = try store.Store.openOptional(a, ".", .live);
-    defer if (st_opt) |*s| s.close();
+    var opened_st = try store.Store.openOptional(a, ".", .live);
+    defer opened_st.deinit(a);
+    const st_opt: ?*const store.Store = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => null,
+        .wrong_type => |issue| {
+            std.debug.print("qpk install: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            std.debug.print("qpk install: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
+    };
     for (sec.entries.items) |*e| {
         const expected_hex = try manifest.validateLockedPin(e);
         for (e.patches.items) |patch| {
@@ -203,8 +215,21 @@ pub fn preflight(
                 return error.PatchDrift;
             }
         }
-        var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
-            error.NotInstalled => {
+        const st = st_opt orelse {
+            if (offline) {
+                std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
+                try reportSection(a, sec, e, m.name);
+                std.debug.print("\n", .{});
+                return error.StoreMiss;
+            }
+            replay = .stage;
+            continue;
+        };
+        var opened_pkg = try st.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(a);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => {
                 if (offline) {
                     std.debug.print("qpk: unavailable object sha256={s} for ", .{expected_hex});
                     try reportSection(a, sec, e, m.name);
@@ -214,25 +239,51 @@ pub fn preflight(
                 replay = .stage;
                 continue;
             },
-            error.PathEscape => {
-                std.debug.print("qpk: store path for '{s}' is a symlink or wrong type\n", .{e.name});
+            .wrong_type => |issue| {
+                std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
                 return error.PathEscape;
             },
-            error.IoFailed => return error.IoFailed,
+            .unreadable => |issue| {
+                std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
         };
-        defer pkg.close();
-        const got = try fetcher.hashTreeFd(a, pkg.fd);
-        if (!std.ascii.eqlIgnoreCase(&got, expected_hex)) return error.HashMismatch;
+        var digest_out = try fetcher.verifyLockedDigest(a, pkg, e, sec.key);
+        defer digest_out.deinit(a);
+        switch (digest_out) {
+            .match => {},
+            .mismatch => return error.HashMismatch,
+            .wrong_type => |issue| {
+                std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
+        }
     }
 
     // Warm replay: verify every transitive edge declared by each installed package manifest
     // via rule 2 (`bindEdgeReplay`), with zero network access.
     if (replay == .warm) {
-        if (st_opt) |*st| {
+        if (st_opt) |st| {
             for (sec.entries.items) |*e| {
-                var pkg = st.openPackage(e.kind, e.name) catch return error.StoreMiss;
-                defer pkg.close();
-                var child_m_opt = dep_manifest.loadInstalledManifest(a, io, &pkg, e.adapter != null) catch |err| switch (err) {
+                var opened_pkg = try st.openPackage(e.kind, e.name);
+                defer opened_pkg.deinit(a);
+                const pkg = switch (opened_pkg) {
+                    .ok => |*d| d,
+                    .missing => return error.StoreMiss,
+                    .wrong_type => |issue| {
+                        std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                        return error.PathEscape;
+                    },
+                    .unreadable => |issue| {
+                        std.debug.print("qpk install: store path for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                        return error.IoFailed;
+                    },
+                };
+                var child_m_opt = dep_manifest.loadInstalledManifest(a, io, pkg, e.adapter != null) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.InvalidTransitiveManifest,
                 };

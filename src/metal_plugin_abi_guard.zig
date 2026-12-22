@@ -76,17 +76,13 @@ pub fn main(init: std.process.Init) !void {
         }
         std.process.exit(1);
     };
-    if (kind != .metal) {
-        std.debug.print("metal-plugin-abi-guard: FAIL expected metal backend kind, got {s}\n", .{@tagName(kind)});
+    if (!qs.backend.registry.isDynamicallyLoaded(kind)) {
+        std.debug.print("metal-plugin-abi-guard: FAIL {s} plugin loaded but not registered\n", .{@tagName(kind)});
         std.process.exit(1);
     }
-    if (!qs.backend.registry.isDynamicallyLoaded(.metal)) {
-        std.debug.print("metal-plugin-abi-guard: FAIL metal plugin loaded but not registered\n", .{});
-        std.process.exit(1);
-    }
-    const name = qs.backend.registry.loadedBackendName(.metal) orelse "unknown";
+    const name = qs.backend.registry.loadedBackendName(kind) orelse "unknown";
     std.debug.print(
-        "metal-plugin-abi-guard: PASS loaded metal plugin name='{s}' host_abi={d}\n",
-        .{ name, qs.backend.registry.QS_BACKEND_ABI_VERSION },
+        "metal-plugin-abi-guard: PASS loaded {s} plugin name='{s}' host_abi={d}\n",
+        .{ @tagName(kind), name, qs.backend.registry.QS_BACKEND_ABI_VERSION },
     );
 }
