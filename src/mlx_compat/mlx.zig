@@ -8458,6 +8458,44 @@ pub fn mlx_flatten(res: *mlx_array, a: mlx_array, start_axis: c_int, end_axis: c
     return mlx_reshape(res, a, &dims, n, s);
 }
 
+/// Stock's unflatten (ops.cpp, `Unflatten::output_shape`): one axis split into `shape`, where one entry may be -1.
+pub fn mlx_unflatten(res: *mlx_array, a: mlx_array, axis: c_int, shape: ?[*]const c_int, shape_num: usize, s: mlx_stream) callconv(.c) c_int {
+    const src = boxFromArr(a) orelse return -1;
+    if (src.storage == .empty) return failErr("[unflatten] the array handle is empty");
+    if (shape_num == 0) return failErr("[unflatten] Shape to unflatten to cannot be empty.");
+    const new = (shape orelse return failErr("[unflatten] the shape pointer is null"))[0..shape_num];
+    const nd: usize = src.meta().ndim;
+    const ax = normAxis(axis, nd) orelse return failErr("[unflatten] Invalid axes for the array's dimensions.");
+    const len: i64 = src.meta().shape[ax];
+    var known: i64 = 1;
+    var infer: ?usize = null;
+    for (new, 0..) |d, i| {
+        if (d == -1) {
+            if (infer != null) return failErr("[Unflatten] Can only infer one dimension.");
+            infer = i;
+        } else {
+            known = std.math.mul(i64, known, d) catch return failErr("[Unflatten] the shape is too large");
+        }
+    }
+    if (infer != null and known <= 0) return failErr("[Unflatten] Cannot infer a dimension when the known size is zero.");
+    const inferred: i64 = if (infer != null) @divTrunc(len, known) else 1;
+    if (known * inferred != len) return failErr("[Unflatten] Cannot unflatten the axis into the shape.");
+    if (shape_num == 1) return mlx_array_set(res, a);
+    if (nd - 1 + shape_num > ext.types.MAX_DIMS) return failErr("[unflatten] the result has too many dimensions");
+    var dims: [ext.types.MAX_DIMS]c_int = undefined;
+    var n: usize = 0;
+    for (src.meta().shape[0..nd], 0..) |v, d| {
+        if (d != ax) {
+            dims[n] = v;
+            n += 1;
+        } else for (new) |e| {
+            dims[n] = if (e == -1) @intCast(inferred) else e;
+            n += 1;
+        }
+    }
+    return mlx_reshape(res, a, &dims, n, s);
+}
+
 /// Stock's median (ops.cpp): the median axes move to the end and flatten, the last axis is
 /// sorted, and the midpoint (the mean of the two middle values, as (lo + hi) * 0.5 in
 /// at_least_float, for an even count) is taken; a NaN anywhere in a float row gives NaN.

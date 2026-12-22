@@ -799,6 +799,15 @@ flatten.case3.float32.3x4x5	mlx_flatten	flatten	3	float32	3x4x5	23
 flatten.case4.float32.3x4x5	mlx_flatten	flatten	4	float32	3x4x5	23
 flatten.case0.bfloat16.3x4x5	mlx_flatten	flatten	0	bfloat16	3x4x5	23
 flatten_refusals.float32.3x4x5	mlx_set_error_handler+mlx_flatten	flatten_refusals	-	float32	3x4x5	23
+unflatten.case0.float32.3x4x6	mlx_unflatten	unflatten	0	float32	3x4x6	23
+unflatten.case1.float32.3x4x6	mlx_unflatten	unflatten	1	float32	3x4x6	23
+unflatten.case2.float32.3x4x6	mlx_unflatten	unflatten	2	float32	3x4x6	23
+unflatten.case3.float32.3x4x6	mlx_unflatten	unflatten	3	float32	3x4x6	23
+unflatten.case4.float32.3x4x6	mlx_unflatten	unflatten	4	float32	3x4x6	23
+unflatten.case5.float32.3x4x6	mlx_transpose_axes+mlx_unflatten	unflatten	5	float32	3x4x6	23
+unflatten.case6.float32.3x4x6	mlx_unflatten	unflatten	6	float32	3x4x6	23
+unflatten.case0.bfloat16.3x4x6	mlx_unflatten	unflatten	0	bfloat16	3x4x6	23
+unflatten_refusals.float32.3x4x6	mlx_set_error_handler+mlx_unflatten	unflatten_refusals	-	float32	3x4x6	23
 thread_local_two_threads.float32.64x33	mlx_device_new_type+mlx_stream_thread_local_new+mlx_stream_new+mlx_stream_from_thread_local+mlx_add+mlx_multiply+mlx_stream_free+mlx_stream_thread_local_free+mlx_device_free+mlx_vector_array_new_data+mlx_concatenate_axis+mlx_vector_array_free	thread_local_two_threads	-	float32	64x33	23
 gdn_sumsq.bfloat16.1x6x16x128	mlx_square+mlx_sum_axis	gdn_sumsq	-	bfloat16	1x6x16x128	47
 gdn_sumsq.float32.1x6x16x128	mlx_square+mlx_sum_axis	gdn_sumsq	-	float32	1x6x16x128	47

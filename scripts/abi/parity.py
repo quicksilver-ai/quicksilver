@@ -78,6 +78,7 @@ FORMS = {
     'split_sections_shapes': (1, (3, 3), tuple(range(8))), 'axes_refusals': (1, (3, 3), None),
     'gdn_sumsq': (1, (4, 4), None), 'gather': (1, (2, 3), tuple(range(17))), 'gather_refusals': (1, (3, 3), None),
     'flatten': (1, (3, 3), tuple(range(5))), 'flatten_refusals': (1, (3, 3), None),
+    'unflatten': (1, (3, 3), tuple(range(7))), 'unflatten_refusals': (1, (3, 3), None),
     'random_split_num': (1, (2, 2), (1, 3)), 'clear_streams': (1, ANY, None),
     'median_axes': (1, (3, 3), tuple(range(4))), 'median_special': (1, (1, 1), None), 'median_all': (1, (1, 1), None),
     'logsumexp_axes': (1, (3, 3), tuple(range(7))), 'logsumexp': (1, ANY, (0, 1)),
