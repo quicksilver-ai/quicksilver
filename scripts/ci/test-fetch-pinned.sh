@@ -1478,7 +1478,7 @@ fi
 # ── #719: Linux AOT LLVM toolchain property contract (pins.tsv + fetch-pinned.sh) ──
 # F08a: real pins.tsv declares llvm-aot-toolchain for Linux-x86_64.
 out8a="$(bash "$FETCH" --list 2>&1)" || true
-if printf '%s\n' "$out8a" | grep -Fqx "$(printf 'llvm-aot-toolchain\tLinux-x86_64\tllvm-aot-toolchain')"; then
+if grep -Fqx "$(printf 'llvm-aot-toolchain\tLinux-x86_64\tllvm-aot-toolchain')" <<< "$out8a"; then
   pass "F08a pins.tsv declares llvm-aot-toolchain for Linux-x86_64"
 else
   fail "F08a pins.tsv must declare llvm-aot-toolchain for Linux-x86_64" "out=$out8a"
@@ -1676,7 +1676,7 @@ check_wf_fail "F08g2 llvm-aot-toolchain --verify on macos-15 refused" "$d_llvm_m
 d_apt_pin="$(wf_case apt-exact-pin '          sudo apt-get install -y --no-install-recommends "clang-19=1:19.1.1-1ubuntu1~24.04.2"' ubuntu-24.04)"
 check_wf_fail "F08g3 exact apt package version pin refused by workflow checker" "$d_apt_pin" 'exact apt version pin'
 
-d_apt_var="$(wf_case apt-var-pin '          sudo apt-get install -y --no-install-recommends "clang-19=${CLANG_PKG_VER}"' ubuntu-24.04)"
+d_apt_var="$(wf_case apt-var-pin "          sudo apt-get install -y --no-install-recommends \"clang-19=\${CLANG_PKG_VER}\"" ubuntu-24.04)"
 check_wf_fail "F08g4 variable apt package version pin refused by workflow checker" "$d_apt_var" 'exact apt version pin'
 
 rc8g5=0
