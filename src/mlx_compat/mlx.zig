@@ -6386,6 +6386,23 @@ const QsTakeAxisParams = extern struct {
     idx_is_u32: u32,
 };
 
+/// `QsGatherParams` in `qs_elem_index_sort_quant.qk.hpp`.
+const QsGatherParams = extern struct {
+    src_strides: [ext.types.MAX_DIMS]i64 = @splat(0),
+    idx_strides: [ext.types.MAX_DIMS * ext.types.MAX_DIMS]i64 = @splat(0),
+    ax_stride: [ext.types.MAX_DIMS]i64 = @splat(0),
+    b_dims: [ext.types.MAX_DIMS]i32 = @splat(1),
+    slice_sizes: [ext.types.MAX_DIMS]i32 = @splat(1),
+    ax_size: [ext.types.MAX_DIMS]i32 = @splat(0),
+    idx_kind: [ext.types.MAX_DIMS]u32 = @splat(0),
+    n_idx: i32,
+    b_nd: i32,
+    nd: i32,
+    slice_total: u32,
+    batch_total: u32,
+    _pad0: u32 = 0,
+};
+
 const QsAlongAxisParams = extern struct {
     outer: u32,
     src_axis: u32,
@@ -10342,13 +10359,13 @@ pub fn mlx_embed_take_tile(
 }
 
 /// Stock's gather (ops.cpp): the index arrays broadcast to a shape B, and
-/// out[b, t] = a[start + t] with start[axes[k]] = indices[k][b] (negative counts from the end) and
-/// 0 elsewhere, for t over slice_sizes; out's shape is B followed by slice_sizes. Pure data
-/// movement, so the bits are a's. Out-of-range indices (outside [-axis_size, axis_size) for signed
-/// types or >= axis_size for unsigned types) are undefined as in stock MLX; Quicksilver wraps them
-/// into [0, axis_size). One index array on axis 0 with whole rows is take_axis; every other case
-/// takes the linear indices sum_k norm(indices[k]) * stride(axes[k]) + offset(t) from the
-/// flattened input.
+/// out[b, t] = a[start + t] with start[axes[k]] = indices[k][b] (negative signed indices count
+/// from the end; out-of-range indices are undefined in stock and clamp to element 0 along that
+/// axis here, matching `take_axis`) and 0 elsewhere, for t over slice_sizes; out's shape is B
+/// followed by slice_sizes. Pure data movement, so the bits are a's. Contiguous whole-row axis-0
+/// gathers with contiguous int32/uint32 indices use `take_axis`; every other case dispatches one
+/// `qs_gather_u{8,16,32,64}` kernel reading all 8 integer index dtypes and arbitrary strides
+/// directly.
 pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes: ?[*]const c_int, axes_num: usize, slice_sizes: ?[*]const c_int, slice_sizes_num: usize, s: mlx_stream) callconv(.c) c_int {
     const src = boxFromArr(a) orelse return -1;
     if (src.storage == .empty) return failErr("[gather] the array handle is empty");
@@ -10419,9 +10436,17 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
         return failErr("[gather] If the input is empty, either the indices must be empty or the total slice size must be 0.");
     if (b_size == 0 or slice_total == 0) return mlx_zeros(res, &out_dims, out_nd, fromQsDType(src.meta().dtype), s);
 
-    // One index array on axis 0 taking whole rows: take_axis, then the slice's axis of size 1.
+    // Contiguous one-index axis-0 whole-row gather with contiguous int32/uint32 indices: take_axis
+    // (1 dispatch, 1D coalesced grid), then the slice's axis of size 1. Non-contiguous or narrow/64-bit
+    // index gathers go straight to qs_gather_* so they stay 1 dispatch with zero copy/cast.
     if (nd == 0) return mlx_copy(res, a, s); // no index arrays and an empty slice shape
-    var whole_rows = n_idx == 1 and ap[0] == 0 and sp[0] == 1;
+    var whole_rows = n_idx == 1 and ap[0] == 0 and sp[0] == 1 and src.meta().isRowContiguous();
+    if (whole_rows) {
+        const ib0 = boxFromArr(idx[0]).?;
+        if (!ib0.meta().isRowContiguous() or (ib0.meta().dtype != .int32 and ib0.meta().dtype != .uint32)) {
+            whole_rows = false;
+        }
+    }
     if (whole_rows) {
         for (1..nd) |d| {
             if (sp[d] != src.meta().shape[d]) whole_rows = false;
@@ -10434,66 +10459,78 @@ pub fn mlx_gather(res: *mlx_array, a: mlx_array, indices: mlx_vector_array, axes
         return mlx_reshape(res, taken, &out_dims, out_nd, s);
     }
 
-    if (a_size > std.math.maxInt(i32)) return failErr("[gather] inputs of 2^31 or more elements are not supported");
-    var strides: [ext.types.MAX_DIMS]i64 = undefined;
-    var st: i64 = 1;
-    var d_r = nd;
-    while (d_r > 0) : (d_r -= 1) {
-        strides[d_r - 1] = st;
-        st *= src.meta().shape[d_r - 1];
+    const dt = src.meta().dtype;
+    const fn_name: [:0]const u8 = switch (dt.byteSize()) {
+        1 => "qs_gather_u8",
+        2 => "qs_gather_u16",
+        4 => "qs_gather_u32",
+        8 => "qs_gather_u64",
+        else => return failErr("[gather] unsupported element width"),
+    };
+    const slice_n = std.math.cast(u32, slice_total) orelse return failErr("[gather] the slice is too large");
+    const batch_n = std.math.cast(u32, b_size) orelse return failErr("[gather] the index arrays are too large");
+    var p: QsGatherParams = .{
+        .n_idx = @intCast(n_idx),
+        .b_nd = @intCast(b_nd),
+        .nd = @intCast(nd),
+        .slice_total = slice_n,
+        .batch_total = batch_n,
+    };
+    for (0..b_nd) |d| p.b_dims[d] = b_dims[d];
+    for (0..nd) |d| {
+        p.slice_sizes[d] = sp[d];
+        p.src_strides[d] = src.meta().strides[d];
     }
-    // base[b] = sum_k norm(indices[k][b]) * stride(axes[k]), reshaped to B followed by nd ones.
-    var base = mlx_array_new_int(0);
-    defer _ = mlx_array_free(base);
+    // The boxes the kernel reads: the source array, then each index array directly (zero cast/copy).
+    var boxes: [1 + ext.types.MAX_DIMS]*ArrayBox = undefined;
+    var in_tensors: [1 + ext.types.MAX_DIMS]ext.Tensor = undefined;
+    boxes[0] = src;
+    in_tensors[0] = src.gpuTensor() catch return -1;
     for (0..n_idx) |k| {
-        const ax: usize = @intCast(ap[k]);
-        var as_i32 = mlx_array_new();
-        defer _ = mlx_array_free(as_i32);
-        if (mlx_astype(&as_i32, idx[k], .int32, s) != 0) return -1;
-        const n_ax = mlx_array_new_int(@intCast(src.meta().shape[ax]));
-        defer _ = mlx_array_free(n_ax);
-        var normed = mlx_array_new();
-        defer _ = mlx_array_free(normed);
-        if (mlx_remainder(&normed, as_i32, n_ax, s) != 0) return -1;
-        const stride_a = mlx_array_new_int(@intCast(strides[ax]));
-        defer _ = mlx_array_free(stride_a);
-        var scaled = mlx_array_new();
-        defer _ = mlx_array_free(scaled);
-        if (mlx_multiply(&scaled, normed, stride_a, s) != 0) return -1;
-        var sum = mlx_array_new();
-        defer _ = mlx_array_free(sum);
-        if (mlx_add(&sum, base, scaled, s) != 0) return -1;
-        if (mlx_array_set(&base, sum) != 0) return -1;
-    }
-    var base_dims: [ext.types.MAX_DIMS]c_int = @splat(1);
-    for (0..b_nd) |d| base_dims[d] = b_dims[d];
-    var base_r = mlx_array_new();
-    defer _ = mlx_array_free(base_r);
-    if (mlx_broadcast_to(&base_r, base, &base_dims, b_nd, s) != 0) return -1;
-    var base_x = mlx_array_new();
-    defer _ = mlx_array_free(base_x);
-    if (mlx_reshape(&base_x, base_r, &base_dims, out_nd, s) != 0) return -1;
-    // offset[t] = sum_d t_d * stride_d over the slice grid, built on the host.
-    const offs = std.heap.c_allocator.alloc(i32, slice_total) catch return -1;
-    defer std.heap.c_allocator.free(offs);
-    for (offs, 0..) |*o, flat| {
-        var rem = flat;
-        var off: i64 = 0;
-        var d = nd;
-        while (d > 0) : (d -= 1) {
-            const size: usize = @intCast(sp[d - 1]);
-            off += @as(i64, @intCast(rem % size)) * strides[d - 1];
-            rem /= size;
+        const ib = boxFromArr(idx[k]).?;
+        const kind: u32 = switch (ib.meta().dtype) {
+            .int32 => 0,
+            .uint32 => 1,
+            .int64 => 2,
+            .uint64 => 3,
+            .int8 => 4,
+            .uint8 => 5,
+            .int16 => 6,
+            .uint16 => 7,
+            else => return failErr("[gather] Got indices with invalid dtype. Indices must be integral."),
+        };
+        boxes[1 + k] = ib;
+        in_tensors[1 + k] = ib.gpuTensor() catch return -1;
+        const it = ib.meta();
+        // Broadcast to the batch shape: a missing or size-1 dimension has stride 0.
+        for (0..it.ndim) |j| {
+            if (it.shape[j] != 1) p.idx_strides[k * ext.types.MAX_DIMS + b_nd - it.ndim + j] = it.strides[j];
         }
-        o.* = @intCast(off);
+        const ax: usize = @intCast(ap[k]);
+        p.ax_size[k] = src.meta().shape[ax];
+        p.ax_stride[k] = src.meta().strides[ax];
+        p.idx_kind[k] = kind;
     }
-    const off_a = mlx_array_new_data(@ptrCast(offs.ptr), sp, @intCast(nd), .int32);
-    if (off_a.ctx == null) return -1;
-    defer _ = mlx_array_free(off_a);
-    var linear = mlx_array_new();
-    defer _ = mlx_array_free(linear);
-    if (mlx_add(&linear, base_x, off_a, s) != 0) return -1;
-    return mlx_take(res, a, linear, s);
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, tensors: []const ext.Tensor, params: QsGatherParams, n_slice: u32, n_batch: u32, nm: [:0]const u8) ext.Error!void {
+            enc.setPipeline(try getElemPso(ctx.dev, &ctx.pipelines, nm));
+            try enc.setTensorReadOnly(tensors[0], 0);
+            try enc.setTensor(outs[0].outputTensor(), 1);
+            try enc.setValue(QsGatherParams, &params, 2);
+            // The kernel declares every index slot, so unused ones repeat the last bound input.
+            for (0..ext.types.MAX_DIMS) |k| try enc.setTensorReadOnly(tensors[@min(1 + k, tensors.len - 1)], @intCast(3 + k));
+            const tg_x = @min(n_slice, 256);
+            try enc.dispatchThreads(.{ n_slice, n_batch, 1 }, .{ tg_x, @min(n_batch, 256 / tg_x), 1 });
+        }
+    };
+    const in = boxes[0 .. 1 + n_idx];
+    const in_t = in_tensors[0 .. 1 + n_idx];
+    const out = encodeOpAlloc1(in, .{ .dims = out_dims[0..out_nd], .dt = dt }, Runner.run, .{ in_t, p, slice_n, batch_n, fn_name }) catch |e| {
+        recordError(@errorName(e));
+        return -1;
+    };
+    assignResult(res, out);
+    return 0;
 }
 
 pub fn mlx_take(res: *mlx_array, a: mlx_array, indices: mlx_array, s: mlx_stream) callconv(.c) c_int {
