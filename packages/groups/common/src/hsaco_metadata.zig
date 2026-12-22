@@ -352,7 +352,7 @@ const KernelBuilder = struct {
         }
     }
 
-    fn applyScalar(self: *KernelBuilder, key: []const u8, val: []const u8) HsacoError!void {
+    fn applyScalar(self: *KernelBuilder, key: []const u8, val: []const u8, chip: claims.ChipSpec) HsacoError!void {
         if (std.mem.eql(u8, key, ".name")) {
             if (self.name != null) return HsacoError.MetadataMismatch;
             self.name = try unquoteYamlScalar(val);
@@ -413,6 +413,7 @@ const KernelBuilder = struct {
             if (u != 0) return HsacoError.MetadataMismatch;
             self.vgpr_spill_count = u;
         } else if (std.mem.eql(u8, key, ".agpr_count")) {
+            if (!chip.has_cdna_accum_offset) return HsacoError.UnclaimedField;
             if (self.agpr_count != null) return HsacoError.MetadataMismatch;
             const u = try parseYamlU32(val);
             if (u > claims.MAX_VGPR_COUNT) return HsacoError.MetadataMismatch;
@@ -446,7 +447,7 @@ const KernelBuilder = struct {
         if (priv != 0) return HsacoError.ScratchSizeMismatch;
         if (ka_align < 4 or !std.math.isPowerOfTwo(ka_align)) return HsacoError.MetadataMismatch;
         if (wave != 32 and wave != 64) return HsacoError.WaveSizeMismatch;
-        if (sgpr == 0 or vgpr == 0 or vgpr > claims.MAX_VGPR_COUNT) return HsacoError.MetadataMismatch;
+        if (sgpr == 0 or sgpr > claims.MAX_SGPR_COUNT or vgpr == 0 or vgpr > claims.MAX_VGPR_COUNT) return HsacoError.MetadataMismatch;
         if (max_wg == 0 or max_wg > 1024) return HsacoError.MetadataMismatch;
 
         // Every argument range [offset, offset+size) must fit inside kernarg_segment_size.
@@ -576,7 +577,7 @@ pub fn parseStrictYaml(allocator: std.mem.Allocator, yaml: []const u8, chip: cla
                         return HsacoError.MetadataMismatch;
                     }
                 } else {
-                    try cur_k.?.applyScalar(kv.key, kv.val);
+                    try cur_k.?.applyScalar(kv.key, kv.val, chip);
                 }
             } else {
                 return HsacoError.MetadataMismatch;
@@ -607,7 +608,7 @@ pub fn parseStrictYaml(allocator: std.mem.Allocator, yaml: []const u8, chip: cla
                 cur_k.?.lang_ver_len = 0;
                 k_sub = .lang_ver;
             } else {
-                try cur_k.?.applyScalar(kv.key, kv.val);
+                try cur_k.?.applyScalar(kv.key, kv.val, chip);
             }
         } else if (indent == 6) {
             if (top_sec != .kernels or cur_k == null) return HsacoError.MetadataMismatch;

@@ -184,7 +184,7 @@ fn isValidKernelEntryName(name: []const u8) bool {
     return true;
 }
 
-pub const ASM_CONTRACTS_HEADER = "rel_path\tchip\tentry\tlds_bytes\tkernarg_bytes\tvgpr_count\twave_size\tfp_mode\tsgpr_inputs\tvgpr_inputs";
+pub const ASM_CONTRACTS_HEADER = "rel_path\tchip\tentry\tlds_bytes\tkernarg_bytes\tvgpr_count\tsgpr_count\twave_size\tfp_mode\tsgpr_inputs\tvgpr_inputs";
 
 /// Parse one non-comment data row from `asm_contracts.tsv`.
 pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContract {
@@ -195,6 +195,7 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     const lds_s = cols.next() orelse return HsacoError.MalformedContract;
     const ka_s = cols.next() orelse return HsacoError.MalformedContract;
     const vgpr_s = cols.next() orelse return HsacoError.MalformedContract;
+    const sgpr_count_s = cols.next() orelse return HsacoError.MalformedContract;
     const wave_s = cols.next() orelse return HsacoError.MalformedContract;
     const fp_s = cols.next() orelse return HsacoError.MalformedContract;
     const sgpr_s = cols.next() orelse return HsacoError.MalformedContract;
@@ -202,13 +203,23 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
     if (cols.next() != null) return HsacoError.MalformedContract;
     if (rel_path.len == 0 or !isValidKernelEntryName(entry)) return HsacoError.MalformedContract;
 
-    _ = try claims.lookupChipSpec(chip);
+    const chip_spec = try claims.lookupChipSpec(chip);
     if (!isValidContractRelPathForChip(rel_path, chip)) return HsacoError.MalformedContract;
     const lds_bytes = std.fmt.parseInt(u32, lds_s, 10) catch return HsacoError.MalformedContract;
     const kernarg_bytes = std.fmt.parseInt(u32, ka_s, 10) catch return HsacoError.MalformedContract;
     const vgpr_count = std.fmt.parseInt(u32, vgpr_s, 10) catch return HsacoError.MalformedContract;
+    const sgpr_count: ?u32 = if (chip_spec.has_sgpr_granule) blk: {
+        if (std.mem.eql(u8, sgpr_count_s, "-")) return HsacoError.MalformedContract;
+        const sc = std.fmt.parseInt(u32, sgpr_count_s, 10) catch return HsacoError.MalformedContract;
+        if (sc == 0 or sc > 104) return HsacoError.MalformedContract;
+        break :blk sc;
+    } else blk: {
+        if (!std.mem.eql(u8, sgpr_count_s, "-")) return HsacoError.MalformedContract;
+        break :blk null;
+    };
     const wave_size = std.fmt.parseInt(u32, wave_s, 10) catch return HsacoError.MalformedContract;
     if (wave_size != 32 and wave_size != 64) return HsacoError.UnsupportedWaveSize;
+    if (wave_size == 32 and !chip_spec.supports_wave32) return HsacoError.UnsupportedWaveSize;
     if (vgpr_count == 0 or vgpr_count > MAX_VGPR_COUNT) return HsacoError.MalformedContract;
     const fp_mode = try parseFpModeSpec(fp_s);
     const sgpr_inputs = try SgprInputs.parse(sgpr_s);
@@ -221,6 +232,7 @@ pub fn parseAsmContractRow(trimmed_line: []const u8) HsacoError!AsmKernelContrac
         .lds_bytes = lds_bytes,
         .kernarg_bytes = kernarg_bytes,
         .vgpr_count = vgpr_count,
+        .sgpr_count = sgpr_count,
         .wave_size = wave_size,
         .fp_mode = fp_mode,
         .sgpr_inputs = sgpr_inputs,
@@ -1670,6 +1682,7 @@ fn checkMetadataMatchesKd(rec: metadata.KernelRecord, kd: DecodedKernelDescripto
     const want_gran: u32 = (aligned / step) - 1;
     if (want_gran != kd.vgpr_granule) return HsacoError.MetadataMismatch;
     if (chip.has_sgpr_granule) {
+        if (rec.sgpr_count == 0 or rec.sgpr_count > 104) return HsacoError.MetadataMismatch;
         const aligned_sgpr = std.mem.alignForward(u32, rec.sgpr_count, 8);
         const want_sgpr_gran: u32 = (aligned_sgpr / 8) - 1;
         if (want_sgpr_gran != kd.sgpr_granule) return HsacoError.MetadataMismatch;
@@ -1680,6 +1693,8 @@ fn checkMetadataMatchesKd(rec: metadata.KernelRecord, kd: DecodedKernelDescripto
         const aligned_acc = std.mem.alignForward(u32, rec.vgpr_count, 4);
         const want_acc_gran: u32 = (aligned_acc / 4) - 1;
         if (want_acc_gran != kd.accum_offset_granule) return HsacoError.MetadataMismatch;
+    } else if (rec.agpr_count != null) {
+        return HsacoError.UnclaimedField;
     }
     if (rec.uses_dynamic_stack) |uds| {
         if (uds != kd.uses_dynamic_stack) return HsacoError.MetadataMismatch;
@@ -2120,10 +2135,9 @@ pub fn validateHsacoRoot(
 
     const expected_sgpr_gran: u4 = if (chip.has_sgpr_granule) blk: {
         const sc = contract.sgpr_count orelse return HsacoError.MalformedContract;
-        if (sc == 0 or sc > 104) return HsacoError.KdRsrc1Mismatch;
+        if (sc == 0 or sc > 104) return HsacoError.MalformedContract;
         const aligned_sgprs = std.mem.alignForward(u32, sc, 8);
         const g: u32 = (aligned_sgprs / 8) - 1;
-        if (g > 12) return HsacoError.KdRsrc1Mismatch;
         break :blk @intCast(g);
     } else blk: {
         if (contract.sgpr_count != null) return HsacoError.MalformedContract;

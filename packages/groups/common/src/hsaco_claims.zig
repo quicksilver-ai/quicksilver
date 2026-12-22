@@ -11,6 +11,7 @@ const std = @import("std");
 pub const KERNEL_DESCRIPTOR_BYTES: usize = 64;
 pub const KERNEL_DESCRIPTOR_BITS: usize = KERNEL_DESCRIPTOR_BYTES * 8; // 512
 pub const MAX_VGPR_COUNT: u32 = 512;
+pub const MAX_SGPR_COUNT: u32 = 128;
 pub const MAX_EXTRA_ENTRIES: usize = 64;
 
 /// Single-owner pinned `llvm-readobj` 19.1.1 flag list. Exported by `qs-kg-validate readobj-flags`

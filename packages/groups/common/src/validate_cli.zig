@@ -131,15 +131,21 @@ pub fn main(init: std.process.Init) !void {
         const c = hsaco.lookupAsmContract(allocator, raw, target_rel) catch |err| fail(mode, err);
         var fp_buf: [64]u8 = undefined;
         var sgpr_buf: [128]u8 = undefined;
+        var sgpr_count_buf: [16]u8 = undefined;
+        const sgpr_count_str: []const u8 = if (c.sgpr_count) |sc|
+            std.fmt.bufPrint(&sgpr_count_buf, "{d}", .{sc}) catch unreachable
+        else
+            "-";
         const formatted = try std.fmt.allocPrint(
             allocator,
-            "chip={s}\nentry={s}\nlds_bytes={d}\nkernarg_bytes={d}\nvgpr_count={d}\nwave_size={d}\nfp_mode={s}\nsgpr_inputs={s}\nvgpr_inputs={s}\n",
+            "chip={s}\nentry={s}\nlds_bytes={d}\nkernarg_bytes={d}\nvgpr_count={d}\nsgpr_count={s}\nwave_size={d}\nfp_mode={s}\nsgpr_inputs={s}\nvgpr_inputs={s}\n",
             .{
                 c.chip,
                 c.entry,
                 c.lds_bytes,
                 c.kernarg_bytes,
                 c.vgpr_count,
+                sgpr_count_str,
                 c.wave_size,
                 c.fp_mode.formatSpec(&fp_buf),
                 c.sgpr_inputs.formatSpec(&sgpr_buf),
@@ -736,15 +742,16 @@ test "validate_cli: relobj and hsaco stdin modes accept recorded 19.1.1 fixtures
     // 3. Single-owner contract parser CLI (`list-contracts`, `parse-contract`).
     {
         const tsv = hsaco.ASM_CONTRACTS_HEADER ++ "\n" ++
-            "kernels/gfx1151/qs_asm_fixture.s\tgfx1151\tqs_asm_fixture_noop\t4096\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
+            "kernels/gfx1151/qs_asm_fixture.s\tgfx1151\tqs_asm_fixture_noop\t4096\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n" ++
+            "kernels/gfx942/qs_asm_fixture.s\tgfx942\tqs_asm_fixture_noop\t4096\t32\t16\t24\t64\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
         const r_list = try runWithStdin(allocator, io, &.{ cli_path, "list-contracts" }, tsv);
         defer allocator.free(r_list.stdout);
         defer allocator.free(r_list.stderr);
         try std.testing.expectEqual(@as(u8, 0), r_list.code);
-        try std.testing.expectEqualStrings("kernels/gfx1151/qs_asm_fixture.s\n", r_list.stdout);
+        try std.testing.expectEqualStrings("kernels/gfx1151/qs_asm_fixture.s\nkernels/gfx942/qs_asm_fixture.s\n", r_list.stdout);
 
         const trav_tsv = hsaco.ASM_CONTRACTS_HEADER ++ "\n" ++
-            "../../etc/x.s\tgfx1151\tk_a\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
+            "../../etc/x.s\tgfx1151\tk_a\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
         const r_trav = try runWithStdin(allocator, io, &.{ cli_path, "list-contracts" }, trav_tsv);
         defer allocator.free(r_trav.stdout);
         defer allocator.free(r_trav.stderr);
@@ -752,7 +759,7 @@ test "validate_cli: relobj and hsaco stdin modes accept recorded 19.1.1 fixtures
         try std.testing.expect(std.mem.indexOf(u8, r_trav.stderr, "MalformedContract") != null);
 
         const huge_tsv = hsaco.ASM_CONTRACTS_HEADER ++ "\n" ++
-            "kernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t4294967295\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
+            "kernels/gfx1151/a.s\tgfx1151\tk_a\t0\t32\t4294967295\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
         const r_huge_list = try runWithStdin(allocator, io, &.{ cli_path, "list-contracts" }, huge_tsv);
         defer allocator.free(r_huge_list.stdout);
         defer allocator.free(r_huge_list.stderr);
@@ -766,7 +773,7 @@ test "validate_cli: relobj and hsaco stdin modes accept recorded 19.1.1 fixtures
         try std.testing.expect(std.mem.indexOf(u8, r_huge_parse.stderr, "MalformedContract") != null);
 
         const space_tsv = hsaco.ASM_CONTRACTS_HEADER ++ "\n" ++
-            "kernels/gfx1151/a.s\tgfx1151\ta b\t0\t32\t16\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
+            "kernels/gfx1151/a.s\tgfx1151\ta b\t0\t32\t16\t-\t32\tr32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\tkernarg_ptr,wg_id_x\tx\n";
         const r_space = try runWithStdin(allocator, io, &.{ cli_path, "parse-contract", "kernels/gfx1151/a.s" }, space_tsv);
         defer allocator.free(r_space.stdout);
         defer allocator.free(r_space.stderr);
@@ -778,8 +785,17 @@ test "validate_cli: relobj and hsaco stdin modes accept recorded 19.1.1 fixtures
         defer allocator.free(r_parse.stderr);
         try std.testing.expectEqual(@as(u8, 0), r_parse.code);
         try std.testing.expectEqualStrings(
-            "chip=gfx1151\nentry=qs_asm_fixture_noop\nlds_bytes=4096\nkernarg_bytes=32\nvgpr_count=16\nwave_size=32\nfp_mode=r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\nsgpr_inputs=kernarg_ptr,wg_id_x\nvgpr_inputs=x\n",
+            "chip=gfx1151\nentry=qs_asm_fixture_noop\nlds_bytes=4096\nkernarg_bytes=32\nvgpr_count=16\nsgpr_count=-\nwave_size=32\nfp_mode=r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\nsgpr_inputs=kernarg_ptr,wg_id_x\nvgpr_inputs=x\n",
             r_parse.stdout,
+        );
+
+        const r_parse_942 = try runWithStdin(allocator, io, &.{ cli_path, "parse-contract", "kernels/gfx942/qs_asm_fixture.s" }, tsv);
+        defer allocator.free(r_parse_942.stdout);
+        defer allocator.free(r_parse_942.stderr);
+        try std.testing.expectEqual(@as(u8, 0), r_parse_942.code);
+        try std.testing.expectEqualStrings(
+            "chip=gfx942\nentry=qs_asm_fixture_noop\nlds_bytes=4096\nkernarg_bytes=32\nvgpr_count=16\nsgpr_count=24\nwave_size=64\nfp_mode=r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0\nsgpr_inputs=kernarg_ptr,wg_id_x\nvgpr_inputs=x\n",
+            r_parse_942.stdout,
         );
 
         const r_miss = try runWithStdin(allocator, io, &.{ cli_path, "parse-contract", "kernels/gfx1151/missing.s" }, tsv);
