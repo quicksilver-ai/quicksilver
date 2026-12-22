@@ -86,10 +86,10 @@ const INIT_ENTRYPOINTS_COMMENT =
     \\# Optional per-endpoint module entrypoints (`qpk resolve [--endpoint <metal|cuda|cpu>]`):
     \\# entrypoints:
     \\#   default:
-    \\#     library: zig-out/lib/libmybackend.dylib
+    \\#     library: zig-out/lib/libquickmetal.dylib
     \\#     symbol: qs_backend_plugin_init_v3
     \\#   metal:
-    \\#     library: zig-out/lib/libmybackend.dylib
+    \\#     library: zig-out/lib/libquickmetal.dylib
     \\#     symbol: qs_backend_plugin_init_v3
     \\#     build: zig build -Doptimize=ReleaseFast
     \\
