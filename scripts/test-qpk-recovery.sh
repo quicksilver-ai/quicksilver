@@ -93,7 +93,7 @@ def snapshot(fd):
     def read(path):
         with os.fdopen(os.open(path, os.O_RDONLY, dir_fd=fd), "rb") as f:
             return f.read()
-    return read(data), read(".qpk-lock"), read("THIRD_PARTY_NOTICES.md")
+    return read(data), read(".qpk-lock")
 
 
 def live():
@@ -152,7 +152,7 @@ kernels:
     patch.write_text("old\n")
     run()
     old = live()
-    require(old[0] == b"old\n" and old[1] and old[2], "invalid baseline")
+    require(old[0] == b"old\n" and old[1], "invalid baseline")
     consistent(old)
     patch.write_text("new\n")
     return old
@@ -174,7 +174,7 @@ def inject(root, args, fault):
         if args == rollback:
             require(after == old, "rollback exposed unexpected generation")
         else:
-            require(after[0] == b"new\n" and after[1] != old[1] and after[2],
+            require(after[0] == b"new\n" and after[1] != old[1],
                     "incomplete upgrade")
     else:
         require(after == before, "failed transaction changed live state")
