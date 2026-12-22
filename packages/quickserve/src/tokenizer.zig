@@ -49,12 +49,20 @@ pub const TokenizerError = error{
     OutOfMemory,
 };
 
+/// Dedicated `<think>` / `</think>` token ID pair resolved once when a tokenizer loads.
+pub const ThinkTokenPair = struct {
+    open_id: u32,
+    close_id: u32,
+};
+
 pub const MockTokenizer = struct {
     ctx: ?*anyopaque = null,
     encode_fn: *const fn (ctx: ?*anyopaque, allocator: Allocator, text: []const u8, opts: EncodeOptions) TokenizerError![]u32,
     token_bytes_fn: *const fn (ctx: ?*anyopaque, token_id: u32) ?[]const u8,
     decode_step_fn: ?*const fn (ctx: ?*anyopaque, token_id: u32) TokenizerError!?[]const u8 = null,
+    decode_reset_fn: ?*const fn (ctx: ?*anyopaque) void = null,
     new_decode_stream_err: ?TokenizerError = null,
+    think_tokens: ?ThinkTokenPair = null,
 };
 
 pub const DecodeStream = union(enum) {
@@ -81,6 +89,14 @@ pub const DecodeStream = union(enum) {
         };
     }
 
+    /// Reset rolling decode state when crossing a `<think>` / `</think>` control-token boundary.
+    pub fn reset(self: *DecodeStream) void {
+        switch (self.*) {
+            .quicktok => |*ds| ds.reset(),
+            .mock => |m| if (m.decode_reset_fn) |reset_fn| reset_fn(m.ctx),
+        }
+    }
+
     pub fn deinit(self: *DecodeStream) void {
         switch (self.*) {
             .quicktok => |*ds| ds.deinit(),
@@ -99,13 +115,28 @@ fn mapQuicktokErr(err: qt.Error) TokenizerError {
     };
 }
 
+pub const QuicktokTokenizer = struct {
+    tok: *const qt.Tokenizer,
+    think_tokens: ?ThinkTokenPair = null,
+};
+
 pub const Tokenizer = union(enum) {
-    quicktok: *const qt.Tokenizer,
+    quicktok: QuicktokTokenizer,
     mock: MockTokenizer,
 
     /// Production single-owner tokenizer backed by `packages/quicktok` (D7).
+    /// Resolves the `<think>` / `</think>` token ID pair once at load time.
     pub fn initQuicktok(tok: *const qt.Tokenizer) Tokenizer {
-        return .{ .quicktok = tok };
+        const open_id = tok.tokenToId("<think>");
+        const close_id = tok.tokenToId("</think>");
+        const pair: ?ThinkTokenPair = if (open_id != null and close_id != null and open_id.? != close_id.?)
+            .{ .open_id = open_id.?, .close_id = close_id.? }
+        else
+            null;
+        return .{ .quicktok = .{
+            .tok = tok,
+            .think_tokens = pair,
+        } };
     }
 
     /// Headless unit-test adapter for isolated HTTP and scheduler tests.
@@ -117,6 +148,15 @@ pub const Tokenizer = union(enum) {
         self.* = undefined;
     }
 
+    /// Return the `<think>` / `</think>` token ID pair if both exist as distinct tokens
+    /// in this tokenizer; `null` otherwise.
+    pub fn thinkTokens(self: *const Tokenizer) ?ThinkTokenPair {
+        return switch (self.*) {
+            .quicktok => |q| q.think_tokens,
+            .mock => |m| m.think_tokens,
+        };
+    }
+
     pub fn encodeAlloc(
         self: *const Tokenizer,
         allocator: Allocator,
@@ -124,7 +164,7 @@ pub const Tokenizer = union(enum) {
         opts: EncodeOptions,
     ) TokenizerError![]u32 {
         return switch (self.*) {
-            .quicktok => |q| q.encodeAlloc(allocator, text, opts) catch |err| switch (err) {
+            .quicktok => |q| q.tok.encodeAlloc(allocator, text, opts) catch |err| switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => |e| mapQuicktokErr(e),
             },
@@ -135,7 +175,7 @@ pub const Tokenizer = union(enum) {
     pub fn newDecodeStream(self: *const Tokenizer, skip_special_tokens: bool) TokenizerError!DecodeStream {
         return switch (self.*) {
             .quicktok => |q| .{
-                .quicktok = q.newDecodeStream(skip_special_tokens) catch |err| return mapQuicktokErr(err),
+                .quicktok = q.tok.newDecodeStream(skip_special_tokens) catch |err| return mapQuicktokErr(err),
             },
             .mock => |m| blk: {
                 if (m.new_decode_stream_err) |err| return err;
@@ -154,14 +194,14 @@ pub const Tokenizer = union(enum) {
         return switch (self.*) {
             .quicktok => |q| blk: {
                 const ids = [_]u32{token_id};
-                if (q.decodeAlloc(allocator, &ids, false)) |decoded| {
+                if (q.tok.decodeAlloc(allocator, &ids, false)) |decoded| {
                     if (decoded.len > 0) break :blk decoded;
                     allocator.free(decoded);
                 } else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {},
                 }
-                if (q.idToTokenAlloc(allocator, token_id)) |maybe_tok| {
+                if (q.tok.idToTokenAlloc(allocator, token_id)) |maybe_tok| {
                     if (maybe_tok) |t| break :blk t;
                 } else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
