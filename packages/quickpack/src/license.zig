@@ -1615,7 +1615,8 @@ fn collectQuickpackManifestLicense(
         try report.addFinding(child_path, trimmed, false, waived);
     }
 
-    // W1: record and ignore any `licenses.waive` / `license_policy.waive` declared inside a dependency.
+    // W1: record and ignore any `licenses.waive` / `license_policy.waive` declared inside a
+    // dependency's own manifest (never reads the root consumer policy, which LG-3 confines).
     if (is_dependency) {
         const pol_val = rm.get("licenses") orelse rm.get("license_policy");
         if (pol_val) |pv| {

@@ -1118,9 +1118,20 @@ fn checkConsumerOrigin(
 
 // ── Single-Owner Quickpack Path Generator & Checker (#1114) ──────────────────
 
+pub const QpkBackendSpec = struct {
+    /// Section name in `scripts/qpk-paths.tsv` (e.g. `"metal_files"`, `"cuda_files"`).
+    section: []const u8,
+    /// Top-level Zig build step name (e.g. `"quickmetal"`, `"quickcuda"`).
+    step_name: []const u8,
+    /// Repo-relative plugin entry source file (positive canary).
+    plugin_src: []const u8,
+    /// True only for the Metal backend (enforces Metal AOT precompile canaries).
+    is_metal: bool,
+};
+
 pub const QpkPathsOptions = struct {
-    /// Top-level step name for the Metal backend extension (derived from `backend_catalog.ENTRIES`).
-    metal_step_name: []const u8,
+    /// All modular backend plugin specs derived from `backend_catalog.ENTRIES`.
+    backend_specs: []const QpkBackendSpec,
     /// Repo-relative path to the single root-owned generated TSV file.
     output_rel: []const u8 = "scripts/qpk-paths.tsv",
     /// Top-level step that writes `output_rel`.
@@ -1865,9 +1876,14 @@ fn collapseNestedAndSort(arena: std.mem.Allocator, set: *const std.StringHashMap
     return out.items;
 }
 
+const RenderedBackendSection = struct {
+    section: []const u8,
+    paths: []const []const u8,
+};
+
 fn renderQpkPathsTsv(
     arena: std.mem.Allocator,
-    metal_files: []const []const u8,
+    backend_sections: []const RenderedBackendSection,
     qpk_packages: []const []const u8,
     qpk_archive: []const []const u8,
 ) []const u8 {
@@ -1878,10 +1894,13 @@ fn renderQpkPathsTsv(
         \\# Columns: section<TAB>path
         \\
     ) catch @panic("OOM");
-    for (metal_files) |p| {
-        out.appendSlice(arena, "metal_files\t") catch @panic("OOM");
-        out.appendSlice(arena, p) catch @panic("OOM");
-        out.append(arena, '\n') catch @panic("OOM");
+    for (backend_sections) |sec| {
+        for (sec.paths) |p| {
+            out.appendSlice(arena, sec.section) catch @panic("OOM");
+            out.append(arena, '\t') catch @panic("OOM");
+            out.appendSlice(arena, p) catch @panic("OOM");
+            out.append(arena, '\n') catch @panic("OOM");
+        }
     }
     for (qpk_packages) |p| {
         out.appendSlice(arena, "qpk_packages\t") catch @panic("OOM");
@@ -1930,6 +1949,123 @@ fn formatTsvDiff(arena: std.mem.Allocator, output_rel: []const u8, expected: []c
     return msg.items;
 }
 
+fn collectBackendSection(
+    b: *std.Build,
+    repo_root_real: []const u8,
+    spec: QpkBackendSpec,
+    root_zon_dirs: *const std.StringHashMapUnmanaged(void),
+    errors: *std.ArrayListUnmanaged([]const u8),
+) [][]const u8 {
+    var col: QpkPathsCollector = .{
+        .b = b,
+        .arena = b.allocator,
+        .io = b.graph.io,
+        .repo_root_real = repo_root_real,
+    };
+
+    // 1. Seeded build-graph walk from this backend's top-level step (no `b.modules` sweep).
+    if (b.top_level_steps.get(spec.step_name)) |tls| {
+        col.enqueueStep(&tls.step);
+        col.drain();
+    } else {
+        col.failf("INCOMPLETE: backend top-level step '{s}' not found in build graph", .{spec.step_name});
+    }
+
+    // 2. Positive canaries: fail closed as INCOMPLETE if traversal misses a class.
+    const shared_canaries = [_][]const u8{
+        "packages/quickformats/src/root.zig",
+        spec.plugin_src,
+        "src/root.zig",
+        "include/quicksilver_backend.h",
+    };
+    for (shared_canaries) |canary| {
+        if (!col.observed_files.contains(canary)) {
+            col.failf(
+                "INCOMPLETE: qpk-paths canary '{s}' not observed on '{s}' graph",
+                .{ canary, spec.step_name },
+            );
+        }
+    }
+    if (spec.is_metal) {
+        const metal_canaries = [_][]const u8{
+            "scripts/qs_aot.zig",
+            "scripts/ci/pins.tsv",
+            "scripts/ci/fetch-pinned.sh",
+            "src/c/qs_metal.m",
+        };
+        for (metal_canaries) |canary| {
+            if (!col.observed_files.contains(canary)) {
+                col.failf(
+                    "INCOMPLETE: qpk-paths canary '{s}' not observed on '{s}' graph (run with -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast)",
+                    .{ canary, spec.step_name },
+                );
+            }
+        }
+    }
+
+    // 3. Root build.zig top-level `@import("*.zig")` AST scan.
+    collectBuildZigImports(&col);
+
+    // 4. Merge root `build.zig.zon` eager closure.
+    {
+        var it = root_zon_dirs.keyIterator();
+        while (it.next()) |k| {
+            col.required_rel_paths.put(b.allocator, k.*, {}) catch @panic("OOM");
+        }
+    }
+
+    // 5. Collapse traced paths + fixed 3-entry root policy set into `<backend>_files`.
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    for (FIXED_METAL_ROOT_FILES) |fixed| {
+        if (col.canonicalizeCachePath(b.root, fixed) == null) {
+            col.failf("qpk-paths: missing fixed root file '{s}'", .{fixed});
+        }
+        set.put(b.allocator, fixed, {}) catch @panic("OOM");
+    }
+    {
+        var it = col.required_rel_paths.keyIterator();
+        while (it.next()) |k| {
+            if (collapseMetalEntry(&col, k.*)) |collapsed| {
+                set.put(b.allocator, collapsed, {}) catch @panic("OOM");
+            }
+        }
+    }
+    const files = collapseNestedAndSort(b.allocator, &set);
+
+    // Assert every entry exists, passes safe-subdir, excludes `packages/quickpack`, and covers
+    // every required source directory (`dirname` of Zig/C sources).
+    for (files) |entry| {
+        if (!isSafeRelSubdir(entry)) {
+            col.failf("qpk-paths: unsafe {s} entry '{s}'", .{ spec.section, entry });
+        }
+        if (std.mem.eql(u8, entry, "packages/quickpack")) {
+            col.failf("qpk-paths: packages/quickpack must not appear in {s}", .{spec.section});
+        }
+        if (col.canonicalizeCachePath(b.root, entry) == null) {
+            col.failf("qpk-paths: {s} entry '{s}' does not exist on disk", .{ spec.section, entry });
+        }
+    }
+    {
+        var dit = col.required_rel_dirs.keyIterator();
+        while (dit.next()) |dir_ptr| {
+            var covered = false;
+            for (files) |entry| {
+                if (pathIsInside(dir_ptr.*, entry)) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) {
+                col.failf("qpk-paths: required source directory '{s}' is not covered by {s}", .{ dir_ptr.*, spec.section });
+            }
+        }
+    }
+    for (col.errors.items) |err_msg| {
+        errors.append(b.allocator, err_msg) catch @panic("OOM");
+    }
+    return files;
+}
+
 /// Registers `qpk-paths-gen` and `qpk-paths-check` on the root build.
 ///
 /// Limitations (documented per #1114 design):
@@ -1959,96 +2095,21 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
         .repo_root_real = repo_root_real.?,
     };
 
-    // 1. Seeded build-graph walk from the Metal backend top-level step (no `b.modules` sweep).
-    if (b.top_level_steps.get(opts.metal_step_name)) |tls| {
-        col.enqueueStep(&tls.step);
-        col.drain();
-    } else {
-        col.failf("INCOMPLETE: metal top-level step '{s}' not found in build graph", .{opts.metal_step_name});
-    }
-
-    // 2. Positive canaries: fail closed as INCOMPLETE if run without macOS precompile graph
-    //    (e.g. missing `-Dtarget=aarch64-macos -Dprecompile-metal=true`) or if traversal misses a class.
-    const required_canaries = [_][]const u8{
-        "scripts/qs_aot.zig",
-        "scripts/ci/pins.tsv",
-        "scripts/ci/fetch-pinned.sh",
-        "packages/quickformats/src/root.zig",
-        "packages/backends/quickmetal/src/plugin.zig",
-        "src/root.zig",
-        "src/c/qs_metal.m",
-        "include/quicksilver_backend.h",
-    };
-    for (required_canaries) |canary| {
-        if (!col.observed_files.contains(canary)) {
-            col.failf(
-                "INCOMPLETE: qpk-paths canary '{s}' not observed on '{s}' graph (run with -Dtarget=aarch64-macos -Dprecompile-metal=true -Doptimize=ReleaseFast)",
-                .{ canary, opts.metal_step_name },
-            );
-        }
-    }
-
-    // 3. Root build.zig top-level `@import("*.zig")` AST scan.
-    collectBuildZigImports(&col);
-
-    // 4. Transitive non-lazy `.zon` closure of root `build.zig.zon` (+ root `.paths` check).
+    // Transitive non-lazy `.zon` closure of root `build.zig.zon` (+ root `.paths` check).
     var root_zon_dirs: std.StringHashMapUnmanaged(void) = .empty;
     collectZonClosure(&col, "build.zig.zon", false, true, &root_zon_dirs);
-    {
-        var it = root_zon_dirs.keyIterator();
-        while (it.next()) |k| {
-            col.required_rel_paths.put(b.allocator, k.*, {}) catch @panic("OOM");
-        }
+
+    // Collect one build-graph-derived file list per backend plugin in `opts.backend_specs`.
+    var backend_sections: std.ArrayListUnmanaged(RenderedBackendSection) = .empty;
+    for (opts.backend_specs) |spec| {
+        const paths = collectBackendSection(b, repo_root_real.?, spec, &root_zon_dirs, &col.errors);
+        backend_sections.append(b.allocator, .{
+            .section = spec.section,
+            .paths = paths,
+        }) catch @panic("OOM");
     }
 
-    // 5. Collapse traced paths + fixed 3-entry root policy set into `metal_files`.
-    var metal_set: std.StringHashMapUnmanaged(void) = .empty;
-    for (FIXED_METAL_ROOT_FILES) |fixed| {
-        if (col.canonicalizeCachePath(b.root, fixed) == null) {
-            col.failf("qpk-paths: missing fixed root file '{s}'", .{fixed});
-        }
-        metal_set.put(b.allocator, fixed, {}) catch @panic("OOM");
-    }
-    {
-        var it = col.required_rel_paths.keyIterator();
-        while (it.next()) |k| {
-            if (collapseMetalEntry(&col, k.*)) |collapsed| {
-                metal_set.put(b.allocator, collapsed, {}) catch @panic("OOM");
-            }
-        }
-    }
-    const metal_files = collapseNestedAndSort(b.allocator, &metal_set);
-
-    // Assert every entry exists, passes safe-subdir, excludes `packages/quickpack`, and covers
-    // every required source directory (`dirname` of Zig/C sources).
-    for (metal_files) |entry| {
-        if (!isSafeRelSubdir(entry)) {
-            col.failf("qpk-paths: unsafe metal_files entry '{s}'", .{entry});
-        }
-        if (std.mem.eql(u8, entry, "packages/quickpack")) {
-            col.failf("qpk-paths: packages/quickpack must not appear in metal_files", .{});
-        }
-        if (col.canonicalizeCachePath(b.root, entry) == null) {
-            col.failf("qpk-paths: metal_files entry '{s}' does not exist on disk", .{entry});
-        }
-    }
-    {
-        var dit = col.required_rel_dirs.keyIterator();
-        while (dit.next()) |dir_ptr| {
-            var covered = false;
-            for (metal_files) |entry| {
-                if (pathIsInside(dir_ptr.*, entry)) {
-                    covered = true;
-                    break;
-                }
-            }
-            if (!covered) {
-                col.failf("qpk-paths: required source directory '{s}' is not covered by metal_files", .{dir_ptr.*});
-            }
-        }
-    }
-
-    // 6. Transitive non-lazy `.zon` closure of `packages/quickpack/build.zig.zon`.
+    // Transitive non-lazy `.zon` closure of `packages/quickpack/build.zig.zon`.
     var qpk_pkg_set: std.StringHashMapUnmanaged(void) = .empty;
     collectZonClosure(&col, "packages/quickpack/build.zig.zon", true, false, &qpk_pkg_set);
     const qpk_packages = collapseNestedAndSort(b.allocator, &qpk_pkg_set);
@@ -2069,7 +2130,7 @@ pub fn addQpkPathsSteps(b: *std.Build, opts: QpkPathsOptions) void {
         return;
     }
 
-    const rendered = renderQpkPathsTsv(b.allocator, metal_files, qpk_packages, qpk_archive);
+    const rendered = renderQpkPathsTsv(b.allocator, backend_sections.items, qpk_packages, qpk_archive);
 
     // Wire `qpk-paths-gen`: writes `scripts/qpk-paths.tsv` only when explicitly invoked.
     const wf = b.addWriteFiles();

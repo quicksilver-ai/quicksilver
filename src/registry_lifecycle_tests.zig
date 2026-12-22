@@ -1379,14 +1379,14 @@ test "PG-V3 (#531): Metal plugins load under versioned ABI-4; incomplete/bad-ABI
         // Process-lifetime invariant: post-init validation failure must not dlclose the image.
         try Probe.expectImageRemainsMapped(metal_path);
 
-        // Fail-closed check: getVTable / defaultVTable / Event.fromExternal / WrapCache.init / plugin_registry fail loudly.
+        // Fail-closed check: getVTable / defaultVTable / Event.fromExternal / Context.init / plugin_registry fail loudly.
         try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.backend.getVTable(.metal));
         try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.backend.getVTableChecked(.metal));
         if (@import("builtin").os.tag == .macos) {
             try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.backend.defaultVTable());
             try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.backend.defaultVTableChecked());
             try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.Event.fromExternal(0x1234));
-            try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.buffer.WrapCache.init(allocator));
+            try std.testing.expectError(qs.Error.PluginAbiMismatch, qs.Context.init(allocator));
             const pr = try ext.Registry.create(allocator);
             defer {
                 pr.shutdown() catch {};
@@ -2443,11 +2443,10 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
 
     {
         var ctx = try qs.Context.initForTest(alloc, &vt_res, tfacts);
-        try std.testing.expect(ctx.hold_ctx != null);
         try std.testing.expect(ctx.queue.supportsResidency());
 
-        // Wrap a host buffer in ctx.wraps and mark resident so ctx.deinit() drives wraps teardown.
-        const wres = try ctx.wraps.wrapExternalResident(ctx.dev, &page_backing, @sizeOf(@TypeOf(page_backing)), false);
+        // Wrap a host buffer in ctx.wraps and wire so ctx.deinit() drives wraps teardown.
+        const wres = try ctx.wraps.wrapAndWire(ctx.dev, &page_backing, @sizeOf(@TypeOf(page_backing)), null);
         try std.testing.expect(wres.wired);
         ctx.commitResidency();
         try std.testing.expectEqual(@as(usize, 1), StubHooks.add_calls);
@@ -2462,7 +2461,7 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
         // #776 / #635: AlignedWeightArena slab Buffer must bind to ctx.holdContext(), not fallbackContext().
         var warena = ctx.createAlignedWeightArena(alloc);
         const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
-        const wt = try warena.copyAligned(ctx.dev, std.mem.sliceAsBytes(&vals), &.{ 2, 2 }, .float32);
+        const wt = try warena.copyAligned(std.mem.sliceAsBytes(&vals), &.{ 2, 2 }, .float32);
         try std.testing.expect(wt.owner != null);
         try std.testing.expect(wt.owner.?.ctx == ctx.holdContext());
         try std.testing.expect(wt.owner.?.ctx != qs.lifecycle.hold.fallbackContext());
@@ -2472,7 +2471,10 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
         arena.deinit();
         ctx.invalidateExternalRange(&page_backing, @sizeOf(@TypeOf(page_backing)));
         ctx.deinit();
+        // Idempotent second deinit() is a safe no-op (#1121 P2).
+        ctx.deinit();
         try StubHooks.assertTeardownOrder(2, 2, 3);
+        try std.testing.expectEqual(@as(usize, 4), StubHooks.commit_calls);
     }
 
     // 2. Context.initFromDeviceAndStream preserves the exact same #528 S1/T01 teardown order.
@@ -2481,7 +2483,7 @@ test "#774 & #776: Context.initWithVTable, initFromDeviceAndStream, stubVTable, 
         const dev_ds = try qs.Device.initForTest(&vt_res, tfacts);
         const stream_ds = try dev_ds.createStream();
         var ctx_ds = try qs.Context.initFromDeviceAndStream(alloc, dev_ds, stream_ds);
-        const wres_ds = try ctx_ds.wraps.wrapExternalResident(ctx_ds.dev, &page_backing, @sizeOf(@TypeOf(page_backing)), false);
+        const wres_ds = try ctx_ds.wraps.wrapAndWire(ctx_ds.dev, &page_backing, @sizeOf(@TypeOf(page_backing)), null);
         try std.testing.expect(wres_ds.wired);
         ctx_ds.invalidateExternalRange(&page_backing, @sizeOf(@TypeOf(page_backing)));
         ctx_ds.deinit();

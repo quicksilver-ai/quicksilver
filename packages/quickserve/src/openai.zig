@@ -11,7 +11,6 @@
 const std = @import("std");
 const fsopen = @import("fsopen");
 const qe = @import("quickengine");
-const qst = @import("quickstream");
 const engine_host = @import("engine_host.zig");
 const stream_bridge = @import("stream_bridge.zig");
 const diag = @import("diag.zig");
@@ -987,15 +986,9 @@ pub fn mapVerdictError(verdict: qe.Verdict) ErrorResponse {
 }
 
 pub fn finishReasonToString(reason: qe.Reason, stopped_by_sequence: bool, overflowed: bool) []const u8 {
-    if (stopped_by_sequence) return qst.FinishReason.stop.toOpenAiString().?;
-    if (overflowed) return qst.FinishReason.error_.toOpenAiString().?;
-    const mapped: qst.FinishReason = switch (reason) {
-        .stop => .stop,
-        .length => .length,
-        .cancelled => .cancelled,
-        .failed => .error_,
-    };
-    return mapped.toOpenAiString().?;
+    if (stopped_by_sequence) return qe.Reason.stop.toOpenAiString();
+    if (overflowed) return qe.Reason.failed.toOpenAiString();
+    return reason.toOpenAiString();
 }
 
 // ── Shared Generation Lifecycle & Drain Helpers (Single Owner) ──────────────

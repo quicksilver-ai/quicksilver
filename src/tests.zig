@@ -148,12 +148,13 @@ test "types: Arena.init and allocBytes refuse align-up overflow without panickin
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot(), .facts = facts };
 
     const max = std.math.maxInt(usize);
-    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max));
-    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max - 16382));
+    const fb_hc = qs.lifecycle.hold.fallbackContext();
+    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.initWithHoldContext(dev, max, fb_hc));
+    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.initWithHoldContext(dev, max - 16382, fb_hc));
     try std.testing.expectEqual(@as(usize, 0), Mock.alloc_calls);
 
     // Largest capacity that does not overflow is aligned and passed through.
-    var ok = try qs.Arena.init(dev, max - 16383);
+    var ok = try qs.Arena.initWithHoldContext(dev, max - 16383, fb_hc);
     defer ok.deinit();
     try std.testing.expectEqual(max - 16383, Mock.last_len);
 
@@ -1960,7 +1961,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
 
     const backing = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), qs.types.APPLE_PAGE_SIZE);
     defer std.testing.allocator.free(backing);
-    const wrapped = try ctx.wraps.wrapExternalResident(dev, backing.ptr, backing.len, false);
+    const wrapped = try ctx.wraps.wrapAndWire(dev, backing.ptr, backing.len, null);
     try std.testing.expect(wrapped.wired);
     ctx.invalidateExternalRange(backing.ptr, backing.len);
     try std.testing.expectEqual(wrapped.view.mtl_buf, Rec.last_res_rem_buf.?);
@@ -2326,13 +2327,17 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .info = .{ .backend = .cuda, .has_unified_memory = true },
             .env = try qs.config.snapshot(),
         };
+        var led_nores = qs.MemoryLedger.init(128 * 1024 * 1024);
+        defer led_nores.deinit();
         const queue: qs.Stream = .{ .vt = &Rec.cuda_res_vt, .raw = STREAM_RAW };
+        const hc_nores = try qs.HoldContext.createForQueue(STREAM_RAW, null, null, null, &led_nores);
         var ctx: qs.Context = .{
             .allocator = std.testing.allocator,
             .dev = dev,
             .queue = queue,
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.cuda_res_vt),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Rec.cuda_res_vt, hc_nores),
+            .hold_ctx = hc_nores,
         };
         defer ctx.deinit();
         try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
@@ -3220,7 +3225,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
@@ -3317,7 +3322,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
@@ -3361,7 +3366,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         sched.committed_timeline = std.math.maxInt(u64);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
@@ -3370,7 +3375,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     // 4. K20 (#409): submitAsync MUST refuse a command buffer holding the other slot's scratch arena
     //    or a forged ticket.arena pointer without mutating scheduler state; the ticket's own arena succeeds.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
 
@@ -3668,6 +3673,187 @@ test "native llm_ref: groupedLinear q4_g64_affine rejects short scales and biase
     var out2: [2]u16 = undefined;
     try ref.groupedLinear(&x, .{ .format = .q4_g64_affine, .codes = &codes, .scales = &full_scales, .biases = &full_biases }, &[_]i32{ 1, 0 }, &out2, 1, 2, 64, 1, null);
     try std.testing.expectEqualSlices(u16, &.{ bf(96.0), bf(32.0) }, &out2);
+}
+
+test "native llm_ref: every public op rejects usize-overflowing shape products (#1140)" {
+    const ref = qs.llm_ref;
+    const bf = qs.f32ToBf16;
+    const big62: usize = @as(usize, 1) << (@bitSizeOf(usize) - 2);
+    const big63: usize = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+    const big58: usize = @as(usize, 1) << (@bitSizeOf(usize) - 6);
+
+    var u16_buf: [64]u16 = @splat(bf(1.0));
+    var f32_buf: [64]f32 = @splat(1.0);
+    var u32_buf: [64]u32 = @splat(0x1111_1111);
+    var i32_buf: [4]i32 = .{ 0, 0, 0, 0 };
+
+    // 1. groupedLinear (exact #1140 repros: tokens*routes, tokens*routes*n, x_rows*k both xr==0 and xr==routes)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = &u16_buf }, i32_buf[0..1], u16_buf[0..1], big62, 4, 64, 1, null),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = &u16_buf }, i32_buf[0..2], u16_buf[0..2], 2, 1, 64, big63, null),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = &u16_buf }, i32_buf[0..2], u16_buf[0..2], 2, 1, big63, 1, null),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.groupedLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = &u16_buf }, i32_buf[0..2], u16_buf[0..2], 1, 2, big63, 1, 2),
+    );
+    // 2. rmsNorm
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.rmsNorm(u16, u16_buf[0..0], null, u16_buf[0..0], big62, 4, 1e-6),
+    );
+    // 3. rmsNormResidual
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.rmsNormResidual(u16_buf[0..0], u16_buf[0..0], null, u16_buf[0..0], u16_buf[0..0], big62, 4, 1e-6),
+    );
+    // 4. gated (both rows*2*i and rows*i overflow)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.gated(u16_buf[0..0], u16_buf[0..0], big62, 2, .silu),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.gated(u16_buf[0..0], u16_buf[0..0], big63, 1, .geglu),
+    );
+    // 5. gather (table v*h)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.gather(u16, u16_buf[0..0], i32_buf[0..0], u16_buf[0..0], big62, 4),
+    );
+    // 6. linearBf16Nt (m*k, n*k)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.linearBf16Nt(u16_buf[0..0], u16_buf[0..4], u16_buf[0..0], big62, 1, 4),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.linearBf16Nt(u16_buf[0..0], u16_buf[0..0], u16_buf[0..0], 0, big62, 4),
+    );
+    // 7. linearBf16Nn (m*k, k*n)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.linearBf16Nn(u16_buf[0..0], u16_buf[0..4], u16_buf[0..0], big62, 1, 4),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.linearBf16Nn(u16_buf[0..0], u16_buf[0..0], u16_buf[0..0], 0, big62, 4),
+    );
+    // 8. linearQ4G64 (m*k, n*words)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.linearQ4G64(u16_buf[0..0], u32_buf[0..8], u16_buf[0..1], u16_buf[0..1], u16_buf[0..0], big58, 1, 64),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.linearQ4G64(u16_buf[0..0], u32_buf[0..0], u16_buf[0..0], u16_buf[0..0], u16_buf[0..0], 0, big62, 64),
+    );
+    // 9. quantLinear (all 3 weight formats)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.quantLinear(u16_buf[0..0], .{ .format = .bf16_nt, .weight = u16_buf[0..0] }, u16_buf[0..0], 0, big62, 4),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.quantLinear(u16_buf[0..0], .{ .format = .bf16_nn, .weight = u16_buf[0..0] }, u16_buf[0..0], 0, big62, 4),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.quantLinear(u16_buf[0..0], .{ .format = .q4_g64_affine, .codes = u32_buf[0..0], .scales = u16_buf[0..0], .biases = u16_buf[0..0] }, u16_buf[0..0], 0, big62, 64),
+    );
+    // 10. rope (b*h*s and b*h*s*d)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.rope(u16, u16_buf[0..0], u16_buf[0..0], big62, 4, 1, 2, .{ .dims = 2 }),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.rope(u16, u16_buf[0..0], u16_buf[0..0], big62, 1, 1, 4, .{ .dims = 2 }),
+    );
+    // 11. appendKV (b*hkv, bh*s_new*d, bh*cap*d)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.appendKV(u16_buf[0..0], u16_buf[0..0], big62, 4, 1, 1, 1, 0),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.appendKV(u16_buf[0..0], u16_buf[0..0], 1, big62, 1, 4, 1, 0),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.appendKV(u16_buf[0..0], u16_buf[0..0], 1, 1, 0, 4, big62, 0),
+    );
+    // 12. attention (q and k/v products)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.attention(u16_buf[0..0], u16_buf[0..1], u16_buf[0..1], u16_buf[0..0], big62, 4, 1, 1, 1, 1, .{ .scale = 1.0 }),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.attention(u16_buf[0..4], u16_buf[0..0], u16_buf[0..0], u16_buf[0..4], 1, 1, 1, 1, big62, 4, .{ .scale = 1.0 }),
+    );
+    // 13. pagedGqaAttention (q, k_cache/v_cache, block_tables)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.pagedGqaAttention(u16_buf[0..0], u16_buf[0..1], u16_buf[0..1], i32_buf[0..1], i32_buf[0..1], u16_buf[0..0], big62, 4, 1, 1, 1, 1, 1, .{ .page_size = 1, .scale = 1.0 }),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.pagedGqaAttention(u16_buf[0..0], u16_buf[0..0], u16_buf[0..0], i32_buf[0..0], i32_buf[0..0], u16_buf[0..0], 0, 1, 1, 1, 1, big62, 1, .{ .page_size = 4, .scale = 1.0 }),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.pagedGqaAttention(u16_buf[0..0], u16_buf[0..1], u16_buf[0..1], i32_buf[0..0], i32_buf[0..1], u16_buf[0..0], big62, 0, 1, 1, 1, 1, 4, .{ .page_size = 1, .scale = 1.0 }),
+    );
+    // 14. ropePagedKvAppend (total_slots*hkv*d)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.ropePagedKvAppend(u16_buf[0..0], null, null, i32_buf[0..0], i32_buf[0..0], u16_buf[0..0], u16_buf[0..0], u16_buf[0..0], 0, big62, .{ .hq = 1, .hkv = 4, .head_dim = 2, .rope_dims = 2 }),
+    );
+    // 15. greedyArgmax (b*v)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.greedyArgmax(u16, u16_buf[0..0], i32_buf[0..1], f32_buf[0..1], big62, 4),
+    );
+    // 16. moeRouteTopK (m*e)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.moeRouteTopK(u16_buf[0..0], null, i32_buf[0..1], f32_buf[0..1], big62, 4, .{ .top_k = 1 }),
+    );
+    // 17. moeRouteTopKBf16Weights (m*e)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.moeRouteTopKBf16Weights(u16_buf[0..0], null, i32_buf[0..1], u16_buf[0..1], big62, 4, .{ .top_k = 1 }),
+    );
+    // 18. combine (m*routes, m*routes*n)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.combine(u16_buf[0..0], f32_buf[0..0], u16_buf[0..0], big62, 4, 1),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.combine(u16_buf[0..0], f32_buf[0..1], u16_buf[0..1], 1, big62, 4),
+    );
+    // 19. gdnStep (b*h, b*h*dk, b*h*dv)
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.gdnStep(u16_buf[0..0], u16_buf[0..0], u16_buf[0..0], f32_buf[0..0], f32_buf[0..0], f32_buf[0..0], u16_buf[0..0], big62, 4, 1, 1),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.gdnStep(u16_buf[0..0], u16_buf[0..0], u16_buf[0..1], f32_buf[0..1], f32_buf[0..1], f32_buf[0..0], u16_buf[0..1], 1, big62, 4, 1),
+    );
+    try std.testing.expectError(
+        qs.Error.InvalidShape,
+        ref.gdnStep(u16_buf[0..2], u16_buf[0..2], u16_buf[0..0], f32_buf[0..2], f32_buf[0..2], f32_buf[0..0], u16_buf[0..0], 2, 1, 1, big63),
+    );
 }
 
 test "native llm: view, slice and structured preflight errors" {
@@ -8377,11 +8563,16 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     try std.testing.expectEqual(@as(u32, 0), opt_rel.macro_mask);
     try std.testing.expectEqual(@as(usize, 0), opt_rel.macros.len);
 
-    // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02).
+    // Runtime kernel-group bundle bytes match the table byte-for-byte (G01, G02, argmax_partials, fusion standalone).
     const llm_core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_core).source, llm_core_b.msl_source.?);
+    const llm_ap_b = qs.ext.llm.groupLlmArgmaxPartialsBundle(.metal, "qs_llm_argmax_partials_f32");
+    try std.testing.expectEqualStrings(mu.get(.kg_llm_argmax_partials).source, llm_ap_b.msl_source.?);
     const llm_tr_b = qs.ext.llm.groupLlmTranscendentalBundle(.metal, "qs_llm_fused_gate_up_bf16");
     try std.testing.expectEqualStrings(mu.get(.kg_llm_transcendental).source, llm_tr_b.msl_source.?);
+    const kg_fusion_standalone = @import("quickgroup_fusion_standalone_msl");
+    try std.testing.expectEqualStrings(mu.get(.kg_fusion_moe_group_dedup).source, kg_fusion_standalone.MOE_GROUP_DEDUP_MSL);
+    try std.testing.expectEqualStrings(mu.get(.kg_fusion_head_pick).source, kg_fusion_standalone.HEAD_PICK_MSL);
 
     // MathMode integer encoding must match qs.types.MathMode exactly (no silent drift).
     comptime {
@@ -8392,9 +8583,24 @@ test "metal_units: single-owner table invariants, compileOptions JIT macro parit
     }
 
     // Single-owner table entry counts hold regardless of -Dprecompile-metal (#723 + #851).
+    // Derive the expected static precompiled count from `mu.units` and `mu.UnitId` rather than
+    // a hand-counted literal that goes stale whenever a new unit lands in `metal_units.zig`.
     const kg_fusion_msl = @import("quickgroup_fusion_msl");
     const precompiled_metallibs = @import("precompiled_metallibs");
-    try std.testing.expectEqual(@as(usize, 37), mu.expectedStaticPrecompiledEntryCount());
+    try std.testing.expectEqual(std.enums.values(mu.UnitId).len, mu.static_units.len);
+    for (std.enums.values(mu.UnitId)) |id| {
+        try std.testing.expectEqual(id, mu.get(id).id.?);
+    }
+    var observed_static_precompiled: usize = 0;
+    for (mu.units) |u| {
+        if (!u.is_generated and u.aot == .precompiled) {
+            try std.testing.expect(u.modes.len > 0);
+            for (u.modes) |m| try std.testing.expect(mu.expectsPrecompiled(u.source, m));
+            observed_static_precompiled += u.modes.len;
+        }
+    }
+    try std.testing.expect(observed_static_precompiled > 0);
+    try std.testing.expectEqual(observed_static_precompiled, mu.expectedStaticPrecompiledEntryCount());
     try std.testing.expect(mu.generated_fusion_unit_count > 0);
     try std.testing.expectEqual(kg_fusion_msl.units.len, mu.generated_fusion_unit_count);
     try std.testing.expectEqual(
@@ -10823,7 +11029,7 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
     };
 
     FakeWrap.reset();
-    var wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &FakeWrap.vt);
+    var wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeWrap.vt, qs.lifecycle.hold.fallbackContext());
     defer wraps.deinit();
     var prof_1022: qs.quickdevice.DeviceProfile = .{};
     defer prof_1022.deinit(std.testing.allocator);

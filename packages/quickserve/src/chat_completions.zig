@@ -309,6 +309,7 @@ const ChatSseEmitter = struct {
     id: []const u8,
     created: i64,
     model: []const u8,
+    has_think_split: bool,
 
     pub fn emitDelta(
         self: @This(),
@@ -318,7 +319,15 @@ const ChatSseEmitter = struct {
         _: usize,
     ) !void {
         const rc_opt: ?[]const u8 = if (reasoning_text.len > 0) reasoning_text else null;
-        const c_opt: ?[]const u8 = if (content_text.len > 0) content_text else null;
+        // Preserve `"delta":{"content":""}` on held logprob chunks for models without a
+        // `<think>`/`</think>` pair; emit `"delta":{}` for think-pair models so boundary
+        // and held-reasoning tokens never inject an empty `"content"` field.
+        const c_opt: ?[]const u8 = if (content_text.len > 0)
+            content_text
+        else if (!self.has_think_split and rc_opt == null)
+            ""
+        else
+            null;
         try writeChatSseChunk(self.arena, self.bw, self.tok, self.id, self.created, self.model, null, rc_opt, c_opt, logprob, null);
     }
 };
@@ -540,6 +549,7 @@ pub fn handleChatCompletions(
             .id = chat_id,
             .created = created,
             .model = chat_req.model,
+            .has_think_split = think_split != null,
         };
         const summary = openai.drainStream(arena, &gen, tok, chat_req.sampling.stops, 0, think_split, emitter) catch return;
 

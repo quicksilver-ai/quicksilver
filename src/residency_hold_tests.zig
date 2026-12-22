@@ -1026,7 +1026,7 @@ test "residency #528: cross-context Arena.reset wakes cleanly across distinct Ho
     var arena_a = try qs.Arena.initWithHoldContext(dev, 4096, hc_arena);
     defer arena_a.deinit();
     // 2. Standalone Arena.init (fallback HoldContext, like DoubleBufferedScheduler) bound on `hc_cb`.
-    var arena_fb = try qs.Arena.init(dev, 4096);
+    var arena_fb = try qs.Arena.initWithHoldContext(dev, 4096, qs.lifecycle.hold.fallbackContext());
     defer arena_fb.deinit();
 
     // 3. Also bind 10 additional Arenas from 10 distinct HoldContexts in the SAME CB to prove
@@ -2620,8 +2620,9 @@ test "residency rev3.0 T2 (G015, V-P05): foreign session CB, llm.Step, and forei
             .hold_ctx = hc_a,
         };
         defer {
-            ctx_step.hold_ctx = null; // owned by `hc_a` above
-            ctx_step.deinit();
+            // `hc_a`, `dev`, and `stream_a` are owned by the enclosing test; only free local caches.
+            ctx_step.wraps.deinit();
+            ctx_step.pipelines.deinit();
         }
         var step_arena = try ctx_step.createArena(4096);
         defer step_arena.deinit();
@@ -3786,7 +3787,7 @@ test "teardown r3 H1 (P05): WrapEntry evicts+commits while owner alive and skips
         defer hc_b.destroy();
 
         var host_mem: [64]f32 align(16) = @splat(1.0);
-        const wres = try ctx_a.wraps.wrapExternalResident(dev, @ptrCast(&host_mem), @sizeOf(@TypeOf(host_mem)), false);
+        const wres = try ctx_a.wraps.wrapAndWire(dev, @ptrCast(&host_mem), @sizeOf(@TypeOf(host_mem)), null);
         try std.testing.expect(wres.wired);
         const t = try ctx_a.wraps.wrapTensor(dev, @ptrCast(&host_mem), &.{64}, .float32);
 
@@ -3839,7 +3840,7 @@ test "teardown r3 H1 (P05): WrapEntry evicts+commits while owner alive and skips
         defer hc_b.destroy();
 
         var host_mem: [64]f32 align(16) = @splat(2.0);
-        const wres = try ctx_a.wraps.wrapExternalResident(dev, @ptrCast(&host_mem), @sizeOf(@TypeOf(host_mem)), false);
+        const wres = try ctx_a.wraps.wrapAndWire(dev, @ptrCast(&host_mem), @sizeOf(@TypeOf(host_mem)), null);
         try std.testing.expect(wres.wired);
         const t = try ctx_a.wraps.wrapTensor(dev, @ptrCast(&host_mem), &.{64}, .float32);
 
@@ -4901,7 +4902,7 @@ test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and D
 
     var aligned_a = ctx_a.createAlignedWeightArena(std.testing.allocator);
     var src_bytes: [64]u8 = @splat(0x3C);
-    const t_aligned_a = try aligned_a.copyAligned(dev, &src_bytes, &.{16}, .float32);
+    const t_aligned_a = try aligned_a.copyAligned(&src_bytes, &.{16}, .float32);
 
     var arena_a = try ctx_a.createArena(16384);
     const t_arena_a = try arena_a.allocTensor(&.{16}, .float32);
@@ -4957,7 +4958,7 @@ test "residency #635: NOT_TERMINAL on Context A AlignedWeightArena, Arena, and D
 
     var aligned_b = ctx_b.createAlignedWeightArena(std.testing.allocator);
     defer aligned_b.deinit();
-    const t_aligned_b = try aligned_b.copyAligned(dev, &src_bytes, &.{16}, .float32);
+    const t_aligned_b = try aligned_b.copyAligned(&src_bytes, &.{16}, .float32);
 
     var arena_b = try ctx_b.createArena(16384);
     defer arena_b.deinit();

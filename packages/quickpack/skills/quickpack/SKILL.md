@@ -21,7 +21,7 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
 | Command | Purpose |
 | --- | --- |
 | `qpk init [name] [--force]` | Initialize `quickpack.yaml` (refuses to overwrite an existing manifest unless `--force`) and `.quickpack/{backends,plugins,bin}/` |
-| `qpk add backend:<metal\|cuda>[@ref\|^range]` | Add a modular Quicksilver GPU backend extension (`quickmetal` defaults to the revision `qpk` was built from, see `packages/backends/quickmetal/README.md`; `quickcuda` defaults to `main`; generic `backend:rdna` is rejected) |
+| `qpk add backend:<name>[@ref\|^range]` | Add a modular Quicksilver GPU backend extension. qpk accepts only the shorthands that the [backend status](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/ARCHITECTURE.md#backend-status) table marks "Yes", and refuses the others. `quickmetal` defaults to the revision `qpk` was built from (see `packages/backends/quickmetal/README.md`); `quickcuda` defaults to `main` |
 | `qpk add hf://<org>/<repo>[//subdir][@rev][#sha256=<hex>]` | Add Hugging Face model weights (prefer Safetensors / GGUF ONLY) |
 | `qpk add github:<owner>/<repo>[//subdir][@ref\|^range] [--subdir <p>] [--version <r>]` | Add a GitHub kernel plugin, backend, or monorepo subdir (supports SemVer ranges & sparse-checkout) |
 | `qpk add git:https://<host>/<repo>.git[//subdir][@ref\|^range]` | Add a custom Git server package (also accepts `git+https://` / `git+ssh://`) |
@@ -67,9 +67,9 @@ Load this skill whenever installing, updating, resolving, building, verifying, o
   - Synthesizes `.quickpack-adapted.yaml` (read automatically by `qpk resolve`, `qpk list`, `qpk run`, `qpk verify`, and transitive resolution) and records `adapter:` in `quickpack.lock`.
   - Use `qpk adapt <dir> [--write]` to inspect and emit a synthesized `quickpack.yaml` for any upstream repository.
   - Paranoid scanner (`qpk scan` & install gate) flags hostile Cargo `build.rs` (network/shell/env exfil), `CMakeLists.txt` (`file(DOWNLOAD)` / `execute_process` with curl/wget/sh), and `Makefile` (`curl`/`wget`/`bash -c`) BEFORE any adapter `build:` executes.
-- **Mandatory License Compliance & Automated Attribution (`licenses:` / `qpk licenses` / `qpk notices` / `qpk publish`)**:
-  - Runs unconditionally on **ALL** packages (native Quicksilver, adapted third-party, monorepo subdirs, direct, and transitive) during `qpk install`, `qpk add`, `qpk update`, `qpk adapt`, `qpk scan`, and `qpk publish`.
-  - Simple top-level `licenses:` config in `quickpack.yaml` (alias `license_policy:`): `allow: [...]`, `deny: [...]`, `check: true | false` (default `true`; default allowlist = permissive SPDX licenses; `check: false` or `allow: ["*"]` disables blocking while STILL detecting SPDX, preserving `LICENSE`/`NOTICE`, and generating attribution).
+- **License Policy and Attribution (`licenses:` / `qpk licenses` / `qpk notices` / `qpk publish`)**:
+  - Only `qpk licenses` and `qpk publish` apply the license policy (the root `licenses:` block). They check the project tree and every package in the lock section of the current target. The target is the `(backend, os, arch)` triple, and its lock section is the part of `quickpack.lock` for that triple. They fail when the policy blocks one. `qpk install`, `add`, `update`, `adapt` and `scan` apply no license policy. The [design page](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-DESIGN.md#fetch-scan-and-build) owns these rules.
+  - Top-level `licenses:` block in `quickpack.yaml` (alias `license_policy:`). Only `check: false` turns off blocking. Under `allow: ["*"]`, a `deny` match or a refused file, such as a symlink, still blocks. The [design page](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-DESIGN.md#fetch-scan-and-build) owns the keys and the blocking rules.
   - Detects SPDX from `package.license`, `LICENSE*`/`COPYING*`/`UNLICENSE*` fingerprinting, `Cargo.toml`/`package.json`/`pyproject.toml`, AND per-file `SPDX-License-Identifier:` source headers (catches GPL-infected files inside an otherwise MIT repo!).
   - Automatically preserves monorepo root `LICENSE` & `NOTICE` files when extracting subdirs, generates deterministic `THIRD_PARTY_NOTICES.md` (`qpk notices --write` / `qpk licenses --write-notices`), and runs fail-closed ODB security + license validation across all tracked packages at the current worktree top's `HEAD` via `qpk publish --check | --apply` (or `scripts/tag-qpk-packages.sh --check | --apply`; `<pkg>@<ver>` in monorepos, `v<ver>` for standalone repo roots; never auto-pushes; `qpk publish` invokes `git` from the caller's `PATH`, which is trusted).
 
@@ -115,7 +115,7 @@ Environment variables automatically injected by `qpk run`:
 - **Safe dependency patching (`patches:`)**: Supports pure-Zig unified diff `.patch` files (strict context matching, create/modify/delete, zero shell invocation) and file overlays (`{ replace: target/file.c, path: patches/file.c }`). Fail-closed security invariants:
   1. Rejects path traversal (`..`, leading `/`, `.git/`, symlink escape via `lstat`/`realpath`).
   2. Runs the paranoid security scanner on every `.patch` / overlay file **before** applying.
-  3. Re-runs the paranoid security scanner AND fail-closed license compliance check on the **post-patch** dependency tree **after** applying.
+  3. Re-runs the paranoid security scanner on the **post-patch** dependency tree **after** applying.
   4. Records each patch file in `quickpack.lock` so `qpk verify` catches tampered patches or modified files bit-for-bit. The [patching guide](https://github.com/quicksilver-ai/quicksilver/blob/main/docs/QUICKPACK-PATCHES.md) owns the patch rules and the lock record.
 
 ---

@@ -215,7 +215,7 @@ test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build
     defer alloc.free(dep_dir);
 
     // Resolve directly from installed dependency's `quickpack.yaml` (`rdna4-gfx1201` -> `rdna4`).
-    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, null, dep_dir, "rdna4-gfx1201")).?;
+    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, null, dep_dir, "rdna4-gfx1201", null)).?;
     defer loaded.deinit(alloc);
     try std.testing.expectEqualStrings("zig-out/lib/libsample_rdna4.so", loaded.library);
     try std.testing.expectEqualStrings("qs_entry_init_rdna4", loaded.symbol.?);
@@ -243,12 +243,12 @@ test "quickpack.entrypoints: dep manifest loading, consumer overrides, and build
     const dep = consumer_m.findDepConst("sample_kernel").?;
 
     // Consumer override wins on `metal`.
-    var ep_metal = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "metal")).?;
+    var ep_metal = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "metal", null)).?;
     defer ep_metal.deinit(alloc);
     try std.testing.expectEqualStrings("qs_custom_metal", ep_metal.symbol.?);
 
     // Installed package manifest still resolves on `rdna4`.
-    var ep_rdna4 = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4")).?;
+    var ep_rdna4 = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4", null)).?;
     defer ep_rdna4.deinit(alloc);
     try std.testing.expectEqualStrings("qs_entry_init_rdna4", ep_rdna4.symbol.?);
 
@@ -614,12 +614,12 @@ test "quickpack.manifest: strict field types, cross-section duplicate deps, and 
     const dep = consumer.findDepConst("pkg2").?;
 
     // Package's exact `rdna4` must beat consumer's `default`.
-    var ep_r = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4")).?;
+    var ep_r = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "rdna4", null)).?;
     defer ep_r.deinit(alloc);
     try std.testing.expectEqualStrings("qs_pkg_rdna4", ep_r.symbol.?);
 
     // Consumer's `default` beats package's `default` when neither has a specific match.
-    var ep_c = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "cpu")).?;
+    var ep_c = (try dep_manifest.loadDepEntrypointAt(alloc, std.testing.io, dep, dep_dir, "cpu", null)).?;
     defer ep_c.deinit(alloc);
     try std.testing.expectEqualStrings("qs_consumer_def", ep_c.symbol.?);
 }
@@ -1833,7 +1833,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_rust = try st.openPackage(.lib, "rust_tok");
     defer opened_pkg_rust.deinit(alloc);
     const pkg_rust = &opened_pkg_rust.ok;
-    var ep_rust = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), pkg_rust, "metal")).?;
+    var ep_rust = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_tok"), pkg_rust, "metal", null)).?;
     defer ep_rust.deinit(alloc);
     const exp_rust_lib = try std.fmt.allocPrint(alloc, "target/release/libfast_tok{s}", .{lib_ext});
     defer alloc.free(exp_rust_lib);
@@ -1850,7 +1850,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_zig = try st.openPackage(.lib, "zig_ops");
     defer opened_pkg_zig.deinit(alloc);
     const pkg_zig = &opened_pkg_zig.ok;
-    var ep_zig = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("zig_ops"), pkg_zig, "metal")).?;
+    var ep_zig = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("zig_ops"), pkg_zig, "metal", null)).?;
     defer ep_zig.deinit(alloc);
     try std.testing.expectEqualStrings("zig build -Doptimize=ReleaseFast", ep_zig.build.?);
 
@@ -1860,7 +1860,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_hf = try st.openPackage(.weight, "hf_weights");
     defer opened_pkg_hf.deinit(alloc);
     const pkg_hf = &opened_pkg_hf.ok;
-    try std.testing.expect((try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("hf_weights"), pkg_hf, "metal")) == null);
+    try std.testing.expect((try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("hf_weights"), pkg_hf, "metal", null)) == null);
 
     // Explicit overlay override (`rust_custom`), shim copy, and synthetic transitive `extra_helper`.
     const le_custom = lf.sections.items[0].findEntry("rust_custom").?;
@@ -1868,7 +1868,7 @@ test "quickpack.adapter: auto-detect Rust/CMake/Zig/HF, overlay + shim + extra_d
     var opened_pkg_custom = try st.openPackage(.lib, "rust_custom");
     defer opened_pkg_custom.deinit(alloc);
     const pkg_custom = &opened_pkg_custom.ok;
-    var ep_custom = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_custom"), pkg_custom, "metal")).?;
+    var ep_custom = (try dep_manifest.loadDepEntrypoint(alloc, std.testing.io, m.findDepConst("rust_custom"), pkg_custom, "metal", null)).?;
     defer ep_custom.deinit(alloc);
     try std.testing.expectEqualStrings("target/release/libcustom_tok.so", ep_custom.library);
     try std.testing.expectEqualStrings("qs_tok_init", ep_custom.symbol.?);
@@ -6436,6 +6436,84 @@ test "PG-0Q (#587): no shipped consumer quickpack.yaml declares quickmetal backe
     }
 }
 
+test "#787 PR 2b: backend:cuda shorthand populates files and entrypoints and root quickpack.yaml has no subdir backends" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. `backend:cuda@v0.1.0` must populate `files` from `cuda_backend_files` (with build.zig +
+    //    packages/backends/quickcuda, without packages/quickpack) and `entrypoints["cuda"]` using
+    //    `{ext}` + `qs_backend_plugin_init_v3`, and resolve via `selectExpectedBuiltLibraryRelAlloc`.
+    var d_cuda = try manifest.parseShorthandSpec(alloc, "backend:cuda@v0.1.0", null, null);
+    defer d_cuda.deinit(alloc);
+    try std.testing.expectEqual(manifest.cuda_backend_files.len, d_cuda.files.items.len);
+    for (manifest.cuda_backend_files, d_cuda.files.items) |want, got| {
+        try std.testing.expectEqualStrings(want, got);
+    }
+    const ep_cuda = d_cuda.resolveEntrypoint("cuda") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("zig-out/lib/libquickcuda{ext}", ep_cuda.library);
+    try std.testing.expectEqualStrings("qs_backend_plugin_init_v3", ep_cuda.symbol.?);
+    const ep_cuda_linux = try manifest.resolveLibraryPathAlloc(alloc, ep_cuda.library, "linux");
+    defer alloc.free(ep_cuda_linux);
+    try std.testing.expectEqualStrings("zig-out/lib/libquickcuda.so", ep_cuda_linux);
+    if (try fetcher.selectExpectedBuiltLibraryRelAlloc(alloc, &d_cuda, null, "cuda")) |built_rel| {
+        defer alloc.free(built_rel);
+        const want_cuda = try std.fmt.allocPrint(alloc, "zig-out/lib/libquickcuda{s}", .{@import("builtin").target.dynamicLibSuffix()});
+        defer alloc.free(want_cuda);
+        try std.testing.expectEqualStrings(want_cuda, built_rel);
+    } else return error.TestUnexpectedResult;
+
+    // 2. All 4 backend file subsets from single-owner `scripts/qpk-paths.tsv` include `build.zig`
+    //    and their own `packages/backends/quick<x>`, exclude `packages/quickpack`, and exclude
+    //    other backends' plugin directories.
+    const backend_catalog = @import("backend_catalog");
+    for (backend_catalog.ENTRIES) |entry| {
+        const files = manifest.backendFilesForKind(entry.kind);
+        try std.testing.expect(files.len > 0);
+        const want_dir = try std.fmt.allocPrint(alloc, "packages/backends/{s}", .{entry.lib_name});
+        defer alloc.free(want_dir);
+        var saw_build_zig = false;
+        var saw_own_dir = false;
+        for (files) |f| {
+            try std.testing.expect(!std.mem.eql(u8, f, "packages/quickpack"));
+            if (std.mem.eql(u8, f, "build.zig")) saw_build_zig = true;
+            if (std.mem.eql(u8, f, want_dir)) saw_own_dir = true;
+            if (std.mem.startsWith(u8, f, "packages/backends/")) {
+                try std.testing.expectEqualStrings(want_dir, f);
+            }
+        }
+        try std.testing.expect(saw_build_zig);
+        try std.testing.expect(saw_own_dir);
+    }
+
+    // 3. `validateQpkPathsSection` accepts `cuda_files`, `hip_files`, `rdna4_files`, rejects
+    //    `packages/quickpack` inside each, and rejects unknown section names.
+    for ([_][]const u8{ "cuda_files", "hip_files", "rdna4_files" }) |sec| {
+        const good_tsv = try std.fmt.allocPrint(alloc, "{s}\tbuild.zig\n{s}\tsrc\n", .{ sec, sec });
+        defer alloc.free(good_tsv);
+        try std.testing.expectEqual(@as(usize, 2), try manifest.validateQpkPathsSection(good_tsv, sec));
+
+        const bad_qpk = try std.fmt.allocPrint(alloc, "{s}\tpackages/quickpack\n", .{sec});
+        defer alloc.free(bad_qpk);
+        try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection(bad_qpk, sec));
+    }
+    try std.testing.expectError(
+        error.InvalidQpkPaths,
+        manifest.validateQpkPathsSection("vulkan_files\tbuild.zig\n", "vulkan_files"),
+    );
+
+    // 4. Root quickpack.yaml must not carry broken `subdir: packages/backends/quick<x>` backend rows.
+    const root_prefix = repoRootPrefix(io);
+    const root_manifest = try std.fmt.allocPrint(alloc, "{s}quickpack.yaml", .{root_prefix});
+    defer alloc.free(root_manifest);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, root_manifest, alloc, .limited(256 * 1024));
+    defer alloc.free(raw);
+    var m_root = try manifest.Manifest.parseFromYaml(alloc, raw);
+    defer m_root.deinit();
+    for (m_root.deps.items) |dep| {
+        try std.testing.expect(dep.kind != .backend);
+    }
+}
+
 test "#496: toml.zig exact depth boundary (32/33) and UTF-8 validation" {
     const alloc = std.testing.allocator;
 
@@ -8369,7 +8447,7 @@ test "quickpack.entrypoints (#786): selectBuildCommand follows canonical entrypo
         defer consumer_m.deinit();
         const dep = consumer_m.findDepConst("ep786_pkg").?;
 
-        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "metal")).?;
+        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "metal", null)).?;
         defer loaded.deinit(alloc);
         try std.testing.expectEqualStrings("zig-out/lib/libconsumer_metal.dylib", loaded.library);
         try std.testing.expectEqualStrings(
@@ -8417,7 +8495,7 @@ test "quickpack.entrypoints (#786): selectBuildCommand follows canonical entrypo
         defer consumer_m.deinit();
         const dep = consumer_m.findDepConst("ep786_pkg").?;
 
-        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "cpu")).?;
+        var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, dep_dir, "cpu", null)).?;
         defer loaded.deinit(alloc);
         try std.testing.expectEqualStrings("zig-out/lib/libconsumer_default.dylib", loaded.library);
         try std.testing.expectEqualStrings("zig build consumer-default", loaded.build.?);
@@ -8547,7 +8625,7 @@ test "quickpack.entrypoints (#786): install scan, build command, and qpk run agr
     defer le.deinit(alloc);
 
     // 3. `loadDepEntrypointAt` and `qpk run` must export the exact same `libquickmetal.<ext>` entrypoint.
-    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, ".quickpack/backends/ep786_be", "metal")).?;
+    var loaded = (try dep_manifest.loadDepEntrypointAt(alloc, io, dep, ".quickpack/backends/ep786_be", "metal", null)).?;
     defer loaded.deinit(alloc);
     const expected_rel = try std.fmt.allocPrint(alloc, "zig-out/lib/libquickmetal{s}", .{suffix});
     defer alloc.free(expected_rel);
@@ -10710,7 +10788,7 @@ test "#787: manifest {ext} library path resolves to host dynamicLibSuffix for cp
     defer alloc.free(want_qd);
 
     for ([_][]const u8{ "cpu", "metal", "cuda", "vulkan", "default" }) |ep_name| {
-        var ep = (try dep_manifest.loadDepEntrypointAt(alloc, io, null, qd_dir, ep_name)) orelse return error.TestUnexpectedResult;
+        var ep = (try dep_manifest.loadDepEntrypointAt(alloc, io, null, qd_dir, ep_name, null)) orelse return error.TestUnexpectedResult;
         defer ep.deinit(alloc);
         try std.testing.expectEqualStrings(want_qd, ep.library);
     }
@@ -10749,6 +10827,8 @@ test "#787: manifest {ext} library path resolves to host dynamicLibSuffix for cp
 }
 
 test {
+    _ = manifest;
+    _ = fetcher;
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
     std.testing.refAllDecls(adapter);
@@ -10769,6 +10849,7 @@ test {
     std.testing.refAllDecls(declaration);
     _ = manifest;
     _ = fetcher;
+    _ = @import("approval.zig");
     _ = @import("tree_walk.zig");
     _ = @import("publish_gate.zig");
 }
@@ -11233,6 +11314,57 @@ test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives
     try cwd.deleteFile(io, prev_pin);
     const rep3 = try gc.collect(alloc, io, false);
     try std.testing.expectEqual(@as(usize, 1), rep3.removed);
+}
+
+test "#466 P20: LockEntry.displayVersionAlloc routes through effectiveManifestNoIo and does not fall back on symlinked adapted manifest" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".quickpack/libs/dual_ver");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/libs/dual_ver/quickpack.yaml",
+        .data = "package:\n  name: dual_ver\n  version: 1.0.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/libs/dual_ver/.quickpack-adapted.yaml",
+        .data = "package:\n  name: dual_ver\n  version: 2.0.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outside.yaml",
+        .data = "package:\n  name: dual_ver\n  version: 3.0.0\n",
+    });
+
+    const store_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/.quickpack", .{&tmp.sub_path});
+    defer alloc.free(store_root);
+    var opened_st = try store_mod.Store.openRoot(alloc, store_root);
+    defer opened_st.deinit(alloc);
+    const st = &opened_st.ok;
+
+    var entry: manifest.LockEntry = .{
+        .name = try alloc.dupe(u8, "dual_ver"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try alloc.dupe(u8, "path:upstream"),
+        .sha256 = try alloc.dupe(u8, "sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        .adapter = try alloc.dupe(u8, "overlay"),
+    };
+    defer entry.deinit(alloc);
+
+    // 1. Regular `.quickpack-adapted.yaml` wins over `quickpack.yaml` when lock has `adapter: overlay`.
+    {
+        const v = (try entry.displayVersionAlloc(alloc, st)).?;
+        defer alloc.free(v);
+        try std.testing.expectEqualStrings("2.0.0", v);
+    }
+
+    // 2. Symlinked `.quickpack-adapted.yaml` must NOT silently fall back to `quickpack.yaml` ("1.0.0").
+    try tmp.dir.deleteFile(io, ".quickpack/libs/dual_ver/.quickpack-adapted.yaml");
+    try tmp.dir.symLink(io, "../../../outside.yaml", ".quickpack/libs/dual_ver/.quickpack-adapted.yaml", .{});
+    const sym_v = try entry.displayVersionAlloc(alloc, st);
+    if (sym_v) |v| alloc.free(v);
+    try std.testing.expect(sym_v == null);
 }
 
 test "#466 F-P21: backend library names share one rule; unloadable refused, helpers still wired" {

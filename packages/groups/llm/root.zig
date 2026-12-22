@@ -5,6 +5,7 @@ const std = @import("std");
 const common_header = @import("quickgroup_common_header");
 
 pub const CORE_SOURCE: []const u8 = @embedFile("kernels/qs_llm_core.qk.hpp");
+pub const ARGMAX_PARTIALS_SOURCE: []const u8 = @embedFile("kernels/qs_llm_argmax_partials.qk.hpp");
 pub const TRANSCENDENTAL_SOURCE: []const u8 = @embedFile("kernels/qs_llm_transcendental.qk.hpp");
 pub const BACKENDS_MANIFEST: []const u8 = @embedFile("backends.tsv");
 pub const PACKAGE_MANIFEST: []const u8 = @embedFile("quickpack.yaml");
@@ -19,6 +20,11 @@ pub const CORE_MATH_MODE: UnitMathMode = lookupManifestMathMode(
     "kernels/qs_llm_core.qk.hpp",
 ) catch |err| @compileError("backends.tsv core math_mode error: " ++ @errorName(err));
 
+pub const ARGMAX_PARTIALS_MATH_MODE: UnitMathMode = lookupManifestMathMode(
+    BACKENDS_MANIFEST,
+    "kernels/qs_llm_argmax_partials.qk.hpp",
+) catch |err| @compileError("backends.tsv argmax_partials math_mode error: " ++ @errorName(err));
+
 pub const TRANSCENDENTAL_MATH_MODE: UnitMathMode = lookupManifestMathMode(
     BACKENDS_MANIFEST,
     "kernels/qs_llm_transcendental.qk.hpp",
@@ -26,6 +32,7 @@ pub const TRANSCENDENTAL_MATH_MODE: UnitMathMode = lookupManifestMathMode(
 
 /// Static compile-time assembled MSL translation units for `PipelineCache.getOrCompileBundle`.
 pub const CORE_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, CORE_SOURCE);
+pub const ARGMAX_PARTIALS_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, ARGMAX_PARTIALS_SOURCE);
 pub const TRANSCENDENTAL_MSL: []const u8 = common_header.assembleStaticMsl(common_header.QS_KERNEL_HEADER, TRANSCENDENTAL_SOURCE);
 
 pub const CORE_ENTRIES = [_][:0]const u8{
@@ -33,6 +40,10 @@ pub const CORE_ENTRIES = [_][:0]const u8{
     "qs_llm_greedy_argmax_f32",
     "qs_llm_gdn_step_bf16",
     "qs_llm_combine_bf16",
+};
+
+pub const ARGMAX_PARTIALS_ENTRIES = [_][:0]const u8{
+    "qs_llm_argmax_partials_f32",
 };
 
 pub const TRANSCENDENTAL_ENTRIES = [_][:0]const u8{
@@ -47,11 +58,20 @@ pub const TRANSCENDENTAL_ENTRIES = [_][:0]const u8{
     "qs_llm_dense_gqa_attn_bf16",
 };
 
-// ── Single-source ABI param structs matching `.qk.hpp` kernels (zero defaults) ──
+// ── Single-source ABI constants & param structs matching `.qk.hpp` kernels (zero defaults) ──
+
+/// Maximum attention/RoPE head dimension supported by `qs_llm_transcendental.qk.hpp`
+/// (`QS_LLM_MAX_HEAD_DIM`, K30 single owner shared by kernel source and `src/ext/llm.zig`).
+pub const MAX_HEAD_DIM: u32 = 256;
 
 pub const ArgmaxParams = extern struct {
     B: u32,
     V: u32,
+};
+
+pub const ArgmaxPartialsParams = extern struct {
+    B: u32,
+    N: u32,
 };
 
 pub const GdnStepParams = extern struct {
@@ -160,6 +180,10 @@ comptime {
     if (@sizeOf(ArgmaxParams) != 8) @compileError("ArgmaxParams ABI size mismatch");
     if (@offsetOf(ArgmaxParams, "B") != 0) @compileError("ArgmaxParams.B offset mismatch");
     if (@offsetOf(ArgmaxParams, "V") != 4) @compileError("ArgmaxParams.V offset mismatch");
+
+    if (@sizeOf(ArgmaxPartialsParams) != 8) @compileError("ArgmaxPartialsParams ABI size mismatch");
+    if (@offsetOf(ArgmaxPartialsParams, "B") != 0) @compileError("ArgmaxPartialsParams.B offset mismatch");
+    if (@offsetOf(ArgmaxPartialsParams, "N") != 4) @compileError("ArgmaxPartialsParams.N offset mismatch");
 
     if (@sizeOf(GdnStepParams) != 16) @compileError("GdnStepParams ABI size mismatch");
     if (@offsetOf(GdnStepParams, "B") != 0) @compileError("GdnStepParams.B offset mismatch");

@@ -215,7 +215,7 @@ test "gpu: Wave 20 SlabPool purge-on-evict, hold-based backpressure, and residen
 
     var sim = BackpressureSim{
         .pool = &pool,
-        .hc = ctx.hold_ctx.?,
+        .hc = ctx.hold_ctx,
         .active = &active_bytes,
         .slab = s_held,
     };
@@ -643,7 +643,7 @@ test "gpu: residency #528 Metal handler runs on queue-released CB with residency
     if (comptime builtin.mode == .debug) {
         var q_v = try dev.createStream();
         defer q_v.deinit();
-        var tmp = try qs.Buffer.alloc(dev, 4096);
+        var tmp = try qs.Buffer.allocWithHoldContext(dev, 4096, qs.lifecycle.hold.fallbackContext());
         defer tmp.deinit();
         var cb_v = try qs.CommandBuffer.begin(q_v, false);
         defer cb_v.release();
@@ -1692,19 +1692,18 @@ test "gpu: qs_buffer_contents drains ARC autorelease on non-Cocoa worker threads
     if (ctx.dev.info.backend != .metal) return error.SkipZigTest;
 
     const Worker = struct {
-        dev: qs.Device,
-        queue: qs.Stream,
+        ctx: *qs.Context,
         after_alloc: usize = 0,
         after_copies: usize = 0,
         has_probe: bool = false,
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            // Buffer.alloc invokes qs_buffer_contents once; each copyFromHost/copyToHost invokes
+            // allocBuffer invokes qs_buffer_contents once; each copyFromHost/copyToHost invokes
             // qs_buffer_contents again. On a bare std.Thread (no enclosing NSAutoreleasePool),
             // missing @autoreleasepool around NS_RETURNS_INNER_POINTER `[b contents]` accumulates
             // one leaked ARC retain per call until thread exit.
-            var buf = qs.Buffer.alloc(self.dev, 4096) catch |e| {
+            var buf = self.ctx.allocBuffer(4096) catch |e| {
                 self.err = e;
                 return;
             };
@@ -1715,11 +1714,11 @@ test "gpu: qs_buffer_contents drains ARC autorelease on non-Cocoa worker threads
             var payload: [64]u8 = @splat(0x5A);
             var i: usize = 0;
             while (i < 8) : (i += 1) {
-                buf.copyFromHost(self.queue, 0, &payload) catch |e| {
+                buf.copyFromHost(self.ctx.queue, 0, &payload) catch |e| {
                     self.err = e;
                     return;
                 };
-                buf.copyToHost(self.queue, &payload, 0) catch |e| {
+                buf.copyToHost(self.ctx.queue, &payload, 0) catch |e| {
                     self.err = e;
                     return;
                 };
@@ -1729,12 +1728,12 @@ test "gpu: qs_buffer_contents drains ARC autorelease on non-Cocoa worker threads
         }
     };
 
-    var w: Worker = .{ .dev = ctx.dev, .queue = ctx.queue };
+    var w: Worker = .{ .ctx = &ctx };
     const th = try std.Thread.spawn(.{}, Worker.run, .{&w});
     th.join();
     if (w.err) |e| return e;
     if (!w.has_probe) return error.SkipZigTest;
-    // Sole owner retain count must stay at 1 after Buffer.alloc and 16 copyH2D/copyD2H calls.
+    // Sole owner retain count must stay at 1 after allocBuffer and 16 copyH2D/copyD2H calls.
     try std.testing.expectEqual(@as(usize, 1), w.after_alloc);
     try std.testing.expectEqual(@as(usize, 1), w.after_copies);
 }
@@ -2298,7 +2297,7 @@ test "gpu: residency probe-vs-queue agreement and QS_METAL_MAX_INLINE_BYTES repl
         const has_queue_rs = qs.backend.metal.residencyStatsForTest(ctx.queue.raw) != null;
         try std.testing.expectEqual(probe, has_queue_rs);
 
-        var buf = try qs.Buffer.alloc(ctx.dev, 4096);
+        var buf = try ctx.allocBuffer(4096);
         defer buf.deinit();
         try expectResidencyContains(ctx.dev.raw, ctx.queue.raw, buf.raw, false);
         if (probe) {
