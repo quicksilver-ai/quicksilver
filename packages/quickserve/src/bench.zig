@@ -15,6 +15,7 @@ const qe = @import("quickengine");
 const diag = @import("diag.zig");
 const engine_host = @import("engine_host.zig");
 const tokenizer = @import("tokenizer.zig");
+const reasoning = @import("reasoning.zig");
 const openai = @import("openai.zig");
 const chat_completions = @import("chat_completions.zig");
 
@@ -111,9 +112,10 @@ fn sha256LowerHex(bytes: []const u8) [64]u8 {
 }
 
 /// Exact output-hash formula:
-/// `sha256(reasoning + "\x00" + content)` with empty `reasoning`.
-pub fn outputTextSha256Hex(content: []const u8) [64]u8 {
+/// `sha256(reasoning + "\x00" + content)`.
+pub fn outputTextSha256Hex(reasoning_text: []const u8, content: []const u8) [64]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(reasoning_text);
     h.update(&.{0});
     h.update(content);
     var digest: [32]u8 = undefined;
@@ -450,12 +452,14 @@ fn runSinglePrompt(
     };
     defer gen.deinit();
 
+    const think_split = try reasoning.configForPrompt(arena, tok, prepared.prompt_tokens);
     const collected = switch (openai.collectNonStreaming(
         arena,
         &gen,
         tok,
         prepared.chat_req.sampling.stops,
         "",
+        think_split,
     )) {
         .ok => |c| c,
         .err => |e| {
@@ -496,7 +500,7 @@ fn runSinglePrompt(
         .cached_tokens = rec.cached_tokens,
         .finish = rec.finish,
         .columns = cols,
-        .text_sha256 = outputTextSha256Hex(collected.text),
+        .text_sha256 = outputTextSha256Hex(collected.reasoning, collected.text),
     };
 }
 

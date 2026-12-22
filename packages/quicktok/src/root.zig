@@ -1784,6 +1784,13 @@ pub const Tokenizer = struct {
         return try allocator.dupe(u8, tok);
     }
 
+    /// Look up the exact token ID for a special/added or base-vocabulary token string.
+    /// Returns `null` when `text` is not a single token in this tokenizer.
+    pub fn tokenToId(self: *const Tokenizer, text: []const u8) ?u32 {
+        if (self.inner.special_tokens.get(text)) |id| return id;
+        return self.inner.vocab.get(text);
+    }
+
     pub fn newDecodeStream(
         self: *const Tokenizer,
         skip_special_tokens: bool,

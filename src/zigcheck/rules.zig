@@ -4703,60 +4703,71 @@ const HandlerChecker = struct {
         const tree = self.walker.tree;
         const scratch = self.walker.scratch;
 
-        switch (tree.nodeTag(node)) {
-            // Do not cross into nested function or container declarations.
-            .fn_decl,
-            .fn_proto_simple,
-            .fn_proto_multi,
-            .fn_proto_one,
-            .fn_proto,
-            .container_decl,
-            .container_decl_trailing,
-            .container_decl_two,
-            .container_decl_two_trailing,
-            .container_decl_arg,
-            .container_decl_arg_trailing,
-            .tagged_union,
-            .tagged_union_trailing,
-            .tagged_union_two,
-            .tagged_union_two_trailing,
-            .tagged_union_enum_tag,
-            .tagged_union_enum_tag_trailing,
-            => return,
-            // Nested `catch` RHS is checked independently by the main walk; scan only LHS.
-            .@"catch" => {
-                const pair = tree.nodeData(node).node_and_node;
-                try self.scanExprEscapes(pair[0], active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
-                return;
-            },
-            .@"return",
-            .@"break",
-            .@"continue",
-            .block_two,
-            .block_two_semicolon,
-            .block,
-            .block_semicolon,
-            .if_simple,
-            .@"if",
-            .@"switch",
-            .switch_comma,
-            .while_simple,
-            .while_cont,
-            .@"while",
-            .for_simple,
-            .@"for",
-            => {
-                _ = try self.scanStmtEscapes(node, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
-                return;
-            },
-            else => {},
-        }
-
+        // Iterative explicit stack so arbitrarily deep flat expression chains (`a + 1 + ...`,
+        // `a.b.b...`) inside error handlers walk in O(1) call stack (#467).
+        var stack: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
+        defer stack.deinit(scratch);
         var child_buf: std.ArrayListUnmanaged(Ast.Node.Index) = .empty;
         defer child_buf.deinit(scratch);
-        const kids = try ast.children(tree, node, &child_buf, scratch);
-        for (kids) |kid| {
-            try self.scanExprEscapes(kid, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+
+        try stack.append(scratch, node);
+        while (stack.pop()) |cur| {
+            switch (tree.nodeTag(cur)) {
+                // Do not cross into nested function or container declarations.
+                .fn_decl,
+                .fn_proto_simple,
+                .fn_proto_multi,
+                .fn_proto_one,
+                .fn_proto,
+                .container_decl,
+                .container_decl_trailing,
+                .container_decl_two,
+                .container_decl_two_trailing,
+                .container_decl_arg,
+                .container_decl_arg_trailing,
+                .tagged_union,
+                .tagged_union_trailing,
+                .tagged_union_two,
+                .tagged_union_two_trailing,
+                .tagged_union_enum_tag,
+                .tagged_union_enum_tag_trailing,
+                => continue,
+                // Nested `catch` RHS is checked independently by the main walk; scan only LHS.
+                .@"catch" => {
+                    const pair = tree.nodeData(cur).node_and_node;
+                    try stack.append(scratch, pair[0]);
+                    continue;
+                },
+                .@"return",
+                .@"break",
+                .@"continue",
+                .block_two,
+                .block_two_semicolon,
+                .block,
+                .block_semicolon,
+                .if_simple,
+                .@"if",
+                .@"switch",
+                .switch_comma,
+                .while_simple,
+                .while_cont,
+                .@"while",
+                .for_simple,
+                .@"for",
+                => {
+                    _ = try self.scanStmtEscapes(cur, active_block_label, active_block_in_return, inner_loop_depth, hit_kind);
+                    continue;
+                },
+                else => {},
+            }
+
+            child_buf.clearRetainingCapacity();
+            const kids = try ast.children(tree, cur, &child_buf, scratch);
+            var i: usize = kids.len;
+            while (i > 0) {
+                i -= 1;
+                try stack.append(scratch, kids[i]);
+            }
         }
     }
 };

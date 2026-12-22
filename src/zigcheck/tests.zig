@@ -1465,6 +1465,138 @@ test "robustness: iterative walk on deep nesting, single ZC-PARSE finding per fi
     }
 }
 
+test "#467 item 1: HandlerChecker walks deep expressions iteratively without stack overflow" {
+    const a = std.testing.allocator;
+    const empty_rows: []const zc.Row = &.{};
+    const handler_rows = [_]zc.Row{.{
+        .id = "DEEP-OR",
+        .added_by = "467",
+        .scope = &.{"src/"},
+        .rule = .{ .no_error_dropping_handlers = .{} },
+    }};
+
+    var buf_ok: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf_ok.deinit(a);
+    try buf_ok.appendSlice(a, "pub fn ok(x: u32) !void {\n    try f() catch |err| {\n        _ = x");
+    for (0..50_000) |_| try buf_ok.appendSlice(a, " + 1");
+    try buf_ok.appendSlice(a, ";\n        return err;\n    };\n}\n");
+    var r_ok = try zc.checkSource(a, "src/deep_catch_ok.zig", buf_ok.items, &handler_rows, NO_ALLOW);
+    defer r_ok.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+
+    var buf_drop: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf_drop.deinit(a);
+    try buf_drop.appendSlice(a, "pub fn bad(x: anytype) void {\n    f() catch {\n        _ = x");
+    for (0..50_000) |_| try buf_drop.appendSlice(a, ".b");
+    try buf_drop.appendSlice(a, ";\n    };\n}\n");
+    var r_drop = try zc.checkSource(a, "src/deep_catch_bad.zig", buf_drop.items, &handler_rows, NO_ALLOW);
+    defer r_drop.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), r_drop.findings.items.len);
+    try std.testing.expectEqualStrings("DEEP-OR", r_drop.findings.items[0].row_id);
+
+    // Control: valid 300-branch else-if chain continues to pass cleanly (no artificial cap).
+    var buf_ei: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf_ei.deinit(a);
+    try buf_ei.appendSlice(a, "pub fn chain(c: bool) void {\n    ");
+    for (0..300) |idx| {
+        if (idx > 0) try buf_ei.appendSlice(a, " else ");
+        try buf_ei.appendSlice(a, "if (c) {}");
+    }
+    try buf_ei.appendSlice(a, "\n}\n");
+    var r_ei = try zc.checkSource(a, "src/chain300.zig", buf_ei.items, empty_rows, NO_ALLOW);
+    defer r_ei.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), r_ei.findings.items.len);
+}
+
+test "#467 items 2 & 3: 500k semicolons parse-error cap & shared 16 MiB exact boundary in resolved_graph" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const empty_rows: []const zc.Row = &.{};
+
+    // Item 2: 500,000 ';' lines must not stall and must emit exactly ONE ZC-PARSE finding.
+    {
+        var buf = try a.alloc(u8, 500_000 * 2);
+        defer a.free(buf);
+        for (0..500_000) |i| {
+            buf[i * 2] = ';';
+            buf[i * 2 + 1] = '\n';
+        }
+        var r = try zc.checkSource(a, "src/many_semi.zig", buf, empty_rows, NO_ALLOW);
+        defer r.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-PARSE", r.findings.items[0].row_id);
+        try std.testing.expect(std.mem.indexOf(u8, r.findings.items[0].message, "more parse error(s)") != null);
+    }
+
+    // Item 3: shared walk.readFileLimited boundary at exact 16 MiB in resolved_graph
+    // (both .zig file and manifest file pass at MAX_FILE_BYTES and emit ZC-BYTES at MAX_FILE_BYTES + 1).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const exact_buf = try a.alloc(u8, zc.walk.MAX_FILE_BYTES);
+        defer a.free(exact_buf);
+        const header = "pub const ok: u32 = 1;\n";
+        @memcpy(exact_buf[0..header.len], header);
+        @memset(exact_buf[header.len..], ' ');
+        exact_buf[exact_buf.len - 1] = '\n';
+        try tmp.dir.writeFile(io, .{ .sub_path = "ok16m.zig", .data = exact_buf });
+
+        const over_buf = try a.alloc(u8, zc.walk.MAX_FILE_BYTES + 1);
+        defer a.free(over_buf);
+        @memcpy(over_buf[0..header.len], header);
+        @memset(over_buf[header.len..], ' ');
+        over_buf[over_buf.len - 1] = '\n';
+        try tmp.dir.writeFile(io, .{ .sub_path = "over16m.zig", .data = over_buf });
+
+        const ok_path = try tmp.dir.realPathFileAlloc(io, "ok16m.zig", a);
+        defer a.free(ok_path);
+        const over_path = try tmp.dir.realPathFileAlloc(io, "over16m.zig", a);
+        defer a.free(over_path);
+
+        const m_ok = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}\n", .{ok_path});
+        defer a.free(m_ok);
+        var r_ok = try zc.resolved_graph.checkManifestBytes(a, io, "ok.tsv", m_ok);
+        defer r_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_ok.findings.items.len);
+
+        const m_over = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}\n", .{over_path});
+        defer a.free(m_over);
+        var r_over = try zc.resolved_graph.checkManifestBytes(a, io, "over.tsv", m_over);
+        defer r_over.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r_over.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-BYTES", r_over.findings.items[0].row_id);
+
+        // Manifest file itself at exact MAX_FILE_BYTES passes; MAX_FILE_BYTES + 1 fails with ZC-BYTES.
+        try tmp.dir.writeFile(io, .{ .sub_path = "tiny.zig", .data = "pub const ok: u32 = 1;\n" });
+        const tiny_path = try tmp.dir.realPathFileAlloc(io, "tiny.zig", a);
+        defer a.free(tiny_path);
+        const m_line = try std.fmt.allocPrint(a, "CORE_ROOT\t{s}\n", .{tiny_path});
+        defer a.free(m_line);
+        const mf_exact = try a.alloc(u8, zc.walk.MAX_FILE_BYTES);
+        defer a.free(mf_exact);
+        @memcpy(mf_exact[0..m_line.len], m_line);
+        @memset(mf_exact[m_line.len..], '\n');
+        try tmp.dir.writeFile(io, .{ .sub_path = "exact.tsv", .data = mf_exact });
+        const mf_exact_path = try tmp.dir.realPathFileAlloc(io, "exact.tsv", a);
+        defer a.free(mf_exact_path);
+        var r_mf_ok = try zc.resolved_graph.checkManifestFile(a, io, mf_exact_path);
+        defer r_mf_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), r_mf_ok.findings.items.len);
+
+        const mf_over = try a.alloc(u8, zc.walk.MAX_FILE_BYTES + 1);
+        defer a.free(mf_over);
+        @memcpy(mf_over[0..m_line.len], m_line);
+        @memset(mf_over[m_line.len..], '\n');
+        try tmp.dir.writeFile(io, .{ .sub_path = "over.tsv", .data = mf_over });
+        const mf_over_path = try tmp.dir.realPathFileAlloc(io, "over.tsv", a);
+        defer a.free(mf_over_path);
+        var r_mf_over = try zc.resolved_graph.checkManifestFile(a, io, mf_over_path);
+        defer r_mf_over.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), r_mf_over.findings.items.len);
+        try std.testing.expectEqualStrings("ZC-BYTES", r_mf_over.findings.items[0].row_id);
+    }
+}
+
 // ── Test 12: `ast.position` & `ast.tokenPosition` — parent classification & grouping rules ──
 
 fn expectTokenPos(a: std.mem.Allocator, src: []const u8, target_name: []const u8, want: zc.ast.Position) !void {
