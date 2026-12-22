@@ -4,11 +4,19 @@
 # Reads only what the runner loads: real *.yml/*.yaml files in <arg>/workflows.
 
 require "fileutils"
+require "json"
 require "open3"
 require "set"
 require "shellwords"
 require "tmpdir"
-require "yaml"
+
+REPO_ROOT = File.expand_path("..", __dir__).freeze
+DEFAULT_QSYAML_BIN = File.join(REPO_ROOT, "zig-out", "bin", "qsyaml-to-json").freeze
+QSYAML_SOURCES = [
+  File.join(REPO_ROOT, "packages", "qsyaml", "src", "qsyaml.zig"),
+  File.join(REPO_ROOT, "packages", "qsyaml", "src", "json_cli.zig"),
+  File.join(REPO_ROOT, "packages", "qsyaml", "build.zig"),
+].freeze
 
 ALLOWED_SHELL = "bash -eo pipefail {0}".freeze
 RUNNER_DEFAULT = "bash -e {0}".freeze
@@ -575,14 +583,76 @@ def check_workflow(file, doc, names, pins, errs)
   end
 end
 
-dir = ARGV[0] || ".github"
-pins_path = ARGV[1] || DEFAULT_PINS_FILE
+def resolve_qsyaml_bin(explicit_bin)
+  if explicit_bin
+    unless File.file?(explicit_bin) && File.executable?(explicit_bin)
+      warn "FAIL: qsyaml-to-json binary missing or not executable: #{explicit_bin}"
+      exit 1
+    end
+    return explicit_bin
+  end
+
+  fresh = File.file?(DEFAULT_QSYAML_BIN) && File.executable?(DEFAULT_QSYAML_BIN)
+  if fresh
+    bin_mtime = File.mtime(DEFAULT_QSYAML_BIN)
+    fresh = QSYAML_SOURCES.all? { |src| !File.exist?(src) || bin_mtime >= File.mtime(src) }
+  end
+  return DEFAULT_QSYAML_BIN if fresh
+
+  _out, err, status = Open3.capture3("zig", "build", "qsyaml-to-json", "-Dprecompile-metal=false", chdir: REPO_ROOT)
+  unless status.success? && File.file?(DEFAULT_QSYAML_BIN) && File.executable?(DEFAULT_QSYAML_BIN)
+    detail = err.strip
+    detail = "zig build qsyaml-to-json exited #{status.exitstatus}" if detail.empty?
+    warn "FAIL: cannot build qsyaml-to-json: #{detail}"
+    exit 1
+  end
+  DEFAULT_QSYAML_BIN
+end
+
+def load_workflow_with_qsyaml(qsyaml_bin, path, text, errs)
+  stdout, stderr, status = Open3.capture3(qsyaml_bin, stdin_data: text)
+  unless status.success?
+    msg = stderr.strip
+    msg = "qsyaml-to-json exited #{status.exitstatus}" if msg.empty?
+    errs << "#{path}: #{msg}"
+    return [false, nil]
+  end
+  [true, JSON.parse(stdout)]
+rescue JSON::ParserError => e
+  errs << "#{path}: invalid JSON from qsyaml-to-json: #{e.message}"
+  [false, nil]
+end
+
+explicit_qsyaml_bin = nil
+positional = []
+i = 0
+while i < ARGV.length
+  arg = ARGV[i]
+  if arg == "--qsyaml-bin"
+    if i + 1 >= ARGV.length
+      warn "FAIL: --qsyaml-bin requires a path argument"
+      exit 1
+    end
+    explicit_qsyaml_bin = ARGV[i + 1]
+    i += 2
+  elsif arg.start_with?("--qsyaml-bin=")
+    explicit_qsyaml_bin = arg.delete_prefix("--qsyaml-bin=")
+    i += 1
+  else
+    positional << arg
+    i += 1
+  end
+end
+
+dir = positional[0] || ".github"
+pins_path = positional[1] || DEFAULT_PINS_FILE
 names, entry_errs = entries(dir)
 if names.empty? && entry_errs.empty?
   warn "ERROR: no workflow files found under #{File.join(dir, 'workflows')}"
   exit 1
 end
 
+qsyaml_bin = resolve_qsyaml_bin(explicit_qsyaml_bin)
 errors = entry_errs.dup
 pins = list_pins(pins_path, errors)
 names.each do |name|
@@ -593,22 +663,8 @@ names.each do |name|
     errors << "#{path}: cannot read workflow: #{e.message}"
     next
   end
-  begin
-    stream = Psych.parse_stream(text, filename: path)
-  rescue StandardError => e
-    errors << "#{path}: YAML parse error: #{e.message}"
-    next
-  end
-  if stream.children.length != 1
-    errors << "#{path}: must contain exactly one YAML document (got #{stream.children.length})"
-    next
-  end
-  begin
-    doc = YAML.safe_load(text, aliases: true, filename: path)
-  rescue StandardError => e
-    errors << "#{path}: YAML parse error: #{e.message}"
-    next
-  end
+  ok, doc = load_workflow_with_qsyaml(qsyaml_bin, path, text, errors)
+  next unless ok
   check_workflow(path, doc, names, pins, errors)
 end
 

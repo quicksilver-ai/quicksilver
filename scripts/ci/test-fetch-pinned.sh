@@ -704,7 +704,7 @@ wf_case() {
   mkdir -p "$dir/workflows"
   cat > "$dir/workflows/w.yml" <<YAML
 name: Case
-on: push
+"on": push
 defaults:
   run:
     shell: bash -eo pipefail {0}
