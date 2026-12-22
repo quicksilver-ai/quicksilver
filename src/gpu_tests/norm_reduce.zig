@@ -1957,3 +1957,353 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
         try case.finish();
     }
 }
+
+fn mlx1209Sm64(x0: u64) u64 {
+    var x = x0 +% 0x9E3779B97F4A7C15;
+    x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9;
+    x = (x ^ (x >> 27)) *% 0x94D049BB133111EB;
+    return x ^ (x >> 31);
+}
+
+fn mlx1209NdF32(seed: u64, i: usize) f32 {
+    const bits24: u32 = @truncate(mlx1209Sm64(seed +% @as(u64, @intCast(i))) >> 40);
+    const t: f32 = @as(f32, @floatFromInt(bits24)) * @as(f32, @floatCast(std.math.ldexp(@as(f64, 1.0), -23))) - 1.0;
+    return t / 1.3;
+}
+
+test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + mean) 0-ULP bit-exact vs Stock MLX 0.33.0" {
+    var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
+    defer ctx.deinit();
+    defer qs.types.setMathOrder(null);
+    qs.types.setMathOrder(.mlx);
+
+    const LS = test_operands.LayoutSpec;
+    const CaseSpec = struct {
+        name: []const u8,
+        shape: []const i32,
+        out_shape: []const i32,
+        axis: usize,
+        seed: u64,
+        route_bf16: qs.ops.ReduceAxisRoute,
+        route_f32: qs.ops.ReduceAxisRoute,
+        bf_sum: []const u16,
+        bf_mean: []const u16,
+        f_sum: []const u32,
+        f_mean: []const u32,
+    };
+
+    const specs = [_]CaseSpec{
+        // Column reductions (inner > 1): col_reduce_small (R < 32), col_reduce_looped (32 <= R <= 256),
+        // col_reduce_2pass (R > 256 && out/32 < 1024), col_reduce_longcolumn (inner < 32 && R >= 1024).
+        .{
+            .name = "col_small_13",
+            .shape = &.{ 2, 13, 5 },
+            .out_shape = &.{ 2, 5 },
+            .axis = 1,
+            .seed = 0x9ED002,
+            .route_bf16 = .mlx_small_bf16,
+            .route_f32 = .mlx_small_f32,
+            .bf_sum = &.{ 0xbfb0, 0xbf8b, 0x3f1e, 0x3fba, 0xbf88, 0x3ebe, 0xbfd0, 0x3ffd, 0xbf13, 0xc045 },
+            .bf_mean = &.{ 0xbdd9, 0xbdac, 0x3d43, 0x3de6, 0xbda8, 0x3ceb, 0xbe00, 0x3e1c, 0xbd35, 0xbe73 },
+            .f_sum = &.{ 0xbfaff298, 0xbf895c46, 0x3f1cf120, 0x3fb9676b, 0xbf876d3a, 0x3ebd8c38, 0xbfcf51ad, 0x3ffe511e, 0xbf13266c, 0xc0454503 },
+            .f_mean = &.{ 0xbdd88d0a, 0xbda90f1b, 0x3d4128c5, 0x3de43084, 0xbda6add2, 0x3ce94a1e, 0xbdff2973, 0x3e1c80b0, 0xbd351b99, 0xbe72cb18 },
+        },
+        .{
+            .name = "col_small_5",
+            .shape = &.{ 2, 5, 5 },
+            .out_shape = &.{ 2, 5 },
+            .axis = 1,
+            .seed = 0x9ED010,
+            .route_bf16 = .mlx_small_bf16,
+            .route_f32 = .mlx_small_f32,
+            .bf_sum = &.{ 0xbf36, 0xbf45, 0xbb00, 0x3dbc, 0x3f0f, 0xbe85, 0xbf01, 0xbf51, 0x3d44, 0xbee8 },
+            .bf_mean = &.{ 0xbe12, 0xbe1e, 0xb9cd, 0x3c97, 0x3de5, 0xbd55, 0xbdcf, 0xbe27, 0x3c1d, 0xbdba },
+            .f_sum = &.{ 0xbf360ea4, 0xbf44cb43, 0xbb843c00, 0x3db228cc, 0x3f0f1362, 0xbe826ddb, 0xbf018bb7, 0xbf5175b7, 0x3d4b2614, 0xbee86001 },
+            .f_mean = &.{ 0xbe11a550, 0xbe1d6f69, 0xba539333, 0x3c8e870a, 0x3de4ebd0, 0xbd50afc5, 0xbdcf45f2, 0xbe27915f, 0x3c2284dd, 0xbdb9e667 },
+        },
+        .{
+            .name = "col_looped_32",
+            .shape = &.{ 2, 32, 5 },
+            .out_shape = &.{ 2, 5 },
+            .axis = 1,
+            .seed = 0x9ED012,
+            .route_bf16 = .mlx_col_bf16,
+            .route_f32 = .mlx_col_f32,
+            .bf_sum = &.{ 0xc014, 0xbf3b, 0xbfef, 0xc0c1, 0x401b, 0x3ef2, 0xc012, 0x3fd6, 0x40be, 0x3fd9 },
+            .bf_mean = &.{ 0xbd94, 0xbcbb, 0xbd6f, 0xbe41, 0x3d9b, 0x3c72, 0xbd92, 0x3d56, 0x3e3e, 0x3d59 },
+            .f_sum = &.{ 0xc0140ba3, 0xbf3a3ae8, 0xbfee7926, 0xc0c08892, 0x401b09de, 0x3ef16dd8, 0xc0115610, 0x3fd6092a, 0x40bd9632, 0x3fd9f488 },
+            .f_mean = &.{ 0xbd940ba3, 0xbcba3ae8, 0xbd6e7926, 0xbe408892, 0x3d9b09de, 0x3c716dd8, 0xbd915610, 0x3d56092a, 0x3e3d9632, 0x3d59f488 },
+        },
+        .{
+            .name = "col_looped_137_5",
+            .shape = &.{ 2, 137, 5 },
+            .out_shape = &.{ 2, 5 },
+            .axis = 1,
+            .seed = 0x9ED01D,
+            .route_bf16 = .mlx_col_bf16,
+            .route_f32 = .mlx_col_f32,
+            .bf_sum = &.{ 0xbfea, 0xc00d, 0x4009, 0x411d, 0xc05b, 0x40b4, 0xc106, 0xc026, 0x402d, 0xc09e },
+            .bf_mean = &.{ 0xbc5a, 0xbc84, 0x3c80, 0x3d93, 0xbccc, 0x3d28, 0xbd7a, 0xbc9b, 0x3ca2, 0xbd14 },
+            .f_sum = &.{ 0xbfe945ba, 0xc00d4a43, 0x40088f02, 0x411d78c0, 0xc05a5218, 0x40b35ecd, 0xc106587c, 0xc026a911, 0x402e801e, 0xc09dbc2b },
+            .f_mean = &.{ 0xbc59f2aa, 0xbc84021d, 0x3c7f2cdc, 0x3d932078, 0xbccbfa7b, 0x3d27963d, 0xbd7b0a3f, 0xbc9bb640, 0x3ca30974, 0xbd135f75 },
+        },
+        .{
+            .name = "col_2pass_300_5",
+            .shape = &.{ 2, 300, 5 },
+            .out_shape = &.{ 2, 5 },
+            .axis = 1,
+            .seed = 0x9ED014,
+            .route_bf16 = .mlx_col_bf16,
+            .route_f32 = .mlx_col_f32,
+            .bf_sum = &.{ 0xc122, 0xc02a, 0x413c, 0xc0e0, 0x3fbc, 0x40f6, 0xc06f, 0x408e, 0x4094, 0x4123 },
+            .bf_mean = &.{ 0xbd0a, 0xbc11, 0x3d20, 0xbcbf, 0x3ba0, 0x3cd1, 0xbc4c, 0x3c72, 0x3c7c, 0x3d0b },
+            .f_sum = &.{ 0xc1228eec, 0xc029c12e, 0x413c39d2, 0xc0e10efd, 0x3fbb673a, 0x40f5f9ad, 0xc06ef11f, 0x408e7b87, 0x4093ce85, 0x4122ffbe },
+            .f_mean = &.{ 0xbd0ab767, 0xbc10db76, 0x3d209e91, 0xbcc00ccb, 0x3b9feadc, 0x3cd1e620, 0xbc4be5a7, 0x3c732b91, 0x3c7c41be, 0x3d0b17ad },
+        },
+        .{
+            .name = "col_long_1024_5",
+            .shape = &.{ 2, 1024, 5 },
+            .out_shape = &.{ 2, 5 },
+            .axis = 1,
+            .seed = 0x9ED016,
+            .route_bf16 = .mlx_col_bf16,
+            .route_f32 = .mlx_col_f32,
+            .bf_sum = &.{ 0x41e9, 0xbfc0, 0x412e, 0xbfe7, 0x3fe9, 0x40ae, 0x410f, 0xc18f, 0x418f, 0x4165 },
+            .bf_mean = &.{ 0x3ce9, 0xbac0, 0x3c2e, 0xbae7, 0x3ae9, 0x3bae, 0x3c0f, 0xbc8f, 0x3c8f, 0x3c65 },
+            .f_sum = &.{ 0x41ea724f, 0xbfbfcf24, 0x412dbd73, 0xbfdcdc6c, 0x3fe9fce8, 0x40af61b0, 0x4110111d, 0xc18ecdf0, 0x418fc8a8, 0x4164bcc2 },
+            .f_mean = &.{ 0x3cea724f, 0xbabfcf24, 0x3c2dbd73, 0xbadcdc6c, 0x3ae9fce8, 0x3baf61b0, 0x3c10111d, 0xbc8ecdf0, 0x3c8fc8a8, 0x3c64bcc2 },
+        },
+        .{
+            .name = "col_long_32768_2",
+            .shape = &.{ 1, 32768, 2 },
+            .out_shape = &.{ 1, 2 },
+            .axis = 1,
+            .seed = 0x9ED01F,
+            .route_bf16 = .mlx_col_bf16,
+            .route_f32 = .mlx_col_f32,
+            .bf_sum = &.{ 0x4285, 0x42c2 },
+            .bf_mean = &.{ 0x3b05, 0x3b42 },
+            .f_sum = &.{ 0x4283cb24, 0x42c35855 },
+            .f_mean = &.{ 0x3b03cb24, 0x3b435855 },
+        },
+        // Row reductions (inner == 1, ndim >= 2): row_reduce_small (R <= 64) and row_reduce_{simple,looped} (R > 64).
+        .{
+            .name = "row_small_19",
+            .shape = &.{ 3, 19 },
+            .out_shape = &.{3},
+            .axis = 1,
+            .seed = 0x9ED001,
+            .route_bf16 = .mlx_small_bf16,
+            .route_f32 = .mlx_small_f32,
+            .bf_sum = &.{ 0x3ff4, 0x3f28, 0xc048 },
+            .bf_mean = &.{ 0x3dce, 0x3d0e, 0xbe29 },
+            .f_sum = &.{ 0x3ff5e747, 0x3f2abbf1, 0xc0491be7 },
+            .f_mean = &.{ 0x3dcf139a, 0x3d0fc6b0, 0xbe295ade },
+        },
+        .{
+            .name = "row_small_48",
+            .shape = &.{ 3, 48 },
+            .out_shape = &.{3},
+            .axis = 1,
+            .seed = 0x9ED017,
+            .route_bf16 = .mlx_small_bf16,
+            .route_f32 = .mlx_small_f32,
+            .bf_sum = &.{ 0xc040, 0xbf67, 0xc08f },
+            .bf_mean = &.{ 0xbd80, 0xbc9a, 0xbdbf },
+            .f_sum = &.{ 0xc040fa10, 0xbf684a12, 0xc08ec8fd },
+            .f_mean = &.{ 0xbd80a6b6, 0xbc9adc0c, 0xbdbe6152 },
+        },
+        .{
+            .name = "row_small_64",
+            .shape = &.{ 3, 64 },
+            .out_shape = &.{3},
+            .axis = 1,
+            .seed = 0x9ED018,
+            .route_bf16 = .mlx_small_bf16,
+            .route_f32 = .mlx_small_f32,
+            .bf_sum = &.{ 0xc02a, 0xc08b, 0x3f66 },
+            .bf_mean = &.{ 0xbd2a, 0xbd8b, 0x3c66 },
+            .f_sum = &.{ 0xc02a6426, 0xc08928c1, 0x3f71eb73 },
+            .f_mean = &.{ 0xbd2a6426, 0xbd8928c1, 0x3c71eb73 },
+        },
+        .{
+            // #1235 regression: rows 4, 8, 9, 10, 11 diverge up to 2 ULP when tg_x=64 instead of Stock MLX lsize=32.
+            .name = "row_137",
+            .shape = &.{ 12, 137 },
+            .out_shape = &.{12},
+            .axis = 1,
+            .seed = 0x9ED003,
+            .route_bf16 = .mlx_row_bf16,
+            .route_f32 = .mlx_row_f32,
+            .bf_sum = &.{ 0xc07c, 0x3fd3, 0x4053, 0x3f18, 0x3f40, 0x4144, 0xc0d8, 0xc0de, 0x3f45, 0xc072, 0xc02b, 0x3f79 },
+            .bf_mean = &.{ 0xbceb, 0x3c45, 0x3cc5, 0x3b8e, 0x3bb3, 0x3db7, 0xbd4a, 0xbd4f, 0x3bb8, 0xbce2, 0xbca0, 0x3be8 },
+            .f_sum = &.{ 0xc07a5a51, 0x3fd5b2a4, 0x4051fe2b, 0x3f1a2b44, 0x3f4258fe, 0x4143d053, 0xc0d7ad96, 0xc0ddd99d, 0x3f41bd58, 0xc0719a32, 0xc02b889f, 0x3f729720 },
+            .f_mean = &.{ 0xbce9e801, 0x3c47a8c6, 0x3cc4329c, 0x3b900a86, 0x3bb5948c, 0x3db6f339, 0xbd49826a, 0xbd4f46a5, 0x3bb50320, 0xbce1bb0b, 0xbca043da, 0x3be2a75b },
+        },
+        .{
+            .name = "row_600",
+            .shape = &.{ 3, 600 },
+            .out_shape = &.{3},
+            .axis = 1,
+            .seed = 0x9ED019,
+            .route_bf16 = .mlx_row_bf16,
+            .route_f32 = .mlx_row_f32,
+            .bf_sum = &.{ 0x4061, 0xbffb, 0xc03a },
+            .bf_mean = &.{ 0x3bc0, 0xbb56, 0xbb9e },
+            .f_sum = &.{ 0x405f4005, 0xbff84d7e, 0xc037d424 },
+            .f_mean = &.{ 0x3bbe81b9, 0xbb53e28e, 0xbb9cddfd },
+        },
+        .{
+            .name = "row_1200",
+            .shape = &.{ 2, 1200 },
+            .out_shape = &.{2},
+            .axis = 1,
+            .seed = 0x9ED01A,
+            .route_bf16 = .mlx_row_bf16,
+            .route_f32 = .mlx_row_f32,
+            .bf_sum = &.{ 0x3f02, 0x40c2 },
+            .bf_mean = &.{ 0x39dd, 0x3ba5 },
+            .f_sum = &.{ 0x3f01d8b0, 0x40bffc50 },
+            .f_mean = &.{ 0x39dd9ac6, 0x3ba3d3e5 },
+        },
+        // 1D all_reduce (ndim == 1): exercises all_reduce tg_x sizing across R <= 64 and R > 64.
+        .{
+            .name = "all_19",
+            .shape = &.{19},
+            .out_shape = &.{1},
+            .axis = 0,
+            .seed = 0x9ED01B,
+            .route_bf16 = .mlx_row_bf16,
+            .route_f32 = .mlx_row_f32,
+            .bf_sum = &.{0x3e90},
+            .bf_mean = &.{0x3c73},
+            .f_sum = &.{0x3e90b144},
+            .f_mean = &.{0x3c73b14a},
+        },
+        .{
+            .name = "all_137",
+            .shape = &.{137},
+            .out_shape = &.{1},
+            .axis = 0,
+            .seed = 0x9ED01C,
+            .route_bf16 = .mlx_row_bf16,
+            .route_f32 = .mlx_row_f32,
+            .bf_sum = &.{0xc0ea},
+            .bf_mean = &.{0xbd5a},
+            .f_sum = &.{0xc0e95f0e},
+            .f_mean = &.{0xbd5a0a54},
+        },
+        .{
+            .name = "all_5000",
+            .shape = &.{5000},
+            .out_shape = &.{1},
+            .axis = 0,
+            .seed = 0x9ED01E,
+            .route_bf16 = .mlx_row_bf16,
+            .route_f32 = .mlx_row_f32,
+            .bf_sum = &.{0x4201},
+            .bf_mean = &.{0x3bd4},
+            .f_sum = &.{0x42014f14},
+            .f_mean = &.{0x3bd3dc15},
+        },
+    };
+
+    for (specs) |sp| {
+        var total: usize = 1;
+        for (sp.shape) |dim| total *= @intCast(dim);
+        const f_in = try std.testing.allocator.alloc(f32, total);
+        defer std.testing.allocator.free(f_in);
+        const bf_in = try std.testing.allocator.alloc(u16, total);
+        defer std.testing.allocator.free(bf_in);
+        for (0..total) |i| {
+            const v = mlx1209NdF32(sp.seed, i);
+            f_in[i] = v;
+            bf_in[i] = qs.f32ToBf16(v);
+        }
+
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1209_0000 ^ sp.seed });
+        defer case.deinit();
+        var need_unit = false;
+        for (sp.shape) |dim| {
+            if (dim == 1) need_unit = true;
+        }
+        for (sp.out_shape) |dim| {
+            if (dim == 1) need_unit = true;
+        }
+        if (need_unit) {
+            _ = try case.dimsAllow(.{ .U = @as(i32, 1) }, .{ .one = &.{.U} });
+        }
+
+        const src_bf = try case.input("src_bf", .bfloat16, sp.shape, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, sp.route_bf16),
+            .set = .{ .literal_u16 = bf_in },
+        });
+        const src_f = try case.input("src_f", .float32, sp.shape, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, sp.route_f32),
+            .set = .{ .literal_f32 = f_in },
+        });
+        const dst_bf_sum = try case.output("dst_bf_sum", .bfloat16, sp.out_shape, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, sp.route_bf16),
+        });
+        const dst_bf_mean = try case.output("dst_bf_mean", .bfloat16, sp.out_shape, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, sp.route_bf16),
+        });
+        const dst_f_sum = try case.output("dst_f_sum", .float32, sp.out_shape, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, sp.route_f32),
+        });
+        const dst_f_mean = try case.output("dst_f_mean", .float32, sp.out_shape, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, sp.route_f32),
+        });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_sum.tensor, sp.axis, .sum);
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_mean.tensor, sp.axis, .mean);
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_sum.tensor, sp.axis, .sum);
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_mean.tensor, sp.axis, .mean);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try dst_bf_sum.expectEqual(u16, sp.bf_sum);
+        try dst_bf_mean.expectEqual(u16, sp.bf_mean);
+        try dst_f_sum.expectEqual(u32, sp.f_sum);
+        try dst_f_mean.expectEqual(u32, sp.f_mean);
+        try case.finish();
+    }
+
+    // R == 1 identity copy must preserve -0.0 bit-for-bit (matching Stock MLX Reduce::eval_gpu).
+    {
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1209_0099 });
+        defer case.deinit();
+        _ = try case.dimsAllow(.{ .O = @as(i32, 2), .R = @as(i32, 1), .I = @as(i32, 3) }, .{ .one = &.{.R} });
+        const bf_neg0 = [_]u16{ 0x8000, 0x0000, 0xbf80, 0x8000, 0x3f80, 0x8000 };
+        const f_neg0 = [_]f32{ -0.0, 0.0, -1.0, -0.0, 1.0, -0.0 };
+        const f_neg0_u32 = [_]u32{ 0x80000000, 0x00000000, 0xbf800000, 0x80000000, 0x3f800000, 0x80000000 };
+
+        const src_bf = try case.input("src_bf_r1", .bfloat16, &.{ 2, 1, 3 }, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .mlx_small_bf16),
+            .set = .{ .literal_u16 = &bf_neg0 },
+        });
+        const src_f = try case.input("src_f_r1", .float32, &.{ 2, 1, 3 }, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .src, .mlx_small_f32),
+            .set = .{ .literal_f32 = &f_neg0 },
+        });
+        const dst_bf_sum = try case.output("dst_bf_r1_sum", .bfloat16, &.{ 2, 3 }, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_small_bf16),
+        });
+        const dst_f_mean = try case.output("dst_f_r1_mean", .float32, &.{ 2, 3 }, .{
+            .layout = LS.fromContract(qs.ops.reduce_axis_contract, .dst, .mlx_small_f32),
+        });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_bf.tensor, dst_bf_sum.tensor, 1, .sum);
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, src_f.tensor, dst_f_mean.tensor, 1, .mean);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try dst_bf_sum.expectEqual(u16, &bf_neg0);
+        try dst_f_mean.expectEqual(u32, &f_neg0_u32);
+        try case.finish();
+    }
+}
