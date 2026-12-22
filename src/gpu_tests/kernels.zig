@@ -409,11 +409,11 @@ test "gpu: MathMode.mlx_safe compiles with MTLMathModeSafe + FMA contraction ON 
     try std.testing.expectEqual(qs.types.MathMode.precise, pso_prec.math_mode);
     try std.testing.expect(pso_safe.raw != pso_prec.raw);
 
-    var bin = try qs.Buffer.alloc(ctx.dev, 5 * @sizeOf(f32));
+    var bin = try ctx.allocBuffer(5 * @sizeOf(f32));
     defer bin.deinit();
-    var bout_safe = try qs.Buffer.alloc(ctx.dev, 2 * @sizeOf(f32));
+    var bout_safe = try ctx.allocBuffer(2 * @sizeOf(f32));
     defer bout_safe.deinit();
-    var bout_prec = try qs.Buffer.alloc(ctx.dev, 2 * @sizeOf(f32));
+    var bout_prec = try ctx.allocBuffer(2 * @sizeOf(f32));
     defer bout_prec.deinit();
 
     // a = 1 + 2^-23, b = 1 + 2^-23, c = -(1 + 2^-22):
@@ -490,11 +490,11 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         };
         for (cases) |tc| {
             const n_groups = (tc.n + tc.gs - 1) / tc.gs;
-            var b_raw = try qs.Buffer.alloc(ctx.dev, tc.n);
+            var b_raw = try ctx.allocBuffer(tc.n);
             defer b_raw.deinit();
-            var b_sc = try qs.Buffer.alloc(ctx.dev, n_groups * 4);
+            var b_sc = try ctx.allocBuffer(n_groups * 4);
             defer b_sc.deinit();
-            var b_out = try qs.Buffer.alloc(ctx.dev, tc.n * 2);
+            var b_out = try ctx.allocBuffer(tc.n * 2);
             defer b_out.deinit();
 
             const raw_h = b_raw.sliceAs(u8, tc.n).?;
@@ -554,9 +554,9 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         const plan = try qf.decode_cpu.WeightPlan.init(.{ .blocks = gc.fmt }, cols, packed_bytes);
         try std.testing.expectEqual(rows, plan.rows);
 
-        var b_in = try qs.Buffer.alloc(ctx.dev, total_bytes);
+        var b_in = try ctx.allocBuffer(total_bytes);
         defer b_in.deinit();
-        var b_out = try qs.Buffer.alloc(ctx.dev, n_served * 2);
+        var b_out = try ctx.allocBuffer(n_served * 2);
         defer b_out.deinit();
         @memcpy(b_in.sliceAs(u8, total_bytes).?, packed_bytes);
 
@@ -612,9 +612,9 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         var ref_sb: [256]u16 = undefined;
         try plan.bf16(0, &ref_sb, scratch[0..256]);
 
-        var b_in = try qs.Buffer.alloc(ctx.dev, sb.len);
+        var b_in = try ctx.allocBuffer(sb.len);
         defer b_in.deinit();
-        var b_out = try qs.Buffer.alloc(ctx.dev, 256 * 2);
+        var b_out = try ctx.allocBuffer(256 * 2);
         defer b_out.deinit();
         @memcpy(b_in.sliceAs(u8, sb.len).?, &sb);
 
@@ -741,9 +741,9 @@ test "gpu: quickgroup-formats Metal bit-exact parity on served shapes against qu
         defer allocator.free(ref_bytes);
         _ = try qf.codecs.row_codec.quantizeRow(.q8_1_f32, q_src, ref_bytes);
 
-        var b_in = try qs.Buffer.alloc(ctx.dev, total_elems * @sizeOf(f32));
+        var b_in = try ctx.allocBuffer(total_elems * @sizeOf(f32));
         defer b_in.deinit();
-        var b_out = try qs.Buffer.alloc(ctx.dev, out_bytes);
+        var b_out = try ctx.allocBuffer(out_bytes);
         defer b_out.deinit();
         @memcpy(b_in.sliceAs(f32, total_elems).?, q_src);
         @memset(b_out.sliceAs(u8, out_bytes).?, 0xAA);

@@ -4,6 +4,7 @@
 //! completion-thread hook (#295).
 const std = @import("std");
 const device = @import("device.zig");
+const hold_mod = @import("lifecycle/hold.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const CommandBuffer = @import("encoder.zig").CommandBuffer;
 const ops = @import("ops.zig");
@@ -32,9 +33,9 @@ test "CUDA fusedGateUp SwiGLU and GeGLU across rows and tails" {
                 input[offset + width + col] = scalar.f32ToBf16(@as(f32, @floatFromInt((row + col) % 9)) * 0.375 - 1.25);
             }
         }
-        var xb = try Buffer.alloc(dev, 2 * input.len);
+        var xb = try Buffer.allocWithHoldContext(dev, 2 * input.len, hold_mod.fallbackContext());
         defer xb.deinit();
-        var yb = try Buffer.alloc(dev, 2 * output.len);
+        var yb = try Buffer.allocWithHoldContext(dev, 2 * output.len, hold_mod.fallbackContext());
         defer yb.deinit();
         try xb.copyFromHost(stream, 0, std.mem.sliceAsBytes(input));
         const x = try xb.asTensor(&.{ 2, 2, @intCast(2 * width) }, .bfloat16);
@@ -74,7 +75,7 @@ test "CUDA fusedGateUp rejects incompatible shapes, layouts and dtypes" {
     defer stream.deinit();
     var cache = device.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
-    var buf = try Buffer.alloc(dev, 32);
+    var buf = try Buffer.allocWithHoldContext(dev, 32, hold_mod.fallbackContext());
     defer buf.deinit();
     const x = try buf.asTensor(&.{ 2, 4 }, .bfloat16);
     const y = try buf.asTensor(&.{ 2, 2 }, .bfloat16);
@@ -120,11 +121,11 @@ test "high-level CUDA RMSNorm weighted and unweighted tails" {
             w[i] = @as(f32, @floatFromInt(i % 5)) * 0.25;
             sum += x[i] * x[i];
         }
-        var xb = try Buffer.alloc(dev, 8 * h);
+        var xb = try Buffer.allocWithHoldContext(dev, 8 * h, hold_mod.fallbackContext());
         defer xb.deinit();
-        var wb = try Buffer.alloc(dev, 4 * h);
+        var wb = try Buffer.allocWithHoldContext(dev, 4 * h, hold_mod.fallbackContext());
         defer wb.deinit();
-        var ob = try Buffer.alloc(dev, 8 * h);
+        var ob = try Buffer.allocWithHoldContext(dev, 8 * h, hold_mod.fallbackContext());
         defer ob.deinit();
         try xb.copyFromHost(stream, 0, std.mem.sliceAsBytes(x));
         try wb.copyFromHost(stream, 0, std.mem.sliceAsBytes(w));
@@ -174,11 +175,11 @@ test "high-level CUDA BF16 RMSNorm weighted and unweighted recipe boundaries" {
             };
             v.* = types.f32ToBf16((@as(f32, @floatFromInt(i % 19)) - 9.5) * scale);
         }
-        var xb = try Buffer.alloc(dev, x.len * 2);
+        var xb = try Buffer.allocWithHoldContext(dev, x.len * 2, hold_mod.fallbackContext());
         defer xb.deinit();
-        var wb = try Buffer.alloc(dev, w.len * 2);
+        var wb = try Buffer.allocWithHoldContext(dev, w.len * 2, hold_mod.fallbackContext());
         defer wb.deinit();
-        var ob = try Buffer.alloc(dev, y.len * 2);
+        var ob = try Buffer.allocWithHoldContext(dev, y.len * 2, hold_mod.fallbackContext());
         defer ob.deinit();
         try xb.copyFromHost(stream, 0, std.mem.sliceAsBytes(x));
         try wb.copyFromHost(stream, 0, std.mem.sliceAsBytes(w));
@@ -226,7 +227,7 @@ test "CUDA BF16 RMSNorm rejects invalid weight and inline bindings before encodi
     defer stream.deinit();
     var cache = device.PipelineCache.init(std.testing.allocator);
     defer cache.deinit();
-    var b = try Buffer.alloc(dev, 16);
+    var b = try Buffer.allocWithHoldContext(dev, 16, hold_mod.fallbackContext());
     defer b.deinit();
     const x = try b.asTensor(&.{ 2, 4 }, .bfloat16);
     var cmd = try CommandBuffer.begin(stream, false);

@@ -1741,9 +1741,9 @@ test "gpu: quickgroup-llm Slice 4 single-owner parity (rmsNormResidual, pagedGqa
         const xout_mis = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
         const norm_mis = try arena.allocTensor(&.{ @intCast(M), @intCast(H) }, .bfloat16);
 
-        var bx_pad = try qs.Buffer.alloc(ctx.dev, (M * H + 8) * 2);
+        var bx_pad = try ctx.allocBuffer((M * H + 8) * 2);
         defer bx_pad.deinit();
-        var br_pad = try qs.Buffer.alloc(ctx.dev, (M * H + 8) * 2);
+        var br_pad = try ctx.allocBuffer((M * H + 8) * 2);
         defer br_pad.deinit();
 
         const x_al_s = x_al.hostSlice(u16).?;
@@ -2165,7 +2165,7 @@ test "gpu: llm Layer 1 explicit fusion and Layer 2 step-recording auto-fusion bi
 test "gpu: #1123 qs_llm_rope_paged_kv_bf16 exact 0-ULP parity vs f64 llm_ref" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try qs.Arena.init(ctx.dev, 8 * 1024 * 1024);
+    var arena = try ctx.createArena(8 * 1024 * 1024);
     defer arena.deinit();
     var rng: u64 = 0x1123_5566;
 
@@ -2283,7 +2283,7 @@ test "gpu: #1123 qs_rope_math.h bf16 sin/cos exact 0-ULP across all 65,536 patte
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
-    var arena = try qs.Arena.init(ctx.dev, 4 * 1024 * 1024);
+    var arena = try ctx.createArena(4 * 1024 * 1024);
     defer arena.deinit();
 
     const N: usize = 65536;

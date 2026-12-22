@@ -6,12 +6,13 @@
 
 const std = @import("std");
 const types = @import("../types.zig");
-const device = @import("../device.zig");
 const buffer = @import("../buffer.zig");
+const root = @import("../root.zig");
 const Error = types.Error;
 const DType = types.DType;
 const Tensor = types.Tensor;
 const Buffer = buffer.Buffer;
+const Context = root.Context;
 
 pub const KvPoolConfig = struct {
     num_layers: u32,
@@ -31,13 +32,10 @@ pub const KvPool = struct {
     in_use: []bool,
     free_top: usize,
 
-    /// Pre-allocate paged K/V buffers covered by a single `Device.ledger()` admission.
-    /// Intentionally uses `Buffer.allocCovered`, which binds the process-wide fallback
-    /// `HoldContext` so charged KV buffers never wire into a `HoldContext` residency set
-    /// (`#1056` D2, preventing double-charging between `reserved` and `wired`). Because the
-    /// backing buffers have no per-`Context` `HoldContext`, recovery after a backend emitting
-    /// `CMD_STATUS_NOT_TERMINAL` requires a process restart (Metal only emits terminal statuses).
-    pub fn init(allocator: std.mem.Allocator, dev: device.Device, cfg: KvPoolConfig) Error!KvPool {
+    /// Pre-allocate paged K/V buffers covered by a single `ctx.dev.ledger()` admission and bound
+    /// to `ctx.holdContext()` with `ResidencyPolicy.never` (`#1121` P2): prevents double-charging
+    /// between `reserved` and `wired` by construction while keeping D4 fault recovery scoped to `ctx`.
+    pub fn init(allocator: std.mem.Allocator, ctx: *Context, cfg: KvPoolConfig) Error!KvPool {
         if (cfg.num_layers == 0 or cfg.num_pages == 0 or cfg.page_size == 0 or cfg.num_kv_heads == 0 or cfg.head_dim == 0) {
             return Error.InvalidShape;
         }
@@ -54,12 +52,12 @@ pub const KvPool = struct {
         const elems_per_layer = std.math.mul(usize, @intCast(total_slots_u64), std.math.mul(usize, cfg.num_kv_heads, cfg.head_dim) catch return Error.InvalidShape) catch return Error.InvalidShape;
         const bytes_per_layer = std.math.mul(usize, elems_per_layer, cfg.dtype.byteSize()) catch return Error.InvalidShape;
 
-        const host_page = try dev.pageSize();
+        const host_page = try ctx.dev.pageSize();
         const covered_per_buf = types.alignUpChecked(bytes_per_layer, host_page) orelse return Error.InvalidShape;
         const total_bufs = std.math.mul(u64, cfg.num_layers, 2) catch return Error.InvalidShape;
         const total_covered = std.math.mul(u64, total_bufs, @as(u64, covered_per_buf)) catch return Error.InvalidShape;
 
-        const led = try dev.ledger();
+        const led = try ctx.dev.ledger();
         var lease = try led.lease(total_covered, .device);
         errdefer lease.release();
 
@@ -74,8 +72,8 @@ pub const KvPool = struct {
             v_bufs[i].deinit();
         };
         for (0..cfg.num_layers) |i| {
-            k_bufs[i] = try Buffer.allocCovered(dev, bytes_per_layer, &lease);
-            v_bufs[i] = Buffer.allocCovered(dev, bytes_per_layer, &lease) catch |err| {
+            k_bufs[i] = try ctx.allocBufferWithPolicy(bytes_per_layer, .never, &lease);
+            v_bufs[i] = ctx.allocBufferWithPolicy(bytes_per_layer, .never, &lease) catch |err| {
                 k_bufs[i].deinit();
                 return err;
             };

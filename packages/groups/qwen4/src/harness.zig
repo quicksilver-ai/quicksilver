@@ -630,42 +630,42 @@ pub const makeI32Slice = test_operands.makeI32Slice;
 pub const makeF32Slice = test_operands.makeF32Slice;
 pub const makeU32Slice = test_operands.makeU32Slice;
 
-pub fn makeF32Scalar(dev: qs.Device, val: f32) !OwnedTensor {
-    return makeF32Slice(dev, &.{1}, &.{val});
+pub fn makeF32Scalar(ctx: *qs.Context, val: f32) !OwnedTensor {
+    return makeF32Slice(ctx, &.{1}, &.{val});
 }
 
-pub fn makeF32Scalar0D(dev: qs.Device, val: f32) !OwnedTensor {
-    var ot = try allocOut(dev, &.{}, .float32);
+pub fn makeF32Scalar0D(ctx: *qs.Context, val: f32) !OwnedTensor {
+    var ot = try allocOut(ctx, &.{}, .float32);
     ot.tensor.hostSlice(f32).?[0] = val;
     return ot;
 }
 
-pub fn makeI32Scalar(dev: qs.Device, val: i32) !OwnedTensor {
-    return makeI32Slice(dev, &.{1}, &.{val});
+pub fn makeI32Scalar(ctx: *qs.Context, val: i32) !OwnedTensor {
+    return makeI32Slice(ctx, &.{1}, &.{val});
 }
 
-pub fn makeI32Scalar0D(dev: qs.Device, val: i32) !OwnedTensor {
-    var ot = try allocOut(dev, &.{}, .int32);
+pub fn makeI32Scalar0D(ctx: *qs.Context, val: i32) !OwnedTensor {
+    var ot = try allocOut(ctx, &.{}, .int32);
     ot.tensor.hostSlice(i32).?[0] = val;
     return ot;
 }
 
-pub fn makeBoolMask(dev: qs.Device, len: i32, seed: u64) !OwnedTensor {
-    var ot = try allocOut(dev, &.{len}, .bool_);
+pub fn makeBoolMask(ctx: *qs.Context, len: i32, seed: u64) !OwnedTensor {
+    var ot = try allocOut(ctx, &.{len}, .bool_);
     var rng = Rng.init(seed);
     const dst = ot.tensor.hostSlice(u8).?;
     for (dst) |*v| v.* = if ((rng.nextU64() % 20) == 0) 1 else 0;
     return ot;
 }
 
-pub fn makeBoolZeros(dev: qs.Device, len: i32) !OwnedTensor {
-    return allocZeroOut(dev, &.{len}, .bool_);
+pub fn makeBoolZeros(ctx: *qs.Context, len: i32) !OwnedTensor {
+    return allocZeroOut(ctx, &.{len}, .bool_);
 }
 
 /// Unique-per-row expert indices `[m_rows * topk]` u32 (matching real router top-k output).
-pub fn makeUniqueTopkIndsU32(dev: qs.Device, m_rows: i32, topk: i32, num_experts: u32, seed: u64) !OwnedTensor {
+pub fn makeUniqueTopkIndsU32(ctx: *qs.Context, m_rows: i32, topk: i32, num_experts: u32, seed: u64) !OwnedTensor {
     const total: i32 = m_rows * topk;
-    var ot = try allocOut(dev, &.{total}, .uint32);
+    var ot = try allocOut(ctx, &.{total}, .uint32);
     const dst = ot.tensor.hostSlice(u32).?;
     var rng = Rng.init(seed);
     var r: usize = 0;

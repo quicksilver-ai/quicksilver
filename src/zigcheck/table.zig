@@ -8804,7 +8804,6 @@ pub const rows = [_]Row{
         .scope = &.{ "src/", "packages/" },
         .owners = &.{
             .{ .path = "src/buffer.zig", .decl = "Buffer.allocDomainWithHoldContext" },
-            .{ .path = "src/buffer.zig", .decl = "Buffer.allocCovered" },
             .{ .path = "src/backend/backend.zig" },
             .{ .path = "src/backend/metal.zig" },
             .{ .path = "src/backend/cuda.zig" },
@@ -9360,6 +9359,76 @@ pub const rows = [_]Row{
                 .names = &.{
                     .{ .exact = "license_policy" },
                 },
+            },
+        },
+    },
+    .{
+        // Retired Phase 2 GPU memory names (#1121 P2): `Buffer.allocCovered` replaced by
+        // `Context.allocBufferWithPolicy`, `AlignedWeightArena` auto-commits & drops
+        // `takeResidencyDirty`/`evictFromResidency`, `makeResident`/`makeAllShardsResident`
+        // renamed to `wire`/`wireAll`, `wrapExternalResident` replaced by `wrapAndWire`.
+        .id = "MEM-P2",
+        .added_by = "gpu-memory-class-1121-p2",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "allocCovered" },
+                    .{ .exact = "takeResidencyDirty" },
+                    .{ .exact = "evictFromResidency" },
+                    .{ .exact = "makeResident" },
+                    .{ .exact = "makeAllShardsResident" },
+                    .{ .exact = "wrapExternalResident" },
+                },
+            },
+        },
+    },
+    .{
+        // Phase 2 `fallbackContext` ban (#1121 P2): only the `builtin.is_test`-gated definition
+        // in `src/lifecycle/hold.zig` may name `fallbackContext` outside test blocks.
+        .id = "MEM-P2a",
+        .added_by = "gpu-memory-class-1121-p2",
+        .scope = &.{ "src/", "packages/" },
+        .owners = &.{
+            .{ .path = "src/lifecycle/hold.zig", .decl = "fallbackContext" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "fallbackContext" },
+                },
+            },
+        },
+    },
+    .{
+        // Phase 2 bare fallback-binding constructor ban (#1121 P2): forbids re-declaring
+        // `Buffer.alloc`, `Buffer.allocDomain`, `WrapCache.init`, `WrapCache.initWithVTable`,
+        // `Arena.init`, `AlignedWeightArena.init`, and `DoubleBufferedScheduler.init`.
+        .id = "MEM-P2b",
+        .added_by = "gpu-memory-class-1121-p2",
+        .scope = &.{
+            "src/buffer.zig",
+            "src/arena.zig",
+            "src/weights.zig",
+            "src/ext/scheduler.zig",
+        },
+        .owners = &.{},
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "alloc" },
+                    .{ .exact = "allocDomain" },
+                    .{ .exact = "init" },
+                    .{ .exact = "initWithVTable" },
+                },
+                .fn_decls_only = true,
             },
         },
     },
