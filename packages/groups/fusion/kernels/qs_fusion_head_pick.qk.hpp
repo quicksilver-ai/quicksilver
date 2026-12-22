@@ -159,10 +159,14 @@ QS_KERNEL qs_fusion_head_pick_toph_f32(
 //    Draft-head-only approximation: 64 lanes each scan their strided slice
 //    `idx = tid, tid + 64, ... < n_chunks`, keep their exact local top-4 under
 //    `qs_head_pick_beats`, and store 4 coalesced candidate row IDs at
-//    `hot_rows[b * 256 + slot * 64 + tid]` (`slot = 0..3`; unfilled slots when
-//    `n_chunks < 256` write `0u`). Zero shared memory, zero barriers.
+//    `hot_rows[b * 256 + slot * 64 + tid]` (`slot = 0..3`). Zero shared memory,
+//    zero barriers.
 //
 //    Contract: `n_chunks >= 1`, `tg_x = 64`, `grid_x = B`.
+//    Padding note: when `n_chunks < 256`, unfilled output slots write row ID
+//    `0u`, which is indistinguishable from a valid row 0; this kernel is
+//    draft-only, and callers that need exact unpadded counts should either
+//    dispatch with `n_chunks >= 256` or use `qs_fusion_head_pick_toph_f32`.
 // ---------------------------------------------------------------------------
 
 QS_KERNEL qs_fusion_head_pick_top4x64_f32(

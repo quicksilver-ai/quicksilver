@@ -657,15 +657,25 @@ test "quickgroup-fusion: moeDedup ascending batch invariance, 0xffffffff id, nib
     try std.testing.expectEqual(ucnt, ucnt_rev);
     try std.testing.expectEqualSlices(u32, uids[0..ucnt], uids_rev[0..ucnt_rev]);
 
-    // Planted-wrong mutant (unsorted first-seen order): first element is 200 != 0 -> MUST disagree.
-    try std.testing.expect(topk[0] != uids[0]);
-
-    // B=8, K=8 full 64-pair case.
+    // B=8, K=8 full 64-pair case (>32 unique IDs with cross-token overlap across tokens 0..7).
     var full64: [64]u32 = undefined;
-    for (0..64) |i| full64[i] = @intCast(63 - i);
+    for (0..8) |t| {
+        full64[t * 8 + 0] = 500;
+        full64[t * 8 + 1] = @intCast(510 + (t & 3));
+        for (0..6) |s| full64[t * 8 + 2 + s] = @intCast(100 + (7 - t) * 10 + (5 - s));
+    }
     try moeDedup(&full64, &uids, &umask, &uslots, &ucnt, 8, 8, 64);
-    try std.testing.expectEqual(@as(u32, 64), ucnt);
-    for (0..64) |j| try std.testing.expectEqual(@as(u32, @intCast(j)), uids[j]);
+    try std.testing.expectEqual(@as(u32, 53), ucnt);
+    for (1..ucnt) |j| try std.testing.expect(uids[j - 1] < uids[j]);
+
+    // Real mutant check: truncating token mask to `1u << (tok & 3u)` corrupts mask bits 4..7.
+    const idx_500 = std.mem.indexOfScalar(u32, uids[0..ucnt], 500).?;
+    try std.testing.expectEqual(@as(u32, 0xff), umask[idx_500]);
+    var mutant_mask: u32 = 0;
+    for (0..full64.len) |i| {
+        if (full64[i] == 500) mutant_mask |= @as(u32, 1) << @intCast((i / 8) & 3);
+    }
+    try std.testing.expect(mutant_mask != umask[idx_500]);
 
     // Error paths.
     try std.testing.expectError(error.InvalidShape, moeDedup(&topk, &uids, &umask, &uslots, &ucnt, 0, 4, 64));

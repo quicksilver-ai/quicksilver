@@ -75,7 +75,6 @@ QS_KERNEL qs_fusion_pf_gemm_moe_group_u32(
     const qs_u32 n_words = (p.C + 31u) >> 5u;
 
     QS_SHARED(qs_u32, s_ids, 4096);
-    QS_SHARED(qs_u32, s_cnt, 256);
     QS_SHARED(qs_u32, s_scan_a, 256);
     QS_SHARED(qs_u32, s_scan_b, 256);
 
@@ -100,7 +99,6 @@ QS_KERNEL qs_fusion_pf_gemm_moe_group_u32(
         }
     }
 
-    s_cnt[tid] = cnt;
     s_scan_a[tid] = cnt;
     QS_BARRIER_TG();
 
