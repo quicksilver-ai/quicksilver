@@ -41,6 +41,10 @@ pub const Arena = struct {
     offset: usize = 0,
     high_water: usize = 0,
 
+    /// Context-free convenience constructor: attaches the arena backing buffer and `ArenaCore` hold
+    /// to the process-wide fallback `HoldContext`, whose fault state after `CMD_STATUS_NOT_TERMINAL`
+    /// requires a process restart to clear. Prefer `Context.createArena` or `initWithHoldContext`
+    /// whenever a `Context` is in scope.
     pub fn init(dev: device.Device, capacity_bytes: usize) Error!Arena {
         return initWithHoldContext(dev, capacity_bytes, hold_mod.fallbackContext());
     }
