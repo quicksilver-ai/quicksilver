@@ -31,36 +31,11 @@ pub const MAX_INLINE_BYTES: usize = qs.types.MAX_INLINE_BYTES;
 pub const TransformKind = qf.manifest.TransformKind;
 pub const QuantFormat = qf.QuantFormat;
 
-/// First-class kernel group tag owning per-group D4 compile policy (`groupMathMode`).
-/// Zero-default: every graph matrix entry must name its group explicitly.
-pub const KernelGroup = enum {
-    smoke,
-    qwen4,
-    nax_bf16,
-    nax_int8,
-};
-
-/// Single table mapping each `KernelGroup` to its D4 bespoke reference `MathMode` override:
-///   - `.qwen4` -> `.mlx_safe` (matches Stock MLX `MTLMathModeSafe` + FP contraction ON).
-///   - `.smoke`, `.nax_bf16`, `.nax_int8` -> `null` (follows global `MathOrder` mapping).
-pub fn groupMathMode(group: KernelGroup) ?MathMode {
-    return switch (group) {
-        .qwen4 => .mlx_safe,
-        .smoke, .nax_bf16, .nax_int8 => null,
-    };
-}
-
-/// Single owner of fusion compile `MathMode` for a graph matrix entry:
-///   - Per-group D4 bespoke reference mode (`groupMathMode(group)`) applies when non-null.
-///   - Otherwise maps global `MathOrder` (`.fast_lossless` -> `.fast` until D5/MM-2; `.mlx` -> `.precise`).
-/// MM-1 moves this body into `math_mode.zig`, keeping `group` as its input.
-pub fn pipelineMathMode(order: MathOrder, group: KernelGroup) MathMode {
-    if (groupMathMode(group)) |gm| return gm;
-    return switch (order) {
-        .fast_lossless => .fast,
-        .mlx => .precise,
-    };
-}
+// Single-owner math-mode policy re-exports from `src/backend/math_mode.zig` (#520 MM-1).
+pub const KernelGroup = qs.math_mode.KernelGroup;
+pub const fromOrder = qs.math_mode.fromOrder;
+pub const groupMathMode = qs.math_mode.groupMathMode;
+pub const pipelineMathMode = qs.math_mode.pipelineMathMode;
 
 pub fn mathOrderFromInt(v: u8) ParseError!MathOrder {
     return std.enums.fromInt(MathOrder, v) orelse ParseError.UnknownEnumValue;

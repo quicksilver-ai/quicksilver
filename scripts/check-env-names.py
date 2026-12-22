@@ -54,7 +54,6 @@ NON_TABLE_EXACT = {
     # so mistyped env vars such as QS_MATH_ORDER still fail closed).
     "QS_MATH_FAST",
     "QS_MATH_PRECISE",
-    "QS_MATH_RELAXED",
     "QS_MATH_MLX_SAFE",
     # Standalone installer & release-qpk.yml packaging variables
     "QPK_ARCHIVE",

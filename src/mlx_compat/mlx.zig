@@ -4015,7 +4015,7 @@ fn elemBundle(fn_name_z: [:0]const u8) ext.Error!ext.KernelBundle {
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
-        .math_mode = root.metal_mode.toRuntime(u.modes[0]),
+        .math_mode = u.modes[0],
     };
 }
 

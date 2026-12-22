@@ -801,27 +801,35 @@ comptime {
             @compileError("nax_int8 graph k_quantum drifted from tile FG");
         }
     }
-    // Every KernelGroup.nax_int8 graph registered in DEVICE_SMOKE_GRAPHS (all 22) must be covered.
+    // Every graph in `nax_int8/graphs.zig` carries `KernelGroup.nax_int8` (#520 MM-1), and every
+    // composable `nax_int8_*` entry (all 26) must be covered in `SUPPORTED_COMPOSITIONS`.
     var nax_int8_smoke_count: usize = 0;
     for (graphs.DEVICE_SMOKE_GRAPHS) |smoke_entry| {
-        if (smoke_entry.group == .nax_int8) {
-            nax_int8_smoke_count += 1;
-            const entry_id = smoke_entry.graph.single.matmul.id;
-            const want_sym = "qs_fus__" ++ entry_id;
-            var found = false;
-            for (SUPPORTED_COMPOSITIONS) |sel| {
-                if (std.mem.eql(u8, sel.kernel_symbol, want_sym)) {
-                    found = true;
-                    break;
+        if (smoke_entry.group != .nax_int8) {
+            @compileError("every graph in nax_int8/graphs.zig must carry KernelGroup.nax_int8");
+        }
+        switch (smoke_entry.graph) {
+            .single => |root_node| {
+                const entry_id = root_node.matmul.id;
+                if (!std.mem.startsWith(u8, entry_id, "nax_int8_")) continue;
+                nax_int8_smoke_count += 1;
+                const want_sym = "qs_fus__" ++ entry_id;
+                var found = false;
+                for (SUPPORTED_COMPOSITIONS) |sel| {
+                    if (std.mem.eql(u8, sel.kernel_symbol, want_sym)) {
+                        found = true;
+                        break;
+                    }
                 }
-            }
-            if (!found) {
-                @compileError("missing KernelGroup.nax_int8 graph in SUPPORTED_COMPOSITIONS: " ++ entry_id);
-            }
+                if (!found) {
+                    @compileError("missing composable nax_int8 graph in SUPPORTED_COMPOSITIONS: " ++ entry_id);
+                }
+            },
+            else => {},
         }
     }
     if (nax_int8_smoke_count != 26) {
-        @compileError("expected 26 KernelGroup.nax_int8 graphs in DEVICE_SMOKE_GRAPHS");
+        @compileError("expected 26 composable nax_int8_* graphs in DEVICE_SMOKE_GRAPHS");
     }
     // Verify HostParamsType ABI layouts for all 25 graphs.
     for (std.enums.values(GraphId)) |gid| {

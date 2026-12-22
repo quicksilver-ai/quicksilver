@@ -114,7 +114,7 @@ fn attnBundle(unit_id: qs.metal_units.UnitId, fn_name_z: [:0]const u8) qs.Kernel
     return .{
         .fn_name_z = fn_name_z,
         .msl_source = u.source,
-        .math_mode = qs.runtimeMode(unit_id),
+        .math_mode = qs.metal_units.primaryMode(unit_id),
     };
 }
 

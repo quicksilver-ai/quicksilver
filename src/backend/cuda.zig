@@ -1,6 +1,7 @@
 //! CUDA Driver + NVRTC backend for 64-bit Linux/WSL. Device children hold
 //! references to the primary context. Push/pop preserves the caller's context.
 const std = @import("std");
+const math_mode = @import("math_mode");
 const types = @import("../types.zig");
 const hal = @import("backend.zig");
 const api = @import("cuda_api.zig");
@@ -189,22 +190,7 @@ const Kernel = struct {
     }
 };
 pub fn nvrtcCompileFlags(mode: types.MathMode) Error![]const [*:0]const u8 {
-    return switch (mode) {
-        .precise => &.{
-            "--fmad=false",
-            "--prec-div=true",
-            "--prec-sqrt=true",
-            "--ftz=false",
-            "-DQS_REQUIRE_PRECISE=1",
-        },
-        // Note: NVRTC has no distinct relaxed math mode; `.relaxed` explicitly maps to `--use_fast_math` + `-DQS_FAST_MATH=1`.
-        .fast, .relaxed => &.{
-            "--use_fast_math",
-            "-DQS_FAST_MATH=1",
-        },
-        // `.mlx_safe` is Metal-only (MTLMathModeSafe + contraction ON); fail closed on CUDA.
-        .mlx_safe => error.UnsupportedOperation,
-    };
+    return (try math_mode.spec(mode, .nvrtc)).c_flags;
 }
 
 fn kernelRelease(p: H) void { release(as(Kernel,p)); }

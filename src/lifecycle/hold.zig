@@ -448,7 +448,10 @@ pub const HoldContext = struct {
     /// `createForQueue` context; `null` only on the static `fallbackContext()` (which never wires).
     ledger: ?*MemoryLedger = null,
     /// Optional test-only ledger owned by `HoldContext.create()` (destroyed in `unref`).
-    owned_test_ledger: ?MemoryLedger = null,
+    /// Tracked with a separate bool instead of `?MemoryLedger` so null checks never copy
+    /// a mutex/atomic-bearing struct by value.
+    has_owned_test_ledger: bool = false,
+    owned_test_ledger: MemoryLedger = undefined,
     /// Mutex protecting `residency_slots` and queue residency transitions
     /// (lock order: `SlabPool.mu -> HoldContext.residency_mu -> MemoryLedger.mu` (leaf) and
     /// `HoldContext.residency_mu -> HoldContext.mu` via `withOwner` wake path only).
@@ -492,9 +495,10 @@ pub const HoldContext = struct {
         }
         const hc = std.heap.c_allocator.create(HoldContext) catch return Error.OutOfMemory;
         hc.* = .{
+            .has_owned_test_ledger = true,
             .owned_test_ledger = MemoryLedger.init(std.math.maxInt(u64)),
         };
-        hc.ledger = &hc.owned_test_ledger.?;
+        hc.ledger = &hc.owned_test_ledger;
         return hc;
     }
 
@@ -522,8 +526,8 @@ pub const HoldContext = struct {
         std.debug.assert(prev > 0);
         if (prev == 1) {
             self.residency_slots.deinit(std.heap.c_allocator);
-            if (self.owned_test_ledger != null) {
-                self.owned_test_ledger.?.deinit();
+            if (self.has_owned_test_ledger) {
+                self.owned_test_ledger.deinit();
             }
             _ = std.c.pthread_mutex_destroy(&self.residency_mu);
             _ = std.c.pthread_cond_destroy(&self.cv);
