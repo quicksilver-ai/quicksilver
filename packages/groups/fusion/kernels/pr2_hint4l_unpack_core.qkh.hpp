@@ -53,6 +53,7 @@ struct Hint4lUnpackV43Core {
         const uint tid = QS_THREAD_IDX_X();
         const uint lane = tid & 31u;
         const size_t total_chunks16 = size_t(p.qs__op_total_chunks16);
+        const size_t w_off16 = size_t(p.qs__op_chunk16_offset);
         constexpr uint CHUNKS16_PER_THREAD = 32u;
 
         threadgroup ushort* lut_u16 = reinterpret_cast<threadgroup ushort*>(smem);
@@ -75,13 +76,13 @@ struct Hint4lUnpackV43Core {
 
         const size_t base16 = size_t(QS_BLOCK_IDX_X()) * (256u * CHUNKS16_PER_THREAD) + size_t(tid);
         const size_t sg_base16 = base16 - size_t(lane);
-        const bool fast_full = (sg_base16 + size_t(CHUNKS16_PER_THREAD - 1u) * 256u + 31u) < total_chunks16;
+        const bool fast_full = ((w_off16 & 15u) == 0u) && ((sg_base16 + size_t(CHUNKS16_PER_THREAD - 1u) * 256u + 31u) < total_chunks16);
 
         if (fast_full) {
             const ushort sg_half = ushort(lane >> 4);
             const uint m_sh = (lane & 15u) << 2;
-            uint2 pw_cur = W[base16];
-            const size_t m_word0 = sg_base16 >> 4;
+            uint2 pw_cur = W[w_off16 + base16];
+            const size_t m_word0 = (w_off16 + sg_base16) >> 4;
             uint2 mu_cur = (lane < 2u) ? as_type<uint2>(MS[m_word0 + lane]) : uint2(0u);
 #pragma clang loop unroll_count(4)
             for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
@@ -90,8 +91,8 @@ struct Hint4lUnpackV43Core {
                 uint2 mu_nxt = uint2(0u);
                 if (u + 1u < CHUNKS16_PER_THREAD) {
                     const size_t nxt16 = idx16 + 256u;
-                    pw_nxt = W[nxt16];
-                    const size_t m_word_nxt = (sg_base16 + size_t(u + 1u) * 256u) >> 4;
+                    pw_nxt = W[w_off16 + nxt16];
+                    const size_t m_word_nxt = (w_off16 + sg_base16 + size_t(u + 1u) * 256u) >> 4;
                     mu_nxt = (lane < 2u) ? as_type<uint2>(MS[m_word_nxt + lane]) : uint2(0u);
                 }
                 const uint2 mu_bcast = simd_shuffle(mu_cur, sg_half);
@@ -105,9 +106,10 @@ struct Hint4lUnpackV43Core {
             for (uint u = 0u; u < CHUNKS16_PER_THREAD; ++u) {
                 const size_t idx16 = base16 + size_t(u) * 256u;
                 const bool valid = (idx16 < total_chunks16);
-                const uint2 pw = valid ? W[idx16] : uint2(0u);
-                const ulong m64 = valid ? MS[idx16 >> 4] : 0ul;
-                const uint m4 = uint((m64 >> ((idx16 & 15u) << 2)) & 0xFul);
+                const size_t g_idx16 = w_off16 + idx16;
+                const uint2 pw = valid ? W[g_idx16] : uint2(0u);
+                const ulong m64 = valid ? MS[g_idx16 >> 4] : 0ul;
+                const uint m4 = uint((m64 >> ((g_idx16 & 15u) << 2)) & 0xFul);
                 const uint4 wr = qs_h4_decode_v4_pack16(lut_u16, pw, m4);
                 if (valid) Q[idx16] = wr;
             }

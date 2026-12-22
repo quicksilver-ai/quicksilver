@@ -223,6 +223,41 @@ pub fn launchDagKit02(
     try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 256, 1, 1 });
 }
 
+pub fn launchDagMoe19Offset(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    w: qs.Tensor,
+    ms: qs.Tensor,
+    out_i8: qs.Tensor,
+    row_off: u32,
+    total_rows: u32,
+    k: u32,
+) !void {
+    const g = kg_fusion.graphs;
+    const root = g.graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_moe19_unpack_hint4l_g16_v4_3_metal_fn,
+        .msl_source = fusion_gen.qwen4_moe19_unpack_hint4l_g16_v4_3_metal_msl,
+        .math_mode = fusion_gen.qwen4_moe19_unpack_hint4l_g16_v4_3_metal_math_mode,
+    });
+    const k_chunks16: u32 = k / 16;
+    const total_chunks16: u32 = total_rows * k_chunks16;
+    const chunk16_offset: u32 = row_off * k_chunks16;
+    const chunks_per_tg: u32 = 256 * 32;
+    const ntgs: u32 = (total_chunks16 + chunks_per_tg - 1) / chunks_per_tg;
+    const params: g.Qwen4Moe19UnpackHint4lG16V43Params = .{
+        .total_chunks16 = total_chunks16,
+        .chunk16_offset = chunk16_offset,
+    };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(w, fusionBufSlot(root, "w_packed"));
+    try enc.setTensorReadOnly(ms, fusionBufSlot(root, "mscales"));
+    try enc.setTensor(out_i8, fusionBufSlot(root, "q_out"));
+    try bindParamsIfRequired(root, fusion_gen.qwen4_moe19_unpack_hint4l_g16_v4_3_metal_has_params, g.Qwen4Moe19UnpackHint4lG16V43Params, enc, params);
+    try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 256, 1, 1 });
+}
+
 pub fn launchDagMoe19(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -234,23 +269,7 @@ pub fn launchDagMoe19(
     n: u32,
     k: u32,
 ) !void {
-    const g = kg_fusion.graphs;
-    const root = g.graph_qwen4_moe19_unpack_hint4l_g16_v4_3.single;
-    const pso = try cache.getOrCompileBundle(dev, .{
-        .fn_name_z = fusion_gen.qwen4_moe19_unpack_hint4l_g16_v4_3_metal_fn,
-        .msl_source = fusion_gen.qwen4_moe19_unpack_hint4l_g16_v4_3_metal_msl,
-        .math_mode = fusion_gen.qwen4_moe19_unpack_hint4l_g16_v4_3_metal_math_mode,
-    });
-    const total_chunks16: u32 = e * n * (k / 16);
-    const chunks_per_tg: u32 = 256 * 32;
-    const ntgs: u32 = (total_chunks16 + chunks_per_tg - 1) / chunks_per_tg;
-    const params: g.Qwen4Moe19UnpackHint4lG16V43Params = .{ .total_chunks16 = total_chunks16 };
-    enc.setPipeline(pso);
-    try enc.setTensorReadOnly(w, fusionBufSlot(root, "w_packed"));
-    try enc.setTensorReadOnly(ms, fusionBufSlot(root, "mscales"));
-    try enc.setTensor(out_i8, fusionBufSlot(root, "q_out"));
-    try bindParamsIfRequired(root, fusion_gen.qwen4_moe19_unpack_hint4l_g16_v4_3_metal_has_params, g.Qwen4Moe19UnpackHint4lG16V43Params, enc, params);
-    try enc.dispatchThreadgroups(.{ ntgs, 1, 1 }, .{ 256, 1, 1 });
+    try launchDagMoe19Offset(dev, cache, enc, w, ms, out_i8, 0, e * n, k);
 }
 
 pub fn launchDagHead04Q2(

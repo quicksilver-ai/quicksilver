@@ -2325,6 +2325,7 @@ pub const graph_qwen4_moe19_unpack_hint4l_g16_v4_3: tree.Graph = makePr2MapGraph
     .{ .in = VT_I8, .out = VT_I8 },
     &.{
         .{ .name = "total_chunks16", .spec = .scalar_u32, .required = true },
+        .{ .name = "chunk16_offset", .spec = .scalar_u32, .required = true },
     },
     8192,
     &node_moe19_loader,

@@ -116,7 +116,7 @@ test "gpu: nax_int8 swappable in-TGP HINT4L_G16 loader bit-exact vs 2-pass unpac
         {
             const total_chunks16: u32 = @intCast(N * (K / 16));
             const unpack_tgs: u32 = (total_chunks16 + (256 * 32 - 1)) / (256 * 32);
-            const p_unpack: @import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params = .{ .total_chunks16 = total_chunks16 };
+            const p_unpack: @import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params = .{ .total_chunks16 = total_chunks16, .chunk16_offset = 0 };
             const p_ref: g.NaxGemmI8B256fBf16Params = .{ .m_dim = @intCast(M), .n_dim = @intCast(N), .k_dim = @intCast(K) };
 
             var cb = try ctx.beginCommandBuffer(true);
@@ -680,7 +680,7 @@ test "gpu: nax_int8 swappable residual-add epilogue on HINT4L_G16 vs f64 referen
         {
             const total_chunks16: u32 = @intCast(N * (K / 16));
             const unpack_tgs: u32 = (total_chunks16 + (256 * 32 - 1)) / (256 * 32);
-            const p_unpack: @import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params = .{ .total_chunks16 = total_chunks16 };
+            const p_unpack: @import("quickgroup_fusion").graphs.Qwen4Moe19UnpackHint4lG16V43Params = .{ .total_chunks16 = total_chunks16, .chunk16_offset = 0 };
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             enc.setPipeline(pso_unpack);

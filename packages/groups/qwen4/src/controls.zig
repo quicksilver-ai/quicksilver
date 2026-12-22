@@ -843,7 +843,7 @@ pub fn launchMoeGroupedGemvHint4lB256Served(
 // Source: davidtai/turbonax@9392872:src/hint4l/moe.zig:L1731-L1778,L3524-L3608
 // Grid: (ceil(total_rows * (K/16) / (256*32)) * 256, 1, 1), TG: (256, 1, 1).
 
-pub fn launchUnpackHint4lMoeToI8Served(
+pub fn launchUnpackHint4lMoeToI8ServedOffset(
     allocator: std.mem.Allocator,
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -851,11 +851,10 @@ pub fn launchUnpackHint4lMoeToI8Served(
     w: qs.Tensor,
     ms: qs.Tensor,
     out_i8: qs.Tensor,
-    e: i32,
-    n: i32,
+    row_off: i32,
+    total_rows: i32,
     k: i32,
 ) !void {
-    const total_rows = e * n;
     const k_chunks16: usize = @intCast(@divExact(k, 16));
     const total_chunks16: usize = @as(usize, @intCast(total_rows)) * k_chunks16;
     const chunks_per_tg: usize = 256 * 32;
@@ -873,7 +872,7 @@ pub fn launchUnpackHint4lMoeToI8Served(
         .{ .name = "K", .value = .{ .int = k } },
         .{ .name = "GROUP_SIZE", .value = .{ .int = 16 } },
         .{ .name = "TOTAL_ROWS", .value = .{ .int = total_rows } },
-        .{ .name = "ROW_OFF", .value = .{ .int = 0 } },
+        .{ .name = "ROW_OFF", .value = .{ .int = row_off } },
     };
     try dispatchCached(
         allocator,
@@ -887,6 +886,21 @@ pub fn launchUnpackHint4lMoeToI8Served(
         .{ @intCast(num_tgs * 256), 1, 1 },
         .{ 256, 1, 1 },
     );
+}
+
+pub fn launchUnpackHint4lMoeToI8Served(
+    allocator: std.mem.Allocator,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    w: qs.Tensor,
+    ms: qs.Tensor,
+    out_i8: qs.Tensor,
+    e: i32,
+    n: i32,
+    k: i32,
+) !void {
+    try launchUnpackHint4lMoeToI8ServedOffset(allocator, dev, cache, enc, w, ms, out_i8, 0, e * n, k);
 }
 
 // ── 8. ATT-02: qsaPrepIdxQ ───────────────────────────────────────────────────

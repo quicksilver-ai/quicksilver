@@ -117,6 +117,76 @@ test "qwen4_fus: MOE-19 unpackHint4lMoeToI8" {
     try R.runMoe19(std.testing.allocator);
 }
 
+test "qwen4_s2_1: MOE-19 SPLIT2 chunk16_offset 0-ULP parity" {
+    var qctx = try qs.Context.init(std.testing.allocator);
+    defer qctx.deinit();
+
+    const Case = struct {
+        e: i32,
+        n: i32,
+        k: i32,
+        row_off: i32,
+        slice_rows: i32,
+    };
+    const cases = [_]Case{
+        // Production SPLIT2 gate_up halves (exercises fast_full path with chunk16_offset > 0)
+        .{ .e = 8, .n = 1024, .k = 2048, .row_off = 0, .slice_rows = 4096 },
+        .{ .e = 8, .n = 1024, .k = 2048, .row_off = 4096, .slice_rows = 4096 },
+        // Production SPLIT2 down halves (K=512, fast_full + tail)
+        .{ .e = 8, .n = 2048, .k = 512, .row_off = 8192, .slice_rows = 8192 },
+        // Odd/non-multiple row_off + tail slice (exercises scalar tail path with offset)
+        .{ .e = 5, .n = 131, .k = 256, .row_off = 37, .slice_rows = 213 },
+        .{ .e = 5, .n = 131, .k = 256, .row_off = 250, .slice_rows = 405 },
+    };
+
+    var seed_idx: u64 = 0;
+    for (cases) |tc| {
+        seed_idx += 1;
+        var w = try h.makeU8(qctx.dev, &.{ tc.e, tc.n, @divExact(tc.k, 2) }, 0x5219_0000 +% seed_idx * 17);
+        defer w.deinit();
+        var ms = try h.makeU64(qctx.dev, &.{ tc.e, tc.n, @divExact(tc.k, 256) }, 0x5219_5000 +% seed_idx * 29);
+        defer ms.deinit();
+        var oa = try h.allocZeroOut(qctx.dev, &.{ tc.slice_rows, tc.k }, .int8);
+        defer oa.deinit();
+        var ob = try h.allocZeroOut(qctx.dev, &.{ tc.slice_rows, tc.k }, .int8);
+        defer ob.deinit();
+
+        const Ctx = struct {
+            alloc: std.mem.Allocator,
+            q: *qs.Context,
+            w: qs.Tensor,
+            ms: qs.Tensor,
+            oa: qs.Tensor,
+            ob: qs.Tensor,
+            row_off: i32,
+            slice_rows: i32,
+            k: i32,
+            fn encA(p: *@This(), e: *qs.Encoder) anyerror!void {
+                try ctl.launchUnpackHint4lMoeToI8ServedOffset(p.alloc, p.q.dev, &p.q.pipelines, e, p.w, p.ms, p.oa, p.row_off, p.slice_rows, p.k);
+            }
+            fn encB(p: *@This(), e: *qs.Encoder) anyerror!void {
+                try pr2.launchDagMoe19Offset(p.q.dev, &p.q.pipelines, e, p.w, p.ms, p.ob, @intCast(p.row_off), @intCast(p.slice_rows), @intCast(p.k));
+            }
+        };
+        var c: Ctx = .{
+            .alloc = std.testing.allocator,
+            .q = &qctx,
+            .w = w.tensor,
+            .ms = ms.tensor,
+            .oa = oa.tensor,
+            .ob = ob.tensor,
+            .row_off = tc.row_off,
+            .slice_rows = tc.slice_rows,
+            .k = tc.k,
+        };
+        try h.submitOne(&qctx, &c, Ctx.encA);
+        try h.submitOne(&qctx, &c, Ctx.encB);
+        const cmp = h.compareTensorsBitExact(oa, ob);
+        try std.testing.expect(cmp.same);
+        try std.testing.expectEqual(@as(?usize, null), cmp.first_mismatch_byte);
+    }
+}
+
 test "qwen4_fus: ATT-02 qsaPrepIdxQ" {
     try R.runAtt02(std.testing.allocator);
 }
