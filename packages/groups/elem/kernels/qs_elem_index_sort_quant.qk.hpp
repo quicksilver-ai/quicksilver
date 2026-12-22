@@ -117,6 +117,102 @@ kernel void qs_take_along_u64(const device uint64_t* src [[buffer(0)]], const de
     out[tid] = src[(size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn)];
 }
 
+// ---------------------------------------------------------------------------
+// Gather with any number of index arrays, one dispatch per call. The index arithmetic is stock MLX 0.33.0's
+// gather_impl (kernels/indexing/gather.h, MIT), copying by element width. Reads all 8 integer index dtypes
+// directly with 64-bit signed strides. An index outside its axis reads element 0, as in take_axis; stock
+// leaves it undefined.
+// ---------------------------------------------------------------------------
+struct QsGatherParams {
+    int64_t src_strides[8];
+    int64_t idx_strides[64]; // [index array][batch dim]
+    int64_t ax_stride[8];
+    int b_dims[8];
+    int slice_sizes[8];
+    int ax_size[8];
+    uint idx_kind[8]; // 0: i32, 1: u32, 2: i64, 3: u64, 4: i8, 5: u8, 6: i16, 7: u16
+    int n_idx;
+    int b_nd;
+    int nd;
+    uint slice_total;
+    uint batch_total;
+    uint _pad0;
+};
+
+inline uint qs_read_gather_idx(const device uchar* buf, int64_t loc, int axis_len, uint kind) {
+    if (axis_len <= 0) return 0u;
+    const uint64_t ulen = uint64_t(axis_len);
+    if ((kind & 1u) != 0u) {
+        uint64_t v = 0;
+        if (kind == 1u) v = ((const device uint*)buf)[loc];
+        else if (kind == 3u) v = ((const device uint64_t*)buf)[loc];
+        else if (kind == 5u) v = buf[loc];
+        else v = ((const device ushort*)buf)[loc];
+        return (v < ulen) ? uint(v) : 0u;
+    } else {
+        int64_t v = 0;
+        if (kind == 0u) v = ((const device int*)buf)[loc];
+        else if (kind == 2u) v = ((const device int64_t*)buf)[loc];
+        else if (kind == 4u) v = ((const device char*)buf)[loc];
+        else v = ((const device short*)buf)[loc];
+        if (v < 0) v += int64_t(axis_len);
+        return (v >= 0 && uint64_t(v) < ulen) ? uint(v) : 0u;
+    }
+}
+
+template <typename T>
+inline void qs_gather_impl(const device T* src, device T* out, constant QsGatherParams& p, const thread array<const device uchar*, 8>& idx, uint2 tid) {
+    if (tid.x >= p.slice_total || tid.y >= p.batch_total) return;
+    int64_t at = 0;
+    for (int i = 0; i < p.n_idx; ++i) {
+        int64_t loc = 0;
+        uint rem = tid.y;
+        for (int d = p.b_nd - 1; d >= 0; --d) {
+            const uint dim = uint(p.b_dims[d]);
+            loc += int64_t(rem % dim) * p.idx_strides[i * 8 + d];
+            rem /= dim;
+        }
+        const uint ax_idx = qs_read_gather_idx(idx[i], loc, p.ax_size[i], p.idx_kind[i]);
+        at += int64_t(ax_idx) * p.ax_stride[i];
+    }
+    uint rem = tid.x;
+    for (int d = p.nd - 1; d >= 0; --d) {
+        const uint dim = uint(p.slice_sizes[d]);
+        at += int64_t(rem % dim) * p.src_strides[d];
+        rem /= dim;
+    }
+    out[size_t(tid.y) * size_t(p.slice_total) + size_t(tid.x)] = src[at];
+}
+
+kernel void qs_gather_u8(const device uchar* src [[buffer(0)]], device uchar* out [[buffer(1)]], constant QsGatherParams& p [[buffer(2)]],
+    const device uchar* i0 [[buffer(3)]], const device uchar* i1 [[buffer(4)]], const device uchar* i2 [[buffer(5)]], const device uchar* i3 [[buffer(6)]],
+    const device uchar* i4 [[buffer(7)]], const device uchar* i5 [[buffer(8)]], const device uchar* i6 [[buffer(9)]], const device uchar* i7 [[buffer(10)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    const array<const device uchar*, 8> idx = {{i0, i1, i2, i3, i4, i5, i6, i7}};
+    qs_gather_impl<uchar>(src, out, p, idx, tid);
+}
+kernel void qs_gather_u16(const device ushort* src [[buffer(0)]], device ushort* out [[buffer(1)]], constant QsGatherParams& p [[buffer(2)]],
+    const device uchar* i0 [[buffer(3)]], const device uchar* i1 [[buffer(4)]], const device uchar* i2 [[buffer(5)]], const device uchar* i3 [[buffer(6)]],
+    const device uchar* i4 [[buffer(7)]], const device uchar* i5 [[buffer(8)]], const device uchar* i6 [[buffer(9)]], const device uchar* i7 [[buffer(10)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    const array<const device uchar*, 8> idx = {{i0, i1, i2, i3, i4, i5, i6, i7}};
+    qs_gather_impl<ushort>(src, out, p, idx, tid);
+}
+kernel void qs_gather_u32(const device uint* src [[buffer(0)]], device uint* out [[buffer(1)]], constant QsGatherParams& p [[buffer(2)]],
+    const device uchar* i0 [[buffer(3)]], const device uchar* i1 [[buffer(4)]], const device uchar* i2 [[buffer(5)]], const device uchar* i3 [[buffer(6)]],
+    const device uchar* i4 [[buffer(7)]], const device uchar* i5 [[buffer(8)]], const device uchar* i6 [[buffer(9)]], const device uchar* i7 [[buffer(10)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    const array<const device uchar*, 8> idx = {{i0, i1, i2, i3, i4, i5, i6, i7}};
+    qs_gather_impl<uint>(src, out, p, idx, tid);
+}
+kernel void qs_gather_u64(const device uint64_t* src [[buffer(0)]], device uint64_t* out [[buffer(1)]], constant QsGatherParams& p [[buffer(2)]],
+    const device uchar* i0 [[buffer(3)]], const device uchar* i1 [[buffer(4)]], const device uchar* i2 [[buffer(5)]], const device uchar* i3 [[buffer(6)]],
+    const device uchar* i4 [[buffer(7)]], const device uchar* i5 [[buffer(8)]], const device uchar* i6 [[buffer(9)]], const device uchar* i7 [[buffer(10)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    const array<const device uchar*, 8> idx = {{i0, i1, i2, i3, i4, i5, i6, i7}};
+    qs_gather_impl<uint64_t>(src, out, p, idx, tid);
+}
+
 // Deterministic Put Along Axis: 1 thread per (outer, inner) lane processes k = 0..idx_axis-1 in order.
 kernel void qs_put_along_u8(const device uint* idx [[buffer(0)]], const device uchar* vals [[buffer(1)]], device uchar* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
     const uint lanes = p.outer * p.inner;
