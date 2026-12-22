@@ -346,8 +346,8 @@ pub const Engine = extern struct {
 
     // generation:
     // - `id` must be unique among in-flight (waiting or running) requests; `submit` refuses a
-    //   duplicate active `id` with `Verdict.code = .busy` and delivers no events to its sink.
-    //   An `id` may be reused after its prior request's `finished` event has been delivered.
+    //   duplicate active `id` with `Verdict.code = .unsupported` and delivers no events to its
+    //   sink. An `id` may be reused after its prior request's `finished` event has been delivered.
     submit: *const fn (e: *anyopaque, id: u64, r: *const Request, sink: Sink) callconv(.c) Verdict,
     cancel: *const fn (e: *anyopaque, id: u64) callconv(.c) void,
     step: ?*const fn (e: *anyopaque, until_ns: u64) callconv(.c) bool,

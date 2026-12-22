@@ -2120,10 +2120,10 @@ test "E04 (#409): submit refuses duplicate active (running or waiting) request I
         std.atomic.spinLoopHint();
     }
 
-    // Duplicate id=7 while `.running` MUST be refused with `.busy` and zero events delivered.
+    // Duplicate id=7 while `.running` MUST be refused with `.unsupported` and zero events delivered.
     var dup_running: CollectedReq = .{};
     const v_dup_run = eng.submit(handle, 7, &req, dup_running.sink());
-    try std.testing.expectEqual(abi.Verdict.Code.busy, v_dup_run.code);
+    try std.testing.expectEqual(abi.Verdict.Code.unsupported, v_dup_run.code);
     try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, v_dup_run.why), "duplicate") != null);
     try std.testing.expectEqual(@as(usize, 0), dup_running.n_events);
 
@@ -2131,10 +2131,10 @@ test "E04 (#409): submit refuses duplicate active (running or waiting) request I
     var waiting_col: CollectedReq = .{};
     try std.testing.expect(eng.submit(handle, 8, &req, waiting_col.sink()).isOk());
 
-    // Duplicate id=8 while `.waiting` MUST be refused with `.busy` and zero events delivered.
+    // Duplicate id=8 while `.waiting` MUST be refused with `.unsupported` and zero events delivered.
     var dup_waiting: CollectedReq = .{};
     const v_dup_wait = eng.submit(handle, 8, &req, dup_waiting.sink());
-    try std.testing.expectEqual(abi.Verdict.Code.busy, v_dup_wait.code);
+    try std.testing.expectEqual(abi.Verdict.Code.unsupported, v_dup_wait.code);
     try std.testing.expect(std.mem.indexOf(u8, abi.items(u8, v_dup_wait.why), "duplicate") != null);
     try std.testing.expectEqual(@as(usize, 0), dup_waiting.n_events);
 
@@ -2150,10 +2150,16 @@ test "E04 (#409): submit refuses duplicate active (running or waiting) request I
     try std.testing.expectEqual(@as(usize, 0), dup_running.n_events);
     try std.testing.expectEqual(@as(usize, 0), dup_waiting.n_events);
 
-    // 3. Reusing id=7 AFTER it has finished MUST succeed cleanly.
+    // 3. Reusing id=7 (after normal finish) and id=8 (after cancel) MUST both succeed cleanly.
     var reused_col: CollectedReq = .{};
     try std.testing.expect(eng.submit(handle, 7, &req, reused_col.sink()).isOk());
     reused_col.waitFinished();
     try std.testing.expectEqual(abi.Reason.length, reused_col.reason);
     try std.testing.expectEqual(@as(usize, 4), reused_col.emittedTokens().len);
+
+    var reused_cancelled_col: CollectedReq = .{};
+    try std.testing.expect(eng.submit(handle, 8, &req, reused_cancelled_col.sink()).isOk());
+    reused_cancelled_col.waitFinished();
+    try std.testing.expectEqual(abi.Reason.length, reused_cancelled_col.reason);
+    try std.testing.expectEqual(@as(usize, 4), reused_cancelled_col.emittedTokens().len);
 }

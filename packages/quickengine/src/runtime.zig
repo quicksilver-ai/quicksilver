@@ -344,7 +344,7 @@ const RequestInbox = struct {
         }
         if (self.hasActiveIdLocked(id)) {
             self.freeReq(req);
-            return abi.Verdict.refuse(.busy, "duplicate active request id");
+            return abi.Verdict.refuse(.unsupported, "duplicate active request id");
         }
         if (self.waitingCountLocked() >= self.max_waiting) {
             self.freeReq(req);
