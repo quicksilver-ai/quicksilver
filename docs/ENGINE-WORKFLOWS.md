@@ -15,7 +15,7 @@ Native LLM engine -> quicksilver.llm --+
 Device profile --> serving recipe (qsrv) --> engine options (Open.options_json)
 ```
 
-The operations choose each kernel from the backend kind, the math order and the tensor shapes and dtypes. A serving recipe does not choose kernels. It describes how `qsrv` runs a model on one device. Its engine options (`serve.engine_options`) reach the engine as `Open.options_json`. Keep device tuning out of the engine's hard-coded defaults.
+The operations choose each kernel from the backend kind, the math order and the tensor shapes and dtypes. A serving recipe does not choose kernels. It describes how `qsrv` runs a model on one device. Its engine options (`serve.engine_options`) reach the engine as `Open.options_json`. String values starting with `./` or `../` resolve against the recipe file's directory to canonical absolute paths, while bare values stay plain strings (for example, `draft: ./draft.bin` resolves to a file path, whereas `draft: draft.bin` stays `"draft.bin"`). Keep device tuning out of the engine's hard-coded defaults.
 
 For example, [`recipes/cuda/sm86-rtx-3090.yaml`](../recipes/cuda/sm86-rtx-3090.yaml) matches the RTX 3090. `qsrv` refuses `cuda_rms_threads` as an engine option until an engine owns it ([QuickCUDA README](../packages/backends/quickcuda/README.md#linux-and-wsl-integration)).
 
