@@ -1,6 +1,6 @@
 # Metal API scope after the Qwen4 port
 
-**Status:** scope page for quicksilver-ai/quicksilver main, checked against 0014d114 on 2026-12-21 (the ABI check link and the Qwen4 receipt paragraph against b1cdfb51).
+**Status:** scope page for quicksilver-ai/quicksilver main, checked against 0014d114 on 2026-12-21 (the ABI check link checked against b1cdfb51; the Qwen4 receipt paragraph written against b1cdfb51).
 
 **Release decision:** protect the Qwen4 path and keep the current native API stable. Add new inference operations when a model or application needs them. Inference needs no additional package or runtime dependency. The [Metal backend policy](QWEN4-PORT.md#metal-backend-policy) owns the fallback rule.
 

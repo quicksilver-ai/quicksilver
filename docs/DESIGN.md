@@ -1,6 +1,6 @@
 # Quicksilver design history: the first MLX alternative design (2026-12-14)
 
-**Status:** history page for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21 (the owner table against b1cdfb51). It records the design as of commit [2bf2b0f2](https://github.com/quicksilver-ai/quicksilver/commit/2bf2b0f245aca0b9360aa24b2119a8b31ac2a2a1) (2026-12-14). It does not describe current state. "We" is the Quicksilver engineering team that wrote the original design.
+**Status:** history page for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21 (the owner table against b1cdfb51; the autorelease rule's later change against 740b80d5). It records the design as of commit [2bf2b0f2](https://github.com/quicksilver-ai/quicksilver/commit/2bf2b0f245aca0b9360aa24b2119a8b31ac2a2a1) (2026-12-14). It does not describe current state. "We" is the Quicksilver engineering team that wrote the original design.
 
 ## Where current state lives
 
@@ -156,7 +156,7 @@ Layer 3, kernel compile and replay:
 <details>
 <summary>Metal shim rules at 2bf2b0f2 (`src/c/qs_metal.h`, `src/c/qs_metal.m`)</summary>
 
-1. C functions that create objects, release objects or touch command buffers wrapped their bodies in `@autoreleasepool`, so that worker threads did not leak Metal objects. Getters and hot encoder calls did not, to avoid a cost per dispatch. Later change: some of these functions skip the pool when `QS_EAGER_V2=1` (see [ENVIRONMENT.md](ENVIRONMENT.md) and the comments in `src/c/qs_metal.m`).
+1. C functions that create objects, release objects or touch command buffers wrapped their bodies in `@autoreleasepool`, so that worker threads did not leak Metal objects. Getters and hot encoder calls did not, to avoid a cost per dispatch. Later change: some of these functions skip the pool when `QS_EAGER_V2=1` (see [ENVIRONMENT.md](ENVIRONMENT.md) and the comments in `src/c/qs_metal.m`). Later change: every Zig call into the shim now goes through `objc_pool.Caller` (`packages/quickdevice/src/objc_pool.zig`), which owns the pool boundary ([METAL-EPIC.md](METAL-EPIC.md#metal-safety-rules-in-the-code-today)).
 2. Every C shim function had hidden visibility (`QS_HIDDEN`), so that a plugin library could not collide with the host binary. There were 34 such functions at 2bf2b0f2.
 3. Quicksilver created a GPU device only when a caller created a `Device` or `Context`. Unit tests therefore ran without a GPU.
 4. `qs_metal.m` set `supports_nax` when the Metal language version was 4.0 or later (macOS 26) and the device supported `MTLGPUFamilyApple9`. Later change: NAX now needs macOS 26.2 and a GPU architecture generation of 17 or higher. The generation must be 18 or higher when the architecture name ends in `p`, the suffix for phone GPUs. `packages/quickdevice/src/capability.zig` owns that rule.
