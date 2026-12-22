@@ -3244,6 +3244,18 @@ pub const Lockfile = struct {
         return null;
     }
 
+    /// Returns all Lock v4 sections matching `backend` (case-insensitive), in canonical lock order.
+    pub fn sectionsForBackend(self: *const Lockfile, allocator: Allocator, backend: []const u8) Allocator.Error![]const *const LockSection {
+        var out: std.ArrayListUnmanaged(*const LockSection) = .empty;
+        errdefer out.deinit(allocator);
+        for (self.sections.items) |*sec| {
+            if (std.ascii.eqlIgnoreCase(sec.backend, backend)) {
+                try out.append(allocator, sec);
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
     /// Returns the working/legacy entries slice only; never falls back to an arbitrary v4 section (#953 §4).
     pub fn defaultEntries(self: *const Lockfile) []const LockEntry {
         return self.entries.items;

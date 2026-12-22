@@ -31,8 +31,9 @@ const USAGE =
     \\                      Seal recipes, print the matching fallback chain root-to-winner (exits 0 if none match)
     \\  quickdevice declare [--file <path>] [--tag <t>]... [--feature <f>]... [--endpoint <e>]...
     \\                      [--override <k=v>]... [--name <n>] [--device-id <id>] [--chip <c>]
-    \\                      [--gpu-family <gf>] [--vram-gb <n>] [--gpu-cores <n>] [--no-metal]
-    \\                      Add/update declared capabilities (default: ~/.quickdevice/device.yaml)
+    \\                      [--gpu-family <gf>] [--os <os>] [--arch <arch>] [--vram-gb <n>] [--gpu-cores <n>] [--no-metal]
+    \\                      Add/update declared capabilities (default: ~/.quickdevice/device.yaml;
+    \\                      new --file profiles start clean or from --device-id catalog without probing host os/arch)
     \\  quickdevice help | --version
     \\
 ;
@@ -517,6 +518,8 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
     var set_device_id: ?[]const u8 = null;
     var set_chip: ?[]const u8 = null;
     var set_gpu_family: ?[]const u8 = null;
+    var set_os: ?qd.Os = null;
+    var set_arch: ?qd.Arch = null;
     var set_vram_gb: ?u32 = null;
     var set_gpu_cores: ?u32 = null;
 
@@ -550,6 +553,22 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
         } else if (std.mem.eql(u8, arg, "--gpu-family") and i + 1 < args.len) {
             i += 1;
             set_gpu_family = args[i];
+        } else if (std.mem.eql(u8, arg, "--os") and i + 1 < args.len) {
+            i += 1;
+            const parsed_os = qd.Os.parse(args[i]) orelse .unknown;
+            if (parsed_os == .unknown) {
+                std.debug.print("quickdevice declare: invalid --os '{s}' (expected macos, linux, or windows)\n", .{args[i]});
+                std.process.exit(1);
+            }
+            set_os = parsed_os;
+        } else if (std.mem.eql(u8, arg, "--arch") and i + 1 < args.len) {
+            i += 1;
+            const parsed_arch = qd.Arch.parse(args[i]) orelse .unknown;
+            if (parsed_arch == .unknown) {
+                std.debug.print("quickdevice declare: invalid --arch '{s}' (expected arm64 or x86_64)\n", .{args[i]});
+                std.process.exit(1);
+            }
+            set_arch = parsed_arch;
         } else if (std.mem.eql(u8, arg, "--vram-gb") and i + 1 < args.len) {
             i += 1;
             set_vram_gb = std.fmt.parseInt(u32, args[i], 10) catch {
@@ -592,7 +611,26 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
         if (qd.readCompleteProfileFile(allocator, file_path, &diag)) |loaded| {
             break :blk_load loaded;
         } else |err| switch (err) {
-            fsopen.Error.NotFound => break :blk_load try qd.probeHost(allocator, .{ .query_metal = query_metal, .load_overlays = false }),
+            fsopen.Error.NotFound => {
+                // Seed from the built-in catalog when declaring a known catalog device_id;
+                // seed from the live host probe ONLY when declaring this host itself (default
+                // user profile path without explicit remote target flags). Otherwise start clean
+                // so a declared profile for another machine never inherits host os/arch/hardware.
+                if (set_device_id) |did| {
+                    if (qd.probe.findCatalogEntryById(did)) |entry| {
+                        break :blk_load try qd.probe.catalogEntryToProfile(allocator, entry);
+                    }
+                }
+                const declaring_host = (file_path_opt == null) and (set_device_id == null) and (set_os == null) and (set_arch == null);
+                if (declaring_host) {
+                    break :blk_load try qd.probeHost(allocator, .{ .query_metal = query_metal, .load_overlays = false });
+                }
+                break :blk_load qd.DeviceProfile{
+                    .schema_version = qd.profile.CURRENT_SCHEMA_VERSION,
+                    .standalone = true,
+                    .source = .declared,
+                };
+            },
             else => {
                 std.debug.print("quickdevice declare: cannot read '{s}': {s}\n", .{ file_path, @errorName(err) });
                 return err;
@@ -607,6 +645,8 @@ fn cmdDeclare(allocator: std.mem.Allocator, io: std.Io, env_cfg: qsenv.Config, a
         .device_id = set_device_id,
         .chip = set_chip,
         .gpu_family = set_gpu_family,
+        .os = set_os,
+        .arch = set_arch,
         .vram_gb = set_vram_gb,
         .gpu_cores = set_gpu_cores,
         .tags = tags.items,

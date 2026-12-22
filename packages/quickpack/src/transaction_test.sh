@@ -279,6 +279,8 @@ mkdir -p "$rm_dir/pc" "$rm_dir/pd" "$rm_dir/profiles"
 schema_version: 1
 device_id: dev-a
 vendor: apple
+os: macos
+arch: arm64
 endpoints: [cpu]
 YAML
     cat > quickpack.yaml <<'YAML'

@@ -217,8 +217,14 @@ fn runScriptImpl(
     const active_endpoint = triple.backend;
     try env.put(declaration.OUTPUT_ENDPOINT_VAR, active_endpoint);
 
-    // Export the user's declaration losslessly (and QPK_DEVICE_ID when a device was declared, R4).
-    try tc.decl.exportTo(allocator, &env, tc.probe.device_id orelse tc.probe.device);
+    // Export the user's declaration losslessly (and QPK_DEVICE_ID + QPK_TARGET_OS/ARCH
+    // in child env only when a device was declared so nested qpk keeps the same target).
+    try tc.decl.exportTo(
+        allocator,
+        &env,
+        tc.probe.device_id orelse tc.probe.device,
+        if (tc.decl.device != .none) .{ .os = triple.os, .arch = triple.arch } else null,
+    );
 
     var output_keys: declaration.OutputKeys = .{};
     defer output_keys.deinit(allocator);

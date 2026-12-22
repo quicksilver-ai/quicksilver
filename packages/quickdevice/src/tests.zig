@@ -13,7 +13,6 @@ const std = @import("std");
 const qd = @import("quickdevice");
 const cabi_error = @import("cabi_error");
 
-
 const M5_ULTRA_YAML =
     \\# Host hardware profile for qualification-host-1
     \\schema_version: 1
@@ -465,9 +464,9 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     var summary: qd.c_abi.QsDeviceSummary = .{};
     try std.testing.expectEqual(@as(c_int, 0), qd.c_abi.qs_device_get_summary(handle, &summary));
     try std.testing.expectEqual(@as(u32, 40), summary.size);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(qd.Vendor.apple)), summary.vendor);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(qd.Arch.arm64)), summary.arch);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(qd.Os.macos)), summary.os);
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Vendor.apple)), summary.vendor);
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Arch.arm64)), summary.arch);
+    try std.testing.expectEqual(@as(u8, @backingInt(qd.Os.macos)), summary.os);
     try std.testing.expectEqual(@as(u8, 1), summary.unified_memory);
     try std.testing.expectEqual(@as(u32, 80), summary.gpu_cores);
     try std.testing.expectEqual(@as(u32, 512), summary.vram_gb);
@@ -538,7 +537,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
         \\
     ;
     try std.testing.expectEqual(
-        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        @as(c_int, @backingInt(qd.c_abi.Status.parse_err)),
         qd.c_abi.qs_device_match_yaml(handle, glob_recipe.ptr, glob_recipe.len, &mres),
     );
 
@@ -635,7 +634,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     var cf_idx: usize = 0;
     var cf_reason: ?[*:0]u8 = null;
     try std.testing.expectEqual(
-        @as(c_int, @intFromEnum(qd.c_abi.Status.invalid_arg)),
+        @as(c_int, @backingInt(qd.c_abi.Status.invalid_arg)),
         qd.c_abi.qs_device_select_yaml(handle, &cf_docs, &cf_lens, 2, &cf_idx, &cf_reason),
     );
     const cf_text = std.mem.span(cf_reason.?);
@@ -659,7 +658,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     var ext_idx: usize = 0;
     var ext_reason: ?[*:0]u8 = null;
     try std.testing.expectEqual(
-        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        @as(c_int, @backingInt(qd.c_abi.Status.parse_err)),
         qd.c_abi.qs_device_select_yaml(handle, &ext_docs, &ext_lens, 1, &ext_idx, &ext_reason),
     );
     try std.testing.expect(ext_reason == null);
@@ -679,7 +678,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     var nb_idx: usize = 0;
     var nb_reason: ?[*:0]u8 = null;
     try std.testing.expectEqual(
-        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        @as(c_int, @backingInt(qd.c_abi.Status.parse_err)),
         qd.c_abi.qs_device_select_yaml(handle, &nb_docs, &nb_lens, 1, &nb_idx, &nb_reason),
     );
     try std.testing.expect(nb_reason == null);
@@ -691,7 +690,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     var tn_idx: usize = 0;
     var tn_reason: ?[*:0]u8 = null;
     try std.testing.expectEqual(
-        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        @as(c_int, @backingInt(qd.c_abi.Status.parse_err)),
         qd.c_abi.qs_device_select_yaml(handle, &tn_docs, &tn_lens, 1, &tn_idx, &tn_reason),
     );
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "UnknownRootKey") != null);
@@ -702,7 +701,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     var fb_idx: usize = 0;
     var fb_reason: ?[*:0]u8 = null;
     try std.testing.expectEqual(
-        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        @as(c_int, @backingInt(qd.c_abi.Status.parse_err)),
         qd.c_abi.qs_device_select_yaml(handle, &fb_docs, &fb_lens, 1, &fb_idx, &fb_reason),
     );
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "UnknownRecipeKey") != null);
@@ -715,7 +714,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     var fr_idx: usize = 0;
     var fr_reason: ?[*:0]u8 = null;
     try std.testing.expectEqual(
-        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        @as(c_int, @backingInt(qd.c_abi.Status.parse_err)),
         qd.c_abi.qs_device_select_yaml(handle, &fr_docs, &fr_lens, 1, &fr_idx, &fr_reason),
     );
     try std.testing.expect(fr_reason == null);
@@ -725,7 +724,7 @@ test "quickdevice.c_abi: pinned struct layout and full C ABI lifecycle" {
     var sr_idx: usize = 0;
     var sr_reason: ?[*:0]u8 = null;
     try std.testing.expectEqual(
-        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        @as(c_int, @backingInt(qd.c_abi.Status.parse_err)),
         qd.c_abi.qs_device_select_yaml(handle, &sr_docs, &sr_lens, 1, &sr_idx, &sr_reason),
     );
     try std.testing.expect(sr_reason == null);
@@ -846,7 +845,7 @@ test "Q2 schema and missing observations fail closed" {
     var replay = try qd.parseProfileYaml(a, text);
     defer replay.deinit(a);
     for ([_]qd.TargetSpec{
-        .{ .memory_gb = 64 }, .{ .gpu_cores = 8 }, .{ .unified_memory = false },
+        .{ .memory_gb = 64 },     .{ .gpu_cores = 8 },        .{ .unified_memory = false },
         .{ .endpoint = "metal" }, .{ .runtime_abi = "qs-1" }, .{ .driver_version = "1" },
     }) |spec| {
         try std.testing.expect(!qd.match(&replay, &spec).matched);
@@ -1694,22 +1693,87 @@ test "devmatch rev 3 unknown field fails closed for every matchable field" {
 
     const Case = struct { field: []const u8, dev: dm.MatchProfile, target: dm.Target };
     const cases = [_]Case{
-        .{ .field = "vendor", .dev = blk: { var d = full_dev; d.vendor = .unknown; break :blk d; }, .target = .{ .vendor = .apple } },
-        .{ .field = "device_id", .dev = blk: { var d = full_dev; d.device_id = ""; break :blk d; }, .target = .{ .device_id = "apple-m5-ultra" } },
-        .{ .field = "chip", .dev = blk: { var d = full_dev; d.chip = ""; break :blk d; }, .target = .{ .chip = "Apple M5 Ultra" } },
-        .{ .field = "gpu_family", .dev = blk: { var d = full_dev; d.gpu_family = ""; break :blk d; }, .target = .{ .gpu_family = "apple10" } },
-        .{ .field = "memory_gb", .dev = blk: { var d = full_dev; d.memory_gb = null; break :blk d; }, .target = .{ .memory_gb = 512 } },
-        .{ .field = "gpu_cores", .dev = blk: { var d = full_dev; d.gpu_cores = null; break :blk d; }, .target = .{ .gpu_cores = 80 } },
-        .{ .field = "cpu_cores", .dev = blk: { var d = full_dev; d.cpu_cores = null; break :blk d; }, .target = .{ .cpu_cores = 32 } },
-        .{ .field = "shared_mem_kb", .dev = blk: { var d = full_dev; d.shared_mem_kb = null; break :blk d; }, .target = .{ .shared_mem_kb = 32 } },
-        .{ .field = "os", .dev = blk: { var d = full_dev; d.os = .unknown; break :blk d; }, .target = .{ .os = .macos } },
-        .{ .field = "arch", .dev = blk: { var d = full_dev; d.arch = .unknown; break :blk d; }, .target = .{ .arch = .arm64 } },
-        .{ .field = "endpoint", .dev = blk: { var d = full_dev; d.endpoint = ""; d.endpoints = &.{}; break :blk d; }, .target = .{ .endpoint = "metal" } },
-        .{ .field = "runtime_abi", .dev = blk: { var d = full_dev; d.runtime_abi = ""; break :blk d; }, .target = .{ .runtime_abi = "qs-1" } },
-        .{ .field = "driver_version", .dev = blk: { var d = full_dev; d.driver_version = ""; break :blk d; }, .target = .{ .driver_version = "Metal 4.1" } },
-        .{ .field = "unified_memory", .dev = blk: { var d = full_dev; d.unified_memory = null; break :blk d; }, .target = .{ .unified_memory = true } },
-        .{ .field = "features", .dev = blk: { var d = full_dev; d.features = &.{}; break :blk d; }, .target = .{ .features = &.{"nax_int8"} } },
-        .{ .field = "tags", .dev = blk: { var d = full_dev; d.tags = &.{}; break :blk d; }, .target = .{ .tags = &.{"workstation"} } },
+        .{ .field = "vendor", .dev = blk: {
+            var d = full_dev;
+            d.vendor = .unknown;
+            break :blk d;
+        }, .target = .{ .vendor = .apple } },
+        .{ .field = "device_id", .dev = blk: {
+            var d = full_dev;
+            d.device_id = "";
+            break :blk d;
+        }, .target = .{ .device_id = "apple-m5-ultra" } },
+        .{ .field = "chip", .dev = blk: {
+            var d = full_dev;
+            d.chip = "";
+            break :blk d;
+        }, .target = .{ .chip = "Apple M5 Ultra" } },
+        .{ .field = "gpu_family", .dev = blk: {
+            var d = full_dev;
+            d.gpu_family = "";
+            break :blk d;
+        }, .target = .{ .gpu_family = "apple10" } },
+        .{ .field = "memory_gb", .dev = blk: {
+            var d = full_dev;
+            d.memory_gb = null;
+            break :blk d;
+        }, .target = .{ .memory_gb = 512 } },
+        .{ .field = "gpu_cores", .dev = blk: {
+            var d = full_dev;
+            d.gpu_cores = null;
+            break :blk d;
+        }, .target = .{ .gpu_cores = 80 } },
+        .{ .field = "cpu_cores", .dev = blk: {
+            var d = full_dev;
+            d.cpu_cores = null;
+            break :blk d;
+        }, .target = .{ .cpu_cores = 32 } },
+        .{ .field = "shared_mem_kb", .dev = blk: {
+            var d = full_dev;
+            d.shared_mem_kb = null;
+            break :blk d;
+        }, .target = .{ .shared_mem_kb = 32 } },
+        .{ .field = "os", .dev = blk: {
+            var d = full_dev;
+            d.os = .unknown;
+            break :blk d;
+        }, .target = .{ .os = .macos } },
+        .{ .field = "arch", .dev = blk: {
+            var d = full_dev;
+            d.arch = .unknown;
+            break :blk d;
+        }, .target = .{ .arch = .arm64 } },
+        .{ .field = "endpoint", .dev = blk: {
+            var d = full_dev;
+            d.endpoint = "";
+            d.endpoints = &.{};
+            break :blk d;
+        }, .target = .{ .endpoint = "metal" } },
+        .{ .field = "runtime_abi", .dev = blk: {
+            var d = full_dev;
+            d.runtime_abi = "";
+            break :blk d;
+        }, .target = .{ .runtime_abi = "qs-1" } },
+        .{ .field = "driver_version", .dev = blk: {
+            var d = full_dev;
+            d.driver_version = "";
+            break :blk d;
+        }, .target = .{ .driver_version = "Metal 4.1" } },
+        .{ .field = "unified_memory", .dev = blk: {
+            var d = full_dev;
+            d.unified_memory = null;
+            break :blk d;
+        }, .target = .{ .unified_memory = true } },
+        .{ .field = "features", .dev = blk: {
+            var d = full_dev;
+            d.features = &.{};
+            break :blk d;
+        }, .target = .{ .features = &.{"nax_int8"} } },
+        .{ .field = "tags", .dev = blk: {
+            var d = full_dev;
+            d.tags = &.{};
+            break :blk d;
+        }, .target = .{ .tags = &.{"workstation"} } },
     };
     for (cases) |c| {
         const res = dm.accepts(&c.dev, &c.target);
@@ -1950,27 +2014,83 @@ fn assignTargetField(t: *qd.devmatch.Target, field: EnumField, val: u1) void {
 fn assignDeviceField(d: *qd.devmatch.MatchProfile, field: EnumField, val: u2) void {
     // 0 = value 0, 1 = value 1, 2 = unknown.
     switch (field) {
-        .vendor => d.vendor = switch (val) { 0 => .apple, 1 => .amd, else => .unknown },
-        .device_id => d.device_id = switch (val) { 0 => "dev-0", 1 => "dev-1", else => "" },
-        .chip => d.chip = switch (val) { 0 => "Apple M5 Ultra", 1 => "Radeon RX 9070", else => "" },
-        .gpu_family => d.gpu_family = switch (val) { 0 => "apple10", 1 => "gfx1201", else => "" },
-        .memory_gb => d.memory_gb = switch (val) { 0 => 16, 1 => 512, else => null },
-        .gpu_cores => d.gpu_cores = switch (val) { 0 => 64, 1 => 80, else => null },
-        .cpu_cores => d.cpu_cores = switch (val) { 0 => 16, 1 => 32, else => null },
-        .shared_mem_kb => d.shared_mem_kb = switch (val) { 0 => 32, 1 => 64, else => null },
-        .os => d.os = switch (val) { 0 => .macos, 1 => .linux, else => .unknown },
-        .arch => d.arch = switch (val) { 0 => .arm64, 1 => .x86_64, else => .unknown },
-        .endpoint => d.endpoint = switch (val) { 0 => "metal", 1 => "rdna4", else => "" },
-        .runtime_abi => d.runtime_abi = switch (val) { 0 => "qs-1", 1 => "qs-2", else => "" },
-        .driver_version => d.driver_version = switch (val) { 0 => "Metal 4.1", 1 => "ROCm 6.10", else => "" },
-        .unified_memory => d.unified_memory = switch (val) { 0 => false, 1 => true, else => null },
+        .vendor => d.vendor = switch (val) {
+            0 => .apple,
+            1 => .amd,
+            else => .unknown,
+        },
+        .device_id => d.device_id = switch (val) {
+            0 => "dev-0",
+            1 => "dev-1",
+            else => "",
+        },
+        .chip => d.chip = switch (val) {
+            0 => "Apple M5 Ultra",
+            1 => "Radeon RX 9070",
+            else => "",
+        },
+        .gpu_family => d.gpu_family = switch (val) {
+            0 => "apple10",
+            1 => "gfx1201",
+            else => "",
+        },
+        .memory_gb => d.memory_gb = switch (val) {
+            0 => 16,
+            1 => 512,
+            else => null,
+        },
+        .gpu_cores => d.gpu_cores = switch (val) {
+            0 => 64,
+            1 => 80,
+            else => null,
+        },
+        .cpu_cores => d.cpu_cores = switch (val) {
+            0 => 16,
+            1 => 32,
+            else => null,
+        },
+        .shared_mem_kb => d.shared_mem_kb = switch (val) {
+            0 => 32,
+            1 => 64,
+            else => null,
+        },
+        .os => d.os = switch (val) {
+            0 => .macos,
+            1 => .linux,
+            else => .unknown,
+        },
+        .arch => d.arch = switch (val) {
+            0 => .arm64,
+            1 => .x86_64,
+            else => .unknown,
+        },
+        .endpoint => d.endpoint = switch (val) {
+            0 => "metal",
+            1 => "rdna4",
+            else => "",
+        },
+        .runtime_abi => d.runtime_abi = switch (val) {
+            0 => "qs-1",
+            1 => "qs-2",
+            else => "",
+        },
+        .driver_version => d.driver_version = switch (val) {
+            0 => "Metal 4.1",
+            1 => "ROCm 6.10",
+            else => "",
+        },
+        .unified_memory => d.unified_memory = switch (val) {
+            0 => false,
+            1 => true,
+            else => null,
+        },
     }
 }
 
 fn pickDistinctFields(rng: std.Random, comptime k: usize) [k]EnumField {
     var all = [_]EnumField{
-        .vendor, .device_id, .chip, .gpu_family, .memory_gb, .gpu_cores, .cpu_cores,
-        .shared_mem_kb, .os, .arch, .endpoint, .runtime_abi, .driver_version, .unified_memory,
+        .vendor,        .device_id, .chip, .gpu_family, .memory_gb,   .gpu_cores,      .cpu_cores,
+        .shared_mem_kb, .os,        .arch, .endpoint,   .runtime_abi, .driver_version, .unified_memory,
     };
     rng.shuffle(EnumField, &all);
     return all[0..k].*;
@@ -2680,7 +2800,7 @@ test "c_abi last_error: qs_device_match_yaml clears on match/mismatch and sets e
     for (b3_refused_cases) |tc| {
         seedStaleError();
         const m_rc = qd.c_abi.qs_device_match_yaml(h, tc.doc.ptr, tc.doc.len, &res);
-        try std.testing.expectEqual(@as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)), m_rc);
+        try std.testing.expectEqual(@as(c_int, @backingInt(qd.c_abi.Status.parse_err)), m_rc);
         try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), tc.err_tok) != null);
 
         const s_docs = [_][*]const u8{tc.doc.ptr};
@@ -2698,7 +2818,7 @@ test "c_abi last_error: qs_device_match_yaml clears on match/mismatch and sets e
     const pure_target_fallback = "target:\n  vendor: apple\n  fallback: root\n";
     seedStaleError();
     try std.testing.expectEqual(
-        @as(c_int, @intFromEnum(qd.c_abi.Status.parse_err)),
+        @as(c_int, @backingInt(qd.c_abi.Status.parse_err)),
         qd.c_abi.qs_device_match_yaml(h, pure_target_fallback.ptr, pure_target_fallback.len, &res),
     );
     try std.testing.expect(std.mem.indexOf(u8, lastErrSlice(), "UnknownPredicateKey") != null);
@@ -4276,12 +4396,12 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
     try tmp.dir.writeFile(io, .{
         .sub_path = "recipes/metal/named.yaml",
         .data =
-            \\recipe:
-            \\  name: explicit-name
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\
+        \\recipe:
+        \\  name: explicit-name
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\
         ,
     });
     const bad_name_path = try std.fmt.allocPrint(a, "{s}/recipes/metal/named.yaml", .{root});
@@ -4292,11 +4412,11 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
     try tmp.dir.writeFile(io, .{
         .sub_path = "recipes/cuda/mismatch.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  endpoint: metal
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  endpoint: metal
+        \\
         ,
     });
     const bad_folder_path = try std.fmt.allocPrint(a, "{s}/recipes/cuda/mismatch.yaml", .{root});
@@ -4307,13 +4427,13 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
     try tmp.dir.writeFile(io, .{
         .sub_path = "recipes/metal/bad-root.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\bogus_root:
-            \\  x: 1
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\bogus_root:
+        \\  x: 1
+        \\
         ,
     });
     const bad_root_path = try std.fmt.allocPrint(a, "{s}/recipes/metal/bad-root.yaml", .{root});
@@ -4323,11 +4443,11 @@ test "#826 S1: attested features on NAX vs non-NAX hardware and schema-2 loadRec
     try tmp.dir.writeFile(io, .{
         .sub_path = "recipes/metal/bad-schema.yaml",
         .data =
-            \\recipe:
-            \\  schema: 1
-            \\target:
-            \\  vendor: apple
-            \\
+        \\recipe:
+        \\  schema: 1
+        \\target:
+        \\  vendor: apple
+        \\
         ,
     });
     const bad_schema_path = try std.fmt.allocPrint(a, "{s}/recipes/metal/bad-schema.yaml", .{root});
@@ -4359,60 +4479,60 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
     try tmp.dir.writeFile(io, .{
         .sub_path = "vrecipes/metal/default.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\serve:
-            \\  context: 8192
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\serve:
+        \\  context: 8192
+        \\
         ,
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "vrecipes/metal/apple10.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\  extends: default
-            \\target:
-            \\  vendor: apple
-            \\  gpu_family: apple10
-            \\  required_features: [nax_int8]
-            \\serve:
-            \\  context: 32768
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\  extends: default
+        \\target:
+        \\  vendor: apple
+        \\  gpu_family: apple10
+        \\  required_features: [nax_int8]
+        \\serve:
+        \\  context: 32768
+        \\
         ,
     });
     // Variant extending plain apple10 with identical target:.
     try tmp.dir.writeFile(io, .{
         .sub_path = "vrecipes/metal/apple10@long-context.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\  extends: apple10
-            \\target:
-            \\  vendor: apple
-            \\  gpu_family: apple10
-            \\  required_features: [nax_int8]
-            \\serve:
-            \\  context: 131072
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\  extends: apple10
+        \\target:
+        \\  vendor: apple
+        \\  gpu_family: apple10
+        \\  required_features: [nax_int8]
+        \\serve:
+        \\  context: 131072
+        \\
         ,
     });
     // Second independent variant extending default with identical target: to apple10.
     try tmp.dir.writeFile(io, .{
         .sub_path = "vrecipes/metal/apple10@low-mem.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\  extends: default
-            \\target:
-            \\  vendor: apple
-            \\  gpu_family: apple10
-            \\  required_features: [nax_int8]
-            \\serve:
-            \\  context: 4096
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\  extends: default
+        \\target:
+        \\  vendor: apple
+        \\  gpu_family: apple10
+        \\  required_features: [nax_int8]
+        \\serve:
+        \\  context: 4096
+        \\
         ,
     });
 
@@ -4503,21 +4623,21 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
     try tmp.dir.writeFile(io, .{
         .sub_path = "voverlap/metal/a@dup.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\
         ,
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "voverlap/metal/b@dup.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\
         ,
     });
     const ov_dir = try std.fmt.allocPrint(a, "{s}/voverlap", .{root});
@@ -4529,22 +4649,22 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
     try tmp.dir.writeFile(io, .{
         .sub_path = "vbadext/metal/a@v1.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\
         ,
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "vbadext/metal/plain.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\  extends: a@v1
-            \\target:
-            \\  vendor: apple
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\  extends: a@v1
+        \\target:
+        \\  vendor: apple
+        \\
         ,
     });
     const badext_dir = try std.fmt.allocPrint(a, "{s}/vbadext", .{root});
@@ -4555,22 +4675,22 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
     try tmp.dir.writeFile(io, .{
         .sub_path = "vcross/metal/a@v1.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\
         ,
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "vcross/metal/b@v2.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\  extends: a@v1
-            \\target:
-            \\  vendor: apple
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\  extends: a@v1
+        \\target:
+        \\  vendor: apple
+        \\
         ,
     });
     const cross_dir = try std.fmt.allocPrint(a, "{s}/vcross", .{root});
@@ -4582,11 +4702,11 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
     try tmp.dir.writeFile(io, .{
         .sub_path = "vbadname/metal/bad@.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\
         ,
     });
     const badname_dir = try std.fmt.allocPrint(a, "{s}/vbadname", .{root});
@@ -4599,21 +4719,21 @@ test "#826 S1 R11: @variant recipe filenames, sealing, and variant selection" {
     try tmp.dir.writeFile(io, .{
         .sub_path = "vambig/metal/default.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\
         ,
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "vambig/cuda/default.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: nvidia
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: nvidia
+        \\
         ,
     });
     const ambig_dir = try std.fmt.allocPrint(a, "{s}/vambig", .{root});
@@ -4680,13 +4800,15 @@ test "#826 S1 F6/F7/F8: forced refusal diagnostic, --device file overlay + catal
             .synthetic_host = &nax_mac,
         }, null);
         defer res.deinit(a);
-        // Live observed facts (`device_id`, `vendor`, `chip`, `gpu_family`, `os`, `os_version`,
-        // `cpu_cores`, `nax_int8` with `.metal`/`.derived` origin) survive when no identity field is declared!
+        // Live observed hardware facts (`device_id`, `vendor`, `chip`, `gpu_family`, `os_version`,
+        // `cpu_cores`, `nax_int8` with `.metal`/`.derived` origin) survive when no identity field is
+        // declared, while host `os` and `arch` are NEVER copied into a declared profile.
         try std.testing.expectEqualStrings(nax_mac.host_profile.device_id, res.profile.device_id);
         try std.testing.expectEqual(qd.Vendor.apple, res.profile.vendor);
         try std.testing.expectEqualStrings("Apple M5 Max", res.profile.chip);
         try std.testing.expectEqualStrings("apple10", res.profile.gpu_family);
-        try std.testing.expectEqual(qd.Os.macos, res.profile.os);
+        try std.testing.expectEqual(qd.Os.unknown, res.profile.os);
+        try std.testing.expectEqual(qd.Arch.unknown, res.profile.arch);
         try std.testing.expectEqualStrings("26.0", res.profile.os_version);
         try std.testing.expectEqual(@as(u32, 16), res.profile.cpu_cores);
         try std.testing.expect(res.profile.hasProbedFeature("nax_int8"));
@@ -4829,16 +4951,16 @@ test "#826 S1 F6/F7/F8: forced refusal diagnostic, --device file overlay + catal
     try tmp.dir.writeFile(io, .{
         .sub_path = "f6/metal/m5-ultra-512.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\  gpu_family: apple10
-            \\  memory_gb: 512
-            \\  required_features: [nax_int8, nax_bf16]
-            \\serve:
-            \\  context: 131072
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\  gpu_family: apple10
+        \\  memory_gb: 512
+        \\  required_features: [nax_int8, nax_bf16]
+        \\serve:
+        \\  context: 131072
+        \\
         ,
     });
     const f6_dir = try std.fmt.allocPrint(a, "{s}/f6", .{root});
@@ -5043,13 +5165,13 @@ test "quickdevice (#962): recipes loadRecipes and selectChain checkAllAllocation
     try tmp.dir.writeFile(io, .{
         .sub_path = "rdir/metal/apple.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: apple
-            \\serve:
-            \\  context: 4096
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: apple
+        \\serve:
+        \\  context: 4096
+        \\
         ,
     });
     try tmp.dir.writeFile(io, .{
@@ -5059,13 +5181,13 @@ test "quickdevice (#962): recipes loadRecipes and selectChain checkAllAllocation
     try tmp.dir.writeFile(io, .{
         .sub_path = "nvidia.yaml",
         .data =
-            \\recipe:
-            \\  schema: 2
-            \\target:
-            \\  vendor: nvidia
-            \\serve:
-            \\  context: 4096
-            \\
+        \\recipe:
+        \\  schema: 2
+        \\target:
+        \\  vendor: nvidia
+        \\serve:
+        \\  context: 4096
+        \\
         ,
     });
     const rdir_path = try std.fmt.allocPrint(a, "{s}/rdir", .{root});
@@ -5836,4 +5958,103 @@ test "#306 slice A: probeLinux reads /proc/meminfo for KFD APU and mem_info_vram
     try std.testing.expectEqual(@as(u64, 16 * gib), disc.profile.max_buffer_bytes);
     try std.testing.expectEqual(@as(u64, 14 * gib), disc.profile.recommended_working_set_bytes);
     try std.testing.expectEqual(@as(u32, 16), disc.profile.vram_gb);
+}
+
+test "mergeDeclaredProfile: neither same-platform nor cross-vendor branch copies host os or arch" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var m4_info: qd.probe.QdObservation = .{
+        .registry_id = 0x100000100,
+        .recommended_working_set_size = 32 * 1024 * 1024 * 1024,
+        .has_unified_memory = 1,
+        .supports_apple9 = 1,
+        .supports_metal3 = 1,
+        .os_at_least_macos_15 = 1,
+    };
+    m4_info.setName("Apple M4");
+    m4_info.setArchName("applegpu_g16g");
+    var mac_host = try qd.probe.buildMacOsHostProbe(a, "Apple M4", 10, 32 * 1024 * 1024 * 1024, "15.4", .arm64, &.{m4_info});
+    defer mac_host.deinit(a);
+
+    // 1. Same-platform branch (identity declared, no os/arch): os and arch stay .unknown / .missing.
+    {
+        var decl = try qd.parseProfileYaml(a,
+            \\schema_version: 1
+            \\vendor: apple
+            \\device_id: m4-no-os
+            \\endpoints: [metal]
+            \\
+        );
+        defer decl.deinit(a);
+        var merged = try qd.yaml.mergeDeclaredProfile(a, &mac_host.host_profile, &decl);
+        defer merged.deinit(a);
+        try std.testing.expectEqual(qd.Os.unknown, merged.os);
+        try std.testing.expectEqual(qd.Arch.unknown, merged.arch);
+        try std.testing.expectEqual(qd.Origin.missing, merged.getOrigin(.os));
+        try std.testing.expectEqual(qd.Origin.missing, merged.getOrigin(.arch));
+    }
+
+    // 2. Same-platform branch (no identity declared, e.g. tags only): os and arch still stay .unknown / .missing.
+    {
+        var decl = try qd.parseProfileYaml(a,
+            \\schema_version: 1
+            \\tags: [qualification-host]
+            \\
+        );
+        defer decl.deinit(a);
+        var merged = try qd.yaml.mergeDeclaredProfile(a, &mac_host.host_profile, &decl);
+        defer merged.deinit(a);
+        try std.testing.expectEqual(qd.Os.unknown, merged.os);
+        try std.testing.expectEqual(qd.Arch.unknown, merged.arch);
+        try std.testing.expectEqual(qd.Origin.missing, merged.getOrigin(.os));
+        try std.testing.expectEqual(qd.Origin.missing, merged.getOrigin(.arch));
+    }
+
+    // 3. Cross-vendor branch (catalog nvidia-h100 on a Mac): os and arch stay .unknown / .missing.
+    {
+        var res = try qd.resolveDevice(a, io, .{
+            .declared_device_id = "nvidia-h100",
+            .provided = &.{ "cuda", "cpu" },
+            .synthetic_host = &mac_host,
+        }, null);
+        defer res.deinit(a);
+        try std.testing.expectEqualStrings("cuda", res.backend);
+        try std.testing.expectEqual(qd.Os.unknown, res.profile.os);
+        try std.testing.expectEqual(qd.Arch.unknown, res.profile.arch);
+        try std.testing.expectEqual(qd.Origin.missing, res.profile.getOrigin(.os));
+        try std.testing.expectEqual(qd.Origin.missing, res.profile.getOrigin(.arch));
+    }
+
+    // 4. Cross-vendor partial declaration (os declared, arch omitted): os kept, arch stays .unknown.
+    {
+        var decl = try qd.parseProfileYaml(a,
+            \\schema_version: 1
+            \\vendor: nvidia
+            \\os: linux
+            \\endpoints: [cuda]
+            \\
+        );
+        defer decl.deinit(a);
+        var merged = try qd.yaml.mergeDeclaredProfile(a, &mac_host.host_profile, &decl);
+        defer merged.deinit(a);
+        try std.testing.expectEqual(qd.Os.linux, merged.os);
+        try std.testing.expectEqual(qd.Origin.declared, merged.getOrigin(.os));
+        try std.testing.expectEqual(qd.Arch.unknown, merged.arch);
+        try std.testing.expectEqual(qd.Origin.missing, merged.getOrigin(.arch));
+    }
+
+    // 5. Explicit declared os/arch (Apple catalog id and explicit file) are preserved as .declared.
+    {
+        var res = try qd.resolveDevice(a, io, .{
+            .declared_device_id = "apple-m4",
+            .provided = &.{ "metal", "cpu" },
+            .synthetic_host = &mac_host,
+        }, null);
+        defer res.deinit(a);
+        try std.testing.expectEqual(qd.Os.macos, res.profile.os);
+        try std.testing.expectEqual(qd.Arch.arm64, res.profile.arch);
+        try std.testing.expectEqual(qd.Origin.declared, res.profile.getOrigin(.os));
+        try std.testing.expectEqual(qd.Origin.declared, res.profile.getOrigin(.arch));
+    }
 }
