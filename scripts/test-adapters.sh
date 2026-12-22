@@ -541,7 +541,7 @@ test ! -e .quickpack/libs/rdna_only
 "$qpk" install --endpoint rdna4 --device "$root/packages/quickdevice/src/fixtures/gfx1201.yaml" --no-build
 test -f .quickpack/libs/rdna_only/data
 
-# A project `licenses:` policy denies adaptation of an otherwise-permissive package.
+# Under license-gate rev 3 (D1), `qpk adapt` does NOT run the license gate or read `licenses:` policy.
 # shellcheck disable=SC2031
 if ! "$external"; then
   mkdir "$tmp/adapt-deny"
@@ -557,12 +557,12 @@ package:
 licenses:
   deny: [MIT]
 YAML
-  rc=0
-  "$qpk" adapt upstream --name denied_dep --write >deny.log 2>&1 || rc=$?
-  test "$rc" -ne 0 || { cat deny.log; exit 1; }
-  grep -Fq 'LICENSE BLOCKED' deny.log || { cat deny.log; exit 1; }
-  test ! -e upstream/quickpack.yaml
-  ! grep -Eq '^(schema|package):' deny.log || { cat deny.log; exit 1; }
+  "$qpk" adapt upstream --name denied_dep --write >deny.log 2>&1 || { cat deny.log; exit 1; }
+  if grep -Fq 'LICENSE BLOCKED' deny.log; then
+    cat deny.log
+    exit 1
+  fi
+  test -f upstream/quickpack.yaml
 
   # `qpk adapt --overlay` and `qpk install` overlay field policy:
   # - Operator-typed `--overlay` path opens via `.typed` (`/abs`, `../`, and symlinks allowed).

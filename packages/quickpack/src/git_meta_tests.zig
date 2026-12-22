@@ -498,9 +498,6 @@ test "git-meta #7: URL ending in /.git is saved as asset.bin" {
     const store_root = try std.fmt.allocPrint(alloc, "{s}/store", .{abs_root});
     defer alloc.free(store_root);
 
-    var pol: license.LicensePolicy = .{ .allow_unknown = true };
-    defer pol.deinit(alloc);
-
     var dep: manifest.DepSpec = .{
         .name = try alloc.dupe(u8, "url_dotgit"),
         .kind = .asset,
@@ -513,7 +510,6 @@ test "git-meta #7: URL ending in /.git is saved as asset.bin" {
     var lock = try fetcher.installDepWithOptions(alloc, io, &dep, "cpu", .{
         .target_triple = manifest.TargetTriple{ .backend = "cpu", .os = "macos", .arch = "arm64" },
         .store_root = store_root,
-        .license_policy = &pol,
     });
     defer lock.deinit(alloc);
 
@@ -846,9 +842,12 @@ test "git-meta #12: license scan skips vendor/.GIT/x.c via predicate (control st
 
     const pkg = try std.fmt.allocPrint(alloc, "{s}/pkg", .{abs_root});
     defer alloc.free(pkg);
-    var rep = try license.checkPackageLicenseAt(alloc, io, pkg, true, null);
+    var pkg_h = try store.Dir.openPath(alloc, pkg);
+    defer pkg_h.close();
+    var rep = try license.checkPackageTree(alloc, &pkg_h, null, .{ .package_name = "pkg" });
     defer rep.deinit();
     try std.testing.expect(!rep.blocked);
+    try std.testing.expectEqual(@as(usize, 1), rep.exempt.items.len);
 
     // Control: a non-git source file with GPL-3.0-only is still blocked.
     try tmp.dir.createDirPath(io, "pkg/vendor/real");
@@ -856,7 +855,7 @@ test "git-meta #12: license scan skips vendor/.GIT/x.c via predicate (control st
         .sub_path = "pkg/vendor/real/y.c",
         .data = "// SPDX-License-Identifier: GPL-3.0-only\nint y(void) { return 0; }\n",
     });
-    var rep_ctrl = try license.checkPackageLicenseAt(alloc, io, pkg, true, null);
+    var rep_ctrl = try license.checkPackageTree(alloc, &pkg_h, null, .{ .package_name = "pkg" });
     defer rep_ctrl.deinit();
     try std.testing.expect(rep_ctrl.blocked);
 }

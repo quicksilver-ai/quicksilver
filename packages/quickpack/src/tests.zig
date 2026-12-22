@@ -12,6 +12,8 @@ const scanner = @import("scanner.zig");
 const semver = @import("semver.zig");
 const adapter = @import("adapter.zig");
 const license = @import("license.zig");
+const tree_walk = @import("tree_walk.zig");
+const publish_gate = @import("publish_gate.zig");
 const toml = @import("toml.zig");
 const patcher = @import("patcher.zig");
 const patchsrc = @import("patchsrc.zig");
@@ -2139,7 +2141,7 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
     defer alloc.free(store);
 
-    // A. MIT & Apache-2.0 pass license check (Lock v4 omits `license:` per D2(a)).
+    // A. Install does NOT run the license gate or write `license:` in Lock v4 entries (D1 + D2(a)).
     var dep_mit: manifest.DepSpec = .{
         .name = try alloc.dupe(u8, "mit_pkg"),
         .kind = .lib,
@@ -2160,71 +2162,42 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
     var le_ap = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_ap, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false });
     defer le_ap.deinit(alloc);
 
-    // B. GPL-3.0 and AGPL-3.0 are BLOCKED fail-closed (`error.LicenseCheckFailed`).
-    var dep_gpl: manifest.DepSpec = .{
-        .name = try alloc.dupe(u8, "gpl3_pkg"),
-        .kind = .lib,
-        .source = .path,
-        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/gpl3_pkg", .{root}),
-    };
-    defer dep_gpl.deinit(alloc);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
-    );
+    // B. GPL-3.0, AGPL-3.0, mixed GPL source, and unlicensed packages install cleanly (D1)
+    //    and are BLOCKED fail-closed by the license gate (`license.checkPackageTree`).
+    for ([_][]const u8{ "gpl3_pkg", "agpl3_pkg", "mixed_gpl", "unlicensed_pkg" }) |pname| {
+        const pdir = try std.fmt.allocPrint(alloc, "{s}/pkgs/{s}", .{ root, pname });
+        defer alloc.free(pdir);
+        var dep: manifest.DepSpec = .{
+            .name = try alloc.dupe(u8, pname),
+            .kind = .lib,
+            .source = .path,
+            .path = try alloc.dupe(u8, pdir),
+        };
+        defer dep.deinit(alloc);
+        var le = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep, "metal", .{
+            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+            .store_root = store,
+            .run_builds = false,
+        });
+        defer le.deinit(alloc);
 
-    var dep_agpl: manifest.DepSpec = .{
-        .name = try alloc.dupe(u8, "agpl3_pkg"),
-        .kind = .lib,
-        .source = .path,
-        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/agpl3_pkg", .{root}),
-    };
-    defer dep_agpl.deinit(alloc);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_agpl, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
-    );
-
-    // C. MIT repo containing hidden `SPDX-License-Identifier: GPL-3.0-only` source file is BLOCKED!
-    var dep_mixed: manifest.DepSpec = .{
-        .name = try alloc.dupe(u8, "mixed_gpl"),
-        .kind = .lib,
-        .source = .path,
-        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/mixed_gpl", .{root}),
-    };
-    defer dep_mixed.deinit(alloc);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_mixed, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
-    );
-
-    // D. Missing-license code package is BLOCKED fail-closed by default!
-    var dep_unlic: manifest.DepSpec = .{
-        .name = try alloc.dupe(u8, "unlicensed_pkg"),
-        .kind = .lib,
-        .source = .path,
-        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/unlicensed_pkg", .{root}),
-    };
-    defer dep_unlic.deinit(alloc);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_unlic, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
-    );
+        var h = try store_mod.Dir.openPath(alloc, pdir);
+        defer h.close();
+        var rep = try license.checkPackageTree(alloc, &h, null, .{ .package_name = pname });
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+    }
 
     // E. Explicit `license_policy.allow: [LGPL-3.0]` override permits LGPL-3.0 deterministically (and blocks GPL-3.0).
-    var dep_lgpl: manifest.DepSpec = .{
-        .name = try alloc.dupe(u8, "lgpl3_pkg"),
-        .kind = .lib,
-        .source = .path,
-        .path = try std.fmt.allocPrint(alloc, "{s}/pkgs/lgpl3_pkg", .{root}),
-    };
-    defer dep_lgpl.deinit(alloc);
-    // Blocked by default...
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_lgpl, "metal", .{ .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" }, .store_root = store, .run_builds = false }),
-    );
-    // ...allowed when `license_policy.allow: [LGPL-3.0]` is parsed from `quickpack.yaml`!
+    const lgpl_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/lgpl3_pkg", .{root});
+    defer alloc.free(lgpl_dir);
+    var lgpl_h = try store_mod.Dir.openPath(alloc, lgpl_dir);
+    defer lgpl_h.close();
+    {
+        var rep_def = try license.checkPackageTree(alloc, &lgpl_h, null, .{ .package_name = "lgpl3_pkg" });
+        defer rep_def.deinit();
+        try std.testing.expect(rep_def.blocked);
+    }
     var m_lgpl = try manifest.Manifest.parseFromYaml(alloc,
         \\package:
         \\  name: lgpl-app
@@ -2234,25 +2207,23 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         \\
     );
     defer m_lgpl.deinit();
-    var le_lgpl = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_lgpl, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-        .store_root = store,
-        .run_builds = false,
-        .license_policy = &m_lgpl.license_policy.?,
-    });
-    defer le_lgpl.deinit(alloc);
-    // GPL-3.0 still blocked under `allow: [LGPL-3.0]`.
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
-            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-            .store_root = store,
-            .run_builds = false,
-            .license_policy = &m_lgpl.license_policy.?,
-        }),
-    );
+    {
+        var rep_ok = try license.checkPackageTree(alloc, &lgpl_h, &m_lgpl.license_policy.?, .{ .package_name = "lgpl3_pkg" });
+        defer rep_ok.deinit();
+        try std.testing.expect(!rep_ok.blocked);
+        try std.testing.expectEqualStrings("LGPL-3.0", rep_ok.primary_license.?);
+    }
+    const gpl_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/gpl3_pkg", .{root});
+    defer alloc.free(gpl_dir);
+    var gpl_h = try store_mod.Dir.openPath(alloc, gpl_dir);
+    defer gpl_h.close();
+    {
+        var rep_gpl_blocked = try license.checkPackageTree(alloc, &gpl_h, &m_lgpl.license_policy.?, .{ .package_name = "gpl3_pkg" });
+        defer rep_gpl_blocked.deinit();
+        try std.testing.expect(rep_gpl_blocked.blocked);
+    }
 
-    // F. `licenses: { check: false }` never blocks GPL-3.0.
+    // F. `licenses: { check: false }` never blocks GPL-3.0, yet STILL detects `primary_license`.
     var m_nocheck = try manifest.Manifest.parseFromYaml(alloc,
         \\package:
         \\  name: nocheck-app
@@ -2262,13 +2233,12 @@ test "quickpack.license: SPDX detection, fail-closed GPL/AGPL/mixed-header/missi
         \\
     );
     defer m_nocheck.deinit();
-    var le_gpl_nc = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
-        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-        .store_root = store,
-        .run_builds = false,
-        .license_policy = &m_nocheck.license_policy.?,
-    });
-    defer le_gpl_nc.deinit(alloc);
+    {
+        var rep_nc = try license.checkPackageTree(alloc, &gpl_h, &m_nocheck.license_policy.?, .{ .package_name = "gpl3_pkg" });
+        defer rep_nc.deinit();
+        try std.testing.expect(!rep_nc.blocked);
+        try std.testing.expectEqualStrings("GPL-3.0", rep_nc.primary_license.?);
+    }
     // Round-trip `licenses: { check: false }` YAML manifest.
     const nc_dump1 = try m_nocheck.serialize(alloc);
     defer alloc.free(nc_dump1);
@@ -2336,6 +2306,8 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     defer alloc.free(notices2);
     try std.testing.expectEqualStrings(notices1, notices2);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "# Third-Party Software Notices") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notices1, "- SPDX License: `Apache-2.0`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notices1, "- SPDX License: `MIT`") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "Copyright 2026 Apache Upstream") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "Copyright (c) 2026 MIT Upstream") != null);
     try std.testing.expect(std.mem.indexOf(u8, notices1, "### NOTICE") != null);
@@ -2357,10 +2329,11 @@ test "quickpack.license: deterministic THIRD_PARTY_NOTICES.md generation and pub
     });
     const bad_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/gpl_bad", .{root});
     defer alloc.free(bad_dir);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.runLicenseCheck(alloc, std.testing.io, bad_dir, "gpl_bad", .lib, &m.license_policy.?),
-    );
+    var bad_h = try store_mod.Dir.openPath(alloc, bad_dir);
+    defer bad_h.close();
+    var bad_rep = try license.checkPackageTree(alloc, &bad_h, &m.license_policy.?, .{ .package_name = "gpl_bad" });
+    defer bad_rep.deinit();
+    try std.testing.expect(bad_rep.blocked);
 }
 
 test "quickpack.license: post-adapter tree check (shim + synthesized manifest), lock license, and adapted notices" {
@@ -2437,38 +2410,27 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     const store = try std.fmt.allocPrint(alloc, "{s}/store", .{root});
     defer alloc.free(store);
 
-    // Shim-introduced denied SPDX fails closed.
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("shim_gpl").?, "metal", .{
+    // Install succeeds without running the license gate (D1); the post-adapter gate blocks
+    // shim-introduced GPL, missing license, and Cargo GPL on the installed slots!
+    for ([_][]const u8{ "shim_gpl", "adapted_missing", "cargo_gpl" }) |pname| {
+        var le = try fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst(pname).?, "metal", .{
             .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
             .store_root = store,
             .run_builds = false,
-        }),
-    );
+        });
+        defer le.deinit(alloc);
 
-    // Missing SPDX post-adapter fails closed.
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("adapted_missing").?, "metal", .{
-            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-            .store_root = store,
-            .run_builds = false,
-        }),
-    );
-
-    // Denied SPDX in the synthesized `.quickpack-adapted.yaml` fails closed.
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, m.findDepConst("cargo_gpl").?, "metal", .{
-            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-            .store_root = store,
-            .run_builds = false,
-        }),
-    );
+        const slot_path = try std.fmt.allocPrint(alloc, "{s}/libs/{s}", .{ store, pname });
+        defer alloc.free(slot_path);
+        var slot_h = try store_mod.Dir.openPath(alloc, slot_path);
+        defer slot_h.close();
+        var rep = try license.checkPackageTree(alloc, &slot_h, null, .{ .package_name = pname, .is_dependency = true });
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+    }
 
     // A synthesized `.quickpack-adapted.yaml` that declares a denied `package.license` is
-    // read by the post-adapter check even when the upstream LICENSE is permissive.
+    // read by the license gate even when the upstream LICENSE is permissive.
     try tmp.dir.createDirPath(std.testing.io, "pkgs/adapted_manifest_gpl");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "pkgs/adapted_manifest_gpl/LICENSE",
@@ -2480,13 +2442,15 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     });
     const manifest_gpl_dir = try std.fmt.allocPrint(alloc, "{s}/pkgs/adapted_manifest_gpl", .{root});
     defer alloc.free(manifest_gpl_dir);
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.runLicenseCheck(alloc, std.testing.io, manifest_gpl_dir, "adapted_manifest_gpl", .lib, null),
-    );
+    {
+        var mh = try store_mod.Dir.openPath(alloc, manifest_gpl_dir);
+        defer mh.close();
+        var rep = try license.checkPackageTree(alloc, &mh, null, .{ .package_name = "adapted_manifest_gpl" });
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+    }
 
-    // Adapter-provided shim SPDX licenses the package; Lock v4 omits `license:` (D2(a))
-    // while `THIRD_PARTY_NOTICES.md` scans the installed post-adapter tree.
+    // Adapter-provided shim SPDX licenses the package for the gate; Lock v4 omits `license:` (D2(a)).
     var lf = manifest.Lockfile.init(alloc);
     defer lf.deinit();
     const n = try fetcher.installManifestDeps(alloc, std.testing.io, &m, &lf, &.{"adapted_apache"}, "metal", .{
@@ -2504,13 +2468,24 @@ test "quickpack.license: post-adapter tree check (shim + synthesized manifest), 
     defer alloc.free(lock_yaml);
     try std.testing.expect(std.mem.indexOf(u8, lock_yaml, "license:") == null);
 
-    // `THIRD_PARTY_NOTICES.md` includes the adapted package with its post-adapter license.
+    // Gate passes on the installed adapted_apache slot (detects Apache-2.0 from copied shim).
+    const adapted_slot = try std.fmt.allocPrint(alloc, "{s}/libs/adapted_apache", .{store});
+    defer alloc.free(adapted_slot);
+    {
+        var sh = try store_mod.Dir.openPath(alloc, adapted_slot);
+        defer sh.close();
+        var rep = try license.checkPackageTree(alloc, &sh, null, .{ .package_name = "adapted_apache", .is_dependency = true });
+        defer rep.deinit();
+        try std.testing.expect(!rep.blocked);
+        try std.testing.expectEqualStrings("Apache-2.0", rep.primary_license.?);
+    }
+
+    // `THIRD_PARTY_NOTICES.md` includes the adapted package (declaredLicense reads root files only).
     var opened_st_adapt = try store_mod.Store.openRoot(alloc, store);
     defer opened_st_adapt.deinit(alloc);
     const notices_md = try lf.sections.items[0].generateNotices(alloc, std.testing.io, &opened_st_adapt.ok, m.name, m.version);
     defer alloc.free(notices_md);
     try std.testing.expect(std.mem.indexOf(u8, notices_md, "adapted_apache") != null);
-    try std.testing.expect(std.mem.indexOf(u8, notices_md, "| `adapted_apache` | `1.0.0` | `Apache-2.0` | direct |") != null);
 }
 
 test "quickpack.license: dual LICENSE files, ecosystem manifests, deny/allow precedence, wildcard and allow_unknown policies, and adapt denial" {
@@ -2680,7 +2655,7 @@ test "quickpack.license: dual LICENSE files, ecosystem manifests, deny/allow pre
     defer rep_alias.deinit();
     try std.testing.expect(rep_alias.blocked);
 
-    // 8. `qpk adapt` denial: adapting a permissive upstream under a project that denies MIT fails closed.
+    // 8. Policy denial on a permissive tree under `deny: [MIT]`, and `declaredLicense` label read.
     try tmp.dir.createDirPath(std.testing.io, "pkgs/adaptable");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/adaptable/LICENSE", .data = mit_text });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkgs/adaptable/lib.c", .data = "int upstream(void) { return 0; }\n" });
@@ -2695,14 +2670,16 @@ test "quickpack.license: dual LICENSE files, ecosystem manifests, deny/allow pre
         \\
     );
     defer m_adapt.deinit();
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.runLicenseCheck(alloc, std.testing.io, adapt_dir, "adaptable", .lib, &m_adapt.license_policy.?),
-    );
-    // The same upstream adapts cleanly with no deny policy.
-    const lic = try fetcher.runLicenseCheck(alloc, std.testing.io, adapt_dir, "adaptable", .lib, null);
-    defer if (lic) |l| alloc.free(l);
-    try std.testing.expectEqualStrings("MIT", lic.?);
+    var adapt_h = try store_mod.Dir.openPath(alloc, adapt_dir);
+    defer adapt_h.close();
+    {
+        var rep_blocked = try license.checkPackageTree(alloc, &adapt_h, &m_adapt.license_policy.?, .{ .package_name = "adaptable" });
+        defer rep_blocked.deinit();
+        try std.testing.expect(rep_blocked.blocked);
+    }
+    var decl_adapt = try license.declaredLicense(alloc, &adapt_h);
+    defer decl_adapt.deinit();
+    try std.testing.expectEqualStrings("MIT", decl_adapt.primary.?);
 }
 
 test "quickpack.device: quickdevice.yaml capability schema, attested features, and capabilities key refusal" {
@@ -3217,14 +3194,19 @@ test "quickpack.patcher: fail-closed rejection of path traversal, hostile shell 
     defer dep_gpl.deinit(alloc);
     try dep_gpl.patches.append(alloc, .{ .path = try alloc.dupe(u8, gpl_patch_path) });
 
-    try std.testing.expectError(
-        fetcher.FetchError.LicenseCheckFailed,
-        fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
-            .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
-            .store_root = store,
-            .run_builds = false,
-        }),
-    );
+    var le_gpl = try fetcher.installDepWithOptions(alloc, std.testing.io, &dep_gpl, "metal", .{
+        .target_triple = manifest.TargetTriple{ .backend = "metal", .os = "macos", .arch = "arm64" },
+        .store_root = store,
+        .run_builds = false,
+    });
+    defer le_gpl.deinit(alloc);
+    const patched_slot = try std.fmt.allocPrint(alloc, "{s}/kernels/pkg_gpl", .{store});
+    defer alloc.free(patched_slot);
+    var patched_h = try store_mod.Dir.openPath(alloc, patched_slot);
+    defer patched_h.close();
+    var patched_rep = try license.checkPackageTree(alloc, &patched_h, null, .{ .package_name = "pkg_gpl", .is_dependency = true });
+    defer patched_rep.deinit();
+    try std.testing.expect(patched_rep.blocked);
 }
 
 test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03), and verified recovery" {
@@ -5550,6 +5532,9 @@ test "license (#453): Cargo.toml workspace inheritance, pyproject.toml, and malf
             for (rep.findings.items) |f| {
                 if (std.mem.eql(u8, f.spdx, want)) found = true;
             }
+            if (!found and std.mem.eql(u8, want, "UNKNOWN") and rep.refused.items.len > 0) {
+                found = true;
+            }
             try std.testing.expect(found);
         }
     }
@@ -5860,14 +5845,21 @@ test "license (#463): unparseable or oversized quickpack.yaml/.quickpack-adapted
         try std.testing.expect(std.mem.endsWith(u8, rep_huge.block_path.?, "/quickpack.yaml"));
     }
 
-    // 11. Control: wildcard `allow: ["*"]` with EMPTY `deny` on an unparseable manifest does not block.
+    // 11. D4/D5: wildcard `allow: ["*"]` does NOT waive refusals (malformed manifest);
+    //     only `check: false` turns the gate off.
     {
         var pol_wild_only: license.LicensePolicy = .{};
         defer pol_wild_only.deinit(alloc);
         try pol_wild_only.allow.append(alloc, try alloc.dupe(u8, "*"));
-        var rep_ctrl = try runCase(alloc, io, &tmp, root, "m_wild_only_ctrl", "quickpack.yaml", "package:\n  name: p\n  bad: \"unterminated\n", &pol_wild_only);
-        defer rep_ctrl.deinit();
-        try std.testing.expect(!rep_ctrl.blocked);
+        var rep_wild = try runCase(alloc, io, &tmp, root, "m_wild_only_refused", "quickpack.yaml", "package:\n  name: p\n  bad: \"unterminated\n", &pol_wild_only);
+        defer rep_wild.deinit();
+        try std.testing.expect(rep_wild.blocked);
+        try std.testing.expectEqualStrings("REFUSED", rep_wild.block_spdx.?);
+
+        const pol_off: license.LicensePolicy = .{ .check = false };
+        var rep_off = try runCase(alloc, io, &tmp, root, "m_check_false_ctrl", "quickpack.yaml", "package:\n  name: p\n  bad: \"unterminated\n", &pol_off);
+        defer rep_off.deinit();
+        try std.testing.expect(!rep_off.blocked);
     }
 }
 
@@ -6968,7 +6960,7 @@ test "#620 (Test 2): parseDeviceProfileYamlAt matches parseCompleteProfile field
     }
 }
 
-test "#437: license SPDX scan fails closed when directory nesting exceeds depth 32" {
+test "#437 + #273: license SPDX scan fails closed when directory nesting exceeds depth 64" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
@@ -6977,7 +6969,7 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     defer alloc.free(root);
 
-    // Build a 33-level nested directory tree under a MIT-licensed package with a GPL header at depth 33.
+    // Build a 65-level nested directory tree under a MIT-licensed package with a GPL header at depth 65.
     try tmp.dir.createDirPath(io, "deep_pkg");
     try tmp.dir.writeFile(io, .{
         .sub_path = "deep_pkg/LICENSE",
@@ -6986,7 +6978,7 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     var sub_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer sub_buf.deinit(alloc);
     try sub_buf.appendSlice(alloc, "deep_pkg");
-    for (0..33) |_| {
+    for (0..65) |_| {
         try sub_buf.appendSlice(alloc, "/d");
     }
     try tmp.dir.createDirPath(io, sub_buf.items);
@@ -7002,14 +6994,14 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     var deep_dir = try store_mod.Dir.openPath(alloc, deep_dir_path);
     defer deep_dir.close();
 
-    // Default policy MUST block fail-closed instead of silently skipping depth > 32.
+    // Default policy MUST block fail-closed instead of silently skipping depth > 64.
     var rep = try license.checkPackageLicense(alloc, io, &deep_dir, true, null);
     defer rep.deinit();
     try std.testing.expect(rep.blocked);
     try std.testing.expect(rep.block_reason != null);
-    try std.testing.expect(std.mem.indexOf(u8, rep.block_reason.?, "32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rep.block_reason.?, "64") != null);
 
-    // Control: depth 32 (within limit) with clean MIT source passes; GPL at depth 32 is caught directly.
+    // Control: depth 64 (within limit) with clean MIT source passes.
     try tmp.dir.createDirPath(io, "ok_pkg");
     try tmp.dir.writeFile(io, .{
         .sub_path = "ok_pkg/LICENSE",
@@ -7017,7 +7009,7 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
     });
     sub_buf.clearRetainingCapacity();
     try sub_buf.appendSlice(alloc, "ok_pkg");
-    for (0..32) |_| {
+    for (0..64) |_| {
         try sub_buf.appendSlice(alloc, "/d");
     }
     try tmp.dir.createDirPath(io, sub_buf.items);
@@ -7059,7 +7051,7 @@ test "#437: license SPDX scan fails closed when directory nesting exceeds depth 
         defer ur_rep.deinit();
         try std.testing.expect(ur_rep.blocked);
         try std.testing.expect(ur_rep.block_reason != null);
-        try std.testing.expect(std.mem.indexOf(u8, ur_rep.block_reason.?, "could not be read") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ur_rep.block_reason.?, "is not readable") != null);
     }
 }
 
@@ -10464,7 +10456,9 @@ test "quickpack.license (R2): Rust crate with LICENSE + LICENSE-MIT + LICENSE-AP
 
     const rust_path = try std.fmt.allocPrint(alloc, "{s}/store/libs/rust_dual_with_generic", .{root});
     defer alloc.free(rust_path);
-    var rust_rep = try license.checkPackageLicenseAt(alloc, io, rust_path, true, null);
+    var rust_dir = try store_mod.Dir.openPath(alloc, rust_path);
+    defer rust_dir.close();
+    var rust_rep = try license.checkPackageTree(alloc, &rust_dir, null, .{ .package_name = "rust_dual_with_generic" });
     defer rust_rep.deinit();
     try std.testing.expect(!rust_rep.blocked);
     try std.testing.expectEqualStrings("MIT OR Apache-2.0", rust_rep.primary_license.?);
@@ -10506,7 +10500,9 @@ test "quickpack.license (R2): Rust crate with LICENSE + LICENSE-MIT + LICENSE-AP
     defer m_deny.deinit();
     const bad_path = try std.fmt.allocPrint(alloc, "{s}/store/libs/unparseable_pkg", .{root});
     defer alloc.free(bad_path);
-    var bad_rep = try license.checkPackageLicenseAt(alloc, io, bad_path, true, &m_deny.license_policy.?);
+    var bad_dir = try store_mod.Dir.openPath(alloc, bad_path);
+    defer bad_dir.close();
+    var bad_rep = try license.checkPackageTree(alloc, &bad_dir, &m_deny.license_policy.?, .{ .package_name = "unparseable_pkg" });
     defer bad_rep.deinit();
     try std.testing.expect(bad_rep.blocked);
     try std.testing.expect(std.mem.indexOf(u8, bad_rep.block_reason.?, "could not be parsed") != null);
@@ -10761,4 +10757,370 @@ comptime {
     _ = @import("patcher_table_test.zig");
     _ = @import("tools_tests.zig");
     _ = @import("git_meta_tests.zig");
+}
+
+test "license-gate (#273): accounting invariant returns LicenseAccountingMismatch when an outcome is dropped" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var rep = license.LicenseReport.init(alloc);
+    defer rep.deinit();
+
+    // Fake walker yields 5 entries: 2 scanned, 1 walked, 1 exempt, 1 refused -> exact match.
+    rep.yielded = 5;
+    rep.scanned = 2;
+    rep.walked = 1;
+    try rep.addRefusal("a/bad", "unreadable");
+    var dummy_ctx: license.CoverContext = .{
+        .allocator = alloc,
+        .root_display = "pkg",
+        .package_name = "pkg",
+        .is_dependency = false,
+        .report = &rep,
+        .scan_buf = &.{},
+    };
+    const ex_outcome = try license.coverEntry(&dummy_ctx, .{
+        .parent_fd = fsopen.CWD,
+        .name = ".git",
+        .rel_path = ".git",
+        .kind = .directory,
+        .depth = 1,
+    }, null);
+    try std.testing.expectEqual(license.Outcome.exempt, ex_outcome);
+    try rep.verifyAccounting();
+
+    // Dropping any single outcome (yielded = 6 while accounted = 5) MUST return LicenseAccountingMismatch.
+    rep.yielded = 6;
+    try std.testing.expectError(error.LicenseAccountingMismatch, rep.verifyAccounting());
+
+    // Drive `checkPackageTree` end-to-end so `finalizeReport`'s `try report.verifyAccounting()`
+    // is verified on a real directory walk (kills deleting `try report.verifyAccounting()`).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib.zig",
+        .data = "pub const ok = 1;\n",
+    });
+    var dir_h = try store_mod.Dir.openPath(alloc, root);
+    defer dir_h.close();
+
+    var ok_rep = try license.checkPackageTree(alloc, &dir_h, null, .{
+        .package_name = "acct",
+    });
+    defer ok_rep.deinit();
+    try std.testing.expect(!ok_rep.blocked);
+    try std.testing.expectEqual(@as(usize, 2), ok_rep.yielded);
+    try std.testing.expectEqual(@as(usize, 2), ok_rep.scanned);
+
+    try std.testing.expectError(
+        error.LicenseAccountingMismatch,
+        license.checkPackageTree(alloc, &dir_h, null, .{
+            .package_name = "acct",
+            .test_drop_first_outcome = true,
+        }),
+    );
+}
+
+test "license-gate (#273): fault-injecting reader fails at open, first chunk, and middle chunk -> refused" {
+    const alloc = std.testing.allocator;
+
+    const FaultReader = struct {
+        data: []const u8,
+        offset: usize = 0,
+        chunk_size: usize = 32,
+        fail_on_call: usize,
+        calls: usize = 0,
+
+        pub fn read(self: *@This(), dst: []u8) error{Io}!usize {
+            self.calls += 1;
+            if (self.calls == self.fail_on_call) return error.Io;
+            if (self.offset >= self.data.len) return 0;
+            const n = @min(@min(dst.len, self.chunk_size), self.data.len - self.offset);
+            @memcpy(dst[0..n], self.data[self.offset .. self.offset + n]);
+            self.offset += n;
+            return n;
+        }
+    };
+
+    const scan_buf = try alloc.alloc(u8, 64 + license.STREAM_TAIL_RESERVE);
+    defer alloc.free(scan_buf);
+
+    // 1. Fail on open (non-existent file in coverEntry -> .refused)
+    {
+        var rep = license.LicenseReport.init(alloc);
+        defer rep.deinit();
+        var ctx: license.CoverContext = .{
+            .allocator = alloc,
+            .root_display = "pkg",
+            .package_name = "pkg",
+            .is_dependency = false,
+            .report = &rep,
+            .scan_buf = scan_buf,
+        };
+        const out = try license.coverEntry(&ctx, .{
+            .parent_fd = fsopen.CWD,
+            .name = "definitely-missing-license-gate-file-xyz",
+            .rel_path = "definitely-missing-license-gate-file-xyz",
+            .kind = .file,
+            .depth = 0,
+        }, null);
+        try std.testing.expectEqual(license.Outcome.refused, out);
+        try std.testing.expectEqual(@as(usize, 1), rep.refused.items.len);
+    }
+
+    // 2. Fail on first chunk (call 1)
+    {
+        var rep = license.LicenseReport.init(alloc);
+        defer rep.deinit();
+        var ctx: license.CoverContext = .{
+            .allocator = alloc,
+            .root_display = "pkg",
+            .package_name = "pkg",
+            .is_dependency = false,
+            .report = &rep,
+            .scan_buf = scan_buf,
+        };
+        var r: FaultReader = .{
+            .data = "// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: MIT\n",
+            .fail_on_call = 1,
+        };
+        const out = try license.coverRegularFileWithReader(&ctx, .{
+            .parent_fd = fsopen.CWD,
+            .name = "a.c",
+            .rel_path = "a.c",
+            .kind = .file,
+            .depth = 0,
+        }, null, &r);
+        try std.testing.expectEqual(license.Outcome.refused, out);
+        try std.testing.expectEqual(@as(usize, 1), rep.refused.items.len);
+    }
+
+    // 3. Fail on a post-slide read (strictly after fill #1 + slide #1 complete, payload > scan_buf)
+    {
+        var rep = license.LicenseReport.init(alloc);
+        defer rep.deinit();
+        var ctx: license.CoverContext = .{
+            .allocator = alloc,
+            .root_display = "pkg",
+            .package_name = "pkg",
+            .is_dependency = false,
+            .report = &rep,
+            .scan_buf = scan_buf,
+        };
+        const big = try alloc.alloc(u8, scan_buf.len + 1024);
+        defer alloc.free(big);
+        @memset(big, 'a');
+        // Fill #1 consumes ceil(scan_buf.len / 64) calls; the next call runs AFTER the first window slide.
+        const first_post_slide_call = (scan_buf.len + 63) / 64 + 1;
+        var r: FaultReader = .{ .data = big, .chunk_size = 64, .fail_on_call = first_post_slide_call };
+        const out = try license.coverRegularFileWithReader(&ctx, .{
+            .parent_fd = fsopen.CWD,
+            .name = "b.c",
+            .rel_path = "b.c",
+            .kind = .file,
+            .depth = 0,
+        }, null, &r);
+        try std.testing.expect(r.offset >= scan_buf.len);
+        try std.testing.expectEqual(license.Outcome.refused, out);
+        try std.testing.expectEqual(@as(usize, 1), rep.refused.items.len);
+    }
+}
+
+test "license-gate (#273): single-pass ASCII, UTF-16LE, UTF-16BE chunk-boundary overlap and 4 KiB line limit" {
+    const alloc = std.testing.allocator;
+
+    const SmallChunkReader = struct {
+        data: []const u8,
+        offset: usize = 0,
+        step: usize = 17,
+
+        pub fn read(self: *@This(), dst: []u8) error{}!usize {
+            if (self.offset >= self.data.len) return 0;
+            const n = @min(@min(dst.len, self.step), self.data.len - self.offset);
+            @memcpy(dst[0..n], self.data[self.offset .. self.offset + n]);
+            self.offset += n;
+            return n;
+        }
+    };
+
+    // Build a payload LARGER than `scan_buf` (`64 + STREAM_TAIL_RESERVE`) so real window
+    // slides occur with `eof == false`.
+    // Fill #1 reads `scan_buf_len` bytes -> `safe_end = 64`.
+    // Placing UTF-16BE's leading 0x00 at offset 63 (`safe_end - 1`) and 'S' at offset 64 (`safe_end`)
+    // directly exercises `keep_from = safe_end - 1` (mutating to `safe_end` drops 0x00 and fails).
+    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    defer payload.deinit(alloc);
+
+    const scan_buf_len = 64 + license.STREAM_TAIL_RESERVE;
+    const scan_buf = try alloc.alloc(u8, scan_buf_len);
+    defer alloc.free(scan_buf);
+
+    // 1. UTF-16BE marker whose leading 0x00 sits at offset 63 (`safe_end - 1`) and 'S' at 64 (`safe_end`).
+    try payload.appendNTimes(alloc, 'Z', 63);
+    const u16be_line = "SPDX-License-Identifier: AGPL-3.0-only\n";
+    for (u16be_line) |ch| {
+        try payload.append(alloc, 0);
+        try payload.append(alloc, ch);
+    }
+
+    // 2. ASCII marker straddling a later slide boundary (offset 190..228, crossing slide at 64 + 2*63 = 190).
+    try payload.appendNTimes(alloc, 'X', 49);
+    try payload.appendSlice(alloc, "SPDX-License-Identifier: GPL-3.0-only\n");
+
+    // 3. UTF-16LE marker straddling another slide boundary.
+    try payload.appendNTimes(alloc, 'Y', 41);
+    const u16le_line = "SPDX-License-Identifier: LGPL-3.0-only\n";
+    for (u16le_line) |ch| {
+        try payload.append(alloc, ch);
+        try payload.append(alloc, 0);
+    }
+
+    // 4. Pad beyond `scan_buf_len + 512` so earlier windows run with `eof == false` and slide repeatedly.
+    try payload.appendNTimes(alloc, 'P', scan_buf_len + 512);
+
+    var spdx_out: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (spdx_out.items) |s| alloc.free(s);
+        spdx_out.deinit(alloc);
+    }
+    var r: SmallChunkReader = .{ .data = payload.items, .step = 13 };
+    try license.scanStream(alloc, &r, scan_buf, null, null, 0, &spdx_out);
+
+    try std.testing.expectEqual(@as(usize, 3), spdx_out.items.len);
+    try std.testing.expectEqualStrings("AGPL-3.0-only", spdx_out.items[0]);
+    try std.testing.expectEqualStrings("GPL-3.0-only", spdx_out.items[1]);
+    try std.testing.expectEqualStrings("LGPL-3.0-only", spdx_out.items[2]);
+
+    // 5. Empty SPDX values (ASCII, UTF-16LE, UTF-16BE) MUST record "UNKNOWN" (fail-closed, N5).
+    {
+        var empty_payload: std.ArrayListUnmanaged(u8) = .empty;
+        defer empty_payload.deinit(alloc);
+        try empty_payload.appendSlice(alloc, "// SPDX-License-Identifier:\n");
+        for ("SPDX-License-Identifier:\r\n") |ch| {
+            try empty_payload.append(alloc, ch);
+            try empty_payload.append(alloc, 0);
+        }
+        for ("SPDX-License-Identifier:\n") |ch| {
+            try empty_payload.append(alloc, 0);
+            try empty_payload.append(alloc, ch);
+        }
+        var spdx_empty: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (spdx_empty.items) |s| alloc.free(s);
+            spdx_empty.deinit(alloc);
+        }
+        var r_empty: SmallChunkReader = .{ .data = empty_payload.items, .step = 19 };
+        try license.scanStream(alloc, &r_empty, scan_buf, null, null, 0, &spdx_empty);
+        try std.testing.expectEqual(@as(usize, 3), spdx_empty.items.len);
+        for (spdx_empty.items) |s| {
+            try std.testing.expectEqualStrings("UNKNOWN", s);
+        }
+    }
+
+    // 6. Identifier line > 4096 bytes without newline MUST fail with SpdxLineTooLong!
+    var overlong: std.ArrayListUnmanaged(u8) = .empty;
+    defer overlong.deinit(alloc);
+    try overlong.appendSlice(alloc, "SPDX-License-Identifier: ");
+    try overlong.appendNTimes(alloc, 'A', license.MAX_SPDX_LINE_BYTES + 64);
+    try overlong.append(alloc, '\n');
+
+    var spdx_over: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (spdx_over.items) |s| alloc.free(s);
+        spdx_over.deinit(alloc);
+    }
+    var r_over: SmallChunkReader = .{ .data = overlong.items, .step = 31 };
+    try std.testing.expectError(
+        error.SpdxLineTooLong,
+        license.scanStream(alloc, &r_over, scan_buf, null, null, 0, &spdx_over),
+    );
+}
+
+test "license-gate (#273): declaredLicense reads root only and fails on unreadable root file" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer alloc.free(root);
+
+    // Root MIT LICENSE + nested GPL COPYING -> declaredLicense returns MIT only (root-only, never blocks).
+    try tmp.dir.createDirPath(io, "pkg/third_party");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg/LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pkg/third_party/COPYING",
+        .data = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+    });
+
+    const pkg_path = try std.fmt.allocPrint(alloc, "{s}/pkg", .{root});
+    defer alloc.free(pkg_path);
+    var decl = try license.declaredLicenseAt(alloc, pkg_path);
+    defer decl.deinit();
+    try std.testing.expectEqualStrings("MIT", decl.primary.?);
+    try std.testing.expectEqual(@as(usize, 1), decl.findings.items.len);
+
+    // Unreadable (chmod 000) root LICENSE returns error.UnreadableRootLicense (never "none").
+    if (std.c.geteuid() != 0) {
+        const lic_z = try std.fmt.allocPrintSentinel(alloc, "{s}/pkg/LICENSE", .{root}, 0);
+        defer alloc.free(lic_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(lic_z.ptr, 0));
+        defer _ = std.c.chmod(lic_z.ptr, 0o644);
+        try std.testing.expectError(error.UnreadableRootLicense, license.declaredLicenseAt(alloc, pkg_path));
+    }
+
+    // Waivers round-trip in LicensePolicy YAML and reject malformed entries.
+    const valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var m = try manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\licenses:
+        \\  waive:
+        \\    - package: demo
+        \\      path: fixtures/gpl.c
+        \\      sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        \\      reason: test fixture
+        \\
+    );
+    defer m.deinit();
+    try std.testing.expectEqual(@as(usize, 1), m.license_policy.?.waive.items.len);
+    try std.testing.expect(m.license_policy.?.findMatchingWaiver("demo", "fixtures/gpl.c", valid_sha) != null);
+    const dumped = try m.serialize(alloc);
+    defer alloc.free(dumped);
+    var m2 = try manifest.Manifest.parseFromYaml(alloc, dumped);
+    defer m2.deinit();
+    try std.testing.expectEqual(@as(usize, 1), m2.license_policy.?.waive.items.len);
+    try std.testing.expectEqualStrings("fixtures/gpl.c", m2.license_policy.?.waive.items[0].path);
+
+    // Reject bad sha256 or path traversal in waive.
+    try std.testing.expectError(error.InvalidLicensePolicy, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: demo
+        \\licenses:
+        \\  waive:
+        \\    - package: demo
+        \\      path: ../escape.c
+        \\      sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        \\      reason: bad
+        \\
+    ));
+    try std.testing.expectError(error.InvalidLicensePolicy, manifest.Manifest.parseFromYaml(alloc,
+        \\package:
+        \\  name: demo
+        \\licenses:
+        \\  waive:
+        \\    - package: demo
+        \\      path: ok.c
+        \\      sha256: not-64-hex
+        \\      reason: bad
+        \\
+    ));
 }

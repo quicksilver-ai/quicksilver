@@ -14,6 +14,7 @@ scripts/ci/run-test scripts/test-qpk-patches.sh
 scripts/ci/run-test scripts/test-qpk-graph.sh
 scripts/ci/run-test scripts/test-adapters.sh
 scripts/ci/run-test scripts/test-qpk-licenses.sh
+scripts/ci/run-test scripts/test-qpk-license-gate.sh "$qpk"
 scripts/ci/run-test scripts/test-qpk-selection.sh
 scripts/ci/run-test scripts/test-qpk-metal.sh
 scripts/ci/run-test scripts/test-qpk-zig-build-cache.sh "$qpk"

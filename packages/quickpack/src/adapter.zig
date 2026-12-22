@@ -990,6 +990,7 @@ pub fn detectAndSynthesize(
     dep_kind: manifest.DepKind,
     overlay_opt: ?*const AdapterOverlay,
 ) !AdaptedPackage {
+    _ = io;
     _ = dep_kind;
     const clean_dir = std.mem.trimEnd(u8, pkg_dir, "/");
     if (clean_dir.len == 0) return error.InvalidAdapter;
@@ -1281,10 +1282,11 @@ pub fn detectAndSynthesize(
         }
     }
 
-    // Detect SPDX license so synthesized manifests carry accurate `package.license`.
-    var lic_rep = try license.checkPackageLicenseAt(allocator, io, clean_dir, true, null);
-    defer lic_rep.deinit();
-    if (lic_rep.primary_license) |pl| {
+    // Read declared root license label so synthesized manifests carry `package.license`
+    // without running the publish-time license gate.
+    var decl_lic = try license.declaredLicenseAt(allocator, clean_dir);
+    defer decl_lic.deinit();
+    if (decl_lic.primary) |pl| {
         synth.license = try allocator.dupe(u8, pl);
     }
 
