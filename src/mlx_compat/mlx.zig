@@ -11522,13 +11522,17 @@ pub fn mlx_quantized_matmul(
         const wd_box = dequantizeAdmitted(qd, w, scales, biases) catch return -1;
         const wd = arrFromBox(wd_box);
         defer _ = mlx_array_free(wd);
+        // Temporary bypass (#579): keep f32 quantized_matmul's dequant fallback on
+        // the legacy generic matmul path so `omlx.smoke.qlinear_f32` keeps its exact
+        // host-independent known-red digest across all GPUs until the f32 quantized
+        // matmul route replaces this fallback.
         if (transpose) {
             var wd_t = mlx_array_new();
             defer _ = mlx_array_free(wd_t);
             if (mlx_swapaxes(&wd_t, wd, -1, -2, s) != 0) return -1;
-            return mlx_matmul(res, x, wd_t, s);
+            return runMatmulImpl(res, x, wd_t, null, 1.0, 0.0, false);
         }
-        return mlx_matmul(res, x, wd, s);
+        return runMatmulImpl(res, x, wd, null, 1.0, 0.0, false);
     }
 
     const xb = ensureContiguousBox(boxFromArr(x).?) catch return -1;
@@ -11806,7 +11810,7 @@ fn f32MatmulMN(
     }
 }
 
-fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array, alpha: f32, beta: f32) c_int {
+fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array, alpha: f32, beta: f32, use_f32_stock_routes: bool) c_int {
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty) return -1;
@@ -12121,7 +12125,7 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
         }
     }
 
-    if (dt == .float32 and c_box == null and alpha == 1.0) {
+    if (use_f32_stock_routes and dt == .float32 and c_box == null and alpha == 1.0) {
         if (f32GemvWide(&a_work, b_work, gen_out_spec, batch, M, N, K, a_sb, b_sb) catch return -1) |out| {
             assignResult(res, out);
             return 0;
@@ -12335,12 +12339,12 @@ fn runMatmulImpl(res: *mlx_array, a: mlx_array, b: mlx_array, c_opt: ?mlx_array,
 
 pub fn mlx_matmul(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int {
     _ = s;
-    return runMatmulImpl(res, a, b, null, 1.0, 0.0);
+    return runMatmulImpl(res, a, b, null, 1.0, 0.0, true);
 }
 
 pub fn mlx_addmm(res: *mlx_array, c: mlx_array, a: mlx_array, b: mlx_array, alpha: f32, beta: f32, s: mlx_stream) callconv(.c) c_int {
     _ = s;
-    return runMatmulImpl(res, a, b, c, alpha, beta);
+    return runMatmulImpl(res, a, b, c, alpha, beta, true);
 }
 
 /// Result dtype of an affine quantized matmul, as stock computes it (ops.cpp
@@ -12466,7 +12470,7 @@ pub fn mlx_gather_mm(
 ) callconv(.c) c_int {
     _ = sorted_indices;
     // Stock gathers only when an index array is given; otherwise it returns matmul(a, b).
-    if (optionalBox(lhs_indices) == null and optionalBox(rhs_indices) == null) return runMatmulImpl(res, a, b, null, 1.0, 0.0);
+    if (optionalBox(lhs_indices) == null and optionalBox(rhs_indices) == null) return runMatmulImpl(res, a, b, null, 1.0, 0.0, true);
     const ab_raw = boxFromArr(a) orelse return -1;
     const bb_raw = boxFromArr(b) orelse return -1;
     if (ab_raw.storage == .empty or bb_raw.storage == .empty or bb_raw.meta().ndim != 3) return -1;
