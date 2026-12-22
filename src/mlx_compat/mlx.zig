@@ -11914,6 +11914,40 @@ pub fn mlx_take_along_axis(res: *mlx_array, a: mlx_array, indices: mlx_array, ax
     return 0;
 }
 
+/// One thread per index element; on a repeated index the last position along the axis wins (see the
+/// kernels). `claim` holds one word per destination, or a single unread word for a scalar value.
+fn encodePutAlongAxis(idx: *ArrayBox, vals: *ArrayBox, out: *ArrayBox, params: QsAlongAxisParams, fn_name: [:0]const u8) ext.Error!void {
+    const n_idx = std.math.cast(u32, idx.meta().elemCount()) orelse return ext.Error.InvalidShape;
+    const n_out = std.math.cast(u32, out.meta().elemCount()) orelse return ext.Error.InvalidShape;
+    const n_claim: u32 = if (params.val_is_scalar != 0) 1 else n_out;
+    const claim = try allocOutputBox(&.{std.math.cast(i32, n_claim) orelse return ext.Error.InvalidShape}, .uint32);
+    defer claim.release();
+    const Runner = struct {
+        fn run(ctx: *root.Context, enc: *ext.Encoder, it: ext.Tensor, vt: ext.Tensor, ot: ext.Tensor, ct: ext.Tensor, p: QsAlongAxisParams, ni: u32, nc: u32, nm: [:0]const u8) ext.Error!void {
+            if (p.val_is_scalar == 0) {
+                enc.setPipeline(try getElemPso(ctx.dev, &ctx.pipelines, "qs_put_along_clear"));
+                try enc.setTensor(ct, 0);
+                try enc.dispatchThreads(.{ nc, 1, 1 }, .{ @min(nc, 256), 1, 1 });
+                if (enc.recorder == null) enc.memoryBarrierBuffers();
+                enc.setPipeline(try getElemPso(ctx.dev, &ctx.pipelines, "qs_put_along_claim"));
+                try enc.setTensorReadOnly(it, 0);
+                try enc.setTensor(ct, 1);
+                try enc.setValue(QsAlongAxisParams, &p, 3);
+                try enc.dispatchThreads(.{ ni, 1, 1 }, .{ @min(ni, 256), 1, 1 });
+                if (enc.recorder == null) enc.memoryBarrierBuffers();
+            }
+            enc.setPipeline(try getElemPso(ctx.dev, &ctx.pipelines, nm));
+            try enc.setTensorReadOnly(it, 0);
+            try enc.setTensorReadOnly(vt, 1);
+            try enc.setTensor(ot, 2);
+            try enc.setValue(QsAlongAxisParams, &p, 3);
+            try enc.setTensorReadOnly(ct, 4);
+            try enc.dispatchThreads(.{ ni, 1, 1 }, .{ @min(ni, 256), 1, 1 });
+        }
+    };
+    try encodeOp(&.{ idx, vals }, &.{ out, claim }, Runner.run, .{ try idx.gpuTensor(), try vals.gpuTensor(), out.outputTensor(), claim.outputTensor(), params, n_idx, n_claim, fn_name });
+}
+
 fn runPutOrScatterAlongAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, values: mlx_array, axis: c_int, is_add: bool) c_int {
     const src_raw = deviceBoxFromArr("runPutOrScatterAlongAxis", a) orelse return -1;
     const idx_raw = deviceBoxFromArr("runPutOrScatterAlongAxis", indices) orelse return -1;
@@ -12011,6 +12045,11 @@ fn runPutOrScatterAlongAxis(res: *mlx_array, a: mlx_array, indices: mlx_array, v
             try enc.dispatchThreads(.{ lns, 1, 1 }, .{ @min(lns, 256), 1, 1 });
         }
     };
+    if (!is_add) {
+        encodePutAlongAxis(idx_c, val_box, out, params, fn_name) catch return -1;
+        assignRetained(res, out);
+        return 0;
+    }
     encodeOp(&.{ idx_c, val_box }, &.{out}, Runner.run, .{ (idx_c.gpuTensor() catch return -1), (val_box.gpuTensor() catch return -1), out.outputTensor(), params, lanes, fn_name }) catch {
         return -1;
     };

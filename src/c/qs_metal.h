@@ -71,7 +71,6 @@ QS_HIDDEN size_t qs_buffer_retain_count(void* buf);
 QS_HIDDEN void* qs_buffer_alloc(void* dev, size_t length);
 QS_HIDDEN void* qs_buffer_wrap_nocopy(void* dev, void* page_aligned_ptr, size_t page_aligned_len);
 QS_HIDDEN void* qs_buffer_retain(void* buf);
-QS_HIDDEN void qs_buffer_purge(void* buf);
 QS_HIDDEN void qs_buffer_release(void* buf);
 QS_HIDDEN void* qs_buffer_contents(void* buf);
 QS_HIDDEN size_t qs_buffer_length(void* buf);
