@@ -7,10 +7,10 @@
 //! zero HIP / `libamdhip64`, zero ROCm SDK compile-time headers).
 //!
 //! Modes:
-//!   1. Capture (`--out-table-fd <fd>=3`): populates the base-exponent LUT from the live GPU,
+//!   1. Capture (`--out-table <path>`): populates the base-exponent LUT from the live GPU,
 //!      streams all `2^32` outputs into `full_2p32_sha256` and lossless `QST1` runs/patches (plus
 //!      2-bit `exp` small-delta), runs mandatory full-domain `selfVerify()` asserting exact
-//!      agreement with `full_2p32_sha256`, and writes the verified `.bin` table to `--out-table-fd`.
+//!      agreement with `full_2p32_sha256`, and writes the verified `.bin` table to `--out-table`.
 //!   2. Verify (`--verify-sha256 <64-hex>`): sweeps all `2^32` outputs on a second `gfx1151` box
 //!      and verifies exact agreement with the recorded `full_2p32_sha256` (optionally also checking
 //!      against `--ref-table-fd <fd>=3` to report the first disagreeing `u32` input on mismatch).
@@ -33,7 +33,8 @@ const MAX_REF_TABLE_BYTES: usize = 512 * 1024 * 1024;
 const DISPATCH_TIMEOUT_NS: u64 = 10_000_000_000;
 const WORKGROUP_SIZE_X: u16 = 256;
 pub const DEFAULT_CHUNK_LEN: u32 = 1 << 24; // 16,777,216 u32s = 64 MiB
-pub const DEFAULT_MAX_PATCHES: usize = 32_000_000; // 256 MiB max patch table cap
+/// Combined `runs + patches` cap: 24M * 12B (288 MiB) + 132 MiB LUT/small_delta < 512 MiB `MAX_REF_TABLE_BYTES`.
+pub const DEFAULT_MAX_PATCHES: usize = 24_000_000;
 
 /// 16-byte kernarg layout for `k_sweep_{rcp,rsq,exp,log}_f32`.
 pub const SweepKernarg = extern struct {
@@ -51,6 +52,7 @@ comptime {
 
 pub const SweepError = hsa.HsaError || tt.TableError || error{
     InvalidConfig,
+    RefTableMetadataMismatch,
     VerifySha256Mismatch,
 };
 
@@ -134,6 +136,38 @@ fn readOutputsU32(d_out: []const u8, dst: []u32) void {
     }
 }
 
+fn captureBaseLut(
+    sess: *const hsa.HsaSession,
+    kernel: hsa.KernelInfo,
+    d_out: []u8,
+    op: tt.UnaryOp,
+    lut: []u32,
+    chunks_dispatched: *u64,
+    timed_out: *bool,
+) hsa.HsaError!void {
+    const lut_chunk: u32 = @intCast(tt.MANTISSA_COUNT);
+    std.debug.assert(d_out.len >= @as(usize, lut_chunk) * @sizeOf(u32));
+    switch (op) {
+        .rcp, .exp, .log => {
+            // Capture `e = 127` (`0x3f80_0000 .. 0x3fff_ffff`, 2^23 elements).
+            std.debug.assert(lut.len == tt.MANTISSA_COUNT);
+            try dispatchChunk(sess, kernel, d_out, 0x3F80_0000, lut_chunk, timed_out);
+            chunks_dispatched.* += 1;
+            readOutputsU32(d_out[0 .. @as(usize, lut_chunk) * 4], lut[0..tt.MANTISSA_COUNT]);
+        },
+        .rsq => {
+            // Capture `e = 126` (`0x3f00_0000`, even biased) and `e = 127` (`0x3f80_0000`, odd biased).
+            std.debug.assert(lut.len == 2 * tt.MANTISSA_COUNT);
+            try dispatchChunk(sess, kernel, d_out, 0x3F00_0000, lut_chunk, timed_out);
+            chunks_dispatched.* += 1;
+            readOutputsU32(d_out[0 .. @as(usize, lut_chunk) * 4], lut[0..tt.MANTISSA_COUNT]);
+            try dispatchChunk(sess, kernel, d_out, 0x3F80_0000, lut_chunk, timed_out);
+            chunks_dispatched.* += 1;
+            readOutputsU32(d_out[0 .. @as(usize, lut_chunk) * 4], lut[tt.MANTISSA_COUNT .. 2 * tt.MANTISSA_COUNT]);
+        },
+    }
+}
+
 pub fn runSweep(
     allocator: std.mem.Allocator,
     rt: hsa.HsaRuntime,
@@ -151,6 +185,21 @@ pub fn runSweep(
     if (!std.mem.eql(u8, &hsaco_hex, cfg.expected_hsaco_sha256)) return hsa.HsaError.HsacoSha256Mismatch;
     var hsaco_raw: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(cfg.hsaco_bytes, &hsaco_raw, .{});
+
+    // When a reference table is supplied in verify mode, cross-check its header metadata
+    // BEFORE dispatching so a wrong-op/wrong-chip/wrong-HSACO/wrong-digest table fails clearly.
+    if (cfg.ref_table) |ref_tbl| {
+        const expected_full_hex = cfg.verify_sha256 orelse return SweepError.InvalidConfig;
+        const ref_full_hex = std.fmt.bytesToHex(ref_tbl.full_sha256, .lower);
+        if (ref_tbl.op != cfg.op or
+            ref_tbl.chip != cfg.chip or
+            ref_tbl.domain_bits != cfg.domain_bits or
+            !std.mem.eql(u8, &ref_tbl.hsaco_sha256, &hsaco_raw) or
+            !std.mem.eql(u8, &ref_full_hex, expected_full_hex))
+        {
+            return SweepError.RefTableMetadataMismatch;
+        }
+    }
 
     var sess = try hsa.HsaSession.init(rt, cfg.chip.cliName());
     defer sess.deinit();
@@ -232,27 +281,7 @@ pub fn runSweep(
 
     // Pass 1 (full 2^32 domain only): capture exact base-exponent LUT directly from GPU.
     if (use_lut) {
-        switch (cfg.op) {
-            .rcp, .exp, .log => {
-                // Capture `e = 127` (`0x3f80_0000 .. 0x3fff_ffff`, 2^23 elements).
-                const lut_chunk: u32 = @intCast(tt.MANTISSA_COUNT);
-                std.debug.assert(lut_chunk <= cfg.chunk_len);
-                try dispatchChunk(&sess, kernel, d_out, 0x3F80_0000, lut_chunk, &timed_out);
-                chunks_dispatched += 1;
-                readOutputsU32(d_out[0 .. lut_chunk * 4], builder.lut[0..tt.MANTISSA_COUNT]);
-            },
-            .rsq => {
-                // Capture `e = 126` (`0x3f00_0000`, even biased) and `e = 127` (`0x3f80_0000`, odd biased).
-                const lut_chunk: u32 = @intCast(tt.MANTISSA_COUNT);
-                std.debug.assert(lut_chunk <= cfg.chunk_len);
-                try dispatchChunk(&sess, kernel, d_out, 0x3F00_0000, lut_chunk, &timed_out);
-                chunks_dispatched += 1;
-                readOutputsU32(d_out[0 .. lut_chunk * 4], builder.lut[0..tt.MANTISSA_COUNT]);
-                try dispatchChunk(&sess, kernel, d_out, 0x3F80_0000, lut_chunk, &timed_out);
-                chunks_dispatched += 1;
-                readOutputsU32(d_out[0 .. lut_chunk * 4], builder.lut[tt.MANTISSA_COUNT .. 2 * tt.MANTISSA_COUNT]);
-            },
-        }
+        try captureBaseLut(&sess, kernel, d_out, cfg.op, builder.lut, &chunks_dispatched, &timed_out);
     }
 
     // Pass 2: sweep entire `[0, 2^domain_bits)` domain in contiguous chunks.
@@ -329,7 +358,7 @@ fn usage() noreturn {
             "  --op <rcp|rsq|exp|log> \\\n" ++
             "  --chip <gfx1151> \\\n" ++
             "  --hsaco-fd <fd>=3 --expected-hsaco-sha256 <64-hex> \\\n" ++
-            "  [--out-table <path> | --verify-sha256 <64-hex> [--ref-table-fd <fd>=3 --expected-ref-table-sha256 <64-hex>]] \\\n" ++
+            "  (--out-table <path> | --verify-sha256 <64-hex> [--ref-table-fd <fd>=3 --expected-ref-table-sha256 <64-hex>]) \\\n" ++
             "  [--hsa-lib <abs-path>]\n",
         .{},
     );
@@ -399,7 +428,7 @@ pub fn main(init: std.process.Init) !void {
     if (chip != .gfx1151) usage();
     const hsaco_fd = hsaco_fd_opt orelse usage();
     const expected_hsaco = expected_hsaco_opt orelse usage();
-    if (out_table_opt != null and verify_sha_opt != null) usage();
+    if ((out_table_opt == null) == (verify_sha_opt == null)) usage();
     if ((ref_table_fd_opt != null) != (expected_ref_table_sha_opt != null)) usage();
     if (ref_table_fd_opt != null and verify_sha_opt == null) usage();
 
@@ -469,10 +498,8 @@ pub fn main(init: std.process.Init) !void {
 
     const mode_str: []const u8 = if (verify_sha_opt != null)
         "verify"
-    else if (out_table_opt != null)
-        "capture"
     else
-        "stats";
+        "capture";
 
     const log_line = try std.fmt.allocPrint(
         allocator,
@@ -640,4 +667,186 @@ test "rdna_transcendental_sweep: capture + selfVerify + serialize + second-box v
         hsa.HsaError.HsaRuntimeUnavailable,
         hsa_runtime.openLiveHsaRuntime("/nonexistent/libhsa-runtime64.so.1"),
     );
+}
+
+const FastLutMockCtx = struct {
+    bases: [2]u32 = .{ 0, 0 },
+    counts: [2]u32 = .{ 0, 0 },
+    dispatches: usize = 0,
+};
+
+fn fastLutMockHandler(ctx: ?*anyopaque, _: u64, pkt: *const hsa.KernelDispatchPacket) void {
+    const mc: *FastLutMockCtx = @ptrCast(@alignCast(ctx.?));
+    const ka: *const SweepKernarg = @ptrCast(@alignCast(pkt.kernarg_address.?));
+    if (mc.dispatches < mc.bases.len) {
+        mc.bases[mc.dispatches] = ka.base_u32;
+        mc.counts[mc.dispatches] = ka.count;
+    }
+    mc.dispatches += 1;
+    const dst: [*]u32 = @ptrFromInt(ka.out_ptr);
+    const n: usize = @intCast(ka.count);
+    // Write first, middle, and last elements deterministically (plus zero-fill via coarse alloc)
+    // and sample a strided set so Pass-1 copy integrity is verified in milliseconds.
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        dst[i] = (ka.base_u32 +% @as(u32, @intCast(i))) ^ 0x1357_2468;
+    }
+}
+
+test "rdna_transcendental_sweep: Pass-1 captureBaseLut dispatches exact e=127 (rcp) and e=126/e=127 (rsq) ranges" {
+    const a = std.testing.allocator;
+    const buf_bytes = tt.MANTISSA_COUNT * @sizeOf(u32);
+
+    // 1-band op (.rcp): single dispatch at 0x3F80_0000 of length 2^23.
+    {
+        var mock = hsa.MockState.init(a);
+        defer mock.deinit();
+        mock.kernarg_segment_size = 16;
+        var ctx: FastLutMockCtx = .{};
+        mock.handler = fastLutMockHandler;
+        mock.handler_ctx = &ctx;
+
+        var sess = try hsa.HsaSession.init(mock.runtime(), "gfx1151");
+        defer sess.deinit();
+        const hsaco_co = tt.UnaryOp.rcp.entryName();
+        const hsaco_sha = hsa.computeSha256Hex(hsaco_co);
+        const loaded = try sess.loadCodeObjectVerified(hsaco_co, &hsaco_sha);
+        defer sess.unloadCodeObject(loaded);
+        const kernel = try sess.lookupKernel(loaded, tt.UnaryOp.rcp.entryName());
+
+        const d_out = try sess.allocCoarseZeroed(buf_bytes);
+        defer sess.freeCoarse(d_out);
+        const lut = try a.alloc(u32, tt.MANTISSA_COUNT);
+        defer a.free(lut);
+
+        var chunks: u64 = 0;
+        var timed_out = false;
+        try captureBaseLut(&sess, kernel, d_out, .rcp, lut, &chunks, &timed_out);
+        try std.testing.expectEqual(@as(u64, 1), chunks);
+        try std.testing.expectEqual(@as(usize, 1), ctx.dispatches);
+        try std.testing.expectEqual(@as(u32, 0x3F80_0000), ctx.bases[0]);
+        try std.testing.expectEqual(@as(u32, tt.MANTISSA_COUNT), ctx.counts[0]);
+        try std.testing.expectEqual(@as(u32, 0x3F80_0000 ^ 0x1357_2468), lut[0]);
+        try std.testing.expectEqual(@as(u32, 0x3FFF_FFFF ^ 0x1357_2468), lut[tt.MANTISSA_COUNT - 1]);
+    }
+
+    // 2-band op (.rsq): two dispatches at 0x3F00_0000 (even) and 0x3F80_0000 (odd), 2^23 each.
+    {
+        var mock = hsa.MockState.init(a);
+        defer mock.deinit();
+        mock.kernarg_segment_size = 16;
+        var ctx: FastLutMockCtx = .{};
+        mock.handler = fastLutMockHandler;
+        mock.handler_ctx = &ctx;
+
+        var sess = try hsa.HsaSession.init(mock.runtime(), "gfx1151");
+        defer sess.deinit();
+        const hsaco_co = tt.UnaryOp.rsq.entryName();
+        const hsaco_sha = hsa.computeSha256Hex(hsaco_co);
+        const loaded = try sess.loadCodeObjectVerified(hsaco_co, &hsaco_sha);
+        defer sess.unloadCodeObject(loaded);
+        const kernel = try sess.lookupKernel(loaded, tt.UnaryOp.rsq.entryName());
+
+        const d_out = try sess.allocCoarseZeroed(buf_bytes);
+        defer sess.freeCoarse(d_out);
+        const lut = try a.alloc(u32, 2 * tt.MANTISSA_COUNT);
+        defer a.free(lut);
+
+        var chunks: u64 = 0;
+        var timed_out = false;
+        try captureBaseLut(&sess, kernel, d_out, .rsq, lut, &chunks, &timed_out);
+        try std.testing.expectEqual(@as(u64, 2), chunks);
+        try std.testing.expectEqual(@as(usize, 2), ctx.dispatches);
+        try std.testing.expectEqual(@as(u32, 0x3F00_0000), ctx.bases[0]);
+        try std.testing.expectEqual(@as(u32, 0x3F80_0000), ctx.bases[1]);
+        try std.testing.expectEqual(@as(u32, 0x3F00_0000 ^ 0x1357_2468), lut[0]);
+        try std.testing.expectEqual(@as(u32, 0x3F7F_FFFF ^ 0x1357_2468), lut[tt.MANTISSA_COUNT - 1]);
+        try std.testing.expectEqual(@as(u32, 0x3F80_0000 ^ 0x1357_2468), lut[tt.MANTISSA_COUNT]);
+        try std.testing.expectEqual(@as(u32, 0x3FFF_FFFF ^ 0x1357_2468), lut[2 * tt.MANTISSA_COUNT - 1]);
+    }
+}
+
+test "rdna_transcendental_sweep: verify mode rejects ref_table with mismatched op/chip/hsaco/full_sha256" {
+    const a = std.testing.allocator;
+    const domain_bits: u32 = 10;
+    const chunk_len: u32 = 1024;
+    const hsaco_co = tt.UnaryOp.rcp.entryName();
+    const hsaco_sha = hsa.computeSha256Hex(hsaco_co);
+
+    var mock = hsa.MockState.init(a);
+    defer mock.deinit();
+    mock.kernarg_segment_size = 16;
+    var ctx: MockSweepCtx = .{ .op = .rcp };
+    mock.handler = mockSweepHandler;
+    mock.handler_ctx = &ctx;
+
+    var cap = try runSweep(a, mock.runtime(), .{
+        .op = .rcp,
+        .chip = .gfx1151,
+        .hsaco_bytes = hsaco_co,
+        .expected_hsaco_sha256 = &hsaco_sha,
+        .domain_bits = domain_bits,
+        .chunk_len = chunk_len,
+        .emit_table = true,
+    });
+    defer cap.deinit(a);
+
+    var ref_tbl = try tt.TranscendentalTable.deserializeVerified(a, cap.table_bytes.?, &cap.table_sha256.?);
+    defer ref_tbl.deinit(a);
+
+    // Wrong op
+    var wrong_op = ref_tbl;
+    wrong_op.op = .log;
+    try std.testing.expectError(SweepError.RefTableMetadataMismatch, runSweep(a, mock.runtime(), .{
+        .op = .rcp,
+        .chip = .gfx1151,
+        .hsaco_bytes = hsaco_co,
+        .expected_hsaco_sha256 = &hsaco_sha,
+        .domain_bits = domain_bits,
+        .chunk_len = chunk_len,
+        .verify_sha256 = &cap.full_sha256,
+        .ref_table = &wrong_op,
+    }));
+
+    // Wrong chip
+    var wrong_chip = ref_tbl;
+    wrong_chip.chip = .gfx1201;
+    try std.testing.expectError(SweepError.RefTableMetadataMismatch, runSweep(a, mock.runtime(), .{
+        .op = .rcp,
+        .chip = .gfx1151,
+        .hsaco_bytes = hsaco_co,
+        .expected_hsaco_sha256 = &hsaco_sha,
+        .domain_bits = domain_bits,
+        .chunk_len = chunk_len,
+        .verify_sha256 = &cap.full_sha256,
+        .ref_table = &wrong_chip,
+    }));
+
+    // Wrong hsaco_sha256
+    var wrong_hsaco = ref_tbl;
+    wrong_hsaco.hsaco_sha256[0] ^= 0xFF;
+    try std.testing.expectError(SweepError.RefTableMetadataMismatch, runSweep(a, mock.runtime(), .{
+        .op = .rcp,
+        .chip = .gfx1151,
+        .hsaco_bytes = hsaco_co,
+        .expected_hsaco_sha256 = &hsaco_sha,
+        .domain_bits = domain_bits,
+        .chunk_len = chunk_len,
+        .verify_sha256 = &cap.full_sha256,
+        .ref_table = &wrong_hsaco,
+    }));
+
+    // Wrong full_sha256
+    var wrong_full = ref_tbl;
+    wrong_full.full_sha256[0] ^= 0xFF;
+    try std.testing.expectError(SweepError.RefTableMetadataMismatch, runSweep(a, mock.runtime(), .{
+        .op = .rcp,
+        .chip = .gfx1151,
+        .hsaco_bytes = hsaco_co,
+        .expected_hsaco_sha256 = &hsaco_sha,
+        .domain_bits = domain_bits,
+        .chunk_len = chunk_len,
+        .verify_sha256 = &cap.full_sha256,
+        .ref_table = &wrong_full,
+    }));
 }

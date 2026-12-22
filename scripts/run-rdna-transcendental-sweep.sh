@@ -83,10 +83,17 @@ validate_sha64() {
 
 file_sha256() {
     local path="$1"
+    if [ ! -f "$path" ]; then
+        echo "[run-rdna-sweep] ERROR: file_sha256 target missing: ${path}" >&2
+        return 1
+    fi
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$path" | awk '{print $1}'
-    else
+    elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$path" | awk '{print $1}'
+    else
+        echo "[run-rdna-sweep] ERROR: neither sha256sum nor shasum found in PATH" >&2
+        return 1
     fi
 }
 
@@ -413,7 +420,19 @@ run_sweep_batch() {
             exit "$rc"
         fi
         if [ "$VERIFY_COUNT" -eq 0 ]; then
-            printf '%s  v_%s_f32.bin\n' "$(file_sha256 "${OUT_DIR}/v_${op}_f32.bin")" "$op" >> "$tables_sha"
+            local out_path="${OUT_DIR}/v_${op}_f32.bin"
+            if [ ! -f "$out_path" ] || [ ! -s "$out_path" ]; then
+                printf '[run-rdna-sweep] FAIL op=%s reason=missing_or_empty_table path=%s log=%s\n' "$op" "$out_path" "$klog" | tee -a "$SUMMARY_LOG"
+                printf '[run-rdna-sweep] batch_status=FAIL failed_op=%s exit_code=1 out_dir=%s\n' "$op" "$OUT_DIR" | tee -a "$SUMMARY_LOG"
+                exit 1
+            fi
+            local tbl_sha=""
+            if ! tbl_sha="$(file_sha256 "$out_path")" || ! [[ "$tbl_sha" =~ ^[0-9a-f]{64}$ ]]; then
+                printf '[run-rdna-sweep] FAIL op=%s reason=table_hash_failed path=%s log=%s\n' "$op" "$out_path" "$klog" | tee -a "$SUMMARY_LOG"
+                printf '[run-rdna-sweep] batch_status=FAIL failed_op=%s exit_code=1 out_dir=%s\n' "$op" "$OUT_DIR" | tee -a "$SUMMARY_LOG"
+                exit 1
+            fi
+            printf '%s  v_%s_f32.bin\n' "$tbl_sha" "$op" >> "$tables_sha"
         fi
         printf '[run-rdna-sweep] PASS op=%s log=%s\n' "$op" "$klog" | tee -a "$SUMMARY_LOG"
     done

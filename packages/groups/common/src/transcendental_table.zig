@@ -7,10 +7,12 @@
 //!     in fast unit tests), with ZERO unverified compression assumptions.
 //!   - Every table records `full_sha256` (ground-truth SHA-256 of the raw little-endian `u32`
 //!     GPU output stream across the full domain) and `hsaco_sha256` (pinned LLVM 19 HSACO).
-//!   - Before serialization, `selfVerify()` reconstructs every output via `lookup()` and asserts
-//!     `reconstructed_sha256 == full_sha256`. Any single-bit mismatch fails closed.
-//!   - Table files are stored outside the public repository; consumers verify the table file's
-//!     SHA-256 before loading (`deserializeVerified`).
+//!   - Before serialization, `selfVerify()` checks internal consistency by reconstructing every
+//!     output via `lookup()` and asserting `reconstructed_sha256 == full_sha256`. Any single-bit
+//!     compression or lookup error fails closed.
+//!   - Table files are stored outside the public repository; external trust anchors are the
+//!     caller-supplied file SHA-256 verified by `deserializeVerified` and the second-box
+//!     `--verify-sha256` check against `full_sha256`.
 
 const std = @import("std");
 
@@ -584,6 +586,10 @@ pub const TableBuilder = struct {
         if (!self.pending_active) return;
         self.pending_active = false;
         if (self.pending_len >= 3) {
+            if (self.runs.items.len + self.patches.items.len >= self.max_patches) {
+                self.patch_limit_hit = true;
+                return;
+            }
             try self.runs.append(self.allocator, .{
                 .start = self.pending_start,
                 .len = self.pending_len,
@@ -592,7 +598,7 @@ pub const TableBuilder = struct {
         } else {
             var i: u32 = 0;
             while (i < self.pending_len) : (i += 1) {
-                if (self.patches.items.len >= self.max_patches) {
+                if (self.runs.items.len + self.patches.items.len >= self.max_patches) {
                     self.patch_limit_hit = true;
                     return;
                 }
@@ -690,9 +696,10 @@ pub const TableBuilder = struct {
 
         const full_sha = self.finalizeFullSha256();
         const runs_slice = try self.runs.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(runs_slice);
-        const patches_slice = try self.patches.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(patches_slice);
+        const patches_slice = self.patches.toOwnedSlice(self.allocator) catch |err| {
+            self.allocator.free(runs_slice);
+            return err;
+        };
 
         var tbl = TranscendentalTable{
             .op = self.op,
@@ -804,4 +811,217 @@ test "transcendental_table: exp small-delta 2-bit encoding handles -1/0/+1/escap
     try std.testing.expectEqual(@as(u2, 2), getTwoBit(&delta_buf, 7));
     try std.testing.expectEqual(@as(?usize, null), expSmallDeltaBitIndex(0x3F80_0000)); // e=127
     try std.testing.expectEqual(@as(?usize, 0), expSmallDeltaBitIndex(EXP_SMALL_MIN_E << 23));
+}
+
+test "transcendental_table: finishVerified selfVerify failure frees cleanly without double-free" {
+    const a = std.testing.allocator;
+    const domain_bits: u32 = 10; // 1024 inputs
+    const count: usize = 1 << domain_bits;
+    const hsaco_sha: [32]u8 = @splat(0x42);
+
+    var builder = try TableBuilder.init(a, .rcp, .gfx1151, domain_bits, hsaco_sha, false, false, 64);
+    defer builder.deinit();
+
+    const outputs = try a.alloc(u32, count);
+    defer a.free(outputs);
+    for (0..count) |i| {
+        var y = ieeeF64Ref(.rcp, @intCast(i));
+        if (i >= 10 and i < 16) {
+            y = 0x3F80_0009; // run
+        } else if (i == 42) {
+            y = y +% 1; // patch
+        }
+        outputs[i] = y;
+    }
+    try builder.feedChunk(0, outputs);
+    try std.testing.expect(builder.runs.items.len >= 1);
+    try std.testing.expect(builder.patches.items.len >= 1);
+
+    // Tamper a patch after hashing so `selfVerify()` fails inside `finishVerified()`.
+    // Must return `SelfVerifyMismatch` with zero double-free and zero leak under `std.testing.allocator`.
+    builder.patches.items[0].val ^= 0x1;
+    try std.testing.expectError(TableError.SelfVerifyMismatch, builder.finishVerified());
+}
+
+test "transcendental_table: max_patches caps runs as well as single patches" {
+    const a = std.testing.allocator;
+    const hsaco_sha: [32]u8 = @splat(0x33);
+    var builder = try TableBuilder.init(a, .rcp, .gfx1151, 8, hsaco_sha, false, false, 1);
+    defer builder.deinit();
+
+    var outputs: [256]u32 = undefined;
+    for (0..256) |i| {
+        outputs[i] = ieeeF64Ref(.rcp, @intCast(i));
+    }
+    // Two disjoint 4-element runs exceed max_patches=1.
+    for (10..14) |i| outputs[i] = 0x3F80_0001;
+    for (20..24) |i| outputs[i] = 0x3F80_0002;
+    try builder.feedChunk(0, &outputs);
+    try std.testing.expectError(TableError.PatchLimitExceeded, builder.finishVerified());
+}
+
+test "transcendental_table: full-domain LUT predict/lookup across exponent bands and exp small-delta codes 0/1/2/3" {
+    const a = std.testing.allocator;
+    const sampled_mants = [_]u32{ 0, 1, 0x00_0007, 0x12_3456, 0x3F_FFFF, 0x40_0000, 0x7F_FFFF };
+
+    // 1. `.rcp` LUT branch: plant a 1-ULP quirk in `lut[m]` at e=127, verify exponent scaling
+    //    `out_e = base_e + 127 - e` across signs and exponent bands (kills `127 -> 128` mutant).
+    {
+        const lut = try a.alloc(u32, MANTISSA_COUNT);
+        defer a.free(lut);
+        @memset(lut, 0);
+        for (sampled_mants) |m| {
+            // Quirk LSB of mantissa (keeping exponent intact) so LUT path differs from `ieeeF64Ref`.
+            lut[m] = ieeeF64Ref(.rcp, 0x3F80_0000 | m) ^ 1;
+        }
+        const tbl = TranscendentalTable{
+            .op = .rcp,
+            .chip = .gfx1151,
+            .domain_bits = 32,
+            .full_sha256 = @splat(0),
+            .hsaco_sha256 = @splat(0),
+            .lut = lut,
+            .small_delta = &.{},
+            .runs = &.{},
+            .patches = &.{},
+        };
+        for ([_]u32{ 0, 1 }) |sign| {
+            for ([_]u32{ 2, 10, 64, 126, 127, 128, 200, 252 }) |e| {
+                for (sampled_mants) |m| {
+                    const x: u32 = (sign << 31) | (e << 23) | m;
+                    const want = ieeeF64Ref(.rcp, x) ^ 1;
+                    try std.testing.expectEqual(@as(?u32, want), predict(.rcp, lut, &.{}, x));
+                    try std.testing.expectEqual(want, tbl.lookup(x));
+                }
+            }
+        }
+        // Out-of-band exponents (`e < 2` or `e > 252`) fall back to `ieeeF64Ref`.
+        try std.testing.expectEqual(
+            @as(?u32, ieeeF64Ref(.rcp, (1 << 23) | 0x12_3456)),
+            predict(.rcp, lut, &.{}, (1 << 23) | 0x12_3456),
+        );
+        try std.testing.expectEqual(
+            @as(?u32, ieeeF64Ref(.rcp, (253 << 23) | 0x12_3456)),
+            predict(.rcp, lut, &.{}, (253 << 23) | 0x12_3456),
+        );
+    }
+
+    // 2. `.rsq` LUT branch: distinct quirks for even (`e=126`) vs odd (`e=127`) exponent parities.
+    {
+        const lut = try a.alloc(u32, 2 * MANTISSA_COUNT);
+        defer a.free(lut);
+        @memset(lut, 0);
+        for (sampled_mants) |m| {
+            lut[m] = ieeeF64Ref(.rsq, 0x3F00_0000 | m) ^ 1; // even biased e=126
+            lut[MANTISSA_COUNT + m] = ieeeF64Ref(.rsq, 0x3F80_0000 | m) ^ 2; // odd biased e=127
+        }
+        for ([_]u32{ 2, 3, 124, 125, 126, 127, 128, 129, 252, 253 }) |e| {
+            const quirk: u32 = if ((e & 1) == 0) 1 else 2;
+            for (sampled_mants) |m| {
+                const x: u32 = (e << 23) | m;
+                const want = ieeeF64Ref(.rsq, x) ^ quirk;
+                try std.testing.expectEqual(@as(?u32, want), predict(.rsq, lut, &.{}, x));
+            }
+        }
+    }
+
+    // 3. `.log` LUT branch: plant 1-ULP quirk in `lut[m]` at e=127, verify `k_f + base_f`.
+    {
+        const lut = try a.alloc(u32, MANTISSA_COUNT);
+        defer a.free(lut);
+        @memset(lut, 0);
+        for (sampled_mants) |m| {
+            // Pick non-zero mantissa so `base_f` is non-zero and quirk survives small integer adds.
+            lut[m] = ieeeF64Ref(.log, 0x3F80_0000 | m) ^ 1;
+        }
+        for ([_]u32{ 1, 50, 126, 127, 128, 200, 254 }) |e| {
+            const k_f: f32 = @floatFromInt(@as(i32, @intCast(e)) - 127);
+            for (sampled_mants) |m| {
+                const x: u32 = (e << 23) | m;
+                const base_f: f32 = @bitCast(lut[m]);
+                const want: u32 = @bitCast(k_f + base_f);
+                try std.testing.expectEqual(@as(?u32, want), predict(.log, lut, &.{}, x));
+            }
+        }
+    }
+
+    // 4. `.exp` LUT branch (`e >= 127`) AND `small_delta` 2-bit encode/decode/escape (`e in 103..126`).
+    {
+        const hsaco_sha: [32]u8 = @splat(0x77);
+        var builder = try TableBuilder.init(a, .exp, .gfx1151, 32, hsaco_sha, true, true, 64);
+        defer builder.deinit();
+
+        // Populate `.exp` base LUT at exact fractional indices for `x = 2.5` (`frac=0.5`, `f_idx=0x400000`)
+        // and `x = -3.75` (`fl=-4`, `frac=0.25`, `f_idx=0x200000`).
+        const idx_half: u32 = 0x40_0000;
+        const idx_quarter: u32 = 0x20_0000;
+        builder.lut[idx_half] = ieeeF64Ref(.exp, 0x3F80_0000 | idx_half) ^ 1;
+        builder.lut[idx_quarter] = ieeeF64Ref(.exp, 0x3F80_0000 | idx_quarter) ^ 1;
+
+        const x_pos: u32 = @bitCast(@as(f32, 2.5));
+        const x_neg: u32 = @bitCast(@as(f32, -3.75));
+        try std.testing.expectEqual(@as(?u32, ieeeF64Ref(.exp, x_pos) ^ 1), predict(.exp, builder.lut, builder.small_delta, x_pos));
+        try std.testing.expectEqual(@as(?u32, ieeeF64Ref(.exp, x_neg) ^ 1), predict(.exp, builder.lut, builder.small_delta, x_neg));
+
+        // Exercise `TableBuilder.feedChunk` on `e = EXP_SMALL_MIN_E` (103) and `e = EXP_SMALL_MAX_E` (126),
+        // both signs, covering all four 2-bit codes (0: ref, 1: ref+%1, 2: ref-%1, 3: escape->patch).
+        // Kills `code 1 -> ref +% 2` mutant directly.
+        const base_e103: u32 = EXP_SMALL_MIN_E << 23;
+        const refs = [4]u32{
+            ieeeF64Ref(.exp, base_e103 + 0),
+            ieeeF64Ref(.exp, base_e103 + 1),
+            ieeeF64Ref(.exp, base_e103 + 2),
+            ieeeF64Ref(.exp, base_e103 + 3),
+        };
+        const simulated = [4]u32{
+            refs[0], // code 0: exact
+            refs[1] +% 1, // code 1: +1 ULP
+            refs[2] -% 1, // code 2: -1 ULP
+            refs[3] +% 5, // code 3: escape -> recorded in patches
+        };
+        builder.next_expected_x = base_e103;
+        try builder.feedChunk(base_e103, &simulated);
+        try builder.flushPending();
+
+        // Check encoded 2-bit codes.
+        for (0..4) |k| {
+            const idx = expSmallDeltaBitIndex(base_e103 + @as(u32, @intCast(k))).?;
+            try std.testing.expectEqual(@as(u2, @intCast(k)), getTwoBit(builder.small_delta, idx));
+        }
+        // Only the code-3 escape creates a patch.
+        try std.testing.expectEqual(@as(usize, 1), builder.patches.items.len);
+        try std.testing.expectEqual(base_e103 + 3, builder.patches.items[0].key);
+        try std.testing.expectEqual(simulated[3], builder.patches.items[0].val);
+
+        // `predict()` returns exact values for codes 0/1/2 and `null` for code 3.
+        try std.testing.expectEqual(@as(?u32, simulated[0]), predict(.exp, builder.lut, builder.small_delta, base_e103 + 0));
+        try std.testing.expectEqual(@as(?u32, simulated[1]), predict(.exp, builder.lut, builder.small_delta, base_e103 + 1));
+        try std.testing.expectEqual(@as(?u32, simulated[2]), predict(.exp, builder.lut, builder.small_delta, base_e103 + 2));
+        try std.testing.expectEqual(@as(?u32, null), predict(.exp, builder.lut, builder.small_delta, base_e103 + 3));
+
+        // `TranscendentalTable.lookup()` reconstructs all 4 values bit-identically (code 3 hits patch).
+        const tbl = TranscendentalTable{
+            .op = .exp,
+            .chip = .gfx1151,
+            .domain_bits = 32,
+            .full_sha256 = @splat(0),
+            .hsaco_sha256 = hsaco_sha,
+            .lut = builder.lut,
+            .small_delta = builder.small_delta,
+            .runs = builder.runs.items,
+            .patches = builder.patches.items,
+        };
+        for (0..4) |k| {
+            try std.testing.expectEqual(simulated[k], tbl.lookup(base_e103 + @as(u32, @intCast(k))));
+        }
+
+        // Also check negative sign + upper exponent bound (`e = EXP_SMALL_MAX_E = 126`).
+        const neg_e126: u32 = (1 << 31) | (EXP_SMALL_MAX_E << 23) | 0x55_AA00;
+        const neg_ref = ieeeF64Ref(.exp, neg_e126);
+        const neg_idx = expSmallDeltaBitIndex(neg_e126).?;
+        setTwoBit(builder.small_delta, neg_idx, 1);
+        try std.testing.expectEqual(@as(?u32, neg_ref +% 1), predict(.exp, builder.lut, builder.small_delta, neg_e126));
+        setTwoBit(builder.small_delta, neg_idx, 2);
+        try std.testing.expectEqual(@as(?u32, neg_ref -% 1), predict(.exp, builder.lut, builder.small_delta, neg_e126));
+    }
 }
