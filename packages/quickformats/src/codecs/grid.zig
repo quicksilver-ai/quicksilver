@@ -14,6 +14,7 @@ const nf4 = @import("nf4.zig");
 pub const QuantFormat = registry.QuantFormat;
 
 pub const GroupGridKind = enum {
+    passthrough_f32,
     passthrough_f16,
     passthrough_bf16,
     uniform_int,
@@ -41,7 +42,7 @@ pub fn isHintFormat(fmt: QuantFormat) bool {
 /// Sub-group granularity sharing one scalar grid inside `fmt.blockSize()`.
 pub fn subGroupSize(fmt: QuantFormat) usize {
     return switch (fmt) {
-        .fp16, .bf16 => 1,
+        .fp32, .fp16, .bf16 => 1,
         .nvfp4, .hint4l_g16_h256, .gguf_q6_k, .gguf_q3_k, .gguf_q2_k => 16,
         .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4, .hint4m_g32_h256, .mlx_q4_g32, .gguf_q8_0, .q8_1_f32, .gguf_q4_0, .gguf_q5_k, .gguf_q4_k => 32,
         .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q3_g64, .mlx_q2_g64, .nf4_g64 => 64,
@@ -62,6 +63,7 @@ fn affineParam(src: []const f32, max_q: f32) GroupParam {
 /// Computes per-subgroup `GroupParam`s for one contiguous format block of length `fmt.blockSize()`.
 pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []GroupParam) void {
     switch (fmt) {
+        .fp32 => out_params[0] = .{ .kind = .passthrough_f32, .scale = 1.0, .bias = 0.0, .qmin = 0.0, .qmax = 0.0 },
         .fp16 => out_params[0] = .{ .kind = .passthrough_f16, .scale = 1.0, .bias = 0.0, .qmin = 0.0, .qmax = 0.0 },
         .bf16 => out_params[0] = .{ .kind = .passthrough_bf16, .scale = 1.0, .bias = 0.0, .qmin = 0.0, .qmax = 0.0 },
         .fp8_e4m3 => {
@@ -147,7 +149,7 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
         .mlx_q3_g64 => out_params[0] = affineParam(blk_src, 7.0),
         .mlx_q2_g64 => out_params[0] = affineParam(blk_src, 3.0),
         .gguf_q8_0 => {
-            const d = common.roundToF16(common.finiteAmax(blk_src) / 127.0);
+            const d = common.roundScaleToF16(common.finiteAmax(blk_src) / 127.0);
             out_params[0] = .{ .kind = .uniform_int, .scale = d, .bias = 0.0, .qmin = -127.0, .qmax = 127.0 };
         },
         .q8_1_f32 => {
@@ -167,7 +169,7 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
             };
         },
         .gguf_q4_0 => {
-            const d = common.roundToF16(common.finiteAmax(blk_src) / 7.0);
+            const d = common.roundScaleToF16(common.finiteAmax(blk_src) / 7.0);
             out_params[0] = .{ .kind = .uniform_int, .scale = d, .bias = 0.0, .qmin = -8.0, .qmax = 7.0 };
         },
         .gguf_q6_k => {
@@ -177,7 +179,7 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
                 sub_sc[g] = common.finiteAmax(blk_src[g * 16 .. (g + 1) * 16]) / 31.0;
                 max_sc = @max(max_sc, sub_sc[g]);
             }
-            const d = common.roundToF16(max_sc / 127.0);
+            const d = common.roundScaleToF16(max_sc / 127.0);
             for (0..16) |g| {
                 const sc = common.safeDivRoundClamp(sub_sc[g], d, -127.0, 127.0);
                 out_params[g] = .{ .kind = .uniform_int, .scale = d * sc, .bias = 0.0, .qmin = -32.0, .qmax = 31.0 };
@@ -198,8 +200,8 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
                 max_sc = @max(max_sc, sub_sc[g]);
                 max_mn = @max(max_mn, sub_mn[g]);
             }
-            const d = common.roundToF16(max_sc / 63.0);
-            const dmin = common.roundToF16(max_mn / 63.0);
+            const d = common.roundScaleToF16(max_sc / 63.0);
+            const dmin = common.roundScaleToF16(max_mn / 63.0);
             for (0..8) |g| {
                 const qsc = common.safeDivRoundClamp(sub_sc[g], d, 0.0, 63.0);
                 const qmn = common.safeDivRoundClamp(sub_mn[g], dmin, 0.0, 63.0);
@@ -216,7 +218,7 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
                 sub_sc[g] = @max(need_neg, need_pos);
                 max_sc = @max(max_sc, sub_sc[g]);
             }
-            const d = common.roundToF16(max_sc / 31.0);
+            const d = common.roundScaleToF16(max_sc / 31.0);
             for (0..16) |g| {
                 const sc = common.safeDivRoundClamp(sub_sc[g], d, -32.0, 31.0);
                 out_params[g] = .{ .kind = .uniform_int, .scale = d * sc, .bias = 0.0, .qmin = -4.0, .qmax = 3.0 };
@@ -236,8 +238,8 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
                 max_sc = @max(max_sc, sub_sc[g]);
                 max_mn = @max(max_mn, sub_mn[g]);
             }
-            const d = common.roundToF16(max_sc / 15.0);
-            const dmin = common.roundToF16(max_mn / 15.0);
+            const d = common.roundScaleToF16(max_sc / 15.0);
+            const dmin = common.roundScaleToF16(max_mn / 15.0);
             for (0..16) |g| {
                 const qsc = common.safeDivRoundClamp(sub_sc[g], d, 0.0, 15.0);
                 const qmn = common.safeDivRoundClamp(sub_mn[g], dmin, 0.0, 15.0);
@@ -249,12 +251,12 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
             const adj_lo = @min(mm.lo, 0.0);
             const adj_hi = @max(mm.hi, 0.0);
             const span = adj_hi - adj_lo;
-            const eff_s = common.roundToF16(if (span > 0.0) span / 15.0 else 0.0);
+            const eff_s = common.roundScaleToF16(if (span > 0.0) span / 15.0 else 0.0);
             const zp = common.safeDivRoundClamp(-adj_lo, eff_s, 0.0, 15.0);
             out_params[0] = .{ .kind = .uniform_int, .scale = eff_s, .bias = -(zp * eff_s), .qmin = 0.0, .qmax = 15.0 };
         },
         .nf4_g64 => {
-            const eff_am = common.roundToF16(common.finiteAmax(blk_src));
+            const eff_am = common.roundScaleToF16(common.finiteAmax(blk_src));
             out_params[0] = .{ .kind = .nf4, .scale = eff_am, .bias = 0.0, .qmin = 0.0, .qmax = 15.0 };
         },
         .bitnet_i2_s => {
@@ -272,7 +274,8 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
 pub fn quantizeScalar(v: f32, param: GroupParam) f32 {
     if (!std.math.isFinite(v)) return 0.0;
     return switch (param.kind) {
-        .passthrough_f16 => common.roundToF16(v),
+        .passthrough_f32 => v,
+        .passthrough_f16 => common.bitsToF16(common.f32ToF16Bits(v)),
         .passthrough_bf16 => common.roundToBf16(v),
         .uniform_int => blk: {
             if (!(param.scale > 0.0)) break :blk param.bias;

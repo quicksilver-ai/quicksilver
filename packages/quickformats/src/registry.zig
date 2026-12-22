@@ -1,4 +1,4 @@
-//! Weight-format registry: the 28 LLM quantization formats, their families,
+//! Weight-format registry: the 29 LLM quantization formats, their families,
 //! block geometry and bit-rates. Pure `std`-only; no codecs live here.
 
 const std = @import("std");
@@ -27,6 +27,7 @@ pub const QuantFamily = enum {
 
 pub const QuantFormat = enum {
     // Float & FP8
+    fp32,
     fp16,
     bf16,
     fp8_e4m3,
@@ -67,6 +68,7 @@ pub const QuantFormat = enum {
 
     pub fn fromString(s: []const u8) ?QuantFormat {
         // Float / FP8
+        if (std.mem.eql(u8, s, "fp32") or std.mem.eql(u8, s, "f32")) return .fp32;
         if (std.mem.eql(u8, s, "fp16") or std.mem.eql(u8, s, "f16")) return .fp16;
         if (std.mem.eql(u8, s, "bf16")) return .bf16;
         if (std.mem.eql(u8, s, "fp8") or std.mem.eql(u8, s, "fp8_e4m3") or std.mem.eql(u8, s, "fp8_e4m3fn")) return .fp8_e4m3;
@@ -105,7 +107,7 @@ pub const QuantFormat = enum {
 
     pub fn family(self: QuantFormat) QuantFamily {
         return switch (self) {
-            .fp16, .bf16, .fp8_e4m3, .fp8_e5m2 => .float_fp8,
+            .fp32, .fp16, .bf16, .fp8_e4m3, .fp8_e5m2 => .float_fp8,
             .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4, .nvfp4 => .ocp_blackwell,
             .hint8_h256, .hint4l_g16_h256, .hint4m_g32_h256 => .hint_hadamard,
             .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q4_g32, .mlx_q3_g64, .mlx_q2_g64 => .mlx_affine,
@@ -118,7 +120,7 @@ pub const QuantFormat = enum {
     /// Elements per quantization block / super-block.
     pub fn blockSize(self: QuantFormat) usize {
         return switch (self) {
-            .fp16, .bf16 => 1,
+            .fp32, .fp16, .bf16 => 1,
             .fp8_e4m3, .fp8_e5m2 => 128,
             .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4 => 32,
             .nvfp4 => 256,
@@ -136,6 +138,7 @@ pub const QuantFormat = enum {
     /// Packed serialized byte size per quantization block.
     pub fn blockBytes(self: QuantFormat) usize {
         return switch (self) {
+            .fp32 => 4,
             .fp16, .bf16 => 2,
             .fp8_e4m3, .fp8_e5m2 => 132, // 128 bytes + 4B F32 scale
             .mxfp8_e4m3 => 33, // 32 bytes + 1B E8M0

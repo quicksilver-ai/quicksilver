@@ -295,7 +295,7 @@ pub fn builtinPlan(name: []const u8) ?QuantPlan {
 }
 
 fn isUnquantizedFloat(fmt: formats.QuantFormat) bool {
-    return fmt == .bf16 or fmt == .fp16;
+    return fmt == .fp32 or fmt == .bf16 or fmt == .fp16;
 }
 
 /// Resolves the target quantization format and calibration algorithm flags (`use_gptq`, `use_awq`)
