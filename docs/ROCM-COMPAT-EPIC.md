@@ -11,6 +11,6 @@ This page is one of the [delivery tracks](ENGINE-WORKFLOWS.md#delivery-tracks). 
 None of the four criteria is met on main.
 
 - [ ] Survey engines for rocBLAS, hipBLASLt, MIOpen and other ROCm library imports. Publish the required symbols and datatypes for each selected library.
-- [ ] Map GEMM (general matrix multiply) calls onto the [shared projection operations](LLM-INTERFACE-EPIC.md#acceptance-criteria) where a projection operation supports the call's dtypes, layout and scaling. Validate descriptor lifetime, strides, transpose, scaling, workspace and stream ownership.
+- [ ] Map GEMM calls onto the [shared projection operations](LLM-INTERFACE-EPIC.md#acceptance-criteria) where a projection operation supports the call's dtypes, layout and scaling. Validate descriptor lifetime, strides, transpose, scaling, workspace and stream ownership.
 - [ ] Keep calls forwarded to the native library apart from portable Quicksilver implementations. Report unavailable algorithms and numeric modes explicitly.
 - [ ] Compare batched and quantized fixtures with the pinned libraries on hardware. Test missing libraries and incompatible versions.
