@@ -75,6 +75,8 @@ pub const UnitId = enum {
     kg_gather_offsets,
     kg_gather_quantized,
     kg_gather_quantized_nax,
+    kg_gather_quantized_qmm,
+    kg_gather_quantized_qmm_nax,
 };
 
 pub const Unit = struct {
@@ -429,6 +431,20 @@ pub const static_units = [_]Unit{
         .id = .kg_gather_quantized_nax,
         .name = "qs_mlx_quantized_gather_nax.metal",
         .source = kg_gather_msl.qs_mlx_quantized_gather_nax,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal4_0,
+    },
+    .{
+        .id = .kg_gather_quantized_qmm,
+        .name = "qs_mlx_quantized_qmm.metal",
+        .source = kg_gather_msl.qs_mlx_quantized_qmm,
+        .modes = &.{.mlx_safe},
+        .metal_std = .metal3_2,
+    },
+    .{
+        .id = .kg_gather_quantized_qmm_nax,
+        .name = "qs_mlx_quantized_qmm_nax.metal",
+        .source = kg_gather_msl.qs_mlx_quantized_qmm_nax,
         .modes = &.{.mlx_safe},
         .metal_std = .metal4_0,
     },

@@ -12046,6 +12046,208 @@ test "#1155 TensorLoc owner: nested replay buffer+inline patch, bounds/N3, slice
     }
 }
 
+test "stock_route (#579): bf16 affine quantized_matmul takes stock's kernels at 6 and 8 bits" {
+    const sr = qs.mlx.stock_route;
+    const base: sr.QmmCall = .{
+        .mode = .affine,
+        .dtype = .bfloat16,
+        .bits = 8,
+        .group_size = 64,
+        .transpose = true,
+        .m = 8192,
+        .n = 8192,
+        .k = 2048,
+        .x_offset = 0,
+        .w_offset = 0,
+        .supports_nax = true,
+        .arch_gen = 17,
+        .arch_size = 's',
+        .gpu_cores = 40,
+    };
+    const Case = struct { m: u32, n: u32, k: u32, gs: u32 = 64, off: usize = 0, split_k: u32 = 1, copy_x: bool = false, name: []const u8, dims: [3]u32 = .{ 128, 1, 1 } };
+    const staged = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1";
+    const staged128 = "affine_qmm_t_nax_bfloat16_t_gs_128_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1";
+    const splitk = "affine_qmm_t_nax_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1";
+    for ([_]Case{
+        .{ .m = 8192, .n = 8192, .k = 2048, .name = staged },
+        .{ .m = 8192, .n = 256, .k = 8192, .name = staged },
+        .{ .m = 8192, .n = 512, .k = 2048, .gs = 128, .name = staged128 },
+        // 4 x 21 tiles: two partitions fit in 256 threadgroups, four do not.
+        .{ .m = 1340, .n = 256, .k = 8192, .split_k = 2, .name = splitk },
+        .{ .m = 1340, .n = 256, .k = 8192, .off = 4, .split_k = 2, .copy_x = true, .name = splitk },
+        .{ .m = 40, .n = 2048, .k = 2048, .split_k = 4, .name = splitk },
+        // Between 17 rows and the row limit of 33.
+        .{ .m = 20, .n = 2048, .k = 2048, .split_k = 4, .name = splitk },
+        .{ .m = 600, .n = 1000, .k = 2048, .name = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_64_bn_64_wm_2_wn_2", .dims = .{ 32, 2, 2 } },
+        // qmm_nax does not copy a misaligned x; it takes the unstaged kernel.
+        .{ .m = 8192, .n = 8192, .k = 2048, .off = 4, .name = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_2_wn_2", .dims = .{ 32, 2, 2 } },
+    }) |c| {
+        var call = base;
+        call.m = c.m;
+        call.n = c.n;
+        call.k = c.k;
+        call.group_size = c.gs;
+        call.x_offset = c.off;
+        const p = sr.routeQmm(call).stock;
+        try std.testing.expectEqualStrings(c.name, p.kernel_name.slice());
+        try std.testing.expectEqual(c.split_k, p.split_k);
+        try std.testing.expectEqual(c.copy_x, p.copy_x);
+        try std.testing.expectEqual(c.dims, p.group_dims);
+        try std.testing.expectEqual([3]u32{ (c.n + 63) / 64, (c.m + 63) / 64, c.split_k }, p.grid);
+    }
+
+    // Up to 32 rows of a wide, unstaged output take 32-row tiles.
+    for ([_]struct { n: u32, off: usize, name: []const u8 }{
+        .{ .n = 10001, .off = 0, .name = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_64_wm_2_wn_2" },
+        .{ .n = 12352, .off = 2, .name = "affine_qmm_t_nax_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_64_wm_2_wn_2" },
+    }) |c| {
+        var call = base;
+        call.m = 16;
+        call.n = c.n;
+        call.x_offset = c.off;
+        const p = sr.routeQmm(call).stock;
+        try std.testing.expectEqualStrings(c.name, p.kernel_name.slice());
+        try std.testing.expectEqual([3]u32{ (c.n + 63) / 64, 1, 1 }, p.grid);
+    }
+
+    // The split follows the cores the GPU reports: a 32-core Max splits this call in two, a 40-core one in four.
+    for ([_][2]u32{ .{ 32, 2 }, .{ 40, 4 }, .{ 0, 4 } }) |c| {
+        var info: qs.device.DeviceInfo = .{};
+        info.gpu_core_count = c[0];
+        info.observation.setName("Apple M5 Max");
+        var call = base;
+        call.m = 20;
+        call.n = 3584;
+        call.gpu_cores = qs.mlx_nax_qmm.gpuCoreCountFromInfo(info);
+        try std.testing.expectEqual(c[1], sr.routeQmm(call).stock.split_k);
+    }
+
+    // Few output columns: at most 256 tiles, so qmm_splitk without the tensor units splits K.
+    for ([_]struct { m: u32, n: u32, gs: u32, split_k: u32, name: []const u8 }{
+        .{ .m = 8192, .n = 32, .gs = 64, .split_k = 2, .name = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+        .{ .m = 8192, .n = 1, .gs = 128, .split_k = 2, .name = "affine_qmm_t_splitk_bfloat16_t_gs_128_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+        .{ .m = 200, .n = 1000, .gs = 64, .split_k = 2, .name = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+        .{ .m = 1340, .n = 32, .gs = 64, .split_k = 8, .name = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+    }) |c| {
+        var call = base;
+        call.m = c.m;
+        call.n = c.n;
+        call.k = 2048;
+        call.group_size = c.gs;
+        const p = sr.routeQmm(call).stock;
+        try std.testing.expectEqualStrings(c.name, p.kernel_name.slice());
+        try std.testing.expectEqual(c.split_k, p.split_k);
+        try std.testing.expectEqual([3]u32{ (c.n + 31) / 32, (c.m + 31) / 32, c.split_k }, p.grid);
+        try std.testing.expectEqual([3]u32{ 32, 2, 2 }, p.group_dims);
+    }
+
+    // Vectors: qmv for one row, qmv_wide for more, up to 8 rows a tile.
+    for ([_]struct { m: u32, n: u32, k: u32 = 2048, bits: u32 = 8, gs: u32 = 64, off: usize = 0, grid: [3]u32, name: []const u8 }{
+        .{ .m = 1, .n = 248320, .bits = 6, .grid = .{ 1, 31040, 1 }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_6_hgs_0_batch_0_pr_0_r_4" },
+        .{ .m = 1, .n = 10001, .gs = 128, .grid = .{ 1, 1251, 1 }, .name = "affine_qmv_fast_bfloat16_t_gs_128_b_8_hgs_0_batch_0_pr_1_r_4" },
+        .{ .m = 1, .n = 10001, .k = 2112, .grid = .{ 1, 1251, 1 }, .name = "affine_qmv_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+        .{ .m = 5, .n = 8192, .grid = .{ 1, 1024, 1 }, .name = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_5_kl_8_batch_0" },
+        .{ .m = 12, .n = 256, .grid = .{ 2, 32, 1 }, .name = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_6_kl_8_batch_0" },
+        .{ .m = 32, .n = 256, .bits = 6, .grid = .{ 4, 32, 1 }, .name = "affine_qmv_wide_bfloat16_t_gs_64_b_6_hgs_0_nv_8_kl_8_batch_0" },
+        // qmv_quad takes K = 64 and 128 for power-of-two bits only.
+        .{ .m = 1, .n = 512, .k = 128, .bits = 6, .grid = .{ 1, 64, 1 }, .name = "affine_qmv_bfloat16_t_gs_64_b_6_hgs_0_batch_0_pr_0_r_4" },
+        .{ .m = 4, .n = 512, .k = 128, .bits = 6, .grid = .{ 1, 64, 1 }, .name = "affine_qmv_wide_bfloat16_t_gs_64_b_6_hgs_0_nv_4_kl_8_batch_0" },
+        // qmv_nax takes 6 to 16 rows of a large matrix, and needs an x aligned to 16 bytes.
+        .{ .m = 6, .n = 1024, .off = 8, .grid = .{ 1, 128, 1 }, .name = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_6_kl_8_batch_0" },
+    }) |c| {
+        var call = base;
+        call.m = c.m;
+        call.n = c.n;
+        call.k = c.k;
+        call.bits = c.bits;
+        call.group_size = c.gs;
+        call.x_offset = c.off;
+        const p = sr.routeQmm(call).stock;
+        try std.testing.expectEqualStrings(c.name, p.kernel_name.slice());
+        try std.testing.expectEqual(c.grid, p.grid);
+        try std.testing.expectEqual([3]u32{ 32, 2, 1 }, p.group_dims);
+        try std.testing.expectEqual(c.m > 1, p.takes_m);
+    }
+
+    for ([_]struct { m: u32, bits: u32, name: []const u8 }{
+        .{ .m = 6, .bits = 8, .name = "affine_qmv_nax_bfloat16_t_gs_64_b_8_hgs_0_wk_8_bn_32" },
+        .{ .m = 16, .bits = 6, .name = "affine_qmv_nax_bfloat16_t_gs_64_b_6_hgs_0_wk_8_bn_32" },
+    }) |c| {
+        var call = base;
+        call.m = c.m;
+        call.n = 1024;
+        call.bits = c.bits;
+        const p = sr.routeQmm(call).stock;
+        try std.testing.expectEqualStrings(c.name, p.kernel_name.slice());
+        try std.testing.expectEqual([3]u32{ 32, 1, 1 }, p.grid);
+        try std.testing.expectEqual([3]u32{ 32, 8, 1 }, p.group_dims);
+        try std.testing.expect(p.takes_m);
+    }
+
+    // Without tensor units, by GPU generation and size.
+    const M4: [2]u8 = .{ 16, 'g' };
+    const M2: [2]u8 = .{ 14, 'g' };
+    const M1_MAX: [2]u8 = .{ 13, 's' };
+    const M3_ULTRA: [2]u8 = .{ 15, 'd' };
+    for ([_]struct { gpu: [2]u8, m: u32, n: u32, k: u32 = 2048, bits: u32 = 8, grid: [3]u32, split_k: u32 = 1, name: []const u8 }{
+        .{ .gpu = M4, .m = 1, .n = 512, .grid = .{ 1, 64, 1 }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+        .{ .gpu = M4, .m = 3, .n = 8192, .grid = .{ 1, 1024, 1 }, .name = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_3_kl_8_batch_0" },
+        .{ .gpu = M2, .m = 2, .n = 512, .grid = .{ 2, 64, 1 }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+        .{ .gpu = M4, .m = 6, .n = 512, .grid = .{ 32, 1, 1 }, .name = "affine_qmv_mma_bfloat16_t_gs_64_b_8_hgs_0_wk_4_bn_16_tm_1" },
+        .{ .gpu = M4, .m = 12, .n = 8192, .bits = 6, .grid = .{ 512, 1, 1 }, .name = "affine_qmv_mma_bfloat16_t_gs_64_b_6_hgs_0_wk_4_bn_16_tm_2" },
+        .{ .gpu = M2, .m = 3, .n = 1024, .grid = .{ 32, 1, 1 }, .name = "affine_qmv_mma_bfloat16_t_gs_64_b_8_hgs_0_wk_4_bn_32_tm_1" },
+        // Below 2^21 weights before generation 15.
+        .{ .gpu = M2, .m = 6, .n = 512, .grid = .{ 6, 64, 1 }, .name = "affine_qmv_fast_bfloat16_t_gs_64_b_8_hgs_0_batch_0_pr_0_r_4" },
+        // An M3 Ultra takes qmv_mma for large layers only.
+        .{ .gpu = M3_ULTRA, .m = 6, .n = 2048, .grid = .{ 1, 256, 1 }, .name = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_6_kl_8_batch_0" },
+        .{ .gpu = M4, .m = 8192, .n = 8192, .grid = .{ 256, 256, 1 }, .name = "affine_qmm_t_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+        .{ .gpu = M4, .m = 340, .n = 256, .grid = .{ 8, 11, 5 }, .split_k = 5, .k = 5120, .name = "affine_qmm_t_splitk_bfloat16_t_gs_64_b_8_hgs_0_alN_1_batch_0_bm_32_bn_32" },
+        // The row limit: 13 on an M4, 7 on an M1 Max for K above 4096.
+        .{ .gpu = M4, .m = 12, .n = 256, .grid = .{ 2, 32, 1 }, .name = "affine_qmv_wide_bfloat16_t_gs_64_b_8_hgs_0_nv_6_kl_8_batch_0" },
+        .{ .gpu = M1_MAX, .m = 7, .n = 24584, .k = 8256, .grid = .{ 769, 1, 1 }, .name = "affine_qmm_t_bfloat16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32" },
+    }) |c| {
+        var call = base;
+        call.supports_nax = false;
+        call.arch_gen = c.gpu[0];
+        call.arch_size = c.gpu[1];
+        call.m = c.m;
+        call.n = c.n;
+        call.k = c.k;
+        call.bits = c.bits;
+        const p = sr.routeQmm(call).stock;
+        try std.testing.expectEqualStrings(c.name, p.kernel_name.slice());
+        try std.testing.expectEqual(c.grid, p.grid);
+        try std.testing.expectEqual(c.split_k, p.split_k);
+    }
+
+    // A GPU without the tensor units may not compile Metal 4, so none of its kernels come from a Metal 4 unit.
+    for ([_]u32{ 1, 4, 12, 16, 40, 8192 }) |m| for ([_]u32{ 1, 32, 1024, 8192 }) |n| for ([_]u32{ 6, 8 }) |bits| for ([_]u32{ 13, 16 }) |gen| {
+        var call = base;
+        call.supports_nax = false;
+        call.arch_gen = gen;
+        call.m = m;
+        call.n = n;
+        call.bits = bits;
+        switch (sr.routeQmm(call)) {
+            .stock => |pl| try std.testing.expectEqual(.metal3_2, qs.metal_units.get(pl.unit).metal_std),
+            .legacy_fallback => {},
+        }
+    };
+    try std.testing.expectEqual(.metal3_2, qs.metal_units.get(sr.SPLITK_ACCUM_UNIT).metal_std);
+
+    // Every other route of dispatch_qmm_t stays on the existing path.
+    var calls: [7]sr.QmmCall = @splat(base);
+    calls[0].m = 0;
+    calls[1].bits = 4; // mlx_nax_qmm.zig owns b4 and b2 at group 64
+    calls[2].group_size = 32;
+    calls[3].transpose = false;
+    calls[4].dtype = .float32;
+    calls[5].m = 1; // qmv_quad
+    calls[5].k = 128;
+    calls[6].bits = 6; // 6-bit matrices
+    for (calls) |call| try std.testing.expect(sr.routeQmm(call) == .legacy_fallback);
+}
+
 test "stock_route (#579 slice 3): sorted bf16 affine gather_qmm route conditions and tiles" {
     const sr = qs.mlx.stock_route;
     const base: sr.GatherQmmCall = .{
