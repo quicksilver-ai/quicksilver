@@ -340,6 +340,40 @@ pub fn argmaxDeterministic(logits: []const f32) u32 {
     return best_tok;
 }
 
+const MaxFiniteLogit = struct {
+    val: f32,
+    token: u32,
+};
+
+fn findMaxFiniteLogit(logits: []const f32) ?MaxFiniteLogit {
+    var best_val: f32 = -std.math.inf(f32);
+    var best_tok: u32 = 0;
+    var found = false;
+    for (logits, 0..) |v, i| {
+        if (!std.math.isFinite(v)) continue;
+        if (!found or v > best_val) {
+            best_val = v;
+            best_tok = @intCast(i);
+            found = true;
+        }
+    }
+    if (!found) return null;
+    return .{ .val = best_val, .token = best_tok };
+}
+
+/// Computes `(v - max_raw) / temp` in `f64`. Every finite `f32` logit difference is bounded
+/// by `2 * floatMax(f32)` (~6.8e38) and every positive finite `f32` temperature is at least
+/// `floatTrueMin(f32)` (~1.4e-45), so the ratio is bounded in `[-4.9e83, 0.0]` and never
+/// overflows to `±inf` or produces `NaN`.
+inline fn scaledLogitDiff(v: f32, max_raw: f32, temp: f64) f64 {
+    return (@as(f64, v) - @as(f64, max_raw)) / temp;
+}
+
+/// Unnormalized softmax weight `exp((v - max_raw) / temp)` in `[0.0, 1.0]`.
+inline fn scaledWeight(v: f32, max_raw: f32, temp: f64) f64 {
+    return @exp(scaledLogitDiff(v, max_raw, temp));
+}
+
 /// Computes the deterministic filtered probability distribution over `logits` (already shaped
 /// with penalties & bias) into `scratch.candidates` and `scratch.probs` (summing to 1.0).
 /// Returns the number of active candidates `m >= 1`.
@@ -352,52 +386,40 @@ fn buildDistribution(
     scratch.candidates.clearRetainingCapacity();
     scratch.probs.clearRetainingCapacity();
 
-    const inv_temp: f32 = 1.0 / s.temperature;
-
-    // Pass 1: find maximum scaled finite logit.
-    var max_scaled: f32 = -std.math.inf(f32);
-    var max_tok: u32 = 0;
-    var any_finite = false;
-    for (logits, 0..) |v, i| {
-        if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-        const sv = v * inv_temp;
-        if (!any_finite or sv > max_scaled) {
-            max_scaled = sv;
-            max_tok = @intCast(i);
-            any_finite = true;
-        }
-    }
-    if (!any_finite) {
+    const max_entry = findMaxFiniteLogit(logits) orelse {
         try scratch.candidates.append(gpa, .{ .token = 0, .val = 0.0 });
         try scratch.probs.append(gpa, 1.0);
         return 1;
-    }
+    };
+    const max_raw = max_entry.val;
+    const max_tok = max_entry.token;
+    const temp: f64 = @as(f64, s.temperature);
 
     // If min_p >= 1.0 or top_k == 1, distribution collapses deterministically to argmax.
     if (s.min_p >= 1.0 or s.top_k == 1) {
-        try scratch.candidates.append(gpa, .{ .token = max_tok, .val = max_scaled });
+        try scratch.candidates.append(gpa, .{ .token = max_tok, .val = max_raw });
         try scratch.probs.append(gpa, 1.0);
         return 1;
     }
 
-    // Lower cutoff from min_p: exp(sv - max_scaled) >= min_p  <=>  sv >= max_scaled + ln(min_p).
+    // Lower cutoff from min_p: exp((v - max_raw) / temp) >= min_p  <=>  (v - max_raw) / temp >= ln(min_p).
     const has_min_p = s.min_p > 0.0 and s.min_p < 1.0;
-    const min_p_thresh: f32 = if (has_min_p)
-        max_scaled + @as(f32, @floatCast(@log(@as(f64, s.min_p))))
+    const min_p_log_thresh: f64 = if (has_min_p)
+        @log(@as(f64, s.min_p))
     else
-        -std.math.inf(f32);
+        -std.math.inf(f64);
 
-    // Collect surviving finite candidates.
+    // Collect surviving finite candidates using raw logits (strictly monotone for temp > 0,
+    // so descending raw-logit order is exact without `v * (1 / temp)` f32 overflow).
     const use_top_k = s.top_k > 0 and s.top_k < logits.len;
     if (use_top_k and s.top_k <= 256) {
         // Fast bounded sorted insertion for small top_k: O(V * log K) worst-case, O(V) typical.
         const k: usize = @intCast(s.top_k);
         try scratch.candidates.ensureTotalCapacity(gpa, k);
         for (logits, 0..) |v, i| {
-            if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-            const sv = v * inv_temp;
-            if (has_min_p and sv < min_p_thresh) continue;
-            const cand: Candidate = .{ .token = @intCast(i), .val = sv };
+            if (!std.math.isFinite(v)) continue;
+            if (has_min_p and scaledLogitDiff(v, max_raw, temp) < min_p_log_thresh) continue;
+            const cand: Candidate = .{ .token = @intCast(i), .val = v };
             const items = scratch.candidates.items;
             if (items.len == k and !candidateDesc({}, cand, items[k - 1])) continue;
             var pos: usize = if (items.len < k) items.len else k - 1;
@@ -412,15 +434,15 @@ fn buildDistribution(
         }
     } else {
         for (logits, 0..) |v, i| {
-            if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-            const sv = v * inv_temp;
-            if (has_min_p and sv < min_p_thresh) continue;
-            // Skip underflowed tail (< exp(-88) ~ 0 in f32) unless top_k needs it.
-            if (!use_top_k and (sv - max_scaled) < -80.0) continue;
-            try scratch.candidates.append(gpa, .{ .token = @intCast(i), .val = sv });
+            if (!std.math.isFinite(v)) continue;
+            const sd = scaledLogitDiff(v, max_raw, temp);
+            if (has_min_p and sd < min_p_log_thresh) continue;
+            // Skip underflowed tail (< exp(-80) ~ 1.8e-35) unless top_k needs it.
+            if (!use_top_k and sd < -80.0) continue;
+            try scratch.candidates.append(gpa, .{ .token = @intCast(i), .val = v });
         }
         if (scratch.candidates.items.len == 0) {
-            try scratch.candidates.append(gpa, .{ .token = max_tok, .val = max_scaled });
+            try scratch.candidates.append(gpa, .{ .token = max_tok, .val = max_raw });
         }
         std.mem.sort(Candidate, scratch.candidates.items, {}, candidateDesc);
         if (use_top_k and scratch.candidates.items.len > s.top_k) {
@@ -429,16 +451,15 @@ fn buildDistribution(
     }
 
     if (scratch.candidates.items.len == 0) {
-        try scratch.candidates.append(gpa, .{ .token = max_tok, .val = max_scaled });
+        try scratch.candidates.append(gpa, .{ .token = max_tok, .val = max_raw });
     }
 
-    // Softmax weights in f64.
+    // Softmax weights in f64 via the shared `scaledWeight` helper.
     const m = scratch.candidates.items.len;
     try scratch.probs.ensureTotalCapacity(gpa, m);
     var sum: f64 = 0.0;
-    const top_val: f64 = scratch.candidates.items[0].val;
     for (scratch.candidates.items) |c| {
-        const w = @exp(@as(f64, c.val) - top_val);
+        const w = scaledWeight(c.val, max_raw, temp);
         scratch.probs.appendAssumeCapacity(w);
         sum += w;
     }
@@ -481,42 +502,39 @@ pub fn sample(
     rng: *Philox4x32,
     scratch: *SamplerScratch,
 ) !u32 {
+    if (!abi.validateSampling(s).isOk()) return error.InvalidSampling;
     if (logits.len == 0) return error.EmptyLogits;
 
-    // Greedy fast path: temperature <= 0.
+    // Greedy fast path: temperature == 0 (negative/non-finite refused above).
     if (s.temperature <= 0.0) {
         return argmaxDeterministic(logits);
     }
 
-    // O(V) zero-sort fast path when no top_k / top_p / min_p truncation is active.
+    // O(V) zero-sort fast path when no top_k / top_p / min_p truncation is active,
+    // built on the exact same `findMaxFiniteLogit` + `scaledWeight` math as `buildDistribution`.
     if (s.top_k == 0 and s.top_p >= 1.0 and s.min_p <= 0.0) {
-        const inv_temp: f32 = 1.0 / s.temperature;
-        var max_v: f32 = -std.math.inf(f32);
-        var any_finite = false;
-        for (logits) |v| {
-            if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-            const sv = v * inv_temp;
-            if (!any_finite or sv > max_v) {
-                max_v = sv;
-                any_finite = true;
-            }
-        }
-        if (!any_finite) return 0;
+        const max_entry = findMaxFiniteLogit(logits) orelse return 0;
+        const max_raw = max_entry.val;
+        const temp: f64 = @as(f64, s.temperature);
+
         var sum: f64 = 0.0;
         for (logits) |v| {
-            if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-            sum += @exp(@as(f64, v * inv_temp) - @as(f64, max_v));
+            if (!std.math.isFinite(v)) continue;
+            sum += scaledWeight(v, max_raw, temp);
         }
         const target = rng.nextUniformF64() * sum;
         var cum: f64 = 0.0;
-        var last_valid: u32 = 0;
+        var last_nonzero: u32 = max_entry.token;
         for (logits, 0..) |v, i| {
-            if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-            last_valid = @intCast(i);
-            cum += @exp(@as(f64, v * inv_temp) - @as(f64, max_v));
-            if (cum > target) return last_valid;
+            if (!std.math.isFinite(v)) continue;
+            const w = scaledWeight(v, max_raw, temp);
+            if (w > 0.0) {
+                last_nonzero = @intCast(i);
+                cum += w;
+                if (cum > target) return last_nonzero;
+            }
         }
-        return last_valid;
+        return last_nonzero;
     }
 
     const m = try buildDistribution(gpa, logits, s, scratch);
@@ -542,6 +560,7 @@ pub fn sampleShaped(
     rng: *Philox4x32,
     scratch: *SamplerScratch,
 ) !u32 {
+    if (!abi.validateSampling(s).isOk()) return error.InvalidSampling;
     if (hasShaping(s)) applyPenaltiesAndBias(logits, s, history);
     return sample(gpa, logits, s, rng, scratch);
 }
@@ -559,7 +578,7 @@ pub const SpecVerifyOutcome = struct {
 /// mutable so penalties/bias can be applied once with the prefix history), writing the accepted
 /// prefix plus the final corrected/bonus token into `out_tokens[0..emitted]`.
 ///
-/// Uses a single sample-and-compare loop over `sampleShaped` for both greedy (`temperature <= 0`)
+/// Uses a single sample-and-compare loop over `sampleShaped` for both greedy (`temperature == 0`)
 /// and stochastic (`temperature > 0`) decoding: draws `x` from the served target distribution at
 /// position `i`, emits `x`, accepts and records `x` in the intra-round history if `x == draft_tokens[i]`,
 /// or stops immediately on mismatch. After `k` accepts, samples one bonus token from row `k`.
@@ -575,6 +594,7 @@ pub fn verifySpeculative(
     scratch: *SamplerScratch,
     out_tokens: []u32,
 ) !SpecVerifyOutcome {
+    if (!abi.validateSampling(s).isOk()) return error.InvalidSampling;
     const k = draft_tokens.len;
     if (target_logits_rows.len < k + 1 or out_tokens.len < k + 1) {
         return error.BufferTooSmall;
@@ -613,7 +633,6 @@ pub fn verifySpeculative(
 }
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
-
 
 test "sampler: Philox-4x32-10 is bit-for-bit deterministic and well-distributed" {
     var r1 = Philox4x32.init(0x1234_5678_9abc_def0);
@@ -945,4 +964,209 @@ test "sampler: repetition loop detector catches periodic cycles and ignores non-
 
     try std.testing.expect(isEos(&.{ 2, 151645 }, 151645));
     try std.testing.expect(!isEos(&.{}, 151645));
+}
+
+test "sampler (#471): tiny positive temperatures converge to argmax across fast, filtered, and speculative paths" {
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    const hist: TokenHistory = .{};
+
+    // 1. Issue #471 row 1: {3e9, 2e9, 1e9} at temp = 1e-30 (v * (1/temp) overflows f32 -> +inf).
+    {
+        const logits = [_]f32{ 3e9, 2e9, 1e9 };
+        const cfgs = [_]abi.Sampling{
+            .{ .temperature = 1e-30 }, // O(V) fast path
+            .{ .temperature = 1e-30, .top_k = 3 }, // buildDistribution bounded insertion
+            .{ .temperature = 1e-30, .top_p = 0.99 }, // buildDistribution sort + nucleus
+            .{ .temperature = 1e-30, .min_p = 0.01 }, // buildDistribution min_p cutoff
+        };
+        for (cfgs) |cfg| {
+            var rng = Philox4x32.init(0x471_0001);
+            for (0..8) |_| {
+                try std.testing.expectEqual(@as(u32, 0), try sample(std.testing.allocator, &logits, cfg, &rng, &scratch));
+            }
+        }
+        // Speculative verify on the same row: draft [0, 0] accepted=2, draft [2, 2] accepted=0 emitting [0].
+        {
+            var r0 = logits;
+            var r1 = logits;
+            var r2 = logits;
+            const rows = [_][]f32{ &r0, &r1, &r2 };
+            var out: [3]u32 = undefined;
+            var rng_ok = Philox4x32.init(0x471_0002);
+            const res_ok = try verifySpeculative(std.testing.allocator, &.{ 0, 0 }, &rows, .{ .temperature = 1e-30 }, &hist, &rng_ok, &scratch, &out);
+            try std.testing.expectEqual(@as(usize, 2), res_ok.accepted);
+            try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0 }, out[0..res_ok.emitted]);
+
+            var rng_bad = Philox4x32.init(0x471_0002);
+            const res_bad = try verifySpeculative(std.testing.allocator, &.{ 2, 2 }, &rows, .{ .temperature = 1e-30 }, &hist, &rng_bad, &scratch, &out);
+            try std.testing.expectEqual(@as(usize, 0), res_bad.accepted);
+            try std.testing.expectEqualSlices(u32, &.{0}, out[0..res_bad.emitted]);
+        }
+    }
+
+    // 2. Issue #471 row 2: {0.5, 1.0, 2.0} at temp = 1e-45 (1/temp itself overflows f32 -> +inf).
+    {
+        const logits = [_]f32{ 0.5, 1.0, 2.0 };
+        const cfgs = [_]abi.Sampling{
+            .{ .temperature = 1e-45 },
+            .{ .temperature = 1e-45, .top_k = 3 },
+            .{ .temperature = 1e-45, .top_p = 0.99 },
+            .{ .temperature = 1e-45, .min_p = 0.01 },
+        };
+        for (cfgs) |cfg| {
+            var rng = Philox4x32.init(0x471_0003);
+            for (0..8) |_| {
+                try std.testing.expectEqual(@as(u32, 2), try sample(std.testing.allocator, &logits, cfg, &rng, &scratch));
+            }
+        }
+        {
+            var r0 = logits;
+            var r1 = logits;
+            var r2 = logits;
+            const rows = [_][]f32{ &r0, &r1, &r2 };
+            var out: [3]u32 = undefined;
+            var rng_ok = Philox4x32.init(0x471_0004);
+            const res_ok = try verifySpeculative(std.testing.allocator, &.{ 2, 2 }, &rows, .{ .temperature = 1e-45 }, &hist, &rng_ok, &scratch, &out);
+            try std.testing.expectEqual(@as(usize, 2), res_ok.accepted);
+            try std.testing.expectEqualSlices(u32, &.{ 2, 2, 2 }, out[0..res_ok.emitted]);
+
+            var rng_bad = Philox4x32.init(0x471_0004);
+            const res_bad = try verifySpeculative(std.testing.allocator, &.{ 0, 0 }, &rows, .{ .temperature = 1e-45 }, &hist, &rng_bad, &scratch, &out);
+            try std.testing.expectEqual(@as(usize, 0), res_bad.accepted);
+            try std.testing.expectEqualSlices(u32, &.{2}, out[0..res_bad.emitted]);
+        }
+    }
+
+    // 3. Argmax in the middle (positive and all-negative) plus extreme floatMax / floatTrueMin.
+    {
+        const mid_pos = [_]f32{ 0.5, 2.0, 1.0 };
+        const mid_neg = [_]f32{ -3.0, -1.0, -2.0 };
+        const extreme = [_]f32{ -std.math.floatMax(f32), std.math.floatMax(f32), 0.0 };
+        const tiny_t = std.math.floatTrueMin(f32);
+        const cfgs = [_]abi.Sampling{
+            .{ .temperature = tiny_t },
+            .{ .temperature = tiny_t, .top_k = 3 },
+            .{ .temperature = tiny_t, .top_p = 0.9 },
+            .{ .temperature = tiny_t, .min_p = 0.05 },
+        };
+        for (cfgs) |cfg| {
+            var rng = Philox4x32.init(0x471_0005);
+            try std.testing.expectEqual(@as(u32, 1), try sample(std.testing.allocator, &mid_pos, cfg, &rng, &scratch));
+            try std.testing.expectEqual(@as(u32, 1), try sample(std.testing.allocator, &mid_neg, cfg, &rng, &scratch));
+            try std.testing.expectEqual(@as(u32, 1), try sample(std.testing.allocator, &extreme, cfg, &rng, &scratch));
+        }
+    }
+
+    // 4. Large-vocab top_k > 256 sort branch at tiny temperature selects true argmax.
+    {
+        var big: [300]f32 = @splat(-1.0);
+        big[173] = 2.5;
+        var rng = Philox4x32.init(0x471_0006);
+        try std.testing.expectEqual(
+            @as(u32, 173),
+            try sample(std.testing.allocator, &big, .{ .temperature = 1e-45, .top_k = 260 }, &rng, &scratch),
+        );
+    }
+
+    // 5. Exact argmax tie at tiny temperature samples uniformly over tied winners and never emits losers.
+    {
+        const tied = [_]f32{ 1.0, 2.0, 2.0, 0.5 };
+        for ([_]abi.Sampling{
+            .{ .temperature = 1e-45 },
+            .{ .temperature = 1e-45, .top_k = 4 },
+            .{ .temperature = 1e-45, .min_p = 0.1 },
+        }) |cfg| {
+            var rng = Philox4x32.init(0x471_0007);
+            var seen1 = false;
+            var seen2 = false;
+            for (0..64) |_| {
+                const tok = try sample(std.testing.allocator, &tied, cfg, &rng, &scratch);
+                try std.testing.expect(tok == 1 or tok == 2);
+                if (tok == 1) seen1 = true;
+                if (tok == 2) seen2 = true;
+            }
+            try std.testing.expect(seen1 and seen2);
+        }
+    }
+
+    // 6. Seeded single-process agreement: sample() and verifySpeculative() emit identical tokens on the same row.
+    {
+        const row = [_]f32{ 1.5, 2.2, 2.1, -0.5, 1.8 };
+        for ([_]abi.Sampling{
+            .{ .temperature = 0.7 },
+            .{ .temperature = 0.7, .top_k = 3, .top_p = 0.9, .min_p = 0.05 },
+            .{ .temperature = 1e-30 },
+            .{ .temperature = 1e-45, .top_p = 0.95 },
+        }) |cfg| {
+            var rng_plain = Philox4x32.init(0x471_0008);
+            var rng_spec = Philox4x32.init(0x471_0008);
+            const expected_tok = try sample(std.testing.allocator, &row, cfg, &rng_plain, &scratch);
+            var r0 = row;
+            var r1 = row;
+            const rows = [_][]f32{ &r0, &r1 };
+            var out: [2]u32 = undefined;
+            const res = try verifySpeculative(std.testing.allocator, &.{expected_tok}, &rows, cfg, &hist, &rng_spec, &scratch, &out);
+            try std.testing.expectEqual(@as(usize, 1), res.accepted);
+            try std.testing.expectEqual(expected_tok, out[0]);
+        }
+    }
+}
+
+test "sampler (#471): direct sample, sampleShaped, and verifySpeculative refuse invalid Sampling" {
+    var scratch: SamplerScratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    var hist: TokenHistory = .{};
+    defer hist.deinit(std.testing.allocator);
+    try hist.record(std.testing.allocator, 0);
+    var rng = Philox4x32.init(0x471_0009);
+
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const bad_bias = [_]abi.Bias{.{ .token = 0, .bias = nan }};
+
+    const bad_cfgs = [_]abi.Sampling{
+        .{ .temperature = nan },
+        .{ .temperature = inf },
+        .{ .temperature = -inf },
+        .{ .temperature = -0.1 },
+        .{ .top_p = nan },
+        .{ .top_p = 0.0 },
+        .{ .top_p = 1.5 },
+        .{ .min_p = nan },
+        .{ .min_p = -0.1 },
+        .{ .min_p = 1.5 },
+        .{ .repeat_penalty = nan },
+        .{ .repeat_penalty = 0.0 },
+        .{ .repeat_penalty = -1.0 },
+        .{ .frequency_penalty = nan },
+        .{ .frequency_penalty = inf },
+        .{ .presence_penalty = -inf },
+        .{ .logit_bias = .{ .ptr = null, .len = 1 } },
+        .{ .logit_bias = abi.span(abi.Bias, &bad_bias) },
+    };
+
+    for (bad_cfgs) |cfg| {
+        const orig = [_]f32{ 1.0, 2.0, 3.0 };
+        var shaped_row = orig;
+        var r0 = orig;
+        var r1 = orig;
+        const rows = [_][]f32{ &r0, &r1 };
+        var out: [2]u32 = undefined;
+
+        try std.testing.expectError(error.InvalidSampling, sample(std.testing.allocator, &orig, cfg, &rng, &scratch));
+        try std.testing.expectError(error.InvalidSampling, sampleShaped(std.testing.allocator, &shaped_row, cfg, &hist, &rng, &scratch));
+        // sampleShaped must fail closed before mutating logits in place.
+        try std.testing.expectEqualSlices(f32, &orig, &shaped_row);
+        try std.testing.expectError(error.InvalidSampling, verifySpeculative(std.testing.allocator, &.{2}, &rows, cfg, &hist, &rng, &scratch, &out));
+    }
+
+    // verifySpeculative validates Sampling upfront before checking row lengths.
+    var empty_row = [_]f32{};
+    const empty_rows = [_][]f32{&empty_row};
+    var empty_out: [1]u32 = undefined;
+    try std.testing.expectError(
+        error.InvalidSampling,
+        verifySpeculative(std.testing.allocator, &.{}, &empty_rows, .{ .temperature = nan }, &hist, &rng, &scratch, &empty_out),
+    );
 }
