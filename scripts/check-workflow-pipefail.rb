@@ -528,16 +528,16 @@ end
 
 def check_apt_version_pins(file, key_path, run_script, errs)
   return unless run_script.is_a?(String)
-  return unless run_script.include?("apt-get")
+  return unless run_script.match?(/\bapt(?:-get)?\b/)
 
   run_script.gsub(/\\\r?\n/, " ").each_line do |raw_line|
     line = raw_line.strip
     next if line.empty? || line.start_with?("#")
-    next unless line.include?("apt-get")
+    next unless line.match?(/\bapt(?:-get)?\b/)
 
     line.split(/(?:&&|\|\||;)/).each do |raw_seg|
       seg = raw_seg.strip
-      next unless seg.match?(/\bapt-get\b.*\binstall\b/)
+      next unless seg.match?(/\bapt(?:-get)?\b.*\binstall\b/)
 
       begin
         tokens = Shellwords.split(seg)
@@ -547,7 +547,16 @@ def check_apt_version_pins(file, key_path, run_script, errs)
       install_idx = tokens.index("install")
       next unless install_idx
 
+      skip_next = false
       tokens[(install_idx + 1)..].each do |tok|
+        if skip_next
+          skip_next = false
+          next
+        end
+        if tok == "-o" || tok == "--option" || tok == "-t" || tok == "--target-release"
+          skip_next = true
+          next
+        end
         next if tok.start_with?("-")
         if tok.include?("=")
           errs << "#{file}: #{key_path}.run: exact apt version pin #{tok.inspect} is forbidden; verify tool properties through scripts/ci/pins.tsv and fetch-pinned.sh --verify (#719)"

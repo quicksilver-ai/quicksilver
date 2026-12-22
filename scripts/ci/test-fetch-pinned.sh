@@ -1500,6 +1500,11 @@ printf 'name\thost\tkind\tsource\tpin\nllvm-aot-toolchain\t%s\tllvm-aot-toolchai
   "$HOST_KEY" > "$FX_LLVM_BADPIN2/pins.tsv"
 expect_fetch_refused "F08b3 duplicate target in llvm-aot-toolchain pin refused" "$FX_LLVM_BADPIN2/fetch-pinned.sh" "MAJOR:target" --list
 
+FX_LLVM_BADPIN3="$(make_pins_fixture llvm-badpin3)"
+printf 'name\thost\tkind\tsource\tpin\nllvm-aot-toolchain\t%s\tllvm-aot-toolchain\t/usr/lib/llvm-19/bin\t019:sm_86\n' \
+  "$HOST_KEY" > "$FX_LLVM_BADPIN3/pins.tsv"
+expect_fetch_refused "F08b4 leading-zero major in llvm-aot-toolchain pin refused" "$FX_LLVM_BADPIN3/fetch-pinned.sh" "MAJOR:target" --list
+
 # Mock LLVM bin dir supporting behaviour probes on any host OS (macOS or Linux).
 LLVM_MOCK="$TMP/llvm-mock-bin"
 mkdir -p "$LLVM_MOCK"
@@ -1532,7 +1537,11 @@ if [ "$mode" = "cuda" ]; then
   exit 0
 fi
 if [ "$mode" = "hip" ]; then
-  printf '; ModuleID = "probe"\ndefine amdgpu_kernel void @qs_probe() { ret void }\n' > "$out"
+  if [ -n "${MOCK_EMPTY_HIP_IR_ARCH:-}" ] && [ "$arch" = "$MOCK_EMPTY_HIP_IR_ARCH" ]; then
+    : > "$out"
+  else
+    printf '; ModuleID = "probe"\ndefine amdgpu_kernel void @qs_probe() { ret void }\n' > "$out"
+  fi
   exit 0
 fi
 exit 1
@@ -1629,7 +1638,7 @@ else
   fail "F08d wrong major version must fail" "rc=$rc8d out=$out8d path=$(cat "$LLVM_GH_PATH") env=$(cat "$LLVM_GH_ENV")"
 fi
 
-# F08e: failing CUDA/HIP/lld target probes fail closed (rc=1, no env export).
+# F08e: failing CUDA/HIP/AMDGPU-asm/lld/readobj target probes fail closed (rc=1, no env export).
 : > "$LLVM_GH_PATH"
 : > "$LLVM_GH_ENV"
 rc8e1=0
@@ -1645,9 +1654,45 @@ if [ "$rc8e1" -eq 1 ] && grep -Fq "gfx1201" <<< "$out8e1" \
    && [ "$rc8e2" -eq 1 ] && grep -Fq "sm_86" <<< "$out8e2" \
    && [ "$rc8e3" -eq 1 ] && grep -Fq "ld.lld" <<< "$out8e3" \
    && [ ! -s "$LLVM_GH_PATH" ] && [ ! -s "$LLVM_GH_ENV" ]; then
-  pass "F08e --verify llvm-aot-toolchain fails closed on HIP/PTX/ld.lld probe failures (rc=1, no env export)"
+  pass "F08e1 --verify llvm-aot-toolchain fails closed on HIP/PTX/ld.lld probe failures (rc=1, no env export)"
 else
-  fail "F08e failing probes must exit 1 without exporting" "rc1=$rc8e1 out1=$out8e1 rc2=$rc8e2 out2=$out8e2 rc3=$rc8e3 out3=$out8e3"
+  fail "F08e1 failing probes must exit 1 without exporting" "rc1=$rc8e1 out1=$out8e1 rc2=$rc8e2 out2=$out8e2 rc3=$rc8e3 out3=$out8e3"
+fi
+
+: > "$LLVM_GH_PATH"
+: > "$LLVM_GH_ENV"
+rc8e4=0
+out8e4="$(GITHUB_PATH="$LLVM_GH_PATH" GITHUB_ENV="$LLVM_GH_ENV" MOCK_EMPTY_HIP_IR_ARCH="gfx1201" \
+  bash "$FX_LLVM_OK/fetch-pinned.sh" --verify llvm-aot-toolchain 2>&1)" || rc8e4=$?
+if [ "$rc8e4" -eq 1 ] && grep -Fq "HIP IR probe produced empty output" <<< "$out8e4" \
+   && [ ! -s "$LLVM_GH_PATH" ] && [ ! -s "$LLVM_GH_ENV" ]; then
+  pass "F08e2 --verify llvm-aot-toolchain fails closed on empty HIP LLVM IR (rc=1, no env export)"
+else
+  fail "F08e2 empty HIP LLVM IR must exit 1 without exporting" "rc=$rc8e4 out=$out8e4 path=$(cat "$LLVM_GH_PATH") env=$(cat "$LLVM_GH_ENV")"
+fi
+
+: > "$LLVM_GH_PATH"
+: > "$LLVM_GH_ENV"
+rc8e5=0
+out8e5="$(GITHUB_PATH="$LLVM_GH_PATH" GITHUB_ENV="$LLVM_GH_ENV" MOCK_FAIL_ASM_ARCH="gfx942" \
+  bash "$FX_LLVM_OK/fetch-pinned.sh" --verify llvm-aot-toolchain 2>&1)" || rc8e5=$?
+if [ "$rc8e5" -eq 1 ] && grep -Fq "AMDGPU assemble" <<< "$out8e5" \
+   && [ ! -s "$LLVM_GH_PATH" ] && [ ! -s "$LLVM_GH_ENV" ]; then
+  pass "F08e3 --verify llvm-aot-toolchain fails closed on AMDGPU assemble failure (rc=1, no env export)"
+else
+  fail "F08e3 AMDGPU assemble failure must exit 1 without exporting" "rc=$rc8e5 out=$out8e5 path=$(cat "$LLVM_GH_PATH") env=$(cat "$LLVM_GH_ENV")"
+fi
+
+: > "$LLVM_GH_PATH"
+: > "$LLVM_GH_ENV"
+rc8e6=0
+out8e6="$(GITHUB_PATH="$LLVM_GH_PATH" GITHUB_ENV="$LLVM_GH_ENV" MOCK_FAIL_READOBJ=1 \
+  bash "$FX_LLVM_OK/fetch-pinned.sh" --verify llvm-aot-toolchain 2>&1)" || rc8e6=$?
+if [ "$rc8e6" -eq 1 ] && grep -Fq "llvm-readobj probe failed" <<< "$out8e6" \
+   && [ ! -s "$LLVM_GH_PATH" ] && [ ! -s "$LLVM_GH_ENV" ]; then
+  pass "F08e4 --verify llvm-aot-toolchain fails closed on llvm-readobj failure (rc=1, no env export)"
+else
+  fail "F08e4 llvm-readobj failure must exit 1 without exporting" "rc=$rc8e6 out=$out8e6 path=$(cat "$LLVM_GH_PATH") env=$(cat "$LLVM_GH_ENV")"
 fi
 
 # F08f: missing required tool (ld.lld) returns exit 3 (absent).
@@ -1679,13 +1724,31 @@ check_wf_fail "F08g3 exact apt package version pin refused by workflow checker" 
 d_apt_var="$(wf_case apt-var-pin "          sudo apt-get install -y --no-install-recommends \"clang-19=\${CLANG_PKG_VER}\"" ubuntu-24.04)"
 check_wf_fail "F08g4 variable apt package version pin refused by workflow checker" "$d_apt_var" 'exact apt version pin'
 
+d_apt_multiline="$(wf_case apt-multiline-pin "$(printf '          sudo apt-get install -y --no-install-recommends \\\n            "clang-19=1:19.1.1-1ubuntu1~24.04.2"')" ubuntu-24.04)"
+check_wf_fail "F08g4b multi-line backslash-continued apt version pin refused by workflow checker" "$d_apt_multiline" 'exact apt version pin'
+
 rc8g5=0
 out8g5="$(ruby "$CHECKER" "$ROOT/.github" 2>&1)" || rc8g5=$?
-if [ "$rc8g5" -eq 0 ] && ! grep -Fq "1:19.1.1-1ubuntu1~24.04.2" "$ROOT/.github/workflows/kernel-groups-aot.yml" \
+rc8g5_paths=0
+ruby -ryaml -e '
+  doc = YAML.safe_load(File.read(ARGV[0]))
+  on = doc["on"] || doc[true] || {}
+  %w[pull_request push].each do |ev|
+    paths = (on[ev] || {})["paths"] || []
+    %w[scripts/ci/pins.tsv scripts/ci/fetch-pinned.sh].each do |req|
+      unless paths.include?(req)
+        warn "#{ev}.paths missing #{req}"
+        exit 1
+      end
+    end
+  end
+' "$ROOT/.github/workflows/kernel-groups-aot.yml" || rc8g5_paths=$?
+if [ "$rc8g5" -eq 0 ] && [ "$rc8g5_paths" -eq 0 ] \
+   && ! grep -Fq "1:19.1.1-1ubuntu1~24.04.2" "$ROOT/.github/workflows/kernel-groups-aot.yml" \
    && grep -Fq "fetch-pinned.sh --verify llvm-aot-toolchain" "$ROOT/.github/workflows/kernel-groups-aot.yml"; then
-  pass "F08g5 kernel-groups-aot.yml uses fetch-pinned.sh --verify llvm-aot-toolchain with no exact apt version pin"
+  pass "F08g5 kernel-groups-aot.yml uses fetch-pinned.sh --verify llvm-aot-toolchain, triggers on pins.tsv + fetch-pinned.sh, and has no exact apt version pin"
 else
-  fail "F08g5 kernel-groups-aot.yml contract" "rc=$rc8g5 out=$out8g5"
+  fail "F08g5 kernel-groups-aot.yml contract" "rc=$rc8g5 paths_rc=$rc8g5_paths out=$out8g5"
 fi
 
 echo "CI fetch-pinned checks: ${PASS} passed, ${FAIL} failed"
