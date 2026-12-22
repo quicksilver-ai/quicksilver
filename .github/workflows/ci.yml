@@ -107,7 +107,7 @@ jobs:
       run_e_checks: ${{ steps.pkg-graph-trigger.outputs.run_e_checks }}
     env:
       QS_GATE_RECEIPT_FILE: /tmp/qs-gate-receipts-${{ github.run_id }}-${{ github.run_attempt }}-pr-fast-gate.tsv
-      QS_CI_DOCS_ONLY: ${{ needs.ci-plan.outputs.docs_only }}
+      CI_DOCS_ONLY: ${{ needs.ci-plan.outputs.docs_only }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -143,7 +143,7 @@ jobs:
           scripts/ci/run-test --isolated scripts/ci/test-ci-path-router.py -v
           scripts/ci/run-test scripts/test-check-gate-runners.py
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
-          if [ "${QS_CI_DOCS_ONLY:-false}" = "true" ]; then
+          if [ "${CI_DOCS_ONLY:-false}" = "true" ]; then
             echo "docs-only PR: skipping zigcheck, package-deps-check, and fsopen-test builds"
           else
             zig build zigcheck -Dprecompile-metal=false

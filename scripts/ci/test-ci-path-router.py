@@ -314,8 +314,8 @@ class CiPathRouterTests(unittest.TestCase):
         fast_body = job_body("pr-fast-gate")
         self.assertRegex(
             fast_body,
-            r"(?m)^\s+QS_CI_DOCS_ONLY:\s*\$\{\{\s*needs\.ci-plan\.outputs\.docs_only\s*\}\}\s*$",
-            "pr-fast-gate must bind QS_CI_DOCS_ONLY directly to needs.ci-plan.outputs.docs_only",
+            r"(?m)^\s+CI_DOCS_ONLY:\s*\$\{\{\s*needs\.ci-plan\.outputs\.docs_only\s*\}\}\s*$",
+            "pr-fast-gate must bind CI_DOCS_ONLY directly to needs.ci-plan.outputs.docs_only",
         )
 
     def test_09_git_diff_and_grep_errors_fail_closed_with_rc_2(self) -> None:
