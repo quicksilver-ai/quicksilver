@@ -759,6 +759,7 @@ test "quickbatch.c_abi: cabi_error auditExports, auditNonExportModule, and audit
     try std.testing.expect(report.getter_found);
     try std.testing.expectEqual(c_abi.exported_symbols.len, report.export_count);
 
+    try cabi_error.auditNonExportModule(@embedFile("restore_point.zig"));
     try cabi_error.auditNonExportModule(@embedFile("radix_cache.zig"));
     try cabi_error.auditNonExportModule(@embedFile("slot_pool.zig"));
     try cabi_error.auditNonExportModule(@embedFile("scheduler.zig"));
@@ -997,4 +998,359 @@ test "quickbatch (#306 P60, M37): real bytes_per_page binds bills and effective 
     const bill = sched.computeBill(&prompt, 4, false, 0); // 3 pages * 16384 = 49152
     try std.testing.expectEqual(@as(u64, 3 * 16384), bill.needed);
     try std.testing.expect(bill.fits());
+}
+
+// ── 5. Hybrid KV + Recurrent Restore Point Tests (#1023) ─────────────────────
+
+/// Deterministic toy hybrid model (KV attention + nonlinear recurrent SSM state)
+/// used to prove prefix-restored greedy generation matches a cold run token-for-token.
+const ToyHybridModel = struct {
+    const Checkpoint = struct {
+        pos: u32,
+        ssm: u64,
+    };
+
+    checkpoints: std.AutoHashMapUnmanaged(u64, Checkpoint) = .empty,
+    next_handle: u64 = 1,
+
+    fn deinit(self: *ToyHybridModel, alloc: std.mem.Allocator) void {
+        self.checkpoints.deinit(alloc);
+    }
+
+    fn stepRecurrent(ssm: u64, tok: i32) u64 {
+        const u: u64 = @bitCast(@as(i64, tok));
+        const mixed = (ssm *% 0x9e3779b97f4a7c15) ^ (u *% 0xbf58476d1ce4e5b9) ^ (ssm >> 17);
+        return mixed +% 0x517cc1b727220a95;
+    }
+
+    fn kvEntry(pos: u32, tok: i32) u64 {
+        const u: u64 = @bitCast(@as(i64, tok));
+        return (@as(u64, pos + 1) *% 0x2545f4914f6cdd1d) ^ (u *% 0x94d049bb133111eb);
+    }
+
+    fn greedyNextToken(kv: []const u64, ssm: u64) i32 {
+        var attn: u64 = 0x123456789abcdef0;
+        for (kv, 0..) |entry, idx| {
+            attn = (attn *% 131) ^ entry ^ (@as(u64, idx) *% 17);
+        }
+        const combined = attn ^ (ssm *% 0x9e3779b97f4a7c15) ^ (ssm >> 11);
+        return @intCast(@as(u32, @truncate(combined % 997)) + 1);
+    }
+
+    fn saveCheckpoint(self: *ToyHybridModel, alloc: std.mem.Allocator, pos: u32, ssm: u64) !u64 {
+        const h = self.next_handle;
+        self.next_handle += 1;
+        try self.checkpoints.put(alloc, h, .{ .pos = pos, .ssm = ssm });
+        return h;
+    }
+
+    fn runCold(prompt: []const i32, out_gen: []i32) void {
+        var kv: [64]u64 = undefined;
+        var ssm: u64 = 0;
+        for (prompt, 0..) |tok, pos| {
+            kv[pos] = kvEntry(@intCast(pos), tok);
+            ssm = stepRecurrent(ssm, tok);
+        }
+        var len: usize = prompt.len;
+        for (out_gen) |*slot| {
+            const next = greedyNextToken(kv[0..len], ssm);
+            slot.* = next;
+            kv[len] = kvEntry(@intCast(len), next);
+            ssm = stepRecurrent(ssm, next);
+            len += 1;
+        }
+    }
+
+    fn runScheduled(
+        self: *ToyHybridModel,
+        alloc: std.mem.Allocator,
+        sched: *qb.Scheduler,
+        request_id: u64,
+        prompt: []const i32,
+        out_gen: []i32,
+        page_kv: *[64][4]u64,
+        out_restore_kv: *u32,
+        out_restore_ssm_pos: *u32,
+    ) !void {
+        try sched.submit(.{
+            .request_id = request_id,
+            .prompt_tokens = prompt,
+            .max_new_tokens = @intCast(out_gen.len),
+        });
+
+        var ssm: u64 = 0;
+        var ssm_pos: u32 = 0;
+        var restored = false;
+        var gen_idx: usize = 0;
+
+        while (true) {
+            const plan = try sched.planNextStep();
+            switch (plan.stepKind()) {
+                .idle => break,
+                .prefill_chunk => {
+                    const item = plan.items[0];
+                    const slot = try sched.slot_pool.getConst(item.slot_handle);
+                    if (!restored) {
+                        restored = true;
+                        out_restore_kv.* = item.kv_len;
+                        if (item.ssm_checkpoint_handle != 0) {
+                            const cp = self.checkpoints.get(item.ssm_checkpoint_handle).?;
+                            ssm = cp.ssm;
+                            ssm_pos = cp.pos;
+                        } else {
+                            ssm = 0;
+                            ssm_pos = 0;
+                        }
+                        out_restore_ssm_pos.* = ssm_pos;
+                    }
+                    const start = item.token_offset;
+                    const end = start + item.token_count;
+                    // Run prefill on [start..end) and commit into scheduler.
+                    for (start..end) |pos| {
+                        ssm = stepRecurrent(ssm, prompt[pos]);
+                    }
+                    ssm_pos = end;
+                    const cp_h = try self.saveCheckpoint(alloc, end, ssm);
+                    try sched.commitPrefill(item.slot_handle, item.token_count, cp_h);
+                    // Populate newly allocated physical KV pages for [start..end).
+                    const pages = slot.pageTable();
+                    for (start..end) |pos| {
+                        const pid = pages[pos / 4];
+                        page_kv[pid][pos % 4] = kvEntry(@intCast(pos), prompt[pos]);
+                    }
+                },
+                .decode_batch => {
+                    const item = plan.items[0];
+                    const slot = try sched.slot_pool.getConst(item.slot_handle);
+                    if (!restored) {
+                        restored = true;
+                        out_restore_kv.* = item.kv_len;
+                        if (item.ssm_checkpoint_handle != 0) {
+                            const cp = self.checkpoints.get(item.ssm_checkpoint_handle).?;
+                            ssm = cp.ssm;
+                            ssm_pos = cp.pos;
+                        } else {
+                            ssm = 0;
+                            ssm_pos = 0;
+                        }
+                        out_restore_ssm_pos.* = ssm_pos;
+                    }
+                    // Gather KV from physical pages for 0..item.kv_len.
+                    var kv_flat: [64]u64 = undefined;
+                    const pages = slot.pageTable();
+                    for (0..item.kv_len) |pos| {
+                        kv_flat[pos] = page_kv[pages[pos / 4]][pos % 4];
+                    }
+                    const next = greedyNextToken(kv_flat[0..item.kv_len], ssm);
+                    out_gen[gen_idx] = next;
+                    gen_idx += 1;
+
+                    const write_pos = item.kv_len;
+                    ssm = stepRecurrent(ssm, next);
+                    ssm_pos = write_pos + 1;
+                    const cp_h = try self.saveCheckpoint(alloc, ssm_pos, ssm);
+                    const finished = try sched.commitDecode(item.slot_handle, &.{next}, false, cp_h);
+                    if (!finished) {
+                        const updated = try sched.slot_pool.getConst(item.slot_handle);
+                        const pid = updated.pageTable()[write_pos / 4];
+                        page_kv[pid][write_pos % 4] = kvEntry(write_pos, next);
+                    }
+                },
+            }
+        }
+    }
+};
+
+test "quickbatch (#1023): hybrid mid-edge prefix hit truncates KV to SSM checkpoint and matches cold greedy output" {
+    const alloc = std.testing.allocator;
+    var sched = try qb.Scheduler.init(alloc, .{
+        .max_batch_size = 4,
+        .total_kv_pages = 64,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 64,
+        .interleave_prefill_chunk_tokens = 64,
+    });
+    defer sched.deinit();
+
+    var model: ToyHybridModel = .{};
+    defer model.deinit(alloc);
+    var page_kv: [64][4]u64 = std.mem.zeroes([64][4]u64);
+
+    // 1. Seed 8-token prefix (2 pages) -> creates node A with SSM checkpoint at token 8.
+    const p1 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var gen1: [1]i32 = undefined;
+    var r_kv: u32 = 0;
+    var r_ssm: u32 = 0;
+    try model.runScheduled(alloc, &sched, 1, &p1, &gen1, &page_kv, &r_kv, &r_ssm);
+    try std.testing.expectEqual(@as(u32, 0), r_kv);
+    try std.testing.expectEqual(@as(u32, 0), r_ssm);
+
+    // 2. Seed 16-token extension (4 pages) -> creates child node B (pages 2..4) with SSM checkpoint at token 16.
+    const p2 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    var gen2: [1]i32 = undefined;
+    try model.runScheduled(alloc, &sched, 2, &p2, &gen2, &page_kv, &r_kv, &r_ssm);
+    try std.testing.expectEqual(@as(u32, 8), r_kv);
+    try std.testing.expectEqual(@as(u32, 8), r_ssm);
+
+    // 3. Query P3 shares 12 tokens (all of node A + 1 page mid-edge inside node B), diverging at token 12.
+    //    Deepest SSM checkpoint along the matched prefix is at token 8 (node A).
+    //    After restore, BOTH KV length and recurrent-state position MUST equal 8 (never KV=12, SSM=8),
+    //    and greedy generation MUST equal a cold (no-cache) run token-for-token!
+    const p3 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 77, 78, 79, 80 };
+    var cold_out: [6]i32 = undefined;
+    ToyHybridModel.runCold(&p3, &cold_out);
+
+    var cached_out: [6]i32 = undefined;
+    try model.runScheduled(alloc, &sched, 3, &p3, &cached_out, &page_kv, &r_kv, &r_ssm);
+    try std.testing.expectEqual(@as(u32, 8), r_kv);
+    try std.testing.expectEqual(@as(u32, 8), r_ssm);
+    try std.testing.expectEqualSlices(i32, &cold_out, &cached_out);
+
+    // 4. Exact checkpointed node boundary match (all 16 tokens of P2) -> ZERO truncation, full 16 restored!
+    var cold_p2: [6]i32 = undefined;
+    ToyHybridModel.runCold(&p2, &cold_p2);
+    var cached_p2: [6]i32 = undefined;
+    try model.runScheduled(alloc, &sched, 4, &p2, &cached_p2, &page_kv, &r_kv, &r_ssm);
+    try std.testing.expectEqual(@as(u32, 16), r_kv);
+    try std.testing.expectEqual(@as(u32, 16), r_ssm);
+    try std.testing.expectEqualSlices(i32, &cold_p2, &cached_p2);
+}
+
+test "quickbatch (#1023): hybrid rollback clamps KV length and pages to surviving SSM checkpoint" {
+    var pool = try qb.SlotPool.init(std.testing.allocator, .{
+        .max_slots = 4,
+        .total_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+    });
+    defer pool.deinit();
+
+    const prompt = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 }; // 2 pages
+    const h = try pool.acquire(1, &prompt, 16, 1, 0);
+    try pool.advancePrefill(h, 8, 0x1111); // SSM checkpoint at pos 8
+    try pool.transition(h, .decoding);
+
+    // Append 4 tokens with no intermediate checkpoint at pos 10, then a checkpoint at pos 12.
+    try pool.appendDecodedTokens(h, &.{ 9, 10 }, 0);
+    try pool.appendDecodedTokens(h, &.{ 11, 12 }, 0x2222);
+    try std.testing.expectEqual(@as(u32, 12), (try pool.getConst(h)).kv_len);
+    try std.testing.expectEqual(@as(usize, 3), (try pool.getConst(h)).pageTable().len);
+
+    // Roll back to target_kv_len = 10: latest surviving SSM checkpoint is at pos 8.
+    // Both KV length and recurrent checkpoint position MUST restore to 8 (not KV=10, SSM=8)!
+    const rb = try pool.rollbackTo(h, 10);
+    try std.testing.expectEqual(@as(u32, 8), rb.new_kv_len);
+    try std.testing.expectEqual(@as(u32, 8), rb.checkpoint_pos);
+    try std.testing.expectEqual(@as(u64, 0x1111), rb.restored_ssm_handle);
+    try std.testing.expectEqual(@as(u32, 4), rb.rewound_tokens);
+    try std.testing.expectEqual(@as(u32, 1), rb.freed_pages);
+
+    const s = try pool.getConst(h);
+    try std.testing.expectEqual(@as(u32, 8), s.kv_len);
+    try std.testing.expectEqual(@as(usize, 2), s.pageTable().len);
+    try std.testing.expectEqual(@as(usize, 8), s.tokenHistory().len);
+    try std.testing.expectEqual(@as(u64, 0x1111), s.ssm_state_handle);
+
+    try pool.releaseImmediate(h);
+}
+
+test "quickbatch (#1023): pure restorePoint policy, zero-checkpoint hybrid miss, unpinned suffix, and C ABI v2 parity" {
+    // 1. Pure restorePoint policy (zero quickbatch types in signature).
+    const cps = [_]qb.RecurrentCheckpoint{
+        .{ .token_pos = 4, .state_handle = 0x11 },
+        .{ .token_pos = 8, .state_handle = 0 }, // zero handle ignored
+        .{ .token_pos = 12, .state_handle = 0x33 },
+    };
+    const kv_rp = qb.restorePoint(.kv_only, 10, &cps);
+    try std.testing.expectEqual(@as(u32, 10), kv_rp.token_pos);
+    try std.testing.expectEqual(@as(u64, 0), kv_rp.recurrent_handle);
+
+    const hyb_mid = qb.restorePoint(.hybrid, 10, &cps);
+    try std.testing.expectEqual(@as(u32, 4), hyb_mid.token_pos);
+    try std.testing.expectEqual(@as(u64, 0x11), hyb_mid.recurrent_handle);
+
+    const hyb_exact = qb.restorePoint(.hybrid, 12, &cps);
+    try std.testing.expectEqual(@as(u32, 12), hyb_exact.token_pos);
+    try std.testing.expectEqual(@as(u64, 0x33), hyb_exact.recurrent_handle);
+
+    const hyb_before = qb.restorePoint(.hybrid, 3, &cps);
+    try std.testing.expectEqual(@as(u32, 0), hyb_before.token_pos);
+    try std.testing.expectEqual(@as(u64, 0), hyb_before.recurrent_handle);
+
+    // 2. Hybrid prefix hit BEFORE the first SSM checkpoint -> restores 0 (never KV-ahead-of-SSM),
+    //    and un-restored suffix stays unpinned & reclaimable.
+    var cache = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 4, 1024, 0);
+    defer cache.deinit();
+
+    const p_root = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 }; // 2 pages, checkpoint at token 8 only
+    _ = try cache.insertPrefixWithSsm(&p_root, &.{ 10, 11 }, 0xA001);
+    const p_ext = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    _ = try cache.insertPrefixWithSsm(&p_ext, &.{ 10, 11, 12, 13 }, 0xB002);
+
+    // Query matching only 1 page (4 tokens) before first checkpoint at 8 -> restores 0!
+    const q_before = [_]i32{ 1, 2, 3, 4, 99, 98, 97, 96 };
+    var out_pages: [4]u32 = undefined;
+    const m_zero = cache.matchPrefix(&q_before, &out_pages);
+    try std.testing.expectEqual(@as(u32, 0), m_zero.matched_tokens);
+    try std.testing.expectEqual(@as(u32, 0), m_zero.matched_pages);
+    try std.testing.expectEqual(@as(u64, 0), m_zero.ssm_checkpoint_id);
+    try std.testing.expectEqual(@as(u64, 4096), cache.reclaimableBytesFor(&q_before));
+
+    // Query matching 3 pages (12 tokens: all of node A + 1 page of node B) -> truncates to 8 tokens,
+    // pins ONLY node A (2048 B), and leaves node B's 2 pages (2048 B) reclaimable!
+    const q_mid = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 77, 78, 79, 80 };
+    try std.testing.expectEqual(@as(u64, 2048), cache.reclaimableBytesFor(&q_mid));
+    const m_mid = cache.matchPrefix(&q_mid, &out_pages);
+    try std.testing.expectEqual(@as(u32, 8), m_mid.matched_tokens);
+    try std.testing.expectEqual(@as(u32, 2), m_mid.matched_pages);
+    try std.testing.expectEqual(@as(u8, 1), m_mid.exact_node_boundary);
+    try std.testing.expectEqual(@as(u64, 0xA001), m_mid.ssm_checkpoint_id);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 11 }, out_pages[0..2]);
+
+    const pin_mid = try cache.pinMatch(m_mid);
+    try std.testing.expectEqual(@as(u64, 2048), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u64, 2048), cache.reclaimableBytes());
+    try cache.unpinChain(pin_mid);
+
+    // 3. Hybrid rollback clamping below `prompt_len` returns decoding slot cleanly to `.prefilling`.
+    var pool = try qb.SlotPool.init(std.testing.allocator, .{
+        .max_slots = 2,
+        .total_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+    });
+    defer pool.deinit();
+    pool.setStateKinds(.hybrid);
+
+    const prompt10 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    const h = try pool.acquire(1, &prompt10, 8, 1, 0);
+    try pool.advancePrefill(h, 8, 0xC001); // checkpoint at page boundary 8
+    try pool.advancePrefill(h, 2, 0); // prompt finishes at 10 without a checkpoint
+    try pool.transition(h, .decoding);
+    try pool.appendDecodedTokens(h, &.{ 11, 12 }, 0xC002);
+
+    const rb = try pool.rewindSpeculative(h, 2); // target=10 -> clamped to checkpoint at 8 (< prompt_len=10)
+    try std.testing.expectEqual(@as(u32, 8), rb.new_kv_len);
+    try std.testing.expectEqual(@as(u32, 8), rb.checkpoint_pos);
+    try std.testing.expectEqual(@as(u64, 0xC001), rb.restored_ssm_handle);
+    const s = try pool.getConst(h);
+    try std.testing.expectEqual(qb.SlotPhase.prefilling, s.phase);
+    try std.testing.expectEqual(@as(u32, 8), s.prefilled_tokens);
+    try std.testing.expectEqual(@as(usize, 1), pool.prefillingSlots().len);
+    try std.testing.expectEqual(@as(usize, 0), pool.decodingSlots().len);
+    try pool.releaseImmediate(h);
+
+    // 4. Unmodified C ABI v2 round-trip: hybrid mid-edge prefix match clamps via qb_radix_match.
+    const rc = c_abi.qb_radix_create(4, 1024, 0) orelse return error.TestUnexpectedResult;
+    defer c_abi.qb_radix_destroy(rc);
+    const pids_a = [_]u32{ 10, 11 };
+    const pids_b = [_]u32{ 10, 11, 12, 13 };
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_insert(rc, &p_root, 8, &pids_a, 2, 0xA001, null));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_insert(rc, &p_ext, 16, &pids_b, 4, 0xB002, null));
+    var cm: c_abi.QbPrefixMatch = .{};
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_match(rc, &q_mid, 16, &out_pages, 4, &cm));
+    try std.testing.expectEqual(@as(u32, 8), cm.matched_tokens);
+    try std.testing.expectEqual(@as(u32, 2), cm.matched_pages);
+    try std.testing.expectEqual(@as(u64, 0xA001), cm.ssm_checkpoint_id);
 }

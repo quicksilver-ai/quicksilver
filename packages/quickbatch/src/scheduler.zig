@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const lifecycle = @import("qslifecycle");
+const restore_point = @import("restore_point.zig");
 const radix_mod = @import("radix_cache.zig");
 const slot_mod = @import("slot_pool.zig");
 
@@ -274,6 +275,18 @@ pub const Scheduler = struct {
         self.active_map.deinit(self.allocator);
         self.radix_cache.deinit();
         self.slot_pool.deinit();
+    }
+
+    /// Declare the per-sequence state kinds (`.kv_only`, `.hybrid`, `.recurrent_only`)
+    /// shared by this scheduler's slot pool and radix prefix cache.
+    pub fn setStateKinds(self: *Scheduler, kinds: restore_point.StateKinds) void {
+        self.slot_pool.setStateKinds(kinds);
+        self.radix_cache.setStateKinds(kinds);
+    }
+
+    fn noteRecurrentState(self: *Scheduler) void {
+        self.slot_pool.state_kinds.recurrent = true;
+        self.radix_cache.state_kinds.recurrent = true;
     }
 
     // ── Memory Budget & Admission Controller ─────────────────────────────────
@@ -991,6 +1004,7 @@ pub const Scheduler = struct {
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
         };
+        if (ssm_handle != 0) self.noteRecurrentState();
 
         if (s.prefilled_tokens >= s.prompt_len) {
             if ((s.flags & SUBMIT_FLAG_SKIP_PREFIX_CACHE) == 0) {
@@ -1032,6 +1046,7 @@ pub const Scheduler = struct {
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidPhase,
         };
+        if (ssm_handle != 0) self.noteRecurrentState();
 
         if (hit_eos or s.generated_tokens >= s.max_new_tokens) {
             _ = self.active_map.remove(s.request_id);

@@ -19,6 +19,7 @@
 
 const lifecycle = @import("qslifecycle");
 
+pub const restore_point = @import("restore_point.zig");
 pub const radix_cache = @import("radix_cache.zig");
 pub const slot_pool = @import("slot_pool.zig");
 pub const scheduler = @import("scheduler.zig");
@@ -29,8 +30,12 @@ comptime {
     _ = c_abi;
 }
 
-// Shared generational handle type.
+// Shared generational handle & pure restore-point policy exports.
 pub const Handle = lifecycle.Handle;
+pub const StateKinds = restore_point.StateKinds;
+pub const RecurrentCheckpoint = restore_point.RecurrentCheckpoint;
+pub const RestorePoint = restore_point.RestorePoint;
+pub const restorePoint = restore_point.restorePoint;
 
 // Radix prefix cache exports.
 pub const RadixPrefixCache = radix_cache.RadixPrefixCache;
