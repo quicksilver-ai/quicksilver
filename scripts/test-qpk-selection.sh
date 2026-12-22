@@ -222,7 +222,7 @@ root_120=$(git -C scoped rev-parse 'v1.2.0^{commit}')
 
 # Local mirror of the quicksilver layout selected by backend:metal/cuda.
 mkdir -p qs/include qs/src qs/scripts/ci qs/packages/backends/quickmetal/src \
-  qs/packages/fsopen qs/packages/qsenv qs/packages/qsyaml \
+  qs/packages/fsopen qs/packages/qsenv qs/packages/qslifecycle qs/packages/qsyaml \
   qs/packages/quickdevice qs/packages/quickformats qs/packages/quickterm
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > qs/LICENSE
 cat > qs/quickpack.yaml <<'YAML'
@@ -239,6 +239,7 @@ echo 'pub const ok = true;' > qs/packages/fsopen/mod.zig
 mkdir -p qs/packages/groups/common
 echo 'pub const ok = true;' > qs/packages/groups/common/header.zig
 echo 'pub const ok = true;' > qs/packages/qsenv/mod.zig
+echo 'pub const ok = true;' > qs/packages/qslifecycle/mod.zig
 echo 'pub const ok = true;' > qs/packages/qsyaml/mod.zig
 echo 'pub const ok = true;' > qs/packages/quickdevice/mod.zig
 echo 'pub const ok = true;' > qs/packages/quickformats/mod.zig

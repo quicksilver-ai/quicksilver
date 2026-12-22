@@ -1580,6 +1580,7 @@ pub const metal_backend_files = [_][]const u8{
     "packages/fsopen",
     "packages/groups",
     "packages/qsenv",
+    "packages/qslifecycle",
     "packages/qsyaml",
     "packages/quickdevice",
     "packages/quickformats",
