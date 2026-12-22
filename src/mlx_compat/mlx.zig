@@ -11628,7 +11628,7 @@ fn encodeGemvWide(a: *ArrayBox, b: *ArrayBox, spec: OutputSpec, args: GemvWideAr
 /// Null when stock takes another kernel. Makes `a_work` contiguous where stock's `check_transpose` copies it.
 fn f32GemvWide(a_work: **ArrayBox, b: *ArrayBox, spec: OutputSpec, batch: u32, M: u32, N: u32, K: u32, a_sb_in: i64, b_sb: i64) ext.Error!?*ArrayBox {
     const dev = (try getRuntime()).ctx.dev;
-    if (!dev.isMlxMathOrder() or root.capability.archGen(dev.info.observation) < 15) return null;
+    if (root.capability.archGen(dev.info.observation) < 15) return null;
     const k: i64 = K;
     const b_t = try b.gpuTensor();
     const b_ld = b_t.strides[b_t.ndim - 1];
@@ -11674,7 +11674,7 @@ fn f32MatmulMN(
     // `M == 1` can fold into `eff_m > 1` when `batch > 1` and `b` is shared (`matmul.cpp:1636-1645`).
     if (M == 0 or N <= 1 or K == 0 or batch == 0 or (M == 1 and batch == 1)) return null;
     const dev = (try getRuntime()).ctx.dev;
-    if (!dev.isMlxMathOrder() or dev.vt.kind != .metal) return null;
+    if (dev.vt.kind != .metal) return null;
 
     var a_sb = a_sb_in;
     var a_t = try a_work.*.gpuTensor();

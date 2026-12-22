@@ -1746,7 +1746,8 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
     const empty_c = m.mlx_array_new();
     defer _ = m.mlx_array_free(empty_c);
 
-    // 1) qs_matmul_gen_f32: mlx_matmul, mlx_addmm with empty c + non-zero beta (has_c=0 guard), and mlx_addmm (has_c=1)
+    // 1) qs_matmul_gen_f32: mlx_addmm with empty c + alpha != 1 + beta != 0 (has_c=0 guard) and with c (has_c=1).
+    // Both bypass the stock f32 steel/gemv_wide fast path (which handles mlx_matmul: c==null && alpha==1).
     {
         const a_raw_op = try case.mlxInput("a_f32_raw", .float32, &.{ d.B, d.K, d.M }, .{
             .layout = .packed_no_contract,
@@ -1771,24 +1772,18 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&a_view, a_raw, -1, -2, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_swapaxes(&b_view, b_raw, -1, -2, s));
 
-        var out_mm = m.mlx_array_new();
-        defer _ = m.mlx_array_free(out_mm);
         var out_noc = m.mlx_array_new();
         defer _ = m.mlx_array_free(out_noc);
         var out_add = m.mlx_array_new();
         defer _ = m.mlx_array_free(out_add);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_matmul(&out_mm, a_view, b_view, s));
         // empty c + beta != 0 guards `if (p.has_c != 0u)` against adding `beta * a[o_idx]`.
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_noc, empty_c, a_view, b_view, 1.37, -1.25, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_addmm(&out_add, c_arr, a_view, b_view, 1.37, -0.63, s));
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_mm));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_noc));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_add));
-        try elemSlice5ExpectShape(out_mm, &sh_c);
         try elemSlice5ExpectShape(out_noc, &sh_c);
         try elemSlice5ExpectShape(out_add, &sh_c);
 
-        const mm_ptr = m.mlx_array_data_float32(out_mm).?;
         const noc_ptr = m.mlx_array_data_float32(out_noc).?;
         const add_ptr = m.mlx_array_data_float32(out_add).?;
         for (0..B) |bi| {
@@ -1802,7 +1797,6 @@ test "gpu: #667 qs_elem_matmul qs_matmul_gen bf16/f32/f16 strided batched matmul
                     }
                     const acc = ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6])) + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]));
                     const idx = (bi * M + mi) * N + ni;
-                    try elemSlice5ExpectF32Bits(acc, mm_ptr[idx]);
                     try elemSlice5ExpectF32Bits(acc * @as(f32, 1.37), noc_ptr[idx]);
                     try elemSlice5ExpectF32Bits(@mulAdd(f32, @as(f32, -0.63), c_f32[idx], acc * @as(f32, 1.37)), add_ptr[idx]);
                 }
