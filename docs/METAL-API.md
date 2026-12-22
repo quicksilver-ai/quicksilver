@@ -1,6 +1,6 @@
 # Metal API scope after the Qwen4 port
 
-**Status:** scope page for quicksilver-ai/quicksilver main, checked against 0014d114 on 2026-12-21.
+**Status:** scope page for quicksilver-ai/quicksilver main, checked against 0014d114 on 2026-12-21 (the ABI check link and the Qwen4 receipt paragraph against b1cdfb51).
 
 **Release decision:** protect the Qwen4 path and keep the current native API stable. Add new inference operations when a model or application needs them. Inference needs no additional package or runtime dependency. The [Metal backend policy](QWEN4-PORT.md#metal-backend-policy) owns the fallback rule.
 
@@ -34,7 +34,7 @@ TurboNAX is the external library of Metal kernels that the Qwen4 plugin uses. It
 | defer | No demonstrated Qwen4 need. Leave unimplemented for now. Includes container helpers, additional indexing, model I/O, distributed execution and the other convolutions. Revisit by workload. |
 | outside-metal | CUDA-specific APIs stay outside the Metal plan. |
 
-Quicksilver also exports local extensions outside the upstream manifest. [check-mlx-abi.sh](../scripts/check-mlx-abi.sh#L39-L40) lists them: `mlx_slice_update_inplace` and `mlx_empty`. Protect them as you protect the `protect-qwen` rows.
+Quicksilver also exports local extensions outside the upstream manifest. [check-mlx-abi.sh](../scripts/check-mlx-abi.sh#L51-L52) lists them: `mlx_slice_update_inplace` and `mlx_empty`. Protect them as you protect the `protect-qwen` rows.
 
 ## Qualifying a model
 
@@ -71,4 +71,4 @@ The scan counts direct Zig calls through `mlx.` and `qs_mlx.` in the plugin sour
 
 ## Native verification
 
-Use the [per-symbol test map](METAL-TESTS.tsv) to find the test sources for each export. The end-to-end record in this repository is an unattested local run log: [2026-12-15 unattested local run log](QWEN4-PORT.md#2026-12-15-unattested-local-run-log). Earlier local logs from the Qwen4 port, not in this repository, showed one build that diverged with the precompiled graph and matched with it disabled. Record the build and flags with each parity claim. Equal text hashes do not show logit equivalence. A change to the model or the dispatch settings needs a new comparison run.
+Use the [per-symbol test map](METAL-TESTS.tsv) to find the test sources for each export. No end-to-end Qwen4 receipt is in this repository. The logs of the [2026-12-15 local run](QWEN4-PORT.md#2026-12-15-local-run) are not in this repository. Earlier local logs from the Qwen4 port showed one build that diverged with the precompiled graph and matched with it disabled. Record the build and flags with each parity claim. Equal text hashes do not show logit equivalence. A change to the model or the dispatch settings needs a new comparison run.

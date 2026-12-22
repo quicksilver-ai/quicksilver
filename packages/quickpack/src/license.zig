@@ -716,13 +716,6 @@ fn earliestOptPos(a: ?usize, b: ?usize) ?usize {
 
 // ── Whole-File License Text Fingerprinting (collects EVERY match, no early return) ──
 
-fn appendUniqueLicense(a: Allocator, out: *std.ArrayListUnmanaged([]const u8), id: []const u8) Allocator.Error!void {
-    for (out.items) |prev| {
-        if (std.mem.eql(u8, prev, id)) return;
-    }
-    try out.append(a, id);
-}
-
 fn hasStandaloneGplHeading(text: []const u8) bool {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
@@ -2702,4 +2695,109 @@ pub fn generateNotices(
     }
 
     return aw.toOwnedSlice();
+}
+
+test "error-path: checkPackageTree, declaredLicenseAt" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, ".git");
+    const lib_src = "// SPDX-License-Identifier: GPL-3.0-only\npub const x = 1;\n";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(lib_src, &digest, .{});
+    const lib_hex = std.fmt.bytesToHex(digest, .lower);
+
+    const yaml_with_dep_waiver = try std.fmt.allocPrint(gpa,
+        \\package:
+        \\  name: demo
+        \\  version: 0.1.0
+        \\  license: Apache-2.0
+        \\licenses:
+        \\  waive:
+        \\    - package: demo
+        \\      path: src/lib.zig
+        \\      sha256: "{s}"
+        \\      reason: dep-local waiver ignored
+        \\
+    , .{&lib_hex});
+    defer gpa.free(yaml_with_dep_waiver);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "quickpack.yaml", .data = yaml_with_dep_waiver });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "LICENSE",
+        .data = "MIT License\nCopyright (c) 2026 Example\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Cargo.toml",
+        .data = "[package]\nname = \"demo\"\nlicense = \"MIT\"\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/lib.zig", .data = lib_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/main\n" });
+
+    var policy: LicensePolicy = .{};
+    defer policy.deinit(gpa);
+    try policy.waive.append(gpa, .{
+        .package = try gpa.dupe(u8, "demo"),
+        .path = try gpa.dupe(u8, "src/lib.zig"),
+        .sha256 = try gpa.dupe(u8, &lib_hex),
+        .reason = try gpa.dupe(u8, "unit test waiver"),
+    });
+
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var dir_h = try store.Dir.openPath(gpa, root);
+    defer dir_h.close();
+
+    {
+        var base = try checkPackageTree(gpa, &dir_h, &policy, .{
+            .package_name = "demo",
+            .is_dependency = false,
+        });
+        defer base.deinit();
+        try std.testing.expect(!base.blocked);
+        try std.testing.expectEqual(@as(usize, 1), base.applied_waivers.items.len);
+        try std.testing.expectEqual(@as(usize, 1), base.exempt.items.len);
+    }
+    {
+        var dep_base = try checkPackageTree(gpa, &dir_h, null, .{
+            .package_name = "demo",
+            .is_dependency = true,
+        });
+        defer dep_base.deinit();
+        try std.testing.expect(dep_base.blocked);
+        try std.testing.expectEqual(@as(usize, 1), dep_base.ignored_waivers.items.len);
+    }
+    {
+        var decl_base = try declaredLicenseAt(gpa, root);
+        defer decl_base.deinit();
+        try std.testing.expect(decl_base.primary != null);
+    }
+
+    const runs_tree = try qsgate.run(struct {
+        fn runCheck(a: Allocator, d: *const store.Dir, p: *const LicensePolicy) !void {
+            var r1 = try checkPackageTree(a, d, p, .{
+                .package_name = "demo",
+                .is_dependency = false,
+            });
+            r1.deinit();
+            var r2 = try checkPackageTree(a, d, null, .{
+                .package_name = "demo",
+                .is_dependency = true,
+            });
+            r2.deinit();
+        }
+    }.runCheck, .{ &dir_h, &policy });
+    try std.testing.expect(runs_tree >= 2);
+
+    const runs_decl = try qsgate.run(struct {
+        fn runDecl(a: Allocator, p: []const u8) !void {
+            var d = try declaredLicenseAt(a, p);
+            d.deinit();
+        }
+    }.runDecl, .{root});
+    try std.testing.expect(runs_decl >= 2);
 }

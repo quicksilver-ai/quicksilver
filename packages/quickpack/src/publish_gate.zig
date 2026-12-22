@@ -488,31 +488,35 @@ pub fn publishLicenseGate(
                         },
                     };
 
-                    try gate.deps.ensureUnusedCapacity(allocator, 1);
-                    const dep_name_dup = try allocator.dupe(u8, e.name);
-                    errdefer allocator.free(dep_name_dup);
+                    const dep_blocked = blk: {
+                        try gate.deps.ensureUnusedCapacity(allocator, 1);
+                        const dep_name_dup = try allocator.dupe(u8, e.name);
+                        errdefer allocator.free(dep_name_dup);
 
-                    const dep_rep = try license.checkPackageTree(allocator, pkg, opts.policy, .{
-                        .package_name = e.name,
-                        .is_dependency = true,
-                        .exempt_root_store_dirs = false,
-                    });
+                        const dep_rep = try license.checkPackageTree(allocator, pkg, opts.policy, .{
+                            .package_name = e.name,
+                            .is_dependency = true,
+                            .exempt_root_store_dirs = false,
+                        });
 
-                    if (dep_rep.blocked) {
-                        gate.blocked_count += 1;
-                    }
-                    gate.deps.appendAssumeCapacity(.{
-                        .name = dep_name_dup,
-                        .kind = e.kind,
-                        .transitive = e.isTransitive(),
-                        .missing = false,
-                        .report = dep_rep,
-                    });
+                        if (dep_rep.blocked) {
+                            gate.blocked_count += 1;
+                        }
+                        const blocked = dep_rep.blocked;
+                        gate.deps.appendAssumeCapacity(.{
+                            .name = dep_name_dup,
+                            .kind = e.kind,
+                            .transitive = e.isTransitive(),
+                            .missing = false,
+                            .report = dep_rep,
+                        });
+                        break :blk blocked;
+                    };
 
                     // Preserve per-slot byte digest verification (#1026 / #1101) so hand-editing
                     // an installed dependency while keeping `.quickpack/.qpk-lock` untouched fails
                     // closed in both `qpk publish` and `qpk licenses`.
-                    if (!dep_rep.blocked) {
+                    if (!dep_blocked) {
                         var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, opts.section_key);
                         defer digest_out.deinit(allocator);
                         switch (digest_out) {
@@ -625,4 +629,126 @@ pub fn publishLicenseGate(
     }
 
     return gate;
+}
+
+test "error-path: publishLicenseGate" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, ".quickpack/libs/dep");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.yaml",
+        .data = "package:\n  name: demo\n  version: 0.1.0\n  license: MIT\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/lib.zig",
+        .data = "// SPDX-License-Identifier: MIT\npub const ok = 1;\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/libs/dep/quickpack.yaml",
+        .data = "package:\n  name: dep\n  version: 0.1.0\n  license: Apache-2.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/libs/dep/LICENSE",
+        .data = "Apache License\nVersion 2.0, January 2004\n",
+    });
+
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var proj_dir = try store.Dir.openPath(gpa, root);
+    defer proj_dir.close();
+
+    var opened_st = try store.Store.open(gpa, root, .live);
+    defer opened_st.deinit(gpa);
+    const st = &opened_st.ok;
+
+    var opened_dep = try st.openPackage(.lib, "dep");
+    defer opened_dep.deinit(gpa);
+    const dep_hash = try fetcher.hashTreeFd(gpa, opened_dep.ok.fd);
+    const dep_sha = try std.fmt.allocPrint(gpa, "sha256-tree-v2:{s}", .{&dep_hash});
+    defer gpa.free(dep_sha);
+
+    const lock_yaml = try std.fmt.allocPrint(gpa,
+        \\version: 4
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    provided_backends:
+        \\      - metal
+        \\    resolution: null
+        \\    packages:
+        \\      dep:
+        \\        kind: libs
+        \\        source: path
+        \\        resolved: path:upstream/dep
+        \\        base_identity_sha256: "{s}0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        \\        install_path: .quickpack/libs/dep
+        \\        sha256: "{s}"
+        \\        edges:
+        \\          - from: "root:demo"
+        \\            want: head
+        \\
+    , .{ manifest.BASE_INPUTS_PREFIX, dep_sha });
+    defer gpa.free(lock_yaml);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-lock", .data = lock_yaml });
+
+    var lf = try manifest.Lockfile.decodeForReader(gpa, lock_yaml);
+    defer lf.deinit();
+    const entries = lf.sections.items[0].entries.items;
+
+    const notices = try manifest.generateNoticesForEntries(gpa, io, st, "demo", "0.1.0", entries);
+    defer gpa.free(notices);
+    try tmp.dir.writeFile(io, .{ .sub_path = "THIRD_PARTY_NOTICES.md", .data = notices });
+
+    const opts: GateOptions = .{
+        .project_name = "demo",
+        .project_version = "0.1.0",
+        .project_dir = &proj_dir,
+        .store_opt = st,
+        .entries = entries,
+        .section_key = "metal/macos/arm64",
+        .policy = null,
+        .mode = .publish,
+    };
+    {
+        var base = try publishLicenseGate(gpa, io, opts);
+        defer base.deinit();
+        try std.testing.expect(!base.isBlocked());
+        try std.testing.expect(base.notices_checked);
+    }
+
+    const runs = try qsgate.run(struct {
+        fn runGate(a: Allocator, io_h: std.Io, proj_root: []const u8, lock_entries: []const manifest.LockEntry) !void {
+            var pdir = try store.Dir.openPath(a, proj_root);
+            defer pdir.close();
+            var ost = try store.Store.open(a, proj_root, .live);
+            defer ost.deinit(a);
+            const s = switch (ost) {
+                .ok => |*v| v,
+                else => return error.IoFailed,
+            };
+            var rep = try publishLicenseGate(a, io_h, .{
+                .project_name = "demo",
+                .project_version = "0.1.0",
+                .project_dir = &pdir,
+                .store_opt = s,
+                .entries = lock_entries,
+                .section_key = "metal/macos/arm64",
+                .policy = null,
+                .mode = .publish,
+            });
+            rep.deinit();
+        }
+    }.runGate, .{ io, root, entries });
+    try std.testing.expect(runs >= 2);
 }

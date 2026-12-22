@@ -4542,7 +4542,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         defer hc.destroy();
 
         var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
-        buf.markResident();
+        try std.testing.expect(buf.tryMakeResident());
         hc.closeOwner();
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
@@ -5095,12 +5095,18 @@ test "#1130: setBufferHeld and setTensorAccess keep bound_inline_mask and custom
     try enc.bindPipeline(tt, pso_write_1);
     try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
 
-    // 3. After freeing one open hold, both binds succeed, clear their bits, and dispatch passes.
+    // 3. After freeing one open hold, both binds succeed and clear their inline bits.
+    //    Under normal mode, dispatch succeeds; under `-Dverify-readonly-inputs=true`, live-encoder
+    //    custom-kernel dispatch is still refused by `checkCustomKernelDispatchAllowed`.
     lists[0].releaseAllOpen();
     try enc.setBufferHeld(@ptrCast(&buf_raw), &h, 0, 0);
     try std.testing.expectEqual(@as(u32, 0b10), enc.bound_inline_mask);
     try enc.setTensor(tensor_h, 1);
     try std.testing.expectEqual(@as(u32, 0b00), enc.bound_inline_mask);
     try std.testing.expectEqual(@as(usize, 2), Counter.set_buf_calls);
-    try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    if (comptime qs.custom_kernel.VERIFY_READONLY_INPUTS) {
+        try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
+    } else {
+        try enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 });
+    }
 }

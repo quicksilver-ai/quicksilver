@@ -83,6 +83,7 @@ const CoreModules = struct {
     qs_image_opts: *std.Build.Module,
     fsopen: *std.Build.Module,
     qsenv: *std.Build.Module,
+    qsgate: *std.Build.Module,
     quickformats: *std.Build.Module,
     cabi_error: *std.Build.Module,
     backend_catalog: *std.Build.Module,
@@ -135,6 +136,7 @@ const CoreModules = struct {
             self.qs_image_opts,
             self.fsopen,
             self.qsenv,
+            self.qsgate,
             self.quickformats,
             self.cabi_error,
             self.backend_catalog,
@@ -180,6 +182,15 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .optimize = opts.optimize,
     });
     const fsopen_mod = fsopen_dep.module("fsopen");
+
+    const qsgate_dep = b.dependency("qsgate", .{
+        .target = opts.target,
+        .optimize = opts.optimize,
+    });
+    const qsgate_mod = qsgate_dep.module("qsgate");
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("qsgate"), qsgate_mod) catch @panic("OOM");
+    }
 
     const qsyaml_dep = b.dependency("qsyaml", .{
         .target = opts.target,
@@ -243,7 +254,10 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .target = opts.target,
         .optimize = opts.optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "fsopen", .module = fsopen_mod }},
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
+        },
     };
     const qf_mod = if (opts.export_modules)
         b.addModule("quickformats", qf_create)
@@ -647,6 +661,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .qs_image_opts = qs_image_opts_mod,
         .fsopen = fsopen_mod,
         .qsenv = qsenv_mod,
+        .qsgate = qsgate_mod,
         .quickformats = qf_mod,
         .cabi_error = cabi_error_mod,
         .backend_catalog = backend_catalog_mod,
@@ -1117,8 +1132,9 @@ pub fn addZigCheck(
     optimize: std.builtin.OptimizeMode,
     metal_units_mod: *std.Build.Module,
     qsenv_mod: *std.Build.Module,
+    qsgate_mod: *std.Build.Module,
 ) *std.Build.Step {
-    return addZigCheckHandles(b, test_step, optimize, metal_units_mod, qsenv_mod, &.{}).step;
+    return addZigCheckHandles(b, test_step, optimize, metal_units_mod, qsenv_mod, qsgate_mod, &.{}).step;
 }
 
 fn addZigCheckHandles(
@@ -1127,6 +1143,7 @@ fn addZigCheckHandles(
     optimize: std.builtin.OptimizeMode,
     metal_units_mod: *std.Build.Module,
     qsenv_mod: *std.Build.Module,
+    qsgate_mod: *std.Build.Module,
     filters: []const []const u8,
 ) ZigCheckHandles {
     const host = b.graph.host;
@@ -1180,6 +1197,7 @@ fn addZigCheckHandles(
         },
     });
     test_mod.addImport("qsenv", qsenv_mod);
+    test_mod.addImport("qsgate", qsgate_mod);
     test_mod.addOptions("zc_test_opts", zc_test_opts);
     const unit_tests = addQsTest(b, "zigcheck-unit-test", test_mod, filters);
     const run_unit = b.addRunArtifact(unit_tests);
@@ -1194,6 +1212,7 @@ fn addZigCheckHandles(
         },
     });
     exe_mod.addImport("qsenv", qsenv_mod);
+    exe_mod.addImport("qsgate", qsgate_mod);
     const exe = b.addExecutable(.{
         .name = "zigcheck",
         .root_module = exe_mod,
@@ -1317,6 +1336,7 @@ pub fn build(b: *std.Build) void {
     });
     const qs_host_types_mod = core_host.root;
     const qf_host_mod = core_host.quickformats;
+    const qsgate_host_mod = core_host.qsgate;
     const kg_hdr_host_mod = core_host.quickgroup_common_header;
 
     const kg_fusion_host_mod = b.createModule(.{
@@ -1326,6 +1346,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_host_types_mod },
             .{ .name = "quickformats", .module = qf_host_mod },
+            .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
     const kg_nax_int8_graphs_host_mod = b.createModule(.{
@@ -1354,6 +1375,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_fusion", .module = kg_fusion_host_mod },
             .{ .name = "nax_int8_graphs", .module = kg_nax_int8_graphs_host_mod },
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
+            .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
     const kg_fusion_gen = b.addExecutable(.{
@@ -1393,6 +1415,7 @@ pub fn build(b: *std.Build) void {
     const cabi_error_mod = core.cabi_error;
     const op_contract_mod = core.op_contract;
     const qsenv_mod = core.qsenv;
+    const qsgate_mod = core.qsgate;
     const qf_mod = core.quickformats;
     const devmatch_mod = core.devmatch;
     const kg_common_hdr_mod = core.quickgroup_common_header;
@@ -1719,7 +1742,7 @@ pub fn build(b: *std.Build) void {
         objc_no_env_step.dependOn(&run_grep.step);
     }
 
-    const zc_handles = addZigCheckHandles(b, test_step, optimize, core.metal_units_host.?, core_host.qsenv, filters);
+    const zc_handles = addZigCheckHandles(b, test_step, optimize, core.metal_units_host.?, core_host.qsenv, core_host.qsgate, filters);
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{
@@ -1990,17 +2013,57 @@ pub fn build(b: *std.Build) void {
     const abi_facts_step = b.step("abi-facts-test", "Verify package quickpack.yaml versions and C ABI enum parity");
     abi_facts_step.dependOn(&run_abi_facts.step);
 
+    const qf_unit_tests = addQsTest(b, "quickformats-unit-test", qf_mod, filters);
+    const run_formats_unit = b.addRunArtifact(qf_unit_tests);
+
     const qf_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickformats/src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+        .imports = &.{
+            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
+        },
     });
     const qf_tests = addQsTest(b, "quickformats-test", qf_test_mod, filters);
     const run_formats = b.addRunArtifact(qf_tests);
+    test_step.dependOn(&run_formats_unit.step);
     test_step.dependOn(&run_formats.step);
-    b.step("quickformats-test", "Run Quickformats headless tests").dependOn(&run_formats.step);
+    const qf_test_step = b.step("quickformats-test", "Run Quickformats headless tests");
+    qf_test_step.dependOn(&run_formats_unit.step);
+    qf_test_step.dependOn(&run_formats.step);
+
+    const qsgate_unit_tests = addQsTest(b, "qsgate-unit-test", qsgate_mod, filters);
+    const qsgate_df_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qsgate/src/panic_double_free.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "qsgate", .module = qsgate_mod }},
+    });
+    const qsgate_df_test = addQsTest(b, "qsgate-panic-double-free", qsgate_df_mod, &.{});
+    const run_qsgate_df = std.Build.Step.Run.create(b, "run qsgate-panic-double-free");
+    run_qsgate_df.addArtifactArg(qsgate_df_test);
+    run_qsgate_df.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
+    run_qsgate_df.expectStdErrMatch("double free of");
+
+    const qsgate_cap_mod = b.createModule(.{
+        .root_source_file = b.path("packages/qsgate/src/panic_alloc_cap.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "qsgate", .module = qsgate_mod }},
+    });
+    const qsgate_cap_test = addQsTest(b, "qsgate-panic-alloc-cap", qsgate_cap_mod, &.{});
+    const run_qsgate_cap = std.Build.Step.Run.create(b, "run qsgate-panic-alloc-cap");
+    run_qsgate_cap.addArtifactArg(qsgate_cap_test);
+    run_qsgate_cap.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
+    run_qsgate_cap.expectStdErrMatch("qsgate: run 0 made more than");
+
+    const qsgate_test_step = b.step("qsgate-test", "Run qsgate error-path harness unit and panic-check tests");
+    qsgate_test_step.dependOn(&b.addRunArtifact(qsgate_unit_tests).step);
+    qsgate_test_step.dependOn(&run_qsgate_df.step);
+    qsgate_test_step.dependOn(&run_qsgate_cap.step);
+    test_step.dependOn(qsgate_test_step);
 
     const qq_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickquant/src/tests.zig"),
@@ -2095,7 +2158,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/qsyaml/src/tests.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "qsyaml", .module = qsyaml_mod }},
+        .imports = &.{
+            .{ .name = "qsyaml", .module = qsyaml_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
+        },
     });
     const qsyaml_suite_tests = addQsTest(b, "qsyaml-test", qsyaml_test_mod, filters);
     const qsyaml_doc_parity_mod = b.createModule(.{
@@ -2564,7 +2630,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
+        .imports = &.{
+            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
+        },
     });
     const qf_containers_tests = addQsTest(b, "quickformats-containers-test", qf_containers_test_mod, filters);
     const qf_containers_test_step = b.step("quickformats-containers-test", "Run headless container and config parser tests for quickformats");
@@ -2671,6 +2740,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
         },
     });
     const kg_fusion_test_pkg_mod = b.createModule(.{
@@ -2680,6 +2750,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
         },
     });
     const kg_fusion_tests = addQsTest(b, "quickgroup-fusion-test", kg_fusion_test_pkg_mod, filters);
@@ -2800,6 +2871,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "nax_bf16_graphs", .module = kg_nax_bf16_graphs_host_mod },
             .{ .name = "nax_bf16_air_proofs", .module = kg_nax_bf16_air_proofs_mod },
             .{ .name = "nax_int8_air_proofs", .module = kg_nax_int8_air_proofs_mod },
+            .{ .name = "qsgate", .module = qsgate_host_mod },
         },
     });
     const kg_fusion_zo_exe = b.addExecutable(.{

@@ -6431,7 +6431,8 @@ fn testProbeLowestFd() c_int {
     return fd;
 }
 
-test "#962: fetcher GraphResolver recordConflict is OOM-safe" {
+test "error-path: GraphResolver.recordConflict" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var root_m = try manifest.Manifest.parseFromYaml(gpa, "package:\n  name: app\n  version: 0.1.0\n");
@@ -6444,7 +6445,23 @@ test "#962: fetcher GraphResolver recordConflict is OOM-safe" {
         .source = .path,
     };
 
-    const Helpers = struct {
+    {
+        var base_resolver: GraphResolver = .{
+            .allocator = gpa,
+            .io = io,
+            .root_manifest = &root_m,
+            .active_endpoint = "metal",
+            .options = .{ .target_triple = .{ .backend = "metal", .os = "macos", .arch = "arm64" } },
+            .snapshot = manifest.Lockfile.init(gpa),
+            .walk_filter = &.{},
+            .update_filter = &.{},
+            .walk_lock = manifest.Lockfile.init(gpa),
+        };
+        defer base_resolver.deinit();
+        try GraphResolver.recordConflict(&base_resolver, &dep, "qpk-base-inputs-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "kern_a", "parent_b", "^2.0.0");
+    }
+
+    const runs = try qsgate.run(struct {
         fn call(a: Allocator, io_arg: std.Io, m: *const manifest.Manifest, d: *const manifest.DepSpec) !void {
             var resolver: GraphResolver = .{
                 .allocator = a,
@@ -6458,14 +6475,14 @@ test "#962: fetcher GraphResolver recordConflict is OOM-safe" {
                 .walk_lock = manifest.Lockfile.init(a),
             };
             defer resolver.deinit();
-            try resolver.recordConflict(d, "qpk-base-inputs-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "kern_a", "parent_b", "^2.0.0");
+            try GraphResolver.recordConflict(&resolver, d, "qpk-base-inputs-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "kern_a", "parent_b", "^2.0.0");
         }
-    };
-
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.call, .{ io, &root_m, &dep });
+    }.call, .{ io, &root_m, &dep });
+    try std.testing.expect(runs >= 2);
 }
 
-test "#962: fetcher GraphResolver retainOthers is OOM-safe" {
+test "error-path: GraphResolver.retainOthers" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -6491,7 +6508,23 @@ test "#962: fetcher GraphResolver retainOthers is OOM-safe" {
         .edges = edges,
     });
 
-    const Helpers = struct {
+    {
+        var base_resolver: GraphResolver = .{
+            .allocator = gpa,
+            .io = io,
+            .root_manifest = &root_m,
+            .active_endpoint = "metal",
+            .options = .{ .target_triple = .{ .backend = "metal", .os = "macos", .arch = "arm64" } },
+            .snapshot = try snap.clone(gpa),
+            .walk_filter = &.{"other_dep"},
+            .update_filter = &.{},
+            .walk_lock = manifest.Lockfile.init(gpa),
+        };
+        defer base_resolver.deinit();
+        try GraphResolver.retainOthers(&base_resolver);
+    }
+
+    const runs = try qsgate.run(struct {
         fn call(a: Allocator, io_arg: std.Io, m: *const manifest.Manifest, src_snap: *const manifest.Lockfile) !void {
             var resolver: GraphResolver = .{
                 .allocator = a,
@@ -6505,32 +6538,48 @@ test "#962: fetcher GraphResolver retainOthers is OOM-safe" {
                 .walk_lock = manifest.Lockfile.init(a),
             };
             defer resolver.deinit();
-            resolver.retainOthers() catch |err| switch (err) {
-                FetchError.OutOfMemory => return error.OutOfMemory,
-                else => return err,
-            };
+            try GraphResolver.retainOthers(&resolver);
         }
-    };
-
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.call, .{ io, &root_m, &snap });
+    }.call, .{ io, &root_m, &snap });
+    try std.testing.expect(runs >= 2);
 }
 
-test "#962: fetcher GraphResolver appendUniqueCommitList is OOM-safe" {
+test "error-path: GraphResolver.appendUniqueCommitList" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
-    const Helpers = struct {
+    {
+        var base_list: CommitList = .empty;
+        defer freeCommitList(gpa, &base_list);
+        try GraphResolver.appendUniqueCommitList(gpa, &base_list, "0123456789ABCDEF0123456789ABCDEF01234567");
+        try GraphResolver.appendUniqueCommitList(gpa, &base_list, "fedcba9876543210fedcba9876543210fedcba98");
+        try std.testing.expectEqual(@as(usize, 2), base_list.items.len);
+    }
+    const runs = try qsgate.run(struct {
         fn call(a: Allocator) !void {
             var list: CommitList = .empty;
             defer freeCommitList(a, &list);
             try GraphResolver.appendUniqueCommitList(a, &list, "0123456789ABCDEF0123456789ABCDEF01234567");
             try GraphResolver.appendUniqueCommitList(a, &list, "fedcba9876543210fedcba9876543210fedcba98");
         }
-    };
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.call, .{});
+    }.call, .{});
+    try std.testing.expect(runs >= 2);
 }
 
-test "#962: fetcher insertTrustedPath is OOM-safe without leaving borrowed keys" {
+test "error-path: insertTrustedPath" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
-    const Helpers = struct {
+    {
+        var base: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var it = base.keyIterator();
+            while (it.next()) |kp| gpa.free(kp.*);
+            base.deinit(gpa);
+        }
+        try insertTrustedPath(gpa, &base, "/store/backends/liba.dylib");
+        try insertTrustedPath(gpa, &base, "/store/backends/libb.dylib");
+        try std.testing.expectEqual(@as(usize, 2), base.count());
+    }
+    const runs = try qsgate.run(struct {
         fn call(a: Allocator) !void {
             var trusted: std.StringHashMapUnmanaged(void) = .empty;
             defer {
@@ -6545,8 +6594,8 @@ test "#962: fetcher insertTrustedPath is OOM-safe without leaving borrowed keys"
             try insertTrustedPath(a, &trusted, p1);
             try insertTrustedPath(a, &trusted, p2);
         }
-    };
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.call, .{});
+    }.call, .{});
+    try std.testing.expect(runs >= 2);
 }
 
 test "#962: fetcher visitDep lock_ent.name replacement is OOM-safe (uncached and cached)" {
@@ -6886,7 +6935,8 @@ test "#962: fetcher GraphResolver.execute restart_commits, tier_a swap, and seen
     _ = cwd;
 }
 
-test "#962: fetcher collectKindWiringMap Dir handle and expected map are OOM-safe" {
+test "error-path: collectKindWiringMap, runtimeLibrariesEntries" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -6935,8 +6985,19 @@ test "#962: fetcher collectKindWiringMap Dir handle and expected map are OOM-saf
         },
     };
 
-    const Helpers = struct {
-        fn callDirect(a: Allocator, st: *const store.Store, ents: []const manifest.LockEntry, sfx: []const u8) !void {
+    var opened_st = try store.Store.openRoot(gpa, store_root);
+    defer opened_st.deinit(gpa);
+    const st = &opened_st.ok;
+
+    {
+        var base_wiring = try collectKindWiringMap(gpa, st, &entries, .backend, suffix, null);
+        defer base_wiring.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), base_wiring.expected.count());
+        try runtimeLibrariesEntries(gpa, store_root, &entries, null, null);
+    }
+
+    const runs_direct = try qsgate.run(struct {
+        fn callDirect(a: Allocator, store_h: *const store.Store, ents: []const manifest.LockEntry, sfx: []const u8) !void {
             const fd_before = testProbeLowestFd();
             defer {
                 const fd_after = testProbeLowestFd();
@@ -6944,11 +7005,14 @@ test "#962: fetcher collectKindWiringMap Dir handle and expected map are OOM-saf
                     @panic("collectKindWiringMap leaked a package Dir fd on OOM");
                 }
             }
-            var wiring = try collectKindWiringMap(a, st, ents, .backend, sfx, null);
+            var wiring = try collectKindWiringMap(a, store_h, ents, .backend, sfx, null);
             defer wiring.deinit(a);
             try std.testing.expectEqual(@as(usize, 2), wiring.expected.count());
         }
+    }.callDirect, .{ st, &entries, suffix });
+    try std.testing.expect(runs_direct >= 2);
 
+    const runs_entries = try qsgate.run(struct {
         fn callEntries(a: Allocator, sroot: []const u8, ents: []const manifest.LockEntry) !void {
             const fd_before = testProbeLowestFd();
             defer {
@@ -6957,18 +7021,10 @@ test "#962: fetcher collectKindWiringMap Dir handle and expected map are OOM-saf
                     @panic("runtimeLibrariesEntries leaked a package Dir fd on OOM");
                 }
             }
-            runtimeLibrariesEntries(a, sroot, ents, null, null) catch |err| switch (err) {
-                error.IoFailed => return error.OutOfMemory,
-                else => return err,
-            };
+            try runtimeLibrariesEntries(a, sroot, ents, null, null);
         }
-    };
-
-    var opened_st = try store.Store.openRoot(gpa, store_root);
-    defer opened_st.deinit(gpa);
-    const st = &opened_st.ok;
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.callDirect, .{ st, &entries, suffix });
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.callEntries, .{ store_root, &entries });
+    }.callEntries, .{ store_root, &entries });
+    try std.testing.expect(runs_entries >= 2);
 }
 
 test "#962: fetcher installManifestDeps working_lock seed loops are OOM-safe" {

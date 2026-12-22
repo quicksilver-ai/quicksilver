@@ -1658,6 +1658,9 @@ pub const HostProbe = struct {
     gpus: []ProbedGpu = &.{},
     /// Raw per-vendor GPU counts observed on the host (B-1 plugin-join gate).
     vendor_gpu_counts: VendorGpuCounts = .{},
+    /// Probed host physical RAM in bytes (0 if unknown); used for discrete GPU `host_mapped`
+    /// admission budgets (#1121 D5).
+    host_memory_bytes: u64 = 0,
     /// Non-empty summary when a loaded overlay modified the probed device record (#826 S1c).
     overlay_note: []const u8 = "",
 
@@ -1923,6 +1926,7 @@ pub fn buildLinuxHostProbeWithMem(
             .amd = amd_count,
             .nvidia = nvidia_count,
         },
+        .host_memory_bytes = host_mem_bytes,
     };
 }
 
@@ -2057,6 +2061,7 @@ pub fn buildMacOsHostProbeWithTotal(
         .vendor_gpu_counts = .{
             .apple = @intCast(@min(@max(total_apple_gpus, metal_devs.len), std.math.maxInt(u32))),
         },
+        .host_memory_bytes = mem_bytes,
     };
 }
 

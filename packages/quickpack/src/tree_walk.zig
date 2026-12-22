@@ -180,3 +180,42 @@ fn walkDir(
         }
     }
 }
+
+test "error-path: walk" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root.txt", .data = "hello\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/nested.txt", .data = "world\n" });
+
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var dir_h = try fsopen.openDir(gpa, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer dir_h.close();
+
+    const Counter = struct {
+        seen: usize = 0,
+        pub fn visit(self: *@This(), _: Entry) Allocator.Error!Action {
+            self.seen += 1;
+            return .descend;
+        }
+    };
+    {
+        var c: Counter = .{};
+        const res = try walk(gpa, dir_h.fd, &c);
+        try std.testing.expectEqual(@as(usize, 3), res.yielded);
+        try std.testing.expectEqual(@as(usize, 3), c.seen);
+    }
+
+    const runs = try qsgate.run(struct {
+        fn runWalk(a: Allocator, root_fd: fsopen.Fd) !void {
+            var c: Counter = .{};
+            _ = try walk(a, root_fd, &c);
+        }
+    }.runWalk, .{dir_h.fd});
+    try std.testing.expect(runs >= 2);
+}

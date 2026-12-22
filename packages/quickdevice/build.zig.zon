@@ -14,5 +14,6 @@
         .fsopen = .{ .path = "../fsopen" },
         .qsyaml = .{ .path = "../qsyaml" },
         .qsenv = .{ .path = "../qsenv" },
+        .qsgate = .{ .path = "../qsgate" },
     },
 }
