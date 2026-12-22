@@ -30,25 +30,17 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       docs_only: ${{ steps.plan.outputs.docs_only }}
-      run_any_macos: ${{ steps.plan.outputs.run_any_macos }}
-      run_macos_qpk: ${{ steps.plan.outputs.run_macos_qpk }}
-      run_macos_cpu: ${{ steps.plan.outputs.run_macos_cpu }}
-      run_macos_gpu: ${{ steps.plan.outputs.run_macos_gpu }}
-      run_fsopen_core: ${{ steps.plan.outputs.run_fsopen_core }}
-      run_qpk_linux: ${{ steps.plan.outputs.run_qpk_linux }}
-      run_qpk_projects: ${{ steps.plan.outputs.run_qpk_projects }}
-      run_mg1: ${{ steps.plan.outputs.run_mg1 }}
+      run_builds: ${{ steps.plan.outputs.run_builds }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Route changed paths to required CI parts (single table, fail-closed)
+      - name: Decide docs-only skip vs full CI builds (fail-closed)
         id: plan
         run: |
           python3 -I scripts/ci/ci-path-router.py \
-            --table scripts/ci/ci-paths.tsv \
             --event "${{ github.event_name }}" \
             --base "${{ github.event.pull_request.base.sha }}" \
             --head "${{ github.event.pull_request.head.sha }}" \
@@ -56,7 +48,7 @@ jobs:
 
   route:
     needs: [ci-plan]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_any_macos == 'true' }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
     uses: ./.github/workflows/darkbloom-route.yml
     permissions: {}
     with:
@@ -69,7 +61,7 @@ jobs:
   seed-mlx-wheel:
     name: Seed pinned stock MLX wheel
     needs: [ci-plan]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_macos_gpu == 'true' }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
@@ -218,7 +210,7 @@ jobs:
   macos-qpk:
     name: macOS Quickpack & Quickquant
     needs: [ci-plan, route]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_macos_qpk == 'true' }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
     timeout-minutes: 30
     runs-on: ${{ (needs.route.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-qpk']) || 'ubuntu-24.04' }}
     env:
@@ -271,7 +263,7 @@ jobs:
   macos-cpu:
     name: macOS CPU tests & static checks
     needs: [ci-plan, route]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_macos_cpu == 'true' }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
     timeout-minutes: 30
     runs-on: ${{ (needs.route.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-cpu']) || 'ubuntu-24.04' }}
     env:
@@ -350,7 +342,7 @@ jobs:
   macos-gpu:
     name: macOS library, GPU & parity
     needs: [ci-plan, route, seed-mlx-wheel]
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_macos_gpu == 'true' }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.ci-plan.outputs.run_builds == 'true' }}
     timeout-minutes: 30
     runs-on: ${{ (needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success' && fromJSON(needs.route.outputs.routes)['macos-gpu']) || 'ubuntu-24.04' }}
     env:
@@ -516,10 +508,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           RES_PLAN: ${{ needs.ci-plan.result }}
-          WANT_ANY_MACOS: ${{ needs.ci-plan.outputs.run_any_macos }}
-          WANT_QPK: ${{ needs.ci-plan.outputs.run_macos_qpk }}
-          WANT_CPU: ${{ needs.ci-plan.outputs.run_macos_cpu }}
-          WANT_GPU: ${{ needs.ci-plan.outputs.run_macos_gpu }}
+          RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
           RES_ROUTE: ${{ needs.route.result }}
           RES_SEED: ${{ needs.seed-mlx-wheel.result }}
           RES_QPK: ${{ needs.macos-qpk.result }}
@@ -527,34 +516,33 @@ jobs:
           RES_GPU: ${{ needs.macos-gpu.result }}
         run: |
           failed=0
-          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME})"
+          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing})"
           if [ "$RES_PLAN" != "success" ]; then
             echo "::error::Prerequisite ci-plan did not succeed (result=${RES_PLAN:-missing})"
             failed=1
           fi
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ]; then
+            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds (run_builds=${RUN_BUILDS:-missing})"
+            failed=1
+          fi
+          if [ "$RUN_BUILDS" != "true" ] && [ "$RUN_BUILDS" != "false" ]; then
+            echo "::error::Invalid ci-plan run_builds flag (${RUN_BUILDS:-missing})"
+            failed=1
+          fi
           for entry in \
-            "route:${WANT_ANY_MACOS}:${RES_ROUTE}" \
-            "seed-mlx-wheel:${WANT_GPU}:${RES_SEED}" \
-            "macos-qpk:${WANT_QPK}:${RES_QPK}" \
-            "macos-cpu:${WANT_CPU}:${RES_CPU}" \
-            "macos-gpu:${WANT_GPU}:${RES_GPU}"; do
-            IFS=':' read -r name want res <<< "$entry"
-            echo "  ${name}: want=${want:-missing} result=${res:-missing}"
-            if [ "$EVENT_NAME" != "pull_request" ] && [ "$want" != "true" ]; then
-              echo "::error::Non-PR event '${EVENT_NAME}' must run '${name}' (want=${want:-missing})"
+            "route:${RES_ROUTE}" \
+            "seed-mlx-wheel:${RES_SEED}" \
+            "macos-qpk:${RES_QPK}" \
+            "macos-cpu:${RES_CPU}" \
+            "macos-gpu:${RES_GPU}"; do
+            name="${entry%%:*}"
+            res="${entry#*:}"
+            echo "  ${name}: run_builds=${RUN_BUILDS:-missing} result=${res:-missing}"
+            if [ "$RUN_BUILDS" = "true" ] && [ "$res" != "success" ]; then
+              echo "::error::macOS CI part '${name}' did not succeed (result=${res:-missing})"
               failed=1
-            elif [ "$want" = "true" ]; then
-              if [ "$res" != "success" ]; then
-                echo "::error::macOS CI part '${name}' was required and did not succeed (result=${res:-missing})"
-                failed=1
-              fi
-            elif [ "$want" = "false" ]; then
-              if [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
-                echo "::error::Skipped macOS CI part '${name}' had unexpected result (result=${res:-missing})"
-                failed=1
-              fi
-            else
-              echo "::error::macOS CI part '${name}' had invalid plan flag (want=${want:-missing})"
+            elif [ "$RUN_BUILDS" = "false" ] && [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
+              echo "::error::Docs-skipped macOS CI part '${name}' had unexpected result (result=${res:-missing})"
               failed=1
             fi
           done
@@ -563,7 +551,7 @@ jobs:
   fsopen-core-linux:
     name: fsopen & ShellCheck (Linux)
     needs: [ci-plan]
-    if: ${{ needs.ci-plan.outputs.run_fsopen_core == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04-arm
     env:
@@ -635,7 +623,7 @@ jobs:
   quickpack-linux:
     name: Quickpack core & recovery (Linux)
     needs: [ci-plan]
-    if: ${{ needs.ci-plan.outputs.run_qpk_linux == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04-arm
     env:
@@ -685,7 +673,7 @@ jobs:
   quickpack-projects-linux:
     name: Quickpack project suites (Linux)
     needs: [ci-plan]
-    if: ${{ needs.ci-plan.outputs.run_qpk_projects == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
     timeout-minutes: 20
     runs-on: ubuntu-24.04-arm
     env:
@@ -739,40 +727,37 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           RES_PLAN: ${{ needs.ci-plan.result }}
-          WANT_FSOPEN: ${{ needs.ci-plan.outputs.run_fsopen_core }}
-          WANT_QPK: ${{ needs.ci-plan.outputs.run_qpk_linux }}
-          WANT_QPK_PROJECTS: ${{ needs.ci-plan.outputs.run_qpk_projects }}
+          RUN_BUILDS: ${{ needs.ci-plan.outputs.run_builds }}
           RES_FSOPEN: ${{ needs.fsopen-core-linux.result }}
           RES_QPK: ${{ needs.quickpack-linux.result }}
           RES_QPK_PROJECTS: ${{ needs.quickpack-projects-linux.result }}
         run: |
           failed=0
-          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME})"
+          echo "  ci-plan: ${RES_PLAN:-missing} (event=${EVENT_NAME}, run_builds=${RUN_BUILDS:-missing})"
           if [ "$RES_PLAN" != "success" ]; then
             echo "::error::Prerequisite ci-plan did not succeed (result=${RES_PLAN:-missing})"
             failed=1
           fi
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$RUN_BUILDS" != "true" ]; then
+            echo "::error::Non-PR event '${EVENT_NAME}' must run all builds (run_builds=${RUN_BUILDS:-missing})"
+            failed=1
+          fi
+          if [ "$RUN_BUILDS" != "true" ] && [ "$RUN_BUILDS" != "false" ]; then
+            echo "::error::Invalid ci-plan run_builds flag (${RUN_BUILDS:-missing})"
+            failed=1
+          fi
           for entry in \
-            "fsopen-core-linux:${WANT_FSOPEN}:${RES_FSOPEN}" \
-            "quickpack-linux:${WANT_QPK}:${RES_QPK}" \
-            "quickpack-projects-linux:${WANT_QPK_PROJECTS}:${RES_QPK_PROJECTS}"; do
-            IFS=':' read -r name want res <<< "$entry"
-            echo "  ${name}: want=${want:-missing} result=${res:-missing}"
-            if [ "$EVENT_NAME" != "pull_request" ] && [ "$want" != "true" ]; then
-              echo "::error::Non-PR event '${EVENT_NAME}' must run '${name}' (want=${want:-missing})"
+            "fsopen-core-linux:${RES_FSOPEN}" \
+            "quickpack-linux:${RES_QPK}" \
+            "quickpack-projects-linux:${RES_QPK_PROJECTS}"; do
+            name="${entry%%:*}"
+            res="${entry#*:}"
+            echo "  ${name}: run_builds=${RUN_BUILDS:-missing} result=${res:-missing}"
+            if [ "$RUN_BUILDS" = "true" ] && [ "$res" != "success" ]; then
+              echo "::error::Linux CI part '${name}' did not succeed (result=${res:-missing})"
               failed=1
-            elif [ "$want" = "true" ]; then
-              if [ "$res" != "success" ]; then
-                echo "::error::Linux CI part '${name}' was required and did not succeed (result=${res:-missing})"
-                failed=1
-              fi
-            elif [ "$want" = "false" ]; then
-              if [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
-                echo "::error::Skipped Linux CI part '${name}' had unexpected result (result=${res:-missing})"
-                failed=1
-              fi
-            else
-              echo "::error::Linux CI part '${name}' had invalid plan flag (want=${want:-missing})"
+            elif [ "$RUN_BUILDS" = "false" ] && [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
+              echo "::error::Docs-skipped Linux CI part '${name}' had unexpected result (result=${res:-missing})"
               failed=1
             fi
           done
@@ -781,7 +766,7 @@ jobs:
   mg1-selftests:
     name: MG-1 checker self-tests (Linux)
     needs: [ci-plan]
-    if: ${{ needs.ci-plan.outputs.run_mg1 == 'true' }}
+    if: ${{ needs.ci-plan.outputs.run_builds == 'true' }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     env:

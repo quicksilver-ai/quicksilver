@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for scripts/ci/ci-path-router.py and scripts/ci/ci-paths.tsv (#1229 Step 3)."""
+"""Unit tests for scripts/ci/ci-path-router.py and ci.yml wiring (#1229 Step 3)."""
 
 from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,17 +14,26 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 ROUTER = REPO_ROOT / "scripts" / "ci" / "ci-path-router.py"
-TABLE = REPO_ROOT / "scripts" / "ci" / "ci-paths.tsv"
+CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
-ALL_PARTS = [
-    "fsopen-core-linux",
-    "macos-cpu",
-    "macos-gpu",
-    "macos-qpk",
-    "mg1-selftests",
-    "quickpack-linux",
-    "quickpack-projects-linux",
-]
+
+def _init_git_repo(repo: pathlib.Path) -> dict[str, str]:
+    repo.mkdir(parents=True, exist_ok=True)
+    env = {
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+        "PATH": "/usr/bin:/bin",
+    }
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, env=env)
+    return env
+
+
+def _commit_all(repo: pathlib.Path, msg: str, env: dict[str, str]) -> str:
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", msg], check=True, env=env)
+    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, env=env).strip()
 
 
 class CiPathRouterTests(unittest.TestCase):
@@ -36,9 +46,9 @@ class CiPathRouterTests(unittest.TestCase):
             check=False,
         )
 
-    def _route(self, paths: list[str], *, event: str = "pull_request", table: pathlib.Path = TABLE) -> dict:
+    def _decide(self, paths: list[str], *, event: str = "pull_request", repo: pathlib.Path = REPO_ROOT) -> dict:
         res = self._run(
-            "--table", str(table),
+            "--repo", str(repo),
             "--event", event,
             "--changed-files-stdin",
             "--json",
@@ -47,196 +57,136 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         return json.loads(res.stdout)
 
-    def test_01_live_table_passes_check_table(self) -> None:
-        res = self._run("--table", str(TABLE), "--check-table")
-        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        self.assertIn("table valid", res.stdout)
+    def test_01_required_data_and_referenced_repo_files_always_run_builds(self) -> None:
+        # Data files under docs/, code-referenced docs, root README.md (named in build.zig.zon),
+        # and anything under packages/ MUST run all builds.
+        must_run = [
+            "docs/" "MLX-COVERAGE.tsv",
+            "docs/" "METAL-TESTS.tsv",
+            "docs/evidence/" "qpk-adapters.json",
+            "docs/" "ENVIRONMENT.md",
+            "docs/" "YAML-SUBSET.md",
+            "README" ".md",
+            "packages/quickdevice/" "README.md",
+            "packages/quickpack/skills/quickpack/" "SKILL.md",
+            "src/ops.zig",
+            "assets/logo.png",
+        ]
+        for path in must_run:
+            with self.subTest(path=path):
+                plan = self._decide([path])
+                self.assertFalse(plan["docs_only"])
+                self.assertTrue(plan["run_builds"])
+                self.assertEqual(plan["outputs"], {"docs_only": "false", "run_builds": "true"})
 
-    def test_02_docs_only_pr_skips_all_builds(self) -> None:
-        plan = self._route([
-            "README.md",
-            "docs/ARCHITECTURE.md",
-            "docs/plans/2026-12-16-cuda-backend.md",
-            "docs/evidence/README.md",
-            ".gitignore",
-        ])
+    def test_02_plain_unreferenced_doc_and_docs_image_skip_builds(self) -> None:
+        plain_md = "docs/" + "unreferenced-design-note-example.md"
+        plain_img = "docs/" + "unreferenced-diagram-example.png"
+        plan = self._decide([plain_md, plain_img])
         self.assertTrue(plan["docs_only"])
-        self.assertEqual(plan["parts"], [])
-        self.assertEqual(plan["unknown_paths"], [])
-        self.assertEqual(plan["outputs"]["docs_only"], "true")
-        self.assertEqual(plan["outputs"]["run_any_macos"], "false")
-        for key in (
-            "run_macos_qpk",
-            "run_macos_cpu",
-            "run_macos_gpu",
-            "run_fsopen_core",
-            "run_qpk_linux",
-            "run_qpk_projects",
-            "run_mg1",
-        ):
-            self.assertEqual(plan["outputs"][key], "false", key)
+        self.assertFalse(plan["run_builds"])
+        self.assertEqual(plan["outputs"], {"docs_only": "true", "run_builds": "false"})
 
-    def test_03_embedded_and_tested_docs_are_not_skipped(self) -> None:
-        for doc_path, expected_part in (
-            ("docs/ENVIRONMENT.md", "macos-cpu"),
-            ("docs/YAML-SUBSET.md", "macos-cpu"),
-            ("packages/quickpack/skills/quickpack/SKILL.md", "macos-qpk"),
-        ):
-            with self.subTest(doc_path=doc_path):
-                plan = self._route([doc_path])
-                self.assertFalse(plan["docs_only"])
-                self.assertIn(expected_part, plan["parts"])
-
-    def test_04_qpk_suites_skipped_when_qpk_inputs_untouched(self) -> None:
-        for paths in (
-            ["src/ops.zig"],
-            ["packages/groups/attn/rdna_ref.zig"],
-            ["bindings/python/quicksilver.py"],
-            ["packages/quickengine/src/root.zig"],
-        ):
-            with self.subTest(paths=paths):
-                plan = self._route(paths)
-                self.assertFalse(plan["docs_only"])
-                self.assertEqual(plan["outputs"]["run_macos_qpk"], "false")
-                self.assertEqual(plan["outputs"]["run_qpk_linux"], "false")
-                self.assertEqual(plan["outputs"]["run_qpk_projects"], "false")
-
-    def test_05_qpk_changes_run_qpk_and_skip_unrelated_gpu_and_mg1(self) -> None:
-        plan = self._route(["packages/quickpack/src/main.zig"])
-        self.assertFalse(plan["docs_only"])
-        self.assertEqual(plan["outputs"]["run_macos_qpk"], "true")
-        self.assertEqual(plan["outputs"]["run_qpk_linux"], "true")
-        self.assertEqual(plan["outputs"]["run_qpk_projects"], "true")
-        self.assertEqual(plan["outputs"]["run_any_macos"], "true")
-        self.assertEqual(plan["outputs"]["run_macos_gpu"], "false")
-        self.assertEqual(plan["outputs"]["run_mg1"], "false")
-
-    def test_06_shell_scripts_always_trigger_shellcheck_leg(self) -> None:
-        for sh_path in (
-            "scripts/check-mlx-abi.sh",
-            "scripts/test-qpk-metal.sh",
-            "scripts/run-rdna-hsa-parity.sh",
-            "scripts/test-mg1-core-graph.sh",
-        ):
-            with self.subTest(sh_path=sh_path):
-                plan = self._route([sh_path])
-                self.assertEqual(plan["outputs"]["run_fsopen_core"], "true")
-
-    def test_07_unknown_path_fails_closed_to_all_parts(self) -> None:
-        for unknown in ("brand_new_dir/foo.zig", "unclassified.txt", "scripts/brand-new-check.py"):
-            with self.subTest(unknown=unknown):
-                plan = self._route(["docs/ARCHITECTURE.md", unknown])
-                self.assertFalse(plan["docs_only"])
-                self.assertEqual(plan["parts"], ALL_PARTS)
-                self.assertEqual(plan["unknown_paths"], [unknown])
-                self.assertEqual(plan["outputs"]["run_any_macos"], "true")
-
-    def test_08_empty_changed_files_on_pr_fails_closed_to_all_parts(self) -> None:
-        plan = self._route([])
-        self.assertFalse(plan["docs_only"])
-        self.assertEqual(plan["parts"], ALL_PARTS)
-
-    def test_09_push_and_merge_group_always_run_all_parts(self) -> None:
+    def test_03_empty_diff_and_non_pr_events_always_run_builds(self) -> None:
+        plain_md = "docs/" + "unreferenced-design-note-example.md"
+        self.assertTrue(self._decide([])["run_builds"])
         for event in ("push", "merge_group"):
             with self.subTest(event=event):
-                plan = self._route(["docs/ARCHITECTURE.md"], event=event)
+                plan = self._decide([plain_md], event=event)
                 self.assertFalse(plan["docs_only"])
-                self.assertEqual(plan["parts"], ALL_PARTS)
-                self.assertEqual(plan["outputs"]["run_any_macos"], "true")
+                self.assertTrue(plan["run_builds"])
 
-    def test_10_invalid_or_downgraded_table_fails_closed(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-
-            # Duplicate pattern rejected.
-            dup = td_path / "dup.tsv"
-            dup.write_text(
-                "pattern\tparts\treason\ndocs/**\tnone\ta\ndocs/**\tnone\tb\n",
-                encoding="utf-8",
-            )
-            self.assertNotEqual(self._run("--table", str(dup), "--check-table").returncode, 0)
-
-            # Unknown part rejected.
-            bad_part = td_path / "bad-part.tsv"
-            bad_part.write_text(
-                "pattern\tparts\treason\ndocs/**\tnot-a-part\ta\n",
-                encoding="utf-8",
-            )
-            self.assertNotEqual(self._run("--table", str(bad_part), "--check-table").returncode, 0)
-
-            # Downgrading protected ci.yml to docs-only rejected.
-            downgraded = td_path / "downgraded.tsv"
-            live_text = TABLE.read_text(encoding="utf-8")
-            downgraded.write_text(
-                live_text.replace(
-                    ".github/workflows/ci.yml\tall\t",
-                    ".github/workflows/ci.yml\tnone\t",
-                ),
-                encoding="utf-8",
-            )
-            res = self._run("--table", str(downgraded), "--check-table")
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("protected path", res.stderr)
-
-            # Symlink table refused.
-            sym = td_path / "sym.tsv"
-            sym.symlink_to(TABLE)
-            self.assertNotEqual(self._run("--table", str(sym), "--check-table").returncode, 0)
-
-    def test_11_real_git_diff_mode_and_github_output(self) -> None:
+    def test_04_root_file_basename_and_subdir_references_trigger_builds(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "repo"
-            repo.mkdir()
-            env = {
-                "GIT_AUTHOR_NAME": "test",
-                "GIT_AUTHOR_EMAIL": "test@example.com",
-                "GIT_COMMITTER_NAME": "test",
-                "GIT_COMMITTER_EMAIL": "test@example.com",
-                "PATH": "/usr/bin:/bin",
-            }
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, env=env)
-            (repo / "README.md").write_text("v1\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, env=env)
-            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True, env=env)
-            base_sha = subprocess.check_output(
-                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, env=env
-            ).strip()
+            env = _init_git_repo(repo)
+            (repo / "docs" / "evidence").mkdir(parents=True)
+            (repo / "scripts").mkdir(parents=True)
+            # 1. Root manifest (outside src/scripts/packages/build.zig/.github) names a doc.
+            (repo / "build.zig.zon").write_text('.paths = .{ "root-doc.md" },\n', encoding="utf-8")
+            (repo / "root-doc.md").write_text("root v1\n", encoding="utf-8")
+            # 2. Code builds path from parts (only basename appears, not full path).
+            (repo / "scripts" / "check.py").write_text('p = ROOT / "docs" / "split-part.md"\n', encoding="utf-8")
+            (repo / "docs" / "split-part.md").write_text("split v1\n", encoding="utf-8")
+            # 3. Workflow references parent folder below docs/ (`docs/evidence/`).
+            (repo / "scripts" / "copy.sh").write_text('cp -r docs/evidence/ out/\n', encoding="utf-8")
+            (repo / "docs" / "evidence" / "notes.md").write_text("ev v1\n", encoding="utf-8")
+            # 4. Completely unreferenced plain note.
+            (repo / "docs" / "plain.md").write_text("plain v1\n", encoding="utf-8")
+            _commit_all(repo, "init", env)
 
-            (repo / "README.md").write_text("v2\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-am", "docs edit"], check=True, env=env)
-            head_sha = subprocess.check_output(
-                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, env=env
-            ).strip()
+            # Plain unreferenced note skips builds.
+            self.assertTrue(self._decide(["docs/plain.md"], repo=repo)["docs_only"])
+            # Root manifest reference runs builds.
+            self.assertFalse(self._decide(["root-doc.md"], repo=repo)["docs_only"])
+            # Basename-only reference runs builds.
+            self.assertFalse(self._decide(["docs/split-part.md"], repo=repo)["docs_only"])
+            # Parent-folder-below-docs reference runs builds.
+            self.assertFalse(self._decide(["docs/evidence/notes.md"], repo=repo)["docs_only"])
 
-            gh_out = pathlib.Path(td) / "github_output.txt"
+    def test_05_base_and_head_tree_search_catches_delete_and_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            env = _init_git_repo(repo)
+            (repo / "docs").mkdir()
+            (repo / "src").mkdir()
+            (repo / "docs" / "plain.md").write_text("v1\n", encoding="utf-8")
+            (repo / "docs" / "ref.md").write_text("ref v1\n", encoding="utf-8")
+            (repo / "src" / "check.zig").write_text('const p = "ref.md";\n', encoding="utf-8")
+            base_sha = _commit_all(repo, "base", env)
+
+            # Commit 1: plain doc edit -> docs-only skips builds.
+            (repo / "docs" / "plain.md").write_text("v2\n", encoding="utf-8")
+            plain_sha = _commit_all(repo, "plain edit", env)
+            gh_out = pathlib.Path(td) / "gh_out.txt"
             res = self._run(
-                "--table", str(TABLE),
-                "--event", "pull_request",
-                "--repo", str(repo),
-                "--base", base_sha,
-                "--head", head_sha,
-                "--github-output", str(gh_out),
-                "--json",
+                "--repo", str(repo), "--event", "pull_request",
+                "--base", base_sha, "--head", plain_sha,
+                "--github-output", str(gh_out), "--json",
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-            plan = json.loads(res.stdout)
-            self.assertTrue(plan["docs_only"])
-            out_lines = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
-            self.assertEqual(out_lines["docs_only"], "true")
-            self.assertEqual(out_lines["run_macos_qpk"], "false")
-            self.assertEqual(out_lines["run_any_macos"], "false")
+            self.assertTrue(json.loads(res.stdout)["docs_only"])
+            kv = dict(ln.split("=", 1) for ln in gh_out.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(kv, {"docs_only": "true", "run_builds": "false"})
 
-    def test_12_ci_aggregators_fail_closed_on_plan_or_part_failures(self) -> None:
-        """Execute the real aggregator shell scripts from ci.yml across pass/skip/fail/cancel/non-PR cases."""
-        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            # Commit 2: delete referenced doc -> base tree still names it -> runs builds.
+            (repo / "docs" / "ref.md").unlink()
+            del_sha = _commit_all(repo, "delete ref doc", env)
+            res_del = self._run(
+                "--repo", str(repo), "--event", "pull_request",
+                "--base", plain_sha, "--head", del_sha, "--json",
+            )
+            self.assertEqual(res_del.returncode, 0, res_del.stderr + res_del.stdout)
+            self.assertFalse(json.loads(res_del.stdout)["docs_only"])
+
+            # Commit 3: rename plain doc to a name referenced in head -> runs builds.
+            (repo / "docs" / "ref.md").write_text("restored\n", encoding="utf-8")
+            restored_sha = _commit_all(repo, "restore", env)
+            subprocess.run(["git", "-C", str(repo), "mv", "docs/ref.md", "docs/renamed.md"], check=True, env=env)
+            ren_sha = _commit_all(repo, "rename ref", env)
+            res_ren = self._run(
+                "--repo", str(repo), "--event", "pull_request",
+                "--base", restored_sha, "--head", ren_sha, "--json",
+            )
+            self.assertEqual(res_ren.returncode, 0, res_ren.stderr + res_ren.stdout)
+            self.assertFalse(json.loads(res_ren.stdout)["docs_only"])
+
+    def test_06_ci_plan_checkout_uses_literal_fetch_depth_zero(self) -> None:
+        ci_text = CI_YML.read_text(encoding="utf-8")
+        m_job = re.search(r"(?ms)^  ci-plan:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", ci_text)
+        self.assertIsNotNone(m_job, "ci-plan job missing from ci.yml")
+        assert m_job is not None
+        self.assertRegex(
+            m_job.group(1),
+            r"(?m)^\s+fetch-depth:\s*0\s*$",
+            "ci-plan checkout must set literal `fetch-depth: 0` (no ternary expression)",
+        )
+
+    def test_07_ci_aggregators_fail_closed_across_all_matrices(self) -> None:
+        ci_text = CI_YML.read_text(encoding="utf-8")
 
         def extract_run_block(job_id: str) -> str:
-            import re
-
-            m_job = re.search(
-                rf"(?ms)^  {re.escape(job_id)}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
-                ci_text,
-            )
+            m_job = re.search(rf"(?ms)^  {re.escape(job_id)}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", ci_text)
             self.assertIsNotNone(m_job, f"{job_id} missing from ci.yml")
             assert m_job is not None
             m_run = re.search(r"(?ms)        run: \|\n((?:          .*\n|\n)+)", m_job.group(1))
@@ -248,81 +198,138 @@ class CiPathRouterTests(unittest.TestCase):
         linux_script = extract_run_block("fsopen-linux")
 
         def run_agg(script: str, env_vars: dict[str, str]) -> int:
-            res = subprocess.run(
+            return subprocess.run(
                 ["bash", "-eo", "pipefail", "-c", script],
                 env={"PATH": "/usr/bin:/bin", **env_vars},
                 capture_output=True,
                 text=True,
                 check=False,
-            )
-            return res.returncode
+            ).returncode
 
         base_mac = {
             "EVENT_NAME": "pull_request",
             "RES_PLAN": "success",
-            "WANT_ANY_MACOS": "true",
-            "WANT_QPK": "true",
-            "WANT_CPU": "true",
-            "WANT_GPU": "true",
+            "RUN_BUILDS": "true",
             "RES_ROUTE": "success",
             "RES_SEED": "success",
             "RES_QPK": "success",
             "RES_CPU": "success",
             "RES_GPU": "success",
         }
-        self.assertEqual(run_agg(macos_script, base_mac), 0)
-        # Docs-only PR: all want=false, all skipped -> PASS.
         docs_mac = {
             **base_mac,
-            "WANT_ANY_MACOS": "false",
-            "WANT_QPK": "false",
-            "WANT_CPU": "false",
-            "WANT_GPU": "false",
+            "RUN_BUILDS": "false",
             "RES_ROUTE": "skipped",
             "RES_SEED": "skipped",
             "RES_QPK": "skipped",
             "RES_CPU": "skipped",
             "RES_GPU": "skipped",
         }
+        self.assertEqual(run_agg(macos_script, base_mac), 0)
         self.assertEqual(run_agg(macos_script, docs_mac), 0)
-        # Non-PR event with want=false MUST fail closed.
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "EVENT_NAME": "push"}), 0)
-        # ci-plan failure MUST fail closed even if parts are skipped.
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_PLAN": "failure"}), 0)
-        # Required part skipped/failed/cancelled/missing MUST fail closed.
-        for bad_res in ("failure", "cancelled", "skipped", ""):
-            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_QPK": bad_res}), 0)
-        # Invalid/empty want flag MUST fail closed.
-        self.assertNotEqual(run_agg(macos_script, {**base_mac, "WANT_CPU": ""}), 0)
-        # Skipped part that actually failed MUST fail closed.
+        self.assertNotEqual(run_agg(macos_script, {**base_mac, "RUN_BUILDS": ""}), 0)
+        for bad in ("failure", "cancelled", "skipped", ""):
+            self.assertNotEqual(run_agg(macos_script, {**base_mac, "RES_QPK": bad}), 0)
         self.assertNotEqual(run_agg(macos_script, {**docs_mac, "RES_GPU": "failure"}), 0)
 
         base_lin = {
             "EVENT_NAME": "pull_request",
             "RES_PLAN": "success",
-            "WANT_FSOPEN": "true",
-            "WANT_QPK": "true",
-            "WANT_QPK_PROJECTS": "true",
+            "RUN_BUILDS": "true",
             "RES_FSOPEN": "success",
             "RES_QPK": "success",
             "RES_QPK_PROJECTS": "success",
         }
-        self.assertEqual(run_agg(linux_script, base_lin), 0)
         docs_lin = {
             **base_lin,
-            "WANT_FSOPEN": "false",
-            "WANT_QPK": "false",
-            "WANT_QPK_PROJECTS": "false",
+            "RUN_BUILDS": "false",
             "RES_FSOPEN": "skipped",
             "RES_QPK": "skipped",
             "RES_QPK_PROJECTS": "skipped",
         }
+        self.assertEqual(run_agg(linux_script, base_lin), 0)
         self.assertEqual(run_agg(linux_script, docs_lin), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "EVENT_NAME": "push"}), 0)
         self.assertNotEqual(run_agg(linux_script, {**docs_lin, "RES_PLAN": "cancelled"}), 0)
-        for bad_res in ("failure", "cancelled", "skipped", ""):
-            self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_QPK": bad_res}), 0)
-        self.assertNotEqual(run_agg(linux_script, {**base_lin, "WANT_FSOPEN": ""}), 0)
+        self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_BUILDS": ""}), 0)
+        for bad in ("failure", "cancelled", "skipped", ""):
+            self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_QPK": bad}), 0)
+
+    def test_08_ci_yml_wires_all_skippable_jobs_and_pr_fast_gate_docs_only(self) -> None:
+        ci_text = CI_YML.read_text(encoding="utf-8")
+
+        def job_body(job_id: str) -> str:
+            m = re.search(rf"(?ms)^  {re.escape(job_id)}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", ci_text)
+            self.assertIsNotNone(m, f"{job_id} missing from ci.yml")
+            assert m is not None
+            return m.group(1)
+
+        skippable = (
+            "route",
+            "seed-mlx-wheel",
+            "macos-qpk",
+            "macos-cpu",
+            "macos-gpu",
+            "fsopen-core-linux",
+            "quickpack-linux",
+            "quickpack-projects-linux",
+            "mg1-selftests",
+        )
+        for job_id in skippable:
+            with self.subTest(job_id=job_id):
+                body = job_body(job_id)
+                m_needs = re.search(r"(?m)^\s+needs:\s*\[([^\]]+)\]", body)
+                self.assertIsNotNone(m_needs, f"{job_id} missing needs:")
+                assert m_needs is not None
+                needs = {tok.strip() for tok in m_needs.group(1).split(",")}
+                self.assertIn("ci-plan", needs, f"{job_id} must depend on ci-plan")
+                self.assertRegex(
+                    body,
+                    r"(?m)^\s+if:.*needs\.ci-plan\.outputs\.run_builds\s*==\s*'true'",
+                    f"{job_id} if: must gate on needs.ci-plan.outputs.run_builds == 'true'",
+                )
+
+        fast_body = job_body("pr-fast-gate")
+        self.assertRegex(
+            fast_body,
+            r"(?m)^\s+QS_CI_DOCS_ONLY:\s*\$\{\{\s*needs\.ci-plan\.outputs\.docs_only\s*\}\}\s*$",
+            "pr-fast-gate must bind QS_CI_DOCS_ONLY directly to needs.ci-plan.outputs.docs_only",
+        )
+
+    def test_09_git_diff_and_grep_errors_fail_closed_with_rc_2(self) -> None:
+        # Non-existent 40-hex SHAs must fail closed with rc=2 (never silently treat as empty diff).
+        res_diff = self._run(
+            "--repo", str(REPO_ROOT),
+            "--event", "pull_request",
+            "--base", "0" * 40,
+            "--head", "1" * 40,
+        )
+        self.assertEqual(res_diff.returncode, 2, res_diff.stdout + res_diff.stderr)
+        self.assertIn("ERROR", res_diff.stderr)
+
+        # Non-git directory causes `git grep` to fail -> must fail closed with rc=2.
+        with tempfile.TemporaryDirectory() as td:
+            res_grep = self._run(
+                "--repo", td,
+                "--event", "pull_request",
+                "--changed-files-stdin",
+                stdin_text="docs/" + "unreferenced-design-note-example.md\n",
+            )
+            self.assertEqual(res_grep.returncode, 2, res_grep.stdout + res_grep.stderr)
+            self.assertIn("ERROR", res_grep.stderr)
+
+    def test_10_case_sensitive_extensions_and_dot_slash_normalization(self) -> None:
+        # Case-sensitive extensions: uppercase .MD / .PNG are NOT treated as docs-only.
+        self.assertFalse(self._decide(["docs/" + "UNREFERENCED-UPPER.MD"])["docs_only"])
+        self.assertFalse(self._decide(["docs/" + "UNREFERENCED-UPPER.PNG"])["docs_only"])
+        # Leading `./` (including repeated `././`) normalizes identically to canonical path.
+        plain = "docs/" + "unreferenced-design-note-example.md"
+        self.assertTrue(self._decide(["./" + plain])["docs_only"])
+        self.assertTrue(self._decide(["././" + plain])["docs_only"])
+        self.assertFalse(self._decide(["./packages/quickdevice/" + "README.md"])["docs_only"])
+        self.assertFalse(self._decide(["./docs/" + "ENVIRONMENT.md"])["docs_only"])
 
 
 if __name__ == "__main__":
