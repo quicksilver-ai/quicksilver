@@ -46,12 +46,11 @@ const FakeBackend = struct {
     var g_residency_order_seq: std.atomic.Value(u32) = .init(0);
     var g_last_evict_seq: std.atomic.Value(u32) = .init(0);
     var g_last_commit_seq: std.atomic.Value(u32) = .init(0);
-    var g_last_purge_seq: std.atomic.Value(u32) = .init(0);
+    var g_last_release_seq: std.atomic.Value(u32) = .init(0);
     var g_wait_delay_us: std.atomic.Value(u32) = .init(0);
     var g_handler_status: std.atomic.Value(c_int) = .init(0);
     var g_hook_calls: std.atomic.Value(u32) = .init(0);
     var g_buf_releases: std.atomic.Value(u32) = .init(0);
-    var g_buf_purges: std.atomic.Value(u32) = .init(0);
     var g_residency_adds: std.atomic.Value(u32) = .init(0);
     var g_residency_removes: std.atomic.Value(u32) = .init(0);
     var g_residency_commits: std.atomic.Value(u32) = .init(0);
@@ -80,12 +79,11 @@ const FakeBackend = struct {
         g_residency_order_seq.store(0, .release);
         g_last_evict_seq.store(0, .release);
         g_last_commit_seq.store(0, .release);
-        g_last_purge_seq.store(0, .release);
+        g_last_release_seq.store(0, .release);
         g_wait_delay_us.store(0, .release);
         g_handler_status.store(0, .release);
         g_hook_calls.store(0, .release);
         g_buf_releases.store(0, .release);
-        g_buf_purges.store(0, .release);
         g_residency_adds.store(0, .release);
         g_residency_removes.store(0, .release);
         g_residency_commits.store(0, .release);
@@ -237,11 +235,8 @@ const FakeBackend = struct {
     }
     fn bufferRelease(raw: *anyopaque) void {
         _ = g_buf_releases.fetchAdd(1, .acq_rel);
+        g_last_release_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
         _ = raw;
-    }
-    fn bufferPurge(_: *anyopaque) void {
-        _ = g_buf_purges.fetchAdd(1, .acq_rel);
-        g_last_purge_seq.store(g_residency_order_seq.fetchAdd(1, .acq_rel) + 1, .release);
     }
     fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) Error!void {}
     fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) Error!void {}
@@ -351,7 +346,6 @@ const FakeBackend = struct {
         .bufferWrapHostNoCopy = bufferWrap,
         .bufferRetain = bufferRetain,
         .bufferRelease = bufferRelease,
-        .bufferPurge = bufferPurge,
         .copyH2D = copyH2D,
         .copyD2H = copyD2H,
         .kernelCompile = kernelCompile,
@@ -2717,20 +2711,16 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
         }
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
         pool.release(pb);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
 
         _ = pool.setCacheLimit(0);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(cap, hc.inflightDeadBytes());
         try std.testing.expectEqual(cap, pool.inflightDeadBytes());
 
         FakeBackend.fireCb(raw_cb, 0);
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
     }
 
@@ -2754,19 +2744,15 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
         }
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
         pool.release(pb);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
 
         pool.clearCache();
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(cap, hc.inflightDeadBytes());
 
         FakeBackend.fireCb(raw_cb, 0);
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
     }
 
@@ -2793,15 +2779,12 @@ test "residency rev3.0 T7 (G036, V-P14, V-P20): evict, clearCache, setCacheLimit
         }
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
         pool.release(pb_big);
         try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(big_len, hc.inflightDeadBytes());
 
         FakeBackend.fireCb(raw_cb, 0);
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
     }
 }
@@ -3092,16 +3075,13 @@ test "residency rev3.0 T8 (G037): host OOM on bucket append with busy slab defer
     }
 
     const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-    const purge_before = FakeBackend.g_buf_purges.load(.acquire);
-    // Bucket append OOMs -> MUST defer free to `cb` completion, never purge, and count dead bytes!
+    // Bucket append OOMs -> MUST defer free to `cb` completion and count dead bytes!
     pool.release(pb);
     try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
     try std.testing.expectEqual(cap, hc.inflightDeadBytes());
 
     FakeBackend.fireCb(raw_cb, 0);
     try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), hc.inflightDeadBytes());
 }
 
@@ -3141,23 +3121,18 @@ test "residency rev3.0 T9 (G038): faulted context refuses timeline reuse and dei
     // Drop `pb_fresh` cleanly via `setCacheLimit(0)` so ONLY busy `pb_x` remains for `deinit()`.
     _ = pool.setCacheLimit(4096); // keep `pb_x` (4096) in bucket
     const rel_before_fresh = FakeBackend.g_buf_releases.load(.acquire);
-    const purge_before_fresh = FakeBackend.g_buf_purges.load(.acquire);
     const dead_before_deinit = hc.inflightDeadBytes();
     try std.testing.expectEqual(@as(usize, 0), dead_before_deinit);
-    // Releasing `pb_fresh` evicts `pb_x` (busy -> 0 releases, 0 purges, +4096 dead bytes) and pools `pb_fresh`.
+    // Releasing `pb_fresh` evicts `pb_x` (busy -> 0 releases, +4096 dead bytes) and pools `pb_fresh`.
     pool.release(pb_fresh);
     try std.testing.expectEqual(rel_before_fresh, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before_fresh, FakeBackend.g_buf_purges.load(.acquire));
     try std.testing.expectEqual(@as(usize, 4096), hc.inflightDeadBytes());
 
-    // Now re-acquire and leave a second busy slab `pb_y` in-flight under NOT_TERMINAL, then
-    // verify `pool.deinit()` frees the idle slab (`pb_fresh`) and purges ZERO busy slabs!
+    // Now verify `pool.deinit()` frees the idle slab (`pb_fresh`) and leaves busy `pb_x` unreleased.
     const rel_before_deinit = FakeBackend.g_buf_releases.load(.acquire);
-    const purge_before_deinit = FakeBackend.g_buf_purges.load(.acquire);
     pool.deinit();
-    // `pb_fresh` was idle (+1 release, +1 purge); busy `pb_x` was NEVER released or purged.
+    // `pb_fresh` was idle (+1 release); busy `pb_x` was NEVER released.
     try std.testing.expectEqual(rel_before_deinit + 1, FakeBackend.g_buf_releases.load(.acquire));
-    try std.testing.expectEqual(purge_before_deinit + 1, FakeBackend.g_buf_purges.load(.acquire));
     cb.release();
 }
 
@@ -4484,21 +4459,21 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         hc.closeOwner();
         FakeBackend.g_residency_removes.store(0, .release);
         FakeBackend.g_residency_commits.store(0, .release);
-        FakeBackend.g_buf_purges.store(0, .release);
+        FakeBackend.g_buf_releases.store(0, .release);
         FakeBackend.g_residency_order_seq.store(0, .release);
         FakeBackend.g_last_evict_seq.store(0, .release);
         FakeBackend.g_last_commit_seq.store(0, .release);
-        FakeBackend.g_last_purge_seq.store(0, .release);
+        FakeBackend.g_last_release_seq.store(0, .release);
 
         pool.deinit();
         try std.testing.expect(pool.isPoisonedForTest());
         try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_removes.load(.acquire));
         try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_commits.load(.acquire));
-        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_buf_purges.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_buf_releases.load(.acquire));
         const ev_seq = FakeBackend.g_last_evict_seq.load(.acquire);
         const cm_seq = FakeBackend.g_last_commit_seq.load(.acquire);
-        const pg_seq = FakeBackend.g_last_purge_seq.load(.acquire);
-        try std.testing.expect(ev_seq > 0 and cm_seq > ev_seq and pg_seq > cm_seq);
+        const rel_seq = FakeBackend.g_last_release_seq.load(.acquire);
+        try std.testing.expect(ev_seq > 0 and cm_seq > ev_seq and rel_seq > cm_seq);
     }
 
     // 3. Kills mutant a6 (`CmdState` release/wait drops its `hc.unref()`).
@@ -4534,7 +4509,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
     }
 
     // 4. Item 5: when `closeOwner()` has already refused eviction (`evictResident() == false`),
-    //    `Buffer.deinitSoleIdlePurge()` skips `bufferPurge` while still releasing the buffer.
+    //    `Buffer.deinit()` still releases the buffer cleanly without touching the dead queue.
     {
         FakeBackend.reset();
         const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
@@ -4547,10 +4522,8 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         hc.closeOwner();
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);
-        const purge_before = FakeBackend.g_buf_purges.load(.acquire);
-        buf.deinitSoleIdlePurge();
+        buf.deinit();
         try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
-        try std.testing.expectEqual(purge_before, FakeBackend.g_buf_purges.load(.acquire));
     }
 }
 

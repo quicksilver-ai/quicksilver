@@ -19,7 +19,7 @@
 //!   slabs immediately without re-pooling, and the last release destroys the core (Teardown Clause 2).
 //! - Newly allocated positive-size Metal buffers are registered with the queue's `MTLResidencySet`
 //!   under `HoldContext`'s single-owner residency budget (`#554`) and evicted prior to release
-//!   (via `GpuHold.drop` / `deinitSoleIdlePurge`) so zero-overhead residency tracking never
+//!   (via `GpuHold.drop`) so zero-overhead residency tracking never
 //!   leaks allocations or exceeds `wired_limit` / `recommended_working_set_bytes`.
 //! - Timeline GPU acquires (`acquireForGpuTimeline`) use open-hold-aware FIFO selection (preferring
 //!   slabs with `open_holds == 0` so reuse avoids unnecessary barriers on the open concurrent
@@ -1286,13 +1286,13 @@ pub const SlabPool = struct {
     }
 
     /// Owner-teardown slab drain (OG-2 / `#1121` P3): evicts + commits residency via the single
-    /// `Buffer.evictAtOwnerTeardown()` helper strictly BEFORE `deinitSoleIdlePurge()` (preserving
-    /// Metal's commit-before-purge invariant both before and after `HoldContext.closeOwner()`).
-    /// Busy slabs are never purged and defer cleanup to `GpuHold.drop` (Rule 5).
+    /// `Buffer.evictAtOwnerTeardown()` helper strictly BEFORE `buf.deinit()` (preserving
+    /// Metal's commit-before-release invariant both before and after `HoldContext.closeOwner()`).
+    /// Busy slabs defer cleanup to `GpuHold.drop` (Rule 5).
     fn deinitBucketSlabLocked(_: *SlabPool, buf: *buffer.Buffer) void {
         if (isSlabSoleIdleForFree(buf)) {
             buf.evictAtOwnerTeardown();
-            buf.deinitSoleIdlePurge();
+            buf.deinit();
         } else {
             if (buf.ownerHold()) |h| {
                 h.counted.store(true, .release);
@@ -1303,13 +1303,13 @@ pub const SlabPool = struct {
     }
 
     /// Single owner of MemPool slab release/eviction (Residency rev 3.0 Rule 5/5a):
-    /// sole-idle slabs route through `Buffer.deinitSoleIdlePurge` (which evicts residency via
-    /// `HoldContext.evictResident` inside `withOwner`, purges, and frees); busy slabs are
-    /// NEVER purged, mark `Hold.counted` + add `inflight_dead_bytes` before `buf.deinit()`,
-    /// and defer residency eviction + free to `BufferHold.drop`.
+    /// sole-idle slabs drop their sole ref via `buf.deinit()` (`GpuHold.drop` evicts residency
+    /// inside `withOwner` and releases the buffer); busy slabs mark `Hold.counted` + add
+    /// `inflight_dead_bytes` before `buf.deinit()`, deferring residency eviction + release to
+    /// `GpuHold.drop`.
     fn releaseSlabLocked(_: *SlabPool, buf: *buffer.Buffer) void {
         if (isSlabSoleIdleForFree(buf)) {
-            buf.deinitSoleIdlePurge();
+            buf.deinit();
         } else {
             if (buf.ownerHold()) |h| {
                 h.counted.store(true, .release);

@@ -1352,9 +1352,9 @@ test "gpu: L1.4 ext.llm quantLinear parity vs llm_ref (bf16_nt, bf16_nn, q4_g64)
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_nt.tensor);
-        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_nn.tensor);
-        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .q4_g64_affine, .weight = codes.tensor, .scales = scales.tensor, .biases = biases.tensor }, y_q4.tensor);
+        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_nt.tensor, .fast_lossless);
+        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_nn.tensor, .fast_lossless);
+        try qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x.tensor, .{ .format = .q4_g64_affine, .weight = codes.tensor, .scales = scales.tensor, .biases = biases.tensor }, y_q4.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -1672,7 +1672,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
             });
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_pad.tensor, y_pad.tensor, dims, traditional, 10000.0, 1.0, 5);
+            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, x_pad.tensor, y_pad.tensor, dims, traditional, 10000.0, 1.0, 5, .fast_lossless);
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -1698,7 +1698,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
         });
         var cbp = try ctx.beginCommandBuffer(true);
         var encp = try cbp.beginCompute();
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &encp, xp.tensor, yp.tensor, 64, false, 10000.0, 1.0, 13);
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &encp, xp.tensor, yp.tensor, 64, false, 10000.0, 1.0, 13, .fast_lossless);
         encp.end();
         _ = try cbp.commitAndWait();
 
@@ -1724,7 +1724,7 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
     });
     var cbf = try ctx.beginCommandBuffer(true);
     var encf = try cbf.beginCompute();
-    try qs.ops.rope(ctx.dev, &ctx.pipelines, &encf, xf_pad.tensor, yf_pad.tensor, 32, false, 10000.0, 1.0, 7);
+    try qs.ops.rope(ctx.dev, &ctx.pipelines, &encf, xf_pad.tensor, yf_pad.tensor, 32, false, 10000.0, 1.0, 7, .fast_lossless);
     encf.end();
     _ = try cbf.commitAndWait();
 

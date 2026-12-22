@@ -1,8 +1,8 @@
 # QuickHIP
 
-**Status:** backend package README for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. "We" is the Quicksilver maintainers. AMD work is deferred ([scope](../../../docs/EPIC.md#scope)).
+**Status:** backend package README for quicksilver-ai/quicksilver main, checked against 994d1177 on 2026-12-22. We checked the plugin entry file path against d19347a2 on 2026-12-22. "We" is the Quicksilver maintainers. AMD work is deferred ([scope](../../../docs/EPIC.md#scope)).
 
-QuickHIP is the package of the AMD ROCm/HIP backend plugin. HIP is AMD's C++ GPU runtime API. The backend kind is `hip`, and its code is in `src/backend/hip.zig`. `src/plugin.zig` exports `qs_backend_plugin_init_v3`, which copies the `hip` vtable into the host-owned buffer. [Backend plugins](../../../docs/ARCHITECTURE.md#backend-plugins) owns the plugin contract.
+QuickHIP is the package of the AMD ROCm/HIP backend plugin. HIP is AMD's C++ GPU runtime API. The backend kind is `hip`, and its code is in `src/backend/hip.zig`. `packages/backends/quickhip/src/plugin.zig` exports `qs_backend_plugin_init_v3`, which copies the `hip` vtable into the host-owned buffer. [Backend plugins](../../../docs/ARCHITECTURE.md#backend-plugins) owns the plugin contract.
 
 The [backend plugin overview](../README.md) lists every in-tree backend package and shows the install, load and run flow in a [diagram](../../../docs/diagrams/backend-plugins.svg).
 
