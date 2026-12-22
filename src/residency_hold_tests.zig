@@ -4542,7 +4542,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         defer hc.destroy();
 
         var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
-        buf.markResident();
+        try std.testing.expect(buf.tryMakeResident());
         hc.closeOwner();
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);

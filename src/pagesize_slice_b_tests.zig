@@ -182,7 +182,7 @@ test "Slice B (P15, P16, P17, P19): 4 KiB-aligned parseFromBuffers under fake 64
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{unaligned_slice};
     var sharded = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
-    defer sharded.close();
+    defer sharded.deinit();
 
     const n_res = try sharded.makeAllShardsResident();
     try std.testing.expectEqual(@as(usize, 2), n_res);
@@ -253,7 +253,7 @@ test "Slice B (P14, D5, D6): unknown facts refuse, and openHostReadOnly returns 
         defer p_no_ws.deinit(alloc);
         const f = try qs.device_facts.initForTest(&p_no_ws);
         defer qs.device_facts.deinitForTest(f);
-        try std.testing.expectError(Error.MemoryBudgetExceeded, f.ledger.admit(4096));
+        try std.testing.expectError(Error.MemoryBudgetExceeded, f.ledger.lease(4096, .device));
     }
 
     // 3. D6: path-opened unadmitted file (`openHostReadOnly`) allows CPU `getBytes` but refuses GPU wrap/makeResident.
@@ -270,7 +270,7 @@ test "Slice B (P14, D5, D6): unknown facts refuse, and openHostReadOnly returns 
     defer alloc.free(path);
 
     var sf_host = try qs.SafetensorsFile.openHostReadOnly(alloc, path);
-    defer sf_host.close();
+    defer sf_host.deinit();
     try std.testing.expectEqualSlices(u8, &pay, sf_host.getBytes("w").?);
     try std.testing.expectError(Error.NotAdmitted, sf_host.wrapTensor("w"));
     try std.testing.expectError(Error.NotAdmitted, sf_host.makeResident());
@@ -319,8 +319,10 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
     const draft_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/draft.safetensors", .{&tmp.sub_path});
     defer alloc.free(draft_path);
 
-    // Budget fits target + draft + 1-layer KvPool (2 * 16384 = 32768), NOT a second KvPool.
-    const budget: u64 = sf_bytes.len * 2 + 32768 + 1024;
+    // Budget fits page-rounded target + draft (1 page each = 2 * page) + 1-layer KvPool (2 * page),
+    // NOT a second KvPool (#1121 N1 page-rounded shard admission).
+    const shard_admitted: u64 = qs.types.alignUp(sf_bytes.len, page);
+    const budget: u64 = shard_admitted * 2 + 32768 + 1024;
     var prof = try makeProfile(alloc, page, 64 * 1024 * 1024, budget);
     defer prof.deinit(alloc);
     const facts = try qs.device_facts.initForTest(&prof);
@@ -339,10 +341,10 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
 
     const led = try dev.ledger();
     var target = try qs.SafetensorsFile.open(alloc, &ctx, target_path);
-    errdefer target.close();
+    errdefer target.deinit();
     var draft = try qs.SafetensorsFile.open(alloc, &ctx, draft_path);
-    errdefer draft.close();
-    try std.testing.expectEqual(@as(u64, sf_bytes.len * 2), led.snapshot().reserved);
+    errdefer draft.deinit();
+    try std.testing.expectEqual(@as(u64, shard_admitted * 2), led.snapshot().reserved);
 
     // KvPool: 1 layer, 4 pages * 16 slots * 2 heads * 8 dim * 2B = 2048 B -> covered = 16384 B per K/V -> 32768 B total.
     var kv = try qs.ext.KvPool.init(alloc, dev, .{
@@ -354,7 +356,7 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
         .dtype = .bfloat16,
     });
     errdefer kv.deinit();
-    try std.testing.expectEqual(@as(u64, sf_bytes.len * 2 + 32768), led.snapshot().reserved);
+    try std.testing.expectEqual(@as(u64, shard_admitted * 2 + 32768), led.snapshot().reserved);
 
     // Second KvPool exceeds budget and MUST refuse without allocating any backend buffers.
     const allocs_before = st.alloc_calls;
@@ -370,22 +372,22 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
 
     // Deinit everything -> ledger reserved returns to exact 0.
     kv.deinit();
-    draft.close();
-    target.close();
+    draft.deinit();
+    target.deinit();
     try std.testing.expectEqual(@as(u64, 0), led.snapshot().reserved);
 
     // R6 / P1-4: Buffer.allocCovered with backend rounding up adds excess to ledger.reserved in ALL build modes.
     st.round_extra = page * 2;
-    var res = try led.admit(page);
+    var res = try led.lease(page, .device);
     defer res.release();
     var covered_buf = try qs.Buffer.allocCovered(dev, 100, &res);
     // Covered draw was 1 page (16384), backend returned 3 pages (49152) -> excess +2 pages added to reserved.
     try std.testing.expectEqual(@as(u64, page * 3), led.snapshot().reserved);
-    // Double release of exhausted reservation is a safe no-op.
+    // Double release of exhausted lease is a safe no-op.
     res.release();
     res.release();
     try std.testing.expectEqual(@as(u64, page * 3), led.snapshot().reserved);
-    // Buffer deinit drops the full 3-page BufferCharge back to 0.
+    // Buffer deinit drops the full 3-page Lease back to 0.
     covered_buf.deinit();
     try std.testing.expectEqual(@as(u64, 0), led.snapshot().reserved);
 }
@@ -563,11 +565,14 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         try std.testing.expectEqual(fds_before, fds_after);
     }
 
-    // R05 cumulative sum boundary: budget >= max(s1, s2) but < s1 + s2 MUST refuse with
+    // R05 cumulative sum boundary (in page-rounded units, #1121 N1):
+    // budget >= max(rounded(s1), rounded(s2)) but < rounded(s1) + rounded(s2) MUST refuse with
     // MemoryBudgetExceeded, 0 mmaps, 0 fd leaks, and 0 ledger bytes reserved (kills single-shard admit mutant).
     {
-        const max_shard: u64 = @max(buf_small.len, buf_b.len);
-        const sum_shards: u64 = @as(u64, buf_small.len) + @as(u64, buf_b.len);
+        const s1_rounded: u64 = qs.types.alignUp(buf_small.len, page);
+        const s2_rounded: u64 = qs.types.alignUp(buf_b.len, page);
+        const max_shard: u64 = @max(s1_rounded, s2_rounded);
+        const sum_shards: u64 = s1_rounded + s2_rounded;
         const between_budget: u64 = sum_shards - 1;
         try std.testing.expect(between_budget >= max_shard);
         try std.testing.expect(between_budget < sum_shards);
@@ -588,7 +593,7 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         try std.testing.expectEqual(fds_before, fds_after);
         try std.testing.expectEqual(@as(u64, 0), (try ctx_between.dev.ledger()).snapshot().reserved);
 
-        // Positive control at exact cumulative sum: succeeds, reserves sum_shards, releases on close.
+        // Positive control at exact cumulative page-rounded sum: succeeds, reserves sum_shards, releases on deinit.
         var prof_exact = try makeProfile(alloc, page, 64 * 1024 * 1024, sum_shards);
         defer prof_exact.deinit(alloc);
         const facts_exact = try qs.device_facts.initForTest(&prof_exact);
@@ -600,7 +605,7 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         var sharded = try qs.ShardedSafetensors.openDir(alloc, &ctx_exact, sharded_dir);
         try std.testing.expectEqual(@as(usize, 2), MapCounter.calls);
         try std.testing.expectEqual(sum_shards, (try ctx_exact.dev.ledger()).snapshot().reserved);
-        sharded.close();
+        sharded.deinit();
         try std.testing.expectEqual(@as(u64, 0), (try ctx_exact.dev.ledger()).snapshot().reserved);
     }
 
@@ -674,7 +679,7 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         try std.testing.expectEqual(buf_small.len, sf.data.len);
         try std.testing.expectEqualSlices(u8, &pay_small, sf.getBytes("a").?);
         try std.testing.expectEqual(fds_before, fds_after_open);
-        sf.close();
+        sf.deinit();
         try std.testing.expectEqual(@as(u64, 0), (try ctx_ok.dev.ledger()).snapshot().reserved);
     }
 
@@ -813,11 +818,11 @@ test "Slice B Track B (#306): MemoryLedger tracks budget/reserved only (no dupli
     try std.testing.expectEqual(@as(u64, 1024 * 1024), s0.budget);
     try std.testing.expectEqual(@as(u64, 0), s0.reserved);
 
-    var r1 = try led.admit(4096);
+    var r1 = try led.lease(4096, .device);
     errdefer r1.release();
     try std.testing.expectEqual(@as(u64, 4096), led.snapshot().reserved);
 
-    var r2 = try led.admit(8192);
+    var r2 = try led.lease(8192, .device);
     errdefer r2.release();
     try std.testing.expectEqual(@as(u64, 12288), led.snapshot().reserved);
 

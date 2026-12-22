@@ -60,8 +60,8 @@ pub const KvPool = struct {
         const total_covered = std.math.mul(u64, total_bufs, @as(u64, covered_per_buf)) catch return Error.InvalidShape;
 
         const led = try dev.ledger();
-        var reservation = try led.admit(total_covered);
-        errdefer reservation.release();
+        var lease = try led.lease(total_covered, .device);
+        errdefer lease.release();
 
         const k_bufs = allocator.alloc(Buffer, cfg.num_layers) catch return Error.OutOfMemory;
         errdefer allocator.free(k_bufs);
@@ -74,14 +74,14 @@ pub const KvPool = struct {
             v_bufs[i].deinit();
         };
         for (0..cfg.num_layers) |i| {
-            k_bufs[i] = try Buffer.allocCovered(dev, bytes_per_layer, &reservation);
-            v_bufs[i] = Buffer.allocCovered(dev, bytes_per_layer, &reservation) catch |err| {
+            k_bufs[i] = try Buffer.allocCovered(dev, bytes_per_layer, &lease);
+            v_bufs[i] = Buffer.allocCovered(dev, bytes_per_layer, &lease) catch |err| {
                 k_bufs[i].deinit();
                 return err;
             };
             allocated = i + 1;
         }
-        reservation.release();
+        lease.release();
 
         const free_stack = allocator.alloc(u32, cfg.num_pages) catch return Error.OutOfMemory;
         errdefer allocator.free(free_stack);

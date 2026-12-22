@@ -2279,8 +2279,8 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\
         ;
         const ok_buf =
-            \\const BufferHold = struct { x: u32 };
-            \\const WrapEntry = struct { x: u32 };
+            \\const GpuHold = struct { x: u32 };
+            \\const MappedBacking = struct { x: u32 };
             \\
         ;
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", bad_mlx, &rows, NO_ALLOW, &st, &r);
@@ -2301,8 +2301,8 @@ test "OG-1..OG-4 enforce owner gate, residency ownership, commit path, and Hold 
             \\
         ;
         const ok_buf =
-            \\const BufferHold = struct { x: u32 };
-            \\const WrapEntry = struct { x: u32 };
+            \\const GpuHold = struct { x: u32 };
+            \\const MappedBacking = struct { x: u32 };
             \\
         ;
         try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", renamed_mlx, &rows, NO_ALLOW, &st, &r);
@@ -6470,6 +6470,94 @@ test "STDIO-1: refuses positional writers on stdout/stderr (direct, aliased, @fi
         var rep = try zc.checkSource(a, "packages/quickserve/src/fixture.zig", src, &single, NO_ALLOW);
         defer rep.deinit(a);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+}
+
+test "MEM-P1 / MEM-P1a / MEM-P1b / OG-2b MappedBacking: bans retired P1 memory names and completion-thread Runtime refs (#1121)" {
+    const a = std.testing.allocator;
+    const mem_p1 = findLiveRow("MEM-P1") orelse return error.MissingMemP1Row;
+    const mem_p1a = findLiveRow("MEM-P1a") orelse return error.MissingMemP1aRow;
+    const mem_p1b = findLiveRow("MEM-P1b") orelse return error.MissingMemP1bRow;
+    const og2b_row = findLiveRow("OG-2b") orelse return error.MissingOg2bRow;
+
+    // 1. MEM-P1 refuses BufferHold, WrapEntry, BufferCharge, and markResident anywhere in src/ or packages/.
+    const p1_rows = [_]zc.Row{mem_p1};
+    const p1_reds = [_][]const u8{
+        "pub const BufferHold = struct {};\n",
+        "pub const WrapEntry = struct {};\n",
+        "pub const BufferCharge = struct {};\n",
+        "pub fn markResident() void {}\n",
+    };
+    for (p1_reds) |src| {
+        try expectCleanParse(a, src);
+        var rep = try zc.checkSource(a, "src/buffer.zig", src, &p1_rows, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("MEM-P1", rep.findings.items[0].row_id);
+    }
+
+    // 2. MEM-P1a refuses Reservation in memory/buffer/weights/root/ext/pool/arena/mlx, while
+    //    leaving src/kv/ free for unrelated KV reservation types.
+    const p1a_rows = [_]zc.Row{mem_p1a};
+    {
+        const bad_res = "pub const Reservation = struct { bytes: u64 };\n";
+        try expectCleanParse(a, bad_res);
+        var rep = try zc.checkSource(a, "src/device_facts.zig", bad_res, &p1a_rows, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("MEM-P1a", rep.findings.items[0].row_id);
+
+        var st = try zc.rules.RunState.init(a, &p1a_rows, NO_ALLOW);
+        defer st.deinit(a);
+        var rep_kv: zc.Report = .{};
+        defer rep_kv.deinit(a);
+        try zc.rules.checkBytes(a, "src/device_facts.zig", "pub const Lease = struct {};\n", &p1a_rows, NO_ALLOW, &st, &rep_kv);
+        try zc.rules.checkBytes(a, "src/kv/ledger.zig", bad_res, &p1a_rows, NO_ALLOW, &st, &rep_kv);
+        try st.finalize(a, &p1a_rows, NO_ALLOW, &rep_kv);
+        try std.testing.expectEqual(@as(usize, 0), rep_kv.findings.items.len);
+    }
+
+    // 3. MEM-P1b forbids declaring `fn close` in src/weights.zig while allowing `file.close()` calls.
+    const p1b_rows = [_]zc.Row{mem_p1b};
+    {
+        const bad_close = "pub const SafetensorsFile = struct { pub fn close(_: *@This()) void {} };\n";
+        try expectCleanParse(a, bad_close);
+        var rep = try zc.checkSource(a, "src/weights.zig", bad_close, &p1b_rows, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), rep.findings.items.len);
+        try std.testing.expectEqualStrings("MEM-P1b", rep.findings.items[0].row_id);
+
+        const ok_call = "pub fn helper(file: anytype) void { file.close(); }\n";
+        try expectCleanParse(a, ok_call);
+        var rep_ok = try zc.checkSource(a, "src/weights.zig", ok_call, &p1b_rows, NO_ALLOW);
+        defer rep_ok.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
+    }
+
+    // 4. OG-2b catches `Runtime` referenced inside `MappedBacking.release` (completion-thread drop).
+    {
+        const rows = [_]zc.Row{og2b_row};
+        var st = try zc.rules.RunState.init(a, &rows, NO_ALLOW);
+        defer st.deinit(a);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        const ok_mlx =
+            \\const Storage = union(enum) { empty: void };
+            \\const ArrayBox = struct { x: u32 };
+            \\const GraphResources = struct { x: u32 };
+            \\
+        ;
+        const bad_buf =
+            \\const GpuHold = struct { x: u32 };
+            \\const MappedBacking = struct {
+            \\    pub fn release(_: *@This()) void { _ = Runtime; }
+            \\};
+            \\
+        ;
+        try zc.rules.checkBytes(a, "src/mlx_compat/mlx.zig", ok_mlx, &rows, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/buffer.zig", bad_buf, &rows, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &rows, NO_ALLOW, &rep);
+        try expectSingleFinding(&rep, "OG-2b", 3, 44, "MappedBacking.release");
     }
 }
 
