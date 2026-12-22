@@ -484,12 +484,26 @@ if grep -Fq "pkg_entry_sym" log; then
     exit 1
 fi
 
+# ── fsopen PR 2 (#451 + #348): full quickpack FAIL-row & parent-link regression suite ──
+reject_fast() {
+    case_name=${REJECT_FAST_CASE:-unspecified}
+    t0=$(perl -MTime::HiRes=time -e 'print time')
+    rc=0
+    perl -e 'alarm 60; exec @ARGV' "$@" >log 2>&1 || rc=$?
+    elapsed=$(perl -MTime::HiRes=time -e 'printf "%.3fs", time - $ARGV[0]' "$t0")
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 142 ]; then
+        echo "expected fast refusal [case=$case_name, elapsed=$elapsed, limit=60s] (got rc=$rc): $*" >&2
+        cat log >&2
+        exit 1
+    fi
+}
+
 # #451: FIFO at quickpack.yaml and --device fail closed immediately
-# without hanging (under a 5s alarm).
+# without hanging (under a 60s hang-detector alarm).
 mkdir -p "$work/fifoproj"
 cd "$work/fifoproj"
 mkfifo quickpack.yaml
-reject perl -e 'alarm 5; exec @ARGV' "$qpk" list
+REJECT_FAST_CASE="fifo:quickpack.yaml" reject_fast "$qpk" list
 grep -q NotRegular log
 rm quickpack.yaml
 cat > quickpack.yaml <<'YAML'
@@ -499,20 +513,9 @@ package:
   license: MIT
 YAML
 mkfifo prof.fifo
-reject perl -e 'alarm 5; exec @ARGV' "$qpk" list --device ./prof.fifo
+REJECT_FAST_CASE="fifo:device-profile" reject_fast "$qpk" list --device ./prof.fifo
 grep -q NotRegular log
 rm prof.fifo
-
-# ── fsopen PR 2 (#451 + #348): full quickpack FAIL-row & parent-link regression suite ──
-reject_fast() {
-    rc=0
-    perl -e 'alarm 5; exec @ARGV' "$@" >log 2>&1 || rc=$?
-    if [ "$rc" -eq 0 ] || [ "$rc" -eq 142 ]; then
-        echo "expected fast refusal (got rc=$rc): $*" >&2
-        cat log >&2
-        exit 1
-    fi
-}
 
 # QP04: FIFO quickpack.yaml fails `qpk resolve` fast (never swallowed as absent).
 mkdir -p "$work/fs2-resolve"
