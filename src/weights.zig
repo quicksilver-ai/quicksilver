@@ -498,8 +498,9 @@ pub const SafetensorsFile = struct {
     /// and attempts budgeted residency registration through `ctx.wraps.hold_ctx`. Windows of
     /// `.admitted` shards are marked `charged = true` so they count against `wired_limit`
     /// without double-counting against `MemoryLedger.reserved`.
-    /// On any partial failure (#395 W06), rolls back every wrapped/resident window of this shard
-    /// before returning the error. Returns the number of wrapped buffer allocations created/reused.
+    /// On any partial failure (#395 W06), rolls back via `evictWraps()`, which evicts every
+    /// `WrapCache` span overlapping this shard (including any wraps created before the failing
+    /// call, matching `close()`). Returns the number of wrapped buffer allocations created/reused.
     pub fn makeResident(
         self: *const SafetensorsFile,
     ) Error!usize {
@@ -570,8 +571,6 @@ pub const ShardedSafetensors = struct {
     shards: []SafetensorsFile = &.{},
     index: std.StringHashMapUnmanaged(Entry) = .empty,
     reservation: device_facts.Reservation = .{},
-    /// Single owning `Context` for GPU wraps and residency teardown (#395); `null` for CPU-only loads.
-    ctx: ?*root.Context = null,
 
     /// Open a model directory against `ctx.dev.ledger()` (I-3) and bind `ctx` as the single
     /// wrap/residency teardown owner (#395):
@@ -661,7 +660,6 @@ pub const ShardedSafetensors = struct {
         bufs: []const []align(std.heap.page_size_min) const u8,
     ) Error!ShardedSafetensors {
         var sharded = try parseFromBuffers(allocator, bufs);
-        sharded.ctx = ctx;
         for (sharded.shards) |*sf| sf.ctx = ctx;
         errdefer sharded.close();
         try sharded.validateTensorSpans(ctx.dev);
@@ -711,7 +709,6 @@ pub const ShardedSafetensors = struct {
             .allocator = allocator,
             .shards = owned_shards,
             .index = idx,
-            .ctx = if (owned_shards.len > 0) owned_shards[0].ctx else null,
         };
     }
 
@@ -866,7 +863,6 @@ pub const ShardedSafetensors = struct {
             .shards = owned_shards,
             .index = idx,
             .reservation = owned_res,
-            .ctx = ctx,
         };
     }
 
@@ -951,7 +947,6 @@ pub const ShardedSafetensors = struct {
             .allocator = allocator,
             .shards = owned_shards,
             .index = idx,
-            .ctx = if (owned_shards.len > 0) owned_shards[0].ctx else null,
         };
     }
 
@@ -977,7 +972,6 @@ pub const ShardedSafetensors = struct {
             .allocator = allocator,
             .shards = shards,
             .index = idx,
-            .ctx = single_sf.ctx,
         };
     }
 
@@ -994,7 +988,6 @@ pub const ShardedSafetensors = struct {
             self.allocator.free(self.shards);
         }
         self.shards = &.{};
-        self.ctx = null;
         self.reservation.release();
     }
 
@@ -1050,8 +1043,10 @@ pub const ShardedSafetensors = struct {
 
     /// Wraps each shard's entire `mmap` region once (splitting into `<= dev.info.max_buffer_bytes`
     /// page-aligned chunks if needed) and attempts budgeted residency registration through
-    /// the bound `Context`. On any partial failure (#395 W06), rolls back all previously
-    /// wrapped/resident shards before returning the error. Returns total wrapped buffer chunks.
+    /// the bound `Context`. On any partial failure (#395 W06), rolls back via `evictWraps()` across
+    /// the failing shard and all previously completed shards (evicting every `WrapCache` span
+    /// overlapping those shards, including wraps created before the failing call, matching
+    /// `close()`). Returns total wrapped buffer chunks.
     pub fn makeAllShardsResident(
         self: *const ShardedSafetensors,
     ) Error!usize {

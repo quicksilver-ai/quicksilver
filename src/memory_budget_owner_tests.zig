@@ -510,6 +510,8 @@ const WeightsCloseSpy = struct {
     adds: usize = 0,
     rems: usize = 0,
     commits: usize = 0,
+    uncommitted_removes: usize = 0,
+    released_before_commit: usize = 0,
     last_event_was_commit: bool = false,
     released_while_resident: usize = 0,
     resident_set: std.AutoHashMapUnmanaged(usize, void) = .empty,
@@ -550,6 +552,9 @@ const WeightsCloseSpy = struct {
             if (s.resident_set.contains(@intFromPtr(raw))) {
                 s.released_while_resident += 1;
             }
+            if (s.uncommitted_removes > 0) {
+                s.released_before_commit += 1;
+            }
         }
     }
 
@@ -563,6 +568,7 @@ const WeightsCloseSpy = struct {
     fn resRem(q_raw: *anyopaque, buf_raw: *anyopaque) void {
         const s: *@This() = @ptrCast(@alignCast(q_raw));
         s.rems += 1;
+        s.uncommitted_removes += 1;
         s.last_event_was_commit = false;
         _ = s.resident_set.remove(@intFromPtr(buf_raw));
     }
@@ -570,6 +576,7 @@ const WeightsCloseSpy = struct {
     fn resCommit(q_raw: *anyopaque) void {
         const s: *@This() = @ptrCast(@alignCast(q_raw));
         s.commits += 1;
+        s.uncommitted_removes = 0;
         s.last_event_was_commit = true;
     }
 
@@ -651,6 +658,7 @@ test "#395 (W02/W04): Context-bound close() evicts wraps, commits residency befo
     try std.testing.expectEqual(@as(usize, 2), spy.rems);
     try std.testing.expectEqual(@as(usize, 2), spy.release_calls);
     try std.testing.expectEqual(@as(usize, 0), spy.released_while_resident);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_before_commit);
     try std.testing.expect(spy.last_event_was_commit);
 
     // W04: re-mounting a mapping at the EXACT same host addresses must wrap fresh (no stale WrapCache hit).
@@ -719,6 +727,7 @@ test "#395 (W06): partial failure in makeAllShardsResident and multi-window make
     try std.testing.expectEqual(@as(usize, 1), spy.rems);
     try std.testing.expectEqual(@as(usize, 1), spy.release_calls);
     try std.testing.expectEqual(@as(usize, 0), spy.released_while_resident);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_before_commit);
     try std.testing.expect(spy.last_event_was_commit);
 
     // Case B: single-shard multi-window partial failure on 2nd page window in SafetensorsFile.makeResident().
@@ -748,6 +757,7 @@ test "#395 (W06): partial failure in makeAllShardsResident and multi-window make
     try std.testing.expectEqual(@as(usize, 1), spy.rems);
     try std.testing.expectEqual(@as(usize, 1), spy.release_calls);
     try std.testing.expectEqual(@as(usize, 0), spy.released_while_resident);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_before_commit);
     try std.testing.expect(spy.last_event_was_commit);
 }
 
@@ -799,6 +809,7 @@ test "#395 (W08): AlignedWeightArena.deinit() automatically evicts residency and
     try std.testing.expectEqual(@as(usize, 1), spy.rems);
     try std.testing.expectEqual(@as(usize, 1), spy.release_calls);
     try std.testing.expectEqual(@as(usize, 0), spy.released_while_resident);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_before_commit);
     try std.testing.expect(spy.last_event_was_commit);
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
 
@@ -818,6 +829,7 @@ test "#395 (W08): AlignedWeightArena.deinit() automatically evicts residency and
     try std.testing.expectEqual(@as(usize, 2), spy.rems);
     try std.testing.expectEqual(@as(usize, 2), spy.release_calls);
     try std.testing.expectEqual(@as(usize, 0), spy.released_while_resident);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_before_commit);
     try std.testing.expect(spy.last_event_was_commit);
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
 }
