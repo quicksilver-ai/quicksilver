@@ -265,36 +265,6 @@ test "hsaco_validator: exhaustive 32-bit e_flags flip fails closed on every bit"
     }
 }
 
-fn isDocumentedFreeLeaf(path: []const u8) bool {
-    if (std.mem.eql(u8, path, "FileSummary.File")) return true;
-    if (std.mem.eql(u8, path, "ElfHeader.SectionHeaderOffset")) return true;
-    // Non-ALLOC section file offsets are not mapped by PT_LOAD.
-    if (std.mem.endsWith(u8, path, ".Offset")) {
-        const non_alloc_secs = [_][]const u8{
-            "Sections[.comment].",
-            "Sections[.symtab].",
-            "Sections[.strtab].",
-            "Sections[.shstrtab].",
-            "Sections[.AMDGPU.csdata].",
-            "Sections[.note.GNU-stack].",
-            "Sections[.llvm_addrsig].",
-            "Sections[.rela.rodata].",
-            "Sections[.text].", // ET_REL only: address==0, offset not mapped by PT_LOAD
-            "Sections[.rodata].", // ET_REL only
-            "Sections[.bss].", // ET_REL only
-        };
-        for (non_alloc_secs) |p| {
-            if (std.mem.startsWith(u8, path, p)) return true;
-        }
-    }
-    // Raw SectionData.Bytes on sections decoded into structured top-level tables or non-loaded code/comment.
-    if (std.mem.indexOf(u8, path, ".SectionData.Bytes[") != null) {
-        if (std.mem.startsWith(u8, path, "Sections[.rodata].")) return false; // NEVER free!
-        return true;
-    }
-    return false;
-}
-
 fn runExhaustiveLeafMutation(
     allocator: std.mem.Allocator,
     raw_json: []const u8,
@@ -303,7 +273,14 @@ fn runExhaustiveLeafMutation(
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{});
     defer parsed.deinit();
 
-    // Positive control first.
+    const is_relobj = (mode == .cpp_relobj);
+    var cpp_ref_opt: ?hsaco.CppReferenceReport = if (mode == .combined)
+        try hsaco.validateCppRelocatableObjectJson(allocator, FIXTURE_SMOKE_ET_REL_JSON, "gfx1151", &SMOKE_ENTRIES)
+    else
+        null;
+    defer if (cpp_ref_opt) |*cr| cr.deinit(allocator);
+
+    // Positive control first (through the full JSON entry point as well).
     switch (mode) {
         .standalone => _ = try hsaco.validateHsacoJson(allocator, raw_json, FIXTURE_CONTRACT, true, null, &.{}),
         .combined => _ = try hsaco.validateHsacoJson(allocator, raw_json, FIXTURE_CONTRACT, true, FIXTURE_SMOKE_ET_REL_JSON, &SMOKE_ENTRIES),
@@ -313,31 +290,47 @@ fn runExhaustiveLeafMutation(
         },
     }
 
+    var iter_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer iter_arena.deinit();
+
     const State = struct {
         alloc: std.mem.Allocator,
-        root_doc: *std.json.Value,
+        iter_arena: *std.heap.ArenaAllocator,
+        root_obj: *std.json.ObjectMap,
+        cpp_ref: ?*const hsaco.CppReferenceReport,
         total: usize = 0,
         failed: usize = 0,
         free_cnt: usize = 0,
+        free_counts: [claims.FREE_LEAF_CLAIMS.len]usize = @splat(0),
 
         fn validateDoc(self: *@This()) bool {
-            const bytes = serializeJson(self.alloc, self.root_doc.*) catch return false;
-            defer self.alloc.free(bytes);
+            _ = self.iter_arena.reset(.retain_capacity);
+            const ia = self.iter_arena.allocator();
             switch (mode) {
                 .standalone => {
-                    _ = hsaco.validateHsacoJson(self.alloc, bytes, FIXTURE_CONTRACT, true, null, &.{}) catch return false;
+                    _ = hsaco.validateHsacoRoot(ia, self.root_obj.*, FIXTURE_CONTRACT, true, null, &.{}) catch return false;
                     return true;
                 },
                 .combined => {
-                    _ = hsaco.validateHsacoJson(self.alloc, bytes, FIXTURE_CONTRACT, true, FIXTURE_SMOKE_ET_REL_JSON, &SMOKE_ENTRIES) catch return false;
+                    _ = hsaco.validateHsacoRoot(ia, self.root_obj.*, FIXTURE_CONTRACT, true, self.cpp_ref, &SMOKE_ENTRIES) catch return false;
                     return true;
                 },
                 .cpp_relobj => {
-                    var ref = hsaco.validateCppRelocatableObjectJson(self.alloc, bytes, "gfx1151", &SMOKE_ENTRIES) catch return false;
-                    ref.deinit(self.alloc);
+                    var body = hsaco.validateCppRelocatableObjectRoot(ia, self.root_obj.*, "gfx1151", &SMOKE_ENTRIES) catch return false;
+                    body.deinit(ia);
                     return true;
                 },
             }
+        }
+
+        fn recordFreeOrFail(self: *@This(), path: []const u8) !void {
+            const matched = claims.matchFreeLeafClaim(path, is_relobj) orelse {
+                std.debug.print("UNCLAIMED LEAF SURVIVED MUTATION ({s}): {s}\n", .{ @tagName(mode), path });
+                return error.UnclaimedLeafSurvived;
+            };
+            const idx: usize = (@intFromPtr(matched) - @intFromPtr(claims.FREE_LEAF_CLAIMS.ptr)) / @sizeOf(claims.FreeLeafClaim);
+            self.free_counts[idx] += 1;
+            self.free_cnt += 1;
         }
 
         fn visit(self: *@This(), val: *std.json.Value, path: []const u8) !void {
@@ -354,14 +347,8 @@ fn runExhaustiveLeafMutation(
                     }
                 },
                 .array => |*arr| {
-                    // For SectionData.Bytes arrays, sample first 12, middle, and last byte (for .rodata all 64/256
-                    // bytes are already exhaustively tested bit-by-bit in the 512-bit flip test!).
-                    const is_bytes_arr = std.mem.endsWith(u8, path, ".SectionData.Bytes");
+                    // Exhaustive: visit EVERY element of EVERY array (including every byte of SectionData.Bytes; zero sampling).
                     for (arr.items, 0..) |*elem, i| {
-                        if (is_bytes_arr and i >= 12 and i + 2 < arr.items.len and i != arr.items.len / 2) {
-                            continue;
-                        }
-                        // Give Sections elements semantic names `[<sec_name>]` in path for clear FREE checks.
                         const child_path = blk: {
                             if (std.mem.eql(u8, path, "Sections")) {
                                 const sn = elem.object.get("Section").?.object.get("Name").?.object.get("Name").?.string;
@@ -375,17 +362,25 @@ fn runExhaustiveLeafMutation(
                 },
                 .integer => |orig| {
                     self.total += 1;
-                    val.* = .{ .integer = orig + 1 };
+                    const is_byte = std.mem.indexOf(u8, path, ".SectionData.Bytes[") != null;
+                    val.* = .{ .integer = if (is_byte and orig == 255) 254 else orig + 1 };
                     defer val.* = .{ .integer = orig };
-                    const passed = self.validateDoc();
-                    if (!passed) {
+                    if (!self.validateDoc()) {
                         self.failed += 1;
                     } else {
-                        if (!isDocumentedFreeLeaf(path)) {
-                            std.debug.print("UNCLAIMED LEAF SURVIVED MUTATION ({s}): {s} (orig={d})\n", .{ @tagName(mode), path, orig });
-                            return error.UnclaimedLeafSurvived;
-                        }
-                        self.free_cnt += 1;
+                        try self.recordFreeOrFail(path);
+                    }
+                },
+                .number_string => |orig| {
+                    self.total += 1;
+                    const mutated = try std.fmt.allocPrint(self.alloc, "{s}1", .{orig});
+                    defer self.alloc.free(mutated);
+                    val.* = .{ .number_string = mutated };
+                    defer val.* = .{ .number_string = orig };
+                    if (!self.validateDoc()) {
+                        self.failed += 1;
+                    } else {
+                        try self.recordFreeOrFail(path);
                     }
                 },
                 .string => |orig| {
@@ -394,27 +389,20 @@ fn runExhaustiveLeafMutation(
                     defer self.alloc.free(mutated);
                     val.* = .{ .string = mutated };
                     defer val.* = .{ .string = orig };
-                    const passed = self.validateDoc();
-                    if (!passed) {
+                    if (!self.validateDoc()) {
                         self.failed += 1;
                     } else {
-                        if (!isDocumentedFreeLeaf(path)) {
-                            std.debug.print("UNCLAIMED STRING LEAF SURVIVED MUTATION ({s}): {s} (orig={s})\n", .{ @tagName(mode), path, orig });
-                            return error.UnclaimedLeafSurvived;
-                        }
-                        self.free_cnt += 1;
+                        try self.recordFreeOrFail(path);
                     }
                 },
                 .bool => |orig| {
                     self.total += 1;
                     val.* = .{ .bool = !orig };
                     defer val.* = .{ .bool = orig };
-                    const passed = self.validateDoc();
-                    if (!passed) {
+                    if (!self.validateDoc()) {
                         self.failed += 1;
                     } else {
-                        std.debug.print("UNCLAIMED BOOL LEAF SURVIVED MUTATION ({s}): {s}\n", .{ @tagName(mode), path });
-                        return error.UnclaimedLeafSurvived;
+                        try self.recordFreeOrFail(path);
                     }
                 },
                 else => {},
@@ -422,19 +410,62 @@ fn runExhaustiveLeafMutation(
         }
     };
 
-    var st: State = .{ .alloc = allocator, .root_doc = &parsed.value };
+    const cpp_ref_ptr: ?*const hsaco.CppReferenceReport = if (cpp_ref_opt) |*cr| cr else null;
+    var st: State = .{ .alloc = allocator, .iter_arena = &iter_arena, .root_obj = &parsed.value.array.items[0].object, .cpp_ref = cpp_ref_ptr };
     try st.visit(&parsed.value.array.items[0], "");
+
+    // Print every FREE leaf category matched on this fixture for review auditability.
+    std.debug.print(
+        "[hsaco-leaf-audit] mode={s} total={d} claimed_failed={d} free={d}\n",
+        .{ @tagName(mode), st.total, st.failed, st.free_cnt },
+    );
+    for (claims.FREE_LEAF_CLAIMS, 0..) |cl, ci| {
+        if (st.free_counts[ci] > 0) {
+            std.debug.print(
+                "[hsaco-leaf-audit]   FREE({s}) count={d} scope={s} reason={s}\n",
+                .{ cl.pattern, st.free_counts[ci], @tagName(cl.scope), cl.reason },
+            );
+        }
+    }
     return .{ .total_leaves = st.total, .failed_leaves = st.failed, .free_leaves = st.free_cnt };
 }
 
 test "hsaco_validator: exhaustive JSON leaf-mutation rejects every non-FREE leaf on standalone, combined, and C++ ET_REL fixtures" {
     const a = std.testing.allocator;
+    // Verify FREE_LEAF_CLAIMS scope boundaries directly (no hand-written copy):
+    // `.text`/`.rodata`/`.bss` Offset is FREE only in ET_REL, NEVER in ET_DYN;
+    // `.rodata`, `.shstrtab`, `.strtab`, `.dynstr`, and `.note[0..20]` bytes are NEVER FREE.
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.text].Section.Offset", true) != null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.text].Section.Offset", false) == null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.rodata].Section.Offset", true) != null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.rodata].Section.Offset", false) == null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.bss].Section.Offset", true) != null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.bss].Section.Offset", false) == null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.rodata].Section.SectionData.Bytes[0]", false) == null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.rodata].Section.SectionData.Bytes[53]", false) == null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.rodata].Section.SectionData.Bytes[53]", true) != null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.rodata].Section.SectionData.Bytes[52]", true) == null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.shstrtab].Section.SectionData.Bytes[0]", false) == null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.strtab].Section.SectionData.Bytes[0]", false) == null);
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.dynstr].Section.SectionData.Bytes[0]", false) == null);
+    for (0..20) |b| {
+        var buf: [64]u8 = undefined;
+        const p = try std.fmt.bufPrint(&buf, "Sections[.note].Section.SectionData.Bytes[{d}]", .{b});
+        try std.testing.expect(claims.matchFreeLeafClaim(p, false) == null);
+        try std.testing.expect(claims.matchFreeLeafClaim(p, true) == null);
+    }
+    try std.testing.expect(claims.matchFreeLeafClaim("Sections[.note].Section.SectionData.Bytes[20]", false) != null);
+
+    // Zero-sampling exhaustive leaf mutation across all 3 fixtures (every scalar & every byte!).
     const s1 = try runExhaustiveLeafMutation(a, FIXTURE_ASM_HSACO_JSON, .standalone);
-    try std.testing.expect(s1.failed_leaves > 200);
+    try std.testing.expect(s1.failed_leaves > 400);
+    try std.testing.expectEqual(s1.total_leaves, s1.failed_leaves + s1.free_leaves);
     const s2 = try runExhaustiveLeafMutation(a, FIXTURE_COMBINED_HSACO_JSON, .combined);
-    try std.testing.expect(s2.failed_leaves > 400);
+    try std.testing.expect(s2.failed_leaves > 1000);
+    try std.testing.expectEqual(s2.total_leaves, s2.failed_leaves + s2.free_leaves);
     const s3 = try runExhaustiveLeafMutation(a, FIXTURE_SMOKE_ET_REL_JSON, .cpp_relobj);
-    try std.testing.expect(s3.failed_leaves > 150);
+    try std.testing.expect(s3.failed_leaves > 600);
+    try std.testing.expectEqual(s3.total_leaves, s3.failed_leaves + s3.free_leaves);
 }
 
 test "hsaco_validator: closed-set injections and missing top-level sections fail closed" {
@@ -708,4 +739,207 @@ test "hsaco_validator: F1 overflow cap, contract parser (10 cols), and PROVENANC
     try hsaco.verifyProvenanceTsv(&blobs, &pins, good_prov);
     const dup_prov = good_prov ++ "kernels/gfx1151/a.s\tROCm/plasm\t0123456789abcdef0123456789abcdef01234567\tsrc/a.s\tMIT\t" ++ sha_hex ++ "\n";
     try std.testing.expectError(hsaco.ProvenanceError.DuplicateProvenanceRow, hsaco.verifyProvenanceTsv(&blobs, &pins, dup_prov));
+}
+
+fn removeSymbolFromSymtab(parsed: *std.json.Parsed(std.json.Value), target_name: []const u8) !void {
+    const root = &parsed.value.array.items[0].object;
+    const syms_arr = &root.getPtr("Symbols").?.array;
+    var removed = false;
+    for (syms_arr.items, 0..) |item, i| {
+        const name = item.object.get("Symbol").?.object.get("Name").?.object.get("Name").?.string;
+        if (std.mem.eql(u8, name, target_name)) {
+            _ = syms_arr.orderedRemove(i);
+            removed = true;
+            break;
+        }
+    }
+    try std.testing.expect(removed);
+
+    // Keep `.symtab` Size and SectionData.Bytes length consistent with Symbols.len * 24 so the
+    // validator reaches `validateSymtabAndExtractKernels`'s missing-symbol checks directly.
+    const secs_arr = &root.getPtr("Sections").?.array;
+    for (secs_arr.items) |*s_wrap| {
+        const sec = &s_wrap.object.getPtr("Section").?.object;
+        const sname = sec.get("Name").?.object.get("Name").?.string;
+        if (std.mem.eql(u8, sname, ".symtab")) {
+            const new_sz: i64 = @intCast(syms_arr.items.len * 24);
+            sec.getPtr("Size").?.integer = new_sz;
+            const b_arr = &sec.getPtr("SectionData").?.object.getPtr("Bytes").?.array;
+            b_arr.items.len = @intCast(new_sz);
+            break;
+        }
+    }
+}
+
+test "hsaco_validator: exact-error coverage for missing symbols, consistent RWX PT_LOAD, metadata .args/top-level keys, and GNU hash shift >= 32" {
+    const a = std.testing.allocator;
+
+    // 1a. MissingEntrySymbol (standalone primary Function removed while `.kd` stays).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, FIXTURE_ASM_HSACO_JSON, .{});
+        defer parsed.deinit();
+        try removeSymbolFromSymtab(&parsed, "qs_asm_fixture_noop");
+        const mut = try serializeJson(a, parsed.value);
+        defer a.free(mut);
+        try std.testing.expectError(
+            HsacoError.MissingEntrySymbol,
+            hsaco.validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, null, &.{}),
+        );
+    }
+
+    // 1a. MissingDescriptorSymbol (standalone primary `.kd` removed while Function stays).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, FIXTURE_ASM_HSACO_JSON, .{});
+        defer parsed.deinit();
+        try removeSymbolFromSymtab(&parsed, "qs_asm_fixture_noop.kd");
+        const mut = try serializeJson(a, parsed.value);
+        defer a.free(mut);
+        try std.testing.expectError(
+            HsacoError.MissingDescriptorSymbol,
+            hsaco.validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, null, &.{}),
+        );
+    }
+
+    // 1a. MissingExtraEntrySymbol (C++ ET_REL with absent 4th listed kernel -> kills ki==0 mutant).
+    {
+        const four_entries = [_][]const u8{
+            SMOKE_ENTRIES[0],
+            SMOKE_ENTRIES[1],
+            SMOKE_ENTRIES[2],
+            "qs_absent_extra_kernel",
+        };
+        try std.testing.expectError(
+            HsacoError.MissingExtraEntrySymbol,
+            hsaco.validateCppRelocatableObjectJson(a, FIXTURE_SMOKE_ET_REL_JSON, "gfx1151", &four_entries),
+        );
+    }
+
+    // 1a. MissingExtraEntrySymbol (C++ ET_REL & combined ET_DYN with extra Function removed while `.kd` stays -> kills ki==0 mutant).
+    {
+        var parsed_rel = try std.json.parseFromSlice(std.json.Value, a, FIXTURE_SMOKE_ET_REL_JSON, .{});
+        defer parsed_rel.deinit();
+        try removeSymbolFromSymtab(&parsed_rel, "qs_common_smoke_sync_u32");
+        const mut_rel = try serializeJson(a, parsed_rel.value);
+        defer a.free(mut_rel);
+        try std.testing.expectError(
+            HsacoError.MissingExtraEntrySymbol,
+            hsaco.validateCppRelocatableObjectJson(a, mut_rel, "gfx1151", &SMOKE_ENTRIES),
+        );
+
+        var parsed_comb = try std.json.parseFromSlice(std.json.Value, a, FIXTURE_COMBINED_HSACO_JSON, .{});
+        defer parsed_comb.deinit();
+        try removeSymbolFromSymtab(&parsed_comb, "qs_common_smoke_sync_u32");
+        const mut_comb = try serializeJson(a, parsed_comb.value);
+        defer a.free(mut_comb);
+        try std.testing.expectError(
+            HsacoError.MissingExtraEntrySymbol,
+            hsaco.validateHsacoJson(a, mut_comb, FIXTURE_CONTRACT, true, FIXTURE_SMOKE_ET_REL_JSON, &SMOKE_ENTRIES),
+        );
+    }
+
+    // 1b. Consistent RWX PT_LOAD (`Flags.Value == 7` AND `Flags.Flags == [PF_X, PF_W, PF_R]`):
+    //     passes `readAndVerifyFlags` cleanly and hits the explicit `flags != 4/5/6` RWX refusal.
+    //     Case (i): existing RX `.text` PT_LOAD flipped to consistent RWX.
+    {
+        const rwx_text = try replaceOnceAlloc(
+            a,
+            FIXTURE_ASM_HSACO_JSON,
+            "\"Flags\":{\"Value\":5,\"Flags\":[{\"Name\":\"PF_R\",\"Value\":4},{\"Name\":\"PF_X\",\"Value\":1}]}",
+            "\"Flags\":{\"Value\":7,\"Flags\":[{\"Name\":\"PF_R\",\"Value\":4},{\"Name\":\"PF_W\",\"Value\":2},{\"Name\":\"PF_X\",\"Value\":1}]}",
+        );
+        defer a.free(rwx_text);
+        try std.testing.expectError(
+            HsacoError.InvalidProgramHeader,
+            hsaco.validateHsacoJson(a, rwx_text, FIXTURE_CONTRACT, true, null, &.{}),
+        );
+    }
+
+    //     Case (ii): extra consistent RWX PT_LOAD appended (PT_PHDR & ProgramHeaderCount updated consistently).
+    //     Without the explicit RWX check (`flags == 7` mutant), this reaches orphan-segment `UnclaimedField`
+    //     instead of `InvalidProgramHeader`, killing the `flags == 7` mutant directly.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, FIXTURE_ASM_HSACO_JSON, .{});
+        defer parsed.deinit();
+        const root = &parsed.value.array.items[0].object;
+        const eh = &root.getPtr("ElfHeader").?.object;
+        const orig_phnum = eh.get("ProgramHeaderCount").?.integer;
+        eh.getPtr("ProgramHeaderCount").?.integer = orig_phnum + 1;
+
+        const phs = &root.getPtr("ProgramHeaders").?.array;
+        // Update PT_PHDR FileSize/MemSize to (orig_phnum + 1) * 56 so PT_PHDR stays valid.
+        const ph0 = &phs.items[0].object.getPtr("ProgramHeader").?.object;
+        ph0.getPtr("FileSize").?.integer = (orig_phnum + 1) * 56;
+        ph0.getPtr("MemSize").?.integer = (orig_phnum + 1) * 56;
+
+        const extra_rwx_json =
+            \\{"ProgramHeader":{"Type":{"Name":"PT_LOAD","Value":1},"Offset":20480,"VirtualAddress":20480,"PhysicalAddress":20480,"FileSize":4096,"MemSize":4096,"Flags":{"Value":7,"Flags":[{"Name":"PF_R","Value":4},{"Name":"PF_W","Value":2},{"Name":"PF_X","Value":1}]},"Alignment":4096}}
+        ;
+        var extra_parsed = try std.json.parseFromSlice(std.json.Value, a, extra_rwx_json, .{});
+        defer extra_parsed.deinit();
+        try phs.append(extra_parsed.value);
+
+        const mut = try serializeJson(a, parsed.value);
+        defer a.free(mut);
+        try std.testing.expectError(
+            HsacoError.InvalidProgramHeader,
+            hsaco.validateHsacoJson(a, mut, FIXTURE_CONTRACT, true, null, &.{}),
+        );
+    }
+
+    // 1c. Unknown `.args` key at indent 8 (`.bogus: 1`) and unknown top-level key at indent 0 (`amdhsa.bogus: 1`):
+    //     both must fail with exact `UnclaimedField` (kills `ArgBuilder.apply` else-branch mutant).
+    {
+        const bogus_arg_key = try replaceOnceAlloc(
+            a,
+            FIXTURE_SMOKE_ET_REL_JSON,
+            "        .size:           8\\n",
+            "        .size:           8\\n        .bogus:          1\\n",
+        );
+        defer a.free(bogus_arg_key);
+        try std.testing.expectError(
+            HsacoError.UnclaimedField,
+            hsaco.validateCppRelocatableObjectJson(a, bogus_arg_key, "gfx1151", &SMOKE_ENTRIES),
+        );
+
+        const bogus_arg_comb = try replaceOnceAlloc(
+            a,
+            FIXTURE_COMBINED_HSACO_JSON,
+            "        .size:           8\\n",
+            "        .size:           8\\n        .bogus:          1\\n",
+        );
+        defer a.free(bogus_arg_comb);
+        try std.testing.expectError(
+            HsacoError.UnclaimedField,
+            hsaco.validateHsacoJson(a, bogus_arg_comb, FIXTURE_CONTRACT, true, FIXTURE_SMOKE_ET_REL_JSON, &SMOKE_ENTRIES),
+        );
+
+        const bogus_top_key = try replaceOnceAlloc(
+            a,
+            FIXTURE_SMOKE_ET_REL_JSON,
+            "amdhsa.target:",
+            "amdhsa.bogus: 1\\namdhsa.target:",
+        );
+        defer a.free(bogus_top_key);
+        try std.testing.expectError(
+            HsacoError.UnclaimedField,
+            hsaco.validateCppRelocatableObjectJson(a, bogus_top_key, "gfx1151", &SMOKE_ENTRIES),
+        );
+    }
+
+    // Nit 1: GNU hash `Shift Count` in 32..63 must return `InvalidHashTable` (never panic on u32 shift `@intCast`).
+    for ([_]u32{ 32, 33, 63, 64 }) |bad_shift| {
+        var buf: [64]u8 = undefined;
+        const rep = try std.fmt.bufPrint(&buf, "\"Shift Count\":{d}", .{bad_shift});
+        const bad_shift_json = try replaceOnceAlloc(
+            a,
+            FIXTURE_ASM_HSACO_JSON,
+            "\"Shift Count\":26",
+            rep,
+        );
+        defer a.free(bad_shift_json);
+        try std.testing.expectError(
+            HsacoError.InvalidHashTable,
+            hsaco.validateHsacoJson(a, bad_shift_json, FIXTURE_CONTRACT, true, null, &.{}),
+        );
+    }
 }

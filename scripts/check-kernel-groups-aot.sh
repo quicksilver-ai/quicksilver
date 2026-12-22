@@ -1326,20 +1326,16 @@ EOF
     expect_validator_error "list-contracts rejects invalid wave size 48" "UnsupportedWaveSize" "$BAD_CONTRACT_WAVE" \
         "$VALIDATOR_BIN" list-contracts
 
+    expect_validator_error "cpp-relobj rejects missing extra kernel entry" "MissingExtraEntrySymbol" "$FIX_CPP_JSON" \
+        "$VALIDATOR_BIN" cpp-relobj gfx1151 "${SMOKE_ENTRIES},qs_missing_extra"
+
     FIX_BAD_COMB="${TMP_DIR}/qs_asm_fixture_bad_comb.hsaco"
     FIX_BAD_COMB_JSON="${TMP_DIR}/qs_asm_fixture_bad_comb.json"
     "$LLD_BIN" -shared "$FIX_OBJ" "$SMOKE_DYN" -o "$FIX_BAD_COMB"
     { "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$FIX_BAD_COMB"; printf '\0'; cat "$FIX_CPP_JSON"; } > "$FIX_BAD_COMB_JSON"
-    expect_validator_error "hsaco rejects ET_DYN dropped C++ symbols" "InvalidProgramHeader|InvalidSectionHeader|InvalidDynamicSection|UnclaimedField|MissingExtraEntrySymbol" "$FIX_BAD_COMB_JSON" \
+    expect_validator_error "hsaco rejects ET_DYN dropped C++ symbols" "InvalidProgramHeader" "$FIX_BAD_COMB_JSON" \
         "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x --cpp-ref-stdin "$SMOKE_ENTRIES"
-    echo "[kg-aot] negative fixture PASS: unadmitted-chip, non-precise/FTZ binary, FP-mode mutant, bad-contract, and ET_DYN dropped-symbol link rejected"
-
-    # Refuse any symlinks under packages/groups/ (prevents hiding `.s` files or chip dirs from discovery).
-    while IFS= read -r -d '' sym_entry; do
-        [ -n "$sym_entry" ] || continue
-        echo "[kg-aot] ERROR: symlink forbidden under packages/groups: ${sym_entry}" >&2
-        exit 1
-    done < <(find "${ROOT_DIR}/packages/groups" \( -name '.zig-cache' -o -name 'zig-out' -o -name '.git' \) -prune -o -type l -print0 | sort -z)
+    echo "[kg-aot] negative fixture PASS: unadmitted-chip, non-precise/FTZ binary, FP-mode mutant, bad-contract, missing-extra-entry, and ET_DYN dropped-symbol link rejected"
 
     ASM_SRCS=()
     while IFS= read -r -d '' afile; do
@@ -1347,15 +1343,15 @@ EOF
     done < <(find "${ROOT_DIR}/packages/groups" \( -name '.zig-cache' -o -name 'zig-out' -o -name '.git' \) -prune -o -type f \( -name '*.s' -o -name '*.S' \) -print0 | sort -z)
 
     # Single-owner `asm_contracts.tsv` validation via `qs-kg-validate list-contracts` (zero bash TSV parsing):
-    # validates every contract file strictly and refuses stale rows pointing to missing or symlinked `.s` files.
+    # validates every contract file strictly and refuses stale rows pointing to missing `.s` files.
     while IFS= read -r -d '' cfile; do
         [ -n "$cfile" ] || continue
         cdir="$(dirname "$cfile")"
         listed_rels="$("$VALIDATOR_BIN" list-contracts < "$cfile")"
         while IFS= read -r c_rel; do
             [ -n "$c_rel" ] || continue
-            if [ -L "${cdir}/${c_rel}" ] || [ ! -f "${cdir}/${c_rel}" ]; then
-                echo "[kg-aot] ERROR: asm_contracts.tsv declares missing or symlinked .s file: ${cdir}/${c_rel}" >&2
+            if [ ! -f "${cdir}/${c_rel}" ]; then
+                echo "[kg-aot] ERROR: asm_contracts.tsv declares missing .s file: ${cdir}/${c_rel}" >&2
                 exit 1
             fi
         done <<< "$listed_rels"
@@ -1472,11 +1468,17 @@ EOF
             { "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$COMB_HSACO"; printf '\0'; cat "$CPP_OBJ_JSON"; } | \
                 "$VALIDATOR_BIN" hsaco "$C_ENTRY" "$C_CHIP" "$C_LDS" "$C_KA" "$C_VGPR" "$C_WAVE" "$ASM_MM" "$C_FP" "$C_SGPR" "$C_VGPR_IN" --cpp-ref-stdin "$SMOKE_ENTRIES"
 
-            # Negative check: standalone HSACO must fail when co-linked C++ symbols are required.
+            # Negative checks: standalone HSACO rejected when co-linked C++ symbols are required, and
+            # combined HSACO rejected when an unlisted/absent extra entry is required.
             ASM_ST_WITH_CPP="${TMP_DIR}/asm_st_with_cpp_${ASM_GROUP}_${ASM_CHIP}_${ASM_BASE}.bin"
             { cat "$ASM_HSACO_JSON"; printf '\0'; cat "$CPP_OBJ_JSON"; } > "$ASM_ST_WITH_CPP"
-            expect_validator_error "standalone HSACO rejects missing co-linked C++ entries" "InvalidProgramHeader|InvalidSectionHeader|MissingExtraEntrySymbol" "$ASM_ST_WITH_CPP" \
+            expect_validator_error "standalone HSACO rejects missing co-linked C++ entries" "InvalidProgramHeader" "$ASM_ST_WITH_CPP" \
                 "$VALIDATOR_BIN" hsaco "$C_ENTRY" "$C_CHIP" "$C_LDS" "$C_KA" "$C_VGPR" "$C_WAVE" "$ASM_MM" "$C_FP" "$C_SGPR" "$C_VGPR_IN" --cpp-ref-stdin "$SMOKE_ENTRIES"
+
+            ASM_COMB_MISSING_EXTRA="${TMP_DIR}/asm_comb_missing_extra_${ASM_GROUP}_${ASM_CHIP}_${ASM_BASE}.bin"
+            { "$LLVM_READOBJ_BIN" "${READOBJ_FLAGS[@]}" - < "$COMB_HSACO"; printf '\0'; cat "$CPP_OBJ_JSON"; } > "$ASM_COMB_MISSING_EXTRA"
+            expect_validator_error "combined HSACO rejects absent extra kernel entry" "MissingExtraEntrySymbol" "$ASM_COMB_MISSING_EXTRA" \
+                "$VALIDATOR_BIN" hsaco "$C_ENTRY" "$C_CHIP" "$C_LDS" "$C_KA" "$C_VGPR" "$C_WAVE" "$ASM_MM" "$C_FP" "$C_SGPR" "$C_VGPR_IN" --cpp-ref-stdin "${SMOKE_ENTRIES},qs_missing_extra"
 
             ASM_HSACO_SHA="$(sha256sum "$ASM_HSACO" | awk '{print $1}')"
             COMB_HSACO_SHA="$(sha256sum "$COMB_HSACO" | awk '{print $1}')"

@@ -1439,7 +1439,7 @@ fn validateHashTables(
     const gbuck_arr = try getArr(ght_obj.get("Buckets").?);
     const gval_arr = try getArr(ght_obj.get("Values").?);
 
-    if (g_nb == 0 or nmw == 0 or symoff == 0 or symoff > dsyms.len or shift >= 64) return HsacoError.InvalidHashTable;
+    if (g_nb == 0 or nmw == 0 or symoff == 0 or symoff > dsyms.len or shift >= 32) return HsacoError.InvalidHashTable;
     if (bloom_arr.len != nmw or gbuck_arr.len != g_nb or gval_arr.len != dsyms.len - symoff) {
         return HsacoError.InvalidHashTable;
     }
@@ -1599,11 +1599,12 @@ fn validateNoteSectionAndParseMetadata(
         return HsacoError.UnclaimedField;
     }
     const data_size = try getU64(note.get("Data size").?);
-    // Cross-check ELF note header (n_namesz=7, n_descsz==Data size, n_type=32) inside `.note` bytes!
+    // Cross-check ELF note header (n_namesz=7, n_descsz==Data size, n_type=32) and owner bytes "AMDGPU\0\0" inside `.note` bytes!
     const hdr_namesz = std.mem.readInt(u32, note_bytes[0..4], .little);
     const hdr_descsz = std.mem.readInt(u32, note_bytes[4..8], .little);
     const hdr_type = std.mem.readInt(u32, note_bytes[8..12], .little);
     if (hdr_namesz != 7 or hdr_descsz != data_size or hdr_type != 32) return HsacoError.MetadataMismatch;
+    if (!std.mem.eql(u8, note_bytes[12..20], "AMDGPU\x00\x00")) return HsacoError.MetadataMismatch;
     const aligned_desc = std.mem.alignForward(u64, data_size, 4);
     if (20 + aligned_desc != note_sec.size) return HsacoError.MetadataMismatch;
 
@@ -1842,16 +1843,29 @@ pub fn validateRelocatableObjectJson(
     };
 }
 
-/// Piece 1b: Validate a standalone C++ ET_REL object (`smoke_rel.o`) through the full claim table
-/// (ELF header, 32-bit `e_flags`, closed sections, closed symbols, `.rela.rodata` relocations,
-/// all 512 `.kd` bits via `validateCppCodegenKd`, and strict 3-level `NT_AMDGPU_METADATA` YAML).
-/// Returns the verified reference set used to check combined asm+C++ HSACO objects.
-pub fn validateCppRelocatableObjectJson(
+pub const CppValidatedBody = struct {
+    chip_flag: []const u8,
+    abi_version: u64,
+    kernels: []CppKernelRef,
+    hip_cuid_name: ?[]const u8,
+    meta_doc: metadata.ParsedMetadata,
+
+    pub fn deinit(self: *CppValidatedBody, allocator: std.mem.Allocator) void {
+        self.meta_doc.deinit(allocator);
+        allocator.free(self.kernels);
+        self.* = undefined;
+    }
+};
+
+/// Single-owner body for `validateCppRelocatableObjectJson`, operating on an already-parsed
+/// top-level `llvm-readobj` object map (used both by the JSON entry point and by the exhaustive
+/// zero-sampling leaf-mutation test).
+pub fn validateCppRelocatableObjectRoot(
     allocator: std.mem.Allocator,
-    raw_json: []const u8,
+    root: std.json.ObjectMap,
     chip_name: []const u8,
     expected_entries: []const []const u8,
-) HsacoError!CppReferenceReport {
+) HsacoError!CppValidatedBody {
     if (expected_entries.len == 0 or expected_entries.len > MAX_EXTRA_ENTRIES) {
         return HsacoError.MalformedContract;
     }
@@ -1863,21 +1877,20 @@ pub fn validateCppRelocatableObjectJson(
     }
 
     const chip = try claims.lookupChipSpec(chip_name);
-    var doc = try parseRootObject(allocator, raw_json);
-    errdefer doc.parsed.deinit();
+    try expectExactKeys(root, REQUIRED_TOP_LEVEL_KEYS, HsacoError.MissingReadobjSection);
 
-    const hdr = try validateHeaderAndSummary(doc.root, chip, true);
-    const secs = try parseAndValidateSections(allocator, doc.root, hdr, true, true);
+    const hdr = try validateHeaderAndSummary(root, chip, true);
+    const secs = try parseAndValidateSections(allocator, root, hdr, true, true);
     defer freeSections(allocator, secs);
-    try validateProgramHeaders(doc.root, hdr, secs, true, false);
-    try validateDynamicSection(doc.root, secs, true);
+    try validateProgramHeaders(root, hdr, secs, true, false);
+    try validateDynamicSection(root, secs, true);
 
-    const dsyms_arr = try getArr(doc.root.get("DynamicSymbols").?);
+    const dsyms_arr = try getArr(root.get("DynamicSymbols").?);
     if (dsyms_arr.len != 0) return HsacoError.InvalidEntrySymbol;
-    try validateHashTables(allocator, doc.root, secs, &.{}, true);
+    try validateHashTables(allocator, root, secs, &.{}, true);
 
     const strtab = (findSectionByName(secs, ".strtab") orelse return HsacoError.InvalidSectionHeader).data_bytes orelse return HsacoError.InvalidSectionHeader;
-    const syms = try parseSymbolTable(allocator, doc.root.get("Symbols").?, secs, strtab);
+    const syms = try parseSymbolTable(allocator, root.get("Symbols").?, secs, strtab);
     defer allocator.free(syms);
 
     var fn_syms: [MAX_EXTRA_ENTRIES]?ParsedSymbol = undefined;
@@ -1894,9 +1907,9 @@ pub fn validateCppRelocatableObjectJson(
         &hip_cuid,
     );
 
-    try validateRelocationsEtRel(doc.root, secs, syms, expected_entries);
+    try validateRelocationsEtRel(root, secs, syms, expected_entries);
 
-    var meta_doc = (try validateNoteSectionAndParseMetadata(allocator, doc.root, secs, chip, true)) orelse return HsacoError.MetadataMismatch;
+    var meta_doc = (try validateNoteSectionAndParseMetadata(allocator, root, secs, chip, true)) orelse return HsacoError.MetadataMismatch;
     errdefer meta_doc.deinit(allocator);
     if (meta_doc.kernels.len != expected_entries.len) return HsacoError.MetadataMismatch;
 
@@ -1935,19 +1948,41 @@ pub fn validateCppRelocatableObjectJson(
         .kernels = krefs,
         .hip_cuid_name = if (hip_cuid) |hc| hc.name else null,
         .meta_doc = meta_doc,
+    };
+}
+
+/// Piece 1b: Validate a standalone C++ ET_REL object (`smoke_rel.o`) through the full claim table
+/// (ELF header, 32-bit `e_flags`, closed sections, closed symbols, `.rela.rodata` relocations,
+/// all 512 `.kd` bits via `validateCppCodegenKd`, and strict 3-level `NT_AMDGPU_METADATA` YAML).
+/// Returns the verified reference set used to check combined asm+C++ HSACO objects.
+pub fn validateCppRelocatableObjectJson(
+    allocator: std.mem.Allocator,
+    raw_json: []const u8,
+    chip_name: []const u8,
+    expected_entries: []const []const u8,
+) HsacoError!CppReferenceReport {
+    var doc = try parseRootObject(allocator, raw_json);
+    errdefer doc.parsed.deinit();
+
+    const body = try validateCppRelocatableObjectRoot(allocator, doc.root, chip_name, expected_entries);
+    return .{
+        .chip_flag = body.chip_flag,
+        .abi_version = body.abi_version,
+        .kernels = body.kernels,
+        .hip_cuid_name = body.hip_cuid_name,
+        .meta_doc = body.meta_doc,
         .parsed_json = doc.parsed,
     };
 }
 
-/// Validate a linked ET_DYN HSACO code object (`llvm-readobj` JSON with `READOBJ_FLAGS`)
-/// against `contract` and (when `extra_entries.len > 0`) its validated standalone C++ ET_REL
-/// reference `cpp_ref_json_opt` (Piece 1b).
-pub fn validateHsacoJson(
+/// Single-owner body for `validateHsacoJson`, operating on an already-parsed top-level
+/// `llvm-readobj` object map and an optional pre-validated `CppReferenceReport`.
+pub fn validateHsacoRoot(
     allocator: std.mem.Allocator,
-    raw_json: []const u8,
+    root: std.json.ObjectMap,
     contract: AsmKernelContract,
     require_precise: bool,
-    cpp_ref_json_opt: ?[]const u8,
+    cpp_ref_opt: ?*const CppReferenceReport,
     extra_entries: []const []const u8,
 ) HsacoError!HsacoReport {
     if (extra_entries.len > MAX_EXTRA_ENTRIES) return HsacoError.TooManyExtraEntries;
@@ -1961,8 +1996,8 @@ pub fn validateHsacoJson(
     }
 
     const is_combined = extra_entries.len > 0;
-    if (!is_combined and cpp_ref_json_opt != null) return HsacoError.MalformedContract;
-    if (is_combined and cpp_ref_json_opt == null) return HsacoError.MissingCppReference;
+    if (!is_combined and cpp_ref_opt != null) return HsacoError.MalformedContract;
+    if (is_combined and cpp_ref_opt == null) return HsacoError.MissingCppReference;
 
     // Duplicate/overlap check on extra_entries vs primary.
     for (extra_entries, 0..) |ex, i| {
@@ -1972,32 +2007,24 @@ pub fn validateHsacoJson(
         }
     }
 
-    // Piece 1b: validate the standalone C++ ET_REL object first through the same claim table.
-    var cpp_ref_opt: ?CppReferenceReport = if (is_combined)
-        try validateCppRelocatableObjectJson(allocator, cpp_ref_json_opt.?, contract.chip, extra_entries)
-    else
-        null;
-    defer if (cpp_ref_opt) |*cr| cr.deinit(allocator);
+    try expectExactKeys(root, REQUIRED_TOP_LEVEL_KEYS, HsacoError.MissingReadobjSection);
 
-    var doc = try parseRootObject(allocator, raw_json);
-    defer doc.parsed.deinit();
-
-    const hdr = try validateHeaderAndSummary(doc.root, chip, false);
-    const secs = try parseAndValidateSections(allocator, doc.root, hdr, false, is_combined);
+    const hdr = try validateHeaderAndSummary(root, chip, false);
+    const secs = try parseAndValidateSections(allocator, root, hdr, false, is_combined);
     defer freeSections(allocator, secs);
-    try validateProgramHeaders(doc.root, hdr, secs, false, is_combined);
-    try validateDynamicSection(doc.root, secs, false);
+    try validateProgramHeaders(root, hdr, secs, false, is_combined);
+    try validateDynamicSection(root, secs, false);
 
     // ET_DYN must carry zero dynamic relocations.
-    const relocs_arr = try getArr(doc.root.get("Relocations").?);
+    const relocs_arr = try getArr(root.get("Relocations").?);
     if (relocs_arr.len != 0) return HsacoError.UnexpectedRelocation;
 
     const strtab = (findSectionByName(secs, ".strtab") orelse return HsacoError.InvalidSectionHeader).data_bytes orelse return HsacoError.InvalidSectionHeader;
     const dynstr = (findSectionByName(secs, ".dynstr") orelse return HsacoError.InvalidSectionHeader).data_bytes orelse return HsacoError.InvalidSectionHeader;
 
-    const syms = try parseSymbolTable(allocator, doc.root.get("Symbols").?, secs, strtab);
+    const syms = try parseSymbolTable(allocator, root.get("Symbols").?, secs, strtab);
     defer allocator.free(syms);
-    const dsyms = try parseSymbolTable(allocator, doc.root.get("DynamicSymbols").?, secs, dynstr);
+    const dsyms = try parseSymbolTable(allocator, root.get("DynamicSymbols").?, secs, dynstr);
     defer allocator.free(dsyms);
 
     // Build closed kernel set: primary + extras.
@@ -2022,7 +2049,7 @@ pub fn validateHsacoJson(
 
     // `.dynsym` must match `.symtab` Globals field-for-field, and SysV + GNU hash tables must match `.dynsym`.
     try validateDynsymAgreement(dsyms, syms, secs);
-    try validateHashTables(allocator, doc.root, secs, dsyms, false);
+    try validateHashTables(allocator, root, secs, dsyms, false);
 
     // Validate primary kernel's 512-bit `.kd` through `KD_CLAIMS`.
     const rodata = findSectionByName(secs, ".rodata") orelse return HsacoError.MissingRodataSection;
@@ -2046,7 +2073,7 @@ pub fn validateHsacoJson(
     });
 
     // Validate notes and strict 3-level metadata (0 notes for standalone asm; 1 note for combined).
-    var meta_opt = try validateNoteSectionAndParseMetadata(allocator, doc.root, secs, chip, is_combined);
+    var meta_opt = try validateNoteSectionAndParseMetadata(allocator, root, secs, chip, is_combined);
     defer if (meta_opt) |*m| m.deinit(allocator);
 
     // Piece 1b: verify every extra C++ kernel against its validated standalone ET_REL reference.
@@ -2112,6 +2139,35 @@ pub fn validateHsacoJson(
         .metadata_note_count = if (is_combined) 1 else 0,
         .metadata_matched_entry = false,
     };
+}
+
+/// Validate a linked ET_DYN HSACO code object (`llvm-readobj` JSON with `READOBJ_FLAGS`)
+/// against `contract` and (when `extra_entries.len > 0`) its validated standalone C++ ET_REL
+/// reference `cpp_ref_json_opt` (Piece 1b).
+pub fn validateHsacoJson(
+    allocator: std.mem.Allocator,
+    raw_json: []const u8,
+    contract: AsmKernelContract,
+    require_precise: bool,
+    cpp_ref_json_opt: ?[]const u8,
+    extra_entries: []const []const u8,
+) HsacoError!HsacoReport {
+    const is_combined = extra_entries.len > 0;
+    if (!is_combined and cpp_ref_json_opt != null) return HsacoError.MalformedContract;
+    if (is_combined and cpp_ref_json_opt == null) return HsacoError.MissingCppReference;
+
+    // Piece 1b: validate the standalone C++ ET_REL object first through the same claim table.
+    var cpp_ref_opt: ?CppReferenceReport = if (is_combined)
+        try validateCppRelocatableObjectJson(allocator, cpp_ref_json_opt.?, contract.chip, extra_entries)
+    else
+        null;
+    defer if (cpp_ref_opt) |*cr| cr.deinit(allocator);
+
+    var doc = try parseRootObject(allocator, raw_json);
+    defer doc.parsed.deinit();
+
+    const cpp_ref_ptr: ?*const CppReferenceReport = if (cpp_ref_opt) |*cr| cr else null;
+    return try validateHsacoRoot(allocator, doc.root, contract, require_precise, cpp_ref_ptr, extra_entries);
 }
 
 test {

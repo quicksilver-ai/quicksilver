@@ -460,33 +460,236 @@ pub const KD_CLAIMS: []const KdBitClaim = &.{
     .{ .name = "reserved3", .bit_offset = 480, .bit_width = 32, .rule = .zero, .err = HsacoError.ReservedKdBitsNonZero },
 };
 
+/// Scope of a documented `FREE(reason)` JSON leaf claim.
+pub const FreeLeafScope = enum {
+    any,
+    et_rel_only,
+    et_dyn_only,
+};
+
+/// Single-owner matcher for a `FREE(reason)` JSON leaf in `llvm-readobj` output.
+pub const FreeLeafMatcher = union(enum) {
+    /// Exact JSON leaf path match (e.g. `"FileSummary.File"`).
+    exact: []const u8,
+    /// `Sections[<section>].Offset`.
+    section_offset: []const u8,
+    /// `Sections[<section>].SectionData.Bytes[<idx>]` for every `<idx> >= min_index`.
+    section_bytes_from: struct {
+        section: []const u8,
+        min_index: usize = 0,
+    },
+    /// `Sections[.rodata].Section.SectionData.Bytes[<idx>]` where `<idx> % 64 == byte_in_kd`.
+    rodata_kd_byte: usize,
+};
+
 /// Documented `FREE(reason)` JSON leaf categories that cannot alter kernel or loader behavior.
-/// Used by the exhaustive JSON leaf-mutation test to assert that every non-FREE leaf fails.
+/// Single owner: the exhaustive JSON leaf-mutation test queries `matchFreeLeafClaim` directly
+/// with zero duplicate predicate logic.
 pub const FreeLeafClaim = struct {
     pattern: []const u8,
+    scope: FreeLeafScope = .any,
+    matcher: FreeLeafMatcher,
     reason: []const u8,
+
+    pub fn matches(self: FreeLeafClaim, path: []const u8, is_relobj: bool) bool {
+        switch (self.scope) {
+            .any => {},
+            .et_rel_only => if (!is_relobj) return false,
+            .et_dyn_only => if (is_relobj) return false,
+        }
+        switch (self.matcher) {
+            .exact => |p| return std.mem.eql(u8, path, p),
+            .section_offset => |sec| {
+                if (!std.mem.startsWith(u8, path, "Sections[")) return false;
+                if (!std.mem.endsWith(u8, path, "].Section.Offset")) return false;
+                const mid = path["Sections[".len .. path.len - "].Section.Offset".len];
+                return std.mem.eql(u8, mid, sec);
+            },
+            .section_bytes_from => |sb| {
+                if (!std.mem.startsWith(u8, path, "Sections[")) return false;
+                const rest = path["Sections[".len..];
+                if (!std.mem.startsWith(u8, rest, sb.section)) return false;
+                const after_sec = rest[sb.section.len..];
+                const prefix = "].Section.SectionData.Bytes[";
+                if (!std.mem.startsWith(u8, after_sec, prefix)) return false;
+                if (!std.mem.endsWith(u8, after_sec, "]")) return false;
+                const idx_str = after_sec[prefix.len .. after_sec.len - 1];
+                const idx = std.fmt.parseInt(usize, idx_str, 10) catch return false;
+                return idx >= sb.min_index;
+            },
+            .rodata_kd_byte => |byte_in_kd| {
+                const prefix = "Sections[.rodata].Section.SectionData.Bytes[";
+                if (!std.mem.startsWith(u8, path, prefix)) return false;
+                if (!std.mem.endsWith(u8, path, "]")) return false;
+                const idx_str = path[prefix.len .. path.len - 1];
+                const idx = std.fmt.parseInt(usize, idx_str, 10) catch return false;
+                return (idx % KERNEL_DESCRIPTOR_BYTES) == byte_in_kd;
+            },
+        }
+    }
 };
 
 pub const FREE_LEAF_CLAIMS: []const FreeLeafClaim = &.{
-    .{ .pattern = "FileSummary.File", .reason = "input filename / <stdin>; no contract or loader meaning" },
-    .{ .pattern = "ElfHeader.SectionHeaderOffset", .reason = "section header table file offset; loader maps via program headers only" },
-    .{ .pattern = "Sections[.text].SectionData.Bytes", .reason = "kernel ISA code bytes; no contract digest, verified by hardware parity" },
-    .{ .pattern = "Sections[.comment].SectionData.Bytes", .reason = "non-ALLOC toolchain identification bytes" },
-    .{ .pattern = "Sections[.AMDGPU.csdata].SectionData.Bytes", .reason = "non-ALLOC empty csdata section" },
-    .{ .pattern = "Sections[.note.GNU-stack].SectionData.Bytes", .reason = "ET_REL non-ALLOC empty stack-note section" },
-    .{ .pattern = "Sections[.llvm_addrsig].SectionData.Bytes", .reason = "ET_REL SHF_EXCLUDE address-significance metadata" },
-    .{ .pattern = "Sections[.symtab].SectionData.Bytes", .reason = "raw table bytes already decoded into claimed Symbols[]" },
-    .{ .pattern = "Sections[.dynsym].SectionData.Bytes", .reason = "raw table bytes already decoded into claimed DynamicSymbols[]" },
-    .{ .pattern = "Sections[.hash].SectionData.Bytes", .reason = "raw table bytes already decoded into claimed HashTable" },
-    .{ .pattern = "Sections[.gnu.hash].SectionData.Bytes", .reason = "raw table bytes already decoded into claimed GnuHashTable" },
-    .{ .pattern = "Sections[.dynamic].SectionData.Bytes", .reason = "raw table bytes already decoded into claimed DynamicSection[]" },
-    .{ .pattern = "Sections[.rela.rodata].SectionData.Bytes", .reason = "ET_REL raw reloc bytes already decoded into claimed Relocations[]" },
-    .{ .pattern = "Sections[.note].SectionData.Bytes[12..]", .reason = "raw note payload bytes already decoded into claimed NoteSections (header bytes 0..12 are checked)" },
-    .{ .pattern = "Sections[.strtab|.shstrtab|.dynstr].SectionData.Bytes[unreferenced]", .reason = "string-table bytes not referenced by any claimed section or symbol name" },
-    .{ .pattern = "Sections[.comment|.symtab|.strtab|.shstrtab|.AMDGPU.csdata|.note.GNU-stack|.llvm_addrsig|.rela.rodata].Offset", .reason = "file offset of non-ALLOC section not mapped by PT_LOAD" },
-    .{ .pattern = "Sections[.comment|.strtab|.shstrtab|.dynstr|.llvm_addrsig].Size", .reason = "exact size checked against SectionData.Bytes.len; non-ALLOC/strtab byte length carries no behavioral contract beyond referenced strings" },
-    .{ .pattern = "Symbols[local_abs].Value", .reason = "local assembler .set constant in .symtab (not in .dynsym, not loaded)" },
+    .{
+        .pattern = "FileSummary.File",
+        .matcher = .{ .exact = "FileSummary.File" },
+        .reason = "input filename / <stdin>; no contract or loader meaning",
+    },
+    .{
+        .pattern = "ElfHeader.SectionHeaderOffset",
+        .matcher = .{ .exact = "ElfHeader.SectionHeaderOffset" },
+        .reason = "section header table file offset; loader maps via program headers only",
+    },
+    // Raw SectionData.Bytes for code / non-ALLOC metadata / tables decoded into structured top-level JSON.
+    // Note: `.rodata`, `.shstrtab`, `.strtab`, `.dynstr`, and `.note[0..20]` are NEVER free.
+    .{
+        .pattern = "Sections[.text].Section.SectionData.Bytes[*]",
+        .matcher = .{ .section_bytes_from = .{ .section = ".text" } },
+        .reason = "kernel ISA code bytes; no contract digest, verified by hardware parity",
+    },
+    .{
+        .pattern = "Sections[.comment].Section.SectionData.Bytes[*]",
+        .matcher = .{ .section_bytes_from = .{ .section = ".comment" } },
+        .reason = "non-ALLOC toolchain identification bytes",
+    },
+    .{
+        .pattern = "Sections[.AMDGPU.csdata].Section.SectionData.Bytes[*]",
+        .matcher = .{ .section_bytes_from = .{ .section = ".AMDGPU.csdata" } },
+        .reason = "non-ALLOC empty csdata section",
+    },
+    .{
+        .pattern = "Sections[.note.GNU-stack].Section.SectionData.Bytes[*]",
+        .scope = .et_rel_only,
+        .matcher = .{ .section_bytes_from = .{ .section = ".note.GNU-stack" } },
+        .reason = "ET_REL non-ALLOC empty stack-note section",
+    },
+    .{
+        .pattern = "Sections[.llvm_addrsig].Section.SectionData.Bytes[*]",
+        .scope = .et_rel_only,
+        .matcher = .{ .section_bytes_from = .{ .section = ".llvm_addrsig" } },
+        .reason = "ET_REL SHF_EXCLUDE address-significance metadata",
+    },
+    .{
+        .pattern = "Sections[.symtab].Section.SectionData.Bytes[*]",
+        .matcher = .{ .section_bytes_from = .{ .section = ".symtab" } },
+        .reason = "raw table bytes already decoded into claimed Symbols[]",
+    },
+    .{
+        .pattern = "Sections[.dynsym].Section.SectionData.Bytes[*]",
+        .scope = .et_dyn_only,
+        .matcher = .{ .section_bytes_from = .{ .section = ".dynsym" } },
+        .reason = "raw table bytes already decoded into claimed DynamicSymbols[]",
+    },
+    .{
+        .pattern = "Sections[.hash].Section.SectionData.Bytes[*]",
+        .scope = .et_dyn_only,
+        .matcher = .{ .section_bytes_from = .{ .section = ".hash" } },
+        .reason = "raw table bytes already decoded into claimed HashTable",
+    },
+    .{
+        .pattern = "Sections[.gnu.hash].Section.SectionData.Bytes[*]",
+        .scope = .et_dyn_only,
+        .matcher = .{ .section_bytes_from = .{ .section = ".gnu.hash" } },
+        .reason = "raw table bytes already decoded into claimed GnuHashTable",
+    },
+    .{
+        .pattern = "Sections[.dynamic].Section.SectionData.Bytes[*]",
+        .scope = .et_dyn_only,
+        .matcher = .{ .section_bytes_from = .{ .section = ".dynamic" } },
+        .reason = "raw table bytes already decoded into claimed DynamicSection[]",
+    },
+    .{
+        .pattern = "Sections[.rela.rodata].Section.SectionData.Bytes[*]",
+        .scope = .et_rel_only,
+        .matcher = .{ .section_bytes_from = .{ .section = ".rela.rodata" } },
+        .reason = "ET_REL raw reloc bytes already decoded into claimed Relocations[]",
+    },
+    .{
+        .pattern = "Sections[.note].Section.SectionData.Bytes[20..]",
+        .matcher = .{ .section_bytes_from = .{ .section = ".note", .min_index = 20 } },
+        .reason = "raw msgpack payload bytes already decoded into claimed NoteSections (header 0..12 and owner 12..20 are checked)",
+    },
+    // Non-ALLOC section file offsets (not mapped by PT_LOAD).
+    .{
+        .pattern = "Sections[.comment].Section.Offset",
+        .matcher = .{ .section_offset = ".comment" },
+        .reason = "file offset of non-ALLOC section not mapped by PT_LOAD",
+    },
+    .{
+        .pattern = "Sections[.symtab].Section.Offset",
+        .matcher = .{ .section_offset = ".symtab" },
+        .reason = "file offset of non-ALLOC section not mapped by PT_LOAD",
+    },
+    .{
+        .pattern = "Sections[.strtab].Section.Offset",
+        .matcher = .{ .section_offset = ".strtab" },
+        .reason = "file offset of non-ALLOC section not mapped by PT_LOAD",
+    },
+    .{
+        .pattern = "Sections[.shstrtab].Section.Offset",
+        .matcher = .{ .section_offset = ".shstrtab" },
+        .reason = "file offset of non-ALLOC section not mapped by PT_LOAD",
+    },
+    .{
+        .pattern = "Sections[.AMDGPU.csdata].Section.Offset",
+        .matcher = .{ .section_offset = ".AMDGPU.csdata" },
+        .reason = "file offset of non-ALLOC section not mapped by PT_LOAD",
+    },
+    .{
+        .pattern = "Sections[.note.GNU-stack].Section.Offset",
+        .scope = .et_rel_only,
+        .matcher = .{ .section_offset = ".note.GNU-stack" },
+        .reason = "file offset of ET_REL non-ALLOC section",
+    },
+    .{
+        .pattern = "Sections[.llvm_addrsig].Section.Offset",
+        .scope = .et_rel_only,
+        .matcher = .{ .section_offset = ".llvm_addrsig" },
+        .reason = "file offset of ET_REL SHF_EXCLUDE section",
+    },
+    .{
+        .pattern = "Sections[.rela.rodata].Section.Offset",
+        .scope = .et_rel_only,
+        .matcher = .{ .section_offset = ".rela.rodata" },
+        .reason = "file offset of ET_REL relocation section",
+    },
+    // ET_REL-only ALLOC section file offsets (no PT_LOAD in ET_REL; checked against PT_LOAD in ET_DYN).
+    .{
+        .pattern = "Sections[.text].Section.Offset",
+        .scope = .et_rel_only,
+        .matcher = .{ .section_offset = ".text" },
+        .reason = "ET_REL-only file offset (no PT_LOAD; ET_DYN checks exact PT_LOAD mapping)",
+    },
+    .{
+        .pattern = "Sections[.rodata].Section.Offset",
+        .scope = .et_rel_only,
+        .matcher = .{ .section_offset = ".rodata" },
+        .reason = "ET_REL-only file offset (no PT_LOAD; ET_DYN checks exact PT_LOAD mapping)",
+    },
+    .{
+        .pattern = "Sections[.bss].Section.Offset",
+        .scope = .et_rel_only,
+        .matcher = .{ .section_offset = ".bss" },
+        .reason = "ET_REL-only file offset (no PT_LOAD; ET_DYN checks exact PT_LOAD mapping)",
+    },
+    // Piece 1b: ET_REL-only C++ codegen compiler-chosen rsrc2[8..15] byte (`wg_id_y/z`, `wg_info`, `workitem-id as emitted`).
+    // Bits 13..15==0 and workitem_id!=3 are still checked in ET_REL; all 64 `.kd` bytes are locked bit-for-bit in combined ET_DYN.
+    .{
+        .pattern = "Sections[.rodata].Section.SectionData.Bytes[64*k+53]",
+        .scope = .et_rel_only,
+        .matcher = .{ .rodata_kd_byte = 53 },
+        .reason = "Piece 1b ET_REL-only C++ codegen rsrc2[8..15] (compiler-chosen wg_id_y/z, wg_info, workitem-id as emitted; locked bit-for-bit in combined ET_DYN)",
+    },
 };
+
+/// Single-owner lookup into `FREE_LEAF_CLAIMS`. Returns the matching claim row if `path`
+/// is documented FREE for `is_relobj`, or `null` if the leaf MUST fail validation when mutated.
+pub fn matchFreeLeafClaim(path: []const u8, is_relobj: bool) ?*const FreeLeafClaim {
+    for (FREE_LEAF_CLAIMS) |*claim| {
+        if (claim.matches(path, is_relobj)) return claim;
+    }
+    return null;
+}
 
 comptime {
     // Completeness proof for EFLAGS_CLAIMS: exact [0..32) partition, zero gaps, zero overlaps.
