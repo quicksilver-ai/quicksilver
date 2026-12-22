@@ -1692,19 +1692,24 @@ else
   fail "QSA1 qpk-source-archive.sh --check-workflow passes on repo release-qpk.yml via qsyaml" "$qsa_out"
 fi
 
+qsa_pkgs=()
+while IFS= read -r pkg_name; do
+  [ -n "$pkg_name" ] && qsa_pkgs+=("$pkg_name")
+done < <("$QSA_SCRIPT" --print-packages)
+if [ "${#qsa_pkgs[@]}" -lt 2 ]; then
+  fail "QSA1b qpk-source-archive.sh --print-packages returned too few packages" "${#qsa_pkgs[@]}"
+else
+  pass "QSA1b qpk-source-archive.sh --print-packages returned ${#qsa_pkgs[@]} packages"
+fi
+
 qsa_unquoted="$TMP/qsa-unquoted-on.yml"
-cat > "$qsa_unquoted" <<'YAML'
-name: Release Quickpack
-on:
-  push:
-    paths:
-      - 'packages/quickpack/**'
-      - 'packages/quickdevice/**'
-      - 'packages/qsyaml/**'
-      - 'packages/fsopen/**'
-      - 'packages/qsenv/**'
-      - 'packages/quickterm/**'
-YAML
+{
+  printf 'name: Release Quickpack\non:\n  push:\n    paths:\n'
+  for pkg_name in "${qsa_pkgs[@]}"; do
+    printf "      - 'packages/%s/**'\n" "$pkg_name"
+  done
+  printf "      - 'scripts/qpk-paths.tsv'\n"
+} > "$qsa_unquoted"
 if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_unquoted" 2>&1)"; then
   fail "QSA2 qpk-source-archive.sh refuses unquoted on: via qsyaml-to-json" "unexpected exit 0"
 elif grep -Fq "qsyaml-to-json: InvalidYaml" <<<"$qsa_out"; then
@@ -1713,32 +1718,49 @@ else
   fail "QSA2 qpk-source-archive.sh refuses unquoted on: via qsyaml-to-json" "$qsa_out"
 fi
 
+qsa_drop="${qsa_pkgs[0]}"
 qsa_missing="$TMP/qsa-missing-pkg.yml"
-cat > "$qsa_missing" <<'YAML'
-name: Release Quickpack
-"on":
-  push:
-    paths:
-      - 'packages/quickpack/**'
-      - 'packages/quickdevice/**'
-      - 'packages/fsopen/**'
-      - 'packages/qsenv/**'
-      - 'packages/quickterm/**'
-YAML
+{
+  printf 'name: Release Quickpack\n"on":\n  push:\n    paths:\n'
+  for pkg_name in "${qsa_pkgs[@]:1}"; do
+    printf "      - 'packages/%s/**'\n" "$pkg_name"
+  done
+  printf "      - 'scripts/qpk-paths.tsv'\n"
+} > "$qsa_missing"
 if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_missing" 2>&1)"; then
   fail "QSA3 qpk-source-archive.sh catches missing package path via qsyaml-to-json" "unexpected exit 0"
-elif grep -Fq "missing 'packages/qsyaml/**'" <<<"$qsa_out"; then
+elif grep -Fq "missing 'packages/${qsa_drop}/**'" <<<"$qsa_out"; then
   pass "QSA3 qpk-source-archive.sh catches missing package path via qsyaml-to-json"
 else
   fail "QSA3 qpk-source-archive.sh catches missing package path via qsyaml-to-json" "$qsa_out"
 fi
 
+qsa_missing_tsv="$TMP/qsa-missing-tsv.yml"
+{
+  printf 'name: Release Quickpack\n"on":\n  push:\n    paths:\n'
+  for pkg_name in "${qsa_pkgs[@]}"; do
+    printf "      - 'packages/%s/**'\n" "$pkg_name"
+  done
+} > "$qsa_missing_tsv"
+if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_missing_tsv" 2>&1)"; then
+  fail "QSA3b qpk-source-archive.sh catches missing scripts/qpk-paths.tsv" "unexpected exit 0"
+elif grep -Fq "missing 'scripts/qpk-paths.tsv'" <<<"$qsa_out"; then
+  pass "QSA3b qpk-source-archive.sh catches missing scripts/qpk-paths.tsv"
+else
+  fail "QSA3b qpk-source-archive.sh catches missing scripts/qpk-paths.tsv" "$qsa_out"
+fi
+
+qsa_flow_items=""
+for pkg_name in "${qsa_pkgs[@]}"; do
+  qsa_flow_items="${qsa_flow_items}'packages/${pkg_name}/**', "
+done
+qsa_flow_items="${qsa_flow_items}'scripts/qpk-paths.tsv'"
 qsa_flow="$TMP/qsa-flow-paths.yml"
-cat > "$qsa_flow" <<'YAML'
+cat > "$qsa_flow" <<YAML
 name: Release Quickpack
 "on":
   push:
-    paths: ['packages/quickpack/**', 'packages/quickdevice/**', 'packages/qsyaml/**', 'packages/fsopen/**', 'packages/qsenv/**', 'packages/quickterm/**']
+    paths: [${qsa_flow_items}]
 YAML
 if qsa_out="$("$QSA_SCRIPT" --check-workflow "$qsa_flow" 2>&1)"; then
   pass "QSA4 qpk-source-archive.sh parses flow-sequence on.push.paths via qsyaml-to-json"

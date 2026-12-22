@@ -322,6 +322,18 @@ test "quickpack.manifest: shorthand specs (Metal and rejected AMD shortcuts) and
     for (d_metal_def.files.items) |f| {
         try std.testing.expect(!std.mem.eql(u8, f, "packages/quickpack"));
     }
+    // #1114: validateQpkPathsSection enforces single-owner TSV invariants.
+    try std.testing.expectEqual(@as(usize, 2), try manifest.validateQpkPathsSection(
+        "# comment\nmetal_files\tbuild.zig\nmetal_files\tsrc\nqpk_archive\tbuild.zig\n",
+        "metal_files",
+    ));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files build.zig\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files\tsrc\nmetal_files\tbuild.zig\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files\tsrc\nmetal_files\tsrc\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files\tpackages/groups\nmetal_files\tpackages/groups/common\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files\tpackages/quickpack\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("metal_files\t../escape\n", "metal_files"));
+    try std.testing.expectError(error.InvalidQpkPaths, manifest.validateQpkPathsSection("# empty\n", "metal_files"));
     // Release input policy still refuses default-filled shorthand refs (`ref_from_default == true`).
     try std.testing.expect(fetcher.releaseInputError(std.testing.allocator, &d_metal_def) != null);
 

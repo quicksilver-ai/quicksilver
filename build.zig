@@ -4153,6 +4153,7 @@ pub fn build(b: *std.Build) void {
     });
 
     var quickmetal_install_step: ?*std.Build.Step = null;
+    var quickmetal_step_name: ?[]const u8 = null;
     var quickmetal_lib: ?*std.Build.Step.Compile = null;
     var quickcuda_lib: ?*std.Build.Step.Compile = null;
     var quickhip_lib: ?*std.Build.Step.Compile = null;
@@ -4175,6 +4176,7 @@ pub fn build(b: *std.Build) void {
         backends_step.dependOn(&binstall.step);
         if (spec.kind == .metal) {
             quickmetal_install_step = &binstall.step;
+            quickmetal_step_name = spec.lib_name;
             quickmetal_lib = blib;
         } else if (spec.kind == .cuda) {
             quickcuda_lib = blib;
@@ -4314,6 +4316,12 @@ pub fn build(b: *std.Build) void {
         }, zc_handles.exe);
         zc_step.dependOn(graph_audit);
         test_step.dependOn(graph_audit);
+
+        if (quickmetal_step_name) |metal_step| {
+            build_graph_audit.addQpkPathsSteps(b, .{
+                .metal_step_name = metal_step,
+            });
+        }
     }
 }
 

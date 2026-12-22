@@ -12,6 +12,7 @@ name: Release Quickpack
       - 'packages/fsopen/**'
       - 'packages/qsenv/**'
       - 'packages/quickterm/**'
+      - 'scripts/qpk-paths.tsv'
       - 'scripts/*qpk*'
       - 'scripts/test-adapters.sh'
       - 'adapters/**'
