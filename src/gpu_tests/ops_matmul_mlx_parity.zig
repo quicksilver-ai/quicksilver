@@ -118,12 +118,12 @@ const tail_gemv_bm1_bn1_tm1 = [_]u16{ 0xc180, 0xc1a0, 0x4080 };
 const sha_gemv_bm1_bn1_tm4 = "58169495c90a939b8c8cba72f63cdf4ac0824237d98c6182b7579cb283f7582c";
 const head_gemv_bm1_bn1_tm4 = [_]u16{ 0xc180, 0xc1c0, 0x4080, 0xc1a0, 0x41e0, 0x4140, 0x4100, 0xc100 };
 const tail_gemv_bm1_bn1_tm4 = [_]u16{ 0x41e0, 0x4140, 0x4100, 0xc100, 0xc1e0, 0x0000, 0xc080, 0xc080 };
-const sha_gemv_bm1_bn8_tm1 = "0a3e03aacdd636acca1ab61b3cd17aba6fa084257d0a2e8a84ceefa092002a4f";
-const head_gemv_bm1_bn8_tm1 = [_]u16{ 0xc2a0, 0xc0f9, 0xc0b3 };
-const tail_gemv_bm1_bn8_tm1 = [_]u16{ 0xc2a0, 0xc0f9, 0xc0b3 };
-const sha_gemv_bm1_bn8_tm4 = "fd1b5f6ffe19e58da66b7b9244414c6e3eab51a4f7527c5004e258f22b5fb6e9";
-const head_gemv_bm1_bn8_tm4 = [_]u16{ 0xc2aa, 0xc123, 0xc14e, 0x426b, 0x409d, 0x41f6, 0x4241, 0x41b8 };
-const tail_gemv_bm1_bn8_tm4 = [_]u16{ 0x409d, 0x41f6, 0x4241, 0x41b8, 0xc280, 0x422b, 0xc2d1, 0xbff4 };
+const sha_gemv_bm1_bn8_tm1 = "dcc3d1ef596c44025a075e8decd189e07f7e0a4014681fb17b9c6fd532de533d";
+const head_gemv_bm1_bn8_tm1 = [_]u16{ 0xc3ab, 0xc206, 0xc355 };
+const tail_gemv_bm1_bn8_tm1 = [_]u16{ 0xc3ab, 0xc206, 0xc355 };
+const sha_gemv_bm1_bn8_tm4 = "ab08ef934ea80ebf6cd899e038cdd8c40571940e7155d03552c4936427a84845";
+const head_gemv_bm1_bn8_tm4 = [_]u16{ 0xc3a6, 0xc1bc, 0xc35c, 0xc22f, 0xc30c, 0x43f4, 0x4231, 0x430b };
+const tail_gemv_bm1_bn8_tm4 = [_]u16{ 0xc2ca, 0xc1be, 0xc2d7, 0xc1be, 0x435b, 0x4329, 0xc348, 0x42fa };
 const sha_gemv_bm8_bn1_tm4 = "010e44d214794f5178efecb7aed169e2a921fcb81d621d7dbcda995fc5deeaf5";
 const head_gemv_bm8_bn1_tm4 = [_]u16{ 0xc280, 0xc080, 0x4288, 0xc080, 0x4100, 0xc1a0, 0xc1e0, 0x41c0 };
 const tail_gemv_bm8_bn1_tm4 = [_]u16{ 0xc180, 0x41c0, 0x0000, 0xc240, 0x4080, 0xc2c0, 0x4080, 0x4180 };
@@ -239,6 +239,7 @@ fn runGemvNoTransCase(
     const mat = try case.input("mat", .bfloat16, &.{ d.N, d.K }, .{
         .layout = .default_inner_unit,
         .set = .{ .literal_u16 = mat_h },
+        .stride_align = 4,
     });
     const vec = try case.input("vec", .bfloat16, &.{d.K}, .{
         .layout = .default_inner_unit,
@@ -300,6 +301,7 @@ fn runGemvTransCase(
     const mat = try case.input("mat", .bfloat16, &.{ d.K, d.N }, .{
         .layout = .default_inner_unit,
         .set = .{ .literal_u16 = mat_h },
+        .stride_align = 4,
     });
     const vec = try case.input("vec", .bfloat16, &.{d.K}, .{
         .layout = .default_inner_unit,
@@ -391,11 +393,11 @@ test "gpu: #667 qs_ops_matmul_mlx15 gemv_bm1_bn1_tm4 bit-exact vs Stock MLX 0.33
 }
 
 test "gpu: #667 qs_ops_matmul_mlx15 gemv_bm1_bn8_tm1 bit-exact vs Stock MLX 0.33.0" {
-    try runGemvNoTransCase(0x0667_1302, 3, 260, 0xA203, 0xB203, sha_gemv_bm1_bn8_tm1, &head_gemv_bm1_bn8_tm1, &tail_gemv_bm1_bn8_tm1);
+    try runGemvNoTransCase(0x0667_1302, 3, 1040, 0xA203, 0xB203, sha_gemv_bm1_bn8_tm1, &head_gemv_bm1_bn8_tm1, &tail_gemv_bm1_bn8_tm1);
 }
 
 test "gpu: #667 qs_ops_matmul_mlx15 gemv_bm1_bn8_tm4 bit-exact vs Stock MLX 0.33.0" {
-    try runGemvNoTransCase(0x0667_1303, 12, 260, 0xA204, 0xB204, sha_gemv_bm1_bn8_tm4, &head_gemv_bm1_bn8_tm4, &tail_gemv_bm1_bn8_tm4);
+    try runGemvNoTransCase(0x0667_1303, 40, 1040, 0xA204, 0xB204, sha_gemv_bm1_bn8_tm4, &head_gemv_bm1_bn8_tm4, &tail_gemv_bm1_bn8_tm4);
 }
 
 test "gpu: #667 qs_ops_matmul_mlx15 gemv_bm8_bn1_tm4 bit-exact vs Stock MLX 0.33.0" {
