@@ -164,14 +164,11 @@ pub const Device = struct {
         return &f.ledger;
     }
 
-    /// Infallible hot-path `MathOrder` reader combining `types.setMathOrder` override with `self.env`.
-    pub inline fn mathOrder(self: Device) types.MathOrder {
+    /// The process default `MathOrder` (`types.setMathOrder` override, else `self.env`). Only the
+    /// native entry points read it (`llm.Step.begin`); ops take the order as a parameter, and the
+    /// `mlx_*` ABI always passes `.mlx`.
+    pub inline fn defaultOrder(self: Device) types.MathOrder {
         return types.resolveMathOrder(self.env.math_order);
-    }
-
-    /// Infallible hot-path convenience predicate: true when `self.mathOrder() == .mlx`.
-    pub inline fn isMlxMathOrder(self: Device) bool {
-        return self.mathOrder() == .mlx;
     }
 
     pub fn deinit(self: *Device) void {
@@ -182,14 +179,6 @@ pub const Device = struct {
         if (out.len == 0) return "";
         if (self.vt.deviceArchName) |f| return f(self.raw, out);
         return "";
-    }
-
-    pub fn supportsBufferPurge(self: Device) bool {
-        return self.vt.bufferPurge != null;
-    }
-
-    pub fn purgeBuffer(self: Device, buf_raw: *anyopaque) void {
-        if (self.vt.bufferPurge) |f| f(buf_raw);
     }
 
     pub fn createStream(self: Device) Error!Stream {

@@ -112,7 +112,7 @@ pub const HW_TRIG_ALLOWLIST = [_]HwTrigAllowlistEntry{
     .{
         .rel_path = "packages/groups/ops/kernels/qs_ops_sdpa.qk.hpp",
         .sincos_calls = 0,
-        .exp2_calls = 8,
+        .exp2_calls = 2,
         .reason = "attention softmax exp2 only",
     },
     .{
@@ -2415,7 +2415,7 @@ pub fn checkTree(
         }
         const primary_ok = mu.modes.len >= 1 and std.mem.eql(u8, mu.modes[0], expected_mode.name());
         // After the declared mode: an optional 'fast', then an optional 'mlx_stock' (the mlx_*
-        // binding's Stock MLX mode, #562 D1 / #919; metal_units ties it to mlx_reachable).
+        // binding's Stock MLX mode, #562 D1 / #919).
         var next: usize = 1;
         if (next < mu.modes.len and std.mem.eql(u8, mu.modes[next], "fast")) next += 1;
         if (next < mu.modes.len and std.mem.eql(u8, mu.modes[next], "mlx_stock")) next += 1;
@@ -3649,10 +3649,7 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(
-            a,
-            tmp.dir.handle,
-            "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", bad_src);
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp", bad_src);
         try std.testing.expectError(
             error.ForbiddenHardwareTrigCall,
             runFixtureCheck(a, tmp.dir.handle, &FIXTURE_GROUPS, &FIXTURE_METAL_UNITS, FIXTURE_ALLOWLIST),
@@ -3664,10 +3661,7 @@ test "kernel-groups-check: R5 rejects direct hardware sin/cos/exp2 in Quicksilve
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try seedValidFixtureTree(a, tmp.dir.handle);
-        try writeTmpFile(
-            a,
-            tmp.dir.handle,
-            "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp",
+        try writeTmpFile(a, tmp.dir.handle, "repo/packages/groups/llm/kernels/qs_llm_core.qk.hpp",
             \\// comment mentioning metal::sin(x), metal::sincos(x, c), exp2(x)
             \\/* block comment metal::cospi(x) */
             \\#define TEMP_TRIG metal::sin

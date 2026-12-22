@@ -3,7 +3,7 @@
 //!
 //! Zero MLX dependency. High-level backend-agnostic API (`Context`, `Device`, `Stream`, `Buffer`,
 //! `Arena`, `Tensor`, `Event`, `Encoder`, `ReplayGraph`, `CustomKernel`, `ops`) backed by a
-//! pluggable Hardware Abstraction Layer (`backend/backend.zig`, `QS_BACKEND_ABI_VERSION = 4`):
+//! pluggable Hardware Abstraction Layer (`backend/backend.zig`, `QS_BACKEND_ABI_VERSION = 6`):
 //!   - `metal` (`quickmetal`): Apple Metal 3.2 / 4.x (NAX MPP) on macOS / Apple Silicon — live backend (built-in and plugin)
 //!   - `cuda` (`quickcuda`): NVIDIA CUDA Driver + NVRTC on 64-bit Linux/WSL — live backend (built-in and plugin)
 //!   - `rdna4_hsa` (`quickrdna4`): Direct AMD RDNA 4 (GFX12) over `/dev/kfd` HSA AQL + HSACO — portable VTable contract stub
@@ -93,9 +93,8 @@ pub const Error = types.Error;
 pub const DType = types.DType;
 pub const MathMode = types.MathMode;
 pub const MathOrder = types.MathOrder;
-pub const getMathOrder = types.getMathOrder;
+pub const defaultOrder = types.defaultOrder;
 pub const setMathOrder = types.setMathOrder;
-pub const isMlxMathOrder = types.isMlxMathOrder;
 pub const Tensor = types.Tensor;
 pub const DeviceFacts = device_facts.DeviceFacts;
 pub const MemoryLedger = device_facts.MemoryLedger;
@@ -130,6 +129,17 @@ pub const lastEnvError = config.lastEnvError;
 pub const f32ToBf16 = types.f32ToBf16;
 pub const bf16ToF32 = types.bf16ToF32;
 
+var g_next_queue_id: std.atomic.Value(u64) = .init(1);
+
+fn nextQueueId() Error!u64 {
+    while (true) {
+        const cur = g_next_queue_id.load(.monotonic);
+        if (cur == 0) return Error.QueueCreateFailed;
+        const next: u64 = if (cur == std.math.maxInt(u64)) 0 else cur + 1;
+        if (g_next_queue_id.cmpxchgWeak(cur, next, .monotonic, .monotonic) == null) return cur;
+    }
+}
+
 /// Convenience runtime context bundling `Device`, `Stream` (`Queue`), `PipelineCache`,
 /// `WrapCache`, and the per-context `HoldContext` (teardown handler drain & reuse gate).
 pub const Context = struct {
@@ -139,6 +149,7 @@ pub const Context = struct {
     pipelines: PipelineCache,
     wraps: WrapCache,
     hold_ctx: *HoldContext,
+    queue_id: u64 = 0,
     deinited: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Error!Context {
@@ -189,6 +200,7 @@ pub const Context = struct {
         stream: Stream,
     ) Error!Context {
         if (dev.vt != stream.vt) return Error.UnsupportedOperation;
+        const qid = try nextQueueId();
         const hold_ctx = try HoldContext.createForQueue(
             stream.raw,
             stream.vt.residencyAdd,
@@ -203,6 +215,7 @@ pub const Context = struct {
             .pipelines = PipelineCache.init(allocator),
             .wraps = WrapCache.initWithVTableAndHoldContext(allocator, dev.vt, hold_ctx),
             .hold_ctx = hold_ctx,
+            .queue_id = qid,
         };
     }
 
@@ -224,6 +237,11 @@ pub const Context = struct {
 
     pub fn holdContext(self: *const Context) *HoldContext {
         return self.hold_ctx;
+    }
+
+    /// Process-unique monotonic queue identifier for single-queue KV ledger binding (`#225`).
+    pub fn queueId(self: *const Context) u64 {
+        return self.queue_id;
     }
 
     pub fn waitForInflightHandlers(self: *const Context) void {

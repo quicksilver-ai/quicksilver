@@ -235,12 +235,15 @@ const MathModeMask = struct {
     precise: bool = false,
     mlx_safe: bool = false,
 
-    fn fromMode(mode: c.MathMode) MathModeMask {
+    fn fromMode(mode: c.MathMode, unit_name: []const u8) error{UnsupportedFusionMathMode}!MathModeMask {
         return switch (mode) {
             .fast => .{ .fast = true },
             .precise => .{ .precise = true },
             .mlx_safe => .{ .mlx_safe = true },
-            .mlx_stock => unreachable,
+            .mlx_stock => {
+                std.debug.print("fusion-gen: unsupported math mode '{s}' for unit '{s}'\n", .{ mode.name(), unit_name });
+                return error.UnsupportedFusionMathMode;
+            },
         };
     }
 
@@ -510,7 +513,7 @@ fn emitDeviceRootMsl(
     const abi = comptime params.deriveRootAbiLayout(root, backend);
     const is_metal4 = comptime (root == .matmul);
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
-    const math_modes = MathModeMask.fromMode(comptime c.pipelineMathMode(order, group));
+    const math_modes = try MathModeMask.fromMode(comptime c.pipelineMathMode(order, group), rid);
 
     const abi_hdr_name = try std.fmt.allocPrint(allocator, "{s}_{s}.hpp", .{ rid, be_name });
     defer allocator.free(abi_hdr_name);
@@ -617,7 +620,7 @@ fn emitDeviceHorizontalMsl(
         break :blk false;
     };
     const metal_std: []const u8 = if (is_metal4) "metal4.0" else "metal3.2";
-    const h_math_modes = MathModeMask.fromMode(comptime c.pipelineMathMode(order, group));
+    const h_math_modes = try MathModeMask.fromMode(comptime c.pipelineMathMode(order, group), hid);
 
     const req_headers = try codegen.collectUniqueHeadersForHorizontal(allocator, h);
     defer allocator.free(req_headers);
@@ -965,9 +968,10 @@ test "gen_main: emitManifestTsv derives backends, metal_std, and runtime math_mo
     const nax_mask = comptime graphBackendMask(nax_int8_graphs.graph_nax_gemm_i8_b256f_bf16);
     try std.testing.expect(nax_mask.metal and !nax_mask.cuda and !nax_mask.hip and !nax_mask.rdna4_hsa);
 
-    const smoke_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.fast_lossless, .smoke));
-    const qwen4_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.fast_lossless, .qwen4));
-    const nax_mm = MathModeMask.fromMode(comptime c.pipelineMathMode(.mlx, .nax_bf16));
+    const smoke_mm = try MathModeMask.fromMode(comptime c.pipelineMathMode(.fast_lossless, .smoke), "smoke_map_identity");
+    const qwen4_mm = try MathModeMask.fromMode(comptime c.pipelineMathMode(.fast_lossless, .qwen4), "qwen4_d4_row");
+    const nax_mm = try MathModeMask.fromMode(comptime c.pipelineMathMode(.mlx, .nax_bf16), "nax_gemm_i8_b256f_bf16");
+    try std.testing.expectError(error.UnsupportedFusionMathMode, MathModeMask.fromMode(.mlx_stock, "bad_fusion_unit"));
 
     var hdrs: std.ArrayList(ManifestHeaderEntry) = .empty;
     defer {
@@ -1023,8 +1027,8 @@ test "gen_main: unitIncludeName resolves multi-package kernel group prefixes cle
         for (hdrs.items) |*e| e.deinit(a);
         hdrs.deinit(a);
     }
-    try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "smoke_map_identity", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, false, MathModeMask.fromMode(.fast));
-    try recordHeaderManifest(a, &hdrs, "nax_bf16/nax_bf16_matmul_core.qkh.hpp", "nax_bf16_gemm_nt", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, true, MathModeMask.fromMode(.precise));
+    try recordHeaderManifest(a, &hdrs, "fusion/map_core.qkh.hpp", "smoke_map_identity", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, false, try MathModeMask.fromMode(.fast, "smoke_map_identity"));
+    try recordHeaderManifest(a, &hdrs, "nax_bf16/nax_bf16_matmul_core.qkh.hpp", "nax_bf16_gemm_nt", .{ .metal = true, .cuda = false, .hip = false, .rdna4_hsa = false }, true, try MathModeMask.fromMode(.precise, "nax_bf16_gemm_nt"));
     try std.testing.expectEqual(@as(usize, 2), hdrs.items.len);
     try std.testing.expectEqualStrings("map_core.qkh.hpp", hdrs.items[0].path);
     try std.testing.expectEqualStrings("nax_bf16/nax_bf16_matmul_core.qkh.hpp", hdrs.items[1].path);

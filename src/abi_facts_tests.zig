@@ -716,7 +716,7 @@ test "PG-V1 (#531, §8.1): QsBackendVTable, enums, init signature, and C ABI str
         .{ .suffix = "ALL", .host_val = reg.QS_BACKEND_BARRIER_ALL, .c_val = c_backend.QS_BACKEND_BARRIER_ALL },
     });
 
-    try std.testing.expectEqual(@as(u32, 4), reg.QS_BACKEND_ABI_VERSION);
+    try std.testing.expectEqual(@as(u32, 6), reg.QS_BACKEND_ABI_VERSION);
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendVTable)), @as(u32, @sizeOf(c_backend.QsBackendVTable)));
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendConfig)), @as(u32, 2 * @sizeOf(u32)));
     try std.testing.expectEqual(@as(u32, @sizeOf(reg.QsBackendCompiledKernel)), @as(u32, @sizeOf(c_backend.QsBackendCompiledKernel)));
@@ -989,6 +989,8 @@ test "abi-facts (#409 E08): quickengine.Reason owns finish-reason parity with qu
 test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig owners" {
     // 1. quickbatch.h <-> packages/quickbatch
     try std.testing.expectEqual(@as(u64, qb.c_abi.QB_ABI_VERSION), @as(u64, c_qb.QB_ABI_VERSION));
+    try std.testing.expectEqual(@as(u64, qb.c_abi.QB_STATE_ATTENTION_ONLY), @as(u64, c_qb.QB_STATE_ATTENTION_ONLY));
+    try std.testing.expectEqual(@as(u64, qb.c_abi.QB_STATE_HYBRID), @as(u64, c_qb.QB_STATE_HYBRID));
     try std.testing.expectEqual(@as(u64, qb.MAX_BATCH_SIZE), @as(u64, c_qb.QB_MAX_BATCH_SIZE));
     try std.testing.expectEqual(@as(u64, qb.scheduler.MAX_DECODE_SHARE_BPS), @as(u64, c_qb.QB_MAX_DECODE_SHARE_BPS));
     try std.testing.expectEqual(@as(u64, qb.c_abi.QB_HANDLE_INVALID), @as(u64, c_qb.QB_HANDLE_INVALID));

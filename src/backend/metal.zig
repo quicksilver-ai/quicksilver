@@ -64,7 +64,6 @@ const c_raw = struct {
     pub extern "c" fn qs_buffer_alloc(dev: ?*anyopaque, length: usize) ?*anyopaque;
     pub extern "c" fn qs_buffer_wrap_nocopy(dev: ?*anyopaque, page_aligned_ptr: ?*anyopaque, page_aligned_len: usize) ?*anyopaque;
     pub extern "c" fn qs_buffer_retain(buf: ?*anyopaque) ?*anyopaque;
-    pub extern "c" fn qs_buffer_purge(buf: ?*anyopaque) void;
     pub extern "c" fn qs_buffer_release(buf: ?*anyopaque) void;
     pub extern "c" fn qs_buffer_contents(buf: ?*anyopaque) ?*anyopaque;
     pub extern "c" fn qs_buffer_length(buf: ?*anyopaque) usize;
@@ -173,8 +172,8 @@ const c_raw = struct {
     pub extern "c" fn qs_metal_map_cmdbuf_status(mtl_status: c_int) c_int;
     pub extern "c" fn qs_cmdbuf_add_completed_handler(cb: ?*anyopaque, fn_ptr: QsCmdBufCompletedFn, ctx: ?*anyopaque) c_int;
     pub extern "c" fn qs_cmdbuf_commit(cb: ?*anyopaque) c_int;
-    pub extern "c" fn qs_cmdbuf_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
-    pub extern "c" fn qs_cmdbuf_commit_and_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
+    pub extern "c" fn qs_cmdbuf_wait(cb: ?*anyopaque, spin_ns: u64, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
+    pub extern "c" fn qs_cmdbuf_commit_and_wait(cb: ?*anyopaque, spin_ns: u64, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
     pub extern "c" fn qs_cmdbuf_release(cb: ?*anyopaque) void;
 };
 
@@ -374,12 +373,6 @@ fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
 fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     if (comptime is_macos) {
         C.call(.qs_queue_make_resident, .{ stream_raw, buf_raw });
-    }
-}
-
-fn purgeBuffer(buf_raw: *anyopaque) void {
-    if (comptime is_macos) {
-        C.call(.qs_buffer_purge, .{ buf_raw });
     }
 }
 
@@ -1030,15 +1023,15 @@ fn cmdCommitAsync(cmd: *anyopaque) Error!void {
     if (C.call(.qs_cmdbuf_commit, .{ cmd }) != 0) return Error.CommandBufferCommitFailed;
 }
 
-fn cmdWait(cmd: *anyopaque) Error!hal.Timing {
+fn cmdWait(cmd: *anyopaque, spin_ns: u64) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (C.call(.qs_cmdbuf_wait, .{ cmd, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
+    if (C.call(.qs_cmdbuf_wait, .{ cmd, spin_ns, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
     return t;
 }
 
-fn cmdCommitAndWait(cmd: *anyopaque) Error!hal.Timing {
+fn cmdCommitAndWait(cmd: *anyopaque, spin_ns: u64) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (C.call(.qs_cmdbuf_commit_and_wait, .{ cmd, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
+    if (C.call(.qs_cmdbuf_commit_and_wait, .{ cmd, spin_ns, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
     return t;
 }
 
@@ -1064,7 +1057,6 @@ pub const vtable: hal.VTable = if (is_macos) .{
     .bufferAlloc = bufferAlloc,
     .bufferWrapHostNoCopy = bufferWrapHostNoCopy,
     .bufferRetain = bufferRetain,
-    .bufferPurge = purgeBuffer,
     .bufferRelease = bufferRelease,
     .copyH2D = copyH2D,
     .copyD2H = copyD2H,
@@ -1149,7 +1141,7 @@ fn stubLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
 fn stubCommit(_: *anyopaque) Error!void {
     return Error.UnsupportedOperation;
 }
-fn stubWait(_: *anyopaque) Error!hal.Timing {
+fn stubWait(_: *anyopaque, _: u64) Error!hal.Timing {
     return Error.UnsupportedOperation;
 }
 fn stubAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
@@ -1172,7 +1164,6 @@ const stub_vtable: hal.VTable = .{
     .bufferAlloc = stubBufAlloc,
     .bufferWrapHostNoCopy = stubWrap,
     .bufferRetain = stubRetain,
-    .bufferPurge = null,
     .bufferRelease = stubRelease,
     .copyH2D = stubCopyH2D,
     .copyD2H = stubCopyD2H,

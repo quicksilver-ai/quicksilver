@@ -59,15 +59,16 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// Single-owner re-exports from `src/backend/math_mode.zig` (#520 MM-1).
+/// Single-owner re-exports from `src/backend/math_mode.zig` (#520 MM-1 / #919).
 pub const MathMode = math_mode.MathMode;
 pub const MathOrder = math_mode.MathOrder;
-pub const mlxOrderMode = math_mode.mlxOrderMode;
-pub const customKernelMode = math_mode.customKernelMode;
+pub const MathCaller = math_mode.MathCaller;
+pub const resolveMode = math_mode.resolveMode;
 
 var g_math_order_override: std.atomic.Value(i8) = .init(-1);
 
-/// Runtime override for `MathOrder` (`null` restores the `QUICKSILVER_MATH_ORDER` env default).
+/// Runtime override for the native default `MathOrder` (`null` restores the `QUICKSILVER_MATH_ORDER`
+/// env default). It does not reach the `mlx_*` ABI.
 pub fn setMathOrder(opt: ?MathOrder) void {
     const v: i8 = if (opt) |m| @intCast(@intFromEnum(m)) else -1;
     g_math_order_override.store(v, .release);
@@ -81,16 +82,11 @@ pub inline fn resolveMathOrder(env_default: MathOrder) MathOrder {
     return env_default;
 }
 
-/// Pre-object getter: returns the active `MathOrder`, loading the process environment memo
-/// on first use (returns `Error.InvalidEnvValue` if the environment is malformed).
-pub fn getMathOrder() Error!MathOrder {
+/// Pre-object getter: returns the process default `MathOrder`, loading the process environment
+/// memo on first use (returns `Error.InvalidEnvValue` if the environment is malformed).
+pub fn defaultOrder() Error!MathOrder {
     const env_default = try config.mathOrder();
     return resolveMathOrder(env_default);
-}
-
-/// Pre-object convenience predicate: true when `(try getMathOrder()) == .mlx`.
-pub fn isMlxMathOrder() Error!bool {
-    return (try getMathOrder()) == .mlx;
 }
 
 var g_strict_cow_override: std.atomic.Value(i8) = .init(-1);

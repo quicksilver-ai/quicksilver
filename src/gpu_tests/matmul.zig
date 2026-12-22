@@ -32,7 +32,7 @@ test "gpu: bf16GemmNt (DFlash2 conv shape M=12, K=2048, N=512) & determinism" {
     inline for (.{ y1, y2 }) |dst| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -97,8 +97,8 @@ test "gpu: q4G64Gemm (DFlash2 affine Q4-G64) exact parity & strict M=1 vs M=12 0
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, y_batch.tensor);
-    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_row5, wq.tensor, sc.tensor, bi.tensor, y_solo.tensor);
+    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, y_batch.tensor, .fast_lossless);
+    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_row5, wq.tensor, sc.tensor, bi.tensor, y_solo.tensor, .fast_lossless);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -232,13 +232,13 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, y_m8.tensor);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m7, wq.tensor, sc.tensor, bi.tensor, y_m7.tensor);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m4, wq.tensor, sc.tensor, bi.tensor, y_m4.tensor);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r0, wq.tensor, sc.tensor, bi.tensor, y_r0.tensor);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r3, wq.tensor, sc.tensor, bi.tensor, y_r3.tensor);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r6, wq.tensor, sc.tensor, bi.tensor, y_r6.tensor);
-    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r7, wq.tensor, sc.tensor, bi.tensor, y_r7.tensor);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, y_m8.tensor, .fast_lossless);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m7, wq.tensor, sc.tensor, bi.tensor, y_m7.tensor, .fast_lossless);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_m4, wq.tensor, sc.tensor, bi.tensor, y_m4.tensor, .fast_lossless);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r0, wq.tensor, sc.tensor, bi.tensor, y_r0.tensor, .fast_lossless);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r3, wq.tensor, sc.tensor, bi.tensor, y_r3.tensor, .fast_lossless);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r6, wq.tensor, sc.tensor, bi.tensor, y_r6.tensor, .fast_lossless);
+    try qs.ops.q2G64Gemm(ctx.dev, &ctx.pipelines, &enc, x_r7, wq.tensor, sc.tensor, bi.tensor, y_r7.tensor, .fast_lossless);
 
     const tt = qs.op_contract.mintTestTicket();
     try enc.bindPipeline(tt, gen_pso);
@@ -374,17 +374,17 @@ test "gpu: bf16GemmNt & bf16GemmNn BM=8 exact parity & strict M=1 vs M=5 vs M=8 
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_nt.tensor, y_nt_m8.tensor);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nt.tensor, y_nt_m5.tensor);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nt.tensor, y_nt_r0.tensor);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nt.tensor, y_nt_r4.tensor);
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nt.tensor, y_nt_r7.tensor);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_nt.tensor, y_nt_m8.tensor, .fast_lossless);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nt.tensor, y_nt_m5.tensor, .fast_lossless);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nt.tensor, y_nt_r0.tensor, .fast_lossless);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nt.tensor, y_nt_r4.tensor, .fast_lossless);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nt.tensor, y_nt_r7.tensor, .fast_lossless);
 
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_nn.tensor, y_nn_m8.tensor);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nn.tensor, y_nn_m5.tensor);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nn.tensor, y_nn_r0.tensor);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nn.tensor, y_nn_r4.tensor);
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nn.tensor, y_nn_r7.tensor);
+        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_nn.tensor, y_nn_m8.tensor, .fast_lossless);
+        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_m5, w_nn.tensor, y_nn_m5.tensor, .fast_lossless);
+        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r0, w_nn.tensor, y_nn_r0.tensor, .fast_lossless);
+        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r4, w_nn.tensor, y_nn_r4.tensor, .fast_lossless);
+        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_r7, w_nn.tensor, y_nn_r7.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -439,8 +439,6 @@ test "gpu: bf16GemmNt & bf16GemmNn BM=8 exact parity & strict M=1 vs M=5 vs M=8 
 }
 
 test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) MathOrder fast_lossless & mlx parity + 0-ULP determinism" {
-    defer qs.types.setMathOrder(null);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
@@ -529,14 +527,10 @@ test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) Mat
             }
 
             for (orders) |ord| {
-                qs.types.setMathOrder(ord);
-                try std.testing.expectEqual(ord, try qs.types.getMathOrder());
-                try std.testing.expectEqual(ord == .mlx, try qs.types.isMlxMathOrder());
-
                 for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, dst.tensor);
+                    try qs.ops.q4G64Gemm(ctx.dev, &ctx.pipelines, &enc, x.tensor, wq.tensor, sc.tensor, bi.tensor, dst.tensor, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -551,8 +545,6 @@ test "gpu: Wave 5 q4G64Gemm DFlash2 shapes (M=4,8 x N=256,512,2048 x K=2048) Mat
 }
 
 test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder fast_lossless & mlx parity + 0-ULP determinism" {
-    defer qs.types.setMathOrder(null);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
@@ -599,13 +591,10 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
         }
 
         for (orders) |ord| {
-            qs.types.setMathOrder(ord);
-            try std.testing.expectEqual(ord, try qs.types.getMathOrder());
-
             for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor);
+                try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, ord);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -620,7 +609,6 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
     // Batched `bf16GemvWideBatchedMlx` (batch=3, padded b_batch_stride) exercises `tid.z * p.mat_batch_stride`
     // in `qs_bf16_mlx_gemv_nt_wide_bf16`, which 2D `bf16GemmNt` always passes with batch=1.
     {
-        qs.types.setMathOrder(.mlx);
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x7711_8822_9933_bb01 });
         defer case.deinit();
         const db = try case.dims(.{ .B = 3, .M = 4, .N = 32, .K = 64 });
@@ -683,8 +671,6 @@ test "gpu: Wave 5 bf16GemmNt MoE router shapes (M=4,8, N=256, K=2048) MathOrder 
 }
 
 test "gpu: Wave 6 bf16GemmNn small-N MoE router shapes (M=4,8 x N=256,512 x K=2048) MathOrder fast_lossless & mlx parity + 0-ULP determinism" {
-    defer qs.types.setMathOrder(null);
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
@@ -732,13 +718,10 @@ test "gpu: Wave 6 bf16GemmNn small-N MoE router shapes (M=4,8 x N=256,512 x K=20
             }
 
             for (orders) |ord| {
-                qs.types.setMathOrder(ord);
-                try std.testing.expectEqual(ord, try qs.types.getMathOrder());
-
                 for ([_]*test_operands.Operand{ y1, y2 }) |dst| {
                     var cb = try ctx.beginCommandBuffer(true);
                     var enc = try cb.beginCompute();
-                    try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor);
+                    try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, dst.tensor, ord);
                     enc.end();
                     _ = try cb.commitAndWait();
                 }
@@ -762,9 +745,6 @@ test "gpu: #667 qs_ops_matmul bf16GemmNt bm8, bf16Gemv n1, and non-NAX bf16GemmN
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
 
-    qs.types.setMathOrder(.fast_lossless);
-    defer qs.types.setMathOrder(null);
-
     // 1) qs_bf16_gemm_nt_bm8: M=11 (2..15, crosses 2 BM=8 blocks + tail), N=1035 (>1024 skips
     //    small_n_bm8, non-multiple of 8 exercises BN=8 tail), K=168 (K%8==0, 3 passes of k+=64u).
     {
@@ -784,7 +764,7 @@ test "gpu: #667 qs_ops_matmul bf16GemmNt bm8, bf16Gemv n1, and non-NAX bf16GemmN
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -849,7 +829,7 @@ test "gpu: #667 qs_ops_matmul bf16GemmNt bm8, bf16Gemv n1, and non-NAX bf16GemmN
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor);
+        try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -926,7 +906,7 @@ test "gpu: #667 qs_ops_matmul bf16GemmNt bm8, bf16Gemv n1, and non-NAX bf16GemmN
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNn(non_nax_dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor);
+        try qs.ops.bf16GemmNn(non_nax_dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -958,10 +938,6 @@ test "gpu: #773 qs_bf16_mlx_gemv_nt_m1_bf16 split-K fallback bit-exact vs row-by
     };
     defer ctx.deinit();
 
-    const prev_order = try qs.types.getMathOrder();
-    qs.types.setMathOrder(.mlx);
-    defer qs.types.setMathOrder(prev_order);
-
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x7730_0001 });
     defer case.deinit();
     const LS = test_operands.LayoutSpec;
@@ -983,7 +959,7 @@ test "gpu: #773 qs_bf16_mlx_gemv_nt_m1_bf16 split-K fallback bit-exact vs row-by
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y_g.tensor);
+    try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x.tensor, w.tensor, y_g.tensor, .mlx);
     try qs.ops.bf16GemvMlx(ctx.dev, &ctx.pipelines, &enc, w.tensor, x.tensor, y_ref.tensor, @intCast(M), @intCast(K), @intCast(N), @intCast(K), @intCast(K), 0, y_ref.tensor.strides[0], false);
     enc.end();
     _ = try cb.commitAndWait();
@@ -1017,7 +993,6 @@ test "gpu: #773 qs_bf16_mlx_gemv_nt_m1_bf16 split-K fallback bit-exact vs row-by
 }
 
 test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU writes and contiguous controls stay bit-exact" {
-    defer qs.types.setMathOrder(null);
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     const LS = test_operands.LayoutSpec;
@@ -1062,12 +1037,11 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         const orders = [2]qs.types.MathOrder{ .fast_lossless, .mlx };
         const outs = [2]*test_operands.Operand{ y_ok_fast, y_ok_mlx };
         for (orders, outs) |ord, y_ok| {
-            qs.types.setMathOrder(ord);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_nk.tensor, y_bad.tensor),
+                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_nk.tensor, y_bad.tensor, ord),
             );
             enc.end();
             _ = try cb.commitAndWait();
@@ -1075,7 +1049,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
             var cb_ok = try ctx.beginCommandBuffer(true);
             var enc_ok = try cb_ok.beginCompute();
-            try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_nk.tensor, y_ok.tensor);
+            try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_nk.tensor, y_ok.tensor, ord);
             enc_ok.end();
             _ = try cb_ok.commitAndWait();
             try y_ok.expectBf16Floors(want, want_fl, test_operands.BF16_1ULP_REL);
@@ -1083,7 +1057,6 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
         // M=1, N=1 under .mlx routes to bf16DotProductMlx; strided x [1, K] with inner stride 2 must be refused.
         {
-            qs.types.setMathOrder(.mlx);
             const d1 = try case.dimsAllow(.{ .M1 = 1, .N1 = 1, .K = d.K }, .{ .one = &.{ .M1, .N1 }, .equal = &.{.{ .M1, .N1 }} });
             const w_1k = try case.input("w_1k", .bfloat16, &.{ d1.N1, d1.K }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .w, .mlx_dot) });
             const y_11 = try case.scratch("y_11", .bfloat16, &.{ d1.M1, d1.N1 }, .{ .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .mlx_dot) });
@@ -1096,7 +1069,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k.tensor, y_11.tensor),
+                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_1k.tensor, y_11.tensor, .mlx),
             );
             try std.testing.expectError(
                 qs.Error.InvalidShape,
@@ -1106,12 +1079,11 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
             _ = try cb.commitAndWait();
             for (y_11.rawBytes()) |b| try std.testing.expectEqual(test_operands.OUTPUT_PAD_BYTE, b);
 
-            qs.types.setMathOrder(.fast_lossless);
             var cb_f = try ctx.beginCommandBuffer(true);
             var enc_f = try cb_f.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_f, x_m1_strided, w_nk.tensor, y_bad.tensor),
+                qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_f, x_m1_strided, w_nk.tensor, y_bad.tensor, .fast_lossless),
             );
             enc_f.end();
             _ = try cb_f.commitAndWait();
@@ -1160,12 +1132,11 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         const orders = [2]qs.types.MathOrder{ .fast_lossless, .mlx };
         const outs = [2]*test_operands.Operand{ y_ok_fast, y_ok_mlx };
         for (orders, outs) |ord, y_ok| {
-            qs.types.setMathOrder(ord);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_kn.tensor, y_bad.tensor),
+                qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_kn.tensor, y_bad.tensor, ord),
             );
             enc.end();
             _ = try cb.commitAndWait();
@@ -1173,7 +1144,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
             var cb_ok = try ctx.beginCommandBuffer(true);
             var enc_ok = try cb_ok.beginCompute();
-            try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_kn.tensor, y_ok.tensor);
+            try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_kn.tensor, y_ok.tensor, ord);
             enc_ok.end();
             _ = try cb_ok.commitAndWait();
             try y_ok.expectBf16Floors(want, want_fl, test_operands.BF16_1ULP_REL);
@@ -1183,7 +1154,6 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         // AND c_row > 0 in `qs_mlx_nax_gemm_fused.metal:47` across all Apple Silicon SKUs) +
         // `matmulFusedBatched` with padded `ldd > N` (pins `params->ldd`).
         if (ctx.dev.info.supportsNax()) {
-            qs.types.setMathOrder(.mlx);
             const dn = try case.dims(.{ .M = 132, .N = 40, .K = 64 });
             const Mn: usize = @intCast(dn.M);
             const Nn: usize = @intCast(dn.N);
@@ -1196,7 +1166,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
             var cb_n = try ctx.beginCommandBuffer(true);
             var enc_n = try cb_n.beginCompute();
-            try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_n, xn.tensor, wn.tensor, yn.tensor);
+            try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, &enc_n, xn.tensor, wn.tensor, yn.tensor, .mlx);
             try qs.mlx_nax_gemm.matmulFusedBatched(
                 ctx.dev,
                 &ctx.pipelines,
@@ -1215,6 +1185,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
                 0,
                 0,
                 false,
+                .mlx,
             );
             enc_n.end();
             _ = try cb_n.commitAndWait();
@@ -1329,20 +1300,19 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         const q4_outs = [2]*test_operands.Operand{ y_q4_fast, y_q4_mlx };
         const q2_outs = [2]*test_operands.Operand{ y_q2_fast, y_q2_mlx };
         for (orders, q4_outs, q2_outs) |ord, yq4, yq2| {
-            qs.types.setMathOrder(ord);
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_q4.tensor, scales.tensor, biases.tensor, y_bad.tensor, null),
+                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_q4.tensor, scales.tensor, biases.tensor, y_bad.tensor, null, ord),
             );
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_q4.tensor, scales.tensor, biases.tensor, y_bad.tensor, null),
+                qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_m1_strided, w_q4.tensor, scales.tensor, biases.tensor, y_bad.tensor, null, ord),
             );
             try std.testing.expectError(
                 qs.Error.InvalidShape,
-                qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_q2.tensor, scales.tensor, biases.tensor, y_bad.tensor, null),
+                qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, w_q2.tensor, scales.tensor, biases.tensor, y_bad.tensor, null, ord),
             );
             enc.end();
             _ = try cb.commitAndWait();
@@ -1350,8 +1320,8 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
             var cb_ok = try ctx.beginCommandBuffer(true);
             var enc_ok = try cb_ok.beginCompute();
-            try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_q4.tensor, scales.tensor, biases.tensor, yq4.tensor, null);
-            try qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_q2.tensor, scales.tensor, biases.tensor, yq2.tensor, null);
+            try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_q4.tensor, scales.tensor, biases.tensor, yq4.tensor, null, ord);
+            try qs.ops.q2G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc_ok, x_contig.tensor, w_q2.tensor, scales.tensor, biases.tensor, yq2.tensor, null, ord);
             enc_ok.end();
             _ = try cb_ok.commitAndWait();
             try yq4.expectBf16Floors(want_q4, fl_q4, test_operands.BF16_1ULP_REL);
@@ -1363,7 +1333,6 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
     // 4. bf16GemvMlx & bf16GemvWideBatchedMlx: raw-stride OOB batch_stride / ld refused without GPU writes,
     //    plus valid padded-`mat_ld` (`ld_b > K`, `batch = 2`, `N = 16`) control pinning `p.mat_ld` and `p.mat_batch_stride`.
     {
-        qs.types.setMathOrder(.mlx);
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3704 });
         defer case.deinit();
         const d = try case.dims(.{ .B = 2, .M = 3, .N = 16, .K = 64 });
@@ -1446,7 +1415,6 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
 
     // 5. ext.llm.quantLinear: strided x refused across bf16_nt, bf16_nn, and q4_g64_affine.
     {
-        qs.types.setMathOrder(.fast_lossless);
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3705 });
         defer case.deinit();
         const d = try case.dims(.{ .M = 3, .N = 8, .K = 128, .KW = 16, .NG = 2 });
@@ -1462,11 +1430,11 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
         var enc = try cb.beginCompute();
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_bad.tensor),
+            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nt, .weight = w_nt.tensor }, y_bad.tensor, .fast_lossless),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
-            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_bad.tensor),
+            qs.ext.llm.quantLinear(ctx.dev, &ctx.pipelines, &enc, x_strided.tensor, .{ .format = .bf16_nn, .weight = w_nn.tensor }, y_bad.tensor, .fast_lossless),
         );
         try std.testing.expectError(
             qs.Error.InvalidShape,
@@ -1477,6 +1445,7 @@ test "gpu: op_contract GEMM/QMM strided inputs return InvalidShape without GPU w
                 x_strided.tensor,
                 .{ .format = .q4_g64_affine, .weight = w_q4.tensor, .scales = scales.tensor, .biases = biases.tensor },
                 y_bad.tensor,
+                .fast_lossless,
             ),
         );
         enc.end();

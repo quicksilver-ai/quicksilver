@@ -168,8 +168,8 @@ pub const TABLE = [_]VarSpec{
         .images = .{ .libquicksilver = true },
         .default_math_order = .fast_lossless,
         .grammar_hint = "`fast_lossless` \\| `mlx`",
-        .consumer = "src/types.zig (getMathOrder)",
-        .doc = "Default floating-point reduction order policy for deterministic kernels.",
+        .consumer = "src/types.zig (defaultOrder)",
+        .doc = "Default floating-point reduction order of the native API (`qs_*`, `llm.Step`). The `mlx_*` ABI ignores it and always runs MLX's order.",
     },
     .{
         .id = .warm_pool_mb,

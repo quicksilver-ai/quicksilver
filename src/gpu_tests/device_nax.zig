@@ -263,7 +263,7 @@ test "gpu: Metal 4.0 NAX MetalPerformancePrimitives (mpp::tensor_ops::matmul2d)"
     for ([_]*test_operands.Operand{ Y1, Y2 }) |dst| {
         var cb_n = try ctx.beginCommandBuffer(true);
         var enc_n = try cb_n.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_n, X.tensor, W.tensor, dst.tensor);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc_n, X.tensor, W.tensor, dst.tensor, .fast_lossless);
         enc_n.end();
         _ = try cb_n.commitAndWait();
     }
@@ -382,7 +382,7 @@ test "gpu: NAX bf16->fp32 accumulator boundary exactness (+-2^24)" {
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, a.tensor, b.tensor, y.tensor, null, true);
+    try qs.mlx_nax_gemm.bf16GemmMlxNax(ctx.dev, &ctx.pipelines, &enc, a.tensor, b.tensor, y.tensor, null, true, .fast_lossless);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -478,7 +478,7 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_int8.tensor, M, N, K, scratch.tensor, .int8_auto);
+    try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_int8.tensor, M, N, K, scratch.tensor, .int8_auto, .fast_lossless);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -504,34 +504,31 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
     // and never compile `qmm_int_nax` kernels.
     var served_cache = qs.PipelineCache.init(std.testing.allocator);
     defer served_cache.deinit();
-    const mlx_mode = qs.types.mlxOrderMode(.mlx, .fast);
     const staged_key = qs.PipelineCache.hashStaticKey(
         ctx.dev.vt.kind,
         .msl,
         qs.mlx_nax_qmm.SOURCE,
         "qs_q4_g64_mlx_qmm_t_nax_staged_bf16",
-        mlx_mode,
+        .precise,
     );
     const int8_key = qs.PipelineCache.hashStaticKey(
         ctx.dev.vt.kind,
         .msl,
         qs.mlx_nax_qmm.SOURCE,
         "qs_q4_g64_mlx_qmm_t_int_nax_bf16",
-        mlx_mode,
+        .precise,
     );
     const int8_q_key = qs.PipelineCache.hashStaticKey(
         ctx.dev.vt.kind,
         .msl,
         qs.mlx_nax_qmm.SOURCE,
         "qs_q4_g64_mlx_quantize_rows_bf16",
-        mlx_mode,
+        .precise,
     );
-    qs.types.setMathOrder(.mlx);
-    defer qs.types.setMathOrder(null);
     try std.testing.expectEqual(@as(usize, 0), qs.mlx_nax_qmm.scratchBytesNeeded(ctx.dev, M, N, K, 4, x.tensor.byteOffset(), w_q.tensor.byteOffset(), scales.tensor.byteOffset()));
     var cb_bf16 = try ctx.beginCommandBuffer(true);
     var enc_bf16 = try cb_bf16.beginCompute();
-    try qs.ops.q4G64GemmWithScratch(ctx.dev, &served_cache, &enc_bf16, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_bf16.tensor, null);
+    try qs.ops.q4G64GemmWithScratch(ctx.dev, &served_cache, &enc_bf16, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_bf16.tensor, null, .mlx);
     enc_bf16.end();
     _ = try cb_bf16.commitAndWait();
     try std.testing.expect(served_cache.map.contains(staged_key));
@@ -557,10 +554,9 @@ test "gpu: NAX int8->int32 Q4-G64 accumulator boundary" {
         "qs_q4_g64_mlx_qmm_t_int_nax_bf16",
         .fast,
     );
-    qs.types.setMathOrder(.fast_lossless);
     var cb_fast = try ctx.beginCommandBuffer(true);
     var enc_fast = try cb_fast.beginCompute();
-    try qs.ops.q4G64GemmWithScratch(ctx.dev, &fast_cache, &enc_fast, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_fast.tensor, null);
+    try qs.ops.q4G64GemmWithScratch(ctx.dev, &fast_cache, &enc_fast, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_fast.tensor, null, .fast_lossless);
     enc_fast.end();
     _ = try cb_fast.commitAndWait();
     try std.testing.expect(fast_cache.map.contains(staged_fast_key));
@@ -615,7 +611,8 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
         var bm128_lo_cache = qs.PipelineCache.init(std.testing.allocator);
         defer bm128_lo_cache.deinit();
 
-        const math_mode: qs.MathMode = qs.types.mlxOrderMode(try qs.getMathOrder(), .fast);
+        const order: qs.MathOrder = .fast_lossless;
+        const math_mode: qs.MathMode = if (order == .mlx) .precise else .fast;
         const bm64_key = qs.PipelineCache.hashStaticKey(
             ctx.dev.vt.kind,
             .msl,
@@ -661,7 +658,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
             {
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &bm64_cache, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y64.tensor, M, N, K, scratch.tensor, .int8_bm64);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &bm64_cache, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y64.tensor, M, N, K, scratch.tensor, .int8_bm64, order);
                 enc.end();
                 _ = try cb.commitAndWait();
             }
@@ -671,7 +668,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
                 const cache128 = if (M < 128) &bm128_lo_cache else &bm128_cache;
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, cache128, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y128.tensor, M, N, K, scratch.tensor, .int8_bm128);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, cache128, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y128.tensor, M, N, K, scratch.tensor, .int8_bm128, order);
                 enc.end();
                 _ = try cb.commitAndWait();
                 try std.testing.expect(cache128.map.contains(bm128_key));
@@ -695,7 +692,7 @@ test "gpu 35: Wave 22 BM=128 WM=8 Q4-G64 INT8 NAX 0-ULP parity & 4 KiB MedConstR
                 const auto_cache = if (M >= 128) &auto_hi_cache else &auto_lo_cache;
                 var cb = try ctx.beginCommandBuffer(true);
                 var enc = try cb.beginCompute();
-                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, auto_cache, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_auto.tensor, M, N, K, scratch.tensor, .int8_auto);
+                try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, auto_cache, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_auto.tensor, M, N, K, scratch.tensor, .int8_auto, order);
                 enc.end();
                 _ = try cb.commitAndWait();
                 if (M >= 128) {
@@ -721,7 +718,6 @@ test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determini
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_3501 });
     defer case.deinit();
     const LS = test_operands.LayoutSpec;
-    defer qs.types.setMathOrder(null);
 
     // 1. Q4-G64 NAX QMM (`qmm_nax_staged`, M=128, N=8192, K=256)
     const dq = try case.dims(.{ .M = 128, .N = 8192, .K = 256, .KW = 32, .NG = 4 });
@@ -759,19 +755,17 @@ test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determini
         .layout = LS.fromContract(qs.ops.q4_g64_gemm_contract, .scratch, .mlx_qmm),
     });
 
-    qs.types.setMathOrder(.mlx);
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_mlx.tensor, scratch.tensor);
+        try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y_mlx.tensor, scratch.tensor, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
     }
-    qs.types.setMathOrder(.fast_lossless);
     for ([_]*test_operands.Operand{ y_fast1, y_fast2 }) |yo| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, yo.tensor, scratch.tensor);
+        try qs.ops.q4G64GemmWithScratch(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, yo.tensor, scratch.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -808,19 +802,17 @@ test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determini
     const gy_f2 = try case.output("g_yf2", .bfloat16, &.{ dg.M, dg.N }, .{
         .layout = LS.fromContract(qs.ops.bf16_gemm_nt_contract, .y, .fast_nax_mlx),
     });
-    qs.types.setMathOrder(.mlx);
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, gx.tensor, gw.tensor, gy_mlx.tensor);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, gx.tensor, gw.tensor, gy_mlx.tensor, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
     }
-    qs.types.setMathOrder(.fast_lossless);
     for ([_]*test_operands.Operand{ gy_f1, gy_f2 }) |yo| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, gx.tensor, gw.tensor, yo.tensor);
+        try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, &enc, gx.tensor, gw.tensor, yo.tensor, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -880,19 +872,17 @@ test "gpu 36: Wave 23 MathOrder.fast_lossless NAX QMM/GEMM/SDPA repeat determini
         .layout = LS.fromContract(qs.mlx_nax_sdpa.full_sdpa_nax_contract, .o, .metal_nax),
     });
     const sc: f32 = 1.0 / @sqrt(@as(f32, 128.0));
-    qs.types.setMathOrder(.mlx);
     {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, sq.tensor, sk.tensor, sv.tensor, so_mlx.tensor, sc, true);
+        try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, sq.tensor, sk.tensor, sv.tensor, so_mlx.tensor, sc, true, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
     }
-    qs.types.setMathOrder(.fast_lossless);
     for ([_]*test_operands.Operand{ so_f1, so_f2 }) |yo| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, sq.tensor, sk.tensor, sv.tensor, yo.tensor, sc, true);
+        try qs.mlx_nax_sdpa.fullSdpaMlxNax(ctx.dev, &ctx.pipelines, &enc, sq.tensor, sk.tensor, sv.tensor, yo.tensor, sc, true, .fast_lossless);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -1068,7 +1058,7 @@ test "gpu: NAX QMM bfloat store 0-ULP RNE rounding on exact power-of-two grid" {
 
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y.tensor, M, N, K, scratch.tensor, .bf16);
+    try qs.mlx_nax_qmm.q4G64Mlx(ctx.dev, &ctx.pipelines, &enc, x.tensor, w_q.tensor, scales.tensor, biases.tensor, y.tensor, M, N, K, scratch.tensor, .bf16, .fast_lossless);
     enc.end();
     _ = try cb.commitAndWait();
 

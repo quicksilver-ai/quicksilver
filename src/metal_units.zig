@@ -83,9 +83,6 @@ pub const Unit = struct {
     aot: AotPolicy = .precompiled,
     jit_reason: ?[]const u8 = null,
     is_generated: bool = false,
-    /// True iff an `mlx_*` export reaches this unit under `MathOrder.mlx` (#562 D1 / #919).
-    /// Tied at comptime to `.mlx_stock` membership in `modes`.
-    mlx_reachable: bool = false,
 };
 
 /// Single-owner mapping from `quickgroup_llm.UnitMathMode` to `MathMode`.
@@ -200,7 +197,6 @@ pub const static_units = [_]Unit{
         .source = kg_nax.NAX_OPS_MSL,
         .modes = &.{ .mlx_safe, .fast, .mlx_stock },
         .metal_std = .metal4_0,
-        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_qmm,
@@ -208,7 +204,6 @@ pub const static_units = [_]Unit{
         .source = kg_nax.QMM_MSL,
         .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal4_0,
-        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_sdpa,
@@ -216,7 +211,6 @@ pub const static_units = [_]Unit{
         .source = kg_nax.SDPA_MSL,
         .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal4_0,
-        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_gemm_thin,
@@ -224,7 +218,6 @@ pub const static_units = [_]Unit{
         .source = kg_nax.GEMM_THIN_MSL,
         .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal4_0,
-        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_gemm_splitk,
@@ -232,7 +225,6 @@ pub const static_units = [_]Unit{
         .source = nax_gemm_splitk_all_msl,
         .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal4_0,
-        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_gemm_fused,
@@ -240,7 +232,6 @@ pub const static_units = [_]Unit{
         .source = nax_gemm_fused_all_msl,
         .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal4_0,
-        .mlx_reachable = true,
     },
     .{
         .id = .qs_mlx_nax_splitk_accum,
@@ -248,7 +239,6 @@ pub const static_units = [_]Unit{
         .source = nax_splitk_accum_msl,
         .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .qs_mxfp,
@@ -256,7 +246,6 @@ pub const static_units = [_]Unit{
         .source = kg_nax.MXFP_MSL,
         .modes = &.{ .mlx_safe, .fast, .mlx_stock },
         .metal_std = .metal4_0,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_elem_unary_binary,
@@ -264,7 +253,6 @@ pub const static_units = [_]Unit{
         .source = kg_elem.UNARY_BINARY_MSL,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_elem_movement,
@@ -272,7 +260,6 @@ pub const static_units = [_]Unit{
         .source = kg_elem.MOVEMENT_MSL,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_elem_reduce_tile,
@@ -280,7 +267,6 @@ pub const static_units = [_]Unit{
         .source = kg_elem.REDUCE_TILE_MSL,
         .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_elem_index_sort_quant,
@@ -288,7 +274,6 @@ pub const static_units = [_]Unit{
         .source = kg_elem.INDEX_SORT_QUANT_MSL,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_elem_nn_sdpa,
@@ -296,7 +281,6 @@ pub const static_units = [_]Unit{
         .source = kg_elem.NN_SDPA_MSL,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_copy,
@@ -304,7 +288,6 @@ pub const static_units = [_]Unit{
         .source = kg_ops.COPY_MSL,
         .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_layout,
@@ -312,7 +295,6 @@ pub const static_units = [_]Unit{
         .source = kg_ops.LAYOUT_MSL,
         .modes = &.{ .precise, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_norm_reduce,
@@ -320,7 +302,6 @@ pub const static_units = [_]Unit{
         .source = kg_ops.NORM_REDUCE_MSL,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_matmul_mlx,
@@ -328,7 +309,6 @@ pub const static_units = [_]Unit{
         .source = kg_ops.MATMUL_MLX_MSL,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_matmul,
@@ -336,7 +316,6 @@ pub const static_units = [_]Unit{
         .source = kg_ops.MATMUL_MSL,
         .modes = &.{ .precise, .fast, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_ops_sdpa,
@@ -344,7 +323,6 @@ pub const static_units = [_]Unit{
         .source = kg_ops.SDPA_MSL,
         .modes = &.{ .mlx_safe, .mlx_stock },
         .metal_std = .metal3_2,
-        .mlx_reachable = true,
     },
     .{
         .id = .kg_llm_core,
@@ -498,9 +476,6 @@ comptime {
     @setEvalBranchQuota(2_000_000);
     for (units, 0..) |u, idx| {
         if (u.modes.len == 0) @compileError("metal_units: unit '" ++ u.name ++ "' has empty modes list");
-        if (u.mlx_reachable != unitSupportsMode(u, .mlx_stock)) {
-            @compileError("metal_units: unit '" ++ u.name ++ "' mlx_reachable disagrees with .mlx_stock in modes");
-        }
         var matched = false;
         for (METAL_SOURCE_SUFFIXES) |suf| {
             if (std.mem.endsWith(u8, u.name, suf)) {

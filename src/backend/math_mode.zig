@@ -387,22 +387,31 @@ pub fn fromOrder(order: MathOrder) MathMode {
     };
 }
 
-/// Single owner mapping `(MathOrder, native_mode)` for `mlx_*`-reachable Metal units (#562 D1, #919):
-/// - `.fast_lossless`: keeps `native` (served codegen unchanged).
-/// - `.mlx`: binds `.mlx_stock` (Stock MLX `-fno-fast-math`: safe math, FP contraction ON, precise fp32).
-pub fn mlxOrderMode(order: MathOrder, native: MathMode) MathMode {
-    return switch (order) {
-        .fast_lossless => native,
-        .mlx => .mlx_stock,
-    };
-}
+/// Caller domain for pipeline math-mode resolution (`#562` D1 / `#919`):
+/// - `native`: direct Quicksilver callers (`qs.ops`, `qs.llm`, plugins); preserves `main`'s
+///   compile mode in every `MathOrder` (`.fast_lossless` and `.mlx`).
+/// - `mlx_abi`: `mlx_*` C-ABI exports (`src/mlx_compat/mlx.zig`); compiles `.mlx_stock`
+///   (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` + FP contraction ON) so
+///   Stock MLX 0.33.0 parity holds across chips without changing native callers.
+pub const MathCaller = enum(u8) {
+    native = 0,
+    mlx_abi = 1,
+};
 
-/// Single owner of custom Metal kernel (`mlx_fast_metal_kernel_apply`) math policy (#562 D1):
-/// compiles `.mlx_safe` (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsFast`) under all orders,
-/// matching Stock MLX's `fast::metal_kernel` JIT options.
-pub fn customKernelMode(order: MathOrder) MathMode {
-    _ = order;
-    return .mlx_safe;
+/// Single authoritative owner mapping `(MathCaller, MathOrder, fast_native, mlx_native)` to
+/// `MathMode` (`#520` / `#562` D1 / `#919`):
+/// - `caller == .mlx_abi`: ALWAYS returns `.mlx_stock` (independent of process `MathOrder`).
+/// - `caller == .native`: returns `mlx_native` when `order == .mlx`, else `fast_native`.
+pub inline fn resolveMode(
+    caller: MathCaller,
+    order: MathOrder,
+    fast_native: MathMode,
+    mlx_native: MathMode,
+) MathMode {
+    return switch (caller) {
+        .mlx_abi => .mlx_stock,
+        .native => if (order == .mlx) mlx_native else fast_native,
+    };
 }
 
 /// Single table mapping each `KernelGroup` to its D4 bespoke reference `MathMode` override:
@@ -428,10 +437,10 @@ pub fn pipelineMathMode(order: MathOrder, group: KernelGroup) MathMode {
 
 test "math_mode T1: MathMode omits relaxed and rejects reserved integer 2" {
     try std.testing.expectEqual(@as(usize, 4), @typeInfo(MathMode).@"enum".field_names.len);
-    try std.testing.expectEqual(@as(c_int, 0), @backingInt(MathMode.fast));
-    try std.testing.expectEqual(@as(c_int, 1), @backingInt(MathMode.precise));
-    try std.testing.expectEqual(@as(c_int, 3), @backingInt(MathMode.mlx_safe));
-    try std.testing.expectEqual(@as(c_int, 4), @backingInt(MathMode.mlx_stock));
+    try std.testing.expectEqual(@as(c_int, 0), @intFromEnum(MathMode.fast));
+    try std.testing.expectEqual(@as(c_int, 1), @intFromEnum(MathMode.precise));
+    try std.testing.expectEqual(@as(c_int, 3), @intFromEnum(MathMode.mlx_safe));
+    try std.testing.expectEqual(@as(c_int, 4), @intFromEnum(MathMode.mlx_stock));
     try std.testing.expectEqual(@as(?MathMode, .fast), MathMode.fromInt(0));
     try std.testing.expectEqual(@as(?MathMode, .precise), MathMode.fromInt(1));
     try std.testing.expectEqual(@as(?MathMode, null), MathMode.fromInt(2));
@@ -568,16 +577,18 @@ test "math_mode T1: spec covers every (mode, target) pair and fails closed on no
     try std.testing.expectError(SpecError.UnsupportedOperation, spec(.mlx_stock, .zig_nvptx));
 }
 
-test "math_mode T1: fromOrder, mlxOrderMode, groupMathMode, and pipelineMathMode" {
+test "math_mode T1: fromOrder, resolveMode, groupMathMode, and pipelineMathMode" {
     try std.testing.expectEqual(MathMode.fast, fromOrder(.fast_lossless));
     try std.testing.expectEqual(MathMode.precise, fromOrder(.mlx));
 
-    for ([_]MathMode{ .fast, .precise, .mlx_safe, .mlx_stock }) |native| {
-        try std.testing.expectEqual(native, mlxOrderMode(.fast_lossless, native));
-        try std.testing.expectEqual(MathMode.mlx_stock, mlxOrderMode(.mlx, native));
+    for ([_]MathMode{ .fast, .precise, .mlx_safe }) |fast_m| {
+        for ([_]MathMode{ .precise, .mlx_safe }) |mlx_m| {
+            try std.testing.expectEqual(fast_m, resolveMode(.native, .fast_lossless, fast_m, mlx_m));
+            try std.testing.expectEqual(mlx_m, resolveMode(.native, .mlx, fast_m, mlx_m));
+            try std.testing.expectEqual(MathMode.mlx_stock, resolveMode(.mlx_abi, .fast_lossless, fast_m, mlx_m));
+            try std.testing.expectEqual(MathMode.mlx_stock, resolveMode(.mlx_abi, .mlx, fast_m, mlx_m));
+        }
     }
-    try std.testing.expectEqual(MathMode.mlx_safe, customKernelMode(.fast_lossless));
-    try std.testing.expectEqual(MathMode.mlx_safe, customKernelMode(.mlx));
 
     try std.testing.expectEqual(@as(?MathMode, .mlx_safe), groupMathMode(.qwen4));
     try std.testing.expectEqual(@as(?MathMode, .mlx_safe), groupMathMode(.nax_int8));

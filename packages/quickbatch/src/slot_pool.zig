@@ -20,10 +20,12 @@
 
 const std = @import("std");
 const lifecycle = @import("qslifecycle");
+const restore_point = @import("restore_point.zig");
 
 const Allocator = std.mem.Allocator;
 pub const Handle = lifecycle.Handle;
 const SlotTable = lifecycle.SlotTable;
+pub const StateKinds = restore_point.StateKinds;
 
 pub const INVALID_POS: u16 = std.math.maxInt(u16);
 
@@ -46,10 +48,7 @@ pub const SlotPhase = enum(u8) {
     finishing = 3,
 };
 
-pub const SsmCheckpoint = struct {
-    token_pos: u32,
-    state_handle: u64,
-};
+pub const SsmCheckpoint = restore_point.RecurrentCheckpoint;
 
 pub const RollbackResult = extern struct {
     new_kv_len: u32 = 0,
@@ -167,6 +166,8 @@ pub const SlotPoolConfig = struct {
     page_size: u32 = 16,
     /// Physical bytes per KV page (required; no hardcoded default, #306 P60).
     bytes_per_page: u64,
+    /// Declared model state kinds (required; no default, #1023).
+    state_kinds: StateKinds,
 };
 
 pub const SlotPool = struct {
@@ -189,7 +190,8 @@ pub const SlotPool = struct {
 
     pub fn init(allocator: Allocator, cfg: SlotPoolConfig) Error!SlotPool {
         if (cfg.max_slots == 0 or cfg.max_slots >= INVALID_POS or
-            cfg.total_pages == 0 or cfg.page_size == 0 or cfg.bytes_per_page == 0)
+            cfg.total_pages == 0 or cfg.page_size == 0 or cfg.bytes_per_page == 0 or
+            !cfg.state_kinds.isValid())
         {
             return Error.InvalidConfig;
         }
@@ -440,6 +442,12 @@ pub const SlotPool = struct {
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling) return Error.InvalidTransition;
         if (s.kv_pages.items.len > 0 or cached_tokens > s.prompt_len) return Error.InvalidConfig;
+        if (!self.cfg.state_kinds.hasRecurrent() and ssm_checkpoint_handle != 0) {
+            return Error.InvalidConfig;
+        }
+        if (self.cfg.state_kinds.hasRecurrent() and cached_tokens > 0 and ssm_checkpoint_handle == 0) {
+            return Error.InvalidConfig;
+        }
 
         s.kv_pages.ensureUnusedCapacity(self.allocator, cached_pages.len) catch return Error.OutOfMemory;
         if (ssm_checkpoint_handle != 0) {
@@ -496,6 +504,7 @@ pub const SlotPool = struct {
     pub fn recordSsmCheckpoint(self: *SlotPool, handle: Handle, token_pos: u32, state_handle: u64) Error!void {
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase == .free) return Error.InvalidTransition;
+        if (!self.cfg.state_kinds.hasRecurrent() and state_handle != 0) return Error.InvalidConfig;
 
         s.ssm_state_handle = state_handle;
         if (state_handle == 0) return;
@@ -526,6 +535,7 @@ pub const SlotPool = struct {
     pub fn advancePrefill(self: *SlotPool, handle: Handle, tokens_processed: u32, ssm_handle: u64) Error!void {
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling) return Error.InvalidTransition;
+        if (!self.cfg.state_kinds.hasRecurrent() and ssm_handle != 0) return Error.InvalidConfig;
 
         const new_pre = @min(s.prompt_len, s.prefilled_tokens +| tokens_processed);
         _ = try self.ensurePagesForLen(handle, new_pre);
@@ -545,6 +555,7 @@ pub const SlotPool = struct {
     ) Error!void {
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .decoding) return Error.InvalidTransition;
+        if (!self.cfg.state_kinds.hasRecurrent() and ssm_handle != 0) return Error.InvalidConfig;
 
         const target_kv_len = s.kv_len +| @as(u32, @intCast(new_tokens.len));
         // Reserve CPU buffers before allocating physical KV pages so OOM is atomic.
@@ -562,31 +573,46 @@ pub const SlotPool = struct {
     }
 
     /// Roll back / truncate a slot's KV length, token history, page table, and SSM checkpoints
-    /// to `target_kv_len` (used on speculative decode rejection or partial prefill rewind).
+    /// via `restore_point.restorePoint` so KV and recurrent state always land at the same position
+    /// (used on speculative decode rejection or partial prefill rewind).
     pub fn rollbackTo(self: *SlotPool, handle: Handle, target_kv_len: u32) Error!RollbackResult {
         const s = self.slots.resolve(handle) orelse return Error.StaleHandle;
         if (s.phase != .prefilling and s.phase != .decoding) return Error.InvalidTransition;
         if (target_kv_len > s.kv_len) return Error.InvalidRollback;
 
-        const rewound = s.kv_len - target_kv_len;
-        s.kv_len = target_kv_len;
+        const rp = restore_point.restorePoint(
+            self.cfg.state_kinds,
+            target_kv_len,
+            s.ssm_checkpoints.items,
+        );
+        const restored_pos = rp.token_pos;
 
-        if (target_kv_len >= s.prompt_len) {
-            s.generated_tokens = target_kv_len - s.prompt_len;
-            if (s.tokens.items.len > target_kv_len) {
-                s.tokens.shrinkRetainingCapacity(target_kv_len);
+        const rewound = s.kv_len - restored_pos;
+        s.kv_len = restored_pos;
+
+        if (restored_pos >= s.prompt_len) {
+            s.generated_tokens = restored_pos - s.prompt_len;
+            if (s.tokens.items.len > restored_pos) {
+                s.tokens.shrinkRetainingCapacity(restored_pos);
             }
         } else {
-            // Rewound into prompt region (e.g., partial prefill rollback).
+            // Rewound into prompt region (e.g., partial prefill rollback or hybrid checkpoint
+            // clamp before `prompt_len`): return a decoding slot to `.prefilling` so remaining
+            // prompt tokens `[restored_pos..prompt_len)` are re-prefilled into both KV and SSM.
+            if (s.phase == .decoding) {
+                self.removeFromPhaseList(self.decoding_slots, &self.decoding_count, s);
+                addToPhaseList(self.prefilling_slots, &self.prefilling_count, s, handle);
+                s.phase = .prefilling;
+            }
             s.generated_tokens = 0;
-            s.prefilled_tokens = target_kv_len;
+            s.prefilled_tokens = restored_pos;
             if (s.tokens.items.len > s.prompt_len) {
                 s.tokens.shrinkRetainingCapacity(s.prompt_len);
             }
         }
 
         // Release excess trailing physical KV pages.
-        const keep_pages = self.pagesForTokens(target_kv_len);
+        const keep_pages = self.pagesForTokens(restored_pos);
         var freed_pages: u32 = 0;
         while (s.kv_pages.items.len > keep_pages) {
             const pid = s.kv_pages.pop().?;
@@ -596,28 +622,24 @@ pub const SlotPool = struct {
         if (s.shared_prefix_pages > keep_pages) {
             s.shared_prefix_pages = keep_pages;
         }
+        if (s.cached_prefix_tokens > restored_pos) {
+            s.cached_prefix_tokens = restored_pos;
+        }
 
-        // Truncate SSM checkpoints past `target_kv_len` and restore latest valid handle.
+        // Truncate SSM checkpoints past `restored_pos` and install the unified handle.
         while (s.ssm_checkpoints.items.len > 0 and
-            s.ssm_checkpoints.items[s.ssm_checkpoints.items.len - 1].token_pos > target_kv_len)
+            s.ssm_checkpoints.items[s.ssm_checkpoints.items.len - 1].token_pos > restored_pos)
         {
             _ = s.ssm_checkpoints.pop();
         }
-        var restored_handle: u64 = 0;
-        var checkpoint_pos: u32 = 0;
-        if (s.ssm_checkpoints.items.len > 0) {
-            const last = s.ssm_checkpoints.items[s.ssm_checkpoints.items.len - 1];
-            restored_handle = last.state_handle;
-            checkpoint_pos = last.token_pos;
-        }
-        s.ssm_state_handle = restored_handle;
+        s.ssm_state_handle = rp.recurrent_handle;
 
         return .{
-            .new_kv_len = target_kv_len,
+            .new_kv_len = restored_pos,
             .rewound_tokens = rewound,
             .freed_pages = freed_pages,
-            .checkpoint_pos = checkpoint_pos,
-            .restored_ssm_handle = restored_handle,
+            .checkpoint_pos = if (rp.recurrent_handle != 0) restored_pos else 0,
+            .restored_ssm_handle = rp.recurrent_handle,
         };
     }
 
