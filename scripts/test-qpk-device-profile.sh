@@ -156,7 +156,7 @@ YAML
 (cd obs-t3 && env -i HOME="$work/home" PATH="$work/shipped-bin:$PATH" "$qpk" run ci >t3-ci.log 2>&1) || { cat obs-t3/t3-ci.log >&2; exit 1; }
 
 # Parity & validation checks across quickdevice CLI and qpk device profile loader (#620, #503, #532, #415, #826).
-python3 - "$qpk" "$quickdevice_bin" "$work" "$qd" "$repo" "$live_has_nax" <<'PY'
+qs_run_python_block python3 - "$qpk" "$quickdevice_bin" "$work" "$qd" "$repo" "$live_has_nax" <<'PY'
 import json, os, re, subprocess, sys
 
 qpk, qd_bin, work, qd, repo, live_has_nax = sys.argv[1:7]

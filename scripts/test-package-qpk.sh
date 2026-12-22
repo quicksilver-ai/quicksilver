@@ -88,7 +88,7 @@ VERSION="$(awk '/^  version: / {print $2; exit}' "$SANDBOX/packages/quickpack/qu
 # Generate minimal 64-byte synthetic binaries for header validation tests.
 FIXTURES="$TMP/fixtures"
 mkdir -p "$FIXTURES"
-python3 - "$FIXTURES" <<'PY'
+qs_run_python_block python3 - "$FIXTURES" <<'PY'
 import pathlib, sys
 d = pathlib.Path(sys.argv[1])
 

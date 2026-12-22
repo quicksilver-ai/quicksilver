@@ -155,7 +155,7 @@ grep -Fq "RAN-HELLO" log
 # and `.quickpack` itself as committed symlinks to outside folders must reach the symlink
 # scanner / store refusal (never stop early at "not inside a git worktree") and leak no outside text.
 make_v3_github_lock() {
-    python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+    qs_run_python_block python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
 import hashlib, struct, sys
 proj, dep, repo, commit, tree_sha = sys.argv[1:6]
 h = hashlib.sha256()
@@ -351,7 +351,7 @@ libs:
     repo: quicksilver-ai/quicksilver
     rev: "5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 YAML
-subdep_tree_sha=$(python3 - packages/sub/.quickpack/libs/subdep <<'PY'
+subdep_tree_sha=$(qs_run_python_block python3 - packages/sub/.quickpack/libs/subdep <<'PY'
 import hashlib, os, sys
 root = sys.argv[1]
 entries = []

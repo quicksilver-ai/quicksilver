@@ -24,7 +24,7 @@ clang -std=c11 -Wall -Werror -I"$headers" scripts/mlx-abi-smoke.c \
 echo 'C consumer passed'
 clang -std=c11 -I"$headers" -Xclang -ast-dump=json -fsyntax-only scripts/mlx-abi-smoke.c > "$tmp/ast"
 python3 scripts/abi/check-model.py --print-exports --exports-lib zig-out/lib/libquicksilver.dylib > "$tmp/exports"
-python3 - "$tmp" <<'PY'
+qs_run_python_block python3 - "$tmp" <<'PY'
 import json, pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 api = {node['name'] for node in json.loads((root/'ast').read_text())['inner']

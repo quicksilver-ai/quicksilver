@@ -160,7 +160,7 @@ printf 'pub const value = 1;\n' > .quickpack/libs/gpl/lib.zig
 printf 'Apache License\nVersion 2.0, January 2004\n' > LICENSE
 GPL_SHA="5576a7e4a1b0c6f0d9e8f7a6b5c4d3e2f1a0b9c8"
 RES_SHA="0000000000000000000000000000000000000000000000000000000000000000"
-TREE_SHA=$(python3 - .quickpack/libs/gpl <<'PY'
+TREE_SHA=$(qs_run_python_block python3 - .quickpack/libs/gpl <<'PY'
 import hashlib, os, stat, sys
 root = sys.argv[1]
 entries = []
@@ -197,7 +197,7 @@ libs:
     repo: quicksilver-ai/quicksilver
     rev: "${GPL_SHA}"
 YAML
-GPL_BASE_ID=$(python3 - <<'PY'
+GPL_BASE_ID=$(qs_run_python_block python3 - <<'PY'
 import hashlib, struct
 h = hashlib.sha256()
 for s in ("qpk-base-inputs-v1", "name", "gpl", "kind", "libs", "source", "github", "repo", "quicksilver-ai/quicksilver"):

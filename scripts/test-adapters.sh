@@ -100,7 +100,7 @@ snapshot() {
   cmp preview.yaml "$installed/.quickpack-adapted.yaml"
   # Compare symlinks as entries. Some upstream trees contain directory cycles.
   git diff --no-index --exit-code --no-ext-diff --no-textconv --quiet original upstream
-  python3 - "$installed" > inventory.txt <<'PYTHON'
+  qs_run_python_block python3 - "$installed" > inventory.txt <<'PYTHON'
 import hashlib, json, os, sys
 for root, dirs, files in os.walk(sys.argv[1], followlinks=False):
     dirs.sort()
@@ -226,7 +226,7 @@ if ! "$external"; then
   diff -r "$tmp/metal mirror-one/first" "$tmp/metal mirror-two/first"
   test ! -e "$tmp/metal mirror-one/.quickpack/libs/mlx_serve_primitives/docs"
 
-  python3 - "$tmp/metal one/first" "$tmp/metal mirror-one/first" "$tmp/metal mirror-one/revision.txt" "$mlx_sha" "$evidence_path" "$write_evidence" <<'PYTHON'
+  qs_run_python_block python3 - "$tmp/metal one/first" "$tmp/metal mirror-one/first" "$tmp/metal mirror-one/revision.txt" "$mlx_sha" "$evidence_path" "$write_evidence" <<'PYTHON'
 import copy, difflib, hashlib, json, sys
 from pathlib import Path
 

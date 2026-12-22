@@ -2477,7 +2477,7 @@ YAML
 "$qpk" lock --endpoint metal --device apple-m5-max
 # Tamper lock into M22 state: delete b's valid v1.3.0 suffixed slot and point nothing (or untagged HEAD) at b,
 # recomputing `resolution` so preflight reaches the warm transitive check!
-python3 - "$tmp/g6-m22/quickpack.lock" "$tmp/g6-m22/quickpack.yaml" "$qpk" <<'PY'
+qs_run_python_block python3 - "$tmp/g6-m22/quickpack.lock" "$tmp/g6-m22/quickpack.yaml" "$qpk" <<'PY'
 import hashlib, pathlib, re, struct, sys
 
 lock_p = pathlib.Path(sys.argv[1])

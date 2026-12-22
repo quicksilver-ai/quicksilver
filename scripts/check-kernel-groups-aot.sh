@@ -454,7 +454,7 @@ run_nvrtc_check() {
     local ktag="$2"
     local kmm="$3"
     local out_ptx="${TMP_DIR}/${ktag}_${kmm}_nvrtc_sm86.ptx"
-    python3 - "$NVRTC_LIB" "$INC_DIR/qs_kernel.h" "$ksrc" "$out_ptx" "$kmm" <<'PY'
+    qs_run_python_block python3 - "$NVRTC_LIB" "$INC_DIR/qs_kernel.h" "$ksrc" "$out_ptx" "$kmm" <<'PY'
 import ctypes, sys
 lib_path, hdr_path, src_path, out_path, mode = sys.argv[1:6]
 hdr = open(hdr_path, "r", encoding="utf-8").read()

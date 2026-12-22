@@ -21,7 +21,7 @@ openssl req -x509 -newkey rsa:2048 -keyout "$TMP/key.pem" -out "$TMP/cert.pem" \
   -days 1 -nodes -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
 
 PAYLOAD="$TMP/payload.bin"
-python3 - "$PAYLOAD" <<'PY'
+qs_run_python_block python3 - "$PAYLOAD" <<'PY'
 import sys
 with open(sys.argv[1], "wb") as fh:
     fh.write(b"quicksilver-pinned-archive-payload\n" * 200)
