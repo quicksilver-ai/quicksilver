@@ -1101,6 +1101,170 @@ test "gpu: quickgroup-fusion standalone RDNA routing kernels bit-exact parity vs
     }
 }
 
+test "gpu: quickgroup-llm qs_llm_argmax_partials_f32 bit-exact parity vs llm_ref (ties, -0/+0, NaN, +/-inf, subnormals, 0xffffffff)" {
+    const allocator = std.testing.allocator;
+    const kg_llm = @import("quickgroup_llm");
+    const fbits = struct {
+        fn f(bits: u32) f32 {
+            return @bitCast(bits);
+        }
+        fn u(val: f32) u32 {
+            return @bitCast(val);
+        }
+    };
+
+    var ctx = try qs.Context.init(allocator);
+    defer ctx.deinit();
+
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_llm_argmax_partials_f32",
+        .msl_source = kg_llm.ARGMAX_PARTIALS_MSL,
+        .math_mode = .precise,
+    });
+
+    const pos_zero = fbits.f(0x0000_0000);
+    const neg_zero = fbits.f(0x8000_0000);
+    const pos_sub = fbits.f(0x0000_0001);
+    const neg_sub = fbits.f(0x8000_0001);
+    const pos_inf = fbits.f(0x7f80_0000);
+    const neg_inf = fbits.f(0xff80_0000);
+    const qnan_a = fbits.f(0x7fc0_0001);
+    const qnan_b = fbits.f(0xffc0_0007);
+    const snan = fbits.f(0x7f80_0001);
+
+    const runCase = struct {
+        fn call(
+            c: *qs.Context,
+            p_pso: qs.Pipeline,
+            alloc: std.mem.Allocator,
+            pval: []const f32,
+            pid: []const u32,
+            b: u32,
+            n: u32,
+        ) !void {
+            const total: usize = @as(usize, b) * @as(usize, n);
+            const ref_id = try alloc.alloc(u32, b);
+            defer alloc.free(ref_id);
+            const ref_val = try alloc.alloc(f32, b);
+            defer alloc.free(ref_val);
+            try qs.llm_ref.greedyArgmaxPartials(pval, pid, ref_id, ref_val, b, n);
+
+            var b_val = try qs.Buffer.alloc(c.dev, total * @sizeOf(f32));
+            defer b_val.deinit();
+            var b_id = try qs.Buffer.alloc(c.dev, total * @sizeOf(u32));
+            defer b_id.deinit();
+            var b_out_id = try qs.Buffer.alloc(c.dev, @as(usize, b) * @sizeOf(u32));
+            defer b_out_id.deinit();
+            var b_out_val = try qs.Buffer.alloc(c.dev, @as(usize, b) * @sizeOf(f32));
+            defer b_out_val.deinit();
+
+            @memcpy(b_val.sliceAs(f32, total).?, pval[0..total]);
+            @memcpy(b_id.sliceAs(u32, total).?, pid[0..total]);
+            @memset(b_out_id.sliceAs(u32, b).?, 0xDEAD_BEEF);
+            @memset(b_out_val.sliceAs(u32, b).?, 0xDEAD_BEEF);
+
+            const params: kg_llm.ArgmaxPartialsParams = .{ .B = b, .N = n };
+            var cb = try c.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            enc.setPipeline(p_pso);
+            try enc.setBufferHeld(b_val.raw, b_val.ownerHold().?, 0, 0);
+            try enc.setBufferHeld(b_id.raw, b_id.ownerHold().?, 0, 1);
+            try enc.setBufferHeld(b_out_id.raw, b_out_id.ownerHold().?, 0, 2);
+            try enc.setBufferHeld(b_out_val.raw, b_out_val.ownerHold().?, 0, 3);
+            try enc.setValue(kg_llm.ArgmaxPartialsParams, &params, 4);
+            try enc.dispatchThreadgroups(.{ b, 1, 1 }, .{ 256, 1, 1 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const got_id = b_out_id.sliceAs(u32, b).?;
+            const got_val = b_out_val.sliceAs(f32, b).?;
+            for (0..b) |bi| {
+                try std.testing.expectEqual(ref_id[bi], got_id[bi]);
+                try std.testing.expectEqual(fbits.u(ref_val[bi]), fbits.u(got_val[bi]));
+            }
+        }
+    }.call;
+
+    // 1. Deterministic edge-case batch (B=8, N=6):
+    //    row 0: exact finite ties with unsorted IDs incl. 0xffffffff -> lowest id wins
+    //    row 1: -0.0 (id=2) vs +0.0 (id=5) -> id=2 wins with -0.0 bits
+    //    row 2: +0.0 (id=2) vs -0.0 (id=5) -> id=2 wins with +0.0 bits
+    //    row 3: duplicate id=9 (-0.0 before +0.0) -> +0.0 wins
+    //    row 4: duplicate id=9 (+0.0 before -0.0) -> +0.0 wins
+    //    row 5: NaN (id=0) vs -inf (id=0xffffffff) -> -inf beats NaN
+    //    row 6: all-NaN with duplicate id=5 -> lowest id, lowest raw bits
+    //    row 7: +inf tie vs +subnormal vs -subnormal -> lowest id +inf wins
+    {
+        const pval = [_]f32{
+            3.5,      4.25,     4.25,    4.25,    -1.0,   4.25,
+            neg_zero, pos_zero, -1.0,    neg_inf, qnan_a, neg_sub,
+            pos_zero, neg_zero, -1.0,    neg_inf, qnan_a, neg_sub,
+            neg_zero, pos_zero, neg_sub, neg_inf, qnan_a, -10.0,
+            pos_zero, neg_zero, neg_sub, neg_inf, qnan_a, -10.0,
+            qnan_a,   neg_inf,  snan,    qnan_b,  qnan_a, snan,
+            qnan_b,   snan,     qnan_a,  qnan_b,  qnan_a, snan,
+            pos_sub,  pos_inf,  neg_sub, pos_inf, qnan_a, std.math.floatMax(f32),
+        };
+        const pid = [_]u32{
+            0,  0xffff_ffff, 42, 7, 1, 99,
+            2,  5,           0,  1, 3, 4,
+            2,  5,           0,  1, 3, 4,
+            9,  9,           1,  2, 3, 4,
+            9,  9,           1,  2, 3, 4,
+            0,  0xffff_ffff, 1,  2, 3, 4,
+            10, 5,           5,  8, 9, 6,
+            0,  100,         1,  3, 2, 4,
+        };
+        try runCase(&ctx, pso, allocator, &pval, &pid, 8, 6);
+    }
+
+    // 2. Boundary & full-scale sizes N = 1, 2, 3, 31, 32, 33, 255, 256, 257, 515, 3157
+    //    plus reversed-row order invariance on GPU.
+    const sizes = [_]u32{ 1, 2, 3, 31, 32, 33, 255, 256, 257, 515, 3157 };
+    const specials = [_]f32{
+        qnan_a,   qnan_b,   snan,    neg_inf, -1000.0, -1.25,  neg_sub,
+        neg_zero, pos_zero, pos_sub, 1.25,    1.25,    1000.0, pos_inf,
+    };
+    var prng = std.Random.DefaultPrng.init(0x5153_4750_5541_5247);
+    const rng = prng.random();
+
+    for (sizes) |n| {
+        const b: u32 = 3;
+        const total: usize = @as(usize, b) * @as(usize, n);
+        const pv = try allocator.alloc(f32, total);
+        defer allocator.free(pv);
+        const pi = try allocator.alloc(u32, total);
+        defer allocator.free(pi);
+        const pv_rev = try allocator.alloc(f32, total);
+        defer allocator.free(pv_rev);
+        const pi_rev = try allocator.alloc(u32, total);
+        defer allocator.free(pi_rev);
+
+        for (0..b) |bi| {
+            for (0..n) |ni| {
+                const idx = bi * @as(usize, n) + ni;
+                if (bi == 0) {
+                    pv[idx] = specials[rng.intRangeLessThan(usize, 0, specials.len)];
+                    pi[idx] = if (ni % 17 == 0) 0xffff_ffff else rng.intRangeLessThan(u32, 0, 16);
+                } else if (bi == 1) {
+                    pv[idx] = if (ni % 2 == 0) qnan_a else qnan_b;
+                    pi[idx] = rng.int(u32);
+                } else {
+                    pv[idx] = if (ni % 2 == 0) neg_zero else pos_zero;
+                    pi[idx] = rng.intRangeLessThan(u32, 0, 32);
+                }
+            }
+            for (0..n) |ni| {
+                pv_rev[bi * @as(usize, n) + ni] = pv[bi * @as(usize, n) + (@as(usize, n) - 1 - ni)];
+                pi_rev[bi * @as(usize, n) + ni] = pi[bi * @as(usize, n) + (@as(usize, n) - 1 - ni)];
+            }
+        }
+
+        try runCase(&ctx, pso, allocator, pv, pi, b, n);
+        try runCase(&ctx, pso, allocator, pv_rev, pi_rev, b, n);
+    }
+}
+
 test "gpu: metal_units precompiled metallibs hit on Metal for all declared units and modes (B-T2)" {
     const allocator = std.testing.allocator;
     const kg_common = @import("quickgroup_common");
@@ -1160,13 +1324,28 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     const reg_count = mc.C.call(.qs_library_precompiled_count, .{});
     try std.testing.expectEqual(@as(c_int, @intCast(qs.metal_units.expectedPrecompiledEntryCount())), reg_count);
 
-    // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe).
+    // 2. Kernel-group LLM units through production bundle helpers (G01 precise, G02 mlx_safe) and argmax_partials.
+    const kg_llm = @import("quickgroup_llm");
     const core_b = qs.ext.llm.groupLlmCoreBundle(.metal, "qs_llm_greedy_argmax_bf16");
     _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, core_b);
     try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
         ctx.dev.raw,
         core_b.msl_source.?.ptr,
         core_b.msl_source.?.len,
+        ctx.dev.info.api_version,
+        @intFromEnum(qs.types.MathMode.precise),
+    }));
+    checks_run += 1;
+
+    _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "qs_llm_argmax_partials_f32",
+        .msl_source = kg_llm.ARGMAX_PARTIALS_MSL,
+        .math_mode = .precise,
+    });
+    try std.testing.expectEqual(@as(c_int, 1), mc.C.call(.qs_library_is_precompiled, .{
+        ctx.dev.raw,
+        kg_llm.ARGMAX_PARTIALS_MSL.ptr,
+        kg_llm.ARGMAX_PARTIALS_MSL.len,
         ctx.dev.info.api_version,
         @intFromEnum(qs.types.MathMode.precise),
     }));
@@ -1262,7 +1441,7 @@ test "gpu: metal_units precompiled metallibs hit on Metal for all declared units
     checks_run += 1;
 
     // 4. Metal 4 NAX units + Tier 2 collapsed split-K/fused/accum in BOTH precise and fast modes (L03/L04, L08-L10, C01, C02, I01, B-T6).
-    var expected_checks: usize = ops_checks.len + 7 + 2 + 1;
+    var expected_checks: usize = ops_checks.len + 8 + 2 + 1;
     for ([_]qs.types.MathMode{ .precise, .fast }) |mode| {
         const accum_src = qs.mlx_nax_gemm.SPLITK_ACCUM_SOURCE;
         _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
