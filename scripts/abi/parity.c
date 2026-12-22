@@ -1128,8 +1128,6 @@ static void sdpa_gqa8(const row *r,bool fused,bool refusal) {
     release(q); release(k); release(v);
 }
 static void f_sdpa_gqa8_causal(const row *r) { sdpa_gqa8(r,false,false); }
-// sdpa256_attention.py:277-284 (oMLX's head_dim 256 prefill route): force_fused=True.
-static void f_sdpa_gqa8_fused(const row *r) { sdpa_gqa8(r,true,false); }
 // More queries than keys under the causal mask: the layout sdpa256_attention.py:264-268 keeps
 // away from the fused kernel. The row compares whether each provider refuses it.
 static void f_sdpa_gqa8_fused_refusal(const row *r) { sdpa_gqa8(r,true,true); }

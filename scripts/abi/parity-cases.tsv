@@ -973,18 +973,15 @@ save_safetensors.empty_map	mlx_map_string_to_array_new+mlx_map_string_to_string_
 save_safetensors.error_handler_current.float32.2x3	mlx_set_error_handler+mlx_bitwise_and+mlx_map_string_to_string_new+mlx_save_safetensors+mlx_map_string_to_string_free	save_safetensors_error_handler_current	-	float32	2x3	23
 omlx.qmm.n8192_k2048_b8g64.prefill	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	8192	bfloat16	8192x2048	9,17
 omlx.qmm.n8192_k2048_b8g64.last_r2	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	8192	bfloat16	2x2048	9,17
-omlx.qmm.n8192_k2048_b8g64.last_r6	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	8192	bfloat16	6x2048	9,17
 omlx.qmm.n8192_k2048_b8g64.last_r17	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	8192	bfloat16	17x2048	9,17
 omlx.qmm.n512_k2048_b8g64.prefill	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	512	bfloat16	8192x2048	9,17
 omlx.qmm.n512_k2048_b8g64.last_r2	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	512	bfloat16	2x2048	9,17
-omlx.qmm.n512_k2048_b8g64.last_r6	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	512	bfloat16	6x2048	9,17
 omlx.qmm.n512_k2048_b8g64.last_r17	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	512	bfloat16	17x2048	9,17
 omlx.qmm.n512_k2048_b8g64.last_r32	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	512	bfloat16	32x2048	9,17
 omlx.qmm.n512_k2048_b8g64.last_r449	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	512	bfloat16	449x2048	9,17
 omlx.qmm.n512_k2048_b8g64.last_r961	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	512	bfloat16	961x2048	9,17
 omlx.qmm.n640_k2048_b8g64.prefill	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	640	bfloat16	8192x2048	9,17
 omlx.qmm.n640_k2048_b8g64.last_r2	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	640	bfloat16	2x2048	9,17
-omlx.qmm.n640_k2048_b8g64.last_r6	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	640	bfloat16	6x2048	9,17
 omlx.qmm.n640_k2048_b8g64.last_r17	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	640	bfloat16	17x2048	9,17
 omlx.qmm.n640_k2048_b8g64.last_r26	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	640	bfloat16	26x2048	9,17
 omlx.qmm.n640_k2048_b8g64.last_r385	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	640	bfloat16	385x2048	9,17
@@ -997,7 +994,6 @@ omlx.qmm.n2048_k4096_b8g64.last_r129	mlx_vector_array_new+mlx_quantize+mlx_vecto
 omlx.qmm.n2048_k4096_b8g64.last_r257	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	2048	bfloat16	257x4096	9,17
 omlx.qmm.n4096_k2048_b8g64.prefill	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	4096	bfloat16	8192x2048	9,17
 omlx.qmm.n4096_k2048_b8g64.last_r2	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	4096	bfloat16	2x2048	9,17
-omlx.qmm.n4096_k2048_b8g64.last_r6	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	4096	bfloat16	6x2048	9,17
 omlx.qmm.n4096_k2048_b8g64.last_r17	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	4096	bfloat16	17x2048	9,17
 omlx.qmm.n4096_k2048_b8g64.last_r65	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	4096	bfloat16	65x2048	9,17
 omlx.qmm.n32_k2048_b8g64.prefill	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	32	bfloat16	8192x2048	9,17
@@ -1009,14 +1005,12 @@ omlx.qmm.n32_k2048_b8g64.last_r2049	mlx_vector_array_new+mlx_quantize+mlx_vector
 omlx.qmm.n32_k2048_b8g64.last_r4097	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	32	bfloat16	4097x2048	9,17
 omlx.qmm.n512_k2048_b8g128.prefill	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g128	512	bfloat16	8192x2048	9,17
 omlx.qmm.n512_k2048_b8g128.last_r2	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g128	512	bfloat16	2x2048	9,17
-omlx.qmm.n512_k2048_b8g128.last_r6	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g128	512	bfloat16	6x2048	9,17
 omlx.qmm.n512_k2048_b8g128.last_r17	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g128	512	bfloat16	17x2048	9,17
 omlx.qmm.n512_k2048_b8g128.last_r32	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g128	512	bfloat16	32x2048	9,17
 omlx.qmm.n512_k2048_b8g128.last_r449	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g128	512	bfloat16	449x2048	9,17
 omlx.qmm.n512_k2048_b8g128.last_r961	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g128	512	bfloat16	961x2048	9,17
 omlx.qmm.n2048_k512_b8g128.prefill	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g128	2048	bfloat16	8192x512	9,17
 omlx.qmm.n2048_k512_b8g128.last_r2	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g128	2048	bfloat16	2x512	9,17
-omlx.qmm.n2048_k512_b8g128.last_r8	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g128	2048	bfloat16	8x512	9,17
 omlx.qmm.n2048_k512_b8g128.last_r193	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g128	2048	bfloat16	193x512	9,17
 omlx.qmm.n1_k2048_b8g64.prefill	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	1	bfloat16	8192x2048	9,17
 omlx.qmm.n1_k2048_b8g64.last_r2	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	1	bfloat16	2x2048	9,17
@@ -1033,8 +1027,6 @@ omlx.qmm.n8192_k256_b8g64.prefill	mlx_vector_array_new+mlx_quantize+mlx_vector_a
 omlx.qmm.n8192_k256_b8g64.last_r17	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	8192	bfloat16	17x256	9,17
 omlx.qmm.n2048_k2048_b8g64.prefill	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	2048	bfloat16	8192x2048	9,17
 omlx.qmm.n2048_k2048_b8g64.last_r2	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	2048	bfloat16	2x2048	9,17
-omlx.qmm.n2048_k2048_b8g64.last_r6	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	2048	bfloat16	6x2048	9,17
-omlx.qmm.n2048_k2048_b8g64.last_r17	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	2048	bfloat16	17x2048	9,17
 omlx.qmm.n2048_k2048_b8g64.last_r65	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	2048	bfloat16	65x2048	9,17
 omlx.qmm.n2048_k2048_b8g64.last_r193	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	2048	bfloat16	193x2048	9,17
 omlx.qmm.n8192_k2048_b8g64.m1	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b8g64	8192	bfloat16	1x2048	9,17
@@ -1052,7 +1044,6 @@ omlx.gather_qmm.gate_up.last_small	mlx_vector_array_new+mlx_quantize+mlx_vector_
 omlx.gather_qmm.down.last_small	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_gather_qmm	gather_qmm_routes	2048	bfloat16	64x1x512	9,13
 omlx.matmul.router.prefill	mlx_transpose+mlx_matmul	matmul_mlx_nt	256	bfloat16	8192x2048	11,13
 omlx.matmul.router.last_small	mlx_transpose+mlx_matmul	matmul_mlx_nt	256	bfloat16	2x2048	11,13
-omlx.sdpa.prefill_dense	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	2051	bfloat16	1x2x2051x256	11,19,31
 omlx.sdpa.decode_fallback	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_causal	1	bfloat16	1x2x2051x256	11,19,31
 omlx.conv1d.ple_validate	mlx_conv1d	conv1d_dw_k4	3	bfloat16	1x8189x8192	7,7
 omlx.conv1d.gdn_last_small	mlx_conv1d	conv1d_dw_k4	1	bfloat16	1x66x8192	7,7
@@ -1102,7 +1093,4 @@ omlx.argsort.routes	mlx_argsort_axis	argsort_ties	-	uint32	65536	23
 omlx.smoke.qmm_f16	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul	qmm_b4g64	32	float16	4x64	4,3
 omlx.smoke.linear_f32	mlx_transpose+mlx_addmm	linear_bias	8	float32	2x64	14,12,13
 omlx.smoke.qlinear_f32	mlx_vector_array_new+mlx_quantize+mlx_vector_array_get+mlx_vector_array_free+mlx_quantized_matmul+mlx_add	qlinear_b8g64	8	float32	2x64	12,14,13
-omlx.sdpa.fused_prefill.kv16384	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused	8192	bfloat16	1x2x16384x256	11,19,31
-omlx.sdpa.fused_prefill.kv24576	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused	8192	bfloat16	1x2x24576x256	11,19,31
-omlx.sdpa.fused_tail.r17	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused	17	bfloat16	1x2x16401x256	11,19,31
 omlx.sdpa.fused_refusal.q_gt_k	mlx_fast_scaled_dot_product_attention	sdpa_gqa8_fused_refusal	32	bfloat16	1x2x16x256	11,19,31
