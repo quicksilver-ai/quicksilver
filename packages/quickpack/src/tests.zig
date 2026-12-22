@@ -10607,6 +10607,58 @@ test "#749: files: shape fetches 64-hex rev and symbolic ref from SHA-256 git re
     }
 }
 
+test "#787: manifest {ext} library path resolves to host dynamicLibSuffix for cpu and fallback endpoints" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const root_prefix = repoRootPrefix(io);
+    const host_ext = @import("builtin").target.dynamicLibSuffix();
+
+    // 1. Shipped quickdevice manifest: both `cpu` (probed on macOS) and an unmapped
+    //    fallback endpoint like `vulkan` (on Linux) must resolve to the host's built suffix.
+    const qd_dir = try std.fmt.allocPrint(alloc, "{s}packages/quickdevice", .{root_prefix});
+    defer alloc.free(qd_dir);
+    const want_qd = try std.fmt.allocPrint(alloc, "zig-out/lib/libquickdevice{s}", .{host_ext});
+    defer alloc.free(want_qd);
+
+    for ([_][]const u8{ "cpu", "metal", "cuda", "vulkan", "default" }) |ep_name| {
+        var ep = (try dep_manifest.loadDepEntrypointAt(alloc, io, null, qd_dir, ep_name)) orelse return error.TestUnexpectedResult;
+        defer ep.deinit(alloc);
+        try std.testing.expectEqualStrings(want_qd, ep.library);
+    }
+
+    // 2. Installed package using `{ext}` expands cleanly in lookup.resolveEntrypoint and opens
+    //    the host-built shared library file on disk.
+    const lookup_mod = @import("lookup.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const proj = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/proj_ext", .{&tmp.sub_path});
+    defer alloc.free(proj);
+    try tmp.dir.createDirPath(io, "proj_ext/.quickpack/libs/extdemo/zig-out/lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "proj_ext/.quickpack/libs/extdemo/quickpack.yaml",
+        .data =
+        \\package:
+        \\  name: extdemo
+        \\  version: 0.1.0
+        \\entrypoints:
+        \\  default:
+        \\    library: zig-out/lib/libextdemo{ext}
+        \\    symbol: extdemo_init
+        \\
+        ,
+    });
+    const dummy_lib = try std.fmt.allocPrint(alloc, "proj_ext/.quickpack/libs/extdemo/zig-out/lib/libextdemo{s}", .{host_ext});
+    defer alloc.free(dummy_lib);
+    try tmp.dir.writeFile(io, .{ .sub_path = dummy_lib, .data = "dummy" });
+
+    var resolved = try lookup_mod.resolveEntrypoint(alloc, io, proj, "extdemo", "cpu");
+    defer resolved.deinit(alloc);
+    const want_suffix = try std.fmt.allocPrint(alloc, "/zig-out/lib/libextdemo{s}", .{host_ext});
+    defer alloc.free(want_suffix);
+    try std.testing.expect(std.mem.endsWith(u8, resolved.library_path, want_suffix));
+    try std.testing.expectEqualStrings("extdemo_init", resolved.symbol.?);
+}
+
 test {
     std.testing.refAllDecls(scanner);
     std.testing.refAllDecls(semver);
