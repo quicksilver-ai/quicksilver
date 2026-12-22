@@ -9,7 +9,7 @@
 //! - `containers/config_json`: `config.json` quantization-block parser (MLX, FP8, GPTQ, AWQ,
 //!   compressed-tensors, bitsandbytes, HINT)
 //! - `containers/manifest`: per-tensor override manifests and `ple_ngram_table.json`
-//! - `codecs`: Canonical scalar BF16/FP8/FP6/FP4 helpers, all 27 CPU reference block/row codecs, and scalar grids
+//! - `codecs`: Canonical scalar BF16/FP8/FP6/FP4 helpers, all 28 CPU reference block/row codecs, and scalar grids
 //! - `decode_cpu`: Borrowed weight row decoder to BF16 and symmetric grouped INT8
 //! - `descriptor`: Single-owner `WeightDescriptor`, `ExpertCollectionDescriptor`, `Encoding`, `StorageRefs`, `Diagnostic`
 //! - `detect`: Per-tensor mixed-format detection for GGUF and single/sharded Safetensors
@@ -93,6 +93,7 @@ pub const Hint4mBlock = codecs.hint.Hint4mBlock;
 pub const AffineQ4Block = codecs.mlx_affine.AffineQ4Block;
 pub const PackedQ4G64Matrix = codecs.mlx_affine.PackedQ4G64Matrix;
 pub const GgufQ8_0Block = codecs.gguf_codecs.GgufQ8_0Block;
+pub const Q8_1F32Block = codecs.gguf_codecs.Q8_1F32Block;
 pub const GgufQ4_0Block = codecs.gguf_codecs.GgufQ4_0Block;
 pub const GgufQ4KBlock = codecs.gguf_codecs.GgufQ4KBlock;
 pub const GgufQ5KBlock = codecs.gguf_codecs.GgufQ5KBlock;
@@ -128,6 +129,8 @@ pub const quantizeNvfp4 = codecs.ocp_mx.quantizeNvfp4;
 pub const dequantizeNvfp4 = codecs.ocp_mx.dequantizeNvfp4;
 pub const quantizeGgufQ8_0 = codecs.gguf_codecs.quantizeGgufQ8_0;
 pub const dequantizeGgufQ8_0 = codecs.gguf_codecs.dequantizeGgufQ8_0;
+pub const quantizeQ8_1F32 = codecs.gguf_codecs.quantizeQ8_1F32;
+pub const dequantizeQ8_1F32 = codecs.gguf_codecs.dequantizeQ8_1F32;
 pub const quantizeGgufQ4_0 = codecs.gguf_codecs.quantizeGgufQ4_0;
 pub const dequantizeGgufQ4_0 = codecs.gguf_codecs.dequantizeGgufQ4_0;
 pub const quantizeGgufQ4K = codecs.gguf_codecs.quantizeGgufQ4K;

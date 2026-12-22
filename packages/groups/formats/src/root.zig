@@ -12,12 +12,18 @@ const qf = @import("quickformats");
 
 pub const FORMATS_DECODE_SOURCE = formats_msl.FORMATS_DECODE_SOURCE;
 pub const FORMATS_MSL = formats_msl.FORMATS_MSL;
+pub const FORMATS_QUANT_SOURCE = formats_msl.FORMATS_QUANT_SOURCE;
+pub const FORMATS_QUANT_MSL = formats_msl.FORMATS_QUANT_MSL;
 
 pub const DECODE_ENTRIES = [_][]const u8{
     "qs_fmt_decode_fp8_e5m2_bf16",
     "qs_fmt_decode_gguf_q4_0_bf16",
     "qs_fmt_decode_gguf_q8_0_bf16",
     "qs_fmt_decode_gguf_q4_k_bf16",
+};
+
+pub const QUANT_ENTRIES = [_][]const u8{
+    "qs_fmt_quant_q8_1_f32",
 };
 
 /// Minimal ABI parameter block for `qs_fmt_decode_fp8_e5m2_bf16` (zero dead fields).
@@ -31,12 +37,19 @@ pub const GgufDecodeParams = extern struct {
     num_elems: u32,
 };
 
+/// Minimal ABI parameter block for `qs_fmt_quant_q8_1_f32` (zero dead fields).
+pub const Q8_1F32QuantParams = extern struct {
+    num_elems: u32,
+};
+
 comptime {
     if (@sizeOf(Fp8E5M2DecodeParams) != 8) @compileError("Fp8E5M2DecodeParams ABI size mismatch");
     if (@offsetOf(Fp8E5M2DecodeParams, "num_elems") != 0) @compileError("Fp8E5M2DecodeParams.num_elems offset mismatch");
     if (@offsetOf(Fp8E5M2DecodeParams, "group_size") != 4) @compileError("Fp8E5M2DecodeParams.group_size offset mismatch");
     if (@sizeOf(GgufDecodeParams) != 4) @compileError("GgufDecodeParams ABI size mismatch");
     if (@offsetOf(GgufDecodeParams, "num_elems") != 0) @compileError("GgufDecodeParams.num_elems offset mismatch");
+    if (@sizeOf(Q8_1F32QuantParams) != 4) @compileError("Q8_1F32QuantParams ABI size mismatch");
+    if (@offsetOf(Q8_1F32QuantParams, "num_elems") != 0) @compileError("Q8_1F32QuantParams.num_elems offset mismatch");
 }
 
 pub const BackendStatus = enum {
@@ -84,6 +97,13 @@ pub fn launchGeometryGgufQ8_0(num_elems: u32) LaunchGeometry {
 pub fn launchGeometryGgufQ4K(num_elems: u32) LaunchGeometry {
     const super_blocks = num_elems / 256;
     return .{ .kind = .threadgroups, .grid_x = super_blocks, .tg_x = 32 };
+}
+
+/// Single-owner launch geometry for F32 -> Q8_1 F32 (1 threadgroup of 32 threads per 32-element 40-byte block).
+/// Preconditions (enforced by caller): `num_elems % 32 == 0`; `out` binding 4-byte aligned.
+pub fn launchGeometryQ8_1F32(num_elems: u32) LaunchGeometry {
+    const blocks = num_elems / 32;
+    return .{ .kind = .threadgroups, .grid_x = blocks, .tg_x = 32 };
 }
 
 pub const SupportRow = struct {
@@ -137,14 +157,34 @@ pub const FORMAT_SUPPORT_MATRIX = [_]SupportRow{
     },
 };
 
+/// Single-source activation quantize support matrix: CUDA and RDNA stay `.pending_hardware`
+/// until physical hardware parity runs pass on CUDA and RDNA hardware.
+pub const QUANT_SUPPORT_MATRIX = [_]SupportRow{
+    .{
+        .format = .q8_1_f32,
+        .entry = "qs_fmt_quant_q8_1_f32",
+        .origin = .new,
+        .consumer = "quickformats.gguf_codecs.quantizeQ8_1F32 + RDNA quantized GEMM/GEMV activation path (#207)",
+        .metal = .supported,
+        .cuda_ptx = .pending_hardware,
+        .rdna_hsaco = .pending_hardware,
+    },
+};
+
 pub fn assembleFormatsMsl(allocator: std.mem.Allocator) ![]u8 {
     return allocator.dupe(u8, FORMATS_MSL);
 }
 
+pub fn assembleFormatsQuantMsl(allocator: std.mem.Allocator) ![]u8 {
+    return allocator.dupe(u8, FORMATS_QUANT_MSL);
+}
+
 test "quickgroup-formats: support matrix, exact Metal attrs, and launch geometry invariants" {
     try std.testing.expectEqual(DECODE_ENTRIES.len, FORMAT_SUPPORT_MATRIX.len);
-    // Zero unused 6-arg QS_METAL_ATTRS in format decode kernels.
+    try std.testing.expectEqual(QUANT_ENTRIES.len, QUANT_SUPPORT_MATRIX.len);
+    // Zero unused 6-arg QS_METAL_ATTRS in format decode/quantize kernels.
     try std.testing.expect(std.mem.indexOf(u8, FORMATS_DECODE_SOURCE, "QS_METAL_ATTRS") == null);
+    try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, "QS_METAL_ATTRS") == null);
     // Single-owner GGUF Q4_0 / Q8_0 decode helpers live in qs_kernel.h (zero local redefinition).
     try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_gguf_q4_0_decode_pair(") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_common.QS_KERNEL_HEADER, "qs_gguf_q8_0_decode_val(") != null);
@@ -156,6 +196,12 @@ test "quickgroup-formats: support matrix, exact Metal attrs, and launch geometry
         try std.testing.expectEqual(BackendStatus.pending_hardware, row.rdna_hsaco);
         try std.testing.expect(row.consumer.len > 0);
         try std.testing.expect(std.mem.indexOf(u8, FORMATS_DECODE_SOURCE, row.entry) != null);
+    }
+    for (QUANT_SUPPORT_MATRIX) |row| {
+        try std.testing.expectEqual(BackendStatus.pending_hardware, row.cuda_ptx);
+        try std.testing.expectEqual(BackendStatus.pending_hardware, row.rdna_hsaco);
+        try std.testing.expect(row.consumer.len > 0);
+        try std.testing.expect(std.mem.indexOf(u8, FORMATS_QUANT_SOURCE, row.entry) != null);
     }
 
     const g_fp8 = launchGeometryFp8E5M2(515);
@@ -173,4 +219,8 @@ test "quickgroup-formats: support matrix, exact Metal attrs, and launch geometry
     const g_q4_k = launchGeometryGgufQ4K(8192);
     try std.testing.expectEqual(@as(u32, 32), g_q4_k.grid_x);
     try std.testing.expectEqual(@as(u32, 32), g_q4_k.tg_x);
+
+    const g_q8_1 = launchGeometryQ8_1F32(8192);
+    try std.testing.expectEqual(@as(u32, 256), g_q8_1.grid_x);
+    try std.testing.expectEqual(@as(u32, 32), g_q8_1.tg_x);
 }

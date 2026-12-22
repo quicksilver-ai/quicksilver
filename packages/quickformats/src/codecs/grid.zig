@@ -40,7 +40,7 @@ pub fn subGroupSize(fmt: QuantFormat) usize {
     return switch (fmt) {
         .fp16, .bf16 => 1,
         .nvfp4, .hint4l_g16_h256, .gguf_q6_k, .gguf_q3_k, .gguf_q2_k => 16,
-        .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4, .hint4m_g32_h256, .mlx_q4_g32, .gguf_q8_0, .gguf_q4_0, .gguf_q5_k, .gguf_q4_k => 32,
+        .mxfp8_e4m3, .mxfp6_e3m2, .mxfp4, .hint4m_g32_h256, .mlx_q4_g32, .gguf_q8_0, .q8_1_f32, .gguf_q4_0, .gguf_q5_k, .gguf_q4_k => 32,
         .mlx_q8_g64, .mlx_q6_g64, .mlx_q4_g64, .mlx_q3_g64, .mlx_q2_g64, .nf4_g64 => 64,
         .fp8_e4m3, .fp8_e5m2, .awq_int4_g128 => 128,
         .hint8_h256, .bitnet_i2_s => 256,
@@ -145,6 +145,11 @@ pub fn computeBlockParams(fmt: QuantFormat, blk_src: []const f32, out_params: []
         .mlx_q2_g64 => out_params[0] = affineParam(blk_src, 3.0),
         .gguf_q8_0 => {
             const d = common.roundToF16(common.finiteAmax(blk_src) / 127.0);
+            out_params[0] = .{ .kind = .uniform_int, .scale = d, .bias = 0.0, .qmin = -127.0, .qmax = 127.0 };
+        },
+        .q8_1_f32 => {
+            const inv_127: f32 = @bitCast(@as(u32, 0x3C01_0204));
+            const d = common.finiteAmax(blk_src) * inv_127;
             out_params[0] = .{ .kind = .uniform_int, .scale = d, .bias = 0.0, .qmin = -127.0, .qmax = 127.0 };
         },
         .gguf_q4_0 => {
