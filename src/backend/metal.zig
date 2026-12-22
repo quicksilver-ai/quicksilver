@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const qs_image_opts = @import("qs_image_opts");
 const qs_metal_c = @import("qs_metal_c");
+const objc_pool = @import("objc_pool");
 const qd_observe = @import("qd_observe");
 const capability = @import("capability");
 const types = @import("../types.zig");
@@ -16,32 +17,38 @@ const MathMode = types.MathMode;
 
 const is_macos = builtin.os.tag == .macos;
 
-const c_impl = struct {
+// Detect a C function declared exclusively under `#ifdef QS_ENABLE_TEST_PROBES` in
+// `src/c/qs_metal.h` rather than a command-line macro name so `translate-c` always emits it
+// when test probes are linked.
+const has_test_probes = @hasDecl(qs_metal_c, "qs_metal_set_residency_refresh_ms_override");
+const QsCmdBufCompletedFn = hal.CmdCompletedFn;
+
+const c_raw_probes = if (has_test_probes) struct {
+    pub extern "c" fn qs_metal_set_residency_refresh_ms_override(ms: c_long) void;
+    pub extern "c" fn qs_metal_reset_eager_imp_hits() void;
+    pub extern "c" fn qs_metal_eager_imp_hits() u64;
+    pub extern "c" fn qs_metal_test_autorelease_cfdata(tag: u32) void;
+    pub extern "c" fn qs_metal_test_unpooled_buffer_contents(buf: ?*anyopaque) ?*const anyopaque;
+    pub extern "c" fn qs_metal_test_is_debug_device(dev: ?*anyopaque) c_int;
+    pub extern "c" fn qs_queue_residency_stats(
+        queue: ?*anyopaque,
+        out_refs: ?*u32,
+        out_commits: ?*u64,
+        out_timer_fires: ?*u64,
+        out_dirty: ?*c_int,
+    ) c_int;
+    pub extern "c" fn qs_queue_residency_contains(queue: ?*anyopaque, buf: ?*anyopaque) c_int;
+    pub extern "c" fn qs_buffer_tracking_info(
+        buf: ?*anyopaque,
+        out_is_untracked: ?*c_int,
+        out_has_heap: ?*c_int,
+    ) c_int;
+    pub extern "c" fn qs_buffer_retain_count(buf: ?*anyopaque) usize;
+} else struct {};
+
+const c_raw = struct {
     pub extern "c" fn qs_metal_last_error() ?[*:0]const u8;
     pub extern "c" fn qs_metal_latch_eager_v2(enabled: c_int) c_int;
-    // Detect a C function declared exclusively under `#ifdef QS_ENABLE_TEST_PROBES` in
-    // `src/c/qs_metal.h` rather than a command-line macro name so `translate-c` always emits it
-    // when test probes are linked.
-    pub const has_test_probes = @hasDecl(qs_metal_c, "qs_metal_set_residency_refresh_ms_override");
-    pub const test_probes = if (has_test_probes) struct {
-        pub extern "c" fn qs_metal_set_residency_refresh_ms_override(ms: c_long) void;
-        pub extern "c" fn qs_metal_reset_eager_imp_hits() void;
-        pub extern "c" fn qs_metal_eager_imp_hits() u64;
-        pub extern "c" fn qs_queue_residency_stats(
-            queue: ?*anyopaque,
-            out_refs: ?*u32,
-            out_commits: ?*u64,
-            out_timer_fires: ?*u64,
-            out_dirty: ?*c_int,
-        ) c_int;
-        pub extern "c" fn qs_queue_residency_contains(queue: ?*anyopaque, buf: ?*anyopaque) c_int;
-        pub extern "c" fn qs_buffer_tracking_info(
-            buf: ?*anyopaque,
-            out_is_untracked: ?*c_int,
-            out_has_heap: ?*c_int,
-        ) c_int;
-        pub extern "c" fn qs_buffer_retain_count(buf: ?*anyopaque) usize;
-    } else struct {};
 
     pub extern "c" fn qs_device_default() ?*anyopaque;
     pub extern "c" fn qs_device_release(dev: ?*anyopaque) void;
@@ -161,13 +168,56 @@ const c_impl = struct {
     ) void;
     pub extern "c" fn qs_encoder_end(enc: ?*anyopaque) void;
 
-    pub const QsCmdBufCompletedFn = hal.CmdCompletedFn;
     pub extern "c" fn qs_metal_map_cmdbuf_status(mtl_status: c_int) c_int;
     pub extern "c" fn qs_cmdbuf_add_completed_handler(cb: ?*anyopaque, fn_ptr: QsCmdBufCompletedFn, ctx: ?*anyopaque) c_int;
     pub extern "c" fn qs_cmdbuf_commit(cb: ?*anyopaque) c_int;
     pub extern "c" fn qs_cmdbuf_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
     pub extern "c" fn qs_cmdbuf_commit_and_wait(cb: ?*anyopaque, out_gpu_start_s: ?*f64, out_gpu_end_s: ?*f64) c_int;
     pub extern "c" fn qs_cmdbuf_release(cb: ?*anyopaque) void;
+};
+
+/// Exact list of per-dispatch C entry points called without an autorelease pool (`#906`).
+/// Each entry is verified zero-autorelease by the 4-process GPU runtime measurement test
+/// (`QS_EAGER_V2` in {0, 1} × default / `MTL_DEBUG_LAYER=1`).
+/// Note: `qs_encoder_set_bytes` (2 autoreleases on serial encoder growth) and
+/// `qs_encoder_barrier_buffers` (5 autoreleases on concurrent encoder) were empirically caught
+/// autoreleasing under `MTL_DEBUG_LAYER=1` and therefore route through `C.call(...)`.
+const HOT = [_][]const u8{
+    "qs_encoder_set_pso",
+    "qs_encoder_set_buffer",
+    "qs_encoder_set_buffers",
+    "qs_encoder_set_tgmem",
+    "qs_encoder_dispatch_threadgroups",
+    "qs_encoder_dispatch_threads",
+};
+
+const C = objc_pool.Caller(c_raw, &HOT);
+const CP = objc_pool.Caller(c_raw_probes, &.{});
+const CP_measure = if (builtin.is_test and has_test_probes)
+    objc_pool.Caller(c_raw_probes, &.{
+        "qs_metal_test_autorelease_cfdata",
+        "qs_metal_test_unpooled_buffer_contents",
+    })
+else
+    struct {};
+const C_bench = if (builtin.is_test)
+    objc_pool.Caller(c_raw, &(HOT ++ [_][]const u8{
+        "qs_encoder_set_bytes",
+        "qs_encoder_barrier_buffers",
+    }))
+else
+    struct {};
+const root_C = C;
+const root_CP = CP;
+const root_CP_measure = CP_measure;
+const root_C_bench = C_bench;
+
+const test_c_export = struct {
+    pub const C = root_C;
+    pub const CP = root_CP;
+    pub const CP_measure = root_CP_measure;
+    pub const C_bench = root_C_bench;
+    pub const QsCmdBufCompletedFn = hal.CmdCompletedFn;
     pub const checkPrecompiledHitOrMissForTest = checkPrecompiledHitOrMiss;
     pub const bufferViewForVerify = verify_c_impl.bufferViewForVerify;
     pub const copyBufferToHostForVerify = verify_c_impl.copyBufferToHostForVerify;
@@ -178,8 +228,8 @@ const verify_c_impl = struct {
     /// host pointer (or `null` for `MTLStorageModePrivate`) and total backing byte length.
     pub fn bufferViewForVerify(buf: *anyopaque) struct { ptr: ?[*]const u8, len: usize } {
         if (comptime !is_macos) return .{ .ptr = null, .len = 0 };
-        const p = c_impl.qs_buffer_contents(buf);
-        const len = c_impl.qs_buffer_length(buf);
+        const p = C.call(.qs_buffer_contents, .{ buf });
+        const len = C.call(.qs_buffer_length, .{ buf });
         return .{
             .ptr = if (p) |raw| @ptrCast(raw) else null,
             .len = len,
@@ -191,7 +241,7 @@ const verify_c_impl = struct {
     pub fn copyBufferToHostForVerify(queue: *anyopaque, buf: *anyopaque, dst: []u8) Error!void {
         if (comptime !is_macos) return Error.UnsupportedOperation;
         if (dst.len == 0) return;
-        if (c_impl.qs_buffer_copy_to_host(queue, buf, dst.ptr, dst.len) != 0) {
+        if (C.call(.qs_buffer_copy_to_host, .{ queue, buf, dst.ptr, dst.len }) != 0) {
             return Error.CommandBufferExecutionFailed;
         }
     }
@@ -201,7 +251,7 @@ const verify_c_impl = struct {
 /// (PG-V1 / F8): non-test production callers MUST go through `hal.VTable` so host C never
 /// dereferences handles created by a dynamically loaded plugin.
 pub const c = if (builtin.is_test)
-    c_impl
+    test_c_export
 else if (qs_image_opts.verify_readonly_inputs)
     verify_c_impl
 else
@@ -233,13 +283,13 @@ fn registerPrecompiledLibraries() void {
     if (g_precompiled_registered.load(.monotonic) != 0) return;
     for (precompiled_metallibs.entries) |entry| {
         if (entry.metallib.len == 0) continue;
-        const rc = c_impl.qs_library_register_precompiled(
+        const rc = C.call(.qs_library_register_precompiled, .{
             &entry.source_sha256,
             entry.lang_ver,
             entry.math_mode,
             entry.metallib.ptr,
             entry.metallib.len,
-        );
+        });
         if (rc != 0) {
             if (comptime builtin.mode == .debug) {
                 @panic("qs_library_register_precompiled failed");
@@ -282,15 +332,15 @@ fn resolveMetalLangVer(dev: *anyopaque) Error!u32 {
 fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
     const eager_v2 = try hal.backendConfigEagerV2(cfg);
 
-    const raw = c_impl.qs_device_default() orelse return Error.NoMetalDevice;
+    const raw = C.call(.qs_device_default, .{}) orelse return Error.NoMetalDevice;
     const obs = qd_observe.observeDevice(raw) orelse {
-        c_impl.qs_device_release(raw);
+        C.call(.qs_device_release, .{ raw });
         return Error.DeviceInfoFailed;
     };
     // Latch C mirror strictly AFTER device creation and info succeed (F5 / rev 3 invariant 3:
     // a failing deviceInitDefault never latches).
     if (!latchEagerV2(eager_v2)) {
-        c_impl.qs_device_release(raw);
+        C.call(.qs_device_release, .{ raw });
         return Error.InvalidEnvValue;
     }
     const info = deviceInfoFromObservation(obs);
@@ -301,17 +351,17 @@ fn deviceInitDefault(cfg: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*a
 }
 
 fn deviceRelease(dev: *anyopaque) void {
-    c_impl.qs_device_release(dev);
+    C.call(.qs_device_release, .{ dev });
 }
 
 fn streamCreate(dev: *anyopaque) Error!*anyopaque {
-    return c_impl.qs_queue_create(dev) orelse Error.QueueCreateFailed;
+    return C.call(.qs_queue_create, .{ dev }) orelse Error.QueueCreateFailed;
 }
 
 fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
     if (out.len == 0) return "";
     if (comptime is_macos) {
-        const n = c_impl.qs_device_arch_name(dev_raw, out.ptr, out.len);
+        const n = C.call(.qs_device_arch_name, .{ dev_raw, out.ptr, out.len });
         if (n <= 0) return "";
         const len: usize = @min(@as(usize, @intCast(n)), out.len - 1);
         return out[0..len];
@@ -321,25 +371,25 @@ fn deviceArchName(dev_raw: *anyopaque, out: []u8) []const u8 {
 
 fn makeBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     if (comptime is_macos) {
-        c_impl.qs_queue_make_resident(stream_raw, buf_raw);
+        C.call(.qs_queue_make_resident, .{ stream_raw, buf_raw });
     }
 }
 
 fn purgeBuffer(buf_raw: *anyopaque) void {
     if (comptime is_macos) {
-        c_impl.qs_buffer_purge(buf_raw);
+        C.call(.qs_buffer_purge, .{ buf_raw });
     }
 }
 
 fn evictBufferResident(stream_raw: *anyopaque, buf_raw: *anyopaque) void {
     if (comptime is_macos) {
-        c_impl.qs_queue_evict_resident(stream_raw, buf_raw);
+        C.call(.qs_queue_evict_resident, .{ stream_raw, buf_raw });
     }
 }
 
 fn commitResidency(stream_raw: *anyopaque) void {
     if (comptime is_macos) {
-        c_impl.qs_queue_commit_residency(stream_raw);
+        C.call(.qs_queue_commit_residency, .{ stream_raw });
     }
 }
 
@@ -347,7 +397,7 @@ fn commitResidency(stream_raw: *anyopaque) void {
 /// Returns `true` on first latch, matching repeat, or non-macOS; `false` on conflict.
 fn latchEagerV2(enabled: bool) bool {
     if (comptime is_macos) {
-        return c_impl.qs_metal_latch_eager_v2(if (enabled) 1 else 0) == 0;
+        return C.call(.qs_metal_latch_eager_v2, .{ if (enabled) @as(c_int, 1) else @as(c_int, 0) }) == 0;
     }
     return true;
 }
@@ -373,8 +423,8 @@ pub fn setResidencyRefreshMsOverrideForTest(ms: ?u32) void {
         if (!builtin.is_test) @compileError("setResidencyRefreshMsOverrideForTest is test-only");
     }
     if (hal.registry.isDynamicallyLoaded(.metal)) return;
-    if (comptime is_macos and c_impl.has_test_probes) {
-        c_impl.test_probes.qs_metal_set_residency_refresh_ms_override(if (ms) |v| @as(c_long, @intCast(v)) else -1);
+    if (comptime is_macos and has_test_probes) {
+        CP.call(.qs_metal_set_residency_refresh_ms_override, .{ if (ms) |v| @as(c_long, @intCast(v)) else -1 });
     }
 }
 
@@ -383,7 +433,7 @@ pub fn supportsResidencySetsForTest(dev_raw: *anyopaque) bool {
         if (!builtin.is_test) @compileError("supportsResidencySetsForTest is test-only");
     }
     if (hal.registry.isDynamicallyLoaded(.metal)) return false;
-    if (comptime is_macos and c_impl.has_test_probes) {
+    if (comptime is_macos and has_test_probes) {
         const obs = qd_observe.observeDevice(dev_raw) orelse return false;
         return obs.supports_residency_sets != 0;
     }
@@ -395,12 +445,12 @@ pub fn residencyStatsForTest(stream_raw: *anyopaque) ?ResidencyStats {
         if (!builtin.is_test) @compileError("residencyStatsForTest is test-only");
     }
     if (hal.registry.isDynamicallyLoaded(.metal)) return null;
-    if (comptime is_macos and c_impl.has_test_probes) {
+    if (comptime is_macos and has_test_probes) {
         var refs: u32 = 0;
         var commits: u64 = 0;
         var timer_fires: u64 = 0;
         var dirty: c_int = 0;
-        if (c_impl.test_probes.qs_queue_residency_stats(stream_raw, &refs, &commits, &timer_fires, &dirty) != 0) return null;
+        if (CP.call(.qs_queue_residency_stats, .{ stream_raw, &refs, &commits, &timer_fires, &dirty }) != 0) return null;
         return .{
             .refs = refs,
             .commits = commits,
@@ -416,8 +466,8 @@ pub fn residencyContainsForTest(stream_raw: *anyopaque, buf_raw: *anyopaque) ?bo
         if (!builtin.is_test) @compileError("residencyContainsForTest is test-only");
     }
     if (hal.registry.isDynamicallyLoaded(.metal)) return null;
-    if (comptime is_macos and c_impl.has_test_probes) {
-        const rc = c_impl.test_probes.qs_queue_residency_contains(stream_raw, buf_raw);
+    if (comptime is_macos and has_test_probes) {
+        const rc = CP.call(.qs_queue_residency_contains, .{ stream_raw, buf_raw });
         if (rc < 0) return null;
         return rc != 0;
     }
@@ -429,14 +479,14 @@ pub fn bufferTrackingInfoForTest(buf_raw: *anyopaque) ?struct { is_untracked: bo
         if (!builtin.is_test) @compileError("bufferTrackingInfoForTest is test-only");
     }
     if (hal.registry.isDynamicallyLoaded(.metal)) return null;
-    if (comptime is_macos and c_impl.has_test_probes) {
+    if (comptime is_macos and has_test_probes) {
         var untracked: c_int = 0;
         var has_heap: c_int = 0;
-        if (c_impl.test_probes.qs_buffer_tracking_info(buf_raw, &untracked, &has_heap) != 0) return null;
+        if (CP.call(.qs_buffer_tracking_info, .{ buf_raw, &untracked, &has_heap }) != 0) return null;
         return .{
             .is_untracked = untracked != 0,
             .has_heap = has_heap != 0,
-            .retain_count = c_impl.test_probes.qs_buffer_retain_count(buf_raw),
+            .retain_count = CP.call(.qs_buffer_retain_count, .{ buf_raw }),
         };
     }
     return null;
@@ -447,8 +497,8 @@ pub fn resetEagerImpHitsForTest() void {
         if (!builtin.is_test) @compileError("resetEagerImpHitsForTest is test-only");
     }
     if (hal.registry.isDynamicallyLoaded(.metal)) return;
-    if (comptime is_macos and c_impl.has_test_probes) {
-        c_impl.test_probes.qs_metal_reset_eager_imp_hits();
+    if (comptime is_macos and has_test_probes) {
+        CP.call(.qs_metal_reset_eager_imp_hits, .{});
     }
 }
 
@@ -457,42 +507,42 @@ pub fn eagerImpHitsForTest() ?u64 {
         if (!builtin.is_test) @compileError("eagerImpHitsForTest is test-only");
     }
     if (hal.registry.isDynamicallyLoaded(.metal)) return null;
-    if (comptime is_macos and c_impl.has_test_probes) {
-        return c_impl.test_probes.qs_metal_eager_imp_hits();
+    if (comptime is_macos and has_test_probes) {
+        return CP.call(.qs_metal_eager_imp_hits, .{});
     }
     return null;
 }
 
 fn streamRelease(stream: *anyopaque) void {
-    c_impl.qs_queue_release(stream);
+    C.call(.qs_queue_release, .{ stream });
 }
 
 fn bufferAlloc(dev: *anyopaque, len: usize, domain: hal.MemoryDomain) Error!hal.RawBuffer {
     _ = domain;
     const actual_len = if (len == 0) types.MIN_METAL_BUFFER_LEN else len;
-    const raw = c_impl.qs_buffer_alloc(dev, actual_len) orelse return Error.BufferAllocFailed;
-    const contents = c_impl.qs_buffer_contents(raw) orelse {
-        c_impl.qs_buffer_release(raw);
+    const raw = C.call(.qs_buffer_alloc, .{ dev, actual_len }) orelse return Error.BufferAllocFailed;
+    const contents = C.call(.qs_buffer_contents, .{ raw }) orelse {
+        C.call(.qs_buffer_release, .{ raw });
         return Error.BufferAllocFailed;
     };
     return .{
         .raw = raw,
         .host_ptr = @ptrCast(contents),
-        .len = c_impl.qs_buffer_length(raw),
+        .len = C.call(.qs_buffer_length, .{ raw }),
         .domain = .unified_shared,
     };
 }
 
 fn bufferWrapHostNoCopy(dev: *anyopaque, aligned_ptr: *anyopaque, aligned_len: usize) Error!*anyopaque {
-    return c_impl.qs_buffer_wrap_nocopy(dev, aligned_ptr, aligned_len) orelse Error.BufferWrapFailed;
+    return C.call(.qs_buffer_wrap_nocopy, .{ dev, aligned_ptr, aligned_len }) orelse Error.BufferWrapFailed;
 }
 
 fn bufferRetain(buf: *anyopaque) ?*anyopaque {
-    return c_impl.qs_buffer_retain(buf);
+    return C.call(.qs_buffer_retain, .{ buf });
 }
 
 fn bufferRelease(buf: *anyopaque) void {
-    c_impl.qs_buffer_release(buf);
+    C.call(.qs_buffer_release, .{ buf });
 }
 
 fn copyH2D(_: *anyopaque, _: *anyopaque, dst_host_ptr: ?[*]u8, dst_len: usize, dst_off: usize, src: []const u8) Error!void {
@@ -528,7 +578,7 @@ fn checkPrecompiledHitOrMiss(
 ) bool {
     if (!precompile_enabled or hit) return false;
     if (!metal_units.expectsPrecompiled(source, mu_mode)) return false;
-    const misses = c_impl.qs_library_record_precompiled_miss();
+    const misses = C.call(.qs_library_record_precompiled_miss, .{});
     if (panic_on_miss) {
         @panic("precompiled Metal unit missed AOT registry and fell back to JIT");
     }
@@ -581,6 +631,40 @@ fn compileMslWith(
     );
 }
 
+fn compileMslPooled(
+    dev: ?*anyopaque,
+    source: [*]const u8,
+    source_len: usize,
+    fn_name: [*:0]const u8,
+    lang_ver: u32,
+    math_mode: c_int,
+    jit_math_mode: u32,
+    macro_mask: u32,
+    constants: ?[*]const hal.FnConstant,
+    n_constants: u32,
+    out_max_tg_threads: ?*u32,
+    out_simd_width: ?*u32,
+    out_written_slots: ?*u32,
+    out_has_written_slots: ?*u8,
+) ?*anyopaque {
+    return C.call(.qs_pipeline_compile, .{
+        dev,
+        source,
+        source_len,
+        fn_name,
+        lang_ver,
+        math_mode,
+        jit_math_mode,
+        macro_mask,
+        constants,
+        n_constants,
+        out_max_tg_threads,
+        out_simd_width,
+        out_written_slots,
+        out_has_written_slots,
+    });
+}
+
 fn compileWithConstants(
     dev: *anyopaque,
     lang: hal.KernelLanguage,
@@ -598,7 +682,7 @@ fn compileWithConstants(
     const pso = switch (lang) {
         .msl => blk: {
             const compiled = try compileMslWith(
-                c_impl.qs_pipeline_compile,
+                compileMslPooled,
                 dev,
                 source,
                 fn_name_z,
@@ -617,29 +701,29 @@ fn compileWithConstants(
                     .relaxed => .relaxed,
                     .mlx_safe => .mlx_safe,
                 };
-                const hit = c_impl.qs_library_is_precompiled(dev, source.ptr, source.len, lang_ver, @intFromEnum(math_mode)) == 1;
+                const hit = C.call(.qs_library_is_precompiled, .{ dev, source.ptr, source.len, lang_ver, @intFromEnum(math_mode) }) == 1;
                 _ = checkPrecompiledHitOrMiss(true, source, mu_mode, hit, fn_name_z, comptime builtin.mode == .debug);
             }
             break :blk compiled;
         },
         .metallib => blk: {
             if (math_mode == .precise or math_mode == .mlx_safe) return Error.PipelineCompileFailed;
-            break :blk c_impl.qs_pipeline_compile_metallib(
+            break :blk C.call(.qs_pipeline_compile_metallib, .{
                 dev,
                 source.ptr,
                 source.len,
                 fn_name_z.ptr,
                 cs_ptr,
-                @intCast(constants.len),
+                @as(u32, @intCast(constants.len)),
                 &max_tg,
                 &simd_w,
                 &written_slots,
                 &has_written_slots,
-            );
+            });
         },
         else => return Error.UnsupportedOperation,
     } orelse return Error.PipelineCompileFailed;
-    const static_tg_bytes = c_impl.qs_pipeline_static_tg_memory_length(pso);
+    const static_tg_bytes = C.call(.qs_pipeline_static_tg_memory_length, .{ pso });
     return .{
         .raw = pso,
         .max_threads_per_block = max_tg,
@@ -671,51 +755,51 @@ fn kernelCompileFc(
 }
 
 fn kernelRelease(kernel: *anyopaque) void {
-    c_impl.qs_pipeline_release(kernel);
+    C.call(.qs_pipeline_release, .{ kernel });
 }
 
 fn eventCreate(dev: *anyopaque) Error!*anyopaque {
-    return c_impl.qs_shared_event_create(dev) orelse Error.SharedEventCreateFailed;
+    return C.call(.qs_shared_event_create, .{ dev }) orelse Error.SharedEventCreateFailed;
 }
 
 fn eventRelease(ev: *anyopaque) void {
-    c_impl.qs_shared_event_release(ev);
+    C.call(.qs_shared_event_release, .{ ev });
 }
 
 fn eventValue(ev: *anyopaque) u64 {
-    return c_impl.qs_shared_event_value(ev);
+    return C.call(.qs_shared_event_value, .{ ev });
 }
 
 fn eventSignalCpu(ev: *anyopaque, value: u64) void {
-    c_impl.qs_shared_event_signal_cpu(ev, value);
+    C.call(.qs_shared_event_signal_cpu, .{ ev, value });
 }
 
 fn cmdBegin(stream: *anyopaque, unretained: bool) Error!*anyopaque {
-    return c_impl.qs_cmdbuf_begin(stream, if (unretained) 1 else 0) orelse Error.CommandBufferBeginFailed;
+    return C.call(.qs_cmdbuf_begin, .{ stream, if (unretained) @as(c_int, 1) else @as(c_int, 0) }) orelse Error.CommandBufferBeginFailed;
 }
 
 fn cmdWaitEvent(cmd: *anyopaque, ev: *anyopaque, value: u64) Error!void {
-    if (c_impl.qs_cmdbuf_wait_shared_event(cmd, ev, value) != 0) return Error.SharedEventOpFailed;
+    if (C.call(.qs_cmdbuf_wait_shared_event, .{ cmd, ev, value }) != 0) return Error.SharedEventOpFailed;
 }
 
 fn cmdSignalEvent(cmd: *anyopaque, ev: *anyopaque, value: u64) Error!void {
-    if (c_impl.qs_cmdbuf_signal_shared_event(cmd, ev, value) != 0) return Error.SharedEventOpFailed;
+    if (C.call(.qs_cmdbuf_signal_shared_event, .{ cmd, ev, value }) != 0) return Error.SharedEventOpFailed;
 }
 
 fn cmdBeginCompute(cmd: *anyopaque) Error!*anyopaque {
-    return c_impl.qs_cmdbuf_begin_compute(cmd) orelse Error.EncoderBeginFailed;
+    return C.call(.qs_cmdbuf_begin_compute, .{ cmd }) orelse Error.EncoderBeginFailed;
 }
 
 fn cmdBeginComputeConcurrent(cmd: *anyopaque) Error!*anyopaque {
-    return c_impl.qs_cmdbuf_begin_compute_concurrent(cmd) orelse Error.EncoderBeginFailed;
+    return C.call(.qs_cmdbuf_begin_compute_concurrent, .{ cmd }) orelse Error.EncoderBeginFailed;
 }
 
 fn encSetKernel(enc: *anyopaque, kernel: *anyopaque) void {
-    c_impl.qs_encoder_set_pso(enc, kernel);
+    C.hot(.qs_encoder_set_pso, .{ enc, kernel });
 }
 
 fn encSetBuffer(enc: *anyopaque, buf: *anyopaque, offset: usize, slot: u32) void {
-    c_impl.qs_encoder_set_buffer(enc, buf, offset, slot);
+    C.hot(.qs_encoder_set_buffer, .{ enc, buf, offset, slot });
 }
 
 pub fn comptimeAssertSameLayout(comptime ZigT: type, comptime CT: type) void {
@@ -843,7 +927,7 @@ fn mapMetalReplayRc(rc: c_int) Error!void {
 }
 
 fn encSetBuffers(enc: *anyopaque, bufs: [*]const *anyopaque, offsets: [*]const usize, start_slot: u32, count: u32) Error!void {
-    return mapMetalReplayRc(c_impl.qs_encoder_set_buffers(enc, bufs, offsets, start_slot, count));
+    return mapMetalReplayRc(C.hot(.qs_encoder_set_buffers, .{ enc, bufs, offsets, start_slot, count }));
 }
 
 fn encReplayBatch(
@@ -858,7 +942,7 @@ fn encReplayBatch(
     n_patches: u32,
     barrier_mode: u8,
 ) Error!void {
-    const rc = c_impl.qs_encoder_replay_batch(
+    const rc = C.call(.qs_encoder_replay_batch, .{
         enc,
         cmds,
         n_cmds,
@@ -869,60 +953,60 @@ fn encReplayBatch(
         patches,
         n_patches,
         barrier_mode,
-    );
+    });
     return mapMetalReplayRc(rc);
 }
 
 fn encSetBytes(enc: *anyopaque, ptr: *const anyopaque, len: usize, slot: u32) void {
-    c_impl.qs_encoder_set_bytes(enc, ptr, len, slot);
+    C.call(.qs_encoder_set_bytes, .{ enc, ptr, len, slot });
 }
 
 fn encSetSharedMem(enc: *anyopaque, len: usize, slot: u32) void {
-    c_impl.qs_encoder_set_tgmem(enc, len, slot);
+    C.hot(.qs_encoder_set_tgmem, .{ enc, len, slot });
 }
 
 fn encBarrier(enc: *anyopaque) void {
-    c_impl.qs_encoder_barrier_buffers(enc);
+    C.call(.qs_encoder_barrier_buffers, .{ enc });
 }
 
 fn encLaunchBlocks(enc: *anyopaque, grid: [3]u32, block: [3]u32) void {
-    c_impl.qs_encoder_dispatch_threadgroups(enc, grid[0], grid[1], grid[2], block[0], block[1], block[2]);
+    C.hot(.qs_encoder_dispatch_threadgroups, .{ enc, grid[0], grid[1], grid[2], block[0], block[1], block[2] });
 }
 
 fn encLaunchThreads(enc: *anyopaque, grid: [3]u32, block: [3]u32) void {
-    c_impl.qs_encoder_dispatch_threads(enc, grid[0], grid[1], grid[2], block[0], block[1], block[2]);
+    C.hot(.qs_encoder_dispatch_threads, .{ enc, grid[0], grid[1], grid[2], block[0], block[1], block[2] });
 }
 
 fn encEnd(enc: *anyopaque) void {
-    c_impl.qs_encoder_end(enc);
+    C.call(.qs_encoder_end, .{ enc });
 }
 
 fn cmdAddCompletedHandler(cmd: *anyopaque, fn_ptr: hal.CmdCompletedFn, ctx: ?*anyopaque) Error!void {
-    if (c_impl.qs_cmdbuf_add_completed_handler(cmd, fn_ptr, ctx) != 0) return Error.CommandBufferCommitFailed;
+    if (C.call(.qs_cmdbuf_add_completed_handler, .{ cmd, fn_ptr, ctx }) != 0) return Error.CommandBufferCommitFailed;
 }
 
 fn cmdCommitAsync(cmd: *anyopaque) Error!void {
-    if (c_impl.qs_cmdbuf_commit(cmd) != 0) return Error.CommandBufferCommitFailed;
+    if (C.call(.qs_cmdbuf_commit, .{ cmd }) != 0) return Error.CommandBufferCommitFailed;
 }
 
 fn cmdWait(cmd: *anyopaque) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (c_impl.qs_cmdbuf_wait(cmd, &t.start_s, &t.end_s) != 0) return Error.CommandBufferExecutionFailed;
+    if (C.call(.qs_cmdbuf_wait, .{ cmd, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
     return t;
 }
 
 fn cmdCommitAndWait(cmd: *anyopaque) Error!hal.Timing {
     var t: hal.Timing = .{};
-    if (c_impl.qs_cmdbuf_commit_and_wait(cmd, &t.start_s, &t.end_s) != 0) return Error.CommandBufferExecutionFailed;
+    if (C.call(.qs_cmdbuf_commit_and_wait, .{ cmd, &t.start_s, &t.end_s }) != 0) return Error.CommandBufferExecutionFailed;
     return t;
 }
 
 fn cmdRelease(cmd: *anyopaque) void {
-    c_impl.qs_cmdbuf_release(cmd);
+    C.call(.qs_cmdbuf_release, .{ cmd });
 }
 
 fn lastError() []const u8 {
-    const ptr = c_impl.qs_metal_last_error() orelse return "";
+    const ptr = C.call(.qs_metal_last_error, .{}) orelse return "";
     return std.mem.span(ptr);
 }
 
