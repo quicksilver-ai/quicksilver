@@ -77,20 +77,26 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
     }
     // `path` requires the package folder to exist as an in-store directory;
     // `tree` and `why` open the store optionally only for display versions.
-    var st_opt: ?store.Store = blk_st: {
-        break :blk_st store.Store.openOptional(a, ".", .live) catch |err| switch (err) {
-            error.PathEscape => {
-                if (path) {
-                    std.debug.print("qpk path: store path is a symlink or wrong type\n", .{});
-                    return error.PathEscape;
-                }
-                break :blk_st null;
-            },
-            error.IoFailed => if (path) return error.IoFailed else break :blk_st null,
-            error.NotInstalled => break :blk_st null,
-        };
+    var opened_st = try store.Store.openOptional(a, ".", .live);
+    defer opened_st.deinit(a);
+    const st_opt: ?*const store.Store = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => null,
+        .wrong_type => |issue| blk_wt: {
+            if (path) {
+                std.debug.print("qpk path: store path {s} ({s})\n", .{ issue.reason, issue.path });
+                return error.PathEscape;
+            }
+            break :blk_wt null;
+        },
+        .unreadable => |issue| blk_ur: {
+            if (path) {
+                std.debug.print("qpk path: store path {s} ({s})\n", .{ issue.reason, issue.path });
+                return error.IoFailed;
+            }
+            break :blk_ur null;
+        },
     };
-    defer if (st_opt) |*s| s.close();
     var i: usize = 0;
     while (i < pending.count()) : (i += 1) {
         const name = pending.keys()[i];
@@ -105,24 +111,32 @@ pub fn run(a: std.mem.Allocator, io: std.Io, mode: Mode, target_name: ?[]const u
         if (path) {
             // Scripts open the printed path: require the folder to exist as an
             // in-store directory opened without following symlinks.
-            var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
-                error.NotInstalled => {
+            const s = st_opt orelse {
+                std.debug.print("qpk path: package '{s}' is not installed\n", .{e.name});
+                return error.NotInstalled;
+            };
+            var opened_pkg = try s.openPackage(e.kind, e.name);
+            defer opened_pkg.deinit(a);
+            switch (opened_pkg) {
+                .ok => {},
+                .missing => {
                     std.debug.print("qpk path: package '{s}' is not installed\n", .{e.name});
                     return error.NotInstalled;
                 },
-                error.PathEscape => {
-                    std.debug.print("qpk path: package folder for '{s}' is a symlink or wrong type\n", .{e.name});
+                .wrong_type => |issue| {
+                    std.debug.print("qpk path: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
                     return error.PathEscape;
                 },
-                error.IoFailed => return error.IoFailed,
-            };
-            pkg.close();
+                .unreadable => |issue| {
+                    std.debug.print("qpk path: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                    return error.IoFailed;
+                },
+            }
             try std.Io.File.stdout().writeStreamingAll(io, rel_path);
             try std.Io.File.stdout().writeStreamingAll(io, "\n");
             return;
         }
-        const st_ptr: ?*const store.Store = if (st_opt) |*s| s else null;
-        const ver_opt = try e.displayVersionAlloc(a, st_ptr);
+        const ver_opt = try e.displayVersionAlloc(a, st_opt);
         defer if (ver_opt) |v| a.free(v);
         var seen_parents: std.StringHashMapUnmanaged(void) = .empty;
         defer seen_parents.deinit(a);

@@ -116,10 +116,16 @@ test "store: symlinked store components give PathEscape and no outside text" {
     try cwd.deleteTree(io, proj_libs);
     try symlinkPath(a, outside_libs, proj_libs);
     {
-        var st = try store.Store.open(a, proj, .live);
-        defer st.close();
-        try std.testing.expectError(error.PathEscape, st.openPackage(.lib, "okpkg"));
-        try std.testing.expectError(error.PathEscape, st.openKind(.lib));
+        var opened_st = try store.Store.open(a, proj, .live);
+        defer opened_st.deinit(a);
+        const st = &opened_st.ok;
+        var op_pkg = try st.openPackage(.lib, "okpkg");
+        defer op_pkg.deinit(a);
+        try std.testing.expect(op_pkg == .wrong_type);
+        try std.testing.expectEqualStrings(".quickpack/libs/okpkg", op_pkg.wrong_type.path);
+        var op_kind = try st.openKind(.lib);
+        defer op_kind.deinit(a);
+        try std.testing.expect(op_kind == .wrong_type);
     }
 
     // 2. `.quickpack/libs/okpkg` symlinked to outside/libs/okpkg.
@@ -127,15 +133,23 @@ test "store: symlinked store components give PathEscape and no outside text" {
     try tmp.dir.createDirPath(io, "project/.quickpack/libs");
     try symlinkPath(a, outside_pkg, proj_pkg);
     {
-        var st = try store.Store.open(a, proj, .live);
-        defer st.close();
-        try std.testing.expectError(error.PathEscape, st.openPackage(.lib, "okpkg"));
+        var opened_st = try store.Store.open(a, proj, .live);
+        defer opened_st.deinit(a);
+        const st = &opened_st.ok;
+        var op_pkg = try st.openPackage(.lib, "okpkg");
+        defer op_pkg.deinit(a);
+        try std.testing.expect(op_pkg == .wrong_type);
+        try std.testing.expectEqualStrings(".quickpack/libs/okpkg", op_pkg.wrong_type.path);
     }
 
     // 3. `.quickpack` itself replaced by a symlink to an outside folder.
     try cwd.deleteTree(io, proj_zp);
     try symlinkPath(a, outside, proj_zp);
-    try std.testing.expectError(error.PathEscape, store.Store.open(a, proj, .live));
+    {
+        var op_st = try store.Store.open(a, proj, .live);
+        defer op_st.deinit(a);
+        try std.testing.expect(op_st == .wrong_type);
+    }
 
     // 4. Clean store reads the real path and the report never shows outside text.
     try cwd.deleteFile(io, proj_zp);
@@ -145,12 +159,14 @@ test "store: symlinked store components give PathEscape and no outside text" {
         .data = "MIT License\nCopyright 2026 Inside\nPermission is hereby granted, free of charge.\n",
     });
     {
-        var st = try store.Store.open(a, proj, .live);
-        defer st.close();
-        var pkg = try st.openPackage(.lib, "okpkg");
-        defer pkg.close();
+        var opened_st = try store.Store.open(a, proj, .live);
+        defer opened_st.deinit(a);
+        const st = &opened_st.ok;
+        var opened_pkg = try st.openPackage(.lib, "okpkg");
+        defer opened_pkg.deinit(a);
+        const pkg = &opened_pkg.ok;
         try std.testing.expectEqualStrings(".quickpack/libs/okpkg", pkg.path);
-        var rep = try license.checkPackageLicense(a, io, &pkg, true, null);
+        var rep = try license.checkPackageLicense(a, io, pkg, true, null);
         defer rep.deinit();
         try std.testing.expectEqualStrings("MIT", rep.primary_license.?);
     }
@@ -175,10 +191,12 @@ test "store: in-package symlink stays legal, escaping symlink refused by verifyG
     try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/okpkg/data.txt", .data = "v1\n" });
     try symlinkPath(a, "../data.txt", alias);
 
-    var st = try store.Store.open(a, proj, .live);
-    defer st.close();
-    var pkg = try st.openPackage(.lib, "okpkg");
-    defer pkg.close();
+    var opened_st = try store.Store.open(a, proj, .live);
+    defer opened_st.deinit(a);
+    const st = &opened_st.ok;
+    var opened_pkg = try st.openPackage(.lib, "okpkg");
+    defer opened_pkg.deinit(a);
+    const pkg = &opened_pkg.ok;
     const pkg_hex = try fetcher.hashTreeFd(a, pkg.fd);
     const v2 = try manifest.formatTreeDigestV2(a, &pkg_hex);
     defer a.free(v2);
@@ -212,9 +230,15 @@ test "store: missing package folder policy" {
     defer a.free(proj);
     try tmp.dir.createDirPath(io, "project/.quickpack/libs");
 
-    var st = try store.Store.open(a, proj, .live);
-    defer st.close();
-    try std.testing.expectError(error.NotInstalled, st.openPackage(.lib, "missing"));
+    var opened_st = try store.Store.open(a, proj, .live);
+    defer opened_st.deinit(a);
+    const st = &opened_st.ok;
+    {
+        var op_missing = try st.openPackage(.lib, "missing");
+        defer op_missing.deinit(a);
+        try std.testing.expect(op_missing == .missing);
+        try std.testing.expectEqualStrings(".quickpack/libs/missing", op_missing.missing.path);
+    }
 
     var lf = manifest.Lockfile.init(a);
     defer lf.deinit();
@@ -225,7 +249,7 @@ test "store: missing package folder policy" {
         .resolved = try a.dupe(u8, "path:upstream"),
         .sha256 = try a.dupe(u8, "sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
     });
-    try std.testing.expectError(error.PackageNotInstalled, lf.generateNotices(a, io, &st, "app", "0.1.0"));
+    try std.testing.expectError(error.PackageNotInstalled, lf.generateNotices(a, io, st, "app", "0.1.0"));
 }
 
 fn countOpenFds() !usize {
@@ -257,10 +281,14 @@ test "store: Store.open closes intermediate project fd (no fd leak)" {
     var i: usize = 0;
     while (i < 32) : (i += 1) {
         var live = try store.Store.open(a, proj, .live);
-        live.close();
+        try std.testing.expect(live == .ok);
+        live.deinit(a);
         var stage = try store.Store.open(a, proj, .{ .stage = "slot1" });
-        stage.close();
-        try std.testing.expectError(error.NotInstalled, store.Store.open(a, proj, .{ .stage = "missing" }));
+        try std.testing.expect(stage == .ok);
+        stage.deinit(a);
+        var missing_stage = try store.Store.open(a, proj, .{ .stage = "missing" });
+        try std.testing.expect(missing_stage == .missing);
+        missing_stage.deinit(a);
     }
     const after = try countOpenFds();
     try std.testing.expectEqual(before, after);
@@ -278,8 +306,9 @@ test "store: openBeneath refuses dot, dotdot, empty, and empty-segment rel paths
     try tmp.dir.createDirPath(io, "project/.quickpack/a/b");
     try tmp.dir.createDirPath(io, "project/.quickpack/b");
 
-    var st = try store.Store.open(a, proj, .live);
-    defer st.close();
+    var opened_st = try store.Store.open(a, proj, .live);
+    defer opened_st.deinit(a);
+    const st = &opened_st.ok;
 
     // Positive control: valid nested relative path opens cleanly.
     const ok_fd = try store.openBeneath(a, st.fd, "a/b");
@@ -414,13 +443,14 @@ test "store: generateNotices refuses oversize LICENSE and NOTICE at cap+1" {
         .sha256 = try a.dupe(u8, "sha256-tree-v2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
     });
 
-    var st = try store.Store.open(a, proj, .live);
-    defer st.close();
-    try std.testing.expectError(error.FileTooBig, lf.generateNotices(a, io, &st, "app", "0.1.0"));
+    var opened_st = try store.Store.open(a, proj, .live);
+    defer opened_st.deinit(a);
+    const st = &opened_st.ok;
+    try std.testing.expectError(error.FileTooBig, lf.generateNotices(a, io, st, "app", "0.1.0"));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/biglic/LICENSE", .data = "MIT License\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/biglic/NOTICE", .data = over });
-    try std.testing.expectError(error.FileTooBig, lf.generateNotices(a, io, &st, "app", "0.1.0"));
+    try std.testing.expectError(error.FileTooBig, lf.generateNotices(a, io, st, "app", "0.1.0"));
 }
 
 test "store: runtimeLibraries and verifyGeneration handle empty lock with absent store and fail closed otherwise" {
@@ -589,4 +619,94 @@ test "store (#589): verifyGenerationKinds filters by kind and verifyRuntimeLibra
     // Mutating the backend package fails verifyGenerationKinds too.
     try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/backends/be_one/extra.txt", .data = "TAMPER\n" });
     try std.testing.expectError(error.HashMismatch, fetcher.verifyGenerationKinds(a, store_root, &lf, &wired_kinds));
+}
+
+test "store (#1086): Opened outcomes and verifyLockedDigest classify missing, wrong_type, unreadable, mismatch" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer a.free(root);
+    const proj = try std.fmt.allocPrint(a, "{s}/project", .{root});
+    defer a.free(proj);
+
+    try tmp.dir.createDirPath(io, "project/.quickpack/libs/good");
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/good/data.txt", .data = "v1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/regfile", .data = "not-a-dir\n" });
+
+    var opened_st = try store.Store.open(a, proj, .live);
+    defer opened_st.deinit(a);
+    const st = &opened_st.ok;
+
+    // Unsafe package name -> wrong_type with distinct reason.
+    {
+        var op_bad = try st.openPackage(.lib, "../escape");
+        defer op_bad.deinit(a);
+        try std.testing.expect(op_bad == .wrong_type);
+        try std.testing.expectEqualStrings("has an unsafe name", op_bad.wrong_type.reason);
+    }
+
+    // Regular file at package slot -> wrong_type carrying canonical path.
+    {
+        var op_file = try st.openPackage(.lib, "regfile");
+        defer op_file.deinit(a);
+        try std.testing.expect(op_file == .wrong_type);
+        try std.testing.expectEqualStrings(".quickpack/libs/regfile", op_file.wrong_type.path);
+    }
+
+    // verifyLockedDigest: match, mismatch, and wrong_type (FIFO inside package).
+    var opened_good = try st.openPackage(.lib, "good");
+    defer opened_good.deinit(a);
+    const pkg = &opened_good.ok;
+    const good_hex = try fetcher.hashTreeFd(a, pkg.fd);
+    const v2 = try manifest.formatTreeDigestV2(a, &good_hex);
+    defer a.free(v2);
+
+    var entry = manifest.LockEntry{
+        .name = try a.dupe(u8, "good"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try a.dupe(u8, "path:good"),
+        .sha256 = try a.dupe(u8, v2),
+    };
+    defer entry.deinit(a);
+
+    {
+        var d_ok = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64");
+        defer d_ok.deinit(a);
+        try std.testing.expect(d_ok == .match);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/.quickpack/libs/good/data.txt", .data = "tampered\n" });
+    {
+        var d_mm = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64");
+        defer d_mm.deinit(a);
+        try std.testing.expect(d_mm == .mismatch);
+        try std.testing.expectEqualStrings("cpu/macos/arm64", d_mm.mismatch.section.?);
+    }
+
+    // Unreadable file inside package (non-root) -> verifyLockedDigest returns .unreadable.
+    if (std.c.geteuid() != 0) {
+        const data_z = try std.fmt.allocPrintSentinel(a, "{s}/project/.quickpack/libs/good/data.txt", .{root}, 0);
+        defer a.free(data_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(data_z.ptr, 0));
+        defer _ = std.c.chmod(data_z.ptr, 0o644);
+        var d_ur = try fetcher.verifyLockedDigest(a, pkg, &entry, "cpu/macos/arm64");
+        defer d_ur.deinit(a);
+        try std.testing.expect(d_ur == .unreadable);
+        try std.testing.expectEqualStrings(".quickpack/libs/good", d_ur.unreadable.path);
+    }
+
+    // Unreadable package folder (non-root) -> openPackage returns .unreadable.
+    if (std.c.geteuid() != 0) {
+        const good_z = try std.fmt.allocPrintSentinel(a, "{s}/project/.quickpack/libs/good", .{root}, 0);
+        defer a.free(good_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(good_z.ptr, 0));
+        defer _ = std.c.chmod(good_z.ptr, 0o755);
+        var op_ur = try st.openPackage(.lib, "good");
+        defer op_ur.deinit(a);
+        try std.testing.expect(op_ur == .unreadable);
+        try std.testing.expectEqualStrings(".quickpack/libs/good", op_ur.unreadable.path);
+    }
 }

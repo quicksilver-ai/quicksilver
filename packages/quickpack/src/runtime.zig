@@ -381,25 +381,29 @@ pub fn resolve(
     // 2. Project pin: `<cwd>/.quickpack/runtime` (current folder only, no parent walk).
     const store_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ env.cwd, manifest.STORE_DIR });
     defer allocator.free(store_path);
-    var store_opt = store.Store.openOptional(allocator, env.cwd, .live) catch {
-        try recordCandidate(allocator, invalid_candidate, store_path);
-        return error.PinSymlinkEscape;
-    };
-    defer if (store_opt) |*s| s.close();
-    if (store_opt) |s| {
-        const pin_st_opt = fsopen.statAnyOptional(allocator, s.fd, "runtime", .{
-            .source = .walk,
-            .max_bytes = 0,
-        }) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
+    var opened_store = try store.Store.openOptional(allocator, env.cwd, .live);
+    defer opened_store.deinit(allocator);
+    switch (opened_store) {
+        .ok => |s| {
+            const pin_st_opt = fsopen.statAnyOptional(allocator, s.fd, "runtime", .{
+                .source = .walk,
+                .max_bytes = 0,
+            }) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try recordCandidate(allocator, invalid_candidate, store_path);
+                return error.PinSymlinkEscape;
+            };
+            if (pin_st_opt != null) {
+                const pin_path = try std.fmt.allocPrint(allocator, "{s}/runtime", .{store_path});
+                defer allocator.free(pin_path);
+                return try resolveLinkSlot(allocator, io, env.home, s.fd, store_path, "runtime", pin_path, .project_pin, invalid_candidate);
+            }
+        },
+        .missing => {},
+        .wrong_type, .unreadable => {
             try recordCandidate(allocator, invalid_candidate, store_path);
             return error.PinSymlinkEscape;
-        };
-        if (pin_st_opt != null) {
-            const pin_path = try std.fmt.allocPrint(allocator, "{s}/runtime", .{store_path});
-            defer allocator.free(pin_path);
-            return try resolveLinkSlot(allocator, io, env.home, s.fd, store_path, "runtime", pin_path, .project_pin, invalid_candidate);
-        }
+        },
     }
 
     // 3. Global active runtime: `<home>/current` (empty QUICKPACK_HOME falls back to HOME;

@@ -532,7 +532,7 @@ fn runInstallWithGen(
         sort_lists = fm.sort_lists;
         switch (try resolution.preflight(io, &lf, fm.section, m, triple, fm.expected, offline)) {
             .warm => {
-                try fetcher.runtimeLibrariesForSection(allocator, manifest.STORE_DIR, fm.section, null);
+                try fetcher.runtimeLibrariesForSectionCmd(allocator, manifest.STORE_DIR, fm.section, "qpk install");
                 std.debug.print("qpk: verified {d} locked packages from local store\n", .{fm.section.entries.items.len});
                 return;
             },
@@ -709,20 +709,43 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             if (root_m.findDepConst(dep_name)) |d| {
                 found_via_manifest = true;
                 if (d.matchesEndpoint(triple.backend)) {
-                    var st = store.Store.open(allocator, ".", .live) catch |err| switch (err) {
-                        error.NotInstalled => null,
-                        else => return err,
-                    };
-                    defer if (st) |*s| s.close();
-                    if (st) |*s| {
-                        var pkg = s.openPackage(d.kind, d.name) catch |err| switch (err) {
-                            error.NotInstalled => null,
-                            else => return err,
-                        };
-                        defer if (pkg) |*p| p.close();
-                        if (pkg) |*p| {
-                            resolved_opt = try dep_manifest.loadDepEntrypoint(allocator, io, d, p, triple.backend);
-                        }
+                    var opened_st = try store.Store.open(allocator, ".", .live);
+                    defer opened_st.deinit(allocator);
+                    switch (opened_st) {
+                        .ok => |*s| {
+                            var opened_pkg = try s.openPackage(d.kind, d.name);
+                            defer opened_pkg.deinit(allocator);
+                            switch (opened_pkg) {
+                                .ok => |*p| {
+                                    resolved_opt = dep_manifest.loadDepEntrypoint(allocator, io, d, p, triple.backend) catch |err| {
+                                        if (err == error.IoFailed) {
+                                            std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ d.name, p.path });
+                                        } else if (err == error.PathEscape) {
+                                            std.debug.print("qpk resolve: package '{s}' ({s}) is a symlink or wrong type\n", .{ d.name, p.path });
+                                        }
+                                        return err;
+                                    };
+                                },
+                                .missing => {},
+                                .wrong_type => |issue| {
+                                    std.debug.print("qpk resolve: package folder for '{s}' {s} ({s})\n", .{ d.name, issue.reason, issue.path });
+                                    return error.PathEscape;
+                                },
+                                .unreadable => |issue| {
+                                    std.debug.print("qpk resolve: package folder for '{s}' {s} ({s})\n", .{ d.name, issue.reason, issue.path });
+                                    return error.IoFailed;
+                                },
+                            }
+                        },
+                        .missing => {},
+                        .wrong_type => |issue| {
+                            std.debug.print("qpk resolve: store path {s} ({s})\n", .{ issue.reason, issue.path });
+                            return error.PathEscape;
+                        },
+                        .unreadable => |issue| {
+                            std.debug.print("qpk resolve: store path {s} ({s})\n", .{ issue.reason, issue.path });
+                            return error.IoFailed;
+                        },
                     }
                 }
             }
@@ -730,40 +753,72 @@ fn cmdResolve(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
         // If not in root manifest, probe `.quickpack/<kind>/<dep>/quickpack.yaml`.
         if (!found_via_manifest) {
-            var st = store.Store.open(allocator, ".", .live) catch |err| switch (err) {
-                error.NotInstalled => null,
-                else => return err,
-            };
-            defer if (st) |*s| s.close();
-            if (st) |*s| {
-                for (manifest.DepKind.ALL) |kind| {
-                    var pkg = s.openPackage(kind, dep_name) catch |err| switch (err) {
-                        error.NotInstalled => continue,
-                        else => return err,
-                    };
-                    defer pkg.close();
-                    const ep_for_dep: []const u8 = if (active_endpoint_owned) |ae| ae else blk_dep_ep: {
-                        var pkg_m_opt = try dep_manifest.loadDepManifest(allocator, io, &pkg);
-                        defer if (pkg_m_opt) |*pm| pm.deinit();
-                        var tc = try target_context.resolveTargetContext(
-                            allocator,
-                            io,
-                            target_env,
-                            if (pkg_m_opt) |*pm| pm else null,
-                            explicit_ep,
-                            explicit_dev,
-                        );
-                        defer tc.deinit(allocator);
-                        const triple = tc.triple();
-                        recipe.printDeviceSummaryLine(triple, &tc.probe);
-                        active_endpoint_owned = try allocator.dupe(u8, triple.backend);
-                        break :blk_dep_ep active_endpoint_owned.?;
-                    };
-                    if (try dep_manifest.loadDepEntrypoint(allocator, io, null, &pkg, ep_for_dep)) |found_ep| {
-                        resolved_opt = found_ep;
-                        break;
+            var opened_st = try store.Store.open(allocator, ".", .live);
+            defer opened_st.deinit(allocator);
+            switch (opened_st) {
+                .ok => |*s| {
+                    for (manifest.DepKind.ALL) |kind| {
+                        var opened_pkg = try s.openPackage(kind, dep_name);
+                        defer opened_pkg.deinit(allocator);
+                        const pkg = switch (opened_pkg) {
+                            .ok => |*d| d,
+                            .missing => continue,
+                            .wrong_type => |issue| {
+                                std.debug.print("qpk resolve: package folder for '{s}' {s} ({s})\n", .{ dep_name, issue.reason, issue.path });
+                                return error.PathEscape;
+                            },
+                            .unreadable => |issue| {
+                                std.debug.print("qpk resolve: package folder for '{s}' {s} ({s})\n", .{ dep_name, issue.reason, issue.path });
+                                return error.IoFailed;
+                            },
+                        };
+                        const ep_for_dep: []const u8 = if (active_endpoint_owned) |ae| ae else blk_dep_ep: {
+                            var pkg_m_opt = dep_manifest.loadDepManifest(allocator, io, pkg) catch |err| {
+                                if (err == error.IoFailed) {
+                                    std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
+                                } else if (err == error.PathEscape) {
+                                    std.debug.print("qpk resolve: package '{s}' ({s}) is a symlink or wrong type\n", .{ dep_name, pkg.path });
+                                }
+                                return err;
+                            };
+                            defer if (pkg_m_opt) |*pm| pm.deinit();
+                            var tc = try target_context.resolveTargetContext(
+                                allocator,
+                                io,
+                                target_env,
+                                if (pkg_m_opt) |*pm| pm else null,
+                                explicit_ep,
+                                explicit_dev,
+                            );
+                            defer tc.deinit(allocator);
+                            const triple = tc.triple();
+                            recipe.printDeviceSummaryLine(triple, &tc.probe);
+                            active_endpoint_owned = try allocator.dupe(u8, triple.backend);
+                            break :blk_dep_ep active_endpoint_owned.?;
+                        };
+                        const found_ep_opt = dep_manifest.loadDepEntrypoint(allocator, io, null, pkg, ep_for_dep) catch |err| {
+                            if (err == error.IoFailed) {
+                                std.debug.print("qpk resolve: package '{s}' ({s}) is not readable\n", .{ dep_name, pkg.path });
+                            } else if (err == error.PathEscape) {
+                                std.debug.print("qpk resolve: package '{s}' ({s}) is a symlink or wrong type\n", .{ dep_name, pkg.path });
+                            }
+                            return err;
+                        };
+                        if (found_ep_opt) |found_ep| {
+                            resolved_opt = found_ep;
+                            break;
+                        }
                     }
-                }
+                },
+                .missing => {},
+                .wrong_type => |issue| {
+                    std.debug.print("qpk resolve: store path {s} ({s})\n", .{ issue.reason, issue.path });
+                    return error.PathEscape;
+                },
+                .unreadable => |issue| {
+                    std.debug.print("qpk resolve: store path {s} ({s})\n", .{ issue.reason, issue.path });
+                    return error.IoFailed;
+                },
             }
         }
     } else {
@@ -865,15 +920,20 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     // A symlinked store always fails PathEscape. A missing store is fine only
     // when the lock has no packages (checked before the loop); with entries it
     // fails as NotInstalled.
-    var st_opt = store.Store.openOptional(allocator, ".", .live) catch |err| switch (err) {
-        error.PathEscape => {
-            std.debug.print("qpk verify: FAIL {s}: store path is a symlink or wrong type\n", .{manifest.STORE_DIR});
+    var opened_st = try store.Store.openOptional(allocator, ".", .live);
+    defer opened_st.deinit(allocator);
+    const st_opt: ?*const store.Store = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => null,
+        .wrong_type => |issue| {
+            std.debug.print("qpk verify: FAIL {s}: store path {s} ({s})\n", .{ manifest.STORE_DIR, issue.reason, issue.path });
             return error.PathEscape;
         },
-        error.IoFailed => return error.IoFailed,
-        error.NotInstalled => null,
+        .unreadable => |issue| {
+            std.debug.print("qpk verify: FAIL {s}: store path {s} ({s})\n", .{ manifest.STORE_DIR, issue.reason, issue.path });
+            return error.IoFailed;
+        },
     };
-    defer if (st_opt) |*s| s.close();
 
     var tc = try target_context.resolveTargetContext(
         allocator,
@@ -920,28 +980,49 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     var ok: usize = 0;
     for (active_sec.entries.items) |*e| {
         const expected_hex = try manifest.validateLockedPin(e);
-        var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
-            error.NotInstalled => {
+        const s = st_opt orelse {
+            std.debug.print("qpk verify: FAIL {s}: package folder is not installed\n", .{e.name});
+            return error.NotInstalled;
+        };
+        var opened_pkg = try s.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(allocator);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => {
                 std.debug.print("qpk verify: FAIL {s}: package folder is not installed\n", .{e.name});
                 return error.NotInstalled;
             },
-            error.PathEscape => {
-                std.debug.print("qpk verify: FAIL {s}: package folder is a symlink or wrong type\n", .{e.name});
+            .wrong_type => |issue| {
+                std.debug.print("qpk verify: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
                 return error.PathEscape;
             },
-            error.IoFailed => return error.IoFailed,
+            .unreadable => |issue| {
+                std.debug.print("qpk verify: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
         };
-        defer pkg.close();
         fetcher.assertNoGitMetadataFd(allocator, pkg.fd) catch |err| {
             if (err == fetcher.FetchError.GitMetadataPath) {
                 std.debug.print("qpk verify: FAIL {s} ({s}): git metadata entry found inside installed package; reinstall with `qpk lock && qpk install`\n", .{ e.name, pkg.path });
             }
             return err;
         };
-        const got = try fetcher.hashTreeFd(allocator, pkg.fd);
-        if (!std.ascii.eqlIgnoreCase(expected_hex, &got)) {
-            std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, e.sha256, got });
-            return error.HashMismatch;
+        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, active_sec.key);
+        defer digest_out.deinit(allocator);
+        switch (digest_out) {
+            .match => {},
+            .mismatch => |mm| {
+                std.debug.print("qpk verify: FAIL {s} ({s}): expected {s}, got {s}\n", .{ e.name, pkg.path, mm.expected, mm.actual });
+                return error.HashMismatch;
+            },
+            .wrong_type => |issue| {
+                std.debug.print("qpk verify: FAIL {s}: {s} {s}\n", .{ e.name, issue.path, issue.reason });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                std.debug.print("qpk verify: FAIL {s}: {s} {s}\n", .{ e.name, issue.path, issue.reason });
+                return error.IoFailed;
+            },
         }
         // Verify every locked patch file bit-for-bit through the single patchsrc owner.
         // Missing, unreadable, symlinked, oversize, and tampered patches all produce one
@@ -972,7 +1053,7 @@ fn cmdVerify(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.debug.print(")\n", .{});
         ok += 1;
     }
-    try fetcher.runtimeLibrariesForSection(allocator, manifest.STORE_DIR, active_sec, null);
+    try fetcher.runtimeLibrariesForSectionCmd(allocator, manifest.STORE_DIR, active_sec, "qpk verify");
     std.debug.print("qpk verify: all {d} package(s) verified bit-for-bit.\n", .{ok});
 }
 
@@ -1043,37 +1124,25 @@ fn selectTargetLockSection(
     return .{ .entries = sec.entries.items, .section_key = sec.key };
 }
 
-fn entryDigestMatches(
-    allocator: std.mem.Allocator,
-    cmd: []const u8,
-    section_key: ?[]const u8,
-    e: *const manifest.LockEntry,
-    pkg_fd: std.posix.fd_t,
-) !bool {
-    const expected_hex = try manifest.validateLockedPin(e);
-    const actual_hex = try fetcher.hashTreeFd(allocator, pkg_fd);
-    if (!std.ascii.eqlIgnoreCase(&actual_hex, expected_hex)) {
-        if (section_key) |sk| {
-            std.debug.print("{s}: FAIL {s}: installed package does not match locked digest for section {s} (expected {s}, got {s}{s})\n", .{
-                cmd,
-                e.name,
-                sk,
-                e.sha256,
-                manifest.TREE_DIGEST_PREFIX,
-                actual_hex,
-            });
-        } else {
-            std.debug.print("{s}: FAIL {s}: installed package does not match locked digest (expected {s}, got {s}{s})\n", .{
-                cmd,
-                e.name,
-                e.sha256,
-                manifest.TREE_DIGEST_PREFIX,
-                actual_hex,
-            });
-        }
-        return false;
+fn printDigestMismatch(cmd: []const u8, e: *const manifest.LockEntry, mm: fetcher.DigestMismatch) void {
+    if (mm.section) |sk| {
+        std.debug.print("{s}: FAIL {s}: installed package does not match locked digest for section {s} (expected {s}, got {s}{s})\n", .{
+            cmd,
+            e.name,
+            sk,
+            mm.expected,
+            manifest.TREE_DIGEST_PREFIX,
+            mm.actual,
+        });
+    } else {
+        std.debug.print("{s}: FAIL {s}: installed package does not match locked digest (expected {s}, got {s}{s})\n", .{
+            cmd,
+            e.name,
+            mm.expected,
+            manifest.TREE_DIGEST_PREFIX,
+            mm.actual,
+        });
     }
-    return true;
 }
 
 fn verifyEntryDigest(
@@ -1081,10 +1150,24 @@ fn verifyEntryDigest(
     cmd: []const u8,
     section_key: ?[]const u8,
     e: *const manifest.LockEntry,
-    pkg_fd: std.posix.fd_t,
+    pkg: *const store.Dir,
 ) !void {
-    if (!try entryDigestMatches(allocator, cmd, section_key, e, pkg_fd)) {
-        return error.HashMismatch;
+    var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, section_key);
+    defer digest_out.deinit(allocator);
+    switch (digest_out) {
+        .match => {},
+        .mismatch => |mm| {
+            printDigestMismatch(cmd, e, mm);
+            return error.HashMismatch;
+        },
+        .wrong_type => |issue| {
+            std.debug.print("{s}: FAIL {s}: {s} {s}\n", .{ cmd, e.name, issue.path, issue.reason });
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            std.debug.print("{s}: FAIL {s}: {s} {s}\n", .{ cmd, e.name, issue.path, issue.reason });
+            return error.IoFailed;
+        },
     }
 }
 
@@ -1172,18 +1255,35 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     std.debug.print("License Compliance & Attribution Audit ({d} locked package(s)):\n", .{entries.len});
     var blocked_count: usize = 0;
     var missing_count: usize = 0;
-    var st_opt = store.Store.openOptional(allocator, ".", .live) catch |err| switch (err) {
-        error.PathEscape => {
-            std.debug.print("qpk licenses: store path is a symlink or wrong type\n", .{});
+    var opened_st = try store.Store.openOptional(allocator, ".", .live);
+    defer opened_st.deinit(allocator);
+    const st_opt: ?*const store.Store = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => null,
+        .wrong_type => |issue| {
+            std.debug.print("qpk licenses: store path {s} ({s})\n", .{ issue.reason, issue.path });
             return error.PathEscape;
         },
-        error.IoFailed => return error.IoFailed,
-        error.NotInstalled => null,
+        .unreadable => |issue| {
+            std.debug.print("qpk licenses: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
     };
-    defer if (st_opt) |*s| s.close();
     for (entries) |*e| {
-        var pkg = (if (st_opt) |*s| s.openPackage(e.kind, e.name) else error.NotInstalled) catch |err| switch (err) {
-            error.NotInstalled => {
+        const s = st_opt orelse {
+            std.debug.print("  [{s}] {s} ({s}): NOT INSTALLED\n", .{
+                e.kind.sectionPrefix(),
+                e.name,
+                if (e.isTransitive()) "transitive" else "direct",
+            });
+            missing_count += 1;
+            continue;
+        };
+        var opened_pkg = try s.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(allocator);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => {
                 std.debug.print("  [{s}] {s} ({s}): NOT INSTALLED\n", .{
                     e.kind.sectionPrefix(),
                     e.name,
@@ -1192,16 +1292,18 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
                 missing_count += 1;
                 continue;
             },
-            error.PathEscape => {
-                std.debug.print("qpk licenses: FAIL {s}: package folder is a symlink or wrong type\n", .{e.name});
+            .wrong_type => |issue| {
+                std.debug.print("qpk licenses: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
                 return error.PathEscape;
             },
-            error.IoFailed => return error.IoFailed,
+            .unreadable => |issue| {
+                std.debug.print("qpk licenses: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
         };
-        defer pkg.close();
-        try verifyEntryDigest(allocator, "qpk licenses", sel.section_key, e, pkg.fd);
+        try verifyEntryDigest(allocator, "qpk licenses", sel.section_key, e, pkg);
         const is_code = e.kind == .backend or e.kind == .kernel or e.kind == .lib;
-        var rep = try license.checkPackageLicense(allocator, io, &pkg, is_code, policy_opt);
+        var rep = try license.checkPackageLicense(allocator, io, pkg, is_code, policy_opt);
         defer rep.deinit();
         const spdx = rep.primary_license orelse "MISSING";
         const status = if (rep.blocked) "BLOCKED" else "OK";
@@ -1227,7 +1329,7 @@ fn cmdLicenses(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     if (write_notices) {
         const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
         const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
-        const st = if (st_opt) |*s| s else {
+        const st = st_opt orelse {
             std.debug.print("qpk licenses: package store not installed; no notices written\n", .{});
             std.process.exit(2);
         };
@@ -1278,24 +1380,44 @@ fn cmdNotices(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
     const proj_name = if (m_opt) |*m| m.name else "quicksilver-app";
     const proj_ver = if (m_opt) |*m| m.version else "0.1.0";
-    var st = store.Store.open(allocator, ".", .live) catch |err| switch (err) {
-        error.NotInstalled => {
+    var opened_st = try store.Store.open(allocator, ".", .live);
+    defer opened_st.deinit(allocator);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => {
             std.debug.print("qpk notices: package store not installed (run `qpk install` first)\n", .{});
             return error.NotInstalled;
         },
-        error.PathEscape => {
-            std.debug.print("qpk notices: store path is a symlink or wrong type\n", .{});
+        .wrong_type => |issue| {
+            std.debug.print("qpk notices: store path {s} ({s})\n", .{ issue.reason, issue.path });
             return error.PathEscape;
         },
-        error.IoFailed => return error.IoFailed,
+        .unreadable => |issue| {
+            std.debug.print("qpk notices: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
     };
-    defer st.close();
-    const notices_md = try manifest.generateNoticesForEntries(allocator, io, &st, proj_name, proj_ver, entries);
+    const notices_md = try manifest.generateNoticesForEntries(allocator, io, st, proj_name, proj_ver, entries);
     defer allocator.free(notices_md);
     for (entries) |*e| {
-        var pkg = try st.openPackage(e.kind, e.name);
-        defer pkg.close();
-        try verifyEntryDigest(allocator, "qpk notices", sel.section_key, e, pkg.fd);
+        var opened_pkg = try st.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(allocator);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => {
+                std.debug.print("qpk notices: package '{s}' is not installed\n", .{e.name});
+                return error.NotInstalled;
+            },
+            .wrong_type => |issue| {
+                std.debug.print("qpk notices: package folder for '{s}' is not accessible ({s}) ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                std.debug.print("qpk notices: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
+        };
+        try verifyEntryDigest(allocator, "qpk notices", sel.section_key, e, pkg);
     }
 
     if (write_file) {
@@ -1668,40 +1790,50 @@ fn validatePublishPackage(
     const pub_entries = sel.entries;
     try fetcher.validatePublishLockSection(allocator, &m, &lf, pub_entries);
 
-    var pst: ?store.Store = store.Store.openOptional(allocator, validate_dir, .live) catch |err| switch (err) {
-        error.PathEscape => {
-            std.debug.print("qpk publish: store path is a symlink or wrong type\n", .{});
+    var opened_pst = try store.Store.openOptional(allocator, validate_dir, .live);
+    defer opened_pst.deinit(allocator);
+    const pst: ?*const store.Store = switch (opened_pst) {
+        .ok => |*s| s,
+        .missing => null,
+        .wrong_type => |issue| {
+            std.debug.print("qpk publish: store path {s} ({s})\n", .{ issue.reason, issue.path });
             return error.PathEscape;
         },
-        error.IoFailed => return error.IoFailed,
-        error.NotInstalled => null,
+        .unreadable => |issue| {
+            std.debug.print("qpk publish: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
     };
-    defer if (pst) |*s| s.close();
     if (pst == null and pub_entries.len > 0) {
         std.debug.print("qpk publish: package store not installed\n", .{});
         return error.NotInstalled;
     }
 
     for (pub_entries) |*e| {
-        const s = if (pst) |*ps| ps else {
+        const s = pst orelse {
             std.debug.print("qpk publish: package store not installed\n", .{});
             return error.NotInstalled;
         };
-        var pkg = s.openPackage(e.kind, e.name) catch |err| switch (err) {
-            error.NotInstalled => {
+        var opened_pkg = try s.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(allocator);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => {
                 std.debug.print("qpk publish: package '{s}' not installed\n", .{e.name});
                 return error.NotInstalled;
             },
-            error.PathEscape => {
-                std.debug.print("qpk publish: package folder for '{s}' is a symlink or wrong type\n", .{e.name});
+            .wrong_type => |issue| {
+                std.debug.print("qpk publish: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
                 return error.PathEscape;
             },
-            error.IoFailed => return error.IoFailed,
+            .unreadable => |issue| {
+                std.debug.print("qpk publish: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                return error.IoFailed;
+            },
         };
-        defer pkg.close();
-        try verifyEntryDigest(allocator, "qpk publish", sel.section_key, e, pkg.fd);
+        try verifyEntryDigest(allocator, "qpk publish", sel.section_key, e, pkg);
         const is_code = e.kind == .backend or e.kind == .kernel or e.kind == .lib;
-        var rep = try license.checkPackageLicense(allocator, io, &pkg, is_code, policy_opt);
+        var rep = try license.checkPackageLicense(allocator, io, pkg, is_code, policy_opt);
         defer rep.deinit();
         if (rep.blocked) {
             std.debug.print("qpk: [LICENSE BLOCKED] '{s}' ({s}): detected '{s}' — {s}\n", .{
@@ -2391,7 +2523,6 @@ const ScanStoreTrust = struct {
     selected_entries: []const manifest.LockEntry = &.{},
     selected_section_key: ?[]const u8 = null,
     store_accessible: bool = false,
-    verify_io_failed: bool = false,
 
     fn deinit(self: *ScanStoreTrust, gpa: std.mem.Allocator) void {
         clearTrustedSet(gpa, &self.trusted_files);
@@ -2399,6 +2530,102 @@ const ScanStoreTrust = struct {
         if (self.view) |*v| v.deinit();
     }
 };
+
+const ScanEntriesMode = enum {
+    store_root,
+    project_root,
+};
+
+/// Single owner for scanning locked entries in `qpk scan` (both store-root and project-root).
+/// Checks every entry's open outcome and tree digest without letting one unreadable package
+/// suppress digest checks of the remaining entries.
+fn scanLockedEntries(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    entries: []const manifest.LockEntry,
+    section_key: ?[]const u8,
+    mode: ScanEntriesMode,
+    policy_opt: ?*const license.LicensePolicy,
+) !usize {
+    var high: usize = 0;
+    var opened_st = try store.Store.open(gpa, ".", .live);
+    defer opened_st.deinit(gpa);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => |issue| {
+            if (mode == .store_root and entries.len > 0) {
+                std.debug.print("[HIGH] {s} (package-missing): lock lists packages but the store is not installed\n", .{issue.path});
+                high += 1;
+            }
+            return high;
+        },
+        .wrong_type => |issue| {
+            std.debug.print("[HIGH] {s} (path-escape): store path {s}\n", .{ issue.path, issue.reason });
+            high += 1;
+            return high;
+        },
+        .unreadable => |issue| {
+            std.debug.print("[HIGH] {s} (store-unreadable): store path {s}\n", .{ issue.path, issue.reason });
+            high += 1;
+            return high;
+        },
+    };
+    for (entries) |*le| {
+        var opened_pkg = try st.openPackage(le.kind, le.name);
+        defer opened_pkg.deinit(gpa);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => |issue| {
+                if (mode == .store_root) {
+                    std.debug.print("[HIGH] {s} (package-missing): locked package folder is not installed\n", .{issue.path});
+                    high += 1;
+                }
+                continue;
+            },
+            .wrong_type => |issue| {
+                std.debug.print("[HIGH] {s} (path-escape): package folder {s}\n", .{ issue.path, issue.reason });
+                high += 1;
+                continue;
+            },
+            .unreadable => |issue| {
+                std.debug.print("[HIGH] {s} (store-unreadable): package folder {s}\n", .{ issue.path, issue.reason });
+                high += 1;
+                continue;
+            },
+        };
+        var digest_out = try fetcher.verifyLockedDigest(gpa, pkg, le, section_key);
+        defer digest_out.deinit(gpa);
+        switch (digest_out) {
+            .match => {},
+            .mismatch => |mm| {
+                printDigestMismatch("qpk scan", le, mm);
+                std.debug.print("[HIGH] {s} (digest-mismatch): HashMismatch against locked target section\n", .{pkg.path});
+                high += 1;
+            },
+            .wrong_type => |issue| {
+                std.debug.print("[HIGH] {s} (path-escape): package {s}\n", .{ issue.path, issue.reason });
+                high += 1;
+            },
+            .unreadable => |issue| {
+                std.debug.print("[HIGH] {s} (store-unreadable): package {s}\n", .{ issue.path, issue.reason });
+                high += 1;
+            },
+        }
+        if (mode == .store_root) {
+            var lrep = try license.checkPackageLicense(gpa, io, pkg, true, policy_opt);
+            defer lrep.deinit();
+            if (lrep.blocked) {
+                std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
+                    lrep.block_path orelse pkg.path,
+                    lrep.block_spdx orelse "UNKNOWN",
+                    lrep.block_reason orelse "disallowed license",
+                });
+                high += 1;
+            }
+        }
+    }
+    return high;
+}
 
 fn verifyStoreTrusted(
     gpa: std.mem.Allocator,
@@ -2479,7 +2706,6 @@ fn buildScanTrust(
     const verify_ok = blk_v: {
         verifyStoreTrusted(gpa, store_root_path, sel.entries, &out.trusted_files) catch |err| {
             if (err == error.OutOfMemory) return err;
-            if (err == error.IoFailed) out.verify_io_failed = true;
             clearTrustedSet(gpa, &out.trusted_files);
             std.debug.print("qpk scan: store verification failed ({s}); trusting no store binaries\n", .{@errorName(err)});
             break :blk_v false;
@@ -2594,95 +2820,26 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         total_medium += rep.medium_count;
 
         // Fail-closed store digest + license compliance check for the target section:
-        // store-wide when targeting the store root; present-package digest check + single-folder
-        // license check for project-root scans (preserving #692(i) on missing packages).
+        // single owner (`scanLockedEntries`) for both store-root and project-root scans.
         if (is_store_root) {
-            const store_entries = scan_trust.selected_entries;
-            var st = store.Store.open(gpa, ".", .live) catch |err| switch (err) {
-                error.NotInstalled => {
-                    if (store_entries.len > 0) {
-                        std.debug.print("[HIGH] {s} (package-missing): lock lists packages but the store is not installed\n", .{manifest.STORE_DIR});
-                        total_high += 1;
-                    }
-                    continue;
-                },
-                error.PathEscape => {
-                    std.debug.print("[HIGH] {s} (path-escape): store path is a symlink or wrong type\n", .{manifest.STORE_DIR});
-                    total_high += 1;
-                    continue;
-                },
-                error.IoFailed => {
-                    std.debug.print("[HIGH] {s} (store-unreadable): failed to open store\n", .{manifest.STORE_DIR});
-                    total_high += 1;
-                    continue;
-                },
-            };
-            defer st.close();
-            for (store_entries) |*le| {
-                var pkg = st.openPackage(le.kind, le.name) catch |err| switch (err) {
-                    error.NotInstalled => {
-                        const rel = try store.lockInstallPath(gpa, le.kind, le.name);
-                        defer gpa.free(rel);
-                        std.debug.print("[HIGH] {s} (package-missing): locked package folder is not installed\n", .{rel});
-                        total_high += 1;
-                        continue;
-                    },
-                    error.PathEscape => {
-                        const rel = try store.lockInstallPath(gpa, le.kind, le.name);
-                        defer gpa.free(rel);
-                        std.debug.print("[HIGH] {s} (path-escape): package folder is a symlink or wrong type\n", .{rel});
-                        total_high += 1;
-                        continue;
-                    },
-                    error.IoFailed => {
-                        const rel = try store.lockInstallPath(gpa, le.kind, le.name);
-                        defer gpa.free(rel);
-                        std.debug.print("[HIGH] {s} (store-unreadable): failed to open package folder\n", .{rel});
-                        total_high += 1;
-                        continue;
-                    },
-                };
-                defer pkg.close();
-                if (!scan_trust.verify_io_failed) {
-                    if (!try entryDigestMatches(gpa, "qpk scan", scan_trust.selected_section_key, le, pkg.fd)) {
-                        const rel = try store.lockInstallPath(gpa, le.kind, le.name);
-                        defer gpa.free(rel);
-                        std.debug.print("[HIGH] {s} (digest-mismatch): HashMismatch against locked target section\n", .{rel});
-                        total_high += 1;
-                    }
-                }
-                var lrep = try license.checkPackageLicense(gpa, io, &pkg, true, policy_opt);
-                defer lrep.deinit();
-                if (lrep.blocked) {
-                    std.debug.print("[HIGH] {s} (license-compliance): {s} — {s}\n", .{
-                        lrep.block_path orelse pkg.path,
-                        lrep.block_spdx orelse "UNKNOWN",
-                        lrep.block_reason orelse "disallowed license",
-                    });
-                    total_high += 1;
-                }
-            }
+            total_high += try scanLockedEntries(
+                gpa,
+                io,
+                scan_trust.selected_entries,
+                scan_trust.selected_section_key,
+                .store_root,
+                policy_opt,
+            );
         } else if (!rt.is_symlink) {
-            if (is_project_root and scan_trust.store_accessible and !scan_trust.verify_io_failed and scan_trust.selected_entries.len > 0) {
-                var st_opt = try store.Store.openOptional(gpa, ".", .live);
-                defer if (st_opt) |*s| s.close();
-                if (st_opt) |*st| {
-                    for (scan_trust.selected_entries) |*le| {
-                        const pkg_rel = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ le.kind.sectionPrefix(), le.name });
-                        defer gpa.free(pkg_rel);
-                        if ((try fsopen.statOptional(gpa, st.fd, pkg_rel, .{ .source = .project, .max_bytes = 0 }, .directory)) == null) {
-                            continue;
-                        }
-                        var pkg = try st.openPackage(le.kind, le.name);
-                        defer pkg.close();
-                        if (!try entryDigestMatches(gpa, "qpk scan", scan_trust.selected_section_key, le, pkg.fd)) {
-                            const rel = try store.lockInstallPath(gpa, le.kind, le.name);
-                            defer gpa.free(rel);
-                            std.debug.print("[HIGH] {s} (digest-mismatch): HashMismatch against locked target section\n", .{rel});
-                            total_high += 1;
-                        }
-                    }
-                }
+            if (is_project_root and scan_trust.selected_entries.len > 0) {
+                total_high += try scanLockedEntries(
+                    gpa,
+                    io,
+                    scan_trust.selected_entries,
+                    scan_trust.selected_section_key,
+                    .project_root,
+                    policy_opt,
+                );
             }
             const is_dir = if (fsopen.statNoFollow(gpa, fsopen.CWD, rt.path)) |st|
                 st.kind == .directory

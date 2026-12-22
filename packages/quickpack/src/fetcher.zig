@@ -695,6 +695,64 @@ pub fn hashTreeFd(allocator: Allocator, root_fd: std.posix.fd_t) FetchError![64]
     return std.fmt.bytesToHex(digest, .lower);
 }
 
+pub const DigestMismatch = struct {
+    expected: []const u8,
+    actual: [64]u8,
+    section: ?[]const u8,
+};
+
+pub const DigestOutcome = union(enum) {
+    match,
+    mismatch: DigestMismatch,
+    unreadable: store.OpenIssue,
+    wrong_type: store.OpenIssue,
+
+    pub fn deinit(self: *DigestOutcome, a: Allocator) void {
+        switch (self.*) {
+            .match, .mismatch => {},
+            .unreadable => |*issue| issue.deinit(a),
+            .wrong_type => |*issue| issue.deinit(a),
+        }
+    }
+};
+
+/// Verifies an opened package handle against its locked tree digest.
+/// Maps unreadable content to `.unreadable` and special files / depth escapes to
+/// `.wrong_type`, both carrying the package's store-relative path.
+pub fn verifyLockedDigest(
+    allocator: Allocator,
+    pkg: *const store.Dir,
+    entry: *const manifest.LockEntry,
+    section: ?[]const u8,
+) !DigestOutcome {
+    const expected_hex = try manifest.validateLockedPin(entry);
+    const actual_hex = hashTreeFd(allocator, pkg.fd) catch |err| switch (err) {
+        FetchError.OutOfMemory => return error.OutOfMemory,
+        FetchError.PathEscape => return .{
+            .wrong_type = .{
+                .path = try allocator.dupe(u8, pkg.path),
+                .reason = "contains a special file or unsafe path",
+            },
+        },
+        else => return .{
+            .unreadable = .{
+                .path = try allocator.dupe(u8, pkg.path),
+                .reason = "is not readable",
+            },
+        },
+    };
+    if (!std.ascii.eqlIgnoreCase(&actual_hex, expected_hex)) {
+        return .{
+            .mismatch = .{
+                .expected = entry.sha256,
+                .actual = actual_hex,
+                .section = section,
+            },
+        };
+    }
+    return .match;
+}
+
 const RelFileHash = struct { hash: [64]u8, mode: u32 };
 
 fn hashRelFile(allocator: Allocator, root_fd: std.posix.fd_t, rel: []const u8) FetchError!RelFileHash {
@@ -3301,11 +3359,19 @@ const GraphResolver = struct {
 
     fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, prefer_adapted: bool) ?[]u8 {
         const a = self.allocator;
-        var st = store.Store.openRoot(a, store_root) catch return null;
-        defer st.close();
-        var pkg = st.openPackage(kind, slot_name) catch return null;
-        defer pkg.close();
-        var pm_opt = dep_manifest.loadInstalledManifest(a, self.io, &pkg, prefer_adapted) catch return null;
+        var opened_st = store.Store.openRoot(a, store_root) catch return null;
+        defer opened_st.deinit(a);
+        const st = switch (opened_st) {
+            .ok => |*s| s,
+            .missing, .wrong_type, .unreadable => return null,
+        };
+        var opened_pkg = st.openPackage(kind, slot_name) catch return null;
+        defer opened_pkg.deinit(a);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing, .wrong_type, .unreadable => return null,
+        };
+        var pm_opt = dep_manifest.loadInstalledManifest(a, self.io, pkg, prefer_adapted) catch return null;
         defer if (pm_opt) |*pm| pm.deinit();
         if (pm_opt) |*pm| {
             if (semver.Version.parse(pm.version)) |_| {
@@ -3969,19 +4035,21 @@ const GraphResolver = struct {
         // Inspect staged package's manifest for transitive deps.
         const prefer_adapted = dep.effectiveAdapter() != .none;
         var child_manifest_opt: ?manifest.Manifest = blk_cm: {
-            var stage_store = store.Store.openRoot(a, manifest_store_root) catch |err| switch (err) {
-                error.NotInstalled => return FetchError.IoFailed,
-                error.PathEscape => return FetchError.PathEscape,
-                error.IoFailed => return FetchError.IoFailed,
+            var opened_stage = try store.Store.openRoot(a, manifest_store_root);
+            defer opened_stage.deinit(a);
+            const stage_store = switch (opened_stage) {
+                .ok => |*s| s,
+                .wrong_type => return FetchError.PathEscape,
+                .missing, .unreadable => return FetchError.IoFailed,
             };
-            defer stage_store.close();
-            var pkg_dir = stage_store.openPackage(dep.kind, manifest_pkg_name) catch |err| switch (err) {
-                error.NotInstalled => return FetchError.IoFailed,
-                error.PathEscape => return FetchError.PathEscape,
-                error.IoFailed => return FetchError.IoFailed,
+            var opened_pkg = try stage_store.openPackage(dep.kind, manifest_pkg_name);
+            defer opened_pkg.deinit(a);
+            const pkg_dir = switch (opened_pkg) {
+                .ok => |*d| d,
+                .wrong_type => return FetchError.PathEscape,
+                .missing, .unreadable => return FetchError.IoFailed,
             };
-            defer pkg_dir.close();
-            break :blk_cm dep_manifest.loadInstalledManifest(a, self.io, &pkg_dir, prefer_adapted) catch |err| switch (err) {
+            break :blk_cm dep_manifest.loadInstalledManifest(a, self.io, pkg_dir, prefer_adapted) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.InvalidSubdir => return FetchError.InvalidSubdir,
                 error.InvalidVersion => return FetchError.InvalidVersion,
@@ -5096,13 +5164,33 @@ fn storeHasExtraPackages(
 
     for (manifest.DepKind.ALL) |kind| {
         const prefix = kind.sectionPrefix();
-        if ((try fsopen.statOptional(a, st.fd, prefix, .{ .source = .walk, .max_bytes = 0 }, .directory)) == null) continue;
-        var kind_dir = try st.openKind(kind);
-        defer kind_dir.close();
+        var opened_kind = try st.openKind(kind);
+        defer opened_kind.deinit(a);
+        const kind_dir = switch (opened_kind) {
+            .ok => |*d| d,
+            .missing => continue,
+            .wrong_type, .unreadable => |issue| {
+                if (report_unexpected) {
+                    std.debug.print("qpk: store folder '{s}' {s}\n", .{ issue.path, issue.reason });
+                }
+                return true;
+            },
+        };
 
-        var it = kind_dir.iterate() catch |err| return storeErr(err);
+        var it = kind_dir.iterate() catch {
+            if (report_unexpected) {
+                std.debug.print("qpk: store folder '{s}' is not readable\n", .{kind_dir.path});
+            }
+            return true;
+        };
         defer it.deinit();
-        while (it.next() catch return error.IoFailed) |ent| {
+        while (it.next() catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (report_unexpected) {
+                std.debug.print("qpk: store folder '{s}' is not readable\n", .{kind_dir.path});
+            }
+            return true;
+        }) |ent| {
             // Flat wired backend shared libraries (`backends/lib*.dylib|.so`) are
             // verified strictly against `entries` by `runtimeLibrariesEntries`.
             if (kind == .backend and ent.kind != .directory) {
@@ -5158,24 +5246,27 @@ fn liveStoreMatchesTargetSection(
     a: Allocator,
     entries: []const manifest.LockEntry,
 ) !bool {
-    var live_st_opt = try store.Store.openOptional(a, ".", .live);
-    defer if (live_st_opt) |*st| st.close();
-    const live_st = if (live_st_opt) |*st| st else return entries.len == 0;
+    var opened_st = try store.Store.openOptional(a, ".", .live);
+    defer opened_st.deinit(a);
+    const live_st = switch (opened_st) {
+        .ok => |*st| st,
+        .missing => return entries.len == 0,
+        .wrong_type, .unreadable => return false,
+    };
     if (try storeHasExtraPackages(a, live_st, entries, false)) return false;
     for (entries) |*e| {
-        if (!manifest.isSafeName(e.name) or std.mem.indexOfScalar(u8, e.name, '/') != null) {
-            return error.PathEscape;
+        var opened_pkg = try live_st.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(a);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing, .wrong_type, .unreadable => return false,
+        };
+        var digest_out = try verifyLockedDigest(a, pkg, e, null);
+        defer digest_out.deinit(a);
+        switch (digest_out) {
+            .match => {},
+            .mismatch, .unreadable, .wrong_type => return false,
         }
-        const rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ e.kind.sectionPrefix(), e.name });
-        defer a.free(rel);
-        if ((try fsopen.statOptional(a, live_st.fd, rel, .{ .source = .project, .max_bytes = 0 }, .directory)) == null) {
-            return false;
-        }
-        const expected_hex = try manifest.validateLockedPin(e);
-        var pkg = try live_st.openPackage(e.kind, e.name);
-        defer pkg.close();
-        const digest = try hashTreeFd(a, pkg.fd);
-        if (!std.ascii.eqlIgnoreCase(&digest, expected_hex)) return false;
     }
     return true;
 }
@@ -5190,10 +5281,13 @@ fn verifySectionAgainstStore(
     report_unexpected: bool,
 ) !void {
     try verifyGenerationEntries(a, root, entries, &manifest.DepKind.ALL);
-    if ((try fsopen.statOptional(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 }, .directory)) != null) {
-        var st = try store.Store.openRoot(a, root);
-        defer st.close();
-        try verifyStoreHasNoExtraPackages(a, &st, entries, report_unexpected);
+    var opened_st = try store.Store.openRoot(a, root);
+    defer opened_st.deinit(a);
+    switch (opened_st) {
+        .ok => |*st| try verifyStoreHasNoExtraPackages(a, st, entries, report_unexpected),
+        .missing => {},
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
     }
     try runtimeLibrariesEntries(a, root, entries, null, null);
 }
@@ -5206,10 +5300,13 @@ fn reportUnexpectedOnTotalFailure(
     sections: []const manifest.LockSection,
 ) !void {
     if (sections.len == 0) return;
-    if ((try fsopen.statOptional(a, fsopen.CWD, root, .{ .source = .project, .max_bytes = 0 }, .directory)) != null) {
-        var st = try store.Store.openRoot(a, root);
-        defer st.close();
-        _ = try storeHasExtraPackages(a, &st, sections[0].entries.items, true);
+    var opened_st = try store.Store.openRoot(a, root);
+    defer opened_st.deinit(a);
+    switch (opened_st) {
+        .ok => |*st| _ = try storeHasExtraPackages(a, st, sections[0].entries.items, true),
+        .missing => {},
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
     }
 }
 
@@ -5344,6 +5441,7 @@ fn collectKindWiringMap(
     entries: []const manifest.LockEntry,
     kind: manifest.DepKind,
     suffix: []const u8,
+    cmd_prefix: ?[]const u8,
 ) !KindWiring {
     var wiring: KindWiring = .{};
     errdefer wiring.deinit(a);
@@ -5353,10 +5451,27 @@ fn collectKindWiringMap(
         if (!manifest.isSafeName(e.name)) return error.InvalidPath;
         var files: std.ArrayListUnmanaged([]u8) = undefined;
         {
-            var pkg = st.openPackage(kind, e.name) catch |err| switch (err) {
-                error.NotInstalled => return error.HashMismatch,
-                error.PathEscape => return error.PathEscape,
-                error.IoFailed => return error.IoFailed,
+            var opened_pkg = try st.openPackage(kind, e.name);
+            var pkg = switch (opened_pkg) {
+                .ok => |d| d,
+                .missing => |*issue| {
+                    issue.deinit(st.allocator);
+                    return error.HashMismatch;
+                },
+                .wrong_type => |*issue| {
+                    defer issue.deinit(st.allocator);
+                    if (cmd_prefix) |cmd| {
+                        std.debug.print("{s}: package folder for '{s}' {s} ({s})\n", .{ cmd, e.name, issue.reason, issue.path });
+                    }
+                    return error.PathEscape;
+                },
+                .unreadable => |*issue| {
+                    defer issue.deinit(st.allocator);
+                    if (cmd_prefix) |cmd| {
+                        std.debug.print("{s}: package folder for '{s}' {s} ({s})\n", .{ cmd, e.name, issue.reason, issue.path });
+                    }
+                    return error.IoFailed;
+                },
             };
             files = collectFilesInDir(a, &pkg) catch |err| {
                 pkg.close();
@@ -5412,38 +5527,61 @@ fn runtimeLibrariesImpl(
     entries: []const manifest.LockEntry,
     write_io: ?std.Io,
     out_trusted: ?*std.StringHashMapUnmanaged(void),
+    cmd_prefix: ?[]const u8,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const suffix = builtin.target.dynamicLibSuffix();
-    var st_opt: ?store.Store = store.Store.openRoot(a, root) catch |err| switch (err) {
-        error.NotInstalled => null,
-        error.PathEscape => return error.PathEscape,
-        error.IoFailed => return error.IoFailed,
+    var opened_st = try store.Store.openRoot(a, root);
+    defer opened_st.deinit(a);
+    const st: *const store.Store = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => {
+            for (entries) |e| {
+                if (e.kind == .backend or e.kind == .kernel) return error.HashMismatch;
+            }
+            return;
+        },
+        .wrong_type => |issue| {
+            if (cmd_prefix) |cmd| {
+                std.debug.print("{s}: store path {s} ({s})\n", .{ cmd, issue.reason, issue.path });
+            }
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            if (cmd_prefix) |cmd| {
+                std.debug.print("{s}: store path {s} ({s})\n", .{ cmd, issue.reason, issue.path });
+            }
+            return error.IoFailed;
+        },
     };
-    defer if (st_opt) |*st| st.close();
-    if (st_opt == null) {
-        for (entries) |e| {
-            if (e.kind == .backend or e.kind == .kernel) return error.HashMismatch;
-        }
-        return;
-    }
-    const st = &st_opt.?;
     const real_root: ?[]u8 = if (out_trusted != null) try realpathAlloc(a, root) else null;
 
     for ([_]manifest.DepKind{ .backend, .kernel }) |kind| {
         const flat_kind: store.FlatDir = if (kind == .backend) .backends else .plugins;
         const folder = try store.flatPath(a, root, flat_kind);
-        var wiring = try collectKindWiringMap(a, st, entries, kind, suffix);
+        var wiring = try collectKindWiringMap(a, st, entries, kind, suffix, cmd_prefix);
         defer wiring.deinit(a);
 
-        var flat_dir_opt: ?store.Dir = st.openFlat(flat_kind) catch |err| switch (err) {
-            error.NotInstalled => null,
-            error.PathEscape => return error.PathEscape,
-            error.IoFailed => return error.IoFailed,
+        var opened_flat = try st.openFlat(flat_kind);
+        defer opened_flat.deinit(a);
+        const flat_dir_opt: ?*const store.Dir = switch (opened_flat) {
+            .ok => |*d| d,
+            .missing => null,
+            .wrong_type => |issue| {
+                if (cmd_prefix) |cmd| {
+                    std.debug.print("{s}: store folder {s} ({s})\n", .{ cmd, issue.reason, issue.path });
+                }
+                return error.PathEscape;
+            },
+            .unreadable => |issue| {
+                if (cmd_prefix) |cmd| {
+                    std.debug.print("{s}: store folder {s} ({s})\n", .{ cmd, issue.reason, issue.path });
+                }
+                return error.IoFailed;
+            },
         };
-        defer if (flat_dir_opt) |*d| d.close();
         if (flat_dir_opt == null and wiring.expected.count() == 0) continue;
         if (write_io) |io| try std.Io.Dir.cwd().createDirPath(io, folder);
 
@@ -5451,7 +5589,7 @@ fn runtimeLibrariesImpl(
             // Read mode with expected libraries but no flat folder: mismatch.
             if (write_io == null and wiring.expected.count() > 0) return error.HashMismatch;
         } else {
-            const flat_dir = &flat_dir_opt.?;
+            const flat_dir = flat_dir_opt.?;
             var stale: std.ArrayListUnmanaged([]const u8) = .empty;
             if (flat_dir.iterate()) |it_val| {
                 var it = it_val;
@@ -5465,7 +5603,12 @@ fn runtimeLibrariesImpl(
                         try stale.append(a, path);
                     } else if (!wiring.expected.contains(name)) return error.HashMismatch;
                 }
-            } else |err| return storeErr(err);
+            } else |err| {
+                if (cmd_prefix) |cmd| {
+                    std.debug.print("{s}: store folder is not readable ({s})\n", .{ cmd, flat_dir.path });
+                }
+                return storeErr(err);
+            }
             if (write_io) |io| {
                 for (stale.items) |path| try std.Io.Dir.cwd().deleteFile(io, path);
             }
@@ -5489,7 +5632,7 @@ fn runtimeLibrariesImpl(
                     .copy_dst = dst,
                 });
             } else {
-                const flat_dir = &flat_dir_opt.?;
+                const flat_dir = flat_dir_opt.?;
                 var dst_f = fsopen.openFile(a, flat_dir.fd, name, .{
                     .source = .walk,
                     .max_bytes = std.math.maxInt(usize),
@@ -5527,7 +5670,7 @@ pub fn runtimeLibrariesEntries(
     write_io: ?std.Io,
     out_trusted: ?*std.StringHashMapUnmanaged(void),
 ) !void {
-    return runtimeLibrariesImpl(allocator, root, entries, write_io, out_trusted);
+    return runtimeLibrariesImpl(allocator, root, entries, write_io, out_trusted, null);
 }
 
 // The loader searches a flat directory. Every name must have exactly one
@@ -5535,11 +5678,20 @@ pub fn runtimeLibrariesEntries(
 // Read mode opens every package and the flat folder through handles; write mode
 // (under the writer lock) keeps `cp` on the package paths.
 pub fn runtimeLibraries(allocator: Allocator, root: []const u8, lf: *const manifest.Lockfile, write_io: ?std.Io) !void {
-    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), write_io, null);
+    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), write_io, null, null);
 }
 
 pub fn runtimeLibrariesForSection(allocator: Allocator, root: []const u8, sec: *const manifest.LockSection, write_io: ?std.Io) !void {
-    return runtimeLibrariesImpl(allocator, root, sec.entries.items, write_io, null);
+    return runtimeLibrariesImpl(allocator, root, sec.entries.items, write_io, null, null);
+}
+
+pub fn runtimeLibrariesForSectionCmd(
+    allocator: Allocator,
+    root: []const u8,
+    sec: *const manifest.LockSection,
+    cmd_prefix: []const u8,
+) !void {
+    return runtimeLibrariesImpl(allocator, root, sec.entries.items, null, null, cmd_prefix);
 }
 
 /// Verifies every wired runtime library in read mode and populates `out_trusted` with
@@ -5551,7 +5703,7 @@ pub fn verifyRuntimeLibrariesTrusted(
     lf: *const manifest.Lockfile,
     out_trusted: *std.StringHashMapUnmanaged(void),
 ) !void {
-    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), null, out_trusted);
+    return runtimeLibrariesImpl(allocator, root, lf.defaultEntries(), null, out_trusted, null);
 }
 
 fn kindMatchesFilter(kind: manifest.DepKind, kinds: ?[]const manifest.DepKind) bool {
@@ -5586,38 +5738,45 @@ pub fn verifyGenerationKinds(
     kinds: ?[]const manifest.DepKind,
 ) !void {
     const entries = lf.defaultEntries();
-    var st_opt: ?store.Store = store.Store.openRoot(a, root) catch |err| switch (err) {
-        error.NotInstalled => null,
-        error.PathEscape => return error.PathEscape,
-        error.IoFailed => return error.IoFailed,
+    var opened_st = try store.Store.openRoot(a, root);
+    defer opened_st.deinit(a);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => {
+            for (entries) |e| {
+                if (kindMatchesFilter(e.kind, kinds)) return error.HashMismatch;
+            }
+            return;
+        },
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
     };
-    defer if (st_opt) |*st| st.close();
-    if (st_opt == null) {
-        for (entries) |e| {
-            if (kindMatchesFilter(e.kind, kinds)) return error.HashMismatch;
-        }
-        return;
-    }
-    const st = &st_opt.?;
     for (entries) |e| {
         if (!kindMatchesFilter(e.kind, kinds)) continue;
-        const expected_hex = try manifest.validateLockedPin(&e);
-        var pkg = st.openPackage(e.kind, e.name) catch |err| switch (err) {
-            error.NotInstalled => return error.NotInstalled,
-            error.PathEscape => return error.PathEscape,
-            error.IoFailed => return error.IoFailed,
+        var opened_pkg = try st.openPackage(e.kind, e.name);
+        defer opened_pkg.deinit(a);
+        const pkg = switch (opened_pkg) {
+            .ok => |*d| d,
+            .missing => return error.NotInstalled,
+            .wrong_type => return error.PathEscape,
+            .unreadable => return error.IoFailed,
         };
-        defer pkg.close();
         // The realpath of the package folder is the containment root for the
         // in-package escaping-symlink check (kept; different invariant).
         const fs_path = try store.packagePath(a, root, e.kind, e.name);
         defer a.free(fs_path);
         const real = try realpathAlloc(a, fs_path);
         defer a.free(real);
-        try checkNoEscapingSymlinksDir(a, &pkg, real, "", 0);
+        try checkNoEscapingSymlinksDir(a, pkg, real, "", 0);
         try assertNoGitMetadataFd(a, pkg.fd);
-        const digest = try hashTreeFd(a, pkg.fd);
-        if (!std.ascii.eqlIgnoreCase(&digest, expected_hex)) return error.HashMismatch;
+        var digest_out = try verifyLockedDigest(a, pkg, &e, null);
+        defer digest_out.deinit(a);
+        switch (digest_out) {
+            .match => {},
+            .mismatch => return error.HashMismatch,
+            .wrong_type => return error.PathEscape,
+            .unreadable => return error.IoFailed,
+        }
     }
     if (kinds == null) {
         try verifyStoreHasNoExtraPackages(a, st, entries, true);
@@ -5652,6 +5811,16 @@ fn resetStageClean(a: Allocator, io: std.Io, stage: [:0]const u8, live_runtime: 
             .copy_src = live_runtime,
             .copy_dst = stage,
         });
+}
+
+/// Hashes the prior live store for rollback history. Returns `null` when the prior live
+/// store itself is unreadable or contains special files so a clean-walk install can replace
+/// a corrupt store without recording a broken rollback target.
+fn hashPriorLiveStoreOptional(allocator: Allocator, live_path: []const u8) Allocator.Error!?[64]u8 {
+    return sha256Path(allocator, live_path) catch |err| switch (err) {
+        FetchError.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
 }
 
 pub fn installTransactionalWithGen(
@@ -5814,9 +5983,15 @@ pub fn installTransactional(
     try verifyGenerationEntries(allocator, stage, working_lock.entries.items, null);
 
     // Attribute from the stage store, then serialize the lock with derived canonical paths.
-    var stage_store = store.Store.openRoot(a, stage) catch |err| return storeErr(err);
-    defer stage_store.close();
-    const notices = try manifest.generateNoticesForEntries(a, io, &stage_store, m.name, m.version, working_lock.entries.items);
+    var opened_stage = try store.Store.openRoot(a, stage);
+    defer opened_stage.deinit(a);
+    const stage_store = switch (opened_stage) {
+        .ok => |*s| s,
+        .missing => return FetchError.IoFailed,
+        .wrong_type => return FetchError.PathEscape,
+        .unreadable => return FetchError.IoFailed,
+    };
+    const notices = try manifest.generateNoticesForEntries(a, io, stage_store, m.name, m.version, working_lock.entries.items);
     try activation.writeFileDurable(a, io, try childPath(a, stage, "THIRD_PARTY_NOTICES.md"), notices);
 
     // A filtered operation can still cover the entire active project.
@@ -5901,15 +6076,18 @@ pub fn installTransactional(
 
     const lock = try lf.serialize(a);
     try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-lock"), lock);
-    try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-previous"), std.fs.path.basename(slot));
     var prior_lock_path: ?[]const u8 = null;
     if (old) |bytes| {
         const slot_lock = try childPath(a, slot, "lock");
         try activation.writeFileDurable(a, io, slot_lock, bytes);
-        const hash = try sha256Path(allocator, live);
-        const versioned_hash = try manifest.formatTreeDigestV2(a, &hash);
-        try activation.writeFileDurable(a, io, try childPath(a, slot, "digest"), versioned_hash);
         prior_lock_path = slot_lock;
+        if (try hashPriorLiveStoreOptional(allocator, live)) |hash| {
+            try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-previous"), std.fs.path.basename(slot));
+            const versioned_hash = try manifest.formatTreeDigestV2(a, &hash);
+            try activation.writeFileDurable(a, io, try childPath(a, slot, "digest"), versioned_hash);
+        }
+    } else {
+        try activation.writeFileDurable(a, io, try childPath(a, stage, ".qpk-previous"), std.fs.path.basename(slot));
     }
     try checkpoint("crash:staged");
     const lock_change: activation.Generation.LockChange = if (options.expected_fingerprint != null) blk: {
@@ -6793,7 +6971,7 @@ test "#962: fetcher collectKindWiringMap Dir handle and expected map are OOM-saf
                     @panic("collectKindWiringMap leaked a package Dir fd on OOM");
                 }
             }
-            var wiring = try collectKindWiringMap(a, st, ents, .backend, sfx);
+            var wiring = try collectKindWiringMap(a, st, ents, .backend, sfx, null);
             defer wiring.deinit(a);
             try std.testing.expectEqual(@as(usize, 2), wiring.expected.count());
         }
@@ -6813,9 +6991,10 @@ test "#962: fetcher collectKindWiringMap Dir handle and expected map are OOM-saf
         }
     };
 
-    var st = try store.Store.openRoot(gpa, store_root);
-    defer st.close();
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.callDirect, .{ &st, &entries, suffix });
+    var opened_st = try store.Store.openRoot(gpa, store_root);
+    defer opened_st.deinit(gpa);
+    const st = &opened_st.ok;
+    try std.testing.checkAllAllocationFailures(gpa, Helpers.callDirect, .{ st, &entries, suffix });
     try std.testing.checkAllAllocationFailures(gpa, Helpers.callEntries, .{ store_root, &entries });
 }
 

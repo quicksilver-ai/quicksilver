@@ -2069,8 +2069,12 @@ pub const LockEntry = struct {
         }
 
         if (st_opt) |st| {
-            var pkg = st.openPackage(self.kind, self.name) catch return null;
-            defer pkg.close();
+            var opened_pkg = try st.openPackage(self.kind, self.name);
+            defer opened_pkg.deinit(st.allocator);
+            const pkg = switch (opened_pkg) {
+                .ok => |*d| d,
+                .missing, .wrong_type, .unreadable => return null,
+            };
             const prefer_adapted = self.adapter != null;
             const first_file = if (prefer_adapted) ADAPTED_MANIFEST_FILE else MANIFEST_FILE;
             const second_file = if (prefer_adapted) MANIFEST_FILE else ADAPTED_MANIFEST_FILE;

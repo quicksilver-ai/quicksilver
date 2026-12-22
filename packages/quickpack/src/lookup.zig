@@ -232,11 +232,31 @@ pub fn resolvePackage(
 ) LookupError!InstalledPackage {
     _ = io;
     if (!manifest.isSafeName(name)) return error.InvalidName;
-    var st = (store.Store.openOptional(a, project_dir, .live) catch |err| return mapStoreOpenErr(err)) orelse
-        return error.StoreMissing;
-    defer st.close();
+    var opened_st = try store.Store.openOptional(a, project_dir, .live);
+    defer opened_st.deinit(a);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => return error.StoreMissing,
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
 
-    var dir = st.openPackage(kind, name) catch |err| return mapStoreOpenErr(err);
+    var opened_dir = try st.openPackage(kind, name);
+    var dir = switch (opened_dir) {
+        .ok => |d| d,
+        .missing => |*issue| {
+            issue.deinit(a);
+            return error.NotInstalled;
+        },
+        .wrong_type => |*issue| {
+            issue.deinit(a);
+            return error.PathEscape;
+        },
+        .unreadable => |*issue| {
+            issue.deinit(a);
+            return error.IoFailed;
+        },
+    };
     errdefer dir.close();
 
     const owned_name = try a.dupe(u8, name);
@@ -274,26 +294,58 @@ pub fn resolveEntrypoint(
     defer if (proj_manifest_opt) |*pm| pm.deinit();
     const dep_opt: ?*const manifest.DepSpec = if (proj_manifest_opt) |*pm| pm.findDepConst(name) else null;
 
-    var st = (store.Store.openOptional(a, project_dir, .live) catch |err| return mapStoreOpenErr(err)) orelse
-        return error.StoreMissing;
-    defer st.close();
+    var opened_st = try store.Store.openOptional(a, project_dir, .live);
+    defer opened_st.deinit(a);
+    const st = switch (opened_st) {
+        .ok => |*s| s,
+        .missing => return error.StoreMissing,
+        .wrong_type => return error.PathEscape,
+        .unreadable => return error.IoFailed,
+    };
 
     var found_kind: DepKind = undefined;
     var pkg_dir: store.Dir = undefined;
     if (dep_opt) |dep| {
         found_kind = dep.kind;
-        pkg_dir = st.openPackage(dep.kind, name) catch |err| return mapStoreOpenErr(err);
+        var opened_pkg = try st.openPackage(dep.kind, name);
+        pkg_dir = switch (opened_pkg) {
+            .ok => |d| d,
+            .missing => |*issue| {
+                issue.deinit(a);
+                return error.NotInstalled;
+            },
+            .wrong_type => |*issue| {
+                issue.deinit(a);
+                return error.PathEscape;
+            },
+            .unreadable => |*issue| {
+                issue.deinit(a);
+                return error.IoFailed;
+            },
+        };
     } else {
         var opened = false;
         for (DepKind.ALL) |k| {
-            if (st.openPackage(k, name)) |d| {
-                found_kind = k;
-                pkg_dir = d;
-                opened = true;
-                break;
-            } else |err| switch (err) {
-                error.NotInstalled => continue,
-                else => return mapStoreOpenErr(err),
+            var opened_pkg = try st.openPackage(k, name);
+            switch (opened_pkg) {
+                .ok => |d| {
+                    found_kind = k;
+                    pkg_dir = d;
+                    opened = true;
+                    break;
+                },
+                .missing => |*issue| {
+                    issue.deinit(a);
+                    continue;
+                },
+                .wrong_type => |*issue| {
+                    issue.deinit(a);
+                    return error.PathEscape;
+                },
+                .unreadable => |*issue| {
+                    issue.deinit(a);
+                    return error.IoFailed;
+                },
             }
         }
         if (!opened) return error.NotInstalled;
