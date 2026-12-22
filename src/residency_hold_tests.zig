@@ -5999,50 +5999,48 @@ test "runtime lifetime #777 (D1/T1): RuntimeOwner concurrent readers vs shutdown
     }
 }
 
+fn makeHeadlessCtx777() !qs.Context {
+    var dev_vt = FakeBackend.vt_with_handler;
+    const DevMock = struct {
+        fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
+            out_info.* = .{
+                .max_buffer_bytes = 64 * 1024 * 1024,
+                .recommended_working_set_bytes = 64 * 1024 * 1024,
+                .has_unified_memory = true,
+            };
+            return @ptrFromInt(0x3000);
+        }
+        fn devRelease(_: *anyopaque) void {}
+        fn streamCreate(_: *anyopaque) Error!*anyopaque {
+            return @ptrFromInt(0x3100);
+        }
+        fn streamRelease(_: *anyopaque) void {}
+    };
+    dev_vt.deviceInitDefault = DevMock.devInit;
+    dev_vt.deviceRelease = DevMock.devRelease;
+    dev_vt.streamCreate = DevMock.streamCreate;
+    dev_vt.streamRelease = DevMock.streamRelease;
+    const S = struct {
+        var vt: hal.VTable = undefined;
+        var inited: bool = false;
+    };
+    if (!S.inited) {
+        S.vt = dev_vt;
+        S.inited = true;
+    }
+    const facts = try sharedFakeFacts();
+    return qs.Context.initForTest(std.heap.c_allocator, &S.vt, facts);
+}
+
 test "runtime lifetime #777 (D2/T3+T4): NativeDirectSession & NativeGraph survive shutdown with open_cv wake and zero UAF" {
     FakeBackend.reset();
     qs.mlx.shutdown();
     defer qs.mlx.shutdown();
 
-    const makeHeadlessCtx = struct {
-        fn build() !qs.Context {
-            var dev_vt = FakeBackend.vt_with_handler;
-            const DevMock = struct {
-                fn devInit(_: hal.BackendConfig, out_info: *hal.DeviceInfo) Error!*anyopaque {
-                    out_info.* = .{
-                        .max_buffer_bytes = 64 * 1024 * 1024,
-                        .recommended_working_set_bytes = 64 * 1024 * 1024,
-                        .has_unified_memory = true,
-                    };
-                    return @ptrFromInt(0x3000);
-                }
-                fn devRelease(_: *anyopaque) void {}
-                fn streamCreate(_: *anyopaque) Error!*anyopaque {
-                    return @ptrFromInt(0x3100);
-                }
-                fn streamRelease(_: *anyopaque) void {}
-            };
-            dev_vt.deviceInitDefault = DevMock.devInit;
-            dev_vt.deviceRelease = DevMock.devRelease;
-            dev_vt.streamCreate = DevMock.streamCreate;
-            dev_vt.streamRelease = DevMock.streamRelease;
-            const S = struct {
-                var vt: hal.VTable = undefined;
-                var inited: bool = false;
-            };
-            if (!S.inited) {
-                S.vt = dev_vt;
-                S.inited = true;
-            }
-            const facts = try sharedFakeFacts();
-            return qs.Context.initForTest(std.heap.c_allocator, &S.vt, facts);
-        }
-    }.build;
-
     // 1. T4a: Same-thread NativeDirectSession open across shutdown -> commitAsync fails closed
     //    with UnsupportedOperation, tls_session is unwound, and deinit() is safe with zero UAF.
     {
-        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
         var ds = qs.mlx.NativeDirectSession.init();
         defer ds.deinit();
         try ds.begin(null);
@@ -6064,7 +6062,7 @@ test "runtime lifetime #777 (D2/T3+T4): NativeDirectSession & NativeGraph surviv
     //    Main opens NativeDirectSession; Thread B blocks in NativeDirectSession.begin() on open_cv;
     //    Main calls shutdown() -> Thread B wakes with UnsupportedOperation, shutdown completes cleanly!
     {
-        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
         var ds = qs.mlx.NativeDirectSession.init();
         defer ds.deinit();
         try ds.begin(null);
@@ -6104,7 +6102,7 @@ test "runtime lifetime #777 (D2/T3+T4): NativeDirectSession & NativeGraph surviv
     // 3. T3: NativeGraph open capture across shutdown -> finalizeCapture pops tls_session,
     //    cleans up CaptureState with zero leak, and returns UnsupportedOperation cleanly.
     {
-        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx());
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
         var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
         defer ng.deinit();
         try ng.beginCapture(64 * 1024, 16 * 1024);
@@ -6114,5 +6112,91 @@ test "runtime lifetime #777 (D2/T3+T4): NativeDirectSession & NativeGraph surviv
 
         try std.testing.expectError(Error.UnsupportedOperation, ng.finalizeCapture(&.{}));
         try std.testing.expect(qs.mlx.currentSession() == null);
+    }
+}
+
+test "residency #777 D3: wrapBorrowedTensor, fromArenaTensor, and const_arena retain owner holds and enforce immutability" {
+    qs.mlx.shutdown();
+    defer qs.mlx.shutdown();
+    FakeBackend.reset();
+    const th = try FakeBackend.startWorker();
+    defer FakeBackend.stopWorker(th);
+
+    var ctx = try makeHeadlessCtx777();
+    defer ctx.deinit();
+
+    // 1. wrapBorrowedTensor fails closed when t.owner == null.
+    {
+        const raw_t = try qs.Tensor.initContiguous(@ptrFromInt(0x9000), 0, null, &.{4}, .float32);
+        try std.testing.expectError(Error.UnsupportedOperation, qs.mlx.wrapBorrowedTensor(raw_t));
+    }
+
+    // 2. wrapBorrowedTensor retains owner hold across source Arena.deinit() and refuses custom writes.
+    {
+        var arena = try ctx.createArena(4096);
+        const t = try arena.allocTensor(&.{8}, .float32);
+        const owner = t.owner.?;
+        const base_refs = owner.refCount();
+        const arr = try qs.mlx.wrapBorrowedTensor(t);
+        try std.testing.expectEqual(base_refs + 1, owner.refCount());
+
+        // Read-only borrowed tensor must be refused for custom writes (`ImmutableBuffer`).
+        try std.testing.expectError(Error.ImmutableBuffer, qs.mlx.validateCustomWriteInputsForTest(&.{arr}, 0b0001, false));
+
+        // Dropping the source Arena while `arr` lives must keep `ArenaCore` alive until `mlx_array_free`.
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        arena.deinit();
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), owner.refCount());
+
+        _ = qs.mlx.mlx_array_free(arr);
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+    }
+
+    // 3. fromArenaTensor retains owner hold across Arena.deinit() and permits custom writes (read_only = false).
+    {
+        var arena = try ctx.createArena(4096);
+        const t = try arena.allocTensor(&.{8}, .float32);
+        const owner = t.owner.?;
+        const arr = try qs.mlx.fromArenaTensor(t);
+        try std.testing.expectEqual(@as(u32, 2), owner.refCount());
+
+        // Mutable borrowed arena tensor is allowed for custom writes.
+        try qs.mlx.validateCustomWriteInputsForTest(&.{arr}, 0b0001, false);
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        arena.deinit();
+        try std.testing.expectEqual(rel_before, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), owner.refCount());
+
+        _ = qs.mlx.mlx_array_free(arr);
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+    }
+
+    // 4. Capture `const_arena` constant retains `const_arena.ownerHold()` across `abortCapture()`.
+    {
+        _ = try qs.mlx.slice_a_test.installGlobalHeadlessRuntimeForTest(try makeHeadlessCtx777());
+        var ng = qs.mlx.NativeGraph.init(std.testing.allocator);
+        defer ng.deinit();
+        try ng.beginCapture(64 * 1024, 16 * 1024);
+
+        const vals = [_]f32{ 1.5, 2.5, 3.5, 4.5 };
+        const shape = [_]c_int{4};
+        const c_arr = qs.mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+        try std.testing.expect(c_arr.ctx != null);
+        const ct = qs.mlx.arrayTensorForTest(c_arr).?;
+        const c_owner = ct.owner.?;
+        try std.testing.expectEqual(@as(u32, 2), c_owner.refCount());
+        // `const_arena` constants are immutable (`read_only = true`).
+        try std.testing.expectError(Error.ImmutableBuffer, qs.mlx.validateCustomWriteInputsForTest(&.{c_arr}, 0b0001, false));
+
+        const rel_before = FakeBackend.g_buf_releases.load(.acquire);
+        ng.abortCapture();
+        // `cap_arena` (1 buf) released by `abortCapture`, while `const_arena` stays alive for `c_arr`!
+        try std.testing.expectEqual(rel_before + 1, FakeBackend.g_buf_releases.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), c_owner.refCount());
+
+        _ = qs.mlx.mlx_array_free(c_arr);
+        try std.testing.expectEqual(rel_before + 2, FakeBackend.g_buf_releases.load(.acquire));
     }
 }

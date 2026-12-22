@@ -459,7 +459,11 @@ inline fn pooledMinBytes(nbytes: usize) usize {
 inline fn boxToWaveRef(b: *const ArrayBox, is_write: bool) root.wave_engine.BufferRef {
     const bt = b.outputTensor();
     const is_inline = (bt.mtlBuf() == null and (bt.inlinePtr() != null or bt.elemCount() == 0));
-    const is_managed = (b.rootBoxConst().storage == .managed_payload);
+    const is_managed = switch (b.rootBoxConst().storage) {
+        .managed_payload => true,
+        .borrowed => |bw| bw.read_only,
+        else => false,
+    };
     return root.wave_engine.BufferRef.fromPtr(bt.mtlBuf(), is_inline, is_managed, is_write);
 }
 
@@ -2522,7 +2526,14 @@ const Storage = union(enum) {
         tier: u8 = 0,
         ring: *ConstRingCore,
     },
+    /// Capture-local `cap_arena` scratch and `bindDynamic` proxies ONLY (`#777` D3).
     arena_ref: void,
+    /// Borrowed external tensor retaining `owner` (`wrapBorrowedTensor`, `fromArenaTensor`,
+    /// non-capture user `sess.arena`, and capture `const_arena` constants; `#777` D3).
+    borrowed: struct {
+        owner: ?*ext.Hold,
+        read_only: bool,
+    },
     view_of: struct {
         parent: *ArrayBox,
         rel_byte_offset: usize = 0,
@@ -2539,10 +2550,10 @@ const Storage = union(enum) {
 };
 
 pub const ArrayBox = struct {
-    /// Active iff `has_hold == true` (`.pooled_buf`, `.tiny_const`, session `.arena_ref`,
+    /// Active iff `has_hold == true` (`.pooled_buf`, `.tiny_const`, `.borrowed`, session `.arena_ref`,
     /// GPU-backed `.view_of`). Unused (`has_hold == false`) for `.managed_payload` (whose single
     /// `Hold` lives inline in `storage.managed_payload.gpu_hold.hold`) and host-only `.empty` /
-    /// `.arena_ref` boxes (refcounted via `host_refs`, zero `Hold.initFallback`).
+    /// unowned boxes (refcounted via `host_refs`, zero `Hold.initFallback`).
     hold: ext.Hold = undefined,
     has_hold: bool = false,
     host_refs: std.atomic.Value(u32) = .init(1),
@@ -2925,6 +2936,7 @@ pub const ArrayBox = struct {
     fn dropSelf(self: *ArrayBox) void {
         switch (self.storage) {
             .empty, .arena_ref => {},
+            .borrowed => |bw| if (bw.owner) |o| o.release(),
             .view_of => |v| v.parent.release(),
             .lazy_init => |spec| spec.deinit(),
             .pooled_buf => |p| {
@@ -3068,12 +3080,23 @@ fn allocBoxWithPolicy(dims: []const i32, dt: ext.DType, gpu_only: bool) ext.Erro
                     .size = pooledMinBytes(t.nbytes()),
                 }) catch return ext.Error.OutOfMemory;
             }
-            box.* = .{
-                .hold = ext.Hold.init(ArrayBox.dropHold, rs.ctx.holdContext()),
-                .has_hold = true,
-                ._tensor_raw = t,
-                .storage = .arena_ref,
-            };
+            if (sess.record_only) {
+                box.* = .{
+                    .hold = ext.Hold.init(ArrayBox.dropHold, rs.ctx.holdContext()),
+                    .has_hold = true,
+                    ._tensor_raw = t,
+                    .storage = .arena_ref,
+                };
+            } else {
+                const owner = t.owner;
+                if (owner) |o| o.retain();
+                box.* = .{
+                    .hold = ext.Hold.init(ArrayBox.dropHold, if (owner) |o| o.ctx else rs.ctx.holdContext()),
+                    .has_hold = true,
+                    ._tensor_raw = t,
+                    .storage = .{ .borrowed = .{ .owner = owner, .read_only = false } },
+                };
+            }
             box.syncStridesU();
             return box;
         }
@@ -3096,8 +3119,21 @@ fn recordCapturedExternalBoxes(
         const rb = b.rootBox();
         rb.ensureGpuResident();
         switch (rb.storage) {
-            .tiny_const, .pooled_buf, .managed_payload => {
-                if (rb.storage == .managed_payload) {
+            .tiny_const, .pooled_buf, .managed_payload, .borrowed => {
+                // Skip capture-local `cap_arena` / `const_arena` boxes so `const_arena` constants
+                // do not create redundant self-retentions in `GraphResources.retained_boxes`.
+                if (rb.storage == .borrowed) {
+                    if (rb._tensor_raw.mtlBuf()) |mb| {
+                        if (sess.arena) |ar| if (ar.buf.raw == mb) continue;
+                        if (sess.const_arena) |ca| if (ca.buf.raw == mb) continue;
+                    }
+                }
+                const is_ro_weight = switch (rb.storage) {
+                    .managed_payload => true,
+                    .borrowed => |bw| bw.read_only,
+                    else => false,
+                };
+                if (is_ro_weight) {
                     sess.capture_saw_managed_read = true;
                     const is_written = all_written or input_access.isWritten(idx);
                     if (is_written) {
@@ -3452,7 +3488,12 @@ fn validateCustomWriteInputs(
             return ext.Error.UnsupportedOperation;
         }
         const rb = ib.rootBox();
-        if (rb.storage == .managed_payload or rb.storage == .tiny_const) {
+        const is_immutable = switch (rb.storage) {
+            .managed_payload, .tiny_const => true,
+            .borrowed => |bw| bw.read_only,
+            else => false,
+        };
+        if (is_immutable) {
             return ext.Error.ImmutableBuffer;
         }
         if (strict_cow) {
@@ -4347,7 +4388,11 @@ pub const NativeGraph = struct {
         self.ext_write_has_managed = cs.session.capture_saw_managed_write;
         for (cs.retained.items) |rb| {
             var is_w = false;
-            const is_managed = (rb.rootBox().storage == .managed_payload);
+            const is_managed = switch (rb.rootBox().storage) {
+                .managed_payload => true,
+                .borrowed => |bw| bw.read_only,
+                else => false,
+            };
             if (rb.outputTensor().mtlBuf()) |mb| {
                 for (self.ext_write_bufs.items) |eb| {
                     if (eb == mb) {
@@ -5643,12 +5688,17 @@ pub fn mlx_array_new_data(
                             @memcpy(hp[0..nb], src_ptr.?[0..nb]);
                         }
                     }
-                    const box = std.heap.c_allocator.create(ArrayBox) catch return .{ .ctx = null };
+                    const owner = ct.owner;
+                    if (owner) |o| o.retain();
+                    const box = std.heap.c_allocator.create(ArrayBox) catch {
+                        if (owner) |o| o.release();
+                        return .{ .ctx = null };
+                    };
                     box.* = .{
-                        .hold = ext.Hold.init(ArrayBox.dropHold, rs.ctx.holdContext()),
+                        .hold = ext.Hold.init(ArrayBox.dropHold, if (owner) |o| o.ctx else rs.ctx.holdContext()),
                         .has_hold = true,
                         ._tensor_raw = ct,
-                        .storage = .arena_ref,
+                        .storage = .{ .borrowed = .{ .owner = owner, .read_only = true } },
                     };
                     box.syncStridesU();
                     return arrFromBox(box);
@@ -5719,7 +5769,7 @@ pub fn mlx_array_new_data(
             const ctx = if (tls_session) |sess| sess.ctx else &lease_opt.?.rt.ctx;
             const dst_len: usize = switch (box.storage) {
                 .pooled_buf => |entry| entry.pb.buf.len,
-                .arena_ref => if (tls_session) |sess| if (sess.arena) |ar| ar.buf.len else 0 else 0,
+                .arena_ref, .borrowed => if (tls_session) |sess| if (sess.arena) |ar| ar.buf.len else 0 else 0,
                 else => 0,
             };
             ctx.dev.vt.copyH2D(ctx.queue.raw, box._tensor_raw.mtlBuf().?, null, dst_len, box._tensor_raw.byteOffset(), src_bytes[0..nb]) catch {
@@ -6124,9 +6174,32 @@ pub fn asTensor(arr: mlx_array) ext.Error!ext.Tensor {
     return box.gpuTensor();
 }
 
-pub fn fromArenaTensor(t: ext.Tensor) ext.Error!mlx_array {
+/// Wraps a read-only external `Tensor` (such as a `WrapCache` or `AlignedWeightArena` weight)
+/// into an `mlx_array` while retaining `t.owner` until the last CPU handle and GPU command
+/// buffer finish (`#777` D3). Fails closed (`Error.UnsupportedOperation`) when `t.owner == null`.
+pub fn wrapBorrowedTensor(t: ext.Tensor) ext.Error!mlx_array {
+    const owner = t.owner orelse return ext.Error.UnsupportedOperation;
+    owner.retain();
+    errdefer owner.release();
     const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
-    box.* = .{ ._tensor_raw = t, .storage = .arena_ref };
+    box.* = .{
+        .hold = ext.Hold.init(ArrayBox.dropHold, owner.ctx),
+        .has_hold = true,
+        ._tensor_raw = t,
+        .storage = .{ .borrowed = .{ .owner = owner, .read_only = true } },
+    };
+    box.syncStridesU();
+    return arrFromBox(box);
+}
+
+pub fn fromArenaTensor(t: ext.Tensor) ext.Error!mlx_array {
+    if (t.owner) |o| o.retain();
+    errdefer if (t.owner) |o| o.release();
+    const box = std.heap.c_allocator.create(ArrayBox) catch return ext.Error.OutOfMemory;
+    box.* = .{
+        ._tensor_raw = t,
+        .storage = .{ .borrowed = .{ .owner = t.owner, .read_only = false } },
+    };
     const lease_opt: ?RuntimeLease = if (t.owner == null) RuntimeOwner.tryAcquireExistingNoWait() else null;
     defer if (lease_opt) |l| l.release();
     const hc_opt: ?*root.lifecycle.hold.HoldContext = if (t.owner) |o|
@@ -7424,7 +7497,7 @@ fn isColContiguous(t: ext.Tensor) bool {
 fn boxBufferBytes(box: *ArrayBox) usize {
     const rb = box.rootBox();
     return switch (rb.storage) {
-        .pooled_buf, .tiny_const, .arena_ref, .managed_payload, .lazy_init => rb.meta().nbytes(),
+        .pooled_buf, .tiny_const, .arena_ref, .borrowed, .managed_payload, .lazy_init => rb.meta().nbytes(),
         .empty, .view_of => 0,
     };
 }
@@ -8014,6 +8087,7 @@ pub fn mlx_concatenate_axis(res: *mlx_array, arrays: mlx_vector_array, axis: c_i
                 const rb = ib.rootBox();
                 const is_exact_weight = switch (rb.storage) {
                     .managed_payload => true,
+                    .borrowed => |bw| bw.read_only,
                     .pooled_buf => |p| p.pb.class_idx == root.pool.UNPOOLED_CLASS,
                     else => false,
                 };
