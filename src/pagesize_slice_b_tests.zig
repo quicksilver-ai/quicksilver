@@ -177,19 +177,19 @@ test "Slice B (P15, P16, P17, P19): 4 KiB-aligned parseFromBuffers under fake 64
         .env = try qs.config.snapshot(),
         .facts = facts,
     };
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
+    defer ctx.deinit();
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{unaligned_slice};
-    var sharded = try qs.ShardedSafetensors.parseFromBuffersForDevice(alloc, dev, &bufs);
-    defer sharded.deinit();
+    var sharded = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
+    defer sharded.close();
 
-    var wraps = qs.WrapCache.initWithVTable(alloc, &vt);
-    defer wraps.deinit();
-    const n_res = try sharded.makeAllShardsResident(dev, &wraps);
+    const n_res = try sharded.makeAllShardsResident();
     try std.testing.expectEqual(@as(usize, 2), n_res);
     try std.testing.expectEqual(@as(usize, fake_page), spy.max_seen_len);
 
-    const t0 = try sharded.wrapTensor(dev, &wraps, "t_win0");
-    const t1 = try sharded.wrapTensor(dev, &wraps, "t_win1");
+    const t0 = try sharded.wrapTensor("t_win0");
+    const t1 = try sharded.wrapTensor("t_win1");
     try std.testing.expectEqual(@as(usize, 2), spy.wrap_calls); // reused cached windows
     try std.testing.expect(t0.mtl_buf != t1.mtl_buf);
 
@@ -206,7 +206,7 @@ test "Slice B (P15, P16, P17, P19): 4 KiB-aligned parseFromBuffers under fake 64
 
     try std.testing.expectError(
         Error.BufferWrapFailed,
-        qs.SafetensorsFile.parseBufferForDevice(alloc, dev, bad_slice, false),
+        qs.SafetensorsFile.parseBufferForContext(alloc, &ctx, bad_slice, false),
     );
     try std.testing.expect(std.mem.indexOf(u8, qs.weights.lastWeightError(), "layers.0.huge_straddler") != null);
 }
@@ -269,19 +269,11 @@ test "Slice B (P14, D5, D6): unknown facts refuse, and openHostReadOnly returns 
     const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/host_only.safetensors", .{&tmp.sub_path});
     defer alloc.free(path);
 
-    var prof_ok = try makeProfile(alloc, 16384, 65536, 1024 * 1024);
-    defer prof_ok.deinit(alloc);
-    const facts_ok = try qs.device_facts.initForTest(&prof_ok);
-    defer qs.device_facts.deinitForTest(facts_ok);
-    const dev_ok: qs.Device = .{ .vt = &vt, .raw = @ptrCast(&dummy), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_ok };
-    var wraps = qs.WrapCache.initWithVTable(alloc, &vt);
-    defer wraps.deinit();
-
     var sf_host = try qs.SafetensorsFile.openHostReadOnly(alloc, path);
-    defer sf_host.deinit(null);
+    defer sf_host.close();
     try std.testing.expectEqualSlices(u8, &pay, sf_host.getBytes("w").?);
-    try std.testing.expectError(Error.NotAdmitted, sf_host.wrapTensor(dev_ok, &wraps, "w"));
-    try std.testing.expectError(Error.NotAdmitted, sf_host.makeResident(dev_ok, &wraps));
+    try std.testing.expectError(Error.NotAdmitted, sf_host.wrapTensor("w"));
+    try std.testing.expectError(Error.NotAdmitted, sf_host.makeResident());
 }
 
 test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft + KvPool, reclaim hook, and allocCovered excess" {
@@ -342,11 +334,14 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
         .facts = facts,
     };
 
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&st) });
+    defer ctx.deinit();
+
     const led = try dev.ledger();
-    var target = try qs.SafetensorsFile.open(alloc, dev, target_path);
-    errdefer target.deinit(null);
-    var draft = try qs.SafetensorsFile.open(alloc, dev, draft_path);
-    errdefer draft.deinit(null);
+    var target = try qs.SafetensorsFile.open(alloc, &ctx, target_path);
+    errdefer target.close();
+    var draft = try qs.SafetensorsFile.open(alloc, &ctx, draft_path);
+    errdefer draft.close();
     try std.testing.expectEqual(@as(u64, sf_bytes.len * 2), led.snapshot().reserved);
 
     // KvPool: 1 layer, 4 pages * 16 slots * 2 heads * 8 dim * 2B = 2048 B -> covered = 16384 B per K/V -> 32768 B total.
@@ -375,8 +370,8 @@ test "Slice B (P25, P50, R6, P1-4): cumulative admission across target + draft +
 
     // Deinit everything -> ledger reserved returns to exact 0.
     kv.deinit();
-    draft.deinit(null);
-    target.deinit(null);
+    draft.close();
+    target.close();
     try std.testing.expectEqual(@as(u64, 0), led.snapshot().reserved);
 
     // R6 / P1-4: Buffer.allocCovered with backend rounding up adds excess to ledger.reserved in ALL build modes.
@@ -540,7 +535,6 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
     defer alloc.free(sharded_dir);
 
     var vt = hal.stubVTable(.metal);
-    var dummy: u8 = 0;
 
     const MapCounter = struct {
         var calls: usize = 0;
@@ -557,12 +551,13 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         defer prof_tiny.deinit(alloc);
         const facts_tiny = try qs.device_facts.initForTest(&prof_tiny);
         defer qs.device_facts.deinitForTest(facts_tiny);
-        const dev_tiny: qs.Device = .{ .vt = &vt, .raw = @ptrCast(&dummy), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_tiny };
+        var ctx_tiny = try qs.Context.initForTest(alloc, &vt, facts_tiny);
+        defer ctx_tiny.deinit();
 
         MapCounter.calls = 0;
         qs.weights.setTestHooks(.{ .map_fn = MapCounter.mapFn });
         const fds_before = try countOpenFds();
-        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, dev_tiny, sharded_dir));
+        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, &ctx_tiny, sharded_dir));
         const fds_after = try countOpenFds();
         try std.testing.expectEqual(@as(usize, 0), MapCounter.calls);
         try std.testing.expectEqual(fds_before, fds_after);
@@ -581,30 +576,32 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         defer prof_between.deinit(alloc);
         const facts_between = try qs.device_facts.initForTest(&prof_between);
         defer qs.device_facts.deinitForTest(facts_between);
-        const dev_between: qs.Device = .{ .vt = &vt, .raw = @ptrCast(&dummy), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_between };
+        var ctx_between = try qs.Context.initForTest(alloc, &vt, facts_between);
+        defer ctx_between.deinit();
 
         MapCounter.calls = 0;
         qs.weights.setTestHooks(.{ .map_fn = MapCounter.mapFn });
         const fds_before = try countOpenFds();
-        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, dev_between, sharded_dir));
+        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, &ctx_between, sharded_dir));
         const fds_after = try countOpenFds();
         try std.testing.expectEqual(@as(usize, 0), MapCounter.calls);
         try std.testing.expectEqual(fds_before, fds_after);
-        try std.testing.expectEqual(@as(u64, 0), (try dev_between.ledger()).snapshot().reserved);
+        try std.testing.expectEqual(@as(u64, 0), (try ctx_between.dev.ledger()).snapshot().reserved);
 
-        // Positive control at exact cumulative sum: succeeds, reserves sum_shards, releases on deinit.
+        // Positive control at exact cumulative sum: succeeds, reserves sum_shards, releases on close.
         var prof_exact = try makeProfile(alloc, page, 64 * 1024 * 1024, sum_shards);
         defer prof_exact.deinit(alloc);
         const facts_exact = try qs.device_facts.initForTest(&prof_exact);
         defer qs.device_facts.deinitForTest(facts_exact);
-        const dev_exact: qs.Device = .{ .vt = &vt, .raw = @ptrCast(&dummy), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_exact };
+        var ctx_exact = try qs.Context.initForTest(alloc, &vt, facts_exact);
+        defer ctx_exact.deinit();
 
         MapCounter.calls = 0;
-        var sharded = try qs.ShardedSafetensors.openDir(alloc, dev_exact, sharded_dir);
+        var sharded = try qs.ShardedSafetensors.openDir(alloc, &ctx_exact, sharded_dir);
         try std.testing.expectEqual(@as(usize, 2), MapCounter.calls);
-        try std.testing.expectEqual(sum_shards, (try dev_exact.ledger()).snapshot().reserved);
-        sharded.deinit();
-        try std.testing.expectEqual(@as(u64, 0), (try dev_exact.ledger()).snapshot().reserved);
+        try std.testing.expectEqual(sum_shards, (try ctx_exact.dev.ledger()).snapshot().reserved);
+        sharded.close();
+        try std.testing.expectEqual(@as(u64, 0), (try ctx_exact.dev.ledger()).snapshot().reserved);
     }
 
     // R06: overflowing shard sizes are refused before any map.
@@ -617,7 +614,8 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         defer prof_ok.deinit(alloc);
         const facts_ok = try qs.device_facts.initForTest(&prof_ok);
         defer qs.device_facts.deinitForTest(facts_ok);
-        const dev_ok: qs.Device = .{ .vt = &vt, .raw = @ptrCast(&dummy), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_ok };
+        var ctx_ok = try qs.Context.initForTest(alloc, &vt, facts_ok);
+        defer ctx_ok.deinit();
 
         const OverflowOverride = struct {
             fn override(_: ?*anyopaque, idx: usize, _: u64) u64 {
@@ -629,7 +627,7 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
             .map_fn = MapCounter.mapFn,
             .size_override_fn = OverflowOverride.override,
         });
-        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, dev_ok, sharded_dir));
+        try std.testing.expectError(Error.MemoryBudgetExceeded, qs.ShardedSafetensors.openDir(alloc, &ctx_ok, sharded_dir));
         try std.testing.expectEqual(@as(usize, 0), MapCounter.calls);
     }
 
@@ -659,7 +657,8 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         defer prof_ok.deinit(alloc);
         const facts_ok = try qs.device_facts.initForTest(&prof_ok);
         defer qs.device_facts.deinitForTest(facts_ok);
-        const dev_ok: qs.Device = .{ .vt = &vt, .raw = @ptrCast(&dummy), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_ok };
+        var ctx_ok = try qs.Context.initForTest(alloc, &vt, facts_ok);
+        defer ctx_ok.deinit();
 
         MapCounter.calls = 0;
         qs.weights.setTestHooks(.{
@@ -668,15 +667,15 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
             .after_admit_ctx = @ptrCast(&swap_ctx),
         });
         const fds_before = try countOpenFds();
-        var sf = try qs.SafetensorsFile.open(alloc, dev_ok, target_z);
+        var sf = try qs.SafetensorsFile.open(alloc, &ctx_ok, target_z);
         const fds_after_open = try countOpenFds();
         try std.testing.expect(swap_ctx.swapped);
         try std.testing.expectEqual(@as(usize, 1), MapCounter.calls);
         try std.testing.expectEqual(buf_small.len, sf.data.len);
         try std.testing.expectEqualSlices(u8, &pay_small, sf.getBytes("a").?);
         try std.testing.expectEqual(fds_before, fds_after_open);
-        sf.deinit(null);
-        try std.testing.expectEqual(@as(u64, 0), (try dev_ok.ledger()).snapshot().reserved);
+        sf.close();
+        try std.testing.expectEqual(@as(u64, 0), (try ctx_ok.dev.ledger()).snapshot().reserved);
     }
 
     // N09: FIFO shard is refused without blocking and with 0 maps.
@@ -692,12 +691,13 @@ test "Slice B Mutants (R05, R06, N02, N09, N10): zero maps on refusal, size over
         defer prof_ok.deinit(alloc);
         const facts_ok = try qs.device_facts.initForTest(&prof_ok);
         defer qs.device_facts.deinitForTest(facts_ok);
-        const dev_ok: qs.Device = .{ .vt = &vt, .raw = @ptrCast(&dummy), .info = .{}, .env = try qs.config.snapshot(), .facts = facts_ok };
+        var ctx_ok = try qs.Context.initForTest(alloc, &vt, facts_ok);
+        defer ctx_ok.deinit();
 
         MapCounter.calls = 0;
         qs.weights.setTestHooks(.{ .map_fn = MapCounter.mapFn });
         const fds_before = try countOpenFds();
-        try std.testing.expectError(Error.InvalidShape, qs.SafetensorsFile.open(alloc, dev_ok, fifo_z));
+        try std.testing.expectError(Error.InvalidShape, qs.SafetensorsFile.open(alloc, &ctx_ok, fifo_z));
         const fds_after = try countOpenFds();
         try std.testing.expectEqual(@as(usize, 0), MapCounter.calls);
         try std.testing.expectEqual(fds_before, fds_after);
