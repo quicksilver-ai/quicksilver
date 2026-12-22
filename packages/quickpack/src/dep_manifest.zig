@@ -2,6 +2,7 @@
 //! (store.Dir for lock packages, or an open source directory for installs).
 
 const std = @import("std");
+const adapter = @import("adapter.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
 
@@ -9,9 +10,14 @@ const Allocator = std.mem.Allocator;
 
 /// Returns true when `adapter_kind` indicates a non-native adapter synthesized
 /// `.quickpack-adapted.yaml`, which takes precedence over any upstream `quickpack.yaml` (#466 P20).
+/// Delegates native-spelling recognition to `adapter.AdapterKind.fromString`.
 pub fn prefersAdapted(adapter_kind: ?[]const u8) bool {
     const k = adapter_kind orelse return false;
-    return k.len > 0 and !std.mem.eql(u8, k, "native_quickpack") and !std.mem.eql(u8, k, "native");
+    if (k.len == 0) return false;
+    if (adapter.AdapterKind.fromString(k)) |parsed| {
+        return parsed != .native_quickpack;
+    }
+    return true;
 }
 
 /// Single owner for deciding a dependency's effective `adapter_kind` from the active

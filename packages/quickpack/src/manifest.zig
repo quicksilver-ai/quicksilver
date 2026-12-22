@@ -2171,17 +2171,12 @@ pub const LockEntry = struct {
                 .ok => |*d| d,
                 .missing, .wrong_type, .unreadable => return null,
             };
-            const prefer_adapted = self.adapter != null;
-            const first_file = if (prefer_adapted) ADAPTED_MANIFEST_FILE else MANIFEST_FILE;
-            const second_file = if (prefer_adapted) MANIFEST_FILE else ADAPTED_MANIFEST_FILE;
-            const text_opt = pkg.readRegular(first_file, manifest_max_bytes) catch
-                (pkg.readRegular(second_file, manifest_max_bytes) catch null);
-            if (text_opt) |text| {
-                defer a.free(text);
-                var pm = Manifest.parseFromYaml(a, text) catch return null;
-                defer pm.deinit();
-                if (pm.version.len > 0) return try a.dupe(u8, pm.version);
-            }
+            var pm = (@import("dep_manifest.zig").effectiveManifestNoIo(a, pkg, self.adapter) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            }) orelse return null;
+            defer pm.deinit();
+            if (pm.version.len > 0) return try a.dupe(u8, pm.version);
         }
         return null;
     }

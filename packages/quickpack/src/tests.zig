@@ -11233,3 +11233,54 @@ test "#466 (P13): gc pin marker is <slot>/.pin outside hashed store and survives
     const rep3 = try gc.collect(alloc, io, false);
     try std.testing.expectEqual(@as(usize, 1), rep3.removed);
 }
+
+test "#466 P20: LockEntry.displayVersionAlloc routes through effectiveManifestNoIo and does not fall back on symlinked adapted manifest" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".quickpack/libs/dual_ver");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/libs/dual_ver/quickpack.yaml",
+        .data = "package:\n  name: dual_ver\n  version: 1.0.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/libs/dual_ver/.quickpack-adapted.yaml",
+        .data = "package:\n  name: dual_ver\n  version: 2.0.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outside.yaml",
+        .data = "package:\n  name: dual_ver\n  version: 3.0.0\n",
+    });
+
+    const store_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/.quickpack", .{&tmp.sub_path});
+    defer alloc.free(store_root);
+    var opened_st = try store_mod.Store.openRoot(alloc, store_root);
+    defer opened_st.deinit(alloc);
+    const st = &opened_st.ok;
+
+    var entry: manifest.LockEntry = .{
+        .name = try alloc.dupe(u8, "dual_ver"),
+        .kind = .lib,
+        .source = .path,
+        .resolved = try alloc.dupe(u8, "path:upstream"),
+        .sha256 = try alloc.dupe(u8, "sha256-tree-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        .adapter = try alloc.dupe(u8, "overlay"),
+    };
+    defer entry.deinit(alloc);
+
+    // 1. Regular `.quickpack-adapted.yaml` wins over `quickpack.yaml` when lock has `adapter: overlay`.
+    {
+        const v = (try entry.displayVersionAlloc(alloc, st)).?;
+        defer alloc.free(v);
+        try std.testing.expectEqualStrings("2.0.0", v);
+    }
+
+    // 2. Symlinked `.quickpack-adapted.yaml` must NOT silently fall back to `quickpack.yaml` ("1.0.0").
+    try tmp.dir.deleteFile(io, ".quickpack/libs/dual_ver/.quickpack-adapted.yaml");
+    try tmp.dir.symLink(io, "../../../outside.yaml", ".quickpack/libs/dual_ver/.quickpack-adapted.yaml", .{});
+    const sym_v = try entry.displayVersionAlloc(alloc, st);
+    if (sym_v) |v| alloc.free(v);
+    try std.testing.expect(sym_v == null);
+}

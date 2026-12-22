@@ -8285,6 +8285,13 @@ pub const rows = [_]Row{
                 .remover = "none: SAFE optional project manifest helper",
             },
             .{
+                .site = .{ .path = "packages/quickpack/src/lookup.zig", .decl = "resolveEntrypoint" },
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "returns null only on LookupError.LockfileMissing when reading optional lockfile; all other errors propagate",
+                .remover = "none: SAFE optional lockfile lookup in resolveEntrypoint",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/src/main.zig", .decl = "buildScanTrust" },
                 .name = "catch",
                 .count = 1,
@@ -8363,9 +8370,9 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/quickpack/src/manifest.zig", .decl = "LockEntry.displayVersionAlloc" },
-                .name = "catch",
-                .count = 3,
-                .reason = "best-effort display version lookup returns null when installed manifest is unavailable",
+                .name = "switch_arm",
+                .count = 1,
+                .reason = "best-effort display version lookup returns null on non-OOM manifest errors",
                 .remover = "none: CLI display-only version helper",
             },
             .{

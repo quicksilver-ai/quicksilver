@@ -3319,7 +3319,7 @@ const GraphResolver = struct {
         list.appendAssumeCapacity(try lowerHexAlloc(a, commit));
     }
 
-    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, prefer_adapted: bool) ?[]u8 {
+    fn readNonGitDeclaredVersionAlloc(self: *const GraphResolver, store_root: []const u8, kind: manifest.DepKind, slot_name: []const u8, adapter_kind: ?[]const u8) ?[]u8 {
         const a = self.allocator;
         var opened_st = store.Store.openRoot(a, store_root) catch return null;
         defer opened_st.deinit(a);
@@ -3333,7 +3333,7 @@ const GraphResolver = struct {
             .ok => |*d| d,
             .missing, .wrong_type, .unreadable => return null,
         };
-        var pm_opt = dep_manifest.effectiveManifest(a, self.io, pkg, if (prefer_adapted) "overlay" else null) catch return null;
+        var pm_opt = dep_manifest.effectiveManifest(a, self.io, pkg, adapter_kind) catch return null;
         defer if (pm_opt) |*pm| pm.deinit();
         if (pm_opt) |*pm| {
             if (semver.Version.parse(pm.version)) |_| {
@@ -3417,7 +3417,7 @@ const GraphResolver = struct {
                 const com_d = if (e.commit) |c| try lowerHexAlloc(a, c) else null;
                 errdefer if (com_d) |c| a.free(c);
                 const non_git_ver = if (e.source != .git and e.source != .github)
-                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter != null)
+                    self.readNonGitDeclaredVersionAlloc(self.options.store_root, e.kind, e.name, e.adapter)
                 else
                     null;
                 break :blk_node .{
@@ -3873,7 +3873,12 @@ const GraphResolver = struct {
                 });
                 errdefer staged.deinit(a);
                 const ngv = if (dep.source != .github and dep.source != .git)
-                    self.readNonGitDeclaredVersionAlloc(cache_root, dep.kind, slot_key_hex, dep.effectiveAdapter() != .none)
+                    self.readNonGitDeclaredVersionAlloc(
+                        cache_root,
+                        dep.kind,
+                        slot_key_hex,
+                        staged.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                    )
                 else
                     null;
                 errdefer if (ngv) |v| a.free(v);
@@ -3919,7 +3924,12 @@ const GraphResolver = struct {
             });
             lock_owned = true;
             if (dep.source != .github and dep.source != .git) {
-                non_git_ver = self.readNonGitDeclaredVersionAlloc(self.options.store_root, dep.kind, key, dep.effectiveAdapter() != .none);
+                non_git_ver = self.readNonGitDeclaredVersionAlloc(
+                    self.options.store_root,
+                    dep.kind,
+                    key,
+                    lock_ent.adapter orelse dep_manifest.adapterKindForEntry(null, null, dep, dep.name),
+                );
             }
         }
 
@@ -3993,7 +4003,7 @@ const GraphResolver = struct {
         self.installed_count += 1;
 
         // Inspect staged package's manifest for transitive deps.
-        const prefer_adapted = dep.effectiveAdapter() != .none;
+        const child_adapter_kind = dep_manifest.adapterKindForEntry(&self.walk_lock, null, dep, key);
         var child_manifest_opt: ?manifest.Manifest = blk_cm: {
             var opened_stage = try store.Store.openRoot(a, manifest_store_root);
             defer opened_stage.deinit(a);
@@ -4009,7 +4019,7 @@ const GraphResolver = struct {
                 .wrong_type => return FetchError.PathEscape,
                 .missing, .unreadable => return FetchError.IoFailed,
             };
-            break :blk_cm dep_manifest.effectiveManifest(a, self.io, pkg_dir, if (prefer_adapted) "overlay" else null) catch |err| switch (err) {
+            break :blk_cm dep_manifest.effectiveManifest(a, self.io, pkg_dir, child_adapter_kind) catch |err| switch (err) {
                 error.OutOfMemory => return FetchError.OutOfMemory,
                 error.InvalidSubdir => return FetchError.InvalidSubdir,
                 error.InvalidVersion => return FetchError.InvalidVersion,
