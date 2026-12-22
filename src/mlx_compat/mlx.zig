@@ -11668,20 +11668,22 @@ fn f32MatmulMN(
     a_sb_in: i64,
     b_sb_in: i64,
 ) ext.Error!?*ArrayBox {
-    if (M <= 1 or N <= 1 or K == 0 or batch == 0) return null;
+    // `M == 1` can fold into `eff_m > 1` when `batch > 1` and `b` is shared (`matmul.cpp:1636-1645`).
+    if (M == 0 or N <= 1 or K == 0 or batch == 0 or (M == 1 and batch == 1)) return null;
     const dev = (try getRuntime()).ctx.dev;
-    if (dev.vt.kind != .metal) return null;
+    if (!dev.isMlxMathOrder() or dev.vt.kind != .metal) return null;
 
     var a_sb = a_sb_in;
     var a_t = try a_work.*.gpuTensor();
     const a_stx = a_t.strides[a_t.ndim - 2];
     const a_sty = a_t.strides[a_t.ndim - 1];
+    const a_is_vec = (M == 1);
     var transpose_a = false;
     var lda_i64: i64 = 0;
-    if (a_sty == 1 and a_stx >= 0) {
+    if (a_sty == 1 and a_stx >= 0 and (!a_is_vec or a_stx == @as(i64, K))) {
         transpose_a = false;
         lda_i64 = a_stx;
-    } else if (a_stx == 1 and a_sty >= 0) {
+    } else if (a_stx == 1 and a_sty >= 0 and (!a_is_vec or a_sty == @as(i64, M))) {
         transpose_a = true;
         lda_i64 = a_sty;
     } else {
@@ -11733,6 +11735,7 @@ fn f32MatmulMN(
         eff_a_sb = 0;
         eff_b_sb = 0;
     }
+    if (eff_m <= 1) return null;
 
     const m_i32 = std.math.cast(i32, eff_m) orelse return null;
     const n_i32 = std.math.cast(i32, N) orelse return null;
