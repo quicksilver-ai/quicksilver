@@ -18,7 +18,7 @@ RUN_TEST = REPO_ROOT / "scripts" / "ci" / "run-test"
 CHECK_COVERAGE = REPO_ROOT / "scripts" / "abi" / "check-coverage-tsv.py"
 PARITY_PY = REPO_ROOT / "scripts" / "abi" / "parity.py"
 COVERAGE_TSV = REPO_ROOT / "docs" / "MLX-COVERAGE.tsv"
-TESTS_TSV = REPO_ROOT / "docs" / "METAL-TESTS.tsv"
+CASES_TSV = REPO_ROOT / "scripts" / "abi" / "parity-cases.tsv"
 
 
 class MlxAbiGatesTests(unittest.TestCase):
@@ -65,7 +65,7 @@ class MlxAbiGatesTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("no device parity run", res.stdout)
 
-    def test_c13_coverage_tsv_matches_metal_tests_tsv(self) -> None:
+    def test_c13_coverage_tsv_matches_in_memory_inventory(self) -> None:
         res = subprocess.run(
             [sys.executable, str(CHECK_COVERAGE)],
             cwd=REPO_ROOT,
@@ -91,7 +91,7 @@ class MlxAbiGatesTests(unittest.TestCase):
             self.assertTrue(replaced, "expected at least one export-only native row")
             mutated.write_text("\n".join(lines) + "\n", encoding="utf-8")
             res = subprocess.run(
-                [sys.executable, str(CHECK_COVERAGE), "--coverage", str(mutated), "--tests", str(TESTS_TSV)],
+                [sys.executable, str(CHECK_COVERAGE), "--coverage", str(mutated)],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
@@ -115,7 +115,7 @@ class MlxAbiGatesTests(unittest.TestCase):
             self.assertTrue(replaced, "expected at least one device native row")
             mutated.write_text("\n".join(lines) + "\n", encoding="utf-8")
             res = subprocess.run(
-                [sys.executable, str(CHECK_COVERAGE), "--coverage", str(mutated), "--tests", str(TESTS_TSV)],
+                [sys.executable, str(CHECK_COVERAGE), "--coverage", str(mutated)],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
@@ -123,6 +123,53 @@ class MlxAbiGatesTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("parity_kind drift", res.stderr)
+
+    def test_c13_export_losing_parity_case_refused(self) -> None:
+        # Red-first proof that deleting an export's parity case fails the coverage gate
+        # even without a committed METAL-TESTS.tsv file.
+        target = "mlx_block_masked_mm"
+        with tempfile.TemporaryDirectory(prefix="test-c13-lost.") as td:
+            mutated_cases = Path(td) / "parity-cases.tsv"
+            lines = CASES_TSV.read_text(encoding="utf-8").splitlines()
+            kept = [lines[0]] + [
+                line for line in lines[1:] if target not in line.split("\t")[1].split("+")
+            ]
+            self.assertLess(len(kept), len(lines), f"expected at least one parity row for {target}")
+            mutated_cases.write_text("\n".join(kept) + "\n", encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, str(CHECK_COVERAGE), "--cases", str(mutated_cases)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("parity_kind drift", res.stderr)
+            self.assertIn(target, res.stderr)
+
+    def test_parity_print_and_derived_test_map_deleted(self) -> None:
+        self.assertFalse((REPO_ROOT / "docs" / "METAL-TESTS.tsv").exists())
+        res_print = subprocess.run(
+            [sys.executable, str(PARITY_PY), "--print"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_print.returncode, 0, res_print.stderr + res_print.stdout)
+        out_lines = res_print.stdout.splitlines()
+        self.assertGreater(len(out_lines), 250)
+        self.assertEqual(out_lines[0], "symbol\ttest_sources\tparity_cases")
+        self.assertTrue(any(l.startswith("mlx_abs\t") for l in out_lines[1:]))
+
+        res_write = subprocess.run(
+            [sys.executable, str(PARITY_PY), "--write"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_write.returncode, 0)
 
     def test_c16_unattested_check_qwen4_script_removed(self) -> None:
         self.assertFalse((REPO_ROOT / "scripts" / "abi" / "check-qwen4.py").exists())
@@ -145,7 +192,7 @@ class MlxAbiGatesTests(unittest.TestCase):
             -1,
         )
         parity_idx = next(
-            (i for i, l in enumerate(cmd_lines) if l == 'python3 scripts/abi/parity.py "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle"'),
+            (i for i, l in enumerate(cmd_lines) if l == 'python3 scripts/abi/parity.py "$RUNNER_TEMP/mlx-c" "$RUNNER_TEMP/oracle" "$RUNNER_TEMP/qs-jit/lib"'),
             -1,
         )
         gen_api_idx = next(

@@ -819,10 +819,10 @@ static void f_gated_delta(const row *r) {
     OK(mlx_vector_array_free(out));
     release(qk); release(v); release(gate); release(beta);
 }
-// x: (1,K) seeds[0]; w: (32,K) seeds[1].
+// x: (1,K) seeds[0]; w: (N,K) seeds[1], N = 32, or param for block_masked_mm.
 static void matmul_form(const row *r,int which) {
-    int k=r->dims[1];
-    mlx_array x=in(r,0),w=RAMP(r->dt,r->seeds[1],32,k),wt=mlx_array_new();
+    int k=r->dims[1],n=which==1?r->param:32;
+    mlx_array x=in(r,0),w=RAMP(r->dt,r->seeds[1],n,k),wt=mlx_array_new();
     mlx_optional_int def={0};
     if(which<2) OK(mlx_transpose(&wt,w,s));
     if(which==0) {
@@ -926,8 +926,9 @@ static void f_rms_norm_mlx_nw(const row *r) { rms_mlx(r,false,r->dt); }
 static void f_rms_norm_w32(const row *r) { rms_mlx(r,true,MLX_FLOAT32); }
 static const mlx_optional_float rope_base={10000,true};
 X_FORM(f_rope,mlx_fast_rope(&y,x,r->dims[3],false,rope_base,1,13,none,s))
+// param: the position offset.
 static void f_rope_dynamic(const row *r) {
-    mlx_array x=in(r,0),offset=mlx_array_new_int(13);
+    mlx_array x=in(r,0),offset=mlx_array_new_int(r->param);
     RUN(mlx_fast_rope_dynamic(&y,x,r->dims[3],false,rope_base,1,offset,none,s));
     release(x); release(offset);
 }
@@ -1901,10 +1902,13 @@ static mlx_array ints(mlx_dtype dt,const int64_t *v,const int *dims,int rank) {
     unsigned char *data=malloc(n*8+1);
     for(size_t i=0;i<n;i++) switch(dt){
         case MLX_INT8: ((int8_t*)data)[i]=(int8_t)v[i]; break;
-        case MLX_INT16: ((int16_t*)data)[i]=(int16_t)v[i]; break;
-        case MLX_INT32: ((int32_t*)data)[i]=(int32_t)v[i]; break;
-        case MLX_INT64: ((int64_t*)data)[i]=v[i]; break;
         case MLX_UINT8: ((uint8_t*)data)[i]=(uint8_t)v[i]; break;
+        case MLX_INT16: ((int16_t*)data)[i]=(int16_t)v[i]; break;
+        case MLX_UINT16: ((uint16_t*)data)[i]=(uint16_t)v[i]; break;
+        case MLX_INT32: ((int32_t*)data)[i]=(int32_t)v[i]; break;
+        case MLX_UINT32: ((uint32_t*)data)[i]=(uint32_t)v[i]; break;
+        case MLX_INT64: ((int64_t*)data)[i]=v[i]; break;
+        case MLX_UINT64: ((uint64_t*)data)[i]=(uint64_t)v[i]; break;
         case MLX_BOOL: ((bool*)data)[i]=v[i]!=0; break;
         case MLX_FLOAT32: ((float*)data)[i]=(float)v[i]; break;
         default: exit(3);
@@ -1917,8 +1921,8 @@ static mlx_array ints(mlx_dtype dt,const int64_t *v,const int *dims,int rank) {
 static void f_gather(const row *r) {
     mlx_array a=in(r,0);
     const int *d=r->dims;
-    mlx_array ix[2];
-    int n=0,axes[2]={0,0},slice[3];
+    mlx_array ix[3];
+    int n=0,axes[3]={0,0,0},slice[3];
     switch(r->param){
         case 0: ix[n++]=ints(MLX_INT32,(int64_t[]){3,-1,0,d[0]-2,1,-d[0]},(int[]){2,3},2);
                 slice[0]=1; slice[1]=d[1]; break;
@@ -1942,6 +1946,34 @@ static void f_gather(const row *r) {
                 axes[0]=1; slice[0]=d[0]; slice[1]=1; slice[2]=d[2]; break;
         case 10: ix[n++]=ints(MLX_INT16,(int64_t[]){-1,-d[1],2,0},(int[]){2,2},2);
                  axes[0]=1; slice[0]=d[0]; slice[1]=1; slice[2]=d[2]; break;
+        // One element per index triple; the second index broadcasts.
+        case 11: ix[n++]=ints(MLX_INT64,(int64_t[]){0,1,2,-1,1,0},(int[]){2,3},2);
+                 ix[n++]=ints(MLX_UINT32,(int64_t[]){5,0,2},(int[]){1,3},2);
+                 ix[n++]=ints(MLX_INT64,(int64_t[]){-1,4,0,1,-2,3},(int[]){2,3},2);
+                 axes[1]=1; axes[2]=2; slice[0]=slice[1]=slice[2]=1; break;
+        // Neither the array nor the index is row contiguous.
+        case 12: { mlx_array t=mlx_array_new(),u=mlx_array_new(),raw=ints(MLX_INT32,(int64_t[]){0,1,2,-1,3,-2},(int[]){2,3},2);
+                 OK(mlx_transpose_axes(&t,a,(int[]){2,0,1},3,s)); release(a); a=t;
+                 OK(mlx_transpose_axes(&u,raw,(int[]){1,0},2,s)); release(raw); ix[n++]=u;
+                 slice[0]=1; slice[1]=2; slice[2]=3; break; }
+        // Three rank-3 unsigned index arrays mixing uint64, uint32 (with broadcast) and uint16.
+        case 13: ix[n++]=ints(MLX_UINT64,(int64_t[]){0,1,2,3,1,0},(int[]){1,2,3},3);
+                 ix[n++]=ints(MLX_UINT32,(int64_t[]){5,0,2},(int[]){1,1,3},3);
+                 ix[n++]=ints(MLX_UINT16,(int64_t[]){4,0,2,1,3,2},(int[]){1,2,3},3);
+                 axes[1]=1; axes[2]=2; slice[0]=slice[1]=slice[2]=1; break;
+        // Reversed (negative-stride) source [d0-1, d1-1, d2-1] and reversed index view [3].
+        case 14: { mlx_array ra=mlx_array_new(),ri=mlx_array_new(),raw=ints(MLX_INT32,(int64_t[]){0,1,-1,2},(int[]){4},1);
+                 OK(mlx_slice(&ra,a,(int[]){d[0]-1,d[1]-1,d[2]-1},3,(int[]){0,0,0},3,(int[]){-1,-1,-1},3,s)); release(a); a=ra;
+                 OK(mlx_slice(&ri,raw,(int[]){3},1,(int[]){0},1,(int[]){-1},1,s)); release(raw); ix[n++]=ri;
+                 axes[0]=1; slice[0]=2; slice[1]=1; slice[2]=3; break; }
+        // Narrow signed/unsigned indices (int8, int16, uint8) with negative in-range values.
+        case 15: ix[n++]=ints(MLX_INT8,(int64_t[]){-1,0,-d[0],2},(int[]){2,2},2);
+                 ix[n++]=ints(MLX_INT16,(int64_t[]){-2,3,-d[1],1},(int[]){2,2},2);
+                 ix[n++]=ints(MLX_UINT8,(int64_t[]){4,0,2,1},(int[]){2,2},2);
+                 axes[1]=1; axes[2]=2; slice[0]=slice[1]=slice[2]=1; break;
+        // Scalar (0-d) index array on axis 1.
+        case 16: ix[n++]=ints(MLX_INT32,(int64_t[]){-2},(int[]){},0);
+                 axes[0]=1; slice[0]=2; slice[1]=1; slice[2]=3; break;
     }
     mlx_vector_array v=mlx_vector_array_new_data(ix,n);
     RUN(mlx_gather(&y,a,v,axes,n,slice,r->rank,s));
@@ -2645,8 +2677,16 @@ static void memory_checks(void) {
     release(live);
 }
 
+#ifdef PARITY_NATIVE_ORDER
+int qs_ext_set_math_order(int math_order); // quicksilver_ext.h: the native API's process default
+#endif
+
 int main(void) {
     setbuf(stdout,NULL);
+#ifdef PARITY_NATIVE_ORDER
+    // The native API changes the process default before any mlx_* call; mlx_* must ignore it.
+    OK(qs_ext_set_math_order(PARITY_NATIVE_ORDER));
+#endif
     s=mlx_default_gpu_stream_new();
     y=mlx_array_new();
     mlx_set_error_handler(report_error,NULL,NULL);

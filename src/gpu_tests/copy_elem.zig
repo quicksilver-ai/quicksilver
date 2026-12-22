@@ -212,10 +212,6 @@ fn refSigmoidMlxBf16(bits: u16) u16 {
 }
 
 test "gpu: Wave 5 sigmoid MathOrder.mlx exact across all 65,536 BF16 bit patterns" {
-    defer qs.types.setMathOrder(null);
-    qs.types.setMathOrder(.mlx);
-    try std.testing.expect(try qs.types.isMlxMathOrder());
-
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_5101 });
@@ -241,7 +237,7 @@ test "gpu: Wave 5 sigmoid MathOrder.mlx exact across all 65,536 BF16 bit pattern
     inline for (.{ dst1, dst2 }) |dst| {
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor);
+        try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, src.tensor, dst.tensor, .mlx);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -772,8 +768,6 @@ fn refSafeSigmoidF32(x: f32) f32 {
 }
 
 test "gpu: #667 qs_ops_layout sigmoid fast_lossless (bf16 + f32) exact + guard tail" {
-    defer qs.types.setMathOrder(null);
-
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
     var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_5801 });
@@ -800,11 +794,10 @@ test "gpu: #667 qs_ops_layout sigmoid fast_lossless (bf16 + f32) exact + guard t
         .layout = LS.fromContract(qs.ops.sigmoid_contract, .dst, .metal_fast_f32),
     });
 
-    qs.types.setMathOrder(.fast_lossless);
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
-    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, bf16_src.tensor, bf16_fl.tensor);
-    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, f32_src.tensor, f32_fl.tensor);
+    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, bf16_src.tensor, bf16_fl.tensor, .fast_lossless);
+    try qs.ops.sigmoid(ctx.dev, &ctx.pipelines, &enc, f32_src.tensor, f32_fl.tensor, .fast_lossless);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -2150,10 +2143,8 @@ test "gpu: #667 qs_elem_slice1 copy_strided_u64 (uint64 + int64) padded 3D trans
 test "gpu: op_contract embedTakeTile refuses strided views on contiguous-only routes" {
     var ctx = qs.Context.init(std.testing.allocator) catch |err| return handleMissingDevice(err);
     defer ctx.deinit();
-    defer qs.types.setMathOrder(null);
     const LS = test_operands.LayoutSpec;
 
-    qs.types.setMathOrder(.fast_lossless);
     {
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x5d9a_5b01 });
         defer case.deinit();

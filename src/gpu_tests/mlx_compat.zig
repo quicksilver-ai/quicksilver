@@ -4633,3 +4633,167 @@ test "gpu: #1059 PR B lazy mlx_random_normal_broadcast and mlx_stop_gradient" {
     const nb_bytes = m.mlx_array_nbytes(ref_nb);
     try std.testing.expectEqualSlices(u8, m.mlx_array_data_uint8(ref_nb).?[0..nb_bytes], m.mlx_array_data_uint8(lazy_nb2).?[0..nb_bytes]);
 }
+
+test "#1259 mlx_gather: single dispatch for 3-index int64/narrow/strided gathers and safe OOB clamping" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    const ctx = try m.getContext();
+
+    // Source 3D int32 [4, 6, 5] with unique element values a[i,j,k] = i*100 + j*10 + k.
+    var src_host: [4 * 6 * 5]i32 = undefined;
+    for (0..4) |i| {
+        for (0..6) |j| {
+            for (0..5) |k| {
+                src_host[(i * 6 + j) * 5 + k] = @intCast(i * 100 + j * 10 + k);
+            }
+        }
+    }
+    const src_dims = [_]c_int{ 4, 6, 5 };
+    const src = m.mlx_array_new_data(&src_host, &src_dims, 3, .int32);
+    defer _ = m.mlx_array_free(src);
+
+    // 1. Real-model 3-index gather (three rank-3 int64 index arrays on int32 source): MUST be 1 GPU dispatch.
+    const i0_host = [_]i64{ 0, 1, 2, -1, 1, 0 };
+    const i1_host = [_]i64{ 5, 0, -2 };
+    const i2_host = [_]i64{ -1, 4, 0, 1, -2, 3 };
+    const idx_d3 = [_]c_int{ 1, 2, 3 };
+    const idx_d3_bc = [_]c_int{ 1, 1, 3 };
+    const ix0 = m.mlx_array_new_data(&i0_host, &idx_d3, 3, .int64);
+    defer _ = m.mlx_array_free(ix0);
+    const ix1 = m.mlx_array_new_data(&i1_host, &idx_d3_bc, 3, .int64);
+    defer _ = m.mlx_array_free(ix1);
+    const ix2 = m.mlx_array_new_data(&i2_host, &idx_d3, 3, .int64);
+    defer _ = m.mlx_array_free(ix2);
+    const vec3 = m.mlx_vector_array_new_data(&[_]m.mlx_array{ ix0, ix1, ix2 }, 3);
+    defer _ = m.mlx_vector_array_free(vec3);
+    const axes3 = [_]c_int{ 0, 1, 2 };
+    const slice1 = [_]c_int{ 1, 1, 1 };
+
+    {
+        var arena = try ctx.createArena(1024 * 1024);
+        defer arena.deinit();
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var rec_enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try rec_enc.attachRecorder(&graph);
+        var sess: m.ActiveSession = .{ .ctx = ctx, .arena = &arena, .enc = &rec_enc, .record_only = true };
+        const prev = m.beginSession(&sess);
+        var out_rec = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_rec);
+        {
+            defer m.endSession(prev);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather(&out_rec, src, vec3, &axes3, 3, &slice1, 3, s));
+        }
+        rec_enc.end();
+        try std.testing.expectEqual(@as(usize, 1), graph.cmdCount());
+    }
+
+    // 2. Narrow int8 + int16 indices and transposed source/index: MUST each be 1 GPU dispatch.
+    const n8_host = [_]i8{ -1, 0, -4, 2 };
+    const n16_host = [_]i16{ -2, 3, -6, 1 };
+    const n_dims = [_]c_int{ 2, 2 };
+    const n8 = m.mlx_array_new_data(&n8_host, &n_dims, 2, .int8);
+    defer _ = m.mlx_array_free(n8);
+    const n16 = m.mlx_array_new_data(&n16_host, &n_dims, 2, .int16);
+    defer _ = m.mlx_array_free(n16);
+    const vec_narrow = m.mlx_vector_array_new_data(&[_]m.mlx_array{ n8, n16 }, 2);
+    defer _ = m.mlx_vector_array_free(vec_narrow);
+    const axes2 = [_]c_int{ 0, 1 };
+    const slice_narrow = [_]c_int{ 1, 1, 5 };
+    {
+        var arena = try ctx.createArena(1024 * 1024);
+        defer arena.deinit();
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var rec_enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try rec_enc.attachRecorder(&graph);
+        var sess: m.ActiveSession = .{ .ctx = ctx, .arena = &arena, .enc = &rec_enc, .record_only = true };
+        const prev = m.beginSession(&sess);
+        var out_rec = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_rec);
+        {
+            defer m.endSession(prev);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather(&out_rec, src, vec_narrow, &axes2, 2, &slice_narrow, 3, s));
+        }
+        rec_enc.end();
+        try std.testing.expectEqual(@as(usize, 1), graph.cmdCount());
+    }
+
+    var src_t = m.mlx_array_new();
+    defer _ = m.mlx_array_free(src_t);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&src_t, src, &[_]c_int{ 2, 0, 1 }, 3, s));
+    var n8_t = m.mlx_array_new();
+    defer _ = m.mlx_array_free(n8_t);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_transpose_axes(&n8_t, n8, &[_]c_int{ 1, 0 }, 2, s));
+    const vec_tr = m.mlx_vector_array_new_data(&[_]m.mlx_array{n8_t}, 1);
+    defer _ = m.mlx_vector_array_free(vec_tr);
+    const axes1 = [_]c_int{0};
+    const slice_tr = [_]c_int{ 1, 4, 6 };
+    {
+        var arena = try ctx.createArena(1024 * 1024);
+        defer arena.deinit();
+        var graph = qs.ReplayGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var rec_enc: qs.Encoder = .{ .vt = ctx.dev.vt, .raw = null };
+        try rec_enc.attachRecorder(&graph);
+        var sess: m.ActiveSession = .{ .ctx = ctx, .arena = &arena, .enc = &rec_enc, .record_only = true };
+        const prev = m.beginSession(&sess);
+        var out_rec = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_rec);
+        {
+            defer m.endSession(prev);
+            try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather(&out_rec, src_t, vec_tr, &axes1, 1, &slice_tr, 3, s));
+        }
+        rec_enc.end();
+        try std.testing.expectEqual(@as(usize, 1), graph.cmdCount());
+    }
+
+    // 3. Verify live values for narrow negative int8/int16 indices (kills negative-offset mutant)
+    //    and out-of-range 64-bit indices including high-word non-zero with valid low 32 bits
+    //    (kills 64-bit-to-32-bit truncation mutant).
+    var out_narrow = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_narrow);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather(&out_narrow, src, vec_narrow, &axes2, 2, &slice_narrow, 3, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_narrow));
+    const got_narrow = m.mlx_array_data_int32(out_narrow).?;
+    // (-1 -> 3, -2 -> 4) => 340..344; (0, 3) => 30..34; (-4 -> 0, -6 -> 0) => 0..4; (2, 1) => 210..214.
+    try std.testing.expectEqual(@as(i32, 340), got_narrow[0]);
+    try std.testing.expectEqual(@as(i32, 344), got_narrow[4]);
+    try std.testing.expectEqual(@as(i32, 30), got_narrow[5]);
+    try std.testing.expectEqual(@as(i32, 0), got_narrow[10]);
+    try std.testing.expectEqual(@as(i32, 210), got_narrow[15]);
+
+    const oob_i64_host = [_]i64{
+        (@as(i64, 1) << 32) | 2,
+        -(@as(i64, 1) << 32) | 1,
+        std.math.minInt(i64),
+        4,
+        -5,
+        2, // valid control
+    };
+    const oob_u64_host = [_]u64{
+        (@as(u64, 1) << 32) | 3,
+        6,
+        std.math.maxInt(u64),
+        (@as(u64, 1) << 63) | 1,
+        100,
+        3, // valid control
+    };
+    const oob_d = [_]c_int{6};
+    const oob_i64 = m.mlx_array_new_data(&oob_i64_host, &oob_d, 1, .int64);
+    defer _ = m.mlx_array_free(oob_i64);
+    const oob_u64 = m.mlx_array_new_data(&oob_u64_host, &oob_d, 1, .uint64);
+    defer _ = m.mlx_array_free(oob_u64);
+    const vec_oob = m.mlx_vector_array_new_data(&[_]m.mlx_array{ oob_i64, oob_u64 }, 2);
+    defer _ = m.mlx_vector_array_free(vec_oob);
+    var out_oob = m.mlx_array_new();
+    defer _ = m.mlx_array_free(out_oob);
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_gather(&out_oob, src, vec_oob, &axes2, 2, &[_]c_int{ 1, 1, 1 }, 3, s));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_oob));
+    const got_oob = m.mlx_array_data_int32(out_oob).?;
+    // First 5 elements are OOB on both axes -> clamp to (0, 0, 0) = 0; element 5 is valid (2, 3, 0) = 230.
+    for (0..5) |idx_k| {
+        try std.testing.expectEqual(@as(i32, 0), got_oob[idx_k]);
+    }
+    try std.testing.expectEqual(@as(i32, 230), got_oob[5]);
+}
