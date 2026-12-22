@@ -20,7 +20,9 @@ cp "zig-out/packages/$name" "$release/"
 scripts/qpk-source-archive.sh --check-workflow
 scripts/qpk-source-archive.sh "$release/qpk-$version-source.tar.gz"
 device=$(awk '/^  version: / {print $2; exit}' packages/quickdevice/quickpack.yaml)
-printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
+commit=$(git rev-parse HEAD)
+printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$commit" "$device" > "$release/provenance.json"
+cp "$release/provenance.json" "$work/provenance.valid.json"
 openssl genrsa -out "$work/private.pem" 2048
 openssl rsa -in "$work/private.pem" -pubout -out "$work/raw-public.pem"
 openssl pkey -pubin -in "$work/raw-public.pem" -outform PEM -out "$QPK_RELEASE_KEY"
@@ -125,7 +127,28 @@ sign_release
 expect_failure
 case_name=wrong-toolchain
 ZIG=/usr/bin/false expect_failure --from-source
+case_name=missing-provenance-commit
+printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
+sign_release
+expect_failure --from-source
+case_name=malformed-provenance-commit
+printf '{"repository":"quicksilver-ai/quicksilver","tag":"qpk-v%s","commit":"main","zig":"0.17.1","quickdevice":"%s"}\n' "$version" "$device" > "$release/provenance.json"
+sign_release
+expect_failure --from-source
+cp "$work/provenance.valid.json" "$release/provenance.json"
+sign_release
 install_staged --from-source
+mkdir -p "$work/host-rev-check"
+(
+  cd "$work/host-rev-check"
+  "$QPK_INSTALL_DIR/qpk" init host-rev-check
+  QPK_DEVICE=apple-m4 "$QPK_INSTALL_DIR/qpk" add backend:metal --endpoint metal --no-install
+  grep -Fq "rev: $commit" quickpack.yaml
+  if grep -Fq "rev: main" quickpack.yaml; then
+    echo "from-source qpk resolved backend:metal to main instead of $commit" >&2
+    exit 1
+  fi
+)
 
 # Restore the valid binary archive (unsafe-archive test above replaced it) before crash tests.
 cp "zig-out/packages/$name" "$release/$name"

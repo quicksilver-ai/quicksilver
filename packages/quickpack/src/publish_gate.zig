@@ -1,0 +1,754 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single publish-time and on-demand license compliance gate (`license-gate` rev 3, D1-D6).
+//!
+//! Invariant 4: `publishLicenseGate` is the ONLY function that decides whether a license
+//! blocks. ONLY `qpk publish`, `qpk publish --check`, and `qpk licenses` call it.
+//! - Step 1: Walk + `coverEntry` on the checked project tree (`validate_dir` from ODB HEAD
+//!   for publish; live project root for `qpk licenses`), applying root policy waivers.
+//! - Step 2 (D6(b')): For every locked dependency (all kinds including `weights` and `assets`,
+//!   per D3(a)), verify the worktree's installed store `.quickpack/.qpk-lock` matches
+//!   `quickpack.lock` (`sha256` + `kind`) BEFORE scanning, then walk + `coverEntry` each slot
+//!   while ignoring (and recording) any dependency-local `waive:` entries (W1).
+//! - Step 3 (D4(a)): In `.publish` mode, when locked dependencies exist, generate
+//!   `THIRD_PARTY_NOTICES.md` via `generateNotices` (using `declaredLicense`) and verify
+//!   byte-for-byte parity with `THIRD_PARTY_NOTICES.md` committed at HEAD.
+//! - Step 4: `.publish` blocks on any denied finding, refusal, or notices drift; `.report`
+//!   (`qpk licenses`) prints the same report and exits 2 on the same condition.
+
+const std = @import("std");
+const fsopen = @import("fsopen");
+const fetcher = @import("fetcher.zig");
+const license = @import("license.zig");
+const lock_reader = @import("lock_reader.zig");
+const manifest = @import("manifest.zig");
+const store = @import("store.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const Mode = enum {
+    publish,
+    report,
+};
+
+pub const GateOptions = struct {
+    project_name: []const u8,
+    project_version: []const u8,
+    project_dir: *const store.Dir,
+    store_opt: ?*const store.Store,
+    entries: []const manifest.LockEntry,
+    /// Optional Lock v4 section key when `entries` comes from a sectioned lockfile.
+    section_key: ?[]const u8 = null,
+    policy: ?*const license.LicensePolicy,
+    mode: Mode,
+};
+
+pub const DepResult = struct {
+    name: []u8,
+    kind: manifest.DepKind,
+    transitive: bool,
+    missing: bool = false,
+    report: ?license.LicenseReport = null,
+
+    pub fn deinit(self: *DepResult, a: Allocator) void {
+        a.free(self.name);
+        if (self.report) |*r| r.deinit();
+    }
+};
+
+pub const GateReport = struct {
+    allocator: Allocator,
+    project_name: []u8,
+    project_report: license.LicenseReport,
+    deps: std.ArrayListUnmanaged(DepResult) = .empty,
+    store_mismatch: bool = false,
+    store_mismatch_reason: ?[]u8 = null,
+    notices_checked: bool = false,
+    notices_mismatch: bool = false,
+    notices_reason: ?[]u8 = null,
+    blocked_count: usize = 0,
+    missing_count: usize = 0,
+
+    pub fn deinit(self: *GateReport) void {
+        self.allocator.free(self.project_name);
+        self.project_report.deinit();
+        for (self.deps.items) |*d| d.deinit(self.allocator);
+        self.deps.deinit(self.allocator);
+        if (self.store_mismatch_reason) |r| self.allocator.free(r);
+        if (self.notices_reason) |r| self.allocator.free(r);
+    }
+
+    pub fn isBlocked(self: *const GateReport) bool {
+        return self.blocked_count > 0 or self.missing_count > 0 or self.store_mismatch or self.notices_mismatch;
+    }
+
+    pub fn print(self: *const GateReport, mode: Mode) void {
+        switch (mode) {
+            .report => self.printReportMode(),
+            .publish => self.printPublishMode(),
+        }
+    }
+
+    fn printReportMode(self: *const GateReport) void {
+        std.debug.print("License Compliance & Attribution Audit ({d} locked package(s)):\n", .{self.deps.items.len});
+
+        // Root project summary
+        const proj_spdx = self.project_report.primary_license orelse "MISSING";
+        const proj_status = if (self.project_report.blocked) "BLOCKED" else "OK";
+        std.debug.print("  [project] {s}: spdx={s}, category={s}, license_file={s}, notice={s}, scanned={d}, exempt={d}, refused={d} -> {s}\n", .{
+            self.project_name,
+            proj_spdx,
+            self.project_report.primary_category.asString(),
+            if (self.project_report.has_license_file) "yes" else "no",
+            if (self.project_report.has_notice_file) "yes" else "no",
+            self.project_report.scanned,
+            self.project_report.exempt.items.len,
+            self.project_report.refused.items.len,
+            proj_status,
+        });
+        for (self.project_report.applied_waivers.items) |w| {
+            std.debug.print("    waived ({s}:{s} sha256={s}): {s}\n", .{ w.package, w.path, w.sha256[0..@min(w.sha256.len, 12)], w.reason });
+        }
+        for (self.project_report.exempt.items) |ex| {
+            std.debug.print("    exempt ({s}): {s} ({s})\n", .{ ex.path, ex.rule_id, ex.reason });
+        }
+        if (self.project_report.blocked) {
+            std.debug.print("    reason ({s}): detected '{s}' — {s}\n", .{
+                self.project_report.block_path orelse self.project_name,
+                self.project_report.block_spdx orelse "UNKNOWN",
+                self.project_report.block_reason orelse "disallowed by licenses policy",
+            });
+        }
+
+        // Locked dependencies
+        for (self.deps.items) |*d| {
+            if (d.missing) {
+                std.debug.print("  [{s}] {s} ({s}): NOT INSTALLED\n", .{
+                    d.kind.sectionPrefix(),
+                    d.name,
+                    if (d.transitive) "transitive" else "direct",
+                });
+                continue;
+            }
+            const rep = &d.report.?;
+            const spdx = rep.primary_license orelse "MISSING";
+            const status = if (rep.blocked) "BLOCKED" else "OK";
+            std.debug.print("  [{s}] {s} ({s}): spdx={s}, category={s}, license_file={s}, notice={s} -> {s}\n", .{
+                d.kind.sectionPrefix(),
+                d.name,
+                if (d.transitive) "transitive" else "direct",
+                spdx,
+                rep.primary_category.asString(),
+                if (rep.has_license_file) "yes" else "no",
+                if (rep.has_notice_file) "yes" else "no",
+                status,
+            });
+            for (rep.ignored_waivers.items) |iw| {
+                std.debug.print("    ignored dependency waiver ({s}:{s}): {s}\n", .{ iw.package, iw.path, iw.reason });
+            }
+            for (rep.applied_waivers.items) |w| {
+                std.debug.print("    waived ({s}:{s} sha256={s}): {s}\n", .{ w.package, w.path, w.sha256[0..@min(w.sha256.len, 12)], w.reason });
+            }
+            for (rep.exempt.items) |ex| {
+                std.debug.print("    exempt ({s}): {s} ({s})\n", .{ ex.path, ex.rule_id, ex.reason });
+            }
+            if (rep.blocked) {
+                std.debug.print("    reason ({s}): detected '{s}' — {s}\n", .{
+                    rep.block_path orelse d.name,
+                    rep.block_spdx orelse "UNKNOWN",
+                    rep.block_reason orelse "disallowed by licenses policy",
+                });
+            }
+        }
+        if (self.store_mismatch) {
+            std.debug.print("  [store] MISMATCH: {s}\n", .{
+                self.store_mismatch_reason orelse "installed store does not match quickpack.lock — run `qpk install --frozen`",
+            });
+        }
+    }
+
+    fn printPublishMode(self: *const GateReport) void {
+        for (self.project_report.warnings.items) |wmsg| {
+            std.debug.print("qpk: [LICENSE WARN] {s}: {s}\n", .{ self.project_name, wmsg });
+        }
+        for (self.project_report.applied_waivers.items) |w| {
+            std.debug.print("qpk: [LICENSE WAIVED] {s}:{s} (sha256={s}): {s}\n", .{
+                w.package,
+                w.path,
+                w.sha256[0..@min(w.sha256.len, 12)],
+                w.reason,
+            });
+        }
+        if (self.project_report.blocked) {
+            std.debug.print("qpk: [LICENSE BLOCKED] '{s}' ({s}): detected '{s}' — {s}\n", .{
+                self.project_name,
+                self.project_report.block_path orelse self.project_name,
+                self.project_report.block_spdx orelse "UNKNOWN",
+                self.project_report.block_reason orelse "disallowed license",
+            });
+        }
+        for (self.deps.items) |*d| {
+            if (d.report) |*rep| {
+                for (rep.ignored_waivers.items) |iw| {
+                    std.debug.print("qpk: [LICENSE WARN] ignored dependency waiver in '{s}' ({s}): {s}\n", .{
+                        iw.package,
+                        iw.path,
+                        iw.reason,
+                    });
+                }
+                for (rep.applied_waivers.items) |w| {
+                    std.debug.print("qpk: [LICENSE WAIVED] {s}:{s} (sha256={s}): {s}\n", .{
+                        w.package,
+                        w.path,
+                        w.sha256[0..@min(w.sha256.len, 12)],
+                        w.reason,
+                    });
+                }
+                if (rep.blocked) {
+                    std.debug.print("qpk: [LICENSE BLOCKED] '{s}' ({s}): detected '{s}' — {s}\n", .{
+                        d.name,
+                        rep.block_path orelse d.name,
+                        rep.block_spdx orelse "UNKNOWN",
+                        rep.block_reason orelse "disallowed license",
+                    });
+                }
+            }
+        }
+        if (self.notices_mismatch) {
+            std.debug.print("qpk publish: {s}\n", .{self.notices_reason orelse "THIRD_PARTY_NOTICES.md is out of date — run `qpk notices --write` and commit"});
+        }
+    }
+};
+
+const LoadedStoreLock = struct {
+    read: lock_reader.Read,
+    section: ?*const manifest.LockSection,
+
+    fn deinit(self: *LoadedStoreLock, allocator: Allocator) void {
+        self.read.deinit(allocator);
+    }
+};
+
+fn loadStoreLock(
+    allocator: Allocator,
+    st: *const store.Store,
+    section_key: ?[]const u8,
+    mode: Mode,
+    out_reason: *?[]u8,
+) error{ OutOfMemory, StoreMismatch }!LoadedStoreLock {
+    const prefix = if (mode == .publish) "qpk publish" else "qpk licenses";
+    var store_lock = lock_reader.read(allocator, st.fd, ".qpk-lock", store.STORE_LOCK_DISPLAY_PATH, .{
+        .command = "",
+        .missing = .refuse,
+        .legacy_v1 = if (mode == .report) .allow else .refuse,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            const msg = "installed store lock '.quickpack/.qpk-lock' is missing or unreadable — run `qpk install --frozen`";
+            if (mode == .publish) {
+                std.debug.print("{s}: {s}\n", .{ prefix, msg });
+            } else {
+                out_reason.* = try allocator.dupe(u8, msg);
+            }
+            return error.StoreMismatch;
+        },
+    };
+    errdefer store_lock.deinit(allocator);
+
+    const store_sec: ?*const manifest.LockSection = if (store_lock.lock.isLegacy()) null else blk: {
+        const sk = section_key orelse {
+            // Read-only `qpk licenses` allows inspecting legacy unsectioned lockfiles (`section_key == null`)
+            // against a v4 store; entry verification matches `kind` + `sha256` and re-hashes bytes on disk.
+            if (mode == .report) break :blk null;
+            const msg = "installed store lock '.quickpack/.qpk-lock' is v4 but no target section was selected — run `qpk install --frozen`";
+            std.debug.print("{s}: {s}\n", .{ prefix, msg });
+            return error.StoreMismatch;
+        };
+        for (store_lock.lock.sections.items) |*sec| {
+            if (std.mem.eql(u8, sec.key, sk)) break :blk sec;
+        }
+        const msg = try std.fmt.allocPrint(allocator, "installed store lock '.quickpack/.qpk-lock' is missing section '{s}' — run `qpk install --frozen`", .{sk});
+        if (mode == .publish) {
+            defer allocator.free(msg);
+            std.debug.print("{s}: {s}\n", .{ prefix, msg });
+        } else {
+            out_reason.* = msg;
+        }
+        return error.StoreMismatch;
+    };
+
+    return .{ .read = store_lock, .section = store_sec };
+}
+
+fn verifyEntryMatchesStoreLock(
+    allocator: Allocator,
+    loaded: *const LoadedStoreLock,
+    e: *const manifest.LockEntry,
+    section_key: ?[]const u8,
+    mode: Mode,
+    out_reason: *?[]u8,
+) error{ OutOfMemory, StoreMismatch }!void {
+    const prefix = if (mode == .publish) "qpk publish" else "qpk licenses";
+    const se_opt: ?*const manifest.LockEntry = if (loaded.section) |sec|
+        sec.findEntry(e.name)
+    else if (loaded.read.lock.isLegacy()) blk_leg: {
+        for (loaded.read.lock.defaultEntries()) |*cand| {
+            if (std.mem.eql(u8, cand.name, e.name)) break :blk_leg cand;
+        }
+        break :blk_leg null;
+    } else blk_v4_leg: {
+        // Only reachable in `.report` mode when `quickpack.lock` is legacy unsectioned (`section_key == null`)
+        // and `.quickpack/.qpk-lock` is Lock v4: prefer a section whose entry matches `name`, `kind`, and `sha256`.
+        var name_fallback: ?*const manifest.LockEntry = null;
+        for (loaded.read.lock.sections.items) |*sec| {
+            if (sec.findEntry(e.name)) |cand| {
+                if (cand.kind == e.kind and std.mem.eql(u8, cand.sha256, e.sha256)) break :blk_v4_leg cand;
+                if (name_fallback == null) name_fallback = cand;
+            }
+        }
+        break :blk_v4_leg name_fallback;
+    };
+    const se = se_opt orelse {
+        const msg = try std.fmt.allocPrint(allocator, "installed store is missing entry for '{s}' — run `qpk install --frozen`", .{e.name});
+        if (mode == .publish) {
+            defer allocator.free(msg);
+            std.debug.print("{s}: {s}\n", .{ prefix, msg });
+        } else {
+            out_reason.* = msg;
+        }
+        return error.StoreMismatch;
+    };
+    if (se.kind != e.kind or !std.mem.eql(u8, se.sha256, e.sha256)) {
+        const msg = if (section_key) |sk|
+            try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch for section {s}) — run `qpk install --frozen`", .{ e.name, sk })
+        else
+            try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch) — run `qpk install --frozen`", .{e.name});
+        if (mode == .publish) {
+            defer allocator.free(msg);
+            std.debug.print("{s}: {s}\n", .{ prefix, msg });
+        } else {
+            out_reason.* = msg;
+        }
+        return error.StoreMismatch;
+    }
+}
+
+fn verifyEntryAgainstStoreLock(
+    allocator: Allocator,
+    st: *const store.Store,
+    loaded_opt: *?LoadedStoreLock,
+    e: *const manifest.LockEntry,
+    section_key: ?[]const u8,
+    mode: Mode,
+    out_reason: *?[]u8,
+) error{ OutOfMemory, StoreMismatch }!void {
+    if (loaded_opt.* == null) {
+        loaded_opt.* = try loadStoreLock(allocator, st, section_key, mode, out_reason);
+    }
+    try verifyEntryMatchesStoreLock(allocator, &loaded_opt.*.?, e, section_key, mode, out_reason);
+}
+
+/// Runs the single license gate over the checked project tree, every locked dependency in
+/// the worktree store (verified against `.quickpack/.qpk-lock` in both `.publish` and `.report`
+/// modes), and (in `.publish` mode) verifies committed `THIRD_PARTY_NOTICES.md` parity.
+pub fn publishLicenseGate(
+    allocator: Allocator,
+    io: std.Io,
+    opts: GateOptions,
+) !GateReport {
+    // Step 1: Check published / project tree with root policy waivers.
+    const proj_name_dup = try allocator.dupe(u8, opts.project_name);
+    var gate: GateReport = .{
+        .allocator = allocator,
+        .project_name = proj_name_dup,
+        .project_report = license.checkPackageTree(allocator, opts.project_dir, opts.policy, .{
+            .package_name = opts.project_name,
+            .is_dependency = false,
+            .exempt_root_store_dirs = (opts.mode == .report),
+        }) catch |err| {
+            allocator.free(proj_name_dup);
+            return err;
+        },
+    };
+    errdefer gate.deinit();
+
+    if (gate.project_report.blocked) {
+        gate.blocked_count += 1;
+    }
+
+    // Step 2: Check every locked dependency (all kinds: libs, kernels, backends, plugins, weights, assets).
+    if (opts.entries.len > 0) {
+        if (opts.store_opt == null) {
+            if (opts.mode == .publish) {
+                std.debug.print("qpk publish: package store not installed — run `qpk install --frozen`\n", .{});
+                return error.NotInstalled;
+            }
+            for (opts.entries) |*e| {
+                const name_copy = try allocator.dupe(u8, e.name);
+                errdefer allocator.free(name_copy);
+                try gate.deps.append(allocator, .{
+                    .name = name_copy,
+                    .kind = e.kind,
+                    .transitive = e.isTransitive(),
+                    .missing = true,
+                    .report = null,
+                });
+                gate.missing_count += 1;
+            }
+        } else {
+            const st = opts.store_opt.?;
+
+            // Pre-verify every locked slot exists (and is not a symlink) and matches
+            // `.quickpack/.qpk-lock` BEFORE scanning any bytes (D6(b')), so missing-slot,
+            // symlink, and per-section digest mismatch errors are reported in entry order.
+            var loaded_lock_opt: ?LoadedStoreLock = null;
+            defer if (loaded_lock_opt) |*ll| ll.deinit(allocator);
+
+            for (opts.entries) |*e| {
+                var opened_pkg = try st.openPackage(e.kind, e.name);
+                defer opened_pkg.deinit(allocator);
+                switch (opened_pkg) {
+                    .ok => {},
+                    .missing => {
+                        if (opts.mode == .publish) {
+                            std.debug.print("qpk publish: package '{s}' not installed — run `qpk install --frozen`\n", .{e.name});
+                            return error.NotInstalled;
+                        }
+                        const name_copy = try allocator.dupe(u8, e.name);
+                        errdefer allocator.free(name_copy);
+                        try gate.deps.append(allocator, .{
+                            .name = name_copy,
+                            .kind = e.kind,
+                            .transitive = e.isTransitive(),
+                            .missing = true,
+                            .report = null,
+                        });
+                        gate.missing_count += 1;
+                        continue;
+                    },
+                    .wrong_type => |issue| {
+                        if (opts.mode == .publish) {
+                            std.debug.print("qpk publish: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                        } else {
+                            std.debug.print("qpk licenses: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                        }
+                        return error.PathEscape;
+                    },
+                    .unreadable => |issue| {
+                        if (opts.mode == .publish) {
+                            std.debug.print("qpk publish: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                        } else {
+                            std.debug.print("qpk licenses: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                        }
+                        return error.IoFailed;
+                    },
+                }
+
+                if (!gate.store_mismatch) {
+                    verifyEntryAgainstStoreLock(allocator, st, &loaded_lock_opt, e, opts.section_key, opts.mode, &gate.store_mismatch_reason) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.StoreMismatch => {
+                            if (opts.mode == .publish) return error.StoreMismatch;
+                            gate.store_mismatch = true;
+                        },
+                    };
+                }
+            }
+
+            if (gate.store_mismatch) return gate;
+
+            if (gate.missing_count == 0) {
+                for (opts.entries) |*e| {
+                    var opened_pkg = try st.openPackage(e.kind, e.name);
+                    defer opened_pkg.deinit(allocator);
+                    const pkg = switch (opened_pkg) {
+                        .ok => |*d| d,
+                        .missing => {
+                            if (opts.mode == .publish) {
+                                std.debug.print("qpk publish: package '{s}' not installed — run `qpk install --frozen`\n", .{e.name});
+                            } else {
+                                std.debug.print("qpk licenses: package '{s}' not installed — run `qpk install --frozen`\n", .{e.name});
+                            }
+                            return error.NotInstalled;
+                        },
+                        .wrong_type => |issue| {
+                            if (opts.mode == .publish) {
+                                std.debug.print("qpk publish: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                            } else {
+                                std.debug.print("qpk licenses: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                            }
+                            return error.PathEscape;
+                        },
+                        .unreadable => |issue| {
+                            if (opts.mode == .publish) {
+                                std.debug.print("qpk publish: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                            } else {
+                                std.debug.print("qpk licenses: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                            }
+                            return error.IoFailed;
+                        },
+                    };
+
+                    const dep_blocked = blk: {
+                        try gate.deps.ensureUnusedCapacity(allocator, 1);
+                        const dep_name_dup = try allocator.dupe(u8, e.name);
+                        errdefer allocator.free(dep_name_dup);
+
+                        const dep_rep = try license.checkPackageTree(allocator, pkg, opts.policy, .{
+                            .package_name = e.name,
+                            .is_dependency = true,
+                            .exempt_root_store_dirs = false,
+                        });
+
+                        if (dep_rep.blocked) {
+                            gate.blocked_count += 1;
+                        }
+                        const blocked = dep_rep.blocked;
+                        gate.deps.appendAssumeCapacity(.{
+                            .name = dep_name_dup,
+                            .kind = e.kind,
+                            .transitive = e.isTransitive(),
+                            .missing = false,
+                            .report = dep_rep,
+                        });
+                        break :blk blocked;
+                    };
+
+                    // Preserve per-slot byte digest verification (#1026 / #1101) so hand-editing
+                    // an installed dependency while keeping `.quickpack/.qpk-lock` untouched fails
+                    // closed in both `qpk publish` and `qpk licenses`.
+                    if (!dep_blocked) {
+                        var digest_out = try fetcher.verifyLockedDigest(allocator, pkg, e, opts.section_key);
+                        defer digest_out.deinit(allocator);
+                        switch (digest_out) {
+                            .match => {},
+                            .mismatch => {
+                                const msg = if (opts.section_key) |sk|
+                                    try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch for section {s}) — run `qpk install --frozen`", .{ e.name, sk })
+                                else
+                                    try std.fmt.allocPrint(allocator, "installed store for '{s}' does not match quickpack.lock (HashMismatch) — run `qpk install --frozen`", .{e.name});
+                                if (opts.mode == .publish) {
+                                    defer allocator.free(msg);
+                                    std.debug.print("qpk publish: {s}\n", .{msg});
+                                    return error.HashMismatch;
+                                }
+                                if (!gate.store_mismatch) {
+                                    gate.store_mismatch = true;
+                                    gate.store_mismatch_reason = msg;
+                                } else {
+                                    allocator.free(msg);
+                                }
+                            },
+                            .wrong_type => |issue| {
+                                if (opts.mode == .publish) {
+                                    std.debug.print("qpk publish: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                                } else {
+                                    std.debug.print("qpk licenses: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                                }
+                                return error.PathEscape;
+                            },
+                            .unreadable => |issue| {
+                                if (opts.mode == .publish) {
+                                    std.debug.print("qpk publish: package folder for '{s}' {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                                } else {
+                                    std.debug.print("qpk licenses: FAIL {s}: package folder {s} ({s})\n", .{ e.name, issue.reason, issue.path });
+                                }
+                                return error.IoFailed;
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 3 (D4(a) + N6): In `.publish` mode, verify committed `THIRD_PARTY_NOTICES.md` parity.
+    // When locked dependencies exist, `THIRD_PARTY_NOTICES.md` must exist and match `generateNotices`.
+    // When 0 locked dependencies exist, an absent file passes, while any committed leftover
+    // `THIRD_PARTY_NOTICES.md` must match `generateNoticesEmpty` (stale notices refused).
+    if (opts.mode == .publish and gate.blocked_count == 0 and !gate.store_mismatch) {
+        gate.notices_checked = true;
+        const committed_opt = fsopen.readOptional(allocator, opts.project_dir.fd, "THIRD_PARTY_NOTICES.md", .{
+            .source = .project,
+            .max_bytes = license.LICENSE_FILE_MAX_BYTES,
+        }) catch |err| switch (err) {
+            fsopen.Error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                gate.notices_mismatch = true;
+                gate.notices_reason = try allocator.dupe(
+                    u8,
+                    "THIRD_PARTY_NOTICES.md is unreadable or not a regular file — run `qpk notices --write` and commit",
+                );
+                return gate;
+            },
+        };
+        defer if (committed_opt) |c| allocator.free(c);
+
+        if (opts.entries.len == 0) {
+            if (committed_opt) |committed| {
+                const expected_empty = try license.generateNoticesEmpty(
+                    allocator,
+                    opts.project_name,
+                    opts.project_version,
+                );
+                defer allocator.free(expected_empty);
+                if (!std.mem.eql(u8, committed, expected_empty)) {
+                    gate.notices_mismatch = true;
+                    gate.notices_reason = try allocator.dupe(
+                        u8,
+                        "THIRD_PARTY_NOTICES.md at HEAD is out of date for 0 locked dependencies — remove it or run `qpk notices --write` and commit",
+                    );
+                }
+            }
+        } else {
+            const expected_notices = try manifest.generateNoticesForEntries(
+                allocator,
+                io,
+                opts.store_opt.?,
+                opts.project_name,
+                opts.project_version,
+                opts.entries,
+            );
+            defer allocator.free(expected_notices);
+
+            if (committed_opt) |committed| {
+                if (!std.mem.eql(u8, committed, expected_notices)) {
+                    gate.notices_mismatch = true;
+                    gate.notices_reason = try allocator.dupe(
+                        u8,
+                        "THIRD_PARTY_NOTICES.md at HEAD does not match locked dependencies — run `qpk notices --write` and commit",
+                    );
+                }
+            } else {
+                gate.notices_mismatch = true;
+                gate.notices_reason = try allocator.dupe(
+                    u8,
+                    "THIRD_PARTY_NOTICES.md is missing at HEAD — run `qpk notices --write` and commit",
+                );
+            }
+        }
+    }
+
+    return gate;
+}
+
+test "error-path: publishLicenseGate" {
+    const qsgate = @import("qsgate");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, ".quickpack/libs/dep");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "quickpack.yaml",
+        .data = "package:\n  name: demo\n  version: 0.1.0\n  license: MIT\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "LICENSE",
+        .data = "MIT License\nPermission is hereby granted, free of charge, without restriction.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/lib.zig",
+        .data = "// SPDX-License-Identifier: MIT\npub const ok = 1;\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/libs/dep/quickpack.yaml",
+        .data = "package:\n  name: dep\n  version: 0.1.0\n  license: Apache-2.0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".quickpack/libs/dep/LICENSE",
+        .data = "Apache License\nVersion 2.0, January 2004\n",
+    });
+
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer gpa.free(root);
+    var proj_dir = try store.Dir.openPath(gpa, root);
+    defer proj_dir.close();
+
+    var opened_st = try store.Store.open(gpa, root, .live);
+    defer opened_st.deinit(gpa);
+    const st = &opened_st.ok;
+
+    var opened_dep = try st.openPackage(.lib, "dep");
+    defer opened_dep.deinit(gpa);
+    const dep_hash = try fetcher.hashTreeFd(gpa, opened_dep.ok.fd);
+    const dep_sha = try std.fmt.allocPrint(gpa, "sha256-tree-v2:{s}", .{&dep_hash});
+    defer gpa.free(dep_sha);
+
+    const lock_yaml = try std.fmt.allocPrint(gpa,
+        \\version: 4
+        \\sections:
+        \\  metal/macos/arm64:
+        \\    backend: metal
+        \\    os: macos
+        \\    arch: arm64
+        \\    provided_backends:
+        \\      - metal
+        \\    resolution: null
+        \\    packages:
+        \\      dep:
+        \\        kind: libs
+        \\        source: path
+        \\        resolved: path:upstream/dep
+        \\        base_identity_sha256: "{s}0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        \\        install_path: .quickpack/libs/dep
+        \\        sha256: "{s}"
+        \\        edges:
+        \\          - from: "root:demo"
+        \\            want: head
+        \\
+    , .{ manifest.BASE_INPUTS_PREFIX, dep_sha });
+    defer gpa.free(lock_yaml);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".quickpack/.qpk-lock", .data = lock_yaml });
+
+    var lf = try manifest.Lockfile.decodeForReader(gpa, lock_yaml);
+    defer lf.deinit();
+    const entries = lf.sections.items[0].entries.items;
+
+    const notices = try manifest.generateNoticesForEntries(gpa, io, st, "demo", "0.1.0", entries);
+    defer gpa.free(notices);
+    try tmp.dir.writeFile(io, .{ .sub_path = "THIRD_PARTY_NOTICES.md", .data = notices });
+
+    const opts: GateOptions = .{
+        .project_name = "demo",
+        .project_version = "0.1.0",
+        .project_dir = &proj_dir,
+        .store_opt = st,
+        .entries = entries,
+        .section_key = "metal/macos/arm64",
+        .policy = null,
+        .mode = .publish,
+    };
+    {
+        var base = try publishLicenseGate(gpa, io, opts);
+        defer base.deinit();
+        try std.testing.expect(!base.isBlocked());
+        try std.testing.expect(base.notices_checked);
+    }
+
+    const runs = try qsgate.run(struct {
+        fn runGate(a: Allocator, io_h: std.Io, proj_root: []const u8, lock_entries: []const manifest.LockEntry) !void {
+            var pdir = try store.Dir.openPath(a, proj_root);
+            defer pdir.close();
+            var ost = try store.Store.open(a, proj_root, .live);
+            defer ost.deinit(a);
+            const s = switch (ost) {
+                .ok => |*v| v,
+                else => return error.IoFailed,
+            };
+            var rep = try publishLicenseGate(a, io_h, .{
+                .project_name = "demo",
+                .project_version = "0.1.0",
+                .project_dir = &pdir,
+                .store_opt = s,
+                .entries = lock_entries,
+                .section_key = "metal/macos/arm64",
+                .policy = null,
+                .mode = .publish,
+            });
+            rep.deinit();
+        }
+    }.runGate, .{ io, root, entries });
+    try std.testing.expect(runs >= 2);
+}
