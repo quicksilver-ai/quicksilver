@@ -30,6 +30,12 @@ mlx_logical_and	mlx_logical_and	binary	-	float32	2x17	23,13
 mlx_logical_not	mlx_logical_not	unary	-	float32	2x17	23
 mlx_logical_or	mlx_logical_or	binary	-	float32	2x17	23,13
 mlx_logsumexp_axis	mlx_logsumexp_axis	axis_keepdims	-	float32	2x17	23
+logsumexp.block_4096.bf16	mlx_logsumexp_axis	axis_keepdims	-	bfloat16	4x4096	29
+logsumexp.block_4096.f32	mlx_logsumexp_axis	axis_keepdims	-	float32	4x4096	31
+logsumexp.looped_5003.bf16	mlx_logsumexp_axis	axis_keepdims	-	bfloat16	2x5003	37
+logsumexp.looped_5003.f32	mlx_logsumexp_axis	axis_keepdims	-	float32	2x5003	41
+logsumexp.looped_5003.f16	mlx_logsumexp_axis	axis_keepdims	-	float16	2x5003	43
+logsumexp.looped_248320.bf16	mlx_logsumexp_axis	axis_keepdims	-	bfloat16	2x248320	47
 mlx_max	mlx_max	flag	-	float32	2x17	23
 mlx_max_axis	mlx_max_axis	axis_keepdims	-	float32	2x17	23
 mlx_maximum	mlx_maximum	binary	-	float32	2x17	23,13

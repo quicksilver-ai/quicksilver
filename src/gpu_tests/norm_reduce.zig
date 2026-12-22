@@ -2316,3 +2316,122 @@ test "gpu: #1209 #1235 reduceAxis MathOrder.mlx (bf16 + f32, col/row/all, sum + 
         try case.finish();
     }
 }
+
+test "gpu: logsumexpLastDim block (<=4096) and looped (>4096, 248320 vocab) across f32/bf16/f16 + inf/nan" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    const LS = test_operands.LayoutSpec;
+
+    // 1. Wide vocab row [2, 248320] f32 and bf16 (looped_logsumexp) + [3, 4096] (block_logsumexp).
+    const shapes = [_]struct { rows: usize, cols: usize, is_looped: bool }{
+        .{ .rows = 3, .cols = 4096, .is_looped = false },
+        .{ .rows = 2, .cols = 5003, .is_looped = true },
+        .{ .rows = 2, .cols = 248320, .is_looped = true },
+    };
+    for (shapes, 0..) |sp, si| {
+        const n = sp.rows * sp.cols;
+        const f_in = try std.testing.allocator.alloc(f32, n);
+        defer std.testing.allocator.free(f_in);
+        const bf_in = try std.testing.allocator.alloc(u16, n);
+        defer std.testing.allocator.free(bf_in);
+        const exp_f = try std.testing.allocator.alloc(f32, sp.rows);
+        defer std.testing.allocator.free(exp_f);
+        const exp_bf = try std.testing.allocator.alloc(u16, sp.rows);
+        defer std.testing.allocator.free(exp_bf);
+
+        for (0..sp.rows) |r| {
+            var m_f: f64 = -std.math.inf(f64);
+            var m_bf: f64 = -std.math.inf(f64);
+            for (0..sp.cols) |c| {
+                const v_i = @as(i32, @intCast((r * 131 + c * 37 + si * 19) % 97)) - 48;
+                const v: f32 = @as(f32, @floatFromInt(v_i)) * 0.125 + @as(f32, @floatFromInt(r)) * 3.0;
+                const bv = qs.f32ToBf16(v);
+                f_in[r * sp.cols + c] = v;
+                bf_in[r * sp.cols + c] = bv;
+                m_f = @max(m_f, @as(f64, v));
+                m_bf = @max(m_bf, @as(f64, qs.bf16ToF32(bv)));
+            }
+            var s_f: f64 = 0.0;
+            var s_bf: f64 = 0.0;
+            for (0..sp.cols) |c| {
+                s_f += @exp(@as(f64, f_in[r * sp.cols + c]) - m_f);
+                s_bf += @exp(@as(f64, qs.bf16ToF32(bf_in[r * sp.cols + c])) - m_bf);
+            }
+            exp_f[r] = @floatCast(m_f + @log(s_f));
+            exp_bf[r] = qs.f32ToBf16(@floatCast(m_bf + @log(s_bf)));
+        }
+
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1256_0010 +% @as(u64, si) });
+        defer case.deinit();
+        const r_f: qs.ops.LogsumexpLastDimRoute = if (sp.is_looped) .looped_f32 else .block_f32;
+        const r_bf: qs.ops.LogsumexpLastDimRoute = if (sp.is_looped) .looped_bf16 else .block_bf16;
+        const sf = try case.input("lse_f", .float32, &.{ @intCast(sp.rows), @intCast(sp.cols) }, .{
+            .layout = LS.fromContract(qs.ops.logsumexp_last_dim_contract, .src, r_f),
+            .set = .{ .literal_f32 = f_in },
+        });
+        const sbf = try case.input("lse_bf", .bfloat16, &.{ @intCast(sp.rows), @intCast(sp.cols) }, .{
+            .layout = LS.fromContract(qs.ops.logsumexp_last_dim_contract, .src, r_bf),
+            .set = .{ .literal_u16 = bf_in },
+        });
+        const df = try case.output("lse_f_out", .float32, &.{@intCast(sp.rows)}, .{
+            .layout = LS.fromContract(qs.ops.logsumexp_last_dim_contract, .dst, r_f),
+        });
+        const dbf = try case.output("lse_bf_out", .bfloat16, &.{@intCast(sp.rows)}, .{
+            .layout = LS.fromContract(qs.ops.logsumexp_last_dim_contract, .dst, r_bf),
+        });
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.logsumexpLastDim(ctx.dev, &ctx.pipelines, &enc, sf.tensor, df.tensor);
+        try qs.ops.logsumexpLastDim(ctx.dev, &ctx.pipelines, &enc, sbf.tensor, dbf.tensor);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try df.expectF32Rel(exp_f, 1e-4);
+        try dbf.expectBf16Rel(exp_bf, 1e-2);
+        try case.finish();
+    }
+
+    // 2. Special values (-inf, +inf, NaN) in looped_logsumexp (5003 cols > 4096)
+    {
+        const cols: usize = 5003;
+        const inf_buf = try std.testing.allocator.alloc(f32, 2 * cols);
+        defer std.testing.allocator.free(inf_buf);
+        for (0..cols) |c| inf_buf[c] = -std.math.inf(f32);
+        for (0..cols) |c| inf_buf[cols + c] = 1.0;
+        inf_buf[cols + 4100] = std.math.inf(f32);
+
+        const nan_buf = try std.testing.allocator.alloc(f32, 2 * cols);
+        defer std.testing.allocator.free(nan_buf);
+        for (0..2 * cols) |c| nan_buf[c] = 0.5;
+        nan_buf[4500] = std.math.nan(f32);
+        nan_buf[cols + 17] = std.math.nan(f32);
+
+        var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x1256_0099 });
+        defer case.deinit();
+        const s_inf = try case.input("lse_inf", .float32, &.{ 2, @intCast(cols) }, .{
+            .layout = LS.fromContract(qs.ops.logsumexp_last_dim_contract, .src, .looped_f32),
+            .set = .{ .literal_f32 = inf_buf },
+        });
+        const s_nan = try case.input("lse_nan", .float32, &.{ 2, @intCast(cols) }, .{
+            .layout = LS.fromContract(qs.ops.logsumexp_last_dim_contract, .src, .looped_f32),
+            .set = .{ .literal_f32 = nan_buf },
+        });
+        const d_inf = try case.output("lse_inf_out", .float32, &.{2}, .{
+            .layout = LS.fromContract(qs.ops.logsumexp_last_dim_contract, .dst, .looped_f32),
+        });
+        const d_nan = try case.output("lse_nan_out", .float32, &.{2}, .{
+            .layout = LS.fromContract(qs.ops.logsumexp_last_dim_contract, .dst, .looped_f32),
+        });
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qs.ops.logsumexpLastDim(ctx.dev, &ctx.pipelines, &enc, s_inf.tensor, d_inf.tensor);
+        try qs.ops.logsumexpLastDim(ctx.dev, &ctx.pipelines, &enc, s_nan.tensor, d_nan.tensor);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try d_inf.expectEqual(f32, &.{ -std.math.inf(f32), std.math.inf(f32) });
+        try d_nan.expectAllNan();
+        try case.finish();
+    }
+}

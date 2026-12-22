@@ -3559,4 +3559,44 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
         try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
         try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_row_f32, CountingMock.dispatchedPipelines());
     }
+
+    // logsumexpLastDim contract + block (<= 4096) vs looped (> 4096) dispatch check across f32/bf16/f16.
+    {
+        CountingMock.resetAll();
+        const vt = CountingMock.makeVTable(.metal);
+        const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+        var cache = qs.PipelineCache.init(std.testing.allocator);
+        defer cache.deinit();
+        var cb = try qs.CommandBuffer.begin(stream, true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+
+        const dts = [_]qs.DType{ .float32, .bfloat16, .float16 };
+        const block_routes = [_]qs.ops.LogsumexpLastDimRoute{ .block_f32, .block_bf16, .block_f16 };
+        const looped_routes = [_]qs.ops.LogsumexpLastDimRoute{ .looped_f32, .looped_bf16, .looped_f16 };
+        for (dts, block_routes, looped_routes) |dt, br, lr| {
+            const s_blk = makeBufTensor(0x10000, 0, &.{ 4, 4096 }, dt);
+            const s_loop = makeBufTensor(0x10000, 0, &.{ 4, 248320 }, dt);
+            const d_ok = makeBufTensor(0x20000, 0, &.{ 4, 1 }, dt);
+            const d_bad_shape = makeBufTensor(0x20000, 0, &.{ 3, 1 }, dt);
+            const d_bad_dt = makeBufTensor(0x20000, 0, &.{ 4, 1 }, .int32);
+            const s_strided = makeStridedTensor(0x10000, 0, &.{ 4, 64 }, &.{ 128, 1 }, dt);
+
+            try std.testing.expectError(Error.InvalidShape, qs.ops.logsumexpLastDim(dev, &cache, &enc, s_blk, d_bad_shape));
+            try std.testing.expectError(Error.InvalidDType, qs.ops.logsumexpLastDim(dev, &cache, &enc, s_blk, d_bad_dt));
+            try std.testing.expectError(Error.InvalidShape, qs.ops.logsumexpLastDim(dev, &cache, &enc, s_strided, d_ok));
+
+            CountingMock.resetCounts();
+            try qs.ops.logsumexpLastDim(dev, &cache, &enc, s_blk, d_ok);
+            try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatchedPipelines().len);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.logsumexp_last_dim_contract), &qs.ops.logsumexp_last_dim_contract, br, CountingMock.dispatchedPipelines());
+
+            CountingMock.resetCounts();
+            try qs.ops.logsumexpLastDim(dev, &cache, &enc, s_loop, d_ok);
+            try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatchedPipelines().len);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.logsumexp_last_dim_contract), &qs.ops.logsumexp_last_dim_contract, lr, CountingMock.dispatchedPipelines());
+        }
+    }
 }
