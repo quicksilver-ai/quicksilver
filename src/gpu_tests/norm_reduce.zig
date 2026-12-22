@@ -1775,45 +1775,145 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_dim(out_e4, 1));
     }
 
-    // 5. Item 6: weight=None in MLX order across bf16, f16, f32 — exact match on finite rows
-    //    (1.0 * T(x * inv_rms)) and canonical NaN propagation on NaN input rows.
+    // 5. Item 6: weight=None across bf16, f16, f32:
+    //    - Finite values stay bit-exact (`expectEqual`) in both `.fast_lossless` and `.mlx`.
+    //    - Both BF16 kernels (`qs_rms_norm_bf16` in `.fast_lossless` and `qs_rms_norm_mlx_bf16`
+    //      in `.mlx`, across both vec8 `H=16` and scalar `H=14` paths) store through Metal's
+    //      `bfloat(float)` conversion (`0x7FC0` on native-BF16 Apple GPUs, `0x7FFF` on
+    //      Paravirtual / pre-native-BF16 GPUs); per #922, BF16 NaN rows assert NaN-ness
+    //      (`expectAllNan`) and never pin hardware NaN payload bits.
+    //    - `qs_rms_norm_mlx_f16` (`0x7E00`) and `qs_rms_norm_mlx_f32` (`0x7FC0_0000`) pin exact NaN bits.
     {
-        qs.types.setMathOrder(.mlx);
         var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = 0x3180_0300 });
         defer case.deinit();
-        const d = try case.dims(.{ .M = 2, .H = 16 });
-        const M: usize = @intCast(d.M);
+        const d = try case.dims(.{ .M = 2, .H = 16, .H_odd = 14 });
         const H: usize = @intCast(d.H);
+        const H_odd: usize = @intCast(d.H_odd);
 
-        var bf_in: [32]u16 = undefined;
-        var bf_want: [32]u16 = undefined;
+        // 5a. `qs_rms_norm_bf16` (.fast_lossless): exact finite rows + `expectAllNan` on NaN rows
+        //     across both vec8 (H=16) and scalar (H=14) paths.
+        qs.types.setMathOrder(.fast_lossless);
+        var bf_fast_fin_in: [32]u16 = undefined;
+        var bf_fast_fin_want: [32]u16 = undefined;
+        var bf_fast_nan_in: [32]u16 = undefined;
+        var bf_odd_fin_in: [28]u16 = undefined;
+        var bf_odd_fin_want: [28]u16 = undefined;
+        var bf_odd_nan_in: [28]u16 = undefined;
+        for (0..H) |h| {
+            const sgn0: f32 = if ((h & 1) == 0) 3.0 else -3.0;
+            const sgn1: f32 = if ((h & 1) == 0) -3.0 else 3.0;
+            bf_fast_fin_in[h] = qs.f32ToBf16(sgn0);
+            bf_fast_fin_want[h] = qs.f32ToBf16(sgn0 * 0.2);
+            bf_fast_fin_in[H + h] = qs.f32ToBf16(sgn1);
+            bf_fast_fin_want[H + h] = qs.f32ToBf16(sgn1 * 0.2);
+            bf_fast_nan_in[h] = if (h == 0) 0x7FC1 else qs.f32ToBf16(sgn0);
+            bf_fast_nan_in[H + h] = if (h == 0) 0xFFC1 else qs.f32ToBf16(sgn1);
+        }
+        for (0..H_odd) |h| {
+            const sgn0: f32 = if ((h & 1) == 0) 3.0 else -3.0;
+            const sgn1: f32 = if ((h & 1) == 0) -3.0 else 3.0;
+            bf_odd_fin_in[h] = qs.f32ToBf16(sgn0);
+            bf_odd_fin_want[h] = qs.f32ToBf16(sgn0 * 0.2);
+            bf_odd_fin_in[H_odd + h] = qs.f32ToBf16(sgn1);
+            bf_odd_fin_want[H_odd + h] = qs.f32ToBf16(sgn1 * 0.2);
+            bf_odd_nan_in[h] = if (h == 0) 0x7FC1 else qs.f32ToBf16(sgn0);
+            bf_odd_nan_in[H_odd + h] = if (h == 0) 0xFFC1 else qs.f32ToBf16(sgn1);
+        }
+
+        const x_bf_fast_fin = try case.input("x_bf_fast_fin", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+            .set = .{ .literal_u16 = &bf_fast_fin_in },
+        });
+        const y_bf_fast_fin = try case.output("y_bf_fast_fin", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+        });
+        const x_bf_fast_nan = try case.input("x_bf_fast_nan", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+            .set = .{ .literal_u16 = &bf_fast_nan_in },
+        });
+        const y_bf_fast_nan = try case.output("y_bf_fast_nan", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+        });
+        const x_bf_odd_fin = try case.input("x_bf_odd_fin", .bfloat16, &.{ d.M, d.H_odd }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+            .set = .{ .literal_u16 = &bf_odd_fin_in },
+        });
+        const y_bf_odd_fin = try case.output("y_bf_odd_fin", .bfloat16, &.{ d.M, d.H_odd }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+        });
+        const x_bf_odd_nan = try case.input("x_bf_odd_nan", .bfloat16, &.{ d.M, d.H_odd }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_fast),
+            .set = .{ .literal_u16 = &bf_odd_nan_in },
+        });
+        const y_bf_odd_nan = try case.output("y_bf_odd_nan", .bfloat16, &.{ d.M, d.H_odd }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_fast),
+        });
+
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fast_fin.tensor, null, y_bf_fast_fin.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fast_nan.tensor, null, y_bf_fast_nan.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_odd_fin.tensor, null, y_bf_odd_fin.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_odd_nan.tensor, null, y_bf_odd_nan.tensor, 16.0);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try y_bf_fast_fin.expectEqual(u16, &bf_fast_fin_want);
+        try y_bf_fast_nan.expectAllNan();
+        try y_bf_odd_fin.expectEqual(u16, &bf_odd_fin_want);
+        try y_bf_odd_nan.expectAllNan();
+
+        // 5b. Stock-MLX-parity path (.mlx): exact finite rows for bf16 (vec8 & scalar)/f16/f32;
+        //     exact canonical NaN for f16 (0x7E00) and f32 (0x7FC0_0000); `expectAllNan` +
+        //     repeat determinism for bf16 (vec8 & scalar).
+        qs.types.setMathOrder(.mlx);
         var f16_in: [32]u16 = undefined;
         var f16_want: [32]u16 = undefined;
         var f32_in: [32]f32 = undefined;
         var f32_want: [32]f32 = undefined;
         for (0..H) |h| {
-            const sgn: f32 = if ((h & 1) == 0) 3.0 else -3.0;
-            // Row 0: exact ±3.0, eps=16.0 -> inv_rms=0.2 -> ±0.6.
-            bf_in[h] = qs.f32ToBf16(sgn);
-            bf_want[h] = qs.f32ToBf16(sgn * 0.2);
-            f16_in[h] = @bitCast(@as(f16, @floatCast(sgn)));
-            f16_want[h] = @bitCast(@as(f16, 1.0) * @as(f16, @floatCast(sgn * 0.2)));
-            f32_in[h] = sgn;
-            f32_want[h] = 1.0 * (sgn * 0.2);
-            // Row 1: custom-payload NaN in h=0 propagates canonical qNaN across row 1.
-            bf_in[H + h] = if (h == 0) 0x7FC1 else qs.f32ToBf16(sgn);
-            bf_want[H + h] = 0x7FC0;
-            f16_in[H + h] = if (h == 0) 0x7E01 else @bitCast(@as(f16, @floatCast(sgn)));
+            const sgn0: f32 = if ((h & 1) == 0) 3.0 else -3.0;
+            // FP16 & FP32: row 0 finite, row 1 custom-payload NaN -> exact canonical qNaN.
+            f16_in[h] = @bitCast(@as(f16, @floatCast(sgn0)));
+            f16_want[h] = @bitCast(@as(f16, 1.0) * @as(f16, @floatCast(sgn0 * 0.2)));
+            f32_in[h] = sgn0;
+            f32_want[h] = 1.0 * (sgn0 * 0.2);
+            f16_in[H + h] = if (h == 0) 0x7E01 else @bitCast(@as(f16, @floatCast(sgn0)));
             f16_want[H + h] = 0x7E00;
-            f32_in[H + h] = if (h == 0) @bitCast(@as(u32, 0x7FC0_0001)) else sgn;
+            f32_in[H + h] = if (h == 0) @bitCast(@as(u32, 0x7FC0_0001)) else sgn0;
             f32_want[H + h] = @bitCast(@as(u32, 0x7FC0_0000));
         }
 
-        const x_bf = try case.input("x_bf", .bfloat16, &.{ d.M, d.H }, .{
+        const x_bf_fin = try case.input("x_bf_fin", .bfloat16, &.{ d.M, d.H }, .{
             .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
-            .set = .{ .literal_u16 = &bf_in },
+            .set = .{ .literal_u16 = &bf_fast_fin_in },
         });
-        const y_bf = try case.output("y_bf", .bfloat16, &.{ d.M, d.H }, .{
+        const y_bf_fin = try case.output("y_bf_fin", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+        });
+        const x_bf_nan = try case.input("x_bf_nan", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .set = .{ .literal_u16 = &bf_fast_nan_in },
+        });
+        const y_bf_nan1 = try case.output("y_bf_nan1", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+        });
+        const y_bf_nan2 = try case.output("y_bf_nan2", .bfloat16, &.{ d.M, d.H }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+        });
+        const x_bf_mlx_odd_fin = try case.input("x_bf_mlx_odd_fin", .bfloat16, &.{ d.M, d.H_odd }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .set = .{ .literal_u16 = &bf_odd_fin_in },
+        });
+        const y_bf_mlx_odd_fin = try case.output("y_bf_mlx_odd_fin", .bfloat16, &.{ d.M, d.H_odd }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
+        });
+        const x_bf_mlx_odd_nan = try case.input("x_bf_mlx_odd_nan", .bfloat16, &.{ d.M, d.H_odd }, .{
+            .layout = LS.fromContract(qs.ops.rms_norm_contract, .x, .metal_mlx),
+            .set = .{ .literal_u16 = &bf_odd_nan_in },
+        });
+        const y_bf_mlx_odd_nan = try case.output("y_bf_mlx_odd_nan", .bfloat16, &.{ d.M, d.H_odd }, .{
             .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
         });
         const x_f16 = try case.input("x_f16", .float16, &.{ d.M, d.H }, .{
@@ -1831,18 +1931,28 @@ test "gpu: #318 rmsNorm contract, float16, large H, empty input & weight=None" {
             .layout = LS.fromContract(qs.ops.rms_norm_contract, .out, .metal_mlx),
         });
 
-        var cb = try ctx.beginCommandBuffer(true);
-        var enc = try cb.beginCompute();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf.tensor, null, y_bf.tensor, 16.0);
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f16.tensor, null, y_f16.tensor, 16.0);
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, null, y_f32.tensor, 16.0);
-        enc.end();
-        _ = try cb.commitAndWait();
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_fin.tensor, null, y_bf_fin.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_nan.tensor, null, y_bf_nan1.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_nan.tensor, null, y_bf_nan2.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_mlx_odd_fin.tensor, null, y_bf_mlx_odd_fin.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_bf_mlx_odd_nan.tensor, null, y_bf_mlx_odd_nan.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f16.tensor, null, y_f16.tensor, 16.0);
+            try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, x_f32.tensor, null, y_f32.tensor, 16.0);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
 
-        try y_bf.expectEqual(u16, &bf_want);
+        try y_bf_fin.expectEqual(u16, &bf_fast_fin_want);
+        try y_bf_nan1.expectSameAs(u16, y_bf_nan2);
+        try y_bf_nan1.expectAllNan();
+        try y_bf_nan2.expectAllNan();
+        try y_bf_mlx_odd_fin.expectEqual(u16, &bf_odd_fin_want);
+        try y_bf_mlx_odd_nan.expectAllNan();
         try y_f16.expectEqual(u16, &f16_want);
         try y_f32.expectEqual(f32, &f32_want);
         try case.finish();
-        _ = M;
     }
 }
