@@ -126,13 +126,13 @@ fn implShutdown() AbiError!c_int {
     return 0;
 }
 
-fn implSetMathOrder(math_order: c_int) AbiError!c_int {
-    if (math_order == -1) {
+fn implSetMathOrder(order: c_int) AbiError!c_int {
+    if (order == -1) {
         qs.types.setMathOrder(null);
         return 0;
     }
-    const mo = std.enums.fromInt(qs.MathOrder, math_order) orelse {
-        Err.setFmt("qs_ext_set_math_order: invalid math order {d}", .{math_order});
+    const mo = std.enums.fromInt(qs.MathOrder, order) orelse {
+        Err.setFmt("qs_ext_set_math_order: invalid math order {d}", .{order});
         return error.InvalidArg;
     };
     qs.types.setMathOrder(mo);
@@ -140,7 +140,7 @@ fn implSetMathOrder(math_order: c_int) AbiError!c_int {
 }
 
 fn implGetMathOrder() AbiError!c_int {
-    const mo = qs.types.getMathOrder() catch {
+    const mo = qs.types.defaultOrder() catch {
         const msg = qs.config.lastEnvError();
         if (msg.len > 0) Err.set(msg) else Err.set("qs_ext_get_math_order: InvalidEnvValue");
         return error.Failed;
@@ -383,8 +383,8 @@ pub export fn qs_ext_last_error() callconv(.c) [*:0]const u8 {
     return Err.getCString();
 }
 
-pub export fn qs_ext_set_math_order(math_order: c_int) callconv(.c) c_int {
-    return Err.callStatus("qs_ext_set_math_order", mapStatus, implSetMathOrder, .{math_order});
+pub export fn qs_ext_set_math_order(order: c_int) callconv(.c) c_int {
+    return Err.callStatus("qs_ext_set_math_order", mapStatus, implSetMathOrder, .{order});
 }
 
 pub export fn qs_ext_get_math_order() callconv(.c) c_int {
