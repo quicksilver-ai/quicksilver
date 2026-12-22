@@ -89,6 +89,7 @@ const CoreModules = struct {
     qd_observe: *std.Build.Module,
     capability: *std.Build.Module,
     op_contract: *std.Build.Module,
+    qslifecycle: *std.Build.Module,
     lifecycle_handle: *std.Build.Module,
     qsyaml: *std.Build.Module,
     devmatch: *std.Build.Module,
@@ -139,6 +140,7 @@ const CoreModules = struct {
             self.qd_observe,
             self.capability,
             self.op_contract,
+            self.qslifecycle,
             self.lifecycle_handle,
             self.qsyaml,
             self.devmatch,
@@ -204,15 +206,16 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
     else
         b.createModule(op_contract_create);
 
-    const lifecycle_handle_create: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("src/lifecycle/handle.zig"),
+    const qslifecycle_dep = b.dependency("qslifecycle", .{
         .target = opts.target,
         .optimize = opts.optimize,
-    };
-    const lifecycle_handle_mod = if (opts.export_modules)
-        b.addModule("lifecycle_handle", lifecycle_handle_create)
-    else
-        b.createModule(lifecycle_handle_create);
+    });
+    const qslifecycle_mod = qslifecycle_dep.module("qslifecycle");
+    const lifecycle_handle_mod = qslifecycle_mod;
+    if (opts.export_modules) {
+        b.modules.put(b.allocator, b.dupe("qslifecycle"), qslifecycle_mod) catch @panic("OOM");
+        b.modules.put(b.allocator, b.dupe("lifecycle_handle"), lifecycle_handle_mod) catch @panic("OOM");
+    }
 
     const qsenv_dep = b.dependency("qsenv", .{
         .target = opts.target,
@@ -643,6 +646,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .qd_observe = qd_observe_mod,
         .capability = capability_mod,
         .op_contract = op_contract_mod,
+        .qslifecycle = qslifecycle_mod,
         .lifecycle_handle = lifecycle_handle_mod,
         .qsyaml = qsyaml_mod,
         .devmatch = devmatch_mod,
@@ -1326,6 +1330,7 @@ pub fn build(b: *std.Build) void {
     const kg_ops_mod = core.quickgroup_ops;
     const kg_nax_mod = core.quickgroup_nax;
     const qs_mod = core.root;
+    const qslifecycle_mod = core.qslifecycle;
     const lifecycle_handle_mod = core.lifecycle_handle;
 
     // Companion serving packages: `quickdraft` (tree drafting/speculative verify),
@@ -1350,14 +1355,22 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     const qb_test_pkg_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickbatch/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_test_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
     });
     const qq_mod = b.addModule("quickquant", .{
         .root_source_file = b.path("packages/quickquant/src/root.zig"),
@@ -1524,6 +1537,14 @@ pub fn build(b: *std.Build) void {
     const run_lifecycle_handle = b.addRunArtifact(lifecycle_handle_tests);
     test_step.dependOn(&run_lifecycle_handle.step);
 
+    const qslifecycle_tests = b.addTest(.{
+        .name = "qslifecycle-unit-test",
+        .root_module = qslifecycle_mod,
+    });
+    const run_qslifecycle = b.addRunArtifact(qslifecycle_tests);
+    test_step.dependOn(&run_qslifecycle.step);
+    b.step("qslifecycle-test", "Run qslifecycle (Handle, SlotTable, Issuer, KillableRef) unit tests").dependOn(&run_qslifecycle.step);
+
     const op_contract_unit_tests = b.addTest(.{
         .name = "op-contract-unit-test",
         .filters = filters,
@@ -1654,6 +1675,7 @@ pub fn build(b: *std.Build) void {
     const qs_test_step = b.step("qs-test", "Run Quicksilver headless tests");
     qs_test_step.dependOn(&run_cpu.step);
     qs_test_step.dependOn(&run_lifecycle_handle.step);
+    qs_test_step.dependOn(&run_qslifecycle.step);
     qs_test_step.dependOn(&run_op_contract_unit.step);
     qs_test_step.dependOn(&run_op_contract.step);
     qs_test_step.dependOn(op_contract_neg_step);
@@ -1829,13 +1851,22 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "quickbatch", .module = qb_test_pkg_mod }},
+        .imports = &.{
+            .{ .name = "quickbatch", .module = qb_test_pkg_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+        },
+    });
+    qb_test_mod.addAnonymousImport("quickbatch_header", .{
+        .root_source_file = b.path("packages/quickbatch/include/quickbatch.h"),
     });
     const qb_tests = b.addTest(.{
         .name = "quickbatch-test",
         .root_module = qb_test_mod,
     });
-    test_step.dependOn(&b.addRunArtifact(qb_tests).step);
+    const run_qb_tests = b.addRunArtifact(qb_tests);
+    test_step.dependOn(&run_qb_tests.step);
+    b.step("quickbatch-test", "Run quickbatch headless CPU unit tests").dependOn(&run_qb_tests.step);
 
     const c_backend_h = b.addTranslateC(.{
         .root_source_file = b.path("include/quicksilver_backend.h"),

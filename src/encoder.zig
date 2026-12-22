@@ -3,7 +3,7 @@
 //! `CommandBuffer` is the single lifecycle owner for every backend (Metal, CUDA, HIP,
 //! RDNA4, plugins): every illegal state move returns a typed error before any backend
 //! vtable call. Per-buffer state (`CmdState`) and per-encoder identity (`EncState`) both
-//! live in `lifecycle.SlotTable` (`src/lifecycle/handle.zig`) whose slots are never freed
+//! live in `lifecycle.SlotTable` (`packages/qslifecycle/src/handle.zig`) whose slots are never freed
 //! and whose generations are checked and bumped atomically, so stale copies of
 //! `CommandBuffer` or `Encoder` are deterministically refused.
 //!

@@ -1,17 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! `quickbatch` — Production Continuous Batching Scheduler, KV/SSM Slot Pool & Radix Prefix Cache.
 //!
-//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI
-//! (`include/quickbatch.h`) so any language or inference engine can link to it:
-//! - `radix_cache`: compressed-edge token-sequence radix tree, ref-counted pinning, exact
-//!   `evictable` vs `reclaimable` byte accounting, prompt-aware eviction credit, and LRU `trim`.
-//! - `slot_pool`: strict `free -> prefilling -> decoding -> finishing -> free` slot lifecycle,
-//!   ref-counted physical KV page allocator, SSM/GDN checkpoint rollback, and O(1) active-slot
-//!   compaction for `B=1..64` batched forwards.
+//! Standalone serving scheduler package with zero GPU/runtime dependencies and a pinned C ABI v2
+//! (`include/quickbatch.h`) backed by `qslifecycle.Handle` / `SlotTable` and `cabi_error`:
+//! - `radix_cache`: compressed-edge token-sequence radix tree with generation-tagged node handles,
+//!   per-holder pin handles (preventing double-unpin and stale-node unpin), exact `evictable` vs
+//!   `reclaimable` byte accounting, prompt-aware eviction credit, and deterministic LRU `trim`.
+//! - `slot_pool`: strict `free -> prefilling -> decoding -> finishing -> free` slot lifecycle
+//!   backed by generation-tagged `Handle`s (`SlotTable(Slot)`), ref-counted physical KV page
+//!   allocator, SSM/GDN checkpoint rollback, and O(1) active-slot compaction for `B=1..64`.
 //! - `scheduler`: memory admission controller (`Bill.fitsAfterEviction`), priority/background
 //!   fair scheduling with anti-starvation, exclusive single-flight without head-of-line blocking,
-//!   chunked prefill + decode interleaving, and zero-allocation `B=1..64` `StepPlan` formation.
-//! - `c_abi`: pinned `extern struct` + `callconv(.c)` exports (`qb_version`, `qb_radix_*`,
-//!   `qb_slot_*`, `qb_scheduler_*`).
+//!   chunked prefill + decode interleaving, handle-checked commits, and zero-allocation `B=1..64`
+//!   `StepPlan` formation.
+//! - `c_abi`: pinned `extern struct` + `callconv(.c)` exports (`qb_last_error`, `qb_version`,
+//!   `qb_radix_*`, `qb_slot_*`, `qb_scheduler_*`).
+
+const lifecycle = @import("qslifecycle");
 
 pub const radix_cache = @import("radix_cache.zig");
 pub const slot_pool = @import("slot_pool.zig");
@@ -22,6 +28,9 @@ pub const c_abi = @import("c_abi.zig");
 comptime {
     _ = c_abi;
 }
+
+// Shared generational handle type.
+pub const Handle = lifecycle.Handle;
 
 // Radix prefix cache exports.
 pub const RadixPrefixCache = radix_cache.RadixPrefixCache;

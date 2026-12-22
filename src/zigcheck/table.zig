@@ -308,13 +308,6 @@ pub const computed_allow = [_]Allow{
         .remover = "none: fusion traversal owner comptime reflection",
     },
     .{
-        .site = .{ .path = "packages/quickbatch/src/scheduler.zig", .decl = "StepPlan.stepKind" },
-        .name = "@enumFromInt",
-        .count = 1,
-        .reason = "decodes extern struct StepPlan.kind u8 tag to StepKind enum",
-        .remover = "area 6 quickbatch ABI 2",
-    },
-    .{
         .site = .{ .path = "packages/quickdevice/src/c_abi.zig", .decl = "forceExports" },
         .name = "@field",
         .count = 1,
@@ -2652,6 +2645,14 @@ pub const rows = [_]Row{
             },
             .{
                 .site = .{ .path = "packages/qsenv/build.zig", .decl = "build" },
+                .name = "std.Build",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Zig build script type signature",
+                .remover = "none: build.zig build graph",
+            },
+            .{
+                .site = .{ .path = "packages/qslifecycle/build.zig", .decl = "build" },
                 .name = "std.Build",
                 .count = 1,
                 .allow_type = true,

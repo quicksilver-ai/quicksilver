@@ -1,17 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Comprehensive headless unit tests for `quickbatch`:
-//! - `RadixPrefixCache`: compressed edges, mid-edge split, longest match, pin/unpin,
-//!   deterministic LRU eviction, tail-shrinking `trim`, and exact `evictable` vs `reclaimable` invariants.
-//! - `SlotPool`: strict lifecycle transitions, ref-counted KV pages, SSM/GDN checkpoint rollback
-//!   on speculative rejection, and O(1) dense active-slot compaction.
+//! - `RadixPrefixCache`: compressed edges, mid-edge split, longest match, generation-tagged node
+//!   handles (#389), per-holder pin handles (#388), deterministic LRU eviction, tail-shrinking
+//!   `trim`, and exact `evictable` vs `reclaimable` invariants.
+//! - `SlotPool`: generation-tagged `Handle` lifecycle (#406), `maxInt(u32)` retirement & table
+//!   growth, ref-counted KV pages, SSM/GDN checkpoint rollback on speculative rejection, and O(1)
+//!   dense active-slot compaction.
 //! - `Scheduler`: memory admission (`Bill.fitsAfterEviction`), restore-before-evict, chunked
 //!   prefill + decode interleaving (count & wall-time share), priority/background fairness +
-//!   anti-starvation, exclusive single-flight, B=64 saturated batch packing + cancellation, and
-//!   100% page/memory conservation.
-//! - `c_abi`: pinned `@sizeOf`/`@offsetOf` assertions and full C ABI functional round-trips.
+//!   anti-starvation, exclusive single-flight, handle-checked commits (including reused
+//!   `request_id` rejection), B=64 saturated batch packing + cancellation, and 100% page/memory
+//!   conservation.
+//! - `c_abi`: pinned `@sizeOf`/`@offsetOf` assertions, `cabi_error.auditExports` /
+//!   `auditHeaderDeclarations` / `auditNonExportModule`, `qb_last_error()` diagnostics, and full
+//!   C ABI v2 functional round-trips.
 
 const std = @import("std");
+const cabi_error = @import("cabi_error");
 const qb = @import("quickbatch");
 const c_abi = qb.c_abi;
+const Handle = qb.Handle;
 
 // ── 1. Radix Prefix Cache Tests ──────────────────────────────────────────────
 
@@ -22,13 +31,15 @@ test "quickbatch.radix_cache: compressed insert, mid-edge split, handle stabilit
     // Insert a 3-page compressed edge [1..12] -> pages [10, 11, 12] with SSM handle 0xA001.
     const p1 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
     const ins1 = try cache.insertPrefixWithSsm(&p1, &.{ 10, 11, 12 }, 0xA001);
+    try std.testing.expect(ins1.leaf_node.isValid());
     try std.testing.expectEqual(@as(u32, 3), ins1.inserted_pages);
     try std.testing.expectEqual(@as(u32, 0), ins1.reused_pages);
     try std.testing.expectEqual(@as(u64, 3072), ins1.inserted_bytes);
     try std.testing.expectEqual(@as(usize, 1), cache.aliveNodeCount());
 
-    // Pin p1 BEFORE splitting to verify existing leaf handle stays valid across mid-edge split.
-    cache.pinChain(ins1.leaf_node);
+    // Pin p1 BEFORE splitting to verify existing leaf handle & pin handle stay valid across mid-edge split.
+    const pin1 = try cache.pinChain(ins1.leaf_node);
+    try std.testing.expect(pin1.isValid());
     try std.testing.expectEqual(@as(u64, 3072), cache.evictableBytes());
     try std.testing.expectEqual(@as(u64, 0), cache.reclaimableBytes());
     try std.testing.expectEqual(@as(u64, 3072), cache.pinnedBytes());
@@ -63,10 +74,11 @@ test "quickbatch.radix_cache: compressed insert, mid-edge split, handle stabilit
     try std.testing.expectEqual(@as(u64, 0xA001), m1.ssm_checkpoint_id);
     try std.testing.expectEqualSlices(u32, &.{ 10, 11, 12 }, matched[0..3]);
 
-    // Unpinning original `ins1.leaf_node` (still valid!) must unpin BOTH suffix AND split prefix!
-    cache.unpinChain(ins1.leaf_node);
+    // Unpinning original `pin1` (still valid across split!) must unpin BOTH suffix AND split prefix!
+    try cache.unpinChain(pin1);
     try std.testing.expectEqual(@as(u64, 4096), cache.reclaimableBytes());
     try std.testing.expectEqual(@as(u64, 0), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(usize, 0), cache.activePinCount());
 }
 
 test "quickbatch.radix_cache: mid-edge pinMatch splits so unmatched suffix stays reclaimable" {
@@ -91,8 +103,8 @@ test "quickbatch.radix_cache: mid-edge pinMatch splits so unmatched suffix stays
     try std.testing.expectEqual(@as(u64, 4096), cache.reclaimableBytesFor(&query));
 
     // `pinMatch` splits the edge and pins ONLY page 1; pages 2 and 3 remain reclaimable!
-    const leaf = try cache.pinMatch(m);
-    try std.testing.expect(leaf != 0);
+    const pin = try cache.pinMatch(m);
+    try std.testing.expect(pin.isValid());
     try std.testing.expectEqual(@as(u64, 2048), cache.pinnedBytes());
     try std.testing.expectEqual(@as(u64, 4096), cache.reclaimableBytes());
 
@@ -105,7 +117,7 @@ test "quickbatch.radix_cache: mid-edge pinMatch splits so unmatched suffix stays
     try std.testing.expectEqual(@as(usize, 1), cache.cachedPageCount());
     try std.testing.expectEqual(@as(u64, 0), cache.reclaimableBytes());
 
-    cache.unpinChain(leaf);
+    try cache.unpinChain(pin);
     try std.testing.expectEqual(@as(u64, 2048), cache.trim(std.math.maxInt(u64)));
     try std.testing.expectEqual(@as(usize, 0), cache.cachedPageCount());
 }
@@ -151,6 +163,93 @@ test "quickbatch.radix_cache: deterministic LRU order, partial leaf tail-trim, a
     try std.testing.expectEqualSlices(u32, &.{ 12, 11, 10 }, freed[0..3]);
 }
 
+test "quickbatch.radix_cache (#389): stale evicted node handle cannot pin or corrupt reused live node" {
+    var cache = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 2, 1000, 0);
+    defer cache.deinit();
+
+    const a = [_]i32{ 1, 2 };
+    const b = [_]i32{ 9, 10 };
+    const ins_a = try cache.insertPrefix(&a, &.{10});
+    var tmp: [2]u32 = undefined;
+    const match_a = cache.matchPrefix(&a, &tmp);
+
+    // Evict node A, freeing slot 0 in `SlotTable(Node)`.
+    try std.testing.expectEqual(@as(u64, 1000), cache.trim(1000));
+
+    // Insert node B, reusing table slot 0 at a bumped generation.
+    const ins_b = try cache.insertPrefix(&b, &.{20});
+    try std.testing.expectEqual(ins_a.leaf_node.slot, ins_b.leaf_node.slot);
+    try std.testing.expect(ins_a.leaf_node.generation != ins_b.leaf_node.generation);
+    try std.testing.expect(!Handle.eql(ins_a.leaf_node, ins_b.leaf_node));
+
+    // Pin live node B.
+    const pin_b = try cache.pinChain(ins_b.leaf_node);
+    try std.testing.expectEqual(@as(u64, 1000), cache.pinnedBytes());
+
+    // Stale handles from evicted node A and cross-domain handles (node -> unpinChain, pin -> pinChain)
+    // must all fail with `StaleHandle` without disturbing B.
+    try std.testing.expectError(error.StaleHandle, cache.pinChain(ins_a.leaf_node));
+    try std.testing.expectError(error.StaleHandle, cache.pinMatch(match_a));
+    try std.testing.expectError(error.StaleHandle, cache.unpinChain(ins_a.leaf_node));
+    try std.testing.expectError(error.StaleHandle, cache.unpinChain(ins_b.leaf_node));
+    try std.testing.expectError(error.StaleHandle, cache.pinChain(pin_b));
+    try std.testing.expectError(error.StaleHandle, cache.pinChain(Handle.invalid));
+    try std.testing.expectError(error.StaleHandle, cache.unpinChain(Handle.invalid));
+    try std.testing.expectEqual(@as(u64, 1000), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u32, 1), cache.nodePinCount(ins_b.leaf_node));
+
+    // Cleanly unpin B.
+    try cache.unpinChain(pin_b);
+    try std.testing.expectEqual(@as(u64, 0), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u64, 1000), cache.reclaimableBytes());
+}
+
+test "quickbatch.radix_cache (#388): double unpinChain refuses stale pin handle and preserves sibling ancestor pin" {
+    var cache = try qb.RadixPrefixCache.initWithConfig(std.testing.allocator, 2, 1000, 0);
+    defer cache.deinit();
+
+    // Shared parent P=[1,2] (page 10) with two sibling leaves A=[3,4] (page 20) and B=[9,9] (page 30).
+    const sA = [_]i32{ 1, 2, 3, 4 };
+    const sB = [_]i32{ 1, 2, 9, 9 };
+    const insA = try cache.insertPrefix(&sA, &.{ 10, 20 });
+    const insB = try cache.insertPrefix(&sB, &.{ 10, 30 });
+
+    // Holder 1 pins and unpins A.
+    const pinA = try cache.pinChain(insA.leaf_node);
+    try cache.unpinChain(pinA);
+
+    // Holder 2 pins B (pins B + shared parent P -> 2000 pinned, 1000 reclaimable for A).
+    const pinB = try cache.pinChain(insB.leaf_node);
+    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u64, 1000), cache.reclaimableBytes());
+
+    // Stale second unpin of A MUST fail with `StaleHandle` and MUST NOT touch shared parent P!
+    try std.testing.expectError(error.StaleHandle, cache.unpinChain(pinA));
+    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u64, 1000), cache.reclaimableBytes());
+
+    // Trim must evict ONLY unpinned A (page 20), NEVER shared parent P (page 10) or B (page 30)!
+    var freed: [4]u32 = undefined;
+    const tr = cache.trimCollect(std.math.maxInt(u64), &freed);
+    try std.testing.expectEqual(@as(u32, 1), tr.freed_pages);
+    try std.testing.expectEqual(@as(u32, 20), freed[0]);
+    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
+
+    // Two concurrent pin holders on the same leaf get distinct pin handles; unpinning one twice
+    // cannot release the other holder's pin.
+    const pinB2 = try cache.pinChain(insB.leaf_node);
+    try std.testing.expect(!Handle.eql(pinB, pinB2));
+    try std.testing.expectEqual(@as(u32, 2), cache.nodePinCount(insB.leaf_node));
+    try cache.unpinChain(pinB);
+    try std.testing.expectError(error.StaleHandle, cache.unpinChain(pinB));
+    try std.testing.expectEqual(@as(u32, 1), cache.nodePinCount(insB.leaf_node));
+    try std.testing.expectEqual(@as(u64, 2000), cache.pinnedBytes());
+
+    try cache.unpinChain(pinB2);
+    try std.testing.expectEqual(@as(u64, 0), cache.pinnedBytes());
+    try std.testing.expectEqual(@as(u64, 2000), cache.reclaimableBytes());
+}
+
 // ── 2. Slot Pool & KV/SSM Page Manager Tests ─────────────────────────────────
 
 test "quickbatch.slot_pool: strict lifecycle, speculative rollback, SSM restore, and O(1) compaction" {
@@ -178,7 +277,7 @@ test "quickbatch.slot_pool: strict lifecycle, speculative rollback, SSM restore,
     try pool.transition(s0, .decoding);
     try std.testing.expectEqual(@as(usize, 2), pool.prefillingSlots().len);
     try std.testing.expectEqual(@as(usize, 1), pool.decodingSlots().len);
-    try std.testing.expectEqual(@as(u16, s0), pool.decodingSlots()[0]);
+    try std.testing.expect(Handle.eql(s0, pool.decodingSlots()[0]));
 
     // Decode 6 speculative tokens onto s0 (kv_len: 4 -> 7 -> 10, crossing from 1 page -> 3 pages).
     try pool.appendDecodedTokens(s0, &.{ 50, 51, 52 }, 0x2222); // pos 7 (2 pages)
@@ -212,7 +311,7 @@ test "quickbatch.slot_pool: strict lifecycle, speculative rollback, SSM restore,
     try pool.release(s1);
     try std.testing.expectEqual(@as(usize, 2), pool.activeSlots().len);
     try std.testing.expectEqual(@as(usize, 1), pool.prefillingSlots().len);
-    try std.testing.expectEqual(@as(u16, s2), pool.prefillingSlots()[0]);
+    try std.testing.expect(Handle.eql(s2, pool.prefillingSlots()[0]));
 
     try pool.transition(s0, .finishing);
     try pool.release(s0);
@@ -220,10 +319,69 @@ test "quickbatch.slot_pool: strict lifecycle, speculative rollback, SSM restore,
     try std.testing.expectEqual(@as(usize, 0), pool.activeSlots().len);
     try std.testing.expectEqual(@as(u32, 16), pool.freePageCount());
 
-    // Re-acquiring increments generation so stale handles are distinguishable.
+    // Re-acquiring bumps generation so stale handles are distinct and refused.
     const s_reused = try pool.acquire(200, &prompt, 4, 1, 0);
-    try std.testing.expect((try pool.getConst(s_reused)).generation >= 2);
+    try std.testing.expect(s_reused.generation >= 2);
+    try std.testing.expect(!Handle.eql(s0, s_reused));
     try pool.releaseImmediate(s_reused);
+}
+
+test "quickbatch.slot_pool (#406): stale handle refused across reuse and maxInt(u32) retirement grows table" {
+    var pool = try qb.SlotPool.init(std.testing.allocator, .{
+        .max_slots = 2,
+        .total_pages = 16,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+    });
+    defer pool.deinit();
+
+    const p = [_]i32{ 1, 2, 3, 4 };
+    const h1 = try pool.acquire(101, &p, 4, 1, 0);
+    try pool.transition(h1, .finishing);
+    try pool.release(h1);
+
+    // Reacquire reuses slot 0 with bumped generation -> h2 != h1.
+    const h2 = try pool.acquire(202, &p, 4, 1, 0);
+    try std.testing.expectEqual(h1.slot, h2.slot);
+    try std.testing.expect(h1.generation != h2.generation);
+    try std.testing.expect(!Handle.eql(h1, h2));
+
+    // Every mutator & reader on stale h1 MUST fail with `StaleHandle` without mutating h2.
+    try std.testing.expectError(error.StaleHandle, pool.get(h1));
+    try std.testing.expectError(error.StaleHandle, pool.getConst(h1));
+    try std.testing.expectError(error.StaleHandle, pool.transition(h1, .decoding));
+    try std.testing.expectError(error.StaleHandle, pool.advancePrefill(h1, 4, 0x99));
+    try std.testing.expectError(error.StaleHandle, pool.appendDecodedTokens(h1, &.{7}, 0));
+    try std.testing.expectError(error.StaleHandle, pool.rollbackTo(h1, 0));
+    try std.testing.expectError(error.StaleHandle, pool.rewindSpeculative(h1, 1));
+    try std.testing.expectError(error.StaleHandle, pool.release(h1));
+    try std.testing.expectError(error.StaleHandle, pool.releaseImmediate(h1));
+    try std.testing.expectEqual(@as(u64, 202), (try pool.getConst(h2)).request_id);
+    try std.testing.expectEqual(qb.SlotPhase.prefilling, (try pool.getConst(h2)).phase);
+
+    // Retire slot 0 and slot 1 at `maxInt(u32)`: table grows past `max_slots` (slot index >= 2)
+    // while keeping full live capacity (`max_slots == 2`) without wrapping generations.
+    const h2_max = pool.slots.setGenerationForTest(h2, std.math.maxInt(u32));
+    (try pool.get(h2_max)).handle = h2_max;
+    try pool.releaseImmediate(h2_max);
+
+    const h3 = try pool.acquire(303, &p, 4, 1, 0);
+    try std.testing.expect(h3.slot != h2_max.slot);
+    const h3_max = pool.slots.setGenerationForTest(h3, std.math.maxInt(u32));
+    (try pool.get(h3_max)).handle = h3_max;
+    try pool.releaseImmediate(h3_max);
+
+    // Table now has 2 permanently retired slots; acquiring 2 simultaneous live slots MUST succeed
+    // at table slot indices >= 2 (proving no `[h.slot]` indexing bounded by `max_slots`).
+    const live_a = try pool.acquire(401, &p, 4, 1, 0);
+    const live_b = try pool.acquire(402, &p, 4, 1, 0);
+    try std.testing.expect(live_a.slot >= 2);
+    try std.testing.expect(live_b.slot >= 2);
+    try std.testing.expectError(error.PoolExhausted, pool.acquire(403, &p, 4, 1, 0));
+    try pool.advancePrefill(live_a, 4, 0);
+    try pool.transition(live_a, .decoding);
+    try pool.releaseImmediate(live_a);
+    try pool.releaseImmediate(live_b);
 }
 
 // ── 3. Scheduler: Admission, Interleaving, Priority, Exclusivity & B=64 ──────
@@ -263,26 +421,25 @@ test "quickbatch.scheduler: Bill.fitsAfterEviction credits ONLY reclaimable and 
     // Prompt A (2 pages = 8 tokens) runs and caches in radix_cache (OLDER tick!).
     const pa = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
     try sched.submit(.{ .request_id = 1, .prompt_tokens = &pa, .max_new_tokens = 1 });
-    _ = try sched.planNextStep();
-    try sched.commitPrefill(1, 8, 0xAA);
-    _ = try sched.planNextStep();
-    try std.testing.expect(try sched.commitDecode(1, &.{100}, true, 0));
+    const pa_pre = try sched.planNextStep();
+    try sched.commitPrefill(pa_pre.items[0].slot_handle, 8, 0xAA);
+    const pa_dec = try sched.planNextStep();
+    try std.testing.expect(try sched.commitDecode(pa_dec.items[0].slot_handle, &.{100}, true, 0));
 
     // Prompt B (2 pages = 8 tokens, disjoint) runs and caches in radix_cache (NEWER tick!).
     const pb = [_]i32{ 91, 92, 93, 94, 95, 96, 97, 98 };
     try sched.submit(.{ .request_id = 2, .prompt_tokens = &pb, .max_new_tokens = 1 });
-    _ = try sched.planNextStep();
-    try sched.commitPrefill(2, 8, 0xBB);
-    _ = try sched.planNextStep();
-    try std.testing.expect(try sched.commitDecode(2, &.{200}, true, 0));
+    const pb_pre = try sched.planNextStep();
+    try sched.commitPrefill(pb_pre.items[0].slot_handle, 8, 0xBB);
+    const pb_dec = try sched.planNextStep();
+    try std.testing.expect(try sched.commitDecode(pb_dec.items[0].slot_handle, &.{200}, true, 0));
 
     // Cache now holds 4 pages (A=2 oldest, B=2 newest); available = 2 pages (2048 B).
     try std.testing.expectEqual(@as(u64, 4096), sched.radix_cache.evictableBytes());
     try std.testing.expectEqual(@as(u64, 2048), sched.availableMemoryBytes());
 
-    // Prompt A2 extends A by 3 more pages (total 5 pages: 2 cached from A + 3 new pages + 1 gen tok = 4 new pages needed!).
-    // Wait: 8 cached tokens + 12 new prompt tokens = 20 tokens; + 1 new token = 21 tokens -> 6 total pages - 2 cached = 4 new pages needed (4096 B).
-    // Available = 2048 B, reclaimableFor(A2) = 2048 B (ONLY B; A is excluded!) -> 2048 + 2048 = 4096 >= 4096 -> EVICT_AND_ADMIT!
+    // Prompt A2 extends A by 3 more pages: 20 prompt + 1 new = 21 tokens -> 6 pages - 2 cached = 4 new (4096 B).
+    // Available = 2048 B, reclaimableFor(A2) = 2048 B (ONLY B; A is excluded!) -> EVICT_AND_ADMIT!
     const pa2 = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 };
     var bill_a2: qb.Bill = .{};
     const verdict = sched.checkAdmission(&pa2, 1, false, 0, &bill_a2);
@@ -322,6 +479,45 @@ test "quickbatch.scheduler: Bill.fitsAfterEviction credits ONLY reclaimable and 
     try std.testing.expectEqual(@as(u64, 6 * 1024), st.available_memory_bytes);
 }
 
+test "quickbatch.scheduler (#406): stale slot handle rejected even after cancel and request_id reuse" {
+    var sched = try qb.Scheduler.init(std.testing.allocator, .{
+        .max_batch_size = 2,
+        .total_kv_pages = 32,
+        .page_size = 4,
+        .bytes_per_page = 1024,
+        .max_prefill_chunk_tokens = 64,
+        .interleave_prefill_chunk_tokens = 64,
+    });
+    defer sched.deinit();
+
+    const p = [_]i32{ 1, 2, 3, 4 };
+    try sched.submit(.{ .request_id = 42, .prompt_tokens = &p, .max_new_tokens = 4 });
+    const plan1 = try sched.planNextStep();
+    const stale_h = plan1.items[0].slot_handle;
+    try std.testing.expect(stale_h.isValid());
+
+    // Cancel request 42, then submit a brand new request reusing request_id = 42 (and slot 0!).
+    try std.testing.expect(sched.cancel(42));
+    try sched.submit(.{ .request_id = 42, .prompt_tokens = &p, .max_new_tokens = 4 });
+    const plan2 = try sched.planNextStep();
+    const live_h = plan2.items[0].slot_handle;
+    try std.testing.expect(!Handle.eql(stale_h, live_h));
+
+    // Stale handle from the canceled request MUST fail with `StaleHandle` and never mutate the new slot.
+    try std.testing.expectError(error.StaleHandle, sched.commitPrefill(stale_h, 4, 0));
+    try std.testing.expectError(error.StaleHandle, sched.commitDecode(stale_h, &.{99}, false, 0));
+    try std.testing.expectError(error.StaleHandle, sched.rollbackSpeculative(stale_h, 1));
+
+    // Live handle still completes cleanly.
+    try sched.commitPrefill(live_h, 4, 0);
+    const dec_plan = try sched.planNextStep();
+    try std.testing.expect(Handle.eql(live_h, dec_plan.items[0].slot_handle));
+    try std.testing.expect(try sched.commitDecode(live_h, &.{100}, true, 0));
+
+    // Post-completion stale handle also rejected.
+    try std.testing.expectError(error.StaleHandle, sched.commitDecode(live_h, &.{101}, false, 0));
+}
+
 test "quickbatch.scheduler: chunked prefill + decode interleaving (count & wall-time decode share)" {
     var sched = try qb.Scheduler.init(std.testing.allocator, .{
         .max_batch_size = 8,
@@ -341,10 +537,10 @@ test "quickbatch.scheduler: chunked prefill + decode interleaving (count & wall-
     // Seed a 16-token prompt into the radix cache so Request 2 enters `.decoding` immediately.
     const warm_p: [16]i32 = @splat(7);
     try sched.submit(.{ .request_id = 1, .prompt_tokens = &warm_p, .max_new_tokens = 1 });
-    _ = try sched.planNextStep();
-    try sched.commitPrefill(1, 16, 0);
-    _ = try sched.planNextStep();
-    _ = try sched.commitDecode(1, &.{99}, true, 0);
+    const seed_pre = try sched.planNextStep();
+    try sched.commitPrefill(seed_pre.items[0].slot_handle, 16, 0);
+    const seed_dec = try sched.planNextStep();
+    _ = try sched.commitDecode(seed_dec.items[0].slot_handle, &.{99}, true, 0);
 
     // Submit Request 2 (100% cache hit -> straight to `.decoding`, speculative enabled)
     // and Request 3 (1500-token cold prefill).
@@ -368,7 +564,7 @@ test "quickbatch.scheduler: chunked prefill + decode interleaving (count & wall-
     try std.testing.expectEqual(@as(u8, 1), p1.item_count);
     try std.testing.expectEqual(@as(u64, 3), p1.items[0].request_id);
     try std.testing.expectEqual(@as(u32, 512), p1.items[0].token_count);
-    try sched.commitPrefill(3, 512, 0);
+    try sched.commitPrefill(p1.items[0].slot_handle, 512, 0);
     // Report chunk took 10ms -> at 50% share, decode_budget_ns = 10ms!
     sched.recordStepDuration(.prefill_chunk, 10_000_000);
 
@@ -379,14 +575,14 @@ test "quickbatch.scheduler: chunked prefill + decode interleaving (count & wall-
     try std.testing.expectEqual(@as(u64, 2), p2.items[0].request_id);
     try std.testing.expectEqual(@as(u16, 4), p2.items[0].draft_width);
     try std.testing.expectEqual(@as(u32, 5), p2.items[0].token_count);
-    _ = try sched.commitDecode(2, &.{101}, false, 0);
+    _ = try sched.commitDecode(p2.items[0].slot_handle, &.{101}, false, 0);
     // Decode tick took 4ms (< 10ms budget) -> wall-time share owes ANOTHER decode round!
     sched.recordStepDuration(.decode_batch, 4_000_000);
 
     // Step 3: Second interleaved decode round (4ms + 7ms = 11ms >= 10ms budget -> satisfies share!).
     const p3 = try sched.planNextStep();
     try std.testing.expectEqual(qb.StepKind.decode_batch, p3.stepKind());
-    _ = try sched.commitDecode(2, &.{102}, false, 0);
+    _ = try sched.commitDecode(p3.items[0].slot_handle, &.{102}, false, 0);
     sched.recordStepDuration(.decode_batch, 7_000_000);
 
     // Step 4: Next prefill chunk of Req 3 (tokens 512..1024).
@@ -394,7 +590,7 @@ test "quickbatch.scheduler: chunked prefill + decode interleaving (count & wall-
     try std.testing.expectEqual(qb.StepKind.prefill_chunk, p4.stepKind());
     try std.testing.expectEqual(@as(u32, 512), p4.items[0].token_offset);
     try std.testing.expectEqual(@as(u32, 512), p4.items[0].token_count);
-    try sched.commitPrefill(3, 512, 0);
+    try sched.commitPrefill(p4.items[0].slot_handle, 512, 0);
 }
 
 test "quickbatch.scheduler: priority, anti-starvation aging, and exclusive non-HOL admission" {
@@ -432,17 +628,19 @@ test "quickbatch.scheduler: priority, anti-starvation aging, and exclusive non-H
     // Fill both slots with active requests, then queue a background request.
     try sched.submit(.{ .request_id = 10, .prompt_tokens = &p, .max_new_tokens = 10 });
     try sched.submit(.{ .request_id = 11, .prompt_tokens = &p, .max_new_tokens = 10 });
-    _ = try sched.planNextStep();
-    try sched.commitPrefill(10, 8, 0);
-    try sched.commitPrefill(11, 8, 0);
+    const pre = try sched.planNextStep();
+    for (pre.slice()) |item| {
+        try sched.commitPrefill(item.slot_handle, item.token_count, 0);
+    }
 
     try sched.submit(.{ .request_id = 20, .prompt_tokens = &p, .max_new_tokens = 2, .priority = .background });
 
     // Advance 5 steps (> starvation_age_steps = 4) while slots 10 & 11 decode.
     for (0..5) |_| {
-        _ = try sched.planNextStep();
-        _ = try sched.commitDecode(10, &.{1}, false, 0);
-        _ = try sched.commitDecode(11, &.{1}, false, 0);
+        const dec = try sched.planNextStep();
+        for (dec.slice()) |item| {
+            _ = try sched.commitDecode(item.slot_handle, &.{1}, false, 0);
+        }
     }
 
     // Now a fresh HIGH-priority request arrives, and slot 10 finishes freeing 1 slot.
@@ -491,16 +689,16 @@ test "quickbatch.scheduler: B=64 saturated batch packing, deterministic order, c
     try std.testing.expectEqual(@as(usize, 64), sched.activeSlotCount());
 
     for (pre_plan.slice()) |item| {
-        try sched.commitPrefill(item.request_id, item.token_count, 0);
+        try sched.commitPrefill(item.slot_handle, item.token_count, 0);
     }
 
-    // Saturated B=64 decode_batch: ascending `slot_id`, speculation automatically yielded (`draft_width == 0`)!
+    // Saturated B=64 decode_batch: ascending `slot_handle.slot`, speculation automatically yielded (`draft_width == 0`)!
     const dec_plan = try sched.planNextStep();
     try std.testing.expectEqual(qb.StepKind.decode_batch, dec_plan.stepKind());
     try std.testing.expectEqual(@as(u8, 64), dec_plan.item_count);
     try std.testing.expectEqual(@as(u32, 64), dec_plan.total_tokens);
     for (dec_plan.slice(), 0..) |item, idx| {
-        try std.testing.expectEqual(@as(u16, @intCast(idx)), item.slot_id);
+        try std.testing.expectEqual(@as(u32, @intCast(idx)), item.slot_handle.slot);
         try std.testing.expectEqual(@as(u16, 0), item.draft_width);
         try std.testing.expectEqual(@as(u32, 1), item.token_count);
     }
@@ -523,12 +721,12 @@ test "quickbatch.scheduler: B=64 saturated batch packing, deterministic order, c
             .idle => break,
             .prefill_chunk => {
                 for (step.slice()) |item| {
-                    try sched.commitPrefill(item.request_id, item.token_count, 0);
+                    try sched.commitPrefill(item.slot_handle, item.token_count, 0);
                 }
             },
             .decode_batch => {
                 for (step.slice()) |item| {
-                    _ = try sched.commitDecode(item.request_id, &.{999}, false, 0);
+                    _ = try sched.commitDecode(item.slot_handle, &.{999}, false, 0);
                 }
             },
         }
@@ -547,7 +745,34 @@ test "quickbatch.scheduler: B=64 saturated batch packing, deterministic order, c
     try std.testing.expectEqual(sched.effectiveMemoryBudget(), st.available_memory_bytes);
 }
 
-// ── 4. Pinned C ABI Layout & End-to-End Functional Tests ─────────────────────
+// ── 4. Pinned C ABI v2 Layout, Audits & End-to-End Functional Tests ──────────
+
+test "quickbatch.c_abi: cabi_error auditExports, auditNonExportModule, and auditHeaderDeclarations" {
+    const c_abi_src: [:0]const u8 = @embedFile("c_abi.zig");
+    const report = try cabi_error.auditExports(std.testing.allocator, c_abi_src, .{
+        .slot_ident = "Err",
+        .getter_name = "qb_last_error",
+        .expected_exports = c_abi.exported_symbols,
+        .infallible_exports = c_abi.infallible_symbols,
+        .forbid_at_export = true,
+    });
+    try std.testing.expect(report.getter_found);
+    try std.testing.expectEqual(c_abi.exported_symbols.len, report.export_count);
+
+    try cabi_error.auditNonExportModule(@embedFile("radix_cache.zig"));
+    try cabi_error.auditNonExportModule(@embedFile("slot_pool.zig"));
+    try cabi_error.auditNonExportModule(@embedFile("scheduler.zig"));
+    try cabi_error.auditNonExportModule(@embedFile("root.zig"));
+
+    const header_src = @embedFile("quickbatch_header");
+    const header_count = try cabi_error.auditHeaderDeclarations(
+        std.testing.allocator,
+        header_src,
+        "qb_",
+        c_abi.exported_symbols,
+    );
+    try std.testing.expectEqual(c_abi.exported_symbols.len, header_count);
+}
 
 test "quickbatch.c_abi: pinned extern struct sizes and offsets match include/quickbatch.h" {
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(c_abi.QbVersion));
@@ -560,11 +785,15 @@ test "quickbatch.c_abi: pinned extern struct sizes and offsets match include/qui
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(c_abi.QbBill, "chunk"));
 
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(c_abi.QbPrefixMatch));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(c_abi.QbPrefixMatch, "exact_node_boundary"));
-    try std.testing.expectEqual(@as(usize, 24), @offsetOf(c_abi.QbPrefixMatch, "ssm_checkpoint_id"));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(c_abi.QbPrefixMatch, "leaf_node"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(c_abi.QbPrefixMatch, "ssm_checkpoint_id"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(c_abi.QbPrefixMatch, "matched_tokens"));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(c_abi.QbPrefixMatch, "exact_node_boundary"));
 
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(c_abi.QbInsertResult));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(c_abi.QbInsertResult, "inserted_bytes"));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(c_abi.QbInsertResult));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(c_abi.QbInsertResult, "leaf_node"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(c_abi.QbInsertResult, "inserted_bytes"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(c_abi.QbInsertResult, "inserted_pages"));
 
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(c_abi.QbTrimResult));
     try std.testing.expectEqual(@as(usize, 12), @offsetOf(c_abi.QbTrimResult, "evicted_nodes"));
@@ -575,9 +804,11 @@ test "quickbatch.c_abi: pinned extern struct sizes and offsets match include/qui
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(c_abi.QbRollbackResult));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(c_abi.QbRollbackResult, "restored_ssm_handle"));
 
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(c_abi.QbSlotInfo));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(c_abi.QbSlotInfo, "slot_id"));
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(c_abi.QbSlotInfo));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(c_abi.QbSlotInfo, "slot_handle"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(c_abi.QbSlotInfo, "request_id"));
     try std.testing.expectEqual(@as(usize, 44), @offsetOf(c_abi.QbSlotInfo, "kv_page_count"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(c_abi.QbSlotInfo, "phase"));
 
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(c_abi.QbSlotPoolStats));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(c_abi.QbSlotPoolStats, "page_size"));
@@ -586,11 +817,12 @@ test "quickbatch.c_abi: pinned extern struct sizes and offsets match include/qui
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(c_abi.QbSchedulerConfig, "bytes_per_page"));
     try std.testing.expectEqual(@as(usize, 56), @offsetOf(c_abi.QbSchedulerConfig, "radix_max_bytes"));
 
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(c_abi.QbStepItem));
-    try std.testing.expectEqual(@as(usize, 12), @offsetOf(c_abi.QbStepItem, "token_offset"));
-    try std.testing.expectEqual(@as(usize, 32), @offsetOf(c_abi.QbStepItem, "ssm_checkpoint_handle"));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(c_abi.QbStepItem));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(c_abi.QbStepItem, "slot_handle"));
+    try std.testing.expectEqual(@as(usize, 20), @offsetOf(c_abi.QbStepItem, "token_offset"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(c_abi.QbStepItem, "ssm_checkpoint_handle"));
 
-    try std.testing.expectEqual(@as(usize, 2584), @sizeOf(c_abi.QbStepPlan));
+    try std.testing.expectEqual(@as(usize, 3096), @sizeOf(c_abi.QbStepPlan));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(c_abi.QbStepPlan, "evicted_bytes"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(c_abi.QbStepPlan, "items"));
 
@@ -603,13 +835,14 @@ test "quickbatch.c_abi: pinned extern struct sizes and offsets match include/qui
     }
 }
 
-test "quickbatch.c_abi: end-to-end version, radix, slot pool, and scheduler calls" {
+test "quickbatch.c_abi: end-to-end version, radix, slot pool, scheduler, stale handles, and qb_last_error" {
     var ver: c_abi.QbVersion = .{};
     try std.testing.expectEqual(c_abi.QB_ABI_VERSION, c_abi.qb_version(&ver));
-    try std.testing.expectEqual(c_abi.QB_ABI_VERSION, ver.abi_version);
-    try std.testing.expectEqualStrings("0.1.0", std.mem.span(c_abi.qb_version_string()));
+    try std.testing.expectEqual(@as(u32, 2), ver.abi_version);
+    try std.testing.expectEqualStrings("0.2.0", std.mem.span(c_abi.qb_version_string()));
+    try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
 
-    // Radix C ABI round-trip.
+    // Radix C ABI round-trip + stale node / double-unpin error diagnostics (#388, #389).
     const rc = c_abi.qb_radix_create(4, 2048, 0) orelse return error.TestUnexpectedResult;
     defer c_abi.qb_radix_destroy(rc);
     const toks = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -625,33 +858,53 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, and scheduler call
     try std.testing.expectEqual(@as(u32, 2), m.matched_pages);
     try std.testing.expectEqual(@as(u64, 0xCAFE), m.ssm_checkpoint_id);
 
-    var leaf: u32 = 0;
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_pin_match(rc, &m, &leaf));
+    var pin_h: u64 = c_abi.QB_HANDLE_INVALID;
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_pin_match(rc, &m, &pin_h));
+    try std.testing.expect(pin_h != c_abi.QB_HANDLE_INVALID);
     var rstats: c_abi.QbRadixStats = .{};
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_stats(rc, &rstats));
     try std.testing.expectEqual(@as(u64, 4096), rstats.pinned_bytes);
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_unpin_chain(rc, leaf));
+
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_unpin_chain(rc, pin_h));
+    // Second unpin with same pin handle MUST fail with QB_ERR_STALE_HANDLE and set qb_last_error.
+    try std.testing.expectEqual(c_abi.QB_ERR_STALE_HANDLE, c_abi.qb_radix_unpin_chain(rc, pin_h));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+
     var trim_res: c_abi.QbTrimResult = .{};
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_radix_trim(rc, 4096, &out_pages, 4, &trim_res));
     try std.testing.expectEqual(@as(u32, 2), trim_res.freed_pages);
+    try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
 
-    // Slot Pool C ABI round-trip.
+    // Pinning evicted node handle MUST fail with QB_ERR_STALE_HANDLE.
+    try std.testing.expectEqual(c_abi.QB_ERR_STALE_HANDLE, c_abi.qb_radix_pin_chain(rc, ins.leaf_node.toU64(), &pin_h));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+
+    // Slot Pool C ABI round-trip + stale handle rejection (#406).
     const sp = c_abi.qb_slot_pool_create(8, 32, 4, 1024) orelse return error.TestUnexpectedResult;
     defer c_abi.qb_slot_pool_destroy(sp);
-    var sid: u16 = 0;
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_acquire(sp, 77, &toks, 8, 8, 1, 0, &sid));
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_advance_prefill(sp, sid, 8, 0xBEEF));
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_transition(sp, sid, @intFromEnum(qb.SlotPhase.decoding)));
+    var sh: u64 = c_abi.QB_HANDLE_INVALID;
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_acquire(sp, 77, &toks, 8, 8, 1, 0, &sh));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_advance_prefill(sp, sh, 8, 0xBEEF));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_transition(sp, sh, @intFromEnum(qb.SlotPhase.decoding)));
     const gen_toks = [_]i32{ 50, 51, 52 };
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_append_tokens(sp, sid, &gen_toks, 3, 0xDEAD));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_append_tokens(sp, sh, &gen_toks, 3, 0xDEAD));
     var rb: c_abi.QbRollbackResult = .{};
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_rewind_speculative(sp, sid, 3, &rb));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_rewind_speculative(sp, sh, 3, &rb));
     try std.testing.expectEqual(@as(u32, 8), rb.new_kv_len);
     try std.testing.expectEqual(@as(u64, 0xBEEF), rb.restored_ssm_handle);
-    var dec_ids: [8]u16 = undefined;
-    try std.testing.expectEqual(@as(u32, 1), c_abi.qb_slot_decoding_ids(sp, &dec_ids, 8));
-    try std.testing.expectEqual(sid, dec_ids[0]);
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_release(sp, sid));
+    var dec_handles: [8]u64 = undefined;
+    try std.testing.expectEqual(@as(u32, 1), c_abi.qb_slot_decoding_handles(sp, &dec_handles, 8));
+    try std.testing.expectEqual(sh, dec_handles[0]);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_release(sp, sh));
+
+    // Stale slot handle after release & reuse MUST return QB_ERR_STALE_HANDLE.
+    var sh2: u64 = c_abi.QB_HANDLE_INVALID;
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_acquire(sp, 78, &toks, 8, 8, 1, 0, &sh2));
+    try std.testing.expect(sh != sh2);
+    var sinfo: c_abi.QbSlotInfo = .{};
+    try std.testing.expectEqual(c_abi.QB_ERR_STALE_HANDLE, c_abi.qb_slot_info(sp, sh, &sinfo));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_slot_release(sp, sh2));
 
     // Scheduler C ABI round-trip.
     var cfg: c_abi.QbSchedulerConfig = undefined;
@@ -661,9 +914,11 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, and scheduler call
     cfg.page_size = 4;
     // bytes_per_page defaults to 0 and must be explicitly supplied (#306 P60).
     try std.testing.expectEqual(@as(?*c_abi.QbScheduler, null), c_abi.qb_scheduler_create(&cfg));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
     cfg.bytes_per_page = 4096;
     const sched = c_abi.qb_scheduler_create(&cfg) orelse return error.TestUnexpectedResult;
     defer c_abi.qb_scheduler_destroy(sched);
+    try std.testing.expectEqualStrings("", std.mem.span(c_abi.qb_last_error()));
 
     var bill: c_abi.QbBill = .{};
     try std.testing.expectEqual(@intFromEnum(qb.AdmissionVerdict.admit), c_abi.qb_scheduler_check_admission(sched, &toks, 8, 4, 0, 0, &bill));
@@ -680,23 +935,32 @@ test "quickbatch.c_abi: end-to-end version, radix, slot pool, and scheduler call
     var plan: c_abi.QbStepPlan = .{};
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_plan_step(sched, &plan));
     try std.testing.expectEqual(@as(u8, @intFromEnum(qb.StepKind.prefill_chunk)), plan.kind);
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_commit_prefill(sched, 500, 8, 0x1234));
+    const slot_h = plan.items[0].slot_handle.toU64();
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_commit_prefill(sched, slot_h, 8, 0x1234));
 
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_plan_step(sched, &plan));
     try std.testing.expectEqual(@as(u8, @intFromEnum(qb.StepKind.decode_batch)), plan.kind);
     var finished: bool = false;
     const acc = [_]i32{ 90, 91 };
-    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_commit_decode(sched, 500, &acc, 2, false, 0, &finished));
+    try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_commit_decode(sched, slot_h, &acc, 2, false, 0, &finished));
     try std.testing.expect(finished);
+
+    // Committing again on finished slot_handle MUST return QB_ERR_STALE_HANDLE.
+    try std.testing.expectEqual(c_abi.QB_ERR_STALE_HANDLE, c_abi.qb_scheduler_commit_decode(sched, slot_h, &acc, 1, false, 0, &finished));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
 
     var sstats: c_abi.QbSchedulerStats = .{};
     try std.testing.expectEqual(c_abi.QB_OK, c_abi.qb_scheduler_stats(sched, &sstats));
     try std.testing.expectEqual(@as(u32, 0), sstats.active_slots);
     try std.testing.expectEqual(@as(u32, 2), sstats.cached_pages);
 
-    // Null-argument safety checks.
+    // Null-argument safety checks & error clearing.
     try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_scheduler_plan_step(null, &plan));
-    try std.testing.expect(!c_abi.qb_scheduler_cancel(null, 500));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+    try std.testing.expectEqual(c_abi.QB_ERR_INVALID_ARG, c_abi.qb_scheduler_cancel(null, 500));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
+    try std.testing.expectEqual(c_abi.QB_ERR_NOT_FOUND, c_abi.qb_scheduler_cancel(sched, 99999));
+    try std.testing.expect(std.mem.span(c_abi.qb_last_error()).len > 0);
 }
 
 test "quickbatch (#306 P60, M37): real bytes_per_page binds bills and effective budget never exceeds pool size" {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Shared generational handle & slab-backed `SlotTable(T)` owner (pure std-only Zig, zero libc).
 //!
 //! Layout and generation rules match `kv.SeqHandle` (`src/kv/ledger.zig`):
@@ -8,12 +10,14 @@
 //!   it transitions permanently to `.retired` (never reused, never wraps); the table grows by
 //!   appending new slots up to `MAX_SLABS * SLAB_LEN` (262,144 total slots, returning
 //!   `error.OutOfMemory` if exhausted).
-//! - Slabs are never reallocated and never returned to the allocator in production so pointers
-//!   and stale generation checks never read freed memory.
+//! - Slabs are never reallocated while the table lives so pointers and stale generation checks
+//!   stay valid. Process-global tables (such as command-buffer state tables) never free slabs;
+//!   heap-owned tables with an exclusive teardown owner call `deinit(allocator)` once no caller
+//!   may resolve handles against the table.
 //!
 //! Threading contract:
-//! - `acquire`, `retire`, `retireTake`, `retireIf`, and `withLocked` serialize table mutations
-//!   under the table's internal lock (slab allocation happens outside the lock).
+//! - `acquire`, `retire`, `retireTake`, `retireIf`, `withLocked`, and `deinit` serialize table
+//!   mutations under the table's internal lock (slab allocation happens outside the lock).
 //! - `resolve(handle)` performs a point-in-time atomic generation check and returns `?*T` without
 //!   holding the lock; if another thread concurrently retires and reacquires that slot, the
 //!   returned pointer may refer to a later generation immediately after `resolve` returns.
@@ -85,7 +89,8 @@ const AtomicLock = struct {
 /// - `retire` / `retireTake` / `retireIf` all route through one `retireLocked` implementation that
 ///   bumps the generation atomically before returning the slot to the intrusive free list, or
 ///   permanently retires the slot when `handle.generation == maxInt(u32)`.
-/// - Production callers cannot free slabs (enforcing stable pointers and safe stale-handle loads).
+/// - Heap-owned tables call `deinit(allocator)` at exclusive owner teardown; process-global tables
+///   never call `deinit`.
 pub fn SlotTable(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -111,6 +116,33 @@ pub fn SlotTable(comptime T: type) type {
 
         const Slab = struct {
             slots: [SLAB_LEN]Slot,
+        };
+
+        pub const LiveEntry = struct {
+            handle: Handle,
+            value: *T,
+        };
+
+        pub const LiveIterator = struct {
+            table: *const Self,
+            idx: u32 = 0,
+            limit: u32,
+
+            pub fn next(it: *LiveIterator) ?LiveEntry {
+                while (it.idx < it.limit) {
+                    const cur = it.idx;
+                    it.idx += 1;
+                    const slot = it.table.slotPtr(cur) orelse continue;
+                    const meta = slot.meta.load(.acquire);
+                    if (unpackState(meta) == .live) {
+                        return .{
+                            .handle = .{ .slot = cur, .generation = unpackGen(meta) },
+                            .value = &slot.value,
+                        };
+                    }
+                }
+                return null;
+            }
         };
 
         slabs: [MAX_SLABS]std.atomic.Value(?*Slab) = @splat(.init(null)),
@@ -236,6 +268,15 @@ pub fn SlotTable(comptime T: type) type {
             return &slot.value;
         }
 
+        /// Deterministic ascending-slot iterator over live entries (caller-serialized).
+        pub fn liveIterator(self: *const Self) LiveIterator {
+            return .{
+                .table = self,
+                .idx = 0,
+                .limit = self.next_fresh,
+            };
+        }
+
         /// Classify a handle lookup outcome without mutating table state.
         pub fn lookupState(self: *const Self, handle: Handle) LookupState {
             if (!handle.isValid()) return .invalid;
@@ -319,6 +360,25 @@ pub fn SlotTable(comptime T: type) type {
             return func(&slot.value, ctx);
         }
 
+        /// Release all slabs allocated against `allocator`.
+        /// Must only be called by the exclusive teardown owner once no handle lookups can race.
+        /// Process-global tables (e.g. command-buffer tables) never call `deinit`.
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            self.mu.lock();
+            const count = self.slab_count.load(.acquire);
+            for (0..count) |i| {
+                if (self.slabs[i].swap(null, .acq_rel)) |slab| {
+                    allocator.destroy(slab);
+                }
+            }
+            self.slab_count.store(0, .release);
+            self.next_fresh = 0;
+            self.free_head = NONE;
+            self.live_count = 0;
+            self.retired_count = 0;
+            self.mu.unlock();
+        }
+
         /// Test-only helper to advance a live slot's generation (e.g. to `maxInt(u32)`) without
         /// iterating 4 billion times.
         pub fn setGenerationForTest(self: *Self, handle: Handle, new_gen: u32) Handle {
@@ -343,23 +403,12 @@ pub fn SlotTable(comptime T: type) type {
             return self.live_count;
         }
 
-        /// Test-only teardown to release slabs allocated against `std.testing.allocator`.
-        /// Production tables never return slabs to their allocator.
+        /// Test-only alias for `deinit` (kept for existing callers in core tests).
         pub fn deinitForTest(self: *Self, allocator: std.mem.Allocator) void {
             comptime {
                 if (!builtin.is_test) @compileError("deinitForTest is test-only");
             }
-            const count = self.slab_count.load(.acquire);
-            for (0..count) |i| {
-                if (self.slabs[i].swap(null, .acq_rel)) |slab| {
-                    allocator.destroy(slab);
-                }
-            }
-            self.slab_count.store(0, .release);
-            self.next_fresh = 0;
-            self.free_head = NONE;
-            self.live_count = 0;
-            self.retired_count = 0;
+            self.deinit(allocator);
         }
     };
 }
@@ -380,10 +429,10 @@ test "Handle: packed u64 layout matches kv.SeqHandle" {
     try std.testing.expect(!(Handle{ .slot = 0, .generation = 0 }).isValid());
 }
 
-test "SlotTable: acquire, resolve, retire, and stale handle refusal after reuse" {
+test "SlotTable: acquire, resolve, retire, liveIterator, deinit, and stale handle refusal after reuse" {
     const a = std.testing.allocator;
     var tbl: SlotTable(u32) = .{};
-    defer tbl.deinitForTest(a);
+    defer tbl.deinit(a);
 
     try std.testing.expectEqual(@as(?*u32, null), tbl.resolve(Handle.invalid));
     try std.testing.expect(!tbl.retire(Handle.invalid));
@@ -396,11 +445,27 @@ test "SlotTable: acquire, resolve, retire, and stale handle refusal after reuse"
     try std.testing.expectEqual(@as(u32, 42), tbl.resolve(h1).?.*);
     try std.testing.expectEqual(LookupState.live, tbl.lookupState(h1));
 
+    const h_extra = try tbl.acquire(a, 77);
+    var it = tbl.liveIterator();
+    const e0 = it.next().?;
+    const e1 = it.next().?;
+    try std.testing.expect(Handle.eql(h1, e0.handle));
+    try std.testing.expectEqual(@as(u32, 42), e0.value.*);
+    try std.testing.expect(Handle.eql(h_extra, e1.handle));
+    try std.testing.expectEqual(@as(u32, 77), e1.value.*);
+    try std.testing.expect(it.next() == null);
+
     // Retire bumps generation and pushes slot 0 onto free list.
     try std.testing.expect(tbl.retire(h1));
     try std.testing.expect(!tbl.retire(h1)); // double retire is false
     try std.testing.expectEqual(@as(?*u32, null), tbl.resolve(h1));
     try std.testing.expectEqual(LookupState.stale, tbl.lookupState(h1));
+
+    // liveIterator skips free slots.
+    var it2 = tbl.liveIterator();
+    const only = it2.next().?;
+    try std.testing.expect(Handle.eql(h_extra, only.handle));
+    try std.testing.expect(it2.next() == null);
 
     // Reacquire reuses slot 0 with generation 2; stale h1 still fails.
     const h2 = try tbl.acquire(a, 99);
@@ -410,12 +475,13 @@ test "SlotTable: acquire, resolve, retire, and stale handle refusal after reuse"
     try std.testing.expect(!tbl.retire(h1));
     try std.testing.expectEqual(@as(u32, 99), tbl.resolve(h2).?.*);
     try std.testing.expect(tbl.retire(h2));
+    try std.testing.expect(tbl.retire(h_extra));
 }
 
 test "SlotTable: maxInt(u32) is a live generation and retires permanently without wrap" {
     const a = std.testing.allocator;
     var tbl: SlotTable(u32) = .{};
-    defer tbl.deinitForTest(a);
+    defer tbl.deinit(a);
 
     const h0 = try tbl.acquire(a, 7);
     const h_max = tbl.setGenerationForTest(h0, std.math.maxInt(u32));
@@ -446,7 +512,7 @@ test "SlotTable: growth across slab boundaries preserves pointers" {
     const a = std.testing.allocator;
     const Table = SlotTable(u64);
     var tbl: Table = .{};
-    defer tbl.deinitForTest(a);
+    defer tbl.deinit(a);
 
     const total = Table.SLAB_LEN * 3 + 5;
     var handles: [total]Handle = undefined;
@@ -474,7 +540,7 @@ test "SlotTable: growth across slab boundaries preserves pointers" {
 test "SlotTable: concurrent retireTake race has exactly one winner" {
     const a = std.testing.allocator;
     var tbl: SlotTable(u32) = .{};
-    defer tbl.deinitForTest(a);
+    defer tbl.deinit(a);
 
     const Shared = struct {
         tbl: *SlotTable(u32),

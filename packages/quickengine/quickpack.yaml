@@ -1,6 +1,6 @@
 package:
   name: quickengine
-  version: 0.2.0
+  version: 0.3.0
   kind: lib
   license: Apache-2.0
   header: include/quickengine.h
@@ -53,7 +53,7 @@ libs:
     source: github
     repo: quicksilver-ai/quicksilver
     subdir: packages/quickbatch
-    version: "^0.1.0"
+    version: "^0.2.0"
   quickdraft:
     source: github
     repo: quicksilver-ai/quicksilver
