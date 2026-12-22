@@ -4225,7 +4225,6 @@ pub fn build(b: *std.Build) void {
     });
 
     var quickmetal_install_step: ?*std.Build.Step = null;
-    var quickmetal_step_name: ?[]const u8 = null;
     var quickmetal_lib: ?*std.Build.Step.Compile = null;
     var quickcuda_lib: ?*std.Build.Step.Compile = null;
     var quickhip_lib: ?*std.Build.Step.Compile = null;
@@ -4248,7 +4247,6 @@ pub fn build(b: *std.Build) void {
         backends_step.dependOn(&binstall.step);
         if (spec.kind == .metal) {
             quickmetal_install_step = &binstall.step;
-            quickmetal_step_name = spec.lib_name;
             quickmetal_lib = blib;
         } else if (spec.kind == .cuda) {
             quickcuda_lib = blib;
@@ -4389,11 +4387,21 @@ pub fn build(b: *std.Build) void {
         zc_step.dependOn(graph_audit);
         test_step.dependOn(graph_audit);
 
-        if (quickmetal_step_name) |metal_step| {
-            build_graph_audit.addQpkPathsSteps(b, .{
-                .metal_step_name = metal_step,
-            });
+        const qpk_backend_specs = b.allocator.alloc(
+            build_graph_audit.QpkBackendSpec,
+            quickdevice_build.backend_catalog.ENTRIES.len,
+        ) catch @panic("OOM");
+        for (quickdevice_build.backend_catalog.ENTRIES, 0..) |spec, idx| {
+            qpk_backend_specs[idx] = .{
+                .section = b.fmt("{s}_files", .{spec.shorthand}),
+                .step_name = spec.lib_name,
+                .plugin_src = spec.plugin_src,
+                .is_metal = (spec.kind == .metal),
+            };
         }
+        build_graph_audit.addQpkPathsSteps(b, .{
+            .backend_specs = qpk_backend_specs,
+        });
     }
 }
 
