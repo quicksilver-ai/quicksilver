@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Row family `tl` (TL-1) and its tests.
+
+const root = @import("../root.zig");
+const Row = root.Row;
+
+pub const rows = [_]Row{
+    .{
+        .id = "TL-1",
+        .added_by = "TL-Z",
+        .scope = &.{ "packages/", "src/" },
+        .owners = &.{
+            .{ .path = "packages/quickpack/src/tools.zig" },
+        },
+        .allow = &.{
+            .{
+                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "MetalToolchain.resolveWithVerifier" },
+                .name = "argv",
+                .count = 1,
+                .reason = "runs scripts/fetch-pinned.sh --verify to validate pinned Metal toolchain",
+                .remover = "none: dev/build validator tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "validateMetallibWithToolchain" },
+                .name = "argv",
+                .count = 2,
+                .reason = "runs pinned metal-readobj and metal-nm to validate metallib artifacts",
+                .remover = "none: dev/build validator tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "extractAirWithToolchain" },
+                .name = "argv",
+                .count = 1,
+                .reason = "runs pinned metal-objcopy to extract AIR bitcode from metallib",
+                .remover = "none: dev/build validator tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/common/src/validators.zig", .decl = "compileSmokeMetallibForTest" },
+                .name = "argv",
+                .count = 2,
+                .reason = "compiles smoke Metal fixture with pinned metal/metallib tools for validator tests",
+                .remover = "none: test helper outside quickpack",
+            },
+            .{
+                .site = .{ .path = "src/quant_admit_rows.zig", .decl = "main" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "the quantized admission row runner runs each row in its own process, so a row that aborts on an older build fails alone",
+                .remover = "none: test harness tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "src/quant_admit_rows.zig", .decl = "main" },
+                .name = "argv",
+                .count = 1,
+                .reason = "the quantized admission row runner re-runs itself with --row <id>",
+                .remover = "none: test harness tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/fusion/test/expect_compile_fail.zig", .decl = "runExpectFail" },
+                .name = "argv",
+                .count = 3,
+                .reason = "compile-fail test harness invokes zig build/test and asserts failure",
+                .remover = "none: test harness tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "runCmd" },
+                .name = "argv",
+                .count = 4,
+                .reason = "zero-overhead IR verification harness runs compiler commands",
+                .remover = "none: test harness tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "verifyPinnedMetalToolchain" },
+                .name = "argv",
+                .count = 1,
+                .reason = "zero-overhead harness invokes scripts/fetch-pinned.sh --verify",
+                .remover = "none: test harness tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/groups/fusion_zero_overhead_check.zig", .decl = "compileMetalAir" },
+                .name = "argv",
+                .count = 9,
+                .reason = "zero-overhead harness builds metal compiler argv list",
+                .remover = "none: test harness tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/qsyaml/src/oracle_runner.zig", .decl = "main" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "differential oracle runner spawns Ruby Psych process",
+                .remover = "none: test oracle tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/qsyaml/src/oracle_runner.zig", .decl = "main" },
+                .name = "argv",
+                .count = 1,
+                .reason = "differential oracle runner passes argv to Ruby Psych process",
+                .remover = "none: test oracle tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/quickdevice/src/cabi_audit_tool.zig", .decl = "main" },
+                .name = "argv",
+                .count = 1,
+                .reason = "C-ABI symbol audit build tool runs nm against built library",
+                .remover = "none: build audit tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "packages/quickengine/src/runtime.zig", .decl = "EngineRuntime.openWithVtable" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "spawns library-owned worker thread via std.Thread.spawn (not a child process)",
+                .remover = "none: std.Thread.spawn worker thread",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/http_server.zig", .decl = "HttpServer.serve" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "spawns bounded HTTP connection worker thread via std.Thread.spawn (not a child process)",
+                .remover = "none: std.Thread.spawn worker thread",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/main.zig", .decl = "main" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "spawns async-signal-safe shutdown watcher thread via std.Thread.spawn (not a child process)",
+                .remover = "none: std.Thread.spawn signal watcher",
+            },
+            .{
+                .site = .{ .path = "packages/quickserve/src/tests.zig", .decl = "fakeOpen" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "test-only fake engine worker thread uses std.Thread.spawn (not a child process)",
+                .remover = "none: test-only fake engine helper",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "LoopbackHttp.start" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "test-only loopback HTTP server helper uses std.Thread.spawn",
+                .remover = "none: test-only helper in *_tests.zig",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "buildTestArchive" },
+                .name = "spawn",
+                .count = 1,
+                .reason = "test-only fixture builder spawns tar to construct test archives",
+                .remover = "none: test-only helper in *_tests.zig",
+            },
+            .{
+                .site = .{ .path = "packages/quickpack/src/git_meta_tests.zig", .decl = "buildTestArchive" },
+                .name = "argv",
+                .count = 1,
+                .reason = "test-only fixture builder passes tar argv to construct test archives",
+                .remover = "none: test-only helper in *_tests.zig",
+            },
+            .{
+                .site = .{ .path = "src/c/objc_no_env_neg_check.zig", .decl = "runFixture" },
+                .name = "argv",
+                .count = 7,
+                .reason = "negative compile-check tool invokes zig cc on Objective-C fixture",
+                .remover = "none: build negative-check tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "src/mlx_compat/cabi_audit_tool.zig", .decl = "main" },
+                .name = "argv",
+                .count = 1,
+                .reason = "C-ABI symbol audit build tool runs nm against libquicksilver",
+                .remover = "none: build audit tool outside quickpack",
+            },
+            .{
+                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "fork" },
+                .name = "fork",
+                .count = 1,
+                .reason = "test-only extern fork declaration for post-fork lifecycle safety test",
+                .remover = "none: test-only helper in *_tests.zig",
+            },
+            .{
+                .site = .{ .path = "src/registry_lifecycle_tests.zig", .decl = "compileSharedCExtra" },
+                .name = "argv",
+                .count = 1,
+                .reason = "test-only fixture compiler invokes zig cc to build test shared libraries",
+                .remover = "none: test-only helper in *_tests.zig",
+            },
+        },
+        .include_tests = false,
+        .rule = .{
+            .names_only_in_owners = .{
+                .names = &.{
+                    .{ .exact = "spawn" },
+                    .{ .exact = "Child" },
+                    .{ .exact = "argv" },
+                    .{ .exact = "RunOptions" },
+                    .{ .exact = "SpawnOptions" },
+                    .{ .exact = "ReplaceOptions" },
+                    .{ .exact = "processSpawn" },
+                    .{ .exact = "processReplace" },
+                    .{ .exact = "execve" },
+                    .{ .exact = "execveZ" },
+                    .{ .exact = "execvpeZ" },
+                    .{ .exact = "execvpeZ_expandArg0" },
+                    .{ .exact = "execv" },
+                    .{ .exact = "execvp" },
+                    .{ .exact = "execvpe" },
+                    .{ .exact = "execl" },
+                    .{ .exact = "execlp" },
+                    .{ .exact = "execle" },
+                    .{ .exact = "fexecve" },
+                    .{ .exact = "execveat" },
+                    .{ .exact = "fork" },
+                    .{ .exact = "vfork" },
+                    .{ .exact = "clone3" },
+                    .{ .exact = "posix_spawn" },
+                    .{ .exact = "posix_spawnp" },
+                    .{ .exact = "popen" },
+                    .{ .exact = "_popen" },
+                },
+            },
+        },
+    },
+};
+
+test "live row TL-1: kill unauthorized process-spawn entry points" {
+    const std = @import("std");
+    const zc = @import("../root.zig");
+    const th = @import("../tests.zig");
+    const NO_ALLOW = th.NO_ALLOW;
+    const a = std.testing.allocator;
+    // TL-1: every process-spawn entry point (std.process.spawn, std.process.run, std.process.Child /
+    // Child.init, std.process.replace, processSpawn, execve, fork, posix_spawn, popen, and @field
+    // indirections) is caught outside packages/quickpack/src/tools.zig across both packages/ and src/,
+    // while allowed inside the sole owner packages/quickpack/src/tools.zig.
+    {
+        var tl_row: ?zc.Row = null;
+        for (zc.table.rows) |row| {
+            if (std.mem.eql(u8, row.id, "TL-1")) tl_row = row;
+        }
+        const tl = tl_row orelse return error.MissingTlRow;
+        try std.testing.expectEqual(@as(usize, 1), tl.owners.len);
+        try std.testing.expectEqualStrings("packages/quickpack/src/tools.zig", tl.owners[0].path);
+        try std.testing.expect(tl.owners[0].decl == null);
+        try std.testing.expectEqual(@as(usize, 2), tl.scope.len);
+        try std.testing.expectEqualStrings("packages/", tl.scope[0]);
+        try std.testing.expectEqualStrings("src/", tl.scope[1]);
+        const tl_rows = [_]zc.Row{tl};
+
+        const bad_spawns = [_][]const u8{
+            "const std = @import(\"std\");\npub fn f(io: std.Io) !void { _ = try std.process.spawn(io, .{ .argv = &.{\"sh\"} }); }\n",
+            "const std = @import(\"std\");\npub fn f(a: std.mem.Allocator, io: std.Io) !void { _ = try std.process.run(a, io, .{ .argv = &.{\"sh\"} }); }\n",
+            "const std = @import(\"std\");\npub fn f(a: std.mem.Allocator) void { _ = std.process.Child.init(&.{\"sh\"}, a); }\n",
+            "const std = @import(\"std\");\npub fn f(io: std.Io) void { _ = std.process.replace(io, .{ .argv = &.{\"sh\"} }); }\n",
+            "pub fn f(opts: anytype) void { _ = opts.processSpawn; }\n",
+            "extern \"c\" fn execve(p: [*:0]const u8, a: anytype, e: anytype) c_int;\npub fn f() void { _ = execve; }\n",
+            "pub fn f(x: anytype) void { _ = x.execveZ; }\n",
+            "pub fn f(x: anytype) void { _ = x.execvpeZ; }\n",
+            "pub fn f(x: anytype) void { _ = x.execvpeZ_expandArg0; }\n",
+            "extern \"c\" fn fork() c_int;\npub fn f() void { _ = fork(); }\n",
+            "extern \"c\" fn clone3() c_long;\npub fn f() void { _ = clone3(); }\n",
+            "extern \"c\" fn posix_spawn() c_int;\npub fn f() void { _ = posix_spawn(); }\n",
+            "extern \"c\" fn popen(cmd: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;\npub fn f() void { _ = popen; }\n",
+            "extern \"c\" fn _popen(cmd: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;\npub fn f() void { _ = _popen; }\n",
+            "const std = @import(\"std\");\npub fn f() void { _ = @field(std.process, \"spawn\"); }\n",
+            "const std = @import(\"std\");\npub fn f() void { _ = @field(std.process, \"Child\"); }\n",
+        };
+        const target_paths = [_][]const u8{
+            "packages/quickpack/src/rogue_spawn.zig",
+            "src/rogue_spawn.zig",
+        };
+        for (target_paths) |tpath| {
+            for (bad_spawns) |src_code| {
+                var st = try zc.rules.RunState.init(a, &tl_rows, NO_ALLOW);
+                defer st.deinit(a);
+                var rep: zc.Report = .{};
+                defer rep.deinit(a);
+                try zc.rules.checkBytes(a, tpath, src_code, &tl_rows, NO_ALLOW, &st, &rep);
+                try std.testing.expect(rep.findings.items.len >= 1);
+                for (rep.findings.items) |f| {
+                    try std.testing.expectEqualStrings("TL-1", f.row_id);
+                }
+            }
+        }
+
+        // Same spawn forms inside the sole owner packages/quickpack/src/tools.zig produce 0 findings.
+        for (bad_spawns) |src_code| {
+            var st_ok = try zc.rules.RunState.init(a, &tl_rows, NO_ALLOW);
+            defer st_ok.deinit(a);
+            var rep_ok: zc.Report = .{};
+            defer rep_ok.deinit(a);
+            try zc.rules.checkBytes(a, "packages/quickpack/src/tools.zig", src_code, &tl_rows, NO_ALLOW, &st_ok, &rep_ok);
+            try std.testing.expectEqual(@as(usize, 0), rep_ok.findings.items.len);
+        }
+    }
+}

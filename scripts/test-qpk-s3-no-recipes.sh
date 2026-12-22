@@ -160,12 +160,12 @@ else
     note_fail "S3-run-passthrough-recipe" "expected --recipe and m5-ultra-512 forwarded to script"
 fi
 
-# 5. zigcheck table.zig must not reference deleted S3 symbols.
+# 5. zigcheck table.zig and rows/*.zig must not reference deleted S3 symbols.
 table_file="$repo_root/src/zigcheck/table.zig"
 deleted_syms_found=0
 for sym in "AppliedRecipes" "defaultNaxObserver" "$removed_recipes_var" "$removed_devfile_var" "recipeDedupeKeyAlloc" "openRecipeFileWithMax" "realPathOfDirFd"; do
-    if grep -Fq "$sym" "$table_file"; then
-        note_fail "S3-zigcheck-no-deleted-sym" "src/zigcheck/table.zig still names deleted symbol '$sym'"
+    if grep -Fq "$sym" "$table_file" "$repo_root"/src/zigcheck/rows/*.zig; then
+        note_fail "S3-zigcheck-no-deleted-sym" "src/zigcheck/table.zig or rows/*.zig still names deleted symbol '$sym'"
         deleted_syms_found=1
     fi
 done
