@@ -1092,6 +1092,19 @@ const ZigCheckHandles = struct {
     exe: *std.Build.Step.Compile,
 };
 
+fn addQsTest(
+    b: *std.Build,
+    name: []const u8,
+    root_module: *std.Build.Module,
+    filters: []const []const u8,
+) *std.Build.Step.Compile {
+    return b.addTest(.{
+        .name = name,
+        .root_module = root_module,
+        .filters = filters,
+    });
+}
+
 pub fn addZigCheck(
     b: *std.Build,
     test_step: *std.Build.Step,
@@ -1099,7 +1112,7 @@ pub fn addZigCheck(
     metal_units_mod: *std.Build.Module,
     qsenv_mod: *std.Build.Module,
 ) *std.Build.Step {
-    return addZigCheckHandles(b, test_step, optimize, metal_units_mod, qsenv_mod).step;
+    return addZigCheckHandles(b, test_step, optimize, metal_units_mod, qsenv_mod, &.{}).step;
 }
 
 fn addZigCheckHandles(
@@ -1108,6 +1121,7 @@ fn addZigCheckHandles(
     optimize: std.builtin.OptimizeMode,
     metal_units_mod: *std.Build.Module,
     qsenv_mod: *std.Build.Module,
+    filters: []const []const u8,
 ) ZigCheckHandles {
     const host = b.graph.host;
     // Detect repo root, active Zig std dir, and any unpacked CI toolchain directory under repo root.
@@ -1161,10 +1175,7 @@ fn addZigCheckHandles(
     });
     test_mod.addImport("qsenv", qsenv_mod);
     test_mod.addOptions("zc_test_opts", zc_test_opts);
-    const unit_tests = b.addTest(.{
-        .name = "zigcheck-unit-test",
-        .root_module = test_mod,
-    });
+    const unit_tests = addQsTest(b, "zigcheck-unit-test", test_mod, filters);
     const run_unit = b.addRunArtifact(unit_tests);
     test_step.dependOn(&run_unit.step);
 
@@ -1602,43 +1613,25 @@ pub fn build(b: *std.Build) void {
     cpu_test_mod.addAnonymousImport("quicksilver_ext.h", .{ .root_source_file = b.path("include/quicksilver_ext.h") });
     cpu_test_mod.addAnonymousImport("env_docs.md", .{ .root_source_file = b.path("docs/ENVIRONMENT.md") });
     const filters: []const []const u8 = b.option([]const []const u8, "qs-filter", "Filter Quicksilver CPU or GPU tests (repeatable)") orelse &.{};
-    const cpu_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quicksilver-test",
-        .root_module = cpu_test_mod,
-    });
+    const cpu_tests = addQsTest(b, "quicksilver-test", cpu_test_mod, filters);
     const run_cpu = b.addRunArtifact(cpu_tests);
     run_cpu.has_side_effects = true;
     test_step.dependOn(&run_cpu.step);
 
-    const lifecycle_handle_tests = b.addTest(.{
-        .name = "lifecycle-handle-unit-test",
-        .root_module = lifecycle_handle_mod,
-    });
+    const lifecycle_handle_tests = addQsTest(b, "lifecycle-handle-unit-test", lifecycle_handle_mod, filters);
     const run_lifecycle_handle = b.addRunArtifact(lifecycle_handle_tests);
     test_step.dependOn(&run_lifecycle_handle.step);
 
-    const qslifecycle_tests = b.addTest(.{
-        .name = "qslifecycle-unit-test",
-        .root_module = qslifecycle_mod,
-    });
+    const qslifecycle_tests = addQsTest(b, "qslifecycle-unit-test", qslifecycle_mod, filters);
     const run_qslifecycle = b.addRunArtifact(qslifecycle_tests);
     test_step.dependOn(&run_qslifecycle.step);
     b.step("qslifecycle-test", "Run qslifecycle (Handle, SlotTable, Issuer, KillableRef) unit tests").dependOn(&run_qslifecycle.step);
 
-    const op_contract_unit_tests = b.addTest(.{
-        .name = "op-contract-unit-test",
-        .filters = filters,
-        .root_module = op_contract_mod,
-    });
+    const op_contract_unit_tests = addQsTest(b, "op-contract-unit-test", op_contract_mod, filters);
     const run_op_contract_unit = b.addRunArtifact(op_contract_unit_tests);
     test_step.dependOn(&run_op_contract_unit.step);
 
-    const core_unit_tests = b.addTest(.{
-        .name = "quicksilver-core-unit-test",
-        .filters = filters,
-        .root_module = qs_test_mod,
-    });
+    const core_unit_tests = addQsTest(b, "quicksilver-core-unit-test", qs_test_mod, filters);
     const run_core_unit = b.addRunArtifact(core_unit_tests);
     run_core_unit.has_side_effects = true;
     test_step.dependOn(&run_core_unit.step);
@@ -1653,11 +1646,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
-    const op_contract_tests = b.addTest(.{
-        .name = "op-contract-test",
-        .filters = filters,
-        .root_module = op_contract_test_mod,
-    });
+    const op_contract_tests = addQsTest(b, "op-contract-test", op_contract_test_mod, filters);
     const run_op_contract = b.addRunArtifact(op_contract_tests);
     run_op_contract.has_side_effects = true;
     test_step.dependOn(&run_op_contract.step);
@@ -1708,10 +1697,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "fsopen", .module = core_host.fsopen },
             },
         });
-        const grep_tests = b.addTest(.{
-            .name = "objc-observe-grep-check",
-            .root_module = grep_mod,
-        });
+        const grep_tests = addQsTest(b, "objc-observe-grep-check", grep_mod, filters);
         const run_grep = b.addRunArtifact(grep_tests);
         run_grep.setCwd(b.path("."));
         run_grep.has_side_effects = true;
@@ -1719,7 +1705,7 @@ pub fn build(b: *std.Build) void {
         objc_no_env_step.dependOn(&run_grep.step);
     }
 
-    const zc_handles = addZigCheckHandles(b, test_step, optimize, core.metal_units_host.?, core_host.qsenv);
+    const zc_handles = addZigCheckHandles(b, test_step, optimize, core.metal_units_host.?, core_host.qsenv, filters);
     const zc_step = zc_handles.step;
 
     const slice_a_test_mod = b.createModule(.{
@@ -1729,11 +1715,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
     });
-    const slice_a_tests = b.addTest(.{
-        .name = "slice-a-epoch-test",
-        .filters = filters,
-        .root_module = slice_a_test_mod,
-    });
+    const slice_a_tests = addQsTest(b, "slice-a-epoch-test", slice_a_test_mod, filters);
     const run_slice_a = b.addRunArtifact(slice_a_tests);
     test_step.dependOn(&run_slice_a.step);
     b.step("slice-a-epoch-test", "Run Area 4 Slice A open-slot, wait-table, and completion-handler unit tests").dependOn(&run_slice_a.step);
@@ -1745,11 +1727,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
-    const residency_hold_tests = b.addTest(.{
-        .name = "residency-hold-test",
-        .filters = filters,
-        .root_module = residency_hold_mod,
-    });
+    const residency_hold_tests = addQsTest(b, "residency-hold-test", residency_hold_mod, filters);
     const run_residency_hold = b.addRunArtifact(residency_hold_tests);
     test_step.dependOn(&run_residency_hold.step);
     b.step("residency-hold-test", "Run residency hold-list, reuse-gate, and completion-handler unit tests").dependOn(&run_residency_hold.step);
@@ -1773,11 +1751,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
     });
-    const registry_tests = b.addTest(.{
-        .name = "registry-lifecycle-test",
-        .filters = filters,
-        .root_module = registry_test_mod,
-    });
+    const registry_tests = addQsTest(b, "registry-lifecycle-test", registry_test_mod, filters);
     const run_registry = b.addRunArtifact(registry_tests);
     run_registry.has_side_effects = true;
     test_step.dependOn(&run_registry.step);
@@ -1810,11 +1784,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
         });
-        const texe = b.addTest(.{
-            .name = tc.name,
-            .filters = &.{tc.filter},
-            .root_module = tmod,
-        });
+        const texe = addQsTest(b, tc.name, tmod, &.{tc.filter});
         const trun = b.addRunArtifact(texe);
         if (tc.env_val) |ev| {
             trun.setEnvironmentVariable("QS_EAGER_V2", ev);
@@ -1837,11 +1807,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
         });
-        const env_o_exe = b.addTest(.{
-            .name = "env-o-backend-path-fresh-proc",
-            .filters = &.{"ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH"},
-            .root_module = env_o_mod,
-        });
+        const env_o_exe = addQsTest(b, "env-o-backend-path-fresh-proc", env_o_mod, &.{"ENV-O #740 fresh-process Device.initBackend scans QUICKSILVER_BACKEND_PATH"});
         const run_env_o = b.addSystemCommand(&.{
             "sh",
             "-c",
@@ -1873,11 +1839,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_tsan_mod }},
     });
-    const registry_tsan_tests = b.addTest(.{
-        .name = "registry-lifecycle-tsan-test",
-        .filters = filters,
-        .root_module = registry_tsan_mod,
-    });
+    const registry_tsan_tests = addQsTest(b, "registry-lifecycle-tsan-test", registry_tsan_mod, filters);
     const run_registry_tsan = b.addRunArtifact(registry_tsan_tests);
     run_registry_tsan.has_side_effects = true;
     b.step("registry-tsan-test", "Run Registry lifecycle tests under ThreadSanitizer").dependOn(&run_registry_tsan.step);
@@ -1890,11 +1852,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_tsan_mod }},
     });
-    const slice_a_tsan_tests = b.addTest(.{
-        .name = "slice-a-epoch-tsan-test",
-        .filters = filters,
-        .root_module = slice_a_tsan_mod,
-    });
+    const slice_a_tsan_tests = addQsTest(b, "slice-a-epoch-tsan-test", slice_a_tsan_mod, filters);
     const run_slice_a_tsan = b.addRunArtifact(slice_a_tsan_tests);
     run_slice_a_tsan.has_side_effects = true;
     b.step("slice-a-tsan-test", "Run Area 4 Slice A epoch & teardown-under-handler tests under ThreadSanitizer").dependOn(&run_slice_a_tsan.step);
@@ -1907,11 +1865,7 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_tsan_mod }},
     });
-    const residency_tsan_tests = b.addTest(.{
-        .name = "residency-hold-tsan-test",
-        .filters = filters,
-        .root_module = residency_tsan_mod,
-    });
+    const residency_tsan_tests = addQsTest(b, "residency-hold-tsan-test", residency_tsan_mod, filters);
     const run_residency_tsan = b.addRunArtifact(residency_tsan_tests);
     run_residency_tsan.has_side_effects = true;
     b.step("residency-tsan-test", "Run residency hold-list & handler teardown tests under ThreadSanitizer").dependOn(&run_residency_tsan.step);
@@ -1923,10 +1877,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quickdraft", .module = qd_test_pkg_mod }},
     });
-    const qd_tests = b.addTest(.{
-        .name = "quickdraft-test",
-        .root_module = qd_test_mod,
-    });
+    const qd_tests = addQsTest(b, "quickdraft-test", qd_test_mod, filters);
     test_step.dependOn(&b.addRunArtifact(qd_tests).step);
 
     const qb_test_mod = b.createModule(.{
@@ -1943,10 +1894,7 @@ pub fn build(b: *std.Build) void {
     qb_test_mod.addAnonymousImport("quickbatch_header", .{
         .root_source_file = b.path("packages/quickbatch/include/quickbatch.h"),
     });
-    const qb_tests = b.addTest(.{
-        .name = "quickbatch-test",
-        .root_module = qb_test_mod,
-    });
+    const qb_tests = addQsTest(b, "quickbatch-test", qb_test_mod, filters);
     const run_qb_tests = b.addRunArtifact(qb_tests);
     test_step.dependOn(&run_qb_tests.step);
     b.step("quickbatch-test", "Run quickbatch headless CPU unit tests").dependOn(&run_qb_tests.step);
@@ -2011,11 +1959,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickrdna4_version", .module = quickrdna4_ver_mod },
         },
     });
-    const abi_facts_tests = b.addTest(.{
-        .name = "abi-facts-test",
-        .filters = filters,
-        .root_module = abi_facts_mod,
-    });
+    const abi_facts_tests = addQsTest(b, "abi-facts-test", abi_facts_mod, filters);
     const run_abi_facts = b.addRunArtifact(abi_facts_tests);
     run_abi_facts.setCwd(b.path("."));
     run_abi_facts.has_side_effects = true;
@@ -2030,11 +1974,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
     });
-    const qf_tests = b.addTest(.{
-        .name = "quickformats-test",
-        .filters = filters,
-        .root_module = qf_test_mod,
-    });
+    const qf_tests = addQsTest(b, "quickformats-test", qf_test_mod, filters);
     const run_formats = b.addRunArtifact(qf_tests);
     test_step.dependOn(&run_formats.step);
     b.step("quickformats-test", "Run Quickformats headless tests").dependOn(&run_formats.step);
@@ -2050,11 +1990,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickquant", .module = qq_test_pkg_mod },
         },
     });
-    const qq_tests = b.addTest(.{
-        .name = "quickquant-test",
-        .filters = filters,
-        .root_module = qq_test_mod,
-    });
+    const qq_tests = addQsTest(b, "quickquant-test", qq_test_mod, filters);
     const run_quant = b.addRunArtifact(qq_tests);
     test_step.dependOn(&run_quant.step);
     b.step("quickquant-test", "Run QuickQuant headless tests").dependOn(&run_quant.step);
@@ -2066,10 +2002,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "fsopen", .module = fsopen_mod }},
     });
-    const fsopen_tests = b.addTest(.{
-        .name = "fsopen-test",
-        .root_module = fsopen_test_mod,
-    });
+    const fsopen_tests = addQsTest(b, "fsopen-test", fsopen_test_mod, filters);
     const run_fsopen = b.addRunArtifact(fsopen_tests);
     const fsopen_test_step = b.step("fsopen-test", "Run fsopen leaf filesystem owner unit tests");
     fsopen_test_step.dependOn(&run_fsopen.step);
@@ -2082,10 +2015,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "qsenv", .module = qsenv_mod }},
     });
-    const qsenv_tests = b.addTest(.{
-        .name = "qsenv-test",
-        .root_module = qsenv_test_mod,
-    });
+    const qsenv_tests = addQsTest(b, "qsenv-test", qsenv_test_mod, filters);
     const run_qsenv = b.addRunArtifact(qsenv_tests);
     run_qsenv.has_side_effects = true;
     const qsenv_test_step = b.step("qsenv-test", "Run qsenv leaf environment owner unit tests");
@@ -2099,10 +2029,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quickterm", .module = b.modules.get("quickterm").? }},
     });
-    const quickterm_tests = b.addTest(.{
-        .name = "quickterm-test",
-        .root_module = quickterm_test_mod,
-    });
+    const quickterm_tests = addQsTest(b, "quickterm-test", quickterm_test_mod, filters);
     const quickterm_test_step = b.step("quickterm-test", "Run quickterm shared terminal UI unit tests");
     quickterm_test_step.dependOn(&b.addRunArtifact(quickterm_tests).step);
     test_step.dependOn(quickterm_test_step);
@@ -2140,20 +2067,14 @@ pub fn build(b: *std.Build) void {
     check_env_names_cmd.has_side_effects = true;
     qsenv_test_step.dependOn(&check_env_names_cmd.step);
 
-    const qsyaml_unit_tests = b.addTest(.{
-        .name = "qsyaml-unit-test",
-        .root_module = qsyaml_mod,
-    });
+    const qsyaml_unit_tests = addQsTest(b, "qsyaml-unit-test", qsyaml_mod, filters);
     const qsyaml_test_mod = b.createModule(.{
         .root_source_file = b.path("packages/qsyaml/src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "qsyaml", .module = qsyaml_mod }},
     });
-    const qsyaml_suite_tests = b.addTest(.{
-        .name = "qsyaml-test",
-        .root_module = qsyaml_test_mod,
-    });
+    const qsyaml_suite_tests = addQsTest(b, "qsyaml-test", qsyaml_test_mod, filters);
     const qsyaml_doc_parity_mod = b.createModule(.{
         .root_source_file = b.path("packages/qsyaml/src/doc_parity_test.zig"),
         .target = target,
@@ -2164,10 +2085,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
         },
     });
-    const qsyaml_doc_parity_tests = b.addTest(.{
-        .name = "qsyaml-doc-parity-test",
-        .root_module = qsyaml_doc_parity_mod,
-    });
+    const qsyaml_doc_parity_tests = addQsTest(b, "qsyaml-doc-parity-test", qsyaml_doc_parity_mod, filters);
     const qsyaml_json_cli_mod = b.createModule(.{
         .root_source_file = b.path("packages/qsyaml/src/json_cli.zig"),
         .target = target,
@@ -2180,10 +2098,7 @@ pub fn build(b: *std.Build) void {
     });
     const install_qsyaml_json_cli = b.addInstallArtifact(qsyaml_json_cli_exe, .{});
     b.step("qsyaml-to-json", "Build and install qsyaml-to-json strict-YAML-to-JSON CLI").dependOn(&install_qsyaml_json_cli.step);
-    const qsyaml_json_cli_tests = b.addTest(.{
-        .name = "qsyaml-to-json-test",
-        .root_module = qsyaml_json_cli_mod,
-    });
+    const qsyaml_json_cli_tests = addQsTest(b, "qsyaml-to-json-test", qsyaml_json_cli_mod, filters);
     const run_qsyaml_unit = b.addRunArtifact(qsyaml_unit_tests);
     const run_qsyaml_suite = b.addRunArtifact(qsyaml_suite_tests);
     const run_qsyaml_doc_parity = b.addRunArtifact(qsyaml_doc_parity_tests);
@@ -2221,19 +2136,13 @@ pub fn build(b: *std.Build) void {
     const qpk_test_step = b.step("quickpack-test", "Run Quickpack headless tests");
     const qpk_lookup_test_step = b.step("quickpack-lookup-test", "Run isolated quickpack_lookup read-only unit tests");
     if (qpk_dep_opt) |qpk_dep| {
-        const qpk_lookup_tests = b.addTest(.{
-            .name = "quickpack-lookup-test",
-            .root_module = qpk_dep.module("quickpack_lookup"),
-        });
+        const qpk_lookup_tests = addQsTest(b, "quickpack-lookup-test", qpk_dep.module("quickpack_lookup"), filters);
         const run_qpk_lookup = b.addRunArtifact(qpk_lookup_tests);
         qpk_lookup_test_step.dependOn(&run_qpk_lookup.step);
         qpk_test_step.dependOn(&run_qpk_lookup.step);
         test_step.dependOn(&run_qpk_lookup.step);
 
-        const qpk_tests = b.addTest(.{
-            .name = "quickpack-test",
-            .root_module = qpk_dep.module("quickpack_tests"),
-        });
+        const qpk_tests = addQsTest(b, "quickpack-test", qpk_dep.module("quickpack_tests"), filters);
         const run_qpk = b.addRunArtifact(qpk_tests);
         // quickpack-test reads repo manifests, recipes, and fixtures at run time without declaring
         // them as build inputs, so it must never return a cached pass after a data-only edit.
@@ -2252,16 +2161,10 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quickstream", .module = qst_test_pkg_mod }},
     });
-    const qst_tests = b.addTest(.{
-        .name = "quickstream-test",
-        .root_module = qst_test_mod,
-    });
+    const qst_tests = addQsTest(b, "quickstream-test", qst_test_mod, filters);
     test_step.dependOn(&b.addRunArtifact(qst_tests).step);
 
-    const qe_unit_tests = b.addTest(.{
-        .name = "quickengine-unit-test",
-        .root_module = qe_mod,
-    });
+    const qe_unit_tests = addQsTest(b, "quickengine-unit-test", qe_mod, filters);
     const qe_build_opts = b.addOptions();
     qe_build_opts.addOptionPath("quickengine_header", b.path("packages/quickengine/include/quickengine.h"));
     const qe_test_mod = b.createModule(.{
@@ -2274,19 +2177,13 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = qe_build_opts.createModule() },
         },
     });
-    const qe_tests = b.addTest(.{
-        .name = "quickengine-test",
-        .root_module = qe_test_mod,
-    });
+    const qe_tests = addQsTest(b, "quickengine-test", qe_test_mod, filters);
     const qe_test_step = b.step("quickengine-test", "Run headless CPU unit and end-to-end contract tests for quickengine");
     qe_test_step.dependOn(&b.addRunArtifact(qe_unit_tests).step);
     qe_test_step.dependOn(&b.addRunArtifact(qe_tests).step);
     test_step.dependOn(qe_test_step);
 
-    const cabi_error_unit_tests = b.addTest(.{
-        .name = "cabi-error-unit-test",
-        .root_module = cabi_error_mod,
-    });
+    const cabi_error_unit_tests = addQsTest(b, "cabi-error-unit-test", cabi_error_mod, filters);
     const qe_tsan_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickengine/src/root.zig"),
         .target = target,
@@ -2305,10 +2202,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = qe_build_opts.createModule() },
         },
     });
-    const qe_tsan_tests = b.addTest(.{
-        .name = "quickengine-registry-tsan-test",
-        .root_module = qe_tsan_test_mod,
-    });
+    const qe_tsan_tests = addQsTest(b, "quickengine-registry-tsan-test", qe_tsan_test_mod, filters);
     const qe_tsan_step = b.step("quickengine-tsan-test", "Run quickengine ModelRegistry lifecycle tests under ThreadSanitizer");
     qe_tsan_step.dependOn(&b.addRunArtifact(qe_tsan_tests).step);
 
@@ -2334,10 +2228,7 @@ pub fn build(b: *std.Build) void {
         const qpl_mod = qpk_lookup_mod_opt.?;
         const quicktok_mod = quicktok_mod_opt.?;
         const quicktok_tsan_mod = quicktok_tsan_mod_opt.?;
-        const qs_serve_unit_tests = b.addTest(.{
-            .name = "quickserve-unit-test",
-            .root_module = quickserve_mod,
-        });
+        const qs_serve_unit_tests = addQsTest(b, "quickserve-unit-test", quickserve_mod, filters);
         const qs_serve_test_mod = b.createModule(.{
             .root_source_file = b.path("packages/quickserve/src/tests.zig"),
             .target = target,
@@ -2353,10 +2244,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quickterm", .module = quickterm_mod },
             },
         });
-        const qs_serve_tests = b.addTest(.{
-            .name = "quickserve-test",
-            .root_module = qs_serve_test_mod,
-        });
+        const qs_serve_tests = addQsTest(b, "quickserve-test", qs_serve_test_mod, filters);
         qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_unit_tests).step);
         qs_serve_test_step.dependOn(&b.addRunArtifact(qs_serve_tests).step);
         if (qsrv_exe_opt) |qsrv_exe| {
@@ -2413,10 +2301,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quickterm", .module = quickterm_mod },
             },
         });
-        const qs_serve_tsan_tests = b.addTest(.{
-            .name = "quickserve-tsan-test",
-            .root_module = qs_serve_tsan_test_mod,
-        });
+        const qs_serve_tsan_tests = addQsTest(b, "quickserve-tsan-test", qs_serve_tsan_test_mod, filters);
         qs_serve_tsan_step.dependOn(&b.addRunArtifact(qs_serve_tsan_tests).step);
     } else if (quicktok_mod_opt == null) {
         const fail = b.addFail(MISSING_QUICKTOK_ADAPTER_MSG);
@@ -2444,10 +2329,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quicktok", .module = quicktok_mod },
             },
         });
-        const quicktok_tests = b.addTest(.{
-            .name = "quicktok-test",
-            .root_module = quicktok_test_mod,
-        });
+        const quicktok_tests = addQsTest(b, "quicktok-test", quicktok_test_mod, filters);
         quicktok_test_step.dependOn(&b.addRunArtifact(quicktok_tests).step);
         test_step.dependOn(quicktok_test_step);
 
@@ -2461,10 +2343,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quicktok", .module = quicktok_tsan_mod },
             },
         });
-        const quicktok_tsan_tests = b.addTest(.{
-            .name = "quicktok-tsan-test",
-            .root_module = quicktok_tsan_test_mod,
-        });
+        const quicktok_tsan_tests = addQsTest(b, "quicktok-tsan-test", quicktok_tsan_test_mod, filters);
         const run_quicktok_tsan = b.addRunArtifact(quicktok_tsan_tests);
         run_quicktok_tsan.has_side_effects = true;
         quicktok_tsan_step.dependOn(&run_quicktok_tsan.step);
@@ -2496,10 +2375,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "quicktok", .module = quicktok_mod },
                 },
             });
-            const qs_serve_qt_tests = b.addTest(.{
-                .name = "quickserve-quicktok-test",
-                .root_module = qs_serve_qt_test_mod,
-            });
+            const qs_serve_qt_tests = addQsTest(b, "quickserve-quicktok-test", qs_serve_qt_test_mod, filters);
             const run_qs_serve_qt = b.addRunArtifact(qs_serve_qt_tests);
             run_qs_serve_qt.has_side_effects = true;
             quickserve_quicktok_step.dependOn(&run_qs_serve_qt.step);
@@ -2518,10 +2394,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "quicktok", .module = quicktok_tsan_mod },
                 },
             });
-            const qs_serve_qt_tsan_tests = b.addTest(.{
-                .name = "quickserve-quicktok-tsan-test",
-                .root_module = qs_serve_qt_tsan_mod,
-            });
+            const qs_serve_qt_tsan_tests = addQsTest(b, "quickserve-quicktok-tsan-test", qs_serve_qt_tsan_mod, filters);
             const run_qs_serve_qt_tsan = b.addRunArtifact(qs_serve_qt_tsan_tests);
             run_qs_serve_qt_tsan.has_side_effects = true;
             quickserve_quicktok_tsan_step.dependOn(&run_qs_serve_qt_tsan.step);
@@ -2541,10 +2414,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "quicktok_golden_opts", .module = quicktok_golden_opts.createModule() },
                 },
             });
-            const quicktok_golden_tests = b.addTest(.{
-                .name = "quicktok-golden-test",
-                .root_module = quicktok_golden_test_mod,
-            });
+            const quicktok_golden_tests = addQsTest(b, "quicktok-golden-test", quicktok_golden_test_mod, filters);
             const run_quicktok_golden = b.addRunArtifact(quicktok_golden_tests);
             run_quicktok_golden.has_side_effects = true;
             quicktok_golden_step.dependOn(&run_quicktok_golden.step);
@@ -2565,26 +2435,11 @@ pub fn build(b: *std.Build) void {
     const qdev_test_step = b.step("quickdevice-test", "Run headless CPU unit tests for quickdevice");
     qdev_test_step.dependOn(&b.addRunArtifact(cabi_error_unit_tests).step);
     {
-        const devmatch_unit_tests = b.addTest(.{
-            .name = "devmatch-unit-test",
-            .root_module = devmatch_mod,
-        });
-        const qd_observe_unit_tests = b.addTest(.{
-            .name = "qd-observe-unit-test",
-            .root_module = core.qd_observe,
-        });
-        const capability_unit_tests = b.addTest(.{
-            .name = "capability-unit-test",
-            .root_module = core.capability,
-        });
-        const qdev_unit_tests = b.addTest(.{
-            .name = "quickdevice-unit-test",
-            .root_module = qdev_mod,
-        });
-        const qdev_tests = b.addTest(.{
-            .name = "quickdevice-test",
-            .root_module = qdev_dep.module("quickdevice_tests"),
-        });
+        const devmatch_unit_tests = addQsTest(b, "devmatch-unit-test", devmatch_mod, filters);
+        const qd_observe_unit_tests = addQsTest(b, "qd-observe-unit-test", core.qd_observe, filters);
+        const capability_unit_tests = addQsTest(b, "capability-unit-test", core.capability, filters);
+        const qdev_unit_tests = addQsTest(b, "quickdevice-unit-test", qdev_mod, filters);
+        const qdev_tests = addQsTest(b, "quickdevice-test", qdev_dep.module("quickdevice_tests"), filters);
         qdev_test_step.dependOn(&b.addRunArtifact(devmatch_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(qd_observe_unit_tests).step);
         qdev_test_step.dependOn(&b.addRunArtifact(capability_unit_tests).step);
@@ -2600,10 +2455,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quickformats", .module = qf_mod }},
     });
-    const qf_containers_tests = b.addTest(.{
-        .name = "quickformats-containers-test",
-        .root_module = qf_containers_test_mod,
-    });
+    const qf_containers_tests = addQsTest(b, "quickformats-containers-test", qf_containers_test_mod, filters);
     const qf_containers_test_step = b.step("quickformats-containers-test", "Run headless container and config parser tests for quickformats");
     qf_containers_test_step.dependOn(&b.addRunArtifact(qf_containers_tests).step);
     test_step.dependOn(qf_containers_test_step);
@@ -2658,17 +2510,9 @@ pub fn build(b: *std.Build) void {
     kg_cli_test_opts.addOptionPath("validate_cli_path", kg_val_exe.getEmittedBin());
     kg_common_mod.addOptions("kg_cli_test_opts", kg_cli_test_opts);
 
-    const kg_common_tests = b.addTest(.{
-        .name = "quickgroup-common-test",
-        .filters = filters,
-        .root_module = kg_common_mod,
-    });
+    const kg_common_tests = addQsTest(b, "quickgroup-common-test", kg_common_mod, filters);
     const run_kg_common = b.addRunArtifact(kg_common_tests);
-    const metal_verify_tests = b.addTest(.{
-        .name = "metal-verify-record-test",
-        .filters = filters,
-        .root_module = core.metal_verify_record,
-    });
+    const metal_verify_tests = addQsTest(b, "metal-verify-record-test", core.metal_verify_record, filters);
     const run_metal_verify = b.addRunArtifact(metal_verify_tests);
 
     const w64_precise_mod = b.createModule(.{
@@ -2727,11 +2571,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickformats", .module = qf_mod },
         },
     });
-    const kg_fusion_tests = b.addTest(.{
-        .name = "quickgroup-fusion-test",
-        .filters = filters,
-        .root_module = kg_fusion_test_pkg_mod,
-    });
+    const kg_fusion_tests = addQsTest(b, "quickgroup-fusion-test", kg_fusion_test_pkg_mod, filters);
     const run_kg_fusion = b.addRunArtifact(kg_fusion_tests);
 
     const kg_common_host_mod = b.createModule(.{
@@ -2746,11 +2586,7 @@ pub fn build(b: *std.Build) void {
     });
     kg_common_host_mod.addAnonymousImport("qs_smoke_sm86.ptx", .{ .root_source_file = kg_ptx_out });
 
-    const run_kg_fusion_gen_unit = b.addRunArtifact(b.addTest(.{
-        .name = "qs-fusion-gen-unit-test",
-        .filters = filters,
-        .root_module = kg_fusion_gen_mod,
-    }));
+    const run_kg_fusion_gen_unit = b.addRunArtifact(addQsTest(b, "qs-fusion-gen-unit-test", kg_fusion_gen_mod, filters));
     const install_kg_fusion_gen = b.addInstallArtifact(kg_fusion_gen, .{});
     const kg_fusion_gen_step = b.step("qs-fusion-gen", "Build the quickgroup-fusion C++14 host/device generator");
     kg_fusion_gen_step.dependOn(&install_kg_fusion_gen.step);
@@ -2804,11 +2640,7 @@ pub fn build(b: *std.Build) void {
             }
             run_kg_check.addArg(csv);
         }
-        const kg_check_tests = b.addTest(.{
-            .name = "kernel-groups-check-unit-test",
-            .filters = filters,
-            .root_module = kg_check_mod,
-        });
+        const kg_check_tests = addQsTest(b, "kernel-groups-check-unit-test", kg_check_mod, filters);
         const run_kg_check_tests = b.addRunArtifact(kg_check_tests);
 
         const kg_check_step = b.step(
@@ -2863,11 +2695,7 @@ pub fn build(b: *std.Build) void {
         .name = "qs-fusion-zero-overhead",
         .root_module = kg_fusion_zo_mod,
     });
-    const run_kg_fusion_zo_unit = b.addRunArtifact(b.addTest(.{
-        .name = "qs-fusion-zero-overhead-unit-test",
-        .filters = filters,
-        .root_module = kg_fusion_zo_mod,
-    }));
+    const run_kg_fusion_zo_unit = b.addRunArtifact(addQsTest(b, "qs-fusion-zero-overhead-unit-test", kg_fusion_zo_mod, filters));
     const run_kg_fusion_zo = b.addRunArtifact(kg_fusion_zo_exe);
     // Never serve zero-overhead check from cache across CI env or pinned-toolchain changes.
     run_kg_fusion_zo.has_side_effects = true;
@@ -3052,11 +2880,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_llm", .module = kg_llm_mod },
         },
     });
-    const kg_llm_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quickgroup-llm-test",
-        .root_module = kg_llm_test_mod,
-    });
+    const kg_llm_tests = addQsTest(b, "quickgroup-llm-test", kg_llm_test_mod, filters);
     const run_kg_llm = b.addRunArtifact(kg_llm_tests);
     const kg_llm_step = b.step("quickgroup-llm-test", "Run quickgroup-llm portable .qk.hpp ABI and CPU reference tests");
     kg_llm_step.dependOn(&run_kg_llm.step);
@@ -3072,11 +2896,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_ops", .module = kg_ops_mod },
         },
     });
-    const kg_ops_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quickgroup-ops-test",
-        .root_module = kg_ops_test_mod,
-    });
+    const kg_ops_tests = addQsTest(b, "quickgroup-ops-test", kg_ops_test_mod, filters);
     const run_kg_ops = b.addRunArtifact(kg_ops_tests);
     const kg_ops_step = b.step("quickgroup-ops-test", "Run quickgroup-ops single-owner manifest and entry conformance tests");
     kg_ops_step.dependOn(&run_kg_ops.step);
@@ -3090,11 +2910,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_elem", .module = kg_elem_mod },
         },
     });
-    const kg_elem_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quickgroup-elem-test",
-        .root_module = kg_elem_test_mod,
-    });
+    const kg_elem_tests = addQsTest(b, "quickgroup-elem-test", kg_elem_test_mod, filters);
     const run_kg_elem = b.addRunArtifact(kg_elem_tests);
     const kg_elem_step = b.step("quickgroup-elem-test", "Run quickgroup-elem single-owner manifest and entry conformance tests");
     kg_elem_step.dependOn(&run_kg_elem.step);
@@ -3110,11 +2926,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_nax", .module = kg_nax_mod },
         },
     });
-    const kg_nax_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quickgroup-nax-test",
-        .root_module = kg_nax_test_mod,
-    });
+    const kg_nax_tests = addQsTest(b, "quickgroup-nax-test", kg_nax_test_mod, filters);
     const run_kg_nax = b.addRunArtifact(kg_nax_tests);
     const kg_nax_step = b.step("quickgroup-nax-test", "Run quickgroup-nax single-owner manifest and entry conformance tests");
     kg_nax_step.dependOn(&run_kg_nax.step);
@@ -3130,11 +2942,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickformats", .module = qf_mod },
         },
     });
-    const kg_formats_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quickgroup-formats-test",
-        .root_module = kg_formats_mod,
-    });
+    const kg_formats_tests = addQsTest(b, "quickgroup-formats-test", kg_formats_mod, filters);
     const run_kg_formats = b.addRunArtifact(kg_formats_tests);
     const kg_formats_step = b.step("quickgroup-formats-test", "Run quickgroup-formats portable .qk.hpp ABI and support-matrix tests");
     kg_formats_step.dependOn(&run_kg_formats.step);
@@ -3150,11 +2958,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_common", .module = kg_common_mod },
         },
     });
-    const kg_rdna_sampling_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quickgroup-rdna-sampling-test",
-        .root_module = kg_rdna_sampling_mod,
-    });
+    const kg_rdna_sampling_tests = addQsTest(b, "quickgroup-rdna-sampling-test", kg_rdna_sampling_mod, filters);
     const run_kg_rdna_sampling = b.addRunArtifact(kg_rdna_sampling_tests);
     const kg_rdna_sampling_step = b.step("quickgroup-rdna-sampling-test", "Run quickgroup-rdna-sampling provenance, ABI, and CPU reference tests");
     kg_rdna_sampling_step.dependOn(&run_kg_rdna_sampling.step);
@@ -3164,11 +2968,7 @@ pub fn build(b: *std.Build) void {
     const qs_aot_exe_shared = core.qs_aot_exe.?;
     const qs_aot_install = b.addInstallArtifact(qs_aot_exe_shared, .{});
     b.step("qs-aot-build", "Build the host AOT Metal precompiler CLI (qs-aot)").dependOn(&qs_aot_install.step);
-    const run_qs_aot_unit = b.addRunArtifact(b.addTest(.{
-        .name = "qs-aot-unit-test",
-        .filters = filters,
-        .root_module = qs_aot_exe_shared.root_module,
-    }));
+    const run_qs_aot_unit = b.addRunArtifact(addQsTest(b, "qs-aot-unit-test", qs_aot_exe_shared.root_module, filters));
     test_step.dependOn(&run_qs_aot_unit.step);
 
     // Direct 3-step Metal AOT precompiler step (identity -> probes -> metallibs), exercised by scripts/test-toolchain-identity.sh.
@@ -3211,11 +3011,7 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Module{ kg_nax_int8_mod, kg_nax_int8_test_mod }) |m| {
         addKernelGroupUnitImports(b, "nax_int8", m);
     }
-    const kg_nax_int8_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quickgroup-nax-int8-test",
-        .root_module = kg_nax_int8_test_mod,
-    });
+    const kg_nax_int8_tests = addQsTest(b, "quickgroup-nax-int8-test", kg_nax_int8_test_mod, filters);
     const run_kg_nax_int8 = b.addRunArtifact(kg_nax_int8_tests);
     const kg_nax_int8_step = b.step("quickgroup-nax-int8-test", "Run quickgroup-nax-int8 composable NAX INT8 contract and header tests");
     kg_nax_int8_step.dependOn(&run_kg_nax_int8.step);
@@ -3249,11 +3045,7 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Module{ kg_nax_bf16_mod, kg_nax_bf16_test_mod }) |m| {
         addKernelGroupUnitImports(b, "nax_bf16", m);
     }
-    const kg_nax_bf16_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quickgroup-nax-bf16-test",
-        .root_module = kg_nax_bf16_test_mod,
-    });
+    const kg_nax_bf16_tests = addQsTest(b, "quickgroup-nax-bf16-test", kg_nax_bf16_test_mod, filters);
     const run_kg_nax_bf16 = b.addRunArtifact(kg_nax_bf16_tests);
     const kg_nax_bf16_step = b.step("quickgroup-nax-bf16-test", "Run quickgroup-nax-bf16 composable NAX BF16 MatmulCore contract and ABI tests");
     kg_nax_bf16_step.dependOn(&run_kg_nax_bf16.step);
@@ -3278,19 +3070,16 @@ pub fn build(b: *std.Build) void {
     kg_attn_mod.addAnonymousImport("NOTICE", .{
         .root_source_file = b.path("packages/groups/attn/NOTICE"),
     });
-    const kg_attn_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quickgroup-attn-test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("packages/groups/attn/test/conformance_tests.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quickgroup_attn", .module = kg_attn_mod },
-                .{ .name = "quickgroup_common", .module = kg_common_mod },
-            },
-        }),
+    const kg_attn_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/attn/test/conformance_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_attn", .module = kg_attn_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+        },
     });
+    const kg_attn_tests = addQsTest(b, "quickgroup-attn-test", kg_attn_test_mod, filters);
     const run_kg_attn = b.addRunArtifact(kg_attn_tests);
     const kg_attn_step = b.step("quickgroup-attn-test", "Run quickgroup-attn headless conformance, MSL SRAM/buffer audit, and validation tests");
     kg_attn_step.dependOn(&run_kg_attn.step);
@@ -3307,11 +3096,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "op_contract", .module = op_contract_mod },
         },
     });
-    const qs_test_operands_tests = b.addTest(.{
-        .filters = filters,
-        .name = "test-operands-test",
-        .root_module = qs_test_operands_mod,
-    });
+    const qs_test_operands_tests = addQsTest(b, "test-operands-test", qs_test_operands_mod, filters);
     const run_qs_test_operands = b.addRunArtifact(qs_test_operands_tests);
     const qs_test_operands_step = b.step("test-operands-test", "Run qs_test_operands headless CPU self-tests (PD1/PD2/PD3)");
     qs_test_operands_step.dependOn(&run_qs_test_operands.step);
@@ -3361,11 +3146,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fc_probe_metallib", .module = fc_probe_metallib_mod },
         },
     });
-    const gpu_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quicksilver-gpu-test",
-        .root_module = gpu_test_mod,
-    });
+    const gpu_tests = addQsTest(b, "quicksilver-gpu-test", gpu_test_mod, filters);
     const gpu_build_step = b.step("gpu-test-build", "Build the Apple Silicon Metal GPU test binary");
     const install_gpu = b.addInstallArtifact(gpu_tests, .{});
     gpu_build_step.dependOn(&install_gpu.step);
@@ -3424,11 +3205,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     qwen4_parity_mod.addOptions("qwen4_build_opts", qwen4_build_opts);
-    const qwen4_parity_tests = b.addTest(.{
-        .filters = filters,
-        .name = "qwen4-fus-parity",
-        .root_module = qwen4_parity_mod,
-    });
+    const qwen4_parity_tests = addQsTest(b, "qwen4-fus-parity", qwen4_parity_mod, filters);
     const run_qwen4_parity = b.addRunArtifact(qwen4_parity_tests);
     run_qwen4_parity.has_side_effects = true;
     const qwen4_parity_step = b.step("qwen4-fus-parity", "Run Qwen4 26-row bit-exact parity + PROVENANCE SHA-256 suite on Metal GPU (no timing)");
@@ -3436,11 +3213,7 @@ pub fn build(b: *std.Build) void {
     b.step("qwen4-fus-parity-build", "Build the qwen4-fus-parity Metal GPU test binary").dependOn(&b.addInstallArtifact(qwen4_parity_tests, .{}).step);
 
     // Headless PROVENANCE.tsv SHA-256 + qwen4 harness unit tests run on every `zig build test` (zero GPU work).
-    const qwen4_prov_tests = b.addTest(.{
-        .filters = &.{ "PROVENANCE.tsv", "qwen4_fus_unit:" },
-        .name = "qwen4-fus-provenance",
-        .root_module = qwen4_parity_mod,
-    });
+    const qwen4_prov_tests = addQsTest(b, "qwen4-fus-provenance", qwen4_parity_mod, &.{ "PROVENANCE.tsv", "qwen4_fus_unit:" });
     const run_qwen4_prov = b.addRunArtifact(qwen4_prov_tests);
     test_step.dependOn(&run_qwen4_prov.step);
 
@@ -3507,11 +3280,7 @@ pub fn build(b: *std.Build) void {
                 }
                 qwen4_bench_mod.linkSystemLibrary("objc", .{});
             }
-            const qwen4_bench_tests = b.addTest(.{
-                .filters = filters,
-                .name = "qwen4-fus-bench",
-                .root_module = qwen4_bench_mod,
-            });
+            const qwen4_bench_tests = addQsTest(b, "qwen4-fus-bench", qwen4_bench_mod, filters);
             const run_qwen4_bench = b.addRunArtifact(qwen4_bench_tests);
             run_qwen4_bench.has_side_effects = true;
             qwen4_bench_step.dependOn(&run_qwen4_bench.step);
@@ -3555,11 +3324,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
     });
-    const cuda_driver_tests = b.addTest(.{
-        .filters = filters,
-        .name = "quicksilver-cuda-driver-test",
-        .root_module = cuda_driver_test_mod,
-    });
+    const cuda_driver_tests = addQsTest(b, "quicksilver-cuda-driver-test", cuda_driver_test_mod, filters);
     const cuda_build_step = b.step("cuda-driver-test-build", "Build the opt-in CUDA driver test binary");
     cuda_build_step.dependOn(&b.addInstallArtifact(cuda_driver_tests, .{}).step);
     const cuda_step = b.step("cuda-driver-test", "Run live CUDA driver verification tests");
@@ -3624,11 +3389,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = opts.createModule() },
         },
     });
-    const c_abi_tests = b.addTest(.{
-        .name = "quicksilver-c-abi-test",
-        .filters = filters,
-        .root_module = c_abi_test_mod,
-    });
+    const c_abi_tests = addQsTest(b, "quicksilver-c-abi-test", c_abi_test_mod, filters);
     test_step.dependOn(&b.addRunArtifact(c_abi_tests).step);
 
     // Per-export C-ABI last-error tests + build-time artifact symbol audit for `libquicksilver`.
@@ -3680,11 +3441,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "c_abi", .module = ext_cabi_test_cabi_mod },
         },
     });
-    const ext_cabi_tests = b.addTest(.{
-        .name = "ext-cabi-test",
-        .filters = filters,
-        .root_module = ext_cabi_tests_mod,
-    });
+    const ext_cabi_tests = addQsTest(b, "ext-cabi-test", ext_cabi_tests_mod, filters);
     test_step.dependOn(&b.addRunArtifact(ext_cabi_tests).step);
 
     const ext_audit_lib_path = if (!export_mlx_abi)
@@ -3717,10 +3474,7 @@ pub fn build(b: *std.Build) void {
         .name = "ext-cabi-audit",
         .root_module = ext_cabi_audit_tool_mod,
     });
-    const ext_cabi_audit_unit_tests = b.addTest(.{
-        .name = "ext-cabi-audit-test",
-        .root_module = ext_cabi_audit_tool_mod,
-    });
+    const ext_cabi_audit_unit_tests = addQsTest(b, "ext-cabi-audit-test", ext_cabi_audit_tool_mod, filters);
     const run_ext_cabi_audit_unit_tests = b.addRunArtifact(ext_cabi_audit_unit_tests);
     test_step.dependOn(&run_ext_cabi_audit_unit_tests.step);
     const run_ext_cabi_audit = b.addRunArtifact(ext_cabi_audit_exe);
@@ -4269,11 +4023,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .imports = &.{.{ .name = "quicksilver", .module = qs_test_mod }},
             });
-            const lexe = b.addTest(.{
-                .name = lc.name,
-                .filters = &.{lc.filter},
-                .root_module = lmod,
-            });
+            const lexe = addQsTest(b, lc.name, lmod, &.{lc.filter});
             const lrun = b.addSystemCommand(&.{
                 "/usr/bin/env",
                 "-u",
@@ -4307,10 +4057,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
     });
-    const metal_plugin_e2e_tests = b.addTest(.{
-        .name = "metal-plugin-e2e-test",
-        .root_module = metal_plugin_e2e_mod,
-    });
+    const metal_plugin_e2e_tests = addQsTest(b, "metal-plugin-e2e-test", metal_plugin_e2e_mod, filters);
     const run_metal_plugin_e2e = b.addSystemCommand(&.{"/usr/bin/env"});
     run_metal_plugin_e2e.setName("run test metal-plugin-e2e-test");
     run_metal_plugin_e2e.has_side_effects = true;
