@@ -172,13 +172,13 @@ const CountingMock = struct {
     }
     fn encEnd(_: *anyopaque) void {}
     fn cmdCommitAsync(_: *anyopaque) Error!void {}
-    fn cmdWait(_: *anyopaque) Error!hal.Timing {
+    fn cmdWait(_: *anyopaque, _: u64) Error!hal.Timing {
         return .{};
     }
     fn cmdAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
         return Error.UnsupportedOperation;
     }
-    fn cmdCommitAndWait(_: *anyopaque) Error!hal.Timing {
+    fn cmdCommitAndWait(_: *anyopaque, _: u64) Error!hal.Timing {
         return .{};
     }
     fn cmdRelease(_: *anyopaque) void {}

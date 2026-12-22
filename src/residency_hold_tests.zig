@@ -293,7 +293,7 @@ const FakeBackend = struct {
             _ = std.c.pthread_mutex_unlock(&w_mu);
         }
     }
-    fn cmdWait(raw: *anyopaque) Error!hal.Timing {
+    fn cmdWait(raw: *anyopaque, _: u64) Error!hal.Timing {
         const cb: *FakeCb = @ptrCast(@alignCast(raw));
         if (g_worker_active.load(.acquire)) {
             _ = std.c.pthread_mutex_lock(&w_mu);
@@ -312,9 +312,9 @@ const FakeBackend = struct {
         }
         return .{ .start_s = 1.0, .end_s = 1.00125 };
     }
-    fn cmdCommitAndWait(raw: *anyopaque) Error!hal.Timing {
+    fn cmdCommitAndWait(raw: *anyopaque, spin_ns: u64) Error!hal.Timing {
         try cmdCommitAsync(raw);
-        return cmdWait(raw);
+        return cmdWait(raw, spin_ns);
     }
     fn cmdRelease(raw: *anyopaque) void {
         const cb: *FakeCb = @ptrCast(@alignCast(raw));
@@ -2103,7 +2103,7 @@ test "residency #528: stream 0 flushing past MAX_INFLIGHT_CBS in flight drains w
             _ = std.c.pthread_cond_signal(&cv);
             _ = std.c.pthread_mutex_unlock(&mu);
         }
-        fn cmdWait(_: *anyopaque) Error!hal.Timing {
+        fn cmdWait(_: *anyopaque, _: u64) Error!hal.Timing {
             return .{};
         }
         fn cmdRelease(_: *anyopaque) void {}
