@@ -342,43 +342,47 @@ if write_mode == 'true':
     evidence_path.parent.mkdir(parents=True, exist_ok=True)
     evidence_path.write_text(rendered, encoding='utf-8')
     print(f'Wrote Q4 adapter evidence to {evidence_path}')
-    sys.exit(0)
+else:
+    if not evidence_path.is_file():
+        raise SystemExit(
+            f'Missing Q4 adapter evidence file: {evidence_path}\n'
+            'Regenerate with: scripts/ci/run-test scripts/test-adapters.sh --write-evidence'
+        )
 
-if not evidence_path.is_file():
-    raise SystemExit(
-        f'Missing Q4 adapter evidence file: {evidence_path}\n'
-        'Regenerate with: scripts/ci/run-test scripts/test-adapters.sh --write-evidence'
-    )
+    def assert_matches(expected_obj, actual_obj, label):
+        if expected_obj == actual_obj:
+            return
+        exp_text = json.dumps(expected_obj, indent=2, sort_keys=True).splitlines(keepends=True)
+        act_text = json.dumps(actual_obj, indent=2, sort_keys=True).splitlines(keepends=True)
+        diff = ''.join(difflib.unified_diff(exp_text, act_text, fromfile=label, tofile='actual'))
+        raise SystemExit(
+            f'Q4 adapter evidence drift detected against {label}:\n{diff}\n'
+            'If this change is intentional, regenerate with: scripts/ci/run-test scripts/test-adapters.sh --write-evidence'
+        )
 
-def assert_matches(expected_obj, actual_obj, label):
-    if expected_obj == actual_obj:
-        return
-    exp_text = json.dumps(expected_obj, indent=2, sort_keys=True).splitlines(keepends=True)
-    act_text = json.dumps(actual_obj, indent=2, sort_keys=True).splitlines(keepends=True)
-    diff = ''.join(difflib.unified_diff(exp_text, act_text, fromfile=label, tofile='actual'))
-    raise SystemExit(
-        f'Q4 adapter evidence drift detected against {label}:\n{diff}\n'
-        'If this change is intentional, regenerate with: scripts/ci/run-test scripts/test-adapters.sh --write-evidence'
-    )
+    expected = json.loads(evidence_path.read_text(encoding='utf-8'))
+    assert_matches(expected, actual, str(evidence_path))
 
-expected = json.loads(evidence_path.read_text(encoding='utf-8'))
-assert_matches(expected, actual, str(evidence_path))
-
-# Negative self-check: confirm drift in inventory, notices, or lock patches fails validation.
-for mut_name, mutator in [
-    ('inventory_sha256', lambda d: d['fixtures']['mirrored_checkout_metal'].__setitem__('inventory_sha256', '0' * 64)),
-    ('notices_sha256', lambda d: d['fixtures']['synthetic_metal'].__setitem__('notices_sha256', '0' * 64)),
-    ('patch_sha256', lambda d: d['fixtures']['synthetic_metal']['lock']['patches'][0].__setitem__('sha256', '0' * 64)),
-]:
-    drifted = copy.deepcopy(expected)
-    mutator(drifted)
-    try:
-        assert_matches(drifted, actual, f'drifted-{mut_name}')
-    except SystemExit:
-        pass
-    else:
-        raise SystemExit(f'Drift check unexpectedly accepted mutated {mut_name}')
+    # Negative self-check: confirm drift in inventory, notices, or lock patches fails validation.
+    for mut_name, mutator in [
+        ('inventory_sha256', lambda d: d['fixtures']['mirrored_checkout_metal'].__setitem__('inventory_sha256', '0' * 64)),
+        ('notices_sha256', lambda d: d['fixtures']['synthetic_metal'].__setitem__('notices_sha256', '0' * 64)),
+        ('patch_sha256', lambda d: d['fixtures']['synthetic_metal']['lock']['patches'][0].__setitem__('sha256', '0' * 64)),
+    ]:
+        drifted = copy.deepcopy(expected)
+        mutator(drifted)
+        try:
+            assert_matches(drifted, actual, f'drifted-{mut_name}')
+        except SystemExit:
+            pass
+        else:
+            raise SystemExit(f'Drift check unexpectedly accepted mutated {mut_name}')
 PYTHON
+
+  if ! "$write_evidence"; then
+    QPK="$qpk" "$root/scripts/ci/run-test" "$root/scripts/test-adapters.sh" --write-evidence "$tmp/regen.json"
+    cmp "$tmp/regen.json" "$root/docs/evidence/qpk-adapters.json"
+  fi
 
   # Adapter CLI checks with the shipped device profiles. A raw_asset adapter
   # resolves no entrypoint or symbol on either profile, and a device recipe

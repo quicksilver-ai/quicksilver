@@ -1207,8 +1207,10 @@ fi
 
 # ── #646 (T7 design D1): embedded Python early sys.exit(0) detection ─────────
 # T8: file-level gate requiring every tracked test/check/*_test .sh script
-# (except scripts/ci/test-lib.sh and scripts/ci/test-run-test.sh itself) to run
-# non-background embedded Python heredocs through `qs_run_python_block`.
+# to run non-background embedded Python heredocs through `qs_run_python_block`.
+# Excludes `scripts/ci/test-lib.sh` (defines the guard) and `scripts/ci/test-run-test.sh`
+# (the runner self-test harness uses raw `python3` sub-probes to test PTYs, signals,
+# and fd-9 isolation against `run-test` itself). Joins backslash line continuations.
 check_embedded_python_gate() {
   local repo_dir="$1"
   local files_rc=0 files_out="" errs=""
@@ -1235,7 +1237,7 @@ check_embedded_python_gate() {
     fi
     local file_err=""
     file_err="$(awk -v rel="$rel" '
-      BEGIN { in_hd = 0; hd_delim = ""; hd_strip_tabs = 0; bad = "" }
+      BEGIN { in_hd = 0; hd_delim = ""; hd_strip_tabs = 0; cont = ""; cont_nr = 0; bad = "" }
       {
         if (in_hd) {
           line = $0
@@ -1243,21 +1245,31 @@ check_embedded_python_gate() {
           if (line == hd_delim) { in_hd = 0; hd_delim = ""; hd_strip_tabs = 0 }
           next
         }
-        if ($0 ~ /^[ \t]*#/) next
-        # Detect heredoc start on a non-comment shell line.
-        if (match($0, /<<-?[ \t]*(\x27[A-Za-z_][A-Za-z0-9_]*\x27|"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)/)) {
-          tok = substr($0, RSTART, RLENGTH)
+        if (cont == "" && $0 ~ /^[ \t]*#/) next
+        if (cont == "") cont_nr = NR
+        if ($0 ~ /\\$/) {
+          piece = substr($0, 1, length($0) - 1)
+          cont = (cont == "") ? piece : (cont " " piece)
+          next
+        }
+        cmd = (cont == "") ? $0 : (cont " " $0)
+        cmd_nr = cont_nr
+        cont = ""
+        cont_nr = 0
+        # Detect heredoc start on a non-comment logical shell line.
+        if (match(cmd, /<<-?[ \t]*(\x27[A-Za-z_][A-Za-z0-9_]*\x27|"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)/)) {
+          tok = substr(cmd, RSTART, RLENGTH)
           hd_strip_tabs = (substr(tok, 1, 3) == "<<-") ? 1 : 0
           sub(/^<<-?[ \t]*/, "", tok)
           gsub(/^[\x27"]|[\x27"]$/, "", tok)
           hd_delim = tok
           in_hd = 1
           # Check whether this command invokes python/python3 via heredoc.
-          if ($0 ~ /(^|[^A-Za-z0-9_])python3?([ \t]|$)/) {
+          if (cmd ~ /(^|[^A-Za-z0-9_])python3?([ \t]|$)/) {
             # Backgrounded helper daemons (killed on cleanup) do not run to completion.
-            if ($0 ~ /(^|[^&])&[ \t]*(#.*)?$/) next
-            if ($0 !~ /(^|[^A-Za-z0-9_])qs_run_python_block[ \t]+python3?([ \t]|$)/) {
-              bad = bad rel ":" NR ": embedded python heredoc must use qs_run_python_block: " $0 "\n"
+            if (cmd ~ /(^|[^&])&[ \t]*(#.*)?$/) next
+            if (cmd !~ /(^|[^A-Za-z0-9_])qs_run_python_block[ \t]+python3?([ \t]|$)/) {
+              bad = bad rel ":" cmd_nr ": embedded python heredoc must use qs_run_python_block: " cmd "\n"
             }
           }
         }
@@ -1323,6 +1335,10 @@ t8_fx_expect_pass "T8c3 gate accepts qs_run_python_block python3 heredoc" \
 t8_fx_expect_pass "T8c4 gate allows backgrounded python3 helper daemon" \
   "$TMP/t8-bg" "scripts/test-bg-py.sh" \
   $'#!/usr/bin/env bash\nset -euo pipefail\npython3 - <<\'PY\' &\nimport time; time.sleep(1)\nPY\n'
+
+t8_fx_expect_fail "T8c5 gate refuses line-continued raw python3 heredoc" \
+  "$TMP/t8-cont" "scripts/test-cont-py.sh" "must use qs_run_python_block" \
+  $'#!/usr/bin/env bash\nset -euo pipefail\npython3 - "$a" \\\n  "$b" <<\'PY\'\nprint("hi")\nPY\n'
 
 # Build a temp repo mirror sharing the real scripts/ci so real script copies load
 # the real test-lib.sh verbatim without rewriting their preamble.
