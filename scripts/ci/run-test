@@ -1,13 +1,23 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# Single owner for running shell test scripts (#538, silent-test-pass rev 3.1).
-# Runs the script body via eval inside one fresh /bin/bash shell with an
-# unexported guard variable (qs_run_test_shell=1, checked by scripts/ci/test-lib.sh)
-# and writes a per-run done file only after eval returns with status 0.
+# Single owner for running gate test scripts (#538, silent-test-pass rev 3.1, #1141).
+# - Shell scripts: runs the body via eval inside one fresh /bin/bash shell with an
+#   unexported guard variable (qs_run_test_shell=1, checked by scripts/ci/test-lib.sh)
+#   and writes a per-run done file only after eval returns with status 0.
+# - Python (*.py, optional --isolated -> python3 -I) and Ruby (*.rb) gates: runs
+#   the interpreter with signal forwarding.
+# When QS_GATE_RECEIPT_FILE is set, appends the repo-relative script path only
+# after the gate exits 0 (and reaches end of script for shell gates).
 set -euo pipefail
 
+py_isolated=0
+if [ "${1:-}" = "--isolated" ]; then
+  py_isolated=1
+  shift
+fi
+
 if [ "$#" -lt 1 ] || [ -z "$1" ]; then
-  echo "usage: scripts/ci/run-test <script> [args...]" >&2
+  echo "usage: scripts/ci/run-test [--isolated] <script> [args...]" >&2
   exit 2
 fi
 
@@ -25,13 +35,19 @@ if [ ! -f "$script_real" ] || [ ! -r "$script_real" ]; then
   exit 1
 fi
 
-tmp_raw="$(mktemp -d "${TMPDIR:-/tmp}/qs-run-test.XXXXXX")"
-if [ -z "$tmp_raw" ] || [ ! -d "$tmp_raw" ]; then
-  echo "run-test: failed to create temp directory" >&2
-  exit 1
+script_kind="sh"
+case "$script_real" in
+  *.py) script_kind="py" ;;
+  *.rb) script_kind="rb" ;;
+esac
+
+if [ "$py_isolated" -eq 1 ] && [ "$script_kind" != "py" ]; then
+  echo "run-test: --isolated is only valid for *.py scripts: $script_arg" >&2
+  exit 2
 fi
-tmp_dir="$(cd "$tmp_raw" && pwd -P)"
-done_file="$tmp_dir/done"
+
+repo_root="$(cd "$(dirname "$0")/../.." && pwd -P)"
+tmp_dir=""
 child_pid=""
 
 cleanup() {
@@ -57,49 +73,100 @@ trap 'forward_signal 130' INT
 trap 'forward_signal 143' TERM
 trap 'forward_signal 129' HUP
 
-unset qs_run_test_shell qs_test_lib_loaded
+if [ "$script_kind" = "sh" ]; then
+  tmp_raw="$(mktemp -d "${TMPDIR:-/tmp}/qs-run-test.XXXXXX")"
+  if [ -z "$tmp_raw" ] || [ ! -d "$tmp_raw" ]; then
+    echo "run-test: failed to create temp directory" >&2
+    exit 1
+  fi
+  tmp_dir="$(cd "$tmp_raw" && pwd -P)"
+  done_file="$tmp_dir/done"
 
-# shellcheck disable=SC2016
-runner_cmd='set -euo pipefail; qs_run_test_shell=1; qs_body=$(cat -- "$0"); eval "$qs_body"
+  unset qs_run_test_shell qs_test_lib_loaded
+
+  # shellcheck disable=SC2016
+  runner_cmd='set -euo pipefail; qs_run_test_shell=1; qs_body=$(cat -- "$0"); eval "$qs_body"
 [ "$?" -eq 0 ] || exit 1
 builtin printf "done\n" > '"$(printf %q "$done_file")"
 
-set +e
-# Monitor mode (`set -m`) keeps SIGINT at SIG_DFL for the backgrounded child
-# without leaving SIGPIPE ignored or invoking any PATH interpreter. Detach TTY
-# stdin so a background process group reading stdin gets EOF instead of stopping
-# on SIGTTIN; piped and redirected stdin remain connected.
-#
-# On macOS bash 3.2, both parent and child call setpgid(child, child) under
-# `set -m`; when the child loses the race it prints `child setpgid (...):
-# Operation not permitted` to its inherited fd 2 before applying its own
-# redirections (#594). Redirect the group's fd 2 to /dev/null at fork time and
-# restore the real stderr via fd 9 inside the child (`2>&9 9>&-`) so that
-# job-control noise is dropped while all body stderr is preserved. Note: the
-# test body does not inherit any caller-supplied fd 9.
-exec 9>&2
-set -m
-{
-  if [ -t 0 ]; then
-    /bin/bash -c "$runner_cmd" "$script_real" "$@" </dev/null 2>&9 9>&- &
-  else
-    /bin/bash -c "$runner_cmd" "$script_real" "$@" <&0 2>&9 9>&- &
-  fi
-} 2>/dev/null
-child_pid=$!
-set +m
-exec 9>&-
-wait "$child_pid"
-rc=$?
-child_pid=""
-set -e
+  set +e
+  # Monitor mode (`set -m`) keeps SIGINT at SIG_DFL for the backgrounded child
+  # without leaving SIGPIPE ignored or invoking any PATH interpreter. Detach TTY
+  # stdin so a background process group reading stdin gets EOF instead of stopping
+  # on SIGTTIN; piped and redirected stdin remain connected.
+  #
+  # On macOS bash 3.2, both parent and child call setpgid(child, child) under
+  # `set -m`; when the child loses the race it prints `child setpgid (...):
+  # Operation not permitted` to its inherited fd 2 before applying its own
+  # redirections (#594). Redirect the group's fd 2 to /dev/null at fork time and
+  # restore the real stderr via fd 9 inside the child (`2>&9 9>&-`) so that
+  # job-control noise is dropped while all body stderr is preserved. Note: the
+  # test body does not inherit any caller-supplied fd 9.
+  exec 9>&2
+  set -m
+  {
+    if [ -t 0 ]; then
+      /bin/bash -c "$runner_cmd" "$script_real" "$@" </dev/null 2>&9 9>&- &
+    else
+      /bin/bash -c "$runner_cmd" "$script_real" "$@" <&0 2>&9 9>&- &
+    fi
+  } 2>/dev/null
+  child_pid=$!
+  set +m
+  exec 9>&-
+  wait "$child_pid"
+  rc=$?
+  child_pid=""
+  set -e
 
-if [ "$rc" -ne 0 ]; then
-  echo "run-test: FAIL $script_arg (exit $rc)" >&2
-  exit "$rc"
+  if [ "$rc" -ne 0 ]; then
+    echo "run-test: FAIL $script_arg (exit $rc)" >&2
+    exit "$rc"
+  fi
+
+  if [ ! -f "$done_file" ]; then
+    echo "run-test: FAIL $script_arg (exited 0 without reaching end of script)" >&2
+    exit 1
+  fi
+else
+  if [ "$script_kind" = "py" ]; then
+    if [ "$py_isolated" -eq 1 ]; then
+      interp=(python3 -I)
+    else
+      interp=(python3)
+    fi
+  else
+    interp=(ruby)
+  fi
+
+  set +e
+  exec 9>&2
+  set -m
+  {
+    if [ -t 0 ]; then
+      "${interp[@]}" "$script_real" "$@" </dev/null 2>&9 9>&- &
+    else
+      "${interp[@]}" "$script_real" "$@" <&0 2>&9 9>&- &
+    fi
+  } 2>/dev/null
+  child_pid=$!
+  set +m
+  exec 9>&-
+  wait "$child_pid"
+  rc=$?
+  child_pid=""
+  set -e
+
+  if [ "$rc" -ne 0 ]; then
+    echo "run-test: FAIL $script_arg (exit $rc)" >&2
+    exit "$rc"
+  fi
 fi
 
-if [ ! -f "$done_file" ]; then
-  echo "run-test: FAIL $script_arg (exited 0 without reaching end of script)" >&2
-  exit 1
+if [ -n "${QS_GATE_RECEIPT_FILE:-}" ]; then
+  case "$script_real" in
+    "$repo_root"/scripts/*)
+      printf '%s\n' "${script_real#"$repo_root"/}" >> "$QS_GATE_RECEIPT_FILE"
+      ;;
+  esac
 fi

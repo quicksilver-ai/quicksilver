@@ -2059,7 +2059,7 @@ pub fn build(b: *std.Build) void {
     _ = run_gen_env_docs_smoke.addOutputFileArg("ENVIRONMENT.md");
     qsenv_test_step.dependOn(&run_gen_env_docs_smoke.step);
 
-    const check_env_names_cmd = b.addSystemCommand(&.{ "python3", "scripts/check-env-names.py", "--self-test", "--names-exe" });
+    const check_env_names_cmd = b.addSystemCommand(&.{ "scripts/ci/run-test", "scripts/check-env-names.py", "--self-test", "--names-exe" });
     check_env_names_cmd.setCwd(b.path("."));
     check_env_names_cmd.addFileArg(qsenv_gen_docs_exe.getEmittedBin());
     check_env_names_cmd.addArg("--repo-root");

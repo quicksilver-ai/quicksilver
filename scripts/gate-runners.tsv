@@ -1,67 +1,68 @@
 # SPDX-License-Identifier: Apache-2.0
-# Single owner of gate-script runners (Area 9 Owner R, #469).
-# Verified in CI by scripts/check-gate-runners.py (parsing workflows via qsyaml-to-json).
+# Single owner of gate-script runners (Area 9 Owner R, #469, #1141).
+# Verified statically (--check-static, workflows parsed via qsyaml-to-json) and
+# at run time (--verify-receipts against receipts written by scripts/ci/run-test).
 #
 # Columns (tab-separated, sorted by script path):
-#   script  : repo-relative path under scripts/ (every test-* / check-* file except scripts/ci/test-lib.sh)
-#   runner  : ci:<workflow>.yml:<job_id> | box-queue | manual
-#   via     : direct | script:<parent_script> | build:<zig_step> (for ci:*); - (for box-queue/manual)
-#   owner   : owning subsystem (ci, quickpack, metal, quickserve, quicktok, kernel-groups, cuda-rdna, air-equiv)
-#   reason  : - (for ci:*); required explanation (for box-queue/manual)
-script	runner	via	owner	reason
-scripts/abi/check-coverage-tsv.py	ci:ci.yml:build-and-test-macos	script:scripts/check-mlx-abi.sh	metal	-
-scripts/abi/check-model.py	ci:ci.yml:build-and-test-macos	direct	metal	-
-scripts/abi/test-check-model.py	ci:ci.yml:build-and-test-macos	direct	metal	-
-scripts/abi/test-mlx-abi-gates.py	ci:ci.yml:build-and-test-macos	script:scripts/check-mlx-abi.sh	metal	-
-scripts/check-env-names.py	ci:ci.yml:build-and-test-macos	build:qsenv-test	ci	-
-scripts/check-gate-runners.py	ci:ci.yml:pr-fast-gate	direct	ci	-
-scripts/check-kernel-groups-aot.sh	ci:ci.yml:build-and-test-macos	direct	kernel-groups	-
-scripts/check-kernel-owners.py	ci:ci.yml:pr-fast-gate	direct	ci	-
-scripts/check-license.sh	ci:ci.yml:pr-fast-gate	direct	ci	-
+#   script   : repo-relative path under scripts/ (every test-* / check-* file except scripts/ci/test-lib.sh)
+#   runners  : comma-separated ci:<workflow>.yml:<job_id> list | box-queue | manual
+#   when     : always | push | pull_request (for ci:*); - (for box-queue/manual)
+#   owner    : owning subsystem (ci, quickpack, metal, quickserve, quicktok, kernel-groups, cuda-rdna, air-equiv)
+#   reason   : - (for ci:*); required explanation (for box-queue/manual)
+script	runners	when	owner	reason
+scripts/abi/check-coverage-tsv.py	ci:ci.yml:build-and-test-macos	always	metal	-
+scripts/abi/check-model.py	ci:ci.yml:build-and-test-macos	always	metal	-
+scripts/abi/test-check-model.py	ci:ci.yml:build-and-test-macos	always	metal	-
+scripts/abi/test-mlx-abi-gates.py	ci:ci.yml:build-and-test-macos	always	metal	-
+scripts/check-env-names.py	ci:ci.yml:build-and-test-macos	always	ci	-
+scripts/check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:build-and-test-macos	always	ci	-
+scripts/check-kernel-groups-aot.sh	ci:ci.yml:build-and-test-macos,ci:kernel-groups-aot.yml:aot-cuda-rdna4-cdna-ir	always	kernel-groups	-
+scripts/check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:build-and-test-macos	always	ci	-
+scripts/check-license.sh	ci:ci.yml:pr-fast-gate,ci:ci.yml:build-and-test-macos	always	ci	-
 scripts/check-llm-air-equiv.py	manual	-	air-equiv	Pending CI wiring in AIR equivalence Step B (waiting on #919 and PR A1)
-scripts/check-math-order.sh	ci:ci.yml:build-and-test-macos	direct	metal	-
-scripts/check-mlx-abi.sh	ci:ci.yml:build-and-test-macos	direct	metal	-
-scripts/check-qpk-recovery.sh	ci:ci.yml:build-and-test-macos	direct	quickpack	-
-scripts/check-workflow-pipefail.rb	ci:ci.yml:pr-fast-gate	direct	ci	-
-scripts/ci/test-fetch-pinned.sh	ci:ci.yml:build-and-test-macos	direct	ci	-
-scripts/ci/test-gpu-nax-trigger.py	ci:gpu-nax-trigger.yml:trigger	direct	ci	-
-scripts/ci/test-run-gpu-tests.py	ci:ci.yml:build-and-test-macos	direct	ci	-
-scripts/ci/test-run-test.sh	ci:ci.yml:build-and-test-macos	direct	ci	-
+scripts/check-math-order.sh	ci:ci.yml:build-and-test-macos	always	metal	-
+scripts/check-mlx-abi.sh	ci:ci.yml:build-and-test-macos	always	metal	-
+scripts/check-qpk-recovery.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/check-workflow-pipefail.rb	ci:ci.yml:pr-fast-gate,ci:ci.yml:build-and-test-macos	always	ci	-
+scripts/ci/test-fetch-pinned.sh	ci:ci.yml:build-and-test-macos	always	ci	-
+scripts/ci/test-gpu-nax-trigger.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:build-and-test-macos	always	ci	-
+scripts/ci/test-run-gpu-tests.py	ci:ci.yml:build-and-test-macos	always	ci	-
+scripts/ci/test-run-test.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux	always	ci	-
 scripts/quicktok/test-local-template.py	manual	-	quicktok	Optional local chat-template harness requiring QUICKTOK_LOCAL_TEMPLATE
-scripts/test-adapters.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-check-gate-runners.py	ci:ci.yml:pr-fast-gate	direct	ci	-
-scripts/test-check-kernel-owners.py	ci:ci.yml:pr-fast-gate	direct	ci	-
+scripts/test-adapters.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-check-gate-runners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:build-and-test-macos	always	ci	-
+scripts/test-check-kernel-owners.py	ci:ci.yml:pr-fast-gate,ci:ci.yml:build-and-test-macos	always	ci	-
 scripts/test-check-llm-air-equiv.py	manual	-	air-equiv	Unit test for scripts/check-llm-air-equiv.py; wired in AIR equivalence Step B
-scripts/test-consumer-fixture.sh	ci:ci.yml:build-and-test-macos	direct	ci	-
+scripts/test-consumer-fixture.sh	ci:ci.yml:build-and-test-macos	always	ci	-
 scripts/test-cuda-recipe.sh	manual	-	cuda-rdna	Parked with CUDA/RDNA scope deferral (requires CUDA hardware / recipe target)
-scripts/test-mg1-core-graph.sh	ci:ci.yml:build-and-test-macos	direct	ci	-
-scripts/test-mg1-resolved-graph.sh	ci:ci.yml:build-and-test-macos	direct	ci	-
-scripts/test-package-qpk.sh	ci:ci.yml:build-and-test-macos	direct	quickpack	-
-scripts/test-qpk-acceptance.sh	ci:ci.yml:fsopen-linux	direct	quickpack	-
-scripts/test-qpk-argv.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-boundary.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-device-profile.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-graph.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-installer.sh	ci:release-qpk.yml:stage	direct	quickpack	-
-scripts/test-qpk-licenses.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-metal.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-migration.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-notices-symlink.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-optional-read-class.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-patch-differential.py	ci:ci.yml:build-and-test-macos	direct	quickpack	-
-scripts/test-qpk-patches.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-projects.sh	ci:ci.yml:build-and-test-macos	direct	quickpack	-
-scripts/test-qpk-receipts.py	ci:release-qpk.yml:stage	direct	quickpack	-
-scripts/test-qpk-recovery.sh	ci:ci.yml:build-and-test-macos	script:scripts/check-qpk-recovery.sh	quickpack	-
-scripts/test-qpk-runtime.sh	ci:ci.yml:build-and-test-macos	script:scripts/check-qpk-recovery.sh	quickpack	-
-scripts/test-qpk-s3-no-recipes.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-selection.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-sources.py	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-target-lock-v4.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-unknown-device-prompt.py	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qpk-zig-build-cache.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-qsrv-stdio.sh	ci:ci.yml:build-and-test-macos	build:test	quickserve	-
-scripts/test-tag-qpk-packages.sh	ci:ci.yml:build-and-test-macos	script:scripts/test-qpk-projects.sh	quickpack	-
-scripts/test-toolchain-identity.sh	ci:ci.yml:build-and-test-macos	direct	ci	-
-scripts/test-vl-d-c-gates.sh	ci:ci.yml:build-and-test-macos	direct	ci	-
-scripts/test-vl-d-c04.sh	ci:ci.yml:build-and-test-macos	direct	ci	-
+scripts/test-mg1-core-graph.sh	ci:ci.yml:build-and-test-macos	push	ci	-
+scripts/test-mg1-resolved-graph.sh	ci:ci.yml:build-and-test-macos	push	ci	-
+scripts/test-package-qpk.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-acceptance.sh	ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-argv.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-boundary.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-device-profile.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-graph.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-installer.sh	ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-licenses.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-metal.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-migration.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-notices-symlink.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-optional-read-class.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-patch-differential.py	ci:ci.yml:build-and-test-macos	push	quickpack	-
+scripts/test-qpk-patches.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-projects.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-receipts.py	ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-recovery.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-runtime.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-s3-no-recipes.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-selection.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-sources.py	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-target-lock-v4.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-unknown-device-prompt.py	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qpk-zig-build-cache.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-qsrv-stdio.sh	ci:ci.yml:build-and-test-macos	always	quickserve	-
+scripts/test-tag-qpk-packages.sh	ci:ci.yml:build-and-test-macos,ci:ci.yml:fsopen-linux,ci:release-qpk.yml:stage	always	quickpack	-
+scripts/test-toolchain-identity.sh	ci:ci.yml:build-and-test-macos	always	ci	-
+scripts/test-vl-d-c-gates.sh	ci:ci.yml:build-and-test-macos	always	ci	-
+scripts/test-vl-d-c04.sh	ci:ci.yml:build-and-test-macos	always	ci	-
