@@ -190,6 +190,9 @@ jobs:
           zig build residency-tsan-test
           QS_EAGER_V2=1 zig build residency-hold-test -Doptimize=ReleaseSafe
 
+      - name: Headless unit tests & zigcheck (`-Dverify-readonly-inputs=true`, #1066)
+        run: zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true
+
       - name: Consumer dependency fixture (path + .paths-filtered archive + Metal precompile)
         run: |
           scripts/ci/run-test scripts/test-consumer-fixture.sh
@@ -294,6 +297,31 @@ jobs:
             --summary-out "$RUNNER_TEMP/gpu-test-summary.txt" \
             --log-out "$RUNNER_TEMP/gpu-test.log"
 
+      - name: Run Metal GPU read-only input verification tests (`-Dverify-readonly-inputs=true`, #1066)
+        run: |
+          zig build gpu-test-build \
+            -Doptimize=ReleaseFast \
+            -Dprecompile-metal=true \
+            -Dverify-readonly-inputs=true \
+            -Dqs-filter="#875" \
+            -Dqs-filter="#1022" \
+            -Dqs-filter="CustomKernel" \
+            -Dqs-filter="custom_kernel" \
+            -Dqs-filter="NativeGraph"
+          python3 -I scripts/ci/run-gpu-tests.py \
+            --binary ./zig-out/bin/quicksilver-gpu-test \
+            --allowlist src/gpu_tests_skip_allowlist.txt \
+            --require-test "gpu_tests.runtime.test.gpu: CustomKernel (MLX-compatible body + template + shape_infos) & ReplayGraph + SharedEvent" \
+            --require-test "gpu_tests.runtime.test.gpu: Wave 3B NativeGraph multi-round output lifetime & self-feedback 0-ULP vs PG=0" \
+            --require-test "gpu_tests.runtime.test.gpu: #1022 WrapCache overlapping unequal spans (whole<->slice, reverse convergence, raw dual-handle refusal)" \
+            --require-test "gpu_tests.runtime.test.gpu: #875 CbC Metal reflection, compiler const refusal, and verify-readonly-inputs" \
+            --require-test "gpu_tests.runtime.test.gpu: #875 live encoder qs_ck dispatch refused under verify mode" \
+            --require-test "gpu_tests.runtime.test.gpu: #875 MPP tensor<device const half> compile probe" \
+            --require-test "gpu_tests.residency.test.gpu: #875 CbC M03: declared in-place write orders cleanly and undeclared cast escape fails verify mode" \
+            --require-test "gpu_tests.residency.test.gpu: custom_kernel declared write_in_mask enforces immutable-storage and QUICKSILVER_STRICT_COW guards (#813)" \
+            --summary-out "$RUNNER_TEMP/gpu-verify-readonly-summary.txt" \
+            --log-out "$RUNNER_TEMP/gpu-verify-readonly.log"
+
       - name: Upload GPU test summary artifact
         if: always() && needs.route.result == 'success' && needs.seed-mlx-wheel.result == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -302,6 +330,8 @@ jobs:
           path: |
             ${{ runner.temp }}/gpu-test-summary.txt
             ${{ runner.temp }}/gpu-test.log
+            ${{ runner.temp }}/gpu-verify-readonly-summary.txt
+            ${{ runner.temp }}/gpu-verify-readonly.log
 
       - name: Build and run Metal plugin E2E test (`metal-plugin-gpu-test`, PG-V3 T8)
         run: |

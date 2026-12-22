@@ -33,9 +33,14 @@ while IFS=$'\t' read -r sec rel extra; do
     echo "check-metal-backend-files: malformed row in $paths_tsv: $sec" >&2
     exit 1
   fi
-  if [[ "$sec" == "metal_files" ]]; then
-    metal_files+=("$rel")
-  fi
+  case "$sec" in
+    metal_files) metal_files+=("$rel") ;;
+    qpk_packages|qpk_archive) ;;
+    *)
+      echo "check-metal-backend-files: unknown section '$sec' in $paths_tsv" >&2
+      exit 1
+      ;;
+  esac
 done < "$paths_tsv"
 [[ "${#metal_files[@]}" -gt 0 ]] || { echo "check-metal-backend-files: no metal_files rows in $paths_tsv" >&2; exit 1; }
 

@@ -70,6 +70,7 @@ fn createQpkModule(
     qsyaml_mod: *std.Build.Module,
     fsopen_mod: *std.Build.Module,
     qsenv_mod: *std.Build.Module,
+    qsgate_mod: *std.Build.Module,
     quickterm_mod: *std.Build.Module,
     build_opts_mod: *std.Build.Module,
     include_skill: bool,
@@ -85,6 +86,7 @@ fn createQpkModule(
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
             .{ .name = "quickterm", .module = quickterm_mod },
             .{ .name = "qpk_build_opts", .module = build_opts_mod },
         },
@@ -120,6 +122,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const qsgate_dep = b.dependency("qsgate", .{
+        .target = target,
+        .optimize = optimize,
+    });
     const quickterm_dep = b.dependency("quickterm", .{
         .target = target,
         .optimize = optimize,
@@ -130,23 +136,24 @@ pub fn build(b: *std.Build) void {
     const qsyaml_mod = qsyaml_dep.module("qsyaml");
     const fsopen_mod = fsopen_dep.module("fsopen");
     const qsenv_mod = qsenv_dep.module("qsenv");
+    const qsgate_mod = qsgate_dep.module("qsgate");
     const quickterm_mod = quickterm_dep.module("quickterm");
 
     const build_opts_mod = createHostRevModule(b, target, optimize);
 
-    const qpk_mod = createQpkModule(b, b.path("src/main.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, quickterm_mod, build_opts_mod, true);
+    const qpk_mod = createQpkModule(b, b.path("src/main.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, true);
     const qpk_exe = b.addExecutable(.{
         .name = "qpk",
         .root_module = qpk_mod,
     });
 
-    const qpk_patch_probe_mod = createQpkModule(b, b.path("src/patch_probe.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, quickterm_mod, build_opts_mod, false);
+    const qpk_patch_probe_mod = createQpkModule(b, b.path("src/patch_probe.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, false);
     const qpk_patch_probe_exe = b.addExecutable(.{
         .name = "qpk-patch-probe",
         .root_module = qpk_patch_probe_mod,
     });
 
-    const qpk_fault_mod = createQpkModule(b, b.path("src/fault_cli.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, quickterm_mod, build_opts_mod, true);
+    const qpk_fault_mod = createQpkModule(b, b.path("src/fault_cli.zig"), target, optimize, quickdevice_mod, backend_catalog_mod, qsyaml_mod, fsopen_mod, qsenv_mod, qsgate_mod, quickterm_mod, build_opts_mod, true);
     const qpk_fault_exe = b.addExecutable(.{
         .name = "qpk-fault-cli",
         .root_module = qpk_fault_mod,
@@ -163,6 +170,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
             .{ .name = "quickterm", .module = quickterm_mod },
             .{ .name = "qpk_build_opts", .module = build_opts_mod },
         },
@@ -186,6 +194,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "qsgate", .module = qsgate_mod },
             .{ .name = "quickterm", .module = quickterm_mod },
             .{ .name = "qpk_build_opts", .module = build_opts_mod },
         },

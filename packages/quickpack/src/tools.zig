@@ -1443,16 +1443,41 @@ pub fn runVoid(allocator: Allocator, io: std.Io, purpose: Purpose, args: Args) E
     res.deinit(allocator);
 }
 
-test "#962: spawnAndRun is OOM-safe across stdout and stderr toOwnedSlice" {
+test "error-path: spawnAndRun" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var env = std.process.Environ.Map.init(gpa);
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
 
-    const Helpers = struct {
+    {
+        var base = try spawnAndRun(
+            gpa,
+            io,
+            "sh",
+            &.{ "sh", "-c", "printf 'out-payload'; printf 'err-payload' >&2" },
+            .inherit,
+            &env,
+            null,
+            false,
+            false,
+            true,
+            false,
+            .{ .bytes = 1024 },
+            0,
+            10_000,
+            false,
+            null,
+        );
+        defer base.deinit(gpa);
+        try std.testing.expectEqualStrings("out-payload", base.stdout);
+        try std.testing.expectEqualStrings("err-payload", base.stderr);
+    }
+
+    const runs = try qsgate.run(struct {
         fn runCapture(a: Allocator, io_arg: std.Io, env_map: *const std.process.Environ.Map) !void {
-            var res = spawnAndRun(
+            var res = try spawnAndRun(
                 a,
                 io_arg,
                 "sh",
@@ -1469,18 +1494,15 @@ test "#962: spawnAndRun is OOM-safe across stdout and stderr toOwnedSlice" {
                 10_000,
                 false,
                 null,
-            ) catch |err| switch (err) {
-                Error.OutOfMemory => return error.OutOfMemory,
-                else => return err,
-            };
+            );
             res.deinit(a);
         }
-    };
-
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.runCapture, .{ io, &env });
+    }.runCapture, .{ io, &env });
+    try std.testing.expect(runs >= 2);
 }
 
-test "#962: resolveExecutableAlloc is OOM-safe across non-matching PATH prefix" {
+test "error-path: resolveExecutableAlloc" {
+    const qsgate = @import("qsgate");
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1489,15 +1511,16 @@ test "#962: resolveExecutableAlloc is OOM-safe across non-matching PATH prefix" 
     const path_env = try std.fmt.allocPrint(gpa, "{s}:/bin:/usr/bin", .{empty_dir});
     defer gpa.free(path_env);
 
-    const Helpers = struct {
+    {
+        const base = try resolveExecutableAlloc(gpa, "sh", path_env);
+        gpa.free(base);
+    }
+
+    const runs = try qsgate.run(struct {
         fn call(a: Allocator, pe: []const u8) !void {
-            const resolved = resolveExecutableAlloc(a, "sh", pe) catch |err| switch (err) {
-                Error.OutOfMemory => return error.OutOfMemory,
-                else => return err,
-            };
+            const resolved = try resolveExecutableAlloc(a, "sh", pe);
             a.free(resolved);
         }
-    };
-
-    try std.testing.checkAllAllocationFailures(gpa, Helpers.call, .{path_env});
+    }.call, .{path_env});
+    try std.testing.expect(runs >= 2);
 }

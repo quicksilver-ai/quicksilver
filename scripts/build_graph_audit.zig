@@ -243,7 +243,7 @@ const Collector = struct {
                 },
             },
             .generated => |g| {
-                const idx: usize = @intFromEnum(g.index);
+                const idx: usize = @backingInt(g.index);
                 if (idx >= self.b.graph.generated_files.items.len) {
                     self.failf("INCOMPLETE: {s}: generated file index {d} out of range", .{ context_label, idx });
                     return;
@@ -451,9 +451,9 @@ fn writeManifestAndRunZigcheck(
 /// Audits the core Quicksilver build graph:
 /// - Every canonical core root (`src/root.zig`, `src/op_contract/root.zig`, `quickformats`,
 ///   `quickgroup_llm`, `qs_metal.m`, `qs_metal.h`) is compiled exclusively by `quicksilverModules`.
-/// - Every canonical package-owned leaf (`fsopen`, `qsenv`, `qsyaml`, `cabi_error`, `devmatch`,
-///   `quickdevice`, `quickgroup_common_header`, `qd_metal.m`) is compiled exclusively by its
-///   owning package `build.zig` (at most once per `*std.Build` instance).
+/// - Every canonical package-owned leaf (`fsopen`, `qsenv`, `qsgate`, `qsyaml`, `cabi_error`,
+///   `devmatch`, `quickdevice`, `quickgroup_common_header`, `qd_metal.m`) is compiled exclusively
+///   by its owning package `build.zig` (at most once per `*std.Build` instance).
 /// - On macOS, every authorized `quicksilver` root compiling `qs_metal.m` passes `-include` with
 ///   the canonical `qs_no_env.h` poison header.
 /// - Emits a canonical-path manifest to `zigcheck --resolved-graph` for multi-seed alias closure.
@@ -1151,6 +1151,7 @@ const QpkPathsCollector = struct {
     visited_modules: std.AutoHashMapUnmanaged(*Module, void) = .empty,
     seen_gen: std.AutoHashMapUnmanaged(usize, void) = .empty,
     scanned_c_files: std.StringHashMapUnmanaged(void) = .empty,
+    scanned_zig_files: std.StringHashMapUnmanaged(void) = .empty,
 
     /// Canonical absolute paths observed inside `repo_root_real` (files and directories).
     observed_files: std.StringHashMapUnmanaged(void) = .empty,
@@ -1492,13 +1493,19 @@ const QpkPathsCollector = struct {
 
     fn processModule(self: *QpkPathsCollector, mod: *Module) void {
         if (mod.root_source_file) |rsf| {
-            // `scripts/*.zig` root modules (like `scripts/qs_aot.zig`) are single-file tools
-            // whose sibling scripts in `scripts/` must not pull in all of `scripts/`.
-            const require_dir = switch (rsf) {
-                .src_path => |sp| !std.mem.startsWith(u8, sp.sub_path, "scripts/"),
-                else => true,
+            // `scripts/*.zig` root modules (like `scripts/qs_aot.zig`) are traced file-by-file
+            // (recursively following relative `@import("*.zig")` and `@embedFile(...)`) so
+            // sibling imports are captured without pulling in all of `scripts/`.
+            const is_scripts_root = switch (rsf) {
+                .src_path => |sp| std.mem.startsWith(u8, sp.sub_path, "scripts/"),
+                else => false,
             };
-            self.traceLazyPath(rsf, mod.owner, "module.root_source_file", require_dir, false);
+            self.traceLazyPath(rsf, mod.owner, "module.root_source_file", !is_scripts_root, false);
+            if (is_scripts_root) {
+                if (self.canonicalizeCachePath(rsf.src_path.owner.root, rsf.src_path.sub_path)) |real_root| {
+                    scanZigImportsRecursive(self, real_root);
+                }
+            }
         }
         for (mod.import_table.values()) |child| {
             self.enqueueModule(child);
@@ -1734,37 +1741,76 @@ fn walkZonRecursive(
     }
 }
 
-fn collectBuildZigImports(col: *QpkPathsCollector) void {
-    const real_bz = col.canonicalizeCachePath(col.b.root, "build.zig") orelse {
-        col.failf("INCOMPLETE: cannot resolve root build.zig", .{});
-        return;
-    };
-    const bytes = std.Io.Dir.cwd().readFileAlloc(col.io, real_bz, col.arena, .limited(2 * 1024 * 1024)) catch {
-        col.failf("INCOMPLETE: failed to read root build.zig", .{});
+fn scanZigImportsRecursive(col: *QpkPathsCollector, real_file: []const u8) void {
+    if (!pathIsInside(real_file, col.repo_root_real)) return;
+    const gop = col.scanned_zig_files.getOrPut(col.arena, real_file) catch @panic("OOM");
+    if (gop.found_existing) return;
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(col.io, real_file, col.arena, .limited(2 * 1024 * 1024)) catch {
+        col.failf("INCOMPLETE: failed to read Zig file '{s}'", .{real_file});
         return;
     };
     const bytes_z = col.arena.dupeSentinel(u8, bytes, 0) catch @panic("OOM");
     var ast = std.zig.Ast.parse(col.arena, bytes_z, .{ .mode = .zig }) catch @panic("OOM");
     defer ast.deinit(col.arena);
     if (ast.errors.len > 0) {
-        col.failf("INCOMPLETE: AST parse errors in root build.zig", .{});
+        col.failf("INCOMPLETE: AST parse errors in '{s}'", .{real_file});
         return;
     }
+    const base_dir = std.fs.path.dirname(real_file) orelse return;
     const tok_tags = ast.tokens.items(.tag);
     var ti: usize = 0;
     while (ti + 3 < tok_tags.len) : (ti += 1) {
         if (tok_tags[ti] != .builtin) continue;
-        if (!std.mem.eql(u8, ast.tokenSlice(@intCast(ti)), "@import")) continue;
+        const bname = ast.tokenSlice(@intCast(ti));
+        const is_import = std.mem.eql(u8, bname, "@import");
+        const is_embed = !is_import and std.mem.eql(u8, bname, "@embedFile");
+        if (!is_import and !is_embed) continue;
         if (tok_tags[ti + 1] != .l_paren or tok_tags[ti + 2] != .string_literal) continue;
         const lit_slice = ast.tokenSlice(@intCast(ti + 2));
         const parsed = std.zig.string_literal.parseAlloc(col.arena, lit_slice) catch continue;
-        if (!std.mem.endsWith(u8, parsed, ".zig")) continue;
-        if (col.canonicalizeCachePath(col.b.root, parsed)) |real| {
-            col.recordRealPath(real, false);
+        if (parsed.len == 0) continue;
+
+        if (is_import) {
+            if (!std.mem.endsWith(u8, parsed, ".zig")) continue;
+            const joined = std.fs.path.join(col.arena, &.{ base_dir, parsed }) catch @panic("OOM");
+            const target_real = col.canonicalizeCwdPath(joined) orelse {
+                col.failf("INCOMPLETE: {s}: @import(\"{s}\") cannot be resolved", .{ real_file, parsed });
+                continue;
+            };
+            if (!pathIsInside(target_real, col.repo_root_real)) {
+                col.failf("INCOMPLETE: {s}: @import(\"{s}\") escapes repo root", .{ real_file, parsed });
+                continue;
+            }
+            const target_rel = col.repoRelFromReal(target_real) orelse continue;
+            const under_scripts = std.mem.startsWith(u8, target_rel, "scripts/");
+            col.recordRealPath(target_real, !under_scripts);
+            if (under_scripts) {
+                scanZigImportsRecursive(col, target_real);
+            }
         } else {
-            col.failf("INCOMPLETE: build.zig @import(\"{s}\") cannot be resolved", .{parsed});
+            // @embedFile("<path>"): follow relative files inside repo_root (named anonymous
+            // imports like `@embedFile("qpk_paths_tsv")` have no path separator or dot).
+            const joined = std.fs.path.join(col.arena, &.{ base_dir, parsed }) catch @panic("OOM");
+            if (col.canonicalizeCwdPath(joined)) |target_real| {
+                if (!pathIsInside(target_real, col.repo_root_real)) {
+                    col.failf("INCOMPLETE: {s}: @embedFile(\"{s}\") escapes repo root", .{ real_file, parsed });
+                    continue;
+                }
+                col.recordRealPath(target_real, false);
+            } else if (std.mem.indexOfAny(u8, parsed, "/.") != null) {
+                col.failf("INCOMPLETE: {s}: @embedFile(\"{s}\") cannot be resolved", .{ real_file, parsed });
+            }
         }
     }
+}
+
+fn collectBuildZigImports(col: *QpkPathsCollector) void {
+    const real_bz = col.canonicalizeCachePath(col.b.root, "build.zig") orelse {
+        col.failf("INCOMPLETE: cannot resolve root build.zig", .{});
+        return;
+    };
+    scanZigImportsRecursive(col, real_bz);
 }
 
 fn collapseMetalEntry(col: *QpkPathsCollector, rel: []const u8) ?[]const u8 {

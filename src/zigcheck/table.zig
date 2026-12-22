@@ -7,6 +7,7 @@ const std = @import("std");
 const metal_units = @import("metal_units");
 const qsenv = @import("qsenv");
 const root = @import("root.zig");
+const ep1_uncovered = @import("ep1_uncovered.zig");
 const Row = root.Row;
 const Allow = root.Allow;
 
@@ -114,6 +115,7 @@ pub const ALLOWED_STD_PATHS = [_]root.StdPathEntry{
     .{ .path = "debug.assert", .kind = .subtree },
     .{ .path = "debug.panic", .kind = .subtree },
     .{ .path = "debug.runtime_safety", .kind = .constant },
+    .{ .path = "debug.sys_can_stack_trace", .kind = .constant },
 
     // std.zig (mixed root: pure syntax/lexer/parser allowed; std.zig.system stays denied).
     .{ .path = "zig.Ast", .kind = .subtree },
@@ -2970,9 +2972,46 @@ pub const rows = [_]Row{
                 .remover = "none: build.zig build graph",
             },
             .{
+                .site = .{ .path = "packages/qsgate/build.zig", .decl = "build" },
+                .name = "std.Build",
+                .count = 1,
+                .allow_type = true,
+                .reason = "Zig build script type signature",
+                .remover = "none: build.zig build graph",
+            },
+            .{
+                .site = .{ .path = "packages/qsgate/build.zig", .decl = "build" },
+                .name = "std.Build.Step.Run.create",
+                .count = 2,
+                .reason = "direct Run step for expected-abort panic self-test executables",
+                .remover = "none: build.zig build graph",
+            },
+            .{
+                .site = .{ .path = "packages/qsgate/src/root.zig", .decl = "FailOnce.getStackTrace" },
+                .name = "std.debug.StackTrace",
+                .count = 1,
+                .allow_type = true,
+                .reason = "error-path test helper stack trace return type",
+                .remover = "none: test-only qsgate stack capture",
+            },
+            .{
+                .site = .{ .path = "packages/qsgate/src/root.zig", .decl = "FailOnce.alloc" },
+                .name = "std.debug.captureCurrentStackTrace",
+                .count = 1,
+                .reason = "capture induced allocation failure stack trace in FailOnce",
+                .remover = "none: test-only qsgate stack capture",
+            },
+            .{
+                .site = .{ .path = "packages/qsgate/src/root.zig", .decl = "run" },
+                .name = "std.debug.dumpStackTrace",
+                .count = 1,
+                .reason = "dump induced allocation failure stack trace on leak detection",
+                .remover = "none: test-only qsgate stack capture",
+            },
+            .{
                 .site = .{ .path = "packages/quickpack/build.zig", .decl = "createQpkModule" },
                 .name = "std.Build.Module",
-                .count = 8,
+                .count = 9,
                 .allow_type = true,
                 .reason = "Zig build script type signature",
                 .remover = "none: build.zig build graph",
@@ -9123,6 +9162,129 @@ pub const rows = [_]Row{
                     .{ .exact = "c_raw_probes" },
                     .{ .exact = "c_ffi" },
                 },
+            },
+        },
+    },
+    .{
+        .id = "EP-1-quickpack",
+        .added_by = "#962",
+        .scope = &.{"packages/quickpack/src/"},
+        .rule = .{
+            .error_path_coverage = .{
+                .package_name = "quickpack",
+                .test_roots = &.{
+                    "packages/quickpack/src/tests.zig",
+                    "packages/quickpack/src/lookup.zig",
+                },
+                .test_support = &.{
+                    "packages/quickpack/src/tests.zig",
+                    "packages/quickpack/src/store_tests.zig",
+                    "packages/quickpack/src/golden_tests.zig",
+                    "packages/quickpack/src/tools_tests.zig",
+                    "packages/quickpack/src/git_meta_tests.zig",
+                    "packages/quickpack/src/patcher_table_test.zig",
+                    "packages/quickpack/src/patcher_cases.zig",
+                },
+                .uncovered = &ep1_uncovered.quickpack,
+            },
+        },
+    },
+    .{
+        .id = "EP-1-qsyaml",
+        .added_by = "#962",
+        .scope = &.{"packages/qsyaml/src/"},
+        .rule = .{
+            .error_path_coverage = .{
+                .package_name = "qsyaml",
+                .test_roots = &.{
+                    "packages/qsyaml/src/qsyaml.zig",
+                    "packages/qsyaml/src/tests.zig",
+                    "packages/qsyaml/src/doc_parity_test.zig",
+                    "packages/qsyaml/src/json_cli.zig",
+                },
+                .test_support = &.{
+                    "packages/qsyaml/src/tests.zig",
+                    "packages/qsyaml/src/doc_parity_test.zig",
+                },
+                .uncovered = &ep1_uncovered.qsyaml,
+            },
+        },
+    },
+    .{
+        .id = "EP-1-quickdevice",
+        .added_by = "#962",
+        .scope = &.{"packages/quickdevice/src/"},
+        .rule = .{
+            .error_path_coverage = .{
+                .package_name = "quickdevice",
+                .test_roots = &.{
+                    "packages/quickdevice/src/root.zig",
+                    "packages/quickdevice/src/tests.zig",
+                    "packages/quickdevice/src/cabi_error.zig",
+                    "packages/quickdevice/src/devmatch.zig",
+                    "packages/quickdevice/src/objc_pool.zig",
+                    "packages/quickdevice/src/observe.zig",
+                    "packages/quickdevice/src/capability.zig",
+                },
+                .test_support = &.{
+                    "packages/quickdevice/src/tests.zig",
+                },
+                .uncovered = &ep1_uncovered.quickdevice,
+            },
+        },
+    },
+    .{
+        .id = "EP-1-quickformats",
+        .added_by = "#962",
+        .scope = &.{"packages/quickformats/src/"},
+        .rule = .{
+            .error_path_coverage = .{
+                .package_name = "quickformats",
+                .test_roots = &.{
+                    "packages/quickformats/src/root.zig",
+                    "packages/quickformats/src/tests.zig",
+                    "packages/quickformats/src/containers_test.zig",
+                },
+                .test_support = &.{
+                    "packages/quickformats/src/tests.zig",
+                    "packages/quickformats/src/containers_test.zig",
+                    "packages/quickformats/src/codec_edge_red_tests.zig",
+                },
+                .uncovered = &ep1_uncovered.quickformats,
+            },
+        },
+    },
+    .{
+        .id = "EP-1-groups",
+        .added_by = "#962",
+        .scope = &.{
+            "packages/groups/fusion/src/",
+            "packages/groups/fusion_gen_main.zig",
+            "packages/groups/fusion_zero_overhead_check.zig",
+        },
+        .rule = .{
+            .error_path_coverage = .{
+                .package_name = "groups_codegen",
+                .test_roots = &.{
+                    "packages/groups/fusion/src/root.zig",
+                    "packages/groups/fusion_gen_main.zig",
+                    "packages/groups/fusion_zero_overhead_check.zig",
+                },
+                .test_support = &.{},
+                .uncovered = &ep1_uncovered.groups_codegen,
+            },
+        },
+    },
+    .{
+        .id = "EP-1-zigcheck",
+        .added_by = "#962",
+        .scope = &.{"src/zigcheck/"},
+        .rule = .{
+            .error_path_coverage = .{
+                .package_name = "zigcheck",
+                .test_roots = &.{"src/zigcheck/tests.zig"},
+                .test_support = &.{"src/zigcheck/tests.zig"},
+                .uncovered = &ep1_uncovered.zigcheck,
             },
         },
     },

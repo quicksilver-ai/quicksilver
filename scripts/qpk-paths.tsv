@@ -9,6 +9,7 @@ metal_files	packages/backends/quickmetal
 metal_files	packages/fsopen
 metal_files	packages/groups
 metal_files	packages/qsenv
+metal_files	packages/qsgate
 metal_files	packages/qslifecycle
 metal_files	packages/qsyaml
 metal_files	packages/quickdevice
@@ -21,6 +22,7 @@ metal_files	scripts/qs_aot.zig
 metal_files	src
 qpk_packages	packages/fsopen
 qpk_packages	packages/qsenv
+qpk_packages	packages/qsgate
 qpk_packages	packages/qsyaml
 qpk_packages	packages/quickdevice
 qpk_packages	packages/quickpack
@@ -29,6 +31,7 @@ qpk_archive	build.zig
 qpk_archive	build.zig.zon
 qpk_archive	packages/fsopen
 qpk_archive	packages/qsenv
+qpk_archive	packages/qsgate
 qpk_archive	packages/qsyaml
 qpk_archive	packages/quickdevice
 qpk_archive	packages/quickpack
