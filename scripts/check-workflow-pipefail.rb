@@ -395,9 +395,13 @@ def check_pin_ref(file, key_path, pin_arg, job_host, pins, errs, required_kind: 
              else
                rows
              end
-  if required_kind && matching.none? { |_, k| k == required_kind }
-    kinds = matching.map(&:last).uniq.join(", ")
-    errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin #{pin_arg.inspect} has kind #{kinds.inspect}, expected #{required_kind.inspect}"
+  if required_kind
+    allowed_kinds = required_kind.is_a?(Array) ? required_kind : [required_kind]
+    if matching.none? { |_, k| allowed_kinds.include?(k) }
+      kinds = matching.map(&:last).uniq.join(", ")
+      expected_str = allowed_kinds.map(&:inspect).join(" or ")
+      errs << "#{file}: #{key_path}.run: fetch-pinned.sh pin #{pin_arg.inspect} has kind #{kinds.inspect}, expected #{expected_str}"
+    end
   end
 end
 
@@ -509,13 +513,53 @@ def check_fetch_pinned_calls(file, key_path, run_script, job_host, pins, errs)
         if pos.length != 1
           errs << "#{file}: #{key_path}.run: fetch-pinned.sh --verify requires exactly <name> (got #{fetch_args.inspect})"
         else
-          check_pin_ref(file, key_path, pos[0], effective_host, pins, errs, required_kind: "xcode-metal-toolchain")
+          check_pin_ref(file, key_path, pos[0], effective_host, pins, errs, required_kind: ["xcode-metal-toolchain", "llvm-aot-toolchain"])
         end
       when :fetch
         if pos.empty? || pos.length > 2
           errs << "#{file}: #{key_path}.run: fetch-pinned.sh takes only <name> [out] (got #{fetch_args.inspect})"
         else
           check_pin_ref(file, key_path, pos[0], effective_host, pins, errs, required_kind: "archive")
+        end
+      end
+    end
+  end
+end
+
+def check_apt_version_pins(file, key_path, run_script, errs)
+  return unless run_script.is_a?(String)
+  return unless run_script.match?(/\bapt(?:-get)?\b/)
+
+  run_script.gsub(/\\\r?\n/, " ").each_line do |raw_line|
+    line = raw_line.strip
+    next if line.empty? || line.start_with?("#")
+    next unless line.match?(/\bapt(?:-get)?\b/)
+
+    line.split(/(?:&&|\|\||;)/).each do |raw_seg|
+      seg = raw_seg.strip
+      next unless seg.match?(/\bapt(?:-get)?\b.*\binstall\b/)
+
+      begin
+        tokens = Shellwords.split(seg)
+      rescue ArgumentError
+        tokens = seg.split
+      end
+      install_idx = tokens.index("install")
+      next unless install_idx
+
+      skip_next = false
+      tokens[(install_idx + 1)..].each do |tok|
+        if skip_next
+          skip_next = false
+          next
+        end
+        if tok == "-o" || tok == "--option" || tok == "-t" || tok == "--target-release"
+          skip_next = true
+          next
+        end
+        next if tok.start_with?("-")
+        if tok.include?("=")
+          errs << "#{file}: #{key_path}.run: exact apt version pin #{tok.inspect} is forbidden; verify tool properties through scripts/ci/pins.tsv and fetch-pinned.sh --verify (#719)"
         end
       end
     end
@@ -572,6 +616,7 @@ def check_workflow(file, doc, names, pins, errs)
         if step.key?("run")
           check_step_shell(file, sp, step, job_run, wf_run, jp, errs)
           check_fetch_pinned_calls(file, sp, step["run"], job_host, pins, errs)
+          check_apt_version_pins(file, sp, step["run"], errs)
           collect_pinned_cache_dir_outputs(step, pinned_cache_dir_outputs)
         elsif step.key?("shell")
           errs << "#{file}: #{sp}.shell: shell on a step without run"
