@@ -22,6 +22,37 @@ private func writeFile(_ url: URL, _ contents: String) throws {
 }
 
 final class QuicksilverTests: XCTestCase {
+    func test0_GettersFailClosedWithoutRuntime() throws {
+        XCTAssertNil(
+            QuicksilverRuntime.loadedLibraryPath,
+            "test0_ must run before any test loads libquicksilver"
+        )
+        let savedQsLib = getenv("QUICKSILVER_LIB").map { String(cString: $0) }
+        let savedQpkLib = getenv("QPK_RUNTIME_LIB").map { String(cString: $0) }
+        defer {
+            if let v = savedQsLib { setenv("QUICKSILVER_LIB", v, 1) } else { unsetenv("QUICKSILVER_LIB") }
+            if let v = savedQpkLib { setenv("QPK_RUNTIME_LIB", v, 1) } else { unsetenv("QPK_RUNTIME_LIB") }
+        }
+        unsetenv("QPK_RUNTIME_LIB")
+        setenv("QUICKSILVER_LIB", "/nonexistent/quicksilver-971/libquicksilver.dylib", 1)
+
+        func expectNotFound<T>(_ label: String, _ body: () throws -> T) {
+            XCTAssertThrowsError(try body(), "\(label) must fail closed when runtime is missing") { err in
+                guard case QuicksilverError.libraryNotFound = err else {
+                    XCTFail("\(label): expected QuicksilverError.libraryNotFound, got \(err)")
+                    return
+                }
+            }
+        }
+
+        expectNotFound("abiVersion") { try QuicksilverRuntime.abiVersion }
+        expectNotFound("version") { try QuicksilverRuntime.version }
+        expectNotFound("discoverBackends") { try QuicksilverRuntime.discoverBackends() }
+        expectNotFound("isBackendLoaded") { try QuicksilverRuntime.isBackendLoaded(.metal) }
+        expectNotFound("backendName") { try QuicksilverRuntime.backendName(.metal) }
+        XCTAssertNil(QuicksilverRuntime.loadedLibraryPath)
+    }
+
     func testA_RuntimeResolveVectorTable() throws {
         let fm = FileManager.default
         let repoRoot = URL(fileURLWithPath: #filePath)
@@ -41,7 +72,10 @@ final class QuicksilverTests: XCTestCase {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || line.hasPrefix("#") { continue }
             let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-            XCTAssertEqual(parts.count, 6, "malformed vector row: \(line)")
+            guard parts.count == 6 else {
+                XCTFail("malformed vector row: \(line)")
+                continue
+            }
             rows.append((parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]))
         }
         XCTAssertEqual(rows.count, 32, "expected 32 shared runtime-resolve.tsv rows")
@@ -327,6 +361,65 @@ final class QuicksilverTests: XCTestCase {
             }
         }
 
+        // Empty QPK_RUNTIME_LIB falls through to QUICKSILVER_LIB (does not join cwd + "").
+        let stubTarget = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qs-empty-qpk-env-\(UUID().uuidString)")
+            .appendingPathComponent(QuicksilverRuntime.libraryFilename)
+        try writeFile(stubTarget, "stub\n")
+        defer { try? FileManager.default.removeItem(at: stubTarget.deletingLastPathComponent()) }
+        let resolvedFallthrough = try QuicksilverRuntime.findLibrary(
+            explicitPath: nil,
+            environment: ["QPK_RUNTIME_LIB": "", "QUICKSILVER_LIB": stubTarget.path],
+            currentDirectory: FileManager.default.currentDirectoryPath
+        )
+        XCTAssertEqual(canonicalPath(resolvedFallthrough), canonicalPath(stubTarget.path))
+
+        // Loading a library whose qs_abi_version() disagrees with the header fails closed with abiMismatch.
+        let abiTmp = FileManager.default.temporaryDirectory.appendingPathComponent("qs-abi-stub-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: abiTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: abiTmp) }
+        let stubSrc = abiTmp.appendingPathComponent("stub.c")
+        let stubDylib = abiTmp.appendingPathComponent(QuicksilverRuntime.libraryFilename)
+        let wrongABI: UInt32 = QuicksilverRuntime.expectedABIVersion + 97
+        try writeFile(stubSrc, """
+        #include <stddef.h>
+        #include <stdint.h>
+        uint32_t qs_abi_version(void) { return \(wrongABI)u; }
+        const char *qs_version_string(void) { return "0.0.0-stub"; }
+        const char *qs_ext_last_error(void) { return ""; }
+        int32_t qs_ext_init_backend(int32_t k) { (void)k; return 0; }
+        int32_t qs_ext_shutdown(void) { return 0; }
+        int32_t qs_backend_load(const char *p) { (void)p; return 0; }
+        int32_t qs_backend_discover(void) { return 0; }
+        int32_t qs_backend_is_loaded(uint8_t k) { (void)k; return 0; }
+        const char *qs_backend_name(uint8_t k) { (void)k; return NULL; }
+        void *qs_ext_arena_create(size_t n) { (void)n; return NULL; }
+        void qs_ext_arena_destroy(void *a) { (void)a; }
+        void qs_ext_arena_reset(void *a) { (void)a; }
+        size_t qs_ext_arena_used(void *a) { (void)a; return 0; }
+        size_t qs_ext_arena_high_water(void *a) { (void)a; return 0; }
+        void *qs_ext_graph_create(void) { return NULL; }
+        void qs_ext_graph_destroy(void *g) { (void)g; }
+        size_t qs_ext_graph_cmd_count(void *g) { (void)g; return 0; }
+        int32_t qs_ext_freeze(void) { return 0; }
+        int32_t qs_ext_op_count(size_t *out) { (void)out; return 0; }
+        int32_t qs_ext_has_op(const char *n) { (void)n; return 0; }
+        int32_t qs_ext_list_ops(char *b, size_t c, size_t *w, size_t *r) { (void)b; (void)c; (void)w; (void)r; return 0; }
+        """)
+        let cc = Process()
+        cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        cc.arguments = ["-shared", "-fPIC", stubSrc.path, "-o", stubDylib.path]
+        try cc.run()
+        cc.waitUntilExit()
+        XCTAssertEqual(cc.terminationStatus, 0, "failed to compile ABI mismatch stub dylib")
+        XCTAssertThrowsError(try QuicksilverRuntime.loadLibrary(at: stubDylib.path)) { err in
+            XCTAssertEqual(
+                err as? QuicksilverError,
+                .abiMismatch(expected: QuicksilverRuntime.expectedABIVersion, actual: wrongABI)
+            )
+        }
+        XCTAssertNil(QuicksilverRuntime.loadedLibraryPath)
+
         // Default resolution loads real libquicksilver dynamically and records its path.
         let expectedPath = try QuicksilverRuntime.findLibrary()
         try QuicksilverRuntime.loadLibrary()
@@ -341,21 +434,21 @@ final class QuicksilverTests: XCTestCase {
 
     func testVersionAndABI() throws {
         try QuicksilverRuntime.verifyABI()
-        XCTAssertEqual(QuicksilverRuntime.abiVersion, 2)
-        XCTAssertEqual(QuicksilverRuntime.version, "0.1.0")
+        XCTAssertEqual(try QuicksilverRuntime.abiVersion, 2)
+        XCTAssertEqual(try QuicksilverRuntime.version, "0.1.0")
     }
 
-    func testBackendDiscovery() {
+    func testBackendDiscovery() throws {
         XCTAssertEqual(BackendKind.metal.rawValue, 0)
         XCTAssertEqual(BackendKind.cuda.rawValue, 1)
         XCTAssertEqual(BackendKind.hip.rawValue, 2)
         XCTAssertEqual(BackendKind.rdna4HSA.rawValue, 3)
 
-        let count = QuicksilverRuntime.discoverBackends()
+        let count = try QuicksilverRuntime.discoverBackends()
         XCTAssertGreaterThanOrEqual(count, 0)
         for kind in BackendKind.allCases {
-            _ = QuicksilverRuntime.isBackendLoaded(kind)
-            _ = QuicksilverRuntime.backendName(kind)
+            _ = try QuicksilverRuntime.isBackendLoaded(kind)
+            _ = try QuicksilverRuntime.backendName(kind)
         }
     }
 

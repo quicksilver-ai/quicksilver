@@ -79,6 +79,10 @@ public enum QuicksilverRuntime {
     }
 
     /// Explicitly locate, `dlopen`, bind, and ABI-verify `libquicksilver`.
+    ///
+    /// Loading a second, different path replaces the active symbol table for subsequent calls
+    /// without `dlclose`-ing the earlier library (matching Python's loader); existing `Arena`
+    /// and `ReplayGraph` instances continue using the symbol table they were created with.
     public static func loadLibrary(at path: String? = nil) throws {
         _ = try RuntimeLibrary.shared.load(explicitPath: path)
     }
@@ -90,16 +94,19 @@ public enum QuicksilverRuntime {
 
     /// Runtime C ABI version reported by `libquicksilver`.
     public static var abiVersion: UInt32 {
-        guard let lib = try? RuntimeLibrary.shared.requireLoaded() else { return 0 }
-        return lib.qs_abi_version()
+        get throws {
+            let lib = try RuntimeLibrary.shared.requireLoaded()
+            return lib.qs_abi_version()
+        }
     }
 
     /// Semantic version string reported by `libquicksilver`.
     public static var version: String {
-        guard let lib = try? RuntimeLibrary.shared.requireLoaded(),
-              let cstr = lib.qs_version_string()
-        else { return "" }
-        return String(cString: cstr)
+        get throws {
+            let lib = try RuntimeLibrary.shared.requireLoaded()
+            guard let cstr = lib.qs_version_string() else { return "" }
+            return String(cString: cstr)
+        }
     }
 
     /// Last error message recorded by `libquicksilver`.
@@ -154,22 +161,21 @@ public enum QuicksilverRuntime {
 
     /// Discover and load backend extensions from `QUICKSILVER_BACKEND_PATH` and `.quickpack/backends`.
     @discardableResult
-    public static func discoverBackends() -> Int {
-        guard let lib = try? RuntimeLibrary.shared.requireLoaded() else { return 0 }
+    public static func discoverBackends() throws -> Int {
+        let lib = try RuntimeLibrary.shared.requireLoaded()
         return Int(lib.qs_backend_discover())
     }
 
     /// Returns `true` if a modular backend extension for `kind` is loaded.
-    public static func isBackendLoaded(_ kind: BackendKind) -> Bool {
-        guard let lib = try? RuntimeLibrary.shared.requireLoaded() else { return false }
+    public static func isBackendLoaded(_ kind: BackendKind) throws -> Bool {
+        let lib = try RuntimeLibrary.shared.requireLoaded()
         return lib.qs_backend_is_loaded(UInt8(kind.rawValue)) != 0
     }
 
     /// Returns the name of the loaded backend extension for `kind`, or `nil` if not loaded.
-    public static func backendName(_ kind: BackendKind) -> String? {
-        guard let lib = try? RuntimeLibrary.shared.requireLoaded(),
-              let cstr = lib.qs_backend_name(UInt8(kind.rawValue))
-        else { return nil }
+    public static func backendName(_ kind: BackendKind) throws -> String? {
+        let lib = try RuntimeLibrary.shared.requireLoaded()
+        guard let cstr = lib.qs_backend_name(UInt8(kind.rawValue)) else { return nil }
         return String(cString: cstr)
     }
 }
