@@ -1305,10 +1305,53 @@ pub fn makeTempDir(allocator: Allocator, parent: []const u8, prefix: []const u8)
     return path;
 }
 
+/// Creates a unique empty directory `<prefix><6-hex>` directly under `dir_fd` via `mkdirat(2)`
+/// (retrying on `EEXIST`) and returns its leaf name.
+pub fn makeTempDirAt(allocator: Allocator, dir_fd: Fd, prefix: []const u8) Error![:0]u8 {
+    if (!isSafePathComponent(prefix)) return Error.PathEscape;
+    const pid: u32 = @bitCast(c_sys.getpid());
+    var attempt: u32 = 0;
+    while (attempt < 64) : (attempt += 1) {
+        const seq = g_tmp_seq.fetchAdd(1, .monotonic);
+        const tag: u24 = @truncate((seq ^ (@as(u64, pid) << 8)) +% attempt);
+        const candidate = try std.fmt.allocPrintSentinel(allocator, "{s}{x:0>6}", .{ prefix, tag }, 0);
+        const rc = c_sys.mkdirat(dir_fd, candidate.ptr, 0o700);
+        if (rc == 0) return candidate;
+        const e = std.posix.errno(rc);
+        allocator.free(candidate);
+        if (e == .EXIST) continue;
+        return mapErrno(e);
+    }
+    return Error.Io;
+}
+
 /// Creates a symbolic link `link_path` (relative to `dir_fd`) pointing to `target`.
 pub fn createSymlinkAtZ(dir_fd: Fd, target: [:0]const u8, link_path: [:0]const u8) Error!void {
     const rc = c_sys.symlinkat(target.ptr, dir_fd, link_path.ptr);
     if (rc != 0) return mapErrno(std.posix.errno(rc));
+}
+
+/// Creates a unique symbolic link `<prefix><6-hex>` directly under `dir_fd` pointing to `target`
+/// (retrying on `EEXIST`) and returns its leaf name.
+pub fn createUniqueSymlinkAt(allocator: Allocator, dir_fd: Fd, prefix: []const u8, target: []const u8) Error![:0]u8 {
+    if (!isSafePathComponent(prefix)) return Error.PathEscape;
+    if (target.len == 0 or std.mem.indexOfScalar(u8, target, 0) != null) return Error.PathEscape;
+    const target_z = try allocator.dupeSentinel(u8, target, 0);
+    defer allocator.free(target_z);
+    const pid: u32 = @bitCast(c_sys.getpid());
+    var attempt: u32 = 0;
+    while (attempt < 64) : (attempt += 1) {
+        const seq = g_tmp_seq.fetchAdd(1, .monotonic);
+        const tag: u24 = @truncate((seq ^ (@as(u64, pid) << 8)) +% attempt);
+        const candidate = try std.fmt.allocPrintSentinel(allocator, "{s}{x:0>6}", .{ prefix, tag }, 0);
+        const rc = c_sys.symlinkat(target_z.ptr, dir_fd, candidate.ptr);
+        if (rc == 0) return candidate;
+        const e = std.posix.errno(rc);
+        allocator.free(candidate);
+        if (e == .EXIST) continue;
+        return mapErrno(e);
+    }
+    return Error.Io;
 }
 
 /// Unlinks a file (`remove_dir = false`) or empty directory (`remove_dir = true`) relative to `dir_fd`.
@@ -1366,6 +1409,17 @@ pub fn tryChmodFd(fd: Fd, mode: u32) void {
 /// Updates the permission mode bits of `name` under `dir_fd` via `fchmodat(2)`.
 pub fn chmodAtZ(dir_fd: Fd, name: [:0]const u8, mode: u32) Error!void {
     const rc = c_sys.fchmodat(dir_fd, name.ptr, @intCast(mode), 0);
+    if (rc != 0) return mapErrno(std.posix.errno(rc));
+}
+
+/// Updates the permission mode bits of directory `name` under `dir_fd` without following symlinks.
+/// Refuses symlinks (`Error.IsSymlink`) and non-directories (`Error.NotDir`).
+pub fn chmodDirNoFollowAtZ(dir_fd: Fd, name: [:0]const u8, mode: u32) Error!void {
+    const st = try statAtZ(dir_fd, name.ptr, false);
+    if (st.kind == .symlink) return Error.IsSymlink;
+    if (st.kind != .directory) return Error.NotDir;
+    const flags: c_int = if (builtin.os.tag == .macos) std.c.AT.SYMLINK_NOFOLLOW else 0;
+    const rc = c_sys.fchmodat(dir_fd, name.ptr, @intCast(mode), flags);
     if (rc != 0) return mapErrno(std.posix.errno(rc));
 }
 

@@ -869,3 +869,66 @@ test "fsopen (#909): failure, symlink, read-only-parent, absolute chdir, and OOM
     defer a.free(cur);
     try std.testing.expectEqualStrings(canon_root, cur);
 }
+
+test "fsopen: makeTempDirAt, createUniqueSymlinkAt, and chmodDirNoFollowAtZ" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(a, &tmp);
+    defer a.free(root);
+
+    var root_dir = try fsopen.openDir(a, fsopen.CWD, root, .{ .source = .typed, .max_bytes = 0 });
+    defer root_dir.close();
+
+    // makeTempDirAt creates distinct empty directories under root_dir.fd
+    const d1 = try fsopen.makeTempDirAt(a, root_dir.fd, ".trash-");
+    defer a.free(d1);
+    const d2 = try fsopen.makeTempDirAt(a, root_dir.fd, ".trash-");
+    defer a.free(d2);
+    try std.testing.expect(std.mem.startsWith(u8, d1, ".trash-"));
+    try std.testing.expect(std.mem.startsWith(u8, d2, ".trash-"));
+    try std.testing.expect(!std.mem.eql(u8, d1, d2));
+    const st1 = try fsopen.statNoFollow(a, root_dir.fd, d1);
+    try std.testing.expectEqual(fsopen.Kind.directory, st1.kind);
+
+    // Unsafe prefix refused
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.makeTempDirAt(a, root_dir.fd, "../bad-"));
+
+    // createUniqueSymlinkAt creates distinct symlinks pointing to target
+    const l1 = try fsopen.createUniqueSymlinkAt(a, root_dir.fd, ".qpk-tmp-", "/target/v1");
+    defer a.free(l1);
+    const l2 = try fsopen.createUniqueSymlinkAt(a, root_dir.fd, ".qpk-tmp-", "/target/v2");
+    defer a.free(l2);
+    try std.testing.expect(std.mem.startsWith(u8, l1, ".qpk-tmp-"));
+    try std.testing.expect(!std.mem.eql(u8, l1, l2));
+    const t1 = try fsopen.readLinkAt(a, root_dir.fd, l1);
+    defer a.free(t1);
+    try std.testing.expectEqualStrings("/target/v1", t1);
+    try std.testing.expectError(fsopen.Error.PathEscape, fsopen.createUniqueSymlinkAt(a, root_dir.fd, "a/b", "/target"));
+
+    // chmodDirNoFollowAtZ updates mode-000 directory, refuses symlink and regular file
+    try fsopen.chmodDirNoFollowAtZ(root_dir.fd, d1, 0o000);
+    const st_locked = try fsopen.statNoFollow(a, root_dir.fd, d1);
+    try std.testing.expectEqual(@as(u32, 0o000), st_locked.mode & 0o777);
+    try fsopen.chmodDirNoFollowAtZ(root_dir.fd, d1, 0o700);
+    const st_unlocked = try fsopen.statNoFollow(a, root_dir.fd, d1);
+    try std.testing.expectEqual(@as(u32, 0o700), st_unlocked.mode & 0o777);
+
+    // Symlink to directory must be refused with IsSymlink without changing target mode
+    try fsopen.chmodDirNoFollowAtZ(root_dir.fd, d2, 0o500);
+    try fsopen.createSymlinkAtZ(root_dir.fd, d2, "dir-link");
+    try std.testing.expectError(fsopen.Error.IsSymlink, fsopen.chmodDirNoFollowAtZ(root_dir.fd, "dir-link", 0o700));
+    const st_d2 = try fsopen.statNoFollow(a, root_dir.fd, d2);
+    try std.testing.expectEqual(@as(u32, 0o500), st_d2.mode & 0o777);
+    try fsopen.chmodDirNoFollowAtZ(root_dir.fd, d2, 0o700);
+
+    // Regular file must be refused with NotDir
+    try fsopen.replaceFile(a, root_dir.fd, "reg.txt", "ok", .{ .source = .project, .max_bytes = 0 });
+    try std.testing.expectError(fsopen.Error.NotDir, fsopen.chmodDirNoFollowAtZ(root_dir.fd, "reg.txt", 0o700));
+
+    try fsopen.unlinkAtZ(root_dir.fd, l1, false);
+    try fsopen.unlinkAtZ(root_dir.fd, l2, false);
+    try fsopen.unlinkAtZ(root_dir.fd, "dir-link", false);
+    try fsopen.unlinkAtZ(root_dir.fd, d1, true);
+    try fsopen.unlinkAtZ(root_dir.fd, d2, true);
+}

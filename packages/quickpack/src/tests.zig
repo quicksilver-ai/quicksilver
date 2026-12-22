@@ -3257,8 +3257,6 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
 
     const file_a = try std.fmt.allocPrintSentinel(alloc, "{s}/a.txt", .{root}, 0);
     defer alloc.free(file_a);
-    const file_b = try std.fmt.allocPrintSentinel(alloc, "{s}/b.txt", .{root}, 0);
-    defer alloc.free(file_b);
     Observer.reset();
     try activation.writeFileDurable(alloc, io, file_a, "alpha");
     try std.testing.expectEqual(@as(usize, 2), Observer.count);
@@ -3266,28 +3264,6 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[1]);
     try std.testing.expectEqual(expected_method, Observer.methods[0]);
     try std.testing.expectEqual(expected_method, Observer.methods[1]);
-
-    Observer.reset();
-    try activation.moveDurable(alloc, file_a, file_b);
-    try std.testing.expectEqual(@as(usize, 1), Observer.count);
-    try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[0]);
-    try std.testing.expectEqual(expected_method, Observer.methods[0]);
-
-    const dir_a = try std.fmt.allocPrintSentinel(alloc, "{s}/dir_a", .{root}, 0);
-    defer alloc.free(dir_a);
-    const dir_b = try std.fmt.allocPrintSentinel(alloc, "{s}/dir_b", .{root}, 0);
-    defer alloc.free(dir_b);
-    try cwd.createDirPath(io, dir_a);
-    try cwd.createDirPath(io, dir_b);
-    Observer.reset();
-    try activation.exchangeDurable(alloc, dir_a, dir_b);
-    try std.testing.expectEqual(@as(usize, 3), Observer.count);
-    try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[0]);
-    try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[1]);
-    try std.testing.expectEqual(activation.SyncKind.dir, Observer.kinds[2]);
-    try std.testing.expectEqual(expected_method, Observer.methods[0]);
-    try std.testing.expectEqual(expected_method, Observer.methods[1]);
-    try std.testing.expectEqual(expected_method, Observer.methods[2]);
 
     activation.sync_observer = null;
 
@@ -3519,7 +3495,7 @@ test "quickpack.activation: durable fsync ordering, Generation outcomes (P02/P03
     try activation.writeFileDurable(alloc, io, pending_path, "gen7");
     const live_z = try alloc.dupeSentinel(u8, live_dir, 0);
     defer alloc.free(live_z);
-    try activation.exchangeDurable(alloc, stage7, live_z);
+    try fsopen.exchangeZ(stage7, live_z);
     {
         var rec = try activation.Generation.open(alloc, io, cfg);
         defer rec.deinit();
@@ -4076,11 +4052,11 @@ test "#976: mode-000 live dir refuses Generation.open (IoFailed), allows openSca
         try std.testing.expect(std.mem.indexOf(u8, m_bytes, "name: demo976") != null);
     }
 
-    // With pending present: discardPendingJournal refuses with RecoveryRequired and leaves pending intact.
+    // With pending present: clearProject refuses with RecoveryRequired and leaves pending intact.
     const pending = try std.fmt.allocPrint(alloc, "{s}/pending", .{hist});
     defer alloc.free(pending);
     try cwd.writeFile(io, .{ .sub_path = pending, .data = "pending-mode000" });
-    try std.testing.expectError(error.RecoveryRequired, activation.discardPendingJournal(alloc, io, cfg));
+    try std.testing.expectError(error.RecoveryRequired, activation.Generation.clearProject(alloc, io, cfg));
     const kept = try cwd.readFileAlloc(io, pending, alloc, .limited(64));
     defer alloc.free(kept);
     try std.testing.expectEqualStrings("pending-mode000", kept);
@@ -9677,6 +9653,17 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
         }
     }.run;
 
+    const testFixtureLink = struct {
+        fn run(a: std.mem.Allocator, target: []const u8, path: []const u8) !void {
+            const target_z = try a.dupeSentinel(u8, target, 0);
+            defer a.free(target_z);
+            const path_z = try a.dupeSentinel(u8, path, 0);
+            defer a.free(path_z);
+            _ = try fsopen.unlinkOptionalAtZ(fsopen.CWD, path_z, false);
+            try fsopen.createSymlinkAtZ(fsopen.CWD, target_z, path_z);
+        }
+    }.run;
+
     const expandTokens = struct {
         fn run(
             a: std.mem.Allocator,
@@ -9787,18 +9774,18 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
                     try expected_libs.put(a, name, try makeSlot(a, io, sdir, "normal"));
                 } else if (std.mem.startsWith(u8, item, "current_alt:")) {
                     const name = item["current_alt:".len..];
-                    try activation.link(a, io, qp_home, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
+                    try testFixtureLink(a, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
                 } else if (std.mem.startsWith(u8, item, "tc_symlink_slot:")) {
                     const name = item["tc_symlink_slot:".len..];
                     const tc_real = try std.fmt.allocPrint(a, "{s}/tc_real", .{qp_home});
                     const sdir = try std.fmt.allocPrint(a, "{s}/quicksilver/{s}", .{ tc_real, name });
                     try slot_dirs.put(a, name, sdir);
                     try expected_libs.put(a, name, try makeSlot(a, io, sdir, "normal"));
-                    try activation.link(a, io, qp_home, tc_real, try std.fmt.allocPrint(a, "{s}/toolchains", .{qp_home}));
+                    try testFixtureLink(a, tc_real, try std.fmt.allocPrint(a, "{s}/toolchains", .{qp_home}));
                 } else if (std.mem.startsWith(u8, item, "current_tc_symlink:")) {
                     const name = item["current_tc_symlink:".len..];
                     const sym_slot = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/{s}", .{ qp_home, name });
-                    try activation.link(a, io, qp_home, sym_slot, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
+                    try testFixtureLink(a, sym_slot, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
                 } else if (std.mem.startsWith(u8, item, "pending_tc_symlink:")) {
                     const name = item["pending_tc_symlink:".len..];
                     const hdir = try std.fmt.allocPrint(a, "{s}/tc_real/quicksilver/.history/{s}", .{ qp_home, name });
@@ -9813,18 +9800,18 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
                     const name = item["store_symlink_to_pin:".len..];
                     const real_store = try std.fmt.allocPrint(a, "{s}/real_store", .{root});
                     try cwd_dir.createDirPath(io, real_store);
-                    try activation.link(a, io, real_store, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/runtime", .{real_store}));
-                    try activation.link(a, io, proj, real_store, try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj}));
+                    try testFixtureLink(a, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/runtime", .{real_store}));
+                    try testFixtureLink(a, real_store, try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj}));
                 } else if (std.mem.startsWith(u8, item, "pin_relative:")) {
                     const name = item["pin_relative:".len..];
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
                     const rel_target = try std.fmt.allocPrint(a, "../../qp_home/toolchains/quicksilver/{s}", .{name});
-                    try activation.link(a, io, store_d, rel_target, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, rel_target, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.startsWith(u8, item, "pin_to_file:")) {
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
-                    try activation.link(a, io, store_d, ex_lib, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, ex_lib, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.startsWith(u8, item, "home_slot:")) {
                     const name = item["home_slot:".len..];
                     const key = try std.fmt.allocPrint(a, "HOME_{s}", .{name});
@@ -9840,31 +9827,31 @@ test "runtime.resolve: shared vector table parity (packages/quickpack/testdata/r
                     const name = item["pin:".len..];
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
-                    try activation.link(a, io, store_d, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.eql(u8, item, "pin_dangling")) {
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
                     const bogus = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/nonexistent", .{qp_home});
-                    try activation.link(a, io, store_d, bogus, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, bogus, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.eql(u8, item, "pin_outside")) {
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
-                    try activation.link(a, io, store_d, try std.fmt.allocPrint(a, "{s}/outside_slot", .{root}), try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, try std.fmt.allocPrint(a, "{s}/outside_slot", .{root}), try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.startsWith(u8, item, "pin_chained:")) {
                     const name = item["pin_chained:".len..];
                     const hop = try std.fmt.allocPrint(a, "{s}/link_hop", .{qp_home});
-                    try activation.link(a, io, qp_home, slot_dirs.get(name).?, hop);
+                    try testFixtureLink(a, slot_dirs.get(name).?, hop);
                     const store_d = try std.fmt.allocPrint(a, "{s}/.quickpack", .{proj});
                     try cwd_dir.createDirPath(io, store_d);
-                    try activation.link(a, io, store_d, hop, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
+                    try testFixtureLink(a, hop, try std.fmt.allocPrint(a, "{s}/runtime", .{store_d}));
                 } else if (std.mem.startsWith(u8, item, "current:")) {
                     const name = item["current:".len..];
-                    try activation.link(a, io, qp_home, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
+                    try testFixtureLink(a, slot_dirs.get(name).?, try std.fmt.allocPrint(a, "{s}/current", .{qp_home}));
                 } else if (std.mem.startsWith(u8, item, "home_current:")) {
                     const name = item["home_current:".len..];
                     const key = try std.fmt.allocPrint(a, "HOME_{s}", .{name});
                     const uh_qp = try std.fmt.allocPrint(a, "{s}/.quickpack", .{user_home});
-                    try activation.link(a, io, uh_qp, slot_dirs.get(key).?, try std.fmt.allocPrint(a, "{s}/current", .{uh_qp}));
+                    try testFixtureLink(a, slot_dirs.get(key).?, try std.fmt.allocPrint(a, "{s}/current", .{uh_qp}));
                 } else if (std.mem.startsWith(u8, item, "pending:")) {
                     const name = item["pending:".len..];
                     const hdir = try std.fmt.allocPrint(a, "{s}/toolchains/quicksilver/.history/{s}", .{ qp_home, name });
@@ -10602,7 +10589,7 @@ test "quickpack.license (R2): Rust crate with LICENSE + LICENSE-MIT + LICENSE-AP
     try std.testing.expect(std.mem.indexOf(u8, bad_rep.block_reason.?, "could not be parsed") != null);
 }
 
-test "#966: prepareClean refuses symlinked .quickpack before touching journal, and discards stuck pending journal on real store" {
+test "#966: clearProject refuses symlinked .quickpack before touching journal, and removes real store cleanly" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const cwd = std.Io.Dir.cwd();
@@ -10626,20 +10613,21 @@ test "#966: prepareClean refuses symlinked .quickpack before touching journal, a
     try cwd.writeFile(io, .{ .sub_path = ".qpk-history/pending", .data = "version: 99\n" });
     try cwd.writeFile(io, .{ .sub_path = ".qpk-history/journal", .data = "v1\nstage=.qpk-history/missing\ninode=1\n" });
 
-    // 1. Symlinked `.quickpack`: prepareClean MUST fail closed BEFORE deleting `.qpk-history/pending` or `journal`.
+    // 1. Symlinked `.quickpack`: clearProject MUST fail closed BEFORE deleting `.qpk-history/pending` or `journal`.
     try cwd.symLink(io, ".quickpack-real", ".quickpack", .{ .is_directory = true });
-    try std.testing.expectError(error.RecoveryRequired, fetcher.prepareClean(alloc, io));
+    try std.testing.expectError(error.RecoveryRequired, activation.Generation.clearProject(alloc, io, fetcher.pkg_journal_cfg));
     const pend_st = try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/pending", .{ .source = .project, .max_bytes = 0 }, .file);
     try std.testing.expect(pend_st != null);
     const jour_st = try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/journal", .{ .source = .project, .max_bytes = 0 }, .file);
     try std.testing.expect(jour_st != null);
 
-    // 2. Real `.quickpack` directory: prepareClean discards stuck pending/journal cleanly.
+    // 2. Real `.quickpack` directory: clearProject discards stuck pending/journal and removes live store cleanly.
     try cwd.deleteFile(io, ".quickpack");
     try cwd.rename(".quickpack-real", cwd, ".quickpack", io);
-    try fetcher.prepareClean(alloc, io);
+    try activation.Generation.clearProject(alloc, io, fetcher.pkg_journal_cfg);
     try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/pending", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
     try std.testing.expect((try fsopen.statOptional(alloc, fsopen.CWD, ".qpk-history/journal", .{ .source = .project, .max_bytes = 0 }, .file)) == null);
+    try std.testing.expect((try fsopen.statAnyOptional(alloc, fsopen.CWD, ".quickpack", .{ .source = .project, .max_bytes = 0 })) == null);
 }
 
 test "#749: files: shape fetches 64-hex rev and symbolic ref from SHA-256 git repo" {
@@ -11757,4 +11745,256 @@ test "#466 P19: root license_policy change invalidates retained roots on filtere
         error.IncompleteResolution,
         resolution.checkFingerprint(&lf, &m_after_rm, triple, null, "qpk"),
     );
+}
+
+test "qpk publication class (T7): post-rename fsync fault in setPin returns .committed with error and useVersion does not switch current" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const runtime_mod = @import("runtime.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const old_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(old_cwd);
+    const old_cwd_z = try alloc.dupeSentinel(u8, old_cwd, 0);
+    defer alloc.free(old_cwd_z);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_abs);
+    const tmp_abs_z = try alloc.dupeSentinel(u8, tmp_abs, 0);
+    defer alloc.free(tmp_abs_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(tmp_abs_z.ptr));
+    defer _ = std.c.chdir(old_cwd_z.ptr);
+
+    const qp_home = try std.fmt.allocPrint(alloc, "{s}/qp-home", .{tmp_abs});
+    defer alloc.free(qp_home);
+    const tc_root = try std.fmt.allocPrint(alloc, "{s}/toolchains/quicksilver", .{qp_home});
+    defer alloc.free(tc_root);
+    const lib_name = runtime_mod.libFilename();
+
+    for ([_][]const u8{ "v1", "v2" }) |ver| {
+        const slot = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ tc_root, ver });
+        defer alloc.free(slot);
+        const bin_d = try std.fmt.allocPrint(alloc, "{s}/bin", .{slot});
+        defer alloc.free(bin_d);
+        const lib_d = try std.fmt.allocPrint(alloc, "{s}/lib", .{slot});
+        defer alloc.free(lib_d);
+        try cwd.createDirPath(io, bin_d);
+        try cwd.createDirPath(io, lib_d);
+        const bin_f = try std.fmt.allocPrint(alloc, "{s}/qpk", .{bin_d});
+        defer alloc.free(bin_f);
+        const lib_f = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ lib_d, lib_name });
+        defer alloc.free(lib_f);
+        const bin_bytes = try std.fmt.allocPrint(alloc, "#!/bin/sh\necho {s}\n", .{ver});
+        defer alloc.free(bin_bytes);
+        const lib_bytes = try std.fmt.allocPrint(alloc, "lib-{s}\n", .{ver});
+        defer alloc.free(lib_bytes);
+        try cwd.writeFile(io, .{ .sub_path = bin_f, .data = bin_bytes });
+        try cwd.writeFile(io, .{ .sub_path = lib_f, .data = lib_bytes });
+        const bin_sha = try fetcher.sha256File(alloc, bin_f);
+        const lib_sha = try fetcher.sha256Path(alloc, lib_d);
+        const rec = try runtime_mod.formatRuntimeRecord(
+            alloc,
+            ver,
+            "0000000000000000000000000000000000000000",
+            bin_sha,
+            lib_sha,
+        );
+        defer alloc.free(rec);
+        const marker = try std.fmt.allocPrint(alloc, "{s}/.qpk-runtime", .{slot});
+        defer alloc.free(marker);
+        try cwd.writeFile(io, .{ .sub_path = marker, .data = rec });
+    }
+
+    try cwd.createDirPath(io, ".quickpack");
+    const home_env: runtime_mod.HomeEnv = .{ .quickpack_home = qp_home, .home = null };
+
+    // Select v1 cleanly first.
+    {
+        var gen = try fetcher.openGeneration(alloc, io);
+        defer gen.deinit();
+        try runtime_mod.useVersion(alloc, io, home_env, "v1", &gen);
+    }
+    const v1_target = try std.fmt.allocPrint(alloc, "{s}/v1", .{tc_root});
+    defer alloc.free(v1_target);
+    const v2_target = try std.fmt.allocPrint(alloc, "{s}/v2", .{tc_root});
+    defer alloc.free(v2_target);
+
+    const Hook = struct {
+        var calls: usize = 0;
+        fn failOnPin(_: []const u8, to: []const u8) anyerror!void {
+            calls += 1;
+            if (std.mem.endsWith(u8, to, "/runtime")) return error.SyncFailed;
+        }
+    };
+
+    // 1. Direct Generation.setPin with post-rename fsync fault returns .committed + error.SyncFailed.
+    {
+        var gen = try fetcher.openGeneration(alloc, io);
+        defer gen.deinit();
+        Hook.calls = 0;
+        activation.test_post_move_hook = Hook.failOnPin;
+        defer activation.test_post_move_hook = null;
+        const res = gen.setPin(v2_target);
+        try std.testing.expectEqual(activation.Generation.Outcome.committed, res.outcome);
+        try std.testing.expectEqual(error.SyncFailed, res.err.?);
+        try std.testing.expectEqual(@as(usize, 1), Hook.calls);
+    }
+    // Reset pin back to v1 and exercise full useVersion order rule under post-rename fsync fault.
+    {
+        var gen = try fetcher.openGeneration(alloc, io);
+        defer gen.deinit();
+        const reset_res = gen.setPin(v1_target);
+        try std.testing.expectEqual(activation.Generation.Outcome.committed, reset_res.outcome);
+        try std.testing.expect(reset_res.err == null);
+    }
+
+    // 2. runtime.useVersion v2 under post-rename fsync fault: pin moves to v2, error returned,
+    //    and `~/.quickpack/current` is NOT switched (stays v1; setCurrent not called).
+    {
+        var gen = try fetcher.openGeneration(alloc, io);
+        defer gen.deinit();
+        Hook.calls = 0;
+        activation.test_post_move_hook = Hook.failOnPin;
+        defer activation.test_post_move_hook = null;
+        try std.testing.expectError(error.SyncFailed, runtime_mod.useVersion(alloc, io, home_env, "v2", &gen));
+        try std.testing.expectEqual(@as(usize, 1), Hook.calls);
+    }
+    const pin_after = try fsopen.readLinkAt(alloc, fsopen.CWD, ".quickpack/runtime");
+    defer alloc.free(pin_after);
+    try std.testing.expectEqualStrings(v2_target, pin_after);
+
+    const cur_link_path = try std.fmt.allocPrint(alloc, "{s}/current", .{qp_home});
+    defer alloc.free(cur_link_path);
+    const cur_after = try fsopen.readLinkAt(alloc, fsopen.CWD, cur_link_path);
+    defer alloc.free(cur_after);
+    try std.testing.expectEqualStrings(v1_target, cur_after);
+
+    // 3. Generation.setPin refuses when publish_state == .failed.
+    {
+        var gen = try fetcher.openGeneration(alloc, io);
+        defer gen.deinit();
+        gen.publish_state = .failed;
+        const refused = gen.setPin(v1_target);
+        try std.testing.expectEqual(activation.Generation.Outcome.not_started, refused.outcome);
+        try std.testing.expectEqual(error.PublishNotCommitted, refused.err.?);
+    }
+}
+
+test "qpk publication class (T12): sweepTrash deletes only .trash-* (including mode-000 subdirs without following symlinks)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const hist = try std.fmt.allocPrint(a, "{s}/.qpk-history", .{root});
+    const outside = try std.fmt.allocPrint(a, "{s}/outside-keep", .{root});
+
+    // Plant non-trash entries that MUST survive: qpk-XXXXXX/store/.qpk-lock, pending, journal, .qpk-other.
+    try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/qpk-abc123/store", .{hist}));
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/qpk-abc123/store/.qpk-lock", .{hist}), .data = "lock\n" });
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/pending", .{hist}), .data = "p\n" });
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/journal", .{hist}), .data = "j\n" });
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/.qpk-other", .{hist}), .data = "o\n" });
+
+    // Plant an external directory with mode 0500 and a secret file, symlinked from inside `.trash-dir`.
+    try cwd.createDirPath(io, outside);
+    const outside_secret = try std.fmt.allocPrint(a, "{s}/secret.txt", .{outside});
+    try cwd.writeFile(io, .{ .sub_path = outside_secret, .data = "must-survive\n" });
+    try fsopen.chmodDirPath(alloc, outside, 0o500);
+    defer fsopen.chmodDirPath(alloc, outside, 0o755) catch {};
+
+    // Plant `.trash-dir` containing a nested mode-000 directory, a mode-0500 directory, and a symlink to `outside`.
+    const trash_dir = try std.fmt.allocPrint(a, "{s}/.trash-dir001", .{hist});
+    const nested_500 = try std.fmt.allocPrint(a, "{s}/sub500", .{trash_dir});
+    const nested_000 = try std.fmt.allocPrint(a, "{s}/sub000", .{nested_500});
+    try cwd.createDirPath(io, nested_000);
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/deep.txt", .{nested_000}), .data = "x\n" });
+    const link_in_trash = try std.fmt.allocPrintSentinel(a, "{s}/ext-link", .{trash_dir}, 0);
+    const outside_z = try a.dupeSentinel(u8, outside, 0);
+    try fsopen.createSymlinkAtZ(fsopen.CWD, outside_z, link_in_trash);
+
+    // Plant a direct symlink `.trash-link01` (as left by crash:pin-staged).
+    const trash_link = try std.fmt.allocPrintSentinel(a, "{s}/.trash-link01", .{hist}, 0);
+    try fsopen.createSymlinkAtZ(fsopen.CWD, outside_z, trash_link);
+
+    // Lock nested directories to 000 and 0500 after populating.
+    try fsopen.chmodDirPath(alloc, nested_000, 0o000);
+    try fsopen.chmodDirPath(alloc, nested_500, 0o500);
+
+    var hdir = try fsopen.openDir(alloc, fsopen.CWD, hist, .{ .source = .project, .max_bytes = 0 });
+    defer hdir.close();
+    const removed = try activation.sweepTrash(alloc, hdir.fd);
+    try std.testing.expectEqual(@as(usize, 2), removed);
+
+    // Both `.trash-*` entries are gone.
+    try std.testing.expect((try fsopen.statAnyOptional(alloc, hdir.fd, ".trash-dir001", .{ .source = .walk, .max_bytes = 0 })) == null);
+    try std.testing.expect((try fsopen.statAnyOptional(alloc, hdir.fd, ".trash-link01", .{ .source = .walk, .max_bytes = 0 })) == null);
+
+    // Every non-trash entry survived.
+    try std.testing.expect((try fsopen.statOptional(alloc, hdir.fd, "qpk-abc123/store/.qpk-lock", .{ .source = .project, .max_bytes = 0 }, .file)) != null);
+    try std.testing.expect((try fsopen.statOptional(alloc, hdir.fd, "pending", .{ .source = .walk, .max_bytes = 0 }, .file)) != null);
+    try std.testing.expect((try fsopen.statOptional(alloc, hdir.fd, "journal", .{ .source = .walk, .max_bytes = 0 }, .file)) != null);
+    try std.testing.expect((try fsopen.statOptional(alloc, hdir.fd, ".qpk-other", .{ .source = .walk, .max_bytes = 0 }, .file)) != null);
+
+    // External symlink target was neither deleted nor chmod'd.
+    const out_st = try fsopen.statNoFollow(alloc, fsopen.CWD, outside);
+    try std.testing.expectEqual(@as(u32, 0o500), out_st.mode & 0o777);
+    const secret_bytes = try fsopen.readAlloc(alloc, fsopen.CWD, outside_secret, .{ .source = .project, .max_bytes = 64 });
+    defer alloc.free(secret_bytes);
+    try std.testing.expectEqualStrings("must-survive\n", secret_bytes);
+}
+
+test "qpk publication class (T13 & setCurrent): clearProject edge cases and setCurrent temp cleanup" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const old_cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(old_cwd);
+    const old_cwd_z = try alloc.dupeSentinel(u8, old_cwd, 0);
+    defer alloc.free(old_cwd_z);
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_abs);
+    const tmp_abs_z = try alloc.dupeSentinel(u8, tmp_abs, 0);
+    defer alloc.free(tmp_abs_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(tmp_abs_z.ptr));
+    defer _ = std.c.chdir(old_cwd_z.ptr);
+
+    // 1. clearProject with `.quickpack` and NO `.qpk-history` succeeds and removes `.quickpack`.
+    try cwd.createDirPath(io, ".quickpack/sub");
+    try cwd.writeFile(io, .{ .sub_path = ".quickpack/sub/f.txt", .data = "hi\n" });
+    try activation.Generation.clearProject(alloc, io, fetcher.pkg_journal_cfg);
+    try std.testing.expect((try fsopen.statAnyOptional(alloc, fsopen.CWD, ".quickpack", .{ .source = .project, .max_bytes = 0 })) == null);
+
+    // 2. clearProject with NO `.quickpack` succeeds.
+    try activation.Generation.clearProject(alloc, io, fetcher.pkg_journal_cfg);
+
+    // 3. setCurrent refuses directory at `<home>/current` without leaving `.qpk-tmp-*` leftovers.
+    const home = try std.fmt.allocPrint(alloc, "{s}/home", .{tmp_abs});
+    defer alloc.free(home);
+    const cur_dir = try std.fmt.allocPrint(alloc, "{s}/current", .{home});
+    defer alloc.free(cur_dir);
+    try cwd.createDirPath(io, cur_dir);
+    const bad_res = activation.setCurrent(alloc, home, "/some/v1");
+    try std.testing.expectEqual(activation.Generation.Outcome.not_started, bad_res.outcome);
+    try std.testing.expectEqual(error.DestinationNotSymlink, bad_res.err.?);
+
+    var hdir = try fsopen.openDir(alloc, fsopen.CWD, home, .{ .source = .typed, .max_bytes = 0 });
+    defer hdir.close();
+    var it = try fsopen.iterate(alloc, hdir.fd);
+    defer it.deinit();
+    while (try it.next()) |ent| {
+        try std.testing.expect(!std.mem.startsWith(u8, ent.name, ".qpk-tmp-"));
+    }
 }

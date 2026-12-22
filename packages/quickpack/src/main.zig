@@ -2301,7 +2301,7 @@ fn cmdRuntimeUse(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
             try runtime_mod.checkToolchainPin(tc.quicksilver, ver);
         }
     }
-    try runtime_mod.useVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ver);
+    try runtime_mod.useVersion(ctx.gpa, ctx.io, ctx.cli_env.homeEnv(), ver, &gen);
 }
 
 fn cmdRuntimeRollback(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
@@ -2359,9 +2359,12 @@ fn cmdRuntimeInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         std.debug.print("Runtime compilation requires --allow-builds and a commit-bound approval (--commit <sha> or `qpk runtime approve <version> --commit <sha>`).\n", .{});
         return error.BuildApprovalRequired;
     }
+    // Order rule step 1: preflight version and both link destinations BEFORE building (T9).
+    if (!manifest.isSafeName(ver) or ver[0] == '.' or !manifest.isSafeGitUrl(repo)) return error.InvalidArgs;
+    _ = try runtime_mod.preflightUseDestinations(allocator, ctx.cli_env.homeEnv());
     const installed_dir = try runtime_mod.installVersion(allocator, io, ctx.cli_env.homeEnv(), ctx.cli_env.buildPath(), ver, repo, expected_commit, ctx.cli_env.toolEnv());
     allocator.free(installed_dir);
-    try runtime_mod.useVersion(allocator, io, ctx.cli_env.homeEnv(), ver);
+    try runtime_mod.useVersion(allocator, io, ctx.cli_env.homeEnv(), ver, &gen);
 }
 
 fn trimTrailingSlashes(path: []const u8) []const u8 {
@@ -2916,8 +2919,7 @@ fn cmdSkillInstall(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
 
 fn cmdClean(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
     _ = parsed;
-    try fetcher.prepareClean(ctx.gpa, ctx.io);
-    try std.Io.Dir.cwd().deleteTree(ctx.io, manifest.STORE_DIR);
+    try activation.Generation.clearProject(ctx.gpa, ctx.io, fetcher.pkg_journal_cfg);
     std.debug.print("qpk: removed '{s}/'\n", .{manifest.STORE_DIR});
 }
 
