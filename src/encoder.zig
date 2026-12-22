@@ -1189,11 +1189,11 @@ pub const Encoder = struct {
         try self.verifyLive(false);
         if (self.recorder != null) return Error.UnsupportedOperation;
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
-        self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
         if (self.raw) |raw| {
             try self.addHoldFast(owner_hold, buf_handle);
             self.vt.encSetBuffer(raw, buf_handle, offset, index);
         }
+        self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
     }
 
     pub fn setBuffer(self: *Encoder, buf_handle: *anyopaque, offset: usize, index: u32) Error!void {
@@ -1248,7 +1248,6 @@ pub const Encoder = struct {
         try self.verifyLive(false);
         if (index >= types.MAX_METAL_BUFFERS) return Error.BufferSlotOverflow;
         if (tensor.mtl_buf) |b| {
-            self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
             if (self.raw) |raw| {
                 if (tensor.owner) |own| {
                     try self.addHoldFast(own, b);
@@ -1272,6 +1271,7 @@ pub const Encoder = struct {
                     .binding = sb,
                 };
             }
+            self.bound_inline_mask &= ~(@as(u32, 1) << @as(u5, @intCast(index)));
         } else if (tensor.inline_ptr) |p| {
             const nb = tensor.nbytes();
             if (nb == 0 or nb > types.MAX_INLINE_BYTES) return Error.InvalidShape;
