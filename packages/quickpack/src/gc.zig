@@ -76,17 +76,20 @@ fn protect(slots: *Slots, start: ?[]const u8) !void {
     }
 }
 
-// A slot with unknown metadata, a pin, or an incomplete staging tree is
-// retained. Only published snapshots have an embedded lock. After rollback
-// the displaced store can point to its own slot, so reachability starts
-// exclusively from real roots, never from every predecessor reference.
+// A slot with unknown metadata, a `<slot>/.pin` marker (outside the hashed
+// `store/` tree so pinning never breaks rollback digests), or an incomplete
+// staging tree is retained. Only published snapshots have an embedded lock.
+// After `qpk rollback` swaps a slot's `store/`, its `<slot>/.pin` stays on the
+// slot and protects the generation now in that slot, and the displaced store
+// can point to its own slot, so reachability starts exclusively from real
+// roots, never from every predecessor reference.
 fn inspect(a: Allocator, path: [:0]const u8) !Slot {
     var slot = Slot{ .path = path, .parent = null, .keep = true };
     const store = try child(a, path, "store");
     if (try kind(a, store) != .directory) return slot;
     slot.parent = try previous(a, store);
     if (try kind(a, try child(a, store, ".qpk-lock")) != .file) return slot;
-    if (try kind(a, try child(a, store, ".pin")) != null) return slot;
+    if (try kind(a, try child(a, path, ".pin")) != null) return slot;
     var dir = try fsopen.openDir(a, fsopen.CWD, path, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
     var it = try fsopen.iterate(a, dir.fd);

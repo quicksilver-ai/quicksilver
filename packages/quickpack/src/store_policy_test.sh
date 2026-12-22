@@ -1433,4 +1433,56 @@ ln -s "$work/proj976-outside" .quickpack
 reject_code 2 "$qpk" scan .
 grep -Fq "symlink-detected" log
 
+# (9) #976 rollback follow-up: regular file and symlink at .quickpack with a previous generation
+#     present MUST fail closed with PathEscape and the unified store-path message (not NoPreviousInstallation).
+rb976="$work/proj976-rollback-wrongtype"
+mkdir -p "$rb976/upstream" "$rb976/outside"
+printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > "$rb976/upstream/LICENSE"
+cat > "$rb976/quickpack.yaml" <<YAML
+package:
+  name: rb976
+  version: 0.1.0
+libs:
+  fixture:
+    source: path
+    path: upstream
+YAML
+cd "$rb976"
+printf 'one\n' > upstream/data
+"$qpk" install --endpoint cpu >log 2>&1
+printf 'two\n' > upstream/data
+"$qpk" install --endpoint cpu >log 2>&1
+prev_slot=$(cat .quickpack/.qpk-previous)
+test -d ".qpk-history/$prev_slot/store"
+
+rm -rf .quickpack
+printf 'regular-file-store\n' > .quickpack
+reject "$qpk" rollback
+grep -Fq "PathEscape" log || {
+    echo "FAIL [#976 rollback regular-file]: missing PathEscape" >&2
+    cat log >&2
+    exit 1
+}
+grep -Fq "cannot use '.quickpack' (is a symlink or wrong type)" log || {
+    echo "FAIL [#976 rollback regular-file]: missing unified wrong-type message" >&2
+    cat log >&2
+    exit 1
+}
+test -d ".qpk-history/$prev_slot/store"
+
+rm -f .quickpack
+ln -s "$rb976/outside" .quickpack
+reject "$qpk" rollback
+grep -Fq "PathEscape" log || {
+    echo "FAIL [#976 rollback symlink]: missing PathEscape" >&2
+    cat log >&2
+    exit 1
+}
+grep -Fq "cannot use '.quickpack' (is a symlink or wrong type)" log || {
+    echo "FAIL [#976 rollback symlink]: missing unified wrong-type message" >&2
+    cat log >&2
+    exit 1
+}
+test -d ".qpk-history/$prev_slot/store"
+
 echo "Store path owner policy checks passed"
