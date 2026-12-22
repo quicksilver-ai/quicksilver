@@ -388,6 +388,18 @@ pub fn build(b: *std.Build) void {
     });
     const fsopen_mod = fsopen_dep.module("fsopen");
 
+    // Single-owner Objective-C autorelease-pool call boundary (`objc_pool`, #906).
+    const objc_pool_mod = b.addModule("objc_pool", .{
+        .root_source_file = b.path("src/objc_pool.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (target.result.os.tag == .macos) {
+        attachMacosSdkPaths(b, objc_pool_mod, target);
+        objc_pool_mod.linkFramework("Foundation", .{});
+    }
+
     // Single-owner hardware observer module (`qd_observe`: layout-pinned against qd_observe.h).
     const qd_observe_tc = b.addTranslateC(.{
         .root_source_file = b.path("src/c/qd_observe.h"),
@@ -402,6 +414,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "qd_observe_c", .module = qd_observe_c_mod },
+            .{ .name = "objc_pool", .module = objc_pool_mod },
         },
     });
     attachObserverMetal(b, qd_observe_mod, target);
@@ -537,6 +550,12 @@ pub fn build(b: *std.Build) void {
     });
     const run_devmatch_tests = b.addRunArtifact(devmatch_tests);
 
+    const objc_pool_tests = b.addTest(.{
+        .name = "objc-pool-unit-test",
+        .root_module = objc_pool_mod,
+    });
+    const run_objc_pool_tests = b.addRunArtifact(objc_pool_tests);
+
     const qd_observe_tests = b.addTest(.{
         .name = "qd-observe-unit-test",
         .root_module = qd_observe_mod,
@@ -573,6 +592,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run headless CPU unit tests for quickdevice");
     test_step.dependOn(&run_cabi_error_tests.step);
     test_step.dependOn(&run_devmatch_tests.step);
+    test_step.dependOn(&run_objc_pool_tests.step);
     test_step.dependOn(&run_qd_observe_tests.step);
     test_step.dependOn(&run_capability_tests.step);
     test_step.dependOn(&run_unit_tests.step);

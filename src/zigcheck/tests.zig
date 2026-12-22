@@ -3226,12 +3226,12 @@ test "FS-1, FS-2, FS-D: live table invariants and FS-1 red/green fixtures" {
     // 6 OUT-W writer entries (#369) + 6 production raw path-op FS-N entries (#909).
     try std.testing.expectEqual(@as(usize, 12), temp_follow_up_count);
 
-    // FS-N5 whole-repo extern gate invariants (39 allow rows after plugin_boundary consolidation + diag proc_pid_rusage, 12 follow-up #909 rows, 2 owner rows).
+    // FS-N5 whole-repo extern gate invariants (35 allow rows after observe.zig + objc_pool.zig owner rows, 12 follow-up #909 rows, 4 owner rows).
     try std.testing.expectEqual(@as(usize, 1), fsn5_live.scope.len);
     try std.testing.expectEqualStrings("", fsn5_live.scope[0]);
     try std.testing.expect(!fsn5_live.include_tests);
-    try std.testing.expectEqual(@as(usize, 2), fsn5_live.rule.extern_gate.owner_rows.len);
-    try std.testing.expectEqual(@as(usize, 39), fsn5_live.allow.len);
+    try std.testing.expectEqual(@as(usize, 4), fsn5_live.rule.extern_gate.owner_rows.len);
+    try std.testing.expectEqual(@as(usize, 35), fsn5_live.allow.len);
     var fsn5_follow_up_count: usize = 0;
     for (fsn5_live.allow) |al| {
         try std.testing.expect(al.name != null and al.name.?.len > 0);
@@ -4382,6 +4382,8 @@ fn runExternGateFixture(
         .{ .path = "src/backend/registry.zig", .src = "pub const X = 0;\n" },
         .{ .path = "src/backend/backend.zig", .src = "pub const X = 0;\n" },
         .{ .path = "src/backend/metal.zig", .src = "pub extern \"c\" fn qs_buffer_create() void;\n" },
+        .{ .path = "packages/quickdevice/src/observe.zig", .src = "const c_ffi = struct { pub extern \"c\" fn qd_observe(p: ?*anyopaque) c_int; };\n" },
+        .{ .path = "packages/quickdevice/src/objc_pool.zig", .src = "const raw_pool = struct { extern \"c\" fn objc_autoreleasePoolPush() ?*anyopaque; };\n" },
         .{ .path = "src/plugin_boundary.zig", .src = "extern \"c\" fn dlopen(p: [*:0]const u8, f: c_int) ?*anyopaque;\n" },
     };
 
@@ -6467,6 +6469,153 @@ test "STDIO-1: refuses positional writers on stdout/stderr (direct, aliased, @fi
         try expectCleanParse(a, src);
         var rep = try zc.checkSource(a, "packages/quickserve/src/fixture.zig", src, &single, NO_ALLOW);
         defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+}
+
+test "OBJC-POOL-1/2/3: extern prefix gate, translate-c alias gate, and raw container confinement (#906)" {
+    const a = std.testing.allocator;
+
+    // 1. OBJC-POOL-1: prefix-matched extern_gate (include_tests = true).
+    {
+        const row = findLiveRow("OBJC-POOL-1") orelse return error.MissingObjcPool1Row;
+        try std.testing.expect(row.include_tests);
+        const single = [_]zc.Row{row};
+
+        const red_cases = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "src/other.zig", .src = "extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque;\n" },
+            .{ .path = "src/other.zig", .src = "test \"t\" {\n    const S = struct { extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque; };\n    _ = S;\n}\n" },
+            .{ .path = "src/other.zig", .src = "pub fn f() *const anyopaque { return @extern(*const anyopaque, .{ .name = \"qs_buffer_alloc\" }); }\n" },
+            .{ .path = "src/other.zig", .src = "test \"t\" { _ = @extern(*const anyopaque, .{ .name = \"qd_observe\" }); }\n" },
+            .{ .path = "src/other.zig", .src = "extern \"c\" fn objc_autoreleasePoolPush() ?*anyopaque;\n" },
+            .{ .path = "src/backend/metal.zig", .src = "extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque;\n" },
+            .{ .path = "src/backend/metal.zig", .src = "pub const c_raw = struct { pub extern \"c\" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque; };\n" },
+            .{ .path = "packages/quickdevice/src/observe.zig", .src = "pub const c_ffi = struct { pub extern \"c\" fn qd_observe(p: ?*anyopaque) c_int; };\n" },
+            .{ .path = "packages/quickdevice/src/objc_pool.zig", .src = "const raw_pool = struct { pub extern \"c\" fn objc_autoreleasePoolPush() ?*anyopaque; };\n" },
+            .{ .path = "src/other.zig", .src = "pub fn f(comptime n: []const u8) *const anyopaque { return @extern(*const anyopaque, .{ .name = n }); }\n" },
+        };
+        for (red_cases) |c| {
+            try expectCleanParse(a, c.src);
+            var rep = try zc.checkSource(a, c.path, c.src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "OBJC-POOL-1"));
+        }
+
+        // Green cases: private owner containers and unrelated extern prefixes (ignored by OBJC-POOL-1).
+        const green_metal =
+            \\const c_raw = struct { pub extern "c" fn qs_buffer_alloc(dev: ?*anyopaque, len: usize) ?*anyopaque; };
+            \\const c_raw_probes = struct { pub extern "c" fn qs_metal_probe() void; };
+            \\
+        ;
+        const green_obs =
+            \\const c_ffi = struct { pub extern "c" fn qd_observe(p: ?*anyopaque) c_int; };
+            \\
+        ;
+        const green_pool =
+            \\const raw_pool = struct { extern "c" fn objc_autoreleasePoolPush() ?*anyopaque; };
+            \\
+        ;
+        const green_unrelated = "extern \"c\" fn qs_backend_probe() c_int;\n";
+        for ([_][]const u8{ green_metal, green_obs, green_pool, green_unrelated }) |s| try expectCleanParse(a, s);
+
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        try zc.rules.checkBytes(a, "src/backend/metal.zig", green_metal, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickdevice/src/observe.zig", green_obs, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickdevice/src/objc_pool.zig", green_pool, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "src/other.zig", green_unrelated, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+
+    // 2. OBJC-POOL-2: translate-c qs_metal_c / qd_observe_c alias member gate (include_tests = true).
+    {
+        const row = findLiveRow("OBJC-POOL-2") orelse return error.MissingObjcPool2Row;
+        try std.testing.expect(row.include_tests);
+        const single = [_]zc.Row{row};
+
+        const red_cases = [_][]const u8{
+            "const qs_metal_c = @import(\"qs_metal_c\");\npub fn f(d: ?*anyopaque) ?*anyopaque { return qs_metal_c.qs_buffer_alloc(d, 16); }\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\ntest \"t\" { _ = qs_metal_c.qs_buffer_alloc(null, 16); }\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\npub const fp = qs_metal_c.qs_buffer_alloc;\n",
+            "const qd_observe_c = @import(\"qd_observe_c\");\npub fn f(p: ?*anyopaque) c_int { return qd_observe_c.qd_observe(p); }\n",
+            "pub fn f(d: ?*anyopaque) ?*anyopaque { return @import(\"qs_metal_c\").qs_buffer_alloc(d, 16); }\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\npub fn f() void { _ = @field(qs_metal_c, \"qs_buffer_alloc\"); }\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\npub fn f(comptime n: []const u8) void { _ = @field(qs_metal_c, n); }\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\nconst m2 = qs_metal_c;\npub const X = m2.QS_METAL_RC_OK;\n",
+            "pub const qs_metal_c = @import(\"qs_metal_c\");\n",
+            "const qs_metal_c = @import(\"qs_metal_c\");\npub fn f() void { _ = qs_metal_c.QsFakeFn(); }\n",
+        };
+        for (red_cases) |src| {
+            try expectCleanParse(a, src);
+            var rep = try zc.checkSource(a, "src/backend/metal.zig", src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "OBJC-POOL-2"));
+        }
+
+        const green_src =
+            \\const qs_metal_c = @import("qs_metal_c");
+            \\const qd_observe_c = @import("qd_observe_c");
+            \\const has_probe = @hasDecl(qs_metal_c, "qs_metal_set_residency_refresh_ms_override");
+            \\const T1 = qs_metal_c.QsMetalReplayCmd;
+            \\const T2 = qd_observe_c.QdObservation;
+            \\const RC = qs_metal_c.QS_METAL_RC_OK;
+            \\const N = @typeInfo(qs_metal_c).@"struct".decls.len;
+            \\
+        ;
+        try expectCleanParse(a, green_src);
+        var rep = try zc.checkSource(a, "src/backend/metal.zig", green_src, &single, NO_ALLOW);
+        defer rep.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
+    }
+
+    // 3. OBJC-POOL-3: raw container identifiers confined to own decls and Caller instantiations.
+    {
+        const row = findLiveRow("OBJC-POOL-3") orelse return error.MissingObjcPool3Row;
+        try std.testing.expect(row.include_tests);
+        const single = [_]zc.Row{row};
+
+        const red_cases = [_]struct { path: []const u8, src: []const u8 }{
+            .{ .path = "src/backend/metal.zig", .src = "const c_raw = struct {};\npub fn f() void { _ = c_raw.qs_buffer_alloc; }\n" },
+            .{ .path = "src/backend/metal.zig", .src = "const c_raw = struct {};\ntest \"t\" { _ = c_raw.qs_buffer_alloc; }\n" },
+            .{ .path = "src/backend/metal.zig", .src = "const c_raw_probes = struct {};\npub fn f() void { _ = c_raw_probes.qs_metal_probe; }\n" },
+            .{ .path = "packages/quickdevice/src/observe.zig", .src = "const c_ffi = struct {};\npub fn f() void { _ = c_ffi.qd_observe; }\n" },
+            .{ .path = "packages/quickdevice/src/observe.zig", .src = "const c_ffi = struct {};\ntest \"t\" { _ = c_ffi.qd_observe; }\n" },
+        };
+        for (red_cases) |c| {
+            try expectCleanParse(a, c.src);
+            var rep = try zc.checkSource(a, c.path, c.src, &single, NO_ALLOW);
+            defer rep.deinit(a);
+            try std.testing.expect(hasFindingId(&rep, "OBJC-POOL-3"));
+        }
+
+        const green_metal =
+            \\const c_raw = struct {};
+            \\const c_raw_probes = struct {};
+            \\const C = objc_pool.Caller(c_raw, &.{});
+            \\const CP = objc_pool.Caller(c_raw_probes, &.{});
+            \\const CP_measure = objc_pool.Caller(c_raw_probes, &.{});
+            \\const C_bench = objc_pool.Caller(c_raw, &.{});
+            \\pub fn f() void { _ = C; _ = CP; _ = CP_measure; _ = C_bench; }
+            \\
+        ;
+        const green_obs =
+            \\const c_ffi = struct {};
+            \\const C = objc_pool.Caller(c_ffi, &.{});
+            \\pub fn f() void { _ = C; }
+            \\
+        ;
+        try expectCleanParse(a, green_metal);
+        try expectCleanParse(a, green_obs);
+        var rep: zc.Report = .{};
+        defer rep.deinit(a);
+        var st = try zc.rules.RunState.init(a, &single, NO_ALLOW);
+        defer st.deinit(a);
+        try zc.rules.checkBytes(a, "src/backend/metal.zig", green_metal, &single, NO_ALLOW, &st, &rep);
+        try zc.rules.checkBytes(a, "packages/quickdevice/src/observe.zig", green_obs, &single, NO_ALLOW, &st, &rep);
+        try st.finalize(a, &single, NO_ALLOW, &rep);
         try std.testing.expectEqual(@as(usize, 0), rep.findings.items.len);
     }
 }
