@@ -227,50 +227,68 @@ fn runGemvNoTransCase(
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = case_seed });
-    defer case.deinit();
-
-    const d = try case.dims(.{ .N = n, .K = k });
-    const vec_h = try fillCancelA(std.testing.allocator, sa, 1, @intCast(d.K));
+    const vec_h = try fillCancelA(std.testing.allocator, sa, 1, @intCast(k));
     defer std.testing.allocator.free(vec_h);
-    const mat_h = try fillCancelMatNT(std.testing.allocator, sb, @intCast(d.N), @intCast(d.K));
+    const mat_h = try fillCancelMatNT(std.testing.allocator, sb, @intCast(n), @intCast(k));
     defer std.testing.allocator.free(mat_h);
 
-    const mat = try case.input("mat", .bfloat16, &.{ d.N, d.K }, .{
-        .layout = .default_inner_unit,
-        .set = .{ .literal_u16 = mat_h },
-        .stride_align = 4,
-    });
-    const vec = try case.input("vec", .bfloat16, &.{d.K}, .{
-        .layout = .default_inner_unit,
-        .set = .{ .literal_u16 = vec_h },
-    });
-    const out = try case.output("out", .bfloat16, &.{d.N}, .{
-        .layout = .default_inner_unit,
-    });
+    // Run both aligned (`stride_align = 4`, `(mat_ld & 3) == 0` -> `ushort4` fast path)
+    // and unaligned padded (`(mat_ld & 3) != 0` -> scalar fallback) against the same digest.
+    for ([_]bool{ true, false }) |want_aligned| {
+        var attempt: u64 = 0;
+        while (attempt < 16) : (attempt += 1) {
+            const seed = case_seed + (if (want_aligned) @as(u64, 0) else @as(u64, 0x10000)) + attempt * 0x100;
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = seed });
+            defer case.deinit();
 
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    try qs.ops.bf16GemvMlx(
-        ctx.dev,
-        &ctx.pipelines,
-        &enc,
-        mat.tensor,
-        vec.tensor,
-        out.tensor,
-        1,
-        @intCast(d.K),
-        @intCast(d.N),
-        @intCast(mat.tensor.strides[0]),
-        0,
-        0,
-        0,
-        false,
-    );
-    enc.end();
-    _ = try cb.commitAndWait();
+            const d = try case.dims(.{ .N = n, .K = k });
+            const mat = try case.input("mat", .bfloat16, &.{ d.N, d.K }, .{
+                .layout = .default_inner_unit,
+                .set = .{ .literal_u16 = mat_h },
+                .stride_align = if (want_aligned) 4 else 1,
+            });
+            if (!want_aligned and (mat.tensor.strides[0] & 3) == 0) {
+                try case.finish();
+                continue;
+            }
+            if (want_aligned) {
+                try std.testing.expectEqual(@as(i64, 0), mat.tensor.strides[0] & 3);
+            } else {
+                try std.testing.expect((mat.tensor.strides[0] & 3) != 0);
+            }
+            const vec = try case.input("vec", .bfloat16, &.{d.K}, .{
+                .layout = .default_inner_unit,
+                .set = .{ .literal_u16 = vec_h },
+            });
+            const out = try case.output("out", .bfloat16, &.{d.N}, .{
+                .layout = .default_inner_unit,
+            });
 
-    try expectExactBf16Sha256(&case, out, sha, head, tail);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.bf16GemvMlx(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                mat.tensor,
+                vec.tensor,
+                out.tensor,
+                1,
+                @intCast(d.K),
+                @intCast(d.N),
+                @intCast(mat.tensor.strides[0]),
+                0,
+                0,
+                0,
+                false,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try expectExactBf16Sha256(&case, out, sha, head, tail);
+            break;
+        } else return error.FailedToFindUnalignedPad;
+    }
 }
 
 fn runGemvTransCase(
@@ -289,50 +307,68 @@ fn runGemvTransCase(
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = case_seed });
-    defer case.deinit();
-
-    const d = try case.dims(.{ .N = n, .K = k });
-    const vec_h = try fillCancelA(std.testing.allocator, sa, 1, @intCast(d.K));
+    const vec_h = try fillCancelA(std.testing.allocator, sa, 1, @intCast(k));
     defer std.testing.allocator.free(vec_h);
-    const mat_h = try fillCancelMatNN(std.testing.allocator, sb, @intCast(d.K), @intCast(d.N));
+    const mat_h = try fillCancelMatNN(std.testing.allocator, sb, @intCast(k), @intCast(n));
     defer std.testing.allocator.free(mat_h);
 
-    const mat = try case.input("mat", .bfloat16, &.{ d.K, d.N }, .{
-        .layout = .default_inner_unit,
-        .set = .{ .literal_u16 = mat_h },
-        .stride_align = 4,
-    });
-    const vec = try case.input("vec", .bfloat16, &.{d.K}, .{
-        .layout = .default_inner_unit,
-        .set = .{ .literal_u16 = vec_h },
-    });
-    const out = try case.output("out", .bfloat16, &.{d.N}, .{
-        .layout = .default_inner_unit,
-    });
+    // Run both aligned (`stride_align = 4`, `(mat_ld & 3) == 0` -> `ushort4` fast path)
+    // and unaligned padded (`(mat_ld & 3) != 0` -> scalar fallback) against the same digest.
+    for ([_]bool{ true, false }) |want_aligned| {
+        var attempt: u64 = 0;
+        while (attempt < 16) : (attempt += 1) {
+            const seed = case_seed + (if (want_aligned) @as(u64, 0) else @as(u64, 0x10000)) + attempt * 0x100;
+            var case = try test_operands.Case.init(&ctx, std.testing.allocator, .{ .seed = seed });
+            defer case.deinit();
 
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
-    try qs.ops.bf16GemvMlx(
-        ctx.dev,
-        &ctx.pipelines,
-        &enc,
-        mat.tensor,
-        vec.tensor,
-        out.tensor,
-        1,
-        @intCast(d.K),
-        @intCast(d.N),
-        @intCast(mat.tensor.strides[0]),
-        0,
-        0,
-        0,
-        true,
-    );
-    enc.end();
-    _ = try cb.commitAndWait();
+            const d = try case.dims(.{ .N = n, .K = k });
+            const mat = try case.input("mat", .bfloat16, &.{ d.K, d.N }, .{
+                .layout = .default_inner_unit,
+                .set = .{ .literal_u16 = mat_h },
+                .stride_align = if (want_aligned) 4 else 1,
+            });
+            if (!want_aligned and (mat.tensor.strides[0] & 3) == 0) {
+                try case.finish();
+                continue;
+            }
+            if (want_aligned) {
+                try std.testing.expectEqual(@as(i64, 0), mat.tensor.strides[0] & 3);
+            } else {
+                try std.testing.expect((mat.tensor.strides[0] & 3) != 0);
+            }
+            const vec = try case.input("vec", .bfloat16, &.{d.K}, .{
+                .layout = .default_inner_unit,
+                .set = .{ .literal_u16 = vec_h },
+            });
+            const out = try case.output("out", .bfloat16, &.{d.N}, .{
+                .layout = .default_inner_unit,
+            });
 
-    try expectExactBf16Sha256(&case, out, sha, head, tail);
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            try qs.ops.bf16GemvMlx(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                mat.tensor,
+                vec.tensor,
+                out.tensor,
+                1,
+                @intCast(d.K),
+                @intCast(d.N),
+                @intCast(mat.tensor.strides[0]),
+                0,
+                0,
+                0,
+                true,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try expectExactBf16Sha256(&case, out, sha, head, tail);
+            break;
+        } else return error.FailedToFindUnalignedPad;
+    }
 }
 
 test "gpu: #667 qs_ops_matmul_mlx15 dot_product (K=1031) bit-exact vs Stock MLX 0.33.0" {
