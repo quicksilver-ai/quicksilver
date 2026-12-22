@@ -1519,6 +1519,50 @@ test "gpu: #667 qs_elem_slice4a put_along_axis (u8, u16, u32) duplicate-order + 
     try Helper.run(u32, .uint32, 0x1000_0000, 0x8000_0000, 0xCAFE_BABE, idx_i_arr, idx_u_arr, s);
 }
 
+test "gpu: #579 put_along_axis keeps last-write-wins across many threadgroups" {
+    const m = qs.mlx;
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+    const alloc = std.testing.allocator;
+
+    // 65,536 index elements per case: every destination repeated (A < K), then a permutation (A == K).
+    const O: usize = 2;
+    const K: usize = 16384;
+    const I: usize = 2;
+    const n = O * K * I;
+    const idx_h = try alloc.alloc(u32, n);
+    defer alloc.free(idx_h);
+    const vals_h = try alloc.alloc(u32, n);
+    defer alloc.free(vals_h);
+    for (vals_h, 0..) |*v, i| v.* = @intCast(i + 1);
+    const idx_sh = [_]c_int{ O, K, I };
+
+    for ([_]usize{ 7, 1021, K }) |A| {
+        // An odd multiplier modulo the power-of-two K is a permutation; modulo a smaller A it repeats.
+        for (0..O) |o| for (0..K) |k| for (0..I) |inn| {
+            idx_h[(o * K + k) * I + inn] = @intCast(((k * 40503 + o * 11 + inn * 5) % K) % A);
+        };
+        const ref = try alloc.alloc(u32, O * A * I);
+        defer alloc.free(ref);
+        @memset(ref, 0);
+        const dst_sh = [_]c_int{ O, @intCast(A), I };
+        const dst = m.mlx_array_new_data(@ptrCast(ref.ptr), &dst_sh, 3, .uint32);
+        defer _ = m.mlx_array_free(dst);
+        const idx = m.mlx_array_new_data(@ptrCast(idx_h.ptr), &idx_sh, 3, .uint32);
+        defer _ = m.mlx_array_free(idx);
+        const vals = m.mlx_array_new_data(@ptrCast(vals_h.ptr), &idx_sh, 3, .uint32);
+        defer _ = m.mlx_array_free(vals);
+        for (0..O) |o| for (0..K) |k| for (0..I) |inn| {
+            const at = (o * K + k) * I + inn;
+            ref[(o * A + idx_h[at]) * I + inn] = vals_h[at];
+        };
+        var out = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_put_along_axis(&out, dst, idx, vals, 1, s));
+        try std.testing.expectEqualSlices(u32, ref, try elemSlice4aEvalAndRead(u32, out, ref.len));
+    }
+}
+
 test "gpu: #667 qs_elem_slice4a scatter_add_axis (f32, bf16, i32) colliding + scalar + order exact" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();

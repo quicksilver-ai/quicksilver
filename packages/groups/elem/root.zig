@@ -138,6 +138,8 @@ pub const INDEX_SORT_QUANT_ENTRIES = [_][:0]const u8{
     "qs_take_along_u16",
     "qs_take_along_u32",
     "qs_take_along_u64",
+    "qs_put_along_clear",
+    "qs_put_along_claim",
     "qs_put_along_u8",
     "qs_put_along_u16",
     "qs_put_along_u32",

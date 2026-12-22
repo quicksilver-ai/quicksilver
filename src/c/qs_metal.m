@@ -665,19 +665,6 @@ QS_HIDDEN void* qs_buffer_retain(void* buf) {
     }
 }
 
-QS_HIDDEN void qs_buffer_purge(void* buf) {
-    if (buf == NULL) return;
-    if (qs_eager_v2_enabled()) {
-        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
-        [b setPurgeableState:MTLPurgeableStateEmpty];
-        return;
-    }
-    @autoreleasepool {
-        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buf;
-        [b setPurgeableState:MTLPurgeableStateEmpty];
-    }
-}
-
 QS_HIDDEN void qs_buffer_release(void* buf) {
     if (buf == NULL) return;
     if (qs_eager_v2_enabled()) {

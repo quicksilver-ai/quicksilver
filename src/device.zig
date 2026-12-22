@@ -184,14 +184,6 @@ pub const Device = struct {
         return "";
     }
 
-    pub fn supportsBufferPurge(self: Device) bool {
-        return self.vt.bufferPurge != null;
-    }
-
-    pub fn purgeBuffer(self: Device, buf_raw: *anyopaque) void {
-        if (self.vt.bufferPurge) |f| f(buf_raw);
-    }
-
     pub fn createStream(self: Device) Error!Stream {
         const raw = try self.vt.streamCreate(self.raw);
         return .{ .vt = self.vt, .raw = raw };
