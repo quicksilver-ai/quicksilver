@@ -2860,7 +2860,7 @@ fn cmdScan(ctx: *Ctx, parsed: *const cli_args.Parsed) anyerror!void {
         }
     }
 
-    std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH, {d} MED findings\n", .{
+    std.debug.print("qpk scan: {d} files ({d} bytes) -> {d} HIGH, {d} MED heuristic findings (pattern scan only; does not prove safety against obfuscated or dynamic code)\n", .{
         total_files,
         total_bytes,
         total_high,

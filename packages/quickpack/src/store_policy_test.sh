@@ -733,6 +733,7 @@ proj_real=$(pwd -P)
 # Test 6: verified store trusts wired backend copy + source; flags unwired binary
 # in plugins/ and .quickpack/bin/, and single-package scan flags backend library.
 "$qpk" scan >log 2>&1
+grep -Fq "heuristic findings (pattern scan only; does not prove safety against obfuscated or dynamic code)" log
 cp ".quickpack/backends/libbe.$scan_suffix" ".quickpack/plugins/evil"
 reject_code 2 "$qpk" scan
 grep -Fq "$proj_real/.quickpack/plugins/evil" log

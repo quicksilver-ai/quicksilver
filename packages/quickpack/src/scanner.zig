@@ -1,4 +1,8 @@
-//! Paranoid static supply-chain security scanner for `quickpack` (`qpk scan`).
+//! Heuristic static supply-chain scanner for `quickpack` (`qpk scan`).
+//!
+//! Pattern and structural checks catch common obvious hazards before building, `dlopen`ing,
+//! or running downloaded trees, but text-rule scanning is a heuristic only and cannot prove
+//! safety against obfuscated or dynamic code (e.g. `importlib.import_module('sub'+'process')`).
 //!
 //! Recursively inspects `.quickpack/` (or any target directory/file) BEFORE building,
 //! `dlopen`ing, or running any downloaded weights, kernels, backends, or scripts:
