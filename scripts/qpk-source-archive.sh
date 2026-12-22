@@ -44,7 +44,7 @@ if [[ "$1" == "--check-workflow" ]]; then
   wf=${2:-"$repo_root/.github/workflows/release-qpk.yml"}
   [[ -f "$wf" ]] || { echo "qpk-source-archive: missing workflow file: $wf" >&2; exit 1; }
   wf_paths=$(awk '
-    /^on:[[:space:]]*$/ { in_on=1; in_push=0; in_paths=0; next }
+    /^("on"|'\''on'\''|on):[[:space:]]*$/ { in_on=1; in_push=0; in_paths=0; next }
     /^[^[:space:]#]/ { in_on=0; in_push=0; in_paths=0 }
     in_on && /^  push:[[:space:]]*$/ { in_push=1; in_paths=0; next }
     in_on && /^  [^[:space:]#]/ { in_push=0; in_paths=0 }
