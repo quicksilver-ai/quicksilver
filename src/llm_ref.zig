@@ -611,13 +611,16 @@ pub fn ropePagedKvAppend(
     const kv_need = try checkedProduct(&.{ total_slots, hkv, d });
     if (qkv.len < qkv_need or q_out.len < q_out_need) return Error.InvalidShape;
     if (k_cache.len < kv_need or v_cache.len < kv_need) return Error.InvalidShape;
-    const log_theta: f32 = @floatCast(@log(cfg.rope_theta));
+    const inv_freq_scale: f64 = if (cfg.rope_dims > 0)
+        -2.0 * std.math.log2(cfg.rope_theta) / @as(f64, @floatFromInt(cfg.rope_dims))
+    else
+        0.0;
     const rope_dims: usize = cfg.rope_dims;
     const half_rot = rope_dims >> 1;
     var buf: [256]f32 = undefined;
     for (0..m) |mi| {
         const row = qkv[mi * row_stride ..][0..row_stride];
-        const pos = @as(f32, @floatFromInt(positions[mi])) * cfg.pos_scale;
+        const pos: f64 = @as(f64, @floatFromInt(positions[mi])) * @as(f64, cfg.pos_scale);
         const slot = slot_mapping[mi];
         for (0..hq + hkv) |head_idx| {
             const is_q = head_idx < hq;
@@ -643,16 +646,15 @@ pub fn ropePagedKvAppend(
                 dst = k_cache[(slot_usize * hkv + kv_h) * d ..][0..d];
             }
             for (0..half_rot) |i| {
-                const freq = @exp(-log_theta * (@as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(rope_dims))));
-                const angle = pos * freq;
-                const c = @cos(angle);
-                const s = @sin(angle);
+                const angle: f64 = pos * std.math.exp2(@as(f64, @floatFromInt(i)) * inv_freq_scale);
+                const c: f64 = @cos(angle);
+                const s: f64 = @sin(angle);
                 const d0 = if (cfg.traditional) 2 * i else i;
                 const d1 = if (cfg.traditional) 2 * i + 1 else i + half_rot;
-                const x0 = buf[d0];
-                const x1 = buf[d1];
-                dst[d0] = types.f32ToBf16(x0 * c - x1 * s);
-                dst[d1] = types.f32ToBf16(x0 * s + x1 * c);
+                const x0: f64 = buf[d0];
+                const x1: f64 = buf[d1];
+                dst[d0] = f64ToBf16(x0 * c - x1 * s);
+                dst[d1] = f64ToBf16(x0 * s + x1 * c);
             }
             for (rope_dims..d) |dd| dst[dd] = types.f32ToBf16(buf[dd]);
             if (!is_q) {

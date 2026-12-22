@@ -846,9 +846,10 @@ comptime {
         @compileError("QsMetalReplayRc mismatch with QsBackendReplayRc");
     }
     if (types.MAX_METAL_BUFFERS != qs_metal_c.QS_METAL_MAX_BUFFERS or
-        types.MIN_METAL_BUFFER_LEN != qs_metal_c.QS_METAL_MIN_BUFFER_LEN)
+        types.MIN_METAL_BUFFER_LEN != qs_metal_c.QS_METAL_MIN_BUFFER_LEN or
+        types.MAX_INLINE_BYTES != qs_metal_c.QS_METAL_MAX_INLINE_BYTES)
     {
-        @compileError("types.MAX_METAL_BUFFERS / MIN_METAL_BUFFER_LEN mismatch with qs_metal.h");
+        @compileError("types.MAX_METAL_BUFFERS / MIN_METAL_BUFFER_LEN / MAX_INLINE_BYTES mismatch with qs_metal.h");
     }
     if (qs_metal_c.QS_METAL_BARRIER_SCHEDULED != qs_metal_c.QS_BACKEND_BARRIER_SCHEDULED or
         qs_metal_c.QS_METAL_BARRIER_NONE != qs_metal_c.QS_BACKEND_BARRIER_NONE or

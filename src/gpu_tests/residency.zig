@@ -7,6 +7,21 @@ const test_operands = @import("qs_test_operands");
 const common = @import("common.zig");
 const requireResidencySets = common.requireResidencySets;
 
+/// Fail-closed residency membership assertion (#392, #528):
+/// - When the device supports Metal 3 `MTLResidencySet` (all Apple Silicon macOS 15+ hardware),
+///   `residencyContainsForTest` MUST return a non-null bool equal to `want` (never silently pass).
+/// - When the device does not support residency sets (e.g. paravirtual CI VM or dynamic Metal
+///   plugin without internal test probes), `residencyContainsForTest` MUST return `null`.
+fn expectResidencyContains(dev_raw: *anyopaque, queue_raw: *anyopaque, buf_raw: *anyopaque, want: bool) !void {
+    if (qs.backend.metal.supportsResidencySetsForTest(dev_raw)) {
+        const is_res = qs.backend.metal.residencyContainsForTest(queue_raw, buf_raw) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqual(want, is_res);
+    } else {
+        try std.testing.expectEqual(@as(?bool, null), qs.backend.metal.residencyContainsForTest(queue_raw, buf_raw));
+    }
+}
+
 test "gpu: SlabPool warmBufferPool (16 MiB), budget=0 no-op, and immediate from_pool hits" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -1339,11 +1354,11 @@ test "gpu: teardown r3 G3 (P08, P11): pooled array, view, and graph-retained poo
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
 
         // Probe residency membership while Runtime is alive.
-        if (m.runtimeQueueForTest()) |q_stream| {
-            if (m.arrayTensorForTest(p)) |pt| {
-                if (pt.mtl_buf) |raw| {
-                    if (qs.backend.metal.residencyContainsForTest(q_stream.raw, raw)) |is_res| {
-                        try std.testing.expect(is_res);
+        if (m.runtimeDeviceForTest()) |r_dev| {
+            if (m.runtimeQueueForTest()) |q_stream| {
+                if (m.arrayTensorForTest(p)) |pt| {
+                    if (pt.mtl_buf) |raw| {
+                        try expectResidencyContains(r_dev.raw, q_stream.raw, raw, true);
                     }
                 }
             }
@@ -1409,10 +1424,10 @@ test "gpu: teardown r3 G4 (P09, P18): resident managed-payload array survives qs
         try std.testing.expect(w1.ctx != null);
         m.makeArrayResident(w1);
         m.commitResidency();
-        if (m.runtimeQueueForTest()) |q_stream| {
-            if (m.arrayTensorForTest(w1)) |wt| {
-                if (qs.backend.metal.residencyContainsForTest(q_stream.raw, wt.mtl_buf.?)) |is_res| {
-                    try std.testing.expect(is_res);
+        if (m.runtimeDeviceForTest()) |r_dev| {
+            if (m.runtimeQueueForTest()) |q_stream| {
+                if (m.arrayTensorForTest(w1)) |wt| {
+                    try expectResidencyContains(r_dev.raw, q_stream.raw, wt.mtl_buf.?, true);
                 }
             }
         }
@@ -1480,6 +1495,7 @@ test "gpu: teardown r3 G5 (P12, P13): graph capture, abort, finalize, and deinit
     const b = m.mlx_array_new_data(&data_b, &sh, 1, .float32);
     defer _ = m.mlx_array_free(b);
 
+    const dev_raw = (m.runtimeDeviceForTest() orelse return error.TestUnexpectedResult).raw;
     const q_raw = (m.runtimeQueueForTest() orelse return error.TestUnexpectedResult).raw;
 
     // 1. Live capture + finalize -> `exec_arena` enters residency set, then leaves on `deinit()`.
@@ -1496,13 +1512,9 @@ test "gpu: teardown r3 G5 (P12, P13): graph capture, abort, finalize, and deinit
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_add(&out, tmp, b, gs));
         try ng.finalizeCapture(&.{out});
         const exec_raw = ng.last_exec_arena_raw_for_test orelse return error.TestUnexpectedResult;
-        if (qs.backend.metal.residencyContainsForTest(q_raw, exec_raw)) |is_res| {
-            try std.testing.expect(is_res);
-        }
+        try expectResidencyContains(dev_raw, q_raw, exec_raw, true);
         ng.deinit();
-        if (qs.backend.metal.residencyContainsForTest(q_raw, exec_raw)) |is_res| {
-            try std.testing.expect(!is_res);
-        }
+        try expectResidencyContains(dev_raw, q_raw, exec_raw, false);
     }
 
     // 2. Capture + abort while Runtime is alive -> clean eviction, zero leak.
@@ -1744,9 +1756,7 @@ test "gpu: SlabPool registers > 768 MiB buffer in MTLResidencySet" {
         defer pool.release(pb);
         ctx.queue.commitResidency();
         try std.testing.expect(pb.buf.isResident());
-        if (qs.backend.metal.residencyContainsForTest(ctx.queue.raw, pb.buf.raw)) |is_res| {
-            try std.testing.expect(is_res);
-        }
+        try expectResidencyContains(ctx.dev.raw, ctx.queue.raw, pb.buf.raw, true);
     } else {
         const pb = try pool.acquire(64 * 1024);
         defer pool.release(pb);
@@ -1825,11 +1835,11 @@ test "gpu: managed_payload residency is lazy on CPU use and registers > 8 GiB on
     m.commitResidency();
 
     try std.testing.expect(!m.arrayIsResidentForTest(cpu_table));
-    if (m.runtimeQueueForTest()) |q_stream| {
-        if (m.arrayTensorForTest(cpu_table)) |wt| {
-            if (wt.mtl_buf) |raw| {
-                if (qs.backend.metal.residencyContainsForTest(q_stream.raw, raw)) |is_res| {
-                    try std.testing.expect(!is_res);
+    if (m.runtimeDeviceForTest()) |r_dev| {
+        if (m.runtimeQueueForTest()) |q_stream| {
+            if (m.arrayTensorForTest(cpu_table)) |wt| {
+                if (wt.mtl_buf) |raw| {
+                    try expectResidencyContains(r_dev.raw, q_stream.raw, raw, false);
                 }
             }
         }
@@ -1840,13 +1850,13 @@ test "gpu: managed_payload residency is lazy on CPU use and registers > 8 GiB on
     // `makeArrayResident` must register the 8 GiB + 16 KiB buffer in MTLResidencySet.
     m.makeArrayResident(cpu_table);
     m.commitResidency();
-    if (m.runtimeQueueForTest()) |q_stream| {
-        if (q_stream.supportsResidency()) {
-            try std.testing.expect(m.arrayIsResidentForTest(cpu_table));
-            if (m.arrayTensorForTest(cpu_table)) |wt| {
-                if (wt.mtl_buf) |raw| {
-                    if (qs.backend.metal.residencyContainsForTest(q_stream.raw, raw)) |is_res| {
-                        try std.testing.expect(is_res);
+    if (m.runtimeDeviceForTest()) |r_dev| {
+        if (m.runtimeQueueForTest()) |q_stream| {
+            if (q_stream.supportsResidency()) {
+                try std.testing.expect(m.arrayIsResidentForTest(cpu_table));
+                if (m.arrayTensorForTest(cpu_table)) |wt| {
+                    if (wt.mtl_buf) |raw| {
+                        try expectResidencyContains(r_dev.raw, q_stream.raw, raw, true);
                     }
                 }
             }
@@ -2144,11 +2154,11 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
     m.commitResidency();
     try std.testing.expect(!m.arrayIsResidentForTest(w_arr));
     try std.testing.expectEqual(@as(usize, 0), m.runtimeResidentBytesForTest());
-    if (m.runtimeQueueForTest()) |q| {
-        if (m.arrayTensorForTest(w_arr)) |t| {
-            if (t.mtl_buf) |raw| {
-                if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
-                    try std.testing.expect(!contains);
+    if (m.runtimeDeviceForTest()) |r_dev| {
+        if (m.runtimeQueueForTest()) |q| {
+            if (m.arrayTensorForTest(w_arr)) |t| {
+                if (t.mtl_buf) |raw| {
+                    try expectResidencyContains(r_dev.raw, q.raw, raw, false);
                 }
             }
         }
@@ -2158,78 +2168,72 @@ test "gpu: #554 mlx_set_wired_limit and mlx_set_memory_limit enforce residency b
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired2, 64 * 1024 * 1024));
     try std.testing.expectEqual(@as(usize, 0), prev_wired2);
 
-    if (m.runtimeQueueForTest()) |q| {
-        if (q.supportsResidency()) {
-            try std.testing.expect(m.arrayIsResidentForTest(w_arr));
-            try std.testing.expect(m.runtimeResidentBytesForTest() >= w_bytes);
-            if (m.arrayTensorForTest(w_arr)) |t| {
-                if (t.mtl_buf) |raw| {
-                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
-                        try std.testing.expect(contains);
+    if (m.runtimeDeviceForTest()) |r_dev| {
+        if (m.runtimeQueueForTest()) |q| {
+            if (q.supportsResidency()) {
+                try std.testing.expect(m.arrayIsResidentForTest(w_arr));
+                try std.testing.expect(m.runtimeResidentBytesForTest() >= w_bytes);
+                if (m.arrayTensorForTest(w_arr)) |t| {
+                    if (t.mtl_buf) |raw| {
+                        try expectResidencyContains(r_dev.raw, q.raw, raw, true);
                     }
                 }
-            }
 
-            // Lower limit below the resident 2 MiB `.managed_payload` weight -> MUST unwire it
-            // and enforce `residentBytes() <= limit` (fails if only idle pool slabs are unwired).
-            var prev_wired3: usize = 999;
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired3, 1024 * 1024));
-            try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), prev_wired3);
-            try std.testing.expect(!m.arrayIsResidentForTest(w_arr));
-            try std.testing.expect(m.runtimeResidentBytesForTest() <= 1024 * 1024);
-            if (m.arrayTensorForTest(w_arr)) |t| {
-                if (t.mtl_buf) |raw| {
-                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
-                        try std.testing.expect(!contains);
+                // Lower limit below the resident 2 MiB `.managed_payload` weight -> MUST unwire it
+                // and enforce `residentBytes() <= limit` (fails if only idle pool slabs are unwired).
+                var prev_wired3: usize = 999;
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired3, 1024 * 1024));
+                try std.testing.expectEqual(@as(usize, 64 * 1024 * 1024), prev_wired3);
+                try std.testing.expect(!m.arrayIsResidentForTest(w_arr));
+                try std.testing.expect(m.runtimeResidentBytesForTest() <= 1024 * 1024);
+                if (m.arrayTensorForTest(w_arr)) |t| {
+                    if (t.mtl_buf) |raw| {
+                        try expectResidencyContains(r_dev.raw, q.raw, raw, false);
                     }
                 }
-            }
 
-            // Raise limit back to 64 MiB -> MUST automatically re-wire the weight.
-            var prev_wired4: usize = 999;
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired4, 64 * 1024 * 1024));
-            try std.testing.expectEqual(@as(usize, 1024 * 1024), prev_wired4);
-            try std.testing.expect(m.arrayIsResidentForTest(w_arr));
-            try std.testing.expect(m.runtimeResidentBytesForTest() >= w_bytes);
-            if (m.arrayTensorForTest(w_arr)) |t| {
-                if (t.mtl_buf) |raw| {
-                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
-                        try std.testing.expect(contains);
+                // Raise limit back to 64 MiB -> MUST automatically re-wire the weight.
+                var prev_wired4: usize = 999;
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired4, 64 * 1024 * 1024));
+                try std.testing.expectEqual(@as(usize, 1024 * 1024), prev_wired4);
+                try std.testing.expect(m.arrayIsResidentForTest(w_arr));
+                try std.testing.expect(m.runtimeResidentBytesForTest() >= w_bytes);
+                if (m.arrayTensorForTest(w_arr)) |t| {
+                    if (t.mtl_buf) |raw| {
+                        try expectResidencyContains(r_dev.raw, q.raw, raw, true);
                     }
                 }
-            }
 
-            // 3. Weights win residency over idle pooled slabs (`ArrayBox.ensureGpuResident`
-            //    `trimResidencyFor` retry): fill the exact budget with an idle resident 2 MiB
-            //    pooled slab, then touch a fresh 2 MiB `.managed_payload` weight; the weight MUST
-            //    evict idle slab residency and become resident within the tight budget.
-            const two_mib_elems: c_int = 512 * 1024; // 2 MiB f32
-            const sh2 = [_]c_int{two_mib_elems};
-            {
-                var tmp = m.mlx_array_new();
-                try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&tmp, &sh2, 1, .float32, gs));
-                try std.testing.expect(tmp.ctx != null);
-                _ = m.mlx_array_free(tmp); // sits idle & resident in SlabPool
-            }
-            const tight_budget = m.runtimeResidentBytesForTest();
-            try std.testing.expect(tight_budget >= 2 * w_bytes);
-            var prev_wired5: usize = 0;
-            try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired5, tight_budget));
+                // 3. Weights win residency over idle pooled slabs (`ArrayBox.ensureGpuResident`
+                //    `trimResidencyFor` retry): fill the exact budget with an idle resident 2 MiB
+                //    pooled slab, then touch a fresh 2 MiB `.managed_payload` weight; the weight MUST
+                //    evict idle slab residency and become resident within the tight budget.
+                const two_mib_elems: c_int = 512 * 1024; // 2 MiB f32
+                const sh2 = [_]c_int{two_mib_elems};
+                {
+                    var tmp = m.mlx_array_new();
+                    try std.testing.expectEqual(@as(c_int, 0), m.mlx_empty(&tmp, &sh2, 1, .float32, gs));
+                    try std.testing.expect(tmp.ctx != null);
+                    _ = m.mlx_array_free(tmp); // sits idle & resident in SlabPool
+                }
+                const tight_budget = m.runtimeResidentBytesForTest();
+                try std.testing.expect(tight_budget >= 2 * w_bytes);
+                var prev_wired5: usize = 0;
+                try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev_wired5, tight_budget));
 
-            const w2_buf = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), w_bytes);
-            defer std.testing.allocator.free(w2_buf);
-            @memset(w2_buf, 0x5A);
-            const w2_arr = m.mlx_array_new_data_managed_payload(w2_buf.ptr, &w_sh, 1, .uint8, null, null);
-            defer _ = m.mlx_array_free(w2_arr);
+                const w2_buf = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(16384), w_bytes);
+                defer std.testing.allocator.free(w2_buf);
+                @memset(w2_buf, 0x5A);
+                const w2_arr = m.mlx_array_new_data_managed_payload(w2_buf.ptr, &w_sh, 1, .uint8, null, null);
+                defer _ = m.mlx_array_free(w2_arr);
 
-            m.makeArrayResident(w2_arr);
-            m.commitResidency();
-            try std.testing.expect(m.arrayIsResidentForTest(w2_arr));
-            try std.testing.expect(m.runtimeResidentBytesForTest() <= tight_budget);
-            if (m.arrayTensorForTest(w2_arr)) |t| {
-                if (t.mtl_buf) |raw| {
-                    if (qs.backend.metal.residencyContainsForTest(q.raw, raw)) |contains| {
-                        try std.testing.expect(contains);
+                m.makeArrayResident(w2_arr);
+                m.commitResidency();
+                try std.testing.expect(m.arrayIsResidentForTest(w2_arr));
+                try std.testing.expect(m.runtimeResidentBytesForTest() <= tight_budget);
+                if (m.arrayTensorForTest(w2_arr)) |t| {
+                    if (t.mtl_buf) |raw| {
+                        try expectResidencyContains(r_dev.raw, q.raw, raw, true);
                     }
                 }
             }
@@ -2280,4 +2284,95 @@ test "gpu: #1056 Runtime shutdown resets device ledger wired_limit back to budge
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_set_wired_limit(&prev2, @intCast(budget)));
     try std.testing.expectEqual(@as(usize, 0), prev2);
     try std.testing.expectEqual(budget, led.wiredLimit());
+}
+
+test "gpu: residency probe-vs-queue agreement and QS_METAL_MAX_INLINE_BYTES replay refusal (#392, #528)" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+
+    // 1. Probe-vs-queue agreement on direct `Context`: `supportsResidencySetsForTest(dev)` MUST
+    //    match whether `qs_queue_create` created an active `MTLResidencySet` (`residencyStatsForTest != null`).
+    {
+        var ctx = try qs.Context.init(std.testing.allocator);
+        defer ctx.deinit();
+        const probe = qs.backend.metal.supportsResidencySetsForTest(ctx.dev.raw);
+        const has_queue_rs = qs.backend.metal.residencyStatsForTest(ctx.queue.raw) != null;
+        try std.testing.expectEqual(probe, has_queue_rs);
+
+        var buf = try qs.Buffer.alloc(ctx.dev, 4096);
+        defer buf.deinit();
+        try expectResidencyContains(ctx.dev.raw, ctx.queue.raw, buf.raw, false);
+        if (probe) {
+            ctx.queue.vt.residencyAdd.?(ctx.queue.raw, buf.raw);
+            ctx.queue.commitResidency();
+            try expectResidencyContains(ctx.dev.raw, ctx.queue.raw, buf.raw, true);
+            ctx.queue.vt.residencyRemove.?(ctx.queue.raw, buf.raw);
+            ctx.queue.commitResidency();
+            try expectResidencyContains(ctx.dev.raw, ctx.queue.raw, buf.raw, false);
+        }
+
+        // 2. Live Metal `qs_encoder_replay_batch` rejects inline bytes > `QS_METAL_MAX_INLINE_BYTES` (4096).
+        const replay_batch = qs.backend.metal.vtable.encReplayBatch.?;
+        const noop_msl =
+            \\#include <metal_stdlib>
+            \\using namespace metal;
+            \\kernel void qs_noop_inline_check(constant uchar* p [[buffer(0)]], uint gid [[thread_position_in_grid]]) { (void)p; (void)gid; }
+        ;
+        var pso = try ctx.dev.compilePipeline(noop_msl, "qs_noop_inline_check", .fast);
+        defer pso.deinit();
+        var cb = try qs.CommandBuffer.begin(ctx.queue, false);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        const enc_raw = enc.raw orelse return error.TestUnexpectedResult;
+
+        var oversized_pool: [qs.types.MAX_INLINE_BYTES + 1]u8 = @splat(0);
+        const cmds = [_]qs.backend.ReplayCmd{.{
+            .pso = pso.raw,
+            .binding_start = 0,
+            .binding_count = 1,
+            .barrier_before = 0,
+            .use_threadgroups = 0,
+            .grid = .{ 1, 1, 1 },
+            .tg = .{ 1, 1, 1 },
+            .tgmem_len = 0,
+            .tgmem_idx = 0,
+        }};
+        const bad_binds = [_]qs.backend.ReplayBind{.{
+            .mtl_buf = null,
+            .offset_or_len = qs.types.MAX_INLINE_BYTES + 1,
+            .bytes_pool_off = 0,
+            .patch_id = 0,
+            .slot = 0,
+            .kind = 1,
+        }};
+        try std.testing.expectError(
+            qs.Error.InvalidShape,
+            replay_batch(enc_raw, &cmds, cmds.len, &bad_binds, bad_binds.len, &oversized_pool, oversized_pool.len, null, 0, 0),
+        );
+        // Boundary control: exact `MAX_INLINE_BYTES` (4096) succeeds.
+        const ok_binds = [_]qs.backend.ReplayBind{.{
+            .mtl_buf = null,
+            .offset_or_len = qs.types.MAX_INLINE_BYTES,
+            .bytes_pool_off = 0,
+            .patch_id = 0,
+            .slot = 0,
+            .kind = 1,
+        }};
+        try replay_batch(enc_raw, &cmds, cmds.len, &ok_binds, ok_binds.len, &oversized_pool, oversized_pool.len, null, 0, 0);
+    }
+
+    // 3. Probe-vs-queue agreement on `qs.mlx` Runtime.
+    {
+        const m = qs.mlx;
+        defer m.shutdown();
+        const gs = m.gpuStream();
+        const a = m.mlx_array_new_float(1.0);
+        defer _ = m.mlx_array_free(a);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
+        const r_dev = m.runtimeDeviceForTest() orelse return error.TestUnexpectedResult;
+        const r_q = m.runtimeQueueForTest() orelse return error.TestUnexpectedResult;
+        const probe = qs.backend.metal.supportsResidencySetsForTest(r_dev.raw);
+        const has_queue_rs = qs.backend.metal.residencyStatsForTest(r_q.raw) != null;
+        try std.testing.expectEqual(probe, has_queue_rs);
+    }
 }

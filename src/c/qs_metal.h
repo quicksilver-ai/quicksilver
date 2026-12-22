@@ -16,6 +16,7 @@
 // Plain C (no ObjC/Metal includes) so Zig imports via `b.addTranslateC` on all targets.
 #define QS_METAL_MAX_BUFFERS 31u
 #define QS_METAL_MIN_BUFFER_LEN 16u
+#define QS_METAL_MAX_INLINE_BYTES 4096u
 
 typedef enum QsMetalReplayRc {
     QS_METAL_RC_OK = QS_BACKEND_RC_OK,

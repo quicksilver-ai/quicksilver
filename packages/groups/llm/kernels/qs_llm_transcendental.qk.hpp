@@ -53,9 +53,9 @@ struct QsRopeKvParams {
     qs_u32 has_qk_norm;
     qs_u32 total_slots;
     float eps;
-    float log_theta;
+    float inv_freq_scale;
     float pos_scale;
-    qs_u32 _pad;
+    float inv_freq_scale_lo;
 };
 QS_STATIC_ASSERT(sizeof(QsRopeKvParams) == 48, "QsRopeKvParams size mismatch");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, M) == 0, "QsRopeKvParams.M offset");
@@ -67,9 +67,9 @@ QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, traditional) == 20, "QsRopeKvParams
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, has_qk_norm) == 24, "QsRopeKvParams.has_qk_norm offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, total_slots) == 28, "QsRopeKvParams.total_slots offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, eps) == 32, "QsRopeKvParams.eps offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, log_theta) == 36, "QsRopeKvParams.log_theta offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, inv_freq_scale) == 36, "QsRopeKvParams.inv_freq_scale offset");
 QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, pos_scale) == 40, "QsRopeKvParams.pos_scale offset");
-QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, _pad) == 44, "QsRopeKvParams._pad offset");
+QS_STATIC_ASSERT(QS_OFFSETOF(QsRopeKvParams, inv_freq_scale_lo) == 44, "QsRopeKvParams.inv_freq_scale_lo offset");
 
 struct QsRopePositionsParams {
     qs_u32 B;
@@ -449,7 +449,7 @@ QS_KERNEL qs_llm_rope_paged_kv_bf16(
     const qs_u32 D = p.D;
     const qs_u32 row_stride = (p.HQ + 2u * p.HKV) * D;
     QS_GLOBAL_CONST_PTR(qs_native_bf16) row = qkv + (qs_u64)m * (qs_u64)row_stride;
-    const float pos = (float)positions[m] * p.pos_scale;
+    const qs_i32 pos_i = positions[m];
     const qs_u32 half_rot = p.rope_dims >> 1;
 
     const bool is_q = head_idx < p.HQ;
@@ -485,18 +485,15 @@ QS_KERNEL qs_llm_rope_paged_kv_bf16(
         ? (q_out + ((qs_u64)m * p.HQ + head_idx) * D)
         : (k_cache + ((qs_u64)slot * p.HKV + hkv) * D);
 
-    // Apply RoPE to rotary pairs.
+    // Apply deterministic pure IEEE-754 double-float RoPE to rotary pairs.
     for (qs_u32 i = lane; i < half_rot; i += 32u) {
-        const float freq = qs_exp_f32(-p.log_theta * ((float)(2u * i) / (float)p.rope_dims));
-        const float angle = pos * freq;
-        const float c = qs_cos_f32(angle);
-        const float s = qs_sin_f32(angle);
         const qs_u32 d0 = (p.traditional != 0u) ? (2u * i) : i;
         const qs_u32 d1 = (p.traditional != 0u) ? (2u * i + 1u) : (i + half_rot);
         const float x0 = buf[d0];
         const float x1 = buf[d1];
-        dst[d0] = qs_f32_to_nbf16(x0 * c - x1 * s);
-        dst[d1] = qs_f32_to_nbf16(x0 * s + x1 * c);
+        const QsRopeDfPair r = qs_rope_df_rotate_pair(pos_i, p.pos_scale, p.inv_freq_scale, p.inv_freq_scale_lo, i, x0, x1);
+        dst[d0] = qs_rope_df_to_nbf16(r.a);
+        dst[d1] = qs_rope_df_to_nbf16(r.b);
     }
     // Copy pass-through non-rotary dimensions (for partial RoPE).
     for (qs_u32 d = p.rope_dims + lane; d < D; d += 32u) {

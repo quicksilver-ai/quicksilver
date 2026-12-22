@@ -1559,11 +1559,34 @@ test "gpu: L1.4 qs.llm.Step.rope parity vs llm_ref (bf16/f32, neox/traditional, 
 
             const x_l = try x.logical(u16);
             try ref.rope(u16, x_l, ref_y, B, H, S, D, .{ .dims = dims, .offset = 5, .traditional = traditional });
-            // Exact 0-ULP bit compare against the matching f32 host reference (kills truncating bf16 store mutants).
+            // Exact 0-ULP bit compare against the f64 host reference (kills truncating bf16 store mutants).
             try y_pad.expectEqual(u16, ref_y);
             // Step.rope output must be 0-ULP identical to direct ops.rope on the same logical values.
             try std.testing.expectEqualSlices(u16, try y_pad.logical(u16), y.hostSlice(u16).?[0..total]);
         }
+    }
+
+    // Partial head-chunk case (B=2, H=12 > h_tile=8, S=6 >= 5 -> chunks 8 + 4) exact 0-ULP vs f64 ref.
+    {
+        const B_p: usize = 2;
+        const H_p: usize = 12;
+        const S_p: usize = 6;
+        const D_p: usize = 64;
+        const tot_p = B_p * H_p * S_p * D_p;
+        const xp = try case.input("x_bf_h12", .bfloat16, &.{ @intCast(B_p), @intCast(H_p), @intCast(S_p), @intCast(D_p) }, .{ .layout = .packed_no_contract });
+        const yp = try case.output("y_bf_h12", .bfloat16, &.{ @intCast(B_p), @intCast(H_p), @intCast(S_p), @intCast(D_p) }, .{
+            .layout = LS.fromContract(qs.ops.rope_contract, .out, .metal_fast_bf16),
+        });
+        var cbp = try ctx.beginCommandBuffer(true);
+        var encp = try cbp.beginCompute();
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &encp, xp.tensor, yp.tensor, 64, false, 10000.0, 1.0, 13);
+        encp.end();
+        _ = try cbp.commitAndWait();
+
+        const ref_p = try std.testing.allocator.alloc(u16, tot_p);
+        defer std.testing.allocator.free(ref_p);
+        try ref.rope(u16, try xp.logical(u16), ref_p, B_p, H_p, S_p, D_p, .{ .dims = 64, .offset = 13, .traditional = false });
+        try yp.expectEqual(u16, ref_p);
     }
 
     // f32 rope: both dense Step.rope and direct padded ops.rope (pins qs_ops_norm_reduce.qk.hpp:613).

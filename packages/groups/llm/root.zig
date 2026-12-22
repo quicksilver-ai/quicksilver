@@ -95,9 +95,9 @@ pub const RopeKvParams = extern struct {
     has_qk_norm: u32,
     total_slots: u32,
     eps: f32,
-    log_theta: f32,
+    inv_freq_scale: f32,
     pos_scale: f32,
-    _pad: u32,
+    inv_freq_scale_lo: f32,
 };
 
 pub const RopePositionsParams = extern struct {
@@ -198,9 +198,9 @@ comptime {
     if (@offsetOf(RopeKvParams, "has_qk_norm") != 24) @compileError("RopeKvParams.has_qk_norm offset mismatch");
     if (@offsetOf(RopeKvParams, "total_slots") != 28) @compileError("RopeKvParams.total_slots offset mismatch");
     if (@offsetOf(RopeKvParams, "eps") != 32) @compileError("RopeKvParams.eps offset mismatch");
-    if (@offsetOf(RopeKvParams, "log_theta") != 36) @compileError("RopeKvParams.log_theta offset mismatch");
+    if (@offsetOf(RopeKvParams, "inv_freq_scale") != 36) @compileError("RopeKvParams.inv_freq_scale offset mismatch");
     if (@offsetOf(RopeKvParams, "pos_scale") != 40) @compileError("RopeKvParams.pos_scale offset mismatch");
-    if (@offsetOf(RopeKvParams, "_pad") != 44) @compileError("RopeKvParams._pad offset mismatch");
+    if (@offsetOf(RopeKvParams, "inv_freq_scale_lo") != 44) @compileError("RopeKvParams.inv_freq_scale_lo offset mismatch");
 
     if (@sizeOf(RopePositionsParams) != 96) @compileError("RopePositionsParams ABI size mismatch");
     if (@offsetOf(RopePositionsParams, "B") != 0) @compileError("RopePositionsParams.B offset mismatch");
