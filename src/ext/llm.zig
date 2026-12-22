@@ -1805,7 +1805,7 @@ fn dispatchGroupedMetal(
     const pipe = try cache.getOrCompileBundle(dev, .{
         .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
         .fn_name_z = grouped_contract.kernels.get(v.route)[0],
-        .math_mode = .precise,
+        .math_mode = metal_units.primaryMode(.kg_elem_index_sort_quant),
     });
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pipe);

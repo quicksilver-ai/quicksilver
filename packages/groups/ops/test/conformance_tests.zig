@@ -2,7 +2,7 @@
 //! Headless conformance tests for `quickgroup-ops`:
 //! - Every declared entry exists in its single-owner `.qk.hpp` unit with zero duplicates.
 //! - Legacy `src/metal/qs_ops.metal` has been retired (`OPS_MSL` removed from `qs.ops`).
-//! - `backends.tsv` declares each unit's Metal-only math mode (`.mlx_safe` for `qs_ops_norm_reduce`, `.precise` for the rest).
+//! - `backends.tsv` declares each unit's Metal-only math mode (`.mlx_safe` for `qs_ops_norm_reduce`, `qs_ops_matmul_mlx`, and `qs_ops_sdpa`; `.precise` for `copy`, `layout`, and `matmul`).
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -21,9 +21,9 @@ test "quickgroup-ops: all declared unit entries are unique, present in unit MSL,
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_copy.qk.hpp\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_layout.qk.hpp\tmetal\tprecise") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_norm_reduce.qk.hpp\tmetal\tmlx_safe") != null);
-    try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_matmul_mlx.qk.hpp\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_matmul_mlx.qk.hpp\tmetal\tmlx_safe") != null);
     try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_matmul.qk.hpp\tmetal\tprecise") != null);
-    try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_sdpa.qk.hpp\tmetal\tprecise") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kg_ops.BACKENDS_MANIFEST, "kernels/qs_ops_sdpa.qk.hpp\tmetal\tmlx_safe") != null);
 
     const Unit = struct {
         msl: []const u8,

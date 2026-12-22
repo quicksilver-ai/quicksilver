@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single-owner foundation elementwise/sigmoid/slice-update/kv-append/concat-place/strided-copy kernels
 // (migrated verbatim from src/metal/qs_ops.metal).
+#include "qs_kernel.h"
 #include <metal_stdlib>
 #include <metal_math>
 
@@ -128,7 +129,7 @@ kernel void qs_sigmoid_mlx_bf16(
     dst[tid] = (float(x) < 0.0f) ? y : bfloat16_t(1.0f - float(y));
 }
 
-kernel void qs_sigmoid_f32(
+kernel void qs_ops_sigmoid_f32(
     const device float* src  [[buffer(0)]],
     device float* dst        [[buffer(1)]],
     constant QsElemParams& p [[buffer(2)]],

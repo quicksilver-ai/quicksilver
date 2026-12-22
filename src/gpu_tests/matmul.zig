@@ -227,7 +227,7 @@ test "gpu: q2G64Gemm (DFlash2 affine Q2-G64) parity vs qs_qmm_affine_gen_bf16 & 
     const gen_pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
         .fn_name_z = "qs_qmm_affine_gen_bf16",
         .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
-        .math_mode = .precise,
+        .math_mode = qs.metal_units.primaryMode(.kg_elem_index_sort_quant),
     });
 
     var cb = try ctx.beginCommandBuffer(true);

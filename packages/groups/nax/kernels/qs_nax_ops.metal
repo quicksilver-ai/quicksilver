@@ -1,6 +1,7 @@
 // Quicksilver Metal 4.0 NAX (Apple Silicon M5 / Apple9+ MPP) Tiled Matrix Kernels.
 // Compiled lazily ONLY when `dev.info.supportsNax()` is true (macOS 26+ / Metal 4.0).
 // Bit-for-bit deterministic: fixed K-dimension reduction order, zero float atomics.
+#include "qs_kernel.h"
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include <metal_tensor>

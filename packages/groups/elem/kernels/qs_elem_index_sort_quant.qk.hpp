@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // quickgroup-elem Slice 4: Take, Put, ScatterAdd, Sort, Affine Quant/Dequant, PRNG, GatherMM/QMM Metal kernels.
 // Moved verbatim from src/metal/qs_elem_ops.metal.
+#include "qs_kernel.h"
 #include <metal_stdlib>
 #include <metal_math>
 
@@ -575,7 +576,7 @@ inline float qs_unit(uint2 key, uint i, uint count) {
 // MLX erf.h, covered by the license above.
 inline float qs_erfinv(float a) {
   auto t = metal::fma(a, 0.0f - a, 1.0f);
-  t = metal::log(t);
+  t = metal::precise::log(t);
   float p;
   if (metal::abs(t) > 6.125f) { // maximum ulp error = 2.35793
     p = 3.03697567e-10f; //  0x1.4deb44p-32
