@@ -2963,7 +2963,8 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         var cb32 = try ctx.beginCommandBuffer(true);
         var enc32 = try cb32.beginCompute();
         const r_q80 = try disp.encode(ctx.dev, &ctx.pipelines, &enc32, act_g32, .{ .gguf_q8_0 = .{ .blocks = op_w_q80.tensor } }, .none, op_y_q80.tensor);
-        const r_mx = try disp.encode(ctx.dev, &ctx.pipelines, &enc32, act_g32, .{ .mxfp4_g32 = .{ .blocks = op_w_mx.tensor } }, .none, op_y_mx.tensor);
+        const w_mx_admitted: disp.WeightSpec = .{ .mxfp4_g32 = try disp.admitMxfp4G32(op_w_mx.tensor) };
+        const r_mx = try disp.encode(ctx.dev, &ctx.pipelines, &enc32, act_g32, w_mx_admitted, .none, op_y_mx.tensor);
         enc32.end();
         _ = try cb32.commitAndWait();
 
@@ -3305,7 +3306,7 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
             });
 
             const act_moemx: disp.ActivationSpec = .{ .int8_g32 = .{ .q = op_mx_q.tensor, .scales = op_mx_s.tensor } };
-            const mw_mx: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = op_mx_w.tensor } };
+            const mw_mx: disp.WeightSpec = .{ .mxfp4_g32 = try disp.admitMxfp4G32(op_mx_w.tensor) };
             var cbm = try ctx.beginCommandBuffer(true);
             var encm = try cbm.beginCompute();
             _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &encm, routing, act_moemx, mw_mx, .{ .grouped_bf16 = op_y_mx_grp.tensor });
@@ -3551,6 +3552,7 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
         });
         const op_y_mx = try case_mx.output("y_mx", .bfloat16, &.{ @intCast(Mm), @intCast(N) }, .{ .layout = .packed_no_contract });
 
+        const w_mx_gemv: disp.WeightSpec = .{ .mxfp4_g32 = try disp.admitMxfp4G32(op_w_mx.tensor) };
         var cbm = try ctx.beginCommandBuffer(true);
         var encm = try cbm.beginCompute();
         const rg_mx = try disp.encodeGemv(
@@ -3559,7 +3561,7 @@ test "gpu: nax_int8 typed runtime dispatch and live Metal PSO occupancy-floor ga
             &encm,
             .m1,
             .{ .data = op_x_mx.tensor },
-            .{ .mxfp4_g32 = .{ .blocks = op_w_mx.tensor } },
+            w_mx_gemv,
             .none,
             op_y_mx.tensor,
         );
@@ -3768,17 +3770,25 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         const op_y_u32 = try case.output("y_u32", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const act: disp.ActivationSpec = .{ .int8_g32 = .{ .q = op_xq.tensor, .scales = op_xs.tensor } };
-        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = op_w_blk.tensor } };
-        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u8.tensor, .scales = op_w_scl.tensor } };
-        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u32.tensor, .scales = op_w_scl.tensor } };
+        const scans_before = disp.mxfp4AdmissionScanCount();
+        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = try disp.admitMxfp4G32(op_w_blk.tensor) };
+        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = try disp.admitMxfp4Split(op_w_nib_u8.tensor, op_w_scl.tensor) };
+        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = try disp.admitMxfp4Split(op_w_nib_u32.tensor, op_w_scl.tensor) };
+        const scans_after_admit = disp.mxfp4AdmissionScanCount();
+        try std.testing.expectEqual(scans_before + 3, scans_after_admit);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
+        // Encode the same admitted weights twice to prove PD5 admission scans once per weight,
+        // never per dispatch (`encode` performs 0 host scale scans on first and second encode).
         _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_blk, .none, op_y_ref.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_blk, .none, op_y_ref.tensor);
+        _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_u8, .none, op_y_u8.tensor);
         _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_u8, .none, op_y_u8.tensor);
         _ = try disp.encode(ctx.dev, &ctx.pipelines, &enc, act, w_u32, .none, op_y_u32.tensor);
         enc.end();
         _ = try cb.commitAndWait();
+        try std.testing.expectEqual(scans_after_admit, disp.mxfp4AdmissionScanCount());
 
         const g_ref = try op_y_ref.logical(u16);
         const g_u8 = try op_y_u8.logical(u16);
@@ -3792,19 +3802,17 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
             try std.testing.expect(qs.bf16ToF32(g_u8[0 * N + 1]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u8[0 * N + 1])));
             try std.testing.expect(qs.bf16ToF32(g_u8[2 * N + 3]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u8[2 * N + 3])));
             try std.testing.expect(std.math.isNan(qs.bf16ToF32(g_u8[1 * N + 4])));
-            // Confirm PD5 refuses e8m0=254 on both interleaved and split dense paths.
+            // Confirm PD5 refuses e8m0=254 and unreadable host bytes at weight admission on both dense formats.
             blk[16] = 254;
             scl[0] = 254;
             const bad_blk_t = try qs.Tensor.initContiguous(op_w_blk.tensor.mtlBuf(), 0, blk.ptr, &.{ @intCast(N), @intCast(nb * 17) }, .uint8);
             const bad_scl_t = try qs.Tensor.initContiguous(op_w_scl.tensor.mtlBuf(), 0, scl.ptr, &.{ @intCast(N), @intCast(nb) }, .uint8);
-            const w_blk_bad: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = bad_blk_t } };
-            const w_u8_bad: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u8.tensor, .scales = bad_scl_t } };
-            var cb_ref = try ctx.beginCommandBuffer(true);
-            var enc_ref = try cb_ref.beginCompute();
-            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.encode(ctx.dev, &ctx.pipelines, &enc_ref, act, w_blk_bad, .none, op_y_ref.tensor));
-            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.encode(ctx.dev, &ctx.pipelines, &enc_ref, act, w_u8_bad, .none, op_y_u8.tensor));
-            enc_ref.end();
-            _ = try cb_ref.commitAndWait();
+            const unread_blk_t = try qs.Tensor.initContiguous(op_w_blk.tensor.mtlBuf(), 0, null, &.{ @intCast(N), @intCast(nb * 17) }, .uint8);
+            const unread_scl_t = try qs.Tensor.initContiguous(op_w_scl.tensor.mtlBuf(), 0, null, &.{ @intCast(N), @intCast(nb) }, .uint8);
+            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(bad_blk_t));
+            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4Split(op_w_nib_u8.tensor, bad_scl_t));
+            try std.testing.expectError(error.UnreadableMxfp4Weight, disp.admitMxfp4G32(unread_blk_t));
+            try std.testing.expectError(error.UnreadableMxfp4Weight, disp.admitMxfp4Split(op_w_nib_u8.tensor, unread_scl_t));
         }
         try markChecked(op_y_ref);
         try markChecked(op_y_u8);
@@ -3897,17 +3905,23 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         const op_y_u32 = try case.output("y_u32", .bfloat16, &.{ @intCast(M), @intCast(N) }, .{ .layout = .packed_no_contract });
 
         const gact: disp.Bf16Activation = .{ .data = op_x.tensor };
-        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = op_w_blk.tensor } };
-        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u8.tensor, .scales = op_w_scl.tensor } };
-        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u32.tensor, .scales = op_w_scl.tensor } };
+        const gemv_scans_before = disp.mxfp4AdmissionScanCount();
+        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = try disp.admitMxfp4G32(op_w_blk.tensor) };
+        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = try disp.admitMxfp4Split(op_w_nib_u8.tensor, op_w_scl.tensor) };
+        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = try disp.admitMxfp4Split(op_w_nib_u32.tensor, op_w_scl.tensor) };
+        const gemv_scans_after = disp.mxfp4AdmissionScanCount();
+        try std.testing.expectEqual(gemv_scans_before + 3, gemv_scans_after);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_blk, .none, op_y_ref.tensor);
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_blk, .none, op_y_ref.tensor);
         _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_u8, .none, op_y_u8.tensor);
+        _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_u32, .none, op_y_u32.tensor);
         _ = try disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .m1, gact, w_u32, .none, op_y_u32.tensor);
         enc.end();
         _ = try cb.commitAndWait();
+        try std.testing.expectEqual(gemv_scans_after, disp.mxfp4AdmissionScanCount());
 
         const g_ref = try op_y_ref.logical(u16);
         const g_u8 = try op_y_u8.logical(u16);
@@ -3919,19 +3933,13 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
             try std.testing.expect(qs.bf16ToF32(g_u32[0 * N + 1]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u32[0 * N + 1])));
             try std.testing.expect(qs.bf16ToF32(g_u32[2 * N + 3]) != 0.0 and !std.math.isNan(qs.bf16ToF32(g_u32[2 * N + 3])));
             try std.testing.expect(std.math.isNan(qs.bf16ToF32(g_u32[1 * N + 4])));
-            // Confirm PD5 refuses e8m0=254 on both interleaved and split GEMV paths.
+            // Confirm PD5 refuses e8m0=254 at weight admission on both GEMV formats.
             blk[16] = 254;
             scl[0] = 254;
             const bad_blk_t = try qs.Tensor.initContiguous(op_w_blk.tensor.mtlBuf(), 0, blk.ptr, &.{ @intCast(N), @intCast(nb * 17) }, .uint8);
             const bad_scl_t = try qs.Tensor.initContiguous(op_w_scl.tensor.mtlBuf(), 0, scl.ptr, &.{ @intCast(N), @intCast(nb) }, .uint8);
-            const w_blk_bad: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = bad_blk_t } };
-            const w_u32_bad: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u32.tensor, .scales = bad_scl_t } };
-            var cb_ref = try ctx.beginCommandBuffer(true);
-            var enc_ref = try cb_ref.beginCompute();
-            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc_ref, .m1, gact, w_blk_bad, .none, op_y_ref.tensor));
-            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.encodeGemv(ctx.dev, &ctx.pipelines, &enc_ref, .m1, gact, w_u32_bad, .none, op_y_u32.tensor));
-            enc_ref.end();
-            _ = try cb_ref.commitAndWait();
+            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(bad_blk_t));
+            try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4Split(op_w_nib_u32.tensor, bad_scl_t));
         }
         try markChecked(op_y_ref);
         try markChecked(op_y_u8);
@@ -4064,9 +4072,12 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
 
         const routing: disp.MoeRoutingSpec = .{ .expert_offsets = op_eo.tensor, .token_indices = op_ti.tensor };
         const act: disp.ActivationSpec = .{ .int8_g32 = .{ .q = op_xq.tensor, .scales = op_xs.tensor } };
-        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = op_w_blk.tensor } };
-        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u8.tensor, .scales = op_w_scl.tensor } };
-        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u32.tensor, .scales = op_w_scl.tensor } };
+        const moe_scans_before = disp.mxfp4AdmissionScanCount();
+        const w_blk: disp.WeightSpec = .{ .mxfp4_g32 = try disp.admitMxfp4G32(op_w_blk.tensor) };
+        const w_u8: disp.WeightSpec = .{ .mxfp4_split_int8 = try disp.admitMxfp4Split(op_w_nib_u8.tensor, op_w_scl.tensor) };
+        const w_u32: disp.WeightSpec = .{ .mxfp4_split_int8 = try disp.admitMxfp4Split(op_w_nib_u32.tensor, op_w_scl.tensor) };
+        const moe_scans_after = disp.mxfp4AdmissionScanCount();
+        try std.testing.expectEqual(moe_scans_before + 3, moe_scans_after);
 
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
@@ -4077,6 +4088,7 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         _ = try disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc, routing, act, w_u32, .{ .weighted_scatter_f32 = .{ .scatter_indices = op_ti.tensor, .route_weights = op_rw.tensor, .y_out = op_y_sc_u32.tensor } });
         enc.end();
         _ = try cb.commitAndWait();
+        try std.testing.expectEqual(moe_scans_after, disp.mxfp4AdmissionScanCount());
 
         const grp_ref = try op_y_grp_ref.logical(u16);
         const grp_u8 = try op_y_grp_u8.logical(u16);
@@ -4099,19 +4111,13 @@ test "gpu: nax_int8 zero-copy split mxfp4 (u8 & u32 nibbles) 0-ULP bit-exact par
         try markChecked(op_y_sc_u32);
         try case.finish();
 
-        // Confirm PD5 refuses e8m0=254 on both interleaved and split MoE paths.
+        // Confirm PD5 refuses e8m0=254 at weight admission on both MoE formats.
         blk[16] = 254;
         scl[0] = 254;
         const bad_blk_t = try qs.Tensor.initContiguous(op_w_blk.tensor.mtlBuf(), 0, blk.ptr, &.{ @intCast(E), @intCast(N), @intCast(nb * 17) }, .uint8);
         const bad_scl_t = try qs.Tensor.initContiguous(op_w_scl.tensor.mtlBuf(), 0, scl.ptr, &.{ @intCast(E), @intCast(N), @intCast(nb) }, .uint8);
-        const w_blk_bad: disp.WeightSpec = .{ .mxfp4_g32 = .{ .blocks = bad_blk_t } };
-        const w_u32_bad: disp.WeightSpec = .{ .mxfp4_split_int8 = .{ .nibbles = op_w_nib_u32.tensor, .scales = bad_scl_t } };
-        var cb_ref = try ctx.beginCommandBuffer(true);
-        var enc_ref = try cb_ref.beginCompute();
-        try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc_ref, routing, act, w_blk_bad, .{ .grouped_bf16 = op_y_grp_ref.tensor }));
-        try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.encodeMoe(ctx.dev, &ctx.pipelines, &enc_ref, routing, act, w_u32_bad, .{ .grouped_bf16 = op_y_grp_u32.tensor }));
-        enc_ref.end();
-        _ = try cb_ref.commitAndWait();
+        try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(bad_blk_t));
+        try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4Split(op_w_nib_u32.tensor, bad_scl_t));
     }
     std.debug.print("[nax_int8_mxfp4_split] 0-ULP bit-exact parity + occupancy gate passed across dense, GEMV, and skewed MoE\n", .{});
 }

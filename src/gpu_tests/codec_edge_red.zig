@@ -476,25 +476,11 @@ test "gpu: #922 PR 1a D12: nax_int8 MXFP4 e8m0=254 refused at weight admission (
         .set = .{ .literal_f32 = &xs_small },
     });
 
-    // 2. Typed runtime dispatch (`disp.encode`) refuses e8m0 == 254 before launching the kernel.
-    {
-        var cb_refuse = try ctx.beginCommandBuffer(true);
-        var enc_refuse = try cb_refuse.beginCompute();
-        try std.testing.expectError(
-            error.UnsupportedMxfp4Scale254,
-            disp.encode(
-                ctx.dev,
-                &ctx.pipelines,
-                &enc_refuse,
-                .{ .int8_g32 = .{ .q = x_q.tensor, .scales = x_s_small.tensor } },
-                .{ .mxfp4_g32 = .{ .blocks = w_p.tensor } },
-                .none,
-                y_out.tensor,
-            ),
-        );
-        enc_refuse.end();
-        _ = try cb_refuse.commitAndWait();
-    }
+    // 2. Typed weight admission (`disp.admitMxfp4G32`) refuses e8m0 == 254 (and unreadable host bytes)
+    //    before any `WeightSpec.mxfp4_g32` can be constructed for `disp.encode`.
+    try std.testing.expectError(error.UnsupportedMxfp4Scale254, disp.admitMxfp4G32(w_p.tensor));
+    const unread_w = try qs.Tensor.initContiguous(w_p.tensor.mtlBuf(), 0, null, &.{@intCast(packed_bytes)}, .uint8);
+    try std.testing.expectError(error.UnreadableMxfp4Weight, disp.admitMxfp4G32(unread_w));
 
     // 3. Even if the raw kernel is invoked directly, `qs_fmt_mxfp4_e8m0_to_sw_x4(254)` returns +inf
     //    instead of finite FLT_MAX (never finite 0x4440).

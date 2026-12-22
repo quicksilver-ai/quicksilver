@@ -167,9 +167,21 @@ pub const PackedBlockWeight = struct {
     blocks: qs.Tensor,
 };
 
+/// Unforgeable zero-sized proof that an MXFP4 weight has passed PD5 host scale admission once
+/// (`admitMxfp4G32` / `admitMxfp4Split`). Kept private to `dispatch.zig` so callers cannot
+/// construct an unadmitted MXFP4 `WeightSpec`, while `encode`/`encodeMoe`/`encodeGemv` run O(1)
+/// with zero per-dispatch host scans.
+const Mxfp4AdmissionToken = struct {};
+
+pub const Mxfp4G32Weight = struct {
+    blocks: qs.Tensor,
+    _admitted: Mxfp4AdmissionToken,
+};
+
 pub const Mxfp4SplitWeight = struct {
     nibbles: qs.Tensor,
     scales: qs.Tensor,
+    _admitted: Mxfp4AdmissionToken,
 };
 
 pub const WeightSpec = union(WeightFormat) {
@@ -180,7 +192,7 @@ pub const WeightSpec = union(WeightFormat) {
     hint4m_g32_h256: Hint4mG32Weight,
     hint8_h256: PackedBlockWeight,
     gguf_q8_0: PackedBlockWeight,
-    mxfp4_g32: PackedBlockWeight,
+    mxfp4_g32: Mxfp4G32Weight,
     mxfp4_split_int8: Mxfp4SplitWeight,
 
     pub fn format(self: WeightSpec) WeightFormat {
@@ -303,13 +315,23 @@ pub const AdmissionError = error{
     /// NAX INT8 MXFP4 applies the block scale after the integer dot product and cannot
     /// represent per-element overflow or exact `2^127` scaling (`e8m0 == 254`, #922 PD5).
     UnsupportedMxfp4Scale254,
+    /// MXFP4 PD5 weight admission requires host-readable block or scale bytes at load time.
+    UnreadableMxfp4Weight,
 };
 
 pub const PlanError = SelectError || error{
     InvalidShape,
 };
 
-pub const DispatchError = qs.Error || SelectError || OccupancyError || AdmissionError;
+pub const DispatchError = qs.Error || SelectError || OccupancyError;
+
+var mxfp4_admission_scan_count: std.atomic.Value(u64) = .init(0);
+
+/// Total MXFP4 host scale scans performed by PD5 weight admission (for tests proving
+/// `encode`/`encodeMoe`/`encodeGemv` perform zero rescans on an admitted weight).
+pub fn mxfp4AdmissionScanCount() u64 {
+    return mxfp4_admission_scan_count.load(.monotonic);
+}
 
 fn tensorHostBytes(t: qs.Tensor) ?[]const u8 {
     const n = t.nbytes();
@@ -324,6 +346,7 @@ fn tensorHostBytes(t: qs.Tensor) ?[]const u8 {
 /// (`16` nibble bytes + `1` UE8M0 scale byte) on the NAX INT8 route (#922).
 /// Refuses any block with `e8m0 == 254` (`2^127`) with `error.UnsupportedMxfp4Scale254`.
 pub fn admitMxfp4Blocks(blocks: []const u8) (AdmissionError || error{InvalidShape})!void {
+    _ = mxfp4_admission_scan_count.fetchAdd(1, .monotonic);
     if ((blocks.len % 17) != 0) return error.InvalidShape;
     var off: usize = 16;
     while (off < blocks.len) : (off += 17) {
@@ -334,26 +357,28 @@ pub fn admitMxfp4Blocks(blocks: []const u8) (AdmissionError || error{InvalidShap
 /// Single-owner PD5 weight admission check for zero-copy split OCP MXFP4 UE8M0 scales
 /// on the NAX INT8 route (#922). Refuses any scale equal to `254` (`2^127`).
 pub fn admitMxfp4Scales(scales: []const u8) AdmissionError!void {
+    _ = mxfp4_admission_scan_count.fetchAdd(1, .monotonic);
     for (scales) |e8m0| {
         if (e8m0 == 254) return error.UnsupportedMxfp4Scale254;
     }
 }
 
-/// Single-owner PD5 weight admission gate for any `WeightSpec` entering `nax_int8`
-/// dispatch (`encode`, `encodeMoe`, `encodeGemv`). Non-MXFP4 formats pass unconditionally;
-/// MXFP4 weights must be host-readable and free of `e8m0 == 254` blocks.
-pub fn admitWeight(weight: WeightSpec) (AdmissionError || error{InvalidShape})!void {
-    switch (weight) {
-        .mxfp4_g32 => |w| {
-            const bytes = tensorHostBytes(w.blocks) orelse return error.UnsupportedMxfp4Scale254;
-            try admitMxfp4Blocks(bytes);
-        },
-        .mxfp4_split_int8 => |w| {
-            const bytes = tensorHostBytes(w.scales) orelse return error.UnsupportedMxfp4Scale254;
-            try admitMxfp4Scales(bytes);
-        },
-        else => {},
-    }
+/// Single-owner PD5 weight admission for 17-byte interleaved OCP MXFP4 weights (#922).
+/// Scans the host scale bytes once at weight load/admission time and returns an admitted
+/// `Mxfp4G32Weight` accepted by `encode`, `encodeMoe`, and `encodeGemv` without rescanning.
+pub fn admitMxfp4G32(blocks: qs.Tensor) (AdmissionError || error{InvalidShape})!Mxfp4G32Weight {
+    const bytes = tensorHostBytes(blocks) orelse return error.UnreadableMxfp4Weight;
+    try admitMxfp4Blocks(bytes);
+    return .{ .blocks = blocks, ._admitted = .{} };
+}
+
+/// Single-owner PD5 weight admission for zero-copy split OCP MXFP4 weights (#922).
+/// Scans the host scale bytes once at weight load/admission time and returns an admitted
+/// `Mxfp4SplitWeight` accepted by `encode`, `encodeMoe`, and `encodeGemv` without rescanning.
+pub fn admitMxfp4Split(nibbles: qs.Tensor, scales: qs.Tensor) AdmissionError!Mxfp4SplitWeight {
+    const bytes = tensorHostBytes(scales) orelse return error.UnreadableMxfp4Weight;
+    try admitMxfp4Scales(bytes);
+    return .{ .nibbles = nibbles, .scales = scales, ._admitted = .{} };
 }
 
 pub const OCCUPANCY_CONTRACT_NSG4: OccupancyContract = .{
@@ -2434,7 +2459,6 @@ pub fn encode(
         .weight_format = weight.format(),
         .epilogue = epilogue.kind(),
     });
-    try admitWeight(weight);
 
     const plan = try planDispatch(weight.format(), epilogue.kind(), v.dims.m, v.dims.n, v.dims.k);
     const compiled = try compileAndValidatePipeline(dev, cache, selection);
@@ -2526,7 +2550,7 @@ pub fn encode(
             compiled.pso,
             plan,
             activation.int8_g32,
-            weight.mxfp4_g32,
+            .{ .blocks = weight.mxfp4_g32.blocks },
             y_out,
         ),
         .gemm_mxfp4_split_bf16 => try encodeMxfp4SplitDense(
@@ -2739,7 +2763,6 @@ pub fn encodeMoe(
         .weight_format = weight.format(),
         .output_kind = output.kind(),
     });
-    try admitWeight(weight);
 
     const plan = try planMoeDispatch(
         weight.format(),
@@ -2842,7 +2865,7 @@ pub fn encodeMoe(
             plan,
             routing,
             activation.int8_g32,
-            weight.mxfp4_g32,
+            .{ .blocks = weight.mxfp4_g32.blocks },
             output,
         ),
         .moe_mxfp4_scatter_f32 => try encodeMoeInlinePacked(
@@ -2855,7 +2878,7 @@ pub fn encodeMoe(
             plan,
             routing,
             activation.int8_g32,
-            weight.mxfp4_g32,
+            .{ .blocks = weight.mxfp4_g32.blocks },
             output,
         ),
         .moe_mxfp4_split_bf16 => try encodeMoeMxfp4Split(
@@ -3000,7 +3023,6 @@ pub fn encodeGemv(
         .weight_format = weight.format(),
         .epilogue = epilogue.kind(),
     });
-    try admitWeight(weight);
 
     const plan = try planGemvDispatch(weight.format(), batch_tile, epilogue.kind(), v.dims.m, v.dims.n, v.dims.k);
     const compiled = try compileAndValidatePipeline(dev, cache, selection);
@@ -3085,7 +3107,7 @@ pub fn encodeGemv(
             compiled.pso,
             plan,
             activation,
-            weight.mxfp4_g32,
+            .{ .blocks = weight.mxfp4_g32.blocks },
             y_out,
         ),
         .gemv_mxfp4_split_m1_bf16 => try encodeGemvMxfp4Split(
@@ -3118,6 +3140,7 @@ test "nax_int8 dispatch: zero defaults on all public descriptor and contract str
         Hint4lG16Weight,
         Hint4mG32Weight,
         PackedBlockWeight,
+        Mxfp4G32Weight,
         Mxfp4SplitWeight,
         ResidualEpilogue,
         BiasEpilogue,
@@ -3688,13 +3711,20 @@ test "nax_int8 dispatch: PD5 MXFP4 weight admission refuses e8m0 == 254 and admi
     const bad_scales = [_]u8{ 0, 127, 254, 255 };
     try std.testing.expectError(error.UnsupportedMxfp4Scale254, admitMxfp4Scales(&bad_scales));
 
-    // 3. WeightSpec admission (host_ptr, inline_ptr, and fail-closed null host_ptr).
+    // 3. Once-per-weight admission constructors (`admitMxfp4G32`, `admitMxfp4Split`):
+    //    host_ptr, inline_ptr, scale-254 refusal, distinct UnreadableMxfp4Weight on null host_ptr,
+    //    and scan counter increments once per admitted weight (zero on early null-pointer refusal).
     const ok_blk_t = try qs.Tensor.initContiguous(@ptrFromInt(0x410000), 0, &ok_blocks, &.{ 5, 17 }, .uint8);
     const bad_blk_t = try qs.Tensor.initContiguous(@ptrFromInt(0x420000), 0, &bad_blocks, &.{ 5, 17 }, .uint8);
     const unmapped_blk_t = try qs.Tensor.initContiguous(@ptrFromInt(0x430000), 0, null, &.{ 5, 17 }, .uint8);
-    try admitWeight(.{ .mxfp4_g32 = .{ .blocks = ok_blk_t } });
-    try std.testing.expectError(error.UnsupportedMxfp4Scale254, admitWeight(.{ .mxfp4_g32 = .{ .blocks = bad_blk_t } }));
-    try std.testing.expectError(error.UnsupportedMxfp4Scale254, admitWeight(.{ .mxfp4_g32 = .{ .blocks = unmapped_blk_t } }));
+    const s0 = mxfp4AdmissionScanCount();
+    const admitted_blk = try admitMxfp4G32(ok_blk_t);
+    try std.testing.expectEqual(s0 + 1, mxfp4AdmissionScanCount());
+    try std.testing.expectEqual(ok_blk_t.mtlBuf(), admitted_blk.blocks.mtlBuf());
+    try std.testing.expectError(error.UnsupportedMxfp4Scale254, admitMxfp4G32(bad_blk_t));
+    const s1 = mxfp4AdmissionScanCount();
+    try std.testing.expectError(error.UnreadableMxfp4Weight, admitMxfp4G32(unmapped_blk_t));
+    try std.testing.expectEqual(s1, mxfp4AdmissionScanCount());
 
     var ok_nib: [4 * 16]u8 = @splat(0);
     const nib_t = try qs.Tensor.initContiguous(@ptrFromInt(0x440000), 0, &ok_nib, &.{ 4, 16 }, .uint8);
@@ -3704,12 +3734,13 @@ test "nax_int8 dispatch: PD5 MXFP4 weight admission refuses e8m0 == 254 and admi
     const bad_sc_t = try qs.Tensor.initContiguous(@ptrFromInt(0x460000), 0, &bad_sc_buf, &.{ 4, 1 }, .uint8);
     const bad_sc_inline = try qs.Tensor.initInline(&bad_sc_buf, &.{ 4, 1 }, .uint8);
     const unmapped_sc_t = try qs.Tensor.initContiguous(@ptrFromInt(0x470000), 0, null, &.{ 4, 1 }, .uint8);
-    try admitWeight(.{ .mxfp4_split_int8 = .{ .nibbles = nib_t, .scales = ok_sc_t } });
-    try std.testing.expectError(error.UnsupportedMxfp4Scale254, admitWeight(.{ .mxfp4_split_int8 = .{ .nibbles = nib_t, .scales = bad_sc_t } }));
-    try std.testing.expectError(error.UnsupportedMxfp4Scale254, admitWeight(.{ .mxfp4_split_int8 = .{ .nibbles = nib_t, .scales = bad_sc_inline } }));
-    try std.testing.expectError(error.UnsupportedMxfp4Scale254, admitWeight(.{ .mxfp4_split_int8 = .{ .nibbles = nib_t, .scales = unmapped_sc_t } }));
-
-    // Non-MXFP4 weights pass admission unconditionally even without host_ptr.
-    const q80_t = try qs.Tensor.initContiguous(@ptrFromInt(0x480000), 0, null, &.{ 4, 34 }, .uint8);
-    try admitWeight(.{ .gguf_q8_0 = .{ .blocks = q80_t } });
+    const s2 = mxfp4AdmissionScanCount();
+    const admitted_split = try admitMxfp4Split(nib_t, ok_sc_t);
+    try std.testing.expectEqual(s2 + 1, mxfp4AdmissionScanCount());
+    try std.testing.expectEqual(ok_sc_t.mtlBuf(), admitted_split.scales.mtlBuf());
+    try std.testing.expectError(error.UnsupportedMxfp4Scale254, admitMxfp4Split(nib_t, bad_sc_t));
+    try std.testing.expectError(error.UnsupportedMxfp4Scale254, admitMxfp4Split(nib_t, bad_sc_inline));
+    const s3 = mxfp4AdmissionScanCount();
+    try std.testing.expectError(error.UnreadableMxfp4Weight, admitMxfp4Split(nib_t, unmapped_sc_t));
+    try std.testing.expectEqual(s3, mxfp4AdmissionScanCount());
 }
