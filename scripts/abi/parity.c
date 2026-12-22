@@ -544,6 +544,11 @@ static void f_random_normal(const row *r) {
     RUN(mlx_random_normal(&y,r->dims,r->rank,r->dt,0,1,key,s));
     release(key);
 }
+static void f_random_normal_affine(const row *r) {
+    mlx_array key=key_of(r->seeds[0]);
+    RUN(mlx_random_normal(&y,r->dims,r->rank,r->dt,-1.25f,2.5f,key,s));
+    release(key);
+}
 static void f_random_randint(const row *r) {
     mlx_array key=key_of(r->seeds[0]),low=mlx_array_new_int(0),high=mlx_array_new_int(13);
     RUN(mlx_random_randint(&y,low,high,r->dims,r->rank,r->dt,key,s));

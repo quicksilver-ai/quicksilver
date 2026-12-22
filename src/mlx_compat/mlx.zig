@@ -12024,7 +12024,7 @@ pub fn mlx_random_uniform(
     shape_num: usize,
     dtype: mlx_dtype,
     key: mlx_array,
-    _: mlx_stream,
+    s: mlx_stream,
 ) callconv(.c) c_int {
     if (shape_num > ext.types.MAX_DIMS) return -1;
     const dt = toQsDType(dtype) catch return -1;
@@ -12041,23 +12041,37 @@ pub fn mlx_random_uniform(
     defer kb.release();
     const lo_raw = boxFromArr(low) orelse return -1;
     const hi_raw = boxFromArr(high) orelse return -1;
-    const lo_f32 = castBox(lo_raw, .float32) catch return -1;
-    defer lo_f32.release();
-    const hi_f32 = castBox(hi_raw, .float32) catch return -1;
-    defer hi_f32.release();
-    const lo_c = ensureContiguousBox(lo_f32) catch return -1;
-    defer lo_c.release();
-    const hi_c = ensureContiguousBox(hi_f32) catch return -1;
-    defer hi_c.release();
+    const lo_t = castBox(lo_raw, dt) catch return -1;
+    defer lo_t.release();
+    const hi_t = castBox(hi_raw, dt) catch return -1;
+    defer hi_t.release();
 
     const out_tmp = ext.Tensor.initContiguous(null, 0, null, dims[0..shape_num], dt) catch return -1;
     const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
     const out: *ArrayBox = if (total > 0) blk: {
-        if ((lo_c.tensor.elemCount() != 1 and lo_c.tensor.elemCount() != total) or
-            (hi_c.tensor.elemCount() != 1 and hi_c.tensor.elemCount() != total)) return -1;
         var flags: u32 = 0;
-        if (lo_c.tensor.elemCount() == 1) flags |= 1;
-        if (hi_c.tensor.elemCount() == 1) flags |= 2;
+        const lo_c: *ArrayBox = if (lo_t.tensor.elemCount() == 1 and lo_t.tensor.ndim <= shape_num) blk_lo: {
+            flags |= 1;
+            break :blk_lo ensureContiguousBox(lo_t) catch return -1;
+        } else blk_lo: {
+            var lo_b = mlx_array_new();
+            defer _ = mlx_array_free(lo_b);
+            if (mlx_broadcast_to(&lo_b, arrFromBox(lo_t), &dims, shape_num, s) != 0) return -1;
+            break :blk_lo ensureContiguousBox(boxFromArr(lo_b).?) catch return -1;
+        };
+        defer lo_c.release();
+
+        const hi_c: *ArrayBox = if (hi_t.tensor.elemCount() == 1 and hi_t.tensor.ndim <= shape_num) blk_hi: {
+            flags |= 2;
+            break :blk_hi ensureContiguousBox(hi_t) catch return -1;
+        } else blk_hi: {
+            var hi_b = mlx_array_new();
+            defer _ = mlx_array_free(hi_b);
+            if (mlx_broadcast_to(&hi_b, arrFromBox(hi_t), &dims, shape_num, s) != 0) return -1;
+            break :blk_hi ensureContiguousBox(boxFromArr(hi_b).?) catch return -1;
+        };
+        defer hi_c.release();
+
         const params: QsRandomParams = .{ .total = total, .mode = 1, .dt = @intFromEnum(dt), .flags = flags };
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, lot: ext.Tensor, hit: ext.Tensor, p: QsRandomParams) ext.Error!void {
@@ -12104,7 +12118,39 @@ pub fn mlx_random_normal(
     const total: u32 = std.math.cast(u32, out_tmp.elemCount()) orelse return -1;
     const out: *ArrayBox = if (total > 0) blk: {
         const samples = total;
-        const params: QsRandomParams = .{ .total = total, .mode = 2, .dt = @intFromEnum(dt), .flags = 0, .loc = loc, .scale = scale };
+        const sqrt2_f32: f32 = 1.4142135623730951;
+        const has_loc: bool = (loc != 0.0);
+        const has_scale: bool = (scale != 1.0);
+        // Stock MLX random.h:107-110 + random.cpp:222-230:
+        // Round loc and scale in target dtype T and compute applied_scale = T(sqrt(2)) * T(scale) in T.
+        const loc_t: f32 = switch (dt) {
+            .bfloat16 => ext.types.bf16ToF32(ext.types.f32ToBf16(loc)),
+            .float16 => @floatCast(@as(f16, @floatCast(loc))),
+            else => loc,
+        };
+        const applied_scale_t: f32 = switch (dt) {
+            .bfloat16 => blk_s: {
+                const s2 = ext.types.bf16ToF32(ext.types.f32ToBf16(sqrt2_f32));
+                if (!has_scale) break :blk_s s2;
+                const sc = ext.types.bf16ToF32(ext.types.f32ToBf16(scale));
+                break :blk_s ext.types.bf16ToF32(ext.types.f32ToBf16(s2 * sc));
+            },
+            .float16 => blk_s: {
+                const s2: f16 = @floatCast(sqrt2_f32);
+                if (!has_scale) break :blk_s @floatCast(s2);
+                const sc: f16 = @floatCast(scale);
+                break :blk_s @floatCast(@as(f16, @floatCast(@as(f32, @floatCast(s2)) * @as(f32, @floatCast(sc)))));
+            },
+            else => if (has_scale) sqrt2_f32 * scale else sqrt2_f32,
+        };
+        const params: QsRandomParams = .{
+            .total = total,
+            .mode = 2,
+            .dt = @intFromEnum(dt),
+            .flags = if (has_loc) 1 else 0,
+            .loc = loc_t,
+            .scale = applied_scale_t,
+        };
         const Runner = struct {
             fn run(ctx: *root.Context, enc: *ext.Encoder, outs: []const *ArrayBox, kt: ext.Tensor, p: QsRandomParams, n_samples: u32) ext.Error!void {
                 const pso = try getElemPso(ctx.dev, &ctx.pipelines, "qs_threefry_gen");
