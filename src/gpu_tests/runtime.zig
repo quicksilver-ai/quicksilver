@@ -2444,3 +2444,42 @@ test "gpu: #1060 stock utils() prelude (bf16 precise::exp/down_silu, fast::exp, 
         _ = m.takeError(&drain);
     }
 }
+
+test "gpu: #1244 a wait polls for its bound, then blocks" {
+    const Gate = struct {
+        fn threadCpuNs() u64 {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts);
+            return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+        }
+        fn openAfter(ev: qs.Event, ns: u64) void {
+            const ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(ns) };
+            _ = std.c.nanosleep(&ts, null);
+            ev.signalCpu(1);
+        }
+        /// CPU time of the calling thread while it waits for a command buffer held back for `gate_ns`.
+        fn waitCpuNs(ctx: *qs.Context, gate_ns: u64, spin_ns: u64) !u64 {
+            var ev = try ctx.dev.createSharedEvent();
+            defer ev.deinit();
+            var cb = try ctx.beginCommandBuffer(false);
+            cb.wait_spin_ns = spin_ns;
+            try cb.waitSharedEvent(ev, 1);
+            try cb.commitAsync();
+            const opener = try std.Thread.spawn(.{}, openAfter, .{ ev, gate_ns });
+            defer opener.join();
+            const t0 = threadCpuNs();
+            _ = try cb.wait();
+            return threadCpuNs() - t0;
+        }
+    };
+    const ms = std.time.ns_per_ms;
+    var ctx = try qs.Context.initBackend(std.testing.allocator, .metal);
+    defer ctx.deinit();
+
+    // The gate opens after 400 ms, so an unbounded spin costs about 400 ms of CPU time.
+    try std.testing.expect(try Gate.waitCpuNs(&ctx, 400 * ms, 0) < 5 * ms);
+    const spun = try Gate.waitCpuNs(&ctx, 400 * ms, 100 * ms);
+    // The lower bound is loose: on a busy machine the polling thread gets only part of a core.
+    try std.testing.expect(spun > 10 * ms);
+    try std.testing.expect(spun < 150 * ms);
+}

@@ -10,14 +10,14 @@ A backend is the code that drives one GPU API, such as Apple Metal or NVIDIA CUD
 
 ## Packages
 
-The [backend status](../../docs/ARCHITECTURE.md#backend-status) table gives each backend's status. The [project scope](../../docs/EPIC.md#scope) says which backends are active.
+The [backend status](../../docs/ARCHITECTURE.md#backend-status) table gives each backend's status and its qpk shorthand. The [project scope](../../docs/EPIC.md#scope) says which backends are active.
 
-| Package | Backend kind | qpk shorthand | README |
-| --- | --- | --- | --- |
-| `quickmetal` | `metal` | `backend:metal` | [QuickMetal](quickmetal/README.md) |
-| `quickcuda` | `cuda` | `backend:cuda` | [QuickCUDA](quickcuda/README.md) |
-| `quickrdna4` | `rdna4_hsa` | `backend:rdna4` | [QuickRDNA4](quickrdna4/README.md) |
-| `quickhip` | `hip` | `backend:hip` | [QuickHIP](quickhip/README.md) |
+| Package | Backend kind | README |
+| --- | --- | --- |
+| `quickmetal` | `metal` | [QuickMetal](quickmetal/README.md) |
+| `quickcuda` | `cuda` | [QuickCUDA](quickcuda/README.md) |
+| `quickrdna4` | `rdna4_hsa` | [QuickRDNA4](quickrdna4/README.md) |
+| `quickhip` | `hip` | [QuickHIP](quickhip/README.md) |
 
 Each package has a build step with the package name: run `zig build <package> -Doptimize=ReleaseFast` from the repository root. It writes `zig-out/lib/lib<package>` with the shared library suffix of the target, `.dylib` on macOS and `.so` on Linux. `zig build backends` builds every backend plugin.
 

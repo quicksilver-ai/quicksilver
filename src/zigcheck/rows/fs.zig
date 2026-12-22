@@ -1407,6 +1407,13 @@ pub const rows = [_]Row{
                 .remover = "none: audited typed source",
             },
             .{
+                .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "mapLoadInput" },
+                .name = "typed",
+                .count = 1,
+                .reason = "MLX-C caller-supplied .npy/safetensors input file path",
+                .remover = "none: audited typed source",
+            },
+            .{
                 .site = .{ .path = "src/mlx_compat/mlx.zig", .decl = "saveSafetensorsImpl" },
                 .name = "typed",
                 .count = 1,

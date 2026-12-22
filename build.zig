@@ -3538,6 +3538,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_nax_bf16", .module = kg_nax_bf16_test_mod },
             .{ .name = "quickgroup_nax_int8", .module = kg_nax_int8_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "qs_fusion_generated", .module = kg_fusion_generated_test_mod },
             .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
             .{ .name = "fc_probe_metallib", .module = fc_probe_metallib_mod },
@@ -4476,13 +4477,13 @@ pub fn build(b: *std.Build) void {
             },
             .{
                 .name = "env-load-order-l4",
-                .filter = "ENV-O L4: getMathOrder first call honors QUICKSILVER_MATH_ORDER=mlx",
+                .filter = "ENV-O L4: defaultOrder first call honors QUICKSILVER_MATH_ORDER=mlx",
                 .env_name = "QUICKSILVER_MATH_ORDER",
                 .env_val = "mlx",
             },
             .{
                 .name = "env-load-order-l5",
-                .filter = "ENV-O L5: invalid env fails Context.init then getMathOrder returns InvalidEnvValue without panic",
+                .filter = "ENV-O L5: invalid env fails Context.init then defaultOrder returns InvalidEnvValue without panic",
                 .env_name = "QS_EAGER_V2",
                 .env_val = "yes",
             },

@@ -28,7 +28,6 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     try std.testing.expect(reg.isDynamicallyLoaded(.metal));
     try std.testing.expect(!reg.hasLoadFailure(.metal));
     try std.testing.expect(ctx.dev.vt != &hal.metal.vtable);
-    try std.testing.expect(ctx.dev.supportsBufferPurge());
     try std.testing.expect(ctx.queue.supportsResidency());
 
     // 2. Device archName routes through the plugin vtable.

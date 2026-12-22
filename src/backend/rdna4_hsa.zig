@@ -110,7 +110,7 @@ fn noopLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
 fn unimplCommit(_: *anyopaque) Error!void {
     return Error.UnsupportedOperation;
 }
-fn unimplWait(_: *anyopaque) Error!hal.Timing {
+fn unimplWait(_: *anyopaque, _: u64) Error!hal.Timing {
     return Error.UnsupportedOperation;
 }
 fn unimplAddCompletedHandler(_: *anyopaque, _: hal.CmdCompletedFn, _: ?*anyopaque) Error!void {
@@ -134,7 +134,6 @@ pub const vtable: hal.VTable = .{
     .bufferAlloc = unimplBufAlloc,
     .bufferWrapHostNoCopy = unimplWrap,
     .bufferRetain = nullRetain,
-    .bufferPurge = null,
     .bufferRelease = noopRelease,
     .copyH2D = unimplCopyH2D,
     .copyD2H = unimplCopyD2H,

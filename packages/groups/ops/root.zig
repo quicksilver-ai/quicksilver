@@ -161,7 +161,5 @@ pub const SDPA_ENTRIES = [_][:0]const u8{
     "qs_dense_sdpa_mlx_bf16",
     "qs_dense_sdpa_mlx_2pass_1_bf16",
     "qs_dense_sdpa_mlx_2pass_2_bf16",
-    "qs_dense_sdpa_splitk_bf16",
-    "qs_dense_sdpa_merge_bf16",
     "qs_flash_sdpa_prefill_portable_bf16",
 };

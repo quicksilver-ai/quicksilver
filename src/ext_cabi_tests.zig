@@ -654,7 +654,7 @@ test "ext_cabi: mixed discovery dir loads valid CUDA plugin and isolates incompl
         \\static void s_enc_l(void* e, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz) { (void)e; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; }
         \\static int s_cmd_add_handler(void* c, QsBackendCmdCompletedFn f, void* ctx) { (void)c; (void)f; (void)ctx; return -1; }
         \\static int s_cmd_commit(void* c) { (void)c; return -1; }
-        \\static int s_cmd_wait(void* c, QsBackendTiming* t) { (void)c; (void)t; return -1; }
+        \\static int s_cmd_wait(void* c, uint64_t spin_ns, QsBackendTiming* t) { (void)c; (void)spin_ns; (void)t; return -1; }
         \\static size_t dummy_err(char* buf, size_t cap) { if (buf && cap > 0) buf[0] = '\0'; return 0; }
         \\static const QsBackendVTable g_vt = {
         \\    .struct_size = sizeof(QsBackendVTable),
@@ -923,7 +923,6 @@ const HeadlessMlxFixture = struct {
         v.deviceRelease = devRelease;
         v.streamRelease = streamRelease;
         v.bufferRelease = bufRelease;
-        v.bufferPurge = null;
         v.eventCreate = evtCreate;
         v.eventRelease = evtRelease;
         v.eventValue = evtValue;
