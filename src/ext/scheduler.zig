@@ -78,16 +78,8 @@ pub const DoubleBufferedScheduler = struct {
         }
     }
 
-    /// Context-free convenience constructor: attaches both ping-pong arenas to the process-wide
-    /// fallback `HoldContext`, whose fault state after `CMD_STATUS_NOT_TERMINAL` requires a
-    /// process restart to clear. Prefer `initWithContext` or `initWithHoldContext` whenever a
-    /// `Context` is in scope.
-    pub fn init(dev: device.Device, arena_capacity_bytes: usize) Error!DoubleBufferedScheduler {
-        return initWithHoldContext(dev, arena_capacity_bytes, hold_mod.fallbackContext());
-    }
-
-    /// Context-owned constructor (Epic #464 Rev 2.8 §4.2): binds both ping-pong arenas directly
-    /// to `ctx.holdContext()` so D4 context-lost faults stay scoped to `ctx` (never `fallbackContext()`).
+    /// Context-owned constructor (Epic #464 Rev 2.8 §4.2, `#1121` P2): binds both ping-pong arenas
+    /// directly to `ctx.holdContext()` so D4 context-lost faults stay scoped to `ctx`.
     pub fn initWithContext(ctx: anytype, arena_capacity_bytes: usize) Error!DoubleBufferedScheduler {
         return initWithHoldContext(ctx.dev, arena_capacity_bytes, ctx.holdContext());
     }
@@ -169,6 +161,7 @@ pub const DoubleBufferedScheduler = struct {
     pub fn abortRound(self: *DoubleBufferedScheduler, ticket: RoundTicket) Error!void {
         const rec = self.recording_slot orelse return Error.UnsupportedOperation;
         if (rec != ticket.slot) return Error.UnsupportedOperation;
+        if (ticket.arena != &self.arenas[ticket.slot]) return Error.UnsupportedOperation;
         if (ticket.gen != self.active_gen[ticket.slot]) return Error.UnsupportedOperation;
         if (ticket.signal_value != self.slot_signal[ticket.slot]) return Error.UnsupportedOperation;
         if (self.inflight[ticket.slot] != null) return Error.UnsupportedOperation;
@@ -187,16 +180,22 @@ pub const DoubleBufferedScheduler = struct {
     /// Submit `cb` asynchronously for `ticket.slot`, consuming the active recording reservation,
     /// transferring command buffer ownership into the scheduler (`cb.raw` is nulled on success),
     /// and advancing `committed_timeline` strictly by 1.
+    /// Refuses a forged `ticket.arena` or a `cb` that holds the opposite slot's scratch arena (K20).
     pub fn submitAsync(self: *DoubleBufferedScheduler, ticket: RoundTicket, cb: *CommandBuffer) Error!void {
         if (self.poisoned) return Error.UnsupportedOperation;
         const rec = self.recording_slot orelse return Error.UnsupportedOperation;
         if (rec != ticket.slot) return Error.UnsupportedOperation;
+        if (ticket.arena != &self.arenas[ticket.slot]) return Error.UnsupportedOperation;
         if (ticket.gen != self.active_gen[ticket.slot]) return Error.UnsupportedOperation;
         if (self.inflight[ticket.slot] != null) return Error.UnsupportedOperation;
         if (self.committed_timeline == std.math.maxInt(u64)) return Error.UnsupportedOperation;
         if (ticket.wait_value != self.committed_timeline) return Error.UnsupportedOperation;
         if (ticket.signal_value != self.committed_timeline + 1 or ticket.signal_value != self.slot_signal[ticket.slot]) {
             return Error.UnsupportedOperation;
+        }
+        const other_slot: u1 = ticket.slot ^ 1;
+        if (self.arenas[other_slot].ownerHold()) |other_hold| {
+            if (cb.hasHold(other_hold)) return Error.UnsupportedOperation;
         }
         try cb.commitAsync();
         self.recording_slot = null;

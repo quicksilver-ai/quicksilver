@@ -11,6 +11,18 @@ const std = @import("std");
 const types = @import("types.zig");
 const Error = types.Error;
 
+/// Single owner for checked `usize` shape-element products in `llm_ref`.
+/// Every slice-length guard and loop bound multiplies dimensions through this helper so
+/// overflowing shape products return `Error.InvalidShape` instead of panicking in Debug or
+/// wrapping in ReleaseFast (#1140).
+fn checkedProduct(dims: []const usize) Error!usize {
+    var acc: usize = 1;
+    for (dims) |dim| {
+        acc = std.math.mul(usize, acc, dim) catch return Error.InvalidShape;
+    }
+    return acc;
+}
+
 inline fn decode(comptime T: type, v: T) f32 {
     if (T == f32) return v;
     if (T == u16) return types.bf16ToF32(v);
@@ -134,7 +146,8 @@ pub fn cast(comptime Src: type, comptime Dst: type, src: []const Src, dst: []Dst
 /// RMSNorm over the last dimension: `rows` rows of width `h`.
 pub fn rmsNorm(comptime T: type, x: []const T, weight: ?[]const T, out: []T, rows: usize, h: usize, eps: f32) Error!void {
     if (h == 0 or rows == 0) return Error.InvalidShape;
-    if (x.len < rows * h or out.len < rows * h) return Error.InvalidShape;
+    const need = try checkedProduct(&.{ rows, h });
+    if (x.len < need or out.len < need) return Error.InvalidShape;
     if (!std.math.isFinite(eps) or eps < 0.0) return Error.InvalidShape;
     if (weight) |w| {
         if (w.len < h) return Error.InvalidShape;
@@ -158,7 +171,8 @@ pub fn rmsNorm(comptime T: type, x: []const T, weight: ?[]const T, out: []T, row
 /// Fused residual add + RMSNorm: `x_out = x + residual`, `normed = rms_norm(x_out, weight, eps)`.
 pub fn rmsNormResidual(x: []const u16, residual: []const u16, weight: ?[]const u16, x_out: []u16, normed: []u16, rows: usize, h: usize, eps: f32) Error!void {
     if (h == 0 or rows == 0) return Error.InvalidShape;
-    if (x.len < rows * h or residual.len < rows * h or x_out.len < rows * h or normed.len < rows * h) return Error.InvalidShape;
+    const need = try checkedProduct(&.{ rows, h });
+    if (x.len < need or residual.len < need or x_out.len < need or normed.len < need) return Error.InvalidShape;
     if (!std.math.isFinite(eps) or eps < 0.0) return Error.InvalidShape;
     if (weight) |w| {
         if (w.len < h) return Error.InvalidShape;
@@ -186,7 +200,9 @@ pub const GateActivation = enum { silu, geglu };
 /// Fused split gate+up activation (`gate_up [rows, 2*i]` -> `out [rows, i]`, BF16).
 pub fn gated(pair: []const u16, out: []u16, rows: usize, i: usize, activation: GateActivation) Error!void {
     if (i == 0 or rows == 0) return Error.InvalidShape;
-    if (pair.len < rows * 2 * i or out.len < rows * i) return Error.InvalidShape;
+    const out_need = try checkedProduct(&.{ rows, i });
+    const pair_need = try checkedProduct(&.{ out_need, 2 });
+    if (pair.len < pair_need or out.len < out_need) return Error.InvalidShape;
     for (0..rows) |m| {
         const in_row = m * 2 * i;
         for (0..i) |c| {
@@ -223,7 +239,9 @@ fn gatherId(id_in: i32, v: usize) usize {
 /// Embedding gather: `table [v, h]` rows selected by `ids`, preserving the ids shape.
 pub fn gather(comptime T: type, table: []const T, ids: []const i32, out: []T, v: usize, h: usize) Error!void {
     if (v == 0 or h == 0) return Error.InvalidShape;
-    if (table.len < v * h or out.len < ids.len * h) return Error.InvalidShape;
+    const table_need = try checkedProduct(&.{ v, h });
+    const out_need = try checkedProduct(&.{ ids.len, h });
+    if (table.len < table_need or out.len < out_need) return Error.InvalidShape;
     for (ids, 0..) |id, m| {
         const row = gatherId(id, v) * h;
         @memcpy(out[m * h ..][0..h], table[row..][0..h]);
@@ -233,7 +251,10 @@ pub fn gather(comptime T: type, table: []const T, ids: []const i32, out: []T, v:
 /// BF16 dense linear with `w [n, k]` (NT layout): `y[m, n] = sum_k x[m, k] * w[n, k]`.
 pub fn linearBf16Nt(x: []const u16, w: []const u16, y: []u16, m: usize, n: usize, k: usize) Error!void {
     if (k == 0 or n == 0) return Error.InvalidShape;
-    if (x.len < m * k or w.len < n * k or y.len < m * n) return Error.InvalidShape;
+    const x_need = try checkedProduct(&.{ m, k });
+    const w_need = try checkedProduct(&.{ n, k });
+    const y_need = try checkedProduct(&.{ m, n });
+    if (x.len < x_need or w.len < w_need or y.len < y_need) return Error.InvalidShape;
     for (0..m) |row| {
         for (0..n) |col| {
             const w_row = w[col * k ..][0..k];
@@ -248,7 +269,10 @@ pub fn linearBf16Nt(x: []const u16, w: []const u16, y: []u16, m: usize, n: usize
 /// BF16 dense linear with `w [k, n]` (NN layout): `y[m, n] = sum_k x[m, k] * w[k, n]`.
 pub fn linearBf16Nn(x: []const u16, w: []const u16, y: []u16, m: usize, n: usize, k: usize) Error!void {
     if (k == 0 or n == 0) return Error.InvalidShape;
-    if (x.len < m * k or w.len < k * n or y.len < m * n) return Error.InvalidShape;
+    const x_need = try checkedProduct(&.{ m, k });
+    const w_need = try checkedProduct(&.{ k, n });
+    const y_need = try checkedProduct(&.{ m, n });
+    if (x.len < x_need or w.len < w_need or y.len < y_need) return Error.InvalidShape;
     for (0..m) |row| {
         for (0..n) |col| {
             var acc: f32 = 0.0;
@@ -276,7 +300,11 @@ pub fn linearQ4G64(x: []const u16, codes: []const u32, scales: []const u16, bias
     if (k == 0 or n == 0 or (k % 64) != 0) return Error.InvalidShape;
     const words = k / 8;
     const groups = k / 64;
-    if (x.len < m * k or codes.len < n * words or scales.len < n * groups or biases.len < n * groups or y.len < m * n) return Error.InvalidShape;
+    const x_need = try checkedProduct(&.{ m, k });
+    const codes_need = try checkedProduct(&.{ n, words });
+    const groups_need = try checkedProduct(&.{ n, groups });
+    const y_need = try checkedProduct(&.{ m, n });
+    if (x.len < x_need or codes.len < codes_need or scales.len < groups_need or biases.len < groups_need or y.len < y_need) return Error.InvalidShape;
     for (0..m) |row| {
         for (0..n) |col| {
             const x_row = x[row * k ..][0..k];
@@ -330,14 +358,16 @@ pub const RopeConfig = struct {
 pub fn rope(comptime T: type, x: []const T, out: []T, b: usize, h: usize, s: usize, d: usize, cfg: RopeConfig) Error!void {
     if (d == 0 or d > 256 or cfg.dims > d or (cfg.dims & 1) != 0) return Error.InvalidShape;
     if (cfg.base <= 0.0 or !std.math.isFinite(cfg.base)) return Error.InvalidShape;
-    if (x.len < b * h * s * d or out.len < b * h * s * d) return Error.InvalidShape;
+    const bhs = try checkedProduct(&.{ b, h, s });
+    const need = try checkedProduct(&.{ bhs, d });
+    if (x.len < need or out.len < need) return Error.InvalidShape;
     const inv_freq_scale: f64 = if (cfg.dims > 0)
         -2.0 * std.math.log2(@as(f64, cfg.base)) / @as(f64, @floatFromInt(cfg.dims))
     else
         0.0;
     const half = cfg.dims >> 1;
     var src_buf: [256]f64 = undefined;
-    for (0..b * h * s) |row| {
+    for (0..bhs) |row| {
         const src = x[row * d ..][0..d];
         const dst = out[row * d ..][0..d];
         for (0..d) |k| {
@@ -363,8 +393,11 @@ pub fn rope(comptime T: type, x: []const T, out: []T, b: usize, h: usize, s: usi
 /// Copy `[b, hkv, s_new, d]` into `[b, hkv, cap, d]` at sequence offset `step`.
 pub fn appendKV(src: []const u16, dst: []u16, b: usize, hkv: usize, s_new: usize, d: usize, cap: usize, step: usize) Error!void {
     if (d == 0 or step > cap or s_new > cap - step) return Error.InvalidShape;
-    if (src.len < b * hkv * s_new * d or dst.len < b * hkv * cap * d) return Error.InvalidShape;
-    for (0..b * hkv) |bh| {
+    const bh_total = try checkedProduct(&.{ b, hkv });
+    const src_need = try checkedProduct(&.{ bh_total, s_new, d });
+    const dst_need = try checkedProduct(&.{ bh_total, cap, d });
+    if (src.len < src_need or dst.len < dst_need) return Error.InvalidShape;
+    for (0..bh_total) |bh| {
         const src_base = bh * s_new * d;
         const dst_base = bh * cap * d;
         @memcpy(dst[dst_base + step * d ..][0 .. s_new * d], src[src_base..][0 .. s_new * d]);
@@ -383,7 +416,9 @@ pub const AttentionConfig = struct {
 /// `q [b, hq, sq, d]`, `k/v [b, hkv, sk, d]` -> `out [b, hq, sq, d]` (BF16).
 pub fn attention(q: []const u16, k: []const u16, v: []const u16, out: []u16, b: usize, hq: usize, hkv: usize, sq: usize, sk: usize, d: usize, cfg: AttentionConfig) Error!void {
     if (d == 0 or hkv == 0 or (hq % hkv) != 0) return Error.InvalidShape;
-    if (q.len < b * hq * sq * d or k.len < b * hkv * sk * d or v.len < b * hkv * sk * d or out.len < b * hq * sq * d) return Error.InvalidShape;
+    const q_need = try checkedProduct(&.{ b, hq, sq, d });
+    const kv_need = try checkedProduct(&.{ b, hkv, sk, d });
+    if (q.len < q_need or k.len < kv_need or v.len < kv_need or out.len < q_need) return Error.InvalidShape;
     const gqa = hq / hkv;
     if (d > 256) return Error.InvalidShape;
     for (0..b) |bi| {
@@ -467,9 +502,12 @@ pub fn pagedGqaAttention(
 ) Error!void {
     if (d == 0 or hkv == 0 or (hq % hkv) != 0 or cfg.page_size == 0) return Error.InvalidShape;
     const page_size: usize = cfg.page_size;
-    if (q.len < b * sq * hq * d or out.len < b * sq * hq * d) return Error.InvalidShape;
-    if (k_cache.len < num_pages * page_size * hkv * d or v_cache.len < num_pages * page_size * hkv * d) return Error.InvalidShape;
-    if (block_tables.len < b * max_pages or seq_lens.len < b) return Error.InvalidShape;
+    const q_need = try checkedProduct(&.{ b, sq, hq, d });
+    const kv_need = try checkedProduct(&.{ num_pages, page_size, hkv, d });
+    const bt_need = try checkedProduct(&.{ b, max_pages });
+    if (q.len < q_need or out.len < q_need) return Error.InvalidShape;
+    if (k_cache.len < kv_need or v_cache.len < kv_need) return Error.InvalidShape;
+    if (block_tables.len < bt_need or seq_lens.len < b) return Error.InvalidShape;
     if (d > 256) return Error.InvalidShape;
     const gqa = hq / hkv;
     var q_reg: [256]f32 = undefined;
@@ -565,9 +603,14 @@ pub fn ropePagedKvAppend(
         if (q_norm_w.?.len < d or k_norm_w.?.len < d) return Error.InvalidShape;
     }
     if (positions.len < m or slot_mapping.len < m) return Error.InvalidShape;
-    const row_stride = (hq + 2 * hkv) * d;
-    if (qkv.len < m * row_stride or q_out.len < m * hq * d) return Error.InvalidShape;
-    if (k_cache.len < total_slots * hkv * d or v_cache.len < total_slots * hkv * d) return Error.InvalidShape;
+    const two_hkv = try checkedProduct(&.{ 2, hkv });
+    const qkv_heads = std.math.add(usize, hq, two_hkv) catch return Error.InvalidShape;
+    const row_stride = try checkedProduct(&.{ qkv_heads, d });
+    const qkv_need = try checkedProduct(&.{ m, row_stride });
+    const q_out_need = try checkedProduct(&.{ m, hq, d });
+    const kv_need = try checkedProduct(&.{ total_slots, hkv, d });
+    if (qkv.len < qkv_need or q_out.len < q_out_need) return Error.InvalidShape;
+    if (k_cache.len < kv_need or v_cache.len < kv_need) return Error.InvalidShape;
     const inv_freq_scale: f64 = if (cfg.rope_dims > 0)
         -2.0 * std.math.log2(cfg.rope_theta) / @as(f64, @floatFromInt(cfg.rope_dims))
     else
@@ -631,7 +674,8 @@ pub fn ropePagedKvAppend(
 /// Greedy argmax over `[b, v]` logits (`bf16` or `f32`), lowest index wins ties.
 pub fn greedyArgmax(comptime T: type, logits: []const T, ids: []i32, vals: []f32, b: usize, v: usize) Error!void {
     if (v == 0) return Error.InvalidShape;
-    if (logits.len < b * v or ids.len < b or vals.len < b) return Error.InvalidShape;
+    const need = try checkedProduct(&.{ b, v });
+    if (logits.len < need or ids.len < b or vals.len < b) return Error.InvalidShape;
     for (0..b) |bi| {
         var best_i: usize = 0;
         var best_v = decode(T, logits[bi * v]);
@@ -644,6 +688,72 @@ pub fn greedyArgmax(comptime T: type, logits: []const T, ids: []i32, vals: []f32
         }
         ids[bi] = @intCast(best_i);
         vals[bi] = best_v;
+    }
+}
+
+/// Total order key for an IEEE-754 `f32` bit pattern used by `greedyArgmaxPartials`
+/// (single-owner match for `qs_llm_argmax_partials_f32`):
+/// - Every `NaN` maps to `0` (loses to every non-NaN, including `-inf` = `0x007fffff`).
+/// - `-0.0` and `+0.0` both map to `0x80000000` (tie on value).
+/// - All other finite and infinite values preserve exact IEEE-754 numerical order,
+///   including subnormals.
+pub fn argmaxPartialsOrd(bits: u32) u32 {
+    const mag = bits & 0x7fff_ffff;
+    if (mag > 0x7f80_0000) return 0;
+    if (mag == 0) return 0x8000_0000;
+    return if ((bits & 0x8000_0000) != 0) ~bits else (bits ^ 0x8000_0000);
+}
+
+/// Strict total order on `(ord, id, raw_bits)` for `greedyArgmaxPartials`:
+/// higher `ord` wins; value ties break to lowest `id`; duplicate-`id` ties (`+0.0` vs `-0.0`,
+/// or distinct NaN payloads with identical `id`) break to lowest raw `u32` bit pattern
+/// (`+0.0` = `0x00000000` beats `-0.0` = `0x80000000`).
+pub fn argmaxPartialsBeats(
+    ord_a: u32,
+    id_a: u32,
+    bits_a: u32,
+    ord_b: u32,
+    id_b: u32,
+    bits_b: u32,
+) bool {
+    if (ord_a != ord_b) return ord_a > ord_b;
+    if (id_a != id_b) return id_a < id_b;
+    return bits_a < bits_b;
+}
+
+/// Deterministic reduction of `[b, n]` `(f32 val, u32 id)` argmax partials into
+/// `out_id[b]` and `out_val[b]` matching `qs_llm_argmax_partials_f32`.
+/// Total, associative, and commutative across ties, `-0.0/+0.0`, `NaN`, and `±inf`.
+pub fn greedyArgmaxPartials(
+    pval: []const f32,
+    pid: []const u32,
+    out_id: []u32,
+    out_val: []f32,
+    b: usize,
+    n: usize,
+) Error!void {
+    if (n == 0) return Error.InvalidShape;
+    const total = std.math.mul(usize, b, n) catch return Error.InvalidShape;
+    if (pval.len < total or pid.len < total or out_id.len < b or out_val.len < b) {
+        return Error.InvalidShape;
+    }
+    for (0..b) |bi| {
+        const base = bi * n;
+        var best_bits: u32 = @bitCast(pval[base]);
+        var best_ord: u32 = argmaxPartialsOrd(best_bits);
+        var best_id: u32 = pid[base];
+        for (1..n) |ni| {
+            const bits: u32 = @bitCast(pval[base + ni]);
+            const ord: u32 = argmaxPartialsOrd(bits);
+            const id: u32 = pid[base + ni];
+            if (argmaxPartialsBeats(ord, id, bits, best_ord, best_id, best_bits)) {
+                best_ord = ord;
+                best_id = id;
+                best_bits = bits;
+            }
+        }
+        out_id[bi] = best_id;
+        out_val[bi] = @bitCast(best_bits);
     }
 }
 
@@ -678,11 +788,13 @@ fn routeTopKSelect(score: []const f32, ids: []i32, row: usize, e: usize, top_k: 
 /// `logits [m, e]` BF16, optional `bias [e]` F32 -> `ids [m, k]` i32, `weights [m, k]` F32.
 pub fn moeRouteTopK(logits: []const u16, bias: ?[]const f32, ids: []i32, weights: []f32, m: usize, e: usize, cfg: MoeRouteConfig) Error!void {
     if (e == 0 or e > 512 or cfg.top_k == 0 or cfg.top_k > 16 or cfg.top_k > e) return Error.InvalidShape;
-    if (logits.len < m * e or ids.len < m * cfg.top_k or weights.len < m * cfg.top_k) return Error.InvalidShape;
+    const top_k: usize = cfg.top_k;
+    const logits_need = try checkedProduct(&.{ m, e });
+    const out_need = try checkedProduct(&.{ m, top_k });
+    if (logits.len < logits_need or ids.len < out_need or weights.len < out_need) return Error.InvalidShape;
     if (bias) |bt| {
         if (bt.len < e) return Error.InvalidShape;
     }
-    const top_k: usize = cfg.top_k;
     var probs: [512]f32 = undefined;
     var score: [512]f32 = undefined;
     for (0..m) |mi| {
@@ -725,11 +837,13 @@ pub fn moeRouteTopK(logits: []const u16, bias: ?[]const f32, ids: []i32, weights
 pub fn moeRouteTopKBf16Weights(logits: []const u16, bias: ?[]const f32, ids: []i32, weights: []u16, m: usize, e: usize, cfg: MoeRouteConfig) Error!void {
     if (cfg.use_sigmoid) return Error.InvalidDType;
     if (e == 0 or e > 512 or cfg.top_k == 0 or cfg.top_k > 16 or cfg.top_k > e) return Error.InvalidShape;
-    if (logits.len < m * e or ids.len < m * cfg.top_k or weights.len < m * cfg.top_k) return Error.InvalidShape;
+    const top_k: usize = cfg.top_k;
+    const logits_need = try checkedProduct(&.{ m, e });
+    const out_need = try checkedProduct(&.{ m, top_k });
+    if (logits.len < logits_need or ids.len < out_need or weights.len < out_need) return Error.InvalidShape;
     if (bias) |bt| {
         if (bt.len < e) return Error.InvalidShape;
     }
-    const top_k: usize = cfg.top_k;
     var score: [512]f32 = undefined;
     for (0..m) |mi| {
         const row = logits[mi * e ..][0..e];
@@ -764,7 +878,10 @@ pub fn moeRouteTopKBf16Weights(logits: []const u16, bias: ?[]const f32, ids: []i
 /// Combine routed expert rows in route order: `x [m, routes, n]` BF16, `weights [m, routes]` F32 -> `out [m, n]` BF16.
 pub fn combine(x: []const u16, weights: []const f32, out: []u16, m: usize, routes: usize, n: usize) Error!void {
     if (m == 0 or routes == 0 or n == 0) return Error.InvalidShape;
-    if (x.len < m * routes * n or weights.len < m * routes or out.len < m * n) return Error.InvalidShape;
+    const mr = try checkedProduct(&.{ m, routes });
+    const x_need = try checkedProduct(&.{ mr, n });
+    const out_need = try checkedProduct(&.{ m, n });
+    if (x.len < x_need or weights.len < mr or out.len < out_need) return Error.InvalidShape;
     for (0..m) |mi| {
         for (0..n) |ni| {
             var sum: f32 = 0.0;
@@ -792,29 +909,32 @@ pub fn groupedLinear(
     x_routes: ?usize,
 ) Error!void {
     if (k == 0 or n == 0 or tokens == 0 or routes == 0) return Error.InvalidShape;
-    if (ids.len < tokens * routes or out.len < tokens * routes * n) return Error.InvalidShape;
+    const total_rows = try checkedProduct(&.{ tokens, routes });
+    const out_need = try checkedProduct(&.{ total_rows, n });
+    if (ids.len < total_rows or out.len < out_need) return Error.InvalidShape;
     const xr = x_routes orelse 0;
     if (xr != 0 and xr != routes) return Error.InvalidShape;
-    const x_rows = if (xr == 0) tokens else tokens * routes;
-    if (x.len < x_rows * k) return Error.InvalidShape;
+    const x_rows = if (xr == 0) tokens else total_rows;
+    const x_need = try checkedProduct(&.{ x_rows, k });
+    if (x.len < x_need) return Error.InvalidShape;
     var experts: usize = 0;
     switch (bank.format) {
         .bf16_nt, .bf16_nn => {
-            const per_expert = std.math.mul(usize, n, k) catch return Error.InvalidShape;
+            const per_expert = try checkedProduct(&.{ n, k });
             experts = bank.weight.len / per_expert;
         },
         .q4_g64_affine => {
             if ((k % 64) != 0) return Error.InvalidShape;
-            const per_expert_codes = std.math.mul(usize, n, k / 8) catch return Error.InvalidShape;
+            const per_expert_codes = try checkedProduct(&.{ n, k / 8 });
             experts = bank.codes.len / per_expert_codes;
             if (experts == 0) return Error.InvalidShape;
-            const per_expert_groups = std.math.mul(usize, n, k / 64) catch return Error.InvalidShape;
-            const need_groups = std.math.mul(usize, experts, per_expert_groups) catch return Error.InvalidShape;
+            const per_expert_groups = try checkedProduct(&.{ n, k / 64 });
+            const need_groups = try checkedProduct(&.{ experts, per_expert_groups });
             if (bank.scales.len < need_groups or bank.biases.len < need_groups) return Error.InvalidShape;
         },
     }
     if (experts == 0) return Error.InvalidShape;
-    for (0..tokens * routes) |mi| {
+    for (0..total_rows) |mi| {
         const e_off = gatherId(ids[mi], experts);
         const x_row = if (xr == 0) x[(mi / routes) * k ..][0..k] else x[mi * k ..][0..k];
         const dst = out[mi * n ..][0..n];
@@ -875,10 +995,14 @@ pub fn gdnStep(
     dv: usize,
 ) Error!void {
     if (b == 0 or h == 0 or dk == 0 or dv == 0) return Error.InvalidShape;
-    if (q.len < b * h * dk or k.len < b * h * dk or v.len < b * h * dv) return Error.InvalidShape;
-    if (decay.len < b * h or beta.len < b * h) return Error.InvalidShape;
-    if (state.len < b * h * dv * dk or out.len < b * h * dv) return Error.InvalidShape;
-    for (0..b * h) |bh| {
+    const bh_total = try checkedProduct(&.{ b, h });
+    const qk_need = try checkedProduct(&.{ bh_total, dk });
+    const v_need = try checkedProduct(&.{ bh_total, dv });
+    const state_need = try checkedProduct(&.{ v_need, dk });
+    if (q.len < qk_need or k.len < qk_need or v.len < v_need) return Error.InvalidShape;
+    if (decay.len < bh_total or beta.len < bh_total) return Error.InvalidShape;
+    if (state.len < state_need or out.len < v_need) return Error.InvalidShape;
+    for (0..bh_total) |bh| {
         const q_row = q[bh * dk ..][0..dk];
         const k_row = k[bh * dk ..][0..dk];
         const g_val = decay[bh];

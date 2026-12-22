@@ -47,6 +47,14 @@ pub fn groupLlmCoreBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) Ker
     };
 }
 
+pub fn groupLlmArgmaxPartialsBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) KernelBundle {
+    return .{
+        .fn_name_z = fn_name_z,
+        .msl_source = kg_llm.ARGMAX_PARTIALS_MSL,
+        .math_mode = resolveGroupMathMode(kind, kg_llm.ARGMAX_PARTIALS_MATH_MODE),
+    };
+}
+
 fn getGroupLlmPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle = groupLlmCoreBundle(dev.vt.kind, fn_name_z);
     return cache.getOrCompileBundle(dev, bundle);
@@ -432,7 +440,7 @@ fn ropePagedKvDims(
     facts: *const op_contract.Facts(RopePagedKvArg),
     cfg: RopeConfig,
 ) op_contract.Error!op_contract.Need(RopePagedKvArg, RopePagedKvDims) {
-    if (cfg.hq == 0 or cfg.hkv == 0 or cfg.head_dim == 0 or cfg.head_dim > 256 or
+    if (cfg.hq == 0 or cfg.hkv == 0 or cfg.head_dim == 0 or cfg.head_dim > kg_llm.MAX_HEAD_DIM or
         cfg.rope_dims > cfg.head_dim or (cfg.rope_dims & 1) != 0 or
         !std.math.isFinite(cfg.rope_theta) or cfg.rope_theta <= 0.0 or
         !std.math.isFinite(cfg.pos_scale) or !std.math.isFinite(cfg.eps))
@@ -709,7 +717,7 @@ fn pagedGqaAttnDims(
     const max_pages = try op_contract.checkedDimU32(btf.shape[1]);
 
     const page_size_i32 = std.math.cast(i32, cfg.page_size) orelse return error.InvalidShape;
-    if (D > 256 or (HQ % HKV) != 0) return error.InvalidShape;
+    if (D > kg_llm.MAX_HEAD_DIM or (HQ % HKV) != 0) return error.InvalidShape;
     if (kcf.shape[1] != page_size_i32 or kcf.shape[3] != qf.shape[3]) return error.InvalidShape;
     if (!std.mem.eql(i32, kcf.shape[0..4], vcf.shape[0..4])) return error.InvalidShape;
     if (!std.mem.eql(i32, qf.shape[0..4], of.shape[0..4])) return error.InvalidShape;
@@ -2283,7 +2291,7 @@ fn denseGqaAttnDims(
     if (kf.strides[3] != 1 or vf.strides[3] != 1) return error.InvalidShape;
     if (kf.strides[0] < 0 or kf.strides[1] < 0 or kf.strides[2] < 0) return error.InvalidShape;
     if (vf.strides[0] < 0 or vf.strides[1] < 0 or vf.strides[2] < 0) return error.InvalidShape;
-    if (sd.HQ == 0 or sd.D == 0 or sd.D > 256) return error.InvalidShape;
+    if (sd.HQ == 0 or sd.D == 0 or sd.D > kg_llm.MAX_HEAD_DIM) return error.InvalidShape;
     if (!cfg.is_causal and cfg.window_size > 0 and sd.SQ > 1) return error.InvalidShape;
 
     return .{

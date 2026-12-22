@@ -175,7 +175,21 @@ pub const Sampling = extern struct {
 pub const GrammarKind = enum(u8) { json_object, json_schema, regex, choice, ebnf };
 pub const MediaKind = enum(u8) { image, video_frame, audio };
 pub const EventKind = enum(u8) { prefilled, tokens, finished, audio };
-pub const Reason = enum(u8) { stop, length, cancelled, failed };
+pub const Reason = enum(u8) {
+    stop,
+    length,
+    cancelled,
+    failed,
+
+    pub fn toOpenAiString(self: Reason) []const u8 {
+        return switch (self) {
+            .stop => "stop",
+            .length => "length",
+            .cancelled => "cancelled",
+            .failed => "error",
+        };
+    }
+};
 pub const Report = enum(u8) { props, metrics };
 
 pub const Grammar = extern struct {
@@ -344,7 +358,10 @@ pub const Engine = extern struct {
     open: *const fn (o: *const Open, info: *Info, out: *Verdict) callconv(.c) ?*anyopaque,
     close: *const fn (e: *anyopaque) callconv(.c) void,
 
-    // generation
+    // generation:
+    // - `id` must be unique among in-flight (waiting or running) requests; `submit` refuses a
+    //   duplicate active `id` with `Verdict.code = .unsupported` and delivers no events to its
+    //   sink. An `id` may be reused after its prior request's `finished` event has been delivered.
     submit: *const fn (e: *anyopaque, id: u64, r: *const Request, sink: Sink) callconv(.c) Verdict,
     cancel: *const fn (e: *anyopaque, id: u64) callconv(.c) void,
     step: ?*const fn (e: *anyopaque, until_ns: u64) callconv(.c) bool,

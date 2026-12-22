@@ -197,10 +197,8 @@ fn normalizeMessage(aa: Allocator, item: std.json.Value) NormalizeError!std.json
     // messages only when non-empty (falling back to `reasoning`); omit both keys when
     // absent, null, empty, or on non-assistant roles so templates checking
     // `'reasoning_content' in message` behave identically.
-    if (is_assistant) {
-        if (reasoning_content orelse reasoning_fallback) |rc| {
-            try copy.put(aa, "reasoning_content", .{ .string = rc });
-        }
+    if (reasoning_content orelse reasoning_fallback) |rc| {
+        try copy.put(aa, "reasoning_content", .{ .string = rc });
     }
     return .{ .object = copy };
 }

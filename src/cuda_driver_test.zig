@@ -38,9 +38,9 @@ test "CUDA driver: allocations, copies, and NVRTC compile work; commits refuse c
     const n: u32 = 259;
     var input: [n]f32 = undefined;
     for (&input, 0..) |*v, i| v.* = @floatFromInt(i);
-    var local = try Buffer.allocDomain(dev, @sizeOf(@TypeOf(input)) + 4, .device_local);
+    var local = try Buffer.allocDomainWithHoldContext(dev, @sizeOf(@TypeOf(input)) + 4, .device_local, hc);
     defer local.deinit();
-    var shared = try Buffer.allocDomain(dev, @sizeOf(@TypeOf(input)), .unified_shared);
+    var shared = try Buffer.allocDomainWithHoldContext(dev, @sizeOf(@TypeOf(input)), .unified_shared, hc);
     defer shared.deinit();
     try expect(local.ptr == null);
     const host = shared.sliceAs(f32, n).?;

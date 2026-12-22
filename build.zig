@@ -103,6 +103,7 @@ const CoreModules = struct {
     quickgroup_formats_msl: *std.Build.Module,
     quickgroup_attn_msl: *std.Build.Module,
     quickgroup_fusion_msl: *std.Build.Module,
+    quickgroup_fusion_standalone_msl: *std.Build.Module,
     quickgroup_elem: *std.Build.Module,
     quickgroup_llm: *std.Build.Module,
     quickgroup_ops: *std.Build.Module,
@@ -155,6 +156,7 @@ const CoreModules = struct {
             self.quickgroup_formats_msl,
             self.quickgroup_attn_msl,
             self.quickgroup_fusion_msl,
+            self.quickgroup_fusion_standalone_msl,
             self.quickgroup_elem,
             self.quickgroup_llm,
             self.quickgroup_ops,
@@ -347,6 +349,12 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .target = opts.target,
         .optimize = opts.optimize,
     });
+    const kg_fusion_standalone_msl_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/fusion/msl.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod }},
+    });
 
     const metal_units_create: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/metal_units.zig"),
@@ -361,6 +369,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .{ .name = "quickgroup_formats_msl", .module = kg_formats_msl_mod },
             .{ .name = "quickgroup_attn_msl", .module = kg_attn_msl_mod },
             .{ .name = "quickgroup_fusion_msl", .module = kg_fusion_msl_mod },
+            .{ .name = "quickgroup_fusion_standalone_msl", .module = kg_fusion_standalone_msl_mod },
         },
     };
     const metal_units_mod = if (opts.export_modules)
@@ -431,6 +440,12 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             .target = host,
             .optimize = .ReleaseFast,
         });
+        const kg_fusion_standalone_msl_host = b.createModule(.{
+            .root_source_file = b.path("packages/groups/fusion/msl.zig"),
+            .target = host,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_host }},
+        });
         const metal_units_host = b.createModule(.{
             .root_source_file = b.path("src/metal_units.zig"),
             .target = host,
@@ -444,6 +459,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
                 .{ .name = "quickgroup_formats_msl", .module = kg_formats_host },
                 .{ .name = "quickgroup_attn_msl", .module = kg_attn_msl_host },
                 .{ .name = "quickgroup_fusion_msl", .module = kg_fusion_msl_host },
+                .{ .name = "quickgroup_fusion_standalone_msl", .module = kg_fusion_standalone_msl_host },
             },
         });
         metal_units_host_opt = metal_units_host;
@@ -467,6 +483,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
             kg_nax_host,
             kg_attn_msl_host,
             kg_fusion_msl_host,
+            kg_fusion_standalone_msl_host,
             metal_units_host,
             aot_mod,
         }) catch @panic("OOM");
@@ -681,6 +698,7 @@ fn quicksilverModules(b: *std.Build, opts: CoreModulesOpts) CoreModules {
         .quickgroup_formats_msl = kg_formats_msl_mod,
         .quickgroup_attn_msl = kg_attn_msl_mod,
         .quickgroup_fusion_msl = kg_fusion_msl_mod,
+        .quickgroup_fusion_standalone_msl = kg_fusion_standalone_msl_mod,
         .quickgroup_elem = kg_elem_mod,
         .quickgroup_llm = kg_llm_mod,
         .quickgroup_ops = kg_ops_mod,
@@ -1347,6 +1365,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_host_types_mod },
             .{ .name = "quickformats", .module = qf_host_mod },
             .{ .name = "qsgate", .module = qsgate_host_mod },
+            .{ .name = "quickgroup_common_header", .module = kg_hdr_host_mod },
+            .{ .name = "quickgroup_fusion_standalone_msl", .module = core_host.quickgroup_fusion_standalone_msl },
         },
     });
     const kg_nax_int8_graphs_host_mod = b.createModule(.{
@@ -1631,6 +1651,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "precompiled_metallibs", .module = core.precompiled_metallibs },
             .{ .name = "quickgroup_fusion_msl", .module = core.quickgroup_fusion_msl },
+            .{ .name = "quickgroup_fusion_standalone_msl", .module = core.quickgroup_fusion_standalone_msl },
         },
     });
     const mem_diag_probe_exe = b.addExecutable(.{
@@ -1950,6 +1971,21 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const c_quickbatch_h = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quickbatch/include/quickbatch.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_quickdraft_h = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quickdraft/include/quickdraft.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_quickengine_h = b.addTranslateC(.{
+        .root_source_file = b.path("packages/quickengine/include/quickengine.h"),
+        .target = target,
+        .optimize = optimize,
+    });
     const quickquant_ver_mod = b.createModule(.{
         .root_source_file = b.path("packages/quickquant/src/version.zig"),
         .target = target,
@@ -1994,8 +2030,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickbatch", .module = qb_test_pkg_mod },
             .{ .name = "quickdraft", .module = qd_test_pkg_mod },
+            .{ .name = "quickengine", .module = qe_mod },
+            .{ .name = "quickstream", .module = qst_serve_mod },
+            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "qsyaml", .module = qsyaml_mod },
             .{ .name = "c_backend_h", .module = c_backend_h.createModule() },
+            .{ .name = "c_quickbatch_h", .module = c_quickbatch_h.createModule() },
+            .{ .name = "c_quickdraft_h", .module = c_quickdraft_h.createModule() },
+            .{ .name = "c_quickengine_h", .module = c_quickengine_h.createModule() },
             .{ .name = "quickquant_version", .module = quickquant_ver_mod },
             .{ .name = "quickpack_version", .module = quickpack_ver_mod },
             .{ .name = "quickdevice_version", .module = quickdevice_ver_mod },
@@ -2692,6 +2734,8 @@ pub fn build(b: *std.Build) void {
 
     const kg_common_tests = addQsTest(b, "quickgroup-common-test", kg_common_mod, filters);
     const run_kg_common = b.addRunArtifact(kg_common_tests);
+    const kg_common_hdr_tests = addQsTest(b, "quickgroup-common-header-test", kg_common_hdr_mod, filters);
+    const run_kg_common_hdr = b.addRunArtifact(kg_common_hdr_tests);
     const metal_verify_tests = addQsTest(b, "metal-verify-record-test", core.metal_verify_record, filters);
     const run_metal_verify = b.addRunArtifact(metal_verify_tests);
 
@@ -2727,6 +2771,7 @@ pub fn build(b: *std.Build) void {
 
     const kg_common_step = b.step("quickgroup-common-test", "Run quickgroup-common header, PTX emit, and Wave64 harness tests");
     kg_common_step.dependOn(&run_kg_common.step);
+    kg_common_step.dependOn(&run_kg_common_hdr.step);
     kg_common_step.dependOn(&run_metal_verify.step);
     kg_common_step.dependOn(&run_w64_precise.step);
     kg_common_step.dependOn(&run_w64_fast.step);
@@ -2741,6 +2786,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qsgate", .module = qsgate_mod },
+            .{ .name = "quickgroup_common_header", .module = core.quickgroup_common_header },
+            .{ .name = "quickgroup_fusion_standalone_msl", .module = core.quickgroup_fusion_standalone_msl },
         },
     });
     const kg_fusion_test_pkg_mod = b.createModule(.{
@@ -2751,6 +2798,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_test_mod },
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "qsgate", .module = qsgate_mod },
+            .{ .name = "quickgroup_common_header", .module = core.quickgroup_common_header },
+            .{ .name = "quickgroup_fusion_standalone_msl", .module = core.quickgroup_fusion_standalone_msl },
         },
     });
     const kg_fusion_tests = addQsTest(b, "quickgroup-fusion-test", kg_fusion_test_pkg_mod, filters);
@@ -3147,6 +3196,22 @@ pub fn build(b: *std.Build) void {
     kg_rdna_sampling_step.dependOn(&run_kg_rdna_sampling.step);
     test_step.dependOn(kg_rdna_sampling_step);
 
+    // Native AMD RDNA assembly attention group (#207).
+    const kg_rdna_attn_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_attn/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quickgroup_common_header", .module = kg_common_hdr_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+        },
+    });
+    const kg_rdna_attn_tests = addQsTest(b, "quickgroup-rdna-attn-test", kg_rdna_attn_mod, filters);
+    const run_kg_rdna_attn = b.addRunArtifact(kg_rdna_attn_tests);
+    const kg_rdna_attn_step = b.step("quickgroup-rdna-attn-test", "Run quickgroup-rdna-attn provenance, ABI, and CPU reference tests");
+    kg_rdna_attn_step.dependOn(&run_kg_rdna_attn.step);
+    test_step.dependOn(kg_rdna_attn_step);
+
     // Standalone direct-ROCr HSA parity harness for AMD RDNA kernel groups (#207, #310).
     const rdna_hsa_parity_mod = b.createModule(.{
         .root_source_file = b.path("packages/groups/rdna_hsa_parity_main.zig"),
@@ -3158,6 +3223,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_common", .module = kg_common_mod },
             .{ .name = "quickgroup_rdna_sampling", .module = kg_rdna_sampling_mod },
+            .{ .name = "quickgroup_rdna_attn", .module = kg_rdna_attn_mod },
             .{ .name = "quickgroup_formats", .module = kg_formats_mod },
             .{ .name = "quickformats", .module = qf_mod },
         },
@@ -3169,11 +3235,7 @@ pub fn build(b: *std.Build) void {
     const install_rdna_hsa_parity = b.addInstallArtifact(rdna_hsa_parity_exe, .{});
     b.step("qs-rdna-hsa-parity", "Build standalone direct-ROCr HSA parity harness for RDNA kernel groups").dependOn(&install_rdna_hsa_parity.step);
 
-    const rdna_hsa_parity_tests = b.addTest(.{
-        .filters = filters,
-        .name = "rdna-hsa-parity-test",
-        .root_module = rdna_hsa_parity_mod,
-    });
+    const rdna_hsa_parity_tests = addQsTest(b, "rdna-hsa-parity-test", rdna_hsa_parity_mod, filters);
     const run_rdna_hsa_parity_tests = b.addRunArtifact(rdna_hsa_parity_tests);
     const rdna_hsa_parity_test_step = b.step("rdna-hsa-parity-test", "Run headless mock-HSA parity harness unit tests");
     rdna_hsa_parity_test_step.dependOn(&run_rdna_hsa_parity_tests.step);
@@ -3508,7 +3570,7 @@ pub fn build(b: *std.Build) void {
     b.step("qwen4-fus-parity-build", "Build the qwen4-fus-parity Metal GPU test binary").dependOn(&b.addInstallArtifact(qwen4_parity_tests, .{}).step);
 
     // Headless PROVENANCE.tsv SHA-256 + qwen4 harness unit tests run on every `zig build test` (zero GPU work).
-    const qwen4_prov_tests = addQsTest(b, "qwen4-fus-provenance", qwen4_parity_mod, &.{ "PROVENANCE.tsv", "qwen4_fus_unit:" });
+    const qwen4_prov_tests = addQsTest(b, "qwen4-fus-provenance", qwen4_parity_mod, &.{ "PROVENANCE.tsv", "qwen4_fus_unit:", "sign_lut" });
     const run_qwen4_prov = b.addRunArtifact(qwen4_prov_tests);
     test_step.dependOn(&run_qwen4_prov.step);
 
@@ -4225,7 +4287,6 @@ pub fn build(b: *std.Build) void {
     });
 
     var quickmetal_install_step: ?*std.Build.Step = null;
-    var quickmetal_step_name: ?[]const u8 = null;
     var quickmetal_lib: ?*std.Build.Step.Compile = null;
     var quickcuda_lib: ?*std.Build.Step.Compile = null;
     var quickhip_lib: ?*std.Build.Step.Compile = null;
@@ -4248,7 +4309,6 @@ pub fn build(b: *std.Build) void {
         backends_step.dependOn(&binstall.step);
         if (spec.kind == .metal) {
             quickmetal_install_step = &binstall.step;
-            quickmetal_step_name = spec.lib_name;
             quickmetal_lib = blib;
         } else if (spec.kind == .cuda) {
             quickcuda_lib = blib;
@@ -4389,11 +4449,21 @@ pub fn build(b: *std.Build) void {
         zc_step.dependOn(graph_audit);
         test_step.dependOn(graph_audit);
 
-        if (quickmetal_step_name) |metal_step| {
-            build_graph_audit.addQpkPathsSteps(b, .{
-                .metal_step_name = metal_step,
-            });
+        const qpk_backend_specs = b.allocator.alloc(
+            build_graph_audit.QpkBackendSpec,
+            quickdevice_build.backend_catalog.ENTRIES.len,
+        ) catch @panic("OOM");
+        for (quickdevice_build.backend_catalog.ENTRIES, 0..) |spec, idx| {
+            qpk_backend_specs[idx] = .{
+                .section = b.fmt("{s}_files", .{spec.shorthand}),
+                .step_name = spec.lib_name,
+                .plugin_src = spec.plugin_src,
+                .is_metal = (spec.kind == .metal),
+            };
         }
+        build_graph_audit.addQpkPathsSteps(b, .{
+            .backend_specs = qpk_backend_specs,
+        });
     }
 }
 

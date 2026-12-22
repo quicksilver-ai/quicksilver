@@ -2,7 +2,7 @@
 
 [Roadmap](QUICKPACK-EPIC.md) · [Dependency graph](QUICKPACK-GRAPH.md) · [Patching](QUICKPACK-PATCHES.md) · [Adapters](QUICKPACK-ADAPTERS.md) · [Profiles](../packages/quickdevice/README.md) · [Verification](QUICKPACK-VERIFICATION.md)
 
-**Status:** support guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the `qpk gc` retention rule against cc360cf3; the recovery-test pointer against fd33ab65) on 2026-12-21.
+**Status:** support guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the `qpk gc` retention rule against cc360cf3; the recovery-test pointer against fd33ab65) on 2026-12-21. "We" is the Quicksilver maintainers. We checked the direct-file license line against c0412d31 on 2026-12-22. We checked it again, with the slot pin paragraph, against b272be84 on 2026-12-22.
 
 This page tells you which platforms the Quickpack release supports and how to check the publisher key before you install it. It then gives the procedures to upgrade and recover a project, add local and URL dependencies, and reproduce the acceptance test. Quickpack (`qpk`) is the package manager. Quickdevice is the device-probe tool that ships with it ([profiles](../packages/quickdevice/README.md)). [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) explains the design. Its [Terms](QUICKPACK-DESIGN.md#terms) table defines lock, section, generation, slot and permit.
 
@@ -97,7 +97,9 @@ Always use the `install-qpk.sh` from the release tag that you install. The insta
 4. If an upgrade fails, run `qpk verify` and `qpk tree` before you change anything. `qpk rollback` restores the previous complete install and lock without network access. Then restore the matching manifest and patch files from version control and run `qpk verify` again. `qpk runtime rollback <version>` rolls back runtime versions separately.
 5. Run one `qpk` command at a time per project and store. qpk does not detect two commands that run at once. Every command that opens the project generation runs crash recovery first (`openGeneration` in `packages/quickpack/src/fetcher.zig`). `qpk scan` runs the same recovery through a read-only view. A failed or interrupted `add`, `remove` or `install <spec>` does not change `quickpack.yaml`.
 
-Run `qpk gc --dry-run` to see which history slots `qpk gc` would remove. `qpk gc` keeps the active rollback chain, pinned slots and slots with unknown or incomplete metadata. It also keeps the rollback chain behind each kept slot (`packages/quickpack/src/gc.zig`). To pin a slot, create a `.pin` entry in its `store/` directory (`.qpk-history/<id>/store/.pin`).
+Run `qpk gc --dry-run` to see which history slots `qpk gc` would remove. `qpk gc` keeps the active rollback chain, pinned slots and slots with unknown or incomplete metadata. It also keeps the rollback chain behind each kept slot (`packages/quickpack/src/gc.zig`).
+
+To pin a slot, create a `.pin` entry directly inside the slot directory, at `.qpk-history/<id>/.pin`. A `.pin` at `<id>/store/.pin` does not protect the slot. The pin stays outside `<id>/store/`, so it does not change the tree digest that rollback verifies. `qpk rollback` swaps `<id>/store/` with `.quickpack`. The `.pin` stays with the slot, so it then protects the generation that the slot holds.
 
 Patches use strict `git apply -p1` rules. The [patching guide](QUICKPACK-PATCHES.md#unified-diff-format) owns those rules and the command that regenerates a refused patch.
 
@@ -116,7 +118,7 @@ qpk add "https://example.org/LICENSE#sha256=$LICENSE_SHA256" --name terms
 - A direct URL must use HTTPS (`classifyCurlUrl` in `packages/quickpack/src/tools.zig`). qpk also accepts plain HTTP to `127.0.0.1`, for local test fixtures.
 - Each direct URL needs a 64-digit SHA-256 from the publisher (`requireContentPin` in `fetcher.zig`). Give it in the `#sha256=` fragment, with `qpk add --sha256`, or as `sha256:` in `quickpack.yaml`.
 - For an archive, the SHA-256 is the digest of the downloaded archive file, and qpk checks it before extraction. A pin of the extracted tree fails this check. Replace it with the publisher's archive digest.
-- A direct file needs license evidence, for example an SPDX header in a supported text file.
+- With no `licenses:` block in `quickpack.yaml`, `qpk licenses` and `qpk publish` block a direct file unless qpk detects a permissive license in it. An `SPDX-License-Identifier: MIT` line in the file is one example. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#fetch-scan-and-build) owns the license policy and its rules.
 - The archive form (`archive//subdir`) extracts only the named subdirectory.
 - qpk validates every archive member before extraction. More than 1,000,000 members or more than 16 GiB of uncompressed bytes fails with `ArchiveTooLarge` (`max_archive_entries` and `max_archive_uncompressed_bytes` in `fetcher.zig`).
 - That failure comes after the download staging directory exists, but before qpk creates any extraction staging directory.

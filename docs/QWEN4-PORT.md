@@ -1,14 +1,14 @@
 # Qwen4 port to Quicksilver Metal
 
-**Status:** architecture page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21 (the target weight copy, the `QWEN4_ZERO_MLX` alias, the term definitions and the GDN and QSA links against 740b80d5). We checked the plugin code it names in CommunityServe/plugins at 3b5da122 (plugin version 0.2.1). "We" is the Quicksilver maintainers.
+**Status:** architecture page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21 (the term definitions and the GDN and QSA links against 740b80d5). "We" is the Quicksilver maintainers. We checked the `AlignedWeightArena` limits and the TurboNAX and DFlash2 links against c0412d31 on 2026-12-22. We checked the Summary's array gloss and NativeGraph link against b272be84 on 2026-12-22. We checked the plugin code that this page names in CommunityServe/plugins at 3b5da122 (plugin version 0.2.1). That check covers the native-mode summary, the weight-copy condition and the `QWEN4_ZERO_MLX` alias.
 
 ## Summary
 
-The Qwen4 serving plugin (`qwen4_hint8`) runs inside stock mlx-serve. The plugin and TurboNAX, the external library of Metal kernels that it uses, run on mlx-serve's MLX or on Quicksilver Metal. One Zig adapter in the plugin, the SDK wrapper `sdk_mlx_wrap.zig`, selects the runtime. The mlx-serve plugin contract and the Qwen4 model code stay the same.
+The Qwen4 serving plugin (`qwen4_hint8`) runs inside stock mlx-serve. The plugin and [TurboNAX](METAL-API.md#scope-actions), the external library of Metal kernels that it uses, run on mlx-serve's MLX or on Quicksilver Metal. One Zig adapter in the plugin, the SDK wrapper `sdk_mlx_wrap.zig`, selects the runtime. The mlx-serve plugin contract and the Qwen4 model code stay the same.
 
-The drafter is DFlash2, a small model that proposes candidate tokens. The target model is the 40-layer Qwen4 model that verifies them. A slot is mlx-serve's cache entry for one request. The drafter, the target model and the per-slot state can move to Quicksilver at different times.
+The drafter is [DFlash2](DESIGN.md#terms), a small model that proposes candidate tokens. The target model is the 40-layer Qwen4 model that verifies them. A slot is mlx-serve's cache entry for one request. The drafter, the target model and the per-slot state can move to Quicksilver at different times.
 
-Three execution paths exist: reference, bridge and native. In native mode, Quicksilver maps the target weights, except small unaligned tensors, which it copies. It holds copies of the drafter weights and owns the per-slot state and graph replay. The native path is under development, and this repository holds no end-to-end receipt for it. Automatic fallback to upstream MLX is not implemented.
+Three execution paths exist: reference, bridge and native. In native mode, the plugin maps the target weights with Quicksilver, except small unaligned tensors, which it copies. It also copies the drafter weights into Quicksilver arrays (`mlx_array` values of `quicksilver.mlx`). It keeps the per-slot state and graph replay ([NativeGraph](#terms)) on Quicksilver. The native path is under development, and this repository holds no end-to-end receipt for it. Automatic fallback to upstream MLX is not implemented.
 
 ![Host, plugin, shared SDK wrapper, three execution paths and native state ownership](diagrams/qwen4-port.svg)
 

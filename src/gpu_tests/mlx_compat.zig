@@ -107,7 +107,7 @@ test "gpu: drop-in quicksilver.mlx ABI + ext.Arena + ext.ReplayGraph auto-captur
     const NoopHold = struct {
         fn drop(_: *ext.Hold) void {}
     };
-    var graph_hold = ext.Hold.init(NoopHold.drop, ctx.hold_ctx.?);
+    var graph_hold = ext.Hold.init(NoopHold.drop, ctx.hold_ctx);
     defer graph_hold.release();
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();

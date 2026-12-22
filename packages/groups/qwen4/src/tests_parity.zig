@@ -56,21 +56,21 @@ test "qwen4_fus: makeBf16 and makeF32 buffers match golden Rng values" {
     var qctx = try qs.Context.init(std.testing.allocator);
     defer qctx.deinit();
 
-    var bf_n = try h.makeBf16(qctx.dev, &.{h.GOLDEN_NORM_BF16.len}, h.GOLDEN_SEED, .normal);
+    var bf_n = try h.makeBf16(&qctx, &.{h.GOLDEN_NORM_BF16.len}, h.GOLDEN_SEED, .normal);
     defer bf_n.deinit();
     try std.testing.expectEqualSlices(u16, &h.GOLDEN_NORM_BF16, bf_n.tensor.hostSlice(u16).?);
 
-    var bf_w = try h.makeBf16(qctx.dev, &.{h.GOLDEN_WIDE_BF16.len}, h.GOLDEN_SEED, .wide);
+    var bf_w = try h.makeBf16(&qctx, &.{h.GOLDEN_WIDE_BF16.len}, h.GOLDEN_SEED, .wide);
     defer bf_w.deinit();
     try std.testing.expectEqualSlices(u16, &h.GOLDEN_WIDE_BF16, bf_w.tensor.hostSlice(u16).?);
 
-    var f_n = try h.makeF32(qctx.dev, &.{h.GOLDEN_NORM_F32_BITS.len}, h.GOLDEN_SEED, .normal);
+    var f_n = try h.makeF32(&qctx, &.{h.GOLDEN_NORM_F32_BITS.len}, h.GOLDEN_SEED, .normal);
     defer f_n.deinit();
     for (h.GOLDEN_NORM_F32_BITS, f_n.tensor.hostSlice(f32).?) |want, got| {
         try std.testing.expectEqual(want, @as(u32, @bitCast(got)));
     }
 
-    var f_w = try h.makeF32(qctx.dev, &.{h.GOLDEN_WIDE_F32_BITS.len}, h.GOLDEN_SEED, .wide);
+    var f_w = try h.makeF32(&qctx, &.{h.GOLDEN_WIDE_F32_BITS.len}, h.GOLDEN_SEED, .wide);
     defer f_w.deinit();
     for (h.GOLDEN_WIDE_F32_BITS, f_w.tensor.hostSlice(f32).?) |want, got| {
         try std.testing.expectEqual(want, @as(u32, @bitCast(got)));
