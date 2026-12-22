@@ -96,6 +96,9 @@ fn createQpkModule(
             .root_source_file = b.path("skills/quickpack/SKILL.md"),
         });
     }
+    mod.addAnonymousImport("qpk_paths_tsv", .{
+        .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
+    });
     return mod;
 }
 
@@ -172,6 +175,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "qpk_build_opts", .module = build_opts_mod },
         },
     });
+    qpk_lookup_mod.addAnonymousImport("qpk_paths_tsv", .{
+        .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
+    });
     const qpk_lookup_tests = b.addTest(.{
         .name = "quickpack-lookup-test",
         .root_module = qpk_lookup_mod,
@@ -192,6 +198,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickterm", .module = quickterm_mod },
             .{ .name = "qpk_build_opts", .module = build_opts_mod },
         },
+    });
+    qpk_test_mod.addAnonymousImport("qpk_paths_tsv", .{
+        .root_source_file = b.path("../../scripts/qpk-paths.tsv"),
     });
     const qpk_tests = b.addTest(.{
         .name = "quickpack-test",

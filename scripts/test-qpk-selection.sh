@@ -221,9 +221,8 @@ other_150=$(git -C scoped rev-parse 'other@1.5.0^{commit}')
 root_120=$(git -C scoped rev-parse 'v1.2.0^{commit}')
 
 # Local mirror of the quicksilver layout selected by backend:metal/cuda.
-mkdir -p qs/include qs/src qs/scripts/ci qs/packages/backends/quickmetal/src \
-  qs/packages/fsopen qs/packages/qsenv qs/packages/qsgate qs/packages/qslifecycle qs/packages/qsyaml \
-  qs/packages/quickdevice qs/packages/quickformats qs/packages/quickterm
+# Derived directly from the single-owner scripts/qpk-paths.tsv (`metal_files` rows).
+mkdir -p qs
 printf 'MIT License\nPermission is hereby granted, free of charge, without restriction.\n' > qs/LICENSE
 cat > qs/quickpack.yaml <<'YAML'
 package:
@@ -231,26 +230,34 @@ package:
   version: 0.1.0
   license: MIT
 YAML
-echo '// fixture build root' > qs/build.zig
-echo '.{}' > qs/build.zig.zon
-echo '/* fixture header */' > qs/include/quicksilver.h
-echo 'pub const ok = true;' > qs/src/root.zig
-echo 'pub const ok = true;' > qs/packages/fsopen/mod.zig
-mkdir -p qs/packages/groups/common
-echo 'pub const ok = true;' > qs/packages/groups/common/header.zig
-echo 'pub const ok = true;' > qs/packages/qsenv/mod.zig
-echo 'pub const ok = true;' > qs/packages/qsgate/mod.zig
-echo 'pub const ok = true;' > qs/packages/qslifecycle/mod.zig
-echo 'pub const ok = true;' > qs/packages/qsyaml/mod.zig
-echo 'pub const ok = true;' > qs/packages/quickdevice/mod.zig
-echo 'pub const ok = true;' > qs/packages/quickformats/mod.zig
-echo 'pub const ok = true;' > qs/packages/quickterm/mod.zig
-echo 'pub const ok = true;' > qs/scripts/build_graph_audit.zig
-echo 'pub fn main() void {}' > qs/scripts/qs_aot.zig
-printf '#!/bin/sh\nexit 0\n' > qs/scripts/ci/fetch-pinned.sh
-chmod 755 qs/scripts/ci/fetch-pinned.sh
-printf '# pins\n' > qs/scripts/ci/pins.tsv
-echo 'notices' > qs/THIRD-PARTY-MLX.txt
+metal_count=0
+while IFS=$'\t' read -r sec rel extra; do
+  [ -z "$sec" ] && continue
+  case "$sec" in \#*) continue ;; esac
+  [ "$sec" = "metal_files" ] || continue
+  [ -n "$rel" ] && [ -z "$extra" ]
+  metal_count=$((metal_count + 1))
+  if [ -d "$root/$rel" ]; then
+    mkdir -p "qs/$rel"
+    echo 'pub const ok = true;' > "qs/$rel/mod.zig"
+  else
+    mkdir -p "$(dirname "qs/$rel")"
+    case "$rel" in
+      *.sh)
+        printf '#!/bin/sh\nexit 0\n' > "qs/$rel"
+        chmod 755 "qs/$rel"
+        ;;
+      *.zon)
+        printf '.{}\n' > "qs/$rel"
+        ;;
+      *)
+        printf '// fixture %s\n' "$rel" > "qs/$rel"
+        ;;
+    esac
+  fi
+done < "$root/scripts/qpk-paths.tsv"
+test "$metal_count" -gt 0
+mkdir -p qs/packages/backends/quickmetal/src
 cat > qs/packages/backends/quickmetal/quickpack.yaml <<'YAML'
 package:
   name: quickmetal

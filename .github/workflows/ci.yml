@@ -101,6 +101,7 @@ jobs:
           scripts/ci/run-test scripts/check-gate-runners.py --check-static
           zig build zigcheck -Dprecompile-metal=false
           zig build fsopen-test
+          scripts/ci/run-test scripts/check-metal-backend-files.sh
 
       - name: Verify gate-runner receipts
         run: python3 scripts/check-gate-runners.py --verify-receipts "$QS_GATE_RECEIPT_FILE" --runner ci:ci.yml:pr-fast-gate --event "${{ github.event_name }}"
@@ -427,6 +428,7 @@ jobs:
           zig build quickpack-test
           zig build qpk quickdevice -Doptimize=ReleaseFast
           scripts/ci/run-test scripts/check-qpk-recovery.sh
+          scripts/ci/run-test scripts/check-metal-backend-files.sh
           scripts/ci/run-test scripts/test-qpk-acceptance.sh
           scripts/ci/run-test scripts/test-qpk-projects.sh
 
