@@ -573,6 +573,119 @@ static void f_fedges_sin(const row *r){ note_input(r,r->dt); mlx_array x=make_fe
 static void f_fedges_cos(const row *r){ note_input(r,r->dt); mlx_array x=make_fedges(r,0); RUN(mlx_cos(&y,x,s)); release(x); }
 static void f_edges_sin(const row *r){ note_input(r,r->dt); mlx_array x=make_edges(r,0); RUN(mlx_sin(&y,x,s)); release(x); }
 static void f_edges_cos(const row *r){ note_input(r,r->dt); mlx_array x=make_edges(r,0); RUN(mlx_cos(&y,x,s)); release(x); }
+// #1190 float ordering edge inputs: NaN (incl. -NaN and payload NaN), both +-0 orders, and +-inf.
+static mlx_array make_float_bits(mlx_dtype dt,const int *dims,int rank,const float *vals,size_t n) {
+    unsigned char *data=malloc(n*4+1);
+    for(size_t i=0;i<n;i++){
+        float v=vals[i];
+        switch(dt){
+            case MLX_FLOAT32: memcpy(data+4*i,&v,4); break;
+            case MLX_FLOAT16: {
+                uint32_t u; memcpy(&u,&v,4);
+                uint16_t h;
+                if((u&0x7fffffffu)>0x7f800000u){
+                    h=(uint16_t)(((u>>16)&0x8000u)|0x7e00u|((u>>13)&0x03ffu));
+                } else {
+                    _Float16 hf=(_Float16)v; memcpy(&h,&hf,2);
+                }
+                memcpy(data+2*i,&h,2);
+                break;
+            }
+            case MLX_BFLOAT16: { uint16_t b=bf16_bits(v); memcpy(data+2*i,&b,2); break; }
+            default: fprintf(stderr,"no float order bits for dtype %d\n",dt); exit(3);
+        }
+    }
+    mlx_array a=mlx_array_new_data(data,dims,rank,dt);
+    free(data);
+    return a;
+}
+static float order_val_at(int idx) {
+    // 9 values: -inf, -1.5, -0, +0, +1.5, +inf, +qNaN, -qNaN, +payload qNaN (f16 0x7e05).
+    static const uint32_t bits[9]={
+        0xff800000u,0xbfc00000u,0x80000000u,0x00000000u,0x3fc00000u,
+        0x7f800000u,0x7fc00000u,0xffc00000u,0x7fc0a000u};
+    float f;
+    memcpy(&f,&bits[idx%9],4);
+    return f;
+}
+static mlx_array make_order_pairs(const row *r,int which) {
+    int n=r->dims[0];
+    float *vals=malloc((size_t)n*sizeof(float));
+    for(int i=0;i<n;i++) vals[i]=which==0?order_val_at(i/9):order_val_at(i%9);
+    mlx_array a=make_float_bits(r->dt,r->dims,1,vals,(size_t)n);
+    free(vals);
+    return a;
+}
+static void f_order_maximum(const row *r){ note_input(r,r->dt); mlx_array x=make_order_pairs(r,0),b=make_order_pairs(r,1); RUN(mlx_maximum(&y,x,b,s)); release(x); release(b); }
+static void f_order_minimum(const row *r){ note_input(r,r->dt); mlx_array x=make_order_pairs(r,0),b=make_order_pairs(r,1); RUN(mlx_minimum(&y,x,b,s)); release(x); release(b); }
+static void f_order_clip(const row *r) {
+    note_input(r,r->dt);
+    const float qnan=order_val_at(6),nnan=order_val_at(7),pnan=order_val_at(8);
+    const float xs[15]={qnan,nnan,pnan,0.f,0.f,0.f,-0.f,0.f,-0.f,0.f,-INFINITY,INFINITY,-2.f,2.f,-0.f};
+    const float los[15]={-1.f,-1.f,-1.f,nnan,pnan,-1.f,0.f,-0.f,-1.f,-1.f,-1.f,-1.f,-1.f,-1.f,-0.f};
+    const float his[15]={1.f,1.f,1.f,1.f,1.f,nnan,1.f,1.f,0.f,-0.f,1.f,1.f,1.f,1.f,0.f};
+    int n=r->dims[0];
+    float *xv=malloc((size_t)n*sizeof(float)),*lv=malloc((size_t)n*sizeof(float)),*hv=malloc((size_t)n*sizeof(float));
+    for(int i=0;i<n;i++){ xv[i]=xs[i%15]; lv[i]=los[i%15]; hv[i]=his[i%15]; }
+    mlx_array x=make_float_bits(r->dt,r->dims,1,xv,(size_t)n);
+    mlx_array lo=make_float_bits(r->dt,r->dims,1,lv,(size_t)n);
+    mlx_array hi=make_float_bits(r->dt,r->dims,1,hv,(size_t)n);
+    RUN(mlx_clip(&y,x,lo,hi,s));
+    release(x); release(lo); release(hi);
+    free(xv); free(lv); free(hv);
+}
+static void f_order_reduce_minmax(const row *r) {
+    note_input(r,r->dt);
+    int rows=r->dims[0],cols=r->dims[1];
+    float *vals=malloc((size_t)rows*(size_t)cols*sizeof(float));
+    for(int row_i=0;row_i<rows;row_i++){
+        float fill=(row_i==4)?1.f:(row_i==5)?0.f:(row_i==6)?INFINITY:-1.f;
+        for(int c=0;c<cols;c++) vals[row_i*cols+c]=fill;
+    }
+    if(rows>=8 && cols>=4){
+        vals[0*cols+0]=1.f; vals[0*cols+2]=NAN; vals[0*cols+cols-1]=2.f;
+        vals[1*cols+0]=-0.f; vals[1*cols+1]=0.f;
+        vals[2*cols+0]=0.f; vals[2*cols+1]=-0.f;
+        vals[3*cols+1]=-0.f; vals[3*cols+2]=0.f;
+        vals[4*cols+1]=-0.f; vals[4*cols+2]=0.f;
+        vals[5*cols+0]=-INFINITY; vals[5*cols+cols-1]=INFINITY;
+        vals[6*cols+0]=-INFINITY; vals[6*cols+cols-1]=-NAN;
+        int b=cols>=64?31:(cols/2-1);
+        vals[7*cols+b]=-0.f; vals[7*cols+b+1]=0.f;
+    }
+    mlx_array x=make_float_bits(r->dt,r->dims,2,vals,(size_t)rows*(size_t)cols);
+    free(vals);
+    if(r->param==0) RUN(mlx_max_axis(&y,x,1,false,s));
+    else RUN(mlx_min_axis(&y,x,1,false,s));
+    release(x);
+}
+static void f_order_cummax(const row *r) {
+    note_input(r,r->dt);
+    int rows=r->dims[0],cols=r->dims[1];
+    float *vals=malloc((size_t)rows*(size_t)cols*sizeof(float));
+    if(cols>=260){
+        for(int c=0;c<cols;c++){
+            vals[0*cols+c]=c<256?0.f:-0.f;
+            if(rows>1) vals[1*cols+c]=c<256?-0.f:0.f;
+            if(rows>2) vals[2*cols+c]=c<255?-1.f:(c==255?NAN:2.f);
+            if(rows>3) vals[3*cols+c]=c<100?-INFINITY:(c<200?-0.f:(c<256?0.f:INFINITY));
+        }
+    } else {
+        static const float small_rows[4][8]={
+            {1.f,NAN,2.f,-INFINITY,-1.f,0.f,-0.f,INFINITY},
+            {0.f,-0.f,-0.f,-1.f,0.f,-0.f,0.f,-1.f},
+            {-2.f,-0.f,0.f,1.5f,1.5f,-0.f,2.f,-2.f},
+            {-INFINITY,-0.f,0.f,INFINITY,-NAN,-1.f,2.f,0.f},
+        };
+        for(int row_i=0;row_i<rows;row_i++)
+            for(int c=0;c<cols;c++) vals[row_i*cols+c]=small_rows[row_i%4][c%8];
+    }
+    mlx_array x=make_float_bits(r->dt,r->dims,2,vals,(size_t)rows*(size_t)cols);
+    free(vals);
+    bool rev=(r->param&2)!=0,incl=(r->param&1)==0;
+    RUN(mlx_cummax_axis(&y,x,1,rev,incl,s));
+    release(x);
+}
 static void f_split_stack(const row *r) { split_form(r,true); }
 static void f_pad(const row *r) {
     mlx_array x=in(r,0),low=mlx_array_new_float(.25f);
