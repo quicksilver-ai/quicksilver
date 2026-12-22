@@ -19,6 +19,7 @@ pub const InterleavedSpec = common.CodecLayout;
 /// Exhaustive over `QuantFormat` (no `else` branch).
 pub fn interleavedSpec(fmt: QuantFormat) InterleavedSpec {
     return switch (fmt) {
+        .fp32 => float_fp8.FP32_LAYOUT,
         .fp16 => float_fp8.FP16_LAYOUT,
         .bf16 => float_fp8.BF16_LAYOUT,
         .fp8_e4m3, .fp8_e5m2 => float_fp8.FP8_LAYOUT,
@@ -61,7 +62,8 @@ pub fn quantizeRow(fmt: QuantFormat, src: []const f32, dst_bytes: []u8) !usize {
         const s = src[bi * bs .. (bi + 1) * bs];
         const o = dst_bytes[bi * bb .. (bi + 1) * bb];
         switch (fmt) {
-            .fp16 => common.writeU16LE(o, common.f16ToBits(s[0])),
+            .fp32 => common.writeF32LE(o, s[0]),
+            .fp16 => common.writeU16LE(o, common.f32ToF16Bits(s[0])),
             .bf16 => common.writeU16LE(o, common.f32ToBf16(s[0])),
             .fp8_e4m3 => {
                 const blk = float_fp8.quantizeFp8E4M3Block(s[0..128]);
@@ -202,6 +204,7 @@ pub fn dequantizeRow(fmt: QuantFormat, src_bytes: []const u8, dst: []f32) !void 
         const i = src_bytes[bi * bb .. (bi + 1) * bb];
         const d = dst[bi * bs .. (bi + 1) * bs];
         switch (fmt) {
+            .fp32 => d[0] = common.readF32LE(i),
             .fp16 => d[0] = common.bitsToF16(common.readU16LE(i)),
             .bf16 => d[0] = common.bf16ToF32(common.readU16LE(i)),
             .fp8_e4m3 => {

@@ -28,6 +28,11 @@ pub const ConsumerAuditOptions = struct {
     step_name: []const u8 = "qs-graph-audit",
 };
 
+pub const UnconfiguredTestFilter = struct {
+    rel_path: []const u8,
+    filter: []const u8,
+};
+
 pub const CoreAuthorized = struct {
     /// Core root builder (`b` inside `build.zig`).
     core_builder: *std.Build,
@@ -40,6 +45,22 @@ pub const CoreAuthorized = struct {
     translate_c_steps: []const *Step.TranslateC,
     /// Poison header `LazyPath` (`packages/quickdevice/src/c/qs_no_env.h`).
     poison_header: LazyPath,
+    /// CLI `-Dqs-filter` slice passed to `build.zig`, used to distinguish developer CLI
+    /// test narrowing from hard-coded fixed filters on `Step.Compile.filters`.
+    cli_filters: []const []const u8 = &.{},
+    /// Top-level gate step names whose reachable `Step.Run` -> `Step.Compile(.@"test")` nodes
+    /// are emitted as `TEST_ROOT` rows for resolved-graph `T-REACH` verification.
+    test_gate_steps: []const []const u8 = &.{},
+    /// Repo-relative file paths or directory prefixes (trailing `/`) whose test targets are
+    /// inactive in this configure invocation (inactive `-D` option, target OS, or absent optional
+    /// vendor adapter). Emitted as `TEST_UNCONFIGURED` rows only while inactive.
+    unconfigured_test_paths: []const []const u8 = &.{},
+    /// Individual fixed-filter test cases skipped in this configure invocation (e.g., macOS-only
+    /// cases inside a multi-OS fixed-filter file). Emitted as `TEST_UNCONFIGURED_FILTER` rows.
+    unconfigured_test_filters: []const UnconfiguredTestFilter = &.{},
+    /// Optional single root-level directory name to skip when walking the repo (e.g., an
+    /// unpacked CI Zig toolchain directory under the repo root).
+    skip_root_dir: ?[]const u8 = null,
     /// Step name (defaults to `"mg1-graph-audit"`).
     step_name: []const u8 = "mg1-graph-audit",
 };
@@ -419,11 +440,20 @@ fn sortUniqueStrings(arena: std.mem.Allocator, map: *const std.StringHashMapUnma
     return list.items;
 }
 
+const TestReachManifest = struct {
+    repo_root_real: []const u8,
+    skip_root_dir: ?[]const u8 = null,
+    test_root_rows: []const []const u8,
+    unconfigured_paths: []const []const u8,
+    unconfigured_filter_rows: []const []const u8,
+};
+
 fn writeManifestAndRunZigcheck(
     b: *std.Build,
     zigcheck_exe: *Step.Compile,
     core_roots: *const std.StringHashMapUnmanaged(void),
     non_core_roots: *const std.StringHashMapUnmanaged(void),
+    test_reach: ?TestReachManifest,
     manifest_name: []const u8,
 ) *Step {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -440,12 +470,171 @@ fn writeManifestAndRunZigcheck(
         buf.appendSlice(b.allocator, p) catch @panic("OOM");
         buf.append(b.allocator, '\n') catch @panic("OOM");
     }
+    if (test_reach) |tr| {
+        buf.appendSlice(b.allocator, "REPO_ROOT\t") catch @panic("OOM");
+        buf.appendSlice(b.allocator, tr.repo_root_real) catch @panic("OOM");
+        buf.append(b.allocator, '\n') catch @panic("OOM");
+        if (tr.skip_root_dir) |skip| {
+            buf.appendSlice(b.allocator, "SKIP_ROOT_DIR\t") catch @panic("OOM");
+            buf.appendSlice(b.allocator, skip) catch @panic("OOM");
+            buf.append(b.allocator, '\n') catch @panic("OOM");
+        }
+        for (tr.test_root_rows) |row| {
+            buf.appendSlice(b.allocator, row) catch @panic("OOM");
+            buf.append(b.allocator, '\n') catch @panic("OOM");
+        }
+        for (tr.unconfigured_paths) |p| {
+            buf.appendSlice(b.allocator, "TEST_UNCONFIGURED\t") catch @panic("OOM");
+            buf.appendSlice(b.allocator, p) catch @panic("OOM");
+            buf.append(b.allocator, '\n') catch @panic("OOM");
+        }
+        for (tr.unconfigured_filter_rows) |row| {
+            buf.appendSlice(b.allocator, row) catch @panic("OOM");
+            buf.append(b.allocator, '\n') catch @panic("OOM");
+        }
+    }
     const wf = b.addWriteFiles();
     const manifest_lp = wf.add(manifest_name, buf.items);
     const run = b.addRunArtifact(zigcheck_exe);
     run.addArg("--resolved-graph");
     run.addFileArg(manifest_lp);
+    // Re-check live repository `.zig` files even when the build graph manifest bytes are unchanged.
+    run.has_side_effects = true;
     return &run.step;
+}
+
+fn isPathUnderRoot(path: []const u8, root_real: []const u8) bool {
+    if (std.mem.eql(u8, path, root_real)) return true;
+    return std.mem.startsWith(u8, path, root_real) and
+        path.len > root_real.len and
+        path[root_real.len] == '/';
+}
+
+fn collectTestReachManifest(
+    b: *std.Build,
+    col: *Collector,
+    auth: CoreAuthorized,
+    core_root_real: []const u8,
+) TestReachManifest {
+    var test_root_set: std.StringHashMapUnmanaged(void) = .empty;
+    var unconfigured_set: std.StringHashMapUnmanaged(void) = .empty;
+    var unconfigured_filter_set: std.StringHashMapUnmanaged(void) = .empty;
+
+    for (auth.unconfigured_test_paths) |p| {
+        if (p.len == 0 or std.mem.indexOfAny(u8, p, "\t\r\n") != null) {
+            col.failf("INCOMPLETE: invalid unconfigured_test_paths entry '{s}'", .{p});
+            continue;
+        }
+        unconfigured_set.put(b.allocator, p, {}) catch @panic("OOM");
+    }
+    for (auth.unconfigured_test_filters) |uf| {
+        if (uf.rel_path.len == 0 or uf.filter.len == 0 or
+            std.mem.indexOfAny(u8, uf.rel_path, "\t\r\n") != null or
+            std.mem.indexOfAny(u8, uf.filter, "\t\r\n") != null)
+        {
+            col.failf("INCOMPLETE: invalid unconfigured_test_filters entry", .{});
+            continue;
+        }
+        const line = b.fmt("TEST_UNCONFIGURED_FILTER\t{s}\t{s}", .{ uf.rel_path, uf.filter });
+        unconfigured_filter_set.put(b.allocator, line, {}) catch @panic("OOM");
+    }
+
+    for (auth.test_gate_steps) |gate_name| {
+        const tls = b.top_level_steps.get(gate_name) orelse {
+            col.failf("INCOMPLETE: T-REACH gate step '{s}' is not registered in b.top_level_steps", .{gate_name});
+            continue;
+        };
+
+        var visited: std.AutoHashMapUnmanaged(*Step, void) = .empty;
+        var queue: std.ArrayListUnmanaged(*Step) = .empty;
+        visited.put(b.allocator, &tls.step, {}) catch @panic("OOM");
+        queue.append(b.allocator, &tls.step) catch @panic("OOM");
+
+        var qi: usize = 0;
+        while (qi < queue.items.len) : (qi += 1) {
+            const st = queue.items[qi];
+            if (st.tag == .run) {
+                const run: *Step.Run = @fieldParentPtr("step", st);
+                for (run.argv.items) |arg| {
+                    if (arg != .artifact) continue;
+                    const c: *Step.Compile = arg.artifact.artifact;
+                    if (!c.kind.isTest()) continue;
+
+                    const rsf = c.root_module.root_source_file orelse {
+                        col.failf("INCOMPLETE: T-REACH test step '{s}' under gate '{s}' has null root_source_file", .{ c.name, gate_name });
+                        continue;
+                    };
+                    var tr: TraceResult = .{};
+                    var sg: std.AutoHashMapUnmanaged(usize, void) = .empty;
+                    col.traceLazyPath(rsf, c.root_module.owner, .source, "test.root_source_file", &tr, &sg, false);
+                    var resolved_root: ?[]const u8 = null;
+                    for (tr.origins.items) |o| {
+                        if (std.mem.endsWith(u8, o.path, ".zig")) {
+                            resolved_root = o.path;
+                            break;
+                        }
+                    }
+                    const root_real = resolved_root orelse {
+                        col.failf("INCOMPLETE: T-REACH test step '{s}' under gate '{s}' has untraceable root_source_file", .{ c.name, gate_name });
+                        continue;
+                    };
+
+                    const owner_real = col.canonicalizeCachePath(c.root_module.owner.root, "") orelse core_root_real;
+                    const owner_rel: []const u8 = if (std.mem.eql(u8, owner_real, core_root_real))
+                        "."
+                    else if (isPathUnderRoot(owner_real, core_root_real))
+                        owner_real[core_root_real.len + 1 ..]
+                    else
+                        owner_real;
+                    const mod_label = b.fmt("{s}:{s}", .{ owner_rel, c.name });
+
+                    const is_cli_filter = blk: {
+                        if (auth.cli_filters.len == 0 or c.filters.len != auth.cli_filters.len) break :blk false;
+                        for (c.filters, auth.cli_filters) |a_f, b_f| {
+                            if (!std.mem.eql(u8, a_f, b_f)) break :blk false;
+                        }
+                        break :blk true;
+                    };
+
+                    var row_buf: std.ArrayListUnmanaged(u8) = .empty;
+                    row_buf.appendSlice(b.allocator, "TEST_ROOT\t") catch @panic("OOM");
+                    row_buf.appendSlice(b.allocator, gate_name) catch @panic("OOM");
+                    row_buf.append(b.allocator, '\t') catch @panic("OOM");
+                    row_buf.appendSlice(b.allocator, mod_label) catch @panic("OOM");
+                    row_buf.append(b.allocator, '\t') catch @panic("OOM");
+                    row_buf.appendSlice(b.allocator, root_real) catch @panic("OOM");
+                    if (c.filters.len == 0 or is_cli_filter) {
+                        row_buf.appendSlice(b.allocator, "\tunfiltered") catch @panic("OOM");
+                    } else {
+                        row_buf.appendSlice(b.allocator, "\tfixed") catch @panic("OOM");
+                        for (c.filters) |flt| {
+                            if (flt.len == 0 or std.mem.indexOfAny(u8, flt, "\t\r\n") != null) {
+                                col.failf("INCOMPLETE: T-REACH test step '{s}' has invalid filter string", .{c.name});
+                                continue;
+                            }
+                            row_buf.append(b.allocator, '\t') catch @panic("OOM");
+                            row_buf.appendSlice(b.allocator, flt) catch @panic("OOM");
+                        }
+                    }
+                    test_root_set.put(b.allocator, row_buf.items, {}) catch @panic("OOM");
+                }
+            }
+            for (st.dependencies.items) |dep| {
+                const gop = visited.getOrPut(b.allocator, dep) catch @panic("OOM");
+                if (!gop.found_existing) {
+                    queue.append(b.allocator, dep) catch @panic("OOM");
+                }
+            }
+        }
+    }
+
+    return .{
+        .repo_root_real = core_root_real,
+        .skip_root_dir = auth.skip_root_dir,
+        .test_root_rows = sortUniqueStrings(b.allocator, &test_root_set),
+        .unconfigured_paths = sortUniqueStrings(b.allocator, &unconfigured_set),
+        .unconfigured_filter_rows = sortUniqueStrings(b.allocator, &unconfigured_filter_set),
+    };
 }
 
 /// Audits the core Quicksilver build graph:
@@ -697,14 +886,18 @@ pub fn addCoreGraphAudit(
         }
     }
 
-    const step = b.step(auth.step_name, "Verify resolved core module graph ownership and multi-seed alias closure");
-    _ = core_root_real;
+    const test_reach_opt: ?TestReachManifest = if (auth.test_gate_steps.len > 0)
+        collectTestReachManifest(b, &col, auth, core_root_real)
+    else
+        null;
+
+    const step = b.step(auth.step_name, "Verify resolved core module graph ownership, alias closure, and T-REACH test reachability");
     if (col.errors.items.len > 0) {
         step.dependOn(formatErrorsAndFailStep(b, "MG-1 core resolved-graph audit failed:", col.errors.items));
         return step;
     }
 
-    const run_zc = writeManifestAndRunZigcheck(b, zigcheck_exe, &all_core_zig_roots, &non_core_zig_roots, "core_resolved_graph.tsv");
+    const run_zc = writeManifestAndRunZigcheck(b, zigcheck_exe, &all_core_zig_roots, &non_core_zig_roots, test_reach_opt, "core_resolved_graph.tsv");
     step.dependOn(run_zc);
     return step;
 }
@@ -1021,7 +1214,7 @@ pub fn addConsumerGraphAudit(
 
     if (qs_dep) |qd| {
         const zc_exe = qd.artifact("zigcheck");
-        const run_zc = writeManifestAndRunZigcheck(b, zc_exe, &all_core_zig_roots, &non_core_zig_roots, "consumer_resolved_graph.tsv");
+        const run_zc = writeManifestAndRunZigcheck(b, zc_exe, &all_core_zig_roots, &non_core_zig_roots, null, "consumer_resolved_graph.tsv");
         step.dependOn(run_zc);
     }
     return step;

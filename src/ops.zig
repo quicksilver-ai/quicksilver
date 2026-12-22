@@ -18,7 +18,6 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
-const metal_mode = @import("metal_mode.zig");
 
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
 pub const NAX_OPS_MSL = metal_units.get(.qs_nax_ops).source;
@@ -175,6 +174,19 @@ const QsReduceParams = extern struct {
     op: u32,
 };
 
+const QsMlxReduceParams = extern struct {
+    outer: u32,
+    reduce_len: u32,
+    inner: u32,
+    op: u32,
+    plan_kind: u32,
+    outer_blocks: u32,
+    chunk_len: u32,
+    blocks: u32,
+    extra: u32,
+    tg2: u32,
+};
+
 const QsSliceUpdateParams = extern struct {
     total: u32,
     ndim: u32,
@@ -245,7 +257,7 @@ const QsCopyStrided3dGenParams = extern struct {
 };
 
 fn unitPrimaryMathMode(id: metal_units.UnitId) types.MathMode {
-    return metal_mode.runtimeMode(id);
+    return metal_units.primaryMode(id);
 }
 
 fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
@@ -6470,6 +6482,7 @@ pub fn ropeDynamicMlx(
 pub const ReduceAxisArg = enum(u8) {
     src = 0,
     dst = 1,
+    scratch = 2,
 };
 
 pub const ReduceAxisRoute = enum(u8) {
@@ -6477,17 +6490,23 @@ pub const ReduceAxisRoute = enum(u8) {
     mlx_row_bf16 = 1,
     small = 2,
     tree = 3,
+    mlx_col_bf16 = 4,
+    mlx_small_f32 = 5,
+    mlx_col_f32 = 6,
+    mlx_row_f32 = 7,
 };
 
 pub const ReduceAxisScalars = struct {
     axis: usize,
     op: ReduceOp,
+    is_mlx_route: bool = false,
 };
 
 pub const ReduceAxisDims = struct {
     outer: u32,
     reduce_len: u32,
     inner: u32,
+    all_reduce: bool,
 };
 
 fn isReduceDTypePairSupported(src_dt: types.DType, dst_dt: types.DType, op: ReduceOp) bool {
@@ -6518,15 +6537,23 @@ fn reduceAxisDims(
     if (outer_u > op_contract.index_limit or inner_u > op_contract.index_limit) return error.InvalidShape;
     const expected_dst = try op_contract.checkedMulU64(outer_u, inner_u);
     if (expected_dst > op_contract.index_limit) return error.InvalidShape;
+    const dims: ReduceAxisDims = .{
+        .outer = @intCast(outer_u),
+        .reduce_len = reduce_len,
+        .inner = @intCast(inner_u),
+        .all_reduce = sf.ndim == 1,
+    };
+    const need_scratch: u32 = if (s.is_mlx_route)
+        stockMlxReducePlan(dims, if (sf.dtype == .bfloat16) 2 else 4).scratchElems()
+    else
+        0;
+    if (need_scratch > 0 and facts.get(.scratch) == null) return error.InvalidShape;
     return .{
-        .dims = .{
-            .outer = @intCast(outer_u),
-            .reduce_len = reduce_len,
-            .inner = @intCast(inner_u),
-        },
+        .dims = dims,
         .elems = .init(.{
             .src = try op_contract.checkedElemCount(sf),
             .dst = expected_dst,
+            .scratch = need_scratch,
         }),
     };
 }
@@ -6536,6 +6563,10 @@ const REDUCE_LAYOUT_RC = op_contract.LayoutCap(ReduceAxisRoute).init(.{
     .mlx_row_bf16 = .row_contiguous,
     .small = .row_contiguous,
     .tree = .row_contiguous,
+    .mlx_col_bf16 = .row_contiguous,
+    .mlx_small_f32 = .row_contiguous,
+    .mlx_col_f32 = .row_contiguous,
+    .mlx_row_f32 = .row_contiguous,
 });
 
 pub const reduce_axis_contract: op_contract.OpContract(
@@ -6565,15 +6596,223 @@ pub const reduce_axis_contract: op_contract.OpContract(
             .extent = .at_least,
             .in_place_with = null,
         },
+        .scratch = .{
+            .role = .buffer_rw,
+            .required = false,
+            .rank = op_contract.Rank.any,
+            .dtypes = op_contract.DTypeSet.fromSlice(&.{ .bfloat16, .float32 }),
+            .dtype_as = @intFromEnum(ReduceAxisArg.src),
+            .layout = REDUCE_LAYOUT_RC,
+            .extent = .at_least,
+            .in_place_with = null,
+        },
     }),
     .kernels = .init(.{
         .mlx_small_bf16 = &.{"qs_reduce_axis_mlx_small_bf16"},
         .mlx_row_bf16 = &.{"qs_reduce_axis_mlx_row_bf16"},
         .small = &.{ "qs_reduce_axis_small_bf16", "qs_reduce_axis_small_bf16_to_f32", "qs_reduce_axis_small_f32", "qs_reduce_axis_small_i32" },
         .tree = &.{ "qs_reduce_axis_bf16", "qs_reduce_axis_bf16_to_f32", "qs_reduce_axis_f32", "qs_reduce_axis_i32" },
+        .mlx_col_bf16 = &.{"qs_reduce_axis_mlx_col_bf16"},
+        .mlx_small_f32 = &.{"qs_reduce_axis_mlx_small_f32"},
+        .mlx_col_f32 = &.{"qs_reduce_axis_mlx_col_f32"},
+        .mlx_row_f32 = &.{"qs_reduce_axis_mlx_row_f32"},
     }),
     .dims = reduceAxisDims,
 };
+
+pub const StockMlxReduceKind = enum(u32) {
+    identity_r1 = 0,
+    row_small = 1,
+    col_small = 2,
+    col_looped = 3,
+    col_2pass = 4,
+    col_longcolumn = 5,
+    row_chunk = 6,
+    all_1pass = 7,
+    all_2pass = 8,
+};
+
+pub const StockMlxReducePlan = struct {
+    kind: StockMlxReduceKind,
+    tg_x: u32,
+    outer_blocks: u32,
+    chunk_len: u32,
+    blocks: u32,
+    extra: u32,
+    tg2: u32,
+
+    pub fn route(self: StockMlxReducePlan, is_bf16: bool) ReduceAxisRoute {
+        return switch (self.kind) {
+            .identity_r1, .row_small, .col_small => if (is_bf16) .mlx_small_bf16 else .mlx_small_f32,
+            .col_looped, .col_2pass, .col_longcolumn => if (is_bf16) .mlx_col_bf16 else .mlx_col_f32,
+            .row_chunk, .all_1pass, .all_2pass => if (is_bf16) .mlx_row_bf16 else .mlx_row_f32,
+        };
+    }
+
+    pub fn scratchElems(self: StockMlxReducePlan) u32 {
+        return if (self.kind == .all_2pass) self.outer_blocks else 0;
+    }
+
+    pub fn toParams(self: StockMlxReducePlan, dims: ReduceAxisDims, op: ReduceOp) QsMlxReduceParams {
+        return .{
+            .outer = dims.outer,
+            .reduce_len = dims.reduce_len,
+            .inner = dims.inner,
+            .op = @intFromEnum(op),
+            .plan_kind = @intFromEnum(self.kind),
+            .outer_blocks = self.outer_blocks,
+            .chunk_len = self.chunk_len,
+            .blocks = self.blocks,
+            .extra = self.extra,
+            .tg2 = self.tg2,
+        };
+    }
+
+    pub fn pass2Params(self: StockMlxReducePlan, orig_reduce_len: u32, op: ReduceOp) QsMlxReduceParams {
+        return .{
+            .outer = 1,
+            .reduce_len = self.outer_blocks,
+            .inner = 1,
+            .op = @intFromEnum(op),
+            .plan_kind = @intFromEnum(StockMlxReduceKind.all_1pass),
+            .outer_blocks = 1,
+            .chunk_len = orig_reduce_len,
+            .blocks = 1,
+            .extra = 0,
+            .tg2 = 0,
+        };
+    }
+};
+
+/// Single owner of Stock MLX 0.33.0 reduction dispatch (`mlx/backend/metal/reduce.cpp`):
+/// computes the exact reduction kernel kind, threadgroup width (`tg_x`), outer block split,
+/// and per-chunk `(blocks, extra)` parameters for row, column, and 1D all-reduce plans.
+/// Both `reduceAxisRoute` and `dispatchReduceAxisMetal` query this owner; the Metal kernels
+/// consume the plan verbatim and never re-decide Stock MLX thresholds.
+pub fn stockMlxReducePlan(dims: ReduceAxisDims, elem_bytes: u32) StockMlxReducePlan {
+    const r = dims.reduce_len;
+    if (r == 1) {
+        return .{
+            .kind = .identity_r1,
+            .tg_x = @min(dims.inner, 256),
+            .outer_blocks = 1,
+            .chunk_len = 1,
+            .blocks = 0,
+            .extra = 1,
+            .tg2 = 0,
+        };
+    }
+    if (dims.inner > 1) {
+        if (r < 32) {
+            return .{
+                .kind = .col_small,
+                .tg_x = @min(dims.inner, 256),
+                .outer_blocks = @min(@as(u32, 8), r),
+                .chunk_len = r,
+                .blocks = 0,
+                .extra = r,
+                .tg2 = 0,
+            };
+        }
+        const out_size: u64 = @as(u64, dims.outer) * @as(u64, dims.inner);
+        if (dims.inner < 32 and r >= 1024) {
+            return .{
+                .kind = .col_longcolumn,
+                .tg_x = 256,
+                .outer_blocks = if (r >= 32768) 128 else 32,
+                .chunk_len = r,
+                .blocks = 0,
+                .extra = r,
+                .tg2 = 0,
+            };
+        }
+        if (r > 256 and (out_size / 32) < 1024) {
+            return .{
+                .kind = .col_2pass,
+                .tg_x = 256,
+                .outer_blocks = 32,
+                .chunk_len = r,
+                .blocks = 0,
+                .extra = r,
+                .tg2 = 0,
+            };
+        }
+        return .{
+            .kind = .col_looped,
+            .tg_x = 32,
+            .outer_blocks = 1,
+            .chunk_len = r,
+            .blocks = 0,
+            .extra = r,
+            .tg2 = 0,
+        };
+    }
+
+    if (dims.all_reduce) {
+        if (r <= 4096) {
+            const reads = ceilDiv(r, 4);
+            const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
+            const stride: u32 = tg_x * 4;
+            const blocks: u32 = r / stride;
+            return .{
+                .kind = .all_1pass,
+                .tg_x = tg_x,
+                .outer_blocks = 1,
+                .chunk_len = r,
+                .blocks = blocks,
+                .extra = r - blocks * stride,
+                .tg2 = 0,
+            };
+        }
+        const n_rows: u32 = if (@as(u64, r) * @as(u64, elem_bytes) <= (@as(u64, 1) << 26)) 128 else 4096;
+        const row_size = ceilDiv(r, n_rows);
+        const reads = ceilDiv(row_size, 4);
+        const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
+        const stride: u32 = tg_x * 4;
+        const blocks: u32 = row_size / stride;
+        return .{
+            .kind = .all_2pass,
+            .tg_x = tg_x,
+            .outer_blocks = n_rows,
+            .chunk_len = row_size,
+            .blocks = blocks,
+            .extra = row_size - blocks * stride,
+            .tg2 = if (n_rows == 128) 32 else 1024,
+        };
+    }
+
+    if (r <= 64) {
+        return .{
+            .kind = .row_small,
+            .tg_x = 1,
+            .outer_blocks = 1,
+            .chunk_len = r,
+            .blocks = 0,
+            .extra = r,
+            .tg2 = 0,
+        };
+    }
+
+    const tg_x: u32 = if (r <= 512)
+        32
+    else if (r <= 1024)
+        128
+    else blk: {
+        const reads = ceilDiv(r, 4);
+        break :blk @min(@as(u32, 1024), ceilDiv(reads, 32) * 32);
+    };
+    const stride: u32 = tg_x * 4;
+    const blocks: u32 = r / stride;
+    return .{
+        .kind = .row_chunk,
+        .tg_x = tg_x,
+        .outer_blocks = 1,
+        .chunk_len = r,
+        .blocks = blocks,
+        .extra = r - blocks * stride,
+        .tg2 = 0,
+    };
+}
 
 fn reduceAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, op: ReduceOp) Error!ReduceAxisRoute {
     return switch (dev.vt.kind) {
@@ -6581,14 +6820,26 @@ fn reduceAxisRoute(dev: Device, src: Tensor, dst: Tensor, axis: usize, op: Reduc
             if (!isReduceDTypePairSupported(src.dtype, dst.dtype, op)) return Error.InvalidDType;
             if (src.ndim == 0 or src.ndim > op_contract.MAX_DIMS or axis >= src.ndim) break :blk .tree;
             const reduce_len = op_contract.checkedPosDimU32(src.shape[axis]) catch break :blk .tree;
+            var outer_u: u64 = 1;
+            for (0..axis) |d| {
+                const dim_u = op_contract.checkedDimU32(src.shape[d]) catch break :blk .tree;
+                outer_u = op_contract.checkedMulU64(outer_u, dim_u) catch break :blk .tree;
+            }
             var inner_u: u64 = 1;
             for (axis + 1..src.ndim) |d| {
                 const dim_u = op_contract.checkedDimU32(src.shape[d]) catch break :blk .tree;
                 inner_u = op_contract.checkedMulU64(inner_u, dim_u) catch break :blk .tree;
             }
-            if (dev.isMlxMathOrder() and src.dtype == .bfloat16 and dst.dtype == .bfloat16 and (op == .sum or op == .mean)) {
-                if (inner_u > 1 or reduce_len <= 32) break :blk .mlx_small_bf16;
-                break :blk .mlx_row_bf16;
+            if (dev.isMlxMathOrder() and src.dtype == dst.dtype and (src.dtype == .bfloat16 or src.dtype == .float32) and (op == .sum or op == .mean)) {
+                if (outer_u > op_contract.index_limit or inner_u > op_contract.index_limit) break :blk .tree;
+                const is_bf16 = src.dtype == .bfloat16;
+                const plan = stockMlxReducePlan(.{
+                    .outer = @intCast(outer_u),
+                    .reduce_len = reduce_len,
+                    .inner = @intCast(inner_u),
+                    .all_reduce = src.ndim == 1,
+                }, if (is_bf16) 2 else 4);
+                break :blk plan.route(is_bf16);
             }
             if (reduce_len <= 32) break :blk .small;
             break :blk .tree;
@@ -6604,6 +6855,7 @@ fn dispatchReduceAxisMetal(
     src: Tensor,
     dst: Tensor,
     op: ReduceOp,
+    scratch_opt: ?Tensor,
     v: op_contract.Validated(ReduceAxisRoute, ReduceAxisDims),
 ) Error!void {
     if (v.dims.outer == 0 or v.dims.inner == 0) return;
@@ -6615,25 +6867,61 @@ fn dispatchReduceAxisMetal(
     };
     const ticket = v.ticket();
     switch (v.route) {
-        .mlx_small_bf16 => {
-            const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_mlx_small_bf16");
+        .mlx_small_bf16, .mlx_small_f32 => {
+            const is_bf16 = v.route == .mlx_small_bf16;
+            const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
+            const mlx_params = plan.toParams(v.dims, op);
+            const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_small_bf16" else "qs_reduce_axis_mlx_small_f32";
+            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
-            try enc.setValue(QsReduceParams, &params, 2);
-            const tg_x = @min(v.dims.inner, 256);
+            try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
+            const tg_x = plan.tg_x;
             const tg_y = @min(v.dims.outer, 256 / tg_x);
             try enc.launchThreads(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ tg_x, tg_y, 1 });
         },
-        .mlx_row_bf16 => {
-            const pso = try getGroupOpsNormReducePso(dev, cache, "qs_reduce_axis_mlx_row_bf16");
+        .mlx_col_bf16, .mlx_col_f32 => {
+            const is_bf16 = v.route == .mlx_col_bf16;
+            const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
+            const mlx_params = plan.toParams(v.dims, op);
+            const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_col_bf16" else "qs_reduce_axis_mlx_col_f32";
+            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
             try enc.bindPipeline(ticket, pso);
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
-            try enc.setValue(QsReduceParams, &params, 2);
-            const reads = ceilDiv(v.dims.reduce_len, 4);
-            const tg_x: u32 = @min(@as(u32, 1024), @max(@as(u32, 32), ceilDiv(reads, 32) * 32));
-            try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, 1 }, .{ tg_x, 1, 1 });
+            try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
+            try enc.launchThreadgroups(ticket, .{ v.dims.inner, v.dims.outer, 1 }, .{ plan.tg_x, 1, 1 });
+        },
+        .mlx_row_bf16, .mlx_row_f32 => {
+            const is_bf16 = v.route == .mlx_row_bf16;
+            const plan = stockMlxReducePlan(v.dims, if (is_bf16) 2 else 4);
+            const fn_name: [:0]const u8 = if (is_bf16) "qs_reduce_axis_mlx_row_bf16" else "qs_reduce_axis_mlx_row_f32";
+            const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+            if (plan.kind == .all_2pass) {
+                const sc = scratch_opt orelse return Error.InvalidShape;
+                const p1 = plan.toParams(v.dims, .sum);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(src, 0);
+                try enc.setTensor(sc, 1);
+                try enc.setValue(QsMlxReduceParams, &p1, 2);
+                try enc.launchThreadgroups(ticket, .{ 1, plan.outer_blocks, 1 }, .{ plan.tg_x, 1, 1 });
+                if (enc.recorder == null) enc.memoryBarrierBuffers();
+
+                const p2 = plan.pass2Params(v.dims.reduce_len, op);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(sc, 0);
+                try enc.setTensor(dst, 1);
+                try enc.setValue(QsMlxReduceParams, &p2, 2);
+                try enc.launchThreadgroups(ticket, .{ 1, 1, 1 }, .{ plan.tg2, 1, 1 });
+            } else {
+                const mlx_params = plan.toParams(v.dims, op);
+                try enc.bindPipeline(ticket, pso);
+                try enc.setTensorReadOnly(src, 0);
+                try enc.setTensor(dst, 1);
+                try enc.setValue(QsMlxReduceParams, &mlx_params, 2);
+                try enc.launchThreadgroups(ticket, .{ 1, v.dims.outer, 1 }, .{ plan.tg_x, 1, 1 });
+            }
         },
         .small, .tree => {
             const small = v.route == .small;
@@ -6661,10 +6949,63 @@ fn dispatchReduceAxisMetal(
     }
 }
 
+/// Single owner for the scratch element count (in `src.dtype` elements) required by
+/// `reduceAxisWithScratch`: returns `128` (`<= 64 MiB`) or `4096` (`> 64 MiB`) for
+/// `MathOrder.mlx` 1D `all_2pass` reductions, and `0` for all single-pass routes.
+pub fn reduceAxisScratchElems(
+    dev: Device,
+    src: Tensor,
+    dst: Tensor,
+    axis: usize,
+    op: ReduceOp,
+) Error!u32 {
+    const r = try reduceAxisRoute(dev, src, dst, axis, op);
+    if (r != .mlx_row_bf16 and r != .mlx_row_f32) return 0;
+    if (src.ndim != 1 or axis != 0) return 0;
+    const reduce_len = op_contract.checkedPosDimU32(src.shape[0]) catch return 0;
+    const plan = stockMlxReducePlan(.{
+        .outer = 1,
+        .reduce_len = reduce_len,
+        .inner = 1,
+        .all_reduce = true,
+    }, if (src.dtype == .bfloat16) 2 else 4);
+    return plan.scratchElems();
+}
+
+/// Deterministic reduction (`sum`, `mean`, `max`, `min`, `logsumexp`) along arbitrary `axis`
+/// with optional scratch tensor for 2-pass multi-threadgroup `MathOrder.mlx` `all_2pass`
+/// reductions (`reduceAxisScratchElems` gives the required element count in `src.dtype`).
+pub fn reduceAxisWithScratch(
+    dev: Device,
+    cache: *PipelineCache,
+    enc: *Encoder,
+    src: Tensor,
+    dst: Tensor,
+    axis: usize,
+    op: ReduceOp,
+    scratch_opt: ?Tensor,
+) Error!void {
+    const r = try reduceAxisRoute(dev, src, dst, axis, op);
+    const is_mlx_route = switch (r) {
+        .mlx_small_bf16, .mlx_col_bf16, .mlx_row_bf16, .mlx_small_f32, .mlx_col_f32, .mlx_row_f32 => true,
+        .small, .tree => false,
+    };
+    const facts: op_contract.Facts(ReduceAxisArg) = .init(.{
+        .src = src.facts(),
+        .dst = dst.facts(),
+        .scratch = if (scratch_opt) |sc| sc.facts() else null,
+    });
+    const scalars: ReduceAxisScalars = .{ .axis = axis, .op = op, .is_mlx_route = is_mlx_route };
+    const v = try op_contract.validate(&reduce_axis_contract, r, &facts, scalars);
+    switch (v.route) {
+        .mlx_small_bf16, .mlx_col_bf16, .mlx_row_bf16, .mlx_small_f32, .mlx_col_f32, .mlx_row_f32, .small, .tree => try dispatchReduceAxisMetal(dev, cache, enc, src, dst, op, scratch_opt, v),
+    }
+}
+
 /// Deterministic reduction (`sum`, `mean`, `max`, `min`, `logsumexp`) along arbitrary `axis`.
-/// Supports `bf16 -> bf16`, `bf16 -> f32`, `f32 -> f32`, and `i32 -> i32` (except `logsumexp`).
-/// Uses 1-thread serial unrolled fast path for `reduce_len <= 32` (e.g. QSA pooling `dim=4`)
-/// and 256-thread 8-simdgroup tree reduction (zero atomics) for `reduce_len > 32`.
+/// Compatibility wrapper for single-pass reductions (`scratch_opt = null`). Callers whose shape
+/// can select `MathOrder.mlx` `all_2pass` (`ndim == 1`, `R > 4096`) must pass scratch via
+/// `reduceAxisWithScratch`.
 pub fn reduceAxis(
     dev: Device,
     cache: *PipelineCache,
@@ -6674,16 +7015,7 @@ pub fn reduceAxis(
     axis: usize,
     op: ReduceOp,
 ) Error!void {
-    const r = try reduceAxisRoute(dev, src, dst, axis, op);
-    const facts: op_contract.Facts(ReduceAxisArg) = .init(.{
-        .src = src.facts(),
-        .dst = dst.facts(),
-    });
-    const scalars: ReduceAxisScalars = .{ .axis = axis, .op = op };
-    const v = try op_contract.validate(&reduce_axis_contract, r, &facts, scalars);
-    switch (v.route) {
-        .mlx_small_bf16, .mlx_row_bf16, .small, .tree => try dispatchReduceAxisMetal(dev, cache, enc, src, dst, op, v),
-    }
+    return reduceAxisWithScratch(dev, cache, enc, src, dst, axis, op, null);
 }
 
 pub const SoftmaxAxisArg = enum(u8) {

@@ -1,6 +1,6 @@
 # KV-Cache Validity and Single-Owner Ledger Specification
 
-Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22.  
+Status: design (`#225`, parent `#111`). The `Ledger` (section 4) and its tests in `src/tests.zig` have landed. Section 5 says which lanes have landed and which are planned. Checked against fd33ab65 on 2026-12-21. "We" is the Quicksilver maintainers. We checked the Lane A `KvPool` sentences against 84df38f4 on 2026-12-22. We checked sections 3 and 4 against 2c5ec40e on 2026-12-22. We checked the `KvPool` and `*ForTest` sentences in sections 2, 5 and 8 against 8b0c2aa6 on 2026-12-22.  
 Implementation root: `src/kv/ledger.zig` (`quicksilver.kv.Ledger`)
 
 ## 1. Core Invariant
@@ -13,7 +13,7 @@ A GPU dispatch binds KV-cache memory **only** through a lease constructed by the
 
 ## 2. Single Owner: `quicksilver.kv.Ledger`
 
-`src/kv/ledger.zig` is pure host code with zero GPU dependencies. A model or runtime creates **one** `Ledger` instance; `KvPool`, `quickbatch.Scheduler`, `quickbatch.RadixPrefixCache`, and C-ABI v2 handles all borrow that same `*Ledger`. This sharing is planned for Lanes A and C; [section 5](#5-integration-architecture-lanes-a-b-c) says what has landed.
+`src/kv/ledger.zig` is pure host code with zero GPU dependencies. A model or runtime creates **one** `Ledger` instance; `quickbatch.Scheduler`, `quickbatch.RadixPrefixCache`, the planned Lane A `KvPool`, and C-ABI v2 handles all borrow that same `*Ledger`. This sharing is planned for Lanes A and C; [section 5](#5-integration-architecture-lanes-a-b-c) says what has landed.
 
 | Fact | Owner Rule |
 |---|---|
@@ -71,9 +71,9 @@ Only `bind()` increments `pins` and only `complete(token, outcome)` decrements `
 
 ## 5. Integration Architecture (Lanes A, B, C)
 
-This section owns what has landed and what is planned. Landed: the `Ledger` (section 4) and its tests, plus `#409` step 1 (legacy `src/ext/kv_pool.zig` and `llm.KV` / `Step.appendKV` deleted; raw `ext.llm.ropePagedKvAppend` and `ext.llm.pagedGqaAttention` removed from the public API until backed by a `Ledger` GPU pool). Planned: Lanes A and B, and the Lane C items marked Planned below.
+This section owns what has landed and what is planned. Landed: the `Ledger` (section 4) and its tests, `#409` step 1 (deleted the legacy `src/ext/kv_pool.zig`, `llm.KV` and `Step.appendKV`, and fenced raw `ext.llm.ropePagedKvAppend`/`ext.llm.pagedGqaAttention` behind `builtin.is_test`-only `*ForTest` helpers), and `#225` phase 2 part 3 (monotonic `Context.queueId()` and `Step`-owned `{ledger, token}` lease binding via `Step.bindKv` with owner-thread completion in `Step.wait`/`Step.finish`/`Step.abortRecording`). Planned: `KvPool`, `pagedAppend`/`pagedAttention`/`src/kv/kernels.zig` (Lane A remainder), Lane B, and the Lane C items marked Planned below.
 
-- **Lane A (ledger-backed `KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Planned. `DoubleBufferedScheduler.submitAsync` takes `*CommandBuffer` (`src/ext/scheduler.zig`). No `bindKv`, `pagedAppend`, `pagedAttention` or `src/kv/kernels.zig` exists.
+- **Lane A (ledger-backed `KvPool`, `Step`, `DoubleBufferedScheduler`, contiguous mode)**: Partially landed (`Step.bindKv` + owner-thread lease completion landed; `KvPool`, `pagedAppend`, `pagedAttention`, `src/kv/kernels.zig`, and `DoubleBufferedScheduler` migration remain planned; `DoubleBufferedScheduler.submitAsync` still takes `*CommandBuffer` in `src/ext/scheduler.zig`).
   - `KvPool` borrows `*Ledger`, binds it to one `Context` queue, owns the layer K/V device buffers, and exposes the only encode path.
   - `step.bindKv(pool, items)` runs Phase 1 (`ledger.bind`) with zero encoding and full rollback on error, then Phase 2 (encodes COW copies and uploads lease tables; any error marks `Step` `.failed`).
   - `step.pagedAppend`, `step.ropePagedAppend`, and `step.pagedAttention` take `(lease, layer, ...)`. Only `Step.wait` and `Step.deinit` complete a lease; `Step.cmd` is private; `DoubleBufferedScheduler.submitAsync` takes `*Step` and `waitSlot` calls `step.wait`.
@@ -123,5 +123,5 @@ A row marked Planned depends on a lane that has not landed ([section 5](#5-integ
 ## 8. Known Limits
 
 - An external C-ABI executor's own GPU command buffers are opaque to the host ledger; its pins release when the executor calls `qb_lease_complete`. `qb_lease_complete` is planned for Lane C ([section 5](#5-integration-architecture-lanes-a-b-c)).
-- Caller-allocated raw tensors passed directly to public raw compute ops outside `KvPool` (`C03`) are outside ledger governance.
+- Caller-allocated K/V tensors passed to any public attention or KV-append op in `src/ops.zig` or `src/ext/llm.zig`, such as `ops.sdpa` or `ops.kvAppendBf16`, are outside ledger governance.
 - Kernel out-of-bounds bugs within a shared buffer remain guarded by kernel bounds checks (`S10`).

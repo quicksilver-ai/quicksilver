@@ -3281,15 +3281,31 @@ test "op_contract ops route-to-kernel table: every route binds and dispatches on
             try expectDispatchedInRoute(@TypeOf(qs.ops.rope_dynamic_contract), &qs.ops.rope_dynamic_contract, rc.r, CountingMock.dispatchedPipelines());
         }
 
-        // reduceAxis: all 4 routes
+        // reduceAxis: all 8 routes
         qs.types.setMathOrder(.mlx);
         CountingMock.resetCounts();
-        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .sum);
+        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .sum);
         try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_small_bf16, CountingMock.dispatchedPipelines());
 
         CountingMock.resetCounts();
-        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 64 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .mean);
+        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 32, 5 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 5 }, .bfloat16), 1, .sum);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_col_bf16, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 65 }, .bfloat16), makeBufTensor(0x20000, 0, &.{2}, .bfloat16), 1, .mean);
         try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_row_bf16, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 13, 5 }, .float32), makeBufTensor(0x20000, 0, &.{ 2, 5 }, .float32), 1, .sum);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_small_f32, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 32, 5 }, .float32), makeBufTensor(0x20000, 0, &.{ 2, 5 }, .float32), 1, .mean);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_col_f32, CountingMock.dispatchedPipelines());
+
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxis(dev, &cache, &enc, makeBufTensor(0x10000, 0, &.{ 2, 65 }, .float32), makeBufTensor(0x20000, 0, &.{2}, .float32), 1, .mean);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_row_f32, CountingMock.dispatchedPipelines());
 
         qs.types.setMathOrder(.fast_lossless);
         CountingMock.resetCounts();
@@ -3357,5 +3373,190 @@ test "op_contract ops route-to-kernel table: every route binds and dispatches on
         CountingMock.resetCounts();
         try qs.ops.kvAppendPairBf16(dev, &cache, &enc, ks, vs_diff_d, kd, vd_diff_d, 0);
         try expectDispatchedInRoute(@TypeOf(qs.ops.kv_append_pair_contract), &qs.ops.kv_append_pair_contract, .split, CountingMock.dispatchedPipelines());
+    }
+}
+
+test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, #1235)" {
+    // R == 1 identity copy (preserves -0.0).
+    {
+        const p = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 1, .inner = 5, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.identity_r1, p.kind);
+        try std.testing.expectEqual(qs.ops.ReduceAxisRoute.mlx_small_bf16, p.route(true));
+        try std.testing.expectEqual(qs.ops.ReduceAxisRoute.mlx_small_f32, p.route(false));
+    }
+
+    // Column reductions (inner > 1): col_small (R < 32), col_looped (32 <= R <= 256 or large out),
+    // col_2pass (R > 256 && out/32 < 1024), col_longcolumn (inner < 32 && R >= 1024).
+    {
+        const p5 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 5, .inner = 5, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_small, p5.kind);
+        try std.testing.expectEqual(@as(u32, 5), p5.outer_blocks);
+
+        const p13 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 13, .inner = 5, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_small, p13.kind);
+        try std.testing.expectEqual(@as(u32, 8), p13.outer_blocks);
+
+        const p31 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 31, .inner = 9, .all_reduce = false }, 4);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_small, p31.kind);
+        try std.testing.expectEqual(@as(u32, 8), p31.outer_blocks);
+
+        const p32 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 32, .inner = 5, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_looped, p32.kind);
+        try std.testing.expectEqual(@as(u32, 32), p32.tg_x);
+
+        const p256 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 256, .inner = 5, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_looped, p256.kind);
+
+        const p257_2p = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 257, .inner = 5, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_2pass, p257_2p.kind);
+        try std.testing.expectEqual(@as(u32, 256), p257_2p.tg_x);
+        try std.testing.expectEqual(@as(u32, 32), p257_2p.outer_blocks);
+
+        // out_size / 32 == 1024 -> stays col_looped (not < 1024).
+        const p257_big = qs.ops.stockMlxReducePlan(.{ .outer = 1024, .reduce_len = 257, .inner = 32, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_looped, p257_big.kind);
+
+        const p1024_lc = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 1024, .inner = 31, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_longcolumn, p1024_lc.kind);
+        try std.testing.expectEqual(@as(u32, 256), p1024_lc.tg_x);
+        try std.testing.expectEqual(@as(u32, 32), p1024_lc.outer_blocks);
+
+        // inner == 32 is NOT < 32 -> col_2pass when out/32 < 1024.
+        const p1024_i32 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 1024, .inner = 32, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_2pass, p1024_i32.kind);
+
+        const p32767 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 32767, .inner = 5, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_longcolumn, p32767.kind);
+        try std.testing.expectEqual(@as(u32, 32), p32767.outer_blocks);
+
+        const p32768 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 32768, .inner = 5, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.col_longcolumn, p32768.kind);
+        try std.testing.expectEqual(@as(u32, 128), p32768.outer_blocks);
+    }
+
+    // Row reductions (inner == 1, ndim >= 2): row_small (R <= 64), row_chunk (tg 32/128/up-to-1024).
+    {
+        const r64 = qs.ops.stockMlxReducePlan(.{ .outer = 3, .reduce_len = 64, .inner = 1, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.row_small, r64.kind);
+
+        const r65 = qs.ops.stockMlxReducePlan(.{ .outer = 3, .reduce_len = 65, .inner = 1, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.row_chunk, r65.kind);
+        try std.testing.expectEqual(@as(u32, 32), r65.tg_x);
+        try std.testing.expectEqual(@as(u32, 0), r65.blocks);
+        try std.testing.expectEqual(@as(u32, 65), r65.extra);
+
+        // #1235 regression: R == 137 must use lsize=32, blocks=1, extra=9 (not tg_x=64).
+        const r137 = qs.ops.stockMlxReducePlan(.{ .outer = 64, .reduce_len = 137, .inner = 1, .all_reduce = false }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.row_chunk, r137.kind);
+        try std.testing.expectEqual(@as(u32, 32), r137.tg_x);
+        try std.testing.expectEqual(@as(u32, 1), r137.blocks);
+        try std.testing.expectEqual(@as(u32, 9), r137.extra);
+
+        const r512 = qs.ops.stockMlxReducePlan(.{ .outer = 3, .reduce_len = 512, .inner = 1, .all_reduce = false }, 2);
+        try std.testing.expectEqual(@as(u32, 32), r512.tg_x);
+        try std.testing.expectEqual(@as(u32, 4), r512.blocks);
+        try std.testing.expectEqual(@as(u32, 0), r512.extra);
+
+        const r513 = qs.ops.stockMlxReducePlan(.{ .outer = 3, .reduce_len = 513, .inner = 1, .all_reduce = false }, 2);
+        try std.testing.expectEqual(@as(u32, 128), r513.tg_x);
+        try std.testing.expectEqual(@as(u32, 1), r513.blocks);
+        try std.testing.expectEqual(@as(u32, 1), r513.extra);
+
+        const r1024 = qs.ops.stockMlxReducePlan(.{ .outer = 3, .reduce_len = 1024, .inner = 1, .all_reduce = false }, 4);
+        try std.testing.expectEqual(@as(u32, 128), r1024.tg_x);
+        try std.testing.expectEqual(@as(u32, 2), r1024.blocks);
+        try std.testing.expectEqual(@as(u32, 0), r1024.extra);
+
+        const r1025 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 1025, .inner = 1, .all_reduce = false }, 4);
+        try std.testing.expectEqual(@as(u32, 288), r1025.tg_x);
+        try std.testing.expectEqual(@as(u32, 0), r1025.blocks);
+        try std.testing.expectEqual(@as(u32, 1025), r1025.extra);
+
+        const r5000 = qs.ops.stockMlxReducePlan(.{ .outer = 2, .reduce_len = 5000, .inner = 1, .all_reduce = false }, 4);
+        try std.testing.expectEqual(@as(u32, 1024), r5000.tg_x);
+        try std.testing.expectEqual(@as(u32, 1), r5000.blocks);
+        try std.testing.expectEqual(@as(u32, 904), r5000.extra);
+    }
+
+    // 1D all_reduce (inner == 1, ndim == 1): all_1pass (R <= 4096) and all_2pass (R > 4096).
+    {
+        const a19 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 19, .inner = 1, .all_reduce = true }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_1pass, a19.kind);
+        try std.testing.expectEqual(@as(u32, 32), a19.tg_x);
+        try std.testing.expectEqual(@as(u32, 0), a19.blocks);
+        try std.testing.expectEqual(@as(u32, 19), a19.extra);
+
+        const a137 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 137, .inner = 1, .all_reduce = true }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_1pass, a137.kind);
+        try std.testing.expectEqual(@as(u32, 64), a137.tg_x);
+        try std.testing.expectEqual(@as(u32, 0), a137.blocks);
+        try std.testing.expectEqual(@as(u32, 137), a137.extra);
+
+        const a4096 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 4096, .inner = 1, .all_reduce = true }, 4);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_1pass, a4096.kind);
+        try std.testing.expectEqual(@as(u32, 1024), a4096.tg_x);
+        try std.testing.expectEqual(@as(u32, 1), a4096.blocks);
+        try std.testing.expectEqual(@as(u32, 0), a4096.extra);
+        try std.testing.expectEqual(@as(u32, 0), a4096.scratchElems());
+
+        const a5000 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 5000, .inner = 1, .all_reduce = true }, 2);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_2pass, a5000.kind);
+        try std.testing.expectEqual(@as(u32, 128), a5000.outer_blocks);
+        try std.testing.expectEqual(@as(u32, 40), a5000.chunk_len);
+        try std.testing.expectEqual(@as(u32, 32), a5000.tg_x);
+        try std.testing.expectEqual(@as(u32, 32), a5000.tg2);
+        try std.testing.expectEqual(@as(u32, 128), a5000.scratchElems());
+        const p2_5000 = a5000.pass2Params(5000, .mean);
+        try std.testing.expectEqual(@as(u32, 7), p2_5000.plan_kind);
+        try std.testing.expectEqual(@as(u32, 128), p2_5000.reduce_len);
+        try std.testing.expectEqual(@as(u32, 5000), p2_5000.chunk_len);
+        try std.testing.expectEqual(@as(u32, 1), p2_5000.blocks);
+        try std.testing.expectEqual(@as(u32, 0), p2_5000.extra);
+
+        const a_big_f32 = qs.ops.stockMlxReducePlan(.{ .outer = 1, .reduce_len = 16_777_217, .inner = 1, .all_reduce = true }, 4);
+        try std.testing.expectEqual(qs.ops.StockMlxReduceKind.all_2pass, a_big_f32.kind);
+        try std.testing.expectEqual(@as(u32, 4096), a_big_f32.outer_blocks);
+        try std.testing.expectEqual(@as(u32, 1024), a_big_f32.tg_x);
+        try std.testing.expectEqual(@as(u32, 1024), a_big_f32.tg2);
+        try std.testing.expectEqual(@as(u32, 4096), a_big_f32.scratchElems());
+        const p2_big = a_big_f32.pass2Params(16_777_217, .sum);
+        try std.testing.expectEqual(@as(u32, 4096), p2_big.reduce_len);
+        try std.testing.expectEqual(@as(u32, 16_777_217), p2_big.chunk_len);
+    }
+
+    // Contract + multi-TG 2-pass dispatch check for all_2pass scratch enforcement.
+    {
+        const vt = CountingMock.makeVTable(.metal);
+        const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot() };
+        const stream: qs.Stream = .{ .vt = &vt, .raw = @ptrFromInt(0x2000) };
+        var cache = qs.PipelineCache.init(std.testing.allocator);
+        defer cache.deinit();
+        var cb = try qs.CommandBuffer.begin(stream, true);
+        defer cb.release();
+        var enc = try cb.beginCompute();
+        defer enc.end();
+        qs.types.setMathOrder(.mlx);
+        defer qs.types.setMathOrder(null);
+
+        const src_5000 = makeBufTensor(0x10000, 0, &.{5000}, .float32);
+        const dst_1 = makeBufTensor(0x20000, 0, &.{1}, .float32);
+        const sc_ok = makeBufTensor(0x30000, 0, &.{128}, .float32);
+        const sc_short = makeBufTensor(0x30000, 0, &.{127}, .float32);
+        const sc_bad_dt = makeBufTensor(0x30000, 0, &.{128}, .bfloat16);
+        const sc_alias = makeBufTensor(0x20000, 0, &.{128}, .float32);
+
+        try std.testing.expectEqual(@as(u32, 128), try qs.ops.reduceAxisScratchElems(dev, src_5000, dst_1, 0, .sum));
+        try std.testing.expectEqual(@as(u32, 0), try qs.ops.reduceAxisScratchElems(dev, makeBufTensor(0x10000, 0, &.{4096}, .float32), dst_1, 0, .sum));
+        try std.testing.expectEqual(@as(u32, 4096), try qs.ops.reduceAxisScratchElems(dev, makeBufTensor(0x10000, 0, &.{16_777_217}, .float32), dst_1, 0, .sum));
+
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxis(dev, &cache, &enc, src_5000, dst_1, 0, .sum));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .sum, sc_short));
+        try std.testing.expectError(Error.InvalidDType, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .sum, sc_bad_dt));
+        try std.testing.expectError(Error.InvalidShape, qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .sum, sc_alias));
+
+        CountingMock.resetCounts();
+        try qs.ops.reduceAxisWithScratch(dev, &cache, &enc, src_5000, dst_1, 0, .mean, sc_ok);
+        try std.testing.expectEqual(@as(usize, 2), CountingMock.dispatchedPipelines().len);
+        try expectDispatchedInRoute(@TypeOf(qs.ops.reduce_axis_contract), &qs.ops.reduce_axis_contract, .mlx_row_f32, CountingMock.dispatchedPipelines());
     }
 }
