@@ -1,6 +1,6 @@
 # Patch a dependency
 
-**Status:** patching guide for quicksilver-ai/quicksilver main, checked against 539f9af4 on 2026-12-21.
+**Status:** patching guide for quicksilver-ai/quicksilver main, checked against 539f9af4 (the refused file modes against cc360cf3) on 2026-12-21.
 
 qpk can change files in an installed dependency in two ways. A replacement supplies a whole file. A unified diff changes lines and fails when the original lines change. qpk records the SHA-256 of each patch file in `quickpack.lock`. This page gives the commands and the diff rules that qpk enforces (`packages/quickpack/src/patcher.zig`).
 
@@ -55,7 +55,7 @@ qpk refuses the inputs below, although `git apply` can apply some of them. qpk p
 - Prefixes other than `a/` and `b/`, from `diff.noprefix=true`, `diff.mnemonicPrefix=true` or `diff -ruN orig new`. Regenerate with the command above.
 - C-quoted paths (`"..."`). Regenerate with `git -c core.quotePath=false diff`.
 - Paths with leading whitespace or trailing spaces. In a `---` or `+++` line, a tab after the path starts the timestamp, so qpk accepts it.
-- Renames, copies, mode changes, new files with a mode other than `100644`, deletes of files with a mode other than `100644` or `100755`, and binary patches. Regenerate without `-M`, `-C` or `--binary`, or split the change.
+- Renames, copies, mode changes and binary patches. New files with a mode other than `100644`, and deletes of files with a mode other than `100644` or `100755`. Regenerate without `-M`, `-C` or `--binary`, or split the change.
 - A hunk without trailing context that does not end at the end of the file, for example a `-U0` hunk in the middle of a file. Regenerate with `-U3`.
 - A hunk-like line right after a complete hunk, a blank line between hunks followed by another `@@`, or a patch body line without a final newline.
 

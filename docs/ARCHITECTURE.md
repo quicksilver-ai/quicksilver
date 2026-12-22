@@ -1,6 +1,6 @@
 # Quicksilver Architecture and ABI Guide
 
-**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against d69de523 on 2026-12-21. It describes the code on main, not plans. "We" is the Quicksilver maintainers.
+**Status:** architecture reference page for quicksilver-ai/quicksilver main, checked against d69de523 (the qpk recipe sentence against cc360cf3) on 2026-12-21. It describes the code on main, not plans. "We" is the Quicksilver maintainers.
 
 ## Summary
 
@@ -190,7 +190,7 @@ Most directories under `packages/` are one package. A package that has a `quickp
 | `quickserve` (`qsrv`) | OpenAI-compatible HTTP server. It uses the serving recipe that `quickdevice` selects, and `qsrv recipe show` prints it. |
 | `quickengine` | A C ABI engine (`qs_engine_v1`, `mlx_serve_engine_v1`) with no `libmlx` dependency. |
 
-Serving recipes live under `recipes/<backend>/*.yaml`. The [Quickdevice README](../packages/quickdevice/README.md#decisions) gives their identity and inheritance rules. `qpk` does not read recipes.
+Serving recipes live under `recipes/<backend>/*.yaml`. The [Quickdevice README](../packages/quickdevice/README.md#decisions) gives their identity and inheritance rules. `qpk` does not apply recipes. [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md#plan-before-changing-files) says when it reads them.
 
 [QUICKPACK-DESIGN.md](QUICKPACK-DESIGN.md) owns the manifest and lock design. [QUICKPACK-ADAPTERS.md](QUICKPACK-ADAPTERS.md) explains adapters for repositories that have no `quickpack.yaml`. `qpk notices --write` writes `THIRD_PARTY_NOTICES.md` from the root `licenses:` policy (`packages/quickpack/src/license.zig`). `packages/quickpack/src/patcher.zig` applies `.patch` files and file replacements before a build, and `quickpack.lock` records their SHA-256 digests.
 
