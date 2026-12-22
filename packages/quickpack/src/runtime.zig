@@ -880,18 +880,24 @@ pub fn useVersion(allocator: Allocator, io: std.Io, home_env: HomeEnv, version: 
     defer allocator.free(home);
     try activation.link(allocator, io, home, target, current_link);
 
-    // Also pin `.quickpack/runtime` if `.quickpack` exists in cwd (RT02: only NotFound skips pin).
-    const store_stat = fsopen.statOptional(allocator, fsopen.CWD, manifest.STORE_DIR, .{
-        .source = .project,
-        .max_bytes = 0,
-    }, .directory) catch |err| {
-        std.debug.print("qpk runtime use: cannot inspect '{s}': {s}\n", .{ manifest.STORE_DIR, @errorName(err) });
-        return err;
-    };
-    if (store_stat != null) {
-        var proj_gen = try fetcher.openGeneration(allocator, io);
-        defer proj_gen.deinit();
-        try activation.link(allocator, io, manifest.STORE_DIR, target, manifest.STORE_DIR ++ "/runtime");
+    // Also pin `.quickpack/runtime` if `.quickpack` exists in cwd (RT02: only missing skips pin).
+    var opened_st = try store.Store.open(allocator, ".", .live);
+    defer opened_st.deinit(allocator);
+    switch (opened_st) {
+        .ok => {
+            var proj_gen = try fetcher.openGeneration(allocator, io);
+            defer proj_gen.deinit();
+            try activation.link(allocator, io, manifest.STORE_DIR, target, manifest.STORE_DIR ++ "/runtime");
+        },
+        .missing => {},
+        .wrong_type => |issue| {
+            std.debug.print("qpk runtime use: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            std.debug.print("qpk runtime use: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
     }
     std.debug.print("qpk: active Quicksilver runtime -> {s} ({s})\n", .{ version, target });
 }

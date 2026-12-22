@@ -3,9 +3,9 @@
 //! pinned slots, and slots with unknown or incomplete metadata.
 const std = @import("std");
 const fsopen = @import("fsopen");
+const store_mod = @import("store.zig");
 const Allocator = std.mem.Allocator;
 const history = ".qpk-history";
-const live = ".quickpack";
 
 pub const Report = struct {
     eligible: usize = 0,
@@ -37,6 +37,19 @@ fn kind(a: Allocator, path: []const u8) !?fsopen.Kind {
         else => return err,
     };
     return st.kind;
+}
+
+fn previousAt(a: Allocator, dir_fd: std.posix.fd_t) !?[]const u8 {
+    const id_opt = fsopen.readOptional(a, dir_fd, ".qpk-previous", .{
+        .source = .project,
+        .max_bytes = 128,
+    }) catch |err| switch (err) {
+        fsopen.Error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidHistory,
+    };
+    const id = id_opt orelse return null;
+    if (!validId(id)) return error.InvalidHistory;
+    return id;
 }
 
 fn previous(a: Allocator, store: []const u8) !?[]const u8 {
@@ -96,8 +109,24 @@ pub fn collect(allocator: Allocator, io: std.Io, dry_run: bool) !Report {
     const ty = try kind(a, history) orelse return .{};
     if (ty != .directory) return error.InvalidHistory;
     // No active pointer, no safe basis for deleting history.
-    if (try kind(a, live) != .directory) return error.MissingActiveStore;
-    const head = try previous(a, live) orelse return error.MissingActiveGeneration;
+    var opened_live = try store_mod.Store.open(a, ".", .live);
+    defer opened_live.deinit(a);
+    const live_st = switch (opened_live) {
+        .ok => |*s| s,
+        .missing => |issue| {
+            std.debug.print("qpk gc: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.MissingActiveStore;
+        },
+        .wrong_type => |issue| {
+            std.debug.print("qpk gc: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.PathEscape;
+        },
+        .unreadable => |issue| {
+            std.debug.print("qpk gc: store path {s} ({s})\n", .{ issue.reason, issue.path });
+            return error.IoFailed;
+        },
+    };
+    const head = try previousAt(a, live_st.fd) orelse return error.MissingActiveGeneration;
     var slots: Slots = .empty;
     var dir = try fsopen.openDir(a, fsopen.CWD, history, .{ .source = .project, .max_bytes = 0 });
     defer dir.close();
