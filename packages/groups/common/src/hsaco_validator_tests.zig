@@ -942,4 +942,38 @@ test "hsaco_validator: exact-error coverage for missing symbols, consistent RWX 
             hsaco.validateHsacoJson(a, bad_shift_json, FIXTURE_CONTRACT, true, null, &.{}),
         );
     }
+
+    // Follow-up from #1107 L1: omitting required `.args` key from a kernel metadata record
+    // must fail closed with `MetadataMismatch` (both standalone C++ ET_REL and combined ET_DYN).
+    {
+        const stripFirstArgsBlock = struct {
+            fn run(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
+                const start_needle = "  - .args:\\n";
+                const end_needle = "\\n    .group_segment_fixed_size:";
+                const s_idx = std.mem.indexOf(u8, raw, start_needle) orelse return error.NeedleNotFound;
+                const e_rel = std.mem.indexOf(u8, raw[s_idx..], end_needle) orelse return error.NeedleNotFound;
+                const e_idx = s_idx + e_rel + "\\n    ".len;
+                const repl = "  - ";
+                var out = try alloc.alloc(u8, raw.len - (e_idx - s_idx) + repl.len);
+                @memcpy(out[0..s_idx], raw[0..s_idx]);
+                @memcpy(out[s_idx .. s_idx + repl.len], repl);
+                @memcpy(out[s_idx + repl.len ..], raw[e_idx..]);
+                return out;
+            }
+        }.run;
+
+        const no_args_rel = try stripFirstArgsBlock(a, FIXTURE_SMOKE_ET_REL_JSON);
+        defer a.free(no_args_rel);
+        try std.testing.expectError(
+            HsacoError.MetadataMismatch,
+            hsaco.validateCppRelocatableObjectJson(a, no_args_rel, "gfx1151", &SMOKE_ENTRIES),
+        );
+
+        const no_args_comb = try stripFirstArgsBlock(a, FIXTURE_COMBINED_HSACO_JSON);
+        defer a.free(no_args_comb);
+        try std.testing.expectError(
+            HsacoError.MetadataMismatch,
+            hsaco.validateHsacoJson(a, no_args_comb, FIXTURE_CONTRACT, true, FIXTURE_SMOKE_ET_REL_JSON, &SMOKE_ENTRIES),
+        );
+    }
 }
