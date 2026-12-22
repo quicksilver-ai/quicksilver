@@ -2671,7 +2671,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     const sw_sh = [_]c_int{8192}; // 32 KiB f32
     var w_busy = m.mlx_array_new();
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_zeros(&w_busy, &sw_sh, 1, .float32, gs));
-    const busy_ptr = m.arrayTensorForTest(w_busy).?.mtl_buf.?;
+    const busy_ptr = m.arrayTensorForTest(w_busy).?.mtlBuf().?;
     // Free while GPU zero-fill is still open/in-flight (no synchronize yet).
     _ = m.mlx_array_free(w_busy);
     const host_fill = try std.testing.allocator.alloc(f32, 8192);
@@ -2680,7 +2680,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     // 32 KiB < 64 KiB routes through allocHostBox -> acquireIdle -> tryAcquireWideLocked(.idle).
     const w_host = m.mlx_array_new_data(host_fill.ptr, &sw_sh, 1, .float32);
     defer _ = m.mlx_array_free(w_host);
-    try std.testing.expect(busy_ptr != m.arrayTensorForTest(w_host).?.mtl_buf.?);
+    try std.testing.expect(busy_ptr != m.arrayTensorForTest(w_host).?.mtlBuf().?);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
     const wh_ptr = m.mlx_array_data_float32(w_host).?;
     try std.testing.expectApproxEqAbs(@as(f32, 42.0), wh_ptr[0], 1e-5);
@@ -2701,11 +2701,11 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     const sp4 = [_]c_int{4};
     const str1 = [_]c_int{1};
 
-    const orig_ptr = m.arrayTensorForTest(dst).?.mtl_buf.?;
+    const orig_ptr = m.arrayTensorForTest(dst).?.mtlBuf().?;
     var donated = m.mlx_array_new();
     defer _ = m.mlx_array_free(donated);
     try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&donated, dst, patch, &st0, 1, &sp4, 1, &str1, 1, gs));
-    try std.testing.expectEqual(orig_ptr, m.arrayTensorForTest(donated).?.mtl_buf.?);
+    try std.testing.expectEqual(orig_ptr, m.arrayTensorForTest(donated).?.mtlBuf().?);
 
     const patch2_vals = [_]f32{ 7.0, 7.0, 7.0, 7.0 };
     const patch2 = m.mlx_array_new_data(&patch2_vals, &patch_sh, 1, .float32);
@@ -2713,7 +2713,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     var cow_out = m.mlx_array_new();
     defer _ = m.mlx_array_free(cow_out);
     try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&cow_out, dst, patch2, &st0, 1, &sp4, 1, &str1, 1, gs));
-    try std.testing.expect(orig_ptr != m.arrayTensorForTest(cow_out).?.mtl_buf.?);
+    try std.testing.expect(orig_ptr != m.arrayTensorForTest(cow_out).?.mtlBuf().?);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
     try std.testing.expectApproxEqAbs(@as(f32, 9.0), m.mlx_array_data_float32(donated).?[0], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 7.0), m.mlx_array_data_float32(cow_out).?[0], 1e-5);
@@ -2727,13 +2727,13 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     for (&alias_vals, 0..) |*v, i| v.* = @floatFromInt(i);
     const alias_src = m.mlx_array_new_data(&alias_vals, &sh, 1, .float32);
     defer _ = m.mlx_array_free(alias_src);
-    const alias_orig_ptr = m.arrayTensorForTest(alias_src).?.mtl_buf.?;
+    const alias_orig_ptr = m.arrayTensorForTest(alias_src).?.mtlBuf().?;
     {
         var probe_donated = m.mlx_array_new();
         defer _ = m.mlx_array_free(probe_donated);
         try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&probe_donated, alias_src, patch, &st0, 1, &sp4, 1, &str1, 1, gs));
         // Proves `alias_src` is `.pooled_buf` and passes every donate gate when not aliased.
-        try std.testing.expectEqual(alias_orig_ptr, m.arrayTensorForTest(probe_donated).?.mtl_buf.?);
+        try std.testing.expectEqual(alias_orig_ptr, m.arrayTensorForTest(probe_donated).?.mtlBuf().?);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_synchronize(gs));
     }
     const st_all = [_]c_int{0};
@@ -2741,7 +2741,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     var self_alias_out = m.mlx_array_new();
     defer _ = m.mlx_array_free(self_alias_out);
     try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&self_alias_out, alias_src, alias_src, &st_all, 1, &sp_all, 1, &str1, 1, gs));
-    try std.testing.expect(alias_orig_ptr != m.arrayTensorForTest(self_alias_out).?.mtl_buf.?);
+    try std.testing.expect(alias_orig_ptr != m.arrayTensorForTest(self_alias_out).?.mtlBuf().?);
     var ref_self_alias = m.mlx_array_new();
     defer _ = m.mlx_array_free(ref_self_alias);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&ref_self_alias, alias_src, alias_src, &st_all, 1, &sp_all, 1, &str1, 1, gs));
@@ -2755,7 +2755,7 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
     var view_alias_out = m.mlx_array_new();
     defer _ = m.mlx_array_free(view_alias_out);
     try std.testing.expectEqual(@as(c_int, 0), m.qsSliceUpdateDonate(&view_alias_out, alias_src, alias_view, &st4, 1, &sp12, 1, &str1, 1, gs));
-    try std.testing.expect(alias_orig_ptr != m.arrayTensorForTest(view_alias_out).?.mtl_buf.?);
+    try std.testing.expect(alias_orig_ptr != m.arrayTensorForTest(view_alias_out).?.mtlBuf().?);
     var ref_view_alias = m.mlx_array_new();
     defer _ = m.mlx_array_free(ref_view_alias);
     try std.testing.expectEqual(@as(c_int, 0), m.mlx_slice_update(&ref_view_alias, alias_src, alias_view, &st4, 1, &sp12, 1, &str1, 1, gs));
@@ -2858,9 +2858,9 @@ test "gpu: qsWideReserve, qsSliceUpdateDonate, and qsArrayFromHostMmap axis-0 st
             defer m.endSession(prev);
             const w_in_sess = m.mlx_array_new_data(w0_host.ptr, &wsh, 2, .uint8);
             defer _ = m.mlx_array_free(w_in_sess);
-            try std.testing.expectEqual(arena.buf.raw, m.arrayTensorForTest(w_in_sess).?.mtl_buf.?);
+            try std.testing.expectEqual(arena.buf.raw, m.arrayTensorForTest(w_in_sess).?.mtlBuf().?);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_concatenate_axis(&wcat_sess, wvec, 0, gs));
-            try std.testing.expectEqual(arena.buf.raw, m.arrayTensorForTest(wcat_sess).?.mtl_buf.?);
+            try std.testing.expectEqual(arena.buf.raw, m.arrayTensorForTest(wcat_sess).?.mtlBuf().?);
         }
         rec_enc.end();
     }

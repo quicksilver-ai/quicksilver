@@ -5070,14 +5070,8 @@ test "#1130: setBufferHeld and setTensorAccess keep bound_inline_mask and custom
     try std.testing.expectError(qs.Error.UnsupportedOperation, enc.launchThreadgroups(tt, .{ 1, 1, 1 }, .{ 1, 1, 1 }));
 
     // 2. setTensor (setTensorAccess .mtl_buf path) failing with Error.Busy must NOT clear slot 1's inline bit.
-    const tensor_h: qs.Tensor = .{
-        .mtl_buf = @ptrCast(&buf_raw),
-        .owner = &h,
-        .dtype = .float32,
-        .ndim = 1,
-        .shape = .{ 4, 1, 1, 1, 1, 1, 1, 1 },
-        .strides = .{ 1, 1, 1, 1, 1, 1, 1, 1 },
-    };
+    var tensor_h = try qs.Tensor.initContiguous(@ptrCast(&buf_raw), 0, null, &.{4}, .float32);
+    tensor_h.owner = &h;
     try std.testing.expectError(qs.Error.Busy, enc.setTensor(tensor_h, 1));
     try std.testing.expectEqual(@as(u32, 0b11), enc.bound_inline_mask);
     try std.testing.expectEqual(@as(usize, 0), Counter.set_buf_calls);

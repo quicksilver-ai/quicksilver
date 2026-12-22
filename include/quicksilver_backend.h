@@ -330,6 +330,9 @@ typedef struct QsBackendVTable {
     // Optional (mandatory for QS_BACKEND_METAL, NULL if unused); returns QsBackendReplayRc.
     int (*enc_set_buffers)(void* enc, void* const* bufs, const size_t* offsets, uint32_t start_slot, uint32_t count);
     // Optional (mandatory for QS_BACKEND_METAL, NULL if unused); returns QsBackendReplayRc.
+    // Checked-overflow contract (`#1155`): for every `.patch_tensor` bind, implementations MUST
+    // add `patches[b->patch_id].byte_offset + b->offset_or_len` with overflow checking and return
+    // `QS_BACKEND_REPLAY_BAD_SHAPE` (`-4`) on `size_t` overflow.
     int (*enc_replay_batch)(
         void* enc,
         const QsBackendReplayCmd* cmds,

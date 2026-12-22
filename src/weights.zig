@@ -480,26 +480,18 @@ pub const SafetensorsFile = struct {
             const slice_lo = @max(data_start_addr, win_lo);
             const slice_hi = @min(data_end_addr, win_hi);
             const res = try ctx.wraps.wrapWithBacking(ctx.dev, @ptrFromInt(slice_lo), slice_hi - slice_lo, self.backing, false);
-            var t = try Tensor.initContiguous(
-                res.view.mtl_buf,
-                res.view.byte_offset + (t_start_addr - slice_lo),
-                @ptrCast(@constCast(raw_bytes.ptr)),
-                m.shape[0..m.ndim],
-                dt,
-            );
-            t.owner = res.view.owner;
-            return t;
+            const off = res.view.byte_offset + (t_start_addr - slice_lo);
+            const page_base: [*]u8 = @ptrFromInt(@intFromPtr(raw_bytes.ptr) - off);
+            const t = try Tensor.initContiguous(null, 0, null, m.shape[0..m.ndim], dt);
+            return t.rebindBuffer(res.view.mtl_buf, page_base, off, res.view.owner);
         }
 
         // Tensor straddles a page-window boundary: wrap it alone with retained `MappedBacking`.
-        var t = try Tensor.initContiguous(null, 0, null, m.shape[0..m.ndim], dt);
+        const t = try Tensor.initContiguous(null, 0, null, m.shape[0..m.ndim], dt);
         const nb = t.nbytes();
         const res = try ctx.wraps.wrapWithBacking(ctx.dev, @ptrCast(raw_bytes.ptr), nb, self.backing, false);
-        t.mtl_buf = res.view.mtl_buf;
-        t.byte_offset = res.view.byte_offset;
-        t.host_ptr = @ptrCast(@constCast(raw_bytes.ptr));
-        t.owner = res.view.owner;
-        return t;
+        const page_base: [*]u8 = @ptrFromInt(@intFromPtr(raw_bytes.ptr) - res.view.byte_offset);
+        return t.rebindBuffer(res.view.mtl_buf, page_base, res.view.byte_offset, res.view.owner);
     }
 
     /// Alias for `wrapTensor` (preserved for existing callers).
@@ -1214,22 +1206,19 @@ pub const AlignedWeightArena = struct {
         }
 
         const slab = &self.slabs.items[target_slab_idx.?];
-        if (dev.info.has_unified_memory) {
+        const host_base: ?[*]u8 = if (dev.info.has_unified_memory) blk: {
             const dst_ptr = slab.buf.ptr.? + target_off;
             @memcpy(dst_ptr[0..src.len], src);
-            out.host_ptr = @ptrCast(dst_ptr);
-        } else {
+            break :blk slab.buf.ptr;
+        } else blk: {
             try slab.buf.copyFromHost(self.ctx.queue, target_off, src);
-            out.host_ptr = null;
-        }
+            break :blk null;
+        };
         slab.used = target_off + src.len;
         self.total_copied_bytes += src.len;
         self.copied_tensor_count += 1;
 
-        out.mtl_buf = slab.buf.raw;
-        out.byte_offset = target_off;
-        out.owner = slab.buf.ownerHold();
-        return out;
+        return out.rebindBuffer(slab.buf.raw, host_base, target_off, slab.buf.ownerHold());
     }
 
     /// Drops every slab's arena reference (#395 W08). Each slab's `GpuHold.drop`
@@ -1480,14 +1469,14 @@ test "weights: ShardedSafetensors wrapTensor & wireAll with mock HAL and chunkin
     const t1 = try sharded.wrapTensor("w1");
     const t2 = try sharded.wrapTensor("w2");
     try std.testing.expectEqual(@as(usize, 2), st.wrap_calls);
-    try std.testing.expectEqual(t0.mtl_buf, t1.mtl_buf);
-    try std.testing.expect(t0.mtl_buf != t2.mtl_buf);
-    try std.testing.expectEqual(t0.byte_offset + 8, t1.byte_offset);
-    try std.testing.expectEqual(@intFromPtr(sharded.getBytes("w1").?.ptr), @intFromPtr(t1.host_ptr.?));
+    try std.testing.expectEqual(t0.mtlBuf(), t1.mtlBuf());
+    try std.testing.expect(t0.mtlBuf() != t2.mtlBuf());
+    try std.testing.expectEqual(t0.byteOffset() + 8, t1.byteOffset());
+    try std.testing.expectEqual(@intFromPtr(sharded.getBytes("w1").?.ptr), @intFromPtr(t1.hostPtr().?));
 
     // Empty 0-element tensor must return null mtl_buf without calling bufferWrapHostNoCopy.
     const tz = try sharded.wrapTensor("z");
-    try std.testing.expectEqual(@as(?*anyopaque, null), tz.mtl_buf);
+    try std.testing.expectEqual(@as(?*anyopaque, null), tz.mtlBuf());
     try std.testing.expectEqual(@as(usize, 0), tz.elemCount());
     try std.testing.expectEqual(@as(usize, 2), st.wrap_calls);
 
@@ -1730,16 +1719,16 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
 
         const p1 = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
         const t1 = try arena.copyAligned(&p1, &.{4}, .bfloat16);
-        try std.testing.expectEqual(@as(usize, 0), t1.byte_offset);
+        try std.testing.expectEqual(@as(usize, 0), t1.byteOffset());
         try std.testing.expectEqual(@as(usize, 1), Mock.res_adds);
         try std.testing.expectEqual(@as(usize, 1), Mock.res_commits);
 
         const p2 = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
         const t2 = try arena.copyAligned(&p2, &.{1}, .float32);
-        try std.testing.expectEqual(@as(usize, 128), t2.byte_offset);
-        try std.testing.expectEqual(t1.mtl_buf, t2.mtl_buf);
+        try std.testing.expectEqual(@as(usize, 128), t2.byteOffset());
+        try std.testing.expectEqual(t1.mtlBuf(), t2.mtlBuf());
         try std.testing.expectEqual(@as(usize, 1), Mock.res_commits);
-        try std.testing.expectEqualSlices(u8, &p2, @as([*]const u8, @ptrCast(t2.host_ptr.?))[0..p2.len]);
+        try std.testing.expectEqualSlices(u8, &p2, @as([*]const u8, @ptrCast(t2.hostPtr().?))[0..p2.len]);
 
         // Mismatched shape/src.len must fail cleanly without mutating arena counters.
         try std.testing.expectError(Error.InvalidShape, arena.copyAligned(&p2, &.{2}, .float32));
@@ -1750,14 +1739,14 @@ test "weights: AlignedWeightArena alignment predicate and mock slab rollover" {
         defer alloc.free(p3);
         for (p3, 0..) |*b, idx| b.* = @truncate(idx);
         const t3 = try arena.copyAligned(p3, &.{16384}, .int8);
-        try std.testing.expectEqual(@as(usize, 0), t3.byte_offset);
-        try std.testing.expect(t3.mtl_buf != t1.mtl_buf);
+        try std.testing.expectEqual(@as(usize, 0), t3.byteOffset());
+        try std.testing.expect(t3.mtlBuf() != t1.mtlBuf());
         try std.testing.expectEqual(@as(usize, 2), arena.slabs.items.len);
         try std.testing.expectEqual(@as(usize, 2), Mock.res_adds);
         try std.testing.expectEqual(@as(usize, 2), Mock.res_commits);
         try std.testing.expectEqual(@as(usize, 3), arena.copied_tensor_count);
         try std.testing.expectEqual(@as(usize, p1.len + p2.len + p3.len), arena.total_copied_bytes);
-        try std.testing.expectEqualSlices(u8, p3, @as([*]const u8, @ptrCast(t3.host_ptr.?))[0..p3.len]);
+        try std.testing.expectEqualSlices(u8, p3, @as([*]const u8, @ptrCast(t3.hostPtr().?))[0..p3.len]);
     }
     try std.testing.expectEqual(@as(usize, 2), Mock.res_evicts);
 }

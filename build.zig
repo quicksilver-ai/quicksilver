@@ -3281,6 +3281,31 @@ pub fn build(b: *std.Build) void {
     rdna_hsa_parity_test_step.dependOn(&run_rdna_hsa_parity_tests.step);
     test_step.dependOn(rdna_hsa_parity_test_step);
 
+    // Standalone direct-ROCr HSA unary transcendental sweep tool for RDNA (#207, #310).
+    const rdna_sweep_mod = b.createModule(.{
+        .root_source_file = b.path("packages/groups/rdna_transcendental_sweep_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_common", .module = kg_common_mod },
+        },
+    });
+    const rdna_sweep_exe = b.addExecutable(.{
+        .name = "qs-rdna-transcendental-sweep",
+        .root_module = rdna_sweep_mod,
+    });
+    const install_rdna_sweep = b.addInstallArtifact(rdna_sweep_exe, .{});
+    b.step("qs-rdna-transcendental-sweep", "Build standalone direct-ROCr HSA unary transcendental sweep tool").dependOn(&install_rdna_sweep.step);
+
+    const rdna_sweep_tests = addQsTest(b, "rdna-transcendental-sweep-test", rdna_sweep_mod, filters);
+    const run_rdna_sweep_tests = b.addRunArtifact(rdna_sweep_tests);
+    const rdna_sweep_test_step = b.step("rdna-transcendental-sweep-test", "Run headless mock-HSA unary transcendental sweep unit tests");
+    rdna_sweep_test_step.dependOn(&run_rdna_sweep_tests.step);
+    test_step.dependOn(rdna_sweep_test_step);
+
     // Host AOT Metal precompiler CLI (`zig-out/bin/qs-aot`), also exercised by scripts/test-vl-d-c-gates.sh.
     const qs_aot_exe_shared = core.qs_aot_exe.?;
     const qs_aot_install = b.addInstallArtifact(qs_aot_exe_shared, .{});

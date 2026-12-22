@@ -910,11 +910,49 @@ pub fn fingerprintLicenseText(text: []const u8) ?[]const u8 {
 
 // ── Single-Pass Streaming SPDX Search (ASCII + UTF-16LE + UTF-16BE) ──────────
 
+/// Returns true iff `tail` is strictly the closing tail of an enclosing string literal:
+/// optional line/tab/null escapes (`\n`, `\r`, `\t`, `\0`), followed by a closing quote
+/// (`"`, `'`, or `` ` ``), followed only by closing delimiters (`)`, `]`, `}`, `;`, `,`,
+/// or horizontal whitespace). Any other trailing content returns false so malformed or
+/// multi-license headers remain intact and fail closed.
+fn isStringLiteralTail(tail: []const u8) bool {
+    var i: usize = 0;
+    while (i + 1 < tail.len and tail[i] == '\\') {
+        const esc = tail[i + 1];
+        if (esc == 'n' or esc == 'r' or esc == 't' or esc == '0') {
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    if (i >= tail.len) return false;
+    const q = tail[i];
+    if (q != '"' and q != '\'' and q != '`') return false;
+    i += 1;
+    while (i < tail.len) : (i += 1) {
+        switch (tail[i]) {
+            ')', ']', '}', ';', ',', ' ', '\t', '\r' => {},
+            else => return false,
+        }
+    }
+    return true;
+}
+
 fn cleanSpdxRest(raw: []const u8) []const u8 {
     var rest = std.mem.trim(u8, raw, " \t\r");
     if (std.mem.indexOf(u8, rest, "*/")) |end| rest = rest[0..end];
     if (std.mem.indexOf(u8, rest, "-->")) |end| rest = rest[0..end];
-    rest = std.mem.trim(u8, rest, " \t\r\"';,");
+    rest = std.mem.trimStart(u8, rest, " \t\r\"'`");
+    // Terminate only when the remainder is a closing string-literal tail (e.g.
+    // `writeAll("// SPDX-License-Identifier: Apache-2.0\n");`), preserving any
+    // non-tail content (e.g. `MIT "AND GPL-3.0-only"`, `MIT\GPL-3.0-only`) intact
+    // so malformed or multi-license headers continue to fail closed.
+    if (std.mem.indexOfAny(u8, rest, "\\\"'`")) |end| {
+        if (isStringLiteralTail(rest[end..])) {
+            rest = rest[0..end];
+        }
+    }
+    rest = std.mem.trim(u8, rest, " \t\r\"';,`");
     return rest;
 }
 
@@ -2814,4 +2852,133 @@ test "error-path: checkPackageTree, declaredLicenseAt" {
         }
     }.runDecl, .{root});
     try std.testing.expect(runs_decl >= 2);
+}
+
+test "cleanSpdxRest terminates string-literal SPDX headers while failing closed on unknown/nc/multi-license lines" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Real codegen and test string-literal patterns from packages/groups/{fusion,nax_bf16,nax_int8}
+    try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\\n\");"));
+    try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\\n\"));"));
+    try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" Apache-2.0\");"));
+    try std.testing.expectEqualStrings("MIT", cleanSpdxRest(" 'MIT');"));
+    try std.testing.expectEqualStrings("(MIT OR Apache-2.0)", cleanSpdxRest(" (MIT OR Apache-2.0)\\n\");"));
+    try std.testing.expectEqualStrings("Apache-2.0 WITH LLVM-exception", cleanSpdxRest(" Apache-2.0 WITH LLVM-exception */"));
+    try std.testing.expectEqualStrings("BSD-3-Clause", cleanSpdxRest(" BSD-3-Clause -->"));
+    try std.testing.expectEqualStrings("Apache-2.0", cleanSpdxRest(" \"Apache-2.0\""));
+    try std.testing.expectEqualStrings("", cleanSpdxRest(" \"\""));
+
+    // 2. Unknown, non-commercial, and strong-copyleft IDs stay blocked (including before quote/backslash)
+    try std.testing.expectEqual(LicenseCategory.unknown_or_missing, classifySpdx(cleanSpdxRest(" FooBar-1.0\\n\");")));
+    try std.testing.expectEqual(LicenseCategory.unknown_or_missing, classifySpdx(cleanSpdxRest(" FooBar-1.0\"")));
+    try std.testing.expectEqual(LicenseCategory.unknown_or_missing, classifySpdx(cleanSpdxRest(" MIT_Evil\\n\");")));
+    try std.testing.expectEqual(LicenseCategory.proprietary_or_nc, classifySpdx(cleanSpdxRest(" CC-BY-NC-4.0\\n\");")));
+    try std.testing.expectEqual(LicenseCategory.proprietary_or_nc, classifySpdx(cleanSpdxRest(" CC-BY-NC-4.0\"")));
+    try std.testing.expectEqual(LicenseCategory.strong_copyleft, classifySpdx(cleanSpdxRest(" GPL-3.0-only\\n\");")));
+    try std.testing.expectEqual(LicenseCategory.strong_copyleft, classifySpdx(cleanSpdxRest(" Apache-2.0 AND GPL-3.0-only\\n\");")));
+
+    // 3. Multi-license non-SPDX separators and malformed quote/backslash headers must NOT
+    // truncate trailing copyleft terms (fail closed as unknown_or_missing).
+    try std.testing.expectEqual(LicenseCategory.unknown_or_missing, classifySpdx(cleanSpdxRest(" MIT; GPL-3.0-only")));
+    try std.testing.expectEqual(LicenseCategory.unknown_or_missing, classifySpdx(cleanSpdxRest(" MIT, GPL-3.0-only")));
+    try std.testing.expectEqual(LicenseCategory.unknown_or_missing, classifySpdx(cleanSpdxRest(" MIT & GPL-3.0-only")));
+    try std.testing.expectEqual(LicenseCategory.unknown_or_missing, classifySpdx(cleanSpdxRest(" MIT \"AND GPL-3.0-only\"")));
+    try std.testing.expectEqual(LicenseCategory.unknown_or_missing, classifySpdx(cleanSpdxRest(" MIT\\GPL-3.0-only")));
+    try std.testing.expectEqual(LicenseCategory.unknown_or_missing, classifySpdx(cleanSpdxRest(" MIT 'OR' GPL-3.0-only")));
+    try std.testing.expectEqual(LicenseCategory.unknown_or_missing, classifySpdx(cleanSpdxRest(" Apache-2.0` GPL-3.0-only")));
+    try std.testing.expectEqual(LicenseCategory.unknown_or_missing, classifySpdx(cleanSpdxRest(" MIT\" GPL-3.0-only")));
+    try std.testing.expectEqual(LicenseCategory.strong_copyleft, classifySpdx(cleanSpdxRest(" \"MIT\" AND GPL-3.0-only")));
+
+    // 4. End-to-end checkPackageTree over the three real patterns + blocked controls
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "src");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "quickpack.yaml",
+            .data = "package:\n  name: spdx_ok\n  version: 0.1.0\n  license: Apache-2.0\n",
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "src/codegen.zig",
+            .data =
+            \\// SPDX-License-Identifier: Apache-2.0
+            \\pub fn emit(w: anytype) !void {
+            \\    try w.writeAll("// SPDX-License-Identifier: Apache-2.0\n");
+            \\}
+            \\
+            ,
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "src/nax_bf16_root.zig",
+            .data =
+            \\// SPDX-License-Identifier: Apache-2.0
+            \\test "header" {
+            \\    const src = "// SPDX-License-Identifier: Apache-2.0\n";
+            \\    try std.testing.expect(std.mem.startsWith(u8, src, "// SPDX-License-Identifier: Apache-2.0\n"));
+            \\}
+            \\
+            ,
+        });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "src/nax_int8_root.zig",
+            .data =
+            \\// SPDX-License-Identifier: Apache-2.0
+            \\test "header" {
+            \\    const src = "// SPDX-License-Identifier: Apache-2.0\n";
+            \\    try std.testing.expect(std.mem.startsWith(u8, src, "// SPDX-License-Identifier: Apache-2.0\n"));
+            \\}
+            \\
+            ,
+        });
+
+        const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        defer gpa.free(root);
+        var dir_h = try store.Dir.openPath(gpa, root);
+        defer dir_h.close();
+        var rep = try checkPackageTree(gpa, &dir_h, null, .{
+            .package_name = "spdx_ok",
+            .is_dependency = false,
+        });
+        defer rep.deinit();
+        try std.testing.expect(!rep.blocked);
+    }
+
+    // Blocked controls: unknown ID or non-commercial ID followed by quote or backslash still blocks
+    const blocked_cases = [_][]const u8{
+        "pub const a = \"// SPDX-License-Identifier: FooBar-1.0\\n\";\n",
+        "pub const b = \"// SPDX-License-Identifier: FooBar-1.0\";\n",
+        "pub const c = \"// SPDX-License-Identifier: CC-BY-NC-4.0\\n\";\n",
+        "pub const d = \"// SPDX-License-Identifier: CC-BY-NC-4.0\";\n",
+        "pub const e = \"// SPDX-License-Identifier: MIT_Evil\\n\";\n",
+        "// SPDX-License-Identifier: MIT; GPL-3.0-only\n",
+        "// SPDX-License-Identifier: MIT, GPL-3.0-only\n",
+        "// SPDX-License-Identifier: MIT \"AND GPL-3.0-only\"\n",
+        "// SPDX-License-Identifier: MIT\\GPL-3.0-only\n",
+        "// SPDX-License-Identifier: MIT 'OR' GPL-3.0-only\n",
+        "// SPDX-License-Identifier: Apache-2.0` GPL-3.0-only\n",
+        "// SPDX-License-Identifier: MIT\" GPL-3.0-only\n",
+        "// SPDX-License-Identifier: \"\"\n",
+    };
+    for (blocked_cases) |src| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "src");
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "quickpack.yaml",
+            .data = "package:\n  name: spdx_bad\n  version: 0.1.0\n  license: Apache-2.0\n",
+        });
+        try tmp.dir.writeFile(io, .{ .sub_path = "src/bad.zig", .data = src });
+
+        const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        defer gpa.free(root);
+        var dir_h = try store.Dir.openPath(gpa, root);
+        defer dir_h.close();
+        var rep = try checkPackageTree(gpa, &dir_h, null, .{
+            .package_name = "spdx_bad",
+            .is_dependency = false,
+        });
+        defer rep.deinit();
+        try std.testing.expect(rep.blocked);
+    }
 }

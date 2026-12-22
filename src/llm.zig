@@ -618,7 +618,7 @@ pub const Step = struct {
         try self.check(.recurrent, q);
         try same(q, k);
         for ([_]Tensor{ v, decay, beta, state }) |t| try dense(t);
-        if (state.mtl_buf == null) return error.InvalidShape;
+        if (state.mtlBuf() == null) return error.InvalidShape;
         for ([_]Tensor{ q, k, v, decay, beta }) |t| if (overlap(t, state)) return error.InvalidShape;
         const out = try self.scratch.allocTensor(v.shapeSlice(), v.dtype);
         errdefer self.abortRecording();
@@ -638,8 +638,8 @@ pub const Attention = struct {
 pub const Routes = struct { ids: Tensor, weights: Tensor };
 
 fn overlap(a: Tensor, b: Tensor) bool {
-    if (a.mtl_buf == null or a.mtl_buf != b.mtl_buf) return false;
-    return a.byte_offset < b.byte_offset +| b.nbytes() and b.byte_offset < a.byte_offset +| a.nbytes();
+    if (a.mtlBuf() == null or a.mtlBuf() != b.mtlBuf()) return false;
+    return a.byteOffset() < b.byteOffset() +| b.nbytes() and b.byteOffset() < a.byteOffset() +| a.nbytes();
 }
 
 /// Caller-owned contiguous [batch, kv_heads, capacity, head_dim] buffers.
@@ -651,6 +651,6 @@ pub const KV = struct {
         try same(self.key, self.value);
         if (self.key.dtype != .bfloat16) return error.InvalidDType;
         if (self.key.ndim != 4 or self.len > self.key.shape[2]) return error.InvalidShape;
-        if (self.key.mtl_buf == null or self.value.mtl_buf == null or overlap(self.key, self.value)) return error.InvalidShape;
+        if (self.key.mtlBuf() == null or self.value.mtlBuf() == null or overlap(self.key, self.value)) return error.InvalidShape;
     }
 };
