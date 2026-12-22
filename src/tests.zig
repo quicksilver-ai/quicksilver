@@ -148,12 +148,13 @@ test "types: Arena.init and allocBytes refuse align-up overflow without panickin
     const dev: qs.Device = .{ .vt = &vt, .raw = @ptrFromInt(0x1000), .info = .{}, .env = try qs.config.snapshot(), .facts = facts };
 
     const max = std.math.maxInt(usize);
-    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max));
-    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.init(dev, max - 16382));
+    const fb_hc = qs.lifecycle.hold.fallbackContext();
+    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.initWithHoldContext(dev, max, fb_hc));
+    try std.testing.expectError(qs.Error.InvalidShape, qs.Arena.initWithHoldContext(dev, max - 16382, fb_hc));
     try std.testing.expectEqual(@as(usize, 0), Mock.alloc_calls);
 
     // Largest capacity that does not overflow is aligned and passed through.
-    var ok = try qs.Arena.init(dev, max - 16383);
+    var ok = try qs.Arena.initWithHoldContext(dev, max - 16383, fb_hc);
     defer ok.deinit();
     try std.testing.expectEqual(max - 16383, Mock.last_len);
 
@@ -1960,7 +1961,7 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
 
     const backing = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), qs.types.APPLE_PAGE_SIZE);
     defer std.testing.allocator.free(backing);
-    const wrapped = try ctx.wraps.wrapExternalResident(dev, backing.ptr, backing.len, false);
+    const wrapped = try ctx.wraps.wrapAndWire(dev, backing.ptr, backing.len, null);
     try std.testing.expect(wrapped.wired);
     ctx.invalidateExternalRange(backing.ptr, backing.len);
     try std.testing.expectEqual(wrapped.view.mtl_buf, Rec.last_res_rem_buf.?);
@@ -2326,13 +2327,17 @@ test "PG-V2b (#531): ConstRing routes residency add/remove/commit through ctx.qu
             .info = .{ .backend = .cuda, .has_unified_memory = true },
             .env = try qs.config.snapshot(),
         };
+        var led_nores = qs.MemoryLedger.init(128 * 1024 * 1024);
+        defer led_nores.deinit();
         const queue: qs.Stream = .{ .vt = &Rec.cuda_res_vt, .raw = STREAM_RAW };
+        const hc_nores = try qs.HoldContext.createForQueue(STREAM_RAW, null, null, null, &led_nores);
         var ctx: qs.Context = .{
             .allocator = std.testing.allocator,
             .dev = dev,
             .queue = queue,
             .pipelines = qs.PipelineCache.init(std.testing.allocator),
-            .wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &Rec.cuda_res_vt),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &Rec.cuda_res_vt, hc_nores),
+            .hold_ctx = hc_nores,
         };
         defer ctx.deinit();
         try std.testing.expect(qs.mlx.slice_a_test.exerciseConstRingForTest(&ctx));
@@ -3220,7 +3225,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
@@ -3317,7 +3322,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     {
         var rec: Recorder = .{ .alloc = alloc };
         defer rec.buf.deinit(alloc);
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         const sink: qs.ext.DoubleBufferedScheduler.TraceSink = .{ .ctx = @ptrCast(&rec), .recordFn = Recorder.record };
         sched.trace_sink = &sink;
@@ -3361,7 +3366,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
 
     // 3. u64 timeline overflow MUST reject acquisition without wrapping.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         sched.committed_timeline = std.math.maxInt(u64);
         try std.testing.expectError(qs.Error.UnsupportedOperation, sched.beginRound());
@@ -3370,7 +3375,7 @@ test "ext.scheduler: single-recording, abort, overlap, poison/reset, overflow, a
     // 4. K20 (#409): submitAsync MUST refuse a command buffer holding the other slot's scratch arena
     //    or a forged ticket.arena pointer without mutating scheduler state; the ticket's own arena succeeds.
     {
-        var sched = try qs.ext.DoubleBufferedScheduler.init(dev, 16384);
+        var sched = try qs.ext.DoubleBufferedScheduler.initWithHoldContext(dev, 16384, qs.lifecycle.hold.fallbackContext());
         defer sched.deinit();
         const mock_stream: qs.Stream = .{ .vt = &Mock.vtable, .raw = @ptrFromInt(0x3000) };
 
@@ -11024,7 +11029,7 @@ test "buffer: #1022 WrapCache enclosing-span reuse and reverse-order convergence
     };
 
     FakeWrap.reset();
-    var wraps = qs.WrapCache.initWithVTable(std.testing.allocator, &FakeWrap.vt);
+    var wraps = qs.WrapCache.initWithVTableAndHoldContext(std.testing.allocator, &FakeWrap.vt, qs.lifecycle.hold.fallbackContext());
     defer wraps.deinit();
     var prof_1022: qs.quickdevice.DeviceProfile = .{};
     defer prof_1022.deinit(std.testing.allocator);
