@@ -952,6 +952,12 @@ test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig own
     try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_REFUSED_MEMORY), @as(c_int, c_qb.QB_ERR_REFUSED_MEMORY));
     try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_STALE_HANDLE), @as(c_int, c_qb.QB_ERR_STALE_HANDLE));
     try std.testing.expectEqual(@as(c_int, qb.c_abi.QB_ERR_DUPLICATE_ID), @as(c_int, c_qb.QB_ERR_DUPLICATE_ID));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.SUBMIT_FLAG_EXCLUSIVE), @as(u64, c_qb.QB_SUBMIT_FLAG_EXCLUSIVE));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.SUBMIT_FLAG_SKIP_PREFIX_CACHE), @as(u64, c_qb.QB_SUBMIT_FLAG_SKIP_PREFIX_CACHE));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.SUBMIT_FLAG_SPECULATIVE), @as(u64, c_qb.QB_SUBMIT_FLAG_SPECULATIVE));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.STEP_ITEM_FLAG_PREFIX_RESTORED), @as(u64, c_qb.QB_STEP_FLAG_PREFIX_RESTORED));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.STEP_ITEM_FLAG_LAST_PREFILL_CHUNK), @as(u64, c_qb.QB_STEP_FLAG_LAST_PREFILL_CHUNK));
+    try std.testing.expectEqual(@as(u64, qb.scheduler.STEP_ITEM_FLAG_SPECULATIVE), @as(u64, c_qb.QB_STEP_FLAG_SPECULATIVE));
 
     // 2. quickdraft.h <-> packages/quickdraft (and shared B=64 slot ceiling with quickbatch)
     try std.testing.expectEqual(@as(u64, qd.c_abi.QD_ABI_VERSION), @as(u64, c_qd.QD_ABI_VERSION));
@@ -981,9 +987,15 @@ test "abi-facts (#409 K30-K36): C headers and kernel source match single Zig own
     try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.busy)), @as(c_uint, @intCast(c_qe.MLX_SERVE_BUSY)));
     try std.testing.expectEqual(@as(c_uint, @intFromEnum(qe.Verdict.Code.failed)), @as(c_uint, @intCast(c_qe.MLX_SERVE_FAILED)));
 
-    // 4. K30: `qs_llm_transcendental.qk.hpp` `#define QS_LLM_MAX_HEAD_DIM` matches `quickgroup_llm.MAX_HEAD_DIM`.
+    // 4. K30: `qs_llm_transcendental.qk.hpp` file-scope `#define QS_LLM_MAX_HEAD_DIM` matches
+    //    `quickgroup_llm.MAX_HEAD_DIM` and sizes the RoPE shared buffer plus both paged and dense
+    //    GQA per-lane register arrays (`q_reg` and `acc`).
     var expected_def_buf: [64]u8 = undefined;
     const expected_def = try std.fmt.bufPrint(&expected_def_buf, "#define QS_LLM_MAX_HEAD_DIM {d}u", .{kg_llm.MAX_HEAD_DIM});
-    try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, expected_def) != null);
-    try std.testing.expect(std.mem.indexOf(u8, kg_llm.TRANSCENDENTAL_SOURCE, "QS_SHARED(float, buf, QS_LLM_MAX_HEAD_DIM);") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, expected_def));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "QS_SHARED(float, buf, QS_LLM_MAX_HEAD_DIM);"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "float q_reg[QS_LLM_MAX_HEAD_DIM / 32u];"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "float acc[QS_LLM_MAX_HEAD_DIM / 32u];"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "q_reg[8]"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, kg_llm.TRANSCENDENTAL_SOURCE, "acc[8]"));
 }
