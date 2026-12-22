@@ -9297,6 +9297,19 @@ pub const rows = [_]Row{
         },
     },
     .{
+        // Single-owner checked shape-product guards in `src/llm_ref.zig` (#1140):
+        // forbid raw `*` / `*%` / `*|*` inside `.len` comparisons and `for (0..n)` bounds.
+        .id = "LLM-REF-LEN-1",
+        .added_by = "llm-ref-1140",
+        .scope = &.{"src/llm_ref.zig"},
+        .owners = &.{
+            .{ .path = "src/llm_ref.zig", .decl = "checkedProduct" },
+        },
+        .allow = &.{},
+        .include_tests = false,
+        .rule = .{ .no_raw_mul_in_len_guard = {} },
+    },
+    .{
         // Owner T2 (#469): every in-scope `.zig` file in the repository containing a `test`
         // declaration must be a root registered through `addQsTest` in root `build.zig` or
         // transitively referenced from a reached file via relative `@import("...zig")` edges.

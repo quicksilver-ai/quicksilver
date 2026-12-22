@@ -731,7 +731,6 @@ pub const zigcheck = [_]root.Site{
     .{ .path = "src/zigcheck/rules.zig", .decl = "Walker.currentDeclAlloc" },
     .{ .path = "src/zigcheck/rules.zig", .decl = "Walker.emitComputedHit" },
     .{ .path = "src/zigcheck/rules.zig", .decl = "Walker.emitRowHit" },
-    .{ .path = "src/zigcheck/rules.zig", .decl = "Walker.emitRowHitAtDecl" },
     .{ .path = "src/zigcheck/rules.zig", .decl = "Walker.emitUnallowableHit" },
     .{ .path = "src/zigcheck/rules.zig", .decl = "Walker.enter" },
     .{ .path = "src/zigcheck/rules.zig", .decl = "Walker.evalExternGateRules" },
