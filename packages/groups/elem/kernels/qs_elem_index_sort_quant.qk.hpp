@@ -213,42 +213,39 @@ kernel void qs_gather_u64(const device uint64_t* src [[buffer(0)]], device uint6
     qs_gather_impl<uint64_t>(src, out, p, idx, tid);
 }
 
-// Deterministic Put Along Axis: 1 thread per (outer, inner) lane processes k = 0..idx_axis-1 in order.
-kernel void qs_put_along_u8(const device uint* idx [[buffer(0)]], const device uchar* vals [[buffer(1)]], device uchar* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
-    const uint o = tid / p.inner;
-    const uint inn = tid - o * p.inner;
-    for (uint k = 0u; k < p.idx_axis; ++k) {
-        const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
-        const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
-        out[o_off] = (p.val_is_scalar != 0u) ? vals[0] : vals[i_off];
-    }
+// Deterministic Put Along Axis: one thread per index element. Where an index repeats in a lane, the write
+// with the highest position along the axis wins, so the result does not depend on thread order:
+//   clear: claim[dst] = 0;  claim: claim[dst] = max(k + 1);  put: only the thread holding the claim writes.
+// A scalar value needs no claim: every thread that hits one destination writes the same bits.
+struct QsPutAlongAt { uint k; size_t dst; };
+static inline QsPutAlongAt qs_put_along_at(const device uint* idx, constant QsAlongAxisParams& p, uint tid) {
+    const uint row = tid / p.inner;
+    const uint inn = tid - row * p.inner;
+    const uint o = row / p.idx_axis;
+    const uint ax = qs_read_idx(idx, tid, p.src_axis, p.idx_is_u32);
+    return { row - o * p.idx_axis, (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn) };
 }
-kernel void qs_put_along_u16(const device uint* idx [[buffer(0)]], const device ushort* vals [[buffer(1)]], device ushort* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
-    const uint o = tid / p.inner;
-    const uint inn = tid - o * p.inner;
-    for (uint k = 0u; k < p.idx_axis; ++k) {
-        const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
-        const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
-        out[o_off] = (p.val_is_scalar != 0u) ? vals[0] : vals[i_off];
-    }
+kernel void qs_put_along_clear(device uint* claim [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    claim[tid] = 0u;
 }
-kernel void qs_put_along_u32(const device uint* idx [[buffer(0)]], const device uint* vals [[buffer(1)]], device uint* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
-    const uint lanes = p.outer * p.inner;
-    if (tid >= lanes) return;
-    const uint o = tid / p.inner;
-    const uint inn = tid - o * p.inner;
-    for (uint k = 0u; k < p.idx_axis; ++k) {
-        const size_t i_off = (size_t(o) * size_t(p.idx_axis) + size_t(k)) * size_t(p.inner) + size_t(inn);
-        const uint ax = qs_read_idx(idx, uint(i_off), p.src_axis, p.idx_is_u32);
-        const size_t o_off = (size_t(o) * size_t(p.src_axis) + size_t(ax)) * size_t(p.inner) + size_t(inn);
-        out[o_off] = (p.val_is_scalar != 0u) ? vals[0] : vals[i_off];
-    }
+kernel void qs_put_along_claim(const device uint* idx [[buffer(0)]], device atomic_uint* claim [[buffer(1)]], constant QsAlongAxisParams& p [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
+    const QsPutAlongAt at = qs_put_along_at(idx, p, tid);
+    atomic_fetch_max_explicit(&claim[at.dst], at.k + 1u, memory_order_relaxed);
+}
+kernel void qs_put_along_u8(const device uint* idx [[buffer(0)]], const device uchar* vals [[buffer(1)]], device uchar* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], const device uint* claim [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
+    const QsPutAlongAt at = qs_put_along_at(idx, p, tid);
+    if (p.val_is_scalar != 0u) out[at.dst] = vals[0];
+    else if (claim[at.dst] == at.k + 1u) out[at.dst] = vals[tid];
+}
+kernel void qs_put_along_u16(const device uint* idx [[buffer(0)]], const device ushort* vals [[buffer(1)]], device ushort* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], const device uint* claim [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
+    const QsPutAlongAt at = qs_put_along_at(idx, p, tid);
+    if (p.val_is_scalar != 0u) out[at.dst] = vals[0];
+    else if (claim[at.dst] == at.k + 1u) out[at.dst] = vals[tid];
+}
+kernel void qs_put_along_u32(const device uint* idx [[buffer(0)]], const device uint* vals [[buffer(1)]], device uint* out [[buffer(2)]], constant QsAlongAxisParams& p [[buffer(3)]], const device uint* claim [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
+    const QsPutAlongAt at = qs_put_along_at(idx, p, tid);
+    if (p.val_is_scalar != 0u) out[at.dst] = vals[0];
+    else if (claim[at.dst] == at.k + 1u) out[at.dst] = vals[tid];
 }
 
 // Deterministic Scatter-Add Along Axis (ZERO float atomics!)
