@@ -1857,7 +1857,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
         };
         defer gen.deinit();
 
-        const collected = switch (qs.openai.collectNonStreaming(arena_state.allocator(), &gen, &tok, &stops, "")) {
+        const collected = switch (qs.openai.collectNonStreaming(arena_state.allocator(), &gen, &tok, &stops, "", null)) {
             .ok => |c| c,
             .err => return error.TestUnexpectedResult,
         };
@@ -1876,7 +1876,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
         const SinkEmitter = struct {
             arena: Allocator,
             buf: *std.ArrayList(u8),
-            pub fn emit(self: @This(), text: []const u8, _: ?qs.stream_bridge.LogprobSnapshot, _: usize) !void {
+            pub fn emitDelta(self: @This(), _: []const u8, text: []const u8, _: ?qs.stream_bridge.LogprobSnapshot, _: usize) !void {
                 try self.buf.appendSlice(self.arena, text);
             }
         };
@@ -1890,7 +1890,7 @@ test "stop: collectNonStreaming and drainStream cancel and drain engine before A
         };
         defer gen.deinit();
 
-        const summary = try qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &stops, 0, SinkEmitter{
+        const summary = try qs.openai.drainStream(arena_state.allocator(), &gen, &tok, &stops, 0, null, SinkEmitter{
             .arena = arena_state.allocator(),
             .buf = &emitted,
         });
@@ -3594,7 +3594,7 @@ test "bench.runBench: cold cache hint, warmup unmeasured, HTTP prompt-token pari
     try std.testing.expectEqual(qs.tokenizer.CHAT_ENCODE_OPTS, enc_cap.last_opts.?);
     try std.testing.expectEqual(@as(usize, 1), report.rows.len);
     const expected_hash = "5b46949aadbedb396264fe3eed80cfe647906f1bab038e49ab9c1ebb85cfff15";
-    try std.testing.expectEqualStrings(expected_hash, &qs.bench.outputTextSha256Hex("Hello, world!"));
+    try std.testing.expectEqualStrings(expected_hash, &qs.bench.outputTextSha256Hex("", "Hello, world!"));
     try std.testing.expectEqualStrings(expected_hash, &report.rows[0].text_sha256);
 
     // Format stdout Markdown table and verify title, columns, GiB, hash, and final_peak_bytes.
