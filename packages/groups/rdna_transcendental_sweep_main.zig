@@ -645,6 +645,25 @@ test "rdna_transcendental_sweep: capture + selfVerify + serialize + second-box v
         try std.testing.expectEqual(@as(u32, 3001), mm_detail.?.x_u32);
         try std.testing.expectEqual(mm_detail.?.expected_u32 ^ 1, mm_detail.?.actual_u32);
 
+        // 3b. Second-box 1-bit divergence WITHOUT a ref_table (the script's verify-only path)
+        //     MUST STILL fail closed solely via the full-stream SHA-256 comparison.
+        var mm_detail_no_ref: ?MismatchDetail = null;
+        try std.testing.expectError(
+            SweepError.VerifySha256Mismatch,
+            runSweep(a, mock_bad.runtime(), .{
+                .op = op,
+                .chip = .gfx1151,
+                .hsaco_bytes = hsaco_co,
+                .expected_hsaco_sha256 = &hsaco_sha,
+                .domain_bits = domain_bits,
+                .chunk_len = chunk_len,
+                .verify_sha256 = &cap.full_sha256,
+                .ref_table = null,
+                .mismatch_out = &mm_detail_no_ref,
+            }),
+        );
+        try std.testing.expect(mm_detail_no_ref == null);
+
         // 4. HSACO SHA-256 mismatch fails closed BEFORE loading.
         var bad_sha = hsaco_sha;
         bad_sha[0] = if (bad_sha[0] == '0') '1' else '0';
