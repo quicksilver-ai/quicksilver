@@ -9,8 +9,11 @@ name: Quicksilver CI
   merge_group:
     types: [checks_requested]
 
+# Pushes to main share one group: the running build finishes, and only the newest merge waits behind it.
+# GitHub cancels a waiting build when a newer merge replaces it. cancel-in-progress stays false for pushes,
+# so frequent merges cannot starve main of a finished build.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'merge_group' && github.ref) || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || ((github.event_name == 'merge_group' || github.event_name == 'push') && github.ref) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
