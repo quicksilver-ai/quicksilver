@@ -2942,6 +2942,16 @@ fn elemTailRead(comptime T: type, arr: qs.mlx.mlx_array, n: usize) ![]const T {
     return (ptr orelse return error.TestUnexpectedResult)[0..n];
 }
 
+fn elemTailExpectKnownRed(comptime T: type, want_mlx: T, observed_red: T, got: T) !void {
+    if (got == want_mlx) return error.UnexpectedPassFlipToExpectEqual;
+    try std.testing.expectEqual(observed_red, got);
+}
+
+fn elemTailExpectKnownRedNan(observed_red: u32, got: f32) !void {
+    if (std.math.isNan(got)) return error.UnexpectedPassFlipToExpectEqual;
+    try std.testing.expectEqual(observed_red, @as(u32, @bitCast(got)));
+}
+
 test "gpu: #667 qs_elem_tail arange (i8, i16, i64, u8, u16, u64) positive/negative/stepped exact" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
@@ -3086,7 +3096,7 @@ test "gpu: #667 qs_elem_tail movement & tile (where_u32, pad_u32, tile_general_u
     }
 }
 
-test "gpu: #667 qs_elem_tail cum_axis_f32 (cumsum + cummax, all 4 reverse/inclusive modes) exact" {
+test "gpu: #667 qs_elem_tail cum_axis_f32 (cumsum + cummax, all 4 reverse/inclusive modes, NaN/+-0 bits) exact" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -3099,18 +3109,44 @@ test "gpu: #667 qs_elem_tail cum_axis_f32 (cumsum + cummax, all 4 reverse/inclus
     for (&src_h, 0..) |*v, idx| {
         v.* = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 7 + 2) % 13)) - 6)) * 0.5;
     }
-    // Include ties and -0.0 / +0.0 on lane (0, 0).
-    src_h[(0 * A + 1) * I + 0] = -0.0;
-    src_h[(0 * A + 2) * I + 0] = 0.0;
-    src_h[(0 * A + 3) * I + 0] = 1.5;
-    src_h[(0 * A + 4) * I + 0] = 1.5;
+    const neg_zero: f32 = @bitCast(@as(u32, 0x8000_0000));
+    const qnan: f32 = @bitCast(@as(u32, 0x7FC0_0000));
+    // Lane (0, 0): signed-zero tie [-2, -0, +0, 1.5, 1.5]
+    const lane00 = [_]f32{ -2.0, neg_zero, 0.0, 1.5, 1.5 };
+    // Lane (0, 1): signed-zero ties [+0, -0, -0, -1, +0]
+    const lane01 = [_]f32{ 0.0, neg_zero, neg_zero, -1.0, 0.0 };
+    // Lane (1, 0): NaN propagation [1, NaN, 2, 0.5, 3]
+    const lane10 = [_]f32{ 1.0, qnan, 2.0, 0.5, 3.0 };
+    for (0..A) |k| {
+        src_h[(0 * A + k) * I + 0] = lane00[k];
+        src_h[(0 * A + k) * I + 1] = lane01[k];
+        src_h[(1 * A + k) * I + 0] = lane10[k];
+    }
 
     const src = m.mlx_array_new_data(@ptrCast(&src_h), &sh, 3, .float32);
     defer _ = m.mlx_array_free(src);
 
+    // Stock MLX 0.33.0 scan.h CumMax::combine(cur, prev): propagates NaN; on >= tie current wins.
+    const mlxCumMax = struct {
+        fn combine(cur: f32, prev: f32) f32 {
+            if (std.math.isNan(cur) or std.math.isNan(prev)) return qnan;
+            return if (cur >= prev) cur else prev;
+        }
+    }.combine;
+    // Current qs_cum_axis_f32 uses metal::fmax(prev, cur): drops NaN and keeps prev on == tie (#1190).
+    const kernelFmax = struct {
+        fn combine(prev: f32, cur: f32) f32 {
+            if (std.math.isNan(prev)) return cur;
+            if (std.math.isNan(cur)) return prev;
+            return if (cur > prev) cur else prev;
+        }
+    }.combine;
+
+    var nan_red_hits: usize = 0;
+    var zero_red_hits: usize = 0;
     for ([_]bool{ false, true }) |rev| {
         for ([_]bool{ true, false }) |incl| {
-            // cumsum
+            // cumsum: bit-exact on finite outputs, isNan on NaN outputs (#922).
             {
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
@@ -3129,35 +3165,67 @@ test "gpu: #667 qs_elem_tail cum_axis_f32 (cumsum + cummax, all 4 reverse/inclus
                             acc += src_h[off];
                             break :blk prev;
                         };
-                        try std.testing.expectEqual(want, got[off]);
+                        if (std.math.isNan(want)) {
+                            try std.testing.expect(std.math.isNan(got[off]));
+                        } else {
+                            try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got[off])));
+                        }
                     }
                 };
             }
-            // cummax
+            // cummax: bit-exact against stock MLX 0.33.0 CumMax::combine; #1190 NaN / +-0 divergences pinned with expectKnownRed.
             {
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
                 try std.testing.expectEqual(@as(c_int, 0), m.mlx_cummax_axis(&out, src, 1, rev, incl, s));
                 const got = try elemTailRead(f32, out, O * A * I);
                 for (0..O) |o| for (0..I) |inn| {
-                    var acc: f32 = -std.math.inf(f32);
+                    var acc_mlx: f32 = -std.math.inf(f32);
+                    var acc_obs: f32 = -std.math.inf(f32);
                     for (0..A) |step| {
                         const k = if (rev) (A - 1 - step) else step;
                         const off = (o * A + k) * I + inn;
-                        const want = if (incl) blk: {
-                            acc = @max(acc, src_h[off]);
-                            break :blk acc;
+                        const want_mlx = if (incl) blk: {
+                            acc_mlx = mlxCumMax(src_h[off], acc_mlx);
+                            break :blk acc_mlx;
                         } else blk: {
-                            const prev = acc;
-                            acc = @max(acc, src_h[off]);
+                            const prev = acc_mlx;
+                            acc_mlx = mlxCumMax(src_h[off], acc_mlx);
                             break :blk prev;
                         };
-                        try std.testing.expectEqual(want, got[off]);
+                        const obs_red = if (incl) blk: {
+                            acc_obs = kernelFmax(acc_obs, src_h[off]);
+                            break :blk acc_obs;
+                        } else blk: {
+                            const prev = acc_obs;
+                            acc_obs = kernelFmax(acc_obs, src_h[off]);
+                            break :blk prev;
+                        };
+                        if (std.math.isNan(want_mlx)) {
+                            if (std.math.isNan(obs_red)) {
+                                try std.testing.expect(std.math.isNan(got[off]));
+                            } else {
+                                try elemTailExpectKnownRedNan(@bitCast(obs_red), got[off]);
+                                nan_red_hits += 1;
+                            }
+                        } else {
+                            const want_bits: u32 = @bitCast(want_mlx);
+                            const obs_bits: u32 = @bitCast(obs_red);
+                            const got_bits: u32 = @bitCast(got[off]);
+                            if (want_bits == obs_bits) {
+                                try std.testing.expectEqual(want_bits, got_bits);
+                            } else {
+                                try elemTailExpectKnownRed(u32, want_bits, obs_bits, got_bits);
+                                zero_red_hits += 1;
+                            }
+                        }
                     }
                 };
             }
         }
     }
+    try std.testing.expect(nan_red_hits > 0);
+    try std.testing.expect(zero_red_hits > 0);
 }
 
 test "gpu: #667 qs_elem_tail unary_bool, logical_bool, isfinite_f32, cmp_f32, bin_bf16_bcast_v8 exact" {
@@ -3252,8 +3320,13 @@ test "gpu: #667 qs_elem_tail unary_bool, logical_bool, isfinite_f32, cmp_f32, bi
         for (&a_h, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 5 + 1) % 13)) - 6)) * 0.5);
         for (&brow_h, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 3 + 2) % 9)) - 4)) * 0.5 + 1.0);
         bcol_h = .{ qs.f32ToBf16(1.5), qs.f32ToBf16(-2.0), qs.f32ToBf16(0.5) };
-        // Plant NaN on one lane to verify NaN propagation with isNan (never payload bits, #922).
+        // Plant NaN on lane 0 (checked with isNan per #922) and exact f32->bf16 RNE rounding ties
+        // on lanes 1..2: 1.0 + 2^-8 -> even 1.0 (0x3F80), 1.0078125 + 2^-8 -> even 1.015625 (0x3F82).
         a_h[0] = 0x7FC0;
+        a_h[1] = 0x3F80; // 1.0
+        a_h[2] = 0x3F81; // 1.0 + 2^-7
+        brow_h[1] = 0x3B80; // 2^-8 (halfway ULP tie at exponent 0)
+        brow_h[2] = 0x3B80; // 2^-8 (halfway ULP tie at exponent 0 -> rounds up to 0x3F82)
 
         const aa = m.mlx_array_new_data(@ptrCast(&a_h), &a_sh, 2, .bfloat16);
         const bra = m.mlx_array_new_data(@ptrCast(&brow_h), &brow_sh, 2, .bfloat16);
