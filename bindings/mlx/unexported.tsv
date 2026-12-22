@@ -16,7 +16,6 @@ mlx_argmin	argmin
 mlx_argmin_axis	argmin
 mlx_argpartition	argpartition
 mlx_argsort	argsort
-mlx_array_tostring	src/dtype_bridge.cpp
 mlx_atleast_1d	atleast_1d
 mlx_atleast_2d	atleast_2d
 mlx_atleast_3d	atleast_3d
@@ -24,7 +23,6 @@ mlx_bartlett	bartlett
 mlx_bitwise_invert	bitwise_invert
 mlx_bitwise_or	bitwise_or
 mlx_blackman	blackman
-mlx_broadcast_arrays	broadcast_arrays
 mlx_clear_streams	src/stream.cpp
 mlx_concatenate	concatenate
 mlx_conjugate	conjugate
@@ -57,7 +55,6 @@ mlx_divmod	divmod
 mlx_einsum	einsum
 mlx_enable_compile	src/compile.cpp
 mlx_erfinv	erfinv
-mlx_expand_dims_axes	expand_dims
 mlx_expm1	expm1
 mlx_eye	eye
 mlx_fast_cross_entropy	fast::cross_entropy
@@ -140,7 +137,6 @@ mlx_logsumexp_axes	logsumexp
 mlx_map_string_to_array_iterator_free	src/io.cpp
 mlx_map_string_to_array_iterator_new	src/io.cpp
 mlx_map_string_to_array_iterator_next	src/io.cpp
-mlx_map_string_to_string_insert	src/io.cpp
 mlx_map_string_to_string_iterator_free	src/io.cpp
 mlx_map_string_to_string_iterator_new	src/io.cpp
 mlx_map_string_to_string_iterator_next	src/io.cpp
@@ -187,7 +183,6 @@ mlx_roll	roll
 mlx_roll_axes	roll
 mlx_roll_axis	roll
 mlx_save	save
-mlx_save_safetensors	src/io.cpp
 mlx_save_safetensors_writer	src/io.cpp
 mlx_save_writer	src/io.cpp
 mlx_scatter	scatter
@@ -196,7 +191,6 @@ mlx_scatter_max	scatter_max
 mlx_scatter_min	scatter_min
 mlx_scatter_prod	scatter_prod
 mlx_searchsorted	searchsorted
-mlx_set_default_stream	src/stream.cpp
 mlx_sinh	sinh
 mlx_slice_dynamic	slice
 mlx_slice_update_add	slice_update_add
@@ -205,8 +199,6 @@ mlx_slice_update_min	slice_update_min
 mlx_slice_update_prod	slice_update_prod
 mlx_sort	sort
 mlx_split_sections	split
-mlx_squeeze_axes	squeeze
-mlx_squeeze_axis	squeeze
 mlx_stack	stack
 mlx_std	std
 mlx_std_axes	std
