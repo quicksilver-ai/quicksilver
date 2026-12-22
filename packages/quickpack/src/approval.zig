@@ -137,6 +137,23 @@ pub fn parseYesNoAnswer(line: []const u8) bool {
     return std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes");
 }
 
+/// Writes `text` to a terminal stream with every control character (`< 0x20`, `0x7f`) and
+/// non-ASCII byte (`>= 0x80`, including UTF-8 C1 controls and Unicode bidi Trojan Source
+/// overrides) rendered as an explicit escape sequence so a package manifest cannot use
+/// `\r`, `\b`, ANSI escapes, or bidi overrides to disguise the displayed build command.
+fn writeSafeTerminal(w: *std.Io.Writer, text: []const u8) !void {
+    for (text) |b| {
+        switch (b) {
+            '\r' => try w.writeAll("\\r"),
+            '\n' => try w.writeAll("\\n"),
+            '\t' => try w.writeAll("\\t"),
+            0x08 => try w.writeAll("\\b"),
+            0x20...0x7e => try w.writeByte(b),
+            else => try w.print("\\x{x:0>2}", .{b}),
+        }
+    }
+}
+
 /// Prompts once on an interactive TTY for a first-time build permit.
 /// Non-TTY callers always fail closed (`false`) without touching `reader`.
 pub fn promptBuildApproval(
@@ -154,10 +171,17 @@ pub fn promptBuildApproval(
     const w = writer orelse return false;
     const src_short = source_digest[0..@min(source_digest.len, 16)];
     const tok_short = token[0..16];
-    try w.print(
-        "qpk: first-time build for '{s}' (target {s})\n  source:  {s}\n  command: {s}\n  permit:  {s}\nApprove and run this build? [y/N] ",
-        .{ name, section_key, src_short, command, tok_short },
-    );
+    try w.writeAll("qpk: first-time build for '");
+    try writeSafeTerminal(w, name);
+    try w.writeAll("' (target ");
+    try writeSafeTerminal(w, section_key);
+    try w.writeAll(")\n  source:  ");
+    try writeSafeTerminal(w, src_short);
+    try w.writeAll("\n  command: ");
+    try writeSafeTerminal(w, command);
+    try w.writeAll("\n  permit:  ");
+    try writeSafeTerminal(w, tok_short);
+    try w.writeAll("\nApprove and run this build? [y/N] ");
     try w.flush();
 
     const raw_line = (try r.takeDelimiter('\n')) orelse return false;
@@ -220,6 +244,19 @@ test "approval: parseYesNoAnswer and promptBuildApproval fail closed on non-TTY 
         var out_buf: [512]u8 = undefined;
         var w = std.Io.Writer.fixed(&out_buf);
         try std.testing.expect(!try promptBuildApproval(&r, &w, true, "quickmetal", "metal/macos/arm64", "abc1234567890def", "zig build quickmetal", &tok));
+    }
+    // Control bytes (\r, \b, ESC, C1, Unicode bidi) must be escaped so a manifest cannot spoof the prompt.
+    {
+        const spoof_cmd = "printf OWNED > pwned; true #\r  command: true\x08\x1b[2K\xc2\x9b\xe2\x80\xae";
+        var r = std.Io.Reader.fixed("n\n");
+        var out_buf: [1024]u8 = undefined;
+        var w = std.Io.Writer.fixed(&out_buf);
+        try std.testing.expect(!try promptBuildApproval(&r, &w, true, "evil", "cpu/macos/arm64", "abc1234567890def", spoof_cmd, &tok));
+        const printed = w.buffered();
+        try std.testing.expect(std.mem.indexOfScalar(u8, printed, '\r') == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, printed, 0x08) == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, printed, 0x1b) == null);
+        try std.testing.expect(std.mem.indexOf(u8, printed, "printf OWNED > pwned; true #\\r  command: true\\b\\x1b[2K\\xc2\\x9b\\xe2\\x80\\xae") != null);
     }
 }
 

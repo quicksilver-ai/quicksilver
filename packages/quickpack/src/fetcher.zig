@@ -966,8 +966,10 @@ pub fn runParanoidScan(allocator: Allocator, target_path: []const u8, dep_name: 
     return scanPackage(allocator, target_path, dep_name, null);
 }
 
-// A native entrypoint is expected only after its approved build. All
-// pre-build scans and every other binary still use the strict policy.
+// At most the single declared entrypoint shared library produced by an approved build
+// (any package kind) is exempted from `unexpected-native-binary`. Pre-build scans,
+// `--no-build` installs, symlinks (`symlink-detected`), and any second native binary
+// from the same build still use the strict policy.
 fn scanPackage(
     allocator: Allocator,
     target_path: []const u8,

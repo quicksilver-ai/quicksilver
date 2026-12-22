@@ -14,7 +14,12 @@
 //! - Validates `.safetensors` and `.gguf` headers before skipping text scan (spoofed files emit
 //!   HIGH `spoofed-weight-file` and are still fully text-scanned)
 //! - Flags unsafe deserialization weight formats (`.pkl`, `.pickle`, `.pt`, `.pth`, `.ckpt`, `.joblib`)
-//! - Flags unexpected Mach-O (32/64/Fat32/Fat64) / ELF / PE native binaries outside anchored store dirs
+//! - Flags unexpected Mach-O (32/64/Fat32/Fat64) / ELF / PE / ar / WebAssembly native binaries
+//!   outside anchored store dirs. During post-build install scanning (`fetcher.scanPackage`), at
+//!   most the single declared entrypoint shared library produced by an approved build (for any
+//!   package kind: `backend`, `kernel`, `model`, `lib`) is exempted from `unexpected-native-binary`;
+//!   pre-build downloaded sources, `--no-build` installs, symlinks (`symlink-detected`), and any
+//!   additional native binary produced by the same build remain strictly blocked.
 //! - Package mode (`ScanMode.package`) skips nothing. Project mode (`ScanMode.project`) skips only
 //!   real root `.git` storage (`objects`, `logs`, `refs` under a `manifest.isGitMetadataSegment` dir)
 //!   while text-scanning every hook and config (`hooks/*`, `config`, `config.worktree`,
