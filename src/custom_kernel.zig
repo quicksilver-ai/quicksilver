@@ -90,7 +90,7 @@ pub const KernelDesc = struct {
     /// Defaults to `.precise` (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise`,
     /// `QS_REQUIRE_PRECISE=1`). Callers that match Stock MLX `CompileOptions{ MathMode::Safe }`
     /// pass `.mlx_safe` (`MTLMathModeSafe` + `MTLMathFloatingPointFunctionsFast`);
-    /// `mlx_fast_metal_kernel_apply` overrides based on the active `MathOrder`.
+    /// `mlx_fast_metal_kernel_apply` compiles in `.mlx_safe` under all `MathOrder` values (#562 D1).
     math_mode: MathMode = .precise,
     /// Explicit caller declaration of input slots mutated in place (bit `i` = input `i`,
     /// `0 <= i < input_names.len`, `i < MAX_METAL_BUFFERS`). `0` means writes no inputs;

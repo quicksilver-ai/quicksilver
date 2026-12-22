@@ -2219,3 +2219,74 @@ test "gpu: #520 MM-1 T4 AOT precompiled vs runtime JIT bit-exact parity and MTLM
     const def_mlx_bits: u32 = @bitCast(def_b.sliceAs(f32, 1).?[0]);
     try std.testing.expectEqual(ref_fast_bits, def_mlx_bits);
 }
+
+test "gpu: #562 D1 custom kernel compiles .mlx_safe under both fast_lossless and mlx math orders" {
+    const m = qs.mlx;
+    defer qs.types.setMathOrder(null);
+
+    const s = m.mlx_default_gpu_stream_new();
+    defer _ = m.mlx_stream_free(s);
+
+    const in_names = [_][*:0]const u8{"inp"};
+    const out_names = [_][*:0]const u8{"out"};
+    const iv = m.mlx_vector_string_new_data(&in_names, 1);
+    defer _ = m.mlx_vector_string_free(iv);
+    const ov = m.mlx_vector_string_new_data(&out_names, 1);
+    defer _ = m.mlx_vector_string_free(ov);
+
+    const src: [*:0]const u8 =
+        \\uint tid = thread_position_in_grid.x;
+        \\if (tid == 0u) {
+        \\    const float x = inp[0];
+        \\#ifdef __FAST_MATH__
+        \\    out[0] = 1u;
+        \\#else
+        \\    out[0] = 0u;
+        \\#endif
+        \\    out[1] = as_type<uint>(exp(x));
+        \\    out[2] = as_type<uint>(metal::precise::exp(x));
+        \\    out[3] = as_type<uint>(metal::fast::exp(x));
+        \\}
+    ;
+
+    const k = m.mlx_fast_metal_kernel_new("qs_ck_mlx_safe_probe", iv, ov, src, "", true, false);
+    try std.testing.expect(k.ctx != null);
+    defer _ = m.mlx_fast_metal_kernel_free(k);
+
+    const cfg = m.mlx_fast_metal_kernel_config_new();
+    try std.testing.expect(cfg.ctx != null);
+    defer _ = m.mlx_fast_metal_kernel_config_free(cfg);
+
+    const out_shape = [_]c_int{4};
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 1, .uint32));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_grid(cfg, 1, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_thread_group(cfg, 1, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_config_set_verbose(cfg, false));
+
+    const inp_val = [_]f32{-14.0};
+    const inp_shape = [_]c_int{1};
+    const inp_arr = m.mlx_array_new_data(@ptrCast(&inp_val), &inp_shape, 1, .float32);
+    defer _ = m.mlx_array_free(inp_arr);
+
+    const inputs = m.mlx_vector_array_new_value(inp_arr);
+    defer _ = m.mlx_vector_array_free(inputs);
+
+    inline for ([_]qs.types.MathOrder{ .fast_lossless, .mlx }) |order| {
+        qs.types.setMathOrder(order);
+        var outputs = m.mlx_vector_array_new();
+        defer _ = m.mlx_vector_array_free(outputs);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
+        var out_arr = m.mlx_array_new();
+        defer _ = m.mlx_array_free(out_arr);
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&out_arr, outputs, 0));
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_array_eval(out_arr));
+        const p = m.mlx_array_data_uint32(out_arr).?;
+        // 1. Safe math (MTLMathModeSafe): __FAST_MATH__ must NOT be defined (refuses .fast).
+        try std.testing.expectEqual(@as(u32, 0), p[0]);
+        // 2. Fast fp32 functions (MTLMathFloatingPointFunctionsFast): unqualified exp(-14.0f)
+        //    must match metal::fast::exp(-14.0f) and differ from metal::precise::exp(-14.0f)
+        //    (refuses .precise, matching Stock MLX fast::metal_kernel JIT).
+        try std.testing.expect(p[2] != p[3]);
+        try std.testing.expectEqual(p[3], p[1]);
+    }
+}

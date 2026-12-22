@@ -13285,7 +13285,7 @@ pub fn mlx_fast_metal_kernel_apply(
         .source = kb.source,
         .header = kb.header,
         .atomic_outputs = kb.atomic_outputs,
-        .math_mode = if (rt_ck.ctx.dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = .mlx_safe,
         .write_inputs = write_inputs,
     };
 
