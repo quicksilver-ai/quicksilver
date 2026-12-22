@@ -37,7 +37,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
 
     // 3. SlabPool + Context residency & purge through the plugin vtable.
     const pool = try ctx.createPool(std.testing.allocator);
-    defer pool.closeAndRelease();
+    defer pool.deinit();
     const warm_specs = [_]qs.WarmSpec{.{ .bytes = 4096, .count = 2 }};
     try std.testing.expect(pool.warmSpecs(&warm_specs, 64 * 1024) >= 8192);
     const pb = try pool.acquire(4096);
@@ -111,7 +111,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     @memset(out_u32, 0);
 
     if (ctx.queue.supportsResidency()) {
-        try std.testing.expect(out_buf.tryMakeResident());
+        try std.testing.expect(out_buf.wire());
         ctx.commitResidency();
     }
 
@@ -167,7 +167,7 @@ test "PG-V3 T8 (#531): real libquickmetal plugin executes compute, concurrent en
     }
 
     if (ctx.queue.supportsResidency()) {
-        try std.testing.expect(out_buf.evictResidency());
+        try std.testing.expect(out_buf.evict().safe_to_purge);
         ctx.commitResidency();
     }
 

@@ -1171,9 +1171,9 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const worker_fn = struct {
         fn run(wctx: WorkerCtx) void {
             for (0..64) |_| {
-                _ = wctx.buf.tryMakeResident();
+                _ = wctx.buf.wire();
                 wctx.q.commitResidency();
-                _ = wctx.buf.evictResidency();
+                _ = wctx.buf.evict();
                 wctx.q.commitResidency();
             }
         }
@@ -1205,7 +1205,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
     const out_u32 = b2.sliceAs(u32, 4).?;
     out_u32[0] = 0;
 
-    try std.testing.expect(b2.tryMakeResident());
+    try std.testing.expect(b2.wire());
     const st_dirty = qs.backend.metal.residencyStatsForTest(q_primary.raw).?;
     try std.testing.expect(st_dirty.dirty);
     const commits_before = st_dirty.commits;
@@ -1255,7 +1255,7 @@ test "gpu: T-P0-RSET-LOCK (#481 / #392 R01) residency refcount survives queue re
         var out_buf = try ctx_two.allocBuffer(4096);
         const out2_u32 = out_buf.sliceAs(u32, 4).?;
         out2_u32[0] = 0;
-        try std.testing.expect(out_buf.tryMakeResident());
+        try std.testing.expect(out_buf.wire());
 
         const pso_two = try ctx_two.pipelines.getOrCompile(ctx_two.dev, msl, "rset_write_k", .precise);
         var gate_ev = try ctx_two.dev.createSharedEvent();

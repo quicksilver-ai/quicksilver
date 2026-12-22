@@ -140,7 +140,10 @@ pub const MemoryLedger = struct {
     discrete_domains: bool = false,
     wired: u64 = 0,
     wired_unreserved: u64 = 0,
-    wired_limit: u64 = 0,
+    /// Explicit wired-residency limit set by `setWiredLimit*`; `null` means default (`budget`).
+    /// Keeping explicit vs default state on `MemoryLedger` eliminates `Runtime.wired_limit`
+    /// shadow atomics while preserving MLX's `prev == 0` first-call return semantics (`#1121` P3).
+    explicit_wired_limit: ?u64 = null,
     /// Monotonic generation bumped under `mu` on headroom growth/release; read lock-free via
     /// `currentEpoch()` so refused-weight hot paths stay a single atomic load.
     epoch: std.atomic.Value(u64) = .init(1),
@@ -154,9 +157,13 @@ pub const MemoryLedger = struct {
             .budget = device_budget,
             .host_mapped_budget = if (discrete_domains) host_mapped_budget else device_budget,
             .discrete_domains = discrete_domains,
-            .wired_limit = device_budget,
+            .explicit_wired_limit = null,
             .epoch = .init(1),
         };
+    }
+
+    inline fn effectiveWiredLimitLocked(self: *const MemoryLedger) u64 {
+        return self.explicit_wired_limit orelse self.budget;
     }
 
     pub fn deinit(self: *MemoryLedger) void {
@@ -173,7 +180,7 @@ pub const MemoryLedger = struct {
             .host_mapped_reserved = if (self.discrete_domains) self.host_mapped_reserved else self.reserved,
             .wired = self.wired,
             .wired_unreserved = self.wired_unreserved,
-            .wired_limit = self.wired_limit,
+            .wired_limit = self.effectiveWiredLimitLocked(),
             .epoch = self.epoch.load(.acquire),
         };
     }
@@ -211,7 +218,7 @@ pub const MemoryLedger = struct {
     pub fn wiredLimit(self: *MemoryLedger) u64 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        return self.wired_limit;
+        return self.effectiveWiredLimitLocked();
     }
 
     pub fn currentEpoch(self: *const MemoryLedger) u64 {
@@ -223,21 +230,21 @@ pub const MemoryLedger = struct {
     pub fn wiredHeadroom(self: *MemoryLedger) u64 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        const by_limit = self.wired_limit -| self.wired;
+        const by_limit = self.effectiveWiredLimitLocked() -| self.wired;
         const used_total = self.reserved +| self.wired_unreserved;
         const by_budget = self.budget -| used_total;
         return @min(by_limit, by_budget);
     }
 
     /// Upper bound on an unreserved wired allocation even if every currently wired unreserved
-    /// allocation were evicted: `min(wired_limit -| wired_charged, budget -| reserved)`.
-    /// Used before trimming idle slabs so a `wired_limit` filled by charged weight windows or
+    /// allocation were evicted: `min(wired_limit -| wired_reserved_backed, budget -| reserved)`.
+    /// Used before trimming idle slabs so a `wired_limit` filled by reserved weight windows or
     /// a `budget` filled by `reserved` never triggers a futile idle-slab sweep.
     pub fn wiredUnreservedCap(self: *MemoryLedger) u64 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        const wired_charged = self.wired -| self.wired_unreserved;
-        const by_limit = self.wired_limit -| wired_charged;
+        const wired_reserved_backed = self.wired -| self.wired_unreserved;
+        const by_limit = self.effectiveWiredLimitLocked() -| wired_reserved_backed;
         const by_budget = self.budget -| self.reserved;
         return @min(by_limit, by_budget);
     }
@@ -264,19 +271,19 @@ pub const MemoryLedger = struct {
         return .{ .ledger = self, .domain = domain, .reserved = bytes };
     }
 
-    /// Reserves `bytes` for Metal residency wiring (`HoldContext.admitSlot`):
-    /// - When `charged == false` (unreserved slabs, arenas, `.managed_payload` weights):
+    /// Reserves `bytes` for Metal residency wiring (`HoldContext.wireSlot`):
+    /// - When `reserved_backed == false` (unreserved slabs, arenas, `.managed_payload` weights):
     ///   requires `reserved + wired_unreserved + bytes <= budget` AND `wired + bytes <= wired_limit`.
-    /// - When `charged == true` (wrapped windows of a shard already counted in `reserved`, N1):
+    /// - When `reserved_backed == true` (wrapped windows of a shard already counted in `reserved`, N1):
     ///   requires `wired + bytes <= wired_limit` (no double-count against `reserved`).
-    pub fn tryReserveWired(self: *MemoryLedger, bytes: u64, charged: bool) bool {
+    pub fn tryReserveWired(self: *MemoryLedger, bytes: u64, reserved_backed: bool) bool {
         if (bytes == 0) return false;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.budget == 0) return false;
         const next_wired = std.math.add(u64, self.wired, bytes) catch return false;
-        if (next_wired > self.wired_limit) return false;
-        if (!charged) {
+        if (next_wired > self.effectiveWiredLimitLocked()) return false;
+        if (!reserved_backed) {
             const next_unres = std.math.add(u64, self.wired_unreserved, bytes) catch return false;
             const next_total = std.math.add(u64, self.reserved, next_unres) catch return false;
             if (next_total > self.budget) return false;
@@ -288,29 +295,54 @@ pub const MemoryLedger = struct {
 
     /// Releases `bytes` from Metal wired residency and bumps `epoch` so previously denied
     /// callers re-probe headroom.
-    pub fn releaseWired(self: *MemoryLedger, bytes: u64, charged: bool) void {
+    pub fn releaseWired(self: *MemoryLedger, bytes: u64, reserved_backed: bool) void {
         if (bytes == 0) return;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         std.debug.assert(self.wired >= bytes);
         self.wired -|= bytes;
-        if (!charged) {
+        if (!reserved_backed) {
             std.debug.assert(self.wired_unreserved >= bytes);
             self.wired_unreserved -|= bytes;
         }
         _ = self.epoch.fetchAdd(1, .release);
     }
 
-    /// Updates `wired_limit` (must be `<= budget`); returns the previous `wired_limit`.
+    /// Updates `wired_limit` (must be `<= budget`); returns the previous effective `wired_limit`.
     /// Bumps `epoch` when growing so denied/unwired slots re-probe.
     pub fn setWiredLimit(self: *MemoryLedger, limit_bytes: u64) Error!u64 {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (limit_bytes > self.budget) return Error.MemoryBudgetExceeded;
-        const prev = self.wired_limit;
-        self.wired_limit = limit_bytes;
+        const prev = self.effectiveWiredLimitLocked();
+        self.explicit_wired_limit = limit_bytes;
         if (limit_bytes > prev) _ = self.epoch.fetchAdd(1, .release);
         return prev;
+    }
+
+    /// Updates `wired_limit` (must be `<= budget`) and returns the previous explicit limit
+    /// (`0` if never explicitly set, matching MLX `mlx_set_wired_limit` parity without a
+    /// duplicate shadow atomic on `Runtime`, `#1121` P3).
+    pub fn setWiredLimitReturningExplicit(self: *MemoryLedger, limit_bytes: u64) Error!u64 {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (limit_bytes > self.budget) return Error.MemoryBudgetExceeded;
+        const prev_effective = self.effectiveWiredLimitLocked();
+        const prev_explicit = self.explicit_wired_limit orelse 0;
+        self.explicit_wired_limit = limit_bytes;
+        if (limit_bytes > prev_effective) _ = self.epoch.fetchAdd(1, .release);
+        return prev_explicit;
+    }
+
+    /// Resets `wired_limit` back to full device `budget` and clears explicit-limit history
+    /// (called on `Runtime` shutdown so a tight `mlx_set_wired_limit` cannot outlive its
+    /// `Runtime` and the next `Runtime`'s first `mlx_set_wired_limit` sees `prev == 0`).
+    pub fn resetWiredLimitToDefault(self: *MemoryLedger) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const prev_effective = self.effectiveWiredLimitLocked();
+        self.explicit_wired_limit = null;
+        if (self.budget > prev_effective) _ = self.epoch.fetchAdd(1, .release);
     }
 
     /// Adds backend rounding excess to `reserved` in all build modes (P1-4, R6).

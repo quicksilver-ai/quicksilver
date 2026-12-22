@@ -4312,7 +4312,7 @@ test "teardown r3 H7 (cores): SlabPool core and ConstRingCore stay alive until l
         const pb2 = try pool.acquireForGpu(4096);
 
         // Close pool while 2 slabs are still checked out: core MUST remain alive (unpoisoned).
-        pool.closeAndRelease();
+        pool.deinit();
         try std.testing.expect(!pool.isPoisonedForTest());
 
         // First late release frees `pb1` immediately (not re-pooled); core stays alive for `pb2`.
@@ -4462,12 +4462,12 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         try std.testing.expectError(Error.OutOfMemory, pool.acquireForGpu(4096));
         FakeBackend.g_fail_alloc.store(false, .release);
 
-        // `checked_out` MUST have rolled back to 0, so `closeAndRelease()` immediately destroys & poisons core!
-        pool.closeAndRelease();
+        // `checked_out` MUST have rolled back to 0, so `deinit()` immediately destroys & poisons core!
+        pool.deinit();
         try std.testing.expect(pool.isPoisonedForTest());
     }
 
-    // 2. Kills mutant a5 (`SlabPool.closeAndRelease` / `deinitBucketSlabLocked` skips evict+commit before purge).
+    // 2. Kills mutant a5 (`SlabPool.deinit` / `deinitBucketSlabLocked` skips evict+commit before purge).
     {
         FakeBackend.reset();
         const dev: qs.Device = .{ .vt = &FakeBackend.vt_with_handler, .raw = @ptrFromInt(0x1000), .info = .{ .backend = .metal }, .env = try qs.config.snapshot(), .facts = try sharedFakeFacts() };
@@ -4477,7 +4477,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
 
         const pool = try qs.pool.SlabPool.createHeapForTest(std.testing.allocator, dev, stream, hc);
         const pb = try pool.acquireForGpu(4096);
-        try std.testing.expect(pb.buf.isResident());
+        try std.testing.expect(pb.buf.isWired());
         pool.release(pb); // sits resident and sole-idle in bucket
 
         // Close owner gate first (exact Runtime.deinitInPlace order) and reset order counters.
@@ -4490,7 +4490,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         FakeBackend.g_last_commit_seq.store(0, .release);
         FakeBackend.g_last_purge_seq.store(0, .release);
 
-        pool.closeAndRelease();
+        pool.deinit();
         try std.testing.expect(pool.isPoisonedForTest());
         try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_removes.load(.acquire));
         try std.testing.expectEqual(@as(u32, 1), FakeBackend.g_residency_commits.load(.acquire));
@@ -4543,7 +4543,7 @@ test "teardown r3 review: failed alloc balances checked_out (a4), teardown evict
         defer hc.destroy();
 
         var buf = try qs.Buffer.allocWithHoldContext(dev, 4096, hc);
-        try std.testing.expect(buf.tryMakeResident());
+        try std.testing.expect(buf.wire());
         hc.closeOwner();
 
         const rel_before = FakeBackend.g_buf_releases.load(.acquire);

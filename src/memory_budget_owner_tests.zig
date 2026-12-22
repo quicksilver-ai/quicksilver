@@ -366,7 +366,7 @@ test "#1056 (N3): wiredHeadroom prevents futile SlabPool trim when reserved fill
     // Pool one idle wired 64 KiB slab.
     const pb1 = try pool.acquireForGpu(SLAB);
     defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
-    try std.testing.expect(pb1.buf.isResident());
+    try std.testing.expect(pb1.buf.isWired());
     pool.release(pb1);
 
     // Reserve 9 * SLAB -> only 1 * SLAB of budget remains for unreserved wiring (`wiredHeadroom == 0`).
@@ -378,14 +378,14 @@ test "#1056 (N3): wiredHeadroom prevents futile SlabPool trim when reserved fill
     const rems_before = FakePool.rems.load(.acquire);
     const pb2 = try pool.acquireExactIdle(2 * SLAB);
     defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
-    try std.testing.expect(!pb2.buf.isResident());
+    try std.testing.expect(!pb2.buf.isWired());
     try std.testing.expectEqual(rems_before, FakePool.rems.load(.acquire));
     try std.testing.expectEqual(@as(u64, SLAB), facts.ledger.wiredBytes());
 
     // Acquiring 1 * SLAB CAN fit by trimming idle pb1 -> evicts pb1 and wires pb3.
     const pb3 = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb3.buf.ptr.?[0..pb3.buf.len]);
-    try std.testing.expect(pb3.buf.isResident());
+    try std.testing.expect(pb3.buf.isWired());
     try std.testing.expectEqual(rems_before + 1, FakePool.rems.load(.acquire));
     try std.testing.expectEqual(@as(u64, SLAB), facts.ledger.wiredBytes());
     pool.release(pb3);
@@ -399,7 +399,7 @@ test "#1056 (N3): wiredHeadroom prevents futile SlabPool trim when reserved fill
     res9.release();
     const pb_idle = try pool.acquireForGpu(SLAB);
     defer if (!pb_idle.from_pool) std.heap.c_allocator.free(pb_idle.buf.ptr.?[0..pb_idle.buf.len]);
-    try std.testing.expect(pb_idle.buf.isResident());
+    try std.testing.expect(pb_idle.buf.isWired());
     pool.release(pb_idle);
     try std.testing.expect(facts.ledger.tryReserveWired(2 * SLAB, true));
     defer facts.ledger.releaseWired(2 * SLAB, true);
@@ -409,7 +409,7 @@ test "#1056 (N3): wiredHeadroom prevents futile SlabPool trim when reserved fill
     const rems_before_charged = FakePool.rems.load(.acquire);
     const pb4 = try pool.acquireExactIdle(2 * SLAB);
     defer std.heap.c_allocator.free(pb4.buf.ptr.?[0..pb4.buf.len]);
-    try std.testing.expect(!pb4.buf.isResident());
+    try std.testing.expect(!pb4.buf.isWired());
     try std.testing.expectEqual(rems_before_charged, FakePool.rems.load(.acquire));
     try std.testing.expectEqual(@as(u64, 3 * SLAB), facts.ledger.wiredBytes());
     pool.release(pb4);
@@ -477,9 +477,9 @@ test "#1056 (D1/D5): two Contexts share one DeviceFacts ceiling and late drop co
     var b1 = try ctx1.allocBuffer(SLAB);
     var b2 = try ctx2.allocBuffer(SLAB);
     var b3 = try ctx2.allocBuffer(SLAB);
-    try std.testing.expect(b1.tryMakeResident());
-    try std.testing.expect(b2.tryMakeResident());
-    try std.testing.expect(!b3.tryMakeResident()); // shared 2*SLAB ceiling reached across ctx1 + ctx2!
+    try std.testing.expect(b1.wire());
+    try std.testing.expect(b2.wire());
+    try std.testing.expect(!b3.wire()); // shared 2*SLAB ceiling reached across ctx1 + ctx2!
     try std.testing.expectEqual(@as(u64, 2 * SLAB), facts.ledger.wiredBytes());
 
     // Retain b1's hold across ctx1.deinit() so BufferHold.drop runs AFTER ctx1's owner gate closes.
@@ -494,7 +494,7 @@ test "#1056 (D1/D5): two Contexts share one DeviceFacts ceiling and late drop co
     try std.testing.expectEqual(@as(u64, SLAB), facts.ledger.wiredBytes());
 
     // Freed headroom lets ctx2 wire b3!
-    try std.testing.expect(b3.tryMakeResident());
+    try std.testing.expect(b3.wire());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), facts.ledger.wiredBytes());
 
     b3.deinit();
@@ -1318,22 +1318,22 @@ test "#1121 P1 (M06/G2): Buffer.evict EvictResult, ResidencyPolicy.never, and Re
     try std.testing.expectEqual(qs.EvictResult{ .was_wired = false, .safe_to_purge = true }, b1.evict());
 
     // 2. Wired buffer while owner open -> was_wired=true, safe_to_purge=true; idempotent second call -> was_wired=false.
-    try std.testing.expect(b1.tryMakeResident());
+    try std.testing.expect(b1.wire());
     try std.testing.expectEqual(qs.ResidencyState.wired, b1.hold.?.residency_slot.state.load(.acquire));
     try std.testing.expectEqual(qs.EvictResult{ .was_wired = true, .safe_to_purge = true }, b1.evict());
     try std.testing.expectEqual(qs.ResidencyState.unwired, b1.hold.?.residency_slot.state.load(.acquire));
     try std.testing.expectEqual(qs.EvictResult{ .was_wired = false, .safe_to_purge = true }, b1.evict());
 
     // 3. syncWiredToLedger LIFO unwire transitions .wired -> .denied_tracked, and grow transitions back -> .wired.
-    try std.testing.expect(b1.tryMakeResident());
+    try std.testing.expect(b1.wire());
     _ = try facts.ledger.setWiredLimit(0);
     ctx.holdContext().syncWiredToLedger();
     try std.testing.expectEqual(qs.ResidencyState.denied_tracked, b1.hold.?.residency_slot.state.load(.acquire));
-    try std.testing.expect(!b1.isResident());
+    try std.testing.expect(!b1.isWired());
     _ = try facts.ledger.setWiredLimit(64 * 1024 * 1024);
     ctx.holdContext().syncWiredToLedger();
     try std.testing.expectEqual(qs.ResidencyState.wired, b1.hold.?.residency_slot.state.load(.acquire));
-    try std.testing.expect(b1.isResident());
+    try std.testing.expect(b1.isWired());
 
     // 4. ResidencyPolicy.never on allocBufferWithPolicy refuses wiring unconditionally.
     var lease = try facts.ledger.lease(PG, .device);
@@ -1345,12 +1345,12 @@ test "#1121 P1 (M06/G2): Buffer.evict EvictResult, ResidencyPolicy.never, and Re
     try std.testing.expect(!cov.wire());
     try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes()); // only b1
 
-    // 5. Wired buffer evicted AFTER closeOwner() -> was_wired=true, safe_to_purge=false (compat evictResidency == false).
+    // 5. Wired buffer evicted AFTER closeOwner() -> was_wired=true, safe_to_purge=false.
     var ctx2 = try qs.Context.initFromDeviceAndStream(alloc, dev, .{ .vt = &vt, .raw = @ptrCast(&spy) });
     defer ctx2.deinit();
     var b2 = try ctx2.allocBuffer(PG);
     defer b2.deinit();
-    try std.testing.expect(b2.tryMakeResident());
+    try std.testing.expect(b2.wire());
     ctx2.holdContext().closeOwner();
     try std.testing.expectEqual(qs.EvictResult{ .was_wired = true, .safe_to_purge = false }, b2.evict());
 }
@@ -1525,4 +1525,138 @@ test "#1121 P2 (M24 + discrete AlignedWeightArena): CUDA warmSpecsImpl requests 
     try std.testing.expectEqual(qs.MemoryDomain.device_local, CudaSpy.alloc_domains[1]);
     try std.testing.expectEqual(@as(usize, 1), CudaSpy.h2d_calls);
     try std.testing.expectEqualSlices(u8, &payload, CudaSpy.last_h2d_bytes[0..payload.len]);
+}
+
+test "#1121 P3: inline GpuHold(.external) single drop order, wireTracked auto-rewire, and MemoryLedger wired_limit ownership" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+
+    const OrderSpy = struct {
+        var events: [16]u8 = @splat(0);
+        var count: usize = 0;
+
+        fn push(code: u8) void {
+            if (count < events.len) {
+                events[count] = code;
+                count += 1;
+            }
+        }
+        fn resAdd(_: *anyopaque, _: *anyopaque) void {
+            push('A');
+        }
+        fn resRem(_: *anyopaque, _: *anyopaque) void {
+            push('R');
+        }
+        fn resCommit(_: *anyopaque) void {
+            push('C');
+        }
+        var next_buf_id: usize = 0xD000_0000;
+        fn bufAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) Error!hal.RawBuffer {
+            next_buf_id += 0x1000;
+            return .{ .raw = @ptrFromInt(next_buf_id), .host_ptr = null, .len = len, .domain = domain };
+        }
+        fn bufRelease(_: *anyopaque) void {
+            push('B');
+        }
+        fn extDtor(_: ?*anyopaque) callconv(.c) void {
+            push('D');
+        }
+        fn ownerDrop(ctx_ptr: ?*anyopaque) void {
+            push('O');
+            const c: *InlineBox = @ptrCast(@alignCast(ctx_ptr.?));
+            std.heap.c_allocator.destroy(c);
+        }
+
+        const InlineBox = struct {
+            gpu_hold: qs.buffer.GpuHold,
+        };
+    };
+    OrderSpy.count = 0;
+
+    var prof: qd.DeviceProfile = .{};
+    defer prof.deinit(alloc);
+    try prof.setField(alloc, .page_size, PG, .host);
+    try prof.setField(alloc, .total_memory_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .recommended_working_set_bytes, 4 * PG, .host);
+    try prof.setField(alloc, .unified_memory, true, .host);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    var vt = hal.stubVTable(.metal);
+    vt.bufferAlloc = OrderSpy.bufAlloc;
+    vt.residencyAdd = OrderSpy.resAdd;
+    vt.residencyRemove = OrderSpy.resRem;
+    vt.residencyCommit = OrderSpy.resCommit;
+    vt.bufferRelease = OrderSpy.bufRelease;
+
+    var ctx = try qs.Context.initForTest(alloc, &vt, facts);
+    defer ctx.deinit();
+
+    // 1. MemoryLedger single-owner explicit wired_limit parity (no Runtime shadow atomic):
+    //    first call returns 0; over-budget call refuses without mutating; reset restores budget + prev==0.
+    try std.testing.expectEqual(@as(u64, 4 * PG), facts.ledger.wiredLimit());
+    try std.testing.expectEqual(@as(u64, 0), try facts.ledger.setWiredLimitReturningExplicit(0));
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredLimit());
+    try std.testing.expectError(Error.MemoryBudgetExceeded, facts.ledger.setWiredLimitReturningExplicit(5 * PG));
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredLimit());
+
+    // 2. Inline GpuHold(.external): wireTracked under limit=0 enters .denied_tracked; raising limit
+    //    auto-wires via syncWiredToLedger; release runs exact order: R -> C -> B -> D -> O.
+    const box = try std.heap.c_allocator.create(OrderSpy.InlineBox);
+    const fake_raw: *anyopaque = @ptrFromInt(0xCAFE_0000);
+    box.* = .{
+        .gpu_hold = qs.buffer.GpuHold.initExternalInline(
+            &vt,
+            fake_raw,
+            PG,
+            ctx.holdContext(),
+            .allow,
+            @ptrFromInt(0xBEEF_0000),
+            OrderSpy.extDtor,
+            OrderSpy.ownerDrop,
+            @ptrCast(box),
+        ),
+    };
+
+    try std.testing.expect(!box.gpu_hold.wireTracked());
+    try std.testing.expectEqual(qs.ResidencyState.denied_tracked, box.gpu_hold.residency_slot.state.load(.acquire));
+
+    try std.testing.expectEqual(@as(u64, 0), try facts.ledger.setWiredLimitReturningExplicit(2 * PG));
+    ctx.holdContext().syncWiredToLedger();
+    try std.testing.expect(box.gpu_hold.isWired());
+    try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes());
+
+    // Reset events before release so we assert the exact drop sequence: R -> C -> B -> D -> O.
+    OrderSpy.count = 0;
+    box.gpu_hold.hold.release();
+    try std.testing.expectEqualStrings("RCBDO", OrderSpy.events[0..OrderSpy.count]);
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
+
+    // 3. resetWiredLimitToDefault restores budget and resets explicit return to 0.
+    try std.testing.expectEqual(@as(u64, 2 * PG), try facts.ledger.setWiredLimitReturningExplicit(PG));
+    facts.ledger.resetWiredLimitToDefault();
+    try std.testing.expectEqual(@as(u64, 4 * PG), facts.ledger.wiredLimit());
+    try std.testing.expectEqual(@as(u64, 0), try facts.ledger.setWiredLimitReturningExplicit(2 * PG));
+
+    // 4. Buffer.evictAtOwnerTeardown works both before closeOwner() (live gate) and after closeOwner()
+    //    (direct owner-teardown eviction + commit).
+    var live_buf = try ctx.allocBuffer(PG);
+    defer live_buf.deinit();
+    try std.testing.expect(live_buf.wire());
+    OrderSpy.count = 0;
+    live_buf.evictAtOwnerTeardown();
+    try std.testing.expect(!live_buf.isWired());
+    try std.testing.expectEqualStrings("RC", OrderSpy.events[0..OrderSpy.count]);
+
+    var closed_ctx = try qs.Context.initForTest(alloc, &vt, facts);
+    defer closed_ctx.deinit();
+    var td_buf = try closed_ctx.allocBuffer(PG);
+    defer td_buf.deinit();
+    try std.testing.expect(td_buf.wire());
+    closed_ctx.holdContext().closeOwner();
+    OrderSpy.count = 0;
+    td_buf.evictAtOwnerTeardown();
+    try std.testing.expect(!td_buf.isWired());
+    try std.testing.expectEqualStrings("RC", OrderSpy.events[0..OrderSpy.count]);
 }

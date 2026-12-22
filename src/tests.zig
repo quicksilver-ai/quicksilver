@@ -1951,9 +1951,9 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
 
     const ext_buf: *anyopaque = @ptrFromInt(0x7000);
     var ext_slot: qs.lifecycle.hold.ResidencySlot = .{};
-    try std.testing.expect(ctx.holdContext().admitSlot(&ext_slot, ext_buf, 4096, false, false));
+    try std.testing.expect(ctx.holdContext().wireSlot(&ext_slot, ext_buf, 4096, .{}));
     try std.testing.expectEqual(ext_buf, Rec.last_res_add_buf.?);
-    try std.testing.expect(ctx.holdContext().evictSlot(&ext_slot));
+    try std.testing.expect(ctx.holdContext().evictSlotDetailed(&ext_slot).safe_to_purge);
     try std.testing.expectEqual(ext_buf, Rec.last_res_rem_buf.?);
     try std.testing.expectEqual(@as(usize, 1), Rec.res_add_calls);
     try std.testing.expectEqual(@as(usize, 1), Rec.res_rem_calls);
@@ -2100,8 +2100,8 @@ test "PG-V2a T5 (#531): headless recording vtable observes every SlabPool and Co
         };
         defer p_ctx.deinit();
         var p_slot: qs.lifecycle.hold.ResidencySlot = .{};
-        try std.testing.expect(!p_ctx.holdContext().admitSlot(&p_slot, ext_buf, 4096, false, false));
-        try std.testing.expect(p_ctx.holdContext().evictSlot(&p_slot));
+        try std.testing.expect(!p_ctx.holdContext().wireSlot(&p_slot, ext_buf, 4096, .{}));
+        try std.testing.expect(p_ctx.holdContext().evictSlotDetailed(&p_slot).safe_to_purge);
         p_ctx.commitResidency();
         _ = try p_ctx.wraps.wrapExternal(p_dev, backing.ptr, backing.len);
         p_ctx.invalidateExternalRange(backing.ptr, backing.len);
@@ -10189,15 +10189,15 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     defer std.heap.c_allocator.free(pb1.buf.ptr.?[0..pb1.buf.len]);
     const pb2 = try pool.acquireForGpu(SLAB);
     defer std.heap.c_allocator.free(pb2.buf.ptr.?[0..pb2.buf.len]);
-    try std.testing.expect(pb1.buf.isResident());
-    try std.testing.expect(pb2.buf.isResident());
+    try std.testing.expect(pb1.buf.isWired());
+    try std.testing.expect(pb2.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
 
     // 2. While both are checked out (no idle cached slabs to unwire), a 3rd 64 KiB slab allocates
     //    cleanly but stays non-resident so total resident bytes NEVER exceed budget.
     const pb3 = try pool.acquireForGpu(SLAB);
     defer std.heap.c_allocator.free(pb3.buf.ptr.?[0..pb3.buf.len]);
-    try std.testing.expect(!pb3.buf.isResident());
+    try std.testing.expect(!pb3.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
 
     // 3. Return pb1 to the pool (now idle). Acquiring a new exact 64 KiB slab MUST automatically
@@ -10205,7 +10205,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     pool.release(pb1);
     const pb4 = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb4.buf.ptr.?[0..pb4.buf.len]);
-    try std.testing.expect(pb4.buf.isResident());
+    try std.testing.expect(pb4.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
     try std.testing.expect(FakeRes.removes.load(.acquire) >= 1);
 
@@ -10213,7 +10213,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     const removes_before_over = FakeRes.removes.load(.acquire);
     const pb_over = try pool.acquireExactIdle(4 * SLAB);
     defer std.heap.c_allocator.free(pb_over.buf.ptr.?[0..pb_over.buf.len]);
-    try std.testing.expect(!pb_over.buf.isResident());
+    try std.testing.expect(!pb_over.buf.isWired());
     try std.testing.expectEqual(@as(u64, 2 * SLAB), hc.wiredBytes());
     try std.testing.expectEqual(removes_before_over, FakeRes.removes.load(.acquire));
 
@@ -10226,15 +10226,15 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     pool.release(pb3);
     pool.trimResidencyToLimit(0);
     try std.testing.expectEqual(@as(u64, SLAB), hc.wiredBytes());
-    try std.testing.expect(pb4.buf.isResident());
+    try std.testing.expect(pb4.buf.isWired());
     _ = try res_led.setWiredLimit(0);
     hc.syncWiredToLedger();
     try std.testing.expectEqual(@as(u64, 0), hc.wiredBytes());
-    try std.testing.expect(!pb4.buf.isResident());
+    try std.testing.expect(!pb4.buf.isWired());
     _ = try res_led.setWiredLimit(SLAB);
     hc.syncWiredToLedger();
     try std.testing.expectEqual(@as(u64, SLAB), hc.wiredBytes());
-    try std.testing.expect(pb4.buf.isResident());
+    try std.testing.expect(pb4.buf.isWired());
 
     // 6. `trimForMemoryLimit`: `0` means no limit (no-op); non-zero evicts cached pooled slabs
     //    down to limit without changing cacheLimit().
@@ -10266,7 +10266,7 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     hc.syncWiredToLedger();
     const pb_busy = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb_busy.buf.ptr.?[0..pb_busy.buf.len]);
-    try std.testing.expect(pb_busy.buf.isResident());
+    try std.testing.expect(pb_busy.buf.isWired());
     const busy_hold = pb_busy.buf.ownerHold().?;
     var busy_hl: qs.lifecycle.hold.HoldList = .{ .is_timeline = true };
     errdefer busy_hl.releaseAllOpen();
@@ -10274,13 +10274,13 @@ test "residency #554: HoldContext residency budget, SlabPool idle unwiring, memo
     pool.release(pb_busy); // back in bucket, but still has open_holds == 1 (not sole-idle)
     const pb_idle_victim = try pool.acquireExactIdle(SLAB);
     defer std.heap.c_allocator.free(pb_idle_victim.buf.ptr.?[0..pb_idle_victim.buf.len]);
-    try std.testing.expect(pb_idle_victim.buf.isResident());
+    try std.testing.expect(pb_idle_victim.buf.isWired());
     pool.release(pb_idle_victim); // sole-idle in bucket
 
     pool.trimResidencyToLimit(0);
     // Only the sole-idle slab unwired; busy pooled slab (`SLAB`) and checked-out `pb4` (`SLAB`) remain resident.
-    try std.testing.expect(pb_busy.buf.isResident());
-    try std.testing.expect(!pb_idle_victim.buf.isResident());
+    try std.testing.expect(pb_busy.buf.isWired());
+    try std.testing.expect(!pb_idle_victim.buf.isWired());
     busy_hl.releaseAllOpen();
 
     // 9. Release remaining buffers + teardown drains `hc.wiredBytes()` cleanly to 0.
