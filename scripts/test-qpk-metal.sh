@@ -27,7 +27,7 @@ trap 'rm -rf "$tmp"' EXIT
 ZIG="${ZIG:-zig}"
 CC="${CC:-cc}"
 
-(cd "$root" && "$ZIG" build metal-plugin-abi-guard -Doptimize=ReleaseFast -Dprecompile-metal=false --prefix "$tmp/guard-out")
+(cd "$root" && "$ZIG" build metal-plugin-abi-guard -Dprecompile-metal=false --prefix "$tmp/guard-out")
 guard="$tmp/guard-out/bin/metal-plugin-abi-guard"
 test -x "$guard"
 

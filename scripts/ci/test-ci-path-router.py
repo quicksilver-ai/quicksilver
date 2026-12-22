@@ -257,6 +257,7 @@ class CiPathRouterTests(unittest.TestCase):
             "RES_PLAN": "success",
             "RUN_BUILDS": "true",
             "RES_STATIC": "success",
+            "RES_TSAN": "success",
             "RES_FSOPEN": "success",
             "RES_QPK": "success",
             "RES_QPK_PROJECTS": "success",
@@ -265,6 +266,7 @@ class CiPathRouterTests(unittest.TestCase):
             **base_lin,
             "RUN_BUILDS": "false",
             "RES_STATIC": "skipped",
+            "RES_TSAN": "skipped",
             "RES_FSOPEN": "skipped",
             "RES_QPK": "skipped",
             "RES_QPK_PROJECTS": "skipped",
@@ -276,6 +278,7 @@ class CiPathRouterTests(unittest.TestCase):
         self.assertNotEqual(run_agg(linux_script, {**base_lin, "RUN_BUILDS": ""}), 0)
         for bad in ("failure", "cancelled", "skipped", ""):
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_STATIC": bad}), 0)
+            self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_TSAN": bad}), 0)
             self.assertNotEqual(run_agg(linux_script, {**base_lin, "RES_QPK": bad}), 0)
 
     def test_08_ci_yml_wires_all_skippable_jobs_and_pr_fast_gate_docs_only(self) -> None:
@@ -293,6 +296,7 @@ class CiPathRouterTests(unittest.TestCase):
             "macos-cpu",
             "macos-gpu",
             "static-checks-linux",
+            "tsan-linux",
             "fsopen-core-linux",
             "quickpack-linux",
             "quickpack-projects-linux",
