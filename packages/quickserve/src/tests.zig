@@ -150,6 +150,14 @@ const FakeEngineState = struct {
         return false;
     }
 
+    fn deliverFinished(self: *FakeEngineState, job: FakeJob, fin: *const qe.Event) void {
+        // Increment BEFORE delivering `.finished` so `RequestBridge.finished_atomic`'s
+        // release/acquire synchronization establishes a happens-before edge to callers
+        // that drain via `waitFinished()` / `srv_thread.join()`.
+        _ = self.finished_count.fetchAdd(1, .acq_rel);
+        _ = job.sink.event(job.sink.ctx, job.id, fin);
+    }
+
     fn runJob(self: *FakeEngineState, job: FakeJob) void {
         if (job.cancelled) {
             const fin: qe.Event = .{
@@ -157,8 +165,7 @@ const FakeEngineState = struct {
                 .reason = .cancelled,
                 .prompt_tokens = job.prompt_len,
             };
-            _ = job.sink.event(job.sink.ctx, job.id, &fin);
-            _ = self.finished_count.fetchAdd(1, .acq_rel);
+            self.deliverFinished(job, &fin);
             return;
         }
 
@@ -173,8 +180,7 @@ const FakeEngineState = struct {
                 .reason = .stop,
                 .prompt_tokens = job.prompt_len,
             };
-            _ = job.sink.event(job.sink.ctx, job.id, &fin);
-            _ = self.finished_count.fetchAdd(1, .acq_rel);
+            self.deliverFinished(job, &fin);
             return;
         }
 
@@ -185,8 +191,7 @@ const FakeEngineState = struct {
                 .verdict = qe.Verdict.refuse(.failed, "simulated engine fault"),
                 .prompt_tokens = job.prompt_len,
             };
-            _ = job.sink.event(job.sink.ctx, job.id, &fin);
-            _ = self.finished_count.fetchAdd(1, .acq_rel);
+            self.deliverFinished(job, &fin);
             return;
         }
 
@@ -202,8 +207,7 @@ const FakeEngineState = struct {
                 .reason = .stop,
                 .prompt_tokens = job.prompt_len,
             };
-            _ = job.sink.event(job.sink.ctx, job.id, &fin);
-            _ = self.finished_count.fetchAdd(1, .acq_rel);
+            self.deliverFinished(job, &fin);
             return;
         }
 
@@ -271,8 +275,7 @@ const FakeEngineState = struct {
             .reason = reason,
             .prompt_tokens = job.prompt_len,
         };
-        _ = job.sink.event(job.sink.ctx, job.id, &fin);
-        _ = self.finished_count.fetchAdd(1, .acq_rel);
+        self.deliverFinished(job, &fin);
     }
 };
 
@@ -1052,45 +1055,54 @@ test "http: concurrent streaming requests and mid-stream disconnect cancellation
             }
         }
 
-        fn runDisconnect(io_arg: std.Io, p: u16) void {
+        fn runDisconnect(io_arg: std.Io, p: u16, disc_ok: *std.atomic.Value(u32)) void {
             const addr = std.Io.net.IpAddress{ .ip4 = .loopback(p) };
             const stream = addr.connect(io_arg, .{ .mode = .stream }) catch return;
+            defer stream.close(io_arg);
             var wbuf: [512]u8 = undefined;
             var sw = stream.writer(io_arg, &wbuf);
             const body = "{\"model\":\"conc-model\",\"prompt\":\"a\",\"stream\":true}";
             sw.interface.print(
                 "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
                 .{ p, body.len, body },
-            ) catch {
-                stream.close(io_arg);
-                return;
-            };
-            sw.interface.flush() catch {
-                stream.close(io_arg);
-                return;
-            };
-            // Read just enough to get response headers / first chunk, then abruptly drop TCP!
+            ) catch return;
+            sw.interface.flush() catch return;
+            // Read the response status line (proving the server submitted the job and started
+            // streaming), then abruptly drop TCP to exercise mid-stream disconnect cancellation.
             var rbuf: [256]u8 = undefined;
             var sr = stream.reader(io_arg, &rbuf);
-            _ = sr.interface.peekGreedy(1) catch {};
-            stream.close(io_arg);
+            var line_buf: [64]u8 = undefined;
+            var got: usize = 0;
+            while (got < line_buf.len) {
+                const n = sr.interface.readSliceShort(line_buf[got..]) catch break;
+                if (n == 0) break;
+                got += n;
+                if (std.mem.indexOfScalar(u8, line_buf[0..got], '\n') != null) break;
+            }
+            if (std.mem.startsWith(u8, line_buf[0..got], "HTTP/1.1 200")) {
+                _ = disc_ok.fetchAdd(1, .acq_rel);
+            }
         }
     };
 
     var ok_count: std.atomic.Value(u32) = .init(0);
+    var disc_ok: std.atomic.Value(u32) = .init(0);
     var threads: [4]std.Thread = undefined;
     threads[0] = try std.Thread.spawn(.{}, ClientWorker.runFull, .{ gpa, io, port, &ok_count });
     threads[1] = try std.Thread.spawn(.{}, ClientWorker.runFull, .{ gpa, io, port, &ok_count });
-    threads[2] = try std.Thread.spawn(.{}, ClientWorker.runDisconnect, .{ io, port });
-    threads[3] = try std.Thread.spawn(.{}, ClientWorker.runDisconnect, .{ io, port });
+    threads[2] = try std.Thread.spawn(.{}, ClientWorker.runDisconnect, .{ io, port, &disc_ok });
+    threads[3] = try std.Thread.spawn(.{}, ClientWorker.runDisconnect, .{ io, port, &disc_ok });
 
     for (&threads) |t| t.join();
+    const submitted_before_stop = fake.submit_count.load(.acquire);
 
     srv.stop();
     srv_thread.join();
     srv.deinit();
 
     try std.testing.expectEqual(@as(u32, 2), ok_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), disc_ok.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), submitted_before_stop);
     // All 4 submitted jobs must deliver `finished`, and disconnect paths must invoke cancel.
     try std.testing.expectEqual(@as(u32, 4), fake.finished_count.load(.acquire));
     try std.testing.expect(fake.cancel_count.load(.acquire) >= 4);
