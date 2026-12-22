@@ -559,7 +559,21 @@ test "gpu: denseSdpaSplitKBf16 contract rejects undersized/wrong-dtype/strided p
 // #667 quickgroup-elem Slice 5b: all 12 remaining kernels in qs_elem_nn_sdpa.qk.hpp
 // (qs_conv1d_{bf16,f32}, qs_encode_fp8, qs_gated_delta, qs_ln_{f32,f16,bf16},
 //  qs_sdpa_masked_{bf16,mlx_bf16,mlx_f32,mlx_2pass_1_bf16,mlx_2pass_2_bf16})
+// All outputs are checked 0-ULP bit-exact against Stock MLX 0.33.0 on non-dyadic inputs.
 // ============================================================================
+
+fn elemSlice5bSm64(x_in: u64) u64 {
+    var x = x_in +% 0x9E3779B97F4A7C15;
+    x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9;
+    x = (x ^ (x >> 27)) *% 0x94D049BB133111EB;
+    return x ^ (x >> 31);
+}
+
+fn elemSlice5bNdF32(seed: u64, i: usize) f32 {
+    const bits24: u32 = @intCast(elemSlice5bSm64(seed +% @as(u64, @intCast(i))) >> 40);
+    const t: f32 = @as(f32, @floatFromInt(bits24)) * @as(f32, 0x1p-23) - 1.0;
+    return t / @as(f32, 1.3);
+}
 
 fn elemSlice5bReadF32(arr: qs.mlx.mlx_array, n: usize) ![]const f32 {
     const m = qs.mlx;
@@ -589,101 +603,538 @@ fn elemSlice5bReadU8(arr: qs.mlx.mlx_array, n: usize) ![]const u8 {
     return (m.mlx_array_data_uint8(arr) orelse return error.TestUnexpectedResult)[0..n];
 }
 
-test "gpu: #667 qs_elem_slice5b conv1d (bf16 + f32, stride/pad/dilation/groups) exact vs CPU" {
+fn elemSlice5bExpectExactF32Bits(want: []const u32, got: []const f32) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try std.testing.expectEqual(w, @as(u32, @bitCast(g)));
+    }
+}
+
+fn elemSlice5bExpectExactF16Bits(want: []const u16, got: []const f16) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try std.testing.expectEqual(w, @as(u16, @bitCast(g)));
+    }
+}
+
+const elem_slice5b_mlx_conv1d_f32 = [_]u32{
+    0xbc8cd715, 0x3da99cb6, 0x3ed44697, 0xbf152bd2, 0xbd9ee5dc, 0xbe992fd3, 0xbe905e59, 0x3f120ede,
+    0xbe88bc73, 0x3d991d68, 0xbe286e1f, 0x3d3fcdd3, 0xbc5bf9f5, 0x3ec66577, 0x3dea51e8, 0xbe4e1109,
+    0xbe7321d9, 0x3e9b9fbf, 0x3ed31f35, 0xbfa2957f, 0xbf0323d4, 0x3d156d2e, 0x3e2897f2, 0x3ea11a27,
+};
+
+const elem_slice5b_mlx_conv1d_bf16 = [_]u16{
+    0xbc8c, 0x3daa, 0x3ed4, 0xbf15, 0xbda0, 0xbe99, 0xbe90, 0x3f12, 0xbe89, 0x3d98, 0xbe28, 0x3d3a,
+    0xbc68, 0x3ec7, 0x3dea, 0xbe4e, 0xbe75, 0x3e9c, 0x3ed2, 0xbfa2, 0xbf04, 0x3d13, 0x3e28, 0x3ea1,
+};
+
+const elem_slice5b_mlx_gd_a_y = [_]u32{
+    0xbcc8b2ab, 0xbcaaefe3, 0x3c2a2249, 0xbc3d60b8, 0xbbbc55d3, 0xbc74d819, 0x3ba9a869, 0xbc9fff20,
+    0x3cc687d5, 0xbcc997b3, 0x3c1b183f, 0x3c9d7083, 0xbe36751a, 0x3f194e5c, 0xbe8ea982, 0xbf1fa385,
+    0x3e33d0b0, 0x3efd4e00, 0xbe91cf5c, 0x3f0843c1, 0xbe91557a, 0xbe8227f9, 0x3e79dd6c, 0xbdd2d29e,
+    0x3e71473f, 0xbe47d61e, 0xbe83fab4, 0x3e8123eb, 0x3c089db6, 0x3ea2d653, 0xbcf8c6a6, 0x3d2dee2a,
+    0x3c5d1e4e, 0x3e17c8ee, 0xbdb78b01, 0xbd98a73f, 0xbea4130d, 0x3da6754d, 0x3ddd0ee4, 0xbee9ec58,
+    0x3dd3bbdc, 0x3e4f725a, 0x3d87ede4, 0xbcc090bc, 0xbda86ee4, 0xbe013544, 0x3e0d80f9, 0xba7850b8,
+    0x3d9767e6, 0xbcb9aed0, 0xbdf673c6, 0x3df3a2d2, 0x3cb1c7a0, 0x3e08f9fa, 0x3c557168, 0x3c3bf24f,
+    0x3d9abfe0, 0x3c513a70, 0xbda4afa5, 0xbd94cf5e, 0xbdfa466c, 0xbde232a8, 0xbda90435, 0x3cc2e90e,
+    0xbdd439bc, 0x3d8d4a8e, 0xbdebe3d4, 0x3e02b976, 0xbe5bad24, 0xbe86485d, 0xbe0bb7be, 0x3d809e7e,
+    0xbd27547e, 0xbcd376f4, 0xbd44e093, 0xbcf3db40, 0x3d90fcfc, 0x3d18b099, 0x3d32fdc1, 0xbcfe1ef1,
+    0x3d788134, 0x3c4967d3, 0xbc1cd7f0, 0x3ba9f6a0, 0x3d7790b1, 0xbc72ab82, 0xbe1783dc, 0x3e1a3189,
+    0xbc9f61fb, 0xbc7d8dd8, 0xbe1f883e, 0xbd3846d7, 0xbe3cc940, 0x3e4f1aad, 0x3d46b116, 0xbc39998a,
+    0xbdb704e4, 0x3d330a9a, 0x3cf8f519, 0x3ca286f2, 0x3d4d43c4, 0x3d48ffce, 0x3c181828, 0xbe4c2e33,
+    0x3dcc1164, 0xbe14bff2, 0x3e03bf08, 0xbd276364, 0xbe2094f3, 0x3e9e3b25, 0xbc0c7e86, 0xbdadacba,
+    0xbe32c5b4, 0xbe8a8cc6, 0xbe4ca143, 0x3d5b7494, 0xbe7bd0b0, 0xbe5a15a9, 0x3d691939, 0xbbaa3730,
+    0x3d912c26, 0x3d36d0a3, 0xbd229307, 0x3c8add7e, 0x3c81a334, 0x3dabafdc, 0xbd86e785, 0x3d8e60e1,
+    0xbcc53bac, 0xbc2a999b, 0xbb17321a, 0x3bb4877b, 0xbd58625c, 0x3d8d3619, 0x3cc96be8, 0x3c315690,
+    0xbce4c84f, 0xbce9b6ce, 0xbc1704f0, 0xbc371dc0, 0xbd46cec2, 0xbb2e1050, 0x3ca853e4, 0x3c7ea458,
+    0xbc324886, 0x3dd4fe5e, 0xbc9a1d9a, 0x3d38acab, 0x3d925fc6, 0x3e153aa8, 0xbd9a4824, 0xbd53a13d,
+    0x3ccdd116, 0xbde7ffa2, 0x3dba0fa6, 0xbc5d00bd, 0x3cc9b581, 0xbe1511c9, 0xbd4676b8, 0x3e0041a2,
+    0xbe328fca, 0xbb943328, 0x3ea6af5a, 0xbd092924, 0x3e574621, 0xbeecf8a0, 0x3e8db070, 0xbe6c77ee,
+    0xbe4d1b89, 0x3e9b6776, 0x3e69a3ec, 0x3e78edb9, 0xbdb29420, 0xbd99fd8a, 0xbeaa15b1, 0x3e1bde1b,
+    0x3e2fa217, 0xbd89fa22, 0x3d89dcf4, 0x3e3bdf08, 0xbd0164bc, 0x3d40cff7, 0x3cafc5f4, 0x3d4ec8c2,
+    0x3d020884, 0xbbea5428, 0xbdcb1aaa, 0x3e2588ed, 0x3d763114, 0xbddf4b71, 0xbc0baf60, 0x3e18e684,
+};
+
+const elem_slice5b_mlx_gd_a_st = [_]u32{
+    0xbd8f2287, 0x3c9ede64, 0x3d936434, 0xbe037c51, 0x3e110397, 0x3cda2180, 0x3dbd201e, 0x3cee9977,
+    0xbbabdd90, 0xbd5f7908, 0x3d6fd4fa, 0xbe93f491, 0x3e787d67, 0x3e0a4c0b, 0x3e9ad071, 0x3d4db240,
+    0x3cec3eda, 0xbd905fdb, 0x3d7824b0, 0xbe8d0c7b, 0x3e4aeaad, 0x3d808581, 0x3e533ddd, 0x3dd4907e,
+    0xbd885c2e, 0xbc45ef36, 0x3c9cf6d1, 0xbd959199, 0x3e0f3c7d, 0x3d595afe, 0x3db77db4, 0xbc6db866,
+    0x3cd17ed6, 0x3d8ff223, 0xbd8c7474, 0x3e92548b, 0xbe8a7aa5, 0xbd9e7cd4, 0xbe6216ab, 0xbdb2910a,
+    0xbd370556, 0x3d9d6934, 0xbd2e8425, 0x3e7fdd20, 0xbe2f0ad0, 0xbd81e014, 0xbe47b8b1, 0xbdc10a9c,
+    0x3ca6a251, 0x3ba2fa54, 0xbd8a6d48, 0x3e18a1f5, 0xbde8b868, 0xbafebd40, 0xbd97778e, 0xbd8de618,
+    0xbd0e8722, 0xbc7f982c, 0x3d4f81a4, 0xbe2445f6, 0x3e1ff08a, 0x3d72c26a, 0x3e1612e6, 0x3d01109f,
+    0x3b3a207c, 0xbdb70991, 0xbe328f81, 0x3e2ec22c, 0x3ba25de0, 0x3e0bfc14, 0x3d7c5bf4, 0xbe34982b,
+    0xbce12cb0, 0x3da1d894, 0x3cbea9d8, 0x3de265b8, 0xbded35a7, 0xbd96fa46, 0xbe086e49, 0xbc62a332,
+    0x3d48487e, 0x3daf7e68, 0x3d95ee79, 0x3d7f4b44, 0xbe4f7ce0, 0xbe3d8c49, 0xbe6f67c6, 0x3dd881b6,
+    0x3d63e790, 0x3dac65fa, 0x3d1a3408, 0x3e12d326, 0xbe838e28, 0xbe48cbde, 0xbe939d31, 0x3d98d3db,
+    0x3d981f9e, 0x3b1d4250, 0x3d314d32, 0xbd91c638, 0xbd32a514, 0x3d5c5e7a, 0x3c47650c, 0x3bf751e0,
+    0x3d3ef13b, 0xbce11a88, 0x3cce87a4, 0x3c9c1454, 0x3c4e35b4, 0x3c801179, 0xbb8fd918, 0xbd5c8a7b,
+    0x3d278aea, 0xbded4936, 0x3b3ce930, 0xbb8e85c0, 0x3e5fc1dc, 0xbd5dc742, 0x3cec959c, 0xbe298c40,
+    0x3c23ef02, 0x3db7040b, 0x3c8ea385, 0xbdba935d, 0xbe2a6cb2, 0x3d8aa4dd, 0x3b851a10, 0x3e1332b0,
+    0x3d4378b5, 0x3d00264f, 0xbbcdd0a9, 0xbda4a17d, 0x3d3cdc83, 0x3d09ea44, 0x3d912eee, 0xbd22bce3,
+    0xbd415ae6, 0xbc6e38ea, 0xbc18bfa4, 0x3dca1589, 0xbcb4ac78, 0xbd00c0df, 0xbd4942dc, 0x3bbd01bc,
+    0x3cf69f59, 0xbe3124a5, 0x3cc2f471, 0x3da38b33, 0x3e554295, 0xbda60b04, 0xbd0d92cc, 0xbe38b88a,
+    0xbd1df5ca, 0xbe091507, 0x3d04d325, 0x3e3974ca, 0x3c8f4b10, 0xbd9f4160, 0xbe055447, 0xbd386c9b,
+    0x3d815688, 0xbe93a5de, 0x3d9786ce, 0x3e2015a2, 0x3e7ae4d1, 0xbde2bb6e, 0xbdd9878f, 0xbe7e52ea,
+    0x3da9a0f5, 0x3e9d1090, 0xbd0a473e, 0xbeaeb399, 0xbe473697, 0x3e4c463f, 0x3e594dfc, 0x3e3aa9ea,
+    0x3d0b7b39, 0x3e321a99, 0xbd452bef, 0xbe4a6676, 0xbced8e70, 0x3dbc3777, 0x3e1ff63a, 0x3d64615f,
+    0xbc90b18a, 0xbcd20820, 0x3ac83200, 0x3d211898, 0x3bb10670, 0xbcb00114, 0xbce181d2, 0xbb763bc0,
+    0x3d7c68fa, 0x3e174b63, 0x3e14d4a5, 0x3e3ead50, 0xbdb38b37, 0x3e7b4601, 0x3e544875, 0xbd83403a,
+    0xbd1d33d2, 0xbdf692d4, 0xbe488052, 0xbe6b0d72, 0x3d0dc3bb, 0xbe83910d, 0xbe6c38b0, 0x3d1a101f,
+    0xbd85f586, 0xbe173079, 0xbe2da0d6, 0xbe508f09, 0x3da2fea0, 0xbe85c4a6, 0xbe631122, 0x3d8ed38a,
+    0xbd2d6896, 0xbdc6919d, 0xbe29c685, 0xbe43685f, 0x3d1ecbfa, 0xbe66ffc5, 0xbe4bcfc7, 0x3d2cd4b0,
+    0x3d1522c8, 0x3cdbefe3, 0x3da180ec, 0x3da1ba20, 0xbce4a604, 0x3de8036d, 0x3dc1332f, 0xbd1aaabe,
+    0x3d831e12, 0x3cb5181e, 0x3db854af, 0x3db5ba9f, 0xbd75685e, 0x3e21f2cd, 0x3e010767, 0xbd840472,
+    0xbba77a40, 0x3dfeab70, 0x3e41bd1f, 0x3e5ee4b0, 0x3cd55326, 0x3e3d29d0, 0x3e3836d8, 0x3b1b0ff0,
+    0xbc2db92c, 0xbd581624, 0xbdfa9f14, 0xbdc607a0, 0xbd297d10, 0xbd8f23f1, 0xbd84e500, 0x3cd22e18,
+    0xbd3bd50e, 0xbe73dacf, 0xbddffdca, 0xbe30e8d7, 0x3dd26f5c, 0xbe53afee, 0xbe30ef83, 0x3d6477cd,
+    0xbd360cf5, 0x3c8f0456, 0xbc288cbb, 0x3cbf03be, 0x3cc102a0, 0xbc6def22, 0x3b5db990, 0x3d5f1b41,
+    0x3cd5a1c2, 0x3cede2f0, 0xbbb6c7dc, 0xbce4cac5, 0xbc886db5, 0xbc892759, 0xbce1f0b9, 0xbd2432d8,
+    0xbd2edd2e, 0x3b122a80, 0xbe1114fc, 0xbe0d4c3e, 0x3c5f89fe, 0xbe38d8fc, 0xbe2285be, 0x3d1d5d23,
+    0x3c5156c4, 0x3d407e75, 0x3d0ee624, 0xbd3fb266, 0x3b864e6c, 0x3c8652ce, 0x3dfd5011, 0xbd9c983e,
+    0x3d29f9fc, 0xbd760cf2, 0xbb14b1a0, 0x3c872114, 0xbb3d73a0, 0xbd7dfcb9, 0xbd96b880, 0x3daa434e,
+    0xbc0df296, 0xbd3ec3c1, 0xbcb63679, 0x3cfc76aa, 0x3b6d2468, 0x3b4f5638, 0xbdc0544c, 0x3d5a3fd8,
+    0xbd87e2ec, 0xbd6f6ece, 0xbdf77dc4, 0x3dc026ae, 0xbcf0d244, 0x3c01daa8, 0xbe700eb1, 0x3e17b13a,
+    0x3d60017b, 0xbd67df32, 0x3c100ed2, 0xbcd6b3c0, 0x3b487388, 0xbcb7d0aa, 0x3b0c4f60, 0x3d408362,
+    0xbcb359e0, 0xbc9a6d79, 0xbc273c18, 0x3c18a938, 0x3c2de3cc, 0x3d350b0f, 0xbd0c3b56, 0xbb169b14,
+    0xbdd64685, 0x3dd65057, 0x3ceb2164, 0x3c4a4fe0, 0x3ce349c8, 0x3df0d6a9, 0x3d8732b7, 0xbe2fb6bb,
+    0x3d228d8d, 0xbe0b2112, 0xbe3d9a0f, 0x3d9a4d45, 0xbdb19dbe, 0xbe0aee84, 0xbe8e18f6, 0x3eb1235f,
+    0xbc954805, 0xbc887588, 0xbdfe98e0, 0x3d17d080, 0xbd7912a6, 0xbd224f52, 0xbdda5ee6, 0x3e1604fc,
+    0x3db8652a, 0x3d28fb78, 0x3e780eb2, 0xbe142ad5, 0x3dce8657, 0x3d8f20b9, 0x3eabdbb5, 0xbe940ade,
+    0xbdbf829c, 0x3c6e0984, 0xbd8c58c5, 0x3d9d9f42, 0xbc2b7d33, 0x3d30fc6c, 0xbe0b66c2, 0x3cd82e78,
+    0x3d3a56fc, 0xbe361355, 0xbe0df926, 0x3d9cb900, 0xbd46083d, 0xbdcfeecc, 0xbe9a285d, 0x3ea1e878,
+};
+
+const elem_slice5b_mlx_gd_b_y = [_]u32{
+    0x3cb64ae8, 0x3e688d6c, 0xbe869e1f, 0x3e9390e4, 0xbe54f6cf, 0xbe2e7b5d, 0xbea3bf64, 0xbe0c9c60,
+    0x3e6091f2, 0xbe2b7064, 0xbe8555e3, 0xbe117d27, 0xbd614866, 0x3f367cb2, 0xbf2e148e, 0xbeb22978,
+    0x3e812f50, 0x3eb34ca8, 0xbe48588f, 0x3e9e37a0, 0xbe7e3517, 0xbf0c5e7e, 0x3ec2197d, 0xbe7491c4,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0xbeba4f72, 0xbecfc69f, 0xbe7ef2ee, 0x3e10d438, 0x3e1d041e, 0x3ea97c5e, 0xbd4c1b53, 0x3d5aeeea,
+    0x3e28fab2, 0xbe0fef3c, 0xbdf8915b, 0xbe1a02d6, 0x3d776d89, 0xbdfd6c8c, 0x3c974494, 0xbdab44a6,
+    0xbe73f3e7, 0x3d50f1e2, 0xbdb56c46, 0x3dfd1164, 0x3d822c2e, 0xbeabebe2, 0xbe33a46a, 0x3e68f51c,
+    0xbbd11870, 0xbeac6250, 0xbe0225ff, 0x3bb2f7b8, 0x3e4d64ca, 0x3e915df4, 0xbd81653c, 0xbe028aa2,
+    0x3dc7e8ea, 0x3b9b49b8, 0xbd5d7806, 0xbdcf61a9, 0xbd6622f5, 0x3b881f44, 0xbe2033b5, 0x3e0ec1e0,
+    0x3d29f840, 0xbd8eb836, 0xbdaddbfe, 0xbe07feab, 0xbe6e1b5a, 0x3e20f235, 0x3dac5146, 0xbd8559ec,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x3edf1525, 0xbd6a9085, 0xbe37fc9c, 0x3ea44bd1, 0x3f1e5a48, 0x3edefcc7, 0x3dcca95b, 0x3efb5b88,
+    0x3ec2d35e, 0xbefe3492, 0xbea3412e, 0x3d96c717, 0x3e817d86, 0xbe2d42cc, 0xbd61cbd0, 0x3e7a3756,
+    0xbf1102b3, 0xbd3a0949, 0x3e9bbb7c, 0x3dfd240c, 0x3e51177e, 0xbed97072, 0xbf3741a0, 0x3e2ea6d0,
+    0x3d36da84, 0xbe1f91d2, 0x3d4fc920, 0xbd0e40b8, 0xbe1b4f4a, 0x3e3904d0, 0xbe22ac0e, 0x3e0528ff,
+    0x3dbe55af, 0x3db923a4, 0xbe2003fa, 0x3e5deaea, 0x3eaeab69, 0xbda397b2, 0xbe4827cf, 0x3e591b56,
+    0xbebf5c1a, 0x3de962ce, 0x3eb626ee, 0xbd8e45bc, 0x3e85e4ec, 0xbf044d06, 0x3e333b0b, 0xbebcc8c6,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+};
+
+const elem_slice5b_mlx_gd_b_st = [_]u32{
+    0xbd8ee564, 0x3d72f56d, 0x3de0a04c, 0xbe0a6672, 0x3db3d0a4, 0x3e30de24, 0x3e0a5873, 0xbe120075,
+    0xbdda67b1, 0xbd9ea047, 0x3e4071e7, 0xbe83cc6e, 0x3ead1d23, 0xbc940cc4, 0x3ea8a5c1, 0xbe87a09e,
+    0x3d31b045, 0xbc682770, 0x3d9101e0, 0xbeaa1e4a, 0x3e375189, 0x3cc27534, 0x3e587be3, 0x3cd2a0f2,
+    0xbdab7c40, 0xbd9f1318, 0x3ce84a33, 0xbd696bf8, 0x3db4a91a, 0x3d3cebde, 0x3e260286, 0xbd74e964,
+    0x3d37706c, 0x3e09eaeb, 0xbe01a3be, 0x3eb2eb0e, 0xbe78a614, 0xbc2288d8, 0xbe5f6f3d, 0x3da56670,
+    0xbc77559c, 0x3dcf2740, 0xbe0517ff, 0x3e8c50b6, 0xbe6853e1, 0x3ddac8e4, 0xbe37ba00, 0x3d6d5368,
+    0x3d639574, 0x3c851ef3, 0xbd6dd3ae, 0x3e333812, 0xbd07acb6, 0xbd1ef66d, 0xbdfa877a, 0xbd8f5ea8,
+    0xbbab783a, 0x3cb604fa, 0x3d72aba2, 0xbe1ab4a5, 0x3e512134, 0xba0ff280, 0x3e2beb35, 0x3c4bba52,
+    0x3e0387bf, 0xbe0153ef, 0xbdac002e, 0x3e352ace, 0xbcd1364f, 0x3e3a5742, 0x3c05e968, 0xbd6507f2,
+    0xbdeb6d72, 0x3df2ffa7, 0xbc66eb2f, 0x3deaee92, 0xbdf38970, 0xbe0279b6, 0xbdeb7f4d, 0xbd626bbe,
+    0x3d0b7c70, 0x3dbd6af2, 0x3c194094, 0x3d940052, 0xbe27c134, 0xbe2f69b3, 0xbe58fd69, 0x3c939872,
+    0x3d6de270, 0x3c9f96ac, 0xbc943128, 0x3e3fba02, 0xbe3b546f, 0xbe745872, 0xbe8ac9fc, 0xbc5346d0,
+    0x3bdd9e10, 0x3cdb77ea, 0x37f97400, 0xbc991675, 0xbc8997c5, 0x3e19d38d, 0x3b599990, 0x3cac6d00,
+    0xbc63221e, 0x3d169b99, 0xbceff3ce, 0xbc8948a7, 0x3d834eb5, 0xbdf3da46, 0x3d67c118, 0xbd5165f2,
+    0xbbdd9fb2, 0xbe30910e, 0x3d7613fc, 0x3d9a6db1, 0x3e184394, 0x3d3a896c, 0xbdb8ae56, 0xbdd28817,
+    0x3d205e2b, 0x3dba9790, 0xbcaae792, 0xbdcc15e6, 0xbe3d2b57, 0x3d15fddd, 0xbd938e3a, 0x3e309e1d,
+    0x3d135ebb, 0x3d09eb35, 0xbd8d8d3d, 0xbda9ea7f, 0x3d0feb20, 0xbdd4e23c, 0x3d90ac2e, 0x3d0df7ca,
+    0xbbf4bd71, 0xbbaf0770, 0xbd6abc31, 0x3d11088b, 0x3d84a42e, 0xbcf6e8f2, 0xbc0184d7, 0x3c4e1aa0,
+    0x3d363910, 0xbe8b4d8b, 0x3d92abf0, 0x3bd86420, 0x3e0ea62e, 0xbd84d280, 0xbd423280, 0xbe45fad2,
+    0xbdbbb771, 0xbcb41ba8, 0xbcc3691f, 0x3e5e2654, 0x3de8dafe, 0xbe00b22c, 0xbe12ad73, 0xbd056d63,
+    0x3d98d11b, 0xbec4a94c, 0x3d9f714e, 0x3df7344a, 0x3e687b2f, 0xbc1ea580, 0xbdd20152, 0xbe942f07,
+    0x3d8c3091, 0x3e6c99c2, 0xbd6847bf, 0xbedc8ef4, 0xbe36b122, 0x3e6cf63c, 0x3e160685, 0x3e5c2cbe,
+    0x3d684fc6, 0x3e030ec3, 0xbd81c3dd, 0xbe695f9c, 0xbd8781bd, 0x3d7f1d95, 0x3e3ce00b, 0x3cfadc9a,
+    0xbd0b2de3, 0xbd7c7d7c, 0x3ca6e3b9, 0xbcb1d420, 0x3c8b99f8, 0x3d3a8f5d, 0xbd89273a, 0xbd37dafc,
+    0x3dc6e257, 0x3dbe208e, 0xbe4c4b50, 0xbe410ba8, 0xbd61b354, 0xbe580454, 0xbdf6dc9e, 0x3c0fcccb,
+    0x3ceca745, 0x3e05e0e3, 0xbe7f945f, 0xbdff383e, 0x3d2ba0fb, 0x3e1f5a6c, 0x3d347c79, 0xbda76ef7,
+    0xbd28ddd4, 0xbd880cb0, 0x3dfed36a, 0xbdd4faa0, 0x3e169482, 0x3e257385, 0x3ca7b6b6, 0xbc4142c8,
+    0x3dbcafd6, 0x3db3efe4, 0xbdfdb75e, 0xbe116c43, 0xbbd80a78, 0xbd65bb4c, 0x3d2738bd, 0x3d2c5c72,
+    0x3b829005, 0xbded933c, 0xbe60da7f, 0xbe271302, 0xbd06640a, 0xbd9f1b58, 0x3dc2eb01, 0x3dcb7108,
+    0x3a7ddd10, 0xbc8a94e0, 0x3e1c365a, 0xbd6a42cd, 0xbd961b54, 0x3dab8d7c, 0x3d2d8e4b, 0xbe1a61ac,
+    0xbd9723a2, 0x3e872296, 0x3deef8ea, 0x3cae4d2e, 0x3d123136, 0x3d823b5e, 0x3ec932df, 0x3d144530,
+    0xbd65aff8, 0xbd94ee86, 0xbd9d7e58, 0x3d55e338, 0x3ba4f6f4, 0xbda9d7f2, 0xbe245de3, 0xbeb66f1e,
+    0xbd17e9cf, 0xbea9008d, 0x3e5e974f, 0xbdf71e89, 0x3c71a880, 0xbd18ea7e, 0x3e0161b2, 0x3e27a677,
+    0x3d82ca38, 0x3da0515d, 0x3e0e36ac, 0xbcfdc1f2, 0x3caaf7ae, 0x3deaff2e, 0x3e36ef14, 0xbe10ce20,
+    0xbda4b4d0, 0xbda8c6b8, 0xbdbd147f, 0xbd807392, 0xbdaf6bfd, 0x3cd6a028, 0x3dd1b279, 0x3e1fcba2,
+    0xbdcd7b79, 0x3e071823, 0x3ce441ea, 0x3e0a18fd, 0xbd3f8629, 0xbbe1c530, 0xbec8bf8d, 0xbe932eca,
+    0x3e856bff, 0x3def0507, 0xbea2916d, 0xbbb3c8b0, 0x3d083943, 0xbd2f49a8, 0x3cb28b08, 0x3e994611,
+    0x3e6ee660, 0xbe05ae6d, 0x3e8f2442, 0x3dd1e0a4, 0x3c3f99a2, 0x3c9d7ffb, 0xbc8f4338, 0x3dcc9414,
+    0xbd38455e, 0x3d6ee27c, 0x3ea4fb4c, 0x3d2e0209, 0x3c87c32d, 0x3d8bf286, 0xbdf135fa, 0xbe9898ac,
+    0xbdd349d0, 0x3d8a9e1f, 0x3d148bd6, 0x3e54afe8, 0xbd0ec4f8, 0x3d8c65b0, 0xbeaab654, 0xbdd20cf4,
+    0x3e2d561a, 0xbe572a30, 0xbe44fc3c, 0xbdf1c100, 0x3dd2b90b, 0xbd8ff788, 0x3da5447f, 0xbe6dee31,
+    0x3e30aa24, 0x3c82dc1c, 0xbc1ccca7, 0x3e1dfbcc, 0x3df6fb9f, 0x3d75bc4e, 0xbe81c432, 0xbc594a1b,
+    0xbe9e074b, 0x3d1a2a72, 0xbe6af56e, 0x3c32db60, 0xbdc2e08e, 0x3e782584, 0xbe81482f, 0x3df5352b,
+    0xbd0b96d4, 0x3d2451ef, 0xbd8b1a59, 0xbdee3ff0, 0x3ce073ea, 0xbd8ffa32, 0x3e8eb521, 0x3d9cdce1,
+    0xbe037730, 0x3d89281e, 0xbe878af9, 0x3df2a7ae, 0xbd009a89, 0xbd968fb2, 0x3e3a9a12, 0x3e3528eb,
+    0x3e878e9f, 0xbe41e287, 0x3e00b25c, 0xbcb5e388, 0x3e0039e0, 0xbe150e26, 0x3ea63e92, 0xbe6358b2,
+    0xbe819a3e, 0x3dcf0654, 0xbe33607e, 0x3e83be8a, 0x3da63b80, 0x3e5dbc2c, 0xbdb398d8, 0xbe44d2e5,
+    0x3d06a3dc, 0xbd8249dc, 0xbc384b08, 0xbed24d14, 0xbce3a5e6, 0xbd5c660b, 0x3bcb3ae0, 0xbe437a48,
+};
+
+const elem_slice5b_mlx_ln_f32_aff = [_]u32{
+    0x3fbfd8ed, 0x3fcebd8e, 0xbfb876a9, 0x3fa0ee21, 0xbedff4d9, 0xbe401d42, 0xbf863321, 0x3ee36fc8,
+    0xbeeb6915, 0xbeff3de9, 0xbdb12003, 0xbfbc5909, 0xbfce8713, 0xbf195ffc, 0xc01286c5, 0x3de31f48,
+    0xbfe1dc19, 0x3cb6db74, 0xbf705451, 0xbe3b5f8e, 0xc01a5de6, 0x3f6b74a3, 0xc02ce5ff, 0x3f5d8b88,
+    0xbf8e4dd1, 0x3ecb8f1a, 0x3fe5dc1f, 0x400e382e, 0x401973bd, 0x3f6760f3, 0x3fbb5d7a, 0xbf1eb7b4,
+    0x3f9ef470, 0x3efcf3d4, 0x3fb043a8, 0x3f00a7ae, 0x3efd219b, 0xbeb4077b, 0x3ec7683e, 0x40075566,
+    0x3fb80a7f, 0xbf439982, 0x3e249029, 0xbf9c64ff, 0x3ed0720e, 0x4016154d, 0xbf4fe96a, 0xbfbeb7c7,
+    0xbf6f9753, 0xbf986e48, 0xbe78fda3, 0xbf33b4e5, 0xbf632e39, 0x3fa463bb, 0xbfc912d2, 0xbf89cdb8,
+    0x3f775ecf, 0x3f29a994, 0xbd1bb593, 0xc020e208, 0x3e87f7ea, 0x4002e98f, 0x3ed46c30, 0x3e80e584,
+    0x4006b9d3, 0xbfa24906, 0xbf437939, 0x3faf97dd, 0x3e79ec78, 0x3e455e29, 0xbcd8995f, 0x3f16e98a,
+    0xbfc1b2ca, 0x3f2cb571, 0xbee585dd, 0x3f3dd0ed, 0xbd57fc50, 0xbe4bd5a0, 0xbe8d7ec6, 0x3e6df2a7,
+    0xbea5290a, 0x3db84ae0, 0x3ea4af58, 0xbf23eaf8, 0xbf0066ae, 0xbed18ef3, 0xbf37f8a5, 0xbb402a40,
+    0xbf357e82, 0x3e224e49, 0xbda039c6, 0xbe6f7e94, 0xbf3bbffc, 0x3e3043a6, 0xbf28ba9c, 0x3f38c274,
+    0xbf37e20b, 0xbd8816c2, 0x3ed5f421, 0x3f260d13, 0x3f37ee74, 0x3ee90eae, 0x3f1eff70, 0xbe87d3d0,
+    0x3ec5f789, 0x3e0355cf, 0x3ee479b0, 0x3e7bee45, 0x3ecaf376, 0xbd1b5c7e, 0xbe84b143,
+};
+
+const elem_slice5b_mlx_ln_f32_bare = [_]u32{
+    0x3fc241c8, 0x3f9028c0, 0xbf81a44e, 0x3fbf7a27, 0xbe3714dd, 0xbef97aa1, 0xbf26766e, 0x3ed84a53,
+    0xbf3f6bc2, 0x3dfa4eff, 0x3f1c5467, 0xbfb576b5, 0xbf90026d, 0xbf6e36bb, 0xbfca991c, 0xbd96e112,
+    0xbfc7fd9d, 0x3e888f74, 0xbe6e1a16, 0xbf0f8966, 0xbfce9569, 0x3e974705, 0xbfba88cf, 0x3fba25f8,
+    0xbfca843a, 0xbe54956d, 0x3f504691, 0x3fa669d7, 0x3fb9430e, 0x3f646677, 0x3f9efa1a, 0xbf2080fd,
+    0x3f3f6ce2, 0x3e4fba7c, 0x3f5f94e2, 0x3ee700b3, 0x3f44ab65, 0x3d9a7481, 0xbee84482, 0x3fca6640,
+    0x3fd7370e, 0xbf0aa362, 0xbdaa2763, 0xbf4e3b98, 0x3ec1a55d, 0x3ff7dc6b, 0xbe1785f9, 0xbfba194e,
+    0xbf33ec8d, 0xbf17fb5a, 0xbebff1c1, 0x3be79e60, 0xbfcf6629, 0x3fa19c3b, 0xbfb21a02, 0xbec6f40d,
+    0x3fa08799, 0x3f9bccf8, 0xbf910b5b, 0xbfa8e019, 0x3f04a881, 0x3fd782d9, 0xbe45eb77, 0xbeb46993,
+    0x3f9b630d, 0xbfc4f4c6, 0xbec2a2af, 0x3f91676c, 0x3dc6e9a0, 0xbe73df5c, 0xbe640a3b, 0x3e302baa,
+    0xbf9d9a3f, 0x3f73b4f2, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28,
+    0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28,
+    0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28,
+    0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28,
+    0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28, 0x389e1d28,
+};
+
+const elem_slice5b_mlx_ln_f16_aff = [_]u16{
+    0x3e00, 0x3e76, 0xbdc4, 0x3d07, 0xb6ff, 0xb200, 0xbc31, 0x371b, 0xb75d, 0xb7fb, 0xad86, 0xbde3,
+    0xbe74, 0xb8cb, 0xc094, 0x2f1a, 0xbf0f, 0x25bd, 0xbb82, 0xb1da, 0xc0d3, 0x3b5c, 0xc167, 0x3aec,
+    0xbc72, 0x365c, 0x3f2f, 0x4072, 0x40cc, 0x3b3b, 0x3ddb, 0xb8f6, 0x3cf8, 0x37e8, 0x3d82, 0x3806,
+    0x37e8, 0xb5a0, 0x363a, 0x403c, 0x3dc0, 0xba1d, 0x3124, 0xbce3, 0x3684, 0x40b1, 0xba80, 0xbdf5,
+    0xbb7d, 0xbcc4, 0xb3c8, 0xb99d, 0xbb19, 0x3d23, 0xbe49, 0xbc4e, 0x3bbb, 0x394e, 0xa8eb, 0xc107,
+    0x343f, 0x4017, 0x36a2, 0x3406, 0x4036, 0xbd13, 0xba1c, 0x3d7c, 0x33d0, 0x3228, 0xa6c3, 0x38b7,
+    0xbe0e, 0x3966, 0xb72d, 0x39ee, 0xaac3, 0xb25f, 0xb46c, 0x336f, 0xb52a, 0x2dc1, 0x3525, 0xb920,
+    0xb803, 0xb68d, 0xb9c0, 0x9a1b, 0xb9ac, 0x3112, 0xad03, 0xb37d, 0xb9de, 0x3182, 0xb946, 0x39c6,
+    0xb9bf, 0xac42, 0x36af, 0x3930, 0x39bf, 0x3748, 0x38f8, 0xb43f, 0x362f, 0x301a, 0x3723, 0x33df,
+    0x3657, 0xa8de, 0xb426,
+};
+
+const elem_slice5b_mlx_ln_f16_bare = [_]u16{
+    0x3e13, 0x3c81, 0xbc0d, 0x3dfb, 0xb1b8, 0xb7cb, 0xb933, 0x36c2, 0xb9fc, 0x2fd3, 0x38e3, 0xbdac,
+    0xbc80, 0xbb72, 0xbe55, 0xacb6, 0xbe40, 0x3445, 0xb370, 0xb87c, 0xbe75, 0x34bb, 0xbdd4, 0x3dd1,
+    0xbe54, 0xb2a5, 0x3a82, 0x3d33, 0x3dca, 0x3b23, 0x3cf8, 0xb904, 0x39fb, 0x327e, 0x3afc, 0x3739,
+    0x3a25, 0x2cd4, 0xb742, 0x3e54, 0x3eb9, 0xb855, 0xad52, 0xba72, 0x360d, 0x3fbf, 0xb0bd, 0xbdd0,
+    0xb9a0, 0xb8c0, 0xb600, 0x1f48, 0xbe7b, 0x3d0d, 0xbd91, 0xb638, 0x3d04, 0x3cdf, 0xbc89, 0xbd47,
+    0x3825, 0x3ebc, 0xb230, 0xb5a4, 0x3cdb, 0xbe28, 0xb615, 0x3c8b, 0x2e38, 0xb3a0, 0xb321, 0x3182,
+    0xbced, 0x3b9e, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000,
+};
+
+const elem_slice5b_mlx_ln_bf16_aff = [_]u16{
+    0x3fbf, 0x3fcf, 0xbfb8, 0x3fa1, 0xbee1, 0xbe40, 0xbf87, 0x3ee3, 0xbeeb, 0xbeff, 0xbdaa, 0xbfbc,
+    0xbfce, 0xbf19, 0xc012, 0x3de3, 0xbfe2, 0x3cab, 0xbf70, 0xbe3c, 0xc01b, 0x3f6c, 0xc02d, 0x3f5d,
+    0xbf8d, 0x3ecc, 0x3fe6, 0x400e, 0x4019, 0x3f67, 0x3fbb, 0xbf1e, 0x3f9e, 0x3efd, 0x3fb0, 0x3f00,
+    0x3efd, 0xbeb4, 0x3ec7, 0x4007, 0x3fb8, 0xbf44, 0x3e25, 0xbf9c, 0x3ed1, 0x4016, 0xbf50, 0xbfbe,
+    0xbf70, 0xbf99, 0xbe79, 0xbf34, 0xbf62, 0x3fa5, 0xbfc9, 0xbf8a, 0x3f78, 0x3f2a, 0xbd1e, 0xc021,
+    0x3e88, 0x4002, 0x3ed5, 0x3e81, 0x4006, 0xbfa3, 0xbf43, 0x3fb0, 0x3e7b, 0x3e46, 0xbce7, 0x3f17,
+    0xbfc2, 0x3f2d, 0xbee6, 0x3f3e, 0xbd58, 0xbe4c, 0xbe8e, 0x3e6e, 0xbea5, 0x3db8, 0x3ea5, 0xbf24,
+    0xbf00, 0xbed2, 0xbf38, 0xbb43, 0xbf36, 0x3e22, 0xbda0, 0xbe70, 0xbf3c, 0x3e30, 0xbf29, 0x3f39,
+    0xbf38, 0xbd88, 0x3ed6, 0x3f26, 0x3f38, 0x3ee9, 0x3f1f, 0xbe88, 0x3ec6, 0x3e03, 0x3ee4, 0x3e7c,
+    0x3ecb, 0xbd1c, 0xbe85,
+};
+
+const elem_slice5b_mlx_ln_bf16_bare = [_]u16{
+    0x3fc2, 0x3f90, 0xbf82, 0x3fc0, 0xbe37, 0xbef9, 0xbf27, 0x3ed8, 0xbf3f, 0x3dfa, 0x3f1d, 0xbfb5,
+    0xbf8f, 0xbf6e, 0xbfca, 0xbd96, 0xbfc8, 0x3e88, 0xbe6d, 0xbf10, 0xbfcf, 0x3e97, 0xbfbb, 0x3fba,
+    0xbfca, 0xbe54, 0x3f50, 0x3fa6, 0x3fb9, 0x3f64, 0x3f9f, 0xbf20, 0x3f3f, 0x3e4f, 0x3f5f, 0x3ee7,
+    0x3f45, 0x3d9b, 0xbee9, 0x3fca, 0x3fd7, 0xbf0b, 0xbdaa, 0xbf4e, 0x3ec2, 0x3ff7, 0xbe18, 0xbfba,
+    0xbf34, 0xbf18, 0xbec0, 0x3c05, 0xbfcf, 0x3fa2, 0xbfb2, 0xbec7, 0x3fa1, 0x3f9c, 0xbf91, 0xbfa9,
+    0x3f05, 0x3fd7, 0xbe45, 0xbeb4, 0x3f9b, 0xbfc6, 0xbec2, 0x3f92, 0x3dc8, 0xbe73, 0xbe65, 0x3e31,
+    0xbf9e, 0x3f74, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000,
+};
+
+const elem_slice5b_mlx_sdpa1_bf16 = [_]u16{
+    0xbc8f, 0xbe27, 0x3e81, 0xbda3, 0xbbf2, 0xbd2a, 0x3d72, 0xbd49, 0x3c22, 0x3cca, 0xbd6f, 0x3e25,
+    0x3e36, 0x3da6, 0x3e2d, 0xbd82, 0xbcae, 0x3e3f, 0x3e12, 0xbca0, 0xbe84, 0xbe83, 0xbd58, 0xbc20,
+    0x3cc7, 0xbe28, 0x3d57, 0xbe27, 0xbdd8, 0x3cda, 0xbd72, 0x3e1b, 0xbce8, 0x3e70, 0x3df7, 0x3e16,
+    0x3e11, 0xbd28, 0x3e9d, 0xbe49, 0xbe69, 0x3c8b, 0x3e24, 0xbd81, 0xbbc3, 0x3d77, 0x3de7, 0xbd89,
+    0xbe2d, 0x3e57, 0x3c9e, 0xbcdc, 0x3e96, 0xbe4c, 0xbda3, 0x3cc0, 0xbe38, 0x3e23, 0x3df3, 0x3b92,
+    0xbcf2, 0xbdf9, 0x3c01, 0xbd83, 0xbc3b, 0xbc88, 0x3e81, 0xbe0a, 0x3ccc, 0xbd72, 0x3dd0, 0xbdd8,
+    0x3bc0, 0xbc9d, 0xbd0b, 0x3e11, 0x3e2a, 0x3d89, 0x3da6, 0xbdf1, 0xbc0f, 0x3db9, 0x3e4b, 0x3c84,
+    0xbe6b, 0xbe96, 0x3d85, 0x3d96, 0xbc23, 0xbe73, 0x3dd0, 0xbd0d, 0xbe34, 0xbd6c, 0xbd45, 0x3dc8,
+    0xbcf3, 0x3ec2, 0x3d58, 0x3e74, 0x3de9, 0xbdb1, 0x3e77, 0xbe4f, 0xbe04, 0xbde8, 0x3e3f, 0x3be9,
+    0x3d50, 0xbc18, 0x3e23, 0xbd3d, 0xbe1b, 0x3db3, 0x3d91, 0xbd72, 0x3ea4, 0xbd18, 0x3d8c, 0xbd3d,
+    0xbde3, 0x3de7, 0x3e74, 0xbd8b, 0x3d9e, 0xbdce, 0x3c23, 0xbc6f, 0xbe15, 0xbdb4, 0x3e4c, 0xbdd0,
+    0x3cab, 0xbd19, 0xbd0b, 0xbc71, 0x3d21, 0xbd6b, 0xbd90, 0x3e40, 0x3e56, 0x3dfe, 0x3b82, 0xbd7c,
+    0x3dcc, 0x3da3, 0x3e7f, 0x3dad, 0xbe89, 0xbe8a, 0x3d6b, 0x3de0, 0x3d8d, 0xbe91, 0x3d93, 0xbb9f,
+    0xbdb9, 0xbc79, 0xbd07, 0x3d83, 0xbe08, 0x3ec2, 0xbc7c, 0x3e64, 0x3ddd, 0xbd30, 0x3e48, 0xbd90,
+    0xbe37, 0xbdc2, 0x3d31, 0x3e10, 0x3d3c, 0x3dad, 0x3d46, 0x3d84, 0xbd85, 0x3dc0, 0x3da7, 0xbd7b,
+    0x3e50, 0xbe2d, 0x3bc1, 0x3ce1, 0xbe46, 0x3df4, 0x3e6e, 0xbda6, 0x3d24, 0xbe29, 0xbce0, 0xbbf7,
+    0xbdc3, 0xbdc1, 0x3e54, 0xbe05, 0xbd95, 0xbddd, 0x3d39, 0x3c5f, 0xbd4f, 0xbc8f, 0xbe24, 0x3dce,
+    0x3e1a, 0x3c8a, 0x3d9d, 0xbd5c, 0x3c91, 0x3e1b, 0x3e48, 0xbd5a, 0xbe32, 0xbe58, 0xbc23, 0xbbe7,
+    0x3b1f, 0xbdfa, 0x3da0, 0xbe11, 0x3bfd, 0x3cdb, 0xbd4a, 0x3e1a, 0x3c99, 0x3e92, 0x3daf, 0x3e4e,
+    0x3e22, 0xbe09, 0x3e98, 0xbe28, 0xbdcd, 0x3d59, 0x3e3f, 0x3c40, 0x3cbf, 0xbd5d, 0x3e3f, 0xbdc2,
+    0xbe70, 0x3e16, 0xbc6d, 0xbe0b, 0x3e4c, 0xbe39, 0xbcc2, 0x3dfd, 0xbe4b, 0x3db1, 0x3da3, 0xbccc,
+    0x3d9f, 0xbe33, 0xbc8b, 0xbdd6, 0xbdcc, 0xbd90, 0x3e7d, 0xbe0c, 0xbd6b, 0xbd7e, 0x3dfd, 0x3c8e,
+    0xbdc4, 0x3d0f, 0xbd75, 0x3e08, 0x3e44, 0x3dd9, 0x3d15, 0xbd80, 0x3da5, 0x3e1f, 0x3e0b, 0x3d98,
+    0xbe11, 0xbe5a, 0x3d26, 0x3d74, 0xbc2e, 0xbe48, 0x3c8a, 0xbd92, 0xbcf3, 0x3d8d, 0xbd2b, 0x3da7,
+    0xbd52, 0x3e86, 0x3d80, 0x3e76, 0x3e4c, 0xbd3e, 0x3e7a, 0xbe41, 0xbdd8, 0xbc3e, 0x3dde, 0x3c60,
+    0x3d0e, 0xbcea, 0x3e2c, 0xbdb8, 0xbe45, 0x3e1f, 0x3a4c, 0xbda4, 0x3e88, 0xbdcf, 0x3ce8, 0x3d3e,
+    0xbe30, 0x3d94, 0x3e0f, 0x3b3f, 0x3dd9, 0xbdc9, 0x3a90, 0xbd5b, 0xbc8a, 0xbd0d, 0x3e27, 0xbd2b,
+    0xbdb8, 0xbcf3, 0x3cc8, 0xbca6, 0xbd03, 0x3d1b, 0xbc98, 0x3e1a, 0x3e17, 0x3e03, 0x3e03, 0xbe00,
+    0x3d18, 0x3dd7, 0x3e4b, 0x3ca4, 0xbe65, 0xbe91, 0x3987, 0x3d7e, 0x3d54, 0xbdbf, 0xbc52, 0xbdbe,
+    0xbdcf, 0x3cc0, 0xbe0b, 0x3dc1, 0xbdcc, 0x3e70, 0x3d9c, 0x3ddf, 0x3d6f, 0xbba3, 0x3e4c, 0xbe27,
+    0xbe24, 0xbd48, 0x3d83, 0x3d79, 0x3bdc, 0xbca6, 0x3b96, 0xbd63, 0xbdbd, 0x3e62, 0x3d69, 0xbda5,
+    0x3e81, 0xbe1e, 0xbd99, 0x3d9b, 0xbe51, 0x3e35, 0x3e35, 0xbc9d, 0x3dae, 0xbe25, 0x3c1b, 0xbdbf,
+    0x3e54, 0x3c19, 0xbc91, 0x3e38, 0xbddc, 0xbcbc, 0x3c0b, 0xbe1c, 0xbd59, 0x3c85, 0xbdaa, 0xbda3,
+    0xbc29, 0x3da1, 0x3db6, 0x3dc4, 0xbe0b, 0xbba7, 0x3d20, 0xbe42, 0xbd17, 0xbb76, 0xbd03, 0xbddc,
+    0xbe32, 0xbc4d, 0xbbeb, 0xbd8b, 0x3d89, 0x3e16, 0xbe18, 0xbee2, 0xba78, 0x3d0d, 0xbc3c, 0x3e24,
+    0xbe2d, 0x3da1, 0xbe1c, 0xbe39, 0x3d64, 0xbd23, 0xbd2e, 0x3bdb, 0xbca1, 0x3ca9, 0x3d0a, 0xbe1f,
+    0xbc90, 0xbe6a, 0xbbfe, 0xbe3b, 0xbcab, 0x3dc2, 0x3e6c, 0x3db4, 0x3d1b, 0x3e60, 0xbe04, 0x3cf4,
+    0x3e1f, 0xbdb2, 0xbc01, 0xbd28, 0x3e21, 0x3daa, 0xbc86, 0x3e16, 0xbdac, 0xbabe, 0x3ccd, 0xbdf8,
+    0x3c09, 0x3cfc, 0xbe0b, 0xbdf1, 0xbd1d, 0xbcb9, 0x3de1, 0x3e38, 0xbe0d, 0xbd93, 0x3d91, 0xbe28,
+    0x3c1a, 0xbdad, 0xbbbc, 0xbd28, 0xbe0b, 0x3d34, 0x3c52, 0xbb5c, 0x3d85, 0x3e42, 0xbe06, 0xbec2,
+    0x3d5c, 0xbd3e, 0xbd36, 0x3dd6, 0xbe23, 0x3d7b, 0xbe46, 0xbe0b, 0x3e03, 0x3c8b, 0xbdf3, 0xbd44,
+    0x3c79, 0x3c65, 0xbc00, 0xbe67, 0xbd4f, 0xbe7a, 0x3b35, 0xbde4, 0x3cfd, 0x3de7, 0x3e20, 0x3d2f,
+    0x3d9f, 0x3e28, 0xbe39, 0xbc4b, 0x3e15, 0xbe09, 0xbc1a, 0xbda1, 0x3e26, 0x3d93, 0x3c3a, 0x3dfb,
+    0xbdab, 0xbd2c, 0x3cb6, 0xbdef, 0x3c07, 0x3d3f, 0xbe01, 0xbe17, 0xbd99, 0x3cca, 0x3dd2, 0x3dc5,
+    0xbe04, 0xbd95, 0x3d5e, 0xbda0, 0x3c93, 0xbc9e, 0xbd92, 0xbdba, 0xbe24, 0x3df5, 0x3b1c, 0xbda5,
+    0x3de7, 0x3de1, 0xbdd4, 0xbea2, 0x3e3d, 0xbe0d, 0xbd28, 0xbc80, 0xbda3, 0x3db1, 0xbe37, 0xbd90,
+    0x3e14, 0x3ccc, 0xbd8e, 0xbe18, 0xbcc0, 0xbd41, 0x3cbf, 0xbe43, 0xbdc2, 0xbe5c, 0x3d28, 0xbd55,
+    0xbd1a, 0x3e11, 0x3d94, 0x3caa, 0x3def, 0x3e3a, 0xbd5d, 0xbd75, 0x3d08, 0xbe00, 0xb906, 0xbdf2,
+    0x3e49, 0x3cae, 0xbcb4, 0x3e08, 0xbdd3, 0xbdf4, 0x3d01, 0xbdcb, 0xbc3a, 0x3b8a, 0xbda1, 0xbd01,
+    0xb9fc, 0x3d57, 0x3db9, 0x3d32, 0xbe0a, 0x3d34, 0x3d23, 0xbdce, 0x3c36, 0x3b18, 0xbc44, 0xbdfd,
+    0xbe25, 0x3d59, 0xbcc1, 0xbdc2, 0x3d83, 0x3d49, 0xbdbe, 0xbe9f, 0x3d4f, 0xbc98, 0xbd12, 0x3d7c,
+    0xbdf5, 0x3dae, 0xbe0c, 0xbe0b, 0x3d14, 0xbd48, 0x3b29, 0xbd93, 0xbd18, 0xbc19, 0x3d57, 0xbe08,
+    0xbc67, 0xbe32, 0x3d17, 0xbde6, 0xbd95, 0x3d90, 0x3dfb, 0x3dc8, 0x3c97, 0x3e51, 0xbdbe, 0xbceb,
+    0x3da4, 0xbdcb, 0xbcf1, 0xbd84, 0x3e01, 0x3d9d, 0xbdc8, 0x3dd5, 0xbdcc, 0xbd12, 0x3cd8, 0xbd86,
+    0xbbb9, 0x3e08, 0xbe1c, 0xbd73, 0x3d83, 0x3d0d, 0x3cbd, 0x3d8b, 0xbe30, 0xbb94, 0x3d4b, 0xbd9e,
+    0x3d0c, 0xbcb7, 0x3d16, 0xbdcf, 0xbe09, 0xbc78, 0xbd6a, 0xbd19, 0x3dc4, 0x3e16, 0xbe00, 0xbebb,
+    0xbcbe, 0x3c00, 0xbced, 0x3d61, 0xbdfd, 0x3dac, 0xbe19, 0xbe0e, 0x3df2, 0xbd2f, 0xbd0b, 0xbdc8,
+    0x3d46, 0x3cc1, 0x3d04, 0xbde4, 0xbd16, 0xbe7c, 0xbc43, 0xbe06, 0x3d20, 0x3e01, 0x3e1a, 0x3db1,
+    0x3dbb, 0x3e21, 0xbdb1, 0xbd8e, 0x3d72, 0xbdc0, 0x3cd8, 0xbd86, 0x3e27, 0x3d93, 0x3d33, 0x3dfb,
+    0xbd48, 0x3d94, 0xbc56, 0xbdb9, 0x3b96, 0x3c60, 0xbcfd, 0xbe23, 0xbdaf, 0x3ddf, 0x3cd1, 0x3d53,
+    0xbe2c, 0xbde9, 0x3b00, 0xbd38, 0xbda4, 0x3dbf, 0xbdd3, 0xbd74, 0xbe11, 0xbcbb, 0x3c7d, 0xbd19,
+    0x3e00, 0x3d69, 0xbe0a, 0xbe91, 0x3e27, 0xbe1d, 0x3c52, 0x3c0a, 0xbdd9, 0x3d6b, 0xbdfe, 0xbddd,
+    0x3e2d, 0xbb84, 0x3bbb, 0xbe0a, 0xbcb9, 0x3ba2, 0xba28, 0xbde3, 0xbdcf, 0xbe26, 0x3cc2, 0xbdbe,
+    0xbd9d, 0x3e0e, 0x3e2c, 0x3dc1, 0x3e09, 0x3e1c, 0xbd55, 0xbc96, 0x3bc6, 0xbdff, 0x3da7, 0xbddb,
+};
+
+const elem_slice5b_mlx_sdpa1_f32 = [_]u32{
+    0xbc8ef2c5, 0xbe26941a, 0x3e816eae, 0xbda3c035, 0xbbeb4ba3, 0xbd2a4288, 0x3d72b030, 0xbd4a3fb9,
+    0x3c22e2eb, 0x3cc741c4, 0xbd6e415c, 0x3e250c1d, 0x3e35825b, 0x3da6a967, 0x3e2ca417, 0xbd826e71,
+    0xbcaf2156, 0x3e3edbb8, 0x3e1280ec, 0xbca22cd6, 0xbe83b5fd, 0xbe83239b, 0xbd56e219, 0xbc183b52,
+    0x3cc524b6, 0xbe284e36, 0x3d57322d, 0xbe26a244, 0xbdd79677, 0x3cda01c1, 0xbd751875, 0x3e1a85c4,
+    0xbce96215, 0x3e70068c, 0x3df7a58f, 0x3e15fbc0, 0x3e114a96, 0xbd2850c5, 0x3e9c9e3d, 0xbe4890c2,
+    0xbe68e58f, 0x3c85ec20, 0x3e238e1b, 0xbd813f4a, 0xbbc4caef, 0x3d755c35, 0x3de7049e, 0xbd88d758,
+    0xbe2c3815, 0x3e570db7, 0x3c9fbfbb, 0xbce11a1a, 0x3e95fded, 0xbe4b00c4, 0xbda21cc5, 0x3cc0264a,
+    0xbe381479, 0x3e23a549, 0x3df34d39, 0x3b977275, 0xbcf4b510, 0xbdf87df9, 0x3c006326, 0xbd832f24,
+    0xbc37417b, 0xbc88a41f, 0x3e813cdb, 0xbe0aab39, 0x3ccf0836, 0xbd71f2e0, 0x3dcfacca, 0xbdd84a09,
+    0x3bbcbf6d, 0xbc9dbe38, 0xbd0a97a9, 0x3e114630, 0x3e2a6b02, 0x3d8a0611, 0x3da66b59, 0xbdf0a95c,
+    0xbc106e3e, 0x3db8dd31, 0x3e4b75cd, 0x3c85b195, 0xbe6b0a27, 0xbe95ca6d, 0x3d857c0a, 0x3d95e151,
+    0xbc254220, 0xbe72728e, 0x3dcf9c30, 0xbd0c686f, 0xbe3474cf, 0xbd6cf4a9, 0xbd466927, 0x3dc727d3,
+    0xbcf35e14, 0x3ec1c952, 0x3d599689, 0x3e744c3f, 0x3de9378b, 0xbdb10a99, 0x3e7763cc, 0xbe4f1e70,
+    0xbe037b6e, 0xbde96c8f, 0x3e3edd4d, 0x3be7cf7d, 0x3d502dc6, 0xbc1795e9, 0x3e22e829, 0xbd3b95ba,
+    0xbe19df66, 0x3db260b7, 0x3d914cd9, 0xbd74097b, 0x3ea39b3d, 0xbd1719ad, 0x3d8bea9e, 0xbd3ce5a6,
+    0xbde264b7, 0x3de6cca9, 0x3e73c431, 0xbd8aa6b8, 0x3d9cf5d9, 0xbdce087d, 0x3c2273cd, 0xbc6e9314,
+    0xbe154d00, 0xbdb41e41, 0x3e4ca2bd, 0xbdd092a8, 0x3cab2923, 0xbd18b7c1, 0xbd0aa24a, 0xbc7087fa,
+    0x3d206b33, 0xbd6c1841, 0xbd900bce, 0x3e400fd9, 0x3e565140, 0x3dfe8a38, 0x3b7ae236, 0xbd7cc6a4,
+    0x3dcc1527, 0x3da30af4, 0x3e7f526e, 0x3dac4970, 0xbe88be96, 0xbe8a0e3c, 0x3d6c31d3, 0x3de02bdf,
+    0x3d8ce2fa, 0xbe90ac56, 0x3d92beb0, 0xbb9b6685, 0xbdb92458, 0xbc73a4e7, 0xbd080042, 0x3d828ad5,
+    0xbe086815, 0x3ec1d6e8, 0xbc75d551, 0x3e647264, 0x3ddd6d69, 0xbd301786, 0x3e47d51c, 0xbd9005fd,
+    0xbe36e111, 0xbdc2ae84, 0x3d30a50c, 0x3e104b13, 0x3d3ba7e2, 0x3dace3cd, 0x3d475b9d, 0x3d8491cc,
+    0xbd845028, 0x3dbf8393, 0x3da71f7e, 0xbd7c0ef0, 0x3e4fb73f, 0xbe2cf2c9, 0x3bbc2e8b, 0x3ce31f6a,
+    0xbe45a9ef, 0x3df4a7d6, 0x3e6e1a9c, 0xbda4d1c5, 0x3d231efa, 0xbe28906c, 0xbce0faba, 0xbbf53825,
+    0xbdc371b8, 0xbdc0daa3, 0x3e544b0d, 0xbe05eb54, 0xbd9418f2, 0xbddd5aec, 0x3d398507, 0x3c5b90b8,
+    0xbd4fe67a, 0xbc9276e7, 0xbe245169, 0x3dcdeb81, 0x3e19d0fd, 0x3c8ad432, 0x3d9c6cda, 0xbd5d2385,
+    0x3c8fa333, 0x3e1b30f7, 0x3e48d28e, 0xbd5a6231, 0xbe31bfcb, 0xbe57efea, 0xbc20a308, 0xbbdb8f35,
+    0x3b10bc24, 0xbdf97411, 0x3da008ba, 0xbe10544e, 0x3c0275c7, 0x3cdcb29b, 0xbd4c7221, 0x3e19a28b,
+    0x3c978f2f, 0x3e920ec3, 0x3daf7ae2, 0x3e4e3448, 0x3e2282c3, 0xbe09865f, 0x3e97e578, 0xbe27abb8,
+    0xbdccc9a1, 0x3d5712aa, 0x3e3e6df5, 0x3c3f8b3b, 0x3cbf5671, 0xbd5edfb0, 0x3e3f16d0, 0xbdc11a46,
+    0xbe6f00fc, 0x3e15cd3b, 0xbc69f173, 0xbe0bc12a, 0x3e4bde1b, 0xbe383746, 0xbcc01340, 0x3dfdbb08,
+    0xbe4aa61c, 0x3db15737, 0x3da2eb39, 0xbccb02e0, 0x3d9e4d98, 0xbe3342b0, 0xbc8ad2be, 0xbdd56f90,
+    0xbdcc0707, 0xbd904f02, 0x3e7d481b, 0xbe0cbd14, 0xbd6a1a06, 0xbd7c81c7, 0x3dfdbb26, 0x3c8ce26d,
+    0xbdc4b7d2, 0x3d0d89b8, 0xbd740300, 0x3e088ab3, 0x3e442d56, 0x3dd9feb0, 0x3d142c13, 0xbd80a370,
+    0x3da57a13, 0x3e1eb3dd, 0x3e0a7fce, 0x3d986b4c, 0xbe110c67, 0xbe594a25, 0x3d27c3be, 0x3d74facc,
+    0xbc32604a, 0xbe477f77, 0x3c87ab94, 0xbd9140b5, 0xbcf2b173, 0x3d8e1848, 0xbd2cf34b, 0x3da66a33,
+    0xbd529303, 0x3e861810, 0x3d7fd5ed, 0x3e75b0c5, 0x3e4ca5cb, 0xbd3d935e, 0x3e7a77e1, 0xbe416fb2,
+    0xbdd81449, 0xbc46a6ad, 0x3dddd45e, 0x3c5c926f, 0x3d0ecaa7, 0xbcec8d85, 0x3e2c3cb6, 0xbdb7afd9,
+    0xbe4506a3, 0x3e1eecb9, 0x3a8505d7, 0xbda46bf0, 0x3e8871a5, 0xbdce51fa, 0x3ce82dd8, 0x3d3d5081,
+    0xbe2f4b4c, 0x3d946c18, 0x3e0f5b28, 0x3b52114e, 0x3dd8a06b, 0xbdc84d96, 0x3a9cf6e1, 0xbd5a248e,
+    0xbc8b267d, 0xbd0dc6ea, 0x3e2753e3, 0xbd2cbbcb, 0xbdb818f1, 0xbcf16fb3, 0x3cc935cb, 0xbca5ebaf,
+    0xbd03e6cb, 0x3d1a7eb9, 0xbc981d4b, 0x3e1a8332, 0x3e1703d1, 0x3e03038d, 0x3e031c9e, 0xbe001232,
+    0x3d189fd3, 0x3dd6285e, 0x3e4b3ca5, 0x3ca3efaa, 0xbe64c338, 0xbe90ff10, 0x3a2bb861, 0x3d7fd2e7,
+    0x3d53bb92, 0xbdbeb432, 0xbc5367aa, 0xbdbe378d, 0xbdcf697b, 0x3cc0fdb8, 0xbe0b5ba0, 0x3dc0a48f,
+    0xbdcbcf5d, 0x3e6fd002, 0x3d9cd25c, 0x3dde7fb4, 0x3d6f7dce, 0xbba4f2e6, 0x3e4c54c1, 0xbe273cf7,
+    0xbe2458c2, 0xbd4952d8, 0x3d82c618, 0x3d78ebc9, 0x3be0aa30, 0xbca93c09, 0x3b9d8933, 0xbd613af2,
+    0xbdbc49ca, 0x3e614666, 0x3d68ca1a, 0xbda59b0c, 0x3e80c9c7, 0xbe1d3a84, 0xbd98e628, 0x3d9b34cc,
+    0xbe504fb0, 0x3e34f22d, 0x3e357160, 0xbc9a1da5, 0x3dad94aa, 0xbe254ddc, 0x3c1a1f22, 0xbdbeb11c,
+    0x3e547f3e, 0x3c20405b, 0xbc924137, 0x3e37c0df, 0xbddc05bd, 0xbcbbb363, 0x3c084ea8, 0xbe1ca5f0,
+    0xbd59b65e, 0x3c879f2e, 0xbda93e5d, 0xbda33eca, 0xbc2a2d69, 0x3da08e4d, 0x3db5918e, 0x3dc3c5b3,
+    0xbe0b0cf1, 0xbba38874, 0x3d1faaa6, 0xbe427e2f, 0xbd163d05, 0xbb73f19c, 0xbd02ccf4, 0xbddc3859,
+    0xbe318c8c, 0xbc4bd14b, 0xbbeaa567, 0xbd8b7705, 0x3d896bb8, 0x3e158f0e, 0xbe178d2e, 0xbee1c219,
+    0xba0129c4, 0x3d0c7eb0, 0xbc3aeb26, 0x3e240718, 0xbe2d70e4, 0x3da0bab3, 0xbe1c3476, 0xbe3959d1,
+    0x3d6386b9, 0xbd210abb, 0xbd2d511e, 0x3be06bfb, 0xbca0101b, 0x3ca371ee, 0x3d0b17d7, 0xbe1f73b1,
+    0xbc8e5604, 0xbe69a569, 0xbc0713eb, 0xbe3b62f1, 0xbca84d02, 0x3dc19913, 0x3e6bfb83, 0x3db47a68,
+    0x3d1ac5e0, 0x3e5f6226, 0xbe03b00c, 0x3cf2499b, 0x3e1f4528, 0xbdb17a3c, 0xbbfbbcf5, 0xbd26d668,
+    0x3e214f2a, 0x3daae9f8, 0xbc855fa2, 0x3e1624d3, 0xbdac266b, 0xbabf5aab, 0x3ccc8201, 0xbdf88c78,
+    0x3c05f7f4, 0x3cfcbeea, 0xbe0af3c8, 0xbdf00dd9, 0xbd1e2167, 0xbcb86097, 0x3de0b3ec, 0x3e3745dd,
+    0xbe0d26ef, 0xbd92c5f7, 0x3d90899a, 0xbe280079, 0x3c17ddd9, 0xbdac78e3, 0xbbbf0400, 0xbd283f19,
+    0xbe0aec0c, 0x3d34fbda, 0x3c5616e9, 0xbb62f315, 0x3d8575cb, 0x3e41f503, 0xbe058dfb, 0xbec1d2b2,
+    0x3d5f4333, 0xbd3f9b8e, 0xbd35bc0c, 0x3dd62393, 0xbe227b27, 0x3d7b0473, 0xbe46de05, 0xbe0b6e03,
+    0x3e034030, 0x3c8eb6a6, 0xbdf2b559, 0xbd446adc, 0x3c7a4fab, 0x3c5a26f6, 0xbbf3ff7a, 0xbe66b843,
+    0xbd4ec6b0, 0xbe79c01d, 0x3b174cff, 0xbde3d1ec, 0x3cfdae62, 0x3de6dbba, 0x3e1fd598, 0x3d300dda,
+    0x3d9ee4dc, 0x3e285319, 0xbe37f9ef, 0xbc4a2ebc, 0x3e14fb94, 0xbe088651, 0xbc167779, 0xbda0436d,
+    0x3e261d43, 0x3d9329a6, 0x3c397336, 0x3dfb18c3, 0xbdab10b6, 0xbd2bf830, 0x3cb723fd, 0xbdef89ee,
+    0x3c06aeff, 0x3d3f5266, 0xbe0142fc, 0xbe169017, 0xbd99c076, 0x3ccb4f31, 0x3dd1b82a, 0x3dc41089,
+    0xbe038013, 0xbd94b61f, 0x3d5dc765, 0xbda03c48, 0x3c931394, 0xbc9cb897, 0xbd91bc6e, 0xbdb9a880,
+    0xbe23847b, 0x3df6006c, 0x3b2f50d2, 0xbda4d69e, 0x3de763a6, 0x3de107cb, 0xbdd38cfb, 0xbea27954,
+    0x3e3de7d6, 0xbe0dcb07, 0xbd2785ee, 0xbc81ab4f, 0xbda34429, 0x3db1235b, 0xbe373b42, 0xbd9005b2,
+    0x3e13deec, 0x3ccf79a8, 0xbd8e9f3d, 0xbe181a17, 0xbcc0976b, 0xbd420d47, 0x3cc0cb77, 0xbe427d79,
+    0xbdc15a62, 0xbe5c1678, 0x3d2694f5, 0xbd55360b, 0xbd1832eb, 0x3e1116c4, 0x3d93cc10, 0x3ca9944e,
+    0x3def2cb2, 0x3e39ca1e, 0xbd5abc37, 0xbd758e3b, 0x3d08f9e0, 0xbdfedfe2, 0xb9405012, 0xbdf253d0,
+    0x3e4988d3, 0x3cafaeef, 0xbcb3d128, 0x3e07d49e, 0xbdd2bbc2, 0xbdf343aa, 0x3d0112f7, 0xbdcb2dec,
+    0xbc39dcdf, 0x3b8bfacf, 0xbda09204, 0xbd018294, 0xba1ad0bf, 0x3d56a8be, 0x3db87ee8, 0x3d3110bc,
+    0xbe09bb58, 0x3d34661a, 0x3d2250f4, 0xbdcdc6b0, 0x3c3654c2, 0x3b2074e6, 0xbc42c105, 0xbdfcf3e4,
+    0xbe256e2c, 0x3d58f7c6, 0xbcc0761a, 0xbdc2c029, 0x3d833da2, 0x3d4913c2, 0xbdbddb2c, 0xbe9f2512,
+    0x3d510ee5, 0xbc9a1185, 0xbd11f7b9, 0x3d7b4643, 0xbdf5dd07, 0x3dae0677, 0xbe0c03d0, 0xbe0b07d6,
+    0x3d133a68, 0xbd464553, 0x3b2ebba6, 0xbd92694a, 0xbd17492a, 0xbc20698f, 0x3d581f62, 0xbe07d726,
+    0xbc62cd5a, 0xbe31ba69, 0x3d15baea, 0xbde61c3e, 0xbd94157e, 0x3d8fb570, 0x3dfa609b, 0x3dc8689c,
+    0x3c959c58, 0x3e508ac1, 0xbdbd40b1, 0xbced00d8, 0x3da42a5d, 0xbdcaa8a4, 0xbcf07077, 0xbd8395ad,
+    0x3e0193cc, 0x3d9db088, 0xbdc87297, 0x3dd4fd16, 0xbdcc16a8, 0xbd12b57d, 0x3cd80801, 0xbd85e019,
+    0xbbb3ee3e, 0x3e07a5a4, 0xbe1c0684, 0xbd722eb6, 0x3d82fe23, 0x3d0c38d5, 0x3cbd13f8, 0x3d8b1ec9,
+    0xbe301c8e, 0xbb914e28, 0x3d4ab0f3, 0xbd9dddeb, 0x3d0bdeac, 0xbcb572ea, 0x3d15dc00, 0xbdcec610,
+    0xbe08a3bd, 0xbc74a71e, 0xbd698638, 0xbd195d82, 0x3dc3d55b, 0x3e160084, 0xbe00062a, 0xbebb09f1,
+    0xbcba6e4e, 0x3bfaf865, 0xbceca71c, 0x3d5f83d7, 0xbdfcd14e, 0x3dab4f47, 0xbe1911bd, 0xbe0d849e,
+    0x3df1d5fd, 0xbd2e0130, 0xbd0ad0ec, 0xbdc80639, 0x3d46cc70, 0x3cbe074a, 0x3d045f2c, 0xbde3f9b7,
+    0xbd14cdef, 0xbe7bebbc, 0xbc487862, 0xbe05efd6, 0x3d20d056, 0x3e00dbdc, 0x3e19c4b9, 0x3db0f78d,
+    0x3dba3161, 0x3e214eda, 0xbdb03b30, 0xbd8eca6b, 0x3d73a29b, 0xbdbf48f8, 0x3cd79359, 0xbd85721c,
+    0x3e275005, 0x3d9325fa, 0x3d330223, 0x3dfb59e3, 0xbd47eda4, 0x3d93da95, 0xbc54a4ec, 0xbdb94f33,
+    0x3b948399, 0x3c61fe5d, 0xbcfcd44f, 0xbe226132, 0xbdaf0e1a, 0x3ddea58f, 0x3cd1182e, 0x3d52a7f3,
+    0xbe2c1319, 0xbde85256, 0x3af91ea1, 0xbd3836ed, 0xbda391ec, 0x3dbeea35, 0xbdd2bd7b, 0xbd74afaa,
+    0xbe118934, 0xbcb72483, 0x3c80250b, 0xbd18ab5e, 0x3e002e71, 0x3d68beb6, 0xbe0a4ea0, 0xbe90e62a,
+    0x3e2778eb, 0xbe1d4b8d, 0x3c52f97f, 0x3c0a58ec, 0xbdd9aefc, 0x3d6ab306, 0xbdfe57d6, 0xbddd1189,
+    0x3e2ce9fc, 0xbb6ba353, 0x3bb59a94, 0xbe0a603c, 0xbcb9d21e, 0x3b95f8e4, 0xba05c457, 0xbde2f628,
+    0xbdcdf132, 0xbe26890a, 0x3cc25a4e, 0xbdbe5bd7, 0xbd9c60f2, 0x3e0d7668, 0x3e2b5e0d, 0x3dc09c5c,
+    0x3e0885fc, 0x3e1c507a, 0xbd547772, 0xbc99a414, 0x3bcf21e4, 0xbdfea6df, 0x3da5f2f1, 0xbddb77a9,
+};
+
+const elem_slice5b_mlx_sdpa2_bf16 = [_]u16{
+    0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab,
+    0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab,
+    0x3fab, 0x3fab, 0x3fab, 0x3faa, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab,
+    0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab,
+    0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab, 0x3fab,
+    0x3fab, 0x3fab, 0x3fab, 0x3fab, 0xbc6e, 0xbcc5, 0xbbf2, 0xbc97, 0xbc50, 0xbd8f, 0x3a1f, 0xbd93,
+    0xbc56, 0xbd62, 0xbc9c, 0xbd9a, 0x393b, 0xbd71, 0xbdb4, 0xbda0, 0xbd33, 0xbd78, 0xbd0f, 0xbd03,
+    0xbc9a, 0xbd69, 0xbd91, 0xbcde, 0xbdbb, 0xbcd5, 0xbd85, 0xbb8a, 0xbd4a, 0xbdb4, 0xbd37, 0xbd34,
+    0xba84, 0xbd00, 0xbd0c, 0xbc4b, 0xbc94, 0xbd36, 0xbd9d, 0xbd07, 0xbd6c, 0xbdaa, 0xbd56, 0xbc5e,
+    0xbd93, 0xbd9c, 0xbd16, 0xbdac, 0xbd80, 0xbd81, 0xbd17, 0x398a, 0xbcf4, 0x39de, 0xbda8, 0xbbec,
+    0xbd8d, 0xbc5c, 0xbc9a, 0xbd9b, 0xbd40, 0xbd84, 0xb88e, 0xbd92, 0x3f83, 0x3f83, 0x3f83, 0x3f83,
+    0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f84, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83,
+    0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83,
+    0x3f84, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83,
+    0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83,
+    0x3f84, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83, 0x3f83,
+    0x3e7f, 0x3e7a, 0x3e82, 0x3e7d, 0x3e81, 0x3e5d, 0x3e85, 0x3e5c, 0x3e7d, 0x3e67, 0x3e7d, 0x3e5a,
+    0x3e84, 0x3e64, 0x3e52, 0x3e58, 0x3e6e, 0x3e63, 0x3e72, 0x3e74, 0x3e7d, 0x3e65, 0x3e5d, 0x3e78,
+    0x3e4f, 0x3e79, 0x3e61, 0x3e82, 0x3e6a, 0x3e53, 0x3e6d, 0x3e6e, 0x3e84, 0x3e76, 0x3e72, 0x3e81,
+    0x3e7e, 0x3e6e, 0x3e59, 0x3e74, 0x3e64, 0x3e55, 0x3e69, 0x3e80, 0x3e5c, 0x3e5a, 0x3e72, 0x3e55,
+    0x3e62, 0x3e61, 0x3e72, 0x3e84, 0x3e77, 0x3e84, 0x3e56, 0x3e82, 0x3e5f, 0x3e80, 0x3e7e, 0x3e59,
+    0x3e6c, 0x3e61, 0x3e84, 0x3e5c, 0x3f3a, 0x3f3a, 0x3f3a, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b,
+    0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b,
+    0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3a, 0x3f3b,
+    0x3f3a, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3a,
+    0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b,
+    0x3f3b, 0x3f3a, 0x3f3a, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0x3f3b, 0xbe39, 0xbe43, 0xbe35, 0xbe3d,
+    0xbe38, 0xbe63, 0xbe2c, 0xbe63, 0xbe36, 0xbe58, 0xbe3c, 0xbe67, 0xbe2e, 0xbe58, 0xbe70, 0xbe68,
+    0xbe4f, 0xbe59, 0xbe47, 0xbe46, 0xbe3c, 0xbe5a, 0xbe61, 0xbe42, 0xbe70, 0xbe41, 0xbe5e, 0xbe2d,
+    0xbe53, 0xbe72, 0xbe51, 0xbe51, 0xbe30, 0xbe46, 0xbe45, 0xbe39, 0xbe3c, 0xbe50, 0xbe68, 0xbe47,
+    0xbe5a, 0xbe6c, 0xbe54, 0xbe39, 0xbe62, 0xbe67, 0xbe4a, 0xbe6c, 0xbe5d, 0xbe5d, 0xbe4b, 0xbe2e,
+    0xbe46, 0xbe2e, 0xbe6d, 0xbe33, 0xbe63, 0xbe3a, 0xbe3f, 0xbe67, 0xbe4f, 0xbe5e, 0xbe2e, 0xbe64,
+    0x3efe, 0x3efd, 0x3efd, 0x3efe, 0x3efe, 0x3efe, 0x3eff, 0x3eff, 0x3eff, 0x3eff, 0x3eff, 0x3eff,
+    0x3efe, 0x3eff, 0x3eff, 0x3efe, 0x3eff, 0x3efe, 0x3efe, 0x3efe, 0x3eff, 0x3efe, 0x3eff, 0x3efe,
+    0x3eff, 0x3efe, 0x3efe, 0x3eff, 0x3eff, 0x3efe, 0x3efe, 0x3efe, 0x3efe, 0x3efe, 0x3eff, 0x3efe,
+    0x3efe, 0x3efe, 0x3efe, 0x3efe, 0x3efe, 0x3eff, 0x3eff, 0x3efe, 0x3efe, 0x3eff, 0x3eff, 0x3efe,
+    0x3eff, 0x3eff, 0x3efe, 0x3efe, 0x3eff, 0x3efe, 0x3efe, 0x3efe, 0x3efe, 0x3efe, 0x3efd, 0x3efe,
+    0x3efe, 0x3efe, 0x3efe, 0x3efe, 0xbe8f, 0xbe94, 0xbe8d, 0xbe91, 0xbe8f, 0xbea2, 0xbe8a, 0xbea2,
+    0xbe8e, 0xbe9d, 0xbe91, 0xbea4, 0xbe8b, 0xbe9d, 0xbea8, 0xbea4, 0xbe99, 0xbe9e, 0xbe96, 0xbe95,
+    0xbe91, 0xbe9e, 0xbea1, 0xbe93, 0xbea8, 0xbe93, 0xbea0, 0xbe8a, 0xbe9b, 0xbea9, 0xbe9a, 0xbe9a,
+    0xbe8b, 0xbe95, 0xbe95, 0xbe8f, 0xbe91, 0xbe9a, 0xbea4, 0xbe96, 0xbe9e, 0xbea6, 0xbe9c, 0xbe8f,
+    0xbea2, 0xbea4, 0xbe97, 0xbea6, 0xbea0, 0xbe9f, 0xbe97, 0xbe8b, 0xbe95, 0xbe8b, 0xbea6, 0xbe8d,
+    0xbea2, 0xbe90, 0xbe92, 0xbea4, 0xbe99, 0xbea0, 0xbe8a, 0xbea2,
+};
+
+test "gpu: #667 qs_elem_slice5b conv1d (bf16 + f32, stride/pad/dilation/groups) bit-exact vs Stock MLX 0.33.0" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
     // N=2, L_in=7, C_in=6, C_out=4, K_w=3, stride=2, padding=1, dilation=2, groups=2
-    // L_out = (7 + 2*1 - 2*(3 - 1) - 1) / 2 + 1 = (9 - 4 - 1) / 2 + 1 = 3.
-    const N: usize = 2;
-    const L_IN: usize = 7;
-    const C_IN: usize = 6;
-    const C_OUT: usize = 4;
-    const K_W: usize = 3;
-    const STRIDE: usize = 2;
-    const PAD: i32 = 1;
-    const DIL: usize = 2;
-    const GROUPS: usize = 2;
-    const CIN_G: usize = C_IN / GROUPS;
-    const COUT_G: usize = C_OUT / GROUPS;
-    const L_OUT: usize = 3;
+    // L_out = (7 + 2*1 - 2*(3 - 1) - 1) / 2 + 1 = 3.
+    const x_sh = [_]c_int{ 2, 7, 6 };
+    const w_sh = [_]c_int{ 4, 3, 3 };
 
-    const x_sh = [_]c_int{ N, L_IN, C_IN };
-    const w_sh = [_]c_int{ C_OUT, K_W, CIN_G };
+    var x_f32: [2 * 7 * 6]f32 = undefined;
+    var w_f32: [4 * 3 * 3]f32 = undefined;
+    var x_bf: [2 * 7 * 6]u16 = undefined;
+    var w_bf: [4 * 3 * 3]u16 = undefined;
+    for (0..x_f32.len) |i| {
+        x_f32[i] = elemSlice5bNdF32(0xC01D0001, i);
+        x_bf[i] = qs.f32ToBf16(x_f32[i]);
+    }
+    for (0..w_f32.len) |i| {
+        w_f32[i] = elemSlice5bNdF32(0xC01D0002, i);
+        w_bf[i] = qs.f32ToBf16(w_f32[i]);
+    }
 
     // 1. qs_conv1d_f32
     {
-        var x_h: [N * L_IN * C_IN]f32 = undefined;
-        for (&x_h, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 17)) - 8)) * 0.25;
-        var w_h: [C_OUT * K_W * CIN_G]f32 = undefined;
-        for (&w_h, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 5) % 13)) - 6)) * 0.5;
-
-        const x_arr = m.mlx_array_new_data(@ptrCast(&x_h), &x_sh, 3, .float32);
-        const w_arr = m.mlx_array_new_data(@ptrCast(&w_h), &w_sh, 3, .float32);
+        const xa = m.mlx_array_new_data(@ptrCast(&x_f32), &x_sh, 3, .float32);
+        const wa = m.mlx_array_new_data(@ptrCast(&w_f32), &w_sh, 3, .float32);
         defer {
-            _ = m.mlx_array_free(x_arr);
-            _ = m.mlx_array_free(w_arr);
+            _ = m.mlx_array_free(xa);
+            _ = m.mlx_array_free(wa);
         }
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, x_arr, w_arr, @intCast(STRIDE), PAD, @intCast(DIL), @intCast(GROUPS), s));
-        const got = try elemSlice5bReadF32(out, N * L_OUT * C_OUT);
-
-        for (0..N) |n| for (0..L_OUT) |lo| for (0..C_OUT) |co| {
-            const g = co / COUT_G;
-            const ci_start = g * CIN_G;
-            var acc: f32 = 0.0;
-            for (0..K_W) |kw| {
-                const li: i32 = @as(i32, @intCast(lo * STRIDE)) - PAD + @as(i32, @intCast(kw * DIL));
-                if (li < 0 or li >= @as(i32, @intCast(L_IN))) continue;
-                const x_base = (n * L_IN + @as(usize, @intCast(li))) * C_IN + ci_start;
-                const w_base = (co * K_W + kw) * CIN_G;
-                for (0..CIN_G) |ci| acc = @mulAdd(f32, x_h[x_base + ci], w_h[w_base + ci], acc);
-            }
-            const got_v = got[(n * L_OUT + lo) * C_OUT + co];
-            try std.testing.expectApproxEqAbs(acc, got_v, 1e-5);
-        };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, xa, wa, 2, 1, 2, 2, s));
+        try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_conv1d_f32, try elemSlice5bReadF32(out, 24));
     }
 
     // 2. qs_conv1d_bf16
     {
-        var x_h: [N * L_IN * C_IN]u16 = undefined;
-        for (&x_h, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 5 + 1) % 15)) - 7)) * 0.25);
-        var w_h: [C_OUT * K_W * CIN_G]u16 = undefined;
-        for (&w_h, 0..) |*v, i| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 2) % 11)) - 5)) * 0.5);
-
-        const x_arr = m.mlx_array_new_data(@ptrCast(&x_h), &x_sh, 3, .bfloat16);
-        const w_arr = m.mlx_array_new_data(@ptrCast(&w_h), &w_sh, 3, .bfloat16);
+        const xa = m.mlx_array_new_data(@ptrCast(&x_bf), &x_sh, 3, .bfloat16);
+        const wa = m.mlx_array_new_data(@ptrCast(&w_bf), &w_sh, 3, .bfloat16);
         defer {
-            _ = m.mlx_array_free(x_arr);
-            _ = m.mlx_array_free(w_arr);
+            _ = m.mlx_array_free(xa);
+            _ = m.mlx_array_free(wa);
         }
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
-        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, x_arr, w_arr, @intCast(STRIDE), PAD, @intCast(DIL), @intCast(GROUPS), s));
-        const got = try elemSlice5bReadBf16(out, N * L_OUT * C_OUT);
-
-        for (0..N) |n| for (0..L_OUT) |lo| for (0..C_OUT) |co| {
-            const g = co / COUT_G;
-            const ci_start = g * CIN_G;
-            var acc: f32 = 0.0;
-            for (0..K_W) |kw| {
-                const li: i32 = @as(i32, @intCast(lo * STRIDE)) - PAD + @as(i32, @intCast(kw * DIL));
-                if (li < 0 or li >= @as(i32, @intCast(L_IN))) continue;
-                const x_base = (n * L_IN + @as(usize, @intCast(li))) * C_IN + ci_start;
-                const w_base = (co * K_W + kw) * CIN_G;
-                for (0..CIN_G) |ci| {
-                    acc = @mulAdd(f32, qs.bf16ToF32(x_h[x_base + ci]), qs.bf16ToF32(w_h[w_base + ci]), acc);
-                }
-            }
-            const want_bf = qs.f32ToBf16(acc);
-            try std.testing.expectEqual(want_bf, got[(n * L_OUT + lo) * C_OUT + co]);
-        };
+        try std.testing.expectEqual(@as(c_int, 0), m.mlx_conv1d(&out, xa, wa, 2, 1, 2, 2, s));
+        try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_conv1d_bf16, try elemSlice5bReadBf16(out, 24));
     }
 }
 
-test "gpu: #667 qs_elem_slice5b encode_fp8 (E4M3FN ±0, subnormals, RNE ties, max, overflow, ±inf, NaN) exact" {
+test "gpu: #667 qs_elem_slice5b encode_fp8 (E4M3FN ±0, subnormals, RNE ties, max, overflow, ±inf, NaN) bit-exact vs Stock MLX 0.33.0" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
@@ -712,6 +1163,7 @@ test "gpu: #667 qs_elem_slice5b encode_fp8 (E4M3FN ±0, subnormals, RNE ties, ma
         std.math.nan(f32), // +NaN -> 0x7f
         -std.math.nan(f32), // -NaN -> 0xff
     };
+    // Stock MLX 0.33.0 `mlx_to_fp8` reference bytes.
     const expected = [_]u8{
         0x00, 0x80,
         0x01, 0x81,
@@ -736,40 +1188,38 @@ test "gpu: #667 qs_elem_slice5b encode_fp8 (E4M3FN ±0, subnormals, RNE ties, ma
     try std.testing.expectEqualSlices(u8, &expected, got);
 }
 
-test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask skip, GQA hv>hk) exact vs CPU" {
+test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask skip, GQA hv>hk) bit-exact vs Stock MLX 0.33.0" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // B=2, T=4, HK=2, HV=4 (GQA factor 2), DK=8, DV=6
-    const B: usize = 2;
-    const T: usize = 4;
-    const HK: usize = 2;
-    const HV: usize = 4;
-    const DK: usize = 8;
-    const DV: usize = 6;
-    const q_sh = [_]c_int{ B, T, HK, DK };
-    const v_sh = [_]c_int{ B, T, HV, DV };
-    const g3_sh = [_]c_int{ B, T, HV };
-    const g4_sh = [_]c_int{ B, T, HV, DK };
-    const init_sh = [_]c_int{ B, HV, DV, DK };
-    const mask_sh = [_]c_int{ B, T };
+    // B=2, T=4, HK=2, HV=4 (GQA factor 2), DK=8, DV=6.
+    const q_sh = [_]c_int{ 2, 4, 2, 8 };
+    const v_sh = [_]c_int{ 2, 4, 4, 6 };
+    const g3_sh = [_]c_int{ 2, 4, 4 };
+    const g4_sh = [_]c_int{ 2, 4, 4, 8 };
+    const init_sh = [_]c_int{ 2, 4, 6, 8 };
+    const mask_sh = [_]c_int{ 2, 4 };
 
-    var q_h: [B * T * HK * DK]f32 = undefined;
-    var k_h: [B * T * HK * DK]f32 = undefined;
-    var v_h: [B * T * HV * DV]f32 = undefined;
-    var g3_h: [B * T * HV]f32 = undefined;
-    var g4_h: [B * T * HV * DK]f32 = undefined;
-    var beta_h: [B * T * HV]f32 = undefined;
-    var init_h: [B * HV * DV * DK]f32 = undefined;
-    for (&q_h, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 1) % 13)) - 6)) * 0.125;
-    for (&k_h, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5 + 3) % 11)) - 5)) * 0.125;
-    for (&v_h, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 2) % 15)) - 7)) * 0.125;
-    for (&g3_h, 0..) |*x, i| x.* = 0.5 + @as(f32, @floatFromInt(i % 5)) * 0.1;
-    for (&g4_h, 0..) |*x, i| x.* = 0.4 + @as(f32, @floatFromInt(i % 7)) * 0.08;
-    for (&beta_h, 0..) |*x, i| x.* = 0.25 + @as(f32, @floatFromInt(i % 4)) * 0.125;
-    for (&init_h, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3 + 5) % 9)) - 4)) * 0.25;
-    // Mask skips (b=0,t=1), (b=1,t=0), (b=1,t=3) -> output y=0, state preserved unchanged across masked step.
+    var q_h: [128]f32 = undefined;
+    var k_h: [128]f32 = undefined;
+    var v_h: [192]f32 = undefined;
+    var g3_h: [32]f32 = undefined;
+    var g4_h: [256]f32 = undefined;
+    var beta_h: [32]f32 = undefined;
+    var init_h: [384]f32 = undefined;
+    for (0..q_h.len) |i| {
+        q_h[i] = elemSlice5bNdF32(0x6D0001, i);
+        k_h[i] = elemSlice5bNdF32(0x6D0002, i);
+    }
+    for (0..v_h.len) |i| v_h[i] = elemSlice5bNdF32(0x6D0003, i);
+    for (0..g3_h.len) |i| {
+        g3_h[i] = @as(f32, 0.5) + @as(f32, 0.4) * elemSlice5bNdF32(0x6D0004, i);
+        beta_h[i] = @as(f32, 0.5) + @as(f32, 0.3) * elemSlice5bNdF32(0x6D0006, i);
+    }
+    for (0..g4_h.len) |i| g4_h[i] = @as(f32, 0.5) + @as(f32, 0.4) * elemSlice5bNdF32(0x6D0005, i);
+    for (0..init_h.len) |i| init_h[i] = elemSlice5bNdF32(0x6D0007, i);
+    // Mask skips (b=0,t=1), (b=1,t=0), (b=1,t=3): output y=0, state preserved unchanged.
     const mask_h = [_]bool{ true, false, true, true, false, true, true, false };
 
     const q_arr = m.mlx_array_new_data(@ptrCast(&q_h), &q_sh, 4, .float32);
@@ -793,63 +1243,7 @@ test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask sk
         _ = m.mlx_array_free(null_arr);
     }
 
-    const Ref = struct {
-        fn runAndCheck(
-            q_s: []const f32,
-            k_s: []const f32,
-            v_s: []const f32,
-            g_s: []const f32,
-            g_is_4d: bool,
-            beta_s: []const f32,
-            init_opt: ?[]const f32,
-            mask_opt: ?[]const bool,
-            got_y: []const f32,
-            got_st: []const f32,
-        ) !void {
-            var ref_y: [B * T * HV * DV]f32 = @splat(0.0);
-            var ref_st: [B * HV * DV * DK]f32 = @splat(0.0);
-            for (0..B * HV * DV) |row| {
-                const batch = row / DV / HV;
-                const head = (row / DV) % HV;
-                const col = row % DV;
-                const h = ref_st[row * DK ..][0..DK];
-                if (init_opt) |ini| {
-                    @memcpy(h, ini[row * DK ..][0..DK]);
-                } else {
-                    @memset(h, 0.0);
-                }
-                for (0..T) |t| {
-                    const bt = batch * T + t;
-                    const bi = bt * HV + head;
-                    const vi = bi * DV + col;
-                    if (mask_opt) |mk| {
-                        if (!mk[bt]) {
-                            ref_y[vi] = 0.0;
-                            continue;
-                        }
-                    }
-                    const qi = (bt * HK + head / (HV / HK)) * DK;
-                    var kv: f32 = 0.0;
-                    for (0..DK) |j| {
-                        const gv = if (g_is_4d) g_s[bi * DK + j] else g_s[bi];
-                        h[j] = h[j] * gv;
-                        kv = kv + (h[j] * k_s[qi + j]);
-                    }
-                    const delta: f32 = (v_s[vi] - kv) * beta_s[bi];
-                    var result: f32 = 0.0;
-                    for (0..DK) |j| {
-                        h[j] = h[j] + (k_s[qi + j] * delta);
-                        result = result + (h[j] * q_s[qi + j]);
-                    }
-                    ref_y[vi] = result;
-                }
-            }
-            for (ref_y, got_y) |w, g_v| try std.testing.expectApproxEqAbs(w, g_v, 1e-5);
-            for (ref_st, got_st) |w, g_v| try std.testing.expectApproxEqAbs(w, g_v, 1e-5);
-        }
-    };
-
-    // Case A: 3D gates, null initial state, null mask (p[5]=0, p[6]=0, p[7]=0)
+    // Case A: 3D gates, null initial state, null mask (p[5]=0, p[6]=0, p[7]=0).
     {
         var out_v = m.mlx_vector_array_new();
         defer _ = m.mlx_vector_array_free(out_v);
@@ -862,10 +1256,11 @@ test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask sk
         }
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y_a, out_v, 0));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&st_a, out_v, 1));
-        try Ref.runAndCheck(&q_h, &k_h, &v_h, &g3_h, false, &beta_h, null, null, try elemSlice5bReadF32(y_a, B * T * HV * DV), try elemSlice5bReadF32(st_a, B * HV * DV * DK));
+        try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_gd_a_y, try elemSlice5bReadF32(y_a, 192));
+        try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_gd_a_st, try elemSlice5bReadF32(st_a, 384));
     }
 
-    // Case B: 4D per-key-dim gates, explicit initial state, boolean mask (p[5]=1, p[6]=1, p[7]=1)
+    // Case B: 4D per-key-dim gates, explicit initial state, boolean mask (p[5]=1, p[6]=1, p[7]=1).
     {
         var out_v = m.mlx_vector_array_new();
         defer _ = m.mlx_vector_array_free(out_v);
@@ -878,16 +1273,17 @@ test "gpu: #667 qs_elem_slice5b gated_delta (3D/4D gates, initial state, mask sk
         }
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&y_a, out_v, 0));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_vector_array_get(&st_a, out_v, 1));
-        try Ref.runAndCheck(&q_h, &k_h, &v_h, &g4_h, true, &beta_h, &init_h, &mask_h, try elemSlice5bReadF32(y_a, B * T * HV * DV), try elemSlice5bReadF32(st_a, B * HV * DV * DK));
+        try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_gd_b_y, try elemSlice5bReadF32(y_a, 192));
+        try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_gd_b_st, try elemSlice5bReadF32(st_a, 384));
     }
 }
 
-test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) vs CPU" {
+test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, affine + null weight/bias) bit-exact vs Stock MLX 0.33.0" {
     const m = qs.mlx;
     const s = m.mlx_default_gpu_stream_new();
     defer _ = m.mlx_stream_free(s);
 
-    // Rows=3, width=37 (non-multiple-of-32 exercises inactive simd lanes; row 2 is constant to test eps floor).
+    // Rows=3, width=37 (non-multiple-of-32 exercises inactive simd lanes; row 2 is constant 3.3 to exercise eps floor).
     const ROWS: usize = 3;
     const W: usize = 37;
     const x_sh = [_]c_int{ ROWS, W };
@@ -900,33 +1296,12 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
     var wt_f32: [W]f32 = undefined;
     var bi_f32: [W]f32 = undefined;
     for (0..ROWS) |r| for (0..W) |j| {
-        x_f32[r * W + j] = if (r == 2) 3.5 else @as(f32, @floatFromInt(@as(i32, @intCast(((j * 11 + r * 7) % 23))) - 11)) * 0.35;
+        x_f32[r * W + j] = if (r == 2) @as(f32, 3.3) else elemSlice5bNdF32(0x1A0001, r * W + j);
     };
     for (0..W) |j| {
-        wt_f32[j] = 0.5 + @as(f32, @floatFromInt(j % 9)) * 0.2;
-        bi_f32[j] = -0.4 + @as(f32, @floatFromInt(j % 7)) * 0.15;
+        wt_f32[j] = @as(f32, 1.0) + @as(f32, 0.5) * elemSlice5bNdF32(0x1A0002, j);
+        bi_f32[j] = elemSlice5bNdF32(0x1A0003, j);
     }
-
-    const Check = struct {
-        fn checkRow(x_row: []const f32, w_opt: ?[]const f32, b_opt: ?[]const f32, got_row: []const f32, tol: f32) !void {
-            var sum: f64 = 0.0;
-            for (x_row) |v| sum += v;
-            const mean: f64 = sum / @as(f64, @floatFromInt(x_row.len));
-            var ss: f64 = 0.0;
-            for (x_row) |v| {
-                const d = @as(f64, v) - mean;
-                ss += d * d;
-            }
-            const inv: f64 = 1.0 / @sqrt(ss / @as(f64, @floatFromInt(x_row.len)) + @as(f64, eps));
-            for (0..x_row.len) |j| {
-                const norm = (@as(f64, x_row[j]) - mean) * inv;
-                const sc: f64 = if (w_opt) |ww| ww[j] else 1.0;
-                const bi: f64 = if (b_opt) |bb| bb[j] else 0.0;
-                const want: f32 = @floatCast(sc * norm + bi);
-                try std.testing.expectApproxEqAbs(want, got_row[j], tol);
-            }
-        }
-    };
 
     // 1. qs_ln_f32 (with weight+bias AND without weight/bias)
     {
@@ -946,12 +1321,8 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
         }
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, xa, wa, ba, eps, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, xa, null_arr, null_arr, eps, s));
-        const g1 = try elemSlice5bReadF32(o1, ROWS * W);
-        const g2 = try elemSlice5bReadF32(o2, ROWS * W);
-        for (0..ROWS) |r| {
-            try Check.checkRow(x_f32[r * W ..][0..W], &wt_f32, &bi_f32, g1[r * W ..][0..W], 1e-5);
-            try Check.checkRow(x_f32[r * W ..][0..W], null, null, g2[r * W ..][0..W], 1e-5);
-        }
+        try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_ln_f32_aff, try elemSlice5bReadF32(o1, ROWS * W));
+        try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_ln_f32_bare, try elemSlice5bReadF32(o2, ROWS * W));
     }
 
     // 2. qs_ln_f16 (with weight+bias AND without weight/bias)
@@ -959,18 +1330,10 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
         var x_h: [ROWS * W]f16 = undefined;
         var w_h: [W]f16 = undefined;
         var b_h: [W]f16 = undefined;
-        var x_q: [ROWS * W]f32 = undefined;
-        var w_q: [W]f32 = undefined;
-        var b_q: [W]f32 = undefined;
-        for (0..ROWS * W) |i| {
-            x_h[i] = @floatCast(x_f32[i]);
-            x_q[i] = @floatCast(x_h[i]);
-        }
+        for (0..ROWS * W) |i| x_h[i] = @floatCast(x_f32[i]);
         for (0..W) |j| {
             w_h[j] = @floatCast(wt_f32[j]);
             b_h[j] = @floatCast(bi_f32[j]);
-            w_q[j] = @floatCast(w_h[j]);
-            b_q[j] = @floatCast(b_h[j]);
         }
         const xa = m.mlx_array_new_data(@ptrCast(&x_h), &x_sh, 2, .float16);
         const wa = m.mlx_array_new_data(@ptrCast(&w_h), &w_sh, 1, .float16);
@@ -988,18 +1351,8 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
         }
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, xa, wa, ba, eps, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, xa, null_arr, null_arr, eps, s));
-        const g1 = try elemSlice5bReadF16(o1, ROWS * W);
-        const g2 = try elemSlice5bReadF16(o2, ROWS * W);
-        var g1_f: [W]f32 = undefined;
-        var g2_f: [W]f32 = undefined;
-        for (0..ROWS) |r| {
-            for (0..W) |j| {
-                g1_f[j] = @floatCast(g1[r * W + j]);
-                g2_f[j] = @floatCast(g2[r * W + j]);
-            }
-            try Check.checkRow(x_q[r * W ..][0..W], &w_q, &b_q, &g1_f, 5e-3);
-            try Check.checkRow(x_q[r * W ..][0..W], null, null, &g2_f, 5e-3);
-        }
+        try elemSlice5bExpectExactF16Bits(&elem_slice5b_mlx_ln_f16_aff, try elemSlice5bReadF16(o1, ROWS * W));
+        try elemSlice5bExpectExactF16Bits(&elem_slice5b_mlx_ln_f16_bare, try elemSlice5bReadF16(o2, ROWS * W));
     }
 
     // 3. qs_ln_bf16 (with weight+bias AND without weight/bias)
@@ -1007,18 +1360,10 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
         var x_bf: [ROWS * W]u16 = undefined;
         var w_bf: [W]u16 = undefined;
         var b_bf: [W]u16 = undefined;
-        var x_q: [ROWS * W]f32 = undefined;
-        var w_q: [W]f32 = undefined;
-        var b_q: [W]f32 = undefined;
-        for (0..ROWS * W) |i| {
-            x_bf[i] = qs.f32ToBf16(x_f32[i]);
-            x_q[i] = qs.bf16ToF32(x_bf[i]);
-        }
+        for (0..ROWS * W) |i| x_bf[i] = qs.f32ToBf16(x_f32[i]);
         for (0..W) |j| {
             w_bf[j] = qs.f32ToBf16(wt_f32[j]);
             b_bf[j] = qs.f32ToBf16(bi_f32[j]);
-            w_q[j] = qs.bf16ToF32(w_bf[j]);
-            b_q[j] = qs.bf16ToF32(b_bf[j]);
         }
         const xa = m.mlx_array_new_data(@ptrCast(&x_bf), &x_sh, 2, .bfloat16);
         const wa = m.mlx_array_new_data(@ptrCast(&w_bf), &w_sh, 1, .bfloat16);
@@ -1036,136 +1381,58 @@ test "gpu: #667 qs_elem_slice5b layer_norm (qs_ln_f32, qs_ln_f16, qs_ln_bf16, af
         }
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o1, xa, wa, ba, eps, s));
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_layer_norm(&o2, xa, null_arr, null_arr, eps, s));
-        const g1 = try elemSlice5bReadBf16(o1, ROWS * W);
-        const g2 = try elemSlice5bReadBf16(o2, ROWS * W);
-        var g1_f: [W]f32 = undefined;
-        var g2_f: [W]f32 = undefined;
-        for (0..ROWS) |r| {
-            for (0..W) |j| {
-                g1_f[j] = qs.bf16ToF32(g1[r * W + j]);
-                g2_f[j] = qs.bf16ToF32(g2[r * W + j]);
-            }
-            try Check.checkRow(x_q[r * W ..][0..W], &w_q, &b_q, &g1_f, 3e-2);
-            try Check.checkRow(x_q[r * W ..][0..W], null, null, &g2_f, 3e-2);
-        }
+        try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_ln_bf16_aff, try elemSlice5bReadBf16(o1, ROWS * W));
+        try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_ln_bf16_bare, try elemSlice5bReadBf16(o2, ROWS * W));
     }
 }
 
-test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) vs f64 CPU ref" {
+test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_{1,2}_bf16) bit-exact vs Stock MLX 0.33.0" {
     const m = qs.mlx;
     defer {
         m.shutdown();
         qs.types.setMathOrder(null);
     }
 
-    const Ref = struct {
-        fn maskedSdpaF64(
-            allocator: std.mem.Allocator,
-            q_s: []const f32,
-            k_s: []const f32,
-            v_s: []const f32,
-            mask_opt: ?[]const f32,
-            sinks_s: []const f32,
-            B: usize,
-            HQ: usize,
-            HKV: usize,
-            SQ: usize,
-            SK: usize,
-            D: usize,
-            scale: f32,
-            is_causal: bool,
-        ) ![]f32 {
-            const out = try allocator.alloc(f32, B * HQ * SQ * D);
-            errdefer allocator.free(out);
-            const gqa = HQ / HKV;
-            const causal_off: usize = if (is_causal and SK >= SQ) SK - SQ else 0;
-            for (0..B) |b| for (0..HQ) |hq| {
-                const hkv = hq / gqa;
-                for (0..SQ) |sq| {
-                    const q_row = q_s[((b * HQ + hq) * SQ + sq) * D ..][0..D];
-                    const sk_lim: usize = if (is_causal) @min(SK, causal_off + sq + 1) else SK;
-                    var m_max: f64 = sinks_s[hq];
-                    for (0..sk_lim) |sk| {
-                        const bias: f64 = if (mask_opt) |mk| mk[((b * HQ + hq) * SQ + sq) * SK + sk] else 0.0;
-                        if (std.math.isNegativeInf(bias)) continue;
-                        const k_row = k_s[((b * HKV + hkv) * SK + sk) * D ..][0..D];
-                        var dot: f64 = 0.0;
-                        for (0..D) |d| dot += @as(f64, q_row[d]) * @as(f64, k_row[d]);
-                        const score = dot * @as(f64, scale) + bias;
-                        if (score > m_max) m_max = score;
-                    }
-                    var denom: f64 = @exp(@as(f64, sinks_s[hq]) - m_max);
-                    const dst = out[((b * HQ + hq) * SQ + sq) * D ..][0..D];
-                    var acc_buf: [64]f64 = @splat(0.0);
-                    for (0..sk_lim) |sk| {
-                        const bias: f64 = if (mask_opt) |mk| mk[((b * HQ + hq) * SQ + sq) * SK + sk] else 0.0;
-                        if (std.math.isNegativeInf(bias)) continue;
-                        const k_row = k_s[((b * HKV + hkv) * SK + sk) * D ..][0..D];
-                        const v_row = v_s[((b * HKV + hkv) * SK + sk) * D ..][0..D];
-                        var dot: f64 = 0.0;
-                        for (0..D) |d| dot += @as(f64, q_row[d]) * @as(f64, k_row[d]);
-                        const w = @exp(dot * @as(f64, scale) + bias - m_max);
-                        denom += w;
-                        for (0..D) |d| acc_buf[d] += w * @as(f64, v_row[d]);
-                    }
-                    const inv = if (denom > 0.0) 1.0 / denom else 0.0;
-                    for (0..D) |d| dst[d] = @floatCast(acc_buf[d] * inv);
-                }
-            };
-            return out;
-        }
-    };
-
     // Part 1: SK = 16, B=1, HQ=4, HKV=2, SQ=3, D=64 with explicit additive array mask + sinks.
     // Dispatches qs_sdpa_masked_bf16 (fast_lossless), qs_sdpa_masked_mlx_bf16 (mlx), and qs_sdpa_masked_mlx_f32 (mlx).
     {
-        const B: usize = 1;
-        const HQ: usize = 4;
-        const HKV: usize = 2;
-        const SQ: usize = 3;
-        const SK: usize = 16;
-        const D: usize = 64;
-        const scale: f32 = 1.0 / @sqrt(@as(f32, D));
-        const q_sh = [_]c_int{ B, HQ, SQ, D };
-        const kv_sh = [_]c_int{ B, HKV, SK, D };
-        const m_sh = [_]c_int{ B, HQ, SQ, SK };
-        const sk_sh = [_]c_int{HQ};
+        const q_sh = [_]c_int{ 1, 4, 3, 64 };
+        const kv_sh = [_]c_int{ 1, 2, 16, 64 };
+        const m_sh = [_]c_int{ 1, 4, 3, 16 };
+        const sk_sh = [_]c_int{4};
+        const scale: f32 = 0.125;
 
-        var q_f: [B * HQ * SQ * D]f32 = undefined;
-        var k_f: [B * HKV * SK * D]f32 = undefined;
-        var v_f: [B * HKV * SK * D]f32 = undefined;
-        var q_bf: [B * HQ * SQ * D]u16 = undefined;
-        var k_bf: [B * HKV * SK * D]u16 = undefined;
-        var v_bf: [B * HKV * SK * D]u16 = undefined;
-        var q_bf_f: [B * HQ * SQ * D]f32 = undefined;
-        var k_bf_f: [B * HKV * SK * D]f32 = undefined;
-        var v_bf_f: [B * HKV * SK * D]f32 = undefined;
-        var mask_f: [B * HQ * SQ * SK]f32 = undefined;
-        const sinks_f = [_]f32{ -0.5, 0.25, -1.25, 0.75 };
+        var q_f: [768]f32 = undefined;
+        var k_f: [2048]f32 = undefined;
+        var v_f: [2048]f32 = undefined;
+        var q_bf: [768]u16 = undefined;
+        var k_bf: [2048]u16 = undefined;
+        var v_bf: [2048]u16 = undefined;
+        var mask_f: [192]f32 = undefined;
+        var mask_bf: [192]u16 = undefined;
+        const sinks_f = [_]f32{ -0.7, 0.35, -1.15, 0.85 };
+        const sinks_bf = [_]u16{ qs.f32ToBf16(-0.7), qs.f32ToBf16(0.35), qs.f32ToBf16(-1.15), qs.f32ToBf16(0.85) };
 
         for (0..q_f.len) |i| {
-            q_f[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 3) % 19)) - 9)) * 0.1;
+            q_f[i] = elemSlice5bNdF32(0x5D0101, i);
             q_bf[i] = qs.f32ToBf16(q_f[i]);
-            q_bf_f[i] = qs.bf16ToF32(q_bf[i]);
         }
         for (0..k_f.len) |i| {
-            k_f[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 5) % 17)) - 8)) * 0.1;
+            k_f[i] = elemSlice5bNdF32(0x5D0102, i);
             k_bf[i] = qs.f32ToBf16(k_f[i]);
-            k_bf_f[i] = qs.bf16ToF32(k_bf[i]);
-            v_f[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 1) % 15)) - 7)) * 0.15;
+            v_f[i] = elemSlice5bNdF32(0x5D0103, i);
             v_bf[i] = qs.f32ToBf16(v_f[i]);
-            v_bf_f[i] = qs.bf16ToF32(v_bf[i]);
         }
-        for (0..HQ) |hq| for (0..SQ) |sq| for (0..SK) |sk| {
-            const idx = (hq * SQ + sq) * SK + sk;
-            // Mix of -inf masked slots and finite non-zero biases.
-            mask_f[idx] = if (sk > 10 + sq) -std.math.inf(f32) else @as(f32, @floatFromInt(@as(i32, @intCast((idx * 3) % 7)) - 3)) * 0.2;
+        for (0..4) |hq| for (0..3) |sq| for (0..16) |sk| {
+            const idx = (hq * 3 + sq) * 16 + sk;
+            if (sk > 10 + sq) {
+                mask_f[idx] = -std.math.inf(f32);
+                mask_bf[idx] = 0xFF80;
+            } else {
+                mask_f[idx] = @as(f32, 0.6) * elemSlice5bNdF32(0x5D0104, idx);
+                mask_bf[idx] = qs.f32ToBf16(mask_f[idx]);
+            }
         };
-
-        const ref_bf = try Ref.maskedSdpaF64(std.testing.allocator, &q_bf_f, &k_bf_f, &v_bf_f, &mask_f, &sinks_f, B, HQ, HKV, SQ, SK, D, scale, false);
-        defer std.testing.allocator.free(ref_bf);
-        const ref_f32 = try Ref.maskedSdpaF64(std.testing.allocator, &q_f, &k_f, &v_f, &mask_f, &sinks_f, B, HQ, HKV, SQ, SK, D, scale, false);
-        defer std.testing.allocator.free(ref_f32);
 
         // 1a. fast_lossless order -> qs_sdpa_masked_bf16
         {
@@ -1176,8 +1443,8 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
             const qa = m.mlx_array_new_data(@ptrCast(&q_bf), &q_sh, 4, .bfloat16);
             const ka = m.mlx_array_new_data(@ptrCast(&k_bf), &kv_sh, 4, .bfloat16);
             const va = m.mlx_array_new_data(@ptrCast(&v_bf), &kv_sh, 4, .bfloat16);
-            const ma = m.mlx_array_new_data(@ptrCast(&mask_f), &m_sh, 4, .float32);
-            const sa = m.mlx_array_new_data(@ptrCast(&sinks_f), &sk_sh, 1, .float32);
+            const ma = m.mlx_array_new_data(@ptrCast(&mask_bf), &m_sh, 4, .bfloat16);
+            const sa = m.mlx_array_new_data(@ptrCast(&sinks_bf), &sk_sh, 1, .bfloat16);
             defer {
                 _ = m.mlx_array_free(qa);
                 _ = m.mlx_array_free(ka);
@@ -1188,8 +1455,7 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
             var out = m.mlx_array_new();
             defer _ = m.mlx_array_free(out);
             try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "array", ma, sa, false, s));
-            const got = try elemSlice5bReadBf16(out, ref_bf.len);
-            for (ref_bf, got) |w, g_v| try std.testing.expectApproxEqAbs(w, qs.bf16ToF32(g_v), 1e-2);
+            try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa1_bf16, try elemSlice5bReadBf16(out, 768));
         }
 
         // 1b. mlx order -> qs_sdpa_masked_mlx_bf16 and qs_sdpa_masked_mlx_f32
@@ -1198,28 +1464,25 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
             qs.types.setMathOrder(.mlx);
             const s = m.mlx_default_gpu_stream_new();
             defer _ = m.mlx_stream_free(s);
-            const ma = m.mlx_array_new_data(@ptrCast(&mask_f), &m_sh, 4, .float32);
-            const sa = m.mlx_array_new_data(@ptrCast(&sinks_f), &sk_sh, 1, .float32);
-            defer {
-                _ = m.mlx_array_free(ma);
-                _ = m.mlx_array_free(sa);
-            }
 
             // qs_sdpa_masked_mlx_bf16
             {
                 const qa = m.mlx_array_new_data(@ptrCast(&q_bf), &q_sh, 4, .bfloat16);
                 const ka = m.mlx_array_new_data(@ptrCast(&k_bf), &kv_sh, 4, .bfloat16);
                 const va = m.mlx_array_new_data(@ptrCast(&v_bf), &kv_sh, 4, .bfloat16);
+                const ma = m.mlx_array_new_data(@ptrCast(&mask_bf), &m_sh, 4, .bfloat16);
+                const sa = m.mlx_array_new_data(@ptrCast(&sinks_bf), &sk_sh, 1, .bfloat16);
                 defer {
                     _ = m.mlx_array_free(qa);
                     _ = m.mlx_array_free(ka);
                     _ = m.mlx_array_free(va);
+                    _ = m.mlx_array_free(ma);
+                    _ = m.mlx_array_free(sa);
                 }
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
                 try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "array", ma, sa, false, s));
-                const got = try elemSlice5bReadBf16(out, ref_bf.len);
-                for (ref_bf, got) |w, g_v| try std.testing.expectApproxEqAbs(w, qs.bf16ToF32(g_v), 1e-2);
+                try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa1_bf16, try elemSlice5bReadBf16(out, 768));
             }
 
             // qs_sdpa_masked_mlx_f32
@@ -1227,16 +1490,19 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
                 const qa = m.mlx_array_new_data(@ptrCast(&q_f), &q_sh, 4, .float32);
                 const ka = m.mlx_array_new_data(@ptrCast(&k_f), &kv_sh, 4, .float32);
                 const va = m.mlx_array_new_data(@ptrCast(&v_f), &kv_sh, 4, .float32);
+                const ma = m.mlx_array_new_data(@ptrCast(&mask_f), &m_sh, 4, .float32);
+                const sa = m.mlx_array_new_data(@ptrCast(&sinks_f), &sk_sh, 1, .float32);
                 defer {
                     _ = m.mlx_array_free(qa);
                     _ = m.mlx_array_free(ka);
                     _ = m.mlx_array_free(va);
+                    _ = m.mlx_array_free(ma);
+                    _ = m.mlx_array_free(sa);
                 }
                 var out = m.mlx_array_new();
                 defer _ = m.mlx_array_free(out);
                 try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "array", ma, sa, false, s));
-                const got = try elemSlice5bReadF32(out, ref_f32.len);
-                for (ref_f32, got) |w, g_v| try std.testing.expectApproxEqAbs(w, g_v, 1e-4);
+                try elemSlice5bExpectExactF32Bits(&elem_slice5b_mlx_sdpa1_f32, try elemSlice5bReadF32(out, 768));
             }
         }
     }
@@ -1244,47 +1510,36 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
     // Part 2: SK = 4096, HQ = 4, HKV = 2, SQ = 2, D = 64 in mlx order with causal + sinks:
     // guaranteed to trigger shouldUseMlxSdpa2Pass on every Apple Silicon SKU (hkv < hq && sk >= 4096),
     // exercising both qs_sdpa_masked_mlx_2pass_1_bf16 and qs_sdpa_masked_mlx_2pass_2_bf16.
+    // High-signal inputs: non-zero block-varying V (1.1..2.75), dominant high-score key at sk=4095
+    // with V ≈ -5.5 (causally excluded on sq=0, attended on sq=1), and sinks ~ln(4096) in [7.5, 9.4].
     {
-        const B: usize = 1;
-        const HQ: usize = 4;
-        const HKV: usize = 2;
-        const SQ: usize = 2;
-        const SK: usize = 4096;
-        const D: usize = 64;
-        const scale: f32 = 1.0 / @sqrt(@as(f32, D));
-        const q_sh = [_]c_int{ B, HQ, SQ, D };
-        const kv_sh = [_]c_int{ B, HKV, SK, D };
-        const sk_sh = [_]c_int{HQ};
-        const sinks_f = [_]f32{ 0.1, -0.4, 0.6, -0.2 };
+        const q_sh = [_]c_int{ 1, 4, 2, 64 };
+        const kv_sh = [_]c_int{ 1, 2, 4096, 64 };
+        const sk_sh = [_]c_int{4};
+        const scale: f32 = 0.125;
+        const sinks_bf = [_]u16{ qs.f32ToBf16(7.5), qs.f32ToBf16(8.2), qs.f32ToBf16(8.8), qs.f32ToBf16(9.4) };
 
-        const q_bf = try std.testing.allocator.alloc(u16, B * HQ * SQ * D);
+        const q_bf = try std.testing.allocator.alloc(u16, 512);
         defer std.testing.allocator.free(q_bf);
-        const k_bf = try std.testing.allocator.alloc(u16, B * HKV * SK * D);
+        const k_bf = try std.testing.allocator.alloc(u16, 2 * 4096 * 64);
         defer std.testing.allocator.free(k_bf);
-        const v_bf = try std.testing.allocator.alloc(u16, B * HKV * SK * D);
+        const v_bf = try std.testing.allocator.alloc(u16, 2 * 4096 * 64);
         defer std.testing.allocator.free(v_bf);
-        const q_f = try std.testing.allocator.alloc(f32, q_bf.len);
-        defer std.testing.allocator.free(q_f);
-        const k_f = try std.testing.allocator.alloc(f32, k_bf.len);
-        defer std.testing.allocator.free(k_f);
-        const v_f = try std.testing.allocator.alloc(f32, v_bf.len);
-        defer std.testing.allocator.free(v_f);
 
-        for (q_bf, q_f, 0..) |*qb, *qf, i| {
-            qb.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + 3) % 19)) - 9)) * 0.08);
-            qf.* = qs.bf16ToF32(qb.*);
-        }
-        for (k_bf, k_f, 0..) |*kb, *kf, i| {
-            kb.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 11 + 7) % 17)) - 8)) * 0.08);
-            kf.* = qs.bf16ToF32(kb.*);
-        }
-        for (v_bf, v_f, 0..) |*vb, *vf, i| {
-            vb.* = qs.f32ToBf16(@as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 1) % 15)) - 7)) * 0.1);
-            vf.* = qs.bf16ToF32(vb.*);
-        }
-
-        const ref_2p = try Ref.maskedSdpaF64(std.testing.allocator, q_f, k_f, v_f, null, &sinks_f, B, HQ, HKV, SQ, SK, D, scale, true);
-        defer std.testing.allocator.free(ref_2p);
+        for (0..512) |i| q_bf[i] = qs.f32ToBf16(@as(f32, 0.3) + @as(f32, 0.4) * elemSlice5bNdF32(0x5D0201, i));
+        for (0..2) |hkv| for (0..4096) |sk| {
+            const blk_bias: f32 = @as(f32, 1.1) + @as(f32, 0.55) * @as(f32, @floatFromInt((sk / 256) % 4));
+            for (0..64) |d| {
+                const idx = (hkv * 4096 + sk) * 64 + d;
+                if (sk == 4095) {
+                    k_bf[idx] = qs.f32ToBf16(2.8);
+                    v_bf[idx] = qs.f32ToBf16(@as(f32, -5.5) + @as(f32, 0.3) * elemSlice5bNdF32(0x5D0209, d));
+                } else {
+                    k_bf[idx] = qs.f32ToBf16(@as(f32, 0.25) * elemSlice5bNdF32(0x5D0202, idx));
+                    v_bf[idx] = qs.f32ToBf16(blk_bias + @as(f32, 0.4) * elemSlice5bNdF32(0x5D0203, idx));
+                }
+            }
+        };
 
         m.shutdown();
         qs.types.setMathOrder(.mlx);
@@ -1293,7 +1548,7 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
         const qa = m.mlx_array_new_data(@ptrCast(q_bf.ptr), &q_sh, 4, .bfloat16);
         const ka = m.mlx_array_new_data(@ptrCast(k_bf.ptr), &kv_sh, 4, .bfloat16);
         const va = m.mlx_array_new_data(@ptrCast(v_bf.ptr), &kv_sh, 4, .bfloat16);
-        const sa = m.mlx_array_new_data(@ptrCast(&sinks_f), &sk_sh, 1, .float32);
+        const sa = m.mlx_array_new_data(@ptrCast(&sinks_bf), &sk_sh, 1, .bfloat16);
         const null_arr = m.mlx_array_new();
         defer {
             _ = m.mlx_array_free(qa);
@@ -1305,8 +1560,7 @@ test "gpu: #667 qs_elem_slice5b masked SDPA (bf16, mlx_bf16, mlx_f32, mlx_2pass_
         var out = m.mlx_array_new();
         defer _ = m.mlx_array_free(out);
         try std.testing.expectEqual(@as(c_int, 0), m.mlx_fast_scaled_dot_product_attention(&out, qa, ka, va, scale, "causal", null_arr, sa, false, s));
-        const got = try elemSlice5bReadBf16(out, ref_2p.len);
-        for (ref_2p, got) |w, g_v| try std.testing.expectApproxEqAbs(w, qs.bf16ToF32(g_v), 1e-2);
+        try std.testing.expectEqualSlices(u16, &elem_slice5b_mlx_sdpa2_bf16, try elemSlice5bReadBf16(out, 512));
     }
 }
 
