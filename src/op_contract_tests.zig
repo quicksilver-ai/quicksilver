@@ -3376,5 +3376,53 @@ test "stockMlxReducePlan: single-owner Stock MLX 0.33.0 boundary splits (#1209, 
             try std.testing.expectEqual(@as(usize, 1), CountingMock.dispatchedPipelines().len);
             try expectDispatchedInRoute(@TypeOf(qs.ops.logsumexp_last_dim_contract), &qs.ops.logsumexp_last_dim_contract, lr, CountingMock.dispatchedPipelines());
         }
+
+        // Single-owner mlxThreadgroupThreads: CPU mock test at max_threads_per_block=512 (and 2048
+        // array-cap guard) across all four MLX-order callers: logsumexp block, logsumexp looped,
+        // softmax MLX row, and RMSNorm MLX.
+        {
+            var cache_512 = qs.PipelineCache.init(std.testing.allocator);
+            defer cache_512.deinit();
+            CountingMock.resetAll();
+            CountingMock.mock_max_threads_per_block = 512;
+            defer CountingMock.mock_max_threads_per_block = 1024;
+
+            // 1. logsumexp block (axis_size <= pso_max * 4): clamped to 512 (2048 -> 512, 128 -> 32);
+            //    axis_size = 4096 > 512 * 4 automatically promotes to looped so tail elements aren't dropped.
+            CountingMock.resetCounts();
+            try qs.ops.logsumexpLastDim(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 2048 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 1 }, .bfloat16));
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.logsumexp_last_dim_contract), &qs.ops.logsumexp_last_dim_contract, .block_bf16, CountingMock.dispatchedPipelines());
+            try qs.ops.logsumexpLastDim(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 128 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 1 }, .bfloat16));
+            try std.testing.expectEqual(@as(u32, 32), CountingMock.last_block_dims[0]);
+            CountingMock.resetCounts();
+            try qs.ops.logsumexpLastDim(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 1 }, .bfloat16));
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            try expectDispatchedInRoute(@TypeOf(qs.ops.logsumexp_last_dim_contract), &qs.ops.logsumexp_last_dim_contract, .looped_bf16, CountingMock.dispatchedPipelines());
+
+            // 2. logsumexp looped (axis_size > 4096): uses pso max 512
+            try qs.ops.logsumexpLastDim(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 248320 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 1 }, .bfloat16));
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+
+            // 3. softmax MLX row (both <= 4096 and > 4096): clamped to 512
+            try qs.ops.softmaxAxisPrecise(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 4096 }, .bfloat16), 1, true, .mlx);
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            try qs.ops.softmaxAxisPrecise(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8192 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 8192 }, .bfloat16), 1, true, .mlx);
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+
+            // 4. RMSNorm MLX (both <= 4096 and > 4096): clamped to 512
+            try qs.ops.rmsNorm(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 4096 }, .bfloat16), makeBufTensor(0x40000, 0, &.{4096}, .bfloat16), makeBufTensor(0x80000, 0, &.{ 2, 4096 }, .bfloat16), 1e-5, .mlx);
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+            try qs.ops.rmsNorm(dev, &cache_512, &enc, makeBufTensor(0x10000, 0, &.{ 2, 8192 }, .bfloat16), makeBufTensor(0x40000, 0, &.{8192}, .bfloat16), makeBufTensor(0x80000, 0, &.{ 2, 8192 }, .bfloat16), 1e-5, .mlx);
+            try std.testing.expectEqual(@as(u32, 512), CountingMock.last_block_dims[0]);
+
+            // 5. Larger PSO maximum (2048) never overruns kernel's fixed local_max[32]/local_sums[32] (1024).
+            var cache_2048 = qs.PipelineCache.init(std.testing.allocator);
+            defer cache_2048.deinit();
+            CountingMock.resetAll();
+            CountingMock.mock_max_threads_per_block = 2048;
+            try qs.ops.logsumexpLastDim(dev, &cache_2048, &enc, makeBufTensor(0x10000, 0, &.{ 2, 248320 }, .bfloat16), makeBufTensor(0x20000, 0, &.{ 2, 1 }, .bfloat16));
+            try std.testing.expectEqual(@as(u32, qs.ops.MLX_LOCAL_REDUCE_MAX_THREADS), CountingMock.last_block_dims[0]);
+        }
     }
 }

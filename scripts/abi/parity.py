@@ -82,7 +82,7 @@ FORMS = {
     'median_axes': (1, (3, 3), tuple(range(4))), 'median_special': (1, (1, 1), None), 'median_all': (1, (1, 1), None),
     'logsumexp_axes': (1, (3, 3), tuple(range(7))), 'logsumexp': (1, ANY, (0, 1)),
     'logsumexp_special': (0, (2, 2), (0, 1)), 'logsumexp_refusals': (1, (3, 3), None),
-    'logsumexp_raw_axes': (1, (2, 2), None),
+    'logsumexp_raw_axes': (1, (2, 2), None), 'logsumexp_order': (0, (2, 2), None),
     'cumprod_axis': (1, (2, 3), tuple(range(9))), 'cumprod': (1, ANY, tuple(range(5))),
     'cumprod_refusals': (1, (3, 3), None),
     'cumprod_near1': (1, (2, 3), (0, 1, 2)), 'cum_u64': (1, (2, 2), tuple(range(6))),

@@ -826,6 +826,32 @@ fn rmsNormRoute(dev: Device, x: Tensor, order: MathOrder) Error!RmsNormRoute {
     };
 }
 
+/// Fixed threadgroup shared-memory array capacity (`32` simdgroups × `32` lanes) for MLX-order
+/// block/looped reduction kernels (`local_sums[32]`, `local_max[32]`, `local_normalizer[32]`).
+pub const MLX_LOCAL_REDUCE_MAX_THREADS: u32 = 32 * 32;
+
+/// Single owner of MLX-order 1-D threadgroup sizing (`N_READS`-element-per-thread block vs looped
+/// kernels, matching Stock MLX `normalization.cpp`, `softmax.cpp`, and `logsumexp.cpp`).
+/// Rounds to SIMD groups, never exceeds `pso.maxTotalThreadsPerThreadgroup()`, and never exceeds
+/// `kernel_array_max_threads` so a larger PSO maximum cannot overrun fixed threadgroup arrays.
+pub fn mlxThreadgroupThreads(
+    pso: Pipeline,
+    axis_len: u32,
+    n_reads: u32,
+    looped_limit: u32,
+    simd_width: u32,
+    kernel_array_max_threads: u32,
+) u32 {
+    const sw: u32 = @max(simd_width, 1);
+    const array_cap: u32 = @max((kernel_array_max_threads / sw) * sw, sw);
+    const pso_cap: u32 = @max((pso.maxTotalThreadsPerThreadgroup() / sw) * sw, sw);
+    const cap: u32 = @min(pso_cap, array_cap);
+    if (axis_len > looped_limit) return cap;
+    const needed = ceilDiv(axis_len, @max(n_reads, 1));
+    const simd_rounded = @max(ceilDiv(needed, sw) * sw, sw);
+    return @min(simd_rounded, cap);
+}
+
 fn dispatchRmsNormMetal(
     dev: Device,
     cache: *PipelineCache,
@@ -857,17 +883,10 @@ fn dispatchRmsNormMetal(
     try enc.setTensorReadOnly(weight orelse x, 1);
     try enc.setTensor(out, 2);
     try enc.setValue(QsRmsNormParams, &params, 3);
-    const tg_x: u32 = if (is_mlx) blk: {
-        // Match stock MLX normalization.cpp:74-81 (RMS_N_READS=4, RMS_LOOPED_LIMIT=4096):
-        // cap at pso.maxTotalThreadsPerThreadgroup() (never hardcoded 1024). For H > 4096,
-        // stock uses the pipeline max directly; we round down to a multiple of 32 and cap at
-        // 1024 to match local_sums[32], yielding the same value on current Apple GPUs.
-        const simd_cap: u32 = @min(@max((pso.maxTotalThreadsPerThreadgroup() / 32) * 32, 32), 1024);
-        if (v.dims.H > 4096) break :blk simd_cap;
-        const needed = ceilDiv(v.dims.H, 4);
-        const simd_rounded = @max(ceilDiv(needed, 32) * 32, 32);
-        break :blk @min(simd_rounded, simd_cap);
-    } else 256;
+    const tg_x: u32 = if (is_mlx)
+        mlxThreadgroupThreads(pso, v.dims.H, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS)
+    else
+        256;
     try enc.launchThreadgroups(ticket, .{ v.dims.M, 1, 1 }, .{ tg_x, 1, 1 });
 }
 
@@ -7037,7 +7056,8 @@ fn logsumexpLastDimRoute(dev: Device, src: Tensor, dst: Tensor) Error!LogsumexpL
 }
 
 /// Stock-MLX-matched last-dimension `logsumexp` (`block_logsumexp` for `axis_size <= 4096`,
-/// single-pass online `looped_logsumexp` with `N_READS = 4`, `lsize = 1024` for `axis_size > 4096`).
+/// single-pass online `looped_logsumexp` with `N_READS = 4` for `axis_size > 4096` or when a lower
+/// PSO maximum cannot cover `axis_size` in one block pass).
 pub fn logsumexpLastDim(
     dev: Device,
     cache: *PipelineCache,
@@ -7050,10 +7070,10 @@ pub fn logsumexpLastDim(
         .src = src.facts(),
         .dst = dst.facts(),
     });
-    const v = try op_contract.validate(&logsumexp_last_dim_contract, r, &facts, {});
-    if (v.dims.n_rows == 0) return;
+    var active_v = try op_contract.validate(&logsumexp_last_dim_contract, r, &facts, {});
+    if (active_v.dims.n_rows == 0) return;
 
-    const fn_name: [:0]const u8 = switch (v.route) {
+    const fn_name: [:0]const u8 = switch (active_v.route) {
         .block_f32 => "qs_logsumexp_block_f32",
         .block_bf16 => "qs_logsumexp_block_bf16",
         .block_f16 => "qs_logsumexp_block_f16",
@@ -7061,27 +7081,38 @@ pub fn logsumexpLastDim(
         .looped_bf16 => "qs_logsumexp_looped_bf16",
         .looped_f16 => "qs_logsumexp_looped_f16",
     };
+    var pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+    var tg_x: u32 = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, LOGSUMEXP_LOOPED_LIMIT, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+    if (active_v.dims.axis_size > tg_x * 4) {
+        const looped_route: LogsumexpLastDimRoute = switch (active_v.route) {
+            .block_f32, .looped_f32 => .looped_f32,
+            .block_bf16, .looped_bf16 => .looped_bf16,
+            .block_f16, .looped_f16 => .looped_f16,
+        };
+        if (looped_route != active_v.route) {
+            active_v = try op_contract.validate(&logsumexp_last_dim_contract, looped_route, &facts, {});
+            const looped_fn: [:0]const u8 = switch (looped_route) {
+                .looped_f32 => "qs_logsumexp_looped_f32",
+                .looped_bf16 => "qs_logsumexp_looped_bf16",
+                .looped_f16 => "qs_logsumexp_looped_f16",
+                else => unreachable,
+            };
+            pso = try getGroupOpsNormReducePso(dev, cache, looped_fn);
+            tg_x = mlxThreadgroupThreads(pso, active_v.dims.axis_size, 4, 0, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
+        }
+    }
     const params: QsReduceParams = .{
-        .outer = v.dims.n_rows,
-        .reduce_len = v.dims.axis_size,
+        .outer = active_v.dims.n_rows,
+        .reduce_len = active_v.dims.axis_size,
         .inner = 1,
         .op = 4,
     };
-    const ticket = v.ticket();
-    const pso = try getGroupOpsNormReducePso(dev, cache, fn_name);
+    const ticket = active_v.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(src, 0);
     try enc.setTensor(dst, 1);
     try enc.setValue(QsReduceParams, &params, 2);
-    const tg_x: u32 = switch (v.route) {
-        .block_f32, .block_bf16, .block_f16 => blk: {
-            const needed = ceilDiv(v.dims.axis_size, 4);
-            const simd_rounded = ceilDiv(needed, 32) * 32;
-            break :blk @min(@max(simd_rounded, 32), 1024);
-        },
-        .looped_f32, .looped_bf16, .looped_f16 => 1024,
-    };
-    try enc.launchThreadgroups(ticket, .{ v.dims.n_rows, 1, 1 }, .{ tg_x, 1, 1 });
+    try enc.launchThreadgroups(ticket, .{ active_v.dims.n_rows, 1, 1 }, .{ tg_x, 1, 1 });
 }
 
 pub const SoftmaxAxisArg = enum(u8) {
@@ -7227,11 +7258,7 @@ fn dispatchSoftmaxAxisMetal(
             try enc.setTensorReadOnly(src, 0);
             try enc.setTensor(dst, 1);
             try enc.setValue(QsReduceParams, &params, 2);
-            const tg_x: u32 = if (v.dims.reduce_len <= 4096) blk: {
-                const needed = ceilDiv(v.dims.reduce_len, 4);
-                const simd_rounded = ceilDiv(needed, 32) * 32;
-                break :blk @min(@max(simd_rounded, 32), 1024);
-            } else 1024;
+            const tg_x: u32 = mlxThreadgroupThreads(pso_mlx, v.dims.reduce_len, 4, 4096, 32, MLX_LOCAL_REDUCE_MAX_THREADS);
             try enc.launchThreadgroups(ticket, .{ v.dims.outer, 1, 1 }, .{ tg_x, 1, 1 });
         },
         .small, .tree => {

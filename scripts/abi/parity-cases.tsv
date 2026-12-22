@@ -36,6 +36,7 @@ logsumexp.looped_5003.bf16	mlx_logsumexp_axis	axis_keepdims	-	bfloat16	2x5003	37
 logsumexp.looped_5003.f32	mlx_logsumexp_axis	axis_keepdims	-	float32	2x5003	41
 logsumexp.looped_5003.f16	mlx_logsumexp_axis	axis_keepdims	-	float16	2x5003	43
 logsumexp.looped_248320.bf16	mlx_logsumexp_axis	axis_keepdims	-	bfloat16	2x248320	47
+logsumexp.block_order.f32	mlx_logsumexp_axis	logsumexp_order	-	float32	1x8	-
 mlx_max	mlx_max	flag	-	float32	2x17	23
 mlx_max_axis	mlx_max_axis	axis_keepdims	-	float32	2x17	23
 mlx_maximum	mlx_maximum	binary	-	float32	2x17	23,13
