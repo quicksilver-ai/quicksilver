@@ -973,7 +973,7 @@ test "hsaco_validator: exact-error coverage for missing symbols, consistent RWX 
         defer a.free(no_args_comb);
         try std.testing.expectError(
             HsacoError.MetadataMismatch,
-            hsaco.validateHsacoJson(a, no_args_comb, FIXTURE_CONTRACT, true, no_args_rel, &SMOKE_ENTRIES),
+            hsaco.validateHsacoJson(a, no_args_comb, FIXTURE_CONTRACT, true, FIXTURE_SMOKE_ET_REL_JSON, &SMOKE_ENTRIES),
         );
     }
 }

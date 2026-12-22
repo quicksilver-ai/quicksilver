@@ -1123,6 +1123,7 @@ else
         IFS="$OLD_IFS"
     done
 
+    PROD_SMOKE_GFX1151_PRECISE_SHA=""
     for i in "${!AMDGPU_SRCS[@]}"; do
         KSRC="${AMDGPU_SRCS[$i]}"
         KDIR="$(dirname "$KSRC")"
@@ -1149,6 +1150,9 @@ else
                 test -s "$HSACO_OUT"
                 HSACO_SHA="$(sha256sum "$HSACO_OUT" | awk '{print $1}')"
                 echo "[kg-aot] compiled target=amdgpu_hsaco arch=${ARCH}_${TAG} kernel=${KTAG} math_mode=${KMM} sha256=${HSACO_SHA}"
+                if [ "$(basename "$KSRC")" = "qs_smoke_kernel.qk.hpp" ] && [ "$ARCH" = "gfx1151" ] && [ "$TAG" = "w32" ] && [ "$KMM" = "precise" ]; then
+                    PROD_SMOKE_GFX1151_PRECISE_SHA="$HSACO_SHA"
+                fi
 
                 LL_HIP_O2="${TMP_DIR}/${KTAG}_${KMM}_${ARCH}_${TAG}_o2.ll"
                 "$CLANG_BIN" -x hip --offload-arch="$ARCH" -mcode-object-version=6 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
@@ -1283,7 +1287,12 @@ EOF
     "$VALIDATOR_BIN" hsaco qs_asm_fixture_noop gfx1151 4096 32 16 32 precise r32=0,r16=0,d32=3,d16=3,ieee=0,dx10=0 kernarg_ptr,wg_id_x x < "$FIX_HSACO_JSON"
 
     # Reproducibility self-check (P7): compiling the same portable HIP unit from two distinct paths
-    # with `-cuid=0000000000000000` must produce byte-identical HSACOs (same SHA-256 across hosts).
+    # with `-cuid=0000000000000000` must produce byte-identical HSACOs across source paths, AND must
+    # equal the digest logged by the production compile loop above for `qs_smoke_kernel.qk.hpp`.
+    if [ -z "$PROD_SMOKE_GFX1151_PRECISE_SHA" ]; then
+        echo "[kg-aot] ERROR: production AMDGPU loop did not record a gfx1151_w32 precise digest for qs_smoke_kernel.qk.hpp" >&2
+        exit 1
+    fi
     REPRO_DIR_A="${TMP_DIR}/repro_a"
     REPRO_DIR_B="${TMP_DIR}/repro_b"
     mkdir -p "$REPRO_DIR_A" "$REPRO_DIR_B"
@@ -1301,11 +1310,11 @@ EOF
         -I"$REPRO_DIR_B" "${REPRO_DIR_B}/qs_smoke_kernel.qk.hpp" -o "${TMP_DIR}/repro_b.hsaco"
     REPRO_SHA_A="$(sha256sum "${TMP_DIR}/repro_a.hsaco" | awk '{print $1}')"
     REPRO_SHA_B="$(sha256sum "${TMP_DIR}/repro_b.hsaco" | awk '{print $1}')"
-    if [ "$REPRO_SHA_A" != "$REPRO_SHA_B" ]; then
-        echo "[kg-aot] ERROR: portable HSACO build is non-deterministic across paths (${REPRO_SHA_A} != ${REPRO_SHA_B})" >&2
+    if [ "$REPRO_SHA_A" != "$REPRO_SHA_B" ] || [ "$REPRO_SHA_A" != "$PROD_SMOKE_GFX1151_PRECISE_SHA" ]; then
+        echo "[kg-aot] ERROR: portable HSACO build is non-deterministic across source paths or differs from production loop (repro_a=${REPRO_SHA_A}, repro_b=${REPRO_SHA_B}, prod=${PROD_SMOKE_GFX1151_PRECISE_SHA})" >&2
         exit 1
     fi
-    echo "[kg-aot] reproducible portable HSACO self-check PASS (sha256=${REPRO_SHA_A})"
+    echo "[kg-aot] reproducible portable HSACO self-check PASS (sha256=${REPRO_SHA_A}, matches production loop)"
 
     FIX_CPP_JSON="${TMP_DIR}/smoke_rel_gfx1151.json"
     "$CLANG_BIN" -x hip --offload-arch=gfx1151 -mcode-object-version=6 \
