@@ -205,17 +205,55 @@ class CiPathRouterTests(unittest.TestCase):
     def test_07_ci_aggregators_fail_closed_across_all_matrices(self) -> None:
         ci_text = CI_YML.read_text(encoding="utf-8")
 
-        def extract_run_block(job_id: str) -> str:
+        def extract_job_block(job_id: str) -> str:
             m_job = re.search(rf"(?ms)^  {re.escape(job_id)}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", ci_text)
             self.assertIsNotNone(m_job, f"{job_id} missing from ci.yml")
             assert m_job is not None
-            m_run = re.search(r"(?ms)        run: \|\n((?:          .*\n|\n)+)", m_job.group(1))
+            return m_job.group(1)
+
+        def extract_run_block(job_body: str, job_id: str) -> str:
+            m_run = re.search(r"(?ms)        run: \|\n((?:          .*\n|\n)+)", job_body)
             self.assertIsNotNone(m_run, f"{job_id} run block missing")
             assert m_run is not None
             return "\n".join(ln[10:] if ln.startswith("          ") else ln for ln in m_run.group(1).splitlines())
 
-        macos_script = extract_run_block("build-and-test-macos")
-        linux_script = extract_run_block("fsopen-linux")
+        def assert_aggregator_wiring(job_id: str, expected_parts: dict[str, str]) -> str:
+            body = extract_job_block(job_id)
+            m_needs = re.search(r"(?m)^\s+needs:\s*\[([^\]]+)\]", body)
+            self.assertIsNotNone(m_needs, f"{job_id} missing needs:")
+            assert m_needs is not None
+            needs = {tok.strip() for tok in m_needs.group(1).split(",")}
+            self.assertIn("ci-plan", needs, f"{job_id} must depend on ci-plan")
+            script = extract_run_block(body, job_id)
+            for part_job, env_var in expected_parts.items():
+                self.assertIn(part_job, needs, f"{job_id} needs: missing {part_job}")
+                self.assertRegex(
+                    body,
+                    rf"(?m)^\s+{re.escape(env_var)}:\s*\$\{{\{{\s*needs\.{re.escape(part_job)}\.result\s*\}}\}}\s*$",
+                    f"{job_id} env missing {env_var}: ${{{{ needs.{part_job}.result }}}}",
+                )
+                self.assertIn(f'"{part_job}:${{{env_var}}}"', script, f"{job_id} loop missing {part_job}:${{{env_var}}}")
+            return script
+
+        macos_script = assert_aggregator_wiring(
+            "build-and-test-macos",
+            {
+                "route": "RES_ROUTE",
+                "seed-mlx-wheel": "RES_SEED",
+                "macos-cpu": "RES_CPU",
+                "macos-gpu": "RES_GPU",
+            },
+        )
+        linux_script = assert_aggregator_wiring(
+            "fsopen-linux",
+            {
+                "static-checks-linux": "RES_STATIC",
+                "tsan-linux": "RES_TSAN",
+                "fsopen-core-linux": "RES_FSOPEN",
+                "quickpack-linux": "RES_QPK",
+                "quickpack-projects-linux": "RES_QPK_PROJECTS",
+            },
+        )
 
         def run_agg(script: str, env_vars: dict[str, str]) -> int:
             return subprocess.run(

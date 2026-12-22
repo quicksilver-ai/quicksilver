@@ -242,20 +242,18 @@ jobs:
           "$PWD/zig-aarch64-macos-${ZIG_VER}/zig" version
           bash scripts/ci/fetch-pinned.sh --verify metal-toolchain
 
-      - name: Darwin pinned-toolchain & bash-3.2 run-test checks
-        run: |
-          scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
-          scripts/ci/run-test scripts/ci/test-run-test.sh
-
       - name: Materialize pinned quicktok vendor adapter via qpk
         run: |
           zig build qpk quickdevice -Doptimize=ReleaseFast -Dtarget=aarch64-macos.15.0
           bash scripts/quicktok/fetch-adapter.sh ./zig-out/bin/qpk
 
-      - name: Headless unit tests & zigcheck (`-Dverify-readonly-inputs=true`, `QS_EAGER_V2=0` and `QS_EAGER_V2=1`, #1066)
+      - name: Headless unit tests (`-Dprecompile-metal=false`, `QS_EAGER_V2=0` and `QS_EAGER_V2=1`)
         run: |
-          zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true
-          QS_EAGER_V2=1 zig build qsenv-test qs-test registry-test eager-v2-toggle-test -Dprecompile-metal=false -Dverify-readonly-inputs=true
+          zig build test -Dprecompile-metal=false
+          QS_EAGER_V2=1 zig build qsenv-test qs-test registry-test eager-v2-toggle-test -Dprecompile-metal=false
+
+      - name: Headless unit tests & zigcheck (`-Dverify-readonly-inputs=true`, #1066)
+        run: zig build test zigcheck -Dprecompile-metal=false -Dverify-readonly-inputs=true
 
       - name: MG-1 checker self-test suites (main push only; macOS C4b/C9 — full suites run on every PR in mg1-selftests)
         if: github.event_name == 'push'
@@ -388,6 +386,11 @@ jobs:
         run: |
           scripts/ci/run-test scripts/test-vl-d-c-gates.sh
           scripts/ci/run-test scripts/test-toolchain-identity.sh
+
+      - name: Darwin pinned-toolchain & bash-3.2 run-test checks
+        run: |
+          scripts/ci/run-test scripts/ci/test-fetch-pinned.sh
+          scripts/ci/run-test scripts/ci/test-run-test.sh
 
       - name: Compile kernel groups to Metal metallibs (`check-kernel-groups-aot.sh --metal`)
         run: |
