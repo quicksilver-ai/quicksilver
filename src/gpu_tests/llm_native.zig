@@ -1393,6 +1393,10 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         try q_out2.expectBf16Floors(ref_q, q_floors, test_operands.BF16_2ULP_REL);
         try k_cache1.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
         try k_cache2.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
+        try q_out1.expectNear(u16, ref_q, 3e-2, 0.0);
+        try q_out2.expectNear(u16, ref_q, 3e-2, 0.0);
+        try k_cache1.expectNear(u16, ref_k, 3e-2, 0.0);
+        try k_cache2.expectNear(u16, ref_k, 3e-2, 0.0);
         try case.finish();
     }
 
@@ -1511,6 +1515,10 @@ test "gpu: quickgroup-llm Slice 3 single-owner parity (ropePagedKvAppend, ropePo
         try q_out2.expectBf16Floors(ref_q, q_floors, test_operands.BF16_2ULP_REL);
         try k_cache1.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
         try k_cache2.expectBf16Floors(ref_k, k_floors, test_operands.BF16_2ULP_REL);
+        try q_out1.expectNear(u16, ref_q, 3e-2, 0.0);
+        try q_out2.expectNear(u16, ref_q, 3e-2, 0.0);
+        try k_cache1.expectNear(u16, ref_k, 3e-2, 0.0);
+        try k_cache2.expectNear(u16, ref_k, 3e-2, 0.0);
         try case.finish();
     }
 
