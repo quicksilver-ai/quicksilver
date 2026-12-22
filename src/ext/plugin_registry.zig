@@ -72,10 +72,10 @@ pub const QsTensorView = extern struct {
 
     pub fn fromTensor(t: types.Tensor) QsTensorView {
         return .{
-            .mtl_buf = t.mtl_buf,
-            .byte_offset = t.byte_offset,
-            .host_ptr = t.host_ptr,
-            .inline_ptr = t.inline_ptr,
+            .mtl_buf = t.mtlBuf(),
+            .byte_offset = t.byteOffset(),
+            .host_ptr = t.hostPtr(),
+            .inline_ptr = t.inlinePtr(),
             .shape = t.shape,
             .strides = t.strides,
             .ndim = t.ndim,
@@ -85,23 +85,16 @@ pub const QsTensorView = extern struct {
 
     pub fn toTensor(self: QsTensorView) Error!types.Tensor {
         const dt = std.enums.fromInt(types.DType, self.dtype) orelse return Error.InvalidDType;
-        if (self.ndim > types.MAX_DIMS) return Error.InvalidShape;
-        var total_elems: usize = 1;
-        for (0..self.ndim) |i| {
-            if (self.shape[i] < 0) return Error.InvalidShape;
-            total_elems = std.math.mul(usize, total_elems, @intCast(self.shape[i])) catch return Error.InvalidShape;
-        }
-        _ = std.math.mul(usize, total_elems, dt.byteSize()) catch return Error.InvalidShape;
-        return .{
-            .mtl_buf = self.mtl_buf,
-            .byte_offset = self.byte_offset,
-            .host_ptr = self.host_ptr,
-            .inline_ptr = self.inline_ptr,
-            .shape = self.shape,
-            .strides = self.strides,
-            .ndim = self.ndim,
-            .dtype = dt,
-        };
+        return types.Tensor.fromExternalView(
+            self.mtl_buf,
+            self.byte_offset,
+            self.host_ptr,
+            self.inline_ptr,
+            self.shape,
+            self.strides,
+            self.ndim,
+            dt,
+        );
     }
 };
 
@@ -1421,12 +1414,12 @@ pub const Registry = struct {
         if (enc) |e| {
             for (inputs) |t| {
                 if (t.owner) |own| {
-                    if (t.mtl_buf) |b| try e.addHoldForBuf(own, b) else try e.addHold(own);
+                    if (t.mtlBuf()) |b| try e.addHoldForBuf(own, b) else try e.addHold(own);
                 }
             }
             for (outputs) |t| {
                 if (t.owner) |own| {
-                    if (t.mtl_buf) |b| try e.addHoldForBuf(own, b) else try e.addHold(own);
+                    if (t.mtlBuf()) |b| try e.addHoldForBuf(own, b) else try e.addHold(own);
                 }
             }
             if (arena) |a| {
@@ -1454,15 +1447,8 @@ pub const Registry = struct {
         };
         try self.invokeOp(name, &ctx);
         for (0..outputs.len) |i| {
-            const prev_pid = outputs[i].patch_id;
-            const prev_rel = outputs[i].patch_rel_offset;
-            const prev_buf = outputs[i].mtl_buf;
-            const prev_owner = outputs[i].owner;
-            var nt = try out_views[i].toTensor();
-            nt.patch_id = prev_pid;
-            nt.patch_rel_offset = prev_rel;
-            if (nt.mtl_buf == prev_buf) nt.owner = prev_owner;
-            outputs[i] = nt;
+            const nt = try out_views[i].toTensor();
+            outputs[i] = try types.Tensor.reconcileExternalOp(outputs[i], nt);
         }
     }
 };

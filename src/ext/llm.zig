@@ -16,6 +16,7 @@ const op_contract = @import("op_contract");
 const kg_llm = @import("quickgroup_llm");
 const kg_elem = @import("quickgroup_elem");
 const metal_units = @import("metal_units");
+const metal_mode = @import("../metal_mode.zig");
 const types = @import("../types.zig");
 const device = @import("../device.zig");
 const encoder = @import("../encoder.zig");
@@ -31,12 +32,7 @@ const KernelBundle = device.KernelBundle;
 const gate_up_entry = "qs_llm_fused_gate_up_bf16";
 
 fn resolveGroupMathMode(kind: device.BackendKind, declared: kg_llm.UnitMathMode) types.MathMode {
-    return switch (metal_units.llmUnitMathMode(kind == .metal, declared)) {
-        .fast => .fast,
-        .precise => .precise,
-        .relaxed => .relaxed,
-        .mlx_safe => .mlx_safe,
-    };
+    return metal_mode.toRuntime(metal_units.llmUnitMathMode(kind == .metal, declared));
 }
 
 pub fn groupLlmCoreBundle(kind: device.BackendKind, fn_name_z: [:0]const u8) KernelBundle {
@@ -367,7 +363,7 @@ fn dispatchFusedGateUpImpl(
         comptime std.debug.assert(@sizeOf(kg_llm.GateUpParams) == 16);
         // The shared dispatch maps flattened rows to CUDA grid.y.
         if (v.dims.M > 65535) return Error.UnsupportedOperation;
-        if (gate_up.mtl_buf == null or out.mtl_buf == null) return Error.UnsupportedOperation;
+        if (gate_up.mtlBuf() == null or out.mtlBuf() == null) return Error.UnsupportedOperation;
     }
     const params: kg_llm.GateUpParams = .{ .M = v.dims.M, .I = v.dims.I, .mode = @backingInt(kind), ._pad = 0 };
     const pso = try getGroupLlmTranscendentalPso(dev, cache, fused_gate_up_contract.kernels.get(v.route)[0]);
@@ -1814,7 +1810,7 @@ fn dispatchGroupedMetal(
     const pipe = try cache.getOrCompileBundle(dev, .{
         .msl_source = kg_elem.INDEX_SORT_QUANT_MSL,
         .fn_name_z = grouped_contract.kernels.get(v.route)[0],
-        .math_mode = .precise,
+        .math_mode = metal_mode.runtimeMode(.kg_elem_index_sort_quant),
     });
     const ticket = v.ticket();
     try enc.bindPipeline(ticket, pipe);

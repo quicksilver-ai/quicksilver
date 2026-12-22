@@ -18,6 +18,7 @@ const PipelineCache = device.PipelineCache;
 const Encoder = encoder.Encoder;
 const KernelBundle = device.KernelBundle;
 const metal_units = @import("metal_units");
+const metal_mode = @import("metal_mode.zig");
 
 pub const CUDA_RMS_NORM = @embedFile("cuda/rmsnorm.cu");
 pub const NAX_OPS_MSL = metal_units.get(.qs_nax_ops).source;
@@ -243,11 +244,15 @@ const QsCopyStrided3dGenParams = extern struct {
     stride2: i64,
 };
 
+fn unitPrimaryMathMode(id: metal_units.UnitId) types.MathMode {
+    return metal_mode.runtimeMode(id);
+}
+
 fn getGroupOpsCopyPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Error!Pipeline {
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.COPY_MSL,
-        .math_mode = .precise,
+        .math_mode = unitPrimaryMathMode(.kg_ops_copy),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -256,7 +261,7 @@ fn getGroupOpsLayoutPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.LAYOUT_MSL,
-        .math_mode = .precise,
+        .math_mode = unitPrimaryMathMode(.kg_ops_layout),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -265,7 +270,7 @@ fn getGroupOpsNormReducePso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]c
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.NORM_REDUCE_MSL,
-        .math_mode = .precise,
+        .math_mode = unitPrimaryMathMode(.kg_ops_norm_reduce),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -274,7 +279,7 @@ fn getGroupOpsMatmulMlxPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]co
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.MATMUL_MLX_MSL,
-        .math_mode = .precise,
+        .math_mode = unitPrimaryMathMode(.kg_ops_matmul_mlx),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -283,7 +288,7 @@ fn getGroupOpsMatmulFastPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]c
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.MATMUL_MSL,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) unitPrimaryMathMode(.kg_ops_matmul) else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -297,7 +302,7 @@ fn getGroupOpsSdpaPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = kg_ops.SDPA_MSL,
-        .math_mode = .precise,
+        .math_mode = unitPrimaryMathMode(.kg_ops_sdpa),
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -306,7 +311,7 @@ fn getNaxOpPso(dev: Device, cache: *PipelineCache, fn_name_z: [:0]const u8) Erro
     const bundle: KernelBundle = .{
         .fn_name_z = fn_name_z,
         .msl_source = NAX_OPS_MSL,
-        .math_mode = if (dev.isMlxMathOrder()) .precise else .fast,
+        .math_mode = if (dev.isMlxMathOrder()) unitPrimaryMathMode(.qs_nax_ops) else .fast,
     };
     return cache.getOrCompileBundle(dev, bundle);
 }
@@ -450,7 +455,7 @@ fn embedTakeTileRoute(dev: Device, table: Tensor, out: Tensor, tile_copies: u32)
     return switch (dev.vt.kind) {
         .metal => switch (table.dtype) {
             .bfloat16 => if (tile_copies == 1 and table.ndim == 2 and table.shape[1] >= 16 and
-                (table.shape[1] & 15) == 0 and table.mtl_buf != null and out.mtl_buf != null)
+                (table.shape[1] & 15) == 0 and table.mtlBuf() != null and out.mtlBuf() != null)
                 .vec16_bf16
             else
                 .scalar_bf16,
@@ -866,9 +871,9 @@ fn dispatchRmsNormCuda(
     comptime std.debug.assert(@sizeOf(QsRmsNormParams) == 16);
     if (v.dims.M == 0) return;
     // CUDA takes device pointers, never inline host bytes (even if pointer-sized).
-    if (x.mtl_buf == null or out.mtl_buf == null) return Error.UnsupportedOperation;
+    if (x.mtlBuf() == null or out.mtlBuf() == null) return Error.UnsupportedOperation;
     if (weight) |w| {
-        if (w.mtl_buf == null) return Error.UnsupportedOperation;
+        if (w.mtlBuf() == null) return Error.UnsupportedOperation;
     }
     const fn_name: [:0]const u8 = switch (x.dtype) {
         .bfloat16 => "qs_rms_norm_bf16",
@@ -2920,7 +2925,7 @@ fn concatAxis2Route(dev: Device, a: Tensor, b: Tensor, out: Tensor, inner: u32) 
             if (!DTYPE_124_BYTES.contains(a.dtype)) return Error.InvalidDType;
             const elem_bytes = a.dtype.byteSize();
             const inner_bytes = op_contract.checkedMulU64(inner, elem_bytes) catch return Error.InvalidShape;
-            if (a.mtl_buf != null and b.mtl_buf != null and out.mtl_buf != null and
+            if (a.mtlBuf() != null and b.mtlBuf() != null and out.mtlBuf() != null and
                 op_contract.isByteOffsetAligned(a.facts(), 16) and
                 op_contract.isByteOffsetAligned(b.facts(), 16) and
                 op_contract.isByteOffsetAligned(out.facts(), 16) and
@@ -3176,7 +3181,7 @@ fn dispatchConcatAxisPlace(
     v: op_contract.Validated(ConcatAxisRoute, ConcatAxisDims),
 ) Error!void {
     if (v.dims.outer == 0 or v.dims.inner == 0 or v.dims.total_axis_dim == 0) return;
-    const out_al16 = out.mtl_buf != null and op_contract.isByteOffsetAligned(out.facts(), 16) and
+    const out_al16 = out.mtlBuf() != null and op_contract.isByteOffsetAligned(out.facts(), 16) and
         v.dims.inner_bytes >= 16 and (v.dims.inner_bytes & 15) == 0;
     const scalar_fn: [:0]const u8 = switch (out.dtype) {
         .int8, .uint8, .bool_ => "qs_concat_place_u8",
@@ -3190,7 +3195,7 @@ fn dispatchConcatAxisPlace(
         const src_dim: u32 = @intCast(inp.shape[axis]);
         if (src_dim == 0) continue;
         const rows = std.math.mul(u32, v.dims.outer, src_dim) catch return Error.InvalidShape;
-        if (out_al16 and inp.mtl_buf != null and op_contract.isByteOffsetAligned(inp.facts(), 16)) {
+        if (out_al16 and inp.mtlBuf() != null and op_contract.isByteOffsetAligned(inp.facts(), 16)) {
             const inner_v: u32 = @intCast(v.dims.inner_bytes >> 4);
             const params_v: QsConcatPlaceParams = .{
                 .outer = v.dims.outer,
@@ -3691,7 +3696,7 @@ fn fillBf16Route(dev: Device, out: Tensor) Error!FillBf16Route {
         .metal => blk: {
             const f = out.facts();
             const count = op_contract.checkedElemCount(f) catch break :blk .scalar;
-            if (out.mtl_buf != null and op_contract.isByteOffsetAligned(f, 16) and count >= 8) {
+            if (out.mtlBuf() != null and op_contract.isByteOffsetAligned(f, 16) and count >= 8) {
                 break :blk .vec8;
             }
             break :blk .scalar;
@@ -3771,7 +3776,7 @@ fn fill32Route(dev: Device, out: Tensor) Error!Fill32Route {
         .metal => blk: {
             const f = out.facts();
             const count = op_contract.checkedElemCount(f) catch break :blk .scalar;
-            if (out.mtl_buf != null and op_contract.isByteOffsetAligned(f, 16)) {
+            if (out.mtlBuf() != null and op_contract.isByteOffsetAligned(f, 16)) {
                 if (count >= 64) break :blk .vec16;
                 if (count >= 4) break :blk .vec4;
             }
@@ -4194,7 +4199,7 @@ pub const sigmoid_contract: op_contract.OpContract(
     .kernels = .init(.{
         .metal_fast_bf16 = &.{"qs_sigmoid_bf16"},
         .metal_mlx_bf16 = &.{"qs_sigmoid_mlx_bf16"},
-        .metal_fast_f32 = &.{"qs_sigmoid_f32"},
+        .metal_fast_f32 = &.{"qs_ops_sigmoid_f32"},
         .metal_mlx_f32 = &.{"qs_sigmoid_mlx_f32"},
     }),
     .dims = sigmoidDims,
@@ -7027,7 +7032,7 @@ fn sliceUpdateRoute(dev: Device, dst: Tensor, update: Tensor, starts: []const i3
             const dl = op_contract.layoutOf(df) catch break :blk .scalar;
             const ul = op_contract.layoutOf(uf) catch break :blk .scalar;
             if (!dl.satisfies(.inner_unit) or !ul.satisfies(.inner_unit)) break :blk .scalar;
-            if (dst.mtl_buf == null or update.mtl_buf == null) break :blk .scalar;
+            if (dst.mtlBuf() == null or update.mtlBuf() == null) break :blk .scalar;
             if (!op_contract.isByteOffsetAligned(df, 16) or !op_contract.isByteOffsetAligned(uf, 16)) break :blk .scalar;
             const last: usize = df.ndim - 1;
             const elem_bytes = df.dtype.byteSize();

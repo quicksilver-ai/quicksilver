@@ -36,6 +36,8 @@ pub const kernel_groups = struct {
 };
 pub const mlx = @import("mlx_compat/mlx.zig");
 pub const metal_units = @import("metal_units");
+pub const metal_mode = @import("metal_mode.zig");
+pub const runtimeMode = metal_mode.runtimeMode;
 pub const op_contract = @import("op_contract");
 pub const plugin_boundary = @import("plugin_boundary.zig");
 pub const types = @import("types.zig");
@@ -280,6 +282,7 @@ pub const Context = struct {
 };
 
 test {
+    _ = types;
     _ = plugin_boundary;
     _ = mlx_nax_qmm;
     _ = mlx_nax_gemm;

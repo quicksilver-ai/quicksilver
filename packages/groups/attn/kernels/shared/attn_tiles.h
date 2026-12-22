@@ -3,6 +3,7 @@
 // NAXTile primitives adapted from Apple MLX steel/{attn,gemm}/nax.h (Copyright (c) 2023-2025 Apple Inc., MIT)
 // and oMLX (https://github.com/jundot/omlx, Apache-2.0). See packages/groups/attn/NOTICE.
 
+#include "qs_kernel.h"
 #include <metal_simdgroup>
 #include <metal_simdgroup_matrix>
 #include <metal_stdlib>

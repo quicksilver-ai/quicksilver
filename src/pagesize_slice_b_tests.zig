@@ -191,7 +191,7 @@ test "Slice B (P15, P16, P17, P19): 4 KiB-aligned parseFromBuffers under fake 64
     const t0 = try sharded.wrapTensor("t_win0");
     const t1 = try sharded.wrapTensor("t_win1");
     try std.testing.expectEqual(@as(usize, 2), spy.wrap_calls); // reused cached windows
-    try std.testing.expect(t0.mtl_buf != t1.mtl_buf);
+    try std.testing.expect(t0.mtlBuf() != t1.mtlBuf());
 
     // Now test a tensor straddling a 64 KiB boundary whose page-rounded span is 128 KiB > max_buffer_bytes (64 KiB).
     // Span check MUST refuse at parse time AND name the offending tensor.

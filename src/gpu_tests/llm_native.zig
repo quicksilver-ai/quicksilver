@@ -47,21 +47,7 @@ fn ropePagedFloor(
 
 /// Builds a contiguous view into `base` shifted by `byte_delta` bytes with the given `dims`.
 fn offsetContiguousView(base: qs.Tensor, byte_delta: usize, dims: []const i32) qs.Tensor {
-    var t = base;
-    t.byte_offset += byte_delta;
-    if (t.host_ptr) |hp| t.host_ptr = hp + byte_delta;
-    t.ndim = @intCast(dims.len);
-    t.shape = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
-    t.strides = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
-    var stride: i64 = 1;
-    var i: usize = dims.len;
-    while (i > 0) {
-        i -= 1;
-        t.shape[i] = dims[i];
-        t.strides[i] = stride;
-        stride *= dims[i];
-    }
-    return t;
+    return (base.advanceBytes(byte_delta) catch unreachable).reinterpretDType(dims, base.dtype) catch unreachable;
 }
 
 test "native llm: feed-forward prefill and decode match direct dispatch" {

@@ -510,7 +510,7 @@ pub const Step = struct {
         if (k.dtype != .bfloat16 or v.dtype != .bfloat16) return error.InvalidDType;
         if (q.ndim != 4 or k.ndim != 4 or v.ndim != 4) return error.InvalidShape;
         if (!std.mem.eql(i32, k.shape[0..4], v.shape[0..4])) return error.InvalidShape;
-        if (k.mtl_buf == null or v.mtl_buf == null) return error.InvalidShape;
+        if (k.mtlBuf() == null or v.mtlBuf() == null) return error.InvalidShape;
         if (try qs.op_contract.overlaps(k.facts(), v.facts())) return error.InvalidShape;
         const kv_len: u32 = @intCast(k.shape[2]);
         if (kv_len == 0 or !std.math.isFinite(config.scale) or
@@ -599,7 +599,7 @@ pub const Step = struct {
         try self.check(.recurrent, q);
         try same(q, k);
         for ([_]Tensor{ v, decay, beta, state }) |t| try dense(t);
-        if (state.mtl_buf == null) return error.InvalidShape;
+        if (state.mtlBuf() == null) return error.InvalidShape;
         for ([_]Tensor{ q, k, v, decay, beta }) |t| if (overlap(t, state)) return error.InvalidShape;
         const out = try self.scratch.allocTensor(v.shapeSlice(), v.dtype);
         errdefer self.abortRecording();
@@ -619,6 +619,6 @@ pub const Attention = struct {
 pub const Routes = struct { ids: Tensor, weights: Tensor };
 
 fn overlap(a: Tensor, b: Tensor) bool {
-    if (a.mtl_buf == null or a.mtl_buf != b.mtl_buf) return false;
-    return a.byte_offset < b.byte_offset +| b.nbytes() and b.byte_offset < a.byte_offset +| a.nbytes();
+    if (a.mtlBuf() == null or a.mtlBuf() != b.mtlBuf()) return false;
+    return a.byteOffset() < b.byteOffset() +| b.nbytes() and b.byteOffset() < a.byteOffset() +| a.nbytes();
 }

@@ -587,8 +587,7 @@ test "gpu: #667 qs_ops_copy takeAxisVec16Bf16 negative wrap and int32/uint32 OOB
         .set = .{ .literal_u16 = unal_host },
     });
     var table_unal = table_unal_bak.tensor;
-    table_unal.byte_offset += 2;
-    if (table_unal.host_ptr) |p| table_unal.host_ptr = p + 2;
+    table_unal = try table_unal.advanceBytes(2);
     table_unal.ndim = 2;
     table_unal.shape = .{ d.V, d.D, 0, 0, 0, 0, 0, 0 };
     table_unal.strides = .{ d.D, 1, 0, 0, 0, 0, 0, 0 };
@@ -816,7 +815,7 @@ test "gpu: #667 qs_ops_layout sigmoid fast_lossless (bf16 + f32) exact + guard t
         want_f32[i] = if (v <= -88.0) 0.0 else if (v >= 88.0) 1.0 else refSafeSigmoidF32(v);
     }
     try bf16_fl.expectEqual(u16, &want_bf);
-    // qs_sigmoid_f32 compiles with `.precise` using `metal::exp` (<= 3 f32 ULP vs CPU libm `@exp`).
+    // qs_ops_sigmoid_f32 compiles with `.precise` using `metal::exp` (<= 3 f32 ULP vs CPU libm `@exp`).
     // Keep saturated extremes (`v <= -88` -> exact `0.0`, `v >= 88` -> exact `1.0`) bit-exact.
     try f32_fl.expectUlp(f32, &want_f32, 3);
     const got_f32 = try f32_fl.logical(f32);
