@@ -731,7 +731,7 @@ test "weights: SafetensorsFile.parseBuffer valid BF16/F32 and malformed bounds r
     raw[base + 11] = 0x40;
 
     var sf = try qs.weights.SafetensorsFile.parseBuffer(std.testing.allocator, raw[0 .. base + 16], false);
-    defer sf.deinit(null);
+    defer sf.close();
     try std.testing.expectEqual(@as(usize, 2), sf.tensorCount());
 
     const w_meta = sf.getMeta("w").?;
@@ -776,7 +776,7 @@ test "weights: Safetensors __metadata__ validation and F8_E4M3/F8_E5M2/F64 dtype
     @memset(buf[8 + hdr.len ..], 0);
 
     var sf = try qs.weights.SafetensorsFile.parseBuffer(alloc, buf, false);
-    defer sf.deinit(null);
+    defer sf.close();
     try std.testing.expectEqual(@as(usize, 3), sf.tensorCount());
     try std.testing.expectEqualStrings("pt", sf.getMetadata("format").?);
     try std.testing.expectEqualStrings("hint8", sf.getMetadata("quant").?);

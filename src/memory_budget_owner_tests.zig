@@ -5,7 +5,7 @@
 //! - D2: `Buffer.allocCoveredWithHoldContext` and `MemoryLedger.setReclaimHook` are deleted.
 //! - D4 + N2: macOS unified-memory OS headroom floor (`total - min(32 GiB, total / 8)`)
 //!   governs both `ledger.budgetBytes()` and `setWiredLimit`.
-//! - D5 + N1: public raw residency APIs are deleted; `SafetensorsFile.makeResident(dev, wraps)`
+//! - D5 + N1: public raw residency APIs are deleted; `SafetensorsFile.makeResident()`
 //!   wires admitted shards with `charged = true` (zero double-count against `reserved`,
 //!   bounded by `wired_limit`, underflow-safe regardless of drop order).
 //! - N3: `wiredHeadroom()` stops futile `SlabPool` trims when `reserved` fills the budget.
@@ -228,7 +228,12 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
     defer qs.device_facts.deinitForTest(facts);
 
     var spy: Spy = .{};
+    const Noop = struct {
+        fn rel(_: *anyopaque) void {}
+    };
     var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = Noop.rel;
+    vt.streamRelease = Noop.rel;
     vt.bufferWrapHostNoCopy = Spy.wrapNoCopy;
     vt.bufferRelease = Spy.bufRel;
     vt.residencyAdd = Spy.resAdd;
@@ -242,22 +247,21 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
         .env = try qs.config.snapshot(),
         .facts = facts,
     };
+    const queue: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&spy) };
 
-    const hc = try qs.HoldContext.createForQueue(@ptrCast(&spy), Spy.resAdd, Spy.resRem, Spy.resCommit, &facts.ledger);
-    defer hc.destroy();
-    var wraps = qs.WrapCache.initWithVTableAndHoldContext(alloc, &vt, hc);
-    var wraps_deinited = false;
-    defer if (!wraps_deinited) wraps.deinit();
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, queue);
+    var ctx_deinited = false;
+    defer if (!ctx_deinited) ctx.deinit();
 
     // 1. Admitted shard wires both 16 KiB windows with charged=true (no double-count!).
-    var sf = try qs.SafetensorsFile.open(alloc, dev, path);
+    var sf = try qs.SafetensorsFile.open(alloc, &ctx, path);
     var sf_deinited = false;
-    defer if (!sf_deinited) sf.deinit(null);
+    defer if (!sf_deinited) sf.close();
     const admitted_bytes = facts.ledger.reservedBytes();
     try std.testing.expectEqual(@as(u64, sf_bytes.len), admitted_bytes);
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
 
-    const n_wrapped = try sf.makeResident(dev, &wraps);
+    const n_wrapped = try sf.makeResident();
     try std.testing.expectEqual(@as(usize, 2), n_wrapped);
     try std.testing.expectEqual(@as(usize, 2), spy.adds);
     try std.testing.expectEqual(@as(usize, 1), spy.commits);
@@ -266,34 +270,44 @@ test "#1056 (N1): charged=true wrapped shard wiring has zero double-count, honor
 
     // 2. Lower wired_limit to 1 page -> syncWiredToLedger unwires 1 window.
     _ = try facts.ledger.setWiredLimit(PG);
-    hc.syncWiredToLedger();
+    ctx.holdContext().syncWiredToLedger();
     try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes());
     try std.testing.expectEqual(@as(usize, 1), spy.rems);
 
-    // 3. Drop SafetensorsFile (releasing reserved) BEFORE dropping WrapEntry -> zero underflow!
-    sf.deinit(null);
+    // 3. Retain in-flight GPU refs to both wrapped windows across `sf.close()` so the
+    //    SafetensorsFile releases `reserved` BEFORE the last surviving `WrapEntry` drops -> zero underflow!
+    const t0_inflight = try sf.wrapTensor("w0");
+    const t1_inflight = try sf.wrapTensor("w1");
+    const h0 = t0_inflight.owner.?;
+    const h1 = t1_inflight.owner.?;
+    h0.retain();
+    h1.retain();
+
+    sf.close();
     sf_deinited = true;
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.reservedBytes());
     try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes());
-    wraps.deinit();
-    wraps_deinited = true;
+    h0.release();
+    h1.release();
+    ctx.deinit();
+    ctx_deinited = true;
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().wired_unreserved);
     try std.testing.expectEqual(@as(usize, 2), spy.rems);
 
     // 4. Starting with wired_limit = 1 page: makeResident wraps both windows, wires only 1.
-    var wraps2 = qs.WrapCache.initWithVTableAndHoldContext(alloc, &vt, hc);
-    defer wraps2.deinit();
-    var sf2 = try qs.SafetensorsFile.open(alloc, dev, path);
-    defer sf2.deinit(null);
+    var ctx2 = try qs.Context.initFromDeviceAndStream(alloc, dev, queue);
+    defer ctx2.deinit();
+    var sf2 = try qs.SafetensorsFile.open(alloc, &ctx2, path);
+    defer sf2.close();
     const adds_before = spy.adds;
-    const n2 = try sf2.makeResident(dev, &wraps2);
+    const n2 = try sf2.makeResident();
     try std.testing.expectEqual(@as(usize, 2), n2);
     try std.testing.expectEqual(adds_before + 1, spy.adds);
     try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes());
     // Both tensors remain usable via wrapTensor even though window 2 was not wired.
-    _ = try sf2.wrapTensor(dev, &wraps2, "w0");
-    _ = try sf2.wrapTensor(dev, &wraps2, "w1");
+    _ = try sf2.wrapTensor("w0");
+    _ = try sf2.wrapTensor("w1");
 }
 
 test "#1056 (N3): wiredHeadroom prevents futile SlabPool trim when reserved fills budget" {
@@ -486,4 +500,324 @@ test "#1056 (D1/D5): two Contexts share one DeviceFacts ceiling and late drop co
     ctx2.deinit();
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
     try std.testing.expectEqual(@as(u64, 0), facts.ledger.snapshot().wired_unreserved);
+}
+
+const WeightsCloseSpy = struct {
+    wrap_calls: usize = 0,
+    fail_on_wrap_call: usize = 0,
+    alloc_calls: usize = 0,
+    release_calls: usize = 0,
+    adds: usize = 0,
+    rems: usize = 0,
+    commits: usize = 0,
+    last_event_was_commit: bool = false,
+    released_while_resident: usize = 0,
+    resident_set: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    allocated_slices: std.ArrayListUnmanaged([]u8) = .empty,
+
+    fn deinit(self: *@This(), a: std.mem.Allocator) void {
+        self.resident_set.deinit(a);
+        for (self.allocated_slices.items) |s| std.heap.c_allocator.free(s);
+        self.allocated_slices.deinit(a);
+    }
+
+    fn noopRel(_: *anyopaque) void {}
+
+    fn wrapNoCopy(dev_raw: *anyopaque, ptr: *anyopaque, len: usize) Error!*anyopaque {
+        _ = len;
+        const s: *@This() = @ptrCast(@alignCast(dev_raw));
+        s.wrap_calls += 1;
+        if (s.fail_on_wrap_call != 0 and s.wrap_calls == s.fail_on_wrap_call) {
+            return Error.BufferWrapFailed;
+        }
+        return ptr;
+    }
+
+    fn bufAlloc(dev_raw: *anyopaque, len: usize, domain: qs.MemoryDomain) Error!hal.RawBuffer {
+        const s: *@This() = @ptrCast(@alignCast(dev_raw));
+        const mem = std.heap.c_allocator.alloc(u8, len) catch return Error.OutOfMemory;
+        s.allocated_slices.append(std.testing.allocator, mem) catch {
+            std.heap.c_allocator.free(mem);
+            return Error.OutOfMemory;
+        };
+        s.alloc_calls += 1;
+        return .{ .raw = @ptrCast(mem.ptr), .host_ptr = mem.ptr, .len = len, .domain = domain };
+    }
+
+    fn bufRelease(raw: *anyopaque) void {
+        if (g_spy) |s| {
+            s.release_calls += 1;
+            if (s.resident_set.contains(@intFromPtr(raw))) {
+                s.released_while_resident += 1;
+            }
+        }
+    }
+
+    fn resAdd(q_raw: *anyopaque, buf_raw: *anyopaque) void {
+        const s: *@This() = @ptrCast(@alignCast(q_raw));
+        s.adds += 1;
+        s.last_event_was_commit = false;
+        s.resident_set.put(std.testing.allocator, @intFromPtr(buf_raw), {}) catch {};
+    }
+
+    fn resRem(q_raw: *anyopaque, buf_raw: *anyopaque) void {
+        const s: *@This() = @ptrCast(@alignCast(q_raw));
+        s.rems += 1;
+        s.last_event_was_commit = false;
+        _ = s.resident_set.remove(@intFromPtr(buf_raw));
+    }
+
+    fn resCommit(q_raw: *anyopaque) void {
+        const s: *@This() = @ptrCast(@alignCast(q_raw));
+        s.commits += 1;
+        s.last_event_was_commit = true;
+    }
+
+    var g_spy: ?*@This() = null;
+};
+
+test "#395: comptime API surface locks single-owner close() and removes caller-chosen deinit" {
+    comptime {
+        if (@hasDecl(qs.SafetensorsFile, "deinit")) @compileError("SafetensorsFile.deinit must be replaced by close()");
+        if (@hasDecl(qs.SafetensorsFile, "parseBufferForDevice")) @compileError("SafetensorsFile.parseBufferForDevice must be replaced by parseBufferForContext()");
+        if (@hasDecl(qs.ShardedSafetensors, "deinit")) @compileError("ShardedSafetensors.deinit must be replaced by close()");
+        if (@hasDecl(qs.ShardedSafetensors, "deinitWithWraps")) @compileError("ShardedSafetensors.deinitWithWraps must be replaced by close()");
+        if (@hasDecl(qs.ShardedSafetensors, "parseFromBuffersForDevice")) @compileError("ShardedSafetensors.parseFromBuffersForDevice must be replaced by parseFromBuffersForContext()");
+        if (!@hasDecl(qs.SafetensorsFile, "close")) @compileError("SafetensorsFile.close must exist");
+        if (!@hasDecl(qs.ShardedSafetensors, "close")) @compileError("ShardedSafetensors.close must exist");
+    }
+}
+
+test "#395 (W02/W04): Context-bound close() evicts wraps, commits residency before release, and prevents stale address reuse" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+
+    var spy: WeightsCloseSpy = .{};
+    defer spy.deinit(alloc);
+    WeightsCloseSpy.g_spy = &spy;
+    defer WeightsCloseSpy.g_spy = null;
+
+    var prof = try makeUnifiedProfile(alloc, PG, PG, 64 * 1024 * 1024, 64 * 1024 * 1024);
+    defer prof.deinit(alloc);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = WeightsCloseSpy.noopRel;
+    vt.streamRelease = WeightsCloseSpy.noopRel;
+    vt.bufferWrapHostNoCopy = WeightsCloseSpy.wrapNoCopy;
+    vt.bufferRelease = WeightsCloseSpy.bufRelease;
+    vt.residencyAdd = WeightsCloseSpy.resAdd;
+    vt.residencyRemove = WeightsCloseSpy.resRem;
+    vt.residencyCommit = WeightsCloseSpy.resCommit;
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&spy),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = PG },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    const queue: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&spy) };
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, queue);
+    defer ctx.deinit();
+
+    const hdr0 =
+        \\{"w0":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}
+    ;
+    const hdr1 =
+        \\{"w1":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}
+    ;
+    const pay = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const buf0 = try buildSafetensors(alloc, hdr0, &pay);
+    defer alloc.free(buf0);
+    const buf1 = try buildSafetensors(alloc, hdr1, &pay);
+    defer alloc.free(buf1);
+
+    const bufs = [_][]align(std.heap.page_size_min) const u8{ buf0, buf1 };
+    var sharded = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
+
+    // W02: makeAllShardsResident -> close() evicts both wraps and commits residency strictly before release.
+    try std.testing.expectEqual(@as(usize, 2), try sharded.makeAllShardsResident());
+    try std.testing.expectEqual(@as(usize, 2), ctx.wraps.count());
+    try std.testing.expectEqual(@as(usize, 2), spy.wrap_calls);
+    try std.testing.expectEqual(@as(usize, 2), spy.adds);
+    try std.testing.expectEqual(@as(usize, 0), spy.rems);
+
+    sharded.close();
+    sharded.close(); // idempotent
+
+    try std.testing.expectEqual(@as(usize, 0), ctx.wraps.count());
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
+    try std.testing.expectEqual(@as(usize, 2), spy.rems);
+    try std.testing.expectEqual(@as(usize, 2), spy.release_calls);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_while_resident);
+    try std.testing.expect(spy.last_event_was_commit);
+
+    // W04: re-mounting a mapping at the EXACT same host addresses must wrap fresh (no stale WrapCache hit).
+    var sharded2 = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
+    defer sharded2.close();
+    const wraps_before = spy.wrap_calls;
+    _ = try sharded2.wrapTensor("w0");
+    try std.testing.expectEqual(wraps_before + 1, spy.wrap_calls);
+    try std.testing.expectEqual(@as(usize, 1), ctx.wraps.count());
+}
+
+test "#395 (W06): partial failure in makeAllShardsResident and multi-window makeResident rolls back wraps and residency" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+
+    var spy: WeightsCloseSpy = .{ .fail_on_wrap_call = 2 };
+    defer spy.deinit(alloc);
+    WeightsCloseSpy.g_spy = &spy;
+    defer WeightsCloseSpy.g_spy = null;
+
+    var prof = try makeUnifiedProfile(alloc, PG, PG, 64 * 1024 * 1024, 64 * 1024 * 1024);
+    defer prof.deinit(alloc);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = WeightsCloseSpy.noopRel;
+    vt.streamRelease = WeightsCloseSpy.noopRel;
+    vt.bufferWrapHostNoCopy = WeightsCloseSpy.wrapNoCopy;
+    vt.bufferRelease = WeightsCloseSpy.bufRelease;
+    vt.residencyAdd = WeightsCloseSpy.resAdd;
+    vt.residencyRemove = WeightsCloseSpy.resRem;
+    vt.residencyCommit = WeightsCloseSpy.resCommit;
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&spy),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = PG },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    const queue: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&spy) };
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, queue);
+    defer ctx.deinit();
+
+    // Case A: multi-shard partial failure on 2nd shard in makeAllShardsResident().
+    const hdr0 =
+        \\{"w0":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}
+    ;
+    const hdr1 =
+        \\{"w1":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}
+    ;
+    const pay = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const buf0 = try buildSafetensors(alloc, hdr0, &pay);
+    defer alloc.free(buf0);
+    const buf1 = try buildSafetensors(alloc, hdr1, &pay);
+    defer alloc.free(buf1);
+
+    const bufs = [_][]align(std.heap.page_size_min) const u8{ buf0, buf1 };
+    var sharded = try qs.ShardedSafetensors.parseFromBuffersForContext(alloc, &ctx, &bufs);
+    defer sharded.close();
+
+    try std.testing.expectError(Error.BufferWrapFailed, sharded.makeAllShardsResident());
+    try std.testing.expectEqual(@as(usize, 0), ctx.wraps.count());
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
+    try std.testing.expectEqual(@as(usize, 1), spy.adds);
+    try std.testing.expectEqual(@as(usize, 1), spy.rems);
+    try std.testing.expectEqual(@as(usize, 1), spy.release_calls);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_while_resident);
+    try std.testing.expect(spy.last_event_was_commit);
+
+    // Case B: single-shard multi-window partial failure on 2nd page window in SafetensorsFile.makeResident().
+    const hdr_multi =
+        \\{"w0":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},"w1":{"dtype":"F32","shape":[4],"data_offsets":[16384,16400]}}
+    ;
+    const pad_pay = try alloc.alloc(u8, PG + 16);
+    defer alloc.free(pad_pay);
+    @memset(pad_pay, 0);
+    const buf_multi = try buildSafetensors(alloc, hdr_multi, pad_pay);
+    defer alloc.free(buf_multi);
+
+    spy.wrap_calls = 0;
+    spy.fail_on_wrap_call = 2;
+    spy.adds = 0;
+    spy.rems = 0;
+    spy.release_calls = 0;
+    spy.last_event_was_commit = false;
+
+    var sf_multi = try qs.SafetensorsFile.parseBufferForContext(alloc, &ctx, buf_multi, false);
+    defer sf_multi.close();
+
+    try std.testing.expectError(Error.BufferWrapFailed, sf_multi.makeResident());
+    try std.testing.expectEqual(@as(usize, 0), ctx.wraps.count());
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
+    try std.testing.expectEqual(@as(usize, 1), spy.adds);
+    try std.testing.expectEqual(@as(usize, 1), spy.rems);
+    try std.testing.expectEqual(@as(usize, 1), spy.release_calls);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_while_resident);
+    try std.testing.expect(spy.last_event_was_commit);
+}
+
+test "#395 (W08): AlignedWeightArena.deinit() automatically evicts residency and commits before release" {
+    const alloc = std.testing.allocator;
+    const PG: usize = 16384;
+
+    var spy: WeightsCloseSpy = .{};
+    defer spy.deinit(alloc);
+    WeightsCloseSpy.g_spy = &spy;
+    defer WeightsCloseSpy.g_spy = null;
+
+    var prof = try makeUnifiedProfile(alloc, PG, 64 * 1024 * 1024, 64 * 1024 * 1024, 64 * 1024 * 1024);
+    defer prof.deinit(alloc);
+    const facts = try qs.device_facts.initForTest(&prof);
+    defer qs.device_facts.deinitForTest(facts);
+
+    var vt = hal.stubVTable(.metal);
+    vt.deviceRelease = WeightsCloseSpy.noopRel;
+    vt.streamRelease = WeightsCloseSpy.noopRel;
+    vt.bufferAlloc = WeightsCloseSpy.bufAlloc;
+    vt.bufferRelease = WeightsCloseSpy.bufRelease;
+    vt.residencyAdd = WeightsCloseSpy.resAdd;
+    vt.residencyRemove = WeightsCloseSpy.resRem;
+    vt.residencyCommit = WeightsCloseSpy.resCommit;
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&spy),
+        .info = .{ .backend = .metal, .has_unified_memory = true, .max_buffer_bytes = 64 * 1024 * 1024 },
+        .env = try qs.config.snapshot(),
+        .facts = facts,
+    };
+    const queue: qs.Stream = .{ .vt = &vt, .raw = @ptrCast(&spy) };
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, queue);
+    defer ctx.deinit();
+
+    const raw_w = [_]u8{ 0, 0, 0x80, 0x3F, 0, 0, 0, 0x40 }; // [1.0f, 2.0f]
+    const shape = [_]i32{2};
+
+    // Case A: idle slab is evicted and committed strictly before bufferRelease on arena.deinit().
+    var arena = qs.AlignedWeightArena.initWithHoldContext(alloc, ctx.holdContext());
+    arena.next_slab_bytes = PG;
+    _ = try arena.copyAligned(dev, &raw_w, &shape, .float32);
+    try std.testing.expect(arena.takeResidencyDirty());
+    try std.testing.expectEqual(@as(usize, 1), spy.adds);
+    try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes());
+
+    arena.deinit();
+    try std.testing.expectEqual(@as(usize, 1), spy.rems);
+    try std.testing.expectEqual(@as(usize, 1), spy.release_calls);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_while_resident);
+    try std.testing.expect(spy.last_event_was_commit);
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
+
+    // Case B: in-flight GPU ref defers eviction+release across arena.deinit(), then evicts before release on drop.
+    var arena2 = qs.AlignedWeightArena.initWithHoldContext(alloc, ctx.holdContext());
+    arena2.next_slab_bytes = PG;
+    const t_aligned = try arena2.copyAligned(dev, &raw_w, &shape, .float32);
+    const in_flight = t_aligned.owner.?;
+    in_flight.retain();
+
+    arena2.deinit();
+    try std.testing.expectEqual(@as(usize, 1), spy.rems);
+    try std.testing.expectEqual(@as(usize, 1), spy.release_calls);
+    try std.testing.expectEqual(@as(u64, PG), facts.ledger.wiredBytes());
+
+    in_flight.release();
+    try std.testing.expectEqual(@as(usize, 2), spy.rems);
+    try std.testing.expectEqual(@as(usize, 2), spy.release_calls);
+    try std.testing.expectEqual(@as(usize, 0), spy.released_while_resident);
+    try std.testing.expect(spy.last_event_was_commit);
+    try std.testing.expectEqual(@as(u64, 0), facts.ledger.wiredBytes());
 }

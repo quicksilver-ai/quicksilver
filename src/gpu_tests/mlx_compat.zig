@@ -2487,7 +2487,7 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
         }
         fn release(self: *@This()) void {
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
-            self.sf.deinit(null);
+            self.sf.close();
             self.unmapped.store(true, .release);
         }
         fn dtor(ctx: ?*anyopaque) callconv(.c) void {
@@ -2499,7 +2499,7 @@ test "gpu: #1059 PR A managed_payload active memory matches safetensors bytes an
     var owner: ShardOwner = .{
         .sf = try qs.weights.SafetensorsFile.openHostReadOnly(std.testing.allocator, path_z),
     };
-    defer if (!owner.unmapped.load(.acquire)) owner.sf.deinit(null);
+    defer if (!owner.unmapped.load(.acquire)) owner.sf.close();
 
     const a_slice = owner.sf.getBytes("a") orelse return error.TestUnexpectedResult;
     const b_slice = owner.sf.getBytes("b") orelse return error.TestUnexpectedResult;
