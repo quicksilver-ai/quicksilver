@@ -1,6 +1,6 @@
 # Quicksilver engineering tracks
 
-**Status:** roadmap page for quicksilver-ai/quicksilver main, checked against 300a6b5e (the lock fingerprint sentence against cc360cf3) on 2026-12-21.
+**Status:** roadmap page for quicksilver-ai/quicksilver main, checked against b1cdfb51 on 2026-12-21.
 
 Each track ships on its own schedule. Each track page describes proposed behavior. The [architecture guide](ARCHITECTURE.md) describes the implementation on main. Quickpack is the package manager, and `qpk` is its command-line tool. It resolves and installs artifacts for a target. Quickdevice probes a host and writes its device profile. mlx-serve is the MLX serving host that loads the Qwen4 plugin ([Qwen4 port](QWEN4-PORT.md)).
 
@@ -21,6 +21,7 @@ This section owns the project scope. The maintainers set it on 2026-12-21:
 - Deferred: CUDA. The CUDA pages, plans and issues stay open as a record, and no new CUDA work starts.
 - Deferred: AMD. Future AMD support will be based on [ROCm/plasm](https://github.com/ROCm/plasm), an external AMD kernel repository. Porting its kernels into the kernel groups (`packages/groups/`) is tracked in [issue #207](https://github.com/quicksilver-ai/quicksilver/issues/207). The first ported kernels are in the `rdna_sampling` group ([kernel groups](KERNEL-GROUPS.md)). CI assembles and validates them, and no runtime backend runs them. The AMD runtime backends (`src/backend/hip.zig`, `src/backend/rdna4_hsa.zig`) are still stubs. The AMD pages and issues stay open.
 - Closed: the Lean proof work, which was a separate track of formal proofs. Its issues are closed.
+- Not in scope: Vulkan. The maintainers decided on 2026-12-21 not to plan Vulkan work, and its epic ([issue #117](https://github.com/quicksilver-ai/quicksilver/issues/117)) is closed as not planned.
 
 The track pages in [engine workflows](ENGINE-WORKFLOWS.md#delivery-tracks) keep their criteria. The status line of each CUDA and AMD track page says that the track is deferred.
 
@@ -30,7 +31,7 @@ Every backend implements one table of functions, `backend.VTable` (`src/backend/
 
 Quickdevice reports observed capabilities and unknowns. Quickpack resolves a target and installs immutable artifacts. The runtime checks the actual device and backend ABI before it loads or schedules work, and the runtime owns kernel selection. Memory admission belongs to the quickbatch scheduler (`packages/quickbatch/src/scheduler.zig`), and `SlabPool` applies memory backpressure (`src/pool.zig`). A recipe cannot grant a missing hardware capability. Running a model must not trigger a package download or build.
 
-A proposed installation record would carry the target OS and architecture, endpoint, artifact digest, backend ABI range, required features, recipe digest and schema version. No code defines this record yet. Quickpack's Q1 epic ([issue #40](https://github.com/quicksilver-ai/quicksilver/issues/40), [QUICKPACK-EPIC.md](QUICKPACK-EPIC.md)) plans to version it. Today the lockfile holds per-package digests (`LockEntry`) and a resolution fingerprint for each section (`LockSection.fingerprint`). Both are in `packages/quickpack/src/manifest.zig`. [The lock](QUICKPACK-DESIGN.md#the-lock) lists the fingerprint inputs and says which `adapter:` forms each input covers. Volatile observations, such as free memory, must stay out of package identity. The design also requires that a local source build can give the same metadata, so that the inference path does not need qpk. No code path does this yet.
+A proposed installation record would carry the target OS and architecture, endpoint, artifact digest, backend ABI range, required features, recipe digest and schema version. No code defines this record yet. Quickpack's Q1 epic ([issue #40](https://github.com/quicksilver-ai/quicksilver/issues/40), [QUICKPACK-EPIC.md](QUICKPACK-EPIC.md)) plans to version it. Today the lockfile holds per-package digests (`LockEntry`) and a resolution fingerprint for each section (`LockSection.resolution`, computed by `LockSection.fingerprint`). Both are in `packages/quickpack/src/manifest.zig`. [The lock](QUICKPACK-DESIGN.md#the-lock) lists the fingerprint inputs and says which `adapter:` forms each input covers. Volatile observations, such as free memory, must stay out of package identity. The design also requires that a local source build can give the same metadata, so that the inference path does not need qpk. No code path does this yet.
 
 The table gives target outcomes for four integration fixtures. No fixture in the repository runs them end to end yet. The closest existing checks are `scripts/test-qpk-device-profile.sh` and the kernel-group device-match tests in `src/tests.zig`. NAX is the Neural Accelerator matrix unit in Apple M5 GPUs.
 

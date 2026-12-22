@@ -1,6 +1,6 @@
 # Quicksilver Metal epic
 
-**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21. Active ([scope](EPIC.md#scope)).
+**Status:** epic page (outcome, gates and status) for quicksilver-ai/quicksilver main, checked against dad826d5 on 2026-12-21 (issue 239 paragraph against b1cdfb51). Active ([scope](EPIC.md#scope)).
 
 [Roadmap](EPIC.md) · [Execution design proposal](METAL-DESIGN.md) · [Design history](DESIGN.md) · [Migration history](METAL-MIGRATION-HISTORY.md)
 
@@ -8,7 +8,7 @@
 
 The outcome is to run the Qwen4 model ([Qwen4 port](QWEN4-PORT.md)) on stock, unpatched [mlx-serve](https://github.com/ddalcu/mlx-serve) with direct Metal execution, bounded memory and repeatable outputs. mlx-serve is the external MLX serving application that loads the Qwen4 plugin. The Metal backend owns execution safety, also when the caller does not use [Quickpack](QUICKPACK-DESIGN.md), the Quicksilver package manager. The correctness gate is GPU bit-exact parity against stock MLX with `QUICKSILVER_MATH_ORDER=mlx` ([QWEN4-PORT.md](QWEN4-PORT.md#rechecking-the-native-path)). The default math order is not held to that gate.
 
-[Issue 239](https://github.com/quicksilver-ai/quicksilver/issues/239) withdrew the earlier device claims of this epic as gate evidence (rows C32, C33, C35 and C45 of the verdict ledger in that issue). Every gate on this page is a qualification target. A gate passes only when a CI run or a receipt in this repository shows it.
+[Issue 239](https://github.com/quicksilver-ai/quicksilver/issues/239) lists the GPU tests behind the earlier device claims of this epic (rows C32, C33, C35 and C45). Those tests can pass when the code is wrong. Commits [51b08a47](https://github.com/quicksilver-ai/quicksilver/commit/51b08a47), [17c0b9e9](https://github.com/quicksilver-ai/quicksilver/commit/17c0b9e9) and [71d85b26](https://github.com/quicksilver-ai/quicksilver/commit/71d85b26) (2026-12-17) withdrew those claims as gate evidence. Every gate on this page is a qualification target. A gate passes only when a CI run or a receipt in this repository shows it.
 
 Today, GPU tests run in two CI lanes:
 
